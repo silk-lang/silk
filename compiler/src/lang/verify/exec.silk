@@ -1,0 +1,2041 @@
+//! Runs a contract function on symbols instead of numbers and collects what has to hold.
+//!
+//! Every value is a term over the inputs. A function's blocks run once each, in an order in which
+//! all ways into a block come before it, and its states are merged there. What must hold becomes an
+//! `Obligation` under the path it was met on. After that the execution takes it for granted, so an
+//! obligation is only as good as the ones before it.
+//!
+//! Three things keep a proof honest. Whatever is not modeled ends its path with an obligation that
+//! cannot be met. A loop starts from a state in which everything that any of its turns changes is
+//! unknown. A called function with a contract may have written anything it could reach.
+//!
+//! With `memory.isConcrete` the same code runs on numbers: loops turn, contracts are ignored in
+//! favor of bodies, and the first obligation that fails ends the run.
+import backend.ssa_function {
+  Binary, Cast, ConstantForm, Definition, Instruction, Kind, Operation, Predicate, SsaFunction, none
+}
+import lang.verify.arithmetic as Arithmetic
+import lang.verify.memory {
+  CONSTANT, GLOBAL, LOCAL, LOOP, Memory, OUTSIDE, Place, RegionKind, Table, Target, WHOLE, WILD
+}
+import lang.verify.path { DEAD, Paths, START }
+import lang.verify.plan { Plan }
+import lang.verify.program { NONE, Program, Role }
+import lang.verify.shape { Leaf, Shape }
+import lang.verify.solver { Answer, Solver }
+import lang.verify.term { FALSE, TRUE }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { swap }
+import std.text { endsWith, startsWith }
+
+/// What an obligation is about.
+pub enum Check : u8 {
+  Ensures, Requires, Entry, Kept, Decreases, Bounds, Range, Division, Access, Trap, Unreachable,
+  /// Something the executor cannot follow. It is met only when no execution gets there.
+  Unsupported,
+}
+
+/// Why something is unsupported.
+pub enum Reason : u8 {
+  None, Vector, Assembly, Atomic, Stack, Jump, Platform, WideNumber, Recursion, Depth, Steps, Loop, LoopShape, Impure, OpaqueInContract,
+  SelfCall, Contract,
+}
+
+/// The way to a function that is being run: its caller's site and the place of the call.
+pub struct Site {
+  pub before: u32,
+  pub function: u32,
+  pub place: u64,
+}
+
+pub struct Obligation {
+  pub check: Check,
+  pub reason: Reason,
+  /// The called entity it is about, or `NONE`.
+  pub entity: u32,
+  pub site: u32,
+  pub place: u64,
+  pub path: u32,
+  pub condition: u32,
+}
+
+/// One leaf of a parameter as the proved function gets it.
+pub struct Shown {
+  pub entity: u32,
+  pub leaf: u32,
+  pub value: u32,
+}
+
+enum FrameRole : u8 {
+  Body,
+  /// A contract whose function is being proved.
+  Prove,
+  /// A contract that stands for a call.
+  Use,
+}
+
+struct Frame {
+  function: u32,
+  role: FrameRole,
+  /// For a contract, the function it is about.
+  target: u32,
+  /// For a used contract: the call, and where its caller wants an indirect result.
+  place: u64,
+  destination: u32,
+  site: u32,
+  // Where its part of each shared list starts.
+  values: usize,
+  slots: usize,
+  waiting: usize,
+  cells: usize,
+  arrivals: usize,
+  lanes: usize,
+  live: usize,
+}
+
+// One way into a block.
+struct Arrival {
+  block: u32,
+  next: u32,
+  path: u32,
+  // Its memory, by position in `pool`.
+  heads: u32,
+  // The block's parameters.
+  lanes: usize,
+  count: usize,
+  // Values computed in the loops it leaves.
+  live: usize,
+  liveCount: usize,
+}
+
+// What a call returns, `NONE` for a lane that is not there.
+struct Lanes { at: [4]u32 }
+
+struct Live { value: u32, term: u32 }
+
+// What the values are that a loop writes somewhere, across all its turns: none seen yet, nothing
+// local, any exposed address, or `region + REGIONS` for addresses in that region.
+const UNSEEN: u32 = 0
+const PLAIN: u32 = 1
+const ANY: u32 = 2
+const REGIONS: u32 = 3
+
+struct Change {
+  region: u32,
+  root: u32,
+  low: u64,
+  size: u64,
+  class: u32,
+}
+
+/// Which non-local memory a function may write.
+struct Summary {
+  isDone: bool,
+  // Memory that it finds through other memory or by name.
+  other: bool,
+  // Memory that the arguments point at, a bit for each.
+  arguments: u64,
+}
+
+// What the contract markers of a loop do.
+enum Stage : u8 { Plain, Entry, Assume, Keep }
+
+const MOST_DEPTH: usize = 96
+const MOST_CONCRETE_DEPTH: usize = 128
+const MOST_STEPS: u64 = 2000000
+const MOST_TERMS: u32 = 4000000
+const MOST_TURNS: u32 = 64
+const MOST_ROUNDS: u32 = 24
+// Addresses below this are null with a field's offset.
+const FIRST_ADDRESS: u64 = 4096
+const MOST_LANES: usize = 4
+
+pub owned struct Executor<'a> {
+  pub memory: Memory<'a>,
+  pub paths: Paths,
+  pub solver: Solver,
+  pub obligations: Vec<Obligation>,
+  pub sites: Vec<Site>,
+  /// The entities whose bodies, contracts or data the run depends on.
+  pub used: Vec<u32>,
+  pub shown: Vec<Shown>,
+  /// The arguments of a run on numbers.
+  pub inputs: Vec<u128>,
+  /// The path once every `requires` holds, and the one on which the function returned.
+  pub assumed: u32,
+  pub returned: u32,
+  /// Obligations that needed no solver.
+  pub simple: u32,
+  /// Whether some loop has no `decreases`, and whether an assumed contract has no body to prove.
+  pub isPartial: bool,
+  pub isConditional: bool,
+  program: &'a Program<'a>,
+  isUsed: Vec<bool>,
+  plans: Vec<Plan>,
+  planOf: Vec<u32>,
+  summaries: Vec<Summary>,
+  // The state being executed.
+  path: u32,
+  heads: Vec<u32>,
+  // The region of each cell of `heads`, or `NONE` while nothing used it.
+  cells: Vec<u32>,
+  pool: Vec<Vec<u32>>,
+  free: Vec<u32>,
+  // Shared by the frames, each of which uses the end.
+  frames: Vec<Frame>,
+  values: Vec<u32>,
+  waiting: Vec<u32>,
+  arrivals: Vec<Arrival>,
+  lanes: Vec<u32>,
+  live: Vec<Live>,
+  // The lanes the last function returned.
+  results: Lanes,
+  // How many contract expressions and used contracts are being evaluated.
+  pure: u32,
+  quiet: u32,
+  stage: Stage,
+  turn: u32,
+  measure: u32,
+  // What loops wrote, when some loop asks for it.
+  changes: Vec<Change>,
+  watchers: u32,
+  // The interface contract of the next indirect call.
+  announced: u32,
+  // How often the contract being run called its function, and what the call gave.
+  calls: u32,
+  promised: Lanes,
+  // Values of operations that have no exact model, by what they were computed from.
+  guesses: Table,
+  destinations: Vec<Target>,
+  query: Vec<u32>,
+  steps: u64,
+}
+
+fn widthOf(kind: Kind) -> u32 { return kind.bits == 0 ? 64 : @cast<u32>(kind.bits) }
+
+fn noLanes() -> Lanes { return Lanes { .at = { NONE, NONE, NONE, NONE } } }
+
+fn emptyHeads(a: AllocRef) -> Vec<u32> { return Vec<u32>.new(a) }
+
+// The value of the only store to `offset` bytes past the slot address `address`, when no other code
+// can write there, or none.
+fn onlyStore(f: &SsaFunction, address: u64, offset: u64) -> u64 {
+  if (f.valueRef(address).definition != .InstResult) { return none() }
+  const wanted = match f.instructionRef(f.valueRef(address).owner).operation { .SlotAddress { slot } => slot, _ => { return none() } }
+  var stored = none()
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const instructions = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < instructions.len; i++) {
+      const instruction = f.instructionRef(instructions[i])
+      const operands = f.operandsOfInst(instruction)
+      for (var o = 0usize; o < operands.len; o++) {
+        if (f.valueRef(operands[o]).definition != .InstResult) { continue }
+        const isSlot = match f.instructionRef(f.valueRef(operands[o]).owner).operation {
+          .SlotAddress { slot } => slot == wanted,
+          _ => false,
+        }
+        if (!isSlot) { continue }
+        match instruction.operation {
+          .Load { .. } => {},
+          .Store { offset: low, .. } => {
+            if (o != 1) { return none() }
+            const size = f.kindOf(operands[0]).storeSize()
+            if (low + size <= offset || offset + 8 <= low) { continue }
+            if (low != offset || size != 8 || stored != none()) { return none() }
+            stored = operands[0]
+          },
+          _ => { return none() },
+        }
+      }
+    }
+  }
+  return stored
+}
+
+impl<'a> Executor<'a> {
+  pub fn new(a: AllocRef, program: &'a Program<'a>) -> Result<Executor<'a>, AllocError> {
+    var planOf = Vec<u32>.new(a)
+    try planOf.pushRepeated(NONE, program.functionCount())
+    var summaries = Vec<Summary>.new(a)
+    try summaries.pushRepeated(Summary { .isDone = false, .other = false, .arguments = 0 }, program.functionCount())
+    var isUsed = Vec<bool>.new(a)
+    try isUsed.pushRepeated(false, program.entityCount())
+    return .Ok(Executor {
+      .memory = try Memory.new(a, program), .paths = Paths.new(a), .solver = Solver.new(a), .obligations = Vec<Obligation>.new(a),
+      .sites = Vec<Site>.new(a), .used = Vec<u32>.new(a), .shown = Vec<Shown>.new(a), .inputs = Vec<u128>.new(a),
+      .assumed = START, .returned = DEAD, .simple = 0, .isPartial = false, .isConditional = false, .program = program,
+      .isUsed = isUsed, .plans = Vec<Plan>.new(a), .planOf = planOf, .summaries = summaries, .path = START,
+      .heads = emptyHeads(a), .cells = Vec<u32>.new(a), .pool = Vec<Vec<u32>>.new(a), .free = Vec<u32>.new(a),
+      .frames = Vec<Frame>.new(a), .values = Vec<u32>.new(a), .waiting = Vec<u32>.new(a), .arrivals = Vec<Arrival>.new(a),
+      .lanes = Vec<u32>.new(a), .live = Vec<Live>.new(a), .results = noLanes(), .pure = 0, .quiet = 0,
+      .stage = .Plain, .turn = 0, .measure = NONE, .changes = Vec<Change>.new(a), .watchers = 0, .announced = NONE,
+      .calls = 0, .promised = noLanes(), .guesses = try Table.new(a),
+      .destinations = Vec<Target>.new(a), .query = Vec<u32>.new(a), .steps = 0,
+    })
+  }
+
+  fn reset(self: &mut Self) -> Result<bool, AllocError> {
+    try self.memory.clear()
+    try self.paths.clear()
+    self.solver.reset()
+    self.obligations.clear()
+    self.sites.clear()
+    for (var i = 0usize; i < self.used.len(); i++) { self.isUsed.asMutSlice()[*self.used.at(i)] = false }
+    self.used.clear()
+    self.shown.clear()
+    self.assumed = START
+    self.returned = DEAD
+    self.simple = 0
+    self.isPartial = false
+    self.isConditional = false
+    self.path = START
+    self.heads.clear()
+    self.cells.clear()
+    self.free.clear()
+    for (var i = 0usize; i < self.pool.len(); i++) { try self.free.push(@cast<u32>(i)) }
+    self.frames.clear()
+    self.values.clear()
+    self.waiting.clear()
+    self.arrivals.clear()
+    self.lanes.clear()
+    self.live.clear()
+    self.pure = 0
+    self.quiet = 0
+    self.stage = .Plain
+    self.turn = 0
+    self.measure = NONE
+    self.changes.clear()
+    self.watchers = 0
+    self.announced = NONE
+    self.calls = 0
+    self.guesses.clear()
+    self.steps = 0
+    return .Ok(true)
+  }
+
+  /// Runs `contract`, which describes `target`. The obligations, and the paths they are under, are
+  /// then what is left to prove.
+  pub fn explore(self: &mut Self, contract: u32, target: u32) -> Result<bool, AllocError> {
+    try self.reset()
+    try self.cells.push(OUTSIDE)
+    try self.heads.push(self.memory.regions.at(OUTSIDE).start)
+    const function = self.program.entity(contract).function
+    const f = self.program.function(function)
+    const arguments = f.arguments.asSlice()
+    for (var i = 0usize; i < arguments.len; i++) {
+      const kind = f.kindOf(arguments[i])
+      if (f.isReturnAddress(arguments[i])) {
+        const region = try self.addRegion(.Slot, WHOLE, 1, false)
+        try self.lanes.push(self.memory.regions.at(region).base)
+      } else if (self.memory.isConcrete) {
+        const value = i < self.inputs.len() ? *self.inputs.at(i) : 0u128
+        const lane = try self.memory.terms.wide(widthOf(kind), value)
+        try self.lanes.push(lane)
+      } else {
+        const lane = try self.memory.variable(widthOf(kind), .Input, false, @cast<u32>(i), 0)
+        try self.lanes.push(lane)
+      }
+    }
+    self.pure = 1
+    return self.enter(function, .Prove, target, 0, NONE, 0, arguments.len)
+  }
+
+  /// Whether something can be on `path` when `extra` holds as well.
+  pub fn ask(self: &mut Self, path: u32, extra: u32) -> Result<Answer, AllocError> {
+    if (path == DEAD || extra == FALSE) { return .Ok(.Unsat) }
+    self.query.clear()
+    if (extra != TRUE) { try self.query.push(extra) }
+    var at = path
+    while (at != START) {
+      try self.query.push(self.paths.conditionOf(at))
+      at = self.paths.before(at)
+    }
+    for (var i = 0usize; i < self.query.len(); i++) {
+      const t = *self.query.at(i)
+      try self.memory.settle(&mut self.solver, t)
+    }
+    return self.solver.check(&mut self.memory.terms, self.query.asSlice())
+  }
+
+  // Obligations.
+  fn use(self: &mut Self, entity: u32) -> Result<bool, AllocError> {
+    if (self.isUsed.asSlice()[entity]) { return .Ok(false) }
+    self.isUsed.asMutSlice()[entity] = true
+    return self.used.push(entity)
+  }
+
+  fn assume(self: &mut Self, condition: u32) -> Result<bool, AllocError> {
+    self.path = try self.paths.with(&mut self.memory.terms, self.path, condition)
+    return .Ok(self.path != DEAD)
+  }
+
+  fn oblige(self: &mut Self, check: Check, reason: Reason, entity: u32, place: u64, condition: u32) -> Result<bool, AllocError> {
+    if (self.path == DEAD) { return .Ok(false) }
+    const rest = try self.paths.decide(&mut self.memory.terms, self.path, condition)
+    if (rest == TRUE) {
+      self.simple++
+      return .Ok(true)
+    }
+    // What a contract asks for is up to the caller that uses it.
+    const last = self.frames.at(self.frames.len() - 1)
+    const site = last.role == .Use ? self.sites.at(last.site).before : last.site
+    try self.obligations.push(Obligation {
+      .check = check, .reason = reason, .entity = entity, .site = site, .place = place, .path = self.path, .condition = rest,
+    })
+    // On numbers, the first failure is the answer.
+    return self.assume(self.memory.isConcrete ? FALSE : rest)
+  }
+
+  // An obligation of the code itself. A contract that stands for a call met its own when it was proved.
+  fn demand(self: &mut Self, check: Check, place: u64, condition: u32) -> Result<bool, AllocError> {
+    if (self.quiet != 0) { return .Ok(false) }
+    return self.oblige(check, .None, NONE, place, condition)
+  }
+
+  fn give(self: &mut Self, reason: Reason, entity: u32, place: u64) -> Result<bool, AllocError> {
+    return self.oblige(.Unsupported, reason, entity, place, FALSE)
+  }
+
+  // Memory.
+  // Regions are made when first used. States from before then have no content for them.
+  fn addRegion(self: &mut Self, kind: RegionKind, size: u64, alignment: u64, isNullable: bool) -> Result<u32, AllocError> {
+    const region = try self.memory.makeRegion(kind, @cast<u32>(self.cells.len()), size, alignment, isNullable, NONE)
+    try self.cells.push(region)
+    try self.heads.push(self.memory.regions.at(region).start)
+    return .Ok(region)
+  }
+
+  fn headOf(self: &Self, region: u32) -> u32 {
+    const known = self.memory.regions.at(region)
+    if (known.cell == NONE || known.isDead) { return known.start }
+    const head = self.heads.asSlice()[known.cell]
+    return head == NONE ? known.start : head
+  }
+
+  fn setHead(self: &mut Self, region: u32, head: u32) { self.heads.asMutSlice()[self.memory.regions.at(region).cell] = head }
+
+  // What a value may point at, and the exposure that follows when that cannot be said exactly.
+  fn classOf(self: &mut Self, value: u32) -> Result<u32, AllocError> {
+    const kind = try self.memory.kindOf(value)
+    if ((kind & (LOCAL | WILD)) == 0) { return .Ok(PLAIN) }
+    if ((kind & LOCAL) == 0) { return .Ok(ANY) }
+    if (self.memory.terms.widthOf(value) == 64) {
+      const at = try self.memory.locate(value)
+      if (at.region != NONE && at.region != OUTSIDE) { return .Ok(at.region + REGIONS) }
+    }
+    try self.memory.expose(value)
+    return .Ok(ANY)
+  }
+
+  fn joinClasses(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (x == y || y == UNSEEN) { return .Ok(x) }
+    if (x == UNSEEN) { return .Ok(y) }
+    const classes: [2]u32 = { x, y }
+    for (var i = 0usize; i < 2; i++) {
+      if (classes[i] < REGIONS) { continue }
+      const base = self.memory.regions.at(classes[i] - REGIONS).base
+      try self.memory.expose(base)
+    }
+    return .Ok(ANY)
+  }
+
+  fn noteChange(self: &mut Self, at: Place, size: u64, class: u32) -> Result<bool, AllocError> {
+    if (self.watchers == 0) { return .Ok(false) }
+    return self.changes.push(Change { .region = at.region, .root = at.root, .low = at.low, .size = size, .class = class })
+  }
+
+  // Whether `size` bytes at `at` lie in its region, as far as that is known.
+  fn isInside(self: &mut Self, at: Place, size: u64) -> Result<u32, AllocError> {
+    const region = *self.memory.regions.at(at.region)
+    if (region.isDead) { return .Ok(FALSE) }
+    const isConst = self.memory.terms.isConst(at.root)
+    if (at.region == OUTSIDE) { return .Ok(isConst && at.low < FIRST_ADDRESS ? FALSE : TRUE) }
+    if (region.size == WHOLE) { return .Ok(TRUE) }
+    if (size > region.size) { return .Ok(FALSE) }
+    const last = region.size - size
+    if (isConst) { return .Ok(at.low <= last ? TRUE : FALSE) }
+    const offset = try self.memory.offsetOf(at)
+    const limit = try self.memory.word(last)
+    return self.memory.terms.ule(offset, limit)
+  }
+
+  // Asks for `size` or `length` bytes in bounds at every target.
+  fn reach(self: &mut Self, targets: &[Target], size: u64, length: u32, isWrite: bool, place: u64) -> Result<bool, AllocError> {
+    var all = TRUE
+    for (var i = 0usize; i < targets.len; i++) {
+      const at = targets[i].at
+      var isInside = TRUE
+      if (length == NONE) {
+        isInside = try self.isInside(at, size)
+      } else {
+        const region = *self.memory.regions.at(at.region)
+        if (region.isDead) { isInside = FALSE }
+        if (region.size != WHOLE) {
+          const total = try self.memory.word(region.size)
+          const offset = try self.memory.offsetOf(at)
+          const isStart = try self.memory.terms.ule(offset, total)
+          const room = try self.memory.terms.sub(total, offset)
+          const fits = try self.memory.terms.ule(length, room)
+          isInside = try self.memory.terms.and(isStart, fits)
+        }
+        const zero = try self.memory.word(0)
+        const isEmpty = try self.memory.terms.eq(length, zero)
+        isInside = try self.memory.terms.or(isEmpty, isInside)
+      }
+      if (isWrite && self.memory.regions.at(at.region).kind == .Constant) { isInside = FALSE }
+      const holds = try self.memory.terms.implies(targets[i].guard, isInside)
+      all = try self.memory.terms.and(all, holds)
+    }
+    if (self.quiet != 0 && all == FALSE) { return self.give(.Contract, NONE, place) }
+    try self.demand(.Access, place, all)
+    return .Ok(self.path != DEAD)
+  }
+
+  fn load(self: &mut Self, address: u32, size: u32, place: u64) -> Result<u32, AllocError> {
+    const kind = try self.memory.kindOf(address)
+    if (self.pure != 0 && (kind & GLOBAL) != 0) {
+      try self.give(.Impure, NONE, place)
+      return self.memory.opaque(size * 8, NONE, place)
+    }
+    if (!try self.memory.aim(address)) { return self.memory.opaque(size * 8, NONE, place) }
+    var targets = Vec<Target>.new(self.cells.allocator())
+    swap(&mut targets, &mut self.memory.targets)
+    try self.reach(targets.asSlice(), size, NONE, false, place)
+    var value = NONE
+    for (var i = targets.len(); i > 0; i--) {
+      const target = *targets.at(i - 1)
+      const head = self.headOf(target.at.region)
+      const found = try self.memory.read(head, target.at, size)
+      value = value == NONE ? found : try self.memory.terms.ite(target.guard, found, value)
+    }
+    swap(&mut targets, &mut self.memory.targets)
+    return .Ok(value)
+  }
+
+  // Whether a contract may write to `region`: only what it made itself.
+  fn mayWrite(self: &mut Self, region: u32, place: u64) -> Result<bool, AllocError> {
+    const what = *self.memory.regions.at(region)
+    if (self.pure == 0 || (what.kind == .Slot && !what.isProgram) || what.kind == .Runtime) { return .Ok(true) }
+    try self.give(.Impure, NONE, place)
+    return .Ok(false)
+  }
+
+  // A write to an address that may be anywhere.
+  fn storeAnywhere(self: &mut Self, address: u32, place: u64) -> Result<bool, AllocError> {
+    if (self.pure != 0) { return self.give(.Impure, NONE, place) }
+    try self.memory.expose(address)
+    return self.forgetExposed(NONE, place)
+  }
+
+  fn store(self: &mut Self, address: u32, size: u32, value: u32, place: u64) -> Result<bool, AllocError> {
+    if (!try self.memory.aim(address)) {
+      try self.memory.expose(value)
+      return self.storeAnywhere(address, place)
+    }
+    var targets = Vec<Target>.new(self.cells.allocator())
+    swap(&mut targets, &mut self.memory.targets)
+    if (try self.reach(targets.asSlice(), size, NONE, true, place)) {
+      for (var i = 0usize; i < targets.len(); i++) {
+        const target = *targets.at(i)
+        if (!try self.mayWrite(target.at.region, place)) { break }
+        const kind = self.memory.regions.at(target.at.region).kind
+        if (kind == .Runtime || kind == .Constant) { continue }
+        const before = self.headOf(target.at.region)
+        const after = try self.memory.store(before, target.at, size, value)
+        const head = try self.memory.join(target.guard, after, before)
+        self.setHead(target.at.region, head)
+        try self.memory.hold(target.at.region, value)
+        if (self.watchers != 0) {
+          const class = try self.classOf(value)
+          try self.noteChange(target.at, size, class)
+        }
+      }
+    }
+    swap(&mut targets, &mut self.memory.targets)
+    return .Ok(true)
+  }
+
+  // Sets `size` bytes, or `length` when that is not `NONE`, to `byte`.
+  fn fill(self: &mut Self, address: u32, size: u64, length: u32, byte: u32, place: u64) -> Result<bool, AllocError> {
+    if (length == NONE && size <= 16 && (size & (size - 1)) == 0) {
+      if (size == 0) { return .Ok(true) }
+      var value = byte
+      for (var i = 1u64; i < size; i++) { value = try self.memory.terms.concat(byte, value) }
+      return self.store(address, @cast<u32>(size), value, place)
+    }
+    if (!try self.memory.aim(address)) { return self.storeAnywhere(address, place) }
+    var targets = Vec<Target>.new(self.cells.allocator())
+    swap(&mut targets, &mut self.memory.targets)
+    if (try self.reach(targets.asSlice(), size, length, true, place)) {
+      for (var i = 0usize; i < targets.len(); i++) {
+        const target = *targets.at(i)
+        if (!try self.mayWrite(target.at.region, place)) { break }
+        const kind = self.memory.regions.at(target.at.region).kind
+        if (kind == .Runtime || kind == .Constant) { continue }
+        const before = self.headOf(target.at.region)
+        const after = try self.memory.fill(before, target.at, size, length, byte)
+        const head = try self.memory.join(target.guard, after, before)
+        self.setHead(target.at.region, head)
+        try self.noteChange(target.at, length == NONE ? size : WHOLE, PLAIN)
+      }
+    }
+    swap(&mut targets, &mut self.memory.targets)
+    return .Ok(true)
+  }
+
+  fn copy(self: &mut Self, to: u32, from: u32, size: u64, length: u32, place: u64) -> Result<bool, AllocError> {
+    if (length == NONE && size <= 8 && (size & (size - 1)) == 0) {
+      if (size == 0) { return .Ok(true) }
+      const value = try self.load(from, @cast<u32>(size), place)
+      return self.store(to, @cast<u32>(size), value, place)
+    }
+    if (self.pure != 0 && (try self.memory.kindOf(from) & GLOBAL) != 0) { return self.give(.Impure, NONE, place) }
+    const isKnown = try self.memory.aim(from)
+    var sources = Vec<Target>.new(self.cells.allocator())
+    if (isKnown) {
+      swap(&mut sources, &mut self.memory.targets)
+      if (!try self.reach(sources.asSlice(), size, length, false, place)) { return .Ok(false) }
+    }
+    if (!try self.memory.aim(to)) {
+      for (var i = 0usize; i < sources.len(); i++) { try self.memory.exposeHeld(sources.at(i).at.region) }
+      return self.storeAnywhere(to, place)
+    }
+    var targets = Vec<Target>.new(self.cells.allocator())
+    swap(&mut targets, &mut self.memory.targets)
+    if (!try self.reach(targets.asSlice(), size, length, true, place)) { return .Ok(false) }
+    for (var i = 0usize; i < targets.len(); i++) {
+      const target = *targets.at(i)
+      if (!try self.mayWrite(target.at.region, place)) { return .Ok(false) }
+      const kind = self.memory.regions.at(target.at.region).kind
+      if (kind == .Runtime || kind == .Constant) { continue }
+      const before = self.headOf(target.at.region)
+      var after = NONE
+      if (!isKnown) {
+        after = try self.memory.forget(before, target.at, length == NONE ? size : WHOLE, true, NONE, place)
+        self.memory.regions.asMutSlice()[target.at.region].holdsLocal = true
+        try self.noteChange(target.at, length == NONE ? size : WHOLE, ANY)
+      }
+      for (var s = sources.len(); s > 0; s--) {
+        const source = *sources.at(s - 1)
+        const content = self.headOf(source.at.region)
+        const copied = try self.memory.copy(before, target.at, size, length, content, source.at)
+        after = after == NONE ? copied : try self.memory.join(source.guard, copied, after)
+        try self.noteCopy(target.at, source.at, content, length == NONE ? size : WHOLE)
+        try self.memory.holdAll(target.at.region, source.at.region)
+      }
+      const head = try self.memory.join(target.guard, after, before)
+      self.setHead(target.at.region, head)
+    }
+    return .Ok(true)
+  }
+
+  fn noteCopy(self: &mut Self, to: Place, from: Place, content: u32, size: u64) -> Result<bool, AllocError> {
+    if (self.watchers == 0) { return .Ok(false) }
+    if (!self.memory.regions.at(from.region).holdsLocal) { return self.noteChange(to, size, PLAIN) }
+    if (size > 128) {
+      try self.memory.exposeHeld(from.region)
+      return self.noteChange(to, size, ANY)
+    }
+    // Which of the words are addresses, and of what.
+    for (var i = 0u64; i < size; i += 8) {
+      const bytes: u64 = size - i < 8 ? size - i : 8
+      const value = try self.memory.read(content, Place { .region = from.region, .root = from.root, .low = from.low + i }, @cast<u32>(bytes))
+      const class = try self.classOf(value)
+      try self.noteChange(Place { .region = to.region, .root = to.root, .low = to.low + i }, bytes, class)
+    }
+    return .Ok(true)
+  }
+
+  fn forgetRegion(self: &mut Self, region: u32, isWild: bool, entity: u32, place: u64) -> Result<bool, AllocError> {
+    const what = *self.memory.regions.at(region)
+    if (what.cell == NONE || what.isDead) { return .Ok(false) }
+    const head = try self.memory.startLink(false, isWild, entity, place)
+    self.setHead(region, head)
+    if (isWild) { self.memory.regions.asMutSlice()[region].holdsLocal = true }
+    const all = Place { .region = region, .root = try self.memory.word(0), .low = 0 }
+    return self.noteChange(all, WHOLE, isWild ? ANY : PLAIN)
+  }
+
+  // Unknown code ran: it may have written everything outside and everything exposed.
+  fn forgetExposed(self: &mut Self, entity: u32, place: u64) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self.cells.len(); i++) {
+      const region = *self.cells.at(i)
+      if (region != NONE && self.memory.regions.at(region).isExposed) { try self.forgetRegion(region, true, entity, place) }
+    }
+    return .Ok(true)
+  }
+
+  // Frames.
+  fn planFor(self: &mut Self, function: u32) -> Result<bool, AllocError> {
+    if (*self.planOf.at(function) != NONE) { return .Ok(true) }
+    const plan = try Plan.of(self.cells.allocator(), self.program.function(function), self.program, function)
+    try self.plans.push(plan)
+    self.planOf.asMutSlice()[function] = @cast<u32>(self.plans.len() - 1)
+    return .Ok(true)
+  }
+
+  fn planOfFrame(self: &Self, frame: &Frame) -> &Plan { return self.plans.at(*self.planOf.at(frame.function)) }
+
+  // Runs a function on the `count` lanes from `start`. `path` is dead after it if it never returns.
+  fn enter(
+    self: &mut Self,
+    function: u32,
+    role: FrameRole,
+    target: u32,
+    place: u64,
+    destination: u32,
+    start: usize,
+    count: usize,
+  ) -> Result<bool, AllocError> {
+    const f = self.program.function(function)
+    const depth = self.frames.len()
+    if (depth >= (self.memory.isConcrete ? MOST_CONCRETE_DEPTH : MOST_DEPTH)) { return self.give(.Depth, NONE, place) }
+    try self.planFor(function)
+    const caller = depth == 0 ? NONE : self.frames.asSlice()[depth - 1].site
+    try self.sites.push(Site { .before = caller, .function = function, .place = place })
+    const frame = Frame {
+      .function = function, .role = role, .target = target, .place = place, .destination = destination,
+      .site = @cast<u32>(self.sites.len() - 1), .values = self.values.len(), .slots = self.values.len() + f.valueCount(),
+      .waiting = self.waiting.len(), .cells = self.cells.len(), .arrivals = self.arrivals.len(), .lanes = self.lanes.len(),
+      .live = self.live.len(),
+    }
+    try self.frames.push(frame)
+    if (self.planOfFrame(&frame).isIrregular) { try self.give(.LoopShape, NONE, place) }
+    const blocks = f.blockCount()
+    try self.values.pushRepeated(NONE, f.valueCount() + f.slotCount())
+    try self.waiting.pushRepeated(NONE, blocks + 1)
+    try self.cells.pushRepeated(NONE, f.slotCount())
+    try self.heads.pushRepeated(NONE, f.slotCount())
+    const arguments = f.arguments.asSlice()
+    for (var i = 0usize; i < arguments.len && i < count; i++) {
+      self.values.asMutSlice()[frame.values + arguments[i]] = *self.lanes.at(start + i)
+    }
+
+    const stage = self.stage
+    const turn = self.turn
+    const measure = self.measure
+    self.stage = .Plain
+    try self.send(&frame, 0, none(), 0)
+    try self.runMembers(&frame, 0, false)
+    self.stage = stage
+    self.turn = turn
+    self.measure = measure
+
+    // The end is one more block, whose parameters are the results.
+    const last = *self.waiting.at(frame.waiting + blocks)
+    if (try self.arrive(&frame, @cast<u32>(blocks))) {
+      const end = *self.arrivals.at(last)
+      for (var i = 0usize; i < MOST_LANES; i++) { self.results.at[i] = i < end.count ? *self.lanes.at(end.lanes + i) : NONE }
+    }
+    for (var i = frame.cells; i < self.cells.len(); i++) {
+      const region = *self.cells.at(i)
+      if (region != NONE) { self.memory.regions.asMutSlice()[region].isDead = true }
+    }
+    self.cells.truncate(frame.cells)
+    self.heads.truncate(frame.cells)
+    self.values.truncate(frame.values)
+    self.waiting.truncate(frame.waiting)
+    self.arrivals.truncate(frame.arrivals)
+    self.lanes.truncate(frame.lanes)
+    self.live.truncate(frame.live)
+    _ = self.frames.pop()
+    return .Ok(self.path != DEAD)
+  }
+
+  fn valueOf(self: &mut Self, frame: &Frame, value: u64) -> Result<u32, AllocError> {
+    const known = *self.values.at(frame.values + value)
+    if (known != NONE) { return .Ok(known) }
+    const f = self.program.function(frame.function)
+    const kind = f.kindOf(value)
+    // Only a block that did not run lacks its values, and nothing that runs uses them.
+    if (f.valueRef(value).definition != .Const) { return self.memory.opaque(widthOf(kind), NONE, 0) }
+    const constant = f.constantRef(value)
+    var t = NONE
+    match constant.form {
+      .Bits => { t = try self.memory.terms.constant(widthOf(kind), constant.low, constant.high) },
+      .Link => { t = try self.memory.variable(widthOf(kind), .Opaque, false, NONE, 0) },
+      _ => {
+        const entity = self.program.link(frame.function, constant.symbol)
+        try self.use(entity)
+        const base = try self.memory.symbol(entity)
+        const low = try self.memory.word(constant.low)
+        const address = try self.memory.terms.add(base, low)
+        t = try Arithmetic.resize(&mut self.memory.terms, address, widthOf(kind))
+      },
+    }
+    self.values.asMutSlice()[frame.values + value] = t
+    return .Ok(t)
+  }
+
+  fn setValue(self: &mut Self, frame: &Frame, value: u64, t: u32) { self.values.asMutSlice()[frame.values + value] = t }
+
+  // Control flow.
+  fn takeHeads(self: &mut Self) -> Result<u32, AllocError> {
+    if let .Some(id) = self.free.pop() { return .Ok(id) }
+    try self.pool.push(emptyHeads(self.cells.allocator()))
+    return .Ok(@cast<u32>(self.pool.len() - 1))
+  }
+
+  // Sends the current state along an edge of block `from`, or to the end when `from` is none.
+  fn send(self: &mut Self, frame: &Frame, to: u32, from: u64, edge: usize) -> Result<bool, AllocError> {
+    if (self.path == DEAD) { return .Ok(false) }
+    const heads = try self.takeHeads()
+    var copy = &mut self.pool.asMutSlice()[heads]
+    copy.clear()
+    try copy.pushSlice(self.heads.asSlice())
+    var arrival = Arrival {
+      .block = to, .next = *self.waiting.at(frame.waiting + to), .path = self.path, .heads = heads, .lanes = self.lanes.len(),
+      .count = 0, .live = self.live.len(), .liveCount = 0,
+    }
+    if (from != none()) {
+      const block = self.program.function(frame.function).block(from)
+      if (block.exit == .Return) {
+        const values: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+        for (var i = 0usize; i < MOST_LANES && values[i] != none(); i++) {
+          const t = try self.valueOf(frame, values[i])
+          try self.lanes.push(t)
+        }
+      } else {
+        const arguments = block.edges.at(edge).arguments.asSlice()
+        for (var i = 0usize; i < arguments.len; i++) {
+          const t = try self.valueOf(frame, arguments[i])
+          try self.lanes.push(t)
+        }
+      }
+      arrival.count = self.lanes.len() - arrival.lanes
+      var loop = block.exit == .Return ? 0 : *self.planOfFrame(frame).loopOf.at(from)
+      while (loop != 0 && !self.planOfFrame(frame).contains(loop, *self.planOfFrame(frame).loopOf.at(to))) {
+        const count = self.planOfFrame(frame).loops.at(loop).live.len()
+        for (var i = 0usize; i < count; i++) {
+          const value = *self.planOfFrame(frame).loops.at(loop).live.at(i)
+          const t = *self.values.at(frame.values + value)
+          if (t != NONE) { try self.live.push(Live { .value = value, .term = t }) }
+        }
+        loop = self.planOfFrame(frame).loops.at(loop).parent
+      }
+      arrival.liveCount = self.live.len() - arrival.live
+    }
+    try self.arrivals.push(arrival)
+    self.waiting.asMutSlice()[frame.waiting + to] = @cast<u32>(self.arrivals.len() - 1)
+    return .Ok(true)
+  }
+
+  // Makes the state in which `block` starts the current one. False when nothing gets there.
+  fn arrive(self: &mut Self, frame: &Frame, block: u32) -> Result<bool, AllocError> {
+    const first = *self.waiting.at(frame.waiting + block)
+    if (first == NONE) {
+      self.path = DEAD
+      return .Ok(false)
+    }
+    self.waiting.asMutSlice()[frame.waiting + block] = NONE
+    // Merge the two whose paths parted last until one is left. It stays the first one.
+    while (self.arrivals.at(first).next != NONE) {
+      var into = first
+      var before = first
+      var deepest = 0u32
+      var isFound = false
+      var x = first
+      while (x != NONE) {
+        var previous = x
+        var y = self.arrivals.at(x).next
+        while (y != NONE) {
+          const common = self.paths.commonOf(self.arrivals.at(x).path, self.arrivals.at(y).path)
+          const depth = self.paths.depthOf(common)
+          if (!isFound || depth > deepest) {
+            isFound = true
+            deepest = depth
+            into = x
+            before = previous
+          }
+          previous = y
+          y = self.arrivals.at(y).next
+        }
+        x = self.arrivals.at(x).next
+      }
+      const other = self.arrivals.at(before).next
+      try self.merge(into, other)
+      const after = self.arrivals.at(other).next
+      self.arrivals.asMutSlice()[before].next = after
+    }
+    const arrival = *self.arrivals.at(first)
+    self.path = arrival.path
+    swap(&mut self.heads, &mut self.pool.asMutSlice()[arrival.heads])
+    try self.free.push(arrival.heads)
+    self.arrivals.asMutSlice()[first].heads = NONE
+    while (self.heads.len() < self.cells.len()) { try self.heads.push(NONE) }
+    for (var i = 0usize; i < arrival.liveCount; i++) {
+      const live = *self.live.at(arrival.live + i)
+      self.values.asMutSlice()[frame.values + live.value] = live.term
+    }
+    const f = self.program.function(frame.function)
+    if (block < f.blockCount()) {
+      const parameters = f.block(block).parameters.asSlice()
+      for (var i = 0usize; i < parameters.len && i < arrival.count; i++) {
+        const lane = *self.lanes.at(arrival.lanes + i)
+        self.setValue(frame, parameters[i], lane)
+      }
+    }
+    return .Ok(self.path != DEAD)
+  }
+
+  fn merge(self: &mut Self, into: u32, other: u32) -> Result<bool, AllocError> {
+    const x = *self.arrivals.at(into)
+    const y = *self.arrivals.at(other)
+    const meeting = try self.paths.join(&mut self.memory.terms, x.path, y.path)
+    self.arrivals.asMutSlice()[into].path = meeting.path
+    for (var i = 0usize; i < x.count && i < y.count; i++) {
+      const p = *self.lanes.at(x.lanes + i)
+      const q = *self.lanes.at(y.lanes + i)
+      if (p != q) {
+        self.lanes.asMutSlice()[x.lanes + i] = try self.memory.terms.ite(meeting.guard, p, q)
+      }
+    }
+    const cells = self.cells.len()
+    for (var i = 0usize; i < cells; i++) {
+      // One of them may be from before a region was made.
+      if (i == self.pool.at(x.heads).len()) { try self.pool.asMutSlice()[x.heads].push(NONE) }
+      const p = self.pool.at(x.heads).asSlice()[i]
+      const q = i < self.pool.at(y.heads).len() ? self.pool.at(y.heads).asSlice()[i] : NONE
+      if (p == q) { continue }
+      const start = self.memory.regions.at(*self.cells.at(i)).start
+      const head = try self.memory.join(meeting.guard, p == NONE ? start : p, q == NONE ? start : q)
+      self.pool.asMutSlice()[x.heads].asMutSlice()[i] = head
+    }
+    try self.free.push(y.heads)
+    self.arrivals.asMutSlice()[other].heads = NONE
+    if (y.liveCount == 0) { return .Ok(true) }
+    const start = self.live.len()
+    for (var i = 0usize; i < x.liveCount; i++) {
+      const kept = *self.live.at(x.live + i)
+      try self.live.push(kept)
+    }
+    for (var i = 0usize; i < y.liveCount; i++) {
+      const more = *self.live.at(y.live + i)
+      var at = start
+      while (at < start + x.liveCount && self.live.at(at).value != more.value) { at++ }
+      if (at == start + x.liveCount) {
+        try self.live.push(more)
+      } else if (self.live.at(at).term != more.term) {
+        const known = self.live.at(at).term
+        self.live.asMutSlice()[at].term = try self.memory.terms.ite(meeting.guard, known, more.term)
+      }
+    }
+    self.arrivals.asMutSlice()[into].live = start
+    self.arrivals.asMutSlice()[into].liveCount = self.live.len() - start
+    return .Ok(true)
+  }
+
+  // Takes back every arrival from `mark` on.
+  fn unsend(self: &mut Self, frame: &Frame, mark: usize) -> Result<bool, AllocError> {
+    for (var i = mark; i < self.arrivals.len(); i++) {
+      const arrival = *self.arrivals.at(i)
+      if (arrival.heads != NONE) { try self.free.push(arrival.heads) }
+      var first = *self.waiting.at(frame.waiting + arrival.block)
+      while (first != NONE && first >= mark) { first = self.arrivals.at(first).next }
+      self.waiting.asMutSlice()[frame.waiting + arrival.block] = first
+    }
+    self.arrivals.truncate(mark)
+    return .Ok(true)
+  }
+
+  // Runs the blocks of a loop once, or only those of its contract.
+  fn runMembers(self: &mut Self, frame: &Frame, loop: u32, isContract: bool) -> Result<bool, AllocError> {
+    const count = self.planOfFrame(frame).loops.at(loop).members.len()
+    for (var i = 0usize; i < count; i++) {
+      const block = *self.planOfFrame(frame).loops.at(loop).members.at(i)
+      if (isContract && !*self.planOfFrame(frame).isContract.at(block)) { continue }
+      if (!try self.arrive(frame, block)) { continue }
+      const inner = *self.planOfFrame(frame).loopOf.at(block)
+      if (inner != loop) { try self.runLoop(frame, inner) } else { try self.runBlock(frame, block) }
+    }
+    return .Ok(true)
+  }
+
+  fn runBlock(self: &mut Self, frame: &Frame, at: u32) -> Result<bool, AllocError> {
+    const f = self.program.function(frame.function)
+    const block = f.block(at)
+    var marker = NONE
+    if (!self.planOfFrame(frame).isContract.isEmpty() && *self.planOfFrame(frame).isContract.at(at)) {
+      marker = self.planOfFrame(frame).loops.at(*self.planOfFrame(frame).loopOf.at(at)).marker
+      self.pure++
+    }
+    const instructions = block.instructions.asSlice()
+    for (var i = 0usize; i < instructions.len && self.path != DEAD; i++) {
+      const instruction = f.instructionRef(instructions[i])
+      if (instruction.removed) { continue }
+      try self.execute(frame, f, instruction)
+      if (instructions[i] == marker) {
+        self.pure--
+        marker = NONE
+        // The rest is not part of the contract.
+        if (self.stage == .Entry || self.stage == .Keep) { self.path = DEAD }
+      }
+    }
+    if (marker != NONE) { self.pure-- }
+    if (self.path == DEAD) { return .Ok(false) }
+    self.steps += instructions.len + 1
+    if (self.steps > MOST_STEPS || self.memory.terms.count() > MOST_TERMS) { return self.give(.Steps, NONE, block.place) }
+    const edges = block.edges.asSlice()
+    match block.exit {
+      .Jump => { return self.send(frame, @cast<u32>(edges[0].block), at, 0) },
+      .Return => { return self.send(frame, @cast<u32>(f.blockCount()), at, 0) },
+      .Branch => {
+        const value = try self.valueOf(frame, block.value)
+        const condition = try Arithmetic.isSet(&mut self.memory.terms, value)
+        const opposite = try self.memory.terms.not(condition)
+        const path = self.path
+        try self.assume(condition)
+        try self.send(frame, @cast<u32>(edges[0].block), at, 0)
+        self.path = path
+        try self.assume(opposite)
+        return self.send(frame, @cast<u32>(edges[1].block), at, 1)
+      },
+      .Switch => {
+        const value = try self.valueOf(frame, block.value)
+        const cases = block.cases.asSlice()
+        for (var i = 0usize; i < cases.len; i++) {
+          const wanted = try self.memory.terms.constant(self.memory.terms.widthOf(value), cases[i], 0)
+          const isCase = try self.memory.terms.eq(value, wanted)
+          const isOther = try self.memory.terms.not(isCase)
+          const path = self.path
+          try self.assume(isCase)
+          try self.send(frame, @cast<u32>(edges[i + 1].block), at, i + 1)
+          self.path = path
+          try self.assume(isOther)
+        }
+        return self.send(frame, @cast<u32>(edges[0].block), at, 0)
+      },
+      .Trap => { return self.stop(.Trap, NONE, block.place) },
+      .Unreachable => { return self.stop(.Unreachable, NONE, block.place) },
+      _ => { return self.give(.Jump, NONE, block.place) },
+    }
+  }
+
+  // The program must not get here.
+  fn stop(self: &mut Self, check: Check, entity: u32, place: u64) -> Result<bool, AllocError> {
+    if (self.quiet == 0) { try self.oblige(check, .None, entity, place, FALSE) }
+    self.path = DEAD
+    return .Ok(false)
+  }
+
+  // Loops.
+  fn runLoop(self: &mut Self, frame: &Frame, loop: u32) -> Result<bool, AllocError> {
+    const stage = self.stage
+    const turn = self.turn
+    const measure = self.measure
+    self.measure = NONE
+    const hasContract = self.planOfFrame(frame).loops.at(loop).marker != NONE
+    if (hasContract && self.pure == 0 && !self.memory.isConcrete) {
+      try self.runAnyTurn(frame, loop)
+    } else {
+      try self.runTurns(frame, loop)
+    }
+    self.stage = stage
+    self.turn = turn
+    self.measure = measure
+    return .Ok(true)
+  }
+
+  // Puts the current state in front of the header, with its parameters as they are.
+  fn sendToHeader(self: &mut Self, frame: &Frame, header: u32) -> Result<bool, AllocError> {
+    if (!try self.send(frame, header, none(), 0)) { return .Ok(false) }
+    const parameters = self.program.function(frame.function).block(header).parameters.asSlice()
+    for (var i = 0usize; i < parameters.len; i++) {
+      const t = try self.valueOf(frame, parameters[i])
+      try self.lanes.push(t)
+    }
+    self.arrivals.asMutSlice()[self.arrivals.len() - 1].count = parameters.len
+    return .Ok(true)
+  }
+
+  // Runs one turn after the other for as long as there can be another.
+  fn runTurns(self: &mut Self, frame: &Frame, loop: u32) -> Result<bool, AllocError> {
+    const header = self.planOfFrame(frame).loops.at(loop).header
+    const place = self.program.function(frame.function).block(header).startPlace
+    self.stage = .Plain
+    var unsure = 0u32
+    for (var turn = 0u32; self.path != DEAD; turn++) {
+      const path = self.path
+      self.turn = turn
+      try self.sendToHeader(frame, header)
+      try self.runMembers(frame, loop, false)
+      if (!try self.arrive(frame, header)) { break }
+      if (self.path == path || self.memory.isConcrete) { continue }
+      unsure++
+      if (unsure > MOST_TURNS) { return self.give(.Loop, NONE, place) }
+      const next = self.path
+      const answer = try self.ask(next, TRUE)
+      if (answer == .Unsat) {
+        self.path = DEAD
+      } else if (answer == .Unknown) {
+        return self.give(.Loop, NONE, place)
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn includes(self: &Self, changes: &[Change], c: &Change) -> bool {
+    for (var i = 0usize; i < changes.len; i++) {
+      const known = &changes[i]
+      if (known.region != c.region || (known.class != ANY && known.class != c.class)) { continue }
+      if (known.size == WHOLE) { return true }
+      if (known.root == c.root && c.size != WHOLE && c.low - known.low < known.size && known.size - (c.low - known.low) >= c.size) { return true }
+    }
+    return false
+  }
+
+  // Makes `changes` cover `c` as well. Terms from `fresh` on differ from turn to turn.
+  fn include(self: &mut Self, changes: &mut Vec<Change>, c: &Change, fresh: u32) -> Result<bool, AllocError> {
+    var all = *c
+    if (all.size == WHOLE || all.root >= fresh) { all.size = WHOLE }
+    var i = 0usize
+    while (i < changes.len()) {
+      const known = *changes.at(i)
+      if (known.region != all.region) {
+        i++
+        continue
+      }
+      if (known.size != WHOLE && all.size != WHOLE && known.root == all.root) {
+        const isApart = all.low - known.low >= known.size && known.low - all.low >= all.size
+        if (isApart) {
+          i++
+          continue
+        }
+        const isLater = all.low - known.low < known.size
+        const low = isLater ? known.low : all.low
+        const end = known.low + known.size - low
+        const otherEnd = all.low + all.size - low
+        all.low = low
+        all.size = end > otherEnd ? end : otherEnd
+      } else {
+        all.size = WHOLE
+      }
+      all.class = try self.joinClasses(all.class, known.class)
+      _ = changes.swapRemove(i)
+      // The range grew, so the ones before may touch it now.
+      i = 0
+    }
+    // An address needs all its bytes in one piece.
+    if (all.class >= REGIONS && all.size != 8) { all.class = try self.joinClasses(all.class, ANY) }
+    return changes.push(all)
+  }
+
+  // A value that some earlier turn may have left.
+  fn anyValue(self: &mut Self, width: u32, class: u32, place: u64) -> Result<u32, AllocError> {
+    const value = try self.memory.variable(width, .Opaque, class == ANY, LOOP, place)
+    if (class < REGIONS) { return .Ok(value) }
+    return self.memory.terms.add(self.memory.regions.at(class - REGIONS).base, value)
+  }
+
+  fn forgetChanges(self: &mut Self, changes: &mut Vec<Change>, place: u64) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < changes.len(); i++) {
+      var c = *changes.at(i)
+      const region = *self.memory.regions.at(c.region)
+      const at = Place { .region = c.region, .root = c.root, .low = c.low }
+      // The first turn finds what was there before the loop.
+      if (c.size == WHOLE) {
+        if (region.holdsLocal && c.class != ANY) { try self.memory.exposeHeld(c.region) }
+        c.class = try self.joinClasses(c.class, region.holdsLocal ? ANY : PLAIN)
+      } else {
+        for (var o = 0u64; o < c.size && region.holdsLocal && c.class != ANY; o += 8) {
+          const bytes: u64 = c.size - o < 8 ? c.size - o : 8
+          const head = self.headOf(c.region)
+          const old = try self.memory.read(head, Place { .region = c.region, .root = c.root, .low = c.low + o }, @cast<u32>(bytes))
+          const class = try self.classOf(old)
+          c.class = try self.joinClasses(c.class, class)
+        }
+        if (!region.holdsLocal) { c.class = try self.joinClasses(c.class, PLAIN) }
+      }
+      changes.asMutSlice()[i] = c
+      try self.noteChange(at, c.size, c.class)
+      if (c.size == WHOLE) {
+        try self.forgetRegion(c.region, c.class == ANY, LOOP, place)
+        continue
+      }
+      const before = self.headOf(c.region)
+      var head = before
+      if (c.class >= REGIONS) {
+        const value = try self.anyValue(64, c.class, place)
+        head = try self.memory.store(before, at, 8, value)
+        try self.memory.hold(c.region, value)
+      } else {
+        head = try self.memory.forget(before, at, c.size, c.class == ANY, LOOP, place)
+        if (c.class == ANY) { self.memory.regions.asMutSlice()[c.region].holdsLocal = true }
+      }
+      self.setHead(c.region, head)
+    }
+    return .Ok(true)
+  }
+
+  // Finds stores of the loop whose address is known before it, so that the first round finds less.
+  fn predict(self: &mut Self, frame: &Frame, loop: u32, changes: &mut Vec<Change>, fresh: u32) -> Result<bool, AllocError> {
+    const f = self.program.function(frame.function)
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const inner = *self.planOfFrame(frame).loopOf.at(b)
+      if (inner == 0 || !self.planOfFrame(frame).contains(loop, inner)) { continue }
+      const instructions = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < instructions.len; i++) {
+        const instruction = f.instructionRef(instructions[i])
+        const operands = f.operandsOfInst(instruction)
+        var address = none()
+        var low = 0u64
+        var size = 0u64
+        match instruction.operation {
+          .Store { offset, .. } => {
+            address = operands[1]
+            low = offset
+            size = f.kindOf(operands[0]).storeSize()
+          },
+          .CopyBytes { size: bytes, .. } => {
+            address = operands[0]
+            size = bytes
+          },
+          .Fill { size: bytes, .. } => {
+            address = operands[0]
+            size = bytes
+          },
+          _ => { continue },
+        }
+        // Back to an address from before the loop.
+        while (f.valueRef(address).definition == .InstResult) {
+          const maker = f.instructionRef(f.valueRef(address).owner)
+          if (!self.planOfFrame(frame).contains(loop, *self.planOfFrame(frame).loopOf.at(maker.block))) { break }
+          const offset = match maker.operation { .Offset { offset } => offset, _ => { break } }
+          low += offset
+          address = f.operandsOfInst(maker)[0]
+        }
+        const known = *self.values.at(frame.values + address)
+        const isBefore = f.valueRef(address).definition != .Parameter || !self.planOfFrame(frame).contains(loop, *self.planOfFrame(frame).loopOf.at(f.valueRef(address).owner))
+        if (known == NONE || known >= fresh || !isBefore || size == 0) { continue }
+        if (f.valueRef(address).definition == .InstResult) {
+          const maker = f.instructionRef(f.valueRef(address).owner)
+          if (self.planOfFrame(frame).contains(loop, *self.planOfFrame(frame).loopOf.at(maker.block))) { continue }
+        }
+        const more = try self.memory.word(low)
+        const whole = try self.memory.terms.add(known, more)
+        const at = try self.memory.locate(whole)
+        if (at.region == NONE || at.region == OUTSIDE || self.memory.regions.at(at.region).cell == NONE) { continue }
+        // Word by word, since each may be an address or not.
+        const step = size > 128 ? size : 8u64
+        for (var o = 0u64; o < size; o += step) {
+          const change = Change {
+            .region = at.region, .root = at.root, .low = at.low + o, .size = size - o < step ? size - o : step, .class = UNSEEN
+          }
+          try self.include(changes, &change, NONE)
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  // Runs one turn from a state that stands for the start of every turn: everything that any turn
+  // changes is unknown but for the invariants.
+  fn runAnyTurn(self: &mut Self, frame: &Frame, loop: u32) -> Result<bool, AllocError> {
+    const a = self.cells.allocator()
+    const f = self.program.function(frame.function)
+    const header = self.planOfFrame(frame).loops.at(loop).header
+    const place = f.block(header).startPlace
+    const parameters = f.block(header).parameters.asSlice()
+    const path = self.path
+    var heads = emptyHeads(a)
+    try heads.pushSlice(self.heads.asSlice())
+    var first = Vec<u32>.new(a)
+    var classes = Vec<u32>.new(a)
+    for (var i = 0usize; i < parameters.len; i++) {
+      const t = try self.valueOf(frame, parameters[i])
+      const class = try self.classOf(t)
+      try first.push(t)
+      try classes.push(class)
+    }
+
+    self.stage = .Entry
+    const arrivals = self.arrivals.len()
+    try self.sendToHeader(frame, header)
+    try self.runMembers(frame, loop, true)
+    try self.unsend(frame, arrivals)
+
+    var changes = Vec<Change>.new(a)
+    const fresh = self.memory.terms.count()
+    try self.predict(frame, loop, &mut changes, fresh)
+    const obligations = self.obligations.len()
+    const simple = self.simple
+    const cells = heads.len()
+    self.watchers++
+    var isStable = false
+    for (var round = 0u32; !isStable; round++) {
+      if (round == MOST_ROUNDS) {
+        self.watchers--
+        self.path = path
+        return self.give(.LoopShape, NONE, place)
+      }
+      self.obligations.truncate(obligations)
+      self.simple = simple
+      self.path = path
+      self.heads.clear()
+      try self.heads.pushSlice(heads.asSlice())
+      for (var i = 0usize; i < parameters.len; i++) { self.setValue(frame, parameters[i], *first.at(i)) }
+      try self.forgetChanges(&mut changes, place)
+      for (var i = 0usize; i < parameters.len; i++) {
+        const t = try self.anyValue(widthOf(f.kindOf(parameters[i])), *classes.at(i), place)
+        self.setValue(frame, parameters[i], t)
+      }
+      const exposures = self.memory.exposures
+      const mark = self.changes.len()
+      self.stage = .Assume
+      self.measure = NONE
+      try self.sendToHeader(frame, header)
+      try self.runMembers(frame, loop, false)
+
+      // Did it change only what was unknown?
+      isStable = self.memory.exposures == exposures
+      const count = self.changes.len()
+      for (var i = mark; i < count; i++) {
+        var change = *self.changes.at(i)
+        // Slots of functions called in the loop are gone.
+        const region = *self.memory.regions.at(change.region)
+        if (region.isDead || region.cell >= cells) { continue }
+        if (change.root >= fresh) { change.size = WHOLE }
+        if (self.includes(changes.asSlice(), &change)) { continue }
+        isStable = false
+        try self.include(&mut changes, &change, fresh)
+      }
+      var latch = *self.waiting.at(frame.waiting + header)
+      while (latch != NONE) {
+        const arrival = *self.arrivals.at(latch)
+        for (var i = 0usize; i < parameters.len; i++) {
+          const lane = *self.lanes.at(arrival.lanes + i)
+          const known = *classes.at(i)
+          const class = try self.classOf(lane)
+          if (class == known || known == ANY) { continue }
+          isStable = false
+          classes.asMutSlice()[i] = try self.joinClasses(class, known)
+        }
+        latch = arrival.next
+      }
+      if (self.memory.exposures != exposures) { isStable = false }
+      if (!isStable) {
+        try self.unsend(frame, arrivals)
+        // Loops around this one still have to hear of what it changed.
+        if (self.watchers == 1) { self.changes.truncate(mark) }
+      }
+    }
+    self.watchers--
+    if (self.watchers == 0) { self.changes.clear() }
+
+    if (self.measure == NONE) { self.isPartial = true }
+    if (try self.arrive(frame, header)) {
+      self.stage = .Keep
+      const end = self.arrivals.len()
+      try self.sendToHeader(frame, header)
+      try self.runMembers(frame, loop, true)
+      try self.unsend(frame, end)
+    }
+    self.path = DEAD
+    return .Ok(true)
+  }
+
+  // Calls.
+  fn setResults(self: &mut Self, frame: &Frame, instruction: &Instruction, lanes: Lanes) -> Result<bool, AllocError> {
+    const kinds: [4]Kind = {
+      instruction.kind, instruction.secondKind, instruction.thirdKind, instruction.fourthKind
+    }
+    const count = instruction.resultCount()
+    for (var i = 0usize; i < count; i++) {
+      if (kinds[i].isVector()) { return self.give(.Vector, NONE, instruction.place) }
+      const width = widthOf(kinds[i])
+      const lane = lanes.at[i]
+      const t = lane == NONE ? try self.memory.opaque(width, NONE, instruction.place)
+      : try Arithmetic.resize(&mut self.memory.terms, lane, width)
+      self.setValue(frame, instruction.result + i, t)
+    }
+    return .Ok(true)
+  }
+
+  // Results that nothing is known about.
+  fn setUnknown(self: &mut Self, frame: &Frame, instruction: &Instruction, entity: u32) -> Result<bool, AllocError> {
+    const kinds: [4]Kind = {
+      instruction.kind, instruction.secondKind, instruction.thirdKind, instruction.fourthKind
+    }
+    var lanes = noLanes()
+    for (var i = 0usize; i < instruction.resultCount(); i++) {
+      lanes.at[i] = try self.memory.opaque(widthOf(kinds[i]), entity, instruction.place)
+    }
+    return self.setResults(frame, instruction, lanes)
+  }
+
+  fn call(self: &mut Self, frame: &Frame, instruction: &Instruction, entity: u32) -> Result<bool, AllocError> {
+    const f = self.program.function(frame.function)
+    const operands = f.operandsOfInst(instruction)
+    const what = self.program.entity(entity)
+    const place = instruction.place
+    match what.role {
+      .Ordinary => {},
+      .DropGlue => {
+        // The values a contract makes for itself are not the program's to destroy.
+        if (frame.role != .Body) { return .Ok(true) }
+      },
+      .Param => { return self.describe(frame, f, operands[0], what.name, entity) },
+      .Dyn => {
+        self.announced = what.contract
+        return .Ok(true)
+      },
+      .Abort => { return self.stop(.Trap, entity, place) },
+      .Exit => {
+        if (self.pure != 0) { return self.give(.Impure, entity, place) }
+        self.path = DEAD
+        return .Ok(true)
+      },
+      .CopiesBytes | .FillsBytes => {
+        if (what.function == NONE && operands.len == 3) {
+          const to = try self.valueOf(frame, operands[0])
+          const second = try self.valueOf(frame, operands[1])
+          const length = try self.valueOf(frame, operands[2])
+          if (what.role == .CopiesBytes) {
+            try self.copyLength(to, second, length, place)
+          } else {
+            const byte = try self.memory.terms.extract(second, 0, 8)
+            try self.fillLength(to, byte, length, place)
+          }
+          if (instruction.resultCount() == 1) { self.setValue(frame, instruction.result, to) }
+          return .Ok(true)
+        }
+      },
+      .Reads => { if (what.function == NONE) { return self.setUnknown(frame, instruction, entity) } },
+      _ => { return self.mark(frame, f, instruction, what.role) },
+    }
+    try self.use(entity)
+    const start = self.lanes.len()
+    for (var i = 0usize; i < operands.len; i++) {
+      if (f.kindOf(operands[i]).isVector()) { return self.give(.Vector, NONE, place) }
+      const t = try self.valueOf(frame, operands[i])
+      try self.lanes.push(t)
+    }
+    try self.callEntity(frame, instruction, entity, start, operands.len)
+    self.lanes.truncate(start)
+    return .Ok(true)
+  }
+
+  fn callEntity(self: &mut Self, frame: &Frame, instruction: &Instruction, entity: u32, start: usize, count: usize) -> Result<bool, AllocError> {
+    const what = self.program.entity(entity)
+    const place = instruction.place
+    if (frame.role != .Body && entity == frame.target) { return self.callTarget(frame, instruction, start, count) }
+    const hasContract = what.contract != NONE && self.program.entity(what.contract).function != NONE
+    if (hasContract && self.pure == 0) { return self.useContract(frame, instruction, what.contract, entity, start, count) }
+    if (what.function == NONE) { return self.callUnknown(frame, instruction, entity, start, count) }
+    if (!self.memory.isConcrete) {
+      for (var i = 0usize; i < self.frames.len(); i++) {
+        const other = self.frames.at(i)
+        if (other.role == .Body && other.function == what.function) { return self.give(.Recursion, entity, place) }
+      }
+    }
+    if (!try self.enter(what.function, .Body, NONE, place, NONE, start, count)) { return .Ok(false) }
+    return self.setResults(frame, instruction, self.results)
+  }
+
+  // Code that is not part of the program, or not known.
+  fn callUnknown(self: &mut Self, frame: &Frame, instruction: &Instruction, entity: u32, start: usize, count: usize) -> Result<bool, AllocError> {
+    if (self.pure != 0) { return self.give(.OpaqueInContract, entity, instruction.place) }
+    for (var i = 0usize; i < count; i++) { try self.memory.expose(*self.lanes.at(start + i)) }
+    try self.forgetExposed(entity, instruction.place)
+    return self.setUnknown(frame, instruction, entity)
+  }
+
+  fn callIndirect(self: &mut Self, frame: &Frame, f: &SsaFunction, instruction: &Instruction) -> Result<bool, AllocError> {
+    const operands = f.operandsOfInst(instruction)
+    const announced = self.announced
+    self.announced = NONE
+    const start = self.lanes.len()
+    for (var i = 0usize; i < operands.len; i++) {
+      if (f.kindOf(operands[i]).isVector()) { return self.give(.Vector, NONE, instruction.place) }
+      const t = try self.valueOf(frame, operands[i])
+      try self.lanes.push(t)
+    }
+    const callee = *self.lanes.at(start)
+    var entity = NONE
+    if (self.memory.terms.isVariable(callee) && self.memory.originOf(callee).source == .Symbol) { entity = self.memory.originOf(callee).owner }
+    const hasContract = announced != NONE && self.program.entity(announced).function != NONE
+    if (frame.role == .Use && frame.target == NONE) {
+      try self.callTarget(frame, instruction, start + 1, operands.len - 1)
+    } else if (entity != NONE && self.program.entity(entity).function != NONE) {
+      try self.use(entity)
+      try self.callEntity(frame, instruction, entity, start + 1, operands.len - 1)
+    } else if (hasContract && self.pure == 0) {
+      try self.useContract(frame, instruction, announced, NONE, start + 1, operands.len - 1)
+    } else {
+      try self.callUnknown(frame, instruction, entity, start + 1, operands.len - 1)
+    }
+    self.lanes.truncate(start)
+    return .Ok(true)
+  }
+
+  // The call of its function in a contract.
+  fn callTarget(self: &mut Self, frame: &Frame, instruction: &Instruction, start: usize, count: usize) -> Result<bool, AllocError> {
+    const place = instruction.place
+    self.calls++
+    if (self.calls > 1) { return self.give(.SelfCall, frame.target, place) }
+    const function = frame.target == NONE ? NONE : self.program.entity(frame.target).function
+    if (frame.role == .Prove || (self.memory.isConcrete && function != NONE)) {
+      if (function == NONE) { return self.give(.Contract, frame.target, place) }
+      const pure = self.pure
+      const quiet = self.quiet
+      self.pure = 0
+      self.quiet = 0
+      if (try self.enter(function, .Body, NONE, place, NONE, start, count) && frame.destination != NONE) {
+        // On numbers, a used contract runs its function as well.
+        const result = *self.lanes.at(start)
+        const at = try self.memory.locate(result)
+        if (at.region != NONE) {
+          const size = self.memory.regions.at(at.region).size
+          try self.copy(frame.destination, result, size, NONE, place)
+        }
+      }
+      self.pure = pure
+      self.quiet = quiet
+      if (frame.role == .Prove) { self.returned = self.path }
+      self.promised = self.results
+      return self.path != DEAD ? self.setResults(frame, instruction, self.results) : .Ok(false)
+    }
+    var summary = Summary { .isDone = true, .other = true, .arguments = 0 }
+    if (function != NONE) { summary = try self.summaryOf(function) }
+    const isWild = self.mayReturnAddress(frame.function)
+    const writes = summary.other || summary.arguments != 0
+    // From here on this is the call itself, not the contract.
+    const pure = self.pure
+    self.pure = 0
+    const first: usize = frame.destination == NONE ? 0 : 1
+    if (writes || isWild) {
+      for (var i = first; i < count; i++) { try self.memory.expose(*self.lanes.at(start + i)) }
+    }
+    if (summary.other) { try self.forgetExposed(frame.target, frame.place) }
+    for (var i = first; i < count && i < 64; i++) {
+      if (((summary.arguments >> i) & 1) == 0) { continue }
+      const address = *self.lanes.at(start + i)
+      if (!try self.memory.aim(address)) {
+        try self.forgetExposed(frame.target, frame.place)
+        continue
+      }
+      for (var t = 0usize; t < self.memory.targets.len(); t++) {
+        const region = self.memory.targets.at(t).at.region
+        try self.forgetRegion(region, true, frame.target, frame.place)
+      }
+    }
+    if (frame.destination != NONE) {
+      const result = *self.lanes.at(start)
+      const at = try self.memory.locate(result)
+      if (at.region == NONE || self.memory.regions.at(at.region).kind != .Slot || self.memory.regions.at(at.region).size == WHOLE) {
+        self.pure = pure
+        return self.give(.Contract, frame.target, frame.place)
+      }
+      try self.forgetRegion(at.region, isWild, frame.target, frame.place)
+      const size = self.memory.regions.at(at.region).size
+      try self.copy(frame.destination, result, size, NONE, frame.place)
+    }
+    const kinds: [4]Kind = {
+      instruction.kind, instruction.secondKind, instruction.thirdKind, instruction.fourthKind
+    }
+    for (var i = 0usize; i < MOST_LANES; i++) {
+      const isLane = i < instruction.resultCount()
+      self.promised.at[i] = isLane ? try self.memory.variable(widthOf(kinds[i]), .Opaque, isWild, frame.target, frame.place) : NONE
+    }
+    self.pure = pure
+    return self.setResults(frame, instruction, self.promised)
+  }
+
+  // Whether the result that a contract talks about can hold an address.
+  fn mayReturnAddress(self: &Self, contract: u32) -> bool {
+    const f = self.program.function(contract)
+    var isKnown = false
+    for (var i = 0usize; i < f.symbolCount(); i++) {
+      if (!startsWith(f.symbolName(i), "__silk_verify_param:result:")) { continue }
+      isKnown = true
+      var shape = Shape.of(f.symbolName(i))
+      while let .Some(leaf) = shape.next() {
+        const isPlain = leaf.kind == 'u' || leaf.kind == 's' || leaf.kind == 'b' || leaf.kind == 't' || leaf.kind == 'l'
+        if (!isPlain) { return true }
+      }
+    }
+    return !isKnown
+  }
+
+  // Replaces a call by the contract of what it calls. `target` is `NONE` for an interface method.
+  fn useContract(
+    self: &mut Self,
+    frame: &Frame,
+    instruction: &Instruction,
+    contract: u32,
+    target: u32,
+    start: usize,
+    count: usize,
+  ) -> Result<bool, AllocError> {
+    const place = instruction.place
+    const function = self.program.entity(contract).function
+    const f = self.program.function(function)
+    try self.use(contract)
+    if (target == NONE || self.program.entity(target).function == NONE) { self.isConditional = true }
+    const arguments = f.arguments.asSlice()
+    const hasReturn = arguments.len != 0 && f.isReturnAddress(arguments[0])
+    // A contract takes what its function takes, but may return less. The call of an interface method
+    // does not pass the table of methods.
+    const wanted = arguments.len - (hasReturn ? 1 : 0) - (target == NONE ? 1 : 0)
+    if (count != wanted && count != wanted + 1) { return self.give(.Contract, target, place) }
+    const first = count - wanted
+    const cells = self.cells.len()
+    const lanes = self.lanes.len()
+    if (hasReturn) {
+      const region = try self.addRegion(.Slot, WHOLE, 1, false)
+      try self.lanes.push(self.memory.regions.at(region).base)
+    }
+    for (var i = first; i < count; i++) {
+      const lane = *self.lanes.at(start + i)
+      try self.lanes.push(lane)
+      if (i == first && target == NONE) {
+        const table = try self.memory.variable(64, .Opaque, false, NONE, place)
+        try self.lanes.push(table)
+      }
+    }
+    const calls = self.calls
+    self.calls = 0
+    self.pure++
+    self.quiet++
+    try self.enter(function, .Use, target, place, first == 1 ? *self.lanes.at(start) : NONE, lanes, arguments.len)
+    self.quiet--
+    self.pure--
+    const isCalled = self.calls == 1
+    self.calls = calls
+    if (hasReturn) {
+      self.cells.truncate(cells)
+      self.heads.truncate(cells)
+    }
+    self.lanes.truncate(lanes)
+    if (self.path == DEAD) { return .Ok(false) }
+    if (!isCalled) { return self.give(.Contract, target, place) }
+    return self.setResults(frame, instruction, self.promised)
+  }
+
+  // What memory `function` may write that is not its own.
+  fn summaryOf(self: &mut Self, function: u32) -> Result<Summary, AllocError> {
+    const known = *self.summaries.at(function)
+    if (known.isDone) { return .Ok(known) }
+    // Until it is known, a recursive call may write anything.
+    self.summaries.asMutSlice()[function] = Summary { .isDone = true, .other = true, .arguments = 0 }
+    const f = self.program.function(function)
+    var summary = Summary { .isDone = true, .other = false, .arguments = 0 }
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const instructions = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < instructions.len && !summary.other; i++) {
+        const instruction = f.instructionRef(instructions[i])
+        const operands = f.operandsOfInst(instruction)
+        match instruction.operation {
+          .Store { .. } => { self.addWrite(f, function, operands[1], &mut summary) },
+          .CopyBytes { .. } | .Fill { .. } | .CopyCounted | .CopyLong | .FillCounted => { self.addWrite(f, function, operands[0], &mut summary) },
+          .Call { symbol, .. } => {
+            const what = self.program.entity(self.program.link(function, symbol))
+            if (what.function != NONE) {
+              const inner = try self.summaryOf(what.function)
+              if (inner.other) { summary.other = true }
+              for (var o = 0usize; o < operands.len && o < 64; o++) {
+                if (((inner.arguments >> o) & 1) != 0) { self.addWrite(f, function, operands[o], &mut summary) }
+              }
+            } else if (what.role == .CopiesBytes || what.role == .FillsBytes) {
+              self.addWrite(f, function, operands[0], &mut summary)
+            } else if (what.role == .Ordinary || what.role == .DropGlue) {
+              summary.other = true
+            }
+          },
+          _ => {
+            const isRead = match instruction.operation { .Load { .. } => true, .SlotStart { .. } => true, .SlotEnd { .. } => true, _ => false }
+            if (instruction.operation.hasSideEffects() && !isRead) { summary.other = true }
+          },
+        }
+      }
+    }
+    self.summaries.asMutSlice()[function] = summary
+    return .Ok(summary)
+  }
+
+  fn addWrite(self: &Self, f: &SsaFunction, function: u32, address: u64, summary: &mut Summary) {
+    var at = address
+    for (var steps = 0u32; steps < 64; steps++) {
+      const made = *f.valueRef(at)
+      match made.definition {
+        .Argument => {
+          if (f.isReturnAddress(at)) { return }
+          if (made.owner >= 64) { summary.other = true } else { summary.arguments |= 1u64 << made.owner }
+          return
+        },
+        .Const => {
+          const constant = f.constantRef(at)
+          const isOwn = constant.form != .Bits && startsWith(f.symbolName(constant.symbol), "__silk_")
+          if (!isOwn) { summary.other = true }
+          return
+        },
+        .InstResult => {
+          const maker = f.instructionRef(made.owner)
+          match maker.operation {
+            .SlotAddress { .. } => { return },
+            .Offset { .. } | .Index { .. } => { at = f.operandsOfInst(maker)[0] },
+            .Load { offset, .. } => {
+              const stored = onlyStore(f, f.operandsOfInst(maker)[0], offset)
+              if (stored == none()) {
+                summary.other = true
+                return
+              }
+              at = stored
+            },
+            _ => {
+              summary.other = true
+              return
+            },
+          }
+        },
+        _ => {
+          summary.other = true
+          return
+        },
+      }
+    }
+    summary.other = true
+  }
+
+  // Contracts.
+  fn mark(self: &mut Self, frame: &Frame, f: &SsaFunction, instruction: &Instruction, role: Role) -> Result<bool, AllocError> {
+    const operands = f.operandsOfInst(instruction)
+    const place = instruction.place
+    const first = try self.valueOf(frame, operands[0])
+    if (instruction.resultCount() == 1) { self.setValue(frame, instruction.result, first) }
+    match role {
+      .Bounds => {
+        const length = try self.valueOf(frame, operands[1])
+        const isBelow = try self.memory.terms.ult(first, length)
+        return self.demand(.Bounds, place, isBelow)
+      },
+      .Range => {
+        const high = try self.valueOf(frame, operands[1])
+        const length = try self.valueOf(frame, operands[2])
+        const isOrdered = try self.memory.terms.ule(first, high)
+        const isInside = try self.memory.terms.ule(high, length)
+        const both = try self.memory.terms.and(isOrdered, isInside)
+        return self.demand(.Range, place, both)
+      },
+      .Decreases => {
+        const before = self.measure
+        const isLater = self.stage == .Keep || (self.memory.isConcrete && self.turn != 0)
+        self.measure = first
+        if (!isLater || before == NONE) { return .Ok(true) }
+        const isLess = try self.memory.terms.ult(first, before)
+        return self.demand(.Decreases, place, isLess)
+      },
+      _ => {},
+    }
+    const flag = try Arithmetic.isSet(&mut self.memory.terms, first)
+    if (role == .Invariant) {
+      if (instruction.resultCount() == 1) {
+        const one = try self.memory.terms.constant(widthOf(instruction.kind), 1, 0)
+        self.setValue(frame, instruction.result, one)
+      }
+      match self.stage {
+        .Assume => { return self.assume(flag) },
+        .Entry => { return self.demand(.Entry, place, flag) },
+        .Keep => { return self.demand(.Kept, place, flag) },
+        // In a contract a loop runs turn by turn, and its invariant adds nothing.
+        .Plain => {
+          return self.memory.isConcrete ? self.demand(self.turn == 0 ? .Entry : .Kept, place, flag) : .Ok(true)
+        },
+      }
+    }
+    if (role == .Requires && frame.role == .Prove) {
+      try self.assume(flag)
+      self.assumed = self.path
+      return .Ok(true)
+    }
+    if (role == .Requires && frame.role == .Use) { return self.oblige(.Requires, .None, frame.target, frame.place, flag) }
+    if (role == .Ensures && frame.role == .Prove) { return self.demand(.Ensures, place, flag) }
+    if (role != .Ensures || frame.role != .Use) { return self.give(.Contract, NONE, place) }
+    // On numbers the result is the real one, whatever its contract says.
+    return self.memory.isConcrete ? .Ok(true) : self.assume(flag)
+  }
+
+  // What the type of a leaf says about its value.
+  fn typeFact(self: &mut Self, leaf: &Leaf, value: u32, element: u64) -> Result<u32, AllocError> {
+    const width = leaf.bytes * 8
+    if (leaf.kind == 'b') {
+      const one = try self.memory.terms.constant(width, 1, 0)
+      return self.memory.terms.ule(value, one)
+    }
+    if (leaf.kind == 't') {
+      if (width < 64 && leaf.count >> width != 0) { return .Ok(TRUE) }
+      const count = try self.memory.terms.constant(width, leaf.count, 0)
+      return self.memory.terms.ult(value, count)
+    }
+    if (leaf.kind == 'r' || leaf.kind == 'm') {
+      const zero = try self.memory.word(0)
+      const isAbove = try self.memory.terms.ult(zero, value)
+      if (leaf.count == 0) { return .Ok(isAbove) }
+      const end = try self.memory.word(0 - leaf.count)
+      const isBelow = try self.memory.terms.ule(value, end)
+      return self.memory.terms.and(isAbove, isBelow)
+    }
+    if (leaf.kind == 'l' && element != 0) {
+      // No object is larger than half the address space.
+      const most = try self.memory.word((~0u64 >> 1) / element)
+      return self.memory.terms.ule(value, most)
+    }
+    return .Ok(TRUE)
+  }
+
+  // Facts about a parameter of a contract, or about the result of a call it stands for.
+  fn describe(self: &mut Self, frame: &Frame, f: &SsaFunction, operand: u64, symbol: &'a [u8], entity: u32) -> Result<bool, AllocError> {
+    if (frame.role == .Body) { return .Ok(true) }
+    var shape = Shape.of(symbol)
+    const isResult = shape.name.len == 6 && startsWith(shape.name, "result")
+    if (isResult != (frame.role == .Use)) { return .Ok(true) }
+    var address = try self.valueOf(frame, operand)
+    if (!isResult && f.valueRef(operand).definition == .Argument) {
+      // Passed by address: a copy of its own.
+      var end = 0u64
+      var all = shape
+      while let .Some(leaf) = all.next() {
+        const last = leaf.offset + (leaf.kind == 'o' ? leaf.count : leaf.bytes)
+        if (last > end) { end = last }
+      }
+      const region = try self.addRegion(.Exclusive, end == 0 ? WHOLE : end, 1, false)
+      address = self.memory.regions.at(region).base
+      self.setValue(frame, operand, address)
+    }
+    const pure = self.pure
+    self.pure = 0
+    var element = 0u64
+    var index = 0u32
+    while let .Some(leaf) = shape.next() {
+      const id = index
+      index++
+      if (leaf.bytes == 0) { continue }
+      const more = try self.memory.word(leaf.offset)
+      const at = try self.memory.terms.add(address, more)
+      var guard = TRUE
+      if (leaf.isGuarded) {
+        const bytes = shape.tagBytes(leaf.guardOffset)
+        if (bytes == 0) { continue }
+        const tagOffset = try self.memory.word(leaf.guardOffset)
+        const tagAt = try self.memory.terms.add(address, tagOffset)
+        const tag = try self.load(tagAt, bytes, 0)
+        const wanted = try self.memory.terms.constant(bytes * 8, leaf.guardValue, 0)
+        guard = try self.memory.terms.eq(tag, wanted)
+      }
+      var value = try self.load(at, leaf.bytes, 0)
+      if (!isResult && (leaf.kind == 'm' || leaf.kind == 'x')) {
+        // An exclusive reference that nobody else can have: its target is a region of its own.
+        const place = try self.memory.locate(address)
+        const isOwn = place.region != NONE && place.region != OUTSIDE
+        if (isOwn && guard != FALSE) {
+          const isSlice = leaf.kind == 'x'
+          const region = try self.addRegion(.Exclusive, isSlice || leaf.count == 0 ? WHOLE : leaf.count, 1, isSlice)
+          value = try self.memory.terms.ite(guard, self.memory.regions.at(region).base, value)
+          try self.store(at, 8, value, 0)
+        }
+      } else {
+        const fact = try self.typeFact(&leaf, value, element)
+        const holds = try self.memory.terms.implies(guard, fact)
+        if (isResult) { try self.assume(holds) } else if (!self.memory.isConcrete) { try self.memory.addFact(holds) }
+      }
+      element = leaf.kind == 'n' || leaf.kind == 'x' ? leaf.count : 0
+      if (!isResult) {
+        try self.shown.push(Shown { .entity = entity, .leaf = id, .value = guard == FALSE ? NONE : value })
+      }
+    }
+    self.pure = pure
+    return .Ok(true)
+  }
+
+  // Instructions.
+  fn copyLength(self: &mut Self, to: u32, from: u32, length: u32, place: u64) -> Result<bool, AllocError> {
+    if (self.memory.terms.isConst(length)) { return self.copy(to, from, self.memory.terms.constLow(length), NONE, place) }
+    return self.copy(to, from, 0, length, place)
+  }
+
+  fn fillLength(self: &mut Self, to: u32, byte: u32, length: u32, place: u64) -> Result<bool, AllocError> {
+    if (self.memory.terms.isConst(length)) { return self.fill(to, self.memory.terms.constLow(length), NONE, byte, place) }
+    return self.fill(to, 0, length, byte, place)
+  }
+
+  // The result of an operation without a model: unknown, but the same for the same operands.
+  fn guess(self: &mut Self, code: u32, width: u32, x: u32, y: u32, z: u32) -> Result<u32, AllocError> {
+    const key = @cast<u64>(code) << 32 | z
+    const known = self.guesses.get(x, y, key, width)
+    if (known != NONE) { return .Ok(known) }
+    const t = try self.memory.variable(width, .Opaque, false, NONE, 0)
+    try self.guesses.set(x, y, key, width, t)
+    return .Ok(t)
+  }
+
+  // Whether an address is known not to be null.
+  fn isPlaced(self: &mut Self, address: u32) -> Result<bool, AllocError> {
+    if (self.memory.terms.widthOf(address) != 64) { return .Ok(false) }
+    if ((try self.memory.kindOf(address) & (LOCAL | CONSTANT)) == 0) { return .Ok(false) }
+    const at = try self.memory.locate(address)
+    if (at.region == NONE || at.region == OUTSIDE || !self.memory.terms.isConst(at.root)) { return .Ok(false) }
+    const region = self.memory.regions.at(at.region)
+    return .Ok(!region.isNullable && (at.low <= region.size && region.size != WHOLE || at.low == 0))
+  }
+
+  fn compare(self: &mut Self, predicate: Predicate, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (predicate == .Eq || predicate == .Ne) {
+      const isNull = self.memory.terms.isConst(y) && self.memory.terms.constValue(y) == 0
+      if (isNull && try self.isPlaced(x)) { return .Ok(predicate == .Ne ? TRUE : FALSE) }
+    }
+    return Arithmetic.compare(&mut self.memory.terms, predicate, x, y)
+  }
+
+  fn cast(self: &mut Self, operation: Cast, x: u32, width: u32) -> Result<u32, AllocError> {
+    match operation {
+      .Trunc | .ZExt | .IntToPtr | .PtrToInt | .Bitcast => { return Arithmetic.resize(&mut self.memory.terms, x, width) },
+      .SExt => { return self.memory.terms.sext(x, width) },
+      .FPToSI => { return self.guess(64, width, x, 0, 0) },
+      .FPToUI => { return self.guess(65, width, x, 0, 0) },
+      .SIToFP => { return self.guess(66, width, x, 0, 0) },
+      .UIToFP => { return self.guess(67, width, x, 0, 0) },
+      .FPTrunc => { return self.guess(68, width, x, 0, 0) },
+      .FPExt => { return self.guess(69, width, x, 0, 0) },
+    }
+  }
+
+  fn execute(self: &mut Self, frame: &Frame, f: &'a SsaFunction, instruction: &'a Instruction) -> Result<bool, AllocError> {
+    const operands = f.operandsOfInst(instruction)
+    const place = instruction.place
+    match instruction.operation {
+      .Call { symbol, .. } => { return self.call(frame, instruction, self.program.link(frame.function, symbol)) },
+      .CallIndirect { .. } => { return self.callIndirect(frame, f, instruction) },
+      .SlotAddress { slot } => {
+        var region = *self.values.at(frame.slots + slot)
+        if (region == NONE) {
+          const what = f.slot(slot)
+          region = try self.memory.makeRegion(.Slot, @cast<u32>(frame.cells + slot), what.size, what.alignment, false, NONE)
+          self.values.asMutSlice()[frame.slots + slot] = region
+          self.cells.asMutSlice()[frame.cells + slot] = region
+        }
+        if (self.pure == 0) { self.memory.regions.asMutSlice()[region].isProgram = true }
+        const base = self.memory.regions.at(region).base
+        self.setValue(frame, instruction.result, base)
+        return .Ok(true)
+      },
+      .SlotStart { slot } => {
+        const region = *self.values.at(frame.slots + slot)
+        if (region == NONE) { return .Ok(true) }
+        return self.forgetRegion(region, false, NONE, place)
+      },
+      .SlotEnd { .. } => { return .Ok(true) },
+      .Fence => { return self.pure != 0 ? self.give(.Impure, NONE, place) : .Ok(true) },
+      _ => {},
+    }
+    // Everything else computes from scalars.
+    var lanes: [3]u32 = { 0, 0, 0 }
+    var isVector = instruction.kind.isVector() || operands.len > 3
+    for (var i = 0usize; i < operands.len && !isVector; i++) {
+      isVector = f.kindOf(operands[i]).isVector()
+      if (!isVector) { lanes[i] = try self.valueOf(frame, operands[i]) }
+    }
+    if (isVector) { return self.give(.Vector, NONE, place) }
+    const x = lanes[0]
+    const y = lanes[1]
+    const width = widthOf(instruction.kind)
+    const isFloat = operands.len != 0 && f.kindOf(operands[0]).isFloat()
+    var value = NONE
+    match instruction.operation {
+      .Binary { operation } => {
+        const code = @cast<u32>(operation)
+        const isDivision = operation == .UDiv || operation == .SDiv || operation == .URem || operation == .SRem
+        if (isFloat) {
+          value = try self.guess(code, width, x, y, 0)
+        } else if ((operation == .UMulHi || operation == .SMulHi) && width > 64) {
+          return self.give(.WideNumber, NONE, place)
+        } else {
+          if (isDivision) {
+            const divides = try Arithmetic.divides(&mut self.memory.terms, operation, x, y)
+            if (!try self.demand(.Division, place, divides) && self.path == DEAD) { return .Ok(false) }
+          }
+          value = try Arithmetic.binary(&mut self.memory.terms, operation, x, y)
+        }
+      },
+      .Negate => {
+        const sign = try self.memory.terms.wide(width, 1u128 << (width - 1))
+        value = try self.memory.terms.xor(x, sign)
+      },
+      .Compare { predicate } => {
+        value = isFloat ? try self.guess(128 + @cast<u32>(predicate), 1, x, y, 0) : try self.compare(predicate, x, y)
+      },
+      .Select => {
+        const condition = try Arithmetic.isSet(&mut self.memory.terms, x)
+        value = try self.memory.terms.ite(condition, y, lanes[2])
+      },
+      .Cast { operation } => { value = try self.cast(operation, x, width) },
+      .Load { offset, isVolatile, .. } => {
+        if (isVolatile) {
+          if (self.pure != 0) { return self.give(.Impure, NONE, place) }
+          return self.setUnknown(frame, instruction, NONE)
+        }
+        const address = try self.after(x, offset)
+        const found = try self.load(address, @cast<u32>(instruction.kind.storeSize()), place)
+        value = try Arithmetic.resize(&mut self.memory.terms, found, width)
+        if (instruction.boolean && width == 8) {
+          const one = try self.memory.terms.constant(8, 1, 0)
+          const isFlag = try self.memory.terms.ule(value, one)
+          try self.assume(isFlag)
+        }
+      },
+      .Store { offset, .. } => {
+        const size = @cast<u32>(f.kindOf(operands[0]).storeSize())
+        const address = try self.after(y, offset)
+        const whole = try Arithmetic.resize(&mut self.memory.terms, x, size * 8)
+        return self.store(address, size, whole, place)
+      },
+      .Offset { offset } => { value = try self.after(x, offset) },
+      .Index { .. } => {
+        if (self.memory.terms.widthOf(y) != 64) { return self.give(.Platform, NONE, place) }
+        value = try self.memory.terms.add(x, y)
+      },
+      .CopyBytes { size, .. } => { return self.copy(x, y, size, NONE, place) },
+      .CopyCounted | .CopyLong => { return self.copyLength(x, y, lanes[2], place) },
+      .Fill { byte, size, .. } => {
+        const content = try self.memory.terms.constant(8, byte, 0)
+        return self.fill(x, size, NONE, content, place)
+      },
+      .FillCounted => { return self.fillLength(x, y, lanes[2], place) },
+      .Overflow { operation, isSigned } => {
+        const w = self.memory.terms.widthOf(x)
+        if (!Arithmetic.canCheck(operation, w, isSigned)) { return self.give(.WideNumber, NONE, place) }
+        const checked = try Arithmetic.overflow(&mut self.memory.terms, operation, x, y, isSigned)
+        return self.setResults(frame, instruction, Lanes { .at = { checked.value, checked.overflow, NONE, NONE } })
+      },
+      .Saturate { operation, isSigned } => { value = try Arithmetic.saturate(&mut self.memory.terms, operation, x, y, isSigned) },
+      .Rotate { left } => { value = try Arithmetic.rotate(&mut self.memory.terms, x, y, left) },
+      .Count { which } => { value = try Arithmetic.count(&mut self.memory.terms, which, x) },
+      .Extreme { which } => {
+        value = isFloat ? try self.guess(192 + @cast<u32>(which), width, x, y, 0) : try Arithmetic.extreme(&mut self.memory.terms, which, x, y)
+      },
+      .FusedMultiplyAdd => { value = try self.guess(32, width, x, y, lanes[2]) },
+      .SquareRoot => { value = try self.guess(33, width, x, 0, 0) },
+      .AtomicLoad | .AtomicStore | .AtomicModify { .. } | .CompareExchange => {
+        // Other threads may change what this one can share.
+        if (self.pure != 0) { return self.give(.Impure, NONE, place) }
+        for (var i = 0usize; i < operands.len; i++) { try self.memory.expose(lanes[i]) }
+        try self.forgetExposed(NONE, place)
+        return self.setUnknown(frame, instruction, NONE)
+      },
+      .InlineAsm { .. } => { return self.give(.Assembly, NONE, place) },
+      .FrameAddress | .DynamicSlot { .. } | .StackSave | .StackRestore | .VaStart | .VaEnd => { return self.give(.Stack, NONE, place) },
+      .BlockAddress { .. } => { return self.give(.Jump, NONE, place) },
+      .Reduce { .. } | .Shuffle { .. } | .Extract | .Insert | .Splat { .. } | .ArchIntrinsic { .. } => { return self.give(.Vector, NONE, place) },
+      _ => { return self.give(.Platform, NONE, place) },
+    }
+    if (instruction.resultCount() != 0) { self.setValue(frame, instruction.result, value) }
+    return .Ok(true)
+  }
+
+  fn after(self: &mut Self, address: u32, offset: u64) -> Result<u32, AllocError> {
+    if (offset == 0) { return .Ok(address) }
+    const more = try self.memory.word(offset)
+    return self.memory.terms.add(address, more)
+  }
+}

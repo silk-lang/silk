@@ -71,7 +71,7 @@
 
 ---
 
-## Modernized Language Features (`S1`–`S15`)
+## Modernized Language Features (`S1`–`S16`)
 
 - **`S1` — Built-in scalar type names without `<stdint.h>`.** `silk` recognizes `u<N>`, `i<N>`, `usize`, `isize`, `f32`, and `f64` directly as built-in scalar types in all type contexts (declarations, parameters, struct/union fields, `typedef`, `enum E : u8`, casts, compound literals, `sizeof`/`alignof`/`typeof`/`_Atomic`/`_Generic`, and abstract declarators), requiring zero preprocessor includes. Legacy C type names (`int`, `long`, `unsigned`, `float`, `double`, `char`, `bool`, `void`, etc.) remain valid during transition, and `compiler/src/c/` (`silk cc`) is completely unaffected.
 - **`S2` — Exact C-ABI mapping & arbitrary-bit integer widths.**
@@ -111,6 +111,7 @@
   - The method must take `self: Self` or `self: &Self` and exactly the other operand. A method that takes `&mut Self` never answers an operator, so `set + x` cannot change `set`. Visibility, `unsafe`, coercion of the argument and moves follow the rules of the call.
   - `a += b` is `a = a.add(b)`, and the same for `-=`, `*=` and `/=`. The place is read and written, so it can only consist of names, fields, dereferences and constant or named indices. Other places are `IncompatibleArithmeticOperands` (`C0112`).
   - Precedence and grouping are those of numbers. Methods of generic types and of interfaces, comparisons and all other operators are not covered.
+- **`S16`: Contract clauses.** `requires`, `ensures`, `invariant` and `decreases` are not reserved. They open a clause only where a function or loop header can end and `{` follows (`ensures .Ok(n) {` too), a rule kept in one place, `lang.contract_clauses`. Ordinary builds blank clauses before hashing and lexing, so editing one keeps every cache entry and moves no diagnostic. Verify builds (`SilkParseConfig.verify`) use separate cache keys, and `lang.contract_weave` turns clauses into calls of `@verify*` that only they accept.
 
 ---
 
