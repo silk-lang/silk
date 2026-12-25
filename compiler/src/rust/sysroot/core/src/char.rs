@@ -834,6 +834,13 @@ impl Iterator for EscapeDebug {
         self.pos += len_utf8(c) as u8;
         Some(c)
     }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rest = &self.buf[self.pos as usize..self.len as usize];
+        // Every byte but the continuation bytes starts a char.
+        let len = rest.iter().filter(|b| **b & 0xC0 != 0x80).count();
+        (len, Some(len))
+    }
 }
 impl FusedIterator for EscapeDebug {}
 impl fmt::Display for EscapeDebug {
@@ -892,7 +899,7 @@ impl fmt::Display for DecodeUtf16Error {
 }
 impl crate::error::Error for DecodeUtf16Error {}
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct DecodeUtf16<I> {
     iter: I,
     buf: Option<u16>,
@@ -938,3 +945,6 @@ impl<I: Iterator<Item = u16>> Iterator for DecodeUtf16<I> {
         }
     }
 }
+
+impl<I: FusedIterator<Item = u16>> FusedIterator for DecodeUtf16<I> {}
+impl crate::iter::ExactSizeIterator for EscapeDebug {}

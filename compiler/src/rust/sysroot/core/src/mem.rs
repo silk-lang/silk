@@ -118,8 +118,8 @@ pub use crate::intrinsics::transmute;
 
 /// Interprets `src` as having type `&Dst` and reads a copy of it.
 #[inline(always)]
-pub const unsafe fn transmute_copy<Src, Dst>(src: &Src) -> Dst {
-    if align_of::<Dst>() > align_of::<Src>() {
+pub const unsafe fn transmute_copy<Src: ?Sized, Dst>(src: &Src) -> Dst {
+    if align_of::<Dst>() > align_of_val(src) {
         ptr::read_unaligned(src as *const Src as *const Dst)
     } else {
         ptr::read(src as *const Src as *const Dst)
@@ -212,6 +212,7 @@ mod manually_drop_imp {
     use crate::ops::{Deref, DerefMut};
     use crate::ptr;
 
+    #[derive(PartialOrd, Ord)]
     #[lang = "manually_drop"]
     #[repr(transparent)]
     pub struct ManuallyDrop<T: ?Sized> {
@@ -615,4 +616,50 @@ impl<T: fmt::Debug, F: crate::ops::FnOnce(T)> fmt::Debug for DropGuard<T, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
+}
+
+macro_rules! uninit_array_refs {
+    ($($target:ty)*) => {$(
+        impl<T, const N: usize> crate::convert::AsRef<$target> for MaybeUninit<[T; N]> {
+            #[inline]
+            fn as_ref(&self) -> &$target {
+                unsafe { &*(self as *const Self as *const [MaybeUninit<T>; N]) }
+            }
+        }
+
+        impl<T, const N: usize> crate::convert::AsMut<$target> for MaybeUninit<[T; N]> {
+            #[inline]
+            fn as_mut(&mut self) -> &mut $target {
+                unsafe { &mut *(self as *mut Self as *mut [MaybeUninit<T>; N]) }
+            }
+        }
+    )*};
+}
+
+uninit_array_refs! { [MaybeUninit<T>] [MaybeUninit<T>; N] }
+
+impl<T, const N: usize> crate::convert::From<[MaybeUninit<T>; N]> for MaybeUninit<[T; N]> {
+    #[inline]
+    fn from(array: [MaybeUninit<T>; N]) -> Self {
+        unsafe { transmute_copy(&array) }
+    }
+}
+
+impl<T, const N: usize> crate::convert::From<MaybeUninit<[T; N]>> for [MaybeUninit<T>; N] {
+    #[inline]
+    fn from(array: MaybeUninit<[T; N]>) -> Self {
+        unsafe { transmute_copy(&array) }
+    }
+}
+
+#[deprecated(since = "1.2.0", note = "use `align_of` instead")]
+#[inline]
+pub fn min_align_of<T>() -> usize {
+    align_of::<T>()
+}
+
+#[deprecated(since = "1.2.0", note = "use `align_of_val` instead")]
+#[inline]
+pub fn min_align_of_val<T: ?Sized>(val: &T) -> usize {
+    align_of_val(val)
 }

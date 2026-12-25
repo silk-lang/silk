@@ -125,3 +125,8 @@ impl<'scope, 'env> Scope<'scope, 'env> {
 const _: () = {
     let _ = core::mem::size_of::<Mutex<Option<Box<dyn Any + Send>>>>();
 };
+
+unsafe impl<T> Send for ScopedJoinHandle<'_, T> {}
+unsafe impl<T> Sync for ScopedJoinHandle<'_, T> {}
+impl<T> !core::panic::UnwindSafe for ScopedJoinHandle<'_, T> {}
+impl<T> !core::panic::RefUnwindSafe for ScopedJoinHandle<'_, T> {}

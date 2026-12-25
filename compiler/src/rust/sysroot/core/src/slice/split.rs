@@ -254,7 +254,7 @@ impl<T> [T] {
 
     /// The range of indices that `subslice` covers, if it is a part of this slice.
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn subslice_range(&self, subslice: &[T]) -> Option<Range<usize>> {
+    pub fn subslice_range(&self, subslice: &[T]) -> Option<crate::range::Range<usize>> {
         let size = mem::size_of::<T>();
         if size == 0 {
             crate::panicking::panic("elements are zero-sized");
@@ -265,7 +265,7 @@ impl<T> [T] {
         }
         let start = bytes / size;
         let end = start.wrapping_add(subslice.len());
-        if start <= self.len() && end <= self.len() { Some(start..end) } else { None }
+        if start <= self.len() && end <= self.len() { Some(crate::range::Range { start, end }) } else { None }
     }
 }
 
@@ -565,5 +565,58 @@ impl<T: fmt::Debug> fmt::Debug for super::IterMut<'_, T> {
 impl<T: fmt::Debug, P> fmt::Debug for RSplit<'_, T, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RSplit").field("v", &self.inner.v).field("finished", &self.inner.finished).finish()
+    }
+}
+
+/// The part of a limited iterator that counts, as it is printed.
+struct Counted<'a, I>(&'a I, usize);
+
+impl<I: fmt::Debug> fmt::Debug for Counted<'_, I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenericSplitN").field("iter", self.0).field("count", &self.1).finish()
+    }
+}
+
+macro_rules! debug_splitn {
+    ($($name:ident)*) => {$(
+        impl<T: fmt::Debug, P: FnMut(&T) -> bool> fmt::Debug for super::$name<'_, T, P> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name)).field("inner", &Counted(&self.inner, self.count)).finish()
+            }
+        }
+    )*};
+}
+
+debug_splitn! { SplitN RSplitN SplitNMut RSplitNMut }
+
+impl<T: fmt::Debug, P: FnMut(&T) -> bool> fmt::Debug for RSplitMut<'_, T, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RSplitMut").field("v", &self.inner.v).field("finished", &self.inner.finished).finish()
+    }
+}
+
+impl<T> AsRef<[T]> for super::Iter<'_, T> {
+    #[inline]
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> AsRef<[T]> for super::IterMut<'_, T> {
+    #[inline]
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> Default for super::Iter<'_, T> {
+    fn default() -> Self {
+        (&[]).into_iter()
+    }
+}
+
+impl<T> Default for super::IterMut<'_, T> {
+    fn default() -> Self {
+        (&mut []).into_iter()
     }
 }

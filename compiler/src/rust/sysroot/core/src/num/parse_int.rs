@@ -7,6 +7,7 @@ use crate::marker::Copy;
 use crate::result::Result::{self, Err, Ok};
 
 /// Enum to store the various types of errors that can cause parsing an integer to fail.
+#[derive(Hash)]
 pub enum IntErrorKind {
     Empty,
     InvalidDigit,

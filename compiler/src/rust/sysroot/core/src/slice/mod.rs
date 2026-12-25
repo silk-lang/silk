@@ -444,7 +444,7 @@ impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
 }
 
 /// The range of `len` items that a pair of bounds is.
-fn bounds_range((start, end): (Bound<usize>, Bound<usize>), len: usize) -> Option<Range<usize>> {
+pub(crate) fn bounds_range((start, end): (Bound<usize>, Bound<usize>), len: usize) -> Option<Range<usize>> {
     let start = match start {
         Bound::Included(i) => i,
         Bound::Excluded(i) => i.checked_add(1)?,
@@ -521,12 +521,6 @@ pub struct Iter<'a, T: 'a> {
 
 unsafe impl<T: Sync> Sync for Iter<'_, T> {}
 unsafe impl<T: Sync> Send for Iter<'_, T> {}
-
-impl<T> crate::default::Default for Iter<'_, T> {
-    fn default() -> Self {
-        Iter::new(&[])
-    }
-}
 
 impl<'a, T> Iter<'a, T> {
     #[inline]
@@ -622,12 +616,6 @@ pub struct IterMut<'a, T: 'a> {
 
 unsafe impl<T: Sync> Sync for IterMut<'_, T> {}
 unsafe impl<T: Send> Send for IterMut<'_, T> {}
-
-impl<T> crate::default::Default for IterMut<'_, T> {
-    fn default() -> Self {
-        IterMut::new(&mut [])
-    }
-}
 
 impl<'a, T> IterMut<'a, T> {
     #[inline]
@@ -1321,7 +1309,7 @@ impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for RSplit<'a, T, P> {
 impl<'a, T, P: FnMut(&T) -> bool> FusedIterator for RSplit<'a, T, P> {}
 
 pub struct RSplitN<'a, T: 'a, P> {
-    inner: Split<'a, T, P>,
+    inner: RSplit<'a, T, P>,
     count: usize,
 }
 
@@ -1329,15 +1317,15 @@ impl<'a, T, P: FnMut(&T) -> bool> Iterator for RSplitN<'a, T, P> {
     type Item = &'a [T];
     #[inline]
     fn next(&mut self) -> Option<&'a [T]> {
-        if self.count == 0 || self.inner.finished {
+        if self.count == 0 || self.inner.inner.finished {
             return None;
         }
         self.count -= 1;
         if self.count == 0 {
-            self.inner.finished = true;
-            Some(self.inner.v)
+            self.inner.inner.finished = true;
+            Some(self.inner.inner.v)
         } else {
-            self.inner.next_back()
+            self.inner.next()
         }
     }
 }
@@ -1571,7 +1559,7 @@ pub fn slice_rsplit<T, P: FnMut(&T) -> bool>(s: &[T], pred: P) -> RSplit<'_, T, 
 #[inline]
 pub fn slice_rsplitn<T, P: FnMut(&T) -> bool>(s: &[T], n: usize, pred: P) -> RSplitN<'_, T, P> {
     RSplitN {
-        inner: slice_split(s, pred),
+        inner: RSplit { inner: slice_split(s, pred) },
         count: n,
     }
 }

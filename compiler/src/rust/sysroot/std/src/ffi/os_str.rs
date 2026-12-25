@@ -8,6 +8,8 @@ use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut};
 use core::str;
 
+mod more;
+
 #[repr(transparent)]
 pub struct OsStr {
     inner: [u8],
@@ -118,13 +120,26 @@ impl fmt::Display for Display<'_> {
 
 impl fmt::Debug for Display<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.os_str.to_string_lossy(), f)
+        fmt::Debug::fmt(self.os_str, f)
     }
 }
 
 impl fmt::Debug for OsStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.to_string_lossy(), f)
+        f.write_str("\"")?;
+        for chunk in self.inner.utf8_chunks() {
+            // Like the Debug output of str, which has the quotes.
+            for c in chunk.valid().chars() {
+                match c {
+                    '\'' => f.write_str("'")?,
+                    c => write!(f, "{}", c.escape_debug())?,
+                }
+            }
+            for b in chunk.invalid() {
+                write!(f, "\\x{b:02X}")?;
+            }
+        }
+        f.write_str("\"")
     }
 }
 
@@ -348,20 +363,6 @@ impl PartialEq<&str> for OsString {
     }
 }
 
-impl PartialEq<OsStr> for OsString {
-    #[inline]
-    fn eq(&self, other: &OsStr) -> bool {
-        self.as_os_str() == other
-    }
-}
-
-impl PartialEq<OsString> for OsStr {
-    #[inline]
-    fn eq(&self, other: &OsString) -> bool {
-        self == other.as_os_str()
-    }
-}
-
 impl Eq for OsString {}
 
 impl PartialOrd for OsString {
@@ -433,12 +434,5 @@ impl<'a> From<OsString> for Cow<'a, OsStr> {
     #[inline]
     fn from(s: OsString) -> Self {
         Cow::Owned(s)
-    }
-}
-
-impl Clone for Box<OsStr> {
-    #[inline]
-    fn clone(&self) -> Self {
-        self.to_os_string().into_boxed_os_str()
     }
 }

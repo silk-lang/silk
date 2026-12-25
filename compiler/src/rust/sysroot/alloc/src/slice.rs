@@ -7,13 +7,14 @@ use core::ptr;
 
 use crate::boxed::Box;
 use crate::string::String;
+use crate::alloc::Allocator;
 use crate::vec::Vec;
 
 #[inline]
-pub fn into_vec<T>(b: Box<[T]>) -> Vec<T> {
+pub fn into_vec<T, A: Allocator>(b: Box<[T], A>) -> Vec<T, A> {
     let len = b.len();
-    let raw = Box::into_raw(b) as *mut T;
-    unsafe { Vec::from_raw_parts(raw, len, len) }
+    let (raw, alloc) = Box::into_raw_with_allocator(b);
+    unsafe { Vec::from_raw_parts_in(raw as *mut T, len, len, alloc) }
 }
 
 #[inline]
@@ -414,7 +415,7 @@ impl<T> [T] {
     }
 
     #[inline]
-    pub fn into_vec(self: Box<Self>) -> Vec<T> {
+    pub fn into_vec<A: Allocator>(self: Box<Self, A>) -> Vec<T, A> {
         into_vec(self)
     }
 
@@ -425,6 +426,14 @@ impl<T> [T] {
         Item: ?Sized,
     {
         Concat::concat(self)
+    }
+
+    #[deprecated(since = "1.3.0", note = "renamed to join")]
+    pub fn connect<Separator>(&self, sep: Separator) -> <[T] as Join<Separator>>::Output
+    where
+        [T]: Join<Separator>,
+    {
+        Join::join(self, sep)
     }
 
     #[inline]

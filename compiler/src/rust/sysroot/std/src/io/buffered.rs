@@ -96,6 +96,21 @@ impl<R: Read + ?Sized> BufRead for BufReader<R> {
     }
 }
 
+impl<R: Seek + ?Sized> BufReader<R> {
+    /// Seeks from the current position, and keeps the buffer when the new one is inside it.
+    pub fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        let pos = self.pos as u64;
+        let to = if offset < 0 { pos.checked_sub(offset.unsigned_abs()) } else { pos.checked_add(offset as u64) };
+        match to {
+            Some(to) if to <= self.cap as u64 => {
+                self.pos = to as usize;
+                Ok(())
+            }
+            _ => self.seek(SeekFrom::Current(offset)).map(drop),
+        }
+    }
+}
+
 impl<R: Seek + ?Sized> Seek for BufReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
         let result: u64;
@@ -113,6 +128,16 @@ impl<R: Seek + ?Sized> Seek for BufReader<R> {
         }
         self.discard_buffer();
         Ok(result)
+    }
+
+    fn stream_position(&mut self) -> Result<u64> {
+        let left = (self.cap - self.pos) as u64;
+        let pos = self.inner.stream_position()?;
+        Ok(pos.checked_sub(left).expect("overflow when subtracting remaining buffer size from inner stream position"))
+    }
+
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        BufReader::seek_relative(self, offset)
     }
 }
 
@@ -146,6 +171,18 @@ impl<W> IntoInnerError<W> {
     pub fn into_error(self) -> Error {
         self.1
     }
+
+    /// The error and what could not be unwrapped.
+    #[inline]
+    pub fn into_parts(self) -> (Error, W) {
+        (self.1, self.0)
+    }
+}
+
+impl<W> From<IntoInnerError<W>> for Error {
+    fn from(e: IntoInnerError<W>) -> Error {
+        e.1
+    }
 }
 
 impl<W> fmt::Display for IntoInnerError<W> {
@@ -154,9 +191,34 @@ impl<W> fmt::Display for IntoInnerError<W> {
     }
 }
 
-impl<W: fmt::Debug> crate::error::Error for IntoInnerError<W> {
-    fn source(&self) -> Option<&(dyn crate::error::Error + 'static)> {
-        Some(&self.1)
+impl<W: Send + fmt::Debug> crate::error::Error for IntoInnerError<W> {}
+
+/// The bytes that a `BufWriter` had not written when its writer panicked.
+pub struct WriterPanicked {
+    buf: alloc_crate::vec::Vec<u8>,
+}
+
+impl WriterPanicked {
+    /// The bytes, of which some can have been written.
+    #[must_use = "`self` will be dropped if the result is not used"]
+    pub fn into_inner(self) -> alloc_crate::vec::Vec<u8> {
+        self.buf
+    }
+}
+
+impl crate::error::Error for WriterPanicked {}
+
+impl fmt::Display for WriterPanicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BufWriter inner writer panicked, what data remains unwritten is not known")
+    }
+}
+
+impl fmt::Debug for WriterPanicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriterPanicked")
+            .field("buffer", &format_args!("{}/{}", self.buf.len(), self.buf.capacity()))
+            .finish()
     }
 }
 
@@ -190,6 +252,15 @@ impl<W: Write> BufWriter<W> {
                 Ok(inner)
             },
         }
+    }
+
+    /// The writer and the bytes that it has not got yet, without writing them.
+    pub fn into_parts(mut self) -> (W, core::result::Result<alloc_crate::vec::Vec<u8>, WriterPanicked>) {
+        let buf = core::mem::take(&mut self.buf);
+        let buf = if self.panicked { Err(WriterPanicked { buf }) } else { Ok(buf) };
+        let inner = unsafe { core::mem::ManuallyDrop::take(&mut self.inner) };
+        core::mem::forget(self);
+        (inner, buf)
     }
 }
 
@@ -359,6 +430,10 @@ impl<W: ?Sized + Write + fmt::Debug> fmt::Debug for LineWriter<W> {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("LineWriter")
             .field("writer", &self.inner.get_ref())
-            .finish()
+            .field(
+                "buffer",
+                &format_args!("{}/{}", self.inner.buffer().len(), self.inner.capacity()),
+            )
+            .finish_non_exhaustive()
     }
 }

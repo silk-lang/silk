@@ -29,12 +29,13 @@ pub struct ThreadId(u64);
 
 impl ThreadId {
     #[inline]
-    pub fn as_u64(&self) -> NonZeroUsize {
+    pub(crate) fn as_u64(&self) -> NonZeroUsize {
         unsafe { NonZeroUsize::new_unchecked(self.0 as usize) }
     }
 }
 
-static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+/// The main thread has the first one.
+static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(2);
 
 fn alloc_thread_id() -> ThreadId {
     let id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
@@ -156,12 +157,11 @@ pub fn current() -> Thread {
     if !ptr.is_null() {
         return unsafe { (*ptr).clone() };
     }
-    let name = if is_main_thread() {
-        Some(String::from("main"))
+    let t = if is_main_thread() {
+        Thread::new(ThreadId(1), Some(String::from("main")))
     } else {
-        None
+        Thread::new(alloc_thread_id(), None)
     };
-    let t = Thread::new(alloc_thread_id(), name);
     set_current_thread(t.clone());
     t
 }
@@ -342,6 +342,18 @@ pub fn sleep(dur: Duration) {
 }
 
 #[inline]
+/// Sleeps for `ms` milliseconds.
+#[deprecated(since = "1.6.0", note = "replaced by `std::thread::sleep`")]
+pub fn sleep_ms(ms: u32) {
+    sleep(Duration::from_millis(ms as u64))
+}
+
+/// Parks for at most `ms` milliseconds.
+#[deprecated(since = "1.6.0", note = "replaced by `std::thread::park_timeout`")]
+pub fn park_timeout_ms(ms: u32) {
+    park_timeout(Duration::from_millis(ms as u64))
+}
+
 pub fn yield_now() {
     unsafe {
         let _ = unix::sched_yield();
@@ -394,6 +406,17 @@ impl Builder {
         T: Send + 'static,
     {
         unsafe { self.spawn_unchecked_(f, None) }
+    }
+
+    /// Like `spawn`, for closures whose borrows the caller keeps alive until the thread ends.
+    pub unsafe fn spawn_unchecked<F, T>(self, f: F) -> io::Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T,
+        F: Send,
+        T: Send,
+    {
+        let (inner, thread) = unsafe { self.spawn_unchecked_raw(f, None) }?;
+        Ok(JoinHandle { inner: unsafe { core::mem::transmute(inner) }, thread })
     }
 
     pub fn spawn_scoped<'scope, 'env, F, T>(
@@ -629,6 +652,14 @@ pub struct JoinHandle<T> {
 }
 
 impl<T> JoinHandle<T> {
+    pub(crate) fn raw_handle(&self) -> pthread_t {
+        self.inner.native.expect("the thread is not joined")
+    }
+
+    pub(crate) fn into_raw_handle(mut self) -> pthread_t {
+        self.inner.native.take().expect("the thread is not joined")
+    }
+
     #[inline]
     pub fn thread(&self) -> &Thread {
         &self.thread
@@ -658,7 +689,7 @@ impl<T> JoinHandle<T> {
 
 impl<T> fmt::Debug for JoinHandle<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JoinHandle").finish()
+        f.debug_struct("JoinHandle").finish_non_exhaustive()
     }
 }
 
@@ -674,3 +705,8 @@ const _: () = {
     let _ = 0 as c_int;
     let _ = core::mem::size_of::<core::mem::ManuallyDrop<u8>>();
 };
+
+unsafe impl<T> Send for JoinHandle<T> {}
+unsafe impl<T> Sync for JoinHandle<T> {}
+impl<T> !core::panic::UnwindSafe for JoinHandle<T> {}
+impl<T> !core::panic::RefUnwindSafe for JoinHandle<T> {}

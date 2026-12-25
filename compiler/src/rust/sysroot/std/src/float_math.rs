@@ -188,6 +188,15 @@ fn cbrt_f64(x: f64) -> f64 {
 
 #[cfg(silk_rustc)]
 impl f32 {
+    #[deprecated(
+        since = "1.10.0",
+        note = "you probably meant `(self - other).abs()`: this operation is `(self - other).max(0.0)` except that `abs_sub` also propagates NaNs (also known as `fdim` in C). If you truly need the positive difference, consider using that expression or the C function `fdim`, depending on how you wish to handle NaN (please consider filing an issue describing your use-case too)."
+    )]
+    #[inline]
+    pub fn abs_sub(self, other: f32) -> f32 {
+        if self <= other { 0.0 } else { self - other }
+    }
+
     #[inline]
     pub fn exp(self) -> f32 {
         unsafe { expf(self) }
@@ -336,6 +345,15 @@ impl f32 {
 
 #[cfg(silk_rustc)]
 impl f64 {
+    #[deprecated(
+        since = "1.10.0",
+        note = "you probably meant `(self - other).abs()`: this operation is `(self - other).max(0.0)` except that `abs_sub` also propagates NaNs (also known as `fdim` in C). If you truly need the positive difference, consider using that expression or the C function `fdim`, depending on how you wish to handle NaN (please consider filing an issue describing your use-case too)."
+    )]
+    #[inline]
+    pub fn abs_sub(self, other: f64) -> f64 {
+        if self <= other { 0.0 } else { self - other }
+    }
+
     #[inline]
     pub fn exp(self) -> f64 {
         unsafe { exp(self) }

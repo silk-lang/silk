@@ -1,56 +1,51 @@
-//! The calls that led to a point of the program. Stack frames are not walked yet, so that a trace
-//! that is asked for is `Unsupported`.
+//! Backtraces of the running thread, which this library cannot capture yet.
 
 use core::fmt;
 
-use crate::env;
-
+/// The backtrace of a thread, or why there is none.
+#[must_use]
 pub struct Backtrace {
     status: BacktraceStatus,
 }
 
-#[non_exhaustive]
+/// Whether a backtrace was captured.
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BacktraceStatus {
+    /// Capturing is not possible here.
     Unsupported,
+    /// The environment does not ask for backtraces.
     Disabled,
+    /// The backtrace is there.
     Captured,
 }
 
 impl Backtrace {
-    /// Captures a trace if `RUST_LIB_BACKTRACE`, or else `RUST_BACKTRACE`, asks for it.
+    /// Captures a backtrace if `RUST_LIB_BACKTRACE` or `RUST_BACKTRACE` asks for it.
     pub fn capture() -> Backtrace {
-        let wanted = match env::var_os("RUST_LIB_BACKTRACE") {
-            Some(s) => s != "0",
-            None => match env::var_os("RUST_BACKTRACE") {
-                Some(s) => s != "0",
-                None => false,
-            },
+        let wanted = match crate::env::var_os("RUST_LIB_BACKTRACE") {
+            Some(value) => value != "0",
+            None => crate::env::var_os("RUST_BACKTRACE").is_some_and(|value| value != "0"),
         };
-        if wanted {
-            Backtrace::force_capture()
-        } else {
-            Backtrace::disabled()
-        }
+        if wanted { Backtrace::force_capture() } else { Backtrace::disabled() }
     }
 
+    /// Captures a backtrace whatever the environment says.
     pub fn force_capture() -> Backtrace {
-        Backtrace {
-            status: BacktraceStatus::Unsupported,
-        }
+        Backtrace { status: BacktraceStatus::Unsupported }
     }
 
+    /// A backtrace that was not captured.
     pub const fn disabled() -> Backtrace {
-        Backtrace {
-            status: BacktraceStatus::Disabled,
-        }
+        Backtrace { status: BacktraceStatus::Disabled }
     }
 
+    /// Whether the backtrace was captured.
+    #[must_use]
     pub fn status(&self) -> BacktraceStatus {
         match self.status {
-            BacktraceStatus::Unsupported => BacktraceStatus::Unsupported,
             BacktraceStatus::Disabled => BacktraceStatus::Disabled,
-            BacktraceStatus::Captured => BacktraceStatus::Captured,
+            _ => BacktraceStatus::Unsupported,
         }
     }
 }
@@ -58,9 +53,8 @@ impl Backtrace {
 impl fmt::Debug for Backtrace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.status {
-            BacktraceStatus::Unsupported => "<unsupported>",
             BacktraceStatus::Disabled => "<disabled>",
-            BacktraceStatus::Captured => "Backtrace []",
+            _ => "<unsupported>",
         })
     }
 }
@@ -68,9 +62,8 @@ impl fmt::Debug for Backtrace {
 impl fmt::Display for Backtrace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.status {
-            BacktraceStatus::Unsupported => "unsupported backtrace",
             BacktraceStatus::Disabled => "disabled backtrace",
-            BacktraceStatus::Captured => "",
+            _ => "unsupported backtrace",
         })
     }
 }

@@ -556,3 +556,67 @@ impl<T: crate::cmp::Ord, const N: usize> crate::cmp::Ord for [T; N] {
         a.cmp(b)
     }
 }
+
+impl<T: Copy, const N: usize> TryFrom<&mut [T]> for [T; N] {
+    type Error = TryFromSliceError;
+    #[inline]
+    fn try_from(slice: &mut [T]) -> Result<[T; N], TryFromSliceError> {
+        <[T; N]>::try_from(&*slice)
+    }
+}
+
+impl crate::convert::From<crate::convert::Infallible> for TryFromSliceError {
+    fn from(never: crate::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
+/// Replaces an identifier in a repetition.
+macro_rules! item_type {
+    ($name:ident) => {
+        T
+    };
+}
+
+macro_rules! from_tuples {
+    ($($len:literal: $($name:ident)*;)*) => {$(
+        impl<T> crate::convert::From<[T; $len]> for ($(item_type!($name),)*) {
+            #[inline]
+            fn from([$($name),*]: [T; $len]) -> Self {
+                ($($name,)*)
+            }
+        }
+
+        impl<T> crate::convert::From<($(item_type!($name),)*)> for [T; $len] {
+            #[inline]
+            fn from(($($name,)*): ($(item_type!($name),)*)) -> Self {
+                [$($name),*]
+            }
+        }
+    )*};
+}
+
+from_tuples! {
+    1: a;
+    2: a b;
+    3: a b c;
+    4: a b c d;
+    5: a b c d e;
+    6: a b c d e f;
+    7: a b c d e f g;
+    8: a b c d e f g h;
+    9: a b c d e f g h i;
+    10: a b c d e f g h i j;
+    11: a b c d e f g h i j k;
+    12: a b c d e f g h i j k l;
+}
+
+/// An array of `N` clones of `value`.
+#[inline]
+pub fn repeat<T: Clone, const N: usize>(value: T) -> [T; N] {
+    let mut rest = crate::iter::repeat_n(value, N);
+    from_fn(|_| match rest.next() {
+        Some(item) => item,
+        None => unreachable!(),
+    })
+}

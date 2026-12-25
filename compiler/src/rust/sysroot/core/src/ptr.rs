@@ -738,3 +738,15 @@ impl<T> NonNull<[T]> {
         crate::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut MaybeUninit<T>, self.len())
     }
 }
+
+impl<T> crate::default::Default for *const T {
+    fn default() -> Self {
+        null()
+    }
+}
+
+impl<T> crate::default::Default for *mut T {
+    fn default() -> Self {
+        null_mut()
+    }
+}
