@@ -23,8 +23,22 @@ pub fn spin_loop() {
 /// An identity function that hints to the compiler to be maximally pessimistic
 /// about what `black_box` could do.
 #[inline(always)]
-pub fn black_box<T>(dummy: T) -> T {
+pub const fn black_box<T>(dummy: T) -> T {
     crate::intrinsics::black_box(dummy)
+}
+
+/// Marks the path that calls it as unlikely.
+#[inline(always)]
+pub const fn cold_path() {}
+
+/// Returns `true_val` or `false_val` by `condition`, which is hard to predict.
+#[inline(always)]
+pub fn select_unpredictable<T>(condition: bool, true_val: T, false_val: T) -> T {
+    if condition {
+        true_val
+    } else {
+        false_val
+    }
 }
 
 /// Makes a soundness-critical assumption visible to the optimizer.

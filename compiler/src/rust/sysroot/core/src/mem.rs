@@ -24,14 +24,46 @@ pub const fn align_of<T>() -> usize {
 
 /// Returns the size of the pointed-to value in bytes.
 #[inline(always)]
-pub fn size_of_val<T: ?Sized>(val: &T) -> usize {
+pub const fn size_of_val<T: ?Sized>(val: &T) -> usize {
     unsafe { intrinsics::size_of_val(val) }
 }
 
 /// Returns the ABI-required minimum alignment of the pointed-to value in bytes.
 #[inline(always)]
-pub fn align_of_val<T: ?Sized>(val: &T) -> usize {
+pub const fn align_of_val<T: ?Sized>(val: &T) -> usize {
     unsafe { intrinsics::min_align_of_val(val) }
+}
+
+/// Returns the size of the value that a raw pointer points to.
+#[inline(always)]
+pub const unsafe fn size_of_val_raw<T: ?Sized>(val: *const T) -> usize {
+    intrinsics::size_of_val(val)
+}
+
+/// Returns the alignment of the value that a raw pointer points to.
+#[inline(always)]
+pub const unsafe fn align_of_val_raw<T: ?Sized>(val: *const T) -> usize {
+    intrinsics::min_align_of_val(val)
+}
+
+/// Creates a value of a type without size, which may not be otherwise constructible.
+#[inline]
+#[cfg_attr(silk_rustc, track_caller)]
+pub const unsafe fn conjure_zst<T>() -> T {
+    if size_of::<T>() != 0 {
+        crate::panicking::panic("mem::conjure_zst invoked on a non-zero-sized type");
+    }
+    MaybeUninit::<T>::uninit().assume_init()
+}
+
+/// Pretends to have a value of `T`. Use `MaybeUninit` instead.
+#[inline]
+#[deprecated(since = "1.39.0", note = "use `mem::MaybeUninit` instead")]
+pub unsafe fn uninitialized<T>() -> T {
+    // rustc fills the value, so that wrong uses fail in the same way each time.
+    let mut val = MaybeUninit::<T>::uninit();
+    ptr::write_bytes(val.as_mut_ptr() as *mut u8, 0x01, size_of::<T>());
+    val.assume_init()
 }
 
 /// Returns `true` if dropping values of type `T` matters.
@@ -62,9 +94,12 @@ pub const fn replace<T>(dest: &mut T, src: T) -> T {
 
 /// Swaps the values at two mutable locations, without deinitializing either one.
 #[inline]
-pub fn swap<T>(x: &mut T, y: &mut T) {
+pub const fn swap<T>(x: &mut T, y: &mut T) {
     unsafe {
-        ptr::swap_nonoverlapping(x, y, 1);
+        let a = ptr::read(x);
+        let b = ptr::read(y);
+        ptr::write(x, b);
+        ptr::write(y, a);
     }
 }
 
@@ -92,10 +127,8 @@ pub const unsafe fn transmute_copy<Src, Dst>(src: &Src) -> Dst {
 
 /// Returns the value of type `T` represented by the all-zero byte-pattern.
 #[inline]
-pub unsafe fn zeroed<T>() -> T {
-    let mut val = MaybeUninit::<T>::uninit();
-    ptr::write_bytes(val.as_mut_ptr() as *mut u8, 0, size_of::<T>());
-    val.assume_init()
+pub const unsafe fn zeroed<T>() -> T {
+    MaybeUninit::<T>::zeroed().assume_init()
 }
 
 /// Opaque type representing the discriminant of an enum.
@@ -159,7 +192,7 @@ impl<T> fmt::Debug for Discriminant<T> {
 
 /// Returns a value uniquely identifying the enum variant in `v`.
 #[inline]
-pub fn discriminant<T>(v: &T) -> Discriminant<T> {
+pub const fn discriminant<T>(v: &T) -> Discriminant<T> {
     #[cfg(silk_rustc)]
     {
         Discriminant {
@@ -330,7 +363,7 @@ impl<T> MaybeUninit<T> {
 
     /// Creates a new `MaybeUninit<T>` in a zero-initialized state.
     #[inline]
-    pub fn zeroed() -> MaybeUninit<T> {
+    pub const fn zeroed() -> MaybeUninit<T> {
         let mut u = MaybeUninit::<T>::uninit();
         unsafe {
             ptr::write_bytes(u.as_mut_ptr() as *mut u8, 0, size_of::<T>());
@@ -438,5 +471,129 @@ impl<T> MaybeUninit<T> {
             i += 1;
         }
         unsafe { Self::slice_assume_init_mut(this) }
+    }
+}
+
+impl<T> [MaybeUninit<T>] {
+    /// Copies the elements of `src` and returns the initialized slice.
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    pub const fn write_copy_of_slice(&mut self, src: &[T]) -> &mut [T]
+    where
+        T: Copy,
+    {
+        unsafe {
+            let uninit_src: &[MaybeUninit<T>] = &*(src as *const [T] as *const [MaybeUninit<T>]);
+            self.copy_from_slice(uninit_src);
+            self.assume_init_mut()
+        }
+    }
+
+    /// Clones the elements of `src` and returns the initialized slice.
+    #[cfg_attr(silk_rustc, track_caller)]
+    pub fn write_clone_of_slice(&mut self, src: &[T]) -> &mut [T]
+    where
+        T: Clone,
+    {
+        /// Drops the elements written so far when a clone panics.
+        struct Guard<'a, T> {
+            slice: &'a mut [MaybeUninit<T>],
+            initialized: usize,
+        }
+        impl<'a, T> crate::ops::Drop for Guard<'a, T> {
+            fn drop(&mut self) {
+                unsafe { self.slice[..self.initialized].assume_init_drop() }
+            }
+        }
+        if self.len() != src.len() {
+            crate::panicking::panic("destination and source slices have different lengths");
+        }
+        let len = self.len();
+        let mut guard = Guard { slice: self, initialized: 0 };
+        while guard.initialized < len {
+            guard.slice[guard.initialized].write(src[guard.initialized].clone());
+            guard.initialized += 1;
+        }
+        let whole = unsafe { ptr::read(&guard.slice) };
+        forget(guard);
+        unsafe { whole.assume_init_mut() }
+    }
+
+    /// Drops the contained values in place.
+    #[inline(always)]
+    pub unsafe fn assume_init_drop(&mut self) {
+        ptr::drop_in_place(self as *mut [MaybeUninit<T>] as *mut [T]);
+    }
+
+    /// Gets a shared reference to the contained values.
+    #[inline(always)]
+    pub const unsafe fn assume_init_ref(&self) -> &[T] {
+        &*(self as *const [MaybeUninit<T>] as *const [T])
+    }
+
+    /// Gets a mutable reference to the contained values.
+    #[inline(always)]
+    pub const unsafe fn assume_init_mut(&mut self) -> &mut [T] {
+        &mut *(self as *mut [MaybeUninit<T>] as *mut [T])
+    }
+}
+
+/// Runs a closure with the wrapped value when dropped.
+pub struct DropGuard<T, F: crate::ops::FnOnce(T)> {
+    inner: ManuallyDrop<T>,
+    f: ManuallyDrop<F>,
+}
+
+impl<T, F: crate::ops::FnOnce(T)> DropGuard<T, F> {
+    /// Creates a guard that calls `f` with `inner` when it is dropped.
+    #[inline]
+    pub const fn new(inner: T, f: F) -> Self {
+        DropGuard {
+            inner: ManuallyDrop::new(inner),
+            f: ManuallyDrop::new(f),
+        }
+    }
+
+    /// Returns the wrapped value without calling the closure.
+    #[inline]
+    pub fn dismiss(guard: Self) -> T {
+        let mut guard = ManuallyDrop::new(guard);
+        unsafe {
+            let value = ptr::read(&*guard.inner);
+            ManuallyDrop::drop(&mut guard.f);
+            value
+        }
+    }
+}
+
+impl<T, F: crate::ops::FnOnce(T)> Deref for DropGuard<T, F> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &*self.inner
+    }
+}
+
+impl<T, F: crate::ops::FnOnce(T)> DerefMut for DropGuard<T, F> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut *self.inner
+    }
+}
+
+impl<T, F: crate::ops::FnOnce(T)> crate::ops::Drop for DropGuard<T, F> {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            let inner = ManuallyDrop::take(&mut self.inner);
+            let f = ManuallyDrop::take(&mut self.f);
+            f(inner)
+        }
+    }
+}
+
+impl<T: fmt::Debug, F: crate::ops::FnOnce(T)> fmt::Debug for DropGuard<T, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
     }
 }

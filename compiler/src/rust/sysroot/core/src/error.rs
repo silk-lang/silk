@@ -16,6 +16,19 @@ pub trait Error: Debug + Display {
         None
     }
 
+    /// An old way to describe the error.
+    #[deprecated(since = "1.42.0", note = "use the Display impl or to_string()")]
+    fn description(&self) -> &str {
+        "description() is deprecated; use Display"
+    }
+
+    /// An old way to get the source of the error.
+    #[deprecated(since = "1.33.0", note = "replaced by Error::source, which can support downcasting")]
+    #[allow(deprecated)]
+    fn cause(&self) -> Option<&dyn Error> {
+        self.source()
+    }
+
     /// Gets the `TypeId` of `self` (internal helper for downcasting).
     #[doc(hidden)]
     fn type_id(&self) -> TypeId
@@ -27,6 +40,16 @@ pub trait Error: Debug + Display {
 }
 
 impl<'a, T: Error + ?Sized> Error for &'a T {
+    #[allow(deprecated)]
+    fn description(&self) -> &str {
+        Error::description(&**self)
+    }
+
+    #[allow(deprecated)]
+    fn cause(&self) -> Option<&dyn Error> {
+        Error::cause(&**self)
+    }
+
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Error::source(&**self)
     }

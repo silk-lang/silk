@@ -1052,6 +1052,21 @@ impl<'a, 'b> DebugTuple<'a, 'b> {
         }
         self.result
     }
+
+    /// Finishes output after a mark that there are more entries.
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.result.is_ok() {
+            let end = if self.fields == 0 {
+                "(..)"
+            } else if self.fmt.alternate() {
+                "    ..\n)"
+            } else {
+                ", ..)"
+            };
+            self.result = self.fmt.write_str(end);
+        }
+        self.result
+    }
 }
 
 /// A struct to help with `fmt::Debug` implementations (`Formatter::debug_list`).
@@ -1093,6 +1108,21 @@ impl<'a, 'b> DebugList<'a, 'b> {
         }
         self.inner.result
     }
+
+    /// Finishes output after a mark that there are more entries.
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.inner.result.is_ok() {
+            let end = if !self.inner.has_fields {
+                "..]"
+            } else if self.inner.fmt.alternate() {
+                "    ..\n]"
+            } else {
+                ", ..]"
+            };
+            self.inner.result = self.inner.fmt.write_str(end);
+        }
+        self.inner.result
+    }
 }
 
 /// A struct to help with `fmt::Debug` implementations (`Formatter::debug_set`).
@@ -1131,6 +1161,21 @@ impl<'a, 'b> DebugSet<'a, 'b> {
     pub fn finish(&mut self) -> Result {
         if self.inner.result.is_ok() {
             self.inner.result = self.inner.fmt.write_str("}");
+        }
+        self.inner.result
+    }
+
+    /// Finishes output after a mark that there are more entries.
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.inner.result.is_ok() {
+            let end = if !self.inner.has_fields {
+                "..}"
+            } else if self.inner.fmt.alternate() {
+                "    ..\n}"
+            } else {
+                ", ..}"
+            };
+            self.inner.result = self.inner.fmt.write_str(end);
         }
         self.inner.result
     }
@@ -1237,6 +1282,24 @@ impl<'a, 'b> DebugMap<'a, 'b> {
     pub fn finish(&mut self) -> Result {
         if self.result.is_ok() {
             self.result = self.fmt.write_str("}");
+        }
+        self.result
+    }
+
+    /// Finishes output after a mark that there are more entries.
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.result.is_ok() && self.has_key {
+            crate::panicking::panic("attempted to finish a map with a partial entry");
+        }
+        if self.result.is_ok() {
+            let end = if !self.has_fields {
+                "..}"
+            } else if self.fmt.alternate() {
+                "    ..\n}"
+            } else {
+                ", ..}"
+            };
+            self.result = self.fmt.write_str(end);
         }
         self.result
     }

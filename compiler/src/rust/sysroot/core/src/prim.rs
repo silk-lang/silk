@@ -845,6 +845,18 @@ mod silk_prim_impls {
         pub fn then<T, F: crate::ops::FnOnce() -> T>(self, f: F) -> Option<T> {
             if self { Some(f()) } else { None }
         }
+        #[inline]
+        pub const fn ok_or<E>(self, err: E) -> Result<(), E> {
+            if self { Ok(()) } else { Err(err) }
+        }
+        #[inline]
+        pub fn ok_or_else<E, F: crate::ops::FnOnce() -> E>(self, f: F) -> Result<(), E> {
+            if self { Ok(()) } else { Err(f()) }
+        }
+        #[inline]
+        pub const fn toggle(&mut self) {
+            *self = !*self;
+        }
     }
 
     impl Copy for char {}
@@ -871,10 +883,25 @@ mod silk_prim_impls {
     }
 
     impl char {
+        pub const MIN: char = '\0';
         pub const MAX: char = crate::char::MAX;
+        pub const MAX_LEN_UTF8: usize = 4;
+        pub const MAX_LEN_UTF16: usize = 2;
         pub const REPLACEMENT_CHARACTER: char = crate::char::REPLACEMENT_CHARACTER;
         pub const UNICODE_VERSION: (u8, u8, u8) = crate::char::UNICODE_VERSION;
 
+        #[inline]
+        pub fn decode_utf16<I: crate::iter::IntoIterator<Item = u16>>(iter: I) -> crate::char::DecodeUtf16<I::IntoIter> {
+            crate::char::decode_utf16(iter)
+        }
+        #[inline]
+        pub const fn make_ascii_uppercase(&mut self) { *self = self.to_ascii_uppercase(); }
+        #[inline]
+        pub const fn make_ascii_lowercase(&mut self) { *self = self.to_ascii_lowercase(); }
+        #[inline]
+        pub const fn is_ascii_punctuation(&self) -> bool { self.is_ascii() && (*self as u8).is_ascii_punctuation() }
+        #[inline]
+        pub const fn is_ascii_graphic(&self) -> bool { matches!(*self, '!'..='~') }
         #[inline]
         pub const fn from_u32(i: u32) -> Option<char> { crate::char::from_u32(i) }
         #[inline]
@@ -886,27 +913,27 @@ mod silk_prim_impls {
         #[inline]
         pub const fn len_utf16(self) -> usize { crate::char::len_utf16(self) }
         #[inline]
-        pub fn encode_utf8(self, dst: &mut [u8]) -> &mut str { crate::char::encode_utf8_raw(self, dst) }
+        pub const fn encode_utf8(self, dst: &mut [u8]) -> &mut str { crate::char::encode_utf8_raw(self, dst) }
         #[inline]
-        pub fn encode_utf16(self, dst: &mut [u16]) -> &mut [u16] { crate::char::encode_utf16_raw(self, dst) }
+        pub const fn encode_utf16(self, dst: &mut [u16]) -> &mut [u16] { crate::char::encode_utf16_raw(self, dst) }
         #[inline]
         pub const fn to_digit(self, radix: u32) -> Option<u32> { crate::char::to_digit(self, radix) }
         #[inline]
         pub const fn is_digit(self, radix: u32) -> bool { crate::char::is_digit(self, radix) }
         #[inline]
-        pub fn is_whitespace(self) -> bool { crate::char::is_whitespace(self) }
+        pub const fn is_whitespace(self) -> bool { crate::char::is_whitespace(self) }
         #[inline]
         pub fn is_alphabetic(self) -> bool { crate::char::is_alphabetic(self) }
         #[inline]
-        pub fn is_lowercase(self) -> bool { crate::char::is_lowercase(self) }
+        pub const fn is_lowercase(self) -> bool { crate::char::is_lowercase(self) }
         #[inline]
-        pub fn is_uppercase(self) -> bool { crate::char::is_uppercase(self) }
+        pub const fn is_uppercase(self) -> bool { crate::char::is_uppercase(self) }
         #[inline]
         pub fn is_numeric(self) -> bool { crate::char::is_numeric(self) }
         #[inline]
         pub fn is_alphanumeric(self) -> bool { crate::char::is_alphanumeric(self) }
         #[inline]
-        pub fn is_control(self) -> bool { crate::char::is_control(self) }
+        pub const fn is_control(self) -> bool { crate::char::is_control(self) }
         #[inline]
         pub fn to_lowercase(self) -> crate::char::ToLowercase { crate::char::to_lowercase(self) }
         #[inline]
@@ -1893,16 +1920,6 @@ mod silk_prim_impls {
             }
             true
         }
-        #[inline]
-        pub fn make_ascii_lowercase(&mut self) {
-            let mut i = 0;
-            while i < self.len() { self[i].make_ascii_lowercase(); i += 1; }
-        }
-        #[inline]
-        pub fn make_ascii_uppercase(&mut self) {
-            let mut i = 0;
-            while i < self.len() { self[i].make_ascii_uppercase(); i += 1; }
-        }
     }
 
     impl u8 {
@@ -2159,6 +2176,35 @@ mod silk_prim_impls {
     }
 
     // Raw pointer inherent methods
+    macro_rules! ptr_common_methods {
+        (*$m:ident, $set_data:ident, $deref:ident) => {
+            impl<T: ?Sized> *$m T {
+                #[inline] pub fn expose_provenance(self) -> usize { self as *const u8 as usize }
+                #[inline] pub fn with_addr(self, addr: usize) -> Self {
+                    let diff = (addr as isize).wrapping_sub(self.addr() as isize);
+                    self.wrapping_byte_offset(diff)
+                }
+                #[inline] pub fn map_addr<F: crate::ops::FnOnce(usize) -> usize>(self, f: F) -> Self { self.with_addr(f(self.addr())) }
+                #[inline] pub const unsafe fn byte_offset(self, count: isize) -> Self {
+                    crate::ptr::$set_data(self, (self as *$m u8).offset(count))
+                }
+                #[inline] pub const unsafe fn byte_add(self, count: usize) -> Self { self.byte_offset(count as isize) }
+                #[inline] pub const unsafe fn byte_sub(self, count: usize) -> Self { self.byte_offset((count as isize).wrapping_neg()) }
+                #[inline] pub const fn wrapping_byte_offset(self, count: isize) -> Self {
+                    crate::ptr::$set_data(self, (self as *$m u8).wrapping_offset(count))
+                }
+                #[inline] pub const fn wrapping_byte_add(self, count: usize) -> Self { self.wrapping_byte_offset(count as isize) }
+                #[inline] pub const fn wrapping_byte_sub(self, count: usize) -> Self { self.wrapping_byte_offset((count as isize).wrapping_neg()) }
+            }
+            impl<T> *$m T {
+                #[inline] pub fn align_offset(self, align: usize) -> usize {
+                    if !align.is_power_of_two() { crate::panicking::panic("align_offset: align is not a power-of-two"); }
+                    crate::ptr::align_offset(self as usize, mem::size_of::<T>(), align)
+                }
+                #[inline] pub fn is_aligned(self) -> bool { (self as usize) % mem::align_of::<T>() == 0 }
+            }
+        };
+    }
     impl<T: ?Sized> *const T {
         #[inline] pub const fn is_null(self) -> bool { (self as *const u8 as usize) == 0 }
         #[inline] pub const fn cast<U>(self) -> *const U { self as *const U }
@@ -2167,9 +2213,27 @@ mod silk_prim_impls {
             if self.is_null() { None } else { Some(&*self) }
         }
         #[inline] pub const fn addr(self) -> usize { self as *const u8 as usize }
+        #[inline] pub const unsafe fn as_ref_unchecked<'a>(self) -> &'a T { &*self }
+        #[inline] pub const unsafe fn byte_offset_from<U: ?Sized>(self, origin: *const U) -> isize {
+            (self as *const u8).offset_from(origin as *const u8)
+        }
+        #[inline] pub const unsafe fn byte_offset_from_unsigned<U: ?Sized>(self, origin: *const U) -> usize {
+            self.byte_offset_from(origin) as usize
+        }
+    }
+
+    ptr_common_methods!(*const, set_data, as_ref_unchecked);
+
+    impl<T> *const [T] {
+        #[inline] pub const fn len(self) -> usize { unsafe { (&*self).len() } }
+        #[inline] pub const fn is_empty(self) -> bool { self.len() == 0 }
+        #[inline] pub const fn as_array<const N: usize>(self) -> Option<*const [T; N]> {
+            if self.len() == N { Some(self as *const [T; N]) } else { None }
+        }
     }
 
     impl<T> *const T {
+        #[inline] pub const unsafe fn offset_from_unsigned(self, origin: *const T) -> usize { self.offset_from(origin) as usize }
         #[inline] pub const unsafe fn offset(self, count: isize) -> *const T { intrinsics::arith_offset(self, count) }
         #[inline] pub const fn wrapping_offset(self, count: isize) -> *const T {
             let addr = (self as usize).wrapping_add((count as usize).wrapping_mul(mem::size_of::<T>()));
@@ -2194,14 +2258,34 @@ mod silk_prim_impls {
         #[inline] pub const unsafe fn as_ref<'a>(self) -> Option<&'a T> {
             if self.is_null() { None } else { Some(&*self) }
         }
-        #[inline] pub unsafe fn as_mut<'a>(self) -> Option<&'a mut T> {
+        #[inline] pub const unsafe fn as_mut<'a>(self) -> Option<&'a mut T> {
             if self.is_null() { None } else { Some(&mut *self) }
         }
         #[inline] pub const fn addr(self) -> usize { self as *const u8 as usize }
         #[inline] pub unsafe fn drop_in_place(self) { crate::ptr::drop_in_place(self); }
+        #[inline] pub const unsafe fn as_ref_unchecked<'a>(self) -> &'a T { &*self }
+        #[inline] pub const unsafe fn as_mut_unchecked<'a>(self) -> &'a mut T { &mut *self }
+        #[inline] pub const unsafe fn byte_offset_from<U: ?Sized>(self, origin: *const U) -> isize {
+            (self as *const u8).offset_from(origin as *const u8)
+        }
+        #[inline] pub const unsafe fn byte_offset_from_unsigned<U: ?Sized>(self, origin: *mut U) -> usize {
+            self.byte_offset_from(origin) as usize
+        }
+    }
+
+    ptr_common_methods!(*mut, set_data_mut, as_mut_unchecked);
+
+    impl<T> *mut [T] {
+        #[inline] pub const fn len(self) -> usize { unsafe { (&*self).len() } }
+        #[inline] pub const fn is_empty(self) -> bool { self.len() == 0 }
+        #[inline] pub const fn as_mut_array<const N: usize>(self) -> Option<*mut [T; N]> {
+            if self.len() == N { Some(self as *mut [T; N]) } else { None }
+        }
     }
 
     impl<T> *mut T {
+        #[inline] pub const unsafe fn offset_from(self, origin: *const T) -> isize { intrinsics::ptr_offset_from(self as *const T, origin) }
+        #[inline] pub const unsafe fn offset_from_unsigned(self, origin: *const T) -> usize { self.offset_from(origin) as usize }
         #[inline] pub const unsafe fn offset(self, count: isize) -> *mut T { intrinsics::arith_offset(self as *const T, count) as *mut T }
         #[inline] pub const fn wrapping_offset(self, count: isize) -> *mut T {
             let addr = (self as usize).wrapping_add((count as usize).wrapping_mul(mem::size_of::<T>()));
@@ -2222,7 +2306,7 @@ mod silk_prim_impls {
         #[inline] pub const unsafe fn copy_from_nonoverlapping(self, src: *const T, count: usize) { crate::ptr::copy_nonoverlapping(src, self, count); }
         #[inline] pub const unsafe fn copy_to(self, dest: *mut T, count: usize) { crate::ptr::copy(self, dest, count); }
         #[inline] pub const unsafe fn copy_to_nonoverlapping(self, dest: *mut T, count: usize) { crate::ptr::copy_nonoverlapping(self, dest, count); }
-        #[inline] pub unsafe fn replace(self, src: T) -> T { crate::ptr::replace(self, src) }
-        #[inline] pub unsafe fn swap(self, with: *mut T) { crate::ptr::swap(self, with); }
+        #[inline] pub const unsafe fn replace(self, src: T) -> T { crate::ptr::replace(self, src) }
+        #[inline] pub const unsafe fn swap(self, with: *mut T) { crate::ptr::swap(self, with); }
     }
 }

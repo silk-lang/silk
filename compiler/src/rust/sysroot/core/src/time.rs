@@ -3,7 +3,7 @@
 use crate::clone::Clone;
 use crate::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
 use crate::default::Default;
-use crate::fmt;
+use crate::fmt::{self, Write};
 use crate::hash::{Hash, Hasher};
 use crate::iter::{Iterator, Sum};
 use crate::marker::Copy;
@@ -64,16 +64,19 @@ impl fmt::Debug for TryFromFloatSecsError {
             .finish()
     }
 }
+impl TryFromFloatSecsError {
+    const fn message(&self) -> &'static str {
+        match self.kind {
+            FloatSecsErrorKind::Negative => "cannot convert float seconds to Duration: value is negative",
+            FloatSecsErrorKind::OverflowOrNan => {
+                "cannot convert float seconds to Duration: value is either too big or NaN"
+            }
+        }
+    }
+}
 impl fmt::Display for TryFromFloatSecsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
-            FloatSecsErrorKind::Negative => {
-                f.write_str("cannot convert float seconds to Duration: value is negative")
-            }
-            FloatSecsErrorKind::OverflowOrNan => f.write_str(
-                "cannot convert float seconds to Duration: value is either too big or NaN",
-            ),
-        }
+        fmt::Display::fmt(self.message(), f)
     }
 }
 impl crate::error::Error for TryFromFloatSecsError {}
@@ -275,60 +278,146 @@ impl Duration {
         (self.secs as f32) + (self.nanos as f32) / (NANOS_PER_SEC as f32)
     }
 
-    #[inline]
+    /// The nearest duration, or an error for negative, too large and undefined numbers.
     pub fn try_from_secs_f64(secs: f64) -> Result<Duration, TryFromFloatSecsError> {
-        if secs.is_nan() {
-            return Err(TryFromFloatSecsError {
-                kind: FloatSecsErrorKind::OverflowOrNan,
-            });
-        }
         if secs < 0.0 {
-            return Err(TryFromFloatSecsError {
-                kind: FloatSecsErrorKind::Negative,
-            });
+            return Err(TryFromFloatSecsError { kind: FloatSecsErrorKind::Negative });
         }
-        if secs >= 18_446_744_073_709_551_616.0 {
-            return Err(TryFromFloatSecsError {
-                kind: FloatSecsErrorKind::OverflowOrNan,
-            });
+        if !(secs < 18_446_744_073_709_551_616.0) {
+            return Err(TryFromFloatSecsError { kind: FloatSecsErrorKind::OverflowOrNan });
         }
-        let whole_secs = secs as u64;
-        let frac = secs - (whole_secs as f64);
-        let nanos = (frac * 1_000_000_000.0 + 0.5) as u32;
-        if nanos >= NANOS_PER_SEC {
-            if whole_secs == u64::MAX {
-                return Err(TryFromFloatSecsError {
-                    kind: FloatSecsErrorKind::OverflowOrNan,
-                });
-            }
-            Ok(Duration {
-                secs: whole_secs + 1,
-                nanos: nanos - NANOS_PER_SEC,
-            })
+        // The number is mantissa / 2^shift, or mantissa * 2^-shift.
+        let bits = secs.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let mantissa = if exponent == 0 { 0 } else { (bits & 0xf_ffff_ffff_ffff) | (1 << 52) };
+        let shift = 1075 - exponent;
+        if shift <= 0 {
+            return Ok(Duration { secs: mantissa << -shift, nanos: 0 });
+        }
+        if shift > 90 {
+            return Ok(Duration::ZERO);
+        }
+        let shift = shift as u32;
+        let whole = (mantissa as u128) >> shift;
+        let scaled = ((mantissa as u128) - (whole << shift)) * (NANOS_PER_SEC as u128);
+        let mut nanos = scaled >> shift;
+        let rest = scaled - (nanos << shift);
+        let half = 1u128 << (shift - 1);
+        if rest > half || (rest == half && nanos % 2 == 1) {
+            nanos += 1;
+        }
+        if nanos == NANOS_PER_SEC as u128 {
+            Ok(Duration { secs: whole as u64 + 1, nanos: 0 })
         } else {
-            Ok(Duration {
-                secs: whole_secs,
-                nanos,
-            })
+            Ok(Duration { secs: whole as u64, nanos: nanos as u32 })
         }
     }
 
+    /// The nearest duration, or an error for negative, too large and undefined numbers.
     #[inline]
     pub fn try_from_secs_f32(secs: f32) -> Result<Duration, TryFromFloatSecsError> {
         Self::try_from_secs_f64(secs as f64)
     }
 
+    /// The nearest duration.
     #[inline]
+    #[track_caller]
     pub fn from_secs_f64(secs: f64) -> Duration {
         match Self::try_from_secs_f64(secs) {
             Ok(d) => d,
-            Err(e) => crate::panicking::panic_display(&e),
+            Err(e) => crate::panicking::panic(e.message()),
         }
     }
 
+    /// The nearest duration.
     #[inline]
+    #[track_caller]
     pub fn from_secs_f32(secs: f32) -> Duration {
         Self::from_secs_f64(secs as f64)
+    }
+
+    /// The duration of `nanos` nanoseconds.
+    #[inline]
+    #[track_caller]
+    pub const fn from_nanos_u128(nanos: u128) -> Duration {
+        let secs = nanos / (NANOS_PER_SEC as u128);
+        if secs > u64::MAX as u128 {
+            crate::panicking::panic("overflow in `Duration::from_nanos_u128`");
+        }
+        Duration { secs: secs as u64, nanos: (nanos % (NANOS_PER_SEC as u128)) as u32 }
+    }
+
+    /// The duration of `hours` hours.
+    #[inline]
+    #[track_caller]
+    pub const fn from_hours(hours: u64) -> Duration {
+        if hours > u64::MAX / 3600 {
+            crate::panicking::panic("overflow in Duration::from_hours");
+        }
+        Duration::from_secs(hours * 3600)
+    }
+
+    /// The duration of `mins` minutes.
+    #[inline]
+    #[track_caller]
+    pub const fn from_mins(mins: u64) -> Duration {
+        if mins > u64::MAX / 60 {
+            crate::panicking::panic("overflow in Duration::from_mins");
+        }
+        Duration::from_secs(mins * 60)
+    }
+
+    /// The difference, whichever of the two is longer.
+    #[inline]
+    pub const fn abs_diff(self, other: Duration) -> Duration {
+        match self.checked_sub(other) {
+            Some(d) => d,
+            None => other.saturating_sub(self),
+        }
+    }
+
+    /// This duration `rhs` times.
+    #[inline]
+    #[track_caller]
+    pub fn mul_f64(self, rhs: f64) -> Duration {
+        Duration::from_secs_f64(rhs * self.as_secs_f64())
+    }
+
+    /// This duration `rhs` times.
+    #[inline]
+    #[track_caller]
+    pub fn mul_f32(self, rhs: f32) -> Duration {
+        self.mul_f64(rhs as f64)
+    }
+
+    /// This duration divided by `rhs`.
+    #[inline]
+    #[track_caller]
+    pub fn div_f64(self, rhs: f64) -> Duration {
+        Duration::from_secs_f64(self.as_secs_f64() / rhs)
+    }
+
+    /// This duration divided by `rhs`.
+    #[inline]
+    #[track_caller]
+    pub fn div_f32(self, rhs: f32) -> Duration {
+        self.div_f64(rhs as f64)
+    }
+
+    /// How many times `rhs` fits into this duration.
+    #[inline]
+    pub const fn div_duration_f64(self, rhs: Duration) -> f64 {
+        let nanos = (self.secs as f64) * (NANOS_PER_SEC as f64) + (self.nanos as f64);
+        let rhs_nanos = (rhs.secs as f64) * (NANOS_PER_SEC as f64) + (rhs.nanos as f64);
+        nanos / rhs_nanos
+    }
+
+    /// How many times `rhs` fits into this duration.
+    #[inline]
+    pub const fn div_duration_f32(self, rhs: Duration) -> f32 {
+        let nanos = (self.secs as f32) * (NANOS_PER_SEC as f32) + (self.nanos as f32);
+        let rhs_nanos = (rhs.secs as f32) * (NANOS_PER_SEC as f32) + (rhs.nanos as f32);
+        nanos / rhs_nanos
     }
 }
 
@@ -472,42 +561,94 @@ impl<'a> Sum<&'a Duration> for Duration {
     }
 }
 
+/// `integer + fraction / (10 * unit)` with the precision of `f`, followed by `suffix`.
+fn fmt_decimal(
+    f: &mut fmt::Formatter<'_>,
+    integer: u64,
+    mut fraction: u32,
+    mut unit: u32,
+    suffix: &str,
+) -> fmt::Result {
+    let mut integer = integer as u128;
+    let mut digits = [b'0'; 9];
+    let mut len = 0;
+    let limit = f.precision().unwrap_or(9).min(9);
+    while fraction > 0 && len < limit {
+        digits[len] = b'0' + (fraction / unit) as u8;
+        fraction %= unit;
+        unit /= 10;
+        len += 1;
+    }
+    // Round to the nearest, and to an even digit in the middle.
+    if fraction > 0 && fraction >= unit * 5 {
+        let odd = if len > 0 { digits[len - 1] % 2 == 1 } else { integer % 2 == 1 };
+        if fraction > unit * 5 || odd {
+            let mut at = len;
+            loop {
+                if at == 0 {
+                    integer += 1;
+                    break;
+                }
+                at -= 1;
+                if digits[at] < b'9' {
+                    digits[at] += 1;
+                    break;
+                }
+                digits[at] = b'0';
+            }
+        }
+    }
+    let shown = f.precision().unwrap_or(len);
+    let sign = if f.sign_plus() { "+" } else { "" };
+    // The digits and as many zeros as the precision asks for beyond them.
+    let text = unsafe { crate::str::from_utf8_unchecked(&digits[..shown.min(9)]) };
+    let write = |f: &mut fmt::Formatter<'_>| {
+        if shown > 0 {
+            f.write_fmt(format_args!("{}{}.{:0<3$}{4}", sign, integer, text, shown, suffix))
+        } else {
+            f.write_fmt(format_args!("{}{}{}", sign, integer, suffix))
+        }
+    };
+    let width = match f.width() {
+        None => return write(f),
+        Some(width) => width,
+    };
+    let mut used = sign.len() + suffix.chars().count() + 1;
+    let mut rest = integer / 10;
+    while rest > 0 {
+        used += 1;
+        rest /= 10;
+    }
+    if shown > 0 {
+        used += 1 + shown;
+    }
+    let pad = width.saturating_sub(used);
+    let before = match f.align() {
+        Some(fmt::Alignment::Right) => pad,
+        Some(fmt::Alignment::Center) => pad / 2,
+        _ => 0,
+    };
+    let fill = f.fill();
+    for _ in 0..before {
+        try_res!(f.write_char(fill));
+    }
+    try_res!(write(f));
+    for _ in before..pad {
+        try_res!(f.write_char(fill));
+    }
+    Ok(())
+}
+
 impl fmt::Debug for Duration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.secs == 0 && self.nanos == 0 {
-            return f.write_str("0ns");
-        }
         if self.secs > 0 {
-            try_res!(fmt::Display::fmt(&self.secs, f));
-            if self.nanos > 0 {
-                try_res!(f.write_str("."));
-                let mut buf = [b'0'; 9];
-                let mut n = self.nanos;
-                let mut idx = 9;
-                while idx > 0 {
-                    idx -= 1;
-                    buf[idx] = b'0' + (n % 10) as u8;
-                    n /= 10;
-                }
-                let mut end = 9;
-                while end > 0 && buf[end - 1] == b'0' {
-                    end -= 1;
-                }
-                let s = unsafe { crate::str::from_utf8_unchecked(&buf[..end]) };
-                try_res!(f.write_str(s));
-            }
-            f.write_str("s")
+            fmt_decimal(f, self.secs, self.nanos, NANOS_PER_SEC / 10, "s")
         } else if self.nanos >= NANOS_PER_MILLI {
-            let ms = self.nanos / NANOS_PER_MILLI;
-            try_res!(fmt::Display::fmt(&ms, f));
-            f.write_str("ms")
+            fmt_decimal(f, (self.nanos / NANOS_PER_MILLI) as u64, self.nanos % NANOS_PER_MILLI, NANOS_PER_MILLI / 10, "ms")
         } else if self.nanos >= NANOS_PER_MICRO {
-            let us = self.nanos / NANOS_PER_MICRO;
-            try_res!(fmt::Display::fmt(&us, f));
-            f.write_str("µs")
+            fmt_decimal(f, (self.nanos / NANOS_PER_MICRO) as u64, self.nanos % NANOS_PER_MICRO, NANOS_PER_MICRO / 10, "\u{b5}s")
         } else {
-            try_res!(fmt::Display::fmt(&self.nanos, f));
-            f.write_str("ns")
+            fmt_decimal(f, self.nanos as u64, 0, 1, "ns")
         }
     }
 }
