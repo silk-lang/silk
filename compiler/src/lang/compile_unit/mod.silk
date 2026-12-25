@@ -205,7 +205,9 @@ import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.sync { Mutex, Condvar }
-import driver.worker_group { WorkerContext, runWorkers }
+import driver.timeline as timeline
+import driver.crew { Crew, Launch, Share }
+import driver.worker_group { WorkerContext }
 import std.mem.layout { AllocError }
 import std.mem.ops { Ordering as SortOrder, replace }
 import std.proc { Command }
@@ -1428,18 +1430,18 @@ pub struct UnitCodegenConfig {
   pub emitSeenTable: bool,
   /// Native executable with C sources in the same link.
   pub mixedLink: bool,
-  spareJobs: *const AtomicUsize,
-  maxJobs: usize,
+  crew: *const Crew,
+  launch: *const Launch,
 }
 
 impl UnitCodegenConfig {
   /// Only for a module worker whose entire unit (including SSA storage)
   /// is allocated with the same thread-safe allocator. The worker must
-  /// own the unit until all optimizations finish. The budget belongs to
-  /// the enclosing module queue, which must outlive every copy of this config.
-  pub unsafe fn setFunctionJobs(self: &mut Self, jobs: &AtomicUsize, maxJobs: usize) {
-    self.maxJobs = maxJobs
-    self.spareJobs = @cast<*const AtomicUsize>(jobs)
+  /// own the unit until all optimizations finish. The crew must outlive
+  /// every copy of this config.
+  pub unsafe fn setCrew(self: &mut Self, crew: &Crew, launch: &Launch) {
+    self.crew = @cast<*const Crew>(crew)
+    self.launch = @cast<*const Launch>(launch)
   }
 
   /// LLVM and direct Wasm both collect SSA before encoding a whole unit.
@@ -1466,8 +1468,8 @@ impl UnitCodegenConfig {
       .wasmSimd = false,
       .emitSeenTable = false,
       .mixedLink = false,
-      .spareJobs = nullptr,
-      .maxJobs = 1,
+      .crew = nullptr,
+      .launch = nullptr,
     }
     return cfg
   }
@@ -1492,8 +1494,8 @@ impl UnitCodegenConfig {
       .wasmSimd = false,
       .emitSeenTable = false,
       .mixedLink = false,
-      .spareJobs = nullptr,
-      .maxJobs = 1,
+      .crew = nullptr,
+      .launch = nullptr,
     }
     return cfg
   }
@@ -2163,15 +2165,79 @@ fn calleeReadName(symbol: &[u8], candSyms: &[ByteBuf], slots: &[usize], candName
   return symbolHashId(symbol)
 }
 
+/// A worker may transfer its final interface while continuing with private
+/// bodies. A second event with no interface signals that it can be joined.
+pub owned struct ModuleEvent {
+  pub id: u32,
+  pub iface: Option<ModuleInterface>,
+}
+
+pub owned struct ModuleEvents {
+  pending: Mutex<Vec<ModuleEvent>>,
+  arrived: Condvar,
+}
+
+impl ModuleEvents {
+  pub fn new(a: AllocRef, limit: usize) -> Result<Self, AllocError> {
+    // At most two events per reserved job. Completion must never allocate,
+    // even when a worker failed because it ran out of memory.
+    return .Ok(Self {
+      .pending = Mutex<Vec<ModuleEvent>>.new(try Vec<ModuleEvent>.withCapacity(a, limit * 2)),
+      .arrived = Condvar.new(),
+    })
+  }
+
+  pub fn send(self: &Self, event: ModuleEvent) {
+    var guard = self.pending.lock()
+    _ = guard.getMut().push(event)
+    self.arrived.notifyOne()
+  }
+
+  pub fn receive(self: &Self) -> ModuleEvent {
+    var guard = self.pending.lock()
+    while (true) {
+      // FIFO ensures a completion never overtakes its own interface.
+      if let .Some(event) = guard.getMut().remove(0) { return event }
+      self.arrived.wait(&mut guard)
+    }
+    return ModuleEvent { .id = ~0u32, .iface = Option<ModuleInterface>.None }
+  }
+}
+
+// Where the interface of the module at hand goes once it is final. Importers need it to start, so
+// this happens as early as possible, with most of the module's own functions still to be compiled.
+struct Publisher<'a> {
+  events: Option<&'a ModuleEvents>,
+  module: u32,
+  sent: bool,
+}
+
+impl<'a> Publisher<'a> {
+  fn waits(self: &Self) -> bool { return !self.sent && Type.isVariant(&self.events, .Some) }
+
+  fn none() -> Publisher<'a> { return Publisher { .events = .None, .module = ~0u32, .sent = false } }
+
+  // Leaves an empty interface behind: nothing may read or extend it any more.
+  fn send(self: &mut Self, a: AllocRef, iface: &mut ModuleInterface) -> Result<bool, AllocError> {
+    if (self.sent) { return .Ok(false) }
+    if let .Some(events) = self.events {
+      self.sent = true
+      var ready = replace(iface, try ModuleInterface.empty(a, ""))
+      events.send(ModuleEvent { .id = self.module, .iface = Option<ModuleInterface>.Some(ready) })
+      return .Ok(true)
+    }
+    return .Ok(false)
+  }
+}
+
 // Eligibility and cache keys describe the function *before* optimization.
 struct PreparedBody {
   summarize: bool,
   nativeLeaf: bool,
   saved: Option<Key128>,
+  // The cache has its code, so that it was not optimized.
+  kept: bool,
 }
-
-// The interface gets something from the function besides its code.
-fn sharesBody(plan: &PreparedBody) -> bool { return plan.summarize || plan.nativeLeaf }
 
 owned struct NativeOutput {
   a64: A64Fragment,
@@ -2184,6 +2250,8 @@ owned struct WholeUnitFn {
   dropRoots: Vec<TypeId>,
   code: Option<NativeOutput>,
   prepared: Option<PreparedBody>,
+  // The interface already has what importers can take of the function, which is this record.
+  shared: Option<Option<ByteBuf>>,
   specIndex: usize,
   localObjects: Vec<CDataObject>,
 }
@@ -3124,21 +3192,6 @@ owned struct PrepareQueue<'a> {
   tables: *const SharedTables,
 }
 
-// Reserve spare jobs only during a parallel phase. A module returning
-// its worker to the budget can help a sibling that is still compiling.
-owned struct FunctionBudget {
-  spare: *const AtomicUsize,
-  extra: usize,
-}
-
-impl Drop for FunctionBudget {
-  fn drop(self: &mut Self) {
-    if (self.extra != 0) {
-      unsafe { _ = (*self.spare).fetchAdd(self.extra, Ordering.Relaxed) }
-    }
-  }
-}
-
 // What the cache of single bodies tells targets and levels apart by.
 fn targetTagOf(target: &CTarget) -> u32 {
   if (target.id() == Id.Aarch64AppleDarwin) { return 3 }
@@ -3150,28 +3203,18 @@ fn optTagOf(level: Level) -> u32 {
   return level.isSize() ? 2 : 1
 }
 
-fn reserveJobs(cfg: &UnitCodegenConfig, enabled: bool, count: usize) -> FunctionBudget {
-  var extra = 0usize
-  if (enabled && cfg.spareJobs != nullptr) {
-    // While modules compete for helpers, leave room for larger batches.
-    // The last active module can still use the entire worker budget.
-    const limit = count / 32
-    unsafe {
-      var n = (*cfg.spareJobs).load(Ordering.Relaxed)
-      while (n > 0) {
-        const take = n + 1 == cfg.maxJobs || n < limit ? n : limit
-        if (take == 0) { break }
-        match (*cfg.spareJobs).compareExchange(n, n - take, Ordering.Relaxed, Ordering.Relaxed) {
-          .Ok(_) => {
-            extra = take
-            break
-          },
-          .Err(actual) => { n = actual },
-        }
-      }
-    }
-  }
-  return FunctionBudget { .spare = cfg.spareJobs, .extra = extra }
+// Whether functions of this unit can be worked on in other threads.
+fn canSpread(cfg: &UnitCodegenConfig) -> bool { return cfg.crew != nullptr }
+
+// Runs `run` until it has done the `count` items that it claims through `next`, here and in the
+// threads that have nothing better to do when it is worth it.
+unsafe fn spread(cfg: &UnitCodegenConfig, wide: bool, context: *const void, run: *fn(WorkerContext, Share) -> bool,
+  next: &AtomicUsize, count: usize) -> Result<bool, AllocError> {
+  if (count == 0) { return .Ok(true) }
+  const good = wide && canSpread(cfg) ? (*cfg.crew).spread(context, run, next, count, &*cfg.launch)
+  : run (WorkerContext { .context = context }, Share.alone())
+  if (!good) { return .Err(AllocError.OutOfMemory) }
+  return .Ok(true)
 }
 
 // A function that LLVM gets once what importers may take of it is recorded.
@@ -3220,17 +3263,19 @@ fn improveFunction(a: AllocRef, f: &mut SsaFunction, level: Level, skipped: &Ski
   return .Ok(true)
 }
 
-fn runImprove(worker: WorkerContext) -> bool {
+fn runImprove(worker: WorkerContext, share: Share) -> bool {
+  timeline.mark("improve", timeline.NO_MODULE, false)
   unsafe {
     var q = &*@cast<*const ImproveQueue>(worker.context)
     var skipped = ssa_pipeline.skippedFromEnv(q.alloc)
-    while (true) {
+    while (share.stays()) {
       const i = q.next.fetchAdd(1, Ordering.Relaxed)
       if (i >= q.order.len()) { break }
       var job = &mut *(q.jobs + q.order.at(i).job)
       if let .Err(_) = improveFunction(q.alloc, &mut (*(q.bodies + job.function)).function, q.level, &skipped, &mut job.tables) { return false }
     }
   }
+  timeline.mark("improve", timeline.NO_MODULE, true)
   return true
 }
 
@@ -3246,13 +3291,12 @@ fn improveForLlvm(a: AllocRef, cfg: &UnitCodegenConfig, opt: &mut OptOutputs, jo
     total += cost
     if (cost > most) { most = cost }
   }
-  var budget = reserveJobs(cfg, count >= 16 || total - most >= 512, count)
   sortBy<ImproveOrder>(order.asMutSlice(), compareCosts)
   unsafe {
     var queue: ImproveQueue = {
       .alloc = a, .next = AtomicUsize.new(0), .bodies = opt.llvmFunctions.asMutSlice().ptr, .jobs = jobs.asMutSlice().ptr, .order = order, .level = cfg.optLevel,
     }
-    try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runImprove, count, 1 + budget.extra)
+    try spread(cfg, count >= 16 || total - most >= 512, @cast<*const void>(&queue), &runImprove, &queue.next, count)
   }
   // Each function's tables follow its other objects.
   var made = 0usize
@@ -3294,32 +3338,40 @@ fn worthThreads(cands: &[InlineCandidate]) -> bool {
   return total - most >= 512
 }
 
-fn runPrepare(worker: WorkerContext) -> bool {
+fn runPrepare(worker: WorkerContext, share: Share) -> bool {
+  timeline.mark("optimize", timeline.NO_MODULE, false)
   unsafe {
     var q = &*@cast<*const PrepareQueue<'static>>(worker.context)
     var objects: &[DataObject] = { .ptr = q.objects, .len = q.objectCount }
     var tables = &*q.tables
     var skipped = ssa_pipeline.skippedFromEnv(q.alloc)
     const jobs = q.jobs.asSlice()
-    while (true) {
+    while (share.stays()) {
       var i = q.next.fetchAdd(1, Ordering.Relaxed)
       if (i >= jobs.len) { break }
       const job = jobs[i]
       // Hash the original SSA before this worker optimizes it. The cache
       // stays read-only until all jobs join and publication resumes in order.
       var fs = &*job.spec
-      const saved = machineKey(q.reuse, q.seed, &*job.cand, &*job.info, fs, job.summarize, job.leaf, &job.traits)
-      (*job.info).prepared = .Some(PreparedBody {
-        .summarize = job.summarize, .nativeLeaf = job.leaf, .saved = saved
-      })
-      if let .Some(id) = saved {
-        if let .Some(code) = q.persist.optimizedBody(id) {
-          if (!(job.summarize || job.leaf)) { continue }
-          if let .Some(_) = readShared(code, &*q.names) { continue }
+      if (Type.isVariant(&(*job.info).prepared, .None)) {
+        const saved = machineKey(q.reuse, q.seed, &*job.cand, &*job.info, fs, job.summarize, job.leaf, &job.traits)
+        var plan = PreparedBody { .summarize = job.summarize, .nativeLeaf = job.leaf, .saved = saved, .kept = false }
+        if let .Some(id) = saved {
+          if let .Some(code) = q.persist.optimizedBody(id) {
+            // The interface gets something from the function besides its code.
+            plan.kept = !(job.summarize || job.leaf) || Type.isVariant(&readShared(code, &*q.names), .Some)
+          }
+        }
+        const kept = plan.kept
+        (*job.info).prepared = .Some(plan)
+        if (!kept) {
+          if let .Err(_) = prepareBody(q.alloc, &mut *job.cand, &mut *job.info, q.level, &skipped, objects, tables, q.target) {
+            return false
+          }
         }
       }
-      if let .Err(_) = prepareBody(q.alloc, &mut *job.cand, &mut *job.info, q.level, &skipped, objects, tables, q.target) {
-        return false
+      if let .Some(plan) = &(*job.info).prepared {
+        if (plan.kept) { continue }
       }
       if (job.emit) {
         var code = NativeOutput {
@@ -3333,7 +3385,52 @@ fn runPrepare(worker: WorkerContext) -> bool {
       }
     }
   }
+  timeline.mark("optimize", timeline.NO_MODULE, true)
   return true
+}
+
+fn prepareJob(cand: &mut InlineCandidate, info: &mut WholeUnitFn, fs: &EmitFunctionSpec, summarize: bool, leaf: bool, traits: ShareTraits, emit: bool) -> PrepareJob {
+  return PrepareJob {
+    .summarize = summarize, .leaf = leaf, .traits = traits, .emit = emit,
+    .cost = cand.function.instructionCount(),
+    .spec = unsafe { @cast<*const EmitFunctionSpec>(fs) },
+    .cand = unsafe { @cast<*InlineCandidate>(cand) },
+    .info = unsafe { @cast<*WholeUnitFn>(info) },
+  }
+}
+
+// Has a function that others may copy more value numbers than its record can name, but not more values?
+fn sparseNumbers(cand: &InlineCandidate) -> bool {
+  const f = &cand.function
+  return f.valueCount() > 255 && ((!f.secondResultKind.isUnit() && f.heldCount() <= 96)
+    || (cand.hint == InlineHint.Always && f.heldCount() <= 240))
+}
+
+// Gives the interface what importers can take of a function after its passes.
+fn recordShared(a: AllocRef, iface: &mut ModuleInterface, cand: &mut InlineCandidate, names: &mut PublicNames, summarize: bool, leaf: bool,
+  traits: &ShareTraits) -> Result<Option<ByteBuf>, AllocError> {
+  const start = SharedStart.of(iface, names)
+  const simple = summarize && try recordScalarLeaf(a, iface, &cand.function)
+  if (leaf && !simple && (traits.mixedLeaf || inlineSymbol(iface, cand.function.name()))) {
+    // Dead temporaries still occupy SSA numbers. Reclaim them before
+    // deciding whether the byte-sized value namespace is sufficient.
+    if (sparseNumbers(cand)) {
+      _ = try cand.function.pack()
+    }
+    // Even in a large Direct caller these tiny tests often collapse into a branch.
+    const f = &cand.function
+    const predicate = f.result.isInteger() && !f.result.isVector() && f.result.bits == 1
+      && f.blockCount() == 1 && f.heldCount() <= 6 && f.arguments.len() <= 2
+    const requested = cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always || predicate
+    // Most callers cannot import a large update in full. Publish a small
+    // read-only path to its early return with a fallback to the original.
+    const guard = traits.modeOrCount && cand.hint == InlineHint.Default && WI.canGuard(f)
+    const early = guard && WI.exceedsImport(f) && try WI.recordPrefix(a, &mut iface.inlineBodies, f)
+    if (!early && !try recordForwarder(a, iface, &cand.function, names, requested) && guard && !WI.exceedsImport(f)) {
+      _ = try WI.recordPrefix(a, &mut iface.inlineBodies, f)
+    }
+  }
+  return start.record(a, iface, names)
 }
 
 struct LowerInputs<'a> {
@@ -3585,7 +3682,8 @@ struct LowerQueue<'a> {
 // Lowering borrows immutable declarations, types and source bodies. Each
 // worker owns its lowering scratch and its claimed result slots. There are
 // no cache, diagnostic or symbol-table mutations until all workers join.
-fn runLower(worker: WorkerContext) -> bool {
+fn runLower(worker: WorkerContext, share: Share) -> bool {
+  timeline.mark("lower", timeline.NO_MODULE, false)
   unsafe {
     var q = &*@cast<*const LowerQueue<'static>>(worker.context)
     var ctx = q.ctx
@@ -3595,7 +3693,7 @@ fn runLower(worker: WorkerContext) -> bool {
     var facts = match LS.linkFactsOf(a, ctx.parsed.typed.decls.asSlice()) {
       .Ok(v) => v, .Err(_) => { return false },
     }
-    while (true) {
+    while (share.stays()) {
       var i = q.next.fetchAdd(1, Ordering.Relaxed)
       if (i >= q.count) { break }
       var job = &mut *(q.jobs + (q.count - 1 - i))
@@ -3618,6 +3716,7 @@ fn runLower(worker: WorkerContext) -> bool {
       job.body = .Some(lowered)
     }
   }
+  timeline.mark("lower", timeline.NO_MODULE, true)
   return true
 }
 
@@ -3633,7 +3732,7 @@ fn needsLowering<'a>(ctx: &LowerInputs<'a>, flags: &[bool], hits: &[u32], i: usi
 fn lowerBatch<'a>(ctx: &LowerInputs<'a>, flags: &[bool], hits: &[u32], dump: bool) -> Result<Vec<LowerJob>, AllocError> {
   var a = ctx.alloc
   var jobs = Vec<LowerJob>.new(a)
-  if (ctx.cfg.spareJobs == nullptr || ctx.specs.len < 16 || ctx.cfg.emitSeenTable || ctx.cfg.mixedLink ||
+  if (!canSpread(ctx.cfg) || ctx.specs.len < 16 || ctx.cfg.emitSeenTable || ctx.cfg.mixedLink ||
     ctx.cfg.stagesSsa() || dump) { return .Ok(jobs) }
   var count = 0usize
   for (var i: usize = 0; i < ctx.specs.len; i++) {
@@ -3641,8 +3740,7 @@ fn lowerBatch<'a>(ctx: &LowerInputs<'a>, flags: &[bool], hits: &[u32], dump: boo
       count++
     }
   }
-  var budget = reserveJobs(ctx.cfg, count >= 12, count)
-  if (budget.extra == 0) { return .Ok(jobs) }
+  if (count < 12) { return .Ok(jobs) }
   jobs = try Vec<LowerJob>.withCapacity(a, count)
   for (var remaining = ctx.specs.len; remaining > 0; remaining--) {
     const i = remaining - 1
@@ -3656,7 +3754,7 @@ fn lowerBatch<'a>(ctx: &LowerInputs<'a>, flags: &[bool], hits: &[u32], dump: boo
     var queue: LowerQueue = {
       .ctx = ctx, .next = AtomicUsize.new(0), .jobs = jobs.asMutSlice().ptr, .count = count
     }
-    try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runLower, count, 1 + budget.extra)
+    try spread(ctx.cfg, true, @cast<*const void>(&queue), &runLower, &queue.next, count)
   }
   return .Ok(jobs)
 }
@@ -3783,6 +3881,7 @@ fn emitUnitWhole<'a>(
   opt: &mut OptOutputs,
   errorDetail: &mut ByteBuf,
   kept: &mut KeptBodies,
+  publisher: &mut Publisher<'a>,
 ) -> Result<bool, AllocError> {
   var targetId = target.id()
   var isAarch64 = targetId == Id.Aarch64AppleDarwin
@@ -3962,7 +4061,7 @@ fn emitUnitWhole<'a>(
       }
       try cands.push(candItem)
       var infoItem: WholeUnitFn = {
-        .prepared = Option<PreparedBody>.None, .code = Option<NativeOutput>.None,
+        .prepared = Option<PreparedBody>.None, .code = Option<NativeOutput>.None, .shared = Option<Option<ByteBuf>>.None,
         .specIndex = fi,
         .localObjects = locMoved,
         .dropRoots = replace(&mut lowered.dropRoots, Vec<TypeId>.new(a)),
@@ -4211,47 +4310,82 @@ fn emitUnitWhole<'a>(
     seed.appendWord(@cast<u64>(sharedTables.unnamed), 8)
     for (var i: usize = 0; i < sharedTables.unnamed; i++) { OC.object(&mut seed, &tables[i]) }
   }
-  // Narrow module levels leave idle cores. Once inlining is complete,
-  // independent functions can use them without changing publication order.
-  // Keep the ordinary serial path for small modules and per-body replay.
   var directTarget = isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
+  const threads = !stageSsa && !cfg.mixedLink && cfg.enableInline && bodyCache.discardTemplates
+  const early = threads && publisher.waits()
   {
-    const several = !stageSsa && !cfg.mixedLink && cfg.enableInline && bodyCache.discardTemplates
-      && (n >= 16 || worthThreads(cands.asSlice()))
-    var budget = reserveJobs(cfg, several, n)
-    if (budget.extra != 0) {
-      var queue: PrepareQueue = {
-        .names = unsafe { @cast<*const PublicNames>(&publicNames) }, .persist = persist, .reuse = reuse, .seed = seed,
-        .jobs = try Vec<PrepareJob>.withCapacity(a, n),
-        .next = AtomicUsize.new(0),
-        .alloc = a, .level = cfg.optLevel, .target = directTarget,
-        .objects = fileRoObjects.ptr, .objectCount = fileRoObjects.len,
-        .tables = unsafe { @cast<*const SharedTables>(&sharedTables) },
-      }
-      var cs = cands.asMutSlice()
-      var ins = infos.asMutSlice()
+    const several = threads && (n >= 16 || worthThreads(cands.asSlice()))
+    var queue: PrepareQueue = {
+      .names = unsafe { @cast<*const PublicNames>(&publicNames) }, .persist = persist, .reuse = reuse, .seed = seed,
+      .jobs = try Vec<PrepareJob>.withCapacity(a, threads ? n : 0),
+      .next = AtomicUsize.new(0),
+      .alloc = a, .level = cfg.optLevel, .target = directTarget,
+      .objects = fileRoObjects.ptr, .objectCount = fileRoObjects.len,
+      .tables = unsafe { @cast<*const SharedTables>(&sharedTables) },
+    }
+    var cs = cands.asMutSlice()
+    var ins = infos.asMutSlice()
+    if (early) {
+      // Other modules wait for the interface, and only a few functions add to it. Those go first.
       for (var i: usize = 0; i < n; i++) {
         // The candidate stack is reversed for pop(), but omit stays in emission order.
         if (!omit.isEmpty() && omit.asSlice()[n - 1 - i]) { continue }
-        var cand = &mut cs[i]
-        var info = &mut ins[i]
-        var fs = &fnSpecs[info.specIndex]
-        const summarize = canSummarize(cand, scalarOps)
-        const leaf = canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
-        try queue.jobs.push(PrepareJob {
-          .summarize = summarize, .leaf = leaf,
-          .traits = shareTraits(cand, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames),
-          .cost = cand.function.instructionCount(),
-          .spec = unsafe { @cast<*const EmitFunctionSpec>(fs) },
-          // Recording two-register leaves can still repack SSA values.
-          .emit = !cfg.emitSeenTable && (!leaf || cand.function.secondResultKind.isUnit()),
-          .cand = unsafe { @cast<*InlineCandidate>(cand) },
-          .info = unsafe { @cast<*WholeUnitFn>(info) },
-        })
+        const fs = &fnSpecs[ins[i].specIndex]
+        const summarize = canSummarize(&cs[i], scalarOps)
+        const leaf = canRecordLeaf(&cs[i], nativeOps, !decls[fs.declId].isExportC, directGuards)
+        if (!(summarize || leaf) || !inlineSymbol(iface, cs[i].function.name())) { continue }
+        const traits = shareTraits(&cs[i], false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
+        try queue.jobs.push(prepareJob(&mut cs[i], &mut ins[i], fs, summarize, leaf, traits, false))
       }
       sortBy<PrepareJob>(queue.jobs.asMutSlice(), comparePrepareJobs)
       unsafe {
-        try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runPrepare, queue.jobs.len(), 1 + budget.extra)
+        try spread(cfg, several, @cast<*const void>(&queue), &runPrepare, &queue.next, queue.jobs.len())
+      }
+      for (var i = n; i > 0; i--) {
+        if (!omit.isEmpty() && omit.asSlice()[n - i]) { continue }
+        var cand = &mut cs[i - 1]
+        var info = &mut ins[i - 1]
+        const fs = &fnSpecs[info.specIndex]
+        const summarize = canSummarize(cand, scalarOps)
+        const leaf = canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
+        if let .Some(plan) = &info.prepared {
+          if (plan.kept) {
+            if let .Some(id) = plan.saved {
+              if let .Some(whole) = persist.optimizedBody(id) {
+                if let .Some(record) = readShared(whole, &publicNames) { _ = try addShared(a, iface, cand.function.name(), &record) }
+              }
+            }
+            info.shared = .Some(Option<ByteBuf>.None)
+            continue
+          }
+        } else if (!(summarize || leaf)) { continue }
+        const planned = match &info.prepared {
+          .Some(plan) => *plan, .None => PreparedBody { .summarize = false, .nativeLeaf = false, .saved = .None, .kept = false }
+        }
+        const traits = shareTraits(cand, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
+        info.shared = .Some(try recordShared(a, iface, cand, &mut publicNames, planned.summarize, planned.nativeLeaf, &traits))
+      }
+      _ = try publisher.send(a, iface)
+      queue.jobs.clear()
+      queue.next = AtomicUsize.new(0)
+    }
+    // Narrow module levels leave idle cores. Once inlining is complete,
+    // independent functions can use them without changing publication order.
+    // Keep the ordinary serial path for small modules and per-body replay.
+    if (several && canSpread(cfg)) {
+      for (var i: usize = 0; i < n; i++) {
+        if (!omit.isEmpty() && omit.asSlice()[n - 1 - i]) { continue }
+        const fs = &fnSpecs[ins[i].specIndex]
+        const summarize = canSummarize(&cs[i], scalarOps)
+        const leaf = canRecordLeaf(&cs[i], nativeOps, !decls[fs.declId].isExportC, directGuards)
+        const traits = shareTraits(&cs[i], false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
+        // Recording two-register leaves can still repack SSA values.
+        const emit = !cfg.emitSeenTable && (early || !leaf || cs[i].function.secondResultKind.isUnit())
+        try queue.jobs.push(prepareJob(&mut cs[i], &mut ins[i], fs, summarize, leaf, traits, emit))
+      }
+      sortBy<PrepareJob>(queue.jobs.asMutSlice(), comparePrepareJobs)
+      unsafe {
+        try spread(cfg, true, @cast<*const void>(&queue), &runPrepare, &queue.next, queue.jobs.len())
       }
     }
   }
@@ -4469,9 +4603,6 @@ fn emitUnitWhole<'a>(
     }
     // A cached fragment holds machine code only. Rebuild small public
     // descriptions from SSA on body hits too, keeping warm and cold builds identical.
-    // A wrapper with a register pair may have just absorbed an aggregate
-    // producer. Run promotion before applying the compact-record budget.
-    const pair = !cand.function.secondResultKind.isUnit()
     const mixedLeaf = cfg.mixedLink && external && (cInput || decls[fs.declId].isExportC)
     const nativeLeaf = match &info.prepared {
       .Some(plan) => plan.nativeLeaf,
@@ -4483,6 +4614,7 @@ fn emitUnitWhole<'a>(
         &shareTraits(&cand, mixedLeaf, directGuards, &decls[fs.declId], &declSess.types, &publicNames)),
     }
     const shares = summarize || nativeLeaf
+    const published = !Type.isVariant(&info.shared, .None)
     var sharedHead = Option<ByteBuf>.None
     if let .Some(id) = saved {
       var stored = persist.optimizedBody(id)
@@ -4490,7 +4622,7 @@ fn emitUnitWhole<'a>(
         if let .Some(whole) = stored {
           stored = .None
           if let .Some(record) = readShared(whole, &publicNames) {
-            _ = try addShared(a, iface, cand.function.name(), &record)
+            if (!published) { _ = try addShared(a, iface, cand.function.name(), &record) }
             stored = .Some(record.code)
           }
         }
@@ -4529,33 +4661,20 @@ fn emitUnitWhole<'a>(
       if (Type.isVariant(&info.prepared, .None)) {
         try prepareBody(a, &mut cand, &mut info, cfg.optLevel, &skipped, fileRoObjects, &sharedTables, directTarget)
       }
-      const shareStart = SharedStart.of(iface, &mut publicNames)
-      const simple = summarize && try recordScalarLeaf(a, iface, &cand.function)
-      if (nativeLeaf && !simple && (mixedLeaf || inlineSymbol(iface, cand.function.name()))) {
-        // Dead temporaries still occupy SSA numbers. Reclaim them before
-        // deciding whether the byte-sized value namespace is sufficient.
-        if (cand.function.valueCount() > 255 && ((pair && cand.function.heldCount() <= 96)
-          || (cand.hint == InlineHint.Always && cand.function.heldCount() <= 240))) {
-          _ = try cand.function.pack()
-        }
-        if (cInput) { _ = try WI.record(a, &mut opt.cLeaves, &cand.function) }
-        else {
-          // Even in a large Direct caller these tiny tests often collapse into a branch.
-          const f = &cand.function
-          const predicate = f.result.isInteger() && !f.result.isVector() && f.result.bits == 1
-            && f.blockCount() == 1 && f.heldCount() <= 6 && f.arguments.len() <= 2
-          const requested = cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always || predicate
-          // Most callers cannot import a large update in full. Publish a small
-          // read-only path to its early return with a fallback to the original.
-          const guard = directGuards && !mixedLeaf && cand.hint == InlineHint.Default
-            && WI.canGuard(f) && hasModeOrCount(&declSess.types, decls[fs.declId].ty)
-          const early = guard && WI.exceedsImport(f) && try WI.recordPrefix(a, &mut iface.inlineBodies, f)
-          if (!early && !try recordForwarder(a, iface, &cand.function, &mut publicNames, requested) && guard && !WI.exceedsImport(f)) {
-            _ = try WI.recordPrefix(a, &mut iface.inlineBodies, f)
+      if (published) {
+        if let .Some(head) = replace(&mut info.shared, Option<Option<ByteBuf>>.None) { sharedHead = head }
+      } else if (cInput) {
+        if (nativeLeaf && mixedLeaf) {
+          if (sparseNumbers(&cand)) {
+            _ = try cand.function.pack()
           }
+          _ = try WI.record(a, &mut opt.cLeaves, &cand.function)
         }
+      } else if (shares) {
+        const traits = shareTraits(&cand, mixedLeaf, directGuards && !mixedLeaf, &decls[fs.declId], &declSess.types, &publicNames)
+        sharedHead = try recordShared(a, iface, &mut cand, &mut publicNames, summarize, nativeLeaf, &traits)
       }
-      if (shares && Type.isVariant(&saved, .Some)) { sharedHead = try shareStart.record(a, iface, &publicNames) }
+      if (Type.isVariant(&saved, .None)) { sharedHead = .None }
     }
     match cached {
       BodyLookupResult.Hit { entryIdx } => {
@@ -5597,6 +5716,7 @@ fn emitUnitDirectBodies<'a>(
   errorDetail: &mut ByteBuf,
   links: &LinkDigests,
   monoIds: &[u32],
+  publisher: &mut Publisher<'a>,
 ) -> Result<bool, AllocError> {
   var bodyRecs = parsed.typed.bodies.asSlice()
   const instances = bodyCache.discardTemplates ? Vec<u32>.new(a) : try instanceOfDecls(a, parsed.typed.decls.len(), monoIds)
@@ -5654,6 +5774,7 @@ fn emitUnitDirectBodies<'a>(
       }
     }
   }
+  _ = try publisher.send(a, iface)
   var batch = try lowerBatch(&inputs, fnEmitAsLocal, hitSlice, dumpSsa)
   var lowered = try LS.emptyBody(a, target)
   var fi: usize = 0
@@ -5955,6 +6076,7 @@ fn compileParsedUnit<'a>(
   traceBorrow: bool,
   modulePath: &[u8],
   extraDefinedSyms: &[ByteBuf],
+  publisher: &mut Publisher<'a>,
 ) -> Result<CompiledUnit, AllocError> {
   var optLevel = cfg.optLevel
   var wholeUnit = cfg.enableInline || cfg.stagesSsa()
@@ -6184,7 +6306,8 @@ fn compileParsedUnit<'a>(
       fileRoObjects.asSlice(),
       &mut opt,
       &mut errorDetail,
-      &mut kept
+      &mut kept,
+      publisher
     )
   } else {
     emitFailed = try emitUnitDirectBodies(
@@ -6219,7 +6342,8 @@ fn compileParsedUnit<'a>(
       &mut copiedBodies,
       &mut errorDetail,
       &links,
-      monoIds.asSlice()
+      monoIds.asSlice(),
+      publisher
     )
   }
 
@@ -6338,7 +6462,8 @@ pub fn compileUnitWithPersist(
   var ids: &[u32] = { .ptr = nullptr, .len = 0 }
   var deps = MI.denseDependencies(items, ids)
   var iface = try ModuleInterface.empty(a, "")
-  return compileParsedUnit("", &deps, &mut iface, parsed, a, unit, mode, target, hosted, cfg, modeHash, declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, false, &mut dummy, false, "", empty.asSlice())
+  var publisher = Publisher.none()
+  return compileParsedUnit("", &deps, &mut iface, parsed, a, unit, mode, target, hosted, cfg, modeHash, declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, false, &mut dummy, false, "", empty.asSlice(), &mut publisher)
 }
 
 /// Compiles one preprocessed translation unit with an explicit [`UnitCodegenConfig`].
@@ -7213,45 +7338,6 @@ pub fn compiledUnitFromSilkCache<'a>(a: AllocRef, cached: &SilkFragmentView<'a>,
   return .Ok(unit)
 }
 
-/// A worker may transfer its final interface while continuing with private
-/// bodies. A second event with no interface signals that it can be joined.
-pub owned struct ModuleEvent {
-  pub id: u32,
-  pub iface: Option<ModuleInterface>,
-}
-
-pub owned struct ModuleEvents {
-  pending: Mutex<Vec<ModuleEvent>>,
-  arrived: Condvar,
-}
-
-impl ModuleEvents {
-  pub fn new(a: AllocRef, limit: usize) -> Result<Self, AllocError> {
-    // At most two events per reserved job. Completion must never allocate,
-    // even when a worker failed because it ran out of memory.
-    return .Ok(Self {
-      .pending = Mutex<Vec<ModuleEvent>>.new(try Vec<ModuleEvent>.withCapacity(a, limit * 2)),
-      .arrived = Condvar.new(),
-    })
-  }
-
-  pub fn send(self: &Self, event: ModuleEvent) {
-    var guard = self.pending.lock()
-    _ = guard.getMut().push(event)
-    self.arrived.notifyOne()
-  }
-
-  pub fn receive(self: &Self) -> ModuleEvent {
-    var guard = self.pending.lock()
-    while (true) {
-      // FIFO ensures a completion never overtakes its own interface.
-      if let .Some(event) = guard.getMut().remove(0) { return event }
-      self.arrived.wait(&mut guard)
-    }
-    return ModuleEvent { .id = ~0u32, .iface = Option<ModuleInterface>.None }
-  }
-}
-
 /// Importers copy the constants in `iface`, and with them the addresses of private functions and
 /// objects of this module. Gives those external linkage, so that the copies link. This comes before
 /// any body is looked up: a private function can have another entry for the callers in its unit.
@@ -7370,12 +7456,8 @@ pub fn compileSilkUnitWithView<'a>(
     ? suppliesDebugBytes(&parsed.typed, &declSess.types, target)
     : cfg.optLevel == Level.O3 || (cfg.backend == UnitBackend.Llvm && target.id() == Id.X8664UnknownLinuxGnu
     && suppliesWrappers(&parsed.typed, &declSess.types)) || (cfg.optLevel == Level.O2 && cfg.backend != UnitBackend.Wasm && publishesWords(&iface)) || suppliesBodies(&parsed.typed, &declSess.types, deps, cfg.backend == UnitBackend.Direct))
-  if (parsed.errorCount == 0 && !delay) {
-    if let .Some(queue) = events {
-      var ready = replace(&mut iface, try ModuleInterface.empty(a, ""))
-      queue.send(ModuleEvent { .id = silkCfg.moduleId, .iface = Option<ModuleInterface>.Some(ready) })
-    }
-  }
+  var publisher = Publisher { .events = events, .module = silkCfg.moduleId, .sent = false }
+  if (parsed.errorCount == 0 && !delay) { _ = try publisher.send(a, &mut iface) }
   var defined = Vec<ByteBuf>.new(a)
   if (cfg.emitSeenTable) {
     var ei: usize = 0
@@ -7405,13 +7487,8 @@ pub fn compileSilkUnitWithView<'a>(
   hash.append(path)
   if (wasmImports.len != 0) { hash.append(wasmImports) }
   var dump = ByteBuf.new(a)
-  var result = try compileParsedUnit(wasmImports, deps, &mut iface, parsed, a, unit, mode, target, hosted, cfg, hash.finish(), declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, dumpSsa, &mut dump, traceBorrow, path, defined.asSlice())
-  if (delay) {
-    if let .Some(queue) = events {
-      var ready = replace(&mut iface, try ModuleInterface.empty(a, ""))
-      queue.send(ModuleEvent { .id = silkCfg.moduleId, .iface = Option<ModuleInterface>.Some(ready) })
-    }
-  }
+  var result = try compileParsedUnit(wasmImports, deps, &mut iface, parsed, a, unit, mode, target, hosted, cfg, hash.finish(), declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, dumpSsa, &mut dump, traceBorrow, path, defined.asSlice(), &mut publisher)
+  if (delay) { _ = try publisher.send(a, &mut iface) }
   bodyCache.laps.lap("finish")
   _ = try bodyCache.laps.write(&mut bodyCache.notes, "   ")
   return .Ok(CompiledSilkUnit { .unit = result, .iface = iface, .ssaDump = dump })

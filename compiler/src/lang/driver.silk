@@ -24,7 +24,9 @@ import c.target_link { LinkOutcome, TargetTools }
 import driver.host_rename as host_rename
 import driver.host_rename { publishExecutable }
 import driver.elf_units { ElfUnits }
+import driver.crew { Crew, Hand, Launch }
 import driver.heap { Heap }
+import driver.timeline as timeline
 import driver.worker_group { WorkerContext, runWorkers }
 import driver.worker_stack { PARSER_STACK_BYTES }
 import driver.codegen_cache as codegen_cache
@@ -105,11 +107,11 @@ import std.mem.ops { Ordering as SortOrder, replace, swap }
 import std.mem.system { SystemAllocator }
 import std.os.fs { FsError }
 import std.path as path_mod
-import std.sync { Condvar, Mutex, SyncAllocator }
+import std.sync { Mutex, SyncAllocator }
 import std.sync.arc { Arc }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.thread as thread
-import std.thread { JoinHandle, spawnWithStack }
+import std.thread { spawnWithStack }
 import std.time { Instant }
 pub import lang.options { CcOutcome }
 
@@ -2331,11 +2333,9 @@ fn lookupModPathIndex(idx: &ModPathIndex, path: &[u8]) -> Option<u32> {
   return .None
 }
 
-type ModuleHandle = JoinHandle<bool>
-
 // The threads that compiled modules. They have no work left when the build goes on, and end while
 // it links. Waiting for that comes last, before their allocator goes.
-owned struct Workers { handles: Vec<ModuleHandle> }
+owned struct Workers { handles: Vec<Hand> }
 
 impl Drop for Workers {
   fn drop(self: &mut Self) {
@@ -2383,7 +2383,7 @@ fn moduleDone(alloc: AllocRef, mods: &mut Modules, reused: bool) {
 fn newModules(a: AllocRef) -> Result<Modules, AllocError> {
   return .Ok(Modules {
     .lender = Option<AllocRef>.None,
-    .workers = Workers { .handles = Vec<ModuleHandle>.new(a) },
+    .workers = Workers { .handles = Vec<Hand>.new(a) },
     .hasWarnings = false,
     .silkModCount = 0,
     .pathIndex = try newModPathIndex(a, 0),
@@ -2412,7 +2412,7 @@ fn initModulesForGraph(a: AllocRef, graph: &ModuleGraph) -> Result<Modules, Allo
   var zeroHash: ContentHash = { .high = 0, .low = 0 }
   var mods: Modules = {
     .lender = Option<AllocRef>.None,
-    .workers = Workers { .handles = Vec<ModuleHandle>.new(a) },
+    .workers = Workers { .handles = Vec<Hand>.new(a) },
     .hasWarnings = false,
     .silkModCount = n,
     .pathIndex = try newModPathIndex(a, n),
@@ -3095,8 +3095,8 @@ owned struct SilkWorkerQueue {
   cfgFlags: Vec<ByteBuf>,
   cSymbols: Vec<ByteBuf>,
   events: ModuleEvents,
-  spareJobs: AtomicUsize,
-  maxJobs: usize,
+  crew: Crew,
+  launch: Launch,
 }
 
 owned struct ModuleWorkerSpec {
@@ -3126,6 +3126,8 @@ owned struct ModuleWorkerSpec {
   wasmSimd: bool,
   wasmHostImports: bool,
   committed: Option<CommittedIndex>,
+  // How much work waits for this module, counting its own.
+  rank: usize,
 }
 
 // The task owns its inputs except for immutable dependencies. The coordinator
@@ -3254,7 +3256,7 @@ fn compileWorkerModule(
   cfg.backend = spec.backend
   static if (!Build.cfg("allocChecks")) {
     // runModuleWorkerCore uses the shared system allocator in this build.
-    unsafe { cfg.setFunctionJobs(&shared.spareJobs, shared.maxJobs) }
+    unsafe { cfg.setCrew(&shared.crew, &shared.launch) }
   }
   cfg.wasmSimd = spec.wasmSimd
   cfg.wasmHostImports = spec.wasmHostImports
@@ -3470,37 +3472,40 @@ fn runModuleWorkerCore(wa: AllocRef, spec: &ModuleWorkerSpec) -> Result<SilkWork
 // Reuse module threads for the lifetime of one build. Keep this pool
 // separate from SilkWorkerQueue, since every pending spec owns a queue
 // reference. Only the coordinator submits work and consumes results.
-owned struct PendingModules {
-  work: Vec<ModuleWorkerSpec>,
-  closed: bool,
-}
-
 owned struct ModulePool {
-  pending: Mutex<PendingModules>,
-  available: Condvar,
+  queue: Arc<SilkWorkerQueue>,
+  pending: Mutex<Vec<ModuleWorkerSpec>>,
   finished: Mutex<Vec<SilkWorkerUnitResult>>,
 }
 
 impl ModulePool {
-  fn submit(self: &Self, spec: ModuleWorkerSpec) {
-    var guard = self.pending.lock()
-    _ = guard.getMut().work.push(spec)
-    self.available.notifyOne()
+  fn submit(self: &Self, spec: ModuleWorkerSpec) -> bool {
+    {
+      var guard = self.pending.lock()
+      _ = guard.getMut().push(spec)
+    }
+    const queue = self.queue.get()
+    return queue.crew.submit(&queue.launch)
   }
 
+  // What the longest chain of modules waits for comes first.
   fn receive(self: &Self) -> Option<ModuleWorkerSpec> {
     var guard = self.pending.lock()
-    while (!guard.get().closed) {
-      if let .Some(spec) = guard.getMut().work.remove(0) { return .Some(spec) }
-      self.available.wait(&mut guard)
+    var work = guard.getMut()
+    if (work.isEmpty()) { return .None }
+    var best: usize = 0
+    for (var i: usize = 1; i < work.len(); i++) {
+      if (work.at(i).rank > work.at(best).rank) { best = i }
     }
-    return .None
+    return work.remove(best)
   }
 
-  fn close(self: &Self) {
+  // Ends the threads after the modules they are at.
+  fn close(self: &Self, a: AllocRef) -> Workers {
+    var hands = self.queue.get().crew.close(a)
     var guard = self.pending.lock()
-    guard.getMut().closed = true
-    self.available.notifyAll()
+    guard.getMut().clear()
+    return Workers { .handles = hands }
   }
 
   fn finish(self: &Self, result: SilkWorkerUnitResult) {
@@ -3522,15 +3527,32 @@ impl ModulePool {
 }
 
 fn runModuleWorker(pool: Arc<ModulePool>) -> bool {
-  while (true) {
+  const crew = &pool.get().queue.get().crew
+  while (crew.serve()) {
     if let .Some(spec) = pool.get().receive() {
+      timeline.mark("module", spec.task.modId, false)
       if let .Ok(r) = runModuleWorkerCore(spec.alloc, &spec) {
         pool.get().finish(r)
       }
+      timeline.mark("module", spec.task.modId, true)
       spec.queue.get().events.send(ModuleEvent { .id = spec.task.modId, .iface = Option<ModuleInterface>.None })
-    } else { break }
+    }
   }
   return true
+}
+
+// Where threads that start later find their pool.
+owned struct PoolDoor {
+  pool: Option<Arc<ModulePool>>,
+  alloc: SyncAllocRef,
+}
+
+fn startModuleWorker(at: *const void) -> Option<Hand> {
+  var door = unsafe { &*@cast<*const PoolDoor>(at) }
+  if let .Some(pool) = &door.pool {
+    if let .Ok(hand) = spawnWithStack<Arc<ModulePool>, bool>(door.alloc, pool.clone(), &runModuleWorker, PARSER_STACK_BYTES) { return .Some(hand) }
+  }
+  return .None
 }
 
 fn compileModuleSerial(
@@ -3784,6 +3806,7 @@ fn moduleWorkerSpec(b: BuildCtx, queue: &Arc<SilkWorkerQueue>, encodePerMod: boo
     .committed = committed,
     .cacheInterface = cacheable,
     .publishEarly = false,
+    .rank = 0,
   }
 
   return .Ok(spec)
@@ -3794,6 +3817,7 @@ owned struct ModuleSchedule {
   nextIndex: usize,
   remaining: Vec<usize>,
   users: Vec<Vec<u32>>,
+  ranks: Vec<usize>,
   ready: Vec<u32>,
   logs: Vec<ByteBuf>,
   results: Vec<Option<SilkWorkerUnitResult>>,
@@ -3806,6 +3830,7 @@ fn newSchedule(a: AllocRef, graph: &ModuleGraph) -> Result<ModuleSchedule, Alloc
     .nextLevel = 0, .nextIndex = 0,
     .remaining = try Vec<usize>.zeroed(a, n),
     .users = try Vec<Vec<u32>>.withCapacity(a, n),
+    .ranks = try Vec<usize>.zeroed(a, n),
     .ready = try Vec<u32>.withCapacity(a, n),
     .logs = try Vec<ByteBuf>.withCapacity(a, n),
     .results = try Vec<Option<SilkWorkerUnitResult>>.withCapacity(a, n),
@@ -3826,6 +3851,21 @@ fn newSchedule(a: AllocRef, graph: &ModuleGraph) -> Result<ModuleSchedule, Alloc
     }
     if (plan.remaining.asSlice()[i] == 0) { try plan.ready.push(nodes[i].id) }
   }
+  const levels = graph.levels.asSlice()
+  for (var l = levels.len; l > 0; l--) {
+    const ids = levels[l - 1].asSlice()
+    for (var i: usize = 0; i < ids.len; i++) {
+      const node = &nodes[ids[i]]
+      const size = node.blankedSource.len() != 0 ? node.blankedSource.len() : node.rawSource.len()
+      const users = plan.users.asSlice()[ids[i]].asSlice()
+      var longest = 0usize
+      for (var j: usize = 0; j < users.len; j++) {
+        const rank = *plan.ranks.at(users[j])
+        if (rank > longest) { longest = rank }
+      }
+      plan.ranks.asMutSlice()[ids[i]] = longest + size + 1
+    }
+  }
   return .Ok(plan)
 }
 
@@ -3836,15 +3876,6 @@ fn releaseUsers(plan: &mut ModuleSchedule, id: u32) -> Result<bool, AllocError> 
     if (plan.remaining.asSlice()[users[i]] == 0) { try plan.ready.push(users[i]) }
   }
   return .Ok(true)
-}
-
-fn compareWorkerTasks(left: &SilkWorkerModuleTask, right: &SilkWorkerModuleTask) -> SortOrder {
-  // Pop large jobs first within a newly ready group.
-  if (left.blankedSource.len() < right.blankedSource.len()) { return .Less }
-  if (left.blankedSource.len() > right.blankedSource.len()) { return .Greater }
-  if (left.modId > right.modId) { return .Less }
-  if (left.modId < right.modId) { return .Greater }
-  return .Equal
 }
 
 fn queueModule(b: BuildCtx, node: &ModuleNode, tasks: &mut Vec<SilkWorkerModuleTask>,
@@ -3883,20 +3914,6 @@ fn queueModule(b: BuildCtx, node: &ModuleNode, tasks: &mut Vec<SilkWorkerModuleT
     .wasmImports = try wasmImports(wa, b.cfg, mods, node.imports.asSlice()),
   })
   return .Ok(true)
-}
-
-// Workers and nested function passes share one budget. A module keeps
-// its slot until the coordinator receives the result. A sleeping worker
-// has no claim on a slot.
-fn reserveModule(queue: &SilkWorkerQueue) -> bool {
-  var n = queue.spareJobs.load(Ordering.Relaxed)
-  while (n > 0) {
-    match queue.spareJobs.compareExchange(n, n - 1, Ordering.Relaxed, Ordering.Relaxed) {
-      .Ok(_) => { return true },
-      .Err(actual) => { n = actual },
-    }
-  }
-  return false
 }
 
 // A result becomes visible to its importers immediately. Keep the
@@ -4021,7 +4038,7 @@ fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, 
 }
 
 fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
-  queue: &Arc<SilkWorkerQueue>, pool: &Arc<ModulePool>, handles: &mut Vec<ModuleHandle>, encodePerMod: bool,
+  queue: &Arc<SilkWorkerQueue>, pool: &Arc<ModulePool>, encodePerMod: bool,
   cacheable: bool, mods: &mut Modules, persist: &mut PersistCache,
   errors: &mut ByteBuf) -> Result<bool, AllocError> {
   var nodes = graph.modules.asSlice()
@@ -4029,7 +4046,6 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
   var active = 0usize
   var q = queue.get()
   while (true) {
-    var start = tasks.len()
     while (!plan.ready.isEmpty()) {
       if let .Some(id) = plan.ready.pop() {
         var node = &nodes[id]
@@ -4040,38 +4056,29 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
         }
       }
     }
-    if (tasks.len() > start + 1) {
-      slice.sortBy<SilkWorkerModuleTask>(tasks.asMutSlice()[start..], compareWorkerTasks)
-    }
     // When only a single branch remains, the coordinator can compile it
-    // directly. Its function passes can still use every other job slot.
+    // directly. Its functions can still go to other threads.
     var completed = Option<SilkWorkerUnitResult>.None
-    while (!tasks.isEmpty() && reserveModule(q)) {
+    while (!tasks.isEmpty()) {
       if let .Some(task) = tasks.pop() {
         const id = task.modId
         var spec = try moduleWorkerSpec(b, queue, encodePerMod, cacheable, persist.committed(), task)
+        spec.rank = *plan.ranks.at(id)
         // The coordinator must stay available to dispatch newly unblocked
         // users. Checked allocators cannot transfer a live interface.
         static if (!Build.cfg("allocChecks")) {
-          spec.publishEarly = b.cfg.backend == CU.UnitBackend.Direct && b.cfg.optLevel != Level.O3
-            && !plan.users.asSlice()[id].isEmpty()
+          spec.publishEarly = b.cfg.backend == CU.UnitBackend.Direct && !plan.users.asSlice()[id].isEmpty()
         }
         if (active == 0 && tasks.isEmpty() && !spec.publishEarly) {
+          timeline.mark("module", id, false)
           completed = .Some(try runModuleWorkerCore(spec.alloc, &spec))
+          timeline.mark("module", id, true)
           break
         }
-        // Only grow the pool if every existing thread has an assigned
-        // job. Idle threads leave the shared budget to function passes.
-        if (handles.len() == active) {
-          match spawnWithStack<Arc<ModulePool>, bool>(b.workerAlloc, pool.clone(), &runModuleWorker, PARSER_STACK_BYTES) {
-            .Ok(h) => { _ = try handles.push(h) },
-            .Err(_) => {
-              try errors.pushStr("silk: worker thread compilation failed\n")
-              return .Ok(false)
-            },
-          }
+        if (!pool.get().submit(spec)) {
+          try errors.pushStr("silk: worker thread compilation failed\n")
+          return .Ok(false)
         }
-        pool.get().submit(spec)
         active++
       }
     }
@@ -4086,6 +4093,7 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
         mods.ifaceHashes.asMutSlice()[id] = iface.interfaceHash
         _ = replace(&mut mods.ifaces.asMutSlice()[id], iface)
         mods.ifaceLoaded.asMutSlice()[id] = true
+        timeline.mark("interface", id, true)
         try releaseUsers(plan, id)
         continue
       }
@@ -4097,7 +4105,6 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
       .None => { return .Err(AllocError.OutOfMemory) },
     }
     const id = r.modId
-    _ = q.spareJobs.fetchAdd(1, Ordering.Relaxed)
     if (r.ok && mods.ifaceLoaded.asSlice()[id]) {
       // The worker has already transferred ownership. Never replace a slot
       // while another worker can hold an immutable reference to it.
@@ -4116,38 +4123,35 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
 fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodePerMod: bool, cacheable: bool,
   cSymbols: &[ByteBuf], mods: &mut Modules, persist: &mut PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
   var n = graph.modules.len()
-  var limit = workers < n ? workers : n
   var wa = b.workerAlloc.asAllocRef()
+  var door = PoolDoor { .pool = Option<Arc<ModulePool>>.None, .alloc = b.workerAlloc }
+  // Reserve both queues before launching any workers so a failed
+  // allocation in a worker can always report completion.
   var queue = try Arc<SilkWorkerQueue>.new(b.workerAlloc, SilkWorkerQueue {
     .policy = try WarningPolicy.fromOptions(wa, b.opts),
     .cfgFlags = try cloneFlags(wa, b.opts.cfgFlags.asSlice()),
     .cSymbols = try cloneFlags(wa, cSymbols),
-    .events = try ModuleEvents.new(wa, limit),
-    .spareJobs = AtomicUsize.new(workers),
-    .maxJobs = workers,
+    .events = try ModuleEvents.new(wa, n),
+    .crew = Crew.new(wa, workers),
+    .launch = Launch { .context = @cast<*const void>(&door), .start = &startModuleWorker },
   })
   var plan = try newSchedule(b.alloc, graph)
-  // At most limit outstanding modules, including queued and completed
-  // jobs. Reserve both queues before launching any workers so a failed
-  // allocation in a worker can always report completion.
   var pool = try Arc<ModulePool>.new(b.workerAlloc, ModulePool {
-    .pending = Mutex<PendingModules>.new(PendingModules {
-      .work = try Vec<ModuleWorkerSpec>.withCapacity(wa, limit), .closed = false,
-    }),
-    .available = Condvar.new(),
-    .finished = Mutex<Vec<SilkWorkerUnitResult>>.new(try Vec<SilkWorkerUnitResult>.withCapacity(wa, limit)),
+    .queue = queue.clone(),
+    .pending = Mutex<Vec<ModuleWorkerSpec>>.new(try Vec<ModuleWorkerSpec>.withCapacity(wa, n)),
+    .finished = Mutex<Vec<SilkWorkerUnitResult>>.new(try Vec<SilkWorkerUnitResult>.withCapacity(wa, n)),
   })
-  var workers = Workers { .handles = try Vec<ModuleHandle>.withCapacity(b.alloc, limit) }
-  var outcome = scheduleModules(b, graph, &mut plan, &queue, &pool, &mut workers.handles, encodePerMod, cacheable, mods, persist, errors)
+  door.pool = .Some(pool.clone())
+  var outcome = scheduleModules(b, graph, &mut plan, &queue, &pool, encodePerMod, cacheable, mods, persist, errors)
   // On early exit discard queued work and wait for in-flight jobs, which can still hold pointers
   // to published slots.
-  pool.get().close()
+  var threads = pool.get().close(b.alloc)
   if (!(try outcome)) { return .Ok(false) }
   if (plan.nextLevel != graph.levels.len()) {
     try errors.pushStr("silk: incomplete parallel module graph\n")
     return .Ok(false)
   }
-  mods.workers = workers
+  mods.workers = threads
   return .Ok(true)
 }
 
@@ -5322,6 +5326,7 @@ fn compileGraph(
   }
   const compStart = Instant.now()
   Events.lap("discover")
+  if (opts.trace) { timeline.start() }
   Events.phase(a, "compiling")
   var system = SystemAllocator.new()
   var arena = try Arena.makeArenaWithCapacity(&mut system, 65536)
@@ -5353,6 +5358,12 @@ fn compileGraph(
     return .Ok(CcOutcome { .status = 0, .output = packageTable, .errors = errors })
   }
   Events.lap("compile")
+  if (opts.trace) {
+    var names = Vec<&[u8]>.new(a)
+    const nodes = discovery.result.graph.modules.asSlice()
+    for (var i: usize = 0; i < nodes.len; i++) { try names.push(nodes[i].canonicalPath.asBytes()) }
+    try timeline.write(&mut errors, names.asSlice())
+  }
   const canRecord = allowNoOp && persist.isEnabled() && !mods.hasWarnings && !hasCHeaders
   const digest = linkDigest(key, mods.fragmentKeys.asSlice())
   if (canRecord && !anyDirty(mods.dirty.asSlice()) && (try persist.trySilkLinkUnchanged(key, digest, output.asBytes()))) {
@@ -5382,7 +5393,7 @@ fn compileGraph(
   }
   if (outcome.status == 0 && packages.enabled() && !packages.frozen) { outcome.output = packageTable }
   if (unsafe { buildEndsProcess }) {
-    mods.workers = Workers { .handles = Vec<ModuleHandle>.new(a) }
+    mods.workers = Workers { .handles = Vec<Hand>.new(a) }
     leave(mods)
     leave(discovery)
   }

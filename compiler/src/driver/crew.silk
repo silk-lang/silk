@@ -1,0 +1,268 @@
+//! The threads that compile the modules of a build, and share the functions of large ones.
+//!
+//! A thread of the crew first takes a task, which is a whole module here. With none waiting it
+//! helps with a batch: items that one thread, its owner, spread out while it works on them itself.
+//! A helper goes back to the tasks after its current item, since a module that can start may be
+//! what everything else waits for. Batches only choose who does the work: owners use the results
+//! in their own order.
+import driver.worker_group { WorkerContext }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.ops { replace }
+import std.sync { Condvar, Mutex }
+import std.sync.atomic { AtomicUsize, Ordering }
+import std.thread { JoinHandle }
+test import driver.worker_stack { PARSER_STACK_BYTES }
+test import std.mem.system { SystemAllocator }
+test import std.testing { expectEqual, expectTrue }
+test import std.thread { spawnWithStack }
+
+pub type Hand = JoinHandle<bool>
+
+// Lives on the stack of its owner, which stays until every helper has left.
+struct Batch {
+  context: *const void,
+  run: *fn(WorkerContext, Share) -> bool,
+  // The next item and how many there are. Items are claimed by adding to `next`.
+  next: *const AtomicUsize,
+  count: usize,
+  helpers: usize,
+  good: bool,
+}
+
+/// How a thread takes part in a batch.
+pub struct Share { crew: *const Crew }
+
+impl Share {
+  /// For work that is not shared at all.
+  pub fn alone() -> Share { return Share { .crew = nullptr } }
+
+  /// Whether to go on with another item. Always so for the owner.
+  pub fn stays(self: &Self) -> bool {
+    if (self.crew == nullptr) { return true }
+    return unsafe { (*self.crew).pressing.load(Ordering.Relaxed) == 0 }
+  }
+}
+
+owned struct CrewState {
+  // Tasks that no thread took yet.
+  waiting: usize,
+  idle: usize,
+  batches: Vec<*Batch>,
+  hands: Vec<Hand>,
+  closed: bool,
+}
+
+pub owned struct Crew {
+  state: Mutex<CrewState>,
+  work: Condvar,
+  // A helper left the batch of an owner that waits for it.
+  left: Condvar,
+  // `CrewState.waiting`, for looks without the lock.
+  pressing: AtomicUsize,
+  // The most threads.
+  limit: usize,
+}
+
+unsafe impl Send for Crew {}
+unsafe impl Sync for Crew {}
+
+/// Starts one more thread, which has to call [`Crew.serve`].
+pub struct Launch {
+  pub context: *const void,
+  pub start: *fn(*const void) -> Option<Hand>,
+}
+
+unsafe impl Send for Launch {}
+unsafe impl Sync for Launch {}
+
+enum Call { Task, Help(*Batch), End }
+
+impl Crew {
+  pub fn new(a: AllocRef, limit: usize) -> Crew {
+    return Crew {
+      .state = Mutex<CrewState>.new(CrewState {
+        .waiting = 0, .idle = 0, .batches = Vec<*Batch>.new(a), .hands = Vec<Hand>.new(a), .closed = false,
+      }),
+      .work = Condvar.new(), .left = Condvar.new(), .pressing = AtomicUsize.new(0), .limit = limit,
+    }
+  }
+
+  // Wakes or starts threads for `more` more jobs.
+  fn call(self: &Self, state: &mut CrewState, more: usize, launch: &Launch) {
+    if (state.idle != 0) {
+      if (more == 1) { self.work.notifyOne() } else { self.work.notifyAll() }
+    }
+    var missing = state.waiting + (more - 1)
+    while (missing > state.idle && state.hands.len() < self.limit) {
+      match (launch.start)(launch.context){
+        .Some(hand) => { _ = state.hands.push(hand) },
+        .None => { break },
+      }
+      missing--
+    }
+  }
+
+  /// One more task waits. False when there is no thread to take it.
+  pub fn submit(self: &Self, launch: &Launch) -> bool {
+    var guard = self.state.lock()
+    var state = guard.getMut()
+    state.waiting++
+    self.pressing.store(state.waiting, Ordering.Relaxed)
+    self.call(state, 1, launch)
+    return !state.hands.isEmpty()
+  }
+
+  /// Ends the crew. The threads finish what they have, and are the caller's to join.
+  pub fn close(self: &Self, a: AllocRef) -> Vec<Hand> {
+    var guard = self.state.lock()
+    var state = guard.getMut()
+    state.closed = true
+    self.work.notifyAll()
+    return replace(&mut state.hands, Vec<Hand>.new(a))
+  }
+
+  fn next(self: &Self) -> Call {
+    var guard = self.state.lock()
+    while (true) {
+      var state = guard.getMut()
+      if (state.closed) { return .End }
+      if (state.waiting != 0) {
+        state.waiting--
+        self.pressing.store(state.waiting, Ordering.Relaxed)
+        return .Task
+      }
+      for (var i: usize = 0; i < state.batches.len(); i++) {
+        const batch = *state.batches.at(i)
+        unsafe {
+          if ((*(*batch).next).load(Ordering.Relaxed) < (*batch).count && (*batch).helpers + 1 < self.limit) {
+            (*batch).helpers++
+            return .Help(batch)
+          }
+        }
+      }
+      state.idle++
+      self.work.wait(&mut guard)
+      guard.getMut().idle--
+    }
+    return .End
+  }
+
+  fn leave(self: &Self, batch: *Batch, good: bool) {
+    var guard = self.state.lock()
+    unsafe {
+      if (!good) { (*batch).good = false }
+      (*batch).helpers--
+      if ((*batch).helpers == 0) { self.left.notifyAll() }
+    }
+  }
+
+  /// Helps where there is something to do until a task waits. True when the caller has to take it,
+  /// false when the crew ends.
+  pub fn serve(self: &Self) -> bool {
+    while (true) {
+      match self.next() {
+        .Task => { return true },
+        .Help(batch) => {
+          const good = unsafe {
+            ((*batch).run)(WorkerContext { .context = (*batch).context }, Share { .crew = self })
+          }
+          self.leave(batch, good)
+        },
+        .End => { return false },
+      }
+    }
+    return false
+  }
+
+  /// Runs `run` here and in every thread that is or gets free, until the `count` items that it
+  /// claims through `next` are done. The context has to allow that and use a thread-safe allocator.
+  pub unsafe fn spread(self: &Self, context: *const void, run: *fn(WorkerContext, Share) -> bool, next: &AtomicUsize, count: usize, launch: &Launch) -> bool {
+    var batch = Batch {
+      .context = context, .run = run, .next = @cast<*const AtomicUsize>(next), .count = count, .helpers = 0, .good = true,
+    }
+    var shared = false
+    if (count > 1 && self.limit > 1) {
+      var guard = self.state.lock()
+      var state = guard.getMut()
+      if (!state.closed) {
+        if let .Ok(_) = state.batches.push(&mut batch) {
+          shared = true
+          self.call(state, count - 1, launch)
+        }
+      }
+    }
+    const good = run (WorkerContext { .context = context }, Share.alone())
+    if (!shared) { return good }
+    var guard = self.state.lock()
+    {
+      var batches = &mut guard.getMut().batches
+      for (var i: usize = 0; i < batches.len(); i++) {
+        if (*batches.at(i) == &mut batch) {
+          _ = batches.swapRemove(i)
+          break
+        }
+      }
+    }
+    while (batch.helpers != 0) { self.left.wait(&mut guard) }
+    return good && batch.good
+  }
+}
+
+static if (Build.isTest) {
+  owned struct TestCrew {
+    crew: Crew,
+    tasks: AtomicUsize,
+    next: AtomicUsize,
+    sum: AtomicUsize,
+    alloc: SystemAllocator,
+  }
+
+  fn testThread(at: WorkerContext) -> bool {
+    var t = unsafe { &*@cast<*const TestCrew>(at.context) }
+    while (t.crew.serve()) { _ = t.tasks.fetchAdd(1, Ordering.Relaxed) }
+    return true
+  }
+
+  fn testStart(at: *const void) -> Option<Hand> {
+    var t = unsafe { &*@cast<*const TestCrew>(at) }
+    return match spawnWithStack<WorkerContext, bool>(t.alloc.syncAllocRef(), WorkerContext { .context = at }, &testThread, PARSER_STACK_BYTES) {
+      .Ok(hand) => Option<Hand>.Some(hand), .Err(_) => Option<Hand>.None,
+    }
+  }
+
+  fn testItems(at: WorkerContext, share: Share) -> bool {
+    var t = unsafe { &*@cast<*const TestCrew>(at.context) }
+    while (share.stays()) {
+      const i = t.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= 1000) { break }
+      _ = t.sum.fetchAdd(i, Ordering.Relaxed)
+    }
+    return true
+  }
+}
+
+test "driver.crew: every item and every task is done once, whoever takes it" {
+  var system = SystemAllocator.new()
+  var t = TestCrew {
+    .crew = Crew.new(system.syncAllocRef().asAllocRef(), 3), .tasks = AtomicUsize.new(0), .next = AtomicUsize.new(0), .sum = AtomicUsize.new(0),
+    .alloc = SystemAllocator.new(),
+  }
+  const launch = Launch { .context = @cast<*const void>(&t), .start = &testStart }
+  for (var round = 0usize; round < 50; round++) {
+    t.next.store(0, Ordering.Relaxed)
+    t.sum.store(0, Ordering.Relaxed)
+    expectTrue(t.crew.submit(&launch))
+    expectTrue(unsafe {
+      t.crew.spread(@cast<*const void>(&t), &testItems, &t.next, 1000, &launch)
+    })
+    expectEqual(t.sum.load(Ordering.Relaxed), 499500usize)
+  }
+  while (t.tasks.load(Ordering.Acquire) != 50) {}
+  var hands = t.crew.close(system.syncAllocRef().asAllocRef())
+  expectTrue(hands.len() <= 3)
+  while (!hands.isEmpty()) {
+    if let .Some(hand) = hands.pop() { _ = hand.join() }
+  }
+  expectEqual(t.tasks.load(Ordering.Relaxed), 50usize)
+}
