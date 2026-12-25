@@ -36,8 +36,8 @@ In a project, run `silk verify` without a file. The examples below print paths a
 | `requires { condition }` | function | Has to hold for every call. Nothing checks it at run time |
 | `ensures { condition }` | function | Holds whenever the function returns. `result` is the returned value |
 | `ensures .Ok(value) { condition }` | function | Holds whenever the function returns that variant |
-| `invariant { condition }` | `while`, `for` | Holds before the first turn and after every turn |
-| `decreases { integer }` | `while`, `for` | Gets smaller on every turn, so the loop ends. It is compared as an unsigned number, so it cannot step below zero |
+| `invariant { condition }` | `while`, `while let`, `for` | Holds before the first turn and after every turn |
+| `decreases { integer }` | `while`, `while let`, `for` | Gets smaller on every turn, so the loop ends. It is compared as an unsigned number, so it cannot step below zero |
 
 Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
 
@@ -96,6 +96,19 @@ fn indexOf(data: &[u8], wanted: u8) -> usize
 ```
 
 Without `decreases` the contract is proved only for calls that return. That is reported as `partial`.
+
+The clauses of a `while let` hold before each evaluation of its condition, so they cannot use the names that the pattern binds. Here `Queue.pop` has the clause `ensures .Some(_) { self.len < old(self.len) }`:
+
+```silk
+while let .Some(item) = queue.pop()
+  invariant { queue.len <= 16 }
+  decreases { queue.len }
+{
+  sum += item
+}
+```
+
+Braces in the condition of a `while let` with clauses, such as those of a struct literal, need parentheses around them. Only `match`, `if` and `unsafe` do without.
 
 ### What an expression can use
 
@@ -326,6 +339,7 @@ Proofs are kept in the [compiler cache](workspaces.md#cache-locations).
 - When no file changed, the last report is printed again. The summary says "no change".
 - After an edit, a contract is proved again only if code or data that it can reach has changed. That includes the bodies of functions with contracts of their own, because a proof looks up what they write and whether they can call back. Comments, moved lines and renamed locals change nothing.
 - Only `proved` and `partial` are kept. Everything else is tried again, so messages always point at the current source.
+- Everything that `silk verify` reads from the cache has a checksum. A damaged entry counts as missing. An ordinary build does not look at the checksums, so use `--no-cache` or remove the cache if a disk is suspect.
 
 ```console
 $ silk verify --timings calls.silk
