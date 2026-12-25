@@ -193,7 +193,7 @@ A plain `enum`, one without payloads, may hold any value of its integer type. On
 
 ## Calls
 
-A call to a function with a contract is seen through that contract. The caller proves the `requires`, and then knows the `ensures` and nothing else. What the function writes through a `&mut T` or `&mut [T]` stays inside that value or slice, so the rest of an array keeps its content when a part of it is passed on. Through a raw pointer the function may write the whole object. A function without a contract is looked into at each call. If the address of the called function is a choice of up to eight functions of the program, as with `isUp ? next : last` or a small constant table, each of them is looked into.
+A call to a function with a contract is seen through that contract. The caller proves the `requires`, and then knows the `ensures` and nothing else. What the function writes through a `&mut T` or `&mut [T]` stays inside that value or slice, so the rest of an array keeps its content when a part of it is passed on. Through a raw pointer the function may write the whole object. The same goes for a reference or a slice inside a struct: a caller that has to know what is next to it passes the slice as an argument of its own. A function without a contract is looked into at each call. If the address of the called function is a choice of up to eight functions of the program, as with `isUp ? next : last` or a small constant table, each of them is looked into.
 
 ```silk
 fn next(x: u32) -> u32
