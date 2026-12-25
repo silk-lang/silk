@@ -837,7 +837,7 @@ macro_rules! atomic_int {
             }
 
             #[inline]
-            pub fn into_inner(self) -> $int {
+            pub const fn into_inner(self) -> $int {
                 self.v.into_inner()
             }
 

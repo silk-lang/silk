@@ -435,3 +435,10 @@ impl<'a> From<OsString> for Cow<'a, OsStr> {
         Cow::Owned(s)
     }
 }
+
+impl Clone for Box<OsStr> {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.to_os_string().into_boxed_os_str()
+    }
+}

@@ -173,6 +173,12 @@ impl Layout {
         Layout::from_size_align_unchecked(size, align)
     }
 
+    /// Creates a dangling pointer that satisfies the alignment.
+    #[inline(always)]
+    pub const fn dangling_ptr(&self) -> NonNull<u8> {
+        self.dangling()
+    }
+
     /// Creates a dangling `NonNull<u8>` aligned to `self.align()`.
     #[inline(always)]
     pub const fn dangling(&self) -> NonNull<u8> {

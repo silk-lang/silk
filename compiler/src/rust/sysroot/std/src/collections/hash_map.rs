@@ -1530,3 +1530,104 @@ const _: () = {
     let _ = mem::size_of::<MaybeUninit<u8>>();
     let _ = mem::size_of::<Box<u8>>();
 };
+
+impl<'a, K, V> IterMut<'a, K, V> {
+    /// What is left, for reading.
+    fn as_iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            ptr: self.ptr,
+            cap: self.cap,
+            idx: self.idx,
+            rem: self.rem,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<K, V> IntoIter<K, V> {
+    /// What is left, for reading.
+    fn as_iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            ptr: self.ptr,
+            cap: self.cap,
+            idx: self.idx,
+            rem: self.rem,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<K, V> fmt::Debug for Iter<'_, K, V>
+where
+    K: fmt::Debug,
+    V: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K, V> fmt::Debug for IterMut<'_, K, V>
+where
+    K: fmt::Debug,
+    V: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.as_iter()).finish()
+    }
+}
+
+impl<K, V> fmt::Debug for IntoIter<K, V>
+where
+    K: fmt::Debug,
+    V: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.as_iter()).finish()
+    }
+}
+
+impl<K, V> fmt::Debug for Keys<'_, K, V>
+where
+    K: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K, V> fmt::Debug for Values<'_, K, V>
+where
+    V: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K, V> fmt::Debug for ValuesMut<'_, K, V>
+where
+    V: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.inner.as_iter().map(|(_, v)| v)).finish()
+    }
+}
+
+impl<K, V> fmt::Debug for IntoKeys<K, V>
+where
+    K: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.inner.as_iter().map(|(k, _)| k)).finish()
+    }
+}
+
+impl<K, V> fmt::Debug for IntoValues<K, V>
+where
+    V: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.inner.as_iter().map(|(_, v)| v)).finish()
+    }
+}

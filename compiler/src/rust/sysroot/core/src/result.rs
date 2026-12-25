@@ -91,6 +91,15 @@ impl<T, E> Result<T, E> {
         }
     }
 
+    /// Applies `f` to the contained `Ok` value, or returns the default of `U`.
+    #[inline]
+    pub fn map_or_default<U: crate::default::Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => U::default(),
+        }
+    }
+
     #[inline]
     pub fn map_or<U, F: FnOnce(T) -> U>(self, default: U, f: F) -> U {
         match self {

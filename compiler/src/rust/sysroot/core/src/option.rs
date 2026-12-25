@@ -103,6 +103,15 @@ impl<T> Option<T> {
         }
     }
 
+    /// Applies `f` to the contained value, or returns the default of `U`.
+    #[inline]
+    pub fn map_or_default<U: crate::default::Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Some(x) => f(x),
+            None => U::default(),
+        }
+    }
+
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
     pub const fn expect(self, msg: &str) -> T {

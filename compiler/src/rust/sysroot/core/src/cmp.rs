@@ -233,39 +233,55 @@ mod imp {
         }
     }
 
-    impl<T: PartialEq + ?Sized> PartialEq for &T {
-        #[inline]
-        fn eq(&self, other: &&T) -> bool {
-            PartialEq::eq(*self, *other)
-        }
-        #[inline]
-        fn ne(&self, other: &&T) -> bool {
-            PartialEq::ne(*self, *other)
-        }
+    macro_rules! impl_ref_eq {
+        ($lhs:ty, $rhs:ty) => {
+            impl<A: PartialEq<B> + ?Sized, B: ?Sized> PartialEq<$rhs> for $lhs {
+                #[inline]
+                fn eq(&self, other: &$rhs) -> bool {
+                    PartialEq::eq(*self, *other)
+                }
+                #[inline]
+                fn ne(&self, other: &$rhs) -> bool {
+                    PartialEq::ne(*self, *other)
+                }
+            }
+        };
     }
+    impl_ref_eq! { &A, &B }
+    impl_ref_eq! { &mut A, &mut B }
+    impl_ref_eq! { &A, &mut B }
+    impl_ref_eq! { &mut A, &B }
+
+    macro_rules! impl_ref_partial_ord {
+        ($lhs:ty, $rhs:ty) => {
+            impl<A: PartialOrd<B> + ?Sized, B: ?Sized> PartialOrd<$rhs> for $lhs {
+                #[inline]
+                fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                    PartialOrd::partial_cmp(*self, *other)
+                }
+                #[inline]
+                fn lt(&self, other: &$rhs) -> bool {
+                    PartialOrd::lt(*self, *other)
+                }
+                #[inline]
+                fn le(&self, other: &$rhs) -> bool {
+                    PartialOrd::le(*self, *other)
+                }
+                #[inline]
+                fn gt(&self, other: &$rhs) -> bool {
+                    PartialOrd::gt(*self, *other)
+                }
+                #[inline]
+                fn ge(&self, other: &$rhs) -> bool {
+                    PartialOrd::ge(*self, *other)
+                }
+            }
+        };
+    }
+    impl_ref_partial_ord! { &A, &B }
+    impl_ref_partial_ord! { &mut A, &mut B }
+
     impl<T: Eq + ?Sized> Eq for &T {}
-    impl<T: PartialOrd + ?Sized> PartialOrd for &T {
-        #[inline]
-        fn partial_cmp(&self, other: &&T) -> Option<Ordering> {
-            PartialOrd::partial_cmp(*self, *other)
-        }
-        #[inline]
-        fn lt(&self, other: &&T) -> bool {
-            PartialOrd::lt(*self, *other)
-        }
-        #[inline]
-        fn le(&self, other: &&T) -> bool {
-            PartialOrd::le(*self, *other)
-        }
-        #[inline]
-        fn gt(&self, other: &&T) -> bool {
-            PartialOrd::gt(*self, *other)
-        }
-        #[inline]
-        fn ge(&self, other: &&T) -> bool {
-            PartialOrd::ge(*self, *other)
-        }
-    }
     impl<T: Ord + ?Sized> Ord for &T {
         #[inline]
         fn cmp(&self, other: &&T) -> Ordering {
@@ -273,19 +289,7 @@ mod imp {
         }
     }
 
-    impl<T: PartialEq + ?Sized> PartialEq for &mut T {
-        #[inline]
-        fn eq(&self, other: &&mut T) -> bool {
-            PartialEq::eq(*self, *other)
-        }
-    }
     impl<T: Eq + ?Sized> Eq for &mut T {}
-    impl<T: PartialOrd + ?Sized> PartialOrd for &mut T {
-        #[inline]
-        fn partial_cmp(&self, other: &&mut T) -> Option<Ordering> {
-            PartialOrd::partial_cmp(*self, *other)
-        }
-    }
     impl<T: Ord + ?Sized> Ord for &mut T {
         #[inline]
         fn cmp(&self, other: &&mut T) -> Ordering {

@@ -43,6 +43,12 @@ impl<T> UnsafeCell<T> {
         }
     }
 
+    /// Replaces the value and returns the old one.
+    #[inline]
+    pub const unsafe fn replace(&self, value: T) -> T {
+        crate::ptr::replace(self.get(), value)
+    }
+
     /// Unwraps the value, consuming the cell.
     #[inline(always)]
     pub const fn into_inner(self) -> T {
@@ -82,6 +88,24 @@ impl<T: ?Sized> UnsafeCell<T> {
         {
             self.value.get_mut()
         }
+    }
+
+    /// Makes a cell reference of a mutable reference.
+    #[inline(always)]
+    pub const fn from_mut(value: &mut T) -> &mut UnsafeCell<T> {
+        unsafe { &mut *(value as *mut T as *mut UnsafeCell<T>) }
+    }
+
+    /// Gets a shared reference to the value, which nothing may write to meanwhile.
+    #[inline(always)]
+    pub const unsafe fn as_ref_unchecked(&self) -> &T {
+        &*self.get()
+    }
+
+    /// Gets an exclusive reference to the value, which nothing may access meanwhile.
+    #[inline(always)]
+    pub const unsafe fn as_mut_unchecked(&self) -> &mut T {
+        &mut *self.get()
     }
 
     /// Gets a mutable pointer to the wrapped value from a raw pointer to `UnsafeCell<T>`.
@@ -171,13 +195,10 @@ impl<T: Copy> Cell<T> {
         unsafe { *self.value.get() }
     }
 
-    /// Updates the contained value using a function and returns the new value.
+    /// Updates the contained value using a function.
     #[inline]
-    pub fn update<F: FnOnce(T) -> T>(&self, f: F) -> T {
-        let old = self.get();
-        let new = f(old);
-        self.set(new);
-        new
+    pub fn update(&self, f: impl FnOnce(T) -> T) {
+        self.set(f(self.get()));
     }
 }
 
@@ -206,6 +227,14 @@ impl<T> Cell<[T]> {
     #[inline]
     pub const fn as_slice_of_cells(&self) -> &[Cell<T>] {
         unsafe { &*(self as *const Cell<[T]> as *const [Cell<T>]) }
+    }
+}
+
+impl<T, const N: usize> Cell<[T; N]> {
+    /// Returns a `&[Cell<T>; N]` from a `&Cell<[T; N]>`.
+    #[inline]
+    pub const fn as_array_of_cells(&self) -> &[Cell<T>; N] {
+        unsafe { &*(self as *const Cell<[T; N]> as *const [Cell<T>; N]) }
     }
 }
 
@@ -458,6 +487,16 @@ impl<T: ?Sized> RefCell<T> {
     }
 
     /// Immutably borrows the wrapped value, returning an error if the value is currently mutably borrowed.
+    #[inline]
+    pub unsafe fn try_borrow_unguarded(&self) -> Result<&T, BorrowError> {
+        if is_writing(self.borrow.get()) {
+            Err(BorrowError { _private: () })
+        } else {
+            Ok(&*self.value.get())
+        }
+    }
+
+    /// Immutably borrows the wrapped value, returning an error if it is mutably borrowed.
     #[inline]
     pub fn try_borrow(&self) -> Result<Ref<'_, T>, BorrowError> {
         match BorrowRef::new(&self.borrow) {
@@ -871,6 +910,26 @@ enum LazyState<T, F> {
     Uninit(F),
     Init(T),
     Poisoned,
+}
+
+impl<T, F> LazyCell<T, F> {
+    /// The value, if it is initialized.
+    #[inline]
+    pub fn get(this: &LazyCell<T, F>) -> Option<&T> {
+        match unsafe { &*this.state.get() } {
+            LazyState::Init(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The value for writing, if it is initialized.
+    #[inline]
+    pub fn get_mut(this: &mut LazyCell<T, F>) -> Option<&mut T> {
+        match this.state.get_mut() {
+            LazyState::Init(v) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 impl<T, F: FnOnce() -> T> LazyCell<T, F> {

@@ -53,6 +53,14 @@ mod imp {
         }
     }
 
+    impl<'a, Ptr: DerefMut> Pin<&'a mut Pin<Ptr>> {
+        /// Gets `Pin<&mut T>` to the pinned value of the nested pointer.
+        #[inline(always)]
+        pub fn as_deref_mut(self) -> Pin<&'a mut Ptr::Target> {
+            unsafe { self.get_unchecked_mut() }.as_mut()
+        }
+    }
+
     impl<Ptr: DerefMut> Pin<Ptr> {
         #[inline(always)]
         pub fn as_mut(&mut self) -> Pin<&mut Ptr::Target> {
