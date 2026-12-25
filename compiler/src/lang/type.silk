@@ -17,6 +17,7 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.num { ctz64 }
+import std.sync.atomic { AtomicU64, Ordering }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -1251,6 +1252,11 @@ pub owned struct TypeArena {
   /// O(1) intern cache for elided whole-object mutable `&mut T` (`refLifetimeIdx == LIFETIME_ELIDED, refFieldMask == 0`).
   refMutOf: Vec<u32>,
   tags: Vec<TagRecord>,
+  // What was found out about each tag, by `FACT_*`: in the low half the `epoch` it is from, above it
+  // which facts are known, and above those the answers. Threads that share the arena may fill it in.
+  facts: Vec<AtomicU64>,
+  // Goes up when a tag changes, as others may hold it.
+  epoch: u32,
   // Index only immutable names. setTagOwnerModule may change the owner later.
   tagNames: InternIndex,
   // Only ids passed to tagType before their declaration can lack a tag record.
@@ -1275,6 +1281,17 @@ fn isBuiltinScalar(ty: TypeId) -> bool {
 // Trait recursion visits depths 0 through 32 and adds at most one tag per
 // level. Passing the path length by value keeps sibling branches independent.
 const TRAIT_PATH_LIMIT: usize = 33
+
+// What `TypeArena.facts` says of a tag. The last two are that its fields hold no lifetimes, seen from
+// a search that starts at the tag, and from one that reaches it after a step or more.
+const FACT_COPY: u32 = 0
+const FACT_DROP: u32 = 1
+const FACT_ZEROABLE: u32 = 2
+const FACT_SEND: u32 = 3
+const FACT_SYNC: u32 = 4
+const FACT_COMPTIME: u32 = 5
+const FACT_PLAIN: u32 = 6
+const FACT_PLAIN_INNER: u32 = 7
 
 fn scalarBaseIndex(kind: ScalarKind) -> u32 {
   return match kind {
@@ -1660,6 +1677,8 @@ impl TypeArena {
       .refSharedOf = Vec<u32>.new(a),
       .refMutOf = Vec<u32>.new(a),
       .tags = Vec<TagRecord>.new(a),
+      .facts = Vec<AtomicU64>.new(a),
+      .epoch = 1,
       .tagNames = InternIndex.new(a),
       .firstUnboundTagType = ~0usize,
       .firstUnboundRef = ~0usize,
@@ -1896,7 +1915,7 @@ impl TypeArena {
         }
         try fields.push(f3)
         _ = self.completeRecord(tagId, fields, 0, 0)
-        var tagsMut = self.tags.asMutSlice()
+        var tagsMut = self.changedTags()
         tagsMut[@cast<usize>(tagId.index)].completionOrdinal = 0
         const tagTy = try self.tagType(tagId)
         const arrTy = try self.arrayOf(tagTy, ArrayKind.Constant, 1)
@@ -1978,7 +1997,7 @@ impl TypeArena {
         }
         try fields.push(f4)
         _ = self.completeRecord(tagId, fields, 0, 0)
-        var tagsMut = self.tags.asMutSlice()
+        var tagsMut = self.changedTags()
         tagsMut[@cast<usize>(tagId.index)].completionOrdinal = 0
         const tagTy = try self.tagType(tagId)
         self.aapcsVaList = tagTy
@@ -2504,9 +2523,62 @@ impl TypeArena {
     if (self.tags.len() == self.tags.cap()) { try self.tags.reserve(1) }
     const name = record.identity.tagName.asBytes()
     _ = try self.tagNames.record(name.len == 0 ? @cast<u64>(tagId.index) : InternIndex.hashBytes(0, name))
+    try self.facts.push(AtomicU64.new(0))
     try self.tags.push(record)
+    // Types may have named the tag before.
+    if (self.firstUnboundTagType != ~0usize) { self.epoch += 1 }
     return .Ok(tagId)
   }
+
+  fn changedTags(self: &mut Self) -> &mut [TagRecord] {
+    self.epoch += 1
+    return self.tags.asMutSlice()
+  }
+
+  // The answer for `fact` of `tag`, if it is known: 0 or 1, else 2.
+  fn factOf(self: &Self, tag: TagId, fact: u32) -> u32 {
+    const at = @cast<usize>(tag.index)
+    if (at >= self.facts.len()) { return 2 }
+    const held = self.facts.at(at).load(Ordering.Relaxed)
+    if (@cast<u32>(held) != self.epoch || (held & (1u64 << (32 + fact))) == 0) { return 2 }
+    return @cast<u32>(held >> (48 + fact)) & 1
+  }
+
+  fn noteFact(self: &Self, tag: TagId, fact: u32, answer: bool) {
+    const at = @cast<usize>(tag.index)
+    if (at >= self.facts.len()) { return }
+    var held = self.facts.at(at).load(Ordering.Relaxed)
+    if (@cast<u32>(held) != self.epoch) { held = @cast<u64>(self.epoch) }
+    held |= 1u64 << (32 + fact)
+    if (answer) { held |= 1u64 << (48 + fact) }
+    self.facts.at(at).store(held, Ordering.Relaxed)
+  }
+
+  // Whether a type has one of the traits. A tag is searched once until a tag changes.
+  fn hasTrait(self: &Self, ty: TypeId, fact: u32) -> bool {
+    const bare = self.unbrandValue(ty)
+    if (!bare.isValid()) { return fact != FACT_DROP }
+    const n = self.node(bare)
+    const isTag = n.kind == TypeKind.Tag
+    if (isTag) {
+      const known = self.factOf(n.tag, fact)
+      if (known != 2) { return known == 1 }
+    }
+    var visited: [TRAIT_PATH_LIMIT]u32 = { 0 }
+    const answer = match fact {
+      FACT_COPY => self.isCopyRec(ty, &mut visited, 0, 0),
+      FACT_DROP => self.hasDropRec(ty, &mut visited, 0, 0),
+      FACT_ZEROABLE => self.isZeroableRec(ty, &mut visited, 0, 0),
+      _ => self.isSendSyncRec(ty, fact == FACT_SYNC, &mut visited, 0, 0),
+    }
+    if (isTag) { self.noteFact(n.tag, fact, answer) }
+    return answer
+  }
+
+  /// Whether a value of `tag` holds a type that exists only at compile time, if that was noted: 0
+  /// or 1, else 2.
+  pub fn knownComptimeOnly(self: &Self, tag: TagId) -> u32 { return self.factOf(tag, FACT_COMPTIME) }
+  pub fn noteComptimeOnly(self: &Self, tag: TagId, answer: bool) { self.noteFact(tag, FACT_COMPTIME, answer) }
 
   /// Updates visibility and defining-module metadata on `tagId`.
   pub fn setTagVisibility(self: &mut Self, tagId: TagId, isPublic: bool, originModuleId: u32) {
@@ -2514,7 +2586,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isPublic = isPublic
     slice[idx].originModuleId = originModuleId
   }
@@ -2530,7 +2602,7 @@ impl TypeArena {
       return .Ok(true)
     }
     var copied = try ByteBuf.fromSlice(self._alloc, ownerModule)
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     var old = replace<ByteBuf>(&mut slice[idx].identity.ownerModule, copied)
     _ = &old
     return .Ok(true)
@@ -2557,7 +2629,7 @@ impl TypeArena {
       try args.push(argTypes[i])
       i = i + 1
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     var oldOm = replace<ByteBuf>(&mut slice[idx].genericOwnerModule, om)
     var oldTn = replace<ByteBuf>(&mut slice[idx].genericTemplateName, tn)
     var oldArgs = replace<Vec<TypeId>>(&mut slice[idx].genericArgTypes, args)
@@ -2583,7 +2655,7 @@ impl TypeArena {
     const a = self._alloc
     var om = try ByteBuf.fromSlice(a, ownerModule)
     var iname = try ByteBuf.fromSlice(a, ifaceName)
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isDynFatPtr = true
     slice[idx].dynIsConst = isConst
     slice[idx].dynIsRef = isRef
@@ -2619,7 +2691,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isClosureFatPtr = true
     slice[idx].closureFnTy = fnTy
     slice[idx].isClosureMut = isMut
@@ -2644,7 +2716,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isOwned = isOwned
     slice[idx].copyDropState = 0
   }
@@ -2655,7 +2727,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isExitWire = isExitWire
     slice[idx].copyDropState = 0
   }
@@ -2668,7 +2740,7 @@ impl TypeArena {
       return
     }
     {
-      var slice = self.tags.asMutSlice()
+      var slice = self.changedTags()
       slice[idx].sendOverride = ov
     }
     self.invalidateAllCopyDropCaches()
@@ -2682,7 +2754,7 @@ impl TypeArena {
       return
     }
     {
-      var slice = self.tags.asMutSlice()
+      var slice = self.changedTags()
       slice[idx].syncOverride = ov
     }
     self.invalidateAllCopyDropCaches()
@@ -2695,7 +2767,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].sendOverride = sendOv
     slice[idx].syncOverride = syncOv
     slice[idx].copyDropState = 0
@@ -2715,7 +2787,7 @@ impl TypeArena {
     }
     var sym = try ByteBuf.fromSlice(self._alloc, dropLinkSymbol)
     {
-      var slice = self.tags.asMutSlice()
+      var slice = self.changedTags()
       slice[idx].hasOwnDropImpl = true
       var oldSym = replace<ByteBuf>(&mut slice[idx].dropMethodLinkSymbol, sym)
       _ = &oldSym
@@ -2736,7 +2808,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].lifetimeParamCount = lifetimeParamCount
     var oldFlp = replace<Vec<u16>>(&mut slice[idx].fieldLifetimeParams, fieldLifetimeParams)
     _ = &oldFlp
@@ -2744,7 +2816,7 @@ impl TypeArena {
 
   /// Invalidates cached `isCopy`/`hasDrop`/`isZeroable`/`isSend`/`isSync` state on all tags.
   pub fn invalidateAllCopyDropCaches(self: &mut Self) {
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     var i: usize = 0
     while (i < slice.len) {
       slice[i].copyDropState = 0
@@ -2767,7 +2839,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isEffectVal = true
     slice[idx].effectResTy = resTy
     slice[idx].effectErrTy = errTy
@@ -2796,7 +2868,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isSliceFatPtr = true
     slice[idx].sliceElemTy = elemTy
     slice[idx].sliceIsConst = isConst
@@ -2809,7 +2881,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isStaticVec = true
     slice[idx].staticVecElemTy = elemTy
   }
@@ -2820,7 +2892,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isStaticStr = true
   }
 
@@ -2836,7 +2908,7 @@ impl TypeArena {
     if (idx >= self.tags.len()) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[idx].isFieldOfEnum = isFieldOf
     slice[idx].isTagOfEnum = isTagOf
     slice[idx].metaTargetTy = targetTy
@@ -3145,7 +3217,7 @@ impl TypeArena {
     if (self.tags.asSlice()[tagIndex].kind != TagKind.Union) {
       return
     }
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     slice[tagIndex].isTransparentUnion = true
   }
 
@@ -3209,7 +3281,7 @@ impl TypeArena {
     self.invalidateLayoutsOnRedefinition(tagId)
     const ordinal = self.nextOrdinal
     self.nextOrdinal = self.nextOrdinal + 1
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     const idx = @cast<usize>(tagId.index)
     slice[idx].hasFixedEnumType = true
     slice[idx].enumUnderlying = underlying
@@ -3231,7 +3303,7 @@ impl TypeArena {
     self.invalidateLayoutsOnRedefinition(tagId)
     const ordinal = self.nextOrdinal
     self.nextOrdinal = self.nextOrdinal + 1
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     const idx = @cast<usize>(tagId.index)
     FieldIndex.build<FieldSpec>(fields.asMutSlice())
     var oldFields = replace<Vec<FieldSpec>>(&mut slice[idx].fields, fields)
@@ -3255,7 +3327,7 @@ impl TypeArena {
     self.invalidateLayoutsOnRedefinition(tagId)
     const ordinal = self.nextOrdinal
     self.nextOrdinal = self.nextOrdinal + 1
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     const idx = @cast<usize>(tagId.index)
     var oldEnums = replace<Vec<EnumeratorSpec>>(&mut slice[idx].enumerators, enumerators)
     _ = &oldEnums
@@ -3279,7 +3351,7 @@ impl TypeArena {
     self.invalidateLayoutsOnRedefinition(tagId)
     const ordinal = self.nextOrdinal
     self.nextOrdinal = self.nextOrdinal + 1
-    var slice = self.tags.asMutSlice()
+    var slice = self.changedTags()
     const idx = @cast<usize>(tagId.index)
     slice[idx].kind = TagKind.Struct
     slice[idx].isTaggedEnum = true
@@ -3872,9 +3944,8 @@ impl TypeArena {
   /// `owned` or `Drop`). Move-only (`false`) for `&mut T`, `[]T`, `&mut dyn`, `mut fn`,
   /// lazy `Effect`, `owned`, `Drop`, and aggregates containing any move-only field.
   pub fn isCopy(self: &Self, ty: TypeId) -> bool {
-    if (isBuiltinScalar(ty)) { return true }
-    var visited: [TRAIT_PATH_LIMIT]u32 = { 0 }
-    return self.isCopyRec(ty, &mut visited, 0, 0)
+    if (isBuiltinScalar(ty) || !ty.isValid()) { return true }
+    return self.hasTrait(ty, FACT_COPY)
   }
 
   fn hasDropRec(
@@ -3976,9 +4047,8 @@ impl TypeArena {
   /// Returns `true` if `ty` requires running `Drop` glue (either directly via `impl Drop` or
   /// transitively through a struct field, tagged-enum variant payload, or array element).
   pub fn hasDrop(self: &Self, ty: TypeId) -> bool {
-    if (isBuiltinScalar(ty)) { return false }
-    var visited: [TRAIT_PATH_LIMIT]u32 = { 0 }
-    return self.hasDropRec(ty, &mut visited, 0, 0)
+    if (isBuiltinScalar(ty) || !ty.isValid()) { return false }
+    return self.hasTrait(ty, FACT_DROP)
   }
 
   fn isZeroableRec(
@@ -4098,9 +4168,8 @@ impl TypeArena {
   /// Returns `false` for `&T`, `&mut T`, `&dyn`, `&mut dyn`, closures, effects, `owned`, `Drop`,
   /// tagged enums without a zeroable tag-0 variant, and aggregates containing any non-zeroable field.
   pub fn isZeroable(self: &Self, ty: TypeId) -> bool {
-    if (isBuiltinScalar(ty)) { return true }
-    var visited: [TRAIT_PATH_LIMIT]u32 = { 0 }
-    return self.isZeroableRec(ty, &mut visited, 0, 0)
+    if (isBuiltinScalar(ty) || !ty.isValid()) { return true }
+    return self.hasTrait(ty, FACT_ZEROABLE)
   }
 
   fn unwrapForSendSync(self: &Self, ty: TypeId) -> TypeId {
@@ -4249,16 +4318,14 @@ impl TypeArena {
 
   /// Returns `true` if `ty` satisfies the compile-time `Send` marker trait.
   pub fn isSend(self: &Self, ty: TypeId) -> bool {
-    if (isBuiltinScalar(ty)) { return true }
-    var visited: [TRAIT_PATH_LIMIT]u32 = { 0 }
-    return self.isSendSyncRec(ty, false, &mut visited, 0, 0)
+    if (isBuiltinScalar(ty) || !ty.isValid()) { return true }
+    return self.hasTrait(ty, FACT_SEND)
   }
 
   /// Returns `true` if `ty` satisfies the compile-time `Sync` marker trait.
   pub fn isSync(self: &Self, ty: TypeId) -> bool {
-    if (isBuiltinScalar(ty)) { return true }
-    var visited: [TRAIT_PATH_LIMIT]u32 = { 0 }
-    return self.isSendSyncRec(ty, true, &mut visited, 0, 0)
+    if (isBuiltinScalar(ty) || !ty.isValid()) { return true }
+    return self.hasTrait(ty, FACT_SYNC)
   }
 
   /// Computes and caches `isCopyCached`, `hasDropCached`, `isZeroableCached`, `isSendCached`,
@@ -4280,7 +4347,7 @@ impl TypeArena {
     const zr = self.isZeroable(probeTy)
     const sn = self.isSend(probeTy)
     const sy = self.isSync(probeTy)
-    var tagsMut = self.tags.asMutSlice()
+    var tagsMut = self.changedTags()
     tagsMut[idx].isCopyCached = cp
     tagsMut[idx].hasDropCached = dr
     tagsMut[idx].isZeroableCached = zr
@@ -4428,6 +4495,7 @@ impl TypeArena {
       },
       TypeKind.Tag => {
         const rec = self.tagRecord(n.tag)
+        const before = *outLen
         if (rec.isSliceFatPtr) {
           if ((!insideTag || !rec.sliceIsConst) && *outLen < 16) {
             out[*outLen] = LIFETIME_ELIDED
@@ -4447,6 +4515,8 @@ impl TypeArena {
             *outLen = *outLen + 1
             li = li + 1
           }
+        } else if (self.factOf(n.tag, FACT_PLAIN) == 1 || (depth > 0 && self.factOf(n.tag, FACT_PLAIN_INNER) == 1)) {
+          return
         } else if (rec.isTaggedEnum) {
           const vars = rec.variants.asSlice()
           var vi: usize = 0
@@ -4466,6 +4536,8 @@ impl TypeArena {
             fi = fi + 1
           }
         }
+        // The search ends at a depth, so what it does not find is not there for one that starts deeper.
+        if (*outLen == before && depth <= 1) { self.noteFact(n.tag, depth == 0 ? FACT_PLAIN : FACT_PLAIN_INNER, true) }
       },
       _ => {},
     }
@@ -4944,7 +5016,7 @@ impl TypeArena {
     }
     try fields.push(only)
     _ = self.completeRecord(tagId, fields, 0, align)
-    var tagsMut = self.tags.asMutSlice()
+    var tagsMut = self.changedTags()
     tagsMut[@cast<usize>(tagId.index)].completionOrdinal = 0
     return self.tagType(tagId)
   }
@@ -6625,4 +6697,39 @@ test "lang.type owned/Drop, tagged enums, closures, effects, Send/Sync, and trai
   expectTrue(arena.containsRawPointer(arr4Ptr))
   expectTrue(arena.containsRawPointer(rawPtr))
   expectFalse(arena.containsRawPointer(refI32))
+}
+
+test "lang.type what a struct holds is searched again once a type inside it changes" {
+  var a = testAlloc()
+  var arena = expectOk(TypeArena.make(a))
+  const inner = expectOk(arena.internCanonicalTag(TagKind.Struct, "m", "Inner", true, ~0u32))
+  const outer = expectOk(arena.internCanonicalTag(TagKind.Struct, "m", "Outer", true, ~0u32))
+  var fields = Vec<FieldSpec>.new(a)
+  _ = expectOk(fields.push(FieldSpec {
+    .name = expectOk(ByteBuf.fromStr(a, "inner")), .ty = expectOk(arena.tagType(inner)), .isBitField = false, .bitWidth = 0,
+    .explicitAlign = 0, .isAnonymousRecord = false, .isFlexibleArray = false, .isPublic = true,
+  }))
+  _ = arena.completeRecord(outer, fields, 0, 0)
+  const outerTy = expectOk(arena.tagType(outer))
+  const refTy = expectOk(arena.refTo(outerTy, true))
+  for (var round: usize = 0; round < 2; round++) {
+    expectTrue(arena.isCopy(outerTy))
+    expectFalse(arena.hasDrop(outerTy))
+    var lifetimes: [16]u16 = { 0 }
+    var count: usize = 0
+    arena.collectTypeLifetimes(refTy, false, &mut lifetimes, &mut count)
+    expectEqual(count, 1usize)
+  }
+  var held = Vec<FieldSpec>.new(a)
+  _ = expectOk(held.push(FieldSpec {
+    .name = expectOk(ByteBuf.fromStr(a, "ref")), .ty = expectOk(arena.refTo(arena.intType(), false)), .isBitField = false, .bitWidth = 0,
+    .explicitAlign = 0, .isAnonymousRecord = false, .isFlexibleArray = false, .isPublic = true,
+  }))
+  _ = arena.completeRecord(inner, held, 0, 0)
+  var lifetimes: [16]u16 = { 0 }
+  var count: usize = 0
+  arena.collectTypeLifetimes(refTy, false, &mut lifetimes, &mut count)
+  expectEqual(count, 2usize)
+  arena.setTagOwned(inner, true)
+  expectFalse(arena.isCopy(outerTy))
 }

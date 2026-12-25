@@ -38,8 +38,9 @@ import c.macro_table {
   PpToken,
   PushEntry,
   TokenChunk,
+  exactCopy,
 }
-import c.persist_cache { PersistCache }
+import c.persist_cache { CLOCK_TICK_NS, PersistCache, sameStatEntry }
 import c.pp_expr as PpExpr
 import c.pp_format as PpFormat
 import c.predefs as Predefs
@@ -54,11 +55,12 @@ import semantic.target { Id as TargetId }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.fs as fs
+import std.fs { StatBatch, StatBatchEntry }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 test import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, tempDir, testAlloc }
-import std.time { Instant }
+import std.time { Instant, unixNowNs }
 
 /// Sentinel meaning "file not found" or "no file".
 pub const NO_FILE: u32 = ~0u32
@@ -262,18 +264,43 @@ pub owned struct LoadedFile {
   pub rawBytes: ByteBuf,
   pub isRawOnly: bool,
   pub exists: bool,
+  /// Its state just before it was read. A later change then never looks like what was read.
+  pub stat: Option<StatBatchEntry>,
+  /// How it was last read as C source text (`token.DIALECT_*`).
+  pub dialect: u32,
+  /// `__LINE__` or `#line` was used in it.
+  pub usesLines: bool,
+  /// `#embed` has read it, to which every byte matters.
+  pub usesBytes: bool,
+  /// It has to be read again before it is used.
+  pub stale: bool,
+  /// `rawBytes` is empty because the text was given back (`SourceStore.drop`).
+  pub dropped: bool,
+  // `SourceStore.changes` when it was last found to differ.
+  change: u32,
 }
 
 /// In-memory file & negative-lookup cache (§5) so repeated include resolutions cost zero syscalls.
 pub owned struct SourceStore {
   _alloc: AllocRef,
+  /// What the texts of files are allocated with.
+  pub text: AllocRef,
   pub files: Vec<LoadedFile>,
   pathIndex: InternIndex,
   /// Monotonic epoch bumped whenever virtual/disk file mappings change (keeps session include-tree
   /// fast path sound across `--replay` edits!).
   pub epoch: u64,
+  // How often a file was found to differ from what it was.
+  changes: u32,
   pub fsReads: u64,
   pub fsMisses: u64,
+  /// Whether tokens go to `persist`. Otherwise something else keeps what is made from them.
+  pub storeTokens: bool,
+  /// How much source text was read.
+  pub bytesRead: usize,
+  /// A file was not what it was before when its text was needed again. What is made from both is
+  /// not to be kept.
+  pub torn: bool,
   /// Optional §4.5 persistent `DiskCache` bridge (Layer 1 `TokenFile` cross-process cache).
   pub persist: PersistCache,
 }
@@ -354,6 +381,11 @@ fn joinDirAndName(a: AllocRef, dir: &[u8], name: &[u8]) -> Result<ByteBuf, Alloc
   return .Ok(joined)
 }
 
+fn statPath(a: AllocRef, path: &[u8]) -> Result<StatBatchEntry, AllocError> {
+  var batch = StatBatch.new(a)
+  return batch.stat(path)
+}
+
 fn readFileSafe(a: AllocRef, pathBytes: &[u8]) -> Option<ByteBuf> {
   match fs.readFile(a, pathBytes) {
     .Ok(buf) => { return .Some(buf) },
@@ -365,11 +397,16 @@ impl SourceStore {
   pub fn new(a: AllocRef) -> SourceStore {
     return SourceStore {
       ._alloc = a,
+      .text = a,
       .files = Vec<LoadedFile>.new(a),
       .pathIndex = InternIndex.new(a),
       .epoch = 0,
+      .changes = 0,
       .fsReads = 0,
       .fsMisses = 0,
+      .storeTokens = true,
+      .bytesRead = 0,
+      .torn = false,
       .persist = PersistCache.disabled(a),
     }
   }
@@ -397,6 +434,7 @@ impl SourceStore {
       }
       if (self.persist.isEnabled()) {
         var loadedOpt = try self.persist.loadTokenFile(
+          self.text,
           rawBytes,
           contentHash,
           dialect,
@@ -411,11 +449,143 @@ impl SourceStore {
       }
     }
     const idx = try tokenFiles.getOrLexMode(rawBytes, contentHash, dialect, idents, bypassCache)
-    if (!bypassCache && self.persist.isEnabled()) {
+    if (!bypassCache && self.storeTokens && self.persist.isEnabled()) {
       const tfSlice = tokenFiles.files.asSlice()
       _ = try self.persist.storeTokenFile(&tfSlice[idx], rawBytes, idents)
     }
     return .Ok(idx)
+  }
+
+  /// The file at `pathBytes`, if something has looked for it.
+  pub fn find(self: &Self, pathBytes: &[u8]) -> Result<Option<usize>, AllocError> {
+    var norm = try normalizePath(self._alloc, pathBytes)
+    const files = self.files.asSlice()
+    var probe = self.pathIndex.first(InternIndex.hashBytes(14695981039346656037u64, norm.asBytes()))
+    while (probe != NO_ENTRY) {
+      if (sameBytes(files[probe].path.asBytes(), norm.asBytes())) {
+        return .Ok(files[probe].stale ? .None : .Some(probe))
+      }
+      probe = self.pathIndex.after(probe)
+    }
+    return .Ok(.None)
+  }
+
+  // Reads the file at `at` again, as bytes only.
+  fn reread(self: &mut Self, at: usize) -> Result<bool, AllocError> {
+    var file = &mut self.files.asMutSlice()[at]
+    const stat = try statPath(self._alloc, file.path.asBytes())
+    const before = file.contentHash
+    const existed = file.exists
+    const wasRaw = file.isRawOnly
+    const tokens = file.tokenFileIdx
+    var raw = stat.exists ? readFileSafe(self.text, file.path.asBytes()) : Option<ByteBuf>.None
+    file.stale = false
+    file.dropped = false
+    file.exists = false
+    file.isRawOnly = true
+    file.tokenFileIdx = NO_ENTRY
+    file.stat = .Some(stat)
+    file.contentHash = ContentHash { .high = 0, .low = 0 }
+    file.rawBytes = ByteBuf.new(self._alloc)
+    if let .Some(value) = raw {
+      self.fsReads++
+      self.bytesRead += value.len()
+      file.exists = true
+      file.contentHash = ContentHash.of(value.asBytes())
+      file.rawBytes = value
+      if (file.dirPath.len() == 0) { file.dirPath = try parentDir(self._alloc, file.path.asBytes()) }
+    }
+    if (file.exists != existed || !ContentHash.equals(file.contentHash, before)) {
+      self.changes++
+      file.change = self.changes
+    } else if (file.exists) {
+      // The same text has the same tokens.
+      file.isRawOnly = wasRaw
+      file.tokenFileIdx = tokens
+    }
+    return .Ok(true)
+  }
+
+  /// Looks at every file again after some time. Those that changed are read again when they are used.
+  pub fn refresh(self: &mut Self, a: AllocRef) -> Result<bool, AllocError> {
+    var batch = StatBatch.new(a)
+    var files = self.files.asMutSlice()
+    for (var i: usize = 0; i < files.len; i++) {
+      if (files[i].stale) { continue }
+      const now = try batch.stat(files[i].path.asBytes())
+      if let .Some(old) = files[i].stat {
+        if (sameStatEntry(now, old)) { continue }
+      }
+      files[i].stale = true
+      // A search that went past this name can now end at it.
+      if (!files[i].exists) { self.epoch++ }
+    }
+    return .Ok(true)
+  }
+
+  // Whether one of the files `ids` is not what it was at change number `since`.
+  fn anyChanged(self: &Self, ids: &[u32], since: u32) -> bool {
+    const files = self.files.asSlice()
+    for (var i: usize = 0; i < ids.len; i++) {
+      const at = @cast<usize>(ids[i])
+      if (at < files.len && (files[at].stale || files[at].change > since)) { return true }
+    }
+    return false
+  }
+
+  /// Gives back the texts and tokens of all files. They are read again if they are needed.
+  /// The one that no other file is expected to include is `main`.
+  pub fn drop(self: &mut Self, main: &[u8], tokenFiles: &mut TokenFileCache) -> Result<bool, AllocError> {
+    if let .Some(at) = try self.find(main) { self.files.asMutSlice()[at].stale = true }
+    var files = self.files.asMutSlice()
+    const now = unixNowNs()
+    for (var i: usize = 0; i < files.len; i++) {
+      if (files[i].rawBytes.len() > 0) { files[i].dropped = true }
+      // A file system may give a second change so soon after the first the same time.
+      if let .Some(stat) = files[i].stat {
+        const changed = @cast<u64>(stat.ctimeSec) * 1000000000 + @cast<u64>(@cast<u32>(stat.ctimeNsec))
+        if (files[i].exists && changed + CLOCK_TICK_NS > now) { files[i].stale = true }
+      }
+      files[i].rawBytes = ByteBuf.new(self._alloc)
+    }
+    for (var i: usize = 0; i < tokenFiles.files.len(); i++) { try tokenFiles.drop(i) }
+    return .Ok(true)
+  }
+
+  /// How long the text of a file is that was read in full.
+  pub fn sizeOf(self: &Self, pathBytes: &[u8]) -> Result<usize, AllocError> {
+    const at = match try self.find(pathBytes) { .Some(found) => found, .None => { return .Ok(0) } }
+    return .Ok(self.files.asSlice()[at].rawBytes.len())
+  }
+
+  // Reads the text of the file at `at` if it was given back.
+  fn needText(self: &mut Self, at: usize) -> Result<bool, AllocError> {
+    var file = &mut self.files.asMutSlice()[at]
+    if (!file.dropped) { return .Ok(true) }
+    file.dropped = false
+    if let .Some(value) = readFileSafe(self.text, file.path.asBytes()) {
+      self.fsReads++
+      self.bytesRead += value.len()
+      file.rawBytes = value
+    }
+    if (!ContentHash.equals(ContentHash.of(file.rawBytes.asBytes()), file.contentHash)) { self.torn = true }
+    return .Ok(true)
+  }
+
+  // Reads and lexes the file `id` if its tokens were given back.
+  pub fn needTokens(self: &mut Self, id: u32, tokenFiles: &mut TokenFileCache, idents: &mut IdentTable) -> Result<bool, AllocError> {
+    const at = @cast<usize>(id)
+    const was = self.files.asSlice()[at].tokenFileIdx
+    if (was == NO_ENTRY || !tokenFiles.files.asSlice()[was].dropped) { return .Ok(true) }
+    try self.needText(at)
+    var raw = replace<ByteBuf>(&mut self.files.asMutSlice()[at].rawBytes, ByteBuf.new(self.text))
+    const dialect = self.files.asSlice()[at].dialect
+    const hash = self.torn ? ContentHash.of(raw.asBytes()) : self.files.asSlice()[at].contentHash
+    const now = try self.getOrLexThroughPersist(raw.asBytes(), hash, dialect, tokenFiles, idents, false)
+    var file = &mut self.files.asMutSlice()[at]
+    file.rawBytes = raw
+    file.tokenFileIdx = now
+    return .Ok(true)
   }
 
   /// Drops cached path-to-file entries (used between `--replay` steps after editing files on disk)
@@ -455,7 +625,7 @@ impl SourceStore {
     const h = InternIndex.hashBytes(14695981039346656037u64, normSlice)
     const contentHash = ContentHash.of(contents)
     const tfIdx = try tokenFiles.getOrLexMode(contents, contentHash, dialect, idents, bypassCache)
-    var rawCopy = try ByteBuf.fromSlice(self._alloc, contents)
+    var rawCopy = try ByteBuf.fromSlice(self.text, contents)
 
     var existingIdx = NO_ENTRY
     const filesSlice = self.files.asSlice()
@@ -489,6 +659,13 @@ impl SourceStore {
       .rawBytes = rawCopy,
       .isRawOnly = false,
       .exists = true,
+      .stat = .None,
+      .dialect = dialect,
+      .usesLines = false,
+      .usesBytes = false,
+      .stale = false,
+      .dropped = false,
+      .change = 0,
     })
     _ = try self.pathIndex.record(h)
     return .Ok(id)
@@ -504,7 +681,7 @@ impl SourceStore {
     const normSlice = norm.asBytes()
     const h = InternIndex.hashBytes(14695981039346656037u64, normSlice)
     const contentHash = ContentHash.of(contents)
-    var rawCopy = try ByteBuf.fromSlice(self._alloc, contents)
+    var rawCopy = try ByteBuf.fromSlice(self.text, contents)
 
     var existingIdx = NO_ENTRY
     const filesSlice = self.files.asSlice()
@@ -538,6 +715,13 @@ impl SourceStore {
       .rawBytes = rawCopy,
       .isRawOnly = true,
       .exists = true,
+      .stat = .None,
+      .dialect = 0,
+      .usesLines = false,
+      .usesBytes = false,
+      .stale = false,
+      .dropped = false,
+      .change = 0,
     })
     _ = try self.pathIndex.record(h)
     return .Ok(id)
@@ -548,26 +732,38 @@ impl SourceStore {
     self: &mut Self,
     pathBytes: &[u8],
   ) -> Result<u32, AllocError> {
+    const id = try self.getOrLoadHash(pathBytes)
+    if (id == NO_FILE) { return .Ok(id) }
+    try self.needText(@cast<usize>(id))
+    self.files.asMutSlice()[@cast<usize>(id)].usesBytes = true
+    return .Ok(id)
+  }
+
+  /// Looks up or loads a file of which only the hash and the state are needed. Its text may have
+  /// been given back.
+  pub fn getOrLoadHash(
+    self: &mut Self,
+    pathBytes: &[u8],
+  ) -> Result<u32, AllocError> {
     var norm = try normalizePath(self._alloc, pathBytes)
     const normSlice = norm.asBytes()
     const h = InternIndex.hashBytes(14695981039346656037u64, normSlice)
-    const filesSlice = self.files.asSlice()
     var probe = self.pathIndex.first(h)
     while (probe != NO_ENTRY) {
-      const existing = &filesSlice[probe]
-      if (sameBytes(existing.path.asBytes(), normSlice)) {
-        if (existing.exists) {
-          return .Ok(@cast<u32>(probe))
-        }
-        return .Ok(NO_FILE)
+      if (sameBytes(self.files.at(probe).path.asBytes(), normSlice)) {
+        if (self.files.at(probe).stale) { try self.reread(probe) }
+        const existing = self.files.at(probe)
+        return .Ok(existing.exists ? @cast<u32>(probe) : NO_FILE)
       }
       probe = self.pathIndex.after(probe)
     }
 
-    var readOpt = readFileSafe(self._alloc, normSlice)
+    const stat = try statPath(self._alloc, normSlice)
+    var readOpt = stat.exists ? readFileSafe(self.text, normSlice) : Option<ByteBuf>.None
     match readOpt {
       .Some(value) => {
         self.fsReads = self.fsReads + 1
+        self.bytesRead += value.len()
         const contentHash = ContentHash.of(value.asBytes())
         var dir = try parentDir(self._alloc, normSlice)
         const id = @cast<u32>(self.files.len())
@@ -579,6 +775,13 @@ impl SourceStore {
           .rawBytes = value,
           .isRawOnly = true,
           .exists = true,
+          .stat = .Some(stat),
+          .dialect = 0,
+          .usesLines = false,
+          .usesBytes = false,
+          .stale = false,
+          .dropped = false,
+          .change = 0,
         })
         _ = try self.pathIndex.record(h)
         return .Ok(id)
@@ -593,6 +796,13 @@ impl SourceStore {
           .rawBytes = ByteBuf.new(self._alloc),
           .isRawOnly = true,
           .exists = false,
+          .stat = .Some(stat),
+          .dialect = 0,
+          .usesLines = false,
+          .usesBytes = false,
+          .stale = false,
+          .dropped = false,
+          .change = 0,
         })
         _ = try self.pathIndex.record(h)
         return .Ok(NO_FILE)
@@ -624,17 +834,18 @@ impl SourceStore {
     const normSlice = norm.asBytes()
     const h = InternIndex.hashBytes(14695981039346656037u64, normSlice)
     var foundRawIdx = NO_ENTRY
-    const filesSlice = self.files.asSlice()
     var probe = self.pathIndex.first(h)
     while (probe != NO_ENTRY) {
-      const existing = &filesSlice[probe]
-      if (sameBytes(existing.path.asBytes(), normSlice)) {
+      if (sameBytes(self.files.at(probe).path.asBytes(), normSlice)) {
+        if (self.files.at(probe).stale) { try self.reread(probe) }
+        const existing = self.files.at(probe)
         if (!existing.exists) {
           return .Ok(NO_FILE)
         }
         if (!existing.isRawOnly && !bypassCache) {
           return .Ok(@cast<u32>(probe))
         }
+        try self.needText(probe)
         foundRawIdx = probe
         break
       }
@@ -642,19 +853,22 @@ impl SourceStore {
     }
 
     if (foundRawIdx != NO_ENTRY) {
-      var rawCopy = try ByteBuf.fromSlice(self._alloc, self.files.asSlice()[foundRawIdx].rawBytes.asBytes())
+      var rawCopy = try ByteBuf.fromSlice(self.text, self.files.asSlice()[foundRawIdx].rawBytes.asBytes())
       const ch = self.files.asSlice()[foundRawIdx].contentHash
       const tfIdx = try self.getOrLexThroughPersist(rawCopy.asBytes(), ch, dialect, tokenFiles, idents, bypassCache)
       var mutSlice = self.files.asMutSlice()
       mutSlice[foundRawIdx].tokenFileIdx = tfIdx
+      mutSlice[foundRawIdx].dialect = dialect
       mutSlice[foundRawIdx].isRawOnly = false
       return .Ok(@cast<u32>(foundRawIdx))
     }
 
-    var readOpt = readFileSafe(self._alloc, normSlice)
+    const stat = try statPath(self._alloc, normSlice)
+    var readOpt = stat.exists ? readFileSafe(self.text, normSlice) : Option<ByteBuf>.None
     match readOpt {
       .Some(value) => {
         self.fsReads = self.fsReads + 1
+        self.bytesRead += value.len()
         const contentHash = ContentHash.of(value.asBytes())
         const tfIdx = try self.getOrLexThroughPersist(
           value.asBytes(),
@@ -674,6 +888,13 @@ impl SourceStore {
           .rawBytes = value,
           .isRawOnly = false,
           .exists = true,
+          .stat = .Some(stat),
+          .dialect = dialect,
+          .usesLines = false,
+          .usesBytes = false,
+          .stale = false,
+          .dropped = false,
+          .change = 0,
         })
         _ = try self.pathIndex.record(h)
         return .Ok(id)
@@ -688,6 +909,13 @@ impl SourceStore {
           .rawBytes = ByteBuf.new(self._alloc),
           .isRawOnly = false,
           .exists = false,
+          .stat = .Some(stat),
+          .dialect = dialect,
+          .usesLines = false,
+          .usesBytes = false,
+          .stale = false,
+          .dropped = false,
+          .change = 0,
         })
         _ = try self.pathIndex.record(h)
         return .Ok(NO_FILE)
@@ -706,8 +934,8 @@ pub owned struct SearchPaths {
   pub isSystem: Vec<bool>,
   /// Order-sensitive 128-bit digest of `dirs` and `quoteCount`.
   pub digest: ContentHash,
-  /// A directory that has no compiler headers in or above it.
-  pub searched: ByteBuf,
+  /// Directories that do not have the compiler's own headers below them, and neither do their parents.
+  pub withoutHeaders: Vec<ByteBuf>,
 }
 
 fn computeSearchPathsDigest(dirs: &Vec<ByteBuf>, quoteCount: usize) -> ContentHash {
@@ -735,7 +963,7 @@ impl SearchPaths {
       .quoteCount = 0,
       .isSystem = Vec<bool>.new(a),
       .digest = digest,
-      .searched = ByteBuf.new(a),
+      .withoutHeaders = Vec<ByteBuf>.new(a),
     }
   }
 
@@ -754,11 +982,12 @@ impl SearchPaths {
 
   /// Appends a system include directory (`-isystem`), skipping exact duplicates so `#include_next`
   /// advances cleanly from compiler overlay headers (`compiler/headers/c`) to platform SDK headers.
+  /// A quote-only directory is no duplicate: `#include <...>` does not search it.
   pub fn addSystemDir(self: &mut Self, dir: &[u8]) -> Result<bool, AllocError> {
     var norm = try normalizePath(self._alloc, dir)
     const normSlice = norm.asBytes()
     const curDirs = self.dirs.asSlice()
-    var i: usize = 0
+    var i = self.quoteCount
     while (i < curDirs.len) {
       if (sameBytes(curDirs[i].asBytes(), normSlice)) {
         return .Ok(true)
@@ -923,6 +1152,8 @@ fn resolveInclude(
 /// Shared session state reused across all translation units in a build (§4.1, §4.2).
 pub owned struct PpSession {
   pub _alloc: AllocRef,
+  /// For what only the current unit uses.
+  pub text: AllocRef,
   pub idents: IdentTable,
   pub tokenFiles: TokenFileCache,
   pub sources: SourceStore,
@@ -950,6 +1181,7 @@ impl PpSession {
     var idents = try IdentTable.new(a)
     return .Ok(PpSession {
       ._alloc = a,
+      .text = a,
       .idents = idents,
       .tokenFiles = TokenFileCache.new(a),
       .sources = SourceStore.new(a),
@@ -971,6 +1203,19 @@ impl PpSession {
     })
   }
 
+  /// Says what texts, tokens and the parts of a unit are allocated with.
+  pub fn allocateText(self: &mut Self, a: AllocRef) {
+    self.text = a
+    self.sources.text = a
+    self.tokenFiles.text = a
+  }
+
+  /// Gives back everything that only the unit of `main` needed.
+  pub fn dropUnit(self: &mut Self, main: &[u8]) -> Result<bool, AllocError> {
+    self.chunkPool.dropLone()
+    return self.sources.drop(main, &mut self.tokenFiles)
+  }
+
   /// Creates a session with explicit raw dialect bits (backward-compatible with Spike 3 tests).
   pub fn make(a: AllocRef, dialect: u32, memoEnabled: bool, measureTiming: bool) -> Result<PpSession, AllocError> {
     var modeStream = ContentHash.stream()
@@ -981,6 +1226,7 @@ impl PpSession {
     var idents = try IdentTable.new(a)
     return .Ok(PpSession {
       ._alloc = a,
+      .text = a,
       .idents = idents,
       .tokenFiles = TokenFileCache.new(a),
       .sources = SourceStore.new(a),
@@ -1024,6 +1270,7 @@ owned struct RecordFrame {
   stackDelta: Vec<StackDeltaOp>,
   localPushCounts: U32Map,
   diagPragmaReads: Vec<DiagPragmaRead>,
+  diagState: u64,
   diagPragmaDelta: Vec<DiagPragmaOp>,
   localDiagPushDepth: u32,
   macroDelta: Vec<MacroDeltaOp>,
@@ -1036,6 +1283,7 @@ owned struct RecordFrame {
   curLineFileStrings: ByteBuf,
   curText: ByteBuf,
   diags: Vec<PpDiag>,
+  diagFileRefs: Vec<u32>,
   diagStrings: ByteBuf,
   errorCount: u32,
   totalOutputTokens: u64,
@@ -1147,29 +1395,54 @@ impl HideSetPool {
 
 /// Output of preprocessing one translation unit.
 pub owned struct PreprocessedUnit {
+  /// As in the positions of the main file's tokens.
+  pub mainPath: ByteBuf,
   pub chunks: Vec<u32>,
   pub totalTokens: u64,
+  /// A digest of the tokens where someone asked for one, or zero.
   pub outputHash: ContentHash,
   pub errorCount: u64,
   pub positionMap: PositionMap,
   pub diagnostics: Vec<PpDiag>,
   pub diagStrings: ByteBuf,
   pub dependencies: Vec<DepEntry>,
+  /// The files that `__has_include` and `__has_embed` found (indices into `SourceStore.files`).
+  pub probed: Vec<u32>,
   pub telemetry: UnitTelemetry,
   pub isTimeDependent: bool,
+}
+
+impl PreprocessedUnit {
+  /// The rank of a chunk instance's file in the messages about the unit: the main file, and then its
+  /// headers as it comes to them. The number that the session has for a file depends on other units.
+  pub fn fileRank(self: &Self, instance: u32) -> u32 {
+    const path = self.positionMap.instancePath(instance)
+    const deps = self.dependencies.asSlice()
+    for (var i: usize = 0; i < deps.len; i++) {
+      if (sameBytes(deps[i].path.asBytes(), path)) { return @cast<u32>(i + 1) }
+    }
+    return 0
+  }
 }
 
 /// Active state for preprocessing one translation unit.
 owned struct UnitState {
   _alloc: AllocRef,
+  // For what the session keeps after the unit.
+  keep: AllocRef,
   macros: MacroTable,
   onceSet: U32Set,
   diagPragmaStack: DiagPragmaStack,
   baseFile: ByteBuf,
   counter: u64,
   includeLevel: u32,
+  // Includes went too deep. Two in a header that includes itself would else be read for ever.
+  isTooDeep: bool,
   errorCount: u64,
   isTimeDependent: bool,
+  // The files in which `__LINE__` or `#line` was used.
+  lineFiles: Vec<u32>,
+  probed: Vec<u32>,
   curFileId: u32,
   curInSystemHeader: bool,
   curPresumedLineOffset: i64,
@@ -1239,6 +1512,7 @@ fn emitDiag(
       .messageLen = @cast<u32>(message.len),
     }
     try (top.diags).push(diag)
+    try top.diagFileRefs.push(0)
     if (defaultSeverity == Loc.SEV_ERROR) {
       top.errorCount = top.errorCount + 1
     }
@@ -1377,15 +1651,26 @@ fn recordMacroDelta(unit: &mut UnitState, ident: u32, defId: u32) -> Result<bool
   return .Ok(true)
 }
 
+fn isProbe(kind: u8) -> bool {
+  return kind == Memo.INC_HAS_QUOTE
+    || kind == Memo.INC_HAS_ANGLE
+    || kind == Memo.INC_HAS_NEXT_QUOTE
+    || kind == Memo.INC_HAS_NEXT_ANGLE
+    || kind == Memo.INC_HAS_EMBED_QUOTE
+    || kind == Memo.INC_HAS_EMBED_ANGLE
+}
+
 // Records a resolved include in the top frame and returns its `fileRef` (`k > 0`) for child refs.
 fn recordIncludeRead(
   unit: &mut UnitState,
   includerRef: u32,
   kind: u8,
   writtenName: &[u8],
-  resolvedFileId: u32,
+  resolved: ResolvedInclude,
   sources: &SourceStore,
 ) -> Result<u32, AllocError> {
+  const resolvedFileId = resolved.fileId
+  if (resolvedFileId != NO_FILE && isProbe(kind)) { try unit.probed.push(resolvedFileId) }
   const depth = (unit.frames).len()
   if (depth == 0usize) {
     return .Ok(0)
@@ -1406,6 +1691,7 @@ fn recordIncludeRead(
     .nameStart = nameStart,
     .nameLen = @cast<u32>(writtenName.len),
     .resolvedHash = hash,
+    .isSystemHeader = resolved.isSystemHeader,
   })
   try (top.resolvedFileIds).push(resolvedFileId)
   return .Ok(@cast<u32>(idx + 1usize))
@@ -1496,12 +1782,15 @@ fn flushCurrentChunk(
   if (depth > 0usize) {
     const top = &mut (unit.frames).asMutSlice()[depth - 1usize]
     if ((top.curTokens).len() > 0usize) {
-      const toks = replace(&mut top.curTokens, Vec<PpToken>.new(unit._alloc))
-      const txt = replace(&mut top.curText, ByteBuf.new(unit._alloc))
-      const locs = replace(&mut top.curLocs, Vec<LineCol>.new(unit._alloc))
-      const marks = replace(&mut top.curLineMarks, Vec<LineDirectiveMark>.new(unit._alloc))
-      const markStrs = replace(&mut top.curLineFileStrings, ByteBuf.new(unit._alloc))
-      const cid = try (chunkPool).addWithLocs(toks, txt, locs, marks, markStrs)
+      const cid = try chunkPool.addShared(
+        unit.keep, top.curTokens.asSlice(), top.curText.asBytes(), top.curLocs.asSlice(), top.curLineMarks.asSlice(),
+        top.curLineFileStrings.asBytes()
+      )
+      top.curTokens.clear()
+      top.curText.clear()
+      top.curLocs.clear()
+      top.curLineMarks.clear()
+      top.curLineFileStrings.clear()
       try (top.chunks).push(cid)
       try (top.chunkFileRefs).push(0)
     }
@@ -1513,6 +1802,7 @@ fn flushCurrentChunk(
       const marks = replace(&mut unit.unitLineMarks, Vec<LineDirectiveMark>.new(unit._alloc))
       const markStrs = replace(&mut unit.unitLineFileStrings, ByteBuf.new(unit._alloc))
       const cid = try (chunkPool).addWithLocs(toks, txt, locs, marks, markStrs)
+      try chunkPool.lone.push(cid)
       try (unit.unitChunks).push(cid)
       const fid = unit.curFileId
       var pathSlice: &[u8] = "<unit>"
@@ -1823,6 +2113,13 @@ fn presumedLineOf(unit: &UnitState, physicalLine: u32) -> u32 {
   return 1
 }
 
+// Remembers that what the current file preprocesses to depends on where its lines are.
+fn noteLineUse(unit: &mut UnitState) -> Result<bool, AllocError> {
+  const files = unit.lineFiles.asSlice()
+  if (unit.curFileId == NO_FILE || (files.len > 0 && files[files.len - 1] == unit.curFileId)) { return .Ok(true) }
+  return unit.lineFiles.push(unit.curFileId)
+}
+
 // Expands a special macro (`__LINE__`, `__FILE__`, `__COUNTER__`, etc.) and records its §4.2 reads.
 fn expandSpecialMacro(
   ident: u32,
@@ -1836,6 +2133,7 @@ fn expandSpecialMacro(
   const wk = &idents.wellKnown
   const start = @cast<u32>((dstText).len())
   if (ident == wk.macLine) {
+    try noteLineUse(unit)
     const effLine = presumedLineOf(unit, curLine)
     try appendU64Decimal(dstText, @cast<u64>(effLine))
     return .Ok(PpToken {
@@ -2572,7 +2870,7 @@ fn expandSlice(
             curFileRef,
             incKind,
             (hName).asBytes(),
-            res.fileId,
+            res,
             &session.sources
           )
           found = res.fileId != NO_FILE
@@ -2725,7 +3023,7 @@ fn expandSlice(
             curFileRef,
             incKind,
             (hName).asBytes(),
-            res.fileId,
+            res,
             &session.sources
           )
           if (res.fileId != NO_FILE) {
@@ -3603,6 +3901,7 @@ fn validateCandidate(
   entryIdx: usize,
   rootFileId: u32,
   rootDirIdx: u32,
+  rootIsSystem: bool,
   unit: &UnitState,
   session: &mut PpSession,
   paths: &SearchPaths,
@@ -3665,7 +3964,9 @@ fn validateCandidate(
 
   // 3a. Position facts.
   const entryRef = &(session.memo.entries).asSlice()[entryIdx]
-  var posFactsOk = true
+  // What is said of a header, and of the macros it defines, depends on it being a system header.
+  var posFactsOk = entryRef.rootIsSystem == rootIsSystem
+    && (entryRef.diagnostics.isEmpty() || entryRef.diagState == unit.diagPragmaStack.stateDigest())
   if (entryRef.usedIncludeLevel && entryRef.includeLevel != unit.includeLevel) {
     posFactsOk = false
   }
@@ -3795,6 +4096,7 @@ fn validateCandidate(
   while ((resolvedIds).len() > 0usize) {
     _ = (&mut *resolvedIds).pop()
   }
+  const recSlice = ((session.memo.entries).asSlice()[entryIdx].recordedResolvedIds).asSlice()
   const canFastTree = session.includeTreeFastPath
     && (session.memo.entries).asSlice()[entryIdx].recordedSourceEpoch == session.sources.epoch
     && (session.memo.entries).asSlice()[entryIdx].recordedRootFileId == rootFileId
@@ -3803,10 +4105,9 @@ fn validateCandidate(
   && ContentHash.equals(
     (session.memo.entries).asSlice()[entryIdx].recordedSearchPathsDigest,
     paths.digest
-  )
+  ) && !session.sources.anyChanged(recSlice, (session.memo.entries).asSlice()[entryIdx].recordedChanges)
   if (canFastTree) {
     session.memo.stats.includeTreeFastHits = session.memo.stats.includeTreeFastHits + 1
-    const recSlice = ((session.memo.entries).asSlice()[entryIdx].recordedResolvedIds).asSlice()
     var ri = 0usize
     while (ri < recSlice.len) {
       try (resolvedIds).push(recSlice[ri])
@@ -3842,7 +4143,7 @@ fn validateCandidate(
           matchOk = false
         } else {
           const actualHash = (session.sources.files).asSlice()[@cast<usize>(res.fileId)].contentHash
-          if (!ContentHash.equals(actualHash, inc.resolvedHash)) {
+          if (!ContentHash.equals(actualHash, inc.resolvedHash) || res.isSystemHeader != inc.isSystemHeader) {
             matchOk = false
           }
         }
@@ -3865,6 +4166,19 @@ fn validateCandidate(
       try (resolvedDirIdxs).push(res.searchDirIdx)
       session.memo.stats.includeResolutionsTotal = session.memo.stats.includeResolutionsTotal + 1
       ii = ii + 1usize
+    }
+    // The files are the recorded ones again: the fast path may trust that from here on.
+    var entry = &mut session.memo.entries.asMutSlice()[entryIdx]
+    var same = entry.recordedRootFileId == rootFileId
+      && entry.recordedRootDirIdx == rootDirIdx
+      && ContentHash.equals(entry.recordedSearchPathsDigest, paths.digest)
+    && entry.recordedResolvedIds.len() == resolvedIds.len()
+    const was = entry.recordedResolvedIds.asSlice()
+    const now = resolvedIds.asSlice()
+    for (var i: usize = 0; same && i < now.len; i++) { same = was[i] == now[i] }
+    if (same) {
+      entry.recordedSourceEpoch = session.sources.epoch
+      entry.recordedChanges = session.sources.changes
     }
   }
   if (timing) {
@@ -3901,6 +4215,37 @@ fn validateCandidate(
     }
   }
   return .Ok(true)
+}
+
+impl RecordFrame {
+  // Adds the `includes` of a header, named in `names`, that is `rootRef` here. `rootRef` takes the place
+  // of the reference 0, and the others follow the includes that are here already.
+  fn addIncludes(
+    self: &mut Self,
+    includes: &[IncludeRead],
+    names: &[u8],
+    rootRef: u32,
+    resolvedIds: &[u32]
+  ) -> Result<bool, AllocError> {
+    const base = @cast<u32>(self.includeReads.len())
+    for (var i: usize = 0; i < includes.len; i++) {
+      var inc = includes[i]
+      const from = @cast<usize>(inc.nameStart)
+      const name = names[from..from + @cast<usize>(inc.nameLen)]
+      inc.includerRef = inc.includerRef == 0 ? rootRef : base + inc.includerRef
+      inc.nameStart = @cast<u32>(self.strings.len())
+      try self.strings.pushBytes(name)
+      try self.includeReads.push(inc)
+      try self.resolvedFileIds.push(resolvedIds[i + 1])
+    }
+    return .Ok(true)
+  }
+}
+
+// Whether the file that a header has as its reference `ref` was found as a system header.
+fn isSystemRef(ref: u32, rootIsSystem: bool, includes: &[IncludeRead]) -> bool {
+  if (ref == 0 || @cast<usize>(ref) > includes.len) { return rootIsSystem }
+  return includes[@cast<usize>(ref) - 1].isSystemHeader
 }
 
 // Propagates a finished or replayed child `MemoEntry` into the open parent `RecordFrame` (if any).
@@ -3942,27 +4287,9 @@ fn propagateEntryToParent(
     i = i + 1usize
   }
 
-  // 3. Nested include reads (rebasing `includerRef`: 0 -> `childRootRef`, k -> `baseOffset + k`).
+  // 3. Nested include reads.
   const baseOffset = @cast<u32>((parent.includeReads).len())
-  const incSlice = (entry.includeReads).asSlice()
-  i = 0usize
-  while (i < incSlice.len) {
-    const inc = incSlice[i]
-    const rebasedIncluder = (inc.includerRef == 0) ? (childRootRef) : (baseOffset + inc.includerRef)
-    const nameStart = @cast<u32>((parent.strings).len())
-    const written = (entry).includeName(i)
-    try (parent.strings).pushBytes(written)
-    try (parent.includeReads).push(IncludeRead {
-      .includerRef = rebasedIncluder,
-      .kind = inc.kind,
-      .found = inc.found,
-      .nameStart = nameStart,
-      .nameLen = @cast<u32>(written.len),
-      .resolvedHash = inc.resolvedHash,
-    })
-    try (parent.resolvedFileIds).push(childResolvedIds[i + 1usize])
-    i = i + 1usize
-  }
+  try parent.addIncludes(entry.includeReads.asSlice(), entry.strings.asBytes(), childRootRef, childResolvedIds)
 
   // 4. `#pragma once` reads & deltas.
   const onceReadSlice = (entry.onceReads).asSlice()
@@ -4073,6 +4400,8 @@ fn propagateEntryToParent(
     d.messageStart = ns
     d.chunkInstance = parentChunkBase + d.chunkInstance
     try (parent.diags).push(d)
+    const ref = entry.diagFileRefs.asSlice()[i]
+    try parent.diagFileRefs.push(ref == 0 ? childRootRef : baseOffset + ref)
     i = i + 1usize
   }
   parent.errorCount = parent.errorCount + entry.errorCount
@@ -4186,8 +4515,10 @@ fn replayEntry(
       const rfid = resolvedIds[i + 1usize]
       if (rfid != NO_FILE && @cast<usize>(rfid) < (session.sources.files).len()) {
         const p = ((session.sources.files).asSlice()[@cast<usize>(rfid)].path).asBytes()
-        try recordDependency(unit, p, rootIsSystem)
+        try recordDependency(unit, p, inc.isSystemHeader)
       }
+    } else if (inc.found && i + 1 < resolvedIds.len) {
+      try unit.probed.push(resolvedIds[i + 1])
     }
     i = i + 1usize
   }
@@ -4205,7 +4536,7 @@ fn replayEntry(
     d.messageStart = ns
     d.chunkInstance = unitChunkBase + d.chunkInstance
     try (unit.diagnostics).push(d)
-    try (unit.diagFileIds).push(NO_FILE)
+    try (unit.diagFileIds).push(resolvedIds[@cast<usize>(entry.diagFileRefs.asSlice()[i])])
     i = i + 1usize
   }
   unit.errorCount = unit.errorCount + @cast<u64>(entry.errorCount)
@@ -4257,7 +4588,8 @@ fn replayEntry(
       if (rfid != NO_FILE && @cast<usize>(rfid) < session.sources.files.len()) {
         pathSlice = session.sources.files.asSlice()[@cast<usize>(rfid)].path.asBytes()
       }
-      _ = try (unit.positionMap).addInstance(cid, rfid, pathSlice, Loc.NO_INSTANCE, 0, rootIsSystem)
+      const isSystem = isSystemRef(cref, rootIsSystem, incSlice)
+      _ = try (unit.positionMap).addInstance(cid, rfid, pathSlice, Loc.NO_INSTANCE, 0, isSystem)
       i = i + 1usize
     }
     unit.unitTotalTokens = unit.unitTotalTokens + outTokCount
@@ -4310,13 +4642,14 @@ fn enterInclusion(
   paths: &SearchPaths,
 ) -> Result<PendingInclude, AllocError> {
   session.memo.stats.totalInclusions = session.memo.stats.totalInclusions + 1
+  if (unit.isTooDeep) { return .Ok(noPendingInclude()) }
 
   const childRef = try recordIncludeRead(
     unit,
     parentFileRef,
     incKind,
     writtenName,
-    resolved.fileId,
+    resolved,
     &session.sources
   )
   if (resolved.fileId == NO_FILE) {
@@ -4335,6 +4668,7 @@ fn enterInclusion(
 
   // Guard against unbounded self-include cycles (far above ENV-7 10x = 150).
   if (unit.includeLevel >= 2048) {
+    unit.isTooDeep = true
     try emitDiag(
       unit,
       Loc.DIAG_INCLUDE_NOT_FOUND,
@@ -4395,6 +4729,7 @@ fn enterInclusion(
             probe,
             childFileId,
             resolved.searchDirIdx,
+            resolved.isSystemHeader,
             unit,
             session,
             paths,
@@ -4456,6 +4791,7 @@ fn enterInclusion(
       .stackDelta = Vec<StackDeltaOp>.new(unit._alloc),
       .localPushCounts = U32Map.new(unit._alloc),
       .diagPragmaReads = Vec<DiagPragmaRead>.new(unit._alloc),
+      .diagState = unit.diagPragmaStack.stateDigest(),
       .diagPragmaDelta = Vec<DiagPragmaOp>.new(unit._alloc),
       .localDiagPushDepth = 0,
       .macroDelta = Vec<MacroDeltaOp>.new(unit._alloc),
@@ -4468,6 +4804,7 @@ fn enterInclusion(
       .curLineFileStrings = ByteBuf.new(unit._alloc),
       .curText = ByteBuf.new(unit._alloc),
       .diags = Vec<PpDiag>.new(unit._alloc),
+      .diagFileRefs = Vec<u32>.new(unit._alloc),
       .diagStrings = ByteBuf.new(unit._alloc),
       .errorCount = 0,
       .totalOutputTokens = 0,
@@ -4576,9 +4913,11 @@ fn finishInclusion(
     }
     ni = ni + 1usize
   }
-  const negFilter = try NegativeFilter.fromList(unit._alloc, cleanNeg)
+  const negFilter = try NegativeFilter.fromList(unit.keep, cleanNeg)
 
-  var entryStrings = replace<ByteBuf>(&mut frame.strings, ByteBuf.new(unit._alloc))
+  const stringsLen = frame.strings.len() + frame.fileSpelling.len() + frame.baseFileSpelling.len()
+  var entryStrings = try ByteBuf.withCapacity(unit.keep, stringsLen)
+  try entryStrings.pushBytes(frame.strings.asBytes())
   var fileStart: u32 = 0
   var fileLen: u32 = 0
   if (frame.usedFile) {
@@ -4604,36 +4943,39 @@ fn finishInclusion(
     ci = ci + 1usize
   }
 
-  var recordedResolvedCopy = try Vec<u32>.withCapacity(unit._alloc, (childResolvedIds).len())
+  var recordedResolvedCopy = try Vec<u32>.withCapacity(unit.keep, (childResolvedIds).len())
   var rci = 0usize
   while (rci < (childResolvedIds).len()) {
     try (recordedResolvedCopy).push((childResolvedIds).asSlice()[rci])
     rci = rci + 1usize
   }
 
-  const fa = unit._alloc
-  var mSamplePath = replace<ByteBuf>(&mut frame.samplePath, ByteBuf.new(fa))
-  var mPosReads = replace<Vec<MacroRead>>(&mut frame.positiveReads, Vec<MacroRead>.new(fa))
-  var mIncReads = replace<Vec<IncludeRead>>(&mut frame.includeReads, Vec<IncludeRead>.new(fa))
-  var mOnceReads = replace<Vec<OnceRead>>(&mut frame.onceReads, Vec<OnceRead>.new(fa))
-  var mFeatReads = replace<Vec<FeatureRead>>(&mut frame.featureReads, Vec<FeatureRead>.new(fa))
-  var mStackReads = replace<Vec<MacroStackRead>>(&mut frame.stackReads, Vec<MacroStackRead>.new(fa))
-  var mDiagPragmaReads = replace<Vec<DiagPragmaRead>>(&mut frame.diagPragmaReads, Vec<DiagPragmaRead>.new(fa))
-  var mMacroDelta = replace<Vec<MacroDeltaOp>>(&mut frame.macroDelta, Vec<MacroDeltaOp>.new(fa))
-  var mOnceDelta = replace<Vec<u32>>(&mut frame.onceDelta, Vec<u32>.new(fa))
-  var mStackDelta = replace<Vec<StackDeltaOp>>(&mut frame.stackDelta, Vec<StackDeltaOp>.new(fa))
-  var mDiagPragmaDelta = replace<Vec<DiagPragmaOp>>(&mut frame.diagPragmaDelta, Vec<DiagPragmaOp>.new(fa))
-  var mChunks = replace<Vec<u32>>(&mut frame.chunks, Vec<u32>.new(fa))
-  var mChunkFileRefs = replace<Vec<u32>>(&mut frame.chunkFileRefs, Vec<u32>.new(fa))
-  var mDiags = replace<Vec<PpDiag>>(&mut frame.diags, Vec<PpDiag>.new(fa))
-  var mDiagStrings = replace<ByteBuf>(&mut frame.diagStrings, ByteBuf.new(fa))
+  const fa = unit.keep
+  const mSamplePath = try ByteBuf.fromSlice(fa, frame.samplePath.asBytes())
+  const mPosReads = try exactCopy(fa, frame.positiveReads.asSlice())
+  const mIncReads = try exactCopy(fa, frame.includeReads.asSlice())
+  const mOnceReads = try exactCopy(fa, frame.onceReads.asSlice())
+  const mFeatReads = try exactCopy(fa, frame.featureReads.asSlice())
+  const mStackReads = try exactCopy(fa, frame.stackReads.asSlice())
+  const mDiagPragmaReads = try exactCopy(fa, frame.diagPragmaReads.asSlice())
+  const mMacroDelta = try exactCopy(fa, frame.macroDelta.asSlice())
+  const mOnceDelta = try exactCopy(fa, frame.onceDelta.asSlice())
+  const mStackDelta = try exactCopy(fa, frame.stackDelta.asSlice())
+  const mDiagPragmaDelta = try exactCopy(fa, frame.diagPragmaDelta.asSlice())
+  const mChunks = try exactCopy(fa, frame.chunks.asSlice())
+  const mChunkFileRefs = try exactCopy(fa, frame.chunkFileRefs.asSlice())
+  const mDiags = try exactCopy(fa, frame.diags.asSlice())
+  const mDiagFileRefs = try exactCopy(fa, frame.diagFileRefs.asSlice())
+  const mDiagStrings = try ByteBuf.fromSlice(fa, frame.diagStrings.asBytes())
   var entry: MemoEntry = {
     .contentHash = frame.contentHash,
     .modeHash = session.modeHash,
     .samplePath = mSamplePath,
     .recordedRootFileId = childFileId,
     .recordedRootDirIdx = pending.searchDirIdx,
+    .rootIsSystem = pending.isSystemHeader,
     .recordedSourceEpoch = session.sources.epoch,
+    .recordedChanges = session.sources.changes,
     .recordedSearchPathsDigest = paths.digest,
     .recordedResolvedIds = recordedResolvedCopy,
     .entryMacroDigest = frame.entryMacroDigest,
@@ -4645,6 +4987,7 @@ fn finishInclusion(
     .featureReads = mFeatReads,
     .stackReads = mStackReads,
     .diagPragmaReads = mDiagPragmaReads,
+    .diagState = frame.diagState,
     .usedFile = frame.usedFile,
     .fileStart = fileStart,
     .fileLen = fileLen,
@@ -4663,6 +5006,7 @@ fn finishInclusion(
     .chunks = mChunks,
     .chunkFileRefs = mChunkFileRefs,
     .diagnostics = mDiags,
+    .diagFileRefs = mDiagFileRefs,
     .diagStrings = mDiagStrings,
     .errorCount = frame.errorCount,
     .totalOutputTokens = frame.totalOutputTokens,
@@ -4707,7 +5051,8 @@ fn finishInclusion(
       if (rfid != NO_FILE && @cast<usize>(rfid) < session.sources.files.len()) {
         pSlice = session.sources.files.asSlice()[@cast<usize>(rfid)].path.asBytes()
       }
-      _ = try (unit.positionMap).addInstance(cid, rfid, pSlice, Loc.NO_INSTANCE, 0, pending.isSystemHeader)
+      const isSystem = isSystemRef(cr, pending.isSystemHeader, frame.includeReads.asSlice())
+      _ = try (unit.positionMap).addInstance(cid, rfid, pSlice, Loc.NO_INSTANCE, 0, isSystem)
       k = k + 1usize
     }
     unit.unitTotalTokens = unit.unitTotalTokens + frame.totalOutputTokens
@@ -4722,6 +5067,11 @@ fn finishInclusion(
     session.memo.stats.notReusableEntries = session.memo.stats.notReusableEntries + 1
     unit.telemetry.notReusableCount = unit.telemetry.notReusableCount + 1
     markNotReusable(unit)
+    if (parentDepth > 0) {
+      // The parent's chunks name their files by these.
+      var parent = &mut unit.frames.asMutSlice()[parentDepth - 1]
+      try parent.addIncludes(frame.includeReads.asSlice(), frame.strings.asBytes(), childRef, childResolvedIds.asSlice())
+    }
   } else {
     const insertedIdx = try (session.memo).insert(entry)
     try propagateEntryToParent(
@@ -5119,6 +5469,7 @@ fn preprocessFileTokens(
   unit.hasPresumedFile = false
   unit.curPresumedFile.clear()
 
+  try session.sources.needTokens(fileId, &mut session.tokenFiles, &mut session.idents)
   var tfIdx = (session.sources.files).asSlice()[@cast<usize>(fileId)].tokenFileIdx
   var curFilePath = try ByteBuf.fromSlice(unit._alloc, ((session.sources.files).asSlice()[@cast<usize>(fileId)].path).asBytes())
   try replayFileLexDiags(tfIdx, unit, session)
@@ -5528,9 +5879,9 @@ fn preprocessFileTokens(
               .isVariadic = isVar,
               .hasGnuNamedVararg = hasGnuNamedVar,
               .definedInSystemHeader = unit.curInSystemHeader,
-              .params = params,
-              .body = body,
-              .bodyText = bodyText,
+              .params = try exactCopy(unit.keep, params.asSlice()),
+              .body = try exactCopy(unit.keep, body.asSlice()),
+              .bodyText = try ByteBuf.fromSlice(unit.keep, bodyText.asBytes()),
               .digest = digest,
               .bindingContrib = bindingContrib,
             })
@@ -5729,6 +6080,7 @@ fn preprocessFileTokens(
               unit.curPresumedLineOffset = 0
               unit.hasPresumedFile = false
               unit.curPresumedFile.clear()
+              try session.sources.needTokens(fileId, &mut session.tokenFiles, &mut session.idents)
               tfIdx = session.sources.files.asSlice()[@cast<usize>(fileId)].tokenFileIdx
               var newCP = try ByteBuf.fromSlice(pa, session.sources.files.asSlice()[@cast<usize>(fileId)].path.asBytes())
               var oldCP2 = replace<ByteBuf>(&mut curFilePath, newCP)
@@ -5892,7 +6244,7 @@ fn preprocessFileTokens(
               fileRef,
               incKind,
               (hName).asBytes(),
-              res.fileId,
+              res,
               &session.sources
             )
             if (res.fileId == NO_FILE) {
@@ -6040,6 +6392,7 @@ fn preprocessFileTokens(
               )
             } else {
               // Next physical line (`dirLine + 1`) becomes presumed line `val`.
+              try noteLineUse(unit)
               unit.curPresumedLineOffset = @cast<i64>(val) - @cast<i64>(dirLine + 1)
               var newFile = ByteBuf.new(unit._alloc)
               if (eToks.len >= 2 && eToks[1usize].kind == Tok.TK_STRING) {
@@ -6612,56 +6965,17 @@ fn preprocessFileTokens(
   return .Ok(true)
 }
 
-/// Computes a deterministic 128-bit digest over the flat expanded output token stream of a unit,
-/// including lazy `TK_EMBED_RUN` spelling digests (§4.0).
-fn hashUnitOutputImpl(
-  chunks: &[u32],
-  chunkPool: &ChunkPool,
-  embedSlice: &[EmbedRun],
-  idents: &IdentTable,
-) -> ContentHash {
+// A digest of the expanded tokens of a unit, for tests.
+fn hashUnitOutput(chunks: &[u32], chunkPool: &ChunkPool, idents: &IdentTable) -> ContentHash {
   var stream = ContentHash.stream()
-  var ci = 0usize
-  const poolSlice = (chunkPool.chunks).asSlice()
-  while (ci < chunks.len) {
-    const chunk = &poolSlice[@cast<usize>(chunks[ci])]
-    const toks = (chunk.tokens).asSlice()
-    const txt = (chunk.text).asBytes()
-    var ti = 0usize
-    while (ti < toks.len) {
-      const t = toks[ti]
-      if (t.kind == Tok.TK_EMBED_RUN) {
-        ContentHash.appendByte(&mut stream, t.kind)
-        const rIdx = @cast<usize>(t.ident)
-        if (rIdx < embedSlice.len) {
-          const dig = embedSlice[rIdx].spellingDigest
-          ContentHash.appendWord(&mut stream, dig.high, 8)
-          ContentHash.appendWord(&mut stream, dig.low, 8)
-        }
-      } else {
-        const bytes = MT.ppTokenBytes(t, txt, idents)
-        MT.hashSpelling(&mut stream, t.kind, bytes)
-      }
-      ti = ti + 1usize
+  for (var i: usize = 0; i < chunks.len; i++) {
+    const chunk = &chunkPool.chunks.asSlice()[@cast<usize>(chunks[i])]
+    const tokens = chunk.tokens.asSlice()
+    for (var k: usize = 0; k < tokens.len; k++) {
+      MT.hashSpelling(&mut stream, tokens[k].kind, MT.ppTokenBytes(tokens[k], chunk.text.asBytes(), idents))
     }
-    ci = ci + 1usize
   }
-  return ContentHash.finish(stream)
-}
-
-pub fn hashUnitOutputWithEmbeds(
-  chunks: &[u32],
-  chunkPool: &ChunkPool,
-  embedPool: &EmbedPool,
-  idents: &IdentTable,
-) -> ContentHash {
-  return hashUnitOutputImpl(chunks, chunkPool, embedPool.runs.asSlice(), idents)
-}
-
-/// Backward-compatible output hash wrapper (without `embedPool`, for Spike 3 tests).
-pub fn hashUnitOutput(chunks: &[u32], chunkPool: &ChunkPool, idents: &IdentTable) -> ContentHash {
-  var emptyRuns: &[EmbedRun] = { .ptr = nullptr, .len = 0 }
-  return hashUnitOutputImpl(chunks, chunkPool, emptyRuns, idents)
+  return stream.finish()
 }
 
 /// Retain the active macro bindings at the end of a translation unit.
@@ -6679,40 +6993,44 @@ pub fn preprocessUnitWithMacros(
   firstDefinition: &mut usize,
 ) -> Result<PreprocessedUnit, AllocError> {
   const lexedBefore = session.tokenFiles.filesLexed
-  const ua = session._alloc
+  const ua = session.text
   var unit = UnitState {
     ._alloc = ua,
+    .keep = session._alloc,
     .macros = MacroTable.new(ua),
-    .onceSet = U32Set.new(session._alloc),
-    .diagPragmaStack = DiagPragmaStack.new(session._alloc),
+    .onceSet = U32Set.new(ua),
+    .diagPragmaStack = DiagPragmaStack.new(ua),
     .baseFile = try normalizePath(session._alloc, mainFilePath),
     .counter = 0,
     .includeLevel = 0,
+    .isTooDeep = false,
     .errorCount = 0,
     .isTimeDependent = false,
+    .lineFiles = Vec<u32>.new(ua),
+    .probed = Vec<u32>.new(ua),
     .curFileId = NO_FILE,
     .curInSystemHeader = false,
     .curPresumedLineOffset = 0,
-    .curPresumedFile = ByteBuf.new(session._alloc),
+    .curPresumedFile = ByteBuf.new(ua),
     .hasPresumedFile = false,
-    .frames = Vec<RecordFrame>.new(session._alloc),
-    .unitChunks = Vec<u32>.new(session._alloc),
-    .unitTokens = Vec<PpToken>.new(session._alloc),
-    .unitLocs = Vec<LineCol>.new(session._alloc),
-    .unitLineMarks = Vec<LineDirectiveMark>.new(session._alloc),
-    .unitLineFileStrings = ByteBuf.new(session._alloc),
-    .unitText = ByteBuf.new(session._alloc),
+    .frames = Vec<RecordFrame>.new(ua),
+    .unitChunks = Vec<u32>.new(ua),
+    .unitTokens = Vec<PpToken>.new(ua),
+    .unitLocs = Vec<LineCol>.new(ua),
+    .unitLineMarks = Vec<LineDirectiveMark>.new(ua),
+    .unitLineFileStrings = ByteBuf.new(ua),
+    .unitText = ByteBuf.new(ua),
     .unitTotalTokens = 0,
-    .positionMap = PositionMap.new(session._alloc),
-    .diagnostics = Vec<PpDiag>.new(session._alloc),
-    .diagFileIds = Vec<u32>.new(session._alloc),
-    .diagStrings = ByteBuf.new(session._alloc),
-    .dependencies = Vec<DepEntry>.new(session._alloc),
+    .positionMap = PositionMap.new(ua),
+    .diagnostics = Vec<PpDiag>.new(ua),
+    .diagFileIds = Vec<u32>.new(ua),
+    .diagStrings = ByteBuf.new(ua),
+    .dependencies = Vec<DepEntry>.new(ua),
     .telemetry = UnitTelemetry.zero(),
     .lastTopKind = Tok.TK_EOF,
     .lastTopIdent = Ident.NONE,
     .lastTopPainted = false,
-    .hideSets = try HideSetPool.make(session._alloc),
+    .hideSets = try HideSetPool.make(ua),
   }
 
   // Apply predefined macros + `-D` / `-U` lines via a virtual buffer (not cached as an inclusion
@@ -6721,7 +7039,7 @@ pub fn preprocessUnitWithMacros(
   if (predefsText.len > 0usize) {
     const pHash = ContentHash.of(predefsText)
     if (!session.disableCaches && session.hasPredefsCache && ContentHash.equals(session.predefsCacheHash, pHash)) {
-      var clonedM = try session.predefsCacheMacros.clone()
+      var clonedM = try session.predefsCacheMacros.cloneWith(ua)
       var oldM = replace<MacroTable>(&mut unit.macros, clonedM)
       _ = &oldM
     } else {
@@ -6752,7 +7070,7 @@ pub fn preprocessUnitWithMacros(
       unit.unitTotalTokens = 0
       if (!session.disableCaches) {
         session.predefsCacheHash = pHash
-        var snapM = try unit.macros.clone()
+        var snapM = try unit.macros.cloneWith(session._alloc)
         var oldSnap = replace<MacroTable>(&mut session.predefsCacheMacros, snapM)
         _ = &oldSnap
         session.hasPredefsCache = true
@@ -6768,6 +7086,7 @@ pub fn preprocessUnitWithMacros(
     var outDStr = replace<ByteBuf>(&mut unit.diagStrings, ByteBuf.new(ua))
     var outDeps = replace<Vec<DepEntry>>(&mut unit.dependencies, Vec<DepEntry>.new(ua))
     return .Ok(PreprocessedUnit {
+      .mainPath = try ByteBuf.fromSlice(ua, mainFilePath),
       .chunks = Vec<u32>.new(ua),
       .totalTokens = 0,
       .outputHash = ContentHash { .high = 0, .low = 0 },
@@ -6776,8 +7095,9 @@ pub fn preprocessUnitWithMacros(
       .diagnostics = outDiags,
       .diagStrings = outDStr,
       .dependencies = outDeps,
+      .probed = Vec<u32>.new(ua),
       .telemetry = unit.telemetry,
-      .isTimeDependent = unit.isTimeDependent,
+      .isTimeDependent = unit.isTimeDependent || session.sources.torn,
     })
   }
 
@@ -6828,13 +7148,10 @@ pub fn preprocessUnitWithMacros(
     }
     di = di + 1usize
   }
+  for (var i: usize = 0; i < unit.lineFiles.len(); i++) {
+    session.sources.files.asMutSlice()[@cast<usize>(unit.lineFiles.asSlice()[i])].usesLines = true
+  }
   unit.telemetry.filesLexed = session.tokenFiles.filesLexed - lexedBefore
-  const outHash = hashUnitOutputWithEmbeds(
-    (unit.unitChunks).asSlice(),
-    &session.chunkPool,
-    &session.embedPool,
-    &session.idents
-  )
   _ = replace<MacroTable>(macros, replace<MacroTable>(&mut unit.macros, MacroTable.new(ua)))
   var outChunks = replace<Vec<u32>>(&mut unit.unitChunks, Vec<u32>.new(ua))
   var outPm = replace<PositionMap>(&mut unit.positionMap, PositionMap.new(ua))
@@ -6842,16 +7159,18 @@ pub fn preprocessUnitWithMacros(
   var outDStr = replace<ByteBuf>(&mut unit.diagStrings, ByteBuf.new(ua))
   var outDeps = replace<Vec<DepEntry>>(&mut unit.dependencies, Vec<DepEntry>.new(ua))
   return .Ok(PreprocessedUnit {
+    .mainPath = try ByteBuf.fromSlice(ua, session.sources.files.asSlice()[@cast<usize>(mainId)].path.asBytes()),
     .chunks = outChunks,
     .totalTokens = unit.unitTotalTokens,
-    .outputHash = outHash,
+    .outputHash = ContentHash { .high = 0, .low = 0 },
     .errorCount = unit.errorCount,
     .positionMap = outPm,
     .diagnostics = outDiags,
     .diagStrings = outDStr,
     .dependencies = outDeps,
+    .probed = replace<Vec<u32>>(&mut unit.probed, Vec<u32>.new(ua)),
     .telemetry = unit.telemetry,
-    .isTimeDependent = unit.isTimeDependent,
+    .isTimeDependent = unit.isTimeDependent || session.sources.torn,
   })
 }
 
@@ -6984,12 +7303,14 @@ test "c.preprocessor cross-unit IncludeMemo replay hit & differential parity" {
   var f2 = expectOk(formatUnit(&r2, &session, false))
   expectTrue(findSubstr(f2.asStr(), "((5) * (6))"))
 
-  // Differential check: uncached session produces identical outputHash for u2.c
+  // A session without caches gives the same tokens for u2.c.
   var uncached = expectOk(PpSession.makeWithMode(a, ppMode, true))
   _ = expectOk(uncached.sources.addVirtual("/inc/shared.h", hdrSrc, uncached.dialect, &mut uncached.tokenFiles, &mut uncached.idents))
   _ = expectOk(uncached.sources.addVirtual("/src/u2.c", u2Src, uncached.dialect, &mut uncached.tokenFiles, &mut uncached.idents))
   var r2Uncached = expectOk(preprocessUnit(&mut uncached, &paths, "", "/src/u2.c"))
-  expectTrue(ContentHash.equals(r2.outputHash, r2Uncached.outputHash))
+  expectTrue(ContentHash.equals(
+    hashUnitOutput(r2.chunks.asSlice(), &session.chunkPool, &session.idents), hashUnitOutput(r2Uncached.chunks.asSlice(), &uncached.chunkPool, &uncached.idents)
+    ))
 }
 
 test "c.preprocessor #include_next, #pragma push_macro/pop_macro, and linemarkers" {
@@ -7000,12 +7321,16 @@ test "c.preprocessor #include_next, #pragma push_macro/pop_macro, and linemarker
   var paths = SearchPaths.new(a)
   _ = expectOk(paths.addDir("/sys1"))
   _ = expectOk(paths.addDir("/sys2"))
+  // Only as a system directory is this one searched for `#include <...>`.
+  _ = expectOk(paths.addQuoteDir("/sys3"))
+  _ = expectOk(paths.addSystemDir("/sys3"))
 
   var sys1Hdr: str = "#define OVERLAY 1\n#include_next <wrap.h>\n"
   var sys2Hdr: str = "#define UNDERLAY 2\n"
-  var mainSrc: str = "#include <wrap.h>\n#define VAL 10\n#pragma push_macro(\"VAL\")\n#define VAL 20\nint x = VAL + OVERLAY + UNDERLAY;\n#pragma pop_macro(\"VAL\")\nint y = VAL;\n"
+  var mainSrc: str = "#include <wrap.h>\n#include <quoted.h>\n#define VAL 10\n#pragma push_macro(\"VAL\")\n#define VAL 20\nint x = VAL + OVERLAY + UNDERLAY;\n#pragma pop_macro(\"VAL\")\nint y = VAL;\n"
   _ = expectOk(session.sources.addVirtual("/sys1/wrap.h", sys1Hdr, session.dialect, &mut session.tokenFiles, &mut session.idents))
   _ = expectOk(session.sources.addVirtual("/sys2/wrap.h", sys2Hdr, session.dialect, &mut session.tokenFiles, &mut session.idents))
+  _ = expectOk(session.sources.addVirtual("/sys3/quoted.h", "", session.dialect, &mut session.tokenFiles, &mut session.idents))
   _ = expectOk(session.sources.addVirtual("/src/t.c", mainSrc, session.dialect, &mut session.tokenFiles, &mut session.idents))
 
   var unit = expectOk(preprocessUnit(&mut session, &paths, "", "/src/t.c"))
@@ -7016,4 +7341,46 @@ test "c.preprocessor #include_next, #pragma push_macro/pop_macro, and linemarker
   expectTrue(findSubstr(out, "int x = 20 + 1 + 2;"))
   expectTrue(findSubstr(out, "int y = 10;"))
   expectTrue(findSubstr(out, "# "))
+}
+
+test "c.preprocessor the text of a header that cannot be reused has its own file, also inside other headers" {
+  var a = testAlloc()
+  const target = CTarget.forId(TargetId.X8664UnknownLinuxGnu)
+  const ppMode = PpMode.fromTarget(LanguageMode.defaultMode(), &target, true)
+  var session = expectOk(PpSession.makeWithMode(a, ppMode, false))
+  var paths = SearchPaths.new(a)
+  _ = expectOk(paths.addDir("/inc"))
+  _ = expectOk(paths.addSystemDir("/sys"))
+  const files: [5][2]str = {
+    { "/inc/outer.h", "#include \"inner.h\"\n#include \"last.h\"\n" },
+    { "/inc/inner.h", "int inner = __COUNTER__;\n#include <leaf.h>\n" },
+    { "/sys/leaf.h", "int leaf;\n" },
+    { "/inc/last.h", "int last;\n" },
+    { "/src/t.c", "#include \"outer.h\"\nint main;\n" },
+  }
+  for (var i: usize = 0; i < 5; i++) {
+    _ = expectOk(session.sources.addVirtual(files[i][0], files[i][1], session.dialect, &mut session.tokenFiles, &mut session.idents))
+  }
+  var unit = expectOk(preprocessUnit(&mut session, &paths, "", "/src/t.c"))
+  const instances = unit.positionMap.instances.asSlice()
+  const expected: [4]usize = { 1, 2, 3, 4 }
+  expectEqual(instances.len, 4usize)
+  for (var i: usize = 0; i < 4; i++) {
+    expectStrEqual(unit.positionMap.instancePath(@cast<u32>(i)), files[expected[i]][0])
+    expectTrue(instances[i].inSystemHeader == (expected[i] == 2))
+  }
+}
+
+test "c.preprocessor a header that includes itself twice is one error, and what follows is read" {
+  var a = testAlloc()
+  const target = CTarget.forId(TargetId.X8664UnknownLinuxGnu)
+  const ppMode = PpMode.fromTarget(LanguageMode.defaultMode(), &target, true)
+  var session = expectOk(PpSession.makeWithMode(a, ppMode, false))
+  var paths = SearchPaths.new(a)
+  _ = expectOk(session.sources.addVirtual("/src/h.h", "#include \"h.h\"\n#include \"h.h\"\n", session.dialect, &mut session.tokenFiles, &mut session.idents))
+  _ = expectOk(session.sources.addVirtual("/src/t.c", "#include \"h.h\"\nint after;\n", session.dialect, &mut session.tokenFiles, &mut session.idents))
+  var unit = expectOk(preprocessUnit(&mut session, &paths, "", "/src/t.c"))
+  expectEqual(unit.errorCount, 1u64)
+  var formatted = expectOk(formatUnit(&unit, &session, false))
+  expectTrue(findSubstr(formatted.asStr(), "int after;"))
 }

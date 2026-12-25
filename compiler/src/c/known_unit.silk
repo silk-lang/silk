@@ -1,0 +1,505 @@
+//! What is known of the functions of a C unit from the last time that it was compiled.
+//!
+//! # Details
+//! Most edits change one function of a file, or none when they are in a header. The others keep
+//! their machine code, and with what this keeps the compiler need not even parse them again. For
+//! each function there is:
+//!
+//! - what its body depends on in front of the back end: its tokens and pragmas, and the state of
+//!   all names of the file scope that it reads. If that is the same, so is its SSA before inlining.
+//! - what others need to know of that SSA: whom it calls with which constants, and so on. The
+//!   call graph of the unit comes from this.
+//! - what became of it: its machine code and its entry in the record for the link, under a hash of
+//!   all that the inliner and the later passes looked at.
+//!
+//! `c.compile_unit` decides what of this still holds.
+import backend.ssa_inline { ArgumentSource, CallCount }
+import c.disk_cache { Key128 }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU64Le, readU64Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq as sameBytes }
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+/// Bits of `KnownBody.facts`: what `c.reconcile` asks for.
+pub const DEFINES_STATIC: u8 = 1
+pub const USES_INTERNAL: u8 = 2
+/// It has messages, or declarations that have to agree with those of other functions, so it is
+/// parsed each time.
+pub const MUST_PARSE: u8 = 4
+
+/// Bits of `KnownBody.traits`.
+pub const HAS_ASSEMBLY: u8 = 1
+
+/// Bits of `KnownCode.form`: it has machine code, which is under `key` or else in `code`. Without
+/// `HAS_CODE` nothing calls the function any more, and `objects` are the constants it leaves.
+pub const HAS_CODE: u8 = 1
+pub const HAS_KEY: u8 = 2
+/// It is in the record for the link.
+pub const IN_RECORD: u8 = 4
+/// It could go if nothing called it.
+pub const CAN_GO: u8 = 8
+/// After inlining it holds assembly, which may name anything.
+pub const NAMES_ANYTHING: u8 = 16
+
+const NONE: u32 = ~0u32
+
+/// What became of a function. Names are indexes into `KnownUnit.names`.
+pub owned struct KnownCode {
+  /// Hash of everything that decided about it, or zero when nothing is known.
+  pub origin: ContentHash,
+  pub form: u8,
+  /// How many calls were inlined in it.
+  pub inlined: usize,
+  pub key: Key128,
+  pub code: ByteBuf,
+  /// The functions of the unit that it still names.
+  pub names: Vec<u32>,
+  /// Names of string literals in the code, and those they have in what `key` stands for.
+  pub literals: Vec<u32>,
+  pub placeholders: Vec<u32>,
+  /// More objects that belong to it, as a fragment.
+  pub objects: ByteBuf,
+  /// The entry in the record: the hash of its function, and its flags.
+  pub recorded: ContentHash,
+  pub recordFlags: u32,
+}
+
+impl KnownCode {
+  pub fn none(a: AllocRef) -> KnownCode {
+    return KnownCode {
+      .origin = ContentHash { .high = 0, .low = 0 }, .form = 0, .inlined = 0, .key = Key128 { .high = 0, .low = 0 }, .code = ByteBuf.new(a),
+      .names = Vec<u32>.new(a), .literals = Vec<u32>.new(a), .placeholders = Vec<u32>.new(a), .objects = ByteBuf.new(a),
+      .recorded = ContentHash { .high = 0, .low = 0 }, .recordFlags = 0,
+    }
+  }
+}
+
+/// A function definition of the unit. Names are indexes into `KnownUnit.names`.
+pub owned struct KnownBody {
+  pub name: u32,
+  /// Whether anything is known.
+  pub known: bool,
+  /// The hash of its tokens and so on, and that with the state of all that it reads.
+  pub tokens: ContentHash,
+  pub front: ContentHash,
+  /// The ordinary names and the tags it reads at file scope.
+  pub reads: Vec<u32>,
+  pub tags: Vec<u32>,
+  /// Which of them are private to the unit, which are functions, and which of those it does more
+  /// with than call them.
+  pub internal: Vec<u32>,
+  pub functions: Vec<u32>,
+  pub taken: Vec<u32>,
+  pub facts: u8,
+  /// Whether the rest is known, which only a function has that the unit emits.
+  pub lowered: bool,
+  /// `SsaFunction.cAttributes`.
+  pub attributes: u8,
+  pub traits: u8,
+  /// All symbols it refers to, and those that its constants point to.
+  pub symbols: Vec<u32>,
+  pub pointers: Vec<u32>,
+  /// `CallCount.callee` and the entries of `addresses` are indexes into `symbols`.
+  pub calls: Vec<CallCount>,
+  pub addresses: Vec<u32>,
+  /// `ArgumentSummary`, also with indexes into `symbols`.
+  pub sources: Vec<ArgumentSource>,
+  pub counts: Vec<usize>,
+  pub parameters: Vec<u16>,
+  pub code: KnownCode,
+}
+
+impl KnownBody {
+  pub fn unknown(a: AllocRef, name: u32) -> KnownBody {
+    return KnownBody {
+      .name = name, .known = false, .tokens = ContentHash { .high = 0, .low = 0 }, .front = ContentHash { .high = 0, .low = 0 },
+      .reads = Vec<u32>.new(a), .tags = Vec<u32>.new(a), .internal = Vec<u32>.new(a), .functions = Vec<u32>.new(a),
+      .taken = Vec<u32>.new(a), .facts = 0, .lowered = false, .attributes = 0, .traits = 0, .symbols = Vec<u32>.new(a),
+      .pointers = Vec<u32>.new(a), .calls = Vec<CallCount>.new(a), .addresses = Vec<u32>.new(a), .sources = Vec<ArgumentSource>.new(a),
+      .counts = Vec<usize>.new(a), .parameters = Vec<u16>.new(a), .code = KnownCode.none(a),
+    }
+  }
+}
+
+pub owned struct KnownUnit {
+  pub names: Vec<ByteBuf>,
+  index: InternIndex,
+  pub bodies: Vec<KnownBody>,
+}
+
+// Reads what `Writer` wrote. After the end, or anything that cannot be, `ok` is false.
+struct Source<'a> {
+  bytes: &'a [u8],
+  at: usize,
+  ok: bool,
+}
+
+impl<'a> Source<'a> {
+  fn byte(self: &mut Self) -> u8 {
+    if (self.at >= self.bytes.len) {
+      self.ok = false
+      return 0
+    }
+    self.at++
+    return self.bytes[self.at - 1]
+  }
+
+  fn count(self: &mut Self) -> u64 {
+    var value: u64 = 0
+    for (var shift: u32 = 0; shift < 64; shift += 7) {
+      const b = self.byte()
+      value |= @cast<u64>(b & 127) << shift
+      if (b < 128) { return value }
+    }
+    self.ok = false
+    return 0
+  }
+
+  // A number of things of which each takes at least one byte.
+  fn length(self: &mut Self) -> usize {
+    const n = self.count()
+    if (n > @cast<u64>(self.bytes.len - self.at)) {
+      self.ok = false
+      return 0
+    }
+    return @cast<usize>(n)
+  }
+
+  // An index below `limit`.
+  fn below(self: &mut Self, limit: usize) -> u32 {
+    const n = self.count()
+    if (n >= @cast<u64>(limit)) {
+      self.ok = false
+      return 0
+    }
+    return @cast<u32>(n)
+  }
+
+  fn word(self: &mut Self) -> u64 {
+    if (self.bytes.len - self.at < 8) {
+      self.ok = false
+      self.at = self.bytes.len
+      return 0
+    }
+    self.at += 8
+    return readU64Le(self.bytes, self.at - 8)
+  }
+
+  fn hash(self: &mut Self) -> ContentHash {
+    const high = self.word()
+    return ContentHash { .high = high, .low = self.word() }
+  }
+
+  fn slice(self: &mut Self) -> &'a [u8] {
+    const n = self.length()
+    self.at += n
+    return self.bytes[self.at - n..self.at]
+  }
+
+  fn list(self: &mut Self, a: AllocRef, limit: usize) -> Result<Vec<u32>, AllocError> {
+    const n = self.length()
+    var out = try Vec<u32>.withCapacity(a, n)
+    for (var i: usize = 0; i < n && self.ok; i++) { try out.push(self.below(limit)) }
+    return .Ok(out)
+  }
+}
+
+fn putCount(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  var rest = value
+  while (rest > 127) {
+    try out.push(@cast<u8>(rest & 127) | 128)
+    rest = rest >> 7
+  }
+  return out.push(@cast<u8>(rest))
+}
+
+fn putHash(out: &mut ByteBuf, hash: ContentHash) -> Result<bool, AllocError> {
+  try appendU64Le(out, hash.high)
+  return appendU64Le(out, hash.low)
+}
+
+fn putSlice(out: &mut ByteBuf, bytes: &[u8]) -> Result<bool, AllocError> {
+  try putCount(out, @cast<u64>(bytes.len))
+  return out.pushBytes(bytes)
+}
+
+fn putList(out: &mut ByteBuf, list: &[u32]) -> Result<bool, AllocError> {
+  try putCount(out, @cast<u64>(list.len))
+  for (var i: usize = 0; i < list.len; i++) { try putCount(out, @cast<u64>(list[i])) }
+  return .Ok(true)
+}
+
+// Writes names by the order in which they come first, so that names of the past go.
+owned struct Writer {
+  out: ByteBuf,
+  given: Vec<u32>,
+  order: Vec<u32>,
+}
+
+impl Writer {
+  fn name(self: &mut Self, name: u32) -> Result<bool, AllocError> {
+    if (self.given.asSlice()[@cast<usize>(name)] == NONE) {
+      self.given.asMutSlice()[@cast<usize>(name)] = @cast<u32>(self.order.len())
+      try self.order.push(name)
+    }
+    return putCount(&mut self.out, @cast<u64>(self.given.asSlice()[@cast<usize>(name)]))
+  }
+
+  fn names(self: &mut Self, list: &[u32]) -> Result<bool, AllocError> {
+    try putCount(&mut self.out, @cast<u64>(list.len))
+    for (var i: usize = 0; i < list.len; i++) { try self.name(list[i]) }
+    return .Ok(true)
+  }
+}
+
+impl KnownUnit {
+  pub fn new(a: AllocRef) -> KnownUnit {
+    return KnownUnit {
+      .names = Vec<ByteBuf>.new(a), .index = InternIndex.new(a), .bodies = Vec<KnownBody>.new(a)
+    }
+  }
+
+  pub fn nameOf(self: &Self, name: u32) -> &[u8] { return self.names.asSlice()[@cast<usize>(name)].asBytes() }
+
+  pub fn find(self: &Self, text: &[u8]) -> Option<u32> {
+    const hash = InternIndex.hashBytes(0, text)
+    for (var i = self.index.first(hash); i != NO_ENTRY; i = self.index.after(i)) {
+      if (sameBytes(self.names.asSlice()[i].asBytes(), text)) { return .Some(@cast<u32>(i)) }
+    }
+    return .None
+  }
+
+  pub fn intern(self: &mut Self, a: AllocRef, text: &[u8]) -> Result<u32, AllocError> {
+    if let .Some(known) = self.find(text) { return .Ok(known) }
+    _ = try self.index.record(InternIndex.hashBytes(0, text))
+    try self.names.push(try ByteBuf.fromSlice(a, text))
+    return .Ok(@cast<u32>(self.names.len() - 1))
+  }
+
+  pub fn encode(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    var w = Writer {
+      .out = ByteBuf.new(a), .given = Vec<u32>.new(a), .order = Vec<u32>.new(a)
+    }
+    try w.given.pushRepeated(NONE, self.names.len())
+    const bodies = self.bodies.asSlice()
+    try putCount(&mut w.out, @cast<u64>(bodies.len))
+    for (var i: usize = 0; i < bodies.len; i++) {
+      const b = &bodies[i]
+      try w.name(b.name)
+      try w.out.push((b.known ? 1u8 : 0u8) | (b.lowered ? 2u8 : 0u8) | (b.facts << 2))
+      if (!b.known) { continue }
+      try putHash(&mut w.out, b.tokens)
+      try putHash(&mut w.out, b.front)
+      try w.names(b.reads.asSlice())
+      try w.names(b.tags.asSlice())
+      try w.names(b.internal.asSlice())
+      try w.names(b.functions.asSlice())
+      try w.names(b.taken.asSlice())
+      if (!b.lowered) { continue }
+      try w.out.push(b.attributes)
+      try w.out.push(b.traits)
+      try w.names(b.symbols.asSlice())
+      try w.names(b.pointers.asSlice())
+      const calls = b.calls.asSlice()
+      try putCount(&mut w.out, @cast<u64>(calls.len))
+      for (var k: usize = 0; k < calls.len; k++) {
+        try putCount(&mut w.out, @cast<u64>(calls[k].callee))
+        try putCount(&mut w.out, @cast<u64>(calls[k].sites))
+      }
+      try putList(&mut w.out, b.addresses.asSlice())
+      const sources = b.sources.asSlice()
+      try putCount(&mut w.out, @cast<u64>(sources.len))
+      for (var k: usize = 0; k < sources.len; k++) {
+        const s = &sources[k]
+        try putCount(&mut w.out, @cast<u64>(s.callee))
+        try putCount(&mut w.out, @cast<u64>(s.argument))
+        try putCount(&mut w.out, @cast<u64>(b.counts.asSlice()[k]))
+        try putCount(&mut w.out, @cast<u64>(s.kind))
+        try putCount(&mut w.out, s.parameter == ~0usize ? 0u64 : @cast<u64>(s.parameter) + 1)
+        if (s.parameter == ~0usize) {
+          try putCount(&mut w.out, s.low)
+          try putCount(&mut w.out, s.high)
+        } else {
+          for (var c: usize = 0; c < 4; c++) { try putCount(&mut w.out, @cast<u64>(s.casts[c])) }
+        }
+      }
+      const parameters = b.parameters.asSlice()
+      try putCount(&mut w.out, @cast<u64>(parameters.len))
+      for (var k: usize = 0; k < parameters.len; k++) { try putCount(&mut w.out, @cast<u64>(parameters[k])) }
+      const code = &b.code
+      try putHash(&mut w.out, code.origin)
+      if (code.origin.high == 0 && code.origin.low == 0) { continue }
+      try w.out.push(code.form)
+      try putCount(&mut w.out, @cast<u64>(code.inlined))
+      if ((code.form & HAS_KEY) != 0) {
+        try putHash(&mut w.out, ContentHash { .high = code.key.high, .low = code.key.low })
+      } else {
+        try putSlice(&mut w.out, code.code.asBytes())
+      }
+      try w.names(code.names.asSlice())
+      try w.names(code.literals.asSlice())
+      try w.names(code.placeholders.asSlice())
+      try putSlice(&mut w.out, code.objects.asBytes())
+      if ((code.form & IN_RECORD) != 0) {
+        try putHash(&mut w.out, code.recorded)
+        try putCount(&mut w.out, @cast<u64>(code.recordFlags))
+      }
+    }
+    // The names come last and are found from the end.
+    const start = w.out.len()
+    try putCount(&mut w.out, @cast<u64>(w.order.len()))
+    for (var i: usize = 0; i < w.order.len(); i++) { try putSlice(&mut w.out, self.nameOf(w.order.asSlice()[i])) }
+    try appendU64Le(&mut w.out, @cast<u64>(start))
+    return .Ok(w.out)
+  }
+
+  /// The unit that `bytes` has, or an empty one if they are damaged.
+  pub fn decode(a: AllocRef, bytes: &[u8]) -> Result<KnownUnit, AllocError> {
+    var unit = KnownUnit.new(a)
+    if (bytes.len < 8) { return .Ok(unit) }
+    const start = readU64Le(bytes, bytes.len - 8)
+    if (start > @cast<u64>(bytes.len - 8)) { return .Ok(unit) }
+    var names = Source { .bytes = bytes[0..bytes.len - 8], .at = @cast<usize>(start), .ok = true }
+    const known = names.length()
+    try unit.names.reserve(known)
+    for (var i: usize = 0; i < known && names.ok; i++) {
+      const text = names.slice()
+      _ = try unit.index.record(InternIndex.hashBytes(0, text))
+      try unit.names.push(try ByteBuf.fromSlice(a, text))
+    }
+    var s = Source { .bytes = bytes[0..@cast<usize>(start)], .at = 0, .ok = names.ok }
+    const count = s.length()
+    try unit.bodies.reserve(count)
+    for (var i: usize = 0; i < count && s.ok; i++) {
+      var b = KnownBody.unknown(a, s.below(known))
+      const flags = s.byte()
+      if ((flags & 1) != 0) {
+        b.facts = flags >> 2
+        b.tokens = s.hash()
+        b.front = s.hash()
+        b.reads = try s.list(a, known)
+        b.tags = try s.list(a, known)
+        b.internal = try s.list(a, known)
+        b.functions = try s.list(a, known)
+        b.taken = try s.list(a, known)
+        if ((flags & 2) != 0) {
+          b.attributes = s.byte()
+          b.traits = s.byte()
+          b.symbols = try s.list(a, known)
+          b.pointers = try s.list(a, known)
+          const symbols = b.symbols.len()
+          const calls = s.length()
+          try b.calls.reserve(calls)
+          for (var k: usize = 0; k < calls && s.ok; k++) {
+            const callee = @cast<usize>(s.below(symbols))
+            try b.calls.push(CallCount { .callee = callee, .sites = @cast<usize>(s.count()), .once = 0 })
+          }
+          b.addresses = try s.list(a, symbols)
+          const sources = s.length()
+          try b.sources.reserve(sources)
+          for (var k: usize = 0; k < sources && s.ok; k++) {
+            var found: ArgumentSource = {
+              .callee = 0, .argument = 0, .kind = 0, .parameter = ~0usize, .low = 0, .high = 0, .casts = {}
+            }
+            found.callee = @cast<usize>(s.below(symbols))
+            found.argument = @cast<usize>(s.count())
+            try b.counts.push(@cast<usize>(s.count()))
+            found.kind = @cast<u16>(s.below(65536))
+            const parameter = s.count()
+            if (parameter == 0) {
+              found.low = s.count()
+              found.high = s.count()
+            } else {
+              found.parameter = @cast<usize>(parameter - 1)
+              for (var c: usize = 0; c < 4; c++) { found.casts[c] = @cast<u32>(s.count() & 0xFFFFFFFF) }
+            }
+            try b.sources.push(found)
+          }
+          const parameters = s.length()
+          for (var k: usize = 0; k < parameters && s.ok; k++) { try b.parameters.push(@cast<u16>(s.below(65536))) }
+          b.code.origin = s.hash()
+          if (b.code.origin.high != 0 || b.code.origin.low != 0) {
+            b.code.form = s.byte()
+            b.code.inlined = @cast<usize>(s.count())
+            if ((b.code.form & HAS_KEY) != 0) {
+              const key = s.hash()
+              b.code.key = Key128 { .high = key.high, .low = key.low }
+            } else {
+              b.code.code = try ByteBuf.fromSlice(a, s.slice())
+            }
+            b.code.names = try s.list(a, known)
+            b.code.literals = try s.list(a, known)
+            b.code.placeholders = try s.list(a, known)
+            b.code.objects = try ByteBuf.fromSlice(a, s.slice())
+            if ((b.code.form & IN_RECORD) != 0) {
+              b.code.recorded = s.hash()
+              b.code.recordFlags = @cast<u32>(s.count() & 0xFFFFFFFF)
+            }
+          }
+          b.lowered = s.ok
+        }
+        b.known = s.ok
+      }
+      try unit.bodies.push(b)
+    }
+    if (!s.ok) { return .Ok(KnownUnit.new(a)) }
+    return .Ok(unit)
+  }
+}
+
+test "c.known_unit a unit comes back as it was, without names nobody uses, and damage leaves nothing" {
+  var a = testAlloc()
+  var unit = KnownUnit.new(a)
+  _ = expectOk(unit.intern(a, "gone"))
+  const f = expectOk(unit.intern(a, "f"))
+  const g = expectOk(unit.intern(a, "g"))
+  expectEqual(expectOk(unit.intern(a, "f")), f)
+  var body = KnownBody.unknown(a, f)
+  body.known = true
+  body.lowered = true
+  body.facts = USES_INTERNAL
+  body.tokens = ContentHash { .high = 1, .low = 2 }
+  body.front = ContentHash { .high = 3, .low = 4 }
+  body.traits = HAS_ASSEMBLY
+  _ = expectOk(body.symbols.push(g))
+  _ = expectOk(body.calls.push(CallCount { .callee = 0, .sites = 300, .once = 0 }))
+  _ = expectOk(body.sources.push(ArgumentSource {
+    .callee = 0, .argument = 1, .kind = 32, .parameter = ~0usize, .low = ~0u64, .high = 0, .casts = {}
+  }))
+  _ = expectOk(body.counts.push(2))
+  _ = expectOk(body.sources.push(ArgumentSource {
+    .callee = 0, .argument = 1, .kind = 32, .parameter = 0, .low = 0, .high = 0, .casts = { 131104, 0, 0, 0 }
+  }))
+  _ = expectOk(body.counts.push(2))
+  _ = expectOk(body.parameters.push(0x8020))
+  body.code.origin = ContentHash { .high = 5, .low = 6 }
+  body.code.form = HAS_CODE | IN_RECORD
+  _ = expectOk(body.code.code.pushStr("code"))
+  body.code.recorded = ContentHash { .high = 7, .low = 8 }
+  body.code.recordFlags = 3
+  _ = expectOk(unit.bodies.push(body))
+  _ = expectOk(unit.bodies.push(KnownBody.unknown(a, g)))
+  var bytes = expectOk(unit.encode(a))
+  var back = expectOk(KnownUnit.decode(a, bytes.asBytes()))
+  expectEqual(back.names.len(), 2usize)
+  expectEqual(back.bodies.len(), 2usize)
+  const first = &back.bodies.asSlice()[0]
+  expectTrue(first.known && first.lowered && first.facts == USES_INTERNAL && !back.bodies.asSlice()[1].known)
+  expectTrue(sameBytes(back.nameOf(first.name), "f") && sameBytes(back.nameOf(first.symbols.asSlice()[0]), "g"))
+  expectEqual(first.calls.asSlice()[0].sites, 300usize)
+  expectEqual(first.sources.asSlice()[0].low, ~0u64)
+  expectEqual(first.sources.asSlice()[1].casts[0], 131104u32)
+  expectTrue(sameBytes(first.code.code.asBytes(), "code"))
+  expectEqual(first.code.recordFlags, 3u32)
+  var again = expectOk(back.encode(a))
+  expectTrue(sameBytes(again.asBytes(), bytes.asBytes()))
+  for (var size: usize = 0; size < bytes.len(); size++) {
+    var part = expectOk(KnownUnit.decode(a, bytes.asBytes()[0..size]))
+    expectTrue(part.bodies.len() <= 2)
+  }
+}

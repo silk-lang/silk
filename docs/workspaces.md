@@ -44,7 +44,7 @@ mutable outputs and locks would collide.
 From the repository root, using a [workspace-aware compiler](../README.md#building-silk):
 
 ```sh
-silk build --backend=direct                 # compiler/.silk-cache/out/silk
+silk build                                  # compiler/.silk-cache/out/silk
 silk build --all -j 8                       # Compiler and LSP, sharing eight slots
 silk build -m lsp                           # lsp/.silk-cache/out/silk-lsp
 silk test -m compiler --target lang_tests   # One named suite

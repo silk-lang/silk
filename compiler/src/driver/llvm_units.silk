@@ -1,0 +1,309 @@
+//! The LLVM modules of the units of a link. Each unit is divided (`backend.bitcode.partition`), and a
+//! file next to the objects lists those of a unit by everything that decides what they are, so that
+//! a unit that did not change is not divided again.
+import backend.bitcode { DebugInfo, ImportUnit, Partition, PartitionPlan, UnitImports }
+import backend.bitcode as bitcode
+import driver.cache_gc as cache_gc
+import driver.worker_group { WorkerContext, runWorkers }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU64Le }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.mem.system { SystemAllocator }
+import std.path as paths
+import std.sync.atomic { AtomicUsize, Ordering }
+import std.text as text
+test import backend.bitcode { Module, linkExternal }
+test import std.testing { expectEqual, expectOk, expectTrue, tempDir, testAlloc }
+
+// Changes when `partition` gives the same unit other modules, or when the files look different.
+const FORMAT: str = "silk-llvm-parts-2"
+// How long the name of an object in the cache is (`driver.codegen_cache`).
+const OBJECT_NAME: usize = 34
+
+/// A unit and what comes of it.
+pub owned struct LlvmUnit {
+  /// The fragments, for as long as nobody took them.
+  pub fragments: ByteBuf,
+  /// Its debug information but for the functions.
+  pub about: Option<DebugInfo>,
+  /// The objects, when the list had them and they are there.
+  pub objects: Vec<ByteBuf>,
+  /// The modules otherwise.
+  pub parts: Vec<Partition>,
+  /// By module, what `driver.elf_lines.place` takes.
+  pub lines: Vec<Vec<u64>>,
+  /// `PartitionPlan.prefix`. No two units of a link may have the same unless it is empty.
+  pub prefix: ByteBuf,
+  /// What the unit was before it took in functions of other units, when that is known.
+  pub alone: Option<ByteBuf>,
+  /// The tag that `bitcode.importAcrossFiles` got for it.
+  pub file: usize,
+  key: ContentHash,
+}
+
+impl LlvmUnit {
+  pub fn make(a: AllocRef, fragments: ByteBuf, about: Option<DebugInfo>, prefix: ByteBuf) -> Self {
+    return {
+      .fragments = fragments, .about = about, .objects = Vec<ByteBuf>.new(a), .parts = Vec<Partition>.new(a),
+      .lines = Vec<Vec<u64>>.new(a), .prefix = prefix, .alone = .None, .file = 0, .key = ContentHash.of(""),
+    }
+  }
+
+  /// How many objects it has.
+  pub fn count(self: &Self) -> usize { return self.objects.isEmpty() ? self.parts.len() : self.objects.len() }
+}
+
+/// What goes before a name that was local to its unit (`PartitionPlan.prefix`). No C program can have such a name.
+pub const SHARED_PREFIX: str = "__u."
+
+/// Stands for the unit made from the source that the compiler was given as `name`.
+pub fn unitOf(name: &[u8]) -> u64 { return ContentHash.of(name).high }
+
+/// How the units of a link are divided.
+pub struct LlvmDivision<'a> {
+  /// Where the objects are, and what decides about them besides their modules.
+  pub directory: str<'a>,
+  pub identity: &'a [u8],
+  pub inlines: bool,
+  /// Whether it is for `driver.elf_link`, which puts lines in place and drops functions that nothing uses.
+  pub movable: bool,
+  /// Whether a later link needs the optimized modules (`c.llvm_codegen.ModuleRole`).
+  pub shareable: bool,
+}
+
+static _system: SystemAllocator = { ._reserved = 0 }
+
+fn workerAlloc() -> AllocRef {
+  return unsafe { AllocRef.from(&mut *@cast<*SystemAllocator>(&_system)) }
+}
+
+fn pushWord(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  for (var n: u64 = 0; n < 64; n += 8) { try out.push(@cast<u8>((value >> n) & 255)) }
+  return .Ok(true)
+}
+
+fn listPath(a: AllocRef, directory: str, key: ContentHash) -> Result<ByteBuf, AllocError> {
+  const digits = ContentHash.digits(key)
+  var name = try ByteBuf.fromStr(a, digits.asStr())
+  try name.pushStr(".parts")
+  return paths.join(a, directory, name.asStr())
+}
+
+// Reads the list of `unit`. False without it, or when one of the objects is gone.
+fn readList(a: AllocRef, plan: &LlvmDivision, unit: &mut LlvmUnit) -> Result<bool, AllocError> {
+  const path = try listPath(a, plan.directory, unit.key)
+  const file = match fs.readFile(a, path.asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(false) } }
+  const bytes = file.asBytes()
+  if (bytes.len < FORMAT.len + 8 || !text.startsWith(file.asStr(), FORMAT)) { return .Ok(false) }
+  const count = @cast<usize>(readU64Le(bytes, FORMAT.len))
+  var at = FORMAT.len + 8
+  var objects = Vec<ByteBuf>.new(a)
+  var lines = Vec<Vec<u64>>.new(a)
+  for (var n: usize = 0; n < count; n++) {
+    if (bytes.len - at < OBJECT_NAME + 8) { return .Ok(false) }
+    const object = try paths.join(a, plan.directory, file.asStr()[at..at + OBJECT_NAME])
+    if (!fs.exists(a, object.asStr())) { return .Ok(false) }
+    cache_gc.touchIfStale(a, object.asStr())
+    try objects.push(object)
+    const bodies = @cast<usize>(readU64Le(bytes, at + OBJECT_NAME))
+    at += OBJECT_NAME + 8
+    if (bodies > (bytes.len - at) / 8) { return .Ok(false) }
+    var added = try Vec<u64>.withCapacity(a, bodies)
+    for (var k: usize = 0; k < bodies; k++) { try added.push(readU64Le(bytes, at + k * 8)) }
+    try lines.push(added)
+    at += bodies * 8
+  }
+  if (count == 0 || at != bytes.len) { return .Ok(false) }
+  cache_gc.touchIfStale(a, path.asStr())
+  unit.objects = objects
+  unit.lines = lines
+  return .Ok(true)
+}
+
+struct DivideQueue { next: AtomicUsize, count: usize, units: *LlvmUnit, plan: *const LlvmDivision }
+
+fn divideOne(a: AllocRef, plan: &LlvmDivision, unit: &mut LlvmUnit) -> Result<bool, AllocError> {
+  var stream = ContentHash.stream()
+  stream.appendStr(FORMAT)
+  stream.append(plan.identity)
+  stream.appendByte(plan.inlines ? 1 : 0)
+  stream.appendByte(plan.movable ? 1 : 0)
+  stream.append(unit.prefix.asBytes())
+  stream.appendByte(0)
+  if let .Some(about) = &unit.about { stream.append((try about.encode(a)).asBytes()) }
+  stream.appendByte(0)
+  stream.appendByte(plan.shareable ? 1 : 0)
+  if let .Some(alone) = &unit.alone {
+    var known = try ByteBuf.fromStr(a, ContentHash.digits(ContentHash.of(alone.asBytes())).asStr())
+    try known.pushU64(@cast<u64>(unit.file))
+    stream.append(known.asBytes())
+  }
+  stream.appendByte(0)
+  stream.append(unit.fragments.asBytes())
+  unit.key = stream.finish()
+  if (try readList(a, plan, unit)) { return .Ok(true) }
+  var how = PartitionPlan.make(plan.inlines, unit.prefix.asBytes())
+  // Debug information would still describe a function that is gone.
+  how.loose = plan.movable && plan.inlines && !Type.isVariant(&unit.about, .Some)
+  if let .Some(about) = &unit.about {
+    how.debug = .Some(about)
+    how.movable = plan.movable
+  }
+  var parts = match &unit.alone {
+    .Some(alone) => try bitcode.partitionTaking(a, alone.asBytes(), unit.fragments.asBytes(), unit.file, &how),
+    .None => try bitcode.partition(a, unit.fragments.asBytes(), &how),
+  }
+  for (var n: usize = 0; n < parts.len(); n++) {
+    try unit.lines.push(replace(&mut parts.asMutSlice()[n].lines, Vec<u64>.new(a)))
+  }
+  unit.parts = parts
+  return .Ok(true)
+}
+
+fn runDivide(worker: WorkerContext) -> bool {
+  unsafe {
+    const q = &*@cast<*const DivideQueue>(worker.context)
+    while (true) {
+      const n = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (n >= q.count) { return true }
+      match divideOne(workerAlloc(), &*q.plan, &mut q.units[n]) {
+        .Ok(_) => {},
+        .Err(_) => { return false },
+      }
+    }
+  }
+  return true
+}
+
+/// Finds the objects of each unit, or the modules to compile them from.
+pub fn divide(a: AllocRef, units: &mut Vec<LlvmUnit>, plan: &LlvmDivision, workers: usize) -> Result<bool, AllocError> {
+  _ = fs.mkdirAll(a, plan.directory)
+  unsafe {
+    var queue = DivideQueue {
+      .next = AtomicUsize.new(0), .count = units.len(), .units = units.asMutSlice().ptr, .plan = plan
+    }
+    return runWorkers(a, { .context = @cast<*const void>(&queue) }, &runDivide, units.len(), workers)
+  }
+}
+
+struct ImportQueue<'a> {
+  next: AtomicUsize, units: &'a [ByteBuf], read: *Option<ImportUnit>, all: *const UnitImports, copies: *ByteBuf
+}
+
+fn runImports(worker: WorkerContext) -> bool {
+  const a = workerAlloc()
+  unsafe {
+    const q = &*@cast<*const ImportQueue>(worker.context)
+    while (true) {
+      const n = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (n >= q.units.len) { return true }
+      if (q.all == nullptr) {
+        match ImportUnit.read(a, q.units[n].asBytes()) { .Ok(unit) => { q.read[n] = .Some(unit) }, .Err(_) => { return false } }
+      } else {
+        match (*q.all).copiesFor(a, n) { .Ok(copies) => { q.copies[n] = copies }, .Err(_) => { return false } }
+      }
+    }
+  }
+  return true
+}
+
+/// What each of `units` takes in from the others (`backend.bitcode.UnitImports`).
+pub fn copiesOf(a: AllocRef, units: &[ByteBuf], workers: usize) -> Result<Vec<ByteBuf>, AllocError> {
+  var read = try Vec<Option<ImportUnit>>.withCapacity(a, units.len)
+  var copies = try Vec<ByteBuf>.withCapacity(a, units.len)
+  for (var n: usize = 0; n < units.len; n++) {
+    try read.push(.None)
+    try copies.push(ByteBuf.new(a))
+  }
+  var all = UnitImports.new(a)
+  var queue = ImportQueue {
+    .next = AtomicUsize.new(0), .units = units, .read = read.asMutSlice().ptr, .all = nullptr, .copies = copies.asMutSlice().ptr,
+  }
+  // The first round reads the units, and the second, with all of them there, makes the copies.
+  unsafe {
+    try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runImports, units.len, workers)
+    for (var n: usize = 0; n < units.len; n++) {
+      if let .Some(unit) = replace(&mut read.asMutSlice()[n], Option<ImportUnit>.None) { try all.add(unit, n) }
+    }
+    queue.all = &all
+    queue.next.store(0, Ordering.Relaxed)
+    try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runImports, units.len, workers)
+  }
+  return .Ok(copies)
+}
+
+/// The objects of `units`, in their order, when `made` are those of all the modules that `divide` left.
+/// Lists the ones that are new.
+pub fn gather(a: AllocRef, units: &mut Vec<LlvmUnit>, directory: str, made: &[ByteBuf], lines: &mut Vec<Vec<u64>>) -> Result<Vec<ByteBuf>, AllocError> {
+  var all = Vec<ByteBuf>.new(a)
+  var next = 0usize
+  for (var u: usize = 0; u < units.len(); u++) {
+    const unit = &mut units.asMutSlice()[u]
+    if (!unit.objects.isEmpty()) {
+      for (var n: usize = 0; n < unit.objects.len(); n++) {
+        try all.push(try unit.objects.asSlice()[n].clone(a))
+        try lines.push(replace(&mut unit.lines.asMutSlice()[n], Vec<u64>.new(a)))
+      }
+      continue
+    }
+    const count = unit.parts.len()
+    var list = try ByteBuf.fromStr(a, FORMAT)
+    try pushWord(&mut list, @cast<u64>(count))
+    for (var n: usize = 0; n < count; n++) {
+      const object = &made[next]
+      next++
+      const added = replace(&mut unit.lines.asMutSlice()[n], Vec<u64>.new(a))
+      try list.pushStr(paths.fileName(object.asStr()))
+      try pushWord(&mut list, @cast<u64>(added.len()))
+      for (var k: usize = 0; k < added.len(); k++) { try pushWord(&mut list, added.asSlice()[k]) }
+      try all.push(try object.clone(a))
+      try lines.push(added)
+    }
+    if (list.len() < FORMAT.len + 8 + count * (OBJECT_NAME + 8)) { continue }
+    const path = try listPath(a, directory, unit.key)
+    _ = fs.writeFileAtomic(a, path.asStr(), list.asBytes())
+  }
+  return .Ok(all)
+}
+
+test "driver.llvm_units finds the objects of a unit again until it changes or one is gone" {
+  const a = testAlloc()
+  var td = expectOk(tempDir())
+  const division: LlvmDivision = {
+    .directory = td.path(), .identity = "llvm", .inlines = true, .movable = false, .shareable = false
+  }
+  var fragments = Vec<ByteBuf>.new(a)
+  for (var n: usize = 0; n < 2; n++) {
+    var m = Module.new(a)
+    const word = expectOk(m.integer(32))
+    const value = expectOk(m.intConst(word, @cast<u64>(n) + 7))
+    _ = expectOk(m.defineObject("value", word, linkExternal(), false, value))
+    const fragment = expectOk(m.serialize())
+    expectOk(fragments.push(fragment))
+  }
+  const object = expectOk(paths.join(a, td.path(), "0123456789abcdef0123456789abcdef.o"))
+  // Whether the unit has an object already: a new one, the same, a changed one, and the first without its file.
+  const known: [4]bool = { false, true, false, false }
+  const which: [4]usize = { 0, 0, 1, 0 }
+  for (var n: usize = 0; n < 4; n++) {
+    if (n == 3) { expectOk(fs.removeFile(a, object.asStr())) }
+    var units = Vec<LlvmUnit>.new(a)
+    const unit = expectOk(fragments.asSlice()[which[n]].clone(a))
+    expectOk(units.push(LlvmUnit.make(a, unit, .None, ByteBuf.new(a))))
+    expectOk(divide(a, &mut units, &division, 1))
+    expectEqual(units.asSlice()[0].count(), 1usize)
+    expectTrue(units.asSlice()[0].objects.isEmpty() != known[n])
+    if (n != 0) { continue }
+    expectOk(fs.writeFile(a, object.asStr(), "object"))
+    var made = Vec<ByteBuf>.new(a)
+    expectOk(made.push(expectOk(object.clone(a))))
+    var lines = Vec<Vec<u64>>.new(a)
+    const all = expectOk(gather(a, &mut units, td.path(), made.asSlice(), &mut lines))
+    expectEqual(all.len(), 1usize)
+  }
+}

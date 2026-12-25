@@ -1,0 +1,1459 @@
+//! Changes a program that was linked with `-O0 -g` in place after an edit (`driver.elf_patch`).
+//!
+//! # When to use
+//! A link with `LinkOptions.patch` leaves room in the program and a section `.silk.link` that says what
+//! is where. On the next build [`Patcher.open`] tells which units are different, [`Patcher.add`] takes
+//! each of them, and [`Patcher.apply`] writes what is different in the program. Whenever anything is
+//! out of the ordinary they return nothing or false, and the caller links in full.
+//!
+//! # Details
+//! Every function of a changed unit is compared with what the program has at its address, so nothing
+//! but the program itself has to be kept. A function that outgrew its place moves to the spare room at
+//! the end of `.text` and leaves a jump behind: all that refers to a function uses the first address it
+//! had. Debug sections have some room behind each unit.
+import backend.bitcode as Bitcode
+import backend.dwarf_link { DebugSizes, LEAST_FILLER, PackedDebug, fillUnit, putRanges }
+import backend.fragment_encoding { isGeneratedName }
+import backend.x86_object as x86_object
+import backend.x86_unwind as x86_unwind
+import backend.x86_view { FoldedName, FragmentTable, NO_NAME, ViewFunction, ViewObject }
+import driver.elf_input as elf_input
+import driver.elf_units { ElfUnits }
+import driver.host_rename { FilePatch, HeldFile, PatchOutcome }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU32Le, appendU64Le, readU16Le, readU32Le, readU64Le, writeU32Le, writeU64Le }
+import std.fs { MappedFile }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+
+/// The section with what a later build needs to know.
+pub const SECTION: str = ".silk.link"
+
+// "SILKPAT01". Zero while a build changes the program.
+const MAGIC: u64 = 0x31305441504C4556
+/// No unit.
+pub const NONE: u32 = ~0u32
+
+// The words that the section starts with.
+const W_MAGIC: usize = 0
+const W_FILE_SIZE: usize = 1
+const W_UNITS: usize = 2
+const W_IMPORTS: usize = 3
+const W_HASH_SLOTS: usize = 4
+const W_MOVED: usize = 5
+const W_SYMBOLS: usize = 6
+const W_FOLDED: usize = 7
+// From here on [`Layout`], which changes with the program.
+const W_LAYOUT: usize = 8
+const WORDS: usize = 48
+const HEADER: usize = WORDS * 8
+
+const UNIT_SIZE: usize = 48
+const IMPORT_SIZE: usize = 40
+const FOLDED_SIZE: usize = 16
+const MOVED_SIZE: usize = 8
+// How many functions can move before a full link puts them in order again.
+const MOVED_ROOM: usize = 512
+/// How many bytes `.debug_ranges` has for units with functions that moved.
+pub const RANGES_ROOM: usize = 8192
+
+// The rows of the section headers.
+const S_RODATA: usize = 8
+const S_EH_FRAME: usize = 10
+const S_TEXT: usize = 11
+const S_INIT_ARRAY: usize = 13
+const S_DATA: usize = 15
+const S_TDATA: usize = 17
+const S_FRAMES: usize = 18
+const S_BSS: usize = 19
+const S_SYMTAB: usize = 20
+const S_STRTAB: usize = 21
+
+const JUMP_SIZE: usize = 5
+
+/// Says which unit of a program is which, and what is in it.
+pub struct UnitKey {
+  pub name: u64,
+  pub high: u64,
+  pub low: u64,
+}
+
+/// Where a unit has its debug sections in those of the program, and how much room.
+pub struct UnitRoom {
+  pub info: u32,
+  pub infoRoom: u32,
+  pub strings: u32,
+  pub stringRoom: u32,
+  pub line: u32,
+  pub lineRoom: u32,
+}
+
+/// Where things are in the program. Addresses in the first two segments are offsets in the file too.
+pub struct Layout {
+  /// The room behind the code: where it starts, what is taken of it, and its end.
+  pub poolStart: u64,
+  pub textNext: u64,
+  pub textEnd: u64,
+  pub rodataNext: u64,
+  pub rodataEnd: u64,
+  /// Where the next FDE goes, now the zero that ends the section.
+  pub frameNext: u64,
+  pub frameEnd: u64,
+  pub frameTable: u64,
+  pub frameTableRoom: u64,
+  /// The CIE of the units' functions.
+  pub cie: u64,
+  pub symtab: u64,
+  pub symtabRoom: u64,
+  pub strtab: u64,
+  pub strtabNext: u64,
+  pub strtabRoom: u64,
+  /// Offsets in the file.
+  pub debugInfo: u64,
+  pub debugStrings: u64,
+  pub debugLine: u64,
+  pub debugRanges: u64,
+  pub rangesNext: u64,
+  /// The offset in `.debug_abbrev` of the units' abbreviations.
+  pub abbreviations: u64,
+  pub relocs: u64,
+  pub relocCount: u64,
+  /// What `.rela.dyn` has room for, with relocations that do nothing.
+  pub relocRoom: u64,
+  /// Addresses in the room of `.data`.
+  pub dataNext: u64,
+  pub dataEnd: u64,
+}
+
+const LAYOUT_WORDS: usize = 26
+// How many names there have been in place of others.
+const W_RENAMED: usize = 47
+
+/// A name that is not a definition of the program, or that only its slot for thread-local data is
+/// recorded for. `text` is where the file has the name.
+pub struct ImportSlot {
+  pub hash: u64,
+  pub text: u32,
+  pub size: u32,
+  pub got: u64,
+  pub plt: u64,
+  pub tls: u64,
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false }
+  if (left.len == 0) { return true }
+  return unsafe {
+    @memcmp(@cast<*const void>(left.ptr), @cast<*const void>(right.ptr), left.len) == 0
+  }
+}
+
+/// Whether code may use data called `name` without importing the module that has it.
+pub fn isNamedData(name: &[u8]) -> bool {
+  const prefix: &[u8] = "silk_vtable_"
+  const isTable = name.len >= prefix.len && same(name[..prefix.len], prefix)
+  return !isTable && !isGeneratedName(name) && !Bitcode.isContentSymbol(name)
+}
+
+fn alignUp(value: u64, alignment: u64) -> u64 { return (value + alignment - 1) & ~(alignment - 1) }
+
+fn slotCount(symbols: usize) -> usize {
+  var count: usize = 16
+  while (count < symbols * 2) { count *= 2 }
+  return count
+}
+
+/// How much larger than `size` to make what a unit has in a debug section.
+pub fn withRoom(size: usize) -> usize { return size + size / 16 + 160 }
+
+/// How long the section is for a program with room for `symbols` entries in `.symtab`.
+pub fn sectionSize(symbols: usize, units: usize, imports: usize, folded: usize) -> usize {
+  return HEADER + units * UNIT_SIZE + imports * IMPORT_SIZE + folded * FOLDED_SIZE + MOVED_ROOM * MOVED_SIZE + symbols * 4 + slotCount(symbols) * 4
+}
+
+fn layoutWords(l: &Layout) -> [LAYOUT_WORDS]u64 {
+  const words: [LAYOUT_WORDS]u64 = {
+    l.poolStart, l.textNext, l.textEnd, l.rodataNext, l.rodataEnd, l.frameNext, l.frameEnd, l.frameTable, l.frameTableRoom, l.cie,
+    l.symtab, l.symtabRoom, l.strtab, l.strtabNext, l.strtabRoom, l.debugInfo, l.debugStrings, l.debugLine, l.debugRanges,
+    l.rangesNext, l.abbreviations, l.relocs, l.relocCount, l.relocRoom, l.dataNext, l.dataEnd,
+  }
+  return words
+}
+
+fn layoutOf(w: &[u64]) -> Layout {
+  return Layout {
+    .poolStart = w[0], .textNext = w[1], .textEnd = w[2], .rodataNext = w[3], .rodataEnd = w[4], .frameNext = w[5], .frameEnd = w[6],
+    .frameTable = w[7], .frameTableRoom = w[8], .cie = w[9], .symtab = w[10], .symtabRoom = w[11], .strtab = w[12],
+    .strtabNext = w[13], .strtabRoom = w[14], .debugInfo = w[15], .debugStrings = w[16], .debugLine = w[17], .debugRanges = w[18],
+    .rangesNext = w[19], .abbreviations = w[20], .relocs = w[21], .relocCount = w[22],
+    .relocRoom = w[23], .dataNext = w[24], .dataEnd = w[25],
+  }
+}
+
+/// Writes the section to `out`, which is all zero. `folded` refers to entries of `.symtab`. `owners` has for each entry of `.symtab` which unit
+/// describes the function, or `~0` for what no unit can change on its own; `hashes` has
+/// `InternIndex.hashBytes` of its name.
+pub fn writeSection(out: &mut [u8], keys: &[UnitKey], layout: &Layout, fileSize: usize, rooms: &[UnitRoom], imports: &[ImportSlot], folded: &[FoldedName], owners: &[u32], hashes: &[u64]) {
+  const slots = slotCount(@cast<usize>(layout.symtabRoom))
+  writeU64Le(out, W_MAGIC * 8, MAGIC)
+  writeU64Le(out, W_FILE_SIZE * 8, @cast<u64>(fileSize))
+  writeU64Le(out, W_UNITS * 8, @cast<u64>(keys.len))
+  writeU64Le(out, W_IMPORTS * 8, @cast<u64>(imports.len))
+  writeU64Le(out, W_HASH_SLOTS * 8, @cast<u64>(slots))
+  writeU64Le(out, W_SYMBOLS * 8, @cast<u64>(owners.len))
+  writeU64Le(out, W_FOLDED * 8, @cast<u64>(folded.len))
+  const words = layoutWords(layout)
+  for (var i: usize = 0; i < LAYOUT_WORDS; i++) { writeU64Le(out, (W_LAYOUT + i) * 8, words[i]) }
+  var at: usize = HEADER
+  for (var i: usize = 0; i < keys.len; i++) {
+    const key = keys[i]
+    writeU64Le(out, at, key.name)
+    writeU64Le(out, at + 8, key.high)
+    writeU64Le(out, at + 16, key.low)
+    if (i < rooms.len) {
+      const room = rooms[i]
+      writeU32Le(out, at + 24, room.info)
+      writeU32Le(out, at + 28, room.infoRoom)
+      writeU32Le(out, at + 32, room.strings)
+      writeU32Le(out, at + 36, room.stringRoom)
+      writeU32Le(out, at + 40, room.line)
+      writeU32Le(out, at + 44, room.lineRoom)
+    }
+    at += UNIT_SIZE
+  }
+  for (var i: usize = 0; i < imports.len; i++) {
+    writeU64Le(out, at, imports[i].hash)
+    writeU32Le(out, at + 8, imports[i].text)
+    writeU32Le(out, at + 12, imports[i].size)
+    writeU64Le(out, at + 16, imports[i].got)
+    writeU64Le(out, at + 24, imports[i].plt)
+    writeU64Le(out, at + 32, imports[i].tls)
+    at += IMPORT_SIZE
+  }
+  for (var i: usize = 0; i < folded.len; i++) {
+    writeU64Le(out, at, folded[i].hash)
+    writeU32Le(out, at + 8, folded[i].symbol)
+    at += FOLDED_SIZE
+  }
+  at += MOVED_ROOM * MOVED_SIZE
+  const table = at + @cast<usize>(layout.symtabRoom) * 4
+  for (var i: usize = 0; i < owners.len; i++) {
+    writeU32Le(out, at + i * 4, owners[i])
+    if (i == 0) { continue }
+    var slot = @cast<usize>(hashes[i]) & (slots - 1)
+    while (readU32Le(out, table + slot * 4) != 0) { slot = (slot + 1) & (slots - 1) }
+    writeU32Le(out, table + slot * 4, @cast<u32>(i))
+  }
+}
+
+// Where `SECTION` is, which is always the last of the program, or 0.
+fn findSection(file: &[u8]) -> usize {
+  if (file.len < 64 || readU32Le(file, 0) != 0x464C457F) { return 0 }
+  const headers = readU64Le(file, 40)
+  const count = @cast<u64>(readU16Le(file, 60))
+  if (count < 24 || headers > @cast<u64>(file.len) || count * 64 != @cast<u64>(file.len) - headers) { return 0 }
+  const last = @cast<usize>(headers + (count - 1) * 64)
+  const at = readU64Le(file, last + 24)
+  const size = readU64Le(file, last + 32)
+  if (at > headers || size > headers - at || size < @cast<u64>(HEADER) || readU64Le(file, @cast<usize>(at)) != MAGIC) { return 0 }
+  return @cast<usize>(at)
+}
+
+// What a name of the changed units means in the program.
+enum MeaningKind : u8 { Unknown, Missing, Defined, ThreadLocal, Import }
+
+struct Meaning {
+  kind: MeaningKind,
+  // It is the name of a function that another one stands for.
+  isFolded: bool,
+  // The entry of `.symtab`, or the number of the import.
+  index: u32,
+  address: u64,
+}
+
+// What becomes of a function of the changed units.
+struct Plan {
+  // Which unit it is in.
+  unit: u32,
+  // The entries of `.symtab` for its first address and for where its code is.
+  home: u32,
+  body: u32,
+  address: u64,
+  oldSize: u64,
+  isNew: bool,
+  // Another definition of the name counts.
+  isSkipped: bool,
+  // The unit has it in its debug sections.
+  isOwned: bool,
+}
+
+struct NewSymbol {
+  address: u64,
+  size: u64,
+  // Its name in `.strtab`, and with the section in bits 48 and up the type and binding in bits 32 and up.
+  name: u64,
+}
+
+struct ChangedUnit {
+  position: u32,
+  functions: usize,
+  objects: usize,
+  debug: usize,
+}
+
+struct FrameEdit {
+  // The entry at `old` goes, unless that is zero, and one for `address` comes.
+  old: u64,
+  address: u64,
+  frame: u64,
+}
+
+struct Slot { at: usize, value: u32 }
+
+/// A program that can be changed in place.
+pub owned struct Patcher {
+  _alloc: AllocRef,
+  _held: HeldFile,
+  _file: MappedFile,
+  // What `_file` has, for as long as that is here.
+  _data: str,
+  // Where the section is, and what follows its header.
+  _at: usize,
+  _unitCount: usize,
+  _importsAt: usize,
+  _importCount: usize,
+  _foldedAt: usize,
+  _foldedCount: usize,
+  _movedAt: usize,
+  _movedCount: usize,
+  _ownersAt: usize,
+  _slotsAt: usize,
+  _slotCount: usize,
+  _symbols: usize,
+  _layout: Layout,
+  /// The positions of the units that are different.
+  pub changed: Vec<u32>,
+  _keys: Vec<UnitKey>,
+  _units: Vec<ChangedUnit>,
+  _meanings: Vec<Meaning>,
+  _plans: Vec<Plan>,
+  // Which plan a name has, or `NONE`.
+  _planOf: Vec<u32>,
+  // By function that moved: its first entry in `.symtab` and the one where it is.
+  _moved: InternIndex,
+  _newMoved: Vec<u32>,
+  _newSymbols: Vec<NewSymbol>,
+  _newOwners: Vec<u32>,
+  _newSlots: Vec<Slot>,
+  _renamed: usize,
+  // Objects that only the changed units knew and no longer use.
+  _unused: Option<Vec<u32>>,
+  _frames: Vec<FrameEdit>,
+  _patches: Vec<FilePatch>,
+  _locals: InternIndex,
+  /// Why the program cannot be changed in place, and the name of what is in the way, if any.
+  pub reason: str,
+  pub culprit: str,
+}
+
+// The text that ends with a zero at `at`.
+fn textAt(file: str, at: usize) -> str {
+  var end = at
+  while (end < file.len && file[end] != 0) { end++ }
+  return file[at..end]
+}
+
+// The position of the unit that alone knows `name`, or `NONE`.
+fn unitOf(name: &[u8]) -> u32 {
+  const prefix: &[u8] = "__c_u"
+  if (name.len <= prefix.len || !same(name[..prefix.len], prefix)) { return NONE }
+  var number = 0u32
+  var at = prefix.len
+  while (at < name.len && name[at] >= '0' && name[at] <= '9') {
+    number = number * 10 + @cast<u32>(name[at] - '0')
+    at++
+  }
+  return at == prefix.len ? NONE : number
+}
+
+fn sectionWord(file: &[u8], section: usize, field: usize) -> u64 {
+  return readU64Le(file, @cast<usize>(readU64Le(file, 40)) + section * 64 + field)
+}
+
+impl Patcher {
+  /// The program at `path`, if it has the units of `keys` in the same order. The caller makes sure that
+  /// nothing but a build with the same options wrote it.
+  pub fn open(a: AllocRef, path: str, keys: &[UnitKey]) -> Result<Option<Patcher>, AllocError> {
+    var held = match try HeldFile.take(a, path) { .Some(h) => h, .None => { return .Ok(.None) } }
+    var file = match MappedFile.openReadOnly(a, path) { .Ok(f) => f, .Err(_) => { return .Ok(.None) } }
+    const mapped = file.asSlice()
+    const data: str = { .ptr = mapped.ptr, .len = mapped.len }
+    const bytes: &[u8] = data
+    const at = findSection(bytes)
+    if (at == 0 || @cast<u64>(bytes.len) != held.size) { return .Ok(.None) }
+    var words: [WORDS]u64 = {}
+    for (var i: usize = 0; i < WORDS; i++) { words[i] = readU64Le(bytes, at + i * 8) }
+    if (words[W_FILE_SIZE] != held.size || words[W_UNITS] != @cast<u64>(keys.len)) { return .Ok(.None) }
+    const unitCount = keys.len
+    const layout = layoutOf(words[W_LAYOUT..W_LAYOUT + LAYOUT_WORDS])
+    const importsAt = at + HEADER + unitCount * UNIT_SIZE
+    const importCount = @cast<usize>(words[W_IMPORTS])
+    const foldedAt = importsAt + importCount * IMPORT_SIZE
+    const foldedCount = @cast<usize>(words[W_FOLDED])
+    const movedAt = foldedAt + foldedCount * FOLDED_SIZE
+    const ownersAt = movedAt + MOVED_ROOM * MOVED_SIZE
+    var changed = Vec<u32>.new(a)
+    for (var i: usize = 0; i < unitCount; i++) {
+      const row = at + HEADER + i * UNIT_SIZE
+      const key = keys[i]
+      if (readU64Le(bytes, row) != key.name) { return .Ok(.None) }
+      if (readU64Le(bytes, row + 8) != key.high || readU64Le(bytes, row + 16) != key.low) { try changed.push(@cast<u32>(i)) }
+    }
+    var patcher: Patcher = {
+      ._alloc = a, ._held = held, ._file = file, ._data = data, ._at = at, ._unitCount = unitCount, ._importsAt = importsAt, ._importCount = importCount,
+      ._foldedAt = foldedAt, ._foldedCount = foldedCount,
+      ._movedAt = movedAt, ._movedCount = @cast<usize>(words[W_MOVED]), ._ownersAt = ownersAt,
+      ._slotsAt = ownersAt + @cast<usize>(layout.symtabRoom) * 4, ._slotCount = @cast<usize>(words[W_HASH_SLOTS]),
+      ._symbols = @cast<usize>(words[W_SYMBOLS]), ._layout = layout, .changed = changed,
+      ._keys = try Vec<UnitKey>.fromSlice(a, keys), ._units = Vec<ChangedUnit>.new(a),
+      ._meanings = Vec<Meaning>.new(a), ._plans = Vec<Plan>.new(a), ._planOf = Vec<u32>.new(a), ._moved = InternIndex.new(a),
+      ._newMoved = Vec<u32>.new(a), ._newSymbols = Vec<NewSymbol>.new(a), ._newOwners = Vec<u32>.new(a), ._newSlots = Vec<Slot>.new(a),
+      ._renamed = @cast<usize>(words[W_RENAMED]), ._unused = Option<Vec<u32>>.None,
+      ._frames = Vec<FrameEdit>.new(a), ._patches = Vec<FilePatch>.new(a),
+      ._locals = InternIndex.new(a), .reason = "", .culprit = "",
+    }
+    return .Ok(.Some(patcher))
+  }
+
+  /// Notes that what is added to `units` from now on is the unit at `position`. `locals` are the names
+  /// that only it knows.
+  pub fn add(self: &mut Self, units: &mut ElfUnits, position: u32, locals: []const str) -> Result<bool, AllocError> {
+    units.moveTo(@cast<usize>(position))
+    for (var i: usize = 0; i < locals.len; i++) { _ = try self._locals.record(InternIndex.hashBytes(0u64, locals[i])) }
+    return self._units.push(ChangedUnit {
+      .position = position, .functions = units.table.functions.len(), .objects = units.table.objects.len(), .debug = units.table.debug.len(),
+    })
+  }
+
+  fn entry(self: &Self, symbol: usize) -> usize { return @cast<usize>(self._layout.symtab) + symbol * 24 }
+
+  // The entry of `.symtab` that defines `name`, or 0.
+  fn find(self: &Self, name: &[u8], hash: u64) -> usize {
+    const file = self._data
+    var slot = @cast<usize>(hash) & (self._slotCount - 1)
+    while (true) {
+      const symbol = @cast<usize>(readU32Le(file, self._slotsAt + slot * 4))
+      if (symbol == 0) { return 0 }
+      const nameAt = @cast<usize>(self._layout.strtab) + @cast<usize>(readU32Le(file, self.entry(symbol)))
+      if (nameAt + name.len < file.len && file[nameAt + name.len] == 0 && same(file[nameAt..nameAt + name.len], name)) { return symbol }
+      slot = (slot + 1) & (self._slotCount - 1)
+    }
+    return 0
+  }
+
+  // The number of the import `name`, or `importCount`.
+  fn import(self: &Self, name: &[u8], hash: u64) -> usize {
+    const file = self._data
+    for (var i: usize = 0; i < self._importCount; i++) {
+      const at = self._importsAt + i * IMPORT_SIZE
+      const text = @cast<usize>(readU32Le(file, at + 8))
+      const size = @cast<usize>(readU32Le(file, at + 12))
+      if (readU64Le(file, at) == hash && same(file[text..text + size], name)) { return i }
+    }
+    return self._importCount
+  }
+
+  // The entry of `.symtab` for the function that stands for the one named `hash`, or 0.
+  fn foldedInto(self: &Self, hash: u64) -> usize {
+    const file = self._data
+    for (var i: usize = 0; i < self._foldedCount; i++) {
+      const at = self._foldedAt + i * FOLDED_SIZE
+      if (readU64Le(file, at) == hash) { return @cast<usize>(readU32Le(file, at + 8)) }
+    }
+    return 0
+  }
+
+  fn meaningOf(self: &mut Self, table: &FragmentTable, name: u32) -> Meaning {
+    const known = self._meanings.asSlice()[name]
+    if (known.kind != MeaningKind.Unknown) { return known }
+    const text = table.names.asSlice()[name]
+    const hash = table.hashes()[name]
+    var found = Meaning { .kind = MeaningKind.Missing, .isFolded = false, .index = 0, .address = 0 }
+    var symbol = self.find(text, hash)
+    const isFolded = symbol == 0
+    if (isFolded && Bitcode.isContentSymbol(text)) { symbol = self.foldedInto(hash) }
+    if (symbol != 0) {
+      const at = self.entry(symbol)
+      const file = self._data
+      found = Meaning {
+        .kind = (file[at + 4] & 15) == 6 ? MeaningKind.ThreadLocal : MeaningKind.Defined, .isFolded = isFolded, .index = @cast<u32>(symbol), .address = readU64Le(file, at + 8),
+      }
+    } else {
+      const number = self.import(text, hash)
+      if (number != self._importCount) {
+        found = Meaning {
+          .kind = MeaningKind.Import, .isFolded = false, .index = @cast<u32>(number), .address = 0
+        }
+      }
+    }
+    self._meanings.asMutSlice()[name] = found
+    return found
+  }
+
+  fn write(self: &mut Self, at: u64, bytes: ByteBuf) -> Result<bool, AllocError> {
+    return self._patches.push(FilePatch { .offset = at, .bytes = bytes })
+  }
+
+  fn copy(self: &mut Self, at: u64, from: &[u8]) -> Result<bool, AllocError> {
+    const bytes = try ByteBuf.fromSlice(self._alloc, from)
+    return self.write(at, bytes)
+  }
+
+  fn writeWord(self: &mut Self, at: u64, value: u64) -> Result<bool, AllocError> {
+    var bytes = ByteBuf.new(self._alloc)
+    try appendU64Le(&mut bytes, value)
+    return self.write(at, bytes)
+  }
+
+  fn writeHalf(self: &mut Self, at: u64, value: u32) -> Result<bool, AllocError> {
+    var bytes = ByteBuf.new(self._alloc)
+    try appendU32Le(&mut bytes, value)
+    return self.write(at, bytes)
+  }
+
+  // Adds an entry to `.symtab` and returns its number, or 0 without room. `info` has the type and the
+  // binding, and `name` where `.strtab` has the name.
+  fn newSymbol(self: &mut Self, name: u64, info: u64, section: usize, address: u64, size: u64, owner: u32) -> Result<u32, AllocError> {
+    const number = self._symbols + self._newSymbols.len()
+    if (@cast<u64>(number) >= self._layout.symtabRoom) { return .Ok(0) }
+    try self._newSymbols.push(NewSymbol {
+      .address = address, .size = size, .name = name | (info << 32) | (@cast<u64>(section) << 48)
+    })
+    try self._newOwners.push(owner)
+    return .Ok(@cast<u32>(number))
+  }
+
+  // Lets `find` know that the name with `hash` is the entry `number` of `.symtab`.
+  fn enter(self: &mut Self, hash: u64, number: u32) -> Result<bool, AllocError> {
+    const file = self._data
+    var slot = @cast<usize>(hash) & (self._slotCount - 1)
+    while (true) {
+      var taken = readU32Le(file, self._slotsAt + slot * 4) != 0
+      for (var i: usize = 0; !taken && i < self._newSlots.len(); i++) { taken = self._newSlots.asSlice()[i].at == slot }
+      if (!taken) { break }
+      slot = (slot + 1) & (self._slotCount - 1)
+    }
+    return self._newSlots.push(Slot { .at = slot, .value = number })
+  }
+
+  // As `newSymbol`, for a name that the program does not have.
+  fn define(self: &mut Self, table: &FragmentTable, name: u32, info: u64, section: usize, address: u64, size: u64, owner: u32) -> Result<u32, AllocError> {
+    const text = table.names.asSlice()[name]
+    // Another definition would have to go, or a library would use this one.
+    if (!isGeneratedName(text) && elf_input.isGlibcName(text)) { return .Ok(0) }
+    const at = self._layout.strtabNext
+    if (at + @cast<u64>(text.len) + 1 > self._layout.strtabRoom) { return .Ok(0) }
+    const number = try self.newSymbol(at, info, section, address, size, owner)
+    if (number == 0) { return .Ok(0) }
+    var bytes = try ByteBuf.fromSlice(self._alloc, text)
+    try bytes.push(0)
+    self._layout.strtabNext = at + @cast<u64>(bytes.len())
+    const nameAt = self._layout.strtab + at
+    try self.write(nameAt, bytes)
+    try self.enter(table.hashes()[name], number)
+    self._meanings.asMutSlice()[name] = Meaning { .kind = MeaningKind.Defined, .isFolded = false, .index = number, .address = address }
+    return .Ok(number)
+  }
+
+  // Room for `size` bytes of code, or 0.
+  fn takeText(self: &mut Self, size: u64, alignment: u64) -> u64 {
+    const at = alignUp(self._layout.textNext, alignment)
+    if (at + size > self._layout.textEnd) { return 0 }
+    self._layout.textNext = at + size
+    return at
+  }
+
+  fn takeRodata(self: &mut Self, size: u64, alignment: u64) -> u64 {
+    const at = alignUp(self._layout.rodataNext, alignment)
+    if (at + size > self._layout.rodataEnd) { return 0 }
+    self._layout.rodataNext = at + size
+    return at
+  }
+
+  fn takeData(self: &mut Self, size: u64, alignment: u64) -> u64 {
+    const at = alignUp(self._layout.dataNext, alignment)
+    if (at + size > self._layout.dataEnd) { return 0 }
+    self._layout.dataNext = at + size
+    return at
+  }
+
+  // Where the file has `size` bytes of the program at `address`, or 0.
+  fn fileOffset(self: &Self, address: u64, size: u64) -> usize {
+    const file = self._data
+    const sections: [5]usize = { S_RODATA, S_TEXT, S_INIT_ARRAY, S_DATA, S_FRAMES }
+    for (var i: usize = 0; i < 5; i++) {
+      const start = sectionWord(file, sections[i], 16)
+      const length = sectionWord(file, sections[i], 32)
+      if (address >= start && address - start <= length && size <= length - (address - start)) {
+        const at = sectionWord(file, sections[i], 24) + (address - start)
+        return at + size <= @cast<u64>(file.len) ? @cast<usize>(at) : 0usize
+      }
+    }
+    return 0
+  }
+
+  // The entry of `.rela.dyn` for `address`, or 0.
+  fn relocAt(self: &Self, address: u64) -> usize {
+    const file = self._data
+    for (var i: usize = 0; i < @cast<usize>(self._layout.relocCount); i++) {
+      const at = @cast<usize>(self._layout.relocs) + i * 24
+      if (readU64Le(file, at) == address) { return at }
+    }
+    return 0
+  }
+
+  fn no(self: &mut Self, reason: str) -> Result<bool, AllocError> {
+    self.reason = reason
+    return .Ok(false)
+  }
+
+  // Decides where the functions are. Returns false when one of them needs a full link.
+  fn planFunctions(self: &mut Self, table: &FragmentTable) -> Result<bool, AllocError> {
+    const functions = table.functions.asSlice()
+    var unit: usize = 0
+    for (var i: usize = 0; i < functions.len; i++) {
+      while (unit + 1 < self._units.len() && self._units.asSlice()[unit + 1].functions <= i) { unit++ }
+      const position = self._units.asSlice()[unit].position
+      const f = &functions[i]
+      self.culprit = table.names.asSlice()[f.symbol]
+      const skipped = Plan {
+        .unit = position, .home = 0, .body = 0, .address = 0, .oldSize = 0, .isNew = false, .isSkipped = true, .isOwned = false,
+      }
+      const earlier = self._planOf.asSlice()[f.symbol]
+      if (!f.dropped && earlier != NONE) {
+        // Only the unit that describes a function can say where it is.
+        const first = self._plans.asSlice()[earlier]
+        const home = @cast<usize>(first.home)
+        if (!first.isOwned && home < self._symbols && readU32Le(self._data, self._ownersAt + home * 4) == position) { return self.no("a function of the program has another place or kind") }
+      }
+      if (f.dropped || earlier != NONE) {
+        try self._plans.push(skipped)
+        continue
+      }
+      self._planOf.asMutSlice()[f.symbol] = @cast<u32>(i)
+      const size = @cast<u64>(f.code.len)
+      const meaning = self.meaningOf(table, f.symbol)
+      if (meaning.kind == MeaningKind.Missing) {
+        if (f.exported != NO_NAME && f.exported != f.symbol) { return self.no("a function of the program has another place or kind") }
+        const address = self.takeText(size, f.align64 ? 64 : 16)
+        if (address == 0) { return self.no("no room for a new function") }
+        const info: u64 = table.isWeakFunction(f.symbol) ? 34 : 18
+        const number = try self.define(table, f.symbol, info, S_TEXT, address, size, position)
+        if (number == 0) { return self.no("no room for the name of a new function, or a library has it") }
+        try self._plans.push(Plan {
+          .unit = position, .home = number, .body = number, .address = address, .oldSize = size, .isNew = true, .isSkipped = false, .isOwned = true,
+        })
+        continue
+      }
+      const file = self._data
+      const owner = @cast<usize>(meaning.index) < self._symbols ? readU32Le(file, self._ownersAt + @cast<usize>(meaning.index) * 4) : NONE
+      if (owner != NONE && owner != position && !table.isWeakFunction(f.symbol) && !Bitcode.isContentSymbol(table.names.asSlice()[f.symbol])) {
+        return self.no("two units have a function of the same name")
+      }
+      if (meaning.kind != MeaningKind.Defined || (file[self.entry(@cast<usize>(meaning.index)) + 4] & 15) != 2) { return self.no("a function of the program has another place or kind") }
+      if (f.exported != NO_NAME && f.exported != f.symbol) {
+        const other = self.meaningOf(table, f.exported)
+        if (other.kind != MeaningKind.Defined || other.address != meaning.address) { return self.no("a function of the program has another place or kind") }
+      }
+      var body = meaning.index
+      var at = self._moved.first(@cast<u64>(meaning.index))
+      if (at < self._movedCount) { body = readU32Le(file, self._movedAt + at * MOVED_SIZE + 4) }
+      const row = self.entry(@cast<usize>(body))
+      try self._plans.push(Plan {
+        .unit = position, .home = meaning.index, .body = body, .address = readU64Le(file, row + 8), .oldSize = readU64Le(file, row + 16),
+        .isNew = false, .isSkipped = false, .isOwned = !meaning.isFolded && readU32Le(file, self._ownersAt + @cast<usize>(meaning.index) * 4) == position,
+      })
+    }
+    return .Ok(true)
+  }
+
+  // Says for each position whether its unit is one of those that changed.
+  fn changedUnits(self: &Self) -> Result<Vec<bool>, AllocError> {
+    var list = try Vec<bool>.zeroed(self._alloc, self._keys.len())
+    for (var u: usize = 0; u < self._units.len(); u++) { list.asMutSlice()[self._units.asSlice()[u].position] = true }
+    return .Ok(list)
+  }
+
+  // The objects that only the changed units knew and that none of their names means any more.
+  fn findUnused(self: &mut Self, table: &FragmentTable) -> Result<Vec<u32>, AllocError> {
+    var isUsed = try Vec<bool>.zeroed(self._alloc, self._symbols)
+    for (var n: usize = 0; n < table.names.len(); n++) {
+      const meaning = self.meaningOf(table, @cast<u32>(n))
+      const isEntry = meaning.kind == MeaningKind.Defined && @cast<usize>(meaning.index) < self._symbols
+      if (isEntry) { isUsed.asMutSlice()[@cast<usize>(meaning.index)] = true }
+    }
+    var found = Vec<u32>.new(self._alloc)
+    var isChanged = try self.changedUnits()
+    const file = self._data
+    for (var s: usize = 1; s < self._symbols; s++) {
+      const row = self.entry(s)
+      if ((file[row + 4] & 15) != 1 || isUsed.asSlice()[s]) { continue }
+      const name = @cast<usize>(self._layout.strtab) + @cast<usize>(readU32Le(file, row))
+      // Of the many names the most are of no unit.
+      if (name + 4 >= file.len || file[name + 2] != 'c' || file[name + 4] != 'u') { continue }
+      const owner = unitOf(textAt(self._data, name))
+      if (@cast<usize>(owner) < isChanged.len() && isChanged.asSlice()[owner]) { try found.push(@cast<u32>(s)) }
+    }
+    return .Ok(found)
+  }
+
+  // Gives the constant `o`, which the program does not have, the place of one that its unit no longer
+  // uses. That is how a text comes in place of another one. Returns false when there is none.
+  fn takeUnused(self: &mut Self, table: &FragmentTable, o: &ViewObject, position: u32) -> Result<bool, AllocError> {
+    const text = table.names.asSlice()[o.symbol]
+    if ((!o.readonly && o.pointers.count == 0) || o.framed || o.initializer || o.seen || unitOf(text) != position || (self._renamed + 1) * 4 > self._slotCount) { return .Ok(false) }
+    if (Type.isVariant(&self._unused, .None)) { self._unused = .Some(try self.findUnused(table)) }
+    const count = match &self._unused { .Some(list) => list.len(), .None => 0usize }
+    const size = @cast<u64>(o.image.len)
+    const alignment: u64 = o.alignment == 0 ? 1 : o.alignment
+    const file = self._data
+    for (var i: usize = 0; i < count; i++) {
+      const symbol = match &self._unused { .Some(list) => list.asSlice()[i], .None => 0u32 }
+      if (symbol == 0) { continue }
+      const row = self.entry(@cast<usize>(symbol))
+      const oldName = @cast<usize>(self._layout.strtab) + @cast<usize>(readU32Le(file, row))
+      const old = textAt(self._data, oldName)
+      const address = readU64Le(file, row + 8)
+      const oldSize = readU64Le(file, row + 16)
+      if (unitOf(old) != position || old.len != text.len || (address & (alignment - 1)) != 0) { continue }
+      const isSame = o.pointers.count == 0 ? address < self._layout.rodataEnd && size <= oldSize && oldSize != 0
+        : size == oldSize && (try self.keepsPointers(o, table, address, oldSize))
+      if (!isSame) { continue }
+      if let .Some(list) = &mut self._unused { list.asMutSlice()[i] = 0 }
+      try self.copy(@cast<u64>(oldName), text)
+      try self.enter(table.hashes()[o.symbol], symbol)
+      self._renamed++
+      self._meanings.asMutSlice()[o.symbol] = Meaning { .kind = MeaningKind.Defined, .isFolded = false, .index = symbol, .address = address }
+      return .Ok(true)
+    }
+    return .Ok(false)
+  }
+
+  // Decides where the constants are, before anything is compared.
+  fn planObjects(self: &mut Self, table: &FragmentTable, seen: &mut Vec<bool>) -> Result<bool, AllocError> {
+    const objects = table.objects.asSlice()
+    var unit: usize = 0
+    for (var i: usize = 0; i < objects.len; i++) {
+      while (unit + 1 < self._units.len() && self._units.asSlice()[unit + 1].objects <= i) { unit++ }
+      const o = &objects[i]
+      if (o.dropped || seen.asSlice()[o.symbol]) { continue }
+      self.culprit = table.names.asSlice()[o.symbol]
+      seen.asMutSlice()[o.symbol] = true
+      const size = @cast<u64>(o.image.len)
+      const isPlain = !o.framed && !o.local && !o.seen && !o.initializer
+      const isConstant = isPlain && o.readonly && o.pointers.count == 0
+      const alignment: u64 = o.alignment == 0 ? 1 : o.alignment
+      const meaning = self.meaningOf(table, o.symbol)
+      const file = self._data
+      if (meaning.kind == MeaningKind.Import) { return self.no("a library has an object of the same name") }
+      var isMoving = false
+      if (meaning.kind != MeaningKind.Missing) {
+        const row = self.entry(@cast<usize>(meaning.index))
+        const oldSize = readU64Le(file, row + 16)
+        if ((file[row + 4] & 15) == 2) { return self.no("an object has the name of a function") }
+        isMoving = size > oldSize || (meaning.address & (alignment - 1)) != 0
+        if (!isMoving) { continue }
+      } else {
+        // The section does not say which unit has an object, so a second one of the name would go unseen.
+        const text = table.names.asSlice()[o.symbol]
+        if (isNamedData(text) && !self.isPrivate(text, table.hashes()[o.symbol], unit)) { return self.no("there is new data that any unit can use") }
+        const position = self._units.asSlice()[unit].position
+        if (try self.takeUnused(table, o, position)) { continue }
+      }
+      if (!isPlain || alignment > 64) { return self.no("an object of the program is larger, or there is a new one") }
+      const address = isConstant ? self.takeRodata(size, alignment) : self.takeData(size, alignment)
+      if (address == 0) { return self.no("no room for an object") }
+      if (!isMoving) {
+        const info: u64 = table.isWeakObject(o.symbol) ? 33 : 17
+        if ((try self.define(table, o.symbol, info, S_DATA, address, size, NONE)) == 0) { return self.no("no room for the name of a constant") }
+        if (isConstant) { try self.copy(address, o.image) }
+        continue
+      }
+      // All that refers to it has to be in the units that changed.
+      if (table.isWeakObject(o.symbol) || !self.isPrivate(table.names.asSlice()[o.symbol], table.hashes()[o.symbol], unit)) { return self.no("others know a constant that is larger") }
+      self._meanings.asMutSlice()[o.symbol].address = address
+      const row = @cast<u64>(self.entry(@cast<usize>(meaning.index)))
+      try self.writeWord(row + 8, address)
+      try self.writeWord(row + 16, size)
+      if (isConstant) { try self.copy(address, o.image) }
+    }
+    return .Ok(true)
+  }
+
+  // Whether only the unit number `unit` of the changed ones knows `name`.
+  fn isPrivate(self: &Self, name: &[u8], hash: u64, unit: usize) -> bool {
+    if (self._locals.first(hash) != NO_ENTRY) { return true }
+    return unitOf(name) == self._units.asSlice()[unit].position
+  }
+
+  // Compares the objects and writes those that are different.
+  fn patchObjects(self: &mut Self, table: &FragmentTable, seen: &mut Vec<bool>) -> Result<bool, AllocError> {
+    const objects = table.objects.asSlice()
+    const pointers = table.pointers.asSlice()
+    var unit: usize = 0
+    for (var i: usize = 0; i < objects.len; i++) {
+      while (unit + 1 < self._units.len() && self._units.asSlice()[unit + 1].objects <= i) { unit++ }
+      const o = &objects[i]
+      if (o.dropped || seen.asSlice()[o.symbol]) { continue }
+      self.culprit = table.names.asSlice()[o.symbol]
+      seen.asMutSlice()[o.symbol] = true
+      const meaning = self.meaningOf(table, o.symbol)
+      const file = self._data
+      const row = self.entry(@cast<usize>(meaning.index))
+      if (@cast<usize>(meaning.index) >= self._symbols || readU64Le(file, row + 8) != meaning.address) {
+        // One that is new or moved. A constant without pointers has been written.
+        if (meaning.address >= self._layout.rodataEnd && !(try self.writeObject(o, table, meaning.address))) { return .Ok(false) }
+        continue
+      }
+      const oldSize = readU64Le(file, row + 16)
+      if (meaning.kind == MeaningKind.ThreadLocal) {
+        const start = sectionWord(file, S_TDATA, 24) + meaning.address
+        const isFilled = meaning.address + oldSize <= sectionWord(file, S_TDATA, 32)
+        if (!isFilled || o.pointers.count != 0 || oldSize != @cast<u64>(o.image.len)
+          || !same(file[@cast<usize>(start)..@cast<usize>(start + oldSize)], o.image)) { return self.no("data changed") }
+        continue
+      }
+      const isZero = meaning.address >= sectionWord(file, S_BSS, 16) && sectionWord(file, S_BSS, 32) != 0
+      if (isZero) {
+        if (oldSize != @cast<u64>(o.image.len) || o.pointers.count != 0) { return self.no("data changed") }
+        for (var b: usize = 0; b < o.image.len; b++) { if (o.image[b] != 0) { return self.no("data changed") } }
+        continue
+      }
+      const at = self.fileOffset(meaning.address, oldSize)
+      if (at == 0) { return self.no("data changed") }
+      var image = try ByteBuf.fromSlice(self._alloc, o.image)
+      const first = @cast<usize>(o.pointers.start)
+      const last = first + @cast<usize>(o.pointers.count)
+      for (var p = first; p < last; p++) {
+        const pointer = &pointers[p]
+        if (pointer.name == NO_NAME || @cast<usize>(pointer.offset) + 8 > image.len()) { return self.no("data changed") }
+        const target = self.meaningOf(table, pointer.name)
+        const place = meaning.address + pointer.offset
+        if (target.kind == MeaningKind.Import) {
+          // The library has the address, and the program only the name.
+          const reloc = self.relocAt(place)
+          const name = table.names.asSlice()[pointer.name]
+          if (reloc == 0 || readU32Le(file, reloc + 8) != 1 || readU64Le(file, reloc + 16) != pointer.addend) { return self.no("data changed") }
+          const dynamic = @cast<usize>(sectionWord(file, 3, 24)) + @cast<usize>(readU32Le(file, reloc + 12)) * 24
+          if (!same(textAt(self._data, @cast<usize>(sectionWord(file, 4, 24)) + @cast<usize>(readU32Le(file, dynamic))), name)) { return self.no("data changed") }
+          writeU64Le(image.asMutBytes(), @cast<usize>(pointer.offset), 0)
+          continue
+        }
+        if (target.kind != MeaningKind.Defined) { return self.no("data changed") }
+        const value = target.address + pointer.addend
+        writeU64Le(image.asMutBytes(), @cast<usize>(pointer.offset), value)
+        if (oldSize == @cast<u64>(o.image.len) && readU64Le(file, at + @cast<usize>(pointer.offset)) == value) { continue }
+        const reloc = self.relocAt(place)
+        // R_X86_64_RELATIVE
+        if (reloc == 0 || readU64Le(file, reloc + 8) != 8) { return self.no("data changed") }
+        try self.writeWord(@cast<u64>(reloc) + 16, value)
+      }
+      if (oldSize == @cast<u64>(image.len()) && same(file[at..at + image.len()], image.asBytes())) {
+        // A pointer that is gone would leave its relocation.
+        continue
+      }
+      if (o.framed || o.initializer || o.seen || table.isWeakObject(o.symbol) || oldSize != @cast<u64>(image.len()) && !o.readonly) { return self.no("data changed") }
+      if (!(try self.keepsPointers(o, table, meaning.address, oldSize))) { return self.no("data changed") }
+      const isShorter = @cast<u64>(image.len()) < oldSize
+      if (isShorter) {
+        // Without the bytes behind it nobody can tell later how much room there was.
+        try image.pushRepeated(0, @cast<usize>(oldSize) - image.len())
+      }
+      try self.write(@cast<u64>(at), image)
+    }
+    return .Ok(true)
+  }
+
+  // Writes `o` to the room of `.data`.
+  fn writeObject(self: &mut Self, o: &ViewObject, table: &FragmentTable, address: u64) -> Result<bool, AllocError> {
+    const pointers = table.pointers.asSlice()
+    const at = self.fileOffset(address, @cast<u64>(o.image.len))
+    if (at == 0) { return self.no("no room for an object") }
+    var image = try ByteBuf.fromSlice(self._alloc, o.image)
+    var rows = ByteBuf.new(self._alloc)
+    for (var p = @cast<usize>(o.pointers.start); p < @cast<usize>(o.pointers.start) + @cast<usize>(o.pointers.count); p++) {
+      const pointer = &pointers[p]
+      if (pointer.name == NO_NAME || @cast<usize>(pointer.offset) + 8 > image.len()) { return self.no("a new object has a pointer to nothing") }
+      const target = self.meaningOf(table, pointer.name)
+      if (target.kind != MeaningKind.Defined) { return self.no("a new object has a pointer into a library") }
+      const value = target.address + pointer.addend
+      writeU64Le(image.asMutBytes(), @cast<usize>(pointer.offset), value)
+      // R_X86_64_RELATIVE
+      try appendU64Le(&mut rows, address + pointer.offset)
+      try appendU64Le(&mut rows, 8)
+      try appendU64Le(&mut rows, value)
+    }
+    try self.write(@cast<u64>(at), image)
+    if (self._layout.relocCount + @cast<u64>(o.pointers.count) > self._layout.relocRoom) { return self.no("no room for relocations") }
+    const rowsAt = self._layout.relocs + self._layout.relocCount * 24
+    self._layout.relocCount += @cast<u64>(o.pointers.count)
+    if (rows.isEmpty()) { return .Ok(true) }
+    return self.write(rowsAt, rows)
+  }
+
+  // Whether the object at `address` has its relocations where those of `o` are, and no more.
+  fn keepsPointers(self: &Self, o: &ViewObject, table: &FragmentTable, address: u64, size: u64) -> Result<bool, AllocError> {
+    const file = self._data
+    const pointers = table.pointers.asSlice()
+    var count: u32 = 0
+    // Constants without pointers are in the segment that nothing relocates.
+    if (address < self._layout.rodataEnd) { return .Ok(o.pointers.count == 0) }
+    for (var i: usize = 0; i < @cast<usize>(self._layout.relocCount); i++) {
+      const place = readU64Le(file, @cast<usize>(self._layout.relocs) + i * 24)
+      if (place < address || place >= address + size) { continue }
+      count++
+      var isKept = false
+      for (var p = @cast<usize>(o.pointers.start); p < @cast<usize>(o.pointers.start) + @cast<usize>(o.pointers.count); p++) {
+        if (address + pointers[p].offset == place) { isKept = true }
+      }
+      if (!isKept) { return .Ok(false) }
+    }
+    return .Ok(count == o.pointers.count)
+  }
+
+  // Puts what the relocations of `f` say into `code`, which goes to `address` and has its constants at
+  // `rodata`. Returns false for what the program has no place for.
+  fn resolve(self: &mut Self, table: &FragmentTable, f: &ViewFunction, code: &mut ByteBuf, address: u64, rodata: u64) -> bool {
+    const file = self._data
+    var out = code.asMutBytes()
+    for (var i: usize = 0; i < @cast<usize>(f.relocCount); i++) {
+      const r = x86_object.relocationAt(f.relocs, @cast<usize>(f.relocCount), i)
+      const place = address + @cast<u64>(r.offset)
+      var target = 0u64
+      var addend = r.addend
+      const name = table.targetOf(f, &r)
+      if (r.offset + 4 > out.len) { return false }
+      if (r.kind == x86_object.RelocationKind.LocalRodataPc32) {
+        target = rodata
+        addend -= 4
+      } else {
+        if (name == NO_NAME) { return false }
+        const meaning = self.meaningOf(table, name)
+        const slots = self._importsAt + @cast<usize>(meaning.index) * IMPORT_SIZE
+        match r.kind {
+          x86_object.RelocationKind.Pc32 | x86_object.RelocationKind.Plt32 => {
+            if (meaning.kind == MeaningKind.Defined) { target = meaning.address }
+            else if (meaning.kind == MeaningKind.Import) { target = readU64Le(file, slots + 24) }
+          },
+          x86_object.RelocationKind.GotPcRel => {
+            if (meaning.kind == MeaningKind.Import) { target = readU64Le(file, slots + 16) }
+            else if (meaning.kind == MeaningKind.Defined) {
+              const isNew = @cast<usize>(meaning.index) >= self._symbols
+              const isWeak = isNew ? table.isWeakFunction(name) || table.isWeakObject(name)
+              : (file[self.entry(@cast<usize>(meaning.index)) + 4] >> 4) == 2
+              if (!isWeak && elf_input.isAddressLoad(f.code, @cast<u64>(r.offset), r.addend)) {
+                // As the linker does it.
+                out[r.offset - 2] = 0x8D
+                target = meaning.address
+              } else {
+                const slot = self.import(table.names.asSlice()[name], table.hashes()[name])
+                if (slot != self._importCount) { target = readU64Le(file, self._importsAt + slot * IMPORT_SIZE + 16) }
+              }
+            }
+          },
+          x86_object.RelocationKind.GotTpOff => {
+            const slot = self.import(table.names.asSlice()[name], table.hashes()[name])
+            if (meaning.kind == MeaningKind.ThreadLocal && slot != self._importCount) {
+              target = readU64Le(file, self._importsAt + slot * IMPORT_SIZE + 32)
+            }
+          },
+          _ => {},
+        }
+      }
+      if (target == 0) { return false }
+      writeU32Le(out, r.offset, @cast<u32>((target + @cast<u64>(addend) - place) & 0xFFFFFFFF))
+    }
+    return true
+  }
+
+  // The constants of `f` at `rodata`, with its jump tables for code at `address`.
+  fn constantsOf(self: &Self, table: &FragmentTable, f: &ViewFunction, address: u64, rodata: u64) -> Result<ByteBuf, AllocError> {
+    var out = try ByteBuf.fromSlice(self._alloc, f.rodata)
+    const jumps = table.jumps.asSlice()
+    const first = @cast<usize>(f.jumps.start)
+    for (var j = first; j < first + @cast<usize>(f.jumps.count); j++) {
+      const jump = jumps[j]
+      const value = address + @cast<u64>(jump.targetCodeOffset) - (rodata + @cast<u64>(jump.tableOffset))
+      writeU32Le(out.asMutBytes(), jump.rodataOffset, @cast<u32>(value & 0xFFFFFFFF))
+    }
+    return .Ok(out)
+  }
+
+  // Where the code at `at` in the file has the constants of `f`, or 0.
+  fn oldConstants(self: &Self, f: &ViewFunction, at: usize, address: u64) -> u64 {
+    for (var i: usize = 0; i < @cast<usize>(f.relocCount); i++) {
+      const r = x86_object.relocationAt(f.relocs, @cast<usize>(f.relocCount), i)
+      if (r.kind != x86_object.RelocationKind.LocalRodataPc32) { continue }
+      const distance = @cast<i64>(@cast<i32>(readU32Le(self._data, at + r.offset)))
+      return @cast<u64>(@cast<i64>(address) + @cast<i64>(r.offset) + distance - (r.addend - 4))
+    }
+    return 0
+  }
+
+  // The place of the entry for `address` in the table of `.eh_frame_hdr`, or `~0`.
+  fn frameRow(self: &Self, address: u64) -> usize {
+    const file = self._data
+    const table = @cast<usize>(self._layout.frameTable)
+    var low: usize = 0
+    var high = @cast<usize>(readU32Le(file, table + 8))
+    while (low < high) {
+      const middle = (low + high) / 2
+      const found = self._layout.frameTable + @cast<u64>(@cast<i64>(@cast<i32>(readU32Le(file, table + 12 + middle * 8))))
+      if (found == address) { return middle }
+      if (found < address) { low = middle + 1 } else { high = middle }
+    }
+    return ~0usize
+  }
+
+  // Makes the unwinder know the code of `size` bytes that is now at `address` instead of `old`, or that
+  // is new when that is zero.
+  fn patchFrame(self: &mut Self, old: u64, address: u64, size: u64, unwind: x86_unwind.UnwindInfo) -> Result<bool, AllocError> {
+    var entry = ByteBuf.new(self._alloc)
+    _ = try x86_unwind.appendFde(&mut entry, size, unwind)
+    var at = 0u64
+    var room = 0u64
+    if (old != 0) {
+      const file = self._data
+      const row = self.frameRow(old)
+      if (row == ~0usize) { return self.no("the unwinder has no room") }
+      at = self._layout.frameTable + @cast<u64>(@cast<i64>(@cast<i32>(readU32Le(file, @cast<usize>(self._layout.frameTable) + 16 + row * 8))))
+      if (at + 16 > self._layout.frameEnd) { return self.no("the unwinder has no room") }
+      room = @cast<u64>(readU32Le(file, @cast<usize>(at))) + 4
+      if (at + 4 - @cast<u64>(readU32Le(file, @cast<usize>(at) + 4)) != self._layout.cie) { return self.no("the unwinder has no room") }
+      if (@cast<u64>(entry.len()) > room) {
+        // Nothing finds the old entry any more, and it covers no code.
+        try self.writeHalf(at + 12, 0)
+        at = 0
+      }
+    }
+    if (at == 0) {
+      at = self._layout.frameNext
+      room = @cast<u64>(entry.len())
+      // The zero that ends the section stays behind it.
+      if (at + room + 4 > self._layout.frameEnd) { return self.no("the unwinder has no room") }
+      self._layout.frameNext = at + room
+    }
+    // Zero is DW_CFA_nop.
+    try entry.pushRepeated(0, @cast<usize>(room) - entry.len())
+    var bytes = entry.asMutBytes()
+    writeU32Le(bytes, 0, @cast<u32>(room - 4))
+    writeU32Le(bytes, 4, @cast<u32>(at + 4 - self._layout.cie))
+    writeU32Le(bytes, 8, @cast<u32>((address - (at + 8)) & 0xFFFFFFFF))
+    try self.write(at, entry)
+    return self._frames.push(FrameEdit { .old = old, .address = address, .frame = at })
+  }
+
+  // Compares the functions and writes those that are different.
+  fn patchFunctions(self: &mut Self, table: &FragmentTable) -> Result<bool, AllocError> {
+    const functions = table.functions.asSlice()
+    for (var i: usize = 0; i < functions.len; i++) {
+      const plan = self._plans.asSlice()[i]
+      if (plan.isSkipped) { continue }
+      const f = &functions[i]
+      self.culprit = table.names.asSlice()[f.symbol]
+      const size = @cast<u64>(f.code.len)
+      var code = try ByteBuf.fromSlice(self._alloc, f.code)
+      if (!plan.isNew) {
+        const at = self.fileOffset(plan.address, plan.oldSize)
+        if (at == 0) { return self.no("a shared function changed") }
+        if (size == plan.oldSize) {
+          const rodata = self.oldConstants(f, at, plan.address)
+          if ((f.rodata.len == 0 || rodata != 0) && self.resolve(table, f, &mut code, plan.address, rodata)
+            && same(self._data[at..at + code.len()], code.asBytes())) {
+            const constants = self.fileOffset(rodata, @cast<u64>(f.rodata.len))
+            if (f.rodata.len == 0) { continue }
+            if (constants != 0) {
+              const wanted = try self.constantsOf(table, f, plan.address, rodata)
+              if (same(self._data[constants..constants + wanted.len()], wanted.asBytes())) { continue }
+            }
+          }
+          code = try ByteBuf.fromSlice(self._alloc, f.code)
+        }
+        // Others can stand for a function that is named after what it does, and a unit cannot decide
+        // about one that another unit defines.
+        if (!plan.isOwned || Bitcode.isContentSymbol(table.names.asSlice()[f.symbol])) { return self.no("a shared function changed") }
+      }
+      if (!(try self.patchFunction(table, i, code))) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  fn patchFunction(self: &mut Self, table: &FragmentTable, index: usize, code: ByteBuf) -> Result<bool, AllocError> {
+    const f = &table.functions.asSlice()[index]
+    var plan = self._plans.asSlice()[index]
+    const size = @cast<u64>(code.len())
+    const old = plan.address
+    const alignment: u64 = f.align64 ? 64 : 16
+    const fits = size <= alignUp(plan.oldSize, 16) && (old & (alignment - 1)) == 0
+    if (!plan.isNew && !fits) {
+      plan.address = self.takeText(size, alignment)
+      if (plan.address == 0) { return self.no("no room for a function that grew") }
+    }
+    var rodata = 0u64
+    if (f.rodata.len != 0) {
+      rodata = self.takeRodata(@cast<u64>(f.rodata.len), f.rodata.len >= 32 ? 32 : 16)
+      if (rodata == 0) { return self.no("no room for the constants of a function") }
+      try self.write(rodata, try self.constantsOf(table, f, plan.address, rodata))
+    }
+    if (!self.resolve(table, f, &mut code, plan.address, rodata)) { return self.no("a function uses something that the program does not have") }
+    if (size < plan.oldSize) { try code.pushRepeated(0xCC, @cast<usize>(plan.oldSize - size)) }
+    try self.write(plan.address, code)
+    if (plan.isNew) { return self.patchFrame(0, plan.address, size, f.unwind) }
+
+    if (fits) {
+      if (size == plan.oldSize) { return self.patchFrame(old, old, size, f.unwind) }
+      const sizeAt = @cast<u64>(self.entry(@cast<usize>(plan.body))) + 16
+      try self.writeWord(sizeAt, size)
+      if (f.exported != NO_NAME && f.exported != f.symbol && plan.body == plan.home) {
+        const other = self.meaningOf(table, f.exported)
+        const otherAt = @cast<u64>(self.entry(@cast<usize>(other.index))) + 16
+        try self.writeWord(otherAt, size)
+      }
+      plan.oldSize = size
+      self._plans.asMutSlice()[index] = plan
+      return self.patchFrame(old, old, size, f.unwind)
+    }
+
+    const file = self._data
+    const homeRow = self.entry(@cast<usize>(plan.home))
+    const home = readU64Le(file, homeRow + 8)
+    if (plan.body == plan.home) {
+      // The first time that it moves.
+      if (self._movedCount + self._newMoved.len() / 2 >= MOVED_ROOM) { return self.no("too many functions have moved") }
+      const first = readU64Le(file, homeRow)
+      const number = try self.newSymbol(first & 0xFFFFFFFF, @cast<u64>(file[homeRow + 4]), S_TEXT, plan.address, size, NONE)
+      if (number == 0) { return self.no("no room for the names of functions that moved") }
+      try self._newMoved.push(plan.home)
+      try self._newMoved.push(number)
+      plan.body = number
+      try self.writeWord(@cast<u64>(homeRow) + 16, @cast<u64>(JUMP_SIZE))
+      var jump = x86_unwind.UnwindInfo.naked()
+      if (!(try self.patchFrame(home, home, @cast<u64>(JUMP_SIZE), jump))) { return .Ok(false) }
+      if (!(try self.patchFrame(0, plan.address, size, f.unwind))) { return .Ok(false) }
+    } else {
+      const row = @cast<u64>(self.entry(@cast<usize>(plan.body)))
+      try self.writeWord(row + 8, plan.address)
+      try self.writeWord(row + 16, size)
+      if (!(try self.patchFrame(old, plan.address, size, f.unwind))) { return .Ok(false) }
+    }
+    var stub = ByteBuf.new(self._alloc)
+    try stub.push(0xE9)
+    try appendU32Le(&mut stub, @cast<u32>((plan.address - (home + @cast<u64>(JUMP_SIZE))) & 0xFFFFFFFF))
+    if (old == home && plan.oldSize > @cast<u64>(stub.len())) { try stub.pushRepeated(0xCC, @cast<usize>(plan.oldSize) - stub.len()) }
+    try self.write(home, stub)
+    plan.oldSize = size
+    self._plans.asMutSlice()[index] = plan
+    return .Ok(true)
+  }
+
+  // Writes the table of `.eh_frame_hdr` as far as it is different.
+  fn patchFrameTable(self: &mut Self) -> Result<bool, AllocError> {
+    const file = self._data
+    const table = @cast<usize>(self._layout.frameTable)
+    const count = @cast<usize>(readU32Le(file, table + 8))
+    const edits = self._frames.asSlice()
+    var rows = try Vec<u64>.withCapacity(self._alloc, count + edits.len)
+    for (var i: usize = 0; i < count; i++) { try rows.push(readU64Le(file, table + 12 + i * 8)) }
+    var first = count
+    for (var e: usize = 0; e < edits.len; e++) {
+      const value = ((edits[e].address - self._layout.frameTable) & 0xFFFFFFFF) | ((edits[e].frame - self._layout.frameTable) << 32)
+      var row = edits[e].old == 0 ? ~0usize : self.frameRow(edits[e].old)
+      if (row != ~0usize && edits[e].old == edits[e].address) {
+        if (rows.asSlice()[row] != value) {
+          rows.asMutSlice()[row] = value
+          if (row < first) { first = row }
+        }
+        continue
+      }
+      if (row != ~0usize) {
+        // Goes away below.
+        rows.asMutSlice()[row] = ~0u64
+        if (row < first) { first = row }
+      }
+      try rows.push(value)
+    }
+    // The addresses are ascending but for those of functions that moved.
+    var out = try Vec<u64>.withCapacity(self._alloc, rows.len())
+    for (var i: usize = 0; i < rows.len(); i++) {
+      const value = rows.asSlice()[i]
+      if (value == ~0u64) { continue }
+      var at = out.len()
+      while (at > 0 && @cast<i32>(@cast<u32>(out.asSlice()[at - 1] & 0xFFFFFFFF)) > @cast<i32>(@cast<u32>(value & 0xFFFFFFFF))) { at-- }
+      if (at < first) { first = at }
+      try out.insert(at, value)
+    }
+    if (@cast<u64>(out.len()) > self._layout.frameTableRoom) { return self.no("the unwinder has no room") }
+    if (first < out.len()) {
+      var bytes = ByteBuf.new(self._alloc)
+      for (var i = first; i < out.len(); i++) { try appendU64Le(&mut bytes, out.asSlice()[i]) }
+      try self.write(@cast<u64>(table + 12 + first * 8), bytes)
+    }
+    if (out.len() != count) { try self.writeHalf(@cast<u64>(table + 8), @cast<u32>(out.len())) }
+    return .Ok(true)
+  }
+
+  // Appends the lines for the jump at `home` that leads to the function whose own are in `program`: the
+  // first of these, so that a debugger does not take the call for one of code without lines.
+  fn appendJumpLines(self: &Self, out: &mut ByteBuf, program: &[u8], home: u64) -> Result<bool, AllocError> {
+    if (program.len < 11) { return .Ok(false) }
+    const start = out.len()
+    try out.pushBytes(program[..11])
+    writeU64Le(out.asMutBytes(), start + 3, home)
+    var at: usize = 11
+    // Until something adds a line: DW_LNS_copy or a special opcode.
+    while (at < program.len && program[at] != 1 && program[at] < 13) {
+      const from = at
+      const op = program[at]
+      at++
+      if (op == 0) {
+        out.truncate(start)
+        return .Ok(false)
+      }
+      // DW_LNS_advance_pc, DW_LNS_const_add_pc and DW_LNS_fixed_advance_pc
+      if (op == 2 || op == 8 || op == 9) {
+        out.truncate(start)
+        return .Ok(false)
+      }
+      if (op == 3 || op == 4 || op == 5 || op == 12) {
+        while (at < program.len && (program[at] & 128) != 0) { at++ }
+        at++
+      }
+      if (at > program.len) { at = program.len }
+      try out.pushBytes(program[from..at])
+    }
+    if (at >= program.len) {
+      out.truncate(start)
+      return .Ok(false)
+    }
+    try out.push(program[at])
+    const end: [5]u8 = { 2, @cast<u8>(JUMP_SIZE), 0, 1, 1 }
+    try out.pushBytes(end[..])
+    return .Ok(true)
+  }
+
+  // Writes the debug sections of one changed unit.
+  fn patchDebug(self: &mut Self, table: &FragmentTable, position: usize, number: usize) -> Result<bool, AllocError> {
+    const file = self._data
+    const row = self._at + HEADER + position * UNIT_SIZE
+    const infoAt = @cast<usize>(readU32Le(file, row + 24))
+    const infoRoom = @cast<usize>(readU32Le(file, row + 28))
+    const stringsAt = @cast<usize>(readU32Le(file, row + 32))
+    const stringRoom = @cast<usize>(readU32Le(file, row + 36))
+    const lineAt = @cast<usize>(readU32Le(file, row + 40))
+    const lineRoom = @cast<usize>(readU32Le(file, row + 44))
+    const debug = table.debug.asSlice()[number]
+    const unit = match PackedDebug.read(debug.packed) { .Some(u) => u, .None => { return self.no("no room for debug information") } }
+    const names = table.debugNames.asSlice()[@cast<usize>(debug.names.start)..@cast<usize>(debug.names.start) + @cast<usize>(debug.names.count)]
+    var addresses = try Vec<u64>.withCapacity(self._alloc, names.len)
+    var renamed = try Vec<bool>.withCapacity(self._alloc, names.len)
+    // As in a link, the first of several descriptions of a function counts.
+    var described = try Vec<bool>.zeroed(self._alloc, self._plans.len())
+    var jumps = ByteBuf.new(self._alloc)
+    var ranges = ByteBuf.new(self._alloc)
+    var low = ~0u64
+    var high = 0u64
+    var lineStart = unit.entry(0).line
+    for (var n: usize = 0; n < names.len; n++) {
+      var address = ~0u64
+      const f = unit.entry(n + 1)
+      const at = names[n].name == NO_NAME ? NONE : self._planOf.asSlice()[names[n].name]
+      if (at != NONE) {
+        const plan = self._plans.asSlice()[at]
+        if (plan.isOwned && plan.unit == @cast<u32>(position) && !described.asSlice()[at]) {
+          described.asMutSlice()[at] = true
+          address = plan.address
+          const size = @cast<u64>(f.codeSize)
+          const home = plan.home == plan.body ? address : readU64Le(file, self.entry(@cast<usize>(plan.home)) + 8)
+          if (address >= self._layout.poolStart) {
+            try appendU64Le(&mut ranges, address)
+            try appendU64Le(&mut ranges, address + size)
+          }
+          if (home != address) {
+            _ = try self.appendJumpLines(&mut jumps, unit.line[@cast<usize>(lineStart)..@cast<usize>(f.line)], home)
+          }
+          if (home < self._layout.poolStart) {
+            const end = home + (home == address ? size : @cast<u64>(JUMP_SIZE))
+            if (home < low) { low = home }
+            if (end > high) { high = end }
+          } else if (home != address) {
+            try appendU64Le(&mut ranges, home)
+            try appendU64Le(&mut ranges, home + @cast<u64>(JUMP_SIZE))
+          }
+        }
+      }
+      lineStart = f.line
+      try addresses.push(address)
+      try renamed.push(names[n].renamed)
+    }
+    const size = unit.sizes(addresses.asSlice())
+    if ((size.info != infoRoom && size.info + LEAST_FILLER > infoRoom) || size.strings > stringRoom || size.line + jumps.len() > lineRoom) {
+      return self.no("no room for debug information")
+    }
+    var info = try ByteBuf.zeroed(self._alloc, infoRoom)
+    var strings = try ByteBuf.zeroed(self._alloc, stringRoom)
+    var line = try ByteBuf.zeroed(self._alloc, lineRoom)
+    unit.place(addresses.asSlice(), renamed.asSlice(), info.asMutBytes(), strings.asMutBytes(), line.asMutBytes(),
+      @cast<u64>(stringsAt), @cast<u64>(lineAt), self._layout.abbreviations)
+    for (var i: usize = 0; i < jumps.len(); i++) { line.asMutBytes()[size.line + i] = jumps.asBytes()[i] }
+    fillUnit(info.asMutBytes(), size.info, line.asMutBytes(), size.line + jumps.len())
+    if (!ranges.isEmpty()) {
+      if (high != 0) {
+        try appendU64Le(&mut ranges, low)
+        try appendU64Le(&mut ranges, high)
+      }
+      try ranges.pushRepeated(0, 16)
+      const at = self._layout.rangesNext
+      if (at + @cast<u64>(ranges.len()) > @cast<u64>(RANGES_ROOM)) { return self.no("no room for debug information") }
+      self._layout.rangesNext = at + @cast<u64>(ranges.len())
+      putRanges(info.asMutBytes(), @cast<u32>(at))
+      const listAt = self._layout.debugRanges + at
+      try self.write(listAt, ranges)
+    }
+    const infoPlace = self._layout.debugInfo + @cast<u64>(infoAt)
+    try self.write(infoPlace, info)
+    const stringPlace = self._layout.debugStrings + @cast<u64>(stringsAt)
+    try self.write(stringPlace, strings)
+    const linePlace = self._layout.debugLine + @cast<u64>(lineAt)
+    try self.write(linePlace, line)
+    return .Ok(true)
+  }
+
+  // Whether a changed unit no longer has a function that other units may use, be it their copy of it
+  // or because they declare it themselves.
+  fn losesShared(self: &mut Self, table: &FragmentTable) -> Result<bool, AllocError> {
+    const file = self._data
+    var isKept = try Vec<bool>.zeroed(self._alloc, self._symbols)
+    for (var i: usize = 0; i < self._plans.len(); i++) {
+      const home = @cast<usize>(self._plans.asSlice()[i].home)
+      if (home < self._symbols) { isKept.asMutSlice()[home] = true }
+    }
+    var isChanged = try self.changedUnits()
+    for (var s: usize = 1; s < self._symbols; s++) {
+      const owner = readU32Le(file, self._ownersAt + s * 4)
+      if (owner == NONE || !isChanged.asSlice()[owner] || isKept.asSlice()[s]) { continue }
+      const row = self.entry(s)
+      const name = textAt(self._data, @cast<usize>(self._layout.strtab) + @cast<usize>(readU32Le(file, row)))
+      const isShared = (file[row + 4] >> 4) == 2 || Bitcode.isContentSymbol(name) || !isGeneratedName(name)
+      if (isShared) {
+        self.culprit = name
+        return .Ok(true)
+      }
+    }
+    return .Ok(false)
+  }
+
+  // Works out all that has to be written.
+  fn plan(self: &mut Self, table: &FragmentTable) -> Result<bool, AllocError> {
+    if (table.refused.len() != 0) { return .Ok(false) }
+    const repeated = try table.firstRepeated()
+    if (repeated != NO_NAME) {
+      self.culprit = table.names.asSlice()[repeated]
+      return self.no("two units define the same name")
+    }
+    try self._meanings.pushRepeated(Meaning { .kind = MeaningKind.Unknown, .isFolded = false, .index = 0, .address = 0 }, table.names.len())
+    try self._planOf.pushRepeated(NONE, table.names.len())
+    for (var i: usize = 0; i < self._movedCount; i++) {
+      _ = try self._moved.record(@cast<u64>(readU32Le(self._data, self._movedAt + i * MOVED_SIZE)))
+    }
+    if (!(try self.planFunctions(table))) { return .Ok(false) }
+    var seen = try Vec<bool>.zeroed(self._alloc, table.names.len())
+    if (!(try self.planObjects(table, &mut seen))) { return .Ok(false) }
+    var again = try Vec<bool>.zeroed(self._alloc, table.names.len())
+    if (!(try self.patchObjects(table, &mut again)) || !(try self.patchFunctions(table))) { return .Ok(false) }
+    self.culprit = ""
+    if (try self.losesShared(table)) { return self.no("a unit no longer has a function that others use") }
+    if (!self._frames.isEmpty() && !(try self.patchFrameTable())) { return .Ok(false) }
+    for (var u: usize = 0; u < self._units.len(); u++) {
+      const unit = self._units.asSlice()[u]
+      const end = u + 1 < self._units.len() ? self._units.asSlice()[u + 1].debug : table.debug.len()
+      const row = self._at + HEADER + @cast<usize>(unit.position) * UNIT_SIZE
+      // Without debug sections it has no room for any.
+      if ((end == unit.debug) != (readU32Le(self._data, row + 28) == 0)) { return self.no("no room for debug information") }
+      if (end != unit.debug && !(try self.patchDebug(table, @cast<usize>(unit.position), unit.debug))) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  // Writes the entries of `.symtab` that are new and what `SECTION` says about them.
+  fn patchSymbols(self: &mut Self) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < self._newSlots.len(); i++) {
+      const slot = self._newSlots.asSlice()[i]
+      const slotAt = @cast<u64>(self._slotsAt + slot.at * 4)
+      try self.writeHalf(slotAt, slot.value)
+    }
+    if (self._newSymbols.isEmpty()) { return .Ok(true) }
+    const headers = readU64Le(self._data, 40)
+    var rows = ByteBuf.new(self._alloc)
+    var owners = ByteBuf.new(self._alloc)
+    for (var i: usize = 0; i < self._newSymbols.len(); i++) {
+      const symbol = self._newSymbols.asSlice()[i]
+      try appendU64Le(&mut rows, symbol.name)
+      try appendU64Le(&mut rows, symbol.address)
+      try appendU64Le(&mut rows, symbol.size)
+      try appendU32Le(&mut owners, self._newOwners.asSlice()[i])
+    }
+    const rowsAt = @cast<u64>(self.entry(self._symbols))
+    try self.write(rowsAt, rows)
+    const ownersAt = @cast<u64>(self._ownersAt + self._symbols * 4)
+    try self.write(ownersAt, owners)
+    var moved = ByteBuf.new(self._alloc)
+    for (var i: usize = 0; i < self._newMoved.len(); i++) { try appendU32Le(&mut moved, self._newMoved.asSlice()[i]) }
+    const movedAt = @cast<u64>(self._movedAt + self._movedCount * MOVED_SIZE)
+    try self.write(movedAt, moved)
+    self._symbols += self._newSymbols.len()
+    self._movedCount += self._newMoved.len() / 2
+    try self.writeWord(headers + @cast<u64>(S_SYMTAB) * 64 + 32, @cast<u64>(self._symbols) * 24)
+    return self.writeWord(headers + @cast<u64>(S_STRTAB) * 64 + 32, self._layout.strtabNext)
+  }
+
+  /// Writes what is different in the units that `add` was called for to the program at `path`, which
+  /// must be all of `changed`. Returns false when the program has to be linked in full.
+  pub fn apply(self: &mut Self, path: str, table: &FragmentTable) -> Result<bool, AllocError> {
+    const a = self._alloc
+    const frameEnd = self._layout.frameNext
+    // First of all the program says that it is not whole.
+    const magicAt = @cast<u64>(self._at)
+    try self.writeWord(magicAt, 0)
+    if (!(try self.plan(table))) { return .Ok(false) }
+    if (self._layout.frameNext != frameEnd) {
+      const headers = readU64Le(self._data, 40)
+      const start = sectionWord(self._data, S_EH_FRAME, 16)
+      try self.writeWord(headers + @cast<u64>(S_EH_FRAME) * 64 + 32, self._layout.frameNext + 4 - start)
+    }
+    try self.patchSymbols()
+    for (var u: usize = 0; u < self._units.len(); u++) {
+      const position = @cast<usize>(self._units.asSlice()[u].position)
+      const key = self._keys.asSlice()[position]
+      var row = ByteBuf.new(a)
+      try appendU64Le(&mut row, key.high)
+      try appendU64Le(&mut row, key.low)
+      const keyAt = @cast<u64>(self._at + HEADER + position * UNIT_SIZE + 8)
+      try self.write(keyAt, row)
+    }
+    var header = try ByteBuf.fromSlice(a, self._data[self._at..self._at + HEADER])
+    var words = header.asMutBytes()
+    writeU64Le(words, W_SYMBOLS * 8, @cast<u64>(self._symbols))
+    writeU64Le(words, W_MOVED * 8, @cast<u64>(self._movedCount))
+    writeU64Le(words, W_RENAMED * 8, @cast<u64>(self._renamed))
+    const layout = layoutWords(&self._layout)
+    for (var i: usize = 0; i < LAYOUT_WORDS; i++) { writeU64Le(words, (W_LAYOUT + i) * 8, layout[i]) }
+    const headerAt = @cast<u64>(self._at)
+    try self.write(headerAt, header)
+    var patches = replace(&mut self._patches, Vec<FilePatch>.new(a))
+    if ((try self._held.patch(a, path, patches.asSlice())) != PatchOutcome.Applied) { return self.no("it cannot be written") }
+    return .Ok(true)
+  }
+}

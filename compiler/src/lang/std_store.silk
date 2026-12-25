@@ -1,0 +1,241 @@
+//! What this compiler makes of the standard library, for all projects (`silk warm`).
+//!
+//! A project keeps its own cache, so its first build compiles the standard modules it uses once
+//! more. `silk warm` compiles the ones that most programs use beforehand, and every build reads the
+//! result behind its own cache ([`PersistCache.readStandard`]).
+//!
+//! The records are the ones an ordinary build makes, under the same keys: a build that differs in a
+//! flag, a source or an interface does not find them and compiles the module itself. The store is
+//! kept beside the default cache of exactly this executable, so another compiler never sees it.
+import c.disk_cache { DiskCache, DiskCacheFailure, RetentionPolicy }
+import driver.cache_gc { processNonce }
+import lang.build_request { Driver, invoke }
+import lang.driver as driver
+import lang.options { CcOptions, CcOutcome }
+import lang.packages { Graph }
+import lang.persist_cache { PersistCache, isModuleRecord }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.os.fs as os_fs
+import std.path as path
+import std.text { startsWith }
+test import c.disk_cache { Key128 }
+test import driver.cache_gc { setMtimeSeconds }
+test import lang.llvm_codegen { CcTools }
+test import lang.module_interface { MAGIC_MOD_IFACE }
+test import semantic.target { Id, Target }
+test import std.encoding.endian { appendU32Le }
+test import std.testing { expectEqual, expectOk, expectTrue, tempDir, testAlloc }
+
+const USAGE: str = "Usage: silk warm [compile options]\n\nCompile the common modules of the standard library once for all projects, with the\ngiven options or those of ordinary debug and release builds. Later builds with the\nsame options, by this compiler, start from the result.\n"
+
+// What most programs start from. Each entry brings the modules it imports along, so ones that need
+// tables, networking or an event loop are not here.
+const COMMON: [40]str = {
+  "collections.bytes", "collections.column_list", "collections.hashmap", "collections.hashset", "collections.id",
+  "collections.slice", "collections.slice_bytes", "collections.vec", "encoding.endian_be", "encoding.endian_checked",
+  "encoding.endian_le", "encoding.hex", "env.host", "fs.basic", "fs.file", "fs.host", "hash", "hash.key", "io.error",
+  "io.reader", "io.sink", "math", "math.native", "math.single", "mem.arena", "mem.layout", "mem.ops", "mem.system", "num",
+  "os.env", "os.fs", "os.mem", "os.sched", "panic", "path", "simd.bytes", "sync.atomic", "text.utf8", "time", "time.wall",
+}
+
+fn failed(a: AllocRef, message: str) -> Result<CcOutcome, AllocError> {
+  var text = try ByteBuf.fromStr(a, "silk warm: ")
+  try text.pushStr(message)
+  try text.push('\n')
+  return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = text })
+}
+
+// Compiles the common modules with each set of options into `cache`. A set that does not work here
+// does not keep the results of the others away: the outcome only fails when none works.
+fn compileAll(a: AllocRef, args: &[ByteBuf], context: &Driver, entry: str, cache: str, program: str) -> Result<CcOutcome, AllocError> {
+  // LLVM comes last: it may not be installed.
+  const usual: [4]str = { "-O0", "-O0 -g", "-O2 --backend=direct", "-O2" }
+  const turns = args.len == 0 ? 4usize : 1usize
+  var all = CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = ByteBuf.new(a) }
+  for (var i: usize = 0; i < turns; i++) {
+    var words = Vec<ByteBuf>.new(a)
+    var fixed: [5]str = { entry, "--cache-dir", cache, "-o", program }
+    for (var k: usize = 0; k < 5; k++) { try words.push(try ByteBuf.fromStr(a, fixed[k])) }
+    if (args.len == 0) {
+      const line = usual[i]
+      var start: usize = 0
+      for (var k: usize = 0; k <= line.len; k++) {
+        if (k < line.len && line[k] != ' ') { continue }
+        try words.push(try ByteBuf.fromStr(a, line[start..k]))
+        start = k + 1
+      }
+    }
+    for (var k: usize = 0; k < args.len; k++) { try words.push(try args[k].clone(a)) }
+    const outcome = try invoke(a, context, context.compile, words.asSlice(), Graph.empty(a))
+    if (outcome.status == 0) {
+      all.status = 0
+    } else if (args.len == 0) {
+      try all.errors.pushStr("silk warm: skipped ")
+      try all.errors.pushStr(usual[i])
+      try all.errors.push('\n')
+    }
+    try all.output.pushBytes(outcome.output.asBytes())
+    try all.errors.pushBytes(outcome.errors.asBytes())
+  }
+  return .Ok(all)
+}
+
+// Options that keep the modules from getting into the store.
+fn refused(a: AllocRef, args: &[ByteBuf]) -> Result<Option<str<'static>>, AllocError> {
+  const opts = match CcOptions.parse(a, args) {
+    .Ok(value) => value,
+    .Err(err) => {
+      if let .Alloc(oom) = err { return .Err(oom) }
+      // The compiler explains what is wrong with them.
+      return .Ok(.None)
+    },
+  }
+  if (Type.isVariant(&opts.cacheDir, .Some)) {
+    return .Ok(.Some("--cache-dir has no use here: every build reads the result, also one with its own cache"))
+  }
+  if (opts.noDiskCache || opts.differential) { return .Ok(.Some("--no-cache and --differential keep nothing")) }
+  if (!opts.inputs.isEmpty() || Type.isVariant(&opts.output, .Some)) { return .Ok(.Some("it compiles the standard library, and takes options only")) }
+  return .Ok(.None)
+}
+
+fn keep(a: AllocRef, from: str, to: str) -> Result<bool, DiskCacheFailure> {
+  var source = try DiskCache.open(a, from, RetentionPolicy.defaultPolicy())
+  var store = try DiskCache.open(a, to, RetentionPolicy.defaultPolicy())
+  try source.copyInto(&mut store, &isModuleRecord)
+  return store.publish()
+}
+
+// A run that was killed leaves its folder next to the store. After an hour none is still at work.
+fn removeAbandoned(a: AllocRef, root: str) -> Result<bool, AllocError> {
+  const parent = path.parent(root)
+  const now = @cast<i64>(os_fs.realtimeNowNs() / 1000000000)
+  var names = match fs.listDir(a, parent) { .Ok(all) => all, .Err(_) => { return .Ok(false) } }
+  for (var i: usize = 0; i < names.len(); i++) {
+    var folder = try path.join(a, parent, names.at(i).asStr())
+    if (folder.len() <= root.len + 1 || !startsWith(folder.asStr(), root) || folder.asBytes()[root.len] != '.') { continue }
+    if let .Ok(info) = fs.lstat(a, folder.asStr()) {
+      if (info.isDir && now - info.mtimeSec > 3600) { _ = fs.removeDirAll(a, folder.asStr()) }
+    }
+  }
+  return .Ok(true)
+}
+
+// Adds what `args` ask for to the store at `root`.
+fn fill(a: AllocRef, args: &[ByteBuf], context: &Driver, root: &ByteBuf) -> Result<CcOutcome, AllocError> {
+  var source = ByteBuf.new(a)
+  for (var i: usize = 0; i < 40; i++) {
+    try source.pushStr("import std.")
+    try source.pushStr(COMMON[i])
+    try source.pushStr(" as m")
+    try source.pushU64(@cast<u64>(i))
+    try source.push('\n')
+  }
+  try source.pushStr("\nfn main() -> i32 { return 0 }\n")
+
+  _ = try removeAbandoned(a, root.asStr())
+  var work = try root.clone(a)
+  try work.push('.')
+  var nonce = try processNonce(a)
+  try work.pushBytes(nonce.asBytes())
+  var entry = try path.join(a, work.asStr(), "main.silk")
+  var cache = try path.join(a, work.asStr(), "cache")
+  var program = try path.join(a, work.asStr(), "main")
+  if (Type.isVariant(&fs.mkdirAll(a, work.asStr()), .Err) || Type.isVariant(&fs.writeFile(a, entry.asStr(), source.asBytes()), .Err)) {
+    return failed(a, "cannot write to the cache directory")
+  }
+  var outcome = try compileAll(a, args, context, entry.asStr(), cache.asStr(), program.asStr())
+  if (outcome.status == 0) {
+    match keep(a, cache.asStr(), root.asStr()) {
+      .Ok(_) => {},
+      .Err(err) => match err {
+        DiskCacheFailure.Alloc(oom) => { return .Err(oom) },
+        DiskCacheFailure.Cache(_) => { outcome = try failed(a, "cannot write to the cache directory") },
+      },
+    }
+  }
+  _ = fs.removeDirAll(a, work.asStr())
+  return .Ok(outcome)
+}
+
+/// Runs `silk warm` with `args`.
+pub fn run(a: AllocRef, args: &[ByteBuf], context: &Driver) -> Result<CcOutcome, AllocError> {
+  for (var i: usize = 0; i < args.len; i++) {
+    if (args[i].eqStr("--help") || args[i].eqStr("-h")) {
+      return .Ok(CcOutcome { .status = 0, .output = try ByteBuf.fromStr(a, USAGE), .errors = ByteBuf.new(a) })
+    }
+  }
+  if let .Some(why) = try refused(a, args) { return failed(a, why) }
+  var root = match try PersistCache.standardRoot(a, context.exePath.asBytes()) {
+    .Some(dir) => dir,
+    .None => { return failed(a, "there is no cache directory; set SILK_HOME or HOME") },
+  }
+  return fill(a, args, context, &root)
+}
+
+static if (Build.isTest) {
+  // Stands in for the compiler: keeps a record that tells the options apart, and has no optimizer.
+  fn compileDebugOnly(a: AllocRef, args: &[ByteBuf], _target: Target, _dir: &[u8], _exe: &[u8], _tools: CcTools, _pkg: Graph) -> Result<CcOutcome, AllocError> {
+    for (var i: usize = 0; i < args.len; i++) {
+      if (args[i].eqStr("-O2")) { return failed(a, "no optimizer") }
+    }
+    var cache = expectOk(DiskCache.open(a, args[2].asStr(), RetentionPolicy.defaultPolicy()))
+    var record = ByteBuf.new(a)
+    try appendU32Le(&mut record, MAGIC_MOD_IFACE)
+    _ = expectOk(cache.put({ .high = 1, .low = @cast<u64>(args.len) }, record.asBytes()))
+    _ = expectOk(cache.publish())
+    return .Ok(CcOutcome { .status = 0, .output = ByteBuf.new(a), .errors = ByteBuf.new(a) })
+  }
+
+  fn words(a: AllocRef, line: &[str]) -> Vec<ByteBuf> {
+    var all = Vec<ByteBuf>.new(a)
+    for (var i: usize = 0; i < line.len; i++) { _ = expectOk(all.push(expectOk(ByteBuf.fromStr(a, line[i])))) }
+    return all
+  }
+}
+
+test "lang.std_store: options that do not work here keep nothing else out of the store" {
+  var a = testAlloc()
+  var dir = expectOk(tempDir())
+  var root = expectOk(path.join(a, dir.path(), "std"))
+  const context = Driver {
+    .defaultTarget = Target.forId(Id.X8664UnknownLinuxGnu), .workingDir = ByteBuf.new(a), .exePath = ByteBuf.new(a),
+    .tools = expectOk(CcTools.make(a, "", "")), .compile = &compileDebugOnly,
+    .verify = &compileDebugOnly,
+  }
+  // One that another run left yesterday, and one still at work.
+  var old = expectOk(path.join(a, dir.path(), "std.0-1"))
+  var busy = expectOk(path.join(a, dir.path(), "std.0-2"))
+  _ = expectOk(fs.mkdirAll(a, old.asStr()))
+  _ = expectOk(fs.mkdirAll(a, busy.asStr()))
+  expectTrue(setMtimeSeconds(a, old.asStr(), 1000))
+  var none = words(a, {})
+  var usual = expectOk(fill(a, none.asSlice(), &context, &root))
+  expectEqual(usual.status, 0)
+  expectTrue(!usual.errors.isEmpty())
+  // The entry, its four fixed options, and -O0 or -O0 -g.
+  var store = expectOk(DiskCache.open(a, root.asStr(), RetentionPolicy.defaultPolicy()))
+  expectTrue(store.contains({ .high = 1, .low = 6 }) && store.contains({ .high = 1, .low = 7 }))
+  expectEqual(store.stats().entryCount, 2usize)
+  expectEqual(expectOk(fs.listDir(a, dir.path())).len(), 2usize)
+  expectTrue(Type.isVariant(&fs.lstat(a, busy.asStr()), .Ok))
+
+  var release = words(a, { "-O2" })
+  expectEqual(expectOk(fill(a, release.asSlice(), &context, &root)).status, 1)
+}
+
+test "lang.std_store: options that would keep nothing are refused" {
+  var a = testAlloc()
+  const lines: [4][2]str = {
+    { "--cache-dir", "elsewhere" }, { "-O2", "--no-cache" }, { "-O2", "main.silk" }, { "-o", "main" }
+  }
+  for (var i: usize = 0; i < 4; i++) {
+    var line = words(a, lines[i][..])
+    expectTrue(Type.isVariant(&expectOk(refused(a, line.asSlice())), .Some))
+  }
+  var good = words(a, { "-O3", "-g" })
+  expectTrue(Type.isVariant(&expectOk(refused(a, good.asSlice())), .None))
+}

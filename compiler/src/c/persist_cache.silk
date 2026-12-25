@@ -39,7 +39,10 @@ import c.body_cache {
   computeTemplateDigest,
 }
 import c.diag { StoredDiagnostic }
+import driver.cache_gc as cache_gc
 import driver.cache_layout as CacheLayout
+import driver.cache_prune as CachePrune
+import driver.elf_input
 import c.disk_cache {
   CommittedIndex,
   CacheStats,
@@ -66,6 +69,8 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.path as path_mod
+import std.time { unixNowNs }
+test import std.thread { sleepNs }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -78,12 +83,13 @@ test import std.testing {
   testAlloc,
 }
 
-const MAGIC_L1: u32 = 0x32544343 // "CCT2"
+const MAGIC_L1: u32 = 0x34544343 // "CCT4"
+const MAGIC_PLACES: u32 = 0x31504343 // "CCP1"
 const MAGIC_L2: u32 = 0x324C4343 // "CCL2"
 const MAGIC_L3: u32 = 0x334C4343 // "CCL3"
-const MAGIC_L4: u32 = 0x354C4343 // "CCL5"
-const MAGIC_NOOP: u32 = 0x504F4E43 // "CNOP"
-const MAGIC_FRAG: u32 = 0x33524643 // "CFR3"
+const MAGIC_L4: u32 = 0x374C4343 // "CCL7"
+const MAGIC_NOOP: u32 = 0x334F4E43 // "CNO3"
+const MAGIC_FRAG: u32 = 0x36524643 // "CFR6"
 /// Permissions for link-time C load relaxation. Only Full units may
 /// supply definitions. Store this mode in the existing one-byte trailer.
 pub enum LeafMode : u8 {
@@ -105,7 +111,78 @@ pub owned struct CachedUnitFragment {
   pub llvmFiles: Vec<ByteBuf>,
   pub localSymbols: Vec<ByteBuf>,
   pub stderrBytes: ByteBuf,
-  pub watchedPaths: Vec<ByteBuf>,
+  pub inputs: UnitInputs,
+  /// The files of `inputs` that are no longer as they were. Empty for a unit that can be used as
+  /// it is (`c.unit_refit` decides about the others).
+  pub changed: Vec<usize>,
+  /// A directory has changed, but nothing the unit looked for has appeared in it.
+  pub movedDirs: bool,
+}
+
+/// The unit read this file as C source text of `UnitInput.dialect`.
+pub const INPUT_SOURCE: u8 = 1
+/// `__LINE__` or `#line` was used in the file.
+pub const INPUT_LINES: u8 = 2
+/// The file is in the unit's header list (`-MD`), as a system header with `INPUT_SYSTEM`.
+pub const INPUT_DEPENDENCY: u8 = 4
+pub const INPUT_SYSTEM: u8 = 8
+
+/// A file or directory that a compiled unit depends on.
+pub owned struct UnitInput {
+  pub path: ByteBuf,
+  /// Its state just before the unit read it. Without one, storing the unit looks at the disk.
+  pub stat: Option<StatBatchEntry>,
+  pub hash: ContentHash,
+  pub dialect: u32,
+  pub flags: u8,
+}
+
+/// What a compiled unit was made from.
+pub owned struct UnitInputs {
+  pub files: Vec<UnitInput>,
+  /// Paths where the unit looked for a file and found none, if `absentKnown`.
+  pub absent: Vec<ByteBuf>,
+  pub absentKnown: bool,
+  /// For each line number of the unit's debug information that has no file with it, the index in
+  /// `files` of the file it is a line of (`c.unit_refit`).
+  pub sites: ByteBuf,
+}
+
+impl UnitInputs {
+  pub fn new(a: AllocRef) -> UnitInputs {
+    return UnitInputs {
+      .files = Vec<UnitInput>.new(a),
+      .absent = Vec<ByteBuf>.new(a),
+      .absentKnown = false,
+      .sites = ByteBuf.new(a),
+    }
+  }
+
+  pub fn fromPaths(a: AllocRef, paths: &[ByteBuf]) -> Result<UnitInputs, AllocError> {
+    var out = UnitInputs.new(a)
+    for (var i: usize = 0; i < paths.len; i++) {
+      if (paths[i].len() == 0) { continue }
+      try out.files.push(UnitInput {
+        .path = try ByteBuf.fromSlice(a, paths[i].asBytes()),
+        .stat = .None,
+        .hash = ContentHash { .high = 0, .low = 0 },
+        .dialect = 0,
+        .flags = 0,
+      })
+    }
+    return .Ok(out)
+  }
+}
+
+/// Where the tokens of a source file are, and what they are apart from that. Line ends are not
+/// among them: the first token after one is marked.
+pub owned struct TokenPlaces {
+  /// Digest of every token's kind, flags and spelling. Two files with the same digest preprocess to
+  /// the same tokens wherever `__LINE__` and `#line` do not matter.
+  pub digest: ContentHash,
+  pub lines: Vec<u32>,
+  pub cols: Vec<u32>,
+  pub hasDiags: bool,
 }
 
 /// Portable cross-process Layer 2 (`IncludeMemo`, §4.2) summary stored in `DiskCache`.
@@ -149,6 +226,17 @@ pub struct PersistCounters {
 pub owned struct PersistCache {
   _alloc: AllocRef,
   disk: Option<DiskCache>,
+  // The state of source files before they were read, for the record of the whole build.
+  sources: UnitInputStats,
+  // The objects that the link has read, and what `fileHash` says of each.
+  objectPaths: Vec<ByteBuf>,
+  objectHashes: Vec<ContentHash>,
+  /// When it was opened, in nanoseconds of the wall clock.
+  opened: u64,
+  /// A unit was stored that did not see all of its files.
+  isOutdated: bool,
+  /// Under which key the unit that is compiled now is kept, or zero.
+  pub unitKey: Key128,
   pub counters: PersistCounters,
 }
 
@@ -422,7 +510,17 @@ fn writePrefixZ(buf: &mut [u8], prefix: &[u8]) -> usize {
 pub fn makeL1Key(contentHash: ContentHash, dialect: u32) -> Key128 {
   var buf: [33]u8 = {}
   var sl: &mut [u8] = { .ptr = &mut buf[0], .len = 33 }
-  var pos = writePrefixZ(sl, "CC_L1_TOK_V2")
+  var pos = writePrefixZ(sl, "CC_L1_TOK_V4")
+  pos = writeHashLe(sl, pos, contentHash)
+  _ = writeU32Le(sl, pos, dialect)
+  var ro: &[u8] = { .ptr = &buf[0], .len = 33 }
+  return Key128.hash(ro)
+}
+
+fn placesKey(contentHash: ContentHash, dialect: u32) -> Key128 {
+  var buf: [33]u8 = {}
+  var sl: &mut [u8] = { .ptr = &mut buf[0], .len = 33 }
+  var pos = writePrefixZ(sl, "CC_PLACES_V2")
   pos = writeHashLe(sl, pos, contentHash)
   _ = writeU32Le(sl, pos, dialect)
   var ro: &[u8] = { .ptr = &buf[0], .len = 33 }
@@ -504,13 +602,68 @@ pub fn makeNoOpBuildKey(
 // =================================================================================================
 // Layer 1 (`TokenFile`, §4.1) Serialization
 // =================================================================================================
+fn hasPlace(kind: u8) -> bool {
+  return kind != Tok.TK_NEWLINE && kind != Tok.TK_EOF
+}
+
+/// `TokenPlaces.digest` of a file.
+fn tokenDigest(a: AllocRef, tf: &TokenFile) -> Result<ContentHash, AllocError> {
+  const toks = tf.tokens.asSlice()
+  const source = tf.bytes.asBytes()
+  // Tokens do not overlap, and are copied in whole words.
+  var size = toks.len * 16 + source.len
+  var text = try ByteBuf.withCapacity(a, size)
+  unsafe { try text.extendUninitialized(size) }
+  var at: usize = 0
+  {
+    var out = text.asMutBytes()
+    for (var i: usize = 0; i < toks.len; i++) {
+      const tok = toks[i]
+      if (!hasPlace(tok.kind)) { continue }
+      const spelling = tf.tokenBytes(i)
+      at = writeU32Le(out, at, @cast<u32>(tok.kind) | (@cast<u32>(tok.flags) << 8) | (@cast<u32>(tok.length) << 16))
+      // `length` is not one in this case.
+      if ((tok.flags & Tok.FLAG_LONG) != 0) { at = writeU32Le(out, at, @cast<u32>(spelling.len)) }
+      if (@cast<usize>(tok.start) + spelling.len + 8 <= source.len) {
+        unsafe {
+          for (var k: usize = 0; k < spelling.len; k += 8) {
+            _ = @memcpy(@cast<*void>(out.ptr + at + k), @cast<*const void>(spelling.ptr + k), 8)
+          }
+        }
+      } else {
+        for (var k: usize = 0; k < spelling.len; k++) { out[at + k] = spelling[k] }
+      }
+      at += spelling.len
+    }
+  }
+  return .Ok(ContentHash.of(text.asBytes()[0..at]))
+}
+
+/// The places of a file's tokens.
+pub fn tokenPlaces(a: AllocRef, tf: &TokenFile) -> Result<TokenPlaces, AllocError> {
+  const toks = tf.tokens.asSlice()
+  var lines = try Vec<u32>.withCapacity(a, toks.len)
+  var cols = try Vec<u32>.withCapacity(a, toks.len)
+  for (var i: usize = 0; i < toks.len; i++) {
+    if (!hasPlace(toks[i].kind)) { continue }
+    try lines.push(tf.tokenLines.asSlice()[i])
+    try cols.push(tf.tokenCols.asSlice()[i])
+  }
+  return .Ok(TokenPlaces {
+    .digest = try tokenDigest(a, tf),
+    .lines = lines,
+    .cols = cols,
+    .hasDiags = !tf.lexDiags.isEmpty(),
+  })
+}
+
 pub fn encodeTokenFile(
   a: AllocRef,
   tf: &TokenFile,
   rawBytes: &[u8],
   idents: &IdentTable,
 ) -> Result<ByteBuf, AllocError> {
-  var out = ByteBuf.new(a)
+  var out = try ByteBuf.withCapacity(a, 256 + 12 * tf.tokens.len())
   _ = try pushU32(&mut out, MAGIC_L1)
   _ = try pushU32(&mut out, tf.dialect)
   const tfBytes = tf.bytes.asBytes()
@@ -792,7 +945,80 @@ pub fn decodeTokenFile(
     .branchEndif = branchEndif,
     .includeGuard = includeGuard,
     .hasPragmaOnce = hasPragmaOnce,
+    .dropped = false,
   }))
+}
+
+fn pushVarint(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  var rest = value
+  while (rest >= 128) {
+    try out.push(@cast<u8>(rest & 127) | 128)
+    rest = rest >> 7
+  }
+  try out.push(@cast<u8>(rest))
+  return .Ok(true)
+}
+
+fn readVarint(data: &[u8], r: &mut Reader) -> u64 {
+  var value: u64 = 0
+  for (var shift: u32 = 0; shift < 63; shift += 7) {
+    const byte = readU8(data, &mut *r)
+    value = value | (@cast<u64>(byte & 127) << shift)
+    if (byte < 128) { return value }
+  }
+  r.ok = false
+  return 0
+}
+
+fn encodePlaces(a: AllocRef, places: &TokenPlaces, dialect: u32) -> Result<ByteBuf, AllocError> {
+  const lines = places.lines.asSlice()
+  const cols = places.cols.asSlice()
+  var out = try ByteBuf.withCapacity(a, 64 + lines.len * 2)
+  try pushU32(&mut out, MAGIC_PLACES)
+  try pushU32(&mut out, dialect)
+  try pushHash(&mut out, places.digest)
+  try pushU8(&mut out, places.hasDiags ? 1 : 0)
+  try pushU32(&mut out, @cast<u32>(lines.len))
+  var line: u32 = 0
+  var col: u32 = 0
+  for (var i: usize = 0; i < lines.len; i++) {
+    // The distance on the same line, or the number of lines and the column there.
+    if (lines[i] == line && cols[i] >= col) {
+      try pushVarint(&mut out, @cast<u64>(cols[i] - col) << 1)
+    } else {
+      try pushVarint(&mut out, (@cast<u64>(lines[i] - line) << 1) | 1)
+      try pushVarint(&mut out, @cast<u64>(cols[i]))
+    }
+    line = lines[i]
+    col = cols[i]
+  }
+  return .Ok(out)
+}
+
+fn decodePlaces(a: AllocRef, data: &[u8], dialect: u32) -> Result<Option<TokenPlaces>, AllocError> {
+  var r: Reader = { .pos = 0, .ok = true }
+  if (readU32(data, &mut r) != MAGIC_PLACES || readU32(data, &mut r) != dialect) { return .Ok(.None) }
+  const digest = readHash(data, &mut r)
+  const hasDiags = readU8(data, &mut r) != 0
+  const count = @cast<usize>(readU32(data, &mut r))
+  if (!r.ok || count > data.len - r.pos) { return .Ok(.None) }
+  var lines = try Vec<u32>.withCapacity(a, count)
+  var cols = try Vec<u32>.withCapacity(a, count)
+  var line: u32 = 0
+  var col: u32 = 0
+  for (var i: usize = 0; i < count; i++) {
+    const step = readVarint(data, &mut r)
+    if ((step & 1) == 0) {
+      col += @cast<u32>(step >> 1)
+    } else {
+      line += @cast<u32>(step >> 1)
+      col = @cast<u32>(readVarint(data, &mut r))
+    }
+    try lines.push(line)
+    try cols.push(col)
+  }
+  if (!r.ok) { return .Ok(.None) }
+  return .Ok(.Some(TokenPlaces { .digest = digest, .lines = lines, .cols = cols, .hasDiags = hasDiags }))
 }
 
 // =================================================================================================
@@ -1045,7 +1271,7 @@ fn encodeBodyRecord(
   _ = try pushBytes(&mut out, tmpl.reconcileFacts.funcName.asBytes())
   _ = try pushU8(&mut out, tmpl.reconcileFacts.isInline ? 1u8 : 0u8)
   _ = try pushU8(&mut out, tmpl.reconcileFacts.hasStaticStorage ? 1u8 : 0u8)
-  _ = try pushU8(&mut out, tmpl.reconcileFacts.hasBlockExterns ? 1u8 : 0u8)
+  _ = try pushU8(&mut out, tmpl.reconcileFacts.mustParse ? 1u8 : 0u8)
   _ = try pushU8(&mut out, tmpl.reconcileFacts.addressTaken ? 1u8 : 0u8)
   _ = try pushU8(&mut out, tmpl.reconcileFacts.usesModifiableStaticLocal ? 1u8 : 0u8)
   _ = try pushU8(&mut out, tmpl.reconcileFacts.usesInternalLinkageRef ? 1u8 : 0u8)
@@ -1057,6 +1283,7 @@ fn encodeBodyRecord(
     _ = try pushU32(&mut out, @cast<u32>(places[i]))
     i = i + 1
   }
+  _ = try pushBytes(&mut out, tmpl.locals.asBytes())
 
   return .Ok(out)
 }
@@ -1265,11 +1492,10 @@ fn decodeBodyRecord(
   var funcName = try readBytes(a, data, &mut r)
   const isInline = readU8(data, &mut r) != 0
   const hasStaticStorage = readU8(data, &mut r) != 0
-  const hasBlockExterns = readU8(data, &mut r) != 0
+  const mustParse = readU8(data, &mut r) != 0
   const addressTaken = readU8(data, &mut r) != 0
   const usesModStatic = readU8(data, &mut r) != 0
   const usesInternalRef = readU8(data, &mut r) != 0
-  // A record written before local places existed ends here and is not reused.
   const placeCount = @cast<usize>(readU32(data, &mut r))
   if (!r.ok || placeCount > (data.len - r.pos) / 4) {
     return .Ok(.None)
@@ -1280,6 +1506,7 @@ fn decodeBodyRecord(
     _ = try localPlaces.push(@cast<i32>(readU32(data, &mut r)))
     i = i + 1
   }
+  var locals = try readBytes(a, data, &mut r)
   if (!r.ok) {
     return .Ok(.None)
   }
@@ -1302,11 +1529,12 @@ fn decodeBodyRecord(
     .diagnostics = Vec<StoredDiagnostic>.new(a),
     .debugRows = Vec<TemplateDebugRow>.new(a),
     .localPlaces = localPlaces,
+    .locals = locals,
     .reconcileFacts = BodyReconcileFacts {
       .funcName = funcName,
       .isInline = isInline,
       .hasStaticStorage = hasStaticStorage,
-      .hasBlockExterns = hasBlockExterns,
+      .mustParse = mustParse,
       .addressTaken = addressTaken,
       .usesModifiableStaticLocal = usesModStatic,
       .usesInternalLinkageRef = usesInternalRef,
@@ -1319,6 +1547,28 @@ fn decodeBodyRecord(
 // =================================================================================================
 // No-Op Build Record (`BuildInputs` + `std.fs.statBatch`, §4.5)
 // =================================================================================================
+/// An object that a link reads, and its state before that.
+pub owned struct LinkedObject {
+  pub path: ByteBuf,
+  pub stat: StatBatchEntry,
+  /// Whether its content counts when its times changed. Others are on the list of watched files.
+  pub byContent: bool,
+}
+
+pub fn linkedObjects(a: AllocRef, paths: &[ByteBuf], byContent: bool) -> Result<Vec<LinkedObject>, AllocError> {
+  var batch = StatBatch.new(a)
+  var out = try Vec<LinkedObject>.withCapacity(a, paths.len)
+  for (var i: usize = 0; i < paths.len; i++) {
+    const path = paths[i].asBytes()
+    try out.push(LinkedObject {
+      .path = try ByteBuf.fromSlice(a, path),
+      .stat = try batch.stat(path),
+      .byContent = byContent && path.len >= 2 && sameBytes(path[path.len - 2..], ".o"),
+    })
+  }
+  return .Ok(out)
+}
+
 fn nonEmptyCount(paths: &[ByteBuf]) -> u32 {
   var count: u32 = 0
   var i: usize = 0
@@ -1331,7 +1581,7 @@ fn nonEmptyCount(paths: &[ByteBuf]) -> u32 {
   return count
 }
 
-fn sameStatEntry(a: StatBatchEntry, b: StatBatchEntry) -> bool {
+pub fn sameStatEntry(a: StatBatchEntry, b: StatBatchEntry) -> bool {
   if (a.exists != b.exists) {
     return false
   }
@@ -1344,6 +1594,18 @@ fn sameStatEntry(a: StatBatchEntry, b: StatBatchEntry) -> bool {
     && @cast<u32>(a.mtimeNsec) == @cast<u32>(b.mtimeNsec)
   && a.ctimeSec == b.ctimeSec
     && @cast<u32>(a.ctimeNsec) == @cast<u32>(b.ctimeNsec)
+}
+
+/// No less than the time between two values of the clock that files are stamped with.
+pub const CLOCK_TICK_NS: u64 = 20000000
+
+/// What to record of an input that was looked at after `began`. A file that changed just before can
+/// change again within the same tick, and its times would not show that. So its stamp never fits.
+pub fn recordable(st: StatBatchEntry, began: u64) -> StatBatchEntry {
+  var out = st
+  const changed = @cast<u64>(st.ctimeSec) * 1000000000 + @cast<u64>(@cast<u32>(st.ctimeNsec))
+  if (st.exists && !st.isDir && changed + CLOCK_TICK_NS > began) { out.ctimeNsec = 0xFFFFFFFF }
+  return out
 }
 
 fn pushStatEntry(out: &mut ByteBuf, st: StatBatchEntry) -> Result<bool, AllocError> {
@@ -1394,24 +1656,267 @@ fn emptyCounters() -> PersistCounters {
   }
 }
 
+/// A build that has nothing left to do.
+pub owned struct NoOpHit {
+  pub stderrBytes: ByteBuf,
+  /// The record with the times the files have now, when an object was written again with the bytes it
+  /// had, or empty. [`PersistCache.restampNoOp`] stores it, so that the next build only looks at times.
+  pub restamped: ByteBuf,
+}
+
+/// Replaces the stamp at `pos` in a copy of `src`, which is made on first use.
+fn restamp(a: AllocRef, copy: &mut ByteBuf, src: &[u8], pos: usize, live: StatBatchEntry) -> Result<bool, AllocError> {
+  if (copy.len() == 0) { try copy.pushBytes(src) }
+  var stamp = ByteBuf.new(a)
+  try pushStatEntry(&mut stamp, live)
+  var bytes = copy.asMutBytes()
+  for (var i: usize = 0; i < stamp.len(); i++) { bytes[pos + i] = stamp.asBytes()[i] }
+  return .Ok(true)
+}
+
 struct PendingRestore {
   path: str,
   hasArtifact: bool,
   key: Key128,
 }
 
-fn pushWatchList(enc: &mut ByteBuf, batch: &mut StatBatch, paths: &[ByteBuf]) -> Result<bool, AllocError> {
+// What tells the content of an object from that of others: the hash that its note holds when that
+// is right, or else the hash of it all. Nothing when it cannot be read.
+fn fileHash(a: AllocRef, path: &[u8]) -> Result<Option<ContentHash>, AllocError> {
+  var bytes = match fs.readFile(a, path) {
+    .Ok(b) => b,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
+      return .Ok(.None)
+    },
+  }
+  if let .Some(mark) = elf_input.markOf(bytes.asBytes()) { return .Ok(.Some(mark.content)) }
+  return .Ok(.Some(ContentHash.of(bytes.asBytes())))
+}
+
+fn pushWatchList(enc: &mut ByteBuf, batch: &mut UnitInputStats, paths: &[ByteBuf], began: u64) -> Result<bool, AllocError> {
   _ = try pushU32(enc, nonEmptyCount(paths))
   var i: usize = 0
   while (i < paths.len) {
     const path = paths[i].asBytes()
     if (path.len > 0) {
       _ = try pushBytes(enc, path)
-      _ = try pushStatEntry(enc, try batch.stat(path))
+      _ = try pushStatEntry(enc, recordable(try batch.stat(path), began))
     }
     i = i + 1
   }
   return .Ok(true)
+}
+
+const NO_DIR: u16 = 0xFFFF
+
+fn hasDirPrefix(path: &[u8], dir: &[u8]) -> bool {
+  return path.len > dir.len + 1 && path[dir.len] == 47 && sameBytes(path[0..dir.len], dir)
+}
+
+// The directory that the name `path` is in.
+fn folderOf(path: &[u8]) -> &[u8] {
+  var end = path.len
+  while (end > 0 && path[end - 1] != 47) { end-- }
+  if (end == 0) { return "." }
+  return end == 1 ? path[0..1] : path[0..end - 1]
+}
+
+// Whether a file that the unit did not find can have appeared under `dir` since `opened`.
+fn hasAppeared(a: AllocRef, inputs: &UnitInputs, dir: &[u8], now: StatBatchEntry, opened: u64) -> Result<bool, AllocError> {
+  const changed = @cast<u64>(now.ctimeSec) * 1000000000 + @cast<u64>(now.ctimeNsec)
+  // Making the cache itself can have changed the directory just before.
+  if (!inputs.absentKnown) { return .Ok(now.isDir && changed > opened) }
+  if (!now.isDir || changed + CLOCK_TICK_NS < opened) { return .Ok(false) }
+  var batch = StatBatch.new(a)
+  for (var i: usize = 0; i < inputs.absent.len(); i++) {
+    const path = inputs.absent.asSlice()[i].asBytes()
+    if (hasDirPrefix(path, dir) && (try batch.stat(path)).exists) { return .Ok(true) }
+  }
+  return .Ok(false)
+}
+
+// `batch` gets the state of everything but directories. The unit was made after `opened`. Returns whether
+// it would be another one now: the next build then looks again for the files that this one did not find.
+fn pushInputs(
+  enc: &mut ByteBuf,
+  a: AllocRef,
+  inputs: &UnitInputs,
+  batch: &mut UnitInputStats,
+  opened: u64,
+) -> Result<bool, AllocError> {
+  var outdated = false
+  const files = inputs.files.asSlice()
+  var dirs = Vec<usize>.new(a)
+  try pushU32(enc, @cast<u32>(files.len))
+  for (var i: usize = 0; i < files.len; i++) {
+    const file = &files[i]
+    try pushBytes(enc, file.path.asBytes())
+    var stat = match file.stat {
+      .Some(known) => known,
+      .None => try batch.batch.stat(file.path.asStr()),
+    }
+    if (try hasAppeared(a, inputs, file.path.asBytes(), stat, opened)) {
+      outdated = true
+      stat.ctimeSec = 0
+      stat.ctimeNsec = 0
+    }
+    if (!stat.isDir) { try batch.remember(file.path.asBytes(), stat) }
+    try pushStatEntry(enc, recordable(stat, opened))
+    try pushU8(enc, file.flags)
+    if ((file.flags & INPUT_SOURCE) != 0) {
+      try pushU32(enc, file.dialect)
+      try pushHash(enc, file.hash)
+    } else if (stat.isDir || !stat.exists) {
+      try dirs.push(i)
+    }
+  }
+  try pushU8(enc, inputs.absentKnown ? 1 : 0)
+  const absent = inputs.absent.asSlice()
+  try pushU32(enc, @cast<u32>(absent.len))
+  for (var i: usize = 0; i < absent.len; i++) {
+    const path = absent[i].asBytes()
+    var best = NO_DIR
+    var skip: usize = 0
+    for (var k: usize = 0; k < dirs.len(); k++) {
+      const at = dirs.asSlice()[k]
+      const dir = files[at].path.asBytes()
+      if (at < @cast<usize>(NO_DIR) && dir.len + 1 > skip && hasDirPrefix(path, dir)) {
+        best = @cast<u16>(at)
+        skip = dir.len + 1
+      }
+    }
+    try pushU16(enc, best)
+    try pushBytes(enc, path[skip..path.len])
+  }
+  try pushBytes(enc, inputs.sites.asBytes())
+  return .Ok(outdated)
+}
+
+// Reads what `pushInputs` wrote and compares it with the disk. `changed` gets the files that
+// differ. A directory only counts when one of the paths looked for under it has appeared.
+fn readInputs(
+  a: AllocRef,
+  src: &[u8],
+  r: &mut Reader,
+  batch: &mut UnitInputStats,
+  allowChanged: bool,
+  changed: &mut Vec<usize>,
+  dirsMoved: &mut bool,
+) -> Result<Option<UnitInputs>, AllocError> {
+  const count = @cast<usize>(readU32(src, r))
+  if (!r.ok || count > (src.len - r.pos) / 39) { return .Ok(.None) }
+  var out = UnitInputs.new(a)
+  try out.files.reserve(count)
+  var movedDirs = Vec<usize>.new(a)
+  for (var i: usize = 0; i < count; i++) {
+    const path = readBytesView(src, r)
+    const expected = readStatEntry(src, r)
+    const flags = readU8(src, r)
+    var dialect: u32 = 0
+    var hash = ContentHash { .high = 0, .low = 0 }
+    if ((flags & INPUT_SOURCE) != 0) {
+      dialect = readU32(src, r)
+      hash = readHash(src, r)
+    }
+    if (!r.ok || path.len == 0) { return .Ok(.None) }
+    const now = try batch.stat(path)
+    if (!sameStatEntry(now, expected)) {
+      const dir = (!expected.exists || expected.isDir) && (!now.exists || now.isDir)
+      if (!allowChanged || (!dir && !now.isFile)) { return .Ok(.None) }
+      if (dir) {
+        try movedDirs.push(i)
+      } else {
+        try changed.push(i)
+      }
+    }
+    try out.files.push(UnitInput {
+      .path = try ByteBuf.fromSlice(a, path),
+      .stat = .Some(now),
+      .hash = hash,
+      .dialect = dialect,
+      .flags = flags,
+    })
+  }
+  out.absentKnown = readU8(src, r) != 0
+  const absentCount = @cast<usize>(readU32(src, r))
+  if (!r.ok || absentCount > (src.len - r.pos) / 6) { return .Ok(.None) }
+  if (movedDirs.len() > 0 && !out.absentKnown) { return .Ok(.None) }
+  *dirsMoved = movedDirs.len() > 0
+  if (allowChanged) { try out.absent.reserve(absentCount) }
+  for (var i: usize = 0; i < absentCount; i++) {
+    const dir = readU16(src, r)
+    const rest = readBytesView(src, r)
+    if (!r.ok || (dir != NO_DIR && @cast<usize>(dir) >= count)) { return .Ok(.None) }
+    if (!allowChanged) { continue }
+    var path = try ByteBuf.withCapacity(a, rest.len + 64)
+    if (dir != NO_DIR) {
+      try path.pushBytes(out.files.asSlice()[@cast<usize>(dir)].path.asBytes())
+      try path.push(47)
+    }
+    try path.pushBytes(rest)
+    for (var k: usize = 0; k < movedDirs.len(); k++) {
+      if (hasDirPrefix(path.asBytes(), out.files.asSlice()[movedDirs.asSlice()[k]].path.asBytes())) {
+        if ((try batch.stat(path.asBytes())).exists) { return .Ok(.None) }
+        break
+      }
+    }
+    try out.absent.push(path)
+  }
+  out.sites = try readBytes(a, src, r)
+  return .Ok(r.ok ? .Some(out) : .None)
+}
+
+fn readList(a: AllocRef, src: &[u8], r: &mut Reader) -> Result<Vec<ByteBuf>, AllocError> {
+  const count = @cast<usize>(readU32(src, r))
+  var out = Vec<ByteBuf>.new(a)
+  if (!r.ok || count > (src.len - r.pos) / 4) {
+    r.ok = false
+    return .Ok(out)
+  }
+  try out.reserve(count)
+  for (var i: usize = 0; i < count && r.ok; i++) { try out.push(try readBytes(a, src, r)) }
+  return .Ok(out)
+}
+
+fn decodeUnitFragment(
+  a: AllocRef,
+  src: &[u8],
+  batch: &mut UnitInputStats,
+  allowChanged: bool,
+) -> Result<Option<CachedUnitFragment>, AllocError> {
+  var r: Reader = { .pos = 0, .ok = true }
+  if (readU32(src, &mut r) != MAGIC_FRAG || !r.ok) { return .Ok(.None) }
+  const record = readBytesView(src, &mut r)
+  var changed = Vec<usize>.new(a)
+  var movedDirs = false
+  var inputs = match try readInputs(a, src, &mut r, batch, allowChanged, &mut changed, &mut movedDirs) {
+    .Some(found) => found,
+    .None => { return .Ok(.None) },
+  }
+  var encodedA64 = try readBytes(a, src, &mut r)
+  var encodedX86 = try readBytes(a, src, &mut r)
+  var encodedDwarf = try readBytes(a, src, &mut r)
+  var encodedLlvm = try readBytes(a, src, &mut r)
+  var llvmFiles = try readList(a, src, &mut r)
+  var localSymbols = try readList(a, src, &mut r)
+  var stderrBytes = try readBytes(a, src, &mut r)
+  const mode = readU8(src, &mut r)
+  if (!r.ok) { return .Ok(.None) }
+  return .Ok(.Some(CachedUnitFragment {
+    .leafMode = mode == 1 ? LeafMode.Full : (mode == 2 ? LeafMode.Caller : LeafMode.Disabled),
+    .linkRecord = try ByteBuf.fromSlice(a, record),
+    .encodedA64 = encodedA64,
+    .encodedX86 = encodedX86,
+    .encodedDwarf = encodedDwarf,
+    .encodedLlvm = encodedLlvm,
+    .llvmFiles = llvmFiles,
+    .localSymbols = localSymbols,
+    .stderrBytes = stderrBytes,
+    .inputs = inputs,
+    .changed = changed,
+    .movedDirs = movedDirs,
+  }))
 }
 
 // A single validation pass may reference the same header from many units.
@@ -1449,16 +1954,52 @@ impl UnitInputStats {
       i = self.index.after(i)
     }
     var value = try self.batch.stat(path)
-    if (self.index.len() < self.limit) {
-      // Reserve both vectors before publishing the ordinal in the index.
-      var ownedPath = try ByteBuf.fromSlice(self.alloc, path)
-      try self.paths.reserve(1)
-      try self.entries.reserve(1)
-      _ = try self.index.record(hash)
-      try self.paths.push(ownedPath)
-      try self.entries.push(value)
-    }
+    try self.add(hash, path, value)
     return .Ok(value)
+  }
+
+  fn add(self: &mut Self, hash: u64, path: &[u8], value: StatBatchEntry) -> Result<bool, AllocError> {
+    if (self.index.len() >= self.limit) { return .Ok(false) }
+    // Reserve both vectors before publishing the ordinal in the index.
+    var ownedPath = try ByteBuf.fromSlice(self.alloc, path)
+    try self.paths.reserve(1)
+    try self.entries.reserve(1)
+    _ = try self.index.record(hash)
+    try self.paths.push(ownedPath)
+    try self.entries.push(value)
+    return .Ok(true)
+  }
+
+  // The first state that is known of a file counts.
+  fn remember(self: &mut Self, path: &[u8], value: StatBatchEntry) -> Result<bool, AllocError> {
+    var hash = InternIndex.hashBytes(0, path)
+    for (var i = self.index.first(hash); i != NO_ENTRY; i = self.index.after(i)) {
+      if (sameBytes(self.paths.asSlice()[i].asBytes(), path)) { return .Ok(false) }
+    }
+    return self.add(hash, path, value)
+  }
+
+  // Whether a file that a unit did not find is there now, in a directory that changed after `opened`.
+  fn hasAppeared(self: &Self, opened: u64) -> Result<bool, AllocError> {
+    var batch = StatBatch.new(self.alloc)
+    var dirs = Vec<usize>.new(self.alloc)
+    var changed = Vec<bool>.new(self.alloc)
+    const paths = self.paths.asSlice()
+    for (var i: usize = 0; i < paths.len; i++) {
+      if (self.entries.asSlice()[i].exists) { continue }
+      const path = paths[i].asBytes()
+      const dir = folderOf(path)
+      var at: usize = 0
+      while (at < dirs.len() && !sameBytes(folderOf(paths[dirs.asSlice()[at]].asBytes()), dir)) { at++ }
+      if (at == dirs.len()) {
+        const now = try batch.stat(dir)
+        const time = @cast<u64>(now.ctimeSec) * 1000000000 + @cast<u64>(now.ctimeNsec)
+        try dirs.push(i)
+        try changed.push(now.exists && time + CLOCK_TICK_NS >= opened)
+      }
+      if (changed.asSlice()[at] && (try batch.stat(path)).exists) { return .Ok(true) }
+    }
+    return .Ok(false)
   }
 }
 
@@ -1468,6 +2009,12 @@ impl PersistCache {
     return PersistCache {
       ._alloc = a,
       .disk = Option<DiskCache>.None,
+      .sources = UnitInputStats.new(a, true),
+      .objectPaths = Vec<ByteBuf>.new(a),
+      .objectHashes = Vec<ContentHash>.new(a),
+      .opened = unixNowNs(),
+      .isOutdated = false,
+      .unitKey = Key128 { .high = 0, .low = 0 },
       .counters = emptyCounters(),
     }
   }
@@ -1499,7 +2046,11 @@ impl PersistCache {
   /// the running compiler binary.
   pub fn openDefaultWithExe(a: AllocRef, exePath: &[u8]) -> Result<PersistCache, AllocError> {
     return match try PersistCache.defaultCompilerRoot(a, exePath) {
-      .Some(scoped) => PersistCache.openAt(a, scoped.asStr(), RetentionPolicy.defaultPolicy()),
+      .Some(scoped) => {
+        var cache = try PersistCache.openAt(a, scoped.asStr(), RetentionPolicy.defaultPolicy())
+        if let .Some(disk) = &cache.disk { if (disk.isNew()) { CachePrune.created(scoped.asStr()) } }
+        return .Ok(cache)
+      },
       .None => .Ok(PersistCache.disabled(a)),
     }
   }
@@ -1532,6 +2083,12 @@ impl PersistCache {
       .Ok(value) => .Ok(PersistCache {
         ._alloc = a,
         .disk = Option<DiskCache>.Some(value),
+        .sources = UnitInputStats.new(a, true),
+        .objectPaths = Vec<ByteBuf>.new(a),
+        .objectHashes = Vec<ContentHash>.new(a),
+        .opened = unixNowNs(),
+        .isOutdated = false,
+        .unitKey = Key128 { .high = 0, .low = 0 },
         .counters = emptyCounters(),
       }),
       .Err(err) => match err {
@@ -1539,6 +2096,12 @@ impl PersistCache {
         DiskCacheFailure.Alloc(oom) => .Err(oom),
       },
     }
+  }
+
+  /// Where the cache is.
+  pub fn directory(self: &Self) -> Option<&[u8]> {
+    if let .Some(disk) = &self.disk { return .Some(disk.directory()) }
+    return .None
   }
 
   /// Returns `true` when backed by an active on-disk `DiskCache`.
@@ -1557,7 +2120,7 @@ impl PersistCache {
     }
   }
 
-  /// Atomically flushes all staged writes into an immutable segment and publishes `index.bin`
+  /// Atomically flushes all staged writes into an immutable segment and publishes it
   /// (compacting automatically if the [`RetentionPolicy`] is exceeded).
   pub fn flush(self: &mut Self) -> Result<bool, AllocError> {
     match &mut self.disk {
@@ -1575,6 +2138,19 @@ impl PersistCache {
       .None => {},
     }
     return .Ok(true)
+  }
+
+  /// Like `flush` for a cache that is not read afterwards.
+  pub fn publish(self: &mut Self) -> Result<bool, AllocError> {
+    if (!Type.isVariant(&self.disk, .Some)) { return .Ok(true) }
+    var disk = &mut Type.payload(&mut self.disk, .Some)
+    return match disk.publish() {
+      .Ok(_) => .Ok(true),
+      .Err(err) => match err {
+        DiskCacheFailure.Cache(_) => .Ok(false),
+        DiskCacheFailure.Alloc(oom) => .Err(oom),
+      },
+    }
   }
 
   /// Drains uncommitted in-memory staged writes from a worker's read-only `PersistCache` handle.
@@ -1614,6 +2190,13 @@ impl PersistCache {
     return .Ok(true)
   }
 
+  /// Notes that this process read the object at `path` and found `content` in its note.
+  pub fn noteObject(self: &mut Self, path: &[u8], content: ContentHash) -> Result<bool, AllocError> {
+    try self.objectPaths.push(try ByteBuf.fromSlice(self._alloc, path))
+    try self.objectHashes.push(content)
+    return .Ok(true)
+  }
+
   /// Only for the versioned post-inline keys from c.optimized_cache.
   pub fn optimizedBody<'a>(self: &'a Self, key: Key128) -> Option<&'a [u8]> {
     return match &self.disk {
@@ -1634,6 +2217,7 @@ impl PersistCache {
   /// via zero-copy `getSlice`.
   pub fn loadTokenFile(
     self: &mut Self,
+    a: AllocRef,
     rawBytes: &[u8],
     contentHash: ContentHash,
     dialect: u32,
@@ -1642,7 +2226,7 @@ impl PersistCache {
     const key = makeL1Key(contentHash, dialect)
     var decoded = match &self.disk {
       .Some(disk) => match disk.getSlice(key) {
-        .Some(payload) => try decodeTokenFile(self._alloc, payload, rawBytes, contentHash, dialect, idents),
+        .Some(payload) => try decodeTokenFile(a, payload, rawBytes, contentHash, dialect, idents),
         .None => Option<TokenFile>.None,
       },
       .None => Option<TokenFile>.None,
@@ -1658,6 +2242,38 @@ impl PersistCache {
     return .Ok(decoded)
   }
 
+  /// The places of the tokens of a file that some process has stored them of.
+  pub fn loadTokenPlaces(
+    self: &Self,
+    contentHash: ContentHash,
+    dialect: u32,
+  ) -> Result<Option<TokenPlaces>, AllocError> {
+    if (!Type.isVariant(&self.disk, .Some)) { return .Ok(.None) }
+    const disk = &Type.payload(&self.disk, .Some)
+    if let .Some(payload) = disk.getSlice(placesKey(contentHash, dialect)) {
+      return decodePlaces(self._alloc, payload, dialect)
+    }
+    return .Ok(.None)
+  }
+
+  /// Whether `loadTokenPlaces` can find something.
+  pub fn hasTokenPlaces(self: &Self, contentHash: ContentHash, dialect: u32) -> bool {
+    return match &self.disk { .Some(disk) => disk.contains(placesKey(contentHash, dialect)), .None => false }
+  }
+
+  pub fn storeTokenPlaces(
+    self: &mut Self,
+    contentHash: ContentHash,
+    dialect: u32,
+    places: &TokenPlaces,
+  ) -> Result<bool, AllocError> {
+    if let .Some(disk) = &mut self.disk {
+      var encoded = try encodePlaces(self._alloc, places, dialect)
+      return disk.putOptional(placesKey(contentHash, dialect), encoded.asBytes())
+    }
+    return .Ok(false)
+  }
+
   /// Stages a freshly lexed Layer 1 `TokenFile` into `DiskCache`.
   pub fn storeTokenFile(
     self: &mut Self,
@@ -1665,9 +2281,7 @@ impl PersistCache {
     rawBytes: &[u8],
     idents: &IdentTable,
   ) -> Result<bool, AllocError> {
-    if (!self.isEnabled()) {
-      return .Ok(true)
-    }
+    if (!self.isEnabled()) { return .Ok(true) }
     const key = makeL1Key(tf.contentHash, tf.dialect)
     var encoded = try encodeTokenFile(self._alloc, tf, rawBytes, idents)
     var stored = false
@@ -1870,7 +2484,7 @@ impl PersistCache {
   }
 
   // ---- No-Op Build Cache (`BuildInputs` + `std.fs.statBatch`, §4.5) ----
-  fn validateCNoOp(a: AllocRef, src: &[u8], artifacts: Option<&DiskCache>) -> Result<Option<ByteBuf>, AllocError> {
+  fn validateCNoOp(a: AllocRef, src: &[u8], artifacts: Option<&DiskCache>) -> Result<Option<NoOpHit>, AllocError> {
     var r: Reader = { .pos = 0, .ok = true }
     if (readU32(src, &mut r) != MAGIC_NOOP || !r.ok) {
       return .Ok(.None)
@@ -1893,6 +2507,30 @@ impl PersistCache {
       i = i + 1
     }
 
+    // An object that was compiled again to the same bytes has a new time and nothing to link.
+    var updated = ByteBuf.new(a)
+    const began = unixNowNs()
+    const objectCount = @cast<usize>(readU32(src, &mut r))
+    if (!r.ok || objectCount > (src.len - r.pos) / 54) {
+      return .Ok(.None)
+    }
+    for (var o: usize = 0; o < objectCount; o++) {
+      const path = readBytesView(src, &mut r)
+      const stampPos = r.pos
+      const expected = readStatEntry(src, &mut r)
+      const content = readHash(src, &mut r)
+      if (!r.ok || path.len == 0) { return .Ok(.None) }
+      const live = try batch.stat(path)
+      if (sameStatEntry(live, expected)) { continue }
+      if (!live.exists || live.isDir || live.size != expected.size) { return .Ok(.None) }
+      if let .Some(now) = try fileHash(a, path) {
+        if (!ContentHash.equals(now, content)) { return .Ok(.None) }
+      } else {
+        return .Ok(.None)
+      }
+      try restamp(a, &mut updated, src, stampPos, recordable(live, began))
+    }
+
     // Snapshot every output before restoring any of them. A malformed record
     // must never trigger writes, even if an earlier output was missing.
     const outCount = @cast<usize>(readU32(src, &mut r))
@@ -1903,6 +2541,7 @@ impl PersistCache {
     i = 0
     while (i < outCount) {
       const path = readBytesView(src, &mut r)
+      const stampPos = r.pos
       const expected = readStatEntry(src, &mut r)
       const hasArt = readU8(src, &mut r) != 0
       const key = hasArt ? readKey128(src, &mut r) : Key128 { .high = 0, .low = 0 }
@@ -1911,6 +2550,11 @@ impl PersistCache {
       }
       if (!sameStatEntry(try batch.stat(path), expected)) {
         _ = try pending.push(PendingRestore { .path = path, .hasArtifact = hasArt, .key = key })
+      } else if (updated.len() != 0) {
+        // A build tool runs the link again as long as the program is older than its objects.
+        if (!cache_gc.touch(a, path)) { return .Ok(.None) }
+        var after = StatBatch.new(a)
+        try restamp(a, &mut updated, src, stampPos, try after.stat(path))
       }
       i = i + 1
     }
@@ -1944,25 +2588,7 @@ impl PersistCache {
       }
       i = i + 1
     }
-    return .Ok(.Some(stderrBytes))
-  }
-
-  /// Check the published no-op record before loading the full index. The same
-  /// validator handles both paths, including every watched input and output.
-  pub fn probeNoOp(a: AllocRef, cacheDir: &[u8], exePath: &[u8], key: Key128) -> Result<Option<ByteBuf>, AllocError> {
-    var root = ByteBuf.new(a)
-    if (cacheDir.len > 0) {
-      root = try ByteBuf.fromSlice(a, cacheDir)
-    } else {
-      root = match try PersistCache.defaultCompilerRoot(a, exePath) {
-        .Some(dir) => dir,
-        .None => { return .Ok(.None) },
-      }
-    }
-    if let .Some(bytes) = try DiskCache.readPublished(a, root.asStr(), key, false) {
-      return PersistCache.validateCNoOp(a, bytes.asBytes(), .None)
-    }
-    return .Ok(.None)
+    return .Ok(.Some(NoOpHit { .stderrBytes = stderrBytes, .restamped = updated }))
   }
 
   /// Validates a recorded build for `buildKey` using a single `std.fs.StatBatch` pass across
@@ -1970,36 +2596,47 @@ impl PersistCache {
   ///
   /// Returns `Some(cachedStderr)` on a verified no-op hit (restoring missing object artifacts from
   /// `DiskCache` when available), or `None` when any input changed or no record exists.
-  pub fn tryNoOpHit(self: &mut Self, buildKey: Key128) -> Result<Option<ByteBuf>, AllocError> {
+  pub fn tryNoOpHit(self: &mut Self, buildKey: Key128, restore: bool) -> Result<Option<ByteBuf>, AllocError> {
     var a = self._alloc
     var result = match &self.disk {
-      .None => Option<ByteBuf>.None,
+      .None => Option<NoOpHit>.None,
       .Some(disk) => {
         match disk.getSlice(buildKey) {
-          .None => Option<ByteBuf>.None,
-          .Some(src) => try PersistCache.validateCNoOp(a, src, .Some(disk)),
+          .None => Option<NoOpHit>.None,
+          .Some(src) => try PersistCache.validateCNoOp(a, src, restore ? .Some(disk) : .None),
         }
       },
     }
-    var hit = false
-    match &result {
-      .Some(_) => { hit = true },
-      .None => {},
-    }
-    if (hit) {
+    if let .Some(found) = &mut result {
       self.counters.noopHits = self.counters.noopHits + 1
+      if (found.restamped.len() != 0) {
+        try self.restampNoOp(buildKey, found.restamped.asBytes())
+        _ = try self.flush()
+      }
+      return .Ok(.Some(replace<ByteBuf>(&mut found.stderrBytes, ByteBuf.new(a))))
     }
-    return .Ok(result)
+    return .Ok(.None)
+  }
+
+  /// Stores a record that a hit returned with current stamps.
+  pub fn restampNoOp(self: &mut Self, key: Key128, record: &[u8]) -> Result<bool, AllocError> {
+    if let .Some(disk) = &mut self.disk {
+      if let .Err(err) = disk.put(key, record) {
+        if let DiskCacheFailure.Alloc(oom) = err { return .Err(oom) }
+      }
+    }
+    return .Ok(true)
   }
 
   /// Records watched input paths, output stats, and optional cached object artifacts for a clean
-  /// build. Strictly skips recording when `isTimeDependent` is `true` (`__DATE__`/`__TIME__`/
+  /// build. `objects` are what was linked, and nothing is recorded when one is another by now. Strictly skips recording when `isTimeDependent` is `true` (`__DATE__`/`__TIME__`/
   /// `__TIMESTAMP__`, per §4.2 / §4.5).
   pub fn recordNoOpBuild(
     self: &mut Self,
     buildKey: Key128,
     isTimeDependent: bool,
     watchedPaths: &[ByteBuf],
+    objects: &[LinkedObject],
     outputPaths: &[ByteBuf],
     outputArtifacts: &[ByteBuf],
     stderrBytes: &[u8],
@@ -2007,11 +2644,45 @@ impl PersistCache {
     if (!self.isEnabled() || isTimeDependent) {
       return .Ok(true)
     }
+    if (self.isOutdated) {
+      self.isOutdated = false
+      return .Ok(true)
+    }
     var a = self._alloc
     var batch = StatBatch.new(a)
     var enc = ByteBuf.new(a)
     _ = try pushU32(&mut enc, MAGIC_NOOP)
-    _ = try pushWatchList(&mut enc, &mut batch, watchedPaths)
+    _ = try pushWatchList(&mut enc, &mut self.sources, watchedPaths, self.opened)
+    const appeared = try self.sources.hasAppeared(self.opened)
+    self.sources = UnitInputStats.new(a, true)
+    if (appeared) { return .Ok(true) }
+    var hashed: usize = 0
+    for (var o: usize = 0; o < objects.len; o++) { hashed += objects[o].byContent ? 1usize : 0usize }
+    try pushU32(&mut enc, @cast<u32>(hashed))
+    for (var o: usize = 0; o < objects.len; o++) {
+      const path = objects[o].path.asBytes()
+      if (!objects[o].byContent) {
+        if (!sameStatEntry(try batch.stat(path), objects[o].stat)) { return .Ok(true) }
+        continue
+      }
+      var known: Option<ContentHash> = .None
+      for (var k: usize = 0; k < self.objectPaths.len(); k++) {
+        const at = (o + k) % self.objectPaths.len()
+        if (sameBytes(self.objectPaths.asSlice()[at].asBytes(), path)) {
+          known = .Some(self.objectHashes.asSlice()[at])
+          break
+        }
+      }
+      const content = match known {
+        .Some(h) => h,
+        .None => match try fileHash(a, path) { .Some(h) => h, .None => { return .Ok(true) } },
+      }
+      // The state from before the link still holds, so what was read since is what was linked.
+      if (!sameStatEntry(try batch.stat(path), objects[o].stat)) { return .Ok(true) }
+      try pushBytes(&mut enc, path)
+      try pushStatEntry(&mut enc, recordable(objects[o].stat, self.opened))
+      try pushHash(&mut enc, content)
+    }
 
     const devNull: str = "/dev/null"
     var validOutIdx = try Vec<usize>.withCapacity(a, outputPaths.len)
@@ -2086,99 +2757,58 @@ impl PersistCache {
     fragKey: Key128,
   ) -> Result<Option<CachedUnitFragment>, AllocError> {
     var batch = UnitInputStats.new(self._alloc, false)
-    return self.tryLoadUnitFragmentInBatch(fragKey, &mut batch)
+    return self.tryLoadUnitFragmentInBatch(fragKey, &mut batch, false)
+  }
+
+  /// The record for the link of the unit that is kept under `fragKey`, whatever became of its files,
+  /// or nothing.
+  pub fn keptRecord<'a>(self: &'a Self, fragKey: Key128) -> &'a [u8] {
+    if let .Some(src) = self.optimizedBody(fragKey) {
+      var r: Reader = { .pos = 0, .ok = true }
+      if (readU32(src, &mut r) == MAGIC_FRAG) { return readBytesView(src, &mut r) }
+    }
+    return ""
   }
 
   /// All lookups in this pass must precede any mutation of the input tree.
+  /// With `allowChanged`, also returns a unit whose files have changed, and which ones have.
   pub fn tryLoadUnitFragmentInBatch(
     self: &mut Self,
     fragKey: Key128,
     batch: &mut UnitInputStats,
+    allowChanged: bool,
   ) -> Result<Option<CachedUnitFragment>, AllocError> {
-    var a = self._alloc
-    var result = match &self.disk {
-      .None => Option<CachedUnitFragment>.None,
-      .Some(disk) => {
-        var fragOpt: Option<CachedUnitFragment> = .None
-        match disk.getSlice(fragKey) {
-          .None => {},
-          .Some(src) => {
-            var r: Reader = { .pos = 0, .ok = true }
-            if (readU32(src, &mut r) == MAGIC_FRAG && r.ok) {
-              const watchCount = @cast<usize>(readU32(src, &mut r))
-              if (r.ok && watchCount <= (src.len - r.pos) / 38) {
-                var watchedPaths = try Vec<ByteBuf>.withCapacity(a, watchCount)
-                var i: usize = 0
-                while (i < watchCount) {
-                  const path = readBytesView(src, &mut r)
-                  const expected = readStatEntry(src, &mut r)
-                  if (!r.ok || path.len == 0) {
-                    return .Ok(.None)
-                  }
-                  if (!sameStatEntry(try batch.stat(path), expected)) {
-                    return .Ok(.None)
-                  }
-                  _ = try watchedPaths.push(try ByteBuf.fromSlice(a, path))
-                  i = i + 1
-                }
-                var encodedA64 = try readBytes(a, src, &mut r)
-                var encodedX86 = try readBytes(a, src, &mut r)
-                var encodedDwarf = try readBytes(a, src, &mut r)
-                var encodedLlvm = try readBytes(a, src, &mut r)
-                const llvmFileCount = @cast<usize>(readU32(src, &mut r))
-                if (r.ok && llvmFileCount <= (src.len - r.pos) / 4) {
-                  var llvmFiles = try Vec<ByteBuf>.withCapacity(a, llvmFileCount)
-                  i = 0
-                  while (i < llvmFileCount && r.ok) {
-                    _ = try llvmFiles.push(try readBytes(a, src, &mut r))
-                    i = i + 1
-                  }
-                  const locCount = @cast<usize>(readU32(src, &mut r))
-                  if (r.ok && locCount <= (src.len - r.pos) / 4) {
-                    var localSymbols = try Vec<ByteBuf>.withCapacity(a, locCount)
-                    i = 0
-                    while (i < locCount && r.ok) {
-                      _ = try localSymbols.push(try readBytes(a, src, &mut r))
-                      i = i + 1
-                    }
-                    var stderrBytes = try readBytes(a, src, &mut r)
-                    if (r.ok) {
-                      // Old entries without a trailer cannot authorize relaxation.
-                      const mode = r.pos < src.len ? readU8(src, &mut r) : 0u8
-                      const leafMode = mode == 1 ? LeafMode.Full : (mode == 2 ? LeafMode.Caller : LeafMode.Disabled)
-                      const linkRecord = r.pos < src.len ? try readBytes(a, src, &mut r) : ByteBuf.new(a)
-                      if (!r.ok) { return .Ok(.None) }
-                      fragOpt = .Some(CachedUnitFragment {
-                        .leafMode = leafMode,
-                        .linkRecord = linkRecord,
-                        .encodedA64 = encodedA64,
-                        .encodedX86 = encodedX86,
-                        .encodedDwarf = encodedDwarf,
-                        .encodedLlvm = encodedLlvm,
-                        .llvmFiles = llvmFiles,
-                        .localSymbols = localSymbols,
-                        .stderrBytes = stderrBytes,
-                        .watchedPaths = watchedPaths,
-                      })
-                    }
-                  }
-                }
-              }
-            }
-          },
-        }
-        fragOpt
-      },
+    if (!Type.isVariant(&self.disk, .Some)) { return .Ok(.None) }
+    const disk = &Type.payload(&self.disk, .Some)
+    if let .Some(src) = disk.getSlice(fragKey) {
+      var result = try decodeUnitFragment(self._alloc, src, batch, allowChanged)
+      if (Type.isVariant(&result, .Some)) { self.counters.noopHits = self.counters.noopHits + 1 }
+      return .Ok(result)
     }
-    var hit = false
-    match &result {
-      .Some(_) => { hit = true },
-      .None => {},
+    return .Ok(.None)
+  }
+
+  /// The build is recorded with the state that the files of `inputs` had when its unit was taken from
+  /// the cache, and not at all when a file that the unit did not find has appeared by then.
+  pub fn watch(self: &mut Self, inputs: &UnitInputs) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < inputs.files.len(); i++) {
+      const file = &inputs.files.asSlice()[i]
+      // Writing the outputs changes directories.
+      if let .Some(stat) = file.stat {
+        if (!stat.isDir) { try self.sources.remember(file.path.asBytes(), stat) }
+      }
     }
-    if (hit) {
-      self.counters.noopHits = self.counters.noopHits + 1
+    return self.watchAbsent(inputs)
+  }
+
+  fn watchAbsent(self: &mut Self, inputs: &UnitInputs) -> Result<bool, AllocError> {
+    const missing: StatBatchEntry = {
+      .exists = false, .isDir = false, .isFile = false, .size = 0, .mtimeSec = 0, .mtimeNsec = 0, .ctimeSec = 0, .ctimeNsec = 0
     }
-    return .Ok(result)
+    for (var i: usize = 0; i < inputs.absent.len(); i++) {
+      try self.sources.remember(inputs.absent.asSlice()[i].asBytes(), missing)
+    }
+    return .Ok(true)
   }
 
   /// Stages a unit's watched input stats and encoded direct/LLVM fragments (plus optional `-g`
@@ -2187,7 +2817,7 @@ impl PersistCache {
     self: &mut Self,
     fragKey: Key128,
     isTimeDependent: bool,
-    watchedPaths: &[ByteBuf],
+    inputs: &UnitInputs,
     encodedA64: &[u8],
     encodedX86: &[u8],
     encodedDwarf: &[u8],
@@ -2202,17 +2832,19 @@ impl PersistCache {
       return .Ok(true)
     }
     var a = self._alloc
-    var batch = StatBatch.new(a)
-    // Nine fixed u32 fields, then the path, file and local name records.
-    var size = 41 + linkRecord.len + encodedA64.len + encodedX86.len + encodedDwarf.len + encodedLlvm.len + stderrBytes.len
-    for (var j: usize = 0; j < watchedPaths.len; j++) {
-      if (watchedPaths[j].len() != 0) { size += 38 + watchedPaths[j].len() }
-    }
+    // Twelve fixed u32 fields, then the path, file and local name records.
+    var size = 64 + linkRecord.len + encodedA64.len + encodedX86.len + encodedDwarf.len + encodedLlvm.len + stderrBytes.len
+    for (var j: usize = 0; j < inputs.files.len(); j++) { size += 60 + inputs.files.asSlice()[j].path.len() }
+    for (var j: usize = 0; j < inputs.absent.len(); j++) { size += 6 + inputs.absent.asSlice()[j].len() }
+    size += inputs.sites.len()
     for (var j: usize = 0; j < llvmFiles.len; j++) { size += 4 + llvmFiles[j].len() }
     for (var j: usize = 0; j < localSymbols.len; j++) { size += 4 + localSymbols[j].len() }
     var enc = try ByteBuf.withCapacity(a, size)
     _ = try pushU32(&mut enc, MAGIC_FRAG)
-    _ = try pushWatchList(&mut enc, &mut batch, watchedPaths)
+    // In front, for `keptRecord`.
+    _ = try pushBytes(&mut enc, linkRecord)
+    if (try pushInputs(&mut enc, a, inputs, &mut self.sources, self.opened)) { self.isOutdated = true }
+    try self.watchAbsent(inputs)
     _ = try pushBytes(&mut enc, encodedA64)
     _ = try pushBytes(&mut enc, encodedX86)
     _ = try pushBytes(&mut enc, encodedDwarf)
@@ -2231,7 +2863,6 @@ impl PersistCache {
     }
     _ = try pushBytes(&mut enc, stderrBytes)
     _ = try pushU8(&mut enc, leafMode == LeafMode.Full ? 1u8 : (leafMode == LeafMode.Caller ? 2u8 : 0u8))
-    _ = try pushBytes(&mut enc, linkRecord)
 
     var stored = false
     match &mut self.disk {
@@ -2269,10 +2900,11 @@ impl PersistCache {
   ) -> Result<bool, AllocError> {
     var emptyLlvm: &[u8] = { .ptr = nullptr, .len = 0 }
     var noFiles: &[ByteBuf] = { .ptr = nullptr, .len = 0 }
+    var inputs = try UnitInputs.fromPaths(self._alloc, watchedPaths)
     return self.storeUnitFragment(
       fragKey,
       isTimeDependent,
-      watchedPaths,
+      &inputs,
       encodedA64,
       encodedX86,
       encodedDwarf,
@@ -2432,11 +3064,12 @@ test "c.persist_cache disabled handle, L1-L4 wire roundtrip, worker mergeStaged,
       .diagnostics = Vec<StoredDiagnostic>.new(a),
       .debugRows = Vec<TemplateDebugRow>.new(a),
       .localPlaces = places,
+      .locals = expectOk(ByteBuf.fromStr(a, "locals")),
       .reconcileFacts = BodyReconcileFacts {
         .funcName = expectOk(ByteBuf.fromStr(a, "fn_a")),
         .isInline = true,
         .hasStaticStorage = false,
-        .hasBlockExterns = true,
+        .mustParse = true,
         .addressTaken = false,
         .usesModifiableStaticLocal = false,
         .usesInternalLinkageRef = true,
@@ -2462,14 +3095,14 @@ test "c.persist_cache disabled handle, L1-L4 wire roundtrip, worker mergeStaged,
     _ = expectOk(idents2.intern("shift_all_ids"))
 
     // Verify L1 clean + spliced decode and re-interning.
-    var decCleanOpt = expectOk(pc2.loadTokenFile(srcClean, hashClean, Tok.DIALECT_C23, &mut idents2))
+    var decCleanOpt = expectOk(pc2.loadTokenFile(a, srcClean, hashClean, Tok.DIALECT_C23, &mut idents2))
     var decClean = expectSome<TokenFile>(decCleanOpt)
     expectEqual<u32>(decClean.includeGuard, expectSome<u32>(idents2.lookup("DEMO_H")))
     expectTrue(decClean.lexDiags.len() > 0)
     expectEqual<u8>(decClean.tokens.asSlice()[0].kind, Tok.TK_HASH)
     expectTrue(decClean.branchEndif.asSlice()[0] != ~0u32)
 
-    var decSpliceOpt = expectOk(pc2.loadTokenFile(srcSplice, hashSplice, Tok.DIALECT_C23, &mut idents2))
+    var decSpliceOpt = expectOk(pc2.loadTokenFile(a, srcSplice, hashSplice, Tok.DIALECT_C23, &mut idents2))
     var decSplice = expectSome<TokenFile>(decSpliceOpt)
     expectEqual<u32>(decSplice.tokenLines.asSlice()[0], 100000)
     expectEqual<u32>(decSplice.tokenCols.asSlice()[0], 70000)
@@ -2477,7 +3110,7 @@ test "c.persist_cache disabled handle, L1-L4 wire roundtrip, worker mergeStaged,
     expectEqual<u64>(pc2.counters.l1Hits, 2)
 
     // Wrong dialect misses.
-    expectNone<TokenFile>(expectOk(pc2.loadTokenFile(srcClean, hashClean, Tok.DIALECT_GNU11, &mut idents2)))
+    expectNone<TokenFile>(expectOk(pc2.loadTokenFile(a, srcClean, hashClean, Tok.DIALECT_GNU11, &mut idents2)))
 
     // Verify L2 hit & time-dependent miss.
     var decInc = expectSome<IncludeDiskSummary>(expectOk(pc2.loadIncludeSummary(hashClean, modeHash)))
@@ -2528,6 +3161,7 @@ test "c.persist_cache disabled handle, L1-L4 wire roundtrip, worker mergeStaged,
     expectEqual<usize>(loadedTmpl.localPlaces.len(), 3)
     expectEqual<i32>(loadedTmpl.localPlaces.asSlice()[0], -16)
     expectEqual<i32>(loadedTmpl.localPlaces.asSlice()[2], -32)
+    expectTrue(loadedTmpl.locals.eqStr("locals"))
     expectEqual<usize>(loadedTmpl.localData.len(), 1)
     expectStrEqual(loadedTmpl.localData.asSlice()[0].bytes.asStr(), "fn_a")
 
@@ -2573,13 +3207,17 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
     outPaths.asSlice()
     ))
   const fragKey = Key128.hash("unit-frag-main")
+  var noObjects: &[LinkedObject] = { .ptr = nullptr, .len = 0 }
 
   {
+    // Files that changed a moment ago would not be trusted.
+    sleepNs(CLOCK_TICK_NS)
     var pc = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
     _ = expectOk(pc.recordNoOpBuild(
       buildKey,
       false,
       inPaths.asSlice(),
+      noObjects,
       outPaths.asSlice(),
       outArts.asSlice(),
       "warning: sample\n"
@@ -2600,10 +3238,26 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
       Key128.hash("noop-time-dependent"),
       true,
       inPaths.asSlice(),
+      noObjects,
       outPaths.asSlice(),
       outArts.asSlice(),
       "skip\n"
       ))
+    // An object that a compiler wrote while it was linked is not the one in the program.
+    const objects: [2]bool = { true, false }
+    for (var o: usize = 0; o < 2; o++) {
+      var read = expectOk(linkedObjects(a, outPaths.asSlice(), objects[o]))
+      _ = expectOk<bool, FsError>(fs.writeFile(a, outPath.asStr(), o == 0 ? "OBJ_BYTES_V22" : "OBJ_BYTES_V1"))
+      _ = expectOk(pc.recordNoOpBuild(
+        Key128.hash("noop-object-written-meanwhile"),
+        false,
+        inPaths.asSlice(),
+        read.asSlice(),
+        inPaths.asSlice(),
+        outArts.asSlice(),
+        ""
+        ))
+    }
     expectEqual<u64>(pc.counters.noopStores, 2)
     _ = expectOk(pc.flush())
   }
@@ -2611,8 +3265,8 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
   // Reopen: clean hit on both no-op build and unit fragment.
   {
     var pc2 = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
-    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(Key128.hash("noop-time-dependent"))))
-    var err1 = expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)))
+    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(Key128.hash("noop-time-dependent"), true)))
+    var err1 = expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey, true)))
     expectStrEqual(err1.asStr(), "warning: sample\n")
 
     var frag1 = expectSome<CachedUnitFragment>(expectOk(pc2.tryLoadUnitFragment(fragKey)))
@@ -2622,20 +3276,123 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
     expectEqual<usize>(frag1.localSymbols.len(), 1)
     expectStrEqual(frag1.localSymbols.asSlice()[0].asStr(), "static_helper")
     expectStrEqual(frag1.stderrBytes.asStr(), "frag-warn\n")
-    expectEqual<usize>(frag1.watchedPaths.len(), 1)
-    expectStrEqual(frag1.watchedPaths.asSlice()[0].asStr(), inPath.asStr())
+    expectEqual<usize>(frag1.inputs.files.len(), 1)
+    expectStrEqual(frag1.inputs.files.asSlice()[0].path.asStr(), inPath.asStr())
 
     // Remove output file -> tryNoOpHit restores it from DiskCache!
     _ = expectOk<bool, FsError>(fs.removeFile(a, outPath.asStr()))
     expectFalse(fs.exists(a, outPath.asStr()))
-    var err2 = expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)))
+    var err2 = expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey, true)))
     expectStrEqual(err2.asStr(), "warning: sample\n")
     var restored = expectOk<ByteBuf, FsError>(fs.readFile(a, outPath.asStr()))
     expectStrEqual(restored.asStr(), "OBJ_BYTES_V1")
 
     // Mutate watched input file -> both no-op and unit fragment must miss!
     _ = expectOk<bool, FsError>(fs.writeFile(a, inPath.asStr(), "int main(void) { return 42; }\n"))
-    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)))
+    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey, true)))
     expectNone<CachedUnitFragment>(expectOk(pc2.tryLoadUnitFragment(fragKey)))
   }
+}
+
+test "c.persist_cache only the places of tokens change with a comment, also with one before the first token" {
+  var a = testAlloc()
+  var idents = expectOk(IdentTable.new(a))
+  const texts: [3]str = { "int f(int);\n", "// new\nint f(int);\n", "int f (int);\n" }
+  var digests: [3]ContentHash = {}
+  for (var i: usize = 0; i < 3; i++) {
+    var file = expectOk(TokenFile.lex(a, texts[i], ContentHash.of(texts[i]), Tok.DIALECT_C23, &mut idents))
+    var places = expectOk(tokenPlaces(a, &file))
+    digests[i] = places.digest
+  }
+  expectTrue(ContentHash.equals(digests[0], digests[1]))
+  // A macro can make a space part of a string.
+  expectFalse(ContentHash.equals(digests[0], digests[2]))
+}
+
+test "c.persist_cache a header that appears during a build is found by the next one" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var cacheDir = expectOk(td.join("cache"))
+  var main = expectOk(td.join("main.c"))
+  var first = expectOk(td.join("first"))
+  var header = expectOk(path_mod.join(a, first.asStr(), "h.h"))
+  _ = expectOk<bool, FsError>(fs.writeFile(a, main.asStr(), "#include <h.h>\n"))
+  _ = expectOk<bool, FsError>(fs.mkdirAll(a, first.asStr()))
+  const unitKey = Key128.hash("unit")
+  const buildKey = Key128.hash("build")
+  var watched = Vec<ByteBuf>.new(a)
+  _ = expectOk(watched.push(expectOk(ByteBuf.fromSlice(a, first.asBytes()))))
+  // The unit found another `h.h`, further on. This one appears before the unit is stored, then before
+  // the build is, then not at all, and then before a build is recorded that has the unit from the cache.
+  for (var step: usize = 0; step < 4; step++) {
+    if (fs.exists(a, header.asStr())) { _ = expectOk<bool, FsError>(fs.removeFile(a, header.asStr())) }
+    var pc = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+    var inputs = expectOk(UnitInputs.fromPaths(a, watched.asSlice()))
+    inputs.absentKnown = true
+    _ = expectOk(inputs.absent.push(expectOk(ByteBuf.fromSlice(a, header.asBytes()))))
+    if (step == 0) { _ = expectOk<bool, FsError>(fs.writeFile(a, header.asStr(), "int h;\n")) }
+    var none: &[ByteBuf] = { .ptr = nullptr, .len = 0 }
+    if (step == 3) {
+      _ = expectOk(pc.watch(&inputs))
+    } else {
+      _ = expectOk(pc.storeUnitFragment(unitKey, false, &inputs, "", "X86", "", "", LeafMode.Disabled, "", none, none, ""))
+    }
+    if (step == 1 || step == 3) { _ = expectOk<bool, FsError>(fs.writeFile(a, header.asStr(), "int h;\n")) }
+    var noObjects: &[LinkedObject] = { .ptr = nullptr, .len = 0 }
+    _ = expectOk(pc.recordNoOpBuild(buildKey, false, watched.asSlice(), noObjects, none, none, ""))
+    _ = expectOk(pc.flush())
+
+    var next = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+    const same = step == 2
+    if (same) {
+      _ = expectSome<ByteBuf>(expectOk(next.tryNoOpHit(buildKey, true)))
+      _ = expectSome<CachedUnitFragment>(expectOk(next.tryLoadUnitFragment(unitKey)))
+    } else {
+      expectNone<ByteBuf>(expectOk(next.tryNoOpHit(buildKey, true)))
+      expectNone<CachedUnitFragment>(expectOk(next.tryLoadUnitFragment(unitKey)))
+    }
+  }
+}
+
+test "c.persist_cache a file that changes after its unit is taken from the cache is compiled by the next build" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var cacheDir = expectOk(td.join("cache"))
+  var main = expectOk(td.join("main.c"))
+  _ = expectOk<bool, FsError>(fs.writeFile(a, main.asStr(), "int a;\n"))
+  var watched = Vec<ByteBuf>.new(a)
+  _ = expectOk(watched.push(expectOk(ByteBuf.fromSlice(a, main.asBytes()))))
+  var none: &[ByteBuf] = { .ptr = nullptr, .len = 0 }
+  // Files that changed a moment ago would not be trusted.
+  sleepNs(CLOCK_TICK_NS)
+  var pc = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+  const unitKey = Key128.hash("unit")
+  _ = expectOk(pc.recordUnitFragment(unitKey, false, watched.asSlice(), "", "X86", "", none, ""))
+  _ = expectOk(pc.flush())
+  pc = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+  var stats = UnitInputStats.new(a, false)
+  var unit = expectSome<CachedUnitFragment>(expectOk(pc.tryLoadUnitFragmentInBatch(unitKey, &mut stats, true)))
+  expectTrue(unit.changed.isEmpty())
+  _ = expectOk(pc.watch(&unit.inputs))
+  _ = expectOk<bool, FsError>(fs.writeFile(a, main.asStr(), "int other;\n"))
+  var noObjects: &[LinkedObject] = { .ptr = nullptr, .len = 0 }
+  _ = expectOk(pc.recordNoOpBuild(Key128.hash("build"), false, watched.asSlice(), noObjects, none, none, ""))
+  _ = expectOk(pc.flush())
+  var next = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+  expectNone<ByteBuf>(expectOk(next.tryNoOpHit(Key128.hash("build"), true)))
+}
+
+test "c.persist_cache an input that changed just before the build gets a stamp that never fits" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var main = expectOk(td.join("main.c"))
+  _ = expectOk<bool, FsError>(fs.writeFile(a, main.asStr(), "int a;\n"))
+  var batch = StatBatch.new(a)
+  const live = expectOk(batch.stat(main.asBytes()))
+  const changed = @cast<u64>(live.ctimeSec) * 1000000000 + @cast<u64>(@cast<u32>(live.ctimeNsec))
+  expectFalse(sameStatEntry(live, recordable(live, changed)))
+  expectFalse(sameStatEntry(live, recordable(live, changed + CLOCK_TICK_NS - 1)))
+  expectTrue(sameStatEntry(live, recordable(live, changed + CLOCK_TICK_NS)))
+  const gone = expectOk(batch.stat(expectOk(td.join("none.c")).asBytes()))
+  expectTrue(sameStatEntry(gone, recordable(gone, 0)))
 }
