@@ -12,7 +12,7 @@ import std.mem.system { makeSystemAllocator }
 
 fn main() -> i32 {
   var sys = makeSystemAllocator()
-  var a = AllocRef.from(&mut sys)
+  var a = sys.allocRef()
   var tables: Dictionaries = {}
   tables.thai = thai.dictionary()
   var offsets = Vec<usize>.new(a)

@@ -10,7 +10,7 @@ import std.mem.system { SystemAllocator }
 
 fn main() -> i32 {
   var sys = SystemAllocator.new()
-  var a = AllocRef.from(&mut sys)
+  var a = sys.allocRef()
   var page = match markdown.renderOwnedWithHeadingIds(a, "# Hello\n\nSee [the guide](/guide).") {
     .Ok(buf) => buf,
     .Err(_) => { return 1 },

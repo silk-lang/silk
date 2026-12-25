@@ -11,7 +11,7 @@ import std.io
 
 fn main() -> i32 {
   var sys = SystemAllocator.new()
-  var a = sys.syncAllocRef().asAllocRef()
+  var a = sys.allocRef()
   var url = match international.toAscii(a, "https://bücher.example/π") {
     .Ok(s) => s, .Err(_) => { return 1 },
   }
