@@ -453,6 +453,7 @@ impl<A: Step> Iterator for RangeFromIter<A> {
     type Item = A;
 
     #[inline]
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     fn next(&mut self) -> Option<A> {
         if self.exhausted {
             self.start = A::forward(self.start.clone(), 1);
@@ -472,6 +473,7 @@ impl<A: Step> Iterator for RangeFromIter<A> {
     }
 
     #[inline]
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     fn nth(&mut self, n: usize) -> Option<A> {
         if n > 0 {
             let skipped = if self.exhausted { n + 1 } else { n };
