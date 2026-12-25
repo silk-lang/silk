@@ -1,5 +1,6 @@
 //! Silk command-line driver. Discovers modules, checks and lowers the graph, and links the selected target.
 import backend.bitcode as bitcode_mod
+import backend.fragment_encoding { mayRepeat }
 import backend.ssa_data { DataObject, LoweredFunction }
 import backend.ssa_pipeline { Level }
 import backend.wasm_inline as WI
@@ -12,6 +13,7 @@ import c.llvm_codegen as CLLVM
 import c.loc as Loc
 import c.optimized_cache as OC
 import c.options { CcFpContract as CFpContract, CcOptLevel as COptLevel, CcOptions as COptions }
+import c.pragma_state { visibilityTag }
 import c.predefs as Predefs
 import c.predefs { PpFeatureFlags, PpMode }
 import c.preprocessor as PP
@@ -86,6 +88,7 @@ import lang.project_session as ProjectSession
 import lang.token_stream as TS
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
+import semantic.intern_index { InternIndex, NO_ENTRY }
 import semantic.target { Id as TargetId, Target as SemTarget }
 import std.collections.bytes { ByteBuf }
 import std.collections.slice as slice
@@ -261,6 +264,8 @@ pub fn featuresFromOptions(opts: &CcOptions) -> PpFeatureFlags {
     .noVla = opts.noVla,
     .fpContract = fpc,
     .fenvAccess = opts.fenvAccess,
+    .visibility = opts.visibility,
+    .commonSymbols = opts.commonSymbols,
   }
   return flags
 }
@@ -1002,6 +1007,37 @@ fn buildLlvmNativeLinkInputs(
   return .Ok(linkInputs)
 }
 
+// Appends the error for the first name that two of the units define strongly. Returns whether there
+// is one.
+fn reportRepeated(a: AllocRef, errors: &mut ByteBuf, units: &[ByteBuf], unitNames: &[ByteBuf]) -> Result<bool, AllocError> {
+  var index = InternIndex.new(a)
+  var names = Vec<str>.new(a)
+  var ends = Vec<usize>.new(a)
+  for (var u: usize = 0; u < units.len; u++) {
+    const start = names.len()
+    try bitcode_mod.strongDefinitions(units[u].asBytes(), &mut names)
+    try ends.push(names.len())
+    for (var i = start; i < names.len(); i++) {
+      const name = names.asSlice()[i]
+      const hash = InternIndex.hashBytes(0, name)
+      var found = index.first(hash)
+      _ = try index.record(hash)
+      while (found != NO_ENTRY && (found >= start || !sameBytes(names.asSlice()[found], name))) { found = index.after(found) }
+      if (found == NO_ENTRY || mayRepeat(name)) { continue }
+      var first: usize = 0
+      while (ends.asSlice()[first] <= found) { first++ }
+      const none: str = "a C source"
+      const text = try elf_link.repeatedMessage(a, name, first < unitNames.len ? unitNames[first].asBytes() : none,
+        u < unitNames.len ? unitNames[u].asBytes() : none)
+      try errors.pushStr("silk: link failed: ")
+      try errors.pushBytes(text.asBytes())
+      try errors.push('\n')
+      return .Ok(true)
+    }
+  }
+  return .Ok(false)
+}
+
 fn runLlvmBackend<'a>(
   a: AllocRef,
   build: LlvmBuild<'a>,
@@ -1070,10 +1106,9 @@ fn runLlvmBackend<'a>(
         return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
       },
     }
-    // Additional compiler runtime units follow the user's source fragments.
     var i: usize = 0
-    while (i < sourceCount) {
-      if (!sameBytes(fragSlice[i].asBytes(), freshFragments.asSlice()[i].asBytes())) {
+    while (i < fragSlice.len) {
+      if (freshFragments.len() != fragSlice.len || !sameBytes(fragSlice[i].asBytes(), freshFragments.asSlice()[i].asBytes())) {
         try errOut.pushStr("silk: differential mismatch: cached vs uncached LLVM bitcode differ: ")
         try errOut.pushBytes(build.inputs[i].asBytes())
         try errOut.push('\n')
@@ -1081,6 +1116,11 @@ fn runLlvmBackend<'a>(
       }
       i = i + 1
     }
+  }
+  // The linker reports a name with two strong definitions, unless they come to it in one object.
+  if (usePrefixed && !LLVM.isWasm(target) && !NLI.allowsRepeated(opts.linkerArgs.asSlice())
+    && (try reportRepeated(a, &mut errOut, fragSlice, unitNames.asSlice()))) {
+    return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
   }
   if (LLVM.isWasm(target) && !fullLto) {
     _ = try bitcode_mod.resolveWasmFunctionAddresses(a, fragSlice)
@@ -1592,7 +1632,10 @@ fn computeUnitFlagsHash(
   if (feats.noComplex) { featBits = featBits | 16 }
   if (feats.noVla) { featBits = featBits | 32 }
   if (feats.fenvAccess) { featBits = featBits | 64 }
+  if (feats.commonSymbols) { featBits = featBits | 128 }
   stream.appendByte(featBits)
+  stream.appendByte(visibilityTag(feats.visibility))
+  stream.appendByte(match opts.charSigned { .Some(signedChar) => signedChar ? 1u8 : 2u8, .None => 0u8 })
   stream.appendByte(feats.fpContract)
   stream.appendByte(opts.debugLevel)
   var warnBits: u8 = 0
@@ -2494,8 +2537,10 @@ pub fn compileCInputs(
   return .Ok(true)
 }
 
-/// Compiles the source of the runtime `bit` ([`bitcode_mod.runtimeDemandBit`]) into `units`. Tells whether it was found.
-fn compileRuntime(b: BuildCtx, predefs: &[u8], bit: u8, units: &mut Vec<CompiledUnit>, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+/// Compiles the source of the runtime `bit` ([`bitcode_mod.runtimeDemandBit`]) into `units`. Tells whether it is
+/// there. A target can lack a type that the source needs. Its messages speak of code that is not the user's, so
+/// none is kept: the program does without the unit, and the linker names what is missing.
+fn compileRuntime(b: BuildCtx, predefs: &[u8], bit: u8, units: &mut Vec<CompiledUnit>) -> Result<bool, AllocError> {
   const a = b.alloc
   const name: &[u8] = match bit {
     1 => "rt_atomic.c",
@@ -2510,7 +2555,8 @@ fn compileRuntime(b: BuildCtx, predefs: &[u8], bit: u8, units: &mut Vec<Compiled
     var paths = Vec<ByteBuf>.new(a)
     try paths.push(path)
     var disabled = PersistCache.disabled(a)
-    return compileCInputs(b, &mut disabled, predefs, paths.asSlice(), true, units, errors)
+    var ignored = ByteBuf.new(a)
+    return compileCInputs(b, &mut disabled, predefs, paths.asSlice(), true, units, &mut ignored)
   }
   return .Ok(false)
 }
@@ -2530,7 +2576,7 @@ fn yieldToProgram(a: AllocRef, units: &mut Vec<CompiledUnit>, at: usize) -> Resu
 
 /// Adds the runtimes that `units` and the objects need (`called`, bits of [`bitcode_mod.runtimeDemandBit`]).
 /// A runtime can need another one. What the program defines itself wins over the same name in a runtime.
-fn addRuntimes(b: BuildCtx, predefs: &[u8], called: u8, units: &mut Vec<CompiledUnit>, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+fn addRuntimes(b: BuildCtx, predefs: &[u8], called: u8, units: &mut Vec<CompiledUnit>) -> Result<bool, AllocError> {
   var tried: u8 = 0
   while (true) {
     const demand = RT.scanUnitsRuntimeDemand(units.asSlice())
@@ -2538,10 +2584,8 @@ fn addRuntimes(b: BuildCtx, predefs: &[u8], called: u8, units: &mut Vec<Compiled
     if (needed == 0) { return .Ok(true) }
     const bit = needed & (~needed + 1)
     tried |= bit
-    const before = errors.len()
     const own = units.len()
-    if (!(try compileRuntime(b, predefs, bit, units, errors)) && errors.len() != before) { return .Ok(false) }
-    if (units.len() > own) { try yieldToProgram(b.alloc, units, own) }
+    if (try compileRuntime(b, predefs, bit, units)) { try yieldToProgram(b.alloc, units, own) }
   }
 }
 
@@ -4214,31 +4258,27 @@ fn buildModules(
 
 // Compile the integer helpers last because the decimal and floating-point
 // runtimes can introduce additional 128-bit arithmetic.
-fn addDirectRuntime(b: BuildCtx, predefs: &[u8], units: &mut Vec<CompiledUnit>, errors: &mut ByteBuf) -> Result<bool, AllocError> {
-  const a = b.alloc
-  var names: [4]&[u8] = { "rt_atomic.c", "rt_decimal.c", "rt_float.c", "rt_int.c" }
-  var i: usize = 0
-  while (i < 4) {
-    var need = match i {
+fn addDirectRuntime(b: BuildCtx, predefs: &[u8], units: &mut Vec<CompiledUnit>) -> Result<bool, AllocError> {
+  for (var i: u8 = 0; i < 4; i++) {
+    const need = match i {
       0 => CU.a64UnitsNeedAtomicRt(units.asSlice()),
       1 => CU.a64UnitsNeedDecimalRt(units.asSlice()),
       2 => CU.a64UnitsNeedFloatRt(units.asSlice()),
       _ => CU.a64UnitsNeedIntRt(units.asSlice()),
     }
-    if (need) {
-      var source = try CU.findRuntimeSource(a, b.workingDir, names[i])
-      if (Type.isVariant(&source, .None) && b.exeDir.len > 0) {
-        source = try CU.findRuntimeSource(a, b.exeDir, names[i])
-      }
-      if let .Some(path) = source {
-        var paths = Vec<ByteBuf>.new(a)
-        try paths.push(path)
-        var disabled = PersistCache.disabled(b.alloc)
-        if (!(try compileCInputs(b, &mut disabled, predefs, paths.asSlice(), true, units, errors))) { return .Ok(false) }
-      }
-    }
-    i = i + 1
+    if (need) { try compileRuntime(b, predefs, 1u8 << i, units) }
   }
+  return .Ok(true)
+}
+
+/// Adds to the `units` of a link the runtimes they need. The units that `--differential` compiles again take the
+/// same way.
+fn addLinkRuntimes(b: BuildCtx, predefs: &[u8], linkInputs: &[NativeLinkInput], units: &mut Vec<CompiledUnit>) -> Result<bool, AllocError> {
+  if (b.cfg.backend == CU.UnitBackend.Llvm) {
+    return addRuntimes(b, predefs, try neededByObjects(b.alloc, linkInputs), units)
+  }
+  if (b.target.id() == TargetId.Aarch64AppleDarwin) { return addDirectRuntime(b, predefs, units) }
+  if (b.target.id() == TargetId.X8664UnknownLinuxGnu) { return addRuntimes(b, predefs, 0, units) }
   return .Ok(true)
 }
 
@@ -4319,7 +4359,6 @@ fn addDirectRuntimeRaw(
   predefs: &[u8],
   rawBuf: &mut ByteBuf,
   baseUnitIdx: usize,
-  errors: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
   const a = b.alloc
   var needAtomic = false
@@ -4327,38 +4366,17 @@ fn addDirectRuntimeRaw(
   var needFloat = false
   var needInt = false
   _ = try CU.rawA64FragmentsCheckDirectRt(a, rawBuf.asBytes(), &mut needAtomic, &mut needDecimal, &mut needFloat, &mut needInt)
-  var needs: [4]bool = { needAtomic, needDecimal, needFloat, needInt }
-  var names: [4]&[u8] = { "rt_atomic.c", "rt_decimal.c", "rt_float.c", "rt_int.c" }
+  const needs: [4]bool = { needAtomic, needDecimal, needFloat, needInt }
   var nextIdx = baseUnitIdx
   var rtUnits = Vec<CompiledUnit>.new(a)
-  var i: usize = 0
-  while (i < 4) {
-    var need = needs[i]
-    if (i == 3 && !need && rtUnits.len() > 0) {
-      need = CU.a64UnitsNeedIntRt(rtUnits.asSlice())
-    }
-    if (need) {
-      var source = try CU.findRuntimeSource(a, b.workingDir, names[i])
-      if (Type.isVariant(&source, .None) && b.exeDir.len > 0) {
-        source = try CU.findRuntimeSource(a, b.exeDir, names[i])
-      }
-      if let .Some(path) = source {
-        var paths = Vec<ByteBuf>.new(a)
-        try paths.push(path)
-        var before = rtUnits.len()
-        var disabled = PersistCache.disabled(b.alloc)
-        if (!(try compileCInputs(b, &mut disabled, predefs, paths.asSlice(), true, &mut rtUnits, errors))) { return .Ok(false) }
-        while (before < rtUnits.len()) {
-          var cu = &mut rtUnits.asMutSlice()[before]
-          try CU.qualifyA64LocalSymbols(a, &mut cu.a64Fragment, cu.localSymbols.asSlice(), nextIdx)
-          var enc = try cu.a64Fragment.encode()
-          try rawBuf.pushBytes(enc.asBytes())
-          nextIdx = nextIdx + 1
-          before = before + 1
-        }
-      }
-    }
-    i = i + 1
+  for (var i: usize = 0; i < 4; i++) {
+    if (!needs[i] && !(i == 3 && rtUnits.len() > 0 && CU.a64UnitsNeedIntRt(rtUnits.asSlice()))) { continue }
+    if (!(try compileRuntime(b, predefs, 1u8 << @cast<u8>(i), &mut rtUnits))) { continue }
+    var cu = &mut rtUnits.asMutSlice()[rtUnits.len() - 1]
+    try CU.qualifyA64LocalSymbols(a, &mut cu.a64Fragment, cu.localSymbols.asSlice(), nextIdx)
+    var enc = try cu.a64Fragment.encode()
+    try rawBuf.pushBytes(enc.asBytes())
+    nextIdx = nextIdx + 1
   }
   return .Ok(true)
 }
@@ -4373,9 +4391,7 @@ fn missingRuntime(b: BuildCtx, predefs: &[u8], detail: &[u8], tried: &mut u8, un
   if (bit == 0 || (*tried & bit) != 0) { return .Ok(.None) }
   *tried |= bit
   var units = Vec<CompiledUnit>.new(a)
-  // The failed link is the better message.
-  var ignored = ByteBuf.new(a)
-  if (!(try compileRuntime(b, predefs, bit, &mut units, &mut ignored)) || units.isEmpty()) { return .Ok(.None) }
+  if (!(try compileRuntime(b, predefs, bit, &mut units))) { return .Ok(.None) }
   var cu = &mut units.asMutSlice()[0]
   try CU.qualifyX86LocalSymbols(a, &mut cu.x86Fragment, cu.localSymbols.asSlice(), unitIdx)
   return .Ok(.Some(try cu.x86Fragment.encode()))
@@ -4484,9 +4500,7 @@ fn linkDirectStream(
     nextRtIdx = nextRtIdx + 1
   }
 
-  if (isA64 && !(try addDirectRuntimeRaw(b, predefs, &mut rawBuf, nextRtIdx, &mut errors))) {
-    return .Ok(failBuild(a, errors))
-  }
+  if (isA64) { try addDirectRuntimeRaw(b, predefs, &mut rawBuf, nextRtIdx) }
 
   var outPath = try resolvePlannedOutPath(a, opts, b.workingDir)
   var nostdlibFlag: &[u8] = "-nostdlib"
@@ -4805,6 +4819,15 @@ fn linkModules(
     if (opts.trace) { try appendLinkTrace(&mut errors, "direct wasm", linkStart, compStart, totalStart) }
     return .Ok(CcOutcome { .status = 0, .output = ByteBuf.new(a), .errors = errors })
   }
+  if (opts.action == CcAction.Link) {
+    try addLinkRuntimes(b, predefs, linkInputs.asSlice(), &mut units)
+    while (names.len() < units.len()) { try names.push(try ByteBuf.fromStr(a, "silk-runtime.c")) }
+    if (opts.differential) {
+      var clean = b
+      clean.fresh = true
+      try addLinkRuntimes(clean, predefs, linkInputs.asSlice(), &mut freshUnits)
+    }
+  }
   if (b.cfg.backend == CU.UnitBackend.Llvm) {
     var mode = PpMode.fromTargetWithFeatures(b.mode, b.target, b.hosted, featuresFromOptions(opts))
     var pp = try PpSession.makeWithMode(a, mode, false)
@@ -4824,12 +4847,6 @@ fn linkModules(
         try errors.pushStr("silk: missing entry interface for freestanding WebAssembly link\n")
         return .Ok(failBuild(a, errors))
       }
-    }
-    if (opts.action == CcAction.Link) {
-      const called = try neededByObjects(a, linkInputs.asSlice())
-      const own = units.len()
-      if (!(try addRuntimes(b, predefs, called, &mut units, &mut errors))) { return .Ok(failBuild(a, errors)) }
-      for (var i = own; i < units.len(); i++) { try names.push(try ByteBuf.fromSlice(a, "silk-runtime.c")) }
     }
     var build = LlvmBuild {
       .wasmInterfaces = mods.ifaces.asSlice()[start..start + count],
@@ -4856,19 +4873,6 @@ fn linkModules(
       _ = try appendLinkTrace(&mut outcome.errors, "llvm", linkStart, compStart, totalStart)
     }
     return .Ok(outcome)
-  }
-  if (opts.action == CcAction.Link && b.target.id() == TargetId.Aarch64AppleDarwin
-    && !(try addDirectRuntime(b, predefs, &mut units, &mut errors))) {
-    return .Ok(failBuild(a, errors))
-  }
-  if (opts.action == CcAction.Link && b.target.id() == TargetId.X8664UnknownLinuxGnu
-    && !(try addRuntimes(b, predefs, 0, &mut units, &mut errors))) {
-    return .Ok(failBuild(a, errors))
-  }
-  if (opts.differential && opts.action == CcAction.Link && b.target.id() == TargetId.Aarch64AppleDarwin) {
-    var clean = b
-    clean.fresh = true
-    if (!(try addDirectRuntime(clean, predefs, &mut freshUnits, &mut errors))) { return .Ok(failBuild(a, errors)) }
   }
   var ok = try emitDirectCompileOutputs(a, opts, b.target, b.workingDir, b.hosted, CU.ssaOptLevel(opts.optLevel),
     names.asSlice(), linkInputs.asSlice(), sdk.asBytes(), &mut units, &mut freshUnits, &mut errors)
@@ -5398,7 +5402,7 @@ fn runSilkCompileCommand(
   semanticFlags.appendWord(flags.low, 8)
   semanticFlags.appendWord(@cast<u64>(opts.optLevel), 4)
   semanticFlags.appendByte(hosted ? 1 : 0)
-  semanticFlags.appendStr("aggregate-lowering-v40")
+  semanticFlags.appendStr("aggregate-lowering-v41")
   if (level.isSpeed()) { semanticFlags.appendStr("static-copy-expansion-v1") }
   if (level == Level.O0) { semanticFlags.appendStr("silk-statement-branches-v1") }
   if (useLlvm && opts.optLevel == CcOptLevel.O0) { semanticFlags.appendStr("llvm-fast-selection-v2") }
@@ -5533,6 +5537,8 @@ fn replayOptions(a: AllocRef, opts: &mut CcOptions) -> COptions {
   replay.noComplex = opts.noComplex
   replay.noVla = opts.noVla
   replay.fenvAccess = opts.fenvAccess
+  replay.visibility = opts.visibility
+  replay.commonSymbols = opts.commonSymbols
   replay.noStdInc = opts.noStdInc
   replay.inhibitLineMarkers = opts.inhibitLineMarkers
   replay.suppressWarnings = opts.suppressWarnings
@@ -5605,6 +5611,7 @@ pub fn runWith(
       },
     }
   }
+  if let .Some(signedChar) = opts.charSigned { resolvedTarget.plainCharSigned = signedChar }
 
   if (Type.isVariant(&opts.replayScript, .Some)) {
     var replay = replayOptions(a, &mut opts)
