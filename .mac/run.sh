@@ -2,7 +2,7 @@
 # Temporary: compares the compiler of this tree with main's on macOS.
 root=$PWD
 tools/build-stage0.sh > /dev/null 2>&1 || exit 1
-git fetch -q --depth 1 origin 27fa8c1f4f && git worktree add -q /tmp/old FETCH_HEAD || git worktree list
+git fetch -q --depth 1 origin 27fa8c1fe2a6d4c003944761872e04303bb7b663 && git worktree add -q /tmp/old FETCH_HEAD || git worktree list
 build() { # tree name
   cd $1; mkdir -p build/$2/bin build/$2/lib/silk build/$2/src/c build/stage0
   tools/build-stage1.sh $root/build/stage0/bin/silk build/$2/stage1 > /tmp/$2.log 2>&1 || { tail /tmp/$2.log; exit 1; }
