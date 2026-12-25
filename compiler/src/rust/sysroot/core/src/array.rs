@@ -85,7 +85,7 @@ pub const fn from_ref<T>(s: &T) -> &[T; 1] {
 
 /// Converts a mutable reference to `T` into a mutable slice of length 1 (without copying).
 #[inline(always)]
-pub fn from_mut<T>(s: &mut T) -> &mut [T; 1] {
+pub const fn from_mut<T>(s: &mut T) -> &mut [T; 1] {
     unsafe { &mut *(s as *mut T as *mut [T; 1]) }
 }
 
@@ -346,26 +346,41 @@ where
 
 #[cfg(silk_rustc)]
 impl<T, const N: usize> [T; N] {
+    /// Returns a slice containing the entire array.
     #[inline]
     pub const fn as_slice(&self) -> &[T] {
         self
     }
 
+    /// Returns a mutable slice containing the entire array.
     #[inline]
     pub const fn as_mut_slice(&mut self) -> &mut [T] {
         self
     }
 
+    /// Borrows each element and returns an array of references.
     #[inline]
-    pub fn each_ref(&self) -> [&T; N] {
-        let mut it = self.iter();
-        from_fn(|_| it.next().unwrap())
+    pub const fn each_ref(&self) -> [&T; N] {
+        let mut out = MaybeUninit::<&T>::uninit_array::<N>();
+        let mut i = 0usize;
+        while i < N {
+            out[i] = MaybeUninit::new(&self[i]);
+            i += 1;
+        }
+        unsafe { ptr::read(&out as *const [MaybeUninit<&T>; N] as *const [&T; N]) }
     }
 
+    /// Borrows each element mutably and returns an array of mutable references.
     #[inline]
-    pub fn each_mut(&mut self) -> [&mut T; N] {
-        let mut it = self.iter_mut();
-        from_fn(|_| it.next().unwrap())
+    pub const fn each_mut(&mut self) -> [&mut T; N] {
+        let mut out = MaybeUninit::<&mut T>::uninit_array::<N>();
+        let base = self as *mut [T; N] as *mut T;
+        let mut i = 0usize;
+        while i < N {
+            out[i] = MaybeUninit::new(unsafe { &mut *base.add(i) });
+            i += 1;
+        }
+        unsafe { ptr::read(&out as *const [MaybeUninit<&mut T>; N] as *const [&mut T; N]) }
     }
 
     #[inline]

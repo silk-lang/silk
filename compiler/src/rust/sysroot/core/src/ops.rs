@@ -658,7 +658,7 @@ mod lang_ops {
         #[inline]
         fn end_bound(&self) -> Bound<&T> {
             if self.exhausted {
-                Bound::Excluded(&self.start)
+                Bound::Excluded(&self.end)
             } else {
                 Bound::Included(&self.end)
             }
@@ -674,30 +674,6 @@ mod lang_ops {
         fn end_bound(&self) -> Bound<&T> {
             Bound::Included(&self.end)
         }
-    }
-
-    macro_rules! impl_ref_range_bounds {
-        ($($range:ty, $r:ident, $start:expr, $end:expr;)*) => {
-            $(impl<T> RangeBounds<T> for $range {
-                #[inline]
-                fn start_bound(&self) -> Bound<&T> {
-                    let $r = self;
-                    $start
-                }
-                #[inline]
-                fn end_bound(&self) -> Bound<&T> {
-                    let $r = self;
-                    $end
-                }
-            })*
-        };
-    }
-    impl_ref_range_bounds! {
-        Range<&T>, r, Bound::Included(r.start), Bound::Excluded(r.end);
-        RangeFrom<&T>, r, Bound::Included(r.start), Bound::Unbounded;
-        RangeTo<&T>, _r, Bound::Unbounded, Bound::Excluded(_r.end);
-        RangeInclusive<&T>, r, Bound::Included(r.start), Bound::Included(r.end);
-        RangeToInclusive<&T>, _r, Bound::Unbounded, Bound::Included(_r.end);
     }
 
     impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
@@ -721,14 +697,75 @@ mod lang_ops {
             self.1
         }
     }
+
+    impl<'a, T> RangeBounds<T> for Range<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Included(self.start)
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Excluded(self.end)
+        }
+    }
+
+    impl<'a, T> RangeBounds<T> for RangeFrom<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Included(self.start)
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Unbounded
+        }
+    }
+
+    impl<'a, T> RangeBounds<T> for RangeTo<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Unbounded
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Excluded(self.end)
+        }
+    }
+
+    impl<'a, T> RangeBounds<T> for RangeInclusive<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Included(self.start)
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Included(self.end)
+        }
+    }
+
+    impl<'a, T> RangeBounds<T> for RangeToInclusive<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Unbounded
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Included(self.end)
+        }
+    }
+
+    /// The ranges with exactly one bound.
+    pub trait OneSidedRange<T>: RangeBounds<T> {}
+    impl<T> OneSidedRange<T> for RangeTo<T> {}
+    impl<T> OneSidedRange<T> for RangeFrom<T> {}
+    impl<T> OneSidedRange<T> for RangeToInclusive<T> {}
 }
 
 #[cfg(silk_rustc)]
 pub use lang_ops::{
     Add, AddAssign, AsyncFn, AsyncFnMut, AsyncFnOnce, BitAnd, BitAndAssign, BitOr, BitOrAssign,
     BitXor, BitXorAssign, Bound, CoerceUnsized, Deref, DerefMut, DispatchFromDyn, Div, DivAssign,
-    Drop, Fn, FnMut, FnOnce, Index, IndexMut, Mul, MulAssign, Neg, Not, Range, RangeBounds,
-    RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Receiver, Rem, RemAssign, Shl,
+    Drop, Fn, FnMut, FnOnce, Index, IndexMut, Mul, MulAssign, Neg, Not, OneSidedRange, Range,
+    RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Receiver, Rem, RemAssign, Shl,
     ShlAssign, Shr, ShrAssign, Sub, SubAssign,
 };
 
@@ -739,6 +776,9 @@ pub use ::core::ops::{
     Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Rem,
     RemAssign, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
 };
+
+#[cfg(not(silk_rustc))]
+pub trait OneSidedRange<T>: RangeBounds<T> {}
 
 #[cfg(not(silk_rustc))]
 pub trait CoerceUnsized<T: ?Sized> {}
@@ -784,6 +824,24 @@ impl<B, C> ControlFlow<B, C> {
         }
     }
 
+    #[inline]
+    pub fn break_ok(self) -> Result<B, C> {
+        match self {
+            ControlFlow::Continue(c) => Err(c),
+            ControlFlow::Break(b) => Ok(b),
+        }
+    }
+
+    /// The value of `Continue` as `Ok`, or of `Break` as `Err`.
+    #[inline]
+    pub fn continue_ok(self) -> Result<C, B> {
+        match self {
+            ControlFlow::Continue(c) => Ok(c),
+            ControlFlow::Break(b) => Err(b),
+        }
+    }
+
+    /// The value of `Break`, if any.
     #[inline]
     pub fn break_value(self) -> Option<B> {
         match self {

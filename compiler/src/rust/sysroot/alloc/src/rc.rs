@@ -452,7 +452,7 @@ impl<T> From<Vec<T>> for Rc<[T]> {
 
 impl<T> Weak<T> {
     #[inline]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             ptr: dangling_rc_box(),
         }

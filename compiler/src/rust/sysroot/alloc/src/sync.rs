@@ -494,7 +494,7 @@ impl<T> From<Vec<T>> for Arc<[T]> {
 
 impl<T> Weak<T> {
     #[inline]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             ptr: dangling_arc_inner(),
         }

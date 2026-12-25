@@ -2,7 +2,7 @@
 
 use crate::clone::Clone;
 use crate::fmt;
-use crate::iter::{ExactSizeIterator, FusedIterator, Iterator};
+use crate::iter::{DoubleEndedIterator, ExactSizeIterator, FusedIterator, Iterator};
 use crate::option::Option::{self, None, Some};
 use crate::result::Result::{Err, Ok};
 
@@ -73,6 +73,18 @@ impl Iterator for EscapeDefault {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = self.len - self.range;
         (rem, Some(rem))
+    }
+}
+
+impl DoubleEndedIterator for EscapeDefault {
+    #[inline]
+    fn next_back(&mut self) -> Option<u8> {
+        if self.range < self.len {
+            self.len -= 1;
+            Some(self.data[self.len])
+        } else {
+            None
+        }
     }
 }
 

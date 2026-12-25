@@ -326,7 +326,7 @@ impl AtomicBool {
     }
 
     #[inline]
-    pub fn into_inner(self) -> bool {
+    pub const fn into_inner(self) -> bool {
         self.v.into_inner() != 0
     }
 
@@ -593,7 +593,7 @@ impl<T> AtomicPtr<T> {
     }
 
     #[inline]
-    pub fn into_inner(self) -> *mut T {
+    pub const fn into_inner(self) -> *mut T {
         self.p.into_inner()
     }
 
@@ -837,7 +837,7 @@ macro_rules! atomic_int {
             }
 
             #[inline]
-            pub fn into_inner(self) -> $int {
+            pub const fn into_inner(self) -> $int {
                 self.v.into_inner()
             }
 

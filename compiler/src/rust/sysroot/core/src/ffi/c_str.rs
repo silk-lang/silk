@@ -94,7 +94,7 @@ pub struct CStr {
 impl CStr {
     /// Wraps a raw C string with a safe C string wrapper.
     #[inline]
-    pub unsafe fn from_ptr<'a>(ptr: *const c_char) -> &'a CStr {
+    pub const unsafe fn from_ptr<'a>(ptr: *const c_char) -> &'a CStr {
         let p = ptr as *const u8;
         let mut len = 0usize;
         while *p.add(len) != 0 {
@@ -104,7 +104,7 @@ impl CStr {
     }
 
     /// Creates a C string wrapper from a byte slice containing a single trailing nul byte.
-    pub fn from_bytes_with_nul(bytes: &[u8]) -> Result<&CStr, FromBytesWithNulError> {
+    pub const fn from_bytes_with_nul(bytes: &[u8]) -> Result<&CStr, FromBytesWithNulError> {
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == 0 {
@@ -124,7 +124,7 @@ impl CStr {
     }
 
     /// Creates a C string wrapper from a byte slice ending at the first nul byte.
-    pub fn from_bytes_until_nul(bytes: &[u8]) -> Result<&CStr, FromBytesUntilNulError> {
+    pub const fn from_bytes_until_nul(bytes: &[u8]) -> Result<&CStr, FromBytesUntilNulError> {
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == 0 {
@@ -158,7 +158,7 @@ impl CStr {
     }
 
     #[inline]
-    pub fn to_str(&self) -> Result<&str, Utf8Error> {
+    pub const fn to_str(&self) -> Result<&str, Utf8Error> {
         crate::str::from_utf8(self.to_bytes())
     }
 

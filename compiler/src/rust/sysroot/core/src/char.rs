@@ -135,6 +135,14 @@ impl TryFrom<char> for u8 {
     }
 }
 
+impl TryFrom<char> for usize {
+    type Error = TryFromCharError;
+    #[inline]
+    fn try_from(c: char) -> Result<usize, TryFromCharError> {
+        Ok(c as u32 as usize)
+    }
+}
+
 impl TryFrom<char> for u16 {
     type Error = TryFromCharError;
     #[inline]
@@ -240,7 +248,7 @@ pub const fn len_utf16(c: char) -> usize {
 }
 
 #[inline]
-pub fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
+pub const fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
     let code = c as u32;
     let len = len_utf8(c);
     if dst.len() < len {
@@ -264,18 +272,18 @@ pub fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
             dst[3] = (code & 0x3F) as u8 | 0x80;
         }
     }
-    unsafe { crate::str::from_utf8_unchecked_mut(&mut dst[..len]) }
+    unsafe { crate::str::from_utf8_unchecked_mut(dst.split_at_mut(len).0) }
 }
 
 #[inline]
-pub fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
+pub const fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
     let code = c as u32;
     if code < 0x1_0000 {
         if dst.is_empty() {
             crate::panicking::panic("encode_utf16: need 1 u16");
         }
         dst[0] = code as u16;
-        &mut dst[..1]
+        dst.split_at_mut(1).0
     } else {
         if dst.len() < 2 {
             crate::panicking::panic("encode_utf16: need 2 u16s");
@@ -283,7 +291,7 @@ pub fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
         let n = code - 0x1_0000;
         dst[0] = (0xD800 + (n >> 10)) as u16;
         dst[1] = (0xDC00 + (n & 0x3FF)) as u16;
-        &mut dst[..2]
+        dst.split_at_mut(2).0
     }
 }
 
@@ -316,7 +324,7 @@ pub const fn is_digit(c: char, radix: u32) -> bool {
 // --- Unicode Property Lookups ---
 
 #[inline]
-fn range_table_contains(table: &[(u32, u32)], cp: u32) -> bool {
+const fn range_table_contains(table: &[(u32, u32)], cp: u32) -> bool {
     let mut lo = 0usize;
     let mut hi = table.len();
     while lo < hi {
@@ -334,7 +342,7 @@ fn range_table_contains(table: &[(u32, u32)], cp: u32) -> bool {
 }
 
 #[inline]
-pub fn is_whitespace(c: char) -> bool {
+pub const fn is_whitespace(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x80 {
         matches!(cp as u8, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
@@ -344,7 +352,7 @@ pub fn is_whitespace(c: char) -> bool {
 }
 
 #[inline]
-pub fn is_control(c: char) -> bool {
+pub const fn is_control(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x80 {
         cp < 0x20 || cp == 0x7f
@@ -364,7 +372,7 @@ pub fn is_numeric(c: char) -> bool {
 }
 
 #[inline]
-pub fn is_lowercase(c: char) -> bool {
+pub const fn is_lowercase(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x80 {
         cp >= b'a' as u32 && cp <= b'z' as u32
@@ -374,7 +382,7 @@ pub fn is_lowercase(c: char) -> bool {
 }
 
 #[inline]
-pub fn is_uppercase(c: char) -> bool {
+pub const fn is_uppercase(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x80 {
         cp >= b'A' as u32 && cp <= b'Z' as u32
