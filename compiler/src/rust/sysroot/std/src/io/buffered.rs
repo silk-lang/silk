@@ -3,7 +3,7 @@ use alloc_crate::vec;
 use core::cmp;
 use core::fmt;
 
-use crate::io::{BufRead, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write, DEFAULT_BUF_SIZE};
+use crate::io::{BufRead, Error, ErrorKind, IoSlice, Read, Result, Seek, SeekFrom, Write, DEFAULT_BUF_SIZE};
 
 pub struct BufReader<R: ?Sized> {
     buf: Box<[u8]>,
@@ -330,6 +330,42 @@ impl<W: ?Sized + Write> Write for BufWriter<W> {
             self.buf.extend_from_slice(buf);
             Ok(buf.len())
         }
+    }
+
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
+    /// Copies buffers while they fit. What is too large for that goes straight to the writer.
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        if self.inner.__is_write_vectored() {
+            let total = bufs.iter().fold(0usize, |n, b| n.saturating_add(b.len()));
+            if total > self.buf.capacity() - self.buf.len() {
+                self.flush_buf()?;
+            }
+            if total >= self.buf.capacity() {
+                self.panicked = true;
+                let r = self.inner.write_vectored(bufs);
+                self.panicked = false;
+                return r;
+            }
+            bufs.iter().for_each(|b| self.buf.extend_from_slice(b));
+            return Ok(total);
+        }
+        let mut rest = bufs.iter().skip_while(|b| b.is_empty());
+        let Some(first) = rest.next() else { return Ok(0) };
+        let mut total = self.write(first)?;
+        if first.len() >= self.buf.capacity() {
+            return Ok(total);
+        }
+        for buf in rest {
+            if buf.len() > self.buf.capacity() - self.buf.len() {
+                break;
+            }
+            self.buf.extend_from_slice(buf);
+            total += buf.len();
+        }
+        Ok(total)
     }
 
     fn flush(&mut self) -> Result<()> {

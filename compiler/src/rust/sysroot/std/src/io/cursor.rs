@@ -2,7 +2,7 @@ use alloc_crate::boxed::Box;
 use alloc_crate::vec::Vec;
 use core::cmp;
 
-use crate::io::{BufRead, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
+use crate::io::{BufRead, Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Seek, SeekFrom, Write};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cursor<T> {
@@ -80,6 +80,10 @@ impl<T: AsRef<[u8]>> Read for Cursor<T> {
         Ok(n)
     }
 
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        super::read_each(self, bufs)
+    }
+
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
         let mut slice = self.rest();
         let res = Read::read_exact(&mut slice, buf);
@@ -114,6 +118,15 @@ impl Write for Cursor<&mut [u8]> {
         slice_write(&mut self.pos, self.inner, buf)
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<()> {
         Ok(())
@@ -136,6 +149,15 @@ impl Write for Cursor<&mut Vec<u8>> {
         }
         self.pos += buf.len() as u64;
         Ok(buf.len())
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -162,6 +184,15 @@ impl Write for Cursor<Vec<u8>> {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<()> {
         Ok(())
@@ -172,6 +203,15 @@ impl Write for Cursor<Box<[u8]>> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         slice_write(&mut self.pos, &mut self.inner, buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]
