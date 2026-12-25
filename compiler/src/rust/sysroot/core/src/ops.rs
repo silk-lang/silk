@@ -127,8 +127,8 @@ mod lang_ops {
 
     #[lang = "async_fn_once"]
     pub trait AsyncFnOnce<Args> {
-        type CallOnceFuture: crate::future::Future<Output = Self::Output>;
         type Output;
+        type CallOnceFuture: crate::future::Future<Output = Self::Output>;
         extern "rust-call" fn async_call_once(self, args: Args) -> Self::CallOnceFuture;
     }
 
@@ -143,6 +143,43 @@ mod lang_ops {
     #[lang = "async_fn"]
     pub trait AsyncFn<Args>: AsyncFnMut<Args> {
         extern "rust-call" fn async_call(&self, args: Args) -> Self::CallRefFuture<'_>;
+    }
+
+    // What can be called and returns a future.
+    impl<Args, F: FnOnce<Args>> AsyncFnOnce<Args> for F
+    where
+        F::Output: crate::future::Future,
+    {
+        type CallOnceFuture = F::Output;
+        type Output = <F::Output as crate::future::Future>::Output;
+        extern "rust-call" fn async_call_once(self, args: Args) -> F::Output {
+            self.call_once(args)
+        }
+    }
+
+    impl<Args, F: FnMut<Args>> AsyncFnMut<Args> for F
+    where
+        F::Output: crate::future::Future,
+    {
+        type CallRefFuture<'a> = F::Output where F: 'a;
+        extern "rust-call" fn async_call_mut(&mut self, args: Args) -> F::Output {
+            self.call_mut(args)
+        }
+    }
+
+    impl<Args, F: Fn<Args>> AsyncFn<Args> for F
+    where
+        F::Output: crate::future::Future,
+    {
+        extern "rust-call" fn async_call(&self, args: Args) -> F::Output {
+            self.call(args)
+        }
+    }
+
+    /// The one call of an async closure that lends itself to its futures: the future owns it.
+    #[lang = "async_lend_once"]
+    pub async fn async_lend_once<F: AsyncFnMut<Args>, Args>(mut f: F, args: Args) -> F::Output {
+        f.async_call_mut(args).await
     }
 
     macro_rules! bin_op_trait {
