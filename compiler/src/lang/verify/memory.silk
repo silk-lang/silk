@@ -12,7 +12,7 @@
 import backend.ssa_data { DataObject }
 import lang.verify.program { NONE, Program }
 import lang.verify.solver { Solver }
-import lang.verify.term { FALSE, TRUE, Terms, arityOf }
+import lang.verify.term { FALSE, TRUE, TermMap, Terms, arityOf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -38,6 +38,16 @@ pub const GLOBAL: u8 = 16
 const MOST_TARGETS: usize = 8
 const MOST_ELEMENTS: u64 = 256
 const MOST_SETTLED: u32 = 64
+// How many parts of an address are looked at for a power of two that divides it.
+const MOST_NESTED: u32 = 8
+// A read that is about to be nested this deep reads what is below first, this many links apart, so that it
+// finds the rest done. Past the second number it gives up.
+const DEEP: u32 = 128
+const MOST_DEEP: u32 = 1024
+// What a read that is part of another one costs beside the links it goes through, in links.
+const READING: u64 = 16
+/// More than any budget.
+pub const GIVEN_UP: u64 = 1u64 << 60
 
 pub enum Source : u8 {
   /// An argument of the function to prove. `owner` is its position.
@@ -145,6 +155,9 @@ pub struct EntryPiece {
   pub low: u64,
   pub size: u32,
 }
+
+// A read that another one comes to.
+struct Below { head: u32, at: Place }
 
 struct Fact { term: u32, next: u32 }
 
@@ -266,6 +279,11 @@ pub owned struct Memory<'a> {
   /// The entities that have one, whose data the proof may have read.
   pub named: Vec<u32>,
   visit: u32,
+  // Terms whose regions are all exposed.
+  exposed: TermMap<bool>,
+  /// How many links reads went through.
+  pub looks: u64,
+  depth: u32,
 }
 
 impl<'a> Memory<'a> {
@@ -276,7 +294,7 @@ impl<'a> Memory<'a> {
       .links = Vec<Link>.new(a), .epochs = Vec<Epoch>.new(a), .pieces = Vec<Piece>.new(a),
       .firstPiece = try Table.new(a), .reads = try Table.new(a), .held = Vec<Held>.new(a), .facts = Vec<Fact>.new(a),
       .kinds = Vec<u8>.new(a), .settled = Vec<bool>.new(a), .stack = Vec<u32>.new(a), .symbols = Vec<u32>.new(a), .named = Vec<u32>.new(a),
-      .visit = 0,
+      .visit = 0, .exposed = TermMap<bool>.new(a), .looks = 0, .depth = 0,
     })
   }
 
@@ -295,6 +313,9 @@ impl<'a> Memory<'a> {
     self.facts.clear()
     self.kinds.clear()
     self.settled.clear()
+    self.exposed.reset()
+    self.looks = 0
+    self.depth = 0
     if (self.symbols.isEmpty()) { try self.symbols.pushRepeated(NONE, self.program.entityCount()) }
     for (var i = 0usize; i < self.named.len(); i++) { self.symbols.asMutSlice()[*self.named.at(i)] = NONE }
     self.named.clear()
@@ -618,6 +639,8 @@ impl<'a> Memory<'a> {
     if ((try self.kindOf(value) & LOCAL) == 0) { return .Ok(false) }
     const node = self.terms.node(value)
     if (node.op == .Variable) { return self.exposeRegion(self.originOf(value).owner) }
+    if (self.exposed.find(value) != NONE) { return .Ok(false) }
+    try self.exposed.add(value, true)
     const arity = arityOf(node.op)
     if (arity > 0) { try self.expose(node.a) }
     if (arity > 1) { try self.expose(node.b) }
@@ -726,7 +749,8 @@ impl<'a> Memory<'a> {
   }
 
   // A power of two that divides `t`, as its exponent.
-  fn zerosOf(self: &Self, t: u32) -> u32 {
+  fn zerosOf(self: &Self, t: u32, depth: u32) -> u32 {
+    if (depth == 0) { return 0 }
     const node = self.terms.node(t)
     if (node.op == .Constant) {
       const value = self.terms.constLow(t)
@@ -735,16 +759,16 @@ impl<'a> Memory<'a> {
       return zeros
     }
     if (node.op == .Shl && self.terms.isConst(node.b)) {
-      const total = self.zerosOf(node.a) + @cast<u32>(self.terms.constLow(node.b))
+      const total = self.zerosOf(node.a, depth - 1) + @cast<u32>(self.terms.constLow(node.b))
       return total < 63 ? total : 63
     }
     if (node.op == .Mul) {
-      const total = self.zerosOf(node.a) + self.zerosOf(node.b)
+      const total = self.zerosOf(node.a, depth - 1) + self.zerosOf(node.b, depth - 1)
       return total < 63 ? total : 63
     }
     if (node.op == .Add || node.op == .Sub) {
-      const first = self.zerosOf(node.a)
-      const second = self.zerosOf(node.b)
+      const first = self.zerosOf(node.a, depth - 1)
+      const second = self.zerosOf(node.b, depth - 1)
       return first < second ? first : second
     }
     return 0
@@ -758,9 +782,71 @@ impl<'a> Memory<'a> {
     const where = at.region << 5 | size
     const known = self.reads.get(head, at.root, at.low, where)
     if (known != NONE) { return .Ok(known) }
+    // Outside of another read, it is part of an instruction, which has its own cost.
+    if (self.depth > 0) { self.looks += READING }
+    if (self.depth == MOST_DEEP) {
+      self.looks = GIVEN_UP
+      return self.opaque(size * 8, NONE, 0)
+    }
+    self.depth++
+    if (self.depth % DEEP == 0) { try self.readBelow(head, at, size) }
     const value = try self.readLinks(head, at, size)
+    self.depth--
     try self.reads.set(head, at.root, at.low, where, value)
     return .Ok(value)
+  }
+
+  // Reads what a read of `head` comes to later, the last first.
+  fn readBelow(self: &mut Self, first: u32, place: Place, size: u32) -> Result<bool, AllocError> {
+    var steps = Vec<Below>.new(self.links.allocator())
+    var head = first
+    var at = place
+    var passed = 0u32
+    // The other side of the last join, for when this one ends at a write.
+    var other = Below { .head = NONE, .at = place }
+    while (true) {
+      const link = *self.links.at(head)
+      if (link.kind == .Start) { break }
+      self.looks++
+      passed++
+      head = link.before
+      // Whether `readLinks` calls `read` for the rest.
+      var isNested = link.kind == .Join
+      if (isNested) {
+        // The older side has less of its own before both meet.
+        const isOlder = link.from < link.before
+        if (isOlder) { head = link.from }
+        other = Below { .head = isOlder ? link.before : link.from, .at = at }
+      } else {
+        const gap = try self.gapOf(at.root, at.low, link.root, link.low)
+        if (gap.isKnown && link.length == NONE) {
+          const cover = coverOf(gap.delta, size, link.size)
+          if (cover == .Partly || (cover == .Inside && link.kind != .Copy)) {
+            if (other.head == NONE) { break }
+            head = other.head
+            at = other.at
+            other.head = NONE
+            continue
+          }
+          if (cover == .Inside) {
+            isNested = true
+            head = link.from
+            at = Place {
+              .region = link.source.region, .root = link.source.root, .low = link.source.low + gap.delta
+            }
+            if (self.regions.at(at.region).kind == .Constant || self.regions.at(at.region).kind == .Runtime) { break }
+          }
+        } else {
+          isNested = !gap.isApart
+        }
+      }
+      if (!isNested || passed < DEEP) { continue }
+      passed = 0
+      try steps.push(Below { .head = head, .at = at })
+      if (link.kind == .Join) { try steps.push(other) }
+    }
+    while let .Some(step) = steps.pop() { try self.read(step.head, step.at, size) }
+    return .Ok(true)
   }
 
   fn readApart(self: &mut Self, head: u32, at: Place, size: u32) -> Result<u32, AllocError> {
@@ -806,6 +892,7 @@ impl<'a> Memory<'a> {
     var head = first
     while (true) {
       const link = *self.links.at(head)
+      self.looks++
       if (link.kind == .Start) { return self.readEpoch(link.value, at, size) }
       if (link.kind == .Join) {
         const x = try self.read(link.before, at, size)
@@ -827,7 +914,7 @@ impl<'a> Memory<'a> {
       // Whether the bytes were written depends on values.
       const offset = gap.isKnown ? try self.word(gap.delta) : gap.term
       if (size > 1) {
-        const step = 1u64 << self.zerosOf(offset)
+        const step = 1u64 << self.zerosOf(offset, MOST_NESTED)
         // They cannot overlap the range by half.
         const isWhole = link.length == NONE && link.size == size && step >= size
         if (!isWhole) { return self.readApart(head, at, size) }
@@ -904,7 +991,7 @@ impl<'a> Memory<'a> {
       return self.constantAt(object, offset, size)
     }
     // The address is in bounds, so it is one of these.
-    const step = 1u64 << self.zerosOf(at.root)
+    const step = 1u64 << self.zerosOf(at.root, MOST_NESTED)
     if (size > total) { return self.opaque(size * 8, region.entity, 0) }
     var offset = step > total ? at.low : at.low % step
     if ((total - size) / step >= MOST_ELEMENTS) { return self.opaque(size * 8, region.entity, 0) }
@@ -956,11 +1043,14 @@ impl<'a> Memory<'a> {
   }
 
   /// The variable for the address of an entity that `t` is or adds something to, or `NONE`.
-  pub fn symbolIn(self: &Self, t: u32) -> u32 {
+  pub fn symbolIn(self: &Self, t: u32) -> u32 { return self.symbolWithin(t, MOST_NESTED) }
+
+  fn symbolWithin(self: &Self, t: u32, depth: u32) -> u32 {
     const node = self.terms.node(t)
     if (node.op != .Add) { return self.objectOf(t) != 0 ? t : NONE }
-    const symbol = self.symbolIn(node.a)
-    return symbol != NONE ? symbol : self.symbolIn(node.b)
+    if (depth == 0) { return NONE }
+    const symbol = self.symbolWithin(node.a, depth - 1)
+    return symbol != NONE ? symbol : self.symbolWithin(node.b, depth - 1)
   }
 
   /// The entity whose call made the opaque `variable`, `LOOP`, or `NONE`.
