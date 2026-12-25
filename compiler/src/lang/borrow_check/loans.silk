@@ -16,6 +16,7 @@ import lang.borrow_check.cfg {
   BorrowOp,
   BorrowOpKind,
   BorrowSigSummary,
+  CAPTURE_PARAM,
   FieldOriginEdge,
   Loan,
   LoanKind,
@@ -25,6 +26,7 @@ import lang.borrow_check.cfg {
   NO_PLACE,
   NO_SIG,
   NO_SLOT,
+  NestedUse,
   ParamStoreEdge,
   PlaceNode,
   ProjKind,
@@ -33,6 +35,7 @@ import lang.borrow_check.cfg {
   bit64,
   elapsedNs,
   isWeakUpdatePlace,
+  loanCovers,
   makeFinding,
   mwAndInto,
   mwClear,
@@ -48,13 +51,12 @@ import lang.borrow_check.cfg {
   mwTest,
   mwZero,
   mwZeroList,
-  placesOverlap,
   prepareSolvedMeta,
   wordsForCount,
 }
 import lang.borrow_check.init_drop { Pass1Output, runPass1Multi, runPass1Single }
-import lang.stmt { DropPlan }
-import lang.typed_tree { Span }
+import lang.stmt { DropPlan, OverwriteDropKind }
+import lang.typed_tree { NO_DECL, Span }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -259,22 +261,6 @@ fn resolveStoreDerefTargetsMulti(
   }
   out.count = curLen
   return out
-}
-
-/// Returns `true` if a callee storing through argument place `arg` can reach
-/// a place the caller's caller sees: `arg` is a parameter, or it borrows one.
-fn storeEscapesToCallerSingle(cfg: &BorrowCfg, curOrigin: &[u64], arg: u32) -> bool {
-  if (cfg.places.asSlice()[@cast<usize>(arg)].isParam) return true
-  var derefArg = cfg.findChild(arg, ProjKind.Deref, 0)
-  if (derefArg == NO_PLACE) return false
-  return resolveStoreDerefTargetsSingle(cfg, curOrigin, derefArg).escapesToCaller
-}
-
-fn storeEscapesToCallerMulti(cfg: &BorrowCfg, lWords: usize, curOrigin: &[u64], arg: u32) -> bool {
-  if (cfg.places.asSlice()[@cast<usize>(arg)].isParam) return true
-  var derefArg = cfg.findChild(arg, ProjKind.Deref, 0)
-  if (derefArg == NO_PLACE) return false
-  return resolveStoreDerefTargetsMulti(cfg, lWords, curOrigin, derefArg).escapesToCaller
 }
 
 /// Returns `true` iff `op` directly uses `targetPlace` (or its pointer ancestor / call args).
@@ -482,6 +468,347 @@ fn isStrongDefKillOp(kind: BorrowOpKind) -> bool {
   }
 }
 
+// Adds to `out` the loans which the referents of the loans in `slot` hold, `levels` references deep.
+fn addReferentLoans(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  origins: &[u64],
+  slot: u32,
+  levels: u32,
+  out: &mut [u64],
+) {
+  if (slot == NO_SLOT) { return }
+  const places = cfg.places.asSlice()
+  const loans = cfg.loans.asSlice()
+  const first = @cast<usize>(slot) * lWords
+  for (var w: usize = 0; w < lWords; w++) {
+    var held = origins[first + w]
+    while (held != 0) {
+      const referent = loans[w * 64 + ctz64(held)].place
+      held = held & (held - 1)
+      if (referent == NO_PLACE) { continue }
+      const start = meta.placeDescSlotsStart.asSlice()[referent]
+      const count = meta.placeDescSlotsLen.asSlice()[referent]
+      for (var k = 0u32; k <= count; k++) {
+        const inner = k == count ? places[referent].originSlot : meta.placeDescSlots.asSlice()[start + k]
+        if (inner == NO_SLOT) { continue }
+        if (levels > 1) { addReferentLoans(cfg, meta, lWords, origins, inner, levels - 1, out) }
+        else { mwOrAssign(out, 0, origins, @cast<usize>(inner) * lWords, lWords) }
+      }
+    }
+  }
+}
+
+fn foldFullOriginIntoScratchMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  curOrigin: &[u64],
+  srcPlace: u32,
+  scratch: &mut [u64],
+) {
+  if (srcPlace == NO_PLACE) {
+    return
+  }
+  var places = cfg.places.asSlice()
+  var su = @cast<usize>(srcPlace)
+  var sSlot = places[su].originSlot
+  if (sSlot != NO_SLOT) {
+    mwOrAssign(scratch, 0, curOrigin, @cast<usize>(sSlot) * lWords, lWords)
+  }
+  var dStart = meta.placeDescSlotsStart.asSlice()[su]
+  var dLen = meta.placeDescSlotsLen.asSlice()[su]
+  var dSlots = meta.placeDescSlots.asSlice()
+  var k: u32 = 0
+  while (k < dLen) {
+    var ds = @cast<usize>(dSlots[@cast<usize>(dStart + k)])
+    mwOrAssign(scratch, 0, curOrigin, ds * lWords, lWords)
+    k = k + 1
+  }
+}
+
+// How deep the loans that a call keeps or stores are followed.
+const CALL_LEVELS: u32 = 2
+
+// Adds the loans that the argument at `place` holds, unless only its referent counts, and those that
+// what it refers to holds. A borrow never outlives what its referent borrows.
+fn addArgumentLoans(
+  cfg: &BorrowCfg, meta: &SolvedMeta, lWords: usize, origins: &[u64], place: u32, ofReferent: bool, out: &mut [u64],
+) {
+  if (place == NO_PLACE) { return }
+  if (!ofReferent) { foldFullOriginIntoScratchMulti(cfg, meta, lWords, origins, place, out) }
+  const start = meta.placeDescSlotsStart.asSlice()[place]
+  const count = meta.placeDescSlotsLen.asSlice()[place]
+  for (var k = 0u32; k <= count; k++) {
+    const slot = k == count ? cfg.places.asSlice()[place].originSlot : meta.placeDescSlots.asSlice()[start + k]
+    for (var levels = 1u32; levels <= CALL_LEVELS; levels++) { addReferentLoans(cfg, meta, lWords, origins, slot, levels, out) }
+  }
+}
+
+/// Drops the loans that do not outlive the run of a closure or an effect from those of its result.
+fn endCallLoans(loans: &[Loan], held: &mut [u64]) {
+  for (var w: usize = 0; w < held.len; w++) {
+    for (var rest = held[w]; rest != 0; rest &= rest - 1) {
+      const ln = &loans[w * 64 + ctz64(rest)]
+      if (ln.endsWithCall || ln.isStackEnv) { held[w] &= ~(rest & (~rest + 1)) }
+    }
+  }
+}
+
+/// Collects what the result of a call holds directly.
+fn addResultLoans(
+  cfg: &BorrowCfg, meta: &SolvedMeta, lWords: usize, origins: &[u64], op: &BorrowOp, sig: &BorrowSigSummary, out: &mut [u64],
+) {
+  const args = cfg.callArgs.asSlice()[op.argsStart..op.argsStart + op.argCount]
+  for (var called = sig.returnOriginMask & sig.calledArgMask; called != 0; called &= called - 1) {
+    const i = ctz64(called)
+    if (i < op.argCount) { addArgumentLoans(cfg, meta, lWords, origins, args[i], false, out) }
+  }
+  if (sig.calledArgMask != 0) { endCallLoans(cfg.loans.asSlice(), out) }
+  for (var direct = sig.returnOriginMask & ~sig.calledArgMask; direct != 0; direct &= direct - 1) {
+    const i = ctz64(direct)
+    if (i < op.argCount) { addArgumentLoans(cfg, meta, lWords, origins, args[i], false, out) }
+  }
+}
+
+// The places that a call may write to through the exclusive reference at `place`.
+fn storeTargets(cfg: &BorrowCfg, lWords: usize, origins: &[u64], place: u32) -> StoreDerefResolution {
+  var out = StoreDerefResolution { .targets = { 0 }, .count = 0, .escapesToCaller = false }
+  if (place == NO_PLACE) { return out }
+  const places = cfg.places.asSlice()
+  const loans = cfg.loans.asSlice()
+  out.escapesToCaller = places[place].isParam
+  var next: usize = 0
+  var slot = places[place].originSlot
+  while (true) {
+    for (var w: usize = 0; w < lWords && slot != NO_SLOT; w++) {
+      for (var held = origins[@cast<usize>(slot) * lWords + w]; held != 0; held &= held - 1) {
+        const ln = &loans[w * 64 + ctz64(held)]
+        if (ln.kind == LoanKind.Shared && ln.paramIdx >= 64) { continue }
+        // A local can hold a shared reference of the caller, which nothing is stored through.
+        if (ln.place == NO_PLACE ? next == 0 && !ln.isStackEnv : places[ln.place].isParam) { out.escapesToCaller = true }
+        if (ln.place == NO_PLACE || out.count == out.targets[..].len) { continue }
+        var known = false
+        for (var i: usize = 0; i < out.count; i++) { known = known || out.targets[i] == ln.place }
+        if (!known) {
+          out.targets[out.count] = ln.place
+          out.count++
+        }
+      }
+    }
+    if (next == out.count) { return out }
+    slot = places[out.targets[next]].originSlot
+    next++
+  }
+}
+
+// Adds the loans of the value at `place` that its own slot does not have, because the value was
+// stored through another path: `*s` for `s = &mut w` holds what `w` holds.
+fn addValueLoans(cfg: &BorrowCfg, meta: &SolvedMeta, lWords: usize, origins: &[u64], place: u32, out: &mut [u64]) {
+  const places = cfg.places.asSlice()
+  var at = place
+  var levels = 0u32
+  while (at != NO_PLACE && !places[at].isRawDeref) {
+    if (places[at].projKind == ProjKind.Deref) {
+      levels++
+      addReferentLoans(cfg, meta, lWords, origins, places[places[at].parent].originSlot, levels, out)
+    }
+    at = places[at].parent
+  }
+}
+
+// Adds the loans that keep a new borrow of `place` valid: those of every reference on the way to it.
+// Behind a shared reference that one is enough, because the way there may be gone before the borrow.
+fn addPathLoans(cfg: &BorrowCfg, meta: &SolvedMeta, lWords: usize, origins: &[u64], place: u32, out: &mut [u64]) {
+  const places = cfg.places.asSlice()
+  var at = place
+  while (at != NO_PLACE && !places[at].isRawDeref) {
+    if (places[at].projKind == ProjKind.Deref) {
+      const pointer = places[at].parent
+      if (places[pointer].originSlot != NO_SLOT) {
+        mwOrAssign(out, 0, origins, @cast<usize>(places[pointer].originSlot) * lWords, lWords)
+      }
+      addValueLoans(cfg, meta, lWords, origins, pointer, out)
+      if (places[at].viaShared) { return }
+    }
+    at = places[at].parent
+  }
+}
+
+// Whether `op` moves something to its destination from behind references.
+fn movesFromBehind(cfg: &BorrowCfg, op: &BorrowOp) -> bool {
+  if (op.srcPlace == NO_PLACE || op.dstPlace == NO_PLACE) { return false }
+  const places = cfg.places.asSlice()
+  const target = match op.kind {
+    BorrowOpKind.Move | BorrowOpKind.AssignOrigin => op.srcPlace,
+    BorrowOpKind.BorrowShared | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase
+      | BorrowOpKind.ReborrowShared | BorrowOpKind.ReborrowMut => op.loanId == NO_LOAN ? NO_PLACE : cfg.loans.asSlice()[op.loanId].place,
+    _ => NO_PLACE,
+  }
+  return target != NO_PLACE && places[target].derefCount != 0 && places[op.dstPlace].originSlot != NO_SLOT
+}
+
+// Collects in `out` what `op` moves to its destination from behind references.
+fn loansBehindRefs(cfg: &BorrowCfg, meta: &SolvedMeta, lWords: usize, origins: &[u64], op: &BorrowOp, out: &mut [u64]) {
+  mwZero(out, 0, lWords)
+  if (op.kind == BorrowOpKind.Move || op.kind == BorrowOpKind.AssignOrigin) {
+    addValueLoans(cfg, meta, lWords, origins, op.srcPlace, out)
+  } else {
+    addPathLoans(cfg, meta, lWords, origins, cfg.loans.asSlice()[op.loanId].place, out)
+  }
+}
+
+// After `op` redefines the reference at `op.dstPlace`, a loan through its old value says nothing
+// about what it refers to now: `cur = &mut *cur.next`.
+fn redefinesReference(cfg: &BorrowCfg, op: &BorrowOp) -> bool {
+  if (op.dstPlace == NO_PLACE || cfg.placeFirstChild.asSlice()[op.dstPlace] == NO_PLACE) { return false }
+  const place = &cfg.places.asSlice()[op.dstPlace]
+  return place.derefCount == 0 && place.originSlot != NO_SLOT && isStrongDefKillOp(op.kind)
+  && cfg.findChild(op.dstPlace, ProjKind.Deref, 0) != NO_PLACE
+}
+
+fn isThrough(places: &[PlaceNode], place: u32, reference: u32) -> bool {
+  var at = place
+  while (at != NO_PLACE) {
+    if (places[at].projKind == ProjKind.Deref && places[at].parent == reference) { return true }
+    at = places[at].parent
+  }
+  return false
+}
+
+/// `kind`, or that of a dropped temporary.
+fn dropKind(cfg: &BorrowCfg, kind: BorrowDiagKind, place: u32) -> BorrowDiagKind {
+  if (kind != BorrowDiagKind.DropWhileBorrowed || place == NO_PLACE) { return kind }
+  return cfg.places.asSlice()[place].isTemporary ? BorrowDiagKind.TemporaryWhileBorrowed : kind
+}
+
+/// Reports an environment that escapes only once, not for its end and for the escape.
+fn pushOnce(findings: &mut Vec<BorrowFinding>, finding: BorrowFinding) -> Result<bool, AllocError> {
+  if (finding.kind == BorrowDiagKind.StackEnvEscape) {
+    for (var i: usize = 0; i < findings.len(); i++) {
+      const old = &findings.asSlice()[i]
+      if (old.kind == finding.kind && old.loanId == finding.loanId) { return .Ok(true) }
+    }
+  }
+  try findings.push(finding)
+  return .Ok(true)
+}
+
+/// Whether every way from the store `opIdx` of `blockId` to an end of the body gives its target
+/// behind a parameter another value first, so that the caller never sees the stored one.
+fn isReplaced(cfg: &BorrowCfg, blockId: u32, opIdx: u32) -> Result<bool, AllocError> {
+  const places = cfg.places.asSlice()
+  const blocks = cfg.blocks.asSlice()
+  const store = &blocks[blockId].ops.asSlice()[opIdx]
+  const target = store.dstPlace
+  if (store.kind != BorrowOpKind.StoreOutParam || target == NO_PLACE || !places[places[target].rootLocal].isParam) { return .Ok(false) }
+  for (var at = target; at != NO_PLACE; at = places[at].parent) {
+    const kind = places[at].projKind
+    if (places[at].isRawDeref || places[at].isShared || (kind != ProjKind.Deref && kind != ProjKind.Field && kind != ProjKind.Root)) { return .Ok(false) }
+  }
+  var seen = try Vec<bool>.zeroed(cfg.alloc, blocks.len)
+  var open = Vec<u32>.new(cfg.alloc)
+  try open.push(blockId)
+  var first = @cast<usize>(opIdx) + 1
+  while (true) {
+    const block = match open.pop() { .Some(b) => b, .None => { return .Ok(true) } }
+    const ops = blocks[block].ops.asSlice()
+    var replaced = false
+    for (var i = first; i < ops.len && !replaced; i++) {
+      if (ops[i].kind == BorrowOpKind.Return) { return .Ok(false) }
+      const isBorrow = ops[i].kind == BorrowOpKind.BorrowMut || ops[i].kind == BorrowOpKind.BorrowTwoPhase
+      for (var at = target; at != NO_PLACE; at = places[at].parent) {
+        const isPointer = places[at].derefCount < places[target].derefCount
+        if (ops[i].dstPlace != at && !(isBorrow && isPointer && ops[i].srcPlace == at)) { continue }
+        // The target is somewhere else once a pointer to it changes.
+        if (isPointer) { return .Ok(false) }
+        replaced = true
+      }
+    }
+    first = 0
+    if (replaced) { continue }
+    if (blocks[block].isExit) { return .Ok(false) }
+    const next = blocks[block].succs.asSlice()
+    for (var i: usize = 0; i < next.len; i++) {
+      if (!replace(&mut seen.asMutSlice()[next[i]], true)) { try open.push(next[i]) }
+    }
+  }
+}
+
+/// Checks if any loan in `loanMask` is a local-stack or stack-env loan, or lives too short for the
+/// return type or the place it is stored to, and records the escape.
+fn checkEscapeMask(
+  cfg: &BorrowCfg,
+  loanMask: &[u64],
+  placeId: u32,
+  blockId: u32,
+  opIdx: u32,
+  span: Span,
+  isOutParamStore: bool,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  const loans = cfg.loans.asSlice()
+  const shortParamMask = isOutParamStore ? cfg.shortStoreParamMask : cfg.shortReturnParamMask
+  var outerLoan: u32 = NO_LOAN
+  var fromShortParam = false
+  var envLoan: u32 = NO_LOAN
+  var localLoan: u32 = NO_LOAN
+  var ltMismatchLoan: u32 = NO_LOAN
+  var w: usize = 0
+  while (w < loanMask.len) {
+    var m: u64 = loanMask[w]
+    while (m != 0) {
+      var lid = (@cast<u32>(w * 64)) + ctz64(m)
+      m = m & (m - 1)
+      var ln = loans[@cast<usize>(lid)]
+      if (ln.needsOuter) { outerLoan = lid }
+      if (ln.paramIdx < 64 && (shortParamMask & bit64(@cast<u32>(ln.paramIdx))) != 0) { fromShortParam = true }
+      if (ln.isStackEnv) {
+        if (envLoan == NO_LOAN) {
+          envLoan = lid
+        }
+      } else if (ln.isLocal) {
+        if (localLoan == NO_LOAN) {
+          localLoan = lid
+        }
+      } else if (!isOutParamStore && @cast<u32>(ln.paramIdx) < 64) {
+        if ((cfg.allowedReturnParamMask & bit64(@cast<u32>(ln.paramIdx))) == 0) {
+          if (ltMismatchLoan == NO_LOAN) {
+            ltMismatchLoan = lid
+          }
+        }
+      } else if (isOutParamStore && ln.paramIdx < CAPTURE_PARAM && (shortParamMask & bit64(@cast<u32>(ln.paramIdx))) != 0) {
+        ltMismatchLoan = lid
+      }
+    }
+    w = w + 1
+  }
+  if (fromShortParam && ltMismatchLoan == NO_LOAN) { ltMismatchLoan = outerLoan }
+  if (envLoan != NO_LOAN) {
+    // What the environment captured from this frame needs no message of its own.
+    _ = try pushOnce(
+      findings,
+      makeFinding(BorrowDiagKind.StackEnvEscape, placeId, envLoan, blockId, opIdx, span, loans[@cast<usize>(envLoan)].span, Span.empty())
+    )
+  } else if (localLoan != NO_LOAN) {
+    var dk = isOutParamStore ? BorrowDiagKind.StoreEscapingLoan : BorrowDiagKind.DanglingReturn
+    try findings.push(
+      makeFinding(dk, placeId, localLoan, blockId, opIdx, span, loans[@cast<usize>(localLoan)].span, Span.empty())
+    )
+  }
+  if (ltMismatchLoan != NO_LOAN && !(isOutParamStore && try isReplaced(cfg, blockId, opIdx))) {
+    // An argument of a closure may end with the call.
+    const keepsArgument = isOutParamStore && @cast<usize>(loans[ltMismatchLoan].paramIdx) < CAPTURE_PARAM
+      && (cfg.shortStoreParamMask & bit64(@cast<u32>(CAPTURE_PARAM))) != 0
+    const mismatch = keepsArgument ? BorrowDiagKind.StoreEscapingLoan : BorrowDiagKind.LifetimeMismatch
+    try findings.push(
+      makeFinding(mismatch, placeId, ltMismatchLoan, blockId, opIdx, span, loans[@cast<usize>(ltMismatchLoan)].span, Span.empty())
+    )
+  }
+  return .Ok(true)
+}
+
 // =================================================================================================
 // 2. Single-Word Pass 2 (Origin Propagation + Backward NLL Liveness) & Pass 3 (Conflict & Escape)
 // =================================================================================================
@@ -564,6 +891,18 @@ fn copyPlaceOriginsSingle(
       }
     }
     ch = nextSib[@cast<usize>(ch)]
+  }
+  // The parts that the source does not tell apart get what it holds as a whole.
+  for (var part = firstChild[dstPlace]; part != NO_PLACE; part = nextSib[part]) {
+    const node = &places[part]
+    if (node.projKind == ProjKind.Deref || cfg.findChild(srcPlace, node.projKind, node.fieldIdx) != NO_PLACE) { continue }
+    const whole = sSlot == NO_SLOT ? 0u64 : curOrigin.asSlice()[sSlot]
+    const start = meta.placeDescSlotsStart.asSlice()[part]
+    const end = start + meta.placeDescSlotsLen.asSlice()[part]
+    for (var k = start; k <= end; k++) {
+      const slot = k == end ? node.originSlot : meta.placeDescSlots.asSlice()[k]
+      if (slot != NO_SLOT) { setSlotOriginSingle(curOrigin, @cast<usize>(slot), whole, weakUpdate) }
+    }
   }
 }
 
@@ -688,29 +1027,15 @@ fn storeTargetPlace(cfg: &BorrowCfg, dstDerefPlace: u32, target: u32) -> u32 {
   return t
 }
 
-/// Adds every loan of `src` to `target` and to each place inside `target`.
-/// Used when a store may have reached any part of `target`, so that a later
-/// use of one of its fields keeps those loans alive.
-fn spreadPlaceOriginsSingle(
-  cfg: &BorrowCfg,
-  meta: &SolvedMeta,
-  curOrigin: &mut Vec<u64>,
-  target: u32,
-  src: u32,
-) {
-  if (target == NO_PLACE || src == NO_PLACE) return
-  copyPlaceOriginsSingle(cfg, meta, curOrigin, target, src, true)
-  const mask = collectFullOriginSingle(cfg, meta, curOrigin.asSlice(), src)
-  if (mask == 0) return
-  const tu = @cast<usize>(target)
-  const dStart = meta.placeDescSlotsStart.asSlice()[tu]
-  const dLen = meta.placeDescSlotsLen.asSlice()[tu]
-  const dSlots = meta.placeDescSlots.asSlice()
-  var co = curOrigin.asMutSlice()
-  for (var k: u32 = 0; k < dLen; k++) {
-    const slot = @cast<usize>(dSlots[@cast<usize>(dStart + k)])
-    co[slot] = co[slot] | mask
-  }
+/// Adds `loans` to `target` and to each place inside it. A call may have stored them in any part of
+/// `target`, and a later use of one of its fields keeps them alive.
+fn addLoansWithinSingle(places: &[PlaceNode], meta: &SolvedMeta, origins: &mut [u64], target: u32, loans: u64) {
+  if (loans == 0) { return }
+  if (places[target].originSlot != NO_SLOT) { origins[places[target].originSlot] |= loans }
+  const start = meta.placeDescSlotsStart.asSlice()[target]
+  const count = meta.placeDescSlotsLen.asSlice()[target]
+  const inside = meta.placeDescSlots.asSlice()
+  for (var k = 0u32; k < count; k++) { origins[inside[start + k]] |= loans }
 }
 
 /// Stores `src` through deref place `dst` into one resolved `target`.
@@ -726,32 +1051,9 @@ fn storeIntoTargetSingle(
   if (mapped != NO_PLACE) {
     copyPlaceOriginsSingle(cfg, meta, curOrigin, mapped, src, true)
   } else {
-    spreadPlaceOriginsSingle(cfg, meta, curOrigin, target, src)
+    const stored = collectFullOriginSingle(cfg, meta, curOrigin.asSlice(), src)
+    addLoansWithinSingle(cfg.places.asSlice(), meta, curOrigin.asMutSlice(), target, stored)
   }
-}
-
-/// Applies one call store edge: `src`'s loans go into `*arg` and into every
-/// place that `arg` refers to.
-fn applyStoreEdgeSingle(cfg: &BorrowCfg, meta: &SolvedMeta, curOrigin: &mut Vec<u64>, derefDst: u32, src: u32) {
-  copyPlaceOriginsSingle(cfg, meta, curOrigin, derefDst, src, true)
-  var resolved = resolveStoreDerefTargetsSingle(cfg, curOrigin.asSlice(), derefDst)
-  for (var ti: usize = 0; ti < resolved.count; ti++) {
-    spreadPlaceOriginsSingle(cfg, meta, curOrigin, resolved.targets[ti], src)
-  }
-}
-
-/// The loans a call store edge stores: those of the argument, or for a deep
-/// edge those of what it refers to.
-fn storeEdgeSourceOriginSingle(cfg: &BorrowCfg, meta: &SolvedMeta, curOrigin: &[u64], sArg: u32, deep: bool) -> u64 {
-  if (!deep) return collectFullOriginSingle(cfg, meta, curOrigin, sArg)
-  var derefSrc = cfg.findChild(sArg, ProjKind.Deref, 0)
-  if (derefSrc == NO_PLACE) return 0
-  var mask = collectFullOriginSingle(cfg, meta, curOrigin, derefSrc)
-  var targets = resolveStoreDerefTargetsSingle(cfg, curOrigin, derefSrc)
-  for (var ti: usize = 0; ti < targets.count; ti++) {
-    mask = mask | collectFullOriginSingle(cfg, meta, curOrigin, targets.targets[ti])
-  }
-  return mask
 }
 
 fn stepOriginSingleStoreOutParam(
@@ -953,21 +1255,11 @@ fn stepOriginSingleCall(
   // Compute primary return origin from `returnOriginMask`.
   if (op.dstPlace != NO_PLACE) {
     var dSlot = places[@cast<usize>(op.dstPlace)].originSlot
-    var retOrig: u64 = 0
-    var rMask: u64 = sig.returnOriginMask
-    while (rMask != 0) {
-      var ai = ctz64(rMask)
-      rMask = rMask & (rMask - 1)
-      if (ai < op.argCount) {
-        var ap = argsAll[@cast<usize>(op.argsStart + ai)]
-        if (ap != NO_PLACE) {
-          retOrig = retOrig | collectFullOriginSingle(cfg, meta, curOrigin.asSlice(), ap)
-        }
-      }
-    }
+    var retOrig: [1]u64 = { 0 }
+    addResultLoans(cfg, meta, 1, curOrigin.asSlice(), op, &sig, retOrig[..])
     if (dSlot != NO_SLOT) {
       var weak = isWeakUpdatePlace(places, op.dstPlace)
-      setSlotOriginSingle(curOrigin, @cast<usize>(dSlot), retOrig, weak)
+      setSlotOriginSingle(curOrigin, @cast<usize>(dSlot), retOrig[0], weak)
     }
     // Apply multi-lifetime `FieldOriginEdge` mappings (e.g. `RequestCtx<'cfg, 'req>`).
     if (sig.fieldEdgesLen > 0) {
@@ -985,22 +1277,11 @@ fn stepOriginSingleCall(
     if (dIdx < op.argCount && sIdx < op.argCount) {
       var dArg = argsAll[@cast<usize>(op.argsStart + dIdx)]
       var sArg = argsAll[@cast<usize>(op.argsStart + sIdx)]
-      var derefDst = cfg.findChild(dArg, ProjKind.Deref, 0)
-      if (derefDst != NO_PLACE && sArg != NO_PLACE) {
-        if (se.isDeep) {
-          // The callee stores what the argument refers to: `*arg` and the
-          // places it borrows.
-          var derefSrc = cfg.findChild(sArg, ProjKind.Deref, 0)
-          if (derefSrc != NO_PLACE) {
-            var srcTargets = resolveStoreDerefTargetsSingle(cfg, curOrigin.asSlice(), derefSrc)
-            applyStoreEdgeSingle(cfg, meta, curOrigin, derefDst, derefSrc)
-            for (var ti: usize = 0; ti < srcTargets.count; ti++) {
-              applyStoreEdgeSingle(cfg, meta, curOrigin, derefDst, srcTargets.targets[ti])
-            }
-          }
-        } else {
-          applyStoreEdgeSingle(cfg, meta, curOrigin, derefDst, sArg)
-        }
+      var stored: [1]u64 = { 0 }
+      addArgumentLoans(cfg, meta, 1, curOrigin.asSlice(), sArg, se.ofReferent, stored[..])
+      const to = storeTargets(cfg, 1, curOrigin.asSlice(), dArg)
+      for (var i: usize = 0; i < to.count; i++) {
+        addLoansWithinSingle(places, meta, curOrigin.asMutSlice(), to.targets[i], stored[0])
       }
     }
     si = si + 1
@@ -1055,6 +1336,8 @@ fn stepOriginSingle(
   fieldUses: &mut Vec<CallFieldUseEdge>,
 ) -> Result<bool, AllocError> {
   var places = cfg.places.asSlice()
+  var behind: [1]u64 = { 0 }
+  if (movesFromBehind(cfg, op)) { loansBehindRefs(cfg, meta, 1, curOrigin.asSlice(), op, behind[..]) }
   match op.kind {
     BorrowOpKind.Init | BorrowOpKind.Write => {
       clearPlaceAndDescOriginSingle(cfg, meta, curOrigin, op.dstPlace)
@@ -1097,6 +1380,13 @@ fn stepOriginSingle(
       clearPlaceAndDescOriginSingle(cfg, meta, curOrigin, op.srcPlace)
     },
     BorrowOpKind.Read | BorrowOpKind.Return => {},
+  }
+  if (behind[0] != 0) { setSlotOriginSingle(curOrigin, places[op.dstPlace].originSlot, behind[0], true) }
+  if (redefinesReference(cfg, op)) {
+    const slot = &mut curOrigin.asMutSlice()[places[op.dstPlace].originSlot]
+    for (var held = *slot; held != 0; held &= held - 1) {
+      if (isThrough(places, cfg.loans.asSlice()[ctz64(held)].place, op.dstPlace)) { *slot &= ~(held & (~held + 1)) }
+    }
   }
   return .Ok(true)
 }
@@ -1178,7 +1468,7 @@ fn stepLivenessStorageDeadSingle(
   var opFlatIdx = p1.blockOpBase.asSlice()[@cast<usize>(blockId)] + @cast<usize>(opIdx)
   var dropActiveSlice = p1.dropOpActive.asSlice()
   var dropActive = opFlatIdx < dropActiveSlice.len && dropActiveSlice[opFlatIdx]
-    && !places[@cast<usize>(places[su].rootLocal)].dropIgnoresLoans
+  && !places[@cast<usize>(places[su].rootLocal)].dropIgnoresLoans
   if (dropActive) {
     if (sSlot != NO_SLOT) {
       live = live | bit64(sSlot)
@@ -1403,61 +1693,6 @@ fn checkStaticArgSingle(
   return .Ok(true)
 }
 
-/// Checks if any loan in `loanMask` is a local-stack or stack-env loan and records the escape.
-fn checkEscapeMaskSingle(
-  loans: &[Loan],
-  allowedReturnParamMask: u64,
-  loanMask: u64,
-  placeId: u32,
-  blockId: u32,
-  opIdx: u32,
-  span: Span,
-  isOutParamStore: bool,
-  findings: &mut Vec<BorrowFinding>,
-) -> Result<bool, AllocError> {
-  var envLoan: u32 = NO_LOAN
-  var localLoan: u32 = NO_LOAN
-  var ltMismatchLoan: u32 = NO_LOAN
-  var m: u64 = loanMask
-  while (m != 0) {
-    var lid = ctz64(m)
-    m = m & (m - 1)
-    var ln = loans[@cast<usize>(lid)]
-    if (ln.isStackEnv) {
-      if (envLoan == NO_LOAN) {
-        envLoan = lid
-      }
-    } else if (ln.isLocal) {
-      if (localLoan == NO_LOAN) {
-        localLoan = lid
-      }
-    } else if (!isOutParamStore && @cast<u32>(ln.paramIdx) < 64) {
-      if ((allowedReturnParamMask & bit64(@cast<u32>(ln.paramIdx))) == 0) {
-        if (ltMismatchLoan == NO_LOAN) {
-          ltMismatchLoan = lid
-        }
-      }
-    }
-  }
-  if (envLoan != NO_LOAN) {
-    try findings.push(
-      makeFinding(BorrowDiagKind.StackEnvEscape, placeId, envLoan, blockId, opIdx, span, loans[@cast<usize>(envLoan)].span, Span.empty())
-    )
-  }
-  if (localLoan != NO_LOAN) {
-    var dk = isOutParamStore ? BorrowDiagKind.StoreEscapingLoan : BorrowDiagKind.DanglingReturn
-    try findings.push(
-      makeFinding(dk, placeId, localLoan, blockId, opIdx, span, loans[@cast<usize>(localLoan)].span, Span.empty())
-    )
-  }
-  if (ltMismatchLoan != NO_LOAN) {
-    try findings.push(
-      makeFinding(BorrowDiagKind.LifetimeMismatch, placeId, ltMismatchLoan, blockId, opIdx, span, loans[@cast<usize>(ltMismatchLoan)].span, Span.empty())
-    )
-  }
-  return .Ok(true)
-}
-
 fn recordConflictSingle(
   cfg: &BorrowCfg,
   meta: &SolvedMeta,
@@ -1473,10 +1708,12 @@ fn recordConflictSingle(
 ) -> Result<bool, AllocError> {
   var loans = cfg.loans.asSlice()
   var useSp = findLaterUseSpanSingle(cfg, meta, curOrigin, blockId, oi, liveSlots, conflictLoanId)
-  try findings.push(
-    makeFinding(kind, placeId, conflictLoanId, blockId, @cast<u32>(oi), span, loans[@cast<usize>(conflictLoanId)].span, useSp)
+  // An owned environment dies before the closure or effect that uses it.
+  const isEnv = loans[@cast<usize>(conflictLoanId)].isStackEnv
+  return pushOnce(
+    findings,
+    makeFinding(isEnv ? BorrowDiagKind.StackEnvEscape : dropKind(cfg, kind, placeId), placeId, conflictLoanId, blockId, @cast<u32>(oi), span, loans[@cast<usize>(conflictLoanId)].span, useSp)
   )
-  return .Ok(true)
 }
 
 fn scanMutConflictSingle(
@@ -1724,9 +1961,10 @@ fn scanCallSingle(
     if (dIdx < op.argCount && sIdx < op.argCount) {
       var dArg = argsAll[@cast<usize>(op.argsStart + dIdx)]
       var sArg = argsAll[@cast<usize>(op.argsStart + sIdx)]
-      if (dArg != NO_PLACE && sArg != NO_PLACE && storeEscapesToCallerSingle(cfg, curOrigin, dArg)) {
-        var srcOrig = storeEdgeSourceOriginSingle(cfg, meta, curOrigin, sArg, se.isDeep)
-        _ = try checkEscapeMaskSingle(loans, cfg.allowedReturnParamMask, srcOrig, sArg, blockId, opIdx, op.span, true, findings)
+      if (sArg != NO_PLACE && storeTargets(cfg, 1, curOrigin, dArg).escapesToCaller) {
+        var stored: [1]u64 = { 0 }
+        addArgumentLoans(cfg, meta, 1, curOrigin, sArg, se.ofReferent, stored[..])
+        _ = try checkEscapeMask(cfg, stored[..], sArg, blockId, opIdx, op.span, true, findings)
       }
     }
     si = si + 1
@@ -1769,7 +2007,7 @@ fn scanStoreOutParamSingle(
     var resolved = resolveStoreDerefTargetsSingle(cfg, curOrigin, op.dstPlace)
     if (places[@cast<usize>(op.dstPlace)].isParam || resolved.escapesToCaller) {
       var srcOrig = collectFullOriginSingle(cfg, meta, curOrigin, op.srcPlace)
-      _ = try checkEscapeMaskSingle(loans, cfg.allowedReturnParamMask, srcOrig, op.srcPlace, blockId, @cast<u32>(oi), op.span, true, findings)
+      _ = try checkEscapeMask(cfg, &[1]u64 { srcOrig }[..], op.srcPlace, blockId, @cast<u32>(oi), op.span, true, findings)
     }
   }
   return .Ok(true)
@@ -1825,7 +2063,7 @@ fn scanOpSingle(
     BorrowOpKind.Return => {
       if (op.srcPlace != NO_PLACE) {
         var retOrig = collectFullOriginSingle(cfg, meta, curOrigin, op.srcPlace)
-        _ = try checkEscapeMaskSingle(cfg.loans.asSlice(), cfg.allowedReturnParamMask, retOrig, op.srcPlace, blockId, @cast<u32>(oi), op.span, false, findings)
+        _ = try checkEscapeMask(cfg, &[1]u64 { retOrig }[..], op.srcPlace, blockId, @cast<u32>(oi), op.span, false, findings)
       }
     },
     BorrowOpKind.StoreOutParam => {
@@ -2080,7 +2318,7 @@ fn solveLivenessPass2bSingle(
   return .Ok(true)
 }
 
-// Disjoint root locals never overlap. Keep the full placesOverlap check for
+// Disjoint root locals never overlap. Keep the full loanCovers check for
 // candidates on the same root, including derefs, unions and indexing.
 // The first places.len entries are list heads indexed by root place ID.
 // The rest are links indexed by loan ID. Store IDs one-based so zero ends a list.
@@ -2102,6 +2340,61 @@ fn indexLoansByRoot(a: AllocRef, places: &[PlaceNode], loans: &[Loan]) -> Result
   return .Ok(index)
 }
 
+/// The loans that an access to a place can conflict with.
+enum LoansOf { None, Shared, Exclusive }
+
+fn loansOf(a: AllocRef, cfg: &BorrowCfg) -> Result<Vec<LoansOf>, AllocError> {
+  const places = cfg.places.asSlice()
+  const loans = cfg.loans.asSlice()
+  const byRoot = try indexLoansByRoot(a, places, loans)
+  const links = byRoot.asSlice()
+  var out = Vec<LoansOf>.new(a)
+  try out.pushRepeated(LoansOf.None, places.len)
+  for (var i: usize = 0; i < places.len; i++) {
+    var kind = LoansOf.None
+    for (var head = links[places[i].rootLocal]; head != 0 && kind != LoansOf.Exclusive; head = links[places.len + head - 1]) {
+      const loan = &loans[head - 1]
+      const isShared = loan.kind != LoanKind.Mut && loan.kind != LoanKind.TwoPhase
+      if ((isShared && kind != LoansOf.None) || !loanCovers(places, @cast<u32>(i), loan.place)) { continue }
+      kind = isShared ? LoansOf.Shared : LoansOf.Exclusive
+    }
+    out.asMutSlice()[i] = kind
+  }
+  return .Ok(out)
+}
+
+/// Whether the scan can find something at `op`. Most operations cannot conflict with any loan.
+fn needsScan(cfg: &BorrowCfg, meta: &SolvedMeta, kinds: &[LoansOf], op: &BorrowOp) -> bool {
+  return match op.kind {
+    BorrowOpKind.Init | BorrowOpKind.AssignOrigin | BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => false,
+    BorrowOpKind.Read | BorrowOpKind.BorrowShared => op.srcPlace != NO_PLACE && kinds[op.srcPlace] == LoansOf.Exclusive,
+    BorrowOpKind.StorageDead | BorrowOpKind.Move | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => op.srcPlace != NO_PLACE && kinds[op.srcPlace] != LoansOf.None,
+    BorrowOpKind.Write => op.dstPlace != NO_PLACE && kinds[op.dstPlace] != LoansOf.None,
+    BorrowOpKind.Call => op.sigIdx != NO_SIG && (cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].activateArgMask != 0
+      || cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].storeEdgesLen != 0
+      || cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].staticArgMask != 0),
+    BorrowOpKind.ReborrowShared | BorrowOpKind.ReborrowMut => {
+      const place = op.loanId == NO_LOAN ? NO_PLACE : cfg.loans.asSlice()[op.loanId].place
+      const kind = place == NO_PLACE ? LoansOf.None : kinds[place]
+      kind == LoansOf.Exclusive || (kind == LoansOf.Shared && op.kind == BorrowOpKind.ReborrowMut)
+    },
+    BorrowOpKind.Return => op.srcPlace != NO_PLACE
+      && (cfg.places.asSlice()[op.srcPlace].originSlot != NO_SLOT || meta.placeDescSlotsLen.asSlice()[op.srcPlace] != 0),
+    _ => true,
+  }
+}
+
+fn scansAny(cfg: &BorrowCfg, meta: &SolvedMeta, kinds: &[LoansOf]) -> bool {
+  const rpo = meta.rpo.asSlice()
+  for (var i: usize = 0; i < rpo.len; i++) {
+    const ops = cfg.blocks.asSlice()[rpo[i]].ops.asSlice()
+    for (var k: usize = 0; k < ops.len; k++) {
+      if (needsScan(cfg, meta, kinds, &ops[k])) { return true }
+    }
+  }
+  return false
+}
+
 /// Runs Pass 2 (Forward Origin + Backward NLL Liveness) and Pass 3 (Single Forward Conflict &
 /// Escape Scan) on the zero-overhead single-`u64` fast path (`nPlaces, nLoans, nSlots <= 64`).
 fn runPass2And3Single(
@@ -2109,15 +2402,13 @@ fn runPass2And3Single(
   cfg: &BorrowCfg,
   meta: &SolvedMeta,
   p1: &Pass1Output,
+  kinds: &[LoansOf],
   findings: &mut Vec<BorrowFinding>,
 ) -> Result<bool, AllocError> {
   var nBlocks = cfg.blocks.len()
   var nPlaces = meta.nPlaces
   var nLoans = meta.nLoans
   var nSlots = meta.nOriginSlots
-  if (nBlocks == 0 || nLoans == 0 || nSlots == 0) {
-    return .Ok(true)
-  }
   var places = cfg.places.asSlice()
   var loans = cfg.loans.asSlice()
   var blocks = cfg.blocks.asSlice()
@@ -2153,14 +2444,14 @@ fn runPass2And3Single(
     var allM: u64 = 0
     var mutM: u64 = 0
     var head = links[@cast<usize>(places[pi].rootLocal)]
-    if (head == 0) {
+    if (kinds[pi] == LoansOf.None) {
       pi += 1
       continue
     }
     while (head != 0) {
       var li = @cast<usize>(head) - 1
       var ln = &loans[li]
-      if (placesOverlap(places, pId, ln.place)) {
+      if (loanCovers(places, pId, ln.place)) {
         var lb = bit64(@cast<u32>(li))
         allM = allM | lb
         if (ln.kind == LoanKind.Mut || ln.kind == LoanKind.TwoPhase) {
@@ -2198,16 +2489,7 @@ fn runPass2And3Single(
       // Most reads and storage deaths cannot conflict with any loan.
       // Test their precomputed masks before passing the scan state.
       var op = &ops[oi]
-      const scan = match op.kind {
-        BorrowOpKind.Init | BorrowOpKind.AssignOrigin | BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => false,
-        BorrowOpKind.Read | BorrowOpKind.BorrowShared => op.srcPlace != NO_PLACE && pmlSlice[@cast<usize>(op.srcPlace)] != 0,
-        BorrowOpKind.StorageDead | BorrowOpKind.Move | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => op.srcPlace != NO_PLACE && palSlice[@cast<usize>(op.srcPlace)] != 0,
-        BorrowOpKind.Write => op.dstPlace != NO_PLACE && palSlice[@cast<usize>(op.dstPlace)] != 0,
-        BorrowOpKind.Call => op.sigIdx != NO_SIG && (cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].activateArgMask != 0
-          || cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].storeEdgesLen != 0
-          || cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].staticArgMask != 0),
-        _ => true,
-      }
+      const scan = needsScan(cfg, meta, kinds, op)
       if (scan) {
         _ = try scanOpSingle(cfg, meta, palSlice, pmlSlice, curOrigin.asSlice(), curAct, lbSlice, blockLiveOut, ops.len, b, oi, liveSlots, op, findings)
       }
@@ -2231,11 +2513,14 @@ fn runPass2And3Single(
 // of nonzero bits marks its index, while clears can safely leave a mark.
 owned struct OriginBuffer {
   words: Vec<u64>,
+  /// One bit for each word that was written. The bits from the end backwards tell which of these
+  /// words of bits are not zero, so that a visit does not cost the size of the buffer.
   touched: Vec<u64>,
 }
 
 fn markOriginWord(touched: &mut [u64], index: usize) {
   touched[index >> 6] |= 1u64 << @cast<u64>(index & 63)
+  touched[touched.len - 1 - (index >> 12)] |= 1u64 << @cast<u64>((index >> 6) & 63)
 }
 
 fn copyOriginSlot(buf: &mut OriginBuffer, dst: usize, src: usize, len: usize, weak: bool) {
@@ -2293,34 +2578,6 @@ fn foldFullOriginIntoSlotMulti(
   }
 }
 
-fn foldFullOriginIntoScratchMulti(
-  cfg: &BorrowCfg,
-  meta: &SolvedMeta,
-  lWords: usize,
-  curOrigin: &[u64],
-  srcPlace: u32,
-  scratch: &mut [u64],
-) {
-  if (srcPlace == NO_PLACE) {
-    return
-  }
-  var places = cfg.places.asSlice()
-  var su = @cast<usize>(srcPlace)
-  var sSlot = places[su].originSlot
-  if (sSlot != NO_SLOT) {
-    mwOrAssign(scratch, 0, curOrigin, @cast<usize>(sSlot) * lWords, lWords)
-  }
-  var dStart = meta.placeDescSlotsStart.asSlice()[su]
-  var dLen = meta.placeDescSlotsLen.asSlice()[su]
-  var dSlots = meta.placeDescSlots.asSlice()
-  var k: u32 = 0
-  while (k < dLen) {
-    var ds = @cast<usize>(dSlots[@cast<usize>(dStart + k)])
-    mwOrAssign(scratch, 0, curOrigin, ds * lWords, lWords)
-    k = k + 1
-  }
-}
-
 fn copyPlaceOriginsMulti(
   cfg: &BorrowCfg,
   meta: &SolvedMeta,
@@ -2359,6 +2616,21 @@ fn copyPlaceOriginsMulti(
       }
     }
     ch = nextSib[@cast<usize>(ch)]
+  }
+  for (var part = firstChild[dstPlace]; part != NO_PLACE; part = nextSib[part]) {
+    const node = &places[part]
+    if (node.projKind == ProjKind.Deref || cfg.findChild(srcPlace, node.projKind, node.fieldIdx) != NO_PLACE) { continue }
+    const start = meta.placeDescSlotsStart.asSlice()[part]
+    const end = start + meta.placeDescSlotsLen.asSlice()[part]
+    for (var k = start; k <= end; k++) {
+      const slot = k == end ? node.originSlot : meta.placeDescSlots.asSlice()[k]
+      if (slot == NO_SLOT) { continue }
+      if (sSlot != NO_SLOT) {
+        copyOriginSlot(curOrigin, @cast<usize>(slot) * lWords, @cast<usize>(sSlot) * lWords, lWords, weakUpdate)
+      } else if (!weakUpdate) {
+        mwZeroList(&mut curOrigin.words, @cast<usize>(slot) * lWords, lWords)
+      }
+    }
   }
 }
 
@@ -2462,23 +2734,15 @@ fn stepOriginMultiReborrow(
   }
 }
 
-fn spreadPlaceOriginsMulti(
-  cfg: &BorrowCfg,
-  meta: &SolvedMeta,
-  lWords: usize,
-  curOrigin: &mut OriginBuffer,
-  target: u32,
-  src: u32,
+fn addLoansWithinMulti(
+  places: &[PlaceNode], meta: &SolvedMeta, lWords: usize, origins: &mut OriginBuffer, target: u32, loans: &[u64],
 ) {
-  if (target == NO_PLACE || src == NO_PLACE) return
-  copyPlaceOriginsMulti(cfg, meta, lWords, curOrigin, target, src, true)
-  const tu = @cast<usize>(target)
-  const dStart = meta.placeDescSlotsStart.asSlice()[tu]
-  const dLen = meta.placeDescSlotsLen.asSlice()[tu]
-  for (var k: u32 = 0; k < dLen; k++) {
-    const slot = meta.placeDescSlots.asSlice()[@cast<usize>(dStart + k)]
-    foldFullOriginIntoSlotMulti(cfg, meta, lWords, curOrigin, slot, src)
-  }
+  const own = places[target].originSlot
+  if (own != NO_SLOT) { writeOriginSlot(origins, @cast<usize>(own) * lWords, loans, true) }
+  const start = meta.placeDescSlotsStart.asSlice()[target]
+  const count = meta.placeDescSlotsLen.asSlice()[target]
+  const inside = meta.placeDescSlots.asSlice()
+  for (var k = 0u32; k < count; k++) { writeOriginSlot(origins, @cast<usize>(inside[start + k]) * lWords, loans, true) }
 }
 
 fn storeIntoTargetMulti(
@@ -2494,18 +2758,14 @@ fn storeIntoTargetMulti(
   if (mapped != NO_PLACE) {
     copyPlaceOriginsMulti(cfg, meta, lWords, curOrigin, mapped, src, true)
   } else {
-    spreadPlaceOriginsMulti(cfg, meta, lWords, curOrigin, target, src)
+    foldFullOriginIntoSlotMulti(cfg, meta, lWords, curOrigin, cfg.places.asSlice()[target].originSlot, src)
+    const start = meta.placeDescSlotsStart.asSlice()[target]
+    const count = meta.placeDescSlotsLen.asSlice()[target]
+    for (var k = 0u32; k < count; k++) {
+      foldFullOriginIntoSlotMulti(cfg, meta, lWords, curOrigin, meta.placeDescSlots.asSlice()[start + k], src)
+    }
   }
 }
-
-fn applyStoreEdgeMulti(cfg: &BorrowCfg, meta: &SolvedMeta, lWords: usize, curOrigin: &mut OriginBuffer, derefDst: u32, src: u32) {
-  copyPlaceOriginsMulti(cfg, meta, lWords, curOrigin, derefDst, src, true)
-  var resolved = resolveStoreDerefTargetsMulti(cfg, lWords, curOrigin.words.asSlice(), derefDst)
-  for (var ti: usize = 0; ti < resolved.count; ti++) {
-    spreadPlaceOriginsMulti(cfg, meta, lWords, curOrigin, resolved.targets[ti], src)
-  }
-}
-
 
 fn stepOriginMultiStoreOutParam(
   cfg: &BorrowCfg,
@@ -2690,17 +2950,7 @@ fn stepOriginMultiCall(
     var dSlot = places[@cast<usize>(op.dstPlace)].originSlot
     if (dSlot != NO_SLOT && sig.returnOriginMask != 0) {
       mwZero(scratch, 0, lWords)
-      var rMask: u64 = sig.returnOriginMask
-      while (rMask != 0) {
-        var ai = ctz64(rMask)
-        rMask = rMask & (rMask - 1)
-        if (ai < op.argCount) {
-          var ap = argsAll[@cast<usize>(op.argsStart + ai)]
-          if (ap != NO_PLACE) {
-            foldFullOriginIntoScratchMulti(cfg, meta, lWords, curOrigin.words.asSlice(), ap, scratch)
-          }
-        }
-      }
+      addResultLoans(cfg, meta, lWords, curOrigin.words.asSlice(), op, &sig, scratch[..lWords])
       writeOriginSlot(curOrigin, @cast<usize>(dSlot) * lWords, scratch, places[@cast<usize>(op.dstPlace)].derefCount > 0)
     } else if (dSlot != NO_SLOT && places[@cast<usize>(op.dstPlace)].derefCount == 0) {
       mwZeroList(&mut curOrigin.words, @cast<usize>(dSlot) * lWords, lWords)
@@ -2719,20 +2969,11 @@ fn stepOriginMultiCall(
     if (dIdx < op.argCount && sIdx < op.argCount) {
       var dArg = argsAll[@cast<usize>(op.argsStart + dIdx)]
       var sArg = argsAll[@cast<usize>(op.argsStart + sIdx)]
-      var derefDst = cfg.findChild(dArg, ProjKind.Deref, 0)
-      if (derefDst != NO_PLACE && sArg != NO_PLACE) {
-        if (se.isDeep) {
-          var derefSrc = cfg.findChild(sArg, ProjKind.Deref, 0)
-          if (derefSrc != NO_PLACE) {
-            var srcTargets = resolveStoreDerefTargetsMulti(cfg, lWords, curOrigin.words.asSlice(), derefSrc)
-            applyStoreEdgeMulti(cfg, meta, lWords, curOrigin, derefDst, derefSrc)
-            for (var ti: usize = 0; ti < srcTargets.count; ti++) {
-              applyStoreEdgeMulti(cfg, meta, lWords, curOrigin, derefDst, srcTargets.targets[ti])
-            }
-          }
-        } else {
-          applyStoreEdgeMulti(cfg, meta, lWords, curOrigin, derefDst, sArg)
-        }
+      mwZero(scratch, 0, lWords)
+      addArgumentLoans(cfg, meta, lWords, curOrigin.words.asSlice(), sArg, se.ofReferent, scratch)
+      const to = storeTargets(cfg, lWords, curOrigin.words.asSlice(), dArg)
+      for (var i: usize = 0; i < to.count; i++) {
+        addLoansWithinMulti(places, meta, lWords, curOrigin, to.targets[i], scratch)
       }
     }
     si = si + 1
@@ -2787,6 +3028,8 @@ fn stepOriginMulti(
   fieldUses: &mut Vec<CallFieldUseEdge>,
 ) -> Result<bool, AllocError> {
   var places = cfg.places.asSlice()
+  const isBehind = movesFromBehind(cfg, op)
+  if (isBehind) { loansBehindRefs(cfg, meta, lWords, curOrigin.words.asSlice(), op, scratch) }
   match op.kind {
     BorrowOpKind.Init | BorrowOpKind.Write => {
       clearPlaceAndDescOriginMulti(cfg, meta, lWords, curOrigin, op.dstPlace)
@@ -2829,6 +3072,18 @@ fn stepOriginMulti(
       clearPlaceAndDescOriginMulti(cfg, meta, lWords, curOrigin, op.srcPlace)
     },
     BorrowOpKind.Read | BorrowOpKind.Return => {},
+  }
+  if (isBehind) {
+    writeOriginSlot(curOrigin, @cast<usize>(places[op.dstPlace].originSlot) * lWords, scratch, true)
+  }
+  if (redefinesReference(cfg, op)) {
+    const slot = @cast<usize>(places[op.dstPlace].originSlot) * lWords
+    var words = curOrigin.words.asMutSlice()
+    for (var w: usize = 0; w < lWords; w++) {
+      for (var held = words[slot + w]; held != 0; held &= held - 1) {
+        if (isThrough(places, cfg.loans.asSlice()[w * 64 + ctz64(held)].place, op.dstPlace)) { words[slot + w] &= ~(held & (~held + 1)) }
+      }
+    }
   }
   return .Ok(true)
 }
@@ -2904,7 +3159,7 @@ fn stepLivenessStorageDeadMulti(
   var opFlatIdx = p1.blockOpBase.asSlice()[@cast<usize>(blockId)] + @cast<usize>(opIdx)
   var dropActiveSlice = p1.dropOpActive.asSlice()
   var dropActive = opFlatIdx < dropActiveSlice.len && dropActiveSlice[opFlatIdx]
-    && !places[@cast<usize>(places[su].rootLocal)].dropIgnoresLoans
+  && !places[@cast<usize>(places[su].rootLocal)].dropIgnoresLoans
   if (dropActive) {
     if (sSlot != NO_SLOT) {
       mwSet(live, 0, sSlot)
@@ -3094,21 +3349,6 @@ fn collectFullOriginMulti(
   }
 }
 
-fn storeEdgeSourceOriginMulti(cfg: &BorrowCfg, meta: &SolvedMeta, lWords: usize, curOrigin: &[u64], sArg: u32, deep: bool, out: &mut [u64]) {
-  if (!deep) {
-    collectFullOriginMulti(cfg, meta, lWords, curOrigin, sArg, out)
-    return
-  }
-  mwZero(out, 0, lWords)
-  var derefSrc = cfg.findChild(sArg, ProjKind.Deref, 0)
-  if (derefSrc == NO_PLACE) return
-  foldFullOriginIntoScratchMulti(cfg, meta, lWords, curOrigin, derefSrc, out)
-  var targets = resolveStoreDerefTargetsMulti(cfg, lWords, curOrigin, derefSrc)
-  for (var ti: usize = 0; ti < targets.count; ti++) {
-    foldFullOriginIntoScratchMulti(cfg, meta, lWords, curOrigin, targets.targets[ti], out)
-  }
-}
-
 fn checkStaticArgMulti(
   loans: &[Loan],
   borrowlessParamMask: u64,
@@ -3139,65 +3379,6 @@ fn checkStaticArgMulti(
   return .Ok(true)
 }
 
-fn checkEscapeMaskMulti(
-  loans: &[Loan],
-  allowedReturnParamMask: u64,
-  loanMask: &[u64],
-  lWords: usize,
-  placeId: u32,
-  blockId: u32,
-  opIdx: u32,
-  span: Span,
-  isOutParamStore: bool,
-  findings: &mut Vec<BorrowFinding>,
-) -> Result<bool, AllocError> {
-  var envLoan: u32 = NO_LOAN
-  var localLoan: u32 = NO_LOAN
-  var ltMismatchLoan: u32 = NO_LOAN
-  var w: usize = 0
-  while (w < lWords) {
-    var m: u64 = loanMask[w]
-    while (m != 0) {
-      var lid = (@cast<u32>(w * 64)) + ctz64(m)
-      m = m & (m - 1)
-      var ln = loans[@cast<usize>(lid)]
-      if (ln.isStackEnv) {
-        if (envLoan == NO_LOAN) {
-          envLoan = lid
-        }
-      } else if (ln.isLocal) {
-        if (localLoan == NO_LOAN) {
-          localLoan = lid
-        }
-      } else if (!isOutParamStore && @cast<u32>(ln.paramIdx) < 64) {
-        if ((allowedReturnParamMask & bit64(@cast<u32>(ln.paramIdx))) == 0) {
-          if (ltMismatchLoan == NO_LOAN) {
-            ltMismatchLoan = lid
-          }
-        }
-      }
-    }
-    w = w + 1
-  }
-  if (envLoan != NO_LOAN) {
-    try findings.push(
-      makeFinding(BorrowDiagKind.StackEnvEscape, placeId, envLoan, blockId, opIdx, span, loans[@cast<usize>(envLoan)].span, Span.empty())
-    )
-  }
-  if (localLoan != NO_LOAN) {
-    var dk = isOutParamStore ? BorrowDiagKind.StoreEscapingLoan : BorrowDiagKind.DanglingReturn
-    try findings.push(
-      makeFinding(dk, placeId, localLoan, blockId, opIdx, span, loans[@cast<usize>(localLoan)].span, Span.empty())
-    )
-  }
-  if (ltMismatchLoan != NO_LOAN) {
-    try findings.push(
-      makeFinding(BorrowDiagKind.LifetimeMismatch, placeId, ltMismatchLoan, blockId, opIdx, span, loans[@cast<usize>(ltMismatchLoan)].span, Span.empty())
-    )
-  }
-  return .Ok(true)
-}
-
 fn recordConflictMulti(
   cfg: &BorrowCfg,
   meta: &SolvedMeta,
@@ -3215,10 +3396,12 @@ fn recordConflictMulti(
 ) -> Result<bool, AllocError> {
   var loans = cfg.loans.asSlice()
   var useSp = findLaterUseSpanMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, oi * sWords, blockId, oi, conflictLoanId)
-  try findings.push(
-    makeFinding(kind, placeId, conflictLoanId, blockId, @cast<u32>(oi), span, loans[@cast<usize>(conflictLoanId)].span, useSp)
+  // An owned environment dies before the closure or effect that uses it.
+  const isEnv = loans[@cast<usize>(conflictLoanId)].isStackEnv
+  return pushOnce(
+    findings,
+    makeFinding(isEnv ? BorrowDiagKind.StackEnvEscape : dropKind(cfg, kind, placeId), placeId, conflictLoanId, blockId, @cast<u32>(oi), span, loans[@cast<usize>(conflictLoanId)].span, useSp)
   )
-  return .Ok(true)
 }
 
 fn scanMutConflictMulti(
@@ -3227,7 +3410,7 @@ fn scanMutConflictMulti(
   lWords: usize,
   sWords: usize,
   pmlSlice: &[u64],
-  hasMutSlice: &[bool],
+  mutRows: &[u32],
   curOrigin: &[u64],
   curAct: &[u64],
   lbSlice: &[u64],
@@ -3239,13 +3422,13 @@ fn scanMutConflictMulti(
   liveLoans: &mut [u64],
   findings: &mut Vec<BorrowFinding>,
 ) -> Result<bool, AllocError> {
-  if (placeId == NO_PLACE || !hasMutSlice[@cast<usize>(placeId)]) {
+  if (placeId == NO_PLACE || mutRows[@cast<usize>(placeId)] == 0) {
     return .Ok(true)
   }
   if (!computeLiveLoansMulti(lbSlice, oi * sWords, sWords, curOrigin, lWords, liveLoans)) {
     return .Ok(true)
   }
-  var c = mwFirstIntersectionBit3(liveLoans, 0, curAct, 0, pmlSlice, @cast<usize>(placeId) * lWords, lWords)
+  var c = mwFirstIntersectionBit3(liveLoans, 0, curAct, 0, pmlSlice, @cast<usize>(mutRows[placeId]) * lWords, lWords)
   if (c != NO_LOAN) {
     _ = try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, diagKind, placeId, c, span, findings)
   }
@@ -3258,7 +3441,7 @@ fn scanAnyConflictMulti(
   lWords: usize,
   sWords: usize,
   palSlice: &[u64],
-  hasAnySlice: &[bool],
+  anyRows: &[u32],
   curOrigin: &[u64],
   lbSlice: &[u64],
   blockId: u32,
@@ -3269,13 +3452,13 @@ fn scanAnyConflictMulti(
   liveLoans: &mut [u64],
   findings: &mut Vec<BorrowFinding>,
 ) -> Result<bool, AllocError> {
-  if (placeId == NO_PLACE || !hasAnySlice[@cast<usize>(placeId)]) {
+  if (placeId == NO_PLACE || anyRows[@cast<usize>(placeId)] == 0) {
     return .Ok(true)
   }
   if (!computeLiveLoansMulti(lbSlice, oi * sWords, sWords, curOrigin, lWords, liveLoans)) {
     return .Ok(true)
   }
-  var c = mwFirstIntersectionBit(liveLoans, 0, palSlice, @cast<usize>(placeId) * lWords, lWords)
+  var c = mwFirstIntersectionBit(liveLoans, 0, palSlice, @cast<usize>(anyRows[placeId]) * lWords, lWords)
   if (c != NO_LOAN) {
     _ = try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, diagKind, placeId, c, span, findings)
   }
@@ -3289,8 +3472,8 @@ fn scanMoveMulti(
   sWords: usize,
   palSlice: &[u64],
   pmlSlice: &[u64],
-  hasAnySlice: &[bool],
-  hasMutSlice: &[bool],
+  anyRows: &[u32],
+  mutRows: &[u32],
   curOrigin: &[u64],
   curAct: &[u64],
   lbSlice: &[u64],
@@ -3306,7 +3489,7 @@ fn scanMoveMulti(
   var places = cfg.places.asSlice()
   var su = @cast<usize>(op.srcPlace)
   var isCopy = places[su].isCopy
-  if (!((isCopy && hasMutSlice[su]) || (!isCopy && hasAnySlice[su]))) {
+  if (!((isCopy && mutRows[su] != 0) || (!isCopy && anyRows[su] != 0))) {
     return .Ok(true)
   }
   if (!computeLiveLoansMulti(lbSlice, oi * sWords, sWords, curOrigin, lWords, liveLoans)) {
@@ -3314,9 +3497,9 @@ fn scanMoveMulti(
   }
   var c: u32 = NO_LOAN
   if (isCopy) {
-    c = mwFirstIntersectionBit3(liveLoans, 0, curAct, 0, pmlSlice, su * lWords, lWords)
+    c = mwFirstIntersectionBit3(liveLoans, 0, curAct, 0, pmlSlice, @cast<usize>(mutRows[su]) * lWords, lWords)
   } else {
-    c = mwFirstIntersectionBit(liveLoans, 0, palSlice, su * lWords, lWords)
+    c = mwFirstIntersectionBit(liveLoans, 0, palSlice, @cast<usize>(anyRows[su]) * lWords, lWords)
   }
   if (c != NO_LOAN) {
     var dk = isCopy ? BorrowDiagKind.ReadWhileMutBorrowed : BorrowDiagKind.MoveWhileBorrowed
@@ -3331,7 +3514,7 @@ fn scanActivateLoanMulti(
   lWords: usize,
   sWords: usize,
   palSlice: &[u64],
-  hasAnySlice: &[bool],
+  anyRows: &[u32],
   curOrigin: &[u64],
   lbSlice: &[u64],
   blockId: u32,
@@ -3367,10 +3550,10 @@ fn scanActivateLoanMulti(
       var lid = (@cast<u32>(w * 64)) + ctz64(m)
       m = m & (m - 1)
       var lp = loans[@cast<usize>(lid)].place
-      if (lp != NO_PLACE && hasAnySlice[@cast<usize>(lp)]) {
+      if (lp != NO_PLACE && anyRows[@cast<usize>(lp)] != 0) {
         mwCopy(tmpOthers, 0, liveLoans, 0, lWords)
         mwClear(tmpOthers, 0, lid)
-        var c = mwFirstIntersectionBit(tmpOthers, 0, palSlice, @cast<usize>(lp) * lWords, lWords)
+        var c = mwFirstIntersectionBit(tmpOthers, 0, palSlice, @cast<usize>(anyRows[lp]) * lWords, lWords)
         if (c != NO_LOAN) {
           _ = try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, BorrowDiagKind.MutBorrowWhileBorrowed, lp, c, op.span, findings)
         }
@@ -3388,8 +3571,8 @@ fn scanReborrowMulti(
   sWords: usize,
   palSlice: &[u64],
   pmlSlice: &[u64],
-  hasAnySlice: &[bool],
-  hasMutSlice: &[bool],
+  anyRows: &[u32],
+  mutRows: &[u32],
   curOrigin: &[u64],
   curAct: &[u64],
   lbSlice: &[u64],
@@ -3413,7 +3596,7 @@ fn scanReborrowMulti(
   if (derefPlace == NO_PLACE) {
     return .Ok(true)
   }
-  var hasMask = isMut ? hasAnySlice[@cast<usize>(derefPlace)] : hasMutSlice[@cast<usize>(derefPlace)]
+  var hasMask = isMut ? anyRows[@cast<usize>(derefPlace)] != 0 : mutRows[@cast<usize>(derefPlace)] != 0
   if (!hasMask) {
     return .Ok(true)
   }
@@ -3437,9 +3620,9 @@ fn scanReborrowMulti(
   }
   var c: u32 = NO_LOAN
   if (isMut) {
-    c = mwFirstIntersectionBit(liveLoans, 0, palSlice, @cast<usize>(derefPlace) * lWords, lWords)
+    c = mwFirstIntersectionBit(liveLoans, 0, palSlice, @cast<usize>(anyRows[derefPlace]) * lWords, lWords)
   } else {
-    c = mwFirstIntersectionBit3(liveLoans, 0, curAct, 0, pmlSlice, @cast<usize>(derefPlace) * lWords, lWords)
+    c = mwFirstIntersectionBit3(liveLoans, 0, curAct, 0, pmlSlice, @cast<usize>(mutRows[derefPlace]) * lWords, lWords)
   }
   if (c != NO_LOAN) {
     var dk = isMut ? BorrowDiagKind.MutBorrowWhileBorrowed : BorrowDiagKind.BorrowWhileMutBorrowed
@@ -3454,7 +3637,7 @@ fn scanCallMulti(
   lWords: usize,
   sWords: usize,
   palSlice: &[u64],
-  hasAnySlice: &[bool],
+  anyRows: &[u32],
   curOrigin: &[u64],
   lbSlice: &[u64],
   blockId: u32,
@@ -3494,10 +3677,10 @@ fn scanCallMulti(
                   m = m & (m - 1)
                   if (loans[@cast<usize>(lid)].kind == LoanKind.TwoPhase) {
                     var lp = loans[@cast<usize>(lid)].place
-                    if (lp != NO_PLACE && hasAnySlice[@cast<usize>(lp)]) {
+                    if (lp != NO_PLACE && anyRows[@cast<usize>(lp)] != 0) {
                       mwCopy(tmpOthers, 0, liveLoans, 0, lWords)
                       mwClear(tmpOthers, 0, lid)
-                      var c = mwFirstIntersectionBit(tmpOthers, 0, palSlice, @cast<usize>(lp) * lWords, lWords)
+                      var c = mwFirstIntersectionBit(tmpOthers, 0, palSlice, @cast<usize>(anyRows[lp]) * lWords, lWords)
                       if (c != NO_LOAN) {
                         _ = try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, BorrowDiagKind.MutBorrowWhileBorrowed, lp, c, op.span, findings)
                       }
@@ -3521,9 +3704,10 @@ fn scanCallMulti(
     if (dIdx < op.argCount && sIdx < op.argCount) {
       var dArg = argsAll[@cast<usize>(op.argsStart + dIdx)]
       var sArg = argsAll[@cast<usize>(op.argsStart + sIdx)]
-      if (dArg != NO_PLACE && sArg != NO_PLACE && storeEscapesToCallerMulti(cfg, lWords, curOrigin, dArg)) {
-        storeEdgeSourceOriginMulti(cfg, meta, lWords, curOrigin, sArg, se.isDeep, scratch)
-        _ = try checkEscapeMaskMulti(loans, cfg.allowedReturnParamMask, scratch, lWords, sArg, blockId, opIdx, op.span, true, findings)
+      if (sArg != NO_PLACE && storeTargets(cfg, lWords, curOrigin, dArg).escapesToCaller) {
+        mwZero(scratch, 0, lWords)
+        addArgumentLoans(cfg, meta, lWords, curOrigin, sArg, se.ofReferent, scratch)
+        _ = try checkEscapeMask(cfg, scratch, sArg, blockId, opIdx, op.span, true, findings)
       }
     }
     si = si + 1
@@ -3550,7 +3734,7 @@ fn scanStoreOutParamMulti(
   lWords: usize,
   sWords: usize,
   palSlice: &[u64],
-  hasAnySlice: &[bool],
+  anyRows: &[u32],
   curOrigin: &[u64],
   lbSlice: &[u64],
   blockId: u32,
@@ -3563,14 +3747,14 @@ fn scanStoreOutParamMulti(
   if (op.dstPlace == NO_PLACE) {
     return .Ok(true)
   }
-  _ = try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op.dstPlace, BorrowDiagKind.AssignWhileBorrowed, op.span, liveLoans, findings)
+  _ = try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, anyRows, curOrigin, lbSlice, blockId, oi, op.dstPlace, BorrowDiagKind.AssignWhileBorrowed, op.span, liveLoans, findings)
   if (op.srcPlace != NO_PLACE) {
     var places = cfg.places.asSlice()
     var loans = cfg.loans.asSlice()
     var resolved = resolveStoreDerefTargetsMulti(cfg, lWords, curOrigin, op.dstPlace)
     if (places[@cast<usize>(op.dstPlace)].isParam || resolved.escapesToCaller) {
       collectFullOriginMulti(cfg, meta, lWords, curOrigin, op.srcPlace, scratch)
-      _ = try checkEscapeMaskMulti(loans, cfg.allowedReturnParamMask, scratch, lWords, op.srcPlace, blockId, @cast<u32>(oi), op.span, true, findings)
+      _ = try checkEscapeMask(cfg, scratch, op.srcPlace, blockId, @cast<u32>(oi), op.span, true, findings)
     }
   }
   return .Ok(true)
@@ -3583,8 +3767,8 @@ fn scanOpMulti(
   sWords: usize,
   palSlice: &[u64],
   pmlSlice: &[u64],
-  hasAnySlice: &[bool],
-  hasMutSlice: &[bool],
+  anyRows: &[u32],
+  mutRows: &[u32],
   curOrigin: &[u64],
   curAct: &[u64],
   lbSlice: &[u64],
@@ -3602,43 +3786,43 @@ fn scanOpMulti(
 ) -> Result<bool, AllocError> {
   match op.kind {
     BorrowOpKind.Read => {
-      _ = try scanMutConflictMulti(cfg, meta, lWords, sWords, pmlSlice, hasMutSlice, curOrigin, curAct, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.ReadWhileMutBorrowed, op.span, liveLoans, findings)
+      _ = try scanMutConflictMulti(cfg, meta, lWords, sWords, pmlSlice, mutRows, curOrigin, curAct, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.ReadWhileMutBorrowed, op.span, liveLoans, findings)
     },
     BorrowOpKind.Write => {
-      _ = try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op.dstPlace, BorrowDiagKind.AssignWhileBorrowed, op.span, liveLoans, findings)
+      _ = try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, anyRows, curOrigin, lbSlice, blockId, oi, op.dstPlace, BorrowDiagKind.AssignWhileBorrowed, op.span, liveLoans, findings)
     },
     BorrowOpKind.Move => {
-      _ = try scanMoveMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, hasAnySlice, hasMutSlice, curOrigin, curAct, lbSlice, blockId, oi, op, liveLoans, findings)
+      _ = try scanMoveMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, anyRows, mutRows, curOrigin, curAct, lbSlice, blockId, oi, op, liveLoans, findings)
     },
     BorrowOpKind.BorrowShared => {
-      _ = try scanMutConflictMulti(cfg, meta, lWords, sWords, pmlSlice, hasMutSlice, curOrigin, curAct, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.BorrowWhileMutBorrowed, op.span, liveLoans, findings)
+      _ = try scanMutConflictMulti(cfg, meta, lWords, sWords, pmlSlice, mutRows, curOrigin, curAct, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.BorrowWhileMutBorrowed, op.span, liveLoans, findings)
     },
     BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => {
-      _ = try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.MutBorrowWhileBorrowed, op.span, liveLoans, findings)
+      _ = try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, anyRows, curOrigin, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.MutBorrowWhileBorrowed, op.span, liveLoans, findings)
     },
     BorrowOpKind.ActivateLoan => {
-      _ = try scanActivateLoanMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, tmpOthers, findings)
+      _ = try scanActivateLoanMulti(cfg, meta, lWords, sWords, palSlice, anyRows, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, tmpOthers, findings)
     },
     BorrowOpKind.ReborrowShared => {
-      _ = try scanReborrowMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, hasAnySlice, hasMutSlice, curOrigin, curAct, lbSlice, liveOutSlice, bu, opsLen, blockId, oi, op, false, snapLive, liveLoans, findings)
+      _ = try scanReborrowMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, anyRows, mutRows, curOrigin, curAct, lbSlice, liveOutSlice, bu, opsLen, blockId, oi, op, false, snapLive, liveLoans, findings)
     },
     BorrowOpKind.ReborrowMut => {
-      _ = try scanReborrowMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, hasAnySlice, hasMutSlice, curOrigin, curAct, lbSlice, liveOutSlice, bu, opsLen, blockId, oi, op, true, snapLive, liveLoans, findings)
+      _ = try scanReborrowMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, anyRows, mutRows, curOrigin, curAct, lbSlice, liveOutSlice, bu, opsLen, blockId, oi, op, true, snapLive, liveLoans, findings)
     },
     BorrowOpKind.Call => {
-      _ = try scanCallMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, tmpOthers, findings)
+      _ = try scanCallMulti(cfg, meta, lWords, sWords, palSlice, anyRows, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, tmpOthers, findings)
     },
     BorrowOpKind.StorageDead => {
-      _ = try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.DropWhileBorrowed, op.span, liveLoans, findings)
+      _ = try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, anyRows, curOrigin, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.DropWhileBorrowed, op.span, liveLoans, findings)
     },
     BorrowOpKind.Return => {
       if (op.srcPlace != NO_PLACE) {
         collectFullOriginMulti(cfg, meta, lWords, curOrigin, op.srcPlace, scratch)
-        _ = try checkEscapeMaskMulti(cfg.loans.asSlice(), cfg.allowedReturnParamMask, scratch, lWords, op.srcPlace, blockId, @cast<u32>(oi), op.span, false, findings)
+        _ = try checkEscapeMask(cfg, scratch, op.srcPlace, blockId, @cast<u32>(oi), op.span, false, findings)
       }
     },
     BorrowOpKind.StoreOutParam => {
-      _ = try scanStoreOutParamMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, findings)
+      _ = try scanStoreOutParamMulti(cfg, meta, lWords, sWords, palSlice, anyRows, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, findings)
     },
     BorrowOpKind.Init | BorrowOpKind.AssignOrigin | BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {},
   }
@@ -3677,19 +3861,18 @@ fn mergeOriginRow(dst: &mut OriginBuffer, row: &[OriginWord]) {
 }
 
 fn clearOriginRow(dst: &mut OriginBuffer) {
-  {
-    var words = dst.words.asMutSlice()
-    var touched = dst.touched.asMutSlice()
-    var group: usize = 0
-    while (group < touched.len) {
-      var bits = touched[group]
-      while (bits != 0) {
+  var words = dst.words.asMutSlice()
+  var touched = dst.touched.asMutSlice()
+  for (var top: usize = 0; top * 4096 < words.len; top++) {
+    const last = touched.len - 1 - top
+    for (var groups = touched[last]; groups != 0; groups &= groups - 1) {
+      const group = top * 64 + @cast<usize>(@ctz(groups))
+      for (var bits = touched[group]; bits != 0; bits &= bits - 1) {
         words[group * 64 + @cast<usize>(@ctz(bits))] = 0
-        bits &= bits - 1
       }
       touched[group] = 0
-      group += 1
     }
+    touched[last] = 0
   }
 }
 
@@ -3707,29 +3890,32 @@ fn saveOriginRow(row: &mut Vec<OriginWord>, src: &mut OriginBuffer, reset: bool)
   var n: usize = 0
   var words = src.words.asMutSlice()
   var touched = src.touched.asMutSlice()
-  var group: usize = 0
-  while (group < touched.len) {
-    var bits = touched[group]
-    if (reset) { touched[group] = 0 }
-    while (bits != 0) {
-      var i = group * 64 + @cast<usize>(@ctz(bits))
-      bits &= bits - 1
-      var word = words[i]
-      if (word == 0) { continue }
-      if (reset) { words[i] = 0 }
-      var entry = OriginWord { .index = i, .bits = word }
-      if (n < oldLen) {
-        var old = row.asSlice()[n]
-        if (old.index != i || old.bits != word) {
-          row.asMutSlice()[n] = entry
-          changed = true
+  for (var top: usize = 0; top * 4096 < words.len; top++) {
+    const last = touched.len - 1 - top
+    for (var groups = touched[last]; groups != 0; groups &= groups - 1) {
+      const group = top * 64 + @cast<usize>(@ctz(groups))
+      var bits = touched[group]
+      if (reset) { touched[group] = 0 }
+      while (bits != 0) {
+        var i = group * 64 + @cast<usize>(@ctz(bits))
+        bits &= bits - 1
+        var word = words[i]
+        if (word == 0) { continue }
+        if (reset) { words[i] = 0 }
+        var entry = OriginWord { .index = i, .bits = word }
+        if (n < oldLen) {
+          var old = row.asSlice()[n]
+          if (old.index != i || old.bits != word) {
+            row.asMutSlice()[n] = entry
+            changed = true
+          }
+        } else {
+          try row.push(entry)
         }
-      } else {
-        try row.push(entry)
+        n += 1
       }
-      n += 1
     }
-    group += 1
+    if (reset) { touched[last] = 0 }
   }
   if (n < oldLen) { row.truncate(n) }
   return .Ok(changed || oldLen != n)
@@ -3769,15 +3955,15 @@ fn loadBlockOrigins(
   }
 }
 
-// A leaf root first overwritten in its only block has no incoming or
-// outgoing origin dependencies. Reads must be considered before the
+// A local that only one block names, and that this block overwrites first, takes no origins in and
+// gives none out. Its end elsewhere only clears it. Reads must be considered before the
 // destination, including for self-assignment and aliased call arguments.
-// Keep every loan target and out-parameter: indirect accesses can reach
+// Keep every local with a loan or an out-parameter: indirect accesses can reach
 // those without mentioning their place ID in an operation.
-fn noteOriginRead(owners: &mut [u32], place: u32, owner: u32) {
-  if (place != NO_PLACE && owners[@cast<usize>(place)] != owner) {
-    owners[@cast<usize>(place)] = NO_PLACE
-  }
+fn noteOriginRead(owners: &mut [u32], places: &[PlaceNode], place: u32, owner: u32) {
+  if (place == NO_PLACE) { return }
+  const root = places[place].rootLocal
+  if (owners[root] != owner) { owners[root] = NO_PLACE }
 }
 
 fn definesRootOrigin(op: &BorrowOp) -> bool {
@@ -3796,20 +3982,24 @@ fn blockLocalOrigins(a: AllocRef, cfg: &BorrowCfg, meta: &SolvedMeta) -> Result<
   var places = cfg.places.asSlice()
   var loans = cfg.loans.asSlice()
   var outParams = cfg.outParamPlaces.asSlice()
-  var firstChild = cfg.placeFirstChild.asSlice()
   var args = cfg.callArgs.asSlice()
   // Zero means unseen, NO_PLACE means shared or possibly read before
   // definition. Other values are one-based block IDs.
-  var ownerByPlace = try Vec<u32>.zeroed(a, places.len)
-  var owners = ownerByPlace.asMutSlice()
+  var ownerByRoot = try Vec<u32>.zeroed(a, places.len)
+  var owners = ownerByRoot.asMutSlice()
   var i: usize = 0
   while (i < loans.len) {
-    if (loans[i].place != NO_PLACE) { owners[@cast<usize>(loans[i].place)] = NO_PLACE }
+    if (loans[i].place != NO_PLACE) { owners[places[loans[i].place].rootLocal] = NO_PLACE }
     i += 1
   }
   i = 0
   while (i < outParams.len) {
-    owners[@cast<usize>(outParams[i])] = NO_PLACE
+    owners[places[outParams[i]].rootLocal] = NO_PLACE
+    i += 1
+  }
+  i = 0
+  while (i < places.len) {
+    if (places[i].isParam || places[i].hasDrop) { owners[places[i].rootLocal] = NO_PLACE }
     i += 1
   }
   var bi: usize = 0
@@ -3819,23 +4009,24 @@ fn blockLocalOrigins(a: AllocRef, cfg: &BorrowCfg, meta: &SolvedMeta) -> Result<
     var oi: usize = 0
     while (oi < ops.len) {
       var op = &ops[oi]
-      noteOriginRead(owners, op.srcPlace, owner)
+      oi += 1
+      if (op.kind == BorrowOpKind.StorageDead) { continue }
+      noteOriginRead(owners, places, op.srcPlace, owner)
       if (op.kind == BorrowOpKind.Call || op.kind == BorrowOpKind.ClosurePack || op.kind == BorrowOpKind.EffectPack) {
         var ai: u32 = 0
         while (ai < op.argCount) {
-          noteOriginRead(owners, args[@cast<usize>(op.argsStart + ai)], owner)
+          noteOriginRead(owners, places, args[@cast<usize>(op.argsStart + ai)], owner)
           ai += 1
         }
       }
       if (op.dstPlace != NO_PLACE) {
-        var du = @cast<usize>(op.dstPlace)
-        if (owners[du] == 0 && definesRootOrigin(op)) {
+        const du = places[op.dstPlace].rootLocal
+        if (owners[du] == 0 && op.dstPlace == du && definesRootOrigin(op)) {
           owners[du] = owner
         } else if (owners[du] != owner) {
           owners[du] = NO_PLACE
         }
       }
-      oi += 1
     }
     bi += 1
   }
@@ -3846,10 +4037,8 @@ fn blockLocalOrigins(a: AllocRef, cfg: &BorrowCfg, meta: &SolvedMeta) -> Result<
   var slotPlaces = meta.slotToPlace.asSlice()
   i = 0
   while (i < slotPlaces.len) {
-    var p = @cast<usize>(slotPlaces[i])
-    var owner = owners[p]
-    if (owner != 0 && owner != NO_PLACE && places[p].projKind == ProjKind.Root
-      && !places[p].isParam && !places[p].hasDrop && firstChild[p] == NO_PLACE) {
+    const owner = owners[places[slotPlaces[i]].rootLocal]
+    if (owner != 0 && owner != NO_PLACE) {
       var b = @cast<usize>(owner - 1)
       ids[blocks.len + i] = ids[b]
       ids[b] = @cast<u32>(i + 1)
@@ -4100,15 +4289,13 @@ fn runPass2And3Multi(
   cfg: &BorrowCfg,
   meta: &SolvedMeta,
   p1: &Pass1Output,
+  kinds: &[LoansOf],
   findings: &mut Vec<BorrowFinding>,
 ) -> Result<bool, AllocError> {
   var nBlocks = cfg.blocks.len()
   var nPlaces = meta.nPlaces
   var nLoans = meta.nLoans
   var nSlots = meta.nOriginSlots
-  if (nBlocks == 0 || nLoans == 0 || nSlots == 0) {
-    return .Ok(true)
-  }
   var lWords = wordsForCount(nLoans)
   var sWords = wordsForCount(nSlots)
   var blkOriginStride = nSlots * lWords
@@ -4123,7 +4310,7 @@ fn runPass2And3Multi(
   var originOut = try originRows(a, nBlocks)
   var curOrigin = OriginBuffer {
     .words = try allocZeroU64(a, blkOriginStride),
-    .touched = try allocZeroU64(a, wordsForCount(blkOriginStride)),
+    .touched = try allocZeroU64(a, wordsForCount(blkOriginStride) + wordsForCount(wordsForCount(blkOriginStride))),
   }
   var actIn = try allocZeroU64(a, nBlocks * lWords)
   var actOut = try allocZeroU64(a, nBlocks * lWords)
@@ -4146,46 +4333,35 @@ fn runPass2And3Multi(
   var liveBefore = try allocZeroU64(a, sWords <= 4 ? opBase[nBlocks] * sWords : 0usize)
   _ = try solveLivenessPass2bMulti(a, cfg, meta, p1, places, blocks, rpo, nBlocks, sWords, fuSlice, liveIn.asMutSlice(), liveOut.asMutSlice(), curLive.asMutSlice(), snapLive.asMutSlice(), liveBefore.asMutSlice())
 
-  // --- Precompute per-place conflict masks (flat `nPlaces * lWords`) ---
+  // --- Precompute the conflict masks of the places with loans (one row of `lWords` each) ---
   var byRoot = try indexLoansByRoot(a, places, loans)
   var links = byRoot.asSlice()
-  var placeAllLoans = try allocZeroU64(a, nPlaces * lWords)
-  var placeMutLoans = try allocZeroU64(a, nPlaces * lWords)
-  var placeHasAnyLoan = try Vec<bool>.zeroed(a, nPlaces)
-  var placeHasMutLoan = try Vec<bool>.zeroed(a, nPlaces)
-  var pi: usize = 0
-  while (pi < nPlaces) {
-    var pId = @cast<u32>(pi)
-    var pBase = pi * lWords
-    var anyL: bool = false
-    var mutL: bool = false
-    var head = links[@cast<usize>(places[pi].rootLocal)]
-    if (head == 0) {
-      pi += 1
-      continue
+  // Zero stands for a place without such loans.
+  var anyRowOf = try Vec<u32>.zeroed(a, nPlaces)
+  var mutRowOf = try Vec<u32>.zeroed(a, nPlaces)
+  var rowCount: usize = 1
+  for (var i: usize = 0; i < nPlaces; i++) {
+    if (kinds[i] == LoansOf.None) { continue }
+    anyRowOf.asMutSlice()[i] = @cast<u32>(rowCount)
+    if (kinds[i] == LoansOf.Exclusive) { mutRowOf.asMutSlice()[i] = @cast<u32>(rowCount) }
+    rowCount++
+  }
+  const anyRows = anyRowOf.asSlice()
+  const mutRows = mutRowOf.asSlice()
+  var placeAllLoans = try allocZeroU64(a, rowCount * lWords)
+  var placeMutLoans = try allocZeroU64(a, rowCount * lWords)
+  for (var i: usize = 0; i < nPlaces; i++) {
+    if (anyRows[i] == 0) { continue }
+    const base = @cast<usize>(anyRows[i]) * lWords
+    for (var head = links[places[i].rootLocal]; head != 0; head = links[places.len + head - 1]) {
+      const loan = &loans[head - 1]
+      if (!loanCovers(places, @cast<u32>(i), loan.place)) { continue }
+      mwSetList(&mut placeAllLoans, base, head - 1)
+      if (loan.kind == LoanKind.Mut || loan.kind == LoanKind.TwoPhase) { mwSetList(&mut placeMutLoans, base, head - 1) }
     }
-    while (head != 0) {
-      var li = @cast<usize>(head) - 1
-      var ln = &loans[li]
-      if (placesOverlap(places, pId, ln.place)) {
-        var lid = @cast<u32>(li)
-        mwSetList(&mut placeAllLoans, pBase, lid)
-        anyL = true
-        if (ln.kind == LoanKind.Mut || ln.kind == LoanKind.TwoPhase) {
-          mwSetList(&mut placeMutLoans, pBase, lid)
-          mutL = true
-        }
-      }
-      head = links[places.len + li]
-    }
-    placeHasAnyLoan.asMutSlice()[pi] = anyL
-    placeHasMutLoan.asMutSlice()[pi] = mutL
-    pi = pi + 1
   }
   var palSlice = placeAllLoans.asSlice()
   var pmlSlice = placeMutLoans.asSlice()
-  var hasAnySlice = placeHasAnyLoan.asSlice()
-  var hasMutSlice = placeHasMutLoan.asSlice()
 
   // --- Pass 3: Single Forward Conflict & Escape Scan ---
   var maxOps: usize = 0
@@ -4199,7 +4375,9 @@ fn runPass2And3Multi(
       ri0 = ri0 + 1
     }
   }
-  var liveBeforeBuf = try allocZeroU64(a, maxOps * sWords)
+  // Each block writes the rows of its operations before it reads them.
+  var liveBeforeBuf = Vec<u64>.new(a)
+  if (liveBefore.len() == 0) { _ = unsafe { try liveBeforeBuf.extendUninitialized(maxOps * sWords) } }
   var liveLoans = try allocZeroU64(a, lWords)
   var tmpOthers = try allocZeroU64(a, lWords)
   var dummyFu = Vec<CallFieldUseEdge>.new(a)
@@ -4250,18 +4428,9 @@ fn runPass2And3Multi(
       // Most reads and storage deaths cannot conflict with any loan.
       // Test their precomputed masks before passing the scan state.
       var op = &ops[oi]
-      const scan = match op.kind {
-        BorrowOpKind.Init | BorrowOpKind.AssignOrigin | BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => false,
-        BorrowOpKind.Read | BorrowOpKind.BorrowShared => op.srcPlace != NO_PLACE && hasMutSlice[@cast<usize>(op.srcPlace)],
-        BorrowOpKind.StorageDead | BorrowOpKind.Move | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => op.srcPlace != NO_PLACE && hasAnySlice[@cast<usize>(op.srcPlace)],
-        BorrowOpKind.Write => op.dstPlace != NO_PLACE && hasAnySlice[@cast<usize>(op.dstPlace)],
-        BorrowOpKind.Call => op.sigIdx != NO_SIG && (cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].activateArgMask != 0
-          || cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].storeEdgesLen != 0
-          || cfg.sigs.asSlice()[@cast<usize>(op.sigIdx)].staticArgMask != 0),
-        _ => true,
-      }
+      const scan = needsScan(cfg, meta, kinds, op)
       if (scan) {
-        _ = try scanOpMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, hasAnySlice, hasMutSlice, curOrigin.words.asSlice(), curActSlice, lbSlice, liveOutSlice, bu, ops.len, b, oi, op, scratchSlice, snapLiveSlice, liveLoansSlice, tmpOthersSlice, findings)
+        _ = try scanOpMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, anyRows, mutRows, curOrigin.words.asSlice(), curActSlice, lbSlice, liveOutSlice, bu, ops.len, b, oi, op, scratchSlice, snapLiveSlice, liveLoansSlice, tmpOthersSlice, findings)
       }
 
       if (changesOrigin(ops[oi].kind)) {
@@ -4277,6 +4446,46 @@ fn runPass2And3Multi(
 // =================================================================================================
 // 4. Top-Level 3-Pass Borrow-Checker Entry Points
 // =================================================================================================
+fn isIn(list: &[u32], place: u32) -> bool {
+  for (var i: usize = 0; i < list.len; i++) {
+    if (list[i] == place) { return true }
+  }
+  return false
+}
+
+/// A body has no drop flags for the captures it puts back: where it gives one a new value, the old
+/// one is gone on every path or on none, and where it ends, all are there (`V0079`). The findings
+/// of the first pass start at `first`.
+fn checkLentPlaces(cfg: &BorrowCfg, plan: &mut DropPlan, first: usize, findings: &mut Vec<BorrowFinding>) -> Result<bool, AllocError> {
+  const places = cfg.places.asSlice()
+  const lent = cfg.lentPlaces.asSlice()
+  const blocks = cfg.blocks.asSlice()
+  const found = findings.asMutSlice()
+  for (var i = first; i < found.len; i++) {
+    const f = &mut found[i]
+    if (f.blockId < blocks.len && blocks[f.blockId].ops.asSlice()[f.opIdx].kind == BorrowOpKind.Return && isIn(lent, f.placeId)) {
+      *f = makeFinding(BorrowDiagKind.CannotMoveOutOfRef, f.placeId, NO_LOAN, f.blockId, f.opIdx, f.borrowSpan, Span.empty(), Span.empty())
+    }
+  }
+  const drops = plan.overwriteDrops.asMutSlice()
+  for (var i: usize = 0; i < drops.len; i++) {
+    const drop = &mut drops[i]
+    if (drop.targetPlace == NO_PLACE || !isIn(lent, places[drop.targetPlace].rootLocal)) { continue }
+    drop.localId = NO_DECL
+    if (drop.kind != OverwriteDropKind.FlagDrop) { continue }
+    for (var b: usize = 0; b < blocks.len; b++) {
+      const ops = blocks[b].ops.asSlice()
+      for (var k: usize = 0; k < ops.len; k++) {
+        if (ops[k].sourceExprId != drop.exprId || ops[k].dstPlace != drop.targetPlace) { continue }
+        try findings.push(makeFinding(
+          BorrowDiagKind.CannotMoveOutOfRef, drop.targetPlace, NO_LOAN, @cast<u32>(b), @cast<u32>(k), ops[k].span, Span.empty(), Span.empty()
+          ))
+      }
+    }
+  }
+  return .Ok(true)
+}
+
 fn runPass1Dispatch(
   a: AllocRef,
   cfg: &BorrowCfg,
@@ -4284,22 +4493,26 @@ fn runPass1Dispatch(
   findings: &mut Vec<BorrowFinding>,
   dropFlagPlaces: &mut Vec<u32>,
 ) -> Result<Pass1Output, AllocError> {
-  if (meta.nPlaces <= 64) {
-    return runPass1Single(a, cfg, meta, findings, dropFlagPlaces)
-  }
-  return runPass1Multi(a, cfg, meta, findings, dropFlagPlaces)
+  const first = findings.len()
+  var out = meta.nPlaces <= 64
+    ? try runPass1Single(a, cfg, meta, findings, dropFlagPlaces)
+  : try runPass1Multi(a, cfg, meta, findings, dropFlagPlaces)
+  if (cfg.lentPlaces.len() != 0) { try checkLentPlaces(cfg, &mut out.dropPlan, first, findings) }
+  return .Ok(out)
 }
 
 // Incoming parameter origins have no borrowed place, so they can never
 // contribute to an overlap conflict. They can only fail an escape check
-// when a parameter is excluded by the return-lifetime mask. Pass 1 still
-// runs in full for initialization, moves and the ordered drop plan.
+// when a parameter is excluded by the return-lifetime mask, or by the one
+// for stores if there are any. Pass 1 still runs in full for
+// initialization, moves and the ordered drop plan.
 fn needsLoanAnalysis(cfg: &BorrowCfg) -> bool {
   const loans = cfg.loans.asSlice()
+  const free = cfg.allowedReturnParamMask & (cfg.outParamPlaces.isEmpty() ? ~0u64 : ~cfg.shortStoreParamMask)
   for (var i: usize = 0; i < loans.len; i++) {
     const ln = &loans[i]
     if (ln.place != NO_PLACE || ln.kind != LoanKind.Shared || ln.isLocal || ln.isStackEnv
-      || ln.paramIdx >= 64 || (cfg.allowedReturnParamMask & bit64(@cast<u32>(ln.paramIdx))) == 0) {
+      || ln.paramIdx >= 64 || (free & bit64(@cast<u32>(ln.paramIdx))) == 0) {
       return true
     }
   }
@@ -4329,13 +4542,16 @@ pub fn solveBorrowCfgWithTiming(
 
   var p1 = try runPass1Dispatch(a, &*cfg, &meta, &mut findings, &mut dropFlagPlaces)
 
-  if (needsLoanAnalysis(&*cfg)) {
-    // Loan sets and liveness index loans and origin slots only. Place
-    // masks from initialization are read with their own word stride.
-    if (meta.nLoans <= 64 && meta.nOriginSlots <= 64) {
-      _ = try runPass2And3Single(a, &*cfg, &meta, &p1, &mut findings)
+  if (meta.nOriginSlots != 0 && needsLoanAnalysis(&*cfg)) {
+    const kinds = try loansOf(a, &*cfg)
+    if (!scansAny(&*cfg, &meta, kinds.asSlice())) {
+      // Nothing touches what is borrowed, and no borrow leaves the body.
+    } else if (meta.nLoans <= 64 && meta.nOriginSlots <= 64) {
+      // Loan sets and liveness index loans and origin slots only. Place
+      // masks from initialization are read with their own word stride.
+      _ = try runPass2And3Single(a, &*cfg, &meta, &p1, kinds.asSlice(), &mut findings)
     } else {
-      _ = try runPass2And3Multi(a, &*cfg, &meta, &p1, &mut findings)
+      _ = try runPass2And3Multi(a, &*cfg, &meta, &p1, kinds.asSlice(), &mut findings)
     }
   }
 
@@ -4348,11 +4564,14 @@ pub fn solveBorrowCfgWithTiming(
     elNs = elapsedNs(&t0, &t1)
   }
   var outDropPlan = replace(&mut p1.dropPlan, DropPlan.empty(a))
+  outDropPlan.endedTemporaries = replace(&mut cfg.endedTemporaries, Vec<u32>.new(a))
   return .Ok(
     BorrowCheckResult {
     .findings = findings,
     .dropFlagPlaces = dropFlagPlaces,
     .dropPlan = outDropPlan,
+    .lambdas = Vec<NestedUse>.new(a),
+    .thunks = Vec<NestedUse>.new(a),
     .skippedTrivial = false,
     .usedSingleWord = meta.useSingleWord,
     .numBlocks = @cast<u32>(numBlocks),

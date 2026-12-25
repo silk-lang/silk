@@ -150,6 +150,12 @@ Declare independent failures and required services with comma-separated rows, as
 ./build/release/silk --backend=llvm -O2 -o /tmp/app main.silk
 ```
 
+At `-O0` an index or a subslice outside its array, slice or `str` stops the
+program with its place, the index and the length, and fails a test. In an
+object from `-c` or `-S` it stops the program without a message. Optimized
+builds leave the checks out. `-fbounds-checks` and `-fno-bounds-checks` choose
+either at any level. Raw pointers and C files are never checked.
+
 Every optimization level uses the direct backend by default on x86-64 Linux
 and Apple Silicon macOS, for `silk` and `silk cc`. Silk picks LLVM without
 being asked for other targets (WebAssembly included), and for `-shared`,

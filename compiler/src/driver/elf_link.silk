@@ -34,6 +34,7 @@ import driver.elf_input {
   SectionKind,
   SharedFile,
   SharedLib,
+  WantedNames,
 }
 import driver.elf_patch as elf_patch
 import driver.elf_patch { ImportSlot, UnitKey, UnitRoom }
@@ -48,8 +49,8 @@ import std.collections.vec { Vec }
 import std.encoding.endian as endian
 import std.fs as fs
 import std.fs { FsError, MappedFile }
-import std.mem.allocator { AllocRef }
-import std.mem.layout { AllocError }
+import std.mem.allocator { AllocRef, Allocator }
+import std.mem.layout { AllocError, Layout }
 import std.mem.ops { replace }
 import std.path as path_mod
 import std.proc { Command }
@@ -153,6 +154,10 @@ pub owned struct LinkOptions {
   /// Names in the fragment that are private to a source file, so that no library gets to see them.
   pub privateNames: Vec<ByteBuf>,
   pub earlier: EarlierReferences,
+  /// The content of the read-only object `tableSymbol`, which ends with a zero word. A later
+  /// incremental link writes it anew without a look at the code.
+  pub table: ByteBuf,
+  pub tableSymbol: str,
   /// With this, a later build can change the program in place (`driver.elf_patch`): one key for each
   /// unit of the fragments, which are all there is but the startup code.
   pub patch: Vec<UnitKey>,
@@ -183,6 +188,8 @@ impl LinkOptions {
       .soname = ByteBuf.new(a),
       .privateNames = Vec<ByteBuf>.new(a),
       .earlier = EarlierReferences.none(a),
+      .table = ByteBuf.new(a),
+      .tableSymbol = "",
       .patch = Vec<UnitKey>.new(a),
     }
     return opts
@@ -363,6 +370,9 @@ pub owned struct IncrementalState {
   pub strtabLimitFileOff: u64,
   /// File offset of the section headers.
   pub sectionHeadersFileOff: u64,
+  /// File offset of the object `LinkOptions.tableSymbol` and its size, or 0 if the program has none.
+  pub tableFileOff: u64,
+  pub tableCap: u64,
   /// Aligned TLS block size (`alignUp(tlsMemSize, tlsAlign)`).
   pub tlsBlockSize: u64,
   /// Next free TLS offset inside `.tdata` headroom.
@@ -492,6 +502,37 @@ struct GlobalSym {
 
 static if (Target.os == TargetOs.Linux) {
   extern fn madvise(address: *void, len: usize, advice: i32) -> i32
+  extern fn mmap(address: *void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *void
+  extern fn munmap(address: *void, len: usize) -> i32
+
+  // Maps each program on its own: the kernel hands out zeros, and most of a small program is room
+  // for later links that nothing writes.
+  struct ImageAllocator { _reserved: u8, }
+
+  static _images: ImageAllocator = { 0 }
+
+  impl Allocator for ImageAllocator {
+    fn alloc(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+      const prot: i32 = 3 // PROT_READ | PROT_WRITE
+      const flags: i32 = 0x22 // MAP_PRIVATE | MAP_ANONYMOUS
+      const ptr = unsafe { mmap(nullptr, layout.size, prot, flags, -1, 0) }
+      if (@cast<usize>(ptr) == ~0usize) { return .Err(AllocError.OutOfMemory) }
+      return .Ok(ptr)
+    }
+
+    fn allocZeroed(self: &mut Self, layout: Layout) -> Result<*void, AllocError> { return self.alloc(layout) }
+
+    unsafe fn realloc(self: &mut Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> Result<*void, AllocError> {
+      const moved = try self.alloc(newLayout)
+      _ = @memcpy(moved, ptr, oldLayout.size < newLayout.size ? oldLayout.size : newLayout.size)
+      self.free(ptr, oldLayout)
+      return .Ok(moved)
+    }
+
+    unsafe fn resizeInPlace(self: &mut Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> bool { return false }
+
+    unsafe fn free(self: &mut Self, ptr: *void, layout: Layout) { _ = munmap(ptr, layout.size) }
+  }
 }
 
 struct SecPlacement {
@@ -647,8 +688,8 @@ fn readU32Le(data: &[u8], at: usize) -> u64 {
 // Memory for a program of `len` bytes, all zero. Large ones use huge pages: the kernel then sets up
 // memory twice a megabyte instead of every 4 KiB.
 fn newImage(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
-  var image = try ByteBuf.zeroed(a, len)
   static if (Target.os == TargetOs.Linux) {
+    const image = try ByteBuf.zeroed(unsafe { AllocRef.from(&mut _images) }, len)
     const page: usize = 2 * 1024 * 1024
     if (len >= 2 * page) {
       const start = @cast<usize>(image.asBytes().ptr)
@@ -656,8 +697,10 @@ fn newImage(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
       const advice: i32 = 14 // MADV_HUGEPAGE
       _ = unsafe { madvise(@cast<*void>(from), ((start + len) & ~(page - 1)) - from, advice) }
     }
+    return .Ok(image)
+  } else {
+    return ByteBuf.zeroed(a, len)
   }
-  return .Ok(image)
 }
 
 fn fillSlice(dst: &mut [u8], from: u64, to: u64, value: u8) {
@@ -4688,7 +4731,9 @@ fn emitLinkedImage(
     copyIntoSlice(image, @cast<usize>(thunksVaddr), thunksBuf.asBytes())
   }
   fillSlice(image, thunksSize > 0u64 ? thunksVaddr + thunksSize : pltVaddr + pltSize, textVaddr, 0x90)
-  fillSlice(image, textVaddr + textSize, seg2Off + seg2FileSz, 0xCC)
+  // A jump past the end of the text lands in its last page or on zeros.
+  const textPageEnd = alignUp(textVaddr + textSize, 4096u64)
+  fillSlice(image, textVaddr + textSize, textPageEnd < seg2Off + seg2FileSz ? textPageEnd : seg2Off + seg2FileSz, 0xCC)
   copyIntoSlice(image, @cast<usize>(dynamicVaddr), dynamicBytes.asBytes())
   copyIntoSlice(image, @cast<usize>(gotVaddr), gotBuf.asBytes())
 
@@ -4969,6 +5014,8 @@ fn emitLinkedImage(
       .strtabCursorFileOff = strtabFileOff + @cast<u64>(strtabSize),
       .strtabLimitFileOff = strtabFileOff + @cast<u64>(strtabSize) + strtabSpare,
       .sectionHeadersFileOff = shoff,
+      .tableFileOff = 0,
+      .tableCap = 0,
       .tlsBlockSize = tlsBlockSize,
       .tdataCursorVaddr = tdataCursorRel,
       .tdataCursorFileOff = tdataFileOff + tdataCursorRel,
@@ -5009,7 +5056,7 @@ fn emitLinkedImage(
 
 // Adds the built-in glibc 2.28 and `libgcc_s.so.1` to `libs`, `libc.so.6` first. With `wanted` it can
 // leave out functions of other names.
-fn addGlibc<'a>(a: AllocRef, libs: &mut Vec<SharedLib>, wanted: Option<&elf_input.Wanted<'a>>) -> Result<bool, AllocError> {
+fn addGlibc(a: AllocRef, libs: &mut Vec<SharedLib>, wanted: Option<&WantedNames>) -> Result<bool, AllocError> {
   var found = try elf_input.virtualGlibcLibraries(a, wanted)
   try libs.append(&mut found)
   return .Ok(true)
@@ -5233,11 +5280,11 @@ pub fn linkUnitsWithOptions(
   }
 
   if (withGlibc && !isStatic) {
-    var wanted = elf_input.Wanted.of(&symtab.index)
-    const entries = symtab.entries.asSlice()
-    for (var i: usize = 0; i < entries.len; i++) {
+    var wanted = WantedNames.of(&symtab.index)
+    const symbols = symtab.entries.asSlice()
+    for (var i: usize = 0; i < symbols.len; i++) {
       // The compiler's names for what programs define are none of glibc's.
-      const name = entries[i].name
+      const name = symbols[i].name
       if (!elf_input.startsWith(name, "silk") && !elf_input.startsWith(name, "__c_str_") && !elf_input.startsWith(name, "__silk_")) { wanted.add(name) }
     }
     if let .Err(e) = addGlibc(a, &mut sharedLibs, .Some(&wanted)) { return .Err(.Alloc(e)) }

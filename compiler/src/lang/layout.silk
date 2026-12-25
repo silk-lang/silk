@@ -18,6 +18,8 @@ import lang.type {
   TypeId,
   TypeKind,
 }
+pub import lang.type { TypeLayout }
+import lang.typed_tree { EffectThunkKind, EffectThunkRecord, LambdaRecord }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { BitFieldRule, CTarget, IntKind, LongDoubleFormat }
 import semantic.target { Id }
@@ -47,12 +49,6 @@ fn bytesEqual(a: &[u8], b: &[u8]) -> bool {
     i = i + 1
   }
   return true
-}
-
-/// Storage size and alignment of a complete C type in bytes.
-pub struct TypeLayout {
-  pub size: u64,
-  pub alignment: u32,
 }
 
 /// Per-target record/bit-field ABI layout knobs verified against Clang 23 across all 9 triples.
@@ -176,7 +172,7 @@ pub fn atomicLayout(inner: TypeLayout, target: &CTarget) -> TypeLayout {
 
 fn measureScalar(kind: ScalarKind, target: &CTarget) -> TypeLayout {
   match kind {
-    ScalarKind.Void => {
+    ScalarKind.Void | ScalarKind.Never => {
       return TypeLayout {}
     },
     ScalarKind.Bool | ScalarKind.Char | ScalarKind.SignedChar | ScalarKind.UnsignedChar => {
@@ -245,19 +241,6 @@ pub fn scalarLayout(kind: ScalarKind, target: &CTarget) -> Option<TypeLayout> {
   return .Some(tl)
 }
 
-// A single query borrows one arena and target. Sharing completed record sizes within
-// that walk avoids traversing repeated nested field types. No entry survives a mutation
-// of the arena. Alignment zero marks an unused slot, and collisions just evict.
-struct SizeEntry {
-  size: u64,
-  alignment: u32,
-  tag: u32,
-}
-
-struct SizeCache {
-  slots: [16]SizeEntry,
-}
-
 // A zero alignment denotes an incomplete type. All complete types, including
 // zero-sized records, have a positive alignment. Keep the recursive measurement
 // path allocation-free and wrap results only at the public API boundary.
@@ -271,7 +254,6 @@ fn placeRecord(
   arena: &TypeArena,
   tagId: TagId,
   target: &CTarget,
-  cache: &mut SizeCache,
   outFields: &mut [FieldLayout],
   first: usize,
 ) -> RecordMeasure
@@ -280,7 +262,6 @@ fn measureType(
   arena: &TypeArena,
   ty: TypeId,
   target: &CTarget,
-  cache: &mut SizeCache,
 ) -> TypeLayout {
   var n = arena.node(ty)
   while (n.kind == TypeKind.Typedef || n.kind == TypeKind.Qualified
@@ -289,7 +270,7 @@ fn measureType(
   }
   match n.kind {
     TypeKind.Atomic => {
-      const inner = measureType(arena, n.inner, target, cache)
+      const inner = measureType(arena, n.inner, target)
       if (inner.alignment == 0) { return inner }
       return atomicLayout(inner, target)
     },
@@ -305,30 +286,19 @@ fn measureType(
     },
     TypeKind.Array => {
       if (n.arrayKind != ArrayKind.Constant) { return TypeLayout {} }
-      const elem = measureType(arena, n.inner, target, cache)
+      const elem = measureType(arena, n.inner, target)
       return TypeLayout { .size = elem.size * n.arrayLen, .alignment = elem.alignment }
     },
     TypeKind.Tag => {
-      const slot = @cast<usize>(n.tag.index & 15u32)
-      const cached = cache.slots[slot]
-      if (cached.alignment != 0 && cached.tag == n.tag.index) {
-        return TypeLayout { .size = cached.size, .alignment = cached.alignment }
-      }
+      if let .Some(known) = arena.knownSize(n.tag, target) { return known }
       const rec = arena.tagRecord(n.tag)
       if (!rec.isComplete) { return TypeLayout {} }
       if (rec.kind == TagKind.Enum) {
-        return measureType(arena, rec.enumUnderlying, target, cache)
-      }
-      if let .Some(known) = arena.cachedLayout(n.tag, target) {
-        return TypeLayout { .size = known.size, .alignment = known.alignment }
+        return measureType(arena, rec.enumUnderlying, target)
       }
       var noFields: [0]FieldLayout = {}
-      const value = placeRecord(arena, n.tag, target, cache, noFields[..], 0)
-      cache.slots[slot] = SizeEntry {
-        .size = value.size,
-        .alignment = value.alignment,
-        .tag = n.tag.index,
-      }
+      const value = placeRecord(arena, n.tag, target, noFields[..], 0)
+      arena.noteSize(n.tag, target, TypeLayout { .size = value.size, .alignment = value.alignment })
       return TypeLayout { .size = value.size, .alignment = value.alignment }
     },
     _ => { return TypeLayout {} },
@@ -343,18 +313,52 @@ pub fn typeLayout(
   ty: TypeId,
   target: &CTarget,
 ) -> Result<Option<TypeLayout>, AllocError> {
-  // Leaf layouts never enter a record walk, so skip clearing the record cache.
   const node = arena.node(ty)
   if (node.kind == TypeKind.Scalar) { return .Ok(scalarLayout(node.scalar, target)) }
   if (node.kind == TypeKind.Pointer || node.kind == TypeKind.Ref) {
     const ptr = target.pointerLayout()
     return .Ok(.Some(TypeLayout { .size = @cast<u64>(ptr.size), .alignment = ptr.alignment }))
   }
-  var cache: SizeCache = {}
   _ = a
-  const tl = measureType(arena, ty, target, &mut cache)
+  const tl = measureType(arena, ty, target)
   if (tl.alignment == 0) { return .Ok(.None) }
   return .Ok(.Some(tl))
+}
+
+fn fitsEnvWord(a: AllocRef, envTy: TypeId, types: &TypeArena, target: &CTarget) -> Result<bool, AllocError> {
+  if (!envTy.isValid() || types.hasDrop(envTy)) { return .Ok(false) }
+  return match try typeLayout(a, types, envTy, target) {
+    .Some(layout) => .Ok(layout.size <= @cast<u64>(target.pointerLayout().size)),
+    .None => .Ok(false),
+  }
+}
+
+/// Whether the environment of `lam` fits in the pointer word of the closure.
+/// Such a closure keeps no storage on the stack and may leave its block.
+pub fn isInlineClosureEnv(a: AllocRef, lam: &LambdaRecord, types: &TypeArena, target: &CTarget) -> Result<bool, AllocError> {
+  const caps = lam.captures.asSlice()
+  if (caps.len == 0) { return .Ok(false) }
+  for (var i: usize = 0; i < caps.len; i++) {
+    if (!caps[i].byValue || caps[i].isMutated) { return .Ok(false) }
+  }
+  return fitsEnvWord(a, lam.envTy, types, target)
+}
+
+/// The same for the effect `th`.
+pub fn isInlineEffectEnv(a: AllocRef, th: &EffectThunkRecord, types: &TypeArena, target: &CTarget) -> Result<bool, AllocError> {
+  if (th.kind == EffectThunkKind.Block) {
+    const caps = th.captures.asSlice()
+    for (var i: usize = 0; i < caps.len; i++) {
+      if (caps[i].byValue && caps[i].isMutated) { return .Ok(false) }
+    }
+  }
+  return fitsEnvWord(a, th.envTy, types, target)
+}
+
+// A member of type `void` or `never` takes no space. Only the payload of an enum variant has one.
+fn measureMember(arena: &TypeArena, ty: TypeId, target: &CTarget) -> TypeLayout {
+  const layout = measureType(arena, ty, target)
+  return layout.alignment == 0 && arena.isVoid(ty) ? TypeLayout { .size = 0, .alignment = 1 } : layout
 }
 
 fn layoutSysVStruct(
@@ -362,7 +366,6 @@ fn layoutSysVStruct(
   tagId: TagId,
   target: &CTarget,
   policy: AbiPolicy,
-  cache: &mut SizeCache,
   outFields: &mut [FieldLayout],
   first: usize,
 ) -> RecordMeasure {
@@ -378,7 +381,7 @@ fn layoutSysVStruct(
     if (f.isFlexibleArray) {
       hasFam = true
       const arrNode = arena.node(arena.unbrandValue(f.ty))
-      const elemLayout = measureType(arena, arrNode.inner, target, cache)
+      const elemLayout = measureType(arena, arrNode.inner, target)
       if (elemLayout.alignment == 0) { return RecordMeasure {} }
       const effAlign = memberAlign(f, elemLayout.alignment, pack)
       cursorBits = alignUpU64(cursorBits, @cast<u64>(effAlign) * 8u64)
@@ -396,7 +399,7 @@ fn layoutSysVStruct(
       }
       structAlign = maxU32(structAlign, effAlign)
     } else if (f.isBitField) {
-      const tyLayout = measureType(arena, f.ty, target, cache)
+      const tyLayout = measureType(arena, f.ty, target)
       if (tyLayout.alignment == 0) { return RecordMeasure {} }
       const typeSizeBits = tyLayout.size * 8u64
       const typeAlignBits = @cast<u64>(tyLayout.alignment) * 8u64
@@ -456,7 +459,7 @@ fn layoutSysVStruct(
         }
       }
     } else {
-      const tyLayout = measureType(arena, f.ty, target, cache)
+      const tyLayout = measureMember(arena, f.ty, target)
       if (tyLayout.alignment == 0) { return RecordMeasure {} }
       // On SysV/Darwin/Linux/Wasm, `#pragma pack` caps member-level `alignas` as well.
       const effAlign = memberAlign(f, tyLayout.alignment, pack)
@@ -495,7 +498,6 @@ fn layoutSysVUnion(
   tagId: TagId,
   target: &CTarget,
   policy: AbiPolicy,
-  cache: &mut SizeCache,
   outFields: &mut [FieldLayout],
   first: usize,
 ) -> RecordMeasure {
@@ -508,7 +510,7 @@ fn layoutSysVUnion(
   while (i < fields.len) {
     const f = &fields[i]
     if (f.isBitField) {
-      const tyLayout = measureType(arena, f.ty, target, cache)
+      const tyLayout = measureType(arena, f.ty, target)
       if (tyLayout.alignment == 0) { return RecordMeasure {} }
       const packedAlignBytes = pack != 0 && policy.packHidesPackedBits
         ? applyPack(maxU32(tyLayout.alignment, f.explicitAlign), pack)
@@ -536,7 +538,7 @@ fn layoutSysVUnion(
         }
       }
     } else {
-      const tyLayout = measureType(arena, f.ty, target, cache)
+      const tyLayout = measureMember(arena, f.ty, target)
       if (tyLayout.alignment == 0) { return RecordMeasure {} }
       const effAlign = memberAlign(f, tyLayout.alignment, pack)
       maxSizeBytes = maxU64(maxSizeBytes, tyLayout.size)
@@ -618,7 +620,6 @@ fn layoutMsvcStruct(
   arena: &TypeArena,
   tagId: TagId,
   target: &CTarget,
-  cache: &mut SizeCache,
   outFields: &mut [FieldLayout],
   first: usize,
 ) -> RecordMeasure {
@@ -639,7 +640,7 @@ fn layoutMsvcStruct(
       hasFam = true
       inBitField = false
       const arrNode = arena.node(arena.unbrandValue(f.ty))
-      const elemLayout = measureType(arena, arrNode.inner, target, cache)
+      const elemLayout = measureType(arena, arrNode.inner, target)
       if (elemLayout.alignment == 0) { return RecordMeasure {} }
       const reqAlign = maxU32(f.explicitAlign, typeRequiredAlign(arena, arrNode.inner))
       const effAlign = msvcMemberAlign(f, elemLayout.alignment, pack, reqAlign)
@@ -658,7 +659,7 @@ fn layoutMsvcStruct(
       }
       structAlign = maxU32(structAlign, effAlign)
     } else if (f.isBitField) {
-      const tyLayout = measureType(arena, f.ty, target, cache)
+      const tyLayout = measureType(arena, f.ty, target)
       if (tyLayout.alignment == 0) { return RecordMeasure {} }
       const unitBytes = tyLayout.size
       const effAlign = msvcMemberAlign(f, tyLayout.alignment, pack, f.explicitAlign)
@@ -726,7 +727,7 @@ fn layoutMsvcStruct(
       }
     } else {
       inBitField = false
-      const tyLayout = measureType(arena, f.ty, target, cache)
+      const tyLayout = measureMember(arena, f.ty, target)
       if (tyLayout.alignment == 0) { return RecordMeasure {} }
       // On MSVC, explicit `alignas(N)` / `__attribute__((aligned(N)))` (including transitively
       // from nested structs/unions/arrays) overrides `#pragma pack(M)`.
@@ -768,7 +769,6 @@ fn layoutMsvcUnion(
   arena: &TypeArena,
   tagId: TagId,
   target: &CTarget,
-  cache: &mut SizeCache,
   outFields: &mut [FieldLayout],
   first: usize,
 ) -> RecordMeasure {
@@ -781,7 +781,7 @@ fn layoutMsvcUnion(
   while (i < fields.len) {
     const f = &fields[i]
     if (f.isBitField) {
-      const tyLayout = measureType(arena, f.ty, target, cache)
+      const tyLayout = measureType(arena, f.ty, target)
       if (tyLayout.alignment == 0) { return RecordMeasure {} }
       if (f.bitWidth > 0) {
         // MSVC union bit-fields contribute storage unit size without raising union alignment.
@@ -800,7 +800,7 @@ fn layoutMsvcUnion(
         }
       }
     } else {
-      const tyLayout = measureType(arena, f.ty, target, cache)
+      const tyLayout = measureMember(arena, f.ty, target)
       if (tyLayout.alignment == 0) { return RecordMeasure {} }
       const reqAlign = maxU32(f.explicitAlign, typeRequiredAlign(arena, f.ty))
       const effAlign = msvcMemberAlign(f, tyLayout.alignment, pack, reqAlign)
@@ -856,8 +856,7 @@ pub fn layoutRecord(
     }))
   }
   try fields.pushRepeated(FieldLayout {}, count)
-  var cache: SizeCache = {}
-  const layout = placeRecord(arena, tagId, target, &mut cache, fields.asMutSlice(), 0)
+  const layout = placeRecord(arena, tagId, target, fields.asMutSlice(), 0)
   if (layout.alignment == 0) { return .Ok(.None) }
   return .Ok(.Some(RecordLayout {
     .size = layout.size,
@@ -873,7 +872,6 @@ fn placeRecord(
   arena: &TypeArena,
   tagId: TagId,
   target: &CTarget,
-  cache: &mut SizeCache,
   outFields: &mut [FieldLayout],
   first: usize,
 ) -> RecordMeasure {
@@ -881,14 +879,14 @@ fn placeRecord(
   const policy = policyFor(target)
   if (policy.isMsvc) {
     if (rec.kind == TagKind.Union) {
-      return layoutMsvcUnion(arena, tagId, target, cache, outFields, first)
+      return layoutMsvcUnion(arena, tagId, target, outFields, first)
     }
-    return layoutMsvcStruct(arena, tagId, target, cache, outFields, first)
+    return layoutMsvcStruct(arena, tagId, target, outFields, first)
   }
   if (rec.kind == TagKind.Union) {
-    return layoutSysVUnion(arena, tagId, target, policy, cache, outFields, first)
+    return layoutSysVUnion(arena, tagId, target, policy, outFields, first)
   }
-  return layoutSysVStruct(arena, tagId, target, policy, cache, outFields, first)
+  return layoutSysVStruct(arena, tagId, target, policy, outFields, first)
 }
 
 /// Retains the complete placement of an accessed record for subsequent lookups and lowering.
@@ -906,9 +904,8 @@ pub fn fieldOffsetAt(arena: &TypeArena, tagId: TagId, target: &CTarget, index: u
   if let .Some(known) = arena.cachedLayout(tagId, target) {
     return .Some(known.fields.asSlice()[index].byteOffset)
   }
-  var cache: SizeCache = {}
   var field: [1]FieldLayout = {}
-  const layout = placeRecord(arena, tagId, target, &mut cache, field[..], index)
+  const layout = placeRecord(arena, tagId, target, field[..], index)
   if (layout.alignment == 0) { return .None }
   return .Some(field[0].byteOffset)
 }
@@ -1259,7 +1256,7 @@ pub fn toAbiShape(
 ) -> Result<Option<Shape>, AllocError> {
   const u = arena.unbrandValue(ty)
   const n = arena.node(u)
-  if (n.kind == TypeKind.Scalar && n.scalar == ScalarKind.Void) {
+  if (n.kind == TypeKind.Scalar && (n.scalar == ScalarKind.Void || n.scalar == ScalarKind.Never)) {
     return .Ok(.Some(Shape.unit(a)))
   }
   const tl = match try typeLayout(a, arena, ty, target) {
