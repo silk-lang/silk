@@ -1,0 +1,289 @@
+//! Adjacent stages of an effect become one.
+//!
+//! ```js
+//! load(id).pipe(Effect.map((n) => n + 1), Effect.tap((n) => Effect.sync(() => seen.add(n))))
+//! ```
+//!
+//! calls one function, `(a) => { const n = a + 1; seen.add(n); return n }`, in one
+//! operation instead of four. Two `Effect.provideService` in a row change the context
+//! of the fiber once.
+//!
+//! A run of stages goes into one of them, the host: its argument is replaced, the
+//! others disappear. So the pipe pass still sees a pipeline and prints what is left.
+import std.collections.vec { Vec }
+import base.util { push }
+import passes.cx { Cx }
+import passes.fuse_all { hasYield }
+import passes.fuse_step { Step, constant, functionFor, isFinal, stageStep, syncStep }
+import passes.pipe { Chain, plan, unwrap }
+import sema.api { ApiCall, apiOf, callOf, isApi, pipeOf }
+import syntax.ast { NONE, NodeId }
+
+enum Role : u8 {
+  Other, // not understood
+  Step,
+  Provide, // `Effect.provideService(key, value)`
+}
+
+/// One stage applied to an effect, or the effect a chain starts with.
+struct Link {
+  role: Role,
+  step: Step,
+  /// The stage in a pipeline, or the whole call when its value is an argument.
+  node: NodeId,
+  /// The call, or NONE for a function given by name like `Effect.asVoid`.
+  call: NodeId,
+  /// The first argument after the value, or NONE.
+  arg: NodeId,
+  /// The value, for a call that has it as an argument.
+  value: NodeId,
+  isSource: bool,
+}
+
+fn otherLink(node: NodeId) -> Link {
+  return { .Other, constant(NONE), node, NONE, NONE, NONE, false }
+}
+
+/// `skip`: arguments before those of the stage, so 1 if the value is one.
+fn readCall(cx: &Cx, node: NodeId, call: &ApiCall, skip: u32) -> Link {
+  var link = otherLink(node)
+  if (call.spread || cx.rw.has(call.node) || call.args.len < skip) return link
+  link.call = call.node
+  if (skip == 1) link.value = cx.ast.item(call.args, 0)
+  var count = call.args.len - skip
+  if (count == 0) {
+    if (skip == 1 && isApi(cx.apis, &call.api, .Effect, "asVoid")) {
+      link.role = .Step
+      link.step.action = .Void
+    }
+    return link
+  }
+  link.arg = cx.ast.item(call.args, skip)
+  if (count == 2 && isApi(cx.apis, &call.api, .Effect, "provideService")) link.role = .Provide
+  if (count != 1) return link
+  if let .Some(step) = stageStep(cx, call, link.arg) {
+    link.role = .Step
+    link.step = step
+  }
+  return link
+}
+
+fn readStage(cx: &Cx, node: NodeId) -> Link {
+  if (cx.rw.has(node)) return otherLink(node)
+  var at = unwrap(cx, node)
+  if let .Some(call) = callOf(cx.apis, at) { return readCall(cx, node, &call, 0) }
+  var link = otherLink(node)
+  if let .Some(api) = apiOf(cx.apis, at) {
+    if (isApi(cx.apis, &api, .Effect, "asVoid")) {
+      link.role = .Step
+      link.step.action = .Void
+    }
+  }
+  return link
+}
+
+/// `Effect.sync(f)` or `Effect.succeed(x)` at the start.
+fn readSource(cx: &Cx, id: NodeId) -> Link {
+  var link = otherLink(id)
+  if let .Some(call) = callOf(cx.apis, id) {
+    if (call.spread || call.args.len != 1 || cx.rw.has(call.node)) return link
+    link.call = call.node
+    link.arg = cx.ast.item(call.args, 0)
+    link.isSource = true
+    if (isApi(cx.apis, &call.api, .Effect, "succeed")) {
+      link.role = .Step
+      link.step = constant(link.arg)
+    } else if (isApi(cx.apis, &call.api, .Effect, "sync")) {
+      if let .Some(step) = syncStep(cx, link.arg) {
+        link.role = .Step
+        link.step = step
+      }
+    }
+  }
+  return link
+}
+
+/// The links from the outermost call to the source. Pipelines are cut where the
+/// pipe pass cannot apply a stage directly.
+fn collect(cx: &Cx, seen: &mut Vec<bool>, root: NodeId) -> Vec<Link> {
+  var links = Vec<Link>.new(cx.alloc)
+  var at = root
+  while (true) {
+    at = unwrap(cx, at)
+    if (cx.rw.has(at)) return links
+    if let .Some(p) = pipeOf(cx.apis, at) {
+      var chain = match plan(cx, &p) {
+        .Some(c) => c,
+        .None => { return links },
+      }
+      if (hasYield(cx, at)) return links
+      seen.asMutSlice()[at] = true
+      for (var i = chain.stages.len(); i-- > 0;) {
+        var stage = chain.stages.at(i)
+        push<Link>(&mut links, stage.form == .Keep ? otherLink(stage.node) : readStage(cx, stage.node))
+      }
+      at = p.source
+      continue
+    }
+    var call = match callOf(cx.apis, at) {
+      .Some(c) => c,
+      .None => { return links },
+    }
+    var link = readCall(cx, at, &call, 1)
+    if (link.role == .Other) {
+      push<Link>(&mut links, readSource(cx, at))
+      return links
+    }
+    if (hasYield(cx, at)) return links
+    seen.asMutSlice()[at] = true
+    push<Link>(&mut links, link)
+    at = link.value
+  }
+  return links
+}
+
+// ---- hosts
+/// The name in `Effect.name`, or NONE for a function imported by itself.
+fn propertyOf(cx: &Cx, call: NodeId) -> NodeId {
+  if let .Call { callee, .. } = cx.ast.node(call) {
+    if let .Member { property, .. } = cx.ast.node(unwrap(cx, callee)) { return property }
+  }
+  return NONE
+}
+
+fn canHost(cx: &Cx, link: &Link, name: str) -> bool {
+  if (link.call == NONE || link.arg == NONE || cx.rw.has(link.arg)) return false
+  var property = propertyOf(cx, link.call)
+  if (property != NONE) return !cx.rw.has(property)
+  if let .Some(call) = callOf(cx.apis, link.call) { return isApi(cx.apis, &call.api, .Effect, name) }
+  return false
+}
+
+fn rename(cx: &mut Cx, call: NodeId, name: str) {
+  var property = propertyOf(cx, call)
+  if (property == NONE || cx.text(property) == name) return
+  var f = cx.frag()
+  f.str(name)
+  _ = cx.rw.replaceRaw(property, f)
+}
+
+fn remove(cx: &mut Cx, link: &Link) {
+  if (link.value == NONE) {
+    _ = cx.rw.erase(link.node)
+    return
+  }
+  var value = cx.frag()
+  value.expr(link.value, .Call)
+  _ = cx.rw.replace(link.node, .Call, value)
+}
+
+fn removeOthers(cx: &mut Cx, group: &[Link], host: usize) {
+  for (var i = 0usize; i < group.len; i++) {
+    if (i != host) remove(cx, &group[i])
+  }
+}
+
+// ---- callbacks
+/// Number of links from `i` on that one function can stand for, see `fuse_step`.
+fn stepsFrom(cx: &Cx, links: &[Link], i: usize) -> usize {
+  var loud = 0u32
+  var k = i
+  while (k < links.len && links[k].role == .Step) {
+    if (!links[k].step.isQuiet) loud++
+    if (loud > 1) return k - i
+    k++
+    if (isFinal(cx, &links[k - 1].step)) return k - i
+  }
+  return k - i
+}
+
+fn hostOf(cx: &Cx, group: &[Link], name: str) -> usize {
+  for (var i = 0usize; i < group.len; i++) {
+    if (canHost(cx, &group[i], name)) return i
+  }
+  return group.len
+}
+
+/// Of single stages, only `tap` was measured to gain: it also wraps the effect it is
+/// given in another one.
+fn isWorthwhile(group: &[Link]) -> bool {
+  return group.len > 1 || (group.len == 1 && !group[0].isSource && group[0].step.action == .Tap)
+}
+
+fn fuseSteps(cx: &mut Cx, group: &[Link]) -> bool {
+  if (!isWorthwhile(group)) return false
+  var name = group[0].isSource ? "sync" : "map"
+  var host = group[0].isSource ? 0usize : hostOf(cx, group, name)
+  if (host == group.len || !canHost(cx, &group[host], name)) return false
+  var steps = Vec<Step>.new(cx.alloc)
+  for (var i = 0usize; i < group.len; i++) push<Step>(&mut steps, group[i].step)
+  var f = functionFor(cx, steps.asSlice(), group[host].arg)
+  _ = cx.rw.replace(group[host].arg, .Assign, f)
+  rename(cx, group[host].call, name)
+  removeOthers(cx, group, host)
+  cx.optimized("fuse", group[host].node, group.len > 1 ? "stages run in one function" : "the effect of tap runs in the callback")
+  return true
+}
+
+// ---- provideService
+fn servicesFrom(links: &[Link], i: usize) -> usize {
+  var k = i
+  while (k < links.len && links[k].role == .Provide) k++
+  return k - i
+}
+
+fn lastArgument(cx: &Cx, call: NodeId) -> NodeId {
+  if let .Call { args, .. } = cx.ast.node(call) { return cx.ast.item(args, args.len - 1) }
+  return NONE
+}
+
+/// The arguments of all go to the first, which is the innermost, so they are
+/// evaluated in the order written.
+fn fuseServices(cx: &mut Cx, group: &[Link]) -> bool {
+  if (group.len < 2 || !cx.opts.helper) return false
+  var callee = NONE
+  if let .Call { callee: c, .. } = cx.ast.node(group[0].call) { callee = c }
+  var last = lastArgument(cx, group[0].call)
+  if (cx.rw.has(callee) || cx.rw.has(last)) return false
+  var f = cx.frag()
+  f.inner(last)
+  for (var i = 1usize; i < group.len; i++) {
+    f.str(", ")
+    f.expr(group[i].arg, .Assign)
+    f.str(", ")
+    f.expr(lastArgument(cx, group[i].call), .Assign)
+  }
+  _ = cx.rw.replace(last, .Assign, f)
+  var provide = cx.frag()
+  provide.str("$fx.provide")
+  _ = cx.rw.replace(callee, .Member, provide)
+  cx.rw.needsHelper = true
+  removeOthers(cx, group, 0)
+  cx.optimized("fuse", group[0].node, "services provided together")
+  return true
+}
+
+/// The step at `end` could not join those before it.
+fn explainEnd(cx: &mut Cx, links: &[Link], end: usize) {
+  if (end == 0 || end == links.len || links[end].role != .Step || isFinal(cx, &links[end - 1].step)) return
+  cx.skipped("fuse", links[end].node, "it and the stage before it both call unknown code")
+}
+
+/// Fuses what it can in the chain of stages that ends with the call `root`, and
+/// marks the calls of that chain in `seen`.
+pub fn fuse(cx: &mut Cx, seen: &mut Vec<bool>, root: NodeId) {
+  var links = collect(cx, seen, root)
+  // The first link has to be the innermost.
+  var inOrder = Vec<Link>.new(cx.alloc)
+  for (var i = links.len(); i-- > 0;) push<Link>(&mut inOrder, *links.at(i))
+  var all = inOrder.asSlice()
+  var i = 0usize
+  while (i < all.len) {
+    var steps = stepsFrom(cx, all, i)
+    explainEnd(cx, all, i + steps)
+    var services = servicesFrom(all, i)
+    if (steps > 0 && fuseSteps(cx, all[i..i + steps])) i += steps
+    else if (services > 0 && fuseServices(cx, all[i..i + services])) i += services
+    else i++
+  }
+}

@@ -1,0 +1,452 @@
+//! What a stage like `Effect.tap(f)` does to a value, as statements that can stand
+//! next to those of other stages.
+//!
+//! Between two stages the run loop checks whether the fiber has been interrupted.
+//! Only code that calls something can do that to its own fiber, so of the stages in
+//! one function at most one may contain such code.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import base.util { push, put }
+import emit.rewrite { Frag, Prec }
+import passes.cx { Cx }
+import passes.inline { ignoresReceiver, isSteady }
+import passes.pipe { isAllocation, unwrap }
+import sema.api { ApiCall, apiOf, callOf, combinator, isApi, isHarmless }
+import syntax.ast { FN_ARROW, FN_ASYNC, FN_DECL, FN_GENERATOR, NONE, NodeId }
+
+pub enum Action : u8 {
+  Map, // the value becomes the result of `body`, an expression or block
+  Call, // the value becomes the result of calling `body`
+  Tap, // `body` runs and the value stays
+  Constant, // the value becomes `body`, evaluated when the effect is made
+  Void,
+}
+
+pub struct Step {
+  pub action: Action,
+  /// Name of the parameter, or NONE.
+  pub param: NodeId,
+  /// See `Action`; NONE for `Void`.
+  pub body: NodeId,
+  /// It cannot interrupt the fiber.
+  pub isQuiet: bool,
+}
+
+/// `(param) => body`
+struct Arrow {
+  param: NodeId,
+  body: NodeId,
+}
+
+// ---- reading callbacks
+fn isBlock(cx: &Cx, id: NodeId) -> bool {
+  return match cx.ast.node(id) { .Block { .. } => true, _ => false }
+}
+
+/// What a block does besides running its statements.
+struct Exits {
+  /// It can return.
+  returns: bool,
+  /// It declares names for the function around it.
+  hoists: bool,
+}
+
+fn findExits(cx: &Cx, id: NodeId, found: &mut Exits) {
+  match cx.ast.node(id) {
+    .Func { flags, .. } => {
+      if ((flags & FN_DECL) != 0) found.hoists = true
+      return
+    },
+    .Class { .. } => { return },
+    .Return { .. } => { found.returns = true },
+    .VarDecl { kind, .. } => { if (kind == .Var) found.hoists = true },
+    _ => {},
+  }
+  var kids = Vec<NodeId>.new(cx.alloc)
+  cx.ast.children(id, &mut kids)
+  for (var i = 0usize; i < kids.len(); i++) {
+    if (*kids.at(i) != NONE) findExits(cx, *kids.at(i), found)
+  }
+}
+
+fn exitsOf(cx: &Cx, body: NodeId) -> Exits {
+  var found: Exits = { false, false }
+  if (isBlock(cx, body)) findExits(cx, body, &mut found)
+  return found
+}
+
+/// `{ return x }` is `x`.
+fn simplify(cx: &Cx, body: NodeId) -> NodeId {
+  if let .Block { body: statements } = cx.ast.node(body) {
+    if (statements.len != 1) return body
+    if let .Return { arg } = cx.ast.node(cx.ast.item(statements, 0)) { return arg == NONE ? body : arg }
+  }
+  return body
+}
+
+fn isName(cx: &Cx, id: NodeId) -> bool {
+  return match cx.ast.node(id) { .Ident => true, _ => false }
+}
+
+/// An arrow function that can be taken apart. In others, `this` and `arguments` would
+/// change their meaning. Taking a pattern apart in a statement of its own changes the
+/// message of the error for a value it does not fit.
+fn arrowOf(cx: &Cx, id: NodeId) -> Option<Arrow> {
+  var at = unwrap(cx, id)
+  if (cx.rw.has(at)) return .None
+  if let .Func { flags, params, body, .. } = cx.ast.node(at) {
+    if ((flags & FN_ARROW) == 0 || (flags & (FN_ASYNC | FN_GENERATOR)) != 0 || params.len > 1) return .None
+    var param = NONE
+    if (params.len == 1) {
+      if let .Param { target, init, .. } = cx.ast.node(cx.ast.item(params, 0)) {
+        if (init == NONE) param = target
+      }
+      if (param == NONE || !isName(cx, param)) return .None
+    }
+    if (exitsOf(cx, body).hoists) return .None
+    return .Some({ param, simplify(cx, body) })
+  }
+  return .None
+}
+
+/// The call of `Effect.name` with one argument, or NONE.
+fn argumentOf(cx: &Cx, id: NodeId, name: str) -> NodeId {
+  if (isBlock(cx, id) || cx.rw.has(unwrap(cx, id))) return NONE
+  if let .Some(call) = callOf(cx.apis, id) {
+    if (!call.spread && call.args.len == 1 && isApi(cx.apis, &call.api, .Effect, name)) return cx.ast.item(call.args, 0)
+  }
+  return NONE
+}
+
+/// The body of `f` in `Effect.sync(f)`, or NONE.
+fn syncBody(cx: &Cx, id: NodeId) -> NodeId {
+  var thunk = argumentOf(cx, id, "sync")
+  if (thunk == NONE) return NONE
+  return match arrowOf(cx, thunk) {
+    .Some(arrow) => arrow.param == NONE ? arrow.body : NONE,
+    .None => NONE,
+  }
+}
+
+// ---- what a step can do to its fiber
+fn isQuiet(cx: &Cx, id: NodeId) -> bool {
+  if (isHarmless(cx.apis, id)) return true
+  if (!isAllocation(cx, id)) return false
+  if let .Some(call) = callOf(cx.apis, id) {
+    for (var i = 0u32; i < call.args.len; i++) {
+      if (!isQuiet(cx, cx.ast.item(call.args, i))) return false
+    }
+    return true
+  }
+  return false
+}
+
+fn isQuietFunction(cx: &Cx, id: NodeId) -> bool {
+  if let .Some(api) = apiOf(cx.apis, id) {
+    if let .Some(known) = combinator(cx.apis, &api) { return known.allocOnly }
+  }
+  return false
+}
+
+fn stepOf(cx: &Cx, action: Action, arrow: Arrow) -> Step {
+  return { action, arrow.param, arrow.body, isQuiet(cx, arrow.body) }
+}
+
+pub fn constant(value: NodeId) -> Step {
+  return { .Constant, NONE, value, true }
+}
+
+/// `Effect.sync(f)` as the first step.
+pub fn syncStep(cx: &Cx, thunk: NodeId) -> Option<Step> {
+  if let .Some(arrow) = arrowOf(cx, thunk) {
+    if (arrow.param == NONE) return .Some(stepOf(cx, .Map, arrow))
+  }
+  return .None
+}
+
+fn mapStep(cx: &Cx, callback: NodeId) -> Option<Step> {
+  if let .Some(arrow) = arrowOf(cx, callback) { return .Some(stepOf(cx, .Map, arrow)) }
+  var at = unwrap(cx, callback)
+  var isReference = match cx.ast.node(at) { .Ident => true, .Member { .. } => true, _ => false }
+  // Of all members, only those of the library are functions for certain.
+  if (!isReference || cx.rw.has(at) || !ignoresReceiver(cx, at)) return .None
+  return .Some({ .Call, NONE, at, isQuietFunction(cx, at) })
+}
+
+/// `flatMap` and `andThen` with an effect whose result can be computed in place.
+fn flatMapStep(cx: &Cx, callback: NodeId, takesEffect: bool) -> Option<Step> {
+  if (takesEffect) {
+    var made = syncBody(cx, callback)
+    if (made != NONE) return .Some(stepOf(cx, .Map, { NONE, made }))
+    var value = argumentOf(cx, callback, "succeed")
+    if (value != NONE) return .Some(constant(value))
+  }
+  var arrow = match arrowOf(cx, callback) {
+    .Some(a) => a,
+    .None => { return .None },
+  }
+  var body = syncBody(cx, arrow.body)
+  if (body == NONE) body = argumentOf(cx, arrow.body, "succeed")
+  if (body == NONE) return .None
+  return .Some(stepOf(cx, .Map, { arrow.param, body }))
+}
+
+fn tapStep(cx: &Cx, callback: NodeId) -> Option<Step> {
+  var param = NONE
+  var body = syncBody(cx, callback)
+  if (body == NONE) {
+    var arrow = match arrowOf(cx, callback) {
+      .Some(a) => a,
+      .None => { return .None },
+    }
+    param = arrow.param
+    body = syncBody(cx, arrow.body)
+  }
+  if (body == NONE || exitsOf(cx, body).returns) return .None
+  return .Some(stepOf(cx, .Tap, { param, body }))
+}
+
+/// The step of a combinator given `arg`, or None if it is none of these.
+pub fn stageStep(cx: &Cx, call: &ApiCall, arg: NodeId) -> Option<Step> {
+  if (isApi(cx.apis, &call.api, .Effect, "map")) return mapStep(cx, arg)
+  if (isApi(cx.apis, &call.api, .Effect, "tap")) return tapStep(cx, arg)
+  if (isApi(cx.apis, &call.api, .Effect, "flatMap")) return flatMapStep(cx, arg, false)
+  if (isApi(cx.apis, &call.api, .Effect, "andThen")) return flatMapStep(cx, arg, true)
+  if (isApi(cx.apis, &call.api, .Effect, "as")) return .Some(constant(arg))
+  return .None
+}
+
+/// Nothing can follow the step, since its block returns the result.
+pub fn isFinal(cx: &Cx, step: &Step) -> bool {
+  return step.action == .Map && exitsOf(cx, step.body).returns
+}
+
+// ---- printing
+/// Prints the function that does what a list of steps does.
+owned struct Writer {
+  out: Frag,
+  /// The node this text will replace. Printing it here means the original.
+  place: NodeId,
+  /// The parameter, or empty when no step has read it.
+  input: ByteBuf,
+  /// An expression without effects for the value so far, or empty for the input.
+  value: ByteBuf,
+  /// Constants that have to be evaluated outside of the function, and their names.
+  constants: Vec<NodeId>,
+  names: Vec<ByteBuf>,
+  returned: bool,
+}
+
+/// Evaluating it again gives the same, and creates nothing.
+fn isAtom(cx: &Cx, id: NodeId) -> bool {
+  var at = unwrap(cx, id)
+  if (cx.rw.has(at) || !isSteady(cx, at)) return false
+  return match cx.ast.node(at) {
+    .Str | .Num | .BigInt | .True | .False | .Null | .Ident | .Unary { .. } => true,
+    _ => false,
+  }
+}
+
+/// The text would not be read as an expression at the start of a statement.
+fn needsParens(text: str) -> bool {
+  if (text[0] == '{') return true
+  var words: [4]str = { "function", "class", "let", "async" }
+  for (var i = 0usize; i < 4; i++) {
+    if (text.len >= words[i].len && text[..words[i].len] == words[i]) return true
+  }
+  return false
+}
+
+impl Writer {
+  fn new(cx: &Cx, place: NodeId) -> Self {
+    return Writer {
+      .out = cx.frag(),
+      .place = place,
+      .input = ByteBuf.new(cx.alloc),
+      .value = ByteBuf.new(cx.alloc),
+      .constants = Vec<NodeId>.new(cx.alloc),
+      .names = Vec<ByteBuf>.new(cx.alloc),
+      .returned = false,
+    }
+  }
+
+  fn put(self: &mut Self, id: NodeId, min: Prec) {
+    if (id == self.place) self.out.inner(id)
+    else self.out.expr(id, min)
+  }
+
+  fn putValue(self: &mut Self, cx: &mut Cx) {
+    if (self.value.len() > 0) {
+      self.out.str(self.value.asStr())
+      return
+    }
+    if (self.input.len() == 0) self.input = cx.fresh("a")
+    self.out.str(self.input.asStr())
+  }
+
+  /// Opens a block of its own for the parameter, so that no other step sees the name.
+  fn open(self: &mut Self, cx: &mut Cx, step: &Step) {
+    if (step.param == NONE) return
+    self.out.str("{ let ")
+    self.out.node(step.param)
+    self.out.str(" = ")
+    self.putValue(cx)
+    self.out.str("; ")
+  }
+
+  fn close(self: &mut Self, step: &Step) {
+    if (step.param != NONE) self.out.str(" }")
+    self.out.str(" ")
+  }
+
+  /// The value is undefined from here on, as is the result of a function that ends.
+  fn clear(self: &mut Self, cx: &Cx, isLast: bool) {
+    self.value = ByteBuf.new(cx.alloc)
+    put(&mut self.value, "undefined")
+    self.returned = isLast
+  }
+
+  fn map(self: &mut Self, cx: &mut Cx, step: &Step, isLast: bool) {
+    var isWhole = isBlock(cx, step.body)
+    if (isWhole || isLast) {
+      self.open(cx, step)
+      if (!isWhole) self.out.str("return ")
+      self.put(step.body, .Assign)
+      self.close(step)
+      self.clear(cx, isLast)
+      return
+    }
+    var name = cx.fresh("v")
+    self.out.str(step.param == NONE ? "const " : "let ")
+    self.out.str(name.asStr())
+    if (step.param != NONE) {
+      self.out.str("; ")
+      self.open(cx, step)
+      self.out.str(name.asStr())
+    }
+    self.out.str(" = ")
+    self.put(step.body, .Assign)
+    self.out.str(";")
+    self.close(step)
+    self.value = name
+  }
+
+  fn call(self: &mut Self, cx: &mut Cx, step: &Step, isLast: bool) {
+    var name = cx.fresh("v")
+    if (isLast) {
+      self.out.str("return ")
+    } else {
+      self.out.str("const ")
+      self.out.str(name.asStr())
+      self.out.str(" = ")
+    }
+    self.put(step.body, .Call)
+    self.out.str("(")
+    self.putValue(cx)
+    self.out.str("); ")
+    self.value = name
+    self.returned = isLast
+  }
+
+  fn tap(self: &mut Self, cx: &mut Cx, step: &Step) {
+    self.open(cx, step)
+    if (isBlock(cx, step.body)) {
+      self.out.node(step.body)
+    } else {
+      var parens = needsParens(cx.text(step.body))
+      if (parens) self.out.str("(")
+      self.put(step.body, .Assign)
+      self.out.str(parens ? ");" : ";")
+    }
+    self.close(step)
+  }
+
+  fn constant(self: &mut Self, cx: &mut Cx, step: &Step, isLast: bool) {
+    if (isAtom(cx, step.body) && isLast) {
+      self.out.str("return ")
+      self.put(step.body, .Assign)
+      self.out.str(" ")
+      self.returned = true
+      return
+    }
+    var name = cx.fresh("v")
+    if (isAtom(cx, step.body)) {
+      // The next step may use the name for its own parameter.
+      self.out.str("const ")
+      self.out.str(name.asStr())
+      self.out.str(" = ")
+      self.put(step.body, .Assign)
+      self.out.str("; ")
+      self.value = name
+      return
+    }
+    self.value = ByteBuf.new(cx.alloc)
+    put(&mut self.value, name.asStr())
+    push<NodeId>(&mut self.constants, step.body)
+    push<ByteBuf>(&mut self.names, name)
+  }
+
+  fn step(self: &mut Self, cx: &mut Cx, step: &Step, isLast: bool) {
+    match step.action {
+      .Map => { self.map(cx, step, isLast) },
+      .Call => { self.call(cx, step, isLast) },
+      .Tap => { self.tap(cx, step) },
+      .Constant => { self.constant(cx, step, isLast) },
+      .Void => { self.clear(cx, isLast) },
+    }
+  }
+
+  /// `(input) => { statements }`, in a function that holds the constants.
+  fn finish(self: &Self, cx: &Cx, param: NodeId) -> Frag {
+    var f = cx.frag()
+    var count = self.constants.len()
+    if (count > 0) f.str("((")
+    for (var i = 0usize; i < count; i++) {
+      if (i > 0) f.str(", ")
+      f.str(self.names.at(i).asStr())
+    }
+    if (count > 0) f.str(") => ")
+    f.str("(")
+    if (param != NONE) f.node(param)
+    else f.str(self.input.asStr())
+    f.str(") => { ")
+    f.append(&self.out)
+    f.str("}")
+    if (count > 0) f.str(")(")
+    for (var i = 0usize; i < count; i++) {
+      var id = *self.constants.at(i)
+      if (i > 0) f.str(", ")
+      if (id == self.place) f.inner(id)
+      else f.expr(id, .Assign)
+    }
+    if (count > 0) f.str(")")
+    return f
+  }
+}
+
+/// The parameter keeps its name if it is read by one step only and holds the value
+/// to the end.
+fn ownParam(cx: &Cx, steps: &[Step]) -> NodeId {
+  if (steps.len != 1 || steps[0].param == NONE) return NONE
+  return cx.scopes.info(cx.scopes.symbol(steps[0].param)).writes == 0 ? steps[0].param : NONE
+}
+
+/// The function for `steps`, given the value before them. It replaces `place`.
+pub fn functionFor(cx: &mut Cx, steps: &[Step], place: NodeId) -> Frag {
+  var w = Writer.new(cx, place)
+  var param = ownParam(cx, steps)
+  for (var i = 0usize; i < steps.len; i++) {
+    var step = steps[i]
+    if (param != NONE) {
+      put(&mut w.value, cx.text(param))
+      step.param = NONE
+    }
+    w.step(cx, &step, i + 1 == steps.len)
+  }
+  if (!w.returned) {
+    w.out.str("return ")
+    w.putValue(cx)
+    w.out.str(" ")
+  }
+  return w.finish(cx, param)
+}

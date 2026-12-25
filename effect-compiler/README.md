@@ -44,7 +44,7 @@ directory and has to be shipped with it.
 | `--source-map` | Write a version 3 source map beside each output |
 | `--copy` | Also copy files that are not compiled |
 | `--copy-unparsed` | Copy JavaScript files with syntax errors instead of failing. TypeScript always fails |
-| `--relaxed-scheduling` | Allow rewrites that move the points where long-running fibers yield to each other. There are none yet |
+| `--relaxed-scheduling` | Also combine operations, which moves the points where long-running fibers yield to each other |
 | `--explain` | Print each rewrite, each rejected one with the reason, and totals |
 | `-c`, `--check` | Compile without writing anything |
 | `-j`, `--jobs N` | Worker threads, one per core by default |
@@ -72,10 +72,21 @@ yield to each other. Code that cannot be proven safe to change is left as it is.
 
 These may differ:
 
-- the text of stack frames inside generated functions, and `toString` or `inspect` output of an effect
+- the text of stack frames, and `toString` or `inspect` output of an effect. Frames in a compiled generator show
+  the name of your generator, or else of the variable, property or method it belongs to, where an anonymous generator
+  has no name. The `next` frame of a generator that was moved but not compiled can show a suffix, as in
+  `loadUser$1.next`. On Bun its own frame does too. With `--source-map`, maps carry the original names for bundles
+- on Bun, the `name` of a function made by `Effect.fnUntraced`: that of its variable instead of an empty one
 - how often a custom `Scheduler.shouldYield` or `Tracer.context` hook is called
 - code whose property getters interrupt the fiber that evaluates them
 - when a call of the library throws that is given values its types forbid
+
+With `--relaxed-scheduling`, stages such as `Effect.map`, `Effect.tap` with an `Effect.sync`, and `Effect.as` that
+follow each other become one function, `Effect.all` of up to four effects in a literal runs without a loop, and
+neighbouring `Effect.provideService` change the context once. A fiber lets others run after 2048 operations, so with
+fewer operations it does so at another point of the program. Fibers that never run that long without waiting behave
+as before. Besides that, only one more thing can be told apart: `Effect.exit(Effect.as(x, value))` may give a new
+`Exit` object with the same value for each run.
 
 ## Limits
 

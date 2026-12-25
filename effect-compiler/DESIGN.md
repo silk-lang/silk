@@ -15,7 +15,7 @@ source -> syntax.parser -> sema.scope -> sema.api -> passes.* -> emit.printer ->
 | `base` | `util` | Allocation wrappers that abort on out-of-memory |
 | `syntax` | `lexer`, `ast`, `parser` | Lossless, immutable tree. Erasable TypeScript is one `Erase` leaf |
 | `sema` | `scope`, `members`, `api` | Name resolution, captures, facts about effect's API |
-| `passes` | `gen/*`, `match_`, `option`, `hoist`, `pipe`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
+| `passes` | `gen/*`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
 | `emit` | `rewrite`, `printer`, `sourcemap` | Copies source verbatim, applying fragments |
 | `runtime` | `helper` | Text of the `$fx` JavaScript module, generated from Silk |
 | `driver` | `discover`, `pool`, `project`, `cache` | Files, threads, version detection, caching |
@@ -27,9 +27,11 @@ Imports point only downwards in this table's order (`base` lowest). Silk rejects
 - A pass claims a node with `cx.rw.replace(node, prec, frag)`. The first claim wins.
 - A fragment refers to original nodes with `frag.expr(id, minPrec)`. Rewrites inside them still apply,
   so passes compose without ordering their output. Never copy source text of an expression by hand.
-- `prec` is the binding strength of the text produced. Parentheses follow from it.
+- `prec` is the binding strength of the text produced. Parentheses follow from it and from the position, so an argument
+  or the condition of an `if` gets none.
 - Module-level declarations go to `cx.rw.tail` and are only `function` declarations or `var x`.
-  Both exist before the module body runs, which import cycles depend on.
+  Both exist before the module body runs, which import cycles depend on. The one statement added elsewhere is
+  described under F8.
 - Names come from `cx.fresh(base)`. The helper namespace is `$fx`; set `cx.rw.needsHelper`.
 
 ## What "behaves the same" means
@@ -38,13 +40,13 @@ Preserved: results, failures and full causes, order of user code and side effect
 interruption, services and references, spans, re-running and sharing effect values, module
 initialisation order, and with default options the exact places where fibers yield to each other.
 
-May change: text of JavaScript stack frames inside generated functions, `toString`/`inspect` output of
+May change: text of JavaScript stack frames, see F8, `toString`/`inspect` output of
 an effect, how often a custom `Scheduler.shouldYield` or `Tracer.context` hook is called, code whose
 property getters interrupt the fiber evaluating them, and when a library call throws that is given values its
 types forbid.
 
-Passes that move yield points are correct in every other respect and run only with `--relaxed-scheduling`.
-There is one place for them, `passes.fuse`, which does not rewrite anything yet.
+Rewrites that move yield points are correct in every other respect and run only with `--relaxed-scheduling`,
+see "Fusion".
 
 ## Generators
 
@@ -76,7 +78,15 @@ Rules for moving a body (L) and building a frame (F):
   local is assigned after its declaration, use a lifted generator.
 - **F6** operands and assignment targets evaluated before a yield are saved before it.
 - **F7** the step's `this` is the frame, so user `this` is read from a slot.
-- **F8** steps are named after the user's function, which appears in stack traces.
+- **F8** steps and lifted generators are named after the user's function, for stack traces. The function is `load$1`, as
+  `load` is mostly taken, and `var steps$2 = /* @__PURE__ */ $fx.named(load$1)` after the import of the helper takes the
+  suffix off its `name`. Nothing depends on that statement: steps that an import cycle calls earlier only lack the
+  name, and as nobody reads the variable, bundlers can still drop unused steps. Source maps list the same names,
+  for bundles that rename functions. Engines ignore `name` for the `next` frame of a generator, and Bun for the
+  generator's own frame.
+
+  Measured and left out: creating each step on first use as a method `{ load(v) { ... } }.load`. It also names generator
+  frames on Bun, but creating an effect takes 8% longer there.
 
 An operand not proven to be an effect goes through `$fx.y(x)`, which handles every iterable.
 
@@ -90,6 +100,36 @@ identity, for example to name the definitions of a JSON Schema, so one that is r
 
 A function passed by reference is read once where the original expression read it and called with one argument
 and no receiver: `Effect.map(e, obj.method)` never becomes `obj.method(v)`.
+
+## Fusion
+
+`passes.fuse` does the work of several operations of the run loop in one:
+
+- Adjacent `map`, `as`, `asVoid`, and `tap`, `flatMap` or `andThen` with an `Effect.sync` or `Effect.succeed`
+  written in place share one callback (`fuse_step`, `fuse_chain`). So does an `Effect.sync` or `Effect.succeed` they start from.
+  Of single stages only `tap` is changed.
+- `Effect.all` of one to four effects in an array or object literal, without options, runs from a step function
+  on a frame (`fuse_all`).
+- Adjacent `provideService` become one `$fx.provide`.
+
+Rules for sharing a callback:
+
+- **S1** the run loop looks for an interrupt between two stages, and a callback can interrupt its own fiber. So at
+  most one of the callbacks contains a call of unknown code, `new`, an assignment or the like.
+- **S2** the value of `as` and `succeed` is evaluated once, when the effect is made, in the order written.
+- **S3** a callback is taken apart only if it is an arrow function whose parameter is a plain name. It gets a block
+  of its own, so callbacks do not see each other's names. Blocks that `return` can only come last, and
+  those with a `var` or a function declaration are left alone.
+- **S4** a function given by name is called only if it is a function of this file or of the library.
+- **S5** an effect that was no `Exit` does not become one, since the library starts fibers only for the others.
+- **S6** an expression that contains a `yield*` of the generator around it is left alone, because it was split.
+
+The stages of a run go into one of them, the host. The others are erased, or for data-first calls replaced by their
+first argument, and the pipe pass prints what remains.
+
+Measured and left out, because the gain was within the noise: a single `flatMap` or `andThen` to `map`. `Effect.when` to
+a conditional was slower with many call sites. Not sound: `provide(Layer.succeed(K, v))` to `provideService`, as
+other modules can read `Layer.CurrentMemoMap` from the context.
 
 ## Never done
 
