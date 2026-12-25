@@ -173,9 +173,9 @@ These settings apply to both `silk` and `silk cc`.
 - Set `SILK_NO_LIBLLVM=1` to bypass both the daemon and in-process libLLVM
   and use external Clang for code generation.
 
-### Preprocessor-free C interop (`import c`, mixed `.silk` + `.c`, `export fn`)
+### Preprocessor-free C interop (`import c`, mixed `.silk` + `.c`, `unsafe export fn`)
 
-`.silk` source files have no C preprocessor (`#include`, `#define`, etc. are rejected with `V0088`). Instead, import C headers directly with cached interface synthesis, link `.c` sources in the same invocation, expose Silk functions to C with `export fn` / `pub export fn`, and emit a C header with `--emit-header` (see [examples/c_interop/](examples/c_interop/main.silk)):
+`.silk` source files have no C preprocessor (`#include`, `#define`, etc. are rejected with `V0088`). Instead, import C headers directly with cached interface synthesis, link `.c` sources in the same invocation, expose Silk functions to C with `unsafe export fn` / `pub unsafe export fn`, and emit a C header with `--emit-header` (see [examples/c_interop/](examples/c_interop/main.silk)):
 
 ```sh
 # Compile mixed .silk + .c together and emit a C header for exported Silk symbols
