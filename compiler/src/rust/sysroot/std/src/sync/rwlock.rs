@@ -146,11 +146,13 @@ impl RawRwLock {
     #[cold]
     fn write_contended(&self) {
         let mut s = self.state.load(Ordering::Relaxed);
+        // An unlock clears the flag and wakes one writer, which cannot know whether others sleep.
+        let mut slept = 0;
         loop {
             if (s & LOCKED_MASK) == 0 {
                 match self.state.compare_exchange_weak(
                     s,
-                    s | WRITE_LOCKED,
+                    s | WRITE_LOCKED | slept,
                     Ordering::Acquire,
                     Ordering::Relaxed,
                 ) {
@@ -161,7 +163,6 @@ impl RawRwLock {
                     }
                 }
             }
-            let wn = self.writer_notify.load(Ordering::Acquire);
             if (s & WRITERS_WAITING) == 0 {
                 if let Err(cur) = self.state.compare_exchange_weak(
                     s,
@@ -173,6 +174,13 @@ impl RawRwLock {
                     continue;
                 }
             }
+            // The number is read before the state is looked at again, so that an unlock in between
+            // makes the wait return at once.
+            let wn = self.writer_notify.load(Ordering::Acquire);
+            s = self.state.load(Ordering::Relaxed);
+            if (s & LOCKED_MASK) == 0 || (s & WRITERS_WAITING) == 0 {
+                continue;
+            }
             #[cfg(target_os = "linux")]
             unsafe {
                 let _ = futex_wait(&self.writer_notify, wn, None);
@@ -182,6 +190,7 @@ impl RawRwLock {
                 let _ = wn;
                 crate::thread::yield_now();
             }
+            slept = WRITERS_WAITING;
             s = self.state.load(Ordering::Relaxed);
         }
     }
