@@ -64,14 +64,9 @@ pub mod time;
 
 pub use alloc_crate::format;
 
-/// `std::pin::pin!`, the same as `core::pin::pin!`.
 #[cfg(silk_rustc)]
-#[macro_export]
-macro_rules! pin {
-    ($value:expr $(,)?) => {
-        $crate::pin::Pin { __pointer: &mut { $value } }
-    };
-}
+pub use core::{assert_matches, debug_assert_matches, r#try};
+
 #[cfg(not(silk_rustc))]
 pub use core::{
     assert, assert_eq, assert_ne, column, compile_error, concat, debug_assert, debug_assert_eq,

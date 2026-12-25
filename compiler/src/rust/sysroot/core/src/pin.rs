@@ -214,11 +214,8 @@ pub use imp::Pin;
 
 /// Pins a value on the stack: `pin!(value)` is a `Pin<&mut T>` to a temporary holding `value`.
 #[cfg(silk_rustc)]
-#[macro_export]
-macro_rules! pin {
-    ($value:expr $(,)?) => {
-        $crate::pin::Pin { __pointer: &mut { $value } }
-    };
+pub macro pin($value:expr $(,)?) {
+    $crate::pin::Pin { __pointer: &mut { $value } }
 }
 
 #[cfg(not(silk_rustc))]
