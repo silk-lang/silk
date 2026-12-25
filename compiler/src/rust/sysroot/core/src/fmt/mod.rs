@@ -282,16 +282,12 @@ pub trait UpperExp {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result;
 }
 
-#[inline(never)]
-fn usize_marker(_val: *const (), _f: &mut Formatter<'_>) -> Result {
-    Ok(())
-}
-
 /// A type-erased argument to `format_args!`.
 #[repr(C)]
 pub struct ArgumentV1<'a> {
     value: *const (),
-    formatter: fn(*const (), &mut Formatter<'_>) -> Result,
+    /// `None` marks a `usize` count. Function addresses are not unique, so no marker function can.
+    formatter: Option<fn(*const (), &mut Formatter<'_>) -> Result>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -311,7 +307,7 @@ impl<'a> ArgumentV1<'a> {
             unsafe { mem::transmute(f) };
         ArgumentV1 {
             value: x as *const T as *const (),
-            formatter,
+            formatter: Some(formatter),
             _marker: PhantomData,
         }
     }
@@ -321,25 +317,25 @@ impl<'a> ArgumentV1<'a> {
     pub fn from_usize(x: &usize) -> ArgumentV1<'_> {
         ArgumentV1 {
             value: x as *const usize as *const (),
-            formatter: usize_marker,
+            formatter: None,
             _marker: PhantomData,
         }
     }
 
     #[inline]
     fn as_usize(&self) -> Option<usize> {
-        let f_addr = self.formatter as usize;
-        let m_addr = (usize_marker as fn(*const (), &mut Formatter<'_>) -> Result) as usize;
-        if f_addr == m_addr {
-            Some(unsafe { *(self.value as *const usize) })
-        } else {
-            None
+        match self.formatter {
+            None => Some(unsafe { *(self.value as *const usize) }),
+            Some(_) => None,
         }
     }
 
     #[inline]
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        (self.formatter)(self.value, f)
+        match self.formatter {
+            Some(formatter) => formatter(self.value, f),
+            None => Ok(()),
+        }
     }
 }
 
