@@ -23,10 +23,12 @@
 //!   fast paths (`containsKey`, `tryPeekSilkInterfaceHash`, `tryGetSilkInterfaceRaw`,
 //!   `tryGetSilkFragmentRaw`, `tryLoadSilkFragmentView`) avoid copying unchanged module payloads.
 import driver.cache_layout as CacheLayout
+import driver.cache_prune as CachePrune
 import c.disk_cache {
   CommittedIndex,
   CacheStats,
   DiskCache,
+  segmentHash,
   DiskCacheFailure,
   Key128,
   RetentionPolicy,
@@ -36,7 +38,7 @@ import c.host_env { CcHostInput, HostEnvError }
 import c.ident as Ident
 import c.ident { IdentTable }
 import c.loc { Loc as SourceLoc }
-import c.persist_cache { makeL1Key, encodeTokenFile, decodeTokenFile }
+import c.persist_cache { makeL1Key, encodeTokenFile, decodeTokenFile, recordable }
 import c.token as Tok
 import c.token { TokenFile }
 import lang.body_cache {
@@ -80,6 +82,9 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.path as path_mod
+import std.time { unixNowNs }
+test import c.persist_cache { CLOCK_TICK_NS }
+test import std.thread { sleepNs }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -94,11 +99,12 @@ test import std.testing {
 
 const MAGIC_L2: u32 = 0x324C4343 // "CCL2"
 const MAGIC_L3: u32 = 0x334C4343 // "CCL3"
-const MAGIC_L4: u32 = 0x384C4343 // "CCL8" (starts with what the body asks its unit for)
+const MAGIC_L4: u32 = 0x394C4343 // "CCL9" (starts with what the body asks its unit for)
 const MAGIC_NOOP: u32 = 0x504F4E43 // "CNOP"
 const MAGIC_FRAG: u32 = 0x47524643 // "CFRG"
 const MAGIC_MOD_FRAG: u32 = 0x35464D56 // "VMF5" (Phase 3 strict modern Silk syntax)
-const MAGIC_SILK_NOOP: u32 = 0x514E4D56 // "VMNQ" (adds content hashes)
+const MAGIC_SILK_NOOP: u32 = 0x524E4D56 // "VMNR" (a faster hash of the output)
+const MAGIC_SILK_LAYOUT: u32 = 0x314C4D56 // "VML1"
 const MAGIC_SILK_SCAN: u32 = 0x38534D56 // "VMS8" (adds the content hash)
 /// Verified whole-build batch-`stat` no-op hit for `silk` (`M1`, `M3`, `P3`, `D1`).
 pub owned struct SilkNoOpHit {
@@ -168,6 +174,14 @@ pub owned struct SilkFragmentView<'a> {
   pub localSymbols: Vec<&'a [u8]>,
   pub stderrBytes: &'a [u8],
   pub testDecls: Vec<CachedTestDeclView<'a>>,
+}
+
+/// What was made of a module when its tokens were at other places.
+pub struct MovedModule<'a> {
+  pub ifaceKey: Key128,
+  pub fragmentKey: Key128,
+  /// See `TokenLayout.encode`.
+  pub layout: &'a [u8],
 }
 
 /// Cached per-module compiled fragment (`VMF3`) keyed strictly by `(tokensHash, importedItemHashes)`
@@ -241,6 +255,8 @@ pub owned struct PersistCache {
   _alloc: AllocRef,
   disk: Option<DiskCache>,
   bodyScratch: ByteBuf,
+  /// When it was opened, in nanoseconds of the wall clock.
+  opened: u64,
   pub counters: PersistCounters,
 }
 
@@ -306,6 +322,21 @@ fn pushBytes(out: &mut ByteBuf, slice: &[u8]) -> Result<bool, AllocError> {
   return .Ok(true)
 }
 
+// A number in 7 bits for each byte: most lengths and counts take one.
+fn pushShort(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  var left = v
+  while (left >= 128) {
+    try out.push(@cast<u8>(left & 127) | 128)
+    left = left >> 7
+  }
+  return out.push(@cast<u8>(left))
+}
+
+fn pushShortBytes(out: &mut ByteBuf, slice: &[u8]) -> Result<bool, AllocError> {
+  try pushShort(out, @cast<u32>(slice.len))
+  return out.pushBytes(slice)
+}
+
 fn readU8(src: &[u8], r: &mut Reader) -> u8 {
   if (!r.ok || src.len - r.pos < 1) {
     r.ok = false
@@ -367,6 +398,34 @@ fn readBytesView<'a>(src: &'a [u8], r: &mut Reader) -> &'a [u8] {
   const start = r.pos
   r.pos = start + len
   return src[start..start + len]
+}
+
+fn readShort(src: &[u8], r: &mut Reader) -> u32 {
+  var value: u32 = 0
+  for (var shift: u32 = 0; shift < 35; shift += 7) {
+    const byte = readU8(src, r)
+    value |= @cast<u32>(byte & 127) << shift
+    if (byte < 128) { return value }
+  }
+  r.ok = false
+  return 0
+}
+
+fn readShortView<'a>(src: &'a [u8], r: &mut Reader) -> &'a [u8] {
+  const len = @cast<usize>(readShort(src, r))
+  if (!r.ok || len > src.len - r.pos) {
+    r.ok = false
+    var empty: &'a [u8] = { .ptr = nullptr, .len = 0 }
+    return empty
+  }
+  const start = r.pos
+  r.pos = start + len
+  return src[start..start + len]
+}
+
+fn readShortBytes(a: AllocRef, src: &[u8], r: &mut Reader) -> Result<ByteBuf, AllocError> {
+  const view = readShortView(src, r)
+  return r.ok && view.len != 0 ? ByteBuf.fromSlice(a, view) : .Ok(ByteBuf.new(a))
 }
 
 fn readBytes(a: AllocRef, src: &[u8], r: &mut Reader) -> Result<ByteBuf, AllocError> {
@@ -730,7 +789,7 @@ fn decodeDeclSummary(a: AllocRef, data: &[u8]) -> Result<Option<DeclDiskSummary>
 }
 
 // =================================================================================================
-// Layer 4 (`BodyCache`, §4.4) Serialization (`CCL7`: ReadSet w/ BodyIfaceRead + FragmentTemplate)
+// Layer 4 (`BodyCache`, §4.4) Serialization (`CCL9`: ReadSet w/ BodyIfaceRead + FragmentTemplate)
 // =================================================================================================
 fn encodeBodyRecord(
   out: &mut ByteBuf,
@@ -744,89 +803,88 @@ fn encodeBodyRecord(
   out.clear()
   _ = try out.reserve(minimum)
   _ = try pushU32(out, MAGIC_L4)
-  _ = try pushBytes(out, tmpl.replay.asBytes())
+  _ = try pushShortBytes(out, tmpl.replay.asBytes())
 
   // 1. BodyReadSet (identifier spellings so lookups survive across separate processes).
   const idReads = reads.identReads.asSlice()
-  _ = try pushU32(out, @cast<u32>(idReads.len))
+  _ = try pushShort(out, @cast<u32>(idReads.len))
   var i: usize = 0
   while (i < idReads.len) {
     const ir = idReads[i]
-    _ = try pushBytes(out, idents.spelling(ir.name))
-    _ = try pushU8(out, ir.found ? 1u8 : 0u8)
-    _ = try pushU8(out, ir.isTypedef ? 1u8 : 0u8)
+    _ = try pushShortBytes(out, idents.spelling(ir.name))
+    _ = try pushU8(out, (ir.found ? 1u8 : 0u8) | (ir.isTypedef ? 2u8 : 0u8))
     _ = try pushHash(out, ir.declDigest)
     i = i + 1
   }
 
   const tagReads = reads.tagReads.asSlice()
-  _ = try pushU32(out, @cast<u32>(tagReads.len))
+  _ = try pushShort(out, @cast<u32>(tagReads.len))
   i = 0
   while (i < tagReads.len) {
     const tr = tagReads[i]
-    _ = try pushBytes(out, idents.spelling(tr.name))
+    _ = try pushShortBytes(out, idents.spelling(tr.name))
     _ = try pushU8(out, tr.found ? 1u8 : 0u8)
     _ = try pushU8(out, tagKindToU8(tr.kind))
-    _ = try pushU32(out, tr.version)
+    _ = try pushShort(out, tr.version)
     _ = try pushU8(out, tr.isComplete ? 1u8 : 0u8)
     _ = try pushHash(out, tr.contentDigest)
     i = i + 1
   }
 
   const ciReads = reads.constInitReads.asSlice()
-  _ = try pushU32(out, @cast<u32>(ciReads.len))
+  _ = try pushShort(out, @cast<u32>(ciReads.len))
   i = 0
   while (i < ciReads.len) {
     const cr = ciReads[i]
-    _ = try pushBytes(out, idents.spelling(cr.name))
+    _ = try pushShortBytes(out, idents.spelling(cr.name))
     _ = try pushU8(out, cr.found ? 1u8 : 0u8)
     _ = try pushHash(out, cr.initDigest)
     i = i + 1
   }
 
   const calReads = reads.calleeReads.asSlice()
-  _ = try pushU32(out, @cast<u32>(calReads.len))
+  _ = try pushShort(out, @cast<u32>(calReads.len))
   i = 0
   while (i < calReads.len) {
     const clr = calReads[i]
-    _ = try pushBytes(out, idents.spelling(clr.calleeName))
+    _ = try pushShortBytes(out, idents.spelling(clr.calleeName))
     _ = try pushU8(out, clr.hasDefinition ? 1u8 : 0u8)
     _ = try pushHash(out, clr.ssaDigest)
     i = i + 1
   }
 
   const ifaceReads = reads.ifaceReads.asSlice()
-  _ = try pushU32(out, @cast<u32>(ifaceReads.len))
+  _ = try pushShort(out, @cast<u32>(ifaceReads.len))
   i = 0
   while (i < ifaceReads.len) {
     const ifr = &ifaceReads[i]
-    _ = try pushBytes(out, ifr.ownerModule.asBytes())
-    _ = try pushBytes(out, ifr.ifaceName.asBytes())
+    _ = try pushShortBytes(out, ifr.ownerModule.asBytes())
+    _ = try pushShortBytes(out, ifr.ifaceName.asBytes())
     _ = try pushU8(out, ifr.found ? 1u8 : 0u8)
     _ = try pushHash(out, ifr.ifaceHash)
     i = i + 1
   }
 
   const linkReads = reads.linkReads.asSlice()
-  _ = try pushU32(out, @cast<u32>(linkReads.len))
+  _ = try pushShort(out, @cast<u32>(linkReads.len))
   for (var l = 0usize; l < linkReads.len; l++) {
     _ = try pushHash(out, ContentHash { .high = linkReads[l].symbol, .low = linkReads[l].digest })
   }
 
   // 2. FragmentTemplate (`codeBytes` holds the encoded AArch64/x86-64 fragment + local objects).
-  _ = try pushBytes(out, tmpl.codeBytes.asBytes())
+  _ = try pushShortBytes(out, tmpl.codeBytes.asBytes())
   _ = try pushHash(out, tmpl.templateDigest)
 
   const locs = tmpl.localData.asSlice()
-  _ = try pushU32(out, @cast<u32>(locs.len))
+  _ = try pushShort(out, @cast<u32>(locs.len))
   i = 0
   while (i < locs.len) {
     const ld = &locs[i]
-    _ = try pushU32(out, ld.slotId)
+    _ = try pushShort(out, ld.slotId)
     _ = try pushU8(out, localDataKindToU8(ld.kind))
-    _ = try pushBytes(out, ld.stem.asBytes())
-    _ = try pushBytes(out, ld.bytes.asBytes())
-    _ = try pushU32(out, ld.align)
+    _ = try pushShortBytes(out, ld.stem.asBytes())
+    _ = try pushShortBytes(out, ld.bytes.asBytes())
+    _ = try pushShort(out, ld.align)
     _ = try pushU8(out, ld.isReadOnly ? 1u8 : 0u8)
     _ = try pushU8(out, ld.isZeroFill ? 1u8 : 0u8)
     _ = try pushU8(out, ld.isThreadLocal ? 1u8 : 0u8)
@@ -834,22 +892,22 @@ fn encodeBodyRecord(
   }
 
   const urefs = tmpl.undefinedRefs.asSlice()
-  _ = try pushU32(out, @cast<u32>(urefs.len))
+  _ = try pushShort(out, @cast<u32>(urefs.len))
   i = 0
   while (i < urefs.len) {
-    _ = try pushBytes(out, urefs[i].asBytes())
+    _ = try pushShortBytes(out, urefs[i].asBytes())
     i = i + 1
   }
 
   const irefs = tmpl.internalRefs.asSlice()
-  _ = try pushU32(out, @cast<u32>(irefs.len))
+  _ = try pushShort(out, @cast<u32>(irefs.len))
   i = 0
   while (i < irefs.len) {
-    _ = try pushBytes(out, irefs[i].asBytes())
+    _ = try pushShortBytes(out, irefs[i].asBytes())
     i = i + 1
   }
 
-  _ = try pushBytes(out, tmpl.reconcileFacts.funcName.asBytes())
+  _ = try pushShortBytes(out, tmpl.reconcileFacts.funcName.asBytes())
   _ = try pushU8(out, tmpl.reconcileFacts.isInline ? 1u8 : 0u8)
   _ = try pushU8(out, tmpl.reconcileFacts.hasStaticStorage ? 1u8 : 0u8)
   _ = try pushU8(out, tmpl.reconcileFacts.hasBlockExterns ? 1u8 : 0u8)
@@ -858,15 +916,16 @@ fn encodeBodyRecord(
   _ = try pushU8(out, tmpl.reconcileFacts.usesInternalLinkageRef ? 1u8 : 0u8)
 
   const places = tmpl.localPlaces.asSlice()
-  _ = try pushU32(out, @cast<u32>(places.len))
+  _ = try pushShort(out, @cast<u32>(places.len))
   i = 0
   while (i < places.len) {
-    _ = try pushU32(out, @cast<u32>(places[i]))
+    // Most are below the frame pointer.
+    _ = try pushShort(out, (@cast<u32>(places[i]) << 1) ^ @cast<u32>(places[i] >> 31))
     i = i + 1
   }
 
   _ = try pushU8(out, tmpl.hasSeenDigest ? 1u8 : 0u8)
-  _ = try pushHash(out, tmpl.seenDigest)
+  if (tmpl.hasSeenDigest) { _ = try pushHash(out, tmpl.seenDigest) }
 
   return .Ok(true)
 }
@@ -882,18 +941,19 @@ fn decodeBodyRecord(
   if (readU32(data, &mut r) != MAGIC_L4 || !r.ok) {
     return .Ok(.None)
   }
-  _ = readBytesView(data, &mut r)
+  _ = readShortView(data, &mut r)
 
-  const idCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || idCount > (data.len - r.pos) / 22) {
+  const idCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || idCount > (data.len - r.pos) / 18) {
     return .Ok(.None)
   }
   var identReads = try Vec<BodyIdentRead>.withCapacity(a, idCount)
   var i: usize = 0
   while (i < idCount && r.ok) {
-    const sp = readBytesView(data, &mut r)
-    const found = readU8(data, &mut r) != 0
-    const isTypedef = readU8(data, &mut r) != 0
+    const sp = readShortView(data, &mut r)
+    const flags = readU8(data, &mut r)
+    const found = (flags & 1) != 0
+    const isTypedef = (flags & 2) != 0
     const declDigest = readHash(data, &mut r)
     if (!r.ok) {
       return .Ok(.None)
@@ -922,17 +982,17 @@ fn decodeBodyRecord(
     i = i + 1
   }
 
-  const tagCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || tagCount > (data.len - r.pos) / 27) {
+  const tagCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || tagCount > (data.len - r.pos) / 21) {
     return .Ok(.None)
   }
   var tagReads = try Vec<BodyTagRead>.withCapacity(a, tagCount)
   i = 0
   while (i < tagCount && r.ok) {
-    const sp = readBytesView(data, &mut r)
+    const sp = readShortView(data, &mut r)
     const found = readU8(data, &mut r) != 0
     const kind = tagKindFromU8(readU8(data, &mut r))
-    const version = readU32(data, &mut r)
+    const version = readShort(data, &mut r)
     const isComplete = readU8(data, &mut r) != 0
     const contentDigest = readHash(data, &mut r)
     if (!r.ok) {
@@ -960,14 +1020,14 @@ fn decodeBodyRecord(
     i = i + 1
   }
 
-  const ciCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || ciCount > (data.len - r.pos) / 21) {
+  const ciCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || ciCount > (data.len - r.pos) / 18) {
     return .Ok(.None)
   }
   var constInitReads = try Vec<BodyConstInitRead>.withCapacity(a, ciCount)
   i = 0
   while (i < ciCount && r.ok) {
-    const sp = readBytesView(data, &mut r)
+    const sp = readShortView(data, &mut r)
     const found = readU8(data, &mut r) != 0
     const initDigest = readHash(data, &mut r)
     if (!r.ok) {
@@ -992,14 +1052,14 @@ fn decodeBodyRecord(
     i = i + 1
   }
 
-  const calCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || calCount > (data.len - r.pos) / 21) {
+  const calCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || calCount > (data.len - r.pos) / 18) {
     return .Ok(.None)
   }
   var calleeReads = try Vec<BodyCalleeRead>.withCapacity(a, calCount)
   i = 0
   while (i < calCount && r.ok) {
-    const sp = readBytesView(data, &mut r)
+    const sp = readShortView(data, &mut r)
     const hasDef = readU8(data, &mut r) != 0
     const ssaDigest = readHash(data, &mut r)
     if (!r.ok) {
@@ -1024,15 +1084,15 @@ fn decodeBodyRecord(
     i = i + 1
   }
 
-  const ifaceCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || ifaceCount > (data.len - r.pos) / 25) {
+  const ifaceCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || ifaceCount > (data.len - r.pos) / 19) {
     return .Ok(.None)
   }
   var ifaceReads = try Vec<BodyIfaceRead>.withCapacity(a, ifaceCount)
   i = 0
   while (i < ifaceCount && r.ok) {
-    var ownerModule = try readBytes(a, data, &mut r)
-    var ifaceName = try readBytes(a, data, &mut r)
+    var ownerModule = try readShortBytes(a, data, &mut r)
+    var ifaceName = try readShortBytes(a, data, &mut r)
     const found = readU8(data, &mut r) != 0
     const ifaceHash = readHash(data, &mut r)
     _ = try ifaceReads.push(BodyIfaceRead {
@@ -1044,7 +1104,7 @@ fn decodeBodyRecord(
     i = i + 1
   }
 
-  const linkCount = @cast<usize>(readU32(data, &mut r))
+  const linkCount = @cast<usize>(readShort(data, &mut r))
   if (!r.ok || linkCount > (data.len - r.pos) / 16) {
     return .Ok(.None)
   }
@@ -1054,21 +1114,21 @@ fn decodeBodyRecord(
     _ = try linkReads.push(BodyLinkRead { .symbol = read.high, .digest = read.low })
   }
 
-  var codeBytes = try readBytes(a, data, &mut r)
+  var codeBytes = try readShortBytes(a, data, &mut r)
   const templateDigest = readHash(data, &mut r)
 
-  const locCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || locCount > (data.len - r.pos) / 20) {
+  const locCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || locCount > (data.len - r.pos) / 8) {
     return .Ok(.None)
   }
   var localData = try Vec<LocalDataTemplate>.withCapacity(a, locCount)
   i = 0
   while (i < locCount && r.ok) {
-    const slotId = readU32(data, &mut r)
+    const slotId = readShort(data, &mut r)
     const kind = localDataKindFromU8(readU8(data, &mut r))
-    var stem = try readBytes(a, data, &mut r)
-    var bytes = try readBytes(a, data, &mut r)
-    const align = readU32(data, &mut r)
+    var stem = try readShortBytes(a, data, &mut r)
+    var bytes = try readShortBytes(a, data, &mut r)
+    const align = readShort(data, &mut r)
     const isReadOnly = readU8(data, &mut r) != 0
     const isZeroFill = readU8(data, &mut r) != 0
     const isThreadLocal = readU8(data, &mut r) != 0
@@ -1086,29 +1146,29 @@ fn decodeBodyRecord(
     i = i + 1
   }
 
-  const urefCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || urefCount > (data.len - r.pos) / 4) {
+  const urefCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || urefCount > (data.len - r.pos)) {
     return .Ok(.None)
   }
   var undefinedRefs = try Vec<ByteBuf>.withCapacity(a, urefCount)
   i = 0
   while (i < urefCount && r.ok) {
-    _ = try undefinedRefs.push(try readBytes(a, data, &mut r))
+    _ = try undefinedRefs.push(try readShortBytes(a, data, &mut r))
     i = i + 1
   }
 
-  const irefCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || irefCount > (data.len - r.pos) / 4) {
+  const irefCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || irefCount > (data.len - r.pos)) {
     return .Ok(.None)
   }
   var internalRefs = try Vec<ByteBuf>.withCapacity(a, irefCount)
   i = 0
   while (i < irefCount && r.ok) {
-    _ = try internalRefs.push(try readBytes(a, data, &mut r))
+    _ = try internalRefs.push(try readShortBytes(a, data, &mut r))
     i = i + 1
   }
 
-  var funcName = try readBytes(a, data, &mut r)
+  var funcName = try readShortBytes(a, data, &mut r)
   const isInline = readU8(data, &mut r) != 0
   const hasStaticStorage = readU8(data, &mut r) != 0
   const hasBlockExterns = readU8(data, &mut r) != 0
@@ -1116,18 +1176,19 @@ fn decodeBodyRecord(
   const usesModStatic = readU8(data, &mut r) != 0
   const usesInternalRef = readU8(data, &mut r) != 0
   // A record written before local places existed ends here and is not reused.
-  const placeCount = @cast<usize>(readU32(data, &mut r))
-  if (!r.ok || placeCount > (data.len - r.pos) / 4) {
+  const placeCount = @cast<usize>(readShort(data, &mut r))
+  if (!r.ok || placeCount > (data.len - r.pos)) {
     return .Ok(.None)
   }
   var localPlaces = try Vec<i32>.withCapacity(a, placeCount)
   i = 0
   while (i < placeCount && r.ok) {
-    _ = try localPlaces.push(@cast<i32>(readU32(data, &mut r)))
+    const place = readShort(data, &mut r)
+    _ = try localPlaces.push(@cast<i32>((place >> 1) ^ (0u32 - (place & 1))))
     i = i + 1
   }
   const hasSeenDigest = readU8(data, &mut r) != 0
-  const seenDigest = readHash(data, &mut r)
+  const seenDigest = hasSeenDigest ? readHash(data, &mut r) : ContentHash { .high = 0, .low = 0 }
   if (!r.ok) {
     return .Ok(.None)
   }
@@ -1216,6 +1277,19 @@ fn pushStatEntry(out: &mut ByteBuf, st: StatBatchEntry) -> Result<bool, AllocErr
   return out.pushBytes(record[0..34])
 }
 
+// Tells whether a linked program was only copied. Zero if it cannot be read.
+fn outputHash(a: AllocRef, path: &[u8]) -> Result<ContentHash, AllocError> {
+  // See `sameContent`.
+  static if (Target.os == TargetOs.Darwin) { return .Ok(ContentHash { .high = 0, .low = 0 }) }
+  match fs.readFile(a, path) {
+    .Ok(bytes) => { return .Ok(ContentHash { .high = 1, .low = segmentHash(0, bytes.asBytes()) }) },
+    .Err(err) => {
+      if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
+      return .Ok(ContentHash { .high = 0, .low = 0 })
+    },
+  }
+}
+
 /// A checkout, a restored cache or `cp -a` gives a file new stamps but the same bytes. `live` must
 /// be observed before the read, so that a later write cannot hide behind it. A zero hash is unknown.
 fn sameContent(a: AllocRef, path: &[u8], live: StatBatchEntry, recorded: StatBatchEntry, hash: ContentHash) -> Result<bool, AllocError> {
@@ -1249,7 +1323,8 @@ fn fileMode(a: AllocRef, path: &[u8]) -> Result<u32, AllocError> {
 const MAX_HASHED_OUTPUT: u64 = 4194304
 
 fn sameOutput(a: AllocRef, path: &[u8], live: StatBatchEntry, recorded: StatBatchEntry, hash: ContentHash, mode: u32) -> Result<bool, AllocError> {
-  if (!(try sameContent(a, path, live, recorded, hash))) { return .Ok(false) }
+  if (!live.exists || live.isDir || live.size != recorded.size || (hash.high | hash.low) == 0) { return .Ok(false) }
+  if (!ContentHash.equals(try outputHash(a, path), hash)) { return .Ok(false) }
   return .Ok((try fileMode(a, path)) == mode)
 }
 
@@ -1307,14 +1382,14 @@ struct PendingRestore {
   key: Key128,
 }
 
-fn pushWatchList(enc: &mut ByteBuf, batch: &mut StatBatch, paths: &[ByteBuf]) -> Result<bool, AllocError> {
+fn pushWatchList(enc: &mut ByteBuf, batch: &mut StatBatch, paths: &[ByteBuf], began: u64) -> Result<bool, AllocError> {
   _ = try pushU32(enc, nonEmptyCount(paths))
   var i: usize = 0
   while (i < paths.len) {
     const path = paths[i].asBytes()
     if (path.len > 0) {
       _ = try pushBytes(enc, path)
-      _ = try pushStatEntry(enc, try batch.stat(path))
+      _ = try pushStatEntry(enc, recordable(try batch.stat(path), began))
     }
     i = i + 1
   }
@@ -1343,6 +1418,13 @@ fn defaultScopedRoot(a: AllocRef, subName: str, exePath: &[u8]) -> Result<Option
   return .Ok(.Some(scoped))
 }
 
+/// Whether a record has all that a build needs of a module: its scan, its interface or its code.
+pub fn isModuleRecord(bytes: &[u8]) -> bool {
+  var r: Reader = { .pos = 0, .ok = true }
+  const magic = readU32(bytes, &mut r)
+  return r.ok && (magic == MAGIC_SILK_SCAN || magic == MAGIC_MOD_FRAG || magic == MI.MAGIC_MOD_IFACE)
+}
+
 impl PersistCache {
   /// Returns a disabled cache handle (used under `--no-cache` and `--differential`).
   pub fn disabled(a: AllocRef) -> PersistCache {
@@ -1350,6 +1432,7 @@ impl PersistCache {
       ._alloc = a,
       .disk = Option<DiskCache>.None,
       .bodyScratch = ByteBuf.new(a),
+      .opened = unixNowNs(),
       .counters = emptyCounters(),
     }
   }
@@ -1368,6 +1451,11 @@ impl PersistCache {
   pub fn committed(self: &Self) -> Option<CommittedIndex> {
     if let .Some(disk) = &self.disk { return .Some(disk.committed()) }
     return .None
+  }
+
+  /// Whether an earlier build left something here.
+  pub fn hasCommitted(self: &Self) -> bool {
+    return match &self.disk { .Some(disk) => !disk.isNew(), .None => false }
   }
 
   /// Requires the committed index owner to remain alive and unpublished
@@ -1393,9 +1481,29 @@ impl PersistCache {
   /// Opens the default persistent cache using `exePath` (`argv[0]`) for compiler-binary identity.
   pub fn openDefaultWithExe(a: AllocRef, exePath: &[u8]) -> Result<PersistCache, AllocError> {
     return match try PersistCache.defaultCompilerRoot(a, exePath) {
-      .Some(scoped) => PersistCache.openAt(a, scoped.asStr(), RetentionPolicy.defaultPolicy()),
+      .Some(scoped) => {
+        var cache = try PersistCache.openAt(a, scoped.asStr(), RetentionPolicy.defaultPolicy())
+        if let .Some(disk) = &cache.disk { if (disk.isNew()) { CachePrune.created(scoped.asStr()) } }
+        return .Ok(cache)
+      },
       .None => .Ok(PersistCache.disabled(a)),
     }
+  }
+
+  /// Where `lang.std_store` keeps what this executable made of the standard library.
+  pub fn standardRoot(a: AllocRef, exePath: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, exePath) {
+      return .Ok(.Some(try path_mod.join(a, root.asStr(), "std")))
+    }
+    return .Ok(.None)
+  }
+
+  /// Finds the modules of [`PersistCache.standardRoot`] as well, after the records of this cache.
+  pub fn readStandard(self: &mut Self, exePath: &[u8]) -> Result<bool, AllocError> {
+    if let .Some(disk) = &mut self.disk {
+      if let .Some(root) = try PersistCache.standardRoot(self._alloc, exePath) { return disk.readAlso(root.asStr()) }
+    }
+    return .Ok(false)
   }
 
   /// Opens a persistent cache rooted at `root` with an explicit [`RetentionPolicy`].
@@ -1405,6 +1513,7 @@ impl PersistCache {
         ._alloc = a,
         .disk = Option<DiskCache>.Some(value),
         .bodyScratch = ByteBuf.new(a),
+        .opened = unixNowNs(),
         .counters = emptyCounters(),
       }),
       .Err(err) => match err {
@@ -1470,6 +1579,16 @@ impl PersistCache {
         }
       },
       .None => {},
+    }
+    return .Ok(true)
+  }
+
+  /// Like [`PersistCache.flush`], at the end of a build: nothing can be read afterwards.
+  pub fn publish(self: &mut Self) -> Result<bool, AllocError> {
+    if let .Some(disk) = &mut self.disk {
+      if let .Err(problem) = disk.publish() {
+        if let .Alloc(oom) = problem { return .Err(oom) }
+      }
     }
     return .Ok(true)
   }
@@ -1695,11 +1814,19 @@ impl PersistCache {
       if let .Some(payload) = disk.getSlice(makeL4Key(key, targetTag, optTag)) {
         var r: Reader = { .pos = 0, .ok = true }
         if (readU32(payload, &mut r) != MAGIC_L4) { return .Ok(false) }
-        try out.pushBytes(readBytesView(payload, &mut r))
+        try out.pushBytes(readShortView(payload, &mut r))
         return .Ok(r.ok)
       }
     }
     return .Ok(false)
+  }
+
+  /// Whether there is a record of the body `key`, which [`lookupBodyTemplate`] then compares.
+  pub fn hasBodyTemplate(self: &Self, key: BodyCacheKey, targetTag: u32, optTag: u32) -> bool {
+    return match &self.disk {
+      .Some(disk) => disk.contains(makeL4Key(key, targetTag, optTag)),
+      .None => false,
+    }
   }
 
   /// Distinguish a not-yet-declared generic dependency from a normal miss.
@@ -1935,7 +2062,7 @@ impl PersistCache {
     var batch = StatBatch.new(a)
     var enc = ByteBuf.new(a)
     _ = try pushU32(&mut enc, MAGIC_NOOP)
-    _ = try pushWatchList(&mut enc, &mut batch, watchedPaths)
+    _ = try pushWatchList(&mut enc, &mut batch, watchedPaths, self.opened)
 
     const devNull: str = "/dev/null"
     var validOutIdx = try Vec<usize>.withCapacity(a, outputPaths.len)
@@ -2094,7 +2221,7 @@ impl PersistCache {
     var batch = StatBatch.new(a)
     var enc = try ByteBuf.withCapacity(a, 32 + encodedA64.len + encodedX86.len + stderrBytes.len)
     _ = try pushU32(&mut enc, MAGIC_FRAG)
-    _ = try pushWatchList(&mut enc, &mut batch, watchedPaths)
+    _ = try pushWatchList(&mut enc, &mut batch, watchedPaths, self.opened)
     _ = try pushBytes(&mut enc, encodedA64)
     _ = try pushBytes(&mut enc, encodedX86)
     _ = try pushU32(&mut enc, @cast<u32>(localSymbols.len))
@@ -2266,7 +2393,7 @@ impl PersistCache {
               const contentHash = readHash(src, &mut r)
               var same = r.ok && sameStatEntry(liveStat, recordedStat)
               if (r.ok && !same && (try sameContent(a, path, liveStat, recordedStat, contentHash))) {
-                try restamp(&mut updated, src, statPos, liveStat)
+                try restamp(&mut updated, src, statPos, recordable(liveStat, self.opened))
                 same = true
               }
               if (same) {
@@ -2384,7 +2511,7 @@ impl PersistCache {
     var a = self._alloc
     var enc = ByteBuf.new(a)
     _ = try pushU32(&mut enc, MAGIC_SILK_SCAN)
-    _ = try pushStatEntry(&mut enc, fileStat)
+    _ = try pushStatEntry(&mut enc, recordable(fileStat, self.opened))
     _ = try pushHash(&mut enc, contentHash)
     _ = try pushU32(&mut enc, @cast<u32>(headerEndOffset))
     _ = try pushHash(&mut enc, tokensHash)
@@ -2686,6 +2813,55 @@ impl PersistCache {
     return .Ok(true)
   }
 
+  /// A copy of the fragment of a module that has `debug` in place of its debug information.
+  pub fn withDebug(self: &Self, a: AllocRef, key: Key128, debug: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+    const src = match self.recordAt(key) { .Some(found) => found, .None => { return .Ok(.None) } }
+    var r: Reader = { .pos = 0, .ok = true }
+    if (readU32(src, &mut r) != MAGIC_MOD_FRAG) { return .Ok(.None) }
+    for (var i: usize = 0; i < 3; i++) { _ = readBytesView(src, &mut r) }
+    const start = r.pos
+    _ = readBytesView(src, &mut r)
+    if (!r.ok) { return .Ok(.None) }
+    var out = try ByteBuf.withCapacity(a, src.len + debug.len)
+    try out.pushBytes(src[..start])
+    _ = try pushBytes(&mut out, debug)
+    try out.pushBytes(src[r.pos..])
+    return .Ok(.Some(out))
+  }
+
+  fn recordAt<'a>(self: &'a Self, key: Key128) -> Option<&'a [u8]> {
+    return match &self.disk { .Some(disk) => disk.getSlice(key), .None => .None }
+  }
+
+  /// Stores what `withDebug` or another encoder made.
+  pub fn storeEncoded(self: &mut Self, key: Key128, bytes: &[u8]) -> Result<bool, AllocError> {
+    return match &mut self.disk { .Some(disk) => disk.putOptional(key, bytes), .None => .Ok(false) }
+  }
+
+  /// Keeps where the tokens of a module are, under a key that covers all the module depends on but that.
+  pub fn storeLayout<'a>(self: &mut Self, key: Key128, moved: &MovedModule<'a>) -> Result<bool, AllocError> {
+    var enc = try ByteBuf.withCapacity(self._alloc, moved.layout.len + 40)
+    _ = try pushU32(&mut enc, MAGIC_SILK_LAYOUT)
+    _ = try pushHash(&mut enc, ContentHash { .high = moved.ifaceKey.high, .low = moved.ifaceKey.low })
+    _ = try pushHash(&mut enc, ContentHash { .high = moved.fragmentKey.high, .low = moved.fragmentKey.low })
+    try enc.pushBytes(moved.layout)
+    return self.storeEncoded(key, enc.asBytes())
+  }
+
+  pub fn loadLayout<'a>(self: &'a Self, key: Key128) -> Option<MovedModule<'a>> {
+    const src = match self.recordAt(key) { .Some(found) => found, .None => { return .None } }
+    var r: Reader = { .pos = 0, .ok = true }
+    const magic = readU32(src, &mut r)
+    const iface = readHash(src, &mut r)
+    const fragment = readHash(src, &mut r)
+    if (!r.ok || magic != MAGIC_SILK_LAYOUT) { return .None }
+    return .Some(MovedModule<'a> {
+      .ifaceKey = Key128 { .high = iface.high, .low = iface.low },
+      .fragmentKey = Key128 { .high = fragment.high, .low = fragment.low },
+      .layout = src[r.pos..],
+    })
+  }
+
   fn validateSilkNoOp(a: AllocRef, src: &[u8]) -> Result<Option<SilkNoOpHit>, AllocError> {
     var r: Reader = { .pos = 0, .ok = true }
     if (readU32(src, &mut r) != MAGIC_SILK_NOOP || !r.ok) {
@@ -2705,6 +2881,7 @@ impl PersistCache {
 
     // Borrow paths directly from the record. An edit invalidates this snapshot as soon
     // as one file differs, so there is no need to stat the rest on that path.
+    const began = unixNowNs()
     var batch = StatBatch.new(a)
     var updated = ByteBuf.new(a)
     const liveOut = try batch.stat(output)
@@ -2729,7 +2906,7 @@ impl PersistCache {
         if (!(try sameContent(a, path, live, expected, hash))) {
           return .Ok(.None)
         }
-        try restamp(&mut updated, src, statPos, live)
+        try restamp(&mut updated, src, statPos, recordable(live, began))
       }
       if (observations.active) { try observations.add(path, live, false) }
       i = i + 1
@@ -2827,6 +3004,22 @@ impl PersistCache {
     return .Ok(result)
   }
 
+  /// Whether nothing touched the program at `outputPath` since the build that `recordSilkNoOp` recorded
+  /// under `key` made it.
+  pub fn wroteOutput(self: &Self, key: Key128, outputPath: &[u8]) -> Result<bool, AllocError> {
+    const src = match self.recordAt(key) { .Some(found) => found, .None => { return .Ok(false) } }
+    var r: Reader = { .pos = 0, .ok = true }
+    if (readU32(src, &mut r) != MAGIC_SILK_NOOP) { return .Ok(false) }
+    _ = readU32(src, &mut r)
+    _ = readHash(src, &mut r)
+    const path = readBytesView(src, &mut r)
+    const recorded = readStatEntry(src, &mut r)
+    if (!r.ok || !sameBytes(path, outputPath)) { return .Ok(false) }
+    var batch = StatBatch.new(self._alloc)
+    const live = try batch.stat(outputPath)
+    return .Ok(live.exists && !live.isDir && sameStatEntry(live, recorded))
+  }
+
   /// Checks whether the previous build for `key` already produced the exact `expectedLinkDigest`
   /// and `outputPath` on disk still matches its recorded stat stamp — enabling `[3/link] SKIP` on
   /// pure comment/whitespace edits (`P7`) where every module hits `VMF3`.
@@ -2890,6 +3083,8 @@ impl PersistCache {
     moduleCount: u32,
     linkDigest: ContentHash,
     outputPath: &[u8],
+    // Without a hash of the program, a copy of it with other stamps is linked again.
+    hashesOutput: bool,
     presentPaths: &[ByteBuf],
     inputStats: &[StatBatchEntry],
     inputHashes: &[ContentHash],
@@ -2917,11 +3112,9 @@ impl PersistCache {
     _ = try pushHash(&mut enc, linkDigest)
     _ = try pushBytes(&mut enc, outputPath)
     _ = try pushStatEntry(&mut enc, outputStat)
-    var outputHash = ContentHash { .high = 0, .low = 0 }
-    if (outputStat.size <= MAX_HASHED_OUTPUT) {
-      if let .Ok(bytes) = fs.readFile(a, outputPath) { outputHash = ContentHash.of(bytes.asBytes()) }
-    }
-    _ = try pushHash(&mut enc, outputHash)
+    const known = hashesOutput && outputStat.size <= MAX_HASHED_OUTPUT
+    const sum = known ? try outputHash(a, outputPath) : ContentHash { .high = 0, .low = 0 }
+    _ = try pushHash(&mut enc, sum)
     _ = try pushU32(&mut enc, try fileMode(a, outputPath))
     _ = try pushU32(&mut enc, nonEmptyCount(presentPaths))
     var i: usize = 0
@@ -2935,7 +3128,7 @@ impl PersistCache {
           return .Ok(true)
         }
         _ = try pushBytes(&mut enc, path)
-        _ = try pushStatEntry(&mut enc, inputStat)
+        _ = try pushStatEntry(&mut enc, recordable(inputStat, self.opened))
         _ = try pushHash(&mut enc, inputHashes[i])
       }
       i = i + 1
@@ -3075,6 +3268,19 @@ pub fn makeSilkIfaceKey(
     ContentHash.appendWord(&mut s, directImportHashes[i].low, 8)
     i = i + 1
   }
+  const h = ContentHash.finish(s)
+  return Key128 { .high = h.high, .low = h.low }
+}
+
+/// The key of `storeLayout`: `inputs`, a key like the one of the fragment with only the imports of the
+/// source in it, and the hash of the tokens of the rest without their places.
+pub fn makeSilkLayoutKey(inputs: Key128, tokensHash: ContentHash) -> Key128 {
+  var s = ContentHash.stream()
+  ContentHash.append(&mut s, "silk-layout-v1:")
+  ContentHash.appendWord(&mut s, inputs.high, 8)
+  ContentHash.appendWord(&mut s, inputs.low, 8)
+  ContentHash.appendWord(&mut s, tokensHash.high, 8)
+  ContentHash.appendWord(&mut s, tokensHash.low, 8)
   const h = ContentHash.finish(s)
   return Key128 { .high = h.high, .low = h.low }
 }
@@ -3220,6 +3426,8 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
 
   // Phase 1: store VMF3 (with testDecls), VMS4 scan, and VMNP no-op; flush.
   {
+    // Files that changed a moment ago would not be trusted.
+    sleepNs(CLOCK_TICK_NS)
     var pc = expectOk(PersistCache.openAt(a, cacheDir.asStr(), pol))
     expectTrue(pc.isEnabled())
 
@@ -3283,6 +3491,7 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
       2,
       linkDigest,
       outFile.asBytes(),
+      true,
       presentPaths.asSlice(),
       srcStats.asSlice(),
       srcHashes[0..1],
@@ -3377,6 +3586,7 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
       // New stamps on the same bytes still hit, and the returned record then needs no reads.
       _ = expectOk<bool, FsError>(fs.writeFile(a, srcFile.asStr(), "import math.vec\npub fn main() -> i32 { return 0 }\n"))
       _ = expectOk<bool, FsError>(fs.writeFile(a, outFile.asStr(), "ELF_BIN_V1"))
+      sleepNs(CLOCK_TICK_NS)
       const copied = expectOk<Vec<StatBatchEntry>, FsError>(fs.statBatch(a, srcStSlice))
       expectSome<CachedSilkScan>(expectOk(pc2.tryLoadSilkScanWithStat(scanKey, srcFile.asBytes(), copied.asSlice()[0])))
       expectTrue(expectOk(pc2.trySilkLinkUnchanged(noopKey, linkDigest, outFile.asBytes())))
@@ -3415,7 +3625,7 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
     _ = expectOk(files.push(expectOk(srcFile.clone(a))))
     var none = Vec<ByteBuf>.new(a)
     _ = expectOk(pc2.recordSilkNoOp(
-      lateKey, 1, linkDigest, outFile.asBytes(), files.asSlice(), srcStats.asSlice(), srcHashes[0..1], none.asSlice(), "", ""
+      lateKey, 1, linkDigest, outFile.asBytes(), true, files.asSlice(), srcStats.asSlice(), srcHashes[0..1], none.asSlice(), "", ""
       ))
     _ = expectOk(pc2.flush())
     expectNone<SilkNoOpHit>(expectOk(pc2.trySilkNoOpHit(lateKey)))
@@ -3469,6 +3679,8 @@ test "lang.persist_cache CCL6 BodyCache (with BodyIfaceRead + seenDigest) and L1
   const cFragKey = Key128.hash("cfrg-key")
 
   {
+    // Files that changed a moment ago would not be trusted.
+    sleepNs(CLOCK_TICK_NS)
     var pc = expectOk(PersistCache.openAt(a, cacheDir.asStr(), pol))
     var idents1 = expectOk(IdentTable.new(a))
     var tf = expectOk(TokenFile.lex(a, srcClean, hashClean, Tok.DIALECT_C23, &mut idents1))

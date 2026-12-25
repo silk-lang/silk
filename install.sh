@@ -55,6 +55,8 @@ if [ ! -x "$dir/bin/silk" ]; then
   mv "$tmp/toolchain" "$dir"
 fi
 ln -sfn "../versions/$id/bin/silk" "$home/bin/silk"
+# Builds work without this, and only the first ones in each project take longer.
+SILK_HOME="$home" "$dir/bin/silk" warm >/dev/null 2>&1 || true
 printf 'Installed Silk %s in %s/bin\n' "$id" "$home"
 case ":$PATH:" in
   *":$home/bin:"*) ;;

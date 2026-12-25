@@ -6,14 +6,15 @@
 //! built-in glibc 2.28 / `libgcc_s.so.1` virtual DSOs into a directly runnable Linux x86-64 PIE
 //! executable (`ET_DYN` with `PT_INTERP`) or shared library (`ET_DYN`) — with zero `clang` or
 //! `ld.lld` invocation for pure Silk builds.
-import backend.dwarf_debug { abbreviations }
-import backend.dwarf_link { PackedDebug }
+import backend.bitcode as Bitcode
+import backend.dwarf_debug { abbreviations, patchAbbreviations }
+import backend.dwarf_link { PackedDebug, fillUnit }
 import backend.fragment_encoding { readLocations }
 import backend.x86_elf_object as x86_elf_object
 import backend.x86_encode as enc
 import backend.x86_object as x86_object
 import backend.x86_unwind { UnwindInfo }
-import backend.x86_view { FragmentTable }
+import backend.x86_view { FoldedName, FragmentTable }
 import driver.elf_debug as elf_debug
 import driver.elf_debug { DebugLineMap, FunctionLineSpan }
 import driver.elf_static_start as elf_static_start
@@ -34,6 +35,8 @@ import driver.elf_input {
   SharedFile,
   SharedLib,
 }
+import driver.elf_patch as elf_patch
+import driver.elf_patch { ImportSlot, UnitKey, UnitRoom }
 import driver.host_rename as host_rename
 import driver.linux_link as linux_link
 import driver.native_link_input { isSystemLibrary }
@@ -150,6 +153,9 @@ pub owned struct LinkOptions {
   /// Names in the fragment that are private to a source file, so that no library gets to see them.
   pub privateNames: Vec<ByteBuf>,
   pub earlier: EarlierReferences,
+  /// With this, a later build can change the program in place (`driver.elf_patch`): one key for each
+  /// unit of the fragments, which are all there is but the startup code.
+  pub patch: Vec<UnitKey>,
 }
 
 impl LinkOptions {
@@ -177,6 +183,7 @@ impl LinkOptions {
       .soname = ByteBuf.new(a),
       .privateNames = Vec<ByteBuf>.new(a),
       .earlier = EarlierReferences.none(a),
+      .patch = Vec<UnitKey>.new(a),
     }
     return opts
   }
@@ -1014,6 +1021,8 @@ fn registerUnitSymbols(
     }
     debugNames[i].name = entryOf[name]
   }
+  var folded = unit.folded.asMutSlice()
+  for (i = 0; i < folded.len; i++) { folded[i].symbol = entryOf[folded[i].symbol] }
   unit.names.clear()
   unit.hashes.clear()
   return .Ok(true)
@@ -2592,6 +2601,10 @@ struct UnitDebugPlace {
   line: usize,
   // The number of its first function.
   first: usize,
+  // What it takes and, when the program can be changed in place, the room for it.
+  infoLen: usize,
+  lineLen: usize,
+  room: UnitRoom,
 }
 
 // The debug sections of the units that were linked without an object file, before they are written.
@@ -2605,6 +2618,8 @@ owned struct UnitDebug {
   strings: usize,
   line: usize,
   abbrevAt: u64,
+  // By symbol, the number of the unit that describes the function.
+  owners: Vec<u32>,
 }
 
 struct DebugWork<'a> {
@@ -2645,14 +2660,28 @@ fn runUnitDebug(worker: WorkerContext) -> bool {
         // Each unit writes only its own part.
         unit.place(debug.addresses.asSlice()[place.first..end], debug.renamed.asSlice()[place.first..end],
           info, strings, line, @cast<u64>(work.stringStart + place.strings), @cast<u64>(work.lineStart + place.line), debug.abbrevAt)
+        if (place.room.infoRoom != 0) {
+          fillUnit(info[..@cast<usize>(place.room.infoRoom)], place.infoLen, line[..@cast<usize>(place.room.lineRoom)], place.lineLen)
+        }
       }
     }
   }
   return true
 }
 
+// Whether the unit has data under a name that code may use without importing the module. Nothing
+// records which part of the unit such data came from, so nobody could tell when it is gone.
+fn hasNamedData(entries: &[GlobalSym], unit: usize) -> bool {
+  for (var i: usize = 0; i < entries.len; i++) {
+    const entry = &entries[i]
+    if (entry.state != SymState.Defined || entry.unitIdx != unit || entry.isFunc) { continue }
+    if (!elf_input.isGeneratedName(entry.name) && !elf_input.startsWith(entry.name, "silk_vtable_") && !Bitcode.isContentSymbol(entry.name)) { return true }
+  }
+  return false
+}
+
 // Makes room for the debug sections of the units that were linked without an object file.
-fn placeUnitDebug(a: AllocRef, units: &[InputUnit], entries: &[GlobalSym], merged: &mut Vec<MergedDebug>) -> Result<Option<UnitDebug>, AllocError> {
+fn placeUnitDebug(a: AllocRef, units: &[InputUnit], entries: &[GlobalSym], canPatch: bool, merged: &mut Vec<MergedDebug>) -> Result<Option<UnitDebug>, AllocError> {
   var count: usize = 0
   for (var u: usize = 0; u < units.len; u++) { count += units[u].debugNames.len() }
   if (count == 0) { return .Ok(.None) }
@@ -2661,7 +2690,7 @@ fn placeUnitDebug(a: AllocRef, units: &[InputUnit], entries: &[GlobalSym], merge
   const strings = try debugSection(a, merged, ".debug_str")
   const line = try debugSection(a, merged, ".debug_line")
   const abbrevAt = @cast<u64>(merged.asSlice()[abbrev].data.len())
-  var shared = try abbreviations(a)
+  var shared = canPatch ? try patchAbbreviations(a) : try abbreviations(a)
   try merged.asMutSlice()[abbrev].data.pushBytes(shared.asBytes())
 
   // The first unit with a function describes it.
@@ -2669,6 +2698,8 @@ fn placeUnitDebug(a: AllocRef, units: &[InputUnit], entries: &[GlobalSym], merge
   var renamed = try Vec<bool>.withCapacity(a, count)
   var described = try Vec<bool>.zeroed(a, entries.len)
   var claimed = try InternIndex.withCapacity(a, count)
+  var owners = Vec<u32>.new(a)
+  if (canPatch) { try owners.pushRepeated(elf_patch.NONE, entries.len) }
   var places = Vec<UnitDebugPlace>.new(a)
   var infoLen: usize = 0
   var stringLen: usize = 0
@@ -2687,16 +2718,30 @@ fn placeUnitDebug(a: AllocRef, units: &[InputUnit], entries: &[GlobalSym], merge
           if (claimed.first(entries[id].vaddr) == NO_ENTRY) {
             address = entries[id].vaddr
             _ = try claimed.record(address)
+            if (canPatch) { owners.asMutSlice()[id] = debugs[d].unit }
           }
         }
         try addresses.push(address)
         try renamed.push(names[n].renamed)
       }
       const unit = match PackedDebug.read(debugs[d].packed) { .Some(v) => v, .None => { continue } }
-      const size = unit.sizes(addresses.asSlice()[first..])
-      try places.push(UnitDebugPlace {
-        .unit = u, .debug = d, .info = infoLen, .strings = stringLen, .line = lineLen, .first = first
-      })
+      var size = unit.sizes(addresses.asSlice()[first..])
+      var room = UnitRoom {
+        .info = @cast<u32>(infoLen), .strings = @cast<u32>(stringLen), .line = @cast<u32>(lineLen)
+      }
+      var place = UnitDebugPlace {
+        .unit = u, .debug = d, .info = infoLen, .strings = stringLen, .line = lineLen, .first = first,
+        .infoLen = size.info, .lineLen = size.line, .room = room,
+      }
+      if (canPatch) {
+        size.info = elf_patch.withRoom(size.info)
+        size.strings = elf_patch.withRoom(size.strings)
+        size.line = elf_patch.withRoom(size.line)
+        place.room.infoRoom = @cast<u32>(size.info)
+        place.room.stringRoom = @cast<u32>(size.strings)
+        place.room.lineRoom = @cast<u32>(size.line)
+      }
+      try places.push(place)
       infoLen += size.info
       stringLen += size.strings
       lineLen += size.line
@@ -2706,7 +2751,7 @@ fn placeUnitDebug(a: AllocRef, units: &[InputUnit], entries: &[GlobalSym], merge
   merged.asMutSlice()[strings].more = stringLen
   merged.asMutSlice()[line].more = lineLen
   return .Ok(.Some(UnitDebug {
-    .places = places, .addresses = addresses, .renamed = renamed, .info = info, .strings = strings, .line = line, .abbrevAt = abbrevAt,
+    .places = places, .addresses = addresses, .renamed = renamed, .info = info, .strings = strings, .line = line, .abbrevAt = abbrevAt, .owners = owners,
   }))
 }
 
@@ -2982,6 +3027,7 @@ fn emitLinkedImage(
   soname: &[u8],
   functionNames: &FunctionNames,
   debugLines: &DebugLineMap,
+  patchKeys: &[UnitKey],
 ) -> Result<EmitOutcome, AllocError> {
   const tlsGetAddr = symLookup(symtab, "__tls_get_addr")
   var entriesMut = symtab.entries.asMutSlice()
@@ -3279,7 +3325,10 @@ fn emitLinkedImage(
     ui = ui + 1
   }
   const useThunks = incremental && !shared && silkUnitIdx != USIZE_MAX
-  const ehFrameSpare: u64 = useThunks ? alignUp(maxU64(4096u64, ehFrameSize / 16u64), 8u64) : 0u64
+  // The one that `elf_patch` changes needs less, as nothing in it goes through thunks.
+  const canPatch = patchKeys.len != 0 && !shared && !isStatic && !useThunks && silkUnitIdx != USIZE_MAX && functionNames.len() == 0
+    && !hasNamedData(entriesMut, silkUnitIdx)
+  const ehFrameSpare: u64 = useThunks || canPatch ? alignUp(maxU64(4096u64, ehFrameSize / 16u64), 8u64) : 0u64
   const ehFrameHdrCap: u64 = @cast<u64>(fdeCount) + ehFrameSpare / 32u64
   const ehFrameHdrSize: u64 = 12u64 + ehFrameHdrCap * 8u64
 
@@ -3591,7 +3640,7 @@ fn emitLinkedImage(
   const tlsPh: u64 = hasTls ? 1u64 : 0u64
   const phnum: u64 = basePhnum + tlsPh
 
-  const relaDynSpare: usize = useThunks ? 512 : 0
+  const relaDynSpare: usize = useThunks ? 512 : canPatch ? 64 : 0
   const relaDynTotal = relaDynCount + relaDynSpare
 
   // Dynamic table entry count (reserve exact space).
@@ -3649,9 +3698,11 @@ fn emitLinkedImage(
   }
   const thunkSlotsCap: u64 = useThunks ? maxU64(256u64, @cast<u64>(silkThunkCount) * 2u64) : 0u64
   const thunksSize: u64 = thunkSlotsCap * 8u64
-  const textHeadroom: u64 = useThunks ? alignUp(maxU64(262144u64, textSize), 16u64) : 0u64
-  const rodataHeadroom: u64 = useThunks ? alignUp(maxU64(65536u64, rodataSize), 16u64) : 0u64
-  const dataHeadroom: u64 = useThunks ? 65536u64 : 0u64
+  const textHeadroom: u64 = useThunks ? alignUp(maxU64(262144u64, textSize), 16u64)
+  : canPatch ? alignUp(maxU64(32768u64, textSize / 16u64), 16u64) : 0u64
+  const rodataHeadroom: u64 = useThunks ? alignUp(maxU64(65536u64, rodataSize), 16u64)
+  : canPatch ? alignUp(maxU64(8192u64, rodataSize / 16u64), 16u64) : 0u64
+  const dataHeadroom: u64 = useThunks ? 65536u64 : canPatch ? 2048u64 : 0u64
 
   // Segment 1 (PF_R, vaddr = 0x0, fileOff = 0x0):
   var cur: u64 = 64u64 + phnum * 56u64
@@ -3858,11 +3909,22 @@ fn emitLinkedImage(
     strtabSize += (readable.isEmpty() ? entriesMut[n].name.len : readable.asSlice()[n].len) + 1
   }
   var debug = try mergeDebug(a, units, placeMut, try lineTable(a, units, placeMut, silkUnitIdx, debugLines))
-  const unitDebug = try placeUnitDebug(a, units, entriesMut, &mut debug)
+  const symtabSpare: u64 = useThunks || canPatch ? maxU64(256u64, @cast<u64>(staticSymCount) / 16u64) : 0u64
+  const unitDebug = try placeUnitDebug(a, units, entriesMut, canPatch, &mut debug)
+  var imports = Vec<usize>.new(a)
+  if (canPatch) {
+    for (var n: usize = 0; n < symCount; n++) {
+      if (entriesMut[n].state == SymState.Dynamic || entriesMut[n].gotSlot != USIZE_MAX || entriesMut[n].gotTpOffSlot != USIZE_MAX) { try imports.push(n) }
+    }
+    try debug.push(MergedDebug { .name = ".debug_ranges", .data = ByteBuf.new(a), .more = elf_patch.RANGES_ROOM })
+    try debug.push(MergedDebug {
+      .name = elf_patch.SECTION, .data = ByteBuf.new(a),
+      .more = elf_patch.sectionSize(staticSymCount + @cast<usize>(symtabSpare), patchKeys.len, imports.len(), units[silkUnitIdx].folded.len()),
+    })
+  }
   var debugSize: usize = 0
   for (var n: usize = 0; n < debug.len(); n++) { debugSize += debug.asSlice()[n].data.len() + debug.asSlice()[n].more }
   const symtabFileOff = alignUp(seg4Off + seg4FileSz, 8u64)
-  const symtabSpare: u64 = useThunks ? maxU64(256u64, @cast<u64>(staticSymCount) / 16u64) : 0u64
   const strtabFileOff = symtabFileOff + (@cast<u64>(staticSymCount) + symtabSpare) * 24u64
   const strtabSpare: u64 = symtabSpare * 80u64
   const debugFileOff = strtabFileOff + @cast<u64>(strtabSize) + strtabSpare
@@ -4571,7 +4633,7 @@ fn emitLinkedImage(
   // Where each name has its entry, for changes in place.
   var symtabPlaces = Vec<u64>.new(a)
   {
-    if (useThunks) { try symtabPlaces.pushRepeated(0u64, symCount) }
+    if (useThunks || canPatch) { try symtabPlaces.pushRepeated(0u64, symCount) }
     var symAt = @cast<usize>(symtabFileOff) + 24
     const names = @cast<usize>(strtabFileOff)
     var nameAt: usize = 1
@@ -4586,7 +4648,7 @@ fn emitLinkedImage(
       patchSlice(image, symAt, 8, @cast<u64>(nameAt) | (((bind << 4) | symType) << 32) | (shndx << 48))
       patchSlice(image, symAt + 8, 8, entry.vaddr)
       patchSlice(image, symAt + 16, 8, entry.size)
-      if (useThunks) { symtabPlaces.asMutSlice()[n] = @cast<u64>(symAt) }
+      if (useThunks || canPatch) { symtabPlaces.asMutSlice()[n] = @cast<u64>(symAt) }
       symAt += 24
       nameAt += name.len + 1
     }
@@ -4722,6 +4784,84 @@ fn emitLinkedImage(
   putU16Le(&mut out, 58, 64u64) // e_shentsize
   putU16Le(&mut out, 60, shnum) // e_shnum
   putU16Le(&mut out, 62, 22u64) // e_shstrndx = .shstrtab
+  if (canPatch) {
+    var fileAt = @cast<usize>(debugFileOff)
+    var image = out.asMutBytes()
+    const fileSize = image.len
+    var layout: elf_patch.Layout = {
+      .poolStart = textVaddr + alignUp(textSize, 16u64), .textNext = textVaddr + textSize, .textEnd = textVaddr + textSize + textHeadroom,
+      .rodataNext = rodataVaddr + rodataSize, .rodataEnd = rodataVaddr + rodataSize + rodataHeadroom,
+      .frameNext = ehFrameVaddr + ehFrameSize - 4u64, .frameEnd = ehFrameVaddr + ehFrameSize + ehFrameSpare,
+      .frameTable = ehFrameHdrVaddr, .frameTableRoom = ehFrameHdrCap, .cie = 0u64,
+      .symtab = symtabFileOff, .symtabRoom = @cast<u64>(staticSymCount) + symtabSpare,
+      .strtab = strtabFileOff, .strtabNext = @cast<u64>(strtabSize), .strtabRoom = @cast<u64>(strtabSize) + strtabSpare,
+      .debugInfo = 0u64, .debugStrings = 0u64, .debugLine = 0u64, .debugRanges = 0u64, .rangesNext = 0u64, .abbreviations = 0u64,
+      .relocs = relaDynOff, .relocCount = @cast<u64>(drSlice.len), .relocRoom = @cast<u64>(relaDynTotal),
+      .dataNext = dataVaddr + dataSize, .dataEnd = dataVaddr + dataSize + dataHeadroom,
+    }
+    for (var n: usize = 0; n < ehCies.len(); n++) {
+      if (ehCies.asSlice()[n].unitIdx == silkUnitIdx) { layout.cie = ehFrameVaddr + ehCies.asSlice()[n].outOff }
+    }
+    var rooms = try Vec<UnitRoom>.withCapacity(a, patchKeys.len)
+    try rooms.pushRepeated(UnitRoom {}, patchKeys.len)
+    var owners = try Vec<u32>.withCapacity(a, staticSymCount)
+    try owners.pushRepeated(elf_patch.NONE, staticSymCount)
+    var hashes = try Vec<u64>.zeroed(a, staticSymCount)
+    for (var n: usize = 0; n < symCount; n++) {
+      if (symtabPlaces.asSlice()[n] == 0u64) { continue }
+      const row = @cast<usize>((symtabPlaces.asSlice()[n] - symtabFileOff) / 24u64)
+      hashes.asMutSlice()[row] = InternIndex.hashBytes(0u64, entriesMut[n].name)
+      if let .Some(own) = &unitDebug { owners.asMutSlice()[row] = own.owners.asSlice()[n] }
+    }
+    if let .Some(own) = &unitDebug {
+      const places = own.places.asSlice()
+      for (var n: usize = 0; n < places.len; n++) {
+        const from = &units[places[n].unit].unitDebug.asSlice()[places[n].debug]
+        if (@cast<usize>(from.unit) >= rooms.len()) { continue }
+        var room = places[n].room
+        room.info += @cast<u32>(debug.asSlice()[own.info].data.len())
+        room.strings += @cast<u32>(debug.asSlice()[own.strings].data.len())
+        room.line += @cast<u32>(debug.asSlice()[own.line].data.len())
+        rooms.asMutSlice()[@cast<usize>(from.unit)] = room
+      }
+      layout.abbreviations = own.abbrevAt
+    }
+    var slots = try Vec<ImportSlot>.withCapacity(a, imports.len())
+    for (var n: usize = 0; n < imports.len(); n++) {
+      const entry = &entriesMut[imports.asSlice()[n]]
+      const isDynamic = entry.state == SymState.Dynamic
+      const place = symtabPlaces.asSlice()[imports.asSlice()[n]]
+      // One that only the startup code can refer to.
+      if (!isDynamic && place == 0u64) { continue }
+      const text = isDynamic ? dynstrOff + dynNameOffs[entry.dynsymIdx] : strtabFileOff + (endian.readU64Le(image, @cast<usize>(place)) & 0xFFFFFFFFu64)
+      try slots.push(ImportSlot {
+        .hash = InternIndex.hashBytes(0u64, entry.name), .text = @cast<u32>(text), .size = @cast<u32>(entry.name.len),
+        .got = entry.gotSlot == USIZE_MAX ? 0u64 : gotVaddr + @cast<u64>(entry.gotSlot) * 8u64,
+        .plt = entry.pltSlot == USIZE_MAX ? 0u64 : pltVaddr + @cast<u64>(entry.pltSlot) * 8u64,
+        .tls = entry.gotTpOffSlot == USIZE_MAX ? 0u64 : gotVaddr + @cast<u64>(gotTpStart + entry.gotTpOffSlot) * 8u64,
+      })
+    }
+    var folded = try Vec<FoldedName>.withCapacity(a, units[silkUnitIdx].folded.len())
+    for (var n: usize = 0; n < units[silkUnitIdx].folded.len(); n++) {
+      const name = units[silkUnitIdx].folded.asSlice()[n]
+      const place = name.symbol == NO_NAME ? 0u64 : symtabPlaces.asSlice()[@cast<usize>(name.symbol)]
+      if (place != 0u64) {
+        try folded.push(FoldedName { .hash = name.hash, .symbol = @cast<u32>((place - symtabFileOff) / 24u64) })
+      }
+    }
+    for (var n: usize = 0; n < debug.len(); n++) {
+      const part = &debug.asSlice()[n]
+      const at = @cast<u64>(fileAt)
+      if (sameBytes(part.name, ".debug_info")) { layout.debugInfo = at }
+      if (sameBytes(part.name, ".debug_str")) { layout.debugStrings = at }
+      if (sameBytes(part.name, ".debug_line")) { layout.debugLine = at }
+      if (sameBytes(part.name, ".debug_ranges")) { layout.debugRanges = at }
+      if (n + 1 == debug.len()) {
+        elf_patch.writeSection(image[fileAt..fileAt + part.more], patchKeys, &layout, fileSize, rooms.asSlice(), slots.asSlice(), folded.asSlice(), owners.asSlice(), hashes.asSlice())
+      }
+      fileAt += part.data.len() + part.more
+    }
+  }
   // Populate IncrementalState when incremental layout was requested.
   var incState: Option<IncrementalState> = .None
   if (useThunks) {
@@ -4869,7 +5009,7 @@ fn emitLinkedImage(
 
 // Adds the built-in glibc 2.28 and `libgcc_s.so.1` to `libs`, `libc.so.6` first. With `wanted` it can
 // leave out functions of other names.
-fn addGlibc(a: AllocRef, libs: &mut Vec<SharedLib>, wanted: Option<&InternIndex>) -> Result<bool, AllocError> {
+fn addGlibc<'a>(a: AllocRef, libs: &mut Vec<SharedLib>, wanted: Option<&elf_input.Wanted<'a>>) -> Result<bool, AllocError> {
   var found = try elf_input.virtualGlibcLibraries(a, wanted)
   try libs.append(&mut found)
   return .Ok(true)
@@ -4902,6 +5042,7 @@ pub fn linkUnitsWithOptions(
   soname: &[u8],
   functionNames: &FunctionNames,
   debugLines: &DebugLineMap,
+  patchKeys: &[UnitKey],
 ) -> Result<LinkOutput, ElfLinkError> {
   var units = unitsIn
   const archives = archivesIn
@@ -5092,7 +5233,14 @@ pub fn linkUnitsWithOptions(
   }
 
   if (withGlibc && !isStatic) {
-    if let .Err(e) = addGlibc(a, &mut sharedLibs, .Some(&symtab.index)) { return .Err(.Alloc(e)) }
+    var wanted = elf_input.Wanted.of(&symtab.index)
+    const entries = symtab.entries.asSlice()
+    for (var i: usize = 0; i < entries.len; i++) {
+      // The compiler's names for what programs define are none of glibc's.
+      const name = entries[i].name
+      if (!elf_input.startsWith(name, "silk") && !elf_input.startsWith(name, "__c_str_") && !elf_input.startsWith(name, "__silk_")) { wanted.add(name) }
+    }
+    if let .Err(e) = addGlibc(a, &mut sharedLibs, .Some(&wanted)) { return .Err(.Alloc(e)) }
   }
 
   if (!shared) {
@@ -5150,7 +5298,8 @@ pub fn linkUnitsWithOptions(
     rpaths,
     soname,
     functionNames,
-    debugLines
+    debugLines,
+    patchKeys
   ) {
     .Ok(outcome) => match outcome {
       .Done(res) => .Ok(res),
@@ -5174,6 +5323,7 @@ pub fn linkUnits(
 ) -> Result<ByteBuf, ElfLinkError> {
   var emptyDebug = DebugLineMap.make(a)
   const none: [1]str = { "" }
+  const noKeys = Vec<UnitKey>.new(a)
   var res = try linkUnitsWithOptions(
     a,
     unitsIn,
@@ -5196,7 +5346,8 @@ pub fn linkUnits(
     rpaths,
     soname,
     functionNames,
-    &emptyDebug
+    &emptyDebug,
+    noKeys.asSlice()
   )
   var bin = replace<ByteBuf>(&mut res.binary, ByteBuf.new(a))
   return .Ok(bin)
@@ -5283,8 +5434,9 @@ fn linkCompilerInput(
       continue
     }
     const relax = options.leafLoads && !options.shared && !options.incremental
-    const leafLoads = relax && elf_input.permitsLeafLoads(raw.asBytes(), false)
-    const leafCalls = leafLoads || (relax && elf_input.permitsLeafLoads(raw.asBytes(), true))
+    const mark = relax ? elf_input.markOf(raw.asBytes()) : Option<elf_input.ObjectMark>.None
+    const leafLoads = match mark { .Some(m) => m.permitsLeafLoads(false), .None => false }
+    const leafCalls = leafLoads || (match mark { .Some(m) => m.permitsLeafLoads(true), .None => false })
     var u = try parseFile(a, raw, objs[i].asBytes())
     u.leafLoads = leafLoads
     u.leafCalls = leafCalls
@@ -5372,7 +5524,8 @@ fn linkCompilerInput(
     options.rpaths.asSlice(),
     options.soname.asBytes(),
     functionNames,
-    debugLines
+    debugLines,
+    options.patch.asSlice()
   )
 }
 
@@ -5390,6 +5543,14 @@ pub fn linkTable(a: AllocRef, table: &mut FragmentTable, options: &LinkOptions) 
     const kept = options.keptCalls.asSlice()
     for (var i: usize = 0; i < kept.len; i++) {
       if let .Err(e) = elf_input.nameSetInsert(&mut unit.keptCalls, kept[i].asBytes()) { return .Err(.Alloc(e)) }
+    }
+  }
+  if (!options.patch.isEmpty()) {
+    // The names are gone from the table, but not what they mean.
+    const meaning = table.meaning.asSlice()
+    for (var n: usize = 0; n < meaning.len; n++) {
+      if (@cast<usize>(meaning[n]) == n) { continue }
+      if let .Err(e) = unit.folded.push(FoldedName { .hash = unit.hashes.asSlice()[n], .symbol = meaning[n] }) { return .Err(.Alloc(e)) }
     }
   }
   var res = try linkCompilerInput(a, unit, options, &names, &lines)

@@ -2,7 +2,10 @@
 import backend.llvm_native as llvm
 import c.driver as cc
 import c.llvm_codegen { CcTools as CTools }
+import driver.cache_prune as CachePrune
 import driver.command_path as command_path
+import driver.heap as heap
+import driver.heap { Heap }
 import driver.installed_compiler { executable }
 import driver.native_toolchain as toolchain
 import lang.analyze as analyze
@@ -12,6 +15,7 @@ import lang.driver as driver
 import lang.format as format
 import lang.init as init
 import lang.llvm_codegen { CcTools }
+import lang.std_store as std_store
 import lang.workspace as workspace
 import semantic.target { Id, Target as SemTarget }
 import std.cli.table as cli { Name, Table }
@@ -24,31 +28,9 @@ import std.io { FdWriter, Writer }
 import std.mem.allocator { AllocRef }
 import std.mem.general { collectRemoteFrees, makeGeneralAllocator }
 import std.mem.layout { AllocError }
-import std.mem.system { makeSystemAllocator }
-import std.os.env as os_env
 import std.path as path
 import std.proc { Command, ExitStatus }
 import std.text { eq, startsWith }
-
-static if (Target.os == TargetOs.Linux && Target.libc == TargetLibc.Gnu && !Build.cfg("allocChecks")) {
-  extern fn mallopt(option: i32, value: i32) -> i32
-
-  // glibc normally commits worker heap space a few pages at a time.
-  // Give short-lived compiler threads room for their first batch of
-  // functions. Leave explicit allocator settings and preloaders alone.
-  fn tuneCompilerHeaps() {
-    const pad: str = "MALLOC_TOP_PAD_\0"
-    const tunables: str = "GLIBC_TUNABLES\0"
-    const preload: str = "LD_PRELOAD\0"
-    unsafe {
-      if (os_env.getenv(pad.ptr) == nullptr && os_env.getenv(tunables.ptr) == nullptr
-        && os_env.getenv(preload.ptr) == nullptr) {
-        const M_TOP_PAD: i32 = -2
-        _ = mallopt(M_TOP_PAD, 16 * 1024 * 1024)
-      }
-    }
-  }
-}
 
 fn hostTarget() -> SemTarget {
   static if (Target.os == TargetOs.Darwin) {
@@ -79,6 +61,13 @@ fn flushOutcome(status: i32, output: &[u8], errors: &[u8]) -> i32 {
   }
   if (errors.len > 0) { io.eprint(errors) }
   return status
+}
+
+// Ends a command that may have used a cache.
+fn finish(a: AllocRef, exe: &ByteBuf, status: i32, output: &[u8], errors: &[u8]) -> i32 {
+  const code = flushOutcome(status, output, errors)
+  CachePrune.finish(a, exe.asStr())
+  return code
 }
 
 fn locateLsp(a: AllocRef, exe: str, searchPath: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
@@ -136,7 +125,7 @@ fn runLsp(a: AllocRef, args: &[ByteBuf], exe: str, searchPath: &[u8]) -> Result<
 }
 
 // The first argument may name a command. Anything else belongs to a direct compilation.
-enum Verb { Compile, LlvmDaemon, AnalyzeServer, Init, Format, Cc, Project, Lsp }
+enum Verb { Compile, LlvmDaemon, AnalyzeServer, Init, Format, Cc, Project, Lsp, Warm, Prune }
 
 const VERB_NAMES: [_]Name<Verb> = {
   { "--llvm-daemon", .LlvmDaemon, .Nothing },
@@ -153,6 +142,8 @@ const VERB_NAMES: [_]Name<Verb> = {
   { "compile", .Project, .Nothing },
   { "graph", .Project, .Nothing },
   { "lsp", .Lsp, .Nothing },
+  { "warm", .Warm, .Nothing },
+  { CachePrune.COMMAND, .Prune, .Nothing },
 }
 
 const VERBS: Table<Verb> = static { cli.names<Verb>(VERB_NAMES[..]) |> cli.table() }
@@ -169,6 +160,7 @@ fn runProgram(a: AllocRef, argc: i32, argv: **u8) -> Result<i32, AllocError> {
     if (items.len < 3) { return .Ok(1) }
     return llvm.runDaemon(a, items[2])
   }
+  if (verb == Verb.Prune) { return items.len < 3 ? .Ok(1) : CachePrune.run(a, items[2]) }
   if (verb == Verb.Init) { return init.run(a, items[2..items.len]) }
   const project = verb == Verb.Project
   var args = Vec<ByteBuf>.new(a)
@@ -204,9 +196,7 @@ fn runProgram(a: AllocRef, argc: i32, argv: **u8) -> Result<i32, AllocError> {
     return analyze.runStdio(a, host, cwd.asBytes(), exe.asBytes())
   }
   if (verb == Verb.Lsp) { return runLsp(a, args.asSlice(), exe.asStr(), searchPath.asBytes()) }
-  static if (Target.os == TargetOs.Linux && Target.libc == TargetLibc.Gnu && !Build.cfg("allocChecks")) {
-    if (!project) { tuneCompilerHeaps() }
-  }
+  if (!project) { heap.growFast() }
   llvm.setSelfExecutable(exe.asBytes())
   var clang = match try toolchain.compiler(a, .None) {
     .Some(found) => found,
@@ -215,23 +205,23 @@ fn runProgram(a: AllocRef, argc: i32, argv: **u8) -> Result<i32, AllocError> {
   if (verb == Verb.Cc) {
     var tools = CTools { .clang = clang, .pathEnv = searchPath }
     var res = try cc.runArgsWithTools(a, args.asSlice(), host, cwd.asBytes(), exe.asBytes(), tools)
-    return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
+    return .Ok(finish(a, &exe, res.status, res.output.asBytes(), res.errors.asBytes()))
   }
   var tools = CcTools { .clang = clang, .pathEnv = searchPath }
-  if (project) {
+  if (project || verb == Verb.Warm) {
     var context = Driver {
       .defaultTarget = host,
       .workingDir = cwd,
-      .exePath = exe,
+      .exePath = try ByteBuf.fromStr(a, exe.asStr()),
       .tools = tools,
       .compile = &driver.runWithPackage,
     }
-    var res = try workspace.dispatch(a, cmd, args.asSlice(), &context)
-    return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
+    var res = verb == Verb.Warm ? try std_store.run(a, args.asSlice(), &context) : try workspace.dispatch(a, cmd, args.asSlice(), &context)
+    return .Ok(finish(a, &exe, res.status, res.output.asBytes(), res.errors.asBytes()))
   }
   static if (!Build.cfg("allocChecks")) { driver.endAfterBuild() }
   var res = try driver.runArgsWithTools(a, args.asSlice(), host, cwd.asBytes(), exe.asBytes(), tools)
-  return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
+  return .Ok(finish(a, &exe, res.status, res.output.asBytes(), res.errors.asBytes()))
 }
 
 pub fn main(argc: i32, argv: **u8) -> i32 {
@@ -252,8 +242,8 @@ pub fn main(argc: i32, argv: **u8) -> i32 {
     }
     return status
   } else {
-    var sys = makeSystemAllocator()
-    var a = AllocRef.from(&mut sys)
+    var heap = Heap.new()
+    var a = AllocRef.from(&mut heap)
     const status = match runProgram(a, argc, argv) {
       .Ok(code) => code,
       .Err(_) => {

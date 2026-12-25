@@ -1,0 +1,439 @@
+//! The constants that a function refers to, apart from what they contain.
+//!
+//! String literals and other constants get their symbol from their content. The optimizer passes
+//! meet them under names that only say in which order the function reaches them, and note which
+//! texts they look into. The code of a function that merely passes a text on is thus the same
+//! whatever the text is, and the cache has it once.
+import backend.aarch64_object { Fragment as A64Fragment }
+import backend.ssa_data as ssa_data
+import backend.ssa_data { DataObject }
+import backend.ssa_function { SsaFunction }
+import backend.x86_object { Fragment as X86Fragment }
+import c.compile_unit { copyDataObject, renameA64Symbols, renameX86Symbols }
+import c.disk_cache { Key128 }
+import c.optimized_cache as OC
+import lang.lower_data { CDataObject }
+import lang.persist_cache { PersistCache }
+import semantic.content_hash { ContentHash, Stream }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.text { eq }
+
+// The longest constant that the passes get to see.
+const VISIBLE: usize = 4096
+const DIGITS: usize = 32
+const NONE: usize = ~0usize
+
+// The first byte of what the cache has under the key of a function without its texts: either its
+// code follows, or which texts the passes look into, whose content is part of the key of the code.
+const CODE: u8 = 0
+const LOOKS_INTO: u8 = 1
+
+fn hashOf(name: &[u8]) -> u64 { return InternIndex.hashBytes(0, name) }
+
+/// The constants of a unit that lie outside the function that refers to them.
+pub owned struct Constants {
+  // Those of the functions, which inlining can move into another function, and first of these the
+  // ones whose symbols do not name their content.
+  pub shared: Vec<DataObject>,
+  pub unnamed: usize,
+  sharedNames: InternIndex,
+  // Those of the file, with a hash of all that each one is.
+  fileNames: InternIndex,
+  fileHashes: Vec<ContentHash>,
+  // Whether the file has a table. Some passes only look for loads to move when there is one.
+  hasTable: bool,
+}
+
+impl Constants {
+  pub fn empty(a: AllocRef) -> Constants {
+    return Constants {
+      .shared = Vec<DataObject>.new(a), .unnamed = 0, .sharedNames = InternIndex.new(a), .fileNames = InternIndex.new(a),
+      .fileHashes = Vec<ContentHash>.new(a), .hasTable = false,
+    }
+  }
+
+  fn findShared(self: &Self, name: &[u8]) -> usize {
+    for (var at = self.sharedNames.first(hashOf(name)); at != NO_ENTRY; at = self.sharedNames.after(at)) {
+      if (eq(self.shared.at(at).symbol.asBytes(), name)) { return at }
+    }
+    return NONE
+  }
+
+  fn findFile(self: &Self, objects: &[DataObject], name: &[u8]) -> usize {
+    for (var at = self.fileNames.first(hashOf(name)); at != NO_ENTRY; at = self.fileNames.after(at)) {
+      if (eq(objects[at].symbol.asBytes(), name)) { return at }
+    }
+    return NONE
+  }
+
+  pub fn addFile(self: &mut Self, objects: &[DataObject]) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < objects.len; i++) {
+      const object = &objects[i]
+      _ = try self.fileNames.record(hashOf(object.symbol.asBytes()))
+      try self.fileHashes.push(OC.contentOf(object))
+      if (object.readonly && !object.local && object.pointers.isEmpty() && !object.image.isEmpty()) { self.hasTable = true }
+    }
+    return .Ok(true)
+  }
+
+  /// Takes the constants of one function, in the first of two rounds those whose symbols do not
+  /// name their content.
+  pub fn addShared(self: &mut Self, a: AllocRef, objects: &[CDataObject], named: bool) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < objects.len; i++) {
+      const object = &objects[i]
+      const data = &object.data
+      if (object.immutableRelocations != named || !object.isInternalLinkage || object.isZeroFill
+        || data.framed || data.local || data.exported || data.image.isEmpty() || data.image.len() > VISIBLE) { continue }
+      if (!named && (!data.readonly || data.pointers.len() != 0 || data.image.len() < 256)) { continue }
+      const name = data.symbol.asBytes()
+      if (self.findShared(name) != NONE) { continue }
+      _ = try self.sharedNames.record(hashOf(name))
+      var copy = try copyDataObject(a, data)
+      copy.readonly = true
+      try self.shared.push(copy)
+      if (!named) { self.unnamed = self.shared.len() }
+    }
+    return .Ok(true)
+  }
+
+  // Adds the shared constant called `name`, and what it points to, unless `to` has it.
+  fn copyTable(self: &Self, a: AllocRef, to: &mut Vec<DataObject>, name: &[u8], depth: usize) -> Result<bool, AllocError> {
+    const at = self.findShared(name)
+    if (at == NONE) { return .Ok(false) }
+    for (var i: usize = 0; i < to.len(); i++) {
+      if (eq(to.at(i).symbol.asBytes(), name)) { return .Ok(false) }
+    }
+    const table = self.shared.at(at)
+    try to.push(try copyDataObject(a, table))
+    const pointers = table.pointers.asSlice()
+    for (var i: usize = 0; i < pointers.len && depth != 0; i++) {
+      _ = try self.copyTable(a, to, pointers[i].symbol.asBytes(), depth - 1)
+    }
+    return .Ok(true)
+  }
+
+  /// Adds the shared constants that `f` can read to `to`.
+  pub fn copyTables(self: &Self, a: AllocRef, f: &SsaFunction, to: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+    if (self.shared.isEmpty()) { return .Ok(false) }
+    for (var i: usize = 0; i < f.symbolCount(); i++) { _ = try self.copyTable(a, to, f.symbolName(i), 4) }
+    return .Ok(true)
+  }
+}
+
+/// The constants of one function, in the order in which it reaches them.
+pub owned struct Literals {
+  /// Whether the function has them under names of their own.
+  pub hidden: bool,
+  names: Vec<ByteBuf>,
+  given: Vec<ByteBuf>,
+  // Which are texts, whose content only counts when a pass looks into it.
+  texts: Vec<bool>,
+  looked: Vec<bool>,
+  // Copies of those that belong to other functions.
+  others: Vec<DataObject>,
+  // The constants of the file that the function can read.
+  files: Vec<u32>,
+}
+
+fn isDigit(c: u8) -> bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+// Whether `name` ends with a hash.
+fn namesContent(name: &[u8]) -> bool {
+  if (name.len < DIGITS) { return false }
+  for (var i = name.len - DIGITS; i < name.len; i++) { if (!isDigit(name[i])) { return false } }
+  return true
+}
+
+fn canHide(object: &CDataObject) -> bool {
+  const data = &object.data
+  return object.immutableRelocations && object.isInternalLinkage && !object.isZeroFill && !object.seen && !data.framed && !data.local
+    && !data.exported && namesContent(data.symbol.asBytes())
+}
+
+impl Literals {
+  pub fn none(a: AllocRef) -> Literals {
+    return Literals {
+      .hidden = false, .names = Vec<ByteBuf>.new(a), .given = Vec<ByteBuf>.new(a), .texts = Vec<bool>.new(a), .looked = Vec<bool>.new(a),
+      .others = Vec<DataObject>.new(a), .files = Vec<u32>.new(a),
+    }
+  }
+
+  fn find(self: &Self, index: &InternIndex, name: &[u8]) -> usize {
+    for (var at = index.first(hashOf(name)); at != NO_ENTRY; at = index.after(at)) {
+      if (eq(self.names.at(at).asBytes(), name)) { return at }
+    }
+    return NONE
+  }
+
+  // Gives the constant called `name` its other name. It has as many characters, and the start that
+  // tells the passes what it is.
+  fn give(self: &mut Self, a: AllocRef, index: &mut InternIndex, name: &[u8], text: bool) -> Result<bool, AllocError> {
+    const number = self.names.len()
+    var given = self.hidden ? try ssa_data.numberedName(a, name, number) : try ByteBuf.fromSlice(a, name)
+    _ = try index.record(hashOf(name))
+    try self.names.push(try ByteBuf.fromSlice(a, name))
+    try self.given.push(given)
+    try self.looked.push(false)
+    return self.texts.push(text)
+  }
+
+  /// Finds the constants of `f`, those in `objects` as well as the shared ones it can read, and
+  /// renames them when `hidden`.
+  pub fn of(a: AllocRef, f: &mut SsaFunction, objects: &mut Vec<CDataObject>, unit: &Constants, files: &[DataObject], hidden: bool) -> Result<Literals, AllocError> {
+    var out = Literals.none(a)
+    out.hidden = hidden
+    var own = InternIndex.new(a)
+    for (var i: usize = 0; i < objects.len(); i++) { _ = try own.record(hashOf(objects.at(i).data.symbol.asBytes())) }
+    var index = InternIndex.new(a)
+    // What the function names, and then what the objects found so far point to.
+    var waiting = try Vec<ByteBuf>.withCapacity(a, f.symbolCount())
+    for (var i: usize = 0; i < f.symbolCount(); i++) { try waiting.push(try ByteBuf.fromSlice(a, f.symbolName(i))) }
+    var others = Vec<usize>.new(a)
+    for (var from: usize = 0; from < waiting.len() + objects.len(); from++) {
+      // Whatever the function does not name comes last.
+      var name = try ByteBuf.fromSlice(a, from < waiting.len() ? waiting.at(from).asBytes() : objects.at(from - waiting.len()).data.symbol.asBytes())
+      if (out.find(&index, name.asBytes()) != NONE) { continue }
+      var pointers = Vec<ByteBuf>.new(a)
+      const file = unit.findFile(files, name.asBytes())
+      if (file != NONE) {
+        var known = false
+        for (var i: usize = 0; i < out.files.len(); i++) { if (*out.files.at(i) == @cast<u32>(file)) { known = true } }
+        if (known) { continue }
+        try out.files.push(@cast<u32>(file))
+        const all = files[file].pointers.asSlice()
+        for (var i: usize = 0; i < all.len; i++) { try pointers.push(try ByteBuf.fromSlice(a, all[i].symbol.asBytes())) }
+      } else {
+        var at = NONE
+        for (var e = own.first(hashOf(name.asBytes())); e != NO_ENTRY && at == NONE; e = own.after(e)) {
+          if (eq(objects.at(e).data.symbol.asBytes(), name.asBytes())) { at = e }
+        }
+        const elsewhere = at == NONE ? unit.findShared(name.asBytes()) : NONE
+        if (at == NONE && (elsewhere == NONE || elsewhere < unit.unnamed || !namesContent(name.asBytes()))) { continue }
+        if (at != NONE && !canHide(objects.at(at))) { continue }
+        const data = at != NONE ? &objects.at(at).data : unit.shared.at(elsewhere)
+        try out.give(a, &mut index, name.asBytes(), data.pointers.isEmpty())
+        if (at == NONE) { try others.push(elsewhere) }
+        const all = data.pointers.asSlice()
+        for (var i: usize = 0; i < all.len; i++) { try pointers.push(try ByteBuf.fromSlice(a, all[i].symbol.asBytes())) }
+      }
+      // They follow what is named, before the objects that nothing names.
+      if (from < waiting.len()) { try waiting.append(&mut pointers) }
+    }
+    if (!hidden) { return .Ok(out) }
+    for (var i: usize = 0; i < f.symbolCount(); i++) {
+      const at = out.find(&index, f.symbolName(i))
+      if (at != NONE) { f.renameSymbol(i, try ByteBuf.fromSlice(a, out.given.at(at).asBytes())) }
+    }
+    for (var i: usize = 0; i < objects.len(); i++) { try out.rename(a, &index, &mut objects.asMutSlice()[i].data) }
+    for (var i: usize = 0; i < others.len(); i++) {
+      var copy = try copyDataObject(a, unit.shared.at(*others.at(i)))
+      try out.rename(a, &index, &mut copy)
+      try out.others.push(copy)
+    }
+    return .Ok(out)
+  }
+
+  fn rename(self: &Self, a: AllocRef, index: &InternIndex, object: &mut DataObject) -> Result<bool, AllocError> {
+    const at = self.find(index, object.symbol.asBytes())
+    if (at != NONE) { object.symbol = try ByteBuf.fromSlice(a, self.given.at(at).asBytes()) }
+    const pointers = object.pointers.asMutSlice()
+    for (var i: usize = 0; i < pointers.len; i++) {
+      const to = self.find(index, pointers[i].symbol.asBytes())
+      if (to != NONE) { pointers[i].symbol = try ByteBuf.fromSlice(a, self.given.at(to).asBytes()) }
+    }
+    return .Ok(true)
+  }
+
+  // Which constant has the other name `given`.
+  fn numberOf(self: &Self, given: &[u8]) -> usize {
+    const number = ssa_data.constantNumber(given)
+    return number < self.given.len() && eq(self.given.at(number).asBytes(), given) ? number : NONE
+  }
+
+  fn hashObject(self: &Self, s: &mut Stream, object: &DataObject) {
+    const at = self.numberOf(object.symbol.asBytes())
+    if (at == NONE || !*self.texts.at(at)) {
+      OC.object(s, object)
+      return
+    }
+    // All but the text.
+    s.appendWord(@cast<u64>(object.image.len()), 8)
+    s.appendWord(object.alignment, 8)
+    s.appendByte(object.readonly ? 1 : 0)
+    s.append(object.symbol.asBytes())
+  }
+
+  /// Adds all that the passes can know of the constants, apart from the texts, to `s`.
+  pub fn hash(self: &Self, s: &mut Stream, objects: &[CDataObject], unit: &Constants) {
+    s.appendByte((self.hidden ? 1u8 : 0u8) | (unit.hasTable ? 2u8 : 0u8))
+    s.appendWord(@cast<u64>(self.files.len()), 8)
+    for (var i: usize = 0; i < self.files.len(); i++) {
+      const file = *unit.fileHashes.at(@cast<usize>(*self.files.at(i)))
+      s.appendWord(file.high, 8)
+      s.appendWord(file.low, 8)
+    }
+    s.appendWord(@cast<u64>(self.others.len()), 8)
+    for (var i: usize = 0; i < self.others.len(); i++) { self.hashObject(s, self.others.at(i)) }
+    s.appendWord(@cast<u64>(objects.len), 8)
+    for (var i: usize = 0; i < objects.len; i++) {
+      self.hashObject(s, &objects[i].data)
+      s.appendWord(objects[i].size, 8)
+      s.appendByte((objects[i].isZeroFill ? 1u8 : 0u8) | (objects[i].isInternalLinkage ? 2u8 : 0u8) | (objects[i].seen ? 4u8 : 0u8)
+        | (objects[i].immutableRelocations ? 8u8 : 0u8))
+    }
+  }
+
+  /// Hands the passes what they may read, and learns which texts they do read until `unwatch`.
+  pub fn watch(self: &mut Self, readable: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+    try readable.append(&mut self.others)
+    if (self.hidden) { ssa_data.watchContents(self.looked.asMutSlice()) }
+    return .Ok(true)
+  }
+
+  // The key of the code whose passes look into the texts `which`.
+  fn keyWith(self: &Self, key: Key128, which: &[u8]) -> Key128 {
+    var s = ContentHash.stream()
+    s.appendWord(key.high, 8)
+    s.appendWord(key.low, 8)
+    s.append(which)
+    for (var i: usize = 0; i < self.names.len(); i++) {
+      if (i / 8 < which.len && (which[i / 8] & @cast<u8>(1u32 << @cast<u32>(i % 8))) != 0) { s.append(self.names.at(i).asBytes()) }
+    }
+    const h = s.finish()
+    return Key128 { .high = h.high, .low = h.low }
+  }
+
+  /// The code that the cache has for the function with `key`.
+  pub fn stored<'a>(self: &Self, persist: &'a PersistCache, key: Key128) -> Option<&'a [u8]> {
+    const first = match persist.optimizedBody(key) {
+      .Some(bytes) => bytes,
+      .None => { return .None },
+    }
+    if (!self.hidden) { return .Some(first) }
+    if (first.len == 0) { return .None }
+    if (first[0] == CODE) { return .Some(first[1..first.len]) }
+    if (first[0] != LOOKS_INTO) { return .None }
+    return persist.optimizedBody(self.keyWith(key, first[1..first.len]))
+  }
+
+  /// Puts `code` in the cache, which the function with `key` gave.
+  pub fn store(self: &Self, a: AllocRef, persist: &mut PersistCache, key: Key128, code: &[u8]) -> Result<bool, AllocError> {
+    if (!self.hidden) { return persist.storeOptimizedBody(key, code) }
+    var which = try Vec<u8>.zeroed(a, (self.names.len() + 7) / 8)
+    var looked = false
+    for (var i: usize = 0; i < self.names.len(); i++) {
+      if (*self.texts.at(i) && *self.looked.at(i)) {
+        which.asMutSlice()[i / 8] |= @cast<u8>(1u32 << @cast<u32>(i % 8))
+        looked = true
+      }
+    }
+    var head = ByteBuf.new(a)
+    if (!looked) {
+      try head.push(CODE)
+      try head.pushBytes(code)
+      return persist.storeOptimizedBody(key, head.asBytes())
+    }
+    try head.push(LOOKS_INTO)
+    try head.pushBytes(which.asSlice())
+    try persist.storeOptimizedBody(key, head.asBytes())
+    return persist.storeOptimizedBody(self.keyWith(key, which.asSlice()), code)
+  }
+
+  /// Gives the function's own objects their names again.
+  pub fn restore(self: &Self, a: AllocRef, objects: &mut Vec<CDataObject>) -> Result<bool, AllocError> {
+    if (!self.hidden) { return .Ok(false) }
+    for (var i: usize = 0; i < objects.len(); i++) {
+      const data = &mut objects.asMutSlice()[i].data
+      const at = self.numberOf(data.symbol.asBytes())
+      if (at != NONE) { data.symbol = try ByteBuf.fromSlice(a, self.names.at(at).asBytes()) }
+      const pointers = data.pointers.asMutSlice()
+      for (var j: usize = 0; j < pointers.len; j++) {
+        const to = self.numberOf(pointers[j].symbol.asBytes())
+        if (to != NONE) { pointers[j].symbol = try ByteBuf.fromSlice(a, self.names.at(to).asBytes()) }
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+fn isText(l: &Literals, symbol: &[u8]) -> bool {
+  const at = l.numberOf(symbol)
+  return at != NONE && *l.texts.at(at)
+}
+
+impl Literals {
+  /// The code of the function with the names and without the texts, as the cache has it. `fragment`
+  /// has its own objects by name and stays as it is.
+  pub fn encodeX86(self: &Self, a: AllocRef, fragment: &mut X86Fragment) -> Result<ByteBuf, AllocError> {
+    if (!self.hidden || self.names.isEmpty()) { return fragment.encode() }
+    _ = try renameX86Symbols(a, fragment, self.names.asSlice(), self.given.asSlice())
+    const objects = fragment.objects.asMutSlice()
+    var texts = try Vec<ByteBuf>.withCapacity(a, objects.len)
+    for (var i: usize = 0; i < objects.len; i++) {
+      try texts.push(isText(self, objects[i].symbol.asBytes()) ? replace(&mut objects[i].image, ByteBuf.new(a)) : ByteBuf.new(a))
+    }
+    var out = try fragment.encode()
+    const back = fragment.objects.asMutSlice()
+    for (var i: usize = 0; i < back.len; i++) {
+      if (isText(self, back[i].symbol.asBytes())) { back[i].image = replace(&mut texts.asMutSlice()[i], ByteBuf.new(a)) }
+    }
+    _ = try renameX86Symbols(a, fragment, self.given.asSlice(), self.names.asSlice())
+    return .Ok(out)
+  }
+
+  /// Fills what [`encodeX86`] left out in again. `objects` are those of the function, by name.
+  pub fn completeX86(self: &Self, a: AllocRef, fragment: &mut X86Fragment, objects: &[CDataObject]) -> Result<bool, AllocError> {
+    if (!self.hidden) { return .Ok(false) }
+    _ = try renameX86Symbols(a, fragment, self.given.asSlice(), self.names.asSlice())
+    const all = fragment.objects.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      for (var j: usize = 0; j < objects.len; j++) {
+        if (all[i].image.isEmpty() && eq(all[i].symbol.asBytes(), objects[j].data.symbol.asBytes())) {
+          all[i].image = try ByteBuf.fromSlice(a, objects[j].data.image.asBytes())
+          break
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// The code of the function with the names and without the texts, as the cache has it. `fragment`
+  /// has its own objects by name and stays as it is.
+  pub fn encodeA64(self: &Self, a: AllocRef, fragment: &mut A64Fragment) -> Result<ByteBuf, AllocError> {
+    if (!self.hidden || self.names.isEmpty()) { return fragment.encode() }
+    _ = try renameA64Symbols(a, fragment, self.names.asSlice(), self.given.asSlice())
+    const objects = fragment.objects.asMutSlice()
+    var texts = try Vec<ByteBuf>.withCapacity(a, objects.len)
+    for (var i: usize = 0; i < objects.len; i++) {
+      try texts.push(isText(self, objects[i].symbol.asBytes()) ? replace(&mut objects[i].image, ByteBuf.new(a)) : ByteBuf.new(a))
+    }
+    var out = try fragment.encode()
+    const back = fragment.objects.asMutSlice()
+    for (var i: usize = 0; i < back.len; i++) {
+      if (isText(self, back[i].symbol.asBytes())) { back[i].image = replace(&mut texts.asMutSlice()[i], ByteBuf.new(a)) }
+    }
+    _ = try renameA64Symbols(a, fragment, self.given.asSlice(), self.names.asSlice())
+    return .Ok(out)
+  }
+
+  /// Fills what [`encodeA64`] left out in again. `objects` are those of the function, by name.
+  pub fn completeA64(self: &Self, a: AllocRef, fragment: &mut A64Fragment, objects: &[CDataObject]) -> Result<bool, AllocError> {
+    if (!self.hidden) { return .Ok(false) }
+    _ = try renameA64Symbols(a, fragment, self.given.asSlice(), self.names.asSlice())
+    const all = fragment.objects.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      for (var j: usize = 0; j < objects.len; j++) {
+        if (all[i].image.isEmpty() && eq(all[i].symbol.asBytes(), objects[j].data.symbol.asBytes())) {
+          all[i].image = try ByteBuf.fromSlice(a, objects[j].data.image.asBytes())
+          break
+        }
+      }
+    }
+    return .Ok(true)
+  }
+}
