@@ -7,6 +7,7 @@
 //!
 //! Every module that uses an instance of a generic function has a copy of it, with the contract. Copies
 //! that are the same count as one.
+import backend.ssa_function { ConstantForm, SsaFunction }
 import c.disk_cache { Key128 }
 import c.ident { IdentTable }
 import driver.worker_group { WorkerContext, runWorkers }
@@ -16,16 +17,18 @@ import lang.verify.cache { Goal, Keys, addReferences, compilerIdentity, keep, re
 import lang.verify.contract { Checker, Finding, Outcome, Report }
 import lang.verify.graph { Components, Graph }
 import lang.verify.load { Loader }
-import lang.verify.program { Implementation, Implementations, NONE, Program, withoutOwner }
+import lang.verify.program {
+  Blind, Implementation, Implementations, NONE, Program, shapeOfCall, shapeOfFunction, withoutOwner,
+}
 import lang.verify.unit { CONTRACT, INSTANCE }
 import semantic.content_hash { ContentHash }
 import std.collections.bytes { ByteBuf }
 import std.collections.hashmap { HashMap }
-import std.collections.slice { sort }
+import std.collections.slice { compare, sort, sortBy }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { Ordering as Order, replace }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.text { startsWith }
 import std.time { Instant }
@@ -37,6 +40,10 @@ pub owned struct Proof {
   pub findings: Vec<Finding>,
   /// The contracts it relies on.
   pub uses: Vec<u32>,
+  /// The calls that it takes to return without knowing what they call.
+  pub blind: Vec<Blind>,
+  /// Whether it is only partial because of one of them.
+  pub isBlind: bool,
   /// With `--smt-out`, what the solver was asked.
   pub script: ByteBuf,
   pub isCached: bool,
@@ -65,12 +72,15 @@ struct ProofQueue<'a> {
 
 fn proveOne<'a>(a: AllocRef, program: &'a Program<'a>, checker: &mut Checker<'a>, goal: Goal) -> Result<Proof, AllocError> {
   const start = Instant.now()
-  const report = try checker.proveImplementation(Implementation { .contract = goal.contract, .table = goal.table, .target = goal.target })
+  const report = try checker.proveImplementation(Implementation {
+    .contract = goal.contract, .table = goal.table, .target = goal.target, .module = NONE
+  })
   // What it takes for granted is looked at once everything is proved.
   var outcome = report.outcome
   if (outcome == .Conditional) { outcome = report.isPartial ? Outcome.Partial : Outcome.Proved }
   return .Ok(Proof {
     .goal = goal, .outcome = outcome, .findings = report.findings, .uses = report.uses,
+    .blind = report.blind, .isBlind = false,
     .script = try checker.executor.script.clone(a), .isCached = false, .time = start.elapsed().asUs(), .next = NONE,
   })
 }
@@ -101,6 +111,14 @@ fn workOnProofs(worker: WorkerContext) -> bool {
   return true
 }
 
+/// How much of what has to keep a contract is being proved.
+enum Asked : u8 {
+  Nothing,
+  /// Only what the modules in scope have.
+  InScope,
+  All,
+}
+
 struct Stated {
   goal: Goal,
   /// The one before for a target with the same name in another module, or `NONE`.
@@ -116,7 +134,9 @@ pub owned struct Prover<'a> {
   pub proofs: Vec<Proof>,
   // The first proof about each entity that is a contract, or `NONE`.
   _first: Vec<u32>,
-  _isAsked: Vec<bool>,
+  _asked: Vec<Asked>,
+  // Whether each module is one that the run is about.
+  _isInScope: &'a [bool],
   // For each entity that is a contract, the one that stands for it, and the goals that can stand for others.
   _standIn: Vec<u32>,
   _goals: Vec<Stated>,
@@ -124,13 +144,88 @@ pub owned struct Prover<'a> {
   _names: IdentTable,
   _last: HashMap<u32, u32>,
   // What can call what, and which of it can call itself again.
-  _calls: Graph,
+  _calls: Calls,
   _groups: Components,
 }
 
-// What the code of each entity can call. A call through an interface can reach every implementation,
-// and the proof of a contract runs its clauses.
-fn callsOf(a: AllocRef, program: &Program, known: &Implementations) -> Result<Graph, AllocError> {
+// Whether `f` holds a loop.
+fn hasLoop(a: AllocRef, f: &SsaFunction) -> Result<bool, AllocError> {
+  var blocks = try Graph.new(a)
+  var isForward = true
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block <= b) { isForward = false }
+      try blocks.add(@cast<u32>(edges[e].block))
+    }
+    try blocks.close()
+  }
+  if (isForward) { return .Ok(false) }
+  const groups = try Components.new(a, &blocks)
+  for (var b = 0usize; b < f.blockCount(); b++) { if (groups.isOnCycle(&blocks, @cast<u32>(b))) { return .Ok(true) } }
+  return .Ok(false)
+}
+
+/// What the code of each entity can call. After the entities the graph has a node for each shape of a call
+/// through a function pointer, which leads to every function that can be meant.
+owned struct Calls {
+  graph: Graph,
+  shapes: HashMap<u64, u32>,
+}
+
+// Adds the shapes of the calls through function pointers in `f`, the function `at` of the program. A call
+// through an interface is announced.
+fn addShapes(program: &Program, at: u32, f: &SsaFunction, shapes: &mut Vec<u64>) -> Result<bool, AllocError> {
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const instructions = f.block(b).instructions.asSlice()
+    var isAnnounced = false
+    for (var i = 0usize; i < instructions.len; i++) {
+      const instruction = f.instructionRef(instructions[i])
+      match instruction.operation {
+        .Call { symbol, .. } => { if (program.entity(program.link(at, symbol)).role == .Dyn) { isAnnounced = true } },
+        .CallIndirect { .. } => {
+          if (!isAnnounced) { try shapes.push(shapeOfCall(f, instruction)) }
+          isAnnounced = false
+        },
+        _ => {},
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+// The functions whose address the program takes, except in tables of methods.
+fn addressed(a: AllocRef, program: &Program) -> Result<Vec<bool>, AllocError> {
+  var isAddressed = try Vec<bool>.zeroed(a, program.entityCount())
+  for (var i = 0usize; i < program.functionCount(); i++) {
+    const constants = program.function(@cast<u32>(i)).constantsSlice()
+    for (var c = 0usize; c < constants.len; c++) {
+      if (constants[c].form != ConstantForm.Symbol) { continue }
+      isAddressed.asMutSlice()[@cast<usize>(program.link(@cast<u32>(i), constants[c].symbol))] = true
+    }
+  }
+  for (var i = 0usize; i < program.entityCount(); i++) {
+    const object = program.entity(@cast<u32>(i)).object
+    if (object == NONE || program.isTable(object)) { continue }
+    const pointers = program.object(object).pointers.asSlice()
+    for (var p = 0usize; p < pointers.len; p++) {
+      isAddressed.asMutSlice()[@cast<usize>(program.find(pointers[p].symbol.asBytes()))] = true
+    }
+  }
+  return .Ok(isAddressed)
+}
+
+/// A function that a call through a function pointer can mean, for the node of the shape.
+struct Meant {
+  node: u32,
+  entity: u32,
+}
+
+fn byNode(left: &Meant, right: &Meant) -> Order { return compare<u32>(&left.node, &right.node) }
+
+// Finds what can call what. A call through an interface can reach every implementation, one through a function
+// pointer every function of its shape that is not of the library, and the proof of a contract runs its clauses.
+fn callsOf(a: AllocRef, program: &Program, known: &Implementations, isLibrary: &[bool]) -> Result<Calls, AllocError> {
   const count = program.entityCount()
   const implementations = known.all.asSlice()
   // The implementations that each entity is the target of, as a list.
@@ -143,6 +238,9 @@ fn callsOf(a: AllocRef, program: &Program, known: &Implementations) -> Result<Gr
     last.asMutSlice()[target] = @cast<u32>(i)
   }
   var calls = try Graph.new(a)
+  var nodes = HashMap<u64, u32>.new(a)
+  var order = Vec<u64>.new(a)
+  var shapes = Vec<u64>.new(a)
   for (var i = 0usize; i < count; i++) {
     const id = @cast<u32>(i)
     const entity = program.entity(id)
@@ -157,21 +255,51 @@ fn callsOf(a: AllocRef, program: &Program, known: &Implementations) -> Result<Gr
       try addReferences(&mut calls, program, id)
       if (entity.contract != NONE) { try calls.add(entity.contract) }
       for (var at = last.asSlice()[i]; at != NONE; at = before.asSlice()[@cast<usize>(at)]) {
-        try calls.add(implementations[@cast<usize>(at)].contract)
+        const contract = implementations[@cast<usize>(at)].contract
+        if (program.isContract(contract)) { try calls.add(contract) }
       }
-      if (entity.role == .Dyn) {
-        const reached = known.of(entity.contract)
-        for (var at = 0usize; at < reached.len; at++) { try calls.add(reached[at].target) }
+      // Without a contract of its own, the entity of the contract stands for the method.
+      const reached = known.of(entity.role == .Dyn ? entity.contract : id)
+      for (var at = 0usize; at < reached.len; at++) { try calls.add(reached[at].target) }
+      if (entity.function != NONE) {
+        shapes.clear()
+        try addShapes(program, entity.function, program.function(entity.function), &mut shapes)
+        for (var s = 0usize; s < shapes.len(); s++) {
+          const shape = shapes.asSlice()[s]
+          const node = match nodes.get(&shape) { .Some(found) => *found, .None => @cast<u32>(count + order.len()) }
+          if (@cast<usize>(node) == count + order.len()) {
+            _ = try nodes.insert(shape, node)
+            try order.push(shape)
+          }
+          try calls.add(node)
+        }
       }
     }
     try calls.close()
   }
-  return .Ok(calls)
+  if (order.len() == 0) { return .Ok(Calls { .graph = calls, .shapes = nodes }) }
+  var meant = Vec<Meant>.new(a)
+  const isAddressed = try addressed(a, program)
+  for (var i = 0usize; i < count; i++) {
+    const function = program.entity(@cast<u32>(i)).function
+    if (!isAddressed.asSlice()[i] || function == NONE || isLibrary[@cast<usize>(function)]) { continue }
+    if let .Some(node) = nodes.get(&shapeOfFunction(program.function(function))) {
+      try meant.push(Meant { .node = *node, .entity = @cast<u32>(i) })
+    }
+  }
+  sortBy<Meant>(meant.asMutSlice(), &byNode)
+  var next = 0usize
+  for (var i = 0usize; i < order.len(); i++) {
+    for (; next < meant.len() && @cast<usize>(meant.at(next).node) == count + i; next++) { try calls.add(meant.at(next).entity) }
+    try calls.close()
+  }
+  return .Ok(Calls { .graph = calls, .shapes = nodes })
 }
 
 impl<'a> Prover<'a> {
   pub fn new(
     b: BuildCtx<'a>, program: &'a Program<'a>, loader: &Loader, functions: &'a [ContentHash], objects: &'a [ContentHash],
+    isLibrary: &[bool], isInScope: &'a [bool],
   ) -> Result<Prover<'a>, AllocError> {
     const a = b.alloc
     const implementations = try program.implementations(a, loader.tables.asSlice())
@@ -180,14 +308,14 @@ impl<'a> Prover<'a> {
     try first.pushRepeated(NONE, count)
     var standIn = Vec<u32>.new(a)
     for (var i = 0usize; i < count; i++) { try standIn.push(@cast<u32>(i)) }
-    var isAsked = Vec<bool>.new(a)
-    try isAsked.pushRepeated(false, count)
-    const calls = try callsOf(a, program, &implementations)
+    var asked = Vec<Asked>.new(a)
+    try asked.pushRepeated(.Nothing, count)
+    const calls = try callsOf(a, program, &implementations, isLibrary)
     return .Ok(Prover {
       ._b = b, ._program = program, ._implementations = implementations, .proofs = Vec<Proof>.new(a), ._first = first,
-      ._isAsked = isAsked, ._standIn = standIn, ._goals = Vec<Stated>.new(a),
+      ._asked = asked, ._isInScope = isInScope, ._standIn = standIn, ._goals = Vec<Stated>.new(a),
       ._names = try IdentTable.new(a), ._last = HashMap<u32, u32>.new(a),
-      ._groups = try Components.new(a, &calls), ._calls = calls,
+      ._groups = try Components.new(a, &calls.graph), ._calls = calls,
       ._keys = try Keys.new(a, program, functions, objects, try compilerIdentity(a, b.exePath), b.opts.proof.budget),
     })
   }
@@ -200,6 +328,7 @@ impl<'a> Prover<'a> {
     if let .Some(known) = try recall(a, persist, self._program, task.key) {
       task.known = .Some(Proof {
         .goal = goal, .outcome = known.isPartial ? .Partial : .Proved, .findings = Vec<Finding>.new(a), .uses = known.uses,
+        .blind = known.blind, .isBlind = false,
         .script = ByteBuf.new(a), .isCached = true, .time = 0, .next = NONE,
       })
     }
@@ -221,10 +350,12 @@ impl<'a> Prover<'a> {
   }
 
   /// Adds what shows that `contract` is kept to `tasks`, unless it was added before. False when no code
-  /// of the program has to keep it.
-  pub fn ask(self: &mut Self, contract: u32, tasks: &mut Vec<Task>, persist: &PersistCache) -> Result<bool, AllocError> {
-    if (self._isAsked.asSlice()[@cast<usize>(contract)]) { return .Ok(true) }
-    self._isAsked.asMutSlice()[@cast<usize>(contract)] = true
+  /// of the program has to keep it. With `isOwn`, only what the modules in scope have counts.
+  pub fn ask(self: &mut Self, contract: u32, isOwn: bool, tasks: &mut Vec<Task>, persist: &PersistCache) -> Result<bool, AllocError> {
+    const before = self._asked.asSlice()[@cast<usize>(contract)]
+    const wanted: Asked = isOwn ? .InScope : .All
+    if (before >= wanted) { return .Ok(true) }
+    self._asked.asMutSlice()[@cast<usize>(contract)] = wanted
     const name = self._program.entity(contract).name
     const target = self._program.find(name[0..name.len - CONTRACT.len])
     if (target != NONE && self._program.entity(target).function != NONE) {
@@ -237,6 +368,9 @@ impl<'a> Prover<'a> {
     const count = self._implementations.of(contract).len
     for (var i = 0usize; i < count; i++) {
       const of = self._implementations.of(contract)[i]
+      // What is in scope was asked for with the contract, or is now.
+      const isOwned = self._isInScope[@cast<usize>(of.module)]
+      if ((isOwn && !isOwned) || (before == .InScope && isOwned)) { continue }
       const goal = Goal { .contract = contract, .target = of.target, .table = of.table }
       // The other one can be about another interface.
       if (try self.copied(goal) != contract) { try tasks.push(try self.makeTask(goal, persist)) }
@@ -263,10 +397,10 @@ impl<'a> Prover<'a> {
       const task = &mut tasks.asMutSlice()[i]
       if let .Some(proof) = replace(&mut task.known, .None) {
         if (!proof.isCached && self._b.opts.proof.smtOut.len() == 0 && isProved(proof.outcome)) {
-          try keep(a, persist, self._program, task.key, proof.outcome == .Partial, proof.uses.asSlice())
+          try keep(a, persist, self._program, task.key, proof.outcome == .Partial, proof.uses.asSlice(), proof.blind.asSlice())
         }
         // The proof alone does not show that a function which can call itself again returns.
-        if (proof.outcome == .Proved && self._groups.isOnCycle(&self._calls, proof.goal.target)) { proof.outcome = .Partial }
+        if (proof.outcome == .Proved && self._groups.isOnCycle(&self._calls.graph, proof.goal.target)) { proof.outcome = .Partial }
         const contract = @cast<usize>(proof.goal.contract)
         proof.next = self._first.asSlice()[contract]
         self._first.asMutSlice()[contract] = @cast<u32>(self.proofs.len())
@@ -286,7 +420,7 @@ impl<'a> Prover<'a> {
       for (var i = first; i < self.proofs.len(); i++) {
         for (var u = 0usize; u < self.proofs.at(i).uses.len(); u++) {
           const used = self.proofs.at(i).uses.asSlice()[u]
-          _ = try self.ask(used, &mut tasks, persist)
+          _ = try self.ask(used, false, &mut tasks, persist)
         }
       }
     }
@@ -325,6 +459,47 @@ impl<'a> Prover<'a> {
     return ", and the program may implement it in ways that are not known here"
   }
 
+  // The node of the graph for what a call without a known address can lead to, or `NONE` if that is nothing.
+  fn nodeOf(self: &Self, call: Blind) -> u32 {
+    var node = call.contract
+    if (node == NONE) {
+      node = match self._calls.shapes.get(&call.shape) { .Some(found) => *found, .None => NONE }
+    }
+    return node == NONE || self._calls.graph.from(node).len == 0 ? NONE : node
+  }
+
+  // For each node of the graph, whether a call of it may go on forever as far as its code shows. A function
+  // with a contract that was proved for every call returns.
+  fn stays(self: &Self) -> Result<Vec<bool>, AllocError> {
+    const a = self._b.alloc
+    const count = self._program.entityCount()
+    var may = try Vec<bool>.zeroed(a, self._calls.graph.count())
+    for (var c = 0usize; c < self._groups.nodes.count(); c++) {
+      const members = self._groups.nodes.from(@cast<u32>(c))
+      const node = members[0]
+      const at = @cast<usize>(node)
+      var isEndless = self._groups.isOnCycle(&self._calls.graph, node)
+      if (at < count) {
+        const what = self._program.entity(node)
+        // Whether a panic writes its message or not, it does not go on.
+        if (what.role == .Abort || what.role == .Exit) { continue }
+        if (!isEndless && what.contract != NONE && self._asked.asSlice()[@cast<usize>(what.contract)] == .All) {
+          may.asMutSlice()[at] = self.worthOf(what.contract) != .Proved
+          continue
+        }
+        if (!isEndless && what.function != NONE) { isEndless = try hasLoop(a, self._program.function(what.function)) }
+      }
+      const targets = self._calls.graph.from(node)
+      for (var t = 0usize; t < targets.len && !isEndless; t++) {
+        // Clauses do not run.
+        const to = targets[t]
+        isEndless = may.asSlice()[@cast<usize>(to)] && (@cast<usize>(to) >= count || !self._program.isContract(to))
+      }
+      for (var m = 0usize; m < members.len; m++) { may.asMutSlice()[@cast<usize>(members[m])] = isEndless }
+    }
+    return .Ok(may)
+  }
+
   // A proof is worth no more than what it relies on.
   fn settle(self: &mut Self) -> Result<bool, AllocError> {
     // What is called comes first. Then only a cycle needs more than one round to change something.
@@ -334,9 +509,15 @@ impl<'a> Prover<'a> {
       try order.push(@cast<u64>(group) << 32 | i)
     }
     sort<u64>(order.asMutSlice())
+    var hasBlind = false
+    for (var i = 0usize; i < self.proofs.len(); i++) {
+      const calls = self.proofs.at(i).blind.asSlice()
+      for (var c = 0usize; c < calls.len; c++) { if (self.nodeOf(calls[c]) != NONE) { hasBlind = true } }
+    }
     var isChanged = true
     while (isChanged) {
       isChanged = false
+      const may = hasBlind ? try self.stays() : Vec<bool>.new(self._b.alloc)
       for (var o = 0usize; o < order.len(); o++) {
         const i = @cast<usize>(@cast<u32>(*order.at(o)))
         const before = self.proofs.at(i).outcome
@@ -347,6 +528,13 @@ impl<'a> Prover<'a> {
           const theirs = self.worthOf(uses[u])
           const limit = isProved(theirs) ? theirs : Outcome.Conditional
           if (limit > after) { after = limit }
+        }
+        const calls = self.proofs.at(i).blind.asSlice()
+        for (var c = 0usize; c < calls.len && after == .Proved; c++) {
+          const node = self.nodeOf(calls[c])
+          if (node == NONE || !may.asSlice()[@cast<usize>(node)]) { continue }
+          after = .Partial
+          self.proofs.asMutSlice()[i].isBlind = true
         }
         if (after == before) { continue }
         self.proofs.asMutSlice()[i].outcome = after
