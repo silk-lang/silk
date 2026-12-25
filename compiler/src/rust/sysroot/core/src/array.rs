@@ -150,12 +150,6 @@ pub struct IntoIter<T, const N: usize> {
     alive_end: usize,
 }
 
-impl<T, const N: usize> crate::default::Default for IntoIter<T, N> {
-    fn default() -> Self {
-        IntoIter { data: [const { MaybeUninit::uninit() }; N], alive_start: 0, alive_end: 0 }
-    }
-}
-
 impl<T, const N: usize> IntoIter<T, N> {
     #[inline]
     pub fn new(array: [T; N]) -> Self {

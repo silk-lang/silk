@@ -1315,11 +1315,13 @@ impl ExactSizeIterator for Range<isize> {}
 impl<A: Step> Iterator for RangeFrom<A> {
     type Item = A;
     #[inline]
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     fn next(&mut self) -> Option<A> {
         let n = A::forward(self.start.clone(), 1);
         Some(mem::replace(&mut self.start, n))
     }
     #[inline]
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     fn nth(&mut self, n: usize) -> Option<A> {
         let plus_n = A::forward(self.start.clone(), n);
         self.start = A::forward(plus_n.clone(), 1);

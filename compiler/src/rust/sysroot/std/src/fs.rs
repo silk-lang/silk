@@ -703,6 +703,10 @@ impl Read for File {
         <&File as Read>::read(&mut &*self, buf)
     }
 
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        crate::os::unix::io::read_vectored_fd(self.fd, bufs)
+    }
+
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
         <&File as Read>::read_to_end(&mut &*self, buf)
     }
@@ -724,11 +728,24 @@ impl Read for &File {
             Ok(n as usize)
         }
     }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        crate::os::unix::io::read_vectored_fd(self.fd, bufs)
+    }
 }
 
 impl Write for File {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         <&File as Write>::write(&mut &*self, buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::os::unix::io::write_vectored_fd(self.fd, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -747,6 +764,15 @@ impl Write for &File {
         } else {
             Ok(n as usize)
         }
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::os::unix::io::write_vectored_fd(self.fd, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     fn flush(&mut self) -> Result<()> {

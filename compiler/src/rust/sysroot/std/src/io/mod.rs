@@ -256,6 +256,32 @@ pub trait Read {
     }
 }
 
+/// Fills the buffers in order until a read is short.
+pub(crate) fn read_each<R: Read + ?Sized>(from: &mut R, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+    let mut total = 0;
+    for buf in bufs {
+        let n = from.read(buf)?;
+        total += n;
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Writes the buffers in order until a write is short.
+pub(crate) fn write_each<W: Write + ?Sized>(to: &mut W, bufs: &[IoSlice<'_>]) -> Result<usize> {
+    let mut total = 0;
+    for buf in bufs {
+        let n = to.write(buf)?;
+        total += n;
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok(total)
+}
+
 pub trait Write {
     fn write(&mut self, buf: &[u8]) -> Result<usize>;
     fn flush(&mut self) -> Result<()>;
@@ -267,6 +293,12 @@ pub trait Write {
             }
         }
         self.write(&[])
+    }
+
+    /// Whether `write_vectored` writes more than its first buffer.
+    #[doc(hidden)]
+    fn __is_write_vectored(&self) -> bool {
+        false
     }
 
     fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
@@ -481,6 +513,10 @@ impl<W: Write + ?Sized> Write for &mut W {
         (**self).write_vectored(bufs)
     }
 
+    fn __is_write_vectored(&self) -> bool {
+        (**self).__is_write_vectored()
+    }
+
     #[inline]
     fn write_fmt(&mut self, fmt: fmt::Arguments<'_>) -> Result<()> {
         (**self).write_fmt(fmt)
@@ -564,6 +600,10 @@ impl<W: Write + ?Sized> Write for Box<W> {
         (**self).write_vectored(bufs)
     }
 
+    fn __is_write_vectored(&self) -> bool {
+        (**self).__is_write_vectored()
+    }
+
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
         (**self).write_all(buf)
@@ -619,6 +659,10 @@ impl Read for &[u8] {
         Ok(amt)
     }
 
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        read_each(self, bufs)
+    }
+
     #[inline]
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
         buf.extend_from_slice(self);
@@ -659,6 +703,15 @@ impl Write for Vec<u8> {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
         self.extend_from_slice(buf);
@@ -679,6 +732,15 @@ impl Write for &mut [u8] {
         a.copy_from_slice(&data[..amt]);
         *self = b;
         Ok(amt)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -756,6 +818,15 @@ impl Write for Sink {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<()> {
         Ok(())
@@ -776,6 +847,10 @@ impl Read for Repeat {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         buf.fill(self.byte);
         Ok(buf.len())
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        read_each(self, bufs)
     }
 }
 

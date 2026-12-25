@@ -345,6 +345,8 @@ extern "C" {
     pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
     pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    pub fn readv(fd: c_int, bufs: *const c_void, count: c_int) -> isize;
+    pub fn writev(fd: c_int, bufs: *const c_void, count: c_int) -> isize;
     pub fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
     pub fn pwrite(fd: c_int, buf: *const c_void, count: usize, offset: i64) -> isize;
     pub fn close(fd: c_int) -> c_int;

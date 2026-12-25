@@ -115,7 +115,12 @@ impl<T> VecDeque<T> {
 
 impl<T: fmt::Debug> fmt::Debug for Drain<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Drain").field(&self.iter.as_slice()).finish()
+        f.debug_tuple("Drain")
+            .field(&(self.tail_start - self.start))
+            .field(&self.next)
+            .field(&self.tail_len)
+            .field(&(self.next_back - self.next))
+            .finish()
     }
 }
 

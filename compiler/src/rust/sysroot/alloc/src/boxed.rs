@@ -304,6 +304,46 @@ impl<T: ?Sized, A: Allocator> DerefMut for Box<T, A> {
     }
 }
 
+// The `Fn` traits of a `Box` of something sized; that of a trait object is called through its vtable.
+#[cfg(silk_rustc)]
+#[lang = "box_call_once"]
+fn box_call_once<F: FnOnce<Args>, Args>(f: Box<F>, args: Args) -> F::Output {
+    (*f).call_once(args)
+}
+
+#[cfg(silk_rustc)]
+#[lang = "box_call_mut"]
+fn box_call_mut<F: FnMut<Args>, Args>(f: &mut Box<F>, args: Args) -> F::Output {
+    (**f).call_mut(args)
+}
+
+#[cfg(silk_rustc)]
+#[lang = "box_call"]
+fn box_call<F: Fn<Args>, Args>(f: &Box<F>, args: Args) -> F::Output {
+    (**f).call(args)
+}
+
+impl<Args, F: AsyncFnOnce<Args>> AsyncFnOnce<Args> for Box<F> {
+    type Output = F::Output;
+    type CallOnceFuture = F::CallOnceFuture;
+    extern "rust-call" fn async_call_once(self, args: Args) -> F::CallOnceFuture {
+        (*self).async_call_once(args)
+    }
+}
+
+impl<Args, F: AsyncFnMut<Args>> AsyncFnMut<Args> for Box<F> {
+    type CallRefFuture<'a> = F::CallRefFuture<'a> where Self: 'a;
+    extern "rust-call" fn async_call_mut(&mut self, args: Args) -> F::CallRefFuture<'_> {
+        (**self).async_call_mut(args)
+    }
+}
+
+impl<Args, F: AsyncFn<Args>> AsyncFn<Args> for Box<F> {
+    extern "rust-call" fn async_call(&self, args: Args) -> F::CallRefFuture<'_> {
+        (**self).async_call(args)
+    }
+}
+
 impl<T: Clone, A: Allocator + Clone> Clone for Box<T, A> {
     #[inline]
     fn clone(&self) -> Self {
