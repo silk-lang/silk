@@ -8,6 +8,7 @@ import rust.ast { ExprId }
 import rust.const_eval as ce
 import rust.diag { Diag, DiagBag, DiagCode, DiagLevel }
 import rust.layout {
+  LayoutError,
   AbiSpec, AdtKind, AdtRegistry, ctzU64, LayoutEngine, LayoutId, ScalarSpec, ScalarValueKind, TagEncodingKind, U128Val, WrappingRange
 }
 import rust.lower_ssa {
@@ -65,7 +66,7 @@ import rust.span { IdentInterner, NO_SYMBOL, SourceMap, Span, SymbolId }
 import rust.traits { ImplSourceKind, InferTable, NO_TRAIT_IDX, substTy, TraitEnv, TraitSolver }
 import rust.metadata as meta
 import rust.metadata { CrateMetadata }
-import rust.typeck { CrateTypeckResult, DeferredConst }
+import rust.typeck { CrateTypeckResult, DeferredConst, FnTypeckResult, NodeResolutionKind }
 import rust.types {
   Abi,
   closureCapturesEnd,
@@ -108,6 +109,11 @@ const MAX_ALLOC_BYTES: u64 = 1u64 << 27u64
 const MAX_CONST_DEPTH: u32 = 128u32
 
 /// Why an evaluation stopped without a value.
+struct ConstUse {
+  defId: DefId,
+  args: GenericArgs,
+}
+
 pub enum Fail : u8 {
   Alloc,
   /// An error of the program, described by the machine's `errMsg` and `errSpan`.
@@ -481,6 +487,8 @@ pub owned struct Machine {
   vtTargets: Vec<VtTarget>,
   callees: HashMap<CalleeKey, Callee>,
   consts: HashMap<ConstKey, ConstEntry>,
+  /// The generic constants that the local bodies name, by body.
+  requiredConsts: HashMap<u32, Vec<ConstUse>>,
   statics: HashMap<DefId, u32>,
   /// Allocations of the AST evaluator already copied into this machine's memory.
   imported: HashMap<ce.AllocId, u32>,
@@ -519,6 +527,7 @@ impl Machine {
       .vtTargets = Vec<VtTarget>.new(a),
       .callees = HashMap<CalleeKey, Callee>.new(a),
       .consts = HashMap<ConstKey, ConstEntry>.new(a),
+      .requiredConsts = HashMap<u32, Vec<ConstUse>>.new(a),
       .statics = HashMap<DefId, u32>.new(a),
       .imported = HashMap<ce.AllocId, u32>.new(a),
       .scratchBytes = Vec<u8>.new(a),
@@ -786,6 +795,7 @@ pub struct Interp<'a> {
   pub sourceMapOpt: Option<&'a SourceMap>,
   /// Constants and statics whose own body has errors: their value is unknown.
   pub tainted: &'a HashMap<u32, bool>,
+  pub fnResults: &'a HashMap<u32, FnTypeckResult>,
 }
 
 impl<'a> Interp<'a> {
@@ -823,7 +833,14 @@ impl<'a> Interp<'a> {
     if (ty != NO_TY && (self.types.tyFlags(ty) & TY_FLAG_PARAM) != 0u8) { return .Err(Fail.Unsupported) }
     return match ensureLayout(self.a, self.types, self.traitEnv, self.solver, self.layouts, self.adts, ty, 0u32) {
       .Ok(l) => .Ok(l),
-      .Err(_) => .Err(Fail.Unsupported),
+      .Err(e) => {
+        if (e != LayoutError.SizeOverflow) { return .Err(Fail.Unsupported) }
+        var m = ByteBuf.new(self.a)
+        _ = try al(m.pushStr("values of the type `"))
+        _ = try al(self.types.formatTy(ty, self.interner, &mut m))
+        _ = try al(m.pushStr("` are too big for the target architecture"))
+        return .Err(self.ub(m.asBytes()))
+      },
     }
   }
 
@@ -1319,12 +1336,42 @@ impl<'a> Interp<'a> {
     return .Ok(BodyLoc { .externCrateIdx = loc.externCrateIdx, .bodyId = bid })
   }
 
+  /// Evaluates the generic constants that `defId` names, also in code that does not run.
+  fn evalRequiredConsts(self: &mut Self, defId: DefId, args: GenericArgs) -> Result<bool, Fail> {
+    if (!self.m.requiredConsts.contains(&defId.index)) {
+      var uses = Vec<ConstUse>.new(self.a)
+      if let .Some(fr) = self.fnResults.get(&defId.index) {
+        for (var i: usize = 0; i < fr.nodeResolutions.slotCount(); i++) {
+          if (!fr.nodeResolutions.slotOccupied(i)) { continue }
+          const nr = *fr.nodeResolutions.slotVal(i)
+          if ((nr.kind == NodeResolutionKind.Const || nr.kind == NodeResolutionKind.AssocConst) && nr.defId.isValid() && !nr.genericArgs.isEmpty()) {
+            _ = try al(uses.push(ConstUse { .defId = nr.defId, .args = nr.genericArgs }))
+          }
+        }
+      }
+      _ = try al(self.m.requiredConsts.insert(defId.index, uses))
+    }
+    var n: usize = 0usize
+    if let .Some(us) = self.m.requiredConsts.get(&defId.index) { n = us.len() }
+    for (var i: usize = 0; i < n; i++) {
+      var u = ConstUse { .defId = DefId.invalid(), .args = GenericArgs.empty() }
+      if let .Some(us) = self.m.requiredConsts.get(&defId.index) { u = us.asSlice()[i] }
+      const cArgs = try al(instantiateErasedArgs(self.a, self.types, self.traitEnv, self.solver, u.args, args))
+      if ((self.types.argsFlags(cArgs) & TY_FLAG_PARAM) != 0u8) { continue }
+      if let .Err(e) = self.evalConstItem(u.defId, cArgs) {
+        if (e != Fail.Unsupported) { return .Err(e) }
+      }
+    }
+    return .Ok(true)
+  }
+
   fn pushFrame(self: &mut Self, loc: BodyLoc, args: GenericArgs, selfTy: TyId, dest: Loc, retBb: u32) -> Result<usize, Fail> {
     if (self.m.frames.len() >= MAX_FRAMES) {
       return .Err(self.ub("reached the configured maximum number of stack frames"))
     }
     const body = self.bodyAt(loc)
     if (body.coroutine != CoroutineBodyKind.None) { return .Err(Fail.Unsupported) }
+    if (loc.externCrateIdx == 0u32 && body.defId.isValid()) { _ = try self.evalRequiredConsts(body.defId, args) }
     var locals = Vec<LocalSlot>.new(self.a)
     _ = try al(locals.pushRepeated(LocalSlot { .slot = NO_SLOT, .ty = NO_TY }, body.locals.len()))
     const fi = self.m.frames.len()
@@ -4133,6 +4180,7 @@ fn makeInterp<'a>(
     .interner = interner,
     .sourceMapOpt = sourceMapOpt,
     .tainted = tainted,
+    .fnResults = &typeck.fnResults,
   }
 }
 
