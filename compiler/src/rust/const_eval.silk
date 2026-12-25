@@ -169,6 +169,32 @@ pub enum ConstEvalErrKind : u8 {
   NeedsInstance,
 }
 
+/// What evaluating the MIR of a constant in a type gave.
+pub enum TypeConstState : u8 {
+  Value,
+  /// Its evaluation failed, and the error was reported.
+  Failed,
+  /// Its MIR cannot be evaluated either: this evaluator reports why.
+  Unsupported,
+}
+
+/// A constant in a type whose MIR was evaluated by an earlier round of typeck.
+pub struct TypeConst {
+  pub state: TypeConstState,
+  pub kind: TyConstValKind,
+  pub lo: u64,
+  pub hi: u64,
+}
+
+/// A constant in a type that needs its MIR evaluated before the crate can be typechecked.
+pub struct PendingTypeConst {
+  pub expr: ExprId,
+  /// Its type, or `NO_TY` for that of the expression.
+  pub ty: TyId,
+  pub selfTy: TyId,
+  pub traitDefId: DefId,
+}
+
 /// Structured CTFE failure payload with source span and human-readable diagnostic message.
 pub owned struct ConstEvalError {
   pub kind: ConstEvalErrKind,
@@ -527,6 +553,8 @@ owned struct AssocConstCacheEntry {
 pub owned struct ConstInterp {
   _alloc: AllocRef,
   pub memory: Vec<ConstAlloc>,
+  /// Impls, as positions in the items of the AST, whose self types are being resolved.
+  activeImplSelfTys: Vec<usize>,
   pub constItems: Vec<ConstItemEntry>,
   pub staticItems: Vec<StaticItemEntry>,
   pub constFns: Vec<ConstFnEntry>,
@@ -565,6 +593,12 @@ pub owned struct ConstInterp {
   /// Generic arguments of the `const fn` the next `invokeConstFnIndex` enters.
   pendingCallArgs: GenericArgs,
   /// Instance a [`ConstEvalErrKind.NeedsInstance`] failure asks for.
+  /// Constants in types that earlier rounds of typeck left to their MIR, by their expression.
+  pub typeConsts: HashMap<ExprId, TypeConst>,
+  /// Those that this round leaves to their MIR.
+  pub pendingTypeConsts: Vec<PendingTypeConst>,
+  /// Why the last evaluation failed.
+  pub lastErrKind: ConstEvalErrKind,
   pub neededDef: DefId,
   pub neededArgs: GenericArgs,
   currentSelfSym: SymbolId,
@@ -1598,6 +1632,7 @@ impl ConstInterp {
     return ConstInterp {
       ._alloc = a,
       .memory = Vec<ConstAlloc>.new(a),
+      .activeImplSelfTys = Vec<usize>.new(a),
       .constItems = Vec<ConstItemEntry>.new(a),
       .staticItems = Vec<StaticItemEntry>.new(a),
       .constFns = Vec<ConstFnEntry>.new(a),
@@ -1627,6 +1662,9 @@ impl ConstInterp {
       .keptTraitDefaults = Vec<KeptTraitDefault>.new(a),
       .curArgs = GenericArgs.empty(),
       .pendingCallArgs = GenericArgs.empty(),
+      .typeConsts = HashMap<ExprId, TypeConst>.new(a),
+      .pendingTypeConsts = Vec<PendingTypeConst>.new(a),
+      .lastErrKind = ConstEvalErrKind.Unsupported,
       .neededDef = DefId.invalid(),
       .neededArgs = GenericArgs.empty(),
       .currentSelfSym = NO_SYMBOL,
@@ -1747,11 +1785,25 @@ impl ConstInterp {
         makeErr(self._alloc, ConstEvalErrKind.CycleDetected, span, "cycle detected when evaluating an enum discriminant")
         ))
     }
+    if let .Some(tcv) = self.typeConst(types, expr, discrTy) {
+      if (tcv.kind == TyConstValKind.Error) {
+        return .Err(makeErr(self._alloc, ConstEvalErrKind.InvalidOp, span, "the discriminant failed to evaluate"))
+      }
+      const u = U128Val.fromParts(tcv.lo, tcv.hi)
+      var old = try mapAllocErr(self._alloc, span, self.explicitDiscrs.insert(variant, .Some(u)))
+      _ = &old
+      return .Ok(u)
+    }
     var busy = try mapAllocErr(self._alloc, span, self.explicitDiscrs.insert(variant, .None))
     _ = &busy
-    const v = try self.evalExprWithTy(
-      ast, expr, discrTy, tokens, sourceMap, interner, types, adts, layoutEng, diags
-    )
+    const v = match self.evalExprWithTy(ast, expr, discrTy, tokens, sourceMap, interner, types, adts, layoutEng, diags) {
+      .Ok(x) => x,
+      .Err(e) => {
+        const pc = PendingTypeConst { .expr = expr, .ty = discrTy, .selfTy = NO_TY, .traitDefId = DefId.invalid() }
+        _ = try mapAllocErr(self._alloc, span, self.deferTypeConst(pc))
+        return .Err(e)
+      },
+    }
     if let .Some(u) = v.asU128() {
       var old = try mapAllocErr(self._alloc, span, self.explicitDiscrs.insert(variant, .Some(u)))
       _ = &old
@@ -2342,7 +2394,8 @@ impl ConstInterp {
       if let .Some(existingPtr) = self.constByDef.get(&defKey(defId)) {
         const existingIdx = *existingPtr
         const entry = &mut self.constItems.asMutSlice()[@cast<usize>(existingIdx)]
-        if (entry.initExpr == initExpr && entry.name == name) {
+        if (entry.initExpr == initExpr && (entry.name == name || entry.name == NO_SYMBOL || name == NO_SYMBOL)) {
+          if (name != NO_SYMBOL) { entry.name = name }
           if (tyAst != NO_ID) { entry.tyAst = tyAst }
           if (ty != NO_TY) { entry.ty = ty }
           entry.span = span
@@ -2546,7 +2599,9 @@ impl ConstInterp {
                           const nTok = ta.tokens.asSlice()[@cast<usize>(pLeaf.tokenIndex)]
                           const rawNum = ta.dataSlice(nTok.dataStart, nTok.dataLen)
                           match parseTupleFieldIndex(rawNum) {
-                            .Some(v) => { repr.explicitAlign = @cast<u32>(v) },
+                            .Some(v) => {
+                              if (@cast<u32>(v) > repr.explicitAlign) { repr.explicitAlign = @cast<u32>(v) }
+                            },
                             .None => {},
                           }
                         }
@@ -4503,12 +4558,44 @@ impl ConstInterp {
     return match res {
       .Ok(v) => .Ok(v),
       .Err(e) => {
+        self.lastErrKind = e.kind
         if (diags.errorCount == prevErrs) {
           return .Err(recordDiag(diags, self._alloc, e))
         }
         return .Err(e)
       },
     }
+  }
+
+  /// The value that the MIR of `expr`, a constant in a type, gave in an earlier round. An integer
+  /// takes the type `ty` unless that is `NO_TY`.
+  pub fn typeConst(self: &Self, types: &TypeArena, expr: ExprId, ty: TyId) -> Option<TyConstVal> {
+    const tc = match self.typeConsts.get(&expr) {
+      .Some(t) => *t,
+      .None => { return .None },
+    }
+    if (tc.state == TypeConstState.Unsupported) { return .None }
+    if (tc.state == TypeConstState.Failed) { return .Some(TyConstVal.error()) }
+    if (tc.kind == TyConstValKind.Bool) { return .Some(TyConstVal.fromBool(types.tyBool, tc.lo != 0u64)) }
+    const valTy = (tc.kind == TyConstValKind.Char) ? types.tyChar : ((ty != NO_TY) ? ty : types.tyUsize)
+    return .Some(TyConstVal {
+      .kind = tc.kind, .ty = valTy, .lo = tc.lo, .hi = tc.hi, .defId = DefId.invalid()
+    })
+  }
+
+  /// Leaves `pc`, which this evaluator just failed on, to its MIR. Returns false for an error that
+  /// is to be reported now.
+  pub fn deferTypeConst(self: &mut Self, pc: PendingTypeConst) -> Result<bool, AllocError> {
+    if (self.typeConsts.contains(&pc.expr)) { return .Ok(false) }
+    if (self.lastErrKind == ConstEvalErrKind.NonConstCall || self.lastErrKind == ConstEvalErrKind.TooGeneric) {
+      return .Ok(false)
+    }
+    const ps = self.pendingTypeConsts.asSlice()
+    for (var i: usize = 0; i < ps.len; i++) {
+      if (ps[i].expr == pc.expr) { return .Ok(true) }
+    }
+    try self.pendingTypeConsts.push(pc)
+    return .Ok(true)
   }
 
   /// Evaluates an expression with both an optional expected type and an explicit `Self` type context.
@@ -5010,6 +5097,31 @@ impl ConstInterp {
     return .Ok(true)
   }
 
+  /// The type item `ii`, an impl, is for; `NO_TY` while evaluating that type, which may itself name
+  /// an associated constant.
+  fn astImplSelfTy(
+    self: &mut Self,
+    ast: &AstArena,
+    ii: usize,
+    selfTy: TyAstId,
+    tokens: Option<&TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    types: &mut TypeArena,
+    adts: &mut AdtRegistry,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+  ) -> Result<TyId, ConstEvalError> {
+    const active = self.activeImplSelfTys.asSlice()
+    for (var i: usize = 0; i < active.len; i++) {
+      if (active[i] == ii) { return .Ok(NO_TY) }
+    }
+    _ = try mapAllocErr(self._alloc, Span.empty(), self.activeImplSelfTys.push(ii))
+    const res = self.resolveTyAst(ast, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags)
+    _ = self.activeImplSelfTys.pop()
+    return res
+  }
+
   fn findAstImplAssocConst(
     self: &mut Self,
     ast: &AstArena,
@@ -5067,7 +5179,9 @@ impl ConstInterp {
           if (!(try self.isAttrsCfgActive(ast, it.attrs, tokens, sourceMap, interner, layoutEng))) {
             continue
           }
-          const impSelfTy = try self.resolveTyAst(ast, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags)
+          const impSelfTy = try self.astImplSelfTy(
+            ast, ii, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags
+          )
           if (impSelfTy == targetTy) {
             return .Ok(.Some(AstAssocConstHit {
               .tyAst = matchedTyAst,
@@ -5096,7 +5210,9 @@ impl ConstInterp {
         }
         if (definesConst) { continue }
         if (!(try self.isAttrsCfgActive(ast, it.attrs, tokens, sourceMap, interner, layoutEng))) { continue }
-        const impSelfTy = try self.resolveTyAst(ast, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags)
+        const impSelfTy = try self.astImplSelfTy(
+          ast, ii, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags
+        )
         if (impSelfTy != targetTy) { continue }
         for (var ti: usize = 0; ti < itSl.len; ti++) {
           if let ItemKind.Trait { name: tName, items: tItems, .. } = itSl[ti].kind {

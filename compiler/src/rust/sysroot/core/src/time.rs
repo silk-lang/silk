@@ -7,6 +7,7 @@ use crate::fmt;
 use crate::hash::{Hash, Hasher};
 use crate::iter::{Iterator, Sum};
 use crate::marker::Copy;
+use crate::num::niche_types::Nanoseconds;
 use crate::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Sub, SubAssign};
 use crate::option::Option::{self, None, Some};
 use crate::result::Result::{self, Err, Ok};
@@ -21,7 +22,7 @@ const MICROS_PER_SEC: u64 = 1_000_000;
 #[derive(Clone, Copy)]
 pub struct Duration {
     secs: u64,
-    nanos: u32, // always < 1_000_000_000
+    nanos: Nanoseconds,
 }
 
 /// Error returned from `Duration::try_from_secs_f32` and `Duration::try_from_secs_f64`.
@@ -79,10 +80,10 @@ impl fmt::Display for TryFromFloatSecsError {
 impl crate::error::Error for TryFromFloatSecsError {}
 
 impl Duration {
-    pub const ZERO: Duration = Duration { secs: 0, nanos: 0 };
+    pub const ZERO: Duration = Duration { secs: 0, nanos: Nanoseconds(0) };
     pub const MAX: Duration = Duration {
         secs: u64::MAX,
-        nanos: NANOS_PER_SEC - 1,
+        nanos: Nanoseconds(NANOS_PER_SEC - 1),
     };
     pub const SECOND: Duration = Duration::from_secs(1);
     pub const MILLISECOND: Duration = Duration::from_millis(1);
@@ -92,7 +93,7 @@ impl Duration {
     #[inline]
     pub const fn new(secs: u64, nanos: u32) -> Duration {
         if nanos < NANOS_PER_SEC {
-            Duration { secs, nanos }
+            Duration { secs, nanos: Nanoseconds(nanos) }
         } else {
             let extra_secs = (nanos / NANOS_PER_SEC) as u64;
             let rem_nanos = nanos % NANOS_PER_SEC;
@@ -101,21 +102,21 @@ impl Duration {
             }
             Duration {
                 secs: secs + extra_secs,
-                nanos: rem_nanos,
+                nanos: Nanoseconds(rem_nanos),
             }
         }
     }
 
     #[inline]
     pub const fn from_secs(secs: u64) -> Duration {
-        Duration { secs, nanos: 0 }
+        Duration { secs, nanos: Nanoseconds(0) }
     }
 
     #[inline]
     pub const fn from_millis(millis: u64) -> Duration {
         Duration {
             secs: millis / MILLIS_PER_SEC,
-            nanos: ((millis % MILLIS_PER_SEC) as u32) * NANOS_PER_MILLI,
+            nanos: Nanoseconds(((millis % MILLIS_PER_SEC) as u32) * NANOS_PER_MILLI),
         }
     }
 
@@ -123,7 +124,7 @@ impl Duration {
     pub const fn from_micros(micros: u64) -> Duration {
         Duration {
             secs: micros / MICROS_PER_SEC,
-            nanos: ((micros % MICROS_PER_SEC) as u32) * NANOS_PER_MICRO,
+            nanos: Nanoseconds(((micros % MICROS_PER_SEC) as u32) * NANOS_PER_MICRO),
         }
     }
 
@@ -131,13 +132,13 @@ impl Duration {
     pub const fn from_nanos(nanos: u64) -> Duration {
         Duration {
             secs: nanos / (NANOS_PER_SEC as u64),
-            nanos: (nanos % (NANOS_PER_SEC as u64)) as u32,
+            nanos: Nanoseconds((nanos % (NANOS_PER_SEC as u64)) as u32),
         }
     }
 
     #[inline]
     pub const fn is_zero(&self) -> bool {
-        self.secs == 0 && self.nanos == 0
+        self.secs == 0 && self.nanos.0 == 0
     }
 
     #[inline]
@@ -147,32 +148,32 @@ impl Duration {
 
     #[inline]
     pub const fn subsec_millis(&self) -> u32 {
-        self.nanos / NANOS_PER_MILLI
+        self.nanos.0 / NANOS_PER_MILLI
     }
 
     #[inline]
     pub const fn subsec_micros(&self) -> u32 {
-        self.nanos / NANOS_PER_MICRO
+        self.nanos.0 / NANOS_PER_MICRO
     }
 
     #[inline]
     pub const fn subsec_nanos(&self) -> u32 {
-        self.nanos
+        self.nanos.0
     }
 
     #[inline]
     pub const fn as_millis(&self) -> u128 {
-        (self.secs as u128) * (MILLIS_PER_SEC as u128) + ((self.nanos / NANOS_PER_MILLI) as u128)
+        (self.secs as u128) * (MILLIS_PER_SEC as u128) + ((self.nanos.0 / NANOS_PER_MILLI) as u128)
     }
 
     #[inline]
     pub const fn as_micros(&self) -> u128 {
-        (self.secs as u128) * (MICROS_PER_SEC as u128) + ((self.nanos / NANOS_PER_MICRO) as u128)
+        (self.secs as u128) * (MICROS_PER_SEC as u128) + ((self.nanos.0 / NANOS_PER_MICRO) as u128)
     }
 
     #[inline]
     pub const fn as_nanos(&self) -> u128 {
-        (self.secs as u128) * (NANOS_PER_SEC as u128) + (self.nanos as u128)
+        (self.secs as u128) * (NANOS_PER_SEC as u128) + (self.nanos.0 as u128)
     }
 
     #[inline]
@@ -181,7 +182,7 @@ impl Duration {
             return None;
         }
         let mut secs = self.secs + rhs.secs;
-        let mut nanos = self.nanos + rhs.nanos;
+        let mut nanos = self.nanos.0 + rhs.nanos.0;
         if nanos >= NANOS_PER_SEC {
             nanos -= NANOS_PER_SEC;
             if secs == u64::MAX {
@@ -189,7 +190,7 @@ impl Duration {
             }
             secs += 1;
         }
-        Some(Duration { secs, nanos })
+        Some(Duration { secs, nanos: Nanoseconds(nanos) })
     }
 
     #[inline]
@@ -206,16 +207,16 @@ impl Duration {
             return None;
         }
         let mut secs = self.secs - rhs.secs;
-        let nanos = if self.nanos >= rhs.nanos {
-            self.nanos - rhs.nanos
+        let nanos = if self.nanos.0 >= rhs.nanos.0 {
+            self.nanos.0 - rhs.nanos.0
         } else {
             if secs == 0 {
                 return None;
             }
             secs -= 1;
-            self.nanos + NANOS_PER_SEC - rhs.nanos
+            self.nanos.0 + NANOS_PER_SEC - rhs.nanos.0
         };
-        Some(Duration { secs, nanos })
+        Some(Duration { secs, nanos: Nanoseconds(nanos) })
     }
 
     #[inline]
@@ -228,7 +229,7 @@ impl Duration {
 
     #[inline]
     pub const fn checked_mul(self, rhs: u32) -> Option<Duration> {
-        let total_nanos = (self.nanos as u64) * (rhs as u64);
+        let total_nanos = (self.nanos.0 as u64) * (rhs as u64);
         let extra_secs = total_nanos / (NANOS_PER_SEC as u64);
         let nanos = (total_nanos % (NANOS_PER_SEC as u64)) as u32;
         if rhs != 0 && self.secs > u64::MAX / (rhs as u64) {
@@ -240,7 +241,7 @@ impl Duration {
         }
         Some(Duration {
             secs: mul_secs + extra_secs,
-            nanos,
+            nanos: Nanoseconds(nanos),
         })
     }
 
@@ -260,19 +261,19 @@ impl Duration {
         let r64 = rhs as u64;
         let secs = self.secs / r64;
         let extra_secs = self.secs % r64;
-        let extra_nanos = (extra_secs * (NANOS_PER_SEC as u64)) + (self.nanos as u64);
+        let extra_nanos = (extra_secs * (NANOS_PER_SEC as u64)) + (self.nanos.0 as u64);
         let nanos = (extra_nanos / r64) as u32;
-        Some(Duration { secs, nanos })
+        Some(Duration { secs, nanos: Nanoseconds(nanos) })
     }
 
     #[inline]
     pub const fn as_secs_f64(&self) -> f64 {
-        (self.secs as f64) + (self.nanos as f64) / (NANOS_PER_SEC as f64)
+        (self.secs as f64) + (self.nanos.0 as f64) / (NANOS_PER_SEC as f64)
     }
 
     #[inline]
     pub const fn as_secs_f32(&self) -> f32 {
-        (self.secs as f32) + (self.nanos as f32) / (NANOS_PER_SEC as f32)
+        (self.secs as f32) + (self.nanos.0 as f32) / (NANOS_PER_SEC as f32)
     }
 
     #[inline]
@@ -303,12 +304,12 @@ impl Duration {
             }
             Ok(Duration {
                 secs: whole_secs + 1,
-                nanos: nanos - NANOS_PER_SEC,
+                nanos: Nanoseconds(nanos - NANOS_PER_SEC),
             })
         } else {
             Ok(Duration {
                 secs: whole_secs,
-                nanos,
+                nanos: Nanoseconds(nanos),
             })
         }
     }
@@ -342,7 +343,7 @@ impl Default for Duration {
 impl PartialEq for Duration {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.secs == other.secs && self.nanos == other.nanos
+        self.secs == other.secs && self.nanos.0 == other.nanos.0
     }
 }
 
@@ -362,9 +363,9 @@ impl Ord for Duration {
             Ordering::Less
         } else if self.secs > other.secs {
             Ordering::Greater
-        } else if self.nanos < other.nanos {
+        } else if self.nanos.0 < other.nanos.0 {
             Ordering::Less
-        } else if self.nanos > other.nanos {
+        } else if self.nanos.0 > other.nanos.0 {
             Ordering::Greater
         } else {
             Ordering::Equal
@@ -376,7 +377,7 @@ impl Hash for Duration {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.secs.hash(state);
-        self.nanos.hash(state);
+        self.nanos.0.hash(state);
     }
 }
 
@@ -474,15 +475,15 @@ impl<'a> Sum<&'a Duration> for Duration {
 
 impl fmt::Debug for Duration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.secs == 0 && self.nanos == 0 {
+        if self.secs == 0 && self.nanos.0 == 0 {
             return f.write_str("0ns");
         }
         if self.secs > 0 {
             try_res!(fmt::Display::fmt(&self.secs, f));
-            if self.nanos > 0 {
+            if self.nanos.0 > 0 {
                 try_res!(f.write_str("."));
                 let mut buf = [b'0'; 9];
-                let mut n = self.nanos;
+                let mut n = self.nanos.0;
                 let mut idx = 9;
                 while idx > 0 {
                     idx -= 1;
@@ -497,16 +498,16 @@ impl fmt::Debug for Duration {
                 try_res!(f.write_str(s));
             }
             f.write_str("s")
-        } else if self.nanos >= NANOS_PER_MILLI {
-            let ms = self.nanos / NANOS_PER_MILLI;
+        } else if self.nanos.0 >= NANOS_PER_MILLI {
+            let ms = self.nanos.0 / NANOS_PER_MILLI;
             try_res!(fmt::Display::fmt(&ms, f));
             f.write_str("ms")
-        } else if self.nanos >= NANOS_PER_MICRO {
-            let us = self.nanos / NANOS_PER_MICRO;
+        } else if self.nanos.0 >= NANOS_PER_MICRO {
+            let us = self.nanos.0 / NANOS_PER_MICRO;
             try_res!(fmt::Display::fmt(&us, f));
             f.write_str("µs")
         } else {
-            try_res!(fmt::Display::fmt(&self.nanos, f));
+            try_res!(fmt::Display::fmt(&self.nanos.0, f));
             f.write_str("ns")
         }
     }
