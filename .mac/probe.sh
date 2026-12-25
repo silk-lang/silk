@@ -12,10 +12,7 @@ export SILK_HOME=/tmp/sh
 cd /tmp && git clone -q --depth 1 https://github.com/silk-lang/silk-modules && cd silk-modules
 mkdir -p /tmp/w/gfx_math /tmp/w/graphics_math; cp physics/src/*.silk /tmp/w; cp gfx_math/*.silk /tmp/w/gfx_math; cp graphics_math/*.silk /tmp/w/graphics_math; cp $root/.mac/probe/probe.silk /tmp/w
 cd /tmp/w
-for v in m1 m; do for i in 1 2 3 4; do $root/build/$v/bin/silk --no-cache --backend=direct -O3 -o p.$v$i probe.silk; echo "$v $i $(shasum p.$v$i) $(./p.$v$i 0 5 40 | tail -1)"; done; done
-xcrun llvm-objdump --version | head -3; which python3
-xcrun llvm-objdump -d --no-show-raw-insn --no-leading-addr $root/build/m/bin/silk > /tmp/A.s; head -30 /tmp/A.s; python3 $root/.mac/fn.py /tmp/A.s > /tmp/A.fn; wc /tmp/A.fn
-echo "== program"; gzip -9 < /tmp/A.fn | base64 | fold -w 4000; echo "== end"
-cd $root; sed -n 1,5p build/m/lib/silk/stdlib/mod.silk; sysctl hw.ncpu
-for i in 1 2; do build/m1/bin/silk --stdlib stdlib --root compiler/src --no-cache --backend=direct -O2 -o build/m$i.x compiler/src/main.silk; shasum build/m$i.x; done; shasum build/m/bin/silk
+$root/build/m/bin/silk --no-cache --backend=direct -O3 -o p.m probe.silk; ./p.m 0 5 40 | tail -1
+xcrun llvm-objdump -d --no-leading-addr $root/build/m/bin/silk > /tmp/A.s
+for f in _silk_7backend11ssa_folding__floatHolds _silk_7backend13ssa_null_arms__skip _silk_1c10const_eval__parseFloatSpelling; do awk -v n="<$f>:" '$0==n{p=1;print;next} /^</{p=0} p' /tmp/A.s | grep -v nop; done
 exit 0
