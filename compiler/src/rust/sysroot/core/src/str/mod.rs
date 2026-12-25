@@ -12,6 +12,14 @@ use crate::option::Option::{self, None, Some};
 use crate::result::Result::{self, Err, Ok};
 use crate::slice::SliceIndex;
 
+mod lossy;
+mod more;
+
+pub use lossy::{Utf8Chunk, Utf8Chunks};
+#[allow(deprecated)]
+pub use more::LinesAny;
+pub use more::{EncodeUtf16, RMatchIndices, RMatches, RSplitTerminator};
+
 /// Errors which can occur when attempting to interpret a sequence of `u8` as a string.
 pub struct Utf8Error {
     valid_up_to: usize,
@@ -79,7 +87,7 @@ impl fmt::Display for Utf8Error {
 impl crate::error::Error for Utf8Error {}
 
 /// Validates a byte slice as UTF-8, returning `Ok(())` or `Err(Utf8Error)`.
-pub fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+pub const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
     let mut index = 0usize;
     let len = v.len();
 
@@ -216,7 +224,7 @@ pub fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
 
 /// Converts a slice of bytes to a string slice.
 #[inline]
-pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
+pub const fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
     match run_utf8_validation(v) {
         Ok(()) => Ok(unsafe { from_utf8_unchecked(v) }),
         Err(e) => Err(e),
@@ -225,7 +233,7 @@ pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
 
 /// Converts a mutable slice of bytes to a mutable string slice.
 #[inline]
-pub fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
+pub const fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
     match run_utf8_validation(v) {
         Ok(()) => Ok(unsafe { from_utf8_unchecked_mut(v) }),
         Err(e) => Err(e),
@@ -240,7 +248,7 @@ pub const unsafe fn from_utf8_unchecked(v: &[u8]) -> &str {
 
 /// Converts a mutable slice of bytes to a mutable string slice without checking UTF-8 validity.
 #[inline(always)]
-pub unsafe fn from_utf8_unchecked_mut(v: &mut [u8]) -> &mut str {
+pub const unsafe fn from_utf8_unchecked_mut(v: &mut [u8]) -> &mut str {
     &mut *(v as *mut [u8] as *mut str)
 }
 
@@ -376,6 +384,14 @@ impl<'a> CharIndices<'a> {
     }
 }
 
+impl<'a> CharIndices<'a> {
+    /// The position of the next character, or the length of the string at the end.
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.front_offset
+    }
+}
+
 impl<'a> Iterator for CharIndices<'a> {
     type Item = (usize, char);
     #[inline]
@@ -410,6 +426,7 @@ impl FusedIterator for CharIndices<'_> {}
 
 /// An iterator over the bytes of a string slice.
 #[derive(Clone)]
+#[derive(Debug)]
 pub struct Bytes<'a> {
     iter: crate::slice::Iter<'a, u8>,
 }
@@ -493,6 +510,7 @@ pub trait Pattern<'a>: Sized {
     }
 }
 
+#[derive(Clone)]
 pub struct CharSearcher<'a> {
     haystack: &'a str,
     finger: usize,
@@ -568,6 +586,7 @@ impl<'a> Pattern<'a> for char {
     }
 }
 
+#[derive(Clone)]
 pub struct StrSearcher<'a, 'b> {
     haystack: &'a str,
     needle: &'b str,
@@ -687,6 +706,7 @@ impl<'a, 'b, 'c> Pattern<'a> for &'c &'b str {
     }
 }
 
+#[derive(Clone)]
 pub struct CharPredicateSearcher<'a, F> {
     haystack: &'a str,
     finger: usize,
@@ -756,6 +776,7 @@ impl<'a, F: FnMut(char) -> bool> Pattern<'a> for F {
     }
 }
 
+#[derive(Clone)]
 pub struct CharSliceSearcher<'a, 'b> {
     haystack: &'a str,
     finger: usize,
@@ -830,63 +851,6 @@ impl<'a, 'b, const N: usize> Pattern<'a> for &'b [char; N] {
     #[inline]
     fn into_searcher(self, haystack: &'a str) -> CharSliceSearcher<'a, 'b> {
         (&self[..]).into_searcher(haystack)
-    }
-}
-
-pub struct CharArraySearcher<'a, const N: usize> {
-    haystack: &'a str,
-    finger: usize,
-    finger_back: usize,
-    chars: [char; N],
-}
-
-impl<'a, const N: usize> CharArraySearcher<'a, N> {
-    #[inline]
-    fn as_slice_searcher(&self) -> CharSliceSearcher<'a, '_> {
-        CharSliceSearcher {
-            haystack: self.haystack,
-            finger: self.finger,
-            finger_back: self.finger_back,
-            chars: &self.chars,
-        }
-    }
-}
-
-unsafe impl<'a, const N: usize> Searcher<'a> for CharArraySearcher<'a, N> {
-    #[inline]
-    fn haystack(&self) -> &'a str {
-        self.haystack
-    }
-
-    #[inline]
-    fn next(&mut self) -> SearchStep {
-        let mut s = self.as_slice_searcher();
-        let step = s.next();
-        self.finger = s.finger;
-        step
-    }
-}
-
-unsafe impl<'a, const N: usize> ReverseSearcher<'a> for CharArraySearcher<'a, N> {
-    #[inline]
-    fn next_back(&mut self) -> SearchStep {
-        let mut s = self.as_slice_searcher();
-        let step = s.next_back();
-        self.finger_back = s.finger_back;
-        step
-    }
-}
-
-impl<'a, const N: usize> Pattern<'a> for [char; N] {
-    type Searcher = CharArraySearcher<'a, N>;
-    #[inline]
-    fn into_searcher(self, haystack: &'a str) -> CharArraySearcher<'a, N> {
-        CharArraySearcher {
-            haystack,
-            finger: 0,
-            finger_back: haystack.len(),
-            chars: self,
-        }
     }
 }
 
@@ -1341,6 +1305,8 @@ impl<'a> fmt::Debug for EscapeUnicode<'a> {
     }
 }
 
+#[derive(Clone)]
+#[derive(Debug)]
 pub struct Lines<'a> {
     bytes: &'a [u8],
 }
@@ -1374,6 +1340,8 @@ impl<'a> Iterator for Lines<'a> {
 
 impl FusedIterator for Lines<'_> {}
 
+#[derive(Clone)]
+#[derive(Debug)]
 pub struct SplitWhitespace<'a> {
     s: &'a str,
 }
@@ -1420,6 +1388,8 @@ impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
     }
 }
 
+#[derive(Clone)]
+#[derive(Debug)]
 pub struct SplitAsciiWhitespace<'a> {
     s: &'a str,
 }
@@ -1539,22 +1509,17 @@ pub(crate) fn str_slice_error_fail(s: &str, begin: usize, end: usize) -> ! {
 
 #[inline]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn str_split_at(s: &str, mid: usize) -> (&str, &str) {
+pub const fn str_split_at(s: &str, mid: usize) -> (&str, &str) {
     if !str_is_char_boundary(s, mid) {
         str_slice_error_fail(s, 0, mid)
     }
-    let bytes = s.as_bytes();
-    unsafe {
-        (
-            from_utf8_unchecked(&bytes[..mid]),
-            from_utf8_unchecked(&bytes[mid..]),
-        )
-    }
+    let (a, b) = s.as_bytes().split_at(mid);
+    unsafe { (from_utf8_unchecked(a), from_utf8_unchecked(b)) }
 }
 
 #[inline]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn str_split_at_mut(s: &mut str, mid: usize) -> (&mut str, &mut str) {
+pub const fn str_split_at_mut(s: &mut str, mid: usize) -> (&mut str, &mut str) {
     if !str_is_char_boundary(s, mid) {
         str_slice_error_fail(s, 0, mid)
     }
@@ -2201,7 +2166,7 @@ impl str {
     }
 
     #[inline]
-    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
+    pub const unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
         &mut *(self as *mut str as *mut [u8])
     }
 
@@ -2211,7 +2176,7 @@ impl str {
     }
 
     #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+    pub const fn as_mut_ptr(&mut self) -> *mut u8 {
         unsafe { self.as_bytes_mut().as_mut_ptr() }
     }
 
@@ -2236,12 +2201,12 @@ impl str {
     }
 
     #[inline]
-    pub fn split_at(&self, mid: usize) -> (&str, &str) {
+    pub const fn split_at(&self, mid: usize) -> (&str, &str) {
         str_split_at(self, mid)
     }
 
     #[inline]
-    pub fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
+    pub const fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
         str_split_at_mut(self, mid)
     }
 
@@ -2362,31 +2327,6 @@ impl str {
         str_trim_start_matches(self, pat)
     }
 
-    #[deprecated(since = "1.33.0", note = "superseded by `trim_start`", suggestion = "trim_start")]
-    #[inline]
-    pub fn trim_left(&self) -> &str {
-        self.trim_start()
-    }
-
-    #[deprecated(since = "1.33.0", note = "superseded by `trim_end`", suggestion = "trim_end")]
-    #[inline]
-    pub fn trim_right(&self) -> &str {
-        self.trim_end()
-    }
-
-    #[deprecated(since = "1.33.0", note = "superseded by `trim_start_matches`", suggestion = "trim_start_matches")]
-    pub fn trim_left_matches<'a, P: Pattern<'a>>(&'a self, pat: P) -> &'a str {
-        self.trim_start_matches(pat)
-    }
-
-    #[deprecated(since = "1.33.0", note = "superseded by `trim_end_matches`", suggestion = "trim_end_matches")]
-    pub fn trim_right_matches<'a, P: Pattern<'a>>(&'a self, pat: P) -> &'a str
-    where
-        P::Searcher: ReverseSearcher<'a>,
-    {
-        self.trim_end_matches(pat)
-    }
-
     #[inline]
     pub fn trim_end_matches<'a, P: Pattern<'a>>(&'a self, pat: P) -> &'a str
     where
@@ -2455,19 +2395,7 @@ impl str {
     }
 
     #[inline]
-    pub fn make_ascii_uppercase(&mut self) {
-        // SAFETY: changing the case of ASCII letters leaves the text valid UTF-8.
-        unsafe { self.as_bytes_mut().make_ascii_uppercase() }
-    }
-
-    #[inline]
-    pub fn make_ascii_lowercase(&mut self) {
-        // SAFETY: as above.
-        unsafe { self.as_bytes_mut().make_ascii_lowercase() }
-    }
-
-    #[inline]
-    pub fn is_ascii(&self) -> bool {
+    pub const fn is_ascii(&self) -> bool {
         let bytes = self.as_bytes();
         let mut i = 0;
         while i < bytes.len() {

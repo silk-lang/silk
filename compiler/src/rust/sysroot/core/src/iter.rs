@@ -2136,6 +2136,34 @@ impl<I: Iterator> Peekable<I> {
     }
 
     #[inline]
+    pub fn next_if_map<R>(&mut self, f: impl FnOnce(I::Item) -> Result<R, I::Item>) -> Option<R> {
+        let rejected = match self.next() {
+            Some(item) => match f(item) {
+                Ok(mapped) => return Some(mapped),
+                Err(item) => Some(item),
+            },
+            None => None,
+        };
+        self.peeked = Some(rejected);
+        None
+    }
+
+    /// Takes the next element if `f` gives a value for it, and returns that value.
+    #[inline]
+    pub fn next_if_map_mut<R>(&mut self, f: impl FnOnce(&mut I::Item) -> Option<R>) -> Option<R> {
+        let rejected = match self.next() {
+            Some(mut item) => match f(&mut item) {
+                Some(mapped) => return Some(mapped),
+                None => Some(item),
+            },
+            None => None,
+        };
+        self.peeked = Some(rejected);
+        None
+    }
+
+    /// Takes the next element if `func` returns true for it.
+    #[inline]
     pub fn next_if(&mut self, func: impl FnOnce(&I::Item) -> bool) -> Option<I::Item> {
         match self.next() {
             Some(matched) if func(&matched) => Some(matched),

@@ -16,15 +16,14 @@ pub trait Error: Debug + Display {
         None
     }
 
+    /// An old way to describe the error.
     #[deprecated(since = "1.42.0", note = "use the Display impl or to_string()")]
     fn description(&self) -> &str {
         "description() is deprecated; use Display"
     }
 
-    #[deprecated(
-        since = "1.33.0",
-        note = "replaced by Error::source, which can support downcasting"
-    )]
+    /// An old way to get the source of the error.
+    #[deprecated(since = "1.33.0", note = "replaced by Error::source, which can support downcasting")]
     #[allow(deprecated)]
     fn cause(&self) -> Option<&dyn Error> {
         self.source()

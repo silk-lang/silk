@@ -159,7 +159,7 @@ impl Layout {
 
     /// Produces layout describing a record that could be used to allocate backing structure behind `T`.
     #[inline]
-    pub fn for_value<T: ?Sized>(t: &T) -> Self {
+    pub const fn for_value<T: ?Sized>(t: &T) -> Self {
         let size = mem::size_of_val(t);
         let align = mem::align_of_val(t);
         unsafe { Layout::from_size_align_unchecked(size, align) }
@@ -167,10 +167,16 @@ impl Layout {
 
     /// Produces layout describing the pointed-to value.
     #[inline]
-    pub unsafe fn for_value_raw<T: ?Sized>(t: *const T) -> Self {
+    pub const unsafe fn for_value_raw<T: ?Sized>(t: *const T) -> Self {
         let size = crate::intrinsics::size_of_val(t);
         let align = crate::intrinsics::min_align_of_val(t);
         Layout::from_size_align_unchecked(size, align)
+    }
+
+    /// Creates a dangling pointer that satisfies the alignment.
+    #[inline(always)]
+    pub const fn dangling_ptr(&self) -> NonNull<u8> {
+        self.dangling()
     }
 
     /// Creates a dangling `NonNull<u8>` aligned to `self.align()`.

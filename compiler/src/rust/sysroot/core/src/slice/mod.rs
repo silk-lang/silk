@@ -1,6 +1,17 @@
 //! Slice manipulation utilities, iterators, indexing, and `[T]` methods.
 
+mod ascii;
+mod chunks;
+mod disjoint;
 pub mod sort;
+mod split;
+
+pub use ascii::EscapeAscii;
+pub use chunks::{ArrayWindows, ChunkBy, ChunkByMut};
+pub use disjoint::{GetDisjointMutError, GetDisjointMutIndex};
+pub use split::{
+    RSplitMut, RSplitNMut, SlicePattern, SplitInclusive, SplitInclusiveMut, SplitNMut,
+};
 
 use crate::clone::Clone;
 use crate::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
@@ -25,7 +36,7 @@ pub const unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T]
 
 /// Forms a mutable slice from a mutable pointer and a length.
 #[inline(always)]
-pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T] {
+pub const unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T] {
     &mut *ptr::slice_from_raw_parts_mut(data, len)
 }
 
@@ -97,7 +108,7 @@ pub const fn from_ref<T>(s: &T) -> &[T] {
 
 /// Converts a mutable reference to `T` into a mutable slice of length 1 (without copying).
 #[inline(always)]
-pub fn from_mut<T>(s: &mut T) -> &mut [T] {
+pub const fn from_mut<T>(s: &mut T) -> &mut [T] {
     unsafe { from_raw_parts_mut(s as *mut T, 1) }
 }
 
@@ -1322,7 +1333,7 @@ impl<'a, T, P: FnMut(&T) -> bool> Iterator for RSplitN<'a, T, P> {
 // --- Portable Slice Algorithm Functions (delegated to by `[T]` inherent methods under `silk_rustc` and tested directly under `rustc`) ---
 
 #[inline]
-pub fn slice_first<T>(s: &[T]) -> Option<&T> {
+pub const fn slice_first<T>(s: &[T]) -> Option<&T> {
     if s.is_empty() {
         None
     } else {
@@ -1331,7 +1342,7 @@ pub fn slice_first<T>(s: &[T]) -> Option<&T> {
 }
 
 #[inline]
-pub fn slice_first_mut<T>(s: &mut [T]) -> Option<&mut T> {
+pub const fn slice_first_mut<T>(s: &mut [T]) -> Option<&mut T> {
     if s.is_empty() {
         None
     } else {
@@ -1340,7 +1351,7 @@ pub fn slice_first_mut<T>(s: &mut [T]) -> Option<&mut T> {
 }
 
 #[inline]
-pub fn slice_last<T>(s: &[T]) -> Option<&T> {
+pub const fn slice_last<T>(s: &[T]) -> Option<&T> {
     if s.is_empty() {
         None
     } else {
@@ -1349,7 +1360,7 @@ pub fn slice_last<T>(s: &[T]) -> Option<&T> {
 }
 
 #[inline]
-pub fn slice_last_mut<T>(s: &mut [T]) -> Option<&mut T> {
+pub const fn slice_last_mut<T>(s: &mut [T]) -> Option<&mut T> {
     let n = s.len();
     if n == 0 {
         None
@@ -1359,7 +1370,7 @@ pub fn slice_last_mut<T>(s: &mut [T]) -> Option<&mut T> {
 }
 
 #[inline]
-pub fn slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
+pub const fn slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
     if s.is_empty() {
         None
     } else {
@@ -1368,7 +1379,7 @@ pub fn slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
 }
 
 #[inline]
-pub fn slice_split_first_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
+pub const fn slice_split_first_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
     if s.is_empty() {
         None
     } else {
@@ -1378,7 +1389,7 @@ pub fn slice_split_first_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
 }
 
 #[inline]
-pub fn slice_split_last<T>(s: &[T]) -> Option<(&T, &[T])> {
+pub const fn slice_split_last<T>(s: &[T]) -> Option<(&T, &[T])> {
     let n = s.len();
     if n == 0 {
         None
@@ -1388,7 +1399,7 @@ pub fn slice_split_last<T>(s: &[T]) -> Option<(&T, &[T])> {
 }
 
 #[inline]
-pub fn slice_split_last_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
+pub const fn slice_split_last_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
     let n = s.len();
     if n == 0 {
         None
@@ -1400,7 +1411,7 @@ pub fn slice_split_last_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
 
 #[inline]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn slice_split_at<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
+pub const fn slice_split_at<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
     if mid > s.len() {
         crate::panicking::panic("mid > len");
     }
@@ -1414,7 +1425,7 @@ pub fn slice_split_at<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
 
 #[inline]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn slice_split_at_mut<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) {
+pub const fn slice_split_at_mut<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) {
     if mid > s.len() {
         crate::panicking::panic("mid > len");
     }
@@ -1719,7 +1730,7 @@ pub fn slice_sort_unstable_by_key<T, K: Ord, F: FnMut(&T) -> K>(s: &mut [T], mut
 }
 
 #[inline]
-pub fn slice_reverse<T>(s: &mut [T]) {
+pub const fn slice_reverse<T>(s: &mut [T]) {
     let mut i = 0usize;
     let mut j = s.len();
     while i < j {
@@ -1733,7 +1744,7 @@ pub fn slice_reverse<T>(s: &mut [T]) {
 
 #[inline]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn slice_swap<T>(s: &mut [T], a: usize, b: usize) {
+pub const fn slice_swap<T>(s: &mut [T], a: usize, b: usize) {
     if a >= s.len() {
         crate::panicking::panic_bounds_check(a, s.len());
     }
@@ -1751,7 +1762,7 @@ pub fn slice_swap<T>(s: &mut [T], a: usize, b: usize) {
 
 #[inline]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn slice_copy_from_slice<T: Copy>(dst: &mut [T], src: &[T]) {
+pub const fn slice_copy_from_slice<T: Copy>(dst: &mut [T], src: &[T]) {
     if dst.len() != src.len() {
         panic_two(
             "copy_from_slice: source slice length (",
@@ -1817,7 +1828,7 @@ pub fn slice_fill_with<T, F: FnMut() -> T>(s: &mut [T], mut f: F) {
 }
 
 #[inline]
-pub fn slice_rotate_left<T>(s: &mut [T], mid: usize) {
+pub const fn slice_rotate_left<T>(s: &mut [T], mid: usize) {
     let len = s.len();
     if mid > len {
         crate::panicking::panic("assertion failed: mid <= self.len()");
@@ -1831,7 +1842,7 @@ pub fn slice_rotate_left<T>(s: &mut [T], mid: usize) {
 }
 
 #[inline]
-pub fn slice_rotate_right<T>(s: &mut [T], k: usize) {
+pub const fn slice_rotate_right<T>(s: &mut [T], k: usize) {
     let len = s.len();
     if k > len {
         crate::panicking::panic("assertion failed: k <= self.len()");
@@ -1921,7 +1932,7 @@ impl<T> [T] {
     }
 
     #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut T {
+    pub const fn as_mut_ptr(&mut self) -> *mut T {
         self as *mut [T] as *mut T
     }
 
@@ -1933,49 +1944,49 @@ impl<T> [T] {
     }
 
     #[inline]
-    pub fn as_mut_ptr_range(&mut self) -> Range<*mut T> {
+    pub const fn as_mut_ptr_range(&mut self) -> Range<*mut T> {
         let start = self.as_mut_ptr();
         let end = unsafe { start.add(self.len()) };
         Range { start, end }
     }
 
     #[inline]
-    pub fn first(&self) -> Option<&T> {
+    pub const fn first(&self) -> Option<&T> {
         slice_first(self)
     }
 
     #[inline]
-    pub fn first_mut(&mut self) -> Option<&mut T> {
+    pub const fn first_mut(&mut self) -> Option<&mut T> {
         slice_first_mut(self)
     }
 
     #[inline]
-    pub fn last(&self) -> Option<&T> {
+    pub const fn last(&self) -> Option<&T> {
         slice_last(self)
     }
 
     #[inline]
-    pub fn last_mut(&mut self) -> Option<&mut T> {
+    pub const fn last_mut(&mut self) -> Option<&mut T> {
         slice_last_mut(self)
     }
 
     #[inline]
-    pub fn split_first(&self) -> Option<(&T, &[T])> {
+    pub const fn split_first(&self) -> Option<(&T, &[T])> {
         slice_split_first(self)
     }
 
     #[inline]
-    pub fn split_first_mut(&mut self) -> Option<(&mut T, &mut [T])> {
+    pub const fn split_first_mut(&mut self) -> Option<(&mut T, &mut [T])> {
         slice_split_first_mut(self)
     }
 
     #[inline]
-    pub fn split_last(&self) -> Option<(&T, &[T])> {
+    pub const fn split_last(&self) -> Option<(&T, &[T])> {
         slice_split_last(self)
     }
 
     #[inline]
-    pub fn split_last_mut(&mut self) -> Option<(&mut T, &mut [T])> {
+    pub const fn split_last_mut(&mut self) -> Option<(&mut T, &mut [T])> {
         slice_split_last_mut(self)
     }
 
@@ -2001,185 +2012,14 @@ impl<T> [T] {
 
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn split_at(&self, mid: usize) -> (&[T], &[T]) {
+    pub const fn split_at(&self, mid: usize) -> (&[T], &[T]) {
         slice_split_at(self, mid)
     }
 
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn split_at_mut(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
+    pub const fn split_at_mut(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
         slice_split_at_mut(self, mid)
-    }
-
-    #[inline]
-    pub unsafe fn split_at_unchecked(&self, mid: usize) -> (&[T], &[T]) {
-        let p = self.as_ptr();
-        (from_raw_parts(p, mid), from_raw_parts(p.add(mid), self.len() - mid))
-    }
-
-    #[inline]
-    pub unsafe fn split_at_mut_unchecked(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
-        let n = self.len();
-        let p = self.as_mut_ptr();
-        (from_raw_parts_mut(p, mid), from_raw_parts_mut(p.add(mid), n - mid))
-    }
-
-    #[inline]
-    pub fn split_at_checked(&self, mid: usize) -> Option<(&[T], &[T])> {
-        if mid <= self.len() {
-            Some(unsafe { self.split_at_unchecked(mid) })
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub fn split_at_mut_checked(&mut self, mid: usize) -> Option<(&mut [T], &mut [T])> {
-        if mid <= self.len() {
-            Some(unsafe { self.split_at_mut_unchecked(mid) })
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub fn first_chunk<const N: usize>(&self) -> Option<&[T; N]> {
-        match self.split_first_chunk() {
-            Some((first, _)) => Some(first),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub fn first_chunk_mut<const N: usize>(&mut self) -> Option<&mut [T; N]> {
-        match self.split_first_chunk_mut() {
-            Some((first, _)) => Some(first),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub fn last_chunk<const N: usize>(&self) -> Option<&[T; N]> {
-        match self.split_last_chunk() {
-            Some((_, last)) => Some(last),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub fn last_chunk_mut<const N: usize>(&mut self) -> Option<&mut [T; N]> {
-        match self.split_last_chunk_mut() {
-            Some((_, last)) => Some(last),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub fn split_first_chunk<const N: usize>(&self) -> Option<(&[T; N], &[T])> {
-        match self.split_at_checked(N) {
-            Some((first, rest)) => Some((unsafe { &*(first.as_ptr() as *const [T; N]) }, rest)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub fn split_first_chunk_mut<const N: usize>(&mut self) -> Option<(&mut [T; N], &mut [T])> {
-        match self.split_at_mut_checked(N) {
-            Some((first, rest)) => Some((unsafe { &mut *(first.as_mut_ptr() as *mut [T; N]) }, rest)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub fn split_last_chunk<const N: usize>(&self) -> Option<(&[T], &[T; N])> {
-        if self.len() < N {
-            return None;
-        }
-        let (rest, last) = unsafe { self.split_at_unchecked(self.len() - N) };
-        Some((rest, unsafe { &*(last.as_ptr() as *const [T; N]) }))
-    }
-
-    #[inline]
-    pub fn split_last_chunk_mut<const N: usize>(&mut self) -> Option<(&mut [T], &mut [T; N])> {
-        let n = self.len();
-        if n < N {
-            return None;
-        }
-        let (rest, last) = unsafe { self.split_at_mut_unchecked(n - N) };
-        Some((rest, unsafe { &mut *(last.as_mut_ptr() as *mut [T; N]) }))
-    }
-
-    /// The slice as an array, if it has exactly `N` elements.
-    #[inline]
-    pub fn as_array<const N: usize>(&self) -> Option<&[T; N]> {
-        if self.len() == N {
-            Some(unsafe { &*(self.as_ptr() as *const [T; N]) })
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub unsafe fn as_chunks_unchecked<const N: usize>(&self) -> &[[T; N]] {
-        from_raw_parts(self.as_ptr() as *const [T; N], self.len() / N)
-    }
-
-    #[inline]
-    #[cfg_attr(silk_rustc, track_caller)]
-    pub fn as_chunks<const N: usize>(&self) -> (&[[T; N]], &[T]) {
-        if N == 0 {
-            crate::panicking::panic("chunk size must be non-zero");
-        }
-        let (multiple, rest) = unsafe { self.split_at_unchecked(self.len() / N * N) };
-        (unsafe { multiple.as_chunks_unchecked() }, rest)
-    }
-
-    #[inline]
-    #[cfg_attr(silk_rustc, track_caller)]
-    pub fn as_rchunks<const N: usize>(&self) -> (&[T], &[[T; N]]) {
-        if N == 0 {
-            crate::panicking::panic("chunk size must be non-zero");
-        }
-        let (rest, multiple) = unsafe { self.split_at_unchecked(self.len() % N) };
-        (rest, unsafe { multiple.as_chunks_unchecked() })
-    }
-
-    #[inline]
-    #[cfg_attr(silk_rustc, track_caller)]
-    pub fn as_chunks_mut<const N: usize>(&mut self) -> (&mut [[T; N]], &mut [T]) {
-        if N == 0 {
-            crate::panicking::panic("chunk size must be non-zero");
-        }
-        let count = self.len() / N;
-        let (multiple, rest) = unsafe { self.split_at_mut_unchecked(count * N) };
-        (unsafe { from_raw_parts_mut(multiple.as_mut_ptr() as *mut [T; N], count) }, rest)
-    }
-
-    #[inline]
-    pub fn strip_prefix(&self, prefix: &[T]) -> Option<&[T]>
-    where
-        T: PartialEq,
-    {
-        match self.split_at_checked(prefix.len()) {
-            Some((head, tail)) if head == prefix => Some(tail),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn strip_suffix(&self, suffix: &[T]) -> Option<&[T]>
-    where
-        T: PartialEq,
-    {
-        if self.len() < suffix.len() {
-            return None;
-        }
-        let (head, tail) = unsafe { self.split_at_unchecked(self.len() - suffix.len()) };
-        if tail == suffix {
-            Some(head)
-        } else {
-            None
-        }
     }
 
     #[inline]
@@ -2385,6 +2225,7 @@ impl<T> [T] {
     }
 
     #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
     pub fn select_nth_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(
         &mut self,
         index: usize,
@@ -2394,13 +2235,13 @@ impl<T> [T] {
     }
 
     #[inline]
-    pub fn reverse(&mut self) {
+    pub const fn reverse(&mut self) {
         slice_reverse(self)
     }
 
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn swap(&mut self, a: usize, b: usize) {
+    pub const fn swap(&mut self, a: usize, b: usize) {
         slice_swap(self, a, b)
     }
 
@@ -2412,7 +2253,7 @@ impl<T> [T] {
 
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn copy_from_slice(&mut self, src: &[T])
+    pub const fn copy_from_slice(&mut self, src: &[T])
     where
         T: Copy,
     {
@@ -2451,12 +2292,12 @@ impl<T> [T] {
     }
 
     #[inline]
-    pub fn rotate_left(&mut self, mid: usize) {
+    pub const fn rotate_left(&mut self, mid: usize) {
         slice_rotate_left(self, mid)
     }
 
     #[inline]
-    pub fn rotate_right(&mut self, k: usize) {
+    pub const fn rotate_right(&mut self, k: usize) {
         slice_rotate_right(self, k)
     }
 
