@@ -1,0 +1,934 @@
+//! x86-64 fragments as a link sees them: the parts of each function and object stay where they are, in
+//! the cache mapping or in the fragments of units that were just compiled, and every name is one number.
+//!
+//! # When to use
+//! Fill a [`FragmentTable`] with [`FragmentTable.addEncoded`] and [`FragmentTable.addFragment`], one
+//! link input after another, then [`FragmentTable.prune`] and [`FragmentTable.fold`] it.
+//! `driver.elf_input` places what is left. Everything that was added has to outlive the table.
+import backend.bitcode as Bitcode
+import backend.dwarf_link { PackedDebug }
+import backend.fragment_encoding { writeLocations }
+import backend.x86_object as x86_object
+import backend.x86_object { FRAME_HEADER, FrameName, Fragment, Relocation, RelocationKind, RodataJumpEntry }
+import backend.x86_unwind { UnwindInfo }
+import semantic.content_hash { ContentHash }
+import semantic.intern_index { InternIndex, NO_ENTRY, combineHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Le, readU64Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+test import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+
+/// Stands for no name.
+pub const NO_NAME: u32 = ~0u32
+
+const NOT_THERE: u32 = ~0u32
+
+const FOLD_ROUNDS: usize = 8
+// How much memory the names with a prefix take at a time.
+const NAME_BLOCK: usize = 16384
+
+/// The debug sections of one unit. `names` are the symbols of its functions.
+pub struct ViewDebug {
+  pub packed: str,
+  pub names: Span,
+}
+
+/// `renamed` functions have another name in the program than in their unit, where only it knows them.
+pub struct DebugName {
+  pub name: u32,
+  pub renamed: bool,
+}
+
+/// One pointer in the image of an object.
+pub struct ViewPointer {
+  pub addend: u64,
+  pub offset: u64,
+  pub name: u32,
+}
+
+/// Consecutive entries of one of the table's arrays.
+pub struct Span {
+  pub start: u32,
+  pub count: u32,
+}
+
+pub struct ViewFunction {
+  pub code: str,
+  pub rodata: str,
+  /// The line entries as they are encoded, and how many there are.
+  pub locations: str,
+  pub locationCount: u32,
+  pub symbol: u32,
+  /// `NO_NAME` when the function has no second name.
+  pub exported: u32,
+  /// The relocations as they are encoded (`x86_object.relocationAt`), and how many there are. A target
+  /// is an entry of the function's `uses`.
+  pub relocs: str,
+  pub relocCount: u32,
+  /// The names it can refer to, in `FragmentTable.uses`.
+  pub uses: Span,
+  pub jumps: Span,
+  pub unwind: UnwindInfo,
+  pub align64: bool,
+  /// Must stay in an executable without a caller.
+  pub root: bool,
+  /// Out of the link: another definition won, nothing calls it, or it equals another function.
+  pub dropped: bool,
+}
+
+pub struct ViewObject {
+  pub image: str,
+  pub alignment: u64,
+  pub symbol: u32,
+  pub pointers: Span,
+  pub framed: bool,
+  pub local: bool,
+  pub readonly: bool,
+  pub seen: bool,
+  pub initializer: bool,
+  pub dropped: bool,
+}
+
+struct NameState {
+  // The first function and object of the name that are in the link.
+  function: u32,
+  object: u32,
+  // The last link input that lists the name as weak.
+  weakFunctionIn: u32,
+  weakObjectIn: u32,
+  weakFunction: bool,
+  weakObject: bool,
+  hidden: bool,
+}
+
+pub owned struct FragmentTable {
+  _alloc: AllocRef,
+  pub functions: Vec<ViewFunction>,
+  pub objects: Vec<ViewObject>,
+  pub uses: Vec<u32>,
+  pub jumps: Vec<RodataJumpEntry>,
+  pub pointers: Vec<ViewPointer>,
+  /// Names of functions and of objects that resolve to zero when nothing defines them.
+  pub weakFunctions: Vec<u32>,
+  pub weakObjects: Vec<u32>,
+  /// What a unit says about code it could not make.
+  pub refused: Vec<str>,
+  /// The text of each name.
+  pub names: Vec<str>,
+  /// What a name means since `fold`: its own number, or that of the function in its place.
+  pub meaning: Vec<u32>,
+  /// Whether a unit marks functions as weak, which `prune` leaves alone.
+  pub hasWeakFunctions: bool,
+  index: InternIndex,
+  states: Vec<NameState>,
+  // How many link inputs there are so far.
+  inputs: u32,
+  /// Debug sections of the units, and the names of the functions in them.
+  pub debug: Vec<ViewDebug>,
+  pub debugNames: Vec<DebugName>,
+  /// Names and location lists that no input has in this form.
+  pub kept: Vec<ByteBuf>,
+  // The names of the frame being added, and their numbers here.
+  frameNames: Vec<FrameName>,
+  frameIds: Vec<u32>,
+  // The names that belong to the unit being added, and what goes before them.
+  locals: Vec<str>,
+  localIndex: InternIndex,
+  // The number of each of them with the prefix, or `NO_NAME` until something mentions it.
+  localIds: Vec<u32>,
+  prefix: ByteBuf,
+}
+
+// Unchecked reads: the caller has checked that the frame is whole.
+struct FrameReader<'a> {
+  bytes: &'a [u8],
+  at: usize,
+}
+
+impl<'a> FrameReader<'a> {
+  fn number(self: &mut Self) -> u64 {
+    const bytes = self.bytes
+    var at = self.at
+    if (at >= bytes.len) { return 0 }
+    const low = bytes[at]
+    at++
+    if ((low & 128) == 0) {
+      self.at = at
+      return @cast<u64>(low)
+    }
+    var value = @cast<u64>(low & 127)
+    var shift: u32 = 7
+    while (at < bytes.len && shift < 64) {
+      const b = bytes[at]
+      at++
+      value = value | (@cast<u64>(b & 127) << shift)
+      if ((b & 128) == 0) { break }
+      shift += 7
+    }
+    self.at = at
+    return value
+  }
+
+  fn text(self: &mut Self) -> &'a [u8] {
+    const size = @cast<usize>(self.number())
+    const start = self.at
+    const left = self.bytes.len - start
+    const end = size > left ? self.bytes.len : start + size
+    self.at = end
+    return self.bytes[start..end]
+  }
+
+  fn byte(self: &mut Self) -> u8 {
+    const at = self.at
+    if (at >= self.bytes.len) { return 0 }
+    self.at = at + 1
+    return self.bytes[at]
+  }
+
+  fn word(self: &mut Self) -> u64 {
+    const at = self.at
+    if (self.bytes.len - at < 8) {
+      self.at = self.bytes.len
+      return 0
+    }
+    self.at = at + 8
+    return readU64Le(self.bytes, at)
+  }
+}
+
+fn kindNumber(kind: RelocationKind) -> u64 {
+  return match kind {
+    RelocationKind.Pc32 => 0,
+    RelocationKind.Plt32 => 1,
+    RelocationKind.Abs64 => 2,
+    RelocationKind.GotPcRel => 3,
+    RelocationKind.GotTpOff => 4,
+    RelocationKind.LocalRodataPc32 => 5,
+  }
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false }
+  if (left.len == 0) { return true }
+  return unsafe {
+    @memcmp(@cast<*const void>(left.ptr), @cast<*const void>(right.ptr), left.len) == 0
+  }
+}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  return text.len >= prefix.len && same(text[..prefix.len], prefix)
+}
+
+fn isZeroed(object: &ViewObject) -> bool {
+  if (object.pointers.count != 0) { return false }
+  for (var i: usize = 0; i < object.image.len; i++) {
+    if (object.image[i] != 0) { return false }
+  }
+  return true
+}
+
+// An executable exports nothing, so a Silk function that nothing calls can go, public or not. A name
+// that C gives a function says nothing about who may call it.
+fn staysWithoutCaller(symbol: &[u8], exported: &[u8]) -> bool {
+  return !(startsWith(symbol, "silk_") || startsWith(symbol, "__silk_u_")) || (exported.len != 0 && !startsWith(exported, "silk_"))
+}
+
+impl FragmentTable {
+  pub fn new(a: AllocRef) -> FragmentTable {
+    var table: FragmentTable = {
+      ._alloc = a,
+      .functions = Vec<ViewFunction>.new(a),
+      .objects = Vec<ViewObject>.new(a),
+      .uses = Vec<u32>.new(a),
+      .jumps = Vec<RodataJumpEntry>.new(a),
+      .pointers = Vec<ViewPointer>.new(a),
+      .weakFunctions = Vec<u32>.new(a),
+      .weakObjects = Vec<u32>.new(a),
+      .refused = Vec<str>.new(a),
+      .names = Vec<str>.new(a),
+      .meaning = Vec<u32>.new(a),
+      .hasWeakFunctions = false,
+      .index = InternIndex.new(a),
+      .states = Vec<NameState>.new(a),
+      .inputs = 0,
+      .debug = Vec<ViewDebug>.new(a),
+      .debugNames = Vec<DebugName>.new(a),
+      .kept = Vec<ByteBuf>.new(a),
+      .frameNames = Vec<FrameName>.new(a),
+      .frameIds = Vec<u32>.new(a),
+      .locals = Vec<str>.new(a),
+      .localIndex = InternIndex.new(a),
+      .localIds = Vec<u32>.new(a),
+      .prefix = ByteBuf.new(a),
+    }
+    return table
+  }
+
+  /// Makes room for the names of about `bytes` bytes of encoded fragments.
+  pub fn reserve(self: &mut Self, bytes: usize) -> Result<bool, AllocError> {
+    if (bytes < 256 * 1024) { return .Ok(true) }
+    const names = bytes / 500
+    try self.functions.reserve(bytes / 1400)
+    try self.uses.reserve(bytes / 200)
+    try self.names.reserve(names)
+    try self.meaning.reserve(names)
+    try self.states.reserve(names)
+    self.index = try InternIndex.withCapacity(self._alloc, names)
+    return .Ok(true)
+  }
+
+  // The number of the name `text`, which has to stay where it is, or `NO_NAME` for an empty one.
+  fn intern(self: &mut Self, text: &[u8], hash: u64) -> Result<u32, AllocError> {
+    const names = self.names.asSlice()
+    var at = self.index.first(hash)
+    while (at != NO_ENTRY) {
+      if (same(names[at], text)) { return .Ok(@cast<u32>(at)) }
+      at = self.index.after(at)
+    }
+    const id = try self.index.record(hash)
+    try self.names.push(text)
+    try self.meaning.push(@cast<u32>(id))
+    try self.states.push(NameState {
+      .function = NOT_THERE, .object = NOT_THERE, .weakFunctionIn = 0, .weakObjectIn = 0,
+      .weakFunction = false, .weakObject = false, .hidden = false,
+    })
+    return .Ok(@cast<u32>(id))
+  }
+
+  // Which local name `text` is, or `NO_ENTRY`.
+  fn localOf(self: &Self, text: &[u8], hash: u64) -> usize {
+    const locals = self.locals.asSlice()
+    var at = self.localIndex.first(hash)
+    while (at != NO_ENTRY) {
+      if (same(locals[at], text)) { return startsWith(text, "__silk_u_") ? NO_ENTRY : at }
+      at = self.localIndex.after(at)
+    }
+    return NO_ENTRY
+  }
+
+  fn qualified(self: &mut Self, text: &[u8]) -> Result<u32, AllocError> {
+    const size = self.prefix.len() + text.len
+    // Names have to stay where they are, so a block that is full is left alone.
+    var last = self.kept.len()
+    if (last == 0 || self.kept.asSlice()[last - 1].cap() - self.kept.asSlice()[last - 1].len() < size) {
+      try self.kept.push(try ByteBuf.withCapacity(self._alloc, size > NAME_BLOCK ? size : NAME_BLOCK))
+      last++
+    }
+    var block = &mut self.kept.asMutSlice()[last - 1]
+    const from = block.len()
+    try block.pushBytes(self.prefix.asBytes())
+    try block.pushBytes(text)
+    const full = block.asBytes()[from..]
+    return self.intern(full, InternIndex.hashBytes(0u64, full))
+  }
+
+  fn hashed(self: &mut Self, text: &[u8], hash: u64) -> Result<u32, AllocError> {
+    if (self.locals.isEmpty()) { return self.intern(text, hash) }
+    const at = self.localOf(text, hash)
+    if (at == NO_ENTRY) { return self.intern(text, hash) }
+    const known = self.localIds.asSlice()[at]
+    if (known != NO_NAME) { return .Ok(known) }
+    const id = try self.qualified(text)
+    self.localIds.asMutSlice()[at] = id
+    return .Ok(id)
+  }
+
+  // As `intern`, for a name in the unit that is being added.
+  fn named(self: &mut Self, text: &[u8]) -> Result<u32, AllocError> {
+    if (text.len == 0) { return .Ok(NO_NAME) }
+    return self.hashed(text, InternIndex.hashBytes(0u64, text))
+  }
+
+  /// `InternIndex.hashBytes` of each name.
+  pub fn hashes(self: &Self) -> &[u64] { return self.index.allHashes() }
+
+  /// The number of the name `text`, or `NO_NAME` when nothing mentions it.
+  pub fn find(self: &Self, text: &[u8]) -> u32 {
+    const names = self.names.asSlice()
+    var at = self.index.first(InternIndex.hashBytes(0u64, text))
+    while (at != NO_ENTRY) {
+      if (same(names[at], text)) { return @cast<u32>(at) }
+      at = self.index.after(at)
+    }
+    return NO_NAME
+  }
+
+  /// Until the next call, `locals` belong to the units being added: other units can have different
+  /// symbols of these names, so each gets `prefix` in front.
+  pub fn startUnit(self: &mut Self, locals: []const str, prefix: &[u8]) -> Result<bool, AllocError> {
+    self.locals.clear()
+    if (locals.len == 0) { return .Ok(true) }
+    self.localIndex = try InternIndex.withCapacity(self._alloc, locals.len)
+    // Names that say their module are never changed. A unit that has no others needs no lookups.
+    var i: usize = 0
+    while (i < locals.len && startsWith(locals[i], "__silk_u_")) { i++ }
+    if (i == locals.len) { return .Ok(true) }
+    for (i = 0; i < locals.len; i++) {
+      _ = try self.localIndex.record(InternIndex.hashBytes(0u64, locals[i]))
+      try self.locals.push(locals[i])
+    }
+    self.localIds.clear()
+    try self.localIds.pushRepeated(NO_NAME, locals.len)
+    self.prefix.clear()
+    return self.prefix.pushBytes(prefix)
+  }
+
+  /// What is added from now on belongs to no unit.
+  pub fn endUnit(self: &mut Self) { self.locals.clear() }
+
+  fn hide(self: &mut Self, id: u32) {
+    if (id != NO_NAME) { self.states.asMutSlice()[id].hidden = true }
+  }
+
+  fn idOf(self: &Self, number: u64) -> u32 {
+    const ids = self.frameIds.asSlice()
+    return number < @cast<u64>(ids.len) ? ids[@cast<usize>(number)] : NO_NAME
+  }
+
+  // Decides between the definitions of the link input that starts at `firstFunction` and `firstObject`
+  // and those before it. Of two definitions of a name, the one its input lists as weak gives way; of two
+  // weak ones, the later. Zeroed weak objects, as `-fcommon` makes them, get the largest size and
+  // alignment of all. A name stays weak only while no strong definition of it has come.
+  fn settle(self: &mut Self, firstFunction: usize, firstObject: usize, weakFunctions: &[u32], weakObjects: &[u32]) -> Result<bool, AllocError> {
+    var states = self.states.asMutSlice()
+    var functions = self.functions.asMutSlice()
+    var objects = self.objects.asMutSlice()
+    self.inputs++
+    const input = self.inputs
+    if (weakFunctions.len != 0) { self.hasWeakFunctions = true }
+    for (var i: usize = 0; i < weakFunctions.len; i++) {
+      var state = &mut states[weakFunctions[i]]
+      state.weakFunctionIn = input
+      if (state.function != NOT_THERE || state.weakFunction) { continue }
+      state.weakFunction = true
+      try self.weakFunctions.push(weakFunctions[i])
+    }
+    for (var i = firstFunction; i < functions.len; i++) {
+      var state = &mut states[functions[i].symbol]
+      const isWeak = state.weakFunctionIn == input
+      if (state.function != NOT_THERE) {
+        if (isWeak) { functions[i].dropped = true }
+        if (isWeak || !state.weakFunction) { continue }
+        functions[state.function].dropped = true
+      }
+      state.function = @cast<u32>(i)
+      if (!isWeak) { state.weakFunction = false }
+    }
+    for (var i: usize = 0; i < weakObjects.len; i++) {
+      var state = &mut states[weakObjects[i]]
+      state.weakObjectIn = input
+      if (state.object != NOT_THERE || state.weakObject) { continue }
+      state.weakObject = true
+      try self.weakObjects.push(weakObjects[i])
+    }
+    for (var i = firstObject; i < objects.len; i++) {
+      var state = &mut states[objects[i].symbol]
+      const isWeak = state.weakObjectIn == input
+      if (state.object != NOT_THERE) {
+        if (isWeak) {
+          const given = objects[i]
+          objects[i].dropped = true
+          var kept = &mut objects[state.object]
+          if (state.weakObject && kept.image.len < given.image.len && isZeroed(kept) && isZeroed(&given)) { kept.image = given.image }
+          if (kept.alignment < given.alignment) { kept.alignment = given.alignment }
+        }
+        if (isWeak || !state.weakObject) { continue }
+        objects[state.object].dropped = true
+      }
+      state.object = @cast<u32>(i)
+      if (!isWeak) { state.weakObject = false }
+    }
+    return .Ok(true)
+  }
+
+  /// Adds whole frames, one link input after another. Returns false when `bytes` are not that.
+  pub fn addEncoded(self: &mut Self, bytes: &[u8]) -> Result<bool, AllocError> {
+    var at: usize = 0
+    while (at < bytes.len) {
+      const size = x86_object.frameLength(bytes, at)
+      if (size == 0) { return .Ok(false) }
+      const frame = bytes[at..at + size]
+      var names = replace(&mut self.frameNames, Vec<FrameName>.new(self._alloc))
+      if (!(try x86_object.readNames(frame, &mut names))) { return .Ok(false) }
+      self.frameIds.clear()
+      try self.frameIds.push(NO_NAME)
+      for (var i: usize = 1; i < names.len(); i++) {
+        const name = names.asSlice()[i]
+        const id = try self.hashed(frame[@cast<usize>(name.start)..@cast<usize>(name.end)], name.hash)
+        try self.frameIds.push(id)
+      }
+      self.frameNames = names
+      const end = @cast<usize>(readU32Le(frame, 8))
+      var reader: FrameReader = { .bytes = frame[..end], .at = FRAME_HEADER }
+      const firstFunction = self.functions.len()
+      const firstObject = self.objects.len()
+      var weakFunctions = Vec<u32>.new(self._alloc)
+      var weakObjects = Vec<u32>.new(self._alloc)
+      while (reader.at < end) {
+        const tag = reader.byte()
+        if (tag == x86_object.TAG_FUNCTION) {
+          try self.readFunction(frame, &mut reader)
+        } else if (tag == x86_object.TAG_OBJECT) {
+          try self.readObject(&mut reader)
+        } else if (tag == x86_object.TAG_WEAK_FUNCTION) {
+          try weakFunctions.push(self.idOf(reader.number()))
+        } else if (tag == x86_object.TAG_WEAK_OBJECT) {
+          try weakObjects.push(self.idOf(reader.number()))
+        } else if (tag == x86_object.TAG_REFUSED) {
+          try self.refused.push(reader.text())
+        } else if (tag == x86_object.TAG_HIDDEN) {
+          const id = self.idOf(reader.number())
+          self.hide(id)
+        } else if (tag == x86_object.TAG_DECLARED_OBJECT || tag == x86_object.TAG_PROTECTED) {
+          _ = reader.number()
+        } else {
+          return .Ok(false)
+        }
+      }
+      try self.settle(firstFunction, firstObject, weakFunctions.asSlice(), weakObjects.asSlice())
+      at += size
+    }
+    return .Ok(true)
+  }
+
+  fn readFunction(self: &mut Self, frame: &[u8], reader: &mut FrameReader) -> Result<bool, AllocError> {
+    const symbol = reader.number()
+    const exported = reader.number()
+    const own = self.idOf(symbol)
+    const ownText = x86_object.nameText(frame, self.frameNames.asSlice(), symbol)
+    const exportedText = x86_object.nameText(frame, self.frameNames.asSlice(), exported)
+    // A function that only its unit knows has no second name.
+    const isRenamed = own != NO_NAME && self.names.asSlice()[own].len != ownText.len
+    const code = reader.text()
+    const encoded = x86_object.skipRelocations(reader.bytes, &mut reader.at)
+    const relocs = reader.bytes[encoded.start..reader.at]
+    const firstUse = self.uses.len()
+    const useCount = @cast<usize>(reader.number())
+    for (var i: usize = 0; i < useCount && reader.at < reader.bytes.len; i++) {
+      const use = self.idOf(reader.number())
+      try self.uses.push(use)
+    }
+    const rodata = reader.text()
+    const firstJump = self.jumps.len()
+    const jumpCount = @cast<usize>(reader.number())
+    for (var i: usize = 0; i < jumpCount && reader.at < reader.bytes.len; i++) {
+      const rodataOffset = @cast<usize>(reader.number())
+      const tableOffset = @cast<usize>(reader.number())
+      try self.jumps.push(RodataJumpEntry {
+        .rodataOffset = rodataOffset, .tableOffset = tableOffset, .targetCodeOffset = @cast<usize>(reader.number()),
+      })
+    }
+    const flags = reader.byte()
+    const pushRbpEnd = reader.byte()
+    const movRbpEnd = reader.byte()
+    const savesEnd = reader.byte()
+    const subRspEnd = reader.byte()
+    const savedCalleeMask = reader.number()
+    const framelessCfaOffset = @cast<u32>(reader.number())
+    const locationCount = @cast<u32>(reader.number())
+    const locations = reader.text()
+    return self.functions.push(ViewFunction {
+      .code = code,
+      .rodata = rodata,
+      .locations = locations,
+      .locationCount = locationCount,
+      .symbol = own,
+      .exported = isRenamed ? NO_NAME : self.idOf(exported),
+      .relocs = relocs,
+      .relocCount = @cast<u32>(encoded.count),
+      .uses = Span {
+        .start = @cast<u32>(firstUse), .count = @cast<u32>(self.uses.len() - firstUse)
+      },
+      .jumps = Span {
+        .start = @cast<u32>(firstJump), .count = @cast<u32>(self.jumps.len() - firstJump)
+      },
+      .unwind = UnwindInfo {
+        .hasFramePointer = (flags & 1) != 0,
+        .pushRbpEnd = pushRbpEnd,
+        .movRbpEnd = movRbpEnd,
+        .savedCalleeMask = savedCalleeMask,
+        .savesEnd = savesEnd,
+        .framelessCfaOffset = framelessCfaOffset,
+        .subRspEnd = subRspEnd,
+      },
+      .align64 = (flags & 2) != 0,
+      .root = staysWithoutCaller(ownText, exportedText),
+      .dropped = false,
+    })
+  }
+
+  fn readObject(self: &mut Self, reader: &mut FrameReader) -> Result<bool, AllocError> {
+    const own = self.idOf(reader.number())
+    const alignment = reader.number()
+    const image = reader.text()
+    const flags = reader.byte()
+    const first = self.pointers.len()
+    const count = @cast<usize>(reader.number())
+    for (var i: usize = 0; i < count && reader.at < reader.bytes.len; i++) {
+      const offset = reader.number()
+      const name = self.idOf(reader.number())
+      const addend = reader.number()
+      _ = reader.number()
+      try self.pointers.push(ViewPointer { .addend = addend, .offset = offset, .name = name })
+    }
+    return self.objects.push(ViewObject {
+      .image = image,
+      .alignment = alignment,
+      .symbol = own,
+      .pointers = Span {
+        .start = @cast<u32>(first), .count = @cast<u32>(self.pointers.len() - first)
+      },
+      .framed = (flags & 1) != 0,
+      .local = (flags & 2) != 0,
+      .readonly = (flags & 4) != 0,
+      .seen = (flags & 8) != 0,
+      .initializer = (flags & 16) != 0,
+      .dropped = false,
+    })
+  }
+
+  /// Adds a link input that is not encoded yet.
+  pub fn addFragment(self: &mut Self, fragment: &Fragment) -> Result<bool, AllocError> {
+    var frame = try fragment.encode()
+    try self.addEncoded(frame.asBytes())
+    return self.kept.push(frame)
+  }
+
+  /// Adds the debug sections of the unit that `startUnit` was called for, as `DwarfUnit.pack` made them.
+  pub fn addDebug(self: &mut Self, packed: &[u8]) -> Result<bool, AllocError> {
+    const unit = match PackedDebug.read(packed) { .Some(u) => u, .None => { return .Ok(false) } }
+    const first = self.debugNames.len()
+    try self.debugNames.reserve(unit.count)
+    for (var i: usize = 0; i < unit.count; i++) {
+      const symbol = unit.symbol(i)
+      const name = try self.named(symbol)
+      try self.debugNames.push(DebugName {
+        .name = name, .renamed = name != NO_NAME && self.names.asSlice()[name].len != symbol.len
+      })
+    }
+    return self.debug.push(ViewDebug {
+      .packed = packed, .names = Span { .start = @cast<u32>(first), .count = @cast<u32>(unit.count) }
+    })
+  }
+
+  /// Whether a function or an object of the link refers to `name`.
+  pub fn isUsed(self: &Self, name: &[u8]) -> bool {
+    const id = self.find(name)
+    if (id == NO_NAME) { return false }
+    const functions = self.functions.asSlice()
+    const uses = self.uses.asSlice()
+    for (var i: usize = 0; i < functions.len; i++) {
+      if (functions[i].dropped) { continue }
+      const first = @cast<usize>(functions[i].uses.start)
+      for (var u = first; u < first + @cast<usize>(functions[i].uses.count); u++) {
+        if (uses[u] == id) { return true }
+      }
+    }
+    const objects = self.objects.asSlice()
+    const pointers = self.pointers.asSlice()
+    for (var i: usize = 0; i < objects.len; i++) {
+      if (objects[i].dropped) { continue }
+      const first = @cast<usize>(objects[i].pointers.start)
+      for (var p = first; p < first + @cast<usize>(objects[i].pointers.count); p++) {
+        if (pointers[p].name == id) { return true }
+      }
+    }
+    return false
+  }
+
+  /// Whether a function of the link is called `name`.
+  pub fn hasFunction(self: &Self, name: &[u8]) -> bool {
+    const id = self.find(name)
+    if (id == NO_NAME) { return false }
+    const at = self.states.asSlice()[id].function
+    return at != NOT_THERE && !self.functions.asSlice()[at].dropped
+  }
+
+  pub fn isWeakFunction(self: &Self, name: u32) -> bool { return self.states.asSlice()[name].weakFunction }
+  pub fn isWeakObject(self: &Self, name: u32) -> bool { return self.states.asSlice()[name].weakObject }
+  pub fn isHidden(self: &Self, name: u32) -> bool { return self.states.asSlice()[name].hidden }
+
+  /// Drops the functions of a closed, hosted executable that neither `main`, a function that stays
+  /// without callers (`ViewFunction.root`) nor an object reaches. Every object stays, and so what they
+  /// point at: callbacks, tables of functions, the tests of a test program.
+  pub fn prune(self: &mut Self) -> Result<bool, AllocError> {
+    const entry = self.find("main")
+    var functions = self.functions.asMutSlice()
+    const states = self.states.asSlice()
+    if (self.hasWeakFunctions || functions.len < 2 || entry == NO_NAME || states[entry].function == NOT_THERE) { return .Ok(false) }
+    var marked = try Vec<bool>.zeroed(self._alloc, functions.len)
+    var live = marked.asMutSlice()
+    var work = try Vec<u32>.withCapacity(self._alloc, functions.len)
+    var count: usize = 0
+    for (var i: usize = 0; i < functions.len; i++) {
+      if (functions[i].dropped) { continue }
+      count++
+      // Leave a name that has two definitions to the linker.
+      if (@cast<usize>(states[functions[i].symbol].function) != i) { return .Ok(false) }
+      if (functions[i].root || functions[i].symbol == entry) {
+        live[i] = true
+        try work.push(@cast<u32>(i))
+      }
+    }
+    const objects = self.objects.asSlice()
+    const pointers = self.pointers.asSlice()
+    for (var i: usize = 0; i < objects.len; i++) {
+      if (objects[i].dropped) { continue }
+      if (objects[i].seen) { return .Ok(false) }
+      const first = @cast<usize>(objects[i].pointers.start)
+      for (var p = first; p < first + @cast<usize>(objects[i].pointers.count); p++) {
+        if (pointers[p].name == NO_NAME) { continue }
+        const at = states[pointers[p].name].function
+        if (at != NOT_THERE && !live[at]) {
+          live[at] = true
+          try work.push(at)
+        }
+      }
+    }
+    // A function lists every name outside it that its code mentions.
+    const uses = self.uses.asSlice()
+    while let .Some(next) = work.pop() {
+      const first = @cast<usize>(functions[next].uses.start)
+      for (var u = first; u < first + @cast<usize>(functions[next].uses.count); u++) {
+        if (uses[u] == NO_NAME) { continue }
+        const at = states[uses[u]].function
+        if (at != NOT_THERE && !live[at]) {
+          live[at] = true
+          try work.push(at)
+        }
+      }
+    }
+    for (var i: usize = 0; i < functions.len; i++) {
+      if (!live[i]) { functions[i].dropped = true }
+    }
+    return .Ok(count > 1)
+  }
+
+  // What two functions must have in common to be one, but for the names they refer to.
+  fn contentHash(self: &Self, f: &ViewFunction) -> u64 {
+    var h = InternIndex.hashBytes(0u64, f.code)
+    h = InternIndex.hashBytes(h, f.rodata)
+    h = InternIndex.hashBytes(h, f.locations)
+    h = combineHash(h, f.unwind.savedCalleeMask)
+    h = combineHash(h, @cast<u64>(f.jumps.count))
+    for (var i: usize = 0; i < @cast<usize>(f.relocCount); i++) {
+      const r = x86_object.relocationAt(f.relocs, @cast<usize>(f.relocCount), i)
+      h = combineHash(h, (@cast<u64>(r.offset) << 3) | kindNumber(r.kind))
+      h = combineHash(h, @cast<u64>(r.addend))
+    }
+    return h
+  }
+
+  /// The name that relocation `r` of `f` refers to, or `NO_NAME` for the function's own constants.
+  pub fn targetOf(self: &Self, f: &ViewFunction, r: &Relocation) -> u32 {
+    if (r.kind == RelocationKind.LocalRodataPc32 || r.target >= @cast<usize>(f.uses.count)) { return NO_NAME }
+    return self.uses.asSlice()[@cast<usize>(f.uses.start) + r.target]
+  }
+
+  // The function that a reference of `f` to `name` means, as a name, given the functions in place of others.
+  fn stands(self: &Self, f: &ViewFunction, name: u32, canonical: &[u32]) -> u32 {
+    if (name == NO_NAME) { return name }
+    // Two functions that call themselves are alike.
+    if (name == f.symbol) { return NO_NAME - 1 }
+    const at = self.states.asSlice()[name].function
+    if (at == NOT_THERE) { return name }
+    return self.functions.asSlice()[canonical[at]].symbol
+  }
+
+  fn roundHash(self: &Self, f: &ViewFunction, content: u64, canonical: &[u32]) -> u64 {
+    var h = content
+    for (var i: usize = 0; i < @cast<usize>(f.relocCount); i++) {
+      const r = x86_object.relocationAt(f.relocs, @cast<usize>(f.relocCount), i)
+      h = combineHash(h, @cast<u64>(self.stands(f, self.targetOf(f, &r), canonical)))
+    }
+    return h
+  }
+
+  fn isEqual(self: &Self, left: &ViewFunction, right: &ViewFunction, canonical: &[u32]) -> bool {
+    const u = &left.unwind
+    const v = &right.unwind
+    if (u.hasFramePointer != v.hasFramePointer || u.pushRbpEnd != v.pushRbpEnd || u.movRbpEnd != v.movRbpEnd
+      || u.savedCalleeMask != v.savedCalleeMask || u.savesEnd != v.savesEnd || left.jumps.count != right.jumps.count
+      || left.relocCount != right.relocCount || left.locationCount != right.locationCount) { return false }
+    if (!same(left.code, right.code) || !same(left.rodata, right.rodata) || !same(left.locations, right.locations)) { return false }
+    const jumps = self.jumps.asSlice()
+    for (var i: u32 = 0; i < left.jumps.count; i++) {
+      const j = jumps[left.jumps.start + i]
+      const k = jumps[right.jumps.start + i]
+      if (j.rodataOffset != k.rodataOffset || j.tableOffset != k.tableOffset || j.targetCodeOffset != k.targetCodeOffset) { return false }
+    }
+    for (var i: usize = 0; i < @cast<usize>(left.relocCount); i++) {
+      const r = x86_object.relocationAt(left.relocs, @cast<usize>(left.relocCount), i)
+      const s = x86_object.relocationAt(right.relocs, @cast<usize>(right.relocCount), i)
+      if (r.offset != s.offset || r.addend != s.addend || kindNumber(r.kind) != kindNumber(s.kind)
+        || self.stands(left, self.targetOf(left, &r), canonical) != self.stands(right, self.targetOf(right, &s), canonical)) { return false }
+    }
+    return true
+  }
+
+  /// Leaves one of each set of equal functions whose names say only what is in them, and nothing else
+  /// about them. `meaning` then has the names in place of the others'.
+  pub fn fold(self: &mut Self) -> Result<bool, AllocError> {
+    const functions = self.functions.asSlice()
+    var candidates = Vec<u32>.new(self._alloc)
+    const names = self.names.asSlice()
+    for (var i: usize = 0; i < functions.len; i++) {
+      if (!functions[i].dropped && functions[i].exported == NO_NAME && Bitcode.isContentSymbol(names[functions[i].symbol])) {
+        try candidates.push(@cast<u32>(i))
+      }
+    }
+    if (candidates.len() < 2) { return .Ok(false) }
+    var contents = try Vec<u64>.withCapacity(self._alloc, candidates.len())
+    for (var c: usize = 0; c < candidates.len(); c++) { try contents.push(self.contentHash(&functions[candidates.asSlice()[c]])) }
+    var canonical = try Vec<u32>.withCapacity(self._alloc, functions.len)
+    for (var i: usize = 0; i < functions.len; i++) { try canonical.push(@cast<u32>(i)) }
+    var place = canonical.asMutSlice()
+    var folded = false
+    // Functions that call equal functions become equal in the next round.
+    for (var round: usize = 0; round < FOLD_ROUNDS; round++) {
+      var merged = false
+      var index = try InternIndex.withCapacity(self._alloc, candidates.len())
+      var items = try Vec<u32>.withCapacity(self._alloc, candidates.len())
+      for (var c: usize = 0; c < candidates.len(); c++) {
+        const i = candidates.asSlice()[c]
+        if (place[i] != i) { continue }
+        const f = &functions[i]
+        const h = self.roundHash(f, contents.asSlice()[c], place)
+        var at = index.first(h)
+        while (at != NO_ENTRY && !self.isEqual(&functions[items.asSlice()[at]], f, place)) { at = index.after(at) }
+        if (at != NO_ENTRY) {
+          place[i] = place[items.asSlice()[at]]
+          merged = true
+          continue
+        }
+        _ = try index.record(h)
+        try items.push(i)
+      }
+      if (!merged) { break }
+      folded = true
+      for (var c: usize = 0; c < candidates.len(); c++) {
+        const i = candidates.asSlice()[c]
+        while (place[place[i]] != place[i]) { place[i] = place[place[i]] }
+      }
+    }
+    if (!folded) { return .Ok(false) }
+    var meaning = self.meaning.asMutSlice()
+    var all = self.functions.asMutSlice()
+    for (var c: usize = 0; c < candidates.len(); c++) {
+      const i = candidates.asSlice()[c]
+      if (place[i] == i) { continue }
+      all[i].dropped = true
+      if (meaning[all[i].symbol] == all[i].symbol) { meaning[all[i].symbol] = all[place[i]].symbol }
+    }
+    return .Ok(true)
+  }
+
+  /// A digest of a function, for noticing that it changed.
+  pub fn functionDigest(self: &Self, f: &ViewFunction) -> ContentHash {
+    const names = self.names.asSlice()
+    var st = ContentHash.stream()
+    ContentHash.append(&mut st, names[f.symbol])
+    ContentHash.appendWord(&mut st, 0u64, 1)
+    if (f.exported != NO_NAME) { ContentHash.append(&mut st, names[f.exported]) }
+    ContentHash.appendWord(&mut st, @cast<u64>(f.code.len), 8)
+    ContentHash.append(&mut st, f.code)
+    ContentHash.appendWord(&mut st, @cast<u64>(f.rodata.len), 8)
+    ContentHash.append(&mut st, f.rodata)
+    ContentHash.appendWord(&mut st, @cast<u64>(f.relocCount), 8)
+    for (var i: usize = 0; i < @cast<usize>(f.relocCount); i++) {
+      const r = x86_object.relocationAt(f.relocs, @cast<usize>(f.relocCount), i)
+      const target = self.targetOf(f, &r)
+      ContentHash.appendWord(&mut st, (@cast<u64>(r.offset) << 3) | kindNumber(r.kind), 8)
+      ContentHash.appendWord(&mut st, @cast<u64>(r.addend), 8)
+      if (target != NO_NAME) { ContentHash.append(&mut st, names[self.meaning.asSlice()[target]]) }
+      ContentHash.appendWord(&mut st, 0u64, 1)
+    }
+    ContentHash.appendWord(&mut st, @cast<u64>(f.jumps.count), 8)
+    const jumps = self.jumps.asSlice()
+    for (var i: u32 = 0; i < f.jumps.count; i++) {
+      const j = jumps[f.jumps.start + i]
+      ContentHash.appendWord(&mut st, @cast<u64>(j.rodataOffset), 8)
+      ContentHash.appendWord(&mut st, @cast<u64>(j.tableOffset), 8)
+      ContentHash.appendWord(&mut st, @cast<u64>(j.targetCodeOffset), 8)
+    }
+    ContentHash.appendWord(&mut st, (f.unwind.hasFramePointer ? 1u64 : 0u64) | (f.align64 ? 2u64 : 0u64), 1)
+    ContentHash.appendWord(&mut st, @cast<u64>(f.unwind.pushRbpEnd), 1)
+    ContentHash.appendWord(&mut st, @cast<u64>(f.unwind.movRbpEnd), 1)
+    ContentHash.appendWord(&mut st, f.unwind.savedCalleeMask, 8)
+    ContentHash.appendWord(&mut st, @cast<u64>(f.unwind.savesEnd), 1)
+    ContentHash.appendWord(&mut st, @cast<u64>(f.unwind.framelessCfaOffset), 4)
+    ContentHash.appendWord(&mut st, @cast<u64>(f.unwind.subRspEnd), 1)
+    return ContentHash.finish(st)
+  }
+
+  /// A digest of an object, for noticing that it changed.
+  pub fn objectDigest(self: &Self, o: &ViewObject) -> ContentHash {
+    const names = self.names.asSlice()
+    var st = ContentHash.stream()
+    ContentHash.append(&mut st, names[o.symbol])
+    ContentHash.appendWord(&mut st, o.alignment, 8)
+    const flags = (o.framed ? 1u64 : 0u64) | (o.local ? 2u64 : 0u64) | (o.readonly ? 4u64 : 0u64)
+    | (o.seen ? 8u64 : 0u64) | (o.initializer ? 16u64 : 0u64)
+    ContentHash.appendWord(&mut st, flags, 1)
+    ContentHash.appendWord(&mut st, @cast<u64>(o.image.len), 8)
+    ContentHash.append(&mut st, o.image)
+    ContentHash.appendWord(&mut st, @cast<u64>(o.pointers.count), 8)
+    const pointers = self.pointers.asSlice()
+    for (var i: u32 = 0; i < o.pointers.count; i++) {
+      const p = &pointers[o.pointers.start + i]
+      ContentHash.appendWord(&mut st, p.offset, 8)
+      ContentHash.appendWord(&mut st, p.addend, 8)
+      if (p.name != NO_NAME) { ContentHash.append(&mut st, names[self.meaning.asSlice()[p.name]]) }
+      ContentHash.appendWord(&mut st, 0u64, 1)
+    }
+    return ContentHash.finish(st)
+  }
+}
+
+test "backend.x86_view keeps the definitions that a link keeps" {
+  var a = testAlloc()
+  var table = FragmentTable.new(a)
+  var first = Fragment.new(a)
+  _ = expectOk(first.functions.push(expectOk(x86_object.jumpThunk(a, "main", "chosen"))))
+  _ = expectOk(first.functions.push(expectOk(x86_object.jumpThunk(a, "chosen", "early"))))
+  _ = expectOk(first.weakFunctions.push(expectOk(ByteBuf.fromStr(a, "chosen"))))
+  var second = Fragment.new(a)
+  _ = expectOk(second.functions.push(expectOk(x86_object.jumpThunk(a, "chosen", "late"))))
+  _ = expectOk(second.functions.push(expectOk(x86_object.jumpThunk(a, "silk_9", "own"))))
+  var encoded = expectOk(second.encode())
+  expectTrue(expectOk(table.addFragment(&first)))
+  const locals: [1]str = { "own" }
+  _ = expectOk(table.startUnit(locals[..], "__c_u1_"))
+  expectTrue(expectOk(table.addEncoded(encoded.asBytes())))
+  const functions = table.functions.asSlice()
+  expectEqual(functions.len, 4usize)
+  // The strong definition replaces the weak one, and nothing calls the last.
+  expectTrue(functions[1].dropped && !functions[2].dropped)
+  expectFalse(table.isWeakFunction(table.find("chosen")))
+  expectTrue(table.isUsed("__c_u1_own") && !table.isUsed("own") && table.isUsed("late"))
+  expectFalse(functions[3].root)
+  expectFalse(expectOk(table.addEncoded(encoded.asBytes()[..encoded.len() - 1])))
+}
+
+test "backend.x86_view folds functions that only differ in names of equal functions" {
+  var a = testAlloc()
+  var table = FragmentTable.new(a)
+  var fragment = Fragment.new(a)
+  const names: [4]str = {
+    "silkc_0123456789abcdef0123456789abcde0", "silkc_0123456789abcdef0123456789abcde1",
+    "silkc_0123456789abcdef0123456789abcde2", "silkc_0123456789abcdef0123456789abcde3",
+  }
+  _ = expectOk(fragment.functions.push(expectOk(x86_object.jumpThunk(a, names[0], names[2]))))
+  _ = expectOk(fragment.functions.push(expectOk(x86_object.jumpThunk(a, names[1], names[3]))))
+  _ = expectOk(fragment.functions.push(expectOk(x86_object.jumpThunk(a, names[2], "leaf"))))
+  _ = expectOk(fragment.functions.push(expectOk(x86_object.jumpThunk(a, names[3], "leaf"))))
+  for (var i: usize = 0; i < 4; i++) { fragment.functions.asMutSlice()[i].exported.clear() }
+  _ = expectOk(table.addFragment(&fragment))
+  expectTrue(expectOk(table.fold()))
+  const functions = table.functions.asSlice()
+  expectTrue(!functions[0].dropped && functions[1].dropped && !functions[2].dropped && functions[3].dropped)
+  expectEqual(table.meaning.asSlice()[table.find(names[1])], table.find(names[0]))
+}

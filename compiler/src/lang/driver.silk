@@ -4,6 +4,7 @@ import backend.ssa_data { DataObject, LoweredFunction }
 import backend.ssa_pipeline { Level }
 import backend.wasm_inline as WI
 import backend.x86_frame as x86_frame
+import backend.x86_object as x86_object
 import c.disk_cache { CommittedIndex, Key128, RetentionPolicy, StagedDiskRecords }
 import c.driver as CDriver
 import c.embed { EmbedPool }
@@ -20,10 +21,15 @@ import c.preprocessor { PpSession, PreprocessedUnit, SearchPaths }
 import c.standard { CStandard, LanguageMode }
 import c.target_link as TL
 import c.target_link { LinkOutcome, TargetTools }
+import driver.host_rename as host_rename
 import driver.host_rename { publishExecutable }
+import driver.elf_units { ElfUnits }
 import driver.worker_group { WorkerContext, runWorkers }
 import driver.worker_stack { PARSER_STACK_BYTES }
 import driver.codegen_cache as codegen_cache
+import driver.elf_lines as elf_lines
+import driver.llvm_units as llvm_units
+import driver.llvm_units { LlvmDivision, LlvmUnit }
 import driver.native_link_input as NLI
 import driver.native_link_input { Linkage as NativeLinkage, NativeLinkInput }
 import driver.object_demand { neededByObjects }
@@ -91,6 +97,7 @@ import std.collections.vec { Vec }
 import std.fs as fs
 import std.io as io
 import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.arena as Arena
 import std.mem.general { makeGeneralAllocator }
 import std.mem.layout { AllocError }
 import std.mem.ops { Ordering as SortOrder, replace, swap }
@@ -230,9 +237,9 @@ fn readFileBytes(a: AllocRef, pathBytes: &[u8]) -> Result<Option<ByteBuf>, Alloc
   }
 }
 
-fn writeFileBytes(a: AllocRef, pathBytes: &[u8], content: &[u8]) -> Result<bool, AllocError> {
+fn writeOutput(a: AllocRef, pathBytes: &[u8], content: &[u8]) -> Result<bool, AllocError> {
   var pBuf = try ByteBuf.fromSlice(a, pathBytes)
-  return match fs.writeFile(a, pBuf.asStr(), content) {
+  return match host_rename.writeOutput(a, pBuf.asStr(), content) {
     .Ok(_) => .Ok(true),
     .Err(fe) => {
       if (fe == FsError.AllocFailed) {
@@ -816,6 +823,21 @@ fn linkCrossTargetExecutable(
   return .Ok(.None)
 }
 
+// What goes before the local names of unit `ui` when a program has several units.
+fn localPrefix(a: AllocRef, names: &[ByteBuf], ui: usize) -> Result<ByteBuf, AllocError> {
+  const name: &[u8] = ui < names.len ? names[ui].asBytes() : ""
+  var again = name.len == 0
+  for (var n: usize = 0; n < names.len && !again; n++) { again = n != ui && sameBytes(names[n].asBytes(), name) }
+  var prefix = try ByteBuf.fromStr(a, "__u_")
+  _ = try appendHexU64(&mut prefix, ContentHash.of(name).high)
+  if (again) {
+    try prefix.push('_')
+    _ = try appendDecimalU32(&mut prefix, @cast<u32>(ui))
+  }
+  try prefix.push('_')
+  return .Ok(prefix)
+}
+
 /// The per-unit `SLKF` fragments of `units` (consuming each unit's SSA).
 fn emitLlvmFragments(
   a: AllocRef,
@@ -911,27 +933,7 @@ fn emitLlvmFragments(
     var emptyName: &[u8] = ""
     var name: &[u8] = (ui < names.len) ? names[ui].asBytes() : emptyName
     var prefix = ByteBuf.new(a)
-    if (prefixed) {
-      var dupName = name.len == 0
-      if (!dupName) {
-        var ni: usize = 0
-        while (ni < names.len) {
-          if (ni != ui && sameBytes(names[ni].asBytes(), name)) {
-            dupName = true
-            break
-          }
-          ni = ni + 1
-        }
-      }
-      var h = ContentHash.of(name)
-      try prefix.pushStr("__u_")
-      _ = try appendHexU64(&mut prefix, h.high)
-      if (dupName) {
-        try prefix.push('_')
-        _ = try appendDecimalU32(&mut prefix, @cast<u32>(ui))
-      }
-      try prefix.push('_')
-    }
+    if (prefixed) { prefix = try localPrefix(a, names, ui) }
     match LLVM.emitUnitFragmentWithSeen(a, fns, objs, units[ui].opt.seenRecords.asSlice(), target, prefix.asBytes(), name, fastSelection, unitLines) {
       .Ok(value) => { _ = try out.push(value) },
       .Err(err) => {
@@ -974,12 +976,18 @@ fn llvmCacheDir(
 fn buildLlvmNativeLinkInputs(
   a: AllocRef,
   objSlice: &[ByteBuf],
+  lineBases: &[Vec<u64>],
   userInputs: &[NativeLinkInput],
 ) -> Result<Vec<NativeLinkInput>, AllocError> {
   var linkInputs = Vec<NativeLinkInput>.new(a)
   var oi: usize = 0
   while (oi < objSlice.len) {
     var objPath = try ByteBuf.fromSlice(a, objSlice[oi].asBytes())
+    if (oi < lineBases.len && !lineBases[oi].isEmpty()) {
+      try linkInputs.push(NativeLinkInput.Movable { .path = objPath, .lines = try Vec<u64>.fromSlice(a, lineBases[oi].asSlice()) })
+      oi = oi + 1
+      continue
+    }
     var member = try ByteBuf.fromStr(a, "unit")
     _ = try appendDecimalU32(&mut member, @cast<u32>(oi))
     try member.pushStr(".o")
@@ -1167,7 +1175,19 @@ fn runLlvmBackend<'a>(
   }
   var nativeActive = try LLVM.nativeBackendActive(a, target, probeOpts)
   var workerCount: usize = (opts.jobs > 0) ? @cast<usize>(opts.jobs) : 4
+  // Keep mutable linker scratch and runtime files beside the output.
+  // Only immutable, content-addressed LLVM objects may cross projects.
+  var objectsDir = ByteBuf.new(a)
+  if (!opts.noDiskCache && Type.isVariant(&opts.cacheDir, .None)) {
+    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, "") {
+      objectsDir = try path_mod.join(a, root.asStr(), "llvm-obj")
+    }
+  }
+  if (objectsDir.isEmpty()) { objectsDir = try cacheDir.clone(a) }
   var jobs = Vec<ModuleCompileJob>.new(a)
+  var divided = Vec<LlvmUnit>.new(a)
+  // By object, where the lines of its functions start.
+  var lineBases = Vec<Vec<u64>>.new(a)
   if (fullLto) {
     if (fragSlice.len > 0) {
       var merged = ByteBuf.new(a)
@@ -1307,7 +1327,49 @@ fn runLlvmBackend<'a>(
         ii = ii + 1
       }
     }
-    var k: usize = 0
+    // Each unit goes through LLVM in several modules, of which the cache has those that did not change.
+    const divides = isLink && nativeActive && !thinLto && !LLVM.isWasm(target)
+    const divideStart = Instant.now()
+    for (var u: usize = 0; divides && u < fragSlice.len; u++) {
+      var about: Option<bitcode_mod.DebugInfo> = .None
+      if (lines && u < unitSlice.len && u < unitNameSlice.len) {
+        about = .Some(try bitcode_mod.DebugInfo.about(
+          a, "silk", build.workingDir, opts.optLevel != CcOptLevel.O0, target.id() == TargetId.X8664UnknownLinuxGnu,
+          unitNameSlice[u].asBytes(), unitSlice[u].opt.llvmFiles.asSlice()
+          ))
+      }
+      // The names have the unit in them already, but those that came with a function of another unit have that one.
+      const prefix = usePrefixed ? try localPrefix(a, unitNameSlice, u) : try ByteBuf.fromStr(a, llvm_units.SHARED_PREFIX)
+      try divided.push(LlvmUnit.make(a, replace(&mut fragSlice[u], ByteBuf.new(a)), about, prefix))
+    }
+    if (divides) {
+      var mo: ModuleOptions = { .optLevel = opts.optLevel, .lto = CcLto.None, .wasmSjlj = false }
+      const identity = try LLVM.moduleIdentity(a, build.tools, target, mo, true)
+      const division: LlvmDivision = {
+        .directory = objectsDir.asStr(), .identity = identity.asBytes(),
+        .inlines = opts.optLevel != CcOptLevel.O0, .movable = target.id() == TargetId.X8664UnknownLinuxGnu,
+        .shareable = false,
+      }
+      try llvm_units.divide(a, &mut divided, &division, workerCount)
+      for (var u: usize = 0; u < divided.len(); u++) {
+        const parts = divided.asMutSlice()[u].parts.asMutSlice()
+        for (var p: usize = 0; p < parts.len; p++) {
+          try jobs.push(ModuleCompileJob {
+            .fragments = replace(&mut parts[p].fragment, ByteBuf.new(a)),
+            .debug = replace(&mut parts[p].debug, ByteBuf.new(a)),
+            .options = mo,
+          })
+        }
+      }
+    }
+    if (divides && opts.trace) {
+      try errOut.pushStr("[3/link] divide (")
+      try errOut.pushU64(Instant.now().since(divideStart).asMs())
+      try errOut.pushStr("ms, ")
+      try errOut.pushU64(@cast<u64>(jobs.len()))
+      try errOut.pushStr(" modules of new units)\n")
+    }
+    var k: usize = divides ? fragSlice.len : 0
     while (k < fragSlice.len) {
       var mo: ModuleOptions = {
         .optLevel = opts.optLevel,
@@ -1342,20 +1404,12 @@ fn runLlvmBackend<'a>(
     }
   }
 
-  // Keep mutable linker scratch and runtime files beside the output.
-  // Only immutable, content-addressed LLVM objects may cross projects.
-  var objectsDir = ByteBuf.new(a)
-  if (!opts.noDiskCache && Type.isVariant(&opts.cacheDir, .None)) {
-    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, "") {
-      objectsDir = try path_mod.join(a, root.asStr(), "llvm-obj")
-    }
-  }
   var objects = match LLVM.compileModulesWithNative(
     a,
     build.tools,
     jobs.asSlice(),
     target,
-    objectsDir.isEmpty() ? cacheDir.asStr() : objectsDir.asStr(),
+    objectsDir.asStr(),
     workerCount,
     nativeActive ? .Some(true) : .None
   ) {
@@ -1369,6 +1423,9 @@ fn runLlvmBackend<'a>(
       try errOut.push('\n')
       return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
     },
+  }
+  if (!divided.isEmpty()) {
+    objects = try llvm_units.gather(a, &mut divided, objectsDir.asStr(), objects.asSlice(), &mut lineBases)
   }
   if (needFiber) {
     match FiberRt.ensureLlvmFiberRtObject(a, build.tools, target, cacheDir.asStr()) {
@@ -1412,7 +1469,7 @@ fn runLlvmBackend<'a>(
             return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
           },
         }
-        if (!(try writeFileBytes(a, dest.asBytes(), objBytes.asBytes()))) {
+        if (!(try writeOutput(a, dest.asBytes(), objBytes.asBytes()))) {
           try errOut.pushStr("silk: failed to write object `")
           try errOut.pushBytes(dest.asBytes())
           try errOut.pushStr("`\n")
@@ -1479,7 +1536,7 @@ fn runLlvmBackend<'a>(
   // In-process native ELF64 link on Linux x86-64; report the original error before any retry.
   const isShared = NLI.inputsHaveMode(build.nativeLinkInputs, NLI.LinkMode.Shared)
   if (target.id() == TargetId.X8664UnknownLinuxGnu && !thinLto && hasMain && isLink && !isShared) {
-    var linkInputs = try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs)
+    var linkInputs = try buildLlvmNativeLinkInputs(a, objSlice, lineBases.asSlice(), build.nativeLinkInputs)
     var noSilkUnits = Vec<CompiledUnit>.new(a)
     // Each module is an object of its own, so this drops the imported modules that inlining left without callers.
     const optimized = opts.optLevel != CcOptLevel.O0
@@ -1518,11 +1575,18 @@ fn runLlvmBackend<'a>(
   }
 
   if (target.id() != TargetId.Aarch64AppleDarwin) {
-    match try linkCrossTargetExecutable(
+    var placed = match try elf_lines.placedCopies(a, objSlice, lineBases.asSlice()) {
+      .Some(v) => v,
+      .None => {
+        try errOut.pushStr("silk: cannot write the objects of the link\n")
+        return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
+      },
+    }
+    const linked = try linkCrossTargetExecutable(
       a,
       target,
       build.tools.clang.asBytes(),
-      objSlice,
+      placed.asSlice(),
       build.nativeLinkInputs,
       anySjlj,
       hasMain,
@@ -1532,7 +1596,9 @@ fn runLlvmBackend<'a>(
       NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()),
       cacheDir.asStr(),
       outPath.asBytes()
-    ) {
+    )
+    elf_lines.removeCopies(a, objSlice, placed.asSlice())
+    match linked {
       .None => {
         return .Ok(CcOutcome { .status = 0, .output = ByteBuf.new(a), .errors = errOut })
       },
@@ -1546,7 +1612,7 @@ fn runLlvmBackend<'a>(
   }
 
   // Direct Mach-O link: the LLVM objects first, then the user's native inputs and libraries.
-  var linkInputs = try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs)
+  var linkInputs = try buildLlvmNativeLinkInputs(a, objSlice, lineBases.asSlice(), build.nativeLinkInputs)
   var noSilkUnits = Vec<CompiledUnit>.new(a)
   var exeBytes = match CU.linkA64HostedExecutable(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.sdkRoot) {
     .Ok(v) => v,
@@ -1833,7 +1899,7 @@ fn emitDirectCompileOutputs(
         outPath = try joinPath(a, workingDir, fName.asBytes())
       }
       if (!sameBytes(outPath.asBytes(), devNull)) {
-        if (!(try writeFileBytes(a, outPath.asBytes(), objBytes.asBytes()))) {
+        if (!(try writeOutput(a, outPath.asBytes(), objBytes.asBytes()))) {
           try errOut.pushStr("silk: failed to write object `")
           try errOut.pushBytes(outPath.asBytes())
           try errOut.pushStr("`\n")
@@ -1853,7 +1919,6 @@ fn emitDirectCompileOutputs(
     outPath = try joinPath(a, workingDir, aOut)
   }
 
-  var withDebug = opts.debugLevel > 0 || CU.hasDebugUnits(compiledUnits.asSlice())
   var cuMut = compiledUnits.asMutSlice()
   var nostdlibFlag: &[u8] = "-nostdlib"
   var nodefaultFlag: &[u8] = "-nodefaultlibs"
@@ -1862,17 +1927,6 @@ fn emitDirectCompileOutputs(
 
   if (!opts.differential && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.Aarch64AppleDarwin) {
     match CU.linkA64HostedExecutableIncremental(a, outPath.asStr(), cuMut, nativeLinkInputs, sdkRootBytes) {
-      .Ok(_) => {},
-      .Err(err) => {
-        if (err.isAlloc()) { return .Err(.OutOfMemory) }
-        try errOut.pushStr("silk: link failed: ")
-        try errOut.pushBytes(err.asBytes())
-        try errOut.push('\n')
-        return .Ok(false)
-      },
-    }
-  } else if (!opts.differential && !withDebug && !NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()) && optLevel.isNone() && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
-    match CU.linkX86ElfExecutableIncremental(a, outPath.asStr(), cuMut, nativeLinkInputs, hosted && !noStdLib) {
       .Ok(_) => {},
       .Err(err) => {
         if (err.isAlloc()) { return .Err(.OutOfMemory) }
@@ -2273,7 +2327,24 @@ fn lookupModPathIndex(idx: &ModPathIndex, path: &[u8]) -> Option<u32> {
   return .None
 }
 
+type ModuleHandle = JoinHandle<bool>
+
+// The threads that compiled modules. They have no work left when the build goes on, and end while
+// it links. Waiting for that comes last, before their allocator goes.
+owned struct Workers { handles: Vec<ModuleHandle> }
+
+impl Drop for Workers {
+  fn drop(self: &mut Self) {
+    while (!self.handles.isEmpty()) {
+      if let .Some(h) = self.handles.pop() { _ = h.join() }
+    }
+  }
+}
+
 owned struct Modules {
+  workers: Workers,
+  // The arena for interfaces from the cache.
+  lender: Option<AllocRef>,
   hasWarnings: bool,
   silkModCount: usize,
   completed: usize,
@@ -2307,6 +2378,8 @@ fn moduleDone(alloc: AllocRef, mods: &mut Modules, reused: bool) {
 
 fn newModules(a: AllocRef) -> Result<Modules, AllocError> {
   return .Ok(Modules {
+    .lender = Option<AllocRef>.None,
+    .workers = Workers { .handles = Vec<ModuleHandle>.new(a) },
     .hasWarnings = false,
     .silkModCount = 0,
     .pathIndex = try newModPathIndex(a, 0),
@@ -2334,6 +2407,8 @@ fn initModulesForGraph(a: AllocRef, graph: &ModuleGraph) -> Result<Modules, Allo
   var zeroKey: Key128 = { .high = 0, .low = 0 }
   var zeroHash: ContentHash = { .high = 0, .low = 0 }
   var mods: Modules = {
+    .lender = Option<AllocRef>.None,
+    .workers = Workers { .handles = Vec<ModuleHandle>.new(a) },
     .hasWarnings = false,
     .silkModCount = n,
     .pathIndex = try newModPathIndex(a, n),
@@ -2385,11 +2460,7 @@ fn ensureInterfaceLoaded(
   if (modId >= mods.silkModCount) {
     return .Ok(false)
   }
-  var parsedOpt: Option<ModuleInterface> = .None
-  if let .Some(raw) = persist.tryGetSilkInterfaceRaw(mods.ifaceKeys.asSlice()[modId]) {
-    parsedOpt = try MI.deserializeInterface(a, raw)
-  }
-  if let .Some(parsed) = parsedOpt {
+  if let .Some(parsed) = try persist.readSilkInterface(a, mods.lender, mods.ifaceKeys.asSlice()[modId]) {
     _ = replace(&mut mods.ifaces.asMutSlice()[modId], parsed)
     mods.ifaceLoaded.asMutSlice()[modId] = true
     return .Ok(true)
@@ -2759,9 +2830,7 @@ fn cacheUnit(
       x86 = try unit.x86Fragment.encode()
       x86Slice = x86.asBytes()
     }
-    if let .Some(du) = &unit.dwarfUnit {
-      dwarf = try du.serialize()
-    }
+    dwarf = try ByteBuf.fromSlice(a, unit.debug.asBytes())
   }
   var tests = try toCachedTestDeclsFromRecords(a, unit.testDecls.asSlice())
   return persist.storeSilkFragment(key, a64Slice, x86Slice, unit.opt.cachedBitcode.asBytes(),
@@ -3009,11 +3078,11 @@ owned struct SilkWorkerUnitResult {
   elapsedMs: u64,
   bodiesHit: u64,
   bodiesBuilt: u64,
+  // For `--trace`: a line for each body that was built.
+  notes: Option<ByteBuf>,
 }
 
 unsafe impl Send for SilkWorkerUnitResult {}
-
-type ModuleHandle = JoinHandle<bool>
 
 // Workers send owned interfaces and completion events. Only the coordinator
 // mutates the ready set, cache and interface table.
@@ -3190,6 +3259,7 @@ fn compileWorkerModule(
   cfg.mixedLink = spec.mixedLink
   cfg.x86Features = spec.x86Features
   body.discardTemplates = !workerPersist.isEnabled() || (cfg.enableInline && !cfg.emitSeenTable)
+  body.explain = spec.traceBorrow
   body.diskOnly = workerPersist.isEnabled() && !cfg.enableInline && !cfg.stagesSsa()
 
   var t = &spec.task
@@ -3326,9 +3396,7 @@ fn compileWorkerModule(
       } else {
         x86Bytes = try compiled.unit.x86Fragment.encode()
       }
-      if let .Some(du) = &compiled.unit.dwarfUnit {
-        dwarfBytes = try du.serialize()
-      }
+      dwarfBytes = try ByteBuf.fromSlice(la, compiled.unit.debug.asBytes())
     }
     static if (!Build.cfg("allocChecks")) {
       if (!spec.streamDirect) {
@@ -3337,7 +3405,7 @@ fn compileWorkerModule(
         var unitOut = CompiledUnit.empty(wa)
         swap(&mut unitOut.x86Fragment, &mut compiled.unit.x86Fragment)
         swap(&mut unitOut.a64Fragment, &mut compiled.unit.a64Fragment)
-        swap(&mut unitOut.dwarfUnit, &mut compiled.unit.dwarfUnit)
+        swap(&mut unitOut.debug, &mut compiled.unit.debug)
         native = .Some(unitOut)
       }
     }
@@ -3382,6 +3450,7 @@ fn compileWorkerModule(
     .elapsedMs = start.elapsed().asMs(),
     .bodiesHit = body.bodiesReplayed,
     .bodiesBuilt = body.bodiesRun,
+    .notes = .Some(try publishWorkerBytes(wa, replace(&mut body.notes, ByteBuf.new(la)))),
   })
 }
 
@@ -3906,6 +3975,7 @@ fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, 
         if (opts.trace || opts.dumpCache) {
           try appendTrace(errors, opts, node.canonicalPath.asBytes(), r.ifaceHash, false,
             r.elapsedMs, r.bodiesHit, r.bodiesBuilt, true)
+          if let .Some(notes) = &r.notes { try errors.pushBytes(notes.asBytes()) }
         }
 
         var tests = try moveCachedTestsToRecords(a, &mut r.testDecls)
@@ -4060,27 +4130,17 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     .available = Condvar.new(),
     .finished = Mutex<Vec<SilkWorkerUnitResult>>.new(try Vec<SilkWorkerUnitResult>.withCapacity(wa, limit)),
   })
-  var handles = try Vec<ModuleHandle>.withCapacity(b.alloc, limit)
-  // Always join outstanding jobs, including on early returns. Tasks
-  // can still hold pointers to published slots on any error path.
-  var outcome = scheduleModules(b, graph, &mut plan, &queue, &pool, &mut handles, encodePerMod, cacheable, mods, persist, errors)
-  // On early exit discard queued work and wait for in-flight jobs.
+  var workers = Workers { .handles = try Vec<ModuleHandle>.withCapacity(b.alloc, limit) }
+  var outcome = scheduleModules(b, graph, &mut plan, &queue, &pool, &mut workers.handles, encodePerMod, cacheable, mods, persist, errors)
+  // On early exit discard queued work and wait for in-flight jobs, which can still hold pointers
+  // to published slots.
   pool.get().close()
-  var joined = true
-  while (!handles.isEmpty()) {
-    if let .Some(h) = handles.pop() {
-      if let .Err(_) = h.join() { joined = false }
-    }
-  }
   if (!(try outcome)) { return .Ok(false) }
-  if (!joined) {
-    try errors.pushStr("silk: worker thread compilation failed\n")
-    return .Ok(false)
-  }
   if (plan.nextLevel != graph.levels.len()) {
     try errors.pushStr("silk: incomplete parallel module graph\n")
     return .Ok(false)
   }
+  mods.workers = workers
   return .Ok(true)
 }
 
@@ -4236,7 +4296,7 @@ fn rawFragmentsDefineSymbol(
   sym: &[u8],
 ) -> Result<bool, AllocError> {
   var isA64 = target.id() == TargetId.Aarch64AppleDarwin
-  var expectedMagic: u32 = isA64 ? 0x34366100u32 : 0x36387800u32
+  var expectedMagic: u32 = isA64 ? 0x34366100u32 : x86_object.FRAGMENT_MAGIC
   var at: usize = 0
   while (at + 8 <= rawFragments.len) {
     if (readLeU32Driver(rawFragments, at) != expectedMagic) {
@@ -4464,7 +4524,6 @@ struct DecodeQueue {
   target: *const CTarget,
   alloc: SyncAllocRef,
   hits: *const bool,
-  debugPositions: *const usize,
   keys: *const Key128,
   units: *CompiledUnit,
   ready: *bool,
@@ -4487,12 +4546,6 @@ fn decodeCachedUnits(worker: WorkerContext) -> bool {
           .Ok(v) => v,
           .Err(_) => { return false },
         }
-        if (q.debugPositions != nullptr) {
-          match CU.prepareDebugUnit(a, &mut unit, q.debugPositions[i]) {
-            .Ok(_) => {},
-            .Err(_) => { return false },
-          }
-        }
         _ = replace(&mut q.units[i], unit)
         q.ready[i] = true
       }
@@ -4501,7 +4554,7 @@ fn decodeCachedUnits(worker: WorkerContext) -> bool {
   return true
 }
 
-fn decodeForLink(b: BuildCtx, order: &[u32], mods: &mut Modules, persist: &PersistCache) -> Result<Vec<bool>, AllocError> {
+fn decodeForLink(b: BuildCtx, mods: &mut Modules, persist: &PersistCache) -> Result<Vec<bool>, AllocError> {
   const count = mods.silkModCount
   if (b.cfg.stagesSsa() || count < 16 || b.opts.jobs == 1) { return .Ok(Vec<bool>.new(b.alloc)) }
   var hits = mods.cachedHit.asSlice()
@@ -4511,16 +4564,6 @@ fn decodeForLink(b: BuildCtx, order: &[u32], mods: &mut Modules, persist: &Persi
   }
   if (n < 16) { return .Ok(Vec<bool>.new(b.alloc)) }
   var ready = try Vec<bool>.zeroed(b.alloc, count)
-  // The merged ELF image uses the position in link order as its local
-  // symbol prefix. Object files retain their original unqualified names.
-  var positions = Vec<usize>.new(b.alloc)
-  if (b.cfg.emitDebug && b.opts.action == CcAction.Link && b.target.id() == TargetId.X8664UnknownLinuxGnu
-    && order.len == count) {
-    positions = try Vec<usize>.zeroed(b.alloc, count)
-    for (var pos = 0usize; pos < order.len; pos++) {
-      positions.asMutSlice()[@cast<usize>(order[pos])] = pos
-    }
-  }
   // Only immutable cache mappings and keys are shared. Each worker writes
   // a unique pair of slots. No vector can move before runWorkers joins.
   unsafe {
@@ -4528,7 +4571,6 @@ fn decodeForLink(b: BuildCtx, order: &[u32], mods: &mut Modules, persist: &Persi
       .next = AtomicUsize.new(0), .count = count,
       .cache = persist, .target = b.target, .alloc = b.workerAlloc,
       .hits = hits.ptr, .keys = mods.fragmentKeys.asSlice().ptr,
-      .debugPositions = positions.isEmpty() ? nullptr : positions.asSlice().ptr,
       .units = mods.silkUnits.asMutSlice().ptr, .ready = ready.asMutSlice().ptr,
     }
     try runWorkers(b.alloc, { .context = @cast<*const void>(&queue) }, &decodeCachedUnits, n, defaultWorkerCount(b.opts))
@@ -4549,7 +4591,7 @@ fn hydrateModulesForLink(
   const a = b.alloc
   const opts = b.opts
   var order = graph.topoOrder.asSlice()
-  var ready = try decodeForLink(b, order, mods, persist)
+  var ready = try decodeForLink(b, mods, persist)
   var nodes = graph.modules.asSlice()
   var oi: usize = 0
   while (oi < order.len) {
@@ -4618,6 +4660,82 @@ fn hydrateModulesForLink(
   return .Ok(true)
 }
 
+// Links a program for x86-64 Linux from what the cache and this build have of each module. Nothing is
+// decoded: the linker reads the code where it is.
+fn linkElfModules(
+  b: BuildCtx,
+  graph: &ModuleGraph,
+  mods: &Modules,
+  persist: &PersistCache,
+  linkInputs: &[NativeLinkInput],
+  errors: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  const a = b.alloc
+  const opts = b.opts
+  const order = graph.topoOrder.asSlice()
+  var linked = ElfUnits.new(a, order.len + mods.cUnits.len() + (opts.isTestBuild ? 1 : 0) > 1 || linkInputs.len > 0)
+  var views = try Vec<Option<SilkFragmentView>>.withCapacity(a, order.len)
+  var bytes: usize = 0
+  for (var i: usize = 0; i < order.len; i++) {
+    const module = @cast<usize>(order[i])
+    var view: Option<SilkFragmentView> = .None
+    if (mods.cachedHit.asSlice()[module]) { view = try persist.tryLoadSilkFragmentView(a, mods.fragmentKeys.asSlice()[module]) }
+    if let .Some(cached) = &view { bytes += cached.encodedX86.len }
+    try views.push(view)
+  }
+  try linked.table.reserve(bytes)
+  for (var i: usize = 0; i < order.len; i++) {
+    const module = @cast<usize>(order[i])
+    if (mods.cachedHit.asSlice()[module]) {
+      if let .Some(cached) = &views.asSlice()[i] {
+        try linked.start(cached.localSymbols.asSlice())
+        if (try linked.table.addEncoded(cached.encodedX86)) {
+          if (cached.encodedDwarf.len > 0) { try linked.table.addDebug(cached.encodedDwarf) }
+          continue
+        }
+      }
+      try errors.pushStr("silk: missing cached fragment for ")
+      try errors.pushBytes(graph.modules.asSlice()[module].canonicalPath.asBytes())
+      try errors.push('\n')
+      return .Ok(false)
+    }
+    const unit = &mods.silkUnits.asSlice()[module]
+    try linked.addUnit(unit.localSymbols.asSlice(), &unit.x86Fragment, unit.debug.asBytes())
+  }
+  for (var i: usize = 0; i < mods.cUnits.len(); i++) {
+    const unit = &mods.cUnits.asSlice()[i]
+    try linked.addUnit(unit.localSymbols.asSlice(), &unit.x86Fragment, unit.debug.asBytes())
+  }
+  var meta = CompiledUnit.empty(a)
+  if (opts.isTestBuild) {
+    const fallback = !linked.table.hasFunction("__silk_test_fail_unhandled")
+    meta = try RT.buildTestMetaUnit(a, mods.tests.asSlice(), b.target, false, fallback)
+    try linked.addUnit(meta.localSymbols.asSlice(), &meta.x86Fragment, meta.debug.asBytes())
+  }
+
+  const linkerArgs = opts.linkerArgs.asSlice()
+  const hasStart = b.hosted && !hasLinkerArg(linkerArgs, "-nostdlib") && !hasLinkerArg(linkerArgs, "-nodefaultlibs")
+  const small = !CU.ssaOptLevel(opts.optLevel).isNone() && linkInputs.len == 0 && linkerArgs.len == 0
+  var program = match CU.linkElfUnits(a, &mut linked, linkInputs, hasStart, NLI.gcSectionsEnabled(linkerArgs), small, defaultWorkerCount(opts)) {
+    .Ok(v) => v,
+    .Err(err) => {
+      if (err.isAlloc()) { return .Err(.OutOfMemory) }
+      try errors.pushStr("silk: link failed: ")
+      try errors.pushBytes(err.asBytes())
+      try errors.push('\n')
+      return .Ok(false)
+    },
+  }
+  var path = try resolvePlannedOutPath(a, opts, b.workingDir)
+  if (!sameBytes(path.asBytes(), "/dev/null") && !(try publishExecutable(a, path.asStr(), program.asBytes()))) {
+    try errors.pushStr("silk: failed to write executable `")
+    try errors.pushBytes(path.asBytes())
+    try errors.pushStr("`\n")
+    return .Ok(false)
+  }
+  return .Ok(true)
+}
+
 fn appendLinkTrace(
   errors: &mut ByteBuf,
   kind: str,
@@ -4674,6 +4792,16 @@ fn linkModules(
     return .Ok(outcome)
   }
 
+  if (b.cfg.backend == CU.UnitBackend.Direct && opts.action == CcAction.Link && b.target.id() == TargetId.X8664UnknownLinuxGnu
+    && !opts.differential) {
+    const ok = try linkElfModules(b, graph, mods, persist, linkInputs.asSlice(), &mut errors)
+    for (var i: usize = 0; i < mods.cachedHit.len(); i++) {
+      if (mods.cachedHit.asSlice()[i]) { persist.counters.fragsHit += 1 }
+    }
+    if (opts.trace && ok) { _ = try appendLinkTrace(&mut errors, "direct", linkStart, compStart, totalStart) }
+    return .Ok(CcOutcome { .status = ok ? 0 : 1, .output = ByteBuf.new(a), .errors = errors })
+  }
+
   var units = Vec<CompiledUnit>.new(a)
   var names = Vec<ByteBuf>.new(a)
   var dirtyUnits = Vec<bool>.new(a)
@@ -4726,7 +4854,7 @@ fn linkModules(
       },
     }
     var path = try resolvePlannedOutPath(a, opts, b.workingDir)
-    if (!sameBytes(path.asBytes(), "/dev/null") && !(try writeFileBytes(a, path.asBytes(), linked.output.asBytes()))) {
+    if (!sameBytes(path.asBytes(), "/dev/null") && !(try writeOutput(a, path.asBytes(), linked.output.asBytes()))) {
       try errors.pushStr("silk: failed to write wasm module\n")
       return .Ok(failBuild(a, errors))
     }
@@ -5080,6 +5208,20 @@ fn buildFreshGraph(
   return .Ok(true)
 }
 
+static buildEndsProcess: bool = false
+
+/// Tells that the process ends after the next build, which then leaves its memory to the system.
+pub fn endAfterBuild() { unsafe { buildEndsProcess = true } }
+
+// Gives up `value` without the work of freeing all that it holds.
+fn leave<T>(value: T) {
+  var held: Option<T> = .Some(value)
+  const none: Option<T> = .None
+  unsafe {
+    _ = @memcpy(@cast<*void>(&mut held), @cast<*const void>(&none), Type.sizeOf<Option<T>>())
+  }
+}
+
 fn compileGraph(
   b: BuildCtx,
   entry: &[u8],
@@ -5096,6 +5238,7 @@ fn compileGraph(
   var output = try noOpOutput(b, entry)
   const allowNoOp = !opts.packages.planOnly && output.len() != 0 && !sameBytes(output.asBytes(), "/dev/null")
   var key = Key128 { .high = 0, .low = 0 }
+  Events.lap("setup")
   if (allowNoOp) {
     key = try noOpKey(b, entry, stdlib.asBytes(), output.asBytes(), tools)
     if (!opts.dumpGraph && !opts.dumpInterface && !opts.dumpCache && !opts.dumpSsa && !opts.dumpLlvm) {
@@ -5120,6 +5263,7 @@ fn compileGraph(
     }
   }
   _ = replace(persist, try openPersistForDriver(a, !opts.noDiskCache, b.cacheDir, b.exePath))
+  Events.lap("open")
   var modePP = PpMode.fromTargetWithFeatures(b.mode, b.target, b.hosted, featuresFromOptions(opts))
   var predefs = match try buildCompilePredefs(a, opts, b.target, b.workingDir, &modePP) {
     .Ok(value) => value,
@@ -5174,8 +5318,12 @@ fn compileGraph(
     try errors.pushBytes(dump.asBytes())
   }
   const compStart = Instant.now()
+  Events.lap("discover")
   Events.phase(a, "compiling")
+  var system = SystemAllocator.new()
+  var arena = try Arena.makeArenaWithCapacity(&mut system, 65536)
   var mods = try initModulesForGraph(a, &discovery.result.graph)
+  mods.lender = .Some(AllocRef.from(&mut arena))
   if (!(try buildGraphUnits(b, &mut discovery, entry, stdlib.asBytes(), predefs.asBytes(), sources, persist, &mut mods, &mut errors))) {
     return .Ok(failBuild(a, errors))
   }
@@ -5193,6 +5341,7 @@ fn compileGraph(
     }
     return .Ok(CcOutcome { .status = 0, .output = packageTable, .errors = errors })
   }
+  Events.lap("compile")
   const canRecord = allowNoOp && persist.isEnabled() && !mods.hasWarnings && !hasCHeaders
   const digest = linkDigest(key, mods.fragmentKeys.asSlice())
   if (canRecord && !anyDirty(mods.dirty.asSlice()) && (try persist.trySilkLinkUnchanged(key, digest, output.asBytes()))) {
@@ -5209,6 +5358,7 @@ fn compileGraph(
   }
   if (opts.action == CcAction.Link) Events.phase(a, "linking")
   var outcome = try linkModules(b, predefs.asBytes(), &discovery.result.graph, tools, objects, &mut mods, &mut fresh, &freshGraph, persist, compStart, totalStart, errors)
+  Events.lap("link")
   if (outcome.status == 0 && canRecord) {
     try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), persist)
   } else if (outcome.status == 0 && Inputs.enabled()) {
@@ -5220,6 +5370,11 @@ fn compileGraph(
     }
   }
   if (outcome.status == 0 && packages.enabled() && !packages.frozen) { outcome.output = packageTable }
+  if (unsafe { buildEndsProcess }) {
+    mods.workers = Workers { .handles = Vec<ModuleHandle>.new(a) }
+    leave(mods)
+    leave(discovery)
+  }
   return .Ok(outcome)
 }
 
@@ -5404,7 +5559,10 @@ fn runSilkCompileCommand(
     return .Ok(outcome)
   }
   var outcome = try compileGraph(build, entry.asBytes(), sources.asSlice(), objects.asSlice(), tools, &mut persist)
+  Events.lap("record")
   try persist.flush()
+  Events.lap("store")
+  if (opts.trace) { _ = try Events.writeLaps(&mut outcome.errors) }
   return .Ok(outcome)
 }
 
