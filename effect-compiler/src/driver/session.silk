@@ -2,24 +2,29 @@
 import std.collections { ByteBuf, Vec }
 import std.collections.slice
 import std.fs
+import std.fs { FsError }
 import std.hash { Hash128 }
 import std.io
 import std.mem.allocator { AllocRef, SyncAllocRef }
 import std.mem.ops as ops
 import std.path
 import std.sync { Arc }
+import std.text { startsWith }
 import std.time { Instant }
 import base.util { push, put, putNum }
 import driver.cache { Cache, compilerIdentity }
 import driver.discover
 import driver.discover { Tree }
+import driver.failure { reasonOf }
 import driver.output
-import driver.paths { copyOf, join }
+import driver.paths { copyOf, join, relative }
 import driver.pool
-import driver.project
-import driver.project { Install, Verdict }
+import driver.project { Folder, foldersOf, isKnown, newestKnown, oldestKnown, realOf }
 import driver.report { Report }
 import driver.unit { Outcome, Project, putShown }
+import emit.printer { Segment }
+import emit.sourcemap
+import passes.cx { Options }
 import runtime.helper
 import specifiers
 test import std.mem.system { SystemAllocator }
@@ -34,6 +39,7 @@ pub struct Request {
   pub copy: bool,
   pub copyUnparsed: bool,
   pub relaxedScheduling: bool,
+  pub verbatimImports: bool,
   pub explain: bool,
   pub check: bool,
   pub effectVersion: str,
@@ -46,7 +52,10 @@ pub const OK: i32 = 0
 pub const FILES_FAILED: i32 = 1
 pub const BAD_REQUEST: i32 = 2
 
-fn complain(what: str, subject: str) {
+/// The helper's source as its map names it. Tools treat files in node_modules as library code.
+const HELPER_SOURCE: str = "node_modules/effect-compiler/runtime.mjs"
+
+pub fn complain(what: str, subject: str) {
   io.eprint("effect-compiler: ")
   io.eprint(what)
   io.eprintln(subject)
@@ -75,18 +84,27 @@ fn plan(a: AllocRef, planned: &mut Vec<Planned>, from: str, to: str) {
   push<Planned>(planned, { .to = copyOf(a, to), .from = copyOf(a, from) })
 }
 
+fn planCode(a: AllocRef, planned: &mut Vec<Planned>, from: str, to: ByteBuf, sourceMap: bool) {
+  plan(a, planned, from, to.asStr())
+  if (!sourceMap) return
+  var map = copyOf(a, to.asStr())
+  put(&mut map, ".map")
+  plan(a, planned, from, map.asStr())
+}
+
 /// Reports files that would overwrite each other. True when there are none.
-fn targetsAreDistinct(a: AllocRef, req: &Request, tree: &Tree) -> bool {
+fn targetsAreDistinct(a: AllocRef, req: &Request, tree: &Tree, folders: &Vec<Folder>) -> bool {
   var planned = Vec<Planned>.new(a)
-  plan(a, &mut planned, "the runtime helper", helper.FILE_NAME)
+  for (var i = 0usize; i < folders.len(); i++) {
+    var home = folders.at(i).home.asStr()
+    if (!folders.at(i).opts.helper || (i > 0 && home.len == 0)) continue
+    planCode(a, &mut planned, "the runtime helper", join(a, home, helper.FILE_NAME), req.sourceMap)
+  }
   for (var i = 0usize; i < tree.sources.len(); i++) {
     var from = tree.sources.at(i).asStr()
     var to = ByteBuf.new(a)
     specifiers.putOutputPath(&mut to, from)
-    plan(a, &mut planned, from, to.asStr())
-    if (!req.sourceMap) continue
-    put(&mut to, ".map")
-    plan(a, &mut planned, from, to.asStr())
+    planCode(a, &mut planned, from, to, req.sourceMap)
   }
   for (var i = 0usize; req.copy && i < tree.others.len(); i++) {
     plan(a, &mut planned, tree.others.at(i).asStr(), tree.others.at(i).asStr())
@@ -106,40 +124,84 @@ fn targetsAreDistinct(a: AllocRef, req: &Request, tree: &Tree) -> bool {
   return distinct
 }
 
-fn warnAboutEffect(a: AllocRef, v: &Verdict) {
-  var line = copyOf(a, "warning: ")
-  match v.problem {
-    .None => { return },
-    .NotFound => {
-      put(&mut line, "effect is not installed above the source directory (--effect-version declares it)")
-    },
-    .Unsupported => {
-      put(&mut line, "the runtime helper was not verified with effect ")
-      put(&mut line, v.version.isEmpty() ? "of unknown version" : v.version.asStr())
-    },
-    .SecondCopy => {
-      put(&mut line, "the project uses more than one copy of effect, see ")
-      put(&mut line, v.dir.asStr())
-    },
+/// What a folder's version of effect keeps the compiler from doing. Empty when nothing.
+fn putLimits(out: &mut ByteBuf, folder: &Folder) {
+  var version = folder.version.asStr()
+  if (folder.opts.helper) return
+  if (!folder.opts.typesOnly) {
+    put(out, "generators are not compiled to step functions, because the runtime helper was not verified with effect ")
+    put(out, version)
+    return
   }
-  put(&mut line, "; generators and other rewrites that need the helper are left alone")
-  complain(line.asStr(), "")
+  if (version.len > 0) {
+    put(out, "effect ")
+    put(out, version)
+    put(out, isKnown(version) ? " is used beside another version" : " is not supported")
+  } else if (realOf(folder).len > 0) {
+    put(out, "the version of effect is unknown")
+  } else {
+    put(out, "effect is not installed (--effect-version declares it)")
+  }
+  put(out, ", so files only lose their types")
+  if (isKnown(version)) return
+  put(out, ". Supported are ")
+  put(out, oldestKnown())
+  put(out, " to ")
+  put(out, newestKnown())
+}
+
+/// The first folder before `i` that imports the same copy of effect, of those in `among`.
+fn earlierWithCopy(folders: &Vec<Folder>, i: usize, among: &Vec<bool>) -> Option<usize> {
+  for (var k = 0usize; k < i; k++) {
+    if (*among.at(k) && realOf(folders.at(k)) == realOf(folders.at(i))) return .Some(k)
+  }
+  return .None
+}
+
+/// One warning for each copy of effect that is not fully supported and used.
+fn warnAboutEffect(a: AllocRef, p: &Project, isUsed: &Vec<bool>) {
+  for (var i = 0usize; i < p.folders.len(); i++) {
+    var folder = p.folders.at(i)
+    var line = ByteBuf.new(a)
+    putLimits(&mut line, folder)
+    if (line.isEmpty() || !*isUsed.at(i)) continue
+    if let .Some(_) = earlierWithCopy(&p.folders, i, isUsed) { continue }
+    var shown = copyOf(a, "warning: ")
+    if (!folder.dir.isEmpty()) {
+      putShown(&mut shown, p, folder.dir.asStr())
+      put(&mut shown, ": ")
+    }
+    complain(shown.asStr(), line.asStr())
+  }
 }
 
 /// The cache lives beside the installed packages unless told otherwise.
-fn openCache(a: AllocRef, req: &Request, install: &Option<Install>) -> Cache {
+fn openCache(a: AllocRef, req: &Request, folders: &Vec<Folder>) -> Cache {
   var off = Cache { .dir = ByteBuf.new(a), .compiler = Hash128.zero() }
   if (req.check || req.noCache) return off
   var dir = copyOf(a, req.cacheDir)
-  if (dir.isEmpty()) {
-    match install {
-      .Some(i) => { dir = join(a, i.owner.asStr(), "node_modules/.cache/effect-compiler") },
-      .None => { return off },
-    }
+  for (var i = 0usize; dir.isEmpty() && i < folders.len(); i++) {
+    if let .Some(install) = &folders.at(i).install { dir = join(a, install.owner.asStr(), "node_modules/.cache/effect-compiler") }
   }
+  if (dir.isEmpty()) return off
   var compiler = match compilerIdentity(a) { .Some(h) => h, .None => { return off } }
   if let .Err(_) = fs.mkdirAll(a, dir.asStr()) { return off }
   return { .dir = dir, .compiler = compiler }
+}
+
+fn copyFile(a: AllocRef, p: &Project, rel: str) -> Result<bool, FsError> {
+  var from = join(a, p.root.asStr(), rel)
+  var meta = try fs.stat(a, from.asStr())
+  var data = try fs.readFile(a, from.asStr())
+  return output.write(a, p.outDir.asStr(), rel, data.asStr(), meta.mode)
+}
+
+fn complainAbout(a: AllocRef, what: str, subject: str, e: FsError) {
+  var reason = reasonOf(e)
+  var shown = copyOf(a, subject)
+  put(&mut shown, ": ")
+  put(&mut shown, reason)
+  complain(what, shown.asStr())
 }
 
 /// Copies files the compiler does not handle. Returns how many failed.
@@ -147,25 +209,67 @@ fn copyOthers(a: AllocRef, p: &Project, tree: &Tree) -> usize {
   var failed = 0usize
   for (var i = 0usize; i < tree.others.len(); i++) {
     var rel = tree.others.at(i).asStr()
-    var from = join(a, p.root.asStr(), rel)
-    var mode = match fs.stat(a, from.asStr()) { .Ok(m) => m.mode, .Err(_) => 0u32 }
-    var ok = match fs.readFile(a, from.asStr()) {
-      .Ok(data) => match output.write(a, p.outDir.asStr(), rel, data.asStr(), mode) { .Ok(_) => true, .Err(_) => false },
-      .Err(_) => false,
+    if let .Err(e) = copyFile(a, p, rel) {
+      failed++
+      complainAbout(a, "cannot copy ", rel, e)
     }
-    if (ok) continue
-    failed++
-    complain("cannot copy ", rel)
   }
   return failed
 }
 
-fn writeHelper(a: AllocRef, p: &Project) -> bool {
+fn writeHelper(a: AllocRef, p: &Project, home: str) -> Result<bool, FsError> {
   var text = ByteBuf.new(a)
   helper.source(&mut text)
-  if let .Ok(_) = output.write(a, p.outDir.asStr(), helper.FILE_NAME, text.asStr(), 0) { return true }
-  complain("cannot write ", helper.FILE_NAME)
-  return false
+  var file = join(a, home, helper.FILE_NAME)
+  if (p.sourceMap) {
+    var map = ByteBuf.new(a)
+    sourcemap.write(a, &mut map, helper.FILE_NAME, HELPER_SOURCE, text.asStr(), text.asStr(), [_]Segment { { 0, 0, true } }[..], {}, true)
+    put(&mut text, "//# sourceMappingURL=")
+    put(&mut text, helper.FILE_NAME)
+    put(&mut text, ".map\n")
+    var mapFile = copyOf(a, file.asStr())
+    put(&mut mapFile, ".map")
+    try output.write(a, p.outDir.asStr(), mapFile.asStr(), map.asStr(), 0)
+  }
+  return output.write(a, p.outDir.asStr(), file.asStr(), text.asStr(), 0)
+}
+
+/// Lets the modules in `home` use the helper in `other`, which imports the same copy of effect.
+fn forwardHelper(a: AllocRef, p: &Project, home: str, other: str) -> Result<bool, FsError> {
+  var from = join(a, p.outDir.asStr(), home)
+  var target = join(a, other, helper.FILE_NAME)
+  var to = join(a, p.outDir.asStr(), target.asStr())
+  var way = relative(a, from.asStr(), to.asStr())
+  var text = copyOf(a, "export * from \"")
+  if (!startsWith(way.asStr(), ".")) put(&mut text, "./")
+  sourcemap.putUrl(&mut text, way.asStr())
+  put(&mut text, "\"\n")
+  var file = join(a, home, helper.FILE_NAME)
+  return output.write(a, p.outDir.asStr(), file.asStr(), text.asStr(), 0)
+}
+
+/// Writes the helper for the folders that need it, once for each copy of effect:
+/// the driver only runs frames of its own instance. Returns how many files failed.
+fn writeHelpers(a: AllocRef, p: &Project, isNeeded: &Vec<bool>) -> usize {
+  var failed = 0usize
+  for (var i = 0usize; i < p.folders.len(); i++) {
+    if (!*isNeeded.at(i)) continue
+    var home = p.folders.at(i).home.asStr()
+    var written = match earlierWithCopy(&p.folders, i, isNeeded) {
+      .Some(k) => {
+        var other = p.folders.at(k).home.asStr()
+        if (other == home) continue
+        forwardHelper(a, p, home, other)
+      },
+      .None => writeHelper(a, p, home),
+    }
+    if let .Err(e) = written {
+      failed++
+      var file = join(a, home, helper.FILE_NAME)
+      complainAbout(a, "cannot write ", file.asStr(), e)
+    }
+  }
+  return failed
 }
 
 struct Totals {
@@ -174,20 +278,35 @@ struct Totals {
   copied: usize,
   failed: usize,
   cached: usize,
-  needsHelper: bool,
 }
 
-/// Prints messages and notes in file order.
-fn conclude(a: AllocRef, p: &Project, outcomes: &Vec<Outcome>) -> Totals {
+fn totalsOf(outcomes: &Vec<Outcome>) -> Totals {
   var t: Totals = { .files = outcomes.len() }
-  var explained = Report.new(a)
   for (var i = 0usize; i < outcomes.len(); i++) {
     var o = outcomes.at(i)
     t.optimized += o.optimized ? 1 : 0
     t.copied += o.status == .Copied ? 1 : 0
     t.failed += o.status == .Failed ? 1 : 0
     t.cached += o.cached ? 1 : 0
-    t.needsHelper = t.needsHelper || o.needsHelper
+  }
+  return t
+}
+
+/// For each folder, whether `test` holds for a file in it.
+fn foldersWhere(a: AllocRef, p: &Project, outcomes: &Vec<Outcome>, test: *fn(&Outcome) -> bool) -> Vec<bool> {
+  var marks = Vec<bool>.new(a)
+  for (var i = 0usize; i < p.folders.len(); i++) push<bool>(&mut marks, false)
+  for (var i = 0usize; i < outcomes.len(); i++) {
+    if (test(outcomes.at(i))) marks.asMutSlice()[outcomes.at(i).folder] = true
+  }
+  return marks
+}
+
+/// Prints messages and notes in file order.
+fn printOutcomes(a: AllocRef, p: &Project, outcomes: &Vec<Outcome>) {
+  var explained = Report.new(a)
+  for (var i = 0usize; i < outcomes.len(); i++) {
+    var o = outcomes.at(i)
     if (!o.message.isEmpty()) {
       io.eprint(o.message.asStr())
       io.eprintln(o.status == .Copied ? " (copied unchanged)" : "")
@@ -197,11 +316,9 @@ fn conclude(a: AllocRef, p: &Project, outcomes: &Vec<Outcome>) -> Totals {
     putShown(&mut shown, p, p.sources.at(o.index).asStr())
     explained.file(shown.asStr(), o.notes.asStr())
   }
-  if (p.explain) {
-    explained.totals()
-    io.print(explained.text.asStr())
-  }
-  return t
+  if (!p.explain) return
+  explained.totals()
+  io.print(explained.text.asStr())
 }
 
 fn putCount(line: &mut ByteBuf, n: usize, what: str) {
@@ -225,30 +342,41 @@ fn summarize(a: AllocRef, t: &Totals, ms: u64) {
   io.eprintln(line.asStr())
 }
 
-fn reportSkipped(tree: &Tree) {
+fn reportSkipped(a: AllocRef, tree: &Tree) {
   for (var i = 0usize; i < tree.links.len(); i++) {
     complain("warning: skipped symbolic link ", tree.links.at(i).asStr())
   }
-  for (var i = 0usize; i < tree.unreadable.len(); i++) complain("cannot read directory ", tree.unreadable.at(i).asStr())
+  for (var i = 0usize; i < tree.unreadable.len(); i++) {
+    var line = copyOf(a, tree.unreadable.at(i).path.asStr())
+    put(&mut line, ": ")
+    put(&mut line, tree.unreadable.at(i).reason)
+    complain("cannot read ", line.asStr())
+  }
 }
 
-fn compile(sync: SyncAllocRef, req: &Request, root: ByteBuf, outDir: ByteBuf, tree: &mut Tree, start: Instant) -> i32 {
+fn compile(
+  sync: SyncAllocRef,
+  req: &Request,
+  root: ByteBuf,
+  outDir: ByteBuf,
+  tree: &mut Tree,
+  folders: Vec<Folder>,
+  start: Instant,
+) -> i32 {
   var a = sync.asAllocRef()
-  var install = project.nearest(a, root.asStr())
-  var verdict = project.check(a, &install, root.asStr(), &tree.packages, req.effectVersion)
-  warnAboutEffect(a, &verdict)
-  var p = Project {
+  var cache = openCache(a, req, &folders)
+  var made = Project {
     .root = root,
     .label = copyOf(a, req.root),
     .outDir = outDir,
     .sources = ops.replace(&mut tree.sources, Vec<ByteBuf>.new(a)),
-    .opts = { .helper = verdict.problem == .None, .relaxedScheduling = req.relaxedScheduling },
+    .folders = folders,
     .sourceMap = req.sourceMap,
     .explain = req.explain,
     .copyUnparsed = req.copyUnparsed,
-    .cache = openCache(a, req, &install),
+    .cache = cache,
   }
-  var shared = match Arc<Project>.new(sync, p) { .Ok(x) => x, .Err(_) => { return FILES_FAILED } }
+  var shared = match Arc<Project>.new(sync, made) { .Ok(x) => x, .Err(_) => { return FILES_FAILED } }
   var outcomes = match pool.compileAll(sync, shared.clone(), @cast<usize>(req.jobs)) {
     .Some(o) => o,
     .None => {
@@ -256,12 +384,18 @@ fn compile(sync: SyncAllocRef, req: &Request, root: ByteBuf, outDir: ByteBuf, tr
       return FILES_FAILED
     },
   }
-  var t = conclude(a, shared.get(), &outcomes)
+  var p = shared.get()
+  var t = totalsOf(&outcomes)
   var failed = t.failed + tree.unreadable.len()
+  // The output is complete before anything long is printed, which can block.
   if (!req.check) {
-    if (t.needsHelper && !writeHelper(a, shared.get())) failed++
-    if (req.copy) failed += copyOthers(a, shared.get(), tree)
+    var isNeeded = foldersWhere(a, p, &outcomes, |o| o.needsHelper)
+    failed += writeHelpers(a, p, &isNeeded)
+    if (req.copy) failed += copyOthers(a, p, tree)
   }
+  var isUsed = foldersWhere(a, p, &outcomes, |o| o.usesEffect)
+  warnAboutEffect(a, p, &isUsed)
+  printOutcomes(a, p, &outcomes)
   summarize(a, &t, start.elapsed().asMs())
   return failed == 0 ? OK : FILES_FAILED
 }
@@ -280,7 +414,10 @@ pub fn run(sync: SyncAllocRef, req: &Request) -> i32 {
     outDir = match output.prepare(a, root.asStr(), req.outDir) {
       .Ok(p) => p,
       .Err(e) => {
-        complain(e == .ContainsSource ? "the output directory contains the source: " : "cannot create ", req.outDir)
+        match e {
+          .ContainsSource => { complain("the output directory contains the source: ", req.outDir) },
+          .Unusable(why) => { complainAbout(a, "cannot create ", req.outDir, why) },
+        }
         return BAD_REQUEST
       },
     }
@@ -288,16 +425,12 @@ pub fn run(sync: SyncAllocRef, req: &Request) -> i32 {
   var excluded = Vec<ByteBuf>.new(a)
   exclude(a, &mut excluded, root.asStr(), req.outDir)
   exclude(a, &mut excluded, root.asStr(), req.cacheDir)
-  var tree = match discover.walk(a, root.asStr(), &excluded) {
-    .Ok(t) => t,
-    .Err(_) => {
-      complain("cannot read ", req.root)
-      return FILES_FAILED
-    },
-  }
-  reportSkipped(&tree)
-  if (!targetsAreDistinct(a, req, &tree)) return BAD_REQUEST
-  return compile(sync, req, root, outDir, &mut tree, start)
+  var tree = discover.walk(a, root.asStr(), &excluded)
+  reportSkipped(a, &tree)
+  var base: Options = { .relaxedScheduling = req.relaxedScheduling, .verbatimImports = req.verbatimImports }
+  var folders = foldersOf(a, root.asStr(), &tree.packages, req.effectVersion, base)
+  if (!targetsAreDistinct(a, req, &tree, &folders)) return BAD_REQUEST
+  return compile(sync, req, root, outDir, &mut tree, folders, start)
 }
 
 test "driver.session compiles a project, again from the cache, and rejects clashing outputs" {
@@ -308,6 +441,7 @@ test "driver.session compiles a project, again from the cache, and rejects clash
   var cacheDir = expectOk(tmp.join("cache"))
   _ = expectOk(output.write(a, root.asStr(), "a.ts", "import \"./lib/b.mts\"\n", 0))
   _ = expectOk(output.write(a, root.asStr(), "lib/b.mts", "export const b = 1\n", 0))
+  _ = expectOk(output.write(a, root.asStr(), "bin.cts", "#!/usr/bin/env node\nlet a: 1\n", 0))
   _ = expectOk(output.write(a, root.asStr(), "data.json", "{}", 0))
   var sys = SystemAllocator.new()
   var req: Request = {
@@ -320,8 +454,11 @@ test "driver.session compiles a project, again from the cache, and rejects clash
     expectStrEqual(code.asStr(), "import \"./lib/b.mjs\"\n")
     _ = expectOk(fs.removeFile(a, made.asStr()))
   }
+  var bin = expectOk(tmp.join("src/out/bin.cjs"))
+  var script = expectOk(fs.readFile(a, bin.asStr()))
+  expectStrEqual(script.asStr(), "#!/usr/bin/env node\n\"use strict\";\nlet a\n")
   var names = expectOk(fs.listDir(a, outDir.asStr()))
-  expectEqual(names.len(), 2usize)
+  expectEqual(names.len(), 3usize)
   _ = expectOk(output.write(a, root.asStr(), "a.js", "", 0))
   expectEqual(run(sys.syncAllocRef(), &req), BAD_REQUEST)
 }

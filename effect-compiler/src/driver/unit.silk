@@ -1,6 +1,7 @@
 //! Compiles one file of a project: reads it, uses the cache, writes the results.
 import std.collections { ByteBuf, Vec }
 import std.fs
+import std.fs { FsError }
 import std.hash { Hasher128 }
 import std.mem.allocator { AllocRef }
 import std.path
@@ -9,12 +10,15 @@ import std.text.utf8 { invalidOffset }
 import base.util { put, putNum }
 import compile { compileSource }
 import driver.cache { Artifact, Cache, Slot }
+import driver.failure { reasonOf }
 import driver.output
 import driver.paths { copyOf, join, relative }
+import driver.project { Folder, folderAt }
 import driver.report
 import emit.sourcemap
 import emit.sourcemap { Positions }
-import passes.cx { NoteKind, Options }
+import opt_out
+import passes.cx { NoteKind }
 import runtime.helper
 import specifiers
 import syntax.parser { Lang, ParseError }
@@ -25,7 +29,7 @@ pub owned struct Project {
   pub label: ByteBuf, // the root as the user wrote it, for messages
   pub outDir: ByteBuf, // canonical; empty writes nothing
   pub sources: Vec<ByteBuf>,
-  pub opts: Options,
+  pub folders: Vec<Folder>,
   pub sourceMap: bool,
   pub explain: bool,
   /// Copy JavaScript that does not parse instead of failing.
@@ -37,10 +41,13 @@ pub enum Status : u8 { Compiled, Copied, Failed }
 
 pub owned struct Outcome {
   pub index: usize,
+  /// Index in `Project.folders`.
+  pub folder: usize,
   pub status: Status,
   pub optimized: bool,
   pub cached: bool,
   pub needsHelper: bool,
+  pub usesEffect: bool,
   pub notes: ByteBuf,
   /// `path:line:column: text` of an error, or of a warning when not failed.
   pub message: ByteBuf,
@@ -56,10 +63,10 @@ pub fn putShown(out: &mut ByteBuf, p: &Project, rel: str) {
   put(out, rel)
 }
 
-/// How a module at `rel` imports the helper at the top of the output.
-fn putHelperSpecifier(out: &mut ByteBuf, rel: str) {
+/// How a module at `rel` imports the helper in `home`, a directory it is in.
+fn putHelperSpecifier(out: &mut ByteBuf, rel: str, home: str) {
   var depth = 0usize
-  for (var i = 0usize; i < rel.len; i++) {
+  for (var i = home.len == 0 ? 0usize : home.len + 1; i < rel.len; i++) {
     if (rel[i] != '/') continue
     put(out, "../")
     depth++
@@ -69,30 +76,35 @@ fn putHelperSpecifier(out: &mut ByteBuf, rel: str) {
 }
 
 /// Where the cache keeps this file and what the entry must match.
-fn slotOf(p: &Project, rel: str, source: str, mapSource: str) -> Slot {
+fn slotOf(p: &Project, folder: &Folder, rel: str, source: str, mapSource: str) -> Slot {
   var name = Hasher128.new()
   name.writeLenPrefixed(p.root.asBytes())
   name.writeLenPrefixed(rel)
-  name.writeByte(p.opts.helper ? 1 : 0)
-  name.writeByte(p.opts.relaxedScheduling ? 1 : 0)
+  name.writeByte(folder.opts.relaxedScheduling ? 1 : 0)
+  name.writeByte(folder.opts.verbatimImports ? 1 : 0)
   name.writeByte(p.sourceMap ? 1 : 0)
   name.writeByte(p.explain ? 1 : 0)
   var key = Hasher128.new()
   key.writeU64(p.cache.compiler.lo)
   key.writeU64(p.cache.compiler.hi)
+  key.writeLenPrefixed(folder.version.asBytes())
+  key.writeLenPrefixed(folder.home.asBytes())
+  // Depends on the versions of the other packages too.
+  key.writeByte(folder.opts.typesOnly ? 1 : 0)
   key.writeLenPrefixed(mapSource)
   key.writeLenPrefixed(source)
   return { name.finish(), key.finish() }
 }
 
-fn compileText(a: AllocRef, p: &Project, rel: str, lang: Lang, source: str, mapSource: str) -> Result<Artifact, ParseError> {
+fn compileText(a: AllocRef, p: &Project, folder: &Folder, rel: str, lang: Lang, source: str, mapSource: str) -> Result<Artifact, ParseError> {
   var specifier = ByteBuf.new(a)
-  putHelperSpecifier(&mut specifier, rel)
-  var opts = p.opts
+  putHelperSpecifier(&mut specifier, rel, folder.home.asStr())
+  var opts = folder.opts
   opts.commonJs = path.extension(rel) == "cts"
   var made = try compileSource(a, { source, lang, opts, specifier.asStr() })
   var x = Artifact.new(a)
   x.needsHelper = made.needsHelper
+  x.usesEffect = made.usesEffect
   for (var i = 0usize; i < made.notes.len(); i++) {
     if (made.notes.at(i).kind == NoteKind.Optimized) x.optimized = true
   }
@@ -101,7 +113,7 @@ fn compileText(a: AllocRef, p: &Project, rel: str, lang: Lang, source: str, mapS
   if (p.sourceMap) {
     var file = copyOf(a, "")
     specifiers.putOutputPath(&mut file, path.fileName(rel))
-    sourcemap.write(a, &mut x.map, file.asStr(), mapSource, source, x.code.asStr(), made.segments.asSlice(), made.steps.asSlice())
+    sourcemap.write(a, &mut x.map, file.asStr(), mapSource, source, x.code.asStr(), made.segments.asSlice(), made.steps.asSlice(), false)
     if (!endsWith(x.code.asStr(), "\n")) put(&mut x.code, "\n")
     put(&mut x.code, "//# sourceMappingURL=")
     sourcemap.putUrl(&mut x.code, file.asStr())
@@ -110,35 +122,52 @@ fn compileText(a: AllocRef, p: &Project, rel: str, lang: Lang, source: str, mapS
   return .Ok(x)
 }
 
-fn putError(a: AllocRef, out: &mut ByteBuf, p: &Project, rel: str, source: str, e: ParseError) {
-  var at = Positions.new(a, source).at(e.offset)
+fn putMessage(a: AllocRef, out: &mut ByteBuf, p: &Project, rel: str, source: str, offset: u32, text: str) {
+  var at = Positions.new(a, source).at(offset)
   putShown(out, p, rel)
   put(out, ":")
   putNum(out, at.line + 1)
   put(out, ":")
   putNum(out, at.column + 1)
   put(out, ": ")
-  put(out, e.message)
+  put(out, text)
 }
 
-fn fail(o: &mut Outcome, p: &Project, rel: str, what: str) {
+/// Mistakes in the opt-out comment would otherwise show only as a file that is still optimised.
+fn putOptOutWarning(a: AllocRef, out: &mut ByteBuf, p: &Project, rel: str, source: str) {
+  var found = opt_out.read(source)
+  var text: str = match found.directive {
+    .Absent | .Off => "",
+    .Unknown => "warning: unknown instruction, only `@effect-compiler off` exists",
+    .Late => "warning: `@effect-compiler off` has no effect after the first statement",
+  }
+  if (text.len > 0) putMessage(a, out, p, rel, source, found.at, text)
+}
+
+fn fail(o: &mut Outcome, p: &Project, rel: str, what: str, e: FsError) {
+  var reason = reasonOf(e)
   o.status = .Failed
+  o.optimized = false
   o.message.clear()
   putShown(&mut o.message, p, rel)
   put(&mut o.message, ": ")
   put(&mut o.message, what)
+  put(&mut o.message, ": ")
+  put(&mut o.message, reason)
+}
+
+fn write(a: AllocRef, p: &Project, rel: str, x: &Artifact, mode: u32) -> Result<bool, FsError> {
+  var to = ByteBuf.new(a)
+  specifiers.putOutputPath(&mut to, rel)
+  try output.write(a, p.outDir.asStr(), to.asStr(), x.code.asStr(), mode)
+  if (x.map.isEmpty()) return .Ok(true)
+  put(&mut to, ".map")
+  return output.write(a, p.outDir.asStr(), to.asStr(), x.map.asStr(), 0)
 }
 
 fn save(a: AllocRef, o: &mut Outcome, p: &Project, rel: str, x: &Artifact, mode: u32) {
   if (p.outDir.isEmpty()) return
-  var to = ByteBuf.new(a)
-  specifiers.putOutputPath(&mut to, rel)
-  var ok = Type.isVariant(&output.write(a, p.outDir.asStr(), to.asStr(), x.code.asStr(), mode), .Ok)
-  if (ok && !x.map.isEmpty()) {
-    put(&mut to, ".map")
-    ok = Type.isVariant(&output.write(a, p.outDir.asStr(), to.asStr(), x.map.asStr(), 0), .Ok)
-  }
-  if (!ok) fail(o, p, rel, "cannot write the output")
+  if let .Err(e) = write(a, p, rel, x, mode) { fail(o, p, rel, "cannot write the output", e) }
 }
 
 /// Text that is not UTF-8 has no defined meaning as a module.
@@ -151,7 +180,7 @@ fn validate(source: str) -> Result<bool, ParseError> {
   return .Ok(true)
 }
 
-fn build(a: AllocRef, o: &mut Outcome, p: &Project, rel: str, lang: Lang, source: str) -> Result<Artifact, ParseError> {
+fn build(a: AllocRef, o: &mut Outcome, p: &Project, folder: &Folder, rel: str, lang: Lang, source: str) -> Result<Artifact, ParseError> {
   try validate(source)
   var mapSource = ByteBuf.new(a)
   if (p.sourceMap) {
@@ -160,7 +189,7 @@ fn build(a: AllocRef, o: &mut Outcome, p: &Project, rel: str, lang: Lang, source
     var from = join(a, p.root.asStr(), rel)
     mapSource = relative(a, path.parent(to.asStr()), from.asStr())
   }
-  var slot = slotOf(p, rel, source, mapSource.asStr())
+  var slot = slotOf(p, folder, rel, source, mapSource.asStr())
   match p.cache.load(a, slot) {
     .Some(x) => {
       o.cached = true
@@ -168,48 +197,63 @@ fn build(a: AllocRef, o: &mut Outcome, p: &Project, rel: str, lang: Lang, source
     },
     .None => {},
   }
-  var x = try compileText(a, p, rel, lang, source, mapSource.asStr())
+  var x = try compileText(a, p, folder, rel, lang, source, mapSource.asStr())
   p.cache.store(a, slot, &x)
   return .Ok(x)
+}
+
+struct Source {
+  text: ByteBuf,
+  mode: u32,
+}
+
+fn readSource(a: AllocRef, p: &Project, rel: str) -> Result<Source, FsError> {
+  var from = join(a, p.root.asStr(), rel)
+  var meta = try fs.stat(a, from.asStr())
+  return .Ok({ .text = try fs.readFile(a, from.asStr()), .mode = meta.mode })
 }
 
 /// Compiles source `index`. The outcome lives in `keep`, all other memory in `a`.
 pub fn compileFile(a: AllocRef, keep: AllocRef, p: &Project, index: usize) -> Outcome {
   var rel = p.sources.at(index).asStr()
+  var folder = folderAt(&p.folders, rel)
   var o = Outcome {
     .index = index,
+    .folder = folder,
     .status = .Compiled,
     .optimized = false,
     .cached = false,
     .needsHelper = false,
+    .usesEffect = false,
     .notes = ByteBuf.new(keep),
     .message = ByteBuf.new(keep),
   }
-  var from = join(a, p.root.asStr(), rel)
-  var mode = match fs.stat(a, from.asStr()) { .Ok(m) => m.mode, .Err(_) => 0u32 }
-  var source = match fs.readFile(a, from.asStr()) {
+  var source = match readSource(a, p, rel) {
     .Ok(s) => s,
-    .Err(_) => {
-      fail(&mut o, p, rel, "cannot read")
+    .Err(e) => {
+      fail(&mut o, p, rel, "cannot read", e)
       return o
     },
   }
+  var text = source.text.asStr()
   var lang = match specifiers.langOf(rel) { .Some(l) => l, .None => Lang.Js }
-  match build(a, &mut o, p, rel, lang, source.asStr()) {
+  match build(a, &mut o, p, p.folders.at(folder), rel, lang, text) {
     .Ok(x) => {
       o.optimized = x.optimized
       o.needsHelper = x.needsHelper
+      o.usesEffect = x.usesEffect
       put(&mut o.notes, x.notes.asStr())
-      save(a, &mut o, p, rel, &x, mode)
+      putOptOutWarning(a, &mut o.message, p, rel, text)
+      save(a, &mut o, p, rel, &x, source.mode)
     },
     .Err(e) => {
-      putError(a, &mut o.message, p, rel, source.asStr(), e)
+      putMessage(a, &mut o.message, p, rel, text, e.offset, e.message)
       o.status = .Failed
       if (p.copyUnparsed && lang == .Jsx) {
         o.status = .Copied
         var x = Artifact.new(a)
-        put(&mut x.code, source.asStr())
-        save(a, &mut o, p, rel, &x, mode)
+        put(&mut x.code, text)
+        save(a, &mut o, p, rel, &x, source.mode)
       }
     },
   }

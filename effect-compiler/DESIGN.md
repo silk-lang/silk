@@ -13,14 +13,16 @@ source -> syntax.parser -> sema.scope -> sema.api -> passes.* -> emit.printer ->
 | Layer | Modules | Role |
 | --- | --- | --- |
 | `base` | `util` | Allocation wrappers that abort on out-of-memory |
-| `syntax` | `lexer`, `ast`, `parser` | Lossless, immutable tree. Erasable TypeScript is one `Erase` leaf |
-| `sema` | `scope`, `members`, `api` | Name resolution, captures, facts about effect's API |
-| `passes` | `gen/*`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
-| `emit` | `rewrite`, `printer`, `sourcemap` | Copies source verbatim, applying fragments |
+| `syntax` | `lexer`, `trivia`, `ident`, `ast`, `parser` | Lossless, immutable tree. Erasable TypeScript is one `Erase` leaf |
+| `sema` | `scope`, `members`, `api`, `values` | Name resolution, captures, facts about effect's API, what an expression can do or be |
+| `emit` | `rewrite`, `printer`, `sourcemap` | Fragments and where they go. Copies source verbatim, applying them |
+| `passes` | `cx`, `gen/*`, `inline`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
 | `runtime` | `helper` | Text of the `$fx` JavaScript module, generated from Silk |
-| `driver` | `discover`, `pool`, `project`, `cache` | Files, threads, version detection, caching |
+| | `specifiers`, `opt_out`, `compile` | File names and import paths, the opt-out comment, one file from source to output |
+| `driver` | `paths`, `failure`, `discover`, `output`, `cache`, `project`, `report`, `unit`, `pool`, `session` | Files, threads, caching. `project` decides version, options and place of the helper for each directory |
+| | `main`, `e2e` | Command line, end-to-end tests |
 
-Imports point only downwards in this table's order (`base` lowest). Silk rejects cycles.
+Imports point only upwards in this table: a layer uses those above it. Silk rejects cycles.
 
 ## Rewrites
 
@@ -32,7 +34,14 @@ Imports point only downwards in this table's order (`base` lowest). Silk rejects
 - Module-level declarations go to `cx.rw.tail` and are only `function` declarations or `var x`.
   Both exist before the module body runs, which import cycles depend on. The one statement added elsewhere is
   described under F8.
-- Names come from `cx.fresh(base)`. The helper namespace is `$fx`; set `cx.rw.needsHelper`.
+- Names come from `cx.fresh(base)`. Generated code refers to the helper as `$fx` in text written with `frag.code`, and
+  sets `cx.rw.needsHelper`. Text from the source goes through `frag.str`. A file that uses the name `$fx` itself gets
+  another name for the import.
+- Generated code uses a global name only where the file does not bind or assign it (`isGlobalFree`). Otherwise the
+  rewrite is skipped, or `void 0` stands for `undefined`.
+- A named class has two bindings. Inside the class its name means the inner one, which exists before static fields
+  and blocks run; the outer one exists after the declaration. At module level both count as one when nothing assigns to
+  either and the class runs no static code.
 
 ## What "behaves the same" means
 
@@ -59,12 +68,18 @@ see "Fusion".
    another construct a frame does not support.
 3. Unchanged.
 
-Rules for moving a body (L) and building a frame (F):
+A generator that breaks L1 or L2, uses a `#private` name or stands in a TypeScript namespace is compiled where it is. Its
+step is a closure created with the frame, or once per definition for `Effect.fn` and `Effect.fnUntraced`, and nothing
+captured goes into slots. If no frame is possible there, an `Effect.gen` without parameters runs on the driver in place
+and the others stay unchanged.
+
+Rules for moving a body to module level (L) and building a frame (F):
 
 - **L1** a captured binding is never assigned after its declaration.
 - **L2** its declaration ends before the generator starts. A `const` that is being initialised by the
   expression containing the generator does not qualify.
-- **L3** no `#private`, `super`, `new.target`, direct `eval` or `arguments`.
+- **L3** no `#private`. A body with `super`, `new.target`, `arguments`, a reference to the generator by its own name or a
+  parameter default that may run code is not compiled at all, nor is any file with a direct `eval`.
 - **L4** module-level names are referenced directly, never passed: imports are live.
 - **L5** `this` is `undefined` in `Effect.gen`, read from the options object at run time in its `self` form,
   and the receiver of the call for `fn` and `fnUntraced`.
@@ -72,11 +87,13 @@ Rules for moving a body (L) and building a frame (F):
 - **F2** `for...of` closes its iterator on `break`, `return`, an outer `continue` and a throw in the body, but
   never when a yielded effect fails or is interrupted.
 - **F3** destructured and default parameters are evaluated in the first step.
-- **F4** parameter slots are never written, since re-runs copy them. Locals are initialised before use.
+- **F4** locals are initialised before use.
 - **F5** a local used by a nested function is reloaded into a `const` of its original name in the block that
   creates the function, so nested code, including nested sites, always reads the original name. If such a
   local is assigned after its declaration, use a lifted generator.
-- **F6** operands and assignment targets evaluated before a yield are saved before it.
+- **F6** operands and assignment targets evaluated before a yield are saved before it. Saved methods are called with
+  `$fx.apply`, since `method.call` reads a property that a proxy can notice, and saved computed keys go through `$fx.key`.
+  A slot that held a saved operand or the state of a loop is emptied at the first yield after its last use.
 - **F7** the step's `this` is the frame, so user `this` is read from a slot.
 - **F8** steps and lifted generators are named after the user's function, for stack traces. The function is `load$1`, as
   `load` is mostly taken, and `var steps$2 = /* @__PURE__ */ $fx.named(load$1)` after the import of the helper takes the
@@ -85,10 +102,28 @@ Rules for moving a body (L) and building a frame (F):
   for bundles that rename functions. Engines ignore `name` for the `next` frame of a generator, and Bun for the
   generator's own frame.
 
+  The step of a generator compiled in place has the user's name directly, unless the body uses it or it is a reserved
+  word. Then traces show `load$1`.
+
   Measured and left out: creating each step on first use as a method `{ load(v) { ... } }.load`. It also names generator
   frames on Bun, but creating an effect takes 8% longer there.
 
+- **F9** an operand or result that ends in a call is stored in the step's argument before it is returned, as in
+  `v = f(x); this.pc = 2; return v`. Bun would make it a tail call and lose the user's line from the trace.
+
 An operand not proven to be an effect goes through `$fx.y(x)`, which handles every iterable.
+
+## Runtime helper
+
+- `$fx.f4`, `$fx.f12` and `$fx.gen` return effects that are never written. Every run makes a frame of its own from the
+  initial values, so an effect can be frozen, run again or run twice at once, and what a run stored can be collected when
+  it ends. Slots with initial values may be written by a step. The array that holds more than four initial values is
+  shared by the runs and must not be.
+- In an import cycle the exports can be used before the module has run. They are function declarations, or `var`s that
+  are only used after one of those ran, and the first call makes all state inside `load()`.
+- The import of the helper follows the first import of `effect` or `effect/Effect` that is left after types are erased.
+  Anywhere earlier it could load effect before a polyfill.
+- Frame classes are called `Object`, because V8 then prints `at loadUser` and not `at Frame.loadUser`.
 
 ## Schemas
 
@@ -99,7 +134,16 @@ identity, for example to name the definitions of a JSON Schema, so one that is r
 ## Callbacks
 
 A function passed by reference is read once where the original expression read it and called with one argument
-and no receiver: `Effect.map(e, obj.method)` never becomes `obj.method(v)`.
+and the receiver the library gives it.
+
+- `flow`, `Option` and `Result` call their functions without a receiver, so one read from a value is printed as
+  `(0, x.f)(v)`, never `x.f(v)`.
+- `pipe` calls each stage with its array of arguments as `this`. A stage is applied directly only if it is a library
+  function or a function of the file that does not use `this`. Every other stage stays in the pipe. A file that assigns to
+  a property named `pipe`, `check`, `annotate` or `annotateKey` keeps all its method pipelines.
+- A destructured parameter is replaced by property reads only if each property is read once, in the order of the
+  pattern, in any case and before anything noticeable. Otherwise the arrow function stays and is called on the spot.
+- Handlers and fallbacks that read a property are evaluated before the first test.
 
 ## Fusion
 

@@ -10,6 +10,7 @@
 //! - A method's or accessor's `Func` starts at its type parameters or `(`.
 //! - A `Class` with decorators before `export` starts at the first decorator.
 //! - Statements include their semicolon, or end at their last token without one.
+import std.collections.hashset { HashSet }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import base.util { push }
@@ -32,9 +33,14 @@ pub struct ParseError {
   pub message: str<'static>,
 }
 
-/// Nesting beyond this is an error, so that recursion here and in later stages
-/// stays within a worker's stack.
+/// Nesting beyond this is an error, so that the recursion here stays within a
+/// worker's stack.
 const MAX_DEPTH: u32 = 1000
+
+/// Chains such as `a.b.c`, `a + b + c` and `a ? b : c ? d : e` are parsed in a
+/// loop, but their trees are as high as the chains are long. Later stages recurse
+/// into those, so trees beyond this height are an error too.
+const MAX_HEIGHT: u32 = 50000
 
 /// Parsing stopped. The reason is in `Parser.failure`.
 enum Stop : u8 { Failed }
@@ -111,7 +117,7 @@ owned struct Parser<'a> {
   /// Properties `{ x = 1 }`, valid only once converted to patterns.
   covers: Vec<NodeId>,
   /// Offsets of `(` where a reading as arrow parameters failed.
-  notArrow: Vec<u32>,
+  notArrow: HashSet<u32>,
   /// Bytes read more than once by speculation.
   rewound: u64,
   /// Type arguments of a `new` callee, read before its arguments.
@@ -234,6 +240,16 @@ fn endsYield(t: Tok) -> bool {
   }
 }
 
+/// Types that are written as a word and take no type arguments.
+const KEYWORD_TYPES: []const str = {
+  "any", "unknown", "never", "object", "string", "number", "bigint", "symbol", "boolean", "undefined"
+}
+
+fn isKeywordType(word: str) -> bool {
+  for (var i = 0usize; i < KEYWORD_TYPES.len; i++) if (KEYWORD_TYPES[i] == word) return true
+  return false
+}
+
 /// Whether `f<T>` followed by this token on the same line is `f < T > ...`.
 fn startsOperand(t: Tok) -> bool {
   if (isIdent(t)) return true
@@ -256,7 +272,7 @@ impl<'a> Parser<'a> {
       .isModule = false,
       .scratch = Vec<NodeId>.new(a),
       .covers = Vec<NodeId>.new(a),
-      .notArrow = Vec<u32>.new(a),
+      .notArrow = HashSet<u32>.new(a),
       .rewound = 0,
       .newTypeArgs = NONE,
       .tookExtends = false,
@@ -919,9 +935,26 @@ impl<'a> Parser<'a> {
   fn importEquals(self: &mut Self, start: u32, name: NodeId) -> Parsed {
     self.next()
     if (!isIdent(self.kind())) return .Err(self.fail("Expected a name"))
-    var value = try self.leftHandSide()
+    var value = try self.moduleReference()
     try self.semicolon()
     return .Ok(self.add(.TsImportEquals { name: name, value: value }, start))
+  }
+
+  /// `A.B` or `require("m")`. Nothing else of an expression can follow a name here.
+  fn moduleReference(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var isRequire = self.lx.src[start..self.lx.tok.end] == "require" && self.lx.peek().kind == .LParen
+    var value = self.leaf(.Ident)
+    if (isRequire) {
+      var args = try self.arguments()
+      return .Ok(self.add(.Call { optional: false, callee: value, typeArgs: NONE, args: args }, start))
+    }
+    while (self.eat(.Dot)) {
+      if (!isName(self.kind())) return .Err(self.fail("Expected a name"))
+      var property = self.leaf(.Name)
+      value = self.add(.Member { optional: false, object: value, property: property }, start)
+    }
+    return .Ok(value)
   }
 
   fn holdSpecifiers(self: &mut Self, isImport: bool) -> Done {
@@ -1137,7 +1170,7 @@ impl<'a> Parser<'a> {
       .Type => { if (isIdent(after.kind)) return self.typeAlias(start) },
       .Interface => { if (isIdent(after.kind)) return self.interfaceDeclaration(start) },
       .Abstract => { if (after.kind == .Class) return self.classStatement(start, self.scratch.len()) },
-      .Namespace | .Module => { if (isIdent(after.kind)) return self.namespace(start) },
+      .Namespace | .Module => { if (isIdent(after.kind)) return self.namespace(start, false) },
       .Global => { if (after.kind == .LBrace) return self.ambient(start) },
       .Declare => {
         if (isIdent(after.kind)) {
@@ -1219,14 +1252,14 @@ impl<'a> Parser<'a> {
   }
 
   /// `namespace A.B { ... }`, from the keyword or, for `B`, from its name.
-  fn namespace(self: &mut Self, start: u32) -> Parsed {
+  fn namespace(self: &mut Self, start: u32, dotted: bool) -> Parsed {
     try self.enter()
     self.next()
     if (!isIdent(self.kind())) return .Err(self.fail("Expected a name"))
     var name = self.leaf(.Ident)
     var mark = self.scratch.len()
     if (self.at(.Dot)) {
-      var item = try self.namespace(self.lx.peek().start)
+      var item = try self.namespace(self.lx.peek().start, true)
       self.hold(item)
     } else {
       try self.expect(.LBrace, "Expected '{'")
@@ -1239,7 +1272,7 @@ impl<'a> Parser<'a> {
     self.depth--
     var body = self.take(mark)
     var mods = self.emptyList()
-    return .Ok(self.add(.TsNamespace { mods: mods, name: name, body: body }, start))
+    return .Ok(self.add(.TsNamespace { mods: mods, dotted: dotted, name: name, body: body }, start))
   }
 
   // ---- functions
@@ -1451,7 +1484,7 @@ impl<'a> Parser<'a> {
   /// expression, as in `x ? (a) : b => c`. The items are converted last so that
   /// the other reading still finds them unchanged.
   fn guessArrow(self: &mut Self, cover: Cover, start: u32, flags: u32, typeParams: NodeId, allowReturn: bool) -> Parsed {
-    for (var i = 0usize; i < self.notArrow.len(); i++) if (*self.notArrow.at(i) == cover.start) return .Ok(NONE)
+    if (self.notArrow.contains(&cover.start)) return .Ok(NONE)
     for (var i = cover.mark; i < self.scratch.len(); i++) {
       if (!self.looksLikeParam(*self.scratch.at(i))) return .Ok(NONE)
     }
@@ -1463,7 +1496,7 @@ impl<'a> Parser<'a> {
       .Err(_) => {},
     }
     try self.restore(&saved)
-    push<u32>(&mut self.notArrow, cover.start)
+    _ = self.notArrow.insert(cover.start)
     return .Ok(NONE)
   }
 
@@ -1618,12 +1651,14 @@ impl<'a> Parser<'a> {
   /// another `:` follows.
   fn assignment(self: &mut Self, allowReturn: bool) -> Parsed {
     try self.enter()
-    var id = try self.assignmentHere(allowReturn)
+    var id = try self.untilConditional(allowReturn)
+    if (self.atBranches(id)) id = try self.conditional(id, allowReturn)
     self.depth--
     return .Ok(id)
   }
 
-  fn assignmentHere(self: &mut Self, allowReturn: bool) -> Parsed {
+  /// An AssignmentExpression up to the `?` of a conditional.
+  fn untilConditional(self: &mut Self, allowReturn: bool) -> Parsed {
     var start = self.start()
     var left = NONE
     match self.kind() {
@@ -1654,7 +1689,6 @@ impl<'a> Parser<'a> {
   /// Operators after the first operand of an assignment expression.
   fn assignmentRest(self: &mut Self, operand: NodeId, start: u32, allowReturn: bool) -> Parsed {
     var left = try self.binaryRest(operand, 0)
-    if (self.at(.Question)) return self.conditionalRest(left, start, allowReturn)
     match assignOp(self.kind()) {
       .Some(op) => {
         if (op == .Assign) try self.toPattern(left, false)
@@ -1672,20 +1706,44 @@ impl<'a> Parser<'a> {
     return match self.ast.node(id) { .Func { flags, .. } => (flags & FN_ARROW) != 0, _ => false }
   }
 
-  fn conditionalRest(self: &mut Self, test: NodeId, start: u32, allowReturn: bool) -> Parsed {
-    if (self.ts) {
-      // `(a?: T) => ...` was read as an expression up to the `?`.
-      var after = self.lx.peek().kind
-      if (after == .Colon || after == .Comma || after == .RParen || after == .Eq) return .Ok(test)
+  /// Whether the branches of a conditional follow, with `id` as the test.
+  fn atBranches(self: &Self, id: NodeId) -> bool {
+    if (!self.at(.Question)) return false
+    match self.ast.node(id) {
+      .Assign { .. } | .Yield { .. } => { return false },
+      _ => { if (self.isArrow(id)) return false },
     }
-    self.next()
-    var saved = self.cx
-    self.cx.noIn = false
-    var then = try self.assignment(false)
-    self.cx = saved
-    try self.expect(.Colon, "Expected ':'")
-    var other = try self.assignment(allowReturn)
-    return .Ok(self.add(.Cond { test: test, then: then, other: other }, start))
+    if (!self.ts) return true
+    // `(a?: T) => ...` was read as an expression up to the `?`.
+    var after = self.lx.peek().kind
+    return after != .Colon && after != .Comma && after != .RParen && after != .Eq
+  }
+
+  /// `? a : b` after its test. The second branch may be another conditional,
+  /// and such chains can be long.
+  fn conditional(self: &mut Self, test: NodeId, allowReturn: bool) -> Parsed {
+    var mark = self.scratch.len()
+    var last = test
+    while (self.atBranches(last)) {
+      self.next()
+      self.hold(last)
+      var saved = self.cx
+      self.cx.noIn = false
+      var then = try self.assignment(false)
+      self.cx = saved
+      self.hold(then)
+      try self.expect(.Colon, "Expected ':'")
+      last = try self.untilConditional(allowReturn)
+    }
+    while (self.scratch.len() > mark) {
+      var from = self.scratch.len() - 2
+      var test = *self.scratch.at(from)
+      var then = *self.scratch.at(from + 1)
+      self.scratch.truncate(from)
+      var start = self.ast.start(test)
+      last = self.add(.Cond { test: test, then: then, other: last }, start)
+    }
+    return .Ok(last)
   }
 
   fn yieldExpression(self: &mut Self) -> Parsed {
@@ -2204,6 +2262,13 @@ impl<'a> Parser<'a> {
     return self.toPattern(id, false)
   }
 
+  /// The expression in `a!` and `a as T`, of which there can be many.
+  fn withoutCasts(self: &Self, id: NodeId) -> NodeId {
+    var at = id
+    while let .TsAs { expr, .. } = self.ast.node(at) { at = expr }
+    return at
+  }
+
   /// Turns an expression into the pattern it covers, in place. A binding
   /// pattern has only names at its leaves.
   fn toPattern(self: &mut Self, id: NodeId, binding: bool) -> Done {
@@ -2211,7 +2276,7 @@ impl<'a> Parser<'a> {
       .Ident | .ObjectPat { .. } | .ArrayPat { .. } => { return .Ok(true) },
       .Member { .. } | .Index { .. } => { if (!binding) return .Ok(true) },
       .Paren { expr } => { if (!binding) return self.toReference(expr) },
-      .TsAs { expr, .. } => { if (!binding) return self.toPattern(expr, false) },
+      .TsAs { .. } => { if (!binding) return self.toPattern(self.withoutCasts(id), false) },
       .TsAssert { expr, .. } => { if (!binding) return self.toPattern(expr, false) },
       .Object { props } => {
         for (var i = 0u32; i < props.len; i++) {
@@ -2713,9 +2778,16 @@ impl<'a> Parser<'a> {
     return .Ok(true)
   }
 
+  /// Whether the current word is the subject of a type predicate, as in `unique is T`.
+  fn isPredicateSubject(self: &Self) -> bool {
+    var after = self.lx.peek()
+    return after.kind == .Is && !after.nl
+  }
+
   fn skipTypeOperand(self: &mut Self, conditional: bool) -> Done {
-    while (self.at(.KeyOf) || self.at(.Readonly) || self.at(.Unique)) self.next()
-    if (self.eat(.Infer)) {
+    while ((self.at(.KeyOf) || self.at(.Readonly) || self.at(.Unique)) && !self.isPredicateSubject()) self.next()
+    if (self.at(.Infer) && !self.isPredicateSubject()) {
+      self.next()
       if (!isIdent(self.kind())) return .Err(self.fail("Expected a name"))
       self.next()
       if (!self.eat(.Extends)) return .Ok(true)
@@ -2780,8 +2852,11 @@ impl<'a> Parser<'a> {
         return self.eat(.Is) ? self.skipType(true) : .Ok(true)
       }
     }
+    var isKeyword = isKeywordType(self.lx.src[self.start()..self.lx.tok.end])
     self.next()
     if (self.at(.Is) && !self.lx.tok.nl) return self.skipPredicate()
+    // After `a as number`, a `<` compares.
+    if (isKeyword && !self.at(.Dot)) return .Ok(true)
     return self.skipTypeReference()
   }
 
@@ -3063,6 +3138,26 @@ impl<'a> Parser<'a> {
   }
 }
 
+/// The first node with more than `MAX_HEIGHT` nodes on a path below it, or NONE.
+/// Children always come before their parents.
+fn findTooHigh(a: AllocRef, ast: &Ast) -> NodeId {
+  if (ast.len() <= MAX_HEIGHT) return NONE
+  var heights = Vec<u32>.new(a)
+  var kids = Vec<NodeId>.new(a)
+  for (var id = 0u32; id < ast.len(); id++) {
+    var height = 0u32
+    kids.clear()
+    ast.children(id, &mut kids)
+    for (var i = 0usize; i < kids.len(); i++) {
+      var kid = *kids.at(i)
+      if (kid != NONE && *heights.at(kid) >= height) height = *heights.at(kid) + 1
+    }
+    if (height > MAX_HEIGHT) return id
+    push<u32>(&mut heights, height)
+  }
+  return NONE
+}
+
 struct Attempt {
   result: Result<Ast, ParseError>,
   isModule: bool,
@@ -3071,7 +3166,12 @@ struct Attempt {
 fn attempt(a: AllocRef, src: str, lang: Lang, module: bool) -> Attempt {
   var p = Parser.new(a, src, lang, module)
   match p.program() {
-    .Ok(_) => { return { .result = .Ok(p.ast), .isModule = p.isModule } },
+    .Ok(_) => {
+      var high = findTooHigh(a, &p.ast)
+      if (high == NONE) return { .result = .Ok(p.ast), .isModule = p.isModule }
+      var at = p.ast.start(high)
+      _ = p.failAt("Nested too deeply", at)
+    },
     .Err(_) => {},
   }
   return { .result = .Err(p.failure), .isModule = p.isModule }
@@ -3120,9 +3220,11 @@ static if (Build.isTest) {
     { .Js, "a ? (b) : (c) => d", "(Cond a (Paren b) (Func (Param c) d))" },
     // where types end
     { .Ts, "a + b as C || d!", "(Binary (TsAs (Binary a b) {as C}) (TsAs d {!}))" },
+    { .Ts, "import a = b.c\n(d)", "(TsImportEquals a (Member b c)) (Paren d)" },
+    { .Ts, "a as number < b", "(Binary (TsAs a {as number}) b)" },
     {
-      .Ts, "type T = A extends [infer U extends B] ? (b: U) => b is U : { c\nd }\ne",
-      "{type T = A extends [infer U extends B] ? (b: U) => b is U : { c\nd }} e"
+      .Ts, "type T = A extends [infer U extends B] ? (unique: U) => unique is U : { c\nd }\ne",
+      "{type T = A extends [infer U extends B] ? (unique: U) => unique is U : { c\nd }} e"
     },
     {
       .Ts, "function f(this: A, b?): asserts b\nfunction f(b) {}", "{function f(this: A, b?): asserts b} (Func f (Param b) {})"
