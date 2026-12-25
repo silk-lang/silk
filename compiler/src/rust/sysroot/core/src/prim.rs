@@ -983,19 +983,19 @@ mod silk_prim_impls {
     macro_rules! impl_shift_rhs {
         ($t:ty; $($f:ty),*) => {
             $(
-                impl Shl<$f> for $t { type Output = $t; #[inline] fn shl(self, rhs: $f) -> $t { self << rhs } }
-                impl Shr<$f> for $t { type Output = $t; #[inline] fn shr(self, rhs: $f) -> $t { self >> rhs } }
-                impl ShlAssign<$f> for $t { #[inline] fn shl_assign(&mut self, rhs: $f) { *self <<= rhs; } }
-                impl ShrAssign<$f> for $t { #[inline] fn shr_assign(&mut self, rhs: $f) { *self >>= rhs; } }
+                impl Shl<$f> for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shl(self, rhs: $f) -> $t { self << rhs } }
+                impl Shr<$f> for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shr(self, rhs: $f) -> $t { self >> rhs } }
+                impl ShlAssign<$f> for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shl_assign(&mut self, rhs: $f) { *self <<= rhs; } }
+                impl ShrAssign<$f> for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shr_assign(&mut self, rhs: $f) { *self >>= rhs; } }
                 // rustc's `forward_ref_binop!` and `forward_ref_op_assign!` for shifts.
-                impl<'a> Shl<$f> for &'a $t { type Output = $t; #[inline] fn shl(self, rhs: $f) -> $t { *self << rhs } }
-                impl<'a> Shl<&'a $f> for $t { type Output = $t; #[inline] fn shl(self, rhs: &'a $f) -> $t { self << *rhs } }
-                impl<'a, 'b> Shl<&'a $f> for &'b $t { type Output = $t; #[inline] fn shl(self, rhs: &'a $f) -> $t { *self << *rhs } }
-                impl<'a> Shr<$f> for &'a $t { type Output = $t; #[inline] fn shr(self, rhs: $f) -> $t { *self >> rhs } }
-                impl<'a> Shr<&'a $f> for $t { type Output = $t; #[inline] fn shr(self, rhs: &'a $f) -> $t { self >> *rhs } }
-                impl<'a, 'b> Shr<&'a $f> for &'b $t { type Output = $t; #[inline] fn shr(self, rhs: &'a $f) -> $t { *self >> *rhs } }
-                impl<'a> ShlAssign<&'a $f> for $t { #[inline] fn shl_assign(&mut self, rhs: &'a $f) { *self <<= *rhs; } }
-                impl<'a> ShrAssign<&'a $f> for $t { #[inline] fn shr_assign(&mut self, rhs: &'a $f) { *self >>= *rhs; } }
+                impl<'a> Shl<$f> for &'a $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shl(self, rhs: $f) -> $t { *self << rhs } }
+                impl<'a> Shl<&'a $f> for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shl(self, rhs: &'a $f) -> $t { self << *rhs } }
+                impl<'a, 'b> Shl<&'a $f> for &'b $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shl(self, rhs: &'a $f) -> $t { *self << *rhs } }
+                impl<'a> Shr<$f> for &'a $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shr(self, rhs: $f) -> $t { *self >> rhs } }
+                impl<'a> Shr<&'a $f> for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shr(self, rhs: &'a $f) -> $t { self >> *rhs } }
+                impl<'a, 'b> Shr<&'a $f> for &'b $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shr(self, rhs: &'a $f) -> $t { *self >> *rhs } }
+                impl<'a> ShlAssign<&'a $f> for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shl_assign(&mut self, rhs: &'a $f) { *self <<= *rhs; } }
+                impl<'a> ShrAssign<&'a $f> for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn shr_assign(&mut self, rhs: &'a $f) { *self >>= *rhs; } }
             )*
         };
     }
@@ -1029,21 +1029,21 @@ mod silk_prim_impls {
                         else { Ordering::Equal }
                     }
                 }
-                impl Add for $t { type Output = $t; #[inline] fn add(self, rhs: $t) -> $t { self + rhs } }
-                impl Sub for $t { type Output = $t; #[inline] fn sub(self, rhs: $t) -> $t { self - rhs } }
-                impl Mul for $t { type Output = $t; #[inline] fn mul(self, rhs: $t) -> $t { self * rhs } }
-                impl Div for $t { type Output = $t; #[inline] fn div(self, rhs: $t) -> $t { self / rhs } }
-                impl Rem for $t { type Output = $t; #[inline] fn rem(self, rhs: $t) -> $t { self % rhs } }
+                impl Add for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn add(self, rhs: $t) -> $t { self + rhs } }
+                impl Sub for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn sub(self, rhs: $t) -> $t { self - rhs } }
+                impl Mul for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn mul(self, rhs: $t) -> $t { self * rhs } }
+                impl Div for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn div(self, rhs: $t) -> $t { self / rhs } }
+                impl Rem for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn rem(self, rhs: $t) -> $t { self % rhs } }
                 impl Not for $t { type Output = $t; #[inline] fn not(self) -> $t { !self } }
                 impl BitAnd for $t { type Output = $t; #[inline] fn bitand(self, rhs: $t) -> $t { self & rhs } }
                 impl BitOr for $t { type Output = $t; #[inline] fn bitor(self, rhs: $t) -> $t { self | rhs } }
                 impl BitXor for $t { type Output = $t; #[inline] fn bitxor(self, rhs: $t) -> $t { self ^ rhs } }
                 impl_shift_rhs!($t; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
-                impl AddAssign for $t { #[inline] fn add_assign(&mut self, rhs: $t) { *self += rhs; } }
-                impl SubAssign for $t { #[inline] fn sub_assign(&mut self, rhs: $t) { *self -= rhs; } }
-                impl MulAssign for $t { #[inline] fn mul_assign(&mut self, rhs: $t) { *self *= rhs; } }
-                impl DivAssign for $t { #[inline] fn div_assign(&mut self, rhs: $t) { *self /= rhs; } }
-                impl RemAssign for $t { #[inline] fn rem_assign(&mut self, rhs: $t) { *self %= rhs; } }
+                impl AddAssign for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn add_assign(&mut self, rhs: $t) { *self += rhs; } }
+                impl SubAssign for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn sub_assign(&mut self, rhs: $t) { *self -= rhs; } }
+                impl MulAssign for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn mul_assign(&mut self, rhs: $t) { *self *= rhs; } }
+                impl DivAssign for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn div_assign(&mut self, rhs: $t) { *self /= rhs; } }
+                impl RemAssign for $t { #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn rem_assign(&mut self, rhs: $t) { *self %= rhs; } }
                 impl BitAndAssign for $t { #[inline] fn bitand_assign(&mut self, rhs: $t) { *self &= rhs; } }
                 impl BitOrAssign for $t { #[inline] fn bitor_assign(&mut self, rhs: $t) { *self |= rhs; } }
                 impl BitXorAssign for $t { #[inline] fn bitxor_assign(&mut self, rhs: $t) { *self ^= rhs; } }
@@ -1060,16 +1060,19 @@ mod silk_prim_impls {
             $(
                 impl<'a> $imp<$t> for &'a $t {
                     type Output = $t;
+                    #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                     #[inline]
                     fn $method(self, rhs: $t) -> $t { *self $op rhs }
                 }
                 impl<'a> $imp<&'a $t> for $t {
                     type Output = $t;
+                    #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                     #[inline]
                     fn $method(self, rhs: &'a $t) -> $t { self $op *rhs }
                 }
                 impl<'a, 'b> $imp<&'a $t> for &'b $t {
                     type Output = $t;
+                    #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                     #[inline]
                     fn $method(self, rhs: &'a $t) -> $t { *self $op *rhs }
                 }
@@ -1080,6 +1083,7 @@ mod silk_prim_impls {
         ($imp:ident, $method:ident, $op:tt; $($t:ty),*) => {
             $(
                 impl<'a> $imp<&'a $t> for $t {
+                    #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                     #[inline]
                     fn $method(&mut self, rhs: &'a $t) { *self $op *rhs; }
                 }
@@ -1091,6 +1095,7 @@ mod silk_prim_impls {
             $(
                 impl<'a> $imp for &'a $t {
                     type Output = $t;
+                    #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                     #[inline]
                     fn $method(self) -> $t { $op *self }
                 }
@@ -1121,6 +1126,7 @@ mod silk_prim_impls {
             $(
                 impl Neg for $t {
                     type Output = $t;
+                    #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                     #[inline]
                     fn neg(self) -> $t { -self }
                 }
@@ -1154,10 +1160,10 @@ mod silk_prim_impls {
                 #[inline] pub const fn swap_bytes(self) -> Self { intrinsics::bswap(self) }
                 #[inline] pub const fn reverse_bits(self) -> Self { intrinsics::bitreverse(self) }
                 #[inline] pub const fn is_power_of_two(self) -> bool { self.count_ones() == 1 }
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline] pub const fn next_power_of_two(self) -> Self {
                     if self <= 1 { return 1; }
-                    let s = ($bits as u32) - (self - 1).leading_zeros();
-                    1 << s
+                    (Self::MAX >> (self - 1).leading_zeros()) + 1
                 }
                 #[inline] pub const fn checked_next_power_of_two(self) -> Option<Self> {
                     if self <= 1 { return Some(1); }
@@ -1277,6 +1283,7 @@ mod silk_prim_impls {
                     let r = self % rhs;
                     if r > 0 { d + 1 } else { d }
                 }
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline] pub const fn next_multiple_of(self, rhs: Self) -> Self {
                     let r = self % rhs;
                     if r == 0 { self } else { self + (rhs - r) }
@@ -1326,6 +1333,7 @@ mod silk_prim_impls {
                 #[inline] pub const fn saturating_pow(self, exp: u32) -> Self {
                     match self.checked_pow(exp) { Some(v) => v, None => Self::MAX }
                 }
+                #[cfg_attr(silk_rustc, track_caller)]
                 #[inline] pub const fn pow(self, exp: u32) -> Self {
                     if intrinsics::overflow_checks() {
                         match self.checked_pow(exp) {
@@ -1400,6 +1408,7 @@ mod silk_prim_impls {
                 #[inline] pub const fn unsigned_abs(self) -> $u {
                     if self < 0 { (0 as $u).wrapping_sub(self as $u) } else { self as $u }
                 }
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline] pub const fn abs(self) -> Self { if self < 0 { -self } else { self } }
                 #[inline] pub const fn signum(self) -> Self { if self > 0 { 1 } else if self < 0 { -1 } else { 0 } }
                 #[inline] pub const fn is_positive(self) -> bool { self > 0 }
@@ -1587,6 +1596,7 @@ mod silk_prim_impls {
                         None => if self < 0 && exp % 2 == 1 { Self::MIN } else { Self::MAX },
                     }
                 }
+                #[cfg_attr(silk_rustc, track_caller)]
                 #[inline] pub const fn pow(self, exp: u32) -> Self {
                     if intrinsics::overflow_checks() {
                         match self.checked_pow(exp) {
