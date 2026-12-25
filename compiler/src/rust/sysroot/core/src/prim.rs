@@ -301,120 +301,6 @@ pub const fn f64_round_ties_even(x: f64) -> f64 {
     f64_copysign(t, x)
 }
 
-/// Bit-exact IEEE-754 `f64` square root (round-half-to-even).
-pub const fn f64_sqrt(x: f64) -> f64 {
-    let bits = x.to_bits();
-    if bits == 0 || bits == 0x8000_0000_0000_0000 {
-        return x;
-    }
-    if (bits >> 63) != 0 {
-        return f64::NAN;
-    }
-    let mut exp = ((bits >> 52) & 0x7ff) as i32;
-    if exp == 0x7ff {
-        return x;
-    }
-    let mut mant = bits & ((1u64 << 52) - 1);
-    if exp == 0 {
-        // Subnormal: normalize
-        let lz = mant.leading_zeros() as i32 - 11;
-        mant <<= lz as u32;
-        exp = 1 - lz;
-    } else {
-        mant |= 1u64 << 52;
-    }
-    exp -= 1023;
-    if (exp & 1) != 0 {
-        mant <<= 1;
-        exp -= 1;
-    }
-    let out_exp = (exp >> 1) + 1023;
-
-    // Integer digit-by-digit binary square root on shifted 108-bit `mant << 54` -> 54 bits + sticky
-    // `mant` is in [2^52, 2^54). Shift left by 54 -> in [2^106, 2^108).
-    let mut rem: u128 = (mant as u128) << 54;
-    let mut root: u128 = 0;
-    let mut bit: u128 = 1u128 << 53;
-    // Actually bit 53 of `root` corresponds to 2^53 (when mant << 54, sqrt in [2^53, 2^54)):
-    // Exact integer binary sqrt algorithm (restoring):
-    // Start `n = (mant as u128) << 54` (`<= 2^108 - 1`), `res = 0`, `one = 1 << 106`:
-    let mut n = rem;
-    let mut res = 0u128;
-    let mut one: u128 = 1u128 << 106;
-    while one > n {
-        one >>= 2;
-    }
-    while one != 0 {
-        if n >= res + one {
-            n -= res + one;
-            res = (res >> 1) + one;
-        } else {
-            res >>= 1;
-        }
-        one >>= 2;
-    }
-    let _ = (&mut rem, &mut root, &mut bit);
-    // `res` has 54 bits: bits 53..1 = 53-bit significand, bit 0 = round bit, `n != 0` = sticky!
-    let round_bit = (res & 1) != 0;
-    let mut q = (res >> 1) as u64;
-    if round_bit && (n != 0 || (q & 1) != 0) {
-        q += 1;
-    }
-    let frac = q & ((1u64 << 52) - 1);
-    f64::from_bits(((out_exp as u64) << 52) | frac)
-}
-
-/// Bit-exact IEEE-754 `f32` square root (round-half-to-even).
-pub const fn f32_sqrt(x: f32) -> f32 {
-    let bits = x.to_bits();
-    if bits == 0 || bits == 0x8000_0000 {
-        return x;
-    }
-    if (bits >> 31) != 0 {
-        return f32::NAN;
-    }
-    let mut exp = ((bits >> 23) & 0xff) as i32;
-    if exp == 0xff {
-        return x;
-    }
-    let mut mant = (bits & ((1u32 << 23) - 1)) as u64;
-    if exp == 0 {
-        let lz = (mant as u32).leading_zeros() as i32 - 8;
-        mant <<= lz as u32;
-        exp = 1 - lz;
-    } else {
-        mant |= 1u64 << 23;
-    }
-    exp -= 127;
-    if (exp & 1) != 0 {
-        mant <<= 1;
-        exp -= 1;
-    }
-    let out_exp = (exp >> 1) + 127;
-    let mut n: u64 = mant << 25;
-    let mut res: u64 = 0;
-    let mut one: u64 = 1u64 << 48;
-    while one > n {
-        one >>= 2;
-    }
-    while one != 0 {
-        if n >= res + one {
-            n -= res + one;
-            res = (res >> 1) + one;
-        } else {
-            res >>= 1;
-        }
-        one >>= 2;
-    }
-    let round_bit = (res & 1) != 0;
-    let mut q = (res >> 1) as u32;
-    if round_bit && (n != 0 || (q & 1) != 0) {
-        q += 1;
-    }
-    let frac = q & ((1u32 << 23) - 1);
-    f32::from_bits(((out_exp as u32) << 23) | frac)
-}
-
 #[inline]
 pub const fn f32_total_cmp(a: f32, b: f32) -> Ordering {
     let mut la = a.to_bits() as i32;
@@ -2101,7 +1987,7 @@ mod silk_prim_impls {
         #[inline] pub const fn fract(self) -> f32 { self - self.trunc() }
         #[inline] pub const fn round(self) -> f32 { f32_round(self) }
         #[inline] pub const fn round_ties_even(self) -> f32 { f32_round_ties_even(self) }
-        #[inline] pub const fn sqrt(self) -> f32 { f32_sqrt(self) }
+        #[inline] pub fn sqrt(self) -> f32 { unsafe { crate::intrinsics::sqrtf32(self) } }
         #[inline] pub fn powi(self, n: i32) -> f32 { f32_powi(self, n) }
         #[inline] pub const fn min(self, other: f32) -> f32 { if self.is_nan() { other } else if other.is_nan() { self } else if self < other { self } else { other } }
         #[inline] pub const fn max(self, other: f32) -> f32 { if self.is_nan() { other } else if other.is_nan() { self } else if self > other { self } else { other } }
@@ -2216,7 +2102,7 @@ mod silk_prim_impls {
         #[inline] pub const fn fract(self) -> f64 { self - self.trunc() }
         #[inline] pub const fn round(self) -> f64 { f64_round(self) }
         #[inline] pub const fn round_ties_even(self) -> f64 { f64_round_ties_even(self) }
-        #[inline] pub const fn sqrt(self) -> f64 { f64_sqrt(self) }
+        #[inline] pub fn sqrt(self) -> f64 { unsafe { crate::intrinsics::sqrtf64(self) } }
         #[inline] pub fn powi(self, n: i32) -> f64 { f64_powi(self, n) }
         #[inline] pub const fn min(self, other: f64) -> f64 { if self.is_nan() { other } else if other.is_nan() { self } else if self < other { self } else { other } }
         #[inline] pub const fn max(self, other: f64) -> f64 { if self.is_nan() { other } else if other.is_nan() { self } else if self > other { self } else { other } }
