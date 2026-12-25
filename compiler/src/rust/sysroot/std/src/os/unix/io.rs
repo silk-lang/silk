@@ -35,7 +35,7 @@ pub struct BorrowedFd<'fd> {
 
 impl<'fd> BorrowedFd<'fd> {
     #[inline]
-    pub unsafe fn borrow_raw(fd: RawFd) -> Self {
+    pub const unsafe fn borrow_raw(fd: RawFd) -> Self {
         Self {
             fd,
             _marker: PhantomData,
@@ -64,7 +64,7 @@ pub struct OwnedFd {
 impl OwnedFd {
     #[inline]
     pub fn try_clone(&self) -> crate::io::Result<Self> {
-        let new_fd = unsafe { unix::fcntl(self.fd, unix::F_DUPFD_CLOEXEC, 0 as c_int) };
+        let new_fd = unsafe { unix::fcntl(self.fd, unix::F_DUPFD_CLOEXEC, 3 as c_int) };
         if new_fd < 0 {
             Err(crate::io::Error::last_os_error())
         } else {
@@ -97,6 +97,12 @@ impl IntoRawFd for OwnedFd {
         let me = ManuallyDrop::new(self);
         me.fd
     }
+}
+
+/// Writes to an open file.
+pub(crate) fn write_fd(fd: RawFd, buf: &[u8]) -> crate::io::Result<usize> {
+    let n = unsafe { unix::write(fd, buf.as_ptr() as *const crate::ffi::c_void, buf.len()) };
+    if n < 0 { Err(crate::io::Error::last_os_error()) } else { Ok(n as usize) }
 }
 
 impl FromRawFd for OwnedFd {

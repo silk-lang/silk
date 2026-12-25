@@ -1001,3 +1001,44 @@ impl<T: fmt::Debug, F> fmt::Debug for LazyCell<T, F> {
         }
     }
 }
+
+macro_rules! cell_from {
+    ($($cell:ident)*) => {$(
+        impl<T> crate::convert::From<T> for $cell<T> {
+            #[inline]
+            fn from(value: T) -> Self {
+                $cell::new(value)
+            }
+        }
+    )*};
+}
+
+cell_from! { UnsafeCell Cell RefCell }
+
+impl<T, F> crate::convert::From<T> for LazyCell<T, F> {
+    #[inline]
+    fn from(value: T) -> Self {
+        LazyCell { state: UnsafeCell::new(LazyState::Init(value)) }
+    }
+}
+
+impl<T> crate::convert::AsRef<[Cell<T>]> for Cell<[T]> {
+    #[inline]
+    fn as_ref(&self) -> &[Cell<T>] {
+        self.as_slice_of_cells()
+    }
+}
+
+impl<T, const N: usize> crate::convert::AsRef<[Cell<T>]> for Cell<[T; N]> {
+    #[inline]
+    fn as_ref(&self) -> &[Cell<T>] {
+        self.as_array_of_cells()
+    }
+}
+
+impl<T, const N: usize> crate::convert::AsRef<[Cell<T>; N]> for Cell<[T; N]> {
+    #[inline]
+    fn as_ref(&self) -> &[Cell<T>; N] {
+        self.as_array_of_cells()
+    }
+}

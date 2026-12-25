@@ -2,7 +2,7 @@
 
 use crate::clone::Clone;
 use crate::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
-use crate::fmt;
+use crate::fmt::{self, Write};
 use crate::hash::{Hash, Hasher};
 use crate::marker::Copy;
 use crate::option::Option::{self, None, Some};
@@ -12,45 +12,25 @@ use crate::str::Utf8Error;
 use super::c_char;
 
 /// An error indicating that a nul byte was not in the expected position.
-pub struct FromBytesWithNulError {
-    kind: FromBytesWithNulErrorKind,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FromBytesWithNulErrorKind {
-    InteriorNul(usize),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FromBytesWithNulError {
+    /// There is a nul byte before the last one.
+    InteriorNul {
+        /// Its place.
+        position: usize,
+    },
+    /// The last byte is not nul.
     NotNulTerminated,
 }
 
-impl Clone for FromBytesWithNulError {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl Copy for FromBytesWithNulError {}
-impl PartialEq for FromBytesWithNulError {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind
-    }
-}
-impl Eq for FromBytesWithNulError {}
-impl fmt::Debug for FromBytesWithNulError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FromBytesWithNulError").finish()
-    }
-}
 impl fmt::Display for FromBytesWithNulError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
-            FromBytesWithNulErrorKind::InteriorNul(pos) => {
-                try_res!(f.write_str("data provided contains an interior nul byte at byte pos "));
-                fmt::Display::fmt(&pos, f)
+        match self {
+            FromBytesWithNulError::InteriorNul { position } => {
+                try_res!(f.write_str("data provided contains an interior nul byte at byte position "));
+                fmt::Display::fmt(position, f)
             }
-            FromBytesWithNulErrorKind::NotNulTerminated => {
-                f.write_str("data provided is not nul terminated")
-            }
+            FromBytesWithNulError::NotNulTerminated => f.write_str("data provided is not nul terminated"),
         }
     }
 }
@@ -111,16 +91,12 @@ impl CStr {
                 if i + 1 == bytes.len() {
                     return Ok(unsafe { Self::from_bytes_with_nul_unchecked(bytes) });
                 } else {
-                    return Err(FromBytesWithNulError {
-                        kind: FromBytesWithNulErrorKind::InteriorNul(i),
-                    });
+                    return Err(FromBytesWithNulError::InteriorNul { position: i });
                 }
             }
             i += 1;
         }
-        Err(FromBytesWithNulError {
-            kind: FromBytesWithNulErrorKind::NotNulTerminated,
-        })
+        Err(FromBytesWithNulError::NotNulTerminated)
     }
 
     /// Creates a C string wrapper from a byte slice ending at the first nul byte.
@@ -160,6 +136,11 @@ impl CStr {
     #[inline]
     pub const fn to_str(&self) -> Result<&str, Utf8Error> {
         crate::str::from_utf8(self.to_bytes())
+    }
+
+    #[inline]
+    pub const fn as_c_str(&self) -> &CStr {
+        self
     }
 
     #[inline]
@@ -205,7 +186,42 @@ impl Hash for CStr {
 
 impl fmt::Debug for CStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.to_bytes(), f)
+        try_res!(f.write_char('"'));
+        for chunk in self.to_bytes().utf8_chunks() {
+            for c in chunk.valid().chars() {
+                try_res!(match c {
+                    '\0' => f.write_str("\\0"),
+                    '\x01'..='\x7f' => {
+                        fmt::Display::fmt(&(c as u8).escape_ascii(), f)
+                    }
+                    _ => fmt::Display::fmt(&c.escape_debug(), f),
+                });
+            }
+            try_res!(fmt::Display::fmt(&chunk.invalid().escape_ascii(), f));
+        }
+        f.write_char('"')
+    }
+}
+
+impl crate::default::Default for &CStr {
+    /// The empty string.
+    #[inline]
+    fn default() -> Self {
+        c""
+    }
+}
+
+impl crate::convert::AsRef<CStr> for CStr {
+    #[inline]
+    fn as_ref(&self) -> &CStr {
+        self
+    }
+}
+
+impl PartialEq<&CStr> for CStr {
+    #[inline]
+    fn eq(&self, other: &&CStr) -> bool {
+        *self == **other
     }
 }
 

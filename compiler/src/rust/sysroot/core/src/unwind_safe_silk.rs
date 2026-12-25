@@ -7,10 +7,8 @@ impl<T: ?Sized> !UnwindSafe for &mut T {}
 impl<T: ?Sized> !RefUnwindSafe for crate::cell::UnsafeCell<T> {}
 impl<T: RefUnwindSafe + ?Sized> UnwindSafe for &T {}
 impl<T: RefUnwindSafe + ?Sized> RefUnwindSafe for &T {}
-impl<T: ?Sized> UnwindSafe for *const T {}
-impl<T: ?Sized> UnwindSafe for *mut T {}
-impl<T: ?Sized> RefUnwindSafe for *const T {}
-impl<T: ?Sized> RefUnwindSafe for *mut T {}
+impl<T: RefUnwindSafe + ?Sized> UnwindSafe for *const T {}
+impl<T: RefUnwindSafe + ?Sized> UnwindSafe for *mut T {}
 
 // As in rustc's core, atomics are shared across an unwind without breaking their invariants.
 impl RefUnwindSafe for crate::sync::atomic::AtomicBool {}

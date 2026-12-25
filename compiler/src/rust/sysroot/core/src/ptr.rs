@@ -82,13 +82,13 @@ pub const fn without_provenance_mut<T>(addr: usize) -> *mut T {
 
 /// Converts an address back to a pointer, with some previously exposed provenance.
 #[inline(always)]
-pub fn with_exposed_provenance<T>(addr: usize) -> *const T {
+pub const fn with_exposed_provenance<T>(addr: usize) -> *const T {
     addr as *const T
 }
 
 /// Converts an address back to a mutable pointer, with some previously exposed provenance.
 #[inline(always)]
-pub fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
+pub const fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
     addr as *mut T
 }
 
@@ -736,5 +736,17 @@ impl<T> NonNull<[T]> {
     #[inline(always)]
     pub unsafe fn as_uninit_slice_mut<'a>(self) -> &'a mut [MaybeUninit<T>] {
         crate::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut MaybeUninit<T>, self.len())
+    }
+}
+
+impl<T> crate::default::Default for *const T {
+    fn default() -> Self {
+        null()
+    }
+}
+
+impl<T> crate::default::Default for *mut T {
+    fn default() -> Self {
+        null_mut()
     }
 }

@@ -505,7 +505,7 @@ impl<T: Hash> Hash for [T] {
 impl<T: Hash, const N: usize> Hash for [T; N] {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        T::hash_slice(self, state);
+        self.as_slice().hash(state)
     }
 }
 
@@ -571,3 +571,32 @@ impl_hash_tuple!(
     (A, B, C, D, E, F, G, H, I, J, K),
     (A, B, C, D, E, F, G, H, I, J, K, L),
 );
+
+#[cfg(silk_rustc)]
+impl<F: crate::marker::FnPtr> Hash for F {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.addr().hash(state);
+    }
+}
+
+macro_rules! forward_hasher {
+    ($($method:ident: $int:ty,)*) => {
+        impl<H: Hasher + ?Sized> Hasher for &mut H {
+            fn finish(&self) -> u64 {
+                (**self).finish()
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                (**self).write(bytes)
+            }
+            $(fn $method(&mut self, i: $int) {
+                (**self).$method(i)
+            })*
+        }
+    };
+}
+
+forward_hasher! {
+    write_u8: u8, write_u16: u16, write_u32: u32, write_u64: u64, write_u128: u128, write_usize: usize,
+    write_i8: i8, write_i16: i16, write_i32: i32, write_i64: i64, write_i128: i128, write_isize: isize,
+}

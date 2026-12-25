@@ -10,6 +10,7 @@ use crate::option::Option::{self, None, Some};
 use crate::result::Result::{self, Err, Ok};
 
 /// Indicates whether a value is available or if the current task has been scheduled to receive it later.
+#[derive(Hash, PartialOrd, Ord)]
 #[cfg_attr(silk_rustc, lang = "Poll")]
 pub enum Poll<T> {
     #[cfg_attr(silk_rustc, lang = "Ready")]
@@ -61,6 +62,16 @@ impl<T, E> Poll<Result<T, E>> {
 }
 
 impl<T, E> Poll<Option<Result<T, E>>> {
+    #[inline]
+    pub fn map_err<U, F: FnOnce(E) -> U>(self, f: F) -> Poll<Option<Result<T, U>>> {
+        match self {
+            Ready(Some(Ok(t))) => Ready(Some(Ok(t))),
+            Ready(Some(Err(e))) => Ready(Some(Err(f(e)))),
+            Ready(None) => Ready(None),
+            Pending => Pending,
+        }
+    }
+
     #[inline]
     pub fn map_ok<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<Option<Result<U, E>>> {
         match self {
@@ -167,6 +178,7 @@ impl<T> From<T> for Poll<T> {
 }
 
 /// A virtual function pointer table (vtable) that specifies the behavior of a `RawWaker`.
+#[derive(Clone, Copy, Debug)]
 pub struct RawWakerVTable {
     clone: unsafe fn(*const ()) -> RawWaker,
     wake: unsafe fn(*const ()),
@@ -205,6 +217,7 @@ impl RawWakerVTable {
 
 /// A `RawWaker` allows the implementor of a task executor to create a `Waker`
 /// which provides customized wakeup behavior.
+#[derive(Debug)]
 pub struct RawWaker {
     data: *const (),
     vtable: &'static RawWakerVTable,
@@ -236,6 +249,12 @@ unsafe impl Send for Waker {}
 unsafe impl Sync for Waker {}
 
 impl Waker {
+    #[inline]
+    #[rustc_promotable]
+    pub const unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Self {
+        Waker { waker: RawWaker { data, vtable } }
+    }
+
     #[inline]
     pub const unsafe fn from_raw(waker: RawWaker) -> Waker {
         Waker { waker }
@@ -312,7 +331,8 @@ impl fmt::Debug for Waker {
 #[cfg_attr(silk_rustc, lang = "Context")]
 pub struct Context<'a> {
     waker: &'a Waker,
-    _marker: PhantomData<fn(&'a ()) -> &'a ()>,
+    // Neither `Send` nor `Sync`.
+    _marker: PhantomData<(fn(&'a ()) -> &'a (), *mut ())>,
 }
 
 impl<'a> Context<'a> {
@@ -335,3 +355,19 @@ impl fmt::Debug for Context<'_> {
         f.debug_struct("Context").field("waker", &self.waker).finish()
     }
 }
+
+/// The value of a poll that is ready. Returns from the function when it is pending.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __silk_ready {
+    ($e:expr) => {
+        match $e {
+            $crate::task::Poll::Ready(t) => t,
+            $crate::task::Poll::Pending => {
+                return $crate::task::Poll::Pending;
+            }
+        }
+    };
+}
+
+pub use crate::__silk_ready as ready;

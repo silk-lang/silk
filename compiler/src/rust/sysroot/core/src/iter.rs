@@ -10,6 +10,10 @@ use crate::ops::{ControlFlow, Deref, FnMut, FnOnce, FromResidual, Range, RangeFr
 use crate::option::Option::{self, None, Some};
 use crate::result::Result::{self, Err, Ok};
 
+mod more;
+
+pub use more::chain;
+
 /// Trait for objects which can be stepped forward/backward in a range.
 pub trait Step: Clone + PartialOrd + Sized {
     fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>);
@@ -1674,7 +1678,7 @@ where
 }
 impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> FusedIterator for FlatMap<I, U, F> {}
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Enumerate<I> {
     iter: I,
     count: usize,
@@ -1787,12 +1791,6 @@ where
 pub struct Chain<A, B> {
     a: Option<A>,
     b: Option<B>,
-}
-
-impl<A: Default, B: Default> Default for Chain<A, B> {
-    fn default() -> Self {
-        Chain { a: Some(A::default()), b: Some(B::default()) }
-    }
 }
 
 impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
@@ -2008,7 +2006,7 @@ impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, P>
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Rev<T> {
     iter: T,
 }
@@ -2034,7 +2032,7 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
 impl<I: DoubleEndedIterator + ExactSizeIterator> ExactSizeIterator for Rev<I> {}
 impl<I: DoubleEndedIterator + FusedIterator> FusedIterator for Rev<I> {}
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Cloned<I> {
     it: I,
 }
@@ -2078,7 +2076,7 @@ where
 {
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Copied<I> {
     it: I,
 }
@@ -2298,12 +2296,6 @@ pub struct Fuse<I> {
     iter: Option<I>,
 }
 
-impl<I: Default> Default for Fuse<I> {
-    fn default() -> Self {
-        Fuse { iter: Some(I::default()) }
-    }
-}
-
 impl<I: Iterator> Iterator for Fuse<I> {
     type Item = I::Item;
     #[inline]
@@ -2408,31 +2400,30 @@ impl<B, I: Iterator, St, F: FnMut(&mut St, I::Item) -> Option<B>> Iterator for S
 
 #[derive(Clone)]
 pub struct Once<T> {
-    inner: Option<T>,
+    inner: crate::option::IntoIter<T>,
 }
 
 #[inline]
 pub fn once<T>(value: T) -> Once<T> {
-    Once { inner: Some(value) }
+    Once { inner: Some(value).into_iter() }
 }
 
 impl<T> Iterator for Once<T> {
     type Item = T;
     #[inline]
     fn next(&mut self) -> Option<T> {
-        self.inner.take()
+        self.inner.next()
     }
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = if self.inner.is_some() { 1 } else { 0 };
-        (n, Some(n))
+        self.inner.size_hint()
     }
 }
 
 impl<T> DoubleEndedIterator for Once<T> {
     #[inline]
     fn next_back(&mut self) -> Option<T> {
-        self.inner.take()
+        self.inner.next_back()
     }
 }
 impl<T> ExactSizeIterator for Once<T> {}
@@ -2542,7 +2533,7 @@ impl<A: Clone> DoubleEndedIterator for RepeatN<A> {
 impl<A: Clone> ExactSizeIterator for RepeatN<A> {}
 impl<A: Clone> FusedIterator for RepeatN<A> {}
 
-#[derive(Clone)]
+#[derive(Copy, Clone)]
 pub struct RepeatWith<F> {
     repeater: F,
 }
@@ -2645,19 +2636,19 @@ impl<T, F: FnMut(&T) -> Option<T>> FusedIterator for Successors<T, F> {}
 
 impl<I: fmt::Debug, F> fmt::Debug for Map<I, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Map").field("iter", &self.iter).finish_non_exhaustive()
+        f.debug_struct("Map").field("iter", &self.iter).finish()
     }
 }
 
 impl<I: fmt::Debug, P> fmt::Debug for Filter<I, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Filter").field("iter", &self.iter).finish_non_exhaustive()
+        f.debug_struct("Filter").field("iter", &self.iter).finish()
     }
 }
 
 impl<I: fmt::Debug, F> fmt::Debug for FilterMap<I, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FilterMap").field("iter", &self.iter).finish_non_exhaustive()
+        f.debug_struct("FilterMap").field("iter", &self.iter).finish()
     }
 }
 
@@ -2741,7 +2732,7 @@ impl<I: fmt::Debug, P> fmt::Debug for TakeWhile<I, P> {
         f.debug_struct("TakeWhile")
             .field("iter", &self.iter)
             .field("flag", &self.flag)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -2750,7 +2741,7 @@ impl<I: fmt::Debug, P> fmt::Debug for SkipWhile<I, P> {
         f.debug_struct("SkipWhile")
             .field("iter", &self.iter)
             .field("flag", &self.flag)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -2758,7 +2749,7 @@ impl<I: fmt::Debug, P> fmt::Debug for MapWhile<I, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MapWhile")
             .field("iter", &self.iter)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -2796,7 +2787,7 @@ impl<I: fmt::Debug> fmt::Debug for StepBy<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StepBy")
             .field("iter", &self.iter)
-            .field("step", &self.step)
+            .field("step_minus_one", &self.step)
             .field("first_take", &self.first_take)
             .finish()
     }
@@ -2819,7 +2810,7 @@ impl<I: fmt::Debug> fmt::Debug for Fuse<I> {
 
 impl<I: fmt::Debug, F> fmt::Debug for Inspect<I, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Inspect").field("iter", &self.iter).finish_non_exhaustive()
+        f.debug_struct("Inspect").field("iter", &self.iter).finish()
     }
 }
 
@@ -2828,7 +2819,7 @@ impl<I: fmt::Debug, St: fmt::Debug, F> fmt::Debug for Scan<I, St, F> {
         f.debug_struct("Scan")
             .field("iter", &self.iter)
             .field("state", &self.state)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -2840,7 +2831,7 @@ impl<T: fmt::Debug> fmt::Debug for Once<T> {
 
 impl<F> fmt::Debug for OnceWith<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OnceWith").finish_non_exhaustive()
+        f.write_str(if self.gen_fn.is_some() { "OnceWith(Some(_))" } else { "OnceWith(None)" })
     }
 }
 
@@ -2867,13 +2858,13 @@ impl<F> fmt::Debug for RepeatWith<F> {
 
 impl<T> fmt::Debug for Empty<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Empty").finish_non_exhaustive()
+        f.debug_struct("Empty").finish()
     }
 }
 
 impl<F> fmt::Debug for FromFn<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FromFn").finish_non_exhaustive()
+        f.debug_struct("FromFn").finish()
     }
 }
 
@@ -2881,6 +2872,6 @@ impl<T: fmt::Debug, F> fmt::Debug for Successors<T, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Successors")
             .field("next", &self.next)
-            .finish_non_exhaustive()
+            .finish()
     }
 }

@@ -81,7 +81,7 @@ impl FusedIterator for ArgsOs {}
 
 impl fmt::Debug for ArgsOs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ArgsOs").finish()
+        f.debug_struct("ArgsOs").field("inner", &self.inner.as_slice()).finish()
     }
 }
 
@@ -123,7 +123,7 @@ impl FusedIterator for Args {}
 
 impl fmt::Debug for Args {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Args").finish()
+        f.debug_struct("Args").field("inner", &self.inner.inner.as_slice()).finish()
     }
 }
 
@@ -257,7 +257,7 @@ impl FusedIterator for VarsOs {}
 
 impl fmt::Debug for VarsOs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VarsOs").finish()
+        f.debug_struct("VarsOs").field("inner", &self.inner.as_slice()).finish()
     }
 }
 
@@ -283,7 +283,7 @@ impl FusedIterator for Vars {}
 
 impl fmt::Debug for Vars {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vars").finish()
+        f.debug_struct("Vars").field("inner", &self.inner.inner.as_slice()).finish()
     }
 }
 
@@ -366,9 +366,17 @@ pub fn current_exe() -> io::Result<PathBuf> {
     }
 }
 
+/// The home directory of the user, from the environment or else from the user's record.
+pub fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = var_os("HOME") {
+        return Some(PathBuf::from(home));
+    }
+    let dir = unsafe { unix::home_of(unix::getuid()) }?;
+    Some(PathBuf::from(OsString::from_vec_internal(Vec::from(dir.to_bytes()))))
+}
+
 pub fn temp_dir() -> PathBuf {
     var_os("TMPDIR")
-        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
@@ -399,6 +407,12 @@ impl Iterator for SplitPaths<'_> {
     }
 }
 
+impl fmt::Debug for SplitPaths<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitPaths").finish_non_exhaustive()
+    }
+}
+
 pub fn split_paths<T: AsRef<OsStr> + ?Sized>(unparsed: &T) -> SplitPaths<'_> {
     let bytes = unparsed.as_ref().as_encoded_bytes();
     SplitPaths {
@@ -407,16 +421,25 @@ pub fn split_paths<T: AsRef<OsStr> + ?Sized>(unparsed: &T) -> SplitPaths<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JoinPathsError;
+#[derive(Debug)]
+pub struct JoinPathsError {
+    inner: join_paths::JoinPathsError,
+}
+
+mod join_paths {
+    #[derive(Debug)]
+    pub struct JoinPathsError;
+}
 
 impl fmt::Display for JoinPathsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("failed to join paths (path contains ':')")
+        f.write_str("path segment contains separator `:`")
     }
 }
 
 impl core::error::Error for JoinPathsError {}
+
+const _: fn(&JoinPathsError) -> &join_paths::JoinPathsError = |e| &e.inner;
 
 pub fn join_paths<I, T>(paths: I) -> Result<OsString, JoinPathsError>
 where
@@ -428,7 +451,7 @@ where
     for p in paths {
         let bytes = p.as_ref().as_encoded_bytes();
         if bytes.contains(&b':') {
-            return Err(JoinPathsError);
+            return Err(JoinPathsError { inner: join_paths::JoinPathsError });
         }
         if !first {
             out.push(b':');
@@ -442,3 +465,13 @@ where
 const _: () = {
     let _ = ErrorKind::Other;
 };
+
+// The variables and arguments are those of the thread that asked for them.
+impl !Send for Args {}
+impl !Sync for Args {}
+impl !Send for ArgsOs {}
+impl !Sync for ArgsOs {}
+impl !Send for Vars {}
+impl !Sync for Vars {}
+impl !Send for VarsOs {}
+impl !Sync for VarsOs {}

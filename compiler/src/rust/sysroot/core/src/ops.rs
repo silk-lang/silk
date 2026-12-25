@@ -216,6 +216,7 @@ mod lang_ops {
     }
 
     /// A range only bounded exclusively above (`..end`).
+    #[derive(Hash)]
     #[lang = "RangeTo"]
     pub struct RangeTo<Idx> {
         pub end: Idx,
@@ -492,6 +493,7 @@ mod lang_ops {
     }
 
     /// An endpoint of a range of keys.
+    #[derive(Hash)]
     pub enum Bound<T> {
         Included(T),
         Excluded(T),
@@ -825,7 +827,7 @@ impl<B, C> ControlFlow<B, C> {
     }
 
     #[inline]
-    pub fn break_ok(self) -> Result<B, C> {
+    pub const fn break_ok(self) -> Result<B, C> {
         match self {
             ControlFlow::Continue(c) => Err(c),
             ControlFlow::Break(b) => Ok(b),
@@ -834,7 +836,7 @@ impl<B, C> ControlFlow<B, C> {
 
     /// The value of `Continue` as `Ok`, or of `Break` as `Err`.
     #[inline]
-    pub fn continue_ok(self) -> Result<C, B> {
+    pub const fn continue_ok(self) -> Result<C, B> {
         match self {
             ControlFlow::Continue(c) => Ok(c),
             ControlFlow::Break(b) => Err(b),

@@ -244,6 +244,13 @@ impl<'a, T: Clone> From<&'a [T]> for Cow<'a, [T]> {
     }
 }
 
+impl<'a, T: Clone, const N: usize> From<&'a [T; N]> for Cow<'a, [T]> {
+    #[inline]
+    fn from(s: &'a [T; N]) -> Self {
+        Cow::Borrowed(s)
+    }
+}
+
 impl<'a, T: Clone> From<Vec<T>> for Cow<'a, [T]> {
     #[inline]
     fn from(v: Vec<T>) -> Self {
