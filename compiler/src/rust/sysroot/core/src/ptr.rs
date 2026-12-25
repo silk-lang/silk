@@ -35,6 +35,54 @@ pub const fn dangling_mut<T>() -> *mut T {
     mem::align_of::<T>() as *mut T
 }
 
+/// Creates a pointer with the given address that may not be used to access memory.
+#[inline(always)]
+pub const fn without_provenance<T>(addr: usize) -> *const T {
+    addr as *const T
+}
+
+/// Creates a mutable pointer with the given address that may not be used to access memory.
+#[inline(always)]
+pub const fn without_provenance_mut<T>(addr: usize) -> *mut T {
+    addr as *mut T
+}
+
+/// Creates a pointer from an address that `expose_provenance` gave.
+#[inline(always)]
+pub fn with_exposed_provenance<T>(addr: usize) -> *const T {
+    addr as *const T
+}
+
+/// Creates a mutable pointer from an address that `expose_provenance` gave.
+#[inline(always)]
+pub fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
+    addr as *mut T
+}
+
+/// How many elements of `size` bytes lie between `addr` and the next multiple of `align`:
+/// `usize::MAX` if no whole number of them ends there.
+#[cfg_attr(silk_rustc, track_caller)]
+pub(crate) fn align_offset(addr: usize, size: usize, align: usize) -> usize {
+    if align == 0 || align & (align - 1) != 0 {
+        crate::panicking::panic("align_offset: align is not a power-of-two");
+    }
+    let bytes = addr.wrapping_neg() & (align - 1);
+    if bytes == 0 {
+        return 0;
+    }
+    if size == 1 {
+        return bytes;
+    }
+    let mut n = 1;
+    while n < align && size != 0 {
+        if n.wrapping_mul(size) & (align - 1) == bytes {
+            return n;
+        }
+        n += 1;
+    }
+    usize::MAX
+}
+
 /// Converts a shared reference to a raw pointer.
 #[inline(always)]
 pub const fn from_ref<T: ?Sized>(r: &T) -> *const T {
@@ -458,6 +506,21 @@ impl<T> NonNull<T> {
     #[inline(always)]
     pub const unsafe fn sub(self, count: usize) -> Self {
         NonNull::new_unchecked(self.as_ptr().sub(count))
+    }
+
+    #[inline(always)]
+    pub const unsafe fn offset_from_unsigned(self, origin: NonNull<T>) -> usize {
+        intrinsics::ptr_offset_from_unsigned(self.as_ptr(), origin.as_ptr())
+    }
+
+    #[inline(always)]
+    pub const fn is_aligned(self) -> bool {
+        self.as_ptr().is_aligned()
+    }
+
+    #[inline(always)]
+    pub fn align_offset(self, align: usize) -> usize {
+        self.as_ptr().align_offset(align)
     }
 
     /// Signed offset in units of `T` between `self` and `origin`.

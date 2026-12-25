@@ -466,6 +466,21 @@ impl fmt::Display for StringError {
 
 impl core::error::Error for StringError {}
 
+#[allow(deprecated)]
+impl<E: core::error::Error> core::error::Error for Box<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        core::error::Error::source(&**self)
+    }
+
+    fn description(&self) -> &str {
+        core::error::Error::description(&**self)
+    }
+
+    fn cause(&self) -> Option<&dyn core::error::Error> {
+        core::error::Error::cause(&**self)
+    }
+}
+
 impl<'a> From<crate::string::String> for Box<dyn core::error::Error + Send + Sync + 'a> {
     #[inline]
     fn from(err: crate::string::String) -> Box<dyn core::error::Error + Send + Sync + 'a> {

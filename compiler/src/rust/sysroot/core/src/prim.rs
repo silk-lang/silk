@@ -1172,6 +1172,9 @@ mod silk_prim_impls {
                 }
                 #[inline] pub const fn wrapping_add(self, rhs: Self) -> Self { intrinsics::wrapping_add(self, rhs) }
                 #[inline] pub const fn wrapping_add_signed(self, rhs: $signed) -> Self { self.wrapping_add(rhs as Self) }
+                #[inline] pub const unsafe fn unchecked_add(self, rhs: Self) -> Self { intrinsics::unchecked_add(self, rhs) }
+                #[inline] pub const unsafe fn unchecked_sub(self, rhs: Self) -> Self { intrinsics::unchecked_sub(self, rhs) }
+                #[inline] pub const unsafe fn unchecked_mul(self, rhs: Self) -> Self { intrinsics::unchecked_mul(self, rhs) }
                 #[inline] pub const fn wrapping_sub(self, rhs: Self) -> Self { intrinsics::wrapping_sub(self, rhs) }
                 #[inline] pub const fn wrapping_mul(self, rhs: Self) -> Self { intrinsics::wrapping_mul(self, rhs) }
                 #[inline] pub const fn wrapping_div(self, rhs: Self) -> Self { self / rhs }
@@ -1415,6 +1418,9 @@ mod silk_prim_impls {
                 #[inline] pub const fn is_negative(self) -> bool { self < 0 }
                 #[inline] pub const fn wrapping_add(self, rhs: Self) -> Self { intrinsics::wrapping_add(self, rhs) }
                 #[inline] pub const fn wrapping_add_unsigned(self, rhs: $u) -> Self { (self as $u).wrapping_add(rhs) as Self }
+                #[inline] pub const unsafe fn unchecked_add(self, rhs: Self) -> Self { intrinsics::unchecked_add(self, rhs) }
+                #[inline] pub const unsafe fn unchecked_sub(self, rhs: Self) -> Self { intrinsics::unchecked_sub(self, rhs) }
+                #[inline] pub const unsafe fn unchecked_mul(self, rhs: Self) -> Self { intrinsics::unchecked_mul(self, rhs) }
                 #[inline] pub const fn wrapping_sub(self, rhs: Self) -> Self { intrinsics::wrapping_sub(self, rhs) }
                 #[inline] pub const fn wrapping_sub_unsigned(self, rhs: $u) -> Self { (self as $u).wrapping_sub(rhs) as Self }
                 #[inline] pub const fn wrapping_mul(self, rhs: Self) -> Self { intrinsics::wrapping_mul(self, rhs) }
@@ -1875,6 +1881,19 @@ mod silk_prim_impls {
     }
 
     impl<T> *const T {
+        #[inline] pub const unsafe fn offset_from_unsigned(self, origin: *const T) -> usize { intrinsics::ptr_offset_from_unsigned(self as *const T, origin) }
+        #[inline] pub const fn is_aligned(self) -> bool { (self as usize) % mem::align_of::<T>() == 0 }
+        #[inline] pub const unsafe fn byte_offset(self, count: isize) -> *const T { (self as *const u8).offset(count) as *const T }
+        #[inline] pub const unsafe fn byte_add(self, count: usize) -> *const T { (self as *const u8).add(count) as *const T }
+        #[inline] pub const unsafe fn byte_sub(self, count: usize) -> *const T { (self as *const u8).sub(count) as *const T }
+        #[inline] pub const unsafe fn byte_offset_from<U>(self, origin: *const U) -> isize { intrinsics::ptr_offset_from(self as *const u8, origin as *const u8) }
+        #[inline] pub const fn wrapping_byte_offset(self, count: isize) -> *const T { (self as *const u8).wrapping_offset(count) as *const T }
+        #[inline] pub const fn wrapping_byte_add(self, count: usize) -> *const T { (self as *const u8).wrapping_add(count) as *const T }
+        #[inline] pub const fn wrapping_byte_sub(self, count: usize) -> *const T { (self as *const u8).wrapping_sub(count) as *const T }
+        #[inline] pub fn with_addr(self, addr: usize) -> *const T { self.wrapping_byte_offset(addr.wrapping_sub(self as usize) as isize) }
+        #[inline] pub fn map_addr(self, f: impl FnOnce(usize) -> usize) -> *const T { self.with_addr(f(self as usize)) }
+        #[inline] pub fn expose_provenance(self) -> usize { self as usize }
+        #[inline] pub fn align_offset(self, align: usize) -> usize { crate::ptr::align_offset(self as usize, mem::size_of::<T>(), align) }
         #[inline] pub const unsafe fn offset(self, count: isize) -> *const T { intrinsics::arith_offset(self, count) }
         #[inline] pub const fn wrapping_offset(self, count: isize) -> *const T {
             let addr = (self as usize).wrapping_add((count as usize).wrapping_mul(mem::size_of::<T>()));
@@ -1907,6 +1926,19 @@ mod silk_prim_impls {
     }
 
     impl<T> *mut T {
+        #[inline] pub const unsafe fn offset_from_unsigned(self, origin: *const T) -> usize { intrinsics::ptr_offset_from_unsigned(self as *const T, origin) }
+        #[inline] pub const fn is_aligned(self) -> bool { (self as usize) % mem::align_of::<T>() == 0 }
+        #[inline] pub const unsafe fn byte_offset(self, count: isize) -> *mut T { (self as *mut u8).offset(count) as *mut T }
+        #[inline] pub const unsafe fn byte_add(self, count: usize) -> *mut T { (self as *mut u8).add(count) as *mut T }
+        #[inline] pub const unsafe fn byte_sub(self, count: usize) -> *mut T { (self as *mut u8).sub(count) as *mut T }
+        #[inline] pub const unsafe fn byte_offset_from<U>(self, origin: *const U) -> isize { intrinsics::ptr_offset_from(self as *const u8, origin as *const u8) }
+        #[inline] pub const fn wrapping_byte_offset(self, count: isize) -> *mut T { (self as *mut u8).wrapping_offset(count) as *mut T }
+        #[inline] pub const fn wrapping_byte_add(self, count: usize) -> *mut T { (self as *mut u8).wrapping_add(count) as *mut T }
+        #[inline] pub const fn wrapping_byte_sub(self, count: usize) -> *mut T { (self as *mut u8).wrapping_sub(count) as *mut T }
+        #[inline] pub fn with_addr(self, addr: usize) -> *mut T { self.wrapping_byte_offset(addr.wrapping_sub(self as usize) as isize) }
+        #[inline] pub fn map_addr(self, f: impl FnOnce(usize) -> usize) -> *mut T { self.with_addr(f(self as usize)) }
+        #[inline] pub fn expose_provenance(self) -> usize { self as usize }
+        #[inline] pub fn align_offset(self, align: usize) -> usize { crate::ptr::align_offset(self as usize, mem::size_of::<T>(), align) }
         #[inline] pub const unsafe fn offset(self, count: isize) -> *mut T { intrinsics::arith_offset(self as *const T, count) as *mut T }
         #[inline] pub const fn wrapping_offset(self, count: isize) -> *mut T {
             let addr = (self as usize).wrapping_add((count as usize).wrapping_mul(mem::size_of::<T>()));

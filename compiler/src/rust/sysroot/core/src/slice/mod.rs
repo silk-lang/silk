@@ -1956,6 +1956,177 @@ impl<T> [T] {
     }
 
     #[inline]
+    pub unsafe fn split_at_unchecked(&self, mid: usize) -> (&[T], &[T]) {
+        let p = self.as_ptr();
+        (from_raw_parts(p, mid), from_raw_parts(p.add(mid), self.len() - mid))
+    }
+
+    #[inline]
+    pub unsafe fn split_at_mut_unchecked(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
+        let n = self.len();
+        let p = self.as_mut_ptr();
+        (from_raw_parts_mut(p, mid), from_raw_parts_mut(p.add(mid), n - mid))
+    }
+
+    #[inline]
+    pub fn split_at_checked(&self, mid: usize) -> Option<(&[T], &[T])> {
+        if mid <= self.len() {
+            Some(unsafe { self.split_at_unchecked(mid) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn split_at_mut_checked(&mut self, mid: usize) -> Option<(&mut [T], &mut [T])> {
+        if mid <= self.len() {
+            Some(unsafe { self.split_at_mut_unchecked(mid) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn first_chunk<const N: usize>(&self) -> Option<&[T; N]> {
+        match self.split_first_chunk() {
+            Some((first, _)) => Some(first),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn first_chunk_mut<const N: usize>(&mut self) -> Option<&mut [T; N]> {
+        match self.split_first_chunk_mut() {
+            Some((first, _)) => Some(first),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn last_chunk<const N: usize>(&self) -> Option<&[T; N]> {
+        match self.split_last_chunk() {
+            Some((_, last)) => Some(last),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn last_chunk_mut<const N: usize>(&mut self) -> Option<&mut [T; N]> {
+        match self.split_last_chunk_mut() {
+            Some((_, last)) => Some(last),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn split_first_chunk<const N: usize>(&self) -> Option<(&[T; N], &[T])> {
+        match self.split_at_checked(N) {
+            Some((first, rest)) => Some((unsafe { &*(first.as_ptr() as *const [T; N]) }, rest)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn split_first_chunk_mut<const N: usize>(&mut self) -> Option<(&mut [T; N], &mut [T])> {
+        match self.split_at_mut_checked(N) {
+            Some((first, rest)) => Some((unsafe { &mut *(first.as_mut_ptr() as *mut [T; N]) }, rest)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn split_last_chunk<const N: usize>(&self) -> Option<(&[T], &[T; N])> {
+        if self.len() < N {
+            return None;
+        }
+        let (rest, last) = unsafe { self.split_at_unchecked(self.len() - N) };
+        Some((rest, unsafe { &*(last.as_ptr() as *const [T; N]) }))
+    }
+
+    #[inline]
+    pub fn split_last_chunk_mut<const N: usize>(&mut self) -> Option<(&mut [T], &mut [T; N])> {
+        let n = self.len();
+        if n < N {
+            return None;
+        }
+        let (rest, last) = unsafe { self.split_at_mut_unchecked(n - N) };
+        Some((rest, unsafe { &mut *(last.as_mut_ptr() as *mut [T; N]) }))
+    }
+
+    /// The slice as an array, if it has exactly `N` elements.
+    #[inline]
+    pub fn as_array<const N: usize>(&self) -> Option<&[T; N]> {
+        if self.len() == N {
+            Some(unsafe { &*(self.as_ptr() as *const [T; N]) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub unsafe fn as_chunks_unchecked<const N: usize>(&self) -> &[[T; N]] {
+        from_raw_parts(self.as_ptr() as *const [T; N], self.len() / N)
+    }
+
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    pub fn as_chunks<const N: usize>(&self) -> (&[[T; N]], &[T]) {
+        if N == 0 {
+            crate::panicking::panic("chunk size must be non-zero");
+        }
+        let (multiple, rest) = unsafe { self.split_at_unchecked(self.len() / N * N) };
+        (unsafe { multiple.as_chunks_unchecked() }, rest)
+    }
+
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    pub fn as_rchunks<const N: usize>(&self) -> (&[T], &[[T; N]]) {
+        if N == 0 {
+            crate::panicking::panic("chunk size must be non-zero");
+        }
+        let (rest, multiple) = unsafe { self.split_at_unchecked(self.len() % N) };
+        (rest, unsafe { multiple.as_chunks_unchecked() })
+    }
+
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    pub fn as_chunks_mut<const N: usize>(&mut self) -> (&mut [[T; N]], &mut [T]) {
+        if N == 0 {
+            crate::panicking::panic("chunk size must be non-zero");
+        }
+        let count = self.len() / N;
+        let (multiple, rest) = unsafe { self.split_at_mut_unchecked(count * N) };
+        (unsafe { from_raw_parts_mut(multiple.as_mut_ptr() as *mut [T; N], count) }, rest)
+    }
+
+    #[inline]
+    pub fn strip_prefix(&self, prefix: &[T]) -> Option<&[T]>
+    where
+        T: PartialEq,
+    {
+        match self.split_at_checked(prefix.len()) {
+            Some((head, tail)) if head == prefix => Some(tail),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn strip_suffix(&self, suffix: &[T]) -> Option<&[T]>
+    where
+        T: PartialEq,
+    {
+        if self.len() < suffix.len() {
+            return None;
+        }
+        let (head, tail) = unsafe { self.split_at_unchecked(self.len() - suffix.len()) };
+        if tail == suffix {
+            Some(head)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
     pub fn chunks(&self, chunk_size: usize) -> Chunks<'_, T> {
         slice_chunks(self, chunk_size)

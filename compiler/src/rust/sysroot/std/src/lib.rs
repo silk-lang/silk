@@ -8,7 +8,7 @@ extern crate alloc as alloc_crate;
 
 #[allow(deprecated)]
 pub use core::{
-    any, arch, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future, hash,
+    any, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future, hash,
     hint, i128, i16, i32, i64, i8, isize, iter, marker, mem, num, ops, option, ptr, result, u128,
     u16, u32, u64, u8, usize,
 };
@@ -27,6 +27,8 @@ pub use core::intrinsics;
 pub use alloc_crate::{boxed, rc, string, vec};
 
 pub mod alloc;
+pub mod arch;
+pub mod backtrace;
 pub mod borrow {
     pub use alloc_crate::borrow::*;
 }
@@ -40,6 +42,11 @@ pub mod fmt {
 mod float_math;
 pub mod fs;
 pub mod io;
+pub mod net {
+    pub use core::net::{
+        AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
+    };
+}
 pub mod os;
 pub mod panic;
 pub mod path;
