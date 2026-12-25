@@ -15,6 +15,7 @@ use crate::slice::SliceIndex;
 mod lossy;
 mod more;
 
+pub use crate::prim::ParseBoolError;
 pub use lossy::{Utf8Chunk, Utf8Chunks};
 #[allow(deprecated)]
 pub use more::LinesAny;

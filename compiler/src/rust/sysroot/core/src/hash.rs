@@ -505,7 +505,7 @@ impl<T: Hash> Hash for [T] {
 impl<T: Hash, const N: usize> Hash for [T; N] {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        T::hash_slice(self, state);
+        self.as_slice().hash(state)
     }
 }
 

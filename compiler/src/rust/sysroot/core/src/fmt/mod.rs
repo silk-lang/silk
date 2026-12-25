@@ -1592,3 +1592,24 @@ pub fn format(args: Arguments<'_>) -> Result {
     let _ = args;
     Ok(())
 }
+
+/// A value that `f` formats, as `Debug` and as `Display`.
+#[must_use = "returns a type implementing Debug and Display, which do not have any effects unless they are used"]
+pub const fn from_fn<F: Fn(&mut Formatter<'_>) -> Result>(f: F) -> FromFn<F> {
+    FromFn(f)
+}
+
+/// What `from_fn` gives.
+pub struct FromFn<F>(F);
+
+impl<F: Fn(&mut Formatter<'_>) -> Result> Debug for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        (self.0)(f)
+    }
+}
+
+impl<F: Fn(&mut Formatter<'_>) -> Result> Display for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        (self.0)(f)
+    }
+}

@@ -1267,3 +1267,10 @@ address_bits! {
     fetch_and &;
     fetch_xor ^;
 }
+
+/// Tells the processor that it is in a spin loop.
+#[inline]
+#[deprecated(since = "1.51.0", note = "use hint::spin_loop instead")]
+pub fn spin_loop_hint() {
+    crate::hint::spin_loop()
+}

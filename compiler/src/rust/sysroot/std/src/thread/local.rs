@@ -117,22 +117,34 @@ mod imp {
         where
             F: FnOnce(&T) -> R,
         {
+            self.with_first(None, |v, _| f(v))
+        }
+
+        /// Calls `f` with the value. When there is none yet, `first` becomes the value in place of
+        /// what the initializer gives; otherwise `f` gets it back.
+        pub fn with_first<F, R>(&'static self, first: Option<T>, f: F) -> Result<R, AccessError>
+        where
+            F: FnOnce(&T, Option<T>) -> R,
+        {
             let key = self.ensure_key();
             let ptr = unsafe { pthread_getspecific(key) } as *mut Slot<T>;
             if !ptr.is_null() {
                 return unsafe {
                     match &*ptr {
-                        Slot::Alive(v) => Ok(f(v)),
+                        Slot::Alive(v) => Ok(f(v, first)),
                         Slot::Destroyed => Err(AccessError),
                     }
                 };
             }
-            let val = (self.init)();
+            let val = match first {
+                Some(first) => first,
+                None => (self.init)(),
+            };
             let ptr2 = unsafe { pthread_getspecific(key) } as *mut Slot<T>;
             if !ptr2.is_null() {
                 return unsafe {
                     match &*ptr2 {
-                        Slot::Alive(v) => Ok(f(v)),
+                        Slot::Alive(v) => Ok(f(v, None)),
                         Slot::Destroyed => Err(AccessError),
                     }
                 };
@@ -144,7 +156,7 @@ mod imp {
                     register_dtor(destroy_value::<T>, boxed as *mut c_void);
                 }
                 match &*boxed {
-                    Slot::Alive(v) => Ok(f(v)),
+                    Slot::Alive(v) => Ok(f(v, None)),
                     Slot::Destroyed => Err(AccessError),
                 }
             }
@@ -183,9 +195,15 @@ impl<T: 'static> LocalKey<T> {
 }
 
 impl<T: 'static> LocalKey<Cell<T>> {
+    /// Sets the value, without running the initializer when there is none yet.
     #[inline]
     pub fn set(&'static self, value: T) {
-        self.with(|c| c.set(value));
+        let set = self.inner.with_first(Some(Cell::new(value)), |c, rest| {
+            if let Some(value) = rest {
+                c.set(value.into_inner());
+            }
+        });
+        set.expect("cannot access a Thread Local Storage value during or after destruction")
     }
 
     #[inline]
@@ -237,9 +255,12 @@ impl<T: 'static> LocalKey<RefCell<T>> {
 
     #[inline]
     pub fn set(&'static self, value: T) {
-        self.with(|rc| {
-            *rc.borrow_mut() = value;
+        let set = self.inner.with_first(Some(RefCell::new(value)), |rc, rest| {
+            if let Some(value) = rest {
+                *rc.borrow_mut() = value.into_inner();
+            }
         });
+        set.expect("cannot access a Thread Local Storage value during or after destruction")
     }
 
     #[inline]
