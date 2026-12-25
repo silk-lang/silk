@@ -65,6 +65,7 @@ import lang.diag {
 import lang.driver_runtime as RT
 import lang.fiber_rt as FiberRt
 import lang.generics { TemplateEnvKind }
+import lang.llvm_ahead { AheadPlan, AheadUnit, LlvmAhead }
 import lang.llvm_codegen as LLVM
 import lang.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions }
 import lang.module_graph as MG { ImportItem, ModuleGraph, ModuleImportEdge, ModuleNode, TestGraphResult }
@@ -981,6 +982,22 @@ fn llvmCacheDir(
   return codegen_cache.directoryFor(a, outBuf.asStr())
 }
 
+// Where the output goes, or nothing.
+fn llvmOutput(a: AllocRef, opts: &CcOptions, workingDir: &[u8]) -> Result<ByteBuf, AllocError> {
+  if let .Some(path) = &opts.output { return resolveAgainst(a, workingDir, path.asBytes()) }
+  if (opts.action == CcAction.Link) { return joinPath(a, workingDir, "a.out") }
+  return .Ok(ByteBuf.new(a))
+}
+
+// Keep mutable linker scratch and runtime files beside the output.
+// Only immutable, content-addressed LLVM objects may cross projects.
+fn llvmObjects(a: AllocRef, opts: &CcOptions, cacheDir: &[u8]) -> Result<ByteBuf, AllocError> {
+  if (!opts.noDiskCache && Type.isVariant(&opts.cacheDir, .None)) {
+    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, "") { return path_mod.join(a, root.asStr(), "llvm-obj") }
+  }
+  return ByteBuf.fromSlice(a, cacheDir)
+}
+
 fn buildLlvmNativeLinkInputs(
   a: AllocRef,
   objSlice: &[ByteBuf],
@@ -1165,14 +1182,7 @@ fn runLlvmBackend<'a>(
     }
     sji = sji + 1
   }
-  var outPath = ByteBuf.new(a)
-  if (Type.isVariant(&opts.output, .Some)) {
-    var oPath = &Type.payload(&opts.output, .Some)
-    outPath = try resolveAgainst(a, build.workingDir, oPath.asBytes())
-  } else if (isLink) {
-    var aOut: &[u8] = "a.out"
-    outPath = try joinPath(a, build.workingDir, aOut)
-  }
+  var outPath = try llvmOutput(a, opts, build.workingDir)
   var cacheDir = try llvmCacheDir(a, build.workingDir, &opts.cacheDir, outPath.asBytes())
 
   // Adaptive CGU strategy matching Stage 0 `Driver.silk`.
@@ -1183,15 +1193,7 @@ fn runLlvmBackend<'a>(
   }
   var nativeActive = try LLVM.nativeBackendActive(a, target, probeOpts)
   var workerCount: usize = (opts.jobs > 0) ? @cast<usize>(opts.jobs) : 4
-  // Keep mutable linker scratch and runtime files beside the output.
-  // Only immutable, content-addressed LLVM objects may cross projects.
-  var objectsDir = ByteBuf.new(a)
-  if (!opts.noDiskCache && Type.isVariant(&opts.cacheDir, .None)) {
-    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, "") {
-      objectsDir = try path_mod.join(a, root.asStr(), "llvm-obj")
-    }
-  }
-  if (objectsDir.isEmpty()) { objectsDir = try cacheDir.clone(a) }
+  var objectsDir = try llvmObjects(a, opts, cacheDir.asBytes())
   var jobs = Vec<ModuleCompileJob>.new(a)
   var divided = Vec<LlvmUnit>.new(a)
   // By object, where the lines of its functions start.
@@ -3146,6 +3148,8 @@ owned struct SilkWorkerQueue {
   events: ModuleEvents,
   crew: Crew,
   launch: Launch,
+  // What the crew does with nothing else to do.
+  ahead: Option<LlvmAhead>,
 }
 
 owned struct ModuleWorkerSpec {
@@ -3625,15 +3629,23 @@ impl ModulePool {
 }
 
 fn runModuleWorker(pool: Arc<ModulePool>) -> bool {
-  const crew = &pool.get().queue.get().crew
-  while (crew.serve()) {
-    if let .Some(spec) = pool.get().receive() {
-      timeline.mark("module", spec.task.modId, false)
-      if let .Ok(r) = runModuleWorkerCore(spec.alloc, &spec) {
-        pool.get().finish(r)
-      }
-      timeline.mark("module", spec.task.modId, true)
-      spec.queue.get().events.send(ModuleEvent { .id = spec.task.modId, .iface = Option<ModuleInterface>.None })
+  const queue = pool.get().queue.get()
+  while (true) {
+    match queue.crew.serve() {
+      .Task => {
+        if let .Some(spec) = pool.get().receive() {
+          timeline.mark("module", spec.task.modId, false)
+          if let .Ok(r) = runModuleWorkerCore(spec.alloc, &spec) {
+            pool.get().finish(r)
+          }
+          timeline.mark("module", spec.task.modId, true)
+          queue.events.send(ModuleEvent { .id = spec.task.modId, .iface = Option<ModuleInterface>.None })
+        }
+      },
+      .Extra => {
+        if let .Some(ahead) = &queue.ahead { _ = queue.crew.submitExtras(ahead.work(), &queue.launch) }
+      },
+      .End => { return true },
     }
   }
   return true
@@ -4181,6 +4193,33 @@ fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, 
   return .Ok(true)
 }
 
+// Gives the code of module `id` to LLVM as soon as a thread has time for it.
+fn offerAhead(b: BuildCtx, graph: &ModuleGraph, queue: &SilkWorkerQueue, mods: &Modules, id: u32, code: &[u8]) -> Result<bool, AllocError> {
+  const ahead = match &queue.ahead { .Some(v) => v, .None => { return .Ok(false) } }
+  const nodes = graph.modules.asSlice()
+  // The link is as soon for the last module when there is nothing else. Only the link knows what functions
+  // of cached modules there are to copy.
+  if ((mods.completed + 1 >= nodes.len && !ahead.busy()) || (ahead.copies() && mods.reused != 0)) { return .Ok(false) }
+  const wa = b.workerAlloc.asAllocRef()
+  const node = &nodes[id]
+  const edges = node.imports.asSlice()
+  var needs = Vec<usize>.new(wa)
+  for (var e: usize = 0; ahead.copies() && e < edges.len; e++) {
+    if (!edges[e].isCImport) { try needs.push(@cast<usize>(edges[e].targetModuleId)) }
+  }
+  const order = graph.topoOrder.asSlice()
+  var place = 0usize
+  while (place < order.len && order[place] != id) { place++ }
+  var names = Vec<ByteBuf>.new(wa)
+  try names.push(try ByteBuf.fromSlice(wa, node.filePath.asBytes()))
+  try ahead.offer(AheadUnit {
+    .id = @cast<usize>(id), .needs = needs, .fragments = try ByteBuf.fromSlice(wa, code), .place = place,
+    .file = try ByteBuf.fromSlice(wa, node.filePath.asBytes()), .prefix = try localPrefix(wa, names.asSlice(), 0),
+  })
+  if (!queue.crew.submitExtras(1, &queue.launch)) { ahead.discard() }
+  return .Ok(true)
+}
+
 fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
   queue: &Arc<SilkWorkerQueue>, pool: &Arc<ModulePool>, encodePerMod: bool,
   cacheable: bool, mods: &mut Modules, persist: &mut PersistCache,
@@ -4249,6 +4288,7 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
       .None => { return .Err(AllocError.OutOfMemory) },
     }
     const id = r.modId
+    if (r.ok) { _ = try offerAhead(b, graph, q, mods, id, r.encodedLlvm.asBytes()) }
     if (r.ok && mods.ifaceLoaded.asSlice()[id]) {
       // The worker has already transferred ownership. Never replace a slot
       // while another worker can hold an immutable reference to it.
@@ -4262,6 +4302,27 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
     plan.results.asMutSlice()[id] = .Some(r)
   }
   return .Ok(true)
+}
+
+// For a program that LLVM compiles in this process, module by module (`runLlvmBackend`).
+fn planAhead(b: BuildCtx, encodePerMod: bool) -> Result<Option<LlvmAhead>, AllocError> {
+  const opts = b.opts
+  if (b.cfg.backend != CU.UnitBackend.Llvm || !encodePerMod || opts.lto != CcLto.None || opts.differential || LLVM.isWasm(b.target)) {
+    return .Ok(.None)
+  }
+  const options: ModuleOptions = { .optLevel = opts.optLevel, .lto = CcLto.None, .wasmSjlj = false }
+  if (!(try LLVM.nativeBackendActive(b.alloc, b.target, options))) { return .Ok(.None) }
+  const wa = b.workerAlloc.asAllocRef()
+  const output = try llvmOutput(b.alloc, opts, b.workingDir)
+  const beside = try llvmCacheDir(b.alloc, b.workingDir, &opts.cacheDir, output.asBytes())
+  const lines = opts.debugLevel > 0
+  return .Ok(.Some(LlvmAhead.new(wa, AheadPlan {
+    .target = b.target.id(), .options = options, .directory = try llvmObjects(wa, opts, beside.asBytes()),
+    .identity = try LLVM.moduleIdentity(wa, &CcTools.none(wa), b.target, options, true),
+    .movable = b.target.id() == TargetId.X8664UnknownLinuxGnu,
+    .imports = !lines && (opts.optLevel == CcOptLevel.O2 || opts.optLevel == CcOptLevel.O3),
+    .lines = lines, .workingDir = try ByteBuf.fromSlice(wa, b.workingDir),
+  })))
 }
 
 fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodePerMod: bool, cacheable: bool,
@@ -4278,6 +4339,7 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     .events = try ModuleEvents.new(wa, n),
     .crew = Crew.new(wa, workers),
     .launch = Launch { .context = @cast<*const void>(&door), .start = &startModuleWorker },
+    .ahead = try planAhead(b, encodePerMod),
   })
   var plan = try newSchedule(b.alloc, graph)
   var pool = try Arc<ModulePool>.new(b.workerAlloc, ModulePool {
@@ -4287,6 +4349,9 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
   })
   door.pool = .Some(pool.clone())
   var outcome = scheduleModules(b, graph, &mut plan, &queue, &pool, encodePerMod, cacheable, mods, persist, errors)
+  if let .Some(ahead) = &queue.get().ahead {
+    if (match &outcome { .Ok(whole) => *whole, .Err(_) => false }) { ahead.finish() } else { ahead.discard() }
+  }
   // On early exit discard queued work and wait for in-flight jobs, which can still hold pointers
   // to published slots.
   var threads = pool.get().close(b.alloc)
