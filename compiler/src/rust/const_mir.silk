@@ -4,10 +4,11 @@
 //! An evaluation ends with a value, with an error of the program (undefined behavior, a panic, an
 //! invalid final value), or as unsupported when it needs a body or an operation this crate does
 //! not have. A caller must not report an unsupported evaluation as an error of the program.
-import rust.ast { ExprId }
+import rust.ast { AstArena, ExprId }
 import rust.const_eval as ce
 import rust.diag { Diag, DiagBag, DiagCode, DiagLevel }
 import rust.layout {
+  LayoutError,
   AbiSpec, AdtKind, AdtRegistry, ctzU64, LayoutEngine, LayoutId, ScalarSpec, ScalarValueKind, TagEncodingKind, U128Val, WrappingRange
 }
 import rust.lower_ssa {
@@ -16,6 +17,7 @@ import rust.lower_ssa {
 import rust.mir {
   AggregateKind,
   AssertKind,
+  BasicBlock,
   BinOp,
   BodyId,
   CastKind,
@@ -38,6 +40,8 @@ import rust.mir {
 }
 import rust.mono {
   bodyChecksOverflow,
+  collectConstUses,
+  ConstUse,
   BodyLoc,
   computeTypeIdHash,
   ConstBodyEval,
@@ -65,7 +69,7 @@ import rust.span { IdentInterner, NO_SYMBOL, SourceMap, Span, SymbolId }
 import rust.traits { ImplSourceKind, InferTable, NO_TRAIT_IDX, substTy, TraitEnv, TraitSolver }
 import rust.metadata as meta
 import rust.metadata { CrateMetadata }
-import rust.typeck { CrateTypeckResult, DeferredConst }
+import rust.typeck { CrateTypeckResult, DeferredConst, NodeResolutionKind }
 import rust.types {
   Abi,
   closureCapturesEnd,
@@ -234,6 +238,7 @@ pub struct Loc {
   variant: u32,
   /// Alignment that an access must satisfy, when the location was reached through a pointer.
   align: u32,
+  viaPtr: bool,
 }
 
 pub enum ValKind : u8 {
@@ -323,7 +328,7 @@ fn ptrAdd(p: Ptr, off: u64) -> Ptr {
 
 fn locOf(ptr: Ptr, ty: TyId) -> Loc {
   return Loc {
-    .ptr = ptr, .meta = scalarU64(0u64), .hasMeta = false, .ty = ty, .variant = 0u32, .align = 0u32
+    .ptr = ptr, .meta = scalarU64(0u64), .hasMeta = false, .ty = ty, .variant = 0u32, .align = 0u32, .viaPtr = false
   }
 }
 
@@ -480,6 +485,8 @@ pub owned struct Machine {
   vtTargets: Vec<VtTarget>,
   callees: HashMap<CalleeKey, Callee>,
   consts: HashMap<ConstKey, ConstEntry>,
+  /// The generic constants that the local bodies name, by body.
+  requiredConsts: HashMap<u32, Vec<ConstUse>>,
   statics: HashMap<DefId, u32>,
   /// Allocations of the AST evaluator already copied into this machine's memory.
   imported: HashMap<ce.AllocId, u32>,
@@ -494,11 +501,15 @@ pub owned struct Machine {
   exportMutable: bool,
   rootSpan: Span,
   errSpan: Span,
+  /// The memory of the static whose initializer runs.
+  rootStatic: u32,
   errMsg: ByteBuf,
   /// Whether the error is reported without rustc's E0080 code.
   errCode: DiagCode,
   /// The report of the failure that the last evaluation ran into.
   errReport: usize,
+  /// Whether the value being validated may hold references that ended.
+  mayDangle: bool,
   pub reports: Vec<Report>,
   staticTys: Vec<StaticTy>,
   /// Whether `long_running_const_eval` is allowed in the crate.
@@ -516,6 +527,7 @@ impl Machine {
       .vtTargets = Vec<VtTarget>.new(a),
       .callees = HashMap<CalleeKey, Callee>.new(a),
       .consts = HashMap<ConstKey, ConstEntry>.new(a),
+      .requiredConsts = HashMap<u32, Vec<ConstUse>>.new(a),
       .statics = HashMap<DefId, u32>.new(a),
       .imported = HashMap<ce.AllocId, u32>.new(a),
       .scratchBytes = Vec<u8>.new(a),
@@ -527,9 +539,11 @@ impl Machine {
       .exportMutable = false,
       .rootSpan = Span.empty(),
       .errSpan = Span.empty(),
+      .rootStatic = NO_SLOT,
       .errMsg = ByteBuf.new(a),
       .errCode = DiagCode.ConstEvalError,
       .errReport = ~0usize,
+      .mayDangle = false,
       .reports = Vec<Report>.new(a),
       .staticTys = Vec<StaticTy>.new(a),
       .longEvalAllowed = false,
@@ -760,6 +774,47 @@ impl Machine {
 // -------------------------------------------------------------------------------------------------
 // Interpreter
 // -------------------------------------------------------------------------------------------------
+/// The values that the references in a pattern lead to, and which of them leads to which.
+owned struct PatternWalk {
+  nodes: Vec<Loc>,
+  known: HashMap<ConstKey, u32>,
+  cur: u32,
+  from: Vec<u32>,
+  to: Vec<u32>,
+}
+
+impl PatternWalk {
+  fn hasCycle(self: &Self, a: AllocRef) -> Result<bool, AllocError> {
+    const n = self.nodes.len()
+    // Edges by source, and how many lead to each value.
+    var next = Vec<u32>.new(a)
+    _ = try next.pushRepeated(~0u32, self.from.len())
+    var first = Vec<u32>.new(a)
+    _ = try first.pushRepeated(~0u32, n)
+    var degree = try Vec<u32>.zeroed(a, n)
+    for (var e: usize = 0; e < self.from.len(); e++) {
+      const f = @cast<usize>(self.from.asSlice()[e])
+      next.asMutSlice()[e] = first.asSlice()[f]
+      first.asMutSlice()[f] = @cast<u32>(e)
+      degree.asMutSlice()[@cast<usize>(self.to.asSlice()[e])] += 1u32
+    }
+    var ready = Vec<u32>.new(a)
+    for (var i: usize = 0; i < n; i++) { if (degree.asSlice()[i] == 0u32) { try ready.push(@cast<u32>(i)) } }
+    var done: usize = 0usize
+    while (true) {
+      const i = match ready.pop() { .Some(x) => x, .None => { break } }
+      done += 1usize
+      for (var e = first.asSlice()[@cast<usize>(i)]; e != ~0u32;) {
+        const t = @cast<usize>(self.to.asSlice()[@cast<usize>(e)])
+        degree.asMutSlice()[t] -= 1u32
+        if (degree.asSlice()[t] == 0u32) { try ready.push(@cast<u32>(t)) }
+        e = next.asSlice()[@cast<usize>(e)]
+      }
+    }
+    return .Ok(done != n)
+  }
+}
+
 /// The crate-wide state an evaluation reads.
 pub struct Interp<'a> {
   pub a: AllocRef,
@@ -798,13 +853,10 @@ impl<'a> Interp<'a> {
     return Fail.Program
   }
 
+  /// Where in the constant itself the evaluation is.
   fn errorSpan(self: &Self) -> Span {
     const fs = self.m.frames.asSlice()
-    for (var i = fs.len; i > 0usize; i--) {
-      const f = &fs[i - 1usize]
-      if (f.trackCaller || f.span.isEmpty()) { continue }
-      return f.span
-    }
+    if (fs.len > 0usize && !fs[0].span.isEmpty()) { return fs[0].span }
     return self.m.rootSpan
   }
 
@@ -822,7 +874,14 @@ impl<'a> Interp<'a> {
     if (ty != NO_TY && (self.types.tyFlags(ty) & TY_FLAG_PARAM) != 0u8) { return .Err(Fail.Unsupported) }
     return match ensureLayout(self.a, self.types, self.traitEnv, self.solver, self.layouts, self.adts, ty, 0u32) {
       .Ok(l) => .Ok(l),
-      .Err(_) => .Err(Fail.Unsupported),
+      .Err(e) => {
+        if (e != LayoutError.SizeOverflow) { return .Err(Fail.Unsupported) }
+        var m = ByteBuf.new(self.a)
+        _ = try al(m.pushStr("values of the type `"))
+        _ = try al(self.types.formatTy(ty, self.interner, &mut m))
+        _ = try al(m.pushStr("` are too big for the target architecture"))
+        return .Err(self.ub(m.asBytes()))
+      },
     }
   }
 
@@ -944,7 +1003,7 @@ impl<'a> Interp<'a> {
     if (n.kind == TyKind.Slice) {
       const es = try self.sizeOf(n.inner)
       const len = p.meta.lo
-      if (es != 0u64 && len > (1u64 << 62u64) / es) {
+      if (es != 0u64 && len > ((1u64 << 63u64) - 1u64) / es) {
         return .Err(self.ub("invalid metadata in wide pointer: slice is bigger than largest supported object"))
       }
       return .Ok(SizeAlign { .size = es * len, .align = try self.alignOf(n.inner) })
@@ -1111,14 +1170,24 @@ impl<'a> Interp<'a> {
 
   fn checkRead(self: &mut Self, l: Loc, size: u64) -> Result<bool, Fail> {
     if (l.align > 1u32) { _ = try self.checkAlign(l.ptr, l.align) }
-    if (size == 0u64) { return .Ok(true) }
-    _ = try self.checkRange(l.ptr, size, "memory access failed")
+    if (size != 0u64) {
+      _ = try self.checkRange(l.ptr, size, "memory access failed")
+    } else if (l.ptr.slot == NO_SLOT || self.m.get(l.ptr.slot).staticState == StaticState.Opaque) {
+      return .Ok(true)
+    }
     const m = self.m.get(l.ptr.slot)
     if (m.staticState == StaticState.NotStatic) { return .Ok(true) }
     if (m.staticState == StaticState.Opaque) {
       return .Err(self.ub("cannot access extern static"))
     }
     if (m.staticState == StaticState.Running) {
+      if (l.ptr.slot != self.m.rootStatic) {
+        const at = self.spanOfItem(m.staticDef)
+        _ = self.ub("cycle detected when evaluating initializer of a static")
+        self.m.errCode = DiagCode.CyclicTypeAlias
+        self.m.errSpan = at
+        return .Err(Fail.Program)
+      }
       return .Err(self.ub("encountered static that tried to access itself during initialization"))
     }
     if (m.isMutStatic && !self.m.curRootIsStatic) {
@@ -1135,7 +1204,11 @@ impl<'a> Interp<'a> {
     _ = try self.checkRange(l.ptr, size, "memory access failed")
     const m = self.m.get(l.ptr.slot)
     if (m.staticState != StaticState.NotStatic) {
-      if (m.staticState == StaticState.Running) { return .Ok(true) }
+      if (m.staticState == StaticState.Running) {
+        // The initializer has its result there.
+        if (!l.viaPtr) { return .Ok(true) }
+        return .Err(self.ub("encountered static that tried to access itself during initialization"))
+      }
       return .Err(self.ub("modifying a static's initial value from another static's initializer"))
     }
     if (m.readonly) {
@@ -1243,6 +1316,10 @@ impl<'a> Interp<'a> {
           if (imm.kind != ValKind.Mem) { return self.storeVal(dst, imm) }
         }
         const size = try self.sizeOf(v.ty)
+        if (size == 0u64) {
+          const lid = try self.lay(v.ty)
+          if (self.layouts.get(lid).isUninhabited) { return self.validate(v.loc) }
+        }
         return self.copyLoc(v.loc, dst, size)
       },
     }
@@ -1304,12 +1381,36 @@ impl<'a> Interp<'a> {
     return .Ok(BodyLoc { .externCrateIdx = loc.externCrateIdx, .bodyId = bid })
   }
 
+  /// Evaluates the generic constants that `body` names, also in code that does not run.
+  fn evalRequiredConsts(self: &mut Self, body: &MirBody, args: GenericArgs) -> Result<bool, Fail> {
+    const defId = body.defId
+    if (!self.m.requiredConsts.contains(&defId.index)) {
+      var uses = Vec<ConstUse>.new(self.a)
+      _ = try al(collectConstUses(body, body.basicBlocks.asSlice(), &mut uses))
+      _ = try al(collectConstUses(body, body.deadBlocks.asSlice(), &mut uses))
+      _ = try al(self.m.requiredConsts.insert(defId.index, uses))
+    }
+    var n: usize = 0usize
+    if let .Some(us) = self.m.requiredConsts.get(&defId.index) { n = us.len() }
+    for (var i: usize = 0; i < n; i++) {
+      var u = ConstUse { .defId = DefId.invalid(), .args = GenericArgs.empty() }
+      if let .Some(us) = self.m.requiredConsts.get(&defId.index) { u = us.asSlice()[i] }
+      const cArgs = try al(instantiateErasedArgs(self.a, self.types, self.traitEnv, self.solver, u.args, args))
+      if ((self.types.argsFlags(cArgs) & TY_FLAG_PARAM) != 0u8) { continue }
+      if let .Err(e) = self.evalConstItem(u.defId, cArgs) {
+        if (e != Fail.Unsupported) { return .Err(e) }
+      }
+    }
+    return .Ok(true)
+  }
+
   fn pushFrame(self: &mut Self, loc: BodyLoc, args: GenericArgs, selfTy: TyId, dest: Loc, retBb: u32) -> Result<usize, Fail> {
     if (self.m.frames.len() >= MAX_FRAMES) {
       return .Err(self.ub("reached the configured maximum number of stack frames"))
     }
     const body = self.bodyAt(loc)
     if (body.coroutine != CoroutineBodyKind.None) { return .Err(Fail.Unsupported) }
+    if (loc.externCrateIdx == 0u32 && body.defId.isValid()) { _ = try self.evalRequiredConsts(body, args) }
     var locals = Vec<LocalSlot>.new(self.a)
     _ = try al(locals.pushRepeated(LocalSlot { .slot = NO_SLOT, .ty = NO_TY }, body.locals.len()))
     const fi = self.m.frames.len()
@@ -1363,8 +1464,7 @@ impl<'a> Interp<'a> {
     const li = @cast<usize>(l)
     const s = self.m.frames.asSlice()[fi].locals.asSlice()[li].slot
     if (s == NO_SLOT) { return .Ok(true) }
-    const isTemp = self.bodyAt(self.m.frames.asSlice()[fi].loc).locals.asSlice()[li].isTemp
-    if (!(isTemp && self.m.get(s).exposed)) { _ = try self.m.freeAlloc(s) }
+    _ = try self.m.freeAlloc(s)
     self.m.frames.asMutSlice()[fi].locals.asMutSlice()[li].slot = NO_SLOT
     return .Ok(true)
   }
@@ -1379,6 +1479,7 @@ impl<'a> Interp<'a> {
     const pb = self.ptrBytes()
     const s = try self.readScalar(cur, pb, true)
     var out = locOf(ptrOfScalar(s), pointee)
+    out.viaPtr = true
     if (try self.sizeOf(cur.ty) >= pb * 2u64) {
       var ml = cur
       ml.ptr = ptrAdd(cur.ptr, pb)
@@ -1493,6 +1594,9 @@ impl<'a> Interp<'a> {
     const n = *self.types.node(l.ty)
     const et = (n.kind == TyKind.Str) ? self.types.tyU8 : n.inner
     const es = try self.sizeOf(et)
+    if (es != 0u64 && idx > ((1u64 << 63) - 1u64) / es) {
+      return .Err(self.ub("overflowing pointer arithmetic: the total offset in bytes does not fit in an `isize`"))
+    }
     var out = locOf(ptrAdd(l.ptr, es * idx), et)
     if (l.align > 1u32) {
       const ea = try self.alignOf(et)
@@ -1552,6 +1656,16 @@ impl<'a> Interp<'a> {
         const c = try self.resolveDef(mc.defId, args, NO_TY)
         const h39 = try self.fnPtrTo(c.defId, c.args, false)
         return .Ok(self.thinPtr(ty, h39))
+      }
+    }
+    if (mc.item.isValid()) {
+      match self.evalConstItem(mc.item, GenericArgs.empty()) {
+        .Ok(l) => {
+          var out = l
+          out.ty = ty
+          return .Ok(memVal(out))
+        },
+        .Err(e) => { if (e != Fail.Unsupported) { return .Err(e) } },
       }
     }
     var v = mc.val
@@ -1659,6 +1773,8 @@ impl<'a> Interp<'a> {
     var saved = replace(&mut self.m.frames, Vec<Frame>.new(self.a))
     const savedStatic = self.m.curRootIsStatic
     const savedSpan = self.m.rootSpan
+    const savedRoot = self.m.rootStatic
+    self.m.rootStatic = isStatic ? dest.ptr.slot : NO_SLOT
     const savedSteps = self.m.steps
     self.m.curRootIsStatic = isStatic
     self.m.rootSpan = span
@@ -1679,6 +1795,7 @@ impl<'a> Interp<'a> {
     _ = replace(&mut self.m.frames, saved)
     self.m.curRootIsStatic = savedStatic
     self.m.rootSpan = savedSpan
+    self.m.rootStatic = savedRoot
     self.m.steps = savedSteps
     self.m.constDepth -= 1u32
     return res
@@ -1687,8 +1804,8 @@ impl<'a> Interp<'a> {
   /// Checks a finished value as rustc does before it lets anything use it.
   fn finish(self: &mut Self, dest: Loc) -> Result<bool, Fail> {
     if (dest.ptr.slot == NO_SLOT) { return .Ok(true) }
-    _ = try self.checkDangling(dest.ptr.slot)
-    return self.validate(dest)
+    _ = try self.validate(dest)
+    return self.checkDangling(dest.ptr.slot)
   }
 
   fn constKey(defId: DefId, args: GenericArgs) -> ConstKey {
@@ -1929,7 +2046,15 @@ impl<'a> Interp<'a> {
 
   /// Evaluates the initializer of static `defId` and returns its memory.
   pub fn evalStaticItem(self: &mut Self, defId: DefId) -> Result<Loc, Fail> {
-    const s = try self.staticPtr(defId)
+    const s = match self.staticPtr(defId) {
+      .Ok(p) => p,
+      .Err(e) => {
+        if (e != Fail.Program) { return .Err(e) }
+        self.m.errSpan = self.spanOfItem(defId)
+        _ = try self.reportFailure(defId, GenericArgs.empty())
+        return .Err(Fail.Reported)
+      },
+    }
     const st = self.m.get(s.slot).staticState
     if (st == StaticState.Failed) { return .Err(Fail.Reported) }
     if (st == StaticState.Opaque || st == StaticState.Running) { return .Err(Fail.Unsupported) }
@@ -2010,6 +2135,9 @@ impl<'a> Interp<'a> {
         const v = try self.evalOperand(fi, discr)
         const s = try self.scalarOf(v)
         if (s.slot != NO_SLOT) { return .Err(self.ub("unable to turn pointer into integer")) }
+        if (s.lo > 1u64 && self.types.node(v.ty).kind == TyKind.Bool) {
+          return .Err(self.ub("interpreting an invalid 8-bit value as a bool"))
+        }
         const vs = targets.values.asSlice()
         for (var i: usize = 0; i < vs.len; i++) {
           if (vs[i] == s.lo) { return self.goTo(fi, targets.targets.asSlice()[i]) }
@@ -2074,9 +2202,10 @@ impl<'a> Interp<'a> {
     const size = try self.sizeOf(retTy)
     if (size > 0u64) {
       const src = try self.localLoc(fi, 0u32)
-      _ = try self.copyLoc(src, dest, size)
+      _ = try self.storeVal(dest, memVal(src))
     }
-    const n = self.m.frames.asSlice()[fi].locals.len()
+    // What still has storage at the end of a constant lives as long as its value.
+    const n = (fi == 0usize) ? 0usize : self.m.frames.asSlice()[fi].locals.len()
     for (var i: usize = 0; i < n; i++) { _ = try self.endLocal(fi, @cast<u32>(i)) }
     _ = self.m.frames.pop()
     if (fi == 0usize) { return .Ok(true) }
@@ -2406,6 +2535,7 @@ impl<'a> Interp<'a> {
         const v = try self.toImm(src)
         if (v.kind != ValKind.One) { return .Err(Fail.Unsupported) }
         if (v.a.slot != NO_SLOT) { return .Err(self.ub("unable to turn pointer into integer")) }
+        if (sn.kind == TyKind.Bool && v.a.lo > 1u64) { return .Err(self.ub("interpreting an invalid 8-bit value as a bool")) }
         if (dn.kind == TyKind.RawPtr || dn.kind == TyKind.FnPtr) {
           return self.storeVal(dest, self.thinPtr(dest.ty, scalarU64(v.a.lo)))
         }
@@ -2592,7 +2722,11 @@ impl<'a> Interp<'a> {
       const p = (a.slot == NO_SLOT) ? b : a
       const i = (a.slot == NO_SLOT) ? a : b
       const m = self.m.get(p.slot)
-      if (i.lo == 0u64 && m.live && m.gen == p.gen && (m.kind != AllocKind.Memory || p.lo <= @cast<u64>(m.bytes.len()))) { return .Ok(1) }
+      if (i.lo == 0u64) {
+        // Not null within its allocation, nor where no multiple of the alignment is.
+        if (m.kind != AllocKind.Memory || p.lo <= @cast<u64>(m.bytes.len()) || p.lo % @cast<u64>(m.align) != 0u64) { return .Ok(1) }
+        return .Err(self.ub("evaluation panicked: null-ness of this pointer cannot be determined in const context"))
+      }
     }
     return .Err(Fail.Unsupported)
   }
@@ -3287,6 +3421,7 @@ impl<'a> Interp<'a> {
   fn pointed(self: &mut Self, v: Val, ty: TyId, aligned: bool) -> Result<Loc, Fail> {
     const i = try self.toImm(v)
     var l = locOf(ptrOfScalar(i.a), ty)
+    l.viaPtr = true
     if (i.kind == ValKind.Two) {
       l.meta = i.b
       l.hasMeta = true
@@ -3392,8 +3527,7 @@ impl<'a> Interp<'a> {
       }
     } else if (text.eq(nm, "read_via_copy") || text.eq(nm, "volatile_load") || text.eq(nm, "unaligned_volatile_load")) {
       const s = try self.pointed(vals[0], self.typeArg(c.args), !text.eq(nm, "unaligned_volatile_load"))
-      const h2 = try self.sizeOf(s.ty)
-      _ = try self.copyLoc(s, dest, h2)
+      _ = try self.storeVal(dest, memVal(s))
     } else if (text.eq(nm, "write_via_move") || text.eq(nm, "volatile_store") || text.eq(nm, "unaligned_volatile_store")) {
       const d = try self.pointed(vals[0], self.typeArg(c.args), !text.eq(nm, "unaligned_volatile_store"))
       _ = try self.storeVal(d, vals[1])
@@ -3688,10 +3822,25 @@ impl<'a> Interp<'a> {
         const vt = try self.vtableOf(l.meta)
         return self.validateAt(locOf(l.ptr, vt.concreteTy), work, seen, depth + 1u32)
       },
+      TyKind.Closure => {
+        const captures = closureCapturesEnd(self.types.genericArgsSlice(n.args)) - 2usize
+        return self.validateFields(l, 0u32, captures, work, seen, depth)
+      },
       TyKind.Adt => {},
       _ => { return .Ok(true) },
     }
     if (n.defId.equals(self.traitEnv.wellKnown.tyBox)) { return self.validateRef(l, "box", work, seen) }
+    if (n.defId.equals(self.traitEnv.wellKnown.tyUnsafeCell) && l.ptr.slot != NO_SLOT && try self.sizeOf(l.ty) != 0u64
+      && self.isReadonlyStatic(l.ptr.slot)) {
+      return .Err(self.invalid("`UnsafeCell` in read-only memory"))
+    }
+    if (n.defId.equals(self.traitEnv.wellKnown.tyManuallyDrop) && !self.m.mayDangle) {
+      // The references in it may have ended.
+      self.m.mayDangle = true
+      const r = self.validateAt(l, work, seen, depth)
+      self.m.mayDangle = false
+      return r
+    }
     var count: usize = 0usize
     var isEnum = false
     if let .Some(def) = self.traitEnv.getAdt(n.defId) {
@@ -3721,6 +3870,145 @@ impl<'a> Interp<'a> {
     _ = try self.validateFields(l, variant, count, work, seen, depth)
     if (!isEnum) { _ = try self.validateRange(l) }
     return .Ok(true)
+  }
+
+  /// Whether the value at `l` can be a pattern, as rustc's `const_to_pat` decides; `what` gets the reason if not.
+  fn patternAt(
+    self: &mut Self, l: Loc, name: &[u8], what: &mut ByteBuf, walk: &mut PatternWalk, depth: u32
+  ) -> Result<bool, Fail> {
+    if (depth > 64u32) { return .Ok(true) }
+    const n = *self.types.node(l.ty)
+    const pb = self.ptrBytes()
+    var count: usize = 0usize
+    var variant: u32 = 0u32
+    match n.kind {
+      TyKind.Bool | TyKind.Char | TyKind.Int | TyKind.Uint | TyKind.Str => { return .Ok(true) },
+      TyKind.Float => {
+        const size = try self.sizeOf(l.ty)
+        const v = try self.readScalar(l, size, false)
+        const isNan = (size == 4u64) ? ((v.lo & 0x7FFFFFFFu64) > 0x7F800000u64) : ((v.lo & 0x7FFFFFFFFFFFFFFFu64) > 0x7FF0000000000000u64)
+        if ((size == 4u64 || size == 8u64) && isNan) {
+          _ = try al(what.pushStr("cannot use NaN in patterns"))
+          return .Ok(false)
+        }
+        return .Ok(true)
+      },
+      TyKind.RawPtr | TyKind.FnPtr => {
+        const size = try self.sizeOf(l.ty)
+        if (n.kind == TyKind.RawPtr && !self.m.hasRelocIn(l.ptr.slot, l.ptr.off, size, pb)) { return .Ok(true) }
+        _ = try al(what.pushStr("function pointers and raw pointers not derived from integers in patterns behave unpredictably and should not be relied upon"))
+        return .Ok(false)
+      },
+      TyKind.Ref => {
+        const tail = self.types.node(n.inner).kind
+        const t = try self.derefLoc(l)
+        var inMemory = t.ptr.slot != NO_SLOT
+        if (inMemory && self.m.get(t.ptr.slot).staticState != StaticState.NotStatic) {
+          inMemory = self.isReadonlyStatic(t.ptr.slot)
+        }
+        if (!inMemory) {
+          const isEmpty = t.ptr.slot == NO_SLOT && !(try self.isUnsizedTy(n.inner)) && (try self.sizeOf(n.inner)) == 0u64
+          if (!isEmpty && !(t.hasMeta && t.meta.lo == 0u64)) {
+            _ = try al(what.pushStr("constant "))
+            _ = try al(what.pushBytes(name))
+            _ = try al(what.pushStr(" cannot be used as pattern"))
+            return .Ok(false)
+          }
+        }
+        if (tail != TyKind.Slice && tail != TyKind.Str && (try self.isUnsizedTy(n.inner))) {
+          _ = try al(what.pushStr("cannot use unsized non-slice type `"))
+          _ = try al(self.types.formatTy(n.inner, self.interner, what))
+          _ = try al(what.pushStr("` in constant patterns"))
+          return .Ok(false)
+        }
+        if (!inMemory) { return .Ok(true) }
+        const key = ConstKey {
+          .krate = t.ptr.slot, .index = t.ty, .argsStart = @cast<u32>(t.ptr.off), .argsLen = @cast<u32>(t.meta.lo)
+        }
+        var id = @cast<u32>(walk.nodes.len())
+        if let .Some(i) = walk.known.get(&key) {
+          id = *i
+        } else {
+          _ = try al(walk.known.insert(key, id))
+          _ = try al(walk.nodes.push(t))
+        }
+        _ = try al(walk.from.push(walk.cur))
+        _ = try al(walk.to.push(id))
+        return .Ok(true)
+      },
+      TyKind.Array | TyKind.Slice => {
+        const ek = self.types.node(n.inner).kind
+        if (ek == TyKind.Int || ek == TyKind.Uint || ek == TyKind.Bool || ek == TyKind.Char) { return .Ok(true) }
+        const len = try self.seqLen(l)
+        for (var i: u64 = 0u64; i < len; i++) {
+          const el = try self.elemLoc(l, i)
+          if (!(try self.patternAt(el, name, what, walk, depth + 1u32))) { return .Ok(false) }
+        }
+        return .Ok(true)
+      },
+      TyKind.Tuple => { count = @cast<usize>(n.tyList.len) },
+      TyKind.Adt => {
+        if (!(try self.hasDerivedEq(l.ty))) {
+          _ = try al(what.pushStr("constant of non-structural type `"))
+          _ = try al(self.types.formatTy(l.ty, self.interner, what))
+          _ = try al(what.pushStr("` in a pattern"))
+          return .Ok(false)
+        }
+        if let .Some(def) = self.traitEnv.getAdt(n.defId) {
+          count = def.fields.len()
+          if (def.adtKind == meta.AdtKind.Union) {
+            _ = try al(what.pushStr("cannot use unions in constant patterns"))
+            return .Ok(false)
+          }
+          if (def.adtKind == meta.AdtKind.Enum) {
+            variant = try self.readVariant(l)
+            if (@cast<usize>(variant) < def.variants.len()) { count = def.variants.asSlice()[@cast<usize>(variant)].fields.len() }
+          }
+        }
+      },
+      _ => { return .Ok(true) },
+    }
+    for (var i: usize = 0; i < count; i++) {
+      const f = try self.fieldOf(l.ty, variant, @cast<u32>(i))
+      if (!(try self.patternAt(locOf(ptrAdd(l.ptr, f.off), f.ty), name, what, walk, depth + 1u32))) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  /// Whether the value at `l` can be a pattern; `what` gets the reason if not.
+  fn canBePattern(self: &mut Self, l: Loc, name: &[u8], what: &mut ByteBuf) -> Result<bool, Fail> {
+    var walk = PatternWalk {
+      .nodes = Vec<Loc>.new(self.a), .known = HashMap<ConstKey, u32>.new(self.a), .cur = 0u32, .from = Vec<u32>.new(self.a), .to = Vec<u32>.new(self.a)
+    }
+    _ = try al(walk.nodes.push(l))
+    while (@cast<usize>(walk.cur) < walk.nodes.len()) {
+      const at = walk.nodes.asSlice()[@cast<usize>(walk.cur)]
+      if (!(try self.patternAt(at, name, what, &mut walk, 0u32))) { return .Ok(false) }
+      walk.cur += 1u32
+    }
+    if (!(try al(walk.hasCycle(self.a)))) { return .Ok(true) }
+    _ = try al(what.pushStr("constant "))
+    _ = try al(what.pushBytes(name))
+    _ = try al(what.pushStr(" cannot be used as pattern"))
+    return .Ok(false)
+  }
+
+  /// Whether `slot` is a static that has its value for good.
+  fn isReadonlyStatic(self: &Self, slot: u32) -> bool {
+    const m = self.m.get(slot)
+    return m.staticState == StaticState.Done && !m.isMutStatic
+  }
+
+  /// Whether the `==` of the type `ty` is the one that `#[derive(PartialEq)]` writes.
+  fn hasDerivedEq(self: &mut Self, ty: TyId) -> Result<bool, Fail> {
+    const eq = self.traitEnv.wellKnown.traitPartialEq
+    if (!eq.isValid()) { return .Ok(true) }
+    var arr: [1]GenericArg = { GenericArg.ofType(ty) }
+    const args = try al(self.types.internGenericArgs(arr[0..1]))
+    var infer = InferTable.new(self.a)
+    const sol = try al(self.solver.solveTrait(self.traitEnv, self.types, &mut infer, 0u32, eq, ty, args))
+    if (!sol.isProven() || sol.sourceKind != ImplSourceKind.UserImpl || sol.implId == NO_TRAIT_IDX) { return .Ok(false) }
+    return .Ok(match self.traitEnv.getImpl(sol.implId) { .Some(imp) => imp.isDerived, .None => true })
   }
 
   /// Types such as `NonZero` restrict the values of the scalar they wrap.
@@ -3791,7 +4079,8 @@ impl<'a> Interp<'a> {
         _ = try al(b.pushStr(kind))
         return .Err(self.invalid(b.asBytes()))
       }
-      if (sa.size == 0u64) { return .Ok(true) }
+      if (sa.size == 0u64 && !self.m.mayDangle) { return self.validateAt(t, work, seen, 1u32) }
+      if (self.m.mayDangle) { return .Ok(true) }
       _ = try al(b.pushStr("a dangling "))
       _ = try al(b.pushStr(kind))
       _ = try al(b.pushStr(" (0x"))
@@ -3799,6 +4088,7 @@ impl<'a> Interp<'a> {
       _ = try al(b.pushStr("[noalloc] has no provenance)"))
       return .Err(self.invalid(b.asBytes()))
     }
+    if (self.m.mayDangle) { return .Ok(true) }
     const m = self.m.get(t.ptr.slot)
     if (!m.live || m.gen != t.ptr.gen) {
       _ = try al(b.pushStr("a dangling "))
@@ -3819,7 +4109,10 @@ impl<'a> Interp<'a> {
       _ = try al(b.pushStr(kind))
       return .Err(self.invalid(b.asBytes()))
     }
-    if (m.staticState != StaticState.NotStatic || m.kind != AllocKind.Memory) { return .Ok(true) }
+    if (m.kind != AllocKind.Memory) { return .Ok(true) }
+    // A constant may count on what an immutable static holds.
+    if (m.staticState != StaticState.NotStatic
+      && (m.staticState != StaticState.Done || m.isMutStatic || self.m.curRootIsStatic)) { return .Ok(true) }
     const key = ConstKey {
       .krate = t.ptr.slot, .index = t.ty, .argsStart = @cast<u32>(t.ptr.off), .argsLen = 0u32
     }
@@ -4055,6 +4348,8 @@ impl<'a> Interp<'a> {
 /// Evaluates the crate's constants and statics from their MIR.
 pub owned struct MirConstEval {
   pub machine: Machine,
+  /// Constants with other values than typeck gave them.
+  pub changed: HashMap<DefId, ConstVal>,
 }
 
 /// Local bodies with errors, by index.
@@ -4108,7 +4403,7 @@ fn isAssocConst(traitEnv: &TraitEnv, defId: DefId) -> bool {
 
 impl MirConstEval {
   pub fn new(a: AllocRef) -> MirConstEval {
-    return MirConstEval { .machine = Machine.new(a) }
+    return MirConstEval { .machine = Machine.new(a), .changed = HashMap<DefId, ConstVal>.new(a) }
   }
 
   /// Emits the errors found since the last call.
@@ -4191,6 +4486,64 @@ impl MirConstEval {
     return .Ok(true)
   }
 
+  /// Reports the constants in patterns whose values cannot be compared field by field.
+  pub fn checkConstPatterns(
+    self: &mut Self,
+    a: AllocRef,
+    options: &RustOptions,
+    index: &MonoCrate,
+    mir: &MirCrate,
+    lazyExts: &mut [LazyExternalMir],
+    externMeta: &[&CrateMetadata],
+    sourceMapOpt: Option<&SourceMap>,
+    interner: &IdentInterner,
+    astArena: &AstArena,
+    typeck: &mut CrateTypeckResult,
+    diags: &mut DiagBag,
+  ) -> Result<bool, AllocError> {
+    const tainted = try taintedBodies(a, typeck)
+    var uses = Vec<ConstUse>.new(a)
+    var spans = Vec<Span>.new(a)
+    const frs = &typeck.fnResults
+    for (var i: usize = 0; i < frs.slotCount(); i++) {
+      if (!frs.slotOccupied(i) || frs.slotVal(i).hasErrors) { continue }
+      const prs = &frs.slotVal(i).patResolutions
+      for (var k: usize = 0; k < prs.slotCount(); k++) {
+        if (!prs.slotOccupied(k)) { continue }
+        const pr = prs.slotVal(k)
+        if ((pr.kind != NodeResolutionKind.Const && pr.kind != NodeResolutionKind.AssocConst) || !pr.defId.isValid()) { continue }
+        const tk = typeck.types.node(pr.ty).kind
+        if (tk == TyKind.Int || tk == TyKind.Uint || tk == TyKind.Bool || tk == TyKind.Char || tk == TyKind.Error) { continue }
+        if ((typeck.types.argsFlags(pr.genericArgs) & TY_FLAG_PARAM) != 0u8) { continue }
+        try uses.push(ConstUse { .defId = pr.defId, .args = pr.genericArgs })
+        try spans.push(astArena.pats.asSlice()[@cast<usize>(*prs.slotKey(k))].span)
+      }
+    }
+    for (var i: usize = 0; i < uses.len(); i++) {
+      const u = uses.asSlice()[i]
+      var what = ByteBuf.new(a)
+      var ok = true
+      {
+        var it = makeInterp(
+          a, &mut self.machine, options, index, mir, lazyExts, externMeta, sourceMapOpt, interner, typeck, &tainted
+        )
+        const args = try eraseRegionsInArgs(a, it.types, u.args)
+        const name: &[u8] = match it.traitEnv.getValue(u.defId) { .Some(vi) => interner.resolve(vi.name), .None => "" }
+        match it.evalConstItem(u.defId, args) {
+          .Ok(l) => {
+            match it.canBePattern(l, name, &mut what) {
+              .Ok(good) => { ok = good },
+              .Err(e) => { if (e == Fail.Alloc) { return .Err(AllocError.OutOfMemory) } },
+            }
+          },
+          .Err(e) => { if (e == Fail.Alloc) { return .Err(AllocError.OutOfMemory) } },
+        }
+      }
+      if (!ok) { _ = try diags.emitError(DiagCode.None, spans.asSlice()[i], what.asBytes()) }
+    }
+    return .Ok(true)
+  }
+
   /// Evaluates the constants in types that this round of typeck left to their MIR, and adds what
   /// they gave to `known`. Constants that need the value of another one wait for the next round:
   /// they are only given up on when a round gives nothing. Their errors go to `errors`.
@@ -4205,17 +4558,23 @@ impl MirConstEval {
     sourceMapOpt: Option<&SourceMap>,
     interner: &IdentInterner,
     typeck: &mut CrateTypeckResult,
+    before: usize,
     known: &mut HashMap<ExprId, ce.TypeConst>,
     errors: &mut DiagBag,
   ) -> Result<bool, AllocError> {
     const tainted = try taintedBodies(a, typeck)
     var gaveUp = Vec<usize>.new(a)
-    const before = known.len()
     for (var i: usize = 0; i < typeck.anonConsts.len(); i++) {
       const acDef = typeck.anonConsts.asSlice()[i].defId
       const acExpr = typeck.anonConsts.asSlice()[i].expr
       var tc = ce.TypeConst {
         .state = ce.TypeConstState.Unsupported, .kind = ConstValKind.Error, .lo = 0u64, .hi = 0u64
+      }
+      if (known.contains(&acExpr)) { continue }
+      if (typeck.anonConsts.asSlice()[i].isTainted) {
+        tc.state = ce.TypeConstState.Failed
+        _ = try known.insert(acExpr, tc)
+        continue
       }
       if (acDef.isValid()) {
         const res = try self.evalItem(
@@ -4312,9 +4671,17 @@ impl MirConstEval {
           it.cachedVal = .Some(c)
           it.isEvaluated = true
         }
+      } else if let .Ok(c) = v.clone(ca, Span.empty()) {
+        _ = try typeck.constInterp.recordInstConst(defId, GenericArgs.empty(), c)
       }
       const tcv = v.toTyConstVal()
-      if (tcv.kind != ConstValKind.Error) { typeck.traitEnv.setConstVal(defId, tcv) }
+      if (tcv.kind != ConstValKind.Error) {
+        typeck.traitEnv.setConstVal(defId, tcv)
+        if let .Some(old) = typeck.constValues.get(&defId.index) {
+          const o = old.toTyConstVal()
+          if (o.kind != tcv.kind || o.lo != tcv.lo || o.hi != tcv.hi) { _ = try self.changed.insert(defId, tcv) }
+        }
+      }
       _ = try typeck.constValues.insert(defId.index, v)
     }
     return .Ok(ConstOutcome.Value)

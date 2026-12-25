@@ -63,6 +63,7 @@ impl Clone for CharTryFromError {
     }
 }
 impl Copy for CharTryFromError {}
+#[automatically_derived]
 impl PartialEq for CharTryFromError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -103,6 +104,7 @@ impl Clone for TryFromCharError {
     }
 }
 impl Copy for TryFromCharError {}
+#[automatically_derived]
 impl PartialEq for TryFromCharError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -174,6 +176,7 @@ impl Clone for ParseCharError {
     }
 }
 impl Copy for ParseCharError {}
+#[automatically_derived]
 impl PartialEq for ParseCharError {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -873,6 +876,7 @@ impl Clone for DecodeUtf16Error {
     }
 }
 impl Copy for DecodeUtf16Error {}
+#[automatically_derived]
 impl PartialEq for DecodeUtf16Error {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

@@ -162,17 +162,35 @@ macro_rules! thread_local {
     () => {};
     ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const $init:block $(; $($rest:tt)*)?) => {
         $(#[$attr])*
-        #[cfg_attr(silk_rustc, thread_local)]
-        $vis static $name: $crate::thread::LocalKey<$t> = $crate::thread::LocalKey::new(|| {
-            const INIT: $t = $init;
-            INIT
-        });
+        $vis static $name: $crate::thread::LocalKey<$t> = {
+            const __RUST_STD_INTERNAL_INIT: $t = $init;
+            unsafe {
+                $crate::thread::LocalKey::new(|_| {
+                    #[thread_local]
+                    static __RUST_STD_INTERNAL_VAL: $crate::thread::local::Storage<$t> =
+                        $crate::thread::local::Storage::eager(__RUST_STD_INTERNAL_INIT);
+                    __RUST_STD_INTERNAL_VAL.get()
+                })
+            }
+        };
         $crate::thread_local!($($($rest)*)?);
     };
     ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr $(; $($rest:tt)*)?) => {
         $(#[$attr])*
-        #[cfg_attr(silk_rustc, thread_local)]
-        $vis static $name: $crate::thread::LocalKey<$t> = $crate::thread::LocalKey::new(|| $init);
+        $vis static $name: $crate::thread::LocalKey<$t> = {
+            #[inline]
+            fn __rust_std_internal_init_fn() -> $t {
+                $init
+            }
+            unsafe {
+                $crate::thread::LocalKey::new(|first| {
+                    #[thread_local]
+                    static __RUST_STD_INTERNAL_VAL: $crate::thread::local::Storage<$t> =
+                        $crate::thread::local::Storage::lazy();
+                    __RUST_STD_INTERNAL_VAL.get_or_init(first, __rust_std_internal_init_fn)
+                })
+            }
+        };
         $crate::thread_local!($($($rest)*)?);
     };
 }

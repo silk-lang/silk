@@ -584,7 +584,7 @@ impl<T> NonNull<T> {
 
     /// Returns a mutable reference to `MaybeUninit<T>`.
     #[inline(always)]
-    pub unsafe fn as_uninit_mut<'a>(self) -> &'a mut MaybeUninit<T> {
+    pub const unsafe fn as_uninit_mut<'a>(self) -> &'a mut MaybeUninit<T> {
         &mut *(self.as_ptr() as *mut MaybeUninit<T>)
     }
 }
@@ -734,7 +734,7 @@ impl<T> NonNull<[T]> {
 
     /// Returns a mutable reference to a slice of `MaybeUninit<T>`.
     #[inline(always)]
-    pub unsafe fn as_uninit_slice_mut<'a>(self) -> &'a mut [MaybeUninit<T>] {
+    pub const unsafe fn as_uninit_slice_mut<'a>(self) -> &'a mut [MaybeUninit<T>] {
         crate::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut MaybeUninit<T>, self.len())
     }
 }

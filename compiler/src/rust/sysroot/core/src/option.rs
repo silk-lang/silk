@@ -501,6 +501,7 @@ impl<T> Default for Option<T> {
     }
 }
 
+#[automatically_derived]
 impl<T: PartialEq> PartialEq for Option<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

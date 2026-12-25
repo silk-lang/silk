@@ -23,6 +23,7 @@ impl Clone for IntErrorKind {
     }
 }
 impl Copy for IntErrorKind {}
+#[automatically_derived]
 impl PartialEq for IntErrorKind {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -63,6 +64,7 @@ impl Clone for ParseIntError {
     }
 }
 impl Copy for ParseIntError {}
+#[automatically_derived]
 impl PartialEq for ParseIntError {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

@@ -1564,7 +1564,7 @@ pub mod aarch64 {
 #[cfg(target_arch = "wasm32")]
 pub mod wasm32 {
     #[inline]
-    pub fn unreachable() -> ! {
+    pub const fn unreachable() -> ! {
         unsafe { crate::hint::unreachable_unchecked() }
     }
 }

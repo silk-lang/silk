@@ -51,6 +51,7 @@ impl Clone for Utf8Error {
     }
 }
 impl Copy for Utf8Error {}
+#[automatically_derived]
 impl PartialEq for Utf8Error {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

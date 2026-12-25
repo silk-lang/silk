@@ -423,6 +423,7 @@ impl<T: Clone, E: Clone> Clone for Result<T, E> {
 
 impl<T: Copy, E: Copy> Copy for Result<T, E> {}
 
+#[automatically_derived]
 impl<T: PartialEq, E: PartialEq> PartialEq for Result<T, E> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

@@ -196,7 +196,7 @@ pub const fn discriminant<T>(v: &T) -> Discriminant<T> {
 /// Returns a value uniquely identifying the enum variant in `v`.
 #[cfg(not(silk_rustc))]
 #[inline]
-pub fn discriminant<T>(v: &T) -> Discriminant<T> {
+pub const fn discriminant<T>(v: &T) -> Discriminant<T> {
     Discriminant(::core::mem::discriminant(v))
 }
 
@@ -240,6 +240,7 @@ mod manually_drop_imp {
         }
     }
 
+    #[automatically_derived]
     impl<T: PartialEq + ?Sized> PartialEq for ManuallyDrop<T> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -415,7 +416,7 @@ impl<T> MaybeUninit<T> {
 
     /// Extracts the values from an array of `MaybeUninit<T>`.
     #[inline]
-    pub unsafe fn array_assume_init<const N: usize>(array: [Self; N]) -> [T; N] {
+    pub const unsafe fn array_assume_init<const N: usize>(array: [Self; N]) -> [T; N] {
         let ptr = (&array as *const [Self; N]) as *const [T; N];
         let res = ptr::read(ptr);
         forget(array);

@@ -630,6 +630,7 @@ impl crate::clone::Clone for ParseBoolError {
     fn clone(&self) -> Self { *self }
 }
 impl crate::marker::Copy for ParseBoolError {}
+#[automatically_derived]
 impl crate::cmp::PartialEq for ParseBoolError {
     fn eq(&self, _: &Self) -> bool { true }
 }
@@ -1437,8 +1438,8 @@ mod silk_prim_impls {
                 #[inline] pub const fn lowest_one(self) -> Option<u32> {
                     if self == 0 { None } else { Some(self.trailing_zeros()) }
                 }
-                #[inline] pub const fn min_value() -> Self { Self::MIN }
-                #[inline] pub const fn max_value() -> Self { Self::MAX }
+                #[inline] #[rustc_promotable] pub const fn min_value() -> Self { Self::MIN }
+                #[inline] #[rustc_promotable] pub const fn max_value() -> Self { Self::MAX }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div(self, rhs: Self) -> Self { self / rhs }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem(self, rhs: Self) -> Self { self % rhs }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div_euclid(self, rhs: Self) -> Self { self / rhs }
@@ -1730,8 +1731,8 @@ mod silk_prim_impls {
                 #[inline] pub const fn lowest_one(self) -> Option<u32> {
                     if self == 0 { None } else { Some(self.trailing_zeros()) }
                 }
-                #[inline] pub const fn min_value() -> Self { Self::MIN }
-                #[inline] pub const fn max_value() -> Self { Self::MAX }
+                #[inline] #[rustc_promotable] pub const fn min_value() -> Self { Self::MIN }
+                #[inline] #[rustc_promotable] pub const fn max_value() -> Self { Self::MAX }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div(self, rhs: Self) -> Self {
                     if self == Self::MIN && rhs == -1 { crate::panicking::panic("attempt to divide with overflow") }
                     self.wrapping_div(rhs)
@@ -2223,7 +2224,7 @@ mod silk_prim_impls {
         };
     }
     impl<T: ?Sized> *const T {
-        #[inline] pub const fn is_null(self) -> bool { (self as *const u8 as usize) == 0 }
+        #[inline] pub const fn is_null(self) -> bool { self as *const u8 == 0 as *const u8 }
         #[inline] pub const fn cast<U>(self) -> *const U { self as *const U }
         #[inline] pub const fn cast_mut(self) -> *mut T { self as *mut T }
         #[inline] pub const unsafe fn as_ref<'a>(self) -> Option<&'a T> {
@@ -2268,7 +2269,7 @@ mod silk_prim_impls {
     }
 
     impl<T: ?Sized> *mut T {
-        #[inline] pub const fn is_null(self) -> bool { (self as *const u8 as usize) == 0 }
+        #[inline] pub const fn is_null(self) -> bool { self as *const u8 == 0 as *const u8 }
         #[inline] pub const fn cast<U>(self) -> *mut U { self as *mut U }
         #[inline] pub const fn cast_const(self) -> *const T { self as *const T }
         #[inline] pub const unsafe fn as_ref<'a>(self) -> Option<&'a T> {

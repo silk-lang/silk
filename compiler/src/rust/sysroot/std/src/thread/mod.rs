@@ -5,6 +5,7 @@ pub use local::{AccessError, LocalKey};
 pub use scoped::{scope, Scope, ScopedJoinHandle};
 
 use core::any::Any;
+use alloc_crate::borrow::Cow;
 use alloc_crate::boxed::Box;
 use alloc_crate::string::String;
 use alloc_crate::sync::Arc;
@@ -12,11 +13,14 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 use core::panic::AssertUnwindSafe;
-use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::mem::ManuallyDrop;
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
+use crate::alloc::{GlobalAlloc, Layout, System};
 use crate::ffi::{c_int, c_void, CString};
+use crate::io::stdio::{set_output_capture, Capture};
 use crate::io::{self, Error};
 use crate::sync::Mutex;
 use crate::sys::unix::{self, futex_wait, futex_wake_one, pthread_key_t, pthread_t, Timespec};
@@ -43,8 +47,10 @@ fn alloc_thread_id() -> ThreadId {
 }
 
 struct ThreadInner {
+    /// The handles there are.
+    handles: AtomicUsize,
     id: ThreadId,
-    name: Option<String>,
+    name: Option<Cow<'static, str>>,
     park_state: AtomicU32, // 0 = EMPTY, 1 = PARKED, 2 = NOTIFIED
 }
 
@@ -52,42 +58,77 @@ const PARK_EMPTY: u32 = 0;
 const PARK_PARKED: u32 = 1;
 const PARK_NOTIFIED: u32 = 2;
 
-#[derive(Clone)]
+/// The memory comes from the system, so that a global allocator can ask for the current thread.
 pub struct Thread {
-    inner: Arc<ThreadInner>,
+    inner: NonNull<ThreadInner>,
+}
+
+unsafe impl Send for Thread {}
+unsafe impl Sync for Thread {}
+impl core::panic::UnwindSafe for Thread {}
+impl core::panic::RefUnwindSafe for Thread {}
+
+impl Clone for Thread {
+    fn clone(&self) -> Self {
+        self.inner().handles.fetch_add(1, Ordering::Relaxed);
+        Thread { inner: self.inner }
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        if self.inner().handles.fetch_sub(1, Ordering::Release) == 1 {
+            core::sync::atomic::fence(Ordering::Acquire);
+            unsafe {
+                ptr::drop_in_place(self.inner.as_ptr());
+                System.dealloc(self.inner.as_ptr() as *mut u8, Layout::new::<ThreadInner>());
+            }
+        }
+    }
 }
 
 impl Thread {
-    fn new(id: ThreadId, name: Option<String>) -> Self {
-        Self {
-            inner: Arc::new(ThreadInner {
+    fn new(id: ThreadId, name: Option<Cow<'static, str>>) -> Self {
+        let layout = Layout::new::<ThreadInner>();
+        let Some(inner) = NonNull::new(unsafe { System.alloc(layout) } as *mut ThreadInner) else {
+            crate::alloc::handle_alloc_error(layout)
+        };
+        unsafe {
+            inner.write(ThreadInner {
+                handles: AtomicUsize::new(1),
                 id,
                 name,
                 park_state: AtomicU32::new(PARK_EMPTY),
-            }),
+            });
         }
+        Thread { inner }
+    }
+
+    #[inline]
+    fn inner(&self) -> &ThreadInner {
+        unsafe { self.inner.as_ref() }
     }
 
     #[inline]
     pub fn id(&self) -> ThreadId {
-        self.inner.id
+        self.inner().id
     }
 
     #[inline]
     pub fn name(&self) -> Option<&str> {
-        self.inner.name.as_deref()
+        self.inner().name.as_deref()
     }
 
     pub fn unpark(&self) {
         if self
-            .inner
+            .inner()
             .park_state
             .swap(PARK_NOTIFIED, Ordering::Release)
             == PARK_PARKED
         {
             #[cfg(target_os = "linux")]
             unsafe {
-                let _ = futex_wake_one(&self.inner.park_state);
+                let _ = futex_wake_one(&self.inner().park_state);
             }
         }
     }
@@ -108,7 +149,7 @@ static mut CURRENT_THREAD_KEY: pthread_key_t = 0;
 unsafe extern "C" fn drop_current_thread(ptr: *mut c_void) {
     if !ptr.is_null() {
         unsafe {
-            drop(Box::from_raw(ptr as *mut Thread));
+            drop(Thread { inner: NonNull::new_unchecked(ptr as *mut ThreadInner) });
         }
     }
 }
@@ -140,25 +181,24 @@ fn current_thread_key() -> pthread_key_t {
 
 fn set_current_thread(t: Thread) {
     let key = current_thread_key();
-    let old = unsafe { unix::pthread_getspecific(key) } as *mut Thread;
-    let raw = Box::into_raw(Box::new(t));
+    let old = unsafe { unix::pthread_getspecific(key) };
+    let t = ManuallyDrop::new(t);
     unsafe {
-        let _ = unix::pthread_setspecific(key, raw as *const c_void);
-        if !old.is_null() {
-            drop(Box::from_raw(old));
-        }
+        let _ = unix::pthread_setspecific(key, t.inner.as_ptr() as *const c_void);
+        drop_current_thread(old);
     }
 }
 
 #[must_use]
 pub fn current() -> Thread {
     let key = current_thread_key();
-    let ptr = unsafe { unix::pthread_getspecific(key) } as *const Thread;
-    if !ptr.is_null() {
-        return unsafe { (*ptr).clone() };
+    let ptr = unsafe { unix::pthread_getspecific(key) } as *mut ThreadInner;
+    if let Some(inner) = NonNull::new(ptr) {
+        let current = ManuallyDrop::new(Thread { inner });
+        return Thread::clone(&current);
     }
     let t = if is_main_thread() {
-        Thread::new(ThreadId(1), Some(String::from("main")))
+        Thread::new(ThreadId(1), Some(Cow::Borrowed("main")))
     } else {
         Thread::new(alloc_thread_id(), None)
     };
@@ -186,9 +226,9 @@ fn is_main_thread() -> bool {
 /// Calls `f` with the current thread's name (`main` for the main thread) without allocating.
 pub(crate) fn with_current_name<R>(f: impl FnOnce(Option<&str>) -> R) -> R {
     if CURRENT_THREAD_KEY_STATE.load(Ordering::Acquire) == 2 {
-        let ptr = unsafe { unix::pthread_getspecific(CURRENT_THREAD_KEY) } as *const Thread;
+        let ptr = unsafe { unix::pthread_getspecific(CURRENT_THREAD_KEY) } as *const ThreadInner;
         if !ptr.is_null() {
-            return f(unsafe { (*ptr).name() });
+            return f(unsafe { (*ptr).name.as_deref() });
         }
     }
     if is_main_thread() {
@@ -224,7 +264,7 @@ pub(crate) fn current_os_id() -> u64 {
 pub fn park() {
     let cur = current();
     if cur
-        .inner
+        .inner()
         .park_state
         .compare_exchange(PARK_NOTIFIED, PARK_EMPTY, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
@@ -232,29 +272,29 @@ pub fn park() {
         return;
     }
     if cur
-        .inner
+        .inner()
         .park_state
         .compare_exchange(PARK_EMPTY, PARK_PARKED, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
     {
-        let _ = cur.inner.park_state.swap(PARK_EMPTY, Ordering::Acquire);
+        let _ = cur.inner().park_state.swap(PARK_EMPTY, Ordering::Acquire);
         return;
     }
     loop {
-        if cur.inner.park_state.load(Ordering::Acquire) == PARK_NOTIFIED {
-            cur.inner.park_state.store(PARK_EMPTY, Ordering::Relaxed);
+        if cur.inner().park_state.load(Ordering::Acquire) == PARK_NOTIFIED {
+            cur.inner().park_state.store(PARK_EMPTY, Ordering::Relaxed);
             return;
         }
         #[cfg(target_os = "linux")]
         unsafe {
-            let _ = futex_wait(&cur.inner.park_state, PARK_PARKED, None);
+            let _ = futex_wait(&cur.inner().park_state, PARK_PARKED, None);
         }
         #[cfg(not(target_os = "linux"))]
         {
             yield_now();
         }
         if cur
-            .inner
+            .inner()
             .park_state
             .compare_exchange(PARK_NOTIFIED, PARK_EMPTY, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
@@ -267,7 +307,7 @@ pub fn park() {
 pub fn park_timeout(dur: Duration) {
     let cur = current();
     if cur
-        .inner
+        .inner()
         .park_state
         .compare_exchange(PARK_NOTIFIED, PARK_EMPTY, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
@@ -278,18 +318,18 @@ pub fn park_timeout(dur: Duration) {
         return;
     }
     if cur
-        .inner
+        .inner()
         .park_state
         .compare_exchange(PARK_EMPTY, PARK_PARKED, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
     {
-        let _ = cur.inner.park_state.swap(PARK_EMPTY, Ordering::Acquire);
+        let _ = cur.inner().park_state.swap(PARK_EMPTY, Ordering::Acquire);
         return;
     }
     let deadline = Instant::now().checked_add(dur);
     loop {
-        if cur.inner.park_state.load(Ordering::Acquire) == PARK_NOTIFIED {
-            cur.inner.park_state.store(PARK_EMPTY, Ordering::Relaxed);
+        if cur.inner().park_state.load(Ordering::Acquire) == PARK_NOTIFIED {
+            cur.inner().park_state.store(PARK_EMPTY, Ordering::Relaxed);
             return;
         }
         let rem = match deadline {
@@ -297,7 +337,7 @@ pub fn park_timeout(dur: Duration) {
             None => dur,
         };
         if rem.is_zero() {
-            let _ = cur.inner.park_state.swap(PARK_EMPTY, Ordering::Acquire);
+            let _ = cur.inner().park_state.swap(PARK_EMPTY, Ordering::Acquire);
             return;
         }
         #[cfg(target_os = "linux")]
@@ -306,9 +346,9 @@ pub fn park_timeout(dur: Duration) {
                 tv_sec: i64::try_from(rem.as_secs()).unwrap_or(i64::MAX / 2),
                 tv_nsec: rem.subsec_nanos() as i64,
             };
-            let rc = unsafe { futex_wait(&cur.inner.park_state, PARK_PARKED, Some(&ts)) };
+            let rc = unsafe { futex_wait(&cur.inner().park_state, PARK_PARKED, Some(&ts)) };
             if rc == -unix::ETIMEDOUT {
-                let _ = cur.inner.park_state.swap(PARK_EMPTY, Ordering::Acquire);
+                let _ = cur.inner().park_state.swap(PARK_EMPTY, Ordering::Acquire);
                 return;
             }
         }
@@ -458,7 +498,7 @@ impl Builder {
         if let Some(ref n) = name {
             assert!(!n.contains('\0'), "thread name may not contain interior null bytes");
         }
-        let my_thread = Thread::new(alloc_thread_id(), name.clone());
+        let my_thread = Thread::new(alloc_thread_id(), name.map(Cow::Owned));
         let packet = Arc::new(Packet {
             scope: scope_data,
             result: Mutex::new(None),
@@ -475,11 +515,14 @@ impl Builder {
             f: F,
             packet: Arc<Packet<T>>,
             thread: Thread,
+            capture: Option<Capture>,
         }
 
         extern "C" fn thread_start<F: FnOnce() -> T, T>(arg: *mut c_void) -> *mut c_void {
+            // Before anything uses the allocator, which may ask for the current thread.
+            set_current_thread(unsafe { (*(arg as *mut StartArg<F, T>)).thread.clone() });
             let boxed = unsafe { Box::from_raw(arg as *mut StartArg<F, T>) };
-            let StartArg { f, packet, thread } = Box::into_inner(boxed);
+            let StartArg { f, packet, thread, capture } = Box::into_inner(boxed);
 
             #[cfg(target_os = "linux")]
             if let Some(name) = thread.name() {
@@ -502,7 +545,8 @@ impl Builder {
                 }
             }
 
-            set_current_thread(thread);
+            drop(thread);
+            set_output_capture(capture);
 
             let res = crate::panic::catch_unwind(AssertUnwindSafe(f));
             *packet.result.lock().unwrap() = Some(res);
@@ -518,6 +562,11 @@ impl Builder {
             f,
             packet: Arc::clone(&packet),
             thread: my_thread.clone(),
+            capture: {
+                let capture = set_output_capture(None);
+                set_output_capture(capture.clone());
+                capture
+            },
         });
         let raw_arg = Box::into_raw(start_arg);
 

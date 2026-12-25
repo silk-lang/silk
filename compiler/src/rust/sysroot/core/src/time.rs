@@ -43,6 +43,7 @@ impl Clone for TryFromFloatSecsError {
     }
 }
 impl Copy for TryFromFloatSecsError {}
+#[automatically_derived]
 impl PartialEq for TryFromFloatSecsError {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -429,6 +430,7 @@ impl Default for Duration {
     }
 }
 
+#[automatically_derived]
 impl PartialEq for Duration {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

@@ -243,6 +243,7 @@ mod lang_ops {
         }
     }
     impl Copy for RangeFull {}
+    #[automatically_derived]
     impl PartialEq for RangeFull {
         #[inline]
         fn eq(&self, _other: &Self) -> bool {
@@ -286,6 +287,7 @@ mod lang_ops {
         }
     }
     impl<Idx: Copy> Copy for Range<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for Range<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -333,6 +335,7 @@ mod lang_ops {
         }
     }
     impl<Idx: Copy> Copy for RangeFrom<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeFrom<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -366,6 +369,7 @@ mod lang_ops {
         }
     }
     impl<Idx: Copy> Copy for RangeTo<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeTo<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -444,6 +448,7 @@ mod lang_ops {
         }
     }
     impl<Idx: Copy> Copy for RangeInclusive<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeInclusive<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -468,6 +473,7 @@ mod lang_ops {
         }
     }
     impl<Idx: Copy> Copy for RangeToInclusive<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeToInclusive<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -511,7 +517,7 @@ mod lang_ops {
         }
 
         #[inline]
-        pub fn as_mut(&mut self) -> Bound<&mut T> {
+        pub const fn as_mut(&mut self) -> Bound<&mut T> {
             match *self {
                 Bound::Included(ref mut x) => Bound::Included(x),
                 Bound::Excluded(ref mut x) => Bound::Excluded(x),
@@ -542,7 +548,7 @@ mod lang_ops {
 
     impl<T: Copy> Bound<&T> {
         #[inline]
-        pub fn copied(self) -> Bound<T> {
+        pub const fn copied(self) -> Bound<T> {
             match self {
                 Bound::Included(x) => Bound::Included(*x),
                 Bound::Excluded(x) => Bound::Excluded(*x),
@@ -562,6 +568,7 @@ mod lang_ops {
         }
     }
     impl<T: Copy> Copy for Bound<T> {}
+    #[automatically_derived]
     impl<T: PartialEq> PartialEq for Bound<T> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -889,6 +896,7 @@ impl<B: Clone, C: Clone> Clone for ControlFlow<B, C> {
 
 impl<B: Copy, C: Copy> Copy for ControlFlow<B, C> {}
 
+#[automatically_derived]
 impl<B: PartialEq, C: PartialEq> PartialEq for ControlFlow<B, C> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

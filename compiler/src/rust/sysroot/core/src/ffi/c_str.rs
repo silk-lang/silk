@@ -46,6 +46,7 @@ impl Clone for FromBytesUntilNulError {
     }
 }
 impl Copy for FromBytesUntilNulError {}
+#[automatically_derived]
 impl PartialEq for FromBytesUntilNulError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -154,6 +155,7 @@ impl CStr {
     }
 }
 
+#[automatically_derived]
 impl PartialEq for CStr {
     #[inline]
     fn eq(&self, other: &CStr) -> bool {
