@@ -924,6 +924,11 @@ pub struct OccupiedEntry<'a, K: 'a, V: 'a> {
     _marker: PhantomData<&'a mut (K, V)>,
 }
 
+unsafe impl<K: Send, V: Send> Send for OccupiedEntry<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for OccupiedEntry<'_, K, V> {}
+unsafe impl<K: Send, V: Send> Send for VacantEntry<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for VacantEntry<'_, K, V> {}
+
 pub struct VacantEntry<'a, K: 'a, V: 'a> {
     key: K,
     idx: usize,
@@ -1104,6 +1109,9 @@ pub struct Iter<'a, K: 'a, V: 'a> {
     _marker: PhantomData<&'a (K, V)>,
 }
 
+unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
+
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
@@ -1160,6 +1168,9 @@ pub struct IterMut<'a, K: 'a, V: 'a> {
     rem: usize,
     _marker: PhantomData<&'a mut (K, V)>,
 }
+
+unsafe impl<K: Send, V: Send> Send for IterMut<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for IterMut<'_, K, V> {}
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
@@ -1323,6 +1334,9 @@ pub struct Drain<'a, K: 'a, V: 'a> {
     growth_left: &'a mut usize,
     _marker: PhantomData<&'a mut (K, V)>,
 }
+
+unsafe impl<K: Send, V: Send> Send for Drain<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for Drain<'_, K, V> {}
 
 impl<K, V> Iterator for Drain<'_, K, V> {
     type Item = (K, V);

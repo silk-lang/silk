@@ -287,3 +287,6 @@ const _: () = {
     let _ = core::mem::size_of::<ManuallyDrop<u8>>();
     let _ = core::mem::size_of::<String>();
 };
+
+impl<T: 'static> core::panic::UnwindSafe for LocalKey<T> {}
+impl<T: 'static> core::panic::RefUnwindSafe for LocalKey<T> {}

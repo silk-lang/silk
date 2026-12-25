@@ -531,3 +531,6 @@ impl<T, F> Drop for LazyLock<T, F> {
         }
     }
 }
+
+impl !Sync for OnceState {}
+impl !core::panic::RefUnwindSafe for OnceState {}

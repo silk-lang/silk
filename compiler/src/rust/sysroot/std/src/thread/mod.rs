@@ -705,3 +705,8 @@ const _: () = {
     let _ = 0 as c_int;
     let _ = core::mem::size_of::<core::mem::ManuallyDrop<u8>>();
 };
+
+unsafe impl<T> Send for JoinHandle<T> {}
+unsafe impl<T> Sync for JoinHandle<T> {}
+impl<T> !core::panic::UnwindSafe for JoinHandle<T> {}
+impl<T> !core::panic::RefUnwindSafe for JoinHandle<T> {}

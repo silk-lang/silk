@@ -207,3 +207,5 @@ impl<T: Clone, const N: usize> From<&mut [T; N]> for Vec<T> {
         Self::from(array.as_slice())
     }
 }
+
+impl<T: core::panic::UnwindSafe, A: Allocator + core::panic::UnwindSafe> core::panic::UnwindSafe for IntoIter<T, A> {}

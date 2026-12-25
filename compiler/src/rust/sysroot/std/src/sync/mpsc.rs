@@ -144,6 +144,7 @@ pub struct Receiver<T> {
 unsafe impl<T: Send> Send for Sender<T> {}
 unsafe impl<T: Send> Send for SyncSender<T> {}
 unsafe impl<T: Send> Sync for SyncSender<T> {}
+impl<T> !Sync for Receiver<T> {}
 unsafe impl<T: Send> Send for Receiver<T> {}
 
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {

@@ -596,3 +596,6 @@ unsafe impl<T: ?Sized + crate::alloc::Allocator> crate::alloc::Allocator for Rc<
         unsafe { (**self).shrink(ptr, old, new) }
     }
 }
+
+impl<T: core::panic::RefUnwindSafe + ?Sized> core::panic::UnwindSafe for Rc<T> {}
+impl<T: core::panic::RefUnwindSafe + ?Sized> core::panic::RefUnwindSafe for Rc<T> {}

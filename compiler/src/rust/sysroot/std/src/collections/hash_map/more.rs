@@ -24,6 +24,9 @@ pub struct ExtractIf<'a, K, V, F> {
     _marker: PhantomData<&'a mut (K, V)>,
 }
 
+unsafe impl<K: Send, V: Send, F: Send> Send for ExtractIf<'_, K, V, F> {}
+unsafe impl<K: Sync, V: Sync, F: Sync> Sync for ExtractIf<'_, K, V, F> {}
+
 impl<K, V, S> HashMap<K, V, S> {
     /// Removes and gives the entries that `pred` returns true for.
     pub fn extract_if<F>(&mut self, pred: F) -> ExtractIf<'_, K, V, F>
@@ -281,3 +284,5 @@ impl<K, V> Default for IntoValues<K, V> {
         IntoValues { inner: IntoIter::default() }
     }
 }
+
+impl<K: core::panic::RefUnwindSafe, V: core::panic::RefUnwindSafe> core::panic::UnwindSafe for super::Drain<'_, K, V> {}

@@ -335,3 +335,5 @@ unsafe impl<T: ?Sized + Allocator, A: Allocator> Allocator for Box<T, A> {
         unsafe { (**self).shrink(ptr, old, new) }
     }
 }
+
+impl<T: core::panic::UnwindSafe + ?Sized, A: Allocator + core::panic::UnwindSafe> core::panic::UnwindSafe for Box<T, A> {}

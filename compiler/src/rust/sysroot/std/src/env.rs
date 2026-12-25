@@ -465,3 +465,13 @@ where
 const _: () = {
     let _ = ErrorKind::Other;
 };
+
+// The variables and arguments are those of the thread that asked for them.
+impl !Send for Args {}
+impl !Sync for Args {}
+impl !Send for ArgsOs {}
+impl !Sync for ArgsOs {}
+impl !Send for Vars {}
+impl !Sync for Vars {}
+impl !Send for VarsOs {}
+impl !Sync for VarsOs {}

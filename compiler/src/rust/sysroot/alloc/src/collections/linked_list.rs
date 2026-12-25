@@ -449,3 +449,8 @@ impl<'a, T> IntoIterator for &'a mut LinkedList<T> {
         self.iter_mut()
     }
 }
+
+unsafe impl<T: Sync> Send for Iter<'_, T> {}
+unsafe impl<T: Sync> Sync for Iter<'_, T> {}
+unsafe impl<T: Send> Send for IterMut<'_, T> {}
+unsafe impl<T: Sync> Sync for IterMut<'_, T> {}

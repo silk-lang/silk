@@ -188,6 +188,10 @@ struct CursorPos<K, V> {
     idx: usize,
 }
 
+// Whose entries these are is for the iterator to say, with its `PhantomData`.
+unsafe impl<K, V> Send for CursorPos<K, V> {}
+unsafe impl<K, V> Sync for CursorPos<K, V> {}
+
 impl<K, V> Copy for CursorPos<K, V> {}
 
 impl<K, V> Clone for CursorPos<K, V> {
@@ -1294,6 +1298,11 @@ pub struct OccupiedEntry<'a, K: 'a, V: 'a> {
     idx: usize,
 }
 
+unsafe impl<K: Send, V: Send> Send for OccupiedEntry<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for OccupiedEntry<'_, K, V> {}
+unsafe impl<K: Send, V: Send> Send for VacantEntry<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for VacantEntry<'_, K, V> {}
+
 impl<'a, K: Ord, V> Entry<'a, K, V> {
     pub fn or_insert(self, default: V) -> &'a mut V {
         match self {
@@ -1954,3 +1963,5 @@ impl<'a, K, V> IterMut<'a, K, V> {
         }
     }
 }
+
+impl<K: core::panic::RefUnwindSafe, V: core::panic::RefUnwindSafe> core::panic::UnwindSafe for BTreeMap<K, V> {}

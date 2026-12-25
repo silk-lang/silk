@@ -331,7 +331,8 @@ impl fmt::Debug for Waker {
 #[cfg_attr(silk_rustc, lang = "Context")]
 pub struct Context<'a> {
     waker: &'a Waker,
-    _marker: PhantomData<fn(&'a ()) -> &'a ()>,
+    // Neither `Send` nor `Sync`.
+    _marker: PhantomData<(fn(&'a ()) -> &'a (), *mut ())>,
 }
 
 impl<'a> Context<'a> {
