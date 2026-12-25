@@ -31,7 +31,7 @@ import rust.mir {
 import rust.options { Edition }
 import rust.span { NO_SYMBOL, Span, SymbolId }
 import rust.traits as traits
-import rust.traits { BuiltinTraitKind, TraitEnv }
+import rust.traits { boundRegion, BuiltinTraitKind, TraitEnv, TypeOutlives }
 import rust.typeck { CrateTypeckResult }
 import rust.types {
   closureCapturesEnd,
@@ -74,6 +74,8 @@ struct RNode {
   /// The interned type that gives the constructor (definition, mutability, predicates); its own
   /// arguments are superseded by `kids` and `regs`.
   ty: TyId,
+  /// The definition it names; for a projection written `T::Item`, the trait found for it.
+  def: DefId,
   kind: TyKind,
   mutable: bool,
   /// Whether a bound region occurs in it.
@@ -175,11 +177,20 @@ struct LocalRef {
   next: u32,
 }
 
+/// The parameter or alias `ty` must outlive `region`.
 struct TypeTest {
-  ty: TyId,
+  ty: RTy,
   region: RVid,
   cat: Cat,
   span: Span,
+}
+
+/// A bound that the environment gives: `ty: 'region`.
+struct KnownOutlives {
+  ty: RTy,
+  region: RVid,
+  /// The lifetimes of its `for<..>` in `ty`, in `Nll.maps`.
+  map: u32,
 }
 
 /// How the lifetimes and type parameters of a type are read when it is converted.
@@ -197,6 +208,8 @@ struct ConvEnv {
   freshAll: bool,
   /// What an unknown lifetime becomes: 0 a new variable, 1 `'static`, 2 a new `Ext` region.
   unknown: u8,
+  /// The parameter environment of the definition that the type is written in.
+  penv: u32,
 }
 
 /// Bindings of an impl's parameters and lifetimes while its header is matched.
@@ -281,6 +294,8 @@ struct ReqRegion {
 }
 
 struct ClosureReq {
+  /// A type that has to outlive `sub`, or `NO_TY` when `sup` has to.
+  ty: TyId,
   sup: ReqRegion,
   sub: ReqRegion,
   cat: Cat,
@@ -315,7 +330,21 @@ pub owned struct NllCrate {
   capPool: Vec<RegionId>,
   /// The impl of this crate that an associated item is in.
   implOf: HashMap<u64, u32>,
+  /// Whether a trait or one of its supertraits has a lifetime bound.
+  outlivesTraits: HashMap<u64, bool>,
+  /// Functions with an error in one of their closures.
+  tainted: HashMap<u64, bool>,
+  /// What an ADT's type parameters and lifetimes must outlive, written or implied by its fields:
+  /// ranges of `adtPool` by definition. An entry is `INF_REGION? | index << 32 | lifetime slot`.
+  adtIdx: HashMap<u64, u64>,
+  adtPool: Vec<u64>,
+  adtStack: Vec<DefId>,
+  /// The lowest position in `adtStack` that a result depends on while it is computed.
+  adtTaint: usize,
 }
+
+/// The longer side of an ADT's outlives entry is a lifetime slot, not a type parameter.
+const INF_REGION: u64 = 1u64 << 63u64
 
 impl NllCrate {
   pub fn new(a: AllocRef, typeck: &CrateTypeckResult) -> Result<NllCrate, AllocError> {
@@ -345,10 +374,168 @@ impl NllCrate {
       .capIdx = HashMap<u64, u64>.new(a),
       .capPool = Vec<RegionId>.new(a),
       .implOf = implOf,
+      .outlivesTraits = HashMap<u64, bool>.new(a),
+      .tainted = HashMap<u64, bool>.new(a),
+      .adtIdx = HashMap<u64, u64>.new(a),
+      .adtPool = Vec<u64>.new(a),
+      .adtStack = Vec<DefId>.new(a),
+      .adtTaint = ~0usize,
     })
   }
 
   /// Whether associated item `def` belongs to an impl of a trait.
+  fn noteAdtEntry(out: &mut Vec<u64>, e: u64) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < out.len(); i++) { if (out.asSlice()[i] == e) { return .Ok(true) } }
+    try out.push(e)
+    return .Ok(true)
+  }
+
+  /// Adds that the parameters and lifetimes in `ty` outlive lifetime `slot`.
+  fn noteComponents(types: &TypeArena, ty: TyId, slot: u32, out: &mut Vec<u64>, depth: u32) -> Result<bool, AllocError> {
+    if (ty == NO_TY || depth > 24u32) { return .Ok(true) }
+    const n = types.node(ty)
+    if (n.region != NO_REGION && types.region(n.region).kind == RegionKind.EarlyParam && types.region(n.region).index != slot) {
+      _ = try NllCrate.noteAdtEntry(out, INF_REGION | (@cast<u64>(types.region(n.region).index) << 32u64) | @cast<u64>(slot))
+    }
+    match n.kind {
+      TyKind.Param => {
+        _ = try NllCrate.noteAdtEntry(out, (@cast<u64>(n.paramIndex) << 32u64) | @cast<u64>(slot))
+      },
+      TyKind.Ref | TyKind.RawPtr | TyKind.Slice | TyKind.Array => { return NllCrate.noteComponents(types, n.inner, slot, out, depth + 1u32) },
+      TyKind.Tuple | TyKind.FnPtr => {
+        const l = types.tyListSlice(n.tyList)
+        for (var i: usize = 0; i < l.len; i++) { _ = try NllCrate.noteComponents(types, l[i], slot, out, depth + 1u32) }
+        if (n.kind == TyKind.FnPtr) { return NllCrate.noteComponents(types, n.inner, slot, out, depth + 1u32) }
+      },
+      TyKind.Adt => {
+        const ga = types.genericArgsSlice(n.args)
+        for (var i: usize = 0; i < ga.len; i++) {
+          if (ga[i].kind == GenericArgKind.TypeArg) { _ = try NllCrate.noteComponents(types, ga[i].ty, slot, out, depth + 1u32) }
+          if (ga[i].kind == GenericArgKind.RegionArg && types.region(ga[i].region).kind == RegionKind.EarlyParam && types.region(ga[i].region).index != slot) {
+            _ = try NllCrate.noteAdtEntry(out, INF_REGION | (@cast<u64>(types.region(ga[i].region).index) << 32u64) | @cast<u64>(slot))
+          }
+        }
+      },
+      _ => {},
+    }
+    return .Ok(true)
+  }
+
+  /// Adds what a field of type `ty` implies.
+  fn noteFieldOutlives(self: &mut Self, typeck: &CrateTypeckResult, ty: TyId, out: &mut Vec<u64>, depth: u32) -> Result<bool, AllocError> {
+    if (ty == NO_TY || depth > 24u32) { return .Ok(true) }
+    const types = &typeck.types
+    const n = *types.node(ty)
+    match n.kind {
+      TyKind.Ref => {
+        if (n.region != NO_REGION && types.region(n.region).kind == RegionKind.EarlyParam) {
+          _ = try NllCrate.noteComponents(types, n.inner, types.region(n.region).index, out, 0u32)
+        }
+        return self.noteFieldOutlives(typeck, n.inner, out, depth + 1u32)
+      },
+      TyKind.RawPtr | TyKind.Slice | TyKind.Array => { return self.noteFieldOutlives(typeck, n.inner, out, depth + 1u32) },
+      TyKind.Tuple => {
+        const l = types.tyListSlice(n.tyList)
+        for (var i: usize = 0; i < l.len; i++) { _ = try self.noteFieldOutlives(typeck, l[i], out, depth + 1u32) }
+      },
+      TyKind.Adt => {
+        const ga = types.genericArgsSlice(n.args)
+        var needs = Vec<u64>.new(self._alloc)
+        _ = try self.adtOutlives(typeck, n.defId, &mut needs)
+        for (var i: usize = 0; i < needs.len(); i++) {
+          const e = needs.asSlice()[i]
+          var slot = NONE
+          var longAt = NONE
+          var nr = 0u32
+          var nt = 0u32
+          for (var j: usize = 0; j < ga.len; j++) {
+            if (ga[j].kind == GenericArgKind.RegionArg) {
+              if (nr == @cast<u32>(e & 0xFFFFFFFFu64) && types.region(ga[j].region).kind == RegionKind.EarlyParam) { slot = types.region(ga[j].region).index }
+              if ((e & INF_REGION) != 0u64 && nr == @cast<u32>((e & ~INF_REGION) >> 32u64)) { longAt = @cast<u32>(j) }
+              nr++
+            } else {
+              if ((e & INF_REGION) == 0u64 && nt == @cast<u32>(e >> 32u64)) { longAt = @cast<u32>(j) }
+              nt++
+            }
+          }
+          if (slot == NONE || longAt == NONE) { continue }
+          const g = ga[@cast<usize>(longAt)]
+          if (g.kind == GenericArgKind.TypeArg) {
+            _ = try NllCrate.noteComponents(types, g.ty, slot, out, 0u32)
+          } else if (types.region(g.region).kind == RegionKind.EarlyParam && types.region(g.region).index != slot) {
+            _ = try NllCrate.noteAdtEntry(out, INF_REGION | (@cast<u64>(types.region(g.region).index) << 32u64) | @cast<u64>(slot))
+          }
+        }
+        for (var j: usize = 0; j < ga.len; j++) {
+          if (ga[j].kind == GenericArgKind.TypeArg) { _ = try self.noteFieldOutlives(typeck, ga[j].ty, out, depth + 1u32) }
+        }
+      },
+      _ => {},
+    }
+    return .Ok(true)
+  }
+
+  /// The outlives requirements of the ADT `def` between its own parameters.
+  fn adtOutlives(self: &mut Self, typeck: &CrateTypeckResult, def: DefId, out: &mut Vec<u64>) -> Result<bool, AllocError> {
+    if let .Some(p) = self.adtIdx.get(&def.packed()) {
+      const lo = @cast<usize>(*p >> 32u64)
+      try out.pushSlice(self.adtPool.asSlice()[lo..lo + @cast<usize>(*p & 0xFFFFFFFFu64)])
+      return .Ok(true)
+    }
+    for (var i: usize = 0; i < self.adtStack.len(); i++) {
+      if (!self.adtStack.asSlice()[i].equals(def)) { continue }
+      if (i < self.adtTaint) { self.adtTaint = i }
+      return .Ok(true)
+    }
+    const ad = match typeck.traitEnv.getAdt(def) { .Some(x) => x, .None => { return .Ok(true) } }
+    if (ad.generics.lifetimeCount == 0u32) { return .Ok(true) }
+    const at = self.adtStack.len()
+    try self.adtStack.push(def)
+    for (var i: usize = 0; i < ad.generics.typeOutlives.len(); i++) {
+      const b = ad.generics.typeOutlives.asSlice()[i]
+      const rd = typeck.types.region(b.region)
+      if (b.ty != NO_TY && rd.kind == RegionKind.EarlyParam) { _ = try NllCrate.noteComponents(&typeck.types, b.ty, rd.index, out, 0u32) }
+    }
+    // Twice, for what a type implies through itself.
+    for (var round: u32 = 0u32; round < 2u32; round++) {
+      const before = out.len()
+      for (var i: usize = 0; i < ad.fields.len(); i++) { _ = try self.noteFieldOutlives(typeck, ad.fields.asSlice()[i].ty, out, 0u32) }
+      for (var v: usize = 0; v < ad.variants.len(); v++) {
+        const fs = &ad.variants.asSlice()[v].fields
+        for (var i: usize = 0; i < fs.len(); i++) { _ = try self.noteFieldOutlives(typeck, fs.asSlice()[i].ty, out, 0u32) }
+      }
+      if (out.len() == before) { break }
+    }
+    _ = self.adtStack.pop()
+    if (self.adtTaint >= at) {
+      self.adtTaint = ~0usize
+      const lo = @cast<u64>(self.adtPool.len())
+      try self.adtPool.pushSlice(out.asSlice())
+      var old = try self.adtIdx.insert(def.packed(), (lo << 32u64) | @cast<u64>(out.len()))
+      _ = &old
+    }
+    return .Ok(true)
+  }
+
+  fn traitOutlives(self: &mut Self, typeck: &CrateTypeckResult, def: DefId) -> Result<bool, AllocError> {
+    if (!def.isValid()) { return .Ok(false) }
+    if let .Some(v) = self.outlivesTraits.get(&def.packed()) { return .Ok(*v) }
+    var old = try self.outlivesTraits.insert(def.packed(), false)
+    _ = &old
+    var any = false
+    if let .Some(tr) = typeck.traitEnv.getTrait(def) {
+      const bs = tr.superTraits.asSlice()
+      for (var i: usize = 0; i < bs.len && !any; i++) {
+        any = bs[i].isLifetime || (try self.traitOutlives(typeck, bs[i].traitDefId))
+      }
+    }
+    if (any) {
+      var old2 = try self.outlivesTraits.insert(def.packed(), true)
+      _ = &old2
+    }
+    return .Ok(any)
+  }
+
   fn inTraitImpl(self: &Self, typeck: &CrateTypeckResult, def: DefId) -> bool {
     if let .Some(i) = self.implOf.get(&def.packed()) {
       if let .Some(imp) = typeck.traitEnv.getImpl(*i) { return imp.traitDefId.isValid() }
@@ -599,6 +786,7 @@ owned struct Nll<'a> {
   cons: Vec<Con>,
   localRefs: Vec<LocalRef>,
   typeTests: Vec<TypeTest>,
+  envOutlives: Vec<KnownOutlives>,
   /// Universal regions, in the order of rustc: `'static`, those of the parent, then the body's own.
   universals: Vec<RVid>,
   /// `known[i * universals.len() + j]`: universal `i` is known to outlive `j`.
@@ -653,7 +841,7 @@ owned struct Nll<'a> {
 fn unknownEnv() -> ConvEnv {
   return ConvEnv {
     .args = NONE, .nArgs = NONE, .early = 0u32, .nEarly = 0u32, .earlyMap = NONE, .anonMap = NONE,
-    .lateMap = NONE, .freshAll = true, .unknown = 0u8,
+    .lateMap = NONE, .freshAll = true, .unknown = 0u8, .penv = 0u32,
   }
 }
 
@@ -755,12 +943,26 @@ impl<'a> Nll<'a> {
     return self.nodes.asSlice()[@cast<usize>(t)].ty
   }
 
+  fn defOf(self: &Self, t: RTy) -> DefId {
+    return self.isLeaf(t) ? self.types.node(self.shapeOf(t)).defId : self.nodeOf(t).def
+  }
+
   fn isLeaf(self: &Self, t: RTy) -> bool {
     _ = self
     return t == NONE || (t & RT_LEAF) != 0u32
   }
 
   fn nodeOf(self: &Self, t: RTy) -> RNode { return self.nodes.asSlice()[@cast<usize>(t)] }
+
+  /// The node of `t`; one for a leaf has no lifetimes, and its children are only seen with `kid`.
+  fn viewOf(self: &Self, t: RTy) -> RNode {
+    if (!self.isLeaf(t)) { return self.nodeOf(t) }
+    const n = self.types.node(self.shapeOf(t))
+    return RNode {
+      .ty = self.shapeOf(t), .def = n.defId, .kind = n.kind, .mutable = n.mutability == Mutability.Mut, .hasBound = false,
+      .region = NONE, .kids = 0u32, .nKids = self.kidCount(t), .regs = 0u32, .nRegs = 0u32,
+    }
+  }
 
   fn leafTy(self: &Self, ty: TyId) -> RTy { return RT_LEAF | (ty == NO_TY ? self.types.tyError : ty) }
 
@@ -844,7 +1046,7 @@ impl<'a> Nll<'a> {
     self.stack.truncate(kidsFrom)
     const id = @cast<u32>(self.nodes.len())
     try self.nodes.push(RNode {
-      .ty = ty, .kind = kind, .mutable = mutable, .hasBound = hasBound, .region = region, .kids = kids,
+      .ty = ty, .def = self.types.node(ty).defId, .kind = kind, .mutable = mutable, .hasBound = hasBound, .region = region, .kids = kids,
       .nKids = nKids, .regs = kids + nKids, .nRegs = nRegs,
     })
     return .Ok(id)
@@ -972,9 +1174,27 @@ impl<'a> Nll<'a> {
             try self.stack.push(r)
           }
         }
+        if (n.kind != TyKind.Projection) { return self.finishNode(ty, n.kind, false, NONE, base, re) }
+        var owner = n.defId
+        if (!owner.isValid() && nArgs != 0u32) {
+          // `T::Item`: the trait and its arguments are those of the bound that declares the item.
+          var own = Vec<u32>.new(self._alloc)
+          var regs = Vec<u32>.new(self._alloc)
+          owner = try self.itemOwner(self.types.genericArgsSlice(n.args)[0].ty, n.name, env, &mut own, &mut regs)
+          if (own.len() + regs.len() != 0usize) {
+            const rest = try Vec<u32>.fromSlice(self._alloc, self.stack.asSlice()[base + 1usize..])
+            self.stack.truncate(base + 1usize)
+            try self.stack.pushSlice(own.asSlice())
+            try self.stack.pushSlice(rest.asSlice()[0..re - base - 1usize])
+            try self.stack.pushSlice(regs.asSlice())
+            try self.stack.pushSlice(rest.asSlice()[re - base - 1usize..])
+          }
+          const node = try self.finishNode(ty, n.kind, false, NONE, base, re + own.len())
+          self.nodes.asMutSlice()[@cast<usize>(node)].def = owner
+          return self.normProjection(node, 0u32)
+        }
         const node = try self.finishNode(ty, n.kind, false, NONE, base, re)
-        if (n.kind == TyKind.Projection) { return self.normProjection(node, 0u32) }
-        return .Ok(node)
+        return self.normProjection(node, 0u32)
       },
       TyKind.Dynamic => {
         const r = try self.convRegion(n.region, env, depth)
@@ -1007,6 +1227,85 @@ impl<'a> Nll<'a> {
       },
       _ => { return .Ok(RT_LEAF | ty) },
     }
+  }
+
+  /// The trait that declares item `name` of the parameter or alias `ty`, by the bounds of `env`'s
+  /// definition, with the arguments of the trait but `Self`.
+  fn itemOwner(self: &mut Self, ty: TyId, name: SymbolId, env: &ConvEnv, own: &mut Vec<u32>, regs: &mut Vec<u32>) -> Result<DefId, AllocError> {
+    if (env.penv == 0u32) { return .Ok(DefId.invalid()) }
+    const pe = self.env.getParamEnv(env.penv)
+    for (var i: usize = 0; i < pe.bounds.len(); i++) {
+      const b = pe.bounds.asSlice()[i]
+      if (b.boundedTy != ty || !b.traitDefId.isValid()) { continue }
+      const d = try self.declaringTrait(b.traitDefId, b.traitArgs, name, env, own, regs, 0u32)
+      if (d.isValid()) { return .Ok(d) }
+    }
+    return .Ok(DefId.invalid())
+  }
+
+  fn declaringTrait(
+    self: &mut Self,
+    def: DefId,
+    args: GenericArgs,
+    name: SymbolId,
+    e: &ConvEnv,
+    own: &mut Vec<u32>,
+    regs: &mut Vec<u32>,
+    depth: u32,
+  ) -> Result<DefId, AllocError> {
+    if (depth > 8u32) { return .Ok(DefId.invalid()) }
+    if let .Some(tr) = self.env.getTrait(def) {
+      const items = tr.assocItems.asSlice()
+      for (var i: usize = 0; i < items.len; i++) {
+        if (items[i].name != name || items[i].kind != AssocItemKind.AssocType) { continue }
+        _ = try self.traitArgs(args, e, false, own, regs)
+        return .Ok(def)
+      }
+      const bs = tr.superTraits.asSlice()
+      if (bs.len == 0usize) { return .Ok(DefId.invalid()) }
+      const e2 = try self.traitEnv(def, args, e)
+      for (var i: usize = 0; i < bs.len; i++) {
+        if (bs[i].isLifetime || !bs[i].traitDefId.isValid()) { continue }
+        const d = try self.declaringTrait(bs[i].traitDefId, bs[i].traitArgs, name, &e2, own, regs, depth + 1u32)
+        if (d.isValid()) { return .Ok(d) }
+      }
+    }
+    return .Ok(DefId.invalid())
+  }
+
+  /// Converts trait arguments; a lifetime of a `for<..>` becomes `'static` with `lateStatic`.
+  fn traitArgs(self: &mut Self, args: GenericArgs, e: &ConvEnv, lateStatic: bool, own: &mut Vec<u32>, regs: &mut Vec<u32>) -> Result<bool, AllocError> {
+    for (var i: u32 = 0u32; i < args.len; i++) {
+      const g = self.types.genericArgsSlice(args)[@cast<usize>(i)]
+      if (g.kind == GenericArgKind.RegionArg) {
+        if (lateStatic && self.types.region(g.region).kind == RegionKind.LateBound) {
+          try regs.push(RV_STATIC)
+        } else {
+          const r = try self.convRegion(g.region, e, 0u32)
+          try regs.push(r)
+        }
+      } else if (g.kind == GenericArgKind.TypeArg) {
+        const k = try self.conv(g.ty, e, 0u32)
+        try own.push(k)
+      } else { try own.push(RT_LEAF | self.types.tyUnit) }
+    }
+    return .Ok(true)
+  }
+
+  /// The environment of trait `def`'s own declarations when its arguments are `args`, read in `e`.
+  fn traitEnv(self: &mut Self, def: DefId, args: GenericArgs, e: &ConvEnv) -> Result<ConvEnv, AllocError> {
+    var own = Vec<u32>.new(self._alloc)
+    var regs = Vec<u32>.new(self._alloc)
+    try own.push(NONE)
+    _ = try self.traitArgs(args, e, true, &mut own, &mut regs)
+    const from = @cast<u32>(self.pool.len())
+    try self.pool.pushSlice(own.asSlice())
+    try self.pool.pushSlice(regs.asSlice())
+    const n = @cast<u32>(own.len())
+    return .Ok(ConvEnv {
+      .args = from, .nArgs = n, .early = from + n, .nEarly = @cast<u32>(regs.len()), .earlyMap = NONE, .anonMap = NONE,
+      .lateMap = NONE, .freshAll = false, .unknown = 1u8, .penv = self.env.paramEnvIdForDef(def),
+    })
   }
 
   /// Every region in `t`, in a fixed order; bound ones are left out.
@@ -1132,7 +1431,7 @@ impl<'a> Nll<'a> {
         }
       },
       _ => {
-        if (!self.types.node(na.ty).defId.equals(self.types.node(nb.ty).defId)) { return .Ok(true) }
+        if (!na.def.equals(nb.def)) { return .Ok(true) }
         for (var i: u32 = 0u32; i < na.nKids && i < nb.nKids; i++) { _ = try self.relateKids(a, i, b, i, V_INV) }
         for (var i: u32 = 0u32; i < na.nRegs && i < nb.nRegs; i++) {
           const entry5 = self.at(na.regs + i)
@@ -1165,33 +1464,242 @@ impl<'a> Nll<'a> {
   /// Requires `t: 'r`.
   fn typeOutlives(self: &mut Self, t: RTy, r: RVid) -> Result<bool, AllocError> {
     if (t == NONE || r >= RV_BOUND) { return .Ok(true) }
-    if (self.isLeaf(t)) {
-      if ((self.types.tyFlags(t & ~RT_LEAF) & TY_FLAG_PARAM) != 0u8) {
-        try self.typeTests.push(TypeTest { .ty = t & ~RT_LEAF, .region = r, .cat = self.curCat, .span = self.curSpan })
-      }
+    if (self.isLeaf(t) && (self.types.tyFlags(t & ~RT_LEAF) & TY_FLAG_PARAM) == 0u8) { return .Ok(true) }
+    const k = self.kindOf(t)
+    if (k == TyKind.Param) {
+      try self.typeTests.push(TypeTest { .ty = t, .region = r, .cat = self.curCat, .span = self.curSpan })
       return .Ok(true)
     }
-    const n = self.nodeOf(t)
-    if (n.region != NONE) { _ = try self.addCon(n.region, r) }
-    if (n.kind == TyKind.Dynamic || n.kind == TyKind.FnPtr) {
-      // Bound lifetimes are skipped by `addCon`.
+    if (k == TyKind.Projection || k == TyKind.Opaque) {
+      var own = Vec<RVid>.new(self._alloc)
+      _ = try self.aliasBounds(t, &mut own)
+      var fromEnv = Vec<RVid>.new(self._alloc)
+      _ = try self.envBounds(t, false, &mut fromEnv)
+      if (!own.isEmpty() || !fromEnv.isEmpty()) {
+        // A single bound in all places is what has to hold; of several any would do.
+        var same = !own.isEmpty()
+        for (var i: usize = 1; i < own.len(); i++) { if (own.asSlice()[i] != own.asSlice()[0]) { same = false } }
+        for (var i: usize = 0; i < fromEnv.len(); i++) { if (same && fromEnv.asSlice()[i] != own.asSlice()[0]) { same = false } }
+        if (same) { return self.addCon(own.asSlice()[0], r) }
+        try self.typeTests.push(TypeTest { .ty = t, .region = r, .cat = self.curCat, .span = self.curSpan })
+        return .Ok(true)
+      }
     }
-    for (var i: u32 = 0u32; i < n.nRegs; i++) {
-      const entry = self.at(n.regs + i)
-      _ = try self.addCon(entry, r)
+    if (!self.isLeaf(t)) {
+      // Bound lifetimes are skipped by `addCon`.
+      const n = self.nodeOf(t)
+      if (n.region != NONE) { _ = try self.addCon(n.region, r) }
+      for (var i: u32 = 0u32; i < n.nRegs; i++) {
+        const entry = self.at(n.regs + i)
+        _ = try self.addCon(entry, r)
+      }
     }
     var lo = 0u32
-    var hi = n.nKids
-    if (n.kind == TyKind.Closure) {
+    var hi = self.kidCount(t)
+    if (k == TyKind.Closure) {
       lo = 2u32
-      hi = @cast<u32>(closureCapturesEnd(self.types.genericArgsSlice(self.types.node(n.ty).args)))
-    } else if (n.kind == TyKind.Coroutine) {
+      hi = @cast<u32>(closureCapturesEnd(self.types.genericArgsSlice(self.types.node(self.shapeOf(t)).args)))
+    } else if (k == TyKind.Coroutine) {
       lo = 1u32
       hi = 2u32
     }
-    for (var i: u32 = lo; i < hi && i < n.nKids; i++) {
+    for (var i: u32 = lo; i < hi; i++) {
       const child = self.kid(t, i)
       _ = try self.typeOutlives(child, r)
+    }
+    return .Ok(true)
+  }
+
+  /// Whether `t` is the type `pat`, whose lifetimes in `map` stand for any.
+  fn sameType(self: &Self, pat: RTy, t: RTy, map: u32, regions: bool) -> bool {
+    if (pat == t) { return true }
+    if (pat == NONE || t == NONE || self.kindOf(pat) != self.kindOf(t)) { return false }
+    const a = self.types.node(self.shapeOf(pat))
+    const b = self.types.node(self.shapeOf(t))
+    const nk = self.kidCount(pat)
+    if (!self.defOf(pat).equals(self.defOf(t)) || a.name != b.name || a.paramIndex != b.paramIndex || nk != self.kidCount(t)) { return false }
+    if (nk == 0u32 && self.isLeaf(pat) && self.isLeaf(t)) { return false }
+    for (var i: u32 = 0u32; i < nk; i++) {
+      if (!self.sameType(self.kid(pat, i), self.kid(t, i), map, regions)) { return false }
+    }
+    if (self.isLeaf(pat) || self.isLeaf(t)) { return self.isLeaf(pat) || self.nodeOf(pat).nRegs == 0u32 }
+    const p = self.nodeOf(pat)
+    const n = self.nodeOf(t)
+    if (p.mutable != n.mutable || p.nRegs != n.nRegs) { return false }
+    if (!regions) { return true }
+    if (p.region != n.region && !self.inMap(map, p.region)) { return false }
+    for (var i: u32 = 0u32; i < p.nRegs; i++) {
+      const r = self.at(p.regs + i)
+      if (r != self.at(n.regs + i) && !self.inMap(map, r)) { return false }
+    }
+    return true
+  }
+
+  fn inMap(self: &Self, map: u32, r: RVid) -> bool {
+    if (map == NONE || r == NONE) { return false }
+    const m = self.maps.asSlice()[@cast<usize>(map)].asSlice()
+    for (var i: usize = 0; i < m.len; i++) { if (m[i] == r) { return true } }
+    return false
+  }
+
+  /// The lifetimes that the environment says `t` outlives. A bound for every lifetime is `'static`.
+  fn envBounds(self: &mut Self, t: RTy, regions: bool, out: &mut Vec<RVid>) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < self.envOutlives.len(); i++) {
+      const b = self.envOutlives.asSlice()[i]
+      if (!self.sameType(b.ty, t, b.map, regions)) { continue }
+      try out.push(self.inMap(b.map, b.region) ? RV_STATIC : b.region)
+    }
+    return .Ok(true)
+  }
+
+  /// The lifetimes that the declaration of the alias `t` says it outlives.
+  fn aliasBounds(self: &mut Self, t: RTy, out: &mut Vec<RVid>) -> Result<bool, AllocError> {
+    const n = *self.types.node(self.shapeOf(t))
+    if (self.kindOf(t) == TyKind.Opaque) {
+      if let .Some(op) = self.env.getOpaque(n.defId) {
+        const e = try self.opaqueEnv(t)
+        const bs = op.bounds.asSlice()
+        for (var i: usize = 0; i < bs.len; i++) {
+          if (bs[i].isLifetime) {
+            try out.push(try self.convRegion(boundRegion(self.types, bs[i].traitArgs), &e, 0u32))
+          } else if (bs[i].traitDefId.isValid() && bs[i].modifier == ast.TraitBoundModifier.None) {
+            _ = try self.traitBounds(bs[i].traitDefId, bs[i].traitArgs, &e, out, 0u32)
+          }
+        }
+      }
+      return .Ok(true)
+    }
+    if let .Some(tr) = self.env.getTrait(self.defOf(t)) {
+      const items = tr.assocItems.asSlice()
+      for (var i: usize = 0; i < items.len; i++) {
+        if (items[i].name != n.name || items[i].kind != AssocItemKind.AssocType) { continue }
+        const gp = &items[i].generics
+        if (gp.typeOutlives.isEmpty() && gp.bounds.isEmpty()) { break }
+        const e = try self.adtEnv(t)
+        for (var j: usize = 0; j < gp.typeOutlives.len(); j++) {
+          const b = gp.typeOutlives.asSlice()[j]
+          if (b.ty == NO_TY) { try out.push(try self.convRegion(b.region, &e, 0u32)) }
+        }
+        for (var j: usize = 0; j < gp.bounds.len(); j++) {
+          // The item's own bounds are stored as bounds of parameter 0.
+          const b = gp.bounds.asSlice()[j]
+          const bn = self.types.node(b.boundedTy)
+          if (bn.kind != TyKind.Param || bn.paramIndex != 0u32) { continue }
+          _ = try self.traitBounds(b.traitDefId, b.traitArgs, &e, out, 0u32)
+        }
+        break
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// The lifetimes that what implements `def` outlives, by the trait's own bounds; `args` are read
+  /// in `e`.
+  fn traitBounds(self: &mut Self, def: DefId, args: GenericArgs, e: &ConvEnv, out: &mut Vec<RVid>, depth: u32) -> Result<bool, AllocError> {
+    if (depth > 8u32 || !(try self.cx.traitOutlives(self.typeck, def))) { return .Ok(true) }
+    if let .Some(tr) = self.env.getTrait(def) {
+      const e2 = try self.traitEnv(def, args, e)
+      const bs = tr.superTraits.asSlice()
+      for (var i: usize = 0; i < bs.len; i++) {
+        if (bs[i].isLifetime) {
+          try out.push(try self.convRegion(boundRegion(self.types, bs[i].traitArgs), &e2, 0u32))
+        } else if (bs[i].traitDefId.isValid()) {
+          _ = try self.traitBounds(bs[i].traitDefId, bs[i].traitArgs, &e2, out, depth + 1u32)
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Notes `t: 'r` as known in the body.
+  fn noteTypeKnown(self: &mut Self, t: RTy, r: RVid) -> Result<bool, AllocError> {
+    if (t == NONE || r == NONE || r >= RV_BOUND) { return .Ok(true) }
+    if (self.isLeaf(t) && (self.types.tyFlags(t & ~RT_LEAF) & TY_FLAG_PARAM) == 0u8) { return .Ok(true) }
+    const k = self.kindOf(t)
+    if (k == TyKind.Param || k == TyKind.Projection || k == TyKind.Opaque) {
+      try self.envOutlives.push(KnownOutlives { .ty = t, .region = r, .map = NONE })
+      if (k == TyKind.Param) { return .Ok(true) }
+    }
+    if (!self.isLeaf(t)) {
+      const n = self.nodeOf(t)
+      if (n.region != NONE && n.region < RV_BOUND) { self.noteKnown(n.region, r) }
+      for (var i: u32 = 0u32; i < n.nRegs; i++) {
+        const x = self.at(n.regs + i)
+        if (x < RV_BOUND) { self.noteKnown(x, r) }
+      }
+    }
+    for (var i: u32 = 0u32; i < self.kidCount(t); i++) {
+      const child = self.kid(t, i)
+      _ = try self.noteTypeKnown(child, r)
+    }
+    return .Ok(true)
+  }
+
+  /// Collects the outlives bounds of types that the body's environment declares.
+  fn setupEnvOutlives(self: &mut Self) -> Result<bool, AllocError> {
+    const pe = self.env.getParamEnv(self.facts.paramEnvId)
+    self.curCat = Cat.Boring
+    for (var i: usize = 0; i < pe.typeOutlives.len(); i++) {
+      const b = pe.typeOutlives.asSlice()[i]
+      if (b.ty == NO_TY) { continue }
+      var e = self.idEnv
+      e.lateMap = try self.newMap()
+      const t = try self.conv(b.ty, &e, 0u32)
+      const r = try self.convRegion(b.region, &e, 0u32)
+      const map = e.lateMap
+      if (self.maps.asSlice()[@cast<usize>(map)].isEmpty()) {
+        _ = try self.noteTypeKnown(t, r)
+      } else {
+        try self.envOutlives.push(KnownOutlives { .ty = t, .region = r, .map = map })
+      }
+    }
+    var rs = Vec<RVid>.new(self._alloc)
+    for (var i: usize = 0; i < pe.bounds.len(); i++) {
+      const b = pe.bounds.asSlice()[i]
+      if (!(try self.cx.traitOutlives(self.typeck, b.traitDefId))) { continue }
+      var e = self.idEnv
+      e.lateMap = try self.newMap()
+      const t = try self.conv(b.boundedTy, &e, 0u32)
+      rs.clear()
+      _ = try self.traitBounds(b.traitDefId, b.traitArgs, &e, &mut rs, 0u32)
+      for (var j: usize = 0; j < rs.len(); j++) {
+        const r = rs.asSlice()[j]
+        try self.envOutlives.push(KnownOutlives { .ty = t, .region = r, .map = e.lateMap })
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// The regions of `t` that have to be live where a value of the type is: those of an alias only as
+  /// far as its bounds do not rule them out.
+  fn liveRegions(self: &mut Self, t: RTy, out: &mut Vec<RVid>) -> Result<bool, AllocError> {
+    if (self.isLeaf(t)) { return .Ok(true) }
+    const n = self.nodeOf(t)
+    if (n.kind == TyKind.Projection || n.kind == TyKind.Opaque) {
+      var bs = Vec<RVid>.new(self._alloc)
+      _ = try self.aliasBounds(t, &mut bs)
+      _ = try self.envBounds(t, true, &mut bs)
+      if (!bs.isEmpty()) {
+        var same = true
+        for (var i: usize = 0; i < bs.len(); i++) {
+          if (bs.asSlice()[i] == RV_STATIC) { return .Ok(true) }
+          if (bs.asSlice()[i] != bs.asSlice()[0]) { same = false }
+        }
+        if (same) {
+          const r = bs.asSlice()[0]
+          if (r < RV_BOUND) { try out.push(r) }
+          return .Ok(true)
+        }
+      }
+    }
+    if (n.region != NONE && n.region < RV_BOUND) { try out.push(n.region) }
+    for (var i: u32 = 0u32; i < n.nRegs; i++) {
+      const r = self.at(n.regs + i)
+      if (r < RV_BOUND) { try out.push(r) }
+    }
+    for (var i: u32 = 0u32; i < n.nKids; i++) {
+      const child = self.kid(t, i)
+      _ = try self.liveRegions(child, out)
     }
     return .Ok(true)
   }
@@ -1264,8 +1772,6 @@ impl<'a> Nll<'a> {
       }
       const bs = op.bounds.asSlice()
       for (var i: usize = 0; i < bs.len; i++) { _ = try self.noteFreeRegionsOfArgs(bs[i].traitArgs, out) }
-      const lbs = op.lifetimeBounds.asSlice()
-      for (var i: usize = 0; i < lbs.len; i++) { _ = try self.noteFreeRegion(lbs[i], out) }
       const abs = op.assocBindings.asSlice()
       for (var i: usize = 0; i < abs.len; i++) {
         _ = try self.noteFreeRegions(abs[i].ty, out)
@@ -1392,7 +1898,22 @@ impl<'a> Nll<'a> {
         return .Ok(true)
       },
       _ => {
-        if (!p.defId.equals(tn.defId)) { return .Ok(false) }
+        if (p.kind == TyKind.Projection) {
+          if (p.name != tn.name || (p.defId.isValid() && !p.defId.equals(self.defOf(t)))) { return .Ok(false) }
+          if (!p.defId.isValid() && !self.isLeaf(t)) {
+            // Written without its trait: the arguments between `Self` and the item's own are left out.
+            const ga = self.types.genericArgsSlice(p.args)
+            var nr = 0u32
+            for (var i: usize = 0; i < ga.len; i++) { if (ga[i].kind == GenericArgKind.RegionArg) { nr++ } }
+            const nk = p.args.len - nr
+            const n = self.nodeOf(t)
+            if (nk > n.nKids || nr > n.nRegs || nk == 0u32) { return .Ok(false) }
+            const st = self.kid(t, 0u32)
+            if (!(try self.matchPat(ga[0].ty, st, m, depth + 1u32))) { return .Ok(false) }
+            const tail = GenericArgs { .start = p.args.start + 1u32, .len = p.args.len - 1u32 }
+            return self.matchArgs(tail, t, n.nKids - nk + 1u32, n.nRegs - nr, m, depth + 1u32)
+          }
+        } else if (!p.defId.equals(tn.defId)) { return .Ok(false) }
         return self.matchArgs(p.args, t, 0u32, 0u32, m, depth + 1u32)
       },
     }
@@ -1431,7 +1952,7 @@ impl<'a> Nll<'a> {
     _ = self
     return ConvEnv {
       .args = m.binds, .nArgs = m.nBinds, .early = 0u32, .nEarly = 0u32, .earlyMap = m.earlyMap, .anonMap = NONE,
-      .lateMap = m.lateMap, .freshAll = freshAll, .unknown = 0u8,
+      .lateMap = m.lateMap, .freshAll = freshAll, .unknown = 0u8, .penv = 0u32,
     }
   }
 
@@ -1568,12 +2089,14 @@ impl<'a> Nll<'a> {
   /// The signature of function `def` in `e`, as a `fn` pointer type without a binder.
   fn sigIn(self: &mut Self, def: DefId, e: &ConvEnv) -> Result<RTy, AllocError> {
     if let .Some(sig) = self.env.getFn(def) {
+      var e2 = *e
+      e2.penv = self.env.paramEnvIdForDef(def)
       const base = self.stack.len()
       for (var i: usize = 0; i < sig.paramTys.len(); i++) {
-        const k = try self.conv(sig.paramTys.asSlice()[i], e, 0u32)
+        const k = try self.conv(sig.paramTys.asSlice()[i], &e2, 0u32)
         try self.stack.push(k)
       }
-      const r = try self.conv(sig.retTy, e, 0u32)
+      const r = try self.conv(sig.retTy, &e2, 0u32)
       try self.stack.push(r)
       const re = self.stack.len()
       const shape = self.types.tyError
@@ -1594,7 +2117,7 @@ impl<'a> Nll<'a> {
     const am = try self.newMap()
     return .Ok(ConvEnv {
       .args = at, .nArgs = n, .early = 0u32, .nEarly = 0u32, .earlyMap = em, .anonMap = am, .lateMap = NONE,
-      .freshAll = false, .unknown = 0u8,
+      .freshAll = false, .unknown = 0u8, .penv = 0u32,
     })
   }
 
@@ -1606,11 +2129,12 @@ impl<'a> Nll<'a> {
       const ps = sig.generics.params.asSlice()
       for (var i: usize = 0; i < ps.len; i++) { if (!ps[i].isLifetime && ps[i].index >= n) { n = ps[i].index + 1u32 } }
       if (n > 0u32) { return n }
-      var named = (self.types.tyFlags(sig.retTy) & TY_FLAG_PARAM) != 0u8
-      for (var i: usize = 0; i < sig.paramTys.len(); i++) {
-        if ((self.types.tyFlags(sig.paramTys.asSlice()[i]) & TY_FLAG_PARAM) != 0u8) { named = true }
+      if let .Some(loc) = self.env.findTraitFnDecl(def) {
+        return self.env.traits.asSlice()[@cast<usize>(loc.ownerIdx)].generics.typeAndConstCount + 1u32
       }
-      return named ? 1u32 : 0u32
+      if let .Some(ii) = self.env.firstImplWithFn(def) {
+        return self.env.impls.asSlice()[@cast<usize>(ii)].generics.typeAndConstCount
+      }
     }
     return n
   }
@@ -1724,6 +2248,7 @@ impl<'a> Nll<'a> {
         }
       }
     }
+    if (try self.matchEnvBound(traitDef, t)) { return .Ok(NONE) }
     var m = MatchEnv { .binds = NONE, .nBinds = 0u32, .earlyMap = NONE, .lateMap = NONE, .regions = false }
     const implId = try self.selectImpl(traitDef, t, depth, &mut m)
     if (implId == NONE) { return .Ok(NONE) }
@@ -1755,6 +2280,7 @@ impl<'a> Nll<'a> {
           }
         }
         var e = self.bindEnv(&m, false)
+        e.penv = self.env.paramEnvIdForDef(imp.defId)
         e.args = at
         e.nArgs = @cast<u32>(self.pool.len()) - at
         return self.conv(items[i].ty, &e, 0u32)
@@ -1763,9 +2289,36 @@ impl<'a> Nll<'a> {
     return .Ok(NONE)
   }
 
+  /// Whether the bounds of the body prove `<kid0 as traitDef<..>>`; when a single one can, its
+  /// lifetimes are those of `t`.
+  fn matchEnvBound(self: &mut Self, traitDef: DefId, t: RTy) -> Result<bool, AllocError> {
+    const k = self.kindOf(self.kid(t, 0u32))
+    if (!traitDef.isValid() || (k != TyKind.Param && k != TyKind.Projection)) { return .Ok(false) }
+    const n = self.env.getParamEnv(self.facts.paramEnvId).bounds.len()
+    var found = NONE
+    for (var i: usize = 0; i < n; i++) {
+      const b = self.env.getParamEnv(self.facts.paramEnvId).bounds.asSlice()[i]
+      if (!b.traitDefId.equals(traitDef)) { continue }
+      const probe = MatchEnv { .binds = NONE, .nBinds = 0u32, .earlyMap = NONE, .lateMap = NONE, .regions = false }
+      const st = self.kid(t, 0u32)
+      if (!(try self.matchPat(b.boundedTy, st, &probe, 0u32)) || !(try self.matchArgs(b.traitArgs, t, 1u32, 0u32, &probe, 0u32))) { continue }
+      if (found != NONE) { return .Ok(true) }
+      found = @cast<u32>(i)
+    }
+    if (found == NONE) { return .Ok(false) }
+    const b = self.env.getParamEnv(self.facts.paramEnvId).bounds.asSlice()[@cast<usize>(found)]
+    const lm = try self.newMap()
+    const m = MatchEnv { .binds = NONE, .nBinds = 0u32, .earlyMap = NONE, .lateMap = lm, .regions = true }
+    const st = self.kid(t, 0u32)
+    _ = try self.matchPat(b.boundedTy, st, &m, 0u32)
+    _ = try self.matchArgs(b.traitArgs, t, 1u32, 0u32, &m, 0u32)
+    return .Ok(true)
+  }
+
   /// The environment that the bounds of the opaque type `t` are read in.
   fn opaqueEnv(self: &mut Self, t: RTy) -> Result<ConvEnv, AllocError> {
-    const e = try self.calleeEnv(t)
+    var e = try self.calleeEnv(t)
+    if let .Some(op) = self.env.getOpaque(self.defOf(t)) { e.penv = self.env.paramEnvIdForDef(op.ownerDef) }
     if (self.isLeaf(t)) { return .Ok(e) }
     const n = self.nodeOf(t)
     var caps = Vec<RegionId>.new(self._alloc)
@@ -1783,9 +2336,10 @@ impl<'a> Nll<'a> {
   fn normProjection(self: &mut Self, t: RTy, depth: u32) -> Result<RTy, AllocError> {
     if (depth > 8u32 || self.isLeaf(t) || self.nodeOf(t).hasBound) { return .Ok(t) }
     const pn = *self.types.node(self.nodeOf(t).ty)
+    const def = self.nodeOf(t).def
     const savedCat = self.curCat
     self.curCat = Cat.Boring
-    const r = try self.project(pn.defId, pn.name, t, depth + 1u32)
+    const r = try self.project(def, pn.name, t, depth + 1u32)
     self.curCat = savedCat
     if (r == NONE) { return .Ok(t) }
     return .Ok(r)
@@ -1806,7 +2360,7 @@ impl<'a> Nll<'a> {
     const n = self.nodeOf(t)
     return .Ok(ConvEnv {
       .args = n.kids, .nArgs = n.nKids, .early = n.regs, .nEarly = n.nRegs, .earlyMap = NONE, .anonMap = NONE,
-      .lateMap = NONE, .freshAll = false, .unknown = 0u8,
+      .lateMap = NONE, .freshAll = false, .unknown = 0u8, .penv = self.env.paramEnvIdForDef(self.defOf(t)),
     })
   }
 
@@ -2063,6 +2617,7 @@ impl<'a> Nll<'a> {
     var any = Vec<RVid>.new(self._alloc)
     _ = try self.collectRegions(t, &mut any)
     if (any.isEmpty()) { return .Ok(true) }
+    if (try self.matchEnvBound(traitDef, t)) { return .Ok(true) }
     var m = MatchEnv { .binds = NONE, .nBinds = 0u32, .earlyMap = NONE, .lateMap = NONE, .regions = false }
     const implId = try self.selectImpl(traitDef, t, 0u32, &mut m)
     if (implId == NONE) { return .Ok(true) }
@@ -2093,25 +2648,25 @@ impl<'a> Nll<'a> {
       const shorter = try self.slotRegion(e, @cast<u32>(p & 0xFFFFFFFFu64))
       _ = try self.addCon(longer, shorter)
     }
-    _ = try self.typeOutlivesPredicates(gp.namedOutlives.asSlice(), gp.staticParams.asSlice(), e)
+    _ = try self.typeOutlivesPredicates(gp.typeOutlives.asSlice(), e)
     self.curCat = saved
     return .Ok(true)
   }
 
-  fn typeOutlivesPredicates(self: &mut Self, named: &[u64], statics: &[u32], e: &ConvEnv) -> Result<bool, AllocError> {
-    for (var i: usize = 0; i < named.len; i++) {
-      const ix = @cast<u32>(named[i] >> 32u64)
-      const r = try self.slotRegion(e, @cast<u32>(named[i] & 0xFFFFFFFFu64))
-      if (ix < e.nArgs) {
-        const entry = self.at(e.args + ix)
-        _ = try self.typeOutlives(entry, r)
+  fn typeOutlivesPredicates(self: &mut Self, bounds: &[TypeOutlives], e: &ConvEnv) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < bounds.len; i++) {
+      const b = bounds[i]
+      if (b.ty == NO_TY) { continue }
+      var e2 = *e
+      e2.lateMap = try self.newMap()
+      const t = try self.conv(b.ty, &e2, 0u32)
+      if (self.types.region(b.region).kind == RegionKind.LateBound) {
+        // For every lifetime, which only `'static` outlives when the type does not name it.
+        if (self.maps.asSlice()[@cast<usize>(e2.lateMap)].isEmpty()) { _ = try self.typeOutlives(t, RV_STATIC) }
+        continue
       }
-    }
-    for (var i: usize = 0; i < statics.len; i++) {
-      if (statics[i] < e.nArgs) {
-        const entry2 = self.at(e.args + statics[i])
-        _ = try self.typeOutlives(entry2, RV_STATIC)
-      }
+      const r = try self.convRegion(b.region, &e2, 0u32)
+      _ = try self.typeOutlives(t, r)
     }
     return .Ok(true)
   }
@@ -2119,8 +2674,8 @@ impl<'a> Nll<'a> {
   /// Requires what makes `t` well formed: the referent of a reference outlives it, and an ADT's
   /// declared outlives bounds hold.
   fn wellFormed(self: &mut Self, t: RTy, depth: u32) -> Result<bool, AllocError> {
-    if (self.isLeaf(t) || depth > 16u32) { return .Ok(true) }
-    const n = self.nodeOf(t)
+    if (t == NONE || depth > 16u32 || (self.isLeaf(t) && (self.types.tyFlags(t & ~RT_LEAF) & TY_FLAG_PARAM) == 0u8)) { return .Ok(true) }
+    const n = self.viewOf(t)
     if (n.kind == TyKind.FnPtr || n.kind == TyKind.Dynamic || n.kind == TyKind.Closure || n.kind == TyKind.Coroutine) { return .Ok(true) }
     if (n.kind == TyKind.Ref) {
       const child = self.kid(t, 0u32)
@@ -2129,10 +2684,31 @@ impl<'a> Nll<'a> {
     if (n.kind == TyKind.Adt) {
       if let .Some(ad) = self.env.getAdt(self.types.node(n.ty).defId) {
         const gp = &ad.generics
-        if (!gp.regionOutlives.isEmpty() || !gp.namedOutlives.isEmpty() || !gp.staticParams.isEmpty()) {
+        if (!gp.regionOutlives.isEmpty() || !gp.typeOutlives.isEmpty()) {
           const e = try self.adtEnv(t)
           _ = try self.outlivesPredicates(gp, &e)
         }
+        var es = Vec<u64>.new(self._alloc)
+        _ = try self.cx.adtOutlives(self.typeck, self.types.node(n.ty).defId, &mut es)
+        const savedCat = self.curCat
+        self.curCat = Cat.Predicate
+        for (var i: usize = 0; i < es.len(); i++) {
+          const x = es.asSlice()[i]
+          const lo = @cast<u32>((x & ~INF_REGION) >> 32u64)
+          const sh = @cast<u32>(x & 0xFFFFFFFFu64)
+          if (sh >= n.nRegs) { continue }
+          const shorter = self.at(n.regs + sh)
+          if ((x & INF_REGION) != 0u64) {
+            if (lo < n.nRegs) {
+              const longer = self.at(n.regs + lo)
+              _ = try self.addCon(longer, shorter)
+            }
+          } else {
+            const child = self.kid(t, lo)
+            _ = try self.typeOutlives(child, shorter)
+          }
+        }
+        self.curCat = savedCat
       }
     }
     for (var i: u32 = 0u32; i < n.nKids; i++) {
@@ -2143,8 +2719,11 @@ impl<'a> Nll<'a> {
   }
 
   /// The bounds of the called definition, read in `e0`.
-  fn calleePredicates(self: &mut Self, def: DefId, e0: &ConvEnv) -> Result<bool, AllocError> {
+  fn calleePredicates(self: &mut Self, def: DefId, e: &ConvEnv) -> Result<bool, AllocError> {
     self.curCat = Cat.Predicate
+    var e1 = *e
+    e1.penv = self.env.paramEnvIdForDef(def)
+    const e0 = &e1
     if let .Some(sig) = self.env.getFn(def) {
       for (var i: usize = 0; i < sig.generics.regionOutlives.len(); i++) {
         const p = sig.generics.regionOutlives.asSlice()[i]
@@ -2156,7 +2735,7 @@ impl<'a> Nll<'a> {
     const envId = self.env.paramEnvIdForDef(def)
     if (envId == 0u32) { return .Ok(true) }
     const pe = self.env.getParamEnv(envId)
-    _ = try self.typeOutlivesPredicates(pe.namedOutlives.asSlice(), pe.staticParams.asSlice(), e0)
+    _ = try self.typeOutlivesPredicates(pe.typeOutlives.asSlice(), e0)
     for (var i: usize = 0; i < pe.projections.len(); i++) {
       const pp = pe.projections.asSlice()[i]
       var e = *e0
@@ -2384,6 +2963,17 @@ impl<'a> Nll<'a> {
     const lo = @cast<usize>(p >> 32u64)
     for (var i: usize = 0; i < @cast<usize>(p & 0xFFFFFFFFu64); i++) {
       const q = self.cx.reqs.asSlice()[lo + i]
+      if (q.ty != NO_TY) {
+        const r = try self.reqToRegion(q.sub, ext.asSlice())
+        const savedCat = self.curCat
+        const savedSpan = self.curSpan
+        self.curCat = q.cat
+        self.curSpan = q.span
+        _ = try self.typeOutlives(RT_LEAF | q.ty, r)
+        self.curCat = savedCat
+        self.curSpan = savedSpan
+        continue
+      }
       const sup = try self.reqToRegion(q.sup, ext.asSlice())
       const sub = try self.reqToRegion(q.sub, ext.asSlice())
       _ = try self.addConFull(sup, sub, q.cat, q.span, true)
@@ -2776,8 +3366,11 @@ impl<'a> Nll<'a> {
           _ = try self.dropRegions(child2, out, stack)
         }
       },
-      TyKind.Coroutine => { return self.collectRegions(self.kid(t, 1u32), out) },
-      TyKind.Dynamic | TyKind.Opaque | TyKind.Projection => { return self.collectRegions(t, out) },
+      TyKind.Coroutine => {
+        const upvars = self.kid(t, 1u32)
+        return self.liveRegions(upvars, out)
+      },
+      TyKind.Dynamic | TyKind.Opaque | TyKind.Projection => { return self.liveRegions(t, out) },
       TyKind.Adt => {
         const def = self.types.node(n.ty).defId
         const wk = &self.env.wellKnown
@@ -2814,7 +3407,8 @@ impl<'a> Nll<'a> {
                 if (!dangles && ri < n.nRegs) { try out.push(self.at(n.regs + ri)) }
                 ri++
               } else {
-                if (!dangles) { _ = try self.collectRegions(self.kid(t, ki), out) }
+                const child4 = self.kid(t, ki)
+                if (!dangles) { _ = try self.liveRegions(child4, out) }
                 ki++
               }
             }
@@ -2860,7 +3454,7 @@ impl<'a> Nll<'a> {
       const t = self.localTys.asSlice()[l]
       if (self.isLeaf(t)) { continue }
       rs.clear()
-      _ = try self.collectRegions(t, &mut rs)
+      _ = try self.liveRegions(t, &mut rs)
       for (var i: usize = 0; i < rs.len(); i++) { _ = try self.noteLocalRef(rs.asSlice()[i], @cast<u32>(l), false) }
       var drops = false
       var s = self.useHead.asSlice()[l]
@@ -3546,7 +4140,9 @@ impl<'a> Nll<'a> {
       if (!minimal) { continue }
       any = true
       if (u == lower || self.outlives(lower, u)) { continue }
-      try reqs.push(ClosureReq { .sup = self.toReq(lower), .sub = self.toReq(u), .cat = cat, .span = span })
+      try reqs.push(ClosureReq {
+        .ty = NO_TY, .sup = self.toReq(lower), .sub = self.toReq(u), .cat = cat, .span = span
+      })
     }
     return .Ok(any)
   }
@@ -3621,6 +4217,7 @@ impl<'a> Nll<'a> {
     var reqs = Vec<ClosureReq>.new(self._alloc)
     var live = Vec<u64>.new(self._alloc)
     var unis = Vec<RVid>.new(self._alloc)
+    _ = try self.checkTypeTests(&mut reqs)
     for (var i: usize = 1; i < self.universals.len(); i++) {
       const u = self.universals.asSlice()[i]
       if (self.regs.asSlice()[@cast<usize>(u)].outHead == NONE) { continue }
@@ -3648,12 +4245,133 @@ impl<'a> Nll<'a> {
   }
 
   // ------------------------------------------------------------------------------------------------
+  // Type parameters that must outlive a region
+  // ------------------------------------------------------------------------------------------------
+  /// Per region, the universal regions that it has to outlive, as a bit set (the first 64).
+  fn universalReach(self: &mut Self) -> Result<Vec<u64>, AllocError> {
+    var mask = try Vec<u64>.zeroed(self._alloc, self.regs.len())
+    var work = Vec<RVid>.new(self._alloc)
+    for (var i: usize = 0; i < self.universals.len() && i < 64usize; i++) {
+      const bit = 1u64 << @cast<u64>(i)
+      const u = self.universals.asSlice()[i]
+      mask.asMutSlice()[@cast<usize>(u)] |= bit
+      try work.push(u)
+      while (!work.isEmpty()) {
+        const r = match work.pop() { .Some(v) => v, .None => 0u32 }
+        var c = self.regs.asSlice()[@cast<usize>(r)].inHead
+        while (c != NONE) {
+          const s = @cast<usize>(self.cons.asSlice()[@cast<usize>(c)].sup)
+          if ((mask.asSlice()[s] & bit) == 0u64) {
+            mask.asMutSlice()[s] |= bit
+            try work.push(@cast<u32>(s))
+          }
+          c = self.cons.asSlice()[@cast<usize>(c)].nextIn
+        }
+      }
+    }
+    return .Ok(mask)
+  }
+
+  /// Whether `a` outlives the universal region `u`.
+  fn reachOutlives(self: &Self, a: RVid, u: RVid, reach: &[u64]) -> bool {
+    if (a == RV_STATIC) { return true }
+    if (a >= RV_BOUND || @cast<usize>(a) >= reach.len) { return true }
+    if (self.outlives(a, u)) { return true }
+    for (var i: usize = 0; i < self.universals.len() && i < 64usize; i++) {
+      if ((reach[@cast<usize>(a)] & (1u64 << @cast<u64>(i))) != 0u64 && self.outlives(self.universals.asSlice()[i], u)) { return true }
+    }
+    return false
+  }
+
+  /// Whether `t` is known to outlive the universal region `u`.
+  fn typeKnownOutlives(self: &mut Self, t: RTy, u: RVid, reach: &[u64]) -> Result<bool, AllocError> {
+    if (t == NONE) { return .Ok(true) }
+    if (self.isLeaf(t) && (self.types.tyFlags(t & ~RT_LEAF) & TY_FLAG_PARAM) == 0u8) { return .Ok(true) }
+    const k = self.kindOf(t)
+    if (k == TyKind.Param || k == TyKind.Projection || k == TyKind.Opaque) {
+      var bs = Vec<RVid>.new(self._alloc)
+      _ = try self.envBounds(t, true, &mut bs)
+      if (k != TyKind.Param) { _ = try self.aliasBounds(t, &mut bs) }
+      for (var i: usize = 0; i < bs.len(); i++) { if (self.reachOutlives(bs.asSlice()[i], u, reach)) { return .Ok(true) } }
+      if (k == TyKind.Param) { return .Ok(false) }
+    }
+    if (!self.isLeaf(t)) {
+      const n = self.nodeOf(t)
+      if (n.region != NONE && !self.reachOutlives(n.region, u, reach)) { return .Ok(false) }
+      for (var i: u32 = 0u32; i < n.nRegs; i++) {
+        if (!self.reachOutlives(self.at(n.regs + i), u, reach)) { return .Ok(false) }
+      }
+    }
+    for (var i: u32 = 0u32; i < self.kidCount(t); i++) {
+      const child = self.kid(t, i)
+      if (!(try self.typeKnownOutlives(child, u, reach))) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  fn checkTypeTests(self: &mut Self, reqs: &mut Vec<ClosureReq>) -> Result<bool, AllocError> {
+    if (self.typeTests.isEmpty()) { return .Ok(true) }
+    const reachV = try self.universalReach()
+    const reach = reachV.asSlice()
+    var seen = Vec<TypeTest>.new(self._alloc)
+    for (var i: usize = 0; i < self.typeTests.len(); i++) {
+      const tt = self.typeTests.asSlice()[i]
+      const m = tt.region == RV_STATIC ? 1u64 : reach[@cast<usize>(tt.region)]
+      if (m == 0u64) { continue }
+      var worst = NONE
+      for (var j: usize = 0; j < self.universals.len() && j < 64usize; j++) {
+        if ((m & (1u64 << @cast<u64>(j))) == 0u64) { continue }
+        const u = self.universals.asSlice()[j]
+        if (self.regs.asSlice()[@cast<usize>(u)].kind == RegKind.Env) { continue }
+        if (try self.typeKnownOutlives(tt.ty, u, reach)) { continue }
+        if (worst == NONE || self.outlives(u, worst)) { worst = u }
+      }
+      if (worst == NONE) { continue }
+      var dup = false
+      for (var j: usize = 0; j < seen.len(); j++) {
+        const s = seen.asSlice()[j]
+        if (s.ty == tt.ty && s.region == worst && s.span.start == tt.span.start) { dup = true }
+      }
+      if (dup) { continue }
+      try seen.push(TypeTest { .ty = tt.ty, .region = worst, .cat = tt.cat, .span = tt.span })
+      if (self.isClosure) {
+        // The parent may know more; what it cannot be told about is accepted.
+        if (self.isLeaf(tt.ty)) {
+          for (var j: usize = 0; j < self.universals.len(); j++) {
+            const u = self.universals.asSlice()[j]
+            if (!self.isExternal(u) || !self.outlives(u, worst)) { continue }
+            var minimal = true
+            for (var q: usize = 0; q < self.universals.len(); q++) {
+              const v = self.universals.asSlice()[q]
+              if (v != u && self.isExternal(v) && self.outlives(v, worst) && self.outlives(u, v) && !self.outlives(v, u)) { minimal = false }
+            }
+            if (!minimal) { continue }
+            try reqs.push(ClosureReq {
+              .ty = tt.ty & ~RT_LEAF, .sup = self.toReq(RV_STATIC), .sub = self.toReq(u), .cat = tt.cat, .span = tt.span
+            })
+          }
+        }
+        continue
+      }
+      const kind = self.regs.asSlice()[@cast<usize>(worst)].kind
+      if (kind == RegKind.Static) {
+        _ = try self.report(DiagCode.TypeParamNotStatic, tt.span, "the parameter type may not live long enough", Span.empty(), "")
+      } else if (kind == RegKind.Early) {
+        _ = try self.report(DiagCode.TypeParamNotOutlives, tt.span, "the parameter type may not live long enough", Span.empty(), "")
+      } else {
+        _ = try self.report(DiagCode.TypeParamNotOutlivesAnon, tt.span, "the parameter type may not live long enough", Span.empty(), "")
+      }
+    }
+    return .Ok(true)
+  }
+
+  // ------------------------------------------------------------------------------------------------
   // Opaque types
   // ------------------------------------------------------------------------------------------------
   /// Finds the opaque types of this function in its declared return type, with what they hide.
   fn findHidden(self: &mut Self, decl: RTy, actual: RTy, depth: u32) -> Result<bool, AllocError> {
-    if (self.isLeaf(decl) || actual == NONE || depth > 16u32) { return .Ok(true) }
-    const n = self.nodeOf(decl)
+    if (actual == NONE || depth > 16u32) { return .Ok(true) }
+    const n = self.viewOf(decl)
     if (n.kind == TyKind.Opaque) {
       if (self.kindOf(actual) == TyKind.Opaque && self.types.node(self.shapeOf(actual)).defId.equals(self.types.node(n.ty).defId)) { return .Ok(true) }
       try self.hidden.push(decl)
@@ -3669,21 +4387,40 @@ impl<'a> Nll<'a> {
     return .Ok(true)
   }
 
+  /// Where the body first gives its result a value.
+  fn returnedSpan(self: &Self) -> Span {
+    for (var b: usize = 0; b < self.body.basicBlocks.len(); b++) {
+      const bb = &self.body.basicBlocks.asSlice()[b]
+      for (var i: usize = 0; i < bb.statements.len(); i++) {
+        const st = &bb.statements.asSlice()[i]
+        if let .Assign { place, .. } = st.kind {
+          if (place.local == RETURN_PLACE) { return st.span }
+        }
+      }
+      if let .Call { destination, .. } = &bb.terminator.kind {
+        if (destination.local == RETURN_PLACE) { return bb.terminator.span }
+      }
+    }
+    return self.body.span
+  }
+
   /// The bounds of an opaque type apply to the type it hides.
   fn hiddenBounds(self: &mut Self, decl: RTy, hid: RTy) -> Result<bool, AllocError> {
     const def = self.types.node(self.shapeOf(decl)).defId
     self.curCat = Cat.Opaque
-    self.curSpan = self.body.span
+    self.curSpan = self.returnedSpan()
     if let .Some(op) = self.env.getOpaque(def) {
-      self.curSpan = op.span
       const e = self.idEnv
-      const lbs = op.lifetimeBounds.asSlice()
-      for (var i: usize = 0; i < lbs.len; i++) {
-        const r = try self.convRegion(lbs[i], &e, 0u32)
-        _ = try self.typeOutlives(hid, r)
-      }
-      if (self.env.opaqueHasStaticBound(def)) { _ = try self.typeOutlives(hid, RV_STATIC) }
       const bs = op.bounds.asSlice()
+      var rs = Vec<RVid>.new(self._alloc)
+      for (var i: usize = 0; i < bs.len; i++) {
+        if (bs[i].isLifetime) {
+          try rs.push(try self.convRegion(boundRegion(self.types, bs[i].traitArgs), &e, 0u32))
+        } else if (bs[i].traitDefId.isValid()) {
+          _ = try self.traitBounds(bs[i].traitDefId, bs[i].traitArgs, &e, &mut rs, 0u32)
+        }
+      }
+      for (var i: usize = 0; i < rs.len(); i++) { _ = try self.typeOutlives(hid, rs.asSlice()[i]) }
       const abs = op.assocBindings.asSlice()
       for (var i: usize = 0; i < bs.len; i++) {
         if (bs[i].isLifetime) { continue }
@@ -3719,7 +4456,7 @@ impl<'a> Nll<'a> {
       const decl = self.hidden.asSlice()[h]
       const hid = self.hidden.asSlice()[h + 1usize]
       var choices = Vec<RVid>.new(self._alloc)
-      const dn = self.nodeOf(decl)
+      const dn = self.viewOf(decl)
       for (var i: u32 = 0u32; i < dn.nRegs; i++) { try choices.push(self.at(dn.regs + i)) }
       try choices.push(RV_STATIC)
       var rs = Vec<RVid>.new(self._alloc)
@@ -3748,7 +4485,7 @@ impl<'a> Nll<'a> {
           if (ok) { try fit.push(cr) }
         }
         if (fit.isEmpty()) {
-          if (uppers.isEmpty()) { continue }
+          if (uppers.isEmpty() || self.cx.tainted.contains(&self.rootDef.packed())) { continue }
           const c = try self.bestBlame(uppers.asSlice()[0], r, true)
           const sp = c == NONE ? self.body.span : self.cons.asSlice()[@cast<usize>(c)].span
           _ = try self.report(
@@ -3805,13 +4542,12 @@ impl<'a> Nll<'a> {
 
   /// The outlives relations that hold because `t` is a well-formed input or output type.
   fn impliedBounds(self: &mut Self, t: RTy, depth: u32) -> Result<bool, AllocError> {
-    if (self.isLeaf(t) || depth > 16u32) { return .Ok(true) }
-    const n = self.nodeOf(t)
+    if (t == NONE || depth > 16u32 || (self.isLeaf(t) && (self.types.tyFlags(t & ~RT_LEAF) & TY_FLAG_PARAM) == 0u8)) { return .Ok(true) }
+    const n = self.viewOf(t)
     if (n.kind == TyKind.FnPtr || n.kind == TyKind.Dynamic) { return .Ok(true) }
     if (n.kind == TyKind.Ref && n.region < RV_BOUND) {
-      var rs = Vec<RVid>.new(self._alloc)
-      _ = try self.collectRegions(self.kid(t, 0u32), &mut rs)
-      for (var i: usize = 0; i < rs.len(); i++) { self.noteKnown(rs.asSlice()[i], n.region) }
+      const inner = self.kid(t, 0u32)
+      _ = try self.noteTypeKnown(inner, n.region)
     }
     if (n.kind == TyKind.Adt) {
       if let .Some(ad) = self.env.getAdt(self.types.node(n.ty).defId) {
@@ -3826,16 +4562,30 @@ impl<'a> Nll<'a> {
             self.noteKnown(entry, shorter)
           }
         }
-        for (var i: usize = 0; i < ad.generics.namedOutlives.len(); i++) {
-          const p = ad.generics.namedOutlives.asSlice()[i]
-          const sh = @cast<u32>(p & 0xFFFFFFFFu64)
+        var es = Vec<u64>.new(self._alloc)
+        _ = try self.cx.adtOutlives(self.typeck, self.types.node(n.ty).defId, &mut es)
+        for (var i: usize = 0; i < es.len(); i++) {
+          const x = es.asSlice()[i]
+          const lo = @cast<u32>((x & ~INF_REGION) >> 32u64)
+          const sh = @cast<u32>(x & 0xFFFFFFFFu64)
           if (sh >= n.nRegs) { continue }
-          var rs = Vec<RVid>.new(self._alloc)
-          _ = try self.collectRegions(self.kid(t, @cast<u32>(p >> 32u64)), &mut rs)
-          for (var j: usize = 0; j < rs.len(); j++) {
-            const entry2 = self.at(n.regs + sh)
-            self.noteKnown(rs.asSlice()[j], entry2)
+          const shorter = self.at(n.regs + sh)
+          if ((x & INF_REGION) != 0u64) {
+            if (lo < n.nRegs && shorter < RV_BOUND && self.at(n.regs + lo) < RV_BOUND) {
+              const longer = self.at(n.regs + lo)
+              self.noteKnown(longer, shorter)
+            }
+          } else {
+            const child = self.kid(t, lo)
+            _ = try self.noteTypeKnown(child, shorter)
           }
+        }
+        for (var i: usize = 0; i < ad.generics.typeOutlives.len(); i++) {
+          const b = ad.generics.typeOutlives.asSlice()[i]
+          const e = try self.adtEnv(t)
+          const bt = try self.conv(b.ty, &e, 0u32)
+          const br = try self.convRegion(b.region, &e, 0u32)
+          _ = try self.noteTypeKnown(bt, br)
         }
       }
     }
@@ -3852,6 +4602,8 @@ impl<'a> Nll<'a> {
     const argCount = @cast<usize>(self.body.argCount)
     _ = try self.newUniversal(RegKind.Static, 0u32)
     self.idEnv.freshAll = false
+    self.idEnv.penv = self.facts.paramEnvId
+    self.freshEnv.penv = self.facts.paramEnvId
     self.idEnv.earlyMap = try self.newMap()
     self.idEnv.anonMap = try self.newMap()
     const def = self.body.defId
@@ -3980,6 +4732,9 @@ impl<'a> Nll<'a> {
           const t = try self.conv(sig.paramTys.asSlice()[i], &idEnvV5, 0u32)
           _ = try self.impliedBounds(t, 0u32)
         }
+        const idEnvV8 = self.idEnv
+        const rt = try self.conv(sig.retTy, &idEnvV8, 0u32)
+        _ = try self.impliedBounds(rt, 0u32)
       }
     }
     for (var i: usize = 1; i <= argCount && i < nl; i++) {
@@ -3987,6 +4742,7 @@ impl<'a> Nll<'a> {
       _ = try self.impliedBounds(localTysV, 0u32)
     }
     if (declRet != NONE) { _ = try self.impliedBounds(declRet, 0u32) }
+    _ = try self.setupEnvOutlives()
     if let .Some(ii) = self.cx.implOf.get(&self.rootDef.packed()) {
       if let .Some(imp) = self.env.getImpl(*ii) {
         const idEnvV6 = self.idEnv
@@ -4014,8 +4770,7 @@ impl<'a> Nll<'a> {
 
   /// Whether an opaque type that this function defines occurs in `t`.
   fn namesOwnOpaque(self: &Self, t: RTy) -> Result<bool, AllocError> {
-    if (self.isLeaf(t)) { return .Ok(false) }
-    const n = self.nodeOf(t)
+    const n = self.viewOf(t)
     if (n.kind == TyKind.Opaque) {
       if let .Some(op) = self.env.getOpaque(self.types.node(n.ty).defId) { return .Ok(op.ownerDef.equals(self.body.defId)) }
       return .Ok(false)
@@ -4093,7 +4848,7 @@ pub fn checkBodyRegions(
     ._alloc = a, .typeck = typeck, .types = &typeck.types, .env = &typeck.traitEnv, .body = body, .facts = facts, .cx = cx,
     .nodes = Vec<RNode>.new(a), .pool = Vec<u32>.new(a), .stack = Vec<u32>.new(a), .maps = Vec<Vec<u32>>.new(a),
     .fieldMemo = HashMap<u64, u32>.new(a), .regs = Vec<RegInfo>.new(a), .cons = Vec<Con>.new(a),
-    .localRefs = Vec<LocalRef>.new(a), .typeTests = Vec<TypeTest>.new(a), .universals = Vec<RVid>.new(a),
+    .localRefs = Vec<LocalRef>.new(a), .typeTests = Vec<TypeTest>.new(a), .envOutlives = Vec<KnownOutlives>.new(a), .universals = Vec<RVid>.new(a),
     .known = Vec<bool>.new(a), .localTys = Vec<RTy>.new(a), .aggTemp = Vec<bool>.new(a), .hidden = Vec<RTy>.new(a),
     .curCat = Cat.Boring, .curSpan = body.span, .idEnv = unknownEnv(), .freshEnv = unknownEnv(), .isClosure = isClosure,
     .isConstBody = isConstBody && !isClosure, .isStatic = isStatic, .isFnMut = false,
@@ -4116,5 +4871,9 @@ pub fn checkBodyRegions(
   _ = try nll.computeScopes()
   _ = try nll.checkUniversals()
   _ = try nll.checkConflicts()
+  if (isClosure && !nll.errors.isEmpty()) {
+    var old = try nll.cx.tainted.insert(nll.rootDef.packed(), true)
+    _ = &old
+  }
   return .Ok(replace(&mut nll.errors, Vec<NllError>.new(a)))
 }
