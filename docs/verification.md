@@ -157,8 +157,8 @@ A `requires` that no input satisfies would make every `ensures` true. That is re
 
 A proof is about the program as the compiler lowers it, before optimization. It relies on the compiler and on the following. If one of these is wrong, so is the proof.
 
-- **Raw pointers are valid.** They point at values of the type that they are read as. `unsafe` says so, and dangling pointers, an index past the end of raw memory or a `u8` from outside that is read as a `bool` are not found. Two raw pointers may point to the same place. A pointer that the program compares with null must not be null where it is used.
-- **References obey the borrow checker.** An exclusive reference points at memory that no other parameter and no unknown code can reach. A raw pointer stored in that memory is taken to point elsewhere, not back into it. `unsafe` code that breaks this breaks the proof. An `AllocRef` hides such an alias: it keeps the address of its allocator, and the borrow checker does not know. So a contract must not take an exclusive reference to an allocator next to a container that uses it.
+- **Raw pointers are valid.** They point at values of the type that they are read as. `unsafe` says so, and dangling pointers, an index past the end of raw memory or a `u8` from outside that is read as a `bool` are not found. Two raw pointers may point to the same place, but a distance added to one stays in the object that it points into. A pointer that the program compares with null must not be null where it is used.
+- **References obey the borrow checker.** An exclusive reference points at memory that no other parameter and no unknown code can reach. A raw pointer stored in that memory is taken to point elsewhere, not back into it. `unsafe` code that breaks this breaks the proof. A reference points at a whole value, and a slice at as many elements as its `len` says, also when `unsafe` code made it. An empty slice can point anywhere, and a reference to a field of a packed struct need not be aligned. An `AllocRef` hides such an alias: it keeps the address of its allocator, and the borrow checker does not know. So a contract must not take an exclusive reference to an allocator next to a container that uses it.
 - **Unknown code returns and respects its types.** This covers `extern` functions, C headers, and function pointers and interface methods whose code is not known. Such a call can give back any value and change any memory it can reach. An allocator call is one of them, so an allocation may fail in every proof.
 - **There is one thread and enough stack.** Atomic values count as unknown.
 
@@ -167,6 +167,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - the values of floats
 - products and quotients of integers wider than 128 bits, and SIMD vectors
 - what a mutable global holds, which can be any value on entry
+- a write through one object at an address that was computed from the address of another
 - casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it
 - addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
@@ -174,7 +175,7 @@ A plain `enum`, one without payloads, may hold any value of its integer type. A 
 
 ## Calls
 
-A call to a function with a contract is seen through that contract. The caller proves the `requires`, and then knows the `ensures` and nothing else. A function without a contract is looked into at each call.
+A call to a function with a contract is seen through that contract. The caller proves the `requires`, and then knows the `ensures` and nothing else. What the function writes through a `&mut T` or `&mut [T]` stays inside that value or slice, so the rest of an array keeps its content when a part of it is passed on. Through a raw pointer the function may write the whole object. A function without a contract is looked into at each call.
 
 ```silk
 fn next(x: u32) -> u32
