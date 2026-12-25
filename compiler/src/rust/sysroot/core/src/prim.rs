@@ -1405,8 +1405,6 @@ mod silk_prim_impls {
                 #[inline] pub const fn highest_one(self) -> Option<u32> { if self == 0 { None } else { Some($bits - 1 - self.leading_zeros()) } }
                 #[inline] pub const fn lowest_one(self) -> Option<u32> { if self == 0 { None } else { Some(self.trailing_zeros()) } }
                 #[inline] pub const fn isolate_lowest_one(self) -> Self { self & self.wrapping_neg() }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_div_euclid(self, rhs: Self) -> (Self, bool) { (self / rhs, false) }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_rem_euclid(self, rhs: Self) -> (Self, bool) { (self % rhs, false) }
                 #[inline] pub const fn unbounded_shr(self, rhs: u32) -> Self { if rhs < $bits { self >> rhs } else { 0 } }
                 #[inline] pub const fn bit_width(self) -> u32 { $bits - self.leading_zeros() }
                 #[inline] pub const fn isolate_highest_one(self) -> Self { if self == 0 { 0 } else { 1 << ($bits - 1 - self.leading_zeros()) } }
@@ -1713,8 +1711,6 @@ mod silk_prim_impls {
                 #[inline] pub const fn highest_one(self) -> Option<u32> { if self == 0 { None } else { Some($bits - 1 - self.leading_zeros()) } }
                 #[inline] pub const fn lowest_one(self) -> Option<u32> { if self == 0 { None } else { Some(self.trailing_zeros()) } }
                 #[inline] pub const fn isolate_lowest_one(self) -> Self { self & self.wrapping_neg() }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_div_euclid(self, rhs: Self) -> (Self, bool) { if self == Self::MIN && rhs == -1 { (self, true) } else { (self.div_euclid(rhs), false) } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_rem_euclid(self, rhs: Self) -> (Self, bool) { if rhs == -1 { (0, self == Self::MIN) } else { (self.rem_euclid(rhs), false) } }
                 #[inline] pub const fn unbounded_shr(self, rhs: u32) -> Self { self >> (if rhs < $bits { rhs } else { $bits - 1 }) }
                 #[inline] pub const fn isolate_highest_one(self) -> Self { (self as $u).isolate_highest_one() as Self }
                 #[inline] pub const fn cast_unsigned(self) -> $u { self as $u }

@@ -367,6 +367,13 @@ impl<T: ?Sized> BorrowMut<T> for Box<T> {
     }
 }
 
+impl<T: ?Sized> From<Box<T>> for Pin<Box<T>> {
+    #[inline]
+    fn from(boxed: Box<T>) -> Self {
+        Box::into_pin(boxed)
+    }
+}
+
 impl<T> From<T> for Box<T> {
     #[inline]
     fn from(t: T) -> Self {
