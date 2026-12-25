@@ -8,8 +8,8 @@ extern crate alloc as alloc_crate;
 
 #[allow(deprecated)]
 pub use core::{
-    any, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future,
-    hint, i128, i16, i32, i64, i8, isize, iter, marker, mem, num, ops, option, primitive, ptr, result, u128,
+    any, array, cell, char, clone, cmp, convert, default, f32, f64, future,
+    hint, i128, i16, i32, i64, i8, isize, iter, marker, mem, num, ops, option, primitive, ptr, range, result, u128,
     u16, u32, u64, u8, usize,
 };
 
@@ -28,6 +28,7 @@ pub use alloc_crate::{boxed, rc, string, vec};
 
 pub mod alloc;
 pub mod arch;
+pub mod ascii;
 pub mod backtrace;
 pub mod borrow {
     pub use alloc_crate::borrow::*;
@@ -46,11 +47,7 @@ pub mod hash {
     pub use crate::collections::hash_map::{DefaultHasher, RandomState};
 }
 pub mod io;
-pub mod net {
-    pub use core::net::{
-        AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
-    };
-}
+pub mod net;
 pub mod os;
 pub mod panic;
 pub mod path;
@@ -138,15 +135,16 @@ macro_rules! eprintln {
 #[macro_export]
 macro_rules! dbg {
     () => {
-        $crate::eprintln!("[{}:{}]", $crate::file!(), $crate::line!())
+        $crate::eprintln!("[{}:{}:{}]", $crate::file!(), $crate::line!(), $crate::column!())
     };
     ($val:expr $(,)?) => {
         match $val {
             tmp => {
                 $crate::eprintln!(
-                    "[{}:{}] {} = {:#?}",
+                    "[{}:{}:{}] {} = {:#?}",
                     $crate::file!(),
                     $crate::line!(),
+                    $crate::column!(),
                     $crate::stringify!($val),
                     &tmp
                 );
@@ -162,22 +160,19 @@ macro_rules! dbg {
 #[macro_export]
 macro_rules! thread_local {
     () => {};
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const $init:block $(; $($rest:tt)*)?) => {
+        $(#[$attr])*
+        #[cfg_attr(silk_rustc, thread_local)]
+        $vis static $name: $crate::thread::LocalKey<$t> = $crate::thread::LocalKey::new(|| {
+            const INIT: $t = $init;
+            INIT
+        });
+        $crate::thread_local!($($($rest)*)?);
+    };
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr $(; $($rest:tt)*)?) => {
         $(#[$attr])*
         #[cfg_attr(silk_rustc, thread_local)]
         $vis static $name: $crate::thread::LocalKey<$t> = $crate::thread::LocalKey::new(|| $init);
-        $crate::thread_local!($($rest)*);
-    };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {
-        $(#[$attr])*
-        #[cfg_attr(silk_rustc, thread_local)]
-        $vis static $name: $crate::thread::LocalKey<$t> = $crate::thread::LocalKey::new(|| $init);
-        $crate::thread_local!($($rest)*);
-    };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => {
-        $crate::thread_local!($(#[$attr])* $vis static $name: $t = const { $init };);
-    };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => {
-        $crate::thread_local!($(#[$attr])* $vis static $name: $t = $init;);
+        $crate::thread_local!($($($rest)*)?);
     };
 }

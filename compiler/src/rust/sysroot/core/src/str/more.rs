@@ -3,7 +3,7 @@
 use crate::clone::Clone;
 use crate::fmt;
 use crate::iter::{DoubleEndedIterator, FusedIterator, Iterator};
-use crate::ops::Range;
+use crate::ops::{Bound, Range};
 use crate::option::Option::{self, None, Some};
 use crate::result::Result;
 
@@ -230,14 +230,14 @@ impl str {
     }
 
     /// The range of bytes that `substr` covers, if it is a part of this string.
-    pub fn substr_range(&self, substr: &str) -> Option<Range<usize>> {
+    pub fn substr_range(&self, substr: &str) -> Option<crate::range::Range<usize>> {
         self.as_bytes().subslice_range(substr.as_bytes())
     }
 }
 
 /// Iterator over lines, see `str::lines_any`.
 #[deprecated(since = "1.4.0", note = "use lines()/Lines instead now")]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 #[allow(deprecated)]
 pub struct LinesAny<'a>(Lines<'a>);
 
@@ -435,7 +435,7 @@ clone_by_field! {
 }
 
 /// Searches for any of the characters of an array that it owns.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CharArraySearcher<'a, const N: usize> {
     haystack: &'a str,
     finger: usize,
@@ -484,5 +484,47 @@ impl<'a, const N: usize> Pattern<'a> for [char; N] {
     #[inline]
     fn into_searcher(self, haystack: &'a str) -> CharArraySearcher<'a, N> {
         CharArraySearcher { haystack, finger: 0, finger_back: haystack.len(), chars: self }
+    }
+}
+
+/// The bounds as a range. Panics when a bound is past `usize::MAX`.
+fn checked_bounds(bounds: (Bound<usize>, Bound<usize>), len: usize) -> Range<usize> {
+    match crate::slice::bounds_range(bounds, len) {
+        Some(range) => range,
+        None => panic!("range out of bounds"),
+    }
+}
+
+impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
+    type Output = str;
+    #[inline]
+    fn get(self, s: &str) -> Option<&str> {
+        match crate::slice::bounds_range(self, s.len()) {
+            Some(range) => range.get(s),
+            None => None,
+        }
+    }
+    #[inline]
+    fn get_mut(self, s: &mut str) -> Option<&mut str> {
+        match crate::slice::bounds_range(self, s.len()) {
+            Some(range) => range.get_mut(s),
+            None => None,
+        }
+    }
+    #[inline]
+    unsafe fn get_unchecked(self, s: *const str) -> *const str {
+        checked_bounds(self, (s as *const [u8]).len()).get_unchecked(s)
+    }
+    #[inline]
+    unsafe fn get_unchecked_mut(self, s: *mut str) -> *mut str {
+        checked_bounds(self, (s as *mut [u8]).len()).get_unchecked_mut(s)
+    }
+    #[inline]
+    fn index(self, s: &str) -> &str {
+        checked_bounds(self, s.len()).index(s)
+    }
+    #[inline]
+    fn index_mut(self, s: &mut str) -> &mut str {
+        checked_bounds(self, s.len()).index_mut(s)
     }
 }

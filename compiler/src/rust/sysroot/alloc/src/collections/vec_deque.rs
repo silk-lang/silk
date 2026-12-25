@@ -10,6 +10,8 @@ use crate::collections::TryReserveError;
 use crate::raw_vec::{unwrap_try_reserve, RawVec};
 use crate::vec::{resolve_range, Vec};
 
+mod more;
+
 pub struct VecDeque<T> {
     // head is index of first element; len is number of elements; ring wraps modulo cap().
     head: usize,
@@ -989,6 +991,9 @@ pub struct Drain<'a, T: 'a> {
     tail_len: usize,
     iter: core::slice::Iter<'a, T>,
 }
+
+unsafe impl<T: Send> Send for Drain<'_, T> {}
+unsafe impl<T: Sync> Sync for Drain<'_, T> {}
 
 impl<T> Iterator for Drain<'_, T> {
     type Item = T;

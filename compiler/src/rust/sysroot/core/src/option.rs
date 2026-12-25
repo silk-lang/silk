@@ -610,7 +610,7 @@ impl<T> Try for Option<T> {
 
 // --- Iterators over Option ---
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Item<A> {
     opt: Option<A>,
 }
@@ -641,6 +641,7 @@ impl<A> ExactSizeIterator for Item<A> {}
 impl<A> FusedIterator for Item<A> {}
 
 /// An iterator over a reference to the `Some` variant of an `Option`.
+#[derive(Debug)]
 pub struct Iter<'a, A: 'a> {
     inner: Item<&'a A>,
 }
@@ -678,6 +679,7 @@ impl<'a, A> ExactSizeIterator for Iter<'a, A> {}
 impl<'a, A> FusedIterator for Iter<'a, A> {}
 
 /// An iterator over a mutable reference to the `Some` variant of an `Option`.
+#[derive(Debug)]
 pub struct IterMut<'a, A: 'a> {
     inner: Item<&'a mut A>,
 }
@@ -704,6 +706,7 @@ impl<'a, A> ExactSizeIterator for IterMut<'a, A> {}
 impl<'a, A> FusedIterator for IterMut<'a, A> {}
 
 /// An iterator over the value in the `Some` variant of an `Option`.
+#[derive(Debug)]
 pub struct IntoIter<A> {
     inner: Item<A>,
 }

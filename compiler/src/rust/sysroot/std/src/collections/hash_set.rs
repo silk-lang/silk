@@ -7,6 +7,9 @@ use core::ops::{BitAnd, BitOr, BitXor, Sub};
 use super::hash_map::{self, HashMap, RandomState};
 use crate::collections::TryReserveError;
 
+mod more;
+pub use more::ExtractIf;
+
 pub struct HashSet<T, S = RandomState> {
     map: HashMap<T, (), S>,
 }
@@ -470,23 +473,5 @@ impl<'a, T: Eq + Hash, S: BuildHasher> Iterator for Union<'a, T, S> {
     type Item = &'a T;
     fn next(&mut self) -> Option<&'a T> {
         self.iter.next()
-    }
-}
-
-impl<T> fmt::Debug for Iter<'_, T>
-where
-    T: fmt::Debug,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
-
-impl<T> fmt::Debug for IntoIter<T>
-where
-    T: fmt::Debug,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.iter, f)
     }
 }

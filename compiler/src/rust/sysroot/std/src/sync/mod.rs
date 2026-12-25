@@ -17,6 +17,30 @@ pub use once::{LazyLock, Once, OnceLock, OnceState};
 pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use core::fmt;
+use core::panic::{RefUnwindSafe, UnwindSafe};
+
+impl<T> From<T> for Mutex<T> {
+    #[inline]
+    fn from(value: T) -> Self {
+        Mutex::new(value)
+    }
+}
+
+impl<T> From<T> for RwLock<T> {
+    #[inline]
+    fn from(value: T) -> Self {
+        RwLock::new(value)
+    }
+}
+
+// Poisoning tells about a panic in the middle of a change.
+impl<T: ?Sized> UnwindSafe for Mutex<T> {}
+impl<T: ?Sized> RefUnwindSafe for Mutex<T> {}
+impl<T: ?Sized> UnwindSafe for RwLock<T> {}
+impl<T: ?Sized> RefUnwindSafe for RwLock<T> {}
+impl UnwindSafe for Condvar {}
+impl RefUnwindSafe for Condvar {}
+impl RefUnwindSafe for Barrier {}
 
 pub struct PoisonError<T> {
     guard: T,
@@ -46,7 +70,7 @@ impl<T> PoisonError<T> {
 
 impl<T> fmt::Debug for PoisonError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PoisonError").finish()
+        f.debug_struct("PoisonError").finish_non_exhaustive()
     }
 }
 

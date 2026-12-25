@@ -5,6 +5,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::{LockResult, PoisonError, TryLockError, TryLockResult};
 
+pub(crate) use imp::RawMutex;
+
 #[cfg(target_os = "linux")]
 mod imp {
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -265,7 +267,7 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
             }
         }
         d.field("poisoned", &self.is_poisoned());
-        d.finish()
+        d.finish_non_exhaustive()
     }
 }
 

@@ -31,6 +31,7 @@ import rust.const_eval {
   ConstInterp, ConstVal as CeConstVal, NO_ALLOC, constMemoryName, defKey, f64ToIntSaturating, u128ToF64
 }
 import rust.diag { DiagBag, DiagCode }
+import rust.inline_asm { CONST_MARK, MARK_END, SYM_MARK }
 import rust.metadata as meta
 import rust.layout {
   AbiSpec,
@@ -116,6 +117,7 @@ import rust.runtime {
   SYM_PANIC_POP_FRAME,
   SYM_PANIC_PUSH_FRAME,
   SYM_CHECK_PANIC,
+  SYM_RUST_ALLOC,
   buildRuntimeUnit,
 }
 import rust.span { IdentInterner, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, SymbolId }
@@ -1102,7 +1104,10 @@ pub fn locationColOffset(ptrBytes: u64) -> u64 { return 2u64 * ptrBytes + 4u64 }
 /// Emits the address of a static `Location` for `site`'s span (deduplicated by content).
 fn emitStaticLocation(env: &mut LowerCtxEnv, f: &mut SsaFunction, span: Span, foreign: bool) -> Result<u64, AllocError> {
   const lc = spanLineCol(env.sourceMapOpt, span, foreign)
-  const fSym = try addRodataBytes(env.a, env.roObjects, "_vr_locf_", lc.file, 1u64)
+  // `Location::file_as_c_str` reads the byte after the name.
+  var file = try ByteBuf.fromSlice(env.a, lc.file)
+  try file.push(0u8)
+  const fSym = try addRodataBytes(env.a, env.roObjects, "_vr_locf_", file.asBytes(), 1u64)
   const pb = @cast<usize>(env.ptrBytes)
   const offFile = @cast<usize>(locationFileOffset())
   const offLine = @cast<usize>(locationLineOffset(env.ptrBytes))
@@ -2256,7 +2261,13 @@ fn resolvePlace(
   for (var pi: usize = 0; pi < projs.len(); pi++) {
     match projs.asSlice()[pi] {
       Projection.Deref => {
-        const curRepr = try computeTypeReprEnv(env, curTy)
+        var curRepr = try computeTypeReprEnv(env, curTy)
+        const ptrNode = *env.types.node(curTy)
+        if (ptrNode.kind == TyKind.Adt && ptrNode.args.len > 1u32 && ptrNode.defId.equals(env.traitEnv.wellKnown.tyBox)) {
+          // An allocator may stand after the pointer of the box.
+          const ptrField = getStructOrTupleFieldLayout(env, curTy, 0u32, 0u32)
+          curRepr = try computeTypeReprEnv(env, ptrField.ty)
+        }
         if (curAddr == none() || curRepr.cls == ReprClass.Zst) {
           const projTy = try placeTypeAfterProjs(env, ctx, body, place)
           return .Ok(PlaceResolved {
@@ -2971,6 +2982,57 @@ fn upcastVptr(
     env.addrBits == 32usize ? Kind.address(32) : Kind.address(64), vptr, @cast<u64>(3 + methods + at) * env.ptrBytes,
     @cast<usize>(env.ptrBytes)
   )
+}
+
+/// Unsizes the box `src` of the type `srcTy` into `destPlace`, when the box holds an allocator with a
+/// size besides the pointer.
+fn lowerUnsizeOfBoxWithAllocator(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  destPlace: Place,
+  srcTy: TyId,
+  srcRepr: &TypeRepr,
+  src: PairVals,
+  dstTy: TyId,
+  dstRepr: &TypeRepr,
+) -> Result<bool, AllocError> {
+  const sn = *env.types.node(srcTy)
+  const dn = *env.types.node(dstTy)
+  if (srcTy == dstTy || sn.kind != TyKind.Adt || dn.kind != TyKind.Adt || !dn.defId.equals(sn.defId)
+    || !sn.defId.equals(env.traitEnv.wellKnown.tyBox)) { return .Ok(false) }
+  const srcAlloc = getStructOrTupleFieldLayout(env, srcTy, 0u32, 1u32)
+  const dstAlloc = getStructOrTupleFieldLayout(env, dstTy, 0u32, 1u32)
+  if (srcAlloc.ty == NO_TY) { return .Ok(false) }
+  const allocSize = (try computeTypeReprEnv(env, srcAlloc.ty)).size
+  if (allocSize == 0u64) { return .Ok(false) }
+  const from = try ctx.f.slotOf(srcRepr.size, srcRepr.align)
+  _ = try storePairToAddr(&mut ctx.f, srcRepr, src, from, false)
+  const to = try ctx.f.slotOf(dstRepr.size, dstRepr.align)
+  const up = try unwrapUnsizePairLower(env, srcTy, dstTy)
+  const ptrBytes = @cast<usize>(env.ptrBytes)
+  const data = try ctx.f.load(ctx.ptrKind, from, 0u64, ptrBytes)
+  _ = try ctx.f.store(data, to, 0u64, ptrBytes)
+  if (up.dstPointee != NO_TY) {
+    const toKind = env.types.node(up.dstPointee).kind
+    if (toKind == TyKind.Slice) {
+      const len = try ctx.f.word(arrayOrSliceInfo(env, up.srcPointee).staticCount)
+      _ = try ctx.f.store(len, to, env.ptrBytes, ptrBytes)
+    } else if (toKind == TyKind.Dynamic) {
+      const isUpcast = env.types.node(up.srcPointee).kind == TyKind.Dynamic
+      const oldVptr = isUpcast ? try ctx.f.load(ctx.ptrKind, from, env.ptrBytes, ptrBytes) : none()
+      const vptr = isUpcast
+        ? try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, oldVptr)
+      : try lookupDynVtableMetaVal(env, &mut ctx.f, up.srcPointee, up.dstPointee)
+      _ = try ctx.f.store(vptr, to, env.ptrBytes, ptrBytes)
+    }
+  }
+  const allocTo = try ctx.f.offset(to, dstAlloc.offset)
+  const allocFrom = try ctx.f.offset(from, srcAlloc.offset)
+  _ = try ctx.f.copyBytes(allocTo, allocFrom, allocSize)
+  const out = try loadPairFromAddr(&mut ctx.f, dstRepr, to, false)
+  _ = try storePairToPlace(env, ctx, body, destPlace, out)
+  return .Ok(true)
 }
 
 fn emitAddrOfPlace(
@@ -4387,8 +4449,8 @@ fn lowerAssignRvalue(
           return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = promoAddr, .v1 = none() })
         }
       }
-      if (kind == BorrowKind.Shared && srcPlace.projLen != 0u32 && !placeHasDeref(body, srcPlace)) {
-        // A part of a promoted temporary.
+      if (kind == BorrowKind.Shared && (srcPlace.projLen != 0u32 || dstRepr.cls == ReprClass.ScalarPair) && !placeHasDeref(body, srcPlace)) {
+        // A part of a promoted temporary, or an array borrowed as a slice (`[1, 2].iter()`).
         if let .Some(promoSym) = try internConstTempObject(env, ctx, body, srcPlace.local, 0u32) {
           ctx.promoAddr = try ctx.f.symbolAddress(promoSym.asBytes(), 0u64, false)
           ctx.promoLocal = srcPlace.local
@@ -4539,6 +4601,10 @@ fn lowerAssignRvalue(
       const srcTy = sov.ty
 
       if (targetRepr.cls == ReprClass.Zst) {
+        return .Ok(true)
+      }
+      if (targetRepr.cls == ReprClass.Aggregate
+        && try lowerUnsizeOfBoxWithAllocator(env, ctx, body, destPlace, srcTy, &srcRepr, srcPv, targetTy, &targetRepr)) {
         return .Ok(true)
       }
 
@@ -4861,20 +4927,167 @@ fn parseAtomicOrderings(name: &[u8]) -> AtomicOrderPair {
   return AtomicOrderPair { .succ = AtomicOrdering.SeqCst, .fail = AtomicOrdering.SeqCst }
 }
 
-/// Lowers the instructions that `rust.inline_asm` wrote for an `asm!` call.
-fn lowerInlineAsm(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, textArg: &Operand, slotsArg: &Operand, span: Span) -> Result<bool, AllocError> {
+/// Appends the decimal text of the 128-bit integer in `bytes`.
+fn pushInt128(out: &mut ByteBuf, bytes: &[u8]) -> Result<bool, AllocError> {
+  var limbs: [4]u64 = [4]u64 { 0, 0, 0, 0 }
+  for (var i: usize = 0; i < 16; i++) {
+    limbs[i / 4] = limbs[i / 4] | (@cast<u64>(bytes[i]) << @cast<u64>((i % 4) * 8))
+  }
+  if ((bytes[15] & 128u8) != 0u8) {
+    try out.push('-')
+    var carry: u64 = 1u64
+    for (var i: usize = 0; i < 4; i++) {
+      const v = (limbs[i] ^ 0xFFFFFFFFu64) + carry
+      limbs[i] = v & 0xFFFFFFFFu64
+      carry = v >> 32u64
+    }
+  }
+  var digits: [40]u8 = [40]u8 {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  }
+  var n: usize = 0
+  while (n == 0 || (limbs[0] | limbs[1] | limbs[2] | limbs[3]) != 0u64) {
+    var rem: u64 = 0u64
+    for (var i: usize = 4; i > 0; i--) {
+      const v = (rem << 32u64) | limbs[i - 1]
+      limbs[i - 1] = v / 10u64
+      rem = v % 10u64
+    }
+    digits[n] = '0' + @cast<u8>(rem)
+    n += 1
+  }
+  for (var i = n; i > 0; i--) { try out.push(digits[i - 1]) }
+  return .Ok(true)
+}
+
+/// The symbol of the static that `op` refers to; empty for anything else. `field` is the place in a
+/// tuple, or `NO_LOCAL`.
+fn asmStaticSymbol(
+  env: &mut LowerCtxEnv, ctx: &FnLowerCtx, body: &MirBody, op: Operand, field: u32, depth: u32
+) -> Result<ByteBuf, AllocError> {
+  var local = NO_LOCAL
+  match op {
+    Operand.Constant(mc) => {
+      if (field == NO_LOCAL && mc.defId.isValid()) {
+        if let .Some(i) = env.mono.lookupStatic(mc.defId) { return env.mono.staticAt(i).symbol.clone(env.a) }
+      }
+    },
+    Operand.Copy(pl) => { if (pl.projLen == 0u32) { local = pl.local } },
+    Operand.Move(pl) => { if (pl.projLen == 0u32) { local = pl.local } },
+  }
+  const li = @cast<usize>(local)
+  if (depth > 8u32 || local == NO_LOCAL || li >= ctx.constTempState.len() || ctx.constTempState.asSlice()[li] != CONST_TEMP_ONE) {
+    return .Ok(ByteBuf.new(env.a))
+  }
+  const st = &body.basicBlocks.asSlice()[@cast<usize>(ctx.constTempBb.asSlice()[li])].statements.asSlice()[@cast<usize>(ctx.constTempSi.asSlice()[li])]
+  if let StatementKind.Assign { rvalue, .. } = st.kind {
+    match rvalue {
+      Rvalue.Use(inner) => { return asmStaticSymbol(env, ctx, body, inner, field, depth + 1u32) },
+      Rvalue.Aggregate { opsStart, opsLen, .. } => {
+        if (field < opsLen) {
+          return asmStaticSymbol(env, ctx, body, body.rvalueOperands(opsStart, opsLen)[@cast<usize>(field)], NO_LOCAL, depth + 1u32)
+        }
+      },
+      Rvalue.Ref { place, .. } => {
+        const projs = body.placeProjections(place)
+        if (field == NO_LOCAL && projs.len == 1) {
+          if let Projection.Deref = projs[0] {
+            return asmStaticSymbol(env, ctx, body, Operand.Copy(Place.fromLocal(place.local)), NO_LOCAL, depth + 1u32)
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+  return .Ok(ByteBuf.new(env.a))
+}
+
+/// The text that `rust.inline_asm` wrote, with the values of `const` operands and the symbols of
+/// `sym` operands in it. Reports what is not supported and then returns none.
+fn asmText(
+  env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, textArg: &Operand, valuesArg: &Operand, symbolsArg: &Operand, span: Span
+) -> Result<Option<ByteBuf>, AllocError> {
   var whole: &[u8] = "!an operand"
   if let Operand.Constant(mc) = *textArg {
     const ec = @cast<usize>(ctx.externCrateIdx)
     const data = (ec > 0 && ec <= env.externMir.len) ? env.externMir[ec - 1].constData.asBytes() : env.mir.constData.asBytes()
     whole = data[@cast<usize>(mc.bytesStart)..@cast<usize>(mc.bytesStart + mc.bytesLen)]
   }
-  if (whole.len > 0 && whole[0] == '!') {
-    var msg = try ByteBuf.fromStr(env.a, "`asm!` does not support ")
-    try msg.pushBytes(whole[1..whole.len])
-    _ = try env.diags.emitError(DiagCode.None, span, msg.asBytes())
-    return .Ok(false)
+  var why = ByteBuf.new(env.a)
+  if (whole.len > 0 && whole[0] == '!') { try why.pushBytes(whole[1..whole.len]) }
+
+  const valuesTy = try constOperandTy(env, ctx, valuesArg)
+  const symbolsTy = try constOperandTy(env, ctx, symbolsArg)
+  var values = Vec<u8>.new(env.a)
+  if (valuesTy != NO_TY && why.isEmpty()) {
+    const size = @cast<usize>((try computeTypeReprEnv(env, valuesTy)).size)
+    for (var i: usize = 0; i < size; i++) { try values.push(0u8) }
+    var ptrs = Vec<DataPointer>.new(env.a)
+    if (size > 0 && (!(try writeConstOperandImage(env, ctx, body, valuesArg, values.asMutSlice(), 0, &mut ptrs, 0u32)) || !ptrs.isEmpty())) {
+      try why.pushStr("the value of a `const` operand")
+    }
   }
+  var symbols = Vec<ByteBuf>.new(env.a)
+  if (symbolsTy != NO_TY && why.isEmpty() && env.types.node(symbolsTy).kind == TyKind.Tuple) {
+    const elems = try Vec<TyId>.fromSlice(env.a, env.types.tyListSlice(env.types.node(symbolsTy).tyList))
+    _ = try ensureConstTempIndex(ctx, body)
+    for (var i: usize = 0; i < elems.len(); i++) {
+      const target = *env.types.node(env.types.node(elems.asSlice()[i]).inner)
+      var symbol = ByteBuf.new(env.a)
+      if (target.kind == TyKind.FnDef) {
+        const resolved = try resolveFnValue(
+          env.a, target.defId, target.args, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
+        )
+        if let .Some(mId) = env.mono.lookupInstance(resolved.kind, resolved.defId, resolved.args, resolved.selfTy) {
+          symbol = try env.mono.instance(mId).symbol.clone(env.a)
+        }
+      } else {
+        symbol = try asmStaticSymbol(env, ctx, body, *symbolsArg, @cast<u32>(i), 0u32)
+      }
+      if (symbol.isEmpty()) { try why.pushStr("a `sym` operand") }
+      try symbols.push(symbol)
+    }
+  }
+  if (!why.isEmpty()) {
+    var msg = try ByteBuf.fromStr(env.a, "`asm!` does not support ")
+    try msg.pushBytes(why.asBytes())
+    _ = try env.diags.emitError(DiagCode.None, span, msg.asBytes())
+    return .Ok(.None)
+  }
+
+  var out = ByteBuf.new(env.a)
+  var i: usize = 0
+  while (i < whole.len) {
+    const c = whole[i]
+    if (c != CONST_MARK && c != SYM_MARK) {
+      try out.push(c)
+      i += 1
+      continue
+    }
+    var k: usize = 0
+    i += 1
+    while (i < whole.len && whole[i] != MARK_END) {
+      k = k * 10 + @cast<usize>(whole[i] - '0')
+      i += 1
+    }
+    i += 1
+    if (c == SYM_MARK) {
+      if (k < symbols.len()) { try out.pushBytes(symbols.asSlice()[k].asBytes()) }
+    } else if ((k + 1) * 16 <= values.len()) {
+      _ = try pushInt128(&mut out, values.asSlice()[k * 16..(k + 1) * 16])
+    }
+  }
+  return .Ok(.Some(out))
+}
+
+/// Lowers the instructions that `rust.inline_asm` wrote for an `asm!` or `naked_asm!` call.
+fn lowerInlineAsm(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, args: &[Operand], span: Span) -> Result<bool, AllocError> {
+  const isNaked = args.len == 3
+  const full = match try asmText(env, ctx, body, &args[0], &args[args.len - 2], &args[args.len - 1], span) {
+    .Some(t) => t,
+    .None => { return .Ok(false) },
+  }
+  const whole = full.asBytes()
   var ends: [2]usize = [2]usize { 0, 0 }
   var found: usize = 0
   for (var i: usize = 0; i < whole.len && found < 2; i++) {
@@ -4883,10 +5096,15 @@ fn lowerInlineAsm(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, t
       found += 1
     }
   }
+  if (isNaked) {
+    const none: [0]u64 = [0]u64 {}
+    _ = try ctx.f.inlineAsm(whole[ends[1] + 1..whole.len], "", "", MemoryEffect.ReadWrite, true, true, none[0..0], Kind.unit())
+    return .Ok(true)
+  }
   var constraint = try ByteBuf.fromStr(env.a, "{")
   try constraint.pushBytes(whole[0..ends[0]])
   try constraint.push('}')
-  const slots = try lowerOperandPair(env, ctx, body, slotsArg)
+  const slots = try lowerOperandPair(env, ctx, body, &args[1])
   const operands: [1]u64 = [1]u64 { slots.pv.v0 }
   _ = try ctx.f.inlineAsm(
     whole[ends[1] + 1..whole.len], constraint.asBytes(), whole[ends[0] + 1..ends[1]], MemoryEffect.ReadWrite, true, false,
@@ -4935,8 +5153,8 @@ fn lowerIntrinsicCall(
     return .Ok(true)
   }
 
-  if (text.eq(name, "inline_asm") && callArgs.len == 2) {
-    _ = try lowerInlineAsm(env, ctx, body, &callArgs[0], &callArgs[1], span)
+  if (text.eq(name, "inline_asm") && callArgs.len == 4) {
+    _ = try lowerInlineAsm(env, ctx, body, callArgs, span)
     if (targetBb != NO_BB) { _ = try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)]) }
     else { _ = try ctx.f.unreachable() }
     return .Ok(true)
@@ -8681,6 +8899,15 @@ fn emitCallerLocShim(env: &mut LowerCtxEnv, inst: &MonoInstance, bodyF: &SsaFunc
   return .Ok(true)
 }
 
+fn isNakedAsmCallee(env: &LowerCtxEnv, func: &Operand) -> bool {
+  if let Operand.Constant(mc) = *func {
+    if let .Some(fsig) = env.traitEnv.getFn(mc.defId) {
+      return fsig.abi == Abi.RustIntrinsic && fsig.name != NO_SYMBOL && text.eq(env.interner.resolve(fsig.name), "naked_asm")
+    }
+  }
+  return false
+}
+
 fn lowerMonoFnInstance(
   env: &mut LowerCtxEnv,
   inst: &MonoInstance,
@@ -8757,6 +8984,22 @@ fn lowerMonoFnInstance(
   if (ctx.hasCleanup && (ctx.cleanupBlocks.len() > 0usize || nounwindFrame)) {
     ctx.cleanupSym = try ByteBuf.fromSlice(env.a, sym)
     try ctx.cleanupSym.pushStr("__unwind_cleanup")
+  }
+
+  // The caller sees the signature; the instructions find the arguments where the ABI puts them.
+  if let TerminatorKind.Call { func, args, .. } = &body.basicBlocks.asSlice()[0].terminator.kind {
+    if (isNakedAsmCallee(env, func)) {
+      ctx.f.setResult(Kind.unit())
+      const only = try ctx.f.newBlock()
+      ctx.f.startBlock(only)
+      _ = try lowerInlineAsm(env, &mut ctx, body, args.asSlice(), body.basicBlocks.asSlice()[0].terminator.span)
+      _ = try ctx.f.unreachable()
+      _ = try ctx.f.finish()
+      const isShared = inst.exported || env.mono.cgus.len() > 1usize
+      return .Ok(LoweredFunction {
+        .function = ctx.f, .exported = isShared ? try bodySym.clone(env.a) : ByteBuf.new(env.a)
+      })
+    }
   }
 
   _ = try setupFunctionSignature(env, &mut ctx, body, inst.abi)
@@ -10259,6 +10502,15 @@ fn closureMetaIndex(env: &mut LowerCtxEnv, defId: DefId) -> Result<usize, AllocE
 // -------------------------------------------------------------------------------------------------
 // Public Entry Points
 // -------------------------------------------------------------------------------------------------
+/// Whether a static of the program or of one of its crates is the global allocator.
+fn definesAllocator(mono: &MonoCrate) -> bool {
+  const attrs = mono.attrList.asSlice()
+  for (var i: usize = 0; i < attrs.len; i++) {
+    if (text.eq(attrs[i].exportName.asBytes(), SYM_RUST_ALLOC)) { return true }
+  }
+  return false
+}
+
 /// Builds a [`RuntimeConfig`] matching the monomorphized crate (`main`, `lang_start`, or `--test`).
 pub fn buildRuntimeConfigForMono(
   a: AllocRef,
@@ -10267,8 +10519,10 @@ pub fn buildRuntimeConfigForMono(
   types: &TypeArena,
   targetId: TargetId,
 ) -> Result<RuntimeConfig, AllocError> {
+  const hasGlobalAllocator = definesAllocator(mono)
   if (options.isTest) {
     var cfg = try RuntimeConfig.executable(a, targetId, SYM_TEST_RUNNER, true)
+    cfg.hasGlobalAllocator = hasGlobalAllocator
     cfg.panicStrategy = match options.panicStrategy {
       .Some(p) => p,
       .None => PanicStrategy.Unwind,
@@ -10291,6 +10545,7 @@ pub fn buildRuntimeConfigForMono(
     if (mono.langStartMonoId != NO_MONO_ID) {
       cfg.langStartSymbol = try ByteBuf.fromStr(a, SYM_LANG_START_SHIM)
     }
+    cfg.hasGlobalAllocator = hasGlobalAllocator
     cfg.panicStrategy = match options.panicStrategy {
       .Some(p) => p,
       .None => PanicStrategy.Unwind,
@@ -10299,6 +10554,7 @@ pub fn buildRuntimeConfigForMono(
     return .Ok(cfg)
   }
   var cfg = RuntimeConfig.library(a, targetId)
+  cfg.hasGlobalAllocator = hasGlobalAllocator
   cfg.panicStrategy = match options.panicStrategy {
     .Some(p) => p,
     .None => PanicStrategy.Unwind,

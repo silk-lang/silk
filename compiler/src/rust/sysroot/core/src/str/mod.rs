@@ -15,6 +15,7 @@ use crate::slice::SliceIndex;
 mod lossy;
 mod more;
 
+pub use crate::prim::ParseBoolError;
 pub use lossy::{Utf8Chunk, Utf8Chunks};
 #[allow(deprecated)]
 pub use more::LinesAny;
@@ -453,7 +454,7 @@ impl ExactSizeIterator for Bytes<'_> {}
 impl FusedIterator for Bytes<'_> {}
 
 // --- Pattern Searching & Splitting ---
-
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchStep {
     Match(usize, usize),
     Reject(usize, usize),
@@ -510,7 +511,7 @@ pub trait Pattern<'a>: Sized {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CharSearcher<'a> {
     haystack: &'a str,
     finger: usize,
@@ -586,7 +587,7 @@ impl<'a> Pattern<'a> for char {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct StrSearcher<'a, 'b> {
     haystack: &'a str,
     needle: &'b str,
@@ -776,7 +777,7 @@ impl<'a, F: FnMut(char) -> bool> Pattern<'a> for F {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CharSliceSearcher<'a, 'b> {
     haystack: &'a str,
     finger: usize,

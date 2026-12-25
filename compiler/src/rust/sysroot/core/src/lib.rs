@@ -106,6 +106,7 @@ pub mod prelude;
 pub mod prim;
 pub mod primitive;
 pub mod ptr;
+pub mod range;
 pub mod result;
 pub mod slice;
 pub mod str;

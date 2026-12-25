@@ -9,80 +9,6 @@ pub fn from_boxed_utf8_unchecked(v: Box<[u8]>) -> Box<str> {
     unsafe { Box::from_raw(Box::into_raw(v) as *mut str) }
 }
 
-pub trait StrPattern {
-    fn find_next_match(&self, haystack: &str) -> Option<(usize, usize)>;
-}
-
-impl StrPattern for &str {
-    #[inline]
-    fn find_next_match(&self, haystack: &str) -> Option<(usize, usize)> {
-        haystack.find(*self).map(|pos| (pos, pos + self.len()))
-    }
-}
-
-impl StrPattern for char {
-    #[inline]
-    fn find_next_match(&self, haystack: &str) -> Option<(usize, usize)> {
-        haystack.find(*self).map(|pos| (pos, pos + self.len_utf8()))
-    }
-}
-
-impl StrPattern for &[char] {
-    #[inline]
-    fn find_next_match(&self, haystack: &str) -> Option<(usize, usize)> {
-        for (idx, ch) in haystack.char_indices() {
-            if self.contains(&ch) {
-                return Some((idx, idx + ch.len_utf8()));
-            }
-        }
-        None
-    }
-}
-
-pub fn replace_str<P: StrPattern>(s: &str, from: P, to: &str) -> String {
-    replacen_str(s, from, to, usize::MAX)
-}
-
-pub fn replacen_str<P: StrPattern>(s: &str, from: P, to: &str, count: usize) -> String {
-    if count == 0 {
-        return s.to_owned();
-    }
-    let mut result = String::new();
-    let mut last_end = 0usize;
-    let mut remaining = count;
-    while remaining > 0 {
-        let rest = &s[last_end..];
-        match from.find_next_match(rest) {
-            Some((rel_start, rel_end)) => {
-                let start = last_end + rel_start;
-                let end = last_end + rel_end;
-                result.push_str(&s[last_end..start]);
-                result.push_str(to);
-                remaining -= 1;
-                if rel_start == rel_end {
-                    // Empty pattern match: advance by one char to prevent infinite loop.
-                    if end >= s.len() {
-                        last_end = end;
-                        break;
-                    }
-                    let next_ch = s[end..].chars().next().unwrap();
-                    let next_end = end + next_ch.len_utf8();
-                    result.push_str(&s[end..next_end]);
-                    last_end = next_end;
-                } else {
-                    last_end = end;
-                }
-            }
-            None => break,
-        }
-    }
-    if result.is_empty() && last_end == 0 {
-        return s.to_owned();
-    }
-    result.push_str(&s[last_end..]);
-    result
-}
-
 pub fn repeat_str(s: &str, n: usize) -> String {
     if n == 0 || s.is_empty() {
         return String::new();
@@ -303,13 +229,20 @@ mod sigma_tables {
 #[cfg(silk_rustc)]
 impl str {
     #[inline]
-    pub fn replace<P: StrPattern>(&self, from: P, to: &str) -> String {
-        replace_str(self, from, to)
+    pub fn replace<'a, P: Pattern<'a>>(&'a self, from: P, to: &str) -> String {
+        self.replacen(from, to, usize::MAX)
     }
 
-    #[inline]
-    pub fn replacen<P: StrPattern>(&self, from: P, to: &str, count: usize) -> String {
-        replacen_str(self, from, to, count)
+    pub fn replacen<'a, P: Pattern<'a>>(&'a self, from: P, to: &str, count: usize) -> String {
+        let mut result = String::with_capacity(self.len());
+        let mut last_end = 0;
+        for (start, part) in self.match_indices(from).take(count) {
+            result.push_str(&self[last_end..start]);
+            result.push_str(to);
+            last_end = start + part.len();
+        }
+        result.push_str(&self[last_end..]);
+        result
     }
 
     #[inline]

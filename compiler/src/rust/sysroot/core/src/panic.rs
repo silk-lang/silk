@@ -101,6 +101,17 @@ impl<'a> Location<'a> {
         Location { file, line, col }
     }
 
+    /// The name of the file as a C string.
+    #[must_use]
+    #[inline]
+    pub const fn file_as_c_str(&self) -> &'a crate::ffi::CStr {
+        // The compiler puts a NUL after the name.
+        unsafe {
+            let name = crate::slice::from_raw_parts(self.file.as_ptr(), self.file.len() + 1);
+            crate::ffi::CStr::from_bytes_with_nul_unchecked(name)
+        }
+    }
+
     /// Returns the source location of the caller of this function.
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]

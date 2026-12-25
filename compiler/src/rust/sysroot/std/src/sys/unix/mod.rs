@@ -1,5 +1,7 @@
 #![allow(dead_code, non_camel_case_types)]
 
+pub mod net;
+
 use crate::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 
 pub const O_RDONLY: c_int = 0;
@@ -75,6 +77,13 @@ pub const DT_SOCK: u8 = 12;
 
 pub const SIGKILL: c_int = 9;
 pub const SIGTERM: c_int = 15;
+#[cfg(target_os = "linux")]
+pub const UTIME_OMIT: i64 = 0x3fff_fffe;
+#[cfg(target_os = "macos")]
+pub const UTIME_OMIT: i64 = -2;
+pub const SIGPIPE: c_int = 13;
+pub const SIG_DFL: usize = 0;
+pub const SIG_IGN: usize = 1;
 pub const WNOHANG: c_int = 1;
 
 #[cfg(target_os = "linux")]
@@ -125,6 +134,22 @@ pub mod errno_consts {
     pub const ENOTCONN: c_int = 107;
     pub const ETIMEDOUT: c_int = 110;
     pub const ECONNREFUSED: c_int = 111;
+    pub const E2BIG: c_int = 7;
+    pub const EDEADLK: c_int = 35;
+    pub const EDQUOT: c_int = 122;
+    pub const EFBIG: c_int = 27;
+    pub const EHOSTUNREACH: c_int = 113;
+    pub const ENOSPC: c_int = 28;
+    pub const EMLINK: c_int = 31;
+    pub const ENETDOWN: c_int = 100;
+    pub const ENETUNREACH: c_int = 101;
+    pub const EROFS: c_int = 30;
+    pub const ESTALE: c_int = 116;
+    pub const ETXTBSY: c_int = 26;
+    pub const EINPROGRESS: c_int = 115;
+    pub const ENFILE: c_int = 23;
+    pub const EIO: c_int = 5;
+    pub const ENOSYS: c_int = 38;
 }
 
 #[cfg(target_os = "macos")]
@@ -161,6 +186,22 @@ pub mod errno_consts {
     pub const ELOOP: c_int = 62;
     pub const ENAMETOOLONG: c_int = 63;
     pub const ENOTEMPTY: c_int = 66;
+    pub const E2BIG: c_int = 7;
+    pub const EDEADLK: c_int = 11;
+    pub const EDQUOT: c_int = 69;
+    pub const EFBIG: c_int = 27;
+    pub const EHOSTUNREACH: c_int = 65;
+    pub const ENOSPC: c_int = 28;
+    pub const EMLINK: c_int = 31;
+    pub const ENETDOWN: c_int = 50;
+    pub const ENETUNREACH: c_int = 51;
+    pub const EROFS: c_int = 30;
+    pub const ESTALE: c_int = 70;
+    pub const ETXTBSY: c_int = 26;
+    pub const EINPROGRESS: c_int = 36;
+    pub const ENFILE: c_int = 23;
+    pub const EIO: c_int = 5;
+    pub const ENOSYS: c_int = 78;
 }
 
 pub use errno_consts::*;
@@ -349,6 +390,24 @@ extern "C" {
     ) -> c_int;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     pub fn kill(pid: c_int, sig: c_int) -> c_int;
+    pub fn signal(sig: c_int, handler: usize) -> usize;
+    pub fn getppid() -> c_int;
+    #[cfg(target_os = "linux")]
+    pub fn statx(dir: c_int, path: *const c_char, flags: c_int, mask: u32, out: *mut c_void) -> c_int;
+    pub fn getuid() -> u32;
+    fn getpwuid_r(uid: u32, record: *mut Passwd, buf: *mut c_char, len: usize, result: *mut *mut Passwd) -> c_int;
+    pub fn setgroups(count: usize, groups: *const u32) -> c_int;
+    pub fn setuid(uid: u32) -> c_int;
+    pub fn setgid(gid: u32) -> c_int;
+    pub fn setpgid(pid: c_int, pgid: c_int) -> c_int;
+    pub fn chown(path: *const c_char, uid: u32, gid: u32) -> c_int;
+    pub fn lchown(path: *const c_char, uid: u32, gid: u32) -> c_int;
+    pub fn fchown(fd: c_int, uid: u32, gid: u32) -> c_int;
+    pub fn chroot(path: *const c_char) -> c_int;
+    pub fn fchmod(fd: c_int, mode: u32) -> c_int;
+    pub fn flock(fd: c_int, operation: c_int) -> c_int;
+    pub fn futimens(fd: c_int, times: *const Timespec) -> c_int;
+    pub fn utimensat(dir: c_int, path: *const c_char, times: *const Timespec, flags: c_int) -> c_int;
     pub fn getpid() -> c_int;
     pub fn exit(status: c_int) -> !;
     pub fn _exit(status: c_int) -> !;
@@ -533,5 +592,42 @@ pub unsafe fn futex_wake_all(addr: &core::sync::atomic::AtomicU32) -> c_int {
     {
         let _ = addr;
         0
+    }
+}
+
+/// The record of a user.
+#[repr(C)]
+struct Passwd {
+    name: *const c_char,
+    password: *const c_char,
+    uid: u32,
+    gid: u32,
+    #[cfg(target_os = "macos")]
+    change: i64,
+    #[cfg(target_os = "macos")]
+    class: *const c_char,
+    gecos: *const c_char,
+    dir: *const c_char,
+    shell: *const c_char,
+    #[cfg(target_os = "macos")]
+    expire: i64,
+}
+
+/// The home directory in the record of the user `uid`.
+pub unsafe fn home_of(uid: u32) -> Option<alloc_crate::ffi::CString> {
+    let mut buf = alloc_crate::vec![0u8; 1024];
+    loop {
+        let mut record = core::mem::MaybeUninit::<Passwd>::uninit();
+        let mut result = core::ptr::null_mut();
+        let out = buf.as_mut_ptr() as *mut c_char;
+        let code = unsafe { getpwuid_r(uid, record.as_mut_ptr(), out, buf.len(), &mut result) };
+        if code == ERANGE && buf.len() < 1 << 20 {
+            let len = buf.len() * 2;
+            buf.resize(len, 0);
+        } else if code != 0 || result.is_null() {
+            return None;
+        } else {
+            return Some(alloc_crate::ffi::CString::from(unsafe { core::ffi::CStr::from_ptr((*result).dir) }));
+        }
     }
 }

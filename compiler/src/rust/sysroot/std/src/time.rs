@@ -195,6 +195,9 @@ impl fmt::Display for SystemTimeError {
 impl core::error::Error for SystemTimeError {}
 
 impl SystemTime {
+    /// 1970-01-01 00:00:00 UTC.
+    pub const UNIX_EPOCH: SystemTime = UNIX_EPOCH;
+
     #[must_use]
     pub fn now() -> SystemTime {
         let mut ts = Timespec {
@@ -206,6 +209,11 @@ impl SystemTime {
             panic!("clock_gettime(CLOCK_REALTIME) failed");
         }
         SystemTime(NanoTime::from_timespec(ts))
+    }
+
+    #[inline]
+    pub(crate) fn to_timespec(self) -> Timespec {
+        Timespec { tv_sec: self.0.secs, tv_nsec: self.0.nanos.0 as i64 }
     }
 
     #[inline]

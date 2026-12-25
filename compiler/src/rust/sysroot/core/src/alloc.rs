@@ -81,6 +81,7 @@ impl fmt::Display for AllocError {
 impl crate::error::Error for AllocError {}
 
 /// Layout of a block of memory.
+#[derive(Hash)]
 pub struct Layout {
     size: usize,
     align: NonZeroUsize,
@@ -219,8 +220,13 @@ impl Layout {
     #[inline]
     pub const fn repeat(&self, n: usize) -> Result<(Self, usize), LayoutError> {
         let padded_size = self.size() + self.padding_needed_for(self.align());
-        let alloc_size = match crate::num::checked_mul_usize(padded_size, n) {
-            crate::option::Option::Some(v) => v,
+        // No padding follows the last instance.
+        let (before_last, last) = if n == 0 { (0, 0) } else { (n - 1, self.size()) };
+        let alloc_size = match crate::num::checked_mul_usize(padded_size, before_last) {
+            crate::option::Option::Some(v) => match crate::num::checked_add_usize(v, last) {
+                crate::option::Option::Some(v) => v,
+                crate::option::Option::None => return Err(LayoutError),
+            },
             crate::option::Option::None => return Err(LayoutError),
         };
         match Layout::from_size_align(alloc_size, self.align()) {
@@ -444,4 +450,45 @@ unsafe impl<A: Allocator + ?Sized> Allocator for &A {
     ) -> Result<NonNull<[u8]>, AllocError> {
         (**self).shrink(ptr, old_layout, new_layout)
     }
+}
+
+/// Sends the allocations of the program to the static that has `#[global_allocator]`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __silk_global_alloc {
+    ($global:ident) => {
+        const _: () = {
+            #[unsafe(export_name = "__rust_alloc")]
+            unsafe extern "C" fn alloc(size: usize, align: usize) -> *mut u8 {
+                unsafe {
+                    let layout = $crate::alloc::Layout::from_size_align_unchecked(size, align);
+                    $crate::alloc::GlobalAlloc::alloc(&$global, layout)
+                }
+            }
+
+            #[unsafe(export_name = "__rust_alloc_zeroed")]
+            unsafe extern "C" fn alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+                unsafe {
+                    let layout = $crate::alloc::Layout::from_size_align_unchecked(size, align);
+                    $crate::alloc::GlobalAlloc::alloc_zeroed(&$global, layout)
+                }
+            }
+
+            #[unsafe(export_name = "__rust_dealloc")]
+            unsafe extern "C" fn dealloc(ptr: *mut u8, size: usize, align: usize) {
+                unsafe {
+                    let layout = $crate::alloc::Layout::from_size_align_unchecked(size, align);
+                    $crate::alloc::GlobalAlloc::dealloc(&$global, ptr, layout)
+                }
+            }
+
+            #[unsafe(export_name = "__rust_realloc")]
+            unsafe extern "C" fn realloc(ptr: *mut u8, size: usize, align: usize, new_size: usize) -> *mut u8 {
+                unsafe {
+                    let layout = $crate::alloc::Layout::from_size_align_unchecked(size, align);
+                    $crate::alloc::GlobalAlloc::realloc(&$global, ptr, layout, new_size)
+                }
+            }
+        };
+    };
 }
