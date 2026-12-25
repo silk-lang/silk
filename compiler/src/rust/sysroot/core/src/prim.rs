@@ -1523,6 +1523,9 @@ mod silk_prim_impls {
                 #[inline] pub const fn saturating_div(self, rhs: Self) -> Self {
                     if self == Self::MIN && rhs == -1 { Self::MAX } else { self / rhs }
                 }
+                #[inline] pub const fn saturating_neg(self) -> Self {
+                    if self == Self::MIN { Self::MAX } else { -self }
+                }
                 #[inline] pub const fn saturating_abs(self) -> Self {
                     if self == Self::MIN { Self::MAX } else { self.abs() }
                 }
@@ -1758,6 +1761,13 @@ mod silk_prim_impls {
         pub const MAX_EXP: i32 = 128;
 
         #[inline] pub const fn to_bits(self) -> u32 { unsafe { mem::transmute(self) } }
+        #[inline]
+        pub unsafe fn to_int_unchecked<Int>(self) -> Int
+        where
+            Self: crate::convert::FloatToInt<Int>,
+        {
+            unsafe { crate::convert::FloatToInt::<Int>::to_int_unchecked(self) }
+        }
         #[inline] pub const fn from_bits(v: u32) -> f32 { unsafe { mem::transmute(v) } }
         #[inline] pub const fn to_le_bytes(self) -> [u8; 4] { self.to_bits().to_le_bytes() }
         #[inline] pub const fn to_be_bytes(self) -> [u8; 4] { self.to_bits().to_be_bytes() }
@@ -1836,6 +1846,13 @@ mod silk_prim_impls {
         pub const MAX_EXP: i32 = 1024;
 
         #[inline] pub const fn to_bits(self) -> u64 { unsafe { mem::transmute(self) } }
+        #[inline]
+        pub unsafe fn to_int_unchecked<Int>(self) -> Int
+        where
+            Self: crate::convert::FloatToInt<Int>,
+        {
+            unsafe { crate::convert::FloatToInt::<Int>::to_int_unchecked(self) }
+        }
         #[inline] pub const fn from_bits(v: u64) -> f64 { unsafe { mem::transmute(v) } }
         #[inline] pub const fn to_le_bytes(self) -> [u8; 8] { self.to_bits().to_le_bytes() }
         #[inline] pub const fn to_be_bytes(self) -> [u8; 8] { self.to_bits().to_be_bytes() }
@@ -1899,10 +1916,9 @@ mod silk_prim_impls {
         #[inline] pub fn map_addr(self, f: impl FnOnce(usize) -> usize) -> *const T { self.with_addr(f(self as usize)) }
         #[inline] pub fn expose_provenance(self) -> usize { self as usize }
         #[inline] pub fn align_offset(self, align: usize) -> usize { crate::ptr::align_offset(self as usize, mem::size_of::<T>(), align) }
-        #[inline] pub const unsafe fn offset(self, count: isize) -> *const T { intrinsics::arith_offset(self, count) }
+        #[inline] pub const unsafe fn offset(self, count: isize) -> *const T { intrinsics::offset(self, count) }
         #[inline] pub const fn wrapping_offset(self, count: isize) -> *const T {
-            let addr = (self as usize).wrapping_add((count as usize).wrapping_mul(mem::size_of::<T>()));
-            addr as *const T
+            unsafe { intrinsics::arith_offset(self, count) }
         }
         #[inline] pub const unsafe fn add(self, count: usize) -> *const T { self.offset(count as isize) }
         #[inline] pub const unsafe fn sub(self, count: usize) -> *const T { self.offset((count as isize).wrapping_neg()) }
@@ -1956,10 +1972,9 @@ mod silk_prim_impls {
         #[inline] pub fn map_addr(self, f: impl FnOnce(usize) -> usize) -> *mut T { self.with_addr(f(self as usize)) }
         #[inline] pub fn expose_provenance(self) -> usize { self as usize }
         #[inline] pub fn align_offset(self, align: usize) -> usize { crate::ptr::align_offset(self as usize, mem::size_of::<T>(), align) }
-        #[inline] pub const unsafe fn offset(self, count: isize) -> *mut T { intrinsics::arith_offset(self as *const T, count) as *mut T }
+        #[inline] pub const unsafe fn offset(self, count: isize) -> *mut T { intrinsics::offset(self, count) }
         #[inline] pub const fn wrapping_offset(self, count: isize) -> *mut T {
-            let addr = (self as usize).wrapping_add((count as usize).wrapping_mul(mem::size_of::<T>()));
-            addr as *mut T
+            unsafe { intrinsics::arith_offset(self as *const T, count) as *mut T }
         }
         #[inline] pub const unsafe fn add(self, count: usize) -> *mut T { self.offset(count as isize) }
         #[inline] pub const unsafe fn sub(self, count: usize) -> *mut T { self.offset((count as isize).wrapping_neg()) }

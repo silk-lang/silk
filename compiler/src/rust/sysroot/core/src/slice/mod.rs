@@ -627,6 +627,11 @@ impl<'a, T> IterMut<'a, T> {
         let len = self.len();
         unsafe { from_raw_parts_mut(self.ptr.as_ptr(), len) }
     }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { from_raw_parts(self.ptr.as_ptr(), self.len()) }
+    }
 }
 
 impl<'a, T> Iterator for IterMut<'a, T> {
