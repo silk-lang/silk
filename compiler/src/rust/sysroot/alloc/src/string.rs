@@ -59,7 +59,8 @@ impl<T: fmt::Display + ?Sized> ToString for T {
     #[inline]
     fn to_string(&self) -> String {
         let mut buf = String::new();
-        let _ = fmt::write(&mut buf, format_args!("{}", self));
+        fmt::write(&mut buf, format_args!("{}", self))
+            .expect("a Display implementation returned an error unexpectedly");
         buf
     }
 }

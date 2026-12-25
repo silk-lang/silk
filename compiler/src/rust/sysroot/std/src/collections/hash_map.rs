@@ -418,10 +418,10 @@ impl<K, V, S> HashMap<K, V, S> {
     pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> Self {
         let mut map = Self::with_hasher(hash_builder);
         if capacity > 0 {
-            let new_cap = slots_for(capacity, mem::size_of::<(K, V)>()).expect("capacity overflow");
+            let new_cap = slots_for(capacity, mem::size_of::<(K, V)>()).expect("Hash table capacity overflow");
             let (layout, ctrl_off) = match table_layout::<K, V>(new_cap) {
                 Ok(v) => v,
-                Err(_) => panic!("capacity overflow"),
+                Err(_) => panic!("Hash table capacity overflow"),
             };
             let raw = unsafe { alloc(layout) };
             let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
@@ -667,7 +667,7 @@ where
     pub fn reserve(&mut self, additional: usize) {
         if let Err(e) = self.try_reserve(additional) {
             match e {
-                TryReserveError::CapacityOverflow => panic!("capacity overflow"),
+                TryReserveError::CapacityOverflow => panic!("Hash table capacity overflow"),
                 TryReserveError::AllocError { layout } => handle_alloc_error(layout),
             }
         }

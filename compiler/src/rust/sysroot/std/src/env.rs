@@ -205,32 +205,30 @@ pub fn var<K: AsRef<OsStr>>(key: K) -> Result<String, VarError> {
 }
 
 pub fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
-    let k = key.as_ref().as_encoded_bytes();
-    let v = value.as_ref().as_encoded_bytes();
-    assert!(
-        !k.is_empty() && !k.contains(&0) && !k.contains(&b'='),
-        "invalid environment variable key"
-    );
-    assert!(!v.contains(&0), "invalid environment variable value");
-    let ck = CString::new(k).unwrap();
-    let cv = CString::new(v).unwrap();
-    let rc = unsafe { unix::setenv(ck.as_ptr(), cv.as_ptr(), 1) };
-    if rc != 0 {
-        panic!("setenv failed: {}", Error::last_os_error());
+    let (key, value) = (key.as_ref(), value.as_ref());
+    let set = || -> crate::io::Result<()> {
+        let k = CString::new(key.as_encoded_bytes()).map_err(|_| nul_in_name())?;
+        let v = CString::new(value.as_encoded_bytes()).map_err(|_| nul_in_name())?;
+        if unsafe { unix::setenv(k.as_ptr(), v.as_ptr(), 1) } != 0 { Err(Error::last_os_error()) } else { Ok(()) }
+    };
+    if let Err(e) = set() {
+        panic!("failed to set environment variable `{key:?}` to `{value:?}`: {e}");
     }
 }
 
 pub fn remove_var<K: AsRef<OsStr>>(key: K) {
-    let k = key.as_ref().as_encoded_bytes();
-    assert!(
-        !k.is_empty() && !k.contains(&0) && !k.contains(&b'='),
-        "invalid environment variable key"
-    );
-    let ck = CString::new(k).unwrap();
-    let rc = unsafe { unix::unsetenv(ck.as_ptr()) };
-    if rc != 0 {
-        panic!("unsetenv failed: {}", Error::last_os_error());
+    let key = key.as_ref();
+    let remove = || -> crate::io::Result<()> {
+        let k = CString::new(key.as_encoded_bytes()).map_err(|_| nul_in_name())?;
+        if unsafe { unix::unsetenv(k.as_ptr()) } != 0 { Err(Error::last_os_error()) } else { Ok(()) }
+    };
+    if let Err(e) = remove() {
+        panic!("failed to remove environment variable `{key:?}`: {e}");
     }
+}
+
+fn nul_in_name() -> Error {
+    Error::new_const(crate::io::ErrorKind::InvalidInput, "file name contained an unexpected NUL byte")
 }
 
 pub struct VarsOs {

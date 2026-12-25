@@ -1342,7 +1342,7 @@ mod silk_prim_impls {
                 }
                 #[inline] pub const fn min(self, other: Self) -> Self { if self < other { self } else { other } }
                 #[inline] pub const fn max(self, other: Self) -> Self { if self > other { self } else { other } }
-                #[inline] pub const fn clamp(self, min: Self, max: Self) -> Self {
+                #[track_caller] #[inline] pub const fn clamp(self, min: Self, max: Self) -> Self {
                     if min > max { crate::panicking::clamp_failed(&min, &max, ""); }
                     if self < min { min } else if self > max { max } else { self }
                 }
@@ -1727,7 +1727,7 @@ mod silk_prim_impls {
                 }
                 #[inline] pub const fn min(self, other: Self) -> Self { if self < other { self } else { other } }
                 #[inline] pub const fn max(self, other: Self) -> Self { if self > other { self } else { other } }
-                #[inline] pub const fn clamp(self, min: Self, max: Self) -> Self {
+                #[track_caller] #[inline] pub const fn clamp(self, min: Self, max: Self) -> Self {
                     if min > max { crate::panicking::clamp_failed(&min, &max, ""); }
                     if self < min { min } else if self > max { max } else { self }
                 }

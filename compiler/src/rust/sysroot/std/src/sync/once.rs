@@ -66,6 +66,7 @@ impl Once {
         self.state.load(Ordering::Acquire) == COMPLETE
     }
 
+    #[track_caller]
     pub fn call_once<F>(&self, f: F)
     where
         F: FnOnce(),
@@ -135,6 +136,7 @@ impl Once {
     }
 
     #[cold]
+    #[track_caller]
     fn call_inner(&self, ignore_poisoning: bool, init: &mut dyn FnMut(&mut OnceState)) {
         struct Guard<'a> {
             state: &'a AtomicU32,

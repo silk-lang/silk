@@ -227,7 +227,7 @@ where
     F: FnMut(&T, &T) -> Ordering,
 {
     if index >= v.len() {
-        crate::panicking::panic("select_nth_unstable index out of bounds");
+        panic!("partition_at_index index {} greater than length of slice {}", index, v.len());
     }
     let ptr = v.as_mut_ptr();
     let total_len = v.len();

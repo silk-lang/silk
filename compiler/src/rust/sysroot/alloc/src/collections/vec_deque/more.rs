@@ -16,7 +16,6 @@ impl<T> VecDeque<T> {
     }
 
     /// The values of a part.
-    #[track_caller]
     pub fn range<R: RangeBounds<usize>>(&self, range: R) -> Iter<'_, T> {
         let (start, end) = resolve_range(&range, self.len);
         let (a, b) = self.as_slices();
@@ -28,7 +27,6 @@ impl<T> VecDeque<T> {
     }
 
     /// The values of a part, for writing.
-    #[track_caller]
     pub fn range_mut<R: RangeBounds<usize>>(&mut self, range: R) -> IterMut<'_, T> {
         let (start, end) = resolve_range(&range, self.len);
         let (a, b) = self.as_mut_slices();
