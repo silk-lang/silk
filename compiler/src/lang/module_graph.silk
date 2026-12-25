@@ -8,6 +8,7 @@ import lang.build_inputs as Inputs
 import lang.config as Config
 import lang.packages as Packages
 import lang.packages { Graph }
+import lang.places { PlaceScan }
 import lang.diag { DiagCode }
 import lang.persist_cache {
   CachedScanImport,
@@ -26,7 +27,9 @@ import std.fs { FsError, StatBatchEntry }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
+import std.mem.system { SystemAllocator }
 import std.path as path_mod
+import std.simd.bytes { findByte }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -68,6 +71,8 @@ pub owned struct ModuleNode {
   pub contentHash: ContentHash,
   /// Whether the source can hold a subscript, which a bounds check may guard.
   pub hasBracket: bool,
+  /// What `PlaceScan` found, for builds with bounds checks.
+  pub places: Vec<u32>,
   pub imports: Vec<ModuleImportEdge>,
 }
 
@@ -659,28 +664,27 @@ fn trySkipTopLevelTestImport(source: &[u8], afterTestPos: usize, afterTestLine: 
   return SkipTestRes { .matched = true, .nextPos = i, .nextLine = line }
 }
 
-/// The tokens whose places a compiled module depends on: with debug information all, with bounds
-/// checks those inside subscripts, which a failed check names.
-pub enum TokenPlaces : u8 {
-  None,
-  Subscripts,
-  All,
-}
-
 // Whether the token at the end of `source`, whose last byte is `last`, can end a value.
 fn endsValue(source: &[u8], last: u8) -> bool {
   if (!isIdentCont(last)) { return last == ')' || last == ']' || last == '}' || last == '"' }
-  if (source.len < 3) { return true }
-  const start = source.len - 3
-  return !sameBytes(source[start..], "mut") || (start != 0 && isIdentCont(source[start - 1]))
+  var end = source.len
+  while (end > 0 && source[end - 1] == ' ') { end -= 1 }
+  return end < 4 || !sameBytes(source[end - 3..end], "mut") || isIdentCont(source[end - 4])
 }
 
-/// Computes a 128-bit content hash over the comment- and whitespace-stripped tokens of `source`
-/// (`P7`), and over the line and column of those that `places` selects. When `isTestBuild` is `false`, top-level `test "..." [! ...] { ... }` blocks are
-/// skipped so editing tests never invalidates non-test `silk build` caches. A file with effects
-/// always counts with its lines: they are in the code that records errors.
-pub fn computeTokensHashExt(source: &[u8], places: TokenPlaces, isTestBuild: bool) -> ContentHash {
+// What the next token is to the places of bounds checks.
+enum Awaited : u8 { None, FunctionName, Place }
+
+// Also collects the `places` that bounds checks can name, which do not count in the hash.
+fn scanTokens(source: &[u8], includeLines: bool, isTestBuild: bool, places: Option<&mut PlaceScan>) -> ContentHash {
   var h = ContentHash.stream()
+  const placed = Type.isVariant(&places, .Some)
+  if let .Some(found) = &mut places { (*found).start() }
+  var awaited = Awaited.None
+  // How many brackets are open since the outermost subscript.
+  var subscripts: usize = 0
+  // Each token has its length before it, and whether it starts a line.
+  const extraLen: usize = includeLines ? 9 : 1
   var buf: [520]u8 = {}
   var bufLen: usize = 0
   var i: usize = 0
@@ -692,10 +696,6 @@ pub fn computeTokensHashExt(source: &[u8], places: TokenPlaces, isTestBuild: boo
   // space without depending on absolute lines or the number of blank lines.
   var previousLine: u64 = 0
   var previousByte: u8 = 0
-  var previousEnd: usize = 0
-  // How many brackets are open since the outermost subscript.
-  var subscripts: usize = 0
-  var placed = places == .All
   // Where the line of the last token starts, for its column in the line tables.
   var placedLine: u64 = 0
   var lineStart: usize = 0
@@ -739,6 +739,7 @@ pub fn computeTokensHashExt(source: &[u8], places: TokenPlaces, isTestBuild: boo
     }
     const start = i
     const tokLine = line
+    var next = Awaited.None
     const prefLen = (b == 76 || b == 117 || b == 85) ? mgLiteralPrefixLen(source, i) : 0usize
     if (isIdentStart(b) && prefLen == 0) {
       // Identifier token.
@@ -746,6 +747,8 @@ pub fn computeTokensHashExt(source: &[u8], places: TokenPlaces, isTestBuild: boo
       while (i < source.len && isIdentCont(source[i])) {
         i = i + 1
       }
+      if (placed && (b == 102 || b == 116)
+        && (sameBytes(source[start..i], "fn") || sameBytes(source[start..i], "test"))) { next = Awaited.FunctionName }
     } else if (b == 44 || b == 59 || b == 58) {
       i += 1
     } else if (b == 40) {
@@ -763,11 +766,19 @@ pub fn computeTokensHashExt(source: &[u8], places: TokenPlaces, isTestBuild: boo
     } else if (b == 91) {
       i += 1
       bracketDepth += 1
+      if (placed) {
+        // A `[` in the line of a value that ends before it opens a subscript, not a type.
+        const isSubscript = tokLine == previousLine && endsValue(source[..start], previousByte)
+        if (isSubscript) { next = Awaited.Place }
+        if (isSubscript || subscripts != 0) { subscripts += 1 }
+      }
     } else if (b == 93) {
       i += 1
       if (bracketDepth > 0) bracketDepth -= 1
+      if (subscripts != 0) { subscripts -= 1 }
     } else if ((b >= 48 && b <= 57)
-      || (b == 46 && i + 1 < source.len && source[i + 1] >= 48 && source[i + 1] <= 57)) {
+      || (b == 46 && i + 1 < source.len && source[i + 1] >= 48 && source[i + 1] <= 57
+      && (i == 0 || source[i - 1] != 46))) {
       // Numeric literal (C23 `1'000` digit separators; stops before `..` range tokens).
       i = i + 1
       while (i < source.len) {
@@ -856,20 +867,21 @@ pub fn computeTokensHashExt(source: &[u8], places: TokenPlaces, isTestBuild: boo
     } else {
       // Multi-character C/silk punctuators (`<<=`, `>>=`, `...`, `==`, `!=`, `<=`, `>=`, `&&`,
       // `||`, `<<`, `>>`, `->`, `++`, `--`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`).
-      const next: u8 = (i + 1 < source.len) ? source[i + 1] : 0u8
+      const after: u8 = (i + 1 < source.len) ? source[i + 1] : 0u8
       // Most punctuation is a single delimiter. Only repeated bytes,
       // an equals sign or an arrow can extend the current token.
-      if (b == next && (b == 60 || b == 62)) {
+      if (b == after && (b == 60 || b == 62)) {
         i += (i + 2 < source.len && source[i + 2] == 61) ? 3 : 2
-      } else if (b == 46 && next == 46 && i + 2 < source.len && source[i + 2] == 46) {
+      } else if (b == 46 && after == 46 && i + 2 < source.len && source[i + 2] == 46) {
         i += 3
-      } else if ((next == 61 && (b == 61 || b == 33 || b == 60 || b == 62 || b == 38 || b == 124
+      } else if ((after == 61 && (b == 61 || b == 33 || b == 60 || b == 62 || b == 38 || b == 124
         || b == 45 || b == 43 || b == 42 || b == 47 || b == 37 || b == 94))
-        || (next == b && (b == 38 || b == 124 || b == 45 || b == 43))
-        || (b == 45 && next == 62)) {
+        || (after == b && (b == 38 || b == 124 || b == 45 || b == 43))
+        || (b == 45 && after == 62)) {
         i += 2
       } else {
         i = i + 1
+        if (b == 46 && subscripts != 0 && previousByte == 46 && source[start - 1] == 46) { next = Awaited.Place }
       }
     }
     const tokLen = i - start
@@ -894,31 +906,32 @@ pub fn computeTokensHashExt(source: &[u8], places: TokenPlaces, isTestBuild: boo
         continue
       }
     }
-    if (places != .All && (Config.namesEffect(source[start..i])
+    if (!includeLines && (Config.namesEffect(source[start..i])
       || (isTestBuild && tokLen == 1 && b == '!' && previousByte == '"'))) {
-      return computeTokensHashExt(source, .All, isTestBuild)
+      return scanTokens(source, true, isTestBuild, places)
     }
+    if (awaited != Awaited.None) {
+      if let .Some(found) = &mut places {
+        if (awaited == Awaited.FunctionName) {
+          if (b == '"' || isIdentStart(b)) { (*found).enter(source[start..i]) }
+        } else if (b != ']' && b != '.') {
+          var column = start
+          while (column > 0 && source[column - 1] != 10) { column -= 1 }
+          (*found).add(tokLine, start - column + 1)
+        }
+      }
+    }
+    awaited = next
     prevWasPubOrExport = (b == 112 && tokLen == 3 && sameBytes(source[start..i], "pub"))
     || (b == 101 && tokLen == 6 && sameBytes(source[start..i], "export"))
     const lineBreak = previousLine != 0 && tokLine > previousLine
       && previousByte != '{' && previousByte != ',' && previousByte != ';' && b != '}'
       && !(previousByte == ')' && b == '{')
-    if (b == '[' && places == .Subscripts) {
-      // A subscript never starts a line, but an attribute after a `}` does.
-      if (subscripts != 0 || (!lineBreak && endsValue(source[..previousEnd], previousByte))) {
-        subscripts += 1
-        placed = true
-      }
-    } else if (b == ']' && subscripts != 0) {
-      subscripts -= 1
-      placed = subscripts != 0
-    }
     previousLine = line
     previousByte = source[i - 1]
-    previousEnd = i
-    const marker: u8 = lineBreak ? 2 : 1
+    const marker: u8 = lineBreak ? 128 : 0
     var place = tokLine
-    if (placed) {
+    if (includeLines) {
       if (tokLine != placedLine) {
         placedLine = tokLine
         lineStart = start
@@ -926,77 +939,60 @@ pub fn computeTokensHashExt(source: &[u8], places: TokenPlaces, isTestBuild: boo
       }
       place = place | (@cast<u64>(start - lineStart) << 32)
     }
-    const needLen = (placed ? 17usize : 9usize) + tokLen
-    if (needLen <= 512) {
-      if (bufLen + needLen > 512) {
-        var hSl: &[u8] = { .ptr = &buf[0], .len = bufLen }
-        ContentHash.append(&mut h, hSl)
+    const needLen = extraLen + tokLen
+    if (tokLen < 127) {
+      // A short token is copied as eight bytes.
+      if (bufLen + needLen + 8 > 520) {
+        ContentHash.append(&mut h, buf[..bufLen])
         bufLen = 0
       }
-      buf[bufLen] = marker
-      const tLen64: u64 = @cast<u64>(tokLen)
-      unsafe {
-        _ = @memcpy(@cast<*void>(&mut buf[bufLen + 1]), @cast<*const void>(&tLen64), 8)
-      }
-      if (tokLen == 1) {
-        buf[bufLen + 9] = b
-      } else if (tokLen <= 8 && start + 8 <= source.len) {
-        var tmpTok: u64 = 0
+      buf[bufLen] = marker | @cast<u8>(tokLen)
+      if (tokLen <= 8 && start + 8 <= source.len) {
         unsafe {
-          _ = @memcpy(@cast<*void>(&mut tmpTok), @cast<*const void>(source.ptr + start), 8)
-          _ = @memcpy(@cast<*void>(&mut buf[bufLen + 9]), @cast<*const void>(&tmpTok), 8)
-        }
-      } else if (tokLen <= 16) {
-        var k: usize = 0
-        while (k < tokLen) {
-          buf[bufLen + 9 + k] = source[start + k]
-          k = k + 1
+          _ = @memcpy(@cast<*void>(&mut buf[bufLen + 1]), @cast<*const void>(source.ptr + start), 8)
         }
       } else {
         unsafe {
-          _ = @memcpy(@cast<*void>(&mut buf[bufLen + 9]), @cast<*const void>(source.ptr + start), tokLen)
+          _ = @memcpy(@cast<*void>(&mut buf[bufLen + 1]), @cast<*const void>(source.ptr + start), tokLen)
         }
       }
-      bufLen = bufLen + 9 + tokLen
-      if (placed) {
+      bufLen += 1 + tokLen
+      if (includeLines) {
         unsafe {
           _ = @memcpy(@cast<*void>(&mut buf[bufLen]), @cast<*const void>(&place), 8)
         }
-        bufLen = bufLen + 8
+        bufLen += 8
       }
     } else {
-      if (bufLen > 0) {
-        var hSl: &[u8] = { .ptr = &buf[0], .len = bufLen }
-        ContentHash.append(&mut h, hSl)
-        bufLen = 0
-      }
-      var hdr: [9]u8 = {}
-      hdr[0] = marker
-      const tLen64: u64 = @cast<u64>(tokLen)
-      unsafe {
-        _ = @memcpy(@cast<*void>(&mut hdr[1]), @cast<*const void>(&tLen64), 8)
-      }
-      var hdrSl: &[u8] = { .ptr = &hdr[0], .len = 9 }
-      ContentHash.append(&mut h, hdrSl)
+      ContentHash.append(&mut h, buf[..bufLen])
+      bufLen = 0
+      ContentHash.appendByte(&mut h, marker | 127)
+      ContentHash.appendWord(&mut h, @cast<u64>(tokLen), 8)
       ContentHash.append(&mut h, source[start..i])
-      if (placed) {
+      if (includeLines) {
         ContentHash.appendWord(&mut h, place, 8)
       }
     }
   }
-  if (bufLen > 0) {
-    var hSl: &[u8] = { .ptr = &buf[0], .len = bufLen }
-    ContentHash.append(&mut h, hSl)
-  }
+  ContentHash.append(&mut h, buf[..bufLen])
+  if let .Some(found) = &mut places { (*found).finish() }
   return ContentHash.finish(h)
 }
 
 /// Computes a 128-bit content hash over the comment- and whitespace-stripped tokens of `source`
-/// (`P7`). Line numbers, blank lines, comments, and whitespace outside the selected `places`
+/// (`P7`), and with `includeLines` over the line and column of each. When `isTestBuild` is `false`, top-level `test "..." [! ...] { ... }` blocks are
+/// skipped so editing tests never invalidates non-test `silk build` caches. A file with effects
+/// always counts with its lines: they are in the code that records errors.
+pub fn computeTokensHashExt(source: &[u8], includeLines: bool, isTestBuild: bool) -> ContentHash {
+  return scanTokens(source, includeLines, isTestBuild, .None)
+}
+
+/// Computes a 128-bit content hash over the comment- and whitespace-stripped tokens of `source`
+/// (`P7`). When `includeLines` is `false`, line numbers, blank lines, comments, and whitespace
 /// have no effect unless a token moves across a potential statement boundary. Top-level `test "..." [! ...] { ... }` blocks are excluded
 /// (non-test mode).
-pub fn computeTokensHash(source: &[u8], places: TokenPlaces) -> ContentHash {
-  return computeTokensHashExt(source, places, false)
+pub fn computeTokensHash(source: &[u8], includeLines: bool) -> ContentHash {
+  return computeTokensHashExt(source, includeLines, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -2642,12 +2638,7 @@ struct ScanJob {
   stat: Option<StatBatchEntry>,
 }
 
-fn hasBracket(source: &[u8]) -> bool {
-  for (var i: usize = 0; i < source.len; i++) {
-    if (source[i] == 91) { return true }
-  }
-  return false
-}
+fn hasBracket(source: &[u8]) -> bool { return Type.isVariant(findByte(source, '[', 0), .Some) }
 
 fn anyBracket(modules: &[ModuleNode]) -> bool {
   for (var i: usize = 0; i < modules.len; i++) {
@@ -2661,8 +2652,17 @@ struct ScanQueue {
   jobs: *const ScanJob,
   count: usize,
   modules: *ModuleNode,
-  places: TokenPlaces,
+  lines: bool,
   tests: bool,
+  // One for each job, or nothing without bounds checks.
+  places: *PlaceScan,
+}
+
+unsafe fn scanModule(node: &mut ModuleNode, places: *PlaceScan, lines: bool, tests: bool) {
+  const source = node.rawSource.asBytes()
+  node.contentHash = ContentHash.of(source)
+  const found: Option<&mut PlaceScan> = places != nullptr && node.hasBracket ? .Some(&mut *places) : .None
+  node.tokensHash = scanTokens(source, lines, tests, found)
 }
 
 fn hashScans(worker: WorkerContext) -> bool {
@@ -2671,9 +2671,7 @@ fn hashScans(worker: WorkerContext) -> bool {
     while (true) {
       var i = q.next.fetchAdd(1, Ordering.Relaxed)
       if (i >= q.count) { break }
-      var node = &mut *(q.modules + @cast<usize>((*(q.jobs + i)).id))
-      node.tokensHash = computeTokensHashExt(node.rawSource.asBytes(), q.places, q.tests)
-      node.contentHash = ContentHash.of(node.rawSource.asBytes())
+      scanModule(&mut *(q.modules + @cast<usize>((*(q.jobs + i)).id)), q.places == nullptr ? nullptr : q.places + i, q.lines, q.tests)
     }
   }
   return true
@@ -2681,38 +2679,46 @@ fn hashScans(worker: WorkerContext) -> bool {
 
 fn finishScans(
   a: AllocRef, jobs: &[ScanJob], modules: &mut [ModuleNode], parsed: &[Vec<ParsedImport>],
-  persist: &mut PersistCache, places: TokenPlaces, tests: bool, flags: &[ByteBuf], os: TargetOs, limit: usize,
+  persist: &mut PersistCache, lines: bool, tests: bool, checks: bool, flags: &[ByteBuf], os: TargetOs, limit: usize,
 ) -> Result<bool, AllocError> {
   if (jobs.len == 0) { return .Ok(true) }
+  // The workers collect places in memory of their own.
+  var system = SystemAllocator.new()
+  var found = Vec<PlaceScan>.new(a)
+  for (var i: usize = 0; checks && i < jobs.len; i++) {
+    try found.push(PlaceScan.new(system.syncAllocRef().asAllocRef(), modules[jobs[i].id].canonicalPath.asBytes()))
+  }
+  const places: *PlaceScan = checks ? found.asMutSlice().ptr : nullptr
   var bytes = 0usize
   for (var i: usize = 0; i < jobs.len; i++) { bytes += modules[jobs[i].id].rawSource.len() }
   // Keep small graphs and individual edits on the coordinator.
   var workers = 1usize + bytes / 32768
   if (workers > limit) { workers = limit }
   if (workers > 1 && jobs.len > 1) {
-    // Each miss belongs to a unique module. Hashing allocates nothing
-    // and both arrays stay fixed until every worker has joined.
+    // Each miss belongs to a unique module. All arrays stay fixed until every worker has joined.
     unsafe {
       var queue = ScanQueue {
         .next = AtomicUsize.new(0), .jobs = jobs.ptr, .count = jobs.len,
-        .modules = modules.ptr, .places = places, .tests = tests,
+        .modules = modules.ptr, .lines = lines, .tests = tests, .places = places,
       }
       try runWorkers(a, { .context = @cast<*const void>(&queue) }, &hashScans, jobs.len, workers)
     }
   } else {
     for (var i: usize = 0; i < jobs.len; i++) {
-      var node = &mut modules[jobs[i].id]
-      node.tokensHash = computeTokensHashExt(node.rawSource.asBytes(), places, tests)
-      node.contentHash = ContentHash.of(node.rawSource.asBytes())
+      unsafe { scanModule(&mut modules[jobs[i].id], checks ? places + i : nullptr, lines, tests) }
     }
+  }
+  for (var i: usize = 0; i < found.len(); i++) {
+    if (found.at(i).failed) { return .Err(AllocError.OutOfMemory) }
+    try modules[jobs[i].id].places.pushSlice(found.at(i).words.asSlice())
   }
   for (var i: usize = 0; i < jobs.len; i++) {
     if let .Some(stat) = jobs[i].stat {
       const id = jobs[i].id
       const node = &modules[id]
-      const key = makeSilkScanKeyConfigured(node.filePath.asBytes(), places == .All, tests, flags, os)
+      const key = makeSilkScanKeyConfigured(node.filePath.asBytes(), lines, tests, flags, os)
       var cImps = try cachedFromParsed(a, parsed[id].asSlice())
-      _ = try persist.storeSilkScan(key, stat, node.headerEndOffset, node.tokensHash, node.contentHash, node.hasBracket, cImps.asSlice())
+      _ = try persist.storeSilkScan(key, stat, node.headerEndOffset, node.tokensHash, node.contentHash, node.hasBracket, node.places.asSlice(), cImps.asSlice())
     }
   }
   return .Ok(true)
@@ -2804,7 +2810,6 @@ pub fn discoverWithPackages(
   for (var i: usize = 0; i < flags.len; i++) {
     if (sameBytes(flags[i].asBytes(), Config.BOUNDS_CHECKS)) { boundsChecks = true }
   }
-  const places: TokenPlaces = debugInfo ? .All : (boundsChecks ? .Subscripts : .None)
   // A failed bounds check calls this module, whoever imports it.
   var seeksPanic = boundsChecks && stdlibDir.len() > 0
 
@@ -2869,6 +2874,7 @@ pub fn discoverWithPackages(
               .tokensHash = cachedScan.tokensHash,
               .contentHash = cachedScan.contentHash,
               .hasBracket = cachedScan.hasBracket,
+              .places = replace(&mut cachedScan.places, Vec<u32>.new(a)),
               .imports = Vec<ModuleImportEdge>.new(a),
             })
             _ = try parsedPerModule.push(parsed)
@@ -2922,6 +2928,7 @@ pub fn discoverWithPackages(
       .isEntry = true,
       .sourceStat = match entryStatOpt { .Some(st) => st, .None => StatBatchEntry {} },
       .hasBracket = hasBracket(entryRaw.asBytes()),
+      .places = Vec<u32>.new(a),
       .rawSource = entryRaw,
       .blankedSource = ByteBuf.new(a),
       .headerEndOffset = entryHeaderEnd,
@@ -3167,6 +3174,7 @@ pub fn discoverWithPackages(
                   .tokensHash = cachedScan.tokensHash,
                   .contentHash = cachedScan.contentHash,
                   .hasBracket = cachedScan.hasBracket,
+                  .places = replace(&mut cachedScan.places, Vec<u32>.new(a)),
                   .imports = Vec<ModuleImportEdge>.new(a),
                 })
                 _ = try parsedPerModule.push(parsed)
@@ -3231,6 +3239,7 @@ pub fn discoverWithPackages(
                       .isEntry = false,
                       .sourceStat = chosenStat,
                       .hasBracket = hasBracket(depRaw.asBytes()),
+                      .places = Vec<u32>.new(a),
                       .rawSource = depRaw,
                       .blankedSource = ByteBuf.new(a),
                       .headerEndOffset = depHeaderEnd,
@@ -3314,7 +3323,7 @@ pub fn discoverWithPackages(
     }
   }
 
-  try finishScans(a, scans.asSlice(), modules.asMutSlice(), parsedPerModule.asSlice(), persist, places, isTestBuild, flags, os, workers)
+  try finishScans(a, scans.asSlice(), modules.asMutSlice(), parsedPerModule.asSlice(), persist, debugInfo, isTestBuild, boundsChecks, flags, os, workers)
 
   // Pass 3: deterministic edge construction, collision checks (`I5`), and resolution diagnostics.
   var cursor: usize = 0
@@ -4016,26 +4025,15 @@ test "lang.module_graph multi-file DAG, topological levels, C imports, stdlib, a
   // Position-insensitive + test-block-aware token hashing.
   var srcA: str = "pub fn f() -> i32 { return 1 }\ntest \"t\" { var x = 1 }\n"
   var srcB: str = "// comment\n\npub fn f() -> i32 {   return 1 }\ntest \"t\" { var x = 999 }\n"
-  expectTrue(ContentHash.equals(computeTokensHashExt(srcA, .None, false), computeTokensHashExt(srcB, .None, false)))
-  expectFalse(ContentHash.equals(computeTokensHashExt(srcA, .None, true), computeTokensHashExt(srcB, .None, true)))
-  expectFalse(ContentHash.equals(computeTokensHashExt(srcA, .All, false), computeTokensHashExt(srcB, .All, false)))
+  expectTrue(ContentHash.equals(computeTokensHashExt(srcA, false, false), computeTokensHashExt(srcB, false, false)))
+  expectFalse(ContentHash.equals(computeTokensHashExt(srcA, false, true), computeTokensHashExt(srcB, false, true)))
+  expectFalse(ContentHash.equals(computeTokensHashExt(srcA, true, false), computeTokensHashExt(srcB, true, false)))
   // Line tables hold columns too, but not the spaces at the end of a line.
   var srcC: str = "  pub fn f() -> i32 { return 1 }\ntest \"t\" { var x = 1 }\n"
   var srcD: str = "pub fn f() -> i32 { return 1 }  \ntest \"t\" { var x = 1 }\n"
-  expectTrue(ContentHash.equals(computeTokensHashExt(srcA, .None, false), computeTokensHashExt(srcC, .None, false)))
-  expectFalse(ContentHash.equals(computeTokensHashExt(srcA, .All, false), computeTokensHashExt(srcC, .All, false)))
-  expectTrue(ContentHash.equals(computeTokensHashExt(srcA, .All, false), computeTokensHashExt(srcD, .All, false)))
-
-  // A failed bounds check names the place of an index, but not of a type.
-  var subs: [4]str = {
-    "var a: [4]u8\na[i]\n", "var a:   [4]u8\na[i]\n", "var a: [4]u8\n a[i]\n", "var a: [4]u8\na[ i]\n"
-  }
-  const placed = computeTokensHashExt(subs[0], .Subscripts, false)
-  expectTrue(ContentHash.equals(placed, computeTokensHashExt(subs[1], .Subscripts, false)))
-  expectFalse(ContentHash.equals(placed, computeTokensHashExt(subs[2], .Subscripts, false)))
-  expectFalse(ContentHash.equals(placed, computeTokensHashExt(subs[3], .Subscripts, false)))
-  expectFalse(ContentHash.equals(
-    computeTokensHashExt("T { 1 }[i]", .Subscripts, false), computeTokensHashExt(" T { 1 }[i]", .Subscripts, false)))
+  expectTrue(ContentHash.equals(computeTokensHashExt(srcA, false, false), computeTokensHashExt(srcC, false, false)))
+  expectFalse(ContentHash.equals(computeTokensHashExt(srcA, true, false), computeTokensHashExt(srcC, true, false)))
+  expectTrue(ContentHash.equals(computeTokensHashExt(srcA, true, false), computeTokensHashExt(srcD, true, false)))
 
   var td = expectOk(tempDir())
   var srcDir = expectOk(td.join("src"))
@@ -4221,8 +4219,8 @@ test "lang.module_graph test import filtering and demand-driven pub import pruni
   var a = testAlloc()
   var impA: str = "import live\ntest import std.testing { expectEqual }\npub fn ok() -> i32 { return 1 }\n"
   var impB: str = "import live\ntest import other.mod as om { a, b }\npub fn ok() -> i32 { return 1 }\n"
-  expectTrue(ContentHash.equals(computeTokensHashExt(impA, .None, false), computeTokensHashExt(impB, .None, false)))
-  expectFalse(ContentHash.equals(computeTokensHashExt(impA, .None, true), computeTokensHashExt(impB, .None, true)))
+  expectTrue(ContentHash.equals(computeTokensHashExt(impA, false, false), computeTokensHashExt(impB, false, false)))
+  expectFalse(ContentHash.equals(computeTokensHashExt(impA, false, true), computeTokensHashExt(impB, false, true)))
 
   var td = expectOk(tempDir())
   var rootDir = expectOk(td.join("root"))
@@ -4385,7 +4383,7 @@ test "lang.module_graph allows type path segments and aliases alongside Silk typ
   "pub type MyInt = i32\n"
   "type Id<T> = T\n"
   "fn f() -> MyInt {\n  var x = @cast<MyInt>(0o755 + 1_000_usize)\n  return x\n}\n"
-  expectTrue(ContentHash.equals(computeTokensHashExt(src, .None, false), computeTokensHashExt(srcB, .None, false)))
+  expectTrue(ContentHash.equals(computeTokensHashExt(src, false, false), computeTokensHashExt(srcB, false, false)))
 }
 
 test "lang.module_graph evaluates only import guards and keeps static declarations" {
