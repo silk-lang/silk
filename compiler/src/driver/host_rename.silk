@@ -23,12 +23,19 @@ test import std.testing {
 }
 
 extern fn mkstemp(template: *u8) -> i32
+extern fn futimens(fd: i32, times: *const void) -> i32
 extern fn pread(fd: i32, buf: *void, count: usize, offset: i64) -> i64
 extern fn pwrite(fd: i32, buf: *const void, count: usize, offset: i64) -> i64
 
 static if (Target.os == TargetOs.Darwin) {
   extern fn lseek(fd: i32, offset: i64, whence: i32) -> i64
   extern fn clonefile(src: *const u8, dst: *const u8, flags: u32) -> i32
+}
+
+static if (Target.os == TargetOs.Linux) {
+  const CURRENT_DIRECTORY: i32 = -100
+  const RENAME_EXCHANGE: u32 = 2
+  extern fn renameat2(fromDir: i32, from: *const u8, toDir: i32, to: *const u8, flags: u32) -> i32
 }
 
 /// One contiguous byte range to write at `offset` inside an existing binary file.
@@ -39,7 +46,7 @@ pub owned struct FilePatch {
   pub bytes: ByteBuf,
 }
 
-/// Result of attempting in-place binary patching via [`pwritePatches`].
+/// Result of attempting in-place binary patching via [`HeldFile.patch`].
 pub enum PatchOutcome : u8 {
   /// All patch spans were written in place.
   Applied = 0,
@@ -122,16 +129,69 @@ fn writeExact(fd: i32, bytes: &[u8], offset: u64) -> Result<bool, FsError> {
   return .Ok(true)
 }
 
+fn readExact(fd: i32, bytes: &mut [u8], offset: u64) -> bool {
+  var got: usize = 0
+  while (got < bytes.len) {
+    var remaining = bytes.len - got
+    var off = @cast<i64>(offset + @cast<u64>(got))
+    var n = unsafe { pread(fd, @cast<*void>(bytes.ptr + got), remaining, off) }
+    if (n < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) {
+        continue
+      }
+      return false
+    }
+    if (n == 0) {
+      return false
+    }
+    got = got + @cast<usize>(n)
+  }
+  return true
+}
+
+// Puts the finished file `from` in the place of `to`, in one step for everyone who opens `to`.
+//
+// A plain rename over a file makes ext4 send the new data to the disk first, a millisecond per
+// megabyte or more. Linux can swap the two names instead, after which the old file goes. After a
+// power failure the file can then be shorter than it should be, which its size shows.
+unsafe fn takePlace(from: *const u8, to: *const u8) -> bool {
+  static if (Target.os == TargetOs.Linux) {
+    if (renameat2(CURRENT_DIRECTORY, from, CURRENT_DIRECTORY, to, RENAME_EXCHANGE) == 0) {
+      if (os_fs.unlink(from) == 0) { return true }
+      // `to` was a directory.
+      _ = renameat2(CURRENT_DIRECTORY, from, CURRENT_DIRECTORY, to, RENAME_EXCHANGE)
+      return false
+    }
+  }
+  return os_fs.rename(from, to) == 0
+}
+
 /// Half-open range in an updated file image.
 pub struct FileRange {
   pub start: usize,
   pub end: usize,
 }
 
+/// Tells a file from every other that was at its path, and from itself before it was last written.
+pub struct FileStamp {
+  pub ino: u64,
+  pub mtimeSec: i64,
+  pub mtimeNsec: i64,
+}
+
+fn stampOf(st: &os_fs.OsStat) -> FileStamp {
+  return FileStamp { .ino = st.ino, .mtimeSec = st.mtimeSec, .mtimeNsec = st.mtimeNsec }
+}
+
+pub fn sameStamp(a: FileStamp, b: FileStamp) -> bool {
+  return a.ino == b.ino && a.mtimeSec == b.mtimeSec && a.mtimeNsec == b.mtimeNsec
+}
+
 /// Publish a fully linked executable in one rename. A running process
 /// keeps its previous image, and simultaneous builds use distinct files.
-pub fn publishExecutable(a: AllocRef, path: str, bytes: &[u8]) -> Result<bool, AllocError> {
-  if (path.len == 0) return .Ok(false)
+/// Returns the stamp of the file, or none when that fails.
+pub fn publishStamped(a: AllocRef, path: str, bytes: &[u8]) -> Result<Option<FileStamp>, AllocError> {
+  if (path.len == 0) return .Ok(.None)
   var dest = try cstrPath(a, path)
   var pending = try ByteBuf.fromStr(a, path)
   try pending.pushStr(".XXXXXX")
@@ -139,15 +199,110 @@ pub fn publishExecutable(a: AllocRef, path: str, bytes: &[u8]) -> Result<bool, A
   _ = try pending.asCStr()
   var tmp = pending.asMutBytes().ptr
   var fd = unsafe { mkstemp(tmp) }
-  if (fd < 0) return .Ok(false)
+  if (fd < 0) return .Ok(.None)
   var written = match writeExact(fd, bytes, 0) { .Ok(ok) => ok, .Err(_) => false }
+  var st: os_fs.OsStat = {}
   unsafe {
-    if (os_fs.close(fd) != 0 || !written || os_fs.chmod(tmp, 493) != 0 || os_fs.rename(tmp, dst) != 0) {
+    if (!os_fs.fstatFd(fd, &mut st)) { written = false }
+    if (os_fs.close(fd) != 0 || !written || os_fs.chmod(tmp, 493) != 0 || !takePlace(tmp, dst)) {
       _ = os_fs.unlink(tmp)
-      return .Ok(false)
+      return .Ok(.None)
     }
   }
-  return .Ok(true)
+  return .Ok(.Some(stampOf(&st)))
+}
+
+/// As [`publishStamped`], for callers that keep nothing about the file.
+pub fn publishExecutable(a: AllocRef, path: str, bytes: &[u8]) -> Result<bool, AllocError> {
+  return .Ok(match try publishStamped(a, path, bytes) { .Some(_) => true, .None => false })
+}
+
+/// A file that other builds leave alone as long as this is held, unless they put another in its place.
+pub owned struct HeldFile {
+  _fd: i32,
+  pub stamp: FileStamp,
+  pub size: u64,
+}
+
+impl Drop for HeldFile {
+  fn drop(self: &mut Self) {
+    if (self._fd >= 0) { _ = unsafe { os_fs.close(self._fd) } }
+    self._fd = -1
+  }
+}
+
+impl HeldFile {
+  /// None when there is no such file or another build holds it.
+  pub fn take(a: AllocRef, path: str) -> Result<Option<HeldFile>, AllocError> {
+    if (path.len == 0) { return .Ok(.None) }
+    var target = try cstrPath(a, path)
+    var cpath = try target.asCStr()
+    const fd = unsafe { os_fs.open(cpath, os_fs.O_RDONLY | os_fs.O_CLOEXEC, 0) }
+    if (fd < 0) { return .Ok(.None) }
+    var held: HeldFile = { ._fd = fd, .stamp = FileStamp { .ino = 0, .mtimeSec = 0, .mtimeNsec = 0 }, .size = 0 }
+    while (unsafe { os_fs.flock(fd, os_fs.LOCK_EX | os_fs.LOCK_NB) } != 0) {
+      const err = unsafe { os_fs.errno() }
+      if (err == os_fs.EINTR) { continue }
+      if (err == os_fs.EWOULDBLOCK || err == os_fs.EAGAIN) { return .Ok(.None) }
+      // A file system without locks.
+      break
+    }
+    var st: os_fs.OsStat = {}
+    if (!unsafe { os_fs.fstatFd(fd, &mut st) } || !st.isFile) { return .Ok(.None) }
+    held.stamp = stampOf(&st)
+    held.size = st.size
+    return .Ok(.Some(held))
+  }
+
+  /// Writes every patch span in `patches` directly into this file, which is at `path`, using POSIX
+  /// `pwrite`, leaving all untouched bytes intact. Returns [`PatchOutcome.Busy`] if the file cannot
+  /// be opened or written (such as `ETXTBSY` when the executable is currently running), and
+  /// [`PatchOutcome.Unsupported`] if another file is at `path` now.
+  pub fn patch(self: &mut Self, a: AllocRef, path: str, patches: &[FilePatch]) -> Result<PatchOutcome, AllocError> {
+    var target = try cstrPath(a, path)
+    var cpath = try target.asCStr()
+    const fd = unsafe { os_fs.open(cpath, os_fs.O_RDWR | os_fs.O_CLOEXEC, 0) }
+    if (fd < 0) { return .Ok(PatchOutcome.Busy) }
+    var st: os_fs.OsStat = {}
+    if (!unsafe { os_fs.fstatFd(fd, &mut st) } || !sameStamp(stampOf(&st), self.stamp)) {
+      _ = unsafe { os_fs.close(fd) }
+      return .Ok(PatchOutcome.Unsupported)
+    }
+    var done = true
+    for (var i: usize = 0; done && i < patches.len; i++) {
+      done = match writeExact(fd, patches[i].bytes.asBytes(), patches[i].offset) { .Ok(ok) => ok, .Err(_) => false }
+    }
+    if (unsafe { os_fs.close(fd) } != 0 || !unsafe { os_fs.fstatFd(self._fd, &mut st) }) { done = false }
+    if (!done) { return .Ok(PatchOutcome.Busy) }
+    self.stamp = stampOf(&st)
+    return .Ok(PatchOutcome.Applied)
+  }
+
+  /// Makes this file as new as one that was just linked, which build tools look at.
+  pub fn touch(self: &mut Self) {
+    var st: os_fs.OsStat = {}
+    if (unsafe { futimens(self._fd, nullptr) } == 0 && unsafe { os_fs.fstatFd(self._fd, &mut st) }) {
+      self.stamp = stampOf(&st)
+    }
+  }
+
+  /// Puts a copy of this file with `patches` in its place at `path`. Returns false when that fails.
+  pub fn replacePatched(self: &mut Self, a: AllocRef, path: str, patches: &[FilePatch]) -> Result<bool, AllocError> {
+    var image = try ByteBuf.zeroed(a, @cast<usize>(self.size))
+    var bytes = image.asMutBytes()
+    if (!readExact(self._fd, bytes, 0)) { return .Ok(false) }
+    for (var i: usize = 0; i < patches.len; i++) {
+      const from = patches[i].bytes.asBytes()
+      const at = @cast<usize>(patches[i].offset)
+      if (at > bytes.len || from.len > bytes.len - at) { return .Ok(false) }
+      for (var k: usize = 0; k < from.len; k++) { bytes[at + k] = from[k] }
+    }
+    if let .Some(stamp) = try publishStamped(a, path, image.asBytes()) {
+      self.stamp = stamp
+      return .Ok(true)
+    }
+    return .Ok(false)
+  }
 }
 
 // A compact image holds the valid magic byte followed by just the range
@@ -209,6 +364,17 @@ fn writeGuarded(
   return .Ok(PatchOutcome.Applied)
 }
 
+/// Makes the first byte of the file at `path` `invalidMagic`. Returns whether that worked.
+pub fn invalidate(a: AllocRef, path: str, invalidMagic: u8) -> Result<bool, AllocError> {
+  var target = try cstrPath(a, path)
+  var cpath = try target.asCStr()
+  const fd = unsafe { os_fs.open(cpath, os_fs.O_WRONLY | os_fs.O_CLOEXEC, 0) }
+  if (fd < 0) { return .Ok(false) }
+  const marker: [1]u8 = { invalidMagic }
+  const ok = match writeExact(fd, marker[..], 0u64) { .Ok(done) => done, .Err(_) => false }
+  return .Ok(unsafe { os_fs.close(fd) } == 0 && ok)
+}
+
 /// Write selected ranges of a growing or fixed-size file, marking its magic
 /// invalid until the last write. The caller retains the complete replacement
 /// image for a sequential fallback. Ranges must cover every changed byte.
@@ -233,51 +399,6 @@ pub fn pwriteGuardedEdits(
   invalidMagic: u8,
 ) -> Result<PatchOutcome, AllocError> {
   return writeGuarded(a, path, originalSize, image, ranges, invalidMagic, true)
-}
-
-/// Writes every patch span in `patches` directly into the existing file at `path` using POSIX
-/// `pwrite`, leaving all untouched bytes intact. Returns [`PatchOutcome.Busy`] if the file cannot
-/// be opened or written (such as `ETXTBSY` when the executable is currently running).
-pub fn pwritePatches(
-  a: AllocRef,
-  path: str,
-  patches: &[FilePatch],
-) -> Result<PatchOutcome, AllocError> {
-  if (path.len == 0) {
-    return .Ok(PatchOutcome.Busy)
-  }
-  var target = try cstrPath(a, path)
-  var cpath = try target.asCStr()
-  var fd = unsafe { os_fs.open(cpath, os_fs.O_RDWR | os_fs.O_CLOEXEC, 0) }
-  if (fd < 0) {
-    return .Ok(PatchOutcome.Busy)
-  }
-  var pi: usize = 0
-  while (pi < patches.len) {
-    var data = patches[pi].bytes.asBytes()
-    var written: usize = 0
-    while (written < data.len) {
-      var off = @cast<i64>(patches[pi].offset + @cast<u64>(written))
-      var n = unsafe { pwrite(fd, @cast<*const void>(data.ptr + written), data.len - written, off) }
-      if (n < 0) {
-        if (unsafe { os_fs.errno() } == os_fs.EINTR) {
-          continue
-        }
-        _ = unsafe { os_fs.close(fd) }
-        return .Ok(PatchOutcome.Busy)
-      }
-      if (n == 0) {
-        _ = unsafe { os_fs.close(fd) }
-        return .Ok(PatchOutcome.Busy)
-      }
-      written = written + @cast<usize>(n)
-    }
-    pi = pi + 1
-  }
-  if (unsafe { os_fs.close(fd) } != 0) {
-    return .Ok(PatchOutcome.Busy)
-  }
-  return .Ok(PatchOutcome.Applied)
 }
 
 fn readBe32U64(data: &[u8], at: usize) -> u64 {
@@ -350,26 +471,6 @@ pub fn codeDirectoryHash(image: &[u8], csDataOff: u64) -> Option<Sha256Digest> {
     return .None
   }
   return .Some(Sha256.hash(cd))
-}
-
-fn readExact(fd: i32, bytes: &mut [u8], offset: u64) -> bool {
-  var got: usize = 0
-  while (got < bytes.len) {
-    var remaining = bytes.len - got
-    var off = @cast<i64>(offset + @cast<u64>(got))
-    var n = unsafe { pread(fd, @cast<*void>(bytes.ptr + got), remaining, off) }
-    if (n < 0) {
-      if (unsafe { os_fs.errno() } == os_fs.EINTR) {
-        continue
-      }
-      return false
-    }
-    if (n == 0) {
-      return false
-    }
-    got = got + @cast<usize>(n)
-  }
-  return true
 }
 
 fn hashCodeDirectoryFd(
@@ -675,7 +776,7 @@ pub fn cloneAndPatchSigned(
   }
 }
 
-/// Renames `from` to `to` in one step, replacing a file at `to`; `false` when that fails.
+/// Replaces the file `to` with `from` in one step; `false` when that fails.
 pub fn replaceFile(a: AllocRef, from: str, to: str) -> Result<bool, AllocError> {
   if (from.len == 0 || to.len == 0) {
     return .Ok(false)
@@ -684,12 +785,43 @@ pub fn replaceFile(a: AllocRef, from: str, to: str) -> Result<bool, AllocError> 
   var destination = try cstrPath(a, to)
   var cSrc = try source.asCStr()
   var cDst = try destination.asCStr()
-  return .Ok(unsafe { os_fs.rename(cSrc, cDst) } == 0)
+  return .Ok(unsafe { takePlace(cSrc, cDst) })
+}
+
+/// Writes an output of the compiler to `path`. Shortening a file that exists makes ext4 wait for the
+/// disk, so a new file takes the place of a regular one.
+pub fn writeOutput(a: AllocRef, path: str, bytes: &[u8]) -> Result<bool, FsError> {
+  static if (Target.os == TargetOs.Linux) {
+    var dest = try cstrPathFs(a, path)
+    var st: os_fs.OsStat = {}
+    const cDest = match dest.asCStr() { .Ok(v) => v, .Err(_) => { return .Err(.AllocFailed) } }
+    if (unsafe { os_fs.lstatPath(cDest, &mut st) } && st.isFile && (st.mode & 0o200) != 0) {
+      var pending = match ByteBuf.fromStr(a, path) { .Ok(b) => b, .Err(_) => { return .Err(.AllocFailed) } }
+      if let .Err(_) = pending.pushStr(".new") { return .Err(.AllocFailed) }
+      const cPending = match pending.asCStr() { .Ok(v) => v, .Err(_) => { return .Err(.AllocFailed) } }
+      const fd = unsafe {
+        os_fs.open(cPending, os_fs.O_WRONLY | os_fs.O_CREAT | os_fs.O_EXCL | os_fs.O_CLOEXEC, st.mode & 0o777)
+      }
+      if (fd >= 0) {
+        const written = match writeExact(fd, bytes, 0) { .Ok(ok) => ok, .Err(_) => false }
+        if (unsafe { os_fs.close(fd) == 0 && written && takePlace(cPending, cDest) }) { return .Ok(true) }
+        _ = unsafe { os_fs.unlink(cPending) }
+      }
+    }
+  }
+  return fs.writeFile(a, path, bytes)
 }
 
 /// Atomically renames a file or directory `from` to `to` on the same filesystem.
 pub fn renameEntry(a: AllocRef, from: str, to: str) -> Result<bool, AllocError> {
-  return replaceFile(a, from, to)
+  if (from.len == 0 || to.len == 0) {
+    return .Ok(false)
+  }
+  var source = try cstrPath(a, from)
+  var destination = try cstrPath(a, to)
+  var cSrc = try source.asCStr()
+  var cDst = try destination.asCStr()
+  return .Ok(unsafe { os_fs.rename(cSrc, cDst) } == 0)
 }
 
 /// Publishes a content-addressed file `from` to `to` atomically without ever replacing an existing
@@ -714,7 +846,7 @@ pub fn publishIfAbsent(a: AllocRef, from: str, to: str) -> Result<bool, AllocErr
   return .Ok(false)
 }
 
-test "driver.host_rename replaceFile, publishIfAbsent, makeExecutable, and pwritePatches" {
+test "driver.host_rename replaceFile, publishIfAbsent, makeExecutable, and HeldFile" {
   var a = testAlloc()
   var td = expectOk(tempDir())
   var src = expectOk(td.join("src.bin"))
@@ -748,6 +880,31 @@ test "driver.host_rename replaceFile, publishIfAbsent, makeExecutable, and pwrit
   var st = expectOk(fs.stat(a, dst3.asStr()))
   expectEqual(st.mode & 0x1FFu32, 0x1EDu32)
 
+  // An output keeps its mode, and what a link points to is written in place.
+  expectTrue(expectOk(writeOutput(a, dst3.asStr(), "short")))
+  var cut = expectOk(fs.readFile(a, dst3.asStr()))
+  expectStrEqual(cut.asStr(), "short")
+  expectEqual(expectOk(fs.stat(a, dst3.asStr())).mode & 0x1FFu32, 0x1EDu32)
+  static if (Target.os == TargetOs.Linux) {
+    var alias = expectOk(td.join("alias"))
+    var aliasName = expectOk(cstrPath(a, alias.asStr()))
+    var targetName = expectOk(cstrPath(a, dst3.asStr()))
+    expectEqual(unsafe { os_fs.symlink(expectOk(targetName.asCStr()), expectOk(aliasName.asCStr())) }, 0)
+    expectTrue(expectOk(writeOutput(a, alias.asStr(), "fresh-content")))
+    var linked = expectOk(fs.readFile(a, dst3.asStr()))
+    expectStrEqual(linked.asStr(), "fresh-content")
+    expectTrue(expectOk(fs.lstat(a, alias.asStr())).isSymlink)
+  } else {
+    expectTrue(expectOk(writeOutput(a, dst3.asStr(), "fresh-content")))
+  }
+
+  // A directory is not a file to replace, and stays where it is.
+  var folder = expectOk(td.join("folder"))
+  _ = expectOk(fs.mkdirAll(a, folder.asStr()))
+  expectFalse(expectOk(replaceFile(a, dst3.asStr(), folder.asStr())))
+  expectTrue(expectOk(fs.stat(a, folder.asStr())).isDir)
+  expectTrue(fs.exists(a, dst3.asStr()))
+
   // Publication must replace the inode while a reader still holds it.
   var oldName = expectOk(cstrPath(a, dst3.asStr()))
   var oldFd = unsafe { os_fs.open(expectOk(oldName.asCStr()), 0) }
@@ -760,16 +917,23 @@ test "driver.host_rename replaceFile, publishIfAbsent, makeExecutable, and pwrit
   var newImage = expectOk(fs.readFile(a, dst3.asStr()))
   expectStrEqual(newImage.asStr(), "new-image")
 
-  // pwritePatches patches a middle span in place.
+  // A held file takes patches in place, and nobody else can hold it.
   var patches = Vec<FilePatch>.new(a)
   var p1: FilePatch = {
     .offset = 6,
     .bytes = expectOk(ByteBuf.fromStr(a, "SILK!!")),
   }
   _ = expectOk(patches.push(p1))
-  expectEqual(expectOk(pwritePatches(a, dst.asStr(), patches.asSlice())), PatchOutcome.Applied)
+  var held = expectSome(expectOk(HeldFile.take(a, dst.asStr())))
+  expectNone(expectOk(HeldFile.take(a, dst.asStr())))
+  expectEqual(expectOk(held.patch(a, dst.asStr(), patches.asSlice())), PatchOutcome.Applied)
   var patched = expectOk(fs.readFile(a, dst.asStr()))
   expectStrEqual(patched.asStr(), "hello-SILK!!")
+  // What another build put there meanwhile is not the file that the patches are for.
+  expectTrue(expectOk(publishExecutable(a, dst.asStr(), "hello-other!")))
+  expectEqual(expectOk(held.patch(a, dst.asStr(), patches.asSlice())), PatchOutcome.Unsupported)
+  var other = expectOk(fs.readFile(a, dst.asStr()))
+  expectStrEqual(other.asStr(), "hello-other!")
 
   // Invalid CodeDirectory slice returns None.
   expectNone(codeDirectoryHash("short", 0))

@@ -1,0 +1,211 @@
+//! Reuse of a function body that nobody reads again: its record in the body cache also has what
+//! the unit needs of the body itself, see `lang.parser.replay`.
+import c.embed { EmbedPool }
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc { NO_INSTANCE }
+import c.macro_table { ChunkPool }
+import lang.compile_unit.mono { instanceDigest }
+import lang.parser { DeclSession, Parser }
+import lang.parser.replay {
+  ReplayReader, readInstance, readType, writeBytes, writeInstance, writeNumber, writeType,
+}
+import lang.stmt { LocalDecl, TypedBody, bodyBaseLine }
+import lang.type { TypeId }
+import lang.typed_tree { FunctionBodyRecord, NO_CONST, NO_DECL, NO_INIT, NO_MONO_TEMPLATE, SC_NONE, Span, TypedUnit }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// The record names every generic instance the body needs.
+const HAS_INSTANCES: u8 = 1
+/// The record describes the body's locals.
+const HAS_LOCALS: u8 = 2
+/// The record names the types whose destructors the lowered body calls.
+const HAS_DROPS: u8 = 4
+
+const STATIC: u64 = 1
+const EXTERN: u64 = 2
+/// The local is of a file that is not of this unit, in an instance of an imported function.
+const FOREIGN: u64 = 4
+/// The local is not in the file part where the body starts. Its line is as it was.
+const ELSEWHERE: u64 = 8
+
+/// Where the lines of a body count from, as its cached form has them.
+pub struct BodyBase {
+  pub instance: u32,
+  pub line: u32,
+}
+
+/// The first line of `body`'s own text. An instance has the text of its template.
+pub fn bodyBase(unitChunks: &[u32], body: &FunctionBodyRecord, session: &DeclSession, chunks: &ChunkPool) -> BodyBase {
+  if (body.monoTemplateIdx != NO_MONO_TEMPLATE) {
+    const template = session.generics.templates.at(@cast<usize>(body.monoTemplateIdx))
+    if (!template.isImported && template.tokens.len() != 0) {
+      const first = template.tokens.at(0)
+      return BodyBase { .instance = first.loc.chunkInstance, .line = first.lineCol.line }
+    }
+    return BodyBase { .instance = 0, .line = 0 }
+  }
+  return BodyBase {
+    .instance = body.bodyRange.startChunkInstance, .line = bodyBaseLine(unitChunks, body, chunks)
+  }
+}
+
+/// Which instance each declaration of the unit is, `~0` for one that is none. `declIds` has the
+/// declaration of each instance.
+pub fn instanceOfDecls(a: AllocRef, decls: usize, declIds: &[u32]) -> Result<Vec<u32>, AllocError> {
+  var out = Vec<u32>.new(a)
+  try out.pushRepeated(~0u32, decls)
+  for (var i = 0usize; i < declIds.len; i++) {
+    if (declIds[i] != NO_DECL && @cast<usize>(declIds[i]) < decls) { out.asMutSlice()[@cast<usize>(declIds[i])] = @cast<u32>(i) }
+  }
+  return .Ok(out)
+}
+
+fn instanceAt(instances: &[u32], decl: u32) -> u32 {
+  return @cast<usize>(decl) < instances.len ? instances[@cast<usize>(decl)] : ~0u32
+}
+
+fn writeInstances(out: &mut ByteBuf, body: &TypedBody, named: &[TypeId], instances: &[u32], session: &DeclSession) -> Result<bool, AllocError> {
+  try writeNumber(out, @cast<u64>(named.len))
+  for (var i = 0usize; i < named.len; i++) { if (!(try writeType(out, named[i], session, 0))) { return .Ok(false) } }
+  // The unit declares the instances in the order in which its bodies refer to them.
+  const refs = body.internalRefs.asSlice()
+  var count = 0u64
+  for (var i = 0usize; i < refs.len; i++) { if (instanceAt(instances, refs[i].fileDeclId) != ~0u32) { count++ } }
+  try writeNumber(out, count)
+  for (var i = 0usize; i < refs.len; i++) {
+    const mono = instanceAt(instances, refs[i].fileDeclId)
+    if (mono == ~0u32) { continue }
+    if (!(try writeInstance(out, mono, session))) { return .Ok(false) }
+    const entry = session.generics.monoFns.at(@cast<usize>(mono))
+    const digest = instanceDigest(entry, session)
+    try writeNumber(out, digest.high)
+    try writeNumber(out, digest.low)
+  }
+  return .Ok(true)
+}
+
+fn writeLocals(out: &mut ByteBuf, body: &TypedBody, base: BodyBase, session: &DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
+  const locals = body.localDecls.asSlice()
+  var first = 0usize
+  while (first < locals.len && locals[first].isParam) { first++ }
+  try writeNumber(out, @cast<u64>(locals.len - first))
+  for (var i = first; i < locals.len; i++) {
+    const local = &locals[i]
+    if (local.isParam) { return .Ok(false) }
+    var flags = (local.isStaticLocal ? STATIC : 0u64) | (local.isExtern ? EXTERN : 0u64)
+    var line = @cast<u64>(local.span.line)
+    if (local.span.chunkInstance == NO_INSTANCE) {
+      flags |= FOREIGN
+      line = 0
+    } else if (local.span.chunkInstance != base.instance || local.span.line < base.line) {
+      flags |= ELSEWHERE
+    } else {
+      line -= @cast<u64>(base.line)
+    }
+    try writeNumber(out, flags)
+    try writeNumber(out, line)
+    if (local.name == Ident.NONE) { try writeNumber(out, 0) } else { try writeBytes(out, idents.spelling(local.name)) }
+    if (!(try writeType(out, local.ty, session, 0))) { return .Ok(false) }
+  }
+  return .Ok(true)
+}
+
+/// Writes what reusing `body` asks the unit for. `named` are the instances of types it names, and
+/// `drops` the types whose destructors the unit must have for it. Answers whether the unit can do
+/// without the body.
+pub fn writeReplay(out: &mut ByteBuf, body: &TypedBody, named: &[TypeId], drops: &[TypeId], instances: &[u32], base: BodyBase, locals: bool, session: &DeclSession,
+  idents: &IdentTable) -> Result<bool, AllocError> {
+  try out.push(0)
+  var flags: u8 = 0
+  if (try writeInstances(out, body, named, instances, session)) { flags |= HAS_INSTANCES } else { out.truncate(1) }
+  if (drops.len != 0 && flags != 0) {
+    try writeNumber(out, @cast<u64>(drops.len))
+    flags |= HAS_DROPS
+    for (var i = 0usize; i < drops.len; i++) {
+      if (!(try writeType(out, drops[i], session, 0))) {
+        out.truncate(1)
+        return .Ok(false)
+      }
+    }
+  }
+  const start = out.len()
+  if (locals && flags != 0) {
+    if (try writeLocals(out, body, base, session, idents)) { flags |= HAS_LOCALS } else { out.truncate(start) }
+  }
+  out.asMutBytes()[0] = flags
+  return .Ok(flags != 0)
+}
+
+/// What a record says that a body asks its unit for.
+pub owned struct Replay {
+  /// Whether `instances` has every instance the body refers to.
+  pub whole: bool,
+  /// Whether `locals` has the body's locals but for its parameters.
+  pub described: bool,
+  /// The numbers of the instances, in the order of the body's references.
+  pub instances: Vec<u32>,
+  /// The types whose destructors the lowered body calls.
+  pub drops: Vec<TypeId>,
+  pub locals: Vec<LocalDecl>,
+}
+
+impl Replay {
+  pub fn empty(a: AllocRef) -> Replay {
+    return Replay {
+      .whole = false, .described = false, .instances = Vec<u32>.new(a), .drops = Vec<TypeId>.new(a), .locals = Vec<LocalDecl>.new(a)
+    }
+  }
+}
+
+/// Makes the types and instances in `data`, which [`writeReplay`] wrote. The unit declares none of
+/// them yet: the caller does so if the record as a whole is still right.
+pub fn readReplay(p: &mut Parser, data: &[u8], base: BodyBase, out: &mut Replay, session: &mut DeclSession, chunks: &ChunkPool, embeds: &EmbedPool,
+  idents: &mut IdentTable) -> Result<bool, AllocError> {
+  var r = ReplayReader { .data = data, .pos = 0, .ok = true }
+  const flags = @cast<u8>(r.number())
+  if ((flags & HAS_INSTANCES) == 0) { return .Ok(false) }
+  const named = r.number()
+  for (var i = 0u64; i < named && r.ok; i++) { _ = try readType(p, &mut r, session, chunks, embeds, idents, 0) }
+  const count = r.number()
+  for (var i = 0u64; i < count && r.ok; i++) {
+    const mono = try readInstance(p, &mut r, session, chunks, embeds, idents)
+    const high = r.number()
+    const low = r.number()
+    if (!r.ok) { break }
+    const entry = session.generics.monoFns.at(@cast<usize>(mono))
+    const digest = instanceDigest(entry, session)
+    if (digest.high != high || digest.low != low) { return .Ok(false) }
+    try out.instances.push(mono)
+  }
+  if ((flags & HAS_DROPS) != 0) {
+    const drops = r.number()
+    for (var i = 0u64; i < drops && r.ok; i++) { try out.drops.push(try readType(p, &mut r, session, chunks, embeds, idents, 0)) }
+  }
+  if (!r.ok || p.errorCount != 0) { return .Ok(false) }
+  out.whole = true
+  if ((flags & HAS_LOCALS) == 0) { return .Ok(true) }
+  const locals = r.number()
+  for (var i = 0u64; i < locals && r.ok; i++) {
+    const kind = r.number()
+    var line = @cast<u32>(r.number())
+    if ((kind & (FOREIGN | ELSEWHERE)) == 0) { line += base.line }
+    const name = r.bytes()
+    const ident = name.len == 0 ? Ident.NONE : try idents.intern(name)
+    const ty = try readType(p, &mut r, session, chunks, embeds, idents, 0)
+    try out.locals.push(LocalDecl {
+      .localId = 0, .name = ident, .ty = ty, .storageClass = SC_NONE, .initId = NO_INIT, .constValIdx = NO_CONST, .alignasBytes = 0,
+      .isParam = false, .inferred = false, .paramIndex = 0, .isStaticLocal = (kind & STATIC) != 0, .staticLocalIdx = NO_DECL,
+      .isExtern = (kind & EXTERN) != 0, .isVla = false, .vlaDimsStart = 0, .vlaDimsLen = 0, .vlaScopeId = 0,
+      .span = Span {
+        .chunkInstance = (kind & FOREIGN) != 0 ? NO_INSTANCE : base.instance, .tokenIndex = 0, .line = line, .col = 0, .endLine = line, .endCol = 0
+      },
+    })
+  }
+  out.described = r.ok && p.errorCount == 0
+  return .Ok(true)
+}

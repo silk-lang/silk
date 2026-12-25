@@ -1,0 +1,330 @@
+//! Puts the lines of the source into the debug information of an object that was compiled with others.
+//! `backend.bitcode.partition` counts the lines of each function from a number of its own, so that a
+//! function that moved in its file has the object it had. Those numbers are so large, and so far apart,
+//! that everything that holds one or the difference of two has room for the line instead.
+import backend.bitcode { PARTITION_LINES }
+import driver.cache_gc as cache_gc
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectFalse, expectOk, expectTrue, tempDir, testAlloc }
+
+const DW_AT_DECL_LINE: u64 = 0x3b
+const DW_AT_CALL_LINE: u64 = 0x59
+const DW_FORM_DATA4: u64 = 0x06
+const DW_FORM_INDIRECT: u64 = 0x16
+const DW_FORM_IMPLICIT_CONST: u64 = 0x21
+
+struct Reader { at: usize, end: usize, ok: bool }
+
+impl Reader {
+  fn number(self: &mut Self, bytes: &[u8], size: usize) -> u64 {
+    if (self.at + size > self.end) {
+      self.ok = false
+      self.at = self.end
+      return 0
+    }
+    var value = 0u64
+    for (var n: usize = 0; n < size; n++) { value |= @cast<u64>(bytes[self.at + n]) << (8 * @cast<u64>(n)) }
+    self.at += size
+    return value
+  }
+
+  fn skip(self: &mut Self, size: u64) {
+    if (size > @cast<u64>(self.end - self.at)) {
+      self.ok = false
+      self.at = self.end
+    } else {
+      self.at += @cast<usize>(size)
+    }
+  }
+
+  fn leb(self: &mut Self, bytes: &[u8]) -> u64 {
+    var value = 0u64
+    var shift = 0u64
+    while (true) {
+      const byte = self.number(bytes, 1)
+      if (shift < 64) { value |= (byte & 127) << shift }
+      shift += 7
+      if (byte < 128) { return value }
+    }
+  }
+
+  fn signedLeb(self: &mut Self, bytes: &[u8]) -> u64 {
+    var value = 0u64
+    var shift = 0u64
+    while (true) {
+      const byte = self.number(bytes, 1)
+      if (shift < 64) { value |= (byte & 127) << shift }
+      shift += 7
+      if (byte < 128) { return byte >= 64 && shift < 64 ? value | (~0u64 << shift) : value }
+    }
+  }
+}
+
+fn put(bytes: &mut [u8], at: usize, value: u64, size: usize) {
+  for (var n: usize = 0; n < size; n++) { bytes[at + n] = @cast<u8>((value >> (8 * @cast<u64>(n))) & 255) }
+}
+
+// The line of the source for a line of the object.
+fn placed(line: u64, added: &[u64]) -> u64 {
+  const body = line / PARTITION_LINES
+  return body != 0 && body <= @cast<u64>(added.len) ? line - added[@cast<usize>(body) - 1] : line
+}
+
+struct Range { start: usize, end: usize }
+
+// The contents of section `name` of ELF64 object `bytes`.
+fn sectionOf(bytes: &[u8], name: str) -> Range {
+  const none: Range = { .start = 0, .end = 0 }
+  if (bytes.len < 64 || bytes[0] != 127 || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F') { return none }
+  var header: Reader = { .at = 40, .end = bytes.len, .ok = true }
+  const table = @cast<usize>(header.number(bytes, 8))
+  header.at = 60
+  const count = @cast<usize>(header.number(bytes, 2))
+  const names = @cast<usize>(header.number(bytes, 2))
+  if (table > bytes.len || (count > names ? count : names + 1) > (bytes.len - table) / 64) { return none }
+  var strings: Reader = { .at = table + names * 64 + 24, .end = bytes.len, .ok = true }
+  const texts = @cast<usize>(strings.number(bytes, 8))
+  for (var n: usize = 0; n < count; n++) {
+    var entry: Reader = { .at = table + n * 64, .end = bytes.len, .ok = true }
+    const at = texts + @cast<usize>(entry.number(bytes, 4))
+    if (at + name.len >= bytes.len || bytes[at + name.len] != 0) { continue }
+    var same = true
+    for (var k: usize = 0; k < name.len; k++) { same = same && bytes[at + k] == name[k] }
+    if (!same) { continue }
+    entry.at = table + n * 64 + 24
+    const start = @cast<usize>(entry.number(bytes, 8))
+    const size = @cast<usize>(entry.number(bytes, 8))
+    if (start <= bytes.len && size <= bytes.len - start) { return { .start = start, .end = start + size } }
+  }
+  return none
+}
+
+// The line table, whose program has the differences between lines.
+fn placeRows(bytes: &mut [u8], range: Range, added: &[u64]) -> bool {
+  var r: Reader = { .at = range.start, .end = range.end, .ok = true }
+  while (r.at < range.end) {
+    const length = r.number(bytes, 4)
+    if (!r.ok || length >= 0xfffffff0 || length > @cast<u64>(range.end - r.at)) { return false }
+    const end = r.at + @cast<usize>(length)
+    r.end = end
+    const version = r.number(bytes, 2)
+    if (version < 2 || version > 5) { return false }
+    if (version == 5) { r.skip(2) }
+    const header = r.number(bytes, 4)
+    const program = r.at + @cast<usize>(header)
+    r.skip(version >= 4 ? 3 : 2)
+    var base = r.number(bytes, 1)
+    if (base >= 128) { base |= ~255u64 }
+    const range1 = r.number(bytes, 1)
+    const first = r.number(bytes, 1)
+    const lengths = r.at
+    if (!r.ok || range1 == 0 || first == 0 || program > end) { return false }
+    r.at = program
+    var line = 1u64
+    while (r.at < end) {
+      const code = r.number(bytes, 1)
+      if (code >= first) {
+        line += base + (code - first) % range1
+      } else if (code == 0) {
+        const size = r.leb(bytes)
+        const next = r.at
+        const which = r.number(bytes, 1)
+        if (which == 1) { line = 1 }
+        r.at = next
+        r.skip(size)
+      } else if (code == 3) {
+        const at = r.at
+        const next = line + r.signedLeb(bytes)
+        const change = placed(next, added) - placed(line, added)
+        line = next
+        const size = r.at - at
+        // The number has to fit with its sign.
+        if (size < 10) {
+          const top = ~0u64 << (@cast<u64>(size) * 7 - 1)
+          if ((change & top) != 0 && (change & top) != top) { return false }
+        }
+        var rest = change
+        for (var n: usize = 0; n < size; n++) {
+          bytes[at + n] = @cast<u8>((rest & 127) | (n + 1 < size ? 128u64 : 0u64))
+          rest = (rest >> 7) | ((rest >> 63) != 0 ? ~0u64 << 57 : 0u64)
+        }
+      } else if (code == 9) {
+        r.skip(2)
+      } else {
+        for (var n = bytes[lengths + @cast<usize>(code) - 1]; n > 0; n--) { _ = r.leb(bytes) }
+      }
+      if (!r.ok) { return false }
+    }
+    r.at = end
+    r.end = range.end
+  }
+  return true
+}
+
+// Skips the value of an attribute of `form`.
+fn skipForm(r: &mut Reader, bytes: &[u8], form: u64, version: u64, address: u64) -> bool {
+  var size = 0u64
+  if (form == 0x01) { r.skip(address) }
+  else if (form == 0x0b || form == 0x0c || form == 0x11 || form == 0x25 || form == 0x29) { r.skip(1) }
+  else if (form == 0x05 || form == 0x12 || form == 0x26 || form == 0x2a) { r.skip(2) }
+  else if (form == 0x27 || form == 0x2b) { r.skip(3) }
+  else if (form == DW_FORM_DATA4 || form == 0x13 || form == 0x0e || form == 0x17 || form == 0x1c || form == 0x1d || form == 0x1f
+    || form == 0x28 || form == 0x2c) { r.skip(4) }
+  else if (form == 0x10) { r.skip(version < 3 ? address : 4) }
+  else if (form == 0x07 || form == 0x14 || form == 0x20 || form == 0x24) { r.skip(8) }
+  else if (form == 0x1e) { r.skip(16) }
+  else if (form == 0x0d || form == 0x0f || form == 0x15 || form == 0x1a || form == 0x1b || form == 0x22 || form == 0x23) { _ = r.leb(bytes) }
+  else if (form == 0x08) { while (r.ok && r.number(bytes, 1) != 0) {} }
+  else if (form == 0x03) { size = r.number(bytes, 2) }
+  else if (form == 0x04) { size = r.number(bytes, 4) }
+  else if (form == 0x0a) { size = r.number(bytes, 1) }
+  else if (form == 0x09 || form == 0x18) { size = r.leb(bytes) }
+  else if (form != 0x19 && form != DW_FORM_IMPLICIT_CONST) { return false }
+  r.skip(size)
+  return r.ok
+}
+
+// Where the abbreviations with numbers below 256 start, by one more than the position.
+struct Shapes { starts: [256]usize }
+
+// The declarations and the places of inlined calls.
+fn placeEntries(bytes: &mut [u8], info: Range, abbrev: Range, added: &[u64]) -> bool {
+  var shapes: Shapes = { .starts = { 0 } }
+  var s: Reader = { .at = abbrev.start, .end = abbrev.end, .ok = true }
+  while (s.at < s.end) {
+    const start = s.at
+    const code = s.leb(bytes)
+    if (code == 0) { break }
+    if (code < 256) { shapes.starts[@cast<usize>(code)] = start + 1 }
+    _ = s.leb(bytes)
+    s.skip(1)
+    while (s.ok) {
+      const name = s.leb(bytes)
+      const form = s.leb(bytes)
+      if (form == DW_FORM_IMPLICIT_CONST) { _ = s.signedLeb(bytes) }
+      if (name == 0 && form == 0) { break }
+    }
+    if (!s.ok) { return false }
+  }
+  var r: Reader = { .at = info.start, .end = info.end, .ok = true }
+  const length = r.number(bytes, 4)
+  // Compiled from one unit, so that its abbreviations are the first.
+  if (length != @cast<u64>(info.end - r.at)) { return false }
+  const version = r.number(bytes, 2)
+  var address = 8u64
+  if (version == 5) {
+    r.skip(1)
+    address = r.number(bytes, 1)
+    r.skip(4)
+  } else {
+    r.skip(4)
+    address = r.number(bytes, 1)
+  }
+  while (r.ok && r.at < r.end) {
+    const code = r.leb(bytes)
+    if (code == 0) { continue }
+    if (code >= 256 || shapes.starts[@cast<usize>(code)] == 0) { return false }
+    s.at = shapes.starts[@cast<usize>(code)] - 1
+    _ = s.leb(bytes)
+    _ = s.leb(bytes)
+    s.skip(1)
+    while (true) {
+      const name = s.leb(bytes)
+      var form = s.leb(bytes)
+      if (form == DW_FORM_IMPLICIT_CONST) { _ = s.signedLeb(bytes) }
+      if (name == 0 && form == 0) { break }
+      if (form == DW_FORM_INDIRECT) { form = r.leb(bytes) }
+      if ((name == DW_AT_DECL_LINE || name == DW_AT_CALL_LINE) && form == DW_FORM_DATA4) {
+        const at = r.at
+        const line = r.number(bytes, 4)
+        if (r.ok) { put(bytes, at, placed(line, added), 4) }
+      } else if (!skipForm(&mut r, bytes, form, version, address)) {
+        return false
+      }
+    }
+  }
+  return r.ok
+}
+
+/// Takes `added[n - 1]` from every line of ELF64 object `bytes` that is `n * PARTITION_LINES` or above
+/// and below the next one of those. False if it has debug information that LLVM 18 does not write.
+pub fn place(bytes: &mut [u8], added: &[u64]) -> bool {
+  const rows = sectionOf(bytes, ".debug_line")
+  const info = sectionOf(bytes, ".debug_info")
+  const shapes = sectionOf(bytes, ".debug_abbrev")
+  return placeRows(bytes, rows, added) && (info.start == info.end || placeEntries(bytes, info, shapes, added))
+}
+
+/// The paths of `objects`, with a copy that has its lines in place for each that `lines` has some for:
+/// what a linker other than `driver.elf_link` can take. Nothing when a file fails. Other links can want the same
+/// object with other lines, so the copies are of this one alone, and `removeCopies` takes them away.
+pub fn placedCopies(a: AllocRef, objects: &[ByteBuf], lines: &[Vec<u64>]) -> Result<Option<Vec<ByteBuf>>, AllocError> {
+  var out = try Vec<ByteBuf>.withCapacity(a, objects.len)
+  for (var n: usize = 0; n < objects.len; n++) {
+    var path = try objects[n].clone(a)
+    if (n < lines.len && !lines[n].isEmpty()) {
+      var bytes = match fs.readFile(a, path.asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(.None) } }
+      _ = place(bytes.asMutBytes(), lines[n].asSlice())
+      try path.push('.')
+      const tag = try cache_gc.processNonce(a)
+      try path.pushBytes(tag.asBytes())
+      try path.pushStr(".placed.o")
+      match fs.writeFile(a, path.asStr(), bytes.asBytes()) { .Ok(_) => {}, .Err(_) => { return .Ok(.None) } }
+    }
+    try out.push(path)
+  }
+  return .Ok(.Some(out))
+}
+
+/// Removes what `placedCopies` made for `objects`.
+pub fn removeCopies(a: AllocRef, objects: &[ByteBuf], placed: &[ByteBuf]) {
+  for (var n: usize = 0; n < objects.len; n++) {
+    if (placed[n].len() != objects[n].len()) { _ = fs.removeFile(a, placed[n].asStr()) }
+  }
+}
+
+test "driver.elf_lines puts the rows of a line table at the lines of the source" {
+  // Version 4, no directories or files, line_base -5, line_range 14, opcode_base 13. The rows are a
+  // function at line 2 * PARTITION_LINES + 3 with a second row one line on and one without a line.
+  var bytes: [47]u8 = {
+    43, 0, 0, 0, 4, 0, 20, 0, 0, 0, 1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0,
+    0, 5, 2, 0, 0, 0, 0, 3, 0x82, 0x80, 0x80, 0x02, 1, 19, 0, 1, 1,
+  }
+  var added: [2]u64 = { 0, 2 * PARTITION_LINES - 40 }
+  var whole: Range = { .start = 0, .end = 47 }
+  expectTrue(placeRows(bytes[0..], whole, added[0..]))
+  // From line 1 to line 43, in as many bytes as before.
+  expectEqual(bytes[38], 0xaau8)
+  expectEqual(bytes[39], 0x80u8)
+  expectEqual(bytes[40], 0x80u8)
+  expectEqual(bytes[41], 0u8)
+  expectEqual(bytes[43], 19u8)
+  // One of another version is left alone.
+  bytes[4] = 6
+  expectFalse(placeRows(bytes[0..], whole, added[0..]))
+}
+
+test "driver.elf_lines gives two links of one object copies of their own" {
+  const a = testAlloc()
+  var td = expectOk(tempDir())
+  var objects = Vec<ByteBuf>.new(a)
+  expectOk(objects.push(expectOk(ByteBuf.fromStr(a, td.path()))))
+  expectOk(objects.asMutSlice()[0].pushStr("/f.o"))
+  expectOk(fs.writeFile(a, objects.asSlice()[0].asStr(), "object"))
+  var lines = Vec<Vec<u64>>.new(a)
+  var added: [1]u64 = { 5 }
+  expectOk(lines.push(expectOk(Vec<u64>.fromSlice(a, added[0..]))))
+  const one = expectOk(placedCopies(a, objects.asSlice(), lines.asSlice()))
+  const two = expectOk(placedCopies(a, objects.asSlice(), lines.asSlice()))
+  if let .Some(first) = &one {
+    removeCopies(a, objects.asSlice(), first.asSlice())
+    expectFalse(fs.exists(a, first.asSlice()[0].asStr()))
+  }
+  expectTrue(fs.exists(a, objects.asSlice()[0].asStr()))
+  expectTrue(Type.isVariant(&two, .Some))
+  if let .Some(second) = &two { expectTrue(fs.exists(a, second.asSlice()[0].asStr())) }
+}

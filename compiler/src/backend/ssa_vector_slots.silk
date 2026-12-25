@@ -30,6 +30,7 @@ import backend.ssa_memory { BaseForm, placeOf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+test import backend.ssa_function { Predicate }
 test import backend.ssa_graph { SsaGraph }
 test import backend.ssa_promotion as ssa_promotion
 test import backend.ssa_verification as verify
@@ -37,8 +38,13 @@ test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expect
 
 const NO_INDEX: usize = ~0usize
 
-// The most 16-byte vectors one slot may hold and still be carried.
-const REGIONS: usize = 4
+// The most 16-byte vectors one slot may hold and still be carried: four groups of three, as a pair
+// of bodies with four lanes for each coordinate of a few vectors has.
+const REGIONS: usize = 12
+
+/// What vectors are carried for: x86-64, whose calls pass one of four `f32` as two pairs, AArch64,
+/// whose calls pass each lane apart, or LLVM.
+pub enum CarryFor { X86, Neon, Llvm }
 
 /// The kind every carried vector has in its slot.
 fn carried() -> Kind { return Kind.vector(Kind.integer(64), 2) }
@@ -104,6 +110,27 @@ fn wordLane(function: &SsaFunction, id: usize) -> u64 {
     if (function.kindOf(ops[0]).equals(carried()) && function.isBits(ops[1])) { return function.constantOf(ops[1]).low }
   }
   return none()
+}
+
+fn four() -> Kind { return Kind.vector(Kind.floating(32), 4) }
+
+// How many bytes into a vector of four `f32` the lane is that `id` takes out, or `u64.MAX`.
+fn singleLane(function: &SsaFunction, id: usize) -> u64 {
+  if let Operation.Extract = function.instructionRef(id).operation {
+    const ops = function.operandsOf(id)
+    if (function.kindOf(ops[0]).equals(four()) && function.isBits(ops[1]) && function.constantOf(ops[1]).low < 4) {
+      return 4 * function.constantOf(ops[1]).low
+    }
+  }
+  return none()
+}
+
+// How many bytes into a vector the lane is that instruction `id` takes out to store: a word, or for
+// AArch64 also an `f32`. `u64.MAX` for anything else.
+fn laneStart(function: &SsaFunction, id: usize, singles: bool) -> u64 {
+  const lane = wordLane(function, id)
+  if (lane < 2) { return 8 * lane }
+  return singles ? singleLane(function, id) : none()
 }
 
 // Whether a scalar or half vector of `kind`, `at` bytes into a vector, is one of its lanes.
@@ -185,7 +212,7 @@ fn converted(function: &mut SsaFunction, block: usize, at: usize, added: &mut us
 
 // Rewrites load or store `id` of `kind`, `inside` bytes into a carried vector. Answers how many
 // instructions it put before it.
-fn rewrite(function: &mut SsaFunction, block: usize, at: usize, id: usize, kind: Kind, inside: u64) -> Result<usize, AllocError> {
+fn rewrite(function: &mut SsaFunction, block: usize, at: usize, id: usize, kind: Kind, inside: u64, singles: bool) -> Result<usize, AllocError> {
   var added: usize = 0
   const place = function.instructionRef(id).place
   const result = function.instructionRef(id).result
@@ -222,7 +249,7 @@ fn rewrite(function: &mut SsaFunction, block: usize, at: usize, id: usize, kind:
     return .Ok(added)
   }
   const size = kind.storeSize()
-  const lane = Kind.integer(size * 8)
+  const lane = singles && kind.equals(Kind.floating(32)) ? kind : Kind.integer(size * 8)
   const lanes = Kind.vector(lane, 16 / size)
   const index = try function.integer(32, inside / @cast<u64>(size))
   const apart = try converted(function, block, at, &mut added, whole, lanes, place)
@@ -250,6 +277,13 @@ pub fn usesVectors(function: &SsaFunction) -> bool {
     if (all[i].removed || !isWide(all[i].kind) || !all[i].kind.isInteger()) { continue }
     if let Operation.Load { .. } = all[i].operation {} else { return true }
   }
+  return false
+}
+
+/// Whether the function has a vector of four `f32` anywhere.
+pub fn usesSingles(function: &SsaFunction) -> bool {
+  const all = function.instructionSlice()
+  for (var i: usize = 0; i < all.len; i++) { if (!all[i].removed && all[i].kind.equals(four())) { return true } }
   return false
 }
 
@@ -400,6 +434,82 @@ pub fn joinWords(function: &mut SsaFunction) -> Result<bool, AllocError> {
       }
       changed = true
     }
+  }
+  return .Ok(changed)
+}
+
+// Whether `edge` of block `from` passes the four lanes of one vector as arguments `at` to `at + 3`.
+fn passesLanes(function: &SsaFunction, from: usize, edge: usize, at: usize) -> bool {
+  const passed = function.block(from).edges.asSlice()[edge].arguments.asSlice()
+  var whole = none()
+  for (var i: usize = 0; i < 4; i++) {
+    const producer = function.producerOf(passed[at + i])
+    if (producer == NO_INDEX || singleLane(function, producer) != 4 * @cast<u64>(i)) { return false }
+    if (i != 0 && function.operandsOf(producer)[0] != whole) { return false }
+    whole = function.operandsOf(producer)[0]
+  }
+  return true
+}
+
+pub fn foldVectorParts(function: &mut SsaFunction, isLast: bool) -> Result<bool, AllocError>
+
+/// A vector of four `f32` merged from two ways is four block parameters for AArch64, whose calls
+/// return its lanes apart. Makes one parameter of each four next to each other that some edge passes
+/// the lanes of one vector to. Answers whether it changed any.
+pub fn joinLanes(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const single = Kind.floating(32)
+  const blocks = function.blockCount()
+  var changed = false
+  var more = true
+  for (var round: usize = 0; more && round < 8; round++) {
+    more = false
+    for (var b: usize = 1; b < blocks; b++) {
+      for (var i: usize = 0; i + 4 <= function.block(b).parameters.len(); i++) {
+        var fits = true
+        for (var k: usize = 0; k < 4 && fits; k++) {
+          fits = function.kindOf(function.block(b).parameters.asSlice()[i + k]).equals(single)
+        }
+        if (!fits) { continue }
+        fits = false
+        for (var from: usize = 0; from < blocks && !fits; from++) {
+          for (var e: usize = 0; e < function.block(from).edges.len() && !fits; e++) {
+            if (function.block(from).edges.asSlice()[e].block == b) { fits = passesLanes(function, from, e, i) }
+          }
+        }
+        if (!fits) { continue }
+        const whole = try function.addParameter(b, four())
+        const place = function.block(b).startPlace
+        for (var k: usize = 0; k < 4; k++) {
+          var two: [2]u64 = { whole, try function.integer(32, @cast<u64>(k)) }
+          const lane = try function.insertInstruction(b, k, Operation.Extract, single, two[..], place)
+          const parameter = function.block(b).parameters.asSlice()[i + k]
+          _ = try function.replaceAllUses(parameter, lane)
+        }
+        var sources = Vec<usize>.new(function.allocator())
+        for (var from: usize = 0; from < blocks; from++) {
+          for (var e: usize = 0; e < function.block(from).edges.len(); e++) {
+            if (function.block(from).edges.asSlice()[e].block != b) { continue }
+            try sources.push(from)
+            var joined = try function.constant(four(), 0)
+            for (var k: usize = 0; k < 4; k++) {
+              const end = function.block(from).instructions.len()
+              var three: [3]u64 = {
+                joined, function.block(from).edges.asSlice()[e].arguments.asSlice()[i + k], try function.integer(32, @cast<u64>(k))
+              }
+              const leaving = function.block(from).place
+              joined = try function.insertInstruction(from, end, Operation.Insert, four(), three[..], leaving)
+            }
+            _ = try function.appendArgument(from, e, joined)
+          }
+        }
+        var dropped = Vec<bool>.new(function.allocator())
+        for (var k: usize = 0; k < function.block(b).parameters.len(); k++) { try dropped.push(k >= i && k < i + 4) }
+        function.dropParameters(b, dropped.asSlice(), sources.asSlice())
+        changed = true
+        more = true
+      }
+    }
+    if (more) { _ = try foldVectorParts(function, false) }
   }
   return .Ok(changed)
 }
@@ -639,12 +749,462 @@ pub fn storeWhole(function: &mut SsaFunction) -> Result<bool, AllocError> {
   return .Ok(changed)
 }
 
+// The instruction that loads the word `value`, or `NO_INDEX`.
+fn loadOfWord(function: &SsaFunction, value: u64) -> usize {
+  const from = function.producerOf(value)
+  if (from == NO_INDEX || function.instructionRef(from).removed) { return NO_INDEX }
+  if let Operation.Load { isVolatile, .. } = function.instructionRef(from).operation {
+    if (!isVolatile && function.kindOf(value).equals(Kind.integer(64))) { return from }
+  }
+  return NO_INDEX
+}
+
+/// Loads a vector whole where its two words are loaded from one place, in one block with nothing
+/// written in between, to be put together. Answers whether it changed any.
+pub fn loadWhole(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  var changed = false
+  const count = function.instructionCount()
+  for (var id: usize = 0; id < count; id++) {
+    const inst = function.instructionRef(id)
+    if (inst.removed || !inst.kind.equals(carried())) { continue }
+    if let Operation.Insert = inst.operation {} else { continue }
+    const outer = function.operandsOf(id)
+    const under = function.producerOf(outer[0])
+    if (under == NO_INDEX || !function.isBits(outer[2]) || function.constantOf(outer[2]).low != 1) { continue }
+    if let Operation.Insert = function.instructionRef(under).operation {} else { continue }
+    const inner = function.operandsOf(under)
+    if (!function.isBits(inner[2]) || function.constantOf(inner[2]).low != 0) { continue }
+    const first = loadOfWord(function, inner[1])
+    const second = loadOfWord(function, outer[1])
+    if (first == NO_INDEX || second == NO_INDEX) { continue }
+    const b = function.instructionRef(first).block
+    if (function.instructionRef(second).block != b) { continue }
+    var start = 0u64
+    if let Operation.Load { offset, .. } = function.instructionRef(first).operation { start = offset }
+    var end = 0u64
+    if let Operation.Load { offset, .. } = function.instructionRef(second).operation { end = offset }
+    const address = function.operandsOf(first)[0]
+    const here = placeOf(function, address, start)
+    const there = placeOf(function, function.operandsOf(second)[0], end)
+    if (!here.known || !there.known || here.form != there.form || here.base != there.base || here.offset + 8 != there.offset) { continue }
+    // The whole vector is loaded right after the later word.
+    var place = NO_INDEX
+    var found = 0usize
+    const ids = function.block(b).instructions.asSlice()
+    for (var i: usize = 0; i < ids.len && found < 2; i++) {
+      if (ids[i] == first || ids[i] == second) {
+        found += 1
+        place = i + 1
+      } else if (found == 1 && !function.instructionRef(ids[i]).removed && function.instructionRef(ids[i]).operation.hasSideEffects()) { break }
+    }
+    if (found != 2) { continue }
+    const result = inst.result
+    const whole = Operation.Load { .offset = start, .alignment = 1, .isVolatile = false }
+    var one: [1]u64 = { address }
+    const source = function.instructionRef(first).place
+    const loaded = try function.insertInstruction(b, place, whole, carried(), one[..], source)
+    _ = try function.replaceAllUses(result, loaded)
+    function.remove(id)
+    function.markNonTrappingLoad(first)
+    function.markNonTrappingLoad(second)
+    changed = true
+  }
+  if (changed) { function.sweep() }
+  return .Ok(changed)
+}
+
+// Two words of which a third holds the same half each: the one whose half is below, the other, and
+// whether it holds their upper halves.
+struct Halves {
+  first: u64,
+  second: u64,
+  upper: bool,
+}
+
+// The amount `value` is shifted by, and in `from` what is shifted, for a constant `how`.
+fn shiftedBy(function: &SsaFunction, value: u64, how: Binary, from: &mut u64) -> u64 {
+  const producer = function.producerOf(value)
+  if (producer == NO_INDEX) { return none() }
+  if let Operation.Binary { operation } = function.instructionRef(producer).operation {
+    const ops = function.operandsOf(producer)
+    if (operation != how || !function.isBits(ops[1])) { return none() }
+    *from = ops[0]
+    return function.constantOf(ops[1]).low
+  }
+  return none()
+}
+
+// The word whose lower half `value` is, with nothing above, or `none()`.
+fn lowerHalf(function: &SsaFunction, value: u64) -> u64 {
+  var from = none()
+  if (shiftedBy(function, value, Binary.And, &mut from) == 0xffffffff) { return from }
+  const producer = function.producerOf(value)
+  if (producer == NO_INDEX) { return none() }
+  if let Operation.Cast { operation } = function.instructionRef(producer).operation {
+    if (operation != Cast.ZExt) { return none() }
+    const narrow = function.operandsOf(producer)[0]
+    const cut = function.producerOf(narrow)
+    if (cut == NO_INDEX || !function.kindOf(narrow).equals(Kind.integer(32))) { return none() }
+    if let Operation.Cast { operation: how } = function.instructionRef(cut).operation {
+      const word = function.operandsOf(cut)[0]
+      if (how == Cast.Trunc && function.kindOf(word).equals(Kind.integer(64))) { return word }
+    }
+  }
+  return none()
+}
+
+// The words `value` holds one half of each of, when it does.
+fn halvesOf(function: &SsaFunction, value: u64) -> Halves {
+  var found = Halves { none(), none(), false }
+  const producer = function.producerOf(value)
+  if (producer == NO_INDEX || !function.kindOf(value).equals(Kind.integer(64))) { return found }
+  if let Operation.Binary { operation } = function.instructionRef(producer).operation {
+    if (operation != Binary.Or) { return found }
+    const ops = function.operandsOf(producer)
+    for (var side: usize = 0; side < 2; side++) {
+      const above = ops[side]
+      const below = ops[1 - side]
+      var from = none()
+      if (shiftedBy(function, above, Binary.Shl, &mut from) == 32) {
+        const whole = lowerHalf(function, from)
+        found = Halves { lowerHalf(function, below), whole == none() ? from : whole, false }
+      } else if (shiftedBy(function, above, Binary.And, &mut from) == 0xffffffff00000000) {
+        found.second = from
+        found.first = shiftedBy(function, below, Binary.LShr, &mut from) == 32 ? from : none()
+        found.upper = true
+      }
+      if (found.first != none() && found.second != none()) { return found }
+    }
+  }
+  return Halves { none(), none(), false }
+}
+
+// One half of each of four words, together in a vector or stored one after the other: the insert or
+// the later store that finishes them, and the store `before` that one.
+struct Gathered {
+  words: [4]u64,
+  upper: bool,
+  instruction: usize,
+  before: usize,
+  isDone: bool,
+}
+
+// The halves that instruction `id`, an insert or a store after the store `before`, puts together.
+// Its instruction is `NO_INDEX` when it does not.
+fn gatheredBy(function: &SsaFunction, id: usize, before: usize) -> Gathered {
+  var found = Gathered { .words = {}, .upper = false, .instruction = NO_INDEX, .before = before, .isDone = false }
+  var parts: [2]u64 = {}
+  const inst = function.instructionRef(id)
+  const ops = function.operandsOf(id)
+  if let Operation.Insert = inst.operation {
+    const under = function.producerOf(ops[0])
+    if (!inst.kind.equals(carried()) || under == NO_INDEX || !function.isBits(ops[2]) || function.constantOf(ops[2]).low != 1) { return found }
+    if let Operation.Insert = function.instructionRef(under).operation {} else { return found }
+    const inner = function.operandsOf(under)
+    if (!function.isBits(inner[2]) || function.constantOf(inner[2]).low != 0) { return found }
+    parts[0] = inner[1]
+    parts[1] = ops[1]
+  } else if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+    if (isVolatile || before == NO_INDEX) { return found }
+    if let Operation.Store { offset: earlier, isVolatile: kept, .. } = function.instructionRef(before).operation {
+      const there = function.operandsOf(before)
+      if (kept || there[1] != ops[1] || offset != earlier + 8) { return found }
+      parts[0] = there[0]
+      parts[1] = ops[0]
+    } else { return found }
+  } else { return found }
+  const left = halvesOf(function, parts[0])
+  if (left.first == none()) { return found }
+  const right = halvesOf(function, parts[1])
+  if (right.first == none() || right.upper != left.upper) { return found }
+  found.words[0] = left.first
+  found.words[1] = left.second
+  found.words[2] = right.first
+  found.words[3] = right.second
+  found.upper = left.upper
+  found.instruction = id
+  return found
+}
+
+fn positionIn(function: &SsaFunction, block: usize, id: usize) -> usize {
+  const ids = function.block(block).instructions.asSlice()
+  for (var i: usize = 0; i < ids.len; i++) {
+    if (ids[i] == id) { return i }
+  }
+  return NO_INDEX
+}
+
+// A word that is one of the two in a vector of four `f32`.
+struct WordIn {
+  word: u64,
+  vector: u64,
+  lane: u64,
+}
+
+// The vector word `value` is in, or `none()`. A word loaded next to another one is loaded with it,
+// and `known` holds the words found so far, whose vectors stand before what is looked at next.
+fn vectorWith(function: &mut SsaFunction, value: u64, known: &mut Vec<WordIn>, lane: &mut u64) -> Result<u64, AllocError> {
+  for (var i: usize = 0; i < known.len(); i++) {
+    if (known.asSlice()[i].word == value) {
+      *lane = known.asSlice()[i].lane
+      return .Ok(known.asSlice()[i].vector)
+    }
+  }
+  const from = function.producerOf(value)
+  if (from == NO_INDEX) { return .Ok(none()) }
+  const inst = *function.instructionRef(from)
+  const at = positionIn(function, inst.block, from)
+  if (at == NO_INDEX) { return .Ok(none()) }
+  if let Operation.Extract = inst.operation {
+    const vector = function.operandsOf(from)[0]
+    const which = function.operandsOf(from)[1]
+    if (!function.kindOf(vector).equals(carried()) || !function.isBits(which) || function.constantOf(which).low > 1) { return .Ok(none()) }
+    *lane = function.constantOf(which).low
+    var added = 0usize
+    const whole = try converted(function, inst.block, at, &mut added, vector, four(), inst.place)
+    try known.push(WordIn { value, whole, *lane })
+    return .Ok(whole)
+  }
+  if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+    if (isVolatile) { return .Ok(none()) }
+    const address = function.operandsOf(from)[0]
+    const count = function.block(inst.block).instructions.len()
+    // The other word is loaded right before or after, with nothing written in between.
+    for (var side: usize = 0; side < 2; side++) {
+      var i = at
+      while (side == 0 ? i + 1 < count : i > 0) {
+        i = side == 0 ? i + 1 : i - 1
+        const id = function.block(inst.block).instructions.asSlice()[i]
+        const near = *function.instructionRef(id)
+        if (near.removed) { continue }
+        if (near.operation.hasSideEffects()) { break }
+        if let Operation.Load { offset: other, isVolatile: kept, .. } = near.operation {
+          if (kept || function.operandsOf(id)[0] != address || !near.kind.equals(Kind.integer(64))) { continue }
+          if (other != offset + 8 && offset != other + 8) { continue }
+          *lane = offset > other ? 1 : 0
+          var one: [1]u64 = { address }
+          const load = Operation.Load { .offset = offset > other ? other : offset, .alignment = 1, .isVolatile = false }
+          const loaded = try function.insertInstruction(inst.block, i < at ? i : at, load, four(), one[..], inst.place)
+          function.markNonTrappingLoad(function.producerOf(loaded))
+          function.markNonTrappingLoad(from)
+          function.markNonTrappingLoad(id)
+          try known.push(WordIn { value, loaded, *lane })
+          try known.push(WordIn { near.result, loaded, 1 - *lane })
+          return .Ok(loaded)
+        }
+      }
+    }
+  }
+  return .Ok(none())
+}
+
+/// Takes the lanes of vectors apart and puts them together again with shuffles where words did it,
+/// as a transpose of four vectors does: the lower halves of four words in one vector and their upper
+/// halves in another. Answers whether it changed any.
+pub fn transposeWords(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  var changed = false
+  var found = Vec<Gathered>.new(function.allocator())
+  var known = Vec<WordIn>.new(function.allocator())
+  for (var b: usize = 0; b < function.blockCount(); b++) {
+    found.clear()
+    known.clear()
+    var before = NO_INDEX
+    for (var i: usize = 0; i < function.block(b).instructions.len(); i++) {
+      const id = function.block(b).instructions.asSlice()[i]
+      const inst = function.instructionRef(id)
+      if (inst.removed) { continue }
+      const isStore = match inst.operation { Operation.Store { .. } => true, _ => false }
+      const isInsert = match inst.operation { Operation.Insert => true, _ => false }
+      if (isStore || isInsert) {
+        const one = gatheredBy(function, id, before)
+        if (one.instruction != NO_INDEX) {
+          try found.push(one)
+          before = NO_INDEX
+          continue
+        }
+      }
+      if (isStore) { before = id }
+      else if (inst.operation.hasSideEffects()) { before = NO_INDEX }
+      else if let Operation.Load { .. } = inst.operation { before = NO_INDEX }
+    }
+    for (var i: usize = 0; i < found.len(); i++) {
+      const here = found.asSlice()[i]
+      if (here.isDone) { continue }
+      for (var j = i + 1; j < found.len(); j++) {
+        const there = found.asSlice()[j]
+        if (there.isDone || there.upper == here.upper || there.words[0] != here.words[0] || there.words[1] != here.words[1]
+          || there.words[2] != here.words[2] || there.words[3] != here.words[3]) { continue }
+        var vectors: [4]u64 = {}
+        var lanes: [4]u64 = {}
+        var isWhole = true
+        for (var k: usize = 0; k < 4 && isWhole; k++) {
+          var lane = 0u64
+          vectors[k] = try vectorWith(function, here.words[k], &mut known, &mut lane)
+          lanes[k] = lane
+          isWhole = vectors[k] != none()
+        }
+        if (!known.isEmpty()) { changed = true }
+        if (!isWhole) { break }
+        const place = function.instructionRef(here.instruction).place
+        var at = positionIn(function, b, here.instruction)
+        var pairs: [2]u64 = {}
+        for (var k: usize = 0; k < 2; k++) {
+          const low = 2 * lanes[2 * k]
+          const high = 4 + 2 * lanes[2 * k + 1]
+          var mask: [4]u64 = { low, low + 1, high, high + 1 }
+          const join = try function.shuffleOperation(mask[..])
+          var two: [2]u64 = { vectors[2 * k], vectors[2 * k + 1] }
+          pairs[k] = try function.insertInstruction(b, at, join, four(), two[..], place)
+          at += 1
+        }
+        for (var k: usize = 0; k < 2; k++) {
+          const target = k == 0 ? here : there
+          const odd: u64 = target.upper ? 1 : 0
+          var mask: [4]u64 = { odd, 2 + odd, 4 + odd, 6 + odd }
+          const take = try function.shuffleOperation(mask[..])
+          var whole = try function.insertInstruction(b, at, take, four(), pairs[..], place)
+          at += 1
+          const id = target.instruction
+          if let Operation.Store { offset, .. } = function.instructionRef(id).operation {
+            const address = function.operandsOf(id)[1]
+            const store = Operation.Store { .offset = offset - 8, .alignment = 1, .isVolatile = false }
+            var two: [2]u64 = { whole, address }
+            const where = positionIn(function, b, id)
+            _ = try function.insertInstruction(b, where, store, Kind.unit(), two[..], place)
+            function.remove(target.before)
+          } else {
+            var added = 0usize
+            whole = try converted(function, b, at, &mut added, whole, carried(), place)
+            at += added
+            const result = function.instructionRef(id).result
+            _ = try function.replaceAllUses(result, whole)
+          }
+          function.remove(id)
+        }
+        found.asMutSlice()[i].isDone = true
+        found.asMutSlice()[j].isDone = true
+        break
+      }
+    }
+  }
+  if (changed) { function.sweep() }
+  return .Ok(changed)
+}
+
+// The inserts that end with `id` and give every lane of a vector of four `f32`: the values, in
+// `lanes`, and the first of the inserts. `NO_INDEX` when some lane comes from the vector under them.
+fn runOf(function: &SsaFunction, id: usize, lanes: &mut [4]u64) -> usize {
+  for (var i: usize = 0; i < 4; i++) { lanes[i] = none() }
+  var at = id
+  for (var steps: usize = 0; steps < 8; steps++) {
+    if let Operation.Insert = function.instructionRef(at).operation {} else { return NO_INDEX }
+    const ops = function.operandsOf(at)
+    if (!function.isBits(ops[2]) || function.constantOf(ops[2]).low >= 4) { return NO_INDEX }
+    const lane = @cast<usize>(function.constantOf(ops[2]).low)
+    if (lanes[lane] == none()) { lanes[lane] = ops[1] }
+    if (lanes[0] != none() && lanes[1] != none() && lanes[2] != none() && lanes[3] != none()) { return at }
+    at = function.producerOf(ops[0])
+    if (at == NO_INDEX || function.instructionRef(at).removed) { return NO_INDEX }
+  }
+  return NO_INDEX
+}
+
+// Loads the vector that insert `id` finishes whole, where `lanes` are loaded from one place.
+fn loadLanes(function: &mut SsaFunction, id: usize, lanes: &[u64]) -> Result<bool, AllocError> {
+  var loads: [4]usize = {}
+  var address = none()
+  var start = 0u64
+  for (var i: usize = 0; i < 4; i++) {
+    loads[i] = function.producerOf(lanes[i])
+    if (loads[i] == NO_INDEX || function.instructionRef(loads[i]).removed
+      || function.instructionRef(loads[i]).block != function.instructionRef(loads[0]).block) { return .Ok(false) }
+    if let Operation.Load { offset, isVolatile, .. } = function.instructionRef(loads[i]).operation {
+      if (isVolatile) { return .Ok(false) }
+      if (i == 0) {
+        address = function.operandsOf(loads[0])[0]
+        start = offset
+        continue
+      }
+      const here = placeOf(function, address, start)
+      const there = placeOf(function, function.operandsOf(loads[i])[0], offset)
+      if (!here.known || !there.known || here.form != there.form || here.base != there.base
+        || here.offset + 4 * @cast<u64>(i) != there.offset) { return .Ok(false) }
+    } else { return .Ok(false) }
+  }
+  // The whole vector is loaded right after the last lane.
+  const b = function.instructionRef(loads[0]).block
+  const ids = function.block(b).instructions.asSlice()
+  var found = 0usize
+  var place = 0usize
+  for (var i: usize = 0; i < ids.len && found < 4; i++) {
+    if (ids[i] == loads[0] || ids[i] == loads[1] || ids[i] == loads[2] || ids[i] == loads[3]) {
+      found += 1
+      place = i + 1
+    } else if (found != 0 && !function.instructionRef(ids[i]).removed && function.instructionRef(ids[i]).operation.hasSideEffects()) { break }
+  }
+  if (found != 4) { return .Ok(false) }
+  const result = function.instructionRef(id).result
+  var one: [1]u64 = { address }
+  const source = function.instructionRef(loads[0]).place
+  const whole = Operation.Load { .offset = start, .alignment = 1, .isVolatile = false }
+  const loaded = try function.insertInstruction(b, place, whole, four(), one[..], source)
+  _ = try function.replaceAllUses(result, loaded)
+  function.remove(id)
+  for (var i: usize = 0; i < 4; i++) { function.markNonTrappingLoad(loads[i]) }
+  return .Ok(true)
+}
+
+/// Has the vectors of four `f32` that are put together lane by lane start from nothing, rather than
+/// from what their slot held before, and loads one whole where its lanes are loaded from one place,
+/// in one block with nothing written in between. Answers whether it changed any.
+pub fn gatherLanes(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  var changed = false
+  var uses = Vec<usize>.new(function.allocator())
+  const count = function.instructionCount()
+  for (var id: usize = 0; id < count; id++) {
+    const inst = function.instructionRef(id)
+    if (inst.removed || !inst.kind.equals(four())) { continue }
+    if let Operation.Insert = inst.operation {} else { continue }
+    var lanes: [4]u64 = {}
+    const first = runOf(function, id, &mut lanes)
+    if (first == NO_INDEX) { continue }
+    if (try loadLanes(function, id, lanes[..])) {
+      changed = true
+      continue
+    }
+    if (function.isConstant(function.operandsOf(first)[0])) { continue }
+    // Whoever else reads a vector on the way needs its other lanes.
+    if (uses.isEmpty()) { uses = try function.useCounts() }
+    var at = id
+    while (at != first) {
+      at = function.producerOf(function.operandsOf(at)[0])
+      const result = @cast<usize>(function.instructionRef(at).result)
+      if (result >= uses.len() || uses.asSlice()[result] != 1) { break }
+      if (at == first) {
+        const nothing = try function.constant(four(), 0)
+        function.setOperand(first, 0, nothing)
+        changed = true
+      }
+    }
+  }
+  if (changed) { function.sweep() }
+  return .Ok(changed)
+}
+
+// Whether to carry the vectors of `kind` that code computes with. Four `f32` lanes only count for
+// native code (`!moved`), where each lane would otherwise take a register of its own.
+fn computes(kind: Kind, moved: bool) -> bool {
+  return kind.isInteger() || (!moved && kind.isFloat() && kind.bits == 32)
+}
+
 /// Rewrites every access of a slot that vector code computes in, as an access of whole
 /// `<2 x i64>` vectors, when each access is one of its vectors or lies in one as a lane does.
-/// Answers whether it changed any. With `moved`, a vector that is only stored elsewhere counts as
+/// Answers whether it changed any. For LLVM, a vector that is only stored elsewhere counts as
 /// computed with, for code whose calls write such a vector a word at a time, and a slot that is
 /// only accessed whole needs no computing at all.
-pub fn carryVectors(function: &mut SsaFunction, moved: bool) -> Result<bool, AllocError> {
+pub fn carryVectors(function: &mut SsaFunction, whom: CarryFor) -> Result<bool, AllocError> {
+  const moved = whom == CarryFor.Llvm
+  const singles = whom == CarryFor.Neon
   const a = function.allocator()
   const slots = function.slotCount()
   if (slots == 0 || function.hasReturnsTwice()) { return .Ok(false) }
@@ -677,8 +1237,8 @@ pub fn carryVectors(function: &mut SsaFunction, moved: bool) -> Result<bool, All
       if (isVolatile) { slot.bad = true }
       if (!access.kind.equals(carried())) { slot.other = true }
       if let Operation.Load { .. } = inst.operation {
-        if (access.kind.isInteger()) { loadedFrom.asMutSlice()[@cast<usize>(inst.result)] = access.slot }
-      } else if (access.kind.isInteger()) {
+        if (computes(access.kind, moved)) { loadedFrom.asMutSlice()[@cast<usize>(inst.result)] = access.slot }
+      } else if (computes(access.kind, moved)) {
         const value = function.operandsOf(id)[0]
         const producer = function.producerOf(value)
         if (producer != NO_INDEX) {
@@ -699,12 +1259,13 @@ pub fn carryVectors(function: &mut SsaFunction, moved: bool) -> Result<bool, All
       if let Operation.Store { .. } = function.instructionRef(id).operation {
         const value = function.operandsOf(id)[0]
         const producer = function.producerOf(value)
-        if (producer == NO_INDEX || !(isWide(function.kindOf(value)) || function.kindOf(value).equals(Kind.integer(64)))) { continue }
+        if (producer == NO_INDEX || !(isWide(function.kindOf(value)) || function.kindOf(value).equals(Kind.integer(64))
+          || (singles && function.kindOf(value).equals(Kind.floating(32))))) { continue }
         var isVolatile = false
         const to = accessOf(function, id, &mut isVolatile)
-        const lane = wordLane(function, producer)
-        if (!isVolatile && to.slot != NO_INDEX && lane < 2 && to.offset >= 8 * lane) {
-          _ = hold(function, &mut held, to.slot, to.offset - 8 * lane)
+        const start = laneStart(function, producer, singles)
+        if (!isVolatile && to.slot != NO_INDEX && start < 16 && to.offset >= start) {
+          _ = hold(function, &mut held, to.slot, to.offset - start)
           continue
         }
         const from = accessOf(function, producer, &mut isVolatile)
@@ -717,13 +1278,14 @@ pub fn carryVectors(function: &mut SsaFunction, moved: bool) -> Result<bool, All
       const ops = function.operandsOf(id)
       if let Operation.Insert = function.instructionRef(id).operation {
         const producer = function.producerOf(ops[1])
-        if (function.kindOf(ops[0]).equals(carried()) && function.isBits(ops[2]) && producer != NO_INDEX) {
-          const lane = function.constantOf(ops[2]).low
+        const isFour = singles && function.kindOf(ops[0]).equals(four())
+        if ((isFour || function.kindOf(ops[0]).equals(carried())) && function.isBits(ops[2]) && producer != NO_INDEX) {
+          const start = function.constantOf(ops[2]).low * (isFour ? 4u64 : 8u64)
           var isVolatile = false
           const from = accessOf(function, producer, &mut isVolatile)
-          if (!isVolatile && from.slot != NO_INDEX && lane < 2 && from.offset >= 8 * lane) {
+          if (!isVolatile && from.slot != NO_INDEX && start < 16 && from.offset >= start) {
             if let Operation.Load { .. } = function.instructionRef(producer).operation {
-              _ = hold(function, &mut held, from.slot, from.offset - 8 * lane)
+              _ = hold(function, &mut held, from.slot, from.offset - start)
             }
           }
         }
@@ -805,7 +1367,7 @@ pub fn carryVectors(function: &mut SsaFunction, moved: bool) -> Result<bool, All
       const region = regionOf(&held.asSlice()[access.slot], access)
       if (region == NO_INDEX) { continue }
       const at = pos - 1
-      const added = try rewrite(function, b, at, id, access.kind, access.offset - held.asSlice()[access.slot].starts[region])
+      const added = try rewrite(function, b, at, id, access.kind, access.offset - held.asSlice()[access.slot].starts[region], singles)
       pos = at + added + 1
     }
   }
@@ -827,6 +1389,68 @@ fn uncast(function: &SsaFunction, value: u64) -> u64 {
     return at
   }
   return at
+}
+
+/// Has the pairs of `f32` that a call passes a vector in loaded and stored as words, where the only
+/// thing computed from a pair is a word or the pair is only a word seen otherwise. The words of a
+/// vector then join. Answers whether it changed any.
+pub fn takePairsAsWords(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const pair = Kind.vector(Kind.floating(32), 2)
+  const word = Kind.integer(64)
+  // How many uses of each value are casts to a word.
+  var casts = Vec<usize>.new(function.allocator())
+  for (var id: usize = 0; id < function.instructionCount(); id++) {
+    const inst = function.instructionRef(id)
+    if (inst.removed || !inst.kind.equals(word)) { continue }
+    if let Operation.Cast { operation } = inst.operation {
+      const from = function.operandsOf(id)[0]
+      if (operation != Cast.Bitcast || !function.kindOf(from).equals(pair)) { continue }
+      if (casts.isEmpty()) { try casts.pushRepeated(0, function.valueCount()) }
+      casts.asMutSlice()[@cast<usize>(from)] += 1
+    }
+  }
+  var changed = false
+  if (!casts.isEmpty()) {
+    const uses = try function.useCounts()
+    for (var id: usize = 0; id < function.instructionCount(); id++) {
+      const inst = function.instructionRef(id)
+      if (inst.removed || !inst.kind.equals(pair) || @cast<usize>(inst.result) >= casts.len()) { continue }
+      const result = inst.result
+      const count = casts.asSlice()[@cast<usize>(result)]
+      if (count == 0 || uses.asSlice()[@cast<usize>(result)] != count) { continue }
+      if let Operation.Load { isVolatile, .. } = inst.operation {
+        if (isVolatile) { continue }
+        function.setInstructionKind(id, word)
+        changed = true
+      }
+    }
+  }
+  for (var id: usize = 0; id < function.instructionCount(); id++) {
+    const inst = function.instructionRef(id)
+    if (inst.removed) { continue }
+    const ops = function.operandsOf(id)
+    match inst.operation {
+      Operation.Cast { operation } => {
+        if (operation != Cast.Bitcast || !inst.kind.equals(word)) { continue }
+        const result = inst.result
+        const from = uncast(function, ops[0])
+        if (!function.kindOf(from).equals(word)) { continue }
+        _ = try function.replaceAllUses(result, from)
+        function.remove(id)
+        changed = true
+      },
+      Operation.Store { isVolatile, .. } => {
+        if (isVolatile || !function.kindOf(ops[0]).equals(pair)) { continue }
+        const from = uncast(function, ops[0])
+        if (!function.kindOf(from).equals(word)) { continue }
+        function.setOperand(id, 0, from)
+        changed = true
+      },
+      _ => {},
+    }
+  }
+  if (changed) { function.sweep() }
+  return .Ok(changed)
 }
 
 // The vector whose lane `lane`, `bits` wide, the integer `part` is: the vector before its casts,
@@ -885,7 +1509,8 @@ struct Origin {
 fn isWholeVector(kind: Kind) -> bool { return kind.isVector() && kind.isInteger() && kind.storeSize() == 16 }
 
 // Gives a block parameter the kind all its vectors have before a cast to its own, so that neither
-// they nor their uses are cast. Zero has every kind.
+// they nor their uses are cast. A parameter passed on as another has the kind found for it. Zero
+// has every kind.
 fn retypeParameters(function: &mut SsaFunction) -> Result<bool, AllocError> {
   const count = function.blockCount()
   var found = false
@@ -896,24 +1521,37 @@ fn retypeParameters(function: &mut SsaFunction) -> Result<bool, AllocError> {
   if (!found) { return .Ok(false) }
   var origins = Vec<Origin>.new(function.allocator())
   try origins.pushRepeated(Origin { .kind = Kind.unit(), .isKnown = false, .isMixed = false }, function.valueCount())
-  for (var b: usize = 0; b < count; b++) {
-    const edges = function.block(b).edges.asSlice()
-    for (var e: usize = 0; e < edges.len; e++) {
-      const own = function.block(edges[e].block).parameters.asSlice()
-      const passed = edges[e].arguments.asSlice()
-      for (var i: usize = 0; i < passed.len; i++) {
-        if (!isWholeVector(function.kindOf(own[i]))) { continue }
-        const origin = &mut origins.asMutSlice()[@cast<usize>(own[i])]
-        if (function.isBits(passed[i])) {
-          if (function.constantOf(passed[i]).low != 0) { origin.isMixed = true }
-          continue
+  // An origin only goes from unknown to known to mixed, so this ends.
+  for (var isSettled = false; !isSettled;) {
+    isSettled = true
+    for (var b: usize = 0; b < count; b++) {
+      const edges = function.block(b).edges.asSlice()
+      for (var e: usize = 0; e < edges.len; e++) {
+        const own = function.block(edges[e].block).parameters.asSlice()
+        const passed = edges[e].arguments.asSlice()
+        for (var i: usize = 0; i < passed.len; i++) {
+          if (!isWholeVector(function.kindOf(own[i]))) { continue }
+          var origin = origins.asSlice()[@cast<usize>(own[i])]
+          if (origin.isMixed) { continue }
+          const from = uncast(function, passed[i])
+          const kind = function.kindOf(from)
+          if (function.isBits(from)) { origin.isMixed = function.constantOf(from).low != 0 }
+          else if (from == own[i]) { continue }
+          else if (function.value(from).definition == Definition.Parameter && isWholeVector(kind)) {
+            const other = origins.asSlice()[@cast<usize>(from)]
+            if (other.isMixed || origin.isKnown && other.isKnown && !other.kind.equals(origin.kind)) { origin.isMixed = true }
+            else if (other.isKnown && !origin.isKnown) { origin = other }
+            else { continue }
+          } else if (!kind.isVector() || kind.storeSize() != 16 || kind.bits < 8 || origin.isKnown && !origin.kind.equals(kind)) {
+            origin.isMixed = true
+          } else if (!origin.isKnown) {
+            origin.kind = kind
+            origin.isKnown = true
+          } else { continue }
+          if (function.isBits(from) && !origin.isMixed) { continue }
+          origins.asMutSlice()[@cast<usize>(own[i])] = origin
+          isSettled = false
         }
-        const from = uncast(function, passed[i])
-        if (from == own[i]) { continue }
-        const kind = function.kindOf(from)
-        if (!isWholeVector(kind) || origin.isKnown && !origin.kind.equals(kind)) { origin.isMixed = true }
-        origin.kind = kind
-        origin.isKnown = true
       }
     }
   }
@@ -921,29 +1559,36 @@ fn retypeParameters(function: &mut SsaFunction) -> Result<bool, AllocError> {
   for (var b: usize = 0; b < count; b++) {
     for (var i: usize = 0; i < function.block(b).parameters.len(); i++) {
       const value = function.block(b).parameters.asSlice()[i]
-      if (@cast<usize>(value) >= origins.len()) { continue }
-      const origin = origins.asSlice()[@cast<usize>(value)]
+      const origin = &mut origins.asMutSlice()[@cast<usize>(value)]
       const kind = function.kindOf(value)
-      if (!isWholeVector(kind) || !origin.isKnown || origin.isMixed || origin.kind.equals(kind)) { continue }
+      if (!isWholeVector(kind) || !origin.isKnown || origin.isMixed || origin.kind.equals(kind)) {
+        origin.isKnown = false
+        continue
+      }
       var one: [1]u64 = { value }
       const same = try function.insertInstruction(b, 0, Operation.Cast { .operation = Cast.Bitcast }, kind, one[..], 0)
       _ = try function.replaceAllUses(value, same)
       const cast = function.producerOf(same)
       function.setOperand(cast, 0, value)
       function.setValueKind(value, origin.kind)
-      const zero = try function.constant(origin.kind, 0)
-      for (var from: usize = 0; from < count; from++) {
-        for (var e: usize = 0; e < function.block(from).edges.len(); e++) {
-          if (function.block(from).edges.asSlice()[e].block != b) { continue }
-          const was = function.block(from).edges.asSlice()[e].arguments.asSlice()[i]
-          const now = function.isBits(was) ? zero : uncast(function, was)
-          function.setArgument(from, e, i, now)
-        }
-      }
       changed = true
     }
   }
-  return .Ok(changed)
+  if (!changed) { return .Ok(false) }
+  for (var b: usize = 0; b < count; b++) {
+    for (var e: usize = 0; e < function.block(b).edges.len(); e++) {
+      const to = function.block(b).edges.asSlice()[e].block
+      for (var i: usize = 0; i < function.block(to).parameters.len(); i++) {
+        const own = function.block(to).parameters.asSlice()[i]
+        if (!origins.asSlice()[@cast<usize>(own)].isKnown) { continue }
+        const was = uncast(function, function.block(b).edges.asSlice()[e].arguments.asSlice()[i])
+        const kind = function.kindOf(own)
+        const now = function.isBits(was) ? try function.constant(kind, 0) : was
+        function.setArgument(b, e, i, now)
+      }
+    }
+  }
+  return .Ok(true)
 }
 
 // The operands of the only use of a vector sum or shift by a constant; `amount` is that constant.
@@ -1282,7 +1927,7 @@ test "backend.ssa_vector_slots keeps a vector written as words and computed with
     _ = expectOk(f.ret(back))
     _ = expectOk(f.finish())
     expectTrue(usesVectors(&f))
-    expectTrue(expectOk(carryVectors(&mut f, false)) == (variant == 0))
+    expectTrue(expectOk(carryVectors(&mut f, CarryFor.X86)) == (variant == 0))
     expectNone(expectOk(verify.check(a, &f)))
     if (variant == 1) { continue }
     const graph = expectOk(SsaGraph.of(a, &f))
@@ -1348,6 +1993,49 @@ test "backend.ssa_vector_slots folds rebuilt vectors, casts of joins and two mul
   const product = f.operandsOf(f.producerOf(outer[1]))
   expectEqual(uncast(&f, product[0]), joined)
   expectEqual(f.constantOf(product[1]).low, 6u64)
+}
+
+test "backend.ssa_vector_slots gives parameters passed on as others the kind they are computed in" {
+  var a = testAlloc()
+  const pair = carried()
+  for (var variant: usize = 0; variant < 2; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(four())
+    const x = expectOk(f.argument(four()))
+    const other = expectOk(f.argument(pair))
+    const test = expectOk(f.argument(Kind.flag()))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const outer = expectOk(f.addParameter(1, pair))
+    const inner = expectOk(f.addParameter(2, pair))
+    f.startBlock(0)
+    var start: [1]u64 = { variant == 0 ? expectOk(f.cast(Cast.Bitcast, x, pair)) : other }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    var on: [1]u64 = { outer }
+    _ = expectOk(f.jumpWith(2, on[..]))
+    f.startBlock(2)
+    const lanes = expectOk(f.cast(Cast.Bitcast, inner, four()))
+    const sum = expectOk(f.binary(Binary.Add, lanes, x))
+    var next: [1]u64 = { expectOk(f.cast(Cast.Bitcast, sum, pair)) }
+    _ = expectOk(f.branchWith(test, 2, next[..], 3, next[..0]))
+    f.startBlock(3)
+    var again: [1]u64 = { inner }
+    _ = expectOk(f.branchWith(test, 1, again[..], 4, again[..0]))
+    _ = expectOk(f.newBlock())
+    f.startBlock(4)
+    const last = expectOk(f.cast(Cast.Bitcast, outer, four()))
+    _ = expectOk(f.ret(last))
+    _ = expectOk(f.finish())
+    const changed = expectOk(foldVectorParts(&mut f, true))
+    expectNone(expectOk(verify.check(a, &f)))
+    // A vector of another kind on one way in leaves both as they were.
+    expectTrue(changed == (variant == 0))
+    expectTrue(f.kindOf(outer).equals(variant == 0 ? four() : pair))
+    expectTrue(f.kindOf(inner).equals(variant == 0 ? four() : pair))
+    if (variant == 0) {
+      expectEqual(uncast(&f, f.block(1).edges.asSlice()[0].arguments.asSlice()[0]), outer)
+    }
+  }
 }
 
 test "backend.ssa_vector_slots takes the top byte of widened pixels from the pixels widened" {
@@ -1482,9 +2170,198 @@ test "backend.ssa_vector_slots writes a slot whole that a call's two results fil
   const doubled = expectOk(f.binary(Binary.Add, whole, whole))
   _ = expectOk(f.ret(doubled))
   _ = expectOk(f.finish())
-  expectTrue(expectOk(carryVectors(&mut f, false)))
+  expectTrue(expectOk(carryVectors(&mut f, CarryFor.X86)))
   expectNone(expectOk(verify.check(a, &f)))
   var words = 0usize
   expectEqual(storesOf(&f, &mut words), 1usize)
   expectEqual(words, 0usize)
+}
+
+test "backend.ssa_vector_slots loads both words of a vector at once" {
+  var a = testAlloc()
+  // 1: something is written between the loads. 2: they are not neighbours.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(carried())
+    const from = expectOk(f.argument(Kind.address(64)))
+    const other = expectOk(f.argument(Kind.address(64)))
+    const start = expectOk(f.newBlock())
+    const next = expectOk(f.newBlock())
+    f.startBlock(start)
+    const at0 = expectOk(f.integer(32, 0))
+    const at1 = expectOk(f.integer(32, 1))
+    const low = expectOk(f.load(Kind.integer(64), from, 8, 8))
+    if (variant == 1) { _ = expectOk(f.store(low, other, 0, 8)) }
+    const high = expectOk(f.load(Kind.integer(64), from, variant == 2 ? 24 : 16, 8))
+    _ = expectOk(f.jump(next))
+    f.startBlock(next)
+    const nothing = expectOk(f.constant(carried(), 0))
+    const half = expectOk(f.insertElement(nothing, low, at0))
+    const whole = expectOk(f.insertElement(half, high, at1))
+    _ = expectOk(f.ret(whole))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(loadWhole(&mut f)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    const value = f.block(next).value
+    if (variant == 0) {
+      if let Operation.Load { offset, .. } = f.instructionRef(f.producerOf(value)).operation { expectEqual(offset, 8u64) }
+      else { expectTrue(false) }
+    } else { expectTrue(value == whole) }
+  }
+}
+
+test "backend.ssa_vector_slots loads and stores pairs of singles as the words they are used as" {
+  var a = testAlloc()
+  const pair = Kind.vector(Kind.floating(32), 2)
+  // 1: the pair is also computed with.
+  for (var variant = 0usize; variant < 2; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const to = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const seen = expectOk(f.load(pair, from, 0, 4))
+    const word = expectOk(f.cast(Cast.Bitcast, seen, Kind.integer(64)))
+    const back = expectOk(f.cast(Cast.Bitcast, word, pair))
+    _ = expectOk(f.store(back, to, 0, 4))
+    if (variant == 1) {
+      const sum = expectOk(f.binary(Binary.Add, seen, seen))
+      _ = expectOk(f.store(sum, to, 8, 4))
+    }
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(takePairsAsWords(&mut f)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(f.kindOf(seen).equals(variant == 0 ? Kind.integer(64) : pair))
+  }
+}
+
+test "backend.ssa_vector_slots turns the halves of four words with shuffles" {
+  var a = testAlloc()
+  const word = Kind.integer(64)
+  // 1: something is written between the two loads of a row. 2: one half comes from another word.
+  // 3: the halves are stored instead of put into a vector.
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const to = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    var rows: [4]u64 = {}
+    for (var i: usize = 0; i < 4; i++) {
+      rows[i] = expectOk(f.load(word, from, @cast<u64>(32 * i), 4))
+      if (variant == 1) { _ = expectOk(f.store(rows[i], to, 64, 4)) }
+      _ = expectOk(f.load(word, from, @cast<u64>(32 * i + 8), 4))
+    }
+    const by = expectOk(f.integer(64, 32))
+    const above = expectOk(f.integer(64, 0xffffffff00000000))
+    for (var upper: usize = 0; upper < 2; upper++) {
+      var halves: [2]u64 = {}
+      for (var i: usize = 0; i < 2; i++) {
+        const low = rows[2 * i]
+        const high = variant == 2 && upper == 1 ? rows[0] : rows[2 * i + 1]
+        if (upper == 0) {
+          const cut = expectOk(f.cast(Cast.Trunc, low, Kind.integer(32)))
+          const below = expectOk(f.cast(Cast.ZExt, cut, word))
+          const other = expectOk(f.cast(Cast.Trunc, high, Kind.integer(32)))
+          const wide = expectOk(f.cast(Cast.ZExt, other, word))
+          const moved = expectOk(f.binary(Binary.Shl, wide, by))
+          halves[i] = expectOk(f.binary(Binary.Or, moved, below))
+        } else {
+          const below = expectOk(f.binary(Binary.LShr, low, by))
+          const kept = expectOk(f.binary(Binary.And, high, above))
+          halves[i] = expectOk(f.binary(Binary.Or, below, kept))
+        }
+      }
+      const at = @cast<u64>(16 * upper)
+      if (variant == 3) {
+        _ = expectOk(f.store(halves[0], to, at, 4))
+        _ = expectOk(f.store(halves[1], to, at + 8, 4))
+      } else {
+        const nothing = expectOk(f.constant(carried(), 0))
+        const first = expectOk(f.integer(32, 0))
+        const second = expectOk(f.integer(32, 1))
+        const half = expectOk(f.insertElement(nothing, halves[0], first))
+        const whole = expectOk(f.insertElement(half, halves[1], second))
+        _ = expectOk(f.store(whole, to, at, 4))
+      }
+    }
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    const changed = expectOk(transposeWords(&mut f))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(changed == (variant == 0 || variant == 3))
+    var shuffles = 0usize
+    var words = 0usize
+    for (var i: usize = 0; i < f.instructionCount(); i++) {
+      if (f.instructionRef(i).removed) { continue }
+      if let Operation.Shuffle { start, count } = f.instructionRef(i).operation {
+        const mask = f.immediatesAt(start, count)
+        // Two put the words side by side, one takes the even lanes and one the odd ones.
+        const want: [4][4]u64 = { { 0, 1, 4, 5 }, { 0, 1, 4, 5 }, { 0, 2, 4, 6 }, { 1, 3, 5, 7 } }
+        for (var k: usize = 0; k < 4; k++) { expectEqual(mask[k], want[shuffles][k]) }
+        shuffles += 1
+      }
+    }
+    expectEqual(shuffles, variant == 0 || variant == 3 ? 4usize : 0usize)
+    if (variant == 3) {
+      expectEqual(storesOf(&f, &mut words), 2usize)
+      expectEqual(words, 0usize)
+    }
+  }
+}
+
+test "backend.ssa_vector_slots carries four singles of a loop in one parameter" {
+  var a = testAlloc()
+  const single = Kind.floating(32)
+  // 1: one lane goes round in another one's place.
+  for (var variant = 0usize; variant < 2; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const turns = expectOk(f.argument(Kind.integer(64)))
+    const start = expectOk(f.newBlock())
+    const body = expectOk(f.newBlock())
+    const end = expectOk(f.newBlock())
+    var lanes: [4]u64 = {}
+    var held: [5]u64 = {}
+    for (var i: usize = 0; i < 4; i++) { held[i] = expectOk(f.addParameter(body, single)) }
+    held[4] = expectOk(f.addParameter(body, Kind.integer(64)))
+    f.startBlock(start)
+    const whole = expectOk(f.load(four(), from, 0, 4))
+    var given: [5]u64 = {}
+    for (var i: usize = 0; i < 4; i++) {
+      const at = expectOk(f.integer(32, @cast<u64>(i)))
+      given[i] = expectOk(f.extractElement(whole, at))
+    }
+    given[4] = turns
+    _ = expectOk(f.jumpWith(body, given[..]))
+    f.startBlock(body)
+    var vector = expectOk(f.constant(four(), 0))
+    for (var i: usize = 0; i < 4; i++) {
+      const at = expectOk(f.integer(32, @cast<u64>(i)))
+      vector = expectOk(f.insertElement(vector, held[i], at))
+    }
+    const sum = expectOk(f.binary(Binary.Add, vector, vector))
+    _ = expectOk(f.store(sum, from, 0, 4))
+    for (var i: usize = 0; i < 4; i++) {
+      const at = expectOk(f.integer(32, @cast<u64>(variant == 1 ? 3 - i : i)))
+      lanes[i] = expectOk(f.extractElement(sum, at))
+      given[i] = lanes[i]
+    }
+    const one = expectOk(f.integer(64, 1))
+    given[4] = expectOk(f.binary(Binary.Sub, held[4], one))
+    const zero = expectOk(f.integer(64, 0))
+    const more = expectOk(f.compare(Predicate.Ne, given[4], zero))
+    _ = expectOk(f.branchWith(more, body, given[..], end, given[..0]))
+    f.startBlock(end)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    const changed = expectOk(joinLanes(&mut f))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (variant == 0) { expectTrue(changed) }
+    if (changed) {
+      expectEqual(f.block(body).parameters.len(), 2usize)
+      expectTrue(f.kindOf(f.block(body).parameters.asSlice()[1]).equals(four()))
+    }
+  }
 }
