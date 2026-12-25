@@ -171,7 +171,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it
 - addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
-A plain `enum`, one without payloads, may hold any value of its integer type. A contract about its number can fail with a value that has no name.
+A plain `enum`, one without payloads, may hold any value of its integer type. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag. A contract about its number can fail with a value that has no name.
 
 ## Calls
 
