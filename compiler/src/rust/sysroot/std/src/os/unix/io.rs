@@ -3,6 +3,7 @@ use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 
 use crate::ffi::c_int;
+use crate::io::{IoSlice, IoSliceMut};
 use crate::sys::unix;
 
 pub type RawFd = c_int;
@@ -102,6 +103,23 @@ impl IntoRawFd for OwnedFd {
 /// Writes to an open file.
 pub(crate) fn write_fd(fd: RawFd, buf: &[u8]) -> crate::io::Result<usize> {
     let n = unsafe { unix::write(fd, buf.as_ptr() as *const crate::ffi::c_void, buf.len()) };
+    if n < 0 { Err(crate::io::Error::last_os_error()) } else { Ok(n as usize) }
+}
+
+/// The most buffers that the system takes in one call.
+const MAX_BUFS: usize = 1024;
+
+/// Reads into several buffers. An `IoSliceMut` has the layout of the system's `iovec`.
+pub(crate) fn read_vectored_fd(fd: RawFd, bufs: &mut [IoSliceMut<'_>]) -> crate::io::Result<usize> {
+    let count = bufs.len().min(MAX_BUFS) as crate::ffi::c_int;
+    let n = unsafe { unix::readv(fd, bufs.as_ptr() as *const crate::ffi::c_void, count) };
+    if n < 0 { Err(crate::io::Error::last_os_error()) } else { Ok(n as usize) }
+}
+
+/// Writes several buffers. An `IoSlice` has the layout of the system's `iovec`.
+pub(crate) fn write_vectored_fd(fd: RawFd, bufs: &[IoSlice<'_>]) -> crate::io::Result<usize> {
+    let count = bufs.len().min(MAX_BUFS) as crate::ffi::c_int;
+    let n = unsafe { unix::writev(fd, bufs.as_ptr() as *const crate::ffi::c_void, count) };
     if n < 0 { Err(crate::io::Error::last_os_error()) } else { Ok(n as usize) }
 }
 

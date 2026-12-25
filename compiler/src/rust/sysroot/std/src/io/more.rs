@@ -82,6 +82,15 @@ impl Write for VecDeque<u8> {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<()> {
         Ok(())
@@ -138,6 +147,15 @@ impl<const N: usize> Write for Cursor<[u8; N]> {
         let n = Write::write(&mut &mut self.get_mut()[start..], buf)?;
         self.set_position(at + n as u64);
         Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]

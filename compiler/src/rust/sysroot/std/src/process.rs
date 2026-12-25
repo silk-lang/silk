@@ -8,7 +8,7 @@ use core::mem::ManuallyDrop;
 use core::ptr;
 
 use crate::ffi::{c_char, c_int, c_void, CStr, CString, OsStr, OsString};
-use crate::io::{self, Error, ErrorKind, Read, Result, Write};
+use crate::io::{self, Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Write};
 use crate::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::Path;
 use crate::sys::unix;
@@ -367,6 +367,15 @@ impl Write for ChildStdin {
         }
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::os::unix::io::write_vectored_fd(self.fd, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
@@ -375,6 +384,15 @@ impl Write for ChildStdin {
 impl Write for &ChildStdin {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         crate::os::unix::io::write_fd(self.fd, buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::os::unix::io::write_vectored_fd(self.fd, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -433,6 +451,10 @@ impl Read for ChildStdout {
             Ok(n as usize)
         }
     }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        crate::os::unix::io::read_vectored_fd(self.fd, bufs)
+    }
 }
 
 impl Drop for ChildStdout {
@@ -485,6 +507,10 @@ impl Read for ChildStderr {
         } else {
             Ok(n as usize)
         }
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        crate::os::unix::io::read_vectored_fd(self.fd, bufs)
     }
 }
 
