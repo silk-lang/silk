@@ -43,7 +43,7 @@ Clauses follow the header. There can be several of a kind, but only one `decreas
 
 ### Results and old values
 
-`old(e)` in an `ensures` is the value of `e` on entry. A variant pattern covers one outcome of a `Result`, an `Option` or another tagged enum. A variant with named fields needs a `match` in the condition: `ensures { match &result { .Box { w } => *w == 3, _ => true } }`.
+`old(e)` in an `ensures` is the value of `e` on entry, so `e` cannot use a name that the clause binds around it. A variant pattern covers one outcome of a `Result`, an `Option` or another tagged enum. A variant with named fields needs a `match` in the condition: `ensures { match &result { .Box { w } => *w == 3, _ => true } }`.
 
 ```silk
 enum ParseError { Empty, NotADigit }
@@ -137,7 +137,7 @@ read.silk:4:21: error: this index is out of bounds
 | --- | --- |
 | `proved` | Kept by every call that satisfies the `requires` |
 | `partial` | Kept by every call that returns. A loop has no `decreases`, or a function can call itself, directly or through others, or a call through an interface or a function pointer can lead to code like that |
-| `conditional` | Proved, but from another contract that is not proved. The message names it |
+| `conditional` | Proved, but from another contract that is not proved, or with a call that can mean a function whose `requires` nothing checks there. The message names it |
 | `unknown` | Not decided. The message says why |
 | `failed` | Broken. The inputs in the message were run through the function to confirm it |
 | `not checked` | Nothing in the program gives a generic function its types, or implements the interface method |
@@ -159,7 +159,7 @@ A proof is about the program as the compiler lowers it, before optimization. It 
 
 - **Raw pointers are valid.** They point at values of the type that they are read as. `unsafe` says so, and dangling pointers, an index past the end of raw memory or a `u8` from outside that is read as a `bool` are not found. Two raw pointers may point to the same place, but a distance added to one stays in the object that it points into. A pointer that the program compares with null must not be null where it is used.
 - **References obey the borrow checker.** An exclusive reference points at memory that no other parameter and no unknown code can reach. A raw pointer stored in that memory is taken to point elsewhere, not back into it. `unsafe` code that breaks this breaks the proof. A reference points at a whole value, and a slice at as many elements as its `len` says, also when `unsafe` code made it. An empty slice can point anywhere, and a reference to a field of a packed struct need not be aligned. An `AllocRef` hides such an alias: it keeps the address of its allocator, and the borrow checker does not know. So a contract must not take an exclusive reference to an allocator next to a container that uses it.
-- **Unknown code returns and respects its types.** This covers `extern` functions, C headers, and function pointers and interface methods whose code is not known. Such a call can give back any value and change any memory it can reach. An allocator call is one of them, so an allocation may fail in every proof. Where the proof cannot tell which code an interface method without a contract or a function pointer leads to, it looks through the candidates in the project for loops and for calls that lead back, and is `partial` if there are any. It does not see a panic in them, and it does not look at the candidates in the standard library. For a function pointer the candidates are the functions whose address is taken in code that some contract reaches, so what a `main` without a contract passes is not one. A contract on the method covers all of this.
+- **Unknown code returns and respects its types.** This covers `extern` functions, C headers, and function pointers and interface methods whose code is not known. Such a call can give back any value and change any memory it can reach. An allocator call is one of them, so an allocation may fail in every proof. Where the proof cannot tell which code an interface method without a contract or a function pointer leads to, it looks through the candidates in the project for loops and for calls that lead back, and is `partial` if there are any. It does not see a panic or a broken `requires` in them, and it does not look at the candidates in the standard library. If a candidate has a `requires` of its own, nothing shows that the call keeps it, so the contract is `conditional` and the report names the candidate. For a function pointer the candidates are the functions whose address is taken in code that some contract reaches, so what a `main` without a contract passes is not one. A contract on the method covers all of this.
 - **There is one thread and enough stack.** Atomic values count as unknown.
 
 These are not modeled. A contract that depends on one is `unknown`:
@@ -271,7 +271,7 @@ source.silk:18:1: error: `source.readTwice` relies on the contract of `source.So
 2 contracts: 1 conditional, 1 failed (1.8 ms)
 ```
 
-The default methods of an ambient interface have to keep its contracts as well. If no type of the program implements the method, its contract is `not checked` and its users are `conditional`. A method can have a contract only if the interface works behind `dyn` and the receiver is `&Self` or `&mut Self`. An implementation can have a contract of its own for direct calls. If its `requires` asks for more than the interface does, that is not reported.
+The default methods of an ambient interface have to keep its contracts as well. If no type of the program implements the method, its contract is `not checked` and its users are `conditional`. A method can have a contract only if the interface works behind `dyn` and the receiver is `&Self` or `&mut Self`. An implementation can have a contract of its own for direct calls. If its `requires` asks for more than the interface does, that is not reported, unless the method of the interface has no contract at all: then a call through the interface is `conditional`. A call that the type or a generic bound resolves goes to the implementation. Its body or its own contract decides there, and the `requires` of the interface is not checked.
 
 ## Help a proof
 
@@ -305,7 +305,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 | `--filter <text>` | Only contracts whose name, such as `main.twice`, contains the text |
 | `--budget <n>` | Units of solver work for one question, 400000 by default. One contract may use twice the default, or `n` if that is more |
 | `--timings` | Print the time of each phase and contract, and which proofs came from the cache |
-| `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2. A run over several targets makes a directory for each one in `<dir>` |
+| `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2. A run over several targets makes a directory for each one in `<dir>`, and a run over the members of a workspace one for each member |
 | `--no-cache` | Prove everything again |
 | `-j <n>` | Limit parallel work |
 
