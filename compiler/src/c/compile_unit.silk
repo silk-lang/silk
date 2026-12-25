@@ -188,18 +188,21 @@ import driver.macho_link as macho_link
 import driver.macho_link { LinkOptions as MachOLinkOptions }
 import driver.macho_resolve as macho_resolve
 import driver.native_link_input { LinkMode, NativeLinkInput }
+import driver.spare_cores { threadsFor }
+import driver.worker_group { WorkerContext, runWorkers }
 import semantic.content_hash { ContentHash, Stream }
 import semantic.ctarget { CTarget }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import semantic.target { Id }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
-import std.collections.slice { reverse }
+import std.collections.slice { reverse, sortBy }
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { Ordering as SortOrder, replace }
 import std.proc { Command }
+import std.sync.atomic { AtomicUsize, Ordering }
 test import backend.ssa_function { expectTrue as ssaExpectTrue, expectFalse as ssaExpectFalse }
 test import std.testing {
   expectEqual,
@@ -1401,6 +1404,8 @@ pub struct UnitCodegenConfig {
   pub x86Features: u64,
   /// False with `-ffreestanding`, where the AVX state may not be saved across contexts.
   pub hosted: bool,
+  /// How many threads one unit may use. More than one needs an allocator that threads can share.
+  pub maxThreads: usize,
 }
 
 impl UnitCodegenConfig {
@@ -1418,6 +1423,7 @@ impl UnitCodegenConfig {
       .emitDebug = false,
       .x86Features = 0,
       .hosted = true,
+      .maxThreads = 1,
     }
     return cfg
   }
@@ -1440,6 +1446,7 @@ impl UnitCodegenConfig {
       .emitDebug = false,
       .x86Features = 0,
       .hosted = true,
+      .maxThreads = 1,
     }
     return cfg
   }
@@ -2655,6 +2662,189 @@ pub fn replaceFunction(a: AllocRef, unit: &mut CompiledUnit, at: usize, code: &[
   return .Ok(true)
 }
 
+// A function whose code is still to be made or placed. They wait for each other in the order of the unit.
+owned struct CodeJob {
+  // The function is left out, and only its constants stay.
+  onlyObjects: bool,
+  function: SsaFunction,
+  symbol: ByteBuf,
+  exported: ByteBuf,
+  objects: Vec<CDataObject>,
+  // Constants of other functions that it reads, and which of the file's constants it can reach.
+  inherited: Vec<DataObject>,
+  reached: Vec<bool>,
+  passed: PassedOn,
+  passedObjects: Vec<CDataObject>,
+  key: Option<Key128>,
+  // Its code with its objects, once `made`. `encoded` is what the cache is to keep of that.
+  made: bool,
+  cached: bool,
+  refused: bool,
+  a64: A64Fragment,
+  x86: X86Fragment,
+  encoded: ByteBuf,
+  errors: ByteBuf,
+  // What a cached body says of its objects, only when bodies are kept for a replay.
+  templates: Vec<LocalDataTemplate>,
+}
+
+// What the functions of a unit have in common for the last passes.
+struct CodeMaker<'a> {
+  level: Level,
+  emitDebug: bool,
+  isAarch64: bool,
+  isX86Linux: bool,
+  keepTemplates: bool,
+  constants: &'a [DataObject],
+  stable: &'a [ByteBuf],
+}
+
+fn makeCode(a: AllocRef, maker: &CodeMaker, job: &mut CodeJob, skipped: &Skipped) -> Result<bool, AllocError> {
+  const f = &mut job.function
+  var blockTags = Vec<u32>.new(a)
+  if (try ssa_data.desugarIndirectBranch(f, &mut blockTags, maker.level != Level.O0)) {
+    var own = job.objects.asMutSlice()
+    for (var i: usize = 0; i < own.len; i++) {
+      if (ssa_data.desugarDataObjectBlockPointers(&mut own[i].data, blockTags.asSlice())) {
+        _ = try ssa_data.switchOnTableIndex(f, &own[i].data)
+      }
+    }
+  }
+  var localRo = maker.level != Level.O0 ? try collectLocalRoObjects(a, job.objects.asSlice()) : Vec<DataObject>.new(a)
+  while (job.inherited.len() > 0) {
+    if let .Some(table) = job.inherited.pop() { try localRo.push(table) }
+  }
+  var readable = Vec<DataObject>.new(a)
+  for (var i: usize = 0; i < job.reached.len(); i++) {
+    if (job.reached.asSlice()[i]) { try readable.push(try copyDataObject(a, &maker.constants[i])) }
+  }
+  var tables = Vec<DataObject>.new(a)
+  _ = try ssa_pipeline.prepareWithTables(f, maker.level, skipped, false, false, readable.asSlice(), localRo.asSlice(),
+    maker.isAarch64 ? SsaTarget.Neon : maker.isX86Linux ? SsaTarget.X86 : SsaTarget.Generic, .Some(&mut tables))
+  if (try reuseConstPointers(f, maker.stable)) { _ = try ssa_verification.verify(a, f, "C const pointer reuse") }
+  if (maker.isX86Linux && !maker.emitDebug && maker.level == Level.O2) { _ = try ssa_threading.threadDispatch(f) }
+  try addTables(&mut job.objects, &mut tables)
+  var names = LocalNames.new(a)
+  job.refused = !(try emitDirectFunction(a, f, job.symbol.asBytes(), job.exported.asBytes(), job.objects.asSlice(),
+    maker.isAarch64, maker.isX86Linux, maker.level, &mut job.templates, &mut names, &mut job.errors, &mut job.a64, &mut job.x86, maker.keepTemplates))
+  if (!job.refused && Type.isVariant(&job.key, .Some)) {
+    job.encoded = maker.isAarch64 ? try job.a64.encode() : try job.x86.encode()
+  }
+  job.function = try SsaFunction.new(a, "", 64)
+  job.made = true
+  return .Ok(true)
+}
+
+// Adds the code of `job` to the unit. Returns false when there is none.
+fn placeCode(
+  a: AllocRef, job: &mut CodeJob, isAarch64: bool, persist: &mut PersistCache, bodyCache: &mut BodyCacheStore,
+  localSymbols: &mut LocalNames, a64Frag: &mut A64Fragment, x86Frag: &mut X86Fragment, errorDetail: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  var noTemplates = Vec<LocalDataTemplate>.new(a)
+  if (job.onlyObjects) {
+    try emitDirectObjects(a, job.objects.asSlice(), isAarch64, &mut noTemplates, localSymbols, a64Frag, x86Frag, false)
+    return .Ok(true)
+  }
+  if (job.refused) {
+    try errorDetail.pushBytes(job.errors.asBytes())
+    return .Ok(false)
+  }
+  if (job.cached) {
+    bodyCache.bodiesReplayed++
+  } else {
+    if let .Some(id) = job.key { _ = try persist.storeOptimizedBody(id, job.encoded.asBytes()) }
+    bodyCache.bodiesRun++
+    bodyCache.fragmentsEmitted++
+  }
+  // With the function are its own objects and the tables that the passes made for it.
+  if (isAarch64) {
+    for (var i: usize = 0; i < job.a64.objects.len(); i++) { try localSymbols.add(a, job.a64.objects.asSlice()[i].symbol.asBytes()) }
+    try renameA64Symbols(a, &mut job.a64, job.passed.placeholders.asSlice(), job.passed.literals.asSlice())
+  } else {
+    for (var i: usize = 0; i < job.x86.objects.len(); i++) { try localSymbols.add(a, job.x86.objects.asSlice()[i].symbol.asBytes()) }
+    try renameX86Symbols(a, &mut job.x86, job.passed.placeholders.asSlice(), job.passed.literals.asSlice())
+  }
+  try emitDirectObjects(a, job.passedObjects.asSlice(), isAarch64, &mut noTemplates, localSymbols, &mut job.a64, &mut job.x86, false)
+  if (isAarch64) { try appendA64Fragment(a64Frag, replace(&mut job.a64, A64Fragment.new(a))) }
+  else { try appendX86Fragment(x86Frag, replace(&mut job.x86, X86Fragment.new(a))) }
+  return .Ok(true)
+}
+
+// Which job a thread takes next, and how much work it is.
+struct CodeTurn {
+  job: usize,
+  size: usize,
+}
+
+fn largestTurnFirst(left: &CodeTurn, right: &CodeTurn) -> SortOrder {
+  if (left.size != right.size) { return left.size > right.size ? .Less : .Greater }
+  return left.job < right.job ? .Less : left.job > right.job ? .Greater : .Equal
+}
+
+struct CodeQueue<'a> {
+  alloc: AllocRef,
+  maker: *const CodeMaker<'a>,
+  jobs: *CodeJob,
+  turns: *const CodeTurn,
+  count: usize,
+  next: AtomicUsize,
+}
+
+fn runCodeJobs(worker: WorkerContext) -> bool {
+  unsafe {
+    var q = &*@cast<*const CodeQueue<'static>>(worker.context)
+    var skipped = Skipped.none(q.alloc)
+    while (true) {
+      const i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.count) { break }
+      if let .Err(_) = makeCode(q.alloc, &*q.maker, &mut *(q.jobs + (*(q.turns + i)).job), &skipped) { return false }
+    }
+  }
+  return true
+}
+
+// Instructions that take about as long as it takes to start a thread.
+const THREAD_WORK: usize = 512
+
+// How many threads to use for the last passes over `cands`.
+fn threadsWorth(a: AllocRef, cands: &[InlineCandidate], maxThreads: usize) -> usize {
+  if (maxThreads <= 1) { return 1 }
+  var total: usize = 0
+  var most: usize = 0
+  for (var i: usize = 0; i < cands.len; i++) {
+    const size = cands[i].function.heldCount()
+    total += size
+    if (size > most) { most = size }
+  }
+  return total - most < THREAD_WORK ? 1usize : threadsFor(a, maxThreads)
+}
+
+// Makes the code that `jobs` still need on up to `threads` threads if that pays.
+fn makeCodeTogether(a: AllocRef, maker: &CodeMaker, jobs: &mut [CodeJob], threads: usize) -> Result<bool, AllocError> {
+  var turns = Vec<CodeTurn>.new(a)
+  var total: usize = 0
+  var most: usize = 0
+  for (var i: usize = 0; i < jobs.len; i++) {
+    if (jobs[i].made) { continue }
+    const size = jobs[i].function.heldCount()
+    try turns.push(CodeTurn { .job = i, .size = size })
+    total += size
+    if (size > most) { most = size }
+  }
+  if (total - most < THREAD_WORK) { return .Ok(false) }
+  sortBy<CodeTurn>(turns.asMutSlice(), largestTurnFirst)
+  unsafe {
+    var queue: CodeQueue = {
+      .alloc = a, .maker = @cast<*const CodeMaker>(maker), .jobs = jobs.ptr, .turns = turns.asSlice().ptr, .count = turns.len(),
+      .next = AtomicUsize.new(0),
+    }
+    // The largest function takes as long as all the others may.
+    const helpful = (total - most) / most + 2
+    _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runCodeJobs, turns.len(), helpful < threads ? helpful : threads)
+  }
+  return .Ok(true)
+}
+
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
 /// `ssa_inline.inlineModule`, then per function either replays its optimized `BodyCache` entry
 /// (front-end reads + callee digests unchanged) or prepares and emits it; finally folds identical
@@ -3144,6 +3334,12 @@ fn emitUnitWhole(
     && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)
   const sites = splitting ? try callSites(a, cands.asSlice(), candSyms.asSlice(), candIndex.asSlice()) : Vec<usize>.new(a)
   var emitFailed = false
+  var maker: CodeMaker = {
+    .level = cfg.optLevel, .emitDebug = cfg.emitDebug, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
+    .keepTemplates = !bodyCache.discardTemplates, .constants = fileRoObjects, .stable = stable.asSlice(),
+  }
+  var jobs = Vec<CodeJob>.new(a)
+  const threads = isLlvm || !bodyCache.discardTemplates || !(isAarch64 || isX86Linux) ? 1usize : threadsWorth(a, cands.asSlice(), cfg.maxThreads)
   var ci: usize = 0
   while (ci < n) {
     var cand = match cands.pop() {
@@ -3156,7 +3352,31 @@ fn emitUnitWhole(
     }
     if (!omit.isEmpty() && omit.asSlice()[ci]) {
       // Preserve the constants at their original position for inlined users.
-      if (!info.localObjects.isEmpty()) {
+      if (!info.localObjects.isEmpty() && threads > 1) {
+        // They take their turn with the functions that wait for a thread.
+        try jobs.push(CodeJob {
+          .onlyObjects = true,
+          .function = try SsaFunction.new(a, "", 64),
+          .symbol = ByteBuf.new(a),
+          .exported = ByteBuf.new(a),
+          .objects = replace(&mut info.localObjects, Vec<CDataObject>.new(a)),
+          .inherited = Vec<DataObject>.new(a),
+          .reached = Vec<bool>.new(a),
+          .passed = PassedOn {
+            .symbols = Vec<bool>.new(a), .names = Vec<ByteBuf>.new(a), .literals = Vec<ByteBuf>.new(a), .placeholders = Vec<ByteBuf>.new(a)
+          },
+          .passedObjects = Vec<CDataObject>.new(a),
+          .key = .None,
+          .made = true,
+          .cached = false,
+          .refused = false,
+          .a64 = A64Fragment.new(a),
+          .x86 = X86Fragment.new(a),
+          .encoded = ByteBuf.new(a),
+          .errors = ByteBuf.new(a),
+          .templates = Vec<LocalDataTemplate>.new(a),
+        })
+      } else if (!info.localObjects.isEmpty()) {
         var localData = Vec<LocalDataTemplate>.new(a)
         try emitDirectObjects(a, info.localObjects.asSlice(), isAarch64, &mut localData, localSymbols, a64Frag, x86Frag, false)
       }
@@ -3288,6 +3508,8 @@ fn emitUnitWhole(
     // Key the exact input to the remaining passes, after inlining and
     // specialization. Local symbol registration still runs on cache hits.
     var saved = Option<Key128>.None
+    var keptA64 = Option<A64Fragment>.None
+    var keptX86 = Option<X86Fragment>.None
     if (reuse && OC.eligible(&cand.function)) {
       // Hash only after local and imported inlining are both complete.
       var input = seed
@@ -3303,60 +3525,71 @@ fn emitUnitWhole(
         fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes(), info.localObjects.asSlice(), inherited.asSlice())
       if let .Some(id) = saved {
         if let .Some(code) = persist.optimizedBody(id) {
-          // With the function are its own objects and the tables that the passes made for it.
-          if (isAarch64) {
-            var kept = try decodeA64(a, code)
-            for (var j: usize = 0; j < kept.objects.len(); j++) { try localSymbols.add(a, kept.objects.asSlice()[j].symbol.asBytes()) }
-            try renameA64Symbols(a, &mut kept, passed.placeholders.asSlice(), passed.literals.asSlice())
-            try appendA64Fragment(a64Frag, kept)
-          } else {
-            var kept = try decodeX86(a, code)
-            for (var j: usize = 0; j < kept.objects.len(); j++) { try localSymbols.add(a, kept.objects.asSlice()[j].symbol.asBytes()) }
-            try renameX86Symbols(a, &mut kept, passed.placeholders.asSlice(), passed.literals.asSlice())
-            try appendX86Fragment(x86Frag, kept)
-          }
-          var noTemplates = Vec<LocalDataTemplate>.new(a)
-          try emitDirectObjects(a, passedObjects.asSlice(), isAarch64, &mut noTemplates, localSymbols, a64Frag, x86Frag, false)
-          bodyCache.bodiesReplayed++
-          ci++
-          continue
+          if (isAarch64) { keptA64 = .Some(try decodeA64(a, code)) } else { keptX86 = .Some(try decodeX86(a, code)) }
         }
       }
     }
-    var reads = BodyReadSet.empty(a)
-    var key: BodyCacheKey = {}
-    var cached = BodyLookupResult.Miss
-    if (!bodyCache.discardTemplates) {
-      // Reads: everything the front end consulted plus every callee the inliner considered.
-      reads = try collectBodyReads(a, &bodies[bIdx], &bodyRecs[bIdx], &parsed.scope, &declSess.types, idents)
-      if (cfg.enableInline && ci < opt.inlineDecisions.len()) {
-        var calleeReads = opt.inlineDecisions.asSlice()[ci].reads.asSlice()
-        var ri: usize = 0
-        while (ri < calleeReads.len) {
-          var cd = &calleeReads[ri]
-          var baseName = calleeReadName(
-            cd.symbol.asBytes(),
-            candSyms.asSlice(),
-            candIndex.asSlice(),
-            candNames.asSlice(),
-            idents
-          )
-          var readName = cd.sameScc ? (baseName | PRE_DIGEST_FLAG) : baseName
-          var dig: ContentHash = { .high = 0, .low = cd.digest }
-          _ = try reads.recordCallee(readName, cd.defined, dig)
-          ri = ri + 1
-        }
+    const cached = Type.isVariant(&keptA64, .Some) || Type.isVariant(&keptX86, .Some)
+    var job = CodeJob {
+      .onlyObjects = false,
+      .function = replace(&mut cand.function, try SsaFunction.new(a, "", 64)),
+      .symbol = try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()),
+      .exported = try ByteBuf.fromSlice(a, fs.exportedSymbol.asBytes()),
+      .objects = replace(&mut info.localObjects, Vec<CDataObject>.new(a)),
+      .inherited = inherited,
+      .reached = reached,
+      .passed = passed,
+      .passedObjects = passedObjects,
+      .key = saved,
+      .made = cached,
+      .cached = cached,
+      .refused = false,
+      .a64 = match keptA64 { .Some(code) => code, .None => A64Fragment.new(a) },
+      .x86 = match keptX86 { .Some(code) => code, .None => X86Fragment.new(a) },
+      .encoded = ByteBuf.new(a),
+      .errors = ByteBuf.new(a),
+      .templates = Vec<LocalDataTemplate>.new(a),
+    }
+    if (bodyCache.discardTemplates) {
+      if (threads > 1) {
+        try jobs.push(job)
+      } else {
+        // The memory of each function is free again before the next one.
+        if (!job.made) { try makeCode(a, &maker, &mut job, &skipped) }
+        if (!(try placeCode(a, &mut job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, errorDetail))) { emitFailed = true }
       }
+      ci++
+      continue
+    }
+    // Reads: everything the front end consulted plus every callee the inliner considered.
+    var reads = try collectBodyReads(a, &bodies[bIdx], &bodyRecs[bIdx], &parsed.scope, &declSess.types, idents)
+    if (cfg.enableInline && ci < opt.inlineDecisions.len()) {
+      var calleeReads = opt.inlineDecisions.asSlice()[ci].reads.asSlice()
+      var ri: usize = 0
+      while (ri < calleeReads.len) {
+        var cd = &calleeReads[ri]
+        var baseName = calleeReadName(
+          cd.symbol.asBytes(),
+          candSyms.asSlice(),
+          candIndex.asSlice(),
+          candNames.asSlice(),
+          idents
+        )
+        var readName = cd.sameScc ? (baseName | PRE_DIGEST_FLAG) : baseName
+        var dig: ContentHash = { .high = 0, .low = cd.digest }
+        _ = try reads.recordCallee(readName, cd.defined, dig)
+        ri = ri + 1
+      }
+    }
 
-      var constArgHash: u64 = 0
-      if (cfg.enableInline && ci < opt.inlineDecisions.len()) {
-        constArgHash = opt.inlineDecisions.asSlice()[ci].constArgHash
-      }
-      key = optBodyKey(bodyKeys[bIdx], cfg, constArgHash, inherited.asSlice())
-      env.ordinal = bodyRecs[bIdx].ordinal
-      cached = bodyCache.lookup(key, &env)
+    var constArgHash: u64 = 0
+    if (cfg.enableInline && ci < opt.inlineDecisions.len()) {
+      constArgHash = opt.inlineDecisions.asSlice()[ci].constArgHash
     }
-    match cached {
+    const key = optBodyKey(bodyKeys[bIdx], cfg, constArgHash, job.inherited.asSlice())
+    env.ordinal = bodyRecs[bIdx].ordinal
+    const found = bodyCache.lookup(key, &env)
+    match found {
       BodyLookupResult.Hit { entryIdx } => {
         var tmpl = bodyCache.templateAt(entryIdx)
         var locDatas = tmpl.localData.asSlice()
@@ -3372,119 +3605,58 @@ fn emitUnitWhole(
         }
       },
       BodyLookupResult.Miss => {
-        var blockTags = Vec<u32>.new(a)
-        if (try ssa_data.desugarIndirectBranch(&mut cand.function, &mut blockTags, cfg.optLevel != Level.O0)) {
-          var locMut = info.localObjects.asMutSlice()
-          var ldi: usize = 0
-          while (ldi < locMut.len) {
-            if (ssa_data.desugarDataObjectBlockPointers(&mut locMut[ldi].data, blockTags.asSlice())) {
-              _ = try ssa_data.switchOnTableIndex(&mut cand.function, &locMut[ldi].data)
-            }
-            ldi = ldi + 1
-          }
-        }
-        var localRo = (cfg.optLevel != Level.O0)
-        ? try collectLocalRoObjects(a, info.localObjects.asSlice())
-        : Vec<DataObject>.new(a)
-        while (inherited.len() > 0) {
-          if let .Some(table) = inherited.pop() { try localRo.push(table) }
-        }
-        var readable = Vec<DataObject>.new(a)
-        for (var i: usize = 0; i < reached.len(); i++) {
-          if (reached.asSlice()[i]) { try readable.push(try copyDataObject(a, &fileRoObjects[i])) }
-        }
-        var tables = Vec<DataObject>.new(a)
-        _ = try ssa_pipeline.prepareWithTables(
-          &mut cand.function,
-          cfg.optLevel,
-          &skipped,
-          false,
-          false,
-          readable.asSlice(),
-          localRo.asSlice(),
-          isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic, .Some(&mut tables)
-        )
-        if (try reuseConstPointers(&mut cand.function, stable.asSlice())) {
-          _ = try ssa_verification.verify(a, &cand.function, "C const pointer reuse")
-        }
-        if (isX86Linux && !cfg.emitDebug && cfg.optLevel == Level.O2) { _ = try ssa_threading.threadDispatch(&mut cand.function) }
-        try addTables(&mut info.localObjects, &mut tables)
-        var localDataTemplates = Vec<LocalDataTemplate>.new(a)
-        var singleA64 = A64Fragment.new(a)
-        var singleX86 = X86Fragment.new(a)
-        var emitted = try emitDirectFunction(
-          a,
-          &mut cand.function,
-          fs.linkSymbol.asBytes(),
-          fs.exportedSymbol.asBytes(),
-          info.localObjects.asSlice(),
-          isAarch64,
-          isX86Linux,
-          cfg.optLevel,
-          &mut localDataTemplates,
-          localSymbols,
-          errorDetail,
-          &mut singleA64,
-          &mut singleX86,
-          !bodyCache.discardTemplates
-        )
-        if (!emitted) {
+        try makeCode(a, &maker, &mut job, &skipped)
+        if (job.refused) {
+          try errorDetail.pushBytes(job.errors.asBytes())
           emitFailed = true
         } else {
-          if (bodyCache.discardTemplates) {
-            if let .Some(id) = saved {
-              var code = isAarch64 ? try singleA64.encode() : try singleX86.encode()
-              _ = try persist.storeOptimizedBody(id, code.asBytes())
-            }
-            if (isAarch64) {
-              try renameA64Symbols(a, &mut singleA64, passed.placeholders.asSlice(), passed.literals.asSlice())
-            }
-            else {
-              try renameX86Symbols(a, &mut singleX86, passed.placeholders.asSlice(), passed.literals.asSlice())
-            }
-            try emitDirectObjects(a, passedObjects.asSlice(), isAarch64, &mut localDataTemplates, localSymbols, &mut singleA64, &mut singleX86, false)
-            bodyCache.bodiesRun++
-            bodyCache.fragmentsEmitted++
-          } else {
-            var encodedBody = isAarch64 ? try singleA64.encode() : try singleX86.encode()
-            var irSlice = bodies[bIdx].internalRefs.asSlice()
-            var intRefNames = Vec<ByteBuf>.new(a)
-            var iri: usize = 0
-            while (iri < irSlice.len) {
-              try intRefNames.push(try ByteBuf.fromSlice(a, idents.spelling(irSlice[iri].name)))
-              iri = iri + 1
-            }
-            var facts: BodyReconcileFacts = {
-              .funcName = try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()),
-              .isInline = decls[@cast<usize>(bodyRecs[bIdx].declId)].isInline,
-              .hasStaticStorage = fs.binding == SymbolBinding.Local,
-              .hasBlockExterns = bodies[bIdx].blockExterns.len() != 0,
-              .addressTaken = false,
-              .usesModifiableStaticLocal = bodies[bIdx].reconcileFacts.definesModifiableStaticLocal,
-              .usesInternalLinkageRef = irSlice.len > 0,
-              .blockExternDecls = Vec<BlockExternFact>.new(a),
-            }
-            var zeroHash: ContentHash = { .high = 0, .low = 0 }
-            var tmpl: FragmentTemplate = {
-              .codeBytes = encodedBody,
-              .relocs = Vec<TemplateReloc>.new(a),
-              .localData = localDataTemplates,
-              .undefinedRefs = Vec<ByteBuf>.new(a),
-              .internalRefs = intRefNames,
-              .diagnostics = Vec<StoredDiagnostic>.new(a),
-              .debugRows = Vec<TemplateDebugRow>.new(a),
-              .localPlaces = Vec<i32>.new(a),
-              .reconcileFacts = facts,
-              .templateDigest = zeroHash,
-            }
-            _ = try bodyCache.recordCompiled(key, reads, tmpl)
+          var encodedBody = isAarch64 ? try job.a64.encode() : try job.x86.encode()
+          for (var i: usize = 0; i < job.templates.len(); i++) { _ = try localSymbols.add(a, job.templates.asSlice()[i].stem.asBytes()) }
+          var irSlice = bodies[bIdx].internalRefs.asSlice()
+          var intRefNames = Vec<ByteBuf>.new(a)
+          var iri: usize = 0
+          while (iri < irSlice.len) {
+            try intRefNames.push(try ByteBuf.fromSlice(a, idents.spelling(irSlice[iri].name)))
+            iri = iri + 1
           }
-          if (isAarch64) { try appendA64Fragment(a64Frag, singleA64) }
-          else { try appendX86Fragment(x86Frag, singleX86) }
+          var facts: BodyReconcileFacts = {
+            .funcName = try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()),
+            .isInline = decls[@cast<usize>(bodyRecs[bIdx].declId)].isInline,
+            .hasStaticStorage = fs.binding == SymbolBinding.Local,
+            .hasBlockExterns = bodies[bIdx].blockExterns.len() != 0,
+            .addressTaken = false,
+            .usesModifiableStaticLocal = bodies[bIdx].reconcileFacts.definesModifiableStaticLocal,
+            .usesInternalLinkageRef = irSlice.len > 0,
+            .blockExternDecls = Vec<BlockExternFact>.new(a),
+          }
+          var zeroHash: ContentHash = { .high = 0, .low = 0 }
+          var tmpl: FragmentTemplate = {
+            .codeBytes = encodedBody,
+            .relocs = Vec<TemplateReloc>.new(a),
+            .localData = replace(&mut job.templates, Vec<LocalDataTemplate>.new(a)),
+            .undefinedRefs = Vec<ByteBuf>.new(a),
+            .internalRefs = intRefNames,
+            .diagnostics = Vec<StoredDiagnostic>.new(a),
+            .debugRows = Vec<TemplateDebugRow>.new(a),
+            .localPlaces = Vec<i32>.new(a),
+            .reconcileFacts = facts,
+            .templateDigest = zeroHash,
+          }
+          _ = try bodyCache.recordCompiled(key, reads, tmpl)
+          if (isAarch64) { try appendA64Fragment(a64Frag, replace(&mut job.a64, A64Fragment.new(a))) }
+          else { try appendX86Fragment(x86Frag, replace(&mut job.x86, X86Fragment.new(a))) }
         }
       },
     }
     ci = ci + 1
+  }
+  if (!jobs.isEmpty()) {
+    try makeCodeTogether(a, &maker, jobs.asMutSlice(), threads)
+    for (var i: usize = 0; i < jobs.len(); i++) {
+      var job = &mut jobs.asMutSlice()[i]
+      if (!job.made) { try makeCode(a, &maker, job, &skipped) }
+      if (!(try placeCode(a, job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, errorDetail))) { emitFailed = true }
+    }
   }
 
   // 4. LLVM: define the arm64 Annex G division helpers the unit calls but nothing defines.
