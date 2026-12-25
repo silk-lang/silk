@@ -44,6 +44,7 @@ import rust.span { IdentInterner, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, Symbol
 import rust.token as token
 import rust.token { TokenArena, TokenKind, TokenStream, TtKind }
 import rust.traits {
+  BuiltinTraitKind,
   CtorRef,
   GenericParamsInfo,
   ImplInfo,
@@ -122,6 +123,9 @@ pub enum MonoItemKind : u8 {
   CloneShim = 4,
   /// A tuple struct's or tuple variant's constructor used as a function value.
   CtorShim = 5,
+  /// A method of an `Fn` trait in the vtable of a type that is not a closure: takes the address
+  /// of the callable and the arguments, and calls the callable.
+  CallableShim = 6,
 }
 
 /// Canonical, region-erased lookup key for a monomorphized function, drop glue, or shim.
@@ -1807,6 +1811,7 @@ pub fn mangleSymbol(
     MonoItemKind.ClosureOnceShim => { _ = try out.pushStr("_VR_oshim_") },
     MonoItemKind.CloneShim => { _ = try out.pushStr("_VR_clone_") },
     MonoItemKind.CtorShim => { _ = try out.pushStr("_VR_ctor_") },
+    MonoItemKind.CallableShim => { _ = try out.pushStr("_VR_call_") },
   }
   try pushSanitizedIdent(&mut out, crateName)
   try out.push('_')
@@ -2276,7 +2281,7 @@ impl MonoCrate {
     if (inst.bodyId == NO_BODY) {
       return .None
     }
-    if (inst.kind == MonoItemKind.CloneShim || inst.kind == MonoItemKind.CtorShim) {
+    if (inst.kind == MonoItemKind.CloneShim || inst.kind == MonoItemKind.CtorShim || inst.kind == MonoItemKind.CallableShim) {
       return .Some(&self.shimBodies.asSlice()[@cast<usize>(inst.bodyId)])
     }
     return Self.sourceBody(localMir, externMir, inst)
@@ -2838,7 +2843,7 @@ fn evalGenericConstUses(
 }
 
 /// How the function item type of `defId` is instantiated: a constructor has no body of its own.
-fn fnItemKind(traitEnv: &TraitEnv, defId: DefId) -> MonoItemKind {
+pub fn fnItemKind(traitEnv: &TraitEnv, defId: DefId) -> MonoItemKind {
   if let .Some(_) = traitEnv.getFn(defId) { return MonoItemKind.Fn }
   if let .Some(_) = traitEnv.getCtor(defId) { return MonoItemKind.CtorShim }
   return MonoItemKind.Fn
@@ -3520,6 +3525,8 @@ fn enqueueInstance(
     abi = Abi.Rust
   } else if (kind == MonoItemKind.CtorShim) {
     rawName = "ctor_shim"
+  } else if (kind == MonoItemKind.CallableShim) {
+    rawName = "call_shim"
   } else if let .Some(fsig) = traitEnv.getFn(defId) {
     abi = fsig.abi
     isIntrinsic = fsig.abi == Abi.RustIntrinsic
@@ -3762,6 +3769,19 @@ fn enqueueVtable(
       mono.langPanicImplDef,
       interner
     )
+    // A closure's body takes the address and the arguments itself; other callables need a shim.
+    if (types.node(concreteTy).kind != TyKind.Closure && !slotTraitArgs.asSlice()[si].isEmpty()) {
+      if let .Some(decl) = findTraitMethodDecl(traitEnv, slotMethodDefs.asSlice()[si]) {
+        const dk = traitEnv.wellKnown.classify(decl.traitDefId)
+        if (dk == BuiltinTraitKind.Fn || dk == BuiltinTraitKind.FnMut || dk == BuiltinTraitKind.FnOnce) {
+          try methodMonoIds.push(try enqueueInstance(
+            a, mono, MonoItemKind.CallableShim, slotMethodDefs.asSlice()[si], slotTraitArgs.asSlice()[si], concreteTy,
+            types, traitEnv, interner, options
+            ))
+          continue
+        }
+      }
+    }
     var skipSlot = !resolved.defId.isValid()
     if (!skipSlot && !mono.bodyByDef.contains(&resolved.defId)) {
       if let .Some(_) = findTraitMethodDecl(traitEnv, resolved.defId) {
@@ -4466,7 +4486,7 @@ fn enqueueFnPtrTarget(
     _ = try enqueueInstance(a, mono, r.kind, r.defId, r.args, r.selfTy, types, traitEnv, interner, options)
     return .Ok(true)
   }
-  const kind = isClosure ? MonoItemKind.ClosureFnPtrShim : MonoItemKind.Fn
+  const kind = isClosure ? MonoItemKind.ClosureFnPtrShim : fnItemKind(traitEnv, defId)
   _ = try enqueueInstance(a, mono, kind, defId, args, NO_TY, types, traitEnv, interner, options)
   return .Ok(true)
 }
@@ -4523,7 +4543,7 @@ fn enqueueRelocsFromConstVal(
   match cv {
     .FnItem { sym, defId, args, .. } => {
       if (defId.isValid()) {
-        const isCl = *sym == NO_SYMBOL && !hasFnSig(traitEnv, *defId)
+        const isCl = *sym == NO_SYMBOL && !hasFnSig(traitEnv, *defId) && fnItemKind(traitEnv, *defId) == MonoItemKind.Fn
         _ = try enqueueFnPtrTarget(a, mono, isCl, *defId, *args, types, traitEnv, traitSolver, interner, options)
       }
     },
@@ -4783,6 +4803,80 @@ fn buildCtorShim(a: AllocRef, types: &mut TypeArena, ctorDef: DefId, ctor: &Ctor
   return .Ok(body)
 }
 
+/// Builds the body of a [`MonoItemKind.CallableShim`]: `method` of an `Fn` trait for the callable
+/// type `selfTy` and the arguments tuple `traitArgs[0]`.
+fn buildCallableShim(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  interner: &IdentInterner,
+  method: DefId,
+  selfTy: TyId,
+  traitArgs: GenericArgs,
+) -> Result<MirBody, AllocError> {
+  const wk = &traitEnv.wellKnown
+  var params = Vec<TyId>.new(a)
+  {
+    const ga = types.genericArgsSlice(traitArgs)
+    if (ga.len > 0usize && ga[0].kind == GenericArgKind.TypeArg && types.node(ga[0].ty).kind == TyKind.Tuple) {
+      try params.pushSlice(types.tyListSlice(types.node(ga[0].ty).tyList))
+    }
+  }
+  var outSym = NO_SYMBOL
+  if let .Some(tr) = traitEnv.getTrait(wk.traitFnOnce) {
+    for (var i: usize = 0; i < tr.assocItems.len(); i++) {
+      if (tr.assocItems.asSlice()[i].kind == meta.AssocItemKind.AssocType) { outSym = tr.assocItems.asSlice()[i].name }
+    }
+  }
+  var infer = InferTable.new(a)
+  const proj = try traitSolver.projectAssocType(
+    traitEnv, types, &mut infer, 0u32, wk.traitFnOnce, selfTy, traitArgs, outSym, GenericArgs.empty(), 0u32
+  )
+  const rawRet = (proj.normalizedTy != NO_TY) ? proj.normalizedTy : types.tyUnit
+  const retTy = try eraseRegionsInTy(a, types, rawRet)
+
+  var level = BuiltinTraitKind.FnOnce
+  if let .Some(decl) = findTraitMethodDecl(traitEnv, method) { level = wk.classify(decl.traitDefId) }
+  const span = Span.empty()
+  var body = try MirBody.new(a, method, NO_SYMBOL, @cast<u32>(params.len()) + 1u32, false, span)
+  _ = try body.addLocal(retTy, Mutability.Mut, NO_SYMBOL, false, false, span)
+  const refTy = try types.mkRef(REGION_ERASED, selfTy, level == BuiltinTraitKind.Fn ? Mutability.Not : Mutability.Mut)
+  _ = try body.addLocal(refTy, Mutability.Not, NO_SYMBOL, true, false, span)
+  var args = Vec<Operand>.new(a)
+  for (var i: usize = 0; i < params.len(); i++) {
+    const id = try body.addLocal(params.asSlice()[i], Mutability.Not, NO_SYMBOL, true, false, span)
+    try args.push(Operand.Move(Place.fromLocal(id)))
+  }
+  const n = *types.node(selfTy)
+  const inner = try body.makeProjectedPlace(1u32, [1]Projection { Projection.Deref }[0..1])
+  var func = Operand.Copy(Place.fromLocal(1u32))
+  if (n.kind == TyKind.FnDef) {
+    func = Operand.Constant(MirConst.fnItem(selfTy, n.defId, n.args))
+  } else if (n.kind == TyKind.FnPtr || n.kind == TyKind.Ref) {
+    func = Operand.Copy(inner)
+  } else if (level == BuiltinTraitKind.FnOnce) {
+    func = Operand.Move(inner)
+  }
+  const call = TerminatorKind.Call {
+    .func = func, .args = args, .destination = Place.fromLocal(0u32), .target = 1u32,
+    .unwind = UnwindAction.Continue, .cleanupBlock = NO_BB,
+  }
+  _ = try body.addBlock(BasicBlock.new(a, Terminator { .kind = call, .scope = ROOT_SCOPE, .span = span }, false))
+  _ = try body.addBlock(BasicBlock.new(a, Terminator { .kind = TerminatorKind.Return, .scope = ROOT_SCOPE, .span = span }, false))
+  return .Ok(body)
+}
+
+/// `ty` without the outer references of `&&F`, down to one reference: calls look through them.
+pub fn peelToOneRef(types: &TypeArena, ty: TyId) -> TyId {
+  var cur = ty
+  while (cur != NO_TY && types.node(cur).kind == TyKind.Ref && types.node(cur).inner != NO_TY
+    && types.node(types.node(cur).inner).kind == TyKind.Ref) {
+    cur = types.node(cur).inner
+  }
+  return cur
+}
+
 fn expandFnInstance(
   a: AllocRef,
   mono: &mut MonoCrate,
@@ -4995,7 +5089,8 @@ fn expandFnInstance(
         _ = try processOperandWithArg0(
           a, mono, instId, callerArgs, func, arg0Ty, true, types, traitEnv, traitSolver, interner, options
         )
-        const fOpTy = try operandErasedTy(a, body, func, callerArgs, types, traitEnv, traitSolver)
+        const rawFOpTy = try operandErasedTy(a, body, func, callerArgs, types, traitEnv, traitSolver)
+        const fOpTy = peelToOneRef(types, rawFOpTy)
         // A consuming call of a closure whose body borrows it drops the closure after the call, as
         // rustc's `FnOnce::call_once` shim does.
         var consumedTy = NO_TY
@@ -5573,8 +5668,14 @@ pub fn collectMonoCrateWithLazy(
       const curId = @cast<u32>(workIdx)
       const kind = mono.instances.asSlice()[workIdx].kind
       const selfTy = mono.instances.asSlice()[workIdx].selfTy
-      if (kind == MonoItemKind.Fn || kind == MonoItemKind.CloneShim || kind == MonoItemKind.CtorShim) {
+      if (kind == MonoItemKind.Fn || kind == MonoItemKind.CloneShim || kind == MonoItemKind.CtorShim || kind == MonoItemKind.CallableShim) {
         var shim = Option<MirBody>.None
+        if (kind == MonoItemKind.CallableShim) {
+          const inst = mono.instance(curId)
+          shim = .Some(try buildCallableShim(
+            a, &mut typeck.types, &typeck.traitEnv, &mut typeck.traitSolver, interner, inst.defId, selfTy, inst.genericArgs
+            ))
+        }
         if (kind == MonoItemKind.CtorShim) {
           const inst = mono.instance(curId)
           if let .Some(ctor) = typeck.traitEnv.getCtor(inst.defId) {
