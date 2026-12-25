@@ -98,7 +98,7 @@ macro_rules! env {
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {
-        $crate::io::_print($crate::format_args!($($arg)*))
+        { $crate::io::_print($crate::format_args!($($arg)*)); }
     };
 }
 
@@ -108,14 +108,14 @@ macro_rules! println {
         $crate::print!("\n")
     };
     ($($arg:tt)*) => {
-        $crate::io::_print($crate::format_args!("{}\n", $crate::format_args!($($arg)*)))
+        { $crate::io::_print($crate::format_args!("{}\n", $crate::format_args!($($arg)*))); }
     };
 }
 
 #[macro_export]
 macro_rules! eprint {
     ($($arg:tt)*) => {
-        $crate::io::_eprint($crate::format_args!($($arg)*))
+        { $crate::io::_eprint($crate::format_args!($($arg)*)); }
     };
 }
 
@@ -125,7 +125,7 @@ macro_rules! eprintln {
         $crate::eprint!("\n")
     };
     ($($arg:tt)*) => {
-        $crate::io::_eprint($crate::format_args!("{}\n", $crate::format_args!($($arg)*)))
+        { $crate::io::_eprint($crate::format_args!("{}\n", $crate::format_args!($($arg)*))); }
     };
 }
 
