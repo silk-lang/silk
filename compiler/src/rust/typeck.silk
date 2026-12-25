@@ -37,6 +37,7 @@ import rust.types {
   ConstVal,
   ConstValKind,
   DefId,
+  ExistentialPred,
   ExistentialPredKind,
   FloatTy,
   GenericArg,
@@ -1107,9 +1108,36 @@ struct UnsizedCallHint {
   hintTy: TyId,
 }
 
+/// Where a candidate of a method call comes from: an inherent impl, the bounds of a type parameter,
+/// the trait of a trait object, or a trait in scope.
+enum ProbeKind : u8 { Impl, ParamBound, Object, Trait }
+
+/// A method that a call may mean, collected before its `self` type is compared with the receiver.
+struct ProbeCand {
+  kind: ProbeKind,
+  implIdx: u32,
+  traitDefId: DefId,
+  methodDefId: DefId,
+  /// The type parameter or trait object of `ParamBound` and `Object`.
+  selfTy: TyId,
+}
+
+/// The autoderef step and borrow (0 none, 1 `&`, 2 `&mut`) at which a method takes the receiver.
+struct MethodPick {
+  found: bool,
+  /// Several methods apply equally well (E0034).
+  ambiguous: bool,
+  /// The receiver autoderefs to a type that is still unknown.
+  unknownStep: bool,
+  cand: ProbeCand,
+  /// The type of the receiver argument.
+  recvTy: TyId,
+  step: usize,
+  autoref: u8,
+}
+
 owned struct MethodCandResult {
   found: bool,
-  ambiguous: bool,
   traitDefId: DefId,
   implId: u32,
   methodDefId: DefId,
@@ -1128,15 +1156,11 @@ owned struct MethodCandResult {
   vtableId: u32,
   vtableSlot: u32,
   hasSelf: bool,
-  recvTakesRef: bool,
-  /// Another trait in scope has an applicable method of the same name (E0034).
-  multiTrait: bool,
 }
 
 fn emptyMethodCand(a: AllocRef) -> MethodCandResult {
   return MethodCandResult {
     .found = false,
-    .ambiguous = false,
     .traitDefId = DefId.invalid(),
     .implId = NO_TRAIT_IDX,
     .methodDefId = DefId.invalid(),
@@ -1155,8 +1179,6 @@ fn emptyMethodCand(a: AllocRef) -> MethodCandResult {
     .vtableId = NO_TRAIT_IDX,
     .vtableSlot = 0u32,
     .hasSelf = false,
-    .recvTakesRef = true,
-    .multiTrait = false,
   }
 }
 
@@ -13328,155 +13350,31 @@ impl TypeckEngine {
     }
 
     const chain = try self.buildDerefChain(recvResolved, out, ctx)
-    var chosenCi: usize = 0usize
-    var chosenStep = DerefStepInfo {
-      .ty = recvResolved, .derefSteps = 0u32, .usedDerefTrait = false, .isUnsize = false, .derefImplId = NO_TRAIT_IDX, .mutability = Mutability.Not,
+    var privateMethod = DefId.invalid()
+    const pick = try self.pickMethod(chain.asSlice(), method, tfArgs, resMap.traitScopeOf(exprId), resMap, &mut privateMethod, out, ctx)
+    if (pick.ambiguous || pick.unknownStep) {
+      if (pick.ambiguous) {
+        _ = try ctx.emitErr(fnRes, diags, DiagCode.MultipleApplicableItems, span, "multiple applicable items in scope")
+      } else if (!fnRes.hasErrors) {
+        const rSpan = astArena.exprs.asSlice()[@cast<usize>(receiver)].span
+        _ = try ctx.emitErr(fnRes, diags, DiagCode.TypeAnnotationNeeded, rSpan, "type annotations needed")
+      }
+      for (var i: usize = 0; i < argIds.len; i++) {
+        _ = try self.checkExprWithExpected(astArena, argIds[i], NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+      }
+      return .Ok(out.types.tyError)
     }
     var cand = emptyMethodCand(self._alloc)
-
-    // Phase 1: inherent methods & `dyn Trait` vtable dispatch across the deref chain.
-    for (var ci: usize = 0; ci < chain.len(); ci++) {
-      const step = chain.asSlice()[ci]
-      const probe = try self.findInherentMethodCandidateOnStep(step.ty, method, tfArgs, span, out, ctx)
-      if (probe.found) {
-        cand = probe
-        chosenCi = ci
-        chosenStep = step
-        break
-      }
-    }
-    // An inherent method whose `self` is a pointer to `Self` other than a reference
-    // (`self: Pin<&mut Self>`, `self: Rc<Self>`, or one behind a reference, `self: &Rc<Self>`)
-    // takes the receiver at the earlier autoderef step of that type (autoref'd for a reference),
-    // as rustc's probe matches each step against the method's `self` type.
-    if (cand.found && !cand.isTraitMethod && !cand.paramTys.isEmpty() && chosenCi > 0usize) {
-      var selfP = ctx.infer.shallowResolve(&out.types, cand.paramTys.asSlice()[0])
-      if (out.types.node(selfP).kind == TyKind.Ref) {
-        selfP = ctx.infer.shallowResolve(&out.types, out.types.node(selfP).inner)
-      }
-      if (out.types.node(selfP).kind == TyKind.Adt) {
-        const snapSelf = ctx.infer.snapshot()
-        if (try ctx.infer.unify(&out.types, selfP, chosenStep.ty)) {
-          ctx.infer.rollback(snapSelf)
-        } else {
-          ctx.infer.rollback(snapSelf)
-          var matchedStep = false
-          for (var cj: usize = 0; cj < chosenCi; cj++) {
-            const snapStep = ctx.infer.snapshot()
-            if (try ctx.infer.unify(&out.types, selfP, chain.asSlice()[cj].ty)) {
-              chosenCi = cj
-              chosenStep = chain.asSlice()[cj]
-              matchedStep = true
-              break
-            }
-            ctx.infer.rollback(snapStep)
-          }
-          // No step is the `self` type: the method does not apply to this receiver.
-          if (!matchedStep) {
-            cand = emptyMethodCand(self._alloc)
-          }
-        }
-      }
-    }
-    var stepCanMove = Vec<bool>.new(self._alloc)
-    var sawRefPrefix = false
-    for (var ci: usize = 0; ci < chain.len(); ci++) {
-      const step = chain.asSlice()[ci]
-      const copyOk = sawRefPrefix ? (try self.isTyCopy(out, ctx, step.ty)) : true
-      try stepCanMove.push(!sawRefPrefix || copyOk)
-      if (out.types.node(step.ty).kind == TyKind.Ref) {
-        sawRefPrefix = true
-      }
-    }
-    var emptyPreArgs: [0]TyId = {}
-    // Phase 2a: trait methods across the deref chain, preferring direct/reborrowed steps over `&mut (&mut T)`.
-    if (!cand.found) {
-      for (var ci: usize = 0; ci < chain.len(); ci++) {
-        const step = chain.asSlice()[ci]
-        const probe = try self.findTraitMethodCandidateOnStep(
-          step.ty, method, tfArgs, emptyPreArgs[0..0], resMap.traitScopeOf(exprId), span, out, ctx, false, stepCanMove.asSlice()[ci]
-        )
-        if (probe.ambiguous) { break }
-        if (probe.found) {
-          cand = probe
-          chosenCi = ci
-          chosenStep = step
-          break
-        }
-      }
-    }
-    // Phase 2b: fallback allowing `&mut` autoref of an already-ref step (`impl Tr for &mut S`).
-    if (!cand.found) {
-      for (var ci: usize = 0; ci < chain.len(); ci++) {
-        const step = chain.asSlice()[ci]
-        const probe = try self.findTraitMethodCandidateOnStep(
-          step.ty, method, tfArgs, emptyPreArgs[0..0], resMap.traitScopeOf(exprId), span, out, ctx, true, stepCanMove.asSlice()[ci]
-        )
-        if (probe.ambiguous) { break }
-        if (probe.found) {
-          cand = probe
-          chosenCi = ci
-          chosenStep = step
-          break
-        }
-      }
-    }
-    var preArgTys = Vec<TyId>.new(self._alloc)
-    var checkedArgsAlready = false
-    if (!cand.found && argIds.len > 0usize) {
-      for (var i: usize = 0; i < argIds.len; i++) {
-        const gotA = try self.checkExprWithExpected(
-          astArena, argIds[i], NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
-        )
-        try preArgTys.push(gotA)
-      }
-      checkedArgsAlready = true
-      for (var ci: usize = 0; ci < chain.len(); ci++) {
-        const step = chain.asSlice()[ci]
-        const probe = try self.findTraitMethodCandidateOnStep(
-          step.ty, method, tfArgs, preArgTys.asSlice(), resMap.traitScopeOf(exprId), span, out, ctx, false, stepCanMove.asSlice()[ci]
-        )
-        if (probe.found) {
-          cand = probe
-          chosenCi = ci
-          chosenStep = step
-          break
-        }
-      }
-      if (!cand.found) {
-        for (var ci: usize = 0; ci < chain.len(); ci++) {
-          const step = chain.asSlice()[ci]
-          const probe = try self.findTraitMethodCandidateOnStep(
-            step.ty, method, tfArgs, preArgTys.asSlice(), resMap.traitScopeOf(exprId), span, out, ctx, true, stepCanMove.asSlice()[ci]
-          )
-          if (probe.found) {
-            cand = probe
-            chosenCi = ci
-            chosenStep = step
-            break
-          }
-        }
-      }
-    }
+    if (pick.found) { cand = try self.confirmMethod(&pick, method, tfArgs, out, ctx) }
+    const chosenCi = pick.step
 
     if (cand.found && cand.traitDefId.isValid() && cand.traitDefId.equals(out.traitEnv.wellKnown.traitDrop)) {
       _ = try ctx.emitErr(fnRes, diags, DiagCode.ExplicitDestructorCall, span, "explicit use of destructor method")
       return .Ok(out.types.tyUnit)
     }
-    if (cand.found && cand.multiTrait) {
-      _ = try ctx.emitErr(fnRes, diags, DiagCode.MultipleApplicableItems, span, "multiple applicable items in scope")
-      for (var i: usize = 0; i < argIds.len; i++) {
-        if (!checkedArgsAlready) {
-          _ = try self.checkExprWithExpected(
-            astArena, argIds[i], NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
-          )
-        }
-      }
-      return .Ok(out.types.tyError)
-    }
     if (cand.found) {
       const ci = chosenCi
-      const step = chosenStep
+      const step = chain.asSlice()[ci]
       const stepTy = step.ty
       const isUnsizedSlice = (ci + 1usize == chain.len()) && ci > 0usize
         && out.types.node(stepTy).kind == TyKind.Slice
@@ -13485,15 +13383,11 @@ impl TypeckEngine {
       if (cand.isUnsafe) {
         _ = try self.requireUnsafe(span, "call to unsafe method is unsafe and requires unsafe function or block", diags, ctx, fnRes)
       }
-      // Determine autoref kind (`0` = value, `1` = `&`, `2` = `&mut`) from method's `self` param type!
-      var autorefKind: u8 = 0u8
+      const autorefKind = pick.autoref
       var adjRecvTy = stepTy
-      if (!cand.paramTys.isEmpty()) {
-        const selfP = cand.paramTys.asSlice()[0]
-        const spN = *out.types.node(selfP)
-        if (spN.kind == TyKind.Ref && cand.recvTakesRef) {
-          if (spN.mutability == Mutability.Mut) {
-            autorefKind = 2u8
+      {
+        if (autorefKind != 0u8) {
+          if (autorefKind == 2u8) {
             adjRecvTy = try out.types.mkRef(REGION_ERASED, stepTy, Mutability.Mut)
             var derefThroughMutRef = false
             var derefThroughImmRef = false
@@ -13543,7 +13437,6 @@ impl TypeckEngine {
               astArena, receiver, CaptureKind.ByRefMut, derefThroughMutRef, noDerefs[..], resMap, out, ctx, fnRes
             )
           } else {
-            autorefKind = 1u8
             adjRecvTy = try out.types.mkRef(REGION_ERASED, stepTy, Mutability.Not)
             _ = try self.recordReceiverCaptureIfOuter(
               astArena, receiver, CaptureKind.ByRef, chain.asSlice(), ci, resMap, out, ctx, fnRes
@@ -13603,9 +13496,7 @@ impl TypeckEngine {
         const expP = (ai + 1usize < cand.paramTys.len())
         ? try self.deferInferProjections(out, ctx, cand.paramTys.asSlice()[ai + 1usize], span, 0u32)
         : NO_TY
-        const gotA = checkedArgsAlready
-          ? preArgTys.asSlice()[ai]
-        : try self.checkExprWithExpected(
+        const gotA = try self.checkExprWithExpected(
           astArena, argIds[ai], expP, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         )
         if (expP != NO_TY) {
@@ -13617,13 +13508,11 @@ impl TypeckEngine {
         _ = try self.solvePendingObligations(ctx, false, diags, out)
       }
 
-      if (!cand.isTraitMethod && !localDefVisibleFrom(resMap, cand.methodDefId, ctx.defId)) {
-        _ = try ctx.emitErr(fnRes, diags, DiagCode.PrivateMethod, span, "method is private")
-      }
       const resolvedRetRaw = try ctx.infer.resolveTy(self._alloc, &mut out.types, cand.fnRetTy, false)
-      const normRetTy = try out.traitSolver.normalizeTy(
+      const normRet = try out.traitSolver.normalizeTy(
         &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, resolvedRetRaw
       )
+      const normRetTy = try self.deferInferProjections(out, ctx, normRet, span, 0u32)
       var oldMr = try fnRes.methodResolutions.insert(exprId, MethodResolution {
         .exprId = exprId,
         .receiverTy = recvResolved,
@@ -13646,10 +13535,12 @@ impl TypeckEngine {
       return .Ok(normRetTy)
     }
 
-    if (!checkedArgsAlready) {
-      for (var i: usize = 0; i < argIds.len; i++) {
-        _ = try self.checkExprWithExpected(astArena, argIds[i], NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
-      }
+    for (var i: usize = 0; i < argIds.len; i++) {
+      _ = try self.checkExprWithExpected(astArena, argIds[i], NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+    }
+    if (privateMethod.isValid()) {
+      _ = try ctx.emitErr(fnRes, diags, DiagCode.PrivateMethod, span, "method is private")
+      return .Ok(out.types.tyError)
     }
     // Like rustc, a method missing on `{integer}`/`{float}` is reported as an ambiguous numeric type (E0689).
     const rcvN = *out.types.node(ctx.infer.shallowResolve(&out.types, recvResolved))
@@ -13660,14 +13551,10 @@ impl TypeckEngine {
     // A trait out of scope that provides the method gets rustc's help to import it.
     var outOfScopeTrait = false
     if let .Some(_) = resMap.traitScopeOf(exprId) {
-      for (var ci: usize = 0; ci < chain.len() && !outOfScopeTrait; ci++) {
-        const snap = ctx.infer.snapshot()
-        const probe = try self.findTraitMethodCandidateOnStep(
-          chain.asSlice()[ci].ty, method, tfArgs, emptyPreArgs[0..0], .None, span, out, ctx, true, true
-        )
-        ctx.infer.rollback(snap)
-        outOfScopeTrait = probe.found || probe.ambiguous
-      }
+      const snap = ctx.infer.snapshot()
+      const anyPick = try self.pickMethod(chain.asSlice(), method, tfArgs, .None, resMap, &mut privateMethod, out, ctx)
+      ctx.infer.rollback(snap)
+      outOfScopeTrait = anyPick.found || anyPick.ambiguous
     }
     fnRes.hasErrors = true
     var d = try Diag.create(self._alloc, DiagLevel.Error, DiagCode.MethodNotFound, span, "no method named found for receiver type")
@@ -13678,845 +13565,397 @@ impl TypeckEngine {
     return .Ok(out.types.tyError)
   }
 
-  fn findInherentMethodCandidateOnStep(
-    self: &Self,
-    stepTy: TyId,
-    methodName: SymbolId,
-    tfArgs: GenericArgs,
-    span: Span,
-    out: &mut CrateTypeckResult,
-    ctx: &mut FnCheckCtx,
-  ) -> Result<MethodCandResult, AllocError> {
-    _ = span
-    // 1. Check `dyn Trait` vtable dispatch first when `stepTy` is `TyKind.Dynamic`!
-    if (out.types.node(stepTy).kind == TyKind.Dynamic) {
-      const preds = out.types.predListSlice(out.types.node(stepTy).preds)
-      if (preds.len > 0 && preds[0].kind == ExistentialPredKind.Trait) {
-        const pDef = preds[0].defId
-        const pArgs = preds[0].args
-        const vtId = try out.traitEnv.computeVtableLayout(&mut out.types, &out.layoutEng, pDef, pArgs)
-        const slotOpt = out.traitEnv.vtables.asSlice()[@cast<usize>(vtId)].lookupMethodSlot(DefId.invalid(), methodName)
-        if let .Some(slotIdx) = slotOpt {
-          const slot = out.traitEnv.vtables.asSlice()[@cast<usize>(vtId)].methodSlots.asSlice()[@cast<usize>(slotIdx - 3u32)]
-          var cand = emptyMethodCand(self._alloc)
-          cand.found = true
-          cand.traitDefId = slot.traitDefId
-          cand.methodDefId = slot.methodDefId
-          cand.genericArgs = slot.traitArgs
-          cand.isTraitMethod = true
-          cand.isVtableCall = true
-          cand.vtableId = vtId
-          cand.vtableSlot = slotIdx
-          if let .Some(fsig) = out.traitEnv.getFn(slot.methodDefId) {
-            cand.isUnsafe = fsig.safety == Safety.Unsafe
-            cand.hasSelf = fsig.hasSelf
-            for (var pi: usize = 0; pi < fsig.paramTys.len(); pi++) {
-              try cand.paramTys.push(try traits.substTyWithSelfAndRegions(
-                self._alloc, &mut out.types, fsig.paramTys.asSlice()[pi], stepTy, slot.traitArgs, 1u32
-                ))
-            }
-            cand.fnRetTy = try traits.substTyWithSelfAndRegions(
-              self._alloc, &mut out.types, fsig.retTy, stepTy, slot.traitArgs, 1u32
-            )
-            cand.fnSigTy = try out.types.mkFnPtr(
-              cand.paramTys.asSlice(),
-              cand.fnRetTy,
-              false,
-              cand.isUnsafe ? Safety.Unsafe : Safety.Safe,
-              Abi.Rust,
-              0u32
-            )
-          }
-          return .Ok(cand)
-        }
-      }
-    }
-
-    // 2. Check inherent impls on `stepTy`!
-    var inhCands = Vec<u32>.new(self._alloc)
-    _ = try out.traitEnv.implIndex.collectInherentCandidates(&out.types, stepTy, &mut inhCands)
-    const ics = inhCands.asSlice()
-    for (var ci: usize = 0; ci < ics.len; ci++) {
-      const impIdx = ics[ci]
-      const imp = &out.traitEnv.impls.asSlice()[@cast<usize>(impIdx)]
-      const snap = ctx.infer.snapshot()
-      const impArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &imp.generics)
-      const instSelf = try traits.substTy(self._alloc, &mut out.types, imp.selfTy, impArgs)
-      if (!(try ctx.infer.unify(&out.types, instSelf, stepTy))) {
-        ctx.infer.rollback(snap)
-        continue
-      }
-      // Like rustc's probe, an inherent impl whose where-clauses do not hold for this receiver
-      // (`impl<T: Copy> S<T>` for `S<S<u8>>`) provides no method.
-      const bSnap = ctx.infer.snapshot()
-      const boundsMayHold = try out.traitSolver.implBoundsMayHold(
-        &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, imp, impArgs
-      )
-      ctx.infer.rollback(bSnap)
-      if (!boundsMayHold) {
-        ctx.infer.rollback(snap)
-        continue
-      }
-      const ais = imp.assocItems.asSlice()
-      for (var ai: usize = 0; ai < ais.len; ai++) {
-        const item = &ais[ai]
-        if (item.kind == meta.AssocItemKind.AssocFn && item.name == methodName) {
-          if let .Some(fsig) = &item.fnSig {
-            if (!fsig.hasSelf) { continue }
-            var cand = emptyMethodCand(self._alloc)
-            cand.found = true
-            cand.implId = impIdx
-            cand.methodDefId = item.defId
-            cand.isUnsafe = fsig.safety == Safety.Unsafe
-            cand.hasSelf = true
-            var fullVec = Vec<GenericArg>.new(self._alloc)
-            const iaCopy = try Vec<GenericArg>.fromSlice(self._alloc, out.types.genericArgsSlice(impArgs))
-            try fullVec.pushSlice(iaCopy.asSlice())
-            const tfSlCopy = try Vec<GenericArg>.fromSlice(self._alloc, out.types.genericArgsSlice(tfArgs))
-            const tfSl = tfSlCopy.asSlice()
-            const psSl = fsig.generics.params.asSlice()
-            var fi: usize = 0usize
-            for (var pi: usize = 0; pi < psSl.len; pi++) {
-              const prm = psSl[pi]
-              if (!prm.isType && !prm.isConst) { continue }
-              if (fi < tfSl.len) {
-                try fullVec.push(tfSl[fi])
-              } else if (prm.isConst) {
-                try fullVec.push(GenericArg.ofConst(try ctx.infer.freshConstVar(prm.constTy)))
-              } else {
-                try fullVec.push(GenericArg.ofType(try ctx.infer.freshTyVar(&mut out.types)))
-              }
-              fi += 1usize
-            }
-            const fullArgs = try out.types.internGenericArgs(fullVec.asSlice())
-            cand.genericArgs = fullArgs
-            const pCopy = try Vec<TyId>.fromSlice(self._alloc, fsig.paramTys.asSlice())
-            for (var pi: usize = 0; pi < pCopy.len(); pi++) {
-              const subP = try traits.substTy(self._alloc, &mut out.types, pCopy.asSlice()[pi], fullArgs)
-              try cand.paramTys.push(try out.traitSolver.normalizeTy(
-                &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, subP
-                ))
-            }
-            var qualFsigRet = fsig.retTy
-            if (traits.tyHasProjection(&out.types, qualFsigRet)) {
-              const fnEnvId = out.traitEnv.paramEnvIdForDef(item.defId)
-              if (fnEnvId != 0u32) {
-                const qSnap = ctx.infer.snapshot()
-                qualFsigRet = try out.traitSolver.normalizeTy(
-                  &out.traitEnv, &mut out.types, &mut ctx.infer, fnEnvId, qualFsigRet
-                )
-                ctx.infer.rollback(qSnap)
-              }
-            }
-            const rawRet = try traits.substTy(self._alloc, &mut out.types, qualFsigRet, fullArgs)
-            cand.fnRetTy = try out.traitSolver.normalizeTy(
-              &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, rawRet
-            )
-            cand.fnSigTy = try out.types.mkFnPtr(
-              cand.paramTys.asSlice(),
-              cand.fnRetTy,
-              false,
-              cand.isUnsafe ? Safety.Unsafe : Safety.Safe,
-              Abi.Rust,
-              0u32
-            )
-            const bs = fsig.generics.bounds.asSlice()
-            const abSl = fsig.generics.assocBindings.asSlice()
-            for (var bi: usize = 0; bi < bs.len; bi++) {
-              var b = bs[bi]
-              b.boundedTy = try traits.substTy(self._alloc, &mut out.types, b.boundedTy, fullArgs)
-              b.boundedTy = try out.traitSolver.normalizeTy(
-                &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, b.boundedTy
-              )
-              const rawBArgs = try traits.substGenericArgs(self._alloc, &mut out.types, b.traitArgs, fullArgs)
-              b.traitArgs = try self.normalizeGenericArgs(out, ctx, rawBArgs)
-              var outTy = NO_TY
-              if (b.assocLen > 0u32) {
-                const symOut = self.findOutputSym(out, b.traitDefId)
-                const aLo = @cast<usize>(b.assocStart)
-                const aHi = aLo + @cast<usize>(b.assocLen)
-                if (aHi <= abSl.len) {
-                  for (var ai2: usize = aLo; ai2 < aHi; ai2++) {
-                    if (symOut == NO_SYMBOL || abSl[ai2].name == symOut) {
-                      const subOut = try traits.substTy(self._alloc, &mut out.types, abSl[ai2].ty, fullArgs)
-                      outTy = try out.traitSolver.normalizeTy(
-                        &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, subOut
-                      )
-                      break
-                    }
-                  }
-                }
-              }
-              try cand.whereBounds.push(b)
-              try cand.whereOutputs.push(outTy)
-            }
-            return .Ok(cand)
-          }
-        }
-      }
-      ctx.infer.rollback(snap)
-    }
-
-    return .Ok(emptyMethodCand(self._alloc))
-  }
-
-  fn isArgCompatibleForDisambig(
-    self: &Self,
-    out: &mut CrateTypeckResult,
-    ctx: &mut FnCheckCtx,
-    argRaw: TyId,
-    expRaw: TyId,
-  ) -> Result<bool, AllocError> {
+  /// The method `methodName` with a `self` parameter that `trDef` declares.
+  fn traitMethodNamed(self: &Self, out: &CrateTypeckResult, trDef: DefId, methodName: SymbolId) -> DefId {
     _ = self
-    const snap = ctx.infer.snapshot()
-    if (try ctx.infer.unify(&out.types, argRaw, expRaw)) {
-      return .Ok(true)
-    }
-    ctx.infer.rollback(snap)
-    const argTy = ctx.infer.shallowResolve(&out.types, argRaw)
-    const expTy = ctx.infer.shallowResolve(&out.types, expRaw)
-    const an = *out.types.node(argTy)
-    const en = *out.types.node(expTy)
-    if (an.kind == TyKind.Ref && en.kind == TyKind.Ref) {
-      if (an.mutability == Mutability.Not && en.mutability == Mutability.Mut) {
-        return .Ok(false)
-      }
-      if (try ctx.infer.unify(&out.types, an.inner, en.inner)) {
-        return .Ok(true)
-      }
-      ctx.infer.rollback(snap)
-      const ain = *out.types.node(ctx.infer.shallowResolve(&out.types, an.inner))
-      const ein = *out.types.node(ctx.infer.shallowResolve(&out.types, en.inner))
-      if (ain.kind == TyKind.Array && ein.kind == TyKind.Slice) {
-        if (try ctx.infer.unify(&out.types, ain.inner, ein.inner)) {
-          return .Ok(true)
+    if let .Some(tr) = out.traitEnv.getTrait(trDef) {
+      const items = tr.assocItems.asSlice()
+      for (var i: usize = 0; i < items.len; i++) {
+        if (items[i].name != methodName || items[i].kind != meta.AssocItemKind.AssocFn) { continue }
+        if let .Some(fsig) = &items[i].fnSig {
+          return (fsig.hasSelf && !fsig.paramTys.isEmpty()) ? items[i].defId : DefId.invalid()
         }
-        ctx.infer.rollback(snap)
       }
-      return .Ok(false)
     }
-    if (an.kind == TyKind.Ref && en.kind == TyKind.RawPtr) {
-      if (an.mutability == Mutability.Not && en.mutability == Mutability.Mut) {
-        return .Ok(false)
-      }
-      if (try ctx.infer.unify(&out.types, an.inner, en.inner)) {
-        return .Ok(true)
-      }
-      ctx.infer.rollback(snap)
-      const ain = *out.types.node(ctx.infer.shallowResolve(&out.types, an.inner))
-      const ein = *out.types.node(ctx.infer.shallowResolve(&out.types, en.inner))
-      if (ain.kind == TyKind.Array && ein.kind == TyKind.Slice) {
-        if (try ctx.infer.unify(&out.types, ain.inner, ein.inner)) {
-          return .Ok(true)
-        }
-        ctx.infer.rollback(snap)
-      }
-      return .Ok(false)
-    }
-    if (an.kind == TyKind.RawPtr && en.kind == TyKind.RawPtr) {
-      if (an.mutability == Mutability.Not && en.mutability == Mutability.Mut) {
-        return .Ok(false)
-      }
-      if (try ctx.infer.unify(&out.types, an.inner, en.inner)) {
-        return .Ok(true)
-      }
-      ctx.infer.rollback(snap)
-      return .Ok(false)
-    }
-    return .Ok(false)
+    return DefId.invalid()
   }
 
-  /// 1 if `ty` mentions `{integer}`/`{float}` variables and no other inference variable, 0 if it mentions
-  /// none, 2 if it mentions a general type variable.
-  fn numericVarsOnly(types: &TypeArena, ty: TyId, depth: u32) -> u8 {
-    if (ty == NO_TY || depth > 32u32 || !traits.tyHasInfer(types, ty)) { return 0u8 }
-    const n = types.node(ty)
-    if (n.kind == TyKind.Infer) {
-      return (n.inferKind == InferTyKind.IntVar || n.inferKind == InferTyKind.FloatVar) ? 1u8 : 2u8
-    }
-    var res: u8 = 0u8
-    if (n.inner != NO_TY) {
-      const r = Self.numericVarsOnly(types, n.inner, depth + 1u32)
-      if (r == 2u8) { return 2u8 }
-      if (r == 1u8) { res = 1u8 }
-    }
-    const tl = types.tyListSlice(n.tyList)
-    for (var i: usize = 0; i < tl.len; i++) {
-      const r = Self.numericVarsOnly(types, tl[i], depth + 1u32)
-      if (r == 2u8) { return 2u8 }
-      if (r == 1u8) { res = 1u8 }
-    }
-    const ga = types.genericArgsSlice(n.args)
-    for (var i: usize = 0; i < ga.len; i++) {
-      if (ga[i].kind != GenericArgKind.TypeArg) { continue }
-      const r = Self.numericVarsOnly(types, ga[i].ty, depth + 1u32)
-      if (r == 2u8) { return 2u8 }
-      if (r == 1u8) { res = 1u8 }
-    }
-    return res
-  }
-
-  /// Whether a trait after `ti` in scope (other than `trDef`) has a method `methodName` with the same
-  /// receiver form that applies to `candRecv`; rustc reports that ambiguity as E0034.
-  fn otherTraitMethodApplies(
+  /// Adds to `cands` the methods `methodName` of the types along `chain`: those of inherent impls, of
+  /// the bounds of a type parameter and of the trait of a trait object.
+  fn collectInherentMethods(
     self: &Self,
-    ti: usize,
-    trDef: DefId,
+    chain: &[DerefStepInfo],
     methodName: SymbolId,
-    selfIsRef: bool,
-    selfIsMutRef: bool,
-    candRecv: TyId,
-    traitScope: Option<&[DefId]>,
-    stepIsParamOrDyn: bool,
+    resMap: &ResMap,
+    privateMethod: &mut DefId,
+    cands: &mut Vec<ProbeCand>,
     out: &mut CrateTypeckResult,
     ctx: &mut FnCheckCtx,
   ) -> Result<bool, AllocError> {
-    const sc = match traitScope {
-      .Some(s) => s,
-      .None => { return .Ok(false) },
-    }
-    const trCount = out.traitEnv.traits.len()
-    for (var tj: usize = ti + 1usize; tj < trCount; tj++) {
-      var otherDef = DefId.invalid()
-      {
-        const tr = &out.traitEnv.traits.asSlice()[tj]
-        if (tr.defId.equals(trDef)) { continue }
-        for (var ai: usize = 0; ai < tr.assocItems.len(); ai++) {
-          const item = &tr.assocItems.asSlice()[ai]
-          if (item.kind == meta.AssocItemKind.AssocFn && item.name == methodName) {
-            if let .Some(fsig) = &item.fnSig {
-              if (fsig.hasSelf && !fsig.paramTys.isEmpty()) {
-                const spN = *out.types.node(fsig.paramTys.asSlice()[0])
-                const oIsRef = spN.kind == TyKind.Ref
-                const oIsMut = oIsRef && spN.mutability == Mutability.Mut
-                if (oIsRef == selfIsRef && oIsMut == selfIsMutRef) {
-                  otherDef = tr.defId
-                }
-              }
-            }
-            break
+    var impls = Vec<u32>.new(self._alloc)
+    for (var ci: usize = 0; ci < chain.len; ci++) {
+      const stepTy = chain[ci].ty
+      const sn = *out.types.node(stepTy)
+      if (sn.kind == TyKind.Param || sn.kind == TyKind.Dynamic) {
+        var supDefs = Vec<DefId>.new(self._alloc)
+        var supArgs = Vec<GenericArgs>.new(self._alloc)
+        if (sn.kind == TyKind.Param) {
+          const bounds = out.traitEnv.getParamEnv(ctx.paramEnvId).bounds.asSlice()
+          for (var bi: usize = 0; bi < bounds.len; bi++) {
+            if (!bounds[bi].traitDefId.isValid() || bounds[bi].boundedTy != stepTy) { continue }
+            _ = try out.traitEnv.supertraitClosure(&mut out.types, bounds[bi].traitDefId, stepTy, bounds[bi].traitArgs, &mut supDefs, &mut supArgs)
+          }
+        } else {
+          const preds = try Vec<ExistentialPred>.fromSlice(self._alloc, out.types.predListSlice(sn.preds))
+          if (!preds.isEmpty() && preds.asSlice()[0].kind == ExistentialPredKind.Trait) {
+            _ = try out.traitEnv.supertraitClosure(&mut out.types, preds.asSlice()[0].defId, stepTy, preds.asSlice()[0].args, &mut supDefs, &mut supArgs)
           }
         }
-      }
-      if (!otherDef.isValid()) { continue }
-      var inScope = false
-      for (var si: usize = 0; si < sc.len; si++) {
-        if (sc[si].equals(otherDef)) {
-          inScope = true
-          break
+        for (var si: usize = 0; si < supDefs.len(); si++) {
+          const trDef = supDefs.asSlice()[si]
+          const mDef = self.traitMethodNamed(out, trDef, methodName)
+          if (!mDef.isValid()) { continue }
+          // Several instances of a trait give one candidate, whose arguments the call decides.
+          var kind = (sn.kind == TyKind.Dynamic) ? ProbeKind.Object : ProbeKind.ParamBound
+          var seen = false
+          for (var k: usize = 0; k < cands.len(); k++) {
+            const c = &mut cands.asMutSlice()[k]
+            if (c.selfTy == stepTy && c.methodDefId.equals(mDef)) {
+              c.kind = ProbeKind.ParamBound
+              seen = true
+            }
+          }
+          if (seen) { continue }
+          try cands.push(ProbeCand {
+            .kind = kind, .implIdx = NO_TRAIT_IDX, .traitDefId = trDef, .methodDefId = mDef, .selfTy = stepTy
+          })
         }
       }
-      if (!inScope && !stepIsParamOrDyn) { continue }
-      const snap = ctx.infer.snapshot()
-      var oArgs = GenericArgs.empty()
-      if let .Some(tr) = out.traitEnv.getTrait(otherDef) {
-        oArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
-      }
-      const oSol = try out.traitSolver.solveTrait(
-        &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, otherDef, candRecv, oArgs
-      )
-      ctx.infer.rollback(snap)
-      if (oSol.isProven() && (inScope || oSol.sourceKind == traits.ImplSourceKind.ParamBound
-        || oSol.sourceKind == traits.ImplSourceKind.TraitObject)) {
-        return .Ok(true)
-      }
-    }
-    return .Ok(false)
-  }
-
-  fn findTraitMethodCandidateOnStep(
-    self: &Self,
-    stepTy: TyId,
-    methodName: SymbolId,
-    tfArgs: GenericArgs,
-    preArgTys: &[TyId],
-    traitScope: Option<&[DefId]>,
-    span: Span,
-    out: &mut CrateTypeckResult,
-    ctx: &mut FnCheckCtx,
-    allowDoubleMutRef: bool,
-    canMoveRecv: bool,
-  ) -> Result<MethodCandResult, AllocError> {
-    _ = span
-    // Check trait methods on `stepTy`, `&stepTy`, `&mut stepTy`!
-    const recvVariants: [3]TyId = {
-      stepTy,
-      try out.types.mkRef(REGION_ERASED, stepTy, Mutability.Not),
-      try out.types.mkRef(REGION_ERASED, stepTy, Mutability.Mut),
-    }
-    const stepNode = *out.types.node(stepTy)
-    const stepIsRef = stepNode.kind == TyKind.Ref
-    var stepIsPinRef = false
-    var stepPinMut = false
-    var stepPinInner = NO_TY
-    if (stepNode.kind == TyKind.Adt && out.traitEnv.wellKnown.tyPin.isValid()
-      && stepNode.defId.equals(out.traitEnv.wellKnown.tyPin)) {
-      const sGa = out.types.genericArgsSlice(stepNode.args)
-      if (sGa.len >= 1usize && sGa[0].kind == GenericArgKind.TypeArg) {
-        const sInN = *out.types.node(ctx.infer.shallowResolve(&out.types, sGa[0].ty))
-        if (sInN.kind == TyKind.Ref) {
-          stepIsPinRef = true
-          stepPinMut = sInN.mutability == Mutability.Mut
-          stepPinInner = sInN.inner
-        }
-      }
-    }
-
-    const trCount = out.traitEnv.traits.len()
-    for (var riPass: usize = 0usize; riPass < 3usize; riPass++) {
-      for (var ti: usize = 0; ti < trCount; ti++) {
-        var foundName = false
-        var trDef = DefId.invalid()
-        var mDef = DefId.invalid()
-        var selfIsRef = false
-        var selfIsMutRef = false
-        var selfIsPinRef = false
-        var selfPinMut = false
-        {
-          const tr = &out.traitEnv.traits.asSlice()[ti]
-          for (var ai: usize = 0; ai < tr.assocItems.len(); ai++) {
-            const item = &tr.assocItems.asSlice()[ai]
-            if (item.kind == meta.AssocItemKind.AssocFn && item.name == methodName) {
-              if let .Some(fsig) = &item.fnSig {
-                if (fsig.hasSelf) {
-                  foundName = true
-                  trDef = tr.defId
-                  mDef = item.defId
-                  if (!fsig.paramTys.isEmpty()) {
-                    const spN = *out.types.node(fsig.paramTys.asSlice()[0])
-                    if (spN.kind == TyKind.Ref) {
-                      selfIsRef = true
-                      selfIsMutRef = spN.mutability == Mutability.Mut
-                    } else if (spN.kind == TyKind.Adt && out.traitEnv.wellKnown.tyPin.isValid()
-                      && spN.defId.equals(out.traitEnv.wellKnown.tyPin)) {
-                      const pGa = out.types.genericArgsSlice(spN.args)
-                      if (pGa.len >= 1usize && pGa[0].kind == GenericArgKind.TypeArg) {
-                        const pinIn = *out.types.node(pGa[0].ty)
-                        if (pinIn.kind == TyKind.Ref && out.types.node(pinIn.inner).kind == TyKind.Param
-                          && out.types.node(pinIn.inner).paramIndex == 0u32) {
-                          selfIsPinRef = true
-                          selfPinMut = pinIn.mutability == Mutability.Mut
-                        }
-                      }
-                    }
-                  }
-                  break
-                }
-              }
-            }
+      if (sn.kind == TyKind.Infer || sn.kind == TyKind.Param) { continue }
+      impls.clear()
+      _ = try out.traitEnv.implIndex.collectInherentCandidates(&out.types, stepTy, &mut impls)
+      const is = impls.asSlice()
+      for (var ii: usize = 0; ii < is.len; ii++) {
+        const items = out.traitEnv.impls.asSlice()[@cast<usize>(is[ii])].assocItems.asSlice()
+        for (var ai: usize = 0; ai < items.len; ai++) {
+          if (items[ai].name != methodName || items[ai].kind != meta.AssocItemKind.AssocFn) { continue }
+          const isMethod = match &items[ai].fnSig { .Some(f) => f.hasSelf && !f.paramTys.isEmpty(), .None => false }
+          if (!isMethod) { continue }
+          const mDef = items[ai].defId
+          var seen = false
+          for (var k: usize = 0; k < cands.len(); k++) {
+            if (cands.asSlice()[k].methodDefId.equals(mDef)) { seen = true }
           }
-        }
-        if (!foundName) { continue }
-        // rustc considers only traits in scope at the call, except for the bounds of a type
-        // parameter and the traits of a trait object.
-        var inScope = true
-        if let .Some(sc) = traitScope {
-          inScope = false
-          for (var si: usize = 0; si < sc.len; si++) {
-            if (sc[si].equals(trDef)) {
-              inScope = true
-              break
-            }
-          }
-        }
-        const stepIsParamOrDyn = stepNode.kind == TyKind.Param || stepNode.kind == TyKind.Dynamic
-        if (!inScope && !stepIsParamOrDyn) { continue }
-
-        // Pass 0 checks movable by-value (`!selfIsRef` or `stepIsRef`) when `canMoveRecv`;
-        // pass 1 checks `&self`/`&mut self`; pass 2 is non-movable by-value fallback for `!Copy` behind `&T`.
-        const riStart: usize = 0usize
-        const riEnd: usize = (riPass == 1usize) ? 3usize : 1usize
-        for (var ri: usize = riStart; ri < riEnd; ri++) {
-          if (selfIsPinRef) {
-            if (riPass != 0usize || ri != 0usize || !stepIsPinRef || (selfPinMut && !stepPinMut)) { continue }
-          } else {
-            if (riPass == 0usize && ((selfIsRef && !stepIsRef) || (!canMoveRecv && !selfIsRef && !stepIsRef))) { continue }
-            if (riPass == 1usize && ri == 0usize && (!selfIsRef || stepIsRef)) { continue }
-            if (riPass == 2usize && (canMoveRecv || selfIsRef || stepIsRef)) { continue }
-            if (ri == 0usize && stepIsRef && selfIsRef && !allowDoubleMutRef) { continue }
-            if (ri == 1usize && (selfIsRef || (stepIsRef && !allowDoubleMutRef))) { continue }
-            if (ri == 2usize && (selfIsRef || (stepIsRef && !allowDoubleMutRef))) { continue }
-          }
-          const candRecv = selfIsPinRef ? stepPinInner : recvVariants[ri]
-          const snap = ctx.infer.snapshot()
-          // Prepare trait generic fresh vars
-          var trArgs = GenericArgs.empty()
-          if let .Some(tr) = out.traitEnv.getTrait(trDef) {
-            trArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
-          }
-          var sol = try out.traitSolver.solveTrait(
-            &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, trDef, candRecv, trArgs
-          )
-          var deferredTraitBound = false
-
-          // Disambiguate multi-impl traits (e.g. `SliceIndex<[T]>` vs `SliceIndex<str>` on `Range<usize>`) via argument types!
-          if (sol.status == traits.SolveStatus.Ambiguous && preArgTys.len > 0usize) {
-            ctx.infer.rollback(snap)
-            if let .Some(fsig) = out.traitEnv.getFn(mDef) {
-              const pCopyPre = try Vec<TyId>.fromSlice(self._alloc, fsig.paramTys.asSlice())
-              const psPre = try Vec<GenericParamInfo>.fromSlice(self._alloc, fsig.generics.params.asSlice())
-              const bsPre = try Vec<traits.ParamEnvBound>.fromSlice(self._alloc, fsig.generics.bounds.asSlice())
-              const abPre = try Vec<traits.AssocBindingInfo>.fromSlice(self._alloc, fsig.generics.assocBindings.asSlice())
-              if (preArgTys.len + 1usize == pCopyPre.len()) {
-                var implCands = Vec<u32>.new(self._alloc)
-                _ = try out.traitEnv.implIndex.collectTraitCandidates(&out.types, trDef, candRecv, &mut implCands)
-                var winCount: u32 = 0u32
-                var winImpIdx: u32 = NO_TRAIT_IDX
-                var winIsBlanket = true
-                var recvMatchCount: u32 = 0u32
-                const ics = implCands.asSlice()
-                for (var ici: usize = 0; ici < ics.len; ici++) {
-                  const impIdx = ics[ici]
-                  const imp = &out.traitEnv.impls.asSlice()[@cast<usize>(impIdx)]
-                  if (imp.isNegative) { continue }
-                  const pSnap = ctx.infer.snapshot()
-                  var candTrArgs = GenericArgs.empty()
-                  if let .Some(tr) = out.traitEnv.getTrait(trDef) {
-                    candTrArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
-                  }
-                  const mRes = try out.traitSolver.tryMatchImpl(
-                    &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, imp, candRecv, candTrArgs, 0u32
-                  )
-                  if (mRes.isProven() || mRes.status == traits.SolveStatus.Ambiguous) {
-                    recvMatchCount += 1u32
-                    var fullPre = Vec<GenericArg>.new(self._alloc)
-                    const cTrCopy = try Vec<GenericArg>.fromSlice(self._alloc, out.types.genericArgsSlice(candTrArgs))
-                    try fullPre.pushSlice(cTrCopy.asSlice())
-                    const tfSlPreCopy = try Vec<GenericArg>.fromSlice(self._alloc, out.types.genericArgsSlice(tfArgs))
-                    const tfSlPre = tfSlPreCopy.asSlice()
-                    var fiPre: usize = 0usize
-                    for (var pi: usize = 0; pi < psPre.len(); pi++) {
-                      const prm = psPre.asSlice()[pi]
-                      if (!prm.isType && !prm.isConst) { continue }
-                      if (fiPre < tfSlPre.len) {
-                        try fullPre.push(tfSlPre[fiPre])
-                      } else if (prm.isConst) {
-                        try fullPre.push(GenericArg.ofConst(try ctx.infer.freshConstVar(prm.constTy)))
-                      } else {
-                        try fullPre.push(GenericArg.ofType(try ctx.infer.freshTyVar(&mut out.types)))
-                      }
-                      fiPre += 1usize
-                    }
-                    const fullPreArgs = try out.types.internGenericArgs(fullPre.asSlice())
-                    var allMatch = true
-                    for (var ai: usize = 0; ai < preArgTys.len; ai++) {
-                      const subP = try traits.substTyWithSelfAndRegions(
-                        self._alloc, &mut out.types, pCopyPre.asSlice()[ai + 1usize], candRecv, fullPreArgs, 1u32
-                      )
-                      const normP = try out.traitSolver.normalizeTy(
-                        &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, subP
-                      )
-                      if (!(try self.isArgCompatibleForDisambig(out, ctx, preArgTys[ai], normP))) {
-                        allMatch = false
-                        break
-                      }
-                    }
-                    if (allMatch) {
-                      const abPreSl = abPre.asSlice()
-                      for (var biPre: usize = 0; biPre < bsPre.len(); biPre++) {
-                        const b = bsPre.asSlice()[biPre]
-                        if (!b.traitDefId.isValid() || b.traitDefId.equals(out.traitEnv.wellKnown.traitSized)) {
-                          continue
-                        }
-                        const rawBSelf = try traits.substTyWithSelfAndRegions(
-                          self._alloc, &mut out.types, b.boundedTy, candRecv, fullPreArgs, 1u32
-                        )
-                        const bSelf = try out.traitSolver.normalizeTy(
-                          &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, rawBSelf
-                        )
-                        const rawBArgs = try traits.substGenericArgsDepth(
-                          self._alloc, &mut out.types, b.traitArgs, candRecv, fullPreArgs, 1u32, 0u32
-                        )
-                        const bArgs = try self.normalizeGenericArgs(out, ctx, rawBArgs)
-                        const bSol = try out.traitSolver.solveTrait(
-                          &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, b.traitDefId, bSelf, bArgs
-                        )
-                        if (!bSol.isProven() && bSol.status != traits.SolveStatus.Ambiguous) {
-                          allMatch = false
-                          break
-                        }
-                        if (bSol.isProven() && b.assocLen > 0u32) {
-                          const aLo = @cast<usize>(b.assocStart)
-                          const aHi = aLo + @cast<usize>(b.assocLen)
-                          if (aHi <= abPreSl.len) {
-                            for (var ai2: usize = aLo; ai2 < aHi; ai2++) {
-                              const proj = try out.traitSolver.projectAssocType(
-                                &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, b.traitDefId,
-                                bSelf, bArgs, abPreSl[ai2].name, abPreSl[ai2].gatArgs, 0u32
-                              )
-                              if (!proj.isProven()) {
-                                allMatch = false
-                                break
-                              }
-                              const rawExpA = try traits.substTyWithSelfAndRegions(
-                                self._alloc, &mut out.types, abPreSl[ai2].ty, candRecv, fullPreArgs, 1u32
-                              )
-                              const expA = try out.traitSolver.normalizeTy(
-                                &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, rawExpA
-                              )
-                              if (!(try ctx.infer.unify(&out.types, proj.normalizedTy, expA))) {
-                                allMatch = false
-                                break
-                              }
-                            }
-                            if (!allMatch) { break }
-                          }
-                        }
-                      }
-                    }
-                    if (allMatch && mRes.status == traits.SolveStatus.Ambiguous) {
-                      const recheck = try out.traitSolver.tryMatchImpl(
-                        &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, imp, candRecv, candTrArgs, 0u32
-                      )
-                      if (!recheck.isProven()) {
-                        if (recheck.status != traits.SolveStatus.Ambiguous || imp.isBlanket
-                          || (!traits.argsHaveInfer(&out.types, candTrArgs) && !traits.tyHasInfer(&out.types, candRecv))) {
-                          allMatch = false
-                        }
-                      }
-                    }
-                    if (allMatch) {
-                      if (winCount == 0u32 || (!imp.isBlanket && winIsBlanket)) {
-                        winCount = 1u32
-                        winImpIdx = impIdx
-                        winIsBlanket = imp.isBlanket
-                      } else if (!(imp.isBlanket && !winIsBlanket)) {
-                        winCount += 1u32
-                      }
-                    }
-                  }
-                  ctx.infer.rollback(pSnap)
-                }
-                if (winCount == 1u32 && winImpIdx != NO_TRAIT_IDX) {
-                  if let .Some(tr) = out.traitEnv.getTrait(trDef) {
-                    trArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
-                  }
-                  const winImp = &out.traitEnv.impls.asSlice()[@cast<usize>(winImpIdx)]
-                  const wRes = try out.traitSolver.tryMatchImpl(
-                    &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, winImp, candRecv, trArgs, 0u32
-                  )
-                  if (wRes.isProven() || wRes.status == traits.SolveStatus.Ambiguous) {
-                    sol = traits.SolveOutcome.proven(traits.ImplSourceKind.UserImpl, winImpIdx, NO_TY)
-                    if (wRes.status == traits.SolveStatus.Ambiguous) { deferredTraitBound = true }
-                  }
-                } else if (winCount > 1u32 || recvMatchCount > 1u32) {
-                  // Like rustc's probe, the method resolves while several impls may still apply
-                  // (`y.shr(1)`); the bound is selected, or reported, once the arguments are inferred.
-                  if let .Some(tr) = out.traitEnv.getTrait(trDef) {
-                    trArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
-                  }
-                  sol = traits.SolveOutcome.proven(traits.ImplSourceKind.UserImpl, NO_TRAIT_IDX, NO_TY)
-                  deferredTraitBound = true
-                }
-              }
-            }
-          } else if (sol.status == traits.SolveStatus.Ambiguous && preArgTys.len == 0usize
-            && (traits.argsHaveInfer(&out.types, trArgs) || traits.tyHasInfer(&out.types, candRecv))) {
-            // 0-arg trait methods whose trait type args are determined by return type (`TryInto::try_into`, `Into::into`).
-            ctx.infer.rollback(snap)
-            var implCands = Vec<u32>.new(self._alloc)
-            _ = try out.traitEnv.implIndex.collectTraitCandidates(&out.types, trDef, candRecv, &mut implCands)
-            var winCount: u32 = 0u32
-            var winImpIdx: u32 = NO_TRAIT_IDX
-            const ics = implCands.asSlice()
-            for (var ici: usize = 0; ici < ics.len; ici++) {
-              const impIdx = ics[ici]
-              const imp = &out.traitEnv.impls.asSlice()[@cast<usize>(impIdx)]
-              if (imp.isNegative) { continue }
-              const pSnap = ctx.infer.snapshot()
-              var candTrArgs = GenericArgs.empty()
-              if let .Some(tr) = out.traitEnv.getTrait(trDef) {
-                candTrArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
-              }
-              const mRes = try out.traitSolver.tryMatchImpl(
-                &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, imp, candRecv, candTrArgs, 0u32
-              )
-              if (mRes.isProven() || mRes.status == traits.SolveStatus.Ambiguous) {
-                winCount += 1u32
-                winImpIdx = impIdx
-              }
-              ctx.infer.rollback(pSnap)
-            }
-            if (winCount == 1u32 && winImpIdx != NO_TRAIT_IDX) {
-              if let .Some(tr) = out.traitEnv.getTrait(trDef) {
-                trArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
-              }
-              const winImp = &out.traitEnv.impls.asSlice()[@cast<usize>(winImpIdx)]
-              const wRes = try out.traitSolver.tryMatchImpl(
-                &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, winImp, candRecv, trArgs, 0u32
-              )
-              if (wRes.isProven() || wRes.status == traits.SolveStatus.Ambiguous) {
-                sol = traits.SolveOutcome.proven(traits.ImplSourceKind.UserImpl, winImpIdx, NO_TY)
-                deferredTraitBound = true
-              }
-            }
-          }
-          // Like rustc, a trait method on `{integer}`/`{float}` (or a type built from them, such as
-          // `RangeInclusive<{integer}>`) resolves; the bound is checked after inference.
-          if (!sol.isProven() && sol.status == traits.SolveStatus.Ambiguous) {
-            const crFull = try ctx.infer.resolveTy(self._alloc, &mut out.types, candRecv, false)
-            if (Self.numericVarsOnly(&out.types, crFull, 0u32) == 1u8) {
-              ctx.infer.rollback(snap)
-              if let .Some(tr) = out.traitEnv.getTrait(trDef) {
-                trArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
-              }
-              sol = traits.SolveOutcome.proven(traits.ImplSourceKind.UserImpl, NO_TRAIT_IDX, NO_TY)
-              deferredTraitBound = true
-            }
-          }
-          // Several impls may apply to this receiver (`x.bitor(8)` on `i32`): like rustc's probe, this
-          // autoref step is the method's, and the arguments select the impl. Stop here, without trying
-          // a later autoref (`&i32`), so the caller probes again with the argument types.
-          if (!sol.isProven() && sol.status == traits.SolveStatus.Ambiguous && preArgTys.len == 0usize && inScope) {
-            var methodTakesArgs = false
-            if let .Some(fsig) = out.traitEnv.getFn(mDef) {
-              methodTakesArgs = fsig.paramTys.len() > 1usize
-            }
-            if (methodTakesArgs) {
-              ctx.infer.rollback(snap)
-              var amb = emptyMethodCand(self._alloc)
-              amb.ambiguous = true
-              return .Ok(amb)
-            }
-          }
-          if (sol.isProven() && !inScope && sol.sourceKind != traits.ImplSourceKind.ParamBound
-            && sol.sourceKind != traits.ImplSourceKind.TraitObject) {
-            ctx.infer.rollback(snap)
+          if (seen) { continue }
+          if (!localDefVisibleFrom(resMap, mDef, ctx.defId)) {
+            *privateMethod = mDef
             continue
           }
-
-          if (sol.isProven()) {
-            const otherApplies = try self.otherTraitMethodApplies(
-              ti, trDef, methodName, selfIsRef, selfIsMutRef, candRecv, traitScope, stepIsParamOrDyn, out, ctx
-            )
-            if let .Some(fsig) = out.traitEnv.getFn(mDef) {
-              const pCopy = try Vec<TyId>.fromSlice(self._alloc, fsig.paramTys.asSlice())
-              const psCopy = try Vec<GenericParamInfo>.fromSlice(self._alloc, fsig.generics.params.asSlice())
-              const origRet = fsig.retTy
-              const isUns = fsig.safety == Safety.Unsafe
-              const bsCopy = try Vec<traits.ParamEnvBound>.fromSlice(self._alloc, fsig.generics.bounds.asSlice())
-              const abCopy = try Vec<traits.AssocBindingInfo>.fromSlice(self._alloc, fsig.generics.assocBindings.asSlice())
-
-              var fullVec = Vec<GenericArg>.new(self._alloc)
-              const taCopy = try Vec<GenericArg>.fromSlice(self._alloc, out.types.genericArgsSlice(trArgs))
-              try fullVec.pushSlice(taCopy.asSlice())
-              const tfSlCopy = try Vec<GenericArg>.fromSlice(self._alloc, out.types.genericArgsSlice(tfArgs))
-              const tfSl = tfSlCopy.asSlice()
-              var fi: usize = 0usize
-              for (var pi: usize = 0; pi < psCopy.len(); pi++) {
-                const prm = psCopy.asSlice()[pi]
-                if (!prm.isType && !prm.isConst) { continue }
-                if (fi < tfSl.len) {
-                  try fullVec.push(tfSl[fi])
-                } else if (prm.isConst) {
-                  try fullVec.push(GenericArg.ofConst(try ctx.infer.freshConstVar(prm.constTy)))
-                } else {
-                  try fullVec.push(GenericArg.ofType(try ctx.infer.freshTyVar(&mut out.types)))
-                }
-                fi += 1usize
-              }
-              const fullArgs = try out.types.internGenericArgs(fullVec.asSlice())
-              var cand = emptyMethodCand(self._alloc)
-              cand.found = true
-              cand.traitDefId = trDef
-              cand.implId = sol.implId
-              cand.methodDefId = mDef
-              cand.genericArgs = fullArgs
-              cand.isTraitMethod = true
-              cand.isUnsafe = isUns
-              cand.hasSelf = true
-              cand.recvTakesRef = selfIsRef || ri > 0usize
-              cand.multiTrait = otherApplies
-              for (var pi: usize = 0; pi < pCopy.len(); pi++) {
-                const sub = try traits.substTyWithSelfAndRegions(
-                  self._alloc, &mut out.types, pCopy.asSlice()[pi], candRecv, fullArgs, 1u32
-                )
-                try cand.paramTys.push(try out.traitSolver.normalizeTy(
-                  &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, sub
-                  ))
-              }
-              // Qualify `U::IntoIter`-style projections under the method's own bounds first (as for inherent
-              // methods), so they still normalize once `U` is known.
-              var qualRet = origRet
-              if (traits.tyHasProjection(&out.types, qualRet)) {
-                const mEnvId = out.traitEnv.paramEnvIdForDef(mDef)
-                if (mEnvId != 0u32) {
-                  const qSnap = ctx.infer.snapshot()
-                  qualRet = try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, mEnvId, qualRet)
-                  ctx.infer.rollback(qSnap)
-                }
-              }
-              const rawRet = try traits.substTyWithSelfAndRegions(
-                self._alloc, &mut out.types, qualRet, candRecv, fullArgs, 1u32
-              )
-              cand.fnRetTy = try out.traitSolver.normalizeTy(
-                &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, rawRet
-              )
-              cand.fnSigTy = try out.types.mkFnPtr(
-                cand.paramTys.asSlice(),
-                cand.fnRetTy,
-                false,
-                isUns ? Safety.Unsafe : Safety.Safe,
-                Abi.Rust,
-                0u32
-              )
-              const abSl = abCopy.asSlice()
-              for (var bi: usize = 0; bi < bsCopy.len(); bi++) {
-                var b = bsCopy.asSlice()[bi]
-                if (b.traitDefId.isValid() && !b.traitDefId.equals(out.traitEnv.wellKnown.traitSized)) {
-                  b.boundedTy = try traits.substTyWithSelfAndRegions(
-                    self._alloc, &mut out.types, b.boundedTy, candRecv, fullArgs, 1u32
-                  )
-                  b.boundedTy = try out.traitSolver.normalizeTy(
-                    &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, b.boundedTy
-                  )
-                  const rawBArgs = try traits.substGenericArgsDepth(
-                    self._alloc, &mut out.types, b.traitArgs, candRecv, fullArgs, 1u32, 0u32
-                  )
-                  b.traitArgs = try self.normalizeGenericArgs(out, ctx, rawBArgs)
-                  var outTy = NO_TY
-                  if (b.assocLen > 0u32) {
-                    const symOut = self.findOutputSym(out, b.traitDefId)
-                    const aLo = @cast<usize>(b.assocStart)
-                    const aHi = aLo + @cast<usize>(b.assocLen)
-                    if (aHi <= abSl.len) {
-                      for (var ai2: usize = aLo; ai2 < aHi; ai2++) {
-                        if (symOut == NO_SYMBOL || abSl[ai2].name == symOut) {
-                          const subOut = try traits.substTyWithSelfAndRegions(
-                            self._alloc, &mut out.types, abSl[ai2].ty, candRecv, fullArgs, 1u32
-                          )
-                          outTy = try out.traitSolver.normalizeTy(
-                            &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, subOut
-                          )
-                          break
-                        }
-                      }
-                    }
-                  }
-                  try cand.whereBounds.push(b)
-                  try cand.whereOutputs.push(outTy)
-                }
-              }
-              if (deferredTraitBound) {
-                try cand.whereBounds.push(traits.ParamEnvBound {
-                  .boundedTy = candRecv,
-                  .traitDefId = trDef,
-                  .traitArgs = trArgs,
-                  .hrtbCount = 0u32,
-                  .assocStart = 0u32,
-                  .assocLen = 0u32,
-                })
-                try cand.whereOutputs.push(NO_TY)
-              }
-              return .Ok(cand)
-            }
-          }
-          ctx.infer.rollback(snap)
+          try cands.push(ProbeCand {
+            .kind = ProbeKind.Impl, .implIdx = is[ii], .traitDefId = DefId.invalid(), .methodDefId = mDef, .selfTy = NO_TY,
+          })
         }
       }
     }
+    return .Ok(true)
+  }
 
-    return .Ok(emptyMethodCand(self._alloc))
+  /// Adds to `cands` the methods `methodName` of the traits in scope, or of every trait when the scope
+  /// is unknown.
+  fn collectTraitMethods(
+    self: &Self, methodName: SymbolId, traitScope: Option<&[DefId]>, cands: &mut Vec<ProbeCand>, out: &CrateTypeckResult,
+  ) -> Result<bool, AllocError> {
+    const count = match traitScope { .Some(s) => s.len, .None => out.traitEnv.traits.len() }
+    for (var i: usize = 0; i < count; i++) {
+      const trDef = match traitScope { .Some(s) => s[i], .None => out.traitEnv.traits.asSlice()[i].defId }
+      const mDef = self.traitMethodNamed(out, trDef, methodName)
+      if (!mDef.isValid()) { continue }
+      var seen = false
+      for (var k: usize = 0; k < cands.len(); k++) {
+        if (cands.asSlice()[k].traitDefId.equals(trDef)) { seen = true }
+      }
+      if (seen) { continue }
+      try cands.push(ProbeCand {
+        .kind = ProbeKind.Trait, .implIdx = NO_TRAIT_IDX, .traitDefId = trDef, .methodDefId = mDef, .selfTy = NO_TY
+      })
+    }
+    return .Ok(true)
+  }
+
+  /// Unifies `declared`, which may hold projections of variables that `got` decides, with `got`.
+  fn unifyDeclaredSelf(
+    self: &Self, declared: TyId, got: TyId, out: &mut CrateTypeckResult, ctx: &mut FnCheckCtx,
+  ) -> Result<bool, AllocError> {
+    if (!traits.tyHasProjection(&out.types, declared)) { return ctx.infer.unify(&out.types, declared, got) }
+    const norm = try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, declared)
+    const first = ctx.pendingProjections.len()
+    const open = try self.deferInferProjections(out, ctx, norm, Span.empty(), 0u32)
+    if (!(try ctx.infer.unify(&out.types, open, got))) { return .Ok(false) }
+    for (var i: usize = first; i < ctx.pendingProjections.len(); i++) {
+      const pp = ctx.pendingProjections.asSlice()[i]
+      const proj = try ctx.infer.resolveTy(self._alloc, &mut out.types, pp.projTy, false)
+      const known = try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, proj)
+      if (traits.tyHasProjection(&out.types, known) && traits.tyHasInfer(&out.types, known)) { continue }
+      if (!(try ctx.infer.unify(&out.types, pp.varTy, known))) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  /// The generic arguments of `methodDef`: those of its impl or trait, then the written ones or fresh
+  /// variables for its own.
+  fn methodArgs(
+    self: &Self, outer: GenericArgs, methodDef: DefId, tfArgs: GenericArgs, out: &mut CrateTypeckResult, ctx: &mut FnCheckCtx,
+  ) -> Result<GenericArgs, AllocError> {
+    var full = Vec<GenericArg>.new(self._alloc)
+    try full.pushSlice(out.types.genericArgsSlice(outer))
+    if let .Some(fsig) = out.traitEnv.getFn(methodDef) {
+      const ps = fsig.generics.params.asSlice()
+      var fi: usize = 0
+      for (var pi: usize = 0; pi < ps.len; pi++) {
+        if (!ps[pi].isType && !ps[pi].isConst) { continue }
+        const written = out.types.genericArgsSlice(tfArgs)
+        if (fi < written.len) {
+          try full.push(written[fi])
+        } else if (ps[pi].isConst) {
+          try full.push(GenericArg.ofConst(try ctx.infer.freshConstVar(ps[pi].constTy)))
+        } else {
+          try full.push(GenericArg.ofType(try ctx.infer.freshTyVar(&mut out.types)))
+        }
+        fi += 1usize
+      }
+    }
+    return out.types.internGenericArgs(full.asSlice())
+  }
+
+  /// Instantiates the trait or impl of `cand` so that its `self` type is `recvTy`. On success `selfTy`
+  /// and `args` are the trait's `Self` and arguments, or the impl's arguments; the caller rolls back.
+  fn matchMethodSelf(
+    self: &Self, cand: &ProbeCand, recvTy: TyId, selfTy: &mut TyId, args: &mut GenericArgs, out: &mut CrateTypeckResult, ctx: &mut FnCheckCtx,
+  ) -> Result<bool, AllocError> {
+    const declared = match out.traitEnv.getFn(cand.methodDefId) {
+      .Some(f) => f.paramTys.asSlice()[0],
+      .None => { return .Ok(false) },
+    }
+    if (cand.kind == ProbeKind.Impl) {
+      const imp = &out.traitEnv.impls.asSlice()[@cast<usize>(cand.implIdx)]
+      *args = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &imp.generics)
+      const full = try self.methodArgs(*args, cand.methodDefId, GenericArgs.empty(), out, ctx)
+      const inst = try traits.substTy(self._alloc, &mut out.types, declared, full)
+      if (!(try self.unifyDeclaredSelf(inst, recvTy, out, ctx))) { return .Ok(false) }
+      // Like rustc's probe, an inherent impl whose where-clauses do not hold for this receiver
+      // (`impl<T: Copy> S<T>` for `S<S<u8>>`) provides no method.
+      return out.traitSolver.implBoundsMayHold(
+        &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, &out.traitEnv.impls.asSlice()[@cast<usize>(cand.implIdx)], *args
+      )
+    }
+    if let .Some(tr) = out.traitEnv.getTrait(cand.traitDefId) {
+      *args = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics)
+    }
+    *selfTy = (cand.selfTy != NO_TY) ? cand.selfTy : try ctx.infer.freshTyVar(&mut out.types)
+    const inst = try traits.substTyWithSelfAndRegions(self._alloc, &mut out.types, declared, *selfTy, *args, 1u32)
+    if (!(try self.unifyDeclaredSelf(inst, recvTy, out, ctx))) { return .Ok(false) }
+    *selfTy = ctx.infer.shallowResolve(&out.types, *selfTy)
+    if (cand.kind != ProbeKind.Trait) { return .Ok(true) }
+    const snap = ctx.infer.snapshot()
+    const sol = try out.traitSolver.solveTrait(
+      &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, cand.traitDefId, *selfTy, *args
+    )
+    ctx.infer.rollback(snap)
+    return .Ok(sol.isProven() || sol.status == SolveStatus.Ambiguous)
+  }
+
+  /// The candidate of `cands` whose `self` type is `recvTy`.
+  fn pickAmong(
+    self: &Self, cands: &[ProbeCand], recvTy: TyId, out: &mut CrateTypeckResult, ctx: &mut FnCheckCtx, pick: &mut MethodPick,
+  ) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < cands.len; i++) {
+      const snap = ctx.infer.snapshot()
+      const pending = ctx.pendingProjections.len()
+      var selfTy = NO_TY
+      var args = GenericArgs.empty()
+      const applies = try self.matchMethodSelf(&cands[i], recvTy, &mut selfTy, &mut args, out, ctx)
+      ctx.infer.rollback(snap)
+      ctx.pendingProjections.truncate(pending)
+      if (!applies) { continue }
+      if (pick.found) {
+        pick.ambiguous = true
+        return .Ok(true)
+      }
+      pick.found = true
+      pick.cand = cands[i]
+      pick.recvTy = recvTy
+    }
+    return .Ok(pick.found)
+  }
+
+  /// Finds the method a call means as rustc does: for each autoderef step the receiver by value, then
+  /// borrowed with `&` and with `&mut`, and for each of these inherent methods before those of traits.
+  fn pickMethod(
+    self: &Self,
+    chain: &[DerefStepInfo],
+    methodName: SymbolId,
+    tfArgs: GenericArgs,
+    traitScope: Option<&[DefId]>,
+    resMap: &ResMap,
+    privateMethod: &mut DefId,
+    out: &mut CrateTypeckResult,
+    ctx: &mut FnCheckCtx,
+  ) -> Result<MethodPick, AllocError> {
+    _ = tfArgs
+    var pick = MethodPick {
+      .found = false, .ambiguous = false, .unknownStep = false, .recvTy = NO_TY, .step = 0, .autoref = 0u8,
+      .cand = ProbeCand {
+        .kind = ProbeKind.Trait, .implIdx = NO_TRAIT_IDX, .traitDefId = DefId.invalid(), .methodDefId = DefId.invalid(), .selfTy = NO_TY,
+      },
+    }
+    const last = *out.types.node(chain[chain.len - 1usize].ty)
+    if (last.kind == TyKind.Infer && last.inferKind == InferTyKind.TyVar) {
+      pick.unknownStep = true
+      return .Ok(pick)
+    }
+    var inherent = Vec<ProbeCand>.new(self._alloc)
+    _ = try self.collectInherentMethods(chain, methodName, resMap, privateMethod, &mut inherent, out, ctx)
+    var extension = Vec<ProbeCand>.new(self._alloc)
+    _ = try self.collectTraitMethods(methodName, traitScope, &mut extension, out)
+    if (inherent.isEmpty() && extension.isEmpty()) { return .Ok(pick) }
+    for (var ci: usize = 0; ci < chain.len; ci++) {
+      const step = chain[ci]
+      const sn = *out.types.node(step.ty)
+      if (sn.kind == TyKind.Error) { return .Ok(pick) }
+      for (var form: u8 = 0u8; form < 4u8; form++) {
+        // An array is unsized only behind a borrow.
+        if (form == 0u8 && step.isUnsize) { continue }
+        if (form == 3u8 && !(sn.kind == TyKind.RawPtr && sn.mutability == Mutability.Mut)) { continue }
+        const recvTy = match form {
+          0u8 => step.ty,
+          1u8 => try out.types.mkRef(REGION_ERASED, step.ty, Mutability.Not),
+          2u8 => try out.types.mkRef(REGION_ERASED, step.ty, Mutability.Mut),
+          _ => try out.types.mkRawPtr(sn.inner, Mutability.Not),
+        }
+        pick.step = ci
+        pick.autoref = (form == 3u8) ? 0u8 : form
+        if ((try self.pickAmong(inherent.asSlice(), recvTy, out, ctx, &mut pick))
+          || (try self.pickAmong(extension.asSlice(), recvTy, out, ctx, &mut pick))) {
+          // A reference taken by value is reborrowed: `&*r` or `&mut *r`.
+          if (form == 0u8 && sn.kind == TyKind.Ref && ci + 1usize < chain.len) {
+            pick.step = ci + 1usize
+            pick.autoref = (sn.mutability == Mutability.Mut) ? 2u8 : 1u8
+          }
+          return .Ok(pick)
+        }
+      }
+    }
+    return .Ok(pick)
+  }
+
+  /// Instantiates the method that `pick` found and commits to its receiver.
+  fn confirmMethod(
+    self: &Self, pick: &MethodPick, methodName: SymbolId, tfArgs: GenericArgs, out: &mut CrateTypeckResult, ctx: &mut FnCheckCtx,
+  ) -> Result<MethodCandResult, AllocError> {
+    const pc = pick.cand
+    var cand = emptyMethodCand(self._alloc)
+    cand.found = true
+    cand.hasSelf = true
+    cand.methodDefId = pc.methodDefId
+    cand.traitDefId = pc.traitDefId
+    cand.isTraitMethod = pc.kind != ProbeKind.Impl
+    if (pc.kind == ProbeKind.Object) {
+      const pr = out.types.predListSlice(out.types.node(pc.selfTy).preds)[0]
+      const vtId = try out.traitEnv.computeVtableLayout(&mut out.types, &out.layoutEng, pr.defId, pr.args)
+      if let .Some(slotIdx) = out.traitEnv.vtables.asSlice()[@cast<usize>(vtId)].lookupMethodSlot(pc.traitDefId, methodName) {
+        const slot = out.traitEnv.vtables.asSlice()[@cast<usize>(vtId)].methodSlots.asSlice()[@cast<usize>(slotIdx - 3u32)]
+        cand.genericArgs = slot.traitArgs
+        cand.isVtableCall = true
+        cand.vtableId = vtId
+        cand.vtableSlot = slotIdx
+        _ = try self.instantiateMethodSig(&mut cand, pc.selfTy, 1u32, out, ctx)
+        return .Ok(cand)
+      }
+    }
+    var selfTy = NO_TY
+    var outer = GenericArgs.empty()
+    _ = try self.matchMethodSelf(&pc, pick.recvTy, &mut selfTy, &mut outer, out, ctx)
+    cand.genericArgs = try self.methodArgs(outer, pc.methodDefId, tfArgs, out, ctx)
+    if (pc.kind == ProbeKind.Impl) {
+      cand.implId = pc.implIdx
+      _ = try self.instantiateMethodSig(&mut cand, NO_TY, 0u32, out, ctx)
+      return .Ok(cand)
+    }
+    const sol = try out.traitSolver.solveTrait(
+      &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, pc.traitDefId, selfTy, outer
+    )
+    if (sol.isProven()) { cand.implId = sol.implId }
+    _ = try self.instantiateMethodSig(&mut cand, selfTy, 1u32, out, ctx)
+    if (!sol.isProven()) {
+      // Several impls may still apply (`x.shr(1)`): the bound is selected, or reported, once more is inferred.
+      try cand.whereBounds.push(traits.ParamEnvBound {
+        .boundedTy = selfTy, .traitDefId = pc.traitDefId, .traitArgs = outer, .hrtbCount = 0u32, .assocStart = 0u32, .assocLen = 0u32,
+      })
+      try cand.whereOutputs.push(NO_TY)
+    }
+    return .Ok(cand)
+  }
+
+  /// Fills in the parameters, return type and bounds of the method `cand` for its generic arguments.
+  /// `selfTy` stands for `Self`, and `offset` is 1, for the method of a trait.
+  fn instantiateMethodSig(
+    self: &Self, cand: &mut MethodCandResult, selfTy: TyId, offset: u32, out: &mut CrateTypeckResult, ctx: &mut FnCheckCtx,
+  ) -> Result<bool, AllocError> {
+    const mDef = cand.methodDefId
+    const args = cand.genericArgs
+    var params = Vec<TyId>.new(self._alloc)
+    var bounds = Vec<traits.ParamEnvBound>.new(self._alloc)
+    var bindings = Vec<traits.AssocBindingInfo>.new(self._alloc)
+    var ret = NO_TY
+    if let .Some(fsig) = out.traitEnv.getFn(mDef) {
+      cand.isUnsafe = fsig.safety == Safety.Unsafe
+      ret = fsig.retTy
+      try params.pushSlice(fsig.paramTys.asSlice())
+      try bounds.pushSlice(fsig.generics.bounds.asSlice())
+      try bindings.pushSlice(fsig.generics.assocBindings.asSlice())
+    }
+    for (var pi: usize = 0; pi < params.len(); pi++) {
+      const sub = try traits.substTyWithSelfAndRegions(self._alloc, &mut out.types, params.asSlice()[pi], selfTy, args, offset)
+      try cand.paramTys.push(try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, sub))
+    }
+    // Qualify `U::IntoIter`-style projections under the method's own bounds first, so that they still
+    // normalize once `U` is known.
+    if (traits.tyHasProjection(&out.types, ret)) {
+      const mEnvId = out.traitEnv.paramEnvIdForDef(mDef)
+      if (mEnvId != 0u32) {
+        const qSnap = ctx.infer.snapshot()
+        ret = try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, mEnvId, ret)
+        ctx.infer.rollback(qSnap)
+      }
+    }
+    const rawRet = try traits.substTyWithSelfAndRegions(self._alloc, &mut out.types, ret, selfTy, args, offset)
+    cand.fnRetTy = try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, rawRet)
+    cand.fnSigTy = try out.types.mkFnPtr(
+      cand.paramTys.asSlice(), cand.fnRetTy, false, cand.isUnsafe ? Safety.Unsafe : Safety.Safe, Abi.Rust, 0u32
+    )
+    if (cand.isVtableCall) { return .Ok(true) }
+    const abSl = bindings.asSlice()
+    for (var bi: usize = 0; bi < bounds.len(); bi++) {
+      var b = bounds.asSlice()[bi]
+      if (offset == 1u32 && (!b.traitDefId.isValid() || b.traitDefId.equals(out.traitEnv.wellKnown.traitSized))) { continue }
+      const rawSelf = try traits.substTyWithSelfAndRegions(self._alloc, &mut out.types, b.boundedTy, selfTy, args, offset)
+      b.boundedTy = try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, rawSelf)
+      const rawArgs = try traits.substGenericArgsDepth(self._alloc, &mut out.types, b.traitArgs, selfTy, args, offset, 0u32)
+      b.traitArgs = try self.normalizeGenericArgs(out, ctx, rawArgs)
+      var outTy = NO_TY
+      const symOut = self.findOutputSym(out, b.traitDefId)
+      const aLo = @cast<usize>(b.assocStart)
+      const aHi = aLo + @cast<usize>(b.assocLen)
+      for (var ai: usize = aLo; ai < aHi && aHi <= abSl.len; ai++) {
+        if (symOut != NO_SYMBOL && abSl[ai].name != symOut) { continue }
+        const subOut = try traits.substTyWithSelfAndRegions(self._alloc, &mut out.types, abSl[ai].ty, selfTy, args, offset)
+        outTy = try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, subOut)
+        break
+      }
+      try cand.whereBounds.push(b)
+      try cand.whereOutputs.push(outTy)
+    }
+    return .Ok(true)
   }
 
   /// Records the autoderef steps up to `chain[ci]` of field access `exprId` when one goes through
@@ -14715,22 +14154,15 @@ impl TypeckEngine {
       return .Ok(out.types.tyError)
     }
     // rustc reports a field named like a method of the receiver as taking the method's value (E0615).
-    var emptyPreArgs: [0]TyId = {}
-    for (var ci: usize = 0; ci < chain.len(); ci++) {
-      const snap = ctx.infer.snapshot()
-      const stepTy = chain.asSlice()[ci].ty
-      var found = (try self.findInherentMethodCandidateOnStep(stepTy, field, GenericArgs.empty(), span, out, ctx)).found
-      if (!found) {
-        const tCand = try self.findTraitMethodCandidateOnStep(
-          stepTy, field, GenericArgs.empty(), emptyPreArgs[0..0], resMap.traitScopeOf(exprId), span, out, ctx, false, false
-        )
-        found = tCand.found || tCand.ambiguous
-      }
-      ctx.infer.rollback(snap)
-      if (found) {
-        _ = try ctx.emitErr(fnRes, diags, DiagCode.MethodTakenAsValue, span, "attempted to take value of method")
-        return .Ok(out.types.tyError)
-      }
+    const snap = ctx.infer.snapshot()
+    var privateMethod = DefId.invalid()
+    const pick = try self.pickMethod(
+      chain.asSlice(), field, GenericArgs.empty(), resMap.traitScopeOf(exprId), resMap, &mut privateMethod, out, ctx
+    )
+    ctx.infer.rollback(snap)
+    if (pick.found || pick.ambiguous) {
+      _ = try ctx.emitErr(fnRes, diags, DiagCode.MethodTakenAsValue, span, "attempted to take value of method")
+      return .Ok(out.types.tyError)
     }
     if (Self.isPrimitiveTy(&out.types, baseRes)) {
       _ = try ctx.emitErr(fnRes, diags, DiagCode.PrimitiveHasNoFields, span, "primitive type has no fields")
