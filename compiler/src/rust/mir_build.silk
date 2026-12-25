@@ -118,6 +118,7 @@ pub type ResolveResult = res.ResMap
 const NO_TRAIT_IDX: u32 = ~0u32
 
 extern fn strtod(nptr: *const u8, endptr: **const u8) -> f64
+extern fn strtof(nptr: *const u8, endptr: **const u8) -> f32
 
 /// The field that element `i` of tuple (struct) pattern `elems` matches: elements after a `..`
 /// count from the end of the `fieldCount` fields.
@@ -2106,8 +2107,10 @@ fn convertCeConstVal(
     },
     .FnItem { defId, args, sym, .. } => {
       // A closure coerced to a fn pointer is reached through its shim: leave it unevaluated so the
-      // constant is emitted as a data object.
-      if (*sym == NO_SYMBOL) {
+      // constant is emitted as a data object. The evaluator makes up the id of a function in the
+      // body of another crate's constant.
+      const te = &typeck.traitEnv
+      if (*sym == NO_SYMBOL || (Type.isVariant(&te.getFn(*defId), .None) && Type.isVariant(&te.getCtor(*defId), .None))) {
         return .Ok(MirConst.fromVal(ty, ConstVal.error()))
       }
       return .Ok(MirConst.fnItem(ty, *defId, *args))
@@ -2133,11 +2136,9 @@ fn parseFloatBits(a: AllocRef, raw: &[u8], isF32: bool) -> u64 {
   }
   _ = buf.push(0u8)
   var endPtr: *const u8 = nullptr
-  const val = unsafe { strtod(@cast<*const u8>(buf.asBytes().ptr), &mut endPtr) }
-  if (isF32) {
-    return @cast<u64>(f32ToBits(@cast<f32>(val)))
-  }
-  return f64ToBits(val)
+  const ptr = @cast<*const u8>(buf.asBytes().ptr)
+  if (isF32) { return @cast<u64>(f32ToBits(unsafe { strtof(ptr, &mut endPtr) })) }
+  return f64ToBits(unsafe { strtod(ptr, &mut endPtr) })
 }
 
 fn findTraitMethodDefId(typeck: &CrateTypeckResult, traitDefId: DefId, nameBytes: &[u8], interner: Option<&IdentInterner>) -> DefId {
@@ -3058,13 +3059,19 @@ fn patListHasByRefBinding(astArena: &ast.AstArena, pats: ast.IdRange, depth: u32
   return false
 }
 
-/// Whether `e` is a `const` block.
-fn isConstElem(astArena: &ast.AstArena, e: ast.ExprId) -> bool {
+/// Whether `e` is a `const` block or names a constant.
+fn isConstElem(astArena: &ast.AstArena, crateRes: &res.ResMap, e: ast.ExprId) -> bool {
   var cur = e
   while (cur != ast.NO_ID) {
     match astArena.exprs.asSlice()[@cast<usize>(cur)].kind {
       .Paren { inner } => { cur = inner },
       .ConstBlock { .. } => { return true },
+      .Path(_) => {
+        return match crateRes.getExprRes(cur) {
+          .Def { kind, .. } => kind == DefKind.Const || kind == DefKind.AssocConst,
+          _ => false,
+        }
+      },
       _ => { return false },
     }
   }
@@ -3133,6 +3140,80 @@ impl MirBodyBuilder {
   /// constants that run a non-const destructor (`E0493`).
   fn activeNeedsDrop(self: &Self, typeck: &CrateTypeckResult, ty: TyId) -> Result<bool, AllocError> {
     return typeMayNeedDrop(self._alloc, typeck, self.paramEnvId, ty)
+  }
+
+  /// Whether evaluating `e` neither writes to a variable nor borrows one mutably.
+  fn isInert(astArena: &ast.AstArena, fnRes: Option<&FnTypeckResult>, e: ast.ExprId, depth: u32) -> bool {
+    if (e == ast.NO_ID) { return true }
+    if (depth > 6u32) { return false }
+    const d = depth + 1u32
+    return match astArena.exprs.asSlice()[@cast<usize>(e)].kind {
+      .Lit(_) | .Path(_) | .Closure { .. } => true,
+      .Paren { inner } => Self.isInert(astArena, fnRes, inner, d),
+      .Field { base, .. } => Self.isInert(astArena, fnRes, base, d),
+      .Index { base, index } => Self.isInert(astArena, fnRes, base, d) && Self.isInert(astArena, fnRes, index, d),
+      .Unary { expr, .. } => Self.isInert(astArena, fnRes, expr, d),
+      .Cast { expr, .. } => Self.isInert(astArena, fnRes, expr, d),
+      .AddrOf { mutability, expr, .. } => mutability != Mutability.Mut && Self.isInert(astArena, fnRes, expr, d),
+      .Binary { lhs, rhs, .. } => Self.isInert(astArena, fnRes, lhs, d) && Self.isInert(astArena, fnRes, rhs, d),
+      .Array { elems } => Self.areInert(astArena, fnRes, elems, d),
+      .Tuple { elems } => Self.areInert(astArena, fnRes, elems, d),
+      .Call { callee, args } => Self.isInert(astArena, fnRes, callee, d) && Self.areInert(astArena, fnRes, args, d),
+      .MethodCall { receiver, args, .. } => {
+        if let .Some(fr) = fnRes {
+          if let .Some(mr) = fr.getMethodRes(e) {
+            if (mr.autorefKind == 2u8) { return false }
+          }
+        }
+        return Self.isInert(astArena, fnRes, receiver, d) && Self.areInert(astArena, fnRes, args, d)
+      },
+      _ => false,
+    }
+  }
+
+  fn areInert(astArena: &ast.AstArena, fnRes: Option<&FnTypeckResult>, es: ast.IdRange, depth: u32) -> bool {
+    const ids = astArena.exprList(es)
+    for (var i: usize = 0; i < ids.len; i++) {
+      if (!Self.isInert(astArena, fnRes, ids[i], depth)) { return false }
+    }
+    return true
+  }
+
+  /// The operand `op` of type `ty` as a value of its own when it names a variable, which the
+  /// operands evaluated after it may change.
+  fn settleOperand(self: &mut Self, typeck: &CrateTypeckResult, op: Operand, exprTy: TyId, span: Span) -> Result<Operand, AllocError> {
+    const p = match op {
+      .Copy(q) => q,
+      .Move(q) => q,
+      .Constant(_) => { return .Ok(op) },
+    }
+    const l = self.body.locals.asSlice()[@cast<usize>(p.local)]
+    if (p.projLen == 0u32 && l.isTemp) { return .Ok(op) }
+    const ty = p.projLen == 0u32 ? l.ty : exprTy
+    if (ty == NO_TY) { return .Ok(op) }
+    const val = try self.freshUninitTemp(typeck, ty, Mutability.Not, span)
+    _ = try self.emitAssign(Place.fromLocal(val), Rvalue.Use(op), span)
+    _ = try self.activateOperand(typeck, val)
+    return .Ok(Operand.Move(Place.fromLocal(val)))
+  }
+
+  /// Settles the operands `ops`, the values of the first expressions of `exprs`, before `next`.
+  fn settleBefore(
+    self: &mut Self,
+    astArena: &ast.AstArena,
+    typeck: &CrateTypeckResult,
+    fnRes: Option<&FnTypeckResult>,
+    ops: &mut [Operand],
+    exprs: &[ast.ExprId],
+    next: ast.ExprId,
+    span: Span,
+  ) -> Result<bool, AllocError> {
+    if (ops.len == 0 || Self.isInert(astArena, fnRes, next, 0u32)) { return .Ok(true) }
+    for (var i: usize = 0; i < ops.len; i++) {
+      const ty = exprs[i] == ast.NO_ID ? NO_TY : self.exprTy(typeck, fnRes, exprs[i])
+      ops[i] = try self.settleOperand(typeck, ops[i], ty, span)
+    }
+    return .Ok(true)
   }
 
   fn freshTemp(self: &mut Self, typeck: &CrateTypeckResult, ty: TyId, mutab: Mutability, span: Span) -> Result<LocalId, AllocError> {
@@ -5049,9 +5130,8 @@ impl MirBodyBuilder {
                     mc.genericArgs = nr.genericArgs
                   }
                 }
-              } else if (kind == DefKind.Const && mc.val.kind != ConstValKind.Error) {
-                mc.item = defId
               }
+              if (kind == DefKind.Const && mc.val.kind != ConstValKind.Error) { mc.item = defId }
               _ = try self.emitAssign(dest, Rvalue.Use(Operand.Constant(mc)), span)
               return .Ok(true)
             }
@@ -5077,7 +5157,7 @@ impl MirBodyBuilder {
             .genericArgs = ga,
             .bytesStart = 0u32,
             .bytesLen = 0u32,
-            .item = DefId.invalid(),
+            .item = (kind == DefKind.Const) ? defId : DefId.invalid(),
           })),
             span
           )
@@ -5208,6 +5288,7 @@ impl MirBodyBuilder {
     : typeck.types.tyListSlice(TyList.empty())
     for (var i: usize = 0; i < es.len; i++) {
       const et = (i < elemTys.len) ? elemTys[i] : NO_TY
+      _ = try self.settleBefore(astArena, typeck, fnRes, ops.asMutSlice(), es, es[i], span)
       try ops.push(try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, es[i], et))
     }
     const rv = try self.body.makeAggregateRvalue(AggregateKind.Tuple, ops.asSlice())
@@ -5235,6 +5316,7 @@ impl MirBodyBuilder {
       : typeck.types.tyUnit
     var ops = Vec<Operand>.new(self._alloc)
     for (var i: usize = 0; i < es.len; i++) {
+      _ = try self.settleBefore(astArena, typeck, fnRes, ops.asMutSlice(), es, es[i], span)
       try ops.push(try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, es[i], elemTy))
     }
     const rv = try self.body.makeAggregateRvalue(AggregateKind.Array(elemTy), ops.asSlice())
@@ -5269,13 +5351,35 @@ impl MirBodyBuilder {
     const elemTy = (typeck.types.node(ty).kind == TyKind.Array)
     ? typeck.types.node(ty).inner
       : NO_TY
-    // `[const { .. }; 0]` does not name the constant, which may fail.
-    if (cnt == 0u64 && typeck.types.node(ty).constVal.kind == ConstValKind.Uint && isConstElem(astArena, elem)) {
+    // `[C; 0]` does not name the constant, which may fail and has no destructor to run.
+    if (cnt == 0u64 && typeck.types.node(ty).constVal.kind == ConstValKind.Uint && isConstElem(astArena, crateRes, elem)) {
       const none = try self.body.makeAggregateRvalue(AggregateKind.Array(elemTy), Vec<Operand>.new(self._alloc).asSlice())
       _ = try self.emitAssign(dest, none, span)
       return .Ok(true)
     }
     const op = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elem, elemTy)
+    if (cnt == 0u64 && typeck.types.node(ty).constVal.kind == ConstValKind.Uint) {
+      if let .Move(p) = op {
+        if (elemTy != NO_TY && try self.activeNeedsDrop(typeck, elemTy)) {
+          const nextBb = try self.newCurBlock(span)
+          const cleanupBb = try self.buildCurCleanup(span)
+          self.setCurTerm(
+            TerminatorKind.Drop {
+            .place = p,
+            .target = nextBb,
+            .unwind = (cleanupBb != NO_BB) ? UnwindAction.Cleanup : UnwindAction.Continue,
+            .cleanupBlock = cleanupBb,
+          },
+            span
+          )
+          const sc = self.curScope
+          self.switchTo(nextBb, sc)
+        }
+      }
+      const none = try self.body.makeAggregateRvalue(AggregateKind.Array(elemTy), Vec<Operand>.new(self._alloc).asSlice())
+      _ = try self.emitAssign(dest, none, span)
+      return .Ok(true)
+    }
     _ = try self.emitAssign(dest, Rvalue.Repeat { .operand = op, .count = cnt }, span)
     return .Ok(true)
   }
@@ -5697,6 +5801,8 @@ impl MirBodyBuilder {
       const val = try self.freshTemp(typeck, lhsTy, Mutability.Not, span)
       _ = try self.emitAssign(Place.fromLocal(val), Rvalue.Use(rhsOp), span)
       rhsOp = Operand.Move(Place.fromLocal(val))
+    } else if (!Self.isInert(astArena, fnRes, lhs, 0u32)) {
+      rhsOp = try self.settleOperand(typeck, rhsOp, lhsTy, span)
     }
     const lhsP = try self.lowerExprToPlace(cs, astArena, crateRes, typeck, fnRes, tokens, interner, lhs, true)
     _ = try self.emitAssign(lhsP.place, Rvalue.Use(rhsOp), span)
@@ -6527,6 +6633,10 @@ impl MirBodyBuilder {
       rhsOp = Operand.Move(Place.fromLocal(rTmp))
     } else {
       lhsOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, lhs, NO_TY)
+      if (!Self.isInert(astArena, fnRes, rhs, 0u32)) {
+        const lhsTy = self.exprTy(typeck, fnRes, lhs)
+        lhsOp = try self.settleOperand(typeck, lhsOp, lhsTy, span)
+      }
       rhsOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, rhs, NO_TY)
     }
     var mDef = mrCopy.methodDefId
@@ -6699,6 +6809,7 @@ impl MirBodyBuilder {
 
     var lTy = self.exprTy(typeck, fnRes, lhs)
     var lOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, lhs, NO_TY)
+    if (!Self.isInert(astArena, fnRes, rhs, 0u32)) { lOp = try self.settleOperand(typeck, lOp, lTy, span) }
     var rOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, rhs, isComparisonBinOp(op) ? lTy : NO_TY)
     if (lTy != NO_TY && typeck.types.node(lTy).kind == TyKind.Ref) {
       lOp = try self.derefBinaryOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, lhs, lTy, lOp, span)
@@ -6782,10 +6893,17 @@ impl MirBodyBuilder {
       }
     }
 
-    const lhsP = try self.lowerExprToPlace(cs, astArena, crateRes, typeck, fnRes, tokens, interner, lhs, true)
-    var rhsOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, rhs, NO_TY)
     const rTy = self.exprTy(typeck, fnRes, rhs)
-    if (rTy != NO_TY && typeck.types.node(rTy).kind == TyKind.Ref) {
+    const rhsIsRef = rTy != NO_TY && typeck.types.node(rTy).kind == TyKind.Ref
+    // `a += b` of primitive types evaluates `b` first. `a += &b` is a call.
+    var rhsOp = Operand.Constant(MirConst.zeroSized(typeck.types.tyUnit))
+    if (!rhsIsRef) {
+      rhsOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, rhs, NO_TY)
+      if (!Self.isInert(astArena, fnRes, lhs, 0u32)) { rhsOp = try self.settleOperand(typeck, rhsOp, rTy, span) }
+    }
+    const lhsP = try self.lowerExprToPlace(cs, astArena, crateRes, typeck, fnRes, tokens, interner, lhs, true)
+    if (rhsIsRef) {
+      rhsOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, rhs, NO_TY)
       const innerR = safeTy(&typeck.types, typeck.types.node(rTy).inner)
       if (self.isExprPlace(astArena, crateRes, rhs)) {
         const rp = try self.lowerExprToPlace(cs, astArena, crateRes, typeck, fnRes, tokens, interner, rhs, false)
@@ -6849,6 +6967,7 @@ impl MirBodyBuilder {
               const nrCopy = *nr
               var ops = Vec<Operand>.new(self._alloc)
               for (var i: usize = 0; i < argIds.len; i++) {
+                _ = try self.settleBefore(astArena, typeck, fnRes, ops.asMutSlice(), argIds, argIds[i], span)
                 try ops.push(try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, argIds[i], NO_TY))
               }
               const vIdx = (nrCopy.kind == NodeResolutionKind.EnumVariant) ? nrCopy.variantIdx : 0u32
@@ -7018,6 +7137,7 @@ impl MirBodyBuilder {
       const rawExpP = (ai < paramTys.len()) ? paramTys.asSlice()[ai] : NO_TY
       const argTy = self.exprTy(typeck, fnRes, argIds[ai])
       const expP = fallbackArgExpTy(typeck, &cs.tyIndex, fnRes, argIds[ai], rawExpP, argTy)
+      _ = try self.settleBefore(astArena, typeck, fnRes, callArgs.asMutSlice(), argIds, argIds[ai], span)
       self.argExpr = argIds[ai]
       try callArgs.push(try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, argIds[ai], expP))
     }
@@ -7167,6 +7287,11 @@ impl MirBodyBuilder {
       const rawExpP = (ai + 1usize < paramTys.len()) ? paramTys.asSlice()[ai + 1usize] : NO_TY
       const argTy = self.exprTy(typeck, fnRes, argIds[ai])
       const expP = fallbackArgExpTy(typeck, &cs.tyIndex, fnRes, argIds[ai], rawExpP, argTy)
+      if (!Self.isInert(astArena, fnRes, argIds[ai], 0u32)) {
+        const recvOp = try self.settleOperand(typeck, callArgs.asSlice()[0], recvP.ty, span)
+        callArgs.asMutSlice()[0] = recvOp
+        _ = try self.settleBefore(astArena, typeck, fnRes, callArgs.asMutSlice()[1..], argIds, argIds[ai], span)
+      }
       self.argExpr = argIds[ai]
       try callArgs.push(try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, argIds[ai], expP))
     }
@@ -7305,6 +7430,7 @@ impl MirBodyBuilder {
     }
 
     var evalOps = Vec<Operand>.new(self._alloc)
+    var evalExprs = Vec<ast.ExprId>.new(self._alloc)
     var evalFieldIdx = Vec<u32>.new(self._alloc)
     var hasSlot = try Vec<bool>.zeroed(self._alloc, totalFields)
 
@@ -7332,6 +7458,7 @@ impl MirBodyBuilder {
       if (fe.expr != ast.NO_ID) {
         const fArgTy = self.exprTy(typeck, fnRes, fe.expr)
         const safeFTy = fallbackArgExpTy(typeck, &cs.tyIndex, fnRes, fe.expr, expFTy, fArgTy)
+        _ = try self.settleBefore(astArena, typeck, fnRes, evalOps.asMutSlice(), evalExprs.asSlice(), fe.expr, span)
         op = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, fe.expr, safeFTy)
       } else {
         var foundSh = false
@@ -7356,6 +7483,7 @@ impl MirBodyBuilder {
         }
       }
       try evalOps.push(op)
+      try evalExprs.push(fe.expr)
       try evalFieldIdx.push(fSlot)
       if (@cast<usize>(fSlot) < hasSlot.len()) {
         hasSlot.asMutSlice()[@cast<usize>(fSlot)] = true
@@ -10816,7 +10944,8 @@ fn rvalueMayFail(rv: &Rvalue) -> bool {
     },
     .UnaryOp { op, .. } => *op == UnOp.Neg,
     .Use(op) => match op {
-      .Constant(mc) => mc.val.kind == ConstValKind.Unevaluated,
+      // A constant item is evaluated even when nothing uses it.
+      .Constant(mc) => mc.val.kind == ConstValKind.Unevaluated && !mc.item.isValid(),
       _ => false,
     },
     _ => false,
@@ -11253,6 +11382,7 @@ pub fn optimizeMirBody(a: AllocRef, body: &mut MirBody) -> Result<bool, AllocErr
     }
     bb.statements = kept
   }
+  for (var li: usize = 0; li < nLocals; li++) { body.locals.asMutSlice()[li].isUnused = !usedLocals.asSlice()[li] }
 
   const nBlocks = body.basicBlocks.len()
   var fwdTarget = try Vec<BasicBlockId>.withCapacity(a, nBlocks)
