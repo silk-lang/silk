@@ -391,11 +391,7 @@ pub trait Iterator {
         F: FnMut(Self::Item) -> U,
     {
         FlatMap {
-            inner: Flatten {
-                iter: Map { iter: self, f }.fuse(),
-                frontiter: None,
-                backiter: None,
-            },
+            inner: FlattenCompat::new(Map { iter: self, f }.fuse()),
         }
     }
 
@@ -405,11 +401,7 @@ pub trait Iterator {
         Self: Sized,
         Self::Item: IntoIterator,
     {
-        Flatten {
-            iter: self.fuse(),
-            frontiter: None,
-            backiter: None,
-        }
+        Flatten { inner: FlattenCompat::new(self.fuse()) }
     }
 
     #[inline]
@@ -1505,14 +1497,108 @@ impl<B, I: DoubleEndedIterator, F: FnMut(I::Item) -> Option<B>> DoubleEndedItera
 }
 impl<B, I: FusedIterator, F: FnMut(I::Item) -> Option<B>> FusedIterator for FilterMap<I, F> {}
 
+/// The state of `Flatten` and `FlatMap`: `I` yields what turns into iterators of type `U`.
+#[derive(Clone)]
+struct FlattenCompat<I, U> {
+    iter: Fuse<I>,
+    frontiter: Option<U>,
+    backiter: Option<U>,
+}
+
+impl<I, U> FlattenCompat<I, U> {
+    fn new(iter: Fuse<I>) -> Self {
+        FlattenCompat { iter, frontiter: None, backiter: None }
+    }
+}
+
+impl<I, U> Iterator for FlattenCompat<I, U>
+where
+    I: Iterator,
+    I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+    U: Iterator,
+{
+    type Item = U::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<U::Item> {
+        loop {
+            if let Some(ref mut inner) = self.frontiter {
+                if let Some(elt) = inner.next() {
+                    return Some(elt);
+                }
+                self.frontiter = None;
+            }
+            match self.iter.next() {
+                Some(next_inner) => self.frontiter = Some(next_inner.into_iter()),
+                None => {
+                    let elt = self.backiter.as_mut()?.next();
+                    if elt.is_none() {
+                        self.backiter = None;
+                    }
+                    return elt;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (flo, fhi) = self.frontiter.as_ref().map_or((0, Some(0)), U::size_hint);
+        let (blo, bhi) = self.backiter.as_ref().map_or((0, Some(0)), U::size_hint);
+        let hi = match (self.iter.size_hint(), fhi, bhi) {
+            ((0, Some(0)), Some(a), Some(b)) => a.checked_add(b),
+            _ => None,
+        };
+        (flo.saturating_add(blo), hi)
+    }
+}
+
+impl<I, U> DoubleEndedIterator for FlattenCompat<I, U>
+where
+    I: DoubleEndedIterator,
+    I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+    U: DoubleEndedIterator,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<U::Item> {
+        loop {
+            if let Some(ref mut inner) = self.backiter {
+                if let Some(elt) = inner.next_back() {
+                    return Some(elt);
+                }
+                self.backiter = None;
+            }
+            match self.iter.next_back() {
+                Some(next_inner) => self.backiter = Some(next_inner.into_iter()),
+                None => {
+                    let elt = self.frontiter.as_mut()?.next_back();
+                    if elt.is_none() {
+                        self.frontiter = None;
+                    }
+                    return elt;
+                }
+            }
+        }
+    }
+}
+
 pub struct Flatten<I>
 where
     I: Iterator,
     I::Item: IntoIterator,
 {
-    iter: Fuse<I>,
-    frontiter: Option<<I::Item as IntoIterator>::IntoIter>,
-    backiter: Option<<I::Item as IntoIterator>::IntoIter>,
+    inner: FlattenCompat<I, <I::Item as IntoIterator>::IntoIter>,
+}
+
+impl<I> Clone for Flatten<I>
+where
+    I: Iterator + Clone,
+    I::Item: IntoIterator,
+    <I::Item as IntoIterator>::IntoIter: Clone,
+{
+    fn clone(&self) -> Self {
+        Flatten { inner: self.inner.clone() }
+    }
 }
 
 impl<I> Iterator for Flatten<I>
@@ -1524,18 +1610,11 @@ where
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(ref mut inner) = self.frontiter {
-                if let Some(elt) = inner.next() {
-                    return Some(elt);
-                }
-                self.frontiter = None;
-            }
-            match self.iter.next() {
-                Some(next_inner) => self.frontiter = Some(next_inner.into_iter()),
-                None => return self.backiter.as_mut().and_then(|it| it.next()),
-            }
-        }
+        self.inner.next()
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
     }
 }
 
@@ -1547,20 +1626,10 @@ where
 {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(ref mut inner) = self.backiter {
-                if let Some(elt) = inner.next_back() {
-                    return Some(elt);
-                }
-                self.backiter = None;
-            }
-            match self.iter.next_back() {
-                Some(next_inner) => self.backiter = Some(next_inner.into_iter()),
-                None => return self.frontiter.as_mut().and_then(|it| it.next_back()),
-            }
-        }
+        self.inner.next_back()
     }
 }
+
 impl<I> FusedIterator for Flatten<I>
 where
     I: Iterator,
@@ -1568,11 +1637,17 @@ where
 {
 }
 
-pub struct FlatMap<I: Iterator, U: IntoIterator, F>
+pub struct FlatMap<I, U: IntoIterator, F> {
+    inner: FlattenCompat<Map<I, F>, U::IntoIter>,
+}
+
+impl<I: Clone, U: IntoIterator, F: Clone> Clone for FlatMap<I, U, F>
 where
-    F: FnMut(I::Item) -> U,
+    U::IntoIter: Clone,
 {
-    inner: Flatten<Map<I, F>>,
+    fn clone(&self) -> Self {
+        FlatMap { inner: self.inner.clone() }
+    }
 }
 
 impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<I, U, F> {
@@ -1580,6 +1655,10 @@ impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<
     #[inline]
     fn next(&mut self) -> Option<U::Item> {
         self.inner.next()
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
     }
 }
 
@@ -2542,14 +2621,9 @@ impl<I: fmt::Debug, F> fmt::Debug for FilterMap<I, F> {
     }
 }
 
-impl<I> fmt::Debug for Flatten<I>
-where
-    I: Iterator + fmt::Debug,
-    I::Item: IntoIterator,
-    <I::Item as IntoIterator>::IntoIter: fmt::Debug,
-{
+impl<I: fmt::Debug, U: fmt::Debug> fmt::Debug for FlattenCompat<I, U> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Flatten")
+        f.debug_struct("FlattenCompat")
             .field("iter", &self.iter)
             .field("frontiter", &self.frontiter)
             .field("backiter", &self.backiter)
@@ -2557,9 +2631,19 @@ where
     }
 }
 
-impl<I: Iterator + fmt::Debug, U: IntoIterator, F> fmt::Debug for FlatMap<I, U, F>
+impl<I> fmt::Debug for Flatten<I>
 where
-    F: FnMut(I::Item) -> U,
+    I: Iterator + fmt::Debug,
+    I::Item: IntoIterator,
+    <I::Item as IntoIterator>::IntoIter: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Flatten").field("inner", &self.inner).finish()
+    }
+}
+
+impl<I: fmt::Debug, U: IntoIterator, F> fmt::Debug for FlatMap<I, U, F>
+where
     U::IntoIter: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
