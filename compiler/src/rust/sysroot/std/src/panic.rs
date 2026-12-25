@@ -45,9 +45,13 @@ type CheckPanicFn =
     extern "C-unwind" fn(u32, *const u8, usize, *const u8, usize, u32, u32, usize, usize) -> !;
 
 /// `__silk_rust_check_panic` kinds besides a message panic (0): a bounds check (`index`, `len`),
-/// and a panic that must not unwind (escaping a function that cannot unwind, or a cleanup).
+/// and panics that must not unwind: from `CHECK_PANIC_NOUNWIND` on (escaping a function that cannot
+/// unwind, a cleanup, a null pointer), a misaligned pointer (the alignment and the address in
+/// `index` and `len`) and an invalid enum value (in `index`).
 const CHECK_PANIC_BOUNDS: u32 = 1;
 const CHECK_PANIC_NOUNWIND: u32 = 2;
+const CHECK_PANIC_MISALIGNED: u32 = 3;
+const CHECK_PANIC_ENUM: u32 = 4;
 
 struct TlsPanicState {
     depth: usize,
@@ -410,10 +414,17 @@ extern "C-unwind" fn check_panic_entry(
             "index out of bounds: the len is {} but the index is {}",
             len, index
         ))
+    } else if kind == CHECK_PANIC_MISALIGNED {
+        box_any_send(alloc_crate::format!(
+            "{}: address must be a multiple of {:#x} but is {:#x}",
+            msg, index, len
+        ))
+    } else if kind == CHECK_PANIC_ENUM {
+        box_any_send(alloc_crate::format!("{} {:#x}", msg, index))
     } else {
         box_any_send(msg)
     };
-    let can_unwind = kind != CHECK_PANIC_NOUNWIND;
+    let can_unwind = kind < CHECK_PANIC_NOUNWIND;
     let hook_invoked = invoke_custom_hook(&*boxed, Some(&loc), can_unwind);
     if !hook_invoked {
         let hook_info = PanicHookInfo {

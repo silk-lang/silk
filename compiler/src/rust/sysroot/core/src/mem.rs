@@ -6,6 +6,8 @@ use crate::default::Default;
 use crate::fmt;
 use crate::hash::{Hash, Hasher};
 use crate::intrinsics;
+#[cfg(silk_rustc)]
+use crate::marker::DiscriminantKind;
 use crate::marker::{Copy, Sized};
 use crate::ops::{Deref, DerefMut};
 use crate::ptr;
@@ -75,10 +77,7 @@ pub fn take<T: Default>(dest: &mut T) -> T {
 }
 
 /// Reinterprets the bits of a value of one type as another type.
-#[inline(always)]
-pub const unsafe fn transmute<Src, Dst>(src: Src) -> Dst {
-    intrinsics::transmute(src)
-}
+pub use crate::intrinsics::transmute;
 
 /// Interprets `src` as having type `&Dst` and reads a copy of it.
 #[inline(always)]
@@ -99,14 +98,11 @@ pub unsafe fn zeroed<T>() -> T {
 }
 
 /// Opaque type representing the discriminant of an enum.
-pub struct Discriminant<T> {
-    #[cfg(silk_rustc)]
-    val: u64,
-    #[cfg(silk_rustc)]
-    _marker: crate::marker::PhantomData<fn() -> T>,
-    #[cfg(not(silk_rustc))]
-    inner: ::core::mem::Discriminant<T>,
-}
+#[cfg(silk_rustc)]
+pub struct Discriminant<T>(<T as DiscriminantKind>::Discriminant);
+
+#[cfg(not(silk_rustc))]
+pub struct Discriminant<T>(::core::mem::Discriminant<T>);
 
 impl<T> Clone for Discriminant<T> {
     #[inline]
@@ -120,59 +116,53 @@ impl<T> Copy for Discriminant<T> {}
 impl<T> PartialEq for Discriminant<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        #[cfg(silk_rustc)]
-        {
-            self.val == other.val
-        }
-        #[cfg(not(silk_rustc))]
-        {
-            self.inner == other.inner
-        }
+        self.0 == other.0
     }
 }
 
 impl<T> Eq for Discriminant<T> {}
 
 impl<T> Hash for Discriminant<T> {
+    #[cfg(silk_rustc)]
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        #[cfg(silk_rustc)]
-        {
-            self.val.hash(state);
-        }
-        #[cfg(not(silk_rustc))]
-        {
-            unsafe {
-                let sz = ::core::mem::size_of::<::core::mem::Discriminant<T>>();
-                let p = (&self.inner as *const ::core::mem::Discriminant<T>) as *const u8;
-                state.write(crate::slice::from_raw_parts(p, sz));
-            }
+        self.0.hash(state);
+    }
+
+    #[cfg(not(silk_rustc))]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        unsafe {
+            let sz = ::core::mem::size_of::<::core::mem::Discriminant<T>>();
+            let p = (&self.0 as *const ::core::mem::Discriminant<T>) as *const u8;
+            state.write(crate::slice::from_raw_parts(p, sz));
         }
     }
 }
 
 impl<T> fmt::Debug for Discriminant<T> {
+    #[cfg(silk_rustc)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Discriminant").field(&self.0).finish()
+    }
+
+    #[cfg(not(silk_rustc))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Discriminant(...)")
     }
 }
 
 /// Returns a value uniquely identifying the enum variant in `v`.
+#[cfg(silk_rustc)]
+#[inline]
+pub const fn discriminant<T>(v: &T) -> Discriminant<T> {
+    Discriminant(intrinsics::discriminant_value(v))
+}
+
+/// Returns a value uniquely identifying the enum variant in `v`.
+#[cfg(not(silk_rustc))]
 #[inline]
 pub fn discriminant<T>(v: &T) -> Discriminant<T> {
-    #[cfg(silk_rustc)]
-    {
-        Discriminant {
-            val: intrinsics::discriminant_value(v),
-            _marker: crate::marker::PhantomData,
-        }
-    }
-    #[cfg(not(silk_rustc))]
-    {
-        Discriminant {
-            inner: ::core::mem::discriminant(v),
-        }
-    }
+    Discriminant(::core::mem::discriminant(v))
 }
 
 /// A wrapper to inhibit the compiler from automatically calling `T`'s destructor.

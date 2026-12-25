@@ -20,7 +20,7 @@ extern "rust-intrinsic" {
     pub fn needs_drop<T: ?Sized>() -> bool;
     pub fn type_id<T: ?Sized + 'static>() -> u128;
     pub fn type_name<T: ?Sized>() -> &'static str;
-    pub fn discriminant_value<T>(v: &T) -> u64;
+    pub fn discriminant_value<T>(v: &T) -> <T as crate::marker::DiscriminantKind>::Discriminant;
 
     pub fn transmute<Src, Dst>(src: Src) -> Dst;
     pub fn transmute_unchecked<Src, Dst>(src: Src) -> Dst;

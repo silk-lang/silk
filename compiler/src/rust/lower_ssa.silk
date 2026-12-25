@@ -563,6 +563,8 @@ owned struct FnLowerCtx {
   targetId: TargetId,
   externCrateIdx: u32,
   overflowChecks: bool,
+  /// Whether the body gets rustc's checks of raw pointer accesses and of transmutes to enums.
+  ubChecks: bool,
   isCleanupFn: bool,
   isCAbi: bool,
   sretPtr: u64,
@@ -2397,6 +2399,198 @@ fn storePairToPlace(
   }
   const repr = try computeTypeReprEnv(env, res.ty)
   return storePairToAddr(&mut ctx.f, &repr, pv, res.addr, false)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Checks Of Undefined Behavior (debug assertions)
+// -------------------------------------------------------------------------------------------------
+/// Continues in a new block when `ok` holds; otherwise panics without unwinding.
+fn emitUbCheck(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  ok: u64,
+  kind: u64,
+  msg: &[u8],
+  a: u64,
+  b: u64,
+  span: Span,
+) -> Result<bool, AllocError> {
+  const bPass = try ctx.f.newBlock()
+  const bFail = try ctx.f.newBlock()
+  _ = try ctx.f.branchExpecting(ok, bPass, bFail, ssaExpectTrue)
+  ctx.f.startBlock(bFail)
+  const site = panicSite(ctx, span)
+  _ = try emitCheckPanicCall(env, &mut ctx.f, kind, msg, site, a, b)
+  ctx.f.startBlock(bPass)
+  return .Ok(true)
+}
+
+/// Checks the raw pointer `place` is reached through, before it is read, written or borrowed: it
+/// must be aligned for its pointee, and not null unless a zero-sized value is read or written.
+fn emitPlaceUbChecks(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  place: Place,
+  isBorrow: bool,
+  span: Span,
+) -> Result<bool, AllocError> {
+  if (!ctx.ubChecks || ctx.isCleanupFn || place.projLen == 0u32) { return .Ok(true) }
+  const projs = body.placeProjections(place)
+  var di = projs.len
+  while (di > 0usize) {
+    if let Projection.Deref = projs[di - 1usize] { break }
+    di -= 1usize
+  }
+  if (di == 0usize) { return .Ok(true) }
+  di -= 1usize
+  var ptrPlace = place
+  ptrPlace.projLen = @cast<u32>(di)
+  const ptrTy = try placeTypeAfterProjs(env, ctx, body, ptrPlace)
+  if (ptrTy == NO_TY || env.types.node(ptrTy).kind != TyKind.RawPtr) { return .Ok(true) }
+  const pointee = env.types.node(ptrTy).inner
+  if ((try computeTypeReprEnv(env, ptrTy)).cls != ReprClass.Scalar) { return .Ok(true) }
+  const pr = try computeTypeReprEnv(env, pointee)
+  const ov = try loadPlacePair(env, ctx, body, ptrPlace)
+  const addr = try ctx.f.cast(Cast.PtrToInt, ov.pv.v0, ctx.wordKind)
+
+  // A borrow of a field needs only the field to be aligned.
+  var align = pr.align
+  var alignAddr = addr
+  if (isBorrow && di + 1usize < projs.len) {
+    const fieldTy = try placeTypeAfterProjs(env, ctx, body, place)
+    if (fieldTy != NO_TY) {
+      const fr = try computeTypeReprEnv(env, fieldTy)
+      const target = try resolvePlace(env, ctx, body, place)
+      align = (target.addr != none() && target.meta == none()) ? fr.align : 1u64
+      if (align > 1u64) { alignAddr = try ctx.f.cast(Cast.PtrToInt, target.addr, ctx.wordKind) }
+    }
+  }
+  const zero = try ctx.f.word(0u64)
+  if (align > 1u64) {
+    const c1 = try ctx.f.word(align - 1u64)
+    const low = try ctx.f.binary(Binary.And, alignAddr, c1)
+    const aligned = try ctx.f.compare(Predicate.Eq, low, zero)
+    const alignV = try ctx.f.word(align)
+    _ = try emitUbCheck(
+      env, ctx, aligned, rust_rt.CHECK_PANIC_MISALIGNED, "misaligned pointer dereference", alignV, alignAddr, span
+    )
+  }
+  if (isBorrow || pr.size > 0u64) {
+    const nonNull = try ctx.f.compare(Predicate.Ne, addr, zero)
+    const msg: &[u8] = isBorrow ? "null reference produced" : "null pointer dereference occurred"
+    _ = try emitUbCheck(env, ctx, nonNull, rust_rt.CHECK_PANIC_NOUNWIND, msg, none(), none(), span)
+  }
+  return .Ok(true)
+}
+
+fn emitOperandUbChecks(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  op: &Operand,
+  span: Span,
+) -> Result<bool, AllocError> {
+  return match *op {
+    Operand.Copy(pl) => emitPlaceUbChecks(env, ctx, body, pl, false, span),
+    Operand.Move(pl) => emitPlaceUbChecks(env, ctx, body, pl, false, span),
+    Operand.Constant(_) => .Ok(true),
+  }
+}
+
+fn emitAssignUbChecks(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  dest: Place,
+  rvalue: &Rvalue,
+  span: Span,
+) -> Result<bool, AllocError> {
+  if (!ctx.ubChecks || ctx.isCleanupFn) { return .Ok(true) }
+  match *rvalue {
+    Rvalue.Use(op) => { _ = try emitOperandUbChecks(env, ctx, body, &op, span) },
+    Rvalue.Repeat { operand, .. } => { _ = try emitOperandUbChecks(env, ctx, body, &operand, span) },
+    Rvalue.Cast { operand, .. } => { _ = try emitOperandUbChecks(env, ctx, body, &operand, span) },
+    Rvalue.UnaryOp { operand, .. } => { _ = try emitOperandUbChecks(env, ctx, body, &operand, span) },
+    Rvalue.BinaryOp { lhs, rhs, .. } => {
+      _ = try emitOperandUbChecks(env, ctx, body, &lhs, span)
+      _ = try emitOperandUbChecks(env, ctx, body, &rhs, span)
+    },
+    Rvalue.Ref { place, .. } => { _ = try emitPlaceUbChecks(env, ctx, body, place, true, span) },
+    Rvalue.Aggregate { opsStart, opsLen, .. } => {
+      const ops = body.rvalueOperands(opsStart, opsLen)
+      for (var i: usize = 0; i < ops.len; i++) {
+        _ = try emitOperandUbChecks(env, ctx, body, &ops[i], span)
+      }
+    },
+    _ => {},
+  }
+  return emitPlaceUbChecks(env, ctx, body, dest, false, span)
+}
+
+/// Checks the tag of the bytes at `addr`, transmuted from `srcTy`, before they become the enum `enumTy`.
+fn emitEnumTransmuteCheck(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  srcTy: TyId,
+  enumTy: TyId,
+  addr: u64,
+  span: Span,
+) -> Result<bool, AllocError> {
+  const msg = "trying to construct an enum from an invalid value"
+  const lid = match ensureLayoutEnvDepth(env, enumTy, 0u32) {
+    .Ok(l) => l,
+    .Err(_) => { return .Ok(true) },
+  }
+  var isNiche = false
+  var untagged = 0u32
+  var tagOff = 0u64
+  var tagSz = 0u8
+  var nicheRange = WrappingRange.full(1u8)
+  var isEmpty = false
+  var valid = Vec<u64>.new(env.a)
+  match &env.layouts.get(lid).variants {
+    .Empty => { isEmpty = true },
+    .Single { .. } => { return .Ok(true) },
+    .Multiple { tagEncoding, tagOffset, tagSize, untaggedVariant, nicheRange: nr, variants, .. } => {
+      isNiche = *tagEncoding == TagEncodingKind.Niche
+      untagged = *untaggedVariant
+      tagOff = *tagOffset
+      tagSz = *tagSize
+      nicheRange = *nr
+      const vs = variants.asSlice()
+      for (var i: usize = 0; i < vs.len; i++) {
+        if (!isNiche || vs[i].variantIdx != untagged) { try valid.push(vs[i].physTagLo) }
+      }
+    },
+  }
+  if (isEmpty) {
+    if let .Ok(srcLid) = ensureLayoutEnvDepth(env, srcTy, 0u32) {
+      if (env.layouts.get(srcLid).isUninhabited) { return .Ok(true) }
+    }
+    const never = try ctx.f.flag(false)
+    const c3 = try ctx.f.word(0u64)
+    return emitUbCheck(env, ctx, never, rust_rt.CHECK_PANIC_ENUM, msg, c3, none(), span)
+  }
+  if (tagSz == 0u8 || tagSz > 8u8) { return .Ok(true) }
+  const tagK = Kind.integer(@cast<usize>(tagSz) * 8usize)
+  const tag = try ctx.f.load(tagK, addr, tagOff, @cast<usize>(tagSz))
+  var ok = try ctx.f.flag(false)
+  for (var i: usize = 0; i < valid.len(); i++) {
+    const c4 = try ctx.f.exactConstant(tagK, valid.asSlice()[i], 0u64)
+    const eq = try ctx.f.compare(Predicate.Eq, tag, c4)
+    ok = try ctx.f.binary(Binary.Or, ok, eq)
+  }
+  if (isNiche) {
+    const c5 = try ctx.f.exactConstant(tagK, nicheRange.start.lo, nicheRange.start.hi)
+    const ge = try ctx.f.compare(Predicate.Uge, tag, c5)
+    const c6 = try ctx.f.exactConstant(tagK, nicheRange.end.lo, nicheRange.end.hi)
+    const le = try ctx.f.compare(Predicate.Ule, tag, c6)
+    const inRange = try ctx.f.binary(nicheRange.start.le(nicheRange.end) ? Binary.And : Binary.Or, ge, le)
+    ok = try ctx.f.binary(Binary.Or, ok, inRange)
+  }
+  const shown = try emitIntCast(&mut ctx.f, tag, false, ctx.wordKind)
+  return emitUbCheck(env, ctx, ok, rust_rt.CHECK_PANIC_ENUM, msg, shown, none(), span)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -4750,6 +4944,18 @@ fn lowerIntrinsicCall(
       const sov = try lowerOperandPair(env, ctx, body, &callArgs[0])
       const srcPv = sov.pv
       const srcRepr = sov.repr
+      if (ctx.ubChecks) {
+        const dn = *env.types.node(destRes.ty)
+        var isEnum = false
+        if (dn.kind == TyKind.Adt) {
+          if let .Some(def) = env.adts.get(dn.defId) { isEnum = def.kind == AdtKind.Enum }
+        }
+        if (isEnum) {
+          const tmp = try ctx.f.slotOf(maxU64(1u64, srcRepr.size), maxU64(srcRepr.align, destRepr.align))
+          _ = try storePairToAddr(&mut ctx.f, &srcRepr, srcPv, tmp, false)
+          _ = try emitEnumTransmuteCheck(env, ctx, sov.ty, destRes.ty, tmp, span)
+        }
+      }
       if (destRepr.cls != ReprClass.Zst) {
         if (srcRepr.cls == ReprClass.Scalar && destRepr.cls == ReprClass.Scalar && !srcRepr.isBoolA && !destRepr.isBoolA
           && srcRepr.kindA.storeSize() == destRepr.kindA.storeSize()) {
@@ -8047,6 +8253,7 @@ fn lowerBodyBlocks(
       match st.kind {
         StatementKind.Assign { place, rvalue } => {
           ctx.checkCleanupBb = (si == edgeStmt && !isCleanupPass) ? edgeCleanup : NO_BB
+          _ = try emitAssignUbChecks(env, ctx, body, place, &rvalue, st.span)
           _ = try lowerAssignRvalue(env, ctx, body, place, &rvalue, st.span)
           ctx.checkCleanupBb = NO_BB
         },
@@ -8142,6 +8349,11 @@ fn lowerBodyBlocks(
         }
       },
       TerminatorKind.Call { func, args, destination, target, unwind, cleanupBlock } => {
+        const callArgs = args.asSlice()
+        for (var ai: usize = 0; ai < callArgs.len; ai++) {
+          _ = try emitOperandUbChecks(env, ctx, body, &callArgs[ai], term.span)
+        }
+        _ = try emitPlaceUbChecks(env, ctx, body, *destination, false, term.span)
         _ = try emitCallTerminator(
           env, ctx, body, func, args.asSlice(), *destination, *target, *unwind, *cleanupBlock, term.span
         )
@@ -8230,6 +8442,7 @@ fn lowerMonoFnInstance(
     .targetId = env.target.id(),
     .externCrateIdx = inst.externCrateIdx,
     .overflowChecks = ovfChecks,
+    .ubChecks = inst.externCrateIdx == 0u32 && env.options.hasDebugAssertions(),
     .isCleanupFn = false,
     .isCAbi = false,
     .sretPtr = none(),
@@ -8336,6 +8549,7 @@ fn lowerMonoFnInstance(
       .targetId = env.target.id(),
       .externCrateIdx = inst.externCrateIdx,
       .overflowChecks = false,
+      .ubChecks = false,
       .isCleanupFn = true,
       .isCAbi = true,
       .sretPtr = none(),
