@@ -831,6 +831,63 @@ impl<'a, 'b, const N: usize> Pattern<'a> for &'b [char; N] {
     }
 }
 
+pub struct CharArraySearcher<'a, const N: usize> {
+    haystack: &'a str,
+    finger: usize,
+    finger_back: usize,
+    chars: [char; N],
+}
+
+impl<'a, const N: usize> CharArraySearcher<'a, N> {
+    #[inline]
+    fn as_slice_searcher(&self) -> CharSliceSearcher<'a, '_> {
+        CharSliceSearcher {
+            haystack: self.haystack,
+            finger: self.finger,
+            finger_back: self.finger_back,
+            chars: &self.chars,
+        }
+    }
+}
+
+unsafe impl<'a, const N: usize> Searcher<'a> for CharArraySearcher<'a, N> {
+    #[inline]
+    fn haystack(&self) -> &'a str {
+        self.haystack
+    }
+
+    #[inline]
+    fn next(&mut self) -> SearchStep {
+        let mut s = self.as_slice_searcher();
+        let step = s.next();
+        self.finger = s.finger;
+        step
+    }
+}
+
+unsafe impl<'a, const N: usize> ReverseSearcher<'a> for CharArraySearcher<'a, N> {
+    #[inline]
+    fn next_back(&mut self) -> SearchStep {
+        let mut s = self.as_slice_searcher();
+        let step = s.next_back();
+        self.finger_back = s.finger_back;
+        step
+    }
+}
+
+impl<'a, const N: usize> Pattern<'a> for [char; N] {
+    type Searcher = CharArraySearcher<'a, N>;
+    #[inline]
+    fn into_searcher(self, haystack: &'a str) -> CharArraySearcher<'a, N> {
+        CharArraySearcher {
+            haystack,
+            finger: 0,
+            finger_back: haystack.len(),
+            chars: self,
+        }
+    }
+}
+
 // --- Split / RSplit / Lines / Whitespace Iterators ---
 
 pub struct Split<'a, P: Pattern<'a>> {

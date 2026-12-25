@@ -8,7 +8,7 @@ extern crate alloc as alloc_crate;
 
 #[allow(deprecated)]
 pub use core::{
-    any, arch, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future, hash,
+    any, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future, hash,
     hint, i128, i16, i32, i64, i8, isize, iter, marker, mem, num, ops, option, ptr, result, u128,
     u16, u32, u64, u8, usize,
 };
@@ -27,6 +27,8 @@ pub use core::intrinsics;
 pub use alloc_crate::{boxed, rc, string, vec};
 
 pub mod alloc;
+pub mod arch;
+pub mod backtrace;
 pub mod borrow {
     pub use alloc_crate::borrow::*;
 }
@@ -40,6 +42,11 @@ pub mod fmt {
 mod float_math;
 pub mod fs;
 pub mod io;
+pub mod net {
+    pub use core::net::{
+        AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
+    };
+}
 pub mod os;
 pub mod panic;
 pub mod path;
@@ -64,14 +71,9 @@ pub mod time;
 
 pub use alloc_crate::format;
 
-/// `std::pin::pin!`, the same as `core::pin::pin!`.
 #[cfg(silk_rustc)]
-#[macro_export]
-macro_rules! pin {
-    ($value:expr $(,)?) => {
-        $crate::pin::Pin { __pointer: &mut { $value } }
-    };
-}
+pub use core::{assert_matches, debug_assert_matches, r#try};
+
 #[cfg(not(silk_rustc))]
 pub use core::{
     assert, assert_eq, assert_ne, column, compile_error, concat, debug_assert, debug_assert_eq,
@@ -98,7 +100,7 @@ macro_rules! env {
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {
-        $crate::io::_print($crate::format_args!($($arg)*))
+        { $crate::io::_print($crate::format_args!($($arg)*)); }
     };
 }
 
@@ -108,14 +110,14 @@ macro_rules! println {
         $crate::print!("\n")
     };
     ($($arg:tt)*) => {
-        $crate::io::_print($crate::format_args!("{}\n", $crate::format_args!($($arg)*)))
+        { $crate::io::_print($crate::format_args!("{}\n", $crate::format_args!($($arg)*))); }
     };
 }
 
 #[macro_export]
 macro_rules! eprint {
     ($($arg:tt)*) => {
-        $crate::io::_eprint($crate::format_args!($($arg)*))
+        { $crate::io::_eprint($crate::format_args!($($arg)*)); }
     };
 }
 
@@ -125,7 +127,7 @@ macro_rules! eprintln {
         $crate::eprint!("\n")
     };
     ($($arg:tt)*) => {
-        $crate::io::_eprint($crate::format_args!("{}\n", $crate::format_args!($($arg)*)))
+        { $crate::io::_eprint($crate::format_args!("{}\n", $crate::format_args!($($arg)*))); }
     };
 }
 

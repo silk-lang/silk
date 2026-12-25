@@ -2,7 +2,7 @@
 
 use crate::clone::Clone;
 use crate::cmp::{Eq, PartialEq};
-use crate::convert::Infallible;
+use crate::convert::{From, Infallible};
 use crate::fmt;
 use crate::marker::{Copy, PhantomData, Send, Sync};
 use crate::ops::{ControlFlow, Drop, FnOnce, FromResidual, Try};
@@ -68,6 +68,63 @@ impl<T, E> Poll<Option<Result<T, E>>> {
             Ready(Some(Err(e))) => Ready(Some(Err(e))),
             Ready(None) => Ready(None),
             Pending => Pending,
+        }
+    }
+}
+
+impl<T, E> Try for Poll<Result<T, E>> {
+    type Output = Poll<T>;
+    type Residual = Result<Infallible, E>;
+
+    #[inline]
+    fn from_output(output: Poll<T>) -> Self {
+        output.map(Ok)
+    }
+
+    #[inline]
+    fn branch(self) -> ControlFlow<Result<Infallible, E>, Poll<T>> {
+        match self {
+            Ready(Ok(t)) => ControlFlow::Continue(Ready(t)),
+            Ready(Err(e)) => ControlFlow::Break(Err(e)),
+            Pending => ControlFlow::Continue(Pending),
+        }
+    }
+}
+
+impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Poll<Result<T, F>> {
+    #[inline]
+    fn from_residual(residual: Result<Infallible, E>) -> Self {
+        match residual {
+            Err(e) => Ready(Err(From::from(e))),
+        }
+    }
+}
+
+impl<T, E> Try for Poll<Option<Result<T, E>>> {
+    type Output = Poll<Option<T>>;
+    type Residual = Result<Infallible, E>;
+
+    #[inline]
+    fn from_output(output: Poll<Option<T>>) -> Self {
+        output.map(|x| x.map(Ok))
+    }
+
+    #[inline]
+    fn branch(self) -> ControlFlow<Result<Infallible, E>, Poll<Option<T>>> {
+        match self {
+            Ready(Some(Ok(t))) => ControlFlow::Continue(Ready(Some(t))),
+            Ready(Some(Err(e))) => ControlFlow::Break(Err(e)),
+            Ready(None) => ControlFlow::Continue(Ready(None)),
+            Pending => ControlFlow::Continue(Pending),
+        }
+    }
+}
+
+impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Poll<Option<Result<T, F>>> {
+    #[inline]
+    fn from_residual(residual: Result<Infallible, E>) -> Self {
+        match residual {
+            Err(e) => Ready(Some(Err(From::from(e)))),
         }
     }
 }

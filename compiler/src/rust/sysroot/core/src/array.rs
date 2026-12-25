@@ -347,6 +347,28 @@ where
 #[cfg(silk_rustc)]
 impl<T, const N: usize> [T; N] {
     #[inline]
+    pub const fn as_slice(&self) -> &[T] {
+        self
+    }
+
+    #[inline]
+    pub const fn as_mut_slice(&mut self) -> &mut [T] {
+        self
+    }
+
+    #[inline]
+    pub fn each_ref(&self) -> [&T; N] {
+        let mut it = self.iter();
+        from_fn(|_| it.next().unwrap())
+    }
+
+    #[inline]
+    pub fn each_mut(&mut self) -> [&mut T; N] {
+        let mut it = self.iter_mut();
+        from_fn(|_| it.next().unwrap())
+    }
+
+    #[inline]
     pub fn map<F, U>(self, mut f: F) -> [U; N]
     where
         F: FnMut(T) -> U,

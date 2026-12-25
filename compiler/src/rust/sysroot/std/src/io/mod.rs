@@ -795,23 +795,23 @@ pub trait IsTerminal {
     fn is_terminal(&self) -> bool;
 }
 
-impl IsTerminal for Stdin {
-    fn is_terminal(&self) -> bool {
-        unsafe { unix::isatty(unix::STDIN_FILENO) != 0 }
-    }
+macro_rules! impl_is_terminal {
+    ($($t:ty => $fd:ident),*) => {$(
+        impl IsTerminal for $t {
+            fn is_terminal(&self) -> bool {
+                unsafe { unix::isatty(unix::$fd) != 0 }
+            }
+        }
+    )*};
 }
-
-impl IsTerminal for Stdout {
-    fn is_terminal(&self) -> bool {
-        unsafe { unix::isatty(unix::STDOUT_FILENO) != 0 }
-    }
-}
-
-impl IsTerminal for Stderr {
-    fn is_terminal(&self) -> bool {
-        unsafe { unix::isatty(unix::STDERR_FILENO) != 0 }
-    }
-}
+impl_is_terminal!(
+    Stdin => STDIN_FILENO,
+    StdinLock<'_> => STDIN_FILENO,
+    Stdout => STDOUT_FILENO,
+    StdoutLock<'_> => STDOUT_FILENO,
+    Stderr => STDERR_FILENO,
+    StderrLock<'_> => STDERR_FILENO
+);
 
 impl IsTerminal for crate::fs::File {
     fn is_terminal(&self) -> bool {

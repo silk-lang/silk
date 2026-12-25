@@ -850,7 +850,6 @@ impl<B, C> FromResidual<ControlFlow<B, crate::convert::Infallible>> for ControlF
     fn from_residual(residual: ControlFlow<B, crate::convert::Infallible>) -> Self {
         match residual {
             ControlFlow::Break(b) => ControlFlow::Break(b),
-            ControlFlow::Continue(inf) => match inf {},
         }
     }
 }

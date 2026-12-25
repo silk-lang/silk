@@ -105,10 +105,6 @@ impl<T> Box<[T]> {
         let slice_ptr = NonNull::slice_from_raw_parts(ptr, len);
         Box(slice_ptr)
     }
-
-    pub fn into_vec(self) -> Vec<T> {
-        crate::slice::into_vec(self)
-    }
 }
 
 impl<T> Box<MaybeUninit<T>> {
@@ -469,6 +465,21 @@ impl fmt::Display for StringError {
 }
 
 impl core::error::Error for StringError {}
+
+#[allow(deprecated)]
+impl<E: core::error::Error> core::error::Error for Box<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        core::error::Error::source(&**self)
+    }
+
+    fn description(&self) -> &str {
+        core::error::Error::description(&**self)
+    }
+
+    fn cause(&self) -> Option<&dyn core::error::Error> {
+        core::error::Error::cause(&**self)
+    }
+}
 
 impl<'a> From<crate::string::String> for Box<dyn core::error::Error + Send + Sync + 'a> {
     #[inline]
