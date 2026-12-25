@@ -67,27 +67,20 @@ assembly output). With Clang/LLD 19 on PATH, that test passed without changes.
 The pinned-crate benchmarks and the larger external corpora were not rerun for
 this lifetime-only change.
 
-The associated-constant issue remains reproducible with:
-
-```rust
-trait C { const A: usize; const B: usize = Self::A + 1; }
-impl<T> C for Vec<T> { const A: usize = 7; }
-const N: usize = <Vec<u8> as C>::B;
-fn main() { let a = [0u8; N]; println!("{}", a.len()); }
-```
-
-Silk emits E0080 (`constant needs impl selection`); rustc accepts it. The
-`NeedsInstance` retry is in `mono.ensureInstConst`, while free-constant evaluation
-in typeck reports the error immediately and array lengths can be evaluated during
-item lowering. Fix the phase boundary before changing the AST evaluator's impl
-matching; a name-based fallback would bypass generic impl selection.
+Constants are evaluated twice. During type checking `const_eval` interprets the AST by name, because types need
+array lengths, const arguments and discriminants before any body is checked. After the borrow check `const_mir`
+evaluates the MIR of every constant item and static on a byte-level memory model, as rustc's interpreter does:
+its values replace the first ones, and its errors are the ones reported. A constant the AST interpreter cannot
+evaluate is deferred to it (`CrateTypeckResult.deferredConsts`), and mono calls it for constants with generic
+arguments. An evaluation that needs something the interpreter lacks ends as `Unsupported`, which is never an error
+of the program by itself.
 
 ## Remaining work
 
 - The reference toolchain here is rustc 1.100.0. Silk's own version banner still reports `1.85.0 (silk-rust)`, as asserted by its driver tests.
 - Cross-crate async functions need downstream future identity and coroutine layout metadata, including `fieldGroups`. With `unw/co/xc/{colib,cobin}.rs`, Silk reports E0277 at the first await of `colib::two(4)`. Rustc prints `160 47 224`, `15` and `[9] [9]`.
 - Check switch-edge initialization effects for partially moved `Option<String>` in `unw/co/sz2.rs`. The `f12` future is 88 bytes under Silk and 64 under rustc. The other sizes in that program matched. Review the saved locals and no-op drops before changing layout.
-- Investigate trait default constants reading overridden associated constants in generic impls. Using the default `const B: usize = Self::A + 1` from an impl for `Vec<T>` in a free constant still produces E0080 at type checking. Check both free constants and array lengths.
+- Constants used in types (array lengths, const arguments, discriminants) still depend on the AST interpreter, which lacks trait impl selection, statics and most library functions.
 - Verify nested guarded or-patterns, closure capture precision, inferred borrowing `Vec<Box<dyn Fn()>>`, two-phase borrows with captures, and closure kinds constrained by the expected bound.
 - Check Send diagnostics when there are other type errors. Complete async closures with lending calls, AsyncFnMut mutation and AsyncFnOnce by-move bodies.
 - Compare remaining const destructor and panic diagnostics, follow-on diagnostics after E0554, dead fields, unused assignments and unused must-use values.
