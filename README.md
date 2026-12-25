@@ -334,7 +334,7 @@ silk fmt --stdin < input.silk
 
 ### Language Server (`silk lsp`)
 
-For a package project, open the directory containing `silk.toml` as the workspace and run `silk build --target <name>` there. The editor uses the last successful build's package map from `.silk-cache/requests/request.json` without running tasks. Rebuild with the default cache location to switch targets or refresh bindings.
+The server ships with the compiler, next to `silk`. It needs no build before it can check a file. Imports resolve through the nearest `silk.toml` whose source directory holds the file. Without one, the module root is the nearest directory with a `main.silk` or `tasks.silk`. The server never runs tasks and never downloads Git dependencies, so build once to fetch those and to create generated files.
 
 `silk-lsp` is a dual Silk (`.silk`) + C (`.c`/`.h`) LSP 3.17 server written in Silk (`lsp/`) and backed by the persistent `silk --analyze-server` engine with zero-disk-write overlays and automatic `compile_commands.json` discovery. It supports live diagnostics, hover, go-to-definition (across Silk modules, `std.*`, and `import c` into C headers), references, completions, document/workspace symbols, semantic tokens, formatting, rename, and `$/cancelRequest`.
 
@@ -354,6 +354,8 @@ tools/build-silk.sh
 
 #### Editor Setup
 
+- **VS Code**: install the [Silk extension](https://github.com/silk-lang/silk-vscode).
+- **Zed**: install the extension in [tree-sitter-silk](https://github.com/silk-lang/tree-sitter-silk#zed). That repository also has the tree-sitter grammar for Neovim and Helix.
 - **Neovim** (Lua `vim.lsp.start` / `nvim-lspconfig`):
   ```lua
   vim.api.nvim_create_autocmd("FileType", {
@@ -373,7 +375,7 @@ tools/build-silk.sh
   command = "/path/to/build/release/silk"
   args = ["lsp"]
   ```
-- **VS Code / generic LSP clients**: configure the server command as `silk` with args `["lsp"]` (or invoke `silk-lsp` directly with `--silk /path/to/silk`) for `.silk`, `.c`, and `.h` files.
+- **Other LSP clients**: configure the server command as `silk` with args `["lsp"]` (or invoke `silk-lsp` directly with `--silk /path/to/silk`) for `.silk`, `.c`, and `.h` files.
 
 ### Baseline C compiler (`silk cc`)
 
