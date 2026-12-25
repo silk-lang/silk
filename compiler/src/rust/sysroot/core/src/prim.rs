@@ -1901,7 +1901,7 @@ mod silk_prim_impls {
 
     // Raw pointer inherent methods
     impl<T: ?Sized> *const T {
-        #[inline] pub const fn is_null(self) -> bool { (self as *const u8 as usize) == 0 }
+        #[inline] pub const fn is_null(self) -> bool { self as *const u8 == 0 as *const u8 }
         #[inline] pub const fn cast<U>(self) -> *const U { self as *const U }
         #[inline] pub const fn cast_mut(self) -> *mut T { self as *mut T }
         #[inline] pub const unsafe fn as_ref<'a>(self) -> Option<&'a T> {
@@ -1941,7 +1941,7 @@ mod silk_prim_impls {
     }
 
     impl<T: ?Sized> *mut T {
-        #[inline] pub const fn is_null(self) -> bool { (self as *const u8 as usize) == 0 }
+        #[inline] pub const fn is_null(self) -> bool { self as *const u8 == 0 as *const u8 }
         #[inline] pub const fn cast<U>(self) -> *mut U { self as *mut U }
         #[inline] pub const fn cast_const(self) -> *const T { self as *const T }
         #[inline] pub const unsafe fn as_ref<'a>(self) -> Option<&'a T> {
