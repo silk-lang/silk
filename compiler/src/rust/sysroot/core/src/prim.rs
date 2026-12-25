@@ -1300,6 +1300,8 @@ mod silk_prim_impls {
                     if rhs == 0 { None } else { Some(self % rhs) }
                 }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn wrapping_div_euclid(self, rhs: Self) -> Self { self / rhs }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_div_euclid(self, rhs: Self) -> (Self, bool) { (self / rhs, false) }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_rem_euclid(self, rhs: Self) -> (Self, bool) { (self % rhs, false) }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn wrapping_rem_euclid(self, rhs: Self) -> Self { self % rhs }
                 #[inline] pub const fn checked_pow(self, mut exp: u32) -> Option<Self> {
                     if exp == 0 { return Some(1); }
@@ -1560,6 +1562,12 @@ mod silk_prim_impls {
                 }
                 #[inline] pub const fn checked_rem_euclid(self, rhs: Self) -> Option<Self> {
                     if rhs == 0 || (self == Self::MIN && rhs == -1) { None } else { Some(self.rem_euclid(rhs)) }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_div_euclid(self, rhs: Self) -> (Self, bool) {
+                    if self == Self::MIN && rhs == -1 { (Self::MIN, true) } else { (self.div_euclid(rhs), false) }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_rem_euclid(self, rhs: Self) -> (Self, bool) {
+                    if self == Self::MIN && rhs == -1 { (0, true) } else { (self.rem_euclid(rhs), false) }
                 }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn wrapping_div_euclid(self, rhs: Self) -> Self {
                     if self == Self::MIN && rhs == -1 { Self::MIN } else { self.div_euclid(rhs) }
