@@ -83,6 +83,13 @@ impl<T> Vec<T> {
 
 }
 
+/// The parts of a slice reference, to make one without a call.
+#[repr(C)]
+struct RawSlice<T> {
+    data: *mut T,
+    len: usize,
+}
+
 impl<T, A: Allocator> Vec<T, A> {
     /// An empty vector whose memory `alloc` allocates.
     #[inline]
@@ -152,12 +159,12 @@ impl<T, A: Allocator> Vec<T, A> {
 
     #[inline]
     pub const fn as_slice(&self) -> &[T] {
-        unsafe { core::slice::from_raw_parts(self.as_ptr(), self.len) }
+        unsafe { mem::transmute::<RawSlice<T>, &[T]>(RawSlice { data: self.buf.ptr(), len: self.len }) }
     }
 
     #[inline]
     pub const fn as_mut_slice(&mut self) -> &mut [T] {
-        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
+        unsafe { mem::transmute::<RawSlice<T>, &mut [T]>(RawSlice { data: self.buf.ptr(), len: self.len }) }
     }
 
     #[inline]
@@ -236,9 +243,9 @@ impl<T, A: Allocator> Vec<T, A> {
             self.buf.reserve(self.len, 1);
         }
         unsafe {
-            let end = self.as_mut_ptr().add(self.len);
-            ptr::write(end, value);
-            self.len += 1;
+            let len = self.len;
+            ptr::write(self.buf.ptr().add(len), value);
+            self.len = len + 1;
         }
     }
 
@@ -674,14 +681,14 @@ impl<T, I: SliceIndex<[T]>, A: Allocator> Index<I> for Vec<T, A> {
 
     #[inline]
     fn index(&self, index: I) -> &Self::Output {
-        Index::index(&**self, index)
+        index.index(self.as_slice())
     }
 }
 
 impl<T, I: SliceIndex<[T]>, A: Allocator> IndexMut<I> for Vec<T, A> {
     #[inline]
     fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        IndexMut::index_mut(&mut **self, index)
+        index.index_mut(self.as_mut_slice())
     }
 }
 
@@ -923,6 +930,20 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
     #[inline]
     fn count(self) -> usize {
         self.len()
+    }
+
+    fn nth(&mut self, n: usize) -> Option<T> {
+        let skip = core::cmp::min(n, self.len());
+        let first = if mem::size_of::<T>() == 0 {
+            self.ptr = (self.ptr as usize + skip) as *const T;
+            NonNull::<T>::dangling().as_ptr()
+        } else {
+            let first = self.ptr as *mut T;
+            self.ptr = unsafe { self.ptr.add(skip) };
+            first
+        };
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, skip)) };
+        self.next()
     }
 }
 

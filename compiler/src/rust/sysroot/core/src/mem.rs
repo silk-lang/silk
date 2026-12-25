@@ -90,8 +90,8 @@ pub fn drop<T>(_x: T) {}
 #[inline]
 pub const fn replace<T>(dest: &mut T, src: T) -> T {
     unsafe {
-        let result = ptr::read(dest);
-        ptr::write(dest, src);
+        let result = intrinsics::read_via_copy(dest);
+        intrinsics::write_via_move(dest, src);
         result
     }
 }

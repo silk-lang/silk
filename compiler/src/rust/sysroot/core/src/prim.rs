@@ -669,6 +669,12 @@ macro_rules! impl_from_str_uint {
                 type Err = crate::num::ParseIntError;
                 #[inline]
                 fn from_str(src: &str) -> Result<$t, crate::num::ParseIntError> {
+                    if crate::mem::size_of::<$t>() <= 8 {
+                        return match crate::num::parse_int::parse_u64(src, 10, false, 0, <$t>::MAX as u64) {
+                            Ok(v) => Ok(v as $t),
+                            Err(e) => Err(e),
+                        };
+                    }
                     match crate::num::parse_int::parse_unsigned_u128(src, 10, <$t>::MAX as u128) {
                         Ok(v) => Ok(v as $t),
                         Err(e) => Err(e),
@@ -686,6 +692,13 @@ macro_rules! impl_from_str_int {
                 type Err = crate::num::ParseIntError;
                 #[inline]
                 fn from_str(src: &str) -> Result<$t, crate::num::ParseIntError> {
+                    if crate::mem::size_of::<$t>() <= 8 {
+                        let pos = <$t>::MAX as u64;
+                        return match crate::num::parse_int::parse_u64(src, 10, true, pos + 1, pos) {
+                            Ok(v) => Ok(v as $t),
+                            Err(e) => Err(e),
+                        };
+                    }
                     let min_abs = (0 as $u).wrapping_sub(<$t>::MIN as $u) as u128;
                     match crate::num::parse_int::parse_signed_i128(src, 10, min_abs, <$t>::MAX as u128) {
                         Ok(v) => Ok(v as $t),
@@ -1190,6 +1203,12 @@ mod silk_prim_impls {
 
                 #[inline]
                 pub const fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
+                    if mem::size_of::<Self>() <= 8 {
+                        return match crate::num::parse_int::parse_u64(src, radix, false, 0, Self::MAX as u64) {
+                            Ok(v) => Ok(v as $t),
+                            Err(e) => Err(e),
+                        };
+                    }
                     match crate::num::parse_int::parse_unsigned_u128(src, radix, Self::MAX as u128) {
                         Ok(v) => Ok(v as Self),
                         Err(e) => Err(e),
@@ -1559,6 +1578,13 @@ mod silk_prim_impls {
 
                 #[inline]
                 pub const fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
+                    if mem::size_of::<Self>() <= 8 {
+                        let pos = Self::MAX as u64;
+                        return match crate::num::parse_int::parse_u64(src, radix, true, pos + 1, pos) {
+                            Ok(v) => Ok(v as $t),
+                            Err(e) => Err(e),
+                        };
+                    }
                     let min_abs = (0 as $u).wrapping_sub(Self::MIN as $u) as u128;
                     match crate::num::parse_int::parse_signed_i128(src, radix, min_abs, Self::MAX as u128) {
                         Ok(v) => Ok(v as Self),
@@ -2264,8 +2290,8 @@ mod silk_prim_impls {
         #[inline] pub const fn wrapping_offset(self, count: isize) -> *const T {
             unsafe { intrinsics::arith_offset(self, count) }
         }
-        #[inline] pub const unsafe fn add(self, count: usize) -> *const T { self.offset(count as isize) }
-        #[inline] pub const unsafe fn sub(self, count: usize) -> *const T { self.offset((count as isize).wrapping_neg()) }
+        #[inline] pub const unsafe fn add(self, count: usize) -> *const T { intrinsics::offset(self, count as isize) }
+        #[inline] pub const unsafe fn sub(self, count: usize) -> *const T { intrinsics::offset(self, intrinsics::wrapping_sub(0, count as isize)) }
         #[inline] pub const fn wrapping_add(self, count: usize) -> *const T { self.wrapping_offset(count as isize) }
         #[inline] pub const fn wrapping_sub(self, count: usize) -> *const T { self.wrapping_offset((count as isize).wrapping_neg()) }
         #[inline] pub const unsafe fn read(self) -> T { crate::ptr::read(self) }
@@ -2322,8 +2348,8 @@ mod silk_prim_impls {
         #[inline] pub const fn wrapping_offset(self, count: isize) -> *mut T {
             unsafe { intrinsics::arith_offset(self as *const T, count) as *mut T }
         }
-        #[inline] pub const unsafe fn add(self, count: usize) -> *mut T { self.offset(count as isize) }
-        #[inline] pub const unsafe fn sub(self, count: usize) -> *mut T { self.offset((count as isize).wrapping_neg()) }
+        #[inline] pub const unsafe fn add(self, count: usize) -> *mut T { intrinsics::offset(self, count as isize) }
+        #[inline] pub const unsafe fn sub(self, count: usize) -> *mut T { intrinsics::offset(self, intrinsics::wrapping_sub(0, count as isize)) }
         #[inline] pub const fn wrapping_add(self, count: usize) -> *mut T { self.wrapping_offset(count as isize) }
         #[inline] pub const fn wrapping_sub(self, count: usize) -> *mut T { self.wrapping_offset((count as isize).wrapping_neg()) }
         #[inline] pub const unsafe fn offset_from(self, origin: *const T) -> isize { intrinsics::ptr_offset_from(self as *const T, origin) }

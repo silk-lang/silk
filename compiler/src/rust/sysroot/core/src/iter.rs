@@ -22,54 +22,31 @@ pub trait Step: Clone + PartialOrd + Sized {
     fn forward(start: Self, count: usize) -> Self {
         Step::forward_checked(start, count).expect("overflow in `Step::forward`")
     }
-}
-
-macro_rules! impl_step_uint {
-    ($($t:ty),*) => {
-        $(
-            impl Step for $t {
-                #[inline]
-                fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>) {
-                    if *start <= *end {
-                        let d = (*end - *start) as u128;
-                        if d <= (usize::MAX as u128) {
-                            (d as usize, Some(d as usize))
-                        } else {
-                            (usize::MAX, None)
-                        }
-                    } else {
-                        (0, Some(0))
-                    }
-                }
-                #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
-                #[allow(arithmetic_overflow)]
-                #[inline]
-                fn forward(start: Self, count: usize) -> Self {
-                    // Panics where overflow is checked.
-                    if Self::forward_checked(start, count).is_none() {
-                        let _ = <$t>::MAX + 1;
-                    }
-                    start.wrapping_add(count as Self)
-                }
-                #[inline]
-                fn forward_checked(start: Self, count: usize) -> Option<Self> {
-                    if count as u128 <= (<$t>::MAX - start) as u128 {
-                        Some(start + count as $t)
-                    } else {
-                        None
-                    }
-                }
-                #[inline]
-                fn backward_checked(start: Self, count: usize) -> Option<Self> {
-                    if count as u128 <= (start - <$t>::MIN) as u128 {
-                        Some(start - count as $t)
-                    } else {
-                        None
-                    }
-                }
-            }
-        )*
-    };
+    /// The value `count` steps on, wrapping around, and whether it did.
+    #[inline]
+    fn forward_overflowing(start: Self, count: usize) -> (Self, bool) {
+        match Step::forward_checked(start.clone(), count) {
+            Some(next) => (next, false),
+            None => (start, true),
+        }
+    }
+    #[inline]
+    fn backward_overflowing(start: Self, count: usize) -> (Self, bool) {
+        match Step::backward_checked(start.clone(), count) {
+            Some(prev) => (prev, false),
+            None => (start, true),
+        }
+    }
+    /// The next value of one that is known not to be the last.
+    #[inline]
+    fn successor(&self) -> Self {
+        Step::forward(self.clone(), 1)
+    }
+    /// The value before one that is known not to be the first.
+    #[inline]
+    fn predecessor(&self) -> Self {
+        Step::backward_checked(self.clone(), 1).expect("overflow in `Step::backward`")
+    }
 }
 
 macro_rules! impl_step_int {
@@ -78,51 +55,63 @@ macro_rules! impl_step_int {
             impl Step for $t {
                 #[inline]
                 fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>) {
-                    if *start <= *end {
-                        let d = (*end as $u).wrapping_sub(*start as $u) as u128;
-                        if d <= (usize::MAX as u128) {
-                            (d as usize, Some(d as usize))
-                        } else {
-                            (usize::MAX, None)
-                        }
+                    if *start > *end {
+                        return (0, Some(0));
+                    }
+                    let d = (*end as $u).wrapping_sub(*start as $u);
+                    if d as usize as $u == d {
+                        (d as usize, Some(d as usize))
                     } else {
-                        (0, Some(0))
+                        (usize::MAX, None)
                     }
                 }
                 #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
                 #[allow(arithmetic_overflow)]
                 #[inline]
                 fn forward(start: Self, count: usize) -> Self {
+                    let (next, over) = Self::forward_overflowing(start, count);
                     // Panics where overflow is checked.
-                    if Self::forward_checked(start, count).is_none() {
+                    if over {
                         let _ = <$t>::MAX + 1;
                     }
-                    start.wrapping_add(count as Self)
+                    next
                 }
                 #[inline]
                 fn forward_checked(start: Self, count: usize) -> Option<Self> {
-                    let max_steps = (<$t>::MAX as $u).wrapping_sub(start as $u) as u128;
-                    if (count as u128) <= max_steps {
-                        Some((start as $u).wrapping_add(count as $u) as $t)
-                    } else {
-                        None
-                    }
+                    let (next, over) = Self::forward_overflowing(start, count);
+                    if over { None } else { Some(next) }
                 }
                 #[inline]
                 fn backward_checked(start: Self, count: usize) -> Option<Self> {
-                    let max_steps = (start as $u).wrapping_sub(<$t>::MIN as $u) as u128;
-                    if (count as u128) <= max_steps {
-                        Some((start as $u).wrapping_sub(count as $u) as $t)
-                    } else {
-                        None
-                    }
+                    let (prev, over) = Self::backward_overflowing(start, count);
+                    if over { None } else { Some(prev) }
+                }
+                #[inline]
+                fn forward_overflowing(start: Self, count: usize) -> (Self, bool) {
+                    let left = (<$t>::MAX as $u).wrapping_sub(start as $u);
+                    let over = count as $u as usize != count || count as $u > left;
+                    ((start as $u).wrapping_add(count as $u) as $t, over)
+                }
+                #[inline]
+                fn backward_overflowing(start: Self, count: usize) -> (Self, bool) {
+                    let left = (start as $u).wrapping_sub(<$t>::MIN as $u);
+                    let over = count as $u as usize != count || count as $u > left;
+                    ((start as $u).wrapping_sub(count as $u) as $t, over)
+                }
+                #[inline]
+                fn successor(&self) -> Self {
+                    *self + 1
+                }
+                #[inline]
+                fn predecessor(&self) -> Self {
+                    *self - 1
                 }
             }
         )*
     };
 }
 
-impl_step_uint!(u8, u16, u32, u64, u128, usize);
+impl_step_int!(u8 => u8, u16 => u16, u32 => u32, u64 => u64, u128 => u128, usize => usize);
 impl_step_int!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, i128 => u128, isize => usize);
 
 impl Step for char {
@@ -1237,11 +1226,8 @@ impl<A: Step> Iterator for Range<A> {
     #[inline]
     fn next(&mut self) -> Option<A> {
         if self.start < self.end {
-            let n = match A::forward_checked(self.start.clone(), 1) {
-                Some(n) => n,
-                None => return None,
-            };
-            let cur = mem::replace(&mut self.start, n);
+            let cur = self.start.clone();
+            self.start = cur.successor();
             Some(cur)
         } else {
             None
@@ -1250,12 +1236,45 @@ impl<A: Step> Iterator for Range<A> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        A::steps_between(&self.start, &self.end)
+        if self.start < self.end { A::steps_between(&self.start, &self.end) } else { (0, Some(0)) }
     }
 
     #[inline]
     fn count(self) -> usize {
-        A::steps_between(&self.start, &self.end).0
+        self.size_hint().1.expect("count overflowed usize")
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<A> {
+        if let Some(plus_n) = A::forward_checked(self.start.clone(), n) {
+            if plus_n < self.end {
+                self.start = plus_n.successor();
+                return Some(plus_n);
+            }
+        }
+        self.start = self.end.clone();
+        None
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<A> {
+        self.next_back()
+    }
+
+    #[inline]
+    fn min(mut self) -> Option<A>
+    where
+        A: Ord,
+    {
+        self.next()
+    }
+
+    #[inline]
+    fn max(mut self) -> Option<A>
+    where
+        A: Ord,
+    {
+        self.next_back()
     }
 }
 
@@ -1263,14 +1282,23 @@ impl<A: Step> DoubleEndedIterator for Range<A> {
     #[inline]
     fn next_back(&mut self) -> Option<A> {
         if self.start < self.end {
-            self.end = match A::backward_checked(self.end.clone(), 1) {
-                Some(n) => n,
-                None => return None,
-            };
+            self.end = self.end.predecessor();
             Some(self.end.clone())
         } else {
             None
         }
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<A> {
+        if let Some(minus_n) = A::backward_checked(self.end.clone(), n) {
+            if minus_n > self.start {
+                self.end = minus_n.predecessor();
+                return Some(self.end.clone());
+            }
+        }
+        self.end = self.start.clone();
+        None
     }
 }
 
@@ -1305,31 +1333,31 @@ impl<A: Step> Iterator for RangeFrom<A> {
 
 impl<A: Step> FusedIterator for RangeFrom<A> {}
 
+// After the last item the start is behind the end, or `exhausted` is set if nothing is behind it.
 #[cfg(silk_rustc)]
 impl<A: Step> Iterator for RangeInclusive<A> {
     type Item = A;
     #[inline]
     fn next(&mut self) -> Option<A> {
-        if self.exhausted || !(self.start <= self.end) {
+        if self.exhausted {
             return None;
         }
-        if self.start == self.end {
-            self.exhausted = true;
-            return Some(self.start.clone());
+        if self.start < self.end {
+            let cur = self.start.clone();
+            self.start = cur.successor();
+            return Some(cur);
         }
-        let n = match A::forward_checked(self.start.clone(), 1) {
-            Some(n) => n,
-            None => {
-                self.exhausted = true;
-                return Some(self.start.clone());
-            }
-        };
-        Some(mem::replace(&mut self.start, n))
+        if self.start == self.end {
+            let (n, over) = A::forward_overflowing(self.start.clone(), 1);
+            self.exhausted = over;
+            return Some(mem::replace(&mut self.start, n));
+        }
+        None
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.exhausted || !(self.start <= self.end) {
+        if self.is_empty() {
             return (0, Some(0));
         }
         let (lo, hi) = A::steps_between(&self.start, &self.end);
@@ -1339,27 +1367,76 @@ impl<A: Step> Iterator for RangeInclusive<A> {
         };
         (lo.saturating_add(1), hi_out)
     }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.size_hint().1.expect("count overflowed usize")
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<A> {
+        if self.is_empty() {
+            return None;
+        }
+        let (plus_n, over_n) = A::forward_overflowing(self.start.clone(), n);
+        let (behind, over) = A::forward_overflowing(plus_n.clone(), 1);
+        self.start = behind;
+        self.exhausted = over_n | over;
+        if !over_n && plus_n <= self.end { Some(plus_n) } else { None }
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<A> {
+        self.next_back()
+    }
+
+    #[inline]
+    fn min(mut self) -> Option<A>
+    where
+        A: Ord,
+    {
+        self.next()
+    }
+
+    #[inline]
+    fn max(mut self) -> Option<A>
+    where
+        A: Ord,
+    {
+        self.next_back()
+    }
 }
 
 #[cfg(silk_rustc)]
 impl<A: Step> DoubleEndedIterator for RangeInclusive<A> {
     #[inline]
     fn next_back(&mut self) -> Option<A> {
-        if self.exhausted || !(self.start <= self.end) {
+        if self.exhausted {
             return None;
         }
-        if self.start == self.end {
-            self.exhausted = true;
-            return Some(self.end.clone());
+        if self.start < self.end {
+            let cur = self.end.clone();
+            self.end = cur.predecessor();
+            return Some(cur);
         }
-        let p = match A::backward_checked(self.end.clone(), 1) {
-            Some(p) => p,
-            None => {
-                self.exhausted = true;
-                return Some(self.end.clone());
-            }
-        };
-        Some(mem::replace(&mut self.end, p))
+        if self.start == self.end {
+            let (p, over) = A::backward_overflowing(self.end.clone(), 1);
+            self.exhausted = over;
+            return Some(mem::replace(&mut self.end, p));
+        }
+        None
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<A> {
+        if self.is_empty() {
+            return None;
+        }
+        let (minus_n, over_n) = A::backward_overflowing(self.end.clone(), n);
+        let (before, over) = A::backward_overflowing(minus_n.clone(), 1);
+        self.end = before;
+        self.exhausted = over_n | over;
+        if !over_n && minus_n >= self.start { Some(minus_n) } else { None }
     }
 }
 
@@ -1701,6 +1778,23 @@ impl<I: Iterator> Iterator for Enumerate<I> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
     }
+
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<(usize, I::Item)> {
+        let a = match self.iter.nth(n) {
+            Some(v) => v,
+            None => return None,
+        };
+        let i = self.count + n;
+        self.count = i + 1;
+        Some((i, a))
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.iter.count()
+    }
 }
 
 impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Enumerate<I> {
@@ -1827,6 +1921,20 @@ impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
             (None, None) => (0, Some(0)),
         }
     }
+
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
+    #[inline]
+    fn count(self) -> usize {
+        let a = match self.a {
+            Some(a) => a.count(),
+            None => 0,
+        };
+        let b = match self.b {
+            Some(b) => b.count(),
+            None => 0,
+        };
+        a + b
+    }
 }
 
 impl<A: DoubleEndedIterator, B: DoubleEndedIterator<Item = A::Item>> DoubleEndedIterator
@@ -1879,6 +1987,20 @@ impl<I: Iterator> Iterator for Take<I> {
         };
         (lo, hi)
     }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        if self.n > n {
+            self.n -= n + 1;
+            self.iter.nth(n)
+        } else {
+            if self.n > 0 {
+                self.iter.nth(self.n - 1);
+                self.n = 0;
+            }
+            None
+        }
+    }
 }
 impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {}
 impl<I: FusedIterator> FusedIterator for Take<I> {}
@@ -1907,6 +2029,38 @@ impl<I: Iterator> Iterator for Skip<I> {
             lo.saturating_sub(self.n),
             hi.map(|h| h.saturating_sub(self.n)),
         )
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        if self.n > 0 {
+            let skip = mem::take(&mut self.n);
+            match crate::num::checked_add_usize(skip, n) {
+                Some(n) => self.iter.nth(n),
+                None => match self.iter.nth(skip - 1) {
+                    Some(_) => self.iter.nth(n),
+                    None => None,
+                },
+            }
+        } else {
+            self.iter.nth(n)
+        }
+    }
+
+    #[inline]
+    fn count(mut self) -> usize {
+        if self.n > 0 && self.iter.nth(self.n - 1).is_none() {
+            return 0;
+        }
+        self.iter.count()
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<I::Item> {
+        if self.n > 0 && self.iter.nth(self.n - 1).is_none() {
+            return None;
+        }
+        self.iter.last()
     }
 }
 impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {}
@@ -2021,12 +2175,22 @@ impl<I: DoubleEndedIterator> Iterator for Rev<I> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
     }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        self.iter.nth_back(n)
+    }
 }
 
 impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
     #[inline]
     fn next_back(&mut self) -> Option<I::Item> {
         self.iter.next()
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
+        self.iter.nth(n)
     }
 }
 impl<I: DoubleEndedIterator + ExactSizeIterator> ExactSizeIterator for Rev<I> {}
@@ -2094,6 +2258,19 @@ where
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.it.size_hint()
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<T> {
+        self.it.nth(n).copied()
+    }
+    #[inline]
+    fn count(self) -> usize {
+        self.it.count()
+    }
+    #[inline]
+    fn last(self) -> Option<T> {
+        self.it.last().copied()
     }
 }
 
@@ -2210,6 +2387,16 @@ impl<I: Iterator> Iterator for Peekable<I> {
             None => None,
         };
         (lo.saturating_add(peek_len), hi_out)
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        match self.peeked.take() {
+            Some(None) => None,
+            Some(v @ Some(_)) if n == 0 => v,
+            Some(Some(_)) => self.iter.nth(n - 1),
+            None => self.iter.nth(n),
+        }
     }
 }
 

@@ -460,7 +460,8 @@ mod lang_ops {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             try_res!(self.start.fmt(f));
             try_res!(f.write_str("..="));
-            self.end.fmt(f)
+            try_res!(self.end.fmt(f));
+            if self.exhausted { f.write_str(" (exhausted)") } else { Ok(()) }
         }
     }
 

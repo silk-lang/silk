@@ -164,7 +164,7 @@ impl<T, A: Allocator> RawVec<T, A> {
 
     #[inline]
     pub(crate) const fn ptr(&self) -> *mut T {
-        self.ptr.as_ptr() as *mut T
+        unsafe { mem::transmute::<NonNull<u8>, *mut T>(self.ptr) }
     }
 
     #[inline]
@@ -174,7 +174,7 @@ impl<T, A: Allocator> RawVec<T, A> {
 
     #[inline]
     pub(crate) const fn capacity(&self, current_len: usize) -> usize {
-        if mem::size_of::<T>() == 0 {
+        if core::intrinsics::size_of::<T>() == 0 {
             let _ = current_len;
             usize::MAX
         } else {

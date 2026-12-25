@@ -119,6 +119,55 @@ const fn radix_fail(radix: u32) -> ! {
     crate::panicking::panic_fmt(fmt::Arguments::new_v1(&pieces, &args))
 }
 
+/// Parses a number whose magnitude is at most `neg` behind a `-`, if `signed`, and `pos` otherwise.
+/// The result is the number as the low 64 bits of two's complement.
+pub(crate) const fn parse_u64(
+    src: &str,
+    radix: u32,
+    signed: bool,
+    neg: u64,
+    pos: u64,
+) -> Result<u64, ParseIntError> {
+    if radix < 2 || radix > 36 {
+        radix_fail(radix)
+    }
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return Err(ParseIntError { kind: IntErrorKind::Empty });
+    }
+    let is_neg = signed && bytes[0] == b'-';
+    let mut i = if is_neg || bytes[0] == b'+' { 1 } else { 0 };
+    if i == len {
+        return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
+    }
+    let limit = if is_neg { neg } else { pos };
+    let r = radix as u64;
+    let cut = limit / r;
+    let mut acc = 0u64;
+    while i < len {
+        let mut d = (bytes[i] ^ b'0') as u64;
+        if d > 9 {
+            let letter = bytes[i] | 0x20;
+            if letter < b'a' || letter > b'z' {
+                return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
+            }
+            d = (letter - b'a') as u64 + 10;
+        }
+        if d >= r {
+            return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
+        }
+        if acc > cut || (acc == cut && d > limit - cut * r) {
+            return Err(ParseIntError {
+                kind: if is_neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow },
+            });
+        }
+        acc = acc * r + d;
+        i += 1;
+    }
+    Ok(if is_neg { (!acc).wrapping_add(1) } else { acc })
+}
+
 pub(crate) const fn parse_unsigned_u128(
     src: &str,
     radix: u32,

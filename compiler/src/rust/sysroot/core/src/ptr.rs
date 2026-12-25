@@ -331,7 +331,7 @@ pub fn fn_addr_eq<T: Copy, U: Copy>(f: T, g: U) -> bool {
 #[cfg_attr(silk_rustc, lang = "non_null")]
 #[repr(transparent)]
 pub struct NonNull<T: ?Sized> {
-    pointer: *const T,
+    pub(crate) pointer: *const T,
 }
 
 impl<T: ?Sized> Clone for NonNull<T> {

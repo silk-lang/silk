@@ -200,7 +200,7 @@ impl<T> SliceIndex<[T]> for usize {
         if self >= slice.len() {
             crate::panicking::panic_bounds_check(self, slice.len());
         }
-        unsafe { &*self.get_unchecked(slice) }
+        unsafe { &*intrinsics::offset(slice as *const [T] as *const T, self as isize) }
     }
 
     #[inline]
@@ -209,7 +209,7 @@ impl<T> SliceIndex<[T]> for usize {
         if self >= slice.len() {
             crate::panicking::panic_bounds_check(self, slice.len());
         }
-        unsafe { &mut *self.get_unchecked_mut(slice) }
+        unsafe { &mut *intrinsics::offset(slice as *mut [T] as *mut T, self as isize) }
     }
 }
 
@@ -561,15 +561,16 @@ impl<'a, T> Iterator for Iter<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a T> {
-        if self.ptr.as_ptr() as *const T == self.end {
+        // No calls here: this is the loop of most programs.
+        let old = self.ptr.pointer;
+        if old == self.end {
             None
-        } else if mem::size_of::<T>() == 0 {
-            self.end = ((self.end as usize).wrapping_sub(1)) as *const T;
-            Some(unsafe { &*self.ptr.as_ptr() })
+        } else if intrinsics::size_of::<T>() == 0 {
+            self.end = (self.end as usize - 1) as *const T;
+            Some(unsafe { &*old })
         } else {
-            let old = self.ptr;
-            self.ptr = unsafe { old.add(1) };
-            Some(unsafe { &*old.as_ptr() })
+            self.ptr = NonNull { pointer: unsafe { intrinsics::offset(old, 1) } };
+            Some(unsafe { &*old })
         }
     }
 
@@ -581,6 +582,31 @@ impl<'a, T> Iterator for Iter<'a, T> {
             ((self.end as usize) - (self.ptr.as_ptr() as usize)) / mem::size_of::<T>()
         };
         (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<&'a T> {
+        let len = self.size_hint().0;
+        if n >= len {
+            self.end = self.ptr.as_ptr();
+            return None;
+        }
+        if mem::size_of::<T>() == 0 {
+            self.end = ((self.end as usize) - n) as *const T;
+        } else {
+            self.ptr = unsafe { self.ptr.add(n) };
+        }
+        self.next()
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.size_hint().0
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<&'a T> {
+        self.next_back()
     }
 }
 
@@ -596,6 +622,21 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
             self.end = unsafe { self.end.sub(1) };
             Some(unsafe { &*self.end })
         }
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<&'a T> {
+        let len = self.size_hint().0;
+        if n >= len {
+            self.end = self.ptr.as_ptr();
+            return None;
+        }
+        if mem::size_of::<T>() == 0 {
+            self.end = ((self.end as usize) - n) as *const T;
+        } else {
+            self.end = unsafe { self.end.sub(n) };
+        }
+        self.next_back()
     }
 }
 
@@ -650,15 +691,15 @@ impl<'a, T> Iterator for IterMut<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a mut T> {
-        if self.ptr.as_ptr() == self.end {
+        let old = self.ptr.pointer as *mut T;
+        if old == self.end {
             None
-        } else if mem::size_of::<T>() == 0 {
-            self.end = ((self.end as usize).wrapping_sub(1)) as *mut T;
-            Some(unsafe { &mut *self.ptr.as_ptr() })
+        } else if intrinsics::size_of::<T>() == 0 {
+            self.end = (self.end as usize - 1) as *mut T;
+            Some(unsafe { &mut *old })
         } else {
-            let old = self.ptr;
-            self.ptr = unsafe { old.add(1) };
-            Some(unsafe { &mut *old.as_ptr() })
+            self.ptr = NonNull { pointer: unsafe { intrinsics::offset(old, 1) } };
+            Some(unsafe { &mut *old })
         }
     }
 
@@ -670,6 +711,31 @@ impl<'a, T> Iterator for IterMut<'a, T> {
             ((self.end as usize) - (self.ptr.as_ptr() as usize)) / mem::size_of::<T>()
         };
         (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<&'a mut T> {
+        let len = self.size_hint().0;
+        if n >= len {
+            self.end = self.ptr.as_ptr();
+            return None;
+        }
+        if mem::size_of::<T>() == 0 {
+            self.end = ((self.end as usize) - n) as *mut T;
+        } else {
+            self.ptr = unsafe { self.ptr.add(n) };
+        }
+        self.next()
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.size_hint().0
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<&'a mut T> {
+        self.next_back()
     }
 }
 
@@ -685,6 +751,21 @@ impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
             self.end = unsafe { self.end.sub(1) };
             Some(unsafe { &mut *self.end })
         }
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<&'a mut T> {
+        let len = self.size_hint().0;
+        if n >= len {
+            self.end = self.ptr.as_ptr();
+            return None;
+        }
+        if mem::size_of::<T>() == 0 {
+            self.end = ((self.end as usize) - n) as *mut T;
+        } else {
+            self.end = unsafe { self.end.sub(n) };
+        }
+        self.next_back()
     }
 }
 

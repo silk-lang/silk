@@ -337,6 +337,12 @@ impl<'a> Iterator for Chars<'a> {
     type Item = char;
     #[inline]
     fn next(&mut self) -> Option<char> {
+        if let [first, rest @ ..] = self.bytes {
+            if *first < 0x80 {
+                self.bytes = rest;
+                return Some(*first as char);
+            }
+        }
         let (cp, width) = match next_code_point(self.bytes) {
             Some(v) => v,
             None => return None,
@@ -354,6 +360,12 @@ impl<'a> Iterator for Chars<'a> {
 impl<'a> DoubleEndedIterator for Chars<'a> {
     #[inline]
     fn next_back(&mut self) -> Option<char> {
+        if let [rest @ .., last] = self.bytes {
+            if *last < 0x80 {
+                self.bytes = rest;
+                return Some(*last as char);
+            }
+        }
         let (cp, width) = match next_code_point_back(self.bytes) {
             Some(v) => v,
             None => return None,
