@@ -1,8 +1,9 @@
-use alloc_crate::boxed::Box;
-use alloc_crate::string::String;
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::fmt;
-use core::mem::ManuallyDrop;
+use core::mem::{needs_drop, MaybeUninit};
+use core::ptr;
+
+use crate::ffi::c_void;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -16,173 +17,139 @@ impl fmt::Display for AccessError {
 
 impl core::error::Error for AccessError {}
 
-mod imp {
-    use super::*;
-    use crate::ffi::c_void;
-    use crate::sys::unix::{
-        pthread_getspecific, pthread_key_create, pthread_key_t, pthread_setspecific,
-    };
-    use core::sync::atomic::{AtomicU32, Ordering};
+// The C library runs these when a thread ends, the main thread too, the last registered first.
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn __cxa_thread_atexit_impl(
+        dtor: unsafe extern "C" fn(*mut c_void),
+        obj: *mut c_void,
+        dso_symbol: *const c_void,
+    ) -> i32;
+}
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn _tlv_atexit(dtor: unsafe extern "C" fn(*mut c_void), obj: *mut c_void);
+}
 
-    enum Slot<T> {
-        Alive(T),
-        Destroyed,
-    }
-
-    pub struct InnerKey<T: 'static> {
-        init: fn() -> T,
-        key_state: AtomicU32,
-        key: UnsafeCell<pthread_key_t>,
-    }
-
-    unsafe impl<T: 'static> Sync for InnerKey<T> {}
-
-    // The C library runs these when a thread ends, the main thread too, the last registered first.
+unsafe fn register_dtor(dtor: unsafe extern "C" fn(*mut c_void), obj: *mut c_void) {
     #[cfg(target_os = "linux")]
-    extern "C" {
-        fn __cxa_thread_atexit_impl(
-            dtor: unsafe extern "C" fn(*mut c_void),
-            obj: *mut c_void,
-            dso_symbol: *const c_void,
-        ) -> i32;
+    unsafe {
+        __cxa_thread_atexit_impl(dtor, obj, dtor as *const c_void);
     }
     #[cfg(target_os = "macos")]
-    extern "C" {
-        fn _tlv_atexit(dtor: unsafe extern "C" fn(*mut c_void), obj: *mut c_void);
+    unsafe {
+        _tlv_atexit(dtor, obj);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (dtor, obj);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// There is no value yet, or its destructor is not registered yet.
+    Initial,
+    Alive,
+    Destroyed,
+}
+
+/// The value of a `thread_local!` in one thread. It stays in place until its destructor has run.
+#[doc(hidden)]
+pub struct Storage<T> {
+    value: UnsafeCell<MaybeUninit<T>>,
+    state: Cell<State>,
+}
+
+impl<T> Storage<T> {
+    /// A value that the first use computes.
+    pub const fn lazy() -> Self {
+        Storage { value: UnsafeCell::new(MaybeUninit::uninit()), state: Cell::new(State::Initial) }
     }
 
-    unsafe fn register_dtor(dtor: unsafe extern "C" fn(*mut c_void), obj: *mut c_void) {
-        #[cfg(target_os = "linux")]
-        unsafe {
-            __cxa_thread_atexit_impl(dtor, obj, dtor as *const c_void);
-        }
-        #[cfg(target_os = "macos")]
-        unsafe {
-            _tlv_atexit(dtor, obj);
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = (dtor, obj);
+    /// A value known at compile time.
+    pub const fn eager(value: T) -> Self {
+        Storage { value: UnsafeCell::new(MaybeUninit::new(value)), state: Cell::new(State::Initial) }
     }
 
-    /// Drops the value. The slot stays: later uses see that the value is gone.
-    unsafe extern "C" fn destroy_value<T: 'static>(raw: *mut c_void) {
-        let value = unsafe { core::mem::replace(&mut *(raw as *mut Slot<T>), Slot::Destroyed) };
-        drop(value);
+    /// The value of an eager storage, or null when it is dropped.
+    #[inline]
+    pub fn get(&self) -> *const T {
+        if !needs_drop::<T>() || self.state.get() == State::Alive {
+            return self.value.get().cast();
+        }
+        if self.state.get() == State::Destroyed {
+            return ptr::null();
+        }
+        self.state.set(State::Alive);
+        unsafe { register_dtor(destroy::<T>, self as *const Self as *mut c_void) };
+        self.value.get().cast()
     }
 
-    /// Frees the slot, after all values are dropped.
-    unsafe extern "C" fn free_slot<T: 'static>(raw: *mut c_void) {
-        if !raw.is_null() {
-            drop(unsafe { Box::from_raw(raw as *mut Slot<T>) });
+    /// The value of a lazy storage, or null when it is dropped. The first use takes `first` for it
+    /// when there is one, else what `init` gives.
+    #[inline]
+    pub fn get_or_init(&self, first: Option<&mut Option<T>>, init: fn() -> T) -> *const T {
+        if self.state.get() == State::Alive {
+            return self.value.get().cast();
         }
+        self.initialize(first, init)
     }
 
-    impl<T: 'static> InnerKey<T> {
-        pub const fn new(init: fn() -> T) -> Self {
-            Self {
-                init,
-                key_state: AtomicU32::new(0),
-                key: UnsafeCell::new(0),
-            }
+    #[cold]
+    fn initialize(&self, first: Option<&mut Option<T>>, init: fn() -> T) -> *const T {
+        if self.state.get() == State::Destroyed {
+            return ptr::null();
         }
-
-        fn ensure_key(&self) -> pthread_key_t {
-            loop {
-                match self.key_state.load(Ordering::Acquire) {
-                    2 => return unsafe { *self.key.get() },
-                    0 => {
-                        if self
-                            .key_state
-                            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            let mut key: pthread_key_t = 0;
-                            let rc = unsafe {
-                                pthread_key_create(&mut key, Some(free_slot::<T>))
-                            };
-                            assert_eq!(rc, 0, "pthread_key_create failed");
-                            unsafe {
-                                *self.key.get() = key;
-                            }
-                            self.key_state.store(2, Ordering::Release);
-                            return key;
-                        }
-                    }
-                    _ => core::hint::spin_loop(),
-                }
-            }
+        let value = match first.and_then(Option::take) {
+            Some(value) => value,
+            None => init(),
+        };
+        let mut old = unsafe { self.value.get().replace(MaybeUninit::new(value)) };
+        if self.state.replace(State::Alive) == State::Alive {
+            // `init` has used the variable, which has initialized it.
+            unsafe { old.assume_init_drop() };
+        } else if needs_drop::<T>() {
+            unsafe { register_dtor(destroy::<T>, self as *const Self as *mut c_void) };
         }
+        self.value.get().cast()
+    }
+}
 
-        pub fn try_with<F, R>(&'static self, f: F) -> Result<R, AccessError>
-        where
-            F: FnOnce(&T) -> R,
-        {
-            self.with_first(None, |v, _| f(v))
-        }
-
-        /// Calls `f` with the value. When there is none yet, `first` becomes the value in place of
-        /// what the initializer gives; otherwise `f` gets it back.
-        pub fn with_first<F, R>(&'static self, first: Option<T>, f: F) -> Result<R, AccessError>
-        where
-            F: FnOnce(&T, Option<T>) -> R,
-        {
-            let key = self.ensure_key();
-            let ptr = unsafe { pthread_getspecific(key) } as *mut Slot<T>;
-            if !ptr.is_null() {
-                return unsafe {
-                    match &*ptr {
-                        Slot::Alive(v) => Ok(f(v, first)),
-                        Slot::Destroyed => Err(AccessError),
-                    }
-                };
-            }
-            let val = match first {
-                Some(first) => first,
-                None => (self.init)(),
-            };
-            let ptr2 = unsafe { pthread_getspecific(key) } as *mut Slot<T>;
-            if !ptr2.is_null() {
-                return unsafe {
-                    match &*ptr2 {
-                        Slot::Alive(v) => Ok(f(v, None)),
-                        Slot::Destroyed => Err(AccessError),
-                    }
-                };
-            }
-            let boxed = Box::into_raw(Box::new(Slot::Alive(val)));
-            unsafe {
-                let _ = pthread_setspecific(key, boxed as *const c_void);
-                if core::mem::needs_drop::<T>() {
-                    register_dtor(destroy_value::<T>, boxed as *mut c_void);
-                }
-                match &*boxed {
-                    Slot::Alive(v) => Ok(f(v, None)),
-                    Slot::Destroyed => Err(AccessError),
-                }
-            }
+unsafe extern "C" fn destroy<T>(storage: *mut c_void) {
+    struct AbortOnUnwind;
+    impl Drop for AbortOnUnwind {
+        fn drop(&mut self) {
+            crate::panic::runtime_abort("thread local panicked on drop");
         }
     }
+    let storage = unsafe { &*(storage as *const Storage<T>) };
+    storage.state.set(State::Destroyed);
+    let guard = AbortOnUnwind;
+    unsafe { ptr::drop_in_place(storage.value.get() as *mut T) };
+    core::mem::forget(guard);
 }
 
 pub struct LocalKey<T: 'static> {
-    inner: imp::InnerKey<T>,
+    /// The place of the value in this thread, null after its destructor has run. An argument
+    /// becomes the value if there is none yet.
+    inner: fn(Option<&mut Option<T>>) -> *const T,
 }
 
 impl<T: 'static> LocalKey<T> {
-    #[inline]
-    pub const fn new(init: fn() -> T) -> LocalKey<T> {
-        LocalKey {
-            inner: imp::InnerKey::new(init),
-        }
+    #[doc(hidden)]
+    pub const unsafe fn new(inner: fn(Option<&mut Option<T>>) -> *const T) -> LocalKey<T> {
+        LocalKey { inner }
     }
 
     #[inline]
+    #[track_caller]
     pub fn with<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&T) -> R,
     {
-        self.try_with(f)
-            .expect("cannot access a Thread Local Storage value during or after destruction")
+        match self.try_with(f) {
+            Ok(result) => result,
+            Err(e) => destroyed(e),
+        }
     }
 
     #[inline]
@@ -190,23 +157,48 @@ impl<T: 'static> LocalKey<T> {
     where
         F: FnOnce(&T) -> R,
     {
-        self.inner.try_with(f)
+        match unsafe { (self.inner)(None).as_ref() } {
+            Some(value) => Ok(f(value)),
+            None => Err(AccessError),
+        }
     }
+
+    /// Calls `f` with the value. When there is none yet, `first` becomes the value in place of what
+    /// the initializer gives; otherwise `f` gets it back.
+    #[track_caller]
+    fn with_first<F, R>(&'static self, first: T, f: F) -> R
+    where
+        F: FnOnce(Option<T>, &T) -> R,
+    {
+        let mut first = Some(first);
+        match unsafe { (self.inner)(Some(&mut first)).as_ref() } {
+            Some(value) => f(first, value),
+            None => destroyed(AccessError),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn destroyed(error: AccessError) -> ! {
+    panic!("cannot access a Thread Local Storage value during or after destruction: {error:?}")
 }
 
 impl<T: 'static> LocalKey<Cell<T>> {
     /// Sets the value, without running the initializer when there is none yet.
     #[inline]
+    #[track_caller]
     pub fn set(&'static self, value: T) {
-        let set = self.inner.with_first(Some(Cell::new(value)), |c, rest| {
+        self.with_first(Cell::new(value), |rest, c| {
             if let Some(value) = rest {
                 c.set(value.into_inner());
             }
-        });
-        set.expect("cannot access a Thread Local Storage value during or after destruction")
+        })
     }
 
     #[inline]
+    #[track_caller]
     pub fn get(&'static self) -> T
     where
         T: Copy,
@@ -215,6 +207,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn take(&'static self) -> T
     where
         T: Default,
@@ -223,6 +216,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|c| c.replace(value))
     }
@@ -238,6 +232,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
 
 impl<T: 'static> LocalKey<RefCell<T>> {
     #[inline]
+    #[track_caller]
     pub fn with_borrow<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&T) -> R,
@@ -246,6 +241,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn with_borrow_mut<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&mut T) -> R,
@@ -254,16 +250,17 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn set(&'static self, value: T) {
-        let set = self.inner.with_first(Some(RefCell::new(value)), |rc, rest| {
+        self.with_first(RefCell::new(value), |rest, rc| {
             if let Some(value) = rest {
                 *rc.borrow_mut() = value.into_inner();
             }
-        });
-        set.expect("cannot access a Thread Local Storage value during or after destruction")
+        })
     }
 
     #[inline]
+    #[track_caller]
     pub fn take(&'static self) -> T
     where
         T: Default,
@@ -272,6 +269,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|rc| core::mem::replace(&mut *rc.borrow_mut(), value))
     }
@@ -282,11 +280,6 @@ impl<T: 'static> fmt::Debug for LocalKey<T> {
         f.debug_struct("LocalKey").finish_non_exhaustive()
     }
 }
-
-const _: () = {
-    let _ = core::mem::size_of::<ManuallyDrop<u8>>();
-    let _ = core::mem::size_of::<String>();
-};
 
 impl<T: 'static> core::panic::UnwindSafe for LocalKey<T> {}
 impl<T: 'static> core::panic::RefUnwindSafe for LocalKey<T> {}

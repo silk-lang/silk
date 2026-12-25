@@ -1,10 +1,11 @@
 use alloc_crate::string::String;
+use alloc_crate::sync::Arc;
 use alloc_crate::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::marker::PhantomData;
 use core::panic::RefUnwindSafe;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::ffi::{c_int, c_void};
 use crate::io::{BufRead, BufReader, Error, IoSlice, LineWriter, Lines, Read, Result, Write};
@@ -423,9 +424,45 @@ pub(crate) fn flush_at_exit() {
     }
 }
 
+/// Where a test's `print!`, `eprint!` and panic messages go.
+pub(crate) type Capture = Arc<Mutex<Vec<u8>>>;
+
+static CAPTURE_USED: AtomicBool = AtomicBool::new(false);
+crate::thread_local! {
+    static CAPTURE: Cell<Option<Capture>> = const { Cell::new(None) };
+}
+
+/// Makes `capture` take what this thread prints, and returns what took it before.
+pub(crate) fn set_output_capture(capture: Option<Capture>) -> Option<Capture> {
+    if capture.is_none() && !CAPTURE_USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    CAPTURE_USED.store(true, Ordering::Relaxed);
+    CAPTURE.try_with(move |c| c.replace(capture)).ok().flatten()
+}
+
+/// Writes to the capture of this thread; false when there is none.
+pub(crate) fn write_captured(args: fmt::Arguments<'_>) -> bool {
+    if !CAPTURE_USED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let written = CAPTURE.try_with(|c| match c.take() {
+        Some(capture) => {
+            let _ = capture.lock().unwrap_or_else(|e| e.into_inner()).write_fmt(args);
+            c.set(Some(capture));
+            true
+        }
+        None => false,
+    });
+    written.unwrap_or(false)
+}
+
 #[doc(hidden)]
 #[track_caller]
 pub fn _print(args: fmt::Arguments<'_>) {
+    if write_captured(args) {
+        return;
+    }
     if let Err(e) = stdout().write_fmt(args) {
         panic!("failed printing to stdout: {e}");
     }
@@ -434,6 +471,9 @@ pub fn _print(args: fmt::Arguments<'_>) {
 #[doc(hidden)]
 #[track_caller]
 pub fn _eprint(args: fmt::Arguments<'_>) {
+    if write_captured(args) {
+        return;
+    }
     if let Err(e) = stderr().write_fmt(args) {
         panic!("failed printing to stderr: {e}");
     }
