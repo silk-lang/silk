@@ -4,6 +4,7 @@
 mod lang_ops {
     use crate::clone::Clone;
     use crate::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
+    use crate::default::Default;
     use crate::fmt;
     use crate::hash::{Hash, Hasher};
     use crate::marker::{Copy, Sized};
@@ -215,6 +216,7 @@ mod lang_ops {
     }
 
     /// A range only bounded exclusively above (`..end`).
+    #[derive(Hash)]
     #[lang = "RangeTo"]
     pub struct RangeTo<Idx> {
         pub end: Idx,
@@ -255,6 +257,22 @@ mod lang_ops {
     impl fmt::Debug for RangeFull {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("..")
+        }
+    }
+
+    impl Default for RangeFull {
+        #[inline]
+        fn default() -> Self {
+            RangeFull
+        }
+    }
+    impl<Idx: Default> Default for Range<Idx> {
+        #[inline]
+        fn default() -> Self {
+            Range {
+                start: Idx::default(),
+                end: Idx::default(),
+            }
         }
     }
 
@@ -374,6 +392,7 @@ mod lang_ops {
 
     impl<Idx> RangeInclusive<Idx> {
         #[inline]
+        #[rustc_promotable]
         pub const fn new(start: Idx, end: Idx) -> Self {
             RangeInclusive {
                 start,
@@ -474,6 +493,7 @@ mod lang_ops {
     }
 
     /// An endpoint of a range of keys.
+    #[derive(Hash)]
     pub enum Bound<T> {
         Included(T),
         Excluded(T),
@@ -932,7 +952,6 @@ impl<B, C> FromResidual<ControlFlow<B, crate::convert::Infallible>> for ControlF
     fn from_residual(residual: ControlFlow<B, crate::convert::Infallible>) -> Self {
         match residual {
             ControlFlow::Break(b) => ControlFlow::Break(b),
-            ControlFlow::Continue(inf) => match inf {},
         }
     }
 }

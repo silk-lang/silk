@@ -1,0 +1,307 @@
+//! Building a crate of procedural macros (`rust.proc_macro_crate`): finding its macros, the function
+//! through which the compiler runs them, and the metadata that names them.
+import rust.ast as ast
+import rust.ast { AstArena, CrateAst, ItemId, ItemKind, NO_ID, VisKind }
+import rust.diag { DiagBag, DiagCode }
+import rust.lexer as lexer
+import rust.metadata as meta
+import rust.metadata { CrateMetadata, DefKind, MacroDefKind, Namespace }
+import rust.options { CrateType, Edition }
+import rust.parser.item as p_item
+import rust.proc_macro { ProcMacroKind, RUN_SYMBOL }
+import rust.span { IdentInterner, NO_SYMBOL, SourceMap, Span, SymbolId }
+import rust.token { DelimKind, TokenArena, TokenKind, TokenStream, TtId, TtKind, NO_TT }
+import rust.types { DefId, NO_TY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+const HARNESS_FILE: str = "<procedural macros>"
+
+/// A function that is a procedural macro.
+pub owned struct MacroFn {
+  pub kind: ProcMacroKind,
+  /// What the macro is called: the name in the attribute of a derive macro, or the function's name.
+  pub name: SymbolId,
+  pub helperAttrs: Vec<SymbolId>,
+  pub fnName: SymbolId,
+  pub item: ItemId,
+  pub attrSpan: Span,
+  /// Where the exported function names it.
+  pub useAt: u32,
+}
+
+/// The macros of a crate and the file that the function which runs them is in.
+pub owned struct MacroCrate {
+  pub macros: Vec<MacroFn>,
+  pub harnessFile: u32,
+}
+
+struct Marker {
+  kind: ProcMacroKind,
+  attr: ast.AttrId,
+}
+
+struct Collector<'a> {
+  a: AllocRef,
+  arena: &'a AstArena,
+  tokens: &'a TokenArena,
+  interner: &'a IdentInterner,
+  diags: &'a mut DiagBag,
+  isMacroCrate: bool,
+}
+
+fn attributeText(kind: ProcMacroKind) -> str<'static> {
+  return match kind {
+    ProcMacroKind.Bang => "`#[proc_macro]`",
+    ProcMacroKind.Derive => "`#[proc_macro_derive]`",
+    ProcMacroKind.Attribute => "`#[proc_macro_attribute]`",
+  }
+}
+
+fn markerOf(cx: &Collector, attrs: ast.IdRange) -> Option<Marker> {
+  const list = cx.arena.attrList(attrs)
+  for (var i: usize = 0; i < list.len; i++) {
+    const at = cx.arena.attrs.asSlice()[@cast<usize>(list[i])]
+    if (at.isDoc || at.path == NO_ID) { continue }
+    const segs = cx.arena.pathSegList(cx.arena.paths.asSlice()[@cast<usize>(at.path)].segs)
+    if (segs.len != 1) { continue }
+    const name = cx.arena.pathSegs.asSlice()[@cast<usize>(segs[0])].ident
+    if (name == cx.interner.wk.attrProcMacro) { return .Some(Marker { .kind = ProcMacroKind.Bang, .attr = list[i] }) }
+    if (name == cx.interner.wk.attrProcMacroDerive) { return .Some(Marker { .kind = ProcMacroKind.Derive, .attr = list[i] }) }
+    if (name == cx.interner.wk.attrProcMacroAttribute) { return .Some(Marker { .kind = ProcMacroKind.Attribute, .attr = list[i] }) }
+  }
+  return .None
+}
+
+fn identOf(cx: &Collector, node: TtId) -> SymbolId {
+  const n = cx.tokens.nodes.asSlice()[@cast<usize>(node)]
+  if (n.kind != TtKind.Leaf || n.tokenIndex == NO_TT) { return NO_SYMBOL }
+  const t = cx.tokens.tokens.asSlice()[@cast<usize>(n.tokenIndex)]
+  return (t.isIdent() || t.kind.isKeyword()) ? t.sym : NO_SYMBOL
+}
+
+fn isParens(cx: &Collector, node: TtId) -> bool {
+  const n = cx.tokens.nodes.asSlice()[@cast<usize>(node)]
+  return n.kind == TtKind.Delimited && n.delim == DelimKind.Paren
+}
+
+/// Reads `(Name, attributes(a, b))`. Gives the name, or `NO_SYMBOL` if the attribute is malformed.
+fn readDeriveArgs(cx: &Collector, stream: TokenStream, helpers: &mut Vec<SymbolId>) -> Result<SymbolId, AllocError> {
+  const top = cx.tokens.streamNodes(stream)
+  if (top.len != 1 || !isParens(cx, top[0])) { return .Ok(NO_SYMBOL) }
+  const args = cx.tokens.groupChildren(top[0])
+  if (args.len == 0) { return .Ok(NO_SYMBOL) }
+  if (args.len >= 4 && isParens(cx, args[3])) {
+    const list = cx.tokens.groupChildren(args[3])
+    for (var i: usize = 0; i < list.len; i++) {
+      const h = identOf(cx, list[i])
+      if (h != NO_SYMBOL) { try helpers.push(h) }
+    }
+  }
+  return .Ok(identOf(cx, args[0]))
+}
+
+fn collectItem(cx: &mut Collector, id: ItemId, inRoot: bool, out: &mut Vec<MacroFn>) -> Result<bool, AllocError> {
+  const it = cx.arena.items.asSlice()[@cast<usize>(id)]
+  const isPub = it.vis.kind == VisKind.Public
+  if let .Some(m) = markerOf(cx, it.attrs) {
+    const at = cx.arena.attrs.asSlice()[@cast<usize>(m.attr)]
+    var msg = ByteBuf.new(cx.a)
+    if (!cx.isMacroCrate) {
+      try msg.pushStr("the ")
+      try msg.pushStr(attributeText(m.kind))
+      try msg.pushStr(" attribute is only usable with crates of the `proc-macro` crate type")
+      return cx.diags.emitError(DiagCode.MacroExpansionError, at.span, msg.asBytes())
+    }
+    if let ItemKind.Fn { name, .. } = it.kind {
+      if (!inRoot || !isPub) {
+        try msg.pushStr("functions tagged with ")
+        try msg.pushStr(attributeText(m.kind))
+        try msg.pushStr(inRoot ? " must be `pub`" : " must currently reside in the root of the crate")
+        return cx.diags.emitError(DiagCode.MacroExpansionError, it.span, msg.asBytes())
+      }
+      var helpers = Vec<SymbolId>.new(cx.a)
+      var macroName = name
+      if (m.kind == ProcMacroKind.Derive) {
+        macroName = try readDeriveArgs(cx, at.tokens, &mut helpers)
+        if (macroName == NO_SYMBOL) {
+          return cx.diags.emitError(DiagCode.MacroExpansionError, at.span, "malformed `proc_macro_derive` attribute input")
+        }
+      }
+      try out.push(MacroFn {
+        .kind = m.kind,
+        .name = macroName,
+        .helperAttrs = helpers,
+        .fnName = name,
+        .item = id,
+        .attrSpan = at.span,
+        .useAt = 0,
+      })
+    }
+    return .Ok(true)
+  }
+  if let ItemKind.Mod { items, .. } = it.kind {
+    const list = cx.arena.itemList(items)
+    for (var i: usize = 0; i < list.len; i++) {
+      _ = try collectItem(cx, list[i], false, out)
+    }
+  }
+  if (!cx.isMacroCrate) { return .Ok(true) }
+  if (Type.isVariant(&it.kind, .MacroRules)) {
+    const list = cx.arena.attrList(it.attrs)
+    for (var i: usize = 0; i < list.len; i++) {
+      const at = cx.arena.attrs.asSlice()[@cast<usize>(list[i])]
+      if (at.isDoc || at.path == NO_ID) { continue }
+      const segs = cx.arena.pathSegList(cx.arena.paths.asSlice()[@cast<usize>(at.path)].segs)
+      if (segs.len == 1 && cx.arena.pathSegs.asSlice()[@cast<usize>(segs[0])].ident == cx.interner.wk.attrMacroExport) {
+        return cx.diags.emitError(DiagCode.MacroExpansionError, it.span, "cannot export macro_rules! macros from a `proc-macro` crate type currently")
+      }
+    }
+  }
+  if (inRoot && isPub) {
+    return cx.diags.emitError(
+      DiagCode.MacroExpansionError, it.span,
+      "`proc-macro` crate types currently cannot export any items other than functions tagged with `#[proc_macro]`, `#[proc_macro_derive]`, or `#[proc_macro_attribute]`"
+    )
+  }
+  return .Ok(true)
+}
+
+/// Finds the procedural macros of an expanded crate and reports misplaced ones. In a crate of type
+/// `proc-macro` this also adds the exported function that runs them.
+pub fn prepare(
+  a: AllocRef,
+  isMacroCrate: bool,
+  crate: &mut CrateAst,
+  arena: &mut AstArena,
+  tokens: &mut TokenArena,
+  sm: &mut SourceMap,
+  interner: &mut IdentInterner,
+  diags: &mut DiagBag,
+) -> Result<MacroCrate, AllocError> {
+  var out = MacroCrate { .macros = Vec<MacroFn>.new(a), .harnessFile = ~0u32 }
+  {
+    var cx = Collector {
+      .a = a,
+      .arena = arena,
+      .tokens = tokens,
+      .interner = interner,
+      .diags = diags,
+      .isMacroCrate = isMacroCrate,
+    }
+    const list = arena.itemList(crate.items)
+    for (var i: usize = 0; i < list.len; i++) {
+      _ = try collectItem(&mut cx, list[i], true, &mut out.macros)
+    }
+  }
+  if (!isMacroCrate) { return .Ok(out) }
+
+  var src = try ByteBuf.fromStr(a, "mod __silk_proc_macros {\n  extern crate proc_macro;\n  use self::proc_macro::host::{Call, Macro, run};\n  #[unsafe(no_mangle)]\n  pub unsafe extern \"C\" fn ")
+  try src.pushStr(RUN_SYMBOL)
+  try src.pushStr("(call: *mut Call) {\n    unsafe { run(call, &[")
+  const ms = out.macros.asMutSlice()
+  for (var i: usize = 0; i < ms.len; i++) {
+    ms[i].useAt = @cast<u32>(src.len())
+    try src.pushStr(match ms[i].kind {
+      ProcMacroKind.Bang => "Macro::Bang(",
+      ProcMacroKind.Derive => "Macro::Derive(",
+      ProcMacroKind.Attribute => "Macro::Attribute(",
+    })
+    try src.pushStr("crate::r#")
+    try src.pushBytes(interner.resolve(ms[i].fnName))
+    try src.pushStr("), ")
+  }
+  try src.pushStr("]) }\n  }\n}\n")
+  out.harnessFile = try sm.addFile(HARNESS_FILE, src.asBytes())
+  const range = try lexer.lexToArena(a, out.harnessFile, src.asBytes(), 2021u32, interner, tokens, diags)
+  var p = p_item.makeParserFromArena(a, tokens, range.firstTok, range.tokCount, arena, interner, diags, 2021u32)
+  if let .Some(id) = try p_item.parseItem(&mut p) {
+    var items = Vec<ItemId>.new(a)
+    try items.pushSlice(arena.itemList(crate.items))
+    try items.push(id)
+    crate.items = try arena.pushItemList(items.asSlice())
+  }
+  return .Ok(out)
+}
+
+/// Turns the type errors of the exported function into errors about the signatures of the macros it
+/// names. `from` is where the errors of type checking start; rustc looks at the signatures before it
+/// checks any body, so the others go. Tells whether there was an error.
+pub fn reportSignatures(a: AllocRef, m: &MacroCrate, arena: &AstArena, from: usize, diags: &mut DiagBag) -> Result<bool, AllocError> {
+  const ms = m.macros.asSlice()
+  if (ms.len == 0) { return .Ok(false) }
+  var isBad = Vec<bool>.new(a)
+  for (var i: usize = 0; i < ms.len; i++) { try isBad.push(false) }
+  var found = false
+  const ds = diags.diags.asSlice()
+  for (var i = from; i < ds.len; i++) {
+    if (!ds[i].level.isError() || ds[i].span.fileId != m.harnessFile) { continue }
+    var k = ms.len - 1
+    while (k > 0 && ms[k].useAt > ds[i].span.start) { k -= 1 }
+    isBad.asMutSlice()[k] = true
+    found = true
+  }
+  if (!found) { return .Ok(false) }
+  diags.diags.truncate(from)
+  diags.recomputeCounts()
+  for (var i: usize = 0; i < ms.len; i++) {
+    if (!isBad.asSlice()[i]) { continue }
+    const what: str = match ms[i].kind {
+      ProcMacroKind.Bang => "function-like proc macro has incorrect signature",
+      ProcMacroKind.Derive => "derive proc macro has incorrect signature",
+      ProcMacroKind.Attribute => "attribute proc macro has incorrect signature",
+    }
+    _ = try diags.emitError(DiagCode.MacroExpansionError, arena.items.asSlice()[@cast<usize>(ms[i].item)].span, what)
+  }
+  return .Ok(true)
+}
+
+/// The metadata of a crate of procedural macros: a root module with the macros and nothing else.
+pub fn describe(
+  a: AllocRef,
+  crateName: SymbolId,
+  edition: Edition,
+  targetTriple: &[u8],
+  macros: &[MacroFn],
+  interner: &IdentInterner,
+) -> Result<CrateMetadata, AllocError> {
+  var m = try CrateMetadata.new(a, crateName, interner.resolve(crateName), edition, CrateType.ProcMacro)
+  _ = try m.setTargetTriple(targetTriple)
+  const rootDef = try m.addDef(meta.DefMeta {
+    .defIdx = 0, .parentIdx = meta.NO_META_IDX, .kind = DefKind.Mod, .vis = meta.MetaVis.public(),
+    .name = crateName, .payloadIdx = 0, .genericsIdx = meta.NO_META_IDX, .ty = NO_TY,
+    .astBodyIdx = meta.NO_META_IDX, .linkName = NO_SYMBOL,
+  })
+  const rootMod = try m.allocModEmpty(rootDef)
+  m.rootModIdx = rootMod
+  for (var i: usize = 0; i < macros.len; i++) {
+    const def = try m.addDef(meta.DefMeta {
+      .defIdx = 0, .parentIdx = rootDef, .kind = DefKind.Macro, .vis = meta.MetaVis.public(),
+      .name = macros[i].name, .payloadIdx = @cast<u32>(i), .genericsIdx = meta.NO_META_IDX, .ty = NO_TY,
+      .astBodyIdx = meta.NO_META_IDX, .linkName = NO_SYMBOL,
+    })
+    const helpers = try m.pushSyms(macros[i].helperAttrs.asSlice())
+    _ = try m.addMacro(interner, meta.MetaMacroDef {
+      .defIdx = def,
+      .name = macros[i].name,
+      .kind = match macros[i].kind {
+        ProcMacroKind.Bang => MacroDefKind.ProcMacroFn,
+        ProcMacroKind.Derive => MacroDefKind.ProcMacroDerive,
+        ProcMacroKind.Attribute => MacroDefKind.ProcMacroAttr,
+      },
+      .isMacroExport = true,
+      .deriveName = (macros[i].kind == ProcMacroKind.Derive) ? macros[i].name : NO_SYMBOL,
+      .helperAttrs = helpers,
+      .rules = meta.MetaRange.empty(),
+    })
+    const entry = try m.addDirEntry(interner, meta.DirEntry {
+      .parentModIdx = rootMod, .ns = Namespace.MacroNS, .kind = DefKind.Macro, .vis = meta.MetaVis.public(),
+      .name = macros[i].name, .targetDef = DefId.local(def), .reexportDefIdx = meta.NO_META_IDX, .payloadIdx = @cast<u32>(i),
+    })
+    _ = try m.appendModExport(rootMod, entry)
+  }
+  m.finalize(.None, interner)
+  return .Ok(m)
+}

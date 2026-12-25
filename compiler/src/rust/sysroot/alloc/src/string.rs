@@ -449,55 +449,6 @@ impl FromStr for String {
     }
 }
 
-impl PartialEq<str> for String {
-    #[inline]
-    fn eq(&self, other: &str) -> bool {
-        &**self == other
-    }
-}
-
-impl PartialEq<&str> for String {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        &**self == *other
-    }
-}
-
-impl PartialEq<&mut str> for String {
-    #[inline]
-    fn eq(&self, other: &&mut str) -> bool {
-        &**self == &**other
-    }
-}
-
-impl PartialEq<String> for str {
-    #[inline]
-    fn eq(&self, other: &String) -> bool {
-        self == &**other
-    }
-}
-
-impl PartialEq<String> for &str {
-    #[inline]
-    fn eq(&self, other: &String) -> bool {
-        *self == &**other
-    }
-}
-
-impl PartialEq<Cow<'_, str>> for String {
-    #[inline]
-    fn eq(&self, other: &Cow<'_, str>) -> bool {
-        &**self == &**other
-    }
-}
-
-impl PartialEq<String> for Cow<'_, str> {
-    #[inline]
-    fn eq(&self, other: &String) -> bool {
-        &**self == &**other
-    }
-}
-
 impl AsRef<str> for String {
     #[inline]
     fn as_ref(&self) -> &str {

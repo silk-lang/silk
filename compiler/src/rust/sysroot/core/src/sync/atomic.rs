@@ -1154,3 +1154,17 @@ atomic_int!(AtomicUsize, usize, AtomicUsize, 8, unsigned);
 atomic_int!(AtomicIsize, isize, AtomicIsize, 4, signed);
 #[cfg(target_pointer_width = "32")]
 atomic_int!(AtomicUsize, usize, AtomicUsize, 4, unsigned);
+
+/// The initial values that `const fn new` replaced.
+macro_rules! init_consts {
+    ($($(#[$cfg:meta])* $name:ident $t:ident $new:literal;)*) => {$(
+        $(#[$cfg])*
+        #[deprecated(since = "1.34.0", note = "the `new` function is now preferred")]
+        pub const $name: $t = $t::new($new);
+    )*};
+}
+
+init_consts! {
+    ATOMIC_ISIZE_INIT AtomicIsize 0;
+    ATOMIC_USIZE_INIT AtomicUsize 0;
+}

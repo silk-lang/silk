@@ -39,13 +39,12 @@ pub trait Error: Debug + Display {
     }
 }
 
+#[allow(deprecated)]
 impl<'a, T: Error + ?Sized> Error for &'a T {
-    #[allow(deprecated)]
     fn description(&self) -> &str {
         Error::description(&**self)
     }
 
-    #[allow(deprecated)]
     fn cause(&self) -> Option<&dyn Error> {
         Error::cause(&**self)
     }

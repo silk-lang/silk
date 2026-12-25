@@ -283,10 +283,8 @@ impl<T> OnceLock<T> {
     where
         F: FnOnce() -> T,
     {
-        match self.get_or_try_init(|| Ok::<T, core::convert::Infallible>(f())) {
-            Ok(val) => val,
-            Err(e) => match e {},
-        }
+        let Ok(val) = self.get_or_try_init(|| Ok::<T, core::convert::Infallible>(f()));
+        val
     }
 
     pub fn get_or_try_init<F, E>(&self, f: F) -> Result<&T, E>

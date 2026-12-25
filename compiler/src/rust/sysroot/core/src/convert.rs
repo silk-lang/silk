@@ -166,29 +166,6 @@ impl<T, const N: usize> AsMut<[T]> for [T; N] {
     }
 }
 
-/// Supporting trait of `f32::to_int_unchecked` and `f64::to_int_unchecked`.
-pub trait FloatToInt<Int>: Sized {
-    #[doc(hidden)]
-    fn to_int(self) -> Int;
-}
-
-macro_rules! float_to_int {
-    ($($float:ident: $($int:ident)*;)*) => {
-        $($(
-            impl FloatToInt<$int> for $float {
-                #[inline]
-                fn to_int(self) -> $int {
-                    self as $int
-                }
-            }
-        )*)*
-    };
-}
-float_to_int! {
-    f32: u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize;
-    f64: u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize;
-}
-
 /// The error type for errors that can never happen.
 pub enum Infallible {}
 
@@ -244,3 +221,25 @@ impl fmt::Display for Infallible {
 }
 
 impl crate::error::Error for Infallible {}
+
+/// The integer types that a float converts to with `to_int_unchecked`.
+pub trait FloatToInt<Int>: Sized {
+    #[doc(hidden)]
+    unsafe fn to_int_unchecked(self) -> Int;
+}
+
+macro_rules! impl_float_to_int {
+    ($($float:ty => $($int:ty)*;)*) => {$($(
+        impl FloatToInt<$int> for $float {
+            #[inline]
+            unsafe fn to_int_unchecked(self) -> $int {
+                self as $int
+            }
+        }
+    )*)*};
+}
+
+impl_float_to_int! {
+    f32 => u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize;
+    f64 => u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize;
+}

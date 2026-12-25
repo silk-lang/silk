@@ -431,6 +431,7 @@ extern "C" {
         arg: *mut c_void,
     ) -> c_int;
     pub fn pthread_join(thread: pthread_t, retval: *mut *mut c_void) -> c_int;
+    pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     pub fn pthread_detach(thread: pthread_t) -> c_int;
     pub fn pthread_self() -> pthread_t;
     pub fn pthread_attr_init(attr: *mut PthreadAttr) -> c_int;

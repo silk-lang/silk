@@ -168,6 +168,24 @@ pub fn assert_failed<T: fmt::Debug + ?Sized, U: fmt::Debug + ?Sized>(
     assert_failed_inner(kind, &left, &right, args)
 }
 
+/// The failure of `assert_matches!`; `right` is the text of the pattern.
+#[cold]
+#[inline(never)]
+#[cfg_attr(silk_rustc, track_caller)]
+pub fn assert_matches_failed<T: fmt::Debug + ?Sized>(
+    left: &T,
+    right: &str,
+    args: Option<fmt::Arguments<'_>>,
+) -> ! {
+    struct Pattern<'a>(&'a str);
+    impl fmt::Debug for Pattern<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    assert_failed_inner(AssertKind::Match, &left, &Pattern(right), args)
+}
+
 #[cold]
 #[inline(never)]
 #[cfg_attr(silk_rustc, track_caller)]
@@ -223,17 +241,6 @@ fn assert_failed_inner(
             panic_fmt(fmt::Arguments::new_v1(&pieces, &ordered_args))
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-#[cfg_attr(silk_rustc, track_caller)]
-pub fn assert_matches_failed<T: fmt::Debug + ?Sized>(
-    left: &T,
-    right: &str,
-    args: Option<fmt::Arguments<'_>>,
-) -> ! {
-    assert_failed(AssertKind::Match, left, &right, args)
 }
 
 #[cold]

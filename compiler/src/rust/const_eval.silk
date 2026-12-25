@@ -53,9 +53,10 @@ import rust.ast {
   UnOp,
   Variant,
   VariantDataKind,
+  VariantId,
 }
 import rust.cfg { CfgEnv, evalCfg }
-import rust.diag { DiagBag, DiagCode }
+import rust.diag { Diag, DiagBag, DiagCode }
 import rust.layout {
   AbiSpec,
   AdtDef,
@@ -106,6 +107,7 @@ import std.collections.hashmap { HashMap }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.mem.ops { replace }
 import std.num { f32FromBits, f32ToBits, f64FromBits, f64ToBits }
 import std.text as text
 test import rust.parser { parseSourceString }
@@ -167,11 +169,47 @@ pub enum ConstEvalErrKind : u8 {
   NeedsInstance,
 }
 
+/// What evaluating the MIR of a constant in a type gave.
+pub enum TypeConstState : u8 {
+  Value,
+  /// Its evaluation failed, and the error was reported.
+  Failed,
+  /// Its MIR cannot be evaluated either: this evaluator reports why.
+  Unsupported,
+}
+
+/// A constant in a type whose MIR was evaluated by an earlier round of typeck.
+pub struct TypeConst {
+  pub state: TypeConstState,
+  pub kind: TyConstValKind,
+  pub lo: u64,
+  pub hi: u64,
+}
+
+/// A constant in a type that needs its MIR evaluated before the crate can be typechecked.
+pub struct PendingTypeConst {
+  pub expr: ExprId,
+  /// Its type, or `NO_TY` for that of the expression.
+  pub ty: TyId,
+  pub selfTy: TyId,
+  pub traitDefId: DefId,
+}
+
 /// Structured CTFE failure payload with source span and human-readable diagnostic message.
 pub owned struct ConstEvalError {
   pub kind: ConstEvalErrKind,
   pub span: Span,
   pub message: ByteBuf,
+}
+
+/// What a relocation with `isFn` set leads to.
+pub enum RelocKind : u8 {
+  /// The function `targetDefId`.
+  Plain,
+  /// The static `targetDefId`.
+  Static,
+  /// The vtable of `targetTy` for trait `targetDefId` with `targetArgs`.
+  Vtable,
 }
 
 /// One pointer relocation inside a [`ConstAlloc`] or [`ConstVal.Bytes`].
@@ -180,11 +218,14 @@ pub struct ConstReloc {
   pub targetAlloc: AllocId,
   pub targetOffset: u64,
   pub targetSymbol: SymbolId,
+  /// Whether the target is an item, named by `targetDefId`, instead of an allocation.
   pub isFn: bool,
+  pub special: RelocKind,
   pub targetDefId: DefId,
   pub isClosure: bool,
   /// The generic arguments of the target function.
   pub targetArgs: GenericArgs,
+  pub targetTy: TyId,
 }
 
 /// Compile-time pointer with allocation provenance, byte offset, and optional DST metadata.
@@ -206,6 +247,9 @@ pub owned struct ConstAlloc {
   pub isDead: bool,
   pub relocs: Vec<ConstReloc>,
   pub symbol: ByteBuf,
+  /// Tells memory that the program may change from other memory of equal contents, 0 for memory
+  /// that never changes.
+  pub uniqueKey: u64,
 }
 
 /// Rich CTFE value produced and manipulated by [`ConstInterp`].
@@ -406,6 +450,15 @@ pub enum ResolvedPathKind : u8 {
   GenericParam = 3,
   /// A const generic parameter, whose value is only known from the arguments it is used with.
   ConstParam = 4,
+  /// An enum variant, or its constructor.
+  Variant = 5,
+  Static = 6,
+}
+
+struct VariantDecl {
+  enumDef: DefId,
+  enumItem: ItemId,
+  index: u32,
 }
 
 struct ResolvedPath {
@@ -425,12 +478,20 @@ struct AstAssocConstHit {
   span: Span,
 }
 
+fn pathTailSym(ast: &AstArena, pathId: PathId) -> SymbolId {
+  const segIds = ast.pathSegList(ast.paths.asSlice()[@cast<usize>(pathId)].segs)
+  if (segIds.len == 0usize) { return NO_SYMBOL }
+  return ast.pathSegs.asSlice()[@cast<usize>(segIds[segIds.len - 1usize])].ident
+}
+
 /// A path expression typeck resolved to a generic item, with the generic arguments it names
 /// over the generics of the body that contains it.
 pub struct ExprGenericRef {
   pub defId: DefId,
   pub args: GenericArgs,
   pub isFn: bool,
+  /// The function is the constructor of a tuple struct or variant.
+  pub isCtor: bool,
   /// The item is a trait's associated constant: its value comes from the selected impl.
   pub viaTrait: bool,
   /// Name of the item, and of its trait when `viaTrait`.
@@ -464,10 +525,21 @@ struct KeptTraitDefault {
 }
 
 owned struct InstConstEntry {
-  defId: DefId,
-  args: GenericArgs,
   isEvaluating: bool,
   val: Option<ConstVal>,
+}
+
+struct InstConstKey {
+  krate: u32,
+  index: u32,
+  argsStart: u32,
+  argsLen: u32,
+}
+
+fn instConstKey(defId: DefId, args: GenericArgs) -> InstConstKey {
+  return InstConstKey {
+    .krate = defId.krate, .index = defId.index, .argsStart = args.isEmpty() ? 0u32 : args.start, .argsLen = args.len
+  }
 }
 
 owned struct AssocConstCacheEntry {
@@ -484,14 +556,23 @@ owned struct AssocConstCacheEntry {
 pub owned struct ConstInterp {
   _alloc: AllocRef,
   pub memory: Vec<ConstAlloc>,
+  /// Impls, as positions in the items of the AST, whose self types are being resolved.
+  activeImplSelfTys: Vec<usize>,
   pub constItems: Vec<ConstItemEntry>,
   pub staticItems: Vec<StaticItemEntry>,
   pub constFns: Vec<ConstFnEntry>,
   constByName: HashMap<SymbolId, u32>,
-  constByDef: HashMap<u64, u32>,
+  pub constByDef: HashMap<u64, u32>,
   staticByName: HashMap<SymbolId, u32>,
   fnByName: HashMap<SymbolId, u32>,
   fnByDef: HashMap<u64, u32>,
+  staticByDef: HashMap<u64, u32>,
+  /// Declaration of each local enum variant.
+  variantDecls: HashMap<u64, VariantDecl>,
+  /// Values of explicit discriminants, `.None` while one is evaluated or once it has failed.
+  explicitDiscrs: HashMap<VariantId, Option<U128Val>>,
+  /// Errors of evaluating the discriminant of a variant, held back until its type is checked.
+  discrErrors: HashMap<VariantId, Vec<Diag>>,
   resolvedPaths: HashMap<PathId, ResolvedPath>,
   typeByName: HashMap<SymbolId, TyId>,
   adtByName: HashMap<SymbolId, DefId>,
@@ -508,12 +589,19 @@ pub owned struct ConstInterp {
   exprGenericRefs: HashMap<ExprId, ExprGenericRef>,
   genericAssocConsts: HashMap<u64, GenericAssocConst>,
   instConsts: Vec<InstConstEntry>,
+  instConstIndex: HashMap<InstConstKey, usize>,
   keptTraitDefaults: Vec<KeptTraitDefault>,
   /// Generic arguments of the body being evaluated (empty outside generic instances).
   curArgs: GenericArgs,
   /// Generic arguments of the `const fn` the next `invokeConstFnIndex` enters.
   pendingCallArgs: GenericArgs,
   /// Instance a [`ConstEvalErrKind.NeedsInstance`] failure asks for.
+  /// Constants in types that earlier rounds of typeck left to their MIR, by their expression.
+  pub typeConsts: HashMap<ExprId, TypeConst>,
+  /// Those that this round leaves to their MIR.
+  pub pendingTypeConsts: Vec<PendingTypeConst>,
+  /// Why the last evaluation failed.
+  pub lastErrKind: ConstEvalErrKind,
   pub neededDef: DefId,
   pub neededArgs: GenericArgs,
   currentSelfSym: SymbolId,
@@ -561,6 +649,15 @@ fn mapLayoutErr<T>(a: AllocRef, span: Span, r: Result<T, LayoutError>) -> Result
   }
 }
 
+/// Whether a failed evaluation is an error of the program (rustc's E0080) rather than a form
+/// the evaluator does not model.
+pub fn isProgramError(kind: ConstEvalErrKind) -> bool {
+  return kind == ConstEvalErrKind.Overflow || kind == ConstEvalErrKind.DivByZero
+    || kind == ConstEvalErrKind.OutOfBounds || kind == ConstEvalErrKind.AssertionFailed
+    || kind == ConstEvalErrKind.Panic || kind == ConstEvalErrKind.NullDeref
+    || kind == ConstEvalErrKind.DanglingPointer || kind == ConstEvalErrKind.UninitRead
+}
+
 fn recordDiag(
   diags: &mut DiagBag,
   a: AllocRef,
@@ -575,7 +672,7 @@ fn recordDiag(
 // ---------------------------------------------------------------------------
 // 128-bit integer arithmetic & IEEE float helpers
 // ---------------------------------------------------------------------------
-fn maskBits128(lo: u64, hi: u64, bits: u16) -> U128Val {
+pub fn maskBits128(lo: u64, hi: u64, bits: u16) -> U128Val {
   if (bits == 0u16) {
     return U128Val.zero()
   }
@@ -624,7 +721,7 @@ fn signExtend128(lo: u64, hi: u64, srcBits: u16) -> U128Val {
   return U128Val { .lo = masked.lo, .hi = masked.hi | fillHi }
 }
 
-fn canonicalizeInt(lo: u64, hi: u64, isSigned: bool, bits: u16) -> U128Val {
+pub fn canonicalizeInt(lo: u64, hi: u64, isSigned: bool, bits: u16) -> U128Val {
   if (isSigned) {
     return signExtend128(lo, hi, bits)
   }
@@ -640,22 +737,22 @@ fn fitsInBits(lo: u64, hi: u64, isSigned: bool, bits: u16) -> bool {
   return se.lo == lo && se.hi == hi
 }
 
-fn add128Raw(a: U128Val, b: U128Val) -> U128Val {
+pub fn add128Raw(a: U128Val, b: U128Val) -> U128Val {
   const lo = a.lo + b.lo
   const carry: u64 = (lo < a.lo) ? 1u64 : 0u64
   return U128Val { .lo = lo, .hi = a.hi + b.hi + carry }
 }
 
-fn sub128Raw(a: U128Val, b: U128Val) -> U128Val {
+pub fn sub128Raw(a: U128Val, b: U128Val) -> U128Val {
   const borrow: u64 = (a.lo < b.lo) ? 1u64 : 0u64
   return U128Val { .lo = a.lo - b.lo, .hi = (a.hi - b.hi) - borrow }
 }
 
-fn neg128Raw(a: U128Val) -> U128Val {
+pub fn neg128Raw(a: U128Val) -> U128Val {
   return add128Raw(U128Val { .lo = ~a.lo, .hi = ~a.hi }, U128Val.one())
 }
 
-fn cmpSigned128(a: U128Val, b: U128Val) -> i32 {
+pub fn cmpSigned128(a: U128Val, b: U128Val) -> i32 {
   const aNeg = (a.hi >> 63) != 0u64
   const bNeg = (b.hi >> 63) != 0u64
   if (aNeg != bNeg) {
@@ -664,7 +761,7 @@ fn cmpSigned128(a: U128Val, b: U128Val) -> i32 {
   return a.cmp(b)
 }
 
-fn shl128Raw(v: U128Val, shift: u16) -> U128Val {
+pub fn shl128Raw(v: U128Val, shift: u16) -> U128Val {
   if (shift == 0u16) { return v }
   if (shift >= 128u16) { return U128Val.zero() }
   if (shift >= 64u16) {
@@ -677,7 +774,7 @@ fn shl128Raw(v: U128Val, shift: u16) -> U128Val {
   }
 }
 
-fn shrU128Raw(v: U128Val, shift: u16) -> U128Val {
+pub fn shrU128Raw(v: U128Val, shift: u16) -> U128Val {
   if (shift == 0u16) { return v }
   if (shift >= 128u16) { return U128Val.zero() }
   if (shift >= 64u16) {
@@ -690,7 +787,7 @@ fn shrU128Raw(v: U128Val, shift: u16) -> U128Val {
   }
 }
 
-fn shrI128Raw(v: U128Val, shift: u16) -> U128Val {
+pub fn shrI128Raw(v: U128Val, shift: u16) -> U128Val {
   if (shift == 0u16) { return v }
   const isNeg = (v.hi >> 63) != 0u64
   if (shift >= 128u16) {
@@ -704,7 +801,7 @@ fn shrI128Raw(v: U128Val, shift: u16) -> U128Val {
   return U128Val { .lo = u.lo | fill.lo, .hi = u.hi | fill.hi }
 }
 
-fn checkedAddInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U128Val> {
+pub fn checkedAddInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U128Val> {
   if (!isSigned) {
     const sum = add128Raw(a, b)
     if (bits == 128u16) {
@@ -731,7 +828,7 @@ fn checkedAddInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U1
   return .Some(signExtend128(sum.lo, sum.hi, bits))
 }
 
-fn checkedSubInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U128Val> {
+pub fn checkedSubInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U128Val> {
   if (!isSigned) {
     if (a.lt(b)) {
       return .None
@@ -751,11 +848,11 @@ fn checkedSubInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U1
   return .Some(signExtend128(diff.lo, diff.hi, bits))
 }
 
-struct Mul256 {
-  w0: u64,
-  w1: u64,
-  w2: u64,
-  w3: u64,
+pub struct Mul256 {
+  pub w0: u64,
+  pub w1: u64,
+  pub w2: u64,
+  pub w3: u64,
 }
 
 fn mul64x64(a: u64, b: u64, outLo: &mut u64, outHi: &mut u64) {
@@ -772,7 +869,7 @@ fn mul64x64(a: u64, b: u64, outLo: &mut u64, outHi: &mut u64) {
   *outHi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
 }
 
-fn mulU128Full(a: U128Val, b: U128Val) -> Mul256 {
+pub fn mulU128Full(a: U128Val, b: U128Val) -> Mul256 {
   var p00Lo: u64 = 0u64
   var p00Hi: u64 = 0u64
   mul64x64(a.lo, b.lo, &mut p00Lo, &mut p00Hi)
@@ -808,7 +905,7 @@ fn mulU128Full(a: U128Val, b: U128Val) -> Mul256 {
   return Mul256 { .w0 = p00Lo, .w1 = w1, .w2 = w2, .w3 = w3 }
 }
 
-fn checkedMulInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U128Val> {
+pub fn checkedMulInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U128Val> {
   if (!isSigned) {
     const m = mulU128Full(a, b)
     if (m.w2 != 0u64 || m.w3 != 0u64) {
@@ -841,7 +938,7 @@ fn checkedMulInt(a: U128Val, b: U128Val, isSigned: bool, bits: u16) -> Option<U1
   return .Some(signExtend128(mag.lo, mag.hi, bits))
 }
 
-fn divModU128(num: U128Val, den: U128Val, outRem: &mut U128Val) -> U128Val {
+pub fn divModU128(num: U128Val, den: U128Val, outRem: &mut U128Val) -> U128Val {
   if (num.hi == 0u64 && den.hi == 0u64) {
     *outRem = U128Val.fromU64(num.lo % den.lo)
     return U128Val.fromU64(num.lo / den.lo)
@@ -873,7 +970,7 @@ fn divModU128(num: U128Val, den: U128Val, outRem: &mut U128Val) -> U128Val {
   return quot
 }
 
-fn checkedDivRem(
+pub fn checkedDivRem(
   a: U128Val,
   b: U128Val,
   isSigned: bool,
@@ -936,6 +1033,33 @@ fn intSpecForTy(types: &TypeArena, layoutEng: &LayoutEngine, ty: TyId) -> Option
   return .None
 }
 
+/// The value `v` of a constant of type `ty`. An integer literal bound to a variable got the
+/// type `i32` when nothing beside it named another one.
+fn adoptIntTy(types: &TypeArena, layoutEng: &LayoutEngine, v: ConstVal, ty: TyId) -> ConstVal {
+  if let .Int { ty: vTy, lo, hi, .. } = &v {
+    if (*vTy != ty) {
+      if let .Some(sp) = intSpecForTy(types, layoutEng, ty) {
+        return ConstVal.Int { .ty = ty, .lo = *lo, .hi = *hi, .isSigned = sp.isSigned, .bits = sp.bits }
+      }
+    }
+  }
+  return v
+}
+
+fn expectIntSpec(types: &TypeArena, layoutEng: &LayoutEngine, ty: TyId) -> IntTypeSpec
+
+/// The discriminant after `prev` in an enum with discriminants of type `ty`, or `.None` when `prev`
+/// is the largest value.
+pub fn nextDiscr(types: &TypeArena, layoutEng: &LayoutEngine, ty: TyId, prev: U128Val) -> Option<U128Val> {
+  const sp = expectIntSpec(types, layoutEng, ty)
+  const raw = add128Raw(prev, U128Val { .lo = 1u64, .hi = 0u64 })
+  const v = canonicalizeInt(raw.lo, raw.hi, sp.isSigned, sp.bits)
+  const smallestHi = sp.isSigned ? (1u64 << 63u32) : 0u64
+  const wrapped128 = sp.bits == 128u16 && v.lo == 0u64 && v.hi == smallestHi
+  if (v.lo != raw.lo || v.hi != raw.hi || wrapped128) { return .None }
+  return .Some(v)
+}
+
 fn expectIntSpec(types: &TypeArena, layoutEng: &LayoutEngine, ty: TyId) -> IntTypeSpec {
   return match intSpecForTy(types, layoutEng, ty) {
     .Some(sp) => sp,
@@ -943,7 +1067,7 @@ fn expectIntSpec(types: &TypeArena, layoutEng: &LayoutEngine, ty: TyId) -> IntTy
   }
 }
 
-fn defKey(d: DefId) -> u64 {
+pub fn defKey(d: DefId) -> u64 {
   return (@cast<u64>(d.krate) << 32u64) | @cast<u64>(d.index)
 }
 
@@ -1089,7 +1213,26 @@ fn evalPrimAssocConst(
   return .None
 }
 
+/// The symbol of constant memory that holds `bytes` and no pointers.
+pub fn constMemoryName(a: AllocRef, bytes: &[u8], align: u64) -> Result<ByteBuf, AllocError> {
+  var buf = try ByteBuf.fromSlice(a, bytes)
+  try buf.pushU64((align == 0u64) ? 1u64 : align)
+  return contentName(a, "__rust_ro_", buf.asBytes())
+}
+
 fn encodeFnRelocSym(a: AllocRef, span: Span, r: &ConstReloc) -> Result<ByteBuf, ConstEvalError> {
+  if (r.special != RelocKind.Plain) {
+    const isVt = r.special == RelocKind.Vtable
+    var out = try mapAllocErr(a, span, ByteBuf.fromStr(a, isVt ? "__silk_vtable_reloc:" : "__silk_static_reloc:"))
+    var parts: [5]u32 = {
+      r.targetDefId.krate, r.targetDefId.index, r.targetTy, r.targetArgs.start, r.targetArgs.len
+    }
+    for (var i: usize = 0; i < (isVt ? 5usize : 2usize); i++) {
+      if (i > 0usize) { _ = try mapAllocErr(a, span, out.push(':')) }
+      _ = try mapAllocErr(a, span, out.pushU64(@cast<u64>(parts[i])))
+    }
+    return .Ok(out)
+  }
   var buf = try mapAllocErr(a, span, ByteBuf.fromStr(a, "__silk_fn_reloc:"))
   _ = try mapAllocErr(a, span, buf.pushU64(@cast<u64>(r.targetDefId.krate)))
   _ = try mapAllocErr(a, span, buf.push(':'))
@@ -1270,6 +1413,30 @@ impl ConstVal {
     return .None
   }
 
+  /// Whether the value contains a pointer without metadata, which may stand for a wide one.
+  pub fn hasThinPtr(self: &Self) -> bool {
+    match self {
+      .Ptr { ptr, .. } => { return !ptr.hasMeta },
+      .Array { elems, .. } => {
+        for (var i: usize = 0; i < elems.len(); i++) {
+          if (elems.asSlice()[i].hasThinPtr()) { return true }
+          if (Type.isVariant(&elems.asSlice()[i], .Int)) { break }
+        }
+      },
+      .Tuple { elems, .. } => {
+        for (var i: usize = 0; i < elems.len(); i++) { if (elems.asSlice()[i].hasThinPtr()) { return true } }
+      },
+      .Struct { fields, .. } => {
+        for (var i: usize = 0; i < fields.len(); i++) { if (fields.asSlice()[i].hasThinPtr()) { return true } }
+      },
+      .Enum { fields, .. } => {
+        for (var i: usize = 0; i < fields.len(); i++) { if (fields.asSlice()[i].hasThinPtr()) { return true } }
+      },
+      _ => {},
+    }
+    return false
+  }
+
   pub fn toTyConstVal(self: &Self) -> TyConstVal {
     match self {
       .Bool { ty, val } => { return TyConstVal.fromBool(*ty, *val) },
@@ -1372,7 +1539,7 @@ impl ConstVal {
 // ---------------------------------------------------------------------------
 // Literal & Type Resolution Helpers
 // ---------------------------------------------------------------------------
-fn writeIntLeToSlice(dst: &mut [u8], offset: usize, size: usize, lo: u64, hi: u64) {
+pub fn writeIntLeToSlice(dst: &mut [u8], offset: usize, size: usize, lo: u64, hi: u64) {
   for (var i: usize = 0; i < size; i++) {
     var byteVal: u8 = 0u8
     if (i < 8usize) {
@@ -1384,7 +1551,7 @@ fn writeIntLeToSlice(dst: &mut [u8], offset: usize, size: usize, lo: u64, hi: u6
   }
 }
 
-fn readIntLeFromSlice(src: &[u8], offset: usize, size: usize, isSigned: bool) -> U128Val {
+pub fn readIntLeFromSlice(src: &[u8], offset: usize, size: usize, isSigned: bool) -> U128Val {
   var lo: u64 = 0u64
   var hi: u64 = 0u64
   for (var i: usize = 0; i < size; i++) {
@@ -1483,6 +1650,7 @@ fn cloneConstAlloc(a: AllocRef, src: &ConstAlloc, newId: AllocId) -> Result<Cons
     .isDead = src.isDead,
     .relocs = rel,
     .symbol = sym,
+    .uniqueKey = src.uniqueKey,
   })
 }
 
@@ -1503,6 +1671,7 @@ impl ConstInterp {
     return ConstInterp {
       ._alloc = a,
       .memory = Vec<ConstAlloc>.new(a),
+      .activeImplSelfTys = Vec<usize>.new(a),
       .constItems = Vec<ConstItemEntry>.new(a),
       .staticItems = Vec<StaticItemEntry>.new(a),
       .constFns = Vec<ConstFnEntry>.new(a),
@@ -1511,6 +1680,10 @@ impl ConstInterp {
       .staticByName = HashMap<SymbolId, u32>.new(a),
       .fnByName = HashMap<SymbolId, u32>.new(a),
       .fnByDef = HashMap<u64, u32>.new(a),
+      .staticByDef = HashMap<u64, u32>.new(a),
+      .variantDecls = HashMap<u64, VariantDecl>.new(a),
+      .explicitDiscrs = HashMap<VariantId, Option<U128Val>>.new(a),
+      .discrErrors = HashMap<VariantId, Vec<Diag>>.new(a),
       .resolvedPaths = HashMap<PathId, ResolvedPath>.new(a),
       .typeByName = HashMap<SymbolId, TyId>.new(a),
       .adtByName = HashMap<SymbolId, DefId>.new(a),
@@ -1524,9 +1697,13 @@ impl ConstInterp {
       .exprGenericRefs = HashMap<ExprId, ExprGenericRef>.new(a),
       .genericAssocConsts = HashMap<u64, GenericAssocConst>.new(a),
       .instConsts = Vec<InstConstEntry>.new(a),
+      .instConstIndex = HashMap<InstConstKey, usize>.new(a),
       .keptTraitDefaults = Vec<KeptTraitDefault>.new(a),
       .curArgs = GenericArgs.empty(),
       .pendingCallArgs = GenericArgs.empty(),
+      .typeConsts = HashMap<ExprId, TypeConst>.new(a),
+      .pendingTypeConsts = Vec<PendingTypeConst>.new(a),
+      .lastErrKind = ConstEvalErrKind.Unsupported,
       .neededDef = DefId.invalid(),
       .neededArgs = GenericArgs.empty(),
       .currentSelfSym = NO_SYMBOL,
@@ -1608,6 +1785,146 @@ impl ConstInterp {
     return .Ok(true)
   }
 
+  /// Records that `variantDef` is variant `index` of the enum item `enumItem`, whose `DefId` is `enumDef`.
+  pub fn registerVariantDecl(
+    self: &mut Self,
+    variantDef: DefId,
+    enumDef: DefId,
+    enumItem: ItemId,
+    index: u32,
+  ) -> Result<bool, AllocError> {
+    var old = try self.variantDecls.insert(
+      defKey(variantDef), VariantDecl { .enumDef = enumDef, .enumItem = enumItem, .index = index }
+    )
+    _ = &old
+    return .Ok(true)
+  }
+
+  /// Evaluates the explicit discriminant of variant `variant` as a value of type `discrTy`, once.
+  pub fn evalExplicitDiscr(
+    self: &mut Self,
+    ast: &AstArena,
+    variant: VariantId,
+    discrTy: TyId,
+    tokens: Option<&TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    types: &mut TypeArena,
+    adts: &mut AdtRegistry,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+  ) -> Result<U128Val, ConstEvalError> {
+    const expr = ast.variants.asSlice()[@cast<usize>(variant)].discr
+    const span = ast.exprs.asSlice()[@cast<usize>(expr)].span
+    if let .Some(known) = self.explicitDiscrs.get(&variant) {
+      if let .Some(v) = known { return .Ok(*v) }
+      return .Err(recordDiag(
+        diags,
+        self._alloc,
+        makeErr(self._alloc, ConstEvalErrKind.CycleDetected, span, "cycle detected when evaluating an enum discriminant")
+        ))
+    }
+    if let .Some(tcv) = self.typeConst(types, expr, discrTy) {
+      if (tcv.kind == TyConstValKind.Error) {
+        return .Err(makeErr(self._alloc, ConstEvalErrKind.InvalidOp, span, "the discriminant failed to evaluate"))
+      }
+      const u = U128Val.fromParts(tcv.lo, tcv.hi)
+      var old = try mapAllocErr(self._alloc, span, self.explicitDiscrs.insert(variant, .Some(u)))
+      _ = &old
+      return .Ok(u)
+    }
+    var busy = try mapAllocErr(self._alloc, span, self.explicitDiscrs.insert(variant, .None))
+    _ = &busy
+    const v = match self.evalExprWithTy(ast, expr, discrTy, tokens, sourceMap, interner, types, adts, layoutEng, diags) {
+      .Ok(x) => x,
+      .Err(e) => {
+        const pc = PendingTypeConst { .expr = expr, .ty = discrTy, .selfTy = NO_TY, .traitDefId = DefId.invalid() }
+        _ = try mapAllocErr(self._alloc, span, self.deferTypeConst(pc))
+        return .Err(e)
+      },
+    }
+    if let .Some(u) = v.asU128() {
+      var old = try mapAllocErr(self._alloc, span, self.explicitDiscrs.insert(variant, .Some(u)))
+      _ = &old
+      return .Ok(u)
+    }
+    return .Err(recordDiag(
+      diags,
+      self._alloc,
+      makeErr(self._alloc, ConstEvalErrKind.TypeMismatch, span, "enum discriminant must be an integer constant")
+      ))
+  }
+
+  /// Keeps the errors in `errs` for `takeDiscrErrors`.
+  pub fn holdDiscrErrors(self: &mut Self, variant: VariantId, errs: &mut DiagBag) -> Result<bool, AllocError> {
+    var old = try self.discrErrors.insert(variant, replace(&mut errs.diags, Vec<Diag>.new(self._alloc)))
+    _ = &old
+    return .Ok(true)
+  }
+
+  pub fn takeDiscrErrors(self: &mut Self, variant: VariantId) -> Vec<Diag> {
+    return match self.discrErrors.remove(&variant) {
+      .Some(ds) => ds,
+      .None => Vec<Diag>.new(self._alloc),
+    }
+  }
+
+  /// The field-less variant `variantDef` as a value, read from its declaration: the signature of
+  /// the enum may not be lowered yet. `.None` for other variants.
+  fn evalUnitVariantDecl(
+    self: &mut Self,
+    ast: &AstArena,
+    variantDef: DefId,
+    expectedTy: TyId,
+    tokens: Option<&TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    types: &mut TypeArena,
+    adts: &mut AdtRegistry,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+    span: Span,
+  ) -> Result<Option<ConstVal>, ConstEvalError> {
+    const decl = match self.variantDecls.get(&defKey(variantDef)) {
+      .Some(d) => *d,
+      .None => { return .Ok(.None) },
+    }
+    const it = ast.items.asSlice()[@cast<usize>(decl.enumItem)]
+    if let .Enum { variants, .. } = it.kind {
+      const vIds = ast.variantList(variants)
+      if (ast.variants.asSlice()[@cast<usize>(vIds[@cast<usize>(decl.index)])].kind != VariantDataKind.Unit) {
+        return .Ok(.None)
+      }
+      const discrTy = self.parseReprFromAttrs(ast, tokens, interner, it.attrs).intRepr.discrTy(types)
+      var discr = U128Val { .lo = @cast<u64>(decl.index), .hi = 0u64 }
+      var vi = @cast<usize>(decl.index) + 1usize
+      while (vi > 0usize) {
+        vi -= 1usize
+        if (ast.variants.asSlice()[@cast<usize>(vIds[vi])].discr != NO_ID) {
+          const base = try self.evalExplicitDiscr(
+            ast, vIds[vi], discrTy, tokens, sourceMap, interner, types, adts, layoutEng, diags
+          )
+          const lo = base.lo + (@cast<u64>(decl.index) - @cast<u64>(vi))
+          discr = U128Val { .lo = lo, .hi = (lo < base.lo) ? base.hi + 1u64 : base.hi }
+          break
+        }
+      }
+      var ty = expectedTy
+      if (ty == NO_TY || types.node(ty).kind != TyKind.Adt || !types.node(ty).defId.equals(decl.enumDef)) {
+        ty = try mapAllocErr(self._alloc, span, types.mkAdt(decl.enumDef, GenericArgs.empty()))
+      }
+      return .Ok(.Some(ConstVal.Enum {
+        .ty = ty,
+        .defId = decl.enumDef,
+        .variantIdx = decl.index,
+        .discrLo = discr.lo,
+        .discrHi = discr.hi,
+        .fields = Vec<ConstVal>.new(self._alloc),
+      }))
+    }
+    return .Ok(.None)
+  }
+
   /// A key standing for the `DefId` of a generic parameter of an external item (their metadata
   /// has none), for `registerParamSlot` and `registerResolvedPath`.
   pub fn externParamKey(self: &mut Self) -> DefId {
@@ -1621,6 +1938,14 @@ impl ConstInterp {
     var old = try self.paramSlots.insert(defKey(paramDef), ParamSlot { .slot = slot, .constTy = constTy })
     _ = &old
     return .Ok(true)
+  }
+
+  /// The slot of generic parameter `paramDef` in the generics of its item, `fallback` when unknown.
+  pub fn paramSlot(self: &Self, paramDef: DefId, fallback: u32) -> u32 {
+    return match self.paramSlots.get(&defKey(paramDef)) {
+      .Some(ps) => ps.slot,
+      .None => fallback,
+    }
   }
 
   /// Records the generic item typeck resolved path expression `exprId` to.
@@ -1688,17 +2013,16 @@ impl ConstInterp {
     return false
   }
 
+  pub fn allocRef(self: &Self) -> AllocRef {
+    return self._alloc
+  }
+
   fn instConstIdx(self: &Self, defId: DefId, args: GenericArgs) -> Option<usize> {
-    const es = self.instConsts.asSlice()
-    for (var i: usize = 0; i < es.len; i++) {
-      if (es[i].defId.equals(defId) && es[i].args.equals(args)) {
-        return .Some(i)
-      }
-    }
+    const key = instConstKey(defId, args)
+    if let .Some(i) = self.instConstIndex.get(&key) { return .Some(*i) }
     return .None
   }
 
-  /// Value of `defId` instantiated with `args`, once evaluated (or recorded).
   /// The number of constants evaluated per instance, and the value of the `i`th.
   pub fn instConstCount(self: &Self) -> usize {
     return self.instConsts.len()
@@ -1710,6 +2034,7 @@ impl ConstInterp {
     return .None
   }
 
+  /// Value of `defId` instantiated with `args`, once evaluated (or recorded).
   pub fn lookupInstConst(self: &Self, defId: DefId, args: GenericArgs) -> Option<&ConstVal> {
     if let .Some(i) = self.instConstIdx(defId, args) {
       if let .Some(v) = &self.instConsts.asSlice()[i].val {
@@ -1726,9 +2051,8 @@ impl ConstInterp {
       self.instConsts.asMutSlice()[i].val = .Some(val)
       return .Ok(true)
     }
-    try self.instConsts.push(InstConstEntry {
-      .defId = defId, .args = args, .isEvaluating = false, .val = Option<ConstVal>.Some(val)
-    })
+    _ = try self.instConstIndex.insert(instConstKey(defId, args), self.instConsts.len())
+    try self.instConsts.push(InstConstEntry { .isEvaluating = false, .val = Option<ConstVal>.Some(val) })
     return .Ok(true)
   }
 
@@ -1832,8 +2156,9 @@ impl ConstInterp {
       idx = i
     } else {
       idx = self.instConsts.len()
+      _ = try mapAllocErr(self._alloc, span, self.instConstIndex.insert(instConstKey(defId, args), idx))
       _ = try mapAllocErr(self._alloc, span, self.instConsts.push(InstConstEntry {
-        .defId = defId, .args = args, .isEvaluating = false, .val = Option<ConstVal>.None,
+        .isEvaluating = false, .val = Option<ConstVal>.None,
       }))
     }
     self.instConsts.asMutSlice()[idx].isEvaluating = true
@@ -2108,7 +2433,8 @@ impl ConstInterp {
       if let .Some(existingPtr) = self.constByDef.get(&defKey(defId)) {
         const existingIdx = *existingPtr
         const entry = &mut self.constItems.asMutSlice()[@cast<usize>(existingIdx)]
-        if (entry.initExpr == initExpr && entry.name == name) {
+        if (entry.initExpr == initExpr && (entry.name == name || entry.name == NO_SYMBOL || name == NO_SYMBOL)) {
+          if (name != NO_SYMBOL) { entry.name = name }
           if (tyAst != NO_ID) { entry.tyAst = tyAst }
           if (ty != NO_TY) { entry.ty = ty }
           entry.span = span
@@ -2155,8 +2481,24 @@ impl ConstInterp {
     linkName: &[u8],
     span: Span,
   ) -> Result<u32, ConstEvalError> {
-    const idx = @cast<u32>(self.staticItems.len())
     var linkBuf = try mapAllocErr(self._alloc, span, ByteBuf.fromSlice(self._alloc, linkName))
+    if (defId.isValid()) {
+      if let .Some(known) = self.staticByDef.get(&defKey(defId)) {
+        const idx = *known
+        const item = &mut self.staticItems.asMutSlice()[@cast<usize>(idx)]
+        if (item.initExpr == initExpr && item.tyAst == tyAst) {
+          item.name = name
+          item.ty = ty
+          item.linkName = linkBuf
+          if (name != NO_SYMBOL) {
+            var old = try mapAllocErr(self._alloc, span, self.staticByName.insert(name, idx))
+            _ = &old
+          }
+          return .Ok(idx)
+        }
+      }
+    }
+    const idx = @cast<u32>(self.staticItems.len())
     _ = try mapAllocErr(self._alloc, span, self.staticItems.push(StaticItemEntry {
       .name = name,
       .defId = defId,
@@ -2173,6 +2515,10 @@ impl ConstInterp {
     if (name != NO_SYMBOL) {
       var old = try mapAllocErr(self._alloc, span, self.staticByName.insert(name, idx))
       _ = &old
+    }
+    if (defId.isValid()) {
+      var oldD = try mapAllocErr(self._alloc, span, self.staticByDef.insert(defKey(defId), idx))
+      _ = &oldD
     }
     return .Ok(idx)
   }
@@ -2292,7 +2638,9 @@ impl ConstInterp {
                           const nTok = ta.tokens.asSlice()[@cast<usize>(pLeaf.tokenIndex)]
                           const rawNum = ta.dataSlice(nTok.dataStart, nTok.dataLen)
                           match parseTupleFieldIndex(rawNum) {
-                            .Some(v) => { repr.explicitAlign = @cast<u32>(v) },
+                            .Some(v) => {
+                              if (@cast<u32>(v) > repr.explicitAlign) { repr.explicitAlign = @cast<u32>(v) }
+                            },
                             .None => {},
                           }
                         }
@@ -2425,21 +2773,7 @@ impl ConstInterp {
             var hasExp = false
             if (vd.discr != NO_ID) {
               hasExp = true
-              const discrTy = match repr.intRepr {
-                ReprIntKind.I8 => types.tyI8,
-                ReprIntKind.I16 => types.tyI16,
-                ReprIntKind.I32 => types.tyI32,
-                ReprIntKind.I64 => types.tyI64,
-                ReprIntKind.I128 => types.tyI128,
-                ReprIntKind.Isize => types.tyIsize,
-                ReprIntKind.U8 => types.tyU8,
-                ReprIntKind.U16 => types.tyU16,
-                ReprIntKind.U32 => types.tyU32,
-                ReprIntKind.U64 => types.tyU64,
-                ReprIntKind.U128 => types.tyU128,
-                ReprIntKind.Usize => types.tyUsize,
-                ReprIntKind.None => types.tyIsize,
-              }
+              const discrTy = repr.intRepr.discrTy(types)
               const dVal = try self.evalExprWithTy(
                 ast,
                 vd.discr,
@@ -2806,6 +3140,7 @@ impl ConstInterp {
       .isDead = false,
       .relocs = Vec<ConstReloc>.new(self._alloc),
       .symbol = symBuf,
+      .uniqueKey = 0u64,
     }))
     return .Ok(id)
   }
@@ -3069,6 +3404,8 @@ impl ConstInterp {
             .targetOffset = 0u64,
             .targetSymbol = *sym,
             .isFn = true,
+            .special = RelocKind.Plain,
+            .targetTy = NO_TY,
             .targetDefId = *defId,
             .isClosure = (*sym == NO_SYMBOL),
             .targetArgs = *args,
@@ -3103,6 +3440,10 @@ impl ConstInterp {
         return .Ok(true)
       },
       .Ptr { ptr, .. } => {
+        if (!ptr.hasMeta && @cast<usize>(totalSz) >= ptrBytes * 2usize) {
+          // An unsizing coercion whose vtable or length this evaluator did not record.
+          return .Err(makeErr(self._alloc, ConstEvalErrKind.Unsupported, span, "unsized pointer without metadata in constant"))
+        }
         if (ptr.allocId != NO_ALLOC) {
           _ = try mapAllocErr(self._alloc, span, relocs.push(ConstReloc {
             .offset = @cast<u64>(baseOffset),
@@ -3110,6 +3451,8 @@ impl ConstInterp {
             .targetOffset = ptr.offset,
             .targetSymbol = NO_SYMBOL,
             .isFn = false,
+            .special = RelocKind.Plain,
+            .targetTy = NO_TY,
             .targetDefId = DefId.invalid(),
             .isClosure = false,
             .targetArgs = GenericArgs.empty(),
@@ -3326,35 +3669,8 @@ impl ConstInterp {
             makeErr(self._alloc, ConstEvalErrKind.InvalidOp, span, "unknown enum variant index in const encoding")
             ))
         }
-        if (isNiche) {
-          if (*variantIdx == untaggedVar) {
-            const fs = fields.asSlice()
-            for (var i: usize = 0; i < fs.len && i < vOffs.len(); i++) {
-              _ = try self.encodeValIntoBuffer(
-                &fs[i],
-                vFtys.asSlice()[i],
-                dst,
-                initMask,
-                baseOffset + @cast<usize>(vOffs.asSlice()[i]),
-                relocs,
-                types,
-                adts,
-                layoutEng,
-                diags,
-                span
-              )
-            }
-          } else {
-            const tOff = baseOffset + @cast<usize>(tagOff)
-            const tSz = @cast<usize>(tagSz)
-            writeIntLeToSlice(dst, tOff, tSz, physLo, physHi)
-            for (var i: usize = 0; i < tSz; i++) { initMask[tOff + i] = 1u8 }
-          }
-          return .Ok(true)
-        }
-
-        // Direct tagged enum: write tag + variant fields
-        if (tagSz > 0u8) {
+        // The untagged variant of a niche has a valid value where the tag is.
+        if (tagSz > 0u8 && !(isNiche && *variantIdx == untaggedVar)) {
           const tOff = baseOffset + @cast<usize>(tagOff)
           const tSz = @cast<usize>(tagSz)
           writeIntLeToSlice(dst, tOff, tSz, physLo, physHi)
@@ -3381,7 +3697,7 @@ impl ConstInterp {
     }
   }
 
-  fn readValFromAlloc(
+  pub fn readValFromAlloc(
     self: &mut Self,
     allocId: AllocId,
     baseOffset: u64,
@@ -3796,6 +4112,15 @@ impl ConstInterp {
                   matchedVarIdx = vs[vi].variantIdx
                   matchedDiscrLo = vs[vi].discrLo
                   matchedDiscrHi = vs[vi].discrHi
+                  match &vs[vi].fields {
+                    .Arbitrary { offsets, fieldTypes, .. } => {
+                      for (var fi: usize = 0; fi < offsets.len(); fi++) {
+                        _ = try mapAllocErr(self._alloc, span, vOffs.push(offsets.asSlice()[fi]))
+                        _ = try mapAllocErr(self._alloc, span, vFtys.push(fieldTypes.asSlice()[fi]))
+                      }
+                    },
+                    _ => {},
+                  }
                   break
                 }
               }
@@ -3887,7 +4212,7 @@ impl ConstInterp {
   // -------------------------------------------------------------------------
   // Byte-image encoder (`constValToBytes` & `emitDataObject`)
   // -------------------------------------------------------------------------
-  fn fnv1aSymHash(bytes: &[u8]) -> u64 {
+  pub fn fnv1aSymHash(bytes: &[u8]) -> u64 {
     var h: u64 = 14695981039346656037u64
     for (var i: usize = 0; i < bytes.len; i++) {
       h = (h ^ @cast<u64>(bytes[i])) * 1099511628211u64
@@ -3986,7 +4311,10 @@ impl ConstInterp {
       _ = try mapAllocErr(a, span, hashIn.pushU64(p.addend))
       _ = try mapAllocErr(a, span, hashIn.pushBytes(p.symbol.asBytes()))
     }
-    _ = try mapAllocErr(a, span, hashIn.pushU64(al))
+    _ = try mapAllocErr(a, span, hashIn.pushU64((al == 0u64) ? 1u64 : al))
+    // Memory that the program may change is not shared with equal memory.
+    const uniq = self.memory.asSlice()[@cast<usize>(allocId)].uniqueKey
+    if (uniq != 0u64) { _ = try mapAllocErr(a, span, hashIn.pushU64(uniq)) }
     var sym = try mapAllocErr(a, span, contentName(a, "__rust_ro_", hashIn.asBytes()))
 
     // Deduplicate in `auxObjects`
@@ -4025,7 +4353,7 @@ impl ConstInterp {
       .pointers = ptrs,
       .framed = false,
       .local = false,
-      .readonly = true,
+      .readonly = uniq == 0u64,
       .exported = false,
     }))
     if (useCache) {
@@ -4253,14 +4581,44 @@ impl ConstInterp {
     )
     self.retireFrameAllocs(&frame)
     return match res {
-      .Ok(v) => .Ok(v),
+      .Ok(v) => .Ok(adoptIntTy(types, layoutEng, v, expectedTy)),
       .Err(e) => {
+        self.lastErrKind = e.kind
         if (diags.errorCount == prevErrs) {
           return .Err(recordDiag(diags, self._alloc, e))
         }
         return .Err(e)
       },
     }
+  }
+
+  /// The value that the MIR of `expr`, a constant in a type, gave in an earlier round. An integer
+  /// takes the type `ty` unless that is `NO_TY`.
+  pub fn typeConst(self: &Self, types: &TypeArena, expr: ExprId, ty: TyId) -> Option<TyConstVal> {
+    const tc = match self.typeConsts.get(&expr) {
+      .Some(t) => *t,
+      .None => { return .None },
+    }
+    if (tc.state == TypeConstState.Unsupported) { return .None }
+    if (tc.state == TypeConstState.Failed) { return .Some(TyConstVal.error()) }
+    if (tc.kind == TyConstValKind.Bool) { return .Some(TyConstVal.fromBool(types.tyBool, tc.lo != 0u64)) }
+    const valTy = (tc.kind == TyConstValKind.Char) ? types.tyChar : ((ty != NO_TY) ? ty : types.tyUsize)
+    return .Some(TyConstVal {
+      .kind = tc.kind, .ty = valTy, .lo = tc.lo, .hi = tc.hi, .defId = DefId.invalid()
+    })
+  }
+
+  /// Leaves `pc`, which this evaluator just failed on, to its MIR. Returns false for an error that
+  /// is to be reported now.
+  pub fn deferTypeConst(self: &mut Self, pc: PendingTypeConst) -> Result<bool, AllocError> {
+    if (self.typeConsts.contains(&pc.expr)) { return .Ok(false) }
+    if (self.lastErrKind == ConstEvalErrKind.NonConstCall) { return .Ok(false) }
+    const ps = self.pendingTypeConsts.asSlice()
+    for (var i: usize = 0; i < ps.len; i++) {
+      if (ps[i].expr == pc.expr) { return .Ok(true) }
+    }
+    try self.pendingTypeConsts.push(pc)
+    return .Ok(true)
   }
 
   /// Evaluates an expression with both an optional expected type and an explicit `Self` type context.
@@ -4413,6 +4771,16 @@ impl ConstInterp {
     self.currentRetTy = oldRetTy
     match res {
       .Ok(val) => {
+        if (expTy != NO_TY && val.hasThinPtr()) {
+          const lid = try mapLayoutErr(self._alloc, span, layoutEng.layoutOf(types, adts, expTy))
+          const sz = @cast<usize>(layoutEng.get(lid).size)
+          var buf = try mapAllocErr(self._alloc, span, Vec<u8>.zeroed(self._alloc, sz))
+          var ini = try mapAllocErr(self._alloc, span, Vec<u8>.zeroed(self._alloc, sz))
+          var rels = Vec<ConstReloc>.new(self._alloc)
+          _ = try self.encodeValIntoBuffer(
+            &val, expTy, buf.asMutSlice(), ini.asMutSlice(), 0usize, &mut rels, types, adts, layoutEng, diags, span
+          )
+        }
         const cloned = try val.clone(self._alloc, span)
         self.constItems.asMutSlice()[idx].cachedVal = .Some(cloned)
         self.constItems.asMutSlice()[idx].isEvaluated = true
@@ -4752,6 +5120,31 @@ impl ConstInterp {
     return .Ok(true)
   }
 
+  /// The type item `ii`, an impl, is for; `NO_TY` while evaluating that type, which may itself name
+  /// an associated constant.
+  fn astImplSelfTy(
+    self: &mut Self,
+    ast: &AstArena,
+    ii: usize,
+    selfTy: TyAstId,
+    tokens: Option<&TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    types: &mut TypeArena,
+    adts: &mut AdtRegistry,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+  ) -> Result<TyId, ConstEvalError> {
+    const active = self.activeImplSelfTys.asSlice()
+    for (var i: usize = 0; i < active.len; i++) {
+      if (active[i] == ii) { return .Ok(NO_TY) }
+    }
+    _ = try mapAllocErr(self._alloc, Span.empty(), self.activeImplSelfTys.push(ii))
+    const res = self.resolveTyAst(ast, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags)
+    _ = self.activeImplSelfTys.pop()
+    return res
+  }
+
   fn findAstImplAssocConst(
     self: &mut Self,
     ast: &AstArena,
@@ -4809,7 +5202,9 @@ impl ConstInterp {
           if (!(try self.isAttrsCfgActive(ast, it.attrs, tokens, sourceMap, interner, layoutEng))) {
             continue
           }
-          const impSelfTy = try self.resolveTyAst(ast, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags)
+          const impSelfTy = try self.astImplSelfTy(
+            ast, ii, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags
+          )
           if (impSelfTy == targetTy) {
             return .Ok(.Some(AstAssocConstHit {
               .tyAst = matchedTyAst,
@@ -4838,7 +5233,9 @@ impl ConstInterp {
         }
         if (definesConst) { continue }
         if (!(try self.isAttrsCfgActive(ast, it.attrs, tokens, sourceMap, interner, layoutEng))) { continue }
-        const impSelfTy = try self.resolveTyAst(ast, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags)
+        const impSelfTy = try self.astImplSelfTy(
+          ast, ii, selfTy, tokens, sourceMap, interner, types, adts, layoutEng, diags
+        )
         if (impSelfTy != targetTy) { continue }
         for (var ti: usize = 0; ti < itSl.len; ti++) {
           if let ItemKind.Trait { name: tName, items: tItems, .. } = itSl[ti].kind {
@@ -5731,6 +6128,21 @@ impl ConstInterp {
         makeErr(self._alloc, ConstEvalErrKind.InvalidOp, span, "wrong number of arguments in `const fn` call")
         ))
     }
+    // A function called before the signatures are lowered has only the syntax of its types.
+    for (var pi: usize = 0; pi < pCount; pi++) {
+      const p = self.constFns.asSlice()[fnIdx].params.asSlice()[pi]
+      if (p.ty == NO_TY && p.tyAst != NO_ID) {
+        const pty = try self.resolveTyAst(ast, p.tyAst, tokens, sourceMap, interner, types, adts, layoutEng, diags)
+        self.constFns.asMutSlice()[fnIdx].params.asMutSlice()[pi].ty = pty
+      }
+    }
+    if (self.constFns.asSlice()[fnIdx].retTy == NO_TY && self.constFns.asSlice()[fnIdx].retTyAst != NO_ID) {
+      const retTyAst = self.constFns.asSlice()[fnIdx].retTyAst
+      const rty = try self.resolveTyAst(
+        ast, retTyAst, tokens, sourceMap, interner, types, adts, layoutEng, diags
+      )
+      self.constFns.asMutSlice()[fnIdx].retTy = rty
+    }
     const retTy = try self.substCurTy(types, self.constFns.asSlice()[fnIdx].retTy, span)
     const bodyExpr = self.constFns.asSlice()[fnIdx].bodyExpr
 
@@ -5987,6 +6399,9 @@ impl ConstInterp {
             const fArgs = try self.substCurArgs(types, gr.args, en.span)
             if ((types.argsFlags(fArgs) & TY_FLAG_PARAM) == 0u8) {
               const fnTy = try mapAllocErr(self._alloc, en.span, types.mkFnDef(gr.defId, fArgs))
+              if (gr.isCtor) {
+                return .Ok(ConstVal.FnItem { .ty = fnTy, .sym = pathTailSym(ast, pathId), .defId = gr.defId, .args = fArgs })
+              }
               var scratch = DiagBag.new(self._alloc)
               const fr = self.evalPathExpr(ast, pathId, expTy, frame, tokens, sourceMap, interner, types, adts, layoutEng, &mut scratch, en.span)
               if let .Ok(fv) = &fr {
@@ -5998,9 +6413,7 @@ impl ConstInterp {
                 return fv.clone(self._alloc, en.span)
               }
               // A trait method (`<W as Tr>::f`), which monomorphization selects.
-              const segIds = ast.pathSegList(ast.paths.asSlice()[@cast<usize>(pathId)].segs)
-              const lastSym = (segIds.len > 0usize) ? ast.pathSegs.asSlice()[@cast<usize>(segIds[segIds.len - 1usize])].ident : NO_SYMBOL
-              return .Ok(ConstVal.FnItem { .ty = fnTy, .sym = lastSym, .defId = gr.defId, .args = fArgs })
+              return .Ok(ConstVal.FnItem { .ty = fnTy, .sym = pathTailSym(ast, pathId), .defId = gr.defId, .args = fArgs })
             }
             // Which function it points to depends on generic parameters.
             return .Err(makeErr(self._alloc, ConstEvalErrKind.TooGeneric, en.span, "function item depends on generic parameters"))
@@ -6423,6 +6836,8 @@ impl ConstInterp {
           .Some(sp) => {
             spec = sp
             ty = tyIdForIntSpec(types, sp, 64u32)
+            const sfx = interner.resolve(lit.suffix)
+            if (text.eq(sfx, "usize")) { ty = types.tyUsize } else if (text.eq(sfx, "isize")) { ty = types.tyIsize }
           },
           .None => {
             if (expectedTy != NO_TY) {
@@ -6764,6 +7179,30 @@ impl ConstInterp {
       const fnTy = try mapAllocErr(self._alloc, span, types.mkFnDef(fnDefId, GenericArgs.empty()))
       return .Ok(ConstVal.FnItem { .ty = fnTy, .sym = fnSym, .defId = fnDefId, .args = GenericArgs.empty() })
     }
+    const variantDef = self.resolvedPathDef(pathId, ResolvedPathKind.Variant)
+    if (variantDef.isValid()) {
+      if let .Some(v) = try self.evalUnitVariantDecl(
+        ast, variantDef, expectedTy, tokens, sourceMap, interner, types, adts, layoutEng, diags, span
+      ) {
+        return .Ok(v)
+      }
+    }
+    const staticDef = self.resolvedPathDef(pathId, ResolvedPathKind.Static)
+    if (staticDef.isValid()) {
+      if let .Some(idxPtr) = self.staticByDef.get(&defKey(staticDef)) {
+        const idx = @cast<usize>(*idxPtr)
+        if (self.staticItems.asSlice()[idx].mutability == Mutability.Mut) {
+          return .Err(recordDiag(
+            diags,
+            self._alloc,
+            makeErr(self._alloc, ConstEvalErrKind.InvalidOp, span, "constant accesses mutable global memory")
+            ))
+        }
+        const aid = try self.evalStaticByIdx(ast, idx, tokens, sourceMap, interner, types, adts, layoutEng, diags, span)
+        const sty = self.staticItems.asSlice()[idx].ty
+        return self.readValFromAlloc(aid, 0u64, sty, types, adts, layoutEng, diags, span)
+      }
+    }
 
     if (p.qself != NO_ID) {
       const qTy = try self.resolveTyAst(ast, p.qself, tokens, sourceMap, interner, types, adts, layoutEng, diags)
@@ -7008,6 +7447,13 @@ impl ConstInterp {
         ) {
           return .Ok(dv)
         }
+      }
+      if (self.pathQualifiedByType(ast, segIds, interner)) {
+        return .Err(recordDiag(
+          diags,
+          self._alloc,
+          makeErr(self._alloc, ConstEvalErrKind.UnknownIdent, span, "unresolved path in constant evaluation")
+          ))
       }
       // Check qualified `const` or `const fn` by tail symbol
       const hasVarConst = match self.constByName.get(&varSym) {
@@ -11017,7 +11463,7 @@ impl ConstInterp {
     return U128Val { .lo = lo, .hi = hi }
   }
 
-  fn revBits128(v: U128Val, bits: u16) -> U128Val {
+  pub fn revBits128(v: U128Val, bits: u16) -> U128Val {
     const m = maskBits128(v.lo, v.hi, bits)
     var out = U128Val.zero()
     for (var i: u16 = 0u16; i < bits; i += 1u16) {
@@ -11033,7 +11479,7 @@ impl ConstInterp {
     return out
   }
 
-  fn countOnes128(v: U128Val, bits: u16) -> u64 {
+  pub fn countOnes128(v: U128Val, bits: u16) -> u64 {
     const m = maskBits128(v.lo, v.hi, bits)
     var cnt: u64 = 0u64
     for (var i: u16 = 0u16; i < bits; i += 1u16) {
@@ -11045,7 +11491,7 @@ impl ConstInterp {
     return cnt
   }
 
-  fn leadingZeros128(v: U128Val, bits: u16) -> u64 {
+  pub fn leadingZeros128(v: U128Val, bits: u16) -> u64 {
     const m = maskBits128(v.lo, v.hi, bits)
     var i: u16 = bits
     while (i > 0u16) {
@@ -11060,7 +11506,7 @@ impl ConstInterp {
     return @cast<u64>(bits)
   }
 
-  fn trailingZeros128(v: U128Val, bits: u16) -> u64 {
+  pub fn trailingZeros128(v: U128Val, bits: u16) -> u64 {
     const m = maskBits128(v.lo, v.hi, bits)
     for (var i: u16 = 0u16; i < bits; i += 1u16) {
       const bit = (i < 64u16)

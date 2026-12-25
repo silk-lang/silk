@@ -185,7 +185,7 @@ impl<T> LinkedList<T> {
     }
 }
 
-impl<T> Drop for LinkedList<T> {
+impl<#[cfg_attr(silk_rustc, may_dangle)] T> Drop for LinkedList<T> {
     fn drop(&mut self) {
         self.clear();
     }

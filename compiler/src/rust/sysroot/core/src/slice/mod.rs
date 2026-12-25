@@ -443,6 +443,57 @@ impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
     }
 }
 
+/// The range of `len` items that a pair of bounds is.
+pub(crate) fn bounds_range((start, end): (Bound<usize>, Bound<usize>), len: usize) -> Option<Range<usize>> {
+    let start = match start {
+        Bound::Included(i) => i,
+        Bound::Excluded(i) => i.checked_add(1)?,
+        Bound::Unbounded => 0,
+    };
+    let end = match end {
+        Bound::Included(i) => i.checked_add(1)?,
+        Bound::Excluded(i) => i,
+        Bound::Unbounded => len,
+    };
+    Some(start..end)
+}
+
+impl<T> SliceIndex<[T]> for (Bound<usize>, Bound<usize>) {
+    type Output = [T];
+    #[inline]
+    fn get(self, slice: &[T]) -> Option<&[T]> {
+        bounds_range(self, slice.len())?.get(slice)
+    }
+    #[inline]
+    fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
+        bounds_range(self, slice.len())?.get_mut(slice)
+    }
+    #[inline]
+    unsafe fn get_unchecked(self, slice: *const [T]) -> *const [T] {
+        bounds_range(self, slice.len()).unwrap_unchecked().get_unchecked(slice)
+    }
+    #[inline]
+    unsafe fn get_unchecked_mut(self, slice: *mut [T]) -> *mut [T] {
+        bounds_range(self, slice.len()).unwrap_unchecked().get_unchecked_mut(slice)
+    }
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    fn index(self, slice: &[T]) -> &[T] {
+        match bounds_range(self, slice.len()) {
+            Some(r) => r.index(slice),
+            None => slice_index_fail(usize::MAX, usize::MAX, slice.len()),
+        }
+    }
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    fn index_mut(self, slice: &mut [T]) -> &mut [T] {
+        match bounds_range(self, slice.len()) {
+            Some(r) => r.index_mut(slice),
+            None => slice_index_fail(usize::MAX, usize::MAX, slice.len()),
+        }
+    }
+}
+
 #[cfg(silk_rustc)]
 impl<T, I: SliceIndex<[T]>> Index<I> for [T] {
     type Output = I::Output;
@@ -582,16 +633,15 @@ impl<'a, T> IterMut<'a, T> {
         }
     }
 
-    /// The remaining elements for reading.
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        unsafe { from_raw_parts(self.ptr.as_ptr(), self.len()) }
-    }
-
     #[inline]
     pub fn into_slice(self) -> &'a mut [T] {
         let len = self.len();
         unsafe { from_raw_parts_mut(self.ptr.as_ptr(), len) }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { from_raw_parts(self.ptr.as_ptr(), self.len()) }
     }
 }
 
@@ -1259,7 +1309,7 @@ impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for RSplit<'a, T, P> {
 impl<'a, T, P: FnMut(&T) -> bool> FusedIterator for RSplit<'a, T, P> {}
 
 pub struct RSplitN<'a, T: 'a, P> {
-    inner: Split<'a, T, P>,
+    inner: RSplit<'a, T, P>,
     count: usize,
 }
 
@@ -1267,15 +1317,15 @@ impl<'a, T, P: FnMut(&T) -> bool> Iterator for RSplitN<'a, T, P> {
     type Item = &'a [T];
     #[inline]
     fn next(&mut self) -> Option<&'a [T]> {
-        if self.count == 0 || self.inner.finished {
+        if self.count == 0 || self.inner.inner.finished {
             return None;
         }
         self.count -= 1;
         if self.count == 0 {
-            self.inner.finished = true;
-            Some(self.inner.v)
+            self.inner.inner.finished = true;
+            Some(self.inner.inner.v)
         } else {
-            self.inner.next_back()
+            self.inner.next()
         }
     }
 }
@@ -1509,7 +1559,7 @@ pub fn slice_rsplit<T, P: FnMut(&T) -> bool>(s: &[T], pred: P) -> RSplit<'_, T, 
 #[inline]
 pub fn slice_rsplitn<T, P: FnMut(&T) -> bool>(s: &[T], n: usize, pred: P) -> RSplitN<'_, T, P> {
     RSplitN {
-        inner: slice_split(s, pred),
+        inner: RSplit { inner: slice_split(s, pred) },
         count: n,
     }
 }

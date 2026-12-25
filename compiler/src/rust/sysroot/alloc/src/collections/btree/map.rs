@@ -1942,3 +1942,15 @@ impl<'a, K, V> DoubleEndedIterator for RangeMut<'a, K, V> {
 }
 
 impl<K, V> FusedIterator for RangeMut<'_, K, V> {}
+
+impl<'a, K, V> IterMut<'a, K, V> {
+    /// What is left, for reading.
+    fn as_iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            front: self.front,
+            back: self.back,
+            len: self.len,
+            _marker: PhantomData,
+        }
+    }
+}

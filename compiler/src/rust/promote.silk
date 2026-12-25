@@ -1,0 +1,937 @@
+//! Promotion (`rust.promote`): gives `&expr` a `'static` value of its own when `expr` can be
+//! computed at compile time without any chance of failing, as rustc's promotion does.
+//!
+//! `borrowck` and the SSA lowering already promote a borrow of a whole temporary that is built
+//! from constants only. This pass takes the other forms: borrowed fields and elements, arithmetic,
+//! reads of statics in statics, and calls in the initializers of constants and statics. Each such
+//! borrow becomes the use of an inline constant whose body computes the value.
+import rust.ast { Constness }
+import rust.borrowck {
+  adtHasDropImpl, buildPromotableIndex, isPromotableConstTempDepth, knownPlaceTy, operandTy, PromotableIndex, typeContainsUnsafeCellDepth, typeNeedsDrop
+}
+import rust.layout { AdtKind }
+import rust.mir {
+  AggregateKind,
+  BasicBlock,
+  BinOp,
+  BorrowKind,
+  CastKind,
+  LocalId,
+  MirBody,
+  MirConst,
+  MirCrate,
+  NO_BB,
+  Operand,
+  Place,
+  Projection,
+  RETURN_PLACE,
+  ROOT_SCOPE,
+  Rvalue,
+  START_BLOCK,
+  Statement,
+  StatementKind,
+  Terminator,
+  TerminatorKind,
+  UnOp,
+  UnwindAction,
+}
+import rust.span { NO_SYMBOL, Span }
+import rust.typeck { CrateTypeckResult }
+import rust.types {
+  ConstVal, ConstValKind, DefId, GenericArg, GenericArgKind, GenericArgs, IntTy, Mutability, NO_TY, REGION_ERASED, TyId, TyKind, TypeArena, TY_FLAG_PARAM, UintTy
+}
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// First index of the definitions made here, after those of closures and inline constants.
+const PROMOTED_DEF_BASE: u32 = 0x70000000u32
+
+const UNSEEN: u8 = 0u8
+const PROMOTABLE: u8 = 1u8
+const NOT_PROMOTABLE: u8 = 2u8
+
+/// Where the only definition of a local is; `stmt` is the number of statements for a call.
+struct DefAt {
+  count: u32,
+  bb: u32,
+  stmt: u32,
+}
+
+fn collectArgParams(a: AllocRef, types: &TypeArena, args: GenericArgs, out: &mut Vec<Option<GenericArg>>, depth: u32) -> Result<bool, AllocError>
+
+/// Collects the type and const parameters that `ty` mentions, at their index.
+fn collectParams(a: AllocRef, types: &TypeArena, ty: TyId, out: &mut Vec<Option<GenericArg>>, depth: u32) -> Result<bool, AllocError> {
+  if (ty == NO_TY || depth > 32u32 || (types.tyFlags(ty) & TY_FLAG_PARAM) == 0u8) { return .Ok(true) }
+  const n = types.node(ty)
+  if (n.kind == TyKind.Param) {
+    while (out.len() <= @cast<usize>(n.paramIndex)) { try out.push(.None) }
+    out.asMutSlice()[@cast<usize>(n.paramIndex)] = .Some(GenericArg.ofType(ty))
+    return .Ok(true)
+  }
+  if (n.constVal.kind == ConstValKind.Param) {
+    const at = @cast<usize>(n.constVal.lo)
+    while (out.len() <= at) { try out.push(.None) }
+    out.asMutSlice()[at] = .Some(GenericArg.ofConst(n.constVal))
+  }
+  _ = try collectParams(a, types, n.inner, out, depth + 1u32)
+  const tl = types.tyListSlice(n.tyList)
+  for (var i: usize = 0; i < tl.len; i++) { _ = try collectParams(a, types, tl[i], out, depth + 1u32) }
+  const ps = types.predListSlice(n.preds)
+  for (var i: usize = 0; i < ps.len; i++) {
+    _ = try collectParams(a, types, ps[i].ty, out, depth + 1u32)
+    const pa = types.genericArgsSlice(ps[i].args)
+    for (var k: usize = 0; k < pa.len; k++) {
+      if (pa[k].kind == GenericArgKind.TypeArg) { _ = try collectParams(a, types, pa[k].ty, out, depth + 1u32) }
+    }
+  }
+  return collectArgParams(a, types, n.args, out, depth)
+}
+
+fn collectArgParams(a: AllocRef, types: &TypeArena, args: GenericArgs, out: &mut Vec<Option<GenericArg>>, depth: u32) -> Result<bool, AllocError> {
+  const ga = types.genericArgsSlice(args)
+  for (var i: usize = 0; i < ga.len; i++) {
+    if (ga[i].kind == GenericArgKind.TypeArg) {
+      _ = try collectParams(a, types, ga[i].ty, out, depth + 1u32)
+    } else if (ga[i].kind == GenericArgKind.ConstArg && ga[i].constVal.kind == ConstValKind.Param) {
+      const at = @cast<usize>(ga[i].constVal.lo)
+      while (out.len() <= at) { try out.push(.None) }
+      out.asMutSlice()[at] = .Some(ga[i])
+    }
+  }
+  return .Ok(true)
+}
+
+const HAS_CELL: u8 = 1u8
+const NEEDS_DROP: u8 = 2u8
+
+/// What the values of constants have, as opposed to those of their types: rustc's `HasMutInterior`
+/// and `NeedsDrop` qualifs, which look at how the initializer makes the value.
+struct Qualifs<'a> {
+  a: AllocRef,
+  typeck: &'a CrateTypeckResult,
+  bodies: &'a [MirBody],
+  bodyOf: &'a HashMap<DefId, u32>,
+  known: &'a mut HashMap<DefId, u8>,
+  paramEnvId: u32,
+}
+
+impl<'a> Qualifs<'a> {
+  fn ofType(self: &mut Self, ty: TyId) -> Result<u8, AllocError> {
+    if (ty == NO_TY) { return .Ok(HAS_CELL | NEEDS_DROP) }
+    var visited = Vec<TyId>.new(self.a)
+    var q = 0u8
+    if (try typeContainsUnsafeCellDepth(self.a, self.typeck, ty, GenericArgs.empty(), &mut visited, 0u32)) { q |= HAS_CELL }
+    if (try typeNeedsDrop(self.a, self.typeck, self.paramEnvId, ty)) { q |= NEEDS_DROP }
+    return .Ok(q)
+  }
+
+  fn ofConst(self: &mut Self, mc: &MirConst, depth: u32) -> Result<u8, AllocError> {
+    const t = try self.ofType(mc.ty)
+    if (t == 0u8 || !mc.defId.isValid()) { return .Ok(t) }
+    if let .Some(q) = self.known.get(&mc.defId) { return .Ok(t & *q) }
+    const at = match self.bodyOf.get(&mc.defId) {
+      .Some(i) => *i,
+      .None => { return .Ok(t) },
+    }
+    if (depth > 32u32) { return .Ok(t) }
+    // For a constant that needs its own value.
+    _ = try self.known.insert(mc.defId, HAS_CELL | NEEDS_DROP)
+    const q = try self.ofBody(&self.bodies[@cast<usize>(at)], depth + 1u32)
+    _ = try self.known.insert(mc.defId, q)
+    return .Ok(t & q)
+  }
+
+  fn ofPlace(self: &mut Self, body: &MirBody, locals: &[u8], p: Place) -> Result<u8, AllocError> {
+    const t = try self.ofType(knownPlaceTy(self.typeck, body, p))
+    if (t == 0u8) { return .Ok(0u8) }
+    const projs = body.placeProjections(p)
+    for (var i: usize = 0; i < projs.len; i++) {
+      if (Type.isVariant(&projs[i], .Deref)) { return .Ok(t) }
+    }
+    return .Ok(t & locals[@cast<usize>(p.local)])
+  }
+
+  fn ofOperand(self: &mut Self, body: &MirBody, locals: &[u8], op: &Operand, depth: u32) -> Result<u8, AllocError> {
+    return match op {
+      .Copy(p) => self.ofPlace(body, locals, *p),
+      .Move(p) => self.ofPlace(body, locals, *p),
+      .Constant(mc) => self.ofConst(mc, depth),
+    }
+  }
+
+  fn ofBody(self: &mut Self, body: &MirBody, depth: u32) -> Result<u8, AllocError> {
+    var locals = try Vec<u8>.zeroed(self.a, body.locals.len())
+    const bbs = body.basicBlocks.asSlice()
+    var changed = true
+    while (changed) {
+      changed = false
+      for (var b: usize = 0; b < bbs.len; b++) {
+        const stmts = bbs[b].statements.asSlice()
+        for (var i: usize = 0; i < stmts.len; i++) {
+          if let .Assign { place, rvalue } = &stmts[i].kind {
+            const l = @cast<usize>(place.local)
+            const q = try self.ofRvalue(body, locals.asSlice(), *place, rvalue, depth)
+            if ((q & ~locals.asSlice()[l]) != 0u8) {
+              locals.asMutSlice()[l] |= q
+              changed = true
+            }
+          }
+        }
+        if let .Call { destination, .. } = &bbs[b].terminator.kind {
+          const l = @cast<usize>(destination.local)
+          const q = try self.ofType(knownPlaceTy(self.typeck, body, *destination))
+          if ((q & ~locals.asSlice()[l]) != 0u8) {
+            locals.asMutSlice()[l] |= q
+            changed = true
+          }
+        }
+      }
+    }
+    return .Ok(locals.asSlice()[@cast<usize>(RETURN_PLACE)])
+  }
+
+  fn ofRvalue(self: &mut Self, body: &MirBody, locals: &[u8], dest: Place, rv: &Rvalue, depth: u32) -> Result<u8, AllocError> {
+    match rv {
+      .Use(op) => { return self.ofOperand(body, locals, op, depth) },
+      .Repeat { operand, .. } => { return self.ofOperand(body, locals, operand, depth) },
+      .CopyForDeref(p) => { return self.ofPlace(body, locals, *p) },
+      .Aggregate { kind, opsStart, opsLen } => {
+        var q = 0u8
+        if let .Adt { defId, .. } = *kind {
+          if (defId.equals(self.typeck.traitEnv.wellKnown.tyUnsafeCell)) { q |= HAS_CELL }
+          const ty = knownPlaceTy(self.typeck, body, dest)
+          if (ty != NO_TY && self.typeck.types.node(ty).kind == TyKind.Adt && try adtHasDropImpl(self.a, self.typeck, ty, defId)) {
+            q |= NEEDS_DROP
+          }
+        }
+        const ops = body.rvalueOperands(*opsStart, *opsLen)
+        for (var i: usize = 0; i < ops.len; i++) { q |= try self.ofOperand(body, locals, &ops[i], depth) }
+        return .Ok(q)
+      },
+      _ => { return self.ofType(knownPlaceTy(self.typeck, body, dest)) },
+    }
+  }
+}
+
+struct Promoter<'a> {
+  a: AllocRef,
+  typeck: &'a CrateTypeckResult,
+  body: &'a MirBody,
+  paramEnvId: u32,
+  defs: &'a mut Vec<DefAt>,
+  memo: &'a mut Vec<u8>,
+  qualifs: &'a mut Qualifs<'a>,
+  /// Blocks that run whenever the body does.
+  always: &'a Vec<bool>,
+  inStatic: bool,
+  /// Whether the body is the initializer of a constant or static, where calls are promoted too.
+  isInit: bool,
+}
+
+impl<'a> Promoter<'a> {
+  /// Records where each local is defined, and gives up on those that are changed otherwise.
+  fn scan(self: &mut Self) -> Result<bool, AllocError> {
+    const n = self.body.locals.len()
+    for (var i: usize = 0; i < n; i++) {
+      try self.defs.push(DefAt { .count = 0u32, .bb = 0u32, .stmt = 0u32 })
+      const l = self.body.locals.asSlice()[i]
+      try self.memo.push((l.isTemp && !l.isArg && i != @cast<usize>(RETURN_PLACE)) ? UNSEEN : NOT_PROMOTABLE)
+    }
+    const bbs = self.body.basicBlocks.asSlice()
+    for (var bi: usize = 0; bi < bbs.len; bi++) {
+      const stmts = bbs[bi].statements.asSlice()
+      for (var si: usize = 0; si < stmts.len; si++) {
+        match &stmts[si].kind {
+          .Assign { place, rvalue } => {
+            self.define(*place, @cast<u32>(bi), @cast<u32>(si))
+            match rvalue {
+              .Ref { kind, place: p, .. } => {
+                if (*kind != BorrowKind.Shared && *kind != BorrowKind.Fake) { self.reject(*p) }
+              },
+              .RawPtr { mutability, place: p } => {
+                if (*mutability == Mutability.Mut) { self.reject(*p) }
+              },
+              _ => {},
+            }
+          },
+          .SetDiscriminant { place, .. } => { self.reject(*place) },
+          .Deinit(place) => { self.reject(*place) },
+          _ => {},
+        }
+      }
+      match &bbs[bi].terminator.kind {
+        .Call { destination, .. } => { self.define(*destination, @cast<u32>(bi), @cast<u32>(stmts.len)) },
+        _ => {},
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn reject(self: &mut Self, p: Place) {
+    const projs = self.body.placeProjections(p)
+    for (var i: usize = 0; i < projs.len; i++) {
+      if (Type.isVariant(&projs[i], .Deref)) { return }
+    }
+    self.memo.asMutSlice()[@cast<usize>(p.local)] = NOT_PROMOTABLE
+  }
+
+  fn define(self: &mut Self, p: Place, bb: u32, stmt: u32) {
+    if (p.projLen != 0u32) {
+      self.reject(p)
+      return
+    }
+    const d = &mut self.defs.asMutSlice()[@cast<usize>(p.local)]
+    d.count += 1u32
+    d.bb = bb
+    d.stmt = stmt
+    if (d.count > 1u32) { self.memo.asMutSlice()[@cast<usize>(p.local)] = NOT_PROMOTABLE }
+  }
+
+  /// The right-hand side that defines `l`, if an assignment does.
+  fn definition(self: &Self, l: LocalId) -> Option<&'a Rvalue> {
+    const d = self.defs.asSlice()[@cast<usize>(l)]
+    if (d.count != 1u32) { return .None }
+    const stmts = self.body.basicBlocks.asSlice()[@cast<usize>(d.bb)].statements.asSlice()
+    if (@cast<usize>(d.stmt) >= stmts.len) { return .None }
+    return match &stmts[@cast<usize>(d.stmt)].kind {
+      .Assign { rvalue, .. } => .Some(rvalue),
+      _ => .None,
+    }
+  }
+
+  /// The constant that `l` holds, perhaps by way of other temporaries.
+  fn definingConst(self: &Self, l: LocalId) -> Option<MirConst> {
+    var cur = l
+    for (var i: u32 = 0u32; i < 16u32; i++) {
+      const rv = match self.definition(cur) {
+        .Some(r) => r,
+        .None => { return .None },
+      }
+      if let .Use(op) = rv {
+        const p = match op {
+          .Constant(mc) => { return .Some(*mc) },
+          .Copy(p) => *p,
+          .Move(p) => *p,
+        }
+        if (p.projLen != 0u32) { return .None }
+        cur = p.local
+      } else {
+        return .None
+      }
+    }
+    return .None
+  }
+
+  /// The value of an integer constant, or of a local that holds one.
+  fn intConst(self: &Self, op: &Operand) -> Option<ConstVal> {
+    var mc = Option<MirConst>.None
+    match op {
+      .Constant(c) => { mc = .Some(*c) },
+      .Copy(p) => { if (p.projLen == 0u32) { mc = self.definingConst(p.local) } },
+      .Move(p) => { if (p.projLen == 0u32) { mc = self.definingConst(p.local) } },
+    }
+    if let .Some(c) = mc {
+      if (c.val.kind == ConstValKind.Int || c.val.kind == ConstValKind.Uint) { return .Some(c.val) }
+      return .None
+    }
+    const p = match op {
+      .Copy(p) => *p,
+      .Move(p) => *p,
+      .Constant(_) => { return .None },
+    }
+    if (p.projLen != 0u32) { return .None }
+    if let .Some(rv) = self.definition(p.local) {
+      if let .UnaryOp { op: u, operand } = rv {
+        if (*u != UnOp.Neg) { return .None }
+        if let .Some(c) = self.intConst(operand) {
+          if (c.kind != ConstValKind.Int) { return .None }
+          var v = c
+          v.lo = 0u64 - v.lo
+          v.hi = ~v.hi + ((v.lo == 0u64) ? 1u64 : 0u64)
+          return .Some(v)
+        }
+      }
+    }
+    return .None
+  }
+
+  /// Whether `op` is a constant item whose value is not known yet. A division by it is promoted:
+  /// that is wrong only when it is zero.
+  fn isNamedConst(self: &Self, op: &Operand) -> bool {
+    var mc = Option<MirConst>.None
+    match op {
+      .Constant(c) => { mc = .Some(*c) },
+      .Copy(p) => { if (p.projLen == 0u32) { mc = self.definingConst(p.local) } },
+      .Move(p) => { if (p.projLen == 0u32) { mc = self.definingConst(p.local) } },
+    }
+    if let .Some(c) = mc { return c.val.kind == ConstValKind.Unevaluated && c.genericArgs.isEmpty() }
+    return false
+  }
+
+  /// Whether `mc` is the address of a static.
+  fn isStaticPtr(self: &Self, mc: &MirConst) -> bool {
+    if (!mc.defId.isValid()) { return false }
+    if let .Some(vi) = self.typeck.traitEnv.getValue(mc.defId) { return vi.isStatic && !vi.isExtern }
+    return false
+  }
+
+  fn localOk(self: &mut Self, l: LocalId, depth: u32) -> Result<bool, AllocError> {
+    const li = @cast<usize>(l)
+    if (depth > 64u32 || li >= self.memo.len()) { return .Ok(false) }
+    const seen = self.memo.asSlice()[li]
+    if (seen != UNSEEN) { return .Ok(seen == PROMOTABLE) }
+    self.memo.asMutSlice()[li] = NOT_PROMOTABLE
+    var ok = false
+    if let .Some(rv) = self.definition(l) {
+      ok = try self.rvalueOk(rv, depth + 1u32)
+    } else if (self.defs.asSlice()[li].count == 1u32) {
+      ok = try self.callOk(self.defs.asSlice()[li].bb, depth + 1u32)
+    }
+    if (ok) { self.memo.asMutSlice()[li] = PROMOTABLE }
+    return .Ok(ok)
+  }
+
+  /// A call may panic or not return, so it is promoted only where it is certain to run, unless it is
+  /// one of the few that std allows everywhere.
+  fn callOk(self: &mut Self, bb: u32, depth: u32) -> Result<bool, AllocError> {
+    const certain = self.isInit && self.always.asSlice()[@cast<usize>(bb)]
+    match &self.body.basicBlocks.asSlice()[@cast<usize>(bb)].terminator.kind {
+      .Call { func, args, target, .. } => {
+        if (*target == NO_BB) { return .Ok(false) }
+        match func {
+          .Constant(mc) => {
+            var def = mc.defId
+            if (!def.isValid()) { def = self.typeck.types.node(mc.ty).defId }
+            if let .Some(sig) = self.typeck.traitEnv.getFn(def) {
+              if (sig.constness != Constness.Const) { return .Ok(false) }
+              if (!certain && !self.typeck.traitEnv.promotableFns.contains(&def)) { return .Ok(false) }
+              if let .Some(_) = self.typeck.traitEnv.findTraitFnDecl(def) { return .Ok(false) }
+            } else {
+              return .Ok(false)
+            }
+          },
+          _ => { return .Ok(false) },
+        }
+        for (var i: usize = 0; i < args.len(); i++) {
+          if (!try self.operandOk(&args.asSlice()[i], depth)) { return .Ok(false) }
+        }
+        return .Ok(true)
+      },
+      _ => { return .Ok(false) },
+    }
+  }
+
+  fn operandOk(self: &mut Self, op: &Operand, depth: u32) -> Result<bool, AllocError> {
+    match op {
+      .Copy(p) => { return self.placeOk(*p, depth) },
+      .Move(p) => { return self.placeOk(*p, depth) },
+      .Constant(mc) => { return .Ok(!self.isStaticPtr(mc) || self.inStatic) },
+    }
+  }
+
+  fn placeOk(self: &mut Self, p: Place, depth: u32) -> Result<bool, AllocError> {
+    const projs = self.body.placeProjections(p)
+    for (var i: usize = 0; i < projs.len; i++) {
+      var prefix = p
+      prefix.projLen = @cast<u32>(i)
+      const baseTy = knownPlaceTy(self.typeck, self.body, prefix)
+      if (baseTy == NO_TY) { return .Ok(false) }
+      const bn = *self.typeck.types.node(baseTy)
+      match projs[i] {
+        .Deref => {
+          // Reading a static, in a static.
+          if (i != 0usize || !self.inStatic) { return .Ok(false) }
+          const mc = match self.definingConst(p.local) {
+            .Some(c) => c,
+            .None => { return .Ok(false) },
+          }
+          if (!self.isStaticPtr(&mc)) { return .Ok(false) }
+        },
+        .Field { .. } => {
+          if (bn.kind == TyKind.Adt) {
+            if let .Some(adt) = self.typeck.adts.get(bn.defId) {
+              if (adt.kind == AdtKind.Union) { return .Ok(false) }
+            }
+          }
+        },
+        .Index(il) => {
+          // Only where the index is certain to be in bounds.
+          if (bn.kind != TyKind.Array || bn.constVal.kind != ConstValKind.Uint) { return .Ok(false) }
+          const mc = match self.definingConst(il) {
+            .Some(c) => c,
+            .None => { return .Ok(false) },
+          }
+          if ((mc.val.kind != ConstValKind.Uint && mc.val.kind != ConstValKind.Int) || mc.val.hi != 0u64 || mc.val.lo >= bn.constVal.lo) { return .Ok(false) }
+          if (!try self.localOk(il, depth)) { return .Ok(false) }
+        },
+        .ConstantIndex { .. } => {
+          if (bn.kind != TyKind.Array) { return .Ok(false) }
+        },
+        _ => { return .Ok(false) },
+      }
+    }
+    return self.localOk(p.local, depth)
+  }
+
+  fn rvalueOk(self: &mut Self, rv: &Rvalue, depth: u32) -> Result<bool, AllocError> {
+    match rv {
+      .Use(op) => { return self.operandOk(op, depth) },
+      .Repeat { operand, .. } => { return self.operandOk(operand, depth) },
+      .CopyForDeref(p) => { return self.placeOk(*p, depth) },
+      .Len(p) => { return self.placeOk(*p, depth) },
+      .Discriminant(p) => { return self.placeOk(*p, depth) },
+      .Cast { kind, operand, ty } => {
+        // The address of a pointer is not known at compile time.
+        if (*kind == CastKind.Transmute) { return .Ok(false) }
+        const src = operandTy(self.typeck, self.body, operand)
+        if (src == NO_TY) { return .Ok(false) }
+        const sk = self.typeck.types.node(src).kind
+        const dk = self.typeck.types.node(*ty).kind
+        const dInt = dk == TyKind.Int || dk == TyKind.Uint
+        if (dInt && (sk == TyKind.RawPtr || sk == TyKind.Ref || sk == TyKind.FnPtr || sk == TyKind.FnDef)) { return .Ok(false) }
+        return self.operandOk(operand, depth)
+      },
+      .UnaryOp { operand, .. } => { return self.operandOk(operand, depth) },
+      .NullaryOp { .. } => { return .Ok(true) },
+      .BinaryOp { op, lhs, rhs } => {
+        const lt = operandTy(self.typeck, self.body, lhs)
+        if (lt == NO_TY) { return .Ok(false) }
+        const ln = *self.typeck.types.node(lt)
+        if (ln.kind == TyKind.RawPtr || ln.kind == TyKind.FnPtr || ln.kind == TyKind.Ref) { return .Ok(false) }
+        if ((*op == BinOp.Div || *op == BinOp.Rem) && ln.kind != TyKind.Float && !self.isNamedConst(rhs)) {
+          const d = match self.intConst(rhs) {
+            .Some(v) => v,
+            .None => { return .Ok(false) },
+          }
+          if (d.lo == 0u64 && d.hi == 0u64) { return .Ok(false) }
+          if (ln.kind == TyKind.Int && (d.hi >> 63u64 != 0u64 || d.lo >> 63u64 != 0u64)) {
+            // The smallest value divided by -1 overflows.
+            const x = match self.intConst(lhs) {
+              .Some(v) => v,
+              .None => { return .Ok(false) },
+            }
+            if (x.lo >> 63u64 != 0u64 || x.hi >> 63u64 != 0u64) { return .Ok(false) }
+          }
+        }
+        if (!try self.operandOk(lhs, depth)) { return .Ok(false) }
+        return self.operandOk(rhs, depth)
+      },
+      .Ref { kind, place, .. } => {
+        if (*kind != BorrowKind.Shared) { return .Ok(false) }
+        return self.borrowOk(*place, depth)
+      },
+      .Aggregate { kind, opsStart, opsLen } => {
+        match kind {
+          .Array(_) | .Tuple | .Adt { .. } => {},
+          _ => { return .Ok(false) },
+        }
+        const ops = self.body.rvalueOperands(*opsStart, *opsLen)
+        for (var i: usize = 0; i < ops.len; i++) {
+          if (!try self.operandOk(&ops[i], depth)) { return .Ok(false) }
+        }
+        return .Ok(true)
+      },
+      _ => { return .Ok(false) },
+    }
+  }
+
+  /// Whether the value of `l` has no interior mutability and needs no drop.
+  fn isPlain(self: &mut Self, l: LocalId, depth: u32) -> Result<bool, AllocError> {
+    const ty = self.body.locals.asSlice()[@cast<usize>(l)].ty
+    if (ty == NO_TY || depth > 32u32) { return .Ok(false) }
+    var visited = Vec<TyId>.new(self.a)
+    if (!try typeContainsUnsafeCellDepth(self.a, self.typeck, ty, GenericArgs.empty(), &mut visited, 0u32)) {
+      if (!try typeNeedsDrop(self.a, self.typeck, self.paramEnvId, ty)) { return .Ok(true) }
+    }
+    const rv = match self.definition(l) {
+      .Some(r) => r,
+      .None => { return .Ok(false) },
+    }
+    match rv {
+      .Use(op) => { return self.isPlainOperand(op, depth) },
+      .Repeat { operand, .. } => { return self.isPlainOperand(operand, depth) },
+      .Aggregate { kind, opsStart, opsLen } => {
+        if let .Adt { defId, .. } = *kind {
+          if (defId.equals(self.typeck.traitEnv.wellKnown.tyUnsafeCell)) { return .Ok(false) }
+          if (self.typeck.types.node(ty).kind == TyKind.Adt && try adtHasDropImpl(self.a, self.typeck, ty, defId)) { return .Ok(false) }
+        }
+        const ops = self.body.rvalueOperands(*opsStart, *opsLen)
+        for (var i: usize = 0; i < ops.len; i++) {
+          if (!try self.isPlainOperand(&ops[i], depth)) { return .Ok(false) }
+        }
+        return .Ok(true)
+      },
+      _ => { return .Ok(false) },
+    }
+  }
+
+  fn isPlainOperand(self: &mut Self, op: &Operand, depth: u32) -> Result<bool, AllocError> {
+    const ty = operandTy(self.typeck, self.body, op)
+    if (ty == NO_TY) { return .Ok(false) }
+    var visited = Vec<TyId>.new(self.a)
+    if (!try typeContainsUnsafeCellDepth(self.a, self.typeck, ty, GenericArgs.empty(), &mut visited, 0u32)) {
+      if (!try typeNeedsDrop(self.a, self.typeck, self.paramEnvId, ty)) { return .Ok(true) }
+    }
+    match op {
+      .Copy(p) => { if (p.projLen == 0u32) { return self.isPlain(p.local, depth + 1u32) } },
+      .Move(p) => { if (p.projLen == 0u32) { return self.isPlain(p.local, depth + 1u32) } },
+      .Constant(mc) => { return .Ok((try self.qualifs.ofConst(mc, 0u32)) == 0u8) },
+    }
+    return .Ok(false)
+  }
+
+  fn borrowOk(self: &mut Self, p: Place, depth: u32) -> Result<bool, AllocError> {
+    const projs = self.body.placeProjections(p)
+    if (projs.len > 0usize && Type.isVariant(&projs[projs.len - 1usize], .Deref)) {
+      // `&*r` is `r` again.
+      var base = p
+      base.projLen -= 1u32
+      const bt = knownPlaceTy(self.typeck, self.body, base)
+      if (bt != NO_TY && self.typeck.types.node(bt).kind == TyKind.Ref) { return self.placeOk(base, depth) }
+    }
+    for (var i: usize = 0; i < projs.len; i++) {
+      if (Type.isVariant(&projs[i], .Deref)) { return self.placeOk(p, depth) }
+    }
+    if (!try self.placeOk(p, depth)) { return .Ok(false) }
+    return self.isPlain(p.local, depth)
+  }
+
+  /// Whether the temporary that `&p` borrows from can be promoted. What `p` projects from it stays
+  /// where it is, so an index need not be known.
+  fn candidateOk(self: &mut Self, p: Place) -> Result<bool, AllocError> {
+    if (!try self.localOk(p.local, 0u32)) { return .Ok(false) }
+    return self.isPlain(p.local, 0u32)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The bodies of the promoted values
+  // ---------------------------------------------------------------------------------------------
+  fn copyPlace(self: &Self, out: &mut MirBody, map: &mut HashMap<LocalId, LocalId>, p: Place) -> Result<Place, AllocError> {
+    const l = try self.copyLocal(out, map, p.local)
+    if (p.projLen == 0u32) { return .Ok(Place.fromLocal(l)) }
+    var projs = try Vec<Projection>.fromSlice(self.a, self.body.placeProjections(p))
+    for (var i: usize = 0; i < projs.len(); i++) {
+      if let .Index(il) = projs.asSlice()[i] {
+        const nl = try self.copyLocal(out, map, il)
+        projs.asMutSlice()[i] = Projection.Index(nl)
+      }
+    }
+    return out.makeProjectedPlace(l, projs.asSlice())
+  }
+
+  fn copyOperand(self: &Self, out: &mut MirBody, map: &mut HashMap<LocalId, LocalId>, op: &Operand) -> Result<Operand, AllocError> {
+    match op {
+      .Copy(p) => { return .Ok(Operand.Copy(try self.copyPlace(out, map, *p))) },
+      .Move(p) => { return .Ok(Operand.Copy(try self.copyPlace(out, map, *p))) },
+      .Constant(mc) => { return .Ok(Operand.Constant(*mc)) },
+    }
+  }
+
+  fn copyRvalue(self: &Self, out: &mut MirBody, map: &mut HashMap<LocalId, LocalId>, rv: &Rvalue) -> Result<Rvalue, AllocError> {
+    match rv {
+      .Use(op) => { return .Ok(Rvalue.Use(try self.copyOperand(out, map, op))) },
+      .Repeat { operand, count } => {
+        const o = try self.copyOperand(out, map, operand)
+        return .Ok(Rvalue.Repeat { .operand = o, .count = *count })
+      },
+      .CopyForDeref(p) => { return .Ok(Rvalue.CopyForDeref(try self.copyPlace(out, map, *p))) },
+      .Len(p) => { return .Ok(Rvalue.Len(try self.copyPlace(out, map, *p))) },
+      .Discriminant(p) => { return .Ok(Rvalue.Discriminant(try self.copyPlace(out, map, *p))) },
+      .Cast { kind, operand, ty } => {
+        const o = try self.copyOperand(out, map, operand)
+        return .Ok(Rvalue.Cast { .kind = *kind, .operand = o, .ty = *ty })
+      },
+      .UnaryOp { op, operand } => {
+        const o = try self.copyOperand(out, map, operand)
+        return .Ok(Rvalue.UnaryOp { .op = *op, .operand = o })
+      },
+      .BinaryOp { op, lhs, rhs } => {
+        const l = try self.copyOperand(out, map, lhs)
+        const r = try self.copyOperand(out, map, rhs)
+        return .Ok(Rvalue.BinaryOp { .op = *op, .lhs = l, .rhs = r })
+      },
+      .Ref { regionIdx, kind, place } => {
+        const p = try self.copyPlace(out, map, *place)
+        return .Ok(Rvalue.Ref { .regionIdx = *regionIdx, .kind = *kind, .place = p })
+      },
+      .Aggregate { kind, opsStart, opsLen } => {
+        const ops = self.body.rvalueOperands(*opsStart, *opsLen)
+        var no = Vec<Operand>.new(self.a)
+        for (var i: usize = 0; i < ops.len; i++) { try no.push(try self.copyOperand(out, map, &ops[i])) }
+        return out.makeAggregateRvalue(*kind, no.asSlice())
+      },
+      _ => { return .Ok(*rv) },
+    }
+  }
+
+  /// Adds to `out` the definition of `l`, after those it uses, and returns its local there.
+  fn copyLocal(self: &Self, out: &mut MirBody, map: &mut HashMap<LocalId, LocalId>, l: LocalId) -> Result<LocalId, AllocError> {
+    if let .Some(m) = map.get(&l) { return .Ok(*m) }
+    const ml = self.body.locals.asSlice()[@cast<usize>(l)]
+    const d = self.defs.asSlice()[@cast<usize>(l)]
+    const src = &self.body.basicBlocks.asSlice()[@cast<usize>(d.bb)]
+    if let .Some(rv) = self.definition(l) {
+      const nrv = try self.copyRvalue(out, map, rv)
+      const nl = try out.addLocal(ml.ty, ml.mutability, NO_SYMBOL, false, true, ml.span)
+      const cur = @cast<u32>(out.basicBlocks.len() - 1usize)
+      _ = try out.pushStmt(cur, Statement {
+        .kind = StatementKind.Assign { .place = Place.fromLocal(nl), .rvalue = nrv },
+        .scope = ROOT_SCOPE,
+        .span = src.statements.asSlice()[@cast<usize>(d.stmt)].span,
+      })
+      _ = try map.insert(l, nl)
+      return .Ok(nl)
+    }
+    match &src.terminator.kind {
+      .Call { func, args, .. } => {
+        const nf = try self.copyOperand(out, map, func)
+        var na = Vec<Operand>.new(self.a)
+        for (var i: usize = 0; i < args.len(); i++) { try na.push(try self.copyOperand(out, map, &args.asSlice()[i])) }
+        const nl = try out.addLocal(ml.ty, ml.mutability, NO_SYMBOL, false, true, ml.span)
+        const cur = out.basicBlocks.len() - 1usize
+        const next = try out.addBlock(BasicBlock.withReturn(self.a, ROOT_SCOPE, src.terminator.span))
+        out.basicBlocks.asMutSlice()[cur].terminator = Terminator {
+          .kind = TerminatorKind.Call {
+            .func = nf,
+            .args = na,
+            .destination = Place.fromLocal(nl),
+            .target = next,
+            .unwind = UnwindAction.Continue,
+            .cleanupBlock = NO_BB,
+          },
+          .scope = ROOT_SCOPE,
+          .span = src.terminator.span,
+        }
+        _ = try map.insert(l, nl)
+        return .Ok(nl)
+      },
+      _ => {},
+    }
+    return .Ok(l)
+  }
+}
+
+/// Which blocks of `body` run whenever it does.
+fn alwaysRun(a: AllocRef, body: &MirBody) -> Result<Vec<bool>, AllocError> {
+  const n = body.basicBlocks.len()
+  var out = try Vec<bool>.zeroed(a, n)
+  var bb = START_BLOCK
+  while (@cast<usize>(bb) < n && !out.asSlice()[@cast<usize>(bb)]) {
+    out.asMutSlice()[@cast<usize>(bb)] = true
+    match &body.basicBlocks.asSlice()[@cast<usize>(bb)].terminator.kind {
+      .Goto { target } => { bb = *target },
+      .Call { target, .. } => { bb = *target },
+      .Drop { target, .. } => { bb = *target },
+      .Assert { target, .. } => { bb = *target },
+      _ => { break },
+    }
+  }
+  return .Ok(out)
+}
+
+struct Site {
+  bb: u32,
+  stmt: u32,
+  place: Place,
+  span: Span,
+}
+
+/// The borrows of `body` that are left to this pass: of a temporary, and not simple enough for the
+/// other mechanism.
+fn findSites(a: AllocRef, typeck: &CrateTypeckResult, paramEnvId: u32, body: &MirBody) -> Result<Vec<Site>, AllocError> {
+  var out = Vec<Site>.new(a)
+  var idx = Option<PromotableIndex>.None
+  const bbs = body.basicBlocks.asSlice()
+  for (var bi: usize = 0; bi < bbs.len; bi++) {
+    const stmts = bbs[bi].statements.asSlice()
+    for (var si: usize = 0; si < stmts.len; si++) {
+      if let .Assign { rvalue, .. } = &stmts[si].kind {
+        if let .Ref { kind, place, .. } = rvalue {
+          if (*kind != BorrowKind.Shared || @cast<usize>(place.local) >= body.locals.len()) { continue }
+          const l = body.locals.asSlice()[@cast<usize>(place.local)]
+          if (!l.isTemp || l.isArg) { continue }
+          const projs = body.placeProjections(*place)
+          var viaPtr = false
+          for (var i: usize = 0; i < projs.len; i++) { viaPtr = viaPtr || Type.isVariant(&projs[i], .Deref) }
+          if (viaPtr) { continue }
+          if (place.projLen == 0u32) {
+            if (Type.isVariant(&idx, .None)) { idx = .Some(try buildPromotableIndex(a, typeck, body)) }
+            if let .Some(ix) = &idx {
+              if (try isPromotableConstTempDepth(a, typeck, paramEnvId, body, ix, place.local, 0u32)) { continue }
+            }
+          }
+          try out.push(Site {
+            .bb = @cast<u32>(bi), .stmt = @cast<u32>(si), .place = *place, .span = stmts[si].span
+          })
+        }
+      }
+    }
+  }
+  return .Ok(out)
+}
+
+fn collectOperandParams(a: AllocRef, types: &TypeArena, op: &Operand, out: &mut Vec<Option<GenericArg>>) -> Result<bool, AllocError> {
+  if let .Constant(mc) = op {
+    _ = try collectParams(a, types, mc.ty, out, 0u32)
+    if (mc.val.kind == ConstValKind.Param) {
+      const at = @cast<usize>(mc.val.lo)
+      while (out.len() <= at) { try out.push(.None) }
+      out.asMutSlice()[at] = .Some(GenericArg.ofConst(mc.val))
+    }
+    return collectArgParams(a, types, mc.genericArgs, out, 0u32)
+  }
+  return .Ok(true)
+}
+
+/// The generic arguments that stand for the parameters `body` mentions.
+fn identityArgs(a: AllocRef, typeck: &mut CrateTypeckResult, body: &MirBody) -> Result<GenericArgs, AllocError> {
+  var ps = Vec<Option<GenericArg>>.new(a)
+  for (var i: usize = 0; i < body.locals.len(); i++) {
+    _ = try collectParams(a, &typeck.types, body.locals.asSlice()[i].ty, &mut ps, 0u32)
+  }
+  const bbs = body.basicBlocks.asSlice()
+  for (var bi: usize = 0; bi < bbs.len; bi++) {
+    const stmts = bbs[bi].statements.asSlice()
+    for (var si: usize = 0; si < stmts.len; si++) {
+      if let .Assign { rvalue, .. } = &stmts[si].kind {
+        match rvalue {
+          .Use(op) => { _ = try collectOperandParams(a, &typeck.types, op, &mut ps) },
+          .Repeat { operand, .. } => { _ = try collectOperandParams(a, &typeck.types, operand, &mut ps) },
+          .UnaryOp { operand, .. } => { _ = try collectOperandParams(a, &typeck.types, operand, &mut ps) },
+          .Cast { operand, .. } => { _ = try collectOperandParams(a, &typeck.types, operand, &mut ps) },
+          .NullaryOp { ty, .. } => { _ = try collectParams(a, &typeck.types, *ty, &mut ps, 0u32) },
+          .BinaryOp { lhs, rhs, .. } => {
+            _ = try collectOperandParams(a, &typeck.types, lhs, &mut ps)
+            _ = try collectOperandParams(a, &typeck.types, rhs, &mut ps)
+          },
+          .Aggregate { opsStart, opsLen, .. } => {
+            const ops = body.rvalueOperands(*opsStart, *opsLen)
+            for (var i: usize = 0; i < ops.len; i++) { _ = try collectOperandParams(a, &typeck.types, &ops[i], &mut ps) }
+          },
+          _ => {},
+        }
+      }
+    }
+    if let .Call { func, args, .. } = &bbs[bi].terminator.kind {
+      _ = try collectOperandParams(a, &typeck.types, func, &mut ps)
+      for (var i: usize = 0; i < args.len(); i++) { _ = try collectOperandParams(a, &typeck.types, &args.asSlice()[i], &mut ps) }
+    }
+  }
+  if (ps.isEmpty()) { return .Ok(GenericArgs.empty()) }
+  var out = Vec<GenericArg>.new(a)
+  for (var i: usize = 0; i < ps.len(); i++) {
+    try out.push(match ps.asSlice()[i] {
+      .Some(g) => g,
+      .None => GenericArg.ofType(typeck.types.tyUnit),
+    })
+  }
+  return typeck.types.internGenericArgs(out.asSlice())
+}
+
+/// Promotes what it can in the bodies of the crate, and returns the bodies of the promoted values.
+/// They are not borrow checked, so the caller adds them to the crate after that.
+pub fn promoteCrate(a: AllocRef, typeck: &mut CrateTypeckResult, mir: &mut MirCrate) -> Result<Vec<MirBody>, AllocError> {
+  var made = Vec<MirBody>.new(a)
+  var constBodies = HashMap<DefId, u32>.new(a)
+  for (var b: usize = 0; b < mir.bodies.len(); b++) {
+    const m = &mir.bodies.asSlice()[b]
+    if (m.isConst && m.argCount == 0u32 && m.defId.isValid() && !m.locals.isEmpty()) { _ = try constBodies.insert(m.defId, @cast<u32>(b)) }
+  }
+  var knownQualifs = HashMap<DefId, u8>.new(a)
+  for (var b: usize = 0; b < mir.bodies.len(); b++) {
+    const defId = mir.bodies.asSlice()[b].defId
+    if (!defId.isValid() || mir.bodies.asSlice()[b].locals.isEmpty()) { continue }
+    const paramEnvId = typeck.traitEnv.paramEnvIdForDef(defId)
+    const sites = try findSites(a, typeck, paramEnvId, &mir.bodies.asSlice()[b])
+    if (sites.isEmpty()) { continue }
+    var isStatic = false
+    var isInit = false
+    if (mir.bodies.asSlice()[b].isConst && mir.bodies.asSlice()[b].argCount == 0u32
+      && Type.isVariant(&typeck.traitEnv.getFn(defId), .None)) {
+      if let .Some(vi) = typeck.traitEnv.getValue(defId) {
+        isStatic = vi.isStatic
+        isInit = true
+      }
+    }
+    const always = isInit ? try alwaysRun(a, &mir.bodies.asSlice()[b]) : Vec<bool>.new(a)
+    var defs = Vec<DefAt>.new(a)
+    var memo = Vec<u8>.new(a)
+    var bodies = Vec<MirBody>.new(a)
+    var at = Vec<Site>.new(a)
+    {
+      var qualifs = Qualifs {
+        .a = a, .typeck = typeck, .bodies = mir.bodies.asSlice(), .bodyOf = &constBodies, .known = &mut knownQualifs, .paramEnvId = paramEnvId,
+      }
+      var p = Promoter {
+        .a = a, .typeck = typeck, .body = &mir.bodies.asSlice()[b], .paramEnvId = paramEnvId, .defs = &mut defs, .memo = &mut memo, .qualifs = &mut qualifs,
+        .always = &always, .inStatic = isStatic, .isInit = isInit,
+      }
+      _ = try p.scan()
+      for (var i: usize = 0; i < sites.len(); i++) {
+        const s = sites.asSlice()[i]
+        if (!try p.candidateOk(s.place)) { continue }
+        const def = DefId.local(PROMOTED_DEF_BASE + @cast<u32>(made.len() + bodies.len()))
+        var body = try MirBody.new(a, def, NO_SYMBOL, 0u32, true, s.span)
+        body.isPromoted = true
+        _ = try body.addLocal(NO_TY, Mutability.Mut, NO_SYMBOL, false, false, s.span)
+        _ = try body.addBlock(BasicBlock.withReturn(a, ROOT_SCOPE, s.span))
+        var map = HashMap<LocalId, LocalId>.new(a)
+        const pl = try p.copyPlace(&mut body, &mut map, Place.fromLocal(s.place.local))
+        const cur = @cast<u32>(body.basicBlocks.len() - 1usize)
+        _ = try body.pushStmt(cur, Statement {
+          .kind = StatementKind.Assign {
+            .place = Place.returnPlace(), .rvalue = Rvalue.Ref { .regionIdx = 0u32, .kind = BorrowKind.Shared, .place = pl },
+          },
+          .scope = ROOT_SCOPE,
+          .span = s.span,
+        })
+        try bodies.push(body)
+        try at.push(s)
+      }
+    }
+    for (var i = at.len(); i > 0usize;) {
+      i -= 1usize
+      const s = at.asSlice()[i]
+      const valTy = mir.bodies.asSlice()[b].locals.asSlice()[@cast<usize>(s.place.local)].ty
+      const refTy = try typeck.types.mkRef(REGION_ERASED, valTy, Mutability.Not)
+      const nb = &mut bodies.asMutSlice()[i]
+      nb.locals.asMutSlice()[0].ty = refTy
+      const args = try identityArgs(a, typeck, nb)
+      _ = try typeck.traitEnv.registerParamEnvForDef(nb.defId, paramEnvId)
+      var mc = MirConst.fromVal(refTy, ConstVal.unevaluated(refTy, nb.defId))
+      mc.defId = nb.defId
+      mc.genericArgs = args
+      const src = &mut mir.bodies.asMutSlice()[b]
+      var rv = Rvalue.Use(Operand.Constant(mc))
+      var def = Option<Statement>.None
+      if (s.place.projLen > 0u32) {
+        const l = try src.addLocal(refTy, Mutability.Not, NO_SYMBOL, false, true, s.span)
+        var projs = Vec<Projection>.new(a)
+        try projs.push(Projection.Deref)
+        try projs.pushSlice(src.placeProjections(s.place))
+        const pl = try src.makeProjectedPlace(l, projs.asSlice())
+        def = .Some(Statement {
+          .kind = StatementKind.Assign { .place = Place.fromLocal(l), .rvalue = rv }, .scope = ROOT_SCOPE, .span = s.span,
+        })
+        rv = Rvalue.Ref { .regionIdx = 0u32, .kind = BorrowKind.Shared, .place = pl }
+      }
+      const stmts = &mut src.basicBlocks.asMutSlice()[@cast<usize>(s.bb)].statements
+      const st = &mut stmts.asMutSlice()[@cast<usize>(s.stmt)]
+      if let .Assign { place, .. } = st.kind { st.kind = StatementKind.Assign { .place = place, .rvalue = rv } }
+      if let .Some(d) = def {
+        var ds = d
+        ds.scope = st.scope
+        _ = try stmts.insert(@cast<usize>(s.stmt), ds)
+      }
+    }
+    while (true) {
+      match bodies.remove(0usize) {
+        .Some(x) => { try made.push(x) },
+        .None => { break },
+      }
+    }
+  }
+  return .Ok(made)
+}

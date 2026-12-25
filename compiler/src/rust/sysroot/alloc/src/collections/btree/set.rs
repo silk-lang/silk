@@ -11,9 +11,16 @@ mod more;
 
 pub use more::ExtractIf;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BTreeSet<T> {
     map: BTreeMap<T, ()>,
+}
+
+impl<T> Default for BTreeSet<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<T> BTreeSet<T> {

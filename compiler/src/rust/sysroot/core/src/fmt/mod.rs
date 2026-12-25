@@ -13,6 +13,7 @@ use crate::option::Option::{self, None, Some};
 use crate::result::Result::{Err, Ok};
 
 /// The error type which is returned from formatting a message into a stream.
+#[derive(Hash, PartialOrd, Ord)]
 pub struct Error;
 
 impl Clone for Error {
@@ -1515,6 +1516,13 @@ fwd_fmt_ref!(Octal, Binary, LowerHex, UpperHex, LowerExp, UpperExp);
 
 #[cfg(silk_rustc)]
 impl Debug for ! {
+    fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
+        match *self {}
+    }
+}
+
+#[cfg(silk_rustc)]
+impl Display for ! {
     fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
         match *self {}
     }

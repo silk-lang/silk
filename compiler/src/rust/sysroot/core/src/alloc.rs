@@ -81,6 +81,7 @@ impl fmt::Display for AllocError {
 impl crate::error::Error for AllocError {}
 
 /// Layout of a block of memory.
+#[derive(Hash)]
 pub struct Layout {
     size: usize,
     align: NonZeroUsize,

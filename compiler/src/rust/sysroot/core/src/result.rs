@@ -490,7 +490,6 @@ impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Result<T, F> {
     fn from_residual(residual: Result<Infallible, E>) -> Self {
         match residual {
             Err(e) => Err(From::from(e)),
-            Ok(inf) => match inf {},
         }
     }
 }
@@ -514,7 +513,7 @@ impl<T, E> Try for Result<T, E> {
 }
 
 // --- Iterators over Result ---
-
+#[derive(Debug)]
 pub struct Iter<'a, T: 'a> {
     inner: Option<&'a T>,
 }
@@ -547,7 +546,7 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
 }
 impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
 impl<'a, T> FusedIterator for Iter<'a, T> {}
-
+#[derive(Debug)]
 pub struct IterMut<'a, T: 'a> {
     inner: Option<&'a mut T>,
 }
@@ -573,7 +572,7 @@ impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
 }
 impl<'a, T> ExactSizeIterator for IterMut<'a, T> {}
 impl<'a, T> FusedIterator for IterMut<'a, T> {}
-
+#[derive(Debug)]
 pub struct IntoIter<T> {
     inner: Option<T>,
 }

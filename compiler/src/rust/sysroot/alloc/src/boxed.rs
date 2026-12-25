@@ -109,10 +109,6 @@ impl<T> Box<[T]> {
         let slice_ptr = NonNull::slice_from_raw_parts(ptr, len);
         Box(slice_ptr)
     }
-
-    pub fn into_vec(self) -> Vec<T> {
-        crate::slice::into_vec(self)
-    }
 }
 
 impl<T> Box<MaybeUninit<T>> {

@@ -681,7 +681,6 @@ slice_eq! {
     [const N: usize] Vec<T>, [U; N];
     [const N: usize] Vec<T>, &[U; N];
 }
-
 impl<T: Eq> Eq for Vec<T> {}
 
 impl<T: PartialOrd> PartialOrd for Vec<T> {
@@ -1133,7 +1132,7 @@ impl<T: fmt::Debug> fmt::Debug for Drain<'_, T> {
         f.debug_tuple("Drain").field(&self.as_slice()).finish()
     }
 }
-
+#[derive(Debug)]
 pub struct Splice<'a, I: Iterator + 'a> {
     drain: Drain<'a, I::Item>,
     replace_with: I,

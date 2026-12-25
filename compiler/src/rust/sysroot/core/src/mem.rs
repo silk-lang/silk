@@ -6,18 +6,22 @@ use crate::default::Default;
 use crate::fmt;
 use crate::hash::{Hash, Hasher};
 use crate::intrinsics;
+#[cfg(silk_rustc)]
+use crate::marker::DiscriminantKind;
 use crate::marker::{Copy, Sized};
 use crate::ops::{Deref, DerefMut};
 use crate::ptr;
 
 /// Returns the size of a type in bytes.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn size_of<T>() -> usize {
     intrinsics::size_of::<T>()
 }
 
 /// Returns the ABI-required minimum alignment of a type in bytes.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn align_of<T>() -> usize {
     intrinsics::min_align_of::<T>()
 }
@@ -110,10 +114,7 @@ pub fn take<T: Default>(dest: &mut T) -> T {
 }
 
 /// Reinterprets the bits of a value of one type as another type.
-#[inline(always)]
-pub const unsafe fn transmute<Src, Dst>(src: Src) -> Dst {
-    intrinsics::transmute(src)
-}
+pub use crate::intrinsics::transmute;
 
 /// Interprets `src` as having type `&Dst` and reads a copy of it.
 #[inline(always)]
@@ -132,14 +133,11 @@ pub const unsafe fn zeroed<T>() -> T {
 }
 
 /// Opaque type representing the discriminant of an enum.
-pub struct Discriminant<T> {
-    #[cfg(silk_rustc)]
-    val: u64,
-    #[cfg(silk_rustc)]
-    _marker: crate::marker::PhantomData<fn() -> T>,
-    #[cfg(not(silk_rustc))]
-    inner: ::core::mem::Discriminant<T>,
-}
+#[cfg(silk_rustc)]
+pub struct Discriminant<T>(<T as DiscriminantKind>::Discriminant);
+
+#[cfg(not(silk_rustc))]
+pub struct Discriminant<T>(::core::mem::Discriminant<T>);
 
 impl<T> Clone for Discriminant<T> {
     #[inline]
@@ -153,59 +151,53 @@ impl<T> Copy for Discriminant<T> {}
 impl<T> PartialEq for Discriminant<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        #[cfg(silk_rustc)]
-        {
-            self.val == other.val
-        }
-        #[cfg(not(silk_rustc))]
-        {
-            self.inner == other.inner
-        }
+        self.0 == other.0
     }
 }
 
 impl<T> Eq for Discriminant<T> {}
 
 impl<T> Hash for Discriminant<T> {
+    #[cfg(silk_rustc)]
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        #[cfg(silk_rustc)]
-        {
-            self.val.hash(state);
-        }
-        #[cfg(not(silk_rustc))]
-        {
-            unsafe {
-                let sz = ::core::mem::size_of::<::core::mem::Discriminant<T>>();
-                let p = (&self.inner as *const ::core::mem::Discriminant<T>) as *const u8;
-                state.write(crate::slice::from_raw_parts(p, sz));
-            }
+        self.0.hash(state);
+    }
+
+    #[cfg(not(silk_rustc))]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        unsafe {
+            let sz = ::core::mem::size_of::<::core::mem::Discriminant<T>>();
+            let p = (&self.0 as *const ::core::mem::Discriminant<T>) as *const u8;
+            state.write(crate::slice::from_raw_parts(p, sz));
         }
     }
 }
 
 impl<T> fmt::Debug for Discriminant<T> {
+    #[cfg(silk_rustc)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Discriminant").field(&self.0).finish()
+    }
+
+    #[cfg(not(silk_rustc))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Discriminant(...)")
     }
 }
 
 /// Returns a value uniquely identifying the enum variant in `v`.
+#[cfg(silk_rustc)]
 #[inline]
 pub const fn discriminant<T>(v: &T) -> Discriminant<T> {
-    #[cfg(silk_rustc)]
-    {
-        Discriminant {
-            val: intrinsics::discriminant_value(v),
-            _marker: crate::marker::PhantomData,
-        }
-    }
-    #[cfg(not(silk_rustc))]
-    {
-        Discriminant {
-            inner: ::core::mem::discriminant(v),
-        }
-    }
+    Discriminant(intrinsics::discriminant_value(v))
+}
+
+/// Returns a value uniquely identifying the enum variant in `v`.
+#[cfg(not(silk_rustc))]
+#[inline]
+pub fn discriminant<T>(v: &T) -> Discriminant<T> {
+    Discriminant(::core::mem::discriminant(v))
 }
 
 /// A wrapper to inhibit the compiler from automatically calling `T`'s destructor.
@@ -220,6 +212,7 @@ mod manually_drop_imp {
     use crate::ops::{Deref, DerefMut};
     use crate::ptr;
 
+    #[derive(PartialOrd, Ord)]
     #[lang = "manually_drop"]
     #[repr(transparent)]
     pub struct ManuallyDrop<T: ?Sized> {
@@ -474,6 +467,32 @@ impl<T> MaybeUninit<T> {
     }
 }
 
+/// The offset of a field from the start of its type, in bytes.
+#[cfg(silk_rustc)]
+pub macro offset_of {
+    ($Container:ty, $($field:tt).+ $(,)?) => {
+        {
+            let base = $crate::mem::MaybeUninit::<$Container>::uninit();
+            let base = base.as_ptr();
+            #[allow(unused_unsafe)]
+            unsafe {
+                (&raw const (*base).$($field).+ as *const u8).offset_from(base as *const u8) as usize
+            }
+        }
+    },
+    // Fields such as `0. 1`, which the lexer cuts differently.
+    ($Container:ty, $($field:tt)+) => {
+        {
+            let base = $crate::mem::MaybeUninit::<$Container>::uninit();
+            let base = base.as_ptr();
+            #[allow(unused_unsafe)]
+            unsafe {
+                (&raw const (*base).$($field)+ as *const u8).offset_from(base as *const u8) as usize
+            }
+        }
+    },
+}
+
 impl<T> [MaybeUninit<T>] {
     /// Copies the elements of `src` and returns the initialized slice.
     #[inline]
@@ -595,5 +614,39 @@ impl<T, F: crate::ops::FnOnce(T)> crate::ops::Drop for DropGuard<T, F> {
 impl<T: fmt::Debug, F: crate::ops::FnOnce(T)> fmt::Debug for DropGuard<T, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
+    }
+}
+
+macro_rules! uninit_array_refs {
+    ($($target:ty)*) => {$(
+        impl<T, const N: usize> crate::convert::AsRef<$target> for MaybeUninit<[T; N]> {
+            #[inline]
+            fn as_ref(&self) -> &$target {
+                unsafe { &*(self as *const Self as *const [MaybeUninit<T>; N]) }
+            }
+        }
+
+        impl<T, const N: usize> crate::convert::AsMut<$target> for MaybeUninit<[T; N]> {
+            #[inline]
+            fn as_mut(&mut self) -> &mut $target {
+                unsafe { &mut *(self as *mut Self as *mut [MaybeUninit<T>; N]) }
+            }
+        }
+    )*};
+}
+
+uninit_array_refs! { [MaybeUninit<T>] [MaybeUninit<T>; N] }
+
+impl<T, const N: usize> crate::convert::From<[MaybeUninit<T>; N]> for MaybeUninit<[T; N]> {
+    #[inline]
+    fn from(array: [MaybeUninit<T>; N]) -> Self {
+        unsafe { transmute_copy(&array) }
+    }
+}
+
+impl<T, const N: usize> crate::convert::From<MaybeUninit<[T; N]>> for [MaybeUninit<T>; N] {
+    #[inline]
+    fn from(array: MaybeUninit<[T; N]>) -> Self {
+        unsafe { transmute_copy(&array) }
     }
 }

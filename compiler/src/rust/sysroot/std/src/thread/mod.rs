@@ -663,6 +663,17 @@ impl<T> JoinHandle<T> {
     pub fn join(self) -> Result<T> {
         self.inner.join()
     }
+
+    #[inline]
+    pub(crate) fn native_id(&self) -> pthread_t {
+        self.inner.native.unwrap()
+    }
+
+    /// Gives up the handle: nothing joins or detaches the thread any more.
+    #[inline]
+    pub(crate) fn into_native_id(mut self) -> pthread_t {
+        self.inner.native.take().unwrap()
+    }
 }
 
 impl<T> fmt::Debug for JoinHandle<T> {

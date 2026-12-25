@@ -550,3 +550,23 @@ impl<T: crate::cmp::Ord, const N: usize> crate::cmp::Ord for [T; N] {
         a.cmp(b)
     }
 }
+
+impl<T: Copy, const N: usize> TryFrom<&mut [T]> for [T; N] {
+    type Error = TryFromSliceError;
+    #[inline]
+    fn try_from(slice: &mut [T]) -> Result<[T; N], TryFromSliceError> {
+        <[T; N]>::try_from(&*slice)
+    }
+}
+
+impl crate::convert::From<crate::convert::Infallible> for TryFromSliceError {
+    fn from(never: crate::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
+impl<T, const N: usize> crate::default::Default for IntoIter<T, N> {
+    fn default() -> Self {
+        IntoIter { data: MaybeUninit::uninit_array(), alive_start: 0, alive_end: 0 }
+    }
+}

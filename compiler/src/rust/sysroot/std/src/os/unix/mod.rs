@@ -14,4 +14,3 @@ pub mod prelude {
     pub use super::process::{CommandExt, ExitStatusExt};
     pub use super::thread::JoinHandleExt;
 }
-

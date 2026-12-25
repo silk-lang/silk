@@ -2,7 +2,7 @@
 
 use crate::clone::Clone;
 use crate::cmp::{Eq, PartialEq};
-use crate::convert::Infallible;
+use crate::convert::{From, Infallible};
 use crate::fmt;
 use crate::marker::{Copy, PhantomData, Send, Sync};
 use crate::ops::{ControlFlow, Drop, FnOnce, FromResidual, Try};
@@ -10,6 +10,7 @@ use crate::option::Option::{self, None, Some};
 use crate::result::Result::{self, Err, Ok};
 
 /// Indicates whether a value is available or if the current task has been scheduled to receive it later.
+#[derive(Hash, PartialOrd, Ord)]
 #[cfg_attr(silk_rustc, lang = "Poll")]
 pub enum Poll<T> {
     #[cfg_attr(silk_rustc, lang = "Ready")]
@@ -72,6 +73,63 @@ impl<T, E> Poll<Option<Result<T, E>>> {
     }
 }
 
+impl<T, E> Try for Poll<Result<T, E>> {
+    type Output = Poll<T>;
+    type Residual = Result<Infallible, E>;
+
+    #[inline]
+    fn from_output(output: Poll<T>) -> Self {
+        output.map(Ok)
+    }
+
+    #[inline]
+    fn branch(self) -> ControlFlow<Result<Infallible, E>, Poll<T>> {
+        match self {
+            Ready(Ok(t)) => ControlFlow::Continue(Ready(t)),
+            Ready(Err(e)) => ControlFlow::Break(Err(e)),
+            Pending => ControlFlow::Continue(Pending),
+        }
+    }
+}
+
+impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Poll<Result<T, F>> {
+    #[inline]
+    fn from_residual(residual: Result<Infallible, E>) -> Self {
+        match residual {
+            Err(e) => Ready(Err(From::from(e))),
+        }
+    }
+}
+
+impl<T, E> Try for Poll<Option<Result<T, E>>> {
+    type Output = Poll<Option<T>>;
+    type Residual = Result<Infallible, E>;
+
+    #[inline]
+    fn from_output(output: Poll<Option<T>>) -> Self {
+        output.map(|x| x.map(Ok))
+    }
+
+    #[inline]
+    fn branch(self) -> ControlFlow<Result<Infallible, E>, Poll<Option<T>>> {
+        match self {
+            Ready(Some(Ok(t))) => ControlFlow::Continue(Ready(Some(t))),
+            Ready(Some(Err(e))) => ControlFlow::Break(Err(e)),
+            Ready(None) => ControlFlow::Continue(Ready(None)),
+            Pending => ControlFlow::Continue(Pending),
+        }
+    }
+}
+
+impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Poll<Option<Result<T, F>>> {
+    #[inline]
+    fn from_residual(residual: Result<Infallible, E>) -> Self {
+        match residual {
+            Err(e) => Ready(Some(Err(From::from(e)))),
+        }
+    }
+}
+
 impl<T: Clone> Clone for Poll<T> {
     #[inline]
     fn clone(&self) -> Self {
@@ -110,6 +168,7 @@ impl<T> From<T> for Poll<T> {
 }
 
 /// A virtual function pointer table (vtable) that specifies the behavior of a `RawWaker`.
+#[derive(Clone, Copy, Debug)]
 pub struct RawWakerVTable {
     clone: unsafe fn(*const ()) -> RawWaker,
     wake: unsafe fn(*const ()),
@@ -130,6 +189,7 @@ impl Eq for RawWakerVTable {}
 
 impl RawWakerVTable {
     #[inline]
+    #[rustc_promotable]
     pub const fn new(
         clone: unsafe fn(*const ()) -> RawWaker,
         wake: unsafe fn(*const ()),
@@ -147,6 +207,7 @@ impl RawWakerVTable {
 
 /// A `RawWaker` allows the implementor of a task executor to create a `Waker`
 /// which provides customized wakeup behavior.
+#[derive(Debug)]
 pub struct RawWaker {
     data: *const (),
     vtable: &'static RawWakerVTable,
@@ -162,6 +223,7 @@ impl Eq for RawWaker {}
 
 impl RawWaker {
     #[inline]
+    #[rustc_promotable]
     pub const fn new(data: *const (), vtable: &'static RawWakerVTable) -> RawWaker {
         RawWaker { data, vtable }
     }

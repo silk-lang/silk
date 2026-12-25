@@ -409,7 +409,7 @@ impl<T> Iterator for Iter<'_, T> {
         self.rx.recv().ok()
     }
 }
-
+#[derive(Debug)]
 pub struct TryIter<'a, T: 'a> {
     rx: &'a Receiver<T>,
 }

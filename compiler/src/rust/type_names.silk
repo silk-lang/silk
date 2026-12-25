@@ -1,0 +1,509 @@
+//! The text of `core::any::type_name`: rustc's paths of types, with the definition path of each
+//! item and `_` for generic parameters nothing instantiates.
+import rust.ast as ast
+import rust.layout { substituteTy }
+import rust.metadata as meta
+import rust.metadata { CrateMetadata, DefKind }
+import rust.mono { MonoCrate }
+import rust.resolve as res
+import rust.span { IdentInterner, NO_SYMBOL, SymbolId }
+import rust.traits { TraitEnv }
+import rust.typeck { CrateTypeckResult }
+import rust.types {
+  Abi,
+  closureCapturesEnd,
+  ConstVal,
+  ConstValKind,
+  DefId,
+  ExistentialPredKind,
+  GenericArg,
+  GenericArgKind,
+  GenericArgs,
+  Mutability,
+  NO_TY,
+  RegionKind,
+  Safety,
+  TyId,
+  TyKind,
+  TypeArena,
+}
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text as text
+import std.text.utf8 as utf8
+
+const MAX_NAME_DEPTH: u32 = 64u32
+
+struct DefEntry {
+  kind: DefKind,
+  parent: DefId,
+  name: SymbolId,
+}
+
+owned struct TypeNamer<'a> {
+  a: AllocRef,
+  types: &'a mut TypeArena,
+  traitEnv: &'a TraitEnv,
+  defs: &'a [res.LocalDefInfo],
+  externMeta: &'a [&'a CrateMetadata],
+  interner: &'a IdentInterner,
+  crateName: &'a [u8],
+  /// The item or closure around each closure and coroutine of the crate.
+  closureParents: &'a HashMap<u32, DefId>,
+  out: ByteBuf,
+}
+
+impl<'a> TypeNamer<'a> {
+  /// The item around local item `i`: the resolver gives the items in a function body the module
+  /// as their parent.
+  fn localParent(self: &Self, i: usize) -> DefId {
+    const e = &self.defs[i]
+    const p = @cast<usize>(e.parentDefIdx)
+    if (p >= self.defs.len || self.defs[p].kind != DefKind.Mod || e.span.isEmpty()) { return DefId.local(e.parentDefIdx) }
+    var best = e.parentDefIdx
+    var bestLen = ~0u32
+    for (var j: usize = 0; j < self.defs.len; j++) {
+      const o = &self.defs[j]
+      if (j == i || o.modIdx != e.modIdx) { continue }
+      if (o.kind != DefKind.Fn && o.kind != DefKind.AssocFn && o.kind != DefKind.Const && o.kind != DefKind.AssocConst
+        && o.kind != DefKind.Static) { continue }
+      const s = o.span
+      if (s.fileId == e.span.fileId && s.start < e.span.start && e.span.end <= s.end && s.end - s.start < bestLen) {
+        best = o.defIdx
+        bestLen = s.end - s.start
+      }
+    }
+    return DefId.local(best)
+  }
+
+  fn entryOf(self: &Self, d: DefId) -> Option<DefEntry> {
+    const i = @cast<usize>(d.index)
+    if (d.krate == 0u32) {
+      if (i < self.defs.len) {
+        const e = &self.defs[i]
+        return .Some(DefEntry { .kind = e.kind, .parent = self.localParent(i), .name = e.name })
+      }
+      if let .Some(p) = self.closureParents.get(&d.index) {
+        return .Some(DefEntry { .kind = DefKind.Closure, .parent = *p, .name = NO_SYMBOL })
+      }
+      return .None
+    }
+    const k = @cast<usize>(d.krate) - 1usize
+    if (k >= self.externMeta.len) { return .None }
+    const ds = self.externMeta[k].defs.asSlice()
+    var at = i
+    if (at >= ds.len || ds[at].defIdx != d.index) {
+      for (at = 0usize; at < ds.len && ds[at].defIdx != d.index; at++) {}
+      if (at >= ds.len) { return .None }
+    }
+    return .Some(DefEntry {
+      .kind = ds[at].kind, .parent = DefId { .krate = d.krate, .index = ds[at].parentIdx }, .name = ds[at].name
+    })
+  }
+
+  fn pushCrate(self: &mut Self, krate: u32) -> Result<bool, AllocError> {
+    if (krate == 0u32) {
+      try self.out.pushBytes(self.crateName)
+    } else if (@cast<usize>(krate) <= self.externMeta.len) {
+      try self.out.pushBytes(self.externMeta[@cast<usize>(krate) - 1usize].crateNameText.asBytes())
+    }
+    return .Ok(true)
+  }
+
+  fn pushConst(self: &mut Self, v: ConstVal) -> Result<bool, AllocError> {
+    match v.kind {
+      ConstValKind.Bool => { _ = try self.out.pushStr(v.lo != 0u64 ? "true" : "false") },
+      ConstValKind.Char => {
+        try self.out.push('\'')
+        var buf: [4]u8 = {}
+        if let .Ok(size) = utf8.encode(@cast<u32>(v.lo), buf[..]) { try self.out.pushBytes(buf[..size]) }
+        _ = try self.out.push('\'')
+      },
+      ConstValKind.Int => {
+        const neg = @cast<i64>(v.hi) < 0 || (v.hi == 0u64 && v.ty != NO_TY && @cast<i64>(v.lo) < 0 && self.types.node(v.ty).kind == TyKind.Int)
+        if (neg) {
+          try self.out.push('-')
+          try self.out.pushU64(~(v.lo - 1u64))
+        } else {
+          try self.out.pushU64(v.lo)
+        }
+      },
+      ConstValKind.Uint => { _ = try self.out.pushU64(v.lo) },
+      _ => { _ = try self.out.push('_') },
+    }
+    return .Ok(true)
+  }
+
+  /// `<..>` for the lifetimes and the first arguments of an item.
+  fn pushArgs(self: &mut Self, lifetimes: u32, args: &[GenericArg], depth: u32) -> Result<bool, AllocError> {
+    var n: u32 = 0u32
+    for (var i: u32 = 0u32; i < lifetimes; i++) {
+      try self.out.pushStr(n == 0u32 ? "<" : ", ")
+      try self.out.pushStr("'_")
+      n += 1u32
+    }
+    for (var i: usize = 0; i < args.len; i++) {
+      if (args[i].kind == GenericArgKind.RegionArg) { continue }
+      try self.out.pushStr(n == 0u32 ? "<" : ", ")
+      n += 1u32
+      if (args[i].kind == GenericArgKind.TypeArg) {
+        _ = try self.pushTy(args[i].ty, depth + 1u32)
+      } else {
+        _ = try self.pushConst(args[i].constVal)
+      }
+    }
+    if (n > 0u32) { try self.out.push('>') }
+    return .Ok(true)
+  }
+
+  fn hasOwnPath(self: &Self, ty: TyId) -> bool {
+    return match self.types.node(ty).kind {
+      TyKind.Adt | TyKind.Foreign | TyKind.Bool | TyKind.Char | TyKind.Str | TyKind.Int | TyKind.Uint | TyKind.Float => true,
+      _ => false,
+    }
+  }
+
+  fn moduleOf(self: &Self, ty: TyId) -> DefId {
+    const n = self.types.node(ty)
+    if (n.kind == TyKind.Adt || n.kind == TyKind.Foreign) {
+      if let .Some(e) = self.entryOf(n.defId) { return e.parent }
+    }
+    return DefId.invalid()
+  }
+
+  /// The path of an `impl` block, for the items in it: its type or `<Type as Trait>`, or, away from
+  /// both the type and the trait, `module::<impl Trait for Type>`.
+  fn pushImplPath(self: &mut Self, d: DefId, parent: DefId, args: GenericArgs, depth: u32) -> Result<bool, AllocError> {
+    const imps = self.traitEnv.impls.asSlice()
+    var at: usize = 0
+    while (at < imps.len && !imps[at].defId.equals(d)) { at += 1 }
+    if (at >= imps.len) {
+      _ = try self.pushPath(parent, GenericArgs.empty(), depth + 1u32)
+      try self.out.pushStr("::{{impl}}")
+      return .Ok(true)
+    }
+    const traitDef = imps[at].traitDefId
+    const selfTy = try self.subst(imps[at].selfTy, args)
+    var inHome = self.moduleOf(selfTy).equals(parent)
+    if (traitDef.isValid()) {
+      if let .Some(e) = self.entryOf(traitDef) { inHome = inHome || e.parent.equals(parent) }
+    } else if (self.hasOwnPath(selfTy) && self.types.node(selfTy).kind != TyKind.Adt) {
+      inHome = false
+    }
+    if (inHome) {
+      if (!traitDef.isValid() && self.hasOwnPath(selfTy)) { return self.pushTy(selfTy, depth + 1u32) }
+      try self.out.push('<')
+      _ = try self.pushTy(selfTy, depth + 1u32)
+      if (traitDef.isValid()) {
+        try self.out.pushStr(" as ")
+        const ta = try Vec<GenericArg>.fromSlice(self.a, self.types.genericArgsSlice(imps[at].traitArgs))
+        _ = try self.pushPath(traitDef, GenericArgs.empty(), depth + 1u32)
+        _ = try self.pushSubstArgs(ta.asSlice(), args, depth)
+      }
+      try self.out.push('>')
+      return .Ok(true)
+    }
+    _ = try self.pushPath(parent, GenericArgs.empty(), depth + 1u32)
+    try self.out.pushStr("::<impl ")
+    if (traitDef.isValid()) {
+      const ta = try Vec<GenericArg>.fromSlice(self.a, self.types.genericArgsSlice(imps[at].traitArgs))
+      _ = try self.pushPath(traitDef, GenericArgs.empty(), depth + 1u32)
+      _ = try self.pushSubstArgs(ta.asSlice(), args, depth)
+      try self.out.pushStr(" for ")
+    }
+    _ = try self.pushTy(selfTy, depth + 1u32)
+    try self.out.push('>')
+    return .Ok(true)
+  }
+
+  fn subst(self: &mut Self, ty: TyId, args: GenericArgs) -> Result<TyId, AllocError> {
+    return match substituteTy(self.a, self.types, ty, args) {
+      .Ok(t) => .Ok(t),
+      .Err(_) => .Ok(ty),
+    }
+  }
+
+  fn pushSubstArgs(self: &mut Self, ga: &[GenericArg], args: GenericArgs, depth: u32) -> Result<bool, AllocError> {
+    var v = Vec<GenericArg>.new(self.a)
+    for (var i: usize = 0; i < ga.len; i++) {
+      var g = ga[i]
+      if (g.kind == GenericArgKind.TypeArg) { g.ty = try self.subst(g.ty, args) }
+      try v.push(g)
+    }
+    return self.pushArgs(0u32, v.asSlice(), depth)
+  }
+
+  /// The path of `d`; `args` are the arguments of the items around it, and its own.
+  fn pushPath(self: &mut Self, d: DefId, args: GenericArgs, depth: u32) -> Result<bool, AllocError> {
+    if (depth > MAX_NAME_DEPTH) {
+      try self.out.pushStr("...")
+      return .Ok(true)
+    }
+    const e = match self.entryOf(d) {
+      .Some(x) => x,
+      .None => { return self.pushCrate(d.krate) },
+    }
+    if (e.kind == DefKind.Impl) { return self.pushImplPath(d, e.parent, args, depth) }
+    if (e.kind == DefKind.Mod && (e.parent.equals(d) || Type.isVariant(&self.entryOf(e.parent), .None))) {
+      return self.pushCrate(d.krate)
+    }
+    _ = try self.pushPath(e.parent, args, depth + 1u32)
+    if (e.kind == DefKind.Closure) {
+      try self.out.pushStr("::{{closure}}")
+      return .Ok(true)
+    }
+    if (e.kind == DefKind.Ctor || e.name == NO_SYMBOL) { return .Ok(true) }
+    try self.out.pushStr("::")
+    try self.out.pushBytes(self.interner.resolve(e.name))
+    return .Ok(true)
+  }
+
+  fn pushDyn(self: &mut Self, ty: TyId, parens: bool, depth: u32) -> Result<bool, AllocError> {
+    const ps = self.types.predListSlice(self.types.node(ty).preds)
+    var preds = Vec<usize>.new(self.a)
+    for (var i: usize = 0; i < ps.len; i++) {
+      if (ps[i].kind == ExistentialPredKind.Trait) { try preds.push(i) }
+    }
+    for (var i: usize = 0; i < ps.len; i++) {
+      if (ps[i].kind == ExistentialPredKind.AutoTrait) { try preds.push(i) }
+    }
+    const wrap = parens && preds.len() > 1usize
+    if (wrap) { try self.out.push('(') }
+    try self.out.pushStr("dyn ")
+    for (var pi: usize = 0; pi < preds.len(); pi++) {
+      if (pi > 0) { try self.out.pushStr(" + ") }
+      const p = self.types.predListSlice(self.types.node(ty).preds)[preds.asSlice()[pi]]
+      _ = try self.pushPath(p.defId, GenericArgs.empty(), depth + 1u32)
+      if (p.kind != ExistentialPredKind.Trait) { continue }
+      var lifetimes: u32 = 0u32
+      var isFn = false
+      if let .Some(tr) = self.traitEnv.getTrait(p.defId) {
+        lifetimes = tr.generics.lifetimeCount
+        const nm = self.interner.resolve(tr.name)
+        isFn = p.defId.krate != 0u32 && (text.eq(nm, "Fn") || text.eq(nm, "FnMut") || text.eq(nm, "FnOnce"))
+      }
+      const ga = try Vec<GenericArg>.fromSlice(self.a, self.types.genericArgsSlice(p.args))
+      var bindings = Vec<usize>.new(self.a)
+      const all = self.types.predListSlice(self.types.node(ty).preds)
+      for (var i: usize = 0; i < all.len; i++) {
+        if (all[i].kind == ExistentialPredKind.Projection) { try bindings.push(i) }
+      }
+      if (isFn && ga.len() == 1usize && ga.asSlice()[0].kind == GenericArgKind.TypeArg
+        && self.types.node(ga.asSlice()[0].ty).kind == TyKind.Tuple) {
+        const ins = try Vec<TyId>.fromSlice(self.a, self.types.tyListSlice(self.types.node(ga.asSlice()[0].ty).tyList))
+        try self.out.push('(')
+        for (var i: usize = 0; i < ins.len(); i++) {
+          if (i > 0) { try self.out.pushStr(", ") }
+          _ = try self.pushTy(ins.asSlice()[i], depth + 1u32)
+        }
+        try self.out.push(')')
+        if (bindings.len() > 0usize) {
+          const o = self.types.predListSlice(self.types.node(ty).preds)[bindings.asSlice()[0]].ty
+          if (o != NO_TY && !self.types.isUnit(o)) {
+            try self.out.pushStr(" -> ")
+            _ = try self.pushTy(o, depth + 1u32)
+          }
+        }
+        continue
+      }
+      _ = try self.pushArgs(lifetimes, ga.asSlice(), depth)
+      if (bindings.isEmpty()) { continue }
+      if (lifetimes > 0u32 || !ga.isEmpty()) {
+        self.out.truncate(self.out.len() - 1usize)
+        try self.out.pushStr(", ")
+      } else {
+        try self.out.push('<')
+      }
+      for (var i: usize = 0; i < bindings.len(); i++) {
+        if (i > 0) { try self.out.pushStr(", ") }
+        const b = self.types.predListSlice(self.types.node(ty).preds)[bindings.asSlice()[i]]
+        try self.out.pushBytes(self.interner.resolve(b.itemName))
+        try self.out.pushStr(" = ")
+        _ = try self.pushTy(b.ty, depth + 1u32)
+      }
+      try self.out.push('>')
+    }
+    if (wrap) { try self.out.push(')') }
+    return .Ok(true)
+  }
+
+  fn pushTy(self: &mut Self, ty: TyId, depth: u32) -> Result<bool, AllocError> {
+    if (ty == NO_TY || depth > MAX_NAME_DEPTH) {
+      try self.out.push('_')
+      return .Ok(true)
+    }
+    const n = *self.types.node(ty)
+    match n.kind {
+      TyKind.Slice => {
+        try self.out.push('[')
+        _ = try self.pushTy(n.inner, depth + 1u32)
+        _ = try self.out.push(']')
+      },
+      TyKind.Array => {
+        try self.out.push('[')
+        _ = try self.pushTy(n.inner, depth + 1u32)
+        try self.out.pushStr("; ")
+        _ = try self.pushConst(n.constVal)
+        _ = try self.out.push(']')
+      },
+      TyKind.Tuple => {
+        const elems = try Vec<TyId>.fromSlice(self.a, self.types.tyListSlice(n.tyList))
+        try self.out.push('(')
+        for (var i: usize = 0; i < elems.len(); i++) {
+          if (i > 0) { try self.out.pushStr(", ") }
+          _ = try self.pushTy(elems.asSlice()[i], depth + 1u32)
+        }
+        _ = try self.out.pushStr(elems.len() == 1usize ? ",)" : ")")
+      },
+      TyKind.Ref | TyKind.RawPtr => {
+        if (n.kind == TyKind.Ref) {
+          try self.out.push('&')
+          if (self.types.region(n.region).kind == RegionKind.LateBound) { try self.out.pushStr("'_ ") }
+          if (n.mutability == Mutability.Mut) { try self.out.pushStr("mut ") }
+        } else {
+          try self.out.pushStr(n.mutability == Mutability.Mut ? "*mut " : "*const ")
+        }
+        if (n.inner != NO_TY && self.types.node(n.inner).kind == TyKind.Dynamic) { return self.pushDyn(n.inner, true, depth) }
+        _ = try self.pushTy(n.inner, depth + 1u32)
+      },
+      TyKind.FnPtr => {
+        if (n.safety == Safety.Unsafe) { try self.out.pushStr("unsafe ") }
+        if (n.abi != Abi.Rust) {
+          try self.out.pushStr("extern \"")
+          try self.out.pushStr(n.abi.name())
+          try self.out.pushStr("\" ")
+        }
+        const params = try Vec<TyId>.fromSlice(self.a, self.types.tyListSlice(n.tyList))
+        try self.out.pushStr("fn(")
+        for (var i: usize = 0; i < params.len(); i++) {
+          if (i > 0) { try self.out.pushStr(", ") }
+          _ = try self.pushTy(params.asSlice()[i], depth + 1u32)
+        }
+        if (n.isVariadic) { try self.out.pushStr(params.isEmpty() ? "..." : ", ...") }
+        try self.out.push(')')
+        if (!self.types.isUnit(n.inner)) {
+          try self.out.pushStr(" -> ")
+          _ = try self.pushTy(n.inner, depth + 1u32)
+        }
+      },
+      TyKind.Adt | TyKind.Foreign => {
+        _ = try self.pushPath(n.defId, GenericArgs.empty(), depth + 1u32)
+        var lifetimes: u32 = 0u32
+        if let .Some(adt) = self.traitEnv.getAdt(n.defId) { lifetimes = adt.generics.lifetimeCount }
+        const ga = try Vec<GenericArg>.fromSlice(self.a, self.types.genericArgsSlice(n.args))
+        _ = try self.pushArgs(lifetimes, ga.asSlice(), depth)
+      },
+      TyKind.FnDef => {
+        const ga = try Vec<GenericArg>.fromSlice(self.a, self.types.genericArgsSlice(n.args))
+        var own: usize = 0
+        if let .Some(f) = self.traitEnv.getFn(n.defId) { own = @cast<usize>(f.generics.explicitTypeAndConstCount) }
+        if (own > ga.len()) { own = ga.len() }
+        const outer = ga.len() - own
+        var isTraitFn = false
+        if let .Some(e) = self.entryOf(n.defId) {
+          if let .Some(pe) = self.entryOf(e.parent) {
+            if (pe.kind == DefKind.Trait && outer > 0usize && ga.asSlice()[0].kind == GenericArgKind.TypeArg) {
+              isTraitFn = true
+              try self.out.push('<')
+              _ = try self.pushTy(ga.asSlice()[0].ty, depth + 1u32)
+              try self.out.pushStr(" as ")
+              _ = try self.pushPath(e.parent, GenericArgs.empty(), depth + 1u32)
+              _ = try self.pushArgs(0u32, ga.asSlice()[1usize..outer], depth)
+              try self.out.pushStr(">::")
+              try self.out.pushBytes(self.interner.resolve(e.name))
+            }
+          }
+        }
+        if (!isTraitFn) {
+          _ = try self.pushPath(n.defId, (outer > 0usize) ? n.args : GenericArgs.empty(), depth + 1u32)
+        }
+        if (own > 0usize) { _ = try self.pushArgs(0u32, ga.asSlice()[outer..ga.len()], depth) }
+      },
+      TyKind.Closure | TyKind.Coroutine => {
+        const ga = try Vec<GenericArg>.fromSlice(self.a, self.types.genericArgsSlice(n.args))
+        const start = (n.kind == TyKind.Closure) ? closureCapturesEnd(ga.asSlice()) : ((ga.len() > 2usize) ? 2usize : ga.len())
+        const outer = try self.types.internGenericArgs(ga.asSlice()[start..ga.len()])
+        _ = try self.pushPath(n.defId, outer, depth + 1u32)
+      },
+      TyKind.Dynamic => { return self.pushDyn(ty, false, depth) },
+      TyKind.Param | TyKind.Infer | TyKind.Error => { _ = try self.out.push('_') },
+      _ => { return self.types.formatTy(ty, self.interner, &mut self.out) },
+    }
+    return .Ok(true)
+  }
+}
+
+/// Maps the closures and coroutines of the crate to the closure or item around them.
+fn collectClosureParents(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  exprs: &[ast.ExprNode],
+) -> Result<HashMap<u32, DefId>, AllocError> {
+  var parents = HashMap<u32, DefId>.new(a)
+  const frs = &typeck.fnResults
+  for (var i: usize = 0; i < frs.slotCount(); i++) {
+    if (!frs.slotOccupied(i)) { continue }
+    const owner = DefId.local(*frs.slotKey(i))
+    const fr = frs.slotVal(i)
+    const cs = &fr.closureInfos
+    for (var ci: usize = 0; ci < cs.slotCount(); ci++) {
+      if (!cs.slotOccupied(ci)) { continue }
+      const c = cs.slotVal(ci)
+      const s = exprs[@cast<usize>(c.exprId)].span
+      var parent = owner
+      if (fr.asyncCoroutineDef.isValid()) { parent = fr.asyncCoroutineDef }
+      var best = 0xFFFFFFFFu32
+      for (var cj: usize = 0; cj < cs.slotCount(); cj++) {
+        if (!cs.slotOccupied(cj) || cj == ci) { continue }
+        const o = cs.slotVal(cj)
+        const os = exprs[@cast<usize>(o.exprId)].span
+        if (os.fileId == s.fileId && os.start <= s.start && s.end <= os.end && os.end - os.start > s.end - s.start
+          && os.end - os.start < best) {
+          best = os.end - os.start
+          parent = o.defId
+        }
+      }
+      _ = try parents.insert(c.defId.index, parent)
+    }
+    if (fr.asyncCoroutineDef.isValid()) { _ = try parents.insert(fr.asyncCoroutineDef.index, owner) }
+  }
+  return .Ok(parents)
+}
+
+/// Computes the names of the types that instances of `type_name` use.
+pub fn fillTypeNames(
+  a: AllocRef,
+  mono: &mut MonoCrate,
+  exprs: &[ast.ExprNode],
+  resMap: &res.ResMap,
+  externMeta: &[&CrateMetadata],
+  typeck: &mut CrateTypeckResult,
+  interner: &IdentInterner,
+  crateName: &[u8],
+) -> Result<bool, AllocError> {
+  if (mono.typeNameTys.isEmpty()) { return .Ok(true) }
+  const parents = try collectClosureParents(a, typeck, exprs)
+  var namer = TypeNamer {
+    .a = a,
+    .types = &mut typeck.types,
+    .traitEnv = &typeck.traitEnv,
+    .defs = resMap.defs.asSlice(),
+    .externMeta = externMeta,
+    .interner = interner,
+    .crateName = crateName,
+    .closureParents = &parents,
+    .out = ByteBuf.new(a),
+  }
+  for (var i: usize = 0; i < mono.typeNameTys.len(); i++) {
+    const ty = mono.typeNameTys.asSlice()[i]
+    if (mono.typeNames.contains(&ty)) { continue }
+    namer.out.clear()
+    _ = try namer.pushTy(ty, 0u32)
+    var old = try mono.typeNames.insert(ty, try namer.out.clone(a))
+    _ = &old
+  }
+  return .Ok(true)
+}

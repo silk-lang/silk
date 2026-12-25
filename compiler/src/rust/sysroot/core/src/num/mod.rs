@@ -1,5 +1,7 @@
 //! Numeric types, `NonZero*`, `Wrapping<T>`, `Saturating<T>`, and parsing/error types.
 
+#[doc(hidden)]
+pub mod niche_types;
 mod nonzero;
 pub mod parse_float;
 pub mod parse_int;
@@ -551,3 +553,28 @@ impl_from_prim_via!(
     (char, u32, u64),
     (char, u32, u128),
 );
+
+impl crate::convert::From<crate::convert::Infallible> for TryFromIntError {
+    fn from(never: crate::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
+macro_rules! bool_from_int {
+    ($($int:ty)*) => {$(
+        impl crate::convert::TryFrom<$int> for bool {
+            type Error = TryFromIntError;
+            #[inline]
+            fn try_from(i: $int) -> Result<bool, TryFromIntError> {
+                match i {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ if <$int>::MIN == 0 || i > 0 => Err(TryFromIntError(IntErrorKind::PosOverflow)),
+                    _ => Err(TryFromIntError(IntErrorKind::NegOverflow)),
+                }
+            }
+        }
+    )*};
+}
+
+bool_from_int! { u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize }

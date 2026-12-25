@@ -364,12 +364,14 @@ impl FusedIterator for Chars<'_> {}
 
 impl fmt::Debug for Chars<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Chars").field(&self.as_str()).finish()
+        f.write_str("Chars(")?;
+        f.debug_list().entries(self.clone()).finish()?;
+        f.write_str(")")
     }
 }
 
 /// An iterator over the `char`s of a string slice, and their positions.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CharIndices<'a> {
     front_offset: usize,
     iter: Chars<'a>,
@@ -424,6 +426,7 @@ impl FusedIterator for CharIndices<'_> {}
 
 /// An iterator over the bytes of a string slice.
 #[derive(Clone)]
+#[derive(Debug)]
 pub struct Bytes<'a> {
     iter: crate::slice::Iter<'a, u8>,
 }
@@ -450,7 +453,7 @@ impl ExactSizeIterator for Bytes<'_> {}
 impl FusedIterator for Bytes<'_> {}
 
 // --- Pattern Searching & Splitting ---
-
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchStep {
     Match(usize, usize),
     Reject(usize, usize),
@@ -507,7 +510,7 @@ pub trait Pattern<'a>: Sized {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CharSearcher<'a> {
     haystack: &'a str,
     finger: usize,
@@ -583,7 +586,7 @@ impl<'a> Pattern<'a> for char {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct StrSearcher<'a, 'b> {
     haystack: &'a str,
     needle: &'b str,
@@ -773,7 +776,7 @@ impl<'a, F: FnMut(char) -> bool> Pattern<'a> for F {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CharSliceSearcher<'a, 'b> {
     haystack: &'a str,
     finger: usize,
@@ -1303,6 +1306,7 @@ impl<'a> fmt::Debug for EscapeUnicode<'a> {
 }
 
 #[derive(Clone)]
+#[derive(Debug)]
 pub struct Lines<'a> {
     bytes: &'a [u8],
 }
@@ -1337,6 +1341,7 @@ impl<'a> Iterator for Lines<'a> {
 impl FusedIterator for Lines<'_> {}
 
 #[derive(Clone)]
+#[derive(Debug)]
 pub struct SplitWhitespace<'a> {
     s: &'a str,
 }
@@ -1384,6 +1389,7 @@ impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
 }
 
 #[derive(Clone)]
+#[derive(Debug)]
 pub struct SplitAsciiWhitespace<'a> {
     s: &'a str,
 }
