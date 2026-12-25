@@ -333,6 +333,8 @@ pub owned struct LayoutEngine {
   pub layouts: Vec<TyLayout>,
   pub cache: HashMap<TyId, LayoutId>,
   visiting: Vec<TyId>,
+  /// The type that the last `CycleDetected` or `SizeOverflow` is about.
+  pub failedTy: TyId,
   /// Field types (of all variants, in order) of ADT types whose declared fields name projections:
   /// the caller normalizes them, as this engine only substitutes.
   pub normFields: HashMap<TyId, Vec<TyId>>,
@@ -413,6 +415,46 @@ impl U128Val {
   }
 }
 
+/// The smallest range, which may wrap, with every value of `vals`; `whole`, from the lowest to the
+/// highest of them, if no gap between two of them is larger than the one it leaves.
+fn tightestRange(vals: &mut Vec<U128Val>, whole: WrappingRange, bytes: u8) -> WrappingRange {
+  const n = vals.len()
+  const one = U128Val.one()
+  if (whole.end.subWrap(whole.start, bytes).addWrap(one, bytes).equals(U128Val.fromU64(@cast<u64>(n)))) {
+    return whole
+  }
+  const sorted = vals.asMutSlice()
+  for (var i: usize = 0; i < n; i++) { sorted[i] = sorted[i].maskBytes(bytes) }
+  // Variants mostly come in order.
+  for (var i: usize = 1; i < n; i++) {
+    const v = sorted[i]
+    var k = i
+    while (k > 0usize && v.lt(sorted[k - 1usize])) {
+      sorted[k] = sorted[k - 1usize]
+      k -= 1usize
+    }
+    sorted[k] = v
+  }
+  var best = whole
+  var bestGap = whole.nicheCount(bytes)
+  for (var i: usize = 0; i < n; i++) {
+    const next = sorted[(i + 1usize == n) ? 0usize : i + 1usize]
+    const range = WrappingRange { .start = next, .end = sorted[i] }
+    const gap = range.nicheCount(bytes)
+    if (gap.gt(bestGap)) {
+      best = range
+      bestGap = gap
+    }
+  }
+  return best
+}
+
+/// Values taken out of a niche: the lowest one and the valid range with them.
+pub struct ReservedNiche {
+  pub first: U128Val,
+  pub range: WrappingRange,
+}
+
 impl WrappingRange {
   pub fn full(bytes: u8) -> WrappingRange {
     return WrappingRange {
@@ -448,17 +490,35 @@ impl WrappingRange {
     return self.end.addWrap(U128Val.one(), bytes)
   }
 
-  /// Returns the `k`-th niche value (0-based) for this range.
-  pub fn nthNiche(self: Self, k: u64, bytes: u8) -> U128Val {
-    return self.nicheStart(bytes).addWrap(U128Val.fromU64(k), bytes)
-  }
-
-  /// Consumes `count` niche values starting after `end`, returning the expanded valid range.
-  pub fn extendEnd(self: Self, count: u64, bytes: u8) -> WrappingRange {
-    return WrappingRange {
-      .start = self.start.maskBytes(bytes),
-      .end = self.end.addWrap(U128Val.fromU64(count), bytes),
+  /// This range with `count` more values, which must be available as niches, as rustc's
+  /// `Niche::reserve` picks them: on the side that is closer to zero (read as signed), so that one
+  /// value likely takes zero, unless that skips past zero.
+  pub fn reserve(self: Self, count: u64, bytes: u8) -> ReservedNiche {
+    const s = self.start.maskBytes(bytes)
+    const e = self.end.maskBytes(bytes)
+    const n = U128Val.fromU64(count)
+    const newStart = s.subWrap(n, bytes)
+    const newEnd = e.addWrap(n, bytes)
+    const growStart = ReservedNiche {
+      .first = newStart, .range = WrappingRange { .start = newStart, .end = e }
     }
+    const growEnd = ReservedNiche {
+      .first = e.addWrap(U128Val.one(), bytes), .range = WrappingRange { .start = s, .end = newEnd }
+    }
+    const zero = U128Val.zero()
+    const negS = zero.subWrap(s, bytes)
+    const negE = zero.subWrap(e, bytes)
+    const distS = s.lt(negS) ? s : negS
+    const distE = e.lt(negE) ? e : negE
+    const startIsNear = distS.le(distE)
+    if (s.isZero() || s.gt(e)) {
+      // Zero is taken.
+      const isBool = s.isZero() && e.equals(U128Val.one())
+      return (count == 1u64 && startIsNear && !isBool) ? growStart : growEnd
+    }
+    if (startIsNear) { return n.le(s) ? growStart : growEnd }
+    const passesZero = !newEnd.isZero() && newEnd.le(e)
+    return passesZero ? growStart : growEnd
   }
 }
 
@@ -1366,6 +1426,16 @@ fn smallestTagIntForDiscriminants(
 // ---------------------------------------------------------------------------
 // Core LayoutEngine implementation
 // ---------------------------------------------------------------------------
+pub const ISIZE_MAX_64: u64 = 0x7FFFFFFFFFFFFFFFu64
+
+/// The end of the valid range of a scalar of `bytes` bytes; `isize::MAX` is the target's.
+fn validEndFor(repr: ReprSpec, bytes: u8) -> U128Val {
+  if (bytes < 8u8 && repr.validEnd.equals(U128Val.fromU64(ISIZE_MAX_64))) {
+    return U128Val.fromU64(U128Val.maxForBytes(bytes).lo >> 1u64)
+  }
+  return repr.validEnd.maskBytes(bytes)
+}
+
 struct UnivariantResult {
   size: u64,
   align: u32,
@@ -1568,6 +1638,7 @@ impl LayoutEngine {
       .layouts = Vec<TyLayout>.new(a),
       .cache = HashMap<TyId, LayoutId>.new(a),
       .visiting = Vec<TyId>.new(a),
+      .failedTy = NO_TY,
       .normFields = HashMap<TyId, Vec<TyId>>.new(a),
       .normTails = HashMap<TyId, TyId>.new(a),
       .normalizing = Vec<TyId>.new(a),
@@ -1632,6 +1703,11 @@ impl LayoutEngine {
     return .Ok(id)
   }
 
+  /// Types must be smaller than this many bytes.
+  fn sizeBound(self: &Self) -> u64 {
+    return (self.ctarget.pointerLayout().size <= 4) ? (1u64 << 31) : (1u64 << 61)
+  }
+
   /// Computes (or retrieves cached) [`LayoutId`] for `ty`.
   pub fn layoutOf(
     self: &mut Self,
@@ -1650,6 +1726,7 @@ impl LayoutEngine {
       const vis = self.visiting.asSlice()
       for (var i: usize = 0; i < vis.len; i++) {
         if (vis[i] == ty) {
+          self.failedTy = ty
           return .Err(LayoutError.CycleDetected)
         }
       }
@@ -1657,9 +1734,16 @@ impl LayoutEngine {
     _ = try mapAlloc(self.visiting.push(ty))
     const res = self.computeLayoutUncached(types, adts, ty)
     _ = self.visiting.pop()
-    return match res {
-      .Ok(layout) => self.storeLayout(ty, layout),
-      .Err(e) => .Err(e),
+    match res {
+      .Ok(layout) => {
+        if (layout.size < self.sizeBound()) { return self.storeLayout(ty, layout) }
+        self.failedTy = ty
+        return .Err(LayoutError.SizeOverflow)
+      },
+      .Err(e) => {
+        if (e == LayoutError.SizeOverflow && self.failedTy == NO_TY) { self.failedTy = ty }
+        return .Err(e)
+      },
     }
   }
 
@@ -2216,7 +2300,7 @@ impl LayoutEngine {
       if (repr.validRangeActive && !repr.noNiches) {
         match abi {
           AbiSpec.Scalar(sc) => {
-            const clampedEnd = repr.validEnd.maskBytes(sc.size)
+            const clampedEnd = validEndFor(repr, sc.size)
             const newSc = ScalarSpec {
               .kind = sc.kind,
               .size = sc.size,
@@ -2230,7 +2314,7 @@ impl LayoutEngine {
             niche = makeNicheFromScalar(0u64, newSc)
           },
           AbiSpec.ScalarPair { a, b } => {
-            const clampedEnd = repr.validEnd.maskBytes(a.size)
+            const clampedEnd = validEndFor(repr, a.size)
             const newA = ScalarSpec {
               .kind = a.kind,
               .size = a.size,
@@ -2710,6 +2794,7 @@ impl LayoutEngine {
     var varDiscrLo = try mapAlloc(Vec<u64>.withCapacity(self._alloc, vCount))
     var varDiscrHi = try mapAlloc(Vec<u64>.withCapacity(self._alloc, vCount))
     var anyFields = false
+    var hasExplicitDiscr = false
 
     var nextDiscrLo: u64 = 0u64
     var nextDiscrHi: u64 = 0u64
@@ -2717,6 +2802,7 @@ impl LayoutEngine {
     for (var vi: usize = 0; vi < vCount; vi++) {
       const v = &def.variants.asSlice()[vi]
       if (v.hasExplicitDiscr) {
+        hasExplicitDiscr = true
         nextDiscrLo = v.discrLo
         nextDiscrHi = v.discrHi
       }
@@ -2739,17 +2825,27 @@ impl LayoutEngine {
 
     const explicitRepr = repr.isC || repr.intRepr != ReprIntKind.None
 
+    // The variants of `#[repr(u8)]` are C structs that begin with the tag.
+    var prefixSize: u64 = 0u64
+    var prefixAlign: u32 = 1u32
+    if (!repr.isC && anyFields) {
+      if let .Some(tag) = intReprLayout(repr.intRepr, &self.ctarget) {
+        prefixSize = @cast<u64>(tag.size)
+        prefixAlign = scalarIntAlign(tag.size, &self.ctarget)
+      }
+    }
     var varLayouts = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, vCount))
+    var varAbis = try mapAlloc(Vec<AbiSpec>.withCapacity(self._alloc, vCount))
     for (var vi: usize = 0; vi < vCount; vi++) {
       var offs = Vec<u64>.new(self._alloc)
       var ft = Vec<TyId>.new(self._alloc)
       var mo = Vec<u32>.new(self._alloc)
-      const varRepr = repr.isC ? ReprSpec.reprC() : ReprSpec.rustDefault()
+      const varRepr = explicitRepr ? ReprSpec.reprC() : ReprSpec.rustDefault()
       const res = try self.computeUnivariant(
         subVarFieldTys.asSlice()[vi].asSlice(),
         varRepr,
-        0u64,
-        1u32,
+        prefixSize,
+        prefixAlign,
         types,
         adts,
         &mut offs,
@@ -2759,6 +2855,7 @@ impl LayoutEngine {
       if (res.isUnsized) {
         return .Err(LayoutError.InvalidType)
       }
+      _ = try mapAlloc(varAbis.push(res.abi))
       _ = try mapAlloc(varLayouts.push(VariantLayout {
         .variantIdx = @cast<u32>(vi),
         .size = res.size,
@@ -2778,14 +2875,18 @@ impl LayoutEngine {
       return self.computeExplicitReprEnum(ty, repr, varLayouts, anyFields)
     }
 
-    var inhabited = try mapAlloc(Vec<usize>.withCapacity(self._alloc, vCount))
+    // The variants that take part in the layout: an uninhabited one does only if it has data.
+    var present = try mapAlloc(Vec<usize>.withCapacity(self._alloc, vCount))
+    var anyInhabited = false
     for (var vi: usize = 0; vi < vCount; vi++) {
-      if (!varLayouts.asSlice()[vi].isUninhabited) {
-        _ = try mapAlloc(inhabited.push(vi))
+      const vl = &varLayouts.asSlice()[vi]
+      if (!vl.isUninhabited) { anyInhabited = true }
+      if (!vl.isUninhabited || vl.size > 0u64) {
+        _ = try mapAlloc(present.push(vi))
       }
     }
 
-    if (inhabited.len() == 0) {
+    if (present.len() == 0) {
       return .Ok(TyLayout {
         .ty = ty,
         .size = 0u64,
@@ -2799,8 +2900,8 @@ impl LayoutEngine {
       })
     }
 
-    if (inhabited.len() == 1) {
-      const onlyIdx = inhabited.asSlice()[0]
+    if (present.len() == 1) {
+      const onlyIdx = present.asSlice()[0]
       const vOnly = &varLayouts.asSlice()[onlyIdx]
       const finalAlign = maxU32(vOnly.align, repr.explicitAlign)
       const finalSize = try alignUpChecked(vOnly.size, finalAlign)
@@ -2831,30 +2932,26 @@ impl LayoutEngine {
       return .Ok(singleRes)
     }
 
-    var datafulIdx: usize = ~0usize
     var datafulCount: usize = 0
-    var zstCount: usize = 0
     var maxZstAlign: u32 = 1u32
-    for (var k: usize = 0; k < inhabited.len(); k++) {
-      const vi = inhabited.asSlice()[k]
+    for (var k: usize = 0; k < present.len(); k++) {
+      const vi = present.asSlice()[k]
       const vl = &varLayouts.asSlice()[vi]
       if (vl.size > 0u64) {
         datafulCount += 1
-        datafulIdx = vi
       } else {
-        zstCount += 1
         maxZstAlign = maxU32(maxZstAlign, vl.align)
       }
     }
 
     // Subcase A: Fieldless / all-ZST `#[repr(Rust)]` enum
     if (datafulCount == 0) {
-      var minLo = varDiscrLo.asSlice()[inhabited.asSlice()[0]]
-      var minHi = varDiscrHi.asSlice()[inhabited.asSlice()[0]]
+      var minLo = varDiscrLo.asSlice()[present.asSlice()[0]]
+      var minHi = varDiscrHi.asSlice()[present.asSlice()[0]]
       var maxLo = minLo
       var maxHi = minHi
-      for (var k: usize = 1; k < inhabited.len(); k++) {
-        const vi = inhabited.asSlice()[k]
+      for (var k: usize = 1; k < present.len(); k++) {
+        const vi = present.asSlice()[k]
         const dLo = varDiscrLo.asSlice()[vi]
         const dHi = varDiscrHi.asSlice()[vi]
         if (cmpI128(dLo, dHi, minLo, minHi) < 0) {
@@ -2866,14 +2963,20 @@ impl LayoutEngine {
           maxHi = dHi
         }
       }
-      const tagSc = smallestTagIntForDiscriminants(minLo, minHi, maxLo, maxHi, true)
+      var tagSc = smallestTagIntForDiscriminants(minLo, minHi, maxLo, maxHi, true)
+      var tags = try mapAlloc(Vec<U128Val>.withCapacity(self._alloc, present.len()))
+      for (var k: usize = 0; k < present.len(); k++) {
+        const vi = present.asSlice()[k]
+        _ = try mapAlloc(tags.push(U128Val.fromParts(varDiscrLo.asSlice()[vi], varDiscrHi.asSlice()[vi])))
+      }
+      tagSc.validRange = tightestRange(&mut tags, tagSc.validRange, tagSc.size)
       const tagAlign = scalarIntAlign(tagSc.size, &self.ctarget)
       const enumAlign = maxU32(maxU32(tagAlign, maxZstAlign), repr.explicitAlign)
       const enumSize = try alignUpChecked(@cast<u64>(tagSc.size), enumAlign)
 
-      var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, inhabited.len()))
-      for (var k: usize = 0; k < inhabited.len(); k++) {
-        const vi = inhabited.asSlice()[k]
+      var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, present.len()))
+      for (var k: usize = 0; k < present.len(); k++) {
+        const vi = present.asSlice()[k]
         const cloned = try cloneFieldsShape(self._alloc, &varLayouts.asSlice()[vi].fields)
         _ = try mapAlloc(outVars.push(VariantLayout {
           .variantIdx = @cast<u32>(vi),
@@ -2917,181 +3020,254 @@ impl LayoutEngine {
       })
     }
 
-    // Subcase B: Single non-ZST variant + ZST variants -> Tagless Niche Optimization!
-    if (datafulCount == 1 && zstCount >= 1) {
-      const dv = &varLayouts.asSlice()[datafulIdx]
-      match dv.niche {
-        .Some(ni) => {
-          const needed = U128Val.fromU64(@cast<u64>(zstCount))
-          if (ni.nicheCount.ge(needed)) {
-            const enumAlign = maxU32(maxU32(dv.align, maxZstAlign), repr.explicitAlign)
-            const enumSize = try alignUpChecked(dv.size, enumAlign)
-            const updatedRange = ni.validRange.extendEnd(@cast<u64>(zstCount), ni.scalarSize)
-            const updatedScalar = ScalarSpec {
-              .kind = ScalarValueKind.Int,
-              .size = ni.scalarSize,
-              .isSigned = false,
-              .validRange = updatedRange,
-            }
-            const remainingNiche = makeNicheFromScalar(ni.offset, updatedScalar)
-
-            const dvTys = subVarFieldTys.asSlice()[datafulIdx].asSlice()
-            const dvLayout = try self.computeTupleOrStructLayout(ty, dvTys, ReprSpec.rustDefault(), types, adts)
-            var outerAbi = AbiSpec.Aggregate { .sized = true }
-            if (enumSize == dv.size && enumAlign == dv.align) {
-              match dvLayout.abi {
-                AbiSpec.Scalar(sc) => {
-                  outerAbi = AbiSpec.Scalar(ScalarSpec {
-                    .kind = sc.kind,
-                    .size = sc.size,
-                    .isSigned = sc.isSigned,
-                    .validRange = updatedRange,
-                  })
-                },
-                AbiSpec.ScalarPair { a, b } => {
-                  if (ni.offset == 0u64) {
-                    const newA = ScalarSpec {
-                      .kind = a.kind,
-                      .size = a.size,
-                      .isSigned = a.isSigned,
-                      .validRange = updatedRange,
-                    }
-                    outerAbi = AbiSpec.ScalarPair { .a = newA, .b = b }
-                  } else {
-                    const newB = ScalarSpec {
-                      .kind = b.kind,
-                      .size = b.size,
-                      .isSigned = b.isSigned,
-                      .validRange = updatedRange,
-                    }
-                    outerAbi = AbiSpec.ScalarPair { .a = a, .b = newB }
-                  }
-                },
-                _ => {},
-              }
-            }
-
-            var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, inhabited.len()))
-            var zstOrdinal: u64 = 0u64
-            for (var k: usize = 0; k < inhabited.len(); k++) {
-              const vi = inhabited.asSlice()[k]
-              const cloned = try cloneFieldsShape(self._alloc, &varLayouts.asSlice()[vi].fields)
-              if (vi == datafulIdx) {
-                _ = try mapAlloc(outVars.push(VariantLayout {
-                  .variantIdx = @cast<u32>(vi),
-                  .size = enumSize,
-                  .align = enumAlign,
-                  .isUninhabited = false,
-                  .discrLo = varDiscrLo.asSlice()[vi],
-                  .discrHi = varDiscrHi.asSlice()[vi],
-                  .discrSigned = false,
-                  .physTagLo = 0u64,
-                  .physTagHi = 0u64,
-                  .fields = cloned,
-                  .niche = Option<NicheInfo>.None,
-                }))
-              } else {
-                const tagVal = ni.validRange.nthNiche(zstOrdinal, ni.scalarSize)
-                zstOrdinal += 1u64
-                _ = try mapAlloc(outVars.push(VariantLayout {
-                  .variantIdx = @cast<u32>(vi),
-                  .size = enumSize,
-                  .align = enumAlign,
-                  .isUninhabited = false,
-                  .discrLo = varDiscrLo.asSlice()[vi],
-                  .discrHi = varDiscrHi.asSlice()[vi],
-                  .discrSigned = false,
-                  .physTagLo = tagVal.lo,
-                  .physTagHi = tagVal.hi,
-                  .fields = cloned,
-                  .niche = Option<NicheInfo>.None,
-                }))
-              }
-            }
-
-            const clonedMainFields = try cloneFieldsShape(self._alloc, &dv.fields)
-            return .Ok(TyLayout {
-              .ty = ty,
-              .size = enumSize,
-              .align = enumAlign,
-              .abi = outerAbi,
-              .variants = VariantsLayout.Multiple {
-                .tagEncoding = TagEncodingKind.Niche,
-                .tagOffset = ni.offset,
-                .tagSize = ni.scalarSize,
-                .tagSigned = false,
-                .untaggedVariant = @cast<u32>(datafulIdx),
-                .nicheRange = ni.validRange,
-                .nicheStart = ni.nicheStart,
-                .nicheCount = ni.nicheCount,
-                .variants = outVars,
-              },
-              .fields = clonedMainFields,
-              .niche = remainingNiche,
-              .isUnsized = false,
-              .isUninhabited = false,
-            })
-          }
-        },
-        .None => {},
+    // rustc's `layout_of_enum`: the smaller of the tagged layout and the one that keeps the tag in
+    // a niche of the largest variant; for equal sizes the one that leaves the larger niche.
+    var tagged = try self.computeTaggedEnumLayout(
+      ty, repr, present.asSlice(), varLayouts.asSlice(), subVarFieldTys.asSlice(), anyInhabited, types, adts
+    )
+    if (!hasExplicitDiscr) {
+      if let .Some(nl) = try self.computeNicheEnumLayout(
+        ty, repr, present.asSlice(), varLayouts.asSlice(), varAbis.asSlice(), anyInhabited
+      ) {
+        if (tagged.size > nl.size || (tagged.size == nl.size && nicheAvail(tagged.niche).lt(nicheAvail(nl.niche)))) {
+          return .Ok(nl)
+        }
       }
     }
+    return .Ok(tagged)
+  }
 
-    // Subcase C: Tagged multi-variant `#[repr(Rust)]` layout
-    const maxTag = @cast<u64>(inhabited.len() - 1)
-    const tagSc = smallestTagIntForDiscriminants(0u64, 0u64, maxTag, 0u64, false)
-    const tagBytes = @cast<u64>(tagSc.size)
-    const tagAlign = scalarIntAlign(tagSc.size, &self.ctarget)
+  /// The layout of a `#[repr(Rust)]` enum whose tag is a niche of the largest variant, if every
+  /// other variant fits before or after the niche.
+  fn computeNicheEnumLayout(
+    self: &mut Self,
+    ty: TyId,
+    repr: ReprSpec,
+    present: &[usize],
+    varLayouts: &[VariantLayout],
+    varAbis: &[AbiSpec],
+    anyInhabited: bool,
+  ) -> Result<Option<TyLayout>, LayoutError> {
+    const vs = varLayouts
+    var largest = present[0]
+    var align = repr.explicitAlign
+    for (var k: usize = 0; k < present.len; k++) {
+      const vl = &vs[present[k]]
+      if (vl.size >= vs[largest].size) { largest = present[k] }
+      align = maxU32(align, vl.align)
+    }
+    const main = &vs[largest]
+    const ni = match main.niche {
+      .Some(n) => n,
+      .None => { return .Ok(.None) },
+    }
+    // Every index from the first to the last of the other variants has a tag.
+    var first: usize = ~0usize
+    var last: usize = 0
+    var othersEmpty = true
+    for (var k: usize = 0; k < present.len; k++) {
+      const vi = present[k]
+      if (vi == largest) { continue }
+      if (first == ~0usize) { first = vi }
+      last = vi
+      if (vs[vi].size > 0u64) { othersEmpty = false }
+    }
+    const count = @cast<u64>(last - first + 1)
+    if (ni.nicheCount.lt(U128Val.fromU64(count))) { return .Ok(.None) }
+    const res = ni.validRange.reserve(count, ni.scalarSize)
+    const size = try alignUpChecked(main.size, align)
 
-    var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, inhabited.len()))
-    var maxSize: u64 = tagBytes
-    var maxAlign: u32 = maxU32(tagAlign, repr.explicitAlign)
-
-    for (var k: usize = 0; k < inhabited.len(); k++) {
-      const vi = inhabited.asSlice()[k]
-      var offs = Vec<u64>.new(self._alloc)
-      var ft = Vec<TyId>.new(self._alloc)
-      var mo = Vec<u32>.new(self._alloc)
-      const res = try self.computeUnivariant(
-        subVarFieldTys.asSlice()[vi].asSlice(),
-        ReprSpec.rustDefault(),
-        tagBytes,
-        tagAlign,
-        types,
-        adts,
-        &mut offs,
-        &mut ft,
-        &mut mo
-      )
-      maxSize = maxU64(maxSize, res.size)
-      maxAlign = maxU32(maxAlign, res.align)
+    var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, present.len))
+    for (var k: usize = 0; k < present.len; k++) {
+      const vi = present[k]
+      const vl = &vs[vi]
+      var fields = try cloneFieldsShape(self._alloc, &vl.fields)
+      if (vi != largest && vl.size > ni.offset) {
+        const start = try alignUpChecked(ni.offset + @cast<u64>(ni.scalarSize), vl.align)
+        if (start + vl.size > size) { return .Ok(.None) }
+        match &mut fields {
+          .Arbitrary { offsets, .. } => {
+            for (var fi: usize = 0; fi < offsets.len(); fi++) { offsets.asMutSlice()[fi] += start }
+          },
+          _ => {},
+        }
+      }
+      const tag = (vi == largest)
+      ? U128Val.zero()
+      : res.first.addWrap(U128Val.fromU64(@cast<u64>(vi - first)), ni.scalarSize)
       _ = try mapAlloc(outVars.push(VariantLayout {
         .variantIdx = @cast<u32>(vi),
-        .size = res.size,
-        .align = res.align,
-        .isUninhabited = false,
-        .discrLo = varDiscrLo.asSlice()[vi],
-        .discrHi = varDiscrHi.asSlice()[vi],
+        .size = size,
+        .align = align,
+        .isUninhabited = vl.isUninhabited,
+        .discrLo = vl.discrLo,
+        .discrHi = vl.discrHi,
         .discrSigned = false,
-        .physTagLo = @cast<u64>(k),
-        .physTagHi = 0u64,
-        .fields = FieldsShape.Arbitrary { .offsets = offs, .fieldTypes = ft, .memoryOrder = mo },
+        .physTagLo = tag.lo,
+        .physTagHi = tag.hi,
+        .fields = fields,
         .niche = Option<NicheInfo>.None,
       }))
     }
 
-    const enumSize = try alignUpChecked(maxSize, maxAlign)
-    const niche = makeNicheFromScalar(0u64, tagSc)
+    const tagScalar = ScalarSpec {
+      .kind = ScalarValueKind.Int, .size = ni.scalarSize, .isSigned = false, .validRange = res.range
+    }
+    var abi = AbiSpec.Aggregate { .sized = true }
+    if (othersEmpty && size == main.size && align == main.align) {
+      abi = match varAbis[largest] {
+        AbiSpec.Scalar(sc) => AbiSpec.Scalar(ScalarSpec {
+          .kind = sc.kind, .size = sc.size, .isSigned = sc.isSigned, .validRange = res.range
+        }),
+        AbiSpec.ScalarPair { a, b } => (ni.offset == 0u64)
+        ? AbiSpec.ScalarPair {
+          .a = ScalarSpec { .kind = a.kind, .size = a.size, .isSigned = a.isSigned, .validRange = res.range },
+          .b = b,
+        }
+        : AbiSpec.ScalarPair {
+          .a = a,
+          .b = ScalarSpec { .kind = b.kind, .size = b.size, .isSigned = b.isSigned, .validRange = res.range },
+        },
+        _ => AbiSpec.Aggregate { .sized = true },
+      }
+    }
+    return .Ok(.Some(TyLayout {
+      .ty = ty,
+      .size = size,
+      .align = align,
+      .abi = abi,
+      .variants = VariantsLayout.Multiple {
+        .tagEncoding = TagEncodingKind.Niche,
+        .tagOffset = ni.offset,
+        .tagSize = ni.scalarSize,
+        .tagSigned = false,
+        .untaggedVariant = @cast<u32>(largest),
+        .nicheRange = ni.validRange,
+        .nicheStart = ni.nicheStart,
+        .nicheCount = ni.nicheCount,
+        .variants = outVars,
+      },
+      .fields = try cloneFieldsShape(self._alloc, &main.fields),
+      .niche = makeNicheFromScalar(ni.offset, tagScalar),
+      .isUnsized = false,
+      .isUninhabited = !anyInhabited,
+    }))
+  }
+
+  /// The layout of a `#[repr(Rust)]` enum that begins with a tag, which holds the discriminant.
+  fn computeTaggedEnumLayout(
+    self: &mut Self,
+    ty: TyId,
+    repr: ReprSpec,
+    present: &[usize],
+    varLayouts: &[VariantLayout],
+    fieldTys: &[Vec<TyId>],
+    anyInhabited: bool,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+  ) -> Result<TyLayout, LayoutError> {
+    var minLo: u64 = 0u64
+    var minHi: u64 = 0u64
+    var maxLo: u64 = 0u64
+    var maxHi: u64 = 0u64
+    var seen = false
+    var tags = try mapAlloc(Vec<U128Val>.withCapacity(self._alloc, present.len))
+    for (var k: usize = 0; k < present.len; k++) {
+      const vl = &varLayouts[present[k]]
+      if (vl.isUninhabited) { continue }
+      _ = try mapAlloc(tags.push(U128Val.fromParts(vl.discrLo, vl.discrHi)))
+      if (!seen || cmpI128(vl.discrLo, vl.discrHi, minLo, minHi) < 0) {
+        minLo = vl.discrLo
+        minHi = vl.discrHi
+      }
+      if (!seen || cmpI128(vl.discrLo, vl.discrHi, maxLo, maxHi) > 0) {
+        maxLo = vl.discrLo
+        maxHi = vl.discrHi
+      }
+      seen = true
+    }
+    var tagSc = smallestTagIntForDiscriminants(minLo, minHi, maxLo, maxHi, true)
+    const minBytes = @cast<u64>(tagSc.size)
+    const tagAlign = scalarIntAlign(tagSc.size, &self.ctarget)
+
+    var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, present.len))
+    var maxSize: u64 = 0u64
+    var align: u32 = maxU32(tagAlign, repr.explicitAlign)
+    // The lowest alignment of the first field after the tag, which the tag may grow to.
+    var startAlign: u32 = 256u32
+    for (var k: usize = 0; k < present.len; k++) {
+      const vi = present[k]
+      var offs = Vec<u64>.new(self._alloc)
+      var ft = Vec<TyId>.new(self._alloc)
+      var mo = Vec<u32>.new(self._alloc)
+      const res = try self.computeUnivariant(
+        fieldTys[vi].asSlice(), ReprSpec.rustDefault(), minBytes, tagAlign, types, adts, &mut offs, &mut ft, &mut mo
+      )
+      for (var m: usize = 0; m < mo.len(); m++) {
+        const fTy = ft.asSlice()[@cast<usize>(mo.asSlice()[m])]
+        const fLid = try self.layoutOf(types, adts, fTy)
+        const fl = self.get(fLid)
+        if (fl.size > 0u64 || fl.align > 1u32) {
+          startAlign = minU32(startAlign, fl.align)
+          break
+        }
+      }
+      maxSize = maxU64(maxSize, res.size)
+      align = maxU32(align, res.align)
+      _ = try mapAlloc(outVars.push(VariantLayout {
+        .variantIdx = @cast<u32>(vi),
+        .size = maxU64(res.size, minBytes),
+        .align = res.align,
+        .isUninhabited = varLayouts[vi].isUninhabited,
+        .discrLo = varLayouts[vi].discrLo,
+        .discrHi = varLayouts[vi].discrHi,
+        .discrSigned = tagSc.isSigned,
+        .physTagLo = varLayouts[vi].discrLo,
+        .physTagHi = varLayouts[vi].discrHi,
+        .fields = FieldsShape.Arbitrary { .offsets = offs, .fieldTypes = ft, .memoryOrder = mo },
+        .niche = Option<NicheInfo>.None,
+      }))
+    }
+    const size = try alignUpChecked(maxU64(maxSize, minBytes), align)
+
+    // A tag as wide as the space before the first field needs no padding and has more niches.
+    const wide = @cast<u64>(startAlign)
+    if (wide > minBytes && wide <= 16u64 && scalarIntAlign(@cast<u8>(wide), &self.ctarget) == startAlign) {
+      for (var k: usize = 0; k < outVars.len(); k++) {
+        const v = &mut outVars.asMutSlice()[k]
+        match &mut v.fields {
+          .Arbitrary { offsets, .. } => {
+            for (var fi: usize = 0; fi < offsets.len(); fi++) {
+              if (offsets.asSlice()[fi] <= minBytes) { offsets.asMutSlice()[fi] = wide }
+            }
+          },
+          _ => {},
+        }
+        if (v.size <= minBytes) { v.size = wide }
+      }
+      const bytes = @cast<u8>(wide)
+      tagSc = ScalarSpec {
+        .kind = tagSc.kind,
+        .size = bytes,
+        .isSigned = tagSc.isSigned,
+        .validRange = WrappingRange {
+          .start = U128Val.fromParts(minLo, minHi).maskBytes(bytes),
+          .end = U128Val.fromParts(maxLo, maxHi).maskBytes(bytes),
+        },
+      }
+    }
+
+    if (seen) { tagSc.validRange = tightestRange(&mut tags, tagSc.validRange, tagSc.size) }
     return .Ok(TyLayout {
       .ty = ty,
-      .size = enumSize,
-      .align = maxAlign,
+      .size = size,
+      .align = align,
       .abi = AbiSpec.Aggregate { .sized = true },
       .variants = VariantsLayout.Multiple {
         .tagEncoding = TagEncodingKind.Direct,
         .tagOffset = 0u64,
         .tagSize = tagSc.size,
-        .tagSigned = false,
+        .tagSigned = tagSc.isSigned,
         .untaggedVariant = 0u32,
         .nicheRange = tagSc.validRange,
         .nicheStart = U128Val.zero(),
@@ -3099,9 +3275,9 @@ impl LayoutEngine {
         .variants = outVars,
       },
       .fields = FieldsShape.Primitive,
-      .niche = niche,
+      .niche = makeNicheFromScalar(0u64, tagSc),
       .isUnsized = false,
-      .isUninhabited = false,
+      .isUninhabited = !anyInhabited,
     })
   }
 
@@ -3153,10 +3329,15 @@ impl LayoutEngine {
         }
       }
     }
-    tagSc.validRange = WrappingRange {
+    var tags = try mapAlloc(Vec<U128Val>.withCapacity(self._alloc, vCount))
+    for (var vi: usize = 0; vi < vCount; vi++) {
+      _ = try mapAlloc(tags.push(U128Val.fromParts(vs[vi].discrLo, vs[vi].discrHi)))
+    }
+    const whole = WrappingRange {
       .start = U128Val.fromParts(minLo, minHi).maskBytes(tagSc.size),
       .end = U128Val.fromParts(maxLo, maxHi).maskBytes(tagSc.size),
     }
+    tagSc.validRange = tightestRange(&mut tags, whole, tagSc.size)
     const tagBytes = @cast<u64>(tagSc.size)
     const tagAlign = scalarIntAlign(tagSc.size, &self.ctarget)
 
@@ -3220,7 +3401,7 @@ impl LayoutEngine {
     var maxCombinedSize: u64 = tagBytes
     const cUnionStart = try alignUpChecked(tagBytes, maxVarAlign)
     for (var vi: usize = 0; vi < vCount; vi++) {
-      const payloadStart = repr.isC ? cUnionStart : try alignUpChecked(tagBytes, vs[vi].align)
+      const payloadStart = repr.isC ? cUnionStart : 0u64
       var offs = Vec<u64>.new(self._alloc)
       var ft = Vec<TyId>.new(self._alloc)
       var mo = Vec<u32>.new(self._alloc)

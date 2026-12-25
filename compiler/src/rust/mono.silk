@@ -4,6 +4,7 @@ import rust.ast as ast
 import rust.const_eval as ce
 import rust.diag { DiagBag, DiagCode }
 import rust.layout { AdtKind, AdtRegistry, LayoutEngine, LayoutError, LayoutId }
+import rust.macro_expand { DEFAULT_RECURSION_LIMIT }
 import rust.metadata as meta
 import rust.metadata { CrateMetadata, DefKind }
 import rust.mir {
@@ -44,6 +45,7 @@ import rust.resolve { ResMap, Resolver }
 import rust.span { IdentInterner, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, SymbolId }
 import rust.token as token
 import rust.token { TokenArena, TokenKind, TokenStream, TtKind }
+import rust.traits as traits
 import rust.traits {
   BuiltinTraitKind,
   CtorRef,
@@ -75,6 +77,7 @@ import rust.types {
   GenericArgKind,
   InferTyKind,
   GenericArgs,
+  MAX_TY_DEPTH,
   Mutability,
   NO_CRATE,
   NO_DEF_INDEX,
@@ -112,7 +115,7 @@ pub const VRMIR_MAGIC: u32 = 0x314D5256u32 ^ 0x10101010u32 // "FRV1" -> 0x215D42
 /// Format version of `.vrmir` blobs; part of the sysroot cache key, so it also changes when the
 /// code of cached libraries changes ABI or meaning (3: `#[track_caller]` bodies take a `Location`;
 /// 4-7: fixes to how patterns and `let` lower, 8: Rust field order and aggregate clone shims).
-pub const VRMIR_VERSION: u32 = 9u32
+pub const VRMIR_VERSION: u32 = 10u32
 
 /// Classification of one monomorphized codegen item.
 pub enum MonoItemKind : u8 {
@@ -212,6 +215,10 @@ pub owned struct MonoInstance {
   pub mayUnwind: bool,
   /// Some cleanup edge of the body can be taken, so lowering keeps its unwind cleanup frame.
   pub needsUnwindFrame: bool,
+  /// The instance that first used this one, or `NO_MONO_ID` for a root.
+  parent: u32,
+  /// How many instances of the same definition are among this one's `parent`s.
+  sameDefDepth: u32,
 }
 
 /// One concrete `(ConcreteTy, Trait)` vtable instance matching `VtableLayout` slot order.
@@ -224,6 +231,8 @@ pub owned struct VtableInstance {
   pub symbol: ByteBuf,
   pub dropGlueMonoId: u32,
   pub methodMonoIds: Vec<u32>,
+  /// The vtables the slots after the methods point to (see `TraitEnv.vtableSupers`).
+  pub superVtableIds: Vec<u32>,
   pub size: u64,
   pub align: u32,
   pub cguIdx: u32,
@@ -309,6 +318,7 @@ struct PendingVtable {
   concreteTy: TyId,
   traitDef: DefId,
   traitArgs: GenericArgs,
+  user: u32,
 }
 
 /// A constant with generic arguments, used by the instance of an external body.
@@ -353,6 +363,14 @@ pub owned struct MonoCrate {
   pub typeNameTys: Vec<TyId>,
   pub typeNames: HashMap<TyId, ByteBuf>,
   pendingVtables: Vec<PendingVtable>,
+  /// `#![recursion_limit]` bounds how often a definition is instantiated within itself.
+  pub recursionLimit: u32,
+  /// The instance being expanded, and where in it the instances it uses are named.
+  curInstance: u32,
+  curSpan: Span,
+  /// The first instance beyond `recursionLimit`.
+  tooDeepInstance: u32,
+  tooDeepSpan: Span,
 }
 
 /// Table-of-contents entry inside a `.vrmir` external MIR archive.
@@ -1170,7 +1188,7 @@ fn eraseRegionsTyDepth(
   ty: TyId,
   depth: u32,
 ) -> Result<TyId, AllocError> {
-  if (ty == NO_TY || depth > 128u32) {
+  if (ty == NO_TY || depth > MAX_TY_DEPTH) {
     return .Ok(ty)
   }
   // Nothing to erase, and the walk below could not reach its depth limit.
@@ -1279,7 +1297,7 @@ fn eraseRegionsArgsDepth(
   args: GenericArgs,
   depth: u32,
 ) -> Result<GenericArgs, AllocError> {
-  if (args.isEmpty() || depth > 128u32) {
+  if (args.isEmpty() || depth > MAX_TY_DEPTH) {
     return .Ok(GenericArgs.empty())
   }
   if ((types.argsFlags(args) & TY_FLAG_ERASABLE) == 0u8) {
@@ -1320,7 +1338,7 @@ fn eraseRegionsArgsDepth(
 }
 
 fn tyHasOpaqueDepth(types: &TypeArena, ty: TyId, depth: u32) -> bool {
-  if (ty == NO_TY || depth > 64u32 || (types.tyFlags(ty) & TY_FLAG_OPAQUE) == 0u8) {
+  if (ty == NO_TY || depth > MAX_TY_DEPTH || (types.tyFlags(ty) & TY_FLAG_OPAQUE) == 0u8) {
     return false
   }
   const n = types.node(ty)
@@ -1459,7 +1477,7 @@ fn revealOpaquesArgsDepth(
   args: GenericArgs,
   depth: u32,
 ) -> Result<GenericArgs, AllocError> {
-  if (args.isEmpty() || depth > 64u32) {
+  if (args.isEmpty() || depth > MAX_TY_DEPTH) {
     return .Ok(args)
   }
   const slCopy = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(args))
@@ -1487,7 +1505,7 @@ fn revealOpaquesTyDepth(
   ty: TyId,
   depth: u32,
 ) -> Result<TyId, AllocError> {
-  if (ty == NO_TY || depth > 64u32) {
+  if (ty == NO_TY || depth > MAX_TY_DEPTH) {
     return .Ok(ty)
   }
   const n = *types.node(ty)
@@ -1685,7 +1703,7 @@ pub fn isIgnorableZstTy(types: &TypeArena, ty: TyId) -> bool {
   return false
 }
 
-const MAX_LAYOUT_DEPTH: u32 = 128u32
+const MAX_LAYOUT_DEPTH: u32 = 512u32
 
 fn orAllocFailed<T>(r: Result<T, AllocError>) -> Result<T, LayoutError> {
   return match r {
@@ -1721,7 +1739,9 @@ pub fn ensureLayout(
   if (ty == NO_TY) {
     return .Err(LayoutError.InvalidType)
   }
+  if (depth == 0u32) { layouts.failedTy = NO_TY }
   if (depth > MAX_LAYOUT_DEPTH) {
+    layouts.failedTy = ty
     return .Err(LayoutError.CycleDetected)
   }
   match layouts.layoutOf(types, adts, ty) {
@@ -1753,7 +1773,10 @@ pub fn ensureLayout(
     TyKind.Adt | TyKind.Coroutine => {
       const active = layouts.normalizing.asSlice()
       for (var i: usize = 0; i < active.len; i++) {
-        if (active[i] == ty) { return .Err(LayoutError.CycleDetected) }
+        if (active[i] == ty) {
+          layouts.failedTy = ty
+          return .Err(LayoutError.CycleDetected)
+        }
       }
       const def = match adts.get(tn.defId) {
         .Some(d) => d,
@@ -1841,7 +1864,7 @@ fn hashTyCanonicalDepth(
   ty: TyId,
   depth: u32,
 ) {
-  if (ty == NO_TY || depth > 96u32) {
+  if (ty == NO_TY || depth > MAX_TY_DEPTH) {
     s.appendByte(0xFFu8)
     return
   }
@@ -2658,7 +2681,11 @@ pub fn ensureTraitCallSelfArg(
   }
   const expectedWithSelf = 1usize + traitExplicitCnt + fnOwnCnt
   const curGa = types.genericArgsSlice(effArgs)
-  if (curGa.len >= expectedWithSelf) {
+  var curCount: usize = 0
+  for (var i: usize = 0; i < curGa.len; i++) {
+    if (curGa[i].kind != GenericArgKind.RegionArg) { curCount += 1usize }
+  }
+  if (curCount >= expectedWithSelf) {
     return .Ok(effArgs)
   }
 
@@ -3121,6 +3148,54 @@ fn evalGenericConstUses(
   return .Ok(true)
 }
 
+fn findTraitMethodByName(traitEnv: &TraitEnv, interner: &IdentInterner, traitDefId: DefId, methodName: str) -> DefId
+
+pub struct MethodCall {
+  pub method: DefId,
+  pub args: GenericArgs,
+}
+
+/// `&F` and `&mut F` implement the `Fn` traits by calling `F` through its `call` or `call_mut`:
+/// that call for a method of these traits whose `Self` is a reference. Its receiver is the
+/// innermost reference of the original one.
+pub fn fnCallOfReferent(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  interner: &IdentInterner,
+  method: DefId,
+  args: GenericArgs,
+) -> Result<Option<MethodCall>, AllocError> {
+  const ga = types.genericArgsSlice(args)
+  if (ga.len == 0usize || ga[0].kind != GenericArgKind.TypeArg || ga[0].ty == NO_TY || types.node(ga[0].ty).kind != TyKind.Ref) {
+    return .Ok(.None)
+  }
+  const decl = match findTraitMethodDecl(traitEnv, method) {
+    .Some(d) => d,
+    .None => { return .Ok(.None) },
+  }
+  const wk = &traitEnv.wellKnown
+  if (!decl.traitDefId.equals(wk.traitFn) && !decl.traitDefId.equals(wk.traitFnMut) && !decl.traitDefId.equals(wk.traitFnOnce)) {
+    return .Ok(.None)
+  }
+  var callee = ga[0].ty
+  var shared = false
+  while (types.node(callee).kind == TyKind.Ref) {
+    if (types.node(callee).mutability == Mutability.Not) { shared = true }
+    callee = types.node(callee).inner
+  }
+  const target = shared
+    ? findTraitMethodByName(traitEnv, interner, wk.traitFn, "call")
+  : findTraitMethodByName(traitEnv, interner, wk.traitFnMut, "call_mut")
+  if (!target.isValid()) { return .Ok(.None) }
+  var list = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(args))
+  list.asMutSlice()[0] = GenericArg.ofType(callee)
+  return .Ok(.Some(MethodCall { .method = target, .args = try types.internGenericArgs(list.asSlice()) }))
+}
+
+/// `ty` without the outer references of `&&F`, down to one reference: calls look through them.
+pub fn peelToOneRef(types: &TypeArena, ty: TyId) -> TyId
+
 /// How the function item type of `defId` is instantiated: a constructor has no body of its own.
 pub fn fnItemKind(traitEnv: &TraitEnv, defId: DefId) -> MonoItemKind {
   if let .Some(_) = traitEnv.getFn(defId) { return MonoItemKind.Fn }
@@ -3141,6 +3216,9 @@ pub fn resolveConcreteCall(
   langPanicImplDef: DefId,
   interner: &IdentInterner,
 ) -> Result<ResolvedCallTarget, AllocError> {
+  if let .Some(c) = try fnCallOfReferent(a, types, traitEnv, interner, calleeDefId, erasedArgs) {
+    return resolveConcreteCall(a, c.method, c.args, types, traitEnv, traitSolver, bodyByDef, langPanicImplDef, interner)
+  }
   // 1. Check if `calleeDefId` is a trait method declaration that needs concrete impl lookup.
   if let .Some(tmd) = findTraitMethodDecl(traitEnv, calleeDefId) {
     const gaCopy = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(erasedArgs))
@@ -3148,10 +3226,16 @@ pub fn resolveConcreteCall(
     if (ga.len >= 1usize && ga[0].kind == GenericArgKind.TypeArg) {
       const selfTy = ga[0].ty
       var traitArgCount: usize = 0usize
+      var traitRegionCount: u32 = 0u32
       if let .Some(tr) = traitEnv.getTrait(tmd.traitDefId) {
         traitArgCount = @cast<usize>(tr.generics.explicitTypeAndConstCount)
+        traitRegionCount = tr.generics.lifetimeCount
       }
-      const tEnd = (1usize + traitArgCount <= ga.len) ? (1usize + traitArgCount) : ga.len
+      var tEnd = (1usize + traitArgCount <= ga.len) ? (1usize + traitArgCount) : ga.len
+      // The arguments of a trait object end with the trait's lifetimes; those of a call lack them.
+      for (var ri: u32 = 0; ri < traitRegionCount && tEnd < ga.len && ga[tEnd].kind == GenericArgKind.RegionArg; ri++) {
+        tEnd += 1usize
+      }
       const tArgs = (tEnd > 1usize)
       ? try types.internGenericArgs(ga[1usize..tEnd])
       : GenericArgs.empty()
@@ -3240,8 +3324,15 @@ pub fn resolveConcreteCall(
           }
           const sn = *types.node(peeledSelf)
           if (sn.kind == TyKind.FnDef) {
+            const itemKind = fnItemKind(traitEnv, sn.defId)
+            if (itemKind == MonoItemKind.Fn) {
+              const itemArgs = try eraseRegionsInArgs(a, types, sn.args)
+              return resolveConcreteCall(
+                a, sn.defId, itemArgs, types, traitEnv, traitSolver, bodyByDef, langPanicImplDef, interner
+              )
+            }
             return .Ok(ResolvedCallTarget {
-              .kind = fnItemKind(traitEnv, sn.defId),
+              .kind = itemKind,
               .defId = sn.defId,
               .args = try eraseRegionsInArgs(a, types, sn.args),
               .selfTy = NO_TY,
@@ -3336,13 +3427,14 @@ pub fn resolveCallableReceiverTarget(
   if (rawFuncTy == NO_TY) {
     return .Ok(.None)
   }
-  const fnN = *types.node(rawFuncTy)
+  const funcTy = peelToOneRef(types, rawFuncTy)
+  const fnN = *types.node(funcTy)
   if (fnN.kind == TyKind.Closure || fnN.kind == TyKind.FnDef || fnN.kind == TyKind.FnPtr || fnN.kind == TyKind.Dynamic) {
     return .Ok(.None)
   }
   var isRef = false
   var isMutRef = false
-  var recvTy = rawFuncTy
+  var recvTy = funcTy
   if (fnN.kind == TyKind.Ref && fnN.inner != NO_TY) {
     const innKind = types.node(fnN.inner).kind
     if (innKind == TyKind.Closure || innKind == TyKind.Dynamic) {
@@ -3761,6 +3853,17 @@ pub fn implementsTrackCallerDecl(mono: &MonoCrate, traitEnv: &TraitEnv, interner
   return false
 }
 
+/// How many instances of `defId` lead from a root to `parent`, counting `parent`.
+fn depthInSameDef(mono: &MonoCrate, kind: MonoItemKind, defId: DefId, parent: u32) -> u32 {
+  var cur = parent
+  while (cur != NO_MONO_ID) {
+    const p = &mono.instances.asSlice()[@cast<usize>(cur)]
+    if (p.kind == kind && p.defId.equals(defId)) { return p.sameDefDepth + 1u32 }
+    cur = p.parent
+  }
+  return 0
+}
+
 fn enqueueInstance(
   a: AllocRef,
   mono: &mut MonoCrate,
@@ -3922,6 +4025,14 @@ fn enqueueInstance(
       initSubstArgs = try types.internGenericArgs(caCopy.asSlice()[2usize..caCopy.len()])
     }
   }
+  const parent = mono.curInstance
+  const sameDefDepth = depthInSameDef(mono, kind, defId, parent)
+  // Drop glue nests in ordinary types: rustc allows it four times the depth.
+  const depthLimit = (kind == MonoItemKind.DropGlue) ? mono.recursionLimit * 4u32 : mono.recursionLimit
+  if (sameDefDepth > depthLimit && mono.tooDeepInstance == NO_MONO_ID) {
+    mono.tooDeepInstance = id
+    mono.tooDeepSpan = mono.curSpan
+  }
   try mono.instances.push(MonoInstance {
     .id = id,
     .kind = kind,
@@ -3951,6 +4062,8 @@ fn enqueueInstance(
     .frameCallees = Vec<u32>.new(a),
     .mayUnwind = true,
     .needsUnwindFrame = true,
+    .parent = parent,
+    .sameDefDepth = sameDefDepth,
   })
   return .Ok(id)
 }
@@ -4009,7 +4122,8 @@ fn enqueueVtable(
   interner: &IdentInterner,
   options: &RustOptions,
 ) -> Result<u32, AllocError> {
-  if (!traitDefId.isValid() || rawConcreteTy == NO_TY) {
+  // An invalid `traitDefId` stands for an object type with auto traits alone.
+  if (rawConcreteTy == NO_TY || types.node(rawConcreteTy).kind == TyKind.Dynamic) {
     return .Ok(NO_MONO_ID)
   }
   const concreteTy = try eraseRegionsInTy(a, types, rawConcreteTy)
@@ -4019,7 +4133,7 @@ fn enqueueVtable(
     return .Ok(*existing)
   }
 
-  const vtLayoutId = try traitEnv.computeVtableLayout(types, layouts, traitDefId, traitArgs)
+  const vtLayoutId = try traitEnv.computeVtableLayout(types, traitSolver, layouts, traitDefId, traitArgs)
   const lid = match ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, concreteTy, 0u32) {
     .Ok(l) => l,
     .Err(_) => 0u32,
@@ -4146,11 +4260,20 @@ fn enqueueVtable(
     .symbol = sym,
     .dropGlueMonoId = dropMonoId,
     .methodMonoIds = methodMonoIds,
+    .superVtableIds = Vec<u32>.new(a),
     .size = sz,
     .align = al,
     .cguIdx = 0u32,
     .contentHash = s.finish(),
   })
+  const supers = try traitEnv.vtableSupers(types, traitSolver, layouts, vtLayoutId)
+  for (var i: usize = 0; i < supers.len(); i++) {
+    const sup = supers.asSlice()[i]
+    const id = try enqueueVtable(
+      a, mono, concreteTy, sup.defId, sup.args, types, layouts, adts, traitEnv, traitSolver, interner, options
+    )
+    try mono.vtables.asMutSlice()[@cast<usize>(vtId)].superVtableIds.push(id)
+  }
   return .Ok(vtId)
 }
 
@@ -4393,16 +4516,19 @@ fn enqueueVtableForUnsizePair(
     a,
     types.predListSlice(types.node(up.dynPointee).preds)
   )
+  var principal = DefId.invalid()
+  var args = GenericArgs.empty()
   for (var pi: usize = 0; pi < preds.len(); pi++) {
     const pr = preds.asSlice()[pi]
     if (pr.kind == ExistentialPredKind.Trait && pr.defId.isValid()) {
-      _ = try enqueueVtable(
-        a, mono, up.srcPointee, pr.defId, pr.args,
-        types, layouts, adts, traitEnv, traitSolver, interner, options
-      )
+      principal = pr.defId
+      args = pr.args
       break
     }
   }
+  _ = try enqueueVtable(
+    a, mono, up.srcPointee, principal, args, types, layouts, adts, traitEnv, traitSolver, interner, options
+  )
   return .Ok(true)
 }
 
@@ -4822,7 +4948,7 @@ fn enqueueRelocTarget(
       a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
     )
   }
-  if (!r.targetDefId.isValid()) { return .Ok(true) }
+  if (!r.targetDefId.isValid() && r.special != ce.RelocKind.Vtable) { return .Ok(true) }
   match r.special {
     ce.RelocKind.Plain => {
       _ = try enqueueFnPtrTarget(
@@ -4832,7 +4958,9 @@ fn enqueueRelocTarget(
     ce.RelocKind.Vtable => {
       const key = makeVtableKey(r.targetTy, r.targetDefId, r.targetArgs)
       if (!mono.vtableByKey.contains(&key)) {
-        try mono.pendingVtables.push(PendingVtable { .concreteTy = r.targetTy, .traitDef = r.targetDefId, .traitArgs = r.targetArgs })
+        try mono.pendingVtables.push(PendingVtable {
+          .concreteTy = r.targetTy, .traitDef = r.targetDefId, .traitArgs = r.targetArgs, .user = mono.curInstance
+        })
       }
     },
     ce.RelocKind.Static => {
@@ -5199,7 +5327,6 @@ fn buildCallableShim(
   return .Ok(body)
 }
 
-/// `ty` without the outer references of `&&F`, down to one reference: calls look through them.
 pub fn peelToOneRef(types: &TypeArena, ty: TyId) -> TyId {
   var cur = ty
   while (cur != NO_TY && types.node(cur).kind == TyKind.Ref && types.node(cur).inner != NO_TY
@@ -5254,6 +5381,9 @@ fn expandFnInstance(
   var frmSrc = false
   var frmCallees = Vec<u32>.new(a)
 
+  mono.curInstance = instId
+  mono.curSpan = Span.empty()
+  const isLocalBody = mono.instances.asSlice()[@cast<usize>(instId)].externCrateIdx == 0u32
   const bbs = body.basicBlocks.asSlice()
   for (var bi: usize = 0; bi < bbs.len; bi++) {
     const bb = &bbs[bi]
@@ -5261,6 +5391,7 @@ fn expandFnInstance(
     const stmts = bb.statements.asSlice()
     for (var si: usize = 0; si < stmts.len; si++) {
       const st = &stmts[si]
+      if (isLocalBody) { mono.curSpan = st.span }
       if (isLive && ovfChecks && rvalueHasOverflowCheck(&st.kind)) {
         unwSrc = true
       }
@@ -5376,6 +5507,7 @@ fn expandFnInstance(
       }
     }
 
+    if (isLocalBody) { mono.curSpan = bb.terminator.span }
     match &bb.terminator.kind {
       TerminatorKind.SwitchInt { discr, .. } => {
         _ = try processOperand(a, mono, instId, callerArgs, discr, types, traitEnv, traitSolver, interner, options)
@@ -5671,6 +5803,11 @@ pub fn indexCrateBodies(
     .typeNameTys = Vec<TyId>.new(a),
     .typeNames = HashMap<TyId, ByteBuf>.new(a),
     .pendingVtables = Vec<PendingVtable>.new(a),
+    .recursionLimit = DEFAULT_RECURSION_LIMIT,
+    .curInstance = NO_MONO_ID,
+    .curSpan = Span.empty(),
+    .tooDeepInstance = NO_MONO_ID,
+    .tooDeepSpan = Span.empty(),
   }
 
   // 1. Index all local & external MIR bodies by `DefId` (including lazy `.vrmir` TOCs!)
@@ -5749,6 +5886,31 @@ pub fn indexCrateBodies(
   return .Ok(mono)
 }
 
+fn reportTooDeep(
+  a: AllocRef,
+  mono: &MonoCrate,
+  types: &TypeArena,
+  traitEnv: &TraitEnv,
+  interner: &IdentInterner,
+  diags: &mut DiagBag,
+) -> Result<bool, AllocError> {
+  const inst = mono.instance(mono.tooDeepInstance)
+  var msg = try ByteBuf.fromStr(a, "reached the recursion limit while instantiating `")
+  if (inst.kind == MonoItemKind.DropGlue) {
+    try msg.pushStr("drop_in_place::<")
+    _ = try traits.describeTy(traitEnv, types, inst.selfTy, interner, &mut msg)
+    try msg.push('>')
+  } else {
+    var name: &[u8] = "{closure}"
+    if let .Some(f) = traitEnv.getFn(inst.defId) {
+      if (f.name != NO_SYMBOL) { name = interner.resolve(f.name) }
+    }
+    try msg.pushBytes(name)
+  }
+  try msg.push('`')
+  return diags.emitError(DiagCode.None, mono.tooDeepSpan, msg.asBytes())
+}
+
 pub fn collectMonoCrateWithLazy(
   a: AllocRef,
   options: &RustOptions,
@@ -5799,6 +5961,13 @@ pub fn collectMonoCrateWithLazy(
       interner,
       options
     )
+  }
+  // A static may refer to any other, so the values are only followed once each static has its own.
+  for (var si: usize = 0; si < mStatics.len; si++) {
+    var allocId = ce.NO_ALLOC
+    if (mStatics[si].defId.krate == 0u32) {
+      if let .Some(aid) = typeck.staticAllocs.get(&mStatics[si].defId.index) { allocId = *aid }
+    }
     if (allocId != ce.NO_ALLOC) {
       var visitedAllocs = HashMap<u32, u8>.new(a)
       _ = try enqueueRelocsFromAlloc(
@@ -6030,11 +6199,23 @@ pub fn collectMonoCrateWithLazy(
   }
 
   // 5. Worklist expansion until fixed point
-  var workIdx = 0usize
+  // The newest instance comes first, as in rustc: an infinite chain of instances then ends at the
+  // recursion limit before the other branches of a tree of them are followed.
+  var seenCount = 0usize
+  var pending = Vec<u32>.new(a)
   var constRounds: u32 = 0u32
   while (true) {
-    while (workIdx < mono.instances.len()) {
-      const curId = @cast<u32>(workIdx)
+    while (true) {
+      while (seenCount < mono.instances.len()) {
+        try pending.push(@cast<u32>(seenCount))
+        seenCount += 1usize
+      }
+      const curId = match pending.pop() {
+        .Some(v) => v,
+        .None => { break },
+      }
+      const workIdx = @cast<usize>(curId)
+      mono.curInstance = curId
       const kind = mono.instances.asSlice()[workIdx].kind
       const selfTy = mono.instances.asSlice()[workIdx].selfTy
       if (kind == MonoItemKind.Fn || kind == MonoItemKind.CloneShim || kind == MonoItemKind.CtorShim || kind == MonoItemKind.CallableShim) {
@@ -6119,18 +6300,24 @@ pub fn collectMonoCrateWithLazy(
         }
         try mono.instances.asMutSlice()[workIdx].calleeDeps.push(clFnId)
       }
-      workIdx += 1usize
+      mono.curInstance = NO_MONO_ID
+      if (mono.tooDeepInstance != NO_MONO_ID) {
+        _ = try reportTooDeep(a, &mono, &typeck.types, &typeck.traitEnv, interner, diags)
+        return .Ok(mono)
+      }
     }
 
     if (!mono.pendingVtables.isEmpty()) {
       const vts = replace(&mut mono.pendingVtables, Vec<PendingVtable>.new(a))
       for (var vi: usize = 0; vi < vts.len(); vi++) {
         const v = vts.asSlice()[vi]
+        mono.curInstance = v.user
         _ = try enqueueVtable(
           a, &mut mono, v.concreteTy, v.traitDef, v.traitArgs, &mut typeck.types, &mut typeck.layoutEng, &typeck.adts,
           &mut typeck.traitEnv, &mut typeck.traitSolver, interner, options
         )
       }
+      mono.curInstance = NO_MONO_ID
       continue
     }
     if let .Some(astA) = astOpt {
