@@ -10,29 +10,23 @@
 import driver.worker_group { WorkerContext, runWorkers }
 import lang.driver { BuildCtx, defaultWorkerCount }
 import lang.persist_cache { PersistCache }
-import lang.verify.cache { Keys, compilerIdentity, keep, recall }
+import lang.verify.cache { Goal, Keys, addReferences, compilerIdentity, keep, recall }
 import lang.verify.contract { Checker, Finding, Outcome, Report }
+import lang.verify.graph { Components, Graph }
 import lang.verify.load { Loader }
 import lang.verify.program { Implementation, NONE, Program, withoutOwner }
 import lang.verify.unit { CONTRACT, INSTANCE }
 import c.disk_cache { Key128 }
 import semantic.content_hash { ContentHash }
 import std.collections.bytes { ByteBuf }
+import std.collections.slice { sort }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.sync.atomic { AtomicUsize, Ordering }
-import std.text { eq, startsWith }
+import std.text { startsWith }
 import std.time { Instant }
-
-/// What has to keep a contract.
-pub struct Goal {
-  pub contract: u32,
-  pub target: u32,
-  /// For the contract of an interface method, the method table that `target` is in, else `NONE`.
-  pub table: u32,
-}
 
 /// What came out for one goal.
 pub owned struct Proof {
@@ -53,16 +47,8 @@ pub owned struct Proof {
 pub owned struct Task {
   goal: Goal,
   key: Key128,
-  /// What the proof can see, as the key counts it.
-  seen: Vec<u32>,
   /// What the cache knows about it.
   known: Option<Proof>,
-}
-
-/// What stands for the contracts that are the same as `contract`.
-struct Copy {
-  contract: u32,
-  key: Key128,
 }
 
 pub fn isProved(outcome: Outcome) -> bool { return outcome == .Proved || outcome == .Partial }
@@ -77,19 +63,12 @@ struct ProofQueue<'a> {
 
 fn proveOne<'a>(a: AllocRef, program: &'a Program<'a>, checker: &mut Checker<'a>, goal: Goal) -> Result<Proof, AllocError> {
   const start = Instant.now()
-  const report = goal.table == NONE ? try checker.prove(goal.target)
-  : try checker.proveImplementation(Implementation { .contract = goal.contract, .table = goal.table, .target = goal.target })
-  var uses = Vec<u32>.new(a)
-  for (var i = 0usize; i < report.dependencies.len(); i++) {
-    const id = report.dependencies.asSlice()[i]
-    if (id != report.contract && program.isContract(id)) { try uses.push(id) }
-  }
-  try uses.pushSlice(report.trusted.asSlice())
+  const report = try checker.proveImplementation(Implementation { .contract = goal.contract, .table = goal.table, .target = goal.target })
   // What it takes for granted is looked at once everything is proved.
   var outcome = report.outcome
-  if (outcome == .Conditional) { outcome = report.isPartial || report.isRecursive ? Outcome.Partial : Outcome.Proved }
+  if (outcome == .Conditional) { outcome = report.isPartial ? Outcome.Partial : Outcome.Proved }
   return .Ok(Proof {
-    .goal = goal, .outcome = outcome, .findings = report.findings, .uses = uses,
+    .goal = goal, .outcome = outcome, .findings = report.findings, .uses = report.uses,
     .script = try checker.executor.script.clone(a), .isCached = false, .time = start.elapsed().asUs(), .next = NONE,
   })
 }
@@ -110,6 +89,7 @@ fn workOnProofs(worker: WorkerContext) -> bool {
         checker = match Checker.new(a, program) { .Ok(made) => .Some(made), .Err(_) => { return false } }
       }
       if let .Some(own) = &mut checker {
+        own.isNarrow = q.b.target.target().pointerBits() == 32
         own.executor.isExporting = q.b.opts.proof.smtOut.len() != 0
         if (q.b.opts.proof.budget != 0) { own.executor.solver.budget = q.b.opts.proof.budget }
         task.known = match proveOne(a, program, own, task.goal) { .Ok(proof) => .Some(proof), .Err(_) => { return false } }
@@ -131,18 +111,63 @@ pub owned struct Prover<'a> {
   // For each entity, whether every implementation of the interface method it is the contract of is known.
   _isCovered: Vec<bool>,
   _isAsked: Vec<bool>,
-  // For each entity that is a contract, the one that stands for it, and those that stand for instances.
+  // For each entity that is a contract, the one that stands for it, and the goals of those that stand
+  // for instances.
   _standIn: Vec<u32>,
-  _copies: Vec<Copy>,
+  _instances: Vec<Goal>,
+  // What can call what, and which of it can call itself again.
+  _calls: Graph,
+  _groups: Components,
 }
 
-// Whether `implementations` has a method for `contract` in every one of `tables`.
+// What the code of each entity can call. A call through an interface can reach every implementation,
+// and the proof of a contract runs its clauses.
+fn callsOf(a: AllocRef, program: &Program, implementations: &[Implementation]) -> Result<Graph, AllocError> {
+  const count = program.entityCount()
+  // The implementations that each entity is the target of, as a list.
+  var last = Vec<u32>.new(a)
+  try last.pushRepeated(NONE, count)
+  var before = Vec<u32>.new(a)
+  for (var i = 0usize; i < implementations.len; i++) {
+    const target = @cast<usize>(implementations[i].target)
+    try before.push(last.asSlice()[target])
+    last.asMutSlice()[target] = @cast<u32>(i)
+  }
+  var calls = try Graph.new(a)
+  for (var i = 0usize; i < count; i++) {
+    const id = @cast<u32>(i)
+    const entity = program.entity(id)
+    if (program.isContract(id)) {
+      const symbols = program.function(entity.function).symbolCount()
+      for (var s = 0usize; s < symbols; s++) {
+        const called = program.link(entity.function, s)
+        // The call that the contract is about.
+        if (program.entity(called).contract != id) { try calls.add(called) }
+      }
+    } else {
+      try addReferences(&mut calls, program, id)
+      if (entity.contract != NONE) { try calls.add(entity.contract) }
+      for (var at = last.asSlice()[i]; at != NONE; at = before.asSlice()[@cast<usize>(at)]) {
+        try calls.add(implementations[@cast<usize>(at)].contract)
+      }
+      for (var at = 0usize; at < implementations.len && entity.role == .Dyn; at++) {
+        if (implementations[at].contract == entity.contract) { try calls.add(implementations[at].target) }
+      }
+    }
+    try calls.close()
+  }
+  return .Ok(calls)
+}
+
+// Whether `implementations` has a method for `contract` in every one of `tables`. A default method stands
+// for itself.
 fn coversAll<'a>(program: &Program<'a>, implementations: &[Implementation], contract: u32, tables: &[ByteBuf]) -> bool {
   for (var t = 0usize; t < tables.len; t++) {
     const table = program.find(tables[t].asBytes())
     var isFound = false
     for (var i = 0usize; i < implementations.len; i++) {
-      if (implementations[i].contract == contract && implementations[i].table == table) { isFound = true }
+      const of = implementations[i]
+      if (of.contract == contract && (of.table == NONE ? of.target : of.table) == table) { isFound = true }
     }
     if (table == NONE || !isFound) { return false }
   }
@@ -154,8 +179,20 @@ impl<'a> Prover<'a> {
     b: BuildCtx<'a>, program: &'a Program<'a>, loader: &Loader, functions: &'a [ContentHash], objects: &'a [ContentHash],
   ) -> Result<Prover<'a>, AllocError> {
     const a = b.alloc
-    const implementations = try program.implementations(a)
+    var implementations = try program.implementations(a)
     const count = program.entityCount()
+    for (var i = 0usize; i < count; i++) {
+      const contract = @cast<u32>(i)
+      if (!program.isContract(contract)) { continue }
+      if let .Some(symbols) = loader.tablesOf(program.entity(contract).name) {
+        for (var s = 0usize; s < symbols.len; s++) {
+          // The default method of an ambient interface is called without a table.
+          const target = program.find(symbols[s].asBytes())
+          if (target == NONE || program.entity(target).function == NONE) { continue }
+          try implementations.push(Implementation { .contract = contract, .table = NONE, .target = target })
+        }
+      }
+    }
     var isCovered = Vec<bool>.new(a)
     for (var i = 0usize; i < count; i++) {
       const tables = program.isContract(@cast<u32>(i)) ? loader.tablesOf(program.entity(@cast<u32>(i)).name) : Option<&[ByteBuf]>.None
@@ -169,23 +206,21 @@ impl<'a> Prover<'a> {
     for (var i = 0usize; i < count; i++) { try standIn.push(@cast<u32>(i)) }
     var isAsked = Vec<bool>.new(a)
     try isAsked.pushRepeated(false, count)
+    const calls = try callsOf(a, program, implementations.asSlice())
     return .Ok(Prover {
       ._b = b, ._program = program, ._implementations = implementations, .proofs = Vec<Proof>.new(a), ._first = first, ._isCovered = isCovered,
-      ._isAsked = isAsked, ._standIn = standIn, ._copies = Vec<Copy>.new(a),
+      ._isAsked = isAsked, ._standIn = standIn, ._instances = Vec<Goal>.new(a),
+      ._groups = try Components.new(a, &calls), ._calls = calls,
       ._keys = try Keys.new(a, program, functions, objects, try compilerIdentity(a, b.exePath), b.opts.proof.budget),
     })
   }
 
-  fn makeTask(self: &mut Self, contract: u32, target: u32, table: u32, persist: &PersistCache) -> Result<Task, AllocError> {
+  fn makeTask(self: &Self, goal: Goal, persist: &PersistCache) -> Result<Task, AllocError> {
     const a = self._b.alloc
-    const goal = Goal { .contract = contract, .target = target, .table = table }
-    const key = try self._keys.of(contract, target, table)
-    var seen = Vec<u32>.new(a)
-    try seen.pushSlice(self._keys.seen.asSlice())
-    var task = Task { .goal = goal, .key = key, .seen = seen, .known = .None }
+    var task = Task { .goal = goal, .key = self._keys.of(goal), .known = .None }
     // A kept proof has no questions to export.
     if (self._b.opts.proof.smtOut.len() != 0) { return .Ok(task) }
-    if let .Some(known) = try recall(a, persist, key, task.seen.asSlice()) {
+    if let .Some(known) = try recall(a, persist, self._program, task.key) {
       task.known = .Some(Proof {
         .goal = goal, .outcome = known.isPartial ? .Partial : .Proved, .findings = Vec<Finding>.new(a), .uses = known.uses,
         .script = ByteBuf.new(a), .isCached = true, .time = 0, .next = NONE,
@@ -194,19 +229,17 @@ impl<'a> Prover<'a> {
     return .Ok(task)
   }
 
-  // Whether another contract stands for the one that `task` is about, the contract of an instance.
-  fn isCopy(self: &mut Self, task: &Task) -> Result<bool, AllocError> {
-    const contract = task.goal.contract
-    const name = withoutOwner(self._program.entity(contract).name)
+  // Whether another contract stands for the one of `goal`, the contract of an instance.
+  fn isCopy(self: &mut Self, goal: Goal) -> Result<bool, AllocError> {
+    const name = withoutOwner(self._program.entity(goal.contract).name)
     if (!startsWith(name, INSTANCE)) { return .Ok(false) }
-    for (var i = 0usize; i < self._copies.len(); i++) {
-      const other = *self._copies.at(i)
-      if (other.key.high != task.key.high || other.key.low != task.key.low) { continue }
-      if (!eq(withoutOwner(self._program.entity(other.contract).name), name)) { continue }
-      self._standIn.asMutSlice()[@cast<usize>(contract)] = other.contract
+    for (var i = 0usize; i < self._instances.len(); i++) {
+      const other = *self._instances.at(i)
+      if (!try self._keys.isSame(other, goal)) { continue }
+      self._standIn.asMutSlice()[@cast<usize>(goal.contract)] = other.contract
       return .Ok(true)
     }
-    try self._copies.push(Copy { .contract = contract, .key = task.key })
+    try self._instances.push(goal)
     return .Ok(false)
   }
 
@@ -218,21 +251,18 @@ impl<'a> Prover<'a> {
     const name = self._program.entity(contract).name
     const target = self._program.find(name[0..name.len - CONTRACT.len])
     if (target != NONE && self._program.entity(target).function != NONE) {
-      const task = try self.makeTask(contract, target, NONE, persist)
-      if (!try self.isCopy(&task)) { try tasks.push(task) }
+      const goal = Goal { .contract = contract, .target = target, .table = NONE }
+      if (!try self.isCopy(goal)) { try tasks.push(try self.makeTask(goal, persist)) }
       return .Ok(true)
     }
     const first = tasks.len()
     for (var i = 0usize; i < self._implementations.len(); i++) {
       const of = *self._implementations.at(i)
       if (of.contract != contract) { continue }
-      const task = try self.makeTask(contract, of.target, of.table, persist)
+      const goal = Goal { .contract = contract, .target = of.target, .table = of.table }
       var isKnown = false
-      for (var t = first; t < tasks.len(); t++) {
-        const other = tasks.at(t).key
-        if (other.high == task.key.high && other.low == task.key.low) { isKnown = true }
-      }
-      if (!isKnown) { try tasks.push(task) }
+      for (var t = first; t < tasks.len() && !isKnown; t++) { isKnown = try self._keys.isSame(tasks.at(t).goal, goal) }
+      if (!isKnown) { try tasks.push(try self.makeTask(goal, persist)) }
     }
     return .Ok(tasks.len() != first)
   }
@@ -256,8 +286,10 @@ impl<'a> Prover<'a> {
       const task = &mut tasks.asMutSlice()[i]
       if let .Some(proof) = replace(&mut task.known, .None) {
         if (!proof.isCached && self._b.opts.proof.smtOut.len() == 0 && isProved(proof.outcome)) {
-          try keep(a, persist, task.key, task.seen.asSlice(), proof.outcome == .Partial, proof.uses.asSlice())
+          try keep(a, persist, self._program, task.key, proof.outcome == .Partial, proof.uses.asSlice())
         }
+        // The proof alone does not show that a function which can call itself again returns.
+        if (proof.outcome == .Proved && self._groups.isOnCycle(&self._calls, proof.goal.target)) { proof.outcome = .Partial }
         const contract = @cast<usize>(proof.goal.contract)
         proof.next = self._first.asSlice()[contract]
         self._first.asMutSlice()[contract] = @cast<u32>(self.proofs.len())
@@ -281,38 +313,12 @@ impl<'a> Prover<'a> {
         }
       }
     }
-    try self.findCycles()
     return self.settle()
   }
 
   // The first proof about `contract`, or `NONE`.
   fn firstOf(self: &Self, contract: u32) -> u32 {
     return self._first.asSlice()[@cast<usize>(self._standIn.asSlice()[@cast<usize>(contract)])]
-  }
-
-  // A method that is called again through its interface may never return, and the proof of the method
-  // alone does not show that call.
-  fn findCycles(self: &mut Self) -> Result<bool, AllocError> {
-    for (var i = 0usize; i < self.proofs.len(); i++) {
-      const goal = self.proofs.at(i).goal
-      if (goal.table == NONE || self.proofs.at(i).outcome != .Proved) { continue }
-      var isSeen = Vec<bool>.new(self._b.alloc)
-      try isSeen.pushRepeated(false, self.proofs.len())
-      var work = Vec<u32>.new(self._b.alloc)
-      try work.push(@cast<u32>(i))
-      while let .Some(at) = work.pop() {
-        const uses = self.proofs.at(@cast<usize>(at)).uses.asSlice()
-        for (var u = 0usize; u < uses.len; u++) {
-          if (uses[u] == goal.contract) { self.proofs.asMutSlice()[i].outcome = .Partial }
-          for (var p = self.firstOf(uses[u]); p != NONE; p = self.proofs.at(@cast<usize>(p)).next) {
-            if (isSeen.asSlice()[@cast<usize>(p)]) { continue }
-            isSeen.asMutSlice()[@cast<usize>(p)] = true
-            try work.push(p)
-          }
-        }
-      }
-    }
-    return .Ok(true)
   }
 
   /// How well `contract` was shown to be kept.
@@ -344,10 +350,18 @@ impl<'a> Prover<'a> {
 
   // A proof is worth no more than what it relies on.
   fn settle(self: &mut Self) -> Result<bool, AllocError> {
+    // What is called comes first. Then only a cycle needs more than one round to change something.
+    var order = Vec<u64>.new(self._b.alloc)
+    for (var i = 0usize; i < self.proofs.len(); i++) {
+      const group = *self._groups.of.at(@cast<usize>(self.proofs.at(i).goal.target))
+      try order.push(@cast<u64>(group) << 32 | i)
+    }
+    sort<u64>(order.asMutSlice())
     var isChanged = true
     while (isChanged) {
       isChanged = false
-      for (var i = 0usize; i < self.proofs.len(); i++) {
+      for (var o = 0usize; o < order.len(); o++) {
+        const i = @cast<usize>(@cast<u32>(*order.at(o)))
         const before = self.proofs.at(i).outcome
         if (!isProved(before)) { continue }
         var after = before
