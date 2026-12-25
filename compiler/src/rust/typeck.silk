@@ -792,10 +792,31 @@ struct LoopTarget {
   isBlock: bool,
   allowsBreakVal: bool,
   hasBreak: bool,
+  /// Whether the condition of this `while` loop is being checked.
+  inCondition: bool,
 }
 
 fn calleeSpanOf(astArena: &ast.AstArena, callee: ast.ExprId) -> Span {
   return astArena.exprs.asSlice()[@cast<usize>(callee)].span
+}
+
+/// Whether matching a place of type `!` against `patId` reads it.
+fn patReadsNever(astArena: &ast.AstArena, patId: ast.PatId) -> bool {
+  match astArena.pats.asSlice()[@cast<usize>(patId)].kind {
+    .Wild => { return false },
+    .Paren { inner } => { return patReadsNever(astArena, inner) },
+    .Ident { mode, subPat, .. } => {
+      return mode == ast.BindingMode.ByValue || (subPat != ast.NO_ID && patReadsNever(astArena, subPat))
+    },
+    .Or { pats } => {
+      const ps = astArena.patList(pats)
+      for (var i: usize = 0; i < ps.len; i++) {
+        if (!patReadsNever(astArena, ps[i])) { return false }
+      }
+      return true
+    },
+    _ => { return true },
+  }
 }
 
 /// Where rustc reports a value of the wrong type: at the last expression of a block.
@@ -811,6 +832,19 @@ fn blockTailSpan(astArena: &ast.AstArena, exprId: ast.ExprId) -> Span {
     }
     return e.span
   }
+}
+
+/// Where rustc reports the tail of a block: in the arm of a `match` with only one.
+fn tailSpan(astArena: &ast.AstArena, tail: ast.ExprId) -> Span {
+  const e = &astArena.exprs.asSlice()[@cast<usize>(tail)]
+  if let .Match { arms, .. } = e.kind {
+    const ids = astArena.armList(arms)
+    if (ids.len == 1usize) {
+      const body = astArena.arms.asSlice()[@cast<usize>(ids[0])].body
+      if (body != ast.NO_ID) { return astArena.exprs.asSlice()[@cast<usize>(body)].span }
+    }
+  }
+  return e.span
 }
 
 struct PendingObligation {
@@ -831,6 +865,10 @@ struct PendingObligation {
   fromTraitPath: bool,
   /// Equality required by a constant used as a pattern.
   fromConstPattern: bool,
+  /// The one impl that may prove it was chosen, and its where-clauses are obligations of their own.
+  implChosen: bool,
+  /// How many impls were chosen to get to this obligation.
+  implDepth: u8,
 }
 
 owned struct CaptureTracker {
@@ -980,6 +1018,14 @@ owned struct FnCheckCtx {
   /// binder; `NO_REGION` elsewhere, where elided lifetimes are inferred.
   nextBoundLt: u32,
   maxLocalWatermark: u32,
+  /// Whether the code checked so far always leaves, by the rules of rustc's `Diverges`. A block that
+  /// diverges and has no tail expression has type `!`.
+  diverges: bool,
+  /// The type variables that stand for a value of type `!`: they become `!` if nothing else decides
+  /// them.
+  divergingVars: Vec<TyId>,
+  /// A place that is not read where it stands (`&*p`, `let _ = *p`): of type `!`, it does not diverge.
+  unreadPlace: ast.ExprId,
   inConstCtx: bool,
   suppressLeafCapture: bool,
   /// How the bindings of the pattern being checked use what it matches.
@@ -1039,6 +1085,9 @@ impl FnCheckCtx {
       .asyncClosureOut = NO_TY,
       .nextBoundLt = NO_REGION,
       .maxLocalWatermark = 0u32,
+      .diverges = false,
+      .divergingVars = Vec<TyId>.new(a),
+      .unreadPlace = ast.NO_ID,
       .inConstCtx = false,
       .suppressLeafCapture = false,
       .patUse = CaptureKind.ByRef,
@@ -1058,6 +1107,27 @@ impl FnCheckCtx {
       .patInfersArray = false,
       .structVariantCode = DiagCode.StructVariantAsValue,
     }
+  }
+
+  /// Notes that a value of type `!` was coerced to `ty`.
+  fn noteDiverging(self: &mut Self, types: &TypeArena, ty: TyId) -> Result<bool, AllocError> {
+    const r = self.infer.shallowResolve(types, ty)
+    const n = types.node(r)
+    if (n.kind == TyKind.Infer && n.inferKind == InferTyKind.TyVar) { try self.divergingVars.push(r) }
+    return .Ok(true)
+  }
+
+  /// Gives the unresolved variable `ty` the type `!` if it stands for a value of that type.
+  fn neverIfDiverging(self: &mut Self, types: &TypeArena, ty: TyId) -> Result<bool, AllocError> {
+    const r = self.infer.shallowResolve(types, ty)
+    const n = types.node(r)
+    if (n.kind != TyKind.Infer || n.inferKind != InferTyKind.TyVar) { return .Ok(false) }
+    for (var i: usize = 0; i < self.divergingVars.len(); i++) {
+      if (self.infer.shallowResolve(types, self.divergingVars.asSlice()[i]) == r) {
+        return self.infer.unify(types, r, types.tyNever)
+      }
+    }
+    return .Ok(false)
   }
 
   fn recordExprTy(self: &Self, fnRes: &mut FnTypeckResult, exprId: ast.ExprId, ty: TyId) -> Result<bool, AllocError> {
@@ -1137,6 +1207,8 @@ impl FnCheckCtx {
       .numericSelfWaits = false,
       .fromTraitPath = false,
       .fromConstPattern = false,
+      .implChosen = false,
+      .implDepth = 0u8,
     })
     return .Ok(true)
   }
@@ -5024,18 +5096,11 @@ impl TypeckEngine {
     _ = try self.solvePendingObligations(ctx, false, diags, out)
 
     // Never-type fallback: any unconstrained TyVar coerced from `!` defaults to `!`.
-    for (var ci: usize = 0; ci < fnRes.coercions.slotCount(); ci++) {
-      if (fnRes.coercions.slotOccupied(ci)) {
-        const cv = fnRes.coercions.slotVal(ci).asSlice()
-        for (var ai: usize = 0; ai < cv.len; ai++) {
-          if (cv[ai].kind == CoercionKind.NeverToAny) {
-            const tgt = ctx.infer.shallowResolve(&out.types, cv[ai].targetTy)
-            const tn = *out.types.node(tgt)
-            if (tn.kind == TyKind.Infer && tn.inferKind == InferTyKind.TyVar) {
-              _ = try ctx.infer.unify(&out.types, tgt, out.types.tyNever)
-            }
-          }
-        }
+    for (var di: usize = 0; di < ctx.divergingVars.len(); di++) {
+      const v = ctx.infer.shallowResolve(&out.types, ctx.divergingVars.asSlice()[di])
+      const vn = out.types.node(v)
+      if (vn.kind == TyKind.Infer && vn.inferKind == InferTyKind.TyVar) {
+        _ = try ctx.infer.unify(&out.types, v, out.types.tyNever)
       }
     }
 
@@ -5084,8 +5149,12 @@ impl TypeckEngine {
     const rem = remCopy.asSlice()
     var ambiguousIdx: usize = rem.len
     var ambiguousVars = Vec<TyId>.new(self._alloc)
-    for (var i: usize = 0; i < rem.len; i++) {
+    for (var ri: usize = 0; ri < rem.len * 2usize; ri++) {
+      // An obligation settled on an impl fails through the where-clauses of that impl.
+      const i = ri % rem.len
       const ob = rem[i]
+      if (ob.implChosen != (ri >= rem.len)) { continue }
+      if (ob.implChosen && (fnRes.hasErrors || ambiguousIdx < rem.len)) { break }
       const rawSelfR = try ctx.infer.resolveTy(self._alloc, &mut out.types, ob.selfTy, true)
       const rawArgsR = try resolveGenericArgsWithDefaults(self._alloc, &ctx.infer, &mut out.types, ob.traitArgs, true)
       const selfResolved = try out.traitSolver.normalizeTy(
@@ -5254,7 +5323,15 @@ impl TypeckEngine {
       const rPrim = rN.kind == TyKind.Bool || rN.kind == TyKind.Char || rN.kind == TyKind.Int
         || rN.kind == TyKind.Uint || rN.kind == TyKind.Float || rN.kind == TyKind.RawPtr
         || rN.kind == TyKind.FnPtr || rN.kind == TyKind.Never || rN.kind == TyKind.Error
-      if (lPrim || rPrim || !pc.traitDefId.isValid()) { continue }
+      if (!pc.traitDefId.isValid()) { continue }
+      if (lPrim || rPrim) {
+        // Only at the end is the type of a value that stands for `!` known.
+        if (finL != finR && (lN.kind == TyKind.Never || rN.kind == TyKind.Never) && lN.kind != TyKind.Error && rN.kind != TyKind.Error) {
+          const rSpan = astArena.exprs.asSlice()[@cast<usize>(pc.rhsExpr)].span
+          _ = try self.emitCmpFailure(pc.traitDefId, finL, finR, pc.span, rSpan, diags, out, ctx, fnRes)
+        }
+        continue
+      }
       var dSteps: u32 = 0u32
       var matchedCmp = false
       while (true) {
@@ -5899,6 +5976,53 @@ impl TypeckEngine {
     return .Ok(progress)
   }
 
+  /// Whether `ty` mentions the variable `target`, also through a projection that waits on it.
+  fn tyDependsOn(self: &Self, types: &TypeArena, ctx: &FnCheckCtx, ty: TyId, target: TyId) -> Result<bool, AllocError> {
+    if (tyMentionsTy(types, ty, target, 0u32)) { return .Ok(true) }
+    var vars = Vec<TyId>.new(self._alloc)
+    _ = try collectInferTyVars(types, ty, &mut vars, 0u32)
+    for (var i: usize = 0; i < ctx.pendingProjections.len() && !vars.isEmpty(); i++) {
+      const pp = &ctx.pendingProjections.asSlice()[i]
+      if (!tyMentionsTy(types, pp.projTy, target, 0u32)) { continue }
+      const v = ctx.infer.shallowResolve(types, pp.varTy)
+      for (var k: usize = 0; k < vars.len(); k++) {
+        if (vars.asSlice()[k] == v) { return .Ok(true) }
+      }
+    }
+    return .Ok(false)
+  }
+
+  /// As rustc does, settles the ambiguous obligation `ob` on the only impl that may prove it, which
+  /// can fix types, and registers the where-clauses of that impl. Returns whether it did.
+  fn chooseSoleImpl(
+    self: &Self,
+    ob: &mut PendingObligation,
+    ambiguousBy: traits.ImplSourceKind,
+    selfTy: TyId,
+    traitArgs: GenericArgs,
+    out: &mut CrateTypeckResult,
+    ctx: &mut FnCheckCtx,
+  ) -> Result<bool, AllocError> {
+    if (ob.implChosen || ob.isUnsize || ob.implDepth >= 8u8 || ambiguousBy != traits.ImplSourceKind.None) { return .Ok(false) }
+    const sole = match (try out.traitSolver.soleImpl(
+      &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, ob.traitDefId, selfTy, traitArgs
+      )) {
+      .Some(s) => s,
+      .None => { return .Ok(false) },
+    }
+    ob.implChosen = true
+    const g = &out.traitEnv.impls.asSlice()[@cast<usize>(sole.implId)].generics
+    const bounds = try Vec<traits.ParamEnvBound>.fromSlice(self._alloc, g.bounds.asSlice())
+    const bindings = try Vec<traits.AssocBindingInfo>.fromSlice(self._alloc, g.assocBindings.asSlice())
+    const from = ctx.pendingObligations.len()
+    _ = try self.pushFnBoundsObligations(bounds.asSlice(), bindings.asSlice(), sole.args, ob.span, out, ctx)
+    for (var i: usize = from; i < ctx.pendingObligations.len(); i++) {
+      ctx.pendingObligations.asMutSlice()[i].implDepth = ob.implDepth + 1u8
+      ctx.pendingObligations.asMutSlice()[i].stallSpan = ob.stallSpan
+    }
+    return .Ok(true)
+  }
+
   fn solvePendingObligations(
     self: &Self,
     ctx: &mut FnCheckCtx,
@@ -5994,11 +6118,17 @@ impl TypeckEngine {
               }
             }
           }
-          try remaining.push(ob)
+          var kept = ob
+          if (try self.chooseSoleImpl(&mut kept, res.sourceKind, sTy, tArgs, out, ctx)) { progress = true }
+          try remaining.push(kept)
         } else {
           ctx.infer.rollback(snap)
           try remaining.push(ob)
         }
+      }
+      // What choosing impls added.
+      for (var i: usize = cur.len; i < ctx.pendingObligations.len(); i++) {
+        try remaining.push(ctx.pendingObligations.asSlice()[i])
       }
       ctx.pendingObligations = remaining
     }
@@ -6037,6 +6167,7 @@ impl TypeckEngine {
 
     // 1. `!` (Never) coerces to any expected type!
     if (gn.kind == TyKind.Never) {
+      _ = try ctx.noteDiverging(&out.types, expected)
       _ = try ctx.recordCoercion(fnRes, exprId, CoercionAdjustment {
         .kind = CoercionKind.NeverToAny,
         .mutability = Mutability.Not,
@@ -6634,8 +6765,22 @@ impl TypeckEngine {
   }
 
   /// Ends a merged value: its type, `NO_TY` when it had no expression.
-  fn coerceManyFinish(self: &Self, ctx: &mut FnCheckCtx, cm: &CoerceMany) -> TyId {
-    _ = self
+  fn coerceManyFinish(
+    self: &Self,
+    cm: &CoerceMany,
+    out: &mut CrateTypeckResult,
+    ctx: &mut FnCheckCtx,
+    fnRes: &mut FnTypeckResult,
+  ) -> Result<TyId, AllocError> {
+    var merged = cm.merged
+    if (merged != NO_TY && out.types.node(ctx.infer.shallowResolve(&out.types, merged)).kind == TyKind.Never) {
+      merged = try ctx.infer.freshTyVar(&mut out.types)
+      _ = try ctx.noteDiverging(&out.types, merged)
+      for (var i: usize = cm.start; i < ctx.lubExprs.len(); i++) {
+        const e = ctx.lubExprs.asSlice()[i]
+        if (e.id == cm.id) { _ = try self.recordNeverToAny(ctx, fnRes, e.expr, merged) }
+      }
+    }
     // An outer value (a `break` inside a `match` arm) may have added entries since.
     var w = cm.start
     for (var r: usize = cm.start; r < ctx.lubExprs.len(); r++) {
@@ -6645,7 +6790,7 @@ impl TypeckEngine {
       w += 1usize
     }
     while (ctx.lubExprs.len() > w) { _ = ctx.lubExprs.pop() }
-    return cm.merged
+    return .Ok(merged)
   }
 
   fn coerceManyPush(
@@ -6763,6 +6908,7 @@ impl TypeckEngine {
     if (prev == ty) { return .Ok(prev) }
     const nPrev = ctx.lubExprs.len()
     if (out.types.node(prev).kind == TyKind.Never) {
+      _ = try ctx.noteDiverging(&out.types, ty)
       for (var i: usize = cm.start; i < nPrev; i++) {
         const e = ctx.lubExprs.asSlice()[i]
         if (e.id == cm.id) { _ = try self.recordNeverToAny(ctx, fnRes, e.expr, ty) }
@@ -6770,6 +6916,7 @@ impl TypeckEngine {
       return .Ok(ty)
     }
     if (out.types.node(ty).kind == TyKind.Never) {
+      _ = try ctx.noteDiverging(&out.types, prev)
       _ = try self.recordNeverToAny(ctx, fnRes, exprId, prev)
       return .Ok(prev)
     }
@@ -8628,7 +8775,7 @@ impl TypeckEngine {
     return .Ok(ctx.infer.shallowResolve(&out.types, r))
   }
 
-  /// A matched value of type `!` has the type that its patterns want.
+  /// A value of type `!` that goes where no type is known yet: its type is left open.
   fn neverToFreshVar(
     self: &Self,
     exprId: ast.ExprId,
@@ -9182,9 +9329,11 @@ impl TypeckEngine {
       .Empty => {},
       .Item(_) => {}, // Pre-declared in block pass; bodies checked below!
       .Expr(ex) => {
-        _ = try self.checkExprWithExpected(
-          astArena, ex, NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
+        const exTy = try self.checkExprWithExpected(
+          astArena, ex, out.types.tyUnit, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         )
+        const exSpan = astArena.exprs.asSlice()[@cast<usize>(ex)].span
+        _ = try self.coerceOrUnify(ex, exTy, out.types.tyUnit, exSpan, diags, out, ctx, fnRes)
       },
       .Semi(ex) => {
         _ = try self.checkExprWithExpected(
@@ -9201,18 +9350,23 @@ impl TypeckEngine {
         const destructures = annTy == NO_TY && pat != ast.NO_ID
           && !Type.isVariant(&astArena.pats.asSlice()[@cast<usize>(pat)].kind, .Ident)
         if (init != ast.NO_ID) {
+          const unread = Self.noteUnread(astArena, init, pat, resMap, ctx)
           const initTy = destructures
             ? try self.checkScrutinee(astArena, init, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
           : try self.checkExprWithExpected(
             astArena, init, annTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
           )
-          if (annTy != NO_TY) {
+          if (unread && out.types.node(ctx.infer.shallowResolve(&out.types, initTy)).kind == TyKind.Never) {
+            patExpectedTy = initTy
+            if (annTy != NO_TY && !(try ctx.infer.unify(&out.types, initTy, annTy))) {
+              _ = try ctx.emitErr(
+                fnRes, diags, DiagCode.MismatchedTypes, astArena.exprs.asSlice()[@cast<usize>(init)].span, "mismatched types"
+              )
+            }
+          } else if (annTy != NO_TY) {
             patExpectedTy = try self.coerceOrUnify(init, initTy, annTy, st.span, diags, out, ctx, fnRes)
           } else {
-            patExpectedTy = initTy
-            if (pat != ast.NO_ID && !Type.isVariant(&astArena.pats.asSlice()[@cast<usize>(pat)].kind, .Ident)) {
-              patExpectedTy = try self.neverToFreshVar(init, initTy, st.span, diags, out, ctx, fnRes)
-            }
+            patExpectedTy = try self.neverToFreshVar(init, initTy, st.span, diags, out, ctx, fnRes)
           }
         } else if (pat != ast.NO_ID) {
           // Every binding of `let PAT;` may be assigned once later, as in `let (a, b); a = 1;`.
@@ -9233,9 +9387,11 @@ impl TypeckEngine {
           }
         }
         if (elseBlock != ast.NO_ID) {
+          const divergedBefore = ctx.diverges
           const elseTy = try self.checkExprWithExpected(
             astArena, elseBlock, out.types.tyNever, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
           )
+          ctx.diverges = divergedBefore
           const resolvedElse = ctx.infer.shallowResolve(&out.types, elseTy)
           if (out.types.node(resolvedElse).kind != TyKind.Never && out.types.node(resolvedElse).kind != TyKind.Error) {
             const eSpan = astArena.exprs.asSlice()[@cast<usize>(elseBlock)].span
@@ -9518,7 +9674,55 @@ impl TypeckEngine {
     return .Ok(ty)
   }
 
+  /// Marks the place `exprId` as not read, as far as a value of type `!` is concerned, unless `pat`
+  /// (when there is one) reads it.
+  fn noteUnread(astArena: &ast.AstArena, exprId: ast.ExprId, pat: ast.PatId, resMap: &ResMap, ctx: &mut FnCheckCtx) -> bool {
+    if (exprId == ast.NO_ID || (pat != ast.NO_ID && patReadsNever(astArena, pat))) { return false }
+    match astArena.exprs.asSlice()[@cast<usize>(exprId)].kind {
+      .Path(_) => {
+        var isPlace = false
+        match resMap.getExprRes(exprId) {
+          .Local(_) => { isPlace = true },
+          .Def { kind, .. } => { isPlace = kind == DefKind.Static },
+          _ => {},
+        }
+        if (!isPlace) { return false }
+      },
+      .Field { .. } | .Index { .. } => {},
+      .Unary { op, .. } => { if (op != ast.UnOp.Deref) { return false } },
+      _ => { return false },
+    }
+    ctx.unreadPlace = exprId
+    return true
+  }
+
+  /// Checks `exprId` and notes whether it leaves the code around it.
   fn checkExprWithExpected(
+    self: &mut Self,
+    astArena: &ast.AstArena,
+    exprId: ast.ExprId,
+    expectedTy: TyId,
+    resMap: &ResMap,
+    tokens: Option<&token.TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    diags: &mut DiagBag,
+    out: &mut CrateTypeckResult,
+    ctx: &mut FnCheckCtx,
+    fnRes: &mut FnTypeckResult,
+  ) -> Result<TyId, AllocError> {
+    const divergedBefore = ctx.diverges
+    ctx.diverges = false
+    const isRead = exprId != ctx.unreadPlace
+    const ty = try self.checkExprKind(
+      astArena, exprId, expectedTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
+    )
+    if (isRead && out.types.node(ctx.infer.shallowResolve(&out.types, ty)).kind == TyKind.Never) { ctx.diverges = true }
+    ctx.diverges = ctx.diverges || divergedBefore
+    return .Ok(ty)
+  }
+
+  fn checkExprKind(
     self: &mut Self,
     astArena: &ast.AstArena,
     exprId: ast.ExprId,
@@ -9572,6 +9776,8 @@ impl TypeckEngine {
             )
             if (et != NO_TY) {
               gt = try self.coerceOrUnify(es[i], gt, et, en.span, diags, out, ctx, fnRes)
+            } else {
+              gt = try self.neverToFreshVar(es[i], gt, en.span, diags, out, ctx, fnRes)
             }
             try gotElems.push(gt)
           }
@@ -9597,7 +9803,7 @@ impl TypeckEngine {
           const eSpan = astArena.exprs.asSlice()[@cast<usize>(es[i])].span
           _ = try self.coerceManyPush(&mut cm, es[i], gt, eSpan, diags, out, ctx, fnRes)
         }
-        const elemTy = self.coerceManyFinish(ctx, &cm)
+        const elemTy = try self.coerceManyFinish(&cm, out, ctx, fnRes)
         if (elemTy != NO_TY) { elemExp = elemTy }
         const cv = ConstVal.fromU128(out.types.tyUsize, @cast<u64>(es.len), 0u64)
         var oldAl = try fnRes.arrayLengths.insert(exprId, @cast<u64>(es.len))
@@ -9617,6 +9823,8 @@ impl TypeckEngine {
         if (elemExp != NO_TY) {
           const elSpan = astArena.exprs.asSlice()[@cast<usize>(elem)].span
           elemTy = try self.coerceOrUnify(elem, elemTy, elemExp, elSpan, diags, out, ctx, fnRes)
+        } else {
+          elemTy = try self.neverToFreshVar(elem, elemTy, en.span, diags, out, ctx, fnRes)
         }
         const inferLen = Type.isVariant(&astArena.exprs.asSlice()[@cast<usize>(count)].kind, .Underscore)
         if (!inferLen) {
@@ -9696,6 +9904,7 @@ impl TypeckEngine {
         const prevSuppAddr = ctx.suppressLeafCapture
         ctx.suppressLeafCapture = !isClos && Self.isPlaceChainExpr(astArena, expr)
         if (borrowKind == ast.BorrowKind.Raw) { ctx.rawBorrowOperand = litCur }
+        _ = Self.noteUnread(astArena, expr, ast.NO_ID, resMap, ctx)
         const innerTy = try self.checkExprWithExpected(
           astArena, expr, (isClos || isLit) ? innerExp : NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         )
@@ -9854,6 +10063,7 @@ impl TypeckEngine {
           astArena, body, expectedTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         )
         ctx.inConstCtx = savedConst
+        ctx.diverges = false
         var evalDiags = DiagBag.new(self._alloc)
         match out.constInterp.evalExprWithTy(
           astArena, body, resTy, tokens, sourceMap, interner, &mut out.types, &mut out.adts, &mut out.layoutEng, &mut evalDiags
@@ -9898,7 +10108,8 @@ impl TypeckEngine {
         )
       },
       .Let { pat, expr } => {
-        const scrutTy = try self.checkScrutinee(astArena, expr, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+        var scrutTy = try self.checkScrutinee(astArena, expr, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+        scrutTy = try self.neverToFreshVar(expr, scrutTy, en.span, diags, out, ctx, fnRes)
         ctx.patUse = CaptureKind.ByRef
         _ = try self.checkPat(astArena, pat, scrutTy, expr, true, resMap, interner, diags, out, ctx, fnRes)
         _ = try self.captureMatched(astArena, expr, pat, false, resMap, out, ctx, fnRes)
@@ -9912,7 +10123,7 @@ impl TypeckEngine {
       .Loop { label, body } => {
         const breaks = self.coerceManyNew(ctx, out, expectedTy)
         try ctx.loopStack.push(LoopTarget {
-          .label = label, .breaks = breaks, .isBlock = false, .allowsBreakVal = true, .hasBreak = false,
+          .label = label, .breaks = breaks, .isBlock = false, .allowsBreakVal = true, .hasBreak = false, .inCondition = false,
         })
         const bodyTy = try self.checkExprWithExpected(
           astArena, body, out.types.tyUnit, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
@@ -9923,8 +10134,9 @@ impl TypeckEngine {
         }
         const popped = ctx.loopStack.pop()
         if let .Some(lt) = popped {
-          const brkTy = self.coerceManyFinish(ctx, &lt.breaks)
+          const brkTy = try self.coerceManyFinish(&lt.breaks, out, ctx, fnRes)
           resTy = lt.hasBreak ? brkTy : out.types.tyNever
+          ctx.diverges = !lt.hasBreak
         } else {
           resTy = out.types.tyNever
         }
@@ -9933,11 +10145,13 @@ impl TypeckEngine {
         // A `break` in the condition leaves this loop too.
         const breaks = self.coerceManyNew(ctx, out, out.types.tyUnit)
         try ctx.loopStack.push(LoopTarget {
-          .label = label, .breaks = breaks, .isBlock = false, .allowsBreakVal = false, .hasBreak = false,
+          .label = label, .breaks = breaks, .isBlock = false, .allowsBreakVal = false, .hasBreak = false, .inCondition = true,
         })
+        const loopAt = ctx.loopStack.len() - 1usize
         _ = try self.checkCondExpr(
           astArena, cond, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         )
+        ctx.loopStack.asMutSlice()[loopAt].inCondition = false
         const bodyTy = try self.checkExprWithExpected(
           astArena, body, out.types.tyUnit, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         )
@@ -9945,7 +10159,8 @@ impl TypeckEngine {
         if (out.types.node(bodyRes).kind != TyKind.Never) {
           _ = try self.coerceOrUnify(body, bodyTy, out.types.tyUnit, en.span, diags, out, ctx, fnRes)
         }
-        if let .Some(lt) = ctx.loopStack.pop() { _ = self.coerceManyFinish(ctx, &lt.breaks) }
+        if let .Some(lt) = ctx.loopStack.pop() { _ = try self.coerceManyFinish(&lt.breaks, out, ctx, fnRes) }
+        ctx.diverges = false
         resTy = out.types.tyUnit
       },
       .For { label, pat, iter, body } => {
@@ -9976,7 +10191,9 @@ impl TypeckEngine {
         )
       },
       .Continue { label } => {
-        if (ctx.loopStack.isEmpty()) {
+        if (label == NO_SYMBOL && try self.unlabeledJumpFails(false, en.span, diags, ctx, fnRes)) {
+          // Reported.
+        } else if (ctx.loopStack.isEmpty()) {
           if (ctx.closureStack.isEmpty()) {
             _ = try ctx.emitErr(fnRes, diags, DiagCode.ContinueOutsideLoop, en.span, "`continue` outside of a loop")
           } else if (label == NO_SYMBOL) {
@@ -9988,8 +10205,11 @@ impl TypeckEngine {
           while (li > 0usize) {
             li -= 1usize
             const lt = &ctx.loopStack.asSlice()[li]
-            if (!lt.isBlock && (label == NO_SYMBOL || lt.label == label)) {
+            if (label == NO_SYMBOL || lt.label == label) {
               foundLoop = true
+              if (lt.isBlock) {
+                _ = try ctx.emitErr(fnRes, diags, DiagCode.ContinueLabeledBlock, en.span, "`continue` pointing to a labeled block")
+              }
               break
             }
           }
@@ -10009,6 +10229,8 @@ impl TypeckEngine {
         resTy = try self.checkTryExpr(
           astArena, exprId, expr, en.span, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         )
+        // The arm that returns the residual has type `!`.
+        _ = try ctx.noteDiverging(&out.types, resTy)
       },
       .Await { expr } => {
         resTy = try self.checkAwaitExpr(
@@ -11321,7 +11543,10 @@ impl TypeckEngine {
       )
       ctx.suppressLeafCapture = wasSupp
     }
-    const r = ctx.infer.shallowResolve(&out.types, innerTy)
+    var r = ctx.infer.shallowResolve(&out.types, innerTy)
+    if (op == ast.UnOp.Deref) {
+      r = try self.structurallyResolve(r, astArena.exprs.asSlice()[@cast<usize>(inner)].span, diags, out, ctx, fnRes)
+    }
     const n = *out.types.node(r)
     if (n.kind == TyKind.Error) { return .Ok(out.types.tyError) }
 
@@ -11587,9 +11812,11 @@ impl TypeckEngine {
         astArena, lhs, out.types.tyBool, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
       )
       _ = try self.coerceOrUnify(lhs, lTy, out.types.tyBool, span, diags, out, ctx, fnRes)
+      const lDiverges = ctx.diverges
       const rTy = try self.checkExprWithExpected(
         astArena, rhs, out.types.tyBool, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
       )
+      ctx.diverges = lDiverges
       _ = try self.coerceOrUnify(rhs, rTy, out.types.tyBool, span, diags, out, ctx, fnRes)
       return .Ok(out.types.tyBool)
     }
@@ -11619,6 +11846,7 @@ impl TypeckEngine {
         astArena, lhs, NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
       )
     }
+    lTyRaw = try self.neverToFreshVar(lhs, lTyRaw, span, diags, out, ctx, fnRes)
     const lTy = ctx.infer.shallowResolve(&out.types, lTyRaw)
 
     var rTyRaw = NO_TY
@@ -13477,7 +13705,11 @@ impl TypeckEngine {
       return .Ok(out.types.tyError)
     }
 
-    const chain = try self.buildDerefChain(recvResolved, out, ctx)
+    var chain = try self.buildDerefChain(recvResolved, out, ctx)
+    // rustc's lookup takes `!` for a value that only code that diverges gave a type.
+    if (!chain.isEmpty() && try ctx.neverIfDiverging(&out.types, chain.asSlice()[chain.len() - 1usize].ty)) {
+      chain = try self.buildDerefChain(ctx.infer.shallowResolve(&out.types, recvTy), out, ctx)
+    }
     // As in rustc's probe, no candidate may define an opaque type that the autoderef steps contain.
     for (var ci: usize = 0; ci < chain.len(); ci++) {
       if (ctx.infer.hiddenVarOf(&out.types, chain.asSlice()[ci].ty) != NO_TY) { ctx.infer.opaquesRigid = true }
@@ -14198,7 +14430,8 @@ impl TypeckEngine {
     const baseTy = try self.checkPlaceChain(
       astArena, base, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
     )
-    const baseRes = ctx.infer.shallowResolve(&out.types, baseTy)
+    const baseSpan = astArena.exprs.asSlice()[@cast<usize>(base)].span
+    const baseRes = try self.structurallyResolve(baseTy, baseSpan, diags, out, ctx, fnRes)
     if (out.types.node(baseRes).kind == TyKind.Error) { return .Ok(out.types.tyError) }
 
     // Check raw pointer field projection (`ptr.field` isn't auto-derefed in Rust; `(*ptr).field` is Unary(Deref)!).
@@ -14399,7 +14632,8 @@ impl TypeckEngine {
       astArena, index, NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
     )
     ctx.suppressLeafCapture = wasSupp
-    const baseRes = ctx.infer.shallowResolve(&out.types, baseTy)
+    const baseSpan = astArena.exprs.asSlice()[@cast<usize>(base)].span
+    const baseRes = try self.structurallyResolve(baseTy, baseSpan, diags, out, ctx, fnRes)
     const idxRes = ctx.infer.shallowResolve(&out.types, idxTy)
     if (out.types.node(baseRes).kind == TyKind.Error || out.types.node(idxRes).kind == TyKind.Error) {
       return .Ok(out.types.tyError)
@@ -14542,7 +14776,7 @@ impl TypeckEngine {
       const sTy = try self.checkExprWithExpected(
         astArena, start, elemTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
       )
-      if (elemTy == NO_TY) { elemTy = sTy } else {
+      if (elemTy == NO_TY) { elemTy = try self.neverToFreshVar(start, sTy, span, diags, out, ctx, fnRes) } else {
         _ = try self.coerceOrUnify(start, sTy, elemTy, span, diags, out, ctx, fnRes)
       }
     }
@@ -14550,7 +14784,7 @@ impl TypeckEngine {
       const eTy = try self.checkExprWithExpected(
         astArena, end, elemTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
       )
-      if (elemTy == NO_TY) { elemTy = eTy } else {
+      if (elemTy == NO_TY) { elemTy = try self.neverToFreshVar(end, eTy, span, diags, out, ctx, fnRes) } else {
         _ = try self.coerceOrUnify(end, eTy, elemTy, span, diags, out, ctx, fnRes)
       }
     }
@@ -14754,7 +14988,7 @@ impl TypeckEngine {
     if (hasLabel) {
       const breaks = self.coerceManyNew(ctx, out, expectedTy)
       try ctx.loopStack.push(LoopTarget {
-        .label = label, .breaks = breaks, .isBlock = true, .allowsBreakVal = true, .hasBreak = false,
+        .label = label, .breaks = breaks, .isBlock = true, .allowsBreakVal = true, .hasBreak = false, .inCondition = false,
       })
     }
 
@@ -14791,7 +15025,6 @@ impl TypeckEngine {
     }
 
     // Check statements and inner item bodies in order!
-    var diverged = false
     for (var si: usize = 0; si < ss.len; si++) {
       const st = astArena.stmts.asSlice()[@cast<usize>(ss[si])]
       if let .Item(itId) = st.kind {
@@ -14799,24 +15032,20 @@ impl TypeckEngine {
         _ = try self.checkItemListBodies(astArena, arr[0..1], resMap, tokens, sourceMap, interner, diags, out)
       } else {
         _ = try self.checkStmt(astArena, ss[si], resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
-        if let .Semi(ex) = st.kind {
-          const et = ctx.infer.shallowResolve(&out.types, fnRes.exprTy(ex))
-          if (et != NO_TY && out.types.node(et).kind == TyKind.Never) { diverged = true }
-        } else if let .Expr(ex) = st.kind {
-          const et = ctx.infer.shallowResolve(&out.types, fnRes.exprTy(ex))
-          if (et != NO_TY && out.types.node(et).kind == TyKind.Never) { diverged = true }
-        }
       }
     }
 
+    const diverged = ctx.diverges
     var resTy = diverged ? out.types.tyNever : out.types.tyUnit
     if (tail != ast.NO_ID) {
       resTy = try self.checkExprWithExpected(
         astArena, tail, expectedTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
       )
-      if (!hasLabel && expectedTy != NO_TY) {
-        const tSpan = astArena.exprs.asSlice()[@cast<usize>(tail)].span
-        resTy = try self.coerceOrUnify(tail, resTy, expectedTy, tSpan, diags, out, ctx, fnRes)
+      if (!hasLabel) {
+        const tSpan = tailSpan(astArena, tail)
+        resTy = (expectedTy != NO_TY)
+        ? try self.coerceOrUnify(tail, resTy, expectedTy, tSpan, diags, out, ctx, fnRes)
+        : try self.neverToFreshVar(tail, resTy, tSpan, diags, out, ctx, fnRes)
       }
     }
 
@@ -14829,8 +15058,9 @@ impl TypeckEngine {
         } else if (lt.hasBreak && !diverged) {
           _ = try self.coerceManyPush(&mut lt.breaks, ast.NO_ID, out.types.tyUnit, astArena.exprs.asSlice()[@cast<usize>(exprId)].span, diags, out, ctx, fnRes)
         }
-        const brkTy = self.coerceManyFinish(ctx, &lt.breaks)
+        const brkTy = try self.coerceManyFinish(&lt.breaks, out, ctx, fnRes)
         if (brkTy != NO_TY) { resTy = brkTy }
+        if (lt.hasBreak) { ctx.diverges = false }
       }
     }
 
@@ -14854,7 +15084,8 @@ impl TypeckEngine {
     if (condExpr == ast.NO_ID) { return .Ok(true) }
     const cn = astArena.exprs.asSlice()[@cast<usize>(condExpr)]
     if let .Let { pat, expr } = cn.kind {
-      const scrutTy = try self.checkScrutinee(astArena, expr, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+      var scrutTy = try self.checkScrutinee(astArena, expr, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+      scrutTy = try self.neverToFreshVar(expr, scrutTy, cn.span, diags, out, ctx, fnRes)
       ctx.patUse = CaptureKind.ByRef
       _ = try self.checkPat(astArena, pat, scrutTy, expr, true, resMap, interner, diags, out, ctx, fnRes)
       _ = try self.captureMatched(astArena, expr, pat, false, resMap, out, ctx, fnRes)
@@ -14864,7 +15095,9 @@ impl TypeckEngine {
     if let .Binary { op, lhs, rhs } = cn.kind {
       if (op == ast.BinOp.AndAnd) {
         _ = try self.checkCondExpr(astArena, lhs, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+        const lDiverges = ctx.diverges
         _ = try self.checkCondExpr(astArena, rhs, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+        ctx.diverges = lDiverges
         _ = try ctx.recordExprTy(fnRes, condExpr, out.types.tyBool)
         return .Ok(true)
       }
@@ -14894,6 +15127,8 @@ impl TypeckEngine {
     fnRes: &mut FnTypeckResult,
   ) -> Result<TyId, AllocError> {
     _ = try self.checkCondExpr(astArena, cond, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+    const condDiverges = ctx.diverges
+    ctx.diverges = false
     const brExpected = Self.knownExpectation(ctx, out, expectedTy)
     const thenExpected = (elseBranch == ast.NO_ID) ? out.types.tyUnit : brExpected
     const thenTy = try self.checkExprWithExpected(
@@ -14904,8 +15139,11 @@ impl TypeckEngine {
       if (out.types.node(thenRes).kind != TyKind.Never) {
         _ = try self.coerceOrUnify(thenBranch, thenTy, out.types.tyUnit, span, diags, out, ctx, fnRes)
       }
+      ctx.diverges = condDiverges
       return .Ok(out.types.tyUnit)
     }
+    const thenDiverges = ctx.diverges
+    ctx.diverges = false
     var cm = self.coerceManyNew(ctx, out, brExpected)
     const thenSpan = blockTailSpan(astArena, thenBranch)
     _ = try self.coerceManyPush(&mut cm, thenBranch, thenTy, thenSpan, diags, out, ctx, fnRes)
@@ -14913,7 +15151,8 @@ impl TypeckEngine {
       astArena, elseBranch, brExpected, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
     )
     _ = try self.coerceManyPush(&mut cm, elseBranch, elseTy, blockTailSpan(astArena, elseBranch), diags, out, ctx, fnRes)
-    return .Ok(self.coerceManyFinish(ctx, &cm))
+    ctx.diverges = condDiverges || (thenDiverges && ctx.diverges)
+    return self.coerceManyFinish(&cm, out, ctx, fnRes)
   }
 
   /// Checks an expression that patterns match. A place in a closure is not used by itself: the
@@ -14985,15 +15224,29 @@ impl TypeckEngine {
     ctx: &mut FnCheckCtx,
     fnRes: &mut FnTypeckResult,
   ) -> Result<TyId, AllocError> {
+    const armIds = astArena.armList(armsRange)
+    var scrutRead = armIds.len == 0usize
+    for (var ai: usize = 0; ai < armIds.len; ai++) {
+      if (patReadsNever(astArena, astArena.arms.asSlice()[@cast<usize>(armIds[ai])].pat)) { scrutRead = true }
+    }
+    if (!scrutRead) { scrutRead = !Self.noteUnread(astArena, scrutinee, ast.NO_ID, resMap, ctx) }
     var scrutTy = try self.checkScrutinee(
       astArena, scrutinee, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
     )
-    const armIds = astArena.armList(armsRange)
-    if (armIds.len > 0usize) { scrutTy = try self.neverToFreshVar(scrutinee, scrutTy, span, diags, out, ctx, fnRes) }
+    if (armIds.len > 0usize && scrutRead) { scrutTy = try self.neverToFreshVar(scrutinee, scrutTy, span, diags, out, ctx, fnRes) }
     const armExpected = Self.knownExpectation(ctx, out, expectedTy)
-    var cm = self.coerceManyNew(ctx, out, armExpected)
+    const scrutDiverges = ctx.diverges
+    var armsDiverge = true
+    // Arms that agree on another type than the `()` a statement needs are reported as one value.
+    const armsExpected = (armExpected == out.types.tyUnit) ? NO_TY : armExpected
+    var cm = self.coerceManyNew(ctx, out, armsExpected)
 
+    // The patterns come first: together they may tell the types of what the arms use. An arm's body
+    // still sees no local of a later arm.
+    const outerWatermark = ctx.maxLocalWatermark
+    var watermarks = Vec<u32>.new(self._alloc)
     for (var ai: usize = 0; ai < armIds.len; ai++) {
+      ctx.maxLocalWatermark = outerWatermark
       const arm = astArena.arms.asSlice()[@cast<usize>(armIds[ai])]
       const armScrutTy = try ctx.infer.resolveTy(self._alloc, &mut out.types, scrutTy, false)
       ctx.patUse = CaptureKind.ByRef
@@ -15001,16 +15254,24 @@ impl TypeckEngine {
         astArena, arm.pat, armScrutTy, ast.BindingMode.ByValue, ast.Mutability.Not, resMap, interner, diags, out, ctx, fnRes
       )
       _ = try self.captureMatched(astArena, scrutinee, arm.pat, arm.guard != ast.NO_ID, resMap, out, ctx, fnRes)
+      try watermarks.push(ctx.maxLocalWatermark)
+    }
+    for (var ai: usize = 0; ai < armIds.len; ai++) {
+      const arm = astArena.arms.asSlice()[@cast<usize>(armIds[ai])]
+      ctx.maxLocalWatermark = watermarks.asSlice()[ai]
       if (arm.guard != ast.NO_ID) {
         _ = try self.checkCondExpr(astArena, arm.guard, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
       }
 
+      ctx.diverges = false
       const bodyTy = try self.checkExprWithExpected(
         astArena, arm.body, armExpected, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
       )
+      armsDiverge = armsDiverge && ctx.diverges
       _ = try self.coerceManyPush(&mut cm, arm.body, bodyTy, blockTailSpan(astArena, arm.body), diags, out, ctx, fnRes)
     }
-    const armsTy = self.coerceManyFinish(ctx, &cm)
+    const armsTy = try self.coerceManyFinish(&cm, out, ctx, fnRes)
+    ctx.diverges = scrutDiverges || armsDiverge
 
     try ctx.patChecks.push(PatCheck {
       .kind = PatCheckKind.Match, .scrutinee = scrutinee, .scrutTy = scrutTy, .pat = ast.NO_ID, .arms = armsRange, .span = span,
@@ -15018,6 +15279,33 @@ impl TypeckEngine {
 
     // A `match` without arms has no value.
     return .Ok(armsTy != NO_TY ? armsTy : out.types.tyNever)
+  }
+
+  /// Reports a `break` or `continue` without a label that is directly in a labeled block (E0695)
+  /// or in the condition of a `while` (E0590).
+  fn unlabeledJumpFails(
+    self: &Self,
+    isBreak: bool,
+    span: Span,
+    diags: &mut DiagBag,
+    ctx: &mut FnCheckCtx,
+    fnRes: &mut FnTypeckResult,
+  ) -> Result<bool, AllocError> {
+    _ = self
+    if (ctx.loopStack.isEmpty()) { return .Ok(false) }
+    for (var i: usize = ctx.loopStack.len(); i > 0usize; i -= 1usize) {
+      const lt = ctx.loopStack.asSlice()[i - 1usize]
+      if (lt.isBlock) { continue }
+      if (!lt.inCondition) { break }
+      _ = try ctx.emitErr(fnRes, diags, DiagCode.UnlabeledCfInWhileCondition, span, "`break` or `continue` with no label in the condition of a `while` loop")
+      return .Ok(true)
+    }
+    if (!ctx.loopStack.asSlice()[ctx.loopStack.len() - 1usize].isBlock) { return .Ok(false) }
+    _ = try ctx.emitErr(
+      fnRes, diags, DiagCode.UnlabeledInLabeledBlock, span,
+      isBreak ? "unlabeled `break` inside of a labeled block" : "unlabeled `continue` inside of a labeled block"
+    )
+    return .Ok(true)
   }
 
   fn checkBreakExpr(
@@ -15036,6 +15324,12 @@ impl TypeckEngine {
     ctx: &mut FnCheckCtx,
     fnRes: &mut FnTypeckResult,
   ) -> Result<TyId, AllocError> {
+    if (label == NO_SYMBOL && try self.unlabeledJumpFails(true, span, diags, ctx, fnRes)) {
+      if (val != ast.NO_ID) {
+        _ = try self.checkExprWithExpected(astArena, val, NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes)
+      }
+      return .Ok(out.types.tyNever)
+    }
     var targetIdx = NO_TRAIT_IDX
     var i = ctx.loopStack.len()
     while (i > 0usize) {
@@ -15110,6 +15404,7 @@ impl TypeckEngine {
     const iterTy = try self.checkExprWithExpected(
       astArena, iter, NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
     )
+    const iterDiverges = ctx.diverges
     const iterRes = ctx.infer.shallowResolve(&out.types, iterTy)
     var itemTy = try ctx.infer.freshTyVar(&mut out.types)
     var intoIterTy = iterRes
@@ -15204,7 +15499,7 @@ impl TypeckEngine {
     _ = try self.checkPat(astArena, pat, itemTy, ast.NO_ID, false, resMap, interner, diags, out, ctx, fnRes)
     const breaks = self.coerceManyNew(ctx, out, out.types.tyUnit)
     try ctx.loopStack.push(LoopTarget {
-      .label = label, .breaks = breaks, .isBlock = false, .allowsBreakVal = false, .hasBreak = false,
+      .label = label, .breaks = breaks, .isBlock = false, .allowsBreakVal = false, .hasBreak = false, .inCondition = false,
     })
     const bTy = try self.checkExprWithExpected(
       astArena, body, out.types.tyUnit, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
@@ -15213,7 +15508,8 @@ impl TypeckEngine {
     if (out.types.node(bRes).kind != TyKind.Never) {
       _ = try self.coerceOrUnify(body, bTy, out.types.tyUnit, span, diags, out, ctx, fnRes)
     }
-    if let .Some(lt) = ctx.loopStack.pop() { _ = self.coerceManyFinish(ctx, &lt.breaks) }
+    if let .Some(lt) = ctx.loopStack.pop() { _ = try self.coerceManyFinish(&lt.breaks, out, ctx, fnRes) }
+    ctx.diverges = iterDiverges
     return .Ok(out.types.tyUnit)
   }
 
@@ -15499,22 +15795,33 @@ impl TypeckEngine {
       } else if (en.kind == TyKind.Infer) {
         var matchedArgTup = NO_TY
         var matchedRetTy = NO_TY
-        {
-          const obs = ctx.pendingObligations.asSlice()
-          for (var oi: usize = 0; oi < obs.len; oi++) {
-            const ob = &obs[oi]
-            const obSelf = ctx.infer.shallowResolve(&out.types, ob.selfTy)
-            if (obSelf != expRes) { continue }
-            const oKind = out.traitEnv.wellKnown.classify(ob.traitDefId)
-            if (oKind == traits.BuiltinTraitKind.Fn || oKind == traits.BuiltinTraitKind.FnMut
-              || oKind == traits.BuiltinTraitKind.FnOnce) {
-              const bArgs = out.types.genericArgsSlice(ob.traitArgs)
-              if (bArgs.len > 0usize && bArgs[0].kind == GenericArgKind.TypeArg) {
-                matchedArgTup = bArgs[0].ty
-              }
+        // An impl that a bound on another type settles on may ask for a closure here.
+        _ = try self.solvePendingObligations(ctx, false, diags, out)
+        for (var oi: usize = 0; oi < ctx.pendingObligations.len() && matchedArgTup == NO_TY; oi++) {
+          const ob = ctx.pendingObligations.asSlice()[oi]
+          if (ctx.infer.shallowResolve(&out.types, ob.selfTy) != expRes) { continue }
+          var supDefs = Vec<DefId>.new(self._alloc)
+          var supArgs = Vec<GenericArgs>.new(self._alloc)
+          _ = try out.traitEnv.supertraitRefs(&mut out.types, ob.traitDefId, expRes, ob.traitArgs, &mut supDefs, &mut supArgs)
+          for (var si: usize = 0; si < supDefs.len() && matchedArgTup == NO_TY; si++) {
+            const sDef = supDefs.asSlice()[si]
+            if (!out.traitEnv.wellKnown.classify(sDef).isFnTrait()) { continue }
+            const bArgs = out.types.genericArgsSlice(supArgs.asSlice()[si])
+            const rawTup = (bArgs.len > 0usize && bArgs[0].kind == GenericArgKind.TypeArg) ? bArgs[0].ty : NO_TY
+            if (rawTup == NO_TY) { continue }
+            // Nothing is learned from arguments that depend on the closure's own type.
+            const argTup = try ctx.infer.resolveTy(self._alloc, &mut out.types, rawTup, false)
+            if (try self.tyDependsOn(&out.types, ctx, argTup, expRes)) { continue }
+            matchedArgTup = argTup
+            if (si == 0usize) {
               matchedRetTy = ob.assocOutputTy
-              break
+              continue
             }
+            const symOut = self.findOutputSym(out, sDef)
+            const rawRet = try out.traitEnv.supertraitBinding(&mut out.types, ob.traitDefId, expRes, ob.traitArgs, sDef, symOut, 0u32)
+            const ret = (rawRet == NO_TY) ? NO_TY : try ctx.infer.resolveTy(self._alloc, &mut out.types, rawRet, false)
+            // The closure's own type may not be part of its signature (`trait Fn0: Fn() -> Self::Out`).
+            if (ret != NO_TY && !tyMentionsTy(&out.types, ret, expRes, 0u32)) { matchedRetTy = ret }
           }
         }
         if (matchedArgTup != NO_TY) {
@@ -15568,6 +15875,7 @@ impl TypeckEngine {
     const bodyTy = try self.checkExprWithExpected(
       astArena, body, retTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
     )
+    ctx.diverges = false
     _ = try self.coerceOrUnify(body, bodyTy, retTy, span, diags, out, ctx, fnRes)
     ctx.loopStack = savedLoops
 
@@ -15705,6 +16013,7 @@ impl TypeckEngine {
     const gotBody = try self.checkExprWithExpected(
       astArena, body, outTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
     )
+    ctx.diverges = false
     _ = try self.coerceOrUnify(body, gotBody, outTy, astArena.exprs.asSlice()[@cast<usize>(exprId)].span, diags, out, ctx, fnRes)
     ctx.loopStack = savedLoops
 
