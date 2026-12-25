@@ -158,7 +158,7 @@ A `requires` that no input satisfies would make every `ensures` true. That is re
 A proof is about the program as the compiler lowers it, before optimization. It relies on the compiler and on the following. If one of these is wrong, so is the proof.
 
 - **Raw pointers are valid.** `unsafe` says so, and dangling pointers or an index past the end of raw memory are not found. Two raw pointers may point to the same place. A pointer that the program compares with null must not be null where it is used.
-- **References obey the borrow checker.** An exclusive reference points at memory that no other parameter and no unknown code can reach. `unsafe` code that breaks this breaks the proof.
+- **References obey the borrow checker.** An exclusive reference points at memory that no other parameter and no unknown code can reach. A raw pointer stored in that memory is taken to point elsewhere, not back into it. `unsafe` code that breaks this breaks the proof.
 - **Unknown code returns and respects its types.** This covers `extern` functions, C headers, and function pointers and interface methods whose code is not known. Such a call can give back any value and change any memory it can reach. An allocator call is one of them, so an allocation may fail in every proof.
 - **There is one thread and enough stack.** Atomic values count as unknown.
 
