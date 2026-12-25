@@ -411,6 +411,7 @@ into_ip! {
 
 macro_rules! compare_with_ip {
     ($($ty:ident $variant:ident;)*) => {$(
+        #[automatically_derived]
         impl PartialEq<$ty> for IpAddr {
             #[inline]
             fn eq(&self, other: &$ty) -> bool {

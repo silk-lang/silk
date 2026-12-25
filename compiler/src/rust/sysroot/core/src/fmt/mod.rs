@@ -22,6 +22,7 @@ impl Clone for Error {
     }
 }
 impl Copy for Error {}
+#[automatically_derived]
 impl PartialEq for Error {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -68,6 +69,7 @@ impl Clone for Alignment {
     }
 }
 impl Copy for Alignment {}
+#[automatically_derived]
 impl PartialEq for Alignment {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -107,6 +109,7 @@ pub mod rt {
             }
         }
         impl Copy for Alignment {}
+        #[automatically_derived]
         impl PartialEq for Alignment {
             #[inline]
             fn eq(&self, other: &Self) -> bool {

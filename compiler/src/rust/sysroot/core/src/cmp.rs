@@ -82,6 +82,7 @@ mod imp {
 
     impl Copy for Ordering {}
 
+    #[automatically_derived]
     impl PartialEq for Ordering {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -433,6 +434,7 @@ impl<T: Default> Default for Reverse<T> {
     }
 }
 
+#[automatically_derived]
 impl<T: PartialEq> PartialEq for Reverse<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

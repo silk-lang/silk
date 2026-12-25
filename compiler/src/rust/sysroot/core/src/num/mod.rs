@@ -63,6 +63,7 @@ impl Clone for FpCategory {
     }
 }
 impl Copy for FpCategory {}
+#[automatically_derived]
 impl PartialEq for FpCategory {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -92,6 +93,7 @@ impl Clone for TryFromIntError {
     }
 }
 impl Copy for TryFromIntError {}
+#[automatically_derived]
 impl PartialEq for TryFromIntError {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -151,6 +153,7 @@ impl<T: Default> Default for Wrapping<T> {
         Wrapping(T::default())
     }
 }
+#[automatically_derived]
 impl<T: PartialEq> PartialEq for Wrapping<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -205,6 +208,7 @@ impl<T: Default> Default for Saturating<T> {
         Saturating(T::default())
     }
 }
+#[automatically_derived]
 impl<T: PartialEq> PartialEq for Saturating<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

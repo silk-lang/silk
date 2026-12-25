@@ -25,6 +25,7 @@ impl Clone for ParseFloatError {
     }
 }
 impl Copy for ParseFloatError {}
+#[automatically_derived]
 impl PartialEq for ParseFloatError {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

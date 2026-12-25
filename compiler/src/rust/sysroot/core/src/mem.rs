@@ -239,6 +239,7 @@ mod manually_drop_imp {
         }
     }
 
+    #[automatically_derived]
     impl<T: PartialEq + ?Sized> PartialEq for ManuallyDrop<T> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {

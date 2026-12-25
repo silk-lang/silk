@@ -28,6 +28,7 @@ impl Clone for Ordering {
 }
 impl Copy for Ordering {}
 
+#[automatically_derived]
 impl PartialEq for Ordering {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

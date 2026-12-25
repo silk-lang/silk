@@ -19,6 +19,7 @@ impl Clone for LayoutError {
     }
 }
 impl Copy for LayoutError {}
+#[automatically_derived]
 impl PartialEq for LayoutError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -58,6 +59,7 @@ impl Clone for AllocError {
     }
 }
 impl Copy for AllocError {}
+#[automatically_derived]
 impl PartialEq for AllocError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -95,6 +97,7 @@ impl Clone for Layout {
 
 impl Copy for Layout {}
 
+#[automatically_derived]
 impl PartialEq for Layout {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

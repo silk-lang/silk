@@ -59,6 +59,7 @@ impl<T: ZeroablePrimitive> Clone for NonZero<T> {
     }
 }
 impl<T: ZeroablePrimitive> Copy for NonZero<T> {}
+#[automatically_derived]
 impl<T: ZeroablePrimitive + PartialEq> PartialEq for NonZero<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

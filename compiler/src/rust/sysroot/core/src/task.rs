@@ -139,6 +139,7 @@ impl<T: Clone> Clone for Poll<T> {
     }
 }
 impl<T: Copy> Copy for Poll<T> {}
+#[automatically_derived]
 impl<T: PartialEq> PartialEq for Poll<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -174,6 +175,7 @@ pub struct RawWakerVTable {
     drop: unsafe fn(*const ()),
 }
 
+#[automatically_derived]
 impl PartialEq for RawWakerVTable {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -210,6 +212,7 @@ pub struct RawWaker {
     vtable: &'static RawWakerVTable,
 }
 
+#[automatically_derived]
 impl PartialEq for RawWaker {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

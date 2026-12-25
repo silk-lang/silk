@@ -80,6 +80,7 @@ mod imp {
         }
     }
 
+    #[automatically_derived]
     impl<T: ?Sized> PartialEq for PhantomData<T> {
         #[inline]
         fn eq(&self, _other: &Self) -> bool {
@@ -138,6 +139,7 @@ mod imp {
         }
     }
 
+    #[automatically_derived]
     impl PartialEq for PhantomPinned {
         #[inline]
         fn eq(&self, _other: &Self) -> bool {

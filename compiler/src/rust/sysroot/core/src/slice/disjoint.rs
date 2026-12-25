@@ -28,6 +28,7 @@ impl Clone for GetDisjointMutError {
     }
 }
 
+#[automatically_derived]
 impl PartialEq for GetDisjointMutError {
     fn eq(&self, other: &Self) -> bool {
         matches!(

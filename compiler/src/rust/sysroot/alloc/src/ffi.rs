@@ -210,6 +210,7 @@ impl fmt::Debug for CString {
     }
 }
 
+#[automatically_derived]
 impl PartialEq for CString {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
