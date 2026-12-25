@@ -1,5 +1,6 @@
 use core::marker::PhantomData;
 use core::mem;
+use core::num::niche_types::UsizeNoHighBit;
 use core::ptr::NonNull;
 
 use crate::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, realloc, Layout};
@@ -99,7 +100,7 @@ pub(crate) fn unwrap_try_reserve(res: Result<(), TryReserveError>) {
 
 pub(crate) struct RawVec<T> {
     ptr: NonNull<u8>,
-    cap: usize,
+    cap: UsizeNoHighBit,
     _marker: PhantomData<T>,
 }
 
@@ -109,7 +110,7 @@ unsafe impl<T: Sync> Sync for RawVec<T> {}
 impl<T> RawVec<T> {
     pub(crate) const NEW: Self = Self {
         ptr: NonNull::<T>::dangling().cast::<u8>(),
-        cap: 0,
+        cap: UsizeNoHighBit(0),
         _marker: PhantomData,
     };
 
@@ -141,7 +142,7 @@ impl<T> RawVec<T> {
         ) {
             Ok(ptr) => Self {
                 ptr,
-                cap: capacity,
+                cap: UsizeNoHighBit(capacity),
                 _marker: PhantomData,
             },
             Err(TryReserveError::CapacityOverflow) => capacity_overflow(),
@@ -153,7 +154,7 @@ impl<T> RawVec<T> {
     pub(crate) unsafe fn from_raw_parts(ptr: *mut T, capacity: usize) -> Self {
         Self {
             ptr: unsafe { NonNull::new_unchecked(ptr as *mut u8) },
-            cap: if mem::size_of::<T>() == 0 { 0 } else { capacity },
+            cap: UsizeNoHighBit(if mem::size_of::<T>() == 0 { 0 } else { capacity }),
             _marker: PhantomData,
         }
     }
@@ -174,7 +175,7 @@ impl<T> RawVec<T> {
             let _ = current_len;
             usize::MAX
         } else {
-            self.cap
+            self.cap.0
         }
     }
 
@@ -227,17 +228,17 @@ impl<T> RawVec<T> {
         let required_cap = len
             .checked_add(additional)
             .ok_or(TryReserveError::CapacityOverflow)?;
-        let new_cap = next_grow_cap(self.cap, required_cap, mem::size_of::<T>())?;
+        let new_cap = next_grow_cap(self.cap.0, required_cap, mem::size_of::<T>())?;
         let new_ptr = raw_alloc_buf(
             self.ptr,
-            self.cap,
+            self.cap.0,
             new_cap,
             mem::size_of::<T>(),
             mem::align_of::<T>(),
             false,
         )?;
         self.ptr = new_ptr;
-        self.cap = new_cap;
+        self.cap = UsizeNoHighBit(new_cap);
         Ok(())
     }
 
@@ -251,30 +252,30 @@ impl<T> RawVec<T> {
             .ok_or(TryReserveError::CapacityOverflow)?;
         let new_ptr = raw_alloc_buf(
             self.ptr,
-            self.cap,
+            self.cap.0,
             new_cap,
             mem::size_of::<T>(),
             mem::align_of::<T>(),
             false,
         )?;
         self.ptr = new_ptr;
-        self.cap = new_cap;
+        self.cap = UsizeNoHighBit(new_cap);
         Ok(())
     }
 
     pub(crate) fn shrink_to_fit(&mut self, cap: usize) {
-        if mem::size_of::<T>() == 0 || cap >= self.cap {
+        if mem::size_of::<T>() == 0 || cap >= self.cap.0 {
             return;
         }
         if cap == 0 {
-            raw_dealloc_buf(self.ptr, self.cap, mem::size_of::<T>(), mem::align_of::<T>());
+            raw_dealloc_buf(self.ptr, self.cap.0, mem::size_of::<T>(), mem::align_of::<T>());
             self.ptr = NonNull::<T>::dangling().cast::<u8>();
-            self.cap = 0;
+            self.cap = UsizeNoHighBit(0);
             return;
         }
         match raw_alloc_buf(
             self.ptr,
-            self.cap,
+            self.cap.0,
             cap,
             mem::size_of::<T>(),
             mem::align_of::<T>(),
@@ -282,7 +283,7 @@ impl<T> RawVec<T> {
         ) {
             Ok(ptr) => {
                 self.ptr = ptr;
-                self.cap = cap;
+                self.cap = UsizeNoHighBit(cap);
             }
             Err(TryReserveError::CapacityOverflow) => capacity_overflow(),
             Err(TryReserveError::AllocError { layout }) => handle_alloc_error(layout),
@@ -293,6 +294,6 @@ impl<T> RawVec<T> {
 impl<#[cfg_attr(silk_rustc, may_dangle)] T> Drop for RawVec<T> {
     #[inline]
     fn drop(&mut self) {
-        raw_dealloc_buf(self.ptr, self.cap, mem::size_of::<T>(), mem::align_of::<T>());
+        raw_dealloc_buf(self.ptr, self.cap.0, mem::size_of::<T>(), mem::align_of::<T>());
     }
 }

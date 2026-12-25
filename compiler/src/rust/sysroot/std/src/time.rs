@@ -1,6 +1,7 @@
 pub use core::time::{Duration, TryFromFloatSecsError};
 
 use core::fmt;
+use core::num::niche_types::Nanoseconds;
 use core::ops::{Add, AddAssign, Sub, SubAssign};
 
 use crate::sys::unix::{clock_gettime, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME};
@@ -10,7 +11,7 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct NanoTime {
     secs: i64,
-    nanos: u32, // always in 0..1_000_000_000
+    nanos: Nanoseconds,
 }
 
 impl NanoTime {
@@ -24,51 +25,51 @@ impl NanoTime {
         }
         Self {
             secs,
-            nanos: nsec as u32,
+            nanos: Nanoseconds(nsec as u32),
         }
     }
 
     fn checked_add_duration(&self, rhs: Duration) -> Option<Self> {
         let add_secs = i64::try_from(rhs.as_secs()).ok()?;
         let mut secs = self.secs.checked_add(add_secs)?;
-        let mut nanos = self.nanos + rhs.subsec_nanos();
+        let mut nanos = self.nanos.0 + rhs.subsec_nanos();
         if nanos >= NANOS_PER_SEC as u32 {
             nanos -= NANOS_PER_SEC as u32;
             secs = secs.checked_add(1)?;
         }
-        Some(Self { secs, nanos })
+        Some(Self { secs, nanos: Nanoseconds(nanos) })
     }
 
     fn checked_sub_duration(&self, rhs: Duration) -> Option<Self> {
         let sub_secs = i64::try_from(rhs.as_secs()).ok()?;
         let mut secs = self.secs.checked_sub(sub_secs)?;
         let sub_nanos = rhs.subsec_nanos();
-        let nanos = if self.nanos >= sub_nanos {
-            self.nanos - sub_nanos
+        let nanos = if self.nanos.0 >= sub_nanos {
+            self.nanos.0 - sub_nanos
         } else {
             secs = secs.checked_sub(1)?;
-            self.nanos + NANOS_PER_SEC as u32 - sub_nanos
+            self.nanos.0 + NANOS_PER_SEC as u32 - sub_nanos
         };
-        Some(Self { secs, nanos })
+        Some(Self { secs, nanos: Nanoseconds(nanos) })
     }
 
     fn sub_nano_time(&self, earlier: &Self) -> Result<Duration, Duration> {
         if *self >= *earlier {
             let mut secs = (self.secs as i128 - earlier.secs as i128) as u64;
-            let nanos = if self.nanos >= earlier.nanos {
-                self.nanos - earlier.nanos
+            let nanos = if self.nanos.0 >= earlier.nanos.0 {
+                self.nanos.0 - earlier.nanos.0
             } else {
                 secs -= 1;
-                self.nanos + NANOS_PER_SEC as u32 - earlier.nanos
+                self.nanos.0 + NANOS_PER_SEC as u32 - earlier.nanos.0
             };
             Ok(Duration::new(secs, nanos))
         } else {
             let mut secs = (earlier.secs as i128 - self.secs as i128) as u64;
-            let nanos = if earlier.nanos >= self.nanos {
-                earlier.nanos - self.nanos
+            let nanos = if earlier.nanos.0 >= self.nanos.0 {
+                earlier.nanos.0 - self.nanos.0
             } else {
                 secs -= 1;
-                earlier.nanos + NANOS_PER_SEC as u32 - self.nanos
+                earlier.nanos.0 + NANOS_PER_SEC as u32 - self.nanos.0
             };
             Err(Duration::new(secs, nanos))
         }
@@ -165,7 +166,7 @@ impl fmt::Debug for Instant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Instant")
             .field("tv_sec", &self.0.secs)
-            .field("tv_nsec", &self.0.nanos)
+            .field("tv_nsec", &self.0.nanos.0)
             .finish()
     }
 }
@@ -173,7 +174,7 @@ impl fmt::Debug for Instant {
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SystemTime(NanoTime);
 
-pub const UNIX_EPOCH: SystemTime = SystemTime(NanoTime { secs: 0, nanos: 0 });
+pub const UNIX_EPOCH: SystemTime = SystemTime(NanoTime { secs: 0, nanos: Nanoseconds(0) });
 
 #[derive(Clone, Debug)]
 pub struct SystemTimeError(Duration);
@@ -270,7 +271,7 @@ impl fmt::Debug for SystemTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SystemTime")
             .field("tv_sec", &self.0.secs)
-            .field("tv_nsec", &self.0.nanos)
+            .field("tv_nsec", &self.0.nanos.0)
             .finish()
     }
 }

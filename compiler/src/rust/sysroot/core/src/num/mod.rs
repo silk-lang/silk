@@ -1,5 +1,7 @@
 //! Numeric types, `NonZero*`, `Wrapping<T>`, `Saturating<T>`, and parsing/error types.
 
+#[doc(hidden)]
+pub mod niche_types;
 pub mod parse_float;
 pub mod parse_int;
 
