@@ -56,7 +56,7 @@ impl PartialEq for FromBytesUntilNulError {
 impl Eq for FromBytesUntilNulError {}
 impl fmt::Debug for FromBytesUntilNulError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FromBytesUntilNulError").finish()
+        f.debug_tuple("FromBytesUntilNulError").field(&self.0).finish()
     }
 }
 impl fmt::Display for FromBytesUntilNulError {

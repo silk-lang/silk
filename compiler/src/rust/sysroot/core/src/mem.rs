@@ -252,7 +252,7 @@ mod manually_drop_imp {
 
     impl<T: fmt::Debug + ?Sized> fmt::Debug for ManuallyDrop<T> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_tuple("ManuallyDrop").field(&&**self).finish()
+            f.debug_struct("ManuallyDrop").field("value", &&**self).finish()
         }
     }
 

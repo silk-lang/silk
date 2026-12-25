@@ -111,7 +111,7 @@ impl fmt::Debug for Layout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Layout")
             .field("size", &self.size)
-            .field("align", &self.align.get())
+            .field("align", &format_args!("{} (1 << {})", self.align, self.align.trailing_zeros()))
             .finish()
     }
 }

@@ -913,15 +913,10 @@ impl<B: Eq, C: Eq> Eq for ControlFlow<B, C> {}
 impl<B: Hash, C: Hash> Hash for ControlFlow<B, C> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
+        crate::mem::discriminant(self).hash(state);
         match self {
-            ControlFlow::Continue(c) => {
-                0u8.hash(state);
-                c.hash(state);
-            }
-            ControlFlow::Break(b) => {
-                1u8.hash(state);
-                b.hash(state);
-            }
+            ControlFlow::Continue(c) => c.hash(state),
+            ControlFlow::Break(b) => b.hash(state),
         }
     }
 }

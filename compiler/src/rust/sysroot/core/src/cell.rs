@@ -578,7 +578,7 @@ impl<T: fmt::Debug + ?Sized> fmt::Debug for RefCell<T> {
             Ok(r) => f.debug_struct("RefCell").field("value", &&*r).finish(),
             Err(_) => f
                 .debug_struct("RefCell")
-                .field("value", &"<borrowed>")
+                .field("value", &format_args!("<borrowed>"))
                 .finish(),
         }
     }
@@ -876,7 +876,12 @@ impl<T: Eq> Eq for OnceCell<T> {}
 
 impl<T: fmt::Debug> fmt::Debug for OnceCell<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("OnceCell").field(&self.get()).finish()
+        let mut d = f.debug_tuple("OnceCell");
+        match self.get() {
+            Some(v) => d.field(v),
+            None => d.field(&format_args!("<uninit>")),
+        };
+        d.finish()
     }
 }
 

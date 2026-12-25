@@ -428,9 +428,14 @@ impl FusedIterator for CharIndices<'_> {}
 
 /// An iterator over the bytes of a string slice.
 #[derive(Clone)]
-#[derive(Debug)]
 pub struct Bytes<'a> {
     iter: crate::slice::Iter<'a, u8>,
+}
+
+impl fmt::Debug for Bytes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Bytes").field(&self.iter.clone().copied()).finish()
+    }
 }
 
 impl<'a> Iterator for Bytes<'a> {

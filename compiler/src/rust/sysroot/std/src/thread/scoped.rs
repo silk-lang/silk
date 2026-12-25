@@ -75,7 +75,7 @@ impl<'scope, T> ScopedJoinHandle<'scope, T> {
 
 impl<T> fmt::Debug for ScopedJoinHandle<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ScopedJoinHandle").finish()
+        f.debug_struct("ScopedJoinHandle").finish_non_exhaustive()
     }
 }
 

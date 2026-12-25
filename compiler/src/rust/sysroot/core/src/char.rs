@@ -73,7 +73,7 @@ impl PartialEq for CharTryFromError {
 impl Eq for CharTryFromError {}
 impl fmt::Debug for CharTryFromError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CharTryFromError").finish()
+        f.debug_tuple("CharTryFromError").field(&self.0).finish()
     }
 }
 impl fmt::Display for CharTryFromError {
@@ -114,7 +114,7 @@ impl PartialEq for TryFromCharError {
 impl Eq for TryFromCharError {}
 impl fmt::Debug for TryFromCharError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TryFromCharError").finish()
+        f.debug_tuple("TryFromCharError").field(&self.0).finish()
     }
 }
 impl fmt::Display for TryFromCharError {

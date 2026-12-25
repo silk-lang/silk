@@ -111,7 +111,7 @@ mod imp {
 
     impl<T: ?Sized> fmt::Debug for PhantomData<T> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("PhantomData")
+            write!(f, "PhantomData<{}>", crate::any::type_name::<T>())
         }
     }
 
@@ -245,7 +245,7 @@ mod imp {
 
     impl<T: ?Sized> crate::fmt::Debug for PhantomData<T> {
         fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-            f.write_str("PhantomData")
+            write!(f, "PhantomData<{}>", crate::any::type_name::<T>())
         }
     }
 

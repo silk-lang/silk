@@ -4,7 +4,7 @@ use crate::clone::Clone;
 use crate::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
 use crate::convert::From;
 use crate::fmt::{self, Write};
-use crate::hash::Hash;
+use crate::hash::{Hash, Hasher};
 use crate::marker::Copy;
 use crate::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 use crate::option::Option::{self, None, Some};
@@ -19,15 +19,27 @@ pub enum IpAddr {
 }
 
 /// An IPv4 address.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ipv4Addr {
     octets: [u8; 4],
 }
 
+impl Hash for Ipv4Addr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        u32::from_ne_bytes(self.octets).hash(state);
+    }
+}
+
 /// An IPv6 address.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ipv6Addr {
     octets: [u8; 16],
+}
+
+impl Hash for Ipv6Addr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        u128::from_ne_bytes(self.octets).hash(state);
+    }
 }
 
 impl IpAddr {

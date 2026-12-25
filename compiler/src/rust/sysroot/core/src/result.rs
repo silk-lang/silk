@@ -464,15 +464,10 @@ impl<T: Ord, E: Ord> Ord for Result<T, E> {
 impl<T: Hash, E: Hash> Hash for Result<T, E> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
+        crate::mem::discriminant(self).hash(state);
         match self {
-            Ok(x) => {
-                0u8.hash(state);
-                x.hash(state);
-            }
-            Err(e) => {
-                1u8.hash(state);
-                e.hash(state);
-            }
+            Ok(x) => x.hash(state),
+            Err(e) => e.hash(state),
         }
     }
 }

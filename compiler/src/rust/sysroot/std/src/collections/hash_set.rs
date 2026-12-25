@@ -266,20 +266,13 @@ impl<T: Eq + Hash, S: BuildHasher + Default> FromIterator<T> for HashSet<T, S> {
 
 impl<T: Eq + Hash, S: BuildHasher> Extend<T> for HashSet<T, S> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        let iter = iter.into_iter();
-        let (lower, _) = iter.size_hint();
-        self.reserve(lower);
-        for item in iter {
-            self.insert(item);
-        }
+        self.map.extend(iter.into_iter().map(|item| (item, ())));
     }
 }
 
 impl<'a, T: Eq + Hash + Copy, S: BuildHasher> Extend<&'a T> for HashSet<T, S> {
     fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
-        for &item in iter {
-            self.insert(item);
-        }
+        self.extend(iter.into_iter().copied());
     }
 }
 

@@ -658,9 +658,16 @@ impl Ord for Path {
 
 impl Hash for Path {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for c in self.components() {
-            c.hash(state);
+        // Separators and what they enclose do not count, and the lengths tell `a/b` from `ab`.
+        let mut lengths = 0usize;
+        for (i, part) in self.as_os_str().as_encoded_bytes().split(|b| *b == b'/').enumerate() {
+            if part.is_empty() || (i > 0 && part == b".") {
+                continue;
+            }
+            state.write(part);
+            lengths = lengths.wrapping_add(part.len()).rotate_right(2);
         }
+        state.write_usize(lengths);
     }
 }
 

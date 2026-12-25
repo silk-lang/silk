@@ -542,12 +542,9 @@ impl<T: Ord> Ord for Option<T> {
 impl<T: Hash> Hash for Option<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            Some(x) => {
-                1u8.hash(state);
-                x.hash(state);
-            }
-            None => 0u8.hash(state),
+        crate::mem::discriminant(self).hash(state);
+        if let Some(x) = self {
+            x.hash(state);
         }
     }
 }

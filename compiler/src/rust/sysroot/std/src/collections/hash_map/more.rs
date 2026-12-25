@@ -9,8 +9,8 @@ use core::mem;
 use core::ptr::{self, NonNull};
 
 use super::{
-    is_full, Drain, Entry, HashMap, IntoIter, IntoKeys, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry,
-    Values, ValuesMut, CTRL_DELETED,
+    erase, is_full, Drain, Entry, HashMap, IntoIter, IntoKeys, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry,
+    Values, ValuesMut,
 };
 
 /// Iterator that removes the entries that a function selects.
@@ -21,6 +21,7 @@ pub struct ExtractIf<'a, K, V, F> {
     cap: usize,
     idx: usize,
     len: &'a mut usize,
+    growth_left: &'a mut usize,
     _marker: PhantomData<&'a mut (K, V)>,
 }
 
@@ -33,14 +34,14 @@ impl<K, V, S> HashMap<K, V, S> {
     where
         F: FnMut(&K, &mut V) -> bool,
     {
-        ExtractIf { pred, ptr: self.ptr, cap: self.cap, idx: 0, len: &mut self.len, _marker: PhantomData }
+        ExtractIf { pred, ptr: self.ptr, cap: self.cap, idx: 0, len: &mut self.len, growth_left: &mut self.growth_left, _marker: PhantomData }
     }
 }
 
 impl<K, V, F> ExtractIf<'_, K, V, F> {
     /// The rest of the entries of `map`, for `next_where`.
     pub(in crate::collections) fn all<S>(map: &mut HashMap<K, V, S>) -> ExtractIf<'_, K, V, ()> {
-        ExtractIf { pred: (), ptr: map.ptr, cap: map.cap, idx: 0, len: &mut map.len, _marker: PhantomData }
+        ExtractIf { pred: (), ptr: map.ptr, cap: map.cap, idx: 0, len: &mut map.len, growth_left: &mut map.growth_left, _marker: PhantomData }
     }
 
     /// What `size_hint` tells.
@@ -62,7 +63,9 @@ impl<K, V, F> ExtractIf<'_, K, V, F> {
                 if is_full(*ctrl.add(i)) {
                     let entry = &mut *buckets.add(i);
                     if pred(&entry.0, &mut entry.1) {
-                        *ctrl.add(i) = CTRL_DELETED;
+                        if erase(ctrl, self.cap, i) {
+                            *self.growth_left += 1;
+                        }
                         *self.len -= 1;
                         return Some(ptr::read(entry));
                     }
@@ -143,15 +146,6 @@ impl<'a, K, V> Entry<'a, K, V> {
             }
             Entry::Vacant(entry) => entry.insert_entry(value),
         }
-    }
-}
-
-impl<'a, K: 'a, V: 'a> VacantEntry<'a, K, V> {
-    /// Puts `value` into the entry, and gives the entry.
-    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
-        let (idx, ptr, cap) = (self.idx, self.ptr, self.cap);
-        let len = self.put(value);
-        OccupiedEntry { idx, ptr, cap, len, _marker: PhantomData }
     }
 }
 
