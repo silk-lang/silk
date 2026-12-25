@@ -61,7 +61,7 @@ import std.cli.completion
 import std.mem.system { SystemAllocator }
 import std.io
 
-struct Args { pub file: str, pub quiet: bool }
+struct Args<'a> { pub file: str<'a>, pub quiet: bool }
 
 const SPEC = static {
   cli.builder<Args>("demo-tool", "demo")
