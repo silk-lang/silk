@@ -1,0 +1,319 @@
+//! Remembers proofs, so that only what changed is proved again.
+//!
+//! A proof is known by everything that it can see: the SSA of the contract and of all that can be
+//! reached from it, and which of those names have no body. Places in the source are left out, so a
+//! new comment changes nothing. Names of locals are not part of the SSA at all. A name that only its
+//! module sees counts without the module, so copies of an instance in several modules share a proof.
+//!
+//! Only proofs are kept. What was not proved is tried again, so that its report is about the source
+//! as it is now.
+import backend.ssa_data { DataObject }
+import backend.ssa_function { Block, Constant, SsaFunction }
+import c.disk_cache { Key128 }
+import lang.persist_cache { PersistCache }
+import lang.verify.program { NONE, Program, withoutOwner }
+import semantic.content_hash { ContentHash, HashStream }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.fs { StatBatch }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+const REVISION: str = "silk-proof-v2"
+
+fn addText(out: &mut HashStream, text: &[u8]) {
+  out.appendWord(@cast<u64>(text.len), 8)
+  out.append(text)
+}
+
+fn addHash(out: &mut HashStream, hash: ContentHash) {
+  out.appendWord(hash.high, 8)
+  out.appendWord(hash.low, 8)
+}
+
+const fn isPlace(name: str) -> bool {
+  return name.len == 5 && name[0] == 'p' && name[1] == 'l' && name[2] == 'a' && name[3] == 'c' && name[4] == 'e'
+}
+
+// Adds every field of `value` but the places. A type with a field that this cannot read does not
+// compile, so a new field of an instruction is never forgotten.
+fn addValue<T>(out: &mut HashStream, value: &T) {
+  static if (Type.isBool<T>()) {
+    out.appendByte(*value ? 1 : 0)
+  } else static if (Type.isInt<T>()) {
+    out.appendWord(@cast<u64>(*value), Type.sizeOf<T>())
+  } else static if (Type.isEnum<T>()) {
+    out.appendWord(@cast<u64>(Type.tagOf(*value)), 2)
+    static if (Type.isTaggedEnum<T>()) {
+      static for (v in Type.variants<T>()) {
+        static if (v.hasPayload) {
+          if (Type.isVariant(value, v)) { addValue(out, &Type.payload(value, v)) }
+        }
+      }
+    }
+  } else static if (Type.isStruct<T>()) {
+    static if (Type.fieldCount<T>() == 0) { @compileError("a proof depends on fields that are not visible") }
+    static for (f in Type.fields<T>()) {
+      static if (!isPlace(f.name)) { addValue(out, &Type.field(value, f)) }
+    }
+  } else {
+    @compileError("a proof depends on a type that has no digest")
+  }
+}
+
+fn addWords(out: &mut HashStream, words: &[u64]) {
+  out.appendWord(@cast<u64>(words.len), 8)
+  for (var i = 0usize; i < words.len; i++) { out.appendWord(words[i], 8) }
+}
+
+fn addBlock(out: &mut HashStream, f: &SsaFunction, block: &Block) {
+  addWords(out, block.parameters.asSlice())
+  const instructions = block.instructions.asSlice()
+  out.appendWord(@cast<u64>(instructions.len), 8)
+  for (var i = 0usize; i < instructions.len; i++) {
+    const instruction = f.instructionRef(instructions[i])
+    out.appendWord(@cast<u64>(instructions[i]), 4)
+    addValue(out, instruction)
+    addWords(out, f.operandsOfInst(instruction))
+    match instruction.operation {
+      .Shuffle { start, count } => { addWords(out, f.immediatesAt(start, count)) },
+      _ => {},
+    }
+  }
+  addValue(out, &block.exit)
+  out.appendWord(block.value, 8)
+  out.appendWord(block.secondValue, 8)
+  out.appendWord(block.thirdValue, 8)
+  out.appendWord(block.fourthValue, 8)
+  out.appendWord(@cast<u64>(block.addressTag), 4)
+  addWords(out, block.cases.asSlice())
+  const edges = block.edges.asSlice()
+  out.appendWord(@cast<u64>(edges.len), 8)
+  for (var i = 0usize; i < edges.len; i++) {
+    out.appendWord(@cast<u64>(edges[i].block), 8)
+    addWords(out, edges[i].arguments.asSlice())
+  }
+}
+
+/// The digest of a function as the prover sees it.
+pub fn digestOfFunction(f: &SsaFunction) -> ContentHash {
+  var out = ContentHash.stream()
+  addText(&mut out, f.name())
+  addText(&mut out, f.targetFeatures())
+  addText(&mut out, f.literalPool.asBytes())
+  addValue(&mut out, &f.literalSymbol)
+  addValue(&mut out, &f.addressBits)
+  addValue(&mut out, &f.callingConvention)
+  addValue(&mut out, &f.variadic)
+  addValue(&mut out, &f.inboundsIndex)
+  addValue(&mut out, &f.strictFloat)
+  addValue(&mut out, &f.resultExtension)
+  addValue(&mut out, &f.resultClass)
+  addValue(&mut out, &f.result)
+  addValue(&mut out, &f.secondResultKind)
+  addValue(&mut out, &f.thirdResultKind)
+  addValue(&mut out, &f.fourthResultKind)
+  addWords(&mut out, f.arguments.asSlice())
+  const arguments = f.arguments.asSlice()
+  for (var i = 0usize; i < arguments.len; i++) {
+    const abi = f.argumentAbi(i)
+    addValue(&mut out, &abi)
+    const class = f.argumentValueClass(i)
+    addValue(&mut out, &class)
+    out.appendWord(f.reachOf(arguments[i]), 8)
+    out.appendWord(f.readReachOf(arguments[i]), 8)
+    out.appendByte(f.isExclusive(arguments[i]) ? 1 : 0)
+    out.appendByte(f.isBoolean(arguments[i]) ? 1 : 0)
+    out.appendByte(f.isReturnAddress(arguments[i]) ? 1 : 0)
+  }
+  const values = f.valueSlice()
+  out.appendWord(@cast<u64>(values.len), 8)
+  for (var i = 0usize; i < values.len; i++) { addValue(&mut out, &values[i]) }
+  const constants: &[Constant] = f.constantsSlice()
+  out.appendWord(@cast<u64>(constants.len), 8)
+  for (var i = 0usize; i < constants.len; i++) { addValue(&mut out, &constants[i]) }
+  out.appendWord(@cast<u64>(f.symbolCount()), 8)
+  for (var i = 0usize; i < f.symbolCount(); i++) {
+    addText(&mut out, f.symbolName(i))
+    const fact = f.symbolFact(i)
+    addValue(&mut out, &fact)
+    out.appendByte(f.isOwn(i) ? 1 : 0)
+  }
+  const slots = f.slotsSlice()
+  out.appendWord(@cast<u64>(slots.len), 8)
+  for (var i = 0usize; i < slots.len; i++) { addValue(&mut out, &slots[i]) }
+  out.appendWord(@cast<u64>(f.callAbiCount()), 8)
+  for (var i = 0usize; i < f.callAbiCount(); i++) {
+    const abi = f.callAbi(i)
+    addValue(&mut out, &abi)
+    const parameters = f.callParameterAbisOf(i)
+    for (var p = 0usize; p < parameters.len; p++) {
+      addValue(&mut out, &parameters[p])
+      const class = f.callParameterValueClass(i, p)
+      addValue(&mut out, &class)
+    }
+  }
+  out.appendWord(@cast<u64>(f.asmCount()), 8)
+  for (var i = 0usize; i < f.asmCount(); i++) {
+    const code = f.asmAt(i)
+    addText(&mut out, code.template.asBytes())
+    addText(&mut out, code.constraints.asBytes())
+    addText(&mut out, code.clobbers.asBytes())
+    addValue(&mut out, &code.memory)
+    addValue(&mut out, &code.sideEffects)
+    addValue(&mut out, &code.noReturn)
+  }
+  out.appendWord(@cast<u64>(f.blockCount()), 8)
+  for (var i = 0usize; i < f.blockCount(); i++) { addBlock(&mut out, f, f.block(i)) }
+  return out.finish()
+}
+
+/// The digest of a data object as the prover sees it.
+pub fn digestOfObject(object: &DataObject) -> ContentHash {
+  var out = ContentHash.stream()
+  addText(&mut out, object.symbol.asBytes())
+  addValue(&mut out, &object.alignment)
+  addText(&mut out, object.image.asBytes())
+  addValue(&mut out, &object.local)
+  addValue(&mut out, &object.readonly)
+  const pointers = object.pointers.asSlice()
+  out.appendWord(@cast<u64>(pointers.len), 8)
+  for (var i = 0usize; i < pointers.len; i++) {
+    addText(&mut out, pointers[i].symbol.asBytes())
+    addValue(&mut out, &pointers[i].offset)
+    addValue(&mut out, &pointers[i].addend)
+    addValue(&mut out, &pointers[i].size)
+    addValue(&mut out, &pointers[i].blockTag)
+  }
+  return out.finish()
+}
+
+/// What identifies the running compiler: the size and times of its file. Another prover may decide
+/// otherwise, and a cache directory that the user chose can outlive the compiler that filled it.
+pub fn compilerIdentity(a: AllocRef, exePath: &[u8]) -> Result<ContentHash, AllocError> {
+  var out = ContentHash.stream()
+  out.appendStr(REVISION)
+  var batch = StatBatch.new(a)
+  var found = try batch.stat(exePath)
+  static if (Target.os == TargetOs.Linux) { if (!found.exists) { found = try batch.stat("/proc/self/exe") } }
+  addValue(&mut out, &found)
+  return .Ok(out.finish())
+}
+
+/// Makes the keys of the proofs of one program.
+pub owned struct Keys<'a> {
+  _program: &'a Program<'a>,
+  /// The digests of the functions and of the objects by their position in the program.
+  _functions: &'a [ContentHash],
+  _objects: &'a [ContentHash],
+  _base: ContentHash,
+  // The last key that reached each entity, and which one of its entities that was.
+  _reached: Vec<u32>,
+  _number: Vec<u32>,
+  _count: u32,
+  /// What the last key is about, in the order in which it was reached.
+  pub seen: Vec<u32>,
+}
+
+impl<'a> Keys<'a> {
+  /// `compiler` and `budget` can change what the prover finds.
+  pub fn new(
+    a: AllocRef, program: &'a Program<'a>, functions: &'a [ContentHash], objects: &'a [ContentHash], compiler: ContentHash, budget: u64,
+  ) -> Result<Keys<'a>, AllocError> {
+    var base = ContentHash.stream()
+    addHash(&mut base, compiler)
+    base.appendWord(budget, 8)
+    var reached = Vec<u32>.new(a)
+    try reached.pushRepeated(0, program.entityCount())
+    var number = Vec<u32>.new(a)
+    try number.pushRepeated(0, program.entityCount())
+    return .Ok(Keys {
+      ._program = program, ._functions = functions, ._objects = objects, ._base = base.finish(), ._reached = reached,
+      ._number = number, ._count = 0, .seen = Vec<u32>.new(a),
+    })
+  }
+
+  // Adds the entity `id` to the key: which of those that it saw it is.
+  fn reach(self: &mut Self, out: &mut HashStream, id: u32) -> Result<bool, AllocError> {
+    if (id == NONE) {
+      out.appendWord(@cast<u64>(NONE), 4)
+      return .Ok(true)
+    }
+    const at = @cast<usize>(id)
+    if (self._reached.asSlice()[at] != self._count) {
+      self._reached.asMutSlice()[at] = self._count
+      self._number.asMutSlice()[at] = @cast<u32>(self.seen.len())
+      try self.seen.push(id)
+    }
+    out.appendWord(@cast<u64>(self._number.asSlice()[at]), 4)
+    return .Ok(true)
+  }
+
+  /// The key of the proof that `target` keeps `contract`, for an interface method as a method of `table`.
+  pub fn of(self: &mut Self, contract: u32, target: u32, table: u32) -> Result<Key128, AllocError> {
+    const program = self._program
+    var out = ContentHash.stream()
+    addHash(&mut out, self._base)
+    self._count++
+    self.seen.clear()
+    try self.reach(&mut out, contract)
+    try self.reach(&mut out, target)
+    try self.reach(&mut out, table)
+    for (var i = 0usize; i < self.seen.len(); i++) {
+      const id = self.seen.asSlice()[i]
+      const entity = program.entity(id)
+      addText(&mut out, withoutOwner(entity.name))
+      // What has no body is as much a part of the proof as what has one.
+      const parts: u8 = (entity.function != NONE ? 1u8 : 0u8) | (entity.object != NONE ? 2u8 : 0u8) | (entity.contract != NONE ? 4u8 : 0u8)
+      | (entity.isConstant ? 8u8 : 0u8) | (program.isContract(id) ? 16u8 : 0u8)
+      out.appendByte(parts)
+      try self.reach(&mut out, entity.contract)
+      if (entity.function != NONE) {
+        addHash(&mut out, self._functions[@cast<usize>(entity.function)])
+        const f: &SsaFunction = program.function(entity.function)
+        for (var s = 0usize; s < f.symbolCount(); s++) { try self.reach(&mut out, program.link(entity.function, s)) }
+      }
+      if (entity.object != NONE) {
+        addHash(&mut out, self._objects[@cast<usize>(entity.object)])
+        const pointers = program.object(entity.object).pointers.asSlice()
+        for (var p = 0usize; p < pointers.len; p++) { try self.reach(&mut out, program.find(pointers[p].symbol.asBytes())) }
+      }
+    }
+    const hash = out.finish()
+    return .Ok(Key128 { .high = hash.high, .low = hash.low })
+  }
+}
+
+/// What is kept of a proof.
+pub owned struct Known {
+  pub isPartial: bool,
+  /// The contracts that it relies on.
+  pub uses: Vec<u32>,
+}
+
+/// The proof kept under `key`, a key about `seen`.
+pub fn recall(a: AllocRef, persist: &PersistCache, key: Key128, seen: &[u32]) -> Result<Option<Known>, AllocError> {
+  const bytes = match persist.proof(key) { .Some(found) => found, .None => { return .Ok(.None) } }
+  if (bytes.len % 4 != 1 || bytes[0] > 1) { return .Ok(.None) }
+  var known = Known { .isPartial = bytes[0] == 1, .uses = Vec<u32>.new(a) }
+  for (var i = 1usize; i < bytes.len; i += 4) {
+    const at = @cast<usize>(bytes[i]) | (@cast<usize>(bytes[i + 1]) << 8) | (@cast<usize>(bytes[i + 2]) << 16) | (@cast<usize>(bytes[i + 3]) << 24)
+    if (at >= seen.len) { return .Ok(.None) }
+    try known.uses.push(seen[at])
+  }
+  return .Ok(.Some(known))
+}
+
+/// Keeps a proof under `key`, a key about `seen`.
+pub fn keep(a: AllocRef, persist: &mut PersistCache, key: Key128, seen: &[u32], isPartial: bool, uses: &[u32]) -> Result<bool, AllocError> {
+  var bytes = ByteBuf.new(a)
+  try bytes.push(isPartial ? 1 : 0)
+  for (var i = 0usize; i < uses.len; i++) {
+    var at = 0usize
+    while (at < seen.len && seen[at] != uses[i]) { at++ }
+    // The key would not notice a change of it.
+    if (at == seen.len) { return .Ok(false) }
+    for (var b = 0u32; b < 32; b += 8) { try bytes.push(@cast<u8>((at >> b) & 0xFF)) }
+  }
+  return persist.storeProof(key, bytes.asBytes())
+}

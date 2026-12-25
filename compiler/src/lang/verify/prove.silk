@@ -1,0 +1,367 @@
+//! Proves the contracts of a program, and says what each proof is worth.
+//!
+//! A proof takes the contracts of the functions it calls for granted, and for a method called through
+//! an interface the contract of that method. So those are proved too: the ones of functions, and that
+//! every type of the program that implements the method keeps its contract. What was proved from
+//! something that is not proved counts as conditional.
+//!
+//! Every module that uses an instance of a generic function has a copy of it, with the contract. Copies
+//! that are the same count as one.
+import driver.worker_group { WorkerContext, runWorkers }
+import lang.driver { BuildCtx, defaultWorkerCount }
+import lang.persist_cache { PersistCache }
+import lang.verify.cache { Keys, compilerIdentity, keep, recall }
+import lang.verify.contract { Checker, Finding, Outcome, Report }
+import lang.verify.load { Loader }
+import lang.verify.program { Implementation, NONE, Program, withoutOwner }
+import lang.verify.unit { CONTRACT, INSTANCE }
+import c.disk_cache { Key128 }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.sync.atomic { AtomicUsize, Ordering }
+import std.text { eq, startsWith }
+import std.time { Instant }
+
+/// What has to keep a contract.
+pub struct Goal {
+  pub contract: u32,
+  pub target: u32,
+  /// For the contract of an interface method, the method table that `target` is in, else `NONE`.
+  pub table: u32,
+}
+
+/// What came out for one goal.
+pub owned struct Proof {
+  pub goal: Goal,
+  pub outcome: Outcome,
+  pub findings: Vec<Finding>,
+  /// The contracts it relies on.
+  pub uses: Vec<u32>,
+  /// With `--smt-out`, what the solver was asked.
+  pub script: ByteBuf,
+  pub isCached: bool,
+  pub time: u64,
+  // The next proof about the same contract, or `NONE`.
+  next: u32,
+}
+
+/// A goal on its way to a proof.
+pub owned struct Task {
+  goal: Goal,
+  key: Key128,
+  /// What the proof can see, as the key counts it.
+  seen: Vec<u32>,
+  /// What the cache knows about it.
+  known: Option<Proof>,
+}
+
+/// What stands for the contracts that are the same as `contract`.
+struct Copy {
+  contract: u32,
+  key: Key128,
+}
+
+pub fn isProved(outcome: Outcome) -> bool { return outcome == .Proved || outcome == .Partial }
+
+struct ProofQueue<'a> {
+  b: BuildCtx<'a>,
+  program: *const Program<'static>,
+  next: AtomicUsize,
+  tasks: *Task,
+  count: usize,
+}
+
+fn proveOne<'a>(a: AllocRef, program: &'a Program<'a>, checker: &mut Checker<'a>, goal: Goal) -> Result<Proof, AllocError> {
+  const start = Instant.now()
+  const report = goal.table == NONE ? try checker.prove(goal.target)
+  : try checker.proveImplementation(Implementation { .contract = goal.contract, .table = goal.table, .target = goal.target })
+  var uses = Vec<u32>.new(a)
+  for (var i = 0usize; i < report.dependencies.len(); i++) {
+    const id = report.dependencies.asSlice()[i]
+    if (id != report.contract && program.isContract(id)) { try uses.push(id) }
+  }
+  try uses.pushSlice(report.trusted.asSlice())
+  // What it takes for granted is looked at once everything is proved.
+  var outcome = report.outcome
+  if (outcome == .Conditional) { outcome = report.isPartial || report.isRecursive ? Outcome.Partial : Outcome.Proved }
+  return .Ok(Proof {
+    .goal = goal, .outcome = outcome, .findings = report.findings, .uses = uses,
+    .script = try checker.executor.script.clone(a), .isCached = false, .time = start.elapsed().asUs(), .next = NONE,
+  })
+}
+
+fn workOnProofs(worker: WorkerContext) -> bool {
+  unsafe {
+    const q = &*@cast<*const ProofQueue<'static>>(worker.context)
+    const a = q.b.workerAlloc.asAllocRef()
+    const program = &*q.program
+    var checker: Option<Checker<'static>> = .None
+    while (true) {
+      const i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.count) { break }
+      // The place in the list belongs to this worker.
+      const task = &mut *(q.tasks + i)
+      if (Type.isVariant(&task.known, .Some)) { continue }
+      if (Type.isVariant(&checker, .None)) {
+        checker = match Checker.new(a, program) { .Ok(made) => .Some(made), .Err(_) => { return false } }
+      }
+      if let .Some(own) = &mut checker {
+        own.executor.isExporting = q.b.opts.proof.smtOut.len() != 0
+        if (q.b.opts.proof.budget != 0) { own.executor.solver.budget = q.b.opts.proof.budget }
+        task.known = match proveOne(a, program, own, task.goal) { .Ok(proof) => .Some(proof), .Err(_) => { return false } }
+      }
+    }
+  }
+  return true
+}
+
+pub owned struct Prover<'a> {
+  _b: BuildCtx<'a>,
+  _program: &'a Program<'a>,
+  _keys: Keys<'a>,
+  _implementations: Vec<Implementation>,
+  /// The proofs: first those of the goals that were asked for.
+  pub proofs: Vec<Proof>,
+  // The first proof about each entity that is a contract, or `NONE`.
+  _first: Vec<u32>,
+  // For each entity, whether every implementation of the interface method it is the contract of is known.
+  _isCovered: Vec<bool>,
+  _isAsked: Vec<bool>,
+  // For each entity that is a contract, the one that stands for it, and those that stand for instances.
+  _standIn: Vec<u32>,
+  _copies: Vec<Copy>,
+}
+
+// Whether `implementations` has a method for `contract` in every one of `tables`.
+fn coversAll<'a>(program: &Program<'a>, implementations: &[Implementation], contract: u32, tables: &[ByteBuf]) -> bool {
+  for (var t = 0usize; t < tables.len; t++) {
+    const table = program.find(tables[t].asBytes())
+    var isFound = false
+    for (var i = 0usize; i < implementations.len; i++) {
+      if (implementations[i].contract == contract && implementations[i].table == table) { isFound = true }
+    }
+    if (table == NONE || !isFound) { return false }
+  }
+  return true
+}
+
+impl<'a> Prover<'a> {
+  pub fn new(
+    b: BuildCtx<'a>, program: &'a Program<'a>, loader: &Loader, functions: &'a [ContentHash], objects: &'a [ContentHash],
+  ) -> Result<Prover<'a>, AllocError> {
+    const a = b.alloc
+    const implementations = try program.implementations(a)
+    const count = program.entityCount()
+    var isCovered = Vec<bool>.new(a)
+    for (var i = 0usize; i < count; i++) {
+      const tables = program.isContract(@cast<u32>(i)) ? loader.tablesOf(program.entity(@cast<u32>(i)).name) : Option<&[ByteBuf]>.None
+      try isCovered.push(match tables {
+        .Some(symbols) => coversAll(program, implementations.asSlice(), @cast<u32>(i), symbols), .None => false
+      })
+    }
+    var first = Vec<u32>.new(a)
+    try first.pushRepeated(NONE, count)
+    var standIn = Vec<u32>.new(a)
+    for (var i = 0usize; i < count; i++) { try standIn.push(@cast<u32>(i)) }
+    var isAsked = Vec<bool>.new(a)
+    try isAsked.pushRepeated(false, count)
+    return .Ok(Prover {
+      ._b = b, ._program = program, ._implementations = implementations, .proofs = Vec<Proof>.new(a), ._first = first, ._isCovered = isCovered,
+      ._isAsked = isAsked, ._standIn = standIn, ._copies = Vec<Copy>.new(a),
+      ._keys = try Keys.new(a, program, functions, objects, try compilerIdentity(a, b.exePath), b.opts.proof.budget),
+    })
+  }
+
+  fn makeTask(self: &mut Self, contract: u32, target: u32, table: u32, persist: &PersistCache) -> Result<Task, AllocError> {
+    const a = self._b.alloc
+    const goal = Goal { .contract = contract, .target = target, .table = table }
+    const key = try self._keys.of(contract, target, table)
+    var seen = Vec<u32>.new(a)
+    try seen.pushSlice(self._keys.seen.asSlice())
+    var task = Task { .goal = goal, .key = key, .seen = seen, .known = .None }
+    // A kept proof has no questions to export.
+    if (self._b.opts.proof.smtOut.len() != 0) { return .Ok(task) }
+    if let .Some(known) = try recall(a, persist, key, task.seen.asSlice()) {
+      task.known = .Some(Proof {
+        .goal = goal, .outcome = known.isPartial ? .Partial : .Proved, .findings = Vec<Finding>.new(a), .uses = known.uses,
+        .script = ByteBuf.new(a), .isCached = true, .time = 0, .next = NONE,
+      })
+    }
+    return .Ok(task)
+  }
+
+  // Whether another contract stands for the one that `task` is about, the contract of an instance.
+  fn isCopy(self: &mut Self, task: &Task) -> Result<bool, AllocError> {
+    const contract = task.goal.contract
+    const name = withoutOwner(self._program.entity(contract).name)
+    if (!startsWith(name, INSTANCE)) { return .Ok(false) }
+    for (var i = 0usize; i < self._copies.len(); i++) {
+      const other = *self._copies.at(i)
+      if (other.key.high != task.key.high || other.key.low != task.key.low) { continue }
+      if (!eq(withoutOwner(self._program.entity(other.contract).name), name)) { continue }
+      self._standIn.asMutSlice()[@cast<usize>(contract)] = other.contract
+      return .Ok(true)
+    }
+    try self._copies.push(Copy { .contract = contract, .key = task.key })
+    return .Ok(false)
+  }
+
+  /// Adds what shows that `contract` is kept to `tasks`, unless it was added before. False when no code
+  /// of the program has to keep it.
+  pub fn ask(self: &mut Self, contract: u32, tasks: &mut Vec<Task>, persist: &PersistCache) -> Result<bool, AllocError> {
+    if (self._isAsked.asSlice()[@cast<usize>(contract)]) { return .Ok(true) }
+    self._isAsked.asMutSlice()[@cast<usize>(contract)] = true
+    const name = self._program.entity(contract).name
+    const target = self._program.find(name[0..name.len - CONTRACT.len])
+    if (target != NONE && self._program.entity(target).function != NONE) {
+      const task = try self.makeTask(contract, target, NONE, persist)
+      if (!try self.isCopy(&task)) { try tasks.push(task) }
+      return .Ok(true)
+    }
+    const first = tasks.len()
+    for (var i = 0usize; i < self._implementations.len(); i++) {
+      const of = *self._implementations.at(i)
+      if (of.contract != contract) { continue }
+      const task = try self.makeTask(contract, of.target, of.table, persist)
+      var isKnown = false
+      for (var t = first; t < tasks.len(); t++) {
+        const other = tasks.at(t).key
+        if (other.high == task.key.high && other.low == task.key.low) { isKnown = true }
+      }
+      if (!isKnown) { try tasks.push(task) }
+    }
+    return .Ok(tasks.len() != first)
+  }
+
+  // Finds the proofs of `tasks` that are not known.
+  fn proveTasks(self: &mut Self, tasks: &mut Vec<Task>, persist: &mut PersistCache) -> Result<bool, AllocError> {
+    const a = self._b.alloc
+    var open = 0usize
+    for (var i = 0usize; i < tasks.len(); i++) { if (Type.isVariant(&tasks.at(i).known, .None)) { open++ } }
+    if (open != 0) {
+      const queue = ProofQueue {
+        .b = self._b, .program = unsafe { @cast<*const Program<'static>>(self._program) }, .next = AtomicUsize.new(0),
+        .tasks = tasks.asMutSlice().ptr, .count = tasks.len(),
+      }
+      // The workers are joined before the program or the list goes away.
+      if (!try unsafe {
+        runWorkers(a, { .context = @cast<*const void>(&queue) }, &workOnProofs, open, defaultWorkerCount(self._b.opts))
+      }) { return .Err(.OutOfMemory) }
+    }
+    for (var i = 0usize; i < tasks.len(); i++) {
+      const task = &mut tasks.asMutSlice()[i]
+      if let .Some(proof) = replace(&mut task.known, .None) {
+        if (!proof.isCached && self._b.opts.proof.smtOut.len() == 0 && isProved(proof.outcome)) {
+          try keep(a, persist, task.key, task.seen.asSlice(), proof.outcome == .Partial, proof.uses.asSlice())
+        }
+        const contract = @cast<usize>(proof.goal.contract)
+        proof.next = self._first.asSlice()[contract]
+        self._first.asMutSlice()[contract] = @cast<u32>(self.proofs.len())
+        try self.proofs.push(proof)
+      } else { return .Err(.OutOfMemory) }
+    }
+    return .Ok(true)
+  }
+
+  /// Proves `asked`, what these proofs rely on, and so on.
+  pub fn prove(self: &mut Self, asked: Vec<Task>, persist: &mut PersistCache) -> Result<bool, AllocError> {
+    var tasks = asked
+    while (tasks.len() != 0) {
+      const first = self.proofs.len()
+      try self.proveTasks(&mut tasks, persist)
+      tasks = Vec<Task>.new(self._b.alloc)
+      for (var i = first; i < self.proofs.len(); i++) {
+        for (var u = 0usize; u < self.proofs.at(i).uses.len(); u++) {
+          const used = self.proofs.at(i).uses.asSlice()[u]
+          _ = try self.ask(used, &mut tasks, persist)
+        }
+      }
+    }
+    try self.findCycles()
+    return self.settle()
+  }
+
+  // The first proof about `contract`, or `NONE`.
+  fn firstOf(self: &Self, contract: u32) -> u32 {
+    return self._first.asSlice()[@cast<usize>(self._standIn.asSlice()[@cast<usize>(contract)])]
+  }
+
+  // A method that is called again through its interface may never return, and the proof of the method
+  // alone does not show that call.
+  fn findCycles(self: &mut Self) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self.proofs.len(); i++) {
+      const goal = self.proofs.at(i).goal
+      if (goal.table == NONE || self.proofs.at(i).outcome != .Proved) { continue }
+      var isSeen = Vec<bool>.new(self._b.alloc)
+      try isSeen.pushRepeated(false, self.proofs.len())
+      var work = Vec<u32>.new(self._b.alloc)
+      try work.push(@cast<u32>(i))
+      while let .Some(at) = work.pop() {
+        const uses = self.proofs.at(@cast<usize>(at)).uses.asSlice()
+        for (var u = 0usize; u < uses.len; u++) {
+          if (uses[u] == goal.contract) { self.proofs.asMutSlice()[i].outcome = .Partial }
+          for (var p = self.firstOf(uses[u]); p != NONE; p = self.proofs.at(@cast<usize>(p)).next) {
+            if (isSeen.asSlice()[@cast<usize>(p)]) { continue }
+            isSeen.asMutSlice()[@cast<usize>(p)] = true
+            try work.push(p)
+          }
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// How well `contract` was shown to be kept.
+  pub fn worthOf(self: &Self, contract: u32) -> Outcome {
+    var at = self.firstOf(contract)
+    // No type of the program implements the method, or not every type is known.
+    if (at == NONE) { return .Conditional }
+    var worst: Outcome = .Proved
+    for (; at != NONE; at = self.proofs.at(@cast<usize>(at)).next) {
+      const proof = self.proofs.at(@cast<usize>(at))
+      if (proof.goal.table != NONE && !self._isCovered.asSlice()[@cast<usize>(contract)]) { return .Conditional }
+      if (proof.outcome > worst) { worst = proof.outcome }
+    }
+    return worst
+  }
+
+  /// Why `contract` is not proved, to follow its name.
+  pub fn whyNot(self: &Self, contract: u32) -> str<'static> {
+    const isCovered = self._isCovered.asSlice()[@cast<usize>(contract)]
+    const first = self.firstOf(contract)
+    if (first == NONE) {
+      return isCovered ? ", a method that no type of the program implements" : ", and nothing shows that the code behind it keeps it"
+    }
+    for (var at = first; at != NONE; at = self.proofs.at(@cast<usize>(at)).next) {
+      if (!isProved(self.proofs.at(@cast<usize>(at)).outcome)) { return ", which is not proved" }
+    }
+    return ", and the program may implement it in ways that are not known here"
+  }
+
+  // A proof is worth no more than what it relies on.
+  fn settle(self: &mut Self) -> Result<bool, AllocError> {
+    var isChanged = true
+    while (isChanged) {
+      isChanged = false
+      for (var i = 0usize; i < self.proofs.len(); i++) {
+        const before = self.proofs.at(i).outcome
+        if (!isProved(before)) { continue }
+        var after = before
+        const uses = self.proofs.at(i).uses.asSlice()
+        for (var u = 0usize; u < uses.len; u++) {
+          const theirs = self.worthOf(uses[u])
+          const limit = isProved(theirs) ? theirs : Outcome.Conditional
+          if (limit > after) { after = limit }
+        }
+        if (after == before) { continue }
+        self.proofs.asMutSlice()[i].outcome = after
+        isChanged = true
+      }
+    }
+    return .Ok(true)
+  }
+}

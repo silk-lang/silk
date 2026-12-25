@@ -12,7 +12,7 @@
 //! With `memory.isConcrete` the same code runs on numbers: loops turn, contracts are ignored in
 //! favor of bodies, and the first obligation that fails ends the run.
 import backend.ssa_function {
-  Binary, Cast, ConstantForm, Definition, Instruction, Kind, Operation, Predicate, SsaFunction, none
+  Binary, Cast, ConstantForm, Definition, Edge, Instruction, Kind, Operation, Predicate, SsaFunction, none
 }
 import lang.verify.arithmetic as Arithmetic
 import lang.verify.memory {
@@ -22,8 +22,10 @@ import lang.verify.path { DEAD, Paths, START }
 import lang.verify.plan { Plan }
 import lang.verify.program { NONE, Program, Role }
 import lang.verify.shape { Leaf, Shape }
-import lang.verify.solver { Answer, Solver }
-import lang.verify.term { FALSE, TRUE }
+import lang.verify.smtlib as SmtLib
+import lang.verify.solver { Answer, Solver, remake }
+import lang.verify.term { FALSE, TRUE, TermMap, Terms, arityOf }
+import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -39,8 +41,9 @@ pub enum Check : u8 {
 
 /// Why something is unsupported.
 pub enum Reason : u8 {
-  None, Vector, Assembly, Atomic, Stack, Jump, Platform, WideNumber, Recursion, Depth, Steps, Loop, LoopShape, Impure, OpaqueInContract,
-  SelfCall, Contract,
+  None, Vector, Assembly, Atomic, Stack, Jump, Platform, WideNumber, Recursion, Depth, Steps, Loop, LoopShape, Contract,
+  // What a contract itself must not do.
+  Impure, Changing, Ambient, OpaqueInContract, SelfCall,
 }
 
 /// The way to a function that is being run: its caller's site and the place of the call.
@@ -59,6 +62,14 @@ pub struct Obligation {
   pub place: u64,
   pub path: u32,
   pub condition: u32,
+  /// Whether it is about the end of a slice, which a run on numbers cannot tell from its neighbors.
+  pub isBeyond: bool,
+}
+
+// How far the memory of a slice parameter goes.
+struct Extent {
+  length: u32,
+  element: u64,
 }
 
 /// One leaf of a parameter as the proved function gets it.
@@ -130,6 +141,8 @@ struct Change {
   class: u32,
 }
 
+enum Ending : u8 { Unseen, Abort, Other }
+
 /// Which non-local memory a function may write.
 struct Summary {
   isDone: bool,
@@ -142,15 +155,41 @@ struct Summary {
 // What the contract markers of a loop do.
 enum Stage : u8 { Plain, Entry, Assume, Keep }
 
+// Starts the symbol of the place that holds an ambient service.
+const AMBIENT: str = "__silk_ambient__"
 const MOST_DEPTH: usize = 96
 const MOST_CONCRETE_DEPTH: usize = 128
-const MOST_STEPS: u64 = 2000000
-const MOST_TERMS: u32 = 4000000
+const MOST_STEPS: u64 = 500000
+const MOST_TERMS: u32 = 1000000
+// How many turns a loop without an invariant gets when each may be the last, and when a number says that
+// it is not but the turn still adds conditions. All further turns are run as one that knows nothing of
+// what earlier ones changed, as if the invariant were `true`.
 const MOST_TURNS: u32 = 64
+const MOST_COUNTED: u32 = 1024
+// After this many undecided turns, a loop is asked whether it can go on for all of `MOST_TURNS`.
+const FEW_TURNS: u32 = 4
+// By now, a loop over the digits of a number is over.
+const MANY_TURNS: u32 = 24
+const MOST_CONTINUED: u32 = 200
 const MOST_ROUNDS: u32 = 24
 // Addresses below this are null with a field's offset.
 const FIRST_ADDRESS: u64 = 4096
+// How deep to look for null in an address.
+const FEW_PARTS: u32 = 6
 const MOST_LANES: usize = 4
+const MANY_ARRIVALS: u32 = 12
+// How many bytes `memcmp` compares one by one, and on numbers.
+const MOST_COMPARED: u64 = 64
+const MOST_CONCRETE_BYTES: u64 = 4096
+
+/// A loop without an invariant that ran too often to look at each turn.
+pub struct OpenLoop {
+  /// The function it is in, by its position in the program.
+  pub function: u32,
+  pub place: u64,
+  /// The term that says for which inputs it runs that often.
+  pub condition: u32,
+}
 
 pub owned struct Executor<'a> {
   pub memory: Memory<'a>,
@@ -161,6 +200,16 @@ pub owned struct Executor<'a> {
   /// The entities whose bodies, contracts or data the run depends on.
   pub used: Vec<u32>,
   pub shown: Vec<Shown>,
+  // Addresses that were made numbers, and those that were compared with null.
+  pointers: TermMap<bool>,
+  tested: TermMap<bool>,
+  // The slices of the parameters, by the address of their first element.
+  extents: TermMap<Extent>,
+  isBeyond: bool,
+  /// With `isExporting`, every question that the last contract asked the solver, as SMT-LIB text. Each
+  /// one starts anew and ends with the answer as a comment.
+  pub isExporting: bool,
+  pub script: ByteBuf,
   /// The arguments of a run on numbers.
   pub inputs: Vec<u128>,
   /// The path once every `requires` holds, and the one on which the function returned.
@@ -168,14 +217,18 @@ pub owned struct Executor<'a> {
   pub returned: u32,
   /// Obligations that needed no solver.
   pub simple: u32,
-  /// Whether some loop has no `decreases`, and whether an assumed contract has no body to prove.
+  /// Whether some loop has no `decreases`.
   pub isPartial: bool,
-  pub isConditional: bool,
+  pub openLoops: Vec<OpenLoop>,
+  /// The contracts that it takes for granted since no body of the program is known to keep them.
+  pub trusted: Vec<u32>,
   program: &'a Program<'a>,
   isUsed: Vec<bool>,
   plans: Vec<Plan>,
   planOf: Vec<u32>,
   summaries: Vec<Summary>,
+  // Whether a function can only end in an abort, by function.
+  endings: Vec<Ending>,
   // The state being executed.
   path: u32,
   heads: Vec<u32>,
@@ -198,6 +251,10 @@ pub owned struct Executor<'a> {
   stage: Stage,
   turn: u32,
   measure: u32,
+  // How the last way out of the loop was not taken this turn: under which condition, or `NONE`, and
+  // whether some way out was decided by numbers.
+  stay: u32,
+  isCounted: bool,
   // What loops wrote, when some loop asks for it.
   changes: Vec<Change>,
   watchers: u32,
@@ -211,11 +268,24 @@ pub owned struct Executor<'a> {
   destinations: Vec<Target>,
   query: Vec<u32>,
   steps: u64,
+  // For the contract of an interface method, the method that is to keep it.
+  _method: u32,
 }
 
 fn widthOf(kind: Kind) -> u32 { return kind.bits == 0 ? 64 : @cast<u32>(kind.bits) }
 
 fn noLanes() -> Lanes { return Lanes { .at = { NONE, NONE, NONE, NONE } } }
+
+// Whether `value` is computed from constants alone, like the condition of `while (true)`.
+fn isFixed(f: &SsaFunction, value: u64, depth: u32) -> bool {
+  const definition = f.valueRef(value).definition
+  if (definition != .InstResult || depth == 0) { return definition == .Const }
+  const instruction = f.instructionRef(f.valueRef(value).owner)
+  const isPlain = match instruction.operation { .Compare { .. } | .Cast { .. } => true, _ => false }
+  const operands = f.operandsOfInst(instruction)
+  for (var i = 0usize; i < operands.len; i++) { if (!isFixed(f, operands[i], depth - 1)) { return false } }
+  return isPlain
+}
 
 fn emptyHeads(a: AllocRef) -> Vec<u32> { return Vec<u32>.new(a) }
 
@@ -258,21 +328,23 @@ impl<'a> Executor<'a> {
   pub fn new(a: AllocRef, program: &'a Program<'a>) -> Result<Executor<'a>, AllocError> {
     var planOf = Vec<u32>.new(a)
     try planOf.pushRepeated(NONE, program.functionCount())
+    var endings = Vec<Ending>.new(a)
+    try endings.pushRepeated(Ending.Unseen, program.functionCount())
     var summaries = Vec<Summary>.new(a)
     try summaries.pushRepeated(Summary { .isDone = false, .other = false, .arguments = 0 }, program.functionCount())
     var isUsed = Vec<bool>.new(a)
     try isUsed.pushRepeated(false, program.entityCount())
     return .Ok(Executor {
       .memory = try Memory.new(a, program), .paths = Paths.new(a), .solver = Solver.new(a), .obligations = Vec<Obligation>.new(a),
-      .sites = Vec<Site>.new(a), .used = Vec<u32>.new(a), .shown = Vec<Shown>.new(a), .inputs = Vec<u128>.new(a),
-      .assumed = START, .returned = DEAD, .simple = 0, .isPartial = false, .isConditional = false, .program = program,
-      .isUsed = isUsed, .plans = Vec<Plan>.new(a), .planOf = planOf, .summaries = summaries, .path = START,
+      .sites = Vec<Site>.new(a), .used = Vec<u32>.new(a), .shown = Vec<Shown>.new(a), .pointers = TermMap<bool>.new(a), .tested = TermMap<bool>.new(a), .extents = TermMap<Extent>.new(a), .isBeyond = false, .inputs = Vec<u128>.new(a), .isExporting = false, .script = ByteBuf.new(a),
+      .assumed = START, .returned = DEAD, .simple = 0, .isPartial = false, .openLoops = Vec<OpenLoop>.new(a), .trusted = Vec<u32>.new(a), .program = program,
+      .isUsed = isUsed, .plans = Vec<Plan>.new(a), .planOf = planOf, .summaries = summaries, .endings = endings, .path = START,
       .heads = emptyHeads(a), .cells = Vec<u32>.new(a), .pool = Vec<Vec<u32>>.new(a), .free = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .values = Vec<u32>.new(a), .waiting = Vec<u32>.new(a), .arrivals = Vec<Arrival>.new(a),
       .lanes = Vec<u32>.new(a), .live = Vec<Live>.new(a), .results = noLanes(), .pure = 0, .quiet = 0,
-      .stage = .Plain, .turn = 0, .measure = NONE, .changes = Vec<Change>.new(a), .watchers = 0, .announced = NONE,
+      .stage = .Plain, .turn = 0, .measure = NONE, .stay = NONE, .isCounted = false, .changes = Vec<Change>.new(a), .watchers = 0, .announced = NONE,
       .calls = 0, .promised = noLanes(), .guesses = try Table.new(a),
-      .destinations = Vec<Target>.new(a), .query = Vec<u32>.new(a), .steps = 0,
+      .destinations = Vec<Target>.new(a), .query = Vec<u32>.new(a), .steps = 0, ._method = NONE,
     })
   }
 
@@ -285,11 +357,16 @@ impl<'a> Executor<'a> {
     for (var i = 0usize; i < self.used.len(); i++) { self.isUsed.asMutSlice()[*self.used.at(i)] = false }
     self.used.clear()
     self.shown.clear()
+    self.pointers.reset()
+    self.tested.reset()
+    self.extents.reset()
+    self.script.clear()
     self.assumed = START
     self.returned = DEAD
     self.simple = 0
     self.isPartial = false
-    self.isConditional = false
+    self.openLoops.clear()
+    self.trusted.clear()
     self.path = START
     self.heads.clear()
     self.cells.clear()
@@ -316,19 +393,27 @@ impl<'a> Executor<'a> {
   }
 
   /// Runs `contract`, which describes `target`. The obligations, and the paths they are under, are
-  /// then what is left to prove.
-  pub fn explore(self: &mut Self, contract: u32, target: u32) -> Result<bool, AllocError> {
+  /// then what is left to prove. For the contract of an interface method, `table` is the method table
+  /// that has `target`, else `NONE`.
+  pub fn explore(self: &mut Self, contract: u32, target: u32, table: u32) -> Result<bool, AllocError> {
     try self.reset()
+    self._method = table == NONE ? NONE : self.program.entity(target).function
     try self.cells.push(OUTSIDE)
     try self.heads.push(self.memory.regions.at(OUTSIDE).start)
     const function = self.program.entity(contract).function
     const f = self.program.function(function)
     const arguments = f.arguments.asSlice()
+    // `self` is the object and its table.
+    const tableAt: usize = arguments.len != 0 && f.isReturnAddress(arguments[0]) ? 2 : 1
     for (var i = 0usize; i < arguments.len; i++) {
       const kind = f.kindOf(arguments[i])
       if (f.isReturnAddress(arguments[i])) {
         const region = try self.addRegion(.Slot, WHOLE, 1, false)
         try self.lanes.push(self.memory.regions.at(region).base)
+      } else if (table != NONE && i == tableAt) {
+        try self.use(table)
+        const address = try self.memory.symbol(table)
+        try self.lanes.push(address)
       } else if (self.memory.isConcrete) {
         const value = i < self.inputs.len() ? *self.inputs.at(i) : 0u128
         const lane = try self.memory.terms.wide(widthOf(kind), value)
@@ -356,7 +441,26 @@ impl<'a> Executor<'a> {
       const t = *self.query.at(i)
       try self.memory.settle(&mut self.solver, t)
     }
-    return self.solver.check(&mut self.memory.terms, self.query.asSlice())
+    // The solver adds terms of its own, but changes none.
+    if (self.isExporting) {
+      try self.script.pushStr("(reset)\n")
+      try SmtLib.write(self.cells.allocator(), &mut self.script, &self.memory.terms, self.solver.facts(), self.query.asSlice())
+    }
+    const answer = try self.solver.check(&mut self.memory.terms, self.query.asSlice())
+    if (self.isExporting) {
+      try self.script.pushStr(match answer { .Unsat => "; unsat\n", .Sat => "; sat\n", .Unknown => "; unknown\n" })
+    }
+    return .Ok(answer)
+  }
+
+  /// `goal` for inputs with which no loop runs too often.
+  pub fn withoutOpenLoops(self: &mut Self, goal: u32) -> Result<u32, AllocError> {
+    var all = goal
+    for (var i = 0usize; i < self.openLoops.len(); i++) {
+      const isClosed = try self.memory.terms.not(self.openLoops.at(i).condition)
+      all = try self.memory.terms.and(all, isClosed)
+    }
+    return .Ok(all)
   }
 
   // Obligations.
@@ -364,6 +468,12 @@ impl<'a> Executor<'a> {
     if (self.isUsed.asSlice()[entity]) { return .Ok(false) }
     self.isUsed.asMutSlice()[entity] = true
     return self.used.push(entity)
+  }
+
+  fn trust(self: &mut Self, contract: u32) -> Result<bool, AllocError> {
+    const known = self.trusted.asSlice()
+    for (var i = 0usize; i < known.len; i++) { if (known[i] == contract) { return .Ok(false) } }
+    return self.trusted.push(contract)
   }
 
   fn assume(self: &mut Self, condition: u32) -> Result<bool, AllocError> {
@@ -383,6 +493,7 @@ impl<'a> Executor<'a> {
     const site = last.role == .Use ? self.sites.at(last.site).before : last.site
     try self.obligations.push(Obligation {
       .check = check, .reason = reason, .entity = entity, .site = site, .place = place, .path = self.path, .condition = rest,
+      .isBeyond = self.isBeyond,
     })
     // On numbers, the first failure is the answer.
     return self.assume(self.memory.isConcrete ? FALSE : rest)
@@ -446,12 +557,43 @@ impl<'a> Executor<'a> {
     return self.changes.push(Change { .region = at.region, .root = at.root, .low = at.low, .size = size, .class = class })
   }
 
+  // Whether the raw address `t` is not null, as far as the program lets it be null.
+  //
+  // What a raw address points at is the caller's business: `unsafe` says that it is valid, and a proof
+  // takes that for granted, so it says nothing about calls with a dangling one. It does not take for
+  // granted what the program itself doubts: an address that it has compared with null, or made null on
+  // some path, has to be another one where it is used. References and slices are never null.
+  fn isSomewhere(self: &mut Self, t: u32, low: u64, depth: u32) -> Result<u32, AllocError> {
+    if (self.tested.find(t) != NONE) {
+      const null = try self.memory.word(0)
+      return self.memory.terms.ne(t, null)
+    }
+    if (depth == 0) { return .Ok(TRUE) }
+    const n = self.memory.terms.node(t)
+    match n.op {
+      .Constant => { return .Ok(self.memory.terms.constLow(t) + low < FIRST_ADDRESS ? FALSE : TRUE) },
+      .Ite => {
+        const x = try self.isSomewhere(n.b, low, depth - 1)
+        const y = try self.isSomewhere(n.c, low, depth - 1)
+        return self.memory.terms.ite(n.a, x, y)
+      },
+      .Add => {
+        // An address and an index. A part of an index that is a small number is not null.
+        if (self.tested.len() == 0 || self.memory.terms.isConst(n.b)) { return .Ok(TRUE) }
+        const x = self.memory.terms.opOf(n.a) == .Ite ? TRUE : try self.isSomewhere(n.a, low, depth - 1)
+        const y = self.memory.terms.opOf(n.b) == .Ite ? TRUE : try self.isSomewhere(n.b, low, depth - 1)
+        return self.memory.terms.and(x, y)
+      },
+      _ => { return .Ok(TRUE) },
+    }
+  }
+
   // Whether `size` bytes at `at` lie in its region, as far as that is known.
   fn isInside(self: &mut Self, at: Place, size: u64) -> Result<u32, AllocError> {
     const region = *self.memory.regions.at(at.region)
     if (region.isDead) { return .Ok(FALSE) }
     const isConst = self.memory.terms.isConst(at.root)
-    if (at.region == OUTSIDE) { return .Ok(isConst && at.low < FIRST_ADDRESS ? FALSE : TRUE) }
+    if (at.region == OUTSIDE) { return self.isSomewhere(at.root, at.low, FEW_PARTS) }
     if (region.size == WHOLE) { return .Ok(TRUE) }
     if (size > region.size) { return .Ok(FALSE) }
     const last = region.size - size
@@ -461,9 +603,56 @@ impl<'a> Executor<'a> {
     return self.memory.terms.ule(offset, limit)
   }
 
+  // The address of the slice that the address `t` is computed from, or `NONE`.
+  fn sliceIn(self: &Self, t: u32, depth: u32) -> u32 {
+    if (self.extents.find(t) != NONE) { return t }
+    const n = self.memory.terms.node(t)
+    if (n.op != .Add || depth == 0) { return NONE }
+    const first = self.sliceIn(n.a, depth - 1)
+    return first != NONE ? first : self.sliceIn(n.b, depth - 1)
+  }
+
+  // Whether `size` or `length` bytes at `at` end in the slice that they start in.
+  fn isInSlice(self: &mut Self, at: Place, size: u64, length: u32) -> Result<u32, AllocError> {
+    if (self.extents.len() == 0) { return .Ok(TRUE) }
+    const isOutside = at.region == OUTSIDE
+    const base = isOutside ? self.sliceIn(at.root, FEW_PARTS) : self.memory.regions.at(at.region).base
+    const found = base == NONE ? NONE : self.extents.find(base)
+    if (found == NONE) { return .Ok(TRUE) }
+    const extent = *self.extents.at(found)
+    const element = extent.element
+    var index = isOutside ? try self.memory.terms.sub(at.root, base) : at.root
+    if (length == NONE) {
+      // Part of one element, as nearly always: `offset = index * element + rest`.
+      const low = @cast<i64>(at.low)
+      const wide = @cast<i64>(element)
+      const rest = (low % wide + wide) % wide
+      const n = self.memory.terms.node(index)
+      const by: u64 = n.op == .Shl && self.memory.terms.isConst(n.b) && self.memory.terms.constLow(n.b) < 63 ? 1u64 << self.memory.terms.constLow(n.b)
+      : n.op == .Mul && self.memory.terms.isConst(n.b) ? self.memory.terms.constLow(n.b) : 1u64
+      const isWhole = by == element || element == 1 || self.memory.terms.isConst(index)
+      if (isWhole && @cast<u64>(rest) + size <= element && !(self.memory.terms.isConst(index) && self.memory.terms.constLow(index) != 0)) {
+        if (by == element && element != 1) { index = n.a }
+        const more = try self.memory.word(@cast<u64>((low - rest) / wide))
+        index = try self.memory.terms.add(index, more)
+        return self.memory.terms.ult(index, extent.length)
+      }
+    }
+    const each = try self.memory.word(element)
+    const total = try self.memory.terms.mul(extent.length, each)
+    const more = try self.memory.word(at.low)
+    const offset = try self.memory.terms.add(index, more)
+    const count = length == NONE ? try self.memory.word(size) : length
+    const isStart = try self.memory.terms.ule(offset, total)
+    const room = try self.memory.terms.sub(total, offset)
+    const fits = try self.memory.terms.ule(count, room)
+    return self.memory.terms.and(isStart, fits)
+  }
+
   // Asks for `size` or `length` bytes in bounds at every target.
   fn reach(self: &mut Self, targets: &[Target], size: u64, length: u32, isWrite: bool, place: u64) -> Result<bool, AllocError> {
     var all = TRUE
+    var within = TRUE
     for (var i = 0usize; i < targets.len; i++) {
       const at = targets[i].at
       var isInside = TRUE
@@ -479,10 +668,17 @@ impl<'a> Executor<'a> {
           const room = try self.memory.terms.sub(total, offset)
           const fits = try self.memory.terms.ule(length, room)
           isInside = try self.memory.terms.and(isStart, fits)
+        } else if (at.region == OUTSIDE) {
+          isInside = try self.isSomewhere(at.root, at.low, FEW_PARTS)
         }
         const zero = try self.memory.word(0)
         const isEmpty = try self.memory.terms.eq(length, zero)
         isInside = try self.memory.terms.or(isEmpty, isInside)
+      }
+      if (self.quiet == 0 && (at.region == OUTSIDE || self.memory.regions.at(at.region).size == WHOLE)) {
+        const isShort = try self.isInSlice(at, size, length)
+        const reaches = try self.memory.terms.implies(targets[i].guard, isShort)
+        within = try self.memory.terms.and(within, reaches)
       }
       if (isWrite && self.memory.regions.at(at.region).kind == .Constant) { isInside = FALSE }
       const holds = try self.memory.terms.implies(targets[i].guard, isInside)
@@ -490,19 +686,27 @@ impl<'a> Executor<'a> {
     }
     if (self.quiet != 0 && all == FALSE) { return self.give(.Contract, NONE, place) }
     try self.demand(.Access, place, all)
+    self.isBeyond = true
+    try self.demand(.Access, place, within)
+    self.isBeyond = false
     return .Ok(self.path != DEAD)
   }
 
   fn load(self: &mut Self, address: u32, size: u32, place: u64) -> Result<u32, AllocError> {
     const kind = try self.memory.kindOf(address)
     if (self.pure != 0 && (kind & GLOBAL) != 0) {
-      try self.give(.Impure, NONE, place)
+      const symbol = self.memory.symbolIn(address)
+      try self.give(.Changing, symbol == NONE ? NONE : self.memory.objectOf(symbol) - 1, place)
       return self.memory.opaque(size * 8, NONE, place)
     }
     if (!try self.memory.aim(address)) { return self.memory.opaque(size * 8, NONE, place) }
     var targets = Vec<Target>.new(self.cells.allocator())
     swap(&mut targets, &mut self.memory.targets)
     try self.reach(targets.asSlice(), size, NONE, false, place)
+    if (self.pure != 0 && targets.len() == 1) {
+      const entity = self.memory.regions.at(targets.at(0).at.region).entity
+      if (entity != NONE && startsWith(self.program.entity(entity).name, AMBIENT)) { try self.give(.Ambient, entity, place) }
+    }
     var value = NONE
     for (var i = targets.len(); i > 0; i--) {
       const target = *targets.at(i - 1)
@@ -591,7 +795,7 @@ impl<'a> Executor<'a> {
       const value = try self.load(from, @cast<u32>(size), place)
       return self.store(to, @cast<u32>(size), value, place)
     }
-    if (self.pure != 0 && (try self.memory.kindOf(from) & GLOBAL) != 0) { return self.give(.Impure, NONE, place) }
+    if (self.pure != 0 && (try self.memory.kindOf(from) & GLOBAL) != 0) { return self.give(.Changing, NONE, place) }
     const isKnown = try self.memory.aim(from)
     var sources = Vec<Target>.new(self.cells.allocator())
     if (isKnown) {
@@ -830,27 +1034,38 @@ impl<'a> Executor<'a> {
       return .Ok(false)
     }
     self.waiting.asMutSlice()[frame.waiting + block] = NONE
-    // Merge the two whose paths parted last until one is left. It stays the first one.
+    var count = 0u32
+    for (var x = first; x != NONE; x = self.arrivals.at(x).next) { count++ }
+    // Merge the two whose paths parted last until one is left. It stays the first one. Many arrivals are
+    // the exits of a loop, in order, so then only neighbors are looked at, up to two that parted later than
+    // the next two.
     while (self.arrivals.at(first).next != NONE) {
+      const isMany = count > MANY_ARRIVALS
+      count--
       var into = first
       var before = first
       var deepest = 0u32
       var isFound = false
+      var isPast = false
       var x = first
-      while (x != NONE) {
+      while (x != NONE && !isPast) {
         var previous = x
         var y = self.arrivals.at(x).next
         while (y != NONE) {
           const common = self.paths.commonOf(self.arrivals.at(x).path, self.arrivals.at(y).path)
           const depth = self.paths.depthOf(common)
+          // Long paths that part early take long to compare.
+          self.steps += (self.paths.depthOf(self.arrivals.at(x).path) - depth) / 4
           if (!isFound || depth > deepest) {
             isFound = true
             deepest = depth
             into = x
             before = previous
+          } else {
+            isPast = isMany
           }
           previous = y
-          y = self.arrivals.at(y).next
+          y = isMany ? NONE : self.arrivals.at(y).next
         }
         x = self.arrivals.at(x).next
       }
@@ -883,6 +1098,9 @@ impl<'a> Executor<'a> {
   fn merge(self: &mut Self, into: u32, other: u32) -> Result<bool, AllocError> {
     const x = *self.arrivals.at(into)
     const y = *self.arrivals.at(other)
+    // Joining goes through all that the two do not share, at about the cost of some instructions each.
+    const shared = self.paths.depthOf(self.paths.commonOf(x.path, y.path))
+    self.steps += (self.paths.depthOf(x.path) - shared + self.paths.depthOf(y.path) - shared) * 4
     const meeting = try self.paths.join(&mut self.memory.terms, x.path, y.path)
     self.arrivals.asMutSlice()[into].path = meeting.path
     for (var i = 0usize; i < x.count && i < y.count; i++) {
@@ -986,6 +1204,7 @@ impl<'a> Executor<'a> {
         const condition = try Arithmetic.isSet(&mut self.memory.terms, value)
         const opposite = try self.memory.terms.not(condition)
         const path = self.path
+        try self.noteExit(frame, at, edges, block.value, condition, opposite)
         try self.assume(condition)
         try self.send(frame, @cast<u32>(edges[0].block), at, 0)
         self.path = path
@@ -1013,6 +1232,20 @@ impl<'a> Executor<'a> {
     }
   }
 
+  fn noteExit(self: &mut Self, frame: &Frame, from: u32, edges: &[Edge], value: u64, first: u32, second: u32) -> Result<bool, AllocError> {
+    const plan = self.planOfFrame(frame)
+    const loop = *plan.loopOf.at(from)
+    if (loop == 0) { return .Ok(false) }
+    const isFirstIn = plan.contains(loop, *plan.loopOf.at(edges[0].block))
+    if (isFirstIn == plan.contains(loop, *plan.loopOf.at(edges[1].block))) { return .Ok(false) }
+    const stay = isFirstIn ? first : second
+    // A turn that has several ways out goes on when none is taken.
+    if (stay != TRUE) { self.stay = self.stay == NONE ? stay : try self.memory.terms.and(self.stay, stay) }
+    // The condition of `while (true)` counts nothing.
+    else if (!isFixed(self.program.function(frame.function), value, 3)) { self.isCounted = true }
+    return .Ok(true)
+  }
+
   // The program must not get here.
   fn stop(self: &mut Self, check: Check, entity: u32, place: u64) -> Result<bool, AllocError> {
     if (self.quiet == 0) { try self.oblige(check, .None, entity, place, FALSE) }
@@ -1025,6 +1258,8 @@ impl<'a> Executor<'a> {
     const stage = self.stage
     const turn = self.turn
     const measure = self.measure
+    const stay = self.stay
+    const isCounted = self.isCounted
     self.measure = NONE
     const hasContract = self.planOfFrame(frame).loops.at(loop).marker != NONE
     if (hasContract && self.pure == 0 && !self.memory.isConcrete) {
@@ -1035,6 +1270,8 @@ impl<'a> Executor<'a> {
     self.stage = stage
     self.turn = turn
     self.measure = measure
+    self.stay = stay
+    self.isCounted = isCounted
     return .Ok(true)
   }
 
@@ -1050,28 +1287,136 @@ impl<'a> Executor<'a> {
     return .Ok(true)
   }
 
+  // `y` after `times` more steps like the one from `x` to `y`, in which only numbers and the places of
+  // reads change. `NONE` when the two differ in another way. `room` limits how many terms are looked at.
+  fn continued(self: &mut Self, x: u32, y: u32, times: u64, room: &mut u32) -> Result<u32, AllocError> {
+    if (x == y) { return .Ok(y) }
+    const n = self.memory.terms.node(x)
+    const m = self.memory.terms.node(y)
+    if (n.op != m.op || n.width != m.width || *room == 0) { return .Ok(NONE) }
+    *room -= 1
+    if (n.op == .Variable) {
+      if (self.memory.originOf(x).source != .Entry || self.memory.originOf(y).source != .Entry) { return .Ok(NONE) }
+      const before = self.memory.entryPiece(x)
+      const now = self.memory.entryPiece(y)
+      if (before.region != now.region || before.root != now.root || before.size != now.size) { return .Ok(NONE) }
+      const at = Place {
+        .region = now.region, .root = now.root, .low = now.low + (now.low - before.low) * times
+      }
+      const start = self.memory.regions.at(now.region).start
+      return self.memory.read(start, at, now.size)
+    }
+    if (n.op == .Constant) {
+      if (n.width > 64) { return .Ok(NONE) }
+      const before = @cast<i128>(self.memory.terms.constLow(x))
+      const now = @cast<i128>(self.memory.terms.constLow(y))
+      const end = now + (now - before) * @cast<i128>(times)
+      if (end < 0 || end >> n.width != 0) { return .Ok(NONE) }
+      return self.memory.terms.wide(@cast<u32>(n.width), @cast<u128>(end))
+    }
+    const arity = arityOf(n.op)
+    if ((n.op == .Extract && n.b != m.b)) { return .Ok(NONE) }
+    const p = try self.continued(n.a, m.a, times, room)
+    const q: u32 = arity > 1 && p != NONE ? try self.continued(n.b, m.b, times, room) : m.b
+    const r: u32 = arity > 2 && p != NONE && q != NONE ? try self.continued(n.c, m.c, times, room) : m.c
+    if (p == NONE || q == NONE && arity > 1 || r == NONE && arity > 2) { return .Ok(NONE) }
+    return remake(&mut self.memory.terms, &m, p, q, r)
+  }
+
+  // Like `continued`, for those parts of a conjunction that can be. `isAny` becomes true if there are some.
+  fn continuedParts(self: &mut Self, x: u32, y: u32, times: u64, isAny: &mut bool) -> Result<u32, AllocError> {
+    const n = self.memory.terms.node(x)
+    const m = self.memory.terms.node(y)
+    if (x != y && n.op == .And && m.op == .And && n.width == 1) {
+      const p = try self.continuedParts(n.a, m.a, times, isAny)
+      const q = try self.continuedParts(n.b, m.b, times, isAny)
+      return self.memory.terms.and(p, q)
+    }
+    var room = MOST_CONTINUED
+    const next = try self.continued(x, y, times, &mut room)
+    if (next == NONE) { return .Ok(TRUE) }
+    *isAny = *isAny || x != y
+    return .Ok(next)
+  }
+
+  // Whether the loop, whose last three turns went on under `conditions`, can go on for `MOST_TURNS`. False when
+  // that is not clear. After many turns, conditions without a pattern no longer count: they had their chance.
+  fn isEndless(self: &mut Self, conditions: &[u32], from: u32) -> Result<bool, AllocError> {
+    var room = MOST_CONTINUED
+    var isAny = false
+    for (var i = 0usize; i < 3; i++) { if (conditions[i] == NONE) { return .Ok(false) } }
+    if (from == FEW_TURNS && try self.continued(conditions[0], conditions[1], 1, &mut room) != conditions[2]) { return .Ok(false) }
+    var all = TRUE
+    for (var turn = from; turn < MOST_TURNS; turn++) {
+      room = MOST_CONTINUED
+      const times = turn - from + 1
+      const next: u32 = from == FEW_TURNS ? try self.continued(conditions[1], conditions[2], times, &mut room)
+      : try self.continuedParts(conditions[1], conditions[2], times, &mut isAny)
+      if (next == NONE) { return .Ok(false) }
+      all = try self.memory.terms.and(all, next)
+    }
+    if (from != FEW_TURNS && !isAny) { return .Ok(false) }
+    return .Ok(try self.ask(self.path, all) == .Sat)
+  }
+
+  // Whether each part of `condition` depends on something unknown that is no older than `fresh`, such as
+  // what a call of this turn gave back. Then more turns teach nothing.
+  fn isUnforeseen(self: &Self, condition: u32, fresh: u32) -> bool {
+    if (condition == NONE || condition < fresh) { return false }
+    const n = self.memory.terms.node(condition)
+    if (n.op == .Variable) { return self.memory.originOf(condition).source == .Opaque }
+    const arity = arityOf(n.op)
+    const isFirst = arity > 0 && self.isUnforeseen(n.a, fresh)
+    if (n.op == .And && n.width == 1) { return isFirst && self.isUnforeseen(n.b, fresh) }
+    return isFirst || (arity > 1 && self.isUnforeseen(n.b, fresh)) || (arity > 2 && self.isUnforeseen(n.c, fresh))
+  }
+
   // Runs one turn after the other for as long as there can be another.
   fn runTurns(self: &mut Self, frame: &Frame, loop: u32) -> Result<bool, AllocError> {
     const header = self.planOfFrame(frame).loops.at(loop).header
     const place = self.program.function(frame.function).block(header).startPlace
     self.stage = .Plain
     var unsure = 0u32
+    var counted = 0u32
+    var conditions: [3]u32 = { NONE, NONE, NONE }
     for (var turn = 0u32; self.path != DEAD; turn++) {
       const path = self.path
+      const fresh = self.memory.terms.count()
       self.turn = turn
+      self.stay = NONE
+      self.isCounted = false
       try self.sendToHeader(frame, header)
       try self.runMembers(frame, loop, false)
       if (!try self.arrive(frame, header)) { break }
-      if (self.path == path || self.memory.isConcrete) { continue }
-      unsure++
-      if (unsure > MOST_TURNS) { return self.give(.Loop, NONE, place) }
-      const next = self.path
-      const answer = try self.ask(next, TRUE)
-      if (answer == .Unsat) {
-        self.path = DEAD
-      } else if (answer == .Unknown) {
-        return self.give(.Loop, NONE, place)
+      if (self.path == path) { continue }
+      if (self.memory.isConcrete) {
+        // Numbers do not say whether it ends.
+        unsure++
+        if (unsure > FEW_TURNS) { return self.give(.Loop, NONE, place) }
+        continue
       }
+      if (self.isCounted && self.stay == NONE && counted < MOST_COUNTED) {
+        counted++
+        continue
+      }
+      unsure++
+      const next = self.path
+      conditions[0] = conditions[1]
+      conditions[1] = conditions[2]
+      conditions[2] = self.stay
+      const isTime = !self.isCounted && (unsure == FEW_TURNS || unsure == MANY_TURNS)
+      var isHopeless = unsure > MOST_TURNS || (isTime && (self.isUnforeseen(self.stay, fresh) || try self.isEndless(conditions[..], unsure)))
+      if (!isHopeless) {
+        const answer = try self.ask(next, TRUE)
+        if (answer == .Unsat) { self.path = DEAD }
+        isHopeless = answer == .Unknown
+      }
+      if (!isHopeless) { continue }
+      // A contract has to say what it means, so there nothing may be unknown.
+      if (self.pure != 0) { return self.give(.Loop, NONE, place) }
+      const condition = try self.paths.since(&mut self.memory.terms, self.path, START)
+      try self.openLoops.push(OpenLoop { .function = frame.function, .place = place, .condition = condition })
+      return self.runAnyTurn(frame, loop)
     }
     return .Ok(true)
   }
@@ -1231,7 +1576,7 @@ impl<'a> Executor<'a> {
   }
 
   // Runs one turn from a state that stands for the start of every turn: everything that any turn
-  // changes is unknown but for the invariants.
+  // changes is unknown but for the invariants, if there are some.
   fn runAnyTurn(self: &mut Self, frame: &Frame, loop: u32) -> Result<bool, AllocError> {
     const a = self.cells.allocator()
     const f = self.program.function(frame.function)
@@ -1250,11 +1595,14 @@ impl<'a> Executor<'a> {
       try classes.push(class)
     }
 
-    self.stage = .Entry
+    const hasContract = self.planOfFrame(frame).loops.at(loop).marker != NONE
     const arrivals = self.arrivals.len()
-    try self.sendToHeader(frame, header)
-    try self.runMembers(frame, loop, true)
-    try self.unsend(frame, arrivals)
+    if (hasContract) {
+      self.stage = .Entry
+      try self.sendToHeader(frame, header)
+      try self.runMembers(frame, loop, true)
+      try self.unsend(frame, arrivals)
+    }
 
     var changes = Vec<Change>.new(a)
     const fresh = self.memory.terms.count()
@@ -1325,7 +1673,7 @@ impl<'a> Executor<'a> {
     if (self.watchers == 0) { self.changes.clear() }
 
     if (self.measure == NONE) { self.isPartial = true }
-    if (try self.arrive(frame, header)) {
+    if (try self.arrive(frame, header) && hasContract) {
       self.stage = .Keep
       const end = self.arrivals.len()
       try self.sendToHeader(frame, header)
@@ -1402,6 +1750,16 @@ impl<'a> Executor<'a> {
           return .Ok(true)
         }
       },
+      .ComparesBytes => {
+        if (what.function == NONE && operands.len == 3) {
+          const first = try self.valueOf(frame, operands[0])
+          const second = try self.valueOf(frame, operands[1])
+          const length = try self.valueOf(frame, operands[2])
+          const order = try self.compareBytes(first, second, length, entity, place)
+          if (instruction.resultCount() == 1) { self.setValue(frame, instruction.result, order) }
+          return .Ok(true)
+        }
+      },
       .Reads => { if (what.function == NONE) { return self.setUnknown(frame, instruction, entity) } },
       _ => { return self.mark(frame, f, instruction, what.role) },
     }
@@ -1424,6 +1782,8 @@ impl<'a> Executor<'a> {
     const hasContract = what.contract != NONE && self.program.entity(what.contract).function != NONE
     if (hasContract && self.pure == 0) { return self.useContract(frame, instruction, what.contract, entity, start, count) }
     if (what.function == NONE) { return self.callUnknown(frame, instruction, entity, start, count) }
+    // What such a function does before it aborts, writing a message for one, changes nothing.
+    if (try self.isAbort(what.function)) { return self.stop(.Trap, entity, place) }
     if (!self.memory.isConcrete) {
       for (var i = 0usize; i < self.frames.len(); i++) {
         const other = self.frames.at(i)
@@ -1456,7 +1816,9 @@ impl<'a> Executor<'a> {
     var entity = NONE
     if (self.memory.terms.isVariable(callee) && self.memory.originOf(callee).source == .Symbol) { entity = self.memory.originOf(callee).owner }
     const hasContract = announced != NONE && self.program.entity(announced).function != NONE
-    if (frame.role == .Use && frame.target == NONE) {
+    // The contract of an interface method may call others, but its own is the announced one.
+    const isOwn = hasContract && self.program.entity(announced).function == frame.function
+    if (frame.role == .Use && frame.target == NONE && isOwn) {
       try self.callTarget(frame, instruction, start + 1, operands.len - 1)
     } else if (entity != NONE && self.program.entity(entity).function != NONE) {
       try self.use(entity)
@@ -1573,7 +1935,7 @@ impl<'a> Executor<'a> {
     const function = self.program.entity(contract).function
     const f = self.program.function(function)
     try self.use(contract)
-    if (target == NONE || self.program.entity(target).function == NONE) { self.isConditional = true }
+    if (target == NONE || self.program.entity(target).function == NONE) { try self.trust(contract) }
     const arguments = f.arguments.asSlice()
     const hasReturn = arguments.len != 0 && f.isReturnAddress(arguments[0])
     // A contract takes what its function takes, but may return less. The call of an interface method
@@ -1614,7 +1976,47 @@ impl<'a> Executor<'a> {
     return self.setResults(frame, instruction, self.promised)
   }
 
-  // What memory `function` may write that is not its own.
+  // Whether every way through `function` ends in an abort. Loops are taken to end.
+  fn isAbort(self: &mut Self, function: u32) -> Result<bool, AllocError> {
+    const known = *self.endings.at(function)
+    if (known != .Unseen) { return .Ok(known == .Abort) }
+    // A recursive call is one that returns.
+    self.endings.asMutSlice()[function] = .Other
+    const f = self.program.function(function)
+    var isSeen = Vec<bool>.new(self.cells.allocator())
+    try isSeen.pushRepeated(false, f.blockCount())
+    var pending = Vec<usize>.new(self.cells.allocator())
+    try pending.push(0)
+    var isFound = false
+    while let .Some(at) = pending.pop() {
+      if (isSeen.asSlice()[at]) { continue }
+      isSeen.asMutSlice()[at] = true
+      const block = f.block(at)
+      const instructions = block.instructions.asSlice()
+      var isEnd = false
+      for (var i = 0usize; i < instructions.len && !isEnd; i++) {
+        match f.instructionRef(instructions[i]).operation {
+          .Call { symbol, .. } => {
+            const what = self.program.entity(self.program.link(function, symbol))
+            if (what.role == .Exit || what.contract != NONE) { return .Ok(false) }
+            isEnd = what.role == .Abort || (what.function != NONE && try self.isAbort(what.function))
+          },
+          _ => {},
+        }
+      }
+      if (isEnd || block.exit == .Trap) {
+        isFound = true
+        continue
+      }
+      if (block.exit == .Return || block.exit == .IndirectBranch || block.exit == .Open) { return .Ok(false) }
+      const edges = block.edges.asSlice()
+      for (var i = 0usize; i < edges.len; i++) { try pending.push(edges[i].block) }
+    }
+    if (isFound) { self.endings.asMutSlice()[function] = .Abort }
+    return .Ok(isFound)
+  }
+
+  // What memory `function` may write that is not its own, if it returns.
   fn summaryOf(self: &mut Self, function: u32) -> Result<Summary, AllocError> {
     const known = *self.summaries.at(function)
     if (known.isDone) { return .Ok(known) }
@@ -1633,6 +2035,7 @@ impl<'a> Executor<'a> {
           .Call { symbol, .. } => {
             const what = self.program.entity(self.program.link(function, symbol))
             if (what.function != NONE) {
+              if (try self.isAbort(what.function)) { continue }
               const inner = try self.summaryOf(what.function)
               if (inner.other) { summary.other = true }
               for (var o = 0usize; o < operands.len && o < 64; o++) {
@@ -1750,7 +2153,10 @@ impl<'a> Executor<'a> {
       self.assumed = self.path
       return .Ok(true)
     }
-    if (role == .Requires && frame.role == .Use) { return self.oblige(.Requires, .None, frame.target, frame.place, flag) }
+    if (role == .Requires && frame.role == .Use) {
+      const called = frame.target != NONE ? frame.target : self.program.find(self.program.function(frame.function).name())
+      return self.oblige(.Requires, .None, called, frame.place, flag)
+    }
     if (role == .Ensures && frame.role == .Prove) { return self.demand(.Ensures, place, flag) }
     if (role != .Ensures || frame.role != .Use) { return self.give(.Contract, NONE, place) }
     // On numbers the result is the real one, whatever its contract says.
@@ -1787,7 +2193,11 @@ impl<'a> Executor<'a> {
 
   // Facts about a parameter of a contract, or about the result of a call it stands for.
   fn describe(self: &mut Self, frame: &Frame, f: &SsaFunction, operand: u64, symbol: &'a [u8], entity: u32) -> Result<bool, AllocError> {
-    if (frame.role == .Body) { return .Ok(true) }
+    // A method says what its `self` is. That is of use when the contract is that of an interface.
+    const isMethod = frame.role == .Body && frame.function == self._method && self.frames.len() == 2
+    if (frame.role == .Body && !isMethod) { return .Ok(true) }
+    // What it is later in the contract is no input.
+    if (isMethod) { self._method = NONE }
     var shape = Shape.of(symbol)
     const isResult = shape.name.len == 6 && startsWith(shape.name, "result")
     if (isResult != (frame.role == .Use)) { return .Ok(true) }
@@ -1807,6 +2217,7 @@ impl<'a> Executor<'a> {
     const pure = self.pure
     self.pure = 0
     var element = 0u64
+    var first = NONE
     var index = 0u32
     while let .Some(leaf) = shape.next() {
       const id = index
@@ -1825,20 +2236,26 @@ impl<'a> Executor<'a> {
         guard = try self.memory.terms.eq(tag, wanted)
       }
       var value = try self.load(at, leaf.bytes, 0)
-      if (!isResult && (leaf.kind == 'm' || leaf.kind == 'x')) {
+      if (!isResult && !isMethod && (leaf.kind == 'm' || leaf.kind == 'x')) {
         // An exclusive reference that nobody else can have: its target is a region of its own.
         const place = try self.memory.locate(address)
         const isOwn = place.region != NONE && place.region != OUTSIDE
         if (isOwn && guard != FALSE) {
           const isSlice = leaf.kind == 'x'
           const region = try self.addRegion(.Exclusive, isSlice || leaf.count == 0 ? WHOLE : leaf.count, 1, isSlice)
-          value = try self.memory.terms.ite(guard, self.memory.regions.at(region).base, value)
+          first = self.memory.regions.at(region).base
+          value = try self.memory.terms.ite(guard, first, value)
           try self.store(at, 8, value, 0)
         }
       } else {
+        if (leaf.kind == 'n') { first = value }
+        const isLength = leaf.kind == 'l' && element != 0 && first != NONE && !self.memory.terms.isConst(first)
+        if (isLength && self.extents.find(first) == NONE) { try self.extents.add(first, Extent { .length = value, .element = element }) }
         const fact = try self.typeFact(&leaf, value, element)
         const holds = try self.memory.terms.implies(guard, fact)
-        if (isResult) { try self.assume(holds) } else if (!self.memory.isConcrete) { try self.memory.addFact(holds) }
+        // Only a parameter is there on every path.
+        if (isResult || (isMethod && !self.memory.isConcrete)) { try self.assume(holds) }
+        else if (!self.memory.isConcrete) { try self.memory.addFact(holds) }
       }
       element = leaf.kind == 'n' || leaf.kind == 'x' ? leaf.count : 0
       if (!isResult) {
@@ -1853,6 +2270,61 @@ impl<'a> Executor<'a> {
   fn copyLength(self: &mut Self, to: u32, from: u32, length: u32, place: u64) -> Result<bool, AllocError> {
     if (self.memory.terms.isConst(length)) { return self.copy(to, from, self.memory.terms.constLow(length), NONE, place) }
     return self.copy(to, from, 0, length, place)
+  }
+
+  // Asks for `length` readable bytes at `address`.
+  fn readRange(self: &mut Self, address: u32, length: u32, place: u64) -> Result<bool, AllocError> {
+    if (!try self.memory.aim(address)) { return .Ok(true) }
+    var targets = Vec<Target>.new(self.cells.allocator())
+    swap(&mut targets, &mut self.memory.targets)
+    const isKnown = self.memory.terms.isConst(length)
+    return self.reach(targets.asSlice(), isKnown ? self.memory.terms.constLow(length) : 0, isKnown ? NONE : length, false, place)
+  }
+
+  // What `memcmp` gives: less than zero, zero or more, by the first byte that differs.
+  fn compareBytes(self: &mut Self, x: u32, y: u32, length: u32, entity: u32, place: u64) -> Result<u32, AllocError> {
+    const zero = try self.memory.terms.constant(32, 0, 0)
+    const isKnown = self.memory.terms.isConst(length)
+    const size: u64 = isKnown ? self.memory.terms.constLow(length) : ~0u64
+    if (size > (self.memory.isConcrete ? MOST_CONCRETE_BYTES : MOST_COMPARED)) {
+      if (!try self.readRange(x, length, place) || !try self.readRange(y, length, place)) { return .Ok(zero) }
+      const nothing = try self.memory.word(0)
+      const isEmpty = try self.memory.terms.eq(length, nothing)
+      const order = try self.memory.opaque(32, entity, place)
+      return self.memory.terms.ite(isEmpty, zero, order)
+    }
+    var isSame = TRUE
+    var isLess = FALSE
+    for (var end = size; end > 0;) {
+      // The last bytes first: what comes before them decides over them.
+      const bytes: u64 = end % 8 == 0 ? 8 : end & (0 - end)
+      end -= bytes
+      var parts: [2]u32 = { NONE, NONE }
+      for (var side = 0usize; side < 2; side++) {
+        const at = try self.after(side == 0 ? x : y, end)
+        const word = try self.load(at, @cast<u32>(bytes), place)
+        var turned = NONE
+        for (var i = 0u32; i < bytes; i++) {
+          const byte = try self.memory.terms.extract(word, i * 8, 8)
+          turned = turned == NONE ? byte : try self.memory.terms.concat(turned, byte)
+        }
+        parts[side] = turned
+      }
+      const isEqual = try self.memory.terms.eq(parts[0], parts[1])
+      const isBelow = try self.memory.terms.ult(parts[0], parts[1])
+      isLess = try self.memory.terms.ite(isEqual, isLess, isBelow)
+      isSame = try self.memory.terms.and(isEqual, isSame)
+    }
+    // Any number with the right sign.
+    const some = try self.memory.opaque(31, entity, place)
+    const nothing = try self.memory.terms.constant(31, 0, 0)
+    const one = try self.memory.terms.constant(31, 1, 0)
+    const isNone = try self.memory.terms.eq(some, nothing)
+    const more = try self.memory.terms.ite(isNone, one, some)
+    const below = try self.memory.terms.concat(TRUE, some)
+    const above = try self.memory.terms.concat(FALSE, more)
+    const differs = try self.memory.terms.ite(isLess, below, above)
+    return self.memory.terms.ite(isSame, zero, differs)
   }
 
   fn fillLength(self: &mut Self, to: u32, byte: u32, length: u32, place: u64) -> Result<bool, AllocError> {
@@ -1884,11 +2356,19 @@ impl<'a> Executor<'a> {
     if (predicate == .Eq || predicate == .Ne) {
       const isNull = self.memory.terms.isConst(y) && self.memory.terms.constValue(y) == 0
       if (isNull && try self.isPlaced(x)) { return .Ok(predicate == .Ne ? TRUE : FALSE) }
+      if (isNull && self.pointers.find(x) != NONE && self.tested.find(x) == NONE) { try self.tested.add(x, true) }
     }
     return Arithmetic.compare(&mut self.memory.terms, predicate, x, y)
   }
 
+  fn notePointer(self: &mut Self, x: u32) -> Result<bool, AllocError> {
+    if (self.memory.terms.isConst(x) || self.pointers.find(x) != NONE) { return .Ok(false) }
+    try self.pointers.add(x, true)
+    return .Ok(true)
+  }
+
   fn cast(self: &mut Self, operation: Cast, x: u32, width: u32) -> Result<u32, AllocError> {
+    if (operation == .PtrToInt) { try self.notePointer(x) }
     match operation {
       .Trunc | .ZExt | .IntToPtr | .PtrToInt | .Bitcast => { return Arithmetic.resize(&mut self.memory.terms, x, width) },
       .SExt => { return self.memory.terms.sext(x, width) },
@@ -1963,6 +2443,7 @@ impl<'a> Executor<'a> {
         value = try self.memory.terms.xor(x, sign)
       },
       .Compare { predicate } => {
+        if (f.kindOf(operands[0]).form == .Address) { try self.notePointer(x) }
         value = isFloat ? try self.guess(128 + @cast<u32>(predicate), 1, x, y, 0) : try self.compare(predicate, x, y)
       },
       .Select => {
@@ -1972,7 +2453,7 @@ impl<'a> Executor<'a> {
       .Cast { operation } => { value = try self.cast(operation, x, width) },
       .Load { offset, isVolatile, .. } => {
         if (isVolatile) {
-          if (self.pure != 0) { return self.give(.Impure, NONE, place) }
+          if (self.pure != 0) { return self.give(.Changing, NONE, place) }
           return self.setUnknown(frame, instruction, NONE)
         }
         const address = try self.after(x, offset)

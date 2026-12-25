@@ -1,0 +1,456 @@
+//! Brings in what the contracts of a program need, module by module.
+//!
+//! A module is opened when its interface is not cached or when a proof needs one of its functions.
+//! Modules are opened and lowered in parallel; the loader itself runs on one thread.
+import compiler_bug
+import c.ident { IdentTable }
+import driver.worker_group { WorkerContext, runWorkers }
+import lang.config { mangleSymbol }
+import lang.driver { BuildCtx, Modules, appendImportHashesLazy, collectNeededDepIds, defaultWorkerCount }
+import lang.generics { GenericContract, appendSanitized }
+import lang.module_graph as MG { ModuleGraph, ModuleNode }
+import lang.module_interface { ModuleInterface }
+import lang.persist_cache { PersistCache, makeSilkIfaceKey }
+import lang.verify.unit { Source, Unit }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.sync.atomic { AtomicUsize, Ordering }
+import std.text { eq, startsWith }
+
+const NONE: u32 = ~0u32
+
+/// The modules by what the symbols they define start with.
+owned struct Owners {
+  _names: IdentTable,
+  /// For `silk_<path>__`, and for the sanitized path that follows `silk_impl__` and its like.
+  _paths: HashMap<u32, u32>,
+  /// The next module with the same sanitized path, or `NONE`.
+  _next: Vec<u32>,
+}
+
+impl Owners {
+  fn new(a: AllocRef, nodes: &[ModuleNode]) -> Result<Owners, AllocError> {
+    var names = try IdentTable.new(a)
+    var paths = HashMap<u32, u32>.new(a)
+    var next = Vec<u32>.new(a)
+    for (var i = 0usize; i < nodes.len; i++) {
+      const path = nodes[i].canonicalPath.asBytes()
+      const mangled = try mangleSymbol(a, path, "")
+      _ = try paths.insert(try names.intern(mangled.asBytes()), @cast<u32>(i))
+      var plain = ByteBuf.new(a)
+      try appendSanitized(&mut plain, path)
+      try plain.pushStr("__")
+      const before = try paths.insert(try names.intern(plain.asBytes()), @cast<u32>(i))
+      try next.push(match before { .Some(other) => other, .None => NONE })
+    }
+    return .Ok(Owners { ._names = names, ._paths = paths, ._next = next })
+  }
+
+  /// Adds the modules that may define `symbol` to `out`.
+  fn find(self: &mut Self, symbol: &[u8], out: &mut Vec<u32>) -> Result<bool, AllocError> {
+    const intros: [5]str = { "silk_impl__", "silk_inherent__", "silk_vtable__", "__silk_ambient__", "__silk_ambient_def__" }
+    var rest = symbol
+    var isPlain = false
+    for (var i = 0usize; i < 5; i++) {
+      if (!startsWith(symbol, intros[i])) { continue }
+      rest = symbol[intros[i].len..]
+      isPlain = true
+    }
+    if (!isPlain && !startsWith(symbol, "silk_")) { return .Ok(true) }
+    for (var end = 2usize; end <= rest.len; end++) {
+      if (rest[end - 1] != '_' || rest[end - 2] != '_') { continue }
+      const key = try self._names.intern(rest[0..end])
+      if let .Some(found) = self._paths.get(&key) {
+        var id = *found
+        while (id != NONE) {
+          try out.push(id)
+          id = isPlain ? self._next.asSlice()[@cast<usize>(id)] : NONE
+        }
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+/// What is known of a module so far.
+owned struct Slot {
+  source: Option<Source>,
+  unit: Option<Unit>,
+  /// Whether opening it has to give its interface too.
+  publishes: bool,
+  shape: Option<ModuleInterface>,
+  /// Symbols that something asked it for and that it has not seen yet.
+  wanted: Vec<ByteBuf>,
+}
+
+enum Task : u8 { Open, Instances, Lower, Seal }
+
+struct ModuleQueue<'a> {
+  b: BuildCtx<'a>,
+  task: Task,
+  next: AtomicUsize,
+  slots: *Slot,
+  ids: &'a [u32],
+  /// For `Instances`, the contracts to look for.
+  generic: &'a [GenericContract],
+}
+
+fn workOn(a: AllocRef, b: BuildCtx, task: Task, id: u32, slot: &mut Slot, generic: &[GenericContract]) -> Result<bool, AllocError> {
+  if (task == .Open) {
+    const source = match replace(&mut slot.source, .None) { .Some(found) => found, .None => { return .Ok(true) } }
+    var unit = try Unit.open(a, b, id, source)
+    if (slot.publishes && !unit.hasErrors) { slot.shape = .Some(try unit.published(b)) }
+    slot.unit = .Some(unit)
+    return .Ok(true)
+  }
+  if let .Some(unit) = &mut slot.unit {
+    if (task == .Seal) { return unit.seal() }
+    if (task == .Instances) {
+      try unit.wantInstances(b, generic)
+      return unit.lower(b)
+    }
+    for (var i = 0usize; i < slot.wanted.len(); i++) { try unit.want(slot.wanted.at(i).asBytes()) }
+    slot.wanted.clear()
+    return unit.lower(b)
+  }
+  return .Ok(true)
+}
+
+fn workOnModules(worker: WorkerContext) -> bool {
+  unsafe {
+    const q = &*@cast<*const ModuleQueue<'static>>(worker.context)
+    const a = q.b.workerAlloc.asAllocRef()
+    while (true) {
+      const i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.ids.len) { break }
+      // Every id is in the queue once, so its slot belongs to this worker.
+      if let .Err(_) = workOn(a, q.b, q.task, q.ids[i], &mut *(q.slots + @cast<usize>(q.ids[i])), q.generic) { return false }
+    }
+  }
+  return true
+}
+
+/// The method tables of every type that implements the method that an interface contract is about.
+owned struct Tables {
+  contract: ByteBuf,
+  symbols: Vec<ByteBuf>,
+  /// The module of each table.
+  modules: Vec<u32>,
+}
+
+pub owned struct Loader<'a> {
+  _a: AllocRef,
+  _b: BuildCtx<'a>,
+  _graph: &'a ModuleGraph,
+  _mods: Modules,
+  _slots: Vec<Slot>,
+  _workers: usize,
+  _owners: Owners,
+  // The symbols that were already looked for in other modules.
+  _names: IdentTable,
+  _isKnown: HashMap<u32, bool>,
+  _tables: Vec<Tables>,
+  /// How many modules were parsed.
+  pub opened: usize,
+}
+
+impl<'a> Loader<'a> {
+  pub fn new(b: BuildCtx<'a>, graph: &'a ModuleGraph, mods: Modules) -> Result<Loader<'a>, AllocError> {
+    const a = b.alloc
+    var slots = Vec<Slot>.new(a)
+    for (var i = 0usize; i < graph.modules.len(); i++) {
+      try slots.push(Slot {
+        .source = .None, .unit = .None, .publishes = false, .shape = .None, .wanted = Vec<ByteBuf>.new(a)
+      })
+    }
+    return .Ok(Loader {
+      ._a = a, ._b = b, ._graph = graph, ._mods = mods, ._slots = slots, ._workers = defaultWorkerCount(b.opts),
+      ._owners = try Owners.new(a, graph.modules.asSlice()), ._names = try IdentTable.new(a), ._isKnown = HashMap<u32, bool>.new(a),
+      ._tables = Vec<Tables>.new(a), .opened = 0,
+    })
+  }
+
+  fn each(self: &mut Self, task: Task, ids: &[u32]) -> Result<bool, AllocError> {
+    const none = Vec<GenericContract>.new(self._a)
+    return self.eachWith(task, ids, none.asSlice())
+  }
+
+  fn eachWith(self: &mut Self, task: Task, ids: &[u32], generic: &[GenericContract]) -> Result<bool, AllocError> {
+    if (ids.len == 0) { return .Ok(true) }
+    const queue = ModuleQueue {
+      .b = self._b, .task = task, .next = AtomicUsize.new(0), .slots = self._slots.asMutSlice().ptr, .ids = ids,
+      .generic = generic,
+    }
+    // The workers are joined before this returns, and each slot has one worker.
+    const isDone = try unsafe {
+      runWorkers(self._a, { .context = @cast<*const void>(&queue) }, &workOnModules, ids.len, self._workers)
+    }
+    return isDone ? .Ok(true) : .Err(.OutOfMemory)
+  }
+
+  /// Opens the modules `ids` that are not open. False when a file cannot be read.
+  pub fn open(self: &mut Self, ids: &[u32], publishes: bool, persist: &PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+    const a = self._b.workerAlloc.asAllocRef()
+    var closed = Vec<u32>.new(self._a)
+    for (var i = 0usize; i < ids.len; i++) {
+      const id = @cast<usize>(ids[i])
+      if (Type.isVariant(&self._slots.at(id).unit, .Some)) { continue }
+      const node = self._graph.modules.at(id)
+      const text = match try MG.ensureBlankedSource(a, node, true) {
+        .Some(found) => found,
+        .None => {
+          try errors.pushStr("silk: cannot read module ")
+          try errors.pushBytes(node.filePath.asBytes())
+          try errors.push('\n')
+          return .Ok(false)
+        },
+      }
+      const needed = try collectNeededDepIds(a, node.imports.asSlice(), &mut self._mods, persist)
+      var interfaces = try Vec<*const ModuleInterface>.withCapacity(a, needed.len())
+      for (var n = 0usize; n < needed.len(); n++) {
+        try interfaces.push(unsafe {
+          @cast<*const ModuleInterface>(self._mods.ifaces.at(@cast<usize>(needed.asSlice()[n])))
+        })
+      }
+      var slot = &mut self._slots.asMutSlice()[id]
+      slot.source = .Some(Source {
+        .node = unsafe { @cast<*const ModuleNode>(node) }, .text = text, .ids = needed, .interfaces = interfaces
+      })
+      slot.publishes = publishes
+      try closed.push(ids[i])
+    }
+    self.opened += closed.len()
+    try self.each(.Open, closed.asSlice())
+    return self.check(closed.asSlice(), errors)
+  }
+
+  /// Moves the messages of the modules `ids` to `errors`. False when one of them is wrong.
+  fn check(self: &mut Self, ids: &[u32], errors: &mut ByteBuf) -> Result<bool, AllocError> {
+    var isGood = true
+    for (var i = 0usize; i < ids.len; i++) {
+      if let .Some(unit) = &mut self._slots.asMutSlice()[@cast<usize>(ids[i])].unit {
+        if (!unit.hasErrors) { continue }
+        try errors.pushBytes(unit.errors.asBytes())
+        unit.errors.clear()
+        isGood = false
+      }
+    }
+    return .Ok(isGood)
+  }
+
+  /// Gives every module an interface: the cached one, or a new one.
+  pub fn publish(self: &mut Self, persist: &mut PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+    const a = self._a
+    const triple = self._b.target.target().name()
+    var mode = ContentHash.stream()
+    // A build adds what its backend needs to the interfaces it keeps.
+    mode.appendStr("verify-interface-v1")
+    mode.appendWord(self._b.modeHash.high, 8)
+    mode.appendWord(self._b.modeHash.low, 8)
+    // Interfaces hold the paths of generic functions, which messages name.
+    mode.appendWord(@cast<u64>(self._graph.rootDir.len()), 8)
+    mode.append(self._graph.rootDir.asBytes())
+    mode.append(self._graph.stdlibDir.asBytes())
+    const modeHash = mode.finish()
+    const levels = self._graph.levels.asSlice()
+    for (var l = 0usize; l < levels.len; l++) {
+      const level = levels[l].asSlice()
+      var changed = Vec<u32>.new(a)
+      for (var i = 0usize; i < level.len; i++) {
+        const id = @cast<usize>(level[i])
+        const node = self._graph.modules.at(id)
+        const edges = node.imports.asSlice()
+        var hashes = try Vec<ContentHash>.withCapacity(a, edges.len)
+        for (var e = 0usize; e < edges.len; e++) { try appendImportHashesLazy(a, &mut hashes, &edges[e], &mut self._mods, persist) }
+        const key = makeSilkIfaceKey(node.canonicalPath.asBytes(), triple, node.isEntry, modeHash, node.tokensHash, hashes.asSlice())
+        self._mods.ifaceKeys.asMutSlice()[id] = key
+        if let .Some(hash) = persist.tryPeekSilkInterfaceHash(key) {
+          self._mods.ifaceHashes.asMutSlice()[id] = hash
+        } else {
+          try changed.push(level[i])
+        }
+      }
+      if (!try self.open(changed.asSlice(), true, persist, errors)) { return .Ok(false) }
+      for (var i = 0usize; i < changed.len(); i++) {
+        const id = @cast<usize>(changed.asSlice()[i])
+        if let .Some(shape) = replace(&mut self._slots.asMutSlice()[id].shape, .None) {
+          self._mods.ifaceHashes.asMutSlice()[id] = shape.interfaceHash
+          if (persist.isEnabled()) { try persist.storeSilkInterface(self._mods.ifaceKeys.asSlice()[id], &shape) }
+          _ = replace(&mut self._mods.ifaces.asMutSlice()[id], shape)
+          self._mods.ifaceLoaded.asMutSlice()[id] = true
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  pub fn unit(self: &mut Self, id: u32) -> &mut Unit {
+    if let .Some(unit) = &mut self._slots.asMutSlice()[@cast<usize>(id)].unit { return unit }
+    compiler_bug.panic("a module is not open")
+  }
+
+  /// The open modules, in the order of the graph.
+  pub fn units(self: &Self) -> Result<Vec<*const Unit>, AllocError> {
+    var units = Vec<*const Unit>.new(self._a)
+    for (var i = 0usize; i < self._slots.len(); i++) {
+      if let .Some(unit) = &self._slots.at(i).unit { try units.push(unsafe { @cast<*const Unit>(unit) }) }
+    }
+    return .Ok(units)
+  }
+
+  /// Asks module `id` for `symbol`.
+  pub fn want(self: &mut Self, id: u32, symbol: &[u8]) -> Result<bool, AllocError> {
+    return self._slots.asMutSlice()[@cast<usize>(id)].wanted.push(try ByteBuf.fromSlice(self._b.workerAlloc.asAllocRef(), symbol))
+  }
+
+  fn isNew(self: &mut Self, symbol: &[u8]) -> Result<bool, AllocError> {
+    const before = try self._isKnown.insert(try self._names.intern(symbol), true)
+    return .Ok(Type.isVariant(&before, .None))
+  }
+
+  /// The method tables of every type that implements the method with the contract `contract`, if
+  /// they were looked for.
+  pub fn tablesOf(self: &Self, contract: &[u8]) -> Option<&[ByteBuf]> {
+    for (var i = 0usize; i < self._tables.len(); i++) {
+      if (eq(self._tables.at(i).contract.asBytes(), contract)) { return .Some(self._tables.at(i).symbols.asSlice()) }
+    }
+    return .None
+  }
+
+  // Gives `owners` and every module that can name something of theirs, imports first.
+  fn usersOf(self: &Self, owners: &[u32]) -> Result<Vec<u32>, AllocError> {
+    const a = self._a
+    var isUser = Vec<bool>.new(a)
+    try isUser.pushRepeated(false, self._graph.modules.len())
+    var users = Vec<u32>.new(a)
+    const order = self._graph.topoOrder.asSlice()
+    for (var i = 0usize; i < order.len; i++) {
+      const id = @cast<usize>(order[i])
+      var uses = false
+      for (var o = 0usize; o < owners.len; o++) { if (owners[o] == order[i]) { uses = true } }
+      const edges = self._graph.modules.at(id).imports.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        const target = @cast<usize>(edges[e].targetModuleId)
+        if (target < isUser.len() && isUser.asSlice()[target]) { uses = true }
+      }
+      if (!uses) { continue }
+      isUser.asMutSlice()[id] = true
+      try users.push(order[i])
+    }
+    return .Ok(users)
+  }
+
+  pub fn hasContracts(self: &Self, id: u32) -> bool { return self._graph.modules.at(@cast<usize>(id)).hasContracts }
+
+  /// Adds the module and the contract symbol of every instance of `generic` that was lowered.
+  pub fn findInstances(self: &Self, generic: &GenericContract, modules: &mut Vec<u32>, symbols: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self._slots.len(); i++) {
+      if let .Some(unit) = &self._slots.at(i).unit {
+        try unit.findInstances(generic, symbols)
+        while (modules.len() < symbols.len()) { try modules.push(@cast<u32>(i)) }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Looks in the modules `scope` for instances of functions with one of the contracts `generic` of
+  /// the modules `owners`, and asks for them. Call `lower` after it.
+  pub fn wantInstances(
+    self: &mut Self, generic: &[GenericContract], owners: &[u32], scope: &[u32], persist: &PersistCache, errors: &mut ByteBuf,
+  ) -> Result<bool, AllocError> {
+    const users = try self.usersOf(owners)
+    var asked = Vec<u32>.new(self._a)
+    for (var i = 0usize; i < users.len(); i++) {
+      for (var s = 0usize; s < scope.len; s++) { if (scope[s] == users.asSlice()[i]) { try asked.push(scope[s]) } }
+    }
+    if (!try self.open(asked.asSlice(), false, persist, errors)) { return .Ok(false) }
+    try self.eachWith(.Instances, asked.asSlice(), generic)
+    return self.follow(asked.asSlice(), persist, errors)
+  }
+
+  // Asks for the method tables of every type that implements the method that `contract` is about.
+  // Only a module that can name the interface can implement it.
+  fn wantImplementations(self: &mut Self, contract: &[u8], persist: &PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+    const a = self._a
+    var owners = Vec<u32>.new(a)
+    try self._owners.find(contract, &mut owners)
+    if (owners.len() == 0) { return .Ok(true) }
+    const users = try self.usersOf(owners.asSlice())
+    if (!try self.open(users.asSlice(), false, persist, errors)) { return .Ok(false) }
+    var symbols = Vec<ByteBuf>.new(a)
+    var modules = Vec<u32>.new(a)
+    for (var i = 0usize; i < users.len(); i++) {
+      const id = users.asSlice()[i]
+      const tables = try self.unit(id).tablesFor(contract)
+      for (var t = 0usize; t < tables.len(); t++) {
+        try self.want(id, tables.at(t).asBytes())
+        try symbols.push(try tables.at(t).clone(a))
+        try modules.push(id)
+      }
+    }
+    try self._tables.push(Tables { .contract = try ByteBuf.fromSlice(a, contract), .symbols = symbols, .modules = modules })
+    return .Ok(true)
+  }
+
+  // Asks other modules for what the modules `ids` lack, now that they were lowered.
+  fn follow(self: &mut Self, ids: &[u32], persist: &PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+    const a = self._a
+    if (!try self.check(ids, errors)) { return .Ok(false) }
+    for (var i = 0usize; i < ids.len; i++) {
+      const from = ids[i]
+      const missing = replace(&mut self.unit(from).missing, Vec<ByteBuf>.new(a))
+      for (var m = 0usize; m < missing.len(); m++) {
+        const symbol = missing.at(m).asBytes()
+        if (!try self.isNew(symbol)) { continue }
+        var found = Vec<u32>.new(a)
+        try self._owners.find(symbol, &mut found)
+        for (var f = 0usize; f < found.len(); f++) {
+          if (found.asSlice()[f] != from) { try self.want(found.asSlice()[f], symbol) }
+        }
+      }
+      const announced = replace(&mut self.unit(from).announced, Vec<ByteBuf>.new(a))
+      for (var m = 0usize; m < announced.len(); m++) {
+        const isKnown = Type.isVariant(&self.tablesOf(announced.at(m).asBytes()), .Some)
+        if (!isKnown && !try self.wantImplementations(announced.at(m).asBytes(), persist, errors)) { return .Ok(false) }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Lowers what the modules were asked for, and what that leads to in any module.
+  pub fn lower(self: &mut Self, persist: &PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+    while (true) {
+      var asked = Vec<u32>.new(self._a)
+      for (var i = 0usize; i < self._slots.len(); i++) {
+        if (self._slots.at(i).wanted.len() != 0) { try asked.push(@cast<u32>(i)) }
+      }
+      if (asked.len() == 0) { return .Ok(true) }
+      if (!try self.open(asked.asSlice(), false, persist, errors)) { return .Ok(false) }
+      try self.each(.Lower, asked.asSlice())
+      if (!try self.follow(asked.asSlice(), persist, errors)) { return .Ok(false) }
+    }
+  }
+
+  /// Gives every symbol its name in the program. Nothing can be lowered after it.
+  pub fn seal(self: &mut Self) -> Result<bool, AllocError> {
+    var open = Vec<u32>.new(self._a)
+    for (var i = 0usize; i < self._slots.len(); i++) {
+      if (Type.isVariant(&self._slots.at(i).unit, .Some)) { try open.push(@cast<u32>(i)) }
+    }
+    try self.each(.Seal, open.asSlice())
+    for (var t = 0usize; t < self._tables.len(); t++) {
+      for (var i = 0usize; i < self._tables.at(t).symbols.len(); i++) {
+        const module = self._tables.at(t).modules.asSlice()[i]
+        const raw = try self._tables.at(t).symbols.at(i).clone(self._a)
+        const name = try self.unit(module).nameOf(raw.asBytes())
+        self._tables.asMutSlice()[t].symbols.asMutSlice()[i] = name
+      }
+    }
+    return .Ok(true)
+  }
+}
