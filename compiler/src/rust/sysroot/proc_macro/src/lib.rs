@@ -34,6 +34,8 @@ pub fn is_available() -> bool {
 pub struct Tree {
     pub tt: TokenTree,
     pub glued: bool,
+    /// For the first tree of a documentation comment's attribute: the comment.
+    pub doc: Option<Rc<str>>,
 }
 
 /// A sequence of token trees.
@@ -106,9 +108,7 @@ impl FromStr for TokenStream {
 
 impl fmt::Display for TokenStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = String::new();
-        print::stream(self, &mut s);
-        f.write_str(&s)
+        f.write_str(&print::text_of(self))
     }
 }
 
@@ -121,13 +121,13 @@ impl fmt::Debug for TokenStream {
 
 impl From<TokenTree> for TokenStream {
     fn from(tt: TokenTree) -> TokenStream {
-        TokenStream::from_trees(vec![Tree { tt, glued: false }])
+        TokenStream::from_trees(vec![Tree { tt, glued: false, doc: None }])
     }
 }
 
 impl FromIterator<TokenTree> for TokenStream {
     fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> TokenStream {
-        TokenStream::from_trees(trees.into_iter().map(|tt| Tree { tt, glued: false }).collect())
+        TokenStream::from_trees(trees.into_iter().map(|tt| Tree { tt, glued: false, doc: None }).collect())
     }
 }
 
@@ -141,7 +141,7 @@ impl FromIterator<TokenStream> for TokenStream {
 
 impl Extend<TokenTree> for TokenStream {
     fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
-        self.trees_mut().extend(trees.into_iter().map(|tt| Tree { tt, glued: false }));
+        self.trees_mut().extend(trees.into_iter().map(|tt| Tree { tt, glued: false, doc: None }));
     }
 }
 

@@ -23,6 +23,8 @@ const GROUP: u8 = 1;
 const IDENT: u8 = 2;
 const PUNCT: u8 = 3;
 const LITERAL: u8 = 4;
+/// The text of a documentation comment; its attribute follows as trees.
+const DOC: u8 = 5;
 
 /// One use of the exported function. The compiler makes the first with an `index` of `u32::MAX`, which
 /// runs no macro.
@@ -120,10 +122,15 @@ impl<'a> Reader<'a> {
 
     fn stream(&mut self) -> TokenStream {
         let mut trees = Vec::new();
+        let mut doc = None;
         loop {
             let kind = self.u8();
             if kind == END {
                 return TokenStream::from_trees(trees);
+            }
+            if kind == DOC {
+                doc = Some(Rc::from(self.text()));
+                continue;
             }
             let glued = self.u8() != 0;
             let tt = match kind {
@@ -153,7 +160,7 @@ impl<'a> Reader<'a> {
                     TokenTree::Literal(Literal { text: Rc::from(self.text()), suffix, span })
                 }
             };
-            trees.push(Tree { tt, glued });
+            trees.push(Tree { tt, glued, doc: doc.take() });
         }
     }
 }
