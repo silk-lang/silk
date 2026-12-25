@@ -2,7 +2,8 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit};
-use core::ops::Deref;
+use core::ops::{Deref, DerefMut};
+use core::panic::{RefUnwindSafe, UnwindSafe};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::sys::unix::{futex_wait, futex_wake_all};
@@ -12,11 +13,24 @@ const RUNNING: u32 = 1;
 const COMPLETE: u32 = 2;
 const POISONED: u32 = 3;
 
-#[derive(Debug)]
 pub struct OnceState {
     poisoned: bool,
     set_state: u32,
 }
+
+impl fmt::Debug for OnceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OnceState").field("poisoned", &self.is_poisoned()).finish()
+    }
+}
+
+/// A `Once` for a static.
+#[deprecated(
+    since = "1.38.0",
+    note = "the `Once::new()` function is now preferred",
+    suggestion = "Once::new()"
+)]
+pub const ONCE_INIT: Once = Once::new();
 
 impl OnceState {
     #[inline]
@@ -25,7 +39,7 @@ impl OnceState {
     }
 
     #[inline]
-    pub fn poison(&mut self) {
+    pub(crate) fn poison(&mut self) {
         self.set_state = POISONED;
     }
 }
@@ -40,6 +54,11 @@ impl Once {
         Once {
             state: AtomicU32::new(INCOMPLETE),
         }
+    }
+
+    /// One whose function already ran.
+    const fn completed() -> Once {
+        Once { state: AtomicU32::new(COMPLETE) }
     }
 
     #[inline]
@@ -101,7 +120,6 @@ impl Once {
             match st {
                 COMPLETE => return,
                 POISONED if !ignore_poisoning => panic!("Once instance has previously been poisoned"),
-                POISONED | INCOMPLETE => return,
                 _ => {
                     #[cfg(target_os = "linux")]
                     unsafe {
@@ -182,7 +200,7 @@ impl Default for Once {
 
 impl fmt::Debug for Once {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Once").finish()
+        f.debug_struct("Once").finish_non_exhaustive()
     }
 }
 
@@ -223,6 +241,13 @@ impl<T> OnceLock<T> {
         } else {
             None
         }
+    }
+
+    /// Waits until another thread has set the value.
+    #[inline]
+    pub fn wait(&self) -> &T {
+        self.once.wait_force();
+        unsafe { self.get_unchecked() }
     }
 
     #[inline]
@@ -391,7 +416,10 @@ impl<T, F> LazyLock<T, F> {
 impl<T, F: FnOnce() -> T> LazyLock<T, F> {
     #[inline]
     pub fn force(this: &LazyLock<T, F>) -> &T {
-        this.once.call_once(|| unsafe {
+        this.once.call_once_force(|state| unsafe {
+            if state.is_poisoned() {
+                lazy_poisoned();
+            }
             let slot = &mut *this.data.get();
             let state = core::mem::replace(&mut **slot, LazyState::Poisoned);
             match state {
@@ -405,11 +433,83 @@ impl<T, F: FnOnce() -> T> LazyLock<T, F> {
         unsafe {
             match &**this.data.get() {
                 LazyState::Init(val) => val,
-                _ => panic!("LazyLock instance has previously been poisoned"),
+                _ => lazy_poisoned(),
             }
         }
     }
+
+    /// Computes the value if that did not happen yet.
+    pub fn force_mut(this: &mut LazyLock<T, F>) -> &mut T {
+        let _ = LazyLock::force(this);
+        match LazyLock::get_mut(this) {
+            Some(value) => value,
+            None => lazy_poisoned(),
+        }
+    }
 }
+
+#[cold]
+#[inline(never)]
+fn lazy_poisoned() -> ! {
+    panic!("LazyLock instance has previously been poisoned")
+}
+
+impl<T, F> LazyLock<T, F> {
+    /// The value if it is computed.
+    #[inline]
+    pub fn get(this: &LazyLock<T, F>) -> Option<&T> {
+        if !this.once.is_completed() {
+            return None;
+        }
+        match unsafe { &**this.data.get() } {
+            LazyState::Init(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The value if it is computed.
+    #[inline]
+    pub fn get_mut(this: &mut LazyLock<T, F>) -> Option<&mut T> {
+        match &mut **this.data.get_mut() {
+            LazyState::Init(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+impl<T, F: FnOnce() -> T> DerefMut for LazyLock<T, F> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        LazyLock::force_mut(self)
+    }
+}
+
+impl<T: fmt::Debug, F> fmt::Debug for LazyLock<T, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_tuple("LazyLock");
+        match LazyLock::get(self) {
+            Some(value) => out.field(value),
+            None => out.field(&format_args!("<uninit>")),
+        };
+        out.finish()
+    }
+}
+
+impl<T, F> From<T> for LazyLock<T, F> {
+    fn from(value: T) -> Self {
+        LazyLock {
+            once: Once::completed(),
+            data: UnsafeCell::new(ManuallyDrop::new(LazyState::Init(value))),
+        }
+    }
+}
+
+impl UnwindSafe for Once {}
+impl RefUnwindSafe for Once {}
+impl<T: RefUnwindSafe + UnwindSafe> RefUnwindSafe for OnceLock<T> {}
+impl<T: UnwindSafe> UnwindSafe for OnceLock<T> {}
+impl<T: RefUnwindSafe + UnwindSafe, F: UnwindSafe> RefUnwindSafe for LazyLock<T, F> {}
+impl<T: UnwindSafe, F: UnwindSafe> UnwindSafe for LazyLock<T, F> {}
 
 impl<T, F: FnOnce() -> T> Deref for LazyLock<T, F> {
     type Target = T;

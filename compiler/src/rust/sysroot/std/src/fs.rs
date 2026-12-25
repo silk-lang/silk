@@ -2,6 +2,7 @@ use alloc_crate::boxed::Box;
 use alloc_crate::string::String;
 use alloc_crate::vec::Vec;
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use core::mem::ManuallyDrop;
 
 use crate::ffi::{c_char, c_int, c_void, CStr, CString, OsStr, OsString};
@@ -16,9 +17,34 @@ const STAT_BUF_SIZE: usize = 160;
 #[cfg(target_os = "macos")]
 const STAT_BUF_SIZE: usize = 160;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone)]
 pub struct FileType {
     mode: u32,
+}
+
+// Only the kind counts: the permissions are not part of the type.
+impl PartialEq for FileType {
+    fn eq(&self, other: &FileType) -> bool {
+        self.mode & unix::S_IFMT == other.mode & unix::S_IFMT
+    }
+}
+
+impl Eq for FileType {}
+
+impl Hash for FileType {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.mode & unix::S_IFMT).hash(state);
+    }
+}
+
+impl fmt::Debug for FileType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileType")
+            .field("is_file", &self.is_file())
+            .field("is_dir", &self.is_dir())
+            .field("is_symlink", &self.is_symlink())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FileType {
@@ -43,9 +69,56 @@ impl FileType {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Permissions {
     mode: u32,
+}
+
+/// The mode of a file, shown as a number and like `ls -l` does.
+struct FilePermissions {
+    mode: u32,
+}
+
+impl fmt::Debug for Permissions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Permissions").field(&FilePermissions { mode: self.mode }).finish()
+    }
+}
+
+impl fmt::Debug for FilePermissions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Mode(u32);
+        impl fmt::Debug for Mode {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let mode = self.0;
+                write!(f, "0o{mode:06o}")?;
+                let kind = match mode & unix::S_IFMT {
+                    unix::S_IFDIR => 'd',
+                    unix::S_IFBLK => 'b',
+                    unix::S_IFCHR => 'c',
+                    unix::S_IFLNK => 'l',
+                    unix::S_IFIFO => 'p',
+                    unix::S_IFREG => '-',
+                    _ => return Ok(()),
+                };
+                write!(f, " ({kind}")?;
+                for (shift, special, set, unset) in [(6, 0o4000, 's', 'S'), (3, 0o2000, 's', 'S'), (0, 0o1000, 't', 'T')] {
+                    let bits = mode >> shift;
+                    let execute = match (bits & 1 != 0, mode & special != 0) {
+                        (true, true) => set,
+                        (false, true) => unset,
+                        (true, false) => 'x',
+                        (false, false) => '-',
+                    };
+                    let read = if bits & 4 != 0 { 'r' } else { '-' };
+                    let write = if bits & 2 != 0 { 'w' } else { '-' };
+                    write!(f, "{read}{write}{execute}")?;
+                }
+                f.write_str(")")
+            }
+        }
+        f.debug_struct("FilePermissions").field("mode", &Mode(self.mode)).finish()
+    }
 }
 
 impl Permissions {
@@ -90,6 +163,7 @@ pub struct Metadata {
     mtime_nsec: i64,
     ctime_sec: i64,
     ctime_nsec: i64,
+    birth: Option<(i64, i64)>,
     blksize: u64,
     blocks: u64,
 }
@@ -137,6 +211,7 @@ fn decode_stat_buf(buf: &[u8; STAT_BUF_SIZE]) -> Metadata {
                 mtime_nsec: read_unaligned_i64(buf, 96),
                 ctime_sec: read_unaligned_i64(buf, 104),
                 ctime_nsec: read_unaligned_i64(buf, 112),
+                birth: None,
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -159,6 +234,7 @@ fn decode_stat_buf(buf: &[u8; STAT_BUF_SIZE]) -> Metadata {
                 mtime_nsec: read_unaligned_i64(buf, 96),
                 ctime_sec: read_unaligned_i64(buf, 104),
                 ctime_nsec: read_unaligned_i64(buf, 112),
+                birth: None,
             }
         }
         #[cfg(target_os = "macos")]
@@ -178,6 +254,7 @@ fn decode_stat_buf(buf: &[u8; STAT_BUF_SIZE]) -> Metadata {
                 mtime_nsec: read_unaligned_i64(buf, 56),
                 ctime_sec: read_unaligned_i64(buf, 64),
                 ctime_nsec: read_unaligned_i64(buf, 72),
+                birth: Some((read_unaligned_i64(buf, 80), read_unaligned_i64(buf, 88))),
                 size: if sz < 0 { 0 } else { sz as u64 },
                 blocks: read_unaligned_u64(buf, 104),
                 blksize: read_unaligned_u32(buf, 112) as u64,
@@ -185,6 +262,92 @@ fn decode_stat_buf(buf: &[u8; STAT_BUF_SIZE]) -> Metadata {
         }
     }
 }
+
+/// Reads the metadata of `path`, or of the open file `fd` when it is empty.
+#[cfg(target_os = "linux")]
+fn read_metadata(fd: c_int, path: &CStr, follow: bool) -> Result<Metadata> {
+    const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+    const AT_EMPTY_PATH: c_int = 0x1000;
+    const STATX_BASIC_AND_BIRTH: u32 = 0xfff;
+    let mut flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    if fd >= 0 {
+        flags |= AT_EMPTY_PATH;
+    }
+    let mut buf = [0u8; 256];
+    let result = unsafe {
+        unix::statx(fd, path.as_ptr(), flags, STATX_BASIC_AND_BIRTH, buf.as_mut_ptr() as *mut c_void)
+    };
+    if result != 0 {
+        let e = Error::last_os_error();
+        // Old kernels lack the call.
+        if e.raw_os_error() != Some(unix::ENOSYS) {
+            return Err(e);
+        }
+        let mut buf = [0u8; STAT_BUF_SIZE];
+        let out = buf.as_mut_ptr() as *mut c_void;
+        let result = unsafe {
+            if fd >= 0 {
+                unix::fstat(fd, out)
+            } else if follow {
+                unix::stat(path.as_ptr(), out)
+            } else {
+                unix::lstat(path.as_ptr(), out)
+            }
+        };
+        return if result == 0 { Ok(decode_stat_buf(&buf)) } else { Err(Error::last_os_error()) };
+    }
+    let word = |at: usize| unsafe { read_unaligned_u32(&buf, at) };
+    let long = |at: usize| unsafe { read_unaligned_u64(&buf, at) };
+    let time = |at: usize| (long(at) as i64, word(at + 8) as i64);
+    let device = |at: usize| {
+        let (major, minor) = (word(at) as u64, word(at + 4) as u64);
+        (major & 0xffff_f000) << 32 | (major & 0xfff) << 8 | (minor & 0xffff_ff00) << 12 | minor & 0xff
+    };
+    const STATX_BTIME: u32 = 0x800;
+    let ((atime_sec, atime_nsec), (mtime_sec, mtime_nsec), (ctime_sec, ctime_nsec)) = (time(64), time(112), time(96));
+    Ok(Metadata {
+        dev: device(136),
+        ino: long(32),
+        mode: word(28) & 0xffff,
+        nlink: word(16) as u64,
+        uid: word(20),
+        gid: word(24),
+        rdev: device(128),
+        size: long(40),
+        atime_sec,
+        atime_nsec,
+        mtime_sec,
+        mtime_nsec,
+        ctime_sec,
+        ctime_nsec,
+        birth: if word(0) & STATX_BTIME != 0 { Some(time(80)) } else { None },
+        blksize: word(4) as u64,
+        blocks: long(48),
+    })
+}
+
+/// Reads the metadata of `path`, or of the open file `fd` when it is empty.
+#[cfg(target_os = "macos")]
+fn read_metadata(fd: c_int, path: &CStr, follow: bool) -> Result<Metadata> {
+    let mut buf = [0u8; STAT_BUF_SIZE];
+    let out = buf.as_mut_ptr() as *mut c_void;
+    let result = unsafe {
+        if fd >= 0 {
+            unix::fstat(fd, out)
+        } else if follow {
+            unix::stat(path.as_ptr(), out)
+        } else {
+            unix::lstat(path.as_ptr(), out)
+        }
+    };
+    if result == 0 { Ok(decode_stat_buf(&buf)) } else { Err(Error::last_os_error()) }
+}
+
+/// The directory that relative paths start from.
+#[cfg(target_os = "linux")]
+const AT_FDCWD: c_int = -100;
+#[cfg(target_os = "macos")]
+const AT_FDCWD: c_int = -2;
 
 impl Metadata {
     #[inline]
@@ -215,7 +378,7 @@ impl Metadata {
     #[inline]
     pub fn permissions(&self) -> Permissions {
         Permissions {
-            mode: self.mode & 0o7777,
+            mode: self.mode,
         }
     }
 
@@ -231,7 +394,21 @@ impl Metadata {
 
     #[inline]
     pub fn created(&self) -> Result<SystemTime> {
-        Ok(SystemTime::from_unix_secs_nanos(self.ctime_sec, self.ctime_nsec))
+        match self.birth {
+            Some((sec, nsec)) => Ok(SystemTime::from_unix_secs_nanos(sec, nsec)),
+            None => {
+                Err(Error::new_const(ErrorKind::Unsupported, "creation time is not available for the filesystem"))
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn raw_times(&self) -> [(i64, i64); 3] {
+        [
+            (self.atime_sec, self.atime_nsec),
+            (self.mtime_sec, self.mtime_nsec),
+            (self.ctime_sec, self.ctime_nsec),
+        ]
     }
 
     #[inline]
@@ -276,10 +453,12 @@ impl fmt::Debug for Metadata {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Metadata")
             .field("file_type", &self.file_type())
-            .field("is_dir", &self.is_dir())
-            .field("is_file", &self.is_file())
+            .field("permissions", &self.permissions())
             .field("len", &self.len())
-            .finish()
+            .field("modified", &self.modified())
+            .field("accessed", &self.accessed())
+            .field("created", &self.created())
+            .finish_non_exhaustive()
     }
 }
 
@@ -489,15 +668,11 @@ impl File {
     }
 
     pub fn metadata(&self) -> Result<Metadata> {
-        let mut buf = [0u8; STAT_BUF_SIZE];
-        if unsafe { unix::fstat(self.fd, buf.as_mut_ptr() as *mut c_void) } != 0 {
-            return Err(Error::last_os_error());
-        }
-        Ok(decode_stat_buf(&buf))
+        read_metadata(self.fd, c"", true)
     }
 
     pub fn try_clone(&self) -> Result<File> {
-        let new_fd = unsafe { unix::fcntl(self.fd, unix::F_DUPFD_CLOEXEC, 0 as c_int) };
+        let new_fd = unsafe { unix::fcntl(self.fd, unix::F_DUPFD_CLOEXEC, 3 as c_int) };
         if new_fd < 0 {
             Err(Error::last_os_error())
         } else {
@@ -506,11 +681,11 @@ impl File {
     }
 
     pub fn set_permissions(&self, perm: Permissions) -> Result<()> {
-        let _ = perm;
-        Err(Error::new_const(
-            ErrorKind::Unsupported,
-            "File::set_permissions requires fchmod",
-        ))
+        if unsafe { unix::fchmod(self.fd, perm.mode) } == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
     }
 }
 
@@ -608,7 +783,18 @@ impl Seek for &File {
 
 impl fmt::Debug for File {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("File").field("fd", &self.fd).finish()
+        let mut out = f.debug_struct("File");
+        out.field("fd", &self.fd);
+        #[cfg(target_os = "linux")]
+        if let Ok(path) = read_link(alloc_crate::format!("/proc/self/fd/{}", self.fd)) {
+            out.field("path", &path);
+        }
+        let mode = unsafe { unix::fcntl(self.fd, unix::F_GETFL) };
+        if mode >= 0 {
+            let access = mode & 3;
+            out.field("read", &(access != unix::O_WRONLY)).field("write", &(access != unix::O_RDONLY));
+        }
+        out.finish()
     }
 }
 
@@ -632,6 +818,146 @@ impl FromRawFd for File {
     unsafe fn from_raw_fd(fd: RawFd) -> File {
         File { fd }
     }
+}
+
+/// Why a file was not locked.
+pub enum TryLockError {
+    /// An error of the system.
+    Error(Error),
+    /// Another handle holds the lock.
+    WouldBlock,
+}
+
+impl core::error::Error for TryLockError {}
+
+impl fmt::Debug for TryLockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TryLockError::Error(e) => e.fmt(f),
+            TryLockError::WouldBlock => "WouldBlock".fmt(f),
+        }
+    }
+}
+
+impl fmt::Display for TryLockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TryLockError::Error(_) => f.write_str("lock acquisition failed due to I/O error"),
+            TryLockError::WouldBlock => {
+                f.write_str("lock acquisition failed because the operation would block")
+            }
+        }
+    }
+}
+
+impl From<TryLockError> for Error {
+    fn from(err: TryLockError) -> Error {
+        match err {
+            TryLockError::Error(e) => e,
+            TryLockError::WouldBlock => ErrorKind::WouldBlock.into(),
+        }
+    }
+}
+
+/// The times to set for a file.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FileTimes {
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+impl FileTimes {
+    /// Leaves all times as they are.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the time of the last access.
+    pub fn set_accessed(mut self, t: SystemTime) -> Self {
+        self.accessed = Some(t);
+        self
+    }
+
+    /// Sets the time of the last change.
+    pub fn set_modified(mut self, t: SystemTime) -> Self {
+        self.modified = Some(t);
+        self
+    }
+
+    fn raw(&self) -> Result<[unix::Timespec; 2]> {
+        let one = |t: Option<SystemTime>| match t {
+            Some(t) => Ok(t.to_timespec()),
+            None => Ok::<_, Error>(unix::Timespec { tv_sec: 0, tv_nsec: unix::UTIME_OMIT }),
+        };
+        Ok([one(self.accessed)?, one(self.modified)?])
+    }
+}
+
+const LOCK_SH: c_int = 1;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+const LOCK_UN: c_int = 8;
+
+impl File {
+    fn flock(&self, operation: c_int) -> Result<()> {
+        if unsafe { unix::flock(self.fd, operation) } == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    }
+
+    fn try_flock(&self, operation: c_int) -> core::result::Result<(), TryLockError> {
+        self.flock(operation | LOCK_NB).map_err(|e| match e.kind() {
+            ErrorKind::WouldBlock => TryLockError::WouldBlock,
+            _ => TryLockError::Error(e),
+        })
+    }
+
+    /// Waits until no other handle holds a lock, and locks the file.
+    pub fn lock(&self) -> Result<()> {
+        self.flock(LOCK_EX)
+    }
+
+    /// Waits until no other handle holds an exclusive lock, and takes a shared one.
+    pub fn lock_shared(&self) -> Result<()> {
+        self.flock(LOCK_SH)
+    }
+
+    /// Locks the file if no other handle holds a lock.
+    pub fn try_lock(&self) -> core::result::Result<(), TryLockError> {
+        self.try_flock(LOCK_EX)
+    }
+
+    /// Takes a shared lock if no other handle holds an exclusive one.
+    pub fn try_lock_shared(&self) -> core::result::Result<(), TryLockError> {
+        self.try_flock(LOCK_SH)
+    }
+
+    /// Gives the lock back, which closing the file does too.
+    pub fn unlock(&self) -> Result<()> {
+        self.flock(LOCK_UN)
+    }
+
+    /// Sets the times of the file.
+    pub fn set_times(&self, times: FileTimes) -> Result<()> {
+        let raw = times.raw()?;
+        if unsafe { unix::futimens(self.fd, raw.as_ptr()) } == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    }
+
+    /// Sets the time of the last change.
+    #[inline]
+    pub fn set_modified(&self, time: SystemTime) -> Result<()> {
+        self.set_times(FileTimes::new().set_modified(time))
+    }
+}
+
+/// Whether the path leads to something that exists, or an error if that cannot be told.
+#[inline]
+pub fn exists<P: AsRef<Path>>(path: P) -> Result<bool> {
+    path.as_ref().try_exists()
+}
+
+/// Makes a symbolic link.
+#[deprecated(since = "1.1.0", note = "replaced with std::os::unix::fs::symlink and std::os::windows::fs::{symlink_file, symlink_dir}", suggestion = "std::os::unix::fs::symlink")]
+pub fn soft_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> Result<()> {
+    crate::os::unix::fs::symlink(original, link)
 }
 
 pub fn read<P: AsRef<Path>>(path: P) -> Result<Vec<u8>> {
@@ -741,20 +1067,12 @@ pub fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> Result
 
 pub fn metadata<P: AsRef<Path>>(path: P) -> Result<Metadata> {
     let c_path = cstr_from_path(path.as_ref())?;
-    let mut buf = [0u8; STAT_BUF_SIZE];
-    if unsafe { unix::stat(c_path.as_ptr(), buf.as_mut_ptr() as *mut c_void) } != 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(decode_stat_buf(&buf))
+    read_metadata(AT_FDCWD, &c_path, true)
 }
 
 pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> Result<Metadata> {
     let c_path = cstr_from_path(path.as_ref())?;
-    let mut buf = [0u8; STAT_BUF_SIZE];
-    if unsafe { unix::lstat(c_path.as_ptr(), buf.as_mut_ptr() as *mut c_void) } != 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(decode_stat_buf(&buf))
+    read_metadata(AT_FDCWD, &c_path, false)
 }
 
 pub fn set_permissions<P: AsRef<Path>>(path: P, perm: Permissions) -> Result<()> {
@@ -835,6 +1153,11 @@ impl DirBuilder {
         } else {
             self.create_one(path)
         }
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: u32) -> &mut Self {
+        self.mode = mode;
+        self
     }
 
     fn create_one(&self, path: &Path) -> Result<()> {
@@ -925,7 +1248,8 @@ impl Drop for ReadDir {
 
 impl fmt::Debug for ReadDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReadDir").field("root", &self.root).finish()
+        // Only the path, like rustc's.
+        f.debug_tuple("ReadDir").field(&self.root).finish()
     }
 }
 

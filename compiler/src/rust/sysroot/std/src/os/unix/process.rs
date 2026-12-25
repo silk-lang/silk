@@ -1,5 +1,6 @@
 use crate::ffi::c_int;
 use crate::io;
+use crate::ffi::OsStr;
 use crate::process::{Command, ExitStatus};
 
 pub trait CommandExt {
@@ -9,6 +10,12 @@ pub trait CommandExt {
     where
         F: FnMut() -> io::Result<()> + Send + Sync + 'static;
     fn exec(&mut self) -> io::Error;
+    /// Sets the first argument, which is the name of the program otherwise.
+    fn arg0<S>(&mut self, arg: S) -> &mut Command
+    where
+        S: AsRef<OsStr>;
+    /// Sets the process group, or makes a new one with 0.
+    fn process_group(&mut self, pgroup: i32) -> &mut Command;
 }
 
 impl CommandExt for Command {
@@ -34,6 +41,24 @@ impl CommandExt for Command {
     fn exec(&mut self) -> io::Error {
         self.exec_replace()
     }
+
+    fn arg0<S>(&mut self, arg: S) -> &mut Command
+    where
+        S: AsRef<OsStr>,
+    {
+        self.set_arg0(arg.as_ref())
+    }
+
+    #[inline]
+    fn process_group(&mut self, pgroup: i32) -> &mut Command {
+        self.set_pgroup(pgroup)
+    }
+}
+
+/// The process that started this one.
+#[must_use]
+pub fn parent_id() -> u32 {
+    unsafe { crate::sys::unix::getppid() as u32 }
 }
 
 pub trait ExitStatusExt {

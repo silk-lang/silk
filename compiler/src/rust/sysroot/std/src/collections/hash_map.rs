@@ -9,6 +9,9 @@ use core::ops::Index;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+mod more;
+pub use more::ExtractIf;
+
 use crate::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use crate::collections::TryReserveError;
 use crate::sys::unix::{clock_gettime, Timespec, CLOCK_MONOTONIC};
@@ -169,7 +172,7 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RandomState {
     k0: u64,
     k1: u64,
@@ -195,6 +198,12 @@ impl RandomState {
             k0: splitmix64(mix),
             k1: splitmix64(mix ^ 0xa0761d6478bd642f),
         }
+    }
+}
+
+impl fmt::Debug for RandomState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RandomState").finish_non_exhaustive()
     }
 }
 
@@ -754,7 +763,6 @@ where
         }
         match self.find_or_prepare_insert(&key) {
             Ok(idx) => Entry::Occupied(OccupiedEntry {
-                key,
                 idx,
                 ptr: self.ptr,
                 cap: self.cap,
@@ -909,7 +917,6 @@ pub enum Entry<'a, K: 'a, V: 'a> {
 }
 
 pub struct OccupiedEntry<'a, K: 'a, V: 'a> {
-    key: K,
     idx: usize,
     ptr: NonNull<u8>,
     cap: usize,
@@ -1025,22 +1032,6 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     pub fn remove(self) -> V {
         self.remove_entry().1
     }
-
-    #[inline]
-    pub fn replace_entry(self, value: V) -> (K, V) {
-        unsafe {
-            let b = self.bucket();
-            (
-                mem::replace(&mut (*b).0, self.key),
-                mem::replace(&mut (*b).1, value),
-            )
-        }
-    }
-
-    #[inline]
-    pub fn replace_key(self) -> K {
-        unsafe { mem::replace(&mut (*self.bucket()).0, self.key) }
-    }
 }
 
 impl<'a, K, V> VacantEntry<'a, K, V> {
@@ -1054,7 +1045,15 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
         self.key
     }
 
+    #[inline]
     pub fn insert(self, value: V) -> &'a mut V {
+        let bucket = unsafe { (self.ptr.as_ptr() as *mut (K, V)).add(self.idx) };
+        let _ = self.put(value);
+        unsafe { &mut (*bucket).1 }
+    }
+
+    /// Fills the slot, and gives the count of entries.
+    fn put(self, value: V) -> &'a mut usize {
         unsafe {
             let ctrl = self.ptr.as_ptr().add(self.cap * mem::size_of::<(K, V)>() + self.idx);
             if *ctrl == CTRL_EMPTY {
@@ -1064,7 +1063,7 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
             let bucket = (self.ptr.as_ptr() as *mut (K, V)).add(self.idx);
             ptr::write(bucket, (self.key, value));
             *self.len += 1;
-            &mut (*bucket).1
+            self.len
         }
     }
 }
@@ -1089,7 +1088,7 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for OccupiedEntry<'_, K, V> {
         f.debug_struct("OccupiedEntry")
             .field("key", self.key())
             .field("value", self.get())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

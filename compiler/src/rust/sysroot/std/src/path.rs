@@ -11,6 +11,9 @@ use crate::ffi::{OsStr, OsString};
 use crate::fs;
 use crate::io;
 
+mod more;
+pub use more::absolute;
+
 pub const MAIN_SEPARATOR: char = '/';
 pub const MAIN_SEPARATOR_STR: &str = "/";
 
@@ -40,10 +43,45 @@ pub enum Prefix<'a> {
     Disk(u8),
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, Eq)]
 pub struct PrefixComponent<'a> {
     raw: &'a OsStr,
     parsed: Prefix<'a>,
+}
+
+impl PartialEq for PrefixComponent<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parsed == other.parsed
+    }
+}
+
+impl PartialOrd for PrefixComponent<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.parsed.partial_cmp(&other.parsed)
+    }
+}
+
+impl Ord for PrefixComponent<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parsed.cmp(&other.parsed)
+    }
+}
+
+impl Hash for PrefixComponent<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parsed.hash(state);
+    }
+}
+
+impl Prefix<'_> {
+    /// Whether the prefix is one that Windows takes as it is.
+    #[inline]
+    pub fn is_verbatim(&self) -> bool {
+        matches!(self, Prefix::Verbatim(_) | Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_))
+    }
 }
 
 impl<'a> PrefixComponent<'a> {
@@ -251,13 +289,31 @@ impl Ord for Components<'_> {
 
 impl fmt::Debug for Components<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Components").field(&self.as_path()).finish()
+        struct All<'a>(&'a Components<'a>);
+        impl fmt::Debug for All<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.clone()).finish()
+            }
+        }
+        f.debug_tuple("Components").field(&All(self)).finish()
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Iter<'a> {
     inner: Components<'a>,
+}
+
+impl fmt::Debug for Iter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct All<'a>(&'a Iter<'a>);
+        impl fmt::Debug for All<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.clone()).finish()
+            }
+        }
+        f.debug_tuple("Iter").field(&All(self)).finish()
+    }
 }
 
 impl<'a> Iter<'a> {

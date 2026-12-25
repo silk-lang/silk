@@ -7,6 +7,9 @@ use core::ops::{BitAnd, BitOr, BitXor, Sub};
 use super::hash_map::{self, HashMap, RandomState};
 use crate::collections::TryReserveError;
 
+mod more;
+pub use more::ExtractIf;
+
 pub struct HashSet<T, S = RandomState> {
     map: HashMap<T, (), S>,
 }

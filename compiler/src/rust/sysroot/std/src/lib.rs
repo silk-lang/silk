@@ -27,6 +27,7 @@ pub use core::intrinsics;
 pub use alloc_crate::{boxed, rc, string, vec};
 
 pub mod alloc;
+pub mod backtrace;
 pub mod borrow {
     pub use alloc_crate::borrow::*;
 }
@@ -40,6 +41,7 @@ pub mod fmt {
 mod float_math;
 pub mod fs;
 pub mod io;
+pub mod net;
 pub mod os;
 pub mod panic;
 pub mod path;
@@ -132,15 +134,16 @@ macro_rules! eprintln {
 #[macro_export]
 macro_rules! dbg {
     () => {
-        $crate::eprintln!("[{}:{}]", $crate::file!(), $crate::line!())
+        $crate::eprintln!("[{}:{}:{}]", $crate::file!(), $crate::line!(), $crate::column!())
     };
     ($val:expr $(,)?) => {
         match $val {
             tmp => {
                 $crate::eprintln!(
-                    "[{}:{}] {} = {:#?}",
+                    "[{}:{}:{}] {} = {:#?}",
                     $crate::file!(),
                     $crate::line!(),
+                    $crate::column!(),
                     $crate::stringify!($val),
                     &tmp
                 );
@@ -156,16 +159,19 @@ macro_rules! dbg {
 #[macro_export]
 macro_rules! thread_local {
     () => {};
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const $init:block $(; $($rest:tt)*)?) => {
         $(#[$attr])*
         #[cfg_attr(silk_rustc, thread_local)]
-        $vis static $name: $crate::thread::LocalKey<$t> = $crate::thread::LocalKey::new(|| $init);
-        $crate::thread_local!($($rest)*);
+        $vis static $name: $crate::thread::LocalKey<$t> = $crate::thread::LocalKey::new(|| {
+            const INIT: $t = $init;
+            INIT
+        });
+        $crate::thread_local!($($($rest)*)?);
     };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr $(; $($rest:tt)*)?) => {
         $(#[$attr])*
         #[cfg_attr(silk_rustc, thread_local)]
         $vis static $name: $crate::thread::LocalKey<$t> = $crate::thread::LocalKey::new(|| $init);
-        $crate::thread_local!($($rest)*);
+        $crate::thread_local!($($($rest)*)?);
     };
 }

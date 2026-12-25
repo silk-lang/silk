@@ -5,6 +5,7 @@ use core::fmt;
 use core::mem::ManuallyDrop;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct AccessError;
 
 impl fmt::Display for AccessError {
@@ -291,6 +292,14 @@ impl<T: 'static> LocalKey<Cell<T>> {
     #[inline]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|c| c.replace(value))
+    }
+
+    /// Sets the value to the result of `f` for it.
+    pub fn update(&'static self, f: impl FnOnce(T) -> T)
+    where
+        T: Copy,
+    {
+        self.with(|c| c.set(f(c.get())));
     }
 }
 

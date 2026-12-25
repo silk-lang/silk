@@ -206,6 +206,18 @@ impl RawRwLock {
         }
     }
 
+    /// Turns the lock of a writer into one of a reader.
+    unsafe fn downgrade(&self) {
+        let prev = self.state.fetch_sub(WRITE_LOCKED - 1, Ordering::Release);
+        if (prev & READERS_WAITING) != 0 {
+            let _ = self.state.fetch_and(!READERS_WAITING, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = futex_wake_all(&self.state);
+            }
+        }
+    }
+
     #[cold]
     fn wake_writer(&self) {
         let _ = self.state.fetch_and(!WRITERS_WAITING, Ordering::Release);
@@ -368,11 +380,11 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLock<T> {
                 d.field("data", &&**err.get_ref());
             }
             Err(TryLockError::WouldBlock) => {
-                d.field("data", &"<locked>");
+                d.field("data", &format_args!("<locked>"));
             }
         }
         d.field("poisoned", &self.is_poisoned());
-        d.finish()
+        d.finish_non_exhaustive()
     }
 }
 
@@ -402,6 +414,21 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLockReadGuard<'_, T> {
 impl<T: ?Sized + fmt::Display> fmt::Display for RwLockReadGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (**self).fmt(f)
+    }
+}
+
+impl<'rwlock, T: ?Sized> RwLockWriteGuard<'rwlock, T> {
+    /// Lets other readers in, without a writer in between.
+    pub fn downgrade(s: Self) -> RwLockReadGuard<'rwlock, T> {
+        let guard = core::mem::ManuallyDrop::new(s);
+        let lock = guard.lock;
+        if !guard.panicking && crate::thread::panicking() {
+            lock.poison.store(true, Ordering::Relaxed);
+        }
+        unsafe {
+            lock.inner.downgrade();
+        }
+        RwLockReadGuard { lock, _not_send: core::marker::PhantomData }
     }
 }
 
