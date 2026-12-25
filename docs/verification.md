@@ -167,6 +167,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - the values of floats
 - products and quotients of integers wider than 128 bits, and SIMD vectors
 - what a mutable global holds, which can be any value on entry
+- a cast that makes a reference point to another type, such as `@cast<&bool>(byte)`
 - addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
 A plain `enum`, one without payloads, may hold any value of its integer type. A contract about its number can fail with a value that has no name.
