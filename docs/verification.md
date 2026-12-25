@@ -136,7 +136,7 @@ read.silk:4:21: error: this index is out of bounds
 | Outcome | Meaning |
 | --- | --- |
 | `proved` | Kept by every call that satisfies the `requires` |
-| `partial` | Kept by every call that returns. A loop has no `decreases`, or a function can call itself, directly or through others |
+| `partial` | Kept by every call that returns. A loop has no `decreases`, or a function can call itself, directly or through others, or a call through an interface or a function pointer can lead to code like that |
 | `conditional` | Proved, but from another contract that is not proved. The message names it |
 | `unknown` | Not decided. The message says why |
 | `failed` | Broken. The inputs in the message were run through the function to confirm it |
@@ -159,7 +159,7 @@ A proof is about the program as the compiler lowers it, before optimization. It 
 
 - **Raw pointers are valid.** They point at values of the type that they are read as. `unsafe` says so, and dangling pointers, an index past the end of raw memory or a `u8` from outside that is read as a `bool` are not found. Two raw pointers may point to the same place. A pointer that the program compares with null must not be null where it is used.
 - **References obey the borrow checker.** An exclusive reference points at memory that no other parameter and no unknown code can reach. A raw pointer stored in that memory is taken to point elsewhere, not back into it. `unsafe` code that breaks this breaks the proof. An `AllocRef` hides such an alias: it keeps the address of its allocator, and the borrow checker does not know. So a contract must not take an exclusive reference to an allocator next to a container that uses it.
-- **Unknown code returns and respects its types.** This covers `extern` functions, C headers, and function pointers and interface methods whose code is not known. Such a call can give back any value and change any memory it can reach. An allocator call is one of them, so an allocation may fail in every proof.
+- **Unknown code returns and respects its types.** This covers `extern` functions, C headers, and function pointers and interface methods whose code is not known. Such a call can give back any value and change any memory it can reach. An allocator call is one of them, so an allocation may fail in every proof. Where the proof cannot tell which code an interface method without a contract or a function pointer leads to, it looks through the candidates in the project for loops and for calls that lead back, and is `partial` if there are any. It does not see a panic in them, and it does not look at the candidates in the standard library. For a function pointer the candidates are the functions whose address is taken in code that some contract reaches, so what a `main` without a contract passes is not one. A contract on the method covers all of this.
 - **There is one thread and enough stack.** Atomic values count as unknown.
 
 These are not modeled. A contract that depends on one is `unknown`:
@@ -203,9 +203,9 @@ calls.silk:10:3: error: cannot show that this `ensures` holds: too little is kno
 
 `ensures { result == x + 1 }` on `next` proves both. For the same reason a new contract on a helper can turn a proved caller into an unknown one.
 
-A run covers the contracts of the project. Contracts of the standard library that these proofs rely on are proved too, and counted separately. The rest of the library is left out. To verify a library module itself, name its file.
+A run covers the contracts of the project, and what the project implements of interfaces of the standard library whose methods have contracts. Contracts of the standard library that these proofs rely on are proved too, and counted separately. The rest of the library is left out. To verify a library module itself, name its file.
 
-The project is what its targets import. A run without `--target` goes through every target of `tasks.silk` and names each one. As for the members of a [workspace](workspaces.md), the exit status is then 0 only if it is 0 for all of them, else 1. A module with contracts that only a `test import` reaches is named in a note and not checked, unless you name its file.
+The project is what its targets import. A run without `--target` goes through every target of `tasks.silk` and names each one. As for the members of a [workspace](workspaces.md), the exit status is then 0 only if it is 0 for all of them, else 1. A module with contracts that only a `test import` reaches is named in a note and not checked, unless you name its file. A test import that cannot be read is named as well.
 
 ### Generic functions
 
@@ -304,7 +304,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 | `--filter <text>` | Only contracts whose name, such as `main.twice`, contains the text |
 | `--budget <n>` | Units of solver work for one question, 400000 by default. One contract may use twice the default, or `n` if that is more |
 | `--timings` | Print the time of each phase and contract, and which proofs came from the cache |
-| `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2 |
+| `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2. A run over several targets makes a directory for each one in `<dir>` |
 | `--no-cache` | Prove everything again |
 | `-j <n>` | Limit parallel work |
 
