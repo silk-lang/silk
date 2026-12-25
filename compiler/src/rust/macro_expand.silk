@@ -127,8 +127,10 @@ import std.env as env_mod
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.mem.ops { replace }
 import std.path as path_mod
 import std.text as text
+import std.text.utf8 as utf8
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -172,9 +174,13 @@ pub struct HygieneEntry {
   pub defCrate: SymbolId,
   pub macroName: SymbolId,
   pub callSpan: Span,
+  /// The context that the names had in the macro's definition.
+  pub own: HygieneId,
+  /// The macro's definition, or `NO_ID` if it is not in this crate.
+  pub item: ItemId,
 }
 
-/// Key `(hygieneId, origSym)` for mixed-site local binding alpha-renaming.
+/// Key `(hygieneId, origSym)` for mixed-site label alpha-renaming.
 pub struct HygieneSymKey {
   pub hygiene: HygieneId,
   pub sym: SymbolId,
@@ -191,6 +197,8 @@ pub owned struct HygieneTable {
   pub groupFragMap: HashMap<TtId, u8>,
   /// Maps `(HygieneId, originalLocalSym)` -> hygienically isolated `SymbolId`.
   pub renames: HashMap<HygieneSymKey, SymbolId>,
+  /// The contexts of expansions of macros that another macro defined, by the expansion and `own`.
+  nested: HashMap<HygieneSymKey, HygieneId>,
 }
 
 impl HygieneTable {
@@ -203,6 +211,8 @@ impl HygieneTable {
       .defCrate = NO_SYMBOL,
       .macroName = NO_SYMBOL,
       .callSpan = Span.empty(),
+      .own = ROOT_HYGIENE,
+      .item = NO_ID,
     })
     return .Ok(HygieneTable {
       ._alloc = a,
@@ -210,6 +220,7 @@ impl HygieneTable {
       .tokenCtx = Vec<HygieneId>.new(a),
       .groupFragMap = HashMap<TtId, u8>.new(a),
       .renames = HashMap<HygieneSymKey, SymbolId>.new(a),
+      .nested = HashMap<HygieneSymKey, HygieneId>.new(a),
     })
   }
 
@@ -229,8 +240,23 @@ impl HygieneTable {
       .defCrate = defCrate,
       .macroName = macroName,
       .callSpan = callSpan,
+      .own = ROOT_HYGIENE,
+      .item = NO_ID,
     })
     return .Ok(id)
+  }
+
+  /// The context in expansion `ctx` of a name that has context `own` in the macro's definition.
+  pub fn nest(self: &mut Self, ctx: HygieneId, own: HygieneId) -> Result<HygieneId, AllocError> {
+    if (own == ROOT_HYGIENE || ctx == own || ctx == ROOT_HYGIENE) { return .Ok(ctx) }
+    const key = HygieneSymKey { .hygiene = ctx, .sym = own }
+    if let .Some(id) = self.nested.get(&key) { return .Ok(*id) }
+    var entry = self.entries.asSlice()[@cast<usize>(ctx)]
+    entry.id = @cast<HygieneId>(self.entries.len())
+    entry.own = own
+    try self.entries.push(entry)
+    _ = try self.nested.insert(key, entry.id)
+    return .Ok(entry.id)
   }
 
   pub fn contextOfToken(self: &Self, tokIdx: u32) -> HygieneId {
@@ -305,6 +331,8 @@ pub owned struct MacroDefEntry {
   pub isExported: bool,
   pub rules: Vec<MacroRuleId>,
   pub span: Span,
+  /// The item, or `NO_ID` if it is not in this crate.
+  pub item: ItemId,
 }
 
 /// The `macro_rules!` macros of a module or block that are in scope at the current place.
@@ -385,6 +413,7 @@ impl MacroEnv {
       .isExported = isExported,
       .rules = rules,
       .span = span,
+      .item = NO_ID,
     })
     if (@cast<usize>(scopeIdx) < self.scopes.len()) {
       _ = try self.scopes.asMutSlice()[@cast<usize>(scopeIdx)].entries.insert(name, defIdx)
@@ -518,6 +547,16 @@ pub owned struct FormatPlaceholder {
   pub widthArgName: ByteBuf,
   pub precArgName: ByteBuf,
   pub traitKind: FormatTrait,
+  /// The places of the argument, width and precision in the string.
+  pub at: usize,
+  pub widthAt: usize,
+  pub precAt: usize,
+}
+
+/// An error in a format string and its place there.
+pub owned struct FormatError {
+  pub at: usize,
+  pub message: ByteBuf,
 }
 
 /// One piece of a compiled format string (either literal bytes or placeholder index).
@@ -534,10 +573,16 @@ pub owned struct FormatPiece {
 
 /// Complete compile-time parsed representation of a Rust format string.
 pub owned struct ParsedFormatString {
+  /// There are no errors, and every argument is used.
   pub ok: bool,
   pub pieces: Vec<FormatPiece>,
+  /// Those without errors.
   pub placeholders: Vec<FormatPlaceholder>,
-  pub errorMessage: ByteBuf,
+  pub errors: Vec<FormatError>,
+  /// The string does not follow the syntax.
+  pub isBroken: bool,
+  /// Which of the given arguments the string names.
+  pub usedArgs: Vec<bool>,
 }
 
 impl FormatCount {
@@ -572,6 +617,10 @@ impl FormatTrait {
 
 fn isFmtAsciiDigit(b: u8) -> bool {
   return b >= '0' && b <= '9'
+}
+
+fn isFmtSpace(b: u8) -> bool {
+  return b == ' ' || (b >= '\t' && b <= '\r')
 }
 
 fn isFmtIdentStart(b: u8) -> bool {
@@ -615,19 +664,32 @@ fn decodeUtf8CharAt(s: &[u8], pos: usize) -> Option<Utf8Step> {
   return .Some(Utf8Step { .cp = @cast<u32>(b0), .next = pos + 1 })
 }
 
-fn parseFmtDecU32(s: &[u8], pos: &mut usize) -> Option<u32> {
-  if (*pos >= s.len || !isFmtAsciiDigit(s[*pos])) {
-    return .None
-  }
-  var acc: u64 = 0
+/// Reads the number at `pos`; `NO_ID` if it does not fit into a `u16`.
+fn parseFmtNumber(s: &[u8], pos: &mut usize) -> u32 {
+  var acc: u32 = 0
+  var fits = true
   while (*pos < s.len && isFmtAsciiDigit(s[*pos])) {
-    acc = acc * 10 + @cast<u64>(s[*pos] - '0')
-    if (acc > 0xFFFFFFFFu64) {
-      return .None
+    acc = acc * 10 + @cast<u32>(s[*pos] - '0')
+    if (acc > 0xFFFFu32) {
+      acc = 0
+      fits = false
     }
     *pos += 1
   }
-  return .Some(@cast<u32>(acc))
+  return fits ? acc : NO_ID
+}
+
+/// Reads the name at `pos`, which may be empty.
+fn parseFmtWord<'a>(s: &'a [u8], pos: &mut usize) -> &'a [u8] {
+  const start = *pos
+  while (*pos < s.len && (isFmtIdentCont(s[*pos]) && (*pos > start || isFmtIdentStart(s[*pos])))) { *pos += 1 }
+  return s[start..*pos]
+}
+
+fn findFmtName(names: &[ByteBuf], name: &[u8]) -> usize {
+  var i: usize = 0
+  while (i < names.len && !text.eq(names[i].asBytes(), name)) { i++ }
+  return i
 }
 
 fn parseFmtAlignChar(b: u8) -> Option<FormatAlign> {
@@ -648,398 +710,351 @@ fn fmtCountArgSlot(countArgs: &mut Vec<u32>, argIdx: u32, base: usize) -> Result
   return .Ok(@cast<u32>(base + countArgs.len() - 1))
 }
 
-fn failFmt(a: AllocRef, msg: &[u8]) -> Result<ParsedFormatString, AllocError> {
-  return .Ok(ParsedFormatString {
-    .ok = false,
-    .pieces = Vec<FormatPiece>.new(a),
-    .placeholders = Vec<FormatPlaceholder>.new(a),
-    .errorMessage = try ByteBuf.fromSlice(a, msg),
-  })
+/// Reads format strings.
+owned struct FormatParser {
+  _alloc: AllocRef,
+  pieces: Vec<FormatPiece>,
+  placeholders: Vec<FormatPlaceholder>,
+  errors: Vec<FormatError>,
+  usedArgs: Vec<bool>,
+  /// The arguments that are named by position but were not given, and where the first of them is.
+  missingArgs: Vec<u32>,
+  missingAt: usize,
+  /// They all are arguments that `{}` counts.
+  missingAreImplicit: bool,
+  /// The number of placeholders without a name or position, and the first one's place.
+  implicitCount: u32,
+  implicitAt: usize,
+  nextArg: u32,
 }
 
-/// Parses a Rust format string into literal pieces and compiled placeholder specs.
-/// Supports `{{`, `}}`, positional `{}`, `{0}`, `{name}`, fill/align, `+`/`-`, `#`, `0`,
-/// width (`N`, `arg$`), precision (`.N`, `.*`, `.arg$`), and `{}`/`{:?}`/`{:x?}`/`{:X?}`/`{:x}`/`{:X}`/`{:b}`/`{:o}`/`{:p}`/`{:e}`/`{:E}`.
-pub fn parseFormatString(
-  a: AllocRef,
-  fmtBytes: &[u8],
-  namedArgNames: &[ByteBuf],
-  namedArgPositions: &[u32],
-  totalPositionalArgs: u32,
-  allowImplicitCapture: bool,
-  appendNewline: bool,
-) -> Result<ParsedFormatString, AllocError> {
-  var pieces = Vec<FormatPiece>.new(a)
-  var placeholders = Vec<FormatPlaceholder>.new(a)
-  var litBuf = ByteBuf.new(a)
-  var usedArgs = Vec<bool>.new(a)
-  for (var u: u32 = 0; u < totalPositionalArgs; u++) {
-    try usedArgs.push(false)
+impl FormatParser {
+  fn error(self: &mut Self, at: usize, before: &[u8], name: &[u8], after: &[u8]) -> Result<bool, AllocError> {
+    var msg = try ByteBuf.fromSlice(self._alloc, before)
+    try msg.pushBytes(name)
+    try msg.pushBytes(after)
+    try self.errors.push(FormatError { .at = at, .message = msg })
+    return .Ok(false)
   }
-  var nextAutoPos: u32 = 0
 
-  var i: usize = 0
-  while (i < fmtBytes.len) {
-    const b = fmtBytes[i]
-    if (b == '{') {
-      if (i + 1 < fmtBytes.len && fmtBytes[i + 1] == '{') {
-        try litBuf.push('{')
-        i += 2
-        continue
-      }
-      // Flush accumulated literal piece
-      if (litBuf.len() > 0) {
-        try pieces.push(FormatPiece {
-          .kind = FormatPieceKind.Literal,
-          .literal = litBuf,
-          .placeholderIdx = 0,
-        })
-        litBuf = ByteBuf.new(a)
-      }
+  /// Marks the argument at position `index` as used. Returns whether there is one.
+  fn useArg(self: &mut Self, index: u32, at: usize, isImplicit: bool) -> Result<bool, AllocError> {
+    if (@cast<usize>(index) < self.usedArgs.len()) {
+      self.usedArgs.asMutSlice()[@cast<usize>(index)] = true
+      return .Ok(true)
+    }
+    if (self.missingArgs.isEmpty()) { self.missingAt = at }
+    if (!isImplicit) { self.missingAreImplicit = false }
+    try self.missingArgs.push(index)
+    return .Ok(false)
+  }
 
-      i += 1
-      const closeOpt = text.findByte(fmtBytes, '}', i)
-      const closePos = match closeOpt {
-        .Some(cp) => cp,
-        .None => { return failFmt(a, "invalid format string: expected `'}}'` for `'{'`") },
-      }
+  /// Reports what stands at `pos` in place of the end of a placeholder.
+  fn expectedClose(self: &mut Self, src: &[u8], pos: usize) -> Result<bool, AllocError> {
+    if (pos >= src.len) {
+      return self.error(pos, "invalid format string: expected `}` but string was terminated", "", "")
+    }
+    if (src[pos] == '=') {
+      return self.error(pos, "invalid format string: python's f-string debug `=` is not supported in rust, use `dbg(x)` instead", "", "")
+    }
+    const end = match decodeUtf8CharAt(src, pos) { .Some(s) => s.next, .None => pos + 1 }
+    return self.error(pos, "invalid format string: expected `}`, found `", src[pos..end], "`")
+  }
 
-      const specSlice = fmtBytes[i..closePos]
-      var sp: usize = 0
-      var colonPos = text.findByte(specSlice, ':', 0)
-      const argPartEnd = match colonPos {
-        .Some(cp) => cp,
-        .None => specSlice.len,
-      }
-      const argPart = specSlice[0..argPartEnd]
+  fn pushLiteral(self: &mut Self, literal: ByteBuf) -> Result<bool, AllocError> {
+    try self.pieces.push(FormatPiece { .kind = FormatPieceKind.Literal, .literal = literal, .placeholderIdx = 0 })
+    return .Ok(true)
+  }
 
-      // 1. Parse argument selector
-      var argKind = FormatArgRefKind.Positional
-      var argIdx: u32 = 0
-      var implicitPosArg = false
-      var argNameBuf = ByteBuf.new(a)
-      if (argPart.len == 0) {
-        implicitPosArg = true
-      } else if (isFmtAsciiDigit(argPart[0])) {
-        var dPos: usize = 0
-        const idxOpt = parseFmtDecU32(argPart, &mut dPos)
-        argIdx = match idxOpt {
-          .Some(v) => v,
-          .None => { return failFmt(a, "invalid positional argument index in format string") },
-        }
-        if (dPos != argPart.len || argIdx >= totalPositionalArgs) {
-          return failFmt(a, "invalid or out-of-range positional argument index in format string")
-        }
-        usedArgs.asMutSlice()[@cast<usize>(argIdx)] = true
-      } else if (isFmtIdentStart(argPart[0])) {
-        for (var k: usize = 1; k < argPart.len; k++) {
-          if (!isFmtIdentCont(argPart[k])) {
-            return failFmt(a, "invalid argument identifier in format string")
-          }
-        }
-        var foundNamed = false
-        for (var ni: usize = 0; ni < namedArgNames.len; ni++) {
-          if (text.eq(namedArgNames[ni].asBytes(), argPart)) {
-            argIdx = namedArgPositions[ni]
-            foundNamed = true
-            if (@cast<usize>(argIdx) < usedArgs.len()) {
-              usedArgs.asMutSlice()[@cast<usize>(argIdx)] = true
-            }
-            break
-          }
-        }
-        if (!foundNamed) {
-          if (!allowImplicitCapture) {
-            return failFmt(a, "there is no argument named in format string")
-          }
-          argKind = FormatArgRefKind.ImplicitCapture
-          try argNameBuf.pushBytes(argPart)
-        }
+  fn finish(self: &mut Self, isBroken: bool) -> Result<ParsedFormatString, AllocError> {
+    const total = @cast<u64>(self.usedArgs.len())
+    if (!isBroken && !self.missingArgs.isEmpty()) {
+      var msg = ByteBuf.new(self._alloc)
+      if (self.missingAreImplicit) {
+        try msg.pushU64(@cast<u64>(self.implicitCount))
+        try msg.pushStr(self.implicitCount == 1 ? " positional argument in format string, but " : " positional arguments in format string, but ")
       } else {
-        return failFmt(a, "invalid format argument syntax")
-      }
-
-      // 2. Parse optional `:format_spec`
-      var fill: u32 = @cast<u32>(' ')
-      var align = FormatAlign.Unknown
-      var sign = FormatSign.None
-      var alternate = false
-      var zeroPad = false
-      var width = FormatCount.implied()
-      var precision = FormatCount.implied()
-      var widthArgName = ByteBuf.new(a)
-      var precArgName = ByteBuf.new(a)
-      var traitKind = FormatTrait.Display
-
-      match colonPos {
-        .Some(cp) => {
-          sp = cp + 1
-          const rest = specSlice[sp..specSlice.len]
-          var rp: usize = 0
-
-          // [[fill]align]
-          match decodeUtf8CharAt(rest, rp) {
-            .Some(step) => {
-              if (step.next < rest.len) {
-                match parseFmtAlignChar(rest[step.next]) {
-                  .Some(al) => {
-                    fill = step.cp
-                    align = al
-                    rp = step.next + 1
-                  },
-                  .None => {},
-                }
-              }
-              if (align == FormatAlign.Unknown && rp < rest.len) {
-                match parseFmtAlignChar(rest[rp]) {
-                  .Some(al2) => {
-                    align = al2
-                    rp += 1
-                  },
-                  .None => {},
-                }
-              }
-            },
-            .None => {},
-          }
-
-          // [sign]
-          if (rp < rest.len) {
-            if (rest[rp] == '+') {
-              sign = FormatSign.Plus
-              rp += 1
-            } else if (rest[rp] == '-') {
-              sign = FormatSign.Minus
-              rp += 1
-            }
-          }
-
-          // ['#']
-          if (rp < rest.len && rest[rp] == '#') {
-            alternate = true
-            rp += 1
-          }
-
-          // ['0']
-          if (rp < rest.len && rest[rp] == '0') {
-            zeroPad = true
-            rp += 1
-          }
-
-          // [width]: integer | count$
-          if (rp < rest.len && isFmtAsciiDigit(rest[rp])) {
-            var wStart = rp
-            const wOpt = parseFmtDecU32(rest, &mut rp)
-            const wVal = match wOpt {
-              .Some(v) => v,
-              .None => { return failFmt(a, "invalid width in format specifier") },
-            }
-            if (rp < rest.len && rest[rp] == '$') {
-              rp += 1
-              if (wVal >= totalPositionalArgs) {
-                return failFmt(a, "width parameter index out of range")
-              }
-              usedArgs.asMutSlice()[@cast<usize>(wVal)] = true
-              width = FormatCount.param(wVal)
-            } else {
-              width = FormatCount.exact(wVal)
-            }
-            _ = wStart
-          } else if (rp < rest.len && isFmtIdentStart(rest[rp])) {
-            // Distinguish `name$` width parameter from trailing format type like `x` / `o` / `p` / `b` / `e` / `E`
-            var scanId = rp
-            while (scanId < rest.len && isFmtIdentCont(rest[scanId])) {
-              scanId += 1
-            }
-            if (scanId < rest.len && rest[scanId] == '$') {
-              const wName = rest[rp..scanId]
-              rp = scanId + 1
-              var foundW = false
-              for (var ni: usize = 0; ni < namedArgNames.len; ni++) {
-                if (text.eq(namedArgNames[ni].asBytes(), wName)) {
-                  const idx = namedArgPositions[ni]
-                  width = FormatCount.param(idx)
-                  if (@cast<usize>(idx) < usedArgs.len()) {
-                    usedArgs.asMutSlice()[@cast<usize>(idx)] = true
-                  }
-                  foundW = true
-                  break
-                }
-              }
-              if (!foundW) {
-                if (!allowImplicitCapture) {
-                  return failFmt(a, "unknown named width parameter in format string")
-                }
-                try widthArgName.pushBytes(wName)
-                width = FormatCount.param(NO_ID)
-              }
-            }
-          }
-
-          // ['.' precision]: '.' (integer | '*' | count$)
-          if (rp < rest.len && rest[rp] == '.') {
-            rp += 1
-            if (rp < rest.len && rest[rp] == '*') {
-              rp += 1
-              const pArg = nextAutoPos
-              nextAutoPos += 1
-              if (pArg >= totalPositionalArgs) {
-                return failFmt(a, "`.*` precision references missing argument")
-              }
-              usedArgs.asMutSlice()[@cast<usize>(pArg)] = true
-              precision = FormatCount.param(pArg)
-            } else if (rp < rest.len && isFmtAsciiDigit(rest[rp])) {
-              const pOpt = parseFmtDecU32(rest, &mut rp)
-              const pVal = match pOpt {
-                .Some(v) => v,
-                .None => { return failFmt(a, "invalid precision in format specifier") },
-              }
-              if (rp < rest.len && rest[rp] == '$') {
-                rp += 1
-                if (pVal >= totalPositionalArgs) {
-                  return failFmt(a, "precision parameter index out of range")
-                }
-                usedArgs.asMutSlice()[@cast<usize>(pVal)] = true
-                precision = FormatCount.param(pVal)
-              } else {
-                precision = FormatCount.exact(pVal)
-              }
-            } else if (rp < rest.len && isFmtIdentStart(rest[rp])) {
-              var scanP = rp
-              while (scanP < rest.len && isFmtIdentCont(rest[scanP])) {
-                scanP += 1
-              }
-              if (scanP < rest.len && rest[scanP] == '$') {
-                const pName = rest[rp..scanP]
-                rp = scanP + 1
-                var foundP = false
-                for (var ni: usize = 0; ni < namedArgNames.len; ni++) {
-                  if (text.eq(namedArgNames[ni].asBytes(), pName)) {
-                    const idx = namedArgPositions[ni]
-                    precision = FormatCount.param(idx)
-                    if (@cast<usize>(idx) < usedArgs.len()) {
-                      usedArgs.asMutSlice()[@cast<usize>(idx)] = true
-                    }
-                    foundP = true
-                    break
-                  }
-                }
-                if (!foundP) {
-                  if (!allowImplicitCapture) {
-                    return failFmt(a, "unknown named precision parameter in format string")
-                  }
-                  try precArgName.pushBytes(pName)
-                  precision = FormatCount.param(NO_ID)
-                }
-              } else {
-                return failFmt(a, "expected precision after `.` in format specifier")
-              }
-            } else {
-              return failFmt(a, "expected precision after `.` in format specifier")
-            }
-          }
-
-          // [type]: "" | "?" | "x?" | "X?" | "x" | "X" | "b" | "o" | "p" | "e" | "E"
-          const tyPart = rest[rp..rest.len]
-          if (tyPart.len == 0) {
-            traitKind = FormatTrait.Display
-          } else if (text.eq(tyPart, "?")) {
-            traitKind = FormatTrait.Debug
-          } else if (text.eq(tyPart, "x?")) {
-            traitKind = FormatTrait.DebugLowerHex
-          } else if (text.eq(tyPart, "X?")) {
-            traitKind = FormatTrait.DebugUpperHex
-          } else if (text.eq(tyPart, "x")) {
-            traitKind = FormatTrait.LowerHex
-          } else if (text.eq(tyPart, "X")) {
-            traitKind = FormatTrait.UpperHex
-          } else if (text.eq(tyPart, "b")) {
-            traitKind = FormatTrait.Binary
-          } else if (text.eq(tyPart, "o")) {
-            traitKind = FormatTrait.Octal
-          } else if (text.eq(tyPart, "p")) {
-            traitKind = FormatTrait.Pointer
-          } else if (text.eq(tyPart, "e")) {
-            traitKind = FormatTrait.LowerExp
-          } else if (text.eq(tyPart, "E")) {
-            traitKind = FormatTrait.UpperExp
-          } else {
-            return failFmt(a, "unknown format trait specifier")
-          }
-        },
-        .None => {},
-      }
-
-      if (implicitPosArg) {
-        argIdx = nextAutoPos
-        nextAutoPos += 1
-        if (argIdx >= totalPositionalArgs) {
-          return failFmt(a, "format string references positional argument past provided arguments")
+        try msg.pushStr(self.missingArgs.len() == 1 ? "invalid reference to positional argument " : "invalid reference to positional arguments ")
+        for (var i: usize = 0; i < self.missingArgs.len(); i++) {
+          if (i > 0) { try msg.pushStr(i + 1 == self.missingArgs.len() ? " and " : ", ") }
+          try msg.pushU64(@cast<u64>(self.missingArgs.asSlice()[i]))
         }
-        usedArgs.asMutSlice()[@cast<usize>(argIdx)] = true
+        try msg.pushStr(" (")
       }
-
-      const phIdx = @cast<u32>(placeholders.len())
-      try placeholders.push(FormatPlaceholder {
-        .argKind = argKind,
-        .argIndex = argIdx,
-        .argName = argNameBuf,
-        .fill = fill,
-        .align = align,
-        .sign = sign,
-        .alternate = alternate,
-        .zeroPad = zeroPad,
-        .width = width,
-        .precision = precision,
-        .widthArgName = widthArgName,
-        .precArgName = precArgName,
-        .traitKind = traitKind,
-      })
-      try pieces.push(FormatPiece {
-        .kind = FormatPieceKind.Placeholder,
-        .literal = ByteBuf.new(a),
-        .placeholderIdx = phIdx,
-      })
-      i = closePos + 1
-      continue
-    }
-
-    if (b == '}') {
-      if (i + 1 < fmtBytes.len && fmtBytes[i + 1] == '}') {
-        try litBuf.push('}')
-        i += 2
-        continue
+      if (total == 0) {
+        try msg.pushStr("no arguments were given")
+      } else {
+        try msg.pushStr(total == 1 ? "there is " : "there are ")
+        try msg.pushU64(total)
+        try msg.pushStr(total == 1 ? " argument" : " arguments")
       }
-      return failFmt(a, "unmatched `}` in format string")
+      if (!self.missingAreImplicit) { try msg.push(')') }
+      try self.errors.push(FormatError { .at = self.missingAreImplicit ? self.implicitAt : self.missingAt, .message = msg })
     }
-
-    try litBuf.push(b)
-    i += 1
-  }
-
-  if (appendNewline) {
-    try litBuf.push('\n')
-  }
-  if (litBuf.len() > 0 || pieces.len() == 0) {
-    try pieces.push(FormatPiece {
-      .kind = FormatPieceKind.Literal,
-      .literal = litBuf,
-      .placeholderIdx = 0,
+    var ok = self.errors.isEmpty()
+    for (var i: usize = 0; i < self.usedArgs.len(); i++) { ok = ok && self.usedArgs.asSlice()[i] }
+    return .Ok(ParsedFormatString {
+      .ok = ok,
+      .pieces = replace(&mut self.pieces, Vec<FormatPiece>.new(self._alloc)),
+      .placeholders = replace(&mut self.placeholders, Vec<FormatPlaceholder>.new(self._alloc)),
+      .errors = replace(&mut self.errors, Vec<FormatError>.new(self._alloc)),
+      .isBroken = isBroken,
+      .usedArgs = replace(&mut self.usedArgs, Vec<bool>.new(self._alloc)),
     })
   }
 
-  for (var u: usize = 0; u < usedArgs.len(); u++) {
-    if (!usedArgs.asSlice()[u]) {
-      return failFmt(a, "argument never used in format string")
+  /// Reads a width or precision: a number, or an argument with a `$` after it. `isOk` becomes false
+  /// if there is no such argument. Returns false if the number is too large.
+  fn count(
+    self: &mut Self,
+    src: &[u8],
+    pos: &mut usize,
+    names: &[ByteBuf],
+    positions: &[u32],
+    allowCapture: bool,
+    out: &mut FormatCount,
+    outName: &mut ByteBuf,
+    isOk: &mut bool,
+  ) -> Result<bool, AllocError> {
+    const start = *pos
+    if (start < src.len && isFmtAsciiDigit(src[start])) {
+      const n = parseFmtNumber(src, pos)
+      if (n == NO_ID) {
+        _ = try self.error(start, "invalid format string: integer `", src[start..*pos], "` does not fit into the type `u16` whose range is `0..=65535`")
+        return .Ok(false)
+      }
+      if (*pos >= src.len || src[*pos] != '$') {
+        *out = FormatCount.exact(n)
+        return .Ok(true)
+      }
+      *pos += 1
+      *out = FormatCount.param(n)
+      if (!try self.useArg(n, start, false)) { *isOk = false }
+      return .Ok(true)
+    }
+    const name = parseFmtWord(src, pos)
+    if (name.len == 0 || *pos >= src.len || src[*pos] != '$') {
+      *pos = start
+      return .Ok(true)
+    }
+    *pos += 1
+    const ni = findFmtName(names, name)
+    if (ni < names.len) {
+      *out = FormatCount.param(positions[ni])
+      return self.useArg(positions[ni], start, false)
+    }
+    if (!allowCapture) {
+      _ = try self.error(start, "there is no argument named `", name, "`")
+      *isOk = false
+      return .Ok(true)
+    }
+    *out = FormatCount.param(NO_ID)
+    try outName.pushBytes(name)
+    return .Ok(true)
+  }
+}
+
+/// Parses a Rust format string into literal pieces and compiled placeholder specs.
+/// `namedArgNames` are the names of the arguments at `namedArgPositions`, out of `totalArgs`.
+/// With `allowCapture`, other names stand for variables.
+pub fn parseFormatString(
+  a: AllocRef,
+  src: &[u8],
+  namedArgNames: &[ByteBuf],
+  namedArgPositions: &[u32],
+  totalArgs: u32,
+  allowCapture: bool,
+  appendNewline: bool,
+) -> Result<ParsedFormatString, AllocError> {
+  var p = FormatParser {
+    ._alloc = a,
+    .pieces = Vec<FormatPiece>.new(a),
+    .placeholders = Vec<FormatPlaceholder>.new(a),
+    .errors = Vec<FormatError>.new(a),
+    .usedArgs = Vec<bool>.new(a),
+    .missingArgs = Vec<u32>.new(a),
+    .missingAt = 0,
+    .missingAreImplicit = true,
+    .implicitCount = 0,
+    .implicitAt = 0,
+    .nextArg = 0,
+  }
+  for (var u: u32 = 0; u < totalArgs; u++) { try p.usedArgs.push(false) }
+  var litBuf = ByteBuf.new(a)
+
+  var i: usize = 0
+  while (i < src.len) {
+    const b = src[i]
+    if ((b != '{' && b != '}') || (i + 1 < src.len && src[i + 1] == b)) {
+      try litBuf.push(b)
+      i += (b == '{' || b == '}') ? 2 : 1
+      continue
+    }
+    if (b == '}') {
+      _ = try p.error(i, "invalid format string: unmatched `}` found", "", "")
+      return p.finish(true)
+    }
+    if (litBuf.len() > 0) { _ = try p.pushLiteral(replace(&mut litBuf, ByteBuf.new(a))) }
+    i += 1
+
+    var isOk = true
+    var ph = FormatPlaceholder {
+      .argKind = FormatArgRefKind.Positional,
+      .argIndex = 0,
+      .argName = ByteBuf.new(a),
+      .fill = @cast<u32>(' '),
+      .align = FormatAlign.Unknown,
+      .sign = FormatSign.None,
+      .alternate = false,
+      .zeroPad = false,
+      .width = FormatCount.implied(),
+      .precision = FormatCount.implied(),
+      .widthArgName = ByteBuf.new(a),
+      .precArgName = ByteBuf.new(a),
+      .traitKind = FormatTrait.Display,
+      .at = i,
+      .widthAt = 0,
+      .precAt = 0,
+    }
+
+    // The argument
+    var isImplicit = false
+    if (i < src.len && isFmtAsciiDigit(src[i])) {
+      ph.argIndex = parseFmtNumber(src, &mut i)
+      if (ph.argIndex == NO_ID) {
+        _ = try p.error(ph.at, "invalid format string: integer `", src[ph.at..i], "` does not fit into the type `u16` whose range is `0..=65535`")
+        return p.finish(true)
+      }
+      isOk = try p.useArg(ph.argIndex, ph.at, false)
+    } else {
+      const name = parseFmtWord(src, &mut i)
+      if (text.eq(name, "_")) {
+        _ = try p.error(ph.at, "invalid format string: invalid argument name `_`", "", "")
+        return p.finish(true)
+      }
+      if (text.eq(name, "r") && i < src.len && src[i] == '#') {
+        _ = try p.error(i, "invalid format string: raw identifiers are not supported", "", "")
+        return p.finish(true)
+      }
+      const ni = findFmtName(namedArgNames, name)
+      if (name.len == 0) {
+        isImplicit = true
+        if (p.implicitCount == 0) { p.implicitAt = ph.at }
+        p.implicitCount += 1
+      } else if (ni < namedArgNames.len) {
+        ph.argIndex = namedArgPositions[ni]
+        isOk = try p.useArg(ph.argIndex, ph.at, false)
+      } else if (allowCapture) {
+        ph.argKind = FormatArgRefKind.ImplicitCapture
+        try ph.argName.pushBytes(name)
+      } else {
+        isOk = try p.error(ph.at, "there is no argument named `", name, "`")
+      }
+    }
+    while (i < src.len && isFmtSpace(src[i])) { i++ }
+
+    if (i < src.len && src[i] == ':') {
+      i += 1
+      // [[fill]align]
+      if let .Some(step) = decodeUtf8CharAt(src, i) {
+        if (step.next < src.len) {
+          if let .Some(al) = parseFmtAlignChar(src[step.next]) {
+            ph.fill = step.cp
+            ph.align = al
+            i = step.next + 1
+          }
+        }
+      }
+      if (ph.align == FormatAlign.Unknown && i < src.len) {
+        if let .Some(al) = parseFmtAlignChar(src[i]) {
+          ph.align = al
+          i += 1
+        }
+      }
+      if (i < src.len && (src[i] == '+' || src[i] == '-')) {
+        ph.sign = (src[i] == '+') ? FormatSign.Plus : FormatSign.Minus
+        i += 1
+      }
+      if (i < src.len && src[i] == '#') {
+        ph.alternate = true
+        i += 1
+      }
+      // `0$` is a width.
+      if (i < src.len && src[i] == '0' && !(i + 1 < src.len && src[i + 1] == '$')) {
+        ph.zeroPad = true
+        i += 1
+      }
+      ph.widthAt = i
+      if (!try p.count(src, &mut i, namedArgNames, namedArgPositions, allowCapture, &mut ph.width, &mut ph.widthArgName, &mut isOk)) {
+        return p.finish(true)
+      }
+      if (i < src.len && src[i] == '.') {
+        i += 1
+        ph.precAt = i
+        if (i < src.len && src[i] == '*') {
+          i += 1
+          if (p.implicitCount == 0) { p.implicitAt = ph.at }
+          p.implicitCount += 1
+          ph.precision = FormatCount.param(p.nextArg)
+          if (!try p.useArg(p.nextArg, ph.precAt, true)) { isOk = false }
+          p.nextArg += 1
+        } else if (!try p.count(src, &mut i, namedArgNames, namedArgPositions, allowCapture, &mut ph.precision, &mut ph.precArgName, &mut isOk)) {
+          return p.finish(true)
+        }
+      }
+
+      const tyAt = i
+      if (i < src.len && src[i] == '?') {
+        ph.traitKind = FormatTrait.Debug
+        i += 1
+      } else if (i + 1 < src.len && (src[i] == 'x' || src[i] == 'X') && src[i + 1] == '?') {
+        ph.traitKind = (src[i] == 'x') ? FormatTrait.DebugLowerHex : FormatTrait.DebugUpperHex
+        i += 2
+      } else {
+        const ty = parseFmtWord(src, &mut i)
+        if (text.eq(ty, "x")) {
+          ph.traitKind = FormatTrait.LowerHex
+        } else if (text.eq(ty, "X")) {
+          ph.traitKind = FormatTrait.UpperHex
+        } else if (text.eq(ty, "b")) {
+          ph.traitKind = FormatTrait.Binary
+        } else if (text.eq(ty, "o")) {
+          ph.traitKind = FormatTrait.Octal
+        } else if (text.eq(ty, "p")) {
+          ph.traitKind = FormatTrait.Pointer
+        } else if (text.eq(ty, "e")) {
+          ph.traitKind = FormatTrait.LowerExp
+        } else if (text.eq(ty, "E")) {
+          ph.traitKind = FormatTrait.UpperExp
+        } else if (ty.len > 0) {
+          _ = try p.error(tyAt, "unknown format trait `", ty, "`")
+        }
+      }
+      while (i < src.len && isFmtSpace(src[i])) { i++ }
+    }
+    if (i >= src.len || src[i] != '}') {
+      _ = try p.expectedClose(src, i)
+      return p.finish(true)
+    }
+    i += 1
+
+    if (isImplicit) {
+      ph.argIndex = p.nextArg
+      p.nextArg += 1
+      if (!try p.useArg(ph.argIndex, ph.at, true)) { isOk = false }
+    }
+    if (isOk) {
+      try p.pieces.push(FormatPiece {
+        .kind = FormatPieceKind.Placeholder,
+        .literal = ByteBuf.new(a),
+        .placeholderIdx = @cast<u32>(p.placeholders.len()),
+      })
+      try p.placeholders.push(ph)
     }
   }
-
-  return .Ok(ParsedFormatString {
-    .ok = true,
-    .pieces = pieces,
-    .placeholders = placeholders,
-    .errorMessage = ByteBuf.new(a),
-  })
+  if (appendNewline) { try litBuf.push('\n') }
+  if (litBuf.len() > 0 || p.pieces.isEmpty()) { _ = try p.pushLiteral(litBuf) }
+  return p.finish(false)
 }
 
 // ============================================================================
@@ -3142,210 +3157,34 @@ fn flattenTtSlice(
   return .Ok(out)
 }
 
-fn hasForInBinder(toks: &[Token], startIdx: usize) -> bool {
-  var s = startIdx
-  var d: u32 = 0
-  while (s < toks.len) {
-    const k = toks[s].kind
-    if (d == 0) {
-      if (k == TokenKind.KwIn) {
-        return true
-      }
-      if (k == TokenKind.OpenBrace) {
-        // Allow `for StructPat { ... } in iter`, reject `impl Trait for Type { ... }`
-        var bd: u32 = 1
-        s += 1
-        while (s < toks.len && bd > 0) {
-          const bk = toks[s].kind
-          if (bk == TokenKind.OpenBrace) { bd += 1 }
-          else if (bk == TokenKind.CloseBrace) { bd -= 1 }
-          s += 1
-        }
-        if (s < toks.len && (toks[s].kind == TokenKind.KwIn || toks[s].kind == TokenKind.Or || toks[s].kind == TokenKind.At)) {
-          continue
-        }
-        return false
-      }
-      if (
-        k == TokenKind.Semi
-        || k == TokenKind.Eq
-        || k == TokenKind.FatArrow
-        || k == TokenKind.KwWhere
-        || k == TokenKind.KwFn
-        || k == TokenKind.KwStruct
-        || k == TokenKind.KwEnum
-        || k == TokenKind.KwUnion
-        || k == TokenKind.KwTrait
-        || k == TokenKind.KwImpl
-        || k == TokenKind.KwMod
-        || k == TokenKind.KwType
-        || k == TokenKind.KwStatic
-        || k == TokenKind.KwConst
-        || k == TokenKind.KwLet
-        || k == TokenKind.CloseParen
-        || k == TokenKind.CloseBracket
-        || k == TokenKind.CloseBrace
-        || k == TokenKind.Eof
-      ) {
-        return false
-      }
-    }
-    if (k == TokenKind.OpenParen || k == TokenKind.OpenBracket || k == TokenKind.OpenBrace) {
-      d += 1
-    } else if (k == TokenKind.CloseParen || k == TokenKind.CloseBracket || k == TokenKind.CloseBrace) {
-      if (d == 0) { return false }
-      d -= 1
-    }
-    s += 1
-  }
-  return false
-}
-
-/// Applies mixed-site hygiene alpha-renaming to local binders (`let`, params, `for`, closures,
-/// `match` patterns, and loop `'label`s) introduced by non-root `HygieneId`s (`ctx > 0`).
+/// Renames the labels that a macro wrote, so that they are apart from equal labels of its arguments.
+/// Name resolution does that for locals, by `Span.ctx`.
 fn applyMixedSiteHygiene(
   a: AllocRef,
   hygiene: &mut HygieneTable,
   interner: &mut IdentInterner,
   flat: &mut FlattenedTokens,
 ) -> Result<bool, AllocError> {
-  var hasNonRoot = false
-  const ctxs = flat.hygieneIds.asSlice()
-  for (var i: usize = 0; i < ctxs.len; i++) {
-    if (ctxs[i] != ROOT_HYGIENE) {
-      hasNonRoot = true
-      break
-    }
-  }
-  if (!hasNonRoot) {
-    return .Ok(true)
-  }
-
-  // Pass 1: discover local variable / label binders introduced at non-root HygieneIds.
-  var localBinders = HashMap<HygieneSymKey, SymbolId>.new(a)
-  var toks = flat.tokens.asSlice()
-  var n = toks.len
-  var i: usize = 0
-  while (i < n) {
-    const tk = toks[i].kind
-    const ctx = ctxs[i]
-    if (tk == TokenKind.KwLet && i + 1 < n) {
-      // Scan pattern until `:` or `=` or `;` at bracket depth 0
-      var j = i + 1
-      var depth: u32 = 0
-      while (j < n) {
-        const k = toks[j].kind
-        if (k == TokenKind.OpenParen || k == TokenKind.OpenBracket || k == TokenKind.OpenBrace) {
-          depth += 1
-        } else if (k == TokenKind.CloseParen || k == TokenKind.CloseBracket || k == TokenKind.CloseBrace) {
-          if (depth == 0) { break }
-          depth -= 1
-        } else if (depth == 0 && (k == TokenKind.Colon || k == TokenKind.Eq || k == TokenKind.Semi)) {
-          break
-        }
-        const prevDot = (j > 0) && (toks[j - 1].kind == TokenKind.Dot || toks[j - 1].kind == TokenKind.ColonColon)
-        const nextColonColon = (j + 1 < n) && (toks[j + 1].kind == TokenKind.ColonColon)
-        const nextStructField = (j + 1 < n) && (toks[j + 1].kind == TokenKind.Colon)
-        const nextCtorOrStruct = (j + 1 < n)
-        && (toks[j + 1].kind == TokenKind.OpenParen || toks[j + 1].kind == TokenKind.OpenBrace)
-        if (k.isIdentLike()
-          && ctxs[j] != ROOT_HYGIENE
-          && !prevDot
-          && !nextColonColon
-          && !nextStructField
-          && !nextCtorOrStruct) {
-          const renamed = try hygiene.internHygienicLocal(interner, ctxs[j], toks[j].sym)
-          _ = try localBinders.insert(HygieneSymKey { .hygiene = ctxs[j], .sym = toks[j].sym }, renamed)
-        }
-        j += 1
-      }
-      i = j
+  var renamedLabels = HashMap<HygieneSymKey, SymbolId>.new(a)
+  const toks = flat.tokens.asMutSlice()
+  for (var i: usize = 0; i + 2 < toks.len; i++) {
+    const t = toks[i]
+    if ((t.kind != TokenKind.Lifetime && t.kind != TokenKind.RawLifetime) || t.span.ctx == ROOT_HYGIENE) { continue }
+    // `'a: 'b` declares a lifetime, which is not hygienic.
+    const after = toks[i + 2].kind
+    if (toks[i + 1].kind != TokenKind.Colon
+      || (after != TokenKind.KwLoop && after != TokenKind.KwWhile && after != TokenKind.KwFor && after != TokenKind.OpenBrace)) {
       continue
     }
-    if (tk == TokenKind.KwFor && i + 1 < n && hasForInBinder(toks, i + 1)) {
-      var j = i + 1
-      var depth: u32 = 0
-      while (j < n) {
-        const k = toks[j].kind
-        if (k == TokenKind.OpenParen || k == TokenKind.OpenBracket || k == TokenKind.OpenBrace) {
-          depth += 1
-        } else if (k == TokenKind.CloseParen || k == TokenKind.CloseBracket || k == TokenKind.CloseBrace) {
-          if (depth == 0) { break }
-          depth -= 1
-        } else if (depth == 0 && k == TokenKind.KwIn) {
-          break
-        }
-        const prevDot = (j > 0) && (toks[j - 1].kind == TokenKind.Dot || toks[j - 1].kind == TokenKind.ColonColon)
-        const nextColonColon = (j + 1 < n) && (toks[j + 1].kind == TokenKind.ColonColon)
-        const nextStructField = (j + 1 < n) && (toks[j + 1].kind == TokenKind.Colon)
-        const nextCtorOrStruct = (j + 1 < n)
-        && (toks[j + 1].kind == TokenKind.OpenParen || toks[j + 1].kind == TokenKind.OpenBrace)
-        if (k.isIdentLike()
-          && ctxs[j] != ROOT_HYGIENE
-          && !prevDot
-          && !nextColonColon
-          && !nextStructField
-          && !nextCtorOrStruct) {
-          const renamed = try hygiene.internHygienicLocal(interner, ctxs[j], toks[j].sym)
-          _ = try localBinders.insert(HygieneSymKey { .hygiene = ctxs[j], .sym = toks[j].sym }, renamed)
-        }
-        j += 1
-      }
-      i = j
-      continue
-    }
-    // Loop / block labels: `'lbl:` (followed by `Colon`)
-    if ((tk == TokenKind.Lifetime || tk == TokenKind.RawLifetime)
-      && ctx != ROOT_HYGIENE
-      && i + 1 < n
-      && toks[i + 1].kind == TokenKind.Colon) {
-      const renamed = try hygiene.internHygienicLocal(interner, ctx, toks[i].sym)
-      _ = try localBinders.insert(HygieneSymKey { .hygiene = ctx, .sym = toks[i].sym }, renamed)
-    }
-    i += 1
+    const renamed = try hygiene.internHygienicLocal(interner, t.span.ctx, t.sym)
+    _ = try renamedLabels.insert(HygieneSymKey { .hygiene = t.span.ctx, .sym = t.sym }, renamed)
   }
-
-  if (localBinders.len() == 0) {
-    return .Ok(true)
-  }
-
-  // Pass 2: rewrite matching `(ctx, sym)` references outside field `.x` and path `::x` positions.
-  var toksMut = flat.tokens.asMutSlice()
-  for (var k: usize = 0; k < toksMut.len; k++) {
-    const tk = toksMut[k].kind
-    const ctx = ctxs[k]
-    if (ctx == ROOT_HYGIENE) {
-      continue
-    }
-    if (tk.isIdentLike()) {
-      const prevTk = (k > 0) ? toksMut[k - 1].kind : TokenKind.Eof
-      if (prevTk == TokenKind.Dot || prevTk == TokenKind.ColonColon) {
-        continue
-      }
-      // Do not rewrite item names (`fn foo`, `struct Foo`, `mod m`, etc.)
-      if (prevTk == TokenKind.KwFn
-        || prevTk == TokenKind.KwStruct
-        || prevTk == TokenKind.KwEnum
-        || prevTk == TokenKind.KwUnion
-        || prevTk == TokenKind.KwTrait
-        || prevTk == TokenKind.KwMod
-        || prevTk == TokenKind.KwType
-        || prevTk == TokenKind.KwStatic
-        || prevTk == TokenKind.KwConst) {
-        continue
-      }
-      var key = HygieneSymKey { .hygiene = ctx, .sym = toksMut[k].sym }
-      match localBinders.get(&key) {
-        .Some(p) => { toksMut[k].sym = *p },
-        .None => {},
-      }
-    } else if (tk == TokenKind.Lifetime || tk == TokenKind.RawLifetime) {
-      var key = HygieneSymKey { .hygiene = ctx, .sym = toksMut[k].sym }
-      match localBinders.get(&key) {
-        .Some(p) => { toksMut[k].sym = *p },
-        .None => {},
-      }
-    }
+  if (renamedLabels.len() == 0) { return .Ok(true) }
+  for (var i: usize = 0; i < toks.len; i++) {
+    const t = toks[i]
+    if (t.kind != TokenKind.Lifetime && t.kind != TokenKind.RawLifetime) { continue }
+    const key = HygieneSymKey { .hygiene = t.span.ctx, .sym = t.sym }
+    if let .Some(p) = renamedLabels.get(&key) { toks[i].sym = *p }
   }
   return .Ok(true)
 }
@@ -4382,8 +4221,10 @@ fn cloneTokenWithHygiene(
   srcTok: Token,
   newCtx: HygieneId,
 ) -> Result<u32, AllocError> {
-  const newIdx = try tokens.pushToken(srcTok)
-  _ = try hygiene.setTokenContext(newIdx, newCtx)
+  var tok = srcTok
+  tok.span.ctx = try hygiene.nest(newCtx, srcTok.span.ctx)
+  const newIdx = try tokens.pushToken(tok)
+  _ = try hygiene.setTokenContext(newIdx, tok.span.ctx)
   return .Ok(newIdx)
 }
 
@@ -4841,6 +4682,7 @@ pub fn expandMacroRulesToStream(
     }
     if (isMatched) {
       const expCtx = try hygiene.pushContext(callerCtx, HygieneKind.MixedSite, defCrate, defName, callSpan)
+      hygiene.entries.asMutSlice()[@cast<usize>(expCtx)].item = env.defs.asSlice()[@cast<usize>(defIdx)].item
       var rhsNodes = Vec<TtId>.new(a)
       try rhsNodes.pushSlice(tokens.streamNodes(rule.rhs))
       var outNodes = Vec<TtId>.new(a)
@@ -6059,6 +5901,88 @@ fn splitTopLevelCommaExprStreams(
   return splitTopLevelCommaStreams(a, tokens, stream)
 }
 
+fn isLeafOf(tokens: &TokenArena, node: TtId, kind: TokenKind) -> bool {
+  const n = tokens.nodes.asSlice()[@cast<usize>(node)]
+  return n.kind == TtKind.Leaf && n.tokenIndex != NO_TT && tokens.tokens.asSlice()[@cast<usize>(n.tokenIndex)].kind == kind
+}
+
+/// Splits the arguments of a format macro. Reports what is no list of expressions.
+fn splitFormatArgs(
+  a: AllocRef,
+  state: &MacroState,
+  tokens: &mut TokenArena,
+  interner: &mut IdentInterner,
+  diags: &mut DiagBag,
+  stream: TokenStream,
+  callSpan: Span,
+) -> Result<Option<Vec<TokenStream>>, AllocError> {
+  var nodes = Vec<TtId>.new(a)
+  try nodes.pushSlice(tokens.streamNodes(stream))
+  const sl = nodes.asSlice()
+  const flat = try flattenTtSlice(a, tokens, &state.hygiene, sl, true, true, callSpan)
+  var scratchAst = AstArena.new(a)
+  var scratchDiags = DiagBag.new(a)
+  var p = p_item.makeParser(a, flat.tokens.asSlice(), tokens, &mut scratchAst, interner, &mut scratchDiags, state.edition.year())
+  var out = Vec<TokenStream>.new(a)
+  while (!p.atEof()) {
+    const start = @cast<usize>(flat.ttIndices.asSlice()[p.cursorPos()])
+    _ = try p_expr.parseExpr(&mut p)
+    const at = p.peek()
+    const end = p.atEof() ? sl.len : @cast<usize>(flat.ttIndices.asSlice()[p.cursorPos()])
+    if (scratchDiags.hasErrors()) {
+      const d = &scratchDiags.diags.asSlice()[0]
+      _ = try diags.emitError(d.code, d.span, d.message.asBytes())
+      return .Ok(.None)
+    }
+    if (end <= start || (!p.atEof() && at.kind != TokenKind.Comma)) {
+      _ = try diags.emitError(DiagCode.MacroExpansionError, at.span, "expected `,` after the argument of a format macro")
+      return .Ok(.None)
+    }
+    try out.push(try tokens.makeStream(sl[start..end]))
+    if (!p.atEof()) { _ = p.bump() }
+  }
+  return .Ok(.Some(out))
+}
+
+/// The place in the source of offset `at` in the text of string literal `lit`.
+fn placeInLiteral(sm: &SourceMap, lit: &Token, at: usize) -> Span {
+  const src = sm.spanText(lit.span)
+  const quote = match text.findByte(src, '"', 0) { .Some(q) => q, .None => { return lit.span } }
+  if (src.len < 2 || (src[0] != '"' && src[0] != 'r')) { return lit.span }
+  var i = quote + 1
+  var decoded: usize = 0
+  while (decoded < at && i < src.len) {
+    if (src[i] != '\\' || src[0] == 'r' || i + 1 >= src.len) {
+      // A line end in the source may be two characters.
+      if (!(src[i] == '\r' && i + 1 < src.len && src[i + 1] == '\n')) { decoded += 1 }
+      i += 1
+    } else if (src[i + 1] == 'x') {
+      i += 4
+      decoded += 1
+    } else if (src[i + 1] == 'u') {
+      var cp: u32 = 0
+      i += 2
+      while (i < src.len && src[i] != '}') {
+        const c = src[i]
+        if (c >= '0' && c <= '9') { cp = cp * 16 + @cast<u32>(c - '0') }
+        if (c >= 'a' && c <= 'f') { cp = cp * 16 + @cast<u32>(c - 'a') + 10 }
+        if (c >= 'A' && c <= 'F') { cp = cp * 16 + @cast<u32>(c - 'A') + 10 }
+        i += 1
+      }
+      i += 1
+      decoded += (cp < 0x80) ? 1 : (cp < 0x800) ? 2 : (cp < 0x10000) ? 3 : 4
+    } else if (src[i + 1] == '\n' || src[i + 1] == '\r') {
+      i += 1
+      while (i < src.len && isFmtSpace(src[i])) { i += 1 }
+    } else {
+      i += 2
+      decoded += 1
+    }
+  }
+  const start = lit.span.start + @cast<u32>(i < src.len ? i : src.len - 1)
+  return Span.new(lit.span.fileId, start, start + 1).withCtxOf(lit.span)
+}
+
 fn splitMatchesMacroArgs(
   a: AllocRef,
   state: &MacroState,
@@ -6377,7 +6301,10 @@ fn expandFormatArgsToStream(
   callSpan: Span,
   depth: u32,
 ) -> Result<Option<TokenStream>, AllocError> {
-  const parts = try splitTopLevelCommaExprStreams(a, state, tokens, interner, argsStream, callSpan)
+  const parts = match try splitFormatArgs(a, state, tokens, interner, diags, argsStream, callSpan) {
+    .Some(p) => p,
+    .None => { return .Ok(.None) },
+  }
   const partsSl = parts.asSlice()
 
   if (partsSl.len == 0) {
@@ -6441,73 +6368,97 @@ fn expandFormatArgsToStream(
     }
   }
 
+  const errorsBefore = diags.errorCount
   const fmtExpanded = try eagerExpandTokenStream(
     a, state, cfgEnv, sm, tokens, ast, interner, diags, procHost, scopeIdx, partsSl[startIdx], depth
   )
-  const fmtLitOpt = try extractStringArgFromStream(a, tokens, fmtExpanded)
-  const fmtBuf = match fmtLitOpt {
-    .Some(b) => b,
-    .None => {
-      _ = try diags.emitError(DiagCode.MacroExpansionError, callSpan, "format argument must be a string literal")
-      return .Ok(.None)
-    },
+  const fmtNodes = tokens.streamNodes(fmtExpanded)
+  var fmtLit = Token.simple(TokenKind.Eof, callSpan)
+  if (fmtNodes.len == 1) {
+    const n = tokens.nodes.asSlice()[@cast<usize>(fmtNodes[0])]
+    if (n.kind == TtKind.Leaf && n.tokenIndex != NO_TT) { fmtLit = tokens.tokens.asSlice()[@cast<usize>(n.tokenIndex)] }
   }
+  if (fmtLit.kind != TokenKind.StrLit && fmtLit.kind != TokenKind.RawStrLit) {
+    const first = tokens.streamNodes(partsSl[startIdx])
+    const at = tokens.nodes.asSlice()[@cast<usize>(first[0])].span
+    // A failed macro has been reported.
+    if (diags.errorCount == errorsBefore) {
+      _ = try diags.emitError(DiagCode.MacroExpansionError, at, "format argument must be a string literal")
+    }
+    return .Ok(.None)
+  }
+  const fmtBuf = try ByteBuf.fromSlice(a, tokens.dataSlice(fmtLit.dataStart, fmtLit.dataLen))
+  // Only a string that stands here itself can name variables.
+  const directNodes = tokens.streamNodes(partsSl[startIdx])
+  const isDirect = directNodes.len == 1 && tokens.nodes.asSlice()[@cast<usize>(directNodes[0])].kind == TtKind.Leaf
 
   // Collect positional & `name = expr` format arguments
   var argStreams = Vec<TokenStream>.new(a)
+  var argSpans = Vec<Span>.new(a)
   var namedNames = Vec<ByteBuf>.new(a)
   var namedPositions = Vec<u32>.new(a)
-  var seenNamed = false
+  var argsOk = true
 
   for (var ai: usize = startIdx + 1; ai < partsSl.len; ai++) {
     const argNodes = tokens.streamNodes(partsSl[ai])
-    var isNamed = false
-    if (argNodes.len >= 3) {
+    const argSpan = tokens.nodes.asSlice()[@cast<usize>(argNodes[0])].span
+    if (argNodes.len >= 3 && isLeafOf(tokens, argNodes[1], TokenKind.Eq)) {
       const n0 = tokens.nodes.asSlice()[@cast<usize>(argNodes[0])]
-      const n1 = tokens.nodes.asSlice()[@cast<usize>(argNodes[1])]
-      if (n0.kind == TtKind.Leaf && n0.tokenIndex != NO_TT
-        && n1.kind == TtKind.Leaf && n1.tokenIndex != NO_TT
-        && tokens.tokens.asSlice()[@cast<usize>(n0.tokenIndex)].isIdent()
-        && tokens.tokens.asSlice()[@cast<usize>(n1.tokenIndex)].kind == TokenKind.Eq) {
-        isNamed = true
-        seenNamed = true
-        const nSym = tokens.tokens.asSlice()[@cast<usize>(n0.tokenIndex)].sym
-        const nBytes = interner.resolve(nSym)
-        for (var k: usize = 0; k < namedNames.len(); k++) {
-          if (text.eq(namedNames.asSlice()[k].asBytes(), nBytes)) {
-            _ = try diags.emitError(DiagCode.MacroExpansionError, callSpan, "duplicate named argument in format macro")
-            return .Ok(.None)
-          }
+      if (n0.kind == TtKind.Leaf && n0.tokenIndex != NO_TT && tokens.tokens.asSlice()[@cast<usize>(n0.tokenIndex)].isIdent()) {
+        const nBytes = interner.resolve(tokens.tokens.asSlice()[@cast<usize>(n0.tokenIndex)].sym)
+        if (findFmtName(namedNames.asSlice(), nBytes) < namedNames.len()) {
+          var msg = try ByteBuf.fromStr(a, "duplicate argument named `")
+          try msg.pushBytes(nBytes)
+          try msg.push('`')
+          _ = try diags.emitError(DiagCode.MacroExpansionError, argSpan, msg.asBytes())
+          argsOk = false
+          continue
         }
         try namedNames.push(try ByteBuf.fromSlice(a, nBytes))
         try namedPositions.push(@cast<u32>(argStreams.len()))
+        try argSpans.push(argSpan)
         var valNodes = Vec<TtId>.new(a)
         try valNodes.pushSlice(argNodes[2..argNodes.len])
         try argStreams.push(try tokens.makeStream(valNodes.asSlice()))
+        continue
       }
     }
-    if (!isNamed) {
-      if (seenNamed) {
-        _ = try diags.emitError(DiagCode.MacroExpansionError, callSpan, "positional arguments cannot follow named arguments in format macro")
-        return .Ok(.None)
-      }
-      try argStreams.push(partsSl[ai])
+    if (!namedNames.isEmpty()) {
+      _ = try diags.emitError(DiagCode.MacroExpansionError, argSpan, "positional arguments cannot follow named arguments")
+      argsOk = false
+      continue
     }
+    try argSpans.push(argSpan)
+    try argStreams.push(partsSl[ai])
   }
+  if (!argsOk) { return .Ok(.None) }
 
-  const allowImplicit = true
   const parsed = try parseFormatString(
     a,
     fmtBuf.asBytes(),
     namedNames.asSlice(),
     namedPositions.asSlice(),
     @cast<u32>(argStreams.len()),
-    allowImplicit,
+    isDirect,
     appendNewline
   )
-  if (!parsed.ok) {
-    _ = try diags.emitError(DiagCode.MacroExpansionError, callSpan, parsed.errorMessage.asBytes())
-    return .Ok(.None)
+  for (var ei: usize = 0; ei < parsed.errors.len(); ei++) {
+    const e = &parsed.errors.asSlice()[ei]
+    _ = try diags.emitError(DiagCode.MacroExpansionError, placeInLiteral(sm, &fmtLit, e.at), e.message.asBytes())
+  }
+  if (parsed.isBroken) { return .Ok(.None) }
+  var firstUnused = argStreams.len()
+  var unusedCount: usize = 0
+  for (var ui: usize = argStreams.len(); ui > 0; ui--) {
+    if (!parsed.usedArgs.asSlice()[ui - 1]) {
+      firstUnused = ui - 1
+      unusedCount += 1
+    }
+  }
+  if (unusedCount > 0) {
+    const isNamed = namedPositions.len() > 0 && @cast<u32>(firstUnused) >= namedPositions.asSlice()[0]
+    const msg = (unusedCount > 1) ? "multiple unused formatting arguments" : isNamed ? "named argument never used" : "argument never used"
+    _ = try diags.emitError(DiagCode.MacroExpansionError, argSpans.asSlice()[firstUnused], msg)
   }
 
   // Append implicit captured idents (`println!("{x}")`) to `argStreams`
@@ -6535,7 +6486,7 @@ fn expandFormatArgsToStream(
       if (!foundCap) {
         try namedNames.push(try ph.argName.clone(a))
         try namedPositions.push(capIdx)
-        var capLeaf = try pushIdentNode(tokens, &mut state.hygiene, capSym, callSpan)
+        var capLeaf = try pushIdentNode(tokens, &mut state.hygiene, capSym, placeInLiteral(sm, &fmtLit, ph.at))
         var capArr: [1]TtId = { capLeaf }
         try finalArgExprs.push(try tokens.makeStream(capArr[0..1]))
       }
@@ -6554,9 +6505,16 @@ fn expandFormatArgsToStream(
     if (ph.width.kind == FormatCountKind.FcParam && ph.width.value == NO_ID) {
       const wSym = try interner.intern(ph.widthArgName.asBytes())
       var wIdx = @cast<u32>(finalArgExprs.len())
-      var wLeaf = try pushIdentNode(tokens, &mut state.hygiene, wSym, callSpan)
-      var wArr: [1]TtId = { wLeaf }
-      try finalArgExprs.push(try tokens.makeStream(wArr[0..1]))
+      const known = findFmtName(namedNames.asSlice(), ph.widthArgName.asBytes())
+      if (known < namedNames.len()) {
+        wIdx = namedPositions.asSlice()[known]
+      } else {
+        try namedNames.push(try ph.widthArgName.clone(a))
+        try namedPositions.push(wIdx)
+        var wLeaf = try pushIdentNode(tokens, &mut state.hygiene, wSym, placeInLiteral(sm, &fmtLit, ph.widthAt))
+        var wArr: [1]TtId = { wLeaf }
+        try finalArgExprs.push(try tokens.makeStream(wArr[0..1]))
+      }
       try phWidthIndices.push(.Some(wIdx))
     } else if (ph.width.kind == FormatCountKind.FcParam) {
       try phWidthIndices.push(.Some(ph.width.value))
@@ -6567,9 +6525,16 @@ fn expandFormatArgsToStream(
     if (ph.precision.kind == FormatCountKind.FcParam && ph.precision.value == NO_ID) {
       const pSym = try interner.intern(ph.precArgName.asBytes())
       var pIdx = @cast<u32>(finalArgExprs.len())
-      var pLeaf = try pushIdentNode(tokens, &mut state.hygiene, pSym, callSpan)
-      var pArr: [1]TtId = { pLeaf }
-      try finalArgExprs.push(try tokens.makeStream(pArr[0..1]))
+      const known = findFmtName(namedNames.asSlice(), ph.precArgName.asBytes())
+      if (known < namedNames.len()) {
+        pIdx = namedPositions.asSlice()[known]
+      } else {
+        try namedNames.push(try ph.precArgName.clone(a))
+        try namedPositions.push(pIdx)
+        var pLeaf = try pushIdentNode(tokens, &mut state.hygiene, pSym, placeInLiteral(sm, &fmtLit, ph.precAt))
+        var pArr: [1]TtId = { pLeaf }
+        try finalArgExprs.push(try tokens.makeStream(pArr[0..1]))
+      }
       try phPrecIndices.push(.Some(pIdx))
     } else if (ph.precision.kind == FormatCountKind.FcParam) {
       try phPrecIndices.push(.Some(ph.precision.value))
@@ -6604,7 +6569,7 @@ fn expandFormatArgsToStream(
 
   // Build `::core::fmt::Arguments::...` expression tokens
   var argsExprNodes = Vec<TtId>.new(a)
-  if (phs.len == 0) {
+  if (phs.len == 0 && finalArgExprs.isEmpty()) {
     var ncSegs: [4]str = { "core", "fmt", "Arguments", "new_const" }
     _ = try pushGlobalPathNodes(tokens, &mut state.hygiene, interner, ncSegs[0..4], callSpan, &mut argsExprNodes)
     var ncInner = Vec<TtId>.new(a)
@@ -6774,9 +6739,10 @@ fn expandFormatArgsToStream(
         // `fill`, `align`, `flags`, `precision`, `width`
         try fsBody.push(try pushIdentNode(tokens, &mut state.hygiene, try interner.internStr("fill"), callSpan))
         try fsBody.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Colon, callSpan))
-        var fillBytes: [1]u8 = { (ph.fill < 128u32) ? @cast<u8>(ph.fill) : ' ' }
-        const fillDs = try tokens.pushData(fillBytes[0..1])
-        const fillTok = Token.literal(TokenKind.CharLit, NO_SYMBOL, fillDs, 1, callSpan)
+        var fillBuf = ByteBuf.new(a)
+        _ = utf8.append(&mut fillBuf, ph.fill)
+        const fillDs = try tokens.pushData(fillBuf.asBytes())
+        const fillTok = Token.literal(TokenKind.CharLit, NO_SYMBOL, fillDs, @cast<u32>(fillBuf.len()), callSpan)
         const fillIdx = try tokens.pushToken(fillTok)
         _ = try state.hygiene.setTokenContext(fillIdx, ROOT_HYGIENE)
         try fsBody.push(try tokens.pushLeaf(fillIdx))
@@ -6895,11 +6861,6 @@ fn expandFormatArgsToStream(
     try out.push(try tokens.pushGroup(DelimKind.Paren, NO_TT, NO_TT, argsExprNodes.asSlice(), callSpan))
   }
   return .Ok(.Some(try tokens.makeStream(out.asSlice())))
-}
-
-fn isLeafOf(tokens: &TokenArena, node: TtId, kind: TokenKind) -> bool {
-  const n = tokens.nodes.asSlice()[@cast<usize>(node)]
-  return n.kind == TtKind.Leaf && n.tokenIndex != NO_TT && tokens.tokens.asSlice()[@cast<usize>(n.tokenIndex)].kind == kind
 }
 
 /// `cfg_select! { predicate => body, .. }`: the body of the first arm whose predicate holds.
@@ -10229,6 +10190,7 @@ fn macroItemDef(
       }
     }
     defIdx = try state.env.registerMacroRules(NO_MAC_IDX, name, state.crateName, isExp, ruleIds.asSlice(), item.span)
+    state.env.defs.asMutSlice()[@cast<usize>(defIdx)].item = itemId
     _ = try state.registeredMacroItems.insert(itemId, defIdx)
     if (isExp && !isMacro2) { try state.exportedMacros.push(defIdx) }
   }
@@ -10767,7 +10729,7 @@ test "macro_expand macro_rules! fragments, Kleene backtracking, TT munchers, pus
   expectEqual(counts.fns, 1usize) // `fn demo`
   expectEqual(counts.structs, 1usize) // `pub struct Pair`
   // Verify `double!(1 + 3)` preserved operator precedence: `Binary(Mul, Paren(1 + 3), 2)`
-  // and `swap!(tmp, y)` renamed macro-local `tmp` hygienically to `__silk_hyg_*_tmp`!
+  // and that the `tmp` of `swap!` itself is marked as the macro's.
   const fnItem = ast.items.asSlice()[@cast<usize>(ast.itemList(krate.items)[ast.itemList(krate.items).len - 1])]
   match fnItem.kind {
     ItemKind.Fn { name: _fn, generics: _fg, sig: _fs, body } => {
@@ -10781,7 +10743,7 @@ test "macro_expand macro_rules! fragments, Kleene backtracking, TT munchers, pus
           _ = _bs
           const stIds = ast.stmtList(stmts)
           expectEqual(stIds.len, 8usize)
-          // Statement 2 is `swap!(tmp, y)` -> `Expr/Semi(Block)` containing hygienic `let __silk_hyg_*_tmp = tmp;`
+          // Statement 2 is `swap!(tmp, y)` -> `Expr/Semi(Block)` whose `let tmp = tmp;` binds a name of the macro
           const swapStmt = ast.stmts.asSlice()[@cast<usize>(stIds[2])]
           var swapExprId = match swapStmt.kind {
             StmtKind.Semi(e) => e,
@@ -10807,7 +10769,8 @@ test "macro_expand macro_rules! fragments, Kleene backtracking, TT munchers, pus
                       _ = _pm
                       _ = _pmu
                       _ = _ps
-                      expectTrue(text.startsWith(interner.resolve(bindSym), "__silk_hyg_"))
+                      expectStrEqual(interner.resolve(bindSym), "tmp")
+                      expectTrue(ast.pats.asSlice()[@cast<usize>(pat)].span.ctx != 0)
                     },
                     _ => { expectTrue(false) },
                   }
