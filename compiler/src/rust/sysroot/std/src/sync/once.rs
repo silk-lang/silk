@@ -173,6 +173,10 @@ impl Once {
     }
 }
 
+/// An `Once` that has not run.
+#[deprecated(since = "1.38.0", note = "the `Once::new()` function is now preferred")]
+pub const ONCE_INIT: Once = Once::new();
+
 impl Default for Once {
     #[inline]
     fn default() -> Once {

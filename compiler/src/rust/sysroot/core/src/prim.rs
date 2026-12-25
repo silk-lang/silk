@@ -556,6 +556,8 @@ pub mod f32 {
         pub const FRAC_2_SQRT_PI: f32 = 1.12837916709551257390_f32;
         pub const SQRT_2: f32 = 1.41421356237309504880_f32;
         pub const FRAC_1_SQRT_2: f32 = 0.70710678118654752440_f32;
+        pub const GOLDEN_RATIO: f32 = 1.618033988749894848204586834365638118_f32;
+        pub const EULER_GAMMA: f32 = 0.577215664901532860606512090082402431_f32;
         pub const E: f32 = 2.71828182845904523536_f32;
         pub const LOG2_E: f32 = 1.44269504088896340736_f32;
         pub const LOG2_10: f32 = 3.32192809488736234787_f32;
@@ -595,6 +597,8 @@ pub mod f64 {
         pub const FRAC_2_SQRT_PI: f64 = 1.12837916709551257389615890312154517_f64;
         pub const SQRT_2: f64 = 1.41421356237309504880168872420969808_f64;
         pub const FRAC_1_SQRT_2: f64 = 0.707106781186547524400844362104849039_f64;
+        pub const GOLDEN_RATIO: f64 = 1.618033988749894848204586834365638118_f64;
+        pub const EULER_GAMMA: f64 = 0.577215664901532860606512090082402431_f64;
         pub const E: f64 = 2.71828182845904523536028747135266250_f64;
         pub const LOG2_E: f64 = 1.44269504088896340735992468100189214_f64;
         pub const LOG2_10: f64 = 3.32192809488736234787031942948939018_f64;
@@ -1148,7 +1152,7 @@ mod silk_prim_impls {
                 pub const BITS: u32 = $bits;
 
                 #[inline]
-                pub fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
+                pub const fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
                     match crate::num::parse_int::parse_unsigned_u128(src, radix, Self::MAX as u128) {
                         Ok(v) => Ok(v as Self),
                         Err(e) => Err(e),
@@ -1370,6 +1374,125 @@ mod silk_prim_impls {
                     }
                     res
                 }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add(self, rhs: Self) -> Self {
+                    match self.checked_add(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to add with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_sub(self, rhs: Self) -> Self {
+                    match self.checked_sub(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to subtract with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_mul(self, rhs: Self) -> Self {
+                    match self.checked_mul(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to multiply with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_neg(self) -> Self {
+                    match self.checked_neg() { Some(v) => v, None => crate::panicking::panic("attempt to negate with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_shl(self, rhs: u32) -> Self {
+                    match self.checked_shl(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to shift left with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_shr(self, rhs: u32) -> Self {
+                    match self.checked_shr(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to shift right with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_pow(self, exp: u32) -> Self {
+                    match self.checked_pow(exp) { Some(v) => v, None => crate::panicking::panic("attempt to multiply with overflow") }
+                }
+                #[inline] pub const unsafe fn unchecked_shl(self, rhs: u32) -> Self { self.wrapping_shl(rhs) }
+                #[inline] pub const unsafe fn unchecked_shr(self, rhs: u32) -> Self { self.wrapping_shr(rhs) }
+                #[inline] pub const fn unbounded_shl(self, rhs: u32) -> Self {
+                    if rhs < ($bits as u32) { self << rhs } else { 0 }
+                }
+                #[inline] pub const fn isolate_highest_one(self) -> Self {
+                    if self == 0 { 0 } else { (1 as Self) << (($bits as u32) - 1 - self.leading_zeros()) }
+                }
+                #[inline] pub const fn isolate_lowest_one(self) -> Self { self & self.wrapping_neg() }
+                #[inline] pub const fn highest_one(self) -> Option<u32> {
+                    if self == 0 { None } else { Some(($bits as u32) - 1 - self.leading_zeros()) }
+                }
+                #[inline] pub const fn lowest_one(self) -> Option<u32> {
+                    if self == 0 { None } else { Some(self.trailing_zeros()) }
+                }
+                #[inline] pub const fn min_value() -> Self { Self::MIN }
+                #[inline] pub const fn max_value() -> Self { Self::MAX }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div(self, rhs: Self) -> Self { self / rhs }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem(self, rhs: Self) -> Self { self % rhs }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div_euclid(self, rhs: Self) -> Self { self / rhs }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem_euclid(self, rhs: Self) -> Self { self % rhs }
+                #[inline] pub const fn unbounded_shr(self, rhs: u32) -> Self {
+                    if rhs < ($bits as u32) { self >> rhs } else { 0 }
+                }
+                #[inline] pub const fn bit_width(self) -> u32 { ($bits as u32) - self.leading_zeros() }
+                #[inline] pub const fn cast_signed(self) -> $signed { self as $signed }
+                #[inline] pub const fn checked_sub_signed(self, rhs: $signed) -> Option<Self> {
+                    let (v, ov) = self.overflowing_sub_signed(rhs);
+                    if ov { None } else { Some(v) }
+                }
+                #[inline] pub const fn checked_signed_diff(self, rhs: Self) -> Option<$signed> {
+                    let v = self.wrapping_sub(rhs) as $signed;
+                    if (self >= rhs) == (v >= 0) { Some(v) } else { None }
+                }
+                #[inline] pub const fn saturating_add_signed(self, rhs: $signed) -> Self {
+                    let (v, ov) = self.overflowing_add_signed(rhs);
+                    if !ov { v } else if rhs < 0 { 0 } else { Self::MAX }
+                }
+                #[inline] pub const fn saturating_sub_signed(self, rhs: $signed) -> Self {
+                    let (v, ov) = self.overflowing_sub_signed(rhs);
+                    if !ov { v } else if rhs < 0 { Self::MAX } else { 0 }
+                }
+                #[inline] pub const fn wrapping_sub_signed(self, rhs: $signed) -> Self { self.wrapping_sub(rhs as Self) }
+                #[inline] pub const fn overflowing_add_signed(self, rhs: $signed) -> (Self, bool) {
+                    let (v, ov) = self.overflowing_add(rhs as Self);
+                    (v, ov ^ (rhs < 0))
+                }
+                #[inline] pub const fn overflowing_sub_signed(self, rhs: $signed) -> (Self, bool) {
+                    let (v, ov) = self.overflowing_sub(rhs as Self);
+                    (v, ov ^ (rhs < 0))
+                }
+                #[inline] pub const fn carrying_add(self, rhs: Self, carry: bool) -> (Self, bool) {
+                    let (a, c1) = self.overflowing_add(rhs);
+                    let (b, c2) = a.overflowing_add(carry as Self);
+                    (b, c1 | c2)
+                }
+                #[inline] pub const fn borrowing_sub(self, rhs: Self, borrow: bool) -> (Self, bool) {
+                    let (a, c1) = self.overflowing_sub(rhs);
+                    let (b, c2) = a.overflowing_sub(borrow as Self);
+                    (b, c1 | c2)
+                }
+                #[inline] pub const fn carrying_mul(self, rhs: Self, carry: Self) -> (Self, Self) {
+                    self.carrying_mul_add(rhs, carry, 0)
+                }
+                #[inline] pub const fn carrying_mul_add(self, rhs: Self, carry: Self, add: Self) -> (Self, Self) {
+                    // Schoolbook multiplication on half words, so that it also serves `u128`.
+                    let half = ($bits as u32) / 2;
+                    let mask: Self = Self::MAX >> half;
+                    let (al, ah, bl, bh) = (self & mask, self >> half, rhs & mask, rhs >> half);
+                    let ll = al * bl;
+                    let lh = al * bh;
+                    let hl = ah * bl;
+                    let mid = (ll >> half) + (lh & mask) + (hl & mask);
+                    let lo = (ll & mask) | (mid << half);
+                    let hi = ah * bh + (lh >> half) + (hl >> half) + (mid >> half);
+                    let (lo, c1) = lo.overflowing_add(carry);
+                    let (lo, c2) = lo.overflowing_add(add);
+                    (lo, hi + (c1 as Self) + (c2 as Self))
+                }
+                #[inline] pub const fn checked_next_multiple_of(self, rhs: Self) -> Option<Self> {
+                    if rhs == 0 { return None; }
+                    let r = self % rhs;
+                    if r == 0 { Some(self) } else { self.checked_add(rhs - r) }
+                }
+                #[inline] pub const fn is_multiple_of(self, rhs: Self) -> bool {
+                    if rhs == 0 { self == 0 } else { self % rhs == 0 }
+                }
+                #[inline] pub const fn midpoint(self, rhs: Self) -> Self { ((self ^ rhs) >> 1) + (self & rhs) }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add_signed(self, rhs: $signed) -> Self {
+                    match self.checked_add_signed(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to add with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_sub_signed(self, rhs: $signed) -> Self {
+                    match self.checked_sub_signed(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to subtract with overflow") }
+                }
+                #[inline] pub const fn checked_neg(self) -> Option<Self> { if self == 0 { Some(0) } else { None } }
+                #[inline] pub const fn overflowing_neg(self) -> (Self, bool) { (self.wrapping_neg(), self != 0) }
+                #[inline] pub const fn overflowing_div(self, rhs: Self) -> (Self, bool) { (self / rhs, false) }
+                #[inline] pub const fn overflowing_rem(self, rhs: Self) -> (Self, bool) { (self % rhs, false) }
                 #[inline] pub const fn to_le(self) -> Self {
                     #[cfg(target_endian = "little")] { self }
                     #[cfg(target_endian = "big")] { self.swap_bytes() }
@@ -1386,60 +1509,6 @@ mod silk_prim_impls {
                 #[inline] pub const fn from_le_bytes(bytes: [u8; $bytes]) -> Self { Self::from_le(unsafe { mem::transmute(bytes) }) }
                 #[inline] pub const fn from_be_bytes(bytes: [u8; $bytes]) -> Self { Self::from_be(unsafe { mem::transmute(bytes) }) }
                 #[inline] pub const fn from_ne_bytes(bytes: [u8; $bytes]) -> Self { unsafe { mem::transmute(bytes) } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add(self, rhs: Self) -> Self { match self.checked_add(rhs) { Some(v) => v, None => crate::panicking::panic_const_add_overflow() } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_sub(self, rhs: Self) -> Self { match self.checked_sub(rhs) { Some(v) => v, None => crate::panicking::panic_const_sub_overflow() } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_mul(self, rhs: Self) -> Self { match self.checked_mul(rhs) { Some(v) => v, None => crate::panicking::panic_const_mul_overflow() } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div(self, rhs: Self) -> Self { self / rhs }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem(self, rhs: Self) -> Self { self % rhs }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div_euclid(self, rhs: Self) -> Self { self.div_euclid(rhs) }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem_euclid(self, rhs: Self) -> Self { self.rem_euclid(rhs) }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_neg(self) -> Self { match self.checked_neg() { Some(v) => v, None => crate::panicking::panic("attempt to negate with overflow") } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_shl(self, rhs: u32) -> Self { match self.checked_shl(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to shift left with overflow") } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_shr(self, rhs: u32) -> Self { match self.checked_shr(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to shift right with overflow") } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_pow(self, exp: u32) -> Self { match self.checked_pow(exp) { Some(v) => v, None => crate::panicking::panic_const_mul_overflow() } }
-                #[inline] pub const unsafe fn unchecked_shl(self, rhs: u32) -> Self { self << rhs }
-                #[inline] pub const unsafe fn unchecked_shr(self, rhs: u32) -> Self { self >> rhs }
-                #[inline] pub const fn unbounded_shl(self, rhs: u32) -> Self { if rhs < $bits { self << rhs } else { 0 } }
-                #[inline] pub const fn min_value() -> Self { Self::MIN }
-                #[inline] pub const fn max_value() -> Self { Self::MAX }
-                #[inline] pub const fn highest_one(self) -> Option<u32> { if self == 0 { None } else { Some($bits - 1 - self.leading_zeros()) } }
-                #[inline] pub const fn lowest_one(self) -> Option<u32> { if self == 0 { None } else { Some(self.trailing_zeros()) } }
-                #[inline] pub const fn isolate_lowest_one(self) -> Self { self & self.wrapping_neg() }
-                #[inline] pub const fn unbounded_shr(self, rhs: u32) -> Self { if rhs < $bits { self >> rhs } else { 0 } }
-                #[inline] pub const fn bit_width(self) -> u32 { $bits - self.leading_zeros() }
-                #[inline] pub const fn isolate_highest_one(self) -> Self { if self == 0 { 0 } else { 1 << ($bits - 1 - self.leading_zeros()) } }
-                #[inline] pub const fn cast_signed(self) -> $signed { self as $signed }
-                #[inline] pub const fn checked_neg(self) -> Option<Self> { if self == 0 { Some(0) } else { None } }
-                #[inline] pub const fn overflowing_neg(self) -> (Self, bool) { (self.wrapping_neg(), self != 0) }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_div(self, rhs: Self) -> (Self, bool) { (self / rhs, false) }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_rem(self, rhs: Self) -> (Self, bool) { (self % rhs, false) }
-                #[inline] pub const fn overflowing_add_signed(self, rhs: $signed) -> (Self, bool) { let (v, o) = self.overflowing_add(rhs as Self); (v, o ^ (rhs < 0)) }
-                #[inline] pub const fn overflowing_sub_signed(self, rhs: $signed) -> (Self, bool) { let (v, o) = self.overflowing_sub(rhs as Self); (v, o ^ (rhs < 0)) }
-                #[inline] pub const fn wrapping_sub_signed(self, rhs: $signed) -> Self { self.wrapping_sub(rhs as Self) }
-                #[inline] pub const fn checked_sub_signed(self, rhs: $signed) -> Option<Self> { match self.overflowing_sub_signed(rhs) { (v, false) => Some(v), _ => None } }
-                #[inline] pub const fn saturating_add_signed(self, rhs: $signed) -> Self { match self.overflowing_add_signed(rhs) { (v, false) => v, _ => if rhs < 0 { 0 } else { Self::MAX } } }
-                #[inline] pub const fn saturating_sub_signed(self, rhs: $signed) -> Self { match self.overflowing_sub_signed(rhs) { (v, false) => v, _ => if rhs < 0 { Self::MAX } else { 0 } } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add_signed(self, rhs: $signed) -> Self { match self.overflowing_add_signed(rhs) { (v, false) => v, _ => crate::panicking::panic_const_add_overflow() } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_sub_signed(self, rhs: $signed) -> Self { match self.overflowing_sub_signed(rhs) { (v, false) => v, _ => crate::panicking::panic_const_sub_overflow() } }
-                #[inline] pub const fn checked_signed_diff(self, rhs: Self) -> Option<$signed> { let v = self.wrapping_sub(rhs) as $signed; if (self >= rhs) == (v < 0) { None } else { Some(v) } }
-                #[inline] pub const fn is_multiple_of(self, rhs: Self) -> bool { if rhs == 0 { self == 0 } else { self % rhs == 0 } }
-                #[inline] pub const fn checked_next_multiple_of(self, rhs: Self) -> Option<Self> { if rhs == 0 { return None; } match self % rhs { 0 => Some(self), r => self.checked_add(rhs - r) } }
-                #[inline] pub const fn carrying_add(self, rhs: Self, carry: bool) -> (Self, bool) { let (a, x) = self.overflowing_add(rhs); let (b, y) = a.overflowing_add(carry as Self); (b, x | y) }
-                #[inline] pub const fn borrowing_sub(self, rhs: Self, borrow: bool) -> (Self, bool) { let (a, x) = self.overflowing_sub(rhs); let (b, y) = a.overflowing_sub(borrow as Self); (b, x | y) }
-                #[inline] pub const fn carrying_mul(self, rhs: Self, carry: Self) -> (Self, Self) { self.carrying_mul_add(rhs, carry, 0) }
-                #[inline] pub const fn carrying_mul_add(self, rhs: Self, carry: Self, add: Self) -> (Self, Self) { 
-                    // Schoolbook multiplication of the two halves, which no width overflows.
-                    let h = $bits / 2;
-                    let low = !0 >> h;
-                    let (a0, a1, b0, b1) = (self & low, self >> h, rhs & low, rhs >> h);
-                    let p0 = a0 * b0;
-                    let p1 = a1 * b0 + (p0 >> h);
-                    let p2 = a0 * b1 + (p1 & low);
-                    let hi = a1 * b1 + (p1 >> h) + (p2 >> h);
-                    let (lo, c1) = ((p2 << h) | (p0 & low)).overflowing_add(carry);
-                    let (lo, c2) = lo.overflowing_add(add);
-                    (lo, hi + c1 as Self + c2 as Self)
-                 }
             }
         };
     }
@@ -1452,7 +1521,7 @@ mod silk_prim_impls {
                 pub const BITS: u32 = $bits;
 
                 #[inline]
-                pub fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
+                pub const fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
                     let min_abs = (0 as $u).wrapping_sub(Self::MIN as $u) as u128;
                     match crate::num::parse_int::parse_signed_i128(src, radix, min_abs, Self::MAX as u128) {
                         Ok(v) => Ok(v as Self),
@@ -1598,6 +1667,114 @@ mod silk_prim_impls {
                     if min > max { crate::panicking::panic("min > max"); }
                     if self < min { min } else if self > max { max } else { self }
                 }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add(self, rhs: Self) -> Self {
+                    match self.checked_add(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to add with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_sub(self, rhs: Self) -> Self {
+                    match self.checked_sub(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to subtract with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_mul(self, rhs: Self) -> Self {
+                    match self.checked_mul(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to multiply with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_neg(self) -> Self {
+                    match self.checked_neg() { Some(v) => v, None => crate::panicking::panic("attempt to negate with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_shl(self, rhs: u32) -> Self {
+                    match self.checked_shl(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to shift left with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_shr(self, rhs: u32) -> Self {
+                    match self.checked_shr(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to shift right with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_pow(self, exp: u32) -> Self {
+                    match self.checked_pow(exp) { Some(v) => v, None => crate::panicking::panic("attempt to multiply with overflow") }
+                }
+                #[inline] pub const unsafe fn unchecked_shl(self, rhs: u32) -> Self { self.wrapping_shl(rhs) }
+                #[inline] pub const unsafe fn unchecked_shr(self, rhs: u32) -> Self { self.wrapping_shr(rhs) }
+                #[inline] pub const fn unbounded_shl(self, rhs: u32) -> Self {
+                    if rhs < ($bits as u32) { self << rhs } else { 0 }
+                }
+                #[inline] pub const fn isolate_highest_one(self) -> Self {
+                    if self == 0 { 0 } else { (1 as Self) << (($bits as u32) - 1 - self.leading_zeros()) }
+                }
+                #[inline] pub const fn isolate_lowest_one(self) -> Self { self & self.wrapping_neg() }
+                #[inline] pub const fn highest_one(self) -> Option<u32> {
+                    if self == 0 { None } else { Some(($bits as u32) - 1 - self.leading_zeros()) }
+                }
+                #[inline] pub const fn lowest_one(self) -> Option<u32> {
+                    if self == 0 { None } else { Some(self.trailing_zeros()) }
+                }
+                #[inline] pub const fn min_value() -> Self { Self::MIN }
+                #[inline] pub const fn max_value() -> Self { Self::MAX }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div(self, rhs: Self) -> Self {
+                    if self == Self::MIN && rhs == -1 { crate::panicking::panic("attempt to divide with overflow") }
+                    self.wrapping_div(rhs)
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div_euclid(self, rhs: Self) -> Self {
+                    if self == Self::MIN && rhs == -1 { crate::panicking::panic("attempt to divide with overflow") }
+                    self.wrapping_div_euclid(rhs)
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem(self, rhs: Self) -> Self {
+                    if self == Self::MIN && rhs == -1 { crate::panicking::panic("attempt to calculate the remainder with overflow") }
+                    self.wrapping_rem(rhs)
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem_euclid(self, rhs: Self) -> Self {
+                    if self == Self::MIN && rhs == -1 { crate::panicking::panic("attempt to calculate the remainder with overflow") }
+                    self.wrapping_rem_euclid(rhs)
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_abs(self) -> Self {
+                    match self.checked_abs() { Some(v) => v, None => crate::panicking::panic("attempt to negate with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add_unsigned(self, rhs: $u) -> Self {
+                    match self.checked_add_unsigned(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to add with overflow") }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_sub_unsigned(self, rhs: $u) -> Self {
+                    match self.checked_sub_unsigned(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to subtract with overflow") }
+                }
+                #[inline] pub const fn unbounded_shr(self, rhs: u32) -> Self {
+                    if rhs < ($bits as u32) { self >> rhs } else { self >> ($bits - 1) }
+                }
+                #[inline] pub const fn cast_unsigned(self) -> $u { self as $u }
+                #[inline] pub const unsafe fn unchecked_neg(self) -> Self { self.wrapping_neg() }
+                #[inline] pub const fn overflowing_abs(self) -> (Self, bool) { (self.wrapping_abs(), self == Self::MIN) }
+                #[inline] pub const fn overflowing_add_unsigned(self, rhs: $u) -> (Self, bool) {
+                    let r = rhs as Self;
+                    let (v, ov) = self.overflowing_add(r);
+                    (v, ov ^ (r < 0))
+                }
+                #[inline] pub const fn overflowing_sub_unsigned(self, rhs: $u) -> (Self, bool) {
+                    let r = rhs as Self;
+                    let (v, ov) = self.overflowing_sub(r);
+                    (v, ov ^ (r < 0))
+                }
+                #[inline] pub const fn checked_add_unsigned(self, rhs: $u) -> Option<Self> {
+                    let (v, ov) = self.overflowing_add_unsigned(rhs);
+                    if ov { None } else { Some(v) }
+                }
+                #[inline] pub const fn checked_sub_unsigned(self, rhs: $u) -> Option<Self> {
+                    let (v, ov) = self.overflowing_sub_unsigned(rhs);
+                    if ov { None } else { Some(v) }
+                }
+                #[inline] pub const fn saturating_add_unsigned(self, rhs: $u) -> Self {
+                    match self.checked_add_unsigned(rhs) { Some(v) => v, None => Self::MAX }
+                }
+                #[inline] pub const fn saturating_sub_unsigned(self, rhs: $u) -> Self {
+                    match self.checked_sub_unsigned(rhs) { Some(v) => v, None => Self::MIN }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_div_euclid(self, rhs: Self) -> (Self, bool) {
+                    if self == Self::MIN && rhs == -1 { (self, true) } else { (self.div_euclid(rhs), false) }
+                }
+                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_rem_euclid(self, rhs: Self) -> (Self, bool) {
+                    if rhs == -1 { (0, self == Self::MIN) } else { (self.rem_euclid(rhs), false) }
+                }
+                #[inline] pub const fn midpoint(self, rhs: Self) -> Self {
+                    // The floor of the mean, moved up by one when a negative sum was odd: rounds towards zero.
+                    let t = ((self ^ rhs) >> 1) + (self & rhs);
+                    if t < 0 && ((self ^ rhs) & 1) != 0 { t + 1 } else { t }
+                }
+                #[inline] pub const fn to_le(self) -> Self { (self as $u).to_le() as Self }
+                #[inline] pub const fn to_be(self) -> Self { (self as $u).to_be() as Self }
+                #[inline] pub const fn from_le(x: Self) -> Self { x.to_le() }
+                #[inline] pub const fn from_be(x: Self) -> Self { x.to_be() }
                 #[inline] pub const fn to_le_bytes(self) -> [u8; $bytes] { (self as $u).to_le_bytes() }
                 #[inline] pub const fn to_be_bytes(self) -> [u8; $bytes] { (self as $u).to_be_bytes() }
                 #[inline] pub const fn to_ne_bytes(self) -> [u8; $bytes] { (self as $u).to_ne_bytes() }
@@ -1621,12 +1798,6 @@ mod silk_prim_impls {
                 }
                 #[inline] pub const fn checked_rem_euclid(self, rhs: Self) -> Option<Self> {
                     if rhs == 0 || (self == Self::MIN && rhs == -1) { None } else { Some(self.rem_euclid(rhs)) }
-                }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_div_euclid(self, rhs: Self) -> (Self, bool) {
-                    if self == Self::MIN && rhs == -1 { (Self::MIN, true) } else { (self.div_euclid(rhs), false) }
-                }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn overflowing_rem_euclid(self, rhs: Self) -> (Self, bool) {
-                    if self == Self::MIN && rhs == -1 { (0, true) } else { (self.rem_euclid(rhs), false) }
                 }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn wrapping_div_euclid(self, rhs: Self) -> Self {
                     if self == Self::MIN && rhs == -1 { Self::MIN } else { self.div_euclid(rhs) }
@@ -1692,43 +1863,6 @@ mod silk_prim_impls {
                         None => crate::panicking::panic("argument of integer square root cannot be negative"),
                     }
                 }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add(self, rhs: Self) -> Self { match self.checked_add(rhs) { Some(v) => v, None => crate::panicking::panic_const_add_overflow() } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_sub(self, rhs: Self) -> Self { match self.checked_sub(rhs) { Some(v) => v, None => crate::panicking::panic_const_sub_overflow() } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_mul(self, rhs: Self) -> Self { match self.checked_mul(rhs) { Some(v) => v, None => crate::panicking::panic_const_mul_overflow() } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div(self, rhs: Self) -> Self { self / rhs }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem(self, rhs: Self) -> Self { self % rhs }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_div_euclid(self, rhs: Self) -> Self { self.div_euclid(rhs) }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_rem_euclid(self, rhs: Self) -> Self { self.rem_euclid(rhs) }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_neg(self) -> Self { match self.checked_neg() { Some(v) => v, None => crate::panicking::panic("attempt to negate with overflow") } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_shl(self, rhs: u32) -> Self { match self.checked_shl(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to shift left with overflow") } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_shr(self, rhs: u32) -> Self { match self.checked_shr(rhs) { Some(v) => v, None => crate::panicking::panic("attempt to shift right with overflow") } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_pow(self, exp: u32) -> Self { match self.checked_pow(exp) { Some(v) => v, None => crate::panicking::panic_const_mul_overflow() } }
-                #[inline] pub const unsafe fn unchecked_shl(self, rhs: u32) -> Self { self << rhs }
-                #[inline] pub const unsafe fn unchecked_shr(self, rhs: u32) -> Self { self >> rhs }
-                #[inline] pub const fn unbounded_shl(self, rhs: u32) -> Self { if rhs < $bits { self << rhs } else { 0 } }
-                #[inline] pub const fn min_value() -> Self { Self::MIN }
-                #[inline] pub const fn max_value() -> Self { Self::MAX }
-                #[inline] pub const fn highest_one(self) -> Option<u32> { if self == 0 { None } else { Some($bits - 1 - self.leading_zeros()) } }
-                #[inline] pub const fn lowest_one(self) -> Option<u32> { if self == 0 { None } else { Some(self.trailing_zeros()) } }
-                #[inline] pub const fn isolate_lowest_one(self) -> Self { self & self.wrapping_neg() }
-                #[inline] pub const fn unbounded_shr(self, rhs: u32) -> Self { self >> (if rhs < $bits { rhs } else { $bits - 1 }) }
-                #[inline] pub const fn isolate_highest_one(self) -> Self { (self as $u).isolate_highest_one() as Self }
-                #[inline] pub const fn cast_unsigned(self) -> $u { self as $u }
-                #[inline] pub const fn to_be(self) -> Self { (self as $u).to_be() as Self }
-                #[inline] pub const fn to_le(self) -> Self { (self as $u).to_le() as Self }
-                #[inline] pub const fn from_be(x: Self) -> Self { <$u>::from_be(x as $u) as Self }
-                #[inline] pub const fn from_le(x: Self) -> Self { <$u>::from_le(x as $u) as Self }
-                #[inline] pub const unsafe fn unchecked_neg(self) -> Self { self.wrapping_neg() }
-                #[inline] pub const fn overflowing_abs(self) -> (Self, bool) { (self.wrapping_abs(), self == Self::MIN) }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_abs(self) -> Self { if self < 0 { self.strict_neg() } else { self } }
-                #[inline] pub const fn overflowing_add_unsigned(self, rhs: $u) -> (Self, bool) { let r = rhs as Self; let (v, o) = self.overflowing_add(r); (v, o ^ (r < 0)) }
-                #[inline] pub const fn checked_add_unsigned(self, rhs: $u) -> Option<Self> { match self.overflowing_add_unsigned(rhs) { (v, false) => Some(v), _ => None } }
-                #[inline] pub const fn saturating_add_unsigned(self, rhs: $u) -> Self { match self.checked_add_unsigned(rhs) { Some(v) => v, None => Self::MAX } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add_unsigned(self, rhs: $u) -> Self { match self.checked_add_unsigned(rhs) { Some(v) => v, None => crate::panicking::panic_const_add_overflow() } }
-                #[inline] pub const fn overflowing_sub_unsigned(self, rhs: $u) -> (Self, bool) { let r = rhs as Self; let (v, o) = self.overflowing_sub(r); (v, o ^ (r < 0)) }
-                #[inline] pub const fn checked_sub_unsigned(self, rhs: $u) -> Option<Self> { match self.overflowing_sub_unsigned(rhs) { (v, false) => Some(v), _ => None } }
-                #[inline] pub const fn saturating_sub_unsigned(self, rhs: $u) -> Self { match self.checked_sub_unsigned(rhs) { Some(v) => v, None => Self::MIN } }
-                #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_sub_unsigned(self, rhs: $u) -> Self { match self.checked_sub_unsigned(rhs) { Some(v) => v, None => crate::panicking::panic_const_sub_overflow() } }
             }
         };
     }
@@ -1812,8 +1946,13 @@ mod silk_prim_impls {
         #[inline] pub const fn to_ascii_uppercase(&self) -> u8 {
             if *self >= b'a' && *self <= b'z' { *self - 32 } else { *self }
         }
-        #[inline] pub fn make_ascii_lowercase(&mut self) { *self = self.to_ascii_lowercase(); }
-        #[inline] pub fn make_ascii_uppercase(&mut self) { *self = self.to_ascii_uppercase(); }
+        #[inline] pub const fn is_ascii_punctuation(&self) -> bool {
+            self.is_ascii_graphic() && !self.is_ascii_alphanumeric()
+        }
+        #[inline] pub const fn is_ascii_graphic(&self) -> bool { *self > b' ' && *self < 0x7f }
+        #[inline] pub fn escape_ascii(self) -> crate::ascii::EscapeDefault { crate::ascii::escape_default(self) }
+        #[inline] pub const fn make_ascii_lowercase(&mut self) { *self = self.to_ascii_lowercase(); }
+        #[inline] pub const fn make_ascii_uppercase(&mut self) { *self = self.to_ascii_uppercase(); }
         #[inline] pub const fn eq_ignore_ascii_case(&self, other: &u8) -> bool {
             self.to_ascii_lowercase() == other.to_ascii_lowercase()
         }
@@ -1858,6 +1997,22 @@ mod silk_prim_impls {
         pub const DIGITS: u32 = 6;
         pub const MIN_EXP: i32 = -125;
         pub const MAX_EXP: i32 = 128;
+        pub const MIN_10_EXP: i32 = -37;
+        pub const MAX_10_EXP: i32 = 38;
+
+        #[inline] pub const fn next_up(self) -> f32 {
+            let bits = self.to_bits();
+            if self.is_nan() || bits == Self::INFINITY.to_bits() { return self; }
+            if self == 0.0 { return Self::from_bits(1); }
+            Self::from_bits(if self > 0.0 { bits + 1 } else { bits - 1 })
+        }
+        #[inline] pub const fn next_down(self) -> f32 { -((-self).next_up()) }
+        #[inline] pub const fn midpoint(self, other: f32) -> f32 { ((self as f64 + other as f64) / 2.0) as f32 }
+        #[inline] pub const fn algebraic_add(self, rhs: f32) -> f32 { self + rhs }
+        #[inline] pub const fn algebraic_sub(self, rhs: f32) -> f32 { self - rhs }
+        #[inline] pub const fn algebraic_mul(self, rhs: f32) -> f32 { self * rhs }
+        #[inline] pub const fn algebraic_div(self, rhs: f32) -> f32 { self / rhs }
+        #[inline] pub const fn algebraic_rem(self, rhs: f32) -> f32 { self % rhs }
 
         #[inline] pub const fn to_bits(self) -> u32 { unsafe { mem::transmute(self) } }
         #[inline]
@@ -1943,6 +2098,36 @@ mod silk_prim_impls {
         pub const DIGITS: u32 = 15;
         pub const MIN_EXP: i32 = -1021;
         pub const MAX_EXP: i32 = 1024;
+        pub const MIN_10_EXP: i32 = -307;
+        pub const MAX_10_EXP: i32 = 308;
+
+        #[inline] pub const fn next_up(self) -> f64 {
+            let bits = self.to_bits();
+            if self.is_nan() || bits == Self::INFINITY.to_bits() { return self; }
+            if self == 0.0 { return Self::from_bits(1); }
+            Self::from_bits(if self > 0.0 { bits + 1 } else { bits - 1 })
+        }
+        #[inline] pub const fn next_down(self) -> f64 { -((-self).next_up()) }
+        #[inline] pub const fn midpoint(self, other: f64) -> f64 {
+            // Halving first loses bits only for subnormal operands; adding first overflows only for huge ones.
+            const LO: f64 = f64::MIN_POSITIVE * 2.0;
+            const HI: f64 = f64::MAX / 2.0;
+            let (a, b) = (self, other);
+            if a.abs() <= HI && b.abs() <= HI {
+                (a + b) / 2.0
+            } else if a.abs() < LO {
+                a + b / 2.0
+            } else if b.abs() < LO {
+                a / 2.0 + b
+            } else {
+                a / 2.0 + b / 2.0
+            }
+        }
+        #[inline] pub const fn algebraic_add(self, rhs: f64) -> f64 { self + rhs }
+        #[inline] pub const fn algebraic_sub(self, rhs: f64) -> f64 { self - rhs }
+        #[inline] pub const fn algebraic_mul(self, rhs: f64) -> f64 { self * rhs }
+        #[inline] pub const fn algebraic_div(self, rhs: f64) -> f64 { self / rhs }
+        #[inline] pub const fn algebraic_rem(self, rhs: f64) -> f64 { self % rhs }
 
         #[inline] pub const fn to_bits(self) -> u64 { unsafe { mem::transmute(self) } }
         #[inline]
