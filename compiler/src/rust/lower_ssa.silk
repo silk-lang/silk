@@ -26,7 +26,7 @@ import backend.ssa_function {
 import compiler_bug
 import rust.codegen as codegen_mod
 import rust.codegen { CodegenInput, CodegenUnit }
-import rust.const_eval { ConstInterp, ConstVal as CeConstVal, NO_ALLOC, f64ToIntSaturating, u128ToF64 }
+import rust.const_eval { ConstInterp, ConstVal as CeConstVal, NO_ALLOC, defKey, f64ToIntSaturating, u128ToF64 }
 import rust.diag { DiagBag, DiagCode }
 import rust.metadata as meta
 import rust.layout {
@@ -79,6 +79,8 @@ import rust.mir {
 import rust.mono {
   bodyChecksOverflow,
   ensureLayout,
+  fnCallOfReferent,
+  innermostRef,
   isIgnorableZstTy,
   MonoCrate,
   MonoInstance,
@@ -113,6 +115,7 @@ import rust.span { IdentInterner, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, Symbol
 import rust.traits as traits
 import rust.traits {
   FnSigInfo,
+  SeenTrait,
   GenericParamsInfo,
   ImplSourceKind,
   InferTable,
@@ -702,6 +705,7 @@ fn addRodataBytes(
   const existing = roObjects.asSlice()
   for (var i: usize = 0; i < existing.len; i++) {
     if (text.eq(existing[i].symbol.asBytes(), sym.asBytes())) {
+      if (existing[i].alignment < align) { roObjects.asMutSlice()[i].alignment = align }
       return .Ok(sym)
     }
   }
@@ -1528,6 +1532,12 @@ fn resolveFnRelocSymbolName(env: &mut LowerCtxEnv, rawSym: &[u8]) -> Result<Opti
     if let .Some(st) = stOpt {
       if let .Some(ln) = lnOpt {
         const fnArgs = GenericArgs { .start = st, .len = ln }
+        if (isClosure) {
+          if let .Some(mId) = env.mono.lookupInstance(kind, defId, fnArgs, NO_TY) {
+            return .Ok(.Some(try env.mono.instance(mId).symbol.clone(env.a)))
+          }
+          return .Ok(.None)
+        }
         // A trait method names the selected impl's.
         const resolved = try resolveConcreteCall(
           env.a, defId, fnArgs, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
@@ -1609,6 +1619,18 @@ fn internMirConstBytesObject(
   }
   *elemCountOut = sliceElemCount
   return addRodataBytes(env.a, env.roObjects, "_vr_ro_", slice, sliceAlign)
+}
+
+/// The value of const item `defId`, if it was evaluated.
+fn cachedConstVal(env: &LowerCtxEnv, defId: DefId) -> Option<CeConstVal> {
+  const at = match env.constInterp.constByDef.get(&defKey(defId)) {
+    .Some(i) => @cast<usize>(*i),
+    .None => { return .None },
+  }
+  if let .Some(cv) = &env.constInterp.constItems.asSlice()[at].cachedVal {
+    if let .Ok(c) = cv.clone(env.a, Span.empty()) { return .Some(c) }
+  }
+  return .None
 }
 
 fn evalMirConstPair(
@@ -1871,17 +1893,7 @@ fn evalMirConstPair(
       }
     }
     var foundCv = instCv
-    const cItems = env.constInterp.constItems.asSlice()
-    for (var ci: usize = 0; ci < cItems.len && Type.isVariant(&foundCv, .None); ci++) {
-      if (cItems[ci].defId.equals(effConstDef)) {
-        if let .Some(cv) = &cItems[ci].cachedVal {
-          if let .Ok(cvCopy) = cv.clone(env.a, Span.empty()) {
-            foundCv = .Some(cvCopy)
-          }
-        }
-        break
-      }
-    }
+    if (Type.isVariant(&foundCv, .None)) { foundCv = cachedConstVal(env, effConstDef) }
     if let .Some(cvCopy) = foundCv {
       var tmpAux = Vec<DataObject>.new(env.a)
       const dobjRes = env.constInterp.emitDataObject(
@@ -1939,7 +1951,17 @@ fn evalMirConstPair(
     }
   }
 
-  // Zero-initialized fallback for constants without payload
+  if (repr.size > 0u64) {
+    var buf = try ByteBuf.fromSlice(env.a, "rust.lower_ssa: no value for constant `")
+    if let .Some(vi) = env.traitEnv.getValue(mc.defId) {
+      if (vi.name != NO_SYMBOL) { try buf.pushBytes(env.interner.resolve(vi.name)) }
+    }
+    try buf.pushStr("` of type `")
+    _ = try traits.describeTy(env.traitEnv, env.types, ty, env.interner, &mut buf)
+    try buf.pushStr("` in ")
+    try buf.pushBytes(env.curSymbol)
+    compiler_bug.panicBytes(buf.asBytes())
+  }
   if (repr.cls == ReprClass.Scalar) {
     if (repr.isBoolA) { return .Ok(PairVals { .v0 = try f.flag(false), .v1 = none() }) }
     if (repr.isPtr) { return .Ok(PairVals { .v0 = try f.null(), .v1 = none() }) }
@@ -2837,32 +2859,63 @@ fn unwrapAddrOfUnsizePairLower(env: &mut LowerCtxEnv, srcPointee: TyId, dstWhole
   return unwrapUnsizeTailLower(env, srcPointee, dstP)
 }
 
+/// The trait of object type `ty` that is no auto trait; invalid when it has none.
+fn objectTrait(types: &TypeArena, ty: TyId) -> SeenTrait {
+  const preds = types.predListSlice(types.node(ty).preds)
+  for (var i: usize = 0; i < preds.len; i++) {
+    if (preds[i].kind == ExistentialPredKind.Trait && preds[i].defId.isValid()) {
+      return SeenTrait { .defId = preds[i].defId, .args = preds[i].args }
+    }
+  }
+  return SeenTrait { .defId = DefId.invalid(), .args = GenericArgs.empty() }
+}
+
 fn lookupDynVtableMetaVal(
   env: &mut LowerCtxEnv,
   f: &mut SsaFunction,
   srcPointee: TyId,
   dstPointee: TyId,
 ) -> Result<u64, AllocError> {
-  var prDef = DefId.invalid()
-  var prRawArgs = GenericArgs.empty()
-  {
-    const preds = env.types.predListSlice(env.types.node(dstPointee).preds)
-    for (var pi: usize = 0; pi < preds.len; pi++) {
-      if (preds[pi].kind == ExistentialPredKind.Trait && preds[pi].defId.isValid()) {
-        prDef = preds[pi].defId
-        prRawArgs = preds[pi].args
-        break
-      }
-    }
-  }
-  if (prDef.isValid()) {
-    const prArgs = try eraseRegionsInArgs(env.a, env.types, prRawArgs)
-    const erasedSrc = try eraseRegionsInTy(env.a, env.types, srcPointee)
-    if let .Some(vtId) = env.mono.lookupVtable(erasedSrc, prDef, prArgs) {
-      return f.symbolAddress(env.mono.vtable(vtId).symbol.asBytes(), 0u64, false)
-    }
+  const tr = objectTrait(env.types, dstPointee)
+  const prArgs = try eraseRegionsInArgs(env.a, env.types, tr.args)
+  const erasedSrc = try eraseRegionsInTy(env.a, env.types, srcPointee)
+  if let .Some(vtId) = env.mono.lookupVtable(erasedSrc, tr.defId, prArgs) {
+    return f.symbolAddress(env.mono.vtable(vtId).symbol.asBytes(), 0u64, false)
   }
   return f.word(0u64)
+}
+
+/// The vtable a pointer to `dstPointee` needs when it comes from a pointer to `srcPointee` with
+/// vtable `vptr`, for two object types: the vtable of a supertrait may be another one.
+fn upcastVptr(
+  env: &mut LowerCtxEnv,
+  f: &mut SsaFunction,
+  srcPointee: TyId,
+  dstPointee: TyId,
+  vptr: u64,
+) -> Result<u64, AllocError> {
+  if (srcPointee == NO_TY || dstPointee == NO_TY || srcPointee == dstPointee) { return .Ok(vptr) }
+  if (env.types.node(srcPointee).kind != TyKind.Dynamic || env.types.node(dstPointee).kind != TyKind.Dynamic) {
+    return .Ok(vptr)
+  }
+  const from = objectTrait(env.types, srcPointee)
+  const to = objectTrait(env.types, dstPointee)
+  if (!from.defId.isValid() || !to.defId.isValid()) { return .Ok(vptr) }
+  const fromArgs = try eraseRegionsInArgs(env.a, env.types, from.args)
+  const toArgs = try eraseRegionsInArgs(env.a, env.types, to.args)
+  if (from.defId.equals(to.defId)) { return .Ok(vptr) }
+  const vtId = try env.traitEnv.computeVtableLayout(env.types, env.solver, env.layouts, from.defId, fromArgs)
+  const methods = env.traitEnv.vtables.asSlice()[@cast<usize>(vtId)].methodSlots.len()
+  const supers = try env.traitEnv.vtableSupers(env.types, env.solver, env.layouts, vtId)
+  var at: usize = USIZE_MAX
+  for (var i: usize = 0; i < supers.len(); i++) {
+    if (supers.asSlice()[i].matches(to.defId, toArgs)) { at = i }
+  }
+  if (at == USIZE_MAX) { return .Ok(vptr) }
+  return f.load(
+    env.addrBits == 32usize ? Kind.address(32) : Kind.address(64), vptr, @cast<u64>(3 + methods + at) * env.ptrBytes,
+    @cast<usize>(env.ptrBytes)
+  )
 }
 
 fn emitAddrOfPlace(
@@ -2889,6 +2942,12 @@ fn emitAddrOfPlace(
           && env.types.node(up.srcPointee).kind != TyKind.Dynamic) {
           metaV = try lookupDynVtableMetaVal(env, &mut ctx.f, up.srcPointee, up.dstPointee)
         }
+      }
+    } else if (srcRes.ty != NO_TY) {
+      const dstRes = try resolvePlace(env, ctx, body, destPlace)
+      if (dstRes.ty != NO_TY) {
+        const up = try unwrapAddrOfUnsizePairLower(env, srcRes.ty, dstRes.ty)
+        metaV = try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, metaV)
       }
     }
     // A zero-sized place has no storage: like rustc, point at its alignment, never null.
@@ -3678,17 +3737,7 @@ fn writeConstItemImage(
       if let .Ok(c) = cv.clone(env.a, Span.empty()) { foundCv = .Some(c) }
     }
   }
-  const cItems = env.constInterp.constItems.asSlice()
-  for (var ci: usize = 0; ci < cItems.len && Type.isVariant(&foundCv, .None); ci++) {
-    if (cItems[ci].defId.equals(mc.defId)) {
-      if let .Some(cv) = &cItems[ci].cachedVal {
-        if let .Ok(cvCopy) = cv.clone(env.a, Span.empty()) {
-          foundCv = .Some(cvCopy)
-        }
-      }
-      break
-    }
-  }
+  if (Type.isVariant(&foundCv, .None)) { foundCv = cachedConstVal(env, mc.defId) }
   if let .Some(cvCopy) = foundCv {
     var tmpAux = Vec<DataObject>.new(env.a)
     const dobjRes = env.constInterp.emitDataObject(
@@ -4456,6 +4505,11 @@ fn lowerAssignRvalue(
               return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = dataPtr, .v1 = metaVal })
             }
           }
+          if (srcRepr.cls == ReprClass.ScalarPair && targetRepr.cls == ReprClass.ScalarPair) {
+            const up = try unwrapUnsizePairLower(env, srcTy, targetTy)
+            const v1 = try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, srcPv.v1)
+            return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = srcPv.v0, .v1 = v1 })
+          }
           return storePairToPlace(env, ctx, body, destPlace, srcPv)
         },
         CastKind.PointerCoercion => {
@@ -4502,6 +4556,11 @@ fn lowerAssignRvalue(
               return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = dataPtr, .v1 = metaVal })
             }
           }
+          if (srcRepr.cls == ReprClass.ScalarPair && targetRepr.cls == ReprClass.ScalarPair) {
+            const up = try unwrapUnsizePairLower(env, srcTy, targetTy)
+            const v1 = try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, srcPv.v1)
+            return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = srcPv.v0, .v1 = v1 })
+          }
           return storePairToPlace(env, ctx, body, destPlace, srcPv)
         },
         CastKind.Unsize => {
@@ -4517,7 +4576,7 @@ fn lowerAssignRvalue(
           } else if (up.dstPointee != NO_TY && env.types.node(up.dstPointee).kind == TyKind.Dynamic) {
             if (up.srcPointee != NO_TY && env.types.node(up.srcPointee).kind == TyKind.Dynamic
               && srcRepr.cls == ReprClass.ScalarPair && srcPv.v1 != none()) {
-              metaVal = srcPv.v1
+              metaVal = try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, srcPv.v1)
             } else {
               metaVal = try lookupDynVtableMetaVal(env, &mut ctx.f, up.srcPointee, up.dstPointee)
             }
@@ -6247,7 +6306,7 @@ fn findVtableSlotIndex(
   traitArgs: GenericArgs,
   methodDefId: DefId,
 ) -> Option<usize> {
-  const vtId = match env.traitEnv.computeVtableLayout(env.types, env.layouts, traitDefId, traitArgs) {
+  const vtId = match env.traitEnv.computeVtableLayout(env.types, env.solver, env.layouts, traitDefId, traitArgs) {
     .Ok(v) => v,
     .Err(_) => { return .None },
   }
@@ -6877,6 +6936,10 @@ fn emitCallTerminator(
   var isVariadic = false
   var fixedArgCount = USIZE_MAX
   var packAsFnTuple = false
+  // The callee of a call through an `Fn` trait is a function pointer, the receiver.
+  var receiverIsFnPtr = false
+  // The callee is `F` where the call names `&F` (see `fnCallOfReferent`).
+  var peelReceiver = false
   var callableTupTy = NO_TY
   // The callee takes a trailing `&Location` of its caller (see `takesCallerLocation`).
   var passCallerLoc = false
@@ -6915,7 +6978,13 @@ fn emitCallTerminator(
           env.a, env.types, env.traitEnv, env.solver, mc.genericArgs, ctx.callerArgs
         )
         const fnNode = *env.types.node(fTy)
-        const rawEffArgs = (fArgs.isEmpty() && fnNode.kind == TyKind.FnDef) ? fnNode.args : fArgs
+        var rawEffArgs = (fArgs.isEmpty() && fnNode.kind == TyKind.FnDef) ? fnNode.args : fArgs
+        var calleeDef = mc.defId
+        if let .Some(c) = try fnCallOfReferent(env.a, env.types, env.traitEnv, env.interner, calleeDef, rawEffArgs) {
+          calleeDef = c.method
+          rawEffArgs = c.args
+          peelReceiver = true
+        }
 
         if (mc.defId.isValid()) {
           if let .Some(fsig) = env.traitEnv.getFn(mc.defId) {
@@ -6937,10 +7006,11 @@ fn emitCallTerminator(
         var arg0Ty = NO_TY
         if (rawArgs.len >= 1usize) {
           arg0Ty = try operandPlaceOrConstTy(env, ctx, body, &rawArgs[0])
+          if (peelReceiver) { arg0Ty = innermostRef(env.types, arg0Ty) }
         }
 
-        if (mc.defId.isValid()) {
-          if let .Some(traitDefId) = findDynamicTraitForMethod(env.traitEnv, mc.defId) {
+        if (calleeDef.isValid()) {
+          if let .Some(traitDefId) = findDynamicTraitForMethod(env.traitEnv, calleeDef) {
             if (isFnTraitDef(env.traitEnv, traitDefId)) {
               wasFnTraitCall = true
             }
@@ -6949,7 +7019,7 @@ fn emitCallTerminator(
               if (pt != NO_TY && env.types.node(pt).kind == TyKind.Adt) {
                 // `self: Rc<Self>`: the object type is the callee's `Self`, not the pointee.
                 const selfArgs = try ensureTraitCallSelfArg(
-                  env.a, mc.defId, rawEffArgs, arg0Ty, env.types, env.traitEnv
+                  env.a, calleeDef, rawEffArgs, arg0Ty, env.types, env.traitEnv
                 )
                 const sa = env.types.genericArgsSlice(selfArgs)
                 if (sa.len >= 1usize && sa[0].kind == GenericArgKind.TypeArg) { pt = sa[0].ty }
@@ -6958,10 +7028,10 @@ fn emitCallTerminator(
                 const preds = env.types.predListSlice(env.types.node(pt).preds)
                 for (var pi: usize = 0; pi < preds.len; pi++) {
                   if (preds[pi].kind != ExistentialPredKind.Trait) { continue }
-                  if let .Some(slotI) = findVtableSlotIndex(env, preds[pi].defId, preds[pi].args, mc.defId) {
+                  if let .Some(slotI) = findVtableSlotIndex(env, preds[pi].defId, preds[pi].args, calleeDef) {
                     isVtableDispatch = true
                     vtableSlotIdx = slotI
-                    passCallerLoc = !wasFnTraitCall && declaredTrackCaller(env.mono, mc.defId)
+                    passCallerLoc = !wasFnTraitCall && declaredTrackCaller(env.mono, calleeDef)
                     break
                   }
                 }
@@ -6970,12 +7040,12 @@ fn emitCallTerminator(
           }
         }
 
-        if (!isVtableDispatch && mc.defId.isValid()) {
+        if (!isVtableDispatch && calleeDef.isValid()) {
           const effArgs = try ensureTraitCallSelfArg(
-            env.a, mc.defId, rawEffArgs, arg0Ty, env.types, env.traitEnv
+            env.a, calleeDef, rawEffArgs, arg0Ty, env.types, env.traitEnv
           )
           const resolved = try resolveConcreteCall(
-            env.a, mc.defId, effArgs, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
+            env.a, calleeDef, effArgs, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
           )
           if let .Some(mId) = env.mono.lookupInstance(resolved.kind, resolved.defId, resolved.args, resolved.selfTy) {
             const inst = env.mono.instance(mId)
@@ -7018,6 +7088,10 @@ fn emitCallTerminator(
             if let .Some(ctor) = findCtorTargetInfo(env.traitEnv, resolved.defId) {
               return emitCtorCall(env, ctx, body, ctor, wasFnTraitCall, rawArgs, destPlace, targetBb)
             }
+            if (wasFnTraitCall && resolved.selfTy != NO_TY && env.types.node(resolved.selfTy).kind == TyKind.FnPtr) {
+              receiverIsFnPtr = true
+              calleeAbi = env.types.node(resolved.selfTy).abi
+            }
             if let .Some(fsig) = env.traitEnv.getFn(resolved.defId) {
               if let .Some(trDefId) = findDynamicTraitForMethod(env.traitEnv, resolved.defId) {
                 if (try tryLowerBuiltinTraitCall(env, ctx, body, trDefId, fsig.name, rawArgs, destPlace, targetBb)) {
@@ -7050,6 +7124,14 @@ fn emitCallTerminator(
           fov.ty = try env.types.mkRef(REGION_ERASED, fov.ty, Mutability.Mut)
           fov.repr = try computeTypeReprEnv(env, fov.ty)
           fov.pv = PairVals { .v0 = dynRes.addr, .v1 = dynRes.meta }
+        }
+        // `&F` and `&mut F` are callable as `F` is.
+        while (fov.ty != innermostRef(env.types, fov.ty)) {
+          const inner = env.types.node(fov.ty).inner
+          const innerRepr = try computeTypeReprEnv(env, inner)
+          fov = OperandVal {
+            .pv = try loadPairFromAddr(&mut ctx.f, &innerRepr, fov.pv.v0, false), .repr = innerRepr, .ty = inner
+          }
         }
         const fnN = *env.types.node(fov.ty)
         var isClosureVal = fnN.kind == TyKind.Closure
@@ -7321,6 +7403,18 @@ fn emitCallTerminator(
     }
   }
 
+  if (peelReceiver && argTys.len() >= 1usize) {
+    const refTy = innermostRef(env.types, argTys.asSlice()[0])
+    while (argTys.asSlice()[0] != refTy) {
+      const inner = env.types.node(argTys.asSlice()[0]).inner
+      const innerRepr = try computeTypeReprEnv(env, inner)
+      const at = argPairs.asSlice()[0].v0
+      argPairs.asMutSlice()[0] = try loadPairFromAddr(&mut ctx.f, &innerRepr, at, false)
+      argReprs.asMutSlice()[0] = innerRepr
+      argTys.asMutSlice()[0] = inner
+    }
+  }
+
   // If `FnOnce::call_once` invokes a `Fn`/`FnMut` closure whose body expects `&Closure`/`&mut Closure`,
   // materialize the moved closure value into a stack slot (or aligned pointer for ZST) and pass its address.
   if (wasFnTraitCall && isDirect && calleeEnvParamTy != NO_TY && env.types.node(calleeEnvParamTy).kind == TyKind.Ref
@@ -7346,9 +7440,9 @@ fn emitCallTerminator(
   }
 
   // Unpack tuple arguments for `Fn`/`FnMut`/`FnOnce` calls (including 0-arg `()` and 1-arg `(x,)` closures!)
-  if ((isDirect || (isVtableDispatch && wasFnTraitCall)) && rawArgs.len == 2usize && argTys.len() == 2usize && env.types.node(argTys.asSlice()[1]).kind == TyKind.Tuple) {
+  if ((isDirect || receiverIsFnPtr || (isVtableDispatch && wasFnTraitCall)) && rawArgs.len == 2usize && argTys.len() == 2usize && env.types.node(argTys.asSlice()[1]).kind == TyKind.Tuple) {
     const tupTy = argTys.asSlice()[1]
-    const shouldUnpack = isVtableDispatch
+    const shouldUnpack = isVtableDispatch || receiverIsFnPtr
       ? true
       : (wasFnTraitCall
       ? (calleeBodyArgCount != 2u32 || (calleeSecondArgTy != NO_TY && calleeSecondArgTy != tupTy))
@@ -7385,7 +7479,7 @@ fn emitCallTerminator(
 
   // If `Fn`/`FnMut`/`FnOnce` resolved directly to a plain function (`FnDef`, `&FnDef`, `&mut FnDef`),
   // strip the callable receiver (`arg0`) since plain functions have no closure environment parameter.
-  if (wasFnTraitCall && isDirect && !calleeIsClosure && argTys.len() >= 1usize) {
+  if (wasFnTraitCall && (isDirect || receiverIsFnPtr) && !calleeIsClosure && argTys.len() >= 1usize) {
     var chkTy = argTys.asSlice()[0]
     var peelD = 0u32
     while (chkTy != NO_TY && peelD < 6u32 && env.types.node(chkTy).kind == TyKind.Ref) {
@@ -7393,6 +7487,12 @@ fn emitCallTerminator(
       peelD += 1u32
     }
     if (chkTy != NO_TY && (env.types.node(chkTy).kind == TyKind.FnDef || env.types.node(chkTy).kind == TyKind.FnPtr)) {
+      if (receiverIsFnPtr) {
+        indirectFnAddr = argPairs.asSlice()[0].v0
+        for (var di: u32 = 0u32; di < peelD; di++) {
+          indirectFnAddr = try ctx.f.load(ctx.ptrKind, indirectFnAddr, 0u64, @cast<usize>(ctx.ptrBytes))
+        }
+      }
       const rem = argPairs.len() - 1usize
       for (var ri: usize = 0; ri < rem; ri++) {
         const nextP = argPairs.asSlice()[ri + 1usize]
@@ -9373,7 +9473,8 @@ fn emitVtableDataObject(
   vt: &VtableInstance,
 ) -> Result<DataObject, AllocError> {
   const pb = @cast<usize>(env.ptrBytes)
-  const slotCount = 3usize + vt.methodMonoIds.len()
+  const supers = vt.superVtableIds.asSlice()
+  const slotCount = 3usize + vt.methodMonoIds.len() + supers.len
   const totalBytes = slotCount * pb
   var img = try ByteBuf.withCapacity(env.a, totalBytes)
   for (var i: usize = 0; i < totalBytes; i++) { try img.push(0u8) }
@@ -9395,6 +9496,10 @@ fn emitVtableDataObject(
       }
       try ptrs.push(try DataPointer.make(env.a, (3usize + mi) * pb, mSym.asBytes(), 0u64, pb, 0u32))
     }
+  }
+  for (var i: usize = 0; i < supers.len; i++) {
+    const sym = env.mono.vtable(supers[i]).symbol.asBytes()
+    try ptrs.push(try DataPointer.make(env.a, (3 + mIds.len + i) * pb, sym, 0u64, pb, 0u32))
   }
   const isRoVt = ptrs.isEmpty()
   return .Ok(DataObject {
@@ -10125,7 +10230,7 @@ pub fn lowerMonoCrateToCodegenUnits(
       if (inst.isForeign || inst.isIntrinsic) { continue }
       env.curSymbol = inst.symbol.asBytes()
       match inst.kind {
-        MonoItemKind.Fn | MonoItemKind.CloneShim => {
+        MonoItemKind.Fn | MonoItemKind.CloneShim | MonoItemKind.CallShim => {
           if let .Some(body) = mono.bodyAt(mir, externMir, inst) {
             const lf = try lowerMonoFnInstance(&mut env, inst, body)
             try unit.functions.push(lf)
