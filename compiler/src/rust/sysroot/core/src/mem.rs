@@ -440,3 +440,29 @@ impl<T> MaybeUninit<T> {
         unsafe { Self::slice_assume_init_mut(this) }
     }
 }
+
+/// The offset of a field from the start of its type, in bytes.
+#[cfg(silk_rustc)]
+pub macro offset_of {
+    ($Container:ty, $($field:tt).+ $(,)?) => {
+        {
+            let base = $crate::mem::MaybeUninit::<$Container>::uninit();
+            let base = base.as_ptr();
+            #[allow(unused_unsafe)]
+            unsafe {
+                (&raw const (*base).$($field).+ as *const u8).offset_from(base as *const u8) as usize
+            }
+        }
+    },
+    // Fields such as `0. 1`, which the lexer cuts differently.
+    ($Container:ty, $($field:tt)+) => {
+        {
+            let base = $crate::mem::MaybeUninit::<$Container>::uninit();
+            let base = base.as_ptr();
+            #[allow(unused_unsafe)]
+            unsafe {
+                (&raw const (*base).$($field)+ as *const u8).offset_from(base as *const u8) as usize
+            }
+        }
+    },
+}
