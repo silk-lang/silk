@@ -42,8 +42,10 @@ import lang.stmt {
   StmtKind,
   TypedBody,
 }
+import lang.lifetimes { isNamed }
 import lang.type {
   ALL_PARAMS,
+  LIFETIME_STATIC,
   TagKind,
   TypeArena,
   TypeId,
@@ -70,6 +72,7 @@ import lang.typed_tree {
   captureFrame,
 }
 import semantic.ctarget { CTarget }
+import std.collections.slice { sort }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -523,7 +526,6 @@ fn containsPlace(places: &[u32], place: u32) -> bool {
 }
 
 struct LabelTarget {
-  labelId: u32,
   blockId: u32,
   defined: bool,
   scope: ScopeSnapshot,
@@ -620,6 +622,7 @@ owned struct BodyCfgLowerer {
   /// The places of `addEnvironment`.
   environments: Vec<u32>,
   loopStack: Vec<LoopTarget>,
+  /// By label id, `NO_BLOCK` for one not seen yet.
   labels: Vec<LabelTarget>,
   gotos: Vec<GotoSite>,
   keptScopes: Vec<u32>,
@@ -747,29 +750,26 @@ impl BodyCfgLowerer {
       var pid = self.scopeLocals.asSlice()[i]
       _ = try self.cfg.emitStorageDead(self.curBlock, pid, span)
     }
+    if (targetDepth == 0) {
+      // Every lent capture has to be whole again where the body ends.
+      for (var k: usize = 0; k < self.cfg.lentPlaces.len(); k++) {
+        const lent = self.cfg.lentPlaces.asSlice()[k]
+        _ = try self.cfg.emitReturn(self.curBlock, BorrowOpKind.Return, lent, span)
+      }
+    }
     return .Ok(true)
   }
 
-  fn findLabel(self: &Self, labelId: u32) -> Option<usize> {
-    const labels = self.labels.asSlice()
-    for (var i: usize = 0; i < labels.len; i++) {
-      if (labels[i].labelId == labelId) { return .Some(i) }
-    }
-    return .None
-  }
-
   fn getOrMakeLabelBlock(self: &mut Self, labelId: u32) -> Result<u32, AllocError> {
-    if let .Some(at) = self.findLabel(labelId) { return .Ok(self.labels.asSlice()[at].blockId) }
-    var blk = try self.cfg.newBlock()
-    try self.labels.push(
-      LabelTarget {
-      .labelId = labelId,
-      .blockId = blk,
-      .defined = false,
-      .scope = {},
-      .span = Span.empty(),
+    while (self.labels.len() <= labelId) {
+      try self.labels.push(LabelTarget {
+        .blockId = NO_BLOCK, .defined = false, .scope = {}, .span = Span.empty(),
+      })
     }
-    )
+    const known = self.labels.asSlice()[labelId].blockId
+    if (known != NO_BLOCK) { return .Ok(known) }
+    const blk = try self.cfg.newBlock()
+    self.labels.asMutSlice()[labelId].blockId = blk
     return .Ok(blk)
   }
 
@@ -785,7 +785,7 @@ impl BodyCfgLowerer {
   fn endGotoScopes(self: &mut Self) -> Result<bool, AllocError> {
     for (var i: usize = 0; i < self.gotos.len(); i++) {
       const from = self.gotos.asSlice()[i]
-      const to = match self.findLabel(from.labelId) { .Some(at) => self.labels.asSlice()[at], .None => { continue } }
+      const to = self.labels.asSlice()[from.labelId]
       if (!to.defined) { continue }
       const kept = self.keptScopes.asSlice()
       const left = kept[from.scope.start..from.scope.start + from.scope.len]
@@ -1098,6 +1098,68 @@ impl BodyCfgLowerer {
     }
     try self.scopeLocals.push(tmp)
     return .Ok(tmp)
+  }
+
+  /// Whether a value of type `ty` can hold a borrow, so that the temporaries it was made from must
+  /// outlive it.
+  fn mayCarryLoan(self: &mut Self, ty: TypeId, types: &TypeArena) -> Result<bool, AllocError> {
+    if (!ty.isValid() || types.isScalarType(ty)) { return .Ok(false) }
+    if (types.isPointer(ty)) { return .Ok(true) }
+    const facts = &mut self.bodies.facts
+    const held = try facts.of(types, ty)
+    for (var i: u32 = 0; i < held.len; i++) { if (!facts.positions.asSlice()[held.at + i].isInert) { return .Ok(true) } }
+    return facts.holdsSlice(types, ty)
+  }
+
+  /// Whether one of the calls from `first` on may leave an argument in another one or in a closure.
+  fn mayHaveStored(self: &mut Self, first: usize, types: &TypeArena) -> Result<bool, AllocError> {
+    const facts = &mut self.bodies.facts
+    const calls = self.cfg.calls.asSlice()
+    for (var c = first; c < calls.len; c++) {
+      if (!calls[c].fnTy.isValid()) { continue }
+      const params = types.node(calls[c].fnTy).params.asSlice()
+      for (var i: usize = 0; i < params.len; i++) {
+        const own = try facts.of(types, params[i])
+        for (var k: u32 = 0; k < own.len; k++) {
+          const target = facts.positions.asSlice()[own.at + k]
+          if (!isNamed(target.name) || target.name == LIFETIME_STATIC) { continue }
+          if (calls[c].kind == CallKind.Closure) { return .Ok(true) }
+          for (var o: usize = 0; o < params.len && target.exclusive; o++) {
+            const other = o == i ? Range { 0, 0 } : try facts.of(types, params[o])
+            for (var m: u32 = 0; m < other.len; m++) {
+              if (facts.positions.asSlice()[other.at + m].name == target.name) { return .Ok(true) }
+            }
+          }
+        }
+      }
+    }
+    return .Ok(false)
+  }
+
+  /// Ends the temporaries made since there were `made` places if the value of `exprId` cannot carry
+  /// a loan of them, and no call since the first `calls` may have stored one.
+  fn endTemporaries(
+    self: &mut Self, exprId: u32, result: u32, made: usize, calls: usize, body: &TypedBody, types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var at = self.scopeLocals.len()
+    if (at == 0 || self.scopeLocals.asSlice()[at - 1] < made || self.terminated) { return .Ok(result) }
+    const ex = body.typed.exprRef(exprId)
+    if (try self.mayCarryLoan(ex.ty, types)) { return .Ok(result) }
+    if (try self.mayHaveStored(calls, types)) { return .Ok(result) }
+    var ended = false
+    for (; at > 0 && self.scopeLocals.asSlice()[at - 1] >= made; at--) {
+      const place = self.scopeLocals.asSlice()[at - 1]
+      // The block owns the environments of its closures.
+      if (!self.cfg.places.asSlice()[place].isTemporary) { continue }
+      _ = try self.cfg.emitStorageDead(self.curBlock, place, ex.span)
+      const locals = self.scopeLocals.asMutSlice()
+      for (var i = at; i < locals.len; i++) { locals[i - 1] = locals[i] }
+      _ = self.scopeLocals.pop()
+      ended = true
+    }
+    if (!ended) { return .Ok(result) }
+    try self.cfg.endedTemporaries.push(exprId)
+    return .Ok(NO_PLACE)
   }
 
   /// The value of a `return` or a block. A `&mut` that is stored behind a reference is reborrowed,
@@ -2101,30 +2163,33 @@ impl BodyCfgLowerer {
   fn lowerVtableArgs(
     self: &mut Self, places: &mut Vec<u32>, fnTy: TypeId, start: u32, count: u32, body: &TypedBody, types: &TypeArena,
   ) -> Result<bool, AllocError> {
+    var hasReserved = false
     for (var i: u32 = 0; i < count; i++) {
       var paramTy = TypeId.invalid()
       if (fnTy.isValid()) {
         const params = types.node(fnTy).params.asSlice()
         if (i + 1 < params.len) { paramTy = params[i + 1] }
       }
-      try places.push(try self.lowerArg(body.typed.callArgs.asSlice()[start + i], paramTy, body, types))
+      const id = body.typed.callArgs.asSlice()[start + i]
+      const reserved = i + 1 < count ? try self.reserveArgument(id, &mut hasReserved, body, types) : NO_PLACE
+      try places.push(reserved == NO_PLACE ? try self.lowerArg(id, paramTy, body, types) : reserved)
     }
-    return .Ok(true)
+    return .Ok(hasReserved)
   }
 
   /// Calls the function of the type `fnTy` for the expression `ex`. Returns the place of its result.
   fn emitCall(
-    self: &mut Self, fnTy: TypeId, kind: CallKind, reserved: u32, args: &[u32], ex: &TypedExpr, types: &TypeArena,
+    self: &mut Self, fnTy: TypeId, kind: CallKind, hasReserved: bool, args: &[u32], ex: &TypedExpr, types: &TypeArena,
   ) -> Result<u32, AllocError> {
     const result = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe) ? try self.makeTempPlace(true) : NO_PLACE
     self.cfg.setTy(result, ex.ty)
-    _ = try self.cfg.emitCall(self.curBlock, result, CallInfo { .fnTy = fnTy, .kind = kind, .reserved = reserved }, args, ex.span)
+    _ = try self.cfg.emitCall(self.curBlock, result, CallInfo { .fnTy = fnTy, .kind = kind, .hasReserved = hasReserved }, args, ex.span)
     return .Ok(result)
   }
 
-  fn emitVtableCall(self: &mut Self, fnPtrTy: TypeId, args: &[u32], ex: &TypedExpr, types: &TypeArena) -> Result<u32, AllocError> {
+  fn emitVtableCall(self: &mut Self, fnPtrTy: TypeId, hasReserved: bool, args: &[u32], ex: &TypedExpr, types: &TypeArena) -> Result<u32, AllocError> {
     if (self.terminated) { return .Ok(NO_PLACE) }
-    return self.emitCall(functionOf(types, fnPtrTy), CallKind.Function, ~0u32, args, ex, types)
+    return self.emitCall(functionOf(types, fnPtrTy), CallKind.Function, hasReserved, args, ex, types)
   }
 
   fn lowerExprDynCall(
@@ -2150,8 +2215,8 @@ impl BodyCfgLowerer {
     }
     var args = Vec<u32>.new(self.alloc)
     try args.push(receiver)
-    _ = try self.lowerVtableArgs(&mut args, fnTy, dc.argsStart, dc.argCount, body, types)
-    return self.emitVtableCall(dc.fnPtrTy, args.asSlice(), ex, types)
+    const hasReserved = try self.lowerVtableArgs(&mut args, fnTy, dc.argsStart, dc.argCount, body, types)
+    return self.emitVtableCall(dc.fnPtrTy, hasReserved, args.asSlice(), ex, types)
   }
 
   fn tryLowerPartialBorrowArg(
@@ -2214,6 +2279,26 @@ impl BodyCfgLowerer {
     return .Ok(NO_PLACE)
   }
 
+  /// Borrows `x` in an argument `&mut x` that others follow. They may still read `x`, as in
+  /// `v.push(v.len())`, since the exclusive borrow starts with the call.
+  fn reserveArgument(
+    self: &mut Self, exprId: u32, hasReserved: &mut bool, body: &TypedBody, types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    // A named lifetime on the parameter puts a conversion around the borrow.
+    while (ex.kind == ExprKind.Cast && ex.lhs != NO_EXPR && types.isMutRef(ex.ty) && refFieldMaskOf(types, ex.ty) == 0) {
+      ex = body.typed.exprRef(ex.lhs)
+    }
+    if (ex.kind != ExprKind.UnaryOp || ex.unaryOp != UnaryOpKind.BorrowMut) { return .Ok(NO_PLACE) }
+    const place = try self.lowerPlaceExpr(ex.lhs, body, types)
+    if (place == NO_PLACE) { return .Ok(NO_PLACE) }
+    const tmp = try self.makeTempPlace(true)
+    self.cfg.setTy(tmp, ex.ty)
+    _ = try self.cfg.emitBorrow(self.curBlock, tmp, place, LoanKind.TwoPhase, ex.span)
+    *hasReserved = true
+    return .Ok(tmp)
+  }
+
   fn lowerExprCall(
     self: &mut Self,
     exprId: u32,
@@ -2227,7 +2312,7 @@ impl BodyCfgLowerer {
     const hasFnParams = calleeFnTy.isValid()
     var callArgs = body.typed.callArgs.asSlice()
     var argPlaces = Vec<u32>.new(self.alloc)
-    var activated: u32 = ~0u32
+    var hasReserved = false
     var ai: u32 = 0
     while (ai < ex.extra) {
       var aExprId = callArgs[@cast<usize>(ex.rhs + ai)]
@@ -2250,21 +2335,10 @@ impl BodyCfgLowerer {
           handled = true
         }
       }
-      // Two-phase borrow for arg 0 `&mut recv` when more arguments follow (`v.push(v.len())`)!
-      if (
-        !handled
-        && ai == 0
-        && ex.extra > 1
-        && aEx.kind == ExprKind.UnaryOp
-        && aEx.unaryOp == UnaryOpKind.BorrowMut
-      ) {
-        var targetP = try self.lowerPlaceExpr(aEx.lhs, body, types)
-        if (targetP != NO_PLACE) {
-          var tmp = try self.makeTempPlace(true)
-          self.cfg.setTy(tmp, aEx.ty)
-          _ = try self.cfg.emitBorrow(self.curBlock, tmp, targetP, LoanKind.TwoPhase, aEx.span)
-          try argPlaces.push(tmp)
-          activated = 0
+      if (!handled && ai + 1 < ex.extra) {
+        const reserved = try self.reserveArgument(aExprId, &mut hasReserved, body, types)
+        if (reserved != NO_PLACE) {
+          try argPlaces.push(reserved)
           handled = true
         }
       }
@@ -2292,7 +2366,7 @@ impl BodyCfgLowerer {
         if (receiver != NO_PLACE) {
           const recv = try self.reborrow(receiver, aEx.ty, LoanKind.TwoPhase, aEx.span, types)
           try argPlaces.push(recv)
-          activated = 0
+          hasReserved = true
           handled = true
         }
       }
@@ -2307,11 +2381,11 @@ impl BodyCfgLowerer {
       return .Ok(NO_PLACE)
     }
     if (callee == NO_PLACE || !hasFnParams || types.node(calleeFnTy).lifetimeArgs.isEmpty()) {
-      return self.emitCall(calleeFnTy, CallKind.Function, activated, argPlaces.asSlice(), ex, types)
+      return self.emitCall(calleeFnTy, CallKind.Function, hasReserved, argPlaces.asSlice(), ex, types)
     }
     // The pointer brings the outer lifetimes of its type.
     try argPlaces.push(callee)
-    return self.emitCall(calleeFnTy, CallKind.Pointer, activated, argPlaces.asSlice(), ex, types)
+    return self.emitCall(calleeFnTy, CallKind.Pointer, hasReserved, argPlaces.asSlice(), ex, types)
   }
 
   fn lowerExprClosurePack(
@@ -2364,6 +2438,7 @@ impl BodyCfgLowerer {
     var callArgs = body.typed.callArgs.asSlice()
     var ccFnU = stripTypeWrappers(types, cc.logicalFnTy)
     var hasCcParams = ccFnU.isValid() && types.node(ccFnU).kind == TypeKind.Function
+    var hasReserved = false
     var ai: u32 = 0
     while (ai < cc.argCount) {
       var pTy = TypeId.invalid()
@@ -2373,7 +2448,9 @@ impl BodyCfgLowerer {
           pTy = ps[@cast<usize>(ai)]
         }
       }
-      var ap = try self.lowerArg(callArgs[@cast<usize>(cc.argsStart + ai)], pTy, body, types)
+      const argId = callArgs[@cast<usize>(cc.argsStart + ai)]
+      var ap = ai + 1 < cc.argCount ? try self.reserveArgument(argId, &mut hasReserved, body, types) : NO_PLACE
+      if (ap == NO_PLACE) { ap = try self.lowerArg(argId, pTy, body, types) }
       try argPlaces.push(ap)
       ai = ai + 1
     }
@@ -2382,8 +2459,7 @@ impl BodyCfgLowerer {
     }
     try argPlaces.push(reserved)
     try argPlaces.push(callee)
-    const activated = reserved != NO_PLACE && cc.argCount > 0 ? cc.argCount : ~0u32
-    return self.emitCall(functionOf(types, cc.logicalFnTy), CallKind.Closure, activated, argPlaces.asSlice(), ex, types)
+    return self.emitCall(functionOf(types, cc.logicalFnTy), CallKind.Closure, hasReserved || reserved != NO_PLACE, argPlaces.asSlice(), ex, types)
   }
 
   fn lowerExprClosureAlloc(
@@ -2454,7 +2530,7 @@ impl BodyCfgLowerer {
   fn noteThunkStores(self: &mut Self, th: &EffectThunkRecord, args: &[u32], types: &TypeArena) -> Result<bool, AllocError> {
     if (self.terminated || args.len < 2) { return .Ok(true) }
     const call = CallInfo {
-      .fnTy = functionOf(types, th.calleeTy), .kind = CallKind.Function, .reserved = ~0u32
+      .fnTy = functionOf(types, th.calleeTy), .kind = CallKind.Function, .hasReserved = false
     }
     _ = try self.cfg.emitCall(self.curBlock, NO_PLACE, call, args, th.span)
     return .Ok(true)
@@ -2595,7 +2671,7 @@ impl BodyCfgLowerer {
     var er = body.typed.getEffectRun(ex.lhs)
     var argPlaces = Vec<u32>.new(self.alloc)
     const failHolds = er.propagatesErr && typeNeedsBorrowCheck(types, er.errTy, self.strictUnsafe)
-    var call = CallInfo { .fnTy = TypeId.invalid(), .kind = CallKind.Effect, .reserved = ~0u32 }
+    var call = CallInfo { .fnTy = TypeId.invalid(), .kind = CallKind.Effect, .hasReserved = false }
     if (er.isDirectCall) {
       var callee = body.typed.exprRef(body.typed.exprRef(er.operandId).lhs)
       call.fnTy = functionOf(types, callee.ty)
@@ -2841,12 +2917,12 @@ impl BodyCfgLowerer {
     // The arguments come first, so that they can use the service too.
     var args = Vec<u32>.new(self.alloc)
     try args.push(NO_PLACE)
-    _ = try self.lowerVtableArgs(&mut args, fnTy, sg.argsStart, sg.argCount, body, types)
+    const hasReserved = try self.lowerVtableArgs(&mut args, fnTy, sg.argsStart, sg.argCount, body, types)
     if (self.terminated) { return .Ok(NO_PLACE) }
     args.asMutSlice()[0] = try self.reborrow(
       provider, sg.dynTy, isMut && !takesShared ? LoanKind.Mut : LoanKind.Shared, ex.span, types
     )
-    return self.emitVtableCall(sg.fnPtrTy, args.asSlice(), ex, types)
+    return self.emitVtableCall(sg.fnPtrTy, hasReserved, args.asSlice(), ex, types)
   }
 
   /// The provider of an ambient interface is global, so only the arguments matter.
@@ -2860,8 +2936,8 @@ impl BodyCfgLowerer {
     const ac = body.typed.getAmbientCall(ex.lhs)
     var args = Vec<u32>.new(self.alloc)
     try args.push(NO_PLACE)
-    _ = try self.lowerVtableArgs(&mut args, functionOf(types, ac.fnPtrTy), ac.argsStart, ac.argCount, body, types)
-    return self.emitVtableCall(ac.fnPtrTy, args.asSlice(), ex, types)
+    const hasReserved = try self.lowerVtableArgs(&mut args, functionOf(types, ac.fnPtrTy), ac.argsStart, ac.argCount, body, types)
+    return self.emitVtableCall(ac.fnPtrTy, hasReserved, args.asSlice(), ex, types)
   }
 
   /// `@vaStart` and `@vaCopy` give their first argument its value.
@@ -2939,6 +3015,8 @@ impl BodyCfgLowerer {
       return .Ok(NO_PLACE)
     }
     const kind = body.typed.exprs.asSlice()[@cast<usize>(exprId)].kind
+    const made = self.cfg.places.len()
+    const calls = self.cfg.calls.len()
     match kind {
       ExprKind.DeclRef => {
         return self.lowerExprDeclRef(exprId, body, types)
@@ -2948,16 +3026,20 @@ impl BodyCfgLowerer {
         return self.lowerExprCaptureRef(exprId, body, types)
       },
       ExprKind.MemberAccess => {
-        return self.lowerExprMemberAccess(exprId, body, types)
+        const value = try self.lowerExprMemberAccess(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.Subscript => {
-        return self.lowerExprSubscript(exprId, body, types)
+        const value = try self.lowerExprSubscript(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.UnaryOp => {
-        return self.lowerExprUnaryOp(exprId, body, types)
+        const value = try self.lowerExprUnaryOp(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.BinaryOp => {
-        return self.lowerExprBinaryOp(exprId, body, types)
+        const value = try self.lowerExprBinaryOp(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.Conditional => {
         return self.lowerExprConditional(exprId, body, types)
@@ -2975,16 +3057,19 @@ impl BodyCfgLowerer {
         return self.lowerExprDynPack(exprId, body, types)
       },
       ExprKind.DynCall => {
-        return self.lowerExprDynCall(exprId, body, types)
+        const value = try self.lowerExprDynCall(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.Call => {
-        return self.lowerExprCall(exprId, body, types)
+        const value = try self.lowerExprCall(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.ClosurePack => {
         return self.lowerExprClosurePack(exprId, body, types)
       },
       ExprKind.ClosureCall => {
-        return self.lowerExprClosureCall(exprId, body, types)
+        const value = try self.lowerExprClosureCall(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.ClosureAlloc => {
         return self.lowerExprClosureAlloc(exprId, body, types)
@@ -2999,7 +3084,8 @@ impl BodyCfgLowerer {
         return self.lowerExprEffectComb(exprId, body, types)
       },
       ExprKind.EffectRun => {
-        return self.lowerExprEffectRun(exprId, body, types)
+        const value = try self.lowerExprEffectRun(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.EffectFail => {
         return self.lowerExprEffectFail(exprId, body, types)
@@ -3008,10 +3094,12 @@ impl BodyCfgLowerer {
         return self.lowerExprEffectInterrupt(exprId, body)
       },
       ExprKind.Match => {
-        return self.lowerExprMatch(exprId, body, types)
+        const value = try self.lowerExprMatch(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.Try => {
-        return self.lowerExprTry(exprId, body, types)
+        const value = try self.lowerExprTry(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.CompoundLit => {
         return self.lowerExprCompoundLit(exprId, body, types)
@@ -3027,7 +3115,8 @@ impl BodyCfgLowerer {
         return self.lowerExprServiceGet(exprId, body, types)
       },
       ExprKind.AmbientCall => {
-        return self.lowerExprAmbientCall(exprId, body, types)
+        const value = try self.lowerExprAmbientCall(exprId, body, types)
+        return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.InitVariant => {
         return self.lowerExprInitVariant(exprId, body, types)
@@ -3701,8 +3790,9 @@ impl BodyCfgLowerer {
     var exitBlk = try self.cfg.newBlock()
     var cases = body.switchCases.asSlice()
     var hasDef = false
-    var ci: usize = 0
-    while (ci < cases.len) {
+    const sw = &body.switches.asSlice()[st.switchIdx]
+    var ci = sw.firstCase
+    while (ci < sw.endCase) {
       if (cases[ci].switchIdx == st.switchIdx) {
         var cBlk = try self.getOrMakeLabelBlock(cases[ci].labelId)
         _ = try self.cfg.addEdge(dispBlk, cBlk)
@@ -3823,12 +3913,10 @@ impl BodyCfgLowerer {
         var lblBlk = try self.getOrMakeLabelBlock(st.labelId)
         if (st.kind == StmtKind.Label) {
           const scope = try self.keepScope()
-          if let .Some(at) = self.findLabel(st.labelId) {
-            const label = &mut self.labels.asMutSlice()[at]
-            label.defined = true
-            label.scope = scope
-            label.span = st.span
-          }
+          const label = &mut self.labels.asMutSlice()[st.labelId]
+          label.defined = true
+          label.scope = scope
+          label.span = st.span
         }
         if (!self.terminated) {
           _ = try self.cfg.addEdge(self.curBlock, lblBlk)
@@ -3934,13 +4022,21 @@ impl BodyCfgLowerer {
   }
 
   /// Gives each capture its place. The body owns those in `given`, like parameters.
-  fn addCaptures(self: &mut Self, captures: &[LambdaCapture], given: u64, span: Span, body: &TypedBody, types: &TypeArena) -> Result<bool, AllocError> {
+  fn addCaptures(self: &mut Self, captures: &[LambdaCapture], given: u64, lent: u64, span: Span, body: &TypedBody, types: &TypeArena) -> Result<bool, AllocError> {
     for (var i: u32 = 0; i < captures.len; i++) {
       const ty = captures[i].outerTy
       if (i < 64 && (given & bit64(i)) != 0) {
         const decl = self.frame | i
         _ = try self.addNestedParam(decl, ty, ty, i, true, span, body, types)
         const place = try self.resolveLocalPlace(decl, ty, body, types)
+        try self.capturePlaces.push(place)
+        continue
+      }
+      if (i < 64 && (lent & bit64(i)) != 0) {
+        const decl = self.frame | i
+        const place = try self.resolveLocalPlace(decl, ty, body, types)
+        self.cfg.places.asMutSlice()[place].isParam = true
+        try self.cfg.lentPlaces.push(place)
         try self.capturePlaces.push(place)
         continue
       }
@@ -3958,6 +4054,17 @@ impl BodyCfgLowerer {
       try self.capturePlaces.push(place)
     }
     return .Ok(true)
+  }
+
+  /// Those of `moved` that a body that can run again may move out and put back, since nothing in
+  /// them can be a borrow.
+  fn lendable(self: &mut Self, moved: u64, captures: &[LambdaCapture], types: &TypeArena) -> Result<u64, AllocError> {
+    var lent = 0u64
+    for (var i: usize = 0; i < captures.len && i < 64; i++) {
+      const bit = bit64(@cast<u32>(i))
+      if ((moved & bit) != 0 && !try self.mayCarryLoan(captures[i].outerTy, types)) { lent |= bit }
+    }
+    return .Ok(lent)
   }
 
   /// The captures that this body moves out of its environment.
@@ -3982,10 +4089,12 @@ impl BodyCfgLowerer {
 
   /// Finds the captures that this body changes. The borrow of one of them, like that of one in the
   /// environment, ends with the call.
-  fn captureUses(self: &mut Self, captures: &[LambdaCapture]) -> Result<Vec<CaptureUse>, AllocError> {
+  /// Those in `lent` count as changed.
+  fn captureUses(self: &mut Self, captures: &[LambdaCapture], lent: u64) -> Result<Vec<CaptureUse>, AllocError> {
     var uses = Vec<CaptureUse>.new(self.alloc)
     try uses.pushRepeated(CaptureUse {}, captures.len)
     if (captures.len == 0) { return .Ok(uses) }
+    for (var i: u32 = 0; i < captures.len && i < 64; i++) { uses.asMutSlice()[i].isChanged = (lent & bit64(i)) != 0 }
     const places = self.cfg.places.asSlice()
     const roots = self.capturePlaces.asSlice()
     const blocks = self.cfg.blocks.asSlice()
@@ -4065,10 +4174,11 @@ impl BodyCfgLowerer {
     return .Ok(use)
   }
 
-  /// Lowers the body `n`. One that runs once owns the captures it gives away, which the first
-  /// lowering finds.
+  /// Lowers the body `n`. One that runs once owns the captures it gives away, and one that can run
+  /// again may take them for a while. The first lowering finds them.
   fn lowerNested(self: &mut Self, n: NestedBody, body: &TypedBody, types: &TypeArena) -> Result<NestedUse, AllocError> {
     var given = 0u64
+    var lent = 0u64
     while (true) {
       var inner = try BodyCfgLowerer.make(self.alloc, &self.target, self.strictUnsafe, n.resTy, true)
       inner.frame = n.frame
@@ -4081,14 +4191,17 @@ impl BodyCfgLowerer {
         const sigTy = inner.cfg.signature.isValid() ? types.node(inner.cfg.signature).params.asSlice()[k] : p.ty
         try inner.addNestedParam(p.declId, p.ty, sigTy, @cast<u32>(k), false, p.span, body, types)
       }
-      _ = try inner.addCaptures(n.captures, given, n.span, body, types)
+      _ = try inner.addCaptures(n.captures, given, lent, n.span, body, types)
       _ = try inner.lowerNestedBody(n.bodyExprId, n.bodyStmtNode, n.hasBlockBody, n.span, body, types)
       _ = replace<NestedBodies>(&mut self.bodies, replace<NestedBodies>(&mut inner.bodies, NestedBodies.new(self.alloc)))
       if (n.once && given == 0) {
         given = inner.movedCaptures()
         if (given != 0) { continue }
+      } else if (!n.once && lent == 0) {
+        lent = try self.lendable(inner.movedCaptures(), n.captures, types)
+        if (lent != 0) { continue }
       }
-      var uses = try inner.captureUses(n.captures)
+      var uses = try inner.captureUses(n.captures, lent)
       var loans = NestedLoans.new(self.alloc)
       const result = try solveBorrowCfg(self.alloc, &mut inner.cfg, types, &mut self.bodies.facts, &mut loans, false)
       try self.bodies.results.push(result)
@@ -4295,6 +4408,7 @@ pub fn checkTypedBody(
     try res.findings.pushSlice(part.findings.asSlice())
     try res.dropPlan.addNested(&part.dropPlan)
   }
+  sort<u32>(res.dropPlan.endedTemporaries.asMutSlice())
   _ = replace(&mut res.lambdas, replace(&mut nested.lambdas, Vec<NestedUse>.new(a)))
   _ = replace(&mut res.thunks, replace(&mut nested.thunks, Vec<NestedUse>.new(a)))
   if (!res.dropPlan.hasAnyDrops && ownsTemporaries(body, types)) { res.dropPlan.hasAnyDrops = true }
