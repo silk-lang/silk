@@ -356,12 +356,14 @@ impl FusedIterator for Chars<'_> {}
 
 impl fmt::Debug for Chars<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Chars").field(&self.as_str()).finish()
+        f.write_str("Chars(")?;
+        f.debug_list().entries(self.clone()).finish()?;
+        f.write_str(")")
     }
 }
 
 /// An iterator over the `char`s of a string slice, and their positions.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CharIndices<'a> {
     front_offset: usize,
     iter: Chars<'a>,

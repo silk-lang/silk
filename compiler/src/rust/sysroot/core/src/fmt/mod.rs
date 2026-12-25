@@ -1457,6 +1457,13 @@ impl Debug for ! {
     }
 }
 
+#[cfg(silk_rustc)]
+impl Display for ! {
+    fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
+        match *self {}
+    }
+}
+
 impl Debug for () {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.write_str("()")

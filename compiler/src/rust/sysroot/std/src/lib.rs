@@ -8,8 +8,8 @@ extern crate alloc as alloc_crate;
 
 #[allow(deprecated)]
 pub use core::{
-    any, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future, hash,
-    hint, i128, i16, i32, i64, i8, isize, iter, marker, mem, num, ops, option, ptr, result, u128,
+    any, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future,
+    hint, i128, i16, i32, i64, i8, isize, iter, marker, mem, num, ops, option, primitive, ptr, result, u128,
     u16, u32, u64, u8, usize,
 };
 
@@ -41,6 +41,10 @@ pub mod fmt {
 }
 mod float_math;
 pub mod fs;
+pub mod hash {
+    pub use core::hash::*;
+    pub use crate::collections::hash_map::{DefaultHasher, RandomState};
+}
 pub mod io;
 pub mod net {
     pub use core::net::{

@@ -47,7 +47,7 @@ import rust.mir {
   UnOp,
   UnwindAction,
 }
-import rust.options { RustOptions }
+import rust.options { Edition, RustOptions }
 import rust.resolve as res
 import rust.span { IdentInterner, NO_SYMBOL, SourceMap, Span, SymbolId }
 import rust.token as token
@@ -101,7 +101,6 @@ import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.num { f32ToBits, f64ToBits }
 import std.text as text
-import rust.options { Edition }
 test import rust.parser { parseSourceString }
 test import rust.typeck { typeckCrate }
 test import std.testing {
@@ -2837,6 +2836,9 @@ struct ActiveLocal {
   local: LocalId,
   scope: ScopeId,
   needsDrop: bool,
+  /// Holds the operand of an expression that is not finished: an unwind drops it before the
+  /// temporaries around that expression.
+  isOperand: bool,
 }
 
 struct LoopContext {
@@ -2870,6 +2872,11 @@ owned struct MirCrateState {
   mirCrate: MirCrate,
   symMain: SymbolId,
   kwSelfLower: SymbolId,
+  /// The names of `core::fmt::Arguments` and `ArgumentV1`, through which `format_args!` expands.
+  symArguments: SymbolId,
+  symArgument: SymbolId,
+  /// Whether temporaries of a block's tail expression drop before the block's variables (2024).
+  tailTempsFirst: bool,
 }
 
 /// The resume argument type of coroutine bodies: `*mut Context<'_>`, from `Future::poll`.
@@ -2922,9 +2929,16 @@ owned struct OrBinds {
 owned struct MirBodyBuilder {
   _alloc: AllocRef,
   body: MirBody,
+  /// The call argument being lowered: a `&mut` that it reborrows is two-phase.
+  argExpr: ast.ExprId,
   paramEnvId: u32,
   curBb: BasicBlockId,
   curScope: ScopeId,
+  /// By scope, the scope that temporaries of expressions in it live in: rustc's enclosing
+  /// "terminating" scope.
+  tempScopes: Vec<ScopeId>,
+  /// Expressions whose temporary lives longer (rustc's lifetime extension); `NO_SCOPE` is forever.
+  extendedTemps: HashMap<u32, ScopeId>,
   terminated: bool,
   localMap: HashMap<u32, LocalId>,
   localInited: HashMap<u32, bool>,
@@ -2939,6 +2953,9 @@ owned struct MirBodyBuilder {
   // While lowering a guarded arm's pattern, by-value bindings that move are deferred: the guard
   // sees each through a shared reference (`guardRefs`), and the move happens once it succeeds.
   guardDefer: bool,
+  /// While the patterns of a match with guards are lowered: the places they look at.
+  guardedMatch: bool,
+  testedPlaces: Vec<Place>,
   guardRefs: HashMap<u32, LocalId>,
   guardBinds: Vec<GuardBind>,
   /// The bindings of the pattern that is being tested, as far as it has matched.
@@ -2946,11 +2963,6 @@ owned struct MirBodyBuilder {
   patOrs: Vec<OrBinds>,
   /// Where an arm goes on when its guard fails: another alternative of an or-pattern may match too.
   guardRetry: BasicBlockId,
-  /// The block tails whose temporaries live as long as the variable of a `let`.
-  extendedTails: Vec<ast.ExprId>,
-  /// Operands of the borrows that the value of a constant or static keeps: their temporaries live
-  /// forever.
-  staticOperands: Vec<ast.ExprId>,
 }
 
 fn buildClosureMirBody(
@@ -3035,7 +3047,6 @@ fn patHasByRefBinding(astArena: &ast.AstArena, patId: ast.PatId, depth: u32) -> 
     || patHasByRefBinding(astArena, subPat, depth + 1u32),
     .Paren { inner } => patHasByRefBinding(astArena, inner, depth + 1u32),
     .Box { inner } => patHasByRefBinding(astArena, inner, depth + 1u32),
-    .Ref { inner, .. } => patHasByRefBinding(astArena, inner, depth + 1u32),
     .Tuple { elems } => patListHasByRefBinding(astArena, elems, depth),
     .TupleStruct { elems, .. } => patListHasByRefBinding(astArena, elems, depth),
     .Slice { elems } => patListHasByRefBinding(astArena, elems, depth),
@@ -3076,140 +3087,17 @@ fn isConstElem(astArena: &ast.AstArena, e: ast.ExprId) -> bool {
   return false
 }
 
-fn exprIsLifetimeExtended(
-  astArena: &ast.AstArena,
-  crateRes: &res.ResMap,
-  exprId: ast.ExprId,
-  depth: u32,
-) -> bool {
-  if (exprId == ast.NO_ID || @cast<usize>(exprId) >= astArena.exprs.len() || depth > 16u32) {
-    return false
+fn sameProjection(a: &Projection, b: &Projection) -> bool {
+  return match a {
+    .Deref => Type.isVariant(b, .Deref),
+    .Field { fieldIdx, .. } => match b { .Field { fieldIdx: g, .. } => *fieldIdx == *g, _ => false },
+    .Downcast(v) => match b { .Downcast(w) => *v == *w, _ => false },
+    .ConstantIndex { offset, fromEnd, .. } => match b {
+      .ConstantIndex { offset: o, fromEnd: e, .. } => *offset == *o && *fromEnd == *e,
+      _ => false,
+    },
+    _ => false,
   }
-  const en = astArena.exprs.asSlice()[@cast<usize>(exprId)]
-  match en.kind {
-    .AddrOf { .. } => { return true },
-    .Paren { inner } => { return exprIsLifetimeExtended(astArena, crateRes, inner, depth + 1u32) },
-    .Repeat { elem, .. } => { return exprIsLifetimeExtended(astArena, crateRes, elem, depth + 1u32) },
-    .Tuple { elems } => {
-      const es = astArena.exprList(elems)
-      for (var i: usize = 0; i < es.len; i++) {
-        if (exprIsLifetimeExtended(astArena, crateRes, es[i], depth + 1u32)) {
-          return true
-        }
-      }
-      return false
-    },
-    .Array { elems } => {
-      const es = astArena.exprList(elems)
-      for (var i: usize = 0; i < es.len; i++) {
-        if (exprIsLifetimeExtended(astArena, crateRes, es[i], depth + 1u32)) {
-          return true
-        }
-      }
-      return false
-    },
-    .Struct { fields, rest, .. } => {
-      const fs = astArena.fieldExprList(fields)
-      for (var i: usize = 0; i < fs.len; i++) {
-        const fe = astArena.fieldExprs.asSlice()[@cast<usize>(fs[i])]
-        if (exprIsLifetimeExtended(astArena, crateRes, fe.expr, depth + 1u32)) {
-          return true
-        }
-      }
-      return rest != ast.NO_ID && exprIsLifetimeExtended(astArena, crateRes, rest, depth + 1u32)
-    },
-    .Call { callee, args } => {
-      if let .Def { kind, .. } = crateRes.getExprRes(callee) {
-        if (kind == DefKind.Ctor || kind == DefKind.Variant) {
-          const argIds = astArena.exprList(args)
-          for (var i: usize = 0; i < argIds.len; i++) {
-            if (exprIsLifetimeExtended(astArena, crateRes, argIds[i], depth + 1u32)) {
-              return true
-            }
-          }
-        }
-      }
-      return false
-    },
-    .Block { tail, .. } => {
-      return tail != ast.NO_ID && exprIsLifetimeExtended(astArena, crateRes, tail, depth + 1u32)
-    },
-    .If { thenBranch, elseBranch, .. } => {
-      return exprIsLifetimeExtended(astArena, crateRes, thenBranch, depth + 1u32)
-      || exprIsLifetimeExtended(astArena, crateRes, elseBranch, depth + 1u32)
-    },
-    .Match { arms, .. } => {
-      const armIds = astArena.armList(arms)
-      for (var i: usize = 0; i < armIds.len; i++) {
-        const arm = astArena.arms.asSlice()[@cast<usize>(armIds[i])]
-        if (exprIsLifetimeExtended(astArena, crateRes, arm.body, depth + 1u32)) {
-          return true
-        }
-      }
-      return false
-    },
-    _ => { return false },
-  }
-}
-
-/// Collects the operands of the borrows that `exprId`, the value of a constant, keeps.
-fn collectExtendedOperands(
-  astArena: &ast.AstArena, crateRes: &res.ResMap, exprId: ast.ExprId, out: &mut Vec<ast.ExprId>, depth: u32
-) -> Result<bool, AllocError> {
-  if (exprId == ast.NO_ID || depth > 64u32) { return .Ok(true) }
-  match astArena.exprs.asSlice()[@cast<usize>(exprId)].kind {
-    .AddrOf { expr, .. } => {
-      try out.push(expr)
-      return collectExtendedOperands(astArena, crateRes, expr, out, depth + 1u32)
-    },
-    .Paren { inner } => { return collectExtendedOperands(astArena, crateRes, inner, out, depth + 1u32) },
-    .Cast { expr, .. } => { return collectExtendedOperands(astArena, crateRes, expr, out, depth + 1u32) },
-    .Repeat { elem, .. } => { return collectExtendedOperands(astArena, crateRes, elem, out, depth + 1u32) },
-    .Block { tail, .. } => { return collectExtendedOperands(astArena, crateRes, tail, out, depth + 1u32) },
-    .Tuple { elems } => {
-      const es = astArena.exprList(elems)
-      for (var i: usize = 0; i < es.len; i++) { _ = try collectExtendedOperands(astArena, crateRes, es[i], out, depth + 1u32) }
-    },
-    .Array { elems } => {
-      const es = astArena.exprList(elems)
-      for (var i: usize = 0; i < es.len; i++) { _ = try collectExtendedOperands(astArena, crateRes, es[i], out, depth + 1u32) }
-    },
-    .Struct { fields, .. } => {
-      const fs = astArena.fieldExprList(fields)
-      for (var i: usize = 0; i < fs.len; i++) {
-        _ = try collectExtendedOperands(astArena, crateRes, astArena.fieldExprs.asSlice()[@cast<usize>(fs[i])].expr, out, depth + 1u32)
-      }
-    },
-    .Call { callee, args } => {
-      if let .Def { kind, .. } = crateRes.getExprRes(callee) {
-        if (kind != DefKind.Ctor && kind != DefKind.Variant) { return .Ok(true) }
-        const es = astArena.exprList(args)
-        for (var i: usize = 0; i < es.len; i++) { _ = try collectExtendedOperands(astArena, crateRes, es[i], out, depth + 1u32) }
-      }
-    },
-    .If { thenBranch, elseBranch, .. } => {
-      _ = try collectExtendedOperands(astArena, crateRes, thenBranch, out, depth + 1u32)
-      return collectExtendedOperands(astArena, crateRes, elseBranch, out, depth + 1u32)
-    },
-    .Match { arms, .. } => {
-      const armIds = astArena.armList(arms)
-      for (var i: usize = 0; i < armIds.len; i++) {
-        _ = try collectExtendedOperands(astArena, crateRes, astArena.arms.asSlice()[@cast<usize>(armIds[i])].body, out, depth + 1u32)
-      }
-    },
-    _ => {},
-  }
-  return .Ok(true)
-}
-
-fn isLifetimeExtendedLetInit(
-  astArena: &ast.AstArena,
-  crateRes: &res.ResMap,
-  patId: ast.PatId,
-  initExpr: ast.ExprId,
-) -> bool {
-  return patHasByRefBinding(astArena, patId, 0u32)
-  || exprIsLifetimeExtended(astArena, crateRes, initExpr, 0u32)
 }
 
 impl MirBodyBuilder {
@@ -3229,9 +3117,12 @@ impl MirBodyBuilder {
     return .Ok(MirBodyBuilder {
       ._alloc = a,
       .body = body,
+      .argExpr = ast.NO_ID,
       .paramEnvId = paramEnvId,
       .curBb = curBb,
       .curScope = ROOT_SCOPE,
+      .tempScopes = Vec<ScopeId>.new(a),
+      .extendedTemps = HashMap<u32, ScopeId>.new(a),
       .terminated = false,
       .localMap = HashMap<u32, LocalId>.new(a),
       .localInited = HashMap<u32, bool>.new(a),
@@ -3244,13 +3135,13 @@ impl MirBodyBuilder {
       .captures = Vec<CaptureEntry>.new(a),
       .isConstFn = false,
       .guardDefer = false,
+      .guardedMatch = false,
+      .testedPlaces = Vec<Place>.new(a),
       .guardRefs = HashMap<u32, LocalId>.new(a),
       .guardBinds = Vec<GuardBind>.new(a),
       .patBinds = Vec<PatBind>.new(a),
       .patOrs = Vec<OrBinds>.new(a),
       .guardRetry = NO_BB,
-      .extendedTails = Vec<ast.ExprId>.new(a),
-      .staticOperands = Vec<ast.ExprId>.new(a),
     })
   }
 
@@ -3266,7 +3157,7 @@ impl MirBodyBuilder {
     const nd = try self.activeNeedsDrop(typeck, safe)
     const sc = self.curScope
     try self.emitStmt(StatementKind.StorageLive(id), span)
-    try self.activeLocals.push(ActiveLocal { .local = id, .scope = sc, .needsDrop = nd })
+    try self.activeLocals.push(ActiveLocal { .local = id, .scope = sc, .needsDrop = nd, .isOperand = true })
     return .Ok(id)
   }
 
@@ -3277,50 +3168,146 @@ impl MirBodyBuilder {
     return .Ok(id)
   }
 
-  /// Drops active local `id` here and retires it, leaving the other active locals in place.
-  fn dropActiveLocalNow(self: &mut Self, id: LocalId, span: Span) -> Result<bool, AllocError> {
-    if (self.terminated) {
-      return .Ok(false)
+  /// Schedules the end of the temporary `id` that holds the value of `exprId`, borrowed or matched
+  /// in place, which is that of its temporary scope.
+  fn activatePlaceTemp(self: &mut Self, typeck: &CrateTypeckResult, id: LocalId, exprId: ast.ExprId) -> Result<bool, AllocError> {
+    const target = match self.extendedTemps.get(&exprId) {
+      .Some(s) => *s,
+      .None => self.tempScopeOf(self.curScope),
     }
-    var found = false
-    var al = ActiveLocal { .local = id, .scope = self.curScope, .needsDrop = false }
-    for (var i: usize = 0; i < self.activeLocals.len(); i++) {
-      if (self.activeLocals.asSlice()[i].local == id) {
-        al = self.activeLocals.asSlice()[i]
-        _ = self.activeLocals.remove(i)
-        found = true
-        break
+    if (target == NO_SCOPE) { return .Ok(true) }
+    const nd = try self.activeNeedsDrop(typeck, self.body.locals.asSlice()[@cast<usize>(id)].ty)
+    var at = self.activeLocals.len()
+    while (at > 0usize) {
+      const al = self.activeLocals.asSlice()[at - 1usize]
+      if (al.scope < target || (al.scope == target && !al.isOperand)) { break }
+      at--
+    }
+    try self.activeLocals.insert(at, ActiveLocal { .local = id, .scope = target, .needsDrop = nd, .isOperand = false })
+    return .Ok(true)
+  }
+
+  fn tempScopeOf(self: &Self, scope: ScopeId) -> ScopeId {
+    return @cast<usize>(scope) < self.tempScopes.len() ? self.tempScopes.asSlice()[@cast<usize>(scope)] : scope
+  }
+
+  /// `expr` is an extending expression: what it borrows directly lives in `scope`.
+  fn extendTemps(
+    self: &mut Self, cs: &MirCrateState, astArena: &ast.AstArena, crateRes: &res.ResMap, fnRes: Option<&FnTypeckResult>, expr: ast.ExprId, scope: ScopeId) -> Result<bool, AllocError> {
+    if (expr == ast.NO_ID) { return .Ok(true) }
+    match astArena.exprs.asSlice()[@cast<usize>(expr)].kind {
+      .Paren { inner } => { return self.extendTemps(cs, astArena, crateRes, fnRes, inner, scope) },
+      .Cast { expr: inner2, .. } => { return self.extendTemps(cs, astArena, crateRes, fnRes, inner2, scope) },
+      .AddrOf { expr: sub, .. } => {
+        _ = try self.extendTemps(cs, astArena, crateRes, fnRes, sub, scope)
+        return self.extendPlace(astArena, sub, scope)
+      },
+      .Tuple { elems } => { return self.extendList(cs, astArena, crateRes, fnRes, elems, scope) },
+      .Array { elems } => { return self.extendList(cs, astArena, crateRes, fnRes, elems, scope) },
+      .Range { start, end, inclusive } => {
+        if (inclusive) { return .Ok(true) }
+        _ = try self.extendTemps(cs, astArena, crateRes, fnRes, start, scope)
+        return self.extendTemps(cs, astArena, crateRes, fnRes, end, scope)
+      },
+      .Struct { fields, .. } => {
+        const fs = astArena.fieldExprList(fields)
+        for (var i: usize = 0; i < fs.len; i++) {
+          _ = try self.extendTemps(cs, astArena, crateRes, fnRes, astArena.fieldExprs.asSlice()[@cast<usize>(fs[i])].expr, scope)
+        }
+      },
+      .Call { callee, args } => {
+        const r = crateRes.getExprRes(callee)
+        if let .Def { kind, .. } = r {
+          if (kind == DefKind.Ctor || kind == DefKind.Variant) { return self.extendList(cs, astArena, crateRes, fnRes, args, scope) }
+        }
+        // `Self(..)`.
+        if let .SelfTy { .. } = r { return self.extendList(cs, astArena, crateRes, fnRes, args, scope) }
+        return self.extendFormatArgs(cs, astArena, crateRes, fnRes, callee, args, scope)
+      },
+      .Block { tail, .. } => { return self.extendTemps(cs, astArena, crateRes, fnRes, tail, scope) },
+      .If { thenBranch, elseBranch, .. } => {
+        _ = try self.extendTemps(cs, astArena, crateRes, fnRes, thenBranch, scope)
+        return self.extendTemps(cs, astArena, crateRes, fnRes, elseBranch, scope)
+      },
+      .Match { arms, .. } => {
+        const armIds = astArena.armList(arms)
+        for (var i: usize = 0; i < armIds.len; i++) {
+          _ = try self.extendTemps(cs, astArena, crateRes, fnRes, astArena.arms.asSlice()[@cast<usize>(armIds[i])].body, scope)
+        }
+      },
+      _ => {},
+    }
+    return .Ok(true)
+  }
+
+  fn extendList(
+    self: &mut Self, cs: &MirCrateState, astArena: &ast.AstArena, crateRes: &res.ResMap, fnRes: Option<&FnTypeckResult>, list: ast.IdRange, scope: ScopeId) -> Result<bool, AllocError> {
+    const es = astArena.exprList(list)
+    for (var i: usize = 0; i < es.len; i++) { _ = try self.extendTemps(cs, astArena, crateRes, fnRes, es[i], scope) }
+    return .Ok(true)
+  }
+
+  /// `Arguments::new_v1(&[..], &[ArgumentV1::new(&x, ..), ..])`, the expansion of `format_args!`,
+  /// extends the temporaries that it borrows, also when the array is `match (&x, ..) { .. }`.
+  fn extendFormatArgs(
+    self: &mut Self,
+    cs: &MirCrateState,
+    astArena: &ast.AstArena,
+    crateRes: &res.ResMap,
+    fnRes: Option<&FnTypeckResult>,
+    callee: ast.ExprId,
+    args: ast.IdRange,
+    scope: ScopeId,
+  ) -> Result<bool, AllocError> {
+    if let .Path(path) = astArena.exprs.asSlice()[@cast<usize>(callee)].kind {
+      const segs = astArena.pathSegList(astArena.paths.asSlice()[@cast<usize>(path)].segs)
+      if (segs.len < 4usize) { return .Ok(true) }
+      const owner = astArena.pathSegs.asSlice()[@cast<usize>(segs[segs.len - 2usize])].ident
+      if (owner != cs.symArguments && owner != cs.symArgument) { return .Ok(true) }
+      const es = astArena.exprList(args)
+      for (var i: usize = 0; i < es.len; i++) {
+        if let .AddrOf { expr, .. } = astArena.exprs.asSlice()[@cast<usize>(es[i])].kind {
+          if let .Match { scrutinee, .. } = astArena.exprs.asSlice()[@cast<usize>(expr)].kind {
+            _ = try self.extendTemps(cs, astArena, crateRes, fnRes, scrutinee, scope)
+          }
+        }
+      }
+      return self.extendList(cs, astArena, crateRes, fnRes, args, scope)
+    }
+    return .Ok(true)
+  }
+
+  /// The temporary behind the borrowed place `expr` lives in `scope`.
+  fn extendPlace(self: &mut Self, astArena: &ast.AstArena, expr: ast.ExprId, scope: ScopeId) -> Result<bool, AllocError> {
+    var cur = expr
+    while (cur != ast.NO_ID) {
+      var old = try self.extendedTemps.insert(cur, scope)
+      _ = &old
+      cur = match astArena.exprs.asSlice()[@cast<usize>(cur)].kind {
+        .Paren { inner } => inner,
+        .AddrOf { expr: e, .. } => e,
+        .Unary { op, expr: e } => op == ast.UnOp.Deref ? e : ast.NO_ID,
+        .Field { base, .. } => base,
+        .Index { base, .. } => base,
+        _ => ast.NO_ID,
       }
     }
-    if (!found) {
-      return .Ok(false)
-    }
-    if (al.needsDrop) {
-      const sc = self.curScope
-      const nextBb = try self.newBlock(sc, span)
-      const nActive = self.activeLocals.len()
-      const cleanupBb = try self.buildUnwindCleanupUpTo(nActive, ROOT_SCOPE, span)
-      const cur = self.curBb
-      const uw = (cleanupBb != NO_BB) ? UnwindAction.Cleanup : UnwindAction.Continue
-      self.setTerm(
-        cur,
-        TerminatorKind.Drop {
-        .place = Place.fromLocal(id), .target = nextBb, .unwind = uw, .cleanupBlock = cleanupBb
-      },
-        sc,
-        span
-      )
-      self.curBb = nextBb
-    }
-    try self.emitStmt(StatementKind.StorageDead(id), span)
     return .Ok(true)
   }
 
   fn activateTemp(self: &mut Self, typeck: &CrateTypeckResult, id: LocalId) -> Result<bool, AllocError> {
+    return self.activateLocal(typeck, id, false)
+  }
+
+  fn activateOperand(self: &mut Self, typeck: &CrateTypeckResult, id: LocalId) -> Result<bool, AllocError> {
+    return self.activateLocal(typeck, id, true)
+  }
+
+  fn activateLocal(self: &mut Self, typeck: &CrateTypeckResult, id: LocalId, isOperand: bool) -> Result<bool, AllocError> {
     const ty = self.body.locals.asSlice()[@cast<usize>(id)].ty
     const nd = try self.activeNeedsDrop(typeck, ty)
     const sc = self.curScope
-    try self.activeLocals.push(ActiveLocal { .local = id, .scope = sc, .needsDrop = nd })
+    try self.activeLocals.push(ActiveLocal { .local = id, .scope = sc, .needsDrop = nd, .isOperand = isOperand })
     return .Ok(true)
   }
 
@@ -3329,7 +3316,7 @@ impl MirBodyBuilder {
     const id = try self.body.addLocal(safe, mutab, NO_SYMBOL, false, true, span)
     const sc = self.curScope
     try self.emitStmt(StatementKind.StorageLive(id), span)
-    try self.activeLocals.push(ActiveLocal { .local = id, .scope = sc, .needsDrop = false })
+    try self.activeLocals.push(ActiveLocal { .local = id, .scope = sc, .needsDrop = false, .isOperand = true })
     return .Ok(id)
   }
 
@@ -3359,7 +3346,7 @@ impl MirBodyBuilder {
     const lid = try self.body.addLocal(lTy, mutab, nm, false, false, sp)
     if let .Some(fr) = fnRes {
       if let .Some(annTy) = fr.letAnnotTypes.get(&crateLocalId) {
-        try self.body.annotatedLocals.push(AnnotatedLocal { .local = lid, .ty = *annTy })
+        try self.body.annotatedLocals.push(AnnotatedLocal { .local = lid, .ty = *annTy, .span = sp })
       }
     }
     var old = try self.localMap.insert(crateLocalId, lid)
@@ -3390,7 +3377,7 @@ impl MirBodyBuilder {
     const ty = self.body.locals.asSlice()[@cast<usize>(mirLocal)].ty
     const nd = try self.activeNeedsDrop(typeck, ty)
     const sc = self.curScope
-    try self.activeLocals.push(ActiveLocal { .local = mirLocal, .scope = sc, .needsDrop = nd })
+    try self.activeLocals.push(ActiveLocal { .local = mirLocal, .scope = sc, .needsDrop = nd, .isOperand = false })
     return .Ok(true)
   }
 
@@ -3403,6 +3390,67 @@ impl MirBodyBuilder {
   ) -> Result<bool, AllocError> {
     if (try self.beginUserLocalStorage(crateLocalId, mirLocal, span)) {
       return self.pushUserLocalActive(typeck, mirLocal)
+    }
+    return .Ok(true)
+  }
+
+  /// Records that a pattern of a match with guards looks at `place`: no guard may change it.
+  fn notePlaceTested(self: &mut Self, place: Place) -> Result<bool, AllocError> {
+    if (!self.guardedMatch) { return .Ok(true) }
+    try self.testedPlaces.push(place)
+    return self.noteDerefsTested(place)
+  }
+
+  fn noteDerefsTested(self: &mut Self, place: Place) -> Result<bool, AllocError> {
+    if (!self.guardedMatch) { return .Ok(true) }
+    for (var i: u32 = 0u32; i < place.projLen; i++) {
+      if (Type.isVariant(&self.body.placeProjections(place)[@cast<usize>(i)], .Deref)) {
+        try self.testedPlaces.push(Place { .local = place.local, .projStart = place.projStart, .projLen = i })
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Borrows the places that the patterns of a match looked at from the start of each guard
+  /// (`guards` holds the first block of a guard and that of its arm's body) to its end.
+  fn borrowTestedPlaces(self: &mut Self, refTy: TyId, guards: &[BasicBlockId], span: Span) -> Result<bool, AllocError> {
+    var places = Vec<Place>.new(self._alloc)
+    for (var i: usize = 0; i < self.testedPlaces.len(); i++) {
+      const p = self.testedPlaces.asSlice()[i]
+      var known = false
+      for (var j: usize = 0; j < places.len() && !known; j++) {
+        const q = places.asSlice()[j]
+        known = p.local == q.local && p.projLen == q.projLen
+        for (var k: u32 = 0u32; known && k < p.projLen; k++) {
+          known = sameProjection(
+            &self.body.placeProjections(p)[@cast<usize>(k)], &self.body.placeProjections(q)[@cast<usize>(k)]
+          )
+        }
+      }
+      if (!known) { try places.push(p) }
+    }
+    for (var g: usize = 0; g + 1usize < guards.len; g += 2) {
+      const scope = self.body.basicBlocks.asSlice()[@cast<usize>(guards[g])].terminator.scope
+      for (var i: usize = 0; i < places.len(); i++) {
+        const tmp = try self.body.addLocal(refTy, Mutability.Not, NO_SYMBOL, false, true, span)
+        const p = places.asSlice()[i]
+        const mention = Statement {
+          .kind = StatementKind.PlaceMention(Place.fromLocal(tmp)), .scope = scope, .span = span
+        }
+        const borrow = Statement {
+          .kind = StatementKind.Assign {
+            .place = Place.fromLocal(tmp),
+            .rvalue = Rvalue.Ref { .regionIdx = 0u32, .kind = BorrowKind.Fake, .place = p },
+          },
+          .scope = scope,
+          .span = span,
+        }
+        const live = Statement { .kind = StatementKind.StorageLive(tmp), .scope = scope, .span = span }
+        const bbs = self.body.basicBlocks.asMutSlice()
+        try bbs[@cast<usize>(guards[g + 1usize])].statements.insert(0usize, mention)
+        try bbs[@cast<usize>(guards[g])].statements.insert(0usize, borrow)
+        try bbs[@cast<usize>(guards[g])].statements.insert(0usize, live)
+      }
     }
     return .Ok(true)
   }
@@ -3476,10 +3524,20 @@ impl MirBodyBuilder {
     return .Ok(true)
   }
 
+  /// Enters a scope at whose end the temporaries of its expressions end too.
   fn enterScope(self: &mut Self, span: Span) -> Result<ScopeId, AllocError> {
     const parent = self.curScope
     const sid = try self.body.addScope(parent, span)
+    while (self.tempScopes.len() <= @cast<usize>(sid)) { try self.tempScopes.push(@cast<ScopeId>(self.tempScopes.len())) }
     self.curScope = sid
+    return .Ok(sid)
+  }
+
+  /// Enters a scope for variables only: temporaries of its expressions outlive it.
+  fn enterVarScope(self: &mut Self, span: Span) -> Result<ScopeId, AllocError> {
+    const outer = self.tempScopeOf(self.curScope)
+    const sid = try self.enterScope(span)
+    self.tempScopes.asMutSlice()[@cast<usize>(sid)] = outer
     return .Ok(sid)
   }
 
@@ -4424,7 +4482,7 @@ impl MirBodyBuilder {
     const tmp = try self.freshUninitTemp(typeck, ty, Mutability.Mut, en.span)
     _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, exprId, Place.fromLocal(tmp), NO_TY)
     if (!self.terminated) {
-      _ = try self.activateTemp(typeck, tmp)
+      _ = try self.activatePlaceTemp(typeck, tmp, exprId)
     }
     return .Ok(PlaceAndTy { .place = Place.fromLocal(tmp), .ty = ty, .isValid = true })
   }
@@ -4587,7 +4645,7 @@ impl MirBodyBuilder {
     const scope = try bb.body.addScope(ROOT_SCOPE, span)
     bb.curScope = scope
     bb.body.basicBlocks.asMutSlice()[0].terminator.scope = scope
-    _ = try collectExtendedOperands(astArena, crateRes, body, &mut bb.staticOperands, 0u32)
+    _ = try bb.extendTemps(cs, astArena, crateRes, fnRes, body, NO_SCOPE)
     _ = try bb.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, body, Place.returnPlace(), ty)
     _ = try bb.emitDropAndDeadAlongScopeRange(ROOT_SCOPE, false, span)
     if (!bb.terminated) {
@@ -4652,12 +4710,13 @@ impl MirBodyBuilder {
         && dstN.kind == TyKind.Ref) {
         const srcP = try self.lowerExprToPlace(cs, astArena, crateRes, typeck, fnRes, tokens, interner, exprId, dstN.mutability == Mutability.Mut)
         const derefP = try self.appendProjection(srcP.place, Projection.Deref)
+        const isArg = exprId == self.argExpr
         const tmpRef = try self.freshTemp(typeck, placeExp, Mutability.Not, en.span)
         _ = try self.emitAssign(
           Place.fromLocal(tmpRef),
           Rvalue.Ref {
           .regionIdx = 0u32,
-          .kind = (dstN.mutability == Mutability.Mut) ? BorrowKind.Mut : BorrowKind.Shared,
+          .kind = (dstN.mutability != Mutability.Mut) ? BorrowKind.Shared : isArg ? BorrowKind.TwoPhaseMut : BorrowKind.Mut,
           .place = derefP,
         },
           en.span
@@ -4695,7 +4754,7 @@ impl MirBodyBuilder {
     const tmp = try self.freshUninitTemp(typeck, effTy, Mutability.Mut, en.span)
     _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, exprId, Place.fromLocal(tmp), useExp)
     if (!self.terminated) {
-      _ = try self.activateTemp(typeck, tmp)
+      _ = try self.activateOperand(typeck, tmp)
     }
     return self.operandForPlace(typeck, Place.fromLocal(tmp), effTy)
   }
@@ -4742,11 +4801,13 @@ impl MirBodyBuilder {
         },
         CoercionKind.Reborrow | CoercionKind.MutToConstRef => {
           const derefP = try self.appendProjection(curPlace, Projection.Deref)
+          const isArg = isLast && exprId == self.argExpr
           _ = try self.emitAssign(
             dstP,
             Rvalue.Ref {
             .regionIdx = 0u32,
-            .kind = (adj.mutability == Mutability.Mut) ? BorrowKind.Mut : BorrowKind.Shared,
+            .kind = (adj.mutability != Mutability.Mut) ? BorrowKind.Shared
+              : isArg ? BorrowKind.TwoPhaseMut : BorrowKind.Mut,
             .place = derefP,
           },
             span
@@ -4849,7 +4910,7 @@ impl MirBodyBuilder {
       }
 
       if (dstTmp != NO_LOCAL && !self.terminated) {
-        _ = try self.activateTemp(typeck, dstTmp)
+        _ = try self.activateOperand(typeck, dstTmp)
       }
       curPlace = dstP
       curTy = tgtTy
@@ -4927,7 +4988,7 @@ impl MirBodyBuilder {
     _ = try self.lowerExprCore(cs, astArena, crateRes, typeck, fnRes, tokens, interner, exprId, rawTy, actualDest, expectedTargetTy)
 
     if (actualDestTmp != NO_LOCAL && !self.terminated) {
-      _ = try self.activateTemp(typeck, actualDestTmp)
+      _ = try self.activateOperand(typeck, actualDestTmp)
     }
     if (hasCoercions && !self.terminated) {
       _ = try self.applyCoercions(cs, typeck, fnRes, interner, exprId, actualDest, rawTy, dest, en.span)
@@ -5528,15 +5589,6 @@ impl MirBodyBuilder {
       }
     }
     const p = try self.lowerExprToPlace(cs, astArena, crateRes, typeck, fnRes, tokens, interner, inner, isMut)
-    for (var i: usize = 0; i < self.staticOperands.len(); i++) {
-      if (self.staticOperands.asSlice()[i] != inner) { continue }
-      if (!self.body.locals.asSlice()[@cast<usize>(p.place.local)].isTemp) { break }
-      const act = self.activeLocals.asMutSlice()
-      for (var k: usize = 0; k < act.len; k++) {
-        if (act[k].local == p.place.local) { act[k].needsDrop = false }
-      }
-      break
-    }
     if (borrowKind == ast.BorrowKind.Raw) {
       _ = try self.emitAssign(
         dest,
@@ -5671,6 +5723,14 @@ impl MirBodyBuilder {
         cs, astArena, crateRes, typeck, fnRes, tokens, interner, rhs, isBareLocalMove ? NO_TY : lhsTy
       )
     }
+    // Like rustc, the value of a field is read before the assignment: what the rest of the right
+    // side borrows need not live until then.
+    const ofPart = match rhsOp { .Copy(p) => p.projLen > 0u32, .Move(p) => p.projLen > 0u32, _ => false }
+    if (ofPart) {
+      const val = try self.freshTemp(typeck, lhsTy, Mutability.Not, span)
+      _ = try self.emitAssign(Place.fromLocal(val), Rvalue.Use(rhsOp), span)
+      rhsOp = Operand.Move(Place.fromLocal(val))
+    }
     const lhsP = try self.lowerExprToPlace(cs, astArena, crateRes, typeck, fnRes, tokens, interner, lhs, true)
     _ = try self.emitAssign(lhsP.place, Rvalue.Use(rhsOp), span)
     if (!self.body.isConst && try typeMayNeedDrop(self._alloc, typeck, self.paramEnvId, lhsP.ty)) {
@@ -5716,8 +5776,8 @@ impl MirBodyBuilder {
       if let .Some(cv) = fr.getCoercions(inner) {
         if (!cv.isEmpty() && cv.asSlice()[cv.len() - 1usize].targetTy == ty) {
           // The written type constrains the value's lifetimes like a `let` annotation.
-          if (dest.projLen == 0u32 && dest.local != RETURN_PLACE) {
-            try self.body.annotatedLocals.push(AnnotatedLocal { .local = dest.local, .ty = ty })
+          if (dest.projLen == 0u32 && dest.local != RETURN_PLACE && fr.fullyWrittenCasts.contains(&inner)) {
+            try self.body.annotatedLocals.push(AnnotatedLocal { .local = dest.local, .ty = ty, .span = span })
           }
           return self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, inner, dest, ty)
         }
@@ -5849,7 +5909,7 @@ impl MirBodyBuilder {
     }
 
     const parentScope = self.curScope
-    const awaitScope = try self.enterScope(span)
+    const awaitScope = try self.enterVarScope(span)
     const futOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, inner, NO_TY)
     if (self.terminated) {
       _ = try self.exitScope(awaitScope, span)
@@ -6988,6 +7048,7 @@ impl MirBodyBuilder {
       const rawExpP = (ai < paramTys.len()) ? paramTys.asSlice()[ai] : NO_TY
       const argTy = self.exprTy(typeck, fnRes, argIds[ai])
       const expP = fallbackArgExpTy(typeck, &cs.tyIndex, fnRes, argIds[ai], rawExpP, argTy)
+      self.argExpr = argIds[ai]
       try callArgs.push(try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, argIds[ai], expP))
     }
 
@@ -7136,6 +7197,7 @@ impl MirBodyBuilder {
       const rawExpP = (ai + 1usize < paramTys.len()) ? paramTys.asSlice()[ai + 1usize] : NO_TY
       const argTy = self.exprTy(typeck, fnRes, argIds[ai])
       const expP = fallbackArgExpTy(typeck, &cs.tyIndex, fnRes, argIds[ai], rawExpP, argTy)
+      self.argExpr = argIds[ai]
       try callArgs.push(try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, argIds[ai], expP))
     }
 
@@ -7399,7 +7461,7 @@ impl MirBodyBuilder {
     dest: Place,
     span: Span,
   ) -> Result<bool, AllocError> {
-    const blkScope = try self.enterScope(span)
+    const blkScope = try self.enterVarScope(span)
     var hasLabel = label != NO_SYMBOL
     var joinBb = NO_BB
     if (hasLabel) {
@@ -7423,29 +7485,17 @@ impl MirBodyBuilder {
       _ = try self.lowerStmt(cs, astArena, crateRes, typeck, fnRes, tokens, interner, ss[si])
     }
 
-    var tailTemps = Vec<ActiveLocal>.new(self._alloc)
     if (!self.terminated) {
       if (tail != ast.NO_ID) {
-        const tailStart = self.activeLocals.len()
+        const tailScope = cs.tailTempsFirst ? try self.enterScope(span) : NO_SCOPE
         _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, tail, dest, ty)
-        // Before edition 2024 the temporaries of the tail live as long as those around the block, so
-        // the block's locals are dropped first. In every edition those of an extended `let` do.
-        if (!self.terminated && !hasLabel && (typeck.traitEnv.edition != Edition.E2024 || self.isExtendedTail(tail))
-          && self.activeLocals.len() > tailStart) {
-          try tailTemps.pushSlice(self.activeLocals.asSlice()[tailStart..self.activeLocals.len()])
-          self.activeLocals.truncate(tailStart)
-        }
+        if (tailScope != NO_SCOPE) { _ = try self.exitScope(tailScope, span) }
       } else if (!hasLabel || typeck.types.isUnit(ty)) {
         _ = try self.emitAssign(dest, Rvalue.Use(Operand.Constant(MirConst.zeroSized(ty))), span)
       }
     }
 
     _ = try self.exitScope(blkScope, span)
-    for (var ti: usize = 0; ti < tailTemps.len(); ti++) {
-      var tt = tailTemps.asSlice()[ti]
-      tt.scope = self.curScope
-      try self.activeLocals.push(tt)
-    }
     if (hasLabel) {
       _ = self.loopStack.pop()
       if (!self.terminated) {
@@ -7453,31 +7503,6 @@ impl MirBodyBuilder {
       }
       var sc = self.curScope
       self.switchTo(joinBb, sc)
-    }
-    return .Ok(true)
-  }
-
-  fn isExtendedTail(self: &Self, tail: ast.ExprId) -> bool {
-    const ts = self.extendedTails.asSlice()
-    for (var i: usize = 0; i < ts.len; i++) {
-      if (ts[i] == tail) { return true }
-    }
-    return false
-  }
-
-  /// Records the block tails whose temporaries `let _ = init` keeps alive.
-  fn pushExtendedTails(self: &mut Self, astArena: &ast.AstArena, init: ast.ExprId) -> Result<bool, AllocError> {
-    var cur = init
-    while (cur != ast.NO_ID) {
-      match astArena.exprs.asSlice()[@cast<usize>(cur)].kind {
-        .Paren { inner } => { cur = inner },
-        .AddrOf { expr, .. } => { cur = expr },
-        .Block { tail, .. } => {
-          if (tail != ast.NO_ID) { try self.extendedTails.push(tail) }
-          cur = tail
-        },
-        _ => { cur = ast.NO_ID },
-      }
     }
     return .Ok(true)
   }
@@ -7529,18 +7554,18 @@ impl MirBodyBuilder {
           .Some(fr) => (fr.patTy(pat) != NO_TY) ? fr.patTy(pat) : initTy,
           .None => initTy,
         }
+        // Temporaries of the initializer, and the parts of its value the pattern does not move out,
+        // drop at the end of the `let`, unless the pattern or the initializer extends them.
+        const outerScope = self.curScope
+        _ = try self.extendTemps(cs, astArena, crateRes, fnRes, init, outerScope)
+        if (patHasByRefBinding(astArena, pat, 0u32)) { _ = try self.extendPlace(astArena, init, outerScope) }
         if (elseBlock == ast.NO_ID && self.isSimpleIdentPat(astArena, crateRes, fnRes, pat)) {
           const lid = crateRes.getPatLocal(pat)
           if (lid != res.NO_LOCAL_ID) {
             const ml = try self.getOrAllocUserLocal(crateRes, typeck, fnRes, lid)
             const started = try self.beginUserLocalStorage(lid, ml, st.span)
             const lTy = self.body.locals.asSlice()[@cast<usize>(ml)].ty
-            const extend = isLifetimeExtendedLetInit(astArena, crateRes, pat, init)
-            if (extend) { _ = try self.pushExtendedTails(astArena, init) }
-            var initScope = NO_SCOPE
-            if (!extend) {
-              initScope = try self.enterScope(st.span)
-            }
+            const initScope = try self.enterScope(st.span)
             if (lTy != patTy && typeck.types.node(lTy).kind == TyKind.Ref) {
               const scrutP = try self.lowerExprToPlace(cs, astArena, crateRes, typeck, fnRes, tokens, interner, init, typeck.types.node(lTy).mutability == Mutability.Mut)
               _ = try self.emitAssign(
@@ -7556,9 +7581,7 @@ impl MirBodyBuilder {
               const expTy = self.hasExplicitLetTy(st.kind) ? lTy : NO_TY
               _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, init, Place.fromLocal(ml), expTy)
             }
-            if (!extend && initScope != NO_SCOPE) {
-              _ = try self.exitScope(initScope, st.span)
-            }
+            _ = try self.exitScope(initScope, st.span)
             if (started && !self.terminated) {
               _ = try self.pushUserLocalActive(typeck, ml)
             }
@@ -7583,6 +7606,7 @@ impl MirBodyBuilder {
           _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, init, Place.fromLocal(tmp), patTy)
           if (!self.terminated) {
             _ = try self.activateTemp(typeck, tmp)
+            _ = try self.emitStmt(StatementKind.PlaceMention(Place.fromLocal(tmp)), st.span)
           }
           _ = try self.exitScope(stmtSc, st.span)
           return .Ok(true)
@@ -7594,15 +7618,7 @@ impl MirBodyBuilder {
           },
           .None => false,
         }
-        // As rustc, temporaries of the initializer (and the parts of its value the pattern does not
-        // move out) drop at the end of the `let`, unless the pattern or initializer extends them.
-        const outerScope = self.curScope
-        const patExtends = patHasByRefBinding(astArena, pat, 0u32)
-        var initScope = NO_SCOPE
-        if (!patExtends && !exprIsLifetimeExtended(astArena, crateRes, init, 0u32)) {
-          initScope = try self.enterScope(st.span)
-        }
-        var scrutTmpLocal = NO_LOCAL
+        const initScope = try self.enterScope(st.span)
         var scrutPlace = Place.returnPlace()
         if (!hasCoercions && self.isExprPlace(astArena, crateRes, init)) {
           const allowMut = self.patNeedsMutPlace(astArena, crateRes, fnRes, pat)
@@ -7612,10 +7628,9 @@ impl MirBodyBuilder {
           const scrutTmp = try self.freshUninitTemp(typeck, initTy, Mutability.Mut, st.span)
           _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, init, Place.fromLocal(scrutTmp), patTy)
           if (!self.terminated) {
-            _ = try self.activateTemp(typeck, scrutTmp)
+            _ = try self.activatePlaceTemp(typeck, scrutTmp, init)
           }
           scrutPlace = Place.fromLocal(scrutTmp)
-          scrutTmpLocal = scrutTmp
         }
         const okBb = try self.newCurBlock(st.span)
         const failBb = try self.newCurBlock(st.span)
@@ -7626,48 +7641,39 @@ impl MirBodyBuilder {
         if (elseBlock != ast.NO_ID) {
           // rustc drops the initializer's temporaries before running the `else` block.
           var savedActive = Vec<ActiveLocal>.new(self._alloc)
-          if (initScope != NO_SCOPE) {
-            try savedActive.pushSlice(self.activeLocals.asSlice())
-            _ = try self.exitScope(initScope, st.span)
-          }
+          try savedActive.pushSlice(self.activeLocals.asSlice())
+          _ = try self.exitScope(initScope, st.span)
           const dummy = try self.freshUninitTemp(typeck, typeck.types.tyNever, Mutability.Mut, st.span)
           _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBlock, Place.fromLocal(dummy), typeck.types.tyNever)
-          if (initScope != NO_SCOPE) {
-            if (!self.terminated) {
-              self.setCurTerm(TerminatorKind.Unreachable, st.span)
-            }
-            self.activeLocals.clear()
-            try self.activeLocals.pushSlice(savedActive.asSlice())
+          if (!self.terminated) {
+            self.setCurTerm(TerminatorKind.Unreachable, st.span)
           }
+          self.activeLocals.clear()
+          try self.activeLocals.pushSlice(savedActive.asSlice())
         }
         if (!self.terminated) {
           self.setCurTerm(TerminatorKind.Unreachable, st.span)
         }
         self.switchTo(okBb, sc)
-        if (initScope != NO_SCOPE) {
-          // The bindings outlive the statement: set them aside, end the init scope, then
-          // re-activate them in the enclosing scope in the same order.
-          var bindings = Vec<ActiveLocal>.new(self._alloc)
-          var kept = Vec<ActiveLocal>.new(self._alloc)
-          const alSl = self.activeLocals.asSlice()
-          for (var ai: usize = bindMark; ai < alSl.len; ai++) {
-            if (alSl[ai].scope == initScope && !self.body.locals.asSlice()[@cast<usize>(alSl[ai].local)].isTemp) {
-              try bindings.push(alSl[ai])
-            } else {
-              try kept.push(alSl[ai])
-            }
+        // The bindings outlive the statement: set them aside, end the init scope, then
+        // re-activate them in the enclosing scope in the same order.
+        var bindings = Vec<ActiveLocal>.new(self._alloc)
+        var kept = Vec<ActiveLocal>.new(self._alloc)
+        const alSl = self.activeLocals.asSlice()
+        for (var ai: usize = bindMark; ai < alSl.len; ai++) {
+          if (alSl[ai].scope == initScope && !self.body.locals.asSlice()[@cast<usize>(alSl[ai].local)].isTemp) {
+            try bindings.push(alSl[ai])
+          } else {
+            try kept.push(alSl[ai])
           }
-          self.activeLocals.truncate(bindMark)
-          try self.activeLocals.pushSlice(kept.asSlice())
-          _ = try self.exitScope(initScope, st.span)
-          for (var bi: usize = 0; bi < bindings.len(); bi++) {
-            var al = bindings.asSlice()[bi]
-            al.scope = outerScope
-            try self.activeLocals.push(al)
-          }
-        } else if (!patExtends && scrutTmpLocal != NO_LOCAL) {
-          // `&` operands of the initializer live on, but the matched value itself does not.
-          _ = try self.dropActiveLocalNow(scrutTmpLocal, st.span)
+        }
+        self.activeLocals.truncate(bindMark)
+        try self.activeLocals.pushSlice(kept.asSlice())
+        _ = try self.exitScope(initScope, st.span)
+        for (var bi: usize = 0; bi < bindings.len(); bi++) {
+          var al = bindings.asSlice()[bi]
+          al.scope = outerScope
+          try self.activeLocals.push(al)
         }
       },
     }
@@ -7993,6 +7999,7 @@ impl MirBodyBuilder {
       // constant is resolved like any other use.
       const cTmp = try self.freshTemp(typeck, pee.ty, Mutability.Not, span)
       _ = try self.emitAssign(Place.fromLocal(cTmp), Rvalue.Use(Operand.Constant(cMc)), span)
+      _ = try self.notePlaceTested(pee.place)
       const sOp = try self.operandForPlace(typeck, pee.place, pee.ty)
       _ = try self.emitAssign(
         Place.fromLocal(eqTmp),
@@ -8019,6 +8026,7 @@ impl MirBodyBuilder {
     }
     const discrVal = self.getVariantDiscrValue(typeck, enumDef, variantIdx)
     const dTmp = try self.freshTemp(typeck, typeck.types.tyIsize, Mutability.Not, span)
+    _ = try self.notePlaceTested(place)
     _ = try self.emitAssign(Place.fromLocal(dTmp), Rvalue.Discriminant(place), span)
     var sw = SwitchTargets.new(self._alloc, failBb)
     try sw.addCase(discrVal, okBb)
@@ -8092,6 +8100,7 @@ impl MirBodyBuilder {
           self.switchTo(afterSubBb, curScope)
         }
         if (crateRes.getPatLocal(patId) != res.NO_LOCAL_ID) {
+          _ = try self.noteDerefsTested(scrutPlaceIn)
           try self.patBinds.push(PatBind { .patId = patId, .place = scrutPlaceIn, .ty = scrutTyIn, .orIdx = NO_OR })
         }
         self.terminateGoto(okBb, span)
@@ -8114,6 +8123,7 @@ impl MirBodyBuilder {
         }
         const litOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, eid, pee.ty)
         const eqTmp = try self.freshTemp(typeck, typeck.types.tyBool, Mutability.Not, span)
+        _ = try self.notePlaceTested(pee.place)
         const sOp = try self.operandForPlace(typeck, pee.place, pee.ty)
         _ = try self.emitAssign(
           Place.fromLocal(eqTmp),
@@ -8130,6 +8140,7 @@ impl MirBodyBuilder {
         if (lo != ast.NO_ID) {
           const loOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, lo, pee.ty)
           const geTmp = try self.freshTemp(typeck, typeck.types.tyBool, Mutability.Not, span)
+          _ = try self.notePlaceTested(pee.place)
           const sOp = try self.operandForPlace(typeck, pee.place, pee.ty)
           _ = try self.emitAssign(Place.fromLocal(geTmp), Rvalue.BinaryOp { .op = BinOp.Ge, .lhs = sOp, .rhs = loOp }, span)
           const hiTestBb = try self.newBlock(curScope, span)
@@ -8159,6 +8170,7 @@ impl MirBodyBuilder {
         const pee = try self.peelRefsForPlace(typeck, PlaceAndTy { .place = scrutPlaceIn, .ty = scrutTyIn, .isValid = true })
         const cOp = try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, cid, pee.ty)
         const eqTmp = try self.freshTemp(typeck, typeck.types.tyBool, Mutability.Not, span)
+        _ = try self.notePlaceTested(pee.place)
         const sOp = try self.operandForPlace(typeck, pee.place, pee.ty)
         _ = try self.emitAssign(Place.fromLocal(eqTmp), Rvalue.BinaryOp { .op = BinOp.Eq, .lhs = sOp, .rhs = cOp }, span)
         var sw = SwitchTargets.new(self._alloc, failBb)
@@ -8370,6 +8382,7 @@ impl MirBodyBuilder {
 
         if (typeck.types.node(pee.ty).kind == TyKind.Slice) {
           const lenTmp = try self.freshTemp(typeck, typeck.types.tyUsize, Mutability.Not, span)
+          _ = try self.notePlaceTested(pee.place)
           _ = try self.emitAssign(Place.fromLocal(lenTmp), Rvalue.Len(pee.place), span)
           const okLenTmp = try self.freshTemp(typeck, typeck.types.tyBool, Mutability.Not, span)
           _ = try self.emitAssign(
@@ -8409,6 +8422,7 @@ impl MirBodyBuilder {
               const bindArrTy = (isArrScrut && frPatTy != NO_TY && typeck.types.node(frPatTy).kind == TyKind.Array)
               ? frPatTy
                 : (isArrScrut ? cs.tyIndex.findArray(&typeck.types, elemTy, ConstVal.fromU128(typeck.types.tyUsize, remLen, 0u64), NO_TY) : NO_TY)
+              const restSpan = astArena.pats.asSlice()[@cast<usize>(es[i])].span
               const isByValArray = isArrScrut && (bindArrTy != NO_TY) && !self.patBindsRef(astArena, crateRes, typeck, fnRes, es[i])
               if (isByValArray) {
                 const arrCnt = typeck.types.node(bindArrTy).constVal.lo
@@ -8420,9 +8434,9 @@ impl MirBodyBuilder {
                   )
                   try arrOps.push(try self.operandForPlace(typeck, ePlace, elemTy))
                 }
-                const arrTmp = try self.freshTemp(typeck, bindArrTy, Mutability.Not, span)
+                const arrTmp = try self.freshTemp(typeck, bindArrTy, Mutability.Not, restSpan)
                 const arrRv = try self.body.makeAggregateRvalue(AggregateKind.Array(elemTy), arrOps.asSlice())
-                _ = try self.emitAssign(Place.fromLocal(arrTmp), arrRv, span)
+                _ = try self.emitAssign(Place.fromLocal(arrTmp), arrRv, restSpan)
                 _ = try self.testPattern(
                   cs, astArena, crateRes, typeck, fnRes, tokens, interner, es[i], Place.fromLocal(arrTmp), bindArrTy, nextStep, failBb, span
                 )
@@ -8928,7 +8942,7 @@ impl MirBodyBuilder {
         const scrutTmp = try self.freshUninitTemp(typeck, scrutTy, Mutability.Mut, cn.span)
         _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, expr, Place.fromLocal(scrutTmp), NO_TY)
         if (!self.terminated) {
-          _ = try self.activateTemp(typeck, scrutTmp)
+          _ = try self.activatePlaceTemp(typeck, scrutTmp, expr)
         }
         scrutPlace = Place.fromLocal(scrutTmp)
       }
@@ -9013,8 +9027,8 @@ impl MirBodyBuilder {
     return .Ok(true)
   }
 
-  /// Lowers a branch of an `if`, whose temporaries are dropped before the branches join.
-  fn lowerBranchInto(
+  /// Lowers `expr`, whose temporaries end with it.
+  fn lowerScoped(
     self: &mut Self,
     cs: &mut MirCrateState,
     astArena: &ast.AstArena,
@@ -9028,9 +9042,9 @@ impl MirBodyBuilder {
     ty: TyId,
     span: Span,
   ) -> Result<bool, AllocError> {
-    const branchScope = try self.enterScope(span)
+    const sc = try self.enterScope(span)
     _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, expr, dest, ty)
-    return self.exitScope(branchScope, span)
+    return self.exitScope(sc, span)
   }
 
   fn lowerIfExpr(
@@ -9069,12 +9083,12 @@ impl MirBodyBuilder {
       self.terminateGoto(elseBb, span)
 
       self.switchTo(thenBb, outerScope)
-      _ = try self.lowerBranchInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, thenBranch, dest, ty, span)
+      _ = try self.lowerScoped(cs, astArena, crateRes, typeck, fnRes, tokens, interner, thenBranch, dest, ty, span)
       self.terminateGoto(joinBb, span)
 
       self.switchTo(elseBb, outerScope)
       if (elseBranch != ast.NO_ID) {
-        _ = try self.lowerBranchInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBranch, dest, ty, span)
+        _ = try self.lowerScoped(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBranch, dest, ty, span)
       } else {
         _ = try self.emitAssign(dest, Rvalue.Use(Operand.Constant(MirConst.zeroSized(ty))), span)
       }
@@ -9084,7 +9098,8 @@ impl MirBodyBuilder {
       return .Ok(true)
     }
 
-    const ifScope = try self.enterScope(span)
+    // Since 2024 the scrutinee's temporaries drop before the `else` block.
+    const ifScope = cs.tailTempsFirst ? try self.enterScope(span) : try self.enterVarScope(span)
     const thenBb = try self.newBlock(ifScope, span)
     const condFailBb = try self.newBlock(ifScope, span)
     const elseBb = try self.newBlock(outerScope, span)
@@ -9097,13 +9112,13 @@ impl MirBodyBuilder {
     self.terminateGoto(elseBb, span)
 
     self.switchTo(thenBb, ifScope)
-    _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, thenBranch, dest, ty)
+    _ = try self.lowerScoped(cs, astArena, crateRes, typeck, fnRes, tokens, interner, thenBranch, dest, ty, span)
     _ = try self.exitScope(ifScope, span)
     self.terminateGoto(joinBb, span)
 
     self.switchTo(elseBb, outerScope)
     if (elseBranch != ast.NO_ID) {
-      _ = try self.lowerBranchInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBranch, dest, ty, span)
+      _ = try self.lowerScoped(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBranch, dest, ty, span)
     } else {
       _ = try self.emitAssign(dest, Rvalue.Use(Operand.Constant(MirConst.zeroSized(ty))), span)
     }
@@ -9111,6 +9126,16 @@ impl MirBodyBuilder {
 
     self.switchTo(joinBb, outerScope)
     return .Ok(true)
+  }
+
+  /// Whether `pat` is `_` or a plain binding.
+  fn alwaysMatches(astArena: &ast.AstArena, crateRes: &res.ResMap, pat: ast.PatId) -> bool {
+    return match astArena.pats.asSlice()[@cast<usize>(pat)].kind {
+      .Wild => true,
+      .Paren { inner } => Self.alwaysMatches(astArena, crateRes, inner),
+      .Ident { subPat, .. } => subPat == ast.NO_ID && crateRes.getPatLocal(pat) != res.NO_LOCAL_ID,
+      _ => false,
+    }
   }
 
   fn lowerMatchExpr(
@@ -9157,11 +9182,12 @@ impl MirBodyBuilder {
       _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, scrutinee, Place.fromLocal(sTmp), NO_TY)
       // A scrutinee that never finishes (`match return {}`) leaves the arms unreachable.
       if (self.terminated) { return .Ok(true) }
-      _ = try self.activateTemp(typeck, sTmp)
+      _ = try self.activatePlaceTemp(typeck, sTmp, scrutinee)
       scrutPlace = Place.fromLocal(sTmp)
     }
 
-    const matchScope = try self.enterScope(span)
+    const scrutSpan = astArena.exprs.asSlice()[@cast<usize>(scrutinee)].span
+    const matchScope = try self.enterVarScope(span)
     const joinBb = try self.newBlock(outerScope, span)
 
     if (armIds.len == 0) {
@@ -9173,23 +9199,18 @@ impl MirBodyBuilder {
       return .Ok(true)
     }
 
+    var hasGuard = false
+    for (var ai: usize = 0; ai < armIds.len; ai++) {
+      if (astArena.arms.asSlice()[@cast<usize>(armIds[ai])].guard != ast.NO_ID) { hasGuard = true }
+    }
+    var guards = Vec<BasicBlockId>.new(self._alloc)
+    var outerTested = replace(&mut self.testedPlaces, Vec<Place>.new(self._alloc))
     for (var ai: usize = 0; ai < armIds.len; ai++) {
       const arm = astArena.arms.asSlice()[@cast<usize>(armIds[ai])]
       self.curScope = matchScope
       const armScope = try self.enterScope(arm.span)
       const nextArmBb = try self.newBlock(matchScope, arm.span)
       const bodyStartBb = try self.newBlock(armScope, arm.span)
-
-      var fakeRefTmp = NO_LOCAL
-      if (arm.guard != ast.NO_ID) {
-        const fTy = cs.tyIndex.findRef(scrutTy, false, scrutTy)
-        fakeRefTmp = try self.freshTemp(typeck, fTy, Mutability.Not, arm.span)
-        _ = try self.emitAssign(
-          Place.fromLocal(fakeRefTmp),
-          Rvalue.Ref { .regionIdx = 0u32, .kind = BorrowKind.Fake, .place = scrutPlace },
-          arm.span
-        )
-      }
 
       const patMatchBb = (arm.guard != ast.NO_ID) ? try self.newBlock(armScope, arm.span) : bodyStartBb
       const patFailBb = try self.newBlock(armScope, arm.span)
@@ -9198,13 +9219,27 @@ impl MirBodyBuilder {
       self.guardDefer = arm.guard != ast.NO_ID
       const savedRetry = self.guardRetry
       self.guardRetry = patFailBb
+      self.guardedMatch = hasGuard
+      if (ai + 1usize < armIds.len && Self.alwaysMatches(astArena, crateRes, arm.pat)) {
+        // rustc's false edge: the arms below are checked as if they could be reached.
+        const realBb = try self.newBlock(armScope, arm.span)
+        var fe = SwitchTargets.new(self._alloc, nextArmBb)
+        try fe.addCase(1u64, realBb)
+        self.setCurTerm(TerminatorKind.SwitchInt {
+          .discr = Operand.Constant(MirConst.fromBool(typeck.types.tyBool, true)), .targets = fe
+        }, arm.span)
+        self.switchTo(realBb, armScope)
+      }
       const patStart = self.activeLocals.len()
-      _ = try self.lowerPatternTestAndBind(cs, astArena, crateRes, typeck, fnRes, tokens, interner, arm.pat, scrutPlace, scrutTy, patMatchBb, patFailBb, arm.span)
+      _ = try self.lowerPatternTestAndBind(cs, astArena, crateRes, typeck, fnRes, tokens, interner, arm.pat, scrutPlace, scrutTy, patMatchBb, patFailBb, scrutSpan)
       self.guardDefer = savedGuardDefer
       const retryBb = self.guardRetry
       self.guardRetry = savedRetry
+      self.guardedMatch = false
 
       if (arm.guard != ast.NO_ID) {
+        try guards.push(patMatchBb)
+        try guards.push(bodyStartBb)
         self.switchTo(patMatchBb, armScope)
         const patEnd = self.activeLocals.len()
         var guardFailBb = patFailBb
@@ -9240,9 +9275,6 @@ impl MirBodyBuilder {
       self.terminateGoto(nextArmBb, arm.span)
 
       self.switchTo(bodyStartBb, armScope)
-      if (fakeRefTmp != NO_LOCAL) {
-        _ = try self.emitStmt(StatementKind.PlaceMention(Place.fromLocal(fakeRefTmp)), arm.span)
-      }
       _ = try self.bindDeferredGuardBindings(typeck, guardBindStart)
       _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, arm.body, dest, ty)
       _ = try self.exitScope(armScope, arm.span)
@@ -9251,6 +9283,12 @@ impl MirBodyBuilder {
 
       self.switchTo(nextArmBb, matchScope)
     }
+    if (!guards.isEmpty()) {
+      const refTy = cs.tyIndex.findRef(scrutTy, false, scrutTy)
+      _ = try self.borrowTestedPlaces(refTy, guards.asSlice(), span)
+    }
+    var tested = replace(&mut self.testedPlaces, outerTested)
+    _ = &tested
 
     _ = try self.exitScope(matchScope, span)
     if (!self.terminated) {
@@ -9292,7 +9330,7 @@ impl MirBodyBuilder {
     self.switchTo(headerBb, loopScope)
     const bTy = self.exprTy(typeck, fnRes, body)
     const bodyTmp = try self.freshUninitTemp(typeck, bTy, Mutability.Mut, span)
-    _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, body, Place.fromLocal(bodyTmp), NO_TY)
+    _ = try self.lowerScoped(cs, astArena, crateRes, typeck, fnRes, tokens, interner, body, Place.fromLocal(bodyTmp), NO_TY, span)
     if (!self.terminated) {
       _ = try self.activateTemp(typeck, bodyTmp)
     }
@@ -9372,7 +9410,7 @@ impl MirBodyBuilder {
     self.switchTo(bodyBb, loopScope)
     const bTy = self.exprTy(typeck, fnRes, body)
     const bodyTmp = try self.freshUninitTemp(typeck, bTy, Mutability.Mut, span)
-    _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, body, Place.fromLocal(bodyTmp), NO_TY)
+    _ = try self.lowerScoped(cs, astArena, crateRes, typeck, fnRes, tokens, interner, body, Place.fromLocal(bodyTmp), NO_TY, span)
     if (!self.terminated) {
       _ = try self.activateTemp(typeck, bodyTmp)
     }
@@ -9537,7 +9575,7 @@ impl MirBodyBuilder {
     self.switchTo(patOkBb, loopScope)
     const bTy = self.exprTy(typeck, fnRes, body)
     const bodyTmp = try self.freshUninitTemp(typeck, bTy, Mutability.Mut, span)
-    _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, body, Place.fromLocal(bodyTmp), NO_TY)
+    _ = try self.lowerScoped(cs, astArena, crateRes, typeck, fnRes, tokens, interner, body, Place.fromLocal(bodyTmp), NO_TY, span)
     if (!self.terminated) {
       _ = try self.activateTemp(typeck, bodyTmp)
     }
@@ -10081,11 +10119,13 @@ fn buildClosureMirBody(
   // after the parameters.
   if (ci.kind == ClosureKind.FnOnce) {
     const envNd = try typeMayNeedDrop(a, typeck, paramEnvId, envTy)
-    try sub.activeLocals.push(ActiveLocal { .local = envLocal, .scope = fnBodyScope, .needsDrop = envNd })
+    try sub.activeLocals.push(ActiveLocal { .local = envLocal, .scope = fnBodyScope, .needsDrop = envNd, .isOperand = false })
   }
   for (var ci2: usize = 0; ci2 < paramPats.len(); ci2++) {
     const nd = try typeMayNeedDrop(a, typeck, paramEnvId, paramTys.asSlice()[ci2])
-    try sub.activeLocals.push(ActiveLocal { .local = paramMirLocals.asSlice()[ci2], .scope = fnBodyScope, .needsDrop = nd })
+    try sub.activeLocals.push(ActiveLocal {
+      .local = paramMirLocals.asSlice()[ci2], .scope = fnBodyScope, .needsDrop = nd, .isOperand = false
+    })
     if (paramPats.asSlice()[ci2] == ast.NO_ID) {
       continue
     }
@@ -10111,7 +10151,7 @@ fn buildClosureMirBody(
     sub.switchTo(okBb, fnBodyScope)
   }
 
-  _ = try sub.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, bodyExpr, Place.returnPlace(), retTy)
+  _ = try sub.lowerScoped(cs, astArena, crateRes, typeck, fnRes, tokens, interner, bodyExpr, Place.returnPlace(), retTy, span)
   _ = try sub.emitDropAndDeadAlongScopeRange(ROOT_SCOPE, false, span)
   if (!sub.terminated) {
     const bb = sub.curBb
@@ -10205,7 +10245,7 @@ fn lowerAsyncFnDefBody(
   bb.curScope = fnBodyScope
   bb.body.basicBlocks.asMutSlice()[0].terminator.scope = fnBodyScope
   const envNd = try typeMayNeedDrop(a, typeck, coEnvId, coTy)
-  try bb.activeLocals.push(ActiveLocal { .local = envLocal, .scope = fnBodyScope, .needsDrop = envNd })
+  try bb.activeLocals.push(ActiveLocal { .local = envLocal, .scope = fnBodyScope, .needsDrop = envNd, .isOperand = false })
 
   var paramPats = Vec<ast.PatId>.new(a)
   var paramMirLocals = Vec<LocalId>.new(a)
@@ -10240,7 +10280,9 @@ fn lowerAsyncFnDefBody(
   }
   for (var ci: usize = 0; ci < paramPats.len(); ci++) {
     const nd = try typeMayNeedDrop(a, typeck, coEnvId, paramTys.asSlice()[ci])
-    try bb.activeLocals.push(ActiveLocal { .local = paramMirLocals.asSlice()[ci], .scope = fnBodyScope, .needsDrop = nd })
+    try bb.activeLocals.push(ActiveLocal {
+      .local = paramMirLocals.asSlice()[ci], .scope = fnBodyScope, .needsDrop = nd, .isOperand = false
+    })
     if (paramPats.asSlice()[ci] == ast.NO_ID) {
       continue
     }
@@ -10266,7 +10308,7 @@ fn lowerAsyncFnDefBody(
     bb.switchTo(okBb, fnBodyScope)
   }
 
-  _ = try bb.lowerExprInto(cs, astArena, crateRes, typeck, fnResOpt, tokens, interner, bodyExpr, Place.returnPlace(), outTy)
+  _ = try bb.lowerScoped(cs, astArena, crateRes, typeck, fnResOpt, tokens, interner, bodyExpr, Place.returnPlace(), outTy, span)
   _ = try bb.emitDropAndDeadAlongScopeRange(ROOT_SCOPE, false, span)
   if (!bb.terminated) {
     const cur = bb.curBb
@@ -10372,7 +10414,9 @@ fn lowerFnDefBody(
 
     for (var ci: usize = 0; ci < paramPats.len(); ci++) {
       const nd = try bb.activeNeedsDrop(typeck, paramTys.asSlice()[ci])
-      try bb.activeLocals.push(ActiveLocal { .local = paramMirLocals.asSlice()[ci], .scope = fnBodyScope, .needsDrop = nd })
+      try bb.activeLocals.push(ActiveLocal {
+        .local = paramMirLocals.asSlice()[ci], .scope = fnBodyScope, .needsDrop = nd, .isOperand = false
+      })
       if (paramPats.asSlice()[ci] == ast.NO_ID) {
         continue
       }
@@ -10399,10 +10443,8 @@ fn lowerFnDefBody(
     }
   }
 
-  if (isConst && Type.isVariant(&sigOpt, .None)) {
-    _ = try collectExtendedOperands(astArena, crateRes, bodyExpr, &mut bb.staticOperands, 0u32)
-  }
-  _ = try bb.lowerExprInto(cs, astArena, crateRes, typeck, fnResOpt, tokens, interner, bodyExpr, Place.returnPlace(), retTy)
+  if let .None = sigOpt { _ = try bb.extendTemps(cs, astArena, crateRes, fnResOpt, bodyExpr, NO_SCOPE) }
+  _ = try bb.lowerScoped(cs, astArena, crateRes, typeck, fnResOpt, tokens, interner, bodyExpr, Place.returnPlace(), retTy, span)
   _ = try bb.emitDropAndDeadAlongScopeRange(ROOT_SCOPE, false, span)
   if (!bb.terminated) {
     const cur = bb.curBb
@@ -10599,7 +10641,11 @@ pub fn buildCrateMirWithCtx(
 
   var symMain = NO_SYMBOL
   var kwSelfLower = NO_SYMBOL
+  var symArguments = NO_SYMBOL
+  var symArgument = NO_SYMBOL
   if let .Some(intr) = interner {
+    symArguments = match intr.lookup("Arguments") { .Some(x) => x, .None => NO_SYMBOL }
+    symArgument = match intr.lookup("ArgumentV1") { .Some(x) => x, .None => NO_SYMBOL }
     symMain = intr.wk.symMain
     kwSelfLower = intr.wk.kwSelfLower
   } else {
@@ -10614,6 +10660,9 @@ pub fn buildCrateMirWithCtx(
     .mirCrate = mirCrate,
     .symMain = symMain,
     .kwSelfLower = kwSelfLower,
+    .symArguments = symArguments,
+    .symArgument = symArgument,
+    .tailTempsFirst = options.edition == Edition.E2024,
   }
 
   const defsSl = crateRes.defs.asSlice()

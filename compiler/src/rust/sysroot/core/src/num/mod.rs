@@ -591,13 +591,73 @@ macro_rules! impl_wrap_sat_ops {
                 #[inline]
                 fn add_assign(&mut self, rhs: Self) { *self = *self + rhs; }
             }
+            impl AddAssign<$t> for Wrapping<$t> {
+                #[inline]
+                fn add_assign(&mut self, rhs: $t) { *self = *self + Wrapping(rhs); }
+            }
             impl SubAssign for Wrapping<$t> {
                 #[inline]
                 fn sub_assign(&mut self, rhs: Self) { *self = *self - rhs; }
             }
+            impl SubAssign<$t> for Wrapping<$t> {
+                #[inline]
+                fn sub_assign(&mut self, rhs: $t) { *self = *self - Wrapping(rhs); }
+            }
             impl MulAssign for Wrapping<$t> {
                 #[inline]
                 fn mul_assign(&mut self, rhs: Self) { *self = *self * rhs; }
+            }
+            impl MulAssign<$t> for Wrapping<$t> {
+                #[inline]
+                fn mul_assign(&mut self, rhs: $t) { *self = *self * Wrapping(rhs); }
+            }
+            impl DivAssign for Wrapping<$t> {
+                #[inline]
+                fn div_assign(&mut self, rhs: Self) { *self = *self / rhs; }
+            }
+            impl DivAssign<$t> for Wrapping<$t> {
+                #[inline]
+                fn div_assign(&mut self, rhs: $t) { *self = *self / Wrapping(rhs); }
+            }
+            impl RemAssign for Wrapping<$t> {
+                #[inline]
+                fn rem_assign(&mut self, rhs: Self) { *self = *self % rhs; }
+            }
+            impl RemAssign<$t> for Wrapping<$t> {
+                #[inline]
+                fn rem_assign(&mut self, rhs: $t) { *self = *self % Wrapping(rhs); }
+            }
+            impl BitAndAssign for Wrapping<$t> {
+                #[inline]
+                fn bitand_assign(&mut self, rhs: Self) { *self = *self & rhs; }
+            }
+            impl BitAndAssign<$t> for Wrapping<$t> {
+                #[inline]
+                fn bitand_assign(&mut self, rhs: $t) { *self = *self & Wrapping(rhs); }
+            }
+            impl BitOrAssign for Wrapping<$t> {
+                #[inline]
+                fn bitor_assign(&mut self, rhs: Self) { *self = *self | rhs; }
+            }
+            impl BitOrAssign<$t> for Wrapping<$t> {
+                #[inline]
+                fn bitor_assign(&mut self, rhs: $t) { *self = *self | Wrapping(rhs); }
+            }
+            impl BitXorAssign for Wrapping<$t> {
+                #[inline]
+                fn bitxor_assign(&mut self, rhs: Self) { *self = *self ^ rhs; }
+            }
+            impl BitXorAssign<$t> for Wrapping<$t> {
+                #[inline]
+                fn bitxor_assign(&mut self, rhs: $t) { *self = *self ^ Wrapping(rhs); }
+            }
+            impl ShlAssign<usize> for Wrapping<$t> {
+                #[inline]
+                fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs; }
+            }
+            impl ShrAssign<usize> for Wrapping<$t> {
+                #[inline]
+                fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs; }
             }
 
             impl Add for Saturating<$t> {
