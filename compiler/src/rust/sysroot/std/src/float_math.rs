@@ -289,7 +289,7 @@ impl f32 {
     }
 
     #[inline]
-    pub fn mul_add(self, a: f32, b: f32) -> f32 {
+    pub const fn mul_add(self, a: f32, b: f32) -> f32 {
         unsafe { fmaf(self, a, b) }
     }
 
@@ -437,7 +437,7 @@ impl f64 {
     }
 
     #[inline]
-    pub fn mul_add(self, a: f64, b: f64) -> f64 {
+    pub const fn mul_add(self, a: f64, b: f64) -> f64 {
         unsafe { fma(self, a, b) }
     }
 

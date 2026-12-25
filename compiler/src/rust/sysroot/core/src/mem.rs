@@ -28,13 +28,13 @@ pub const fn align_of<T>() -> usize {
 
 /// Returns the size of the pointed-to value in bytes.
 #[inline(always)]
-pub fn size_of_val<T: ?Sized>(val: &T) -> usize {
+pub const fn size_of_val<T: ?Sized>(val: &T) -> usize {
     unsafe { intrinsics::size_of_val(val) }
 }
 
 /// Returns the ABI-required minimum alignment of the pointed-to value in bytes.
 #[inline(always)]
-pub fn align_of_val<T: ?Sized>(val: &T) -> usize {
+pub const fn align_of_val<T: ?Sized>(val: &T) -> usize {
     unsafe { intrinsics::min_align_of_val(val) }
 }
 
@@ -66,7 +66,7 @@ pub const fn replace<T>(dest: &mut T, src: T) -> T {
 
 /// Swaps the values at two mutable locations, without deinitializing either one.
 #[inline]
-pub fn swap<T>(x: &mut T, y: &mut T) {
+pub const fn swap<T>(x: &mut T, y: &mut T) {
     unsafe {
         ptr::swap_nonoverlapping(x, y, 1);
     }
@@ -93,7 +93,7 @@ pub const unsafe fn transmute_copy<Src, Dst>(src: &Src) -> Dst {
 
 /// Returns the value of type `T` represented by the all-zero byte-pattern.
 #[inline]
-pub unsafe fn zeroed<T>() -> T {
+pub const unsafe fn zeroed<T>() -> T {
     let mut val = MaybeUninit::<T>::uninit();
     ptr::write_bytes(val.as_mut_ptr() as *mut u8, 0, size_of::<T>());
     val.assume_init()
@@ -163,7 +163,7 @@ pub const fn discriminant<T>(v: &T) -> Discriminant<T> {
 /// Returns a value uniquely identifying the enum variant in `v`.
 #[cfg(not(silk_rustc))]
 #[inline]
-pub fn discriminant<T>(v: &T) -> Discriminant<T> {
+pub const fn discriminant<T>(v: &T) -> Discriminant<T> {
     Discriminant(::core::mem::discriminant(v))
 }
 
@@ -322,7 +322,7 @@ impl<T> MaybeUninit<T> {
 
     /// Creates a new `MaybeUninit<T>` in a zero-initialized state.
     #[inline]
-    pub fn zeroed() -> MaybeUninit<T> {
+    pub const fn zeroed() -> MaybeUninit<T> {
         let mut u = MaybeUninit::<T>::uninit();
         unsafe {
             ptr::write_bytes(u.as_mut_ptr() as *mut u8, 0, size_of::<T>());
@@ -381,7 +381,7 @@ impl<T> MaybeUninit<T> {
 
     /// Extracts the values from an array of `MaybeUninit<T>`.
     #[inline]
-    pub unsafe fn array_assume_init<const N: usize>(array: [Self; N]) -> [T; N] {
+    pub const unsafe fn array_assume_init<const N: usize>(array: [Self; N]) -> [T; N] {
         let ptr = (&array as *const [Self; N]) as *const [T; N];
         let res = ptr::read(ptr);
         forget(array);

@@ -22,12 +22,12 @@ mod imp {
         Ptr::Target: Unpin,
     {
         #[inline(always)]
-        pub fn new(pointer: Ptr) -> Pin<Ptr> {
+        pub const fn new(pointer: Ptr) -> Pin<Ptr> {
             unsafe { Pin::new_unchecked(pointer) }
         }
 
         #[inline(always)]
-        pub fn into_inner(pin: Pin<Ptr>) -> Ptr {
+        pub const fn into_inner(pin: Pin<Ptr>) -> Ptr {
             pin.__pointer
         }
     }
@@ -81,7 +81,7 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn static_ref(r: &'static T) -> Pin<&'static T> {
+        pub const fn static_ref(r: &'static T) -> Pin<&'static T> {
             unsafe { Pin::new_unchecked(r) }
         }
     }
@@ -95,7 +95,7 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn get_mut(self) -> &'a mut T
+        pub const fn get_mut(self) -> &'a mut T
         where
             T: Unpin,
         {
@@ -122,7 +122,7 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn static_mut(r: &'static mut T) -> Pin<&'static mut T> {
+        pub const fn static_mut(r: &'static mut T) -> Pin<&'static mut T> {
             unsafe { Pin::new_unchecked(r) }
         }
     }

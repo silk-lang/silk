@@ -76,7 +76,7 @@ impl<T, E> Result<T, E> {
     }
 
     #[inline]
-    pub fn as_mut(&mut self) -> Result<&mut T, &mut E> {
+    pub const fn as_mut(&mut self) -> Result<&mut T, &mut E> {
         match *self {
             Ok(ref mut x) => Ok(x),
             Err(ref mut e) => Err(e),
@@ -317,7 +317,7 @@ impl<T, E> Result<T, E> {
 
 impl<T, E> Result<&T, E> {
     #[inline]
-    pub fn copied(self) -> Result<T, E>
+    pub const fn copied(self) -> Result<T, E>
     where
         T: Copy,
     {
@@ -341,7 +341,7 @@ impl<T, E> Result<&T, E> {
 
 impl<T, E> Result<&mut T, E> {
     #[inline]
-    pub fn copied(self) -> Result<T, E>
+    pub const fn copied(self) -> Result<T, E>
     where
         T: Copy,
     {
@@ -365,7 +365,7 @@ impl<T, E> Result<&mut T, E> {
 
 impl<T, E> Result<Option<T>, E> {
     #[inline]
-    pub fn transpose(self) -> Option<Result<T, E>> {
+    pub const fn transpose(self) -> Option<Result<T, E>> {
         match self {
             Ok(Some(x)) => Some(Ok(x)),
             Ok(None) => None,
@@ -376,7 +376,7 @@ impl<T, E> Result<Option<T>, E> {
 
 impl<T, E> Result<Result<T, E>, E> {
     #[inline]
-    pub fn flatten(self) -> Result<T, E> {
+    pub const fn flatten(self) -> Result<T, E> {
         match self {
             Ok(inner) => inner,
             Err(e) => Err(e),

@@ -492,7 +492,7 @@ mod lang_ops {
         }
 
         #[inline]
-        pub fn as_mut(&mut self) -> Bound<&mut T> {
+        pub const fn as_mut(&mut self) -> Bound<&mut T> {
             match *self {
                 Bound::Included(ref mut x) => Bound::Included(x),
                 Bound::Excluded(ref mut x) => Bound::Excluded(x),
@@ -523,7 +523,7 @@ mod lang_ops {
 
     impl<T: Copy> Bound<&T> {
         #[inline]
-        pub fn copied(self) -> Bound<T> {
+        pub const fn copied(self) -> Bound<T> {
             match self {
                 Bound::Included(x) => Bound::Included(*x),
                 Bound::Excluded(x) => Bound::Excluded(*x),

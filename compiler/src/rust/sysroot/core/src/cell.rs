@@ -45,7 +45,7 @@ impl<T> UnsafeCell<T> {
 
     /// Unwraps the value, consuming the cell.
     #[inline(always)]
-    pub fn into_inner(self) -> T {
+    pub const fn into_inner(self) -> T {
         #[cfg(silk_rustc)]
         {
             self.value
@@ -73,7 +73,7 @@ impl<T: ?Sized> UnsafeCell<T> {
 
     /// Returns a mutable reference to the underlying data.
     #[inline(always)]
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         #[cfg(silk_rustc)]
         {
             &mut self.value
@@ -144,13 +144,13 @@ impl<T> Cell<T> {
 
     /// Replaces the contained value with `val`, and returns the old contained value.
     #[inline]
-    pub fn replace(&self, val: T) -> T {
+    pub const fn replace(&self, val: T) -> T {
         mem::replace(unsafe { &mut *self.value.get() }, val)
     }
 
     /// Unwraps the value, consuming the cell.
     #[inline]
-    pub fn into_inner(self) -> T {
+    pub const fn into_inner(self) -> T {
         self.value.into_inner()
     }
 
@@ -167,7 +167,7 @@ impl<T> Cell<T> {
 impl<T: Copy> Cell<T> {
     /// Returns a copy of the contained value.
     #[inline(always)]
-    pub fn get(&self) -> T {
+    pub const fn get(&self) -> T {
         unsafe { *self.value.get() }
     }
 
@@ -190,13 +190,13 @@ impl<T: ?Sized> Cell<T> {
 
     /// Returns a mutable reference to the underlying data.
     #[inline(always)]
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
     }
 
     /// Returns a `&Cell<T>` from a `&mut T`.
     #[inline(always)]
-    pub fn from_mut(t: &mut T) -> &Cell<T> {
+    pub const fn from_mut(t: &mut T) -> &Cell<T> {
         unsafe { &*(t as *mut T as *const Cell<T>) }
     }
 }
@@ -204,7 +204,7 @@ impl<T: ?Sized> Cell<T> {
 impl<T> Cell<[T]> {
     /// Returns a `&[Cell<T>]` from a `&Cell<[T]>`.
     #[inline]
-    pub fn as_slice_of_cells(&self) -> &[Cell<T>] {
+    pub const fn as_slice_of_cells(&self) -> &[Cell<T>] {
         unsafe { &*(self as *const Cell<[T]> as *const [Cell<T>]) }
     }
 }
@@ -410,7 +410,7 @@ impl<T> RefCell<T> {
 
     /// Consumes the `RefCell`, returning the wrapped value.
     #[inline]
-    pub fn into_inner(self) -> T {
+    pub const fn into_inner(self) -> T {
         self.value.into_inner()
     }
 
@@ -810,7 +810,7 @@ impl<T> OnceCell<T> {
     }
 
     #[inline]
-    pub fn into_inner(self) -> Option<T> {
+    pub const fn into_inner(self) -> Option<T> {
         self.inner.into_inner()
     }
 

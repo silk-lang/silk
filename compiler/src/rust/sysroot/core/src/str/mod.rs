@@ -79,7 +79,7 @@ impl fmt::Display for Utf8Error {
 impl crate::error::Error for Utf8Error {}
 
 /// Validates a byte slice as UTF-8, returning `Ok(())` or `Err(Utf8Error)`.
-pub fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+pub const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
     let mut index = 0usize;
     let len = v.len();
 
@@ -216,7 +216,7 @@ pub fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
 
 /// Converts a slice of bytes to a string slice.
 #[inline]
-pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
+pub const fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
     match run_utf8_validation(v) {
         Ok(()) => Ok(unsafe { from_utf8_unchecked(v) }),
         Err(e) => Err(e),
@@ -225,7 +225,7 @@ pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
 
 /// Converts a mutable slice of bytes to a mutable string slice.
 #[inline]
-pub fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
+pub const fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
     match run_utf8_validation(v) {
         Ok(()) => Ok(unsafe { from_utf8_unchecked_mut(v) }),
         Err(e) => Err(e),
@@ -240,7 +240,7 @@ pub const unsafe fn from_utf8_unchecked(v: &[u8]) -> &str {
 
 /// Converts a mutable slice of bytes to a mutable string slice without checking UTF-8 validity.
 #[inline(always)]
-pub unsafe fn from_utf8_unchecked_mut(v: &mut [u8]) -> &mut str {
+pub const unsafe fn from_utf8_unchecked_mut(v: &mut [u8]) -> &mut str {
     &mut *(v as *mut [u8] as *mut str)
 }
 
@@ -2201,7 +2201,7 @@ impl str {
     }
 
     #[inline]
-    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
+    pub const unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
         &mut *(self as *mut str as *mut [u8])
     }
 
@@ -2211,7 +2211,7 @@ impl str {
     }
 
     #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+    pub const fn as_mut_ptr(&mut self) -> *mut u8 {
         unsafe { self.as_bytes_mut().as_mut_ptr() }
     }
 
@@ -2236,12 +2236,12 @@ impl str {
     }
 
     #[inline]
-    pub fn split_at(&self, mid: usize) -> (&str, &str) {
+    pub const fn split_at(&self, mid: usize) -> (&str, &str) {
         str_split_at(self, mid)
     }
 
     #[inline]
-    pub fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
+    pub const fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
         str_split_at_mut(self, mid)
     }
 
@@ -2430,7 +2430,7 @@ impl str {
     }
 
     #[inline]
-    pub fn is_ascii(&self) -> bool {
+    pub const fn is_ascii(&self) -> bool {
         let bytes = self.as_bytes();
         let mut i = 0;
         while i < bytes.len() {

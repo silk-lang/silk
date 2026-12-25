@@ -35,7 +35,7 @@ pub struct BorrowedFd<'fd> {
 
 impl<'fd> BorrowedFd<'fd> {
     #[inline]
-    pub unsafe fn borrow_raw(fd: RawFd) -> Self {
+    pub const unsafe fn borrow_raw(fd: RawFd) -> Self {
         Self {
             fd,
             _marker: PhantomData,

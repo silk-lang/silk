@@ -160,17 +160,17 @@ impl<T> RawVec<T> {
     }
 
     #[inline]
-    pub(crate) fn ptr(&self) -> *mut T {
+    pub(crate) const fn ptr(&self) -> *mut T {
         self.ptr.as_ptr() as *mut T
     }
 
     #[inline]
-    pub(crate) fn non_null(&self) -> NonNull<T> {
+    pub(crate) const fn non_null(&self) -> NonNull<T> {
         self.ptr.cast()
     }
 
     #[inline]
-    pub(crate) fn capacity(&self, current_len: usize) -> usize {
+    pub(crate) const fn capacity(&self, current_len: usize) -> usize {
         if mem::size_of::<T>() == 0 {
             let _ = current_len;
             usize::MAX

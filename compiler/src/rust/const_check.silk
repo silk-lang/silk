@@ -1,0 +1,378 @@
+//! Checks what the bodies of constants, statics and `const fn`s may do (`rust.const_check`), as
+//! rustc's `check_consts` does: only call what is const, look at no address, and leave no mutable
+//! memory behind in the final value.
+import rust.ast { AstArena, Constness }
+import rust.borrowck { knownPlaceTy, operandTy, typeContainsUnsafeCellDepth }
+import rust.diag { DiagBag, DiagCode }
+import rust.mir {
+  BinOp, BorrowKind, CastKind, LocalId, MirBody, MirCrate, Operand, Place, Projection, Rvalue, StatementKind, TerminatorKind
+}
+import rust.mono { ensureTraitCallSelfArg }
+import rust.promote { HAS_CELL, Qualifs }
+import rust.span { IdentInterner, NO_SYMBOL, Span }
+import rust.traits { ImplSourceKind, InferTable, NO_TRAIT_IDX, TraitEnv }
+import rust.typeck { CrateTypeckResult }
+import rust.types { Abi, DefId, GenericArgKind, GenericArgs, Mutability, NO_TY, TyId, TyKind }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text as text
+import std.collections.bytes { ByteBuf }
+
+enum ContextKind : u8 {
+  Fn,
+  Const,
+  Static,
+  StaticMut,
+}
+
+/// The trait an associated function belongs to, and the impl that has it.
+struct Owner {
+  traitDefId: DefId,
+  isImpl: bool,
+  krate: u32,
+}
+
+/// Traits of the standard library that a const context could call if that were stable.
+const CONST_TRAIT_COUNT: usize = 53
+const CONST_TRAITS: [CONST_TRAIT_COUNT]str = {
+  "Add", "AddAssign", "AsMut", "AsRef", "BitAnd", "BitAndAssign", "BitOr", "BitOrAssign", "BitXor", "BitXorAssign", "Borrow",
+  "BorrowMut", "Clone", "Default", "Deref", "DerefMut", "Div", "DivAssign", "DoubleEndedIterator", "Eq", "Fn", "FnMut", "FnOnce",
+  "From", "FromResidual", "FromStr", "Index", "IndexMut", "Into", "IntoIterator", "Iterator", "Mul", "MulAssign", "Neg", "Not",
+  "Ord", "PartialEq", "PartialOrd", "Product", "RangeBounds", "Rem", "RemAssign", "Shl", "ShlAssign", "Shr", "ShrAssign", "Step",
+  "Sub", "SubAssign", "Sum", "Try", "TryFrom", "TryInto"
+}
+
+fn plural(kind: ContextKind) -> &'static [u8] {
+  return match kind {
+    ContextKind.Fn => "constant functions",
+    ContextKind.Const => "constants",
+    ContextKind.Static | ContextKind.StaticMut => "statics",
+  }
+}
+
+struct Checker<'a> {
+  a: AllocRef,
+  typeck: &'a mut CrateTypeckResult,
+  interner: &'a IdentInterner,
+  owners: &'a mut Option<HashMap<DefId, Owner>>,
+  diags: &'a mut DiagBag,
+  body: &'a MirBody,
+  kind: ContextKind,
+  /// Whether the locals of the body have mutable interiors.
+  qualifs: &'a [u8],
+  /// The `?` of the body on `Option` and `Result`, which are no calls in MIR.
+  tries: &'a [Span],
+}
+
+impl<'a> Checker<'a> {
+  fn error(self: &mut Self, code: DiagCode, span: Span, before: &[u8], after: &[u8]) -> Result<bool, AllocError> {
+    var m = ByteBuf.new(self.a)
+    try m.pushBytes(before)
+    try m.pushBytes(after)
+    return self.diags.emitError(code, span, m.asBytes())
+  }
+
+  fn notAllowed(self: &mut Self, code: DiagCode, span: Span, what: &[u8]) -> Result<bool, AllocError> {
+    return self.error(code, span, what, plural(self.kind))
+  }
+
+  /// The trait that `defId` is a function of, by itself or through an impl.
+  fn ownerOf(self: &mut Self, defId: DefId) -> Result<Option<Owner>, AllocError> {
+    if (Type.isVariant(self.owners, .None)) {
+      var m = HashMap<DefId, Owner>.new(self.a)
+      const trs = self.typeck.traitEnv.traits.asSlice()
+      for (var i: usize = 0; i < trs.len; i++) {
+        const ais = trs[i].assocItems.asSlice()
+        for (var k: usize = 0; k < ais.len; k++) {
+          _ = try m.insert(ais[k].defId, Owner { .traitDefId = trs[i].defId, .isImpl = false, .krate = trs[i].defId.krate })
+        }
+      }
+      const ims = self.typeck.traitEnv.impls.asSlice()
+      for (var i: usize = 0; i < ims.len; i++) {
+        if (!ims[i].traitDefId.isValid()) { continue }
+        const ais = ims[i].assocItems.asSlice()
+        for (var k: usize = 0; k < ais.len; k++) {
+          _ = try m.insert(ais[k].defId, Owner { .traitDefId = ims[i].traitDefId, .isImpl = true, .krate = ims[i].defId.krate })
+        }
+      }
+      *self.owners = .Some(m)
+    }
+    if let .Some(m) = self.owners {
+      if let .Some(o) = m.get(&defId) { return .Ok(.Some(*o)) }
+    }
+    return .Ok(.None)
+  }
+
+  /// Whether trait `traitDefId` is one that the standard library declares const.
+  fn isConstTrait(self: &Self, traitDefId: DefId) -> bool {
+    if (traitDefId.krate == 0u32) { return false }
+    const t = match self.typeck.traitEnv.getTrait(traitDefId) {
+      .Some(t) => t,
+      .None => { return false },
+    }
+    if (t.name == NO_SYMBOL) { return false }
+    const n = self.interner.resolve(t.name)
+    for (var i: usize = 0; i < CONST_TRAIT_COUNT; i++) {
+      if (text.eq(n, CONST_TRAITS[i])) { return true }
+    }
+    return false
+  }
+
+  fn isNamed(self: &Self, adt: DefId, name: &[u8]) -> bool {
+    return match self.typeck.traitEnv.getAdt(adt) {
+      .Some(d) => d.name != NO_SYMBOL && text.eq(self.interner.resolve(d.name), name),
+      .None => false,
+    }
+  }
+
+  /// The crate of the impl that a call of a method of `traitDefId` with `args` selects.
+  fn implKrate(self: &mut Self, traitDefId: DefId, args: GenericArgs) -> Result<Option<u32>, AllocError> {
+    const ga = try Vec.fromSlice(self.a, self.typeck.types.genericArgsSlice(args))
+    if (ga.isEmpty() || ga.asSlice()[0].kind != GenericArgKind.TypeArg) { return .Ok(.None) }
+    const selfTy = ga.asSlice()[0].ty
+    var n: usize = 0usize
+    if let .Some(tr) = self.typeck.traitEnv.getTrait(traitDefId) { n = @cast<usize>(tr.generics.explicitTypeAndConstCount) }
+    const end = (1usize + n <= ga.len()) ? (1usize + n) : ga.len()
+    const tArgs = (end > 1usize) ? try self.typeck.types.internGenericArgs(ga.asSlice()[1usize..end]) : GenericArgs.empty()
+    const env = self.typeck.traitEnv.paramEnvIdForDef(self.body.defId)
+    var infer = InferTable.new(self.a)
+    const sol = try self.typeck.traitSolver.solveTrait(
+      &mut self.typeck.traitEnv, &mut self.typeck.types, &mut infer, env, traitDefId, selfTy, tArgs
+    )
+    if (!sol.isProven() || sol.sourceKind != ImplSourceKind.UserImpl || sol.implId == NO_TRAIT_IDX) { return .Ok(.None) }
+    if let .Some(imp) = self.typeck.traitEnv.getImpl(sol.implId) { return .Ok(.Some(imp.defId.krate)) }
+    return .Ok(.None)
+  }
+
+  fn checkCall(self: &mut Self, func: &Operand, operands: &[Operand], span: Span) -> Result<bool, AllocError> {
+    const ty = operandTy(self.typeck, self.body, func)
+    var defId = DefId.invalid()
+    var args = GenericArgs.empty()
+    if let .Constant(mc) = func {
+      defId = mc.defId
+      args = mc.genericArgs
+    }
+    if (!defId.isValid() && ty != NO_TY) {
+      const n = self.typeck.types.node(ty)
+      if (n.kind == TyKind.FnPtr) {
+        return self.notAllowed(DiagCode.None, span, "function pointer calls are not allowed in ")
+      }
+      if (n.kind == TyKind.Closure) {
+        return self.notAllowed(DiagCode.NonConstFnCall, span, "cannot call non-const closure in ")
+      }
+      if (n.kind == TyKind.FnDef) {
+        defId = n.defId
+        args = n.args
+      }
+    }
+    if (!defId.isValid()) { return .Ok(true) }
+    if let .Some(o) = try self.ownerOf(defId) {
+      var krate: Option<u32> = .Some(o.krate)
+      if (!o.isImpl) {
+        const arg0 = operands.len > 0 ? operandTy(self.typeck, self.body, &operands[0]) : NO_TY
+        const full = try ensureTraitCallSelfArg(self.a, defId, args, arg0, &mut self.typeck.types, &self.typeck.traitEnv)
+        krate = try self.implKrate(o.traitDefId, full)
+      }
+      const coreKrate = self.typeck.traitEnv.wellKnown.traitClone.krate
+      if (self.isConstTrait(o.traitDefId)) {
+        if let .Some(k) = krate {
+          if (k == coreKrate) {
+            _ = try self.notAllowed(DiagCode.UnstableFeature, span, "cannot call conditionally-const method in ")
+            return self.error(DiagCode.None, span, "the trait of this method is not yet stable as a const trait", "")
+          }
+        }
+      }
+      return self.notAllowed(DiagCode.NonConstFnCall, span, "cannot call non-const method in ")
+    }
+    const sig = match self.typeck.traitEnv.getFn(defId) {
+      .Some(s) => s,
+      .None => { return .Ok(true) },
+    }
+    const isStd = defId.krate != 0u32 && defId.krate <= self.typeck.traitEnv.wellKnown.traitClone.krate
+    const name: &[u8] = (sig.name == NO_SYMBOL) ? "" : self.interner.resolve(sig.name)
+    if (isStd && text.eq(name, "panic_display")) {
+      const ga = self.typeck.types.genericArgsSlice(args)
+      var t = NO_TY
+      if (ga.len > 0 && ga[0].kind == GenericArgKind.TypeArg) { t = ga[0].ty }
+      if (t != NO_TY && self.typeck.types.node(t).kind == TyKind.Ref) { t = self.typeck.types.node(t).inner }
+      if (t == NO_TY || self.typeck.types.node(t).kind == TyKind.Str) { return .Ok(true) }
+      return self.diags.emitError(DiagCode.None, span, "argument to `panic!()` in a const context must have type `&str`")
+    }
+    if (sig.constness == Constness.Const || sig.abi == Abi.RustIntrinsic) { return .Ok(true) }
+    if (isStd && text.eq(name, "new")) {
+      const rt = self.typeck.types.node(sig.retTy)
+      if (rt.kind == TyKind.Adt && self.isNamed(rt.defId, "ArgumentV1")) {
+        return self.notAllowed(DiagCode.NonConstFnCall, span, "cannot call non-const formatting macro in ")
+      }
+    }
+    var m = ByteBuf.new(self.a)
+    try m.pushStr("cannot call non-const function `")
+    try m.pushBytes(name)
+    try m.pushStr("` in ")
+    try m.pushBytes(plural(self.kind))
+    return self.diags.emitError(DiagCode.NonConstFnCall, span, m.asBytes())
+  }
+
+  /// Whether the body itself ends the storage of `l`, so that a borrow of it cannot be in the result.
+  fn isTransient(self: &Self, l: LocalId) -> bool {
+    const bbs = self.body.basicBlocks.asSlice()
+    for (var b: usize = 0; b < bbs.len; b++) {
+      if (bbs[b].isCleanup) { continue }
+      const stmts = bbs[b].statements.asSlice()
+      for (var i: usize = 0; i < stmts.len; i++) {
+        if let .StorageDead(d) = stmts[i].kind { if (d == l) { return true } }
+      }
+    }
+    return false
+  }
+
+  fn isIndirect(self: &Self, p: Place) -> bool {
+    const projs = self.body.placeProjections(p)
+    for (var i: usize = 0; i < projs.len; i++) {
+      if (Type.isVariant(&projs[i], .Deref)) { return true }
+    }
+    return false
+  }
+
+  fn checkBorrow(self: &mut Self, p: Place, isMut: bool, span: Span) -> Result<bool, AllocError> {
+    if (self.kind == ContextKind.Fn || self.isIndirect(p)) { return .Ok(true) }
+    if (isMut) {
+      if (self.kind == ContextKind.StaticMut) { return .Ok(true) }
+      const ty = knownPlaceTy(self.typeck, self.body, p)
+      if (ty != NO_TY) {
+        const n = self.typeck.types.node(ty)
+        if (n.kind == TyKind.Array && n.constVal.lo == 0u64) { return .Ok(true) }
+      }
+      if (self.isTransient(p.local)) { return .Ok(true) }
+      return self.diags.emitError(
+        DiagCode.MutableBorrowEscaping, span,
+        "mutable borrows of temporaries that have their lifetime extended until the end of the program are not allowed"
+      )
+    }
+    if ((self.qualifs[@cast<usize>(p.local)] & HAS_CELL) == 0u8) { return .Ok(true) }
+    var visited = Vec<TyId>.new(self.a)
+    const ty = knownPlaceTy(self.typeck, self.body, p)
+    if (!try typeContainsUnsafeCellDepth(self.a, self.typeck, ty, GenericArgs.empty(), &mut visited, 0u32)) { return .Ok(true) }
+    if (self.isTransient(p.local)) { return .Ok(true) }
+    return self.diags.emitError(
+      DiagCode.InteriorMutableBorrowEscaping, span,
+      "interior mutable shared borrows of temporaries that have their lifetime extended until the end of the program are not allowed"
+    )
+  }
+
+  fn checkRvalue(self: &mut Self, rv: &Rvalue, span: Span) -> Result<bool, AllocError> {
+    match rv {
+      .Ref { kind, place, .. } => {
+        return self.checkBorrow(*place, *kind == BorrowKind.Mut || *kind == BorrowKind.TwoPhaseMut, span)
+      },
+      .Cast { kind, operand, ty } => {
+        if (*kind == CastKind.Transmute || *ty == NO_TY) { return .Ok(true) }
+        const st = operandTy(self.typeck, self.body, operand)
+        if (st == NO_TY) { return .Ok(true) }
+        const sk = self.typeck.types.node(st).kind
+        const dk = self.typeck.types.node(*ty).kind
+        if ((dk == TyKind.Int || dk == TyKind.Uint) && (sk == TyKind.RawPtr || sk == TyKind.FnPtr || sk == TyKind.FnDef)) {
+          return self.diags.emitError(DiagCode.None, span, "pointers cannot be cast to integers during const eval")
+        }
+      },
+      .BinaryOp { op, lhs, .. } => {
+        const o = *op
+        if (o != BinOp.Eq && o != BinOp.Ne && o != BinOp.Lt && o != BinOp.Le && o != BinOp.Gt && o != BinOp.Ge) { return .Ok(true) }
+        const lt = operandTy(self.typeck, self.body, lhs)
+        if (lt == NO_TY) { return .Ok(true) }
+        const k = self.typeck.types.node(lt).kind
+        if (k == TyKind.RawPtr || k == TyKind.FnPtr) {
+          return self.diags.emitError(DiagCode.None, span, "pointers cannot be reliably compared during const eval")
+        }
+      },
+      _ => {},
+    }
+    return .Ok(true)
+  }
+
+  fn check(self: &mut Self) -> Result<bool, AllocError> {
+    const bbs = self.body.basicBlocks.asSlice()
+    for (var b: usize = 0; b < bbs.len; b++) {
+      if (bbs[b].isCleanup) { continue }
+      const stmts = bbs[b].statements.asSlice()
+      for (var i: usize = 0; i < stmts.len; i++) {
+        if let .Assign { rvalue, .. } = &stmts[i].kind { _ = try self.checkRvalue(rvalue, stmts[i].span) }
+      }
+      if (Type.isVariant(&bbs[b].terminator.kind, .SwitchInt)) {
+        const sp = bbs[b].terminator.span
+        for (var i: usize = 0; i < self.tries.len; i++) {
+          if (!self.tries[i].equals(sp)) { continue }
+          _ = try self.notAllowed(DiagCode.UnstableFeature, sp, "`?` is not allowed in ")
+          _ = try self.diags.emitError(DiagCode.None, sp, "`Try` is not yet stable as a const trait")
+          _ = try self.diags.emitError(DiagCode.None, sp, "`FromResidual` is not yet stable as a const trait")
+          break
+        }
+      }
+      if let .Call { func, args, .. } = &bbs[b].terminator.kind { _ = try self.checkCall(func, args.asSlice(), bbs[b].terminator.span) }
+    }
+    return .Ok(true)
+  }
+}
+
+/// Checks the const contexts among the bodies of `mir`, or with `only` just those of that list.
+/// Returns those with errors.
+pub fn checkConsts(
+  a: AllocRef,
+  astArena: &AstArena,
+  typeck: &mut CrateTypeckResult,
+  mir: &MirCrate,
+  interner: &IdentInterner,
+  only: Option<&HashMap<DefId, bool>>,
+  diags: &mut DiagBag,
+) -> Result<Vec<DefId>, AllocError> {
+  var failed = Vec<DefId>.new(a)
+  // The standard library uses features of its own.
+  if (typeck.traitEnv.allowBuiltinInherentImpls) { return .Ok(failed) }
+  const bodies = mir.bodies.asSlice()
+  var constBodies = HashMap<DefId, u32>.new(a)
+  for (var b: usize = 0; b < bodies.len; b++) {
+    const m = &bodies[b]
+    if (m.isConst && m.argCount == 0u32 && m.defId.isValid() && !m.locals.isEmpty()) { _ = try constBodies.insert(m.defId, @cast<u32>(b)) }
+  }
+  var known = HashMap<DefId, u8>.new(a)
+  var owners = Option<HashMap<DefId, Owner>>.None
+  for (var b: usize = 0; b < bodies.len; b++) {
+    const m = &bodies[b]
+    if (!m.defId.isValid() || m.locals.isEmpty()) { continue }
+    if let .Some(o) = only { if (!o.contains(&m.defId)) { continue } }
+    if (typeck.hasErrors) {
+      if let .Some(fr) = typeck.fnResults.get(&m.defId.index) { if (fr.hasErrors) { continue } }
+    }
+    var kind = ContextKind.Const
+    if let .Some(sig) = typeck.traitEnv.getFn(m.defId) {
+      if (sig.constness != Constness.Const) { continue }
+      kind = ContextKind.Fn
+    } else if (!m.isConst || m.argCount != 0u32) {
+      continue
+    } else if let .Some(vi) = typeck.traitEnv.getValue(m.defId) {
+      if (vi.isStatic) { kind = vi.mutability == Mutability.Mut ? ContextKind.StaticMut : ContextKind.Static }
+    }
+    var locals = Vec<u8>.new(a)
+    if (kind != ContextKind.Fn) {
+      const env = typeck.traitEnv.paramEnvIdForDef(m.defId)
+      var q = Qualifs.make(a, typeck, bodies, &constBodies, &mut known, env)
+      locals = try q.localsOf(m, 0u32)
+    }
+    var tries = Vec<Span>.new(a)
+    if let .Some(fr) = typeck.fnResults.get(&m.defId.index) {
+      for (var i: usize = 0; i < fr.tryDesugars.slotCount(); i++) {
+        if (!fr.tryDesugars.slotOccupied(i)) { continue }
+        try tries.push(astArena.exprs.asSlice()[@cast<usize>(*fr.tryDesugars.slotKey(i))].span)
+      }
+    }
+    const before = diags.errorCount
+    var c = Checker {
+      .a = a, .typeck = typeck, .interner = interner, .owners = &mut owners, .diags = diags, .body = m, .kind = kind, .qualifs = locals.asSlice(), .tries = tries.asSlice(),
+    }
+    _ = try c.check()
+    if (diags.errorCount != before) { try failed.push(m.defId) }
+  }
+  return .Ok(failed)
+}

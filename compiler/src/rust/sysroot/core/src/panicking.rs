@@ -47,7 +47,7 @@ pub const fn panic(expr: &'static str) -> ! {
 #[cold]
 #[inline(never)]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn panic_display<T: fmt::Display>(x: &T) -> ! {
+pub const fn panic_display<T: fmt::Display>(x: &T) -> ! {
     let args = [fmt::ArgumentV1::new(x, fmt::Display::fmt)];
     let pieces = ["", ""];
     panic_fmt(fmt::Arguments::new_v1(&pieces, &args))
@@ -58,7 +58,7 @@ pub fn panic_display<T: fmt::Display>(x: &T) -> ! {
 #[inline(never)]
 #[cfg_attr(silk_rustc, lang = "panic_nounwind")]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn panic_nounwind(expr: &'static str) -> ! {
+pub const fn panic_nounwind(expr: &'static str) -> ! {
     panic_nounwind_fmt(fmt::Arguments::new_const(&[expr]), false)
 }
 
@@ -67,7 +67,7 @@ pub fn panic_nounwind(expr: &'static str) -> ! {
 #[inline(never)]
 #[cfg_attr(silk_rustc, lang = "panic_nounwind_fmt")]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn panic_nounwind_fmt(fmt: fmt::Arguments<'_>, force_no_backtrace: bool) -> ! {
+pub const fn panic_nounwind_fmt(fmt: fmt::Arguments<'_>, force_no_backtrace: bool) -> ! {
     do_panic(fmt, false, force_no_backtrace)
 }
 
@@ -84,7 +84,7 @@ pub fn panic_explicit() -> ! {
 #[inline(never)]
 #[cfg_attr(silk_rustc, lang = "panic_fmt")]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn panic_fmt(fmt: fmt::Arguments<'_>) -> ! {
+pub const fn panic_fmt(fmt: fmt::Arguments<'_>) -> ! {
     do_panic(fmt, true, false)
 }
 

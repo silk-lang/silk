@@ -51,13 +51,13 @@ pub const fn without_provenance_mut<T>(addr: usize) -> *mut T {
 
 /// Creates a pointer from an address that `expose_provenance` gave.
 #[inline(always)]
-pub fn with_exposed_provenance<T>(addr: usize) -> *const T {
+pub const fn with_exposed_provenance<T>(addr: usize) -> *const T {
     addr as *const T
 }
 
 /// Creates a mutable pointer from an address that `expose_provenance` gave.
 #[inline(always)]
-pub fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
+pub const fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
     addr as *mut T
 }
 
@@ -93,7 +93,7 @@ pub const fn from_ref<T: ?Sized>(r: &T) -> *const T {
 
 /// Converts a mutable reference to a mutable raw pointer.
 #[inline(always)]
-pub fn from_mut<T: ?Sized>(r: &mut T) -> *mut T {
+pub const fn from_mut<T: ?Sized>(r: &mut T) -> *mut T {
     r as *mut T
 }
 
@@ -204,7 +204,7 @@ pub unsafe fn replace<T>(dst: *mut T, src: T) -> T {
 /// Swaps the values at two mutable locations of the same type, without deinitializing either.
 /// The regions may overlap.
 #[inline]
-pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
+pub const unsafe fn swap<T>(x: *mut T, y: *mut T) {
     let mut tmp = MaybeUninit::<T>::uninit();
     copy_nonoverlapping(x, tmp.as_mut_ptr(), 1);
     copy(y, x, 1);
@@ -213,7 +213,7 @@ pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
 
 /// Swaps `count * size_of::<T>()` bytes between two non-overlapping regions `x` and `y`.
 #[inline]
-pub unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
+pub const unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
     let mut a = x as *mut u8;
     let mut b = y as *mut u8;
     let total = count * mem::size_of::<T>();
@@ -484,13 +484,13 @@ impl<T> NonNull<T> {
 
     /// Replaces the value at `self` with `src`, returning the old value.
     #[inline(always)]
-    pub unsafe fn replace(self, src: T) -> T {
+    pub const unsafe fn replace(self, src: T) -> T {
         replace(self.as_ptr(), src)
     }
 
     /// Swaps the values at `self` and `with`.
     #[inline(always)]
-    pub unsafe fn swap(self, with: NonNull<T>) {
+    pub const unsafe fn swap(self, with: NonNull<T>) {
         swap(self.as_ptr(), with.as_ptr());
     }
 
@@ -541,7 +541,7 @@ impl<T> NonNull<T> {
 
     /// Returns a mutable reference to `MaybeUninit<T>`.
     #[inline(always)]
-    pub unsafe fn as_uninit_mut<'a>(self) -> &'a mut MaybeUninit<T> {
+    pub const unsafe fn as_uninit_mut<'a>(self) -> &'a mut MaybeUninit<T> {
         &mut *(self.as_ptr() as *mut MaybeUninit<T>)
     }
 }
@@ -575,7 +575,7 @@ impl<T: ?Sized> NonNull<T> {
 
     /// Returns a unique reference to the value.
     #[inline(always)]
-    pub unsafe fn as_mut<'a>(&mut self) -> &'a mut T {
+    pub const unsafe fn as_mut<'a>(&mut self) -> &'a mut T {
         &mut *self.as_ptr()
     }
 
@@ -655,7 +655,7 @@ impl<T> NonNull<[T]> {
 
     /// Returns a mutable reference to a slice of `MaybeUninit<T>`.
     #[inline(always)]
-    pub unsafe fn as_uninit_slice_mut<'a>(self) -> &'a mut [MaybeUninit<T>] {
+    pub const unsafe fn as_uninit_slice_mut<'a>(self) -> &'a mut [MaybeUninit<T>] {
         crate::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut MaybeUninit<T>, self.len())
     }
 }

@@ -257,7 +257,7 @@ mod shims {
     }
 
     #[inline(always)]
-    pub unsafe fn size_of_val<T: ?Sized>(val: *const T) -> usize {
+    pub const unsafe fn size_of_val<T: ?Sized>(val: *const T) -> usize {
         ::core::mem::size_of_val(&*val)
     }
 
@@ -317,7 +317,7 @@ mod shims {
     }
 
     #[inline(always)]
-    pub fn forget<T>(arg: T) {
+    pub const fn forget<T>(arg: T) {
         ::core::mem::forget(arg);
     }
 
@@ -327,7 +327,7 @@ mod shims {
     }
 
     #[inline(always)]
-    pub unsafe fn raw_eq<T>(a: &T, b: &T) -> bool {
+    pub const unsafe fn raw_eq<T>(a: &T, b: &T) -> bool {
         let sz = ::core::mem::size_of::<T>();
         let pa = (a as *const T) as *const u8;
         let pb = (b as *const T) as *const u8;

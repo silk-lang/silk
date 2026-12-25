@@ -240,7 +240,7 @@ pub const fn len_utf16(c: char) -> usize {
 }
 
 #[inline]
-pub fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
+pub const fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
     let code = c as u32;
     let len = len_utf8(c);
     if dst.len() < len {
@@ -268,7 +268,7 @@ pub fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
 }
 
 #[inline]
-pub fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
+pub const fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
     let code = c as u32;
     if code < 0x1_0000 {
         if dst.is_empty() {

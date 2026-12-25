@@ -237,7 +237,7 @@ unsafe impl Sync for Waker {}
 
 impl Waker {
     #[inline]
-    pub unsafe fn from_raw(waker: RawWaker) -> Waker {
+    pub const unsafe fn from_raw(waker: RawWaker) -> Waker {
         Waker { waker }
     }
 
@@ -270,7 +270,7 @@ impl Waker {
     }
 
     #[inline]
-    pub fn noop() -> &'static Waker {
+    pub const fn noop() -> &'static Waker {
         const NOOP_VTABLE: RawWakerVTable = RawWakerVTable::new(
             |p| RawWaker::new(p, &NOOP_VTABLE),
             |_| {},
@@ -317,7 +317,7 @@ pub struct Context<'a> {
 
 impl<'a> Context<'a> {
     #[inline]
-    pub fn from_waker(waker: &'a Waker) -> Self {
+    pub const fn from_waker(waker: &'a Waker) -> Self {
         Context {
             waker,
             _marker: PhantomData,

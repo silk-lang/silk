@@ -85,7 +85,7 @@ pub const fn from_ref<T>(s: &T) -> &[T; 1] {
 
 /// Converts a mutable reference to `T` into a mutable slice of length 1 (without copying).
 #[inline(always)]
-pub fn from_mut<T>(s: &mut T) -> &mut [T; 1] {
+pub const fn from_mut<T>(s: &mut T) -> &mut [T; 1] {
     unsafe { &mut *(s as *mut T as *mut [T; 1]) }
 }
 
@@ -357,13 +357,13 @@ impl<T, const N: usize> [T; N] {
     }
 
     #[inline]
-    pub fn each_ref(&self) -> [&T; N] {
+    pub const fn each_ref(&self) -> [&T; N] {
         let mut it = self.iter();
         from_fn(|_| it.next().unwrap())
     }
 
     #[inline]
-    pub fn each_mut(&mut self) -> [&mut T; N] {
+    pub const fn each_mut(&mut self) -> [&mut T; N] {
         let mut it = self.iter_mut();
         from_fn(|_| it.next().unwrap())
     }

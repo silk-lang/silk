@@ -887,27 +887,27 @@ mod silk_prim_impls {
         #[inline]
         pub const fn len_utf16(self) -> usize { crate::char::len_utf16(self) }
         #[inline]
-        pub fn encode_utf8(self, dst: &mut [u8]) -> &mut str { crate::char::encode_utf8_raw(self, dst) }
+        pub const fn encode_utf8(self, dst: &mut [u8]) -> &mut str { crate::char::encode_utf8_raw(self, dst) }
         #[inline]
-        pub fn encode_utf16(self, dst: &mut [u16]) -> &mut [u16] { crate::char::encode_utf16_raw(self, dst) }
+        pub const fn encode_utf16(self, dst: &mut [u16]) -> &mut [u16] { crate::char::encode_utf16_raw(self, dst) }
         #[inline]
         pub const fn to_digit(self, radix: u32) -> Option<u32> { crate::char::to_digit(self, radix) }
         #[inline]
         pub const fn is_digit(self, radix: u32) -> bool { crate::char::is_digit(self, radix) }
         #[inline]
-        pub fn is_whitespace(self) -> bool { crate::char::is_whitespace(self) }
+        pub const fn is_whitespace(self) -> bool { crate::char::is_whitespace(self) }
         #[inline]
         pub fn is_alphabetic(self) -> bool { crate::char::is_alphabetic(self) }
         #[inline]
-        pub fn is_lowercase(self) -> bool { crate::char::is_lowercase(self) }
+        pub const fn is_lowercase(self) -> bool { crate::char::is_lowercase(self) }
         #[inline]
-        pub fn is_uppercase(self) -> bool { crate::char::is_uppercase(self) }
+        pub const fn is_uppercase(self) -> bool { crate::char::is_uppercase(self) }
         #[inline]
         pub fn is_numeric(self) -> bool { crate::char::is_numeric(self) }
         #[inline]
         pub fn is_alphanumeric(self) -> bool { crate::char::is_alphanumeric(self) }
         #[inline]
-        pub fn is_control(self) -> bool { crate::char::is_control(self) }
+        pub const fn is_control(self) -> bool { crate::char::is_control(self) }
         #[inline]
         pub fn to_lowercase(self) -> crate::char::ToLowercase { crate::char::to_lowercase(self) }
         #[inline]
@@ -1148,7 +1148,7 @@ mod silk_prim_impls {
                 pub const BITS: u32 = $bits;
 
                 #[inline]
-                pub fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
+                pub const fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
                     match crate::num::parse_int::parse_unsigned_u128(src, radix, Self::MAX as u128) {
                         Ok(v) => Ok(v as Self),
                         Err(e) => Err(e),
@@ -1398,7 +1398,7 @@ mod silk_prim_impls {
                 pub const BITS: u32 = $bits;
 
                 #[inline]
-                pub fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
+                pub const fn from_str_radix(src: &str, radix: u32) -> Result<Self, crate::num::ParseIntError> {
                     let min_abs = (0 as $u).wrapping_sub(Self::MIN as $u) as u128;
                     match crate::num::parse_int::parse_signed_i128(src, radix, min_abs, Self::MAX as u128) {
                         Ok(v) => Ok(v as Self),
@@ -1684,12 +1684,12 @@ mod silk_prim_impls {
             true
         }
         #[inline]
-        pub fn make_ascii_lowercase(&mut self) {
+        pub const fn make_ascii_lowercase(&mut self) {
             let mut i = 0;
             while i < self.len() { self[i].make_ascii_lowercase(); i += 1; }
         }
         #[inline]
-        pub fn make_ascii_uppercase(&mut self) {
+        pub const fn make_ascii_uppercase(&mut self) {
             let mut i = 0;
             while i < self.len() { self[i].make_ascii_uppercase(); i += 1; }
         }
@@ -1721,8 +1721,8 @@ mod silk_prim_impls {
         #[inline] pub const fn to_ascii_uppercase(&self) -> u8 {
             if *self >= b'a' && *self <= b'z' { *self - 32 } else { *self }
         }
-        #[inline] pub fn make_ascii_lowercase(&mut self) { *self = self.to_ascii_lowercase(); }
-        #[inline] pub fn make_ascii_uppercase(&mut self) { *self = self.to_ascii_uppercase(); }
+        #[inline] pub const fn make_ascii_lowercase(&mut self) { *self = self.to_ascii_lowercase(); }
+        #[inline] pub const fn make_ascii_uppercase(&mut self) { *self = self.to_ascii_uppercase(); }
         #[inline] pub const fn eq_ignore_ascii_case(&self, other: &u8) -> bool {
             self.to_ascii_lowercase() == other.to_ascii_lowercase()
         }
@@ -1947,7 +1947,7 @@ mod silk_prim_impls {
         #[inline] pub const unsafe fn as_ref<'a>(self) -> Option<&'a T> {
             if self.is_null() { None } else { Some(&*self) }
         }
-        #[inline] pub unsafe fn as_mut<'a>(self) -> Option<&'a mut T> {
+        #[inline] pub const unsafe fn as_mut<'a>(self) -> Option<&'a mut T> {
             if self.is_null() { None } else { Some(&mut *self) }
         }
         #[inline] pub const fn addr(self) -> usize { self as *const u8 as usize }
@@ -2000,7 +2000,7 @@ mod silk_prim_impls {
         #[inline] pub const unsafe fn copy_from_nonoverlapping(self, src: *const T, count: usize) { crate::ptr::copy_nonoverlapping(src, self, count); }
         #[inline] pub const unsafe fn copy_to(self, dest: *mut T, count: usize) { crate::ptr::copy(self, dest, count); }
         #[inline] pub const unsafe fn copy_to_nonoverlapping(self, dest: *mut T, count: usize) { crate::ptr::copy_nonoverlapping(self, dest, count); }
-        #[inline] pub unsafe fn replace(self, src: T) -> T { crate::ptr::replace(self, src) }
-        #[inline] pub unsafe fn swap(self, with: *mut T) { crate::ptr::swap(self, with); }
+        #[inline] pub const unsafe fn replace(self, src: T) -> T { crate::ptr::replace(self, src) }
+        #[inline] pub const unsafe fn swap(self, with: *mut T) { crate::ptr::swap(self, with); }
     }
 }
