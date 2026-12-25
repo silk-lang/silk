@@ -1,0 +1,4031 @@
+//! Target-accurate Rust type layout engine, niche optimizer, and C ABI shape converter (`rust.layout`).
+//!
+//! Computes `rustc`-compatible [`TyLayout`]s for primitives, references, raw pointers, DST fat
+//! pointers, `#[repr(Rust)]` field-reordered structs/tuples, `#[repr(C)]`, `#[repr(transparent)]`,
+//! `#[repr(packed(N))]`, `#[repr(align(N))]`, `#[repr(simd)]`, unions, fieldless C-like and
+//! explicit-repr enums, uninhabited-variant elimination, tagless niche-optimized enums (`Option`,
+//! `Result`, `NonZero`, `NonNull`, `Box`, nested `Option`), and tagged multi-variant enums, plus
+//! conversion to [`backend.cabi_classifier.Shape`] for `extern "C"` FFI.
+import backend.cabi_classifier { Field, FieldClass, Shape, fieldLimit }
+import rust.span { IdentInterner, NO_SYMBOL, SymbolId }
+import rust.types {
+  Abi,
+  closureCapturesEnd,
+  ConstVal,
+  ConstValKind,
+  DefId,
+  FloatTy,
+  GenericArg,
+  GenericArgKind,
+  GenericArgs,
+  IntTy,
+  Mutability,
+  NO_TY,
+  Safety,
+  TyId,
+  TyKind,
+  TyNode,
+  TypeArena,
+  UintTy,
+}
+import semantic.ctarget { CTarget, IntKind }
+import semantic.target { Id as TargetId, Layout as SemLayout, Target }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.num { checkedAddU64, checkedMulU64 }
+test import backend.cabi_classifier { Passing, RegisterClass, classify }
+test import rust.types { ExistentialPred }
+test import std.testing {
+  expectEqual,
+  expectErr,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectTrue,
+  testAlloc,
+}
+
+/// Dense layout index inside [`LayoutEngine`].
+pub type LayoutId = u32
+
+/// Sentinel layout ID meaning absent/invalid layout.
+pub const NO_LAYOUT: LayoutId = ~0u32
+
+/// Error returned when computing a Rust type layout fails.
+pub enum LayoutError : u8 {
+  InvalidType,
+  UnsizedFieldNotLast,
+  CycleDetected,
+  SizeOverflow,
+  UnknownAdt,
+  AllocFailed,
+}
+
+fn mapAlloc<T>(r: Result<T, AllocError>) -> Result<T, LayoutError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(LayoutError.AllocFailed),
+  }
+}
+
+/// 128-bit unsigned integer value `(lo, hi)` for scalar valid ranges and niche counts.
+pub struct U128Val {
+  pub lo: u64,
+  pub hi: u64,
+}
+
+/// Inclusive modular valid range `[start ..= end]` inside `2^(8 * scalarSize)`.
+///
+/// Supports both unwrapped ranges (`start <= end`, e.g. `bool` `0..=1`, `char` `0..=0x10FFFF`) and
+/// wrapped ranges (`start > end`, e.g. `NonZeroU8` `1..=255` or `1..=MAX` where `0` is the niche).
+pub struct WrappingRange {
+  pub start: U128Val,
+  pub end: U128Val,
+}
+
+/// ABI classification of a scalar value inside [`ScalarSpec`].
+pub enum ScalarValueKind : u8 {
+  Int,
+  Float,
+  Pointer,
+}
+
+/// Scalar machine representation with exact valid bit-pattern range.
+pub struct ScalarSpec {
+  pub kind: ScalarValueKind,
+  pub size: u8,
+  pub isSigned: bool,
+  pub validRange: WrappingRange,
+}
+
+/// Target-independent ABI passing representation of a laid-out Rust type.
+pub enum AbiSpec {
+  Uninhabited,
+  Scalar(ScalarSpec),
+  ScalarPair {
+    a: ScalarSpec,
+    b: ScalarSpec,
+  },
+  Vector {
+    elem: ScalarSpec,
+    count: u32,
+  },
+  Aggregate {
+    sized: bool,
+  },
+}
+
+/// Scalar niche located at `offset` bytes inside a type layout.
+pub struct NicheInfo {
+  pub offset: u64,
+  pub scalarSize: u8,
+  pub validRange: WrappingRange,
+  pub nicheStart: U128Val,
+  pub nicheCount: U128Val,
+}
+
+/// Storage layout shape of fields within a struct, tuple, array, union, or enum variant.
+pub owned enum FieldsShape {
+  Primitive,
+  Arbitrary {
+    offsets: Vec<u64>,
+    fieldTypes: Vec<TyId>,
+    memoryOrder: Vec<u32>,
+  },
+  Array {
+    stride: u64,
+    count: u64,
+    elemTy: TyId,
+  },
+  Union {
+    fieldTypes: Vec<TyId>,
+  },
+}
+
+/// Tag encoding strategy for multi-variant enums.
+pub enum TagEncodingKind : u8 {
+  Direct,
+  Niche,
+}
+
+/// Per-variant layout metadata inside [`VariantsLayout.Multiple`].
+pub owned struct VariantLayout {
+  pub variantIdx: u32,
+  pub size: u64,
+  pub align: u32,
+  pub isUninhabited: bool,
+  /// Logical Rust discriminant value (`0, 1, ...` or explicit discriminant).
+  pub discrLo: u64,
+  pub discrHi: u64,
+  pub discrSigned: bool,
+  /// Physical tag / niche value written into tag memory.
+  pub physTagLo: u64,
+  pub physTagHi: u64,
+  pub fields: FieldsShape,
+  pub niche: Option<NicheInfo>,
+}
+
+/// Enum / aggregate variant layout description.
+pub owned enum VariantsLayout {
+  Empty,
+  Single {
+    index: u32,
+  },
+  Multiple {
+    tagEncoding: TagEncodingKind,
+    tagOffset: u64,
+    tagSize: u8,
+    tagSigned: bool,
+    untaggedVariant: u32,
+    nicheRange: WrappingRange,
+    nicheStart: U128Val,
+    nicheCount: U128Val,
+    variants: Vec<VariantLayout>,
+  },
+}
+
+/// Complete Rust type layout matching `rustc`'s `TyAndLayout`.
+pub owned struct TyLayout {
+  pub ty: TyId,
+  pub size: u64,
+  pub align: u32,
+  pub abi: AbiSpec,
+  pub variants: VariantsLayout,
+  pub fields: FieldsShape,
+  pub niche: Option<NicheInfo>,
+  pub isUnsized: bool,
+  pub isUninhabited: bool,
+}
+
+/// Explicit integer representation kind from `#[repr(u8..i128)]`.
+pub enum ReprIntKind : u8 {
+  None,
+  I8,
+  I16,
+  I32,
+  I64,
+  I128,
+  Isize,
+  U8,
+  U16,
+  U32,
+  U64,
+  U128,
+  Usize,
+}
+
+/// Parsed Rust `#[repr(...)]` and lang-item layout attributes for an ADT.
+pub struct ReprSpec {
+  pub isC: bool,
+  pub isTransparent: bool,
+  pub isSimd: bool,
+  pub isPacked: bool,
+  pub packAlign: u32,
+  pub explicitAlign: u32,
+  pub intRepr: ReprIntKind,
+  pub validRangeActive: bool,
+  pub validStart: U128Val,
+  pub validEnd: U128Val,
+  pub noNiches: bool,
+  pub isPhantomData: bool,
+  /// Bit `i` is set when generic parameter `i` of the ADT is `?Sized`.
+  pub maybeUnsizedParams: u64,
+  /// The last field may be unsized (rustc's `StructKind::MaybeUnsized`), so it stays last.
+  pub maybeUnsizedTail: bool,
+}
+
+/// Kind of algebraic data type (`struct`, `enum`, `union`).
+pub enum AdtKind : u8 {
+  Struct,
+  Enum,
+  Union,
+}
+
+/// One field inside an [`AdtVariantDef`].
+pub struct AdtFieldDef {
+  pub name: SymbolId,
+  pub ty: TyId,
+}
+
+/// One variant (or the single field list of a struct/union) in an [`AdtDef`].
+pub owned struct AdtVariantDef {
+  pub name: SymbolId,
+  pub fields: Vec<AdtFieldDef>,
+  pub hasExplicitDiscr: bool,
+  pub discrLo: u64,
+  pub discrHi: u64,
+}
+
+/// Nominal struct, enum, or union definition used for layout computation.
+pub owned struct AdtDef {
+  pub defId: DefId,
+  pub name: SymbolId,
+  pub kind: AdtKind,
+  pub repr: ReprSpec,
+  pub variants: Vec<AdtVariantDef>,
+  /// For a coroutine's struct, the group of each field: `0` for the prefix every state holds,
+  /// `k + 1` for the locals saved only at the `k`-th suspension point, which share their bytes
+  /// with the other suspension points' groups. Empty when no field overlaps.
+  pub fieldGroups: Vec<u32>,
+}
+
+/// Pre-registered well-known core/alloc/std `DefId`s for fast layout testing and lowering.
+pub struct WellKnownAdts {
+  pub defOption: DefId,
+  pub defResult: DefId,
+  pub defBox: DefId,
+  pub defNonNull: DefId,
+  pub defPhantomData: DefId,
+  pub defManuallyDrop: DefId,
+  pub defMaybeUninit: DefId,
+  pub defUnsafeCell: DefId,
+  pub defNonZeroU8: DefId,
+  pub defNonZeroU16: DefId,
+  pub defNonZeroU32: DefId,
+  pub defNonZeroU64: DefId,
+  pub defNonZeroU128: DefId,
+  pub defNonZeroUsize: DefId,
+  pub defNonZeroI8: DefId,
+  pub defNonZeroI16: DefId,
+  pub defNonZeroI32: DefId,
+  pub defNonZeroI64: DefId,
+  pub defNonZeroI128: DefId,
+  pub defNonZeroIsize: DefId,
+}
+
+/// Registry storing ADT definitions (and optional generic closures/coroutines) by [`DefId`].
+pub owned struct AdtRegistry {
+  _alloc: AllocRef,
+  pub adts: Vec<AdtDef>,
+  indexByKey: HashMap<u64, u32>,
+  pub wellKnown: WellKnownAdts,
+}
+
+/// Cached Rust type layout engine parameterized by target machine and [`AdtRegistry`].
+pub owned struct LayoutEngine {
+  _alloc: AllocRef,
+  pub target: Target,
+  pub ctarget: CTarget,
+  pub layouts: Vec<TyLayout>,
+  pub cache: HashMap<TyId, LayoutId>,
+  visiting: Vec<TyId>,
+}
+
+// ---------------------------------------------------------------------------
+// 128-bit modular arithmetic & WrappingRange helpers
+// ---------------------------------------------------------------------------
+const U64_MAX: u64 = ~0u64
+
+impl U128Val {
+  pub fn zero() -> U128Val {
+    return U128Val { .lo = 0u64, .hi = 0u64 }
+  }
+
+  pub fn one() -> U128Val {
+    return U128Val { .lo = 1u64, .hi = 0u64 }
+  }
+
+  pub fn fromU64(v: u64) -> U128Val {
+    return U128Val { .lo = v, .hi = 0u64 }
+  }
+
+  pub fn fromParts(lo: u64, hi: u64) -> U128Val {
+    return U128Val { .lo = lo, .hi = hi }
+  }
+
+  pub fn maxForBytes(bytes: u8) -> U128Val {
+    if (bytes == 1u8) { return U128Val { .lo = 0xFFu64, .hi = 0u64 } }
+    if (bytes == 2u8) { return U128Val { .lo = 0xFFFFu64, .hi = 0u64 } }
+    if (bytes == 4u8) { return U128Val { .lo = 0xFFFFFFFFu64, .hi = 0u64 } }
+    if (bytes == 8u8) { return U128Val { .lo = U64_MAX, .hi = 0u64 } }
+    return U128Val { .lo = U64_MAX, .hi = U64_MAX }
+  }
+
+  pub fn maskBytes(self: Self, bytes: u8) -> U128Val {
+    const m = U128Val.maxForBytes(bytes)
+    return U128Val { .lo = self.lo & m.lo, .hi = self.hi & m.hi }
+  }
+
+  pub fn equals(self: Self, other: U128Val) -> bool {
+    return self.lo == other.lo && self.hi == other.hi
+  }
+
+  pub fn isZero(self: Self) -> bool {
+    return self.lo == 0u64 && self.hi == 0u64
+  }
+
+  pub fn cmp(self: Self, other: U128Val) -> i32 {
+    if (self.hi < other.hi) { return -1 }
+    if (self.hi > other.hi) { return 1 }
+    if (self.lo < other.lo) { return -1 }
+    if (self.lo > other.lo) { return 1 }
+    return 0
+  }
+
+  pub fn lt(self: Self, other: U128Val) -> bool { return self.cmp(other) < 0 }
+  pub fn le(self: Self, other: U128Val) -> bool { return self.cmp(other) <= 0 }
+  pub fn gt(self: Self, other: U128Val) -> bool { return self.cmp(other) > 0 }
+  pub fn ge(self: Self, other: U128Val) -> bool { return self.cmp(other) >= 0 }
+
+  pub fn addWrap(self: Self, other: U128Val, bytes: u8) -> U128Val {
+    const loSum = self.lo + other.lo
+    const carry: u64 = (loSum < self.lo) ? 1u64 : 0u64
+    const hiSum = self.hi + other.hi + carry
+    return U128Val { .lo = loSum, .hi = hiSum }.maskBytes(bytes)
+  }
+
+  pub fn subWrap(self: Self, other: U128Val, bytes: u8) -> U128Val {
+    const borrow: u64 = (self.lo < other.lo) ? 1u64 : 0u64
+    const loDiff = self.lo - other.lo
+    const hiDiff = (self.hi - other.hi) - borrow
+    return U128Val { .lo = loDiff, .hi = hiDiff }.maskBytes(bytes)
+  }
+}
+
+impl WrappingRange {
+  pub fn full(bytes: u8) -> WrappingRange {
+    return WrappingRange {
+      .start = U128Val.zero(),
+      .end = U128Val.maxForBytes(bytes),
+    }
+  }
+
+  pub fn single(v: U128Val, bytes: u8) -> WrappingRange {
+    const mv = v.maskBytes(bytes)
+    return WrappingRange { .start = mv, .end = mv }
+  }
+
+  pub fn contains(self: Self, v: U128Val, bytes: u8) -> bool {
+    const mv = v.maskBytes(bytes)
+    if (self.start.le(self.end)) {
+      return self.start.le(mv) && mv.le(self.end)
+    }
+    return mv.ge(self.start) || mv.le(self.end)
+  }
+
+  /// Number of invalid (niche) values outside this valid range within `2^(8*bytes)`.
+  /// Returns `0` when the range covers all `2^(8*bytes)` values.
+  pub fn nicheCount(self: Self, bytes: u8) -> U128Val {
+    const s = self.start.maskBytes(bytes)
+    const e = self.end.maskBytes(bytes)
+    const one = U128Val.one()
+    return s.subWrap(e, bytes).subWrap(one, bytes)
+  }
+
+  /// First invalid value after `end`, wrapping modulo `2^(8*bytes)`.
+  pub fn nicheStart(self: Self, bytes: u8) -> U128Val {
+    return self.end.addWrap(U128Val.one(), bytes)
+  }
+
+  /// Returns the `k`-th niche value (0-based) for this range.
+  pub fn nthNiche(self: Self, k: u64, bytes: u8) -> U128Val {
+    return self.nicheStart(bytes).addWrap(U128Val.fromU64(k), bytes)
+  }
+
+  /// Consumes `count` niche values starting after `end`, returning the expanded valid range.
+  pub fn extendEnd(self: Self, count: u64, bytes: u8) -> WrappingRange {
+    return WrappingRange {
+      .start = self.start.maskBytes(bytes),
+      .end = self.end.addWrap(U128Val.fromU64(count), bytes),
+    }
+  }
+}
+
+impl ReprSpec {
+  pub fn rustDefault() -> ReprSpec {
+    return ReprSpec {
+      .isC = false,
+      .isTransparent = false,
+      .isSimd = false,
+      .isPacked = false,
+      .packAlign = 0,
+      .explicitAlign = 0,
+      .intRepr = ReprIntKind.None,
+      .validRangeActive = false,
+      .validStart = U128Val.zero(),
+      .validEnd = U128Val.zero(),
+      .noNiches = false,
+      .isPhantomData = false,
+      .maybeUnsizedParams = 0u64,
+      .maybeUnsizedTail = false,
+    }
+  }
+
+  pub fn reprC() -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.isC = true
+    return r
+  }
+
+  pub fn transparent() -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.isTransparent = true
+    return r
+  }
+
+  pub fn packed(align: u32) -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.isPacked = true
+    r.packAlign = (align == 0u32) ? 1u32 : align
+    return r
+  }
+
+  pub fn align(align: u32) -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.explicitAlign = align
+    return r
+  }
+
+  pub fn simd() -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.isSimd = true
+    return r
+  }
+
+  pub fn intKind(k: ReprIntKind) -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.intRepr = k
+    return r
+  }
+
+  /// Marks scalar valid range `[1 ..= MAX]` (for `NonZero*`).
+  pub fn nonZero() -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.isTransparent = true
+    r.validRangeActive = true
+    r.validStart = U128Val.one()
+    r.validEnd = U128Val { .lo = U64_MAX, .hi = U64_MAX }
+    return r
+  }
+
+  /// Marks pointer valid range `[1 ..= ptrMax]` (for `NonNull<T>` and `Box<T>`).
+  pub fn nonNull() -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.isTransparent = true
+    r.validRangeActive = true
+    r.validStart = U128Val.one()
+    r.validEnd = U128Val { .lo = U64_MAX, .hi = U64_MAX }
+    return r
+  }
+
+  pub fn unsafeCell() -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.isTransparent = true
+    r.noNiches = true
+    return r
+  }
+
+  pub fn phantomData() -> ReprSpec {
+    var r = ReprSpec.rustDefault()
+    r.isPhantomData = true
+    return r
+  }
+}
+
+impl TyLayout {
+  pub fn isZst(self: &Self) -> bool {
+    return !self.isUnsized && self.size == 0u64
+  }
+
+  pub fn isSized(self: &Self) -> bool {
+    return !self.isUnsized
+  }
+
+  pub fn fieldOffset(self: &Self, declFieldIdx: usize) -> Option<u64> {
+    match &self.fields {
+      .Arbitrary { offsets, .. } => {
+        if (declFieldIdx < offsets.len()) {
+          return .Some(offsets.asSlice()[declFieldIdx])
+        }
+        return .None
+      },
+      .Union { .. } => {
+        return .Some(0u64)
+      },
+      .Array { stride, count, .. } => {
+        if (@cast<u64>(declFieldIdx) < *count) {
+          return .Some(*stride * @cast<u64>(declFieldIdx))
+        }
+        return .None
+      },
+      .Primitive => {
+        return .None
+      },
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Generic AdtRegistry + Well-Known Core/Std Types
+// ---------------------------------------------------------------------------
+fn defIdKey(d: DefId) -> u64 {
+  return (@cast<u64>(d.krate) << 32) | @cast<u64>(d.index)
+}
+
+fn cloneFieldsShape(a: AllocRef, src: &FieldsShape) -> Result<FieldsShape, LayoutError> {
+  return match src {
+    .Primitive => .Ok(FieldsShape.Primitive),
+    .Arbitrary { offsets, fieldTypes, memoryOrder } => {
+      var o = try mapAlloc(Vec<u64>.fromSlice(a, offsets.asSlice()))
+      var ft = try mapAlloc(Vec<TyId>.fromSlice(a, fieldTypes.asSlice()))
+      var mo = try mapAlloc(Vec<u32>.fromSlice(a, memoryOrder.asSlice()))
+      return .Ok(FieldsShape.Arbitrary { .offsets = o, .fieldTypes = ft, .memoryOrder = mo })
+    },
+    .Array { stride, count, elemTy } => {
+      return .Ok(FieldsShape.Array { .stride = *stride, .count = *count, .elemTy = *elemTy })
+    },
+    .Union { fieldTypes } => {
+      var ft = try mapAlloc(Vec<TyId>.fromSlice(a, fieldTypes.asSlice()))
+      return .Ok(FieldsShape.Union { .fieldTypes = ft })
+    },
+  }
+}
+
+impl WellKnownAdts {
+  pub fn empty() -> WellKnownAdts {
+    var inv = DefId.invalid()
+    return WellKnownAdts {
+      .defOption = inv,
+      .defResult = inv,
+      .defBox = inv,
+      .defNonNull = inv,
+      .defPhantomData = inv,
+      .defManuallyDrop = inv,
+      .defMaybeUninit = inv,
+      .defUnsafeCell = inv,
+      .defNonZeroU8 = inv,
+      .defNonZeroU16 = inv,
+      .defNonZeroU32 = inv,
+      .defNonZeroU64 = inv,
+      .defNonZeroU128 = inv,
+      .defNonZeroUsize = inv,
+      .defNonZeroI8 = inv,
+      .defNonZeroI16 = inv,
+      .defNonZeroI32 = inv,
+      .defNonZeroI64 = inv,
+      .defNonZeroI128 = inv,
+      .defNonZeroIsize = inv,
+    }
+  }
+}
+
+/// Constructs an [`AdtVariantDef`] copying `fields`.
+pub fn makeVariant(
+  a: AllocRef,
+  name: SymbolId,
+  fields: &[AdtFieldDef],
+  hasExplicitDiscr: bool,
+  discrLo: u64,
+  discrHi: u64,
+) -> Result<AdtVariantDef, LayoutError> {
+  var fv = try mapAlloc(Vec<AdtFieldDef>.fromSlice(a, fields))
+  return .Ok(AdtVariantDef {
+    .name = name,
+    .fields = fv,
+    .hasExplicitDiscr = hasExplicitDiscr,
+    .discrLo = discrLo,
+    .discrHi = discrHi,
+  })
+}
+
+fn internSym(interner: &mut IdentInterner, s: str) -> Result<SymbolId, LayoutError> {
+  return mapAlloc(interner.internStr(s))
+}
+
+impl AdtRegistry {
+  pub fn new(a: AllocRef) -> AdtRegistry {
+    return AdtRegistry {
+      ._alloc = a,
+      .adts = Vec<AdtDef>.new(a),
+      .indexByKey = HashMap<u64, u32>.new(a),
+      .wellKnown = WellKnownAdts.empty(),
+    }
+  }
+
+  /// Registers or updates an [`AdtDef`] in the registry by `def.defId`.
+  pub fn registerAdt(self: &mut Self, def: AdtDef) -> Result<u32, LayoutError> {
+    const key = defIdKey(def.defId)
+    match self.indexByKey.get(&key) {
+      .Some(idxPtr) => {
+        const idx = *idxPtr
+        self.adts.asMutSlice()[@cast<usize>(idx)] = def
+        return .Ok(idx)
+      },
+      .None => {},
+    }
+    const idx = @cast<u32>(self.adts.len())
+    _ = try mapAlloc(self.adts.push(def))
+    var old = try mapAlloc(self.indexByKey.insert(key, idx))
+    _ = &old
+    return .Ok(idx)
+  }
+
+  /// Sets the overlap groups of a registered struct's fields (see [`AdtDef.fieldGroups`]).
+  pub fn setFieldGroups(self: &mut Self, defId: DefId, groups: &[u32]) -> Result<bool, LayoutError> {
+    const key = defIdKey(defId)
+    const idx = match self.indexByKey.get(&key) {
+      .Some(idxPtr) => @cast<usize>(*idxPtr),
+      .None => { return .Err(LayoutError.UnknownAdt) },
+    }
+    const gs = try mapAlloc(Vec<u32>.fromSlice(self._alloc, groups))
+    self.adts.asMutSlice()[idx].fieldGroups = gs
+    return .Ok(true)
+  }
+
+  /// Borrows an [`AdtDef`] by [`DefId`].
+  pub fn get(self: &Self, defId: DefId) -> Option<&AdtDef> {
+    const key = defIdKey(defId)
+    return match self.indexByKey.get(&key) {
+      .Some(idxPtr) => self.adts.get(@cast<usize>(*idxPtr)),
+      .None => .None,
+    }
+  }
+
+  /// Allocates a fresh local [`DefId`] with crate `0` and next free index above existing ADTs.
+  pub fn allocLocalDefId(self: &Self) -> DefId {
+    const base: u32 = 0x10000u32 + @cast<u32>(self.adts.len())
+    return DefId.local(base)
+  }
+
+  /// Helper to register a struct with fields and `ReprSpec`.
+  pub fn registerStruct(
+    self: &mut Self,
+    defId: DefId,
+    name: SymbolId,
+    repr: ReprSpec,
+    fields: &[AdtFieldDef],
+  ) -> Result<DefId, LayoutError> {
+    var v = try makeVariant(self._alloc, name, fields, false, 0u64, 0u64)
+    var vars = Vec<AdtVariantDef>.new(self._alloc)
+    _ = try mapAlloc(vars.push(v))
+    const noGroups = Vec<u32>.new(self._alloc)
+    _ = try self.registerAdt(AdtDef {
+      .defId = defId,
+      .name = name,
+      .kind = AdtKind.Struct,
+      .repr = repr,
+      .variants = vars,
+      .fieldGroups = noGroups,
+    })
+    return .Ok(defId)
+  }
+
+  /// Helper to register a union with fields and `ReprSpec`.
+  pub fn registerUnion(
+    self: &mut Self,
+    defId: DefId,
+    name: SymbolId,
+    repr: ReprSpec,
+    fields: &[AdtFieldDef],
+  ) -> Result<DefId, LayoutError> {
+    var v = try makeVariant(self._alloc, name, fields, false, 0u64, 0u64)
+    var vars = Vec<AdtVariantDef>.new(self._alloc)
+    _ = try mapAlloc(vars.push(v))
+    const noGroups = Vec<u32>.new(self._alloc)
+    _ = try self.registerAdt(AdtDef {
+      .defId = defId,
+      .name = name,
+      .kind = AdtKind.Union,
+      .repr = repr,
+      .variants = vars,
+      .fieldGroups = noGroups,
+    })
+    return .Ok(defId)
+  }
+
+  /// Helper to register an enum with `variants` and `ReprSpec`.
+  pub fn registerEnum(
+    self: &mut Self,
+    defId: DefId,
+    name: SymbolId,
+    repr: ReprSpec,
+    variants: Vec<AdtVariantDef>,
+  ) -> Result<DefId, LayoutError> {
+    const noGroups = Vec<u32>.new(self._alloc)
+    _ = try self.registerAdt(AdtDef {
+      .defId = defId,
+      .name = name,
+      .kind = AdtKind.Enum,
+      .repr = repr,
+      .variants = variants,
+      .fieldGroups = noGroups,
+    })
+    return .Ok(defId)
+  }
+
+  /// Registers standard core/alloc types (`Option`, `Result`, `Box`, `NonNull`, `NonZero*`,
+  /// `PhantomData`, `ManuallyDrop`, `MaybeUninit`, `UnsafeCell`) using crate `0` IDs starting at `baseIndex`.
+  pub fn registerStdTypes(
+    self: &mut Self,
+    interner: &mut IdentInterner,
+    types: &mut TypeArena,
+    baseIndex: u32,
+  ) -> Result<bool, LayoutError> {
+    const paramT = try mapAlloc(types.mkParam(0u32, interner.wk.traitCopy))
+    const paramE = try mapAlloc(types.mkParam(1u32, NO_SYMBOL))
+    const rawPtrConstT = try mapAlloc(types.mkRawPtr(paramT, Mutability.Not))
+    const rawPtrMutT = try mapAlloc(types.mkRawPtr(paramT, Mutability.Mut))
+
+    const symVal = try internSym(interner, "value")
+    const symPtr = try internSym(interner, "pointer")
+    const symErr = try internSym(interner, "Err")
+    const symOk = try internSym(interner, "Ok")
+
+    var nextIdx = baseIndex
+
+    // 1. Option<T> { None, Some(T) }
+    {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var vars = Vec<AdtVariantDef>.new(self._alloc)
+      var emptyF: [0]AdtFieldDef = {}
+      var someF: [1]AdtFieldDef = { AdtFieldDef { .name = symVal, .ty = paramT } }
+      _ = try mapAlloc(vars.push(try makeVariant(self._alloc, interner.wk.typeNone, emptyF[0..0], false, 0, 0)))
+      _ = try mapAlloc(vars.push(try makeVariant(self._alloc, interner.wk.typeSome, someF[0..1], false, 1, 0)))
+      self.wellKnown.defOption = try self.registerEnum(id, interner.wk.typeOption, ReprSpec.rustDefault(), vars)
+    }
+
+    // 2. Result<T, E> { Ok(T), Err(E) }
+    {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var vars = Vec<AdtVariantDef>.new(self._alloc)
+      var okF: [1]AdtFieldDef = { AdtFieldDef { .name = symVal, .ty = paramT } }
+      var errF: [1]AdtFieldDef = { AdtFieldDef { .name = symVal, .ty = paramE } }
+      _ = try mapAlloc(vars.push(try makeVariant(self._alloc, symOk, okF[0..1], false, 0, 0)))
+      _ = try mapAlloc(vars.push(try makeVariant(self._alloc, symErr, errF[0..1], false, 1, 0)))
+      self.wellKnown.defResult = try self.registerEnum(id, interner.wk.typeResult, ReprSpec.rustDefault(), vars)
+    }
+
+    // 3. NonNull<T>(*const T)
+    {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var f: [1]AdtFieldDef = { AdtFieldDef { .name = symPtr, .ty = rawPtrConstT } }
+      var symNn = try internSym(interner, "NonNull")
+      self.wellKnown.defNonNull = try self.registerStruct(id, symNn, ReprSpec.nonNull(), f[0..1])
+    }
+
+    // 4. Box<T>(*mut T) with non-null niche
+    {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var f: [1]AdtFieldDef = { AdtFieldDef { .name = symPtr, .ty = rawPtrMutT } }
+      self.wellKnown.defBox = try self.registerStruct(id, interner.wk.typeBox, ReprSpec.nonNull(), f[0..1])
+    }
+
+    // 5. PhantomData<T>
+    {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var emptyF: [0]AdtFieldDef = {}
+      self.wellKnown.defPhantomData = try self.registerStruct(
+        id,
+        interner.wk.typePhantomData,
+        ReprSpec.phantomData(),
+        emptyF[0..0]
+      )
+    }
+
+    // 6. ManuallyDrop<T>(T)
+    {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var f: [1]AdtFieldDef = { AdtFieldDef { .name = symVal, .ty = paramT } }
+      self.wellKnown.defManuallyDrop = try self.registerStruct(
+        id,
+        interner.wk.typeManuallyDrop,
+        ReprSpec.transparent(),
+        f[0..1]
+      )
+    }
+
+    // 7. MaybeUninit<T> union { uninit: (), value: ManuallyDrop<T> }
+    {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var symUninit = try internSym(interner, "uninit")
+      var f: [2]AdtFieldDef = {
+        AdtFieldDef { .name = symUninit, .ty = types.tyUnit },
+        AdtFieldDef { .name = symVal, .ty = paramT },
+      }
+      self.wellKnown.defMaybeUninit = try self.registerUnion(
+        id,
+        interner.wk.typeMaybeUninit,
+        ReprSpec.transparent(),
+        f[0..2]
+      )
+    }
+
+    // 8. UnsafeCell<T>(T) with noNiches = true
+    {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var symUc = try internSym(interner, "UnsafeCell")
+      var f: [1]AdtFieldDef = { AdtFieldDef { .name = symVal, .ty = paramT } }
+      self.wellKnown.defUnsafeCell = try self.registerStruct(id, symUc, ReprSpec.unsafeCell(), f[0..1])
+    }
+
+    // 9. NonZeroU8..U128, NonZeroI8..I128
+    var nzSpecs: [12]TyId = {
+      types.tyU8, types.tyU16, types.tyU32, types.tyU64, types.tyU128, types.tyUsize,
+      types.tyI8, types.tyI16, types.tyI32, types.tyI64, types.tyI128, types.tyIsize,
+    }
+    var nzNames: [12]str = {
+      "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
+      "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
+    }
+    var nzIds: [12]DefId = {}
+    for (var k: usize = 0; k < 12; k++) {
+      const id = DefId.local(nextIdx)
+      nextIdx += 1u32
+      var symNz = try internSym(interner, nzNames[k])
+      var f: [1]AdtFieldDef = { AdtFieldDef { .name = symVal, .ty = nzSpecs[k] } }
+      nzIds[k] = try self.registerStruct(id, symNz, ReprSpec.nonZero(), f[0..1])
+    }
+    self.wellKnown.defNonZeroU8 = nzIds[0]
+    self.wellKnown.defNonZeroU16 = nzIds[1]
+    self.wellKnown.defNonZeroU32 = nzIds[2]
+    self.wellKnown.defNonZeroU64 = nzIds[3]
+    self.wellKnown.defNonZeroU128 = nzIds[4]
+    self.wellKnown.defNonZeroUsize = nzIds[5]
+    self.wellKnown.defNonZeroI8 = nzIds[6]
+    self.wellKnown.defNonZeroI16 = nzIds[7]
+    self.wellKnown.defNonZeroI32 = nzIds[8]
+    self.wellKnown.defNonZeroI64 = nzIds[9]
+    self.wellKnown.defNonZeroI128 = nzIds[10]
+    self.wellKnown.defNonZeroIsize = nzIds[11]
+
+    return .Ok(true)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Generic Type Substitution for Generic ADTs
+// ---------------------------------------------------------------------------
+fn substituteConst(types: &TypeArena, constVal: ConstVal, args: GenericArgs) -> ConstVal {
+  if (constVal.kind == ConstValKind.Param) {
+    const idx = @cast<usize>(constVal.lo)
+    const sl = types.genericArgsSlice(args)
+    if (idx < sl.len && sl[idx].kind == GenericArgKind.ConstArg) {
+      return sl[idx].constVal
+    }
+  }
+  return constVal
+}
+
+pub fn substituteTy(
+  a: AllocRef,
+  types: &mut TypeArena,
+  ty: TyId,
+  args: GenericArgs,
+) -> Result<TyId, LayoutError> {
+  if (ty == NO_TY || args.len == 0) {
+    return .Ok(ty)
+  }
+  const n = *types.node(ty)
+  match n.kind {
+    TyKind.Param => {
+      const idx = @cast<usize>(n.paramIndex)
+      if (idx < @cast<usize>(args.len)) {
+        const ga = types.genericArgsSlice(args)[idx]
+        if (ga.kind == GenericArgKind.TypeArg) {
+          return .Ok(ga.ty)
+        }
+      }
+      return .Ok(ty)
+    },
+    TyKind.Ref => {
+      const sub = try substituteTy(a, types, n.inner, args)
+      if (sub == n.inner) {
+        return .Ok(ty)
+      }
+      return mapAlloc(types.mkRef(n.region, sub, n.mutability))
+    },
+    TyKind.RawPtr => {
+      const sub = try substituteTy(a, types, n.inner, args)
+      if (sub == n.inner) {
+        return .Ok(ty)
+      }
+      return mapAlloc(types.mkRawPtr(sub, n.mutability))
+    },
+    TyKind.Slice => {
+      const sub = try substituteTy(a, types, n.inner, args)
+      if (sub == n.inner) {
+        return .Ok(ty)
+      }
+      return mapAlloc(types.mkSlice(sub))
+    },
+    TyKind.Array => {
+      const sub = try substituteTy(a, types, n.inner, args)
+      const subLen = substituteConst(types, n.constVal, args)
+      if (sub == n.inner && subLen.equals(n.constVal)) {
+        return .Ok(ty)
+      }
+      return mapAlloc(types.mkArray(sub, subLen))
+    },
+    TyKind.Tuple => {
+      const len = @cast<usize>(n.tyList.len)
+      if (len == 0) {
+        return .Ok(ty)
+      }
+      var subElems = try mapAlloc(Vec<TyId>.withCapacity(a, len))
+      var changed = false
+      for (var i: usize = 0; i < len; i++) {
+        const elemTy = types.tyListSlice(n.tyList)[i]
+        const s = try substituteTy(a, types, elemTy, args)
+        if (s != elemTy) { changed = true }
+        _ = try mapAlloc(subElems.push(s))
+      }
+      if (!changed) {
+        return .Ok(ty)
+      }
+      return mapAlloc(types.mkTuple(subElems.asSlice()))
+    },
+    TyKind.Adt => {
+      const alen = @cast<usize>(n.args.len)
+      if (alen == 0) {
+        return .Ok(ty)
+      }
+      var subArgs = try mapAlloc(Vec<GenericArg>.withCapacity(a, alen))
+      var changed = false
+      for (var i: usize = 0; i < alen; i++) {
+        const ga = types.genericArgsSlice(n.args)[i]
+        if (ga.kind == GenericArgKind.TypeArg) {
+          const st = try substituteTy(a, types, ga.ty, args)
+          if (st != ga.ty) { changed = true }
+          _ = try mapAlloc(subArgs.push(GenericArg.ofType(st)))
+        } else if (ga.kind == GenericArgKind.ConstArg) {
+          const sc = substituteConst(types, ga.constVal, args)
+          if (!sc.equals(ga.constVal)) { changed = true }
+          _ = try mapAlloc(subArgs.push(GenericArg.ofConst(sc)))
+        } else {
+          _ = try mapAlloc(subArgs.push(ga))
+        }
+      }
+      if (!changed) {
+        return .Ok(ty)
+      }
+      const newGa = try mapAlloc(types.internGenericArgs(subArgs.asSlice()))
+      return mapAlloc(types.mkAdt(n.defId, newGa))
+    },
+    TyKind.FnPtr => {
+      const plen = @cast<usize>(n.tyList.len)
+      var subParams = try mapAlloc(Vec<TyId>.withCapacity(a, plen))
+      var changed = false
+      for (var i: usize = 0; i < plen; i++) {
+        const pt = types.tyListSlice(n.tyList)[i]
+        const s = try substituteTy(a, types, pt, args)
+        if (s != pt) { changed = true }
+        _ = try mapAlloc(subParams.push(s))
+      }
+      const subRet = try substituteTy(a, types, n.inner, args)
+      if (subRet != n.inner) { changed = true }
+      if (!changed) {
+        return .Ok(ty)
+      }
+      return mapAlloc(types.mkFnPtr(subParams.asSlice(), subRet, n.isVariadic, n.safety, n.abi, n.debruijn))
+    },
+    _ => {
+      return .Ok(ty)
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Alignment, integer range, and field-layout utilities
+// ---------------------------------------------------------------------------
+fn maxU32(a: u32, b: u32) -> u32 { return (a >= b) ? a : b }
+fn minU32(a: u32, b: u32) -> u32 { return (a <= b) ? a : b }
+fn maxU64(a: u64, b: u64) -> u64 { return (a >= b) ? a : b }
+
+fn alignUpChecked(value: u64, align: u32) -> Result<u64, LayoutError> {
+  if (align <= 1u32) {
+    return .Ok(value)
+  }
+  const a = @cast<u64>(align)
+  const rem = value % a
+  if (rem == 0u64) {
+    return .Ok(value)
+  }
+  const add = a - rem
+  return match checkedAddU64(value, add) {
+    .Some(v) => .Ok(v),
+    .None => .Err(LayoutError.SizeOverflow),
+  }
+}
+
+fn nextPowerOfTwoU64(v: u64) -> Result<u64, LayoutError> {
+  if (v <= 1u64) {
+    return .Ok(1u64)
+  }
+  var p: u64 = 1u64
+  while (p < v) {
+    if (p > (U64_MAX >> 1)) {
+      return .Err(LayoutError.SizeOverflow)
+    }
+    p = p << 1
+  }
+  return .Ok(p)
+}
+
+fn makeNicheFromScalar(offset: u64, scalar: ScalarSpec) -> Option<NicheInfo> {
+  const count = scalar.validRange.nicheCount(scalar.size)
+  if (count.isZero()) {
+    return .None
+  }
+  return .Some(NicheInfo {
+    .offset = offset,
+    .scalarSize = scalar.size,
+    .validRange = scalar.validRange,
+    .nicheStart = scalar.validRange.nicheStart(scalar.size),
+    .nicheCount = count,
+  })
+}
+
+fn betterNiche(a: Option<NicheInfo>, b: Option<NicheInfo>) -> Option<NicheInfo> {
+  return match a {
+    .None => b,
+    .Some(na) => match b {
+      .None => a,
+      .Some(nb) => nb.nicheCount.gt(na.nicheCount) ? b : a,
+    },
+  }
+}
+
+fn shiftNiche(n: Option<NicheInfo>, delta: u64) -> Option<NicheInfo> {
+  return match n {
+    .None => .None,
+    .Some(ni) => .Some(NicheInfo {
+      .offset = ni.offset + delta,
+      .scalarSize = ni.scalarSize,
+      .validRange = ni.validRange,
+      .nicheStart = ni.nicheStart,
+      .nicheCount = ni.nicheCount,
+    }),
+  }
+}
+
+struct PointeeTailInfo {
+  isUnsized: bool,
+  isThin: bool,
+  isDyn: bool,
+}
+
+fn intReprLayout(repr: ReprIntKind, ctarget: &CTarget) -> Option<ScalarSpec> {
+  const ptrSize = @cast<u8>(ctarget.pointerLayout().size)
+  return match repr {
+    ReprIntKind.None => .None,
+    ReprIntKind.I8 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 1u8,
+      .isSigned = true,
+      .validRange = WrappingRange.full(1u8),
+    }),
+    ReprIntKind.U8 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 1u8,
+      .isSigned = false,
+      .validRange = WrappingRange.full(1u8),
+    }),
+    ReprIntKind.I16 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 2u8,
+      .isSigned = true,
+      .validRange = WrappingRange.full(2u8),
+    }),
+    ReprIntKind.U16 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 2u8,
+      .isSigned = false,
+      .validRange = WrappingRange.full(2u8),
+    }),
+    ReprIntKind.I32 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 4u8,
+      .isSigned = true,
+      .validRange = WrappingRange.full(4u8),
+    }),
+    ReprIntKind.U32 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 4u8,
+      .isSigned = false,
+      .validRange = WrappingRange.full(4u8),
+    }),
+    ReprIntKind.I64 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 8u8,
+      .isSigned = true,
+      .validRange = WrappingRange.full(8u8),
+    }),
+    ReprIntKind.U64 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 8u8,
+      .isSigned = false,
+      .validRange = WrappingRange.full(8u8),
+    }),
+    ReprIntKind.I128 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 16u8,
+      .isSigned = true,
+      .validRange = WrappingRange.full(16u8),
+    }),
+    ReprIntKind.U128 => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 16u8,
+      .isSigned = false,
+      .validRange = WrappingRange.full(16u8),
+    }),
+    ReprIntKind.Isize => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = ptrSize,
+      .isSigned = true,
+      .validRange = WrappingRange.full(ptrSize),
+    }),
+    ReprIntKind.Usize => .Some(ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = ptrSize,
+      .isSigned = false,
+      .validRange = WrappingRange.full(ptrSize),
+    }),
+  }
+}
+
+fn scalarIntAlign(size: u8, ctarget: &CTarget) -> u32 {
+  if (size == 1u8) { return 1u32 }
+  if (size == 2u8) { return 2u32 }
+  if (size == 4u8) { return 4u32 }
+  if (size == 8u8) { return 8u32 }
+  return ctarget.int128Layout().alignment
+}
+
+fn cmpI128(aLo: u64, aHi: u64, bLo: u64, bHi: u64) -> i32 {
+  const aNeg = (aHi >> 63) != 0u64
+  const bNeg = (bHi >> 63) != 0u64
+  if (aNeg != bNeg) {
+    return aNeg ? -1 : 1
+  }
+  if (aHi < bHi) { return -1 }
+  if (aHi > bHi) { return 1 }
+  if (aLo < bLo) { return -1 }
+  if (aLo > bLo) { return 1 }
+  return 0
+}
+
+fn smallestTagIntForDiscriminants(
+  minLo: u64,
+  minHi: u64,
+  maxLo: u64,
+  maxHi: u64,
+  isSignedRange: bool,
+) -> ScalarSpec {
+  if (!isSignedRange || (minHi >> 63) == 0u64) {
+    if (maxHi == 0u64 && maxLo <= 0xFFu64) {
+      return ScalarSpec {
+        .kind = ScalarValueKind.Int,
+        .size = 1u8,
+        .isSigned = false,
+        .validRange = WrappingRange {
+          .start = U128Val.fromParts(minLo, minHi),
+          .end = U128Val.fromParts(maxLo, maxHi),
+        },
+      }
+    }
+    if (maxHi == 0u64 && maxLo <= 0xFFFFu64) {
+      return ScalarSpec {
+        .kind = ScalarValueKind.Int,
+        .size = 2u8,
+        .isSigned = false,
+        .validRange = WrappingRange {
+          .start = U128Val.fromParts(minLo, minHi),
+          .end = U128Val.fromParts(maxLo, maxHi),
+        },
+      }
+    }
+    if (maxHi == 0u64 && maxLo <= 0xFFFFFFFFu64) {
+      return ScalarSpec {
+        .kind = ScalarValueKind.Int,
+        .size = 4u8,
+        .isSigned = false,
+        .validRange = WrappingRange {
+          .start = U128Val.fromParts(minLo, minHi),
+          .end = U128Val.fromParts(maxLo, maxHi),
+        },
+      }
+    }
+    if (maxHi == 0u64) {
+      return ScalarSpec {
+        .kind = ScalarValueKind.Int,
+        .size = 8u8,
+        .isSigned = false,
+        .validRange = WrappingRange {
+          .start = U128Val.fromParts(minLo, minHi),
+          .end = U128Val.fromParts(maxLo, maxHi),
+        },
+      }
+    }
+    return ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 16u8,
+      .isSigned = false,
+      .validRange = WrappingRange {
+        .start = U128Val.fromParts(minLo, minHi),
+        .end = U128Val.fromParts(maxLo, maxHi),
+      },
+    }
+  }
+
+  // Signed path (min < 0)
+  if (cmpI128(minLo, minHi, ~127u64, U64_MAX) >= 0 && cmpI128(maxLo, maxHi, 127u64, 0u64) <= 0) {
+    return ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 1u8,
+      .isSigned = true,
+      .validRange = WrappingRange {
+        .start = U128Val.fromParts(minLo, minHi).maskBytes(1u8),
+        .end = U128Val.fromParts(maxLo, maxHi).maskBytes(1u8),
+      },
+    }
+  }
+  if (cmpI128(minLo, minHi, ~32767u64, U64_MAX) >= 0 && cmpI128(maxLo, maxHi, 32767u64, 0u64) <= 0) {
+    return ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 2u8,
+      .isSigned = true,
+      .validRange = WrappingRange {
+        .start = U128Val.fromParts(minLo, minHi).maskBytes(2u8),
+        .end = U128Val.fromParts(maxLo, maxHi).maskBytes(2u8),
+      },
+    }
+  }
+  if (cmpI128(minLo, minHi, ~2147483647u64, U64_MAX) >= 0 && cmpI128(maxLo, maxHi, 2147483647u64, 0u64) <= 0) {
+    return ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 4u8,
+      .isSigned = true,
+      .validRange = WrappingRange {
+        .start = U128Val.fromParts(minLo, minHi).maskBytes(4u8),
+        .end = U128Val.fromParts(maxLo, maxHi).maskBytes(4u8),
+      },
+    }
+  }
+  if (cmpI128(minLo, minHi, 0u64, 0x8000000000000000u64) >= 0
+    && cmpI128(maxLo, maxHi, 0x7FFFFFFFFFFFFFFFu64, 0u64) <= 0) {
+    return ScalarSpec {
+      .kind = ScalarValueKind.Int,
+      .size = 8u8,
+      .isSigned = true,
+      .validRange = WrappingRange {
+        .start = U128Val.fromParts(minLo, minHi).maskBytes(8u8),
+        .end = U128Val.fromParts(maxLo, maxHi).maskBytes(8u8),
+      },
+    }
+  }
+  return ScalarSpec {
+    .kind = ScalarValueKind.Int,
+    .size = 16u8,
+    .isSigned = true,
+    .validRange = WrappingRange {
+      .start = U128Val.fromParts(minLo, minHi),
+      .end = U128Val.fromParts(maxLo, maxHi),
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Core LayoutEngine implementation
+// ---------------------------------------------------------------------------
+struct UnivariantResult {
+  size: u64,
+  align: u32,
+  abi: AbiSpec,
+  niche: Option<NicheInfo>,
+  isUnsized: bool,
+  isUninhabited: bool,
+}
+
+/// Whether the generic field type `ty` may be unsized, where bit `i` of `maybeUnsized` marks
+/// generic parameter `i` as `?Sized` (rustc's test for `StructKind::MaybeUnsized`).
+fn tailTyMayBeUnsized(adts: &AdtRegistry, types: &TypeArena, ty: TyId, maybeUnsized: u64, depth: u32) -> bool {
+  if (ty == NO_TY || depth > 16u32) { return false }
+  const n = types.node(ty)
+  return match n.kind {
+    TyKind.Param => n.paramIndex < 64u32 && (maybeUnsized & (1u64 << @cast<u64>(n.paramIndex))) != 0u64,
+    TyKind.Slice | TyKind.Str | TyKind.Dynamic => true,
+    TyKind.Tuple => {
+      const tl = types.tyListSlice(n.tyList)
+      return tl.len > 0usize && tailTyMayBeUnsized(adts, types, tl[tl.len - 1usize], maybeUnsized, depth + 1u32)
+    },
+    TyKind.Adt => {
+      const def = match adts.get(n.defId) {
+        .Some(d) => d,
+        .None => { return false },
+      }
+      if (def.kind != AdtKind.Struct || def.variants.isEmpty()) { return false }
+      const fs = def.variants.asSlice()[0].fields.asSlice()
+      if (fs.len == 0usize) { return false }
+      var inner: u64 = 0u64
+      const ga = types.genericArgsSlice(n.args)
+      for (var i: usize = 0; i < ga.len && i < 64usize; i++) {
+        if ((def.repr.maybeUnsizedParams & (1u64 << @cast<u64>(i))) != 0u64
+          && ga[i].kind == GenericArgKind.TypeArg
+          && tailTyMayBeUnsized(adts, types, ga[i].ty, maybeUnsized, depth + 1u32)) {
+          inner |= 1u64 << @cast<u64>(i)
+        }
+      }
+      return tailTyMayBeUnsized(adts, types, fs[fs.len - 1usize].ty, inner, depth + 1u32)
+    },
+    _ => false,
+  }
+}
+
+struct FieldItem {
+  declIdx: u32,
+  ty: TyId,
+  layoutId: LayoutId,
+  size: u64,
+  align: u32,
+  effAlign: u32,
+  isUnsized: bool,
+  isUninhabited: bool,
+  abi: AbiSpec,
+  niche: Option<NicheInfo>,
+}
+
+fn nicheFitsPacked(niche: Option<NicheInfo>, isPacked: bool, packAlign: u32) -> bool {
+  if (!isPacked) {
+    return true
+  }
+  return match niche {
+    .None => false,
+    .Some(ni) => @cast<u32>(ni.scalarSize) <= packAlign,
+  }
+}
+
+struct PlacedRustOrder {
+  end: u64,
+  niche: Option<NicheInfo>,
+}
+
+fn ctzU64(v: u64) -> u32 {
+  if (v == 0u64) { return 64u32 }
+  var c: u32 = 0u32
+  var x = v
+  while ((x & 1u64) == 0u64) {
+    x >>= 1u64
+    c += 1u32
+  }
+  return c
+}
+
+fn nicheAvail(n: Option<NicheInfo>) -> U128Val {
+  return match n {
+    .Some(ni) => ni.nicheCount,
+    .None => U128Val.zero(),
+  }
+}
+
+/// rustc's alignment group key of a field (`alignment_group_key` in `univariant_biased`).
+fn rustAlignGroupKey(it: &FieldItem, repr: ReprSpec, endBias: bool, maxFieldAlign: u32, largestNiche: U128Val) -> u64 {
+  if (repr.isPacked) { return @cast<u64>(minU32(it.align, repr.packAlign)) }
+  const al = @cast<u64>(it.align)
+  const sizeAsAlign = ctzU64((it.size > al) ? it.size : al)
+  if (largestNiche.isZero()) { return @cast<u64>(sizeAsAlign) }
+  if (!endBias) { return @cast<u64>(minU32(ctzU64(@cast<u64>(maxFieldAlign)), sizeAsAlign)) }
+  if (nicheAvail(it.niche).equals(largestNiche)) { return @cast<u64>(ctzU64(al)) }
+  return @cast<u64>(sizeAsAlign)
+}
+
+/// Whether field `x` sorts before field `y` in rustc's `univariant_biased` order.
+fn rustFieldBefore(
+  x: &FieldItem, y: &FieldItem, repr: ReprSpec, prefixed: bool, endBias: bool, maxFieldAlign: u32, largestNiche: U128Val,
+) -> bool {
+  const kx = rustAlignGroupKey(x, repr, endBias, maxFieldAlign, largestNiche)
+  const ky = rustAlignGroupKey(y, repr, endBias, maxFieldAlign, largestNiche)
+  const nx = nicheAvail(x.niche)
+  const ny = nicheAvail(y.niche)
+  if (prefixed) {
+    // Ascending alignment, so the layout stays optimal whatever the prefix.
+    if (kx != ky) { return kx < ky }
+    return nx.lt(ny)
+  }
+  if (kx != ky) { return kx > ky }
+  if (!nx.equals(ny)) { return endBias ? nx.lt(ny) : nx.gt(ny) }
+  var ox: u64 = 0u64
+  var oy: u64 = 0u64
+  if let .Some(n) = x.niche {
+    ox = endBias ? ~(x.size - (n.offset + @cast<u64>(n.scalarSize))) : n.offset
+  }
+  if let .Some(n) = y.niche {
+    oy = endBias ? ~(y.size - (n.offset + @cast<u64>(n.scalarSize))) : n.offset
+  }
+  return ox < oy
+}
+
+/// Places the sized fields of a reordered `#[repr(Rust)]` struct like rustc's
+/// `univariant_biased`: the first `reorderCount` fields are sorted, and a kept tail (`keepTail`)
+/// is placed last.
+fn placeRustOrder(
+  a: AllocRef,
+  items: &[FieldItem],
+  reorderCount: usize,
+  keepTail: bool,
+  repr: ReprSpec,
+  prefixOffset: u64,
+  endBias: bool,
+  outOffsets: &mut Vec<u64>,
+  outOrder: &mut Vec<u32>,
+) -> Result<PlacedRustOrder, LayoutError> {
+  var maxFieldAlign: u32 = 1u32
+  var largestNiche = U128Val.zero()
+  var order = Vec<usize>.new(a)
+  for (var i: usize = 0; i < reorderCount; i++) {
+    const it = &items[i]
+    maxFieldAlign = maxU32(maxFieldAlign, it.align)
+    if (nicheAvail(it.niche).gt(largestNiche)) { largestNiche = nicheAvail(it.niche) }
+    if (!it.isUnsized) {
+      _ = try mapAlloc(order.push(i))
+    }
+  }
+  const prefixed = prefixOffset > 0u64
+  const os = order.asMutSlice()
+  for (var i: usize = 1; i < os.len; i++) {
+    const cur = os[i]
+    var j = i
+    while (j > 0 && rustFieldBefore(&items[cur], &items[os[j - 1]], repr, prefixed, endBias, maxFieldAlign, largestNiche)) {
+      os[j] = os[j - 1]
+      j -= 1
+    }
+    os[j] = cur
+  }
+  if (keepTail) {
+    _ = try mapAlloc(order.push(items.len - 1usize))
+  }
+  var offset = prefixOffset
+  var best = Option<NicheInfo>.None
+  var bestAvail = U128Val.zero()
+  const ord = order.asSlice()
+  for (var oi: usize = 0; oi < ord.len; oi++) {
+    const it = &items[ord[oi]]
+    offset = try alignUpChecked(offset, it.effAlign)
+    outOffsets.asMutSlice()[@cast<usize>(it.declIdx)] = offset
+    _ = try mapAlloc(outOrder.push(it.declIdx))
+    if (it.size > 0u64 && !repr.noNiches && nicheFitsPacked(it.niche, repr.isPacked, repr.packAlign)) {
+      if let .Some(ni) = it.niche {
+        const avail = ni.nicheCount
+        if (endBias ? avail.ge(bestAvail) : avail.gt(bestAvail)) {
+          bestAvail = avail
+          best = shiftNiche(it.niche, offset)
+        }
+      }
+    }
+    offset = match checkedAddU64(offset, it.size) {
+      .Some(v) => v,
+      .None => { return .Err(LayoutError.SizeOverflow) },
+    }
+  }
+  return .Ok(PlacedRustOrder { .end = offset, .niche = best })
+}
+
+impl LayoutEngine {
+  /// Creates a new layout engine with an empty layout cache for `target`.
+  pub fn new(a: AllocRef, target: Target) -> LayoutEngine {
+    return LayoutEngine {
+      ._alloc = a,
+      .target = target,
+      .ctarget = CTarget.forTarget(target),
+      .layouts = Vec<TyLayout>.new(a),
+      .cache = HashMap<TyId, LayoutId>.new(a),
+      .visiting = Vec<TyId>.new(a),
+    }
+  }
+
+  /// Creates a layout engine from a canonical target triple string (e.g. `"x86_64-unknown-linux-gnu"`).
+  pub fn forTriple(a: AllocRef, triple: str) -> Option<LayoutEngine> {
+    return match Target.resolve(triple) {
+      .Some(t) => .Some(LayoutEngine.new(a, t)),
+      .None => .None,
+    }
+  }
+
+  /// Clears cached layouts (e.g. if ADT definitions change).
+  pub fn clearCache(self: &mut Self) {
+    self.cache.clear()
+    self.layouts.clear()
+    self.visiting.clear()
+  }
+
+  /// Looks up a previously computed layout in the cache without computing it.
+  pub fn lookupCached(self: &Self, ty: TyId) -> Option<LayoutId> {
+    return match self.cache.get(&ty) {
+      .Some(p) => .Some(*p),
+      .None => .None,
+    }
+  }
+
+  /// Borrows a computed [`TyLayout`] by [`LayoutId`].
+  pub fn get(self: &Self, id: LayoutId) -> &TyLayout {
+    return &self.layouts.asSlice()[@cast<usize>(id)]
+  }
+
+  /// Convenience query returning `(size, align)` of `ty`.
+  pub fn sizeAndAlign(
+    self: &mut Self,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+    ty: TyId,
+  ) -> Result<SemLayout, LayoutError> {
+    const id = try self.layoutOf(types, adts, ty)
+    const l = self.get(id)
+    return .Ok(SemLayout { .size = @cast<u32>(l.size), .alignment = l.align })
+  }
+
+  pub fn sizeOf(self: &mut Self, types: &mut TypeArena, adts: &AdtRegistry, ty: TyId) -> Result<u64, LayoutError> {
+    const id = try self.layoutOf(types, adts, ty)
+    return .Ok(self.get(id).size)
+  }
+
+  pub fn alignOf(self: &mut Self, types: &mut TypeArena, adts: &AdtRegistry, ty: TyId) -> Result<u32, LayoutError> {
+    const id = try self.layoutOf(types, adts, ty)
+    return .Ok(self.get(id).align)
+  }
+
+  fn storeLayout(self: &mut Self, ty: TyId, layout: TyLayout) -> Result<LayoutId, LayoutError> {
+    const id = @cast<LayoutId>(self.layouts.len())
+    _ = try mapAlloc(self.layouts.push(layout))
+    var old = try mapAlloc(self.cache.insert(ty, id))
+    _ = &old
+    return .Ok(id)
+  }
+
+  /// Computes (or retrieves cached) [`LayoutId`] for `ty`.
+  pub fn layoutOf(
+    self: &mut Self,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+    ty: TyId,
+  ) -> Result<LayoutId, LayoutError> {
+    if (ty == NO_TY) {
+      return .Err(LayoutError.InvalidType)
+    }
+    match self.cache.get(&ty) {
+      .Some(idPtr) => { return .Ok(*idPtr) },
+      .None => {},
+    }
+    {
+      const vis = self.visiting.asSlice()
+      for (var i: usize = 0; i < vis.len; i++) {
+        if (vis[i] == ty) {
+          return .Err(LayoutError.CycleDetected)
+        }
+      }
+    }
+    _ = try mapAlloc(self.visiting.push(ty))
+    const res = self.computeLayoutUncached(types, adts, ty)
+    _ = self.visiting.pop()
+    return match res {
+      .Ok(layout) => self.storeLayout(ty, layout),
+      .Err(e) => .Err(e),
+    }
+  }
+
+  fn computeLayoutUncached(
+    self: &mut Self,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+    ty: TyId,
+  ) -> Result<TyLayout, LayoutError> {
+    const n = *types.node(ty)
+    const ptrBytes = @cast<u64>(self.ctarget.pointerLayout().size)
+    const ptrAlign = self.ctarget.pointerLayout().alignment
+    const ptrSizeU8 = @cast<u8>(ptrBytes)
+    const ptrMax = U128Val.maxForBytes(ptrSizeU8)
+
+    match n.kind {
+      TyKind.Bool => {
+        const sc = ScalarSpec {
+          .kind = ScalarValueKind.Int,
+          .size = 1u8,
+          .isSigned = false,
+          .validRange = WrappingRange {
+            .start = U128Val.zero(),
+            .end = U128Val.one(),
+          },
+        }
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = 1u64,
+          .align = 1u32,
+          .abi = AbiSpec.Scalar(sc),
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = makeNicheFromScalar(0u64, sc),
+          .isUnsized = false,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Char => {
+        const sc = ScalarSpec {
+          .kind = ScalarValueKind.Int,
+          .size = 4u8,
+          .isSigned = false,
+          .validRange = WrappingRange {
+            .start = U128Val.zero(),
+            .end = U128Val.fromU64(0x10FFFFu64),
+          },
+        }
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = 4u64,
+          .align = 4u32,
+          .abi = AbiSpec.Scalar(sc),
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = makeNicheFromScalar(0u64, sc),
+          .isUnsized = false,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Int => {
+        const bits = n.intTy.bitWidth(self.target.pointerBits())
+        const sz = @cast<u64>(bits / 8u32)
+        const sz8 = @cast<u8>(sz)
+        const al = scalarIntAlign(sz8, &self.ctarget)
+        const sc = ScalarSpec {
+          .kind = ScalarValueKind.Int,
+          .size = sz8,
+          .isSigned = true,
+          .validRange = WrappingRange.full(sz8),
+        }
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = sz,
+          .align = al,
+          .abi = AbiSpec.Scalar(sc),
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = false,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Uint => {
+        const bits = n.uintTy.bitWidth(self.target.pointerBits())
+        const sz = @cast<u64>(bits / 8u32)
+        const sz8 = @cast<u8>(sz)
+        const al = scalarIntAlign(sz8, &self.ctarget)
+        const sc = ScalarSpec {
+          .kind = ScalarValueKind.Int,
+          .size = sz8,
+          .isSigned = false,
+          .validRange = WrappingRange.full(sz8),
+        }
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = sz,
+          .align = al,
+          .abi = AbiSpec.Scalar(sc),
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = false,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Float => {
+        const bits = n.floatTy.bitWidth()
+        const sz = @cast<u64>(bits / 8u32)
+        const sz8 = @cast<u8>(sz)
+        const al = @cast<u32>(sz)
+        const sc = ScalarSpec {
+          .kind = ScalarValueKind.Float,
+          .size = sz8,
+          .isSigned = false,
+          .validRange = WrappingRange.full(sz8),
+        }
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = sz,
+          .align = al,
+          .abi = AbiSpec.Scalar(sc),
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = false,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Never => {
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = 0u64,
+          .align = 1u32,
+          .abi = AbiSpec.Uninhabited,
+          .variants = VariantsLayout.Empty,
+          .fields = FieldsShape.Primitive,
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = false,
+          .isUninhabited = true,
+        })
+      },
+      TyKind.Str => {
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = 0u64,
+          .align = 1u32,
+          .abi = AbiSpec.Aggregate { .sized = false },
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = true,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Slice => {
+        const elemLid = try self.layoutOf(types, adts, n.inner)
+        const elemAl = self.get(elemLid).align
+        const elemSz = self.get(elemLid).size
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = 0u64,
+          .align = elemAl,
+          .abi = AbiSpec.Aggregate { .sized = false },
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Array { .stride = elemSz, .count = 0u64, .elemTy = n.inner },
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = true,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Dynamic => {
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = 0u64,
+          .align = 1u32,
+          .abi = AbiSpec.Aggregate { .sized = false },
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = true,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Foreign => {
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = 0u64,
+          .align = 1u32,
+          .abi = AbiSpec.Aggregate { .sized = false },
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = true,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.FnDef => {
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = 0u64,
+          .align = 1u32,
+          .abi = AbiSpec.Aggregate { .sized = true },
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = false,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.FnPtr => {
+        const sc = ScalarSpec {
+          .kind = ScalarValueKind.Pointer,
+          .size = ptrSizeU8,
+          .isSigned = false,
+          .validRange = WrappingRange { .start = U128Val.one(), .end = ptrMax },
+        }
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = ptrBytes,
+          .align = ptrAlign,
+          .abi = AbiSpec.Scalar(sc),
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Primitive,
+          .niche = makeNicheFromScalar(0u64, sc),
+          .isUnsized = false,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Ref | TyKind.RawPtr => {
+        const isRef = n.kind == TyKind.Ref
+        const tailInfo = try self.pointeeTailInfo(types, adts, n.inner, 0u32)
+        const isFat = tailInfo.isUnsized && !tailInfo.isThin
+        const dataRange = isRef
+          ? WrappingRange { .start = U128Val.one(), .end = ptrMax }
+        : WrappingRange.full(ptrSizeU8)
+        const dataScalar = ScalarSpec {
+          .kind = ScalarValueKind.Pointer,
+          .size = ptrSizeU8,
+          .isSigned = false,
+          .validRange = dataRange,
+        }
+        if (!isFat) {
+          return .Ok(TyLayout {
+            .ty = ty,
+            .size = ptrBytes,
+            .align = ptrAlign,
+            .abi = AbiSpec.Scalar(dataScalar),
+            .variants = VariantsLayout.Single { .index = 0u32 },
+            .fields = FieldsShape.Primitive,
+            .niche = isRef ? makeNicheFromScalar(0u64, dataScalar) : Option<NicheInfo>.None,
+            .isUnsized = false,
+            .isUninhabited = false,
+          })
+        }
+        const metaIsNonNull = tailInfo.isDyn
+        const metaRange = metaIsNonNull
+          ? WrappingRange { .start = U128Val.one(), .end = ptrMax }
+        : WrappingRange.full(ptrSizeU8)
+        const metaScalar = ScalarSpec {
+          .kind = metaIsNonNull ? ScalarValueKind.Pointer : ScalarValueKind.Int,
+          .size = ptrSizeU8,
+          .isSigned = false,
+          .validRange = metaRange,
+        }
+        var offs = Vec<u64>.new(self._alloc)
+        var ft = Vec<TyId>.new(self._alloc)
+        var mo = Vec<u32>.new(self._alloc)
+        _ = try mapAlloc(offs.push(0u64))
+        _ = try mapAlloc(offs.push(ptrBytes))
+        _ = try mapAlloc(mo.push(0u32))
+        _ = try mapAlloc(mo.push(1u32))
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = ptrBytes * 2u64,
+          .align = ptrAlign,
+          .abi = AbiSpec.ScalarPair { .a = dataScalar, .b = metaScalar },
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Arbitrary { .offsets = offs, .fieldTypes = ft, .memoryOrder = mo },
+          .niche = isRef ? makeNicheFromScalar(0u64, dataScalar) : Option<NicheInfo>.None,
+          .isUnsized = false,
+          .isUninhabited = false,
+        })
+      },
+      TyKind.Array => {
+        const count: u64 = match n.constVal.kind {
+          ConstValKind.Uint => n.constVal.lo,
+          ConstValKind.Int => ((n.constVal.hi >> 63) == 0u64) ? n.constVal.lo : 0u64,
+          _ => { return .Err(LayoutError.InvalidType) },
+        }
+        const elemLid = try self.layoutOf(types, adts, n.inner)
+        const elemSize = self.get(elemLid).size
+        const elemAlign = self.get(elemLid).align
+        const elemUnsized = self.get(elemLid).isUnsized
+        const elemUninhabited = self.get(elemLid).isUninhabited
+        const elemAbi = self.get(elemLid).abi
+        const elemNiche = self.get(elemLid).niche
+        if (elemUnsized) {
+          return .Err(LayoutError.InvalidType)
+        }
+        const stride = try alignUpChecked(elemSize, elemAlign)
+        const totalSize = match checkedMulU64(stride, count) {
+          .Some(v) => v,
+          .None => { return .Err(LayoutError.SizeOverflow) },
+        }
+        const isUninhab = count > 0u64 && (elemUninhabited || Type.isVariant(&elemAbi, .Uninhabited))
+        const abi = (isUninhab && totalSize == 0u64)
+        ? AbiSpec.Uninhabited
+          : AbiSpec.Aggregate { .sized = true }
+        const niche = (count > 0u64) ? elemNiche : Option<NicheInfo>.None
+        return .Ok(TyLayout {
+          .ty = ty,
+          .size = totalSize,
+          .align = elemAlign,
+          .abi = abi,
+          .variants = VariantsLayout.Single { .index = 0u32 },
+          .fields = FieldsShape.Array { .stride = stride, .count = count, .elemTy = n.inner },
+          .niche = niche,
+          .isUnsized = false,
+          .isUninhabited = isUninhab,
+        })
+      },
+      TyKind.Tuple => {
+        const list = n.tyList
+        const len = @cast<usize>(list.len)
+        var fieldTys = try mapAlloc(Vec<TyId>.withCapacity(self._alloc, len))
+        for (var i: usize = 0; i < len; i++) {
+          _ = try mapAlloc(fieldTys.push(types.tyListSlice(list)[i]))
+        }
+        // rustc lays out every non-empty tuple as possibly unsized: its last element stays last.
+        var tupRepr = ReprSpec.rustDefault()
+        tupRepr.maybeUnsizedTail = len > 0usize
+        return self.computeTupleOrStructLayout(ty, fieldTys.asSlice(), tupRepr, types, adts)
+      },
+      TyKind.Adt => {
+        return self.computeAdtLayout(ty, n.defId, n.args, types, adts)
+      },
+      TyKind.Closure | TyKind.Coroutine => {
+        match adts.get(n.defId) {
+          .Some(_) => {
+            if (n.kind == TyKind.Coroutine) {
+              // A coroutine's registered fields use the enclosing item's generics, which are its
+              // arguments after the output and the upvar tuple.
+              var parentVec = try mapAlloc(Vec<GenericArg>.fromSlice(self._alloc, types.genericArgsSlice(n.args)))
+              var parentArgs = GenericArgs.empty()
+              if (parentVec.len() > 2usize) {
+                parentArgs = try mapAlloc(types.internGenericArgs(parentVec.asSlice()[2usize..parentVec.len()]))
+              }
+              return self.computeAdtLayout(ty, n.defId, parentArgs, types, adts)
+            }
+            return self.computeAdtLayout(ty, n.defId, n.args, types, adts)
+          },
+          .None => {
+            if (n.kind == TyKind.Closure) {
+              const ga = types.genericArgsSlice(n.args)
+              const capEnd = closureCapturesEnd(ga)
+              var capFields = try mapAlloc(Vec<TyId>.withCapacity(self._alloc, (capEnd > 2usize) ? (capEnd - 2usize) : 0usize))
+              for (var ci: usize = 2usize; ci < capEnd; ci++) {
+                if (ga[ci].kind == GenericArgKind.TypeArg && ga[ci].ty != NO_TY) {
+                  _ = try mapAlloc(capFields.push(ga[ci].ty))
+                }
+              }
+              return self.computeTupleOrStructLayout(ty, capFields.asSlice(), ReprSpec.rustDefault(), types, adts)
+            }
+            return .Ok(TyLayout {
+              .ty = ty,
+              .size = 0u64,
+              .align = 1u32,
+              .abi = AbiSpec.Aggregate { .sized = true },
+              .variants = VariantsLayout.Single { .index = 0u32 },
+              .fields = FieldsShape.Primitive,
+              .niche = Option<NicheInfo>.None,
+              .isUnsized = false,
+              .isUninhabited = false,
+            })
+          },
+        }
+      },
+      _ => {
+        return .Err(LayoutError.InvalidType)
+      },
+    }
+  }
+
+  fn pointeeTailInfo(
+    self: &mut Self,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+    ty: TyId,
+    depth: u32,
+  ) -> Result<PointeeTailInfo, LayoutError> {
+    if (ty == NO_TY) {
+      return .Err(LayoutError.InvalidType)
+    }
+    if (depth >= 64u32) {
+      return .Err(LayoutError.CycleDetected)
+    }
+    const n = *types.node(ty)
+    match n.kind {
+      TyKind.Str | TyKind.Slice => {
+        return .Ok(PointeeTailInfo { .isUnsized = true, .isThin = false, .isDyn = false })
+      },
+      TyKind.Dynamic => {
+        return .Ok(PointeeTailInfo { .isUnsized = true, .isThin = false, .isDyn = true })
+      },
+      TyKind.Foreign => {
+        return .Ok(PointeeTailInfo { .isUnsized = true, .isThin = true, .isDyn = false })
+      },
+      TyKind.Tuple => {
+        var lastTy = NO_TY
+        {
+          const sl = types.tyListSlice(n.tyList)
+          if (sl.len == 0) {
+            return .Ok(PointeeTailInfo { .isUnsized = false, .isThin = false, .isDyn = false })
+          }
+          lastTy = sl[sl.len - 1]
+        }
+        return self.pointeeTailInfo(types, adts, lastTy, depth + 1u32)
+      },
+      TyKind.Adt => {
+        // A cached sized layout settles it, even when the ADT's raw fields still name projections.
+        if let .Some(lid) = self.lookupCached(ty) {
+          if (!self.get(lid).isUnsized) {
+            return .Ok(PointeeTailInfo { .isUnsized = false, .isThin = false, .isDyn = false })
+          }
+        }
+        return match adts.get(n.defId) {
+          .Some(def) => {
+            if (def.repr.isPhantomData) {
+              return .Ok(PointeeTailInfo { .isUnsized = false, .isThin = false, .isDyn = false })
+            }
+            if (def.kind == AdtKind.Struct && def.variants.len() > 0) {
+              const fs = def.variants.asSlice()[0].fields.asSlice()
+              if (fs.len == 0) {
+                return .Ok(PointeeTailInfo { .isUnsized = false, .isThin = false, .isDyn = false })
+              }
+              const lastField = fs[fs.len - 1].ty
+              const subTy = try substituteTy(self._alloc, types, lastField, n.args)
+              return self.pointeeTailInfo(types, adts, subTy, depth + 1u32)
+            }
+            return .Ok(PointeeTailInfo { .isUnsized = false, .isThin = false, .isDyn = false })
+          },
+          .None => .Err(LayoutError.InvalidType),
+        }
+      },
+      TyKind.Bool | TyKind.Char | TyKind.Int | TyKind.Uint | TyKind.Float | TyKind.Never
+        | TyKind.FnDef | TyKind.FnPtr | TyKind.Ref | TyKind.RawPtr | TyKind.Array
+        | TyKind.Closure | TyKind.Coroutine => {
+        return .Ok(PointeeTailInfo { .isUnsized = false, .isThin = false, .isDyn = false })
+      },
+      _ => {
+        return .Err(LayoutError.InvalidType)
+      },
+    }
+  }
+
+  fn computeUnivariant(
+    self: &mut Self,
+    fieldTys: &[TyId],
+    repr: ReprSpec,
+    prefixOffset: u64,
+    prefixAlign: u32,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+    outOffsets: &mut Vec<u64>,
+    outTypes: &mut Vec<TyId>,
+    outOrder: &mut Vec<u32>,
+  ) -> Result<UnivariantResult, LayoutError> {
+    const n = fieldTys.len
+    outOffsets.clear()
+    outTypes.clear()
+    outOrder.clear()
+    for (var i: usize = 0; i < n; i++) {
+      _ = try mapAlloc(outOffsets.push(0u64))
+      _ = try mapAlloc(outTypes.push(fieldTys[i]))
+    }
+
+    if (repr.isPhantomData) {
+      return .Ok(UnivariantResult {
+        .size = 0u64,
+        .align = 1u32,
+        .abi = AbiSpec.Aggregate { .sized = true },
+        .niche = Option<NicheInfo>.None,
+        .isUnsized = false,
+        .isUninhabited = false,
+      })
+    }
+
+    // Gather field layouts
+    var items = try mapAlloc(Vec<FieldItem>.withCapacity(self._alloc, n))
+    var anyUninhabited = false
+    var hasUnsizedTail = false
+    var unsizedTailIdx: usize = 0
+
+    for (var i: usize = 0; i < n; i++) {
+      const fty = fieldTys[i]
+      const lid = try self.layoutOf(types, adts, fty)
+      const fl = self.get(lid)
+      const flUninhab = fl.isUninhabited || Type.isVariant(&fl.abi, .Uninhabited)
+      if (flUninhab) {
+        anyUninhabited = true
+      }
+      if (fl.isUnsized) {
+        hasUnsizedTail = true
+        unsizedTailIdx = i
+      } else if (hasUnsizedTail && fl.size > 0u64) {
+        return .Err(LayoutError.UnsizedFieldNotLast)
+      }
+      const effAl = repr.isPacked ? minU32(fl.align, repr.packAlign) : fl.align
+      _ = try mapAlloc(items.push(FieldItem {
+        .declIdx = @cast<u32>(i),
+        .ty = fty,
+        .layoutId = lid,
+        .size = fl.size,
+        .align = fl.align,
+        .effAlign = maxU32(1u32, effAl),
+        .isUnsized = fl.isUnsized,
+        .isUninhabited = flUninhab,
+        .abi = fl.abi,
+        .niche = fl.niche,
+      }))
+    }
+
+    // Handle `#[repr(transparent)]`
+    if (repr.isTransparent && prefixOffset == 0u64) {
+      var nonTrivialIdx: usize = ~0usize
+      for (var i: usize = 0; i < n; i++) {
+        const it = &items.asSlice()[i]
+        if (it.size != 0u64 || it.align > 1u32 || it.isUnsized) {
+          nonTrivialIdx = i
+          break
+        }
+      }
+      for (var i: usize = 0; i < n; i++) {
+        _ = try mapAlloc(outOrder.push(@cast<u32>(i)))
+      }
+      if (nonTrivialIdx == ~0usize) {
+        const isUninhab = anyUninhabited
+        return .Ok(UnivariantResult {
+          .size = 0u64,
+          .align = 1u32,
+          .abi = isUninhab ? AbiSpec.Uninhabited : AbiSpec.Aggregate { .sized = true },
+          .niche = Option<NicheInfo>.None,
+          .isUnsized = false,
+          .isUninhabited = isUninhab,
+        })
+      }
+      const main = items.asSlice()[nonTrivialIdx]
+      var abi = main.abi
+      var niche = repr.noNiches ? Option<NicheInfo>.None : main.niche
+      if (repr.validRangeActive && !repr.noNiches) {
+        match abi {
+          AbiSpec.Scalar(sc) => {
+            const clampedEnd = repr.validEnd.maskBytes(sc.size)
+            const newSc = ScalarSpec {
+              .kind = sc.kind,
+              .size = sc.size,
+              .isSigned = sc.isSigned,
+              .validRange = WrappingRange {
+                .start = repr.validStart.maskBytes(sc.size),
+                .end = clampedEnd,
+              },
+            }
+            abi = AbiSpec.Scalar(newSc)
+            niche = makeNicheFromScalar(0u64, newSc)
+          },
+          AbiSpec.ScalarPair { a, b } => {
+            const clampedEnd = repr.validEnd.maskBytes(a.size)
+            const newA = ScalarSpec {
+              .kind = a.kind,
+              .size = a.size,
+              .isSigned = a.isSigned,
+              .validRange = WrappingRange {
+                .start = repr.validStart.maskBytes(a.size),
+                .end = clampedEnd,
+              },
+            }
+            abi = AbiSpec.ScalarPair { .a = newA, .b = b }
+            niche = makeNicheFromScalar(0u64, newA)
+          },
+          _ => {},
+        }
+      }
+      return .Ok(UnivariantResult {
+        .size = main.size,
+        .align = main.align,
+        .abi = abi,
+        .niche = niche,
+        .isUnsized = main.isUnsized,
+        .isUninhabited = main.isUninhabited || (anyUninhabited && main.size == 0u64),
+      })
+    }
+
+    // Handle `#[repr(simd)]`
+    if (repr.isSimd && prefixOffset == 0u64 && n > 0) {
+      var elemCount: u32 = 0u32
+      var elemScalar = ScalarSpec {
+        .kind = ScalarValueKind.Float,
+        .size = 4u8,
+        .isSigned = false,
+        .validRange = WrappingRange.full(4u8),
+      }
+      var rawBytes: u64 = 0u64
+      if (n == 1) {
+        const only = items.asSlice()[0]
+        const onlyNode = *types.node(only.ty)
+        if (onlyNode.kind == TyKind.Array) {
+          const arrCnt = @cast<u32>(onlyNode.constVal.lo)
+          const elemLid = try self.layoutOf(types, adts, onlyNode.inner)
+          const elemL = self.get(elemLid)
+          elemCount = arrCnt
+          rawBytes = only.size
+          match elemL.abi {
+            AbiSpec.Scalar(sc) => { elemScalar = sc },
+            _ => {},
+          }
+        } else {
+          elemCount = 1u32
+          rawBytes = only.size
+          match only.abi {
+            AbiSpec.Scalar(sc) => { elemScalar = sc },
+            _ => {},
+          }
+        }
+      } else {
+        elemCount = @cast<u32>(n)
+        const first = items.asSlice()[0]
+        match first.abi {
+          AbiSpec.Scalar(sc) => { elemScalar = sc },
+          _ => {},
+        }
+        rawBytes = first.size * @cast<u64>(n)
+      }
+      const pow2 = try nextPowerOfTwoU64(rawBytes)
+      const simdAlign = maxU32(@cast<u32>(pow2), repr.explicitAlign)
+      const simdSize = try alignUpChecked(rawBytes, simdAlign)
+      return .Ok(UnivariantResult {
+        .size = simdSize,
+        .align = simdAlign,
+        .abi = AbiSpec.Vector { .elem = elemScalar, .count = elemCount },
+        .niche = Option<NicheInfo>.None,
+        .isUnsized = false,
+        .isUninhabited = anyUninhabited,
+      })
+    }
+
+    var maxAlign = maxU32(1u32, prefixAlign)
+    if (repr.isPacked) {
+      maxAlign = minU32(maxAlign, repr.packAlign)
+    }
+    for (var i: usize = 0; i < n; i++) {
+      const it = &items.asSlice()[i]
+      maxAlign = maxU32(maxAlign, it.effAlign)
+    }
+    if (repr.explicitAlign > maxAlign) {
+      maxAlign = repr.explicitAlign
+    }
+
+    // As in rustc, only `#[repr(C)]` and `#[repr(simd)]` keep declaration order (packing does not).
+    const optimize = !repr.isC && !repr.isSimd
+    // A sized last field that may be unsized in other instances stays last when reordering.
+    const keepTail = optimize && repr.maybeUnsizedTail && n > 0usize && !items.asSlice()[n - 1usize].isUnsized
+    const reorderCount = keepTail ? (n - 1usize) : n
+
+    // Separate ZSTs, sized non-ZSTs, and optional unsized tail
+    var sized = Vec<FieldItem>.new(self._alloc)
+    for (var i: usize = 0; i < n; i++) {
+      const it = items.asSlice()[i]
+      if (!it.isUnsized && it.size > 0u64) {
+        _ = try mapAlloc(sized.push(it))
+      }
+    }
+    var offset = prefixOffset
+    var bestNiche = Option<NicheInfo>.None
+
+    if (!optimize) {
+      // Declaration order (`#[repr(C)]` or `#[repr(packed)]`)
+      for (var i: usize = 0; i < n; i++) {
+        const it = items.asSlice()[i]
+        if (it.isUnsized) {
+          continue
+        }
+        offset = try alignUpChecked(offset, it.effAlign)
+        outOffsets.asMutSlice()[@cast<usize>(it.declIdx)] = offset
+        _ = try mapAlloc(outOrder.push(it.declIdx))
+        if (it.size > 0u64 && !repr.noNiches && nicheFitsPacked(it.niche, repr.isPacked, repr.packAlign)) {
+          bestNiche = betterNiche(bestNiche, shiftNiche(it.niche, offset))
+        }
+        offset = match checkedAddU64(offset, it.size) {
+          .Some(v) => v,
+          .None => { return .Err(LayoutError.SizeOverflow) },
+        }
+      }
+    } else {
+      // `#[repr(Rust)]` field reordering, as rustc's `univariant`: a niche-start-biased
+      // order, or a niche-end-biased one when that moves the niche further from the start.
+      const startRes = try placeRustOrder(
+        self._alloc, items.asSlice(), reorderCount, keepTail, repr, prefixOffset, false, outOffsets, outOrder
+      )
+      offset = startRes.end
+      bestNiche = startRes.niche
+      if let .Some(sn) = startRes.niche {
+        if (!repr.maybeUnsizedTail && !hasUnsizedTail && n > 1usize) {
+          const startSize = try alignUpChecked(startRes.end, maxAlign)
+          const head = sn.offset
+          const tailSpace = startSize - head - @cast<u64>(sn.scalarSize)
+          if (head != 0u64 && tailSpace > 0u64) {
+            var altOffsets = try mapAlloc(Vec<u64>.zeroed(self._alloc, n))
+            var altOrder = Vec<u32>.new(self._alloc)
+            const endRes = try placeRustOrder(
+              self._alloc, items.asSlice(), reorderCount, keepTail, repr, prefixOffset, true, &mut altOffsets, &mut altOrder
+            )
+            if let .Some(en) = endRes.niche {
+              if (en.offset > head && en.offset > tailSpace) {
+                offset = endRes.end
+                bestNiche = endRes.niche
+                outOrder.clear()
+                for (var i: usize = 0; i < n; i++) {
+                  outOffsets.asMutSlice()[i] = altOffsets.asSlice()[i]
+                }
+                for (var i: usize = 0; i < altOrder.len(); i++) {
+                  _ = try mapAlloc(outOrder.push(altOrder.asSlice()[i]))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (hasUnsizedTail) {
+      const tail = items.asSlice()[unsizedTailIdx]
+      offset = try alignUpChecked(offset, tail.effAlign)
+      outOffsets.asMutSlice()[@cast<usize>(tail.declIdx)] = offset
+      _ = try mapAlloc(outOrder.push(tail.declIdx))
+    }
+
+    var finalSize = try alignUpChecked(offset, maxAlign)
+    var isUninhab = anyUninhabited && finalSize == 0u64
+
+    var abi = AbiSpec.Aggregate { .sized = !hasUnsizedTail }
+    if (isUninhab) {
+      abi = AbiSpec.Uninhabited
+    } else if (!hasUnsizedTail && prefixOffset == 0u64) {
+      if (sized.len() == 1) {
+        const only = sized.asSlice()[0]
+        if (only.size == finalSize) {
+          match only.abi {
+            AbiSpec.Scalar(sc) => {
+              if (maxAlign == only.align) {
+                abi = AbiSpec.Scalar(sc)
+              }
+            },
+            AbiSpec.ScalarPair { a, b } => {
+              if (maxAlign == only.align) {
+                abi = AbiSpec.ScalarPair { .a = a, .b = b }
+              }
+            },
+            _ => {},
+          }
+        }
+      } else if (sized.len() == 2) {
+        const ptrSz = @cast<u64>(self.ctarget.pointerLayout().size)
+        // The two sized fields in memory order (ZSTs may sit between them).
+        var pairIdx: [2]usize = [2]usize { 0usize, 0usize }
+        var pairCount: usize = 0
+        for (var oi: usize = 0; oi < outOrder.len() && pairCount < 2usize; oi++) {
+          const di = @cast<usize>(outOrder.asSlice()[oi])
+          if (items.asSlice()[di].size > 0u64) {
+            pairIdx[pairCount] = di
+            pairCount += 1usize
+          }
+        }
+        const f0 = items.asSlice()[pairIdx[0]]
+        const f1 = items.asSlice()[pairIdx[1]]
+        if (finalSize <= ptrSz * 2u64) {
+          match f0.abi {
+            AbiSpec.Scalar(s0) => {
+              match f1.abi {
+                AbiSpec.Scalar(s1) => {
+                  if (maxAlign == maxU32(f0.align, f1.align)
+                    && outOffsets.asSlice()[@cast<usize>(f0.declIdx)] == 0u64) {
+                    abi = AbiSpec.ScalarPair { .a = s0, .b = s1 }
+                  }
+                },
+                _ => {},
+              }
+            },
+            _ => {},
+          }
+        }
+      }
+    }
+
+    return .Ok(UnivariantResult {
+      .size = finalSize,
+      .align = maxAlign,
+      .abi = abi,
+      .niche = repr.noNiches ? Option<NicheInfo>.None : bestNiche,
+      .isUnsized = hasUnsizedTail,
+      .isUninhabited = isUninhab,
+    })
+  }
+
+  fn computeTupleOrStructLayout(
+    self: &mut Self,
+    ty: TyId,
+    fieldTys: &[TyId],
+    repr: ReprSpec,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+  ) -> Result<TyLayout, LayoutError> {
+    var offs = Vec<u64>.new(self._alloc)
+    var ft = Vec<TyId>.new(self._alloc)
+    var mo = Vec<u32>.new(self._alloc)
+    const res = try self.computeUnivariant(
+      fieldTys,
+      repr,
+      0u64,
+      1u32,
+      types,
+      adts,
+      &mut offs,
+      &mut ft,
+      &mut mo
+    )
+    return .Ok(TyLayout {
+      .ty = ty,
+      .size = res.size,
+      .align = res.align,
+      .abi = res.abi,
+      .variants = res.isUninhabited ? VariantsLayout.Empty : VariantsLayout.Single { .index = 0u32 },
+      .fields = FieldsShape.Arbitrary { .offsets = offs, .fieldTypes = ft, .memoryOrder = mo },
+      .niche = res.niche,
+      .isUnsized = res.isUnsized,
+      .isUninhabited = res.isUninhabited,
+    })
+  }
+
+  /// Layout of a coroutine's struct whose fields are in overlap groups (rustc's
+  /// `coroutine_layout`): the prefix (group `0`) is laid out first, then each other group after
+  /// it, all groups starting at the same offset.
+  fn computeOverlappingLayout(
+    self: &mut Self,
+    ty: TyId,
+    fieldTys: &[TyId],
+    groups: &[u32],
+    repr: ReprSpec,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+  ) -> Result<TyLayout, LayoutError> {
+    const n = fieldTys.len
+    var maxGroup: u32 = 0u32
+    for (var i: usize = 0; i < n; i++) {
+      maxGroup = maxU32(maxGroup, groups[i])
+    }
+    var allOffs = try mapAlloc(Vec<u64>.withCapacity(self._alloc, n))
+    for (var i: usize = 0; i < n; i++) {
+      _ = try mapAlloc(allOffs.push(0u64))
+    }
+    var order = try mapAlloc(Vec<u32>.withCapacity(self._alloc, n))
+    var prefixSize: u64 = 0u64
+    var prefixAlign: u32 = 1u32
+    var size: u64 = 0u64
+    var align: u32 = 1u32
+    var uninhabited = false
+    for (var g: u32 = 0u32; g <= maxGroup; g++) {
+      var gTys = Vec<TyId>.new(self._alloc)
+      var gIdx = Vec<u32>.new(self._alloc)
+      for (var i: usize = 0; i < n; i++) {
+        if (groups[i] == g) {
+          _ = try mapAlloc(gTys.push(fieldTys[i]))
+          _ = try mapAlloc(gIdx.push(@cast<u32>(i)))
+        }
+      }
+      var offs = Vec<u64>.new(self._alloc)
+      var ft = Vec<TyId>.new(self._alloc)
+      var mo = Vec<u32>.new(self._alloc)
+      const res = try self.computeUnivariant(
+        gTys.asSlice(),
+        repr,
+        prefixSize,
+        prefixAlign,
+        types,
+        adts,
+        &mut offs,
+        &mut ft,
+        &mut mo
+      )
+      for (var k: usize = 0; k < mo.len(); k++) {
+        const local = @cast<usize>(mo.asSlice()[k])
+        const fIdx = gIdx.asSlice()[local]
+        allOffs.asMutSlice()[@cast<usize>(fIdx)] = offs.asSlice()[local]
+        _ = try mapAlloc(order.push(fIdx))
+      }
+      if (g == 0u32) {
+        prefixSize = res.size
+        prefixAlign = res.align
+        uninhabited = res.isUninhabited
+      }
+      size = maxU64(size, res.size)
+      align = maxU32(align, res.align)
+    }
+    const finalSize = try alignUpChecked(size, align)
+    const ft = try mapAlloc(Vec<TyId>.fromSlice(self._alloc, fieldTys))
+    return .Ok(TyLayout {
+      .ty = ty,
+      .size = finalSize,
+      .align = align,
+      .abi = uninhabited ? AbiSpec.Uninhabited : AbiSpec.Aggregate { .sized = true },
+      .variants = uninhabited ? VariantsLayout.Empty : VariantsLayout.Single { .index = 0u32 },
+      .fields = FieldsShape.Arbitrary { .offsets = allOffs, .fieldTypes = ft, .memoryOrder = order },
+      .niche = Option<NicheInfo>.None,
+      .isUnsized = false,
+      .isUninhabited = uninhabited,
+    })
+  }
+
+  fn computeUnionLayout(
+    self: &mut Self,
+    ty: TyId,
+    fieldTys: &[TyId],
+    repr: ReprSpec,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+  ) -> Result<TyLayout, LayoutError> {
+    var ft = try mapAlloc(Vec<TyId>.withCapacity(self._alloc, fieldTys.len))
+    var maxSize: u64 = 0u64
+    var maxAlign: u32 = maxU32(1u32, repr.explicitAlign)
+    for (var i: usize = 0; i < fieldTys.len; i++) {
+      const fty = fieldTys[i]
+      _ = try mapAlloc(ft.push(fty))
+      const lid = try self.layoutOf(types, adts, fty)
+      const fl = self.get(lid)
+      if (fl.isUnsized) {
+        return .Err(LayoutError.InvalidType)
+      }
+      maxSize = maxU64(maxSize, fl.size)
+      const fal = repr.isPacked ? minU32(fl.align, repr.packAlign) : fl.align
+      maxAlign = maxU32(maxAlign, fal)
+    }
+    if (repr.isPacked) {
+      maxAlign = minU32(maxAlign, repr.packAlign)
+      if (repr.explicitAlign > maxAlign) {
+        maxAlign = repr.explicitAlign
+      }
+    }
+    const finalSize = try alignUpChecked(maxSize, maxAlign)
+    return .Ok(TyLayout {
+      .ty = ty,
+      .size = finalSize,
+      .align = maxAlign,
+      .abi = AbiSpec.Aggregate { .sized = true },
+      .variants = VariantsLayout.Single { .index = 0u32 },
+      .fields = FieldsShape.Union { .fieldTypes = ft },
+      .niche = Option<NicheInfo>.None,
+      .isUnsized = false,
+      .isUninhabited = false,
+    })
+  }
+
+  fn computeAdtLayout(
+    self: &mut Self,
+    ty: TyId,
+    defId: DefId,
+    args: GenericArgs,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+  ) -> Result<TyLayout, LayoutError> {
+    const def = match adts.get(defId) {
+      .Some(d) => d,
+      .None => { return .Err(LayoutError.UnknownAdt) },
+    }
+
+    if (def.kind == AdtKind.Struct) {
+      const fs = def.variants.asSlice()[0].fields.asSlice()
+      var subFields = try mapAlloc(Vec<TyId>.withCapacity(self._alloc, fs.len))
+      for (var i: usize = 0; i < fs.len; i++) {
+        const subTy = try substituteTy(self._alloc, types, fs[i].ty, args)
+        _ = try mapAlloc(subFields.push(subTy))
+      }
+      if (def.fieldGroups.len() == fs.len && fs.len > 0) {
+        return self.computeOverlappingLayout(ty, subFields.asSlice(), def.fieldGroups.asSlice(), def.repr, types, adts)
+      }
+      var structRepr = def.repr
+      structRepr.maybeUnsizedTail = fs.len > 0usize
+        && tailTyMayBeUnsized(adts, types, fs[fs.len - 1usize].ty, def.repr.maybeUnsizedParams, 0u32)
+      return self.computeTupleOrStructLayout(ty, subFields.asSlice(), structRepr, types, adts)
+    }
+
+    if (def.kind == AdtKind.Union) {
+      const fs = def.variants.asSlice()[0].fields.asSlice()
+      var subFields = try mapAlloc(Vec<TyId>.withCapacity(self._alloc, fs.len))
+      for (var i: usize = 0; i < fs.len; i++) {
+        const subTy = try substituteTy(self._alloc, types, fs[i].ty, args)
+        _ = try mapAlloc(subFields.push(subTy))
+      }
+      return self.computeUnionLayout(ty, subFields.asSlice(), def.repr, types, adts)
+    }
+
+    return self.computeEnumLayout(ty, def, args, types, adts)
+  }
+
+  fn computeEnumLayout(
+    self: &mut Self,
+    ty: TyId,
+    def: &AdtDef,
+    args: GenericArgs,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+  ) -> Result<TyLayout, LayoutError> {
+    const vCount = def.variants.len()
+    const repr = def.repr
+
+    if (vCount == 0) {
+      return .Ok(TyLayout {
+        .ty = ty,
+        .size = 0u64,
+        .align = maxU32(1u32, repr.explicitAlign),
+        .abi = AbiSpec.Uninhabited,
+        .variants = VariantsLayout.Empty,
+        .fields = FieldsShape.Primitive,
+        .niche = Option<NicheInfo>.None,
+        .isUnsized = false,
+        .isUninhabited = true,
+      })
+    }
+
+    var subVarFieldTys = try mapAlloc(Vec<Vec<TyId>>.withCapacity(self._alloc, vCount))
+    var varDiscrLo = try mapAlloc(Vec<u64>.withCapacity(self._alloc, vCount))
+    var varDiscrHi = try mapAlloc(Vec<u64>.withCapacity(self._alloc, vCount))
+    var anyFields = false
+
+    var nextDiscrLo: u64 = 0u64
+    var nextDiscrHi: u64 = 0u64
+    for (var vi: usize = 0; vi < vCount; vi++) {
+      const v = &def.variants.asSlice()[vi]
+      if (v.hasExplicitDiscr) {
+        nextDiscrLo = v.discrLo
+        nextDiscrHi = v.discrHi
+      }
+      _ = try mapAlloc(varDiscrLo.push(nextDiscrLo))
+      _ = try mapAlloc(varDiscrHi.push(nextDiscrHi))
+      const nextSum = nextDiscrLo + 1u64
+      nextDiscrHi = (nextSum < nextDiscrLo) ? (nextDiscrHi + 1u64) : nextDiscrHi
+      nextDiscrLo = nextSum
+
+      const fs = v.fields.asSlice()
+      if (fs.len > 0) { anyFields = true }
+      var ft = try mapAlloc(Vec<TyId>.withCapacity(self._alloc, fs.len))
+      for (var fi: usize = 0; fi < fs.len; fi++) {
+        const subTy = try substituteTy(self._alloc, types, fs[fi].ty, args)
+        _ = try mapAlloc(ft.push(subTy))
+      }
+      _ = try mapAlloc(subVarFieldTys.push(ft))
+    }
+
+    const explicitRepr = repr.isC || repr.intRepr != ReprIntKind.None
+
+    var varLayouts = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, vCount))
+    for (var vi: usize = 0; vi < vCount; vi++) {
+      var offs = Vec<u64>.new(self._alloc)
+      var ft = Vec<TyId>.new(self._alloc)
+      var mo = Vec<u32>.new(self._alloc)
+      const varRepr = repr.isC ? ReprSpec.reprC() : ReprSpec.rustDefault()
+      const res = try self.computeUnivariant(
+        subVarFieldTys.asSlice()[vi].asSlice(),
+        varRepr,
+        0u64,
+        1u32,
+        types,
+        adts,
+        &mut offs,
+        &mut ft,
+        &mut mo
+      )
+      if (res.isUnsized) {
+        return .Err(LayoutError.InvalidType)
+      }
+      _ = try mapAlloc(varLayouts.push(VariantLayout {
+        .variantIdx = @cast<u32>(vi),
+        .size = res.size,
+        .align = res.align,
+        .isUninhabited = res.isUninhabited,
+        .discrLo = varDiscrLo.asSlice()[vi],
+        .discrHi = varDiscrHi.asSlice()[vi],
+        .discrSigned = false,
+        .physTagLo = varDiscrLo.asSlice()[vi],
+        .physTagHi = varDiscrHi.asSlice()[vi],
+        .fields = FieldsShape.Arbitrary { .offsets = offs, .fieldTypes = ft, .memoryOrder = mo },
+        .niche = res.niche,
+      }))
+    }
+
+    if (explicitRepr) {
+      return self.computeExplicitReprEnum(ty, repr, varLayouts, anyFields)
+    }
+
+    var inhabited = try mapAlloc(Vec<usize>.withCapacity(self._alloc, vCount))
+    for (var vi: usize = 0; vi < vCount; vi++) {
+      if (!varLayouts.asSlice()[vi].isUninhabited) {
+        _ = try mapAlloc(inhabited.push(vi))
+      }
+    }
+
+    if (inhabited.len() == 0) {
+      return .Ok(TyLayout {
+        .ty = ty,
+        .size = 0u64,
+        .align = maxU32(1u32, repr.explicitAlign),
+        .abi = AbiSpec.Uninhabited,
+        .variants = VariantsLayout.Empty,
+        .fields = FieldsShape.Primitive,
+        .niche = Option<NicheInfo>.None,
+        .isUnsized = false,
+        .isUninhabited = true,
+      })
+    }
+
+    if (inhabited.len() == 1) {
+      const onlyIdx = inhabited.asSlice()[0]
+      const vOnly = &varLayouts.asSlice()[onlyIdx]
+      const finalAlign = maxU32(vOnly.align, repr.explicitAlign)
+      const finalSize = try alignUpChecked(vOnly.size, finalAlign)
+      const onlyTys = subVarFieldTys.asSlice()[onlyIdx].asSlice()
+      var singleRes = try self.computeTupleOrStructLayout(
+        ty,
+        onlyTys,
+        ReprSpec {
+        .isC = false,
+        .isTransparent = false,
+        .isSimd = false,
+        .isPacked = false,
+        .packAlign = 0,
+        .explicitAlign = finalAlign,
+        .intRepr = ReprIntKind.None,
+        .validRangeActive = false,
+        .validStart = U128Val.zero(),
+        .validEnd = U128Val.zero(),
+        .noNiches = false,
+        .isPhantomData = false,
+      },
+        types,
+        adts
+      )
+      singleRes.size = finalSize
+      singleRes.align = finalAlign
+      singleRes.variants = VariantsLayout.Single { .index = @cast<u32>(onlyIdx) }
+      return .Ok(singleRes)
+    }
+
+    var datafulIdx: usize = ~0usize
+    var datafulCount: usize = 0
+    var zstCount: usize = 0
+    var maxZstAlign: u32 = 1u32
+    for (var k: usize = 0; k < inhabited.len(); k++) {
+      const vi = inhabited.asSlice()[k]
+      const vl = &varLayouts.asSlice()[vi]
+      if (vl.size > 0u64) {
+        datafulCount += 1
+        datafulIdx = vi
+      } else {
+        zstCount += 1
+        maxZstAlign = maxU32(maxZstAlign, vl.align)
+      }
+    }
+
+    // Subcase A: Fieldless / all-ZST `#[repr(Rust)]` enum
+    if (datafulCount == 0) {
+      var minLo = varDiscrLo.asSlice()[inhabited.asSlice()[0]]
+      var minHi = varDiscrHi.asSlice()[inhabited.asSlice()[0]]
+      var maxLo = minLo
+      var maxHi = minHi
+      for (var k: usize = 1; k < inhabited.len(); k++) {
+        const vi = inhabited.asSlice()[k]
+        const dLo = varDiscrLo.asSlice()[vi]
+        const dHi = varDiscrHi.asSlice()[vi]
+        if (cmpI128(dLo, dHi, minLo, minHi) < 0) {
+          minLo = dLo
+          minHi = dHi
+        }
+        if (cmpI128(dLo, dHi, maxLo, maxHi) > 0) {
+          maxLo = dLo
+          maxHi = dHi
+        }
+      }
+      const tagSc = smallestTagIntForDiscriminants(minLo, minHi, maxLo, maxHi, true)
+      const tagAlign = scalarIntAlign(tagSc.size, &self.ctarget)
+      const enumAlign = maxU32(maxU32(tagAlign, maxZstAlign), repr.explicitAlign)
+      const enumSize = try alignUpChecked(@cast<u64>(tagSc.size), enumAlign)
+
+      var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, inhabited.len()))
+      for (var k: usize = 0; k < inhabited.len(); k++) {
+        const vi = inhabited.asSlice()[k]
+        const cloned = try cloneFieldsShape(self._alloc, &varLayouts.asSlice()[vi].fields)
+        _ = try mapAlloc(outVars.push(VariantLayout {
+          .variantIdx = @cast<u32>(vi),
+          .size = enumSize,
+          .align = enumAlign,
+          .isUninhabited = false,
+          .discrLo = varDiscrLo.asSlice()[vi],
+          .discrHi = varDiscrHi.asSlice()[vi],
+          .discrSigned = tagSc.isSigned,
+          .physTagLo = varDiscrLo.asSlice()[vi],
+          .physTagHi = varDiscrHi.asSlice()[vi],
+          .fields = cloned,
+          .niche = Option<NicheInfo>.None,
+        }))
+      }
+
+      const abi = (enumAlign == tagAlign && enumSize == @cast<u64>(tagSc.size))
+      ? AbiSpec.Scalar(tagSc)
+      : AbiSpec.Aggregate { .sized = true }
+      const niche = makeNicheFromScalar(0u64, tagSc)
+      return .Ok(TyLayout {
+        .ty = ty,
+        .size = enumSize,
+        .align = enumAlign,
+        .abi = abi,
+        .variants = VariantsLayout.Multiple {
+          .tagEncoding = TagEncodingKind.Direct,
+          .tagOffset = 0u64,
+          .tagSize = tagSc.size,
+          .tagSigned = tagSc.isSigned,
+          .untaggedVariant = 0u32,
+          .nicheRange = tagSc.validRange,
+          .nicheStart = U128Val.zero(),
+          .nicheCount = U128Val.zero(),
+          .variants = outVars,
+        },
+        .fields = FieldsShape.Primitive,
+        .niche = niche,
+        .isUnsized = false,
+        .isUninhabited = false,
+      })
+    }
+
+    // Subcase B: Single non-ZST variant + ZST variants -> Tagless Niche Optimization!
+    if (datafulCount == 1 && zstCount >= 1) {
+      const dv = &varLayouts.asSlice()[datafulIdx]
+      match dv.niche {
+        .Some(ni) => {
+          const needed = U128Val.fromU64(@cast<u64>(zstCount))
+          if (ni.nicheCount.ge(needed)) {
+            const enumAlign = maxU32(maxU32(dv.align, maxZstAlign), repr.explicitAlign)
+            const enumSize = try alignUpChecked(dv.size, enumAlign)
+            const updatedRange = ni.validRange.extendEnd(@cast<u64>(zstCount), ni.scalarSize)
+            const updatedScalar = ScalarSpec {
+              .kind = ScalarValueKind.Int,
+              .size = ni.scalarSize,
+              .isSigned = false,
+              .validRange = updatedRange,
+            }
+            const remainingNiche = makeNicheFromScalar(ni.offset, updatedScalar)
+
+            const dvTys = subVarFieldTys.asSlice()[datafulIdx].asSlice()
+            const dvLayout = try self.computeTupleOrStructLayout(ty, dvTys, ReprSpec.rustDefault(), types, adts)
+            var outerAbi = AbiSpec.Aggregate { .sized = true }
+            if (enumSize == dv.size && enumAlign == dv.align) {
+              match dvLayout.abi {
+                AbiSpec.Scalar(sc) => {
+                  outerAbi = AbiSpec.Scalar(ScalarSpec {
+                    .kind = sc.kind,
+                    .size = sc.size,
+                    .isSigned = sc.isSigned,
+                    .validRange = updatedRange,
+                  })
+                },
+                AbiSpec.ScalarPair { a, b } => {
+                  if (ni.offset == 0u64) {
+                    const newA = ScalarSpec {
+                      .kind = a.kind,
+                      .size = a.size,
+                      .isSigned = a.isSigned,
+                      .validRange = updatedRange,
+                    }
+                    outerAbi = AbiSpec.ScalarPair { .a = newA, .b = b }
+                  } else {
+                    const newB = ScalarSpec {
+                      .kind = b.kind,
+                      .size = b.size,
+                      .isSigned = b.isSigned,
+                      .validRange = updatedRange,
+                    }
+                    outerAbi = AbiSpec.ScalarPair { .a = a, .b = newB }
+                  }
+                },
+                _ => {},
+              }
+            }
+
+            var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, inhabited.len()))
+            var zstOrdinal: u64 = 0u64
+            for (var k: usize = 0; k < inhabited.len(); k++) {
+              const vi = inhabited.asSlice()[k]
+              const cloned = try cloneFieldsShape(self._alloc, &varLayouts.asSlice()[vi].fields)
+              if (vi == datafulIdx) {
+                _ = try mapAlloc(outVars.push(VariantLayout {
+                  .variantIdx = @cast<u32>(vi),
+                  .size = enumSize,
+                  .align = enumAlign,
+                  .isUninhabited = false,
+                  .discrLo = varDiscrLo.asSlice()[vi],
+                  .discrHi = varDiscrHi.asSlice()[vi],
+                  .discrSigned = false,
+                  .physTagLo = 0u64,
+                  .physTagHi = 0u64,
+                  .fields = cloned,
+                  .niche = Option<NicheInfo>.None,
+                }))
+              } else {
+                const tagVal = ni.validRange.nthNiche(zstOrdinal, ni.scalarSize)
+                zstOrdinal += 1u64
+                _ = try mapAlloc(outVars.push(VariantLayout {
+                  .variantIdx = @cast<u32>(vi),
+                  .size = enumSize,
+                  .align = enumAlign,
+                  .isUninhabited = false,
+                  .discrLo = varDiscrLo.asSlice()[vi],
+                  .discrHi = varDiscrHi.asSlice()[vi],
+                  .discrSigned = false,
+                  .physTagLo = tagVal.lo,
+                  .physTagHi = tagVal.hi,
+                  .fields = cloned,
+                  .niche = Option<NicheInfo>.None,
+                }))
+              }
+            }
+
+            const clonedMainFields = try cloneFieldsShape(self._alloc, &dv.fields)
+            return .Ok(TyLayout {
+              .ty = ty,
+              .size = enumSize,
+              .align = enumAlign,
+              .abi = outerAbi,
+              .variants = VariantsLayout.Multiple {
+                .tagEncoding = TagEncodingKind.Niche,
+                .tagOffset = ni.offset,
+                .tagSize = ni.scalarSize,
+                .tagSigned = false,
+                .untaggedVariant = @cast<u32>(datafulIdx),
+                .nicheRange = ni.validRange,
+                .nicheStart = ni.nicheStart,
+                .nicheCount = ni.nicheCount,
+                .variants = outVars,
+              },
+              .fields = clonedMainFields,
+              .niche = remainingNiche,
+              .isUnsized = false,
+              .isUninhabited = false,
+            })
+          }
+        },
+        .None => {},
+      }
+    }
+
+    // Subcase C: Tagged multi-variant `#[repr(Rust)]` layout
+    const maxTag = @cast<u64>(inhabited.len() - 1)
+    const tagSc = smallestTagIntForDiscriminants(0u64, 0u64, maxTag, 0u64, false)
+    const tagBytes = @cast<u64>(tagSc.size)
+    const tagAlign = scalarIntAlign(tagSc.size, &self.ctarget)
+
+    var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, inhabited.len()))
+    var maxSize: u64 = tagBytes
+    var maxAlign: u32 = maxU32(tagAlign, repr.explicitAlign)
+
+    for (var k: usize = 0; k < inhabited.len(); k++) {
+      const vi = inhabited.asSlice()[k]
+      var offs = Vec<u64>.new(self._alloc)
+      var ft = Vec<TyId>.new(self._alloc)
+      var mo = Vec<u32>.new(self._alloc)
+      const res = try self.computeUnivariant(
+        subVarFieldTys.asSlice()[vi].asSlice(),
+        ReprSpec.rustDefault(),
+        tagBytes,
+        tagAlign,
+        types,
+        adts,
+        &mut offs,
+        &mut ft,
+        &mut mo
+      )
+      maxSize = maxU64(maxSize, res.size)
+      maxAlign = maxU32(maxAlign, res.align)
+      _ = try mapAlloc(outVars.push(VariantLayout {
+        .variantIdx = @cast<u32>(vi),
+        .size = res.size,
+        .align = res.align,
+        .isUninhabited = false,
+        .discrLo = varDiscrLo.asSlice()[vi],
+        .discrHi = varDiscrHi.asSlice()[vi],
+        .discrSigned = false,
+        .physTagLo = @cast<u64>(k),
+        .physTagHi = 0u64,
+        .fields = FieldsShape.Arbitrary { .offsets = offs, .fieldTypes = ft, .memoryOrder = mo },
+        .niche = Option<NicheInfo>.None,
+      }))
+    }
+
+    const enumSize = try alignUpChecked(maxSize, maxAlign)
+    const niche = makeNicheFromScalar(0u64, tagSc)
+    return .Ok(TyLayout {
+      .ty = ty,
+      .size = enumSize,
+      .align = maxAlign,
+      .abi = AbiSpec.Aggregate { .sized = true },
+      .variants = VariantsLayout.Multiple {
+        .tagEncoding = TagEncodingKind.Direct,
+        .tagOffset = 0u64,
+        .tagSize = tagSc.size,
+        .tagSigned = false,
+        .untaggedVariant = 0u32,
+        .nicheRange = tagSc.validRange,
+        .nicheStart = U128Val.zero(),
+        .nicheCount = U128Val.zero(),
+        .variants = outVars,
+      },
+      .fields = FieldsShape.Primitive,
+      .niche = niche,
+      .isUnsized = false,
+      .isUninhabited = false,
+    })
+  }
+
+  fn computeExplicitReprEnum(
+    self: &mut Self,
+    ty: TyId,
+    repr: ReprSpec,
+    varLayouts: Vec<VariantLayout>,
+    anyFields: bool,
+  ) -> Result<TyLayout, LayoutError> {
+    const vCount = varLayouts.len()
+    const cInt = self.ctarget.intLayout(IntKind.Int)
+    var tagSc = match intReprLayout(repr.intRepr, &self.ctarget) {
+      .Some(s) => s,
+      .None => ScalarSpec {
+        .kind = ScalarValueKind.Int,
+        .size = @cast<u8>(cInt.size),
+        .isSigned = true,
+        .validRange = WrappingRange.full(@cast<u8>(cInt.size)),
+      },
+    }
+
+    const vs = varLayouts.asSlice()
+    var minLo = vs[0].discrLo
+    var minHi = vs[0].discrHi
+    var maxLo = minLo
+    var maxHi = minHi
+    for (var vi: usize = 1; vi < vCount; vi++) {
+      if (tagSc.isSigned) {
+        if (cmpI128(vs[vi].discrLo, vs[vi].discrHi, minLo, minHi) < 0) {
+          minLo = vs[vi].discrLo
+          minHi = vs[vi].discrHi
+        }
+        if (cmpI128(vs[vi].discrLo, vs[vi].discrHi, maxLo, maxHi) > 0) {
+          maxLo = vs[vi].discrLo
+          maxHi = vs[vi].discrHi
+        }
+      } else {
+        const uMin = U128Val.fromParts(minLo, minHi)
+        const uMax = U128Val.fromParts(maxLo, maxHi)
+        const uCur = U128Val.fromParts(vs[vi].discrLo, vs[vi].discrHi)
+        if (uCur.lt(uMin)) {
+          minLo = uCur.lo
+          minHi = uCur.hi
+        }
+        if (uCur.gt(uMax)) {
+          maxLo = uCur.lo
+          maxHi = uCur.hi
+        }
+      }
+    }
+    tagSc.validRange = WrappingRange {
+      .start = U128Val.fromParts(minLo, minHi).maskBytes(tagSc.size),
+      .end = U128Val.fromParts(maxLo, maxHi).maskBytes(tagSc.size),
+    }
+    const tagBytes = @cast<u64>(tagSc.size)
+    const tagAlign = scalarIntAlign(tagSc.size, &self.ctarget)
+
+    if (!anyFields) {
+      const enumAlign = maxU32(tagAlign, repr.explicitAlign)
+      const enumSize = try alignUpChecked(tagBytes, enumAlign)
+      var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, vCount))
+      for (var vi: usize = 0; vi < vCount; vi++) {
+        const cloned = try cloneFieldsShape(self._alloc, &vs[vi].fields)
+        _ = try mapAlloc(outVars.push(VariantLayout {
+          .variantIdx = @cast<u32>(vi),
+          .size = enumSize,
+          .align = enumAlign,
+          .isUninhabited = vs[vi].isUninhabited,
+          .discrLo = vs[vi].discrLo,
+          .discrHi = vs[vi].discrHi,
+          .discrSigned = tagSc.isSigned,
+          .physTagLo = vs[vi].discrLo,
+          .physTagHi = vs[vi].discrHi,
+          .fields = cloned,
+          .niche = Option<NicheInfo>.None,
+        }))
+      }
+      const abi = (enumAlign == tagAlign && enumSize == tagBytes)
+      ? AbiSpec.Scalar(tagSc)
+      : AbiSpec.Aggregate { .sized = true }
+      const niche = makeNicheFromScalar(0u64, tagSc)
+      return .Ok(TyLayout {
+        .ty = ty,
+        .size = enumSize,
+        .align = enumAlign,
+        .abi = abi,
+        .variants = VariantsLayout.Multiple {
+          .tagEncoding = TagEncodingKind.Direct,
+          .tagOffset = 0u64,
+          .tagSize = tagSc.size,
+          .tagSigned = tagSc.isSigned,
+          .untaggedVariant = 0u32,
+          .nicheRange = tagSc.validRange,
+          .nicheStart = U128Val.zero(),
+          .nicheCount = U128Val.zero(),
+          .variants = outVars,
+        },
+        .fields = FieldsShape.Primitive,
+        .niche = niche,
+        .isUnsized = false,
+        .isUninhabited = false,
+      })
+    }
+
+    var maxVarSize: u64 = 0u64
+    var maxVarAlign: u32 = 1u32
+    for (var vi: usize = 0; vi < vCount; vi++) {
+      maxVarSize = maxU64(maxVarSize, vs[vi].size)
+      maxVarAlign = maxU32(maxVarAlign, vs[vi].align)
+    }
+
+    const totalAlign = maxU32(maxU32(tagAlign, maxVarAlign), repr.explicitAlign)
+    var outVars = try mapAlloc(Vec<VariantLayout>.withCapacity(self._alloc, vCount))
+
+    var maxCombinedSize: u64 = tagBytes
+    const cUnionStart = try alignUpChecked(tagBytes, maxVarAlign)
+    for (var vi: usize = 0; vi < vCount; vi++) {
+      const payloadStart = repr.isC ? cUnionStart : try alignUpChecked(tagBytes, vs[vi].align)
+      var offs = Vec<u64>.new(self._alloc)
+      var ft = Vec<TyId>.new(self._alloc)
+      var mo = Vec<u32>.new(self._alloc)
+      match &vs[vi].fields {
+        .Arbitrary { offsets, fieldTypes, memoryOrder } => {
+          for (var fi: usize = 0; fi < offsets.len(); fi++) {
+            _ = try mapAlloc(offs.push(offsets.asSlice()[fi] + payloadStart))
+          }
+          for (var fi: usize = 0; fi < fieldTypes.len(); fi++) {
+            _ = try mapAlloc(ft.push(fieldTypes.asSlice()[fi]))
+          }
+          for (var fi: usize = 0; fi < memoryOrder.len(); fi++) {
+            _ = try mapAlloc(mo.push(memoryOrder.asSlice()[fi]))
+          }
+        },
+        _ => {},
+      }
+      const vCombined = payloadStart + vs[vi].size
+      maxCombinedSize = maxU64(maxCombinedSize, vCombined)
+      _ = try mapAlloc(outVars.push(VariantLayout {
+        .variantIdx = @cast<u32>(vi),
+        .size = vCombined,
+        .align = maxU32(tagAlign, vs[vi].align),
+        .isUninhabited = vs[vi].isUninhabited,
+        .discrLo = vs[vi].discrLo,
+        .discrHi = vs[vi].discrHi,
+        .discrSigned = tagSc.isSigned,
+        .physTagLo = vs[vi].discrLo,
+        .physTagHi = vs[vi].discrHi,
+        .fields = FieldsShape.Arbitrary { .offsets = offs, .fieldTypes = ft, .memoryOrder = mo },
+        .niche = Option<NicheInfo>.None,
+      }))
+    }
+    const totalSize = try alignUpChecked(maxCombinedSize, totalAlign)
+    const niche = makeNicheFromScalar(0u64, tagSc)
+    return .Ok(TyLayout {
+      .ty = ty,
+      .size = totalSize,
+      .align = totalAlign,
+      .abi = AbiSpec.Aggregate { .sized = true },
+      .variants = VariantsLayout.Multiple {
+        .tagEncoding = TagEncodingKind.Direct,
+        .tagOffset = 0u64,
+        .tagSize = tagSc.size,
+        .tagSigned = tagSc.isSigned,
+        .untaggedVariant = 0u32,
+        .nicheRange = tagSc.validRange,
+        .nicheStart = U128Val.zero(),
+        .nicheCount = U128Val.zero(),
+        .variants = outVars,
+      },
+      .fields = FieldsShape.Primitive,
+      .niche = niche,
+      .isUnsized = false,
+      .isUninhabited = false,
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // `toCabiShape`: Conversion to `backend.cabi_classifier.Shape`
+  // -------------------------------------------------------------------------
+  fn flattenFieldsForCabi(
+    self: &mut Self,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+    ty: TyId,
+    baseOffset: u64,
+    limit: usize,
+    outFields: &mut Vec<Field>,
+    limitExceeded: &mut bool,
+  ) -> Result<bool, LayoutError> {
+    if (*limitExceeded) {
+      return .Ok(true)
+    }
+    const lid = try self.layoutOf(types, adts, ty)
+    const sz = self.get(lid).size
+    if (sz == 0u64) {
+      return .Ok(true)
+    }
+    const n = *types.node(ty)
+
+    match self.get(lid).abi {
+      AbiSpec.Scalar(sc) => {
+        if (n.kind != TyKind.Tuple && n.kind != TyKind.Adt) {
+          if (outFields.len() >= limit) {
+            *limitExceeded = true
+            return .Ok(true)
+          }
+          const fc = match sc.kind {
+            ScalarValueKind.Float => FieldClass.Float,
+            ScalarValueKind.Pointer => FieldClass.Pointer,
+            ScalarValueKind.Int => FieldClass.Integer,
+          }
+          _ = try mapAlloc(outFields.push(Field {
+            .offset = @cast<usize>(baseOffset),
+            .size = @cast<usize>(sc.size),
+            .class = fc,
+            .bits = @cast<usize>(sc.size) * 8usize,
+            .lanes = 0usize,
+            .floating = sc.kind == ScalarValueKind.Float,
+          }))
+          return .Ok(true)
+        }
+      },
+      AbiSpec.Vector { elem, count } => {
+        if (outFields.len() >= limit) {
+          *limitExceeded = true
+          return .Ok(true)
+        }
+        _ = try mapAlloc(outFields.push(Field {
+          .offset = @cast<usize>(baseOffset),
+          .size = @cast<usize>(sz),
+          .class = FieldClass.Vector,
+          .bits = @cast<usize>(elem.size) * 8usize,
+          .lanes = @cast<usize>(count),
+          .floating = elem.kind == ScalarValueKind.Float,
+        }))
+        return .Ok(true)
+      },
+      _ => {},
+    }
+
+    if (n.kind == TyKind.Ref || n.kind == TyKind.RawPtr) {
+      const ptrSz = @cast<usize>(self.ctarget.pointerLayout().size)
+      if (outFields.len() + 2usize > limit) {
+        *limitExceeded = true
+        return .Ok(true)
+      }
+      _ = try mapAlloc(outFields.push(Field {
+        .offset = @cast<usize>(baseOffset),
+        .size = ptrSz,
+        .class = FieldClass.Pointer,
+        .bits = ptrSz * 8usize,
+        .lanes = 0usize,
+        .floating = false,
+      }))
+      _ = try mapAlloc(outFields.push(Field {
+        .offset = @cast<usize>(baseOffset) + ptrSz,
+        .size = ptrSz,
+        .class = (types.node(n.inner).kind == TyKind.Dynamic) ? FieldClass.Pointer : FieldClass.Integer,
+        .bits = ptrSz * 8usize,
+        .lanes = 0usize,
+        .floating = false,
+      }))
+      return .Ok(true)
+    }
+
+    var isArray = false
+    var arrStride: u64 = 0u64
+    var arrCount: u64 = 0u64
+    var arrElemTy: TyId = NO_TY
+    var subOffs = Vec<u64>.new(self._alloc)
+    var subTys = Vec<TyId>.new(self._alloc)
+
+    {
+      const l = self.get(lid)
+      match &l.fields {
+        .Array { stride, count, elemTy } => {
+          isArray = true
+          arrStride = *stride
+          arrCount = *count
+          arrElemTy = *elemTy
+        },
+        .Arbitrary { offsets, fieldTypes, memoryOrder } => {
+          for (var i: usize = 0; i < memoryOrder.len(); i++) {
+            const idx = @cast<usize>(memoryOrder.asSlice()[i])
+            _ = try mapAlloc(subOffs.push(offsets.asSlice()[idx]))
+            _ = try mapAlloc(subTys.push(fieldTypes.asSlice()[idx]))
+          }
+        },
+        .Union { fieldTypes } => {
+          for (var i: usize = 0; i < fieldTypes.len(); i++) {
+            _ = try mapAlloc(subOffs.push(0u64))
+            _ = try mapAlloc(subTys.push(fieldTypes.asSlice()[i]))
+          }
+        },
+        .Primitive => {},
+      }
+    }
+
+    if (isArray) {
+      for (var i: u64 = 0u64; i < arrCount; i += 1u64) {
+        if (*limitExceeded) {
+          return .Ok(true)
+        }
+        _ = try self.flattenFieldsForCabi(
+          types,
+          adts,
+          arrElemTy,
+          baseOffset + i * arrStride,
+          limit,
+          outFields,
+          limitExceeded
+        )
+      }
+      return .Ok(true)
+    }
+
+    if (subTys.len() > 0) {
+      for (var i: usize = 0; i < subTys.len(); i++) {
+        _ = try self.flattenFieldsForCabi(
+          types,
+          adts,
+          subTys.asSlice()[i],
+          baseOffset + subOffs.asSlice()[i],
+          limit,
+          outFields,
+          limitExceeded
+        )
+      }
+      return .Ok(true)
+    }
+
+    var hasMultiple = false
+    var tagOff: u64 = 0u64
+    var tagSz: u8 = 0u8
+    var isDirectTag = false
+    var varOffs = Vec<u64>.new(self._alloc)
+    var varTys = Vec<TyId>.new(self._alloc)
+    {
+      const l = self.get(lid)
+      match &l.variants {
+        .Multiple { tagEncoding, tagOffset, tagSize, variants, .. } => {
+          hasMultiple = true
+          isDirectTag = *tagEncoding == TagEncodingKind.Direct
+          tagOff = *tagOffset
+          tagSz = *tagSize
+          for (var vi: usize = 0; vi < variants.len(); vi++) {
+            match &variants.asSlice()[vi].fields {
+              .Arbitrary { offsets, fieldTypes, .. } => {
+                for (var fi: usize = 0; fi < fieldTypes.len(); fi++) {
+                  _ = try mapAlloc(varOffs.push(offsets.asSlice()[fi]))
+                  _ = try mapAlloc(varTys.push(fieldTypes.asSlice()[fi]))
+                }
+              },
+              _ => {},
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+    if (hasMultiple) {
+      if (isDirectTag && tagSz > 0u8) {
+        if (outFields.len() >= limit) {
+          *limitExceeded = true
+          return .Ok(true)
+        }
+        _ = try mapAlloc(outFields.push(Field {
+          .offset = @cast<usize>(baseOffset + tagOff),
+          .size = @cast<usize>(tagSz),
+          .class = FieldClass.Integer,
+          .bits = @cast<usize>(tagSz) * 8usize,
+          .lanes = 0usize,
+          .floating = false,
+        }))
+      }
+      for (var i: usize = 0; i < varTys.len(); i++) {
+        _ = try self.flattenFieldsForCabi(
+          types,
+          adts,
+          varTys.asSlice()[i],
+          baseOffset + varOffs.asSlice()[i],
+          limit,
+          outFields,
+          limitExceeded
+        )
+      }
+    }
+
+    return .Ok(true)
+  }
+
+  /// Converts `ty` into a target-neutral [`backend.cabi_classifier.Shape`] for `extern "C"` FFI.
+  /// Returns `.Ok(.None)` for unsized types.
+  pub fn toCabiShape(
+    self: &mut Self,
+    a: AllocRef,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+    ty: TyId,
+  ) -> Result<Option<Shape>, LayoutError> {
+    const lid = try self.layoutOf(types, adts, ty)
+    var sz: usize = 0usize
+    var al: usize = 1usize
+    {
+      const l = self.get(lid)
+      if (l.isUnsized) {
+        return .Ok(.None)
+      }
+      if (l.size == 0u64) {
+        return .Ok(.Some(Shape.unit(a)))
+      }
+      sz = @cast<usize>(l.size)
+      al = @cast<usize>(l.align)
+    }
+    const n = *types.node(ty)
+
+    if (n.kind == TyKind.Bool || n.kind == TyKind.Char || n.kind == TyKind.Int || n.kind == TyKind.Uint) {
+      const isS = n.kind == TyKind.Int
+      return .Ok(.Some(Shape.integer(a, sz, al, sz * 8usize, isS)))
+    }
+    if (n.kind == TyKind.Float) {
+      return .Ok(.Some(Shape.floating(a, sz, al, sz * 8usize)))
+    }
+    if (n.kind == TyKind.FnPtr) {
+      return .Ok(.Some(Shape.pointer(a, sz)))
+    }
+    if (n.kind == TyKind.Ref || n.kind == TyKind.RawPtr) {
+      if (@cast<u64>(sz) == @cast<u64>(self.ctarget.pointerLayout().size)) {
+        return .Ok(.Some(Shape.pointer(a, sz)))
+      }
+      var fields = Vec<Field>.new(a)
+      var lim = false
+      const fLim = fieldLimit(&self.target)
+      _ = try self.flattenFieldsForCabi(types, adts, ty, 0u64, fLim, &mut fields, &mut lim)
+      return .Ok(.Some(Shape.composite(a, sz, al, fields, false, lim)))
+    }
+
+    if (n.kind == TyKind.Adt) {
+      match adts.get(n.defId) {
+        .Some(def) => {
+          if (def.repr.isTransparent && def.kind == AdtKind.Struct) {
+            const fs = def.variants.asSlice()[0].fields.asSlice()
+            for (var i: usize = 0; i < fs.len; i++) {
+              const subTy = try substituteTy(self._alloc, types, fs[i].ty, n.args)
+              const subLid = try self.layoutOf(types, adts, subTy)
+              const subL = self.get(subLid)
+              if (subL.size != 0u64 || subL.align > 1u32) {
+                return self.toCabiShape(a, types, adts, subTy)
+              }
+            }
+            return .Ok(.Some(Shape.unit(a)))
+          }
+          if (def.repr.isSimd) {
+            match self.get(lid).abi {
+              AbiSpec.Vector { elem, count } => {
+                return .Ok(.Some(Shape.vector(
+                  a,
+                  sz,
+                  al,
+                  @cast<usize>(elem.size) * 8usize,
+                  @cast<usize>(count),
+                  elem.kind == ScalarValueKind.Float
+                  )))
+              },
+              _ => {},
+            }
+          }
+          if (def.kind == AdtKind.Enum) {
+            match self.get(lid).abi {
+              AbiSpec.Scalar(sc) => {
+                return .Ok(.Some(Shape.integer(a, sz, al, sz * 8usize, sc.isSigned)))
+              },
+              _ => {},
+            }
+          }
+        },
+        .None => {},
+      }
+    }
+
+    var fields = Vec<Field>.new(a)
+    var lim = false
+    const fLim = fieldLimit(&self.target)
+    _ = try self.flattenFieldsForCabi(types, adts, ty, 0u64, fLim, &mut fields, &mut lim)
+    return .Ok(.Some(Shape.composite(a, sz, al, fields, false, lim)))
+  }
+}
+
+// ===========================================================================
+// Comprehensive Unit Tests (verified against `rustc 1.100.0`)
+// ===========================================================================
+static if (Build.isTest) {
+  fn mkOpt(types: &mut TypeArena, adts: &AdtRegistry, inner: TyId) -> TyId {
+    var argArr: [1]GenericArg = { GenericArg.ofType(inner) }
+    const ga = expectOk(types.internGenericArgs(argArr[0..1]))
+    return expectOk(types.mkAdt(adts.wellKnown.defOption, ga))
+  }
+
+  fn mkRes(types: &mut TypeArena, adts: &AdtRegistry, okTy: TyId, errTy: TyId) -> TyId {
+    var argArr: [2]GenericArg = { GenericArg.ofType(okTy), GenericArg.ofType(errTy) }
+    const ga = expectOk(types.internGenericArgs(argArr[0..2]))
+    return expectOk(types.mkAdt(adts.wellKnown.defResult, ga))
+  }
+
+  fn mkWrap1(types: &mut TypeArena, defId: DefId, inner: TyId) -> TyId {
+    var argArr: [1]GenericArg = { GenericArg.ofType(inner) }
+    const ga = expectOk(types.internGenericArgs(argArr[0..1]))
+    return expectOk(types.mkAdt(defId, ga))
+  }
+
+  fn expectSizeAlign(
+    eng: &mut LayoutEngine,
+    types: &mut TypeArena,
+    adts: &AdtRegistry,
+    ty: TyId,
+    expectedSize: u64,
+    expectedAlign: u32,
+  ) {
+    const lid = expectOk(eng.layoutOf(types, adts, ty))
+    const l = eng.get(lid)
+    expectEqual(l.size, expectedSize)
+    expectEqual(l.align, expectedAlign)
+  }
+
+  fn expectHasNiche(eng: &mut LayoutEngine, types: &mut TypeArena, adts: &AdtRegistry, ty: TyId, want: bool) {
+    const lid = expectOk(eng.layoutOf(types, adts, ty))
+    const l = eng.get(lid)
+    if (want) {
+      expectSome(l.niche)
+    } else {
+      expectNone(l.niche)
+    }
+  }
+}
+
+test "rust.layout primitives, pointers, fat pointers, and wasm32 vs x86_64 target parity" {
+  const a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var types = expectOk(TypeArena.new(a))
+  var adts = AdtRegistry.new(a)
+  _ = expectOk(adts.registerStdTypes(&mut interner, &mut types, 100u32))
+
+  var eng64 = expectSome(LayoutEngine.forTriple(a, "x86_64-unknown-linux-gnu"))
+  var eng32 = expectSome(LayoutEngine.forTriple(a, "wasm32-unknown-unknown"))
+
+  const tyUnit = types.tyUnit
+  const tyNever = types.tyNever
+  const tyBool = types.tyBool
+  const tyChar = types.tyChar
+  const tyI8 = types.tyI8
+  const tyU16 = types.tyU16
+  const tyI32 = types.tyI32
+  const tyU64 = types.tyU64
+  const tyI128 = types.tyI128
+  const tyF32 = types.tyF32
+  const tyF64 = types.tyF64
+  const tyUsize = types.tyUsize
+  const tyIsize = types.tyIsize
+  const tyStr = types.tyStr
+
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyUnit, 0u64, 1u32)
+  const lidUnit = expectOk(eng64.layoutOf(&mut types, &adts, tyUnit))
+  expectTrue(eng64.get(lidUnit).isZst())
+
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyNever, 0u64, 1u32)
+  const lidNever = expectOk(eng64.layoutOf(&mut types, &adts, tyNever))
+  expectTrue(eng64.get(lidNever).isUninhabited)
+
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyBool, 1u64, 1u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyChar, 4u64, 4u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyI8, 1u64, 1u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyU16, 2u64, 2u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyI32, 4u64, 4u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyU64, 8u64, 8u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyI128, 16u64, 16u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyF32, 4u64, 4u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyF64, 8u64, 8u32)
+
+  expectSizeAlign(&mut eng64, &mut types, &adts, tyUsize, 8u64, 8u32)
+  expectSizeAlign(&mut eng32, &mut types, &adts, tyUsize, 4u64, 4u32)
+  expectSizeAlign(&mut eng32, &mut types, &adts, tyIsize, 4u64, 4u32)
+
+  const lidStr = expectOk(eng64.layoutOf(&mut types, &adts, tyStr))
+  expectTrue(eng64.get(lidStr).isUnsized)
+  expectEqual(eng64.get(lidStr).align, 1u32)
+
+  var sliceU32 = expectOk(types.mkSlice(types.tyU32))
+  const lidSlice = expectOk(eng64.layoutOf(&mut types, &adts, sliceU32))
+  expectTrue(eng64.get(lidSlice).isUnsized)
+  expectEqual(eng64.get(lidSlice).align, 4u32)
+
+  var refU8 = expectOk(types.mkRef(0, types.tyU8, Mutability.Not))
+  var rawU8 = expectOk(types.mkRawPtr(types.tyU8, Mutability.Not))
+  var refStr = expectOk(types.mkRef(0, types.tyStr, Mutability.Not))
+  var refSlice = expectOk(types.mkRef(0, sliceU32, Mutability.Mut))
+  var rawSlice = expectOk(types.mkRawPtr(sliceU32, Mutability.Not))
+  var fnParams: [1]TyId = { types.tyI32 }
+  var fnPtr = expectOk(types.mkFnPtr(fnParams[0..1], types.tyUnit, false, Safety.Safe, Abi.Rust, 0))
+
+  expectSizeAlign(&mut eng64, &mut types, &adts, refU8, 8u64, 8u32)
+  expectSizeAlign(&mut eng32, &mut types, &adts, refU8, 4u64, 4u32)
+  expectHasNiche(&mut eng64, &mut types, &adts, refU8, true)
+  expectHasNiche(&mut eng64, &mut types, &adts, rawU8, false)
+  expectHasNiche(&mut eng64, &mut types, &adts, fnPtr, true)
+
+  expectSizeAlign(&mut eng64, &mut types, &adts, refStr, 16u64, 8u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, refSlice, 16u64, 8u32)
+  expectSizeAlign(&mut eng64, &mut types, &adts, rawSlice, 16u64, 8u32)
+  expectSizeAlign(&mut eng32, &mut types, &adts, refStr, 8u64, 4u32)
+  expectHasNiche(&mut eng64, &mut types, &adts, refStr, true)
+  expectHasNiche(&mut eng64, &mut types, &adts, rawSlice, false)
+
+  expectSome(eng64.lookupCached(refStr))
+}
+
+test "rust.layout structs, field reordering, repr(C/packed/align/transparent/simd), and unions" {
+  const a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var types = expectOk(TypeArena.new(a))
+  var adts = AdtRegistry.new(a)
+  _ = expectOk(adts.registerStdTypes(&mut interner, &mut types, 100u32))
+  var eng = expectSome(LayoutEngine.forTriple(a, "x86_64-unknown-linux-gnu"))
+
+  var symA = expectOk(interner.internStr("a"))
+  var symB = expectOk(interner.internStr("b"))
+  var symC = expectOk(interner.internStr("c"))
+  var symD = expectOk(interner.internStr("d"))
+  var symE = expectOk(interner.internStr("e"))
+
+  var fRust: [5]AdtFieldDef = {
+    AdtFieldDef { .name = symA, .ty = types.tyU8 },
+    AdtFieldDef { .name = symB, .ty = types.tyU64 },
+    AdtFieldDef { .name = symC, .ty = types.tyU8 },
+    AdtFieldDef { .name = symD, .ty = types.tyU16 },
+    AdtFieldDef { .name = symE, .ty = types.tyU32 },
+  }
+  var defRR = expectOk(adts.registerStruct(adts.allocLocalDefId(), symA, ReprSpec.rustDefault(), fRust[0..5]))
+  var tyRR = expectOk(types.mkAdt(defRR, GenericArgs.empty()))
+  const lidRR = expectOk(eng.layoutOf(&mut types, &adts, tyRR))
+  {
+    const lRR = eng.get(lidRR)
+    expectEqual(lRR.size, 16u64)
+    expectEqual(lRR.align, 8u32)
+    expectEqual(expectSome(lRR.fieldOffset(0)), 14u64)
+    expectEqual(expectSome(lRR.fieldOffset(1)), 0u64)
+    expectEqual(expectSome(lRR.fieldOffset(2)), 15u64)
+    expectEqual(expectSome(lRR.fieldOffset(3)), 12u64)
+    expectEqual(expectSome(lRR.fieldOffset(4)), 8u64)
+  }
+
+  var fC: [3]AdtFieldDef = {
+    AdtFieldDef { .name = symA, .ty = types.tyU8 },
+    AdtFieldDef { .name = symB, .ty = types.tyU32 },
+    AdtFieldDef { .name = symC, .ty = types.tyU8 },
+  }
+  var defRC = expectOk(adts.registerStruct(adts.allocLocalDefId(), symB, ReprSpec.reprC(), fC[0..3]))
+  var tyRC = expectOk(types.mkAdt(defRC, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyRC, 12u64, 4u32)
+
+  var fPacked: [3]AdtFieldDef = {
+    AdtFieldDef { .name = symA, .ty = types.tyU8 },
+    AdtFieldDef { .name = symB, .ty = types.tyU64 },
+    AdtFieldDef { .name = symC, .ty = types.tyU16 },
+  }
+  var defP1 = expectOk(adts.registerStruct(adts.allocLocalDefId(), symC, ReprSpec.packed(1u32), fPacked[0..3]))
+  var tyP1 = expectOk(types.mkAdt(defP1, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyP1, 11u64, 1u32)
+
+  var defP2 = expectOk(adts.registerStruct(adts.allocLocalDefId(), symD, ReprSpec.packed(2u32), fC[0..3]))
+  var tyP2 = expectOk(types.mkAdt(defP2, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyP2, 6u64, 2u32)
+
+  var cp2 = ReprSpec.reprC()
+  cp2.isPacked = true
+  cp2.packAlign = 2u32
+  var defCP2 = expectOk(adts.registerStruct(adts.allocLocalDefId(), symE, cp2, fC[0..3]))
+  var tyCP2 = expectOk(types.mkAdt(defCP2, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyCP2, 8u64, 2u32)
+
+  var fOneU8: [1]AdtFieldDef = { AdtFieldDef { .name = symA, .ty = types.tyU8 } }
+  var defAl16 = expectOk(adts.registerStruct(adts.allocLocalDefId(), symA, ReprSpec.align(16u32), fOneU8[0..1]))
+  var tyAl16 = expectOk(types.mkAdt(defAl16, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyAl16, 16u64, 16u32)
+
+  var tyEmptyArr = expectOk(types.mkArray(types.tyU8, ConstVal.fromUint(types.tyUsize, 0u64)))
+  var tyNzU8 = expectOk(types.mkAdt(adts.wellKnown.defNonZeroU8, GenericArgs.empty()))
+  var fTransp: [3]AdtFieldDef = {
+    AdtFieldDef { .name = symA, .ty = types.tyUnit },
+    AdtFieldDef { .name = symB, .ty = tyNzU8 },
+    AdtFieldDef { .name = symC, .ty = tyEmptyArr },
+  }
+  var defTr = expectOk(adts.registerStruct(adts.allocLocalDefId(), symB, ReprSpec.transparent(), fTransp[0..3]))
+  var tyTr = expectOk(types.mkAdt(defTr, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyTr, 1u64, 1u32)
+  expectHasNiche(&mut eng, &mut types, &adts, tyTr, true)
+
+  var fSimd: [3]AdtFieldDef = {
+    AdtFieldDef { .name = symA, .ty = types.tyF32 },
+    AdtFieldDef { .name = symB, .ty = types.tyF32 },
+    AdtFieldDef { .name = symC, .ty = types.tyF32 },
+  }
+  var defSimd = expectOk(adts.registerStruct(adts.allocLocalDefId(), symC, ReprSpec.simd(), fSimd[0..3]))
+  var tySimd = expectOk(types.mkAdt(defSimd, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tySimd, 16u64, 16u32)
+
+  var arr9 = expectOk(types.mkArray(types.tyU8, ConstVal.fromUint(types.tyUsize, 9u64)))
+  var tupArr: [2]TyId = { types.tyU32, types.tyBool }
+  var tupU32Bool = expectOk(types.mkTuple(tupArr[0..2]))
+  var fUnion: [3]AdtFieldDef = {
+    AdtFieldDef { .name = symA, .ty = types.tyU8 },
+    AdtFieldDef { .name = symB, .ty = tupU32Bool },
+    AdtFieldDef { .name = symC, .ty = arr9 },
+  }
+  var defUn = expectOk(adts.registerUnion(adts.allocLocalDefId(), symD, ReprSpec.rustDefault(), fUnion[0..3]))
+  var tyUn = expectOk(types.mkAdt(defUn, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyUn, 12u64, 4u32)
+  expectHasNiche(&mut eng, &mut types, &adts, tyUn, false)
+
+  var symRec = expectOk(interner.internStr("Cycle"))
+  var defCycle = adts.allocLocalDefId()
+  var tyCycle = expectOk(types.mkAdt(defCycle, GenericArgs.empty()))
+  var fCycle: [1]AdtFieldDef = { AdtFieldDef { .name = symA, .ty = tyCycle } }
+  _ = expectOk(adts.registerStruct(defCycle, symRec, ReprSpec.rustDefault(), fCycle[0..1]))
+  expectEqual(expectErr(eng.layoutOf(&mut types, &adts, tyCycle)), LayoutError.CycleDetected)
+}
+
+test "rust.layout enum niche optimization parity with rustc" {
+  const a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var types = expectOk(TypeArena.new(a))
+  var adts = AdtRegistry.new(a)
+  _ = expectOk(adts.registerStdTypes(&mut interner, &mut types, 100u32))
+  var eng = expectSome(LayoutEngine.forTriple(a, "x86_64-unknown-linux-gnu"))
+
+  var refU8 = expectOk(types.mkRef(0, types.tyU8, Mutability.Not))
+  var sliceU8 = expectOk(types.mkSlice(types.tyU8))
+  var refSliceU8 = expectOk(types.mkRef(0, sliceU8, Mutability.Not))
+  var refStr = expectOk(types.mkRef(0, types.tyStr, Mutability.Not))
+  var boxU32 = mkWrap1(&mut types, adts.wellKnown.defBox, types.tyU32)
+  var boxSliceU8 = mkWrap1(&mut types, adts.wellKnown.defBox, sliceU8)
+  var nonNullU8 = mkWrap1(&mut types, adts.wellKnown.defNonNull, types.tyU8)
+  var nzU8 = expectOk(types.mkAdt(adts.wellKnown.defNonZeroU8, GenericArgs.empty()))
+  var nzU32 = expectOk(types.mkAdt(adts.wellKnown.defNonZeroU32, GenericArgs.empty()))
+  var nzI32 = expectOk(types.mkAdt(adts.wellKnown.defNonZeroI32, GenericArgs.empty()))
+  var ucBool = mkWrap1(&mut types, adts.wellKnown.defUnsafeCell, types.tyBool)
+  var mdBool = mkWrap1(&mut types, adts.wellKnown.defManuallyDrop, types.tyBool)
+  var muBool = mkWrap1(&mut types, adts.wellKnown.defMaybeUninit, types.tyBool)
+
+  expectSizeAlign(&mut eng, &mut types, &adts, boxSliceU8, 16u64, 8u32)
+  const optRefU8 = mkOpt(&mut types, &adts, refU8)
+  expectSizeAlign(&mut eng, &mut types, &adts, optRefU8, 8u64, 8u32)
+
+  const optRefSlice = mkOpt(&mut types, &adts, refSliceU8)
+  const optRefStr = mkOpt(&mut types, &adts, refStr)
+  const optBoxSlice = mkOpt(&mut types, &adts, boxSliceU8)
+  expectSizeAlign(&mut eng, &mut types, &adts, optRefSlice, 16u64, 8u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optRefStr, 16u64, 8u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optBoxSlice, 16u64, 8u32)
+
+  const optBoxU32 = mkOpt(&mut types, &adts, boxU32)
+  const optNnU8 = mkOpt(&mut types, &adts, nonNullU8)
+  expectSizeAlign(&mut eng, &mut types, &adts, optBoxU32, 8u64, 8u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optNnU8, 8u64, 8u32)
+
+  const optNzU8 = mkOpt(&mut types, &adts, nzU8)
+  const optNzU32 = mkOpt(&mut types, &adts, nzU32)
+  const optNzI32 = mkOpt(&mut types, &adts, nzI32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optNzU8, 1u64, 1u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optNzU32, 4u64, 4u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optNzI32, 4u64, 4u32)
+
+  const optBool = mkOpt(&mut types, &adts, types.tyBool)
+  const optOptBool = mkOpt(&mut types, &adts, optBool)
+  expectSizeAlign(&mut eng, &mut types, &adts, optBool, 1u64, 1u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optOptBool, 1u64, 1u32)
+
+  const optChar = mkOpt(&mut types, &adts, types.tyChar)
+  const optOptChar = mkOpt(&mut types, &adts, optChar)
+  expectSizeAlign(&mut eng, &mut types, &adts, optChar, 4u64, 4u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optOptChar, 4u64, 4u32)
+
+  const optOptRefU8 = mkOpt(&mut types, &adts, optRefU8)
+  expectSizeAlign(&mut eng, &mut types, &adts, optOptRefU8, 16u64, 8u32)
+
+  const resUnitNz = mkRes(&mut types, &adts, types.tyUnit, nzU32)
+  const resNzUnit = mkRes(&mut types, &adts, nzU32, types.tyUnit)
+  expectSizeAlign(&mut eng, &mut types, &adts, resUnitNz, 4u64, 4u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, resNzUnit, 4u64, 4u32)
+
+  const optUcBool = mkOpt(&mut types, &adts, ucBool)
+  const optMdBool = mkOpt(&mut types, &adts, mdBool)
+  const optMuBool = mkOpt(&mut types, &adts, muBool)
+  expectSizeAlign(&mut eng, &mut types, &adts, optUcBool, 2u64, 1u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optMdBool, 1u64, 1u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optMuBool, 2u64, 1u32)
+
+  var tupArr: [2]TyId = { types.tyU32, types.tyBool }
+  var tupU32Bool = expectOk(types.mkTuple(tupArr[0..2]))
+  var arrBool4 = expectOk(types.mkArray(types.tyBool, ConstVal.fromUint(types.tyUsize, 4u64)))
+  const optTup = mkOpt(&mut types, &adts, tupU32Bool)
+  const optArr = mkOpt(&mut types, &adts, arrBool4)
+  const optUnit = mkOpt(&mut types, &adts, types.tyUnit)
+  expectSizeAlign(&mut eng, &mut types, &adts, optTup, 8u64, 4u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optArr, 4u64, 1u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optUnit, 1u64, 1u32)
+
+  const optNever = mkOpt(&mut types, &adts, types.tyNever)
+  const resU32Never = mkRes(&mut types, &adts, types.tyU32, types.tyNever)
+  expectSizeAlign(&mut eng, &mut types, &adts, optNever, 0u64, 1u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, resU32Never, 4u64, 4u32)
+
+  const resU8U8 = mkRes(&mut types, &adts, types.tyU8, types.tyU8)
+  const optResU8U8 = mkOpt(&mut types, &adts, resU8U8)
+  expectSizeAlign(&mut eng, &mut types, &adts, resU8U8, 2u64, 1u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optResU8U8, 2u64, 1u32)
+
+  // `Option<Box<dyn Trait>>` and `Option<NonNull<dyn Trait>>` must use non-null niche (16B, align 8).
+  var dynPreds: [1]ExistentialPred = { ExistentialPred.traitPred(DefId.local(50u32), GenericArgs.empty()) }
+  const dynTy = expectOk(types.mkDynamic(dynPreds[0..1], 0u32))
+  const boxDyn = mkWrap1(&mut types, adts.wellKnown.defBox, dynTy)
+  const nnDyn = mkWrap1(&mut types, adts.wellKnown.defNonNull, dynTy)
+  const optBoxDyn = mkOpt(&mut types, &adts, boxDyn)
+  const optNnDyn = mkOpt(&mut types, &adts, nnDyn)
+  expectSizeAlign(&mut eng, &mut types, &adts, boxDyn, 16u64, 8u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optBoxDyn, 16u64, 8u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optNnDyn, 16u64, 8u32)
+
+  // Mutually recursive structs across `Option<NonNull<...>>` (like BTreeMap LeafNode/InternalNode) must not fail with CycleDetected.
+  var defLeaf = DefId.local(0x20001u32)
+  var defInt = DefId.local(0x20002u32)
+  var tyLeaf = expectOk(types.mkAdt(defLeaf, GenericArgs.empty()))
+  var tyInt = expectOk(types.mkAdt(defInt, GenericArgs.empty()))
+  const nnInt = mkWrap1(&mut types, adts.wellKnown.defNonNull, tyInt)
+  var optNnInt = mkOpt(&mut types, &adts, nnInt)
+  var symParent = expectOk(interner.internStr("parent"))
+  var symLen = expectOk(interner.internStr("len"))
+  var symData = expectOk(interner.internStr("data"))
+  var leafFlds: [2]AdtFieldDef = {
+    AdtFieldDef { .name = symParent, .ty = optNnInt },
+    AdtFieldDef { .name = symLen, .ty = types.tyU16 },
+  }
+  var intFlds: [2]AdtFieldDef = {
+    AdtFieldDef { .name = symData, .ty = tyLeaf },
+    AdtFieldDef { .name = symParent, .ty = optNnInt },
+  }
+  _ = expectOk(adts.registerStruct(defLeaf, symData, ReprSpec.rustDefault(), leafFlds[0..2]))
+  _ = expectOk(adts.registerStruct(defInt, symParent, ReprSpec.rustDefault(), intFlds[0..2]))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyLeaf, 16u64, 8u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, tyInt, 24u64, 8u32)
+  var refLeaf = expectOk(types.mkRef(0u32, tyLeaf, Mutability.Not))
+  expectSizeAlign(&mut eng, &mut types, &adts, refLeaf, 8u64, 8u32)
+
+  // `Closure` captures in `args[2..]` must determine Closure & Option<Closure> layout (OnceLock::initialize).
+  var closArgs: [4]GenericArg = {
+    GenericArg.ofType(types.tyUnit),
+    GenericArg.ofConst(ConstVal.fromUint(types.tyU8, 2u64)),
+    GenericArg.ofType(refU8),
+    GenericArg.ofType(refLeaf),
+  }
+  const closGa = expectOk(types.internGenericArgs(closArgs[0..4]))
+  const closTy = expectOk(types.mkClosure(DefId.local(0x60000001u32), closGa))
+  const optClos = mkOpt(&mut types, &adts, closTy)
+  expectSizeAlign(&mut eng, &mut types, &adts, closTy, 16u64, 8u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optClos, 16u64, 8u32)
+}
+
+test "rust.layout C-like, repr(int), and tagged multi-variant enums" {
+  const a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var types = expectOk(TypeArena.new(a))
+  var adts = AdtRegistry.new(a)
+  _ = expectOk(adts.registerStdTypes(&mut interner, &mut types, 100u32))
+  var eng = expectSome(LayoutEngine.forTriple(a, "x86_64-unknown-linux-gnu"))
+
+  var nzU8 = expectOk(types.mkAdt(adts.wellKnown.defNonZeroU8, GenericArgs.empty()))
+  var symE = expectOk(interner.internStr("EnumZstNiche"))
+  var symV0 = expectOk(interner.internStr("A"))
+  var symV1 = expectOk(interner.internStr("B"))
+  var symV2 = expectOk(interner.internStr("C"))
+  var varsZst = Vec<AdtVariantDef>.new(a)
+  var emptyF: [0]AdtFieldDef = {}
+  var nzField: [1]AdtFieldDef = { AdtFieldDef { .name = symV0, .ty = nzU8 } }
+  _ = expectOk(varsZst.push(expectOk(makeVariant(a, symV0, nzField[0..1], false, 0, 0))))
+  _ = expectOk(varsZst.push(expectOk(makeVariant(a, symV1, emptyF[0..0], false, 0, 0))))
+  _ = expectOk(varsZst.push(expectOk(makeVariant(a, symV2, emptyF[0..0], false, 0, 0))))
+  var defEZst = expectOk(adts.registerEnum(adts.allocLocalDefId(), symE, ReprSpec.rustDefault(), varsZst))
+  const tyEZst = expectOk(types.mkAdt(defEZst, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyEZst, 2u64, 1u32)
+
+  var varsPad = Vec<AdtVariantDef>.new(a)
+  var fU32U8: [2]AdtFieldDef = {
+    AdtFieldDef { .name = symV0, .ty = types.tyU32 },
+    AdtFieldDef { .name = symV1, .ty = types.tyU8 },
+  }
+  _ = expectOk(varsPad.push(expectOk(makeVariant(a, symV0, fU32U8[0..2], false, 0, 0))))
+  _ = expectOk(varsPad.push(expectOk(makeVariant(a, symV1, fU32U8[0..2], false, 0, 0))))
+  var defPad = expectOk(adts.registerEnum(adts.allocLocalDefId(), symV0, ReprSpec.rustDefault(), varsPad))
+  const tyPad = expectOk(types.mkAdt(defPad, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyPad, 8u64, 4u32)
+
+  var varsI16 = Vec<AdtVariantDef>.new(a)
+  _ = expectOk(varsI16.push(expectOk(makeVariant(a, symV0, emptyF[0..0], true, ~0u64, ~0u64))))
+  _ = expectOk(varsI16.push(expectOk(makeVariant(a, symV1, emptyF[0..0], true, 128u64, 0u64))))
+  var defI16 = expectOk(adts.registerEnum(adts.allocLocalDefId(), symV1, ReprSpec.rustDefault(), varsI16))
+  const tyI16Enum = expectOk(types.mkAdt(defI16, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyI16Enum, 2u64, 2u32)
+
+  var varsC = Vec<AdtVariantDef>.new(a)
+  _ = expectOk(varsC.push(expectOk(makeVariant(a, symV0, emptyF[0..0], false, 0, 0))))
+  _ = expectOk(varsC.push(expectOk(makeVariant(a, symV1, emptyF[0..0], false, 0, 0))))
+  var defC = expectOk(adts.registerEnum(adts.allocLocalDefId(), symV2, ReprSpec.reprC(), varsC))
+  const tyReprCEnum = expectOk(types.mkAdt(defC, GenericArgs.empty()))
+  const optReprCEnum = mkOpt(&mut types, &adts, tyReprCEnum)
+  expectSizeAlign(&mut eng, &mut types, &adts, tyReprCEnum, 4u64, 4u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, optReprCEnum, 4u64, 4u32)
+
+  var varsRU8 = Vec<AdtVariantDef>.new(a)
+  var varsRCU8 = Vec<AdtVariantDef>.new(a)
+  var fMixed3: [3]AdtFieldDef = {
+    AdtFieldDef { .name = symV0, .ty = types.tyU8 },
+    AdtFieldDef { .name = symV1, .ty = types.tyU32 },
+    AdtFieldDef { .name = symV2, .ty = types.tyU8 },
+  }
+  var fSingle1: [1]AdtFieldDef = { AdtFieldDef { .name = symV0, .ty = types.tyU8 } }
+  _ = expectOk(varsRU8.push(expectOk(makeVariant(a, symV0, fMixed3[0..3], false, 0, 0))))
+  _ = expectOk(varsRU8.push(expectOk(makeVariant(a, symV1, fSingle1[0..1], false, 0, 0))))
+  _ = expectOk(varsRCU8.push(expectOk(makeVariant(a, symV0, fMixed3[0..3], false, 0, 0))))
+  _ = expectOk(varsRCU8.push(expectOk(makeVariant(a, symV1, fSingle1[0..1], false, 0, 0))))
+  var defRU8 = expectOk(adts.registerEnum(adts.allocLocalDefId(), symV0, ReprSpec.intKind(ReprIntKind.U8), varsRU8))
+  var rcu8 = ReprSpec.reprC()
+  rcu8.intRepr = ReprIntKind.U8
+  var defRCU8 = expectOk(adts.registerEnum(adts.allocLocalDefId(), symV1, rcu8, varsRCU8))
+  const tyRU8 = expectOk(types.mkAdt(defRU8, GenericArgs.empty()))
+  const tyRCU8 = expectOk(types.mkAdt(defRCU8, GenericArgs.empty()))
+  expectSizeAlign(&mut eng, &mut types, &adts, tyRU8, 12u64, 4u32)
+  expectSizeAlign(&mut eng, &mut types, &adts, tyRCU8, 16u64, 4u32)
+}
+
+test "rust.layout toCabiShape and cabi_classifier integration" {
+  const a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var types = expectOk(TypeArena.new(a))
+  var adts = AdtRegistry.new(a)
+  _ = expectOk(adts.registerStdTypes(&mut interner, &mut types, 100u32))
+  var eng = expectSome(LayoutEngine.forTriple(a, "x86_64-unknown-linux-gnu"))
+
+  var symV0 = expectOk(interner.internStr("x"))
+  var symV1 = expectOk(interner.internStr("y"))
+
+  var fPairF64: [2]AdtFieldDef = {
+    AdtFieldDef { .name = symV0, .ty = types.tyF64 },
+    AdtFieldDef { .name = symV1, .ty = types.tyF64 },
+  }
+  var defPairF64 = expectOk(adts.registerStruct(adts.allocLocalDefId(), symV0, ReprSpec.reprC(), fPairF64[0..2]))
+  var tyPairF64 = expectOk(types.mkAdt(defPairF64, GenericArgs.empty()))
+  const shapePair = expectSome(expectOk(eng.toCabiShape(a, &mut types, &adts, tyPairF64)))
+  const clsPair = expectSome(expectOk(classify(a, &shapePair, &eng.target, false)))
+  expectEqual(clsPair.passing, Passing.Coerce)
+  expectEqual(clsPair.pieces.len(), 2usize)
+  expectEqual(clsPair.pieces.asSlice()[0].class, RegisterClass.Floating)
+
+  var u16Fields: [1]AdtFieldDef = { AdtFieldDef { .name = symV0, .ty = types.tyU16 } }
+  var defTranspU16 = expectOk(adts.registerStruct(
+    adts.allocLocalDefId(),
+    symV1,
+    ReprSpec.transparent(),
+    u16Fields[0..1]
+    ))
+  var tyTranspU16 = expectOk(types.mkAdt(defTranspU16, GenericArgs.empty()))
+  const shapeU16 = expectSome(expectOk(eng.toCabiShape(a, &mut types, &adts, tyTranspU16)))
+  const clsU16 = expectSome(expectOk(classify(a, &shapeU16, &eng.target, true)))
+  expectEqual(clsU16.passing, Passing.Direct)
+  expectEqual(clsU16.directClass, RegisterClass.Integer)
+
+  const tyStr = types.tyStr
+  expectNone(expectOk(eng.toCabiShape(a, &mut types, &adts, tyStr)))
+}

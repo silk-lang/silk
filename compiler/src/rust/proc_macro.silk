@@ -1,0 +1,2468 @@
+//! Proc-macro TokenStream wire codec, source rendering, and external dylib/subprocess bridge (`rust.proc_macro`).
+import rust.diag { Diag, DiagBag, DiagCode, DiagLevel }
+import rust.options { RustOptions }
+import rust.span { IdentInterner, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, SymbolId }
+import rust.token {
+  DelimKind,
+  KeywordKind,
+  NO_TT,
+  TOK_FLAG_BLOCK_DOC,
+  TOK_FLAG_GLUED,
+  TOK_FLAG_INNER_DOC,
+  TOK_FLAG_LEADING_WS,
+  TOK_FLAG_NEWLINE_BEFORE,
+  TOK_FLAG_RAW,
+  TOK_FLAG_SYNTH_PAREN,
+  Token,
+  TokenArena,
+  TokenKind,
+  TokenStream,
+  TtId,
+  TtKind,
+}
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.os.dl { DynamicLib, RTLD_LOCAL, RTLD_NOW }
+import std.os.fs as os_fs
+import std.proc { Child, Command, ProcError, Stdio }
+import std.text as text
+test import std.testing {
+  expectEqual,
+  expectErr,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectStrEqual,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+/// Sentinel index for missing proc-macro library/server/definition entries.
+pub const NO_PM_INDEX: u32 = ~0u32
+
+/// Maximum delimiter nesting depth accepted by the wire deserializer.
+const MAX_PMTS_DEPTH: u32 = 512
+
+/// Supported ABI version for `VPM1` C-ABI proc-macro dynamic libraries.
+pub const VPM_ABI_VERSION: u32 = 1
+
+/// Kind of Rust procedural macro.
+pub enum ProcMacroKind : u8 {
+  Bang = 0,
+  Derive = 1,
+  Attribute = 2,
+}
+
+/// Error classification returned by proc-macro loading and invocation operations.
+pub enum ProcMacroErrorKind : u8 {
+  Ok = 0,
+  AllocFailed = 1,
+  CodecError = 2,
+  LibraryOpenFailed = 3,
+  SymbolNotFound = 4,
+  SpawnFailed = 5,
+  CompileFailed = 6,
+  MacroNotFound = 7,
+  InvocationFailed = 8,
+}
+
+/// Descriptor for a registered external procedural macro (`#[proc_macro]`, `#[proc_macro_derive]`, `#[proc_macro_attribute]`).
+pub owned struct ProcMacroDef {
+  pub kind: ProcMacroKind,
+  pub name: SymbolId,
+  pub crateName: SymbolId,
+  pub helperAttrs: Vec<SymbolId>,
+  pub dylibIndex: u32,
+  pub serverIndex: u32,
+}
+
+/// Result of invoking a procedural macro.
+pub owned struct ProcMacroResult {
+  pub ok: bool,
+  pub stream: TokenStream,
+  pub errorKind: ProcMacroErrorKind,
+  pub errorMessage: ByteBuf,
+}
+
+/// Loaded `VPM1` C-ABI shared library (`std.os.dl.DynamicLib`).
+pub owned struct LoadedProcMacroLib {
+  pub crateName: SymbolId,
+  pub path: ByteBuf,
+  pub lib: DynamicLib,
+  pub expandFn: *void,
+  pub freeFn: *void,
+}
+
+/// Persistent piped worker subprocess speaking the `VPMR`/`VPMP` binary framing protocol (`std.proc.Child`).
+pub owned struct ProcMacroServer {
+  pub crateName: SymbolId,
+  pub exePath: ByteBuf,
+  pub child: Child,
+  pub alive: bool,
+}
+
+/// Host registry managing loaded proc-macro dylibs, persistent subprocess servers, and macro definitions.
+pub owned struct ProcMacroHost {
+  _alloc: AllocRef,
+  pub libs: Vec<LoadedProcMacroLib>,
+  pub servers: Vec<ProcMacroServer>,
+  pub defs: Vec<ProcMacroDef>,
+}
+
+impl ProcMacroKind {
+  pub fn fromByte(b: u8) -> Option<ProcMacroKind> {
+    if (b == 0u8) { return .Some(ProcMacroKind.Bang) }
+    if (b == 1u8) { return .Some(ProcMacroKind.Derive) }
+    if (b == 2u8) { return .Some(ProcMacroKind.Attribute) }
+    return .None
+  }
+
+  pub fn toByte(self: Self) -> u8 {
+    return @cast<u8>(self)
+  }
+}
+
+impl ProcMacroResult {
+  pub fn success(a: AllocRef, stream: TokenStream) -> ProcMacroResult {
+    return ProcMacroResult {
+      .ok = true,
+      .stream = stream,
+      .errorKind = ProcMacroErrorKind.Ok,
+      .errorMessage = ByteBuf.new(a),
+    }
+  }
+
+  pub fn failure(
+    a: AllocRef,
+    kind: ProcMacroErrorKind,
+    msg: &[u8],
+  ) -> Result<ProcMacroResult, AllocError> {
+    var errBuf = try ByteBuf.fromSlice(a, msg)
+    return .Ok(ProcMacroResult {
+      .ok = false,
+      .stream = TokenStream.empty(),
+      .errorKind = kind,
+      .errorMessage = errBuf,
+    })
+  }
+}
+
+// --- Little-endian binary codec helpers ---
+fn writeU16Le(out: &mut ByteBuf, v: u16) -> Result<bool, AllocError> {
+  try out.push(@cast<u8>(v & 0xFFu16))
+  try out.push(@cast<u8>((v >> 8) & 0xFFu16))
+  return .Ok(true)
+}
+
+fn writeU32Le(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  try out.push(@cast<u8>(v & 0xFFu32))
+  try out.push(@cast<u8>((v >> 8) & 0xFFu32))
+  try out.push(@cast<u8>((v >> 16) & 0xFFu32))
+  try out.push(@cast<u8>((v >> 24) & 0xFFu32))
+  return .Ok(true)
+}
+
+fn readU8(data: &[u8], pos: &mut usize) -> Option<u8> {
+  if (*pos >= data.len) {
+    return .None
+  }
+  const b = data[*pos]
+  *pos += 1
+  return .Some(b)
+}
+
+fn readU16Le(data: &[u8], pos: &mut usize) -> Option<u16> {
+  if (*pos + 2 > data.len) {
+    return .None
+  }
+  const p = *pos
+  const b0 = @cast<u16>(data[p])
+  const b1 = @cast<u16>(data[p + 1]) << 8
+  *pos = p + 2
+  return .Some(b0 | b1)
+}
+
+fn readU32Le(data: &[u8], pos: &mut usize) -> Option<u32> {
+  if (*pos + 4 > data.len) {
+    return .None
+  }
+  const p = *pos
+  const b0 = @cast<u32>(data[p])
+  const b1 = @cast<u32>(data[p + 1]) << 8
+  const b2 = @cast<u32>(data[p + 2]) << 16
+  const b3 = @cast<u32>(data[p + 3]) << 24
+  *pos = p + 4
+  return .Some(b0 | b1 | b2 | b3)
+}
+
+fn readBytesSlice(data: &[u8], pos: &mut usize, len: usize) -> Option<&[u8]> {
+  if (len > data.len || *pos > data.len - len) {
+    return .None
+  }
+  const sl = data[*pos..(*pos + len)]
+  *pos += len
+  return .Some(sl)
+}
+
+fn validTokenKind(raw: u16) -> Option<TokenKind> {
+  if (raw > @cast<u16>(TokenKind.KwYeet)) {
+    return .None
+  }
+  return .Some(@cast<TokenKind>(raw))
+}
+
+fn validDelimKind(raw: u8) -> Option<DelimKind> {
+  if (raw == 0u8) { return .Some(DelimKind.Paren) }
+  if (raw == 1u8) { return .Some(DelimKind.Brace) }
+  if (raw == 2u8) { return .Some(DelimKind.Bracket) }
+  if (raw == 3u8) { return .Some(DelimKind.None) }
+  return .None
+}
+
+// --- Symbol deduplication helper for PMTS wire encoding ---
+fn internWireSym(
+  sym: SymbolId,
+  symMap: &mut HashMap<SymbolId, u32>,
+  symList: &mut Vec<SymbolId>,
+) -> Result<u32, AllocError> {
+  if (sym == NO_SYMBOL) {
+    return .Ok(NO_SYMBOL)
+  }
+  match symMap.get(&sym) {
+    .Some(idxPtr) => { return .Ok(*idxPtr) },
+    .None => {},
+  }
+  const idx = @cast<u32>(symList.len())
+  try symList.push(sym)
+  _ = try symMap.insert(sym, idx)
+  return .Ok(idx)
+}
+
+fn collectStreamSyms(
+  tokens: &TokenArena,
+  nodes: &[TtId],
+  symMap: &mut HashMap<SymbolId, u32>,
+  symList: &mut Vec<SymbolId>,
+) -> Result<bool, AllocError> {
+  const allNodes = tokens.nodes.asSlice()
+  const allTokens = tokens.tokens.asSlice()
+  for (var i: usize = 0; i < nodes.len; i++) {
+    const nid = @cast<usize>(nodes[i])
+    if (nid >= allNodes.len) {
+      continue
+    }
+    const n = allNodes[nid]
+    if (n.kind == TtKind.Leaf) {
+      if (n.tokenIndex != NO_TT && @cast<usize>(n.tokenIndex) < allTokens.len) {
+        const tok = allTokens[@cast<usize>(n.tokenIndex)]
+        _ = try internWireSym(tok.sym, symMap, symList)
+        _ = try internWireSym(tok.suffix, symMap, symList)
+      }
+    } else {
+      const children = tokens.groupChildren(nodes[i])
+      _ = try collectStreamSyms(tokens, children, symMap, symList)
+    }
+  }
+  return .Ok(true)
+}
+
+fn encodeLeafToken(
+  tokens: &TokenArena,
+  tok: Token,
+  symMap: &HashMap<SymbolId, u32>,
+  out: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  _ = try writeU16Le(out, @cast<u16>(tok.kind))
+  try out.push(tok.flags)
+
+  var symLocal: u32 = NO_SYMBOL
+  if (tok.sym != NO_SYMBOL) {
+    match symMap.get(&tok.sym) {
+      .Some(p) => { symLocal = *p },
+      .None => {},
+    }
+  }
+  _ = try writeU32Le(out, symLocal)
+
+  var sufLocal: u32 = NO_SYMBOL
+  if (tok.suffix != NO_SYMBOL) {
+    match symMap.get(&tok.suffix) {
+      .Some(p) => { sufLocal = *p },
+      .None => {},
+    }
+  }
+  _ = try writeU32Le(out, sufLocal)
+
+  _ = try writeU32Le(out, tok.span.fileId)
+  _ = try writeU32Le(out, tok.span.start)
+  _ = try writeU32Le(out, tok.span.end)
+
+  const dataTotal = tokens.data.len()
+  const startUsz = @cast<usize>(tok.dataStart)
+  const lenUsz = @cast<usize>(tok.dataLen)
+  const hasPayload = tok.dataLen > 0
+    && startUsz <= dataTotal
+    && lenUsz <= dataTotal - startUsz
+  if (hasPayload) {
+    try out.push(1u8)
+    _ = try writeU32Le(out, tok.dataLen)
+    try out.pushBytes(tokens.dataSlice(tok.dataStart, tok.dataLen))
+  } else {
+    try out.push(0u8)
+    _ = try writeU32Le(out, tok.dataStart)
+    _ = try writeU32Le(out, tok.dataLen)
+  }
+  return .Ok(true)
+}
+
+fn encodeNodeList(
+  tokens: &TokenArena,
+  nodes: &[TtId],
+  symMap: &HashMap<SymbolId, u32>,
+  out: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  _ = try writeU32Le(out, @cast<u32>(nodes.len))
+  const allNodes = tokens.nodes.asSlice()
+  const allTokens = tokens.tokens.asSlice()
+  for (var i: usize = 0; i < nodes.len; i++) {
+    const nid = @cast<usize>(nodes[i])
+    if (nid >= allNodes.len) {
+      try out.push(0u8)
+      _ = try encodeLeafToken(tokens, Token.simple(TokenKind.Invalid, Span.empty()), symMap, out)
+      continue
+    }
+    const n = allNodes[nid]
+    if (n.kind == TtKind.Leaf) {
+      try out.push(0u8)
+      var tok = (n.tokenIndex != NO_TT && @cast<usize>(n.tokenIndex) < allTokens.len)
+      ? allTokens[@cast<usize>(n.tokenIndex)]
+      : Token.simple(TokenKind.Invalid, n.span)
+      _ = try encodeLeafToken(tokens, tok, symMap, out)
+    } else {
+      try out.push(1u8)
+      try out.push(@cast<u8>(n.delim))
+      _ = try writeU32Le(out, n.span.fileId)
+      _ = try writeU32Le(out, n.span.start)
+      _ = try writeU32Le(out, n.span.end)
+
+      if (n.tokenIndex != NO_TT && @cast<usize>(n.tokenIndex) < allTokens.len) {
+        const ot = allTokens[@cast<usize>(n.tokenIndex)]
+        try out.push(1u8)
+        try out.push(ot.flags)
+        _ = try writeU32Le(out, ot.span.fileId)
+        _ = try writeU32Le(out, ot.span.start)
+        _ = try writeU32Le(out, ot.span.end)
+      } else {
+        try out.push(0u8)
+      }
+
+      if (n.closeTokenIndex != NO_TT && @cast<usize>(n.closeTokenIndex) < allTokens.len) {
+        const ct = allTokens[@cast<usize>(n.closeTokenIndex)]
+        try out.push(1u8)
+        try out.push(ct.flags)
+        _ = try writeU32Le(out, ct.span.fileId)
+        _ = try writeU32Le(out, ct.span.start)
+        _ = try writeU32Le(out, ct.span.end)
+      } else {
+        try out.push(0u8)
+      }
+
+      const kids = tokens.groupChildren(nodes[i])
+      _ = try encodeNodeList(tokens, kids, symMap, out)
+    }
+  }
+  return .Ok(true)
+}
+
+/// Serializes `stream` into the binary `PMTS` v1 wire format.
+pub fn encodeTokenStream(
+  a: AllocRef,
+  tokens: &TokenArena,
+  interner: &IdentInterner,
+  stream: TokenStream,
+) -> Result<ByteBuf, AllocError> {
+  var symMap = HashMap<SymbolId, u32>.new(a)
+  var symList = Vec<SymbolId>.new(a)
+  const roots = tokens.streamNodes(stream)
+  _ = try collectStreamSyms(tokens, roots, &mut symMap, &mut symList)
+
+  var out = try ByteBuf.withCapacity(a, 64 + roots.len * 24)
+  // Header: "PMTS", version = 1 (u16), flags = 0 (u16)
+  try out.pushStr("PMTS")
+  _ = try writeU16Le(&mut out, 1u16)
+  _ = try writeU16Le(&mut out, 0u16)
+
+  // Local deduplicated symbol table
+  const syms = symList.asSlice()
+  _ = try writeU32Le(&mut out, @cast<u32>(syms.len))
+  for (var i: usize = 0; i < syms.len; i++) {
+    const sp = interner.resolve(syms[i])
+    _ = try writeU32Le(&mut out, @cast<u32>(sp.len))
+    try out.pushBytes(sp)
+  }
+
+  _ = try encodeNodeList(tokens, roots, &symMap, &mut out)
+  return .Ok(out)
+}
+
+fn decodeSpan(bytes: &[u8], pos: &mut usize) -> Option<Span> {
+  const fileId = match readU32Le(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .None },
+  }
+  const start = match readU32Le(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .None },
+  }
+  const end = match readU32Le(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .None },
+  }
+  return .Some(Span.new(fileId, start, end))
+}
+
+fn mapLocalSym(symTable: &[SymbolId], localId: u32) -> Option<SymbolId> {
+  if (localId == NO_SYMBOL) {
+    return .Some(NO_SYMBOL)
+  }
+  const idx = @cast<usize>(localId)
+  if (idx >= symTable.len) {
+    return .None
+  }
+  return .Some(symTable[idx])
+}
+
+fn decodeLeafToken(
+  bytes: &[u8],
+  pos: &mut usize,
+  symTable: &[SymbolId],
+  tokens: &mut TokenArena,
+) -> Result<Option<Token>, AllocError> {
+  const kindRaw = match readU16Le(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  const kind = match validTokenKind(kindRaw) {
+    .Some(k) => k,
+    .None => { return .Ok(.None) },
+  }
+  const flags = match readU8(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  const symLocal = match readU32Le(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  const sym = match mapLocalSym(symTable, symLocal) {
+    .Some(s) => s,
+    .None => { return .Ok(.None) },
+  }
+  const sufLocal = match readU32Le(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  const suffix = match mapLocalSym(symTable, sufLocal) {
+    .Some(s) => s,
+    .None => { return .Ok(.None) },
+  }
+  const span = match decodeSpan(bytes, pos) {
+    .Some(sp) => sp,
+    .None => { return .Ok(.None) },
+  }
+  const payloadFlag = match readU8(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+
+  var dataStart: u32 = 0
+  var dataLen: u32 = 0
+  if (payloadFlag == 1u8) {
+    const plen = match readU32Le(bytes, pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None) },
+    }
+    const pbytes = match readBytesSlice(bytes, pos, @cast<usize>(plen)) {
+      .Some(sl) => sl,
+      .None => { return .Ok(.None) },
+    }
+    dataStart = try tokens.pushData(pbytes)
+    dataLen = plen
+  } else if (payloadFlag == 0u8) {
+    dataStart = match readU32Le(bytes, pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None) },
+    }
+    dataLen = match readU32Le(bytes, pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None) },
+    }
+  } else {
+    return .Ok(.None)
+  }
+
+  return .Ok(.Some(Token {
+    .kind = kind,
+    .flags = flags,
+    .sym = sym,
+    .suffix = suffix,
+    .dataStart = dataStart,
+    .dataLen = dataLen,
+    .span = span,
+  }))
+}
+
+fn decodeNodeList(
+  a: AllocRef,
+  bytes: &[u8],
+  pos: &mut usize,
+  symTable: &[SymbolId],
+  tokens: &mut TokenArena,
+  depth: u32,
+) -> Result<Option<TokenStream>, AllocError> {
+  if (depth > MAX_PMTS_DEPTH) {
+    return .Ok(.None)
+  }
+  const count = match readU32Le(bytes, pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  // Quick sanity check: each node consumes at least 1 byte.
+  if (@cast<usize>(count) > bytes.len - *pos) {
+    return .Ok(.None)
+  }
+  var roots = Vec<TtId>.new(a)
+  for (var i: u32 = 0; i < count; i++) {
+    const nodeKind = match readU8(bytes, pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None) },
+    }
+    if (nodeKind == 0u8) {
+      const tokOpt = try decodeLeafToken(bytes, pos, symTable, tokens)
+      const tok = match tokOpt {
+        .Some(t) => t,
+        .None => { return .Ok(.None) },
+      }
+      const tokIdx = try tokens.pushToken(tok)
+      const leafId = try tokens.pushLeaf(tokIdx)
+      try roots.push(leafId)
+    } else if (nodeKind == 1u8) {
+      const delimRaw = match readU8(bytes, pos) {
+        .Some(v) => v,
+        .None => { return .Ok(.None) },
+      }
+      const delim = match validDelimKind(delimRaw) {
+        .Some(d) => d,
+        .None => { return .Ok(.None) },
+      }
+      const span = match decodeSpan(bytes, pos) {
+        .Some(sp) => sp,
+        .None => { return .Ok(.None) },
+      }
+
+      const hasOpen = match readU8(bytes, pos) {
+        .Some(v) => v,
+        .None => { return .Ok(.None) },
+      }
+      var openIdx: u32 = NO_TT
+      if (hasOpen == 1u8) {
+        const oflags = match readU8(bytes, pos) {
+          .Some(v) => v,
+          .None => { return .Ok(.None) },
+        }
+        const ospan = match decodeSpan(bytes, pos) {
+          .Some(sp) => sp,
+          .None => { return .Ok(.None) },
+        }
+        if (delim != DelimKind.None) {
+          var otok = Token.simple(delim.openToken(), ospan)
+          otok.flags = oflags
+          openIdx = try tokens.pushToken(otok)
+        }
+      } else if (hasOpen != 0u8) {
+        return .Ok(.None)
+      }
+
+      const hasClose = match readU8(bytes, pos) {
+        .Some(v) => v,
+        .None => { return .Ok(.None) },
+      }
+      var closeIdx: u32 = NO_TT
+      if (hasClose == 1u8) {
+        const cflags = match readU8(bytes, pos) {
+          .Some(v) => v,
+          .None => { return .Ok(.None) },
+        }
+        const cspan = match decodeSpan(bytes, pos) {
+          .Some(sp) => sp,
+          .None => { return .Ok(.None) },
+        }
+        if (delim != DelimKind.None) {
+          var ctok = Token.simple(delim.closeToken(), cspan)
+          ctok.flags = cflags
+          closeIdx = try tokens.pushToken(ctok)
+        }
+      } else if (hasClose != 0u8) {
+        return .Ok(.None)
+      }
+
+      const childStreamOpt = try decodeNodeList(a, bytes, pos, symTable, tokens, depth + 1)
+      const childStream = match childStreamOpt {
+        .Some(cs) => cs,
+        .None => { return .Ok(.None) },
+      }
+      var kidsCopy = Vec<TtId>.new(a)
+      try kidsCopy.pushSlice(tokens.streamNodes(childStream))
+      const grpId = try tokens.pushGroup(delim, openIdx, closeIdx, kidsCopy.asSlice(), span)
+      try roots.push(grpId)
+    } else {
+      return .Ok(.None)
+    }
+  }
+  const stream = try tokens.makeStream(roots.asSlice())
+  return .Ok(.Some(stream))
+}
+
+/// Deserializes a `PMTS` v1 binary payload into `tokens` and `interner`.
+/// Returns `.Ok(.None)` if `bytes` is malformed or truncated.
+pub fn decodeTokenStream(
+  a: AllocRef,
+  bytes: &[u8],
+  tokens: &mut TokenArena,
+  interner: &mut IdentInterner,
+) -> Result<Option<TokenStream>, AllocError> {
+  if (bytes.len < 12) {
+    return .Ok(.None)
+  }
+  if (!text.eq(bytes[0..4], "PMTS")) {
+    return .Ok(.None)
+  }
+  var pos: usize = 4
+  const version = match readU16Le(bytes, &mut pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  if (version != 1u16) {
+    return .Ok(.None)
+  }
+  const _flags = match readU16Le(bytes, &mut pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  _ = _flags
+
+  const symCount = match readU32Le(bytes, &mut pos) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  if (@cast<usize>(symCount) * 4 > bytes.len - pos) {
+    return .Ok(.None)
+  }
+  var symTable = try Vec<SymbolId>.withCapacity(a, @cast<usize>(symCount))
+  for (var i: u32 = 0; i < symCount; i++) {
+    const slen = match readU32Le(bytes, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None) },
+    }
+    const sb = match readBytesSlice(bytes, &mut pos, @cast<usize>(slen)) {
+      .Some(sl) => sl,
+      .None => { return .Ok(.None) },
+    }
+    const sid = try interner.intern(sb)
+    try symTable.push(sid)
+  }
+
+  const streamOpt = try decodeNodeList(a, bytes, &mut pos, symTable.asSlice(), tokens, 0)
+  const stream = match streamOpt {
+    .Some(s) => s,
+    .None => { return .Ok(.None) },
+  }
+  if (pos != bytes.len) {
+    return .Ok(.None)
+  }
+  return .Ok(.Some(stream))
+}
+
+// --- Human-readable TokenStream source rendering ---
+fn keywordText(kind: TokenKind) -> Option<str<'static>> {
+  return match kind {
+    TokenKind.KwAs => .Some("as"),
+    TokenKind.KwAsync => .Some("async"),
+    TokenKind.KwAwait => .Some("await"),
+    TokenKind.KwBreak => .Some("break"),
+    TokenKind.KwConst => .Some("const"),
+    TokenKind.KwContinue => .Some("continue"),
+    TokenKind.KwCrate => .Some("crate"),
+    TokenKind.KwDyn => .Some("dyn"),
+    TokenKind.KwElse => .Some("else"),
+    TokenKind.KwEnum => .Some("enum"),
+    TokenKind.KwExtern => .Some("extern"),
+    TokenKind.KwFalse => .Some("false"),
+    TokenKind.KwFn => .Some("fn"),
+    TokenKind.KwFor => .Some("for"),
+    TokenKind.KwIf => .Some("if"),
+    TokenKind.KwImpl => .Some("impl"),
+    TokenKind.KwIn => .Some("in"),
+    TokenKind.KwLet => .Some("let"),
+    TokenKind.KwLoop => .Some("loop"),
+    TokenKind.KwMatch => .Some("match"),
+    TokenKind.KwMod => .Some("mod"),
+    TokenKind.KwMove => .Some("move"),
+    TokenKind.KwMut => .Some("mut"),
+    TokenKind.KwPub => .Some("pub"),
+    TokenKind.KwRef => .Some("ref"),
+    TokenKind.KwReturn => .Some("return"),
+    TokenKind.KwSelfLower => .Some("self"),
+    TokenKind.KwSelfUpper => .Some("Self"),
+    TokenKind.KwStatic => .Some("static"),
+    TokenKind.KwStruct => .Some("struct"),
+    TokenKind.KwSuper => .Some("super"),
+    TokenKind.KwTrait => .Some("trait"),
+    TokenKind.KwTrue => .Some("true"),
+    TokenKind.KwType => .Some("type"),
+    TokenKind.KwUnsafe => .Some("unsafe"),
+    TokenKind.KwUse => .Some("use"),
+    TokenKind.KwWhere => .Some("where"),
+    TokenKind.KwWhile => .Some("while"),
+    TokenKind.KwAbstract => .Some("abstract"),
+    TokenKind.KwBecome => .Some("become"),
+    TokenKind.KwBox => .Some("box"),
+    TokenKind.KwDo => .Some("do"),
+    TokenKind.KwFinal => .Some("final"),
+    TokenKind.KwMacro => .Some("macro"),
+    TokenKind.KwOverride => .Some("override"),
+    TokenKind.KwPriv => .Some("priv"),
+    TokenKind.KwTry => .Some("try"),
+    TokenKind.KwTypeof => .Some("typeof"),
+    TokenKind.KwUnsized => .Some("unsized"),
+    TokenKind.KwVirtual => .Some("virtual"),
+    TokenKind.KwYield => .Some("yield"),
+    TokenKind.KwGen => .Some("gen"),
+    TokenKind.KwMacroRules => .Some("macro_rules"),
+    TokenKind.KwUnion => .Some("union"),
+    TokenKind.KwRaw => .Some("raw"),
+    TokenKind.KwSafe => .Some("safe"),
+    TokenKind.KwDefault => .Some("default"),
+    TokenKind.KwAuto => .Some("auto"),
+    TokenKind.KwReuse => .Some("reuse"),
+    TokenKind.KwYeet => .Some("yeet"),
+    _ => .None,
+  }
+}
+
+fn punctText(kind: TokenKind) -> Option<str<'static>> {
+  return match kind {
+    TokenKind.Plus => .Some("+"),
+    TokenKind.Minus => .Some("-"),
+    TokenKind.Star => .Some("*"),
+    TokenKind.Slash => .Some("/"),
+    TokenKind.Percent => .Some("%"),
+    TokenKind.Caret => .Some("^"),
+    TokenKind.Not => .Some("!"),
+    TokenKind.And => .Some("&"),
+    TokenKind.Or => .Some("|"),
+    TokenKind.Eq => .Some("="),
+    TokenKind.Lt => .Some("<"),
+    TokenKind.Gt => .Some(">"),
+    TokenKind.At => .Some("@"),
+    TokenKind.Underscore => .Some("_"),
+    TokenKind.Dot => .Some("."),
+    TokenKind.Comma => .Some(","),
+    TokenKind.Semi => .Some(";"),
+    TokenKind.Colon => .Some(":"),
+    TokenKind.Pound => .Some("#"),
+    TokenKind.Dollar => .Some("$"),
+    TokenKind.Question => .Some("?"),
+    TokenKind.Tilde => .Some("~"),
+    TokenKind.OpenParen => .Some("("),
+    TokenKind.CloseParen => .Some(")"),
+    TokenKind.OpenBrace => .Some("{"),
+    TokenKind.CloseBrace => .Some("}"),
+    TokenKind.OpenBracket => .Some("["),
+    TokenKind.CloseBracket => .Some("]"),
+    TokenKind.PlusEq => .Some("+="),
+    TokenKind.MinusEq => .Some("-="),
+    TokenKind.StarEq => .Some("*="),
+    TokenKind.SlashEq => .Some("/="),
+    TokenKind.PercentEq => .Some("%="),
+    TokenKind.CaretEq => .Some("^="),
+    TokenKind.AndEq => .Some("&="),
+    TokenKind.OrEq => .Some("|="),
+    TokenKind.Shl => .Some("<<"),
+    TokenKind.Shr => .Some(">>"),
+    TokenKind.AndAnd => .Some("&&"),
+    TokenKind.OrOr => .Some("||"),
+    TokenKind.EqEq => .Some("=="),
+    TokenKind.Ne => .Some("!="),
+    TokenKind.Le => .Some("<="),
+    TokenKind.Ge => .Some(">="),
+    TokenKind.DotDot => .Some(".."),
+    TokenKind.ColonColon => .Some("::"),
+    TokenKind.RArrow => .Some("->"),
+    TokenKind.LArrow => .Some("<-"),
+    TokenKind.FatArrow => .Some("=>"),
+    TokenKind.DotDotDot => .Some("..."),
+    TokenKind.DotDotEq => .Some("..="),
+    TokenKind.ShlEq => .Some("<<="),
+    TokenKind.ShrEq => .Some(">>="),
+    _ => .None,
+  }
+}
+
+fn isWordLikeToken(kind: TokenKind) -> bool {
+  return kind == TokenKind.Ident
+    || kind == TokenKind.RawIdent
+    || kind == TokenKind.Lifetime
+    || kind == TokenKind.RawLifetime
+    || kind == TokenKind.Underscore
+    || kind.isKeyword()
+  || kind.isLiteral()
+}
+
+fn isDelimToken(kind: TokenKind) -> bool {
+  return kind == TokenKind.OpenParen
+    || kind == TokenKind.CloseParen
+    || kind == TokenKind.OpenBrace
+    || kind == TokenKind.CloseBrace
+    || kind == TokenKind.OpenBracket
+    || kind == TokenKind.CloseBracket
+}
+
+fn needsSpaceBetween(prev: TokenKind, next: TokenKind) -> bool {
+  if (prev == TokenKind.OpenParen || prev == TokenKind.OpenBracket) {
+    return false
+  }
+  if (next == TokenKind.CloseParen || next == TokenKind.CloseBracket || next == TokenKind.Comma || next == TokenKind.Semi) {
+    return false
+  }
+  if (isWordLikeToken(prev) && isWordLikeToken(next)) {
+    return true
+  }
+  if ((isWordLikeToken(prev) || prev == TokenKind.CloseParen || prev == TokenKind.CloseBracket) && next == TokenKind.OpenBrace) {
+    return true
+  }
+  if (prev == TokenKind.Comma || prev == TokenKind.Semi || prev == TokenKind.Colon) {
+    if (next == TokenKind.Colon && prev == TokenKind.Colon) {
+      return true
+    }
+    return !isDelimToken(next) || next == TokenKind.OpenParen || next == TokenKind.OpenBrace || next == TokenKind.OpenBracket
+  }
+  if (prev == TokenKind.CloseBrace && next != TokenKind.Semi && next != TokenKind.Comma && next != TokenKind.CloseParen && next != TokenKind.CloseBrace && next != TokenKind.CloseBracket) {
+    return true
+  }
+  if (prev == TokenKind.FatArrow || prev == TokenKind.RArrow || prev == TokenKind.Eq) {
+    return true
+  }
+  if (next == TokenKind.Eq || next == TokenKind.FatArrow || next == TokenKind.RArrow) {
+    return true
+  }
+  // Prevent two adjacent punctuators from accidentally fusing into a multi-char token.
+  if (prev == TokenKind.Colon && next == TokenKind.Colon) { return true }
+  if (prev == TokenKind.Lt && (next == TokenKind.Lt || next == TokenKind.Eq || next == TokenKind.Le || next == TokenKind.Shl || next == TokenKind.Minus)) { return true }
+  if (prev == TokenKind.Gt && (next == TokenKind.Gt || next == TokenKind.Eq || next == TokenKind.Ge || next == TokenKind.Shr)) { return true }
+  if (prev == TokenKind.IntLit && next == TokenKind.Dot) { return true }
+  if (prev == TokenKind.Dot && (next == TokenKind.Dot || next == TokenKind.DotDot || next == TokenKind.DotDotEq || next == TokenKind.FloatLit)) { return true }
+  if (prev == TokenKind.Minus && (next == TokenKind.Gt || next == TokenKind.Eq)) { return true }
+  if (prev == TokenKind.And && (next == TokenKind.And || next == TokenKind.Eq)) { return true }
+  if (prev == TokenKind.Or && (next == TokenKind.Or || next == TokenKind.Eq)) { return true }
+  if ((prev == TokenKind.Plus || prev == TokenKind.Star || prev == TokenKind.Slash || prev == TokenKind.Percent || prev == TokenKind.Caret || prev == TokenKind.Not) && next == TokenKind.Eq) {
+    return true
+  }
+  if (prev == TokenKind.Slash && (next == TokenKind.Slash || next == TokenKind.Star)) {
+    return true
+  }
+  if (prev == TokenKind.Lifetime && isWordLikeToken(next)) {
+    return true
+  }
+  return false
+}
+
+fn isMultiCharGluedToken(kind: TokenKind) -> bool {
+  return kind == TokenKind.ColonColon
+    || kind == TokenKind.Shl
+    || kind == TokenKind.ShlEq
+    || kind == TokenKind.Le
+    || kind == TokenKind.Shr
+    || kind == TokenKind.ShrEq
+    || kind == TokenKind.Ge
+    || kind == TokenKind.AndAnd
+    || kind == TokenKind.OrOr
+}
+
+fn pushEscapedBytes(
+  out: &mut ByteBuf,
+  raw: &[u8],
+  quote: u8,
+  escapeHighBytes: bool,
+) -> Result<bool, AllocError> {
+  var hex: str = "0123456789abcdef"
+  for (var i: usize = 0; i < raw.len; i++) {
+    const b = raw[i]
+    if (b == quote) {
+      try out.push('\\')
+      try out.push(quote)
+    } else if (b == '\\') {
+      try out.pushStr("\\\\")
+    } else if (b == '\n') {
+      try out.pushStr("\\n")
+    } else if (b == '\r') {
+      try out.pushStr("\\r")
+    } else if (b == '\t') {
+      try out.pushStr("\\t")
+    } else if (b == 0u8) {
+      try out.pushStr("\\0")
+    } else if (b < 0x20u8 || b == 0x7Fu8 || (escapeHighBytes && b >= 0x80u8)) {
+      try out.pushStr("\\x")
+      try out.push(hex[@cast<usize>((b >> 4) & 0xFu8)])
+      try out.push(hex[@cast<usize>(b & 0xFu8)])
+    } else {
+      try out.push(b)
+    }
+  }
+  return .Ok(true)
+}
+
+fn minRawHashCount(content: &[u8]) -> usize {
+  var hashes: usize = 0
+  while (true) {
+    var ok = true
+    for (var i: usize = 0; i < content.len; i++) {
+      if (content[i] == '"') {
+        var matched = true
+        if (i + hashes >= content.len) {
+          matched = false
+        } else {
+          for (var h: usize = 0; h < hashes; h++) {
+            if (content[i + 1 + h] != '#') {
+              matched = false
+              break
+            }
+          }
+        }
+        if (matched) {
+          ok = false
+          break
+        }
+      }
+    }
+    if (ok) {
+      return hashes
+    }
+    hashes += 1
+  }
+}
+
+fn renderLiteralToken(
+  tokens: &TokenArena,
+  interner: &IdentInterner,
+  smOpt: Option<&SourceMap>,
+  tok: Token,
+  out: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  const dataTotal = tokens.data.len()
+  const startUsz = @cast<usize>(tok.dataStart)
+  const lenUsz = @cast<usize>(tok.dataLen)
+  const hasPayload = tok.dataLen > 0 && startUsz <= dataTotal && lenUsz <= dataTotal - startUsz
+  const payload = hasPayload ? tokens.dataSlice(tok.dataStart, tok.dataLen) : ""
+
+  if (tok.kind == TokenKind.IntLit || tok.kind == TokenKind.FloatLit) {
+    if (hasPayload) {
+      try out.pushBytes(payload)
+      if (tok.suffix != NO_SYMBOL) {
+        try out.pushBytes(interner.resolve(tok.suffix))
+      }
+      return .Ok(true)
+    }
+    match smOpt {
+      .Some(sm) => {
+        const spText = sm.spanText(tok.span)
+        if (spText.len > 0) {
+          try out.pushBytes(spText)
+          return .Ok(true)
+        }
+      },
+      .None => {},
+    }
+    try out.push('0')
+    if (tok.suffix != NO_SYMBOL) {
+      try out.pushBytes(interner.resolve(tok.suffix))
+    }
+    return .Ok(true)
+  }
+
+  if (tok.kind == TokenKind.StrLit || tok.kind == TokenKind.ByteStrLit || tok.kind == TokenKind.CStrLit) {
+    if (tok.kind == TokenKind.ByteStrLit) {
+      try out.push('b')
+    } else if (tok.kind == TokenKind.CStrLit) {
+      try out.push('c')
+    }
+    try out.push('"')
+    if (hasPayload) {
+      _ = try pushEscapedBytes(out, payload, '"', tok.kind == TokenKind.ByteStrLit)
+    }
+    try out.push('"')
+    if (tok.suffix != NO_SYMBOL) {
+      try out.pushBytes(interner.resolve(tok.suffix))
+    }
+    return .Ok(true)
+  }
+
+  if (tok.kind == TokenKind.RawStrLit || tok.kind == TokenKind.RawByteStrLit || tok.kind == TokenKind.RawCStrLit) {
+    if (tok.kind == TokenKind.RawByteStrLit) {
+      try out.pushStr("br")
+    } else if (tok.kind == TokenKind.RawCStrLit) {
+      try out.pushStr("cr")
+    } else {
+      try out.push('r')
+    }
+    if (hasPayload) {
+      const hCount = minRawHashCount(payload)
+      try out.pushRepeated('#', hCount)
+      try out.push('"')
+      try out.pushBytes(payload)
+      try out.push('"')
+      try out.pushRepeated('#', hCount)
+    } else {
+      try out.pushStr("\"\"")
+    }
+    if (tok.suffix != NO_SYMBOL) {
+      try out.pushBytes(interner.resolve(tok.suffix))
+    }
+    return .Ok(true)
+  }
+
+  if (tok.kind == TokenKind.CharLit || tok.kind == TokenKind.ByteLit) {
+    if (tok.kind == TokenKind.ByteLit) {
+      try out.push('b')
+    }
+    try out.push('\'')
+    if (hasPayload) {
+      _ = try pushEscapedBytes(out, payload, '\'', tok.kind == TokenKind.ByteLit)
+    }
+    try out.push('\'')
+    if (tok.suffix != NO_SYMBOL) {
+      try out.pushBytes(interner.resolve(tok.suffix))
+    }
+    return .Ok(true)
+  }
+
+  return .Ok(true)
+}
+
+fn renderSingleToken(
+  tokens: &TokenArena,
+  interner: &IdentInterner,
+  smOpt: Option<&SourceMap>,
+  tok: Token,
+  prevKind: &mut Option<TokenKind>,
+  prevGlued: &mut bool,
+  prevDoubleColon: &mut bool,
+  out: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  if (tok.kind == TokenKind.Eof || tok.kind == TokenKind.Whitespace || tok.kind == TokenKind.Comment) {
+    return .Ok(true)
+  }
+  // The expander's parentheses around an `expr` fragment stand for an invisible group, which
+  // renders as its contents alone (`stringify!($e)`), set off by a space after a preceding operator
+  // or word (`a + $e`) but not after an opening delimiter.
+  if ((tok.flags & TOK_FLAG_SYNTH_PAREN) != 0u8) {
+    if (tok.kind == TokenKind.OpenParen && out.len() > 0) {
+      match *prevKind {
+        .Some(pk) => {
+          const tight = pk == TokenKind.OpenParen || pk == TokenKind.OpenBracket || pk == TokenKind.OpenBrace
+            || pk == TokenKind.Dot || pk == TokenKind.Not || pk == TokenKind.Pound || pk == TokenKind.Dollar
+          if (!tight) {
+            try out.push(' ')
+          }
+          *prevGlued = true
+        },
+        .None => {},
+      }
+    }
+    return .Ok(true)
+  }
+
+  var wasGluedColon = false
+  if (out.len() > 0) {
+    if ((tok.flags & TOK_FLAG_NEWLINE_BEFORE) != 0u8) {
+      try out.push('\n')
+    } else if (!(*prevGlued)) {
+      var emitSpace = (tok.flags & TOK_FLAG_LEADING_WS) != 0u8
+      if (!emitSpace) {
+        match *prevKind {
+          .Some(pk) => {
+            if (*prevDoubleColon && pk == TokenKind.Colon && tok.kind != TokenKind.Colon) {
+              emitSpace = false
+            } else if (needsSpaceBetween(pk, tok.kind)) {
+              emitSpace = true
+            }
+          },
+          .None => {},
+        }
+      }
+      if (emitSpace) {
+        try out.push(' ')
+      }
+    } else if (tok.kind == TokenKind.Colon) {
+      match *prevKind {
+        .Some(pk) => {
+          if (pk == TokenKind.Colon) {
+            wasGluedColon = true
+          }
+        },
+        .None => {},
+      }
+    }
+  }
+
+  if (tok.kind == TokenKind.Ident) {
+    try out.pushBytes(interner.resolve(tok.sym))
+  } else if (tok.kind == TokenKind.RawIdent) {
+    try out.pushStr("r#")
+    try out.pushBytes(interner.resolve(tok.sym))
+  } else if (tok.kind == TokenKind.Lifetime) {
+    try out.push('\'')
+    try out.pushBytes(interner.resolve(tok.sym))
+  } else if (tok.kind == TokenKind.RawLifetime) {
+    try out.pushStr("'r#")
+    try out.pushBytes(interner.resolve(tok.sym))
+  } else if (tok.kind.isLiteral()) {
+    _ = try renderLiteralToken(tokens, interner, smOpt, tok, out)
+  } else if (tok.kind == TokenKind.DocComment) {
+    const dataTotal = tokens.data.len()
+    const startUsz = @cast<usize>(tok.dataStart)
+    const lenUsz = @cast<usize>(tok.dataLen)
+    if (tok.dataLen > 0 && startUsz <= dataTotal && lenUsz <= dataTotal - startUsz) {
+      const inner = (tok.flags & TOK_FLAG_INNER_DOC) != 0u8
+      const isBlock = (tok.flags & TOK_FLAG_BLOCK_DOC) != 0u8
+      if (isBlock) {
+        try out.pushStr(inner ? "/*!" : "/**")
+        try out.pushBytes(tokens.dataSlice(tok.dataStart, tok.dataLen))
+        try out.pushStr("*/")
+      } else {
+        try out.pushStr(inner ? "//!" : "///")
+        try out.pushBytes(tokens.dataSlice(tok.dataStart, tok.dataLen))
+        try out.push('\n')
+      }
+    }
+  } else if (tok.kind.isKeyword()) {
+    if (tok.sym != NO_SYMBOL) {
+      try out.pushBytes(interner.resolve(tok.sym))
+    } else {
+      match keywordText(tok.kind) {
+        .Some(kw) => { _ = try out.pushStr(kw) },
+        .None => {},
+      }
+    }
+  } else {
+    match punctText(tok.kind) {
+      .Some(p) => { _ = try out.pushStr(p) },
+      .None => {
+        if (tok.sym != NO_SYMBOL) {
+          try out.pushBytes(interner.resolve(tok.sym))
+        }
+      },
+    }
+  }
+
+  *prevKind = .Some(tok.kind)
+  *prevGlued = tok.isGlued() && !isMultiCharGluedToken(tok.kind)
+  *prevDoubleColon = wasGluedColon
+  return .Ok(true)
+}
+
+fn renderNodesRec(
+  tokens: &TokenArena,
+  interner: &IdentInterner,
+  smOpt: Option<&SourceMap>,
+  nodes: &[TtId],
+  prevKind: &mut Option<TokenKind>,
+  prevGlued: &mut bool,
+  prevDoubleColon: &mut bool,
+  out: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  const allNodes = tokens.nodes.asSlice()
+  const allTokens = tokens.tokens.asSlice()
+  for (var i: usize = 0; i < nodes.len; i++) {
+    const nid = @cast<usize>(nodes[i])
+    if (nid >= allNodes.len) {
+      continue
+    }
+    const n = allNodes[nid]
+    if (n.kind == TtKind.Leaf) {
+      if (n.tokenIndex != NO_TT && @cast<usize>(n.tokenIndex) < allTokens.len) {
+        const tok = allTokens[@cast<usize>(n.tokenIndex)]
+        _ = try renderSingleToken(tokens, interner, smOpt, tok, prevKind, prevGlued, prevDoubleColon, out)
+      }
+    } else {
+      if (n.delim != DelimKind.None) {
+        var openTok = (n.tokenIndex != NO_TT && @cast<usize>(n.tokenIndex) < allTokens.len)
+        ? allTokens[@cast<usize>(n.tokenIndex)]
+        : Token.simple(n.delim.openToken(), n.span.shrinkToLo())
+        _ = try renderSingleToken(tokens, interner, smOpt, openTok, prevKind, prevGlued, prevDoubleColon, out)
+      }
+      const kids = tokens.groupChildren(nodes[i])
+      _ = try renderNodesRec(tokens, interner, smOpt, kids, prevKind, prevGlued, prevDoubleColon, out)
+      if (n.delim != DelimKind.None) {
+        var closeTok = (n.closeTokenIndex != NO_TT && @cast<usize>(n.closeTokenIndex) < allTokens.len)
+        ? allTokens[@cast<usize>(n.closeTokenIndex)]
+        : Token.simple(n.delim.closeToken(), n.span.shrinkToHi())
+        _ = try renderSingleToken(tokens, interner, smOpt, closeTok, prevKind, prevGlued, prevDoubleColon, out)
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+/// Appends Rust source text corresponding to `stream` onto `out`.
+pub fn renderTokenStreamToBuf(
+  tokens: &TokenArena,
+  interner: &IdentInterner,
+  smOpt: Option<&SourceMap>,
+  stream: TokenStream,
+  out: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  var prevKind: Option<TokenKind> = .None
+  var prevGlued = false
+  var prevDoubleColon = false
+  const roots = tokens.streamNodes(stream)
+  return renderNodesRec(tokens, interner, smOpt, roots, &mut prevKind, &mut prevGlued, &mut prevDoubleColon, out)
+}
+
+/// Renders `stream` into a freshly allocated Rust source text [`ByteBuf`].
+pub fn renderTokenStream(
+  a: AllocRef,
+  tokens: &TokenArena,
+  interner: &IdentInterner,
+  smOpt: Option<&SourceMap>,
+  stream: TokenStream,
+) -> Result<ByteBuf, AllocError> {
+  var out = ByteBuf.new(a)
+  _ = try renderTokenStreamToBuf(tokens, interner, smOpt, stream, &mut out)
+  return .Ok(out)
+}
+
+// --- Piped fd framing helpers for external proc-macro worker protocol (VPMR/VPMP) ---
+fn writeAllFd(fd: i32, data: &[u8]) -> bool {
+  var written: usize = 0
+  while (written < data.len) {
+    var n = unsafe { os_fs.write(fd, @cast<*const void>(data.ptr + written), data.len - written) }
+    if (n < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) {
+        continue
+      }
+      return false
+    }
+    if (n == 0) {
+      return false
+    }
+    written += @cast<usize>(n)
+  }
+  return true
+}
+
+fn readExactFd(fd: i32, dst: &mut [u8]) -> bool {
+  var readSoFar: usize = 0
+  while (readSoFar < dst.len) {
+    var n = unsafe { os_fs.read(fd, @cast<*void>(dst.ptr + readSoFar), dst.len - readSoFar) }
+    if (n < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) {
+        continue
+      }
+      return false
+    }
+    if (n == 0) {
+      return false
+    }
+    readSoFar += @cast<usize>(n)
+  }
+  return true
+}
+
+/// Encodes a `VPMR` request payload (without outer 4-byte length prefix).
+pub fn encodeWorkerRequest(
+  a: AllocRef,
+  kind: ProcMacroKind,
+  crateName: &[u8],
+  macroName: &[u8],
+  attrWire: &[u8],
+  inputWire: &[u8],
+) -> Result<ByteBuf, AllocError> {
+  var total = 4 + 1 + 4 + crateName.len + 4 + macroName.len + 4 + attrWire.len + 4 + inputWire.len
+  var out = try ByteBuf.withCapacity(a, total)
+  try out.pushStr("VPMR")
+  try out.push(kind.toByte())
+  _ = try writeU32Le(&mut out, @cast<u32>(crateName.len))
+  try out.pushBytes(crateName)
+  _ = try writeU32Le(&mut out, @cast<u32>(macroName.len))
+  try out.pushBytes(macroName)
+  _ = try writeU32Le(&mut out, @cast<u32>(attrWire.len))
+  try out.pushBytes(attrWire)
+  _ = try writeU32Le(&mut out, @cast<u32>(inputWire.len))
+  try out.pushBytes(inputWire)
+  return .Ok(out)
+}
+
+/// Encodes a `VPMP` response payload (without outer 4-byte length prefix).
+pub fn encodeWorkerResponse(
+  a: AllocRef,
+  ok: bool,
+  payload: &[u8],
+) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.withCapacity(a, 9 + payload.len)
+  try out.pushStr("VPMP")
+  try out.push(ok ? 0u8 : 1u8)
+  _ = try writeU32Le(&mut out, @cast<u32>(payload.len))
+  try out.pushBytes(payload)
+  return .Ok(out)
+}
+
+// --- External dylib / subprocess compilers ---
+/// Compiles a `VPM1` C proc-macro bridge source file into a shared library (`cc -shared -fPIC -O2`).
+pub fn compileCProcMacroDylib(a: AllocRef, cSourcePath: str, outSoPath: str) -> Result<bool, ProcMacroErrorKind> {
+  var cmd = Command.new(a, "cc")
+  cmd.arg("-shared")
+  cmd.arg("-fPIC")
+  cmd.arg("-O2")
+  cmd.arg(cSourcePath)
+  cmd.arg("-o")
+  cmd.arg(outSoPath)
+  cmd.stdoutMode(Stdio.Null)
+  cmd.stderrMode(Stdio.Null)
+  const st = match cmd.status() {
+    .Ok(s) => s,
+    .Err(e) => {
+      return match e {
+        ProcError.AllocFailed => .Err(ProcMacroErrorKind.AllocFailed),
+        _ => .Err(ProcMacroErrorKind.SpawnFailed),
+      }
+    },
+  }
+  if (!st.ok()) {
+    return .Err(ProcMacroErrorKind.CompileFailed)
+  }
+  return .Ok(true)
+}
+
+/// Compiles a Rust proc-macro crate or `cdylib` using `rustc` (`--crate-type proc-macro` or `--crate-type cdylib`).
+pub fn compileRustProcMacroCrate(
+  a: AllocRef,
+  rustcExe: str,
+  rsPath: str,
+  outSoPath: str,
+  crateType: str,
+  edition: str,
+) -> Result<bool, ProcMacroErrorKind> {
+  var cmd = Command.new(a, rustcExe)
+  cmd.arg("--crate-type")
+  cmd.arg(crateType)
+  cmd.arg("--edition")
+  cmd.arg(edition)
+  cmd.arg(rsPath)
+  cmd.arg("-o")
+  cmd.arg(outSoPath)
+  cmd.stdoutMode(Stdio.Null)
+  cmd.stderrMode(Stdio.Null)
+  const st = match cmd.status() {
+    .Ok(s) => s,
+    .Err(e) => {
+      return match e {
+        ProcError.AllocFailed => .Err(ProcMacroErrorKind.AllocFailed),
+        _ => .Err(ProcMacroErrorKind.SpawnFailed),
+      }
+    },
+  }
+  if (!st.ok()) {
+    return .Err(ProcMacroErrorKind.CompileFailed)
+  }
+  return .Ok(true)
+}
+
+impl ProcMacroHost {
+  /// Creates an empty [`ProcMacroHost`].
+  pub fn new(a: AllocRef) -> ProcMacroHost {
+    return ProcMacroHost {
+      ._alloc = a,
+      .libs = Vec<LoadedProcMacroLib>.new(a),
+      .servers = Vec<ProcMacroServer>.new(a),
+      .defs = Vec<ProcMacroDef>.new(a),
+    }
+  }
+
+  /// Registers a proc-macro definition backed by loaded dylib `libIdx`.
+  pub fn registerDylibMacro(
+    self: &mut Self,
+    crateName: SymbolId,
+    libIdx: u32,
+    kind: ProcMacroKind,
+    name: SymbolId,
+    helperAttrs: &[SymbolId],
+  ) -> Result<u32, AllocError> {
+    var helpers = Vec<SymbolId>.new(self._alloc)
+    try helpers.pushSlice(helperAttrs)
+    const id = @cast<u32>(self.defs.len())
+    try self.defs.push(ProcMacroDef {
+      .kind = kind,
+      .name = name,
+      .crateName = crateName,
+      .helperAttrs = helpers,
+      .dylibIndex = libIdx,
+      .serverIndex = NO_PM_INDEX,
+    })
+    return .Ok(id)
+  }
+
+  /// Registers a proc-macro definition backed by piped worker subprocess `serverIdx`.
+  pub fn registerServerMacro(
+    self: &mut Self,
+    crateName: SymbolId,
+    serverIdx: u32,
+    kind: ProcMacroKind,
+    name: SymbolId,
+    helperAttrs: &[SymbolId],
+  ) -> Result<u32, AllocError> {
+    var helpers = Vec<SymbolId>.new(self._alloc)
+    try helpers.pushSlice(helperAttrs)
+    const id = @cast<u32>(self.defs.len())
+    try self.defs.push(ProcMacroDef {
+      .kind = kind,
+      .name = name,
+      .crateName = crateName,
+      .helperAttrs = helpers,
+      .dylibIndex = NO_PM_INDEX,
+      .serverIndex = serverIdx,
+    })
+    return .Ok(id)
+  }
+
+  fn parseDeclsManifest(
+    self: &mut Self,
+    interner: &mut IdentInterner,
+    crateName: SymbolId,
+    libIdx: u32,
+    manifest: &[u8],
+  ) -> Result<bool, AllocError> {
+    if (manifest.len < 8 || !text.eq(manifest[0..4], "VPMD")) {
+      return .Ok(false)
+    }
+    var pos: usize = 4
+    const count = match readU32Le(manifest, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false) },
+    }
+    for (var i: u32 = 0; i < count; i++) {
+      const kindByte = match readU8(manifest, &mut pos) {
+        .Some(v) => v,
+        .None => { return .Ok(false) },
+      }
+      const kind = match ProcMacroKind.fromByte(kindByte) {
+        .Some(k) => k,
+        .None => { return .Ok(false) },
+      }
+      const nlen = match readU32Le(manifest, &mut pos) {
+        .Some(v) => v,
+        .None => { return .Ok(false) },
+      }
+      const nbytes = match readBytesSlice(manifest, &mut pos, @cast<usize>(nlen)) {
+        .Some(sl) => sl,
+        .None => { return .Ok(false) },
+      }
+      const nameSym = try interner.intern(nbytes)
+
+      const attrCount = match readU32Le(manifest, &mut pos) {
+        .Some(v) => v,
+        .None => { return .Ok(false) },
+      }
+      var attrs = Vec<SymbolId>.new(self._alloc)
+      for (var j: u32 = 0; j < attrCount; j++) {
+        const alen = match readU32Le(manifest, &mut pos) {
+          .Some(v) => v,
+          .None => { return .Ok(false) },
+        }
+        const abytes = match readBytesSlice(manifest, &mut pos, @cast<usize>(alen)) {
+          .Some(sl) => sl,
+          .None => { return .Ok(false) },
+        }
+        const asym = try interner.intern(abytes)
+        try attrs.push(asym)
+      }
+      _ = try self.registerDylibMacro(crateName, libIdx, kind, nameSym, attrs.asSlice())
+    }
+    return .Ok(true)
+  }
+
+  /// Opens a `VPM1` shared library via `std.os.dl.DynamicLib` and loads any `VPMD` declarations.
+  pub fn loadDylib(
+    self: &mut Self,
+    interner: &mut IdentInterner,
+    crateName: SymbolId,
+    soPath: str,
+  ) -> Result<Result<u32, ProcMacroErrorKind>, AllocError> {
+    var lib = match DynamicLib.open(self._alloc, soPath, RTLD_NOW | RTLD_LOCAL) {
+      .Ok(l) => l,
+      .Err(_) => { return .Ok(.Err(ProcMacroErrorKind.LibraryOpenFailed)) },
+    }
+
+    match lib.symbol(self._alloc, "silk_pm_abi_version") {
+      .Some(verPtr) => {
+        var verFn = unsafe { @cast<*fn() -> u32>(verPtr) }
+        const ver = unsafe { verFn() }
+        if (ver != VPM_ABI_VERSION) {
+          return .Ok(.Err(ProcMacroErrorKind.CodecError))
+        }
+      },
+      .None => {},
+    }
+
+    const expandPtr = match lib.symbol(self._alloc, "silk_pm_expand") {
+      .Some(p) => p,
+      .None => { return .Ok(.Err(ProcMacroErrorKind.SymbolNotFound)) },
+    }
+    const freePtr = match lib.symbol(self._alloc, "silk_pm_free") {
+      .Some(p) => p,
+      .None => nullptr,
+    }
+    const declsPtrOpt = lib.symbol(self._alloc, "silk_pm_decls")
+    const freeBufPtrOpt = lib.symbol(self._alloc, "silk_pm_free_buf")
+
+    const pathBuf = try ByteBuf.fromStr(self._alloc, soPath)
+    const libIdx = @cast<u32>(self.libs.len())
+    try self.libs.push(LoadedProcMacroLib {
+      .crateName = crateName,
+      .path = pathBuf,
+      .lib = lib,
+      .expandFn = expandPtr,
+      .freeFn = freePtr,
+    })
+
+    match declsPtrOpt {
+      .Some(declsPtr) => {
+        var declsFn = unsafe { @cast<*fn(*const *const u8, *usize) -> i32>(declsPtr) }
+        var outPtr: *const u8 = nullptr
+        var outLen: usize = 0
+        const rc = unsafe {
+          declsFn(@cast<*const *const u8>(&mut outPtr), @cast<*usize>(&mut outLen))
+        }
+        if (rc == 0 && outPtr != nullptr && outLen > 0) {
+          var manifestSlice: &[u8] = { .ptr = outPtr, .len = outLen }
+          const parseRes = self.parseDeclsManifest(interner, crateName, libIdx, manifestSlice)
+          match freeBufPtrOpt {
+            .Some(fbPtr) => {
+              var fbFn = unsafe { @cast<*fn(*const u8, usize) -> void>(fbPtr) }
+              unsafe { fbFn(outPtr, outLen) }
+            },
+            .None => {},
+          }
+          const ok = try parseRes
+          if (!ok) {
+            return .Ok(.Err(ProcMacroErrorKind.CodecError))
+          }
+        }
+      },
+      .None => {},
+    }
+
+    return .Ok(.Ok(libIdx))
+  }
+
+  /// Spawns a persistent piped proc-macro worker subprocess using `std.proc.Command`.
+  pub fn spawnServer(
+    self: &mut Self,
+    crateName: SymbolId,
+    exePath: str,
+    args: &[str],
+  ) -> Result<Result<u32, ProcMacroErrorKind>, AllocError> {
+    var cmd = Command.new(self._alloc, exePath)
+    cmd.args(args)
+    cmd.stdinMode(Stdio.Pipe)
+    cmd.stdoutMode(Stdio.Pipe)
+    cmd.stderrMode(Stdio.Null)
+    var child = match cmd.spawn() {
+      .Ok(c) => c,
+      .Err(e) => {
+        return match e {
+          ProcError.AllocFailed => .Err(AllocError.OutOfMemory),
+          _ => .Ok(.Err(ProcMacroErrorKind.SpawnFailed)),
+        }
+      },
+    }
+    const pathBuf = try ByteBuf.fromStr(self._alloc, exePath)
+    const serverIdx = @cast<u32>(self.servers.len())
+    try self.servers.push(ProcMacroServer {
+      .crateName = crateName,
+      .exePath = pathBuf,
+      .child = child,
+      .alive = true,
+    })
+    return .Ok(.Ok(serverIdx))
+  }
+
+  /// Looks up a registered proc-macro definition by `(crateName, macroName, kind)`.
+  /// Pass `crateName = NO_SYMBOL` to match across any registered crate.
+  pub fn findMacro(
+    self: &Self,
+    crateName: SymbolId,
+    macroName: SymbolId,
+    kind: ProcMacroKind,
+  ) -> Option<u32> {
+    const ds = self.defs.asSlice()
+    for (var i: usize = 0; i < ds.len; i++) {
+      if (ds[i].kind == kind && ds[i].name == macroName) {
+        if (crateName == NO_SYMBOL || ds[i].crateName == crateName) {
+          return .Some(@cast<u32>(i))
+        }
+      }
+    }
+    return .None
+  }
+
+  /// Checks whether `attrName` is declared as a derive helper attribute on any registered `Derive` proc-macro.
+  pub fn isHelperAttribute(self: &Self, attrName: SymbolId) -> bool {
+    const ds = self.defs.asSlice()
+    for (var i: usize = 0; i < ds.len; i++) {
+      if (ds[i].kind == ProcMacroKind.Derive) {
+        const hs = ds[i].helperAttrs.asSlice()
+        for (var j: usize = 0; j < hs.len; j++) {
+          if (hs[j] == attrName) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  /// Invokes a loaded `VPM1` dylib proc-macro function.
+  pub fn invokeDylib(
+    self: &Self,
+    libIdx: u32,
+    kind: ProcMacroKind,
+    macroName: &[u8],
+    attrStream: Option<TokenStream>,
+    inputStream: TokenStream,
+    tokens: &mut TokenArena,
+    interner: &mut IdentInterner,
+  ) -> Result<ProcMacroResult, AllocError> {
+    const idx = @cast<usize>(libIdx)
+    if (idx >= self.libs.len()) {
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.MacroNotFound, "invalid proc-macro dylib index")
+    }
+    const entry = &self.libs.asSlice()[idx]
+    if (entry.expandFn == nullptr) {
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.SymbolNotFound, "missing silk_pm_expand symbol")
+    }
+
+    var attrWire = ByteBuf.new(self._alloc)
+    match attrStream {
+      .Some(as) => {
+        attrWire = try encodeTokenStream(self._alloc, tokens, interner, as)
+      },
+      .None => {},
+    }
+    const inputWire = try encodeTokenStream(self._alloc, tokens, interner, inputStream)
+
+    const expandFn = unsafe {
+      @cast<*fn(
+        u8,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        **u8,
+        *usize,
+        **u8,
+        *usize,
+      ) -> i32>(entry.expandFn)
+    }
+
+    var outPtr: *u8 = nullptr
+    var outLen: usize = 0
+    var errPtr: *u8 = nullptr
+    var errLen: usize = 0
+
+    const attrSl = attrWire.asBytes()
+    const inSl = inputWire.asBytes()
+    const rc = unsafe {
+      expandFn(
+        kind.toByte(),
+        macroName.ptr,
+        macroName.len,
+        attrSl.ptr,
+        attrSl.len,
+        inSl.ptr,
+        inSl.len,
+        @cast<**u8>(&mut outPtr),
+        @cast<*usize>(&mut outLen),
+        @cast<**u8>(&mut errPtr),
+        @cast<*usize>(&mut errLen)
+      )
+    }
+
+    if (rc != 0) {
+      var errMsg = ByteBuf.new(self._alloc)
+      var allocErr: Option<AllocError> = .None
+      if (errPtr != nullptr && errLen > 0) {
+        var errSlice: &[u8] = { .ptr = @cast<*const u8>(errPtr), .len = errLen }
+        match errMsg.pushBytes(errSlice) {
+          .Ok(_) => {},
+          .Err(e) => { allocErr = .Some(e) },
+        }
+        if (entry.freeFn != nullptr) {
+          var freeFn = unsafe { @cast<*fn(*u8, usize) -> void>(entry.freeFn) }
+          unsafe { freeFn(errPtr, errLen) }
+        }
+      } else {
+        match errMsg.pushStr("proc-macro invocation failed") {
+          .Ok(_) => {},
+          .Err(e) => { allocErr = .Some(e) },
+        }
+      }
+      if (outPtr != nullptr && entry.freeFn != nullptr) {
+        var freeFn = unsafe { @cast<*fn(*u8, usize) -> void>(entry.freeFn) }
+        unsafe { freeFn(outPtr, outLen) }
+      }
+      match allocErr {
+        .Some(e) => { return .Err(e) },
+        .None => {},
+      }
+      return .Ok(ProcMacroResult {
+        .ok = false,
+        .stream = TokenStream.empty(),
+        .errorKind = ProcMacroErrorKind.InvocationFailed,
+        .errorMessage = errMsg,
+      })
+    }
+
+    if (errPtr != nullptr && entry.freeFn != nullptr) {
+      var freeFn = unsafe { @cast<*fn(*u8, usize) -> void>(entry.freeFn) }
+      unsafe { freeFn(errPtr, errLen) }
+    }
+
+    if (outPtr == nullptr || outLen == 0) {
+      if (outPtr != nullptr && entry.freeFn != nullptr) {
+        var freeFn = unsafe { @cast<*fn(*u8, usize) -> void>(entry.freeFn) }
+        unsafe { freeFn(outPtr, outLen) }
+      }
+      return .Ok(ProcMacroResult.success(self._alloc, TokenStream.empty()))
+    }
+
+    var outSlice: &[u8] = { .ptr = @cast<*const u8>(outPtr), .len = outLen }
+    const copyRes = ByteBuf.fromSlice(self._alloc, outSlice)
+    if (entry.freeFn != nullptr) {
+      var freeFn = unsafe { @cast<*fn(*u8, usize) -> void>(entry.freeFn) }
+      unsafe { freeFn(outPtr, outLen) }
+    }
+    const outCopy = try copyRes
+
+    const decodedOpt = try decodeTokenStream(self._alloc, outCopy.asBytes(), tokens, interner)
+    return match decodedOpt {
+      .Some(st) => .Ok(ProcMacroResult.success(self._alloc, st)),
+      .None => ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.CodecError, "proc-macro dylib returned malformed PMTS TokenStream"),
+    }
+  }
+
+  /// Invokes a persistent piped worker subprocess (`VPMR`/`VPMP` protocol).
+  pub fn invokeServer(
+    self: &mut Self,
+    serverIdx: u32,
+    kind: ProcMacroKind,
+    crateName: &[u8],
+    macroName: &[u8],
+    attrStream: Option<TokenStream>,
+    inputStream: TokenStream,
+    tokens: &mut TokenArena,
+    interner: &mut IdentInterner,
+  ) -> Result<ProcMacroResult, AllocError> {
+    const idx = @cast<usize>(serverIdx)
+    if (idx >= self.servers.len()) {
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.MacroNotFound, "invalid proc-macro server index")
+    }
+    const srv = &mut self.servers.asMutSlice()[idx]
+    if (!srv.alive || srv.child.stdinFd < 0 || srv.child.stdoutFd < 0) {
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.SpawnFailed, "proc-macro worker process is not running")
+    }
+
+    var attrWire = ByteBuf.new(self._alloc)
+    match attrStream {
+      .Some(as) => {
+        attrWire = try encodeTokenStream(self._alloc, tokens, interner, as)
+      },
+      .None => {},
+    }
+    const inputWire = try encodeTokenStream(self._alloc, tokens, interner, inputStream)
+
+    const reqPayload = try encodeWorkerRequest(
+      self._alloc,
+      kind,
+      crateName,
+      macroName,
+      attrWire.asBytes(),
+      inputWire.asBytes()
+    )
+    var lenHdr: [4]u8 = {}
+    const rlen = @cast<u32>(reqPayload.len())
+    lenHdr[0] = @cast<u8>(rlen & 0xFFu32)
+    lenHdr[1] = @cast<u8>((rlen >> 8) & 0xFFu32)
+    lenHdr[2] = @cast<u8>((rlen >> 16) & 0xFFu32)
+    lenHdr[3] = @cast<u8>((rlen >> 24) & 0xFFu32)
+
+    if (!writeAllFd(srv.child.stdinFd, lenHdr[0..4]) || !writeAllFd(srv.child.stdinFd, reqPayload.asBytes())) {
+      srv.alive = false
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.InvocationFailed, "failed writing request to proc-macro worker")
+    }
+
+    var respLenHdr: [4]u8 = {}
+    if (!readExactFd(srv.child.stdoutFd, respLenHdr[0..4])) {
+      srv.alive = false
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.InvocationFailed, "proc-macro worker closed stdout before responding")
+    }
+    const respLen = @cast<u32>(respLenHdr[0])
+    | (@cast<u32>(respLenHdr[1]) << 8)
+    | (@cast<u32>(respLenHdr[2]) << 16)
+    | (@cast<u32>(respLenHdr[3]) << 24)
+    if (respLen < 9u32 || respLen > 64u32 * 1024u32 * 1024u32) {
+      srv.alive = false
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.CodecError, "invalid proc-macro worker response frame length")
+    }
+
+    var respBuf = try ByteBuf.withCapacity(self._alloc, @cast<usize>(respLen))
+    unsafe {
+      _ = try respBuf.extendUninitialized(@cast<usize>(respLen))
+    }
+    if (!readExactFd(srv.child.stdoutFd, respBuf.asMutBytes())) {
+      srv.alive = false
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.InvocationFailed, "truncated proc-macro worker response")
+    }
+
+    const resp = respBuf.asBytes()
+    if (!text.eq(resp[0..4], "VPMP")) {
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.CodecError, "bad VPMP response magic")
+    }
+    const status = resp[4]
+    var pos: usize = 5
+    const payloadLen = match readU32Le(resp, &mut pos) {
+      .Some(v) => v,
+      .None => {
+        return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.CodecError, "truncated VPMP payload length")
+      },
+    }
+    const payload = match readBytesSlice(resp, &mut pos, @cast<usize>(payloadLen)) {
+      .Some(sl) => sl,
+      .None => {
+        return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.CodecError, "truncated VPMP payload bytes")
+      },
+    }
+
+    if (status != 0u8) {
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.InvocationFailed, payload)
+    }
+
+    const decodedOpt = try decodeTokenStream(self._alloc, payload, tokens, interner)
+    return match decodedOpt {
+      .Some(st) => .Ok(ProcMacroResult.success(self._alloc, st)),
+      .None => ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.CodecError, "malformed PMTS stream in VPMP worker response"),
+    }
+  }
+
+  /// Invokes a registered [`ProcMacroDef`] by index `defIdx`.
+  pub fn expandByDef(
+    self: &mut Self,
+    defIdx: u32,
+    attrStream: Option<TokenStream>,
+    inputStream: TokenStream,
+    tokens: &mut TokenArena,
+    interner: &mut IdentInterner,
+  ) -> Result<ProcMacroResult, AllocError> {
+    const idx = @cast<usize>(defIdx)
+    if (idx >= self.defs.len()) {
+      return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.MacroNotFound, "unknown proc-macro definition")
+    }
+    const kind = self.defs.asSlice()[idx].kind
+    const nameSym = self.defs.asSlice()[idx].name
+    const crateSym = self.defs.asSlice()[idx].crateName
+    const dylibIndex = self.defs.asSlice()[idx].dylibIndex
+    const serverIndex = self.defs.asSlice()[idx].serverIndex
+    const nameCopy = try ByteBuf.fromSlice(self._alloc, interner.resolve(nameSym))
+    const crateCopy = try ByteBuf.fromSlice(self._alloc, interner.resolve(crateSym))
+
+    if (dylibIndex != NO_PM_INDEX) {
+      return self.invokeDylib(dylibIndex, kind, nameCopy.asBytes(), attrStream, inputStream, tokens, interner)
+    }
+    if (serverIndex != NO_PM_INDEX) {
+      return self.invokeServer(serverIndex, kind, crateCopy.asBytes(), nameCopy.asBytes(), attrStream, inputStream, tokens, interner)
+    }
+    return ProcMacroResult.failure(self._alloc, ProcMacroErrorKind.MacroNotFound, "proc-macro definition has no backing dylib or server")
+  }
+
+  /// Cleanly closes stdin and waits for all worker subprocesses.
+  pub fn shutdownServers(self: &mut Self) {
+    const srvs = self.servers.asMutSlice()
+    for (var i: usize = 0; i < srvs.len; i++) {
+      if (srvs[i].alive) {
+        srvs[i].child.closeStdin()
+        _ = srvs[i].child.wait()
+        srvs[i].alive = false
+      }
+    }
+  }
+}
+
+/// Fallback expansion for `rustc`-compiled `--crate-type proc-macro` `.so` libraries via
+/// `RUSTC_BOOTSTRAP=1 rustc -Zunpretty=expanded`, returning expanded Rust source text.
+pub fn expandRustcProcMacroToSource(
+  a: AllocRef,
+  rustcExe: str,
+  crateName: &[u8],
+  soPath: str,
+  edition: str,
+  kind: ProcMacroKind,
+  macroName: &[u8],
+  attrSource: &[u8],
+  inputSource: &[u8],
+  isExprPos: bool,
+) -> Result<Result<ByteBuf, ProcMacroErrorKind>, AllocError> {
+  var tmpDir = match fs.createTempDir(a, "silk_pm_rustc_") {
+    .Ok(d) => d,
+    .Err(_) => { return .Ok(.Err(ProcMacroErrorKind.SpawnFailed)) },
+  }
+  var rsPath = match fs.joinPath(a, tmpDir.asStr(), "expand.rs") {
+    .Ok(p) => p,
+    .Err(_) => {
+      _ = fs.removeDirAll(a, tmpDir.asStr())
+      return .Ok(.Err(ProcMacroErrorKind.AllocFailed))
+    },
+  }
+
+  var src = ByteBuf.new(a)
+  try src.pushStr("#![allow(unused)]\nextern crate ")
+  try src.pushBytes(crateName)
+  try src.pushStr(";\n")
+
+  if (kind == ProcMacroKind.Bang) {
+    if (isExprPos) {
+      try src.pushStr("fn _silk_pm_expr_wrap() {\n  let _ = ")
+      try src.pushBytes(crateName)
+      try src.pushStr("::")
+      try src.pushBytes(macroName)
+      try src.pushStr("!(")
+      try src.pushBytes(inputSource)
+      try src.pushStr(");\n}\n")
+    } else {
+      try src.pushBytes(crateName)
+      try src.pushStr("::")
+      try src.pushBytes(macroName)
+      try src.pushStr("!(")
+      try src.pushBytes(inputSource)
+      try src.pushStr(");\n")
+    }
+  } else if (kind == ProcMacroKind.Derive) {
+    try src.pushStr("#[derive(")
+    try src.pushBytes(crateName)
+    try src.pushStr("::")
+    try src.pushBytes(macroName)
+    try src.pushStr(")]\n")
+    try src.pushBytes(inputSource)
+    try src.push('\n')
+  } else {
+    try src.pushStr("#[")
+    try src.pushBytes(crateName)
+    try src.pushStr("::")
+    try src.pushBytes(macroName)
+    if (attrSource.len > 0) {
+      try src.push('(')
+      try src.pushBytes(attrSource)
+      try src.push(')')
+    }
+    try src.pushStr("]\n")
+    try src.pushBytes(inputSource)
+    try src.push('\n')
+  }
+
+  match fs.writeFile(a, rsPath.asStr(), src.asBytes()) {
+    .Ok(_) => {},
+    .Err(_) => {
+      _ = fs.removeDirAll(a, tmpDir.asStr())
+      return .Ok(.Err(ProcMacroErrorKind.SpawnFailed))
+    },
+  }
+
+  var externArg = ByteBuf.new(a)
+  try externArg.pushBytes(crateName)
+  try externArg.push('=')
+  try externArg.pushStr(soPath)
+
+  var cmd = Command.new(a, rustcExe)
+  cmd.env("RUSTC_BOOTSTRAP", "1")
+  cmd.arg("--edition")
+  cmd.arg(edition)
+  cmd.arg("--crate-type")
+  cmd.arg("lib")
+  cmd.arg("--extern")
+  cmd.arg(externArg.asStr())
+  cmd.arg("-Zunpretty=expanded")
+  cmd.arg(rsPath.asStr())
+  cmd.stderrMode(Stdio.Null)
+
+  var out = match cmd.output() {
+    .Ok(o) => o,
+    .Err(_) => {
+      _ = fs.removeDirAll(a, tmpDir.asStr())
+      return .Ok(.Err(ProcMacroErrorKind.SpawnFailed))
+    },
+  }
+  _ = fs.removeDirAll(a, tmpDir.asStr())
+  if (out.code != 0) {
+    return .Ok(.Err(ProcMacroErrorKind.InvocationFailed))
+  }
+
+  // Strip the `#![feature(prelude_import)]` / `#[prelude_import]` / `extern crate` preamble
+  var raw = out.stdout.asBytes()
+  var filtered = ByteBuf.new(a)
+  var lineStart: usize = 0
+  var skipNextUse = false
+  for (var i: usize = 0; i <= raw.len; i++) {
+    if (i == raw.len || raw[i] == '\n') {
+      const line = raw[lineStart..i]
+      var skip = false
+      if (text.startsWith(line, "#![feature(prelude_import)]")
+        || text.startsWith(line, "#![no_std]")
+        || text.startsWith(line, "extern crate std;")
+        || text.startsWith(line, "#![allow(unused)]")) {
+        skip = true
+      } else if (text.startsWith(line, "#[prelude_import]")) {
+        skip = true
+        skipNextUse = true
+      } else if (skipNextUse && text.startsWith(line, "use ::std::prelude::")) {
+        skip = true
+        skipNextUse = false
+      } else if (text.startsWith(line, "extern crate ")) {
+        skip = true
+      }
+      if (!skip) {
+        try filtered.pushBytes(line)
+        if (i < raw.len) {
+          try filtered.push('\n')
+        }
+      }
+      lineStart = i + 1
+    }
+  }
+  return .Ok(.Ok(filtered))
+}
+
+/// Emits a [`Diag`] into `diags` when a proc-macro fails.
+pub fn emitProcMacroDiag(
+  a: AllocRef,
+  diags: &mut DiagBag,
+  span: Span,
+  msg: &[u8],
+) -> Result<bool, AllocError> {
+  var d = try Diag.create(a, DiagLevel.Error, DiagCode.MacroExpansionError, span, msg)
+  return diags.emit(d)
+}
+
+// ============================================================================
+// Comprehensive unit tests
+// ============================================================================
+static if (Build.isTest) {
+  fn buildSampleProcStream(
+    ta: &mut TokenArena,
+    interner: &mut IdentInterner,
+    sp: Span,
+  ) -> TokenStream {
+    const symFn = interner.wk.kwFn
+    const symGreet = expectOk(interner.internStr("greet"))
+    const symRawType = expectOk(interner.internStr("type"))
+    const symLtA = expectOk(interner.internStr("a"))
+    const symMsg = expectOk(ta.pushData("hello\n\"world\""))
+    const symIntData = expectOk(ta.pushData("42"))
+
+    _ = expectOk(ta.pushToken(Token.keyword(KeywordKind.KwFn, symFn, sp)))
+    _ = expectOk(ta.pushToken(Token.ident(symGreet, false, sp)))
+    _ = expectOk(ta.pushToken(Token.simple(TokenKind.OpenParen, sp)))
+    _ = expectOk(ta.pushToken(Token.lifetime(symLtA, false, sp)))
+    _ = expectOk(ta.pushToken(Token.ident(symRawType, true, sp)))
+    _ = expectOk(ta.pushToken(Token.simple(TokenKind.Colon, sp)))
+    _ = expectOk(ta.pushToken(Token.literal(TokenKind.IntLit, interner.wk.primU32, symIntData, 2, sp)))
+    _ = expectOk(ta.pushToken(Token.simple(TokenKind.CloseParen, sp)))
+    _ = expectOk(ta.pushToken(Token.simple(TokenKind.OpenBrace, sp)))
+    _ = expectOk(ta.pushToken(Token.literal(TokenKind.StrLit, NO_SYMBOL, symMsg, 13, sp)))
+    _ = expectOk(ta.pushToken(Token.simple(TokenKind.CloseBrace, sp)))
+
+    return expectSome(expectOk(ta.buildStream(0, 11)))
+  }
+}
+
+test "proc_macro PMTS TokenStream serialization/deserialization round-trip and malformed inputs" {
+  var a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var ta = TokenArena.new(a)
+  var sp = Span.new(0, 10, 20)
+
+  var orig = buildSampleProcStream(&mut ta, &mut interner, sp)
+  var combinedRoots = Vec<TtId>.new(a)
+  {
+    const origNodes = ta.streamNodes(orig)
+    expectEqual(origNodes.len, 4usize)
+    _ = expectOk(combinedRoots.pushSlice(origNodes))
+  }
+
+  // Append an extra DelimKind.None group wrapping `wrapped_sym`
+  var symWrap = expectOk(interner.internStr("wrapped_sym"))
+  var tokWrap = expectOk(ta.pushToken(Token.ident(symWrap, false, sp)))
+  var leafWrap = expectOk(ta.pushLeaf(tokWrap))
+  var invKids: [1]TtId = { leafWrap }
+  var invGrp = expectOk(ta.pushGroup(DelimKind.None, NO_TT, NO_TT, invKids[0..1], sp))
+  _ = expectOk(combinedRoots.push(invGrp))
+  var fullStream = expectOk(ta.makeStream(combinedRoots.asSlice()))
+
+  var encoded = expectOk(encodeTokenStream(a, &ta, &interner, fullStream))
+  expectTrue(encoded.len() > 16usize)
+  expectStrEqual(encoded.asBytes()[0..4], "PMTS")
+
+  // Decode into a completely fresh TokenArena + IdentInterner
+  var interner2 = expectOk(IdentInterner.new(a))
+  var ta2 = TokenArena.new(a)
+  var decoded = expectSome(expectOk(decodeTokenStream(a, encoded.asBytes(), &mut ta2, &mut interner2)))
+
+  // Re-render both streams and verify exact equality
+  var r1 = expectOk(renderTokenStream(a, &ta, &interner, Option<&SourceMap>.None, fullStream))
+  var r2 = expectOk(renderTokenStream(a, &ta2, &interner2, Option<&SourceMap>.None, decoded))
+  expectStrEqual(r1.asStr(), r2.asStr())
+  expectStrEqual(
+    r1.asStr(),
+    "fn greet('a r#type: 42u32) {\"hello\\n\\\"world\\\"\"} wrapped_sym"
+  )
+
+  // Verify DelimKind.None survived round-trip
+  var dNodes = ta2.streamNodes(decoded)
+  expectEqual(dNodes.len, 5usize)
+  const lastNode = ta2.nodes.asSlice()[@cast<usize>(dNodes[4])]
+  expectEqual(lastNode.kind, TtKind.Delimited)
+  expectEqual(lastNode.delim, DelimKind.None)
+
+  // Malformed / truncated wire inputs return .None without crashing or leaking
+  expectNone(expectOk(decodeTokenStream(a, "BAD!", &mut ta2, &mut interner2)))
+  expectNone(expectOk(decodeTokenStream(a, encoded.asBytes()[0..14], &mut ta2, &mut interner2)))
+}
+
+test "proc_macro renderTokenStream spacing, glued punctuators, and raw string escaping" {
+  var a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var ta = TokenArena.new(a)
+  var sp = Span.new(0, 0, 1)
+
+  var symStd = interner.wk.symStd
+  var symVec = interner.wk.typeVec
+  var symRawStr = expectOk(ta.pushData("has \"# quote"))
+
+  var t0 = expectOk(ta.pushToken(Token.ident(symStd, false, sp)))
+  var c1Tok = Token {
+    .kind = TokenKind.Colon,
+    .flags = TOK_FLAG_GLUED,
+    .sym = NO_SYMBOL,
+    .suffix = NO_SYMBOL,
+    .dataStart = 0,
+    .dataLen = 0,
+    .span = sp,
+  }
+  var t1 = expectOk(ta.pushToken(c1Tok))
+  var t2 = expectOk(ta.pushToken(Token.simple(TokenKind.Colon, sp)))
+  var t3 = expectOk(ta.pushToken(Token.ident(symVec, false, sp)))
+  var t4 = expectOk(ta.pushToken(Token.simple(TokenKind.Lt, sp)))
+  var t5 = expectOk(ta.pushToken(Token.simple(TokenKind.Lt, sp)))
+  var t6 = expectOk(ta.pushToken(Token.ident(interner.wk.primU8, false, sp)))
+  var t7 = expectOk(ta.pushToken(Token.simple(TokenKind.Gt, sp)))
+  var t8 = expectOk(ta.pushToken(Token.simple(TokenKind.Gt, sp)))
+  var t9 = expectOk(ta.pushToken(Token.literal(TokenKind.RawStrLit, NO_SYMBOL, symRawStr, 12, sp)))
+
+  var ids: [10]TtId = {
+    expectOk(ta.pushLeaf(t0)),
+    expectOk(ta.pushLeaf(t1)),
+    expectOk(ta.pushLeaf(t2)),
+    expectOk(ta.pushLeaf(t3)),
+    expectOk(ta.pushLeaf(t4)),
+    expectOk(ta.pushLeaf(t5)),
+    expectOk(ta.pushLeaf(t6)),
+    expectOk(ta.pushLeaf(t7)),
+    expectOk(ta.pushLeaf(t8)),
+    expectOk(ta.pushLeaf(t9)),
+  }
+  var st = expectOk(ta.makeStream(ids[0..10]))
+  var rendered = expectOk(renderTokenStream(a, &ta, &interner, Option<&SourceMap>.None, st))
+  // Glued `:` + `:` renders `::`; non-glued `<` + `<` and `>` + `>` get separated so they don't fuse!
+  // Raw string containing `"#` automatically upgrades to `r##"..."##`.
+  expectStrEqual(rendered.asStr(), "std::Vec< <u8> >r##\"has \"# quote\"##")
+}
+
+test "proc_macro VPM1 C-ABI dylib bridge (compile + dlopen + VPMD manifest + bang/derive/attr invoke)" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var cPath = expectOk(td.join("test_pm.c"))
+  var soPath = expectOk(td.join("libtest_pm.so"))
+
+  // Build a real C shared library implementing VPM1 ABI (`silk_pm_abi_version`, `silk_pm_decls`, `silk_pm_expand`, `silk_pm_free`)
+  var cSrc = ByteBuf.new(a)
+  _ = expectOk(cSrc.pushStr("#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"))
+  _ = expectOk(cSrc.pushStr("uint32_t silk_pm_abi_version(void) { return 1; }\n"))
+  _ = expectOk(cSrc.pushStr("static const uint8_t MANIFEST[] = {\n"))
+  _ = expectOk(cSrc.pushStr("  'V','P','M','D', 3,0,0,0,\n"))
+  _ = expectOk(cSrc.pushStr("  0, 7,0,0,0, 'e','c','h','o','_','p','m', 0,0,0,0,\n"))
+  _ = expectOk(cSrc.pushStr("  1, 8,0,0,0, 'M','y','D','e','r','i','v','e', 1,0,0,0, 9,0,0,0, 'm','y','_','h','e','l','p','e','r',\n"))
+  _ = expectOk(cSrc.pushStr("  2, 7,0,0,0, 'm','y','_','a','t','t','r', 0,0,0,0\n};\n"))
+  _ = expectOk(cSrc.pushStr("int32_t silk_pm_decls(const uint8_t **out_ptr, size_t *out_len) { *out_ptr = MANIFEST; *out_len = sizeof(MANIFEST); return 0; }\n"))
+  _ = expectOk(cSrc.pushStr("int32_t silk_pm_expand(uint8_t kind, const uint8_t *name_ptr, size_t name_len, const uint8_t *attr_ptr, size_t attr_len, const uint8_t *in_ptr, size_t in_len, uint8_t **out_ptr, size_t *out_len, uint8_t **err_ptr, size_t *err_len) {\n"))
+  _ = expectOk(cSrc.pushStr("  (void)kind; (void)attr_ptr;\n"))
+  _ = expectOk(cSrc.pushStr("  if (name_len == 7 && memcmp(name_ptr, \"my_attr\", 7) == 0 && attr_len == 0) {\n"))
+  _ = expectOk(cSrc.pushStr("    const char *msg = \"my_attr failed on empty attr\";\n"))
+  _ = expectOk(cSrc.pushStr("    *err_len = strlen(msg); *err_ptr = (uint8_t *)malloc(*err_len); memcpy(*err_ptr, msg, *err_len); return 1;\n"))
+  _ = expectOk(cSrc.pushStr("  }\n"))
+  _ = expectOk(cSrc.pushStr("  *out_len = in_len; *out_ptr = (uint8_t *)malloc(in_len > 0 ? in_len : 1);\n"))
+  _ = expectOk(cSrc.pushStr("  if (in_len > 0) memcpy(*out_ptr, in_ptr, in_len);\n"))
+  _ = expectOk(cSrc.pushStr("  return 0;\n}\n"))
+  _ = expectOk(cSrc.pushStr("void silk_pm_free(uint8_t *ptr, size_t len) { (void)len; free(ptr); }\n"))
+
+  _ = expectOk(fs.writeFile(a, cPath.asStr(), cSrc.asBytes()))
+  _ = expectOk(compileCProcMacroDylib(a, cPath.asStr(), soPath.asStr()))
+
+  var interner = expectOk(IdentInterner.new(a))
+  var host = ProcMacroHost.new(a)
+  var crateSym = expectOk(interner.internStr("test_pm"))
+  var libRes = expectOk(host.loadDylib(&mut interner, crateSym, soPath.asStr()))
+  var libIdx = expectOk(libRes)
+  expectEqual(libIdx, 0u32)
+  expectEqual(host.defs.len(), 3usize)
+
+  var helperSym = expectOk(interner.internStr("my_helper"))
+  var otherSym = expectOk(interner.internStr("not_a_helper"))
+  expectTrue(host.isHelperAttribute(helperSym))
+  expectFalse(host.isHelperAttribute(otherSym))
+
+  var echoSym = expectOk(interner.internStr("echo_pm"))
+  var deriveSym = expectOk(interner.internStr("MyDerive"))
+  var attrSym = expectOk(interner.internStr("my_attr"))
+
+  var defEcho = expectSome(host.findMacro(crateSym, echoSym, ProcMacroKind.Bang))
+  var defDerive = expectSome(host.findMacro(NO_SYMBOL, deriveSym, ProcMacroKind.Derive))
+  var defAttr = expectSome(host.findMacro(crateSym, attrSym, ProcMacroKind.Attribute))
+  _ = defDerive
+
+  var ta = TokenArena.new(a)
+  var sp = Span.new(0, 0, 5)
+  var inStream = buildSampleProcStream(&mut ta, &mut interner, sp)
+
+  var resOk = expectOk(host.expandByDef(defEcho, .None, inStream, &mut ta, &mut interner))
+  expectTrue(resOk.ok)
+  var rOrig = expectOk(renderTokenStream(a, &ta, &interner, Option<&SourceMap>.None, inStream))
+  var rOut = expectOk(renderTokenStream(a, &ta, &interner, Option<&SourceMap>.None, resOk.stream))
+  expectStrEqual(rOut.asStr(), rOrig.asStr())
+
+  // Error propagation from dylib (`my_attr` with empty attr)
+  var resErr = expectOk(host.expandByDef(defAttr, .None, inStream, &mut ta, &mut interner))
+  expectFalse(resErr.ok)
+  expectEqual(resErr.errorKind, ProcMacroErrorKind.InvocationFailed)
+  expectStrEqual(resErr.errorMessage.asStr(), "my_attr failed on empty attr")
+
+  // Diagnostics helper
+  var diags = DiagBag.new(a)
+  _ = expectOk(emitProcMacroDiag(a, &mut diags, sp, resErr.errorMessage.asBytes()))
+  expectTrue(diags.hasErrors())
+}
+
+test "proc_macro persistent piped subprocess bridge (VPMR/VPMP protocol)" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var workerSrc = expectOk(td.join("pm_worker.c"))
+  var workerExe = expectOk(td.join("pm_worker"))
+
+  // Minimal C worker speaking the length-prefixed VPMR/VPMP protocol
+  var wSrc = ByteBuf.new(a)
+  _ = expectOk(wSrc.pushStr("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"))
+  _ = expectOk(wSrc.pushStr("static uint32_t ru32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }\n"))
+  _ = expectOk(wSrc.pushStr("static void wu32(uint8_t *p, uint32_t v) { p[0]=v&255; p[1]=(v>>8)&255; p[2]=(v>>16)&255; p[3]=(v>>24)&255; }\n"))
+  _ = expectOk(wSrc.pushStr("int main(void) {\n  uint8_t hdr[4];\n  while (fread(hdr, 1, 4, stdin) == 4) {\n"))
+  _ = expectOk(wSrc.pushStr("    uint32_t n = ru32(hdr); uint8_t *req = (uint8_t*)malloc(n);\n"))
+  _ = expectOk(wSrc.pushStr("    if (fread(req, 1, n, stdin) != n) { free(req); break; }\n"))
+  _ = expectOk(wSrc.pushStr("    size_t pos = 5;\n"))
+  _ = expectOk(wSrc.pushStr("    uint32_t clen = ru32(req + pos); pos += 4 + clen;\n"))
+  _ = expectOk(wSrc.pushStr("    uint32_t mlen = ru32(req + pos); const uint8_t *mname = req + pos + 4; pos += 4 + mlen;\n"))
+  _ = expectOk(wSrc.pushStr("    uint32_t alen = ru32(req + pos); pos += 4 + alen;\n"))
+  _ = expectOk(wSrc.pushStr("    uint32_t ilen = ru32(req + pos); const uint8_t *iwire = req + pos + 4;\n"))
+  _ = expectOk(wSrc.pushStr("    uint8_t status = 0; const uint8_t *pay = iwire; uint32_t plen = ilen;\n"))
+  _ = expectOk(wSrc.pushStr("    const char *err = \"worker panic\";\n"))
+  _ = expectOk(wSrc.pushStr("    if (mlen == 10 && memcmp(mname, \"fail_macro\", 10) == 0) { status = 1; pay = (const uint8_t*)err; plen = 12; }\n"))
+  _ = expectOk(wSrc.pushStr("    uint32_t rlen = 9 + plen; uint8_t rh[4]; wu32(rh, rlen); fwrite(rh, 1, 4, stdout);\n"))
+  _ = expectOk(wSrc.pushStr("    uint8_t pfx[9] = {'V','P','M','P', status, 0,0,0,0}; wu32(pfx + 5, plen);\n"))
+  _ = expectOk(wSrc.pushStr("    fwrite(pfx, 1, 9, stdout); if (plen > 0) fwrite(pay, 1, plen, stdout); fflush(stdout); free(req);\n"))
+  _ = expectOk(wSrc.pushStr("  }\n  return 0;\n}\n"))
+
+  _ = expectOk(fs.writeFile(a, workerSrc.asStr(), wSrc.asBytes()))
+  var ccCmd = Command.new(a, "cc")
+  ccCmd.arg("-O2")
+  ccCmd.arg(workerSrc.asStr())
+  ccCmd.arg("-o")
+  ccCmd.arg(workerExe.asStr())
+  var ccSt = expectOk(ccCmd.status())
+  expectTrue(ccSt.ok())
+
+  var interner = expectOk(IdentInterner.new(a))
+  var host = ProcMacroHost.new(a)
+  var crateSym = expectOk(interner.internStr("worker_crate"))
+
+  var emptyArgs: [0]str = {}
+  var srvIdx = expectOk(expectOk(host.spawnServer(crateSym, workerExe.asStr(), emptyArgs[0..0])))
+  var okSym = expectOk(interner.internStr("worker_echo"))
+  var failSym = expectOk(interner.internStr("fail_macro"))
+  var emptyHelpers: [0]SymbolId = {}
+  var defEcho = expectOk(host.registerServerMacro(crateSym, srvIdx, ProcMacroKind.Bang, okSym, emptyHelpers[0..0]))
+  var defFail = expectOk(host.registerServerMacro(crateSym, srvIdx, ProcMacroKind.Attribute, failSym, emptyHelpers[0..0]))
+
+  var ta = TokenArena.new(a)
+  var sp = Span.new(0, 0, 4)
+  var inStream = buildSampleProcStream(&mut ta, &mut interner, sp)
+
+  var r1 = expectOk(host.expandByDef(defEcho, .None, inStream, &mut ta, &mut interner))
+  expectTrue(r1.ok)
+  var sOrig = expectOk(renderTokenStream(a, &ta, &interner, Option<&SourceMap>.None, inStream))
+  var sOut = expectOk(renderTokenStream(a, &ta, &interner, Option<&SourceMap>.None, r1.stream))
+  expectStrEqual(sOut.asStr(), sOrig.asStr())
+
+  var r2 = expectOk(host.expandByDef(defFail, .Some(inStream), inStream, &mut ta, &mut interner))
+  expectFalse(r2.ok)
+  expectEqual(r2.errorKind, ProcMacroErrorKind.InvocationFailed)
+  expectStrEqual(r2.errorMessage.asStr(), "worker panic")
+
+  host.shutdownServers()
+}
+
+test "proc_macro renders multi-char glued ops, tuple index, byte-str escapes, and block doc comments" {
+  var a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var ta = TokenArena.new(a)
+  var sp = Span.new(0, 0, 1)
+
+  var symA = expectOk(interner.internStr("a"))
+  var symB = expectOk(interner.internStr("b"))
+  var symT = expectOk(interner.internStr("t"))
+  var bOff = expectOk(ta.pushData("\xFF"))
+  var zOff = expectOk(ta.pushData("0"))
+  var docOff = expectOk(ta.pushData(" hi "))
+
+  var tA = expectOk(ta.pushToken(Token.ident(symA, false, sp)))
+  var tAndAnd = expectOk(ta.pushToken(Token {
+    .kind = TokenKind.AndAnd,
+    .flags = TOK_FLAG_GLUED,
+    .sym = NO_SYMBOL,
+    .suffix = NO_SYMBOL,
+    .dataStart = 0,
+    .dataLen = 0,
+    .span = sp,
+  }))
+  var tB = expectOk(ta.pushToken(Token {
+    .kind = TokenKind.Ident,
+    .flags = TOK_FLAG_LEADING_WS,
+    .sym = symB,
+    .suffix = NO_SYMBOL,
+    .dataStart = 0,
+    .dataLen = 0,
+    .span = sp,
+  }))
+  var tSemi = expectOk(ta.pushToken(Token.simple(TokenKind.Semi, sp)))
+  var tT = expectOk(ta.pushToken(Token.ident(symT, false, sp)))
+  var tDot = expectOk(ta.pushToken(Token.simple(TokenKind.Dot, sp)))
+  var tZero = expectOk(ta.pushToken(Token.literal(TokenKind.IntLit, NO_SYMBOL, zOff, 1, sp)))
+  var tSemi2 = expectOk(ta.pushToken(Token.simple(TokenKind.Semi, sp)))
+  var tByteStr = expectOk(ta.pushToken(Token.literal(TokenKind.ByteStrLit, NO_SYMBOL, bOff, 1, sp)))
+  var tDoc = expectOk(ta.pushToken(Token {
+    .kind = TokenKind.DocComment,
+    .flags = TOK_FLAG_BLOCK_DOC | TOK_FLAG_LEADING_WS,
+    .sym = NO_SYMBOL,
+    .suffix = NO_SYMBOL,
+    .dataStart = docOff,
+    .dataLen = 4,
+    .span = sp,
+  }))
+
+  var ids: [10]TtId = {
+    expectOk(ta.pushLeaf(tA)),
+    expectOk(ta.pushLeaf(tAndAnd)),
+    expectOk(ta.pushLeaf(tB)),
+    expectOk(ta.pushLeaf(tSemi)),
+    expectOk(ta.pushLeaf(tT)),
+    expectOk(ta.pushLeaf(tDot)),
+    expectOk(ta.pushLeaf(tZero)),
+    expectOk(ta.pushLeaf(tSemi2)),
+    expectOk(ta.pushLeaf(tByteStr)),
+    expectOk(ta.pushLeaf(tDoc)),
+  }
+  var st = expectOk(ta.makeStream(ids[0..10]))
+  var rendered = expectOk(renderTokenStream(a, &ta, &interner, Option<&SourceMap>.None, st))
+  expectStrEqual(rendered.asStr(), "a&& b; t.0; b\"\\xff\" /** hi */")
+}
+
+test "proc_macro compileRustProcMacroCrate and expandRustcProcMacroToSource integration" {
+  var a = testAlloc()
+  var rustcExe: str = "/opt/cargo/bin/rustc"
+  var hasRustc = fs.exists(a, rustcExe)
+  if (!hasRustc) {
+    rustcExe = "rustc"
+    var probe = Command.new(a, rustcExe)
+    probe.arg("--version")
+    probe.stdoutMode(Stdio.Null)
+    probe.stderrMode(Stdio.Null)
+    match probe.status() {
+      .Ok(st) => { hasRustc = st.ok() },
+      .Err(_) => { hasRustc = false },
+    }
+  }
+  if (!hasRustc) {
+    return
+  }
+  var td = expectOk(tempDir())
+  var rsPath = expectOk(td.join("my_pm.rs"))
+  var soPath = expectOk(td.join("libmy_pm.so"))
+
+  var pmSrc = ByteBuf.new(a)
+  _ = expectOk(pmSrc.pushStr("extern crate proc_macro;\nuse proc_macro::TokenStream;\n"))
+  _ = expectOk(pmSrc.pushStr("#[proc_macro]\npub fn make_answer(_input: TokenStream) -> TokenStream { \"pub fn answer() -> u32 { 42 }\".parse().unwrap() }\n"))
+  _ = expectOk(pmSrc.pushStr("#[proc_macro_derive(Hello)]\npub fn derive_hello(_input: TokenStream) -> TokenStream { \"impl Foo { pub fn hello() -> u32 { 7 } }\".parse().unwrap() }\n"))
+
+  _ = expectOk(fs.writeFile(a, rsPath.asStr(), pmSrc.asBytes()))
+  _ = expectOk(compileRustProcMacroCrate(a, rustcExe, rsPath.asStr(), soPath.asStr(), "proc-macro", "2021"))
+
+  var bangOut = expectOk(expectOk(expandRustcProcMacroToSource(
+    a,
+    rustcExe,
+    "my_pm",
+    soPath.asStr(),
+    "2021",
+    ProcMacroKind.Bang,
+    "make_answer",
+    "",
+    "",
+    false
+    )))
+  _ = expectSome(text.findStr(bangOut.asBytes(), "pub fn answer()", 0))
+
+  var deriveOut = expectOk(expectOk(expandRustcProcMacroToSource(
+    a,
+    rustcExe,
+    "my_pm",
+    soPath.asStr(),
+    "2021",
+    ProcMacroKind.Derive,
+    "Hello",
+    "",
+    "struct Foo;",
+    false
+    )))
+  _ = expectSome(text.findStr(deriveOut.asBytes(), "pub fn hello()", 0))
+}

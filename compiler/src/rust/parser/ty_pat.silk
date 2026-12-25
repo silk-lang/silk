@@ -1,0 +1,2802 @@
+//! Rust 2015–2024 Parser core, cursor/splitting, paths, generics, attributes, visibility, types, and patterns (`rust.parser.ty_pat`).
+import rust.ast {
+  AttrId,
+  AttrStyle,
+  Attribute,
+  AstArena,
+  BindingMode,
+  ExprId,
+  ExprKind,
+  ExprNode,
+  FieldPat,
+  FieldPatId,
+  GenericArg,
+  GenericArgId,
+  GenericArgKind,
+  GenericParam,
+  GenericParamId,
+  GenericParamKind,
+  GenericParams,
+  GenericParamsId,
+  IdRange,
+  ItemId,
+  Lit,
+  LitKind,
+  MacroCall,
+  Mutability,
+  NO_ID,
+  Param,
+  ParamId,
+  PatId,
+  PatKind,
+  PatNode,
+  Path,
+  PathId,
+  PathSeg,
+  PathSegId,
+  Safety,
+  TraitBound,
+  TraitBoundId,
+  TraitBoundKind,
+  TraitBoundModifier,
+  TyAstId,
+  TyAstKind,
+  TyAstNode,
+  UnOp,
+  VisKind,
+  Visibility,
+  WherePred,
+  WherePredId,
+  WherePredKind,
+}
+import rust.diag { DiagBag, DiagCode }
+import rust.lexer as lexer
+import rust.span { IdentInterner, NO_SYMBOL, Span, SymbolId, WellKnownSymbols }
+import rust.token {
+  DelimKind,
+  TOK_FLAG_INNER_DOC,
+  Token,
+  TokenArena,
+  TokenKind,
+  TokenStream,
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text.utf8 as utf8
+test import std.testing {
+  expectEqual,
+  expectFalse,
+  expectOk,
+  expectTrue,
+  testAlloc,
+}
+
+/// Fixed 4-slot LIFO pushback buffer for splitting glued punctuators (`>>`, `>>=`, `&&`, `||`, `.0.1`).
+pub struct PendingTokens {
+  pub t0: Token,
+  pub t1: Token,
+  pub t2: Token,
+  pub t3: Token,
+  pub len: u8,
+}
+
+/// Saved parser state for speculative lookahead and backtracking.
+pub struct ParserCheckpoint {
+  pub pos: usize,
+  pub pending: PendingTokens,
+  pub errorCount: u32,
+  pub diagLen: usize,
+}
+
+/// Result of capturing a balanced `( ... )` / `[ ... ]` / `{ ... }` group as a [`TokenStream`].
+pub struct CapturedGroup {
+  pub delim: DelimKind,
+  pub stream: TokenStream,
+  pub span: Span,
+  pub bodyStartIdx: usize,
+  pub bodyEndIdx: usize,
+}
+
+/// Path parsing context controlling `<...>` generic argument parsing.
+pub const PATH_TYPE: u8 = 0 // `<...>` and `::<...>` allowed
+pub const PATH_EXPR: u8 = 1 // only `::<...>` allowed
+pub const PATH_SIMPLE: u8 = 2 // no `<...>` or `Fn(...)` args allowed
+/// Core recursive-descent + Pratt Rust parser state.
+pub struct Parser {
+  pub alloc: AllocRef,
+  pub tokensPtr: *const Token,
+  pub tokensLen: usize,
+  pub arenaTokBase: u32,
+  pub pos: usize,
+  pub pending: PendingTokens,
+  pub tokenArena: *TokenArena,
+  pub ast: *AstArena,
+  pub interner: *IdentInterner,
+  pub diags: *DiagBag,
+  pub editionYear: u32,
+  pub allowStructLit: bool,
+  pub allowConstBlock: bool,
+  pub stopBinaryAfterBlock: bool,
+  pub errorCount: u32,
+  pub panicRecover: bool,
+  pub hooksRaw: *const void,
+}
+
+/// Cross-submodule dispatch hooks so `ty_pat` and `expr` stay strictly acyclic.
+pub struct RustParserHooks {
+  pub parseExpr: *fn(&mut Parser) -> Result<ExprId, AllocError>,
+  pub parseBlock: *fn(&mut Parser) -> Result<ExprId, AllocError>,
+  pub parseItem: *fn(&mut Parser) -> Result<Option<ItemId>, AllocError>,
+}
+
+// Forward declarations for mutually recursive parser entry points
+fn parseFallbackExpr(p: &mut Parser) -> Result<ExprId, AllocError>
+pub fn canStartPath(p: &Parser) -> bool
+pub fn parseExprPath(p: &mut Parser) -> Result<PathId, AllocError>
+pub fn parseOuterAttrs(p: &mut Parser) -> Result<IdRange, AllocError>
+pub fn parseGenericBounds(p: &mut Parser, allowPlusFirst: bool) -> Result<IdRange, AllocError>
+pub fn parseTy(p: &mut Parser) -> Result<TyAstId, AllocError>
+pub fn parseTyNoPlus(p: &mut Parser) -> Result<TyAstId, AllocError>
+pub fn parsePat(p: &mut Parser) -> Result<PatId, AllocError>
+fn parsePatAtom(p: &mut Parser) -> Result<PatId, AllocError>
+
+fn makeDummyToken(fileId: u32, off: u32) -> Token {
+  return Token.simple(TokenKind.Eof, Span.new(fileId, off, off))
+}
+
+fn emptyPendingTokens() -> PendingTokens {
+  const eof = makeDummyToken(0u32, 0u32)
+  return PendingTokens {
+    .t0 = eof,
+    .t1 = eof,
+    .t2 = eof,
+    .t3 = eof,
+    .len = 0u8,
+  }
+}
+
+impl PendingTokens {
+  fn get(self: &Self, idx: u8) -> Token {
+    if (idx == 0u8) { return self.t0 }
+    if (idx == 1u8) { return self.t1 }
+    if (idx == 2u8) { return self.t2 }
+    return self.t3
+  }
+
+  fn set(self: &mut Self, idx: u8, tok: Token) {
+    if (idx == 0u8) { self.t0 = tok }
+    else if (idx == 1u8) { self.t1 = tok }
+    else if (idx == 2u8) { self.t2 = tok }
+    else { self.t3 = tok }
+  }
+}
+
+impl Parser {
+  /// Constructs a [`Parser`] over `tokens` with optional [`RustParserHooks`] pointer.
+  pub fn newWithHooks(
+    a: AllocRef,
+    tokens: &[Token],
+    tokenArena: &mut TokenArena,
+    ast: &mut AstArena,
+    interner: &mut IdentInterner,
+    diags: &mut DiagBag,
+    editionYear: u32,
+    hooksRaw: *const void,
+  ) -> Parser {
+    var arenaBase = ~0u32
+    const taSlice = tokenArena.tokens.asSlice()
+    if (tokens.len > 0 && taSlice.len > 0) {
+      unsafe {
+        const tAddr = @cast<usize>(tokens.ptr)
+        const taStart = @cast<usize>(taSlice.ptr)
+        const taEnd = taStart + taSlice.len * Type.sizeOf<Token>()
+        if (tAddr >= taStart && tAddr < taEnd) {
+          const byteOff = tAddr - taStart
+          const idx = byteOff / Type.sizeOf<Token>()
+          if (idx + tokens.len <= taSlice.len && idx * Type.sizeOf<Token>() == byteOff) {
+            arenaBase = @cast<u32>(idx)
+          }
+        }
+      }
+    }
+    return Parser {
+      .alloc = a,
+      .tokensPtr = tokens.ptr,
+      .tokensLen = tokens.len,
+      .arenaTokBase = arenaBase,
+      .pos = 0usize,
+      .pending = emptyPendingTokens(),
+      .tokenArena = unsafe { @cast<*TokenArena>(tokenArena) },
+      .ast = unsafe { @cast<*AstArena>(ast) },
+      .interner = unsafe { @cast<*IdentInterner>(interner) },
+      .diags = unsafe { @cast<*DiagBag>(diags) },
+      .editionYear = editionYear,
+      .allowStructLit = true,
+      .allowConstBlock = true,
+      .stopBinaryAfterBlock = false,
+      .errorCount = 0u32,
+      .panicRecover = false,
+      .hooksRaw = hooksRaw,
+    }
+  }
+
+  /// Constructs a [`Parser`] directly from a `[firstTok .. firstTok + tokCount)` range inside `tokenArena`.
+  pub fn newFromArena(
+    a: AllocRef,
+    tokenArena: &mut TokenArena,
+    firstTok: u32,
+    tokCount: u32,
+    ast: &mut AstArena,
+    interner: &mut IdentInterner,
+    diags: &mut DiagBag,
+    editionYear: u32,
+    hooksRaw: *const void,
+  ) -> Parser {
+    const startIdx = @cast<usize>(firstTok)
+    const count = @cast<usize>(tokCount)
+    const taSl = tokenArena.tokens.asSlice()
+    const ptr = (count > 0 && startIdx < taSl.len) ? unsafe { taSl.ptr + startIdx } : unsafe { @cast<*const Token>(1) }
+    return Parser {
+      .alloc = a,
+      .tokensPtr = ptr,
+      .tokensLen = count,
+      .arenaTokBase = firstTok,
+      .pos = 0usize,
+      .pending = emptyPendingTokens(),
+      .tokenArena = unsafe { @cast<*TokenArena>(tokenArena) },
+      .ast = unsafe { @cast<*AstArena>(ast) },
+      .interner = unsafe { @cast<*IdentInterner>(interner) },
+      .diags = unsafe { @cast<*DiagBag>(diags) },
+      .editionYear = editionYear,
+      .allowStructLit = true,
+      .allowConstBlock = true,
+      .stopBinaryAfterBlock = false,
+      .errorCount = 0u32,
+      .panicRecover = false,
+      .hooksRaw = hooksRaw,
+    }
+  }
+
+  pub fn ta(self: &Self) -> &TokenArena {
+    return unsafe { &*self.tokenArena }
+  }
+
+  pub fn taMut(self: &mut Self) -> &mut TokenArena {
+    return unsafe { &mut *self.tokenArena }
+  }
+
+  pub fn astRef(self: &Self) -> &AstArena {
+    return unsafe { &*self.ast }
+  }
+
+  pub fn astMut(self: &mut Self) -> &mut AstArena {
+    return unsafe { &mut *self.ast }
+  }
+
+  pub fn internerRef(self: &Self) -> &IdentInterner {
+    return unsafe { &*self.interner }
+  }
+
+  pub fn internerMut(self: &mut Self) -> &mut IdentInterner {
+    return unsafe { &mut *self.interner }
+  }
+
+  pub fn wk(self: &Self) -> &WellKnownSymbols {
+    return &self.internerRef().wk
+  }
+
+  pub fn diagsMut(self: &mut Self) -> &mut DiagBag {
+    return unsafe { &mut *self.diags }
+  }
+
+  pub fn tokensSlice(self: &Self) -> &[Token] {
+    if (self.tokensLen == 0 || self.tokensPtr == nullptr) {
+      var empty: &[Token] = { .ptr = unsafe { @cast<*const Token>(1) }, .len = 0usize }
+      return empty
+    }
+    var sl: &[Token] = { .ptr = self.tokensPtr, .len = self.tokensLen }
+    return sl
+  }
+
+  fn eofToken(self: &Self) -> Token {
+    if (self.tokensLen > 0) {
+      const last = self.tokensSlice()[self.tokensLen - 1usize]
+      if (last.kind == TokenKind.Eof) {
+        return last
+      }
+      return makeDummyToken(last.span.fileId, last.span.end)
+    }
+    return makeDummyToken(0u32, 0u32)
+  }
+
+  pub fn peek(self: &Self) -> Token {
+    if (self.pending.len > 0u8) {
+      return self.pending.get(self.pending.len - 1u8)
+    }
+    if (self.pos < self.tokensLen) {
+      return self.tokensSlice()[self.pos]
+    }
+    return self.eofToken()
+  }
+
+  pub fn peekAt(self: &Self, offset: usize) -> Token {
+    const pLen = @cast<usize>(self.pending.len)
+    if (offset < pLen) {
+      return self.pending.get(@cast<u8>(pLen - 1usize - offset))
+    }
+    const rawIdx = self.pos + (offset - pLen)
+    if (rawIdx < self.tokensLen) {
+      return self.tokensSlice()[rawIdx]
+    }
+    return self.eofToken()
+  }
+
+  pub fn atEof(self: &Self) -> bool {
+    return self.peek().kind == TokenKind.Eof
+  }
+
+  pub fn cursorPos(self: &Self) -> usize {
+    return self.pos
+  }
+
+  pub fn hadError(self: &Self) -> bool {
+    return self.errorCount > 0u32
+  }
+
+  pub fn check(self: &Self, kind: TokenKind) -> bool {
+    return self.peek().kind == kind
+  }
+
+  pub fn checkAt(self: &Self, offset: usize, kind: TokenKind) -> bool {
+    return self.peekAt(offset).kind == kind
+  }
+
+  pub fn checkContextual(self: &Self, sym: SymbolId) -> bool {
+    return self.peek().isContextual(sym)
+  }
+
+  pub fn bump(self: &mut Self) -> Token {
+    if (self.pending.len > 0u8) {
+      self.pending.len -= 1u8
+      return self.pending.get(self.pending.len)
+    }
+    if (self.pos < self.tokensLen) {
+      const t = self.tokensSlice()[self.pos]
+      if (t.kind != TokenKind.Eof) {
+        self.pos += 1usize
+      }
+      return t
+    }
+    return self.eofToken()
+  }
+
+  pub fn pushPending(self: &mut Self, tok: Token) {
+    if (self.pending.len < 4u8) {
+      self.pending.set(self.pending.len, tok)
+      self.pending.len += 1u8
+    }
+  }
+
+  pub fn splitCurrent(self: &mut Self) -> bool {
+    const cur = self.peek()
+    const firstOpt = cur.splitGluedFirst()
+    const secondOpt = cur.splitGluedSecond()
+    match firstOpt {
+      .Some(firstTok) => {
+        match secondOpt {
+          .Some(secondTok) => {
+            _ = self.bump()
+            self.pushPending(secondTok)
+            self.pushPending(firstTok)
+            return true
+          },
+          .None => { return false },
+        }
+      },
+      .None => { return false },
+    }
+  }
+
+  pub fn eat(self: &mut Self, kind: TokenKind) -> bool {
+    if (self.peek().kind == kind) {
+      _ = self.bump()
+      return true
+    }
+    return false
+  }
+
+  pub fn eatContextual(self: &mut Self, sym: SymbolId) -> bool {
+    if (self.peek().isContextual(sym)) {
+      _ = self.bump()
+      return true
+    }
+    return false
+  }
+
+  pub fn lastSpan(self: &Self) -> Span {
+    if (self.pos > 0 && self.pos <= self.tokensLen) {
+      return self.tokensSlice()[self.pos - 1usize].span
+    }
+    return self.peek().span
+  }
+
+  pub fn save(self: &Self) -> ParserCheckpoint {
+    const dLen = unsafe { (*self.diags).diags.len() }
+    return ParserCheckpoint {
+      .pos = self.pos,
+      .pending = self.pending,
+      .errorCount = self.errorCount,
+      .diagLen = dLen,
+    }
+  }
+
+  pub fn restore(self: &mut Self, cp: ParserCheckpoint) {
+    self.pos = cp.pos
+    self.pending = cp.pending
+    self.errorCount = cp.errorCount
+    var db = self.diagsMut()
+    if (db.diags.len() > cp.diagLen) {
+      while (db.diags.len() > cp.diagLen) {
+        _ = db.diags.pop()
+      }
+      db.recomputeCounts()
+    }
+  }
+
+  pub fn emitError(self: &mut Self, code: DiagCode, span: Span, msg: &[u8]) -> Result<bool, AllocError> {
+    self.errorCount += 1u32
+    return self.diagsMut().emitError(code, span, msg)
+  }
+
+  pub fn expect(self: &mut Self, kind: TokenKind, msg: &[u8]) -> Result<bool, AllocError> {
+    const t = self.peek()
+    if (t.kind == kind) {
+      _ = self.bump()
+      self.panicRecover = false
+      return .Ok(true)
+    }
+    if (!self.panicRecover) {
+      _ = try self.emitError(DiagCode.ParseExpectedToken, t.span, msg)
+    }
+    return .Ok(false)
+  }
+
+  /// Expects an identifier (`Ident`, `RawIdent`, or weak keyword).
+  pub fn expectIdent(self: &mut Self, msg: &[u8]) -> Result<Option<Token>, AllocError> {
+    const tok = self.peek()
+    if (tok.isIdent()) {
+      _ = self.bump()
+      self.panicRecover = false
+      return .Ok(.Some(tok))
+    }
+    if (!self.panicRecover) {
+      _ = try self.emitError(DiagCode.ParseExpectedToken, tok.span, msg)
+    }
+    return .Ok(.None)
+  }
+
+  /// Synchronizes to the next statement/delimiter boundary after a syntax error.
+  pub fn recoverToStmt(self: &mut Self) {
+    self.pending.len = 0u8
+    while (!self.atEof()) {
+      const k = self.peek().kind
+      if (k == TokenKind.Semi) {
+        _ = self.bump()
+        break
+      }
+      if (k == TokenKind.CloseBrace) {
+        break
+      }
+      _ = self.bump()
+    }
+    self.panicRecover = false
+  }
+
+  /// Synchronizes to the next item/delimiter boundary after a syntax error.
+  pub fn recoverToItem(self: &mut Self) {
+    self.pending.len = 0u8
+    var depth: usize = 0
+    while (!self.atEof()) {
+      const k = self.peek().kind
+      if (depth == 0) {
+        if (k == TokenKind.Semi) {
+          _ = self.bump()
+          break
+        }
+        if (k == TokenKind.CloseBrace) {
+          break
+        }
+        if (
+          k == TokenKind.KwFn
+          || k == TokenKind.KwStruct
+          || k == TokenKind.KwEnum
+          || k == TokenKind.KwTrait
+          || k == TokenKind.KwImpl
+          || k == TokenKind.KwMod
+          || k == TokenKind.KwUse
+          || k == TokenKind.KwPub
+          || k == TokenKind.KwType
+          || k == TokenKind.KwConst
+          || k == TokenKind.KwStatic
+        ) {
+          break
+        }
+      }
+      if (k == TokenKind.OpenBrace || k == TokenKind.OpenParen || k == TokenKind.OpenBracket) {
+        depth += 1
+      } else if (k == TokenKind.CloseBrace || k == TokenKind.CloseParen || k == TokenKind.CloseBracket) {
+        if (depth == 0) {
+          break
+        }
+        depth -= 1
+        if (depth == 0 && k == TokenKind.CloseBrace) {
+          _ = self.bump()
+          break
+        }
+      }
+      _ = self.bump()
+    }
+    self.panicRecover = false
+  }
+
+  /// Calls the `parseExpr` hook (or falls back to literal/path if no hooks attached).
+  pub fn callParseExpr(self: &mut Self) -> Result<ExprId, AllocError> {
+    if (self.hooksRaw != nullptr) {
+      const hooks = unsafe { &*(@cast<*const RustParserHooks>(self.hooksRaw)) }
+      const f = hooks.parseExpr
+      return f(self)
+    }
+    return parseFallbackExpr(self)
+  }
+
+  /// Calls the `parseBlock` hook (or returns Error expr if no hooks attached).
+  pub fn callParseBlock(self: &mut Self) -> Result<ExprId, AllocError> {
+    if (self.hooksRaw != nullptr) {
+      const hooks = unsafe { &*(@cast<*const RustParserHooks>(self.hooksRaw)) }
+      const f = hooks.parseBlock
+      return f(self)
+    }
+    const sp = self.peek().span
+    return self.astMut().allocExpr(ExprNode {
+      .kind = ExprKind.Error,
+      .attrs = IdRange.empty(),
+      .span = sp,
+    })
+  }
+
+  /// Calls the `parseItem` hook (or returns `.None` if no hooks attached).
+  pub fn callParseItem(self: &mut Self) -> Result<Option<ItemId>, AllocError> {
+    if (self.hooksRaw != nullptr) {
+      const hooks = unsafe { &*(@cast<*const RustParserHooks>(self.hooksRaw)) }
+      const f = hooks.parseItem
+      return f(self)
+    }
+    return .Ok(.None)
+  }
+
+  /// Builds a [`TokenStream`] from raw parser token range `[startIdx..endIdx)`.
+  pub fn buildStreamFromSliceRange(
+    self: &mut Self,
+    startIdx: usize,
+    endIdx: usize,
+  ) -> Result<TokenStream, AllocError> {
+    if (endIdx <= startIdx) {
+      return .Ok(TokenStream.empty())
+    }
+    const count = @cast<u32>(endIdx - startIdx)
+    if (self.arenaTokBase != ~0u32) {
+      const first = self.arenaTokBase + @cast<u32>(startIdx)
+      const streamOpt = try self.taMut().buildStream(first, count)
+      return match streamOpt {
+        .Some(st) => .Ok(st),
+        .None => .Ok(TokenStream.empty()),
+      }
+    }
+    // External token slice (e.g. macro expansion): copy tokens safely into `tokenArena.tokens`.
+    const first = @cast<u32>(self.ta().tokens.len())
+    for (var i: usize = startIdx; i < endIdx; i++) {
+      const tok = self.tokensSlice()[i]
+      _ = try self.taMut().pushToken(tok)
+    }
+    const streamOpt = try self.taMut().buildStream(first, count)
+    return match streamOpt {
+      .Some(st) => .Ok(st),
+      .None => .Ok(TokenStream.empty()),
+    }
+  }
+
+  /// Consumes a balanced `( ... )`, `[ ... ]`, or `{ ... }` group and captures its inner [`TokenStream`].
+  pub fn captureDelimitedGroup(self: &mut Self) -> Result<Option<CapturedGroup>, AllocError> {
+    self.pending.len = 0u8
+    const openTok = self.peek()
+    var delim = DelimKind.Paren
+    var closeKind = TokenKind.CloseParen
+    if (openTok.kind == TokenKind.OpenParen) {
+      delim = DelimKind.Paren
+      closeKind = TokenKind.CloseParen
+    } else if (openTok.kind == TokenKind.OpenBracket) {
+      delim = DelimKind.Bracket
+      closeKind = TokenKind.CloseBracket
+    } else if (openTok.kind == TokenKind.OpenBrace) {
+      delim = DelimKind.Brace
+      closeKind = TokenKind.CloseBrace
+    } else {
+      return .Ok(.None)
+    }
+    _ = self.bump()
+    const bodyStart = self.pos
+    var pDepth: usize = 0
+    var bDepth: usize = 0
+    var cDepth: usize = 0
+    if (delim == DelimKind.Paren) { pDepth = 1 }
+    else if (delim == DelimKind.Bracket) { bDepth = 1 }
+    else { cDepth = 1 }
+
+    while (!self.atEof()) {
+      const curTok = self.peek()
+      const k = curTok.kind
+      if (k == TokenKind.OpenParen) { pDepth += 1 }
+      else if (k == TokenKind.CloseParen) {
+        if (pDepth == 0) {
+          _ = try self.emitError(DiagCode.ParseUnclosedDelim, curTok.span, "unexpected `)`")
+          _ = self.bump()
+          continue
+        }
+        pDepth -= 1
+      } else if (k == TokenKind.OpenBracket) { bDepth += 1 }
+      else if (k == TokenKind.CloseBracket) {
+        if (bDepth == 0) {
+          _ = try self.emitError(DiagCode.ParseUnclosedDelim, curTok.span, "unexpected `]`")
+          _ = self.bump()
+          continue
+        }
+        bDepth -= 1
+      } else if (k == TokenKind.OpenBrace) { cDepth += 1 }
+      else if (k == TokenKind.CloseBrace) {
+        if (cDepth == 0) {
+          _ = try self.emitError(DiagCode.ParseUnclosedDelim, curTok.span, "unexpected `}`")
+          _ = self.bump()
+          continue
+        }
+        cDepth -= 1
+      }
+      if (pDepth == 0 && bDepth == 0 && cDepth == 0 && k == closeKind) {
+        const bodyEnd = self.pos
+        const closeTok = self.bump()
+        const stream = try self.buildStreamFromSliceRange(bodyStart, bodyEnd)
+        return .Ok(.Some(CapturedGroup {
+          .delim = delim,
+          .stream = stream,
+          .span = openTok.span.to(closeTok.span),
+          .bodyStartIdx = bodyStart,
+          .bodyEndIdx = bodyEnd,
+        }))
+      }
+      _ = self.bump()
+    }
+    _ = try self.emitError(DiagCode.ParseUnclosedDelim, openTok.span, "unclosed delimiter")
+    const bodyEnd = self.pos
+    const endSp = self.lastSpan()
+    const stream = try self.buildStreamFromSliceRange(bodyStart, bodyEnd)
+    return .Ok(.Some(CapturedGroup {
+      .delim = delim,
+      .stream = stream,
+      .span = openTok.span.to(endSp),
+      .bodyStartIdx = bodyStart,
+      .bodyEndIdx = bodyEnd,
+    }))
+  }
+}
+
+fn internDataSlice(p: &mut Parser, dataStart: u32, dataLen: u32) -> Result<SymbolId, AllocError> {
+  const sl = unsafe { (*p.tokenArena).dataSlice(dataStart, dataLen) }
+  return unsafe { (*p.interner).intern(sl) }
+}
+
+// ---------------------------------------------------------------------------
+// 128-bit integer literal parsing & literal construction
+// ---------------------------------------------------------------------------
+fn mulAddU128(lo: &mut u64, hi: &mut u64, base: u64, digit: u64) -> bool {
+  const a0 = (*lo) & 0xFFFFFFFFu64
+  const a1 = (*lo) >> 32
+  const p0 = a0 * base + digit
+  const p1 = a1 * base + (p0 >> 32)
+  const newLo = (p0 & 0xFFFFFFFFu64) | ((p1 & 0xFFFFFFFFu64) << 32)
+  const carry = p1 >> 32
+
+  if (*hi > (~0u64 - carry) / base) {
+    return false
+  }
+  *hi = (*hi) * base + carry
+  *lo = newLo
+  return true
+}
+
+fn digitForRadix(b: u8, radix: u64) -> Option<u64> {
+  if (b >= '0' && b <= '9') {
+    const v = @cast<u64>(b - '0')
+    return (v < radix) ? .Some(v) : .None
+  }
+  if (radix == 16u64) {
+    if (b >= 'a' && b <= 'f') { return .Some(@cast<u64>(b - 'a') + 10u64) }
+    if (b >= 'A' && b <= 'F') { return .Some(@cast<u64>(b - 'A') + 10u64) }
+  }
+  return .None
+}
+
+/// Parses an integer token's numeric digits into a 128-bit `(lo, hi)` value.
+pub fn parseIntLiteral128(p: &mut Parser, tok: Token) -> Result<Lit, AllocError> {
+  const raw = unsafe { (*p.tokenArena).dataSlice(tok.dataStart, tok.dataLen) }
+  var radix: u64 = 10u64
+  var start: usize = 0
+  if (raw.len >= 2 && raw[0] == '0') {
+    if (raw[1] == 'x' || raw[1] == 'X') {
+      radix = 16u64
+      start = 2
+    } else if (raw[1] == 'o' || raw[1] == 'O') {
+      radix = 8u64
+      start = 2
+    } else if (raw[1] == 'b' || raw[1] == 'B') {
+      radix = 2u64
+      start = 2
+    }
+  }
+  var lo: u64 = 0u64
+  var hi: u64 = 0u64
+  var overflow = false
+  for (var i: usize = start; i < raw.len; i++) {
+    const b = raw[i]
+    if (b == '_') {
+      continue
+    }
+    match digitForRadix(b, radix) {
+      .Some(d) => {
+        if (!mulAddU128(&mut lo, &mut hi, radix, d)) {
+          overflow = true
+        }
+      },
+      .None => {},
+    }
+  }
+  if (overflow) {
+    _ = try p.emitError(DiagCode.LexInvalidNumber, tok.span, "integer literal is too large for 128 bits")
+  }
+  return .Ok(Lit {
+    .kind = LitKind.Int,
+    .boolVal = false,
+    .charVal = 0u32,
+    .intLo = lo,
+    .intHi = hi,
+    .suffix = tok.suffix,
+    .dataStart = tok.dataStart,
+    .dataLen = tok.dataLen,
+    .span = tok.span,
+  })
+}
+
+/// Returns `true` if `k` is a literal token or boolean keyword (`true` / `false`).
+pub fn isLitOrBoolTok(k: TokenKind) -> bool {
+  return k.isLiteral() || k == TokenKind.KwTrue || k == TokenKind.KwFalse
+}
+
+/// Converts a literal token into an [`ast.Lit`].
+pub fn parseLitFromToken(p: &mut Parser, tok: Token) -> Result<Lit, AllocError> {
+  if (tok.kind == TokenKind.KwTrue) {
+    return .Ok(Lit {
+      .kind = LitKind.Bool,
+      .boolVal = true,
+      .charVal = 0u32,
+      .intLo = 1u64,
+      .intHi = 0u64,
+      .suffix = NO_SYMBOL,
+      .dataStart = 0u32,
+      .dataLen = 0u32,
+      .span = tok.span,
+    })
+  }
+  if (tok.kind == TokenKind.KwFalse) {
+    return .Ok(Lit {
+      .kind = LitKind.Bool,
+      .boolVal = false,
+      .charVal = 0u32,
+      .intLo = 0u64,
+      .intHi = 0u64,
+      .suffix = NO_SYMBOL,
+      .dataStart = 0u32,
+      .dataLen = 0u32,
+      .span = tok.span,
+    })
+  }
+  if (tok.kind == TokenKind.IntLit) {
+    return parseIntLiteral128(p, tok)
+  }
+  if (tok.kind == TokenKind.FloatLit) {
+    return .Ok(Lit {
+      .kind = LitKind.Float,
+      .boolVal = false,
+      .charVal = 0u32,
+      .intLo = 0u64,
+      .intHi = 0u64,
+      .suffix = tok.suffix,
+      .dataStart = tok.dataStart,
+      .dataLen = tok.dataLen,
+      .span = tok.span,
+    })
+  }
+  if (tok.kind == TokenKind.CharLit) {
+    const sl = unsafe { (*p.tokenArena).dataSlice(tok.dataStart, tok.dataLen) }
+    var cp: u32 = 0u32
+    if (sl.len > 0) {
+      match utf8.decode(sl, 0) {
+        .Ok(sc) => { cp = sc.cp },
+        .Err(_) => { cp = @cast<u32>(sl[0]) },
+      }
+    }
+    return .Ok(Lit {
+      .kind = LitKind.Char,
+      .boolVal = false,
+      .charVal = cp,
+      .intLo = @cast<u64>(cp),
+      .intHi = 0u64,
+      .suffix = tok.suffix,
+      .dataStart = tok.dataStart,
+      .dataLen = tok.dataLen,
+      .span = tok.span,
+    })
+  }
+  if (tok.kind == TokenKind.ByteLit) {
+    const sl = unsafe { (*p.tokenArena).dataSlice(tok.dataStart, tok.dataLen) }
+    const bv = (sl.len > 0) ? @cast<u32>(sl[0]) : 0u32
+    return .Ok(Lit {
+      .kind = LitKind.Byte,
+      .boolVal = false,
+      .charVal = bv,
+      .intLo = @cast<u64>(bv),
+      .intHi = 0u64,
+      .suffix = tok.suffix,
+      .dataStart = tok.dataStart,
+      .dataLen = tok.dataLen,
+      .span = tok.span,
+    })
+  }
+  const strKind = match tok.kind {
+    TokenKind.StrLit => LitKind.Str,
+    TokenKind.RawStrLit => LitKind.RawStr,
+    TokenKind.ByteStrLit => LitKind.ByteStr,
+    TokenKind.RawByteStrLit => LitKind.RawByteStr,
+    TokenKind.CStrLit => LitKind.CStr,
+    TokenKind.RawCStrLit => LitKind.RawCStr,
+    _ => LitKind.Err,
+  }
+  return .Ok(Lit {
+    .kind = strKind,
+    .boolVal = false,
+    .charVal = 0u32,
+    .intLo = 0u64,
+    .intHi = 0u64,
+    .suffix = tok.suffix,
+    .dataStart = tok.dataStart,
+    .dataLen = tok.dataLen,
+    .span = tok.span,
+  })
+}
+
+fn parseFallbackExpr(p: &mut Parser) -> Result<ExprId, AllocError> {
+  const tok = p.peek()
+  if (isLitOrBoolTok(tok.kind)) {
+    _ = p.bump()
+    const lit = try parseLitFromToken(p, tok)
+    return p.astMut().allocExpr(ExprNode {
+      .kind = ExprKind.Lit(lit),
+      .attrs = IdRange.empty(),
+      .span = tok.span,
+    })
+  }
+  if (canStartPath(p)) {
+    const pathId = try parseExprPath(p)
+    const sp = p.astRef().paths.asSlice()[pathId].span
+    return p.astMut().allocExpr(ExprNode {
+      .kind = ExprKind.Path(pathId),
+      .attrs = IdRange.empty(),
+      .span = sp,
+    })
+  }
+  _ = p.bump()
+  return p.astMut().allocExpr(ExprNode {
+    .kind = ExprKind.Error,
+    .attrs = IdRange.empty(),
+    .span = tok.span,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Attributes (`#[...]`, `#![...]`, doc comments, `$:meta`)
+// ---------------------------------------------------------------------------
+fn isAttrPathSegToken(t: Token) -> bool {
+  return t.isIdent()
+  || t.kind == TokenKind.KwUnsafe
+    || t.kind == TokenKind.KwCrate
+    || t.kind == TokenKind.KwSuper
+    || t.kind == TokenKind.KwSelfLower
+    || t.kind == TokenKind.KwIn
+    || t.kind == TokenKind.KwType
+    || t.kind == TokenKind.KwMatch
+    || t.kind == TokenKind.KwAsync
+    || t.kind == TokenKind.KwConst
+    || t.kind == TokenKind.KwStatic
+}
+
+fn parseSimpleAttrPath(p: &mut Parser) -> Result<PathId, AllocError> {
+  const startSpan = p.peek().span
+  var segs = Vec<PathSegId>.new(p.alloc)
+  var isGlobal = p.eat(TokenKind.ColonColon)
+  if (isAttrPathSegToken(p.peek())) {
+    const t = p.bump()
+    const sId = try p.astMut().allocPathSeg(PathSeg {
+      .ident = t.sym,
+      .args = IdRange.empty(),
+      .parenthesizedArgs = false,
+      .fnRet = NO_ID,
+      .span = t.span,
+    })
+    try segs.push(sId)
+    while (p.eat(TokenKind.ColonColon)) {
+      const nextT = p.peek()
+      if (isAttrPathSegToken(nextT)) {
+        const nt = p.bump()
+        const nsId = try p.astMut().allocPathSeg(PathSeg {
+          .ident = nt.sym,
+          .args = IdRange.empty(),
+          .parenthesizedArgs = false,
+          .fnRet = NO_ID,
+          .span = nt.span,
+        })
+        try segs.push(nsId)
+      } else {
+        _ = try p.emitError(DiagCode.InvalidAttr, nextT.span, "expected attribute path segment after `::`")
+        break
+      }
+    }
+  } else {
+    _ = try p.emitError(DiagCode.InvalidAttr, startSpan, "expected attribute path")
+  }
+  const endSp = p.lastSpan()
+  const segRange = try p.astMut().pushPathSegList(segs.asSlice())
+  return p.astMut().allocPath(Path {
+    .isGlobal = isGlobal,
+    .qself = NO_ID,
+    .qselfPos = 0u32,
+    .segs = segRange,
+    .span = startSpan.to(endSp),
+  })
+}
+
+fn docCommentToAttr(p: &mut Parser, tok: Token) -> Result<AttrId, AllocError> {
+  const isInner = (tok.flags & TOK_FLAG_INNER_DOC) != 0u8
+  const docSym = p.wk().attrDoc
+  const pathId = try p.astMut().makeSimplePath(docSym, tok.span)
+  return p.astMut().allocAttr(Attribute {
+    .style = isInner ? AttrStyle.Inner : AttrStyle.Outer,
+    .isDoc = true,
+    .path = pathId,
+    .tokens = TokenStream.empty(),
+    .docDataStart = tok.dataStart,
+    .docDataLen = tok.dataLen,
+    .span = tok.span,
+  })
+}
+
+fn parseBracketedAttr(p: &mut Parser, style: AttrStyle, startSpan: Span) -> Result<AttrId, AllocError> {
+  const grpOpt = try p.captureDelimitedGroup()
+  match grpOpt {
+    .None => {
+      const sp = p.peek().span
+      _ = try p.emitError(DiagCode.InvalidAttr, sp, "expected `[` in attribute")
+      const emptyPath = try p.astMut().makeSimplePath(NO_SYMBOL, startSpan)
+      return p.astMut().allocAttr(Attribute {
+        .style = style,
+        .isDoc = false,
+        .path = emptyPath,
+        .tokens = TokenStream.empty(),
+        .docDataStart = 0u32,
+        .docDataLen = 0u32,
+        .span = startSpan,
+      })
+    },
+    .Some(grp) => {
+      const savedPos = p.pos
+      const savedLen = p.tokensLen
+      const savedPending = p.pending
+
+      p.pos = grp.bodyStartIdx
+      p.tokensLen = grp.bodyEndIdx
+      p.pending.len = 0u8
+
+      const pathId = try parseSimpleAttrPath(p)
+      const argStart = p.pos
+      const argEnd = grp.bodyEndIdx
+
+      p.pos = savedPos
+      p.tokensLen = savedLen
+      p.pending = savedPending
+
+      const tokStream = try p.buildStreamFromSliceRange(argStart, argEnd)
+      return p.astMut().allocAttr(Attribute {
+        .style = style,
+        .isDoc = false,
+        .path = pathId,
+        .tokens = tokStream,
+        .docDataStart = 0u32,
+        .docDataLen = 0u32,
+        .span = startSpan.to(grp.span),
+      })
+    },
+  }
+}
+
+/// Parses zero or more outer attributes (`#[...]` and outer doc comments `///` / `/**`).
+pub fn parseOuterAttrs(p: &mut Parser) -> Result<IdRange, AllocError> {
+  var attrs = Vec<AttrId>.new(p.alloc)
+  while (true) {
+    const t = p.peek()
+    if (t.kind == TokenKind.DocComment && (t.flags & TOK_FLAG_INNER_DOC) == 0u8) {
+      _ = p.bump()
+      try attrs.push(try docCommentToAttr(p, t))
+      continue
+    }
+    if (t.kind == TokenKind.Pound && p.peekAt(1).kind == TokenKind.OpenBracket) {
+      const poundTok = p.bump()
+      try attrs.push(try parseBracketedAttr(p, AttrStyle.Outer, poundTok.span))
+      continue
+    }
+    break
+  }
+  return p.astMut().pushAttrList(attrs.asSlice())
+}
+
+/// Parses zero or more inner attributes (`#![...]` and inner doc comments `//!` / `/*!`).
+pub fn parseInnerAttrs(p: &mut Parser) -> Result<IdRange, AllocError> {
+  var attrs = Vec<AttrId>.new(p.alloc)
+  while (true) {
+    const t = p.peek()
+    if (t.kind == TokenKind.DocComment && (t.flags & TOK_FLAG_INNER_DOC) != 0u8) {
+      _ = p.bump()
+      try attrs.push(try docCommentToAttr(p, t))
+      continue
+    }
+    if (t.kind == TokenKind.Pound && p.peekAt(1).kind == TokenKind.Not && p.peekAt(2).kind == TokenKind.OpenBracket) {
+      const poundTok = p.bump()
+      _ = p.bump() // `!`
+      try attrs.push(try parseBracketedAttr(p, AttrStyle.Inner, poundTok.span))
+      continue
+    }
+    break
+  }
+  return p.astMut().pushAttrList(attrs.asSlice())
+}
+
+/// Parses a `MetaItem` (`path`, `path(args)`, `path[args]`, `path{args}`, or `path = expr`) for `$:meta`.
+pub fn parseAttrMeta(p: &mut Parser) -> Result<Attribute, AllocError> {
+  const startSpan = p.peek().span
+  const pathId = try parseSimpleAttrPath(p)
+  var tokStream = TokenStream.empty()
+  const nextK = p.peek().kind
+  if (nextK == TokenKind.OpenParen || nextK == TokenKind.OpenBracket || nextK == TokenKind.OpenBrace) {
+    const tokStart = p.pos
+    if let .Some(_) = try p.captureDelimitedGroup() {
+      const tokEnd = p.pos
+      tokStream = try p.buildStreamFromSliceRange(tokStart, tokEnd)
+    }
+  } else if (nextK == TokenKind.Eq) {
+    const eqStart = p.pos
+    _ = p.bump() // `=`
+    _ = try p.callParseExpr()
+    const tokEnd = p.pos
+    tokStream = try p.buildStreamFromSliceRange(eqStart, tokEnd)
+  }
+  const endSp = p.lastSpan()
+  return .Ok(Attribute {
+    .style = AttrStyle.Outer,
+    .isDoc = false,
+    .path = pathId,
+    .tokens = tokStream,
+    .docDataStart = 0u32,
+    .docDataLen = 0u32,
+    .span = startSpan.to(endSp),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Visibility (`pub`, `pub(crate)`, `pub(super)`, `pub(self)`, `pub(in path)`)
+// ---------------------------------------------------------------------------
+fn parseSimpleModPath(p: &mut Parser) -> Result<PathId, AllocError> {
+  const startSpan = p.peek().span
+  var segs = Vec<PathSegId>.new(p.alloc)
+  var isGlobal = p.eat(TokenKind.ColonColon)
+  while (true) {
+    const t = p.peek()
+    if (
+      t.isIdent()
+      || t.kind == TokenKind.KwCrate
+      || t.kind == TokenKind.KwSuper
+      || t.kind == TokenKind.KwSelfLower
+    ) {
+      _ = p.bump()
+      try segs.push(try p.astMut().allocPathSeg(PathSeg {
+        .ident = t.sym,
+        .args = IdRange.empty(),
+        .parenthesizedArgs = false,
+        .fnRet = NO_ID,
+        .span = t.span,
+      }))
+      if (!p.eat(TokenKind.ColonColon)) {
+        break
+      }
+    } else {
+      if (segs.isEmpty()) {
+        _ = try p.emitError(DiagCode.ParseExpectedToken, t.span, "expected path segment")
+      }
+      break
+    }
+  }
+  const endSp = p.lastSpan()
+  const segRange = try p.astMut().pushPathSegList(segs.asSlice())
+  return p.astMut().allocPath(Path {
+    .isGlobal = isGlobal,
+    .qself = NO_ID,
+    .qselfPos = 0u32,
+    .segs = segRange,
+    .span = startSpan.to(endSp),
+  })
+}
+
+/// Parses Rust visibility (`Inherited`, `pub`, `pub(crate)`, `pub(super)`, `pub(self)`, `pub(in path)`).
+pub fn parseVisibility(p: &mut Parser) -> Result<Visibility, AllocError> {
+  if (!p.check(TokenKind.KwPub)) {
+    return .Ok(Visibility.inherited(p.peek().span))
+  }
+  const pubTok = p.bump()
+  if (p.check(TokenKind.OpenParen)) {
+    const t1 = p.peekAt(1)
+    const t2 = p.peekAt(2)
+    if (t1.kind == TokenKind.KwCrate && t2.kind == TokenKind.CloseParen) {
+      _ = p.bump()
+      _ = p.bump()
+      const endTok = p.bump()
+      return .Ok(Visibility {
+        .kind = VisKind.Crate,
+        .path = NO_ID,
+        .span = pubTok.span.to(endTok.span),
+      })
+    }
+    if (t1.kind == TokenKind.KwSuper && t2.kind == TokenKind.CloseParen) {
+      _ = p.bump()
+      _ = p.bump()
+      const endTok = p.bump()
+      return .Ok(Visibility {
+        .kind = VisKind.Super,
+        .path = NO_ID,
+        .span = pubTok.span.to(endTok.span),
+      })
+    }
+    if (t1.kind == TokenKind.KwSelfLower && t2.kind == TokenKind.CloseParen) {
+      _ = p.bump()
+      _ = p.bump()
+      const endTok = p.bump()
+      return .Ok(Visibility {
+        .kind = VisKind.SelfVis,
+        .path = NO_ID,
+        .span = pubTok.span.to(endTok.span),
+      })
+    }
+    if (t1.kind == TokenKind.KwIn) {
+      _ = p.bump() // `(`
+      _ = p.bump() // `in`
+      const modPath = try parseSimpleModPath(p)
+      _ = try p.expect(TokenKind.CloseParen, "expected `)` after `pub(in ...)` visibility path")
+      const endSp = p.lastSpan()
+      return .Ok(Visibility {
+        .kind = VisKind.Restricted,
+        .path = modPath,
+        .span = pubTok.span.to(endSp),
+      })
+    }
+    // Otherwise e.g. `pub (i32, i32)` tuple field: do NOT consume `(`!
+  }
+  return .Ok(Visibility.public(pubTok.span))
+}
+
+// ---------------------------------------------------------------------------
+// Angle-bracket splitting, lifetimes, paths, bounds, and generics
+// ---------------------------------------------------------------------------
+fn isLifetimeTok(t: Token) -> bool {
+  return t.kind == TokenKind.Lifetime || t.kind == TokenKind.RawLifetime
+}
+
+fn eatOpenAngle(p: &mut Parser) -> bool {
+  const k = p.peek().kind
+  if (k == TokenKind.Lt) {
+    _ = p.bump()
+    return true
+  }
+  if (k == TokenKind.Shl || k == TokenKind.Le || k == TokenKind.ShlEq) {
+    if (p.splitCurrent()) {
+      _ = p.bump()
+      return true
+    }
+  }
+  return false
+}
+
+fn checkOpenAngle(p: &Parser) -> bool {
+  const k = p.peek().kind
+  return k == TokenKind.Lt || k == TokenKind.Shl
+}
+
+fn eatCloseAngle(p: &mut Parser) -> bool {
+  const k = p.peek().kind
+  if (k == TokenKind.Gt) {
+    _ = p.bump()
+    return true
+  }
+  if (k == TokenKind.Shr || k == TokenKind.Ge || k == TokenKind.ShrEq) {
+    if (p.splitCurrent()) {
+      _ = p.bump()
+      return true
+    }
+  }
+  return false
+}
+
+fn checkCloseAngle(p: &Parser) -> bool {
+  const k = p.peek().kind
+  return k == TokenKind.Gt || k == TokenKind.Shr || k == TokenKind.Ge || k == TokenKind.ShrEq
+}
+
+fn expectCloseAngle(p: &mut Parser) -> Result<bool, AllocError> {
+  if (eatCloseAngle(p)) {
+    return .Ok(true)
+  }
+  const sp = p.peek().span
+  _ = try p.emitError(DiagCode.ParseExpectedToken, sp, "expected `>`")
+  return .Ok(false)
+}
+
+fn isPathSegStart(p: &Parser) -> bool {
+  const t = p.peek()
+  if (
+    t.isIdent()
+    || t.kind == TokenKind.KwSelfLower
+    || t.kind == TokenKind.KwSelfUpper
+    || t.kind == TokenKind.KwSuper
+    || t.kind == TokenKind.KwCrate
+  ) {
+    return true
+  }
+  if (t.kind == TokenKind.Dollar && p.peekAt(1).kind == TokenKind.KwCrate) {
+    return true
+  }
+  return false
+}
+
+/// Returns `true` if the current token can begin a Rust path (with optional `::` or `<Ty as Tr>::`).
+pub fn canStartPath(p: &Parser) -> bool {
+  const k = p.peek().kind
+  return isPathSegStart(p) || k == TokenKind.ColonColon || k == TokenKind.Lt || k == TokenKind.Shl
+}
+
+fn canStartTyArgNotConst(p: &Parser) -> bool {
+  const k = p.peek().kind
+  return k != TokenKind.OpenBrace
+    && !isLitOrBoolTok(k)
+  && k != TokenKind.Minus
+}
+
+fn parseConstLitArgExpr(p: &mut Parser) -> Result<ExprId, AllocError> {
+  const startSpan = p.peek().span
+  if (p.eat(TokenKind.Minus)) {
+    const litTok = p.peek()
+    if (litTok.kind == TokenKind.IntLit || litTok.kind == TokenKind.FloatLit) {
+      _ = p.bump()
+      const lit = try parseLitFromToken(p, litTok)
+      const inner = try p.astMut().allocExpr(ExprNode {
+        .kind = ExprKind.Lit(lit),
+        .attrs = IdRange.empty(),
+        .span = litTok.span,
+      })
+      return p.astMut().allocExpr(ExprNode {
+        .kind = ExprKind.Unary { .op = UnOp.Neg, .expr = inner },
+        .attrs = IdRange.empty(),
+        .span = startSpan.to(litTok.span),
+      })
+    }
+    _ = try p.emitError(DiagCode.ParseExpectedExpr, litTok.span, "expected numeric literal after `-` in const generic argument")
+    return p.astMut().allocExpr(ExprNode { .kind = ExprKind.Error, .attrs = IdRange.empty(), .span = startSpan })
+  }
+  const tok = p.bump()
+  const lit = try parseLitFromToken(p, tok)
+  return p.astMut().allocExpr(ExprNode {
+    .kind = ExprKind.Lit(lit),
+    .attrs = IdRange.empty(),
+    .span = tok.span,
+  })
+}
+
+fn parseAngleGenericArgs(p: &mut Parser) -> Result<IdRange, AllocError> {
+  if (!eatOpenAngle(p)) {
+    return .Ok(IdRange.empty())
+  }
+  var args = Vec<GenericArgId>.new(p.alloc)
+  while (!p.atEof() && !checkCloseAngle(p)) {
+    const startSpan = p.peek().span
+    const t0 = p.peek()
+    if (isLifetimeTok(t0)) {
+      _ = p.bump()
+      try args.push(try p.astMut().allocGenericArg(GenericArg {
+        .kind = GenericArgKind.Lifetime(t0.sym),
+        .span = t0.span,
+      }))
+    } else if (t0.kind == TokenKind.OpenBrace) {
+      const blk = try p.callParseBlock()
+      const endSp = p.lastSpan()
+      try args.push(try p.astMut().allocGenericArg(GenericArg {
+        .kind = GenericArgKind.ConstExpr(blk),
+        .span = startSpan.to(endSp),
+      }))
+    } else if (isLitOrBoolTok(t0.kind) || t0.kind == TokenKind.Minus) {
+      const exprId = try parseConstLitArgExpr(p)
+      const endSp = p.lastSpan()
+      try args.push(try p.astMut().allocGenericArg(GenericArg {
+        .kind = GenericArgKind.ConstExpr(exprId),
+        .span = startSpan.to(endSp),
+      }))
+    } else if (t0.isIdent()) {
+      const cp = p.save()
+      const nameTok = p.bump()
+      var assocArgs = IdRange.empty()
+      if (checkOpenAngle(p)) {
+        assocArgs = try parseAngleGenericArgs(p)
+      }
+      if (p.eat(TokenKind.Eq)) {
+        if (!canStartTyArgNotConst(p)) {
+          const exprId = p.check(TokenKind.OpenBrace) ? try p.callParseBlock() : try parseConstLitArgExpr(p)
+          const endSp = p.lastSpan()
+          try args.push(try p.astMut().allocGenericArg(GenericArg {
+            .kind = GenericArgKind.AssocConst { .name = nameTok.sym, .args = assocArgs, .expr = exprId },
+            .span = startSpan.to(endSp),
+          }))
+        } else {
+          const rhsTy = try parseTy(p)
+          const endSp = p.lastSpan()
+          try args.push(try p.astMut().allocGenericArg(GenericArg {
+            .kind = GenericArgKind.AssocType { .name = nameTok.sym, .args = assocArgs, .ty = rhsTy },
+            .span = startSpan.to(endSp),
+          }))
+        }
+      } else if (p.eat(TokenKind.Colon)) {
+        const bnds = try parseGenericBounds(p, false)
+        const endSp = p.lastSpan()
+        try args.push(try p.astMut().allocGenericArg(GenericArg {
+          .kind = GenericArgKind.AssocBounds { .name = nameTok.sym, .args = assocArgs, .bounds = bnds },
+          .span = startSpan.to(endSp),
+        }))
+      } else {
+        p.restore(cp)
+        const tyId = try parseTy(p)
+        const endSp = p.lastSpan()
+        try args.push(try p.astMut().allocGenericArg(GenericArg {
+          .kind = GenericArgKind.Type(tyId),
+          .span = startSpan.to(endSp),
+        }))
+      }
+    } else {
+      const tyId = try parseTy(p)
+      const endSp = p.lastSpan()
+      try args.push(try p.astMut().allocGenericArg(GenericArg {
+        .kind = GenericArgKind.Type(tyId),
+        .span = startSpan.to(endSp),
+      }))
+    }
+
+    if (!p.eat(TokenKind.Comma)) {
+      break
+    }
+  }
+  _ = try expectCloseAngle(p)
+  return p.astMut().pushGenericArgList(args.asSlice())
+}
+
+fn parsePathSeg(p: &mut Parser, mode: u8) -> Result<Option<PathSegId>, AllocError> {
+  const tok = p.peek()
+  var ident = NO_SYMBOL
+  var segSpan = tok.span
+  if (tok.kind == TokenKind.Dollar && p.peekAt(1).kind == TokenKind.KwCrate) {
+    _ = p.bump()
+    const crateTok = p.bump()
+    ident = p.wk().kwDollarCrate
+    segSpan = tok.span.to(crateTok.span)
+  } else if (
+    tok.isIdent()
+    || tok.kind == TokenKind.KwSelfLower
+    || tok.kind == TokenKind.KwSelfUpper
+    || tok.kind == TokenKind.KwSuper
+    || tok.kind == TokenKind.KwCrate
+  ) {
+    _ = p.bump()
+    ident = tok.sym
+  } else {
+    return .Ok(.None)
+  }
+
+  var args = IdRange.empty()
+  var parenthesized = false
+  var fnRet = NO_ID
+
+  if (mode == PATH_TYPE) {
+    if (checkOpenAngle(p)) {
+      args = try parseAngleGenericArgs(p)
+    } else if (p.check(TokenKind.ColonColon) && (p.peekAt(1).kind == TokenKind.Lt || p.peekAt(1).kind == TokenKind.Shl)) {
+      _ = p.bump() // `::`
+      args = try parseAngleGenericArgs(p)
+    } else if (p.check(TokenKind.OpenParen)) {
+      parenthesized = true
+      _ = p.bump() // `(`
+      var argVec = Vec<GenericArgId>.new(p.alloc)
+      while (!p.atEof() && !p.check(TokenKind.CloseParen)) {
+        const argTy = try parseTy(p)
+        const argSp = p.astRef().tys.asSlice()[argTy].span
+        try argVec.push(try p.astMut().allocGenericArg(GenericArg {
+          .kind = GenericArgKind.Type(argTy),
+          .span = argSp,
+        }))
+        if (!p.eat(TokenKind.Comma)) {
+          break
+        }
+      }
+      _ = try p.expect(TokenKind.CloseParen, "expected `)` in parenthesized trait arguments")
+      args = try p.astMut().pushGenericArgList(argVec.asSlice())
+      if (p.eat(TokenKind.RArrow)) {
+        fnRet = try parseTyNoPlus(p)
+      }
+    }
+  } else if (mode == PATH_EXPR) {
+    if (p.check(TokenKind.ColonColon) && (p.peekAt(1).kind == TokenKind.Lt || p.peekAt(1).kind == TokenKind.Shl)) {
+      _ = p.bump() // `::`
+      args = try parseAngleGenericArgs(p)
+    }
+  }
+
+  const endSp = p.lastSpan()
+  segSpan = segSpan.to(endSp)
+  const segId = try p.astMut().allocPathSeg(PathSeg {
+    .ident = ident,
+    .args = args,
+    .parenthesizedArgs = parenthesized,
+    .fnRet = fnRet,
+    .span = segSpan,
+  })
+  return .Ok(.Some(segId))
+}
+
+/// Parses a Rust path under `mode` (`PATH_TYPE`, `PATH_EXPR`, or `PATH_SIMPLE`).
+pub fn parsePathWithMode(p: &mut Parser, mode: u8) -> Result<PathId, AllocError> {
+  const startSpan = p.peek().span
+  var qself = NO_ID
+  var qselfPos: u32 = 0u32
+  var isGlobal = false
+  var segs = Vec<PathSegId>.new(p.alloc)
+
+  if (mode != PATH_SIMPLE && eatOpenAngle(p)) {
+    qself = try parseTy(p)
+    if (p.eat(TokenKind.KwAs)) {
+      const traitPathId = try parsePathWithMode(p, PATH_TYPE)
+      const traitSegsRange = p.astRef().paths.asSlice()[traitPathId].segs
+      const traitSegs = p.astRef().pathSegList(traitSegsRange)
+      for (var i: usize = 0; i < traitSegs.len; i++) {
+        try segs.push(traitSegs[i])
+      }
+      qselfPos = @cast<u32>(traitSegs.len)
+    }
+    _ = try expectCloseAngle(p)
+    _ = try p.expect(TokenKind.ColonColon, "expected `::` after qualified `<Type ...>` path")
+  } else {
+    isGlobal = p.eat(TokenKind.ColonColon)
+  }
+
+  match try parsePathSeg(p, mode) {
+    .Some(firstSeg) => {
+      _ = try segs.push(firstSeg)
+    },
+    .None => {
+      const sp = p.peek().span
+      _ = try p.emitError(DiagCode.ParseExpectedToken, sp, "expected path identifier")
+    },
+  }
+
+  while (p.check(TokenKind.ColonColon)) {
+    const next1 = p.peekAt(1)
+    if (
+      next1.isIdent()
+      || next1.kind == TokenKind.KwSelfLower
+      || next1.kind == TokenKind.KwSelfUpper
+      || next1.kind == TokenKind.KwSuper
+      || next1.kind == TokenKind.KwCrate
+      || (next1.kind == TokenKind.Dollar && p.peekAt(2).kind == TokenKind.KwCrate)
+    ) {
+      _ = p.bump() // `::`
+      if let .Some(seg) = try parsePathSeg(p, mode) {
+        try segs.push(seg)
+      }
+    } else {
+      break
+    }
+  }
+
+  const endSp = p.lastSpan()
+  const segRange = try p.astMut().pushPathSegList(segs.asSlice())
+  return p.astMut().allocPath(Path {
+    .isGlobal = isGlobal,
+    .qself = qself,
+    .qselfPos = qselfPos,
+    .segs = segRange,
+    .span = startSpan.to(endSp),
+  })
+}
+
+/// Parses a type/trait path (allowing `<...>` and `Fn(...)` arguments).
+pub fn parsePath(p: &mut Parser) -> Result<PathId, AllocError> {
+  return parsePathWithMode(p, PATH_TYPE)
+}
+
+/// Parses an expression/pattern path (requiring turbofish `::<...>` for generic args).
+pub fn parseExprPath(p: &mut Parser) -> Result<PathId, AllocError> {
+  return parsePathWithMode(p, PATH_EXPR)
+}
+
+/// Parses HRTB lifetimes `for<'a, 'b>` if present; returns `IdRange.empty()` otherwise.
+pub fn parseHrtbLifetimes(p: &mut Parser) -> Result<IdRange, AllocError> {
+  if (!p.check(TokenKind.KwFor)) {
+    return .Ok(IdRange.empty())
+  }
+  const cp = p.save()
+  _ = p.bump() // `for`
+  if (!eatOpenAngle(p)) {
+    p.restore(cp)
+    return .Ok(IdRange.empty())
+  }
+  var syms = Vec<SymbolId>.new(p.alloc)
+  while (!p.atEof() && !checkCloseAngle(p)) {
+    _ = try parseOuterAttrs(p)
+    const t = p.peek()
+    if (isLifetimeTok(t)) {
+      _ = p.bump()
+      try syms.push(t.sym)
+    } else {
+      _ = try p.emitError(DiagCode.ParseExpectedToken, t.span, "expected lifetime in `for<...>`")
+      break
+    }
+    if (!p.eat(TokenKind.Comma)) {
+      break
+    }
+  }
+  _ = try expectCloseAngle(p)
+  return p.astMut().pushSymbolList(syms.asSlice())
+}
+
+fn parseUseCapturesArgs(p: &mut Parser) -> Result<IdRange, AllocError> {
+  _ = eatOpenAngle(p)
+  var args = Vec<GenericArgId>.new(p.alloc)
+  while (!p.atEof() && !checkCloseAngle(p)) {
+    const t = p.peek()
+    if (isLifetimeTok(t)) {
+      _ = p.bump()
+      try args.push(try p.astMut().allocGenericArg(GenericArg {
+        .kind = GenericArgKind.Lifetime(t.sym),
+        .span = t.span,
+      }))
+    } else if (t.isIdent() || t.kind == TokenKind.KwSelfUpper) {
+      _ = p.bump()
+      const spId = try p.astMut().makeSimplePath(t.sym, t.span)
+      const tyId = try p.astMut().allocTy(TyAstNode {
+        .kind = TyAstKind.Path(spId),
+        .span = t.span,
+      })
+      try args.push(try p.astMut().allocGenericArg(GenericArg {
+        .kind = GenericArgKind.Type(tyId),
+        .span = t.span,
+      }))
+    } else {
+      _ = try p.emitError(DiagCode.ParseExpectedToken, t.span, "expected lifetime or type parameter in `use<...>`")
+      break
+    }
+    if (!p.eat(TokenKind.Comma)) {
+      break
+    }
+  }
+  _ = try expectCloseAngle(p)
+  return p.astMut().pushGenericArgList(args.asSlice())
+}
+
+/// Parses a single trait or lifetime bound (`'a`, `?Sized`, `~const Tr`, `for<'a> Tr`, `use<'a, T>`).
+pub fn parseTraitBound(p: &mut Parser) -> Result<Option<TraitBoundId>, AllocError> {
+  const startSpan = p.peek().span
+  const t0 = p.peek()
+  if (isLifetimeTok(t0)) {
+    _ = p.bump()
+    const id = try p.astMut().allocTraitBound(TraitBound {
+      .kind = TraitBoundKind.Lifetime(t0.sym),
+      .span = t0.span,
+    })
+    return .Ok(.Some(id))
+  }
+  if (t0.kind == TokenKind.KwUse && (p.peekAt(1).kind == TokenKind.Lt || p.peekAt(1).kind == TokenKind.Shl)) {
+    _ = p.bump() // `use`
+    const args = try parseUseCapturesArgs(p)
+    const endSp = p.lastSpan()
+    const id = try p.astMut().allocTraitBound(TraitBound {
+      .kind = TraitBoundKind.UseCaptures { .args = args },
+      .span = startSpan.to(endSp),
+    })
+    return .Ok(.Some(id))
+  }
+  if (t0.kind == TokenKind.OpenParen) {
+    _ = p.bump()
+    const innerOpt = try parseTraitBound(p)
+    _ = try p.expect(TokenKind.CloseParen, "expected `)` closing parenthesized trait bound")
+    return .Ok(innerOpt)
+  }
+  var modifier = TraitBoundModifier.None
+  if (p.eat(TokenKind.Question)) {
+    modifier = TraitBoundModifier.Maybe
+  } else if (p.eat(TokenKind.Tilde)) {
+    _ = try p.expect(TokenKind.KwConst, "expected `const` after `~` in trait bound")
+    modifier = TraitBoundModifier.MaybeConst
+  } else if (p.check(TokenKind.OpenBracket) && p.peekAt(1).kind == TokenKind.KwConst && p.peekAt(2).kind == TokenKind.CloseBracket) {
+    _ = p.bump()
+    _ = p.bump()
+    _ = p.bump()
+    modifier = TraitBoundModifier.Const
+  } else if (p.eat(TokenKind.KwConst)) {
+    modifier = TraitBoundModifier.Const
+  } else if (p.eat(TokenKind.KwAsync)) {
+    modifier = TraitBoundModifier.Async
+  }
+  const hrtb = try parseHrtbLifetimes(p)
+  if (!canStartPath(p)) {
+    if (modifier == TraitBoundModifier.None && hrtb.isEmpty()) {
+      return .Ok(.None)
+    }
+    const sp = p.peek().span
+    _ = try p.emitError(DiagCode.ParseExpectedType, sp, "expected trait path in bound")
+    return .Ok(.None)
+  }
+  const pathId = try parsePathWithMode(p, PATH_TYPE)
+  const endSp = p.lastSpan()
+  const id = try p.astMut().allocTraitBound(TraitBound {
+    .kind = TraitBoundKind.Trait {
+      .modifier = modifier,
+      .hrtbLifetimes = hrtb,
+      .path = pathId,
+    },
+    .span = startSpan.to(endSp),
+  })
+  return .Ok(.Some(id))
+}
+
+fn canStartTraitBound(p: &Parser) -> bool {
+  const t = p.peek()
+  if (isLifetimeTok(t)) { return true }
+  if (t.kind == TokenKind.Question || t.kind == TokenKind.Tilde || t.kind == TokenKind.KwFor || t.kind == TokenKind.OpenParen) {
+    return true
+  }
+  if (t.kind == TokenKind.KwConst || t.kind == TokenKind.KwAsync || t.kind == TokenKind.KwUse) {
+    return true
+  }
+  if (t.kind == TokenKind.OpenBracket && p.peekAt(1).kind == TokenKind.KwConst) {
+    return true
+  }
+  return canStartPath(p)
+}
+
+/// Parses `+`-separated bounds (`Send + Sync + 'static`).
+pub fn parseGenericBounds(p: &mut Parser, allowPlusFirst: bool) -> Result<IdRange, AllocError> {
+  if (allowPlusFirst) {
+    _ = p.eat(TokenKind.Plus)
+  }
+  var bounds = Vec<TraitBoundId>.new(p.alloc)
+  while (canStartTraitBound(p)) {
+    match try parseTraitBound(p) {
+      .Some(bId) => { _ = try bounds.push(bId) },
+      .None => { break },
+    }
+    if (!p.eat(TokenKind.Plus)) {
+      break
+    }
+  }
+  return p.astMut().pushTraitBoundList(bounds.asSlice())
+}
+
+/// Parses generic parameters `<'a: 'b, T: Clone = i32, const N: usize = 4>`, or returns `NO_ID` if none.
+pub fn parseGenericParams(p: &mut Parser) -> Result<GenericParamsId, AllocError> {
+  if (!checkOpenAngle(p)) {
+    return .Ok(NO_ID)
+  }
+  const startSpan = p.peek().span
+  _ = eatOpenAngle(p)
+  var params = Vec<GenericParamId>.new(p.alloc)
+
+  while (!p.atEof() && !checkCloseAngle(p)) {
+    const pAttrs = try parseOuterAttrs(p)
+    const pStart = p.peek().span
+    const t = p.peek()
+    if (isLifetimeTok(t)) {
+      _ = p.bump()
+      var bounds = Vec<TraitBoundId>.new(p.alloc)
+      if (p.eat(TokenKind.Colon)) {
+        while (isLifetimeTok(p.peek())) {
+          const bt = p.bump()
+          try bounds.push(try p.astMut().allocTraitBound(TraitBound {
+            .kind = TraitBoundKind.Lifetime(bt.sym),
+            .span = bt.span,
+          }))
+          if (!p.eat(TokenKind.Plus)) {
+            break
+          }
+        }
+      }
+      const endSp = p.lastSpan()
+      const bRange = try p.astMut().pushTraitBoundList(bounds.asSlice())
+      try params.push(try p.astMut().allocGenericParam(GenericParam {
+        .attrs = pAttrs,
+        .name = t.sym,
+        .kind = GenericParamKind.Lifetime { .bounds = bRange },
+        .span = pStart.to(endSp),
+      }))
+    } else if (p.eat(TokenKind.KwConst)) {
+      const nameOpt = try p.expectIdent("expected const generic parameter name")
+      const nameSym = match nameOpt { .Some(nt) => nt.sym, .None => NO_SYMBOL }
+      _ = try p.expect(TokenKind.Colon, "expected `:` in const generic parameter")
+      const tyId = try parseTy(p)
+      var defaultExpr = NO_ID
+      if (p.eat(TokenKind.Eq)) {
+        if (p.check(TokenKind.OpenBrace)) {
+          defaultExpr = try p.callParseBlock()
+        } else {
+          defaultExpr = try p.callParseExpr()
+        }
+      }
+      const endSp = p.lastSpan()
+      try params.push(try p.astMut().allocGenericParam(GenericParam {
+        .attrs = pAttrs,
+        .name = nameSym,
+        .kind = GenericParamKind.Const { .ty = tyId, .defaultExpr = defaultExpr },
+        .span = pStart.to(endSp),
+      }))
+    } else {
+      const nameOpt = try p.expectIdent("expected generic type parameter name")
+      const nameSym = match nameOpt { .Some(nt) => nt.sym, .None => NO_SYMBOL }
+      var bRange = IdRange.empty()
+      if (p.eat(TokenKind.Colon)) {
+        bRange = try parseGenericBounds(p, false)
+      }
+      var defaultTy = NO_ID
+      if (p.eat(TokenKind.Eq)) {
+        defaultTy = try parseTy(p)
+      }
+      const endSp = p.lastSpan()
+      try params.push(try p.astMut().allocGenericParam(GenericParam {
+        .attrs = pAttrs,
+        .name = nameSym,
+        .kind = GenericParamKind.Type { .bounds = bRange, .defaultTy = defaultTy },
+        .span = pStart.to(endSp),
+      }))
+    }
+    if (!p.eat(TokenKind.Comma)) {
+      break
+    }
+  }
+  _ = try expectCloseAngle(p)
+  const endSp = p.lastSpan()
+  const pRange = try p.astMut().pushGenericParamList(params.asSlice())
+  return p.astMut().allocGenericParams(GenericParams {
+    .params = pRange,
+    .wherePreds = IdRange.empty(),
+    .span = startSpan.to(endSp),
+  })
+}
+
+/// Parses optional `where` clause predicates, attaching them to `genericsId` (allocating one if `NO_ID`).
+pub fn parseWhereClause(p: &mut Parser, genericsId: GenericParamsId) -> Result<GenericParamsId, AllocError> {
+  if (!p.check(TokenKind.KwWhere)) {
+    return .Ok(genericsId)
+  }
+  const startSpan = p.bump().span // `where`
+  var preds = Vec<WherePredId>.new(p.alloc)
+  while (!p.atEof()) {
+    const k = p.peek().kind
+    if (k == TokenKind.OpenBrace || k == TokenKind.Semi || k == TokenKind.Eq) {
+      break
+    }
+    const pStart = p.peek().span
+    if (isLifetimeTok(p.peek())) {
+      const ltTok = p.bump()
+      _ = try p.expect(TokenKind.Colon, "expected `:` in lifetime `where` predicate")
+      var outlives = Vec<SymbolId>.new(p.alloc)
+      while (isLifetimeTok(p.peek())) {
+        try outlives.push(p.bump().sym)
+        if (!p.eat(TokenKind.Plus)) {
+          break
+        }
+      }
+      const endSp = p.lastSpan()
+      const outRange = try p.astMut().pushSymbolList(outlives.asSlice())
+      try preds.push(try p.astMut().allocWherePred(WherePred {
+        .kind = WherePredKind.Region { .lifetime = ltTok.sym, .outlives = outRange },
+        .span = pStart.to(endSp),
+      }))
+    } else {
+      const hrtb = try parseHrtbLifetimes(p)
+      const boundedTy = try parseTy(p)
+      _ = try p.expect(TokenKind.Colon, "expected `:` in `where` bound predicate")
+      const bounds = try parseGenericBounds(p, false)
+      const endSp = p.lastSpan()
+      try preds.push(try p.astMut().allocWherePred(WherePred {
+        .kind = WherePredKind.Bound {
+          .hrtbLifetimes = hrtb,
+          .boundedTy = boundedTy,
+          .bounds = bounds,
+        },
+        .span = pStart.to(endSp),
+      }))
+    }
+    if (!p.eat(TokenKind.Comma)) {
+      break
+    }
+  }
+  const endSp = p.lastSpan()
+  const wpRange = try p.astMut().pushWherePredList(preds.asSlice())
+  if (genericsId == NO_ID) {
+    return p.astMut().allocGenericParams(GenericParams {
+      .params = IdRange.empty(),
+      .wherePreds = wpRange,
+      .span = startSpan.to(endSp),
+    })
+  }
+  var gpMut = &mut p.astMut().generics.asMutSlice()[@cast<usize>(genericsId)]
+  gpMut.wherePreds = wpRange
+  gpMut.span = gpMut.span.to(endSp)
+  return .Ok(genericsId)
+}
+
+// ---------------------------------------------------------------------------
+// Types (`parseTy`)
+// ---------------------------------------------------------------------------
+fn parseFnPtrAbi(p: &mut Parser) -> Result<SymbolId, AllocError> {
+  if (!p.eat(TokenKind.KwExtern)) {
+    return .Ok(p.wk().symRustAbi)
+  }
+  const t = p.peek()
+  if (t.kind == TokenKind.StrLit || t.kind == TokenKind.RawStrLit) {
+    _ = p.bump()
+    return internDataSlice(p, t.dataStart, t.dataLen)
+  }
+  return p.internerMut().internStr("C")
+}
+
+fn canLookaheadFnPtr(p: &mut Parser) -> bool {
+  const k = p.peek().kind
+  if (k == TokenKind.KwFn || k == TokenKind.KwUnsafe || k == TokenKind.KwExtern) {
+    return true
+  }
+  if (k == TokenKind.KwFor) {
+    const cp = p.save()
+    _ = parseHrtbLifetimes(p)
+    const kAfter = p.peek().kind
+    p.restore(cp)
+    return kAfter == TokenKind.KwFn || kAfter == TokenKind.KwUnsafe || kAfter == TokenKind.KwExtern
+  }
+  return false
+}
+
+fn parseFnPtrParam(p: &mut Parser) -> Result<ParamId, AllocError> {
+  const attrs = try parseOuterAttrs(p)
+  const startSpan = p.peek().span
+  const cp = p.save()
+  var hasName = false
+  var patId = NO_ID
+  if (p.peek().kind == TokenKind.Underscore && p.peekAt(1).kind == TokenKind.Colon) {
+    const u = p.bump()
+    _ = p.bump()
+    patId = try p.astMut().allocPat(PatNode { .kind = PatKind.Wild, .span = u.span })
+    hasName = true
+  } else if (p.peek().isIdent() && p.peekAt(1).kind == TokenKind.Colon) {
+    const idTok = p.bump()
+    _ = p.bump()
+    patId = try p.astMut().allocPat(PatNode {
+      .kind = PatKind.Ident {
+        .mode = BindingMode.ByValue,
+        .mutability = Mutability.Not,
+        .name = idTok.sym,
+        .subPat = NO_ID,
+      },
+      .span = idTok.span,
+    })
+    hasName = true
+  } else if (p.peek().kind == TokenKind.KwMut && p.peekAt(1).isIdent() && p.peekAt(2).kind == TokenKind.Colon) {
+    _ = p.bump()
+    const idTok = p.bump()
+    _ = p.bump()
+    patId = try p.astMut().allocPat(PatNode {
+      .kind = PatKind.Ident {
+        .mode = BindingMode.ByValue,
+        .mutability = Mutability.Mut,
+        .name = idTok.sym,
+        .subPat = NO_ID,
+      },
+      .span = startSpan.to(idTok.span),
+    })
+    hasName = true
+  }
+  if (!hasName) {
+    p.restore(cp)
+  }
+  const tyId = try parseTy(p)
+  const endSp = p.lastSpan()
+  return p.astMut().allocParam(Param {
+    .attrs = attrs,
+    .pat = patId,
+    .ty = tyId,
+    .isSelf = false,
+    .span = startSpan.to(endSp),
+  })
+}
+
+fn parseFnPtrTy(p: &mut Parser) -> Result<TyAstId, AllocError> {
+  const startSpan = p.peek().span
+  const hrtb = try parseHrtbLifetimes(p)
+  var safety = Safety.Default
+  if (p.eat(TokenKind.KwUnsafe)) {
+    safety = Safety.Unsafe
+  } else if (p.eat(TokenKind.KwSafe)) {
+    safety = Safety.Safe
+  }
+  const abi = try parseFnPtrAbi(p)
+  _ = try p.expect(TokenKind.KwFn, "expected `fn` in function pointer type")
+  _ = try p.expect(TokenKind.OpenParen, "expected `(` after `fn` in function pointer type")
+
+  var params = Vec<ParamId>.new(p.alloc)
+  var isVariadic = false
+  while (!p.atEof() && !p.check(TokenKind.CloseParen)) {
+    if (p.eat(TokenKind.DotDotDot)) {
+      isVariadic = true
+      _ = p.eat(TokenKind.Comma)
+      break
+    }
+    try params.push(try parseFnPtrParam(p))
+    if (!p.eat(TokenKind.Comma)) {
+      break
+    }
+  }
+  _ = try p.expect(TokenKind.CloseParen, "expected `)` in function pointer type")
+  var retTy = NO_ID
+  if (p.eat(TokenKind.RArrow)) {
+    retTy = try parseTy(p)
+  }
+  const endSp = p.lastSpan()
+  const paramRange = try p.astMut().pushParamList(params.asSlice())
+  return p.astMut().allocTy(TyAstNode {
+    .kind = TyAstKind.FnPtr {
+      .hrtbLifetimes = hrtb,
+      .safety = safety,
+      .abi = abi,
+      .params = paramRange,
+      .isVariadic = isVariadic,
+      .ret = retTy,
+    },
+    .span = startSpan.to(endSp),
+  })
+}
+
+fn canStartContextualDynBound(next1: Token, next2: Token) -> bool {
+  if (isLifetimeTok(next1) || next1.isIdent()) {
+    return true
+  }
+  if (
+    next1.kind == TokenKind.KwSelfLower
+    || next1.kind == TokenKind.KwSelfUpper
+    || next1.kind == TokenKind.KwSuper
+    || next1.kind == TokenKind.KwCrate
+    || (next1.kind == TokenKind.Dollar && next2.kind == TokenKind.KwCrate)
+  ) {
+    return true
+  }
+  if (
+    next1.kind == TokenKind.Question
+    || next1.kind == TokenKind.Tilde
+    || next1.kind == TokenKind.KwFor
+    || next1.kind == TokenKind.OpenParen
+    || next1.kind == TokenKind.KwConst
+    || next1.kind == TokenKind.KwAsync
+    || next1.kind == TokenKind.KwUse
+  ) {
+    return true
+  }
+  return next1.kind == TokenKind.OpenBracket && next2.kind == TokenKind.KwConst
+}
+
+fn parseTyCore(p: &mut Parser, allowPlusBareTrait: bool) -> Result<TyAstId, AllocError> {
+  const tok = p.peek()
+  const startSpan = tok.span
+
+  if (p.eat(TokenKind.Underscore)) {
+    return p.astMut().allocTy(TyAstNode { .kind = TyAstKind.Infer, .span = startSpan })
+  }
+  if (p.eat(TokenKind.Not)) {
+    return p.astMut().allocTy(TyAstNode { .kind = TyAstKind.Never, .span = startSpan })
+  }
+
+  // `& ['a] [mut] Ty` (splitting `&&` when needed)
+  if (tok.kind == TokenKind.And || tok.kind == TokenKind.AndAnd) {
+    if (tok.kind == TokenKind.AndAnd) {
+      _ = p.splitCurrent()
+    }
+    _ = p.bump() // `&`
+    var lt = NO_SYMBOL
+    if (isLifetimeTok(p.peek())) {
+      lt = p.bump().sym
+    }
+    var mutab = p.eat(TokenKind.KwMut) ? Mutability.Mut : Mutability.Not
+    const inner = try parseTyCore(p, false)
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.Ref { .lifetime = lt, .mutability = mutab, .inner = inner },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `*const Ty` / `*mut Ty`
+  if (p.eat(TokenKind.Star)) {
+    var mutab = Mutability.Not
+    if (p.eat(TokenKind.KwMut)) {
+      mutab = Mutability.Mut
+    } else if (!p.eat(TokenKind.KwConst)) {
+      const sp = p.peek().span
+      _ = try p.emitError(DiagCode.ParseExpectedToken, sp, "expected `const` or `mut` after `*` in pointer type")
+    }
+    const inner = try parseTyCore(p, false)
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.Ptr { .mutability = mutab, .inner = inner },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `[Ty]` or `[Ty; len]`
+  if (p.eat(TokenKind.OpenBracket)) {
+    const elem = try parseTy(p)
+    if (p.eat(TokenKind.Semi)) {
+      const lenExpr = try p.callParseExpr()
+      _ = try p.expect(TokenKind.CloseBracket, "expected `]` closing array type")
+      const endSp = p.lastSpan()
+      return p.astMut().allocTy(TyAstNode {
+        .kind = TyAstKind.Array { .elem = elem, .len = lenExpr },
+        .span = startSpan.to(endSp),
+      })
+    }
+    _ = try p.expect(TokenKind.CloseBracket, "expected `]` or `;` in slice/array type")
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.Slice { .elem = elem },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `()`, `(T)`, `(T,)`, `(T1, T2)`
+  if (p.eat(TokenKind.OpenParen)) {
+    if (p.eat(TokenKind.CloseParen)) {
+      const endSp = p.lastSpan()
+      return p.astMut().allocTy(TyAstNode {
+        .kind = TyAstKind.Tuple { .elems = IdRange.empty() },
+        .span = startSpan.to(endSp),
+      })
+    }
+    const first = try parseTyCore(p, true)
+    if (p.eat(TokenKind.Comma)) {
+      var elems = Vec<TyAstId>.new(p.alloc)
+      try elems.push(first)
+      while (!p.atEof() && !p.check(TokenKind.CloseParen)) {
+        try elems.push(try parseTy(p))
+        if (!p.eat(TokenKind.Comma)) {
+          break
+        }
+      }
+      _ = try p.expect(TokenKind.CloseParen, "expected `)` closing tuple type")
+      const endSp = p.lastSpan()
+      const elemRange = try p.astMut().pushTyList(elems.asSlice())
+      return p.astMut().allocTy(TyAstNode {
+        .kind = TyAstKind.Tuple { .elems = elemRange },
+        .span = startSpan.to(endSp),
+      })
+    }
+    _ = try p.expect(TokenKind.CloseParen, "expected `)` closing parenthesized type")
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.Paren { .inner = first },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `impl Trait + ...`
+  if (p.eat(TokenKind.KwImpl)) {
+    const bounds = try parseGenericBounds(p, false)
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.ImplTrait { .bounds = bounds },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `dyn Trait + ...` (strict keyword in 2018+, contextual keyword before a trait bound in 2015)
+  var isDyn = p.eat(TokenKind.KwDyn)
+  if (!isDyn && tok.isContextual(p.wk().kwDyn) && canStartContextualDynBound(p.peekAt(1), p.peekAt(2))) {
+    _ = p.bump()
+    isDyn = true
+  }
+  if (isDyn) {
+    const bounds = try parseGenericBounds(p, false)
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.DynTrait { .bounds = bounds },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `typeof(expr)`
+  if (p.eat(TokenKind.KwTypeof)) {
+    _ = try p.expect(TokenKind.OpenParen, "expected `(` after `typeof`")
+    const exprId = try p.callParseExpr()
+    _ = try p.expect(TokenKind.CloseParen, "expected `)` after `typeof(...)`")
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.Typeof { .expr = exprId },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `[for<'a>] [unsafe|safe] [extern ["ABI"]] fn(...) -> Ret`
+  if (canLookaheadFnPtr(p)) {
+    return parseFnPtrTy(p)
+  }
+
+  // `for<'a> Trait + ...` (Edition 2015 bare HRTB trait object without `dyn`)
+  if (p.check(TokenKind.KwFor)) {
+    const bounds = try parseGenericBounds(p, false)
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.DynTrait { .bounds = bounds },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // Path, `Path!(...)` macro call, or Edition 2015 bare `Trait + ...`
+  if (canStartPath(p)) {
+    const pathId = try parsePathWithMode(p, PATH_TYPE)
+    if (p.eat(TokenKind.Not)) {
+      if let .Some(grp) = try p.captureDelimitedGroup() {
+        const mcId = try p.astMut().allocMacroCall(MacroCall {
+          .path = pathId,
+          .delim = grp.delim,
+          .args = grp.stream,
+          .hasSemi = false,
+          .span = startSpan.to(grp.span),
+        })
+        return p.astMut().allocTy(TyAstNode {
+          .kind = TyAstKind.MacroCall(mcId),
+          .span = startSpan.to(grp.span),
+        })
+      }
+      const sp = p.peek().span
+      _ = try p.emitError(DiagCode.ParseExpectedType, sp, "expected macro delimiter after `!` in type")
+    }
+    if (allowPlusBareTrait && p.check(TokenKind.Plus)) {
+      const firstEndSp = p.lastSpan()
+      const firstBound = try p.astMut().allocTraitBound(TraitBound {
+        .kind = TraitBoundKind.Trait {
+          .modifier = TraitBoundModifier.None,
+          .hrtbLifetimes = IdRange.empty(),
+          .path = pathId,
+        },
+        .span = startSpan.to(firstEndSp),
+      })
+      var bounds = Vec<TraitBoundId>.new(p.alloc)
+      try bounds.push(firstBound)
+      while (p.eat(TokenKind.Plus)) {
+        if (!canStartTraitBound(p)) {
+          break
+        }
+        if let .Some(bId) = try parseTraitBound(p) {
+          try bounds.push(bId)
+        }
+      }
+      const endSp = p.lastSpan()
+      const bRange = try p.astMut().pushTraitBoundList(bounds.asSlice())
+      return p.astMut().allocTy(TyAstNode {
+        .kind = TyAstKind.DynTrait { .bounds = bRange },
+        .span = startSpan.to(endSp),
+      })
+    }
+    const endSp = p.lastSpan()
+    return p.astMut().allocTy(TyAstNode {
+      .kind = TyAstKind.Path(pathId),
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  _ = try p.emitError(DiagCode.ParseExpectedType, tok.span, "expected type")
+  return p.astMut().allocTy(TyAstNode { .kind = TyAstKind.Error, .span = tok.span })
+}
+
+/// Parses a Rust type expression (`allowPlus` enabled).
+pub fn parseTy(p: &mut Parser) -> Result<TyAstId, AllocError> {
+  return parseTyCore(p, true)
+}
+
+/// Parses a Rust type without consuming trailing `+` trait-object bounds (used inside `impl` / `+`-separated bounds).
+pub fn parseTyNoPlus(p: &mut Parser) -> Result<TyAstId, AllocError> {
+  return parseTyCore(p, false)
+}
+
+// ---------------------------------------------------------------------------
+// Patterns (`parsePat`, `parsePatParam`)
+// ---------------------------------------------------------------------------
+fn isRangeOpKind(k: TokenKind) -> bool {
+  return k == TokenKind.DotDot || k == TokenKind.DotDotEq || k == TokenKind.DotDotDot
+}
+
+fn canStartRangeEndPat(p: &Parser) -> bool {
+  const t = p.peek()
+  return isLitOrBoolTok(t.kind) || t.kind == TokenKind.Minus || canStartPath(p)
+}
+
+fn parseRangeBoundExpr(p: &mut Parser) -> Result<ExprId, AllocError> {
+  const startSpan = p.peek().span
+  if (p.eat(TokenKind.Minus)) {
+    const litTok = p.peek()
+    if (litTok.kind == TokenKind.IntLit || litTok.kind == TokenKind.FloatLit) {
+      _ = p.bump()
+      const lit = try parseLitFromToken(p, litTok)
+      const inner = try p.astMut().allocExpr(ExprNode {
+        .kind = ExprKind.Lit(lit),
+        .attrs = IdRange.empty(),
+        .span = litTok.span,
+      })
+      return p.astMut().allocExpr(ExprNode {
+        .kind = ExprKind.Unary { .op = UnOp.Neg, .expr = inner },
+        .attrs = IdRange.empty(),
+        .span = startSpan.to(litTok.span),
+      })
+    }
+    _ = try p.emitError(DiagCode.ParseExpectedPattern, litTok.span, "expected numeric literal after `-` in pattern")
+    return p.astMut().allocExpr(ExprNode { .kind = ExprKind.Error, .attrs = IdRange.empty(), .span = startSpan })
+  }
+  const t = p.peek()
+  if (isLitOrBoolTok(t.kind)) {
+    _ = p.bump()
+    const lit = try parseLitFromToken(p, t)
+    return p.astMut().allocExpr(ExprNode {
+      .kind = ExprKind.Lit(lit),
+      .attrs = IdRange.empty(),
+      .span = t.span,
+    })
+  }
+  if (canStartPath(p)) {
+    const pathId = try parseExprPath(p)
+    const endSp = p.lastSpan()
+    return p.astMut().allocExpr(ExprNode {
+      .kind = ExprKind.Path(pathId),
+      .attrs = IdRange.empty(),
+      .span = startSpan.to(endSp),
+    })
+  }
+  _ = try p.emitError(DiagCode.ParseExpectedPattern, t.span, "expected range bound in pattern")
+  return p.astMut().allocExpr(ExprNode { .kind = ExprKind.Error, .attrs = IdRange.empty(), .span = t.span })
+}
+
+fn parseStructPatFields(p: &mut Parser, pathId: PathId, startSpan: Span) -> Result<PatId, AllocError> {
+  _ = try p.expect(TokenKind.OpenBrace, "expected `{` in struct pattern")
+  var fields = Vec<FieldPatId>.new(p.alloc)
+  var hasRest = false
+  while (!p.atEof() && !p.check(TokenKind.CloseBrace)) {
+    const fAttrs = try parseOuterAttrs(p)
+    const fStart = p.peek().span
+    if (p.eat(TokenKind.DotDot)) {
+      hasRest = true
+      _ = p.eat(TokenKind.Comma)
+      break
+    }
+    var isShorthand = false
+    var mutab = Mutability.Not
+    var mode = BindingMode.ByValue
+    if (p.eat(TokenKind.KwRef)) {
+      mode = BindingMode.ByRef
+    }
+    if (p.eat(TokenKind.KwMut)) {
+      if (mode == BindingMode.ByRef) {
+        mode = BindingMode.ByRefMut
+      } else {
+        mutab = Mutability.Mut
+      }
+    }
+    var fieldName = NO_SYMBOL
+    var fieldTok = p.peek()
+    if (fieldTok.isIdent() || fieldTok.kind == TokenKind.IntLit) {
+      _ = p.bump()
+      if (fieldTok.kind == TokenKind.IntLit) {
+        fieldName = try internDataSlice(p, fieldTok.dataStart, fieldTok.dataLen)
+      } else {
+        fieldName = fieldTok.sym
+      }
+    } else {
+      _ = try p.emitError(DiagCode.ParseExpectedPattern, fieldTok.span, "expected field name in struct pattern")
+      break
+    }
+
+    var patId = NO_ID
+    if (mode == BindingMode.ByValue && mutab == Mutability.Not && p.eat(TokenKind.Colon)) {
+      patId = try parsePat(p)
+    } else {
+      isShorthand = true
+      var subPat = NO_ID
+      if (p.eat(TokenKind.At)) {
+        subPat = try parsePatAtom(p)
+      }
+      const fEndSp = p.lastSpan()
+      patId = try p.astMut().allocPat(PatNode {
+        .kind = PatKind.Ident {
+          .mode = mode,
+          .mutability = mutab,
+          .name = fieldName,
+          .subPat = subPat,
+        },
+        .span = fStart.to(fEndSp),
+      })
+    }
+    const fEndSp2 = p.lastSpan()
+    try fields.push(try p.astMut().allocFieldPat(FieldPat {
+      .attrs = fAttrs,
+      .ident = fieldName,
+      .pat = patId,
+      .isShorthand = isShorthand,
+      .span = fStart.to(fEndSp2),
+    }))
+    if (!p.eat(TokenKind.Comma)) {
+      break
+    }
+  }
+  _ = try p.expect(TokenKind.CloseBrace, "expected `}` closing struct pattern")
+  const endSp = p.lastSpan()
+  const fRange = try p.astMut().pushFieldPatList(fields.asSlice())
+  return p.astMut().allocPat(PatNode {
+    .kind = PatKind.Struct {
+      .path = pathId,
+      .fields = fRange,
+      .hasRest = hasRest,
+    },
+    .span = startSpan.to(endSp),
+  })
+}
+
+fn parsePatAtom(p: &mut Parser) -> Result<PatId, AllocError> {
+  const tok = p.peek()
+  const startSpan = tok.span
+
+  if (p.eat(TokenKind.Underscore)) {
+    return p.astMut().allocPat(PatNode { .kind = PatKind.Wild, .span = startSpan })
+  }
+
+  // `..`, `..end`, `..=end`
+  if (tok.kind == TokenKind.DotDot || tok.kind == TokenKind.DotDotEq) {
+    const inclusive = tok.kind == TokenKind.DotDotEq
+    _ = p.bump()
+    if (inclusive || canStartRangeEndPat(p)) {
+      const hi = try parseRangeBoundExpr(p)
+      const endSp = p.lastSpan()
+      return p.astMut().allocPat(PatNode {
+        .kind = PatKind.Range { .lo = NO_ID, .hi = hi, .inclusive = inclusive },
+        .span = startSpan.to(endSp),
+      })
+    }
+    return p.astMut().allocPat(PatNode { .kind = PatKind.Rest, .span = startSpan })
+  }
+
+  // `& [mut] pat` (split `&&`)
+  if (tok.kind == TokenKind.And || tok.kind == TokenKind.AndAnd) {
+    if (tok.kind == TokenKind.AndAnd) {
+      _ = p.splitCurrent()
+    }
+    _ = p.bump()
+    var mutab = p.eat(TokenKind.KwMut) ? Mutability.Mut : Mutability.Not
+    const inner = try parsePatAtom(p)
+    const endSp = p.lastSpan()
+    return p.astMut().allocPat(PatNode {
+      .kind = PatKind.Ref { .mutability = mutab, .inner = inner },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `box pat`
+  if (p.eat(TokenKind.KwBox)) {
+    const inner = try parsePatAtom(p)
+    const endSp = p.lastSpan()
+    return p.astMut().allocPat(PatNode {
+      .kind = PatKind.Box { .inner = inner },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `const { block }` (Rust 2024 inline const pattern)
+  if (p.check(TokenKind.KwConst) && p.peekAt(1).kind == TokenKind.OpenBrace) {
+    _ = p.bump() // `const`
+    const blk = try p.callParseBlock()
+    const endSp = p.lastSpan()
+    return p.astMut().allocPat(PatNode {
+      .kind = PatKind.ConstBlock { .expr = blk },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `(pat)`, `()`, `(p1,)`, `(p1, p2)`
+  if (p.eat(TokenKind.OpenParen)) {
+    if (p.eat(TokenKind.CloseParen)) {
+      const endSp = p.lastSpan()
+      return p.astMut().allocPat(PatNode {
+        .kind = PatKind.Tuple { .elems = IdRange.empty() },
+        .span = startSpan.to(endSp),
+      })
+    }
+    const first = try parsePat(p)
+    if (p.eat(TokenKind.Comma)) {
+      var elems = Vec<PatId>.new(p.alloc)
+      try elems.push(first)
+      while (!p.atEof() && !p.check(TokenKind.CloseParen)) {
+        try elems.push(try parsePat(p))
+        if (!p.eat(TokenKind.Comma)) {
+          break
+        }
+      }
+      _ = try p.expect(TokenKind.CloseParen, "expected `)` closing tuple pattern")
+      const endSp = p.lastSpan()
+      const eRange = try p.astMut().pushPatList(elems.asSlice())
+      return p.astMut().allocPat(PatNode {
+        .kind = PatKind.Tuple { .elems = eRange },
+        .span = startSpan.to(endSp),
+      })
+    }
+    _ = try p.expect(TokenKind.CloseParen, "expected `)` closing parenthesized pattern")
+    const endSp = p.lastSpan()
+    return p.astMut().allocPat(PatNode {
+      .kind = PatKind.Paren { .inner = first },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `[p1, p2, .., p3]`
+  if (p.eat(TokenKind.OpenBracket)) {
+    var elems = Vec<PatId>.new(p.alloc)
+    while (!p.atEof() && !p.check(TokenKind.CloseBracket)) {
+      try elems.push(try parsePat(p))
+      if (!p.eat(TokenKind.Comma)) {
+        break
+      }
+    }
+    _ = try p.expect(TokenKind.CloseBracket, "expected `]` closing slice pattern")
+    const endSp = p.lastSpan()
+    const eRange = try p.astMut().pushPatList(elems.asSlice())
+    return p.astMut().allocPat(PatNode {
+      .kind = PatKind.Slice { .elems = eRange },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // Literals or `-lit` (and optional range `lo..=hi` / `lo..hi` / `lo...hi` / `lo..`)
+  if (isLitOrBoolTok(tok.kind) || tok.kind == TokenKind.Minus) {
+    const loExpr = try parseRangeBoundExpr(p)
+    if (isRangeOpKind(p.peek().kind)) {
+      const rTok = p.bump()
+      const inclusive = rTok.kind == TokenKind.DotDotEq || rTok.kind == TokenKind.DotDotDot
+      var hi = NO_ID
+      if (inclusive || canStartRangeEndPat(p)) {
+        hi = try parseRangeBoundExpr(p)
+      }
+      const endSp = p.lastSpan()
+      return p.astMut().allocPat(PatNode {
+        .kind = PatKind.Range { .lo = loExpr, .hi = hi, .inclusive = inclusive },
+        .span = startSpan.to(endSp),
+      })
+    }
+    const endSp = p.lastSpan()
+    return p.astMut().allocPat(PatNode {
+      .kind = PatKind.Lit(loExpr),
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // `[ref] [mut] ident [@ subpat]`
+  if (tok.kind == TokenKind.KwRef || tok.kind == TokenKind.KwMut) {
+    var mode = p.eat(TokenKind.KwRef) ? BindingMode.ByRef : BindingMode.ByValue
+    var mutab = Mutability.Not
+    if (p.eat(TokenKind.KwMut)) {
+      if (mode == BindingMode.ByRef) {
+        mode = BindingMode.ByRefMut
+      } else {
+        mutab = Mutability.Mut
+      }
+    }
+    const idOpt = try p.expectIdent("expected identifier in binding pattern")
+    const nameSym = match idOpt { .Some(it) => it.sym, .None => NO_SYMBOL }
+    var subPat = NO_ID
+    if (p.eat(TokenKind.At)) {
+      subPat = try parsePatAtom(p)
+    }
+    const endSp = p.lastSpan()
+    return p.astMut().allocPat(PatNode {
+      .kind = PatKind.Ident {
+        .mode = mode,
+        .mutability = mutab,
+        .name = nameSym,
+        .subPat = subPat,
+      },
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  // Path-headed patterns: `x`, `x @ pat`, `Foo { ... }`, `Some(x)`, `Mod::C`, `MIN..=MAX`, `mac!(...)`
+  if (canStartPath(p)) {
+    const isBareSingleIdent = tok.isIdent()
+    && p.peekAt(1).kind != TokenKind.ColonColon
+      && p.peekAt(1).kind != TokenKind.OpenParen
+      && p.peekAt(1).kind != TokenKind.OpenBrace
+      && p.peekAt(1).kind != TokenKind.Not
+      && !isRangeOpKind(p.peekAt(1).kind)
+    if (isBareSingleIdent) {
+      const idTok = p.bump()
+      var subPat = NO_ID
+      if (p.eat(TokenKind.At)) {
+        subPat = try parsePatAtom(p)
+      }
+      const endSp = p.lastSpan()
+      return p.astMut().allocPat(PatNode {
+        .kind = PatKind.Ident {
+          .mode = BindingMode.ByValue,
+          .mutability = Mutability.Not,
+          .name = idTok.sym,
+          .subPat = subPat,
+        },
+        .span = startSpan.to(endSp),
+      })
+    }
+
+    const pathId = try parseExprPath(p)
+    if (p.eat(TokenKind.Not)) {
+      if let .Some(grp) = try p.captureDelimitedGroup() {
+        const mcId = try p.astMut().allocMacroCall(MacroCall {
+          .path = pathId,
+          .delim = grp.delim,
+          .args = grp.stream,
+          .hasSemi = false,
+          .span = startSpan.to(grp.span),
+        })
+        return p.astMut().allocPat(PatNode {
+          .kind = PatKind.MacroCall(mcId),
+          .span = startSpan.to(grp.span),
+        })
+      }
+    }
+    if (p.check(TokenKind.OpenBrace)) {
+      return parseStructPatFields(p, pathId, startSpan)
+    }
+    if (p.eat(TokenKind.OpenParen)) {
+      var elems = Vec<PatId>.new(p.alloc)
+      while (!p.atEof() && !p.check(TokenKind.CloseParen)) {
+        try elems.push(try parsePat(p))
+        if (!p.eat(TokenKind.Comma)) {
+          break
+        }
+      }
+      _ = try p.expect(TokenKind.CloseParen, "expected `)` closing tuple struct pattern")
+      const endSp = p.lastSpan()
+      const eRange = try p.astMut().pushPatList(elems.asSlice())
+      return p.astMut().allocPat(PatNode {
+        .kind = PatKind.TupleStruct { .path = pathId, .elems = eRange },
+        .span = startSpan.to(endSp),
+      })
+    }
+    if (isRangeOpKind(p.peek().kind)) {
+      const rTok = p.bump()
+      const inclusive = rTok.kind == TokenKind.DotDotEq || rTok.kind == TokenKind.DotDotDot
+      const loExpr = try p.astMut().allocExpr(ExprNode {
+        .kind = ExprKind.Path(pathId),
+        .attrs = IdRange.empty(),
+        .span = startSpan.to(rTok.span),
+      })
+      var hi = NO_ID
+      if (inclusive || canStartRangeEndPat(p)) {
+        hi = try parseRangeBoundExpr(p)
+      }
+      const endSp = p.lastSpan()
+      return p.astMut().allocPat(PatNode {
+        .kind = PatKind.Range { .lo = loExpr, .hi = hi, .inclusive = inclusive },
+        .span = startSpan.to(endSp),
+      })
+    }
+    const endSp = p.lastSpan()
+    return p.astMut().allocPat(PatNode {
+      .kind = PatKind.Path(pathId),
+      .span = startSpan.to(endSp),
+    })
+  }
+
+  _ = try p.emitError(DiagCode.ParseExpectedPattern, tok.span, "expected pattern")
+  return p.astMut().allocPat(PatNode { .kind = PatKind.Error, .span = tok.span })
+}
+
+/// Parses a full Rust pattern (including leading `|` and top-level `A | B` or-patterns).
+pub fn parsePat(p: &mut Parser) -> Result<PatId, AllocError> {
+  const startSpan = p.peek().span
+  _ = p.eat(TokenKind.Or) // optional leading `|` (Rust 2021+)
+  const first = try parsePatAtom(p)
+  if (!p.check(TokenKind.Or)) {
+    return .Ok(first)
+  }
+  var pats = Vec<PatId>.new(p.alloc)
+  try pats.push(first)
+  while (p.eat(TokenKind.Or)) {
+    try pats.push(try parsePatAtom(p))
+  }
+  const endSp = p.lastSpan()
+  const pRange = try p.astMut().pushPatList(pats.asSlice())
+  return p.astMut().allocPat(PatNode {
+    .kind = PatKind.Or { .pats = pRange },
+    .span = startSpan.to(endSp),
+  })
+}
+
+/// Parses a parameter-level pattern without top-level `|` (`$:pat_param` / fn & closure parameters).
+pub fn parsePatParam(p: &mut Parser) -> Result<PatId, AllocError> {
+  return parsePatAtom(p)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+test "rust.parser.ty_pat attributes, visibility, paths, generics, bounds, types, patterns" {
+  var a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var ta = TokenArena.new(a)
+  var astArena = AstArena.new(a)
+  var diags = DiagBag.new(a)
+
+  var src: &[u8] =
+  "#[cfg(unix)] #[unsafe(no_mangle)] pub(in crate::inner) "
+  "Vec<Vec<Item<'a, Out = &'static mut [u8; 4]>>> "
+  "for<'a> fn(&'a mut [u8], ...) -> impl Fn(i32) -> bool + use<'a> "
+  "| Some(ref mut x @ 1..=10) | S { a, b: [head, .., tail], .. }"
+
+  var rng = expectOk(lexer.lexToArena(a, 0, src, 2024, &mut interner, &mut ta, &mut diags))
+  expectFalse(diags.hasErrors())
+
+  var nullHooks: *const void = nullptr
+  var p = Parser.newFromArena(a, &mut ta, rng.firstTok, rng.tokCount, &mut astArena, &mut interner, &mut diags, 2024, nullHooks)
+
+  var attrs = expectOk(parseOuterAttrs(&mut p))
+  expectEqual(attrs.len, 2u32)
+  var attrSl = astArena.attrList(attrs)
+  var attr0 = astArena.attrs.asSlice()[attrSl[0]]
+  expectEqual(attr0.style, AttrStyle.Outer)
+  expectFalse(attr0.isDoc)
+  var attr1 = astArena.attrs.asSlice()[attrSl[1]]
+  var a1Segs = astArena.pathSegList(astArena.paths.asSlice()[attr1.path].segs)
+  expectEqual(astArena.pathSegs.asSlice()[a1Segs[0]].ident, interner.wk.kwUnsafe)
+
+  var vis = expectOk(parseVisibility(&mut p))
+  expectEqual(vis.kind, VisKind.Restricted)
+
+  // Nested `>>` splitting in `Vec<Vec<Item<'a, Out = &'static mut [u8; 4]>>>`
+  var ty1 = expectOk(parseTy(&mut p))
+  expectFalse(Type.isVariant(&astArena.tys.asSlice()[ty1].kind, .Error))
+
+  // `for<'a> fn(&'a mut [u8], ...) -> impl Fn(i32) -> bool + use<'a>`
+  var ty2 = expectOk(parseTy(&mut p))
+  expectTrue(Type.isVariant(&astArena.tys.asSlice()[ty2].kind, .FnPtr))
+
+  // Or-pattern with leading `|`, range pattern, ref mut `@`, struct + slice rest
+  var pat1 = expectOk(parsePat(&mut p))
+  expectTrue(Type.isVariant(&astArena.pats.asSlice()[pat1].kind, .Or))
+  expectFalse(diags.hasErrors())
+  expectTrue(p.atEof())
+}
+
+test "rust.parser.ty_pat qualified paths, pub tuple field, generic params, where clause" {
+  var a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var ta = TokenArena.new(a)
+  var astArena = AstArena.new(a)
+  var diags = DiagBag.new(a)
+
+  var src: &[u8] =
+  "pub (i32, i32) "
+  "<<T as A>::B as C>::Item; "
+  "<'a: 'b, T: ?Sized + ~const Clone = u8, const N: usize = 8> "
+  "where for<'x> T: FnMut(&'x str) -> () + 'x, 'a: 'b"
+
+  var rng = expectOk(lexer.lexToArena(a, 0, src, 2024, &mut interner, &mut ta, &mut diags))
+  expectFalse(diags.hasErrors())
+
+  var nullHooks: *const void = nullptr
+  var p = Parser.newFromArena(a, &mut ta, rng.firstTok, rng.tokCount, &mut astArena, &mut interner, &mut diags, 2024, nullHooks)
+
+  // `pub (i32, i32)` must parse `pub` and leave `(i32, i32)` intact for the tuple type!
+  var vis = expectOk(parseVisibility(&mut p))
+  expectEqual(vis.kind, VisKind.Public)
+  var tupTy = expectOk(parseTy(&mut p))
+  expectTrue(Type.isVariant(&astArena.tys.asSlice()[tupTy].kind, .Tuple))
+
+  // `<<T as A>::B as C>::Item` tests opening `<<` splitting and qualified paths!
+  var qPath = expectOk(parsePath(&mut p))
+  expectTrue(astArena.paths.asSlice()[qPath].qself != NO_ID)
+  expectTrue(p.eat(TokenKind.Semi))
+
+  var gpId = expectOk(parseGenericParams(&mut p))
+  expectTrue(gpId != NO_ID)
+  var gpId2 = expectOk(parseWhereClause(&mut p, gpId))
+  expectEqual(gpId2, gpId)
+  expectEqual(astArena.generics.asSlice()[gpId2].params.len, 3u32)
+  expectEqual(astArena.generics.asSlice()[gpId2].wherePreds.len, 2u32)
+  expectFalse(diags.hasErrors())
+  expectTrue(p.atEof())
+}
+
+test "rust.parser.ty_pat bool literals in patterns and const generic args" {
+  var a = testAlloc()
+  var interner = expectOk(IdentInterner.new(a))
+  var ta = TokenArena.new(a)
+  var astArena = AstArena.new(a)
+  var diags = DiagBag.new(a)
+
+  var src: &[u8] = "true | false; Foo<true, false>"
+  var rng = expectOk(lexer.lexToArena(a, 0, src, 2024, &mut interner, &mut ta, &mut diags))
+  expectFalse(diags.hasErrors())
+
+  var nullHooks: *const void = nullptr
+  var p = Parser.newFromArena(a, &mut ta, rng.firstTok, rng.tokCount, &mut astArena, &mut interner, &mut diags, 2024, nullHooks)
+
+  var pat = expectOk(parsePat(&mut p))
+  expectTrue(Type.isVariant(&astArena.pats.asSlice()[pat].kind, .Or))
+  expectTrue(p.eat(TokenKind.Semi))
+
+  // Verify `canStartTyArgNotConst` classifies `true`/`false` as const args (not type args)
+  _ = expectOk(parsePath(&mut p))
+  expectFalse(diags.hasErrors())
+  expectTrue(p.atEof())
+
+  // Edition 2015 contextual `dyn`: `&dyn Trait` parses as Ref(DynTrait), while `dyn::Item` and `dyn` parse as Path!
+  var src15: &[u8] = "&dyn Trait; dyn::Item; dyn"
+  var rng15 = expectOk(lexer.lexToArena(a, 1, src15, 2015, &mut interner, &mut ta, &mut diags))
+  expectFalse(diags.hasErrors())
+  var p15 = Parser.newFromArena(a, &mut ta, rng15.firstTok, rng15.tokCount, &mut astArena, &mut interner, &mut diags, 2015, nullHooks)
+  var tyDynRef = expectOk(parseTy(&mut p15))
+  if let TyAstKind.Ref { inner, .. } = astArena.tys.asSlice()[tyDynRef].kind {
+    expectTrue(Type.isVariant(&astArena.tys.asSlice()[inner].kind, .DynTrait))
+  } else {
+    expectTrue(false)
+  }
+  expectTrue(p15.eat(TokenKind.Semi))
+  var tyDynMod = expectOk(parseTy(&mut p15))
+  expectTrue(Type.isVariant(&astArena.tys.asSlice()[tyDynMod].kind, .Path))
+  expectTrue(p15.eat(TokenKind.Semi))
+  var tyDynBare = expectOk(parseTy(&mut p15))
+  expectTrue(Type.isVariant(&astArena.tys.asSlice()[tyDynBare].kind, .Path))
+  expectFalse(diags.hasErrors())
+  expectTrue(p15.atEof())
+}

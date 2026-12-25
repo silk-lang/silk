@@ -1,0 +1,3964 @@
+//! Dual-backend (Direct + LLVM) parallel codegen, caching, `.vrlib` archive, and linking engine
+//! (`rust.codegen`).
+//!
+//! # Architecture
+//! - **Direct path** (`x86_emit` on `x86_64-unknown-linux-gnu`, `aarch64_emit` on
+//!   `aarch64-apple-darwin`, `wasm_emission` on WebAssembly): runs `ssa_legalize.legalize` +
+//!   `ssa_pipeline.prepare` at the requested optimization level, caches encoded backend fragments
+//!   by `ContentHash`, packs relocatable objects via `driver.direct_link.packObject`, and links
+//!   executables/libraries in-process via `driver.elf_link.link` or `driver.direct_link.linkExecutable`.
+//! - **LLVM path** (`--backend=llvm` or non-direct targets): runs `ssa_legalize.legalize` +
+//!   `ssa_promotion.promoteScalars`, emits `SLKF` bitcode fragments via `backend.ssa_llvm`, compiles
+//!   to LLVM bitcode via `backend.bitcode.compile`, compiles bitcode in parallel across worker
+//!   threads using in-process `libLLVM` (`backend.llvm_native.compileBitcode`, falling back to
+//!   `clang` only when `libLLVM` is unavailable), caches `.o` objects in `cacheDir`, and links
+//!   in-process on Linux x86-64 via `driver.elf_link.link` (or `ld.lld`/`wasm-ld`/`lld-link`/
+//!   `clang` on other targets).
+//! - **`.vrlib` archives**: standard Unix GNU `ar` archives (`!<arch>\n`) containing a `/`
+//!   32-bit symbol table, `lib.vrmeta`, and compiled `.o` (or `.vfrag`) members so `driver.elf_link`,
+//!   `ld.lld`, and `rust.metadata` consume them directly.
+import backend.aarch64_emit as aarch64_emit
+import backend.aarch64_helpers as aarch64_helpers
+import backend.aarch64_macho_object as a64_macho_obj
+import backend.aarch64_object as a64_obj
+import backend.aarch64_object {
+  Fragment as A64Fragment,
+  Object as A64Object,
+  ObjectError as A64ObjectError,
+  Pointer as A64Pointer,
+}
+import backend.bitcode as bitcode_mod
+import backend.bitcode_text as bitcode_text
+import backend.llvm_native as llvm_native
+import backend.llvm_native { NativeCompileResult }
+import backend.ssa_data { DataObject, DataPointer, Lowered, LoweredFunction }
+import backend.ssa_function { Kind, OptLevel as SsaOptLevel, SsaFunction }
+import backend.ssa_legalize { LegalizeOptions, legalize as ssaLegalize }
+import backend.ssa_llvm as ssa_llvm
+import backend.ssa_llvm { EmitError as LlvmEmitError, EmitOptions as LlvmEmitOptions }
+import backend.ssa_pipeline as ssa_pipeline
+import backend.ssa_pipeline { Skipped }
+import backend.ssa_promotion { promoteScalars }
+import backend.ssa_verification as ssa_verification
+import backend.wasm_emission as wasm_emission
+import backend.wasm_object as wasm_obj
+import backend.wasm_object {
+  Fragment as WasmFragment,
+  Object as WasmObject,
+  Pointer as WasmPointer,
+  WasmError,
+}
+import backend.x86_elf_object as x86_elf_obj
+import backend.x86_emit as x86_emit
+import backend.x86_helpers as x86_helpers
+import backend.x86_object as x86_obj
+import backend.x86_object {
+  Fragment as X86Fragment,
+  Object as X86Object,
+  ObjectError as X86ObjectError,
+  Pointer as X86Pointer,
+}
+import backend.x86_unwind as x86_unwind
+import driver.codegen_cache as codegen_cache
+import driver.direct_link as direct_link
+import driver.direct_link { DirectLinkOptions }
+import driver.elf_input as elf_input
+import driver.elf_link as elf_link
+import driver.elf_link { LibraryInput, LinkOptions as ElfLinkOptions }
+import driver.host_rename as host_rename
+import driver.native_toolchain as native_toolchain
+import driver.wasm_names { FunctionNames }
+import driver.worker_group { WorkerContext, runWorkers }
+import rust.options { BackendKind, CrateType, EmitKind, EmitSpec, LtoKind, OptLevel, RustOptions }
+import rust.runtime as rust_rt
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.intern_index { combineHash, InternIndex, NO_ENTRY }
+import semantic.target { Id as TargetId, Target as SemTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU32Be, readU16Le, readU32Be, readU32Le, readU64Le }
+import std.env as env
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.mem.system { SystemAllocator }
+import std.os.fs as os_fs
+import std.os.fs { FsError }
+import std.os.toolchain as os_toolchain
+import std.path as path_mod
+import std.proc { Command, ProcError, Stdio }
+import std.sync.atomic { AtomicUsize, Ordering }
+import std.text as text
+import std.thread as thread
+test import backend.ssa_function {
+  AbiExtension,
+  AtomicOrdering,
+  Binary,
+  CallingConvention,
+  Cast,
+  Modify,
+  ParameterAbi,
+  Predicate,
+  none,
+}
+test import std.testing {
+  expectEqual,
+  expectErr,
+  expectFalse,
+  expectOk,
+  expectSome,
+  expectStrEqual,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+const USIZE_MAX: usize = ~0usize
+const VRLIB_META_NAME: str = "lib.vrmeta"
+
+/// Dedicated system allocator backing parallel worker batches so workers never contend on or race
+/// with a single-threaded caller allocator (such as `testAlloc()`).
+static _workerSysAlloc: SystemAllocator = { ._reserved = 0 }
+
+fn workerAllocRef() -> AllocRef {
+  return unsafe {
+    var raw = @cast<*SystemAllocator>(&_workerSysAlloc)
+    AllocRef.from(&mut *raw)
+  }
+}
+
+/// One lowered codegen unit (CGU) produced by MIR->SSA lowering or `rust.runtime`.
+pub owned struct CodegenUnit {
+  pub name: ByteBuf,
+  pub unit: Lowered,
+  pub hash: ContentHash,
+  pub exports: Vec<ByteBuf>,
+}
+
+impl CodegenUnit {
+  /// Constructs a [`CodegenUnit`] with explicit `name`, `unit`, and content `hash`.
+  pub fn make(
+    a: AllocRef,
+    name: &[u8],
+    unit: Lowered,
+    hash: ContentHash,
+  ) -> Result<CodegenUnit, AllocError> {
+    var exports = Vec<ByteBuf>.new(a)
+    const fns = unit.functions.asSlice()
+    for (var i: usize = 0; i < fns.len; i++) {
+      if (fns[i].exported.len() > 0) {
+        try exports.push(try fns[i].exported.clone(a))
+      }
+    }
+    return .Ok(CodegenUnit {
+      .name = try ByteBuf.fromSlice(a, name),
+      .unit = unit,
+      .hash = hash,
+      .exports = exports,
+    })
+  }
+}
+
+/// Complete input to [`compileUnits`] / [`compileToTarget`].
+pub owned struct CodegenInput {
+  pub units: Vec<CodegenUnit>,
+  pub crateName: ByteBuf,
+  pub crateType: CrateType,
+  pub metadataBytes: ByteBuf,
+  pub nativeObjects: Vec<ByteBuf>,
+  pub nativeArchives: Vec<ByteBuf>,
+  pub searchPaths: Vec<ByteBuf>,
+  pub linkLibs: Vec<ByteBuf>,
+  pub rpaths: Vec<ByteBuf>,
+  pub hasMain: bool,
+  pub workingDir: ByteBuf,
+  pub clangPath: ByteBuf,
+}
+
+impl CodegenInput {
+  /// Creates an empty [`CodegenInput`] configured for `crateName` and `crateType`.
+  pub fn new(a: AllocRef, crateName: &[u8], crateType: CrateType) -> Result<CodegenInput, AllocError> {
+    return .Ok(CodegenInput {
+      .units = Vec<CodegenUnit>.new(a),
+      .crateName = try ByteBuf.fromSlice(a, crateName),
+      .crateType = crateType,
+      .metadataBytes = ByteBuf.new(a),
+      .nativeObjects = Vec<ByteBuf>.new(a),
+      .nativeArchives = Vec<ByteBuf>.new(a),
+      .searchPaths = Vec<ByteBuf>.new(a),
+      .linkLibs = Vec<ByteBuf>.new(a),
+      .rpaths = Vec<ByteBuf>.new(a),
+      .hasMain = crateType == CrateType.Bin,
+      .workingDir = ByteBuf.new(a),
+      .clangPath = ByteBuf.new(a),
+    })
+  }
+}
+
+/// One emitted build artifact on disk.
+pub owned struct CodegenArtifact {
+  pub kind: EmitKind,
+  pub path: ByteBuf,
+}
+
+/// Result returned on successful code generation and linking.
+pub owned struct CodegenOutcome {
+  pub usedBackend: BackendKind,
+  pub targetId: TargetId,
+  pub outputPath: ByteBuf,
+  pub objectPaths: Vec<ByteBuf>,
+  pub artifacts: Vec<CodegenArtifact>,
+  pub cacheHits: usize,
+  pub cacheMisses: usize,
+}
+
+/// Unified codegen / linking error.
+pub owned enum CodegenError {
+  Message(ByteBuf),
+  Alloc(AllocError),
+}
+
+impl CodegenError {
+  /// Diagnostic message slice (`"out of memory"` for allocation errors).
+  pub fn asBytes(self: &Self) -> &[u8] {
+    if (Type.isVariant(self, .Message)) {
+      return Type.payload(self, .Message).asBytes()
+    }
+    return "out of memory"
+  }
+
+  /// Returns `true` when this failure is an allocation error.
+  pub fn isAlloc(self: &Self) -> bool {
+    return Type.isVariant(self, .Alloc)
+  }
+}
+
+/// Unpacked `.vrlib` / Unix `ar` archive contents.
+pub owned struct VrlibArchive {
+  pub metadataBytes: ByteBuf,
+  pub memberNames: Vec<ByteBuf>,
+  pub objectBlobs: Vec<ByteBuf>,
+  pub wasmFragments: Vec<ByteBuf>,
+}
+
+fn cgErrStr(a: AllocRef, msg: &[u8]) -> CodegenError {
+  return match ByteBuf.fromSlice(a, msg) {
+    .Ok(b) => CodegenError.Message(b),
+    .Err(e) => CodegenError.Alloc(e),
+  }
+}
+
+fn cgErr2(a: AllocRef, prefix: &[u8], detail: &[u8]) -> CodegenError {
+  var b = match ByteBuf.fromSlice(a, prefix) {
+    .Ok(v) => v,
+    .Err(e) => { return CodegenError.Alloc(e) },
+  }
+  match b.pushBytes(detail) {
+    .Ok(_) => {},
+    .Err(e) => { return CodegenError.Alloc(e) },
+  }
+  return CodegenError.Message(b)
+}
+
+fn mapBuf(r: Result<ByteBuf, AllocError>) -> Result<ByteBuf, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapBool(r: Result<bool, AllocError>) -> Result<bool, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapOptBuf(r: Result<Option<ByteBuf>, AllocError>) -> Result<Option<ByteBuf>, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocVecU32(r: Result<Vec<u32>, AllocError>) -> Result<Vec<u32>, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocVecUsize(r: Result<Vec<usize>, AllocError>) -> Result<Vec<usize>, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocCmd(r: Result<Command, AllocError>) -> Result<Command, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocX86Obj(r: Result<X86Object, AllocError>) -> Result<X86Object, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocA64Obj(r: Result<A64Object, AllocError>) -> Result<A64Object, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocWasmObj(r: Result<WasmObject, AllocError>) -> Result<WasmObject, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn emptyX86Fn(a: AllocRef) -> x86_obj.Function {
+  return x86_obj.Function {
+    .symbol = ByteBuf.new(a),
+    .exported = ByteBuf.new(a),
+    .code = ByteBuf.new(a),
+    .relocations = Vec<x86_obj.Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<x86_obj.RodataJumpEntry>.new(a),
+    .unwind = x86_unwind.UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+    .align64 = false,
+  }
+}
+
+fn emptyX86Obj(a: AllocRef) -> X86Object {
+  return X86Object {
+    .symbol = ByteBuf.new(a),
+    .alignment = 1u64,
+    .image = ByteBuf.new(a),
+    .pointers = Vec<X86Pointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = false,
+    .seen = false,
+  }
+}
+
+fn emptyA64Fn(a: AllocRef) -> a64_obj.Function {
+  return a64_obj.Function {
+    .symbol = ByteBuf.new(a),
+    .exported = ByteBuf.new(a),
+    .code = ByteBuf.new(a),
+    .relocations = Vec<a64_obj.Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<a64_obj.RodataJumpEntry>.new(a),
+    .unwind = a64_obj.UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+  }
+}
+
+fn emptyA64Obj(a: AllocRef) -> A64Object {
+  return A64Object {
+    .symbol = ByteBuf.new(a),
+    .alignment = 1u64,
+    .image = ByteBuf.new(a),
+    .pointers = Vec<A64Pointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = false,
+    .seen = false,
+    .exported = false,
+  }
+}
+
+owned struct CmdCapture {
+  code: i32,
+  stdout: ByteBuf,
+  stderr: ByteBuf,
+}
+
+fn drainFd(a: AllocRef, fd: i32) -> Result<ByteBuf, AllocError> {
+  var out = ByteBuf.new(a)
+  if (fd < 0) {
+    return .Ok(out)
+  }
+  var chunk: [4096]u8 = {}
+  while (true) {
+    var n = unsafe { os_fs.read(fd, @cast<*void>(&mut chunk[0]), 4096usize) }
+    if (n < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) {
+        continue
+      }
+      break
+    }
+    if (n == 0) {
+      break
+    }
+    var sl: &[u8] = { .ptr = @cast<*const u8>(&chunk[0]), .len = @cast<usize>(n) }
+    try out.pushBytes(sl)
+  }
+  return .Ok(out)
+}
+
+fn runCommandCapture(
+  a: AllocRef,
+  cmd: &mut Command,
+  captureStdout: bool,
+  what: &[u8],
+) -> Result<CmdCapture, CodegenError> {
+  cmd.stdinMode(Stdio.Null)
+  cmd.stdoutMode(captureStdout ? Stdio.Pipe : Stdio.Null)
+  cmd.stderrMode(Stdio.Pipe)
+  var child = match cmd.spawn() {
+    .Ok(ch) => ch,
+    .Err(pe) => {
+      if (pe == ProcError.AllocFailed) {
+        return .Err(.Alloc(.OutOfMemory))
+      }
+      return .Err(cgErr2(a, "failed to execute ", what))
+    },
+  }
+  var outBytes = captureStdout ? try mapBuf(drainFd(a, child.stdoutFd)) : ByteBuf.new(a)
+  var errBytes = try mapBuf(drainFd(a, child.stderrFd))
+  var st = match child.waitStatus() {
+    .Ok(s) => s,
+    .Err(pe) => {
+      if (pe == ProcError.AllocFailed) {
+        return .Err(.Alloc(.OutOfMemory))
+      }
+      return .Err(cgErr2(a, "failed to wait on ", what))
+    },
+  }
+  const rc = match st.code() {
+    .Some(c) => c,
+    .None => -1,
+  }
+  return .Ok(CmdCapture { .code = rc, .stdout = outBytes, .stderr = errBytes })
+}
+
+// =================================================================================================
+// Target & Backend Selection Helpers
+// =================================================================================================
+/// Maps Rust optimization options to backend SSA [`OptLevel`].
+pub fn toSsaOptLevel(opt: OptLevel) -> SsaOptLevel {
+  return match opt {
+    OptLevel.O0 => SsaOptLevel.O0,
+    OptLevel.O1 => SsaOptLevel.O1,
+    OptLevel.O2 => SsaOptLevel.O2,
+    OptLevel.O3 => SsaOptLevel.O3,
+    OptLevel.Os => SsaOptLevel.Os,
+    OptLevel.Oz => SsaOptLevel.Oz,
+  }
+}
+
+/// Maps Rust optimization options to `llvm_native.compileBitcode` optimization code (`0..=5`).
+pub fn toLlvmOptCode(opt: OptLevel) -> u8 {
+  return match opt {
+    OptLevel.O0 => 0u8,
+    OptLevel.O1 => 1u8,
+    OptLevel.O2 => 2u8,
+    OptLevel.O3 => 3u8,
+    OptLevel.Os => 4u8,
+    OptLevel.Oz => 5u8,
+  }
+}
+
+/// Returns Clang `-O*` flag for `opt`.
+pub fn llvmOptFlag(opt: OptLevel) -> str<'static> {
+  return match opt {
+    OptLevel.O0 => "-O0",
+    OptLevel.O1 => "-O1",
+    OptLevel.O2 => "-O2",
+    OptLevel.O3 => "-O3",
+    OptLevel.Os => "-Os",
+    OptLevel.Oz => "-Oz",
+  }
+}
+
+/// Resolves target triple string from `opts` (defaulting to `host`).
+pub fn resolveTargetId(
+  a: AllocRef,
+  opts: &RustOptions,
+  host: &SemTarget,
+) -> Result<TargetId, CodegenError> {
+  match &opts.targetTriple {
+    .None => { return .Ok(host.id()) },
+    .Some(raw) => {
+      const s = raw.asStr()
+      match SemTarget.resolve(s) {
+        .Some(t) => { return .Ok(t.id()) },
+        .None => {
+          const b = raw.asBytes()
+          if (text.eq(b, "x86_64-unknown-linux-musl")) {
+            return .Ok(TargetId.X8664UnknownLinuxGnu)
+          }
+          if (text.eq(b, "aarch64-unknown-linux-musl")) {
+            return .Ok(TargetId.Aarch64UnknownLinuxGnu)
+          }
+          if (text.eq(b, "x86_64-pc-windows-gnu")) {
+            return .Ok(TargetId.X8664PcWindowsMsvc)
+          }
+          return .Err(cgErr2(a, "unsupported target triple: ", b))
+        },
+      }
+    },
+  }
+}
+
+/// Returns `true` when `targetId` has an in-process Direct backend emitter.
+pub fn supportsDirectTarget(targetId: TargetId) -> bool {
+  return targetId == TargetId.X8664UnknownLinuxGnu
+    || targetId == TargetId.Aarch64AppleDarwin
+    || rust_rt.isWasmTarget(targetId)
+}
+
+/// Returns `true` when any lowered function across `units` contains a `returns_twice` call (`setjmp`).
+pub fn unitsHaveReturnsTwice(units: &[CodegenUnit]) -> bool {
+  for (var ui: usize = 0; ui < units.len; ui++) {
+    const fns = units[ui].unit.functions.asSlice()
+    for (var fi: usize = 0; fi < fns.len; fi++) {
+      if (fns[fi].function.hasReturnsTwice()) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/// Chooses `Direct` vs `Llvm` based on CLI options, target support, LTO mode, and Wasm SjLj needs.
+pub fn resolveBackend(
+  opts: &RustOptions,
+  targetId: TargetId,
+  units: &[CodegenUnit],
+) -> BackendKind {
+  if (opts.backend != BackendKind.Auto) {
+    return opts.backend
+  }
+  if (!supportsDirectTarget(targetId) || opts.lto != LtoKind.None) {
+    return BackendKind.Llvm
+  }
+  if (rust_rt.isWasmTarget(targetId) && unitsHaveReturnsTwice(units)) {
+    return BackendKind.Llvm
+  }
+  return BackendKind.Direct
+}
+
+fn llvmTriple(targetId: TargetId) -> str<'static> {
+  return match targetId {
+    TargetId.Aarch64AppleDarwin => "arm64-apple-macosx14.0.0",
+    TargetId.X8664AppleDarwin => "x86_64-apple-macosx14.0.0",
+    TargetId.X8664UnknownLinuxGnu => "x86_64-unknown-linux-gnu",
+    TargetId.Aarch64UnknownLinuxGnu => "aarch64-unknown-linux-gnu",
+    TargetId.X8664PcWindowsMsvc => "x86_64-pc-windows-msvc",
+    TargetId.Wasm32UnknownUnknown => "wasm32-unknown-unknown",
+    TargetId.Wasm32Wasip1 => "wasm32-wasip1",
+    TargetId.Wasm32Wasip2 => "wasm32-wasip2",
+    TargetId.Wasm64UnknownUnknown => "wasm64-unknown-unknown",
+  }
+}
+
+fn llvmTargetCpu(targetId: TargetId) -> str<'static> {
+  return match targetId {
+    TargetId.X8664UnknownLinuxGnu => "x86-64",
+    TargetId.Aarch64UnknownLinuxGnu => "generic",
+    TargetId.X8664AppleDarwin => "penryn",
+    TargetId.Aarch64AppleDarwin => "apple-m1",
+    TargetId.X8664PcWindowsMsvc => "x86-64",
+    _ => "generic",
+  }
+}
+
+fn llvmRelocMode(targetId: TargetId) -> u8 {
+  return match targetId {
+    TargetId.Aarch64AppleDarwin => 2u8,
+    TargetId.X8664AppleDarwin => 2u8,
+    TargetId.X8664UnknownLinuxGnu => 2u8,
+    TargetId.Aarch64UnknownLinuxGnu => 2u8,
+    _ => 0u8,
+  }
+}
+
+/// The content hash of `unit`: every function, data object and weak declaration, in full, so
+/// units that a backend could compile differently never share a hash.
+pub fn hashLoweredUnit(unit: &Lowered) -> ContentHash {
+  var st = ContentHash.stream()
+  st.appendStr("silk-rust-unit-v2")
+  const fns = unit.functions.asSlice()
+  st.appendWord(@cast<u64>(fns.len), 8)
+  for (var i: usize = 0; i < fns.len; i++) {
+    st.appendWord(@cast<u64>(fns[i].exported.len()), 8)
+    st.append(fns[i].exported.asBytes())
+    fns[i].function.appendContent(&mut st)
+  }
+  const objs = unit.objects.asSlice()
+  st.appendWord(@cast<u64>(objs.len), 8)
+  for (var i: usize = 0; i < objs.len; i++) {
+    const o = &objs[i]
+    st.appendWord(@cast<u64>(o.symbol.len()), 8)
+    st.append(o.symbol.asBytes())
+    st.appendWord(o.alignment, 8)
+    st.appendByte((o.framed ? 1u8 : 0u8) | (o.local ? 2u8 : 0u8) | (o.readonly ? 4u8 : 0u8) | (o.exported ? 8u8 : 0u8))
+    st.appendWord(@cast<u64>(o.image.len()), 8)
+    st.append(o.image.asBytes())
+    const ptrs = o.pointers.asSlice()
+    st.appendWord(@cast<u64>(ptrs.len), 8)
+    for (var pi: usize = 0; pi < ptrs.len; pi++) {
+      st.appendWord(@cast<u64>(ptrs[pi].offset), 8)
+      st.appendWord(@cast<u64>(ptrs[pi].symbol.len()), 8)
+      st.append(ptrs[pi].symbol.asBytes())
+      st.appendWord(ptrs[pi].addend, 8)
+      st.appendWord(@cast<u64>(ptrs[pi].size), 8)
+      st.appendWord(@cast<u64>(ptrs[pi].blockTag), 4)
+    }
+  }
+  const weaks = unit.weakObjects.asSlice()
+  st.appendWord(@cast<u64>(weaks.len), 8)
+  for (var i: usize = 0; i < weaks.len; i++) {
+    st.appendWord(@cast<u64>(weaks[i].len()), 8)
+    st.append(weaks[i].asBytes())
+  }
+  return st.finish()
+}
+
+/// The cache key of unit `index` with content `hash`: emission also names the unit's internal
+/// symbols after its index (`__rcgu<index>_`), and qualifies them when `qualified`.
+fn unitCacheKey(hash: ContentHash, index: usize, qualified: bool) -> ContentHash {
+  var st = ContentHash.stream()
+  st.appendStr("silk-rust-unit-key-v1")
+  st.appendWord(hash.high, 8)
+  st.appendWord(hash.low, 8)
+  st.appendWord(@cast<u64>(index), 8)
+  st.appendByte(qualified ? 1u8 : 0u8)
+  return st.finish()
+}
+
+// =================================================================================================
+// Unix GNU `ar` Archive Codec for `.vrlib` / `.a`
+// =================================================================================================
+fn elfDefinedExportSymbols(
+  a: AllocRef,
+  objBytes: &[u8],
+  outSyms: &mut Vec<ByteBuf>,
+) -> Result<bool, AllocError> {
+  if (
+    objBytes.len < 64usize
+    || objBytes[0] != 0x7Fu8
+    || objBytes[1] != @cast<u8>('E')
+    || objBytes[2] != @cast<u8>('L')
+    || objBytes[3] != @cast<u8>('F')
+    || objBytes[4] != 2u8
+    || objBytes[5] != 1u8
+    || readU16Le(objBytes, 16usize) != 1u16
+  ) {
+    return .Ok(false)
+  }
+  const shoff = @cast<usize>(readU64Le(objBytes, 40usize))
+  const shentsize = @cast<usize>(readU16Le(objBytes, 58usize))
+  const shnum = @cast<usize>(readU16Le(objBytes, 60usize))
+  if (shentsize < 64usize || shoff > objBytes.len || shnum * shentsize > objBytes.len - shoff) {
+    return .Ok(false)
+  }
+  var symSh: usize = USIZE_MAX
+  for (var s: usize = 0; s < shnum; s++) {
+    const hdr = shoff + s * shentsize
+    if (readU32Le(objBytes, hdr + 4usize) == 2u32) {
+      symSh = s
+      break
+    }
+  }
+  if (symSh == USIZE_MAX) {
+    return .Ok(true)
+  }
+  const hdr = shoff + symSh * shentsize
+  const symOff = @cast<usize>(readU64Le(objBytes, hdr + 24usize))
+  const symSz = @cast<usize>(readU64Le(objBytes, hdr + 32usize))
+  const strSh = @cast<usize>(readU32Le(objBytes, hdr + 40usize))
+  const symEnt = @cast<usize>(readU64Le(objBytes, hdr + 56usize))
+  if (symEnt < 24usize || symOff > objBytes.len || symSz > objBytes.len - symOff || strSh >= shnum) {
+    return .Ok(false)
+  }
+  const strHdr = shoff + strSh * shentsize
+  const strOff = @cast<usize>(readU64Le(objBytes, strHdr + 24usize))
+  const strSz = @cast<usize>(readU64Le(objBytes, strHdr + 32usize))
+  if (strOff > objBytes.len || strSz > objBytes.len - strOff) {
+    return .Ok(false)
+  }
+  const count = symSz / symEnt
+  for (var i: usize = 0; i < count; i++) {
+    const ent = symOff + i * symEnt
+    const stName = @cast<usize>(readU32Le(objBytes, ent))
+    const stInfo = objBytes[ent + 4usize]
+    const stShndx = readU16Le(objBytes, ent + 6usize)
+    const bind = stInfo >> 4
+    if (stShndx != 0u16 && (bind == 1u8 || bind == 2u8) && stName > 0usize && stName < strSz) {
+      var end = strOff + stName
+      const strEnd = strOff + strSz
+      while (end < strEnd && objBytes[end] != 0u8) {
+        end = end + 1usize
+      }
+      if (end > strOff + stName) {
+        try outSyms.push(try ByteBuf.fromSlice(a, objBytes[strOff + stName..end]))
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+fn appendArHeaderField(
+  out: &mut ByteBuf,
+  textBytes: &[u8],
+  width: usize,
+) -> Result<bool, AllocError> {
+  var i: usize = 0
+  while (i < width && i < textBytes.len) {
+    try out.push(textBytes[i])
+    i = i + 1usize
+  }
+  while (i < width) {
+    try out.push(32u8)
+    i = i + 1usize
+  }
+  return .Ok(true)
+}
+
+fn appendArMemberHeader(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  nameField: &[u8],
+  payloadLen: usize,
+) -> Result<bool, AllocError> {
+  try appendArHeaderField(out, nameField, 16usize)
+  try appendArHeaderField(out, "0", 12usize)
+  try appendArHeaderField(out, "0", 6usize)
+  try appendArHeaderField(out, "0", 6usize)
+  try appendArHeaderField(out, "644", 8usize)
+  var szBuf = ByteBuf.new(a)
+  try szBuf.pushU64(@cast<u64>(payloadLen))
+  try appendArHeaderField(out, szBuf.asBytes(), 10usize)
+  try out.pushStr("`\n")
+  return .Ok(true)
+}
+
+/// One member passed into [`buildArArchive`].
+pub owned struct ArArchiveInput {
+  pub name: ByteBuf,
+  pub data: ByteBuf,
+}
+
+/// Builds a GNU `!<arch>\n` archive with a 32-bit `/` symbol table covering defined global/weak
+/// ELF64 symbols, optional `//` long-name table, and all `members`.
+pub fn buildArArchive(a: AllocRef, members: &[ArArchiveInput]) -> Result<ByteBuf, AllocError> {
+  // 1. Collect symbol table entries (symbolName -> memberIndex) and optional `//` long-name offsets.
+  var symNames = Vec<ByteBuf>.new(a)
+  var symMembers = Vec<usize>.new(a)
+  var memberSyms = Vec<ByteBuf>.new(a)
+  for (var mi: usize = 0; mi < members.len; mi++) {
+    memberSyms.clear()
+    _ = try elfDefinedExportSymbols(a, members[mi].data.asBytes(), &mut memberSyms)
+    const ms = memberSyms.asSlice()
+    for (var si: usize = 0; si < ms.len; si++) {
+      try symNames.push(try ms[si].clone(a))
+      try symMembers.push(mi)
+    }
+  }
+
+  var extTable = ByteBuf.new(a)
+  var nameFields = try Vec<ByteBuf>.withCapacity(a, members.len)
+  for (var mi: usize = 0; mi < members.len; mi++) {
+    const nm = members[mi].name.asBytes()
+    if (nm.len <= 15usize) {
+      var fld = try ByteBuf.fromSlice(a, nm)
+      try fld.push('/')
+      try nameFields.push(fld)
+    } else {
+      const extOff = extTable.len()
+      try extTable.pushBytes(nm)
+      try extTable.pushStr("/\n")
+      var fld = try ByteBuf.fromStr(a, "/")
+      try fld.pushU64(@cast<u64>(extOff))
+      try nameFields.push(fld)
+    }
+  }
+
+  // 2. Compute exact archive offsets for `/` symbol table references.
+  var symTabSize: usize = 0
+  const snSlice = symNames.asSlice()
+  if (snSlice.len > 0usize) {
+    symTabSize = 4usize + snSlice.len * 4usize
+    for (var si: usize = 0; si < snSlice.len; si++) {
+      symTabSize = symTabSize + snSlice[si].len() + 1usize
+    }
+  }
+
+  var cursor: usize = 8usize // "!<arch>\n"
+  if (symTabSize > 0usize) {
+    cursor = cursor + 60usize + symTabSize
+    if ((cursor & 1usize) != 0usize) {
+      cursor = cursor + 1usize
+    }
+  }
+  if (extTable.len() > 0usize) {
+    cursor = cursor + 60usize + extTable.len()
+    if ((cursor & 1usize) != 0usize) {
+      cursor = cursor + 1usize
+    }
+  }
+
+  var memberHdrOffsets = try Vec<u32>.withCapacity(a, members.len)
+  for (var mi: usize = 0; mi < members.len; mi++) {
+    try memberHdrOffsets.push(@cast<u32>(cursor))
+    cursor = cursor + 60usize + members[mi].data.len()
+    if ((cursor & 1usize) != 0usize) {
+      cursor = cursor + 1usize
+    }
+  }
+
+  // 3. Emit archive stream.
+  var out = try ByteBuf.withCapacity(a, cursor)
+  try out.pushStr("!<arch>\n")
+
+  if (symTabSize > 0usize) {
+    try appendArMemberHeader(a, &mut out, "/", symTabSize)
+    try appendU32Be(&mut out, @cast<u32>(snSlice.len))
+    const smSlice = symMembers.asSlice()
+    const mOffSlice = memberHdrOffsets.asSlice()
+    for (var si: usize = 0; si < snSlice.len; si++) {
+      try appendU32Be(&mut out, mOffSlice[smSlice[si]])
+    }
+    for (var si: usize = 0; si < snSlice.len; si++) {
+      try out.pushBytes(snSlice[si].asBytes())
+      try out.push(0u8)
+    }
+    if ((out.len() & 1usize) != 0usize) {
+      try out.push(10u8)
+    }
+  }
+
+  if (extTable.len() > 0usize) {
+    try appendArMemberHeader(a, &mut out, "//", extTable.len())
+    try out.pushBytes(extTable.asBytes())
+    if ((out.len() & 1usize) != 0usize) {
+      try out.push(10u8)
+    }
+  }
+
+  const nfSlice = nameFields.asSlice()
+  for (var mi: usize = 0; mi < members.len; mi++) {
+    try appendArMemberHeader(a, &mut out, nfSlice[mi].asBytes(), members[mi].data.len())
+    try out.pushBytes(members[mi].data.asBytes())
+    if ((out.len() & 1usize) != 0usize) {
+      try out.push(10u8)
+    }
+  }
+
+  return .Ok(out)
+}
+
+/// Packs `metadataBytes` (`lib.vrmeta`), compiled object blobs (`objectBlobs`), and optional direct
+/// Wasm fragments (`wasmFragments`) into a standard `.vrlib` GNU `ar` archive.
+pub fn buildVrlib(
+  a: AllocRef,
+  metadataBytes: &[u8],
+  objectBlobs: &[ByteBuf],
+  wasmFragments: &[ByteBuf],
+) -> Result<ByteBuf, AllocError> {
+  var members = Vec<ArArchiveInput>.new(a)
+  if (metadataBytes.len > 0usize) {
+    try members.push(ArArchiveInput {
+      .name = try ByteBuf.fromStr(a, VRLIB_META_NAME),
+      .data = try ByteBuf.fromSlice(a, metadataBytes),
+    })
+  }
+  for (var i: usize = 0; i < objectBlobs.len; i++) {
+    var nm = try ByteBuf.fromStr(a, "cgu")
+    try nm.pushU64(@cast<u64>(i))
+    try nm.pushStr(".o")
+    try members.push(ArArchiveInput {
+      .name = nm,
+      .data = try objectBlobs[i].clone(a),
+    })
+  }
+  for (var i: usize = 0; i < wasmFragments.len; i++) {
+    var nm = try ByteBuf.fromStr(a, "cgu")
+    try nm.pushU64(@cast<u64>(i))
+    try nm.pushStr(".vfrag")
+    try members.push(ArArchiveInput {
+      .name = nm,
+      .data = try wasmFragments[i].clone(a),
+    })
+  }
+  return buildArArchive(a, members.asSlice())
+}
+
+fn parseArDecimalBytes(raw: &[u8]) -> usize {
+  var acc: usize = 0
+  for (var i: usize = 0; i < raw.len; i++) {
+    const ch = raw[i]
+    if (ch >= 48u8 && ch <= 57u8) {
+      acc = acc * 10usize + @cast<usize>(ch - 48u8)
+    } else if (acc > 0usize) {
+      break
+    }
+  }
+  return acc
+}
+
+fn trimArMemberName(raw: &[u8]) -> &[u8] {
+  var end = raw.len
+  while (end > 0usize && raw[end - 1usize] == 32u8) {
+    end = end - 1usize
+  }
+  if (end > 1usize && raw[end - 1usize] == 47u8) {
+    end = end - 1usize
+  }
+  return raw[0..end]
+}
+
+/// Parses a `.vrlib` (or `.a`) Unix `ar` archive, extracting `lib.vrmeta`, `.o` blobs, and `.vfrag`
+/// fragments cleanly without spawning `ar`.
+pub fn readVrlib(a: AllocRef, bytes: &[u8]) -> Result<VrlibArchive, CodegenError> {
+  if (bytes.len < 8usize || !text.startsWith(bytes, "!<arch>\n")) {
+    return .Err(cgErrStr(a, "invalid .vrlib archive header (expected !<arch>\\n)"))
+  }
+  var out = VrlibArchive {
+    .metadataBytes = ByteBuf.new(a),
+    .memberNames = Vec<ByteBuf>.new(a),
+    .objectBlobs = Vec<ByteBuf>.new(a),
+    .wasmFragments = Vec<ByteBuf>.new(a),
+  }
+  var extNames: &[u8] = { .ptr = nullptr, .len = 0 }
+  var pos: usize = 8usize
+  while (pos + 60usize <= bytes.len) {
+    if (bytes[pos + 58usize] != 96u8 || bytes[pos + 59usize] != 10u8) {
+      return .Err(cgErrStr(a, "corrupt .vrlib archive member header"))
+    }
+    const rawName = bytes[pos..pos + 16usize]
+    const memberSz = parseArDecimalBytes(bytes[pos + 48usize..pos + 58usize])
+    const payloadPos = pos + 60usize
+    if (payloadPos + memberSz > bytes.len) {
+      return .Err(cgErrStr(a, "truncated .vrlib archive member payload"))
+    }
+    const payload = bytes[payloadPos..payloadPos + memberSz]
+    const trimmed = trimArMemberName(rawName)
+    const isSym32 = rawName[0] == 47u8 && rawName[1] == 32u8
+    const isSym64 = text.eq(trimmed, "/SYM64")
+    const isExt = rawName[0] == 47u8 && rawName[1] == 47u8 && rawName[2] == 32u8
+
+    if (isExt) {
+      extNames = payload
+    } else if (!isSym32 && !isSym64) {
+      var mName = ByteBuf.new(a)
+      if (rawName[0] == 47u8 && rawName[1] >= 48u8 && rawName[1] <= 57u8) {
+        const nameOff = parseArDecimalBytes(rawName[1..16])
+        if (nameOff < extNames.len) {
+          var end = nameOff
+          while (end < extNames.len && extNames[end] != 10u8 && extNames[end] != 47u8 && extNames[end] != 0u8) {
+            end = end + 1usize
+          }
+          mName = try mapBuf(ByteBuf.fromSlice(a, extNames[nameOff..end]))
+        }
+      } else {
+        mName = try mapBuf(ByteBuf.fromSlice(a, trimmed))
+      }
+
+      const nameSlice = mName.asBytes()
+      if (text.eq(nameSlice, VRLIB_META_NAME)) {
+        out.metadataBytes = try mapBuf(ByteBuf.fromSlice(a, payload))
+      } else if (text.endsWith(nameSlice, ".vfrag")) {
+        try mapBool(out.wasmFragments.push(try mapBuf(ByteBuf.fromSlice(a, payload))))
+      } else {
+        try mapBool(out.objectBlobs.push(try mapBuf(ByteBuf.fromSlice(a, payload))))
+      }
+      try mapBool(out.memberNames.push(mName))
+    }
+
+    pos = payloadPos + memberSz
+    if ((pos & 1usize) != 0usize) {
+      pos = pos + 1usize
+    }
+  }
+  return .Ok(out)
+}
+
+// =================================================================================================
+// SSA -> Direct Fragment Emission & Per-CGU Internal Symbol Qualification
+// =================================================================================================
+fn qualifyInternalName(a: AllocRef, cguIdx: usize, name: &[u8]) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.fromStr(a, "__rcgu")
+  try out.pushU64(@cast<u64>(cguIdx))
+  try out.push('_')
+  try out.pushBytes(name)
+  return .Ok(out)
+}
+
+/// Hash index over `list`: entry `i` of the result is `list[i]`.
+fn indexNames(a: AllocRef, list: &[ByteBuf]) -> Result<InternIndex, CodegenError> {
+  var index = match InternIndex.withCapacity(a, list.len) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  for (var i: usize = 0; i < list.len; i++) {
+    match index.record(InternIndex.hashBytes(combineHash(0u64, 0u64), list[i].asBytes())) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+  }
+  return .Ok(index)
+}
+
+fn indexContains(index: &InternIndex, list: &[ByteBuf], needle: &[u8]) -> bool {
+  var cur = index.first(InternIndex.hashBytes(combineHash(0u64, 0u64), needle))
+  while (cur != NO_ENTRY) {
+    if (text.eq(list[cur].asBytes(), needle)) {
+      return true
+    }
+    cur = index.after(cur)
+  }
+  return false
+}
+
+fn toX86DataObject(a: AllocRef, obj: &DataObject) -> Result<X86Object, AllocError> {
+  const srcPtrs = obj.pointers.asSlice()
+  var ptrs = try Vec<X86Pointer>.withCapacity(a, srcPtrs.len)
+  for (var i: usize = 0; i < srcPtrs.len; i++) {
+    try ptrs.push(X86Pointer {
+      .offset = srcPtrs[i].offset,
+      .symbol = try srcPtrs[i].symbol.clone(a),
+      .addend = srcPtrs[i].addend,
+      .size = srcPtrs[i].size,
+    })
+  }
+  return .Ok(X86Object {
+    .symbol = try obj.symbol.clone(a),
+    .alignment = obj.alignment,
+    .image = try obj.image.clone(a),
+    .pointers = ptrs,
+    .framed = obj.framed,
+    .local = obj.local,
+    .readonly = obj.readonly && srcPtrs.len == 0usize,
+    .seen = false,
+  })
+}
+
+fn toA64DataObject(a: AllocRef, obj: &DataObject) -> Result<A64Object, AllocError> {
+  const srcPtrs = obj.pointers.asSlice()
+  var ptrs = try Vec<A64Pointer>.withCapacity(a, srcPtrs.len)
+  for (var i: usize = 0; i < srcPtrs.len; i++) {
+    try ptrs.push(A64Pointer {
+      .offset = srcPtrs[i].offset,
+      .symbol = try srcPtrs[i].symbol.clone(a),
+      .addend = srcPtrs[i].addend,
+      .size = srcPtrs[i].size,
+    })
+  }
+  return .Ok(A64Object {
+    .symbol = try obj.symbol.clone(a),
+    .alignment = obj.alignment,
+    .image = try obj.image.clone(a),
+    .pointers = ptrs,
+    .framed = obj.framed,
+    .local = obj.local,
+    .readonly = obj.readonly && srcPtrs.len == 0usize,
+    .seen = false,
+    .exported = obj.exported,
+  })
+}
+
+fn toWasmDataObject(a: AllocRef, obj: &DataObject) -> Result<WasmObject, AllocError> {
+  const srcPtrs = obj.pointers.asSlice()
+  var ptrs = try Vec<WasmPointer>.withCapacity(a, srcPtrs.len)
+  for (var i: usize = 0; i < srcPtrs.len; i++) {
+    try ptrs.push(WasmPointer {
+      .offset = srcPtrs[i].offset,
+      .symbol = try srcPtrs[i].symbol.clone(a),
+      .addend = srcPtrs[i].addend,
+      .size = srcPtrs[i].size,
+    })
+  }
+  return .Ok(WasmObject {
+    .symbol = try obj.symbol.clone(a),
+    .alignment = obj.alignment,
+    .image = try obj.image.clone(a),
+    .pointers = ptrs,
+    .framed = obj.framed,
+    .local = obj.local,
+    .readonly = obj.readonly,
+  })
+}
+
+fn prepareFunctionForBackend(
+  a: AllocRef,
+  f: &mut SsaFunction,
+  targetId: TargetId,
+  backend: BackendKind,
+  optLevel: OptLevel,
+) -> Result<bool, AllocError> {
+  _ = try ssa_verification.verify(a, f, "rust.lower_ssa")
+  const isWasm = rust_rt.isWasmTarget(targetId)
+  const isAarch64 = targetId == TargetId.Aarch64AppleDarwin || targetId == TargetId.Aarch64UnknownLinuxGnu
+  if (backend == BackendKind.Llvm) {
+    const legOpts = LegalizeOptions {
+      .widenNarrowWide = true,
+      .lowerWideDivRem = false,
+      .lowerWideFloatCasts = false,
+    }
+    _ = try ssaLegalize(f, legOpts)
+    _ = try promoteScalars(f)
+    return .Ok(true)
+  }
+  const legOpts = LegalizeOptions {
+    .widenNarrowWide = true,
+    .lowerWideDivRem = isWasm,
+    .lowerWideFloatCasts = isWasm,
+  }
+  _ = try ssaLegalize(f, legOpts)
+  var skipped = Skipped.none(a)
+  // `prepare` optimizes for the generic SSA target.
+  _ = try ssa_pipeline.prepare(f, toSsaOptLevel(optLevel), &skipped, isAarch64, isWasm)
+  return .Ok(true)
+}
+
+fn x86FragNeedsInt128(frag: &X86Fragment) -> bool {
+  const fns = frag.functions.asSlice()
+  for (var fi: usize = 0; fi < fns.len; fi++) {
+    const syms = fns[fi].symbols.asSlice()
+    for (var si: usize = 0; si < syms.len; si++) {
+      const s = syms[si].asBytes()
+      if (
+        text.eq(s, "__silk_udivti3")
+        || text.eq(s, "__silk_umodti3")
+        || text.eq(s, "__silk_divti3")
+        || text.eq(s, "__silk_modti3")
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+fn a64FragNeedsInt128(frag: &A64Fragment) -> bool {
+  const fns = frag.functions.asSlice()
+  for (var fi: usize = 0; fi < fns.len; fi++) {
+    const syms = fns[fi].symbols.asSlice()
+    for (var si: usize = 0; si < syms.len; si++) {
+      const s = syms[si].asBytes()
+      if (
+        text.eq(s, "__silk_udivti3")
+        || text.eq(s, "__silk_umodti3")
+        || text.eq(s, "__silk_divti3")
+        || text.eq(s, "__silk_modti3")
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+// Direct-backend functions are prepared and emitted independently, so workers take them from a
+// shared counter. Each worker copies its function into its own allocator and writes only the
+// slots it claimed; the fragment is assembled in function order, the same for any thread count.
+owned struct DirectEmitSlot {
+  x86: x86_obj.Function,
+  a64: a64_obj.Function,
+  /// The emitter's detail when it rejected the function.
+  unsupported: Option<ByteBuf>,
+  oom: bool,
+}
+
+unsafe impl Send for DirectEmitSlot {}
+
+struct DirectEmitQueue {
+  fns: *const LoweredFunction,
+  slots: *DirectEmitSlot,
+  count: usize,
+  next: AtomicUsize,
+  cguIdx: usize,
+  targetId: TargetId,
+  optLevel: OptLevel,
+  qualifyLocals: bool,
+}
+
+fn emitDirectFunction(sysA: AllocRef, q: &DirectEmitQueue, lf: &LoweredFunction, slot: &mut DirectEmitSlot) -> Result<bool, AllocError> {
+  var f = try lf.function.clone(sysA)
+  _ = try prepareFunctionForBackend(sysA, &mut f, q.targetId, BackendKind.Direct, q.optLevel)
+  const expSym = lf.exported.asBytes()
+  var linkSym = (q.qualifyLocals && expSym.len == 0usize)
+  ? try qualifyInternalName(sysA, q.cguIdx, f.name())
+  : try ByteBuf.fromSlice(sysA, f.name())
+  if (q.targetId == TargetId.X8664UnknownLinuxGnu) {
+    match x86_emit.emit(sysA, &f, linkSym.asBytes(), expSym, toSsaOptLevel(q.optLevel)) {
+      .Ok(v) => { slot.x86 = v },
+      .Err(err) => {
+        match err {
+          X86ObjectError.Unsupported(u) => { slot.unsupported = .Some(try ByteBuf.fromSlice(sysA, u.detail.asBytes())) },
+          X86ObjectError.Alloc(e) => { return .Err(e) },
+        }
+      },
+    }
+  } else {
+    match aarch64_emit.emit(sysA, &f, linkSym.asBytes(), expSym) {
+      .Ok(v) => { slot.a64 = v },
+      .Err(err) => {
+        match err {
+          A64ObjectError.Unsupported(u) => { slot.unsupported = .Some(try ByteBuf.fromSlice(sysA, u.detail.asBytes())) },
+          A64ObjectError.Alloc(e) => { return .Err(e) },
+        }
+      },
+    }
+  }
+  return .Ok(true)
+}
+
+fn runDirectEmitQueue(worker: WorkerContext) -> bool {
+  var sysA = workerAllocRef()
+  unsafe {
+    var q = &*@cast<*const DirectEmitQueue>(worker.context)
+    while (true) {
+      var i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.count) { break }
+      var slot = &mut *(q.slots + i)
+      if let .Err(_) = emitDirectFunction(sysA, q, &*(q.fns + i), slot) {
+        slot.oom = true
+      }
+    }
+  }
+  return true
+}
+
+/// Prepares and emits every function of `fns` for the x86_64 or AArch64 direct backend.
+fn emitDirectFunctions(
+  a: AllocRef,
+  cguIdx: usize,
+  fns: &[LoweredFunction],
+  targetId: TargetId,
+  optLevel: OptLevel,
+  qualifyLocals: bool,
+) -> Result<Vec<DirectEmitSlot>, CodegenError> {
+  var sysA = workerAllocRef()
+  var slots = match Vec<DirectEmitSlot>.withCapacity(sysA, fns.len) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  for (var i: usize = 0; i < fns.len; i++) {
+    try mapBool(slots.push(DirectEmitSlot {
+      .x86 = emptyX86Fn(sysA), .a64 = emptyA64Fn(sysA), .unsupported = Option<ByteBuf>.None, .oom = false
+    }))
+  }
+  unsafe {
+    var queue: DirectEmitQueue = {
+      .fns = fns.ptr,
+      .slots = slots.asMutSlice().ptr,
+      .count = fns.len,
+      .next = AtomicUsize.new(0),
+      .cguIdx = cguIdx,
+      .targetId = targetId,
+      .optLevel = optLevel,
+      .qualifyLocals = qualifyLocals,
+    }
+    match runWorkers(a, { .context = @cast<*const void>(&queue) }, &runDirectEmitQueue, fns.len, thread.availableParallelism()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+  }
+  return .Ok(slots)
+}
+
+fn emitCguDirectFragment(
+  a: AllocRef,
+  cguIdx: usize,
+  unit: &mut Lowered,
+  targetId: TargetId,
+  optLevel: OptLevel,
+  qualifyLocals: bool,
+  localSymOut: &mut Vec<ByteBuf>,
+) -> Result<ByteBuf, CodegenError> {
+  // Identify unit-local (non-exported) definitions so multi-CGU links don't collide.
+  var internalSyms = Vec<ByteBuf>.new(a)
+  const fnMut = unit.functions.asMutSlice()
+  for (var fi: usize = 0; fi < fnMut.len; fi++) {
+    if (fnMut[fi].exported.len() == 0usize) {
+      const nm = fnMut[fi].function.name()
+      try mapBool(internalSyms.push(try mapBuf(ByteBuf.fromSlice(a, nm))))
+      if (qualifyLocals) {
+        try mapBool(localSymOut.push(try mapBuf(qualifyInternalName(a, cguIdx, nm))))
+      } else {
+        try mapBool(localSymOut.push(try mapBuf(ByteBuf.fromSlice(a, nm))))
+      }
+    }
+  }
+  const objSlice = unit.objects.asSlice()
+  for (var oi: usize = 0; oi < objSlice.len; oi++) {
+    if (!objSlice[oi].exported) {
+      const nm = objSlice[oi].symbol.asBytes()
+      try mapBool(internalSyms.push(try mapBuf(ByteBuf.fromSlice(a, nm))))
+      if (qualifyLocals) {
+        try mapBool(localSymOut.push(try mapBuf(qualifyInternalName(a, cguIdx, nm))))
+      } else {
+        try mapBool(localSymOut.push(try mapBuf(ByteBuf.fromSlice(a, nm))))
+      }
+    }
+  }
+
+  const internals = internalSyms.asSlice()
+  const internalIndex = try indexNames(a, internals)
+
+  if (targetId == TargetId.X8664UnknownLinuxGnu) {
+    var frag = X86Fragment.new(a)
+    var slots = try emitDirectFunctions(a, cguIdx, fnMut, targetId, optLevel, qualifyLocals)
+    var sMut = slots.asMutSlice()
+    for (var fi: usize = 0; fi < sMut.len; fi++) {
+      if (sMut[fi].oom) { return .Err(.Alloc(.OutOfMemory)) }
+      if let .Some(detail) = &sMut[fi].unsupported {
+        return .Err(cgErr2(a, "x86 direct emit unsupported: ", detail.asBytes()))
+      }
+      var emitted = replace(&mut sMut[fi].x86, emptyX86Fn(a))
+      if (qualifyLocals) {
+        var syMut = emitted.symbols.asMutSlice()
+        for (var si: usize = 0; si < syMut.len; si++) {
+          if (indexContains(&internalIndex, internals, syMut[si].asBytes())) {
+            _ = replace(&mut syMut[si], try mapBuf(qualifyInternalName(a, cguIdx, syMut[si].asBytes())))
+          }
+        }
+      }
+      try mapBool(frag.functions.push(emitted))
+    }
+    for (var oi: usize = 0; oi < objSlice.len; oi++) {
+      var xObj = try mapAllocX86Obj(toX86DataObject(a, &objSlice[oi]))
+      if (qualifyLocals) {
+        if (!objSlice[oi].exported) {
+          xObj.symbol = try mapBuf(qualifyInternalName(a, cguIdx, xObj.symbol.asBytes()))
+        }
+        var pMut = xObj.pointers.asMutSlice()
+        for (var pi: usize = 0; pi < pMut.len; pi++) {
+          if (indexContains(&internalIndex, internals, pMut[pi].symbol.asBytes())) {
+            _ = replace(&mut pMut[pi].symbol, try mapBuf(qualifyInternalName(a, cguIdx, pMut[pi].symbol.asBytes())))
+          }
+        }
+      }
+      try mapBool(frag.objects.push(xObj))
+    }
+    for (var wi: usize = 0; wi < unit.weakObjects.len(); wi++) {
+      try mapBool(frag.weakObjects.push(try mapBuf(unit.weakObjects.asSlice()[wi].clone(a))))
+    }
+    return mapBuf(frag.encode())
+  }
+
+  if (targetId == TargetId.Aarch64AppleDarwin) {
+    var frag = A64Fragment.new(a)
+    var slots = try emitDirectFunctions(a, cguIdx, fnMut, targetId, optLevel, qualifyLocals)
+    var sMut = slots.asMutSlice()
+    for (var fi: usize = 0; fi < sMut.len; fi++) {
+      if (sMut[fi].oom) { return .Err(.Alloc(.OutOfMemory)) }
+      if let .Some(detail) = &sMut[fi].unsupported {
+        return .Err(cgErr2(a, "aarch64 direct emit unsupported: ", detail.asBytes()))
+      }
+      var emitted = replace(&mut sMut[fi].a64, emptyA64Fn(a))
+      if (qualifyLocals) {
+        var syMut = emitted.symbols.asMutSlice()
+        for (var si: usize = 0; si < syMut.len; si++) {
+          if (indexContains(&internalIndex, internals, syMut[si].asBytes())) {
+            _ = replace(&mut syMut[si], try mapBuf(qualifyInternalName(a, cguIdx, syMut[si].asBytes())))
+          }
+        }
+      }
+      try mapBool(frag.functions.push(emitted))
+    }
+    for (var oi: usize = 0; oi < objSlice.len; oi++) {
+      var aObj = try mapAllocA64Obj(toA64DataObject(a, &objSlice[oi]))
+      if (qualifyLocals) {
+        if (!objSlice[oi].exported) {
+          aObj.symbol = try mapBuf(qualifyInternalName(a, cguIdx, aObj.symbol.asBytes()))
+        }
+        var pMut = aObj.pointers.asMutSlice()
+        for (var pi: usize = 0; pi < pMut.len; pi++) {
+          if (indexContains(&internalIndex, internals, pMut[pi].symbol.asBytes())) {
+            _ = replace(&mut pMut[pi].symbol, try mapBuf(qualifyInternalName(a, cguIdx, pMut[pi].symbol.asBytes())))
+          }
+        }
+      }
+      try mapBool(frag.objects.push(aObj))
+    }
+    for (var wi: usize = 0; wi < unit.weakObjects.len(); wi++) {
+      try mapBool(frag.weakObjects.push(try mapBuf(unit.weakObjects.asSlice()[wi].clone(a))))
+    }
+    return mapBuf(frag.encode())
+  }
+
+  if (rust_rt.isWasmTarget(targetId)) {
+    for (var fi: usize = 0; fi < fnMut.len; fi++) {
+      _ = try mapBool(prepareFunctionForBackend(a, &mut fnMut[fi].function, targetId, BackendKind.Direct, optLevel))
+    }
+    var frag = WasmFragment.new(a)
+    for (var fi: usize = 0; fi < fnMut.len; fi++) {
+      const lf = &fnMut[fi]
+      var body = match wasm_emission.emit(a, &lf.function, false, true, false) {
+        .Ok(v) => v,
+        .Err(err) => {
+          return match err {
+            WasmError.Unsupported(u) => .Err(cgErr2(a, "wasm direct emit unsupported: ", u.detail.asBytes())),
+            WasmError.Alloc(e) => .Err(.Alloc(e)),
+          }
+        },
+      }
+      if (qualifyLocals && lf.exported.len() == 0usize) {
+        body.symbol = try mapBuf(qualifyInternalName(a, cguIdx, body.symbol.asBytes()))
+      }
+      _ = try mapBool(wasm_emission.attachLiteralPool(a, &lf.function, &mut body, &mut frag))
+      if (qualifyLocals) {
+        var syMut = body.symbols.asMutSlice()
+        for (var si: usize = 0; si < syMut.len; si++) {
+          if (indexContains(&internalIndex, internals, syMut[si].asBytes())) {
+            _ = replace(&mut syMut[si], try mapBuf(qualifyInternalName(a, cguIdx, syMut[si].asBytes())))
+          }
+        }
+      }
+      try mapBool(frag.functions.push(wasm_obj.Function {
+        .body = body,
+        .exported = try mapBuf(lf.exported.clone(a)),
+      }))
+    }
+    for (var oi: usize = 0; oi < objSlice.len; oi++) {
+      var wObj = try mapAllocWasmObj(toWasmDataObject(a, &objSlice[oi]))
+      if (qualifyLocals) {
+        if (!objSlice[oi].exported) {
+          wObj.symbol = try mapBuf(qualifyInternalName(a, cguIdx, wObj.symbol.asBytes()))
+        }
+        var pMut = wObj.pointers.asMutSlice()
+        for (var pi: usize = 0; pi < pMut.len; pi++) {
+          if (indexContains(&internalIndex, internals, pMut[pi].symbol.asBytes())) {
+            _ = replace(&mut pMut[pi].symbol, try mapBuf(qualifyInternalName(a, cguIdx, pMut[pi].symbol.asBytes())))
+          }
+        }
+      }
+      try mapBool(frag.objects.push(wObj))
+    }
+    return mapBuf(frag.encode())
+  }
+
+  return .Err(cgErrStr(a, "direct backend does not support selected target"))
+}
+
+// =================================================================================================
+// SSA -> LLVM Fragment + Parallel In-Process `llvm_native` / Clang Compilation
+// =================================================================================================
+fn emitCguLlvmFragment(
+  a: AllocRef,
+  cguIdx: usize,
+  unit: &mut Lowered,
+  targetId: TargetId,
+  optLevel: OptLevel,
+  unitPrefix: &[u8],
+) -> Result<ByteBuf, CodegenError> {
+  const fnMut = unit.functions.asMutSlice()
+  for (var fi: usize = 0; fi < fnMut.len; fi++) {
+    _ = try mapBool(prepareFunctionForBackend(a, &mut fnMut[fi].function, targetId, BackendKind.Llvm, optLevel))
+  }
+  const addrBits = rust_rt.addressBitsForTarget(targetId)
+  var emitOpts = LlvmEmitOptions.plain(a)
+  if (unitPrefix.len > 0usize) {
+    emitOpts.unitPrefix = try mapBuf(ByteBuf.fromSlice(a, unitPrefix))
+  } else {
+    var pref = try mapBuf(ByteBuf.fromStr(a, "__rcgu"))
+    try mapBool(pref.pushU64(@cast<u64>(cguIdx)))
+    try mapBool(pref.push('_'))
+    emitOpts.unitPrefix = pref
+  }
+  emitOpts.allowStrictFloat = !rust_rt.isWasmTarget(targetId)
+  emitOpts.dsoLocalInternal = false
+  return match ssa_llvm.emitUnitFragment(a, unit, addrBits, &emitOpts) {
+    .Ok(frag) => .Ok(frag),
+    .Err(err) => match err {
+      LlvmEmitError.Unsupported(u) => .Err(cgErr2(a, "LLVM emission unsupported: ", u.reason())),
+      LlvmEmitError.Alloc(e) => .Err(.Alloc(e)),
+    },
+  }
+}
+
+fn compileBitcodeViaClang(
+  a: AllocRef,
+  clangPath: &[u8],
+  bcBytes: &[u8],
+  targetId: TargetId,
+  optLevel: OptLevel,
+  workDir: &[u8],
+  tag: &[u8],
+  outObjPath: str,
+) -> Result<bool, CodegenError> {
+  var clangStr = try mapBuf(ByteBuf.fromSlice(a, clangPath))
+  var bcPathBuf = try mapBuf(ByteBuf.fromSlice(a, workDir))
+  try mapBool(bcPathBuf.push('/'))
+  try mapBool(bcPathBuf.pushStr("_rust_"))
+  try mapBool(bcPathBuf.pushBytes(tag))
+  try mapBool(bcPathBuf.pushStr(".bc"))
+  match fs.writeFile(a, bcPathBuf.asStr(), bcBytes) {
+    .Ok(_) => {},
+    .Err(fe) => {
+      if (fe == FsError.AllocFailed) {
+        return .Err(.Alloc(.OutOfMemory))
+      }
+      return .Err(cgErrStr(a, "failed to write temporary LLVM bitcode file"))
+    },
+  }
+  var cmd = try mapAllocCmd(native_toolchain.request(a, clangStr.asStr()))
+  cmd.arg("-x")
+  cmd.arg("ir")
+  cmd.arg("-c")
+  cmd.arg(llvmOptFlag(optLevel))
+  cmd.arg("-Wno-override-module")
+  cmd.arg("-target")
+  cmd.arg(llvmTriple(targetId))
+  cmd.arg(bcPathBuf.asStr())
+  cmd.arg("-o")
+  cmd.arg(outObjPath)
+  var out = match runCommandCapture(a, &mut cmd, false, "clang") {
+    .Ok(v) => v,
+    .Err(e) => {
+      _ = fs.removeFile(a, bcPathBuf.asStr())
+      return .Err(e)
+    },
+  }
+  _ = fs.removeFile(a, bcPathBuf.asStr())
+  if (out.code != 0) {
+    return .Err(cgErr2(a, "clang bitcode compilation failed: ", out.stderr.asBytes()))
+  }
+  return .Ok(true)
+}
+
+owned struct WorkerJob {
+  jobIndex: usize,
+  isDirect: bool,
+  targetId: TargetId,
+  optLevel: OptLevel,
+  payload: ByteBuf,
+  localSyms: Vec<ByteBuf>,
+  outPath: ByteBuf,
+  workDir: ByteBuf,
+  clangPath: ByteBuf,
+  useCachePublish: bool,
+  /// An LLVM job whose `SLKF` payload the worker prepares and emits from `unit`, the part of
+  /// codegen unit `cguIdx` it holds.
+  emitUnit: bool,
+  unit: Lowered,
+  cguIdx: usize,
+}
+
+unsafe impl Send for WorkerJob {}
+
+owned struct WorkerItemResult {
+  jobIndex: usize,
+  ok: bool,
+  oom: bool,
+  error: ByteBuf,
+}
+
+unsafe impl Send for WorkerItemResult {}
+
+fn mapAllocVecResult(r: Result<Vec<WorkerItemResult>, AllocError>) -> Result<Vec<WorkerItemResult>, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn compileOneWorkerJob(sysA: AllocRef, job: &mut WorkerJob) -> WorkerItemResult {
+  var tag = match ByteBuf.fromStr(sysA, "r") {
+    .Ok(t) => t,
+    .Err(_) => {
+      return WorkerItemResult {
+        .jobIndex = job.jobIndex,
+        .ok = false,
+        .oom = true,
+        .error = ByteBuf.new(sysA),
+      }
+    },
+  }
+  match tag.pushU64(@cast<u64>(job.jobIndex)) {
+    .Ok(_) => {},
+    .Err(_) => {
+      return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) }
+    },
+  }
+
+  var targetWritePath = match ByteBuf.fromSlice(sysA, job.outPath.asBytes()) {
+    .Ok(b) => b,
+    .Err(_) => {
+      return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) }
+    },
+  }
+  if (job.useCachePublish) {
+    targetWritePath = match codegen_cache.pending(sysA, job.outPath.asStr(), tag.asBytes()) {
+      .Ok(b) => b,
+      .Err(_) => {
+        return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) }
+      },
+    }
+  }
+
+  var outBytes = ByteBuf.new(sysA)
+  if (job.isDirect) {
+    if (job.targetId == TargetId.X8664UnknownLinuxGnu) {
+      var res = x86_elf_obj.packWithLocals(sysA, job.payload.asBytes(), job.localSyms.asSlice())
+      match res {
+        .Ok(b) => { outBytes = b },
+        .Err(err) => {
+          return match err {
+            X86ObjectError.Unsupported(u) => WorkerItemResult {
+              .jobIndex = job.jobIndex,
+              .ok = false,
+              .oom = false,
+              .error = u.detail,
+            },
+            X86ObjectError.Alloc(_) => WorkerItemResult {
+              .jobIndex = job.jobIndex,
+              .ok = false,
+              .oom = true,
+              .error = ByteBuf.new(sysA),
+            },
+          }
+        },
+      }
+    } else if (job.targetId == TargetId.Aarch64AppleDarwin) {
+      var res = a64_macho_obj.packWithLocals(sysA, job.payload.asBytes(), 0x000C0000u32, job.localSyms.asSlice())
+      match res {
+        .Ok(b) => { outBytes = b },
+        .Err(err) => {
+          return match err {
+            A64ObjectError.Unsupported(u) => WorkerItemResult {
+              .jobIndex = job.jobIndex,
+              .ok = false,
+              .oom = false,
+              .error = u.detail,
+            },
+            A64ObjectError.Alloc(_) => WorkerItemResult {
+              .jobIndex = job.jobIndex,
+              .ok = false,
+              .oom = true,
+              .error = ByteBuf.new(sysA),
+            },
+          }
+        },
+      }
+    } else {
+      // Wasm fragment bytes written directly.
+      outBytes = match job.payload.clone(sysA) {
+        .Ok(b) => b,
+        .Err(_) => {
+          return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) }
+        },
+      }
+    }
+  } else {
+    // LLVM SLKF fragment -> LLVM bitcode -> llvm_native (or clang fallback).
+    var emitted = ByteBuf.new(sysA)
+    if (job.emitUnit) {
+      emitted = match emitCguLlvmFragment(sysA, job.cguIdx, &mut job.unit, job.targetId, job.optLevel, "") {
+        .Ok(b) => b,
+        .Err(ce) => {
+          if (ce.isAlloc()) {
+            return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) }
+          }
+          return WorkerItemResult {
+            .jobIndex = job.jobIndex,
+            .ok = false,
+            .oom = false,
+            .error = match ByteBuf.fromSlice(sysA, ce.asBytes()) {
+              .Ok(b) => b,
+              .Err(_) => ByteBuf.new(sysA),
+            },
+          }
+        },
+      }
+    }
+    const fragment = job.emitUnit ? emitted.asBytes() : job.payload.asBytes()
+    var bcBytes = match bitcode_mod.compile(sysA, fragment) {
+      .Ok(b) => b,
+      .Err(_) => {
+        return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) }
+      },
+    }
+    const triple = llvmTriple(job.targetId)
+    const cpu = llvmTargetCpu(job.targetId)
+    const optCode = toLlvmOptCode(job.optLevel)
+    const relocMode = llvmRelocMode(job.targetId)
+    var nativeRes = match llvm_native.compileBitcode(sysA, bcBytes.asBytes(), triple, cpu, optCode, relocMode) {
+      .Ok(r) => r,
+      .Err(_) => {
+        return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) }
+      },
+    }
+    match nativeRes {
+      .Compiled { object } => { outBytes = object },
+      .Failed { detail } => {
+        return WorkerItemResult {
+          .jobIndex = job.jobIndex,
+          .ok = false,
+          .oom = false,
+          .error = detail,
+        }
+      },
+      .Unavailable => {
+        if (job.clangPath.len() == 0usize) {
+          var msg = match ByteBuf.fromStr(sysA, "libLLVM unavailable and clang not found") {
+            .Ok(b) => b,
+            .Err(_) => ByteBuf.new(sysA),
+          }
+          return WorkerItemResult {
+            .jobIndex = job.jobIndex,
+            .ok = false,
+            .oom = msg.len() == 0usize,
+            .error = msg,
+          }
+        }
+        match compileBitcodeViaClang(
+          sysA,
+          job.clangPath.asBytes(),
+          bcBytes.asBytes(),
+          job.targetId,
+          job.optLevel,
+          job.workDir.asBytes(),
+          tag.asBytes(),
+          targetWritePath.asStr()
+        ) {
+          .Ok(_) => {
+            if (job.useCachePublish) {
+              _ = codegen_cache.publish(sysA, job.outPath.asStr(), tag.asBytes(), false)
+            }
+            return WorkerItemResult {
+              .jobIndex = job.jobIndex,
+              .ok = true,
+              .oom = false,
+              .error = ByteBuf.new(sysA),
+            }
+          },
+          .Err(ce) => {
+            if (ce.isAlloc()) {
+              return WorkerItemResult {
+                .jobIndex = job.jobIndex,
+                .ok = false,
+                .oom = true,
+                .error = ByteBuf.new(sysA),
+              }
+            }
+            var msg = match ByteBuf.fromSlice(sysA, ce.asBytes()) {
+              .Ok(b) => b,
+              .Err(_) => ByteBuf.new(sysA),
+            }
+            return WorkerItemResult {
+              .jobIndex = job.jobIndex,
+              .ok = false,
+              .oom = false,
+              .error = msg,
+            }
+          },
+        }
+      },
+    }
+  }
+
+  match fs.writeFile(sysA, targetWritePath.asStr(), outBytes.asBytes()) {
+    .Ok(_) => {},
+    .Err(_) => {
+      if (job.useCachePublish) {
+        _ = fs.removeFile(sysA, targetWritePath.asStr())
+      }
+      var msg = match ByteBuf.fromStr(sysA, "failed to write compiled object file") {
+        .Ok(b) => b,
+        .Err(_) => ByteBuf.new(sysA),
+      }
+      return WorkerItemResult {
+        .jobIndex = job.jobIndex,
+        .ok = false,
+        .oom = false,
+        .error = msg,
+      }
+    },
+  }
+  if (job.useCachePublish) {
+    var pubOk = match codegen_cache.publish(sysA, job.outPath.asStr(), tag.asBytes(), false) {
+      .Ok(v) => v,
+      .Err(_) => false,
+    }
+    if (!pubOk) {
+      _ = fs.removeFile(sysA, targetWritePath.asStr())
+      var msg = match ByteBuf.fromStr(sysA, "failed to publish cached object file") {
+        .Ok(b) => b,
+        .Err(_) => ByteBuf.new(sysA),
+      }
+      return WorkerItemResult {
+        .jobIndex = job.jobIndex,
+        .ok = false,
+        .oom = false,
+        .error = msg,
+      }
+    }
+  }
+  return WorkerItemResult {
+    .jobIndex = job.jobIndex,
+    .ok = true,
+    .oom = false,
+    .error = ByteBuf.new(sysA),
+  }
+}
+
+// =================================================================================================
+// LLVM Module Partitioning (Parallel LLVM Codegen of One Large Unit)
+// =================================================================================================
+// Without `-C codegen-units` a crate lowers to one codegen unit, and LLVM takes most of an LLVM
+// build. A large unit is split here into modules that compile in parallel. The split depends only
+// on the unit's contents, never on the thread count, so the objects are the same on every host.
+/// SSA instructions per LLVM module when a unit is split. A unit below twice this stays whole.
+const PART_COST: usize = 6000
+/// Most modules one unit is split into.
+const PART_MAX: usize = 16
+/// Optimized builds copy internal functions with at most this many SSA instructions into every
+/// module that refers to them, as `rustc` does for inline functions, so LLVM can still inline
+/// them and drop the copies it inlined everywhere.
+const PART_COPY_COST: usize = 40
+const NO_ITEM: usize = ~0usize
+const NO_PART: u32 = ~0u32
+
+/// How one unit's functions (items `0..F`) and data objects (items `F..F+O`) map to modules.
+owned struct LlvmPartPlan {
+  count: usize,
+  /// The module that defines each item, or `NO_PART` for a copied function.
+  home: Vec<u32>,
+  copied: Vec<bool>,
+  /// Internal items referred to from another module, renamed to a unit-unique global name.
+  promoted: Vec<bool>,
+  /// The items each item refers to: `refItems[refStart[i]..refStart[i + 1]]`.
+  refStart: Vec<usize>,
+  refItems: Vec<usize>,
+  names: InternIndex,
+}
+
+fn bytesEqual(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false }
+  for (var i: usize = 0; i < left.len; i++) {
+    if (left[i] != right[i]) { return false }
+  }
+  return true
+}
+
+fn partNameHash(name: &[u8]) -> u64 {
+  return InternIndex.hashBytes(combineHash(0u64, 0u64), name)
+}
+
+fn partItemName(unit: &Lowered, item: usize) -> &[u8] {
+  const fnCount = unit.functions.len()
+  if (item < fnCount) {
+    return unit.functions.asSlice()[item].function.name()
+  }
+  return unit.objects.asSlice()[item - fnCount].symbol.asBytes()
+}
+
+fn partItemExported(unit: &Lowered, item: usize) -> bool {
+  const fnCount = unit.functions.len()
+  if (item < fnCount) {
+    return unit.functions.asSlice()[item].exported.len() > 0usize
+  }
+  return unit.objects.asSlice()[item - fnCount].exported
+}
+
+fn partItemCost(unit: &Lowered, item: usize) -> usize {
+  const fnCount = unit.functions.len()
+  if (item < fnCount) {
+    return unit.functions.asSlice()[item].function.instructionCount() + 1usize
+  }
+  return 1usize
+}
+
+fn partFindItem(names: &InternIndex, unit: &Lowered, name: &[u8]) -> usize {
+  var cur = names.first(partNameHash(name))
+  while (cur != NO_ENTRY) {
+    if (bytesEqual(partItemName(unit, cur), name)) { return cur }
+    cur = names.after(cur)
+  }
+  return NO_ITEM
+}
+
+/// Marks in `member` (`member[i] == part`) the items module `part` holds: those it defines and,
+/// transitively, the copied functions they refer to.
+fn markPartMembers(plan: &LlvmPartPlan, part: u32, member: &mut Vec<u32>, work: &mut Vec<usize>) -> Result<bool, AllocError> {
+  const home = plan.home.asSlice()
+  const copied = plan.copied.asSlice()
+  const starts = plan.refStart.asSlice()
+  const refs = plan.refItems.asSlice()
+  var mem = member.asMutSlice()
+  work.clear()
+  for (var i: usize = 0; i < home.len; i++) {
+    if (home[i] == part) {
+      mem[i] = part
+      try work.push(i)
+    }
+  }
+  while (!work.isEmpty()) {
+    if let .Some(x) = work.pop() {
+      for (var r: usize = starts[x]; r < starts[x + 1usize]; r++) {
+        const y = refs[r]
+        if (copied[y] && mem[y] != part) {
+          mem[y] = part
+          try work.push(y)
+        }
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+/// Splits `unit` into modules of about `PART_COST` SSA instructions, or returns `.None` when it
+/// stays one module. Each module defines the items reached first from its share of the unit's
+/// roots (exported or unreferenced items, in unit order), so callees stay with their callers.
+fn planLlvmPartitions(a: AllocRef, unit: &Lowered, copySmall: bool) -> Result<Option<LlvmPartPlan>, AllocError> {
+  const fns = unit.functions.asSlice()
+  const objs = unit.objects.asSlice()
+  const n = fns.len + objs.len
+  var total: usize = 0
+  for (var i: usize = 0; i < n; i++) {
+    total += partItemCost(unit, i)
+  }
+  var maxCount = total / PART_COST
+  if (maxCount > PART_MAX) { maxCount = PART_MAX }
+  if (maxCount < 2usize) { return .Ok(.None) }
+  // A `blockaddress` constant must stay in its function's module.
+  for (var oi: usize = 0; oi < objs.len; oi++) {
+    const ptrs = objs[oi].pointers.asSlice()
+    for (var pi: usize = 0; pi < ptrs.len; pi++) {
+      if (ptrs[pi].blockTag != 0u32) { return .Ok(.None) }
+    }
+  }
+
+  var names = try InternIndex.withCapacity(a, n)
+  for (var i: usize = 0; i < n; i++) {
+    _ = try names.record(partNameHash(partItemName(unit, i)))
+  }
+  var refStart = try Vec<usize>.withCapacity(a, n + 1usize)
+  var refItems = Vec<usize>.new(a)
+  var referenced = try Vec<bool>.withCapacity(a, n)
+  for (var i: usize = 0; i < n; i++) {
+    try referenced.push(false)
+  }
+  for (var i: usize = 0; i < n; i++) {
+    try refStart.push(refItems.len())
+    if (i < fns.len) {
+      const f = &fns[i].function
+      for (var s: usize = 0; s < f.symbolCount(); s++) {
+        const y = partFindItem(&names, unit, f.symbolName(s))
+        if (y != NO_ITEM && y != i) {
+          try refItems.push(y)
+          referenced.asMutSlice()[y] = true
+        }
+      }
+    } else {
+      const ptrs = objs[i - fns.len].pointers.asSlice()
+      for (var pi: usize = 0; pi < ptrs.len; pi++) {
+        const y = partFindItem(&names, unit, ptrs[pi].symbol.asBytes())
+        if (y != NO_ITEM && y != i) {
+          try refItems.push(y)
+          referenced.asMutSlice()[y] = true
+        }
+      }
+    }
+  }
+  try refStart.push(refItems.len())
+
+  var home = try Vec<u32>.withCapacity(a, n)
+  var copied = try Vec<bool>.withCapacity(a, n)
+  var placed: usize = 0
+  for (var i: usize = 0; i < n; i++) {
+    try home.push(NO_PART)
+    const copy = copySmall && i < fns.len && !partItemExported(unit, i) && referenced.asSlice()[i]
+    && partItemCost(unit, i) <= PART_COPY_COST
+    try copied.push(copy)
+    if (!copy) { placed += partItemCost(unit, i) }
+  }
+
+  // Order the placed items depth first from each root in unit order (then from any item left),
+  // so callees follow their callers, and cut that order into modules of equal cost.
+  var seen = try Vec<bool>.withCapacity(a, n)
+  for (var i: usize = 0; i < n; i++) {
+    try seen.push(false)
+  }
+  var order = try Vec<usize>.withCapacity(a, n)
+  var stack = Vec<usize>.new(a)
+  const starts = refStart.asSlice()
+  const refs = refItems.asSlice()
+  for (var pass: usize = 0; pass < 2usize; pass++) {
+    for (var r: usize = 0; r < n; r++) {
+      if (copied.asSlice()[r] || seen.asSlice()[r]) { continue }
+      if (pass == 0usize && referenced.asSlice()[r] && !partItemExported(unit, r)) { continue }
+      seen.asMutSlice()[r] = true
+      try stack.push(r)
+      while (!stack.isEmpty()) {
+        if let .Some(x) = stack.pop() {
+          // Copies are not placed, but what they refer to is.
+          if (!copied.asSlice()[x]) { try order.push(x) }
+          var k = starts[x + 1usize]
+          while (k > starts[x]) {
+            k -= 1usize
+            const y = refs[k]
+            if (!seen.asSlice()[y]) {
+              seen.asMutSlice()[y] = true
+              try stack.push(y)
+            }
+          }
+        }
+      }
+    }
+  }
+  // A large item can span a module's share; number only the modules that receive items.
+  var acc: usize = 0
+  var count: usize = 0
+  var last: usize = NO_ITEM
+  const ord = order.asSlice()
+  for (var k: usize = 0; k < ord.len; k++) {
+    const share = acc * maxCount / placed
+    if (share != last) {
+      last = share
+      count += 1usize
+    }
+    home.asMutSlice()[ord[k]] = @cast<u32>(count - 1usize)
+    acc += partItemCost(unit, ord[k])
+  }
+  if (count < 2usize) { return .Ok(.None) }
+
+  var plan = LlvmPartPlan {
+    .count = count,
+    .home = home,
+    .copied = copied,
+    .promoted = Vec<bool>.new(a),
+    .refStart = refStart,
+    .refItems = refItems,
+    .names = names,
+  }
+  for (var i: usize = 0; i < n; i++) {
+    try plan.promoted.push(false)
+  }
+  var member = try Vec<u32>.withCapacity(a, n)
+  for (var i: usize = 0; i < n; i++) {
+    try member.push(NO_PART)
+  }
+  var work = Vec<usize>.new(a)
+  for (var p: usize = 0; p < count; p++) {
+    const pid = @cast<u32>(p)
+    _ = try markPartMembers(&plan, pid, &mut member, &mut work)
+    const mem = member.asSlice()
+    for (var x: usize = 0; x < n; x++) {
+      if (mem[x] != pid) { continue }
+      for (var k: usize = plan.refStart.asSlice()[x]; k < plan.refStart.asSlice()[x + 1usize]; k++) {
+        const y = plan.refItems.asSlice()[k]
+        if (mem[y] != pid && !partItemExported(unit, y)) {
+          plan.promoted.asMutSlice()[y] = true
+        }
+      }
+    }
+  }
+  return .Ok(.Some(plan))
+}
+
+/// The name a reference from module `part` uses for `name`, when it differs from `name`.
+fn partRefName(
+  a: AllocRef,
+  unit: &Lowered,
+  plan: &LlvmPartPlan,
+  member: &[u32],
+  part: u32,
+  promoPrefix: &[u8],
+  name: &[u8],
+) -> Result<Option<ByteBuf>, AllocError> {
+  const y = partFindItem(&plan.names, unit, name)
+  if (y == NO_ITEM) { return .Ok(.None) }
+  if (plan.promoted.asSlice()[y]) {
+    var out = try ByteBuf.fromSlice(a, promoPrefix)
+    try out.pushBytes(name)
+    return .Ok(.Some(out))
+  }
+  const fnCount = unit.functions.len()
+  if (member[y] != part && y < fnCount) {
+    // Another module defines it under its exported name.
+    const exp = unit.functions.asSlice()[y].exported.asBytes()
+    if (exp.len > 0usize && !bytesEqual(exp, name)) {
+      return .Ok(.Some(try ByteBuf.fromSlice(a, exp)))
+    }
+  }
+  return .Ok(.None)
+}
+
+/// Copies module `part` of `unit` into a new unit allocated from `a`, renaming promoted items
+/// and references to items another module exports.
+fn buildLlvmPartition(
+  a: AllocRef,
+  unit: &Lowered,
+  plan: &LlvmPartPlan,
+  member: &[u32],
+  part: u32,
+  promoPrefix: &[u8],
+) -> Result<Lowered, AllocError> {
+  var out = Lowered.make(a)
+  const fns = unit.functions.asSlice()
+  for (var i: usize = 0; i < fns.len; i++) {
+    if (member[i] != part) { continue }
+    var f = try fns[i].function.clone(a)
+    for (var s: usize = 0; s < f.symbolCount(); s++) {
+      if let .Some(renamed) = try partRefName(a, unit, plan, member, part, promoPrefix, f.symbolName(s)) {
+        f.renameSymbol(s, renamed)
+      }
+    }
+    var exp = try fns[i].exported.clone(a)
+    if (plan.promoted.asSlice()[i]) {
+      exp = try ByteBuf.fromSlice(a, promoPrefix)
+      try exp.pushBytes(fns[i].function.name())
+      f.symbol = try exp.clone(a)
+    }
+    try out.functions.push(LoweredFunction { .function = f, .exported = exp })
+  }
+  const objs = unit.objects.asSlice()
+  for (var oi: usize = 0; oi < objs.len; oi++) {
+    const item = fns.len + oi
+    if (member[item] != part) { continue }
+    var obj = try objs[oi].clone(a)
+    var ptrs = obj.pointers.asMutSlice()
+    for (var pi: usize = 0; pi < ptrs.len; pi++) {
+      if let .Some(renamed) = try partRefName(a, unit, plan, member, part, promoPrefix, ptrs[pi].symbol.asBytes()) {
+        ptrs[pi].symbol = renamed
+      }
+    }
+    if (plan.promoted.asSlice()[item]) {
+      var renamed = try ByteBuf.fromSlice(a, promoPrefix)
+      try renamed.pushBytes(objs[oi].symbol.asBytes())
+      obj.symbol = renamed
+      obj.exported = true
+    }
+    try out.objects.push(obj)
+  }
+  const weaks = unit.weakObjects.asSlice()
+  for (var wi: usize = 0; wi < weaks.len; wi++) {
+    try out.weakObjects.push(try weaks[wi].clone(a))
+  }
+  return .Ok(out)
+}
+
+/// The prefix of promoted names in a unit with content `hash`: unique to the unit, so promoted
+/// names of different crates never collide in one link.
+fn partPromoPrefix(a: AllocRef, hash: ContentHash) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.fromStr(a, "__vrp_")
+  const digs = ContentHash.digits(hash)
+  try out.pushBytes(digs.asStr())
+  try out.push('_')
+  return .Ok(out)
+}
+
+/// The cache key of module `part` of `count` split from a unit with content `hash`.
+fn partHash(hash: ContentHash, count: usize, part: usize) -> ContentHash {
+  var s = ContentHash.stream()
+  s.append("silk-rust-llvm-part-v1")
+  s.appendWord(hash.high, 8)
+  s.appendWord(hash.low, 8)
+  s.appendWord(@cast<u64>(count), 8)
+  s.appendWord(@cast<u64>(part), 8)
+  return s.finish()
+}
+
+// Worker jobs are claimed from a shared counter, largest first, so uneven jobs still balance.
+// Each worker writes only the result slots of the jobs it claimed.
+struct WorkerQueue {
+  jobs: *WorkerJob,
+  order: *const usize,
+  results: *WorkerItemResult,
+  count: usize,
+  next: AtomicUsize,
+}
+
+fn runWorkerQueue(worker: WorkerContext) -> bool {
+  var sysA = workerAllocRef()
+  unsafe {
+    var q = &*@cast<*const WorkerQueue>(worker.context)
+    while (true) {
+      var i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.count) { break }
+      const idx = *(q.order + i)
+      var res = compileOneWorkerJob(sysA, &mut *(q.jobs + idx))
+      _ = replace(&mut *(q.results + idx), res)
+    }
+  }
+  return true
+}
+
+// =================================================================================================
+// Linking Helpers (In-Process ELF/Mach-O/Wasm + External Tool Fallback)
+// =================================================================================================
+fn findToolPath(a: AllocRef, explicit: &[u8], name: str) -> Result<Option<ByteBuf>, AllocError> {
+  if (explicit.len > 0usize) {
+    var expBuf = try ByteBuf.fromSlice(a, explicit)
+    var comp = try native_toolchain.companion(a, expBuf.asStr(), name)
+    if (fs.exists(a, comp.asStr())) {
+      return .Ok(.Some(comp))
+    }
+  }
+  return os_toolchain.findOnPath(a, name)
+}
+
+fn linkExternalElfOrClang(
+  a: AllocRef,
+  targetId: TargetId,
+  objectPaths: &[ByteBuf],
+  archivePaths: &[ByteBuf],
+  searchPaths: &[ByteBuf],
+  linkLibs: &[ByteBuf],
+  rpaths: &[ByteBuf],
+  clangPath: &[u8],
+  isShared: bool,
+  outPath: str,
+) -> Result<bool, CodegenError> {
+  var clangOpt = try mapOptBuf(native_toolchain.compiler(a, (clangPath.len > 0usize) ? .Some(clangPath) : .None))
+  var clangBuf = match clangOpt {
+    .Some(b) => b,
+    .None => { return .Err(cgErrStr(a, "clang not found for cross-target linking")) },
+  }
+  var cmd = try mapAllocCmd(native_toolchain.request(a, clangBuf.asStr()))
+  cmd.arg("-target")
+  cmd.arg(llvmTriple(targetId))
+  if (isShared) {
+    cmd.arg("-shared")
+  }
+  for (var i: usize = 0; i < objectPaths.len; i++) {
+    cmd.arg(objectPaths[i].asStr())
+  }
+  for (var i: usize = 0; i < archivePaths.len; i++) {
+    cmd.arg(archivePaths[i].asStr())
+  }
+  for (var i: usize = 0; i < searchPaths.len; i++) {
+    var arg = try mapBuf(ByteBuf.fromStr(a, "-L"))
+    try mapBool(arg.pushBytes(searchPaths[i].asBytes()))
+    cmd.arg(arg.asStr())
+  }
+  for (var i: usize = 0; i < linkLibs.len; i++) {
+    var arg = try mapBuf(ByteBuf.fromStr(a, "-l"))
+    try mapBool(arg.pushBytes(linkLibs[i].asBytes()))
+    cmd.arg(arg.asStr())
+  }
+  for (var i: usize = 0; i < rpaths.len; i++) {
+    var arg = try mapBuf(ByteBuf.fromStr(a, "-Wl,-rpath,"))
+    try mapBool(arg.pushBytes(rpaths[i].asBytes()))
+    cmd.arg(arg.asStr())
+  }
+  cmd.arg("-o")
+  cmd.arg(outPath)
+  var out = try runCommandCapture(a, &mut cmd, false, "clang")
+  if (out.code != 0) {
+    return .Err(cgErr2(a, "external linker failed: ", out.stderr.asBytes()))
+  }
+  return .Ok(true)
+}
+
+fn ensureParentDir(a: AllocRef, filePath: str) -> Result<bool, CodegenError> {
+  const parent = path_mod.parent(filePath)
+  if (parent.len == 0usize) {
+    return .Ok(true)
+  }
+  match fs.mkdirAll(a, parent) {
+    .Ok(_) => { return .Ok(true) },
+    .Err(fe) => {
+      if (fe == FsError.AllocFailed) {
+        return .Err(.Alloc(.OutOfMemory))
+      }
+      return .Err(cgErrStr(a, "failed to create output directory"))
+    },
+  }
+}
+
+fn mapLib(r: Result<LibraryInput, AllocError>) -> Result<LibraryInput, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+/// Gives the ELF linker the archives and `-l` libraries of the crate, in that order, and its paths.
+fn addElfLibraries(a: AllocRef, elfOpts: &mut ElfLinkOptions, input: &CodegenInput) -> Result<bool, CodegenError> {
+  for (var i: usize = 0; i < input.nativeArchives.len(); i++) {
+    const path = input.nativeArchives.asSlice()[i].asBytes()
+    try mapBool(elfOpts.libraries.push(try mapLib(LibraryInput.file(a, path, path, false))))
+  }
+  for (var i: usize = 0; i < input.searchPaths.len(); i++) {
+    try mapBool(elfOpts.searchPaths.push(try mapBuf(input.searchPaths.asSlice()[i].clone(a))))
+  }
+  for (var i: usize = 0; i < input.linkLibs.len(); i++) {
+    try mapBool(elfOpts.libraries.push(try mapLib(LibraryInput.named(a, input.linkLibs.asSlice()[i].asBytes(), false))))
+  }
+  for (var i: usize = 0; i < input.rpaths.len(); i++) {
+    try mapBool(elfOpts.rpaths.push(try mapBuf(input.rpaths.asSlice()[i].clone(a))))
+  }
+  return .Ok(true)
+}
+
+fn resolveOutputPath(
+  a: AllocRef,
+  opts: &RustOptions,
+  input: &CodegenInput,
+  targetId: TargetId,
+  crateType: CrateType,
+) -> Result<ByteBuf, CodegenError> {
+  const semTarget = SemTarget.forId(targetId)
+  const cwd = (input.workingDir.len() > 0usize) ? input.workingDir.asStr() : "."
+  match &opts.output {
+    .Some(explicit) => {
+      if (path_mod.isAbsolute(explicit.asStr())) {
+        return mapBuf(explicit.clone(a))
+      }
+      return mapBuf(path_mod.join(a, cwd, explicit.asStr()))
+    },
+    .None => {},
+  }
+  var resolvedCn = ByteBuf.new(a)
+  var crateName: &[u8] = input.crateName.asBytes()
+  if (crateName.len == 0usize) {
+    resolvedCn = try mapBuf(opts.resolvedCrateName(a))
+    crateName = resolvedCn.asBytes()
+  }
+  var fileName = ByteBuf.new(a)
+  try mapBool(fileName.pushStr(crateType.filePrefix(&semTarget)))
+  try mapBool(fileName.pushBytes(crateName))
+  try mapBool(fileName.pushStr(crateType.fileSuffix(&semTarget)))
+  match &opts.outDir {
+    .Some(dir) => {
+      if (path_mod.isAbsolute(dir.asStr())) {
+        return mapBuf(path_mod.join(a, dir.asStr(), fileName.asStr()))
+      }
+      var absDir = try mapBuf(path_mod.join(a, cwd, dir.asStr()))
+      return mapBuf(path_mod.join(a, absDir.asStr(), fileName.asStr()))
+    },
+    .None => {
+      return mapBuf(path_mod.join(a, cwd, fileName.asStr()))
+    },
+  }
+}
+
+fn resolveCacheDirectory(
+  a: AllocRef,
+  opts: &RustOptions,
+  input: &CodegenInput,
+  outPath: str,
+) -> Result<ByteBuf, CodegenError> {
+  const cwd = (input.workingDir.len() > 0usize) ? input.workingDir.asStr() : "."
+  match &opts.cacheDir {
+    .Some(cd) => {
+      if (cd.len() > 0usize) {
+        if (path_mod.isAbsolute(cd.asStr())) {
+          return mapBuf(cd.clone(a))
+        }
+        return mapBuf(path_mod.join(a, cwd, cd.asStr()))
+      }
+    },
+    .None => {},
+  }
+  return mapBuf(codegen_cache.directoryFor(a, outPath))
+}
+
+fn resolveEmitOverridePath(
+  a: AllocRef,
+  opts: &RustOptions,
+  input: &CodegenInput,
+  kind: EmitKind,
+) -> Result<Option<ByteBuf>, CodegenError> {
+  const cwd = (input.workingDir.len() > 0usize) ? input.workingDir.asStr() : "."
+  const ems = opts.emits.asSlice()
+  for (var i: usize = 0; i < ems.len; i++) {
+    if (ems[i].kind == kind) {
+      if let .Some(p) = &ems[i].path {
+        if (p.len() > 0usize) {
+          if (path_mod.isAbsolute(p.asStr())) {
+            return .Ok(.Some(try mapBuf(p.clone(a))))
+          }
+          return .Ok(.Some(try mapBuf(path_mod.join(a, cwd, p.asStr()))))
+        }
+      }
+    }
+  }
+  return .Ok(.None)
+}
+
+fn buildCacheIdentity(
+  a: AllocRef,
+  backend: BackendKind,
+  targetId: TargetId,
+  optLevel: OptLevel,
+  lto: LtoKind,
+) -> Result<ByteBuf, AllocError> {
+  var id = try ByteBuf.fromStr(a, "silk-rust-v1:")
+  if (backend == BackendKind.Direct) {
+    try id.pushStr("direct:")
+  } else {
+    try id.pushStr("llvm:")
+  }
+  try id.pushStr(llvmTriple(targetId))
+  try id.push(':')
+  try id.pushStr(llvmOptFlag(optLevel))
+  if (lto == LtoKind.Thin) {
+    try id.pushStr(":thin")
+  } else if (lto == LtoKind.Fat) {
+    try id.pushStr(":full")
+  }
+  // Another compiler build may emit other code for the same unit: key on the identity of this
+  // compiler's executable (its path, file, size and change times), as the C cache does.
+  var exe = try env.currentExe(a)
+  try id.push(':')
+  try id.pushBytes(exe.asBytes())
+  if (exe.len() > 0usize) {
+    if let .Ok(meta) = fs.stat(a, exe.asStr()) {
+      const words: [7]u64 = {
+        meta.dev,
+        meta.ino,
+        meta.size,
+        @cast<u64>(meta.mtimeSec),
+        @cast<u64>(meta.mtimeNsec),
+        @cast<u64>(meta.ctimeSec),
+        @cast<u64>(meta.ctimeNsec),
+      }
+      for (var w: usize = 0; w < 7usize; w++) {
+        try id.push(':')
+        try id.pushU64(words[w])
+      }
+    }
+  }
+  return .Ok(id)
+}
+
+// =================================================================================================
+// Top-Level Codegen + Linking Pipeline
+// =================================================================================================
+/// Compiles and links `input` according to `opts`, returning artifact paths and cache telemetry.
+pub fn compileUnits(
+  a: AllocRef,
+  opts: &RustOptions,
+  input: &mut CodegenInput,
+  hostTarget: &SemTarget,
+) -> Result<CodegenOutcome, CodegenError> {
+  const targetId = try resolveTargetId(a, opts, hostTarget)
+  const backend = resolveBackend(opts, targetId, input.units.asSlice())
+  const outPath = try resolveOutputPath(a, opts, input, targetId, input.crateType)
+  _ = try ensureParentDir(a, outPath.asStr())
+  const cacheDir = try resolveCacheDirectory(a, opts, input, outPath.asStr())
+
+  const clangOpt = try mapOptBuf(native_toolchain.compiler(
+    a,
+    (input.clangPath.len() > 0usize) ? .Some(input.clangPath.asBytes()) : .None
+    ))
+  var clangBytes: &[u8] = { .ptr = nullptr, .len = 0 }
+  var clangOwned = ByteBuf.new(a)
+  if let .Some(cb) = clangOpt {
+    clangOwned = cb
+    clangBytes = clangOwned.asBytes()
+  }
+
+  var irOv = try resolveEmitOverridePath(a, opts, input, EmitKind.LlvmIr)
+  var bcOv = try resolveEmitOverridePath(a, opts, input, EmitKind.LlvmBc)
+  var objOv = try resolveEmitOverridePath(a, opts, input, EmitKind.Obj)
+
+  const units = input.units.asMutSlice()
+  const unitCount = units.len
+  const wantObjOnly = opts.hasEmit(EmitKind.Obj) && !opts.hasEmit(EmitKind.Link)
+  const wantLlvmIr = opts.hasEmit(EmitKind.LlvmIr)
+  const wantLlvmBc = opts.hasEmit(EmitKind.LlvmBc)
+  const wantLink = opts.hasEmit(EmitKind.Link)
+  const isFullLto = (backend == BackendKind.Llvm) && (opts.lto == LtoKind.Fat) && unitCount > 1usize
+
+  // Key cached objects by the lowered unit itself. The hash `mono` gives a unit covers its items'
+  // identities, not the code lowered from them.
+  for (var i: usize = 0; i < unitCount; i++) {
+    units[i].hash = hashLoweredUnit(&units[i].unit)
+  }
+
+  // Handle `--emit=llvm-ir` or `--emit=llvm-bc` directly.
+  var artifacts = Vec<CodegenArtifact>.new(a)
+  if (wantLlvmIr || wantLlvmBc) {
+    var mergedSlkf = ByteBuf.new(a)
+    for (var i: usize = 0; i < unitCount; i++) {
+      var pref = try mapBuf(ByteBuf.fromStr(a, "__rcgu"))
+      try mapBool(pref.pushU64(@cast<u64>(i)))
+      try mapBool(pref.push('_'))
+      var slkf = try emitCguLlvmFragment(a, i, &mut units[i].unit, targetId, opts.optLevel, pref.asBytes())
+      try mapBool(mergedSlkf.pushBytes(slkf.asBytes()))
+    }
+    if (wantLlvmIr) {
+      var irText = try mapBuf(bitcode_text.printFragments(a, mergedSlkf.asBytes()))
+      var irPath = ByteBuf.new(a)
+      match irOv {
+        .Some(ov) => { irPath = ov },
+        .None => {
+          irPath = try mapBuf(ByteBuf.fromSlice(a, outPath.asBytes()))
+          if ((wantLink || wantLlvmBc || wantObjOnly) && !text.endsWith(irPath.asBytes(), ".ll")) {
+            try mapBool(irPath.pushStr(".ll"))
+          }
+        },
+      }
+      _ = try ensureParentDir(a, irPath.asStr())
+      match fs.writeFile(a, irPath.asStr(), irText.asBytes()) {
+        .Ok(_) => {},
+        .Err(fe) => {
+          return .Err(fe == FsError.AllocFailed ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, "failed to write .ll output"))
+        },
+      }
+      try mapBool(artifacts.push(CodegenArtifact { .kind = EmitKind.LlvmIr, .path = irPath }))
+    }
+    if (wantLlvmBc) {
+      var bcBytes = try mapBuf(bitcode_mod.compile(a, mergedSlkf.asBytes()))
+      var bcPath = ByteBuf.new(a)
+      match bcOv {
+        .Some(ov) => { bcPath = ov },
+        .None => {
+          bcPath = try mapBuf(ByteBuf.fromSlice(a, outPath.asBytes()))
+          if ((wantLink || wantLlvmIr || wantObjOnly) && !text.endsWith(bcPath.asBytes(), ".bc")) {
+            try mapBool(bcPath.pushStr(".bc"))
+          }
+        },
+      }
+      _ = try ensureParentDir(a, bcPath.asStr())
+      match fs.writeFile(a, bcPath.asStr(), bcBytes.asBytes()) {
+        .Ok(_) => {},
+        .Err(fe) => {
+          return .Err(fe == FsError.AllocFailed ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, "failed to write .bc output"))
+        },
+      }
+      try mapBool(artifacts.push(CodegenArtifact { .kind = EmitKind.LlvmBc, .path = bcPath }))
+    }
+    if (!wantLink && !wantObjOnly && !opts.hasEmit(EmitKind.Obj)) {
+      return .Ok(CodegenOutcome {
+        .usedBackend = BackendKind.Llvm,
+        .targetId = targetId,
+        .outputPath = outPath,
+        .objectPaths = Vec<ByteBuf>.new(a),
+        .artifacts = artifacts,
+        .cacheHits = 0usize,
+        .cacheMisses = unitCount,
+      })
+    }
+  }
+
+  // Decide whether Direct link uses in-memory fragments (Exe/Cdylib) or packed `.o` objects (Obj/Rlib/Staticlib).
+  const directFragmentLink = (backend == BackendKind.Direct)
+  && wantLink
+    && (input.crateType == CrateType.Bin || input.crateType == CrateType.Cdylib)
+
+  var objectPaths = Vec<ByteBuf>.new(a)
+  var directFrags = Vec<ByteBuf>.new(a)
+  var cacheHits: usize = 0usize
+  var cacheMisses: usize = 0usize
+
+  const useCache = !opts.noCache && !isFullLto && !wantObjOnly
+  const cacheId = try mapBuf(buildCacheIdentity(a, backend, targetId, opts.optLevel, opts.lto))
+
+  if (directFragmentLink) {
+    // Direct Bin/Cdylib path: emit (or reuse cached) backend fragment per CGU, merge, and link in-process.
+    for (var i: usize = 0; i < unitCount; i++) {
+      var fragBytes = ByteBuf.new(a)
+      var loadedFromCache = false
+      if (useCache) {
+        var fragCachePath = match codegen_cache.wholeObject(a, cacheDir.asStr(), cacheId.asBytes(), unitCacheKey(units[i].hash, i, unitCount > 1usize), false) {
+          .Ok(p) => p,
+          .Err(_) => { return .Err(cgErrStr(a, "failed to access direct fragment cache directory")) },
+        }
+        if (fs.exists(a, fragCachePath.asStr())) {
+          if let .Ok(b) = fs.readFile(a, fragCachePath.asStr()) {
+            fragBytes = b
+            loadedFromCache = true
+            cacheHits = cacheHits + 1usize
+          }
+        }
+        if (!loadedFromCache) {
+          var localSyms = Vec<ByteBuf>.new(a)
+          fragBytes = try emitCguDirectFragment(a, i, &mut units[i].unit, targetId, opts.optLevel, unitCount > 1usize, &mut localSyms)
+          cacheMisses = cacheMisses + 1usize
+          var pend = try mapBuf(codegen_cache.pending(a, fragCachePath.asStr(), "f"))
+          match fs.writeFile(a, pend.asStr(), fragBytes.asBytes()) {
+            .Ok(_) => {
+              _ = codegen_cache.publish(a, fragCachePath.asStr(), "f", false)
+            },
+            .Err(_) => {},
+          }
+        }
+      } else {
+        var localSyms = Vec<ByteBuf>.new(a)
+        fragBytes = try emitCguDirectFragment(a, i, &mut units[i].unit, targetId, opts.optLevel, unitCount > 1usize, &mut localSyms)
+        cacheMisses = cacheMisses + 1usize
+      }
+      try mapBool(directFrags.push(fragBytes))
+    }
+
+    // Merge fragments and append 128-bit division helpers if referenced.
+    var mergedFragBytes = ByteBuf.new(a)
+    const dfSlice = directFrags.asSlice()
+    if (targetId == TargetId.X8664UnknownLinuxGnu) {
+      var merged = X86Fragment.new(a)
+      for (var i: usize = 0; i < dfSlice.len; i++) {
+        var dec = match x86_obj.decode(a, dfSlice[i].asBytes()) {
+          .Ok(d) => d,
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+        for (var fi: usize = 0; fi < dec.functions.len(); fi++) {
+          try mapBool(merged.functions.push(replace(&mut dec.functions.asMutSlice()[fi], emptyX86Fn(a))))
+        }
+        for (var oi: usize = 0; oi < dec.objects.len(); oi++) {
+          try mapBool(merged.objects.push(replace(&mut dec.objects.asMutSlice()[oi], emptyX86Obj(a))))
+        }
+        for (var wi: usize = 0; wi < dec.weakObjects.len(); wi++) {
+          try mapBool(merged.weakObjects.push(replace(&mut dec.weakObjects.asMutSlice()[wi], ByteBuf.new(a))))
+        }
+      }
+      if (x86FragNeedsInt128(&merged)) {
+        try mapBool(x86_helpers.appendAll(a, &mut merged.functions))
+      }
+      mergedFragBytes = try mapBuf(merged.encode())
+    } else if (targetId == TargetId.Aarch64AppleDarwin) {
+      var merged = A64Fragment.new(a)
+      for (var i: usize = 0; i < dfSlice.len; i++) {
+        var dec = match a64_obj.decode(a, dfSlice[i].asBytes()) {
+          .Ok(d) => d,
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+        for (var fi: usize = 0; fi < dec.functions.len(); fi++) {
+          try mapBool(merged.functions.push(replace(&mut dec.functions.asMutSlice()[fi], emptyA64Fn(a))))
+        }
+        for (var oi: usize = 0; oi < dec.objects.len(); oi++) {
+          try mapBool(merged.objects.push(replace(&mut dec.objects.asMutSlice()[oi], emptyA64Obj(a))))
+        }
+        for (var wi: usize = 0; wi < dec.weakObjects.len(); wi++) {
+          try mapBool(merged.weakObjects.push(replace(&mut dec.weakObjects.asMutSlice()[wi], ByteBuf.new(a))))
+        }
+      }
+      if (a64FragNeedsInt128(&merged)) {
+        try mapBool(aarch64_helpers.appendAll(a, &mut merged.functions))
+      }
+      mergedFragBytes = try mapBuf(merged.encode())
+    } else {
+      for (var i: usize = 0; i < dfSlice.len; i++) {
+        try mapBool(mergedFragBytes.pushBytes(dfSlice[i].asBytes()))
+      }
+    }
+
+    if (targetId == TargetId.X8664UnknownLinuxGnu) {
+      var elfOpts = ElfLinkOptions.executable(a)
+      elfOpts.shared = (input.crateType == CrateType.Cdylib)
+      elfOpts.includeStart = !elfOpts.shared && input.hasMain
+      for (var i: usize = 0; i < input.nativeObjects.len(); i++) {
+        try mapBool(elfOpts.objects.push(try mapBuf(input.nativeObjects.asSlice()[i].clone(a))))
+      }
+      try addElfLibraries(a, &mut elfOpts, input)
+      var names = FunctionNames.make(a)
+      var linked = match elf_link.link(a, mergedFragBytes.asBytes(), &elfOpts, &names) {
+        .Ok(b) => b,
+        .Err(err) => {
+          var desc = try mapBuf(err.describe(a))
+          return .Err(cgErr2(a, "ELF direct link failed: ", desc.asBytes()))
+        },
+      }
+      match fs.writeFile(a, outPath.asStr(), linked.asBytes()) {
+        .Ok(_) => {},
+        .Err(fe) => {
+          return .Err(fe == FsError.AllocFailed ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, "failed to write linked ELF binary"))
+        },
+      }
+      _ = try mapBool(host_rename.makeExecutable(a, outPath.asStr()))
+    } else {
+      var dlOpts = DirectLinkOptions.forTarget(targetId)
+      dlOpts.shared = (input.crateType == CrateType.Cdylib)
+      dlOpts.includeStart = !dlOpts.shared && input.hasMain
+      var linked = match direct_link.linkExecutable(a, targetId, mergedFragBytes.asBytes(), dlOpts) {
+        .Ok(b) => b,
+        .Err(err) => {
+          var desc = try mapBuf(err.describe(a))
+          return .Err(cgErr2(a, "direct link failed: ", desc.asBytes()))
+        },
+      }
+      match fs.writeFile(a, outPath.asStr(), linked.asBytes()) {
+        .Ok(_) => {},
+        .Err(fe) => {
+          return .Err(fe == FsError.AllocFailed ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, "failed to write linked binary"))
+        },
+      }
+      if (!rust_rt.isWasmTarget(targetId)) {
+        _ = try mapBool(host_rename.makeExecutable(a, outPath.asStr()))
+      }
+    }
+
+    try mapBool(artifacts.push(CodegenArtifact { .kind = EmitKind.Link, .path = try mapBuf(outPath.clone(a)) }))
+    return .Ok(CodegenOutcome {
+      .usedBackend = BackendKind.Direct,
+      .targetId = targetId,
+      .outputPath = outPath,
+      .objectPaths = objectPaths,
+      .artifacts = artifacts,
+      .cacheHits = cacheHits,
+      .cacheMisses = cacheMisses,
+    })
+  }
+
+  // Object-producing path (LLVM Bin/Cdylib/Rlib/Staticlib/Obj OR Direct Rlib/Staticlib/Obj).
+  // Phase 1: check cache and prepare worker jobs on cache misses.
+  var sysA = workerAllocRef()
+  var missJobs = Vec<WorkerJob>.new(sysA)
+  var missCosts = Vec<usize>.new(a)
+
+  if (isFullLto) {
+    var mergedSlkf = ByteBuf.new(a)
+    for (var i: usize = 0; i < unitCount; i++) {
+      var pref = try mapBuf(ByteBuf.fromStr(a, "__rcgu"))
+      try mapBool(pref.pushU64(@cast<u64>(i)))
+      try mapBool(pref.push('_'))
+      var slkf = try emitCguLlvmFragment(a, i, &mut units[i].unit, targetId, opts.optLevel, pref.asBytes())
+      try mapBool(mergedSlkf.pushBytes(slkf.asBytes()))
+    }
+    var objDest = try mapBuf(ByteBuf.fromSlice(a, cacheDir.asBytes()))
+    match fs.mkdirAll(a, objDest.asStr()) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(cgErrStr(a, "failed to create object directory")) },
+    }
+    var objFile = try mapBuf(path_mod.join(a, objDest.asStr(), "lto_full.o"))
+    try mapBool(objectPaths.push(try mapBuf(objFile.clone(a))))
+    cacheMisses = 1usize
+    try mapBool(missCosts.push(mergedSlkf.len()))
+    try mapBool(missJobs.push(WorkerJob {
+      .jobIndex = 0usize,
+      .isDirect = false,
+      .targetId = targetId,
+      .optLevel = opts.optLevel,
+      .payload = try mapBuf(ByteBuf.fromSlice(sysA, mergedSlkf.asBytes())),
+      .localSyms = Vec<ByteBuf>.new(sysA),
+      .outPath = try mapBuf(ByteBuf.fromSlice(sysA, objFile.asBytes())),
+      .workDir = try mapBuf(ByteBuf.fromSlice(sysA, cacheDir.asBytes())),
+      .clangPath = try mapBuf(ByteBuf.fromSlice(sysA, clangBytes)),
+      .useCachePublish = false,
+      .emitUnit = false,
+      .unit = Lowered.make(sysA),
+      .cguIdx = 0usize,
+    }))
+  } else {
+    // Split large LLVM units into modules compiled in parallel, unless `-C codegen-units`
+    // already chose the units or one object is wanted.
+    const splitLlvm = backend == BackendKind.Llvm && !wantObjOnly && Type.isVariant(&opts.codegenUnits, .None)
+    for (var i: usize = 0; i < unitCount; i++) {
+      if (splitLlvm) {
+        var planOpt = match planLlvmPartitions(a, &units[i].unit, opts.optLevel != OptLevel.O0) {
+          .Ok(v) => v,
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+        if let .Some(plan) = planOpt {
+          const promo = try mapBuf(partPromoPrefix(a, units[i].hash))
+          const itemCount = units[i].unit.functions.len() + units[i].unit.objects.len()
+          var member = try mapAllocVecU32(Vec<u32>.withCapacity(a, itemCount))
+          for (var k: usize = 0; k < itemCount; k++) {
+            try mapBool(member.push(NO_PART))
+          }
+          var work = Vec<usize>.new(a)
+          for (var p: usize = 0; p < plan.count; p++) {
+            var objDest = ByteBuf.new(a)
+            if (useCache) {
+              objDest = match codegen_cache.wholeObject(a, cacheDir.asStr(), cacheId.asBytes(), partHash(unitCacheKey(units[i].hash, i, false), plan.count, p), false) {
+                .Ok(path) => path,
+                .Err(_) => { return .Err(cgErrStr(a, "failed to access object cache directory")) },
+              }
+            } else {
+              match fs.mkdirAll(a, cacheDir.asStr()) {
+                .Ok(_) => {},
+                .Err(_) => { return .Err(cgErrStr(a, "failed to create object work directory")) },
+              }
+              var nameBuf = try mapBuf(ByteBuf.fromStr(a, "cgu_"))
+              try mapBool(nameBuf.pushU64(@cast<u64>(i)))
+              try mapBool(nameBuf.push('_'))
+              try mapBool(nameBuf.pushU64(@cast<u64>(p)))
+              try mapBool(nameBuf.pushStr(".o"))
+              objDest = try mapBuf(path_mod.join(a, cacheDir.asStr(), nameBuf.asStr()))
+            }
+            try mapBool(objectPaths.push(try mapBuf(objDest.clone(a))))
+            if (useCache && fs.exists(a, objDest.asStr())) {
+              cacheHits = cacheHits + 1usize
+              continue
+            }
+            cacheMisses = cacheMisses + 1usize
+            const pid = @cast<u32>(p)
+            match markPartMembers(&plan, pid, &mut member, &mut work) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+            var partUnit = match buildLlvmPartition(sysA, &units[i].unit, &plan, member.asSlice(), pid, promo.asBytes()) {
+              .Ok(u) => u,
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+            var cost: usize = 0
+            const pfns = partUnit.functions.asSlice()
+            for (var k: usize = 0; k < pfns.len; k++) {
+              cost += pfns[k].function.instructionCount()
+            }
+            try mapBool(missCosts.push(cost))
+            try mapBool(missJobs.push(WorkerJob {
+              .jobIndex = objectPaths.len() - 1usize,
+              .isDirect = false,
+              .targetId = targetId,
+              .optLevel = opts.optLevel,
+              .payload = ByteBuf.new(sysA),
+              .localSyms = Vec<ByteBuf>.new(sysA),
+              .outPath = try mapBuf(ByteBuf.fromSlice(sysA, objDest.asBytes())),
+              .workDir = try mapBuf(ByteBuf.fromSlice(sysA, cacheDir.asBytes())),
+              .clangPath = try mapBuf(ByteBuf.fromSlice(sysA, clangBytes)),
+              .useCachePublish = useCache,
+              .emitUnit = true,
+              .unit = partUnit,
+              .cguIdx = i,
+            }))
+          }
+          continue
+        }
+      }
+      var objDest = ByteBuf.new(a)
+      if (wantObjOnly && unitCount == 1usize) {
+        match &objOv {
+          .Some(ov) => { objDest = try mapBuf(ov.clone(a)) },
+          .None => {
+            objDest = try mapBuf(outPath.clone(a))
+            if (Type.isVariant(&opts.output, .None) && !text.endsWith(objDest.asBytes(), ".o") && !rust_rt.isWasmTarget(targetId)) {
+              try mapBool(objDest.pushStr(".o"))
+            }
+          },
+        }
+        _ = try ensureParentDir(a, objDest.asStr())
+      } else if (useCache) {
+        objDest = match codegen_cache.wholeObject(a, cacheDir.asStr(), cacheId.asBytes(), unitCacheKey(units[i].hash, i, false), false) {
+          .Ok(p) => p,
+          .Err(_) => { return .Err(cgErrStr(a, "failed to access object cache directory")) },
+        }
+      } else {
+        match fs.mkdirAll(a, cacheDir.asStr()) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(cgErrStr(a, "failed to create object work directory")) },
+        }
+        var nameBuf = try mapBuf(ByteBuf.fromStr(a, "cgu_"))
+        try mapBool(nameBuf.pushU64(@cast<u64>(i)))
+        if (backend == BackendKind.Direct && rust_rt.isWasmTarget(targetId)) {
+          try mapBool(nameBuf.pushStr(".vfrag"))
+        } else {
+          try mapBool(nameBuf.pushStr(".o"))
+        }
+        objDest = try mapBuf(path_mod.join(a, cacheDir.asStr(), nameBuf.asStr()))
+      }
+
+      try mapBool(objectPaths.push(try mapBuf(objDest.clone(a))))
+
+      if (useCache && fs.exists(a, objDest.asStr())) {
+        cacheHits = cacheHits + 1usize
+        continue
+      }
+
+      cacheMisses = cacheMisses + 1usize
+      if (backend == BackendKind.Direct) {
+        var localSyms = Vec<ByteBuf>.new(a)
+        var fragBytes = try emitCguDirectFragment(a, i, &mut units[i].unit, targetId, opts.optLevel, false, &mut localSyms)
+        var sysLocals = Vec<ByteBuf>.new(sysA)
+        const lsSlice = localSyms.asSlice()
+        for (var li: usize = 0; li < lsSlice.len; li++) {
+          try mapBool(sysLocals.push(try mapBuf(ByteBuf.fromSlice(sysA, lsSlice[li].asBytes()))))
+        }
+        try mapBool(missCosts.push(fragBytes.len()))
+        try mapBool(missJobs.push(WorkerJob {
+          .jobIndex = objectPaths.len() - 1usize,
+          .isDirect = true,
+          .targetId = targetId,
+          .optLevel = opts.optLevel,
+          .payload = try mapBuf(ByteBuf.fromSlice(sysA, fragBytes.asBytes())),
+          .localSyms = sysLocals,
+          .outPath = try mapBuf(ByteBuf.fromSlice(sysA, objDest.asBytes())),
+          .workDir = try mapBuf(ByteBuf.fromSlice(sysA, cacheDir.asBytes())),
+          .clangPath = try mapBuf(ByteBuf.fromSlice(sysA, clangBytes)),
+          .useCachePublish = useCache,
+          .emitUnit = false,
+          .unit = Lowered.make(sysA),
+          .cguIdx = i,
+        }))
+      } else {
+        var emptyPrefix: &[u8] = ""
+        var slkf = try emitCguLlvmFragment(a, i, &mut units[i].unit, targetId, opts.optLevel, emptyPrefix)
+        try mapBool(missCosts.push(slkf.len()))
+        try mapBool(missJobs.push(WorkerJob {
+          .jobIndex = objectPaths.len() - 1usize,
+          .isDirect = false,
+          .targetId = targetId,
+          .optLevel = opts.optLevel,
+          .payload = try mapBuf(ByteBuf.fromSlice(sysA, slkf.asBytes())),
+          .localSyms = Vec<ByteBuf>.new(sysA),
+          .outPath = try mapBuf(ByteBuf.fromSlice(sysA, objDest.asBytes())),
+          .workDir = try mapBuf(ByteBuf.fromSlice(sysA, cacheDir.asBytes())),
+          .clangPath = try mapBuf(ByteBuf.fromSlice(sysA, clangBytes)),
+          .useCachePublish = useCache,
+          .emitUnit = false,
+          .unit = Lowered.make(sysA),
+          .cguIdx = i,
+        }))
+      }
+    }
+  }
+
+  // Phase 2: compile cache misses (inline when <= 1 miss or 1 worker, otherwise on worker threads
+  // that claim jobs largest first). Results are checked in job order, so the reported error does
+  // not depend on scheduling.
+  const missCount = missJobs.len()
+  if (missCount > 0usize) {
+    match fs.mkdirAll(a, cacheDir.asStr()) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(cgErrStr(a, "failed to create object cache directory")) },
+    }
+    const reqWorkers = match opts.codegenUnits {
+      .Some(n) => @cast<usize>(n),
+      .None => thread.availableParallelism(),
+    }
+    var effWorkers = (reqWorkers == 0usize) ? 1usize : reqWorkers
+    if (effWorkers > missCount) {
+      effWorkers = missCount
+    }
+
+    var results = try mapAllocVecResult(Vec<WorkerItemResult>.withCapacity(sysA, missCount))
+    if (missCount == 1usize || effWorkers <= 1usize) {
+      var mSlice = missJobs.asMutSlice()
+      for (var mi: usize = 0; mi < mSlice.len; mi++) {
+        try mapBool(results.push(compileOneWorkerJob(sysA, &mut mSlice[mi])))
+        if (!results.asSlice()[mi].ok) { break }
+      }
+    } else {
+      // Largest first, ties in job order.
+      var order = try mapAllocVecUsize(Vec<usize>.withCapacity(a, missCount))
+      for (var mi: usize = 0; mi < missCount; mi++) {
+        try mapBool(order.push(mi))
+        try mapBool(results.push(WorkerItemResult {
+          .jobIndex = missJobs.asSlice()[mi].jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA)
+        }))
+      }
+      const costs = missCosts.asSlice()
+      var ord = order.asMutSlice()
+      for (var x: usize = 1; x < ord.len; x++) {
+        const v = ord[x]
+        var y = x
+        while (y > 0usize && costs[ord[y - 1usize]] < costs[v]) {
+          ord[y] = ord[y - 1usize]
+          y -= 1usize
+        }
+        ord[y] = v
+      }
+      if (backend == BackendKind.Llvm) {
+        var bytes: usize = 0
+        for (var mi: usize = 0; mi < missCount; mi++) {
+          bytes += missJobs.asSlice()[mi].payload.len()
+        }
+        llvm_native.prepareParallel(a, effWorkers, bytes)
+      }
+      unsafe {
+        var queue: WorkerQueue = {
+          .jobs = missJobs.asMutSlice().ptr,
+          .order = order.asSlice().ptr,
+          .results = results.asMutSlice().ptr,
+          .count = missCount,
+          .next = AtomicUsize.new(0),
+        }
+        match runWorkers(a, { .context = @cast<*const void>(&queue) }, &runWorkerQueue, missCount, effWorkers) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+      }
+    }
+    const rItems = results.asSlice()
+    for (var ri: usize = 0; ri < rItems.len; ri++) {
+      if (!rItems[ri].ok) {
+        return .Err(rItems[ri].oom ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, rItems[ri].error.asBytes()))
+      }
+    }
+  }
+
+  // Record `--emit=obj` artifacts if requested.
+  if (opts.hasEmit(EmitKind.Obj)) {
+    const oPaths = objectPaths.asSlice()
+    for (var oi: usize = 0; oi < oPaths.len; oi++) {
+      try mapBool(artifacts.push(CodegenArtifact {
+        .kind = EmitKind.Obj,
+        .path = try mapBuf(oPaths[oi].clone(a)),
+      }))
+    }
+  }
+
+  if (!wantLink) {
+    return .Ok(CodegenOutcome {
+      .usedBackend = backend,
+      .targetId = targetId,
+      .outputPath = outPath,
+      .objectPaths = objectPaths,
+      .artifacts = artifacts,
+      .cacheHits = cacheHits,
+      .cacheMisses = cacheMisses,
+    })
+  }
+
+  // Phase 3: Link final CrateType (`Rlib`/`Lib`/`Staticlib` archive OR `Bin`/`Cdylib` binary).
+  if (
+    input.crateType == CrateType.Rlib
+    || input.crateType == CrateType.Lib
+    || input.crateType == CrateType.Staticlib
+  ) {
+    var objBlobs = Vec<ByteBuf>.new(a)
+    var wasmFrags = Vec<ByteBuf>.new(a)
+    const oPaths = objectPaths.asSlice()
+    for (var oi: usize = 0; oi < oPaths.len; oi++) {
+      var raw = match fs.readFile(a, oPaths[oi].asStr()) {
+        .Ok(b) => b,
+        .Err(fe) => {
+          return .Err(fe == FsError.AllocFailed ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, "failed to read compiled object for archive"))
+        },
+      }
+      if (backend == BackendKind.Direct && rust_rt.isWasmTarget(targetId)) {
+        try mapBool(wasmFrags.push(raw))
+      } else {
+        try mapBool(objBlobs.push(raw))
+      }
+    }
+    const metaSl = (input.crateType == CrateType.Staticlib)
+    ? ByteBuf.new(a)
+    : try mapBuf(input.metadataBytes.clone(a))
+    var archiveBytes = try mapBuf(buildVrlib(a, metaSl.asBytes(), objBlobs.asSlice(), wasmFrags.asSlice()))
+    match fs.writeFile(a, outPath.asStr(), archiveBytes.asBytes()) {
+      .Ok(_) => {},
+      .Err(fe) => {
+        return .Err(fe == FsError.AllocFailed ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, "failed to write .vrlib / .a archive"))
+      },
+    }
+    try mapBool(artifacts.push(CodegenArtifact { .kind = EmitKind.Link, .path = try mapBuf(outPath.clone(a)) }))
+    return .Ok(CodegenOutcome {
+      .usedBackend = backend,
+      .targetId = targetId,
+      .outputPath = outPath,
+      .objectPaths = objectPaths,
+      .artifacts = artifacts,
+      .cacheHits = cacheHits,
+      .cacheMisses = cacheMisses,
+    })
+  }
+
+  // Link Bin / Cdylib from LLVM object files (in-process `elf_link` on x86_64 Linux!).
+  var allObjs = Vec<ByteBuf>.new(a)
+  const oPaths = objectPaths.asSlice()
+  for (var oi: usize = 0; oi < oPaths.len; oi++) {
+    try mapBool(allObjs.push(try mapBuf(oPaths[oi].clone(a))))
+  }
+  for (var ni: usize = 0; ni < input.nativeObjects.len(); ni++) {
+    try mapBool(allObjs.push(try mapBuf(input.nativeObjects.asSlice()[ni].clone(a))))
+  }
+
+  if (targetId == TargetId.X8664UnknownLinuxGnu) {
+    var emptyFrag = try mapBuf(X86Fragment.new(a).encode())
+    var elfOpts = ElfLinkOptions.executable(a)
+    elfOpts.shared = (input.crateType == CrateType.Cdylib)
+    elfOpts.includeStart = !elfOpts.shared && input.hasMain
+    for (var i: usize = 0; i < allObjs.len(); i++) {
+      try mapBool(elfOpts.objects.push(try mapBuf(allObjs.asSlice()[i].clone(a))))
+    }
+    try addElfLibraries(a, &mut elfOpts, input)
+    var names = FunctionNames.make(a)
+    match elf_link.link(a, emptyFrag.asBytes(), &elfOpts, &names) {
+      .Ok(linked) => {
+        match fs.writeFileAtomic(a, outPath.asStr(), linked.asBytes()) {
+          .Ok(_) => {},
+          .Err(fe) => {
+            return .Err(fe == FsError.AllocFailed ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, "failed to write ELF executable"))
+          },
+        }
+        _ = try mapBool(host_rename.makeExecutable(a, outPath.asStr()))
+        try mapBool(artifacts.push(CodegenArtifact { .kind = EmitKind.Link, .path = try mapBuf(outPath.clone(a)) }))
+        return .Ok(CodegenOutcome {
+          .usedBackend = backend,
+          .targetId = targetId,
+          .outputPath = outPath,
+          .objectPaths = objectPaths,
+          .artifacts = artifacts,
+          .cacheHits = cacheHits,
+          .cacheMisses = cacheMisses,
+        })
+      },
+      .Err(err) => {
+        // If `clang` is not available or pure Rust error, return exact `elf_link` diagnostic.
+        if (clangBytes.len == 0usize) {
+          var desc = try mapBuf(err.describe(a))
+          return .Err(cgErr2(a, "ELF link failed: ", desc.asBytes()))
+        }
+        // Fallback to external linker only if clang is present.
+        _ = try linkExternalElfOrClang(
+          a,
+          targetId,
+          allObjs.asSlice(),
+          input.nativeArchives.asSlice(),
+          input.searchPaths.asSlice(),
+          input.linkLibs.asSlice(),
+          input.rpaths.asSlice(),
+          clangBytes,
+          input.crateType == CrateType.Cdylib,
+          outPath.asStr()
+        )
+        _ = try mapBool(host_rename.makeExecutable(a, outPath.asStr()))
+        try mapBool(artifacts.push(CodegenArtifact { .kind = EmitKind.Link, .path = try mapBuf(outPath.clone(a)) }))
+        return .Ok(CodegenOutcome {
+          .usedBackend = backend,
+          .targetId = targetId,
+          .outputPath = outPath,
+          .objectPaths = objectPaths,
+          .artifacts = artifacts,
+          .cacheHits = cacheHits,
+          .cacheMisses = cacheMisses,
+        })
+      },
+    }
+  }
+
+  if (rust_rt.isWasmTarget(targetId)) {
+    var wasmLdOpt = try mapOptBuf(findToolPath(a, clangBytes, "wasm-ld"))
+    var wasmLd = match wasmLdOpt {
+      .Some(b) => b,
+      .None => { return .Err(cgErrStr(a, "wasm-ld not found for LLVM Wasm linking")) },
+    }
+    var cmd = try mapAllocCmd(native_toolchain.request(a, wasmLd.asStr()))
+    if (targetId == TargetId.Wasm64UnknownUnknown) {
+      cmd.arg("-mwasm64")
+    }
+    if (rust_rt.isFreestandingWasm(targetId)) {
+      cmd.arg("--no-entry")
+      if (input.hasMain) {
+        cmd.arg("--export=main")
+      }
+    }
+    for (var i: usize = 0; i < allObjs.len(); i++) {
+      cmd.arg(allObjs.asSlice()[i].asStr())
+    }
+    for (var i: usize = 0; i < input.nativeArchives.len(); i++) {
+      cmd.arg(input.nativeArchives.asSlice()[i].asStr())
+    }
+    cmd.arg("-o")
+    cmd.arg(outPath.asStr())
+    var out = try runCommandCapture(a, &mut cmd, false, "wasm-ld")
+    if (out.code != 0) {
+      return .Err(cgErr2(a, "wasm-ld link failed: ", out.stderr.asBytes()))
+    }
+    try mapBool(artifacts.push(CodegenArtifact { .kind = EmitKind.Link, .path = try mapBuf(outPath.clone(a)) }))
+    return .Ok(CodegenOutcome {
+      .usedBackend = backend,
+      .targetId = targetId,
+      .outputPath = outPath,
+      .objectPaths = objectPaths,
+      .artifacts = artifacts,
+      .cacheHits = cacheHits,
+      .cacheMisses = cacheMisses,
+    })
+  }
+
+  _ = try linkExternalElfOrClang(
+    a,
+    targetId,
+    allObjs.asSlice(),
+    input.nativeArchives.asSlice(),
+    input.searchPaths.asSlice(),
+    input.linkLibs.asSlice(),
+    input.rpaths.asSlice(),
+    clangBytes,
+    input.crateType == CrateType.Cdylib,
+    outPath.asStr()
+  )
+  _ = try mapBool(host_rename.makeExecutable(a, outPath.asStr()))
+  try mapBool(artifacts.push(CodegenArtifact { .kind = EmitKind.Link, .path = try mapBuf(outPath.clone(a)) }))
+  return .Ok(CodegenOutcome {
+    .usedBackend = backend,
+    .targetId = targetId,
+    .outputPath = outPath,
+    .objectPaths = objectPaths,
+    .artifacts = artifacts,
+    .cacheHits = cacheHits,
+    .cacheMisses = cacheMisses,
+  })
+}
+
+// =================================================================================================
+// Unit & End-to-End Execution Tests (Direct + LLVM)
+// =================================================================================================
+static if (Build.isTest) {
+  fn makePlainAbiList(a: AllocRef, n: usize) -> Vec<ParameterAbi> {
+    var v = expectOk(Vec<ParameterAbi>.withCapacity(a, n))
+    for (var i: usize = 0; i < n; i++) {
+      _ = expectOk(v.push(ParameterAbi.plain()))
+    }
+    return v
+  }
+
+  fn buildHappyPathUserUnit(a: AllocRef, addrBits: usize) -> Lowered {
+    const ptrBytes = @cast<u64>(addrBits / 8usize)
+    const wordK = Kind.integer(addrBits)
+    const ptrK = Kind.address(addrBits)
+    const i32K = Kind.integer(32)
+    const i128K = Kind.integer(128)
+    const i8K = Kind.integer(8)
+
+    var unit = Lowered.make(a)
+
+    // 1. Global atomic counter (8 bytes = 10) + drop-order log buffer (4 bytes) + TLS counter (8 bytes = 7).
+    var atomImg = ByteBuf.new(a)
+    _ = expectOk(atomImg.push(10u8))
+    for (var i: usize = 1; i < 8; i++) { _ = expectOk(atomImg.push(0u8)) }
+    _ = expectOk(unit.objects.push(DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "_test_atomic")),
+      .alignment = 8u64,
+      .image = atomImg,
+      .pointers = Vec<DataPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = false,
+      .exported = false,
+    }))
+
+    var logImg = ByteBuf.new(a)
+    for (var i: usize = 0; i < 8; i++) { _ = expectOk(logImg.push(0u8)) }
+    _ = expectOk(unit.objects.push(DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "_test_drop_log")),
+      .alignment = 4u64,
+      .image = logImg,
+      .pointers = Vec<DataPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = false,
+      .exported = false,
+    }))
+
+    var tlsImg = ByteBuf.new(a)
+    _ = expectOk(tlsImg.push(7u8))
+    for (var i: usize = 1; i < 8; i++) { _ = expectOk(tlsImg.push(0u8)) }
+    _ = expectOk(unit.objects.push(DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "_test_tls_counter")),
+      .alignment = 8u64,
+      .image = tlsImg,
+      .pointers = Vec<DataPointer>.new(a),
+      .framed = false,
+      .local = true,
+      .readonly = false,
+      .exported = false,
+    }))
+
+    _ = expectOk(unit.objects.push(DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "_test_panic_msg")),
+      .alignment = 1u64,
+      .image = expectOk(ByteBuf.fromStr(a, "caught-msg")),
+      .pointers = Vec<DataPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = true,
+      .exported = false,
+    }))
+
+    _ = expectOk(unit.objects.push(DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "_test_panic_file")),
+      .alignment = 1u64,
+      .image = expectOk(ByteBuf.fromStr(a, "src/lib.rs")),
+      .pointers = Vec<DataPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = true,
+      .exported = false,
+    }))
+
+    // 2. Drop callback: records the tag byte at `frame + 2*ptrBytes` into `_test_drop_log`.
+    var dropFn = expectOk(SsaFunction.make(a, "_test_drop_cb", addrBits))
+    dropFn.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    const frameArg = expectOk(dropFn.argument(ptrK))
+    dropFn.setResult(Kind.unit())
+    const db0 = expectOk(dropFn.newBlock())
+    dropFn.startBlock(db0)
+    const tag = expectOk(dropFn.load(i32K, frameArg, 2u64 * ptrBytes, 4usize))
+    const logPtr = expectOk(dropFn.symbolAddress("_test_drop_log", 0u64, false))
+    const count = expectOk(dropFn.load(i32K, logPtr, 0u64, 4usize))
+    const c1_32 = expectOk(dropFn.integer(32, 1u64))
+    const nextCount = expectOk(dropFn.binary(Binary.Add, count, c1_32))
+    _ = expectOk(dropFn.store(nextCount, logPtr, 0u64, 4usize))
+    const acc = expectOk(dropFn.load(i32K, logPtr, 4u64, 4usize))
+    const c10_32 = expectOk(dropFn.integer(32, 10u64))
+    const shifted = expectOk(dropFn.binary(Binary.Mul, acc, c10_32))
+    const newAcc = expectOk(dropFn.binary(Binary.Add, shifted, tag))
+    _ = expectOk(dropFn.store(newAcc, logPtr, 4u64, 4usize))
+    _ = expectOk(dropFn.ret(none()))
+    _ = expectOk(dropFn.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction { .function = dropFn, .exported = ByteBuf.new(a) }))
+
+    // 3. Normal catch_unwind target: writes 123 to *data_ptr.
+    var okCb = expectOk(SsaFunction.make(a, "_test_ok_cb", addrBits))
+    okCb.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    const okData = expectOk(okCb.argument(ptrK))
+    okCb.setResult(Kind.unit())
+    const ob0 = expectOk(okCb.newBlock())
+    okCb.startBlock(ob0)
+    const c123 = expectOk(okCb.integer(32, 123u64))
+    _ = expectOk(okCb.store(c123, okData, 0u64, 4usize))
+    _ = expectOk(okCb.ret(none()))
+    _ = expectOk(okCb.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction { .function = okCb, .exported = ByteBuf.new(a) }))
+
+    // 4. Panicking catch_unwind target: pushes frame1 (tag=1), pushes frame2 (tag=2), then panics!
+    // Unwind MUST run frame2 (2) then frame1 (1) -> `_test_drop_log` ends with `acc = 21` (2*10 + 1)!
+    var panicCb = expectOk(SsaFunction.make(a, "_test_panic_cb", addrBits))
+    panicCb.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    const _unusedD = expectOk(panicCb.argument(ptrK))
+    _ = _unusedD
+    panicCb.setResult(Kind.unit())
+    const pb0 = expectOk(panicCb.newBlock())
+    panicCb.startBlock(pb0)
+    const f1Slot = expectOk(panicCb.declareSlot(2u64 * ptrBytes + 8u64, ptrBytes))
+    const f1Ptr = expectOk(panicCb.slotAddress(f1Slot))
+    const f2Slot = expectOk(panicCb.declareSlot(2u64 * ptrBytes + 8u64, ptrBytes))
+    const f2Ptr = expectOk(panicCb.slotAddress(f2Slot))
+    const cbAddr = expectOk(panicCb.symbolAddress("_test_drop_cb", 0u64, false))
+    _ = expectOk(panicCb.store(cbAddr, f1Ptr, ptrBytes, @cast<usize>(ptrBytes)))
+    const tag1 = expectOk(panicCb.integer(32, 1u64))
+    _ = expectOk(panicCb.store(tag1, f1Ptr, 2u64 * ptrBytes, 4usize))
+    _ = expectOk(panicCb.store(cbAddr, f2Ptr, ptrBytes, @cast<usize>(ptrBytes)))
+    const tag2 = expectOk(panicCb.integer(32, 2u64))
+    _ = expectOk(panicCb.store(tag2, f2Ptr, 2u64 * ptrBytes, 4usize))
+
+    var p1Abis = makePlainAbiList(a, 1usize)
+    const pushAbi = expectOk(panicCb.addCallAbi(CallingConvention.C, AbiExtension.None, p1Abis.asSlice()))
+    var args1: [1]u64 = { f1Ptr }
+    _ = expectOk(panicCb.callWithAbi(rust_rt.SYM_PANIC_PUSH_FRAME, args1[..], Kind.unit(), Kind.unit(), pushAbi))
+    var args2: [1]u64 = { f2Ptr }
+    _ = expectOk(panicCb.callWithAbi(rust_rt.SYM_PANIC_PUSH_FRAME, args2[..], Kind.unit(), Kind.unit(), pushAbi))
+
+    var p6Abis = makePlainAbiList(a, 6usize)
+    const spAbi = expectOk(panicCb.addCallAbi(CallingConvention.C, AbiExtension.None, p6Abis.asSlice()))
+    const msgP = expectOk(panicCb.symbolAddress("_test_panic_msg", 0u64, false))
+    const msgL = expectOk(panicCb.word(10u64))
+    const fileP = expectOk(panicCb.symbolAddress("_test_panic_file", 0u64, false))
+    const fileL = expectOk(panicCb.word(10u64))
+    const ln = expectOk(panicCb.integer(32, 12u64))
+    const cl = expectOk(panicCb.integer(32, 3u64))
+    var spArgs: [6]u64 = { msgP, msgL, fileP, fileL, ln, cl }
+    _ = expectOk(panicCb.callWithAbi(rust_rt.SYM_START_PANIC, spArgs[..], Kind.unit(), Kind.unit(), spAbi))
+    _ = expectOk(panicCb.unreachable())
+    _ = expectOk(panicCb.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction { .function = panicCb, .exported = ByteBuf.new(a) }))
+
+    // 5. `_rust_main() -> i32`: tests alloc/realloc/zeroed/dealloc, i128 div/rem, atomics, TLS,
+    //    outer drop frame + catch_unwind normal & caught panic, returning 42 iff everything passes.
+    var um = expectOk(SsaFunction.make(a, "_rust_main", addrBits))
+    um.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    um.setResult(i32K)
+
+    const bEntry = expectOk(um.newBlock())
+    const bFail1 = expectOk(um.newBlock())
+    const bFail2 = expectOk(um.newBlock())
+    const bFail3 = expectOk(um.newBlock())
+    const bFail4 = expectOk(um.newBlock())
+    const bFail5 = expectOk(um.newBlock())
+    const bAllocOk = expectOk(um.newBlock())
+    const bI128Ok = expectOk(um.newBlock())
+    const bAtomOk = expectOk(um.newBlock())
+    const bTlsOk = expectOk(um.newBlock())
+    const bCatchOk = expectOk(um.newBlock())
+
+    um.startBlock(bEntry)
+    // Test 1: Over-aligned __rust_alloc(64, 64), write 0x5A, __rust_realloc -> 128, check 0x5A, __rust_dealloc;
+    // plus __rust_alloc_zeroed(32, 32) check zeroed.
+    var abi2W = makePlainAbiList(a, 2usize)
+    const abi2 = expectOk(um.addCallAbi(CallingConvention.C, AbiExtension.None, abi2W.asSlice()))
+    var abi3W = makePlainAbiList(a, 3usize)
+    const abi3 = expectOk(um.addCallAbi(CallingConvention.C, AbiExtension.None, abi3W.asSlice()))
+    var abi4W = makePlainAbiList(a, 4usize)
+    const abi4 = expectOk(um.addCallAbi(CallingConvention.C, AbiExtension.None, abi4W.asSlice()))
+    var abi1W = makePlainAbiList(a, 1usize)
+    const abi1 = expectOk(um.addCallAbi(CallingConvention.C, AbiExtension.None, abi1W.asSlice()))
+
+    const c64 = expectOk(um.word(64u64))
+    const c128 = expectOk(um.word(128u64))
+    const c32 = expectOk(um.word(32u64))
+    const c0W = expectOk(um.word(0u64))
+    const c63 = expectOk(um.word(63u64))
+    const c31 = expectOk(um.word(31u64))
+    var allocA: [2]u64 = { c64, c64 }
+    const p1 = expectOk(um.callWithAbi(rust_rt.SYM_RUST_ALLOC, allocA[..], ptrK, Kind.unit(), abi2))
+    const p1Int = expectOk(um.cast(Cast.PtrToInt, p1, wordK))
+    const p1Mask = expectOk(um.binary(Binary.And, p1Int, c63))
+    const p1AlignOk = expectOk(um.compare(Predicate.Eq, p1Mask, c0W))
+    const p1NonNull = expectOk(um.compare(Predicate.Ne, p1Int, c0W))
+    const c5A = expectOk(um.integer(8, 0x5Au64))
+    _ = expectOk(um.store(c5A, p1, 0u64, 1usize))
+    var reallocA: [4]u64 = { p1, c64, c64, c128 }
+    const p2 = expectOk(um.callWithAbi(rust_rt.SYM_RUST_REALLOC, reallocA[..], ptrK, Kind.unit(), abi4))
+    const p2Int = expectOk(um.cast(Cast.PtrToInt, p2, wordK))
+    const p2Mask = expectOk(um.binary(Binary.And, p2Int, c63))
+    const p2AlignOk = expectOk(um.compare(Predicate.Eq, p2Mask, c0W))
+    const p2Byte = expectOk(um.load(i8K, p2, 0u64, 1usize))
+    const p2Preserved = expectOk(um.compare(Predicate.Eq, p2Byte, c5A))
+    var deallocA: [3]u64 = { p2, c128, c64 }
+    _ = expectOk(um.callWithAbi(rust_rt.SYM_RUST_DEALLOC, deallocA[..], Kind.unit(), Kind.unit(), abi3))
+
+    var zAllocA: [2]u64 = { c32, c32 }
+    const pz = expectOk(um.callWithAbi(rust_rt.SYM_RUST_ALLOC_ZEROED, zAllocA[..], ptrK, Kind.unit(), abi2))
+    const pzInt = expectOk(um.cast(Cast.PtrToInt, pz, wordK))
+    const pzMask = expectOk(um.binary(Binary.And, pzInt, c31))
+    const pzAlignOk = expectOk(um.compare(Predicate.Eq, pzMask, c0W))
+    const pzByte = expectOk(um.load(i8K, pz, 17u64, 1usize))
+    const zero8 = expectOk(um.integer(8, 0u64))
+    const pzZero = expectOk(um.compare(Predicate.Eq, pzByte, zero8))
+    var zDeallocA: [3]u64 = { pz, c32, c32 }
+    _ = expectOk(um.callWithAbi(rust_rt.SYM_RUST_DEALLOC, zDeallocA[..], Kind.unit(), Kind.unit(), abi3))
+
+    const allocOk1 = expectOk(um.binary(Binary.And, p1AlignOk, p1NonNull))
+    const allocOk2 = expectOk(um.binary(Binary.And, p2AlignOk, p2Preserved))
+    const allocOk3 = expectOk(um.binary(Binary.And, pzAlignOk, pzZero))
+    const allocOk23 = expectOk(um.binary(Binary.And, allocOk2, allocOk3))
+    const allocOk = expectOk(um.binary(Binary.And, allocOk1, allocOk23))
+    _ = expectOk(um.branchIf(allocOk, bAllocOk, bFail1))
+
+    // Test 2: i128 signed/unsigned div & rem: (1 << 70) / 3 = ..., (-100) / 7 = -14 rem -2.
+    um.startBlock(bAllocOk)
+    const big128 = expectOk(um.wideConstant(0u64, 64u64)) // 2^70
+    const three128 = expectOk(um.wideConstant(3u64, 0u64))
+    const qU = expectOk(um.binary(Binary.UDiv, big128, three128))
+    const rU = expectOk(um.binary(Binary.URem, big128, three128))
+    const prodU = expectOk(um.binary(Binary.Mul, qU, three128))
+    const reconU = expectOk(um.binary(Binary.Add, prodU, rU))
+    const u128Ok = expectOk(um.compare(Predicate.Eq, reconU, big128))
+
+    const neg100 = expectOk(um.wideConstant(~0u64 - 99u64, ~0u64)) // -100i128
+    const seven = expectOk(um.wideConstant(7u64, 0u64))
+    const qS = expectOk(um.binary(Binary.SDiv, neg100, seven))
+    const rS = expectOk(um.binary(Binary.SRem, neg100, seven))
+    const qS64 = expectOk(um.cast(Cast.Trunc, qS, wordK))
+    const rS64 = expectOk(um.cast(Cast.Trunc, rS, wordK))
+    const expQ = expectOk(um.word(@cast<u64>(-14i64)))
+    const expR = expectOk(um.word(@cast<u64>(-2i64)))
+    const qMatch = expectOk(um.compare(Predicate.Eq, qS64, expQ))
+    const rMatch = expectOk(um.compare(Predicate.Eq, rS64, expR))
+    const s128Ok = expectOk(um.binary(Binary.And, qMatch, rMatch))
+    const both128Ok = expectOk(um.binary(Binary.And, u128Ok, s128Ok))
+    _ = expectOk(um.branchIf(both128Ok, bI128Ok, bFail2))
+
+    // Test 3: Atomics (`atomicLoad`, `atomicModify(Add)`, `compareExchange`, `atomicStore`).
+    um.startBlock(bI128Ok)
+    const atPtr = expectOk(um.symbolAddress("_test_atomic", 0u64, false))
+    const a0 = expectOk(um.atomicLoadOrdered(wordK, atPtr, AtomicOrdering.Acquire))
+    const c5W = expectOk(um.word(5u64))
+    const aPrev = expectOk(um.atomicModifyOrdered(Modify.Add, atPtr, c5W, AtomicOrdering.AcqRel))
+    const c15W = expectOk(um.word(15u64))
+    const c99W = expectOk(um.word(99u64))
+    const cas = expectOk(um.compareExchangeOrdered(
+      atPtr,
+      c15W,
+      c99W,
+      AtomicOrdering.SeqCst,
+      AtomicOrdering.Acquire
+      ))
+    const aFinal = expectOk(um.atomicLoadOrdered(wordK, atPtr, AtomicOrdering.SeqCst))
+    const c10W = expectOk(um.word(10u64))
+    const a0Eq = expectOk(um.compare(Predicate.Eq, a0, c10W))
+    const aPrevEq = expectOk(um.compare(Predicate.Eq, aPrev, c10W))
+    const aFinalEq = expectOk(um.compare(Predicate.Eq, aFinal, c99W))
+    const atomOk1 = expectOk(um.binary(Binary.And, a0Eq, aPrevEq))
+    const atomOk2 = expectOk(um.binary(Binary.And, cas.overflow, aFinalEq))
+    const atomOk = expectOk(um.binary(Binary.And, atomOk1, atomOk2))
+    _ = expectOk(um.branchIf(atomOk, bAtomOk, bFail3))
+
+    // Test 4: TLS variable (`local = true`) load/add/store.
+    um.startBlock(bAtomOk)
+    const tlsPtr = expectOk(um.symbolAddress("_test_tls_counter", 0u64, true))
+    const t0 = expectOk(um.load(wordK, tlsPtr, 0u64, @cast<usize>(ptrBytes)))
+    const c35W = expectOk(um.word(35u64))
+    const t1 = expectOk(um.binary(Binary.Add, t0, c35W))
+    _ = expectOk(um.store(t1, tlsPtr, 0u64, @cast<usize>(ptrBytes)))
+    const t2 = expectOk(um.load(wordK, tlsPtr, 0u64, @cast<usize>(ptrBytes)))
+    const c42W = expectOk(um.word(42u64))
+    const tlsOk = expectOk(um.compare(Predicate.Eq, t2, c42W))
+    _ = expectOk(um.branchIf(tlsOk, bTlsOk, bFail4))
+
+    // Test 5: Outer drop frame (tag=9, MUST NOT run during inner catch_unwind!) + catch_unwind normal (0)
+    //         + catch_unwind panicking (1, runs inner frame2 then frame1 -> drop_log count=2, acc=21, payloadLen=10).
+    um.startBlock(bTlsOk)
+    const outerSlot = expectOk(um.declareSlot(2u64 * ptrBytes + 8u64, ptrBytes))
+    const outerPtr = expectOk(um.slotAddress(outerSlot))
+    const dropCbAddr = expectOk(um.symbolAddress("_test_drop_cb", 0u64, false))
+    _ = expectOk(um.store(dropCbAddr, outerPtr, ptrBytes, @cast<usize>(ptrBytes)))
+    const tag9 = expectOk(um.integer(32, 9u64))
+    _ = expectOk(um.store(tag9, outerPtr, 2u64 * ptrBytes, 4usize))
+    var outerPushA: [1]u64 = { outerPtr }
+    _ = expectOk(um.callWithAbi(rust_rt.SYM_PANIC_PUSH_FRAME, outerPushA[..], Kind.unit(), Kind.unit(), abi1))
+
+    const okValSlot = expectOk(um.declareSlot(8u64, 8u64))
+    const okValPtr = expectOk(um.slotAddress(okValSlot))
+    const okCbAddr = expectOk(um.symbolAddress("_test_ok_cb", 0u64, false))
+    const nullPtr = expectOk(um.null())
+    var cuOkA: [3]u64 = { okCbAddr, okValPtr, nullPtr }
+    const rcOk = expectOk(um.callWithAbi(rust_rt.SYM_CATCH_UNWIND, cuOkA[..], i32K, Kind.unit(), abi3))
+    const okRead = expectOk(um.load(i32K, okValPtr, 0u64, 4usize))
+
+    const paySlot = expectOk(um.declareSlot(2u64 * ptrBytes, ptrBytes))
+    const payPtr = expectOk(um.slotAddress(paySlot))
+    const panCbAddr = expectOk(um.symbolAddress("_test_panic_cb", 0u64, false))
+    var cuPanA: [3]u64 = { panCbAddr, nullPtr, payPtr }
+    const rcPan = expectOk(um.callWithAbi(rust_rt.SYM_CATCH_UNWIND, cuPanA[..], i32K, Kind.unit(), abi3))
+
+    // Pop outer frame normally (must still be head!).
+    _ = expectOk(um.callWithAbi(rust_rt.SYM_PANIC_POP_FRAME, outerPushA[..], Kind.unit(), Kind.unit(), abi1))
+
+    const logAddr = expectOk(um.symbolAddress("_test_drop_log", 0u64, false))
+    const dCount = expectOk(um.load(i32K, logAddr, 0u64, 4usize))
+    const dOrder = expectOk(um.load(i32K, logAddr, 4u64, 4usize))
+    const pOutLen = expectOk(um.load(wordK, payPtr, ptrBytes, @cast<usize>(ptrBytes)))
+
+    const c0_32 = expectOk(um.integer(32, 0u64))
+    const c1_32 = expectOk(um.integer(32, 1u64))
+    const c2_32 = expectOk(um.integer(32, 2u64))
+    const c21_32 = expectOk(um.integer(32, 21u64))
+    const c123_32 = expectOk(um.integer(32, 123u64))
+    const cuOk0 = expectOk(um.compare(Predicate.Eq, rcOk, c0_32))
+    const cuOk1 = expectOk(um.compare(Predicate.Eq, okRead, c123_32))
+    const cuOk01 = expectOk(um.binary(Binary.And, cuOk0, cuOk1))
+    const cuOk2 = expectOk(um.compare(Predicate.Eq, rcPan, c1_32))
+    const cuOk3 = expectOk(um.compare(Predicate.Eq, dCount, c2_32))
+    const cuOk4 = expectOk(um.compare(Predicate.Eq, dOrder, c21_32))
+    const cuOk5 = expectOk(um.compare(Predicate.Eq, pOutLen, c10W))
+    const cuOk45 = expectOk(um.binary(Binary.And, cuOk4, cuOk5))
+    const cuOk345 = expectOk(um.binary(Binary.And, cuOk3, cuOk45))
+    const cuOk2345 = expectOk(um.binary(Binary.And, cuOk2, cuOk345))
+    const cuOk = expectOk(um.binary(Binary.And, cuOk01, cuOk2345))
+    _ = expectOk(um.branchIf(cuOk, bCatchOk, bFail5))
+
+    um.startBlock(bCatchOk)
+    const c42_32 = expectOk(um.integer(32, 42u64))
+    _ = expectOk(um.ret(c42_32))
+
+    um.startBlock(bFail1)
+    const c91_32 = expectOk(um.integer(32, 91u64))
+    _ = expectOk(um.ret(c91_32))
+    um.startBlock(bFail2)
+    const c92_32 = expectOk(um.integer(32, 92u64))
+    _ = expectOk(um.ret(c92_32))
+    um.startBlock(bFail3)
+    const c93_32 = expectOk(um.integer(32, 93u64))
+    _ = expectOk(um.ret(c93_32))
+    um.startBlock(bFail4)
+    const c94_32 = expectOk(um.integer(32, 94u64))
+    _ = expectOk(um.ret(c94_32))
+    um.startBlock(bFail5)
+    const c95_32 = expectOk(um.integer(32, 95u64))
+    _ = expectOk(um.ret(c95_32))
+
+    _ = expectOk(um.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction {
+      .function = um,
+      .exported = expectOk(ByteBuf.fromStr(a, "_rust_main")),
+    }))
+
+    return unit
+  }
+
+  fn buildUncaughtPanicUserUnit(a: AllocRef, addrBits: usize) -> Lowered {
+    const ptrBytes = @cast<u64>(addrBits / 8usize)
+    const ptrK = Kind.address(addrBits)
+    const i32K = Kind.integer(32)
+    var unit = Lowered.make(a)
+
+    _ = expectOk(unit.objects.push(DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "_up_msg")),
+      .alignment = 1u64,
+      .image = expectOk(ByteBuf.fromStr(a, "kaboom")),
+      .pointers = Vec<DataPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = true,
+      .exported = false,
+    }))
+    _ = expectOk(unit.objects.push(DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "_up_file")),
+      .alignment = 1u64,
+      .image = expectOk(ByteBuf.fromStr(a, "src/app.rs")),
+      .pointers = Vec<DataPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = true,
+      .exported = false,
+    }))
+
+    // Uncaught drop callback (no-op frame to verify LIFO walk finishes before exit 101).
+    var dFn = expectOk(SsaFunction.make(a, "_up_drop", addrBits))
+    dFn.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    const _arg = expectOk(dFn.argument(ptrK))
+    _ = _arg
+    dFn.setResult(Kind.unit())
+    const db = expectOk(dFn.newBlock())
+    dFn.startBlock(db)
+    _ = expectOk(dFn.ret(none()))
+    _ = expectOk(dFn.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction { .function = dFn, .exported = ByteBuf.new(a) }))
+
+    var um = expectOk(SsaFunction.make(a, "_rust_panic_entry", addrBits))
+    um.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    um.setResult(i32K)
+    const b0 = expectOk(um.newBlock())
+    um.startBlock(b0)
+    const fSlot = expectOk(um.declareSlot(2u64 * ptrBytes, ptrBytes))
+    const fPtr = expectOk(um.slotAddress(fSlot))
+    const dAddr = expectOk(um.symbolAddress("_up_drop", 0u64, false))
+    _ = expectOk(um.store(dAddr, fPtr, ptrBytes, @cast<usize>(ptrBytes)))
+
+    var abi1W = makePlainAbiList(a, 1usize)
+    const abi1 = expectOk(um.addCallAbi(CallingConvention.C, AbiExtension.None, abi1W.asSlice()))
+    var pushA: [1]u64 = { fPtr }
+    _ = expectOk(um.callWithAbi(rust_rt.SYM_PANIC_PUSH_FRAME, pushA[..], Kind.unit(), Kind.unit(), abi1))
+
+    var abi6W = makePlainAbiList(a, 6usize)
+    const abi6 = expectOk(um.addCallAbi(CallingConvention.C, AbiExtension.None, abi6W.asSlice()))
+    const spMsgP = expectOk(um.symbolAddress("_up_msg", 0u64, false))
+    const spMsgL = expectOk(um.word(6u64))
+    const spFileP = expectOk(um.symbolAddress("_up_file", 0u64, false))
+    const spFileL = expectOk(um.word(10u64))
+    const spLine = expectOk(um.integer(32, 9u64))
+    const spCol = expectOk(um.integer(32, 5u64))
+    var spArgs: [6]u64 = { spMsgP, spMsgL, spFileP, spFileL, spLine, spCol }
+    _ = expectOk(um.callWithAbi(rust_rt.SYM_START_PANIC, spArgs[..], Kind.unit(), Kind.unit(), abi6))
+    const ret0 = expectOk(um.integer(32, 0u64))
+    _ = expectOk(um.ret(ret0))
+    _ = expectOk(um.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction {
+      .function = um,
+      .exported = expectOk(ByteBuf.fromStr(a, "_rust_panic_entry")),
+    }))
+    return unit
+  }
+
+  fn buildHelperLibUnit(a: AllocRef, addrBits: usize) -> Lowered {
+    const i32K = Kind.integer(32)
+    const i128K = Kind.integer(128)
+    var unit = Lowered.make(a)
+
+    var f = expectOk(SsaFunction.make(a, "vrlib_add_mul", addrBits))
+    f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    const x = expectOk(f.argument(i32K))
+    const y = expectOk(f.argument(i32K))
+    f.setResult(i32K)
+    const b0 = expectOk(f.newBlock())
+    f.startBlock(b0)
+    const x128 = expectOk(f.cast(Cast.SExt, x, i128K))
+    const y128 = expectOk(f.cast(Cast.SExt, y, i128K))
+    const sum128 = expectOk(f.binary(Binary.Add, x128, y128))
+    const two128 = expectOk(f.wideConstant(2u64, 0u64))
+    const q = expectOk(f.binary(Binary.SDiv, sum128, two128))
+    const res32 = expectOk(f.cast(Cast.Trunc, q, i32K))
+    _ = expectOk(f.ret(res32))
+    _ = expectOk(f.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction {
+      .function = f,
+      .exported = expectOk(ByteBuf.fromStr(a, "vrlib_add_mul")),
+    }))
+    return unit
+  }
+
+  fn buildHelperLibUnit2(a: AllocRef, addrBits: usize) -> Lowered {
+    const i32K = Kind.integer(32)
+    var unit = Lowered.make(a)
+    var f = expectOk(SsaFunction.make(a, "vrlib_add_bias", addrBits))
+    f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    const v = expectOk(f.argument(i32K))
+    f.setResult(i32K)
+    const b0 = expectOk(f.newBlock())
+    f.startBlock(b0)
+    const c5 = expectOk(f.integer(32, 5u64))
+    const sum = expectOk(f.binary(Binary.Add, v, c5))
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction {
+      .function = f,
+      .exported = expectOk(ByteBuf.fromStr(a, "vrlib_add_bias")),
+    }))
+    return unit
+  }
+
+  fn buildLibCallerMainUnit(a: AllocRef, addrBits: usize) -> Lowered {
+    const i32K = Kind.integer(32)
+    var unit = Lowered.make(a)
+    var f = expectOk(SsaFunction.make(a, "_caller_entry", addrBits))
+    f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    f.setResult(i32K)
+    const b0 = expectOk(f.newBlock())
+    f.startBlock(b0)
+    var abi2W = makePlainAbiList(a, 2usize)
+    const abi2 = expectOk(f.addCallAbi(CallingConvention.C, AbiExtension.None, abi2W.asSlice()))
+    var abi1W = makePlainAbiList(a, 1usize)
+    const abi1 = expectOk(f.addCallAbi(CallingConvention.C, AbiExtension.None, abi1W.asSlice()))
+    const c30 = expectOk(f.integer(32, 30u64))
+    const c44 = expectOk(f.integer(32, 44u64))
+    var args: [2]u64 = { c30, c44 }
+    const mid = expectOk(f.callWithAbi("vrlib_add_mul", args[..], i32K, Kind.unit(), abi2))
+    var args1: [1]u64 = { mid }
+    const res = expectOk(f.callWithAbi("vrlib_add_bias", args1[..], i32K, Kind.unit(), abi1))
+    _ = expectOk(f.ret(res))
+    _ = expectOk(f.finish())
+    _ = expectOk(unit.functions.push(LoweredFunction {
+      .function = f,
+      .exported = expectOk(ByteBuf.fromStr(a, "_caller_entry")),
+    }))
+    return unit
+  }
+
+  fn runExe(a: AllocRef, exePath: str) -> CmdCapture {
+    var cmd = Command.new(a, exePath)
+    return expectOk(runCommandCapture(a, &mut cmd, true, "compiled binary"))
+  }
+
+  fn verifyMatrixBackend(a: AllocRef, bk: BackendKind) {
+    var td = expectOk(tempDir())
+    var host = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    var optsLevels: [2]OptLevel = { OptLevel.O0, OptLevel.O2 }
+
+    for (var oi: usize = 0; oi < 2; oi++) {
+      var ol = optsLevels[oi]
+      var tagBuf = ByteBuf.new(a)
+      if (bk == BackendKind.Direct) {
+        _ = expectOk(tagBuf.pushStr("dir_"))
+      } else {
+        _ = expectOk(tagBuf.pushStr("llvm_"))
+      }
+      if (ol == OptLevel.O0) {
+        _ = expectOk(tagBuf.pushStr("o0"))
+      } else {
+        _ = expectOk(tagBuf.pushStr("o2"))
+      }
+
+      // 1a. Happy path binary (main, alloc/realloc/zeroed/dealloc, i128, atomics, TLS, catch_unwind + LIFO drop frames)
+      var happyName = expectOk(ByteBuf.fromStr(a, "happy_"))
+      _ = expectOk(happyName.pushBytes(tagBuf.asBytes()))
+      var happyPath = expectOk(td.join(happyName.asStr()))
+      var happyCacheName = expectOk(ByteBuf.fromStr(a, "cache_happy_"))
+      _ = expectOk(happyCacheName.pushBytes(tagBuf.asBytes()))
+      var happyCache = expectOk(td.join(happyCacheName.asStr()))
+
+      var opts = expectOk(RustOptions.empty(a, td.path()))
+      opts.backend = bk
+      opts.optLevel = ol
+      opts.output = .Some(expectOk(happyPath.clone(a)))
+      opts.cacheDir = .Some(happyCache)
+      opts.codegenUnits = .Some(2u32)
+
+      var rtCfg = expectOk(rust_rt.RuntimeConfig.executable(a, TargetId.X8664UnknownLinuxGnu, "_rust_main", true))
+      var rtUnit = expectOk(rust_rt.buildRuntimeUnit(a, &rtCfg))
+      var userUnit = buildHappyPathUserUnit(a, 64usize)
+
+      var inp = expectOk(CodegenInput.new(a, "happy_crate", CrateType.Bin))
+      inp.workingDir = expectOk(ByteBuf.fromStr(a, td.path()))
+      _ = expectOk(inp.units.push(expectOk(CodegenUnit.make(a, "rt", rtUnit, ContentHash { .high = 0, .low = 0 }))))
+      _ = expectOk(inp.units.push(expectOk(CodegenUnit.make(a, "user", userUnit, ContentHash { .high = 0, .low = 0 }))))
+
+      var outcome = expectOk(compileUnits(a, &opts, &mut inp, &host))
+      expectEqual(outcome.usedBackend, bk)
+      expectEqual(outcome.cacheMisses, 2usize)
+      expectTrue(fs.exists(a, happyPath.asStr()))
+
+      var res1 = runExe(a, happyPath.asStr())
+      expectEqual(res1.code, 42)
+
+      // Rebuild with identical units -> verify 100% cache hit!
+      var rtUnit2 = expectOk(rust_rt.buildRuntimeUnit(a, &rtCfg))
+      var userUnit2 = buildHappyPathUserUnit(a, 64usize)
+      var inp2 = expectOk(CodegenInput.new(a, "happy_crate", CrateType.Bin))
+      inp2.workingDir = expectOk(ByteBuf.fromStr(a, td.path()))
+      _ = expectOk(inp2.units.push(expectOk(CodegenUnit.make(a, "rt", rtUnit2, ContentHash { .high = 0, .low = 0 }))))
+      _ = expectOk(inp2.units.push(expectOk(CodegenUnit.make(a, "user", userUnit2, ContentHash { .high = 0, .low = 0 }))))
+      var outcome2 = expectOk(compileUnits(a, &opts, &mut inp2, &host))
+      expectEqual(outcome2.cacheHits, 2usize)
+      expectEqual(outcome2.cacheMisses, 0usize)
+
+      // 1b. Uncaught panic binary -> verify exit code 101 + formatted stderr panic message!
+      var panName = expectOk(ByteBuf.fromStr(a, "panic_"))
+      _ = expectOk(panName.pushBytes(tagBuf.asBytes()))
+      var panPath = expectOk(td.join(panName.asStr()))
+      var pOpts = expectOk(RustOptions.empty(a, td.path()))
+      pOpts.backend = bk
+      pOpts.optLevel = ol
+      pOpts.output = .Some(expectOk(panPath.clone(a)))
+      pOpts.noCache = true
+
+      var pRtCfg = expectOk(rust_rt.RuntimeConfig.executable(a, TargetId.X8664UnknownLinuxGnu, "_rust_panic_entry", true))
+      var pRtUnit = expectOk(rust_rt.buildRuntimeUnit(a, &pRtCfg))
+      var pUserUnit = buildUncaughtPanicUserUnit(a, 64usize)
+      var pInp = expectOk(CodegenInput.new(a, "panic_crate", CrateType.Bin))
+      pInp.workingDir = expectOk(ByteBuf.fromStr(a, td.path()))
+      _ = expectOk(pInp.units.push(expectOk(CodegenUnit.make(a, "rt", pRtUnit, ContentHash { .high = 0, .low = 0 }))))
+      _ = expectOk(pInp.units.push(expectOk(CodegenUnit.make(a, "user", pUserUnit, ContentHash { .high = 0, .low = 0 }))))
+      _ = expectOk(compileUnits(a, &pOpts, &mut pInp, &host))
+      var resPanic = runExe(a, panPath.asStr())
+      expectEqual(resPanic.code, 101)
+      expectStrEqual(resPanic.stderr.asStr(), "panicked at src/app.rs:9:5: kaboom\n")
+    }
+  }
+
+  fn verifyVrlibBackend(a: AllocRef, bk: BackendKind) {
+    var td = expectOk(tempDir())
+    var host = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    var libName: str = "libhelper_llvm.vrlib"
+    if (bk == BackendKind.Direct) {
+      libName = "libhelper_dir.vrlib"
+    }
+    var libPath = expectOk(td.join(libName))
+    var libOpts = expectOk(RustOptions.empty(a, td.path()))
+    libOpts.backend = bk
+    libOpts.optLevel = OptLevel.O2
+    libOpts.output = .Some(expectOk(libPath.clone(a)))
+    libOpts.noCache = true
+    libOpts.codegenUnits = .Some(2u32)
+
+    var libInp = expectOk(CodegenInput.new(a, "helper", CrateType.Rlib))
+    libInp.workingDir = expectOk(ByteBuf.fromStr(a, td.path()))
+    libInp.metadataBytes = expectOk(ByteBuf.fromStr(a, "VRM1-HELPER-META"))
+    libInp.hasMain = false
+    _ = expectOk(libInp.units.push(expectOk(CodegenUnit.make(
+      a,
+      "helper0",
+      buildHelperLibUnit(a, 64usize),
+      ContentHash { .high = 0, .low = 0 }
+      ))))
+    _ = expectOk(libInp.units.push(expectOk(CodegenUnit.make(
+      a,
+      "helper1",
+      buildHelperLibUnit2(a, 64usize),
+      ContentHash { .high = 0, .low = 0 }
+      ))))
+    _ = expectOk(compileUnits(a, &libOpts, &mut libInp, &host))
+
+    // Verify `.vrlib` contains metadata + 2 ELF64 `.o` members and parses with `elf_input.parseArchive`.
+    var vrRaw = expectOk(fs.readFile(a, libPath.asStr()))
+    var vrParsed = expectOk(readVrlib(a, vrRaw.asBytes()))
+    expectStrEqual(vrParsed.metadataBytes.asStr(), "VRM1-HELPER-META")
+    expectEqual(vrParsed.objectBlobs.len(), 2usize)
+    var arIdx = expectOk(elf_input.parseArchive(a, vrRaw.asBytes(), libPath.asBytes(), "."))
+    _ = expectSome(elf_input.archiveLookup(&arIdx, "vrlib_add_mul"))
+    _ = expectSome(elf_input.archiveLookup(&arIdx, "vrlib_add_bias"))
+
+    // Link a Bin crate against the `.vrlib` and run it -> (30 + 44) / 2 + 5 = 42!
+    var binName: str = "use_vrlib_llvm"
+    if (bk == BackendKind.Direct) {
+      binName = "use_vrlib_dir"
+    }
+    var binPath = expectOk(td.join(binName))
+    var binOpts = expectOk(RustOptions.empty(a, td.path()))
+    binOpts.backend = bk
+    binOpts.optLevel = OptLevel.O2
+    binOpts.output = .Some(expectOk(binPath.clone(a)))
+    binOpts.noCache = true
+
+    var cRtCfg = expectOk(rust_rt.RuntimeConfig.executable(a, TargetId.X8664UnknownLinuxGnu, "_caller_entry", true))
+    var cInp = expectOk(CodegenInput.new(a, "caller", CrateType.Bin))
+    cInp.workingDir = expectOk(ByteBuf.fromStr(a, td.path()))
+    _ = expectOk(cInp.nativeArchives.push(libPath))
+    _ = expectOk(cInp.units.push(expectOk(CodegenUnit.make(
+      a,
+      "rt",
+      expectOk(rust_rt.buildRuntimeUnit(a, &cRtCfg)),
+      ContentHash { .high = 0, .low = 0 }
+      ))))
+    _ = expectOk(cInp.units.push(expectOk(CodegenUnit.make(
+      a,
+      "caller",
+      buildLibCallerMainUnit(a, 64usize),
+      ContentHash { .high = 0, .low = 0 }
+      ))))
+    _ = expectOk(compileUnits(a, &binOpts, &mut cInp, &host))
+    var resLib = runExe(a, binPath.asStr())
+    expectEqual(resLib.code, 42)
+  }
+}
+
+test "rust.codegen option mapping, backend resolution, and .vrlib GNU ar round-trip" {
+  var a = testAlloc()
+  expectEqual(toSsaOptLevel(OptLevel.O0), SsaOptLevel.O0)
+  expectEqual(toSsaOptLevel(OptLevel.O2), SsaOptLevel.O2)
+  expectEqual(toLlvmOptCode(OptLevel.Oz), 5u8)
+  expectStrEqual(llvmOptFlag(OptLevel.O3), "-O3")
+  expectTrue(supportsDirectTarget(TargetId.X8664UnknownLinuxGnu))
+  expectTrue(supportsDirectTarget(TargetId.Aarch64AppleDarwin))
+  expectFalse(supportsDirectTarget(TargetId.X8664PcWindowsMsvc))
+
+  // Verify `.vrlib` pack + readVrlib round-trip with `lib.vrmeta` + multiple members.
+  var members = Vec<ByteBuf>.new(a)
+  _ = expectOk(members.push(expectOk(ByteBuf.fromStr(a, "dummy-obj-bytes"))))
+  var frags = Vec<ByteBuf>.new(a)
+  _ = expectOk(frags.push(expectOk(ByteBuf.fromStr(a, "dummy-wasm-frag"))))
+  var vrBytes = expectOk(buildVrlib(a, "VRM1-METADATA", members.asSlice(), frags.asSlice()))
+  var parsed = expectOk(readVrlib(a, vrBytes.asBytes()))
+  expectStrEqual(parsed.metadataBytes.asStr(), "VRM1-METADATA")
+  expectEqual(parsed.objectBlobs.len(), 1usize)
+  expectStrEqual(parsed.objectBlobs.asSlice()[0].asStr(), "dummy-obj-bytes")
+  expectEqual(parsed.wasmFragments.len(), 1usize)
+  expectStrEqual(parsed.wasmFragments.asSlice()[0].asStr(), "dummy-wasm-frag")
+}
+
+test "rust.codegen Linux x86_64 Direct O0/O2 executables (main, alloc, i128, atomics, TLS, catch_unwind, panic 101, cache)" {
+  var a = testAlloc()
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    verifyMatrixBackend(a, BackendKind.Direct)
+  }
+}
+
+test "rust.codegen Linux x86_64 LLVM O0/O2 executables (main, alloc, i128, atomics, TLS, catch_unwind, panic 101, cache)" {
+  var a = testAlloc()
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    verifyMatrixBackend(a, BackendKind.Llvm)
+  }
+}
+
+test "rust.codegen Linux x86_64 Direct .vrlib build, readVrlib, and cross-crate link" {
+  var a = testAlloc()
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    verifyVrlibBackend(a, BackendKind.Direct)
+  }
+}
+
+test "rust.codegen Linux x86_64 LLVM .vrlib build, readVrlib, and cross-crate link" {
+  var a = testAlloc()
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    verifyVrlibBackend(a, BackendKind.Llvm)
+  }
+}
+
+test "rust.codegen --emit=llvm-ir,llvm-bc produces valid LLVM IR and bitcode" {
+  var a = testAlloc()
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    var td = expectOk(tempDir())
+    var host = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    var irOutPath = expectOk(td.join("sample_out"))
+    var irOpts = expectOk(RustOptions.empty(a, td.path()))
+    irOpts.backend = BackendKind.Llvm
+    irOpts.output = .Some(expectOk(irOutPath.clone(a)))
+    var es1: EmitSpec = { .kind = EmitKind.LlvmIr, .path = Option<ByteBuf>.None }
+    var es2: EmitSpec = { .kind = EmitKind.LlvmBc, .path = Option<ByteBuf>.None }
+    _ = expectOk(irOpts.emits.push(es1))
+    _ = expectOk(irOpts.emits.push(es2))
+    var irInp = expectOk(CodegenInput.new(a, "sample", CrateType.Rlib))
+    irInp.workingDir = expectOk(ByteBuf.fromStr(a, td.path()))
+    _ = expectOk(irInp.units.push(expectOk(CodegenUnit.make(
+      a,
+      "h",
+      buildHelperLibUnit(a, 64usize),
+      ContentHash { .high = 0, .low = 0 }
+      ))))
+    var irOutcome = expectOk(compileUnits(a, &irOpts, &mut irInp, &host))
+    expectEqual(irOutcome.artifacts.len(), 2usize)
+    var llFile = expectOk(td.join("sample_out.ll"))
+    var bcFile = expectOk(td.join("sample_out.bc"))
+    expectTrue(fs.exists(a, llFile.asStr()))
+    expectTrue(fs.exists(a, bcFile.asStr()))
+    var llBytes = expectOk(fs.readFile(a, llFile.asStr()))
+    _ = expectSome(text.findStr(llBytes.asStr(), "vrlib_add_mul", 0))
+  }
+}
