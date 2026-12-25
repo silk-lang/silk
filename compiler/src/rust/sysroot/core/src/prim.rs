@@ -742,6 +742,11 @@ mod silk_prim_impls {
         #[inline]
         fn not(self) -> bool { !self }
     }
+    #[cfg(silk_rustc)]
+    impl Not for ! {
+        type Output = !;
+        fn not(self) -> ! { match self {} }
+    }
     impl<'a> Not for &'a bool {
         type Output = bool;
         #[inline]
