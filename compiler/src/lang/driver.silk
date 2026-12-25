@@ -23,6 +23,7 @@ import c.target_link as TL
 import c.target_link { LinkOutcome, TargetTools }
 import driver.host_rename as host_rename
 import driver.host_rename { publishExecutable }
+import driver.elf_patch { Patcher, UnitKey }
 import driver.elf_units { ElfUnits }
 import driver.crew { Crew, Hand, Launch }
 import driver.heap { Heap }
@@ -95,6 +96,7 @@ import lang.project_session as ProjectSession
 import lang.token_stream as TS
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
+import semantic.intern_index { InternIndex }
 import semantic.target { Id as TargetId, Target as SemTarget }
 import std.collections.bytes { ByteBuf }
 import std.collections.slice as slice
@@ -2351,6 +2353,8 @@ owned struct Modules {
   // The arena for interfaces from the cache.
   lender: Option<AllocRef>,
   hasWarnings: bool,
+  // The program was changed in place.
+  isPatched: bool,
   silkModCount: usize,
   completed: usize,
   reused: usize,
@@ -2390,6 +2394,7 @@ fn newModules(a: AllocRef) -> Result<Modules, AllocError> {
     .lender = Option<AllocRef>.None,
     .workers = Workers { .handles = Vec<Hand>.new(a) },
     .hasWarnings = false,
+    .isPatched = false,
     .silkModCount = 0,
     .pathIndex = try newModPathIndex(a, 0),
     .ifaceKeys = Vec<Key128>.new(a),
@@ -2421,6 +2426,7 @@ fn initModulesForGraph(a: AllocRef, graph: &ModuleGraph) -> Result<Modules, Allo
     .lender = Option<AllocRef>.None,
     .workers = Workers { .handles = Vec<Hand>.new(a) },
     .hasWarnings = false,
+    .isPatched = false,
     .silkModCount = n,
     .pathIndex = try newModPathIndex(a, n),
     .ifaceKeys = try Vec<Key128>.withCapacity(a, n),
@@ -4733,19 +4739,92 @@ fn hydrateModulesForLink(
   return .Ok(true)
 }
 
+// The units of the program, when it is one that a later build can change in place.
+fn patchKeys(b: BuildCtx, graph: &ModuleGraph, mods: &Modules, hasInputs: bool) -> Result<Vec<UnitKey>, AllocError> {
+  var keys = Vec<UnitKey>.new(b.alloc)
+  if (!b.cfg.emitDebug || !b.cfg.optLevel.isNone() || !b.hosted || b.opts.isTestBuild || hasInputs || mods.cUnits.len() != 0 || b.opts.linkerArgs.len() != 0) {
+    return .Ok(keys)
+  }
+  const order = graph.topoOrder.asSlice()
+  for (var i: usize = 0; i < order.len; i++) {
+    const module = @cast<usize>(order[i])
+    const key = mods.fragmentKeys.asSlice()[module]
+    const name = InternIndex.hashBytes(0u64, graph.modules.asSlice()[module].canonicalPath.asBytes())
+    try keys.push(UnitKey { .name = name, .high = key.high, .low = key.low })
+  }
+  return .Ok(keys)
+}
+
+// Changes the program at `path` as far as its modules changed since a build with the same options, which
+// `programKey` stands for, made it. Returns false when it has to be linked.
+fn patchElfModules(b: BuildCtx, graph: &ModuleGraph, mods: &Modules, persist: &PersistCache, programKey: Key128, path: &[u8], keys: &[UnitKey],
+  errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  const a = b.alloc
+  if (keys.len == 0 || !(try persist.wroteOutput(programKey, path))) { return .Ok(false) }
+  var patcher = match try Patcher.open(a, @cast<str>(path), keys) { .Some(found) => found, .None => { return .Ok(false) } }
+  var positions = try Vec<u32>.fromSlice(a, patcher.changed.asSlice())
+  const changed = positions.asSlice()
+  // A change of so much is faster to link.
+  if (changed.len > keys.len / 2 + 1) { return .Ok(false) }
+  var units = ElfUnits.new(a, keys.len > 1)
+  var views = try Vec<Option<SilkFragmentView>>.withCapacity(a, changed.len)
+  for (var i: usize = 0; i < changed.len; i++) {
+    const module = @cast<usize>(graph.topoOrder.asSlice()[changed[i]])
+    var view: Option<SilkFragmentView> = .None
+    if (mods.cachedHit.asSlice()[module]) { view = try persist.tryLoadSilkFragmentView(a, mods.fragmentKeys.asSlice()[module]) }
+    try views.push(view)
+  }
+  for (var i: usize = 0; i < changed.len; i++) {
+    const module = @cast<usize>(graph.topoOrder.asSlice()[changed[i]])
+    if (!mods.cachedHit.asSlice()[module]) {
+      const unit = &mods.silkUnits.asSlice()[module]
+      var locals = try Vec<str>.withCapacity(a, unit.localSymbols.len())
+      for (var n: usize = 0; n < unit.localSymbols.len(); n++) { try locals.push(unit.localSymbols.asSlice()[n].asStr()) }
+      try patcher.add(&mut units, changed[i], locals.asSlice())
+      try units.addUnit(unit.localSymbols.asSlice(), &unit.x86Fragment, unit.debug.asBytes())
+      continue
+    }
+    const view = match &views.asSlice()[i] { .Some(found) => found, .None => { return .Ok(false) } }
+    try patcher.add(&mut units, changed[i], view.localSymbols.asSlice())
+    try units.start(view.localSymbols.asSlice())
+    if (!(try units.table.addEncoded(view.encodedX86))) { return .Ok(false) }
+    if (view.encodedDwarf.len > 0) { try units.table.addDebug(view.encodedDwarf) }
+  }
+  const isDone = try patcher.apply(@cast<str>(path), &units.table)
+  if (b.opts.trace) {
+    try errors.pushStr(isDone ? "  changed the program in place, units: " : "  linking in full: ")
+    if (isDone) { try errors.pushU64(@cast<u64>(changed.len)) } else {
+      try errors.pushStr(patcher.reason)
+      if (patcher.culprit.len != 0) {
+        try errors.pushStr(": ")
+        try errors.pushBytes(patcher.culprit)
+      }
+    }
+    try errors.push('\n')
+  }
+  return .Ok(isDone)
+}
+
 // Links a program for x86-64 Linux from what the cache and this build have of each module. Nothing is
 // decoded: the linker reads the code where it is.
 fn linkElfModules(
   b: BuildCtx,
   graph: &ModuleGraph,
-  mods: &Modules,
+  mods: &mut Modules,
   persist: &PersistCache,
   linkInputs: &[NativeLinkInput],
+  programKey: Key128,
   errors: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
   const a = b.alloc
   const opts = b.opts
   const order = graph.topoOrder.asSlice()
+  var keys = try patchKeys(b, graph, mods, linkInputs.len != 0)
+  var path = try resolvePlannedOutPath(a, opts, b.workingDir)
+  if (try patchElfModules(b, graph, mods, persist, programKey, path.asBytes(), keys.asSlice(), errors)) {
+    mods.isPatched = true
+    return .Ok(true)
+  }
   var linked = ElfUnits.new(a, order.len + mods.cUnits.len() + (opts.isTestBuild ? 1 : 0) > 1 || linkInputs.len > 0)
   var views = try Vec<Option<SilkFragmentView>>.withCapacity(a, order.len)
   var bytes: usize = 0
@@ -4789,7 +4868,7 @@ fn linkElfModules(
   const linkerArgs = opts.linkerArgs.asSlice()
   const hasStart = b.hosted && !hasLinkerArg(linkerArgs, "-nostdlib") && !hasLinkerArg(linkerArgs, "-nodefaultlibs")
   const small = !CU.ssaOptLevel(opts.optLevel).isNone() && linkInputs.len == 0 && linkerArgs.len == 0
-  var program = match CU.linkElfUnits(a, &mut linked, linkInputs, hasStart, NLI.gcSectionsEnabled(linkerArgs), small, defaultWorkerCount(opts)) {
+  var program = match CU.linkElfUnits(a, &mut linked, linkInputs, hasStart, NLI.gcSectionsEnabled(linkerArgs), small, defaultWorkerCount(opts), keys) {
     .Ok(v) => v,
     .Err(err) => {
       if (err.isAlloc()) { return .Err(.OutOfMemory) }
@@ -4799,7 +4878,6 @@ fn linkElfModules(
       return .Ok(false)
     },
   }
-  var path = try resolvePlannedOutPath(a, opts, b.workingDir)
   if (!sameBytes(path.asBytes(), "/dev/null") && !(try publishExecutable(a, path.asStr(), program.asBytes()))) {
     try errors.pushStr("silk: failed to write executable `")
     try errors.pushBytes(path.asBytes())
@@ -4838,6 +4916,7 @@ fn linkModules(
   fresh: &mut Modules,
   freshGraph: &Option<TestGraphResult>,
   persist: &mut PersistCache,
+  programKey: Key128,
   compStart: Instant,
   totalStart: Instant,
   diagnostics: ByteBuf,
@@ -4867,7 +4946,7 @@ fn linkModules(
 
   if (b.cfg.backend == CU.UnitBackend.Direct && opts.action == CcAction.Link && b.target.id() == TargetId.X8664UnknownLinuxGnu
     && !opts.differential) {
-    const ok = try linkElfModules(b, graph, mods, persist, linkInputs.asSlice(), &mut errors)
+    const ok = try linkElfModules(b, graph, mods, persist, linkInputs.asSlice(), programKey, &mut errors)
     for (var i: usize = 0; i < mods.cachedHit.len(); i++) {
       if (mods.cachedHit.asSlice()[i]) { persist.counters.fragsHit += 1 }
     }
@@ -5105,7 +5184,7 @@ fn anyDirty(dirty: &[bool]) -> bool {
   return false
 }
 
-fn recordNoOp(a: AllocRef, graph: &ModuleGraph, packages: &Graph, table: &[u8], key: Key128, digest: ContentHash, output: &[u8], persist: &mut PersistCache) -> Result<bool, AllocError> {
+fn recordNoOp(a: AllocRef, graph: &ModuleGraph, packages: &Graph, table: &[u8], key: Key128, digest: ContentHash, output: &[u8], isPatched: bool, persist: &mut PersistCache) -> Result<bool, AllocError> {
   var present = Vec<ByteBuf>.new(a)
   var stamps = Vec<fs.StatBatchEntry>.new(a)
   var hashes = Vec<ContentHash>.new(a)
@@ -5131,7 +5210,7 @@ fn recordNoOp(a: AllocRef, graph: &ModuleGraph, packages: &Graph, table: &[u8], 
     }
     i = i + 1
   }
-  return persist.recordSilkNoOp(key, @cast<u32>(nodes.len), digest, output, present.asSlice(), stamps.asSlice(), hashes.asSlice(), absent.asSlice(), "", table)
+  return persist.recordSilkNoOp(key, @cast<u32>(nodes.len), digest, output, !isPatched, present.asSlice(), stamps.asSlice(), hashes.asSlice(), absent.asSlice(), "", table)
 }
 
 fn buildGraphUnits(
@@ -5430,7 +5509,7 @@ fn compileGraph(
   const digest = linkDigest(key, mods.fragmentKeys.asSlice())
   if (canRecord && !anyDirty(mods.dirty.asSlice()) && (try persist.trySilkLinkUnchanged(key, digest, output.asBytes()))) {
     Events.cached(a, "unchanged link inputs")
-    try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), persist)
+    try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), mods.isPatched, persist)
     if (opts.trace) {
       try errors.pushStr("[3/link] SKIP (all fragments unchanged -> ")
       try errors.pushBytes(output.asBytes())
@@ -5441,10 +5520,10 @@ fn compileGraph(
     return .Ok(CcOutcome { .status = 0, .output = packageTable, .errors = errors })
   }
   if (opts.action == CcAction.Link) Events.phase(a, "linking")
-  var outcome = try linkModules(b, predefs.asBytes(), &discovery.result.graph, tools, objects, &mut mods, &mut fresh, &freshGraph, persist, compStart, totalStart, errors)
+  var outcome = try linkModules(b, predefs.asBytes(), &discovery.result.graph, tools, objects, &mut mods, &mut fresh, &freshGraph, persist, key, compStart, totalStart, errors)
   Events.lap("link")
   if (outcome.status == 0 && canRecord) {
-    try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), persist)
+    try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), mods.isPatched, persist)
   } else if (outcome.status == 0 && Inputs.enabled()) {
     if (output.len() != 0) {
       Inputs.output(a, output.asStr())
