@@ -31,6 +31,7 @@ import rust.const_eval {
   ConstInterp, ConstVal as CeConstVal, NO_ALLOC, constMemoryName, defKey, f64ToIntSaturating, u128ToF64
 }
 import rust.diag { DiagBag, DiagCode }
+import rust.inline_asm { CONST_MARK, MARK_END, SYM_MARK }
 import rust.metadata as meta
 import rust.layout {
   AbiSpec,
@@ -4925,20 +4926,167 @@ fn parseAtomicOrderings(name: &[u8]) -> AtomicOrderPair {
   return AtomicOrderPair { .succ = AtomicOrdering.SeqCst, .fail = AtomicOrdering.SeqCst }
 }
 
-/// Lowers the instructions that `rust.inline_asm` wrote for an `asm!` call.
-fn lowerInlineAsm(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, textArg: &Operand, slotsArg: &Operand, span: Span) -> Result<bool, AllocError> {
+/// Appends the decimal text of the 128-bit integer in `bytes`.
+fn pushInt128(out: &mut ByteBuf, bytes: &[u8]) -> Result<bool, AllocError> {
+  var limbs: [4]u64 = [4]u64 { 0, 0, 0, 0 }
+  for (var i: usize = 0; i < 16; i++) {
+    limbs[i / 4] = limbs[i / 4] | (@cast<u64>(bytes[i]) << @cast<u64>((i % 4) * 8))
+  }
+  if ((bytes[15] & 128u8) != 0u8) {
+    try out.push('-')
+    var carry: u64 = 1u64
+    for (var i: usize = 0; i < 4; i++) {
+      const v = (limbs[i] ^ 0xFFFFFFFFu64) + carry
+      limbs[i] = v & 0xFFFFFFFFu64
+      carry = v >> 32u64
+    }
+  }
+  var digits: [40]u8 = [40]u8 {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  }
+  var n: usize = 0
+  while (n == 0 || (limbs[0] | limbs[1] | limbs[2] | limbs[3]) != 0u64) {
+    var rem: u64 = 0u64
+    for (var i: usize = 4; i > 0; i--) {
+      const v = (rem << 32u64) | limbs[i - 1]
+      limbs[i - 1] = v / 10u64
+      rem = v % 10u64
+    }
+    digits[n] = '0' + @cast<u8>(rem)
+    n += 1
+  }
+  for (var i = n; i > 0; i--) { try out.push(digits[i - 1]) }
+  return .Ok(true)
+}
+
+/// The symbol of the static that `op` refers to; empty for anything else. `field` is the place in a
+/// tuple, or `NO_LOCAL`.
+fn asmStaticSymbol(
+  env: &mut LowerCtxEnv, ctx: &FnLowerCtx, body: &MirBody, op: Operand, field: u32, depth: u32
+) -> Result<ByteBuf, AllocError> {
+  var local = NO_LOCAL
+  match op {
+    Operand.Constant(mc) => {
+      if (field == NO_LOCAL && mc.defId.isValid()) {
+        if let .Some(i) = env.mono.lookupStatic(mc.defId) { return env.mono.staticAt(i).symbol.clone(env.a) }
+      }
+    },
+    Operand.Copy(pl) => { if (pl.projLen == 0u32) { local = pl.local } },
+    Operand.Move(pl) => { if (pl.projLen == 0u32) { local = pl.local } },
+  }
+  const li = @cast<usize>(local)
+  if (depth > 8u32 || local == NO_LOCAL || li >= ctx.constTempState.len() || ctx.constTempState.asSlice()[li] != CONST_TEMP_ONE) {
+    return .Ok(ByteBuf.new(env.a))
+  }
+  const st = &body.basicBlocks.asSlice()[@cast<usize>(ctx.constTempBb.asSlice()[li])].statements.asSlice()[@cast<usize>(ctx.constTempSi.asSlice()[li])]
+  if let StatementKind.Assign { rvalue, .. } = st.kind {
+    match rvalue {
+      Rvalue.Use(inner) => { return asmStaticSymbol(env, ctx, body, inner, field, depth + 1u32) },
+      Rvalue.Aggregate { opsStart, opsLen, .. } => {
+        if (field < opsLen) {
+          return asmStaticSymbol(env, ctx, body, body.rvalueOperands(opsStart, opsLen)[@cast<usize>(field)], NO_LOCAL, depth + 1u32)
+        }
+      },
+      Rvalue.Ref { place, .. } => {
+        const projs = body.placeProjections(place)
+        if (field == NO_LOCAL && projs.len == 1) {
+          if let Projection.Deref = projs[0] {
+            return asmStaticSymbol(env, ctx, body, Operand.Copy(Place.fromLocal(place.local)), NO_LOCAL, depth + 1u32)
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+  return .Ok(ByteBuf.new(env.a))
+}
+
+/// The text that `rust.inline_asm` wrote, with the values of `const` operands and the symbols of
+/// `sym` operands in it. Reports what is not supported and then returns none.
+fn asmText(
+  env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, textArg: &Operand, valuesArg: &Operand, symbolsArg: &Operand, span: Span
+) -> Result<Option<ByteBuf>, AllocError> {
   var whole: &[u8] = "!an operand"
   if let Operand.Constant(mc) = *textArg {
     const ec = @cast<usize>(ctx.externCrateIdx)
     const data = (ec > 0 && ec <= env.externMir.len) ? env.externMir[ec - 1].constData.asBytes() : env.mir.constData.asBytes()
     whole = data[@cast<usize>(mc.bytesStart)..@cast<usize>(mc.bytesStart + mc.bytesLen)]
   }
-  if (whole.len > 0 && whole[0] == '!') {
-    var msg = try ByteBuf.fromStr(env.a, "`asm!` does not support ")
-    try msg.pushBytes(whole[1..whole.len])
-    _ = try env.diags.emitError(DiagCode.None, span, msg.asBytes())
-    return .Ok(false)
+  var why = ByteBuf.new(env.a)
+  if (whole.len > 0 && whole[0] == '!') { try why.pushBytes(whole[1..whole.len]) }
+
+  const valuesTy = try constOperandTy(env, ctx, valuesArg)
+  const symbolsTy = try constOperandTy(env, ctx, symbolsArg)
+  var values = Vec<u8>.new(env.a)
+  if (valuesTy != NO_TY && why.isEmpty()) {
+    const size = @cast<usize>((try computeTypeReprEnv(env, valuesTy)).size)
+    for (var i: usize = 0; i < size; i++) { try values.push(0u8) }
+    var ptrs = Vec<DataPointer>.new(env.a)
+    if (size > 0 && (!(try writeConstOperandImage(env, ctx, body, valuesArg, values.asMutSlice(), 0, &mut ptrs, 0u32)) || !ptrs.isEmpty())) {
+      try why.pushStr("the value of a `const` operand")
+    }
   }
+  var symbols = Vec<ByteBuf>.new(env.a)
+  if (symbolsTy != NO_TY && why.isEmpty() && env.types.node(symbolsTy).kind == TyKind.Tuple) {
+    const elems = try Vec<TyId>.fromSlice(env.a, env.types.tyListSlice(env.types.node(symbolsTy).tyList))
+    _ = try ensureConstTempIndex(ctx, body)
+    for (var i: usize = 0; i < elems.len(); i++) {
+      const target = *env.types.node(env.types.node(elems.asSlice()[i]).inner)
+      var symbol = ByteBuf.new(env.a)
+      if (target.kind == TyKind.FnDef) {
+        const resolved = try resolveFnValue(
+          env.a, target.defId, target.args, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
+        )
+        if let .Some(mId) = env.mono.lookupInstance(resolved.kind, resolved.defId, resolved.args, resolved.selfTy) {
+          symbol = try env.mono.instance(mId).symbol.clone(env.a)
+        }
+      } else {
+        symbol = try asmStaticSymbol(env, ctx, body, *symbolsArg, @cast<u32>(i), 0u32)
+      }
+      if (symbol.isEmpty()) { try why.pushStr("a `sym` operand") }
+      try symbols.push(symbol)
+    }
+  }
+  if (!why.isEmpty()) {
+    var msg = try ByteBuf.fromStr(env.a, "`asm!` does not support ")
+    try msg.pushBytes(why.asBytes())
+    _ = try env.diags.emitError(DiagCode.None, span, msg.asBytes())
+    return .Ok(.None)
+  }
+
+  var out = ByteBuf.new(env.a)
+  var i: usize = 0
+  while (i < whole.len) {
+    const c = whole[i]
+    if (c != CONST_MARK && c != SYM_MARK) {
+      try out.push(c)
+      i += 1
+      continue
+    }
+    var k: usize = 0
+    i += 1
+    while (i < whole.len && whole[i] != MARK_END) {
+      k = k * 10 + @cast<usize>(whole[i] - '0')
+      i += 1
+    }
+    i += 1
+    if (c == SYM_MARK) {
+      if (k < symbols.len()) { try out.pushBytes(symbols.asSlice()[k].asBytes()) }
+    } else if ((k + 1) * 16 <= values.len()) {
+      _ = try pushInt128(&mut out, values.asSlice()[k * 16..(k + 1) * 16])
+    }
+  }
+  return .Ok(.Some(out))
+}
+
+/// Lowers the instructions that `rust.inline_asm` wrote for an `asm!` or `naked_asm!` call.
+fn lowerInlineAsm(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, args: &[Operand], span: Span) -> Result<bool, AllocError> {
+  const isNaked = args.len == 3
+  const full = match try asmText(env, ctx, body, &args[0], &args[args.len - 2], &args[args.len - 1], span) {
+    .Some(t) => t,
+    .None => { return .Ok(false) },
+  }
+  const whole = full.asBytes()
   var ends: [2]usize = [2]usize { 0, 0 }
   var found: usize = 0
   for (var i: usize = 0; i < whole.len && found < 2; i++) {
@@ -4947,10 +5095,15 @@ fn lowerInlineAsm(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, t
       found += 1
     }
   }
+  if (isNaked) {
+    const none: [0]u64 = [0]u64 {}
+    _ = try ctx.f.inlineAsm(whole[ends[1] + 1..whole.len], "", "", MemoryEffect.ReadWrite, true, true, none[0..0], Kind.unit())
+    return .Ok(true)
+  }
   var constraint = try ByteBuf.fromStr(env.a, "{")
   try constraint.pushBytes(whole[0..ends[0]])
   try constraint.push('}')
-  const slots = try lowerOperandPair(env, ctx, body, slotsArg)
+  const slots = try lowerOperandPair(env, ctx, body, &args[1])
   const operands: [1]u64 = [1]u64 { slots.pv.v0 }
   _ = try ctx.f.inlineAsm(
     whole[ends[1] + 1..whole.len], constraint.asBytes(), whole[ends[0] + 1..ends[1]], MemoryEffect.ReadWrite, true, false,
@@ -4999,8 +5152,8 @@ fn lowerIntrinsicCall(
     return .Ok(true)
   }
 
-  if (text.eq(name, "inline_asm") && callArgs.len == 2) {
-    _ = try lowerInlineAsm(env, ctx, body, &callArgs[0], &callArgs[1], span)
+  if (text.eq(name, "inline_asm") && callArgs.len == 4) {
+    _ = try lowerInlineAsm(env, ctx, body, callArgs, span)
     if (targetBb != NO_BB) { _ = try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)]) }
     else { _ = try ctx.f.unreachable() }
     return .Ok(true)
@@ -8728,6 +8881,15 @@ fn emitCallerLocShim(env: &mut LowerCtxEnv, inst: &MonoInstance, bodyF: &SsaFunc
   return .Ok(true)
 }
 
+fn isNakedAsmCallee(env: &LowerCtxEnv, func: &Operand) -> bool {
+  if let Operand.Constant(mc) = *func {
+    if let .Some(fsig) = env.traitEnv.getFn(mc.defId) {
+      return fsig.abi == Abi.RustIntrinsic && fsig.name != NO_SYMBOL && text.eq(env.interner.resolve(fsig.name), "naked_asm")
+    }
+  }
+  return false
+}
+
 fn lowerMonoFnInstance(
   env: &mut LowerCtxEnv,
   inst: &MonoInstance,
@@ -8804,6 +8966,22 @@ fn lowerMonoFnInstance(
   if (ctx.hasCleanup && (ctx.cleanupBlocks.len() > 0usize || nounwindFrame)) {
     ctx.cleanupSym = try ByteBuf.fromSlice(env.a, sym)
     try ctx.cleanupSym.pushStr("__unwind_cleanup")
+  }
+
+  // The caller sees the signature; the instructions find the arguments where the ABI puts them.
+  if let TerminatorKind.Call { func, args, .. } = &body.basicBlocks.asSlice()[0].terminator.kind {
+    if (isNakedAsmCallee(env, func)) {
+      ctx.f.setResult(Kind.unit())
+      const only = try ctx.f.newBlock()
+      ctx.f.startBlock(only)
+      _ = try lowerInlineAsm(env, &mut ctx, body, args.asSlice(), body.basicBlocks.asSlice()[0].terminator.span)
+      _ = try ctx.f.unreachable()
+      _ = try ctx.f.finish()
+      const isShared = inst.exported || env.mono.cgus.len() > 1usize
+      return .Ok(LoweredFunction {
+        .function = ctx.f, .exported = isShared ? try bodySym.clone(env.a) : ByteBuf.new(env.a)
+      })
+    }
   }
 
   _ = try setupFunctionSignature(env, &mut ctx, body, inst.abi)
