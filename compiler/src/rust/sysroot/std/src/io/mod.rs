@@ -28,6 +28,7 @@ pub enum SeekFrom {
     Current(i64),
 }
 
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct IoSlice<'a> {
     vec: &'a [u8],

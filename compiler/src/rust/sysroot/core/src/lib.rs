@@ -104,6 +104,7 @@ pub mod panicking;
 pub mod pin;
 pub mod prelude;
 pub mod prim;
+pub mod primitive;
 pub mod ptr;
 pub mod result;
 pub mod slice;
