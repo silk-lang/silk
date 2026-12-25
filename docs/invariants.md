@@ -148,6 +148,7 @@
   - Whole-module caching hashes tokens and potentially significant line breaks (`moduleTokensHash`). Horizontal spacing, comment text and extra blank lines preserve cache hits when tokenization and line boundaries stay the same. Adding or removing a line break between tokens can change the parse and invalidate cached results.
   - Per-function caching (`BodyCache`) and DWARF debug info (`-g`) store line offsets relative to each function's `baseLine` and patch DWARF line tables on cache hit (Zig-style), so shifting a function's line position never triggers re-checking, re-lowering, or re-codegen. Code with effects is the exception: the line of each `fail`, `run` and `try` that an error passes is in the code for the error trace, so a body, template or module that names an effect counts with its lines. Optimized Direct builds and LLVM builds keep each function as it is lowered, before anything is inlined, so an edit re-checks and re-lowers only the bodies whose own reads changed.
   - `ModuleInterface` (`interfaceHash` and per-item `itemHash`) contains zero source line or column numbers; shifting a `pub` declaration's position never invalidates any importer.
+  - The `itemHash` of an item covers each type that it leads to with the layout, the signatures of the methods and the implementations of that type (`digestTags`), because an importer can call them without naming the type. A changed body counts only where importers compile it again, as in a generic template.
 
 ---
 
