@@ -1,0 +1,2098 @@
+//! Which loans each lifetime of a body holds, and what that forbids (`lang.borrow_check.regions`, `S13`).
+//!
+//! # Design Notes
+//! - Every lifetime position of the type of a local (`lang.lifetimes`) is a region: a set of loans. The
+//!   regions of a field, an element or a referent are among those of its root.
+//! - Positions behind `&mut` must agree on both sides of an assignment, so it makes one region of them.
+//!   The others only receive: a loan flows from the source into the target.
+//! - What the caller brings is a loan too, one per lifetime of its parameters. A region that the caller can
+//!   see again must hold only what outlives the lifetime that the signature gives it.
+//! - A region is live while a later operation reads it. Only the loans of live regions forbid anything.
+import lang.borrow_check.cfg {
+  BorrowBlock, BorrowCfg, BorrowCheckResult, BorrowDiagKind, BorrowFinding, BorrowOp, BorrowOpKind, CallInfo, CallKind, Link, LinkEnd, Loan,
+  LoanKind, NO_LOAN, NO_PLACE, NestedUse, OUTER_LIFETIME, PlaceNode, ProjKind, Range, elapsedNs, loanCovers, makeFinding, prepareSolvedMeta,
+}
+import lang.borrow_check.facts {
+  ERR_PART, OK_PART, TO_NOTHING, TO_STATIC, TypeFacts, bareType, isAlike, resultTypes,
+}
+import lang.borrow_check.init_drop { Pass1Output, runPass1Multi, runPass1Single }
+import lang.lifetimes { Pos, isNamed }
+import lang.type {
+  ALL_PARAMS, LIFETIME_STATIC, LIFETIME_UNNAMED, TagRecord, TypeArena, TypeId, TypeKind, VariantPayloadKind
+}
+import lang.stmt { DropPlan }
+import lang.typed_tree { Span }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.num { ctz64 }
+import std.time { Instant }
+
+const NONE: u32 = ~0u32
+/// In a view: both sides of an assignment must agree on the region.
+const EXCLUSIVE: u32 = 0x80000000
+/// In a view: a position that nothing follows, as in a plain slice in a field.
+const UNKNOWN: u32 = 0x7fffffff
+/// In a flow: the source is a loan and not a region.
+const IS_LOAN: u32 = 0x80000000
+/// In a flow, with the target: not the loans that end with the call of a closure or an effect.
+const LASTING: u32 = 0x80000000
+/// The region and the lifetime `'static`.
+const STATIC: u32 = 0
+/// The lifetime of a place that nothing is known of. Nothing outlives it.
+const HIDDEN: u32 = 1
+
+/// What the body around a closure or an effect has to know of its captures.
+pub owned struct NestedLoans {
+  pub links: Vec<Link>,
+  /// The captures that a result or an error may borrow.
+  pub returned: Vec<u32>,
+}
+
+impl NestedLoans {
+  pub fn new(a: AllocRef) -> NestedLoans { return NestedLoans { .links = Vec<Link>.new(a), .returned = Vec<u32>.new(a) } }
+
+  pub fn isReturned(self: &Self, capture: u32) -> bool {
+    const all = self.returned.asSlice()
+    for (var i: usize = 0; i < all.len; i++) { if (all[i] == capture) { return true } }
+    return false
+  }
+
+  fn giveBack(self: &mut Self, capture: u32) -> Result<bool, AllocError> {
+    if (!self.isReturned(capture)) { try self.returned.push(capture) }
+    return .Ok(true)
+  }
+}
+
+/// A lifetime that the body does not choose.
+struct Universal {
+  /// Its name in the function, or `LIFETIME_UNNAMED`.
+  name: u16,
+  /// Its number in the signature of a closure that declares it, or `~0`.
+  own: u32,
+  capture: u32,
+  at: u32,
+  /// Its borrow ends with the call of the closure or the effect.
+  isShort: bool,
+  span: Span,
+}
+
+struct Pair { a: u32, b: u32 }
+struct Flow { to: u32, from: u32 }
+/// The region must hold only what outlives the lifetime.
+struct Bound { region: u32, lifetime: u32, kind: BorrowDiagKind }
+/// Two regions or a region and a lifetime that must agree, checked once all are known.
+struct Agreement { region: u32, lifetime: u32, span: Span, block: u32, op: u32 }
+
+enum ArgKind { Plain, Cell, View }
+
+/// A position of a parameter, and the region of the argument there.
+struct Argument { name: u16, region: u32, kind: ArgKind, param: u32, at: u32, inside: u32, ty: TypeId }
+
+/// What one operation does with the regions.
+struct Step { flows: u32, uses: u32, defs: u32, bounds: u32 }
+
+struct Word { row: u32, at: u32, bits: u64 }
+
+/// A store into a region that the caller sees.
+struct Store { region: u32, loan: u32, place: u32, span: Span, block: u32, op: u32 }
+
+fn filled<T>(a: AllocRef, count: usize, value: T) -> Result<Vec<T>, AllocError> {
+  var out = Vec<T>.new(a)
+  try out.pushRepeated(value, count)
+  return .Ok(out)
+}
+
+fn setBit(words: &mut [u64], i: u32) { words[i >> 6] |= 1u64 << @cast<u64>(i & 63) }
+fn clearBit(words: &mut [u64], i: u32) { words[i >> 6] &= ~(1u64 << @cast<u64>(i & 63)) }
+fn hasBit(words: &[u64], i: u32) -> bool { return (words[i >> 6] >> @cast<u64>(i & 63) & 1) != 0 }
+
+owned struct Regions<'a> {
+  alloc: AllocRef,
+  cfg: &'a BorrowCfg,
+  types: &'a TypeArena,
+  facts: &'a mut TypeFacts,
+  /// Union-find over the regions, and for a root the lifetime it is, plus one.
+  parent: Vec<u32>,
+  lifetime: Vec<u32>,
+  /// Whether the region belongs to a place that a value is stored in, and does not only lead to one.
+  isStorage: Vec<bool>,
+  /// Whether each loan that flows into the region must outlive its lifetime at once. For the others the end
+  /// of the body decides.
+  isFixed: Vec<bool>,
+  universals: Vec<Universal>,
+  /// `a` outlives `b`.
+  outlives: Vec<Pair>,
+  /// By place: its regions, its type, and for the payload of an enum the enum.
+  views: Vec<Range>,
+  types_: Vec<TypeId>,
+  owners: Vec<TypeId>,
+  list: Vec<u32>,
+  /// By root: its entry in `cfg.inputs` plus one.
+  inputOf: Vec<u32>,
+  /// By input, its lifetimes in `entryIds`.
+  entries: Vec<Range>,
+  entryIds: Vec<u32>,
+  flows: Vec<Flow>,
+  uses: Vec<u32>,
+  defs: Vec<u32>,
+  bounds: Vec<Bound>,
+  agreements: Vec<Agreement>,
+  /// By operation, where its part of the lists above starts. One more ends the last.
+  steps: Vec<Step>,
+  /// The regions that the caller sees again when the body returns, with the lifetime it gives them.
+  cells: Vec<Pair>,
+  /// The lifetimes that a result and an error must have, by position.
+  resultIds: Vec<u32>,
+  errorIds: Vec<u32>,
+  /// Those of a position without a name, once known.
+  elidedOwn: u32,
+  elidedBehind: u32,
+  arguments: Vec<Argument>,
+  /// A lifetime of the caller is a loan too, with a number behind the others.
+  loanCount: u32,
+  block: u32,
+  op: u32,
+  span: Span,
+  findings: &'a mut Vec<BorrowFinding>,
+  nested: &'a mut NestedLoans,
+}
+
+impl<'a> Regions<'a> {
+  // =============================================================================================
+  // Regions and lifetimes
+  // =============================================================================================
+  fn make(self: &mut Self, lifetime: u32, isStorage: bool, isFixed: bool) -> Result<u32, AllocError> {
+    const id = @cast<u32>(self.parent.len())
+    try self.parent.push(id)
+    try self.lifetime.push(lifetime)
+    try self.isStorage.push(isStorage)
+    try self.isFixed.push(isFixed)
+    return .Ok(id)
+  }
+
+  fn find(self: &mut Self, region: u32) -> u32 {
+    const p = self.parent.asMutSlice()
+    var at = region
+    while (p[at] != at) {
+      p[at] = p[p[at]]
+      at = p[at]
+    }
+    return at
+  }
+
+  /// Whether the lifetime `a` lasts at least as long as `b`.
+  fn lasts(self: &Self, a: u32, b: u32) -> Result<bool, AllocError> {
+    if (a == b || a == STATIC) { return .Ok(true) }
+    var seen = Vec<u32>.new(self.alloc)
+    try seen.push(a)
+    for (var i: usize = 0; i < seen.len(); i++) {
+      const at = seen.asSlice()[i]
+      const facts = self.outlives.asSlice()
+      for (var k: usize = 0; k < facts.len; k++) {
+        if (facts[k].a != at) { continue }
+        if (facts[k].b == b) { return .Ok(true) }
+        var known = false
+        for (var m: usize = 0; m < seen.len() && !known; m++) { known = seen.asSlice()[m] == facts[k].b }
+        if (!known) { try seen.push(facts[k].b) }
+      }
+    }
+    return .Ok(false)
+  }
+
+  fn report(self: &mut Self, kind: BorrowDiagKind, span: Span) -> Result<bool, AllocError> {
+    try self.findings.push(makeFinding(kind, NO_PLACE, NO_LOAN, self.block, self.op, self.span, span, Span.empty()))
+    return .Ok(false)
+  }
+
+  /// Leaves the body around this one to decide on `to` and `from`, one of which is a capture.
+  fn link(self: &mut Self, to: u32, from: u32, both: bool) -> Result<bool, AllocError> {
+    const t = self.universals.asSlice()[to]
+    const f = self.universals.asSlice()[from]
+    const new = Link {
+      .to = { t.capture, t.at }, .from = { f.capture, f.at }, .both = both
+    }
+    const known = self.nested.links.asSlice()
+    for (var i: usize = 0; i < known.len; i++) {
+      const l = &known[i]
+      if (l.to.capture == new.to.capture && l.to.at == new.to.at && l.from.capture == new.from.capture && l.from.at == new.from.at
+        && (l.both || !both)) { return .Ok(true) }
+    }
+    try self.nested.links.push(new)
+    return .Ok(true)
+  }
+
+  /// Whether the enclosing body can decide on the two.
+  fn canLink(self: &Self, a: u32, b: u32) -> bool { return self.isKnownOutside(a) && self.isKnownOutside(b) }
+
+  fn isKnownOutside(self: &Self, id: u32) -> bool {
+    const u = &self.universals.asSlice()[id]
+    return (u.capture != NONE && !u.isShort) || (id == STATIC && self.cfg.isNested)
+  }
+
+  /// Reports two lifetimes that must be equal and are not known to be.
+  fn agree(self: &mut Self, a: u32, b: u32) -> Result<bool, AllocError> {
+    if (a == b || (try self.lasts(a, b) && try self.lasts(b, a))) { return .Ok(true) }
+    if (self.canLink(a, b)) { return self.link(a, b, true) }
+    const span = self.universals.asSlice()[a == STATIC ? b : a].span
+    return self.report(BorrowDiagKind.LifetimeMismatch, span)
+  }
+
+  fn unite(self: &mut Self, a: u32, b: u32) -> Result<bool, AllocError> {
+    const x = self.find(a)
+    const y = self.find(b)
+    if (x == y) { return .Ok(true) }
+    const lx = self.lifetime.asSlice()[x]
+    const ly = self.lifetime.asSlice()[y]
+    if (lx != 0 && ly != 0) { _ = try self.agree(lx - 1, ly - 1) }
+    // `'static` and the lifetimes of the enclosing function stay what they are.
+    const keepsY = lx == 0 || y == STATIC
+    const to = keepsY ? y : x
+    const isFixed = self.isFixed.asSlice()[x] || self.isFixed.asSlice()[y]
+    self.isFixed.asMutSlice()[to] = isFixed
+    self.parent.asMutSlice()[keepsY ? x : y] = to
+    return .Ok(true)
+  }
+
+  fn addUniversal(self: &mut Self, u: Universal) -> Result<u32, AllocError> {
+    try self.universals.push(u)
+    return .Ok(@cast<u32>(self.universals.len() - 1))
+  }
+
+  /// The lifetime that the function names `name`.
+  fn named(self: &mut Self, name: u16, span: Span) -> Result<u32, AllocError> {
+    if (name == LIFETIME_STATIC) { return .Ok(STATIC) }
+    const all = self.universals.asSlice()
+    for (var i: u32 = 1; i < all.len; i++) { if (all[i].name == name) { return .Ok(i) } }
+    return self.addUniversal(Universal { .name = name, .own = NONE, .capture = NONE, .at = 0, .isShort = false, .span = span })
+  }
+
+  /// The lifetime that the signature of this body names `name`.
+  fn declared(self: &mut Self, name: u16, span: Span) -> Result<u32, AllocError> {
+    if (!self.cfg.signature.isValid() || name == LIFETIME_STATIC) { return self.named(name, span) }
+    const n = self.types.node(self.cfg.signature)
+    if (name < n.lifetimeParamCount) {
+      const all = self.universals.asSlice()
+      for (var i: u32 = 0; i < all.len; i++) { if (all[i].own == name) { return .Ok(i) } }
+      return self.addUniversal(Universal {
+        .name = LIFETIME_UNNAMED, .own = name, .capture = NONE, .at = 0, .isShort = false, .span = span
+      })
+    }
+    // The body around the closure finds out what an outer lifetime is.
+    const outer = n.lifetimeArgs.asSlice()
+    const at = name - n.lifetimeParamCount
+    if (at < outer.len && outer[at] == LIFETIME_STATIC) { return .Ok(STATIC) }
+    const all = self.universals.asSlice()
+    for (var i: u32 = 0; i < all.len; i++) { if (all[i].capture == OUTER_LIFETIME && all[i].at == at) { return .Ok(i) } }
+    return self.addUniversal(Universal {
+      .name = LIFETIME_UNNAMED, .own = NONE, .capture = OUTER_LIFETIME, .at = at, .isShort = false, .span = span
+    })
+  }
+
+  // =============================================================================================
+  // Places
+  // =============================================================================================
+  fn at(self: &Self, view: Range, i: u32) -> u32 { return self.list.asSlice()[view.at + i] }
+
+  fn repeat(self: &mut Self, view: Range, i: u32) -> Result<bool, AllocError> {
+    const region = self.at(view, i)
+    return self.list.push(region)
+  }
+
+  fn viewOf(self: &mut Self, place: u32) -> Result<Range, AllocError> {
+    if (place == NO_PLACE) { return .Ok({ 0, 0 }) }
+    const known = self.views.asSlice()[place]
+    if (known.at != NONE) { return .Ok(known) }
+    const made = try self.makeView(place)
+    self.views.asMutSlice()[place] = made
+    return .Ok(made)
+  }
+
+  /// The regions `from.at + first` on, with the marks that `ty` gives them.
+  fn slice(self: &mut Self, from: Range, first: u32, ty: TypeId) -> Result<Range, AllocError> {
+    const pos = try self.facts.of(self.types, ty)
+    const start = @cast<u32>(self.list.len())
+    for (var i: u32 = 0; i < pos.len; i++) {
+      const exclusive = self.facts.positions.asSlice()[pos.at + i].exclusive
+      const region = first + i < from.len ? self.at(from, first + i) & ~EXCLUSIVE : UNKNOWN
+      try self.list.push(region | (exclusive ? EXCLUSIVE : 0))
+    }
+    return .Ok({ start, pos.len })
+  }
+
+  fn pushNew(self: &mut Self) -> Result<bool, AllocError> {
+    const region = try self.make(0, true, false)
+    return self.list.push(region)
+  }
+
+  fn makeRoot(self: &mut Self, node: &PlaceNode) -> Result<Range, AllocError> {
+    const start = @cast<u32>(self.list.len())
+    if (!node.ty.isValid()) {
+      if (node.canHoldLoan) { _ = try self.pushNew() }
+      return .Ok({ start, @cast<u32>(self.list.len()) - start })
+    }
+    const pos = try self.facts.of(self.types, node.ty)
+    if (node.isRefTo) { _ = try self.pushNew() }
+    var behind: u32 = node.isRefTo ? NONE : 0
+    for (var i: u32 = 0; i < pos.len; i++) {
+      const p = self.facts.positions.asSlice()[pos.at + i]
+      if (p.isInert) {
+        try self.list.push(UNKNOWN)
+        continue
+      }
+      const region = try self.make(0, i >= behind, false)
+      if (i >= behind && p.inside > 0) { behind = i + 1 + p.inside }
+      try self.list.push(region | (p.exclusive || node.isRefTo ? EXCLUSIVE : 0))
+    }
+    return .Ok({ start, @cast<u32>(self.list.len()) - start })
+  }
+
+  fn makeView(self: &mut Self, place: u32) -> Result<Range, AllocError> {
+    const node = self.cfg.places.asSlice()[place]
+    if (node.projKind == ProjKind.Root) {
+      self.types_.asMutSlice()[place] = node.isRefTo ? TypeId.invalid() : node.ty
+      return self.makeRoot(&node)
+    }
+    const above = try self.viewOf(node.parent)
+    const root = self.cfg.places.asSlice()[node.parent]
+    const upTy = self.types_.asSlice()[node.parent]
+    if (node.projKind == ProjKind.Deref && root.projKind == ProjKind.Root && root.isRefTo) {
+      self.types_.asMutSlice()[place] = root.ty
+      return self.slice(above, 1, root.ty)
+    }
+    const up = bareType(self.types, upTy)
+    if (!up.isValid()) {
+      // An untyped root holds everything in one region.
+      const start = @cast<u32>(self.list.len())
+      for (var i: u32 = 0; i < above.len; i++) { _ = try self.repeat(above, i) }
+      return .Ok({ start, above.len })
+    }
+    const n = self.types.node(up)
+    match node.projKind {
+      ProjKind.Deref => {
+        var inner = TypeId.invalid()
+        if (n.kind == TypeKind.Ref || n.kind == TypeKind.Pointer || n.kind == TypeKind.Array) { inner = n.inner }
+        else if (n.kind == TypeKind.Tag && self.types.tagRecord(n.tag).isSliceFatPtr) { inner = self.types.tagRecord(n.tag).sliceElemTy }
+        self.types_.asMutSlice()[place] = inner
+        if (node.isRawDeref || !inner.isValid()) { return self.slice({ 0, 0 }, 0, inner) }
+        return self.slice(above, 1, inner)
+      },
+      ProjKind.Index => {
+        // The elements of a slice are what it leads to.
+        const isElement = root.projKind == ProjKind.Deref && self.isSlice(root.parent)
+        const inner = !isElement && n.kind == TypeKind.Array ? n.inner : upTy
+        self.types_.asMutSlice()[place] = inner
+        return self.slice(above, 0, inner)
+      },
+      ProjKind.Whole => {
+        self.types_.asMutSlice()[place] = upTy
+        return self.slice(above, 0, upTy)
+      },
+      _ => { return self.makeField(place, node.fieldIdx, node.parent, up, above) },
+    }
+    return .Ok({ 0, 0 })
+  }
+
+  fn isSlice(self: &Self, place: u32) -> bool {
+    const ty = bareType(self.types, self.types_.asSlice()[place])
+    if (!ty.isValid()) { return false }
+    const n = self.types.node(ty)
+    return n.kind == TypeKind.Tag && self.types.tagRecord(n.tag).isSliceFatPtr
+  }
+
+  fn makeField(self: &mut Self, place: u32, field: u32, parent: u32, up: TypeId, above: Range) -> Result<Range, AllocError> {
+    const n = self.types.node(up)
+    if (n.kind == TypeKind.Array) {
+      self.types_.asMutSlice()[place] = n.inner
+      return self.slice(above, 0, n.inner)
+    }
+    if (n.kind != TypeKind.Tag || !n.tag.isValid()) { return .Ok({ 0, 0 }) }
+    const rec = self.types.tagRecord(n.tag)
+    if (field == OK_PART || field == ERR_PART) {
+      const halves = match resultTypes(self.types, up) { .Some(halves) => halves, .None => { return .Ok({ 0, 0 }) } }
+      const value = try self.facts.of(self.types, halves.value)
+      self.types_.asMutSlice()[place] = field == OK_PART ? halves.value : halves.error
+      return self.slice(above, field == OK_PART ? 0 : value.len, field == OK_PART ? halves.value : halves.error)
+    }
+    const fields = rec.fields.asSlice()
+    var index: usize = field
+    if (self.cfg.places.asSlice()[place].projKind == ProjKind.UnionField) {
+      // All members of a union share one place. The first that holds something stands for them.
+      index = 0
+      while (index < fields.len && (try self.facts.of(self.types, fields[index].ty)).len == 0) { index++ }
+      if (index == fields.len) { index = 0 }
+    }
+    if (index >= fields.len) { return .Ok({ 0, 0 }) }
+    const ty = fields[index].ty
+    self.types_.asMutSlice()[place] = ty
+    const owner = self.owners.asSlice()[parent]
+    const whole = owner.isValid() ? owner : up
+    if (self.isPartOfOwner(rec, index, owner)) {
+      self.owners.asMutSlice()[place] = whole
+      return .Ok(above)
+    }
+    return self.mapView(above, whole, ty)
+  }
+
+  /// Whether a field is a record that the declaration around it made up, such as the payloads of an enum.
+  /// Its regions are those of the whole.
+  fn isPartOfOwner(self: &Self, rec: &TagRecord, index: usize, owner: TypeId) -> bool {
+    const field = &rec.fields.asSlice()[index]
+    if (rec.isTaggedEnum) { return self.types.valueNode(field.ty).kind == TypeKind.Tag }
+    if (field.isAnonymousRecord) { return true }
+    if (!owner.isValid()) { return false }
+    const o = self.types.node(owner)
+    if (o.kind != TypeKind.Tag) { return false }
+    const variants = self.types.tagRecord(o.tag).variants.asSlice()
+    for (var i: usize = 0; i < variants.len; i++) {
+      if (variants[i].unionFieldIndex != index || !variants[i].payloadTy.equals(field.ty)) { continue }
+      return variants[i].payloadKind == VariantPayloadKind.Struct || variants[i].arity > 1
+    }
+    return false
+  }
+
+  /// The regions `above` of a value of the type `whole` that a part of the type `ty` has.
+  fn mapView(self: &mut Self, above: Range, whole: TypeId, ty: TypeId) -> Result<Range, AllocError> {
+    const pos = try self.facts.of(self.types, ty)
+    const map = try self.facts.mapOf(self.types, whole, ty)
+    const start = @cast<u32>(self.list.len())
+    for (var i: u32 = 0; i < pos.len; i++) {
+      const to = self.facts.maps.asSlice()[map.at + i]
+      const exclusive = self.facts.positions.asSlice()[pos.at + i].exclusive
+      var region = UNKNOWN
+      if (to == TO_STATIC) { region = STATIC }
+      else if (to != TO_NOTHING && to < above.len) { region = self.at(above, to) & ~EXCLUSIVE }
+      try self.list.push(region | (exclusive ? EXCLUSIVE : 0))
+    }
+    return .Ok({ start, pos.len })
+  }
+
+  // =============================================================================================
+  // Operations
+  // =============================================================================================
+  fn flow(self: &mut Self, to: u32, from: u32) -> Result<bool, AllocError> {
+    const t = to & ~EXCLUSIVE
+    const f = from & ~EXCLUSIVE
+    if (t != UNKNOWN && f != UNKNOWN && t != f) { try self.flows.push(Flow { .to = t, .from = f }) }
+    return .Ok(true)
+  }
+
+  /// `flow` from what a closure or an effect holds into what it returns.
+  fn flowOut(self: &mut Self, to: u32, from: u32) -> Result<bool, AllocError> {
+    const t = to & ~EXCLUSIVE
+    const f = from & ~EXCLUSIVE
+    if (t != UNKNOWN && f != UNKNOWN && t != f) { try self.flows.push(Flow { .to = t | LASTING, .from = f }) }
+    return .Ok(true)
+  }
+
+  fn addLoan(self: &mut Self, to: u32, loan: u32) -> Result<bool, AllocError> {
+    const t = to & ~EXCLUSIVE
+    if (t != UNKNOWN) { try self.flows.push(Flow { .to = t, .from = IS_LOAN | loan }) }
+    return .Ok(true)
+  }
+
+  fn flowAt(self: &mut Self, to: Range, i: u32, from: Range, k: u32) -> Result<bool, AllocError> {
+    const t = self.at(to, i)
+    const f = self.at(from, k)
+    return self.flow(t, f)
+  }
+
+  fn flowOutAt(self: &mut Self, to: Range, i: u32, from: Range, k: u32) -> Result<bool, AllocError> {
+    const t = self.at(to, i)
+    const f = self.at(from, k)
+    return self.flowOut(t, f)
+  }
+
+  fn moveAt(self: &mut Self, to: Range, i: u32, from: Range, k: u32) -> Result<bool, AllocError> {
+    const t = self.at(to, i)
+    const f = self.at(from, k)
+    return self.move (t, f)
+  }
+
+  fn move (self: &mut Self, to: u32, from: u32) -> Result<bool, AllocError> {
+    if ((to & EXCLUSIVE) == 0) { return self.flow(to, from) }
+    const t = to & ~EXCLUSIVE
+    const f = from & ~EXCLUSIVE
+    return t == UNKNOWN || f == UNKNOWN ? .Ok(true) : self.unite(t, f)
+  }
+
+  fn useView(self: &mut Self, view: Range) -> Result<bool, AllocError> {
+    for (var i: u32 = 0; i < view.len; i++) { _ = try self.useAt(view, i) }
+    return .Ok(true)
+  }
+
+  fn useAt(self: &mut Self, view: Range, i: u32) -> Result<bool, AllocError> {
+    const region = self.at(view, i) & ~EXCLUSIVE
+    return region == UNKNOWN ? .Ok(true) : self.uses.push(region)
+  }
+
+  /// Notes that the references on the way to `place` are read.
+  fn usePath(self: &mut Self, place: u32) -> Result<bool, AllocError> {
+    var at = place
+    while (at != NO_PLACE) {
+      const node = self.cfg.places.asSlice()[at]
+      if (node.derefCount == 0) { return .Ok(true) }
+      if (node.projKind == ProjKind.Deref) {
+        const v = try self.viewOf(node.parent)
+        if (v.len > 0) { _ = try self.useAt(v, 0) }
+      }
+      at = node.parent
+    }
+    return .Ok(true)
+  }
+
+  fn read(self: &mut Self, place: u32) -> Result<Range, AllocError> {
+    if (place == NO_PLACE) { return .Ok({ 0, 0 }) }
+    _ = try self.usePath(place)
+    const v = try self.viewOf(place)
+    _ = try self.useView(v)
+    return .Ok(v)
+  }
+
+  fn typeOf(self: &Self, place: u32) -> TypeId { return self.types_.asSlice()[place] }
+
+  /// `to = from`, for values of the types `toTy` and `fromTy`.
+  fn assign(self: &mut Self, to: Range, from: Range, toTy: TypeId, fromTy: TypeId) -> Result<bool, AllocError> {
+    if (to.len == 0 || from.len == 0) { return .Ok(true) }
+    if (to.len == from.len) {
+      for (var i: u32 = 0; i < to.len; i++) { _ = try self.moveAt(to, i, from, i) }
+      return .Ok(true)
+    }
+    if (toTy.isValid() && fromTy.isValid()) {
+      if (try self.assignPart(to, from, toTy, fromTy)) { return .Ok(true) }
+      if (try self.assignClosure(to, from, toTy, fromTy)) { return .Ok(true) }
+    }
+    for (var i: u32 = 0; i < to.len; i++) {
+      for (var k: u32 = 0; k < from.len; k++) { _ = try self.moveAt(to, i, from, k) }
+    }
+    return .Ok(true)
+  }
+
+  /// `assign` where one side is a record that holds the other as a field or a payload.
+  fn assignPart(self: &mut Self, to: Range, from: Range, toTy: TypeId, fromTy: TypeId) -> Result<bool, AllocError> {
+    const toHolds = to.len > from.len
+    const whole = bareType(self.types, toHolds ? toTy : fromTy)
+    if (!whole.isValid() || self.types.node(whole).kind != TypeKind.Tag) { return .Ok(false) }
+    const part = toHolds ? fromTy : toTy
+    const rec = self.types.tagRecord(self.types.node(whole).tag)
+    if (rec.isExitWire) {
+      const halves = match resultTypes(self.types, whole) { .Some(halves) => halves, .None => { return .Ok(false) } }
+      const isValue = isAlike(self.types, halves.value, part)
+      if (!isValue && !isAlike(self.types, halves.error, part)) { return .Ok(false) }
+      const first = isValue ? 0 : (try self.facts.of(self.types, halves.value)).len
+      const view = try self.slice(toHolds ? to : from, first, isValue ? halves.value : halves.error)
+      return toHolds ? self.assign(view, from, fromTy, fromTy) : self.assign(to, view, toTy, toTy)
+    }
+    var found = false
+    const fields = rec.fields.asSlice()
+    const variants = rec.variants.asSlice()
+    for (var i: usize = 0; i < (variants.len > 0 ? variants.len : fields.len); i++) {
+      const ty = variants.len > 0 ? variants[i].payloadTy : fields[i].ty
+      if (!isAlike(self.types, ty, part)) { continue }
+      found = true
+      const view = try self.mapView(toHolds ? to : from, whole, ty)
+      _ = toHolds ? try self.assign(view, from, fromTy, fromTy) : try self.assign(to, view, toTy, toTy)
+    }
+    return .Ok(found)
+  }
+
+  /// `assign` of a closure to a closure type that names other lifetimes. What the environment holds can be
+  /// in a result.
+  fn assignClosure(self: &mut Self, to: Range, from: Range, toTy: TypeId, fromTy: TypeId) -> Result<bool, AllocError> {
+    const signature = self.closureSignature(toTy)
+    if (!signature.isValid() || !self.closureSignature(fromTy).isValid()) { return .Ok(false) }
+    for (var k: u32 = 0; k < from.len; k++) { _ = try self.flowAt(to, 0, from, k) }
+    const own = self.types.node(signature).lifetimeParamCount
+    for (var i: u32 = 1; i < to.len; i++) {
+      const isGiven = try self.isGiven(signature, @cast<u16>(own + i - 1))
+      for (var k: u32 = isGiven ? 0 : 1; k < from.len; k++) { _ = isGiven ? try self.flowAt(to, i, from, k) : try self.flowAt(from, k, to, i) }
+    }
+    return .Ok(true)
+  }
+
+  fn closureSignature(self: &Self, ty: TypeId) -> TypeId {
+    const bare = bareType(self.types, ty)
+    if (!bare.isValid() || self.types.node(bare).kind != TypeKind.Tag) { return TypeId.invalid() }
+    const rec = self.types.tagRecord(self.types.node(bare).tag)
+    return rec.isClosureFatPtr ? bareType(self.types, rec.closureFnTy) : TypeId.invalid()
+  }
+
+  /// Whether a function of the type `signature` can give a borrow of the lifetime `name` to its caller, in its
+  /// result or through a parameter.
+  fn isGiven(self: &mut Self, signature: TypeId, name: u16) -> Result<bool, AllocError> {
+    const n = self.types.node(signature)
+    const result = try self.facts.of(self.types, n.inner)
+    for (var i: u32 = 0; i < result.len; i++) {
+      if (self.facts.positions.asSlice()[result.at + i].name == name) { return .Ok(true) }
+    }
+    const params = n.params.asSlice()
+    for (var p: usize = 0; p < params.len; p++) {
+      const pos = try self.facts.of(self.types, params[p])
+      for (var i: u32 = 0; i < pos.len; i++) {
+        const at = self.facts.positions.asSlice()[pos.at + i]
+        if (at.name == name && at.exclusive) { return .Ok(true) }
+      }
+    }
+    return .Ok(false)
+  }
+
+  /// `binding = ` a payload of the enum in `from`, or a borrow of it.
+  fn assignPayload(self: &mut Self, to: Range, from: Range, toTy: TypeId, fromTy: TypeId) -> Result<bool, AllocError> {
+    if (to.len == 0 || from.len == 0) { return .Ok(true) }
+    const outer = bareType(self.types, fromTy)
+    const inner = bareType(self.types, toTy)
+    if (!outer.isValid() || !inner.isValid()) { return self.assign(to, from, toTy, fromTy) }
+    const o = self.types.node(outer)
+    if (o.kind != TypeKind.Ref) {
+      if (toTy.equals(fromTy) || inner.equals(outer)) { return self.assign(to, from, toTy, fromTy) }
+      const part = try self.mapView(from, outer, toTy)
+      return self.assign(to, part, toTy, toTy)
+    }
+    const i = self.types.node(inner)
+    if (i.kind != TypeKind.Ref) { return self.assign(to, from, toTy, fromTy) }
+    if (bareType(self.types, i.inner).equals(bareType(self.types, o.inner))) { return self.assign(to, from, toTy, fromTy) }
+    const behind = try self.slice(from, 1, o.inner)
+    const part = try self.mapView(behind, bareType(self.types, o.inner), i.inner)
+    _ = try self.flowAt(to, 0, from, 0)
+    for (var k: u32 = 0; k < part.len && k + 1 < to.len; k++) { _ = try self.moveAt(to, k + 1, part, k) }
+    return .Ok(true)
+  }
+
+  /// `to = &place`
+  fn borrow(self: &mut Self, to: Range, loan: u32, isMut: bool, onlyOwn: bool) -> Result<bool, AllocError> {
+    const place = self.cfg.loans.asSlice()[loan].place
+    const target = try self.read(place)
+    if (to.len == 0) { return .Ok(true) }
+    const own = self.at(to, 0)
+    _ = try self.addLoan(own, loan)
+    if (onlyOwn) {
+      // The pack that follows passes the rest.
+    } else if (to.len == target.len + 1) {
+      for (var i: u32 = 0; i < target.len; i++) {
+        const t = self.at(to, i + 1)
+        const f = self.at(target, i)
+        _ = try self.move (isMut ? t | EXCLUSIVE : t, f)
+      }
+    } else {
+      for (var i: u32 = 0; i < target.len; i++) { _ = try self.flowAt(to, to.len > 1 ? 1 : 0, target, i) }
+    }
+    // It lives no longer than the references on its way, up to the first shared one.
+    var at = place
+    while (at != NO_PLACE) {
+      const node = self.cfg.places.asSlice()[at]
+      if (node.projKind == ProjKind.Deref) {
+        if (node.isRawDeref) { return .Ok(true) }
+        const v = try self.viewOf(node.parent)
+        if (v.len > 0) {
+          const outer = self.at(v, 0)
+          _ = try self.flow(own, outer)
+        }
+        if (node.viaShared) { return .Ok(true) }
+      }
+      at = node.parent
+    }
+    return .Ok(true)
+  }
+
+  fn pack(self: &mut Self, op: &BorrowOp) -> Result<bool, AllocError> {
+    const cfg = self.cfg
+    const to = try self.viewOf(op.dstPlace)
+    if (to.len > 0 && op.loanId != NO_LOAN) {
+      const own = self.at(to, 0)
+      _ = try self.addLoan(own, op.loanId)
+    }
+    for (var i: u32 = 0; i < op.argCount; i++) {
+      const v = try self.read(cfg.callArgs.asSlice()[op.argsStart + i])
+      if (to.len == 0) { continue }
+      const count = op.info != 0 && v.len > 0 ? 1 : v.len
+      for (var k: u32 = 0; k < count; k++) { _ = try self.flowAt(to, 0, v, k) }
+    }
+    if (op.info == 0) { return .Ok(true) }
+    // A borrow of some fields of a value holds what a borrow of all of it does.
+    const base = try self.read(op.info - 1)
+    if (to.len != base.len + 1) { return .Ok(true) }
+    const isMut = self.types.isMutRef(self.typeOf(op.dstPlace))
+    for (var i: u32 = 0; i < base.len; i++) {
+      const t = self.at(to, i + 1)
+      const f = self.at(base, i)
+      _ = try self.move (isMut ? t | EXCLUSIVE : t, f)
+    }
+    return .Ok(true)
+  }
+
+  // =============================================================================================
+  // Calls
+  // =============================================================================================
+  /// Adds the positions of the parameter `index` of the type `ty`, which gets the argument `place`.
+  fn addArgument(self: &mut Self, index: u32, ty: TypeId, place: u32) -> Result<bool, AllocError> {
+    const v = try self.read(place)
+    if (v.len == 0 || !ty.isValid()) { return .Ok(true) }
+    const pos = try self.facts.of(self.types, ty)
+    if (pos.len == 0) {
+      // The receiver of a call through a vtable, an untyped pointer there.
+      for (var k: u32 = 0; k < v.len; k++) {
+        const region = self.at(v, k) & ~EXCLUSIVE
+        if (region == UNKNOWN) { continue }
+        try self.arguments.push(Argument {
+          .name = LIFETIME_UNNAMED, .region = region, .kind = ArgKind.Plain, .param = index, .at = 0, .inside = 0, .ty = TypeId.invalid()
+        })
+      }
+      return .Ok(true)
+    }
+    if (pos.len != v.len) {
+      const signature = self.closureSignature(ty)
+      if (signature.isValid()) { return self.addClosureArgument(index, signature, pos, v) }
+    }
+    // What a function can change only through the `&mut` it gets keeps its own region.
+    var target = TypeId.invalid()
+    const n = self.types.node(bareType(self.types, ty))
+    if (n.kind == TypeKind.Ref && n.refIsMut) { target = n.inner }
+    else if (n.kind == TypeKind.Tag && self.types.tagRecord(n.tag).isSliceFatPtr && !self.types.tagRecord(n.tag).sliceIsConst) {
+      target = self.types.tagRecord(n.tag).sliceElemTy
+    }
+    const inner = target.isValid() ? try self.facts.of(self.types, target) : Range { .at = 0, .len = 0 }
+    for (var i: u32 = 0; i < pos.len; i++) {
+      const p = self.facts.positions.asSlice()[pos.at + i]
+      var kind = ArgKind.Plain
+      if (p.exclusive) {
+        const isCell = i > 0 && i <= inner.len && !self.facts.positions.asSlice()[inner.at + i - 1].exclusive
+        kind = isCell ? ArgKind.Cell : ArgKind.View
+      }
+      const first = pos.len == v.len ? i : 0
+      const last = pos.len == v.len ? i + 1 : v.len
+      for (var k = first; k < last; k++) {
+        const region = self.at(v, k) & ~EXCLUSIVE
+        if (region == UNKNOWN) { continue }
+        try self.arguments.push(Argument {
+          .name = p.name, .region = region, .kind = kind, .param = index, .at = i, .inside = p.inside, .ty = ty
+        })
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// A closure whose type names other lifetimes than the parameter. The function gets from it what the
+  /// environment holds, and it gets what the function passes.
+  fn addClosureArgument(self: &mut Self, index: u32, signature: TypeId, pos: Range, v: Range) -> Result<bool, AllocError> {
+    const own = self.types.node(signature).lifetimeParamCount
+    for (var i: u32 = 0; i < pos.len; i++) {
+      const p = self.facts.positions.asSlice()[pos.at + i]
+      if (i > 0 && !try self.isGiven(signature, @cast<u16>(own + i - 1))) {
+        for (var k: u32 = 1; k < v.len; k++) {
+          const region = self.at(v, k) & ~EXCLUSIVE
+          if (region == UNKNOWN) { continue }
+          try self.arguments.push(Argument {
+            .name = p.name, .region = region, .kind = ArgKind.View, .param = index, .at = i, .inside = 0, .ty = TypeId.invalid()
+          })
+        }
+        continue
+      }
+      for (var k: u32 = 0; k < v.len; k++) {
+        const region = self.at(v, k) & ~EXCLUSIVE
+        if (region == UNKNOWN) { continue }
+        const kind = i > 0 && k > 0 ? ArgKind.View : ArgKind.Plain
+        try self.arguments.push(Argument {
+          .name = p.name, .region = region, .kind = kind, .param = index, .at = i, .inside = 0, .ty = TypeId.invalid()
+        })
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Whether what the argument position `k` holds outlives the lifetime `name`: it has the name, or it is
+  /// behind a position with it.
+  fn isWithin(self: &mut Self, k: usize, name: u16) -> Result<bool, AllocError> {
+    const e = self.arguments.asSlice()[k]
+    if (e.name == name) { return .Ok(true) }
+    const bounds = e.ty.isValid() ? try self.facts.boundsOf(self.types, e.ty) : Range { .at = 0, .len = 0 }
+    const known = self.facts.bounds.asSlice()
+    const all = self.arguments.asSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      const outer = &all[i]
+      if (outer.name != name || outer.param != e.param || i == k) { continue }
+      if (outer.at < e.at && outer.at + outer.inside >= e.at) { return .Ok(true) }
+      for (var b: u32 = 0; b < bounds.len; b++) {
+        if (known[bounds.at + b].longer == e.at && known[bounds.at + b].shorter == outer.at) { return .Ok(true) }
+      }
+    }
+    return .Ok(false)
+  }
+
+  fn call(self: &mut Self, op: &BorrowOp) -> Result<bool, AllocError> {
+    const cfg = self.cfg
+    const to = try self.viewOf(op.dstPlace)
+    const args = op.argsStart
+    if (op.info == 0) {
+      for (var i: u32 = 0; i < op.argCount; i++) { _ = try self.read(cfg.callArgs.asSlice()[args + i]) }
+      return .Ok(true)
+    }
+    const info = self.cfg.calls.asSlice()[op.info - 1]
+    if (info.kind == CallKind.Effect || !info.fnTy.isValid()) { return self.runEffect(op, to) }
+    const signature = self.types.node(info.fnTy)
+    const params = signature.params.asSlice()
+    const own = signature.lifetimeParamCount
+    const result = signature.inner
+    const elided: u32 = signature.borrowSig.elidedParam == ALL_PARAMS ? NONE : signature.borrowSig.elidedParam
+    self.arguments.truncate(0)
+    const count = op.argCount - (info.kind == CallKind.Closure ? 2 : info.kind == CallKind.Pointer ? 1 : 0)
+    for (var i: u32 = 0; i < count; i++) {
+      const place = self.cfg.callArgs.asSlice()[args + i]
+      if (i < params.len) { _ = try self.addArgument(i, params[i], place) } else { _ = try self.read(place) }
+    }
+    // The callee brings the outer lifetimes of its type.
+    var callee = Range { .at = 0, .len = 0 }
+    if (info.kind == CallKind.Closure) {
+      const reserved = try self.read(cfg.callArgs.asSlice()[args + count])
+      callee = try self.read(cfg.callArgs.asSlice()[args + count + 1])
+      const environment = callee.len > 0 ? self.at(callee, 0) & ~EXCLUSIVE : UNKNOWN
+      if (environment != UNKNOWN) {
+        try self.arguments.push(Argument {
+          .name = LIFETIME_UNNAMED, .region = environment, .kind = ArgKind.Plain, .param = NONE, .at = 0, .inside = 0, .ty = TypeId.invalid()
+        })
+      }
+      if (reserved.len > 0) {
+        try self.arguments.push(Argument {
+          .name = LIFETIME_UNNAMED, .region = self.at(reserved, 0) & ~EXCLUSIVE, .kind = ArgKind.Plain, .param = NONE, .at = 0, .inside = 0, .ty = TypeId.invalid()
+        })
+      }
+      callee = Range { .at = callee.at + 1, .len = callee.len > 0 ? callee.len - 1 : 0 }
+    } else if (info.kind == CallKind.Pointer) { callee = try self.read(cfg.callArgs.asSlice()[args + count]) }
+    const outer = signature.lifetimeArgs.asSlice()
+    for (var i: u32 = 0; i < outer.len; i++) {
+      const region = i < callee.len ? self.at(callee, i) & ~EXCLUSIVE : UNKNOWN
+      if (region == UNKNOWN) { continue }
+      try self.arguments.push(Argument {
+        .name = @cast<u16>(own + i), .region = region, .kind = ArgKind.View, .param = NONE, .at = 0, .inside = 0, .ty = TypeId.invalid()
+      })
+    }
+    _ = try self.store(result, to)
+    if (to.len == 0) { return .Ok(true) }
+    return self.give(result, to, elided)
+  }
+
+  /// What the callee may leave behind its parameters: all that has the same lifetime there.
+  fn store(self: &mut Self, result: TypeId, to: Range) -> Result<bool, AllocError> {
+    const count = self.arguments.len()
+    for (var i: usize = 0; i < count; i++) {
+      const e = self.arguments.asSlice()[i]
+      if (e.name == LIFETIME_STATIC) {
+        try self.bounds.push(Bound { .region = e.region, .lifetime = STATIC, .kind = BorrowDiagKind.LifetimeMismatch })
+        continue
+      }
+      if (e.kind == ArgKind.Plain || !isNamed(e.name)) { continue }
+      // The first place with the name stands for all.
+      var isFirst = true
+      var shares = e.kind == ArgKind.View
+      for (var k: usize = 0; k < count; k++) {
+        const o = &self.arguments.asSlice()[k]
+        if (o.name != e.name || o.kind == ArgKind.Plain) { continue }
+        if (k < i) { isFirst = false }
+        shares = shares || o.kind == ArgKind.View
+      }
+      for (var k: usize = 0; k < count; k++) {
+        if (k == i || !try self.isWithin(k, e.name)) { continue }
+        const o = self.arguments.asSlice()[k]
+        if (shares && o.name == e.name && o.kind != ArgKind.Plain) {
+          if (isFirst) { _ = try self.unite(e.region, o.region) }
+        } else if (!shares || isFirst) { _ = try self.flow(e.region, o.region) }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// What the result of the type `result` holds. `elided` is the parameter that a lifetime without a name
+  /// comes from.
+  fn give(self: &mut Self, result: TypeId, to: Range, elided: u32) -> Result<bool, AllocError> {
+    const pos = try self.facts.of(self.types, result)
+    const count = self.arguments.len()
+    for (var r: u32 = 0; r < pos.len; r++) {
+      const p = self.facts.positions.asSlice()[pos.at + r]
+      if (p.name == LIFETIME_STATIC) { continue }
+      const isBehind = r > 0 && self.isBehind(pos, r)
+      const first = pos.len == to.len ? r : 0
+      const last = pos.len == to.len ? r + 1 : to.len
+      for (var t = first; t < last; t++) {
+        const target = self.at(to, t)
+        for (var k: usize = 0; k < count; k++) {
+          const e = self.arguments.asSlice()[k]
+          var from = false
+          if (isNamed(p.name)) { from = try self.isWithin(k, p.name) }
+          else if (e.param == NONE) { from = e.name == LIFETIME_UNNAMED }
+          else if (elided == NONE) { from = true }
+          else if (e.param == elided) { from = !isBehind || e.at > 0 || !self.holdsMore(elided) }
+          if (!from) { continue }
+          const same = isNamed(p.name) ? e.name == p.name : true
+          if (p.exclusive && e.kind != ArgKind.Plain && same) { _ = try self.move (target | EXCLUSIVE, e.region) }
+          else if (e.param == NONE && e.name == LIFETIME_UNNAMED) { _ = try self.flowOut(target, e.region) }
+          else { _ = try self.flow(target, e.region) }
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn isBehind(self: &Self, pos: Range, at: u32) -> bool {
+    for (var i: u32 = 0; i < at; i++) { if (i + self.facts.positions.asSlice()[pos.at + i].inside >= at) { return true } }
+    return false
+  }
+
+  /// Whether the argument of the parameter `index` has more than its own lifetime.
+  fn holdsMore(self: &Self, index: u32) -> bool {
+    const all = self.arguments.asSlice()
+    for (var i: usize = 0; i < all.len; i++) { if (all[i].param == index && all[i].at > 0) { return true } }
+    return false
+  }
+
+  /// The type of an effect does not say what its value borrows: everything that it or a service holds.
+  fn runEffect(self: &mut Self, op: &BorrowOp, to: Range) -> Result<bool, AllocError> {
+    const cfg = self.cfg
+    for (var i: u32 = 0; i < op.argCount; i++) {
+      const v = try self.read(cfg.callArgs.asSlice()[op.argsStart + i])
+      for (var k: u32 = 0; k < v.len; k++) {
+        for (var t: u32 = 0; t < to.len; t++) { _ = try self.flowOutAt(to, t, v, k) }
+      }
+    }
+    // Nothing says where a `&mut` in it leads to, so nothing shorter may be stored there.
+    for (var t: u32 = 0; t < to.len; t++) {
+      if ((self.at(to, t) & EXCLUSIVE) == 0 || (self.at(to, t) & ~EXCLUSIVE) == UNKNOWN) { continue }
+      const target = self.at(to, t) & ~EXCLUSIVE
+      const region = self.find(target)
+      if (self.lifetime.asSlice()[region] == 0) { self.lifetime.asMutSlice()[region] = HIDDEN }
+    }
+    return .Ok(true)
+  }
+
+  // =============================================================================================
+  // Entry and exit
+  // =============================================================================================
+  fn addOutlives(self: &mut Self, longer: u32, shorter: u32) -> Result<bool, AllocError> {
+    if (longer != shorter) { try self.outlives.push(Pair { .a = longer, .b = shorter }) }
+    return .Ok(true)
+  }
+
+  fn unnamed(self: &mut Self, span: Span) -> Result<u32, AllocError> {
+    return self.addUniversal(Universal {
+      .name = LIFETIME_UNNAMED, .own = NONE, .capture = NONE, .at = 0, .isShort = false, .span = span
+    })
+  }
+
+  fn enter(self: &mut Self) -> Result<bool, AllocError> {
+    try self.universals.push(Universal {
+      .name = LIFETIME_STATIC, .own = NONE, .capture = NONE, .at = 0, .isShort = false, .span = Span.empty()
+    })
+    _ = try self.unnamed(Span.empty())
+    _ = try self.make(STATIC + 1, false, true)
+    const statics = self.cfg.statics.asSlice()
+    for (var i: usize = 0; i < statics.len; i++) {
+      const v = try self.viewOf(statics[i])
+      for (var k: u32 = 0; k < v.len; k++) {
+        const region = self.at(v, k) & ~EXCLUSIVE
+        if (region != UNKNOWN) { _ = try self.unite(region, STATIC) }
+      }
+    }
+    const count = self.cfg.inputs.len()
+    for (var i: usize = 0; i < count; i++) { _ = try self.enterInput(i) }
+    const result = self.cfg.returnTy
+    const halves = resultTypes(self.types, result)
+    var value = result
+    var error = TypeId.invalid()
+    if let .Some(h) = halves {
+      error = h.error
+      if (self.types.tagRecord(self.types.node(bareType(self.types, result)).tag).isExitWire) { value = h.value }
+    }
+    _ = try self.enterResult(value, false)
+    if (error.isValid()) { _ = try self.enterError(result, error) }
+    return .Ok(true)
+  }
+
+  /// Gives the regions of an input the lifetimes of the caller.
+  fn enterInput(self: &mut Self, index: usize) -> Result<bool, AllocError> {
+    const input = self.cfg.inputs.asSlice()[index]
+    self.span = input.span
+    const v = try self.viewOf(input.place)
+    self.inputOf.asMutSlice()[input.place] = @cast<u32>(index + 1)
+    const start = @cast<u32>(self.entryIds.len())
+    try self.entries.push(Range { .at = start, .len = v.len })
+    if (v.len == 0) { return .Ok(true) }
+    const node = self.cfg.places.asSlice()[input.place]
+    const shift: u32 = node.isRefTo ? 1 : 0
+    const pos = try self.facts.of(self.types, input.ty)
+    const hasNames = pos.len + shift == v.len
+    for (var i: u32 = 0; i < v.len; i++) {
+      const isOwn = i < shift
+      const name = isOwn || !hasNames ? LIFETIME_UNNAMED : self.facts.positions.asSlice()[pos.at + i - shift].name
+      var id = STATIC
+      if (input.isCapture) {
+        id = try self.addUniversal(Universal {
+          .name = LIFETIME_UNNAMED, .own = NONE, .capture = input.index, .at = i + 1 - shift, .isShort = isOwn && input.isShort, .span = input.span
+        })
+      } else if (isNamed(name)) { id = try self.declared(name, input.span) }
+      else { id = try self.unnamed(input.span) }
+      try self.entryIds.push(id)
+      const region = self.at(v, i)
+      if ((region & EXCLUSIVE) == 0) { continue }
+      // The caller sees again what is left there.
+      const cell = self.find(region & ~EXCLUSIVE)
+      const old = self.lifetime.asSlice()[cell]
+      if (old != 0) { _ = try self.agree(id, old - 1) } else { self.lifetime.asMutSlice()[cell] = id + 1 }
+      self.isStorage.asMutSlice()[region & ~EXCLUSIVE] = true
+      try self.cells.push(Pair { .a = region & ~EXCLUSIVE, .b = id })
+    }
+    for (var i: u32 = 0; i < v.len && hasNames; i++) {
+      const inside: u32 = i < shift ? v.len - 1 : self.facts.positions.asSlice()[pos.at + i - shift].inside
+      for (var k = i + 1; k <= i + inside; k++) {
+        const longer = self.entryIds.asSlice()[start + k]
+        const shorter = self.entryIds.asSlice()[start + i]
+        _ = try self.addOutlives(longer, shorter)
+      }
+    }
+    if (!hasNames) { return .Ok(true) }
+    const bounds = try self.facts.boundsOf(self.types, input.ty)
+    for (var i: u32 = 0; i < bounds.len; i++) {
+      const b = self.facts.bounds.asSlice()[bounds.at + i]
+      const longer = self.entryIds.asSlice()[start + shift + b.longer]
+      const shorter = self.entryIds.asSlice()[start + shift + b.shorter]
+      _ = try self.addOutlives(longer, shorter)
+    }
+    return .Ok(true)
+  }
+
+  /// The lifetimes that a result of the type `ty` must have.
+  fn enterResult(self: &mut Self, ty: TypeId, isError: bool) -> Result<bool, AllocError> {
+    if (!ty.isValid()) { return .Ok(true) }
+    const pos = try self.facts.of(self.types, ty)
+    for (var i: u32 = 0; i < pos.len; i++) {
+      const id = try self.resultLifetime(pos, i)
+      if (isError) { try self.errorIds.push(id) } else { try self.resultIds.push(id) }
+    }
+    return .Ok(true)
+  }
+
+  /// `enterResult` for the error of the type `error` in a result of the type `whole`, which has the names.
+  fn enterError(self: &mut Self, whole: TypeId, error: TypeId) -> Result<bool, AllocError> {
+    const all = try self.facts.of(self.types, whole)
+    const part = try self.facts.of(self.types, error)
+    for (var i: u32 = 0; i < part.len; i++) {
+      const id = try self.resultLifetime(all, all.len - part.len + i)
+      try self.errorIds.push(id)
+    }
+    return .Ok(true)
+  }
+
+  fn resultLifetime(self: &mut Self, pos: Range, at: u32) -> Result<u32, AllocError> {
+    const p = self.facts.positions.asSlice()[pos.at + at]
+    if (isNamed(p.name) && !self.cfg.isEffect) { return self.declared(p.name, Span.empty()) }
+    const isBehind = self.isBehind(pos, at)
+    const known = isBehind ? self.elidedBehind : self.elidedOwn
+    if (known != NONE) { return .Ok(known) }
+    const id = try self.elidedResult(isBehind)
+    if (isBehind) { self.elidedBehind = id } else { self.elidedOwn = id }
+    return .Ok(id)
+  }
+
+  /// The lifetime of a result without a name: all that it may come from outlives it.
+  fn elidedResult(self: &mut Self, isBehind: bool) -> Result<u32, AllocError> {
+    var from = Vec<u32>.new(self.alloc)
+    const elided = self.cfg.elidedParam
+    for (var i: usize = 0; i < self.cfg.inputs.len(); i++) {
+      const input = self.cfg.inputs.asSlice()[i]
+      const isCapture = input.isCapture
+      if (!isCapture && elided != NONE && input.index != elided) { continue }
+      const r = self.entries.asSlice()[i]
+      const start: u32 = isBehind && !isCapture && elided != NONE && r.len > 1 ? 1 : 0
+      for (var k = start; k < r.len; k++) {
+        const id = self.entryIds.asSlice()[r.at + k]
+        if (!self.universals.asSlice()[id].isShort) { try from.push(id) }
+      }
+    }
+    if (from.isEmpty()) { return .Ok(STATIC) }
+    if (from.len() == 1) { return .Ok(from.asSlice()[0]) }
+    const id = try self.unnamed(Span.empty())
+    for (var i: usize = 0; i < from.len(); i++) { _ = try self.addOutlives(from.asSlice()[i], id) }
+    return .Ok(id)
+  }
+
+  /// The body gives away the value in `place`.
+  fn leave(self: &mut Self, place: u32, isError: bool) -> Result<bool, AllocError> {
+    const v = try self.read(place)
+    if (v.len == 0) { return .Ok(true) }
+    const kind = isError ? BorrowDiagKind.DanglingError : BorrowDiagKind.DanglingReturn
+    const count = @cast<u32>(isError ? self.errorIds.len() : self.resultIds.len())
+    if (count == 0 && self.elidedOwn == NONE) { self.elidedOwn = try self.elidedResult(false) }
+    for (var i: u32 = 0; i < v.len; i++) {
+      const region = self.at(v, i)
+      if ((region & ~EXCLUSIVE) == UNKNOWN) { continue }
+      const first = count == v.len ? i : 0
+      const last = count == v.len ? i + 1 : count
+      for (var k = first; k < last; k++) {
+        const id = isError ? self.errorIds.asSlice()[k] : self.resultIds.asSlice()[k]
+        try self.bounds.push(Bound { .region = region & ~EXCLUSIVE, .lifetime = id, .kind = kind })
+        if ((region & EXCLUSIVE) != 0) {
+          try self.agreements.push(Agreement {
+            .region = region & ~EXCLUSIVE, .lifetime = id, .span = self.span, .block = self.block, .op = self.op
+          })
+        }
+      }
+      if (count == 0) {
+        try self.bounds.push(Bound { .region = region & ~EXCLUSIVE, .lifetime = self.elidedOwn, .kind = kind })
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// A closure or an effect may move borrows between its captures, or to a lifetime of this body.
+  fn follow(self: &mut Self, op: &BorrowOp) -> Result<bool, AllocError> {
+    const link = self.cfg.links.asSlice()[op.info - 1]
+    const to = try self.linkEnd(op.dstPlace, link.to)
+    const from = try self.linkEnd(op.srcPlace, link.from)
+    if (to == UNKNOWN || from == UNKNOWN) { return .Ok(true) }
+    try self.uses.push(from)
+    // More can reach an outer lifetime with each call.
+    const isOuter = link.to.capture == OUTER_LIFETIME || link.from.capture == OUTER_LIFETIME
+    return link.both || isOuter ? self.unite(to, from) : self.flow(to, from)
+  }
+
+  fn linkEnd(self: &mut Self, place: u32, end: LinkEnd) -> Result<u32, AllocError> {
+    if (end.capture == NONE) { return .Ok(STATIC) }
+    const v = try self.viewOf(place)
+    var at = end.at
+    if (end.capture != OUTER_LIFETIME) { _ = try self.read(place) }
+    else if (self.closureSignature(self.typeOf(place)).isValid()) { at += 1 }
+    return .Ok(at < v.len ? self.at(v, at) & ~EXCLUSIVE : UNKNOWN)
+  }
+
+  /// Notes what `op` does with the regions.
+  fn step(self: &mut Self, op: &BorrowOp, readsAtEnd: bool) -> Result<bool, AllocError> {
+    self.span = op.span
+    const places = self.cfg.places.asSlice()
+    if (op.dstPlace != NO_PLACE) {
+      const d = &places[op.dstPlace]
+      if (d.projKind == ProjKind.Root && !(d.isRefTo && self.inputOf.asSlice()[op.dstPlace] != 0)) {
+        const v = try self.viewOf(op.dstPlace)
+        for (var i: u32 = 0; i < v.len; i++) {
+          const region = self.at(v, i) & ~EXCLUSIVE
+          if (region != UNKNOWN) { try self.defs.push(region) }
+        }
+      } else if (d.derefCount > 0) { _ = try self.usePath(op.dstPlace) }
+    }
+    match op.kind {
+      BorrowOpKind.Init => {
+        if (op.dstPlace == NO_PLACE || self.inputOf.asSlice()[op.dstPlace] == 0) { return .Ok(true) }
+        const r = self.entries.asSlice()[self.inputOf.asSlice()[op.dstPlace] - 1]
+        const v = try self.viewOf(op.dstPlace)
+        for (var i: u32 = 0; i < r.len; i++) {
+          const id = self.entryIds.asSlice()[r.at + i]
+          const region = self.at(v, i)
+          const loan = self.loanCount + id
+          if ((region & EXCLUSIVE) == 0 && id != STATIC) { _ = try self.addLoan(region, loan) }
+        }
+      },
+      BorrowOpKind.Read => { _ = try self.read(op.srcPlace) },
+      BorrowOpKind.Move | BorrowOpKind.AssignOrigin | BorrowOpKind.StoreOutParam => {
+        const from = try self.read(op.srcPlace)
+        if (op.dstPlace == NO_PLACE || op.srcPlace == NO_PLACE) { return .Ok(true) }
+        const to = try self.viewOf(op.dstPlace)
+        if (op.info != 0) {
+          return self.assignPayload(to, from, self.typeOf(op.dstPlace), self.typeOf(op.srcPlace))
+        }
+        return self.assign(to, from, self.typeOf(op.dstPlace), self.typeOf(op.srcPlace))
+      },
+      BorrowOpKind.BorrowShared | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase | BorrowOpKind.ReborrowShared
+        | BorrowOpKind.ReborrowMut => {
+        const isMut = op.kind != BorrowOpKind.BorrowShared && op.kind != BorrowOpKind.ReborrowShared
+        const to = try self.viewOf(op.dstPlace)
+        return self.borrow(to, op.loanId, isMut, op.info != 0)
+      },
+      BorrowOpKind.Call => { return self.call(op) },
+      BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => { return self.pack(op) },
+      BorrowOpKind.Link => { return self.follow(op) },
+      BorrowOpKind.StorageDead => { if (readsAtEnd) { _ = try self.read(op.srcPlace) } },
+      BorrowOpKind.Return => { return self.leave(op.srcPlace, false) },
+      BorrowOpKind.Fail => { return self.leave(op.srcPlace, true) },
+      BorrowOpKind.Write => {},
+    }
+    return .Ok(true)
+  }
+}
+
+// =================================================================================================
+// Loans over time
+// =================================================================================================
+/// Follows the loans through the blocks. A class is a set of united regions.
+owned struct Solver<'x, 'a> {
+  alloc: AllocRef,
+  r: &'x mut Regions<'a>,
+  cfg: &'a BorrowCfg,
+  rpo: &'x [u32],
+  /// By block, the index of its first operation among `r.steps`.
+  base: &'x [u32],
+  classOf: Vec<u32>,
+  classes: u32,
+  /// By class: its lifetime plus one, whether it is fixed, live to the end, and in how many places it is stored.
+  lifetime: Vec<u32>,
+  isFixed: Vec<bool>,
+  isPinned: Vec<bool>,
+  stored: Vec<u32>,
+  words: usize,
+  /// A row of loans per class, and one with the two-phase loans that are exclusive already.
+  rows: Vec<u64>,
+  /// The loans that end with the call of a closure or an effect.
+  ending: Vec<u64>,
+  isActive: Vec<bool>,
+  active: Vec<u32>,
+  /// By region whether it is live, and by class how many of its regions are.
+  live: Vec<bool>,
+  liveCount: Vec<u32>,
+  /// By loan the number of classes that hold it. The held loans of a root form a list.
+  holders: Vec<u32>,
+  next: Vec<u32>,
+  prev: Vec<u32>,
+  heads: Vec<u32>,
+  /// The regions whose liveness crosses blocks, and the bits of those by block.
+  crossing: Vec<u32>,
+  liveIn: Vec<u64>,
+  liveOut: Vec<u64>,
+  liveWords: usize,
+  /// By operation, the regions that no later one reads.
+  deaths: Vec<u32>,
+  deathsAt: Vec<Range>,
+  outs: Vec<Range>,
+  outWords: Vec<Word>,
+  stores: Vec<Store>,
+  block: u32,
+  op: u32,
+  span: Span,
+  changed: bool,
+}
+
+impl<'x, 'a> Solver<'x, 'a> {
+  fn loan(self: &Self, id: u32) -> &'a Loan { return &self.cfg.loans.asSlice()[id] }
+
+  // =============================================================================================
+  // Liveness
+  // =============================================================================================
+  fn findCrossing(self: &mut Self) -> Result<bool, AllocError> {
+    const count = self.r.parent.len()
+    var definedIn = try Vec<u32>.zeroed(self.alloc, count)
+    var bitOf = try Vec<u32>.zeroed(self.alloc, count)
+    var exposed = Vec<Pair>.new(self.alloc)
+    for (var i: usize = 0; i < self.rpo.len; i++) {
+      const b = self.rpo[i]
+      const first = self.base[b]
+      const last = first + @cast<u32>(self.cfg.blocks.asSlice()[b].ops.len())
+      const steps = self.r.steps.asSlice()
+      for (var o = first; o < last; o++) {
+        for (var u = steps[o].uses; u < steps[o + 1].uses; u++) {
+          const region = self.r.uses.asSlice()[u]
+          if (definedIn.asSlice()[region] == b + 1 || self.isPinned.asSlice()[self.classOf.asSlice()[region]]) { continue }
+          if (bitOf.asSlice()[region] == 0) {
+            try self.crossing.push(region)
+            bitOf.asMutSlice()[region] = @cast<u32>(self.crossing.len())
+          }
+          try exposed.push(Pair { .a = b, .b = bitOf.asSlice()[region] - 1 })
+        }
+        for (var d = steps[o].defs; d < steps[o + 1].defs; d++) { definedIn.asMutSlice()[self.r.defs.asSlice()[d]] = b + 1 }
+      }
+    }
+    const blocks = self.cfg.blocks.len()
+    const w = (self.crossing.len() + 63) / 64
+    self.liveWords = w
+    if (w == 0) { return .Ok(true) }
+    self.liveIn = try Vec<u64>.zeroed(self.alloc, blocks * w)
+    self.liveOut = try Vec<u64>.zeroed(self.alloc, blocks * w)
+    var kills = try Vec<u64>.zeroed(self.alloc, blocks * w)
+    for (var i: usize = 0; i < exposed.len(); i++) {
+      const e = exposed.asSlice()[i]
+      setBit(self.liveIn.asMutSlice()[e.a * w..(e.a + 1) * w], e.b)
+    }
+    for (var i: usize = 0; i < self.rpo.len; i++) {
+      const b = self.rpo[i]
+      const steps = self.r.steps.asSlice()
+      const last = self.base[b] + self.cfg.blocks.asSlice()[b].ops.len()
+      for (var d = steps[self.base[b]].defs; d < steps[last].defs; d++) {
+        const bit = bitOf.asSlice()[self.r.defs.asSlice()[d]]
+        if (bit != 0) { setBit(kills.asMutSlice()[b * w..(b + 1) * w], bit - 1) }
+      }
+    }
+    for (var again = true; again;) {
+      again = false
+      for (var i = self.rpo.len; i > 0; i--) {
+        const b: usize = self.rpo[i - 1]
+        const succs = self.cfg.blocks.asSlice()[b].succs.asSlice()
+        for (var k: usize = 0; k < w; k++) {
+          var out: u64 = 0
+          for (var s: usize = 0; s < succs.len; s++) { out |= self.liveIn.asSlice()[succs[s] * w + k] }
+          self.liveOut.asMutSlice()[b * w + k] = out
+          const old = self.liveIn.asSlice()[b * w + k]
+          const new = old | (out & ~kills.asSlice()[b * w + k])
+          if (new != old) {
+            self.liveIn.asMutSlice()[b * w + k] = new
+            again = true
+          }
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Finds after which operation each region is read no more.
+  fn findDeaths(self: &mut Self) -> Result<bool, AllocError> {
+    const count = self.r.parent.len()
+    // Live in the block with the number, plus one, and at a definition the operation that made it.
+    var liveIn = try Vec<u32>.zeroed(self.alloc, count)
+    var definedAt = try Vec<u32>.zeroed(self.alloc, count)
+    self.deathsAt = try filled<Range>(self.alloc, self.r.steps.len(), { 0, 0 })
+    const w = self.liveWords
+    for (var i: usize = 0; i < self.rpo.len; i++) {
+      const b = self.rpo[i]
+      for (var k: usize = 0; k < w; k++) {
+        for (var bits = self.liveOut.asSlice()[b * w + k]; bits != 0; bits &= bits - 1) {
+          liveIn.asMutSlice()[self.crossing.asSlice()[k * 64 + ctz64(bits)]] = b + 1
+        }
+      }
+      const steps = self.r.steps.asSlice()
+      const first = self.base[b]
+      for (var o = first + @cast<u32>(self.cfg.blocks.asSlice()[b].ops.len()); o > first; o--) {
+        const at = o - 1
+        const start = @cast<u32>(self.deaths.len())
+        for (var d = steps[at].defs; d < steps[at + 1].defs; d++) {
+          const region = self.r.defs.asSlice()[d]
+          if (liveIn.asSlice()[region] == b + 1) { definedAt.asMutSlice()[region] = o } else { try self.deaths.push(region) }
+          liveIn.asMutSlice()[region] = 0
+        }
+        for (var u = steps[at].uses; u < steps[at + 1].uses; u++) {
+          const region = self.r.uses.asSlice()[u]
+          if (liveIn.asSlice()[region] == b + 1) { continue }
+          if (definedAt.asSlice()[region] != o) { try self.deaths.push(region) }
+          liveIn.asMutSlice()[region] = b + 1
+        }
+        self.deathsAt.asMutSlice()[at] = Range { .at = start, .len = @cast<u32>(self.deaths.len()) - start }
+      }
+    }
+    return .Ok(true)
+  }
+
+  // =============================================================================================
+  // Rows of loans
+  // =============================================================================================
+  fn hold(self: &mut Self, loan: u32) {
+    if (loan >= self.r.loanCount) { return }
+    const n = self.holders.asSlice()[loan]
+    self.holders.asMutSlice()[loan] = n + 1
+    const place = self.loan(loan).place
+    if (n != 0 || place == NO_PLACE) { return }
+    const root = self.cfg.places.asSlice()[place].rootLocal
+    const head = self.heads.asSlice()[root]
+    self.next.asMutSlice()[loan] = head
+    self.prev.asMutSlice()[loan] = NONE
+    if (head != NONE) { self.prev.asMutSlice()[head] = loan }
+    self.heads.asMutSlice()[root] = loan
+  }
+
+  fn release(self: &mut Self, loan: u32) {
+    if (loan >= self.r.loanCount) { return }
+    const n = self.holders.asSlice()[loan] - 1
+    self.holders.asMutSlice()[loan] = n
+    const place = self.loan(loan).place
+    if (n != 0 || place == NO_PLACE) { return }
+    const after = self.next.asSlice()[loan]
+    const before = self.prev.asSlice()[loan]
+    if (after != NONE) { self.prev.asMutSlice()[after] = before }
+    if (before != NONE) { self.next.asMutSlice()[before] = after }
+    else { self.heads.asMutSlice()[self.cfg.places.asSlice()[place].rootLocal] = after }
+  }
+
+  /// Adds the loans `bits` of the word `k` to the row of the class `c`.
+  fn add(self: &mut Self, c: u32, k: usize, bits: u64) -> Result<bool, AllocError> {
+    const at = c * self.words + k
+    const new = bits & ~self.rows.asSlice()[at]
+    if (new == 0) { return .Ok(true) }
+    self.rows.asMutSlice()[at] |= new
+    self.changed = true
+    if (!self.isActive.asSlice()[c]) {
+      self.isActive.asMutSlice()[c] = true
+      try self.active.push(c)
+    }
+    if (c == self.classes) { return .Ok(true) }
+    for (var m = new; m != 0; m &= m - 1) { self.hold(@cast<u32>(k * 64) + ctz64(m)) }
+    return .Ok(true)
+  }
+
+  fn clear(self: &mut Self, c: u32) {
+    if (!self.isActive.asSlice()[c]) { return }
+    const at = c * self.words
+    for (var k: usize = 0; k < self.words; k++) {
+      for (var m = self.rows.asSlice()[at + k]; m != 0 && c != self.classes; m &= m - 1) { self.release(@cast<u32>(k * 64) + ctz64(m)) }
+      self.rows.asMutSlice()[at + k] = 0
+    }
+  }
+
+  fn holdsLoan(self: &Self, c: u32, loan: u32) -> bool {
+    return hasBit(self.rows.asSlice()[c * self.words..(c + 1) * self.words], loan)
+  }
+
+  fn isKept(self: &Self, c: u32) -> bool { return self.liveCount.asSlice()[c] > 0 || self.isPinned.asSlice()[c] }
+
+  fn revive(self: &mut Self, region: u32) {
+    if (self.live.asSlice()[region]) { return }
+    self.live.asMutSlice()[region] = true
+    self.liveCount.asMutSlice()[self.classOf.asSlice()[region]] += 1
+  }
+
+  fn end(self: &mut Self, region: u32) {
+    if (!self.live.asSlice()[region]) { return }
+    self.live.asMutSlice()[region] = false
+    const c = self.classOf.asSlice()[region]
+    self.liveCount.asMutSlice()[c] -= 1
+    if (!self.isKept(c)) { self.clear(c) }
+  }
+
+  // =============================================================================================
+  // Conflicts
+  // =============================================================================================
+  fn isExclusive(self: &Self, loan: u32) -> bool {
+    const kind = self.loan(loan).kind
+    return kind == LoanKind.Mut || (kind == LoanKind.TwoPhase && self.holdsLoan(self.classes, loan))
+  }
+
+  /// Whether a live region of another root than `root` holds the loan.
+  fn isHeldElsewhere(self: &Self, loan: u32, root: u32) -> bool {
+    const active = self.active.asSlice()
+    for (var i: usize = 0; i < active.len; i++) {
+      const c = active[i]
+      if (c == self.classes || !self.holdsLoan(c, loan)) { continue }
+      if (self.isPinned.asSlice()[c]) { return true }
+      var own: u32 = 0
+      const v = self.r.views.asSlice()[root]
+      for (var k: u32 = 0; k < v.len; k++) {
+        const region = self.r.at(v, k) & ~EXCLUSIVE
+        if (self.live.asSlice()[region] && self.classOf.asSlice()[region] == c) { own++ }
+      }
+      if (own < self.liveCount.asSlice()[c]) { return true }
+    }
+    return false
+  }
+
+  /// The first live loan that forbids an access to `place`, only an exclusive one for a read, except for
+  /// `except` and those that only `reader` holds.
+  fn conflicting(self: &Self, place: u32, isRead: bool, except: u32, reader: u32) -> u32 {
+    if (place == NO_PLACE) { return NONE }
+    const places = self.cfg.places.asSlice()
+    var found = NONE
+    for (var l = self.heads.asSlice()[places[place].rootLocal]; l != NONE; l = self.next.asSlice()[l]) {
+      if (l == except || l > found || (isRead && !self.isExclusive(l)) || !loanCovers(places, place, self.loan(l).place)) { continue }
+      if (reader == NO_PLACE || self.isHeldElsewhere(l, reader)) { found = l }
+    }
+    return found
+  }
+
+  fn check(self: &mut Self, place: u32, isRead: bool, kind: BorrowDiagKind) -> Result<bool, AllocError> {
+    if (place == NO_PLACE || self.heads.asSlice()[self.cfg.places.asSlice()[place].rootLocal] == NONE) { return .Ok(true) }
+    const loan = self.conflicting(place, isRead, NONE, NO_PLACE)
+    return loan == NONE ? .Ok(true) : self.reportConflict(kind, place, loan)
+  }
+
+  fn reportConflict(self: &mut Self, kind: BorrowDiagKind, place: u32, loan: u32) -> Result<bool, AllocError> {
+    if (kind == BorrowDiagKind.DropWhileBorrowed) {
+      // The caller would see it.
+      const all = self.stores.asSlice()
+      for (var i: usize = 0; i < all.len; i++) {
+        const s = all[i]
+        if (s.loan != loan || !self.holdsLoan(self.classOf.asSlice()[s.region], loan)) { continue }
+        return self.push(self.loan(loan).isStackEnv ? BorrowDiagKind.StackEnvEscape : BorrowDiagKind.StoreEscapingLoan, s.place, loan, s.span)
+      }
+    }
+    var shown = kind
+    if (kind == BorrowDiagKind.DropWhileBorrowed && self.cfg.places.asSlice()[place].isTemporary) { shown = .TemporaryWhileBorrowed }
+    const later = self.findLaterUse(loan)
+    const at = self.r.findings.len()
+    _ = try self.push(self.cfg.conflictKind(shown, loan), place, loan, self.span)
+    if (self.r.findings.len() > at) { self.r.findings.asMutSlice()[at].laterUseSpan = later }
+    return .Ok(true)
+  }
+
+  /// Where a later operation of this block reads a region that holds `loan`.
+  fn findLaterUse(self: &Self, loan: u32) -> Span {
+    const ops = self.cfg.blocks.asSlice()[self.block].ops.asSlice()
+    const steps = self.r.steps.asSlice()
+    const first = self.base[self.block]
+    for (var o: usize = self.op + 1; o < ops.len; o++) {
+      for (var u = steps[first + o].uses; u < steps[first + o + 1].uses; u++) {
+        const region = self.r.uses.asSlice()[u]
+        if (self.live.asSlice()[region] && self.holdsLoan(self.classOf.asSlice()[region], loan)) { return ops[o].span }
+      }
+    }
+    return Span.empty()
+  }
+
+  /// Adds a finding once per loan and place in the source. Returns false.
+  fn push(self: &mut Self, kind: BorrowDiagKind, place: u32, loan: u32, span: Span) -> Result<bool, AllocError> {
+    const old = self.r.findings.asSlice()
+    const borrowed = loan == NO_LOAN ? Span.empty() : loan < self.r.loanCount ? self.loan(loan).span
+      : self.r.universals.asSlice()[loan - self.r.loanCount].span
+    for (var i: usize = 0; i < old.len; i++) {
+      const f = &old[i]
+      if (f.kind == kind && f.loanId == loan
+        && (kind == BorrowDiagKind.StackEnvEscape || (f.span.line == span.line && f.span.col == span.col))) { return .Ok(false) }
+    }
+    try self.r.findings.push(makeFinding(kind, place, loan, self.block, self.op, span, borrowed, Span.empty()))
+    return .Ok(false)
+  }
+
+  // =============================================================================================
+  // Lifetimes
+  // =============================================================================================
+  /// Checks that `loan` outlives `lifetime`. `kind` is what to report for a borrow of a local.
+  fn outlives(self: &mut Self, loan: u32, lifetime: u32, kind: BorrowDiagKind, place: u32, span: Span) -> Result<bool, AllocError> {
+    if (loan < self.r.loanCount) {
+      const l = self.loan(loan)
+      if (l.isStackEnv) { return self.push(BorrowDiagKind.StackEnvEscape, place, loan, span) }
+      return l.isLocal ? self.push(kind, place, loan, span) : .Ok(true)
+    }
+    const from = loan - self.r.loanCount
+    const u = self.r.universals.asSlice()[from]
+    if (try self.r.lasts(from, lifetime)) {
+      const isResult = kind == BorrowDiagKind.DanglingReturn || kind == BorrowDiagKind.DanglingError
+      if (isResult && u.capture != NONE && u.at == 0) { _ = try self.r.nested.giveBack(u.capture) }
+      return .Ok(true)
+    }
+    if (self.r.canLink(lifetime, from)) {
+      const isResult = kind == BorrowDiagKind.DanglingReturn || kind == BorrowDiagKind.DanglingError
+      if (isResult && u.capture != NONE && u.at == 0) { _ = try self.r.nested.giveBack(u.capture) }
+      return self.r.link(lifetime, from, false)
+    }
+    // What a closure gets as an argument may end with the call.
+    const isKept = kind == BorrowDiagKind.StoreEscapingLoan && self.r.universals.asSlice()[lifetime].capture != NONE
+    return self.push(isKept ? BorrowDiagKind.StoreEscapingLoan : BorrowDiagKind.LifetimeMismatch, place, loan, span)
+  }
+
+  /// `outlives` for all loans of the class `c`. Lifetimes of the caller are not reported besides a local.
+  fn checkClass(self: &mut Self, c: u32, lifetime: u32, kind: BorrowDiagKind) -> Result<bool, AllocError> {
+    if (!self.isActive.asSlice()[c]) { return .Ok(true) }
+    const span = self.span
+    var isFine = true
+    for (var k: usize = 0; k < self.words; k++) {
+      for (var m = self.rows.asSlice()[c * self.words + k]; m != 0; m &= m - 1) {
+        const loan = @cast<u32>(k * 64) + ctz64(m)
+        if (!isFine && loan >= self.r.loanCount) { return .Ok(true) }
+        if (!try self.outlives(loan, lifetime, kind, NO_PLACE, span)) { isFine = false }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Checks at an exit what the caller sees again.
+  fn checkCells(self: &mut Self) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < self.r.cells.len(); i++) {
+      const cell = self.r.cells.asSlice()[i]
+      const c = self.classOf.asSlice()[cell.a]
+      if (self.isFixed.asSlice()[c] || !self.isActive.asSlice()[c]) { continue }
+      for (var k: usize = 0; k < self.words; k++) {
+        for (var m = self.rows.asSlice()[c * self.words + k]; m != 0; m &= m - 1) {
+          const loan = @cast<u32>(k * 64) + ctz64(m)
+          if (loan == self.r.loanCount + cell.b) { continue }
+          var span = self.span
+          var place = NO_PLACE
+          const all = self.stores.asSlice()
+          for (var s: usize = 0; s < all.len; s++) {
+            if (all[s].loan != loan || self.classOf.asSlice()[all[s].region] != c) { continue }
+            span = all[s].span
+            place = all[s].place
+            break
+          }
+          _ = try self.outlives(loan, cell.b, BorrowDiagKind.StoreEscapingLoan, place, span)
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  // =============================================================================================
+  // Operations
+  // =============================================================================================
+  fn checkOp(self: &mut Self, op: &BorrowOp) -> Result<bool, AllocError> {
+    match op.kind {
+      BorrowOpKind.Read => { return self.check(op.srcPlace, true, BorrowDiagKind.ReadWhileMutBorrowed) },
+      BorrowOpKind.Write | BorrowOpKind.StoreOutParam => { return self.check(op.dstPlace, false, BorrowDiagKind.AssignWhileBorrowed) },
+      BorrowOpKind.Move => {
+        if (op.srcPlace == NO_PLACE) { return .Ok(true) }
+        const isCopy = self.cfg.places.asSlice()[op.srcPlace].isCopy
+        return self.check(op.srcPlace, isCopy, isCopy ? BorrowDiagKind.ReadWhileMutBorrowed : BorrowDiagKind.MoveWhileBorrowed)
+      },
+      BorrowOpKind.BorrowShared => { return self.check(op.srcPlace, true, BorrowDiagKind.BorrowWhileMutBorrowed) },
+      BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => { return self.check(op.srcPlace, false, BorrowDiagKind.MutBorrowWhileBorrowed) },
+      BorrowOpKind.StorageDead => { return self.check(op.srcPlace, false, BorrowDiagKind.DropWhileBorrowed) },
+      BorrowOpKind.ReborrowShared | BorrowOpKind.ReborrowMut => {
+        const place = self.loan(op.loanId).place
+        const isMut = op.kind == BorrowOpKind.ReborrowMut
+        const source = self.cfg.places.asSlice()[op.srcPlace].rootLocal
+        const loan = self.conflicting(place, !isMut, NONE, self.isReadLater(source) ? NO_PLACE : source)
+        if (loan == NONE) { return .Ok(true) }
+        return self.reportConflict(isMut ? BorrowDiagKind.MutBorrowWhileBorrowed : BorrowDiagKind.BorrowWhileMutBorrowed, place, loan)
+      },
+      BorrowOpKind.Call => {
+        if (op.info == 0) { return .Ok(true) }
+        const reserved = self.cfg.calls.asSlice()[op.info - 1].reserved
+        return reserved == NONE ? .Ok(true) : self.activate(self.cfg.callArgs.asSlice()[op.argsStart + reserved])
+      },
+      _ => {},
+    }
+    return .Ok(true)
+  }
+
+  fn isReadLater(self: &Self, root: u32) -> bool {
+    const v = self.r.views.asSlice()[root]
+    if (v.at == NONE) { return false }
+    const d = self.deathsAt.asSlice()[self.base[self.block] + self.op]
+    for (var i: u32 = 0; i < v.len; i++) {
+      const region = self.r.at(v, i) & ~EXCLUSIVE
+      if (region == UNKNOWN) { continue }
+      if (self.isPinned.asSlice()[self.classOf.asSlice()[region]]) { continue }
+      var ends = !self.live.asSlice()[region]
+      for (var k = d.at; k < d.at + d.len && !ends; k++) { ends = self.deaths.asSlice()[k] == region }
+      if (!ends) { return true }
+    }
+    return false
+  }
+
+  /// The two-phase loans in the reference `place` become exclusive.
+  fn activate(self: &mut Self, place: u32) -> Result<bool, AllocError> {
+    if (place == NO_PLACE) { return .Ok(true) }
+    const v = self.r.views.asSlice()[place]
+    if (v.at == NONE || v.len == 0 || (self.r.at(v, 0) & ~EXCLUSIVE) == UNKNOWN) { return .Ok(true) }
+    const c = self.classOf.asSlice()[self.r.at(v, 0) & ~EXCLUSIVE]
+    for (var k: usize = 0; k < self.words; k++) {
+      for (var m = self.rows.asSlice()[c * self.words + k]; m != 0; m &= m - 1) {
+        const l = @cast<u32>(k * 64) + ctz64(m)
+        if (l >= self.r.loanCount || self.loan(l).kind != LoanKind.TwoPhase) { continue }
+        const target = self.loan(l).place
+        const other = self.conflicting(target, false, l, NO_PLACE)
+        if (other != NONE) { _ = try self.reportConflict(BorrowDiagKind.MutBorrowWhileBorrowed, target, other) }
+        const activeRow = self.classes
+        _ = try self.add(activeRow, k, m & (~m + 1))
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// A loan through the old value of a reference says nothing about what it refers to now, as in
+  /// `cur = &mut *cur.next`.
+  fn redefine(self: &mut Self, op: &BorrowOp) {
+    if (op.dstPlace == NO_PLACE || op.kind == BorrowOpKind.StoreOutParam || op.kind == BorrowOpKind.Link) { return }
+    const places = self.cfg.places.asSlice()
+    const d = &places[op.dstPlace]
+    if (d.derefCount != 0) { return }
+    var l = self.heads.asSlice()[d.rootLocal]
+    if (l == NONE || self.cfg.findChild(op.dstPlace, ProjKind.Deref, 0) == NO_PLACE) { return }
+    while (l != NONE) {
+      const after = self.next.asSlice()[l]
+      var at = self.loan(l).place
+      while (at != NO_PLACE && !(places[at].projKind == ProjKind.Deref && places[at].parent == op.dstPlace)) { at = places[at].parent }
+      if (at != NO_PLACE) {
+        for (var i: usize = 0; i < self.active.len(); i++) {
+          const c = self.active.asSlice()[i]
+          if (c == self.classes || !self.holdsLoan(c, l)) { continue }
+          clearBit(self.rows.asMutSlice()[c * self.words..(c + 1) * self.words], l)
+          self.release(l)
+        }
+      }
+      l = after
+    }
+  }
+
+  /// A store through a reference that can only lead to one place replaces what that held.
+  fn replaceStored(self: &mut Self, op: &BorrowOp) {
+    const places = self.cfg.places.asSlice()
+    const d = &places[op.dstPlace]
+    if (d.projKind != ProjKind.Deref || d.isRawDeref || places[d.parent].projKind != ProjKind.Root) { return }
+    const r = self.r.views.asSlice()[d.parent]
+    const own = self.classOf.asSlice()[self.r.at(r, 0) & ~EXCLUSIVE]
+    var held = NONE
+    for (var k: usize = 0; k < self.words; k++) {
+      const m = self.rows.asSlice()[own * self.words + k]
+      if (m == 0) { continue }
+      if (held != NONE || (m & (m - 1)) != 0) { return }
+      held = @cast<u32>(k * 64) + ctz64(m)
+    }
+    if (held == NONE) { return }
+    if (held < self.r.loanCount) {
+      const place = self.loan(held).place
+      if (place == NO_PLACE || places[place].projKind != ProjKind.Root) { return }
+    }
+    const v = self.r.views.asSlice()[op.dstPlace]
+    const flows = self.r.flows.asSlice()[self.r.steps.asSlice()[self.base[self.block] + self.op].flows..self.r.steps.asSlice()[self.base[self.block] + self.op + 1].flows]
+    for (var i: u32 = 0; i < v.len; i++) {
+      const region = self.r.at(v, i) & ~EXCLUSIVE
+      if (region == UNKNOWN) { continue }
+      const c = self.classOf.asSlice()[region]
+      if (self.stored.asSlice()[c] != 1 || self.isFixed.asSlice()[c]) { continue }
+      var isSource = false
+      for (var k: usize = 0; k < flows.len && !isSource; k++) {
+        isSource = (flows[k].from & IS_LOAN) == 0 && self.classOf.asSlice()[flows[k].from] == c
+      }
+      if (!isSource) { self.clear(c) }
+    }
+  }
+
+  fn addFlow(self: &mut Self, f: Flow, op: &BorrowOp) -> Result<bool, AllocError> {
+    const region = f.to & ~LASTING
+    const to = self.classOf.asSlice()[region]
+    if (!self.isKept(to)) { return .Ok(true) }
+    if ((f.from & IS_LOAN) != 0) { return self.receive(to, region, f.from & ~IS_LOAN, op) }
+    const from = self.classOf.asSlice()[f.from]
+    if (from == to) { return .Ok(true) }
+    const isSeen = self.lifetime.asSlice()[to] != 0
+    for (var k: usize = 0; k < self.words; k++) {
+      var bits = self.rows.asSlice()[from * self.words + k]
+      if ((f.to & LASTING) != 0) { bits &= ~self.ending.asSlice()[k] }
+      if (bits == 0) { continue }
+      if (isSeen) {
+        for (var m = bits & ~self.rows.asSlice()[to * self.words + k]; m != 0; m &= m - 1) {
+          _ = try self.receive(to, region, @cast<u32>(k * 64) + ctz64(m), op)
+        }
+      } else { _ = try self.add(to, k, bits) }
+    }
+    return .Ok(true)
+  }
+
+  /// Adds `loan` to a class. What the caller can see is noted, or checked now.
+  fn receive(self: &mut Self, c: u32, region: u32, loan: u32, op: &BorrowOp) -> Result<bool, AllocError> {
+    const lifetime = self.lifetime.asSlice()[c]
+    if (lifetime != 0) {
+      const place = op.srcPlace
+      try self.stores.push(Store {
+        .region = region, .loan = loan, .place = place, .span = self.span, .block = self.block, .op = self.op
+      })
+      if (self.isFixed.asSlice()[c] && !(lifetime == HIDDEN + 1 && op.kind == BorrowOpKind.Call && self.cfg.calls.asSlice()[op.info - 1].kind == CallKind.Effect)) {
+        _ = try self.outlives(loan, lifetime - 1, BorrowDiagKind.StoreEscapingLoan, place, self.span)
+        if (lifetime == STATIC + 1) { return .Ok(true) }
+      }
+    }
+    return self.add(c, loan >> 6, 1u64 << @cast<u64>(loan & 63))
+  }
+
+  fn run(self: &mut Self, op: &BorrowOp, flat: u32) -> Result<bool, AllocError> {
+    self.span = op.span
+    _ = try self.checkOp(op)
+    self.redefine(op)
+    const step = self.r.steps.asSlice()[flat]
+    const after = self.r.steps.asSlice()[flat + 1]
+    for (var d = step.defs; d < after.defs; d++) {
+      const region = self.r.defs.asSlice()[d]
+      self.revive(region)
+    }
+    if (op.loanId != NO_LOAN && self.loan(op.loanId).kind == LoanKind.TwoPhase) {
+      clearBit(self.rows.asMutSlice()[self.classes * self.words..(self.classes + 1) * self.words], op.loanId)
+    }
+    if (op.kind == BorrowOpKind.StoreOutParam && op.dstPlace != NO_PLACE && op.srcPlace != NO_PLACE) { self.replaceStored(op) }
+    // One flow of an operation can lead on to another.
+    for (var again = true; again;) {
+      self.changed = false
+      for (var f = step.flows; f < after.flows; f++) {
+        const flow = self.r.flows.asSlice()[f]
+        _ = try self.addFlow(flow, op)
+      }
+      again = self.changed && after.flows - step.flows > 1
+    }
+    for (var b = step.bounds; b < after.bounds; b++) {
+      const bound = self.r.bounds.asSlice()[b]
+      const c = self.classOf.asSlice()[bound.region]
+      _ = try self.checkClass(c, bound.lifetime, bound.kind)
+    }
+    const d = self.deathsAt.asSlice()[flat]
+    for (var i = d.at; i < d.at + d.len; i++) {
+      const region = self.deaths.asSlice()[i]
+      self.end(region)
+    }
+    return .Ok(true)
+  }
+
+  // =============================================================================================
+  // Blocks
+  // =============================================================================================
+  fn load(self: &mut Self, b: u32) -> Result<bool, AllocError> {
+    const w = self.liveWords
+    for (var k: usize = 0; k < w; k++) {
+      for (var m = self.liveIn.asSlice()[b * w + k]; m != 0; m &= m - 1) {
+        const region = self.crossing.asSlice()[k * 64 + ctz64(m)]
+        self.revive(region)
+      }
+    }
+    if (b == self.cfg.entryBlock) {
+      for (var i: usize = 0; i < self.r.cells.len(); i++) {
+        const cell = self.r.cells.asSlice()[i]
+        if (cell.b != STATIC) { _ = try self.seed(cell.a, cell.b) }
+      }
+    }
+    const preds = self.cfg.blocks.asSlice()[b].preds.asSlice()
+    for (var p: usize = 0; p < preds.len; p++) {
+      const out = self.outs.asSlice()[preds[p]]
+      for (var i = out.at; i < out.at + out.len; i++) {
+        const word = self.outWords.asSlice()[i]
+        if (word.row == self.classes || self.isKept(word.row)) { _ = try self.add(word.row, word.at, word.bits) }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn seed(self: &mut Self, region: u32, lifetime: u32) -> Result<bool, AllocError> {
+    const loan = self.r.loanCount + lifetime
+    const c = self.classOf.asSlice()[region]
+    return self.add(c, loan >> 6, 1u64 << @cast<u64>(loan & 63))
+  }
+
+  /// The number of loans in all rows.
+  fn total(self: &Self) -> u32 {
+    var sum: u32 = 0
+    const active = self.active.asSlice()
+    for (var i: usize = 0; i < active.len; i++) {
+      for (var k: usize = 0; k < self.words; k++) { sum += @popcount(self.rows.asSlice()[active[i] * self.words + k]) }
+    }
+    return sum
+  }
+
+  fn save(self: &mut Self, b: u32) -> Result<bool, AllocError> {
+    const start = @cast<u32>(self.outWords.len())
+    for (var i: usize = 0; i < self.active.len(); i++) {
+      const c = self.active.asSlice()[i]
+      for (var k: usize = 0; k < self.words; k++) {
+        const bits = self.rows.asSlice()[c * self.words + k]
+        if (bits != 0) { try self.outWords.push(Word { .row = c, .at = @cast<u32>(k), .bits = bits }) }
+      }
+    }
+    self.outs.asMutSlice()[b] = Range { .at = start, .len = @cast<u32>(self.outWords.len()) - start }
+    return .Ok(true)
+  }
+
+  fn reset(self: &mut Self, b: u32) {
+    const w = self.liveWords
+    for (var i: usize = 0; i < self.active.len(); i++) {
+      const c = self.active.asSlice()[i]
+      self.clear(c)
+      self.isActive.asMutSlice()[c] = false
+    }
+    self.active.truncate(0)
+    for (var k: usize = 0; k < w; k++) {
+      for (var m = self.liveOut.asSlice()[b * w + k]; m != 0; m &= m - 1) {
+        const region = self.crossing.asSlice()[k * 64 + ctz64(m)]
+        if (self.live.asSlice()[region]) {
+          self.live.asMutSlice()[region] = false
+          self.liveCount.asMutSlice()[self.classOf.asSlice()[region]] -= 1
+        }
+      }
+    }
+  }
+
+  fn solve(self: &mut Self) -> Result<bool, AllocError> {
+    const blocks = self.cfg.blocks.asSlice()
+    // By block the loans at its start and its end when it ran last, plus one.
+    var atStart = try Vec<u32>.zeroed(self.alloc, blocks.len)
+    var atEnd = try Vec<u32>.zeroed(self.alloc, blocks.len)
+    var isDue = try Vec<bool>.zeroed(self.alloc, blocks.len)
+    self.outs = try filled<Range>(self.alloc, blocks.len, { 0, 0 })
+    if (self.rpo.len > 0) { isDue.asMutSlice()[self.rpo[0]] = true }
+    for (var again = true; again;) {
+      again = false
+      for (var i: usize = 0; i < self.rpo.len; i++) {
+        const b = self.rpo[i]
+        if (!isDue.asSlice()[b]) { continue }
+        isDue.asMutSlice()[b] = false
+        self.block = b
+        _ = try self.load(b)
+        const count = self.total() + 1
+        if (count == atStart.asSlice()[b]) {
+          // Nothing new came in. What is live here dies unseen.
+          self.dropEntry(b)
+          continue
+        }
+        atStart.asMutSlice()[b] = count
+        const ops = blocks[b].ops.asSlice()
+        for (var o: u32 = 0; o < ops.len; o++) {
+          self.op = o
+          const flat = self.base[b] + o
+          _ = try self.run(&ops[o], flat)
+        }
+        if (blocks[b].isExit) { _ = try self.checkCells() }
+        const out = self.total() + 1
+        if (out != atEnd.asSlice()[b]) {
+          atEnd.asMutSlice()[b] = out
+          _ = try self.save(b)
+          const succs = blocks[b].succs.asSlice()
+          for (var s: usize = 0; s < succs.len; s++) {
+            isDue.asMutSlice()[succs[s]] = true
+            again = true
+          }
+        }
+        self.reset(b)
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn dropEntry(self: &mut Self, b: u32) {
+    const w = self.liveWords
+    for (var k: usize = 0; k < w; k++) {
+      for (var m = self.liveIn.asSlice()[b * w + k]; m != 0; m &= m - 1) {
+        const region = self.crossing.asSlice()[k * 64 + ctz64(m)]
+        self.end(region)
+      }
+    }
+    for (var i: usize = 0; i < self.active.len(); i++) {
+      const c = self.active.asSlice()[i]
+      self.clear(c)
+      self.isActive.asMutSlice()[c] = false
+    }
+    self.active.truncate(0)
+  }
+}
+
+fn solveRegions<'a>(a: AllocRef, r: &mut Regions<'a>, rpo: &[u32], base: &[u32]) -> Result<bool, AllocError> {
+  const count = r.parent.len()
+  var classOf = try Vec<u32>.zeroed(a, count)
+  var number = try Vec<u32>.zeroed(a, count)
+  var lifetime = Vec<u32>.new(a)
+  var isFixed = Vec<bool>.new(a)
+  var isPinned = Vec<bool>.new(a)
+  var stored = Vec<u32>.new(a)
+  for (var i: u32 = 0; i < count; i++) {
+    const root = r.find(i)
+    if (number.asSlice()[root] == 0) {
+      const l = r.lifetime.asSlice()[root]
+      try lifetime.push(l)
+      try isFixed.push(l != 0 && (l == HIDDEN + 1 || r.isFixed.asSlice()[root]))
+      try isPinned.push(false)
+      try stored.push(0)
+      number.asMutSlice()[root] = @cast<u32>(lifetime.len())
+    }
+    const c = number.asSlice()[root] - 1
+    classOf.asMutSlice()[i] = c
+    if (r.isStorage.asSlice()[i]) { stored.asMutSlice()[c] += 1 }
+  }
+  for (var i: usize = 0; i < r.cells.len(); i++) { isPinned.asMutSlice()[classOf.asSlice()[r.cells.asSlice()[i].a]] = true }
+  isPinned.asMutSlice()[classOf.asSlice()[STATIC]] = true
+  const classes = @cast<u32>(lifetime.len())
+  const loans: usize = r.loanCount
+  const words = (loans + r.universals.len() + 63) / 64
+  const cfg = r.cfg
+  var ending = try Vec<u64>.zeroed(a, words)
+  for (var i: u32 = 0; i < loans; i++) {
+    if (cfg.loans.asSlice()[i].endsWithCall || cfg.loans.asSlice()[i].isStackEnv) { setBit(ending.asMutSlice(), i) }
+  }
+  var s = Solver {
+    .alloc = a, .r = r, .cfg = cfg, .rpo = rpo, .base = base, .classOf = classOf, .classes = classes, .lifetime = lifetime,
+    .isFixed = isFixed, .isPinned = isPinned, .stored = stored, .words = words, .rows = try Vec<u64>.zeroed(a, (classes + 1) * words),
+    .ending = ending, .isActive = try Vec<bool>.zeroed(a, classes + 1), .active = Vec<u32>.new(a), .live = try Vec<bool>.zeroed(a, count),
+    .liveCount = try Vec<u32>.zeroed(a, classes + 1), .holders = try Vec<u32>.zeroed(a, loans), .next = try Vec<u32>.zeroed(a, loans),
+    .prev = try Vec<u32>.zeroed(a, loans), .heads = try filled<u32>(a, cfg.places.len(), NONE), .crossing = Vec<u32>.new(a), .liveIn = Vec<u64>.new(a), .liveOut = Vec<u64>.new(a),
+    .liveWords = 0, .deaths = Vec<u32>.new(a), .deathsAt = Vec<Range>.new(a), .outs = Vec<Range>.new(a), .outWords = Vec<Word>.new(a),
+    .stores = Vec<Store>.new(a), .block = 0, .op = 0, .span = Span.empty(), .changed = false,
+  }
+  _ = try s.findCrossing()
+  _ = try s.findDeaths()
+  return s.solve()
+}
+
+/// Checks the borrows of a body, and tells in `nested` what the body around it has to know.
+pub fn checkRegions(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  types: &TypeArena,
+  facts: &mut TypeFacts,
+  p1: &Pass1Output,
+  rpo: &[u32],
+  findings: &mut Vec<BorrowFinding>,
+  nested: &mut NestedLoans,
+) -> Result<bool, AllocError> {
+  const placeCount = cfg.places.len()
+  var r = Regions {
+    .alloc = a, .cfg = cfg, .types = types, .facts = facts, .parent = Vec<u32>.new(a), .lifetime = Vec<u32>.new(a),
+    .isStorage = Vec<bool>.new(a), .isFixed = Vec<bool>.new(a), .universals = Vec<Universal>.new(a), .outlives = Vec<Pair>.new(a),
+    .views = try filled<Range>(a, placeCount, { NONE, 0 }), .types_ = try filled<TypeId>(a, placeCount, TypeId.invalid()), .owners = try filled<TypeId>(a, placeCount, TypeId.invalid()),
+    .list = Vec<u32>.new(a), .inputOf = try Vec<u32>.zeroed(a, placeCount), .entries = Vec<Range>.new(a), .entryIds = Vec<u32>.new(a),
+    .flows = Vec<Flow>.new(a), .uses = Vec<u32>.new(a), .defs = Vec<u32>.new(a), .bounds = Vec<Bound>.new(a),
+    .agreements = Vec<Agreement>.new(a), .steps = Vec<Step>.new(a), .cells = Vec<Pair>.new(a), .resultIds = Vec<u32>.new(a),
+    .errorIds = Vec<u32>.new(a), .elidedOwn = NONE, .elidedBehind = NONE, .arguments = Vec<Argument>.new(a),
+    .loanCount = @cast<u32>(cfg.loans.len()), .block = 0, .op = 0, .span = Span.empty(), .findings = findings, .nested = nested,
+  }
+  _ = try r.enter()
+  var base = try Vec<u32>.zeroed(a, cfg.blocks.len())
+  const flat = p1.blockOpBase.asSlice()
+  const drops = p1.dropOpActive.asSlice()
+  const places = cfg.places.asSlice()
+  for (var i: usize = 0; i < rpo.len; i++) {
+    const b = rpo[i]
+    base.asMutSlice()[b] = @cast<u32>(r.steps.len())
+    r.block = b
+    const ops = cfg.blocks.asSlice()[b].ops.asSlice()
+    for (var o: usize = 0; o < ops.len; o++) {
+      r.op = @cast<u32>(o)
+      try r.steps.push(Step {
+        .flows = @cast<u32>(r.flows.len()), .uses = @cast<u32>(r.uses.len()), .defs = @cast<u32>(r.defs.len()), .bounds = @cast<u32>(r.bounds.len())
+      })
+      const at = flat[b] + o
+      const readsAtEnd = ops[o].kind == BorrowOpKind.StorageDead && ops[o].srcPlace != NO_PLACE && at < drops.len && drops[at]
+      && !places[places[ops[o].srcPlace].rootLocal].dropIgnoresLoans
+      _ = try r.step(&ops[o], readsAtEnd)
+    }
+  }
+  try r.steps.push(Step {
+    .flows = @cast<u32>(r.flows.len()), .uses = @cast<u32>(r.uses.len()), .defs = @cast<u32>(r.defs.len()), .bounds = @cast<u32>(r.bounds.len())
+  })
+  // All regions that are one are known now.
+  for (var i: usize = 0; i < r.agreements.len(); i++) {
+    const g = r.agreements.asSlice()[i]
+    const lifetime = r.lifetime.asSlice()[r.find(g.region)]
+    if (lifetime == 0) { continue }
+    r.span = g.span
+    r.block = g.block
+    r.op = g.op
+    _ = try r.agree(lifetime - 1, g.lifetime)
+  }
+  return solveRegions(a, &mut r, rpo, base.asSlice())
+}
+
+/// Whether a borrow in the body can break a rule.
+fn needsRegions(cfg: &BorrowCfg, types: &TypeArena, facts: &mut TypeFacts) -> Result<bool, AllocError> {
+  if (!cfg.loans.isEmpty()) { return .Ok(true) }
+  const inputs = cfg.inputs.asSlice()
+  for (var i: usize = 0; i < inputs.len; i++) {
+    if (inputs[i].isCapture || (try facts.of(types, inputs[i].ty)).len != 0) { return .Ok(true) }
+  }
+  return .Ok(false)
+}
+
+/// Checks the initialization, the moves and the borrows of a body, and plans its drops.
+pub fn solveBorrowCfg(
+  a: AllocRef, cfg: &mut BorrowCfg, types: &TypeArena, facts: &mut TypeFacts, nested: &mut NestedLoans, traceEnabled: bool,
+) -> Result<BorrowCheckResult, AllocError> {
+  const t0 = traceEnabled ? Instant.now() : Instant { .ns = 0 }
+  const meta = try prepareSolvedMeta(a, &*cfg)
+  var findings = Vec<BorrowFinding>.new(a)
+  try findings.pushSlice(cfg.earlyFindings.asSlice())
+  var dropFlagPlaces = Vec<u32>.new(a)
+  var p1 = meta.nPlaces <= 64 ? try runPass1Single(a, &*cfg, &meta, &mut findings, &mut dropFlagPlaces)
+  : try runPass1Multi(a, &*cfg, &meta, &mut findings, &mut dropFlagPlaces)
+  if (try needsRegions(&*cfg, types, facts)) {
+    _ = try checkRegions(a, &*cfg, types, facts, &p1, meta.rpo.asSlice(), &mut findings, nested)
+  }
+  const numBlocks = cfg.blocks.len()
+  var elNs: u64 = 0
+  if (traceEnabled) {
+    const t1 = Instant.now()
+    elNs = elapsedNs(&t0, &t1)
+  }
+  return .Ok(BorrowCheckResult {
+    .findings = findings,
+    .dropFlagPlaces = dropFlagPlaces,
+    .dropPlan = replace(&mut p1.dropPlan, DropPlan.empty(a)),
+    .lambdas = Vec<NestedUse>.new(a),
+    .thunks = Vec<NestedUse>.new(a),
+    .skippedTrivial = false,
+    .numBlocks = @cast<u32>(numBlocks),
+    .numOps = @cast<u32>(p1.blockOpBase.asSlice()[numBlocks]),
+    .numPlaces = @cast<u32>(meta.nPlaces),
+    .numLoans = @cast<u32>(cfg.loans.len()),
+    .elapsedNs = elNs,
+  })
+}
