@@ -1,6 +1,6 @@
 # Command lines
 
-Build one `CliSpec<T>` at compile time and use it for parsing, help text and shell completion. See [the typed example](../../examples/cli_app/main.silk) for long options, short names, default values, positional arguments and errors.
+Build one `CliSpec<T>` at compile time and use it for parsing, help text and shell completion. See [the typed example](../../examples/cli_app/main.silk) for long options, short names, default values, positional arguments and errors. Text points into the arguments, so the struct names its lifetime: `struct Args<'a> { file: str<'a> }`.
 
 The option names are hashed and the defaults are laid out during compilation. Parsing copies the defaults and spends one lookup per option, whatever the number of options, and it does not allocate. A spec holds up to 256 options. A default that does not parse as the type of its field is a compile error.
 
