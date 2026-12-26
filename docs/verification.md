@@ -120,9 +120,9 @@ A constant index outside a fixed array is an error in every build (`V0102`). A p
 
 - every index and range of a slice or an array is in bounds
 - no division by zero, and no signed minimum divided by -1
-- no failed assertion, `panic.die`, `@trap()` or `@unreachable()`, and no `switch` that ends a function without a case for the value
+- no failed assertion, `panic.die`, `@trap()` or `@unreachable()`, no `Type.payload` of another variant than the value has, and no `switch` that ends a function without a case for the value
 - no use of null, also not as a function that is called
-- no use of an array element that nothing has written, where some bytes are no value of its type, as for a `bool`, a reference or a function pointer. The borrow checker does not follow which elements are written, so an ordinary build does not find these reads
+- no use of an array element that nothing has written, where some bytes are no value of its type, as for a `bool`, a reference or a function pointer. The borrow checker asks for a first value of the whole array (`V0069`), so only `unsafe` code can read such an element
 - no use of a local after its block has ended, also where the borrow checker missed it
 - every call keeps the `requires` of the function it calls
 
@@ -191,7 +191,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it
 - addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
-A plain `enum`, one without payloads, may hold any value of its integer type. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag. A contract about its number can fail with a value that has no name. So can one of a function that ends in a `switch` with a case for every name and no `default`: the program traps there for any other value. A `match` takes its last arm then.
+For a proof, a plain `enum`, one without payloads, may hold any value of its integer type, although only `unsafe` code can make one that has no name. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag. A contract about its number can fail with a value that has no name. So can one of a function that ends in a `switch` with a case for every name and no `default`: the program traps there for any other value. A `match` takes its last arm then.
 
 ## Calls
 

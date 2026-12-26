@@ -26,7 +26,7 @@ fn measure(rec: &mut Recorder) -> Result<bool, TraceError> {
 
 fn main() -> i32 {
   var sys = makeSystemAllocator()
-  var a = AllocRef.from(&mut sys)
+  var a = sys.allocRef()
   var rec = Recorder.new(a)
   match measure(&mut rec) {
     .Err(_) => { return 1 },

@@ -9,7 +9,7 @@ import std.io
 
 fn main() -> i32 {
   var sys = SystemAllocator.new()
-  var a = sys.syncAllocRef().asAllocRef()
+  var a = sys.allocRef()
   var files = match glob.scan(a, ".", "stdlib/**/*.{silk,md}", glob.Options.defaults()) {
     .Ok(list) => list,
     .Err(_) => { return 1 },

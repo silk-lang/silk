@@ -1,11 +1,16 @@
 // Process environment variables, executable path, host identity, and monotonic timing (`std.env`).
 import std.mem.layout { AllocError }
-import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.allocator { AllocRef, allocRawArray, allocRawArrayZeroed, freeRawArray }
+import std.mem.system { SystemAllocator }
+import std.sync.atomic { Ordering, fence }
+import std.sync.locks { RawMutex }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.os.env as os_env
 import std.os.fs as os_fs
 import std.testing.observe as observe
+test import std.sync.atomic { AtomicBool }
+test import std.thread as thread
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -52,31 +57,113 @@ fn containsByte(s: str, needle: u8) -> bool {
   return false
 }
 
+// Other threads may read the environment at any time, also C code that takes no lock (`getaddrinfo` calls
+// `getenv`). So nothing that `environ` has ever led to is freed or moved, and each change is one store.
+static _lock: RawMutex
+// The last list from `growList`, and its places.
+static _list: **const u8 = nullptr
+static _places: usize = 0
+
+static if (Target.os != TargetOs.Windows) {
+  /// Whether `entry` is `name=..`.
+  unsafe fn isVar(entry: *const u8, name: str) -> bool {
+    for (var i: usize = 0; i < name.len; i++) { if (*(entry + i) != name[i]) { return false } }
+    return *(entry + name.len) == '='
+  }
+
+  /// Makes a copy of the first `count` places of `from` the environment, without `skip` and with room for more.
+  unsafe fn growList(from: **const u8, count: usize, skip: str) -> Result<usize, AllocError> {
+    const places = count * 2 + 16
+    const list = try allocRawArrayZeroed<*const u8>(SystemAllocator.new().allocRef(), places)
+    var used: usize = 0
+    for (var i: usize = 0; i < count; i++) {
+      if (skip.len > 0 && isVar(*(from + i), skip)) { continue }
+      *(list + used) = *(from + i)
+      used++
+    }
+    _list = list
+    _places = places
+    fence(Ordering.Release)
+    os_env.setEnvironPtr(list)
+    return .Ok(used)
+  }
+
+  /// Sets the variable to `value`, or removes it. What stays in the environment is not from the allocator.
+  unsafe fn change(_: AllocRef, name: str, value: Option<str>) -> Result<bool, AllocError> {
+    var list = os_env.environPtr()
+    var count: usize = 0
+    var at: Option<usize> = .None
+    var isOnce = true
+    while (list != nullptr && *(list + count) != nullptr) {
+      if (isVar(*(list + count), name)) {
+        match at { .Some(_) => { isOnce = false }, .None => { at = .Some(count) } }
+      }
+      count++
+    }
+    match value {
+      .None => {
+        const first = match at { .Some(i) => i, .None => { return .Ok(true) } }
+        if (isOnce && first + 1 == count) { *(list + first) = nullptr } else { _ = try growList(list, count, name) }
+      },
+      .Some(text) => {
+        if let .Some(i) = at {
+          const old = *(list + i) + name.len + 1
+          const same: str = { .ptr = old, .len = os_env.strlen(old) }
+          if (same == text) { return .Ok(true) }
+        }
+        const entry = try allocRawArrayZeroed<u8>(SystemAllocator.new().allocRef(), name.len + text.len + 2)
+        _ = @memcpy(@cast<*void>(entry), @cast<*const void>(name.ptr), name.len)
+        *(entry + name.len) = '='
+        _ = @memcpy(@cast<*void>(entry + name.len + 1), @cast<*const void>(text.ptr), text.len)
+        const place = match at {
+          .Some(i) => i,
+          .None => list == _list && count + 2 <= _places ? count : (try growList(list, count, "")),
+        }
+        fence(Ordering.Release)
+        *(os_env.environPtr() + place) = @cast<*const u8>(entry)
+      },
+    }
+    return .Ok(true)
+  }
+} else {
+  unsafe fn change(a: AllocRef, name: str, value: Option<str>) -> Result<bool, AllocError> {
+    var key = try ByteBuf.fromStr(a, name)
+    match value {
+      .None => { return .Ok(os_env.unsetenv(try key.asCStr()) == 0) },
+      .Some(text) => {
+        var buf = try ByteBuf.fromStr(a, text)
+        return .Ok(os_env.setenv(try key.asCStr(), try buf.asCStr(), 1) == 0)
+      },
+    }
+  }
+}
+
 pub fn get(a: AllocRef, name: str) -> Result<Option<ByteBuf>, AllocError> {
   observe.note(observe.NOTE_ENV_VAR, name)
   var keyBuf = try ByteBuf.fromStr(a, name)
   var cname = try keyBuf.asCStr()
-  var raw = unsafe { os_env.getenv(cname) }
-  if (raw == nullptr) {
-    return .Ok(.None)
+  return unsafe {
+    _lock.lock()
+    const raw = os_env.getenv(cname)
+    const text: str<'static> = { .ptr = raw, .len = raw == nullptr ? 0 : os_env.strlen(raw) }
+    _lock.unlock()
+    raw == nullptr ? .Ok(.None) : .Ok(.Some(try ByteBuf.fromStr(a, text)))
   }
-  var n = unsafe { os_env.strlen(raw) }
-  var valSlice: &[u8] = { .ptr = raw, .len = n }
-  var out = try ByteBuf.fromSlice(a, valSlice)
-  return .Ok(.Some(out))
 }
 
+/// Sets the variable for this process and the ones that it starts. C code in other threads can read the
+/// environment meanwhile, but must not change it. The old value is not freed.
 pub fn setVar(a: AllocRef, name: str, val: str) -> Result<bool, AllocError> {
   observe.mark(observe.TAINT_HOST)
   if (name.len == 0 || containsByte(name, '=') || containsByte(name, 0) || containsByte(val, 0)) {
     return .Ok(false)
   }
-  var keyBuf = try ByteBuf.fromStr(a, name)
-  var cname = try keyBuf.asCStr()
-  var valBuf = try ByteBuf.fromStr(a, val)
-  var cval = try valBuf.asCStr()
-  var rc = unsafe { os_env.setenv(cname, cval, 1) }
-  return .Ok(rc == 0)
+  return unsafe {
+    _lock.lock()
+    const done = change(a, name, .Some(val))
+    _lock.unlock()
+    done
+  }
 }
 
 pub fn unsetVar(a: AllocRef, name: str) -> Result<bool, AllocError> {
@@ -84,46 +171,38 @@ pub fn unsetVar(a: AllocRef, name: str) -> Result<bool, AllocError> {
   if (name.len == 0 || containsByte(name, '=') || containsByte(name, 0)) {
     return .Ok(false)
   }
-  var keyBuf = try ByteBuf.fromStr(a, name)
-  var cname = try keyBuf.asCStr()
-  var rc = unsafe { os_env.unsetenv(cname) }
-  return .Ok(rc == 0)
+  return unsafe {
+    _lock.lock()
+    const done = change(a, name, .None)
+    _lock.unlock()
+    done
+  }
+}
+
+unsafe fn readVars(a: AllocRef, envp: **const u8) -> Result<Vec<EnvEntry>, AllocError> {
+  var out = Vec<EnvEntry>.new(a)
+  for (var i: usize = 0; envp != nullptr && *(envp + i) != nullptr; i++) {
+    const raw = *(envp + i)
+    const n = os_env.strlen(raw)
+    const entry: &[u8] = { .ptr = raw, .len = n }
+    var end: usize = 0
+    while (end < n && entry[end] != '=') { end++ }
+    try out.push({
+      .key = try ByteBuf.fromSlice(a, entry[0..end]),
+      .value = end < n ? (try ByteBuf.fromSlice(a, entry[(end + 1)..n])) : ByteBuf.new(a),
+    })
+  }
+  return .Ok(out)
 }
 
 pub fn listVars(a: AllocRef) -> Result<Vec<EnvEntry>, AllocError> {
   observe.mark(observe.TAINT_HOST)
-  var out = Vec<EnvEntry>.new(a)
-  var envp = unsafe { os_env.environPtr() }
-  if (envp == nullptr) {
-    return .Ok(out)
+  return unsafe {
+    _lock.lock()
+    const out = readVars(a, os_env.environPtr())
+    _lock.unlock()
+    out
   }
-  var i: usize = 0
-  while (true) {
-    var raw = unsafe { *(envp + i) }
-    if (raw == nullptr) {
-      break
-    }
-    var n = unsafe { os_env.strlen(raw) }
-    var entrySlice: &[u8] = { .ptr = raw, .len = n }
-    var eqIdx: usize = 0
-    var foundEq = false
-    while (eqIdx < n) {
-      if (entrySlice[eqIdx] == '=') {
-        foundEq = true
-        break
-      }
-      eqIdx = eqIdx + 1
-    }
-    var keyBuf = try ByteBuf.fromSlice(a, foundEq ? entrySlice[0..eqIdx] : entrySlice)
-    var valBuf = foundEq ? (try ByteBuf.fromSlice(a, entrySlice[(eqIdx + 1)..n])) : ByteBuf.new(a)
-    var entry: EnvEntry = {
-      .key = keyBuf,
-      .value = valBuf,
-    }
-    try out.push(entry)
-    i = i + 1
-  }
-  return .Ok(out)
 }
 
 pub fn currentExe(a: AllocRef) -> Result<ByteBuf, AllocError> {
@@ -141,7 +220,10 @@ pub fn currentExe(a: AllocRef) -> Result<ByteBuf, AllocError> {
         return .Ok(ByteBuf.new(a))
       }
       if (@cast<usize>(n2) < cap) {
-        var sl2: &[u8] = { .ptr = @cast<*const u8>(raw), .len = @cast<usize>(n2) }
+        var sl2: &[u8] = unsafe {
+          const part: &[u8] = { .ptr = @cast<*const u8>(raw), .len = @cast<usize>(n2) }
+          part
+        }
         var res = ByteBuf.fromSlice(a, sl2)
         unsafe { freeRawArray<u8>(a, raw, cap) }
         return res
@@ -156,7 +238,7 @@ pub fn currentExe(a: AllocRef) -> Result<ByteBuf, AllocError> {
     var rc = unsafe { os_env._NSGetExecutablePath(&mut stackBuf[0], &mut cap32) }
     if (rc == 0) {
       var n = unsafe { os_env.strlen(@cast<*const u8>(&stackBuf[0])) }
-      var sl: &[u8] = { .ptr = @cast<*const u8>(&stackBuf[0]), .len = n }
+      var sl: &[u8] = stackBuf[..n]
       return ByteBuf.fromSlice(a, sl)
     }
     if (cap32 == 0) {
@@ -170,7 +252,10 @@ pub fn currentExe(a: AllocRef) -> Result<ByteBuf, AllocError> {
       return .Ok(ByteBuf.new(a))
     }
     var n2 = unsafe { os_env.strlen(@cast<*const u8>(raw)) }
-    var sl2: &[u8] = { .ptr = @cast<*const u8>(raw), .len = n2 }
+    var sl2: &[u8] = unsafe {
+      const part: &[u8] = { .ptr = @cast<*const u8>(raw), .len = n2 }
+      part
+    }
     var res = ByteBuf.fromSlice(a, sl2)
     unsafe { freeRawArray<u8>(a, raw, need) }
     return res
@@ -183,7 +268,10 @@ pub fn currentExe(a: AllocRef) -> Result<ByteBuf, AllocError> {
       unsafe { freeRawArray<u8>(a, raw, cap) }
       return .Ok(ByteBuf.new(a))
     }
-    var sl: &[u8] = { .ptr = @cast<*const u8>(raw), .len = @cast<usize>(n) }
+    var sl: &[u8] = unsafe {
+      const part: &[u8] = { .ptr = @cast<*const u8>(raw), .len = @cast<usize>(n) }
+      part
+    }
     var res = ByteBuf.fromSlice(a, sl)
     unsafe { freeRawArray<u8>(a, raw, cap) }
     return res
@@ -200,7 +288,10 @@ pub fn cwd(a: AllocRef) -> Result<ByteBuf, AllocError> {
     var p2 = unsafe { os_fs.getcwd(raw, cap) }
     if (p2 != nullptr) {
       var n2 = unsafe { os_env.strlen(@cast<*const u8>(raw)) }
-      var sl2: &[u8] = { .ptr = @cast<*const u8>(raw), .len = n2 }
+      var sl2: &[u8] = unsafe {
+        const part: &[u8] = { .ptr = @cast<*const u8>(raw), .len = n2 }
+        part
+      }
       var res = ByteBuf.fromSlice(a, sl2)
       unsafe { freeRawArray<u8>(a, raw, cap) }
       return res
@@ -322,6 +413,49 @@ test "env listVars sees setVar and omits unsetVar" {
     j = j + 1
   }
   expectFalse(stillPresent)
+}
+
+static if (Build.isTest) {
+  /// How often C code does not find a variable that nobody changes.
+  fn missedReads(isDone: &AtomicBool) -> i32 {
+    const key: str = "SILK_STD_ENV_KEPT\0"
+    var missed: i32 = 0
+    while (!isDone.load(Ordering.Acquire)) {
+      const raw = unsafe { os_env.getenv(key.ptr) }
+      if (raw == nullptr || unsafe { *raw } != 'v') { missed++ }
+    }
+    return missed
+  }
+}
+
+test "env can change while other threads read it" {
+  var system = SystemAllocator.new()
+  const a = system.syncAllocRef()
+  const isDone = AtomicBool.new(false)
+  var missed: i32 = -1
+  _ = expectOk(setVar(a.asAllocRef(), "SILK_STD_ENV_FIRST", "1"))
+  _ = expectOk(setVar(a.asAllocRef(), "SILK_STD_ENV_KEPT", "value"))
+  _ = thread.scope(a, |s| {
+    _ = expectOk(s.spawn(Closure.alloc(a, || { missed = missedReads(&isDone) })))
+    for (var i: u64 = 0; i < 2000; i++) {
+      var name = expectOk(ByteBuf.fromStr(a.asAllocRef(), "SILK_STD_ENV_"))
+      _ = expectOk(name.pushU64(i % 100))
+      _ = expectOk(setVar(a.asAllocRef(), name.asStr(), "x"))
+      if (i % 100 == 99) {
+        _ = expectOk(unsetVar(a.asAllocRef(), "SILK_STD_ENV_FIRST"))
+        _ = expectOk(setVar(a.asAllocRef(), "SILK_STD_ENV_FIRST", "1"))
+        for (var k: u64 = 0; k < 100; k++) {
+          var old = expectOk(ByteBuf.fromStr(a.asAllocRef(), "SILK_STD_ENV_"))
+          _ = expectOk(old.pushU64(k))
+          _ = expectOk(unsetVar(a.asAllocRef(), old.asStr()))
+        }
+      }
+    }
+    isDone.store(true, .Release)
+  })
+  expectEqual(missed, 0)
+  expectNone(expectOk(get(a.asAllocRef(), "SILK_STD_ENV_7")))
+  expectStrEq(expectSome(expectOk(get(a.asAllocRef(), "SILK_STD_ENV_FIRST"))).asStr(), "1", "the last value")
 }
 
 test "env currentExe pid uid cwd and OsHostInput" {

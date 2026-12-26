@@ -211,7 +211,7 @@ Static linking can reduce launch time at the cost of a larger executable.
 Pass both source files in the same `silk --backend=direct -O3` link to let
 Silk inline small, self-contained functions across the language boundary
 on x86-64 Linux and arm64 macOS. A Silk caller needs a matching imported
-C declaration. A C caller can use a `pub export fn` from Silk. The compiler
+C declaration. A C caller can use a `pub unsafe export fn` from Silk. The compiler
 checks the calling convention, types and target features before inlining.
 Edits to an imported C body invalidate cached Silk code even if the header
 stays unchanged.
