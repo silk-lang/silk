@@ -36,7 +36,7 @@ const CHECKOUT = machine.define<State, Event, Order, Task>({
 
 fn main() -> i32 {
   var system = SystemAllocator.new()
-  var order = CHECKOUT.start(AllocRef.from(&mut system), {})
+  var order = CHECKOUT.start(system.allocRef(), {})
   if (order.can(.Checkout)) return 1
   order.send(.Add(40))
   order.send(.Checkout)
@@ -230,6 +230,8 @@ if let .Some(index) = walk.to(.Declined) {
 ## Saving
 
 `store.save(&order, a, &mut bytes)` writes an actor with its timers, its running tasks and the actors it spawned, and `store.load(a, &CHECKOUT, bytes)` continues it. No entry function runs again, and tasks that were running are asked for again under the same id. Take every `nextAction` before saving.
+
+States, events, tasks and the context of a saved machine hold no text (`str`): a loaded actor may outlive the bytes. Use an enum for a fixed set of texts, or a number that the program looks up.
 
 A chart has a `.version`. After raising it, read an old save with the old types and choose where to go on:
 
