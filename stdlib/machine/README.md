@@ -65,6 +65,14 @@ A function gets the running machine `m`. It can change `m.context`, and returns 
 | `.Ignore` | Not handled here. The parent is asked next |
 | `.History(state)`, `.DeepHistory(state)` | Return to the child that was active when this state was left, or to all levels below it |
 
+`m` is a `Running<State, Event, Order, Task>`: the actor, lent for the step. It has the methods of the `Actor` that `start` returns, but cannot be moved, replaced or kept. A function that several transitions share takes it like this:
+
+```silk
+fn addTax(m: &mut Running<State, Event, Order, Task>) { m.context.total += m.context.total / 10 }
+```
+
+Outside of a step, `addTax(order.running())` does the same with an actor of your own.
+
 `m.send(event)` queues an event until the step is over. `m.perform(task)` asks for work. `m.sendAfter(delay, event)` sets a timer that outlives the state, and `m.cancel(id)` removes it.
 
 A state can also have:
@@ -121,7 +129,7 @@ Any fiber can `run inbox.send(event)` on a clone of the inbox, or `run inbox.sen
 
 ## Actors
 
-A machine can start other machines. They belong to it, stop with it and handle one event at a time. `.actors` names the tasks that are done this way, so the rest of the chart asks for them like for any other work:
+The actor that `start` returns is a value like any other: keep it in a struct, return it, move it. It can start other machines. They belong to it, stop with it and handle one event at a time. `.actors` names the tasks that are done this way, so the rest of the chart asks for them like for any other work:
 
 ```silk
 enum Step { Sending(u32), Sent }
@@ -180,7 +188,7 @@ const FOLDER = machine.define<Phase, Change, Folder, Job>({
 - `m.sendTo(ref, event)` queues an event for that actor. It is false when the actor is gone.
 - `m.find<Sign>("upload")` looks up a running actor by its name, wherever it is in the tree. A name can be used by one actor at a time.
 - `m.ref()` is the machine itself. Send it along to get an answer.
-- `m.actor(&UPLOAD, ref)` reads a child, and `m.dismiss(ref)` stops it.
+- `m.actor(&UPLOAD, ref)` lends a spawned actor as a `Running`, to read it or to run it by hand. `m.dismiss(ref)` stops a child.
 
 All actors of a tree share one clock. `advance`, `nextDeadline`, `store.save` and `explore.walk` cover them without further code. `spawn` also works outside `.actors`, but an actor that `.actors` does not list cannot be saved, because nothing says how to bring it back.
 
