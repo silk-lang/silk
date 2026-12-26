@@ -75,12 +75,16 @@ import backend.x86_helpers as x86_helpers
 import backend.x86_view { FragmentTable, NO_NAME }
 import backend.x86_object {
   Fragment as X86Fragment,
+  Function as X86Function,
   ObjectError as X86ObjectError,
   Pointer as X86Pointer,
+  Relocation as X86Relocation,
+  RodataJumpEntry as X86RodataJump,
   absorb as absorbX86,
   jumpThunk as x86JumpThunk,
   decode as decodeX86,
 }
+import backend.x86_unwind { UnwindInfo as X86UnwindInfo }
 import c.optimized_cache as OC
 import c.disk_cache { Key128 }
 import c.body_locals { describeLocals, restoreLocals }
@@ -1143,24 +1147,7 @@ pub fn qualifyA64LocalSymbols(
   return .Ok(true)
 }
 
-/// Qualifies every TU-local function, data object, and relocation target inside `frag` with
-/// `__c_u<unitIdx>_` so multiple x86-64 ELF TUs linked into one executable never collide on
-/// `static` or `static inline` symbols (mirroring `qualifyA64LocalSymbols`).
-pub fn qualifyX86LocalSymbols(
-  a: AllocRef,
-  frag: &mut X86Fragment,
-  locals: &[ByteBuf],
-  unitIdx: usize,
-) -> Result<bool, AllocError> {
-  if (locals.len == 0) {
-    return .Ok(true)
-  }
-  var prefix = try ByteBuf.fromStr(a, "__c_u")
-  _ = try appendDecimalUsize(&mut prefix, unitIdx)
-  try prefix.push('_')
-  const pBytes = prefix.asBytes()
-  var slots = try buildLocalNameSet(a, locals)
-  var slotSlice = slots.asSlice()
+fn qualifyX86(a: AllocRef, frag: &mut X86Fragment, slotSlice: &[usize], locals: &[ByteBuf], pBytes: &[u8]) -> Result<bool, AllocError> {
   var fns = frag.functions.asMutSlice()
   var fi: usize = 0
   while (fi < fns.len) {
@@ -1225,6 +1212,12 @@ impl LocalPrefix {
     return qualifyNameWithIndex(self._alloc, name, self.slots.asSlice(), locals, self.prefix.asBytes())
   }
 
+  /// Gives the private names in `frag` their prefix.
+  pub fn applyToCode(self: &Self, a: AllocRef, frag: &mut X86Fragment, locals: &[ByteBuf]) -> Result<bool, AllocError> {
+    if (locals.len == 0) { return .Ok(true) }
+    return qualifyX86(a, frag, self.slots.asSlice(), locals, self.prefix.asBytes())
+  }
+
   /// Gives the private names in `f`, its own included, their prefix.
   pub fn apply(self: &Self, f: &mut SsaFunction, locals: &[ByteBuf]) -> Result<bool, AllocError> {
     if (locals.len == 0) { return .Ok(true) }
@@ -1237,6 +1230,22 @@ impl LocalPrefix {
     }
     return .Ok(true)
   }
+}
+
+/// Qualifies every TU-local function, data object, and relocation target inside `frag` with
+/// `__c_u<unitIdx>_` so multiple x86-64 ELF TUs linked into one executable never collide on
+/// `static` or `static inline` symbols (mirroring `qualifyA64LocalSymbols`).
+pub fn qualifyX86LocalSymbols(
+  a: AllocRef,
+  frag: &mut X86Fragment,
+  locals: &[ByteBuf],
+  unitIdx: usize,
+) -> Result<bool, AllocError> {
+  if (locals.len == 0) {
+    return .Ok(true)
+  }
+  var prefix = try LocalPrefix.of(a, locals, unitIdx)
+  return prefix.applyToCode(a, frag, locals)
 }
 
 fn a64FragNeedsSymbol(frag: &A64Fragment, sym: &[u8]) -> bool {
@@ -1445,6 +1454,9 @@ pub struct UnitCodegenConfig {
   pub hosted: bool,
   /// How many threads one unit may use. More than one needs an allocator that threads can share.
   pub maxThreads: usize,
+  /// Whether functions that other files' may be inlined into are left without code, which
+  /// `c.cross_inline` makes (`link_record.WaitingFunction`).
+  pub mayWait: bool,
 }
 
 impl UnitCodegenConfig {
@@ -1463,6 +1475,7 @@ impl UnitCodegenConfig {
       .x86Features = 0,
       .hosted = true,
       .maxThreads = 1,
+      .mayWait = false,
     }
     return cfg
   }
@@ -1486,6 +1499,7 @@ impl UnitCodegenConfig {
       .x86Features = 0,
       .hosted = true,
       .maxThreads = 1,
+      .mayWait = false,
     }
     return cfg
   }
@@ -1497,6 +1511,9 @@ pub owned struct OptOutputs {
   pub leafMode: LeafMode,
   /// What the link needs to inline calls between files (`c.link_record`); empty when it cannot.
   pub linkRecord: ByteBuf,
+  /// The functions that wait for their code, in the order of the record and as `waitingCode` needs
+  /// them, if threads can share them. The record has them all.
+  pub waiting: Vec<Option<SsaFunction>>,
   /// Inlined SSA functions for `c.llvm_codegen` (`UnitBackend.Llvm` only).
   pub llvmFunctions: Vec<LoweredFunction>,
   /// Static data objects for `c.llvm_codegen` (`UnitBackend.Llvm` only).
@@ -1537,6 +1554,7 @@ impl OptOutputs {
     var out: OptOutputs = {
       .leafMode = LeafMode.Disabled,
       .linkRecord = ByteBuf.new(a),
+      .waiting = Vec<Option<SsaFunction>>.new(a),
       .llvmFunctions = Vec<LoweredFunction>.new(a),
       .llvmObjects = Vec<DataObject>.new(a),
       .weakSymbols = Vec<ByteBuf>.new(a),
@@ -1616,11 +1634,47 @@ fn x86FragNeedsInt128Helpers(frag: &X86Fragment) -> bool {
   return false
 }
 
-fn a64UnitsNeedAnySymbol(units: &[CompiledUnit], syms: &[&[u8]]) -> bool {
+fn startsWithBytesCu(text: &[u8], prefix: &[u8]) -> bool {
+  if (text.len < prefix.len) {
+    return false
+  }
+  var i: usize = 0
+  while (i < prefix.len) {
+    if (text[i] != prefix[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+/// The names that decide which files of the runtime a program needs, of functions that have no code yet.
+pub owned struct WaitingNames {
+  names: LocalNames,
+  // How many units it has them of.
+  units: usize,
+}
+
+impl WaitingNames {
+  pub fn new(a: AllocRef) -> WaitingNames { return WaitingNames { .names = LocalNames.new(a), .units = 0 } }
+
+  /// Adds those of the units that have come since the last time.
+  pub fn addUnits(self: &mut Self, a: AllocRef, units: &[CompiledUnit]) -> Result<bool, AllocError> {
+    for (; self.units < units.len; self.units++) {
+      const names = try link_record.namedByWaiting(a, units[self.units].opt.linkRecord.asBytes())
+      for (var i: usize = 0; i < names.len(); i++) {
+        if (startsWithBytesCu(names.asSlice()[i], "__")) { try self.names.add(a, names.asSlice()[i]) }
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+fn a64UnitsNeedAnySymbol(units: &[CompiledUnit], waiting: &WaitingNames, syms: &[&[u8]]) -> bool {
   var si: usize = 0
   while (si < syms.len) {
     var targetSym = syms[si]
-    var needed = false
+    var needed = waiting.names.has(targetSym)
     var defined = false
     var ui: usize = 0
     while (ui < units.len) {
@@ -1650,28 +1704,14 @@ fn a64UnitsNeedAnySymbol(units: &[CompiledUnit], syms: &[&[u8]]) -> bool {
 
 /// Returns `true` when any linked A64 unit references a non-lock-free `RT-3` `libatomic` helper
 /// that no user unit already defines.
-pub fn a64UnitsNeedAtomicRt(units: &[CompiledUnit]) -> bool {
+pub fn a64UnitsNeedAtomicRt(units: &[CompiledUnit], waiting: &WaitingNames) -> bool {
   var s0: &[u8] = "__atomic_load"
   var s1: &[u8] = "__atomic_store"
   var s2: &[u8] = "__atomic_exchange"
   var s3: &[u8] = "__atomic_compare_exchange"
   var s4: &[u8] = "__atomic_is_lock_free"
   var syms: [5]&[u8] = { s0, s1, s2, s3, s4 }
-  return a64UnitsNeedAnySymbol(units, syms[0..5])
-}
-
-fn startsWithBytesCu(text: &[u8], prefix: &[u8]) -> bool {
-  if (text.len < prefix.len) {
-    return false
-  }
-  var i: usize = 0
-  while (i < prefix.len) {
-    if (text[i] != prefix[i]) {
-      return false
-    }
-    i = i + 1
-  }
-  return true
+  return a64UnitsNeedAnySymbol(units, waiting, syms[0..5])
 }
 
 fn a64FragNeedsPrefix(frag: &A64Fragment, prefix: &[u8]) -> bool {
@@ -1691,11 +1731,20 @@ fn a64FragNeedsPrefix(frag: &A64Fragment, prefix: &[u8]) -> bool {
   return false
 }
 
-fn a64UnitsNeedPrefix(units: &[CompiledUnit], prefix: &[u8]) -> bool {
+fn a64UnitsNeedPrefix(units: &[CompiledUnit], waiting: &WaitingNames, prefix: &[u8]) -> bool {
+  for (var i: usize = 0; i < waiting.names.len(); i++) {
+    if (startsWithBytesCu(waiting.names.names.asSlice()[i].asBytes(), prefix)) { return true }
+  }
   var ui: usize = 0
   while (ui < units.len) {
     if (a64FragNeedsPrefix(&units[ui].a64Fragment, prefix)) {
       return true
+    }
+    const functions = units[ui].x86Fragment.functions.asSlice()
+    for (var i: usize = 0; i < functions.len; i++) {
+      for (var k: usize = 0; k < functions[i].symbols.len(); k++) {
+        if (startsWithBytesCu(functions[i].symbols.asSlice()[k].asBytes(), prefix)) { return true }
+      }
     }
     ui = ui + 1
   }
@@ -1704,7 +1753,7 @@ fn a64UnitsNeedPrefix(units: &[CompiledUnit], prefix: &[u8]) -> bool {
 
 /// Returns `true` when any linked A64 unit references an `RT-2` complex/soft-float helper
 /// (`__muldc3`/`__mulsc3`/`__divdc3`/`__divsc3`/`__extendhfsf2`/`__truncsfhf2`/`__*tf*`) not defined by user units.
-pub fn a64UnitsNeedFloatRt(units: &[CompiledUnit]) -> bool {
+pub fn a64UnitsNeedFloatRt(units: &[CompiledUnit], waiting: &WaitingNames) -> bool {
   var s0: &[u8] = "__muldc3"
   var s1: &[u8] = "__mulsc3"
   var s2: &[u8] = "__divdc3"
@@ -1751,22 +1800,22 @@ pub fn a64UnitsNeedFloatRt(units: &[CompiledUnit]) -> bool {
     s20, s21, s22, s23, s24, s25, s26, s27, s28, s29, s30, s31, s32, s33, s34, s35, s36, s37,
     s38, s39, s40,
   }
-  return a64UnitsNeedAnySymbol(units, syms[0..41])
+  return a64UnitsNeedAnySymbol(units, waiting, syms[0..41])
 }
 
 /// Returns `true` when any linked A64 unit references an `RT-2` IEEE 754 BID decimal floating helper
 /// (`__bid_*` / `__silkrt_bid_*`).
-pub fn a64UnitsNeedDecimalRt(units: &[CompiledUnit]) -> bool {
+pub fn a64UnitsNeedDecimalRt(units: &[CompiledUnit], waiting: &WaitingNames) -> bool {
   var p0: &[u8] = "__bid_"
   var p1: &[u8] = "__silkrt_bid_"
-  return a64UnitsNeedPrefix(units, p0) || a64UnitsNeedPrefix(units, p1)
+  return a64UnitsNeedPrefix(units, waiting, p0) || a64UnitsNeedPrefix(units, waiting, p1)
 }
 
 /// Returns `true` when any linked A64 unit references a wide `_BitInt` or 128-bit integer runtime
 /// helper (`__silkrt_bitint_*` / `__udivti3` / `__divti3` / etc.).
-pub fn a64UnitsNeedIntRt(units: &[CompiledUnit]) -> bool {
+pub fn a64UnitsNeedIntRt(units: &[CompiledUnit], waiting: &WaitingNames) -> bool {
   var p0: &[u8] = "__silkrt_bitint_"
-  if (a64UnitsNeedPrefix(units, p0)) {
+  if (a64UnitsNeedPrefix(units, waiting, p0)) {
     return true
   }
   var ui: usize = 0
@@ -2355,22 +2404,15 @@ fn standaloneConstants(objects: &[CDataObject]) -> bool {
   return true
 }
 
+fn isLocalRo(object: &CDataObject) -> bool {
+  return object.data.readonly && !object.data.local && !object.isZeroFill && object.data.pointers.len() == 0
+    && object.data.image.len() > 0 && object.data.image.len() <= 4096
+}
+
 fn collectLocalRoObjects(a: AllocRef, objs: &[CDataObject]) -> Result<Vec<DataObject>, AllocError> {
   var out = Vec<DataObject>.new(a)
-  var i: usize = 0
-  while (i < objs.len) {
-    var cObj = &objs[i]
-    if (
-      cObj.data.readonly
-      && !cObj.data.local
-      && !cObj.isZeroFill
-      && cObj.data.pointers.len() == 0
-      && cObj.data.image.len() > 0
-      && cObj.data.image.len() <= 4096
-    ) {
-      try out.push(try copyDataObject(a, &cObj.data))
-    }
-    i = i + 1
+  for (var i: usize = 0; i < objs.len; i++) {
+    if (isLocalRo(&objs[i])) { try out.push(try copyDataObject(a, &objs[i].data)) }
   }
   return .Ok(out)
 }
@@ -2531,6 +2573,17 @@ owned struct PassedOn {
   placeholders: Vec<ByteBuf>,
 }
 
+// What stands for literal `at` of a function. It is as long as the names of literals, and the passes
+// take it for one.
+fn literalPlaceholder(a: AllocRef, at: usize) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.fromStr(a, STRING_STEM)
+  for (var digit: usize = 32; digit > 0; digit--) {
+    const value = (at >> ((digit - 1) * 4 & 63)) & 15
+    try out.push(digit > 16 ? 'g' : @cast<u8>('a' + @cast<u8>(value)))
+  }
+  return .Ok(out)
+}
+
 fn passOn(a: AllocRef, f: &mut SsaFunction) -> Result<PassedOn, AllocError> {
   var held = Vec<bool>.new(a)
   var names = Vec<ByteBuf>.new(a)
@@ -2574,12 +2627,7 @@ fn passOn(a: AllocRef, f: &mut SsaFunction) -> Result<PassedOn, AllocError> {
     const name = try ByteBuf.fromSlice(a, f.symbolName(i))
     try names.push(try ByteBuf.fromSlice(a, name.asBytes()))
     if (name.len() != STRING_STEM.len + 32 || !sameBytes(name.asBytes()[0..STRING_STEM.len], STRING_STEM)) { continue }
-    // As long as the names it stands for, which the passes take for one of a literal.
-    var placeholder = try ByteBuf.fromStr(a, STRING_STEM)
-    for (var digit: usize = 32; digit > 0; digit--) {
-      const value = (to.len() >> ((digit - 1) * 4 & 63)) & 15
-      try placeholder.push(digit > 16 ? 'g' : @cast<u8>('a' + @cast<u8>(value)))
-    }
+    var placeholder = try literalPlaceholder(a, to.len())
     try from.push(name)
     try to.push(try ByteBuf.fromSlice(a, placeholder.asBytes()))
     f.renameSymbol(i, placeholder)
@@ -2644,6 +2692,15 @@ fn callsOutside(f: &SsaFunction, names: &[ByteBuf], slots: &[usize]) -> bool {
   return false
 }
 
+fn callsAny(f: &SsaFunction, names: &LocalNames) -> bool {
+  for (var i: usize = 0; i < f.instructionCount(); i++) {
+    const inst = f.instructionRef(i)
+    if (inst.removed) { continue }
+    if let Operation.Call { symbol, .. } = inst.operation { if (names.has(f.symbolName(symbol))) { return true } }
+  }
+  return false
+}
+
 /// The key under which the code `machineCode` makes of `f` is kept, or `None` when it cannot be.
 pub fn machineCodeKey(f: &SsaFunction, exported: &[u8], record: &link_record.UnitRecord, readable: &[DataObject]) -> Option<Key128> {
   if (!OC.eligible(f)) { return .None }
@@ -2656,34 +2713,85 @@ pub fn machineCodeKey(f: &SsaFunction, exported: &[u8], record: &link_record.Uni
   return OC.key(seed, f, ssa_inline.computeSsaDigest(f), f.name(), exported, noLocals, readable)
 }
 
-/// Generates code for `f`, a function of the unit with `record` that took in calls to other files,
-/// as an encoded fragment. It is empty for a function the backend refuses. `readable` are the
+/// Generates code for `f`, a function of the unit with `record`, as an encoded fragment. It is empty
+/// for a function the backend refuses, and `refusal` says why. `shared` and `readable` are the
 /// constants `f` refers to. Different threads may do this for different functions.
 pub fn machineCode(
   a: AllocRef,
   f: &mut SsaFunction,
   exported: &[u8],
   record: &link_record.UnitRecord,
+  shared: &[DataObject],
   readable: &[DataObject],
+  refusal: &mut ByteBuf,
 ) -> Result<ByteBuf, AllocError> {
   var name = try ByteBuf.fromSlice(a, f.name())
   var skipped = Skipped.none(a)
   var tables = Vec<DataObject>.new(a)
-  var noObjects: &[DataObject] = {}
   _ = try ssa_stable_calls.hoist(f, record.stable.asSlice())
-  _ = try ssa_pipeline.prepareWithTables(f, record.level, &skipped, false, false, noObjects, readable, SsaTarget.X86, .Some(&mut tables))
+  _ = try ssa_pipeline.prepareWithTables(f, record.level, &skipped, false, false, shared, readable, SsaTarget.X86, .Some(&mut tables))
   if (try reuseConstPointers(f, record.stable.asSlice())) { _ = try ssa_verification.verify(a, f, "C const pointer reuse") }
   if (record.level == Level.O2) { _ = try ssa_threading.threadDispatch(f) }
   var objects = Vec<CDataObject>.new(a)
   try addTables(&mut objects, &mut tables)
   var templates = Vec<LocalDataTemplate>.new(a)
   var names = LocalNames.new(a)
-  var refusal = ByteBuf.new(a)
   var other = A64Fragment.new(a)
   var single = X86Fragment.new(a)
   if (!(try emitDirectFunction(a, f, name.asBytes(), exported, objects.asSlice(), false, true, record.level,
-    &mut templates, &mut names, &mut refusal, &mut other, &mut single, false)) || single.functions.len() != 1) { return .Ok(ByteBuf.new(a)) }
+    &mut templates, &mut names, refusal, &mut other, &mut single, false)) || single.functions.len() != 1) { return .Ok(ByteBuf.new(a)) }
   return single.encode()
+}
+
+/// Generates code as `machineCode` does for a function that waited for it: `waiting`, or what
+/// `recorded` has. Literals that it only passes on have placeholders in the code.
+pub fn waitingCode(
+  a: AllocRef,
+  waiting: &mut Option<SsaFunction>,
+  recorded: &link_record.RecordedFunction,
+  exported: &[u8],
+  record: &link_record.UnitRecord,
+  shared: &[DataObject],
+  readable: &[DataObject],
+  refusal: &mut ByteBuf,
+) -> Result<ByteBuf, AllocError> {
+  if let .Some(f) = waiting { return machineCode(a, f, exported, record, shared, readable, refusal) }
+  if let .Some(read) = try recorded.function(a) {
+    var f = read
+    _ = try passOn(a, &mut f)
+    return machineCode(a, &mut f, exported, record, shared, readable, refusal)
+  }
+  return .Err(AllocError.OutOfMemory)
+}
+
+/// The function in `code`, which `waitingCode` made, and the objects that come with it, with the
+/// names that the program has for those of the unit. Without `prefix` they keep the names of the unit
+/// and are private to it.
+pub fn waitingFragment(
+  a: AllocRef, unit: &mut CompiledUnit, code: &[u8], literals: &[ByteBuf], record: &link_record.UnitRecord, prefix: &Option<LocalPrefix>, locals: &[ByteBuf],
+  unitIdx: usize,
+) -> Result<X86Fragment, AllocError> {
+  var single = try decodeX86(a, code)
+  var placeholders = try Vec<ByteBuf>.withCapacity(a, literals.len)
+  for (var i: usize = 0; i < literals.len; i++) { try placeholders.push(try literalPlaceholder(a, i)) }
+  try renameX86Symbols(a, &mut single, placeholders.asSlice(), literals)
+  try renameX86Symbols(a, &mut single, record.folded.asSlice(), record.foldedTo.asSlice())
+  const given = match prefix {
+    .Some(own) => own,
+    .None => {
+      for (var i: usize = 0; i < single.objects.len(); i++) { try addUniqueLocal(a, &mut unit.localSymbols, single.objects.asSlice()[i].symbol.asBytes()) }
+      return .Ok(single)
+    },
+  }
+  // The tables that the passes made are private too.
+  var tables = Vec<ByteBuf>.new(a)
+  for (var i: usize = 0; i < single.objects.len(); i++) {
+    const name = single.objects.asSlice()[i].symbol.asBytes()
+    if (!isInLocalNameSet(given.slots.asSlice(), locals, name)) { try tables.push(try ByteBuf.fromSlice(a, name)) }
+  }
+  if (!tables.isEmpty()) { _ = try qualifyX86LocalSymbols(a, &mut single, tables.asSlice(), unitIdx) }
+  _ = try given.applyToCode(a, &mut single, locals)
+  return .Ok(single)
 }
 
 /// Puts `code`, which `machineCode` made, in the place of function `at` of `unit`. Returns whether
@@ -2731,6 +2839,21 @@ owned struct CodeJob {
   // More objects from the cache.
   moreA64: A64Fragment,
   moreX86: X86Fragment,
+  // Set when `c.cross_inline` makes the code. All objects of the function are in `moreX86` then.
+  note: Option<link_record.CodeNote>,
+  // Which function of the unit's record it is then, and whether `function` has it as well.
+  recorded: usize,
+  keeps: bool,
+}
+
+// A function of the unit without code, and where in the unit's objects those go that come with it.
+owned struct Waiting {
+  function: Option<SsaFunction>,
+  symbol: ByteBuf,
+  recorded: usize,
+  place: usize,
+  note: link_record.CodeNote,
+  canFold: bool,
 }
 
 // What the functions of a unit have in common for the last passes.
@@ -2823,15 +2946,42 @@ fn objectJob(a: AllocRef, objects: Vec<CDataObject>) -> Result<CodeJob, AllocErr
     .body = USIZE_MAX,
     .moreA64 = A64Fragment.new(a),
     .moreX86 = X86Fragment.new(a),
+    .note = .None,
+    .recorded = 0,
+    .keeps = false,
   })
+}
+
+// The objects as a fragment of their own.
+fn objectsAlone(a: AllocRef, objects: &[CDataObject], rest: &[CDataObject]) -> Result<X86Fragment, AllocError> {
+  var templates = Vec<LocalDataTemplate>.new(a)
+  var names = LocalNames.new(a)
+  var arm = A64Fragment.new(a)
+  var x86 = X86Fragment.new(a)
+  try emitDirectObjects(a, objects, false, &mut templates, &mut names, &mut arm, &mut x86, false)
+  try emitDirectObjects(a, rest, false, &mut templates, &mut names, &mut arm, &mut x86, false)
+  return .Ok(x86)
 }
 
 // Adds the code of `job` to the unit. Returns false when there is none.
 fn placeCode(
   a: AllocRef, job: &mut CodeJob, isAarch64: bool, persist: &mut PersistCache, bodyCache: &mut BodyCacheStore,
-  localSymbols: &mut LocalNames, a64Frag: &mut A64Fragment, x86Frag: &mut X86Fragment, errorDetail: &mut ByteBuf,
+  localSymbols: &mut LocalNames, a64Frag: &mut A64Fragment, x86Frag: &mut X86Fragment, waiting: &mut Vec<Waiting>, errorDetail: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
   var noTemplates = Vec<LocalDataTemplate>.new(a)
+  if let .Some(note) = replace(&mut job.note, Option<link_record.CodeNote>.None) {
+    try x86Frag.functions.push(X86Function {
+      .symbol = try ByteBuf.fromSlice(a, job.symbol.asBytes()), .exported = try ByteBuf.fromSlice(a, job.exported.asBytes()), .code = ByteBuf.new(a),
+      .relocations = Vec<X86Relocation>.new(a), .symbols = Vec<ByteBuf>.new(a), .rodata = ByteBuf.new(a), .rodataJumps = Vec<X86RodataJump>.new(a),
+      .unwind = X86UnwindInfo.naked(), .locations = Vec<u64>.new(a), .align64 = false,
+    })
+    const kept = job.keeps
+    try waiting.push(Waiting {
+      .function = kept ? .Some(replace(&mut job.function, try SsaFunction.new(a, "", 64))) : .None,
+      .symbol = replace(&mut job.symbol, ByteBuf.new(a)), .recorded = job.recorded, .place = x86Frag.objects.len() + note.own, .note = note, .canFold = job.exported.isEmpty()
+    })
+    return addMore(a, job, localSymbols, a64Frag, x86Frag)
+  }
   if (job.onlyObjects) {
     try emitDirectObjects(a, job.objects.asSlice(), isAarch64, &mut noTemplates, localSymbols, a64Frag, x86Frag, false)
     return addMore(a, job, localSymbols, a64Frag, x86Frag)
@@ -3665,7 +3815,11 @@ fn rememberCode(a: AllocRef, memory: &mut UnitMemory, job: &mut CodeJob) {
 fn knownJob(a: AllocRef, memory: &UnitMemory, at: usize, isAarch64: bool, persist: &PersistCache) -> Result<CodeJob, AllocError> {
   var job = try objectJob(a, Vec<CDataObject>.new(a))
   const code = &memory.bodies.asSlice()[at].code
-  if ((code.form & known_unit.HAS_CODE) != 0) {
+  if ((code.form & known_unit.WAITS) != 0) {
+    job.onlyObjects = false
+    job.note = try link_record.CodeNote.decode(a, code.code.asBytes())
+    if (Type.isVariant(&job.note, .None)) { return .Err(AllocError.OutOfMemory) }
+  } else if ((code.form & known_unit.HAS_CODE) != 0) {
     job.onlyObjects = false
     job.cached = true
     var bytes = code.code.asBytes()
@@ -4232,6 +4386,18 @@ fn emitUnitWhole(
     .keepTemplates = !bodyCache.discardTemplates, .keepCode = memory.on, .constants = fileRoObjects, .stable = stable.asSlice(),
   }
   var jobs = Vec<CodeJob>.new(a)
+  var waiting = Vec<Waiting>.new(a)
+  var recorded: usize = 0
+  // What other files of the program may define for this one.
+  var others = LocalNames.new(a)
+  for (var i: usize = 0; recording && cfg.mayWait && i < decls.len; i++) {
+    const d = &decls[i]
+    if (d.kind != DeclKind.Function || d.isDefined || d.isNoInline || d.linkage == Linkage.Internal) { continue }
+    const at = @cast<usize>(d.span.chunkInstance)
+    const instances = unit.positionMap.instances.asSlice()
+    if (at < instances.len && instances[at].inSystemHeader) { continue }
+    try others.add(a, d.asmLabelIdx != NO_ASM_LABEL ? declSess.getAsmLabel(d.asmLabelIdx) : idents.spelling(d.name))
+  }
   const threads = isLlvm || !bodyCache.discardTemplates || !(isAarch64 || isX86Linux) ? 1usize : threadsWorth(a, cands.asSlice(), cfg.maxThreads)
   var ci: usize = 0
   while (ci < n) {
@@ -4247,11 +4413,19 @@ fn emitUnitWhole(
       const at = fnSpecs[info.specIndex].bodyIndex
       const code = &memory.bodies.asSlice()[at].code
       if ((code.form & known_unit.IN_RECORD) != 0) {
-        if let .Some(again) = recordedFunction(&lastRecord, code) { try link_record.addAgain(&mut opt.linkRecord, again) }
+        if let .Some(again) = recordedFunction(&lastRecord, code) {
+          try link_record.addAgain(&mut opt.linkRecord, again)
+          recorded++
+        }
       }
       var job = try knownJob(a, memory, at, isAarch64, persist)
+      if (Type.isVariant(&job.note, .Some)) {
+        job.recorded = recorded - 1
+        job.symbol = try ByteBuf.fromSlice(a, fnSpecs[info.specIndex].linkSymbol.asBytes())
+        job.exported = try ByteBuf.fromSlice(a, fnSpecs[info.specIndex].exportedSymbol.asBytes())
+      }
       if (threads > 1) { try jobs.push(job) }
-      else if (!(try placeCode(a, &mut job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, errorDetail))) { emitFailed = true }
+      else if (!(try placeCode(a, &mut job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, &mut waiting, errorDetail))) { emitFailed = true }
       ci++
       continue
     }
@@ -4365,11 +4539,68 @@ fn emitUnitWhole(
         _ = try cand.function.pack()
         _ = try renameFunction(a, &mut cand.function, contentFrom.asSlice(), contentTo.asSlice(), contentIndex.asSlice())
         const entry = try link_record.add(a, &mut opt.linkRecord, &cand.function, callable, cand.hint)
+        recorded++
         if (memory.on) {
           var code = &mut memory.bodies.asMutSlice()[bIdx].code
           code.form = code.form | known_unit.IN_RECORD
           code.recorded = entry
           code.recordFlags = link_record.flagsOf(callable, cand.hint)
+        }
+        if (others.len() != 0 && !fs.isAliasTarget && !containsBytes(x86Frag.weakFunctions.asSlice(), fs.linkSymbol.asBytes())
+          && callsAny(&cand.function, &others)) {
+          // Its private names are those of the record, which the link has.
+          var passed = try passOn(a, &mut cand.function)
+          var rest = try takeObjects(a, &mut info.localObjects, passed.names.asSlice())
+          const own = info.localObjects.asSlice()
+          var note: link_record.CodeNote = {
+            .key = Key128 { .high = 0, .low = 0 }, .own = own.len, .readable = Vec<ByteBuf>.new(a), .shared = 0, .literals = passed.literals
+          }
+          var reached = try Vec<bool>.zeroed(a, constNames.len())
+          markReachable(&cand.function, passed.symbols.asSlice(), fileRoObjects, constNames.asSlice(), constIndex.asSlice(), reached.asMutSlice())
+          var input = seed
+          for (var i: usize = 0; i < reached.len(); i++) {
+            if (!reached.asSlice()[i]) { continue }
+            if (reuse) { addHash(&mut input, constHashes.asSlice()[i]) }
+            try note.readable.push(try ByteBuf.fromSlice(a, constNames.asSlice()[i].asBytes()))
+          }
+          note.shared = note.readable.len()
+          for (var i: usize = 0; i < own.len; i++) {
+            if (isLocalRo(&own[i])) { try note.readable.push(try ByteBuf.fromSlice(a, own[i].data.symbol.asBytes())) }
+          }
+          if (reuse) {
+            input.appendWord(@cast<u64>(note.shared), 8)
+            input.appendStr("waits")
+            var noTables: &[DataObject] = {}
+            const kept = OC.anyKey(input, &cand.function, ssa_inline.computeSsaDigest(&cand.function), cand.function.name(), fs.exportedSymbol.asBytes(), own, noTables)
+            if let .Some(key) = kept { note.key = key } else {
+              addHash(&mut input, entry)
+              const all = input.finish()
+              note.key = Key128 { .high = all.high, .low = all.low }
+            }
+          }
+          var job = try objectJob(a, Vec<CDataObject>.new(a))
+          job.onlyObjects = false
+          job.recorded = recorded - 1
+          if (cfg.maxThreads > 1) {
+            job.function = replace(&mut cand.function, try SsaFunction.new(a, "", 64))
+            job.keeps = true
+          }
+          job.symbol = try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes())
+          job.exported = try ByteBuf.fromSlice(a, fs.exportedSymbol.asBytes())
+          job.moreX86 = try objectsAlone(a, own, rest.asSlice())
+          if (memory.on) {
+            var code = &mut memory.bodies.asMutSlice()[bIdx].code
+            code.origin = plan.origins.asSlice()[ci]
+            code.form = code.form | known_unit.HAS_CODE | known_unit.WAITS
+            code.code = ByteBuf.new(a)
+            try note.encode(&mut code.code)
+            code.objects = job.moreX86.objects.isEmpty() ? ByteBuf.new(a) : try job.moreX86.encode()
+          }
+          job.note = .Some(note)
+          if (threads > 1) { try jobs.push(job) }
+          else if (!(try placeCode(a, &mut job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, &mut waiting, errorDetail))) { emitFailed = true }
+          ci++
+          continue
         }
         _ = try renameFunction(a, &mut cand.function, contentTo.asSlice(), contentFrom.asSlice(), contentBack.asSlice())
       }
@@ -4448,6 +4679,9 @@ fn emitUnitWhole(
       .body = memory.on ? bIdx : USIZE_MAX,
       .moreA64 = A64Fragment.new(a),
       .moreX86 = X86Fragment.new(a),
+      .note = .None,
+      .recorded = 0,
+      .keeps = false,
     }
     if (memory.on) {
       try rememberOutcome(a, memory, &job, bIdx, isAarch64, plan.origins.asSlice()[ci])
@@ -4458,7 +4692,7 @@ fn emitUnitWhole(
       } else {
         // The memory of each function is free again before the next one.
         if (!job.made) { try makeCode(a, &maker, &mut job, &skipped) }
-        if (!(try placeCode(a, &mut job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, errorDetail))) { emitFailed = true }
+        if (!(try placeCode(a, &mut job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, &mut waiting, errorDetail))) { emitFailed = true }
         rememberCode(a, memory, &mut job)
       }
       ci++
@@ -4559,7 +4793,7 @@ fn emitUnitWhole(
     for (var i: usize = 0; i < jobs.len(); i++) {
       var job = &mut jobs.asMutSlice()[i]
       if (!job.made) { try makeCode(a, &maker, job, &skipped) }
-      if (!(try placeCode(a, job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, errorDetail))) { emitFailed = true }
+      if (!(try placeCode(a, job, isAarch64, persist, bodyCache, localSymbols, a64Frag, x86Frag, &mut waiting, errorDetail))) { emitFailed = true }
       rememberCode(a, memory, job)
     }
   }
@@ -4617,6 +4851,20 @@ fn emitUnitWhole(
     }
     var fromS = contentFrom.asSlice()
     var toS = contentTo.asSlice()
+    var mayFold = false
+    for (var i: usize = 0; i < waiting.len(); i++) {
+      const w = &mut waiting.asMutSlice()[i]
+      try opt.waiting.push(replace(&mut w.function, Option<SsaFunction>.None))
+      const at = renameLookup(w.symbol.asBytes(), fromS, contentIndex.asSlice())
+      const name = at == USIZE_MAX ? w.symbol.asBytes() : toS[at].asBytes()
+      var note = ByteBuf.new(a)
+      try w.note.encode(&mut note)
+      const canFold = w.canFold && at != USIZE_MAX && !addrSig.contains(name)
+      _ = try link_record.addWaiting(&mut opt.linkRecord, name, w.recorded, w.place, canFold, note.asBytes())
+      if (canFold) { mayFold = true }
+      // Without code they all look the same.
+      if (at != USIZE_MAX) { try addrSig.add(name) }
+    }
     var locals = localSymbols.forRename()
     var li: usize = 0
     while (li < locals.len) {
@@ -4636,6 +4884,13 @@ fn emitUnitWhole(
       opt.icfFolded = @cast<u64>(try fragment_icf.foldX86FragmentInto(a, x86Frag, &addrSig, &mut foldedFrom, &mut foldedTo))
       for (var i: usize = 0; recording && i < foldedFrom.len(); i++) {
         _ = try link_record.addFolded(&mut opt.linkRecord, foldedFrom.asSlice()[i].asBytes(), foldedTo.asSlice()[i].asBytes())
+      }
+      if (mayFold) {
+        var places = Vec<usize>.new(a)
+        for (var i: usize = 0; i < x86Frag.functions.len(); i++) {
+          if (fragment_icf.canFoldX86(&x86Frag.functions.asSlice()[i], &addrSig)) { try places.push(i) }
+        }
+        if (!places.isEmpty()) { _ = try link_record.addFoldable(a, &mut opt.linkRecord, places.asSlice()) }
       }
     }
   }
@@ -5381,9 +5636,9 @@ fn addRoutines(a: AllocRef, opt: &mut OptOutputs, frag: &mut X86Fragment, localS
   return .Ok(true)
 }
 
-/// Defines the bulk routines that functions from `machineCode` call in unit `unitIdx`, whose
-/// private names have their prefix.
-pub fn addNewRoutines(a: AllocRef, unit: &mut CompiledUnit, unitIdx: usize) -> Result<bool, AllocError> {
+/// Defines the bulk routines that functions from `machineCode` call in unit `unitIdx`. Its private
+/// names have their prefix if `prefixed` is set.
+pub fn addNewRoutines(a: AllocRef, unit: &mut CompiledUnit, unitIdx: usize, prefixed: bool) -> Result<bool, AllocError> {
   var frag = &mut unit.x86Fragment
   var names = Vec<ByteBuf>.new(a)
   for (var which: usize = 0; which < x86_routines.ROUTINES; which++) {
@@ -5392,13 +5647,16 @@ pub fn addNewRoutines(a: AllocRef, unit: &mut CompiledUnit, unitIdx: usize) -> R
     for (var i: usize = 0; i < frag.functions.len() && !called; i++) { called = bulk.named(frag.functions.asSlice()[i].symbols.asSlice()) }
     if (!called) { continue }
     // The unit may have one already, for calls it made itself.
-    var prefixed = try ByteBuf.fromStr(a, "__c_u")
-    _ = try appendDecimalUsize(&mut prefixed, unitIdx)
-    try prefixed.push('_')
-    try prefixed.pushStr(bulk.name)
+    var name = ByteBuf.new(a)
+    if (prefixed) {
+      try name.pushStr("__c_u")
+      _ = try appendDecimalUsize(&mut name, unitIdx)
+      try name.push('_')
+    }
+    try name.pushStr(bulk.name)
     var defined = false
     for (var i: usize = 0; i < frag.functions.len() && !defined; i++) {
-      defined = sameBytes(frag.functions.asSlice()[i].symbol.asBytes(), prefixed.asBytes())
+      defined = sameBytes(frag.functions.asSlice()[i].symbol.asBytes(), name.asBytes())
     }
     if (!defined) {
       try frag.functions.push(try bulk.function(a))
@@ -5408,7 +5666,9 @@ pub fn addNewRoutines(a: AllocRef, unit: &mut CompiledUnit, unitIdx: usize) -> R
     try names.push(try ByteBuf.fromStr(a, bulk.stateName))
   }
   if (names.isEmpty()) { return .Ok(false) }
-  return qualifyX86LocalSymbols(a, frag, names.asSlice(), unitIdx)
+  if (prefixed) { return qualifyX86LocalSymbols(a, frag, names.asSlice(), unitIdx) }
+  for (var i: usize = 0; i < names.len(); i++) { try addUniqueLocal(a, &mut unit.localSymbols, names.asSlice()[i].asBytes()) }
+  return .Ok(true)
 }
 
 /// Whether `name` is that of a bulk routine, which code generation knows by its name.
@@ -6609,25 +6869,36 @@ pub fn definitionOwners(
   return .Ok(found)
 }
 
+/// Whether the compiler adds what `name` stands for when something calls it.
+pub fn isCompilerName(name: &[u8]) -> bool {
+  return startsWithBytesCu(name, "__silk_") || startsWithBytesCu(name, "__silkrt_") || startsWithBytesCu(name, "silkc_")
+}
+
+/// Adds the symbols that `unit` defines, and those that nothing needs to define, to `names`.
+pub fn addOwnNames(a: AllocRef, unit: &CompiledUnit, names: &mut LocalNames) -> Result<bool, AllocError> {
+  const fragment = &unit.x86Fragment
+  const functions = fragment.functions.asSlice()
+  for (var i: usize = 0; i < fragment.weakFunctions.len(); i++) { try names.add(a, fragment.weakFunctions.asSlice()[i].asBytes()) }
+  for (var i: usize = 0; i < fragment.weakObjects.len(); i++) { try names.add(a, fragment.weakObjects.asSlice()[i].asBytes()) }
+  for (var i: usize = 0; i < fragment.objects.len(); i++) { try names.add(a, fragment.objects.asSlice()[i].symbol.asBytes()) }
+  for (var f: usize = 0; f < functions.len; f++) {
+    try names.add(a, functions[f].symbol.asBytes())
+    if (!functions[f].exported.isEmpty()) { try names.add(a, functions[f].exported.asBytes()) }
+  }
+  return .Ok(true)
+}
+
 /// The symbols that the functions of `units` name and that their own unit does not define.
 pub fn namedElsewhere(a: AllocRef, units: &[CompiledUnit]) -> Result<Vec<ByteBuf>, AllocError> {
   var names = LocalNames.new(a)
   for (var u: usize = 0; u < units.len; u++) {
-    const fragment = &units[u].x86Fragment
-    const functions = fragment.functions.asSlice()
+    const functions = units[u].x86Fragment.functions.asSlice()
     var own = LocalNames.new(a)
-    for (var i: usize = 0; i < fragment.weakFunctions.len(); i++) { try own.add(a, fragment.weakFunctions.asSlice()[i].asBytes()) }
-    for (var i: usize = 0; i < fragment.weakObjects.len(); i++) { try own.add(a, fragment.weakObjects.asSlice()[i].asBytes()) }
-    for (var i: usize = 0; i < fragment.objects.len(); i++) { try own.add(a, fragment.objects.asSlice()[i].symbol.asBytes()) }
-    for (var f: usize = 0; f < functions.len; f++) {
-      try own.add(a, functions[f].symbol.asBytes())
-      if (!functions[f].exported.isEmpty()) { try own.add(a, functions[f].exported.asBytes()) }
-    }
+    try addOwnNames(a, &units[u], &mut own)
     for (var f: usize = 0; f < functions.len; f++) {
       for (var i: usize = 0; i < functions[f].symbols.len(); i++) {
         const name = functions[f].symbols.asSlice()[i].asBytes()
-        // The compiler adds what it calls itself when something still does.
-        if (own.has(name) || startsWithBytesCu(name, "__silk_") || startsWithBytesCu(name, "__silkrt_") || startsWithBytesCu(name, "silkc_") || startsWithBytesCu(name, "__silk_")) { continue }
+        if (own.has(name) || isCompilerName(name)) { continue }
         try names.add(a, name)
       }
     }

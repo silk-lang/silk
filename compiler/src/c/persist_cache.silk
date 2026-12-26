@@ -69,6 +69,7 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.path as path_mod
+import std.sync.atomic { AtomicU64, AtomicUsize, Ordering }
 import std.time { unixNowNs }
 test import std.thread { sleepNs }
 test import std.testing {
@@ -115,8 +116,6 @@ pub owned struct CachedUnitFragment {
   /// The files of `inputs` that are no longer as they were. Empty for a unit that can be used as
   /// it is (`c.unit_refit` decides about the others).
   pub changed: Vec<usize>,
-  /// A directory has changed, but nothing the unit looked for has appeared in it.
-  pub movedDirs: bool,
 }
 
 /// The unit read this file as C source text of `UnitInput.dialect`.
@@ -222,6 +221,74 @@ pub struct PersistCounters {
   pub noopStores: u64,
 }
 
+// The tokens of one header.
+owned struct SharedFile {
+  // Which file it is: the low half of its key, or zero while nobody has taken it.
+  taken: AtomicU64,
+  ready: AtomicUsize,
+  // Set before `ready` and never after.
+  high: u64,
+  tokens: ByteBuf,
+}
+
+/// The tokens that the threads of one build have stored, for each other. No thread waits: a file is
+/// read again when its tokens are not there yet.
+pub owned struct SharedTokens {
+  slots: Vec<SharedFile>,
+}
+
+const SHARED_FILES: usize = 512
+
+impl SharedTokens {
+  pub fn new(a: AllocRef) -> Result<SharedTokens, AllocError> {
+    var slots = try Vec<SharedFile>.withCapacity(a, SHARED_FILES)
+    for (var i: usize = 0; i < SHARED_FILES; i++) {
+      try slots.push(SharedFile { .taken = AtomicU64.new(0), .ready = AtomicUsize.new(0), .high = 0, .tokens = ByteBuf.new(a) })
+    }
+    return .Ok(SharedTokens { .slots = slots })
+  }
+
+  // The place of `key`, or that of the first free one if `take` is set. `isNew` tells which.
+  fn place(self: &Self, key: Key128, take: bool, isNew: &mut bool) -> Option<usize> {
+    const name = key.low | 1
+    for (var i: usize = 0; i < 8; i++) {
+      const at = (@cast<usize>(key.high) + i) % SHARED_FILES
+      const slot = &self.slots.asSlice()[at]
+      var now = slot.taken.load(Ordering.Acquire)
+      if (now == 0 && take) {
+        match slot.taken.compareExchange(0, name, Ordering.AcqRel, Ordering.Acquire) {
+          .Ok(_) => {
+            *isNew = true
+            return .Some(at)
+          },
+          .Err(other) => { now = other },
+        }
+      }
+      if (now == name) { return .Some(at) }
+      if (now == 0) { return .None }
+    }
+    return .None
+  }
+
+  fn find<'a>(self: &'a Self, key: Key128) -> Option<&'a [u8]> {
+    var isNew = false
+    if let .Some(at) = self.place(key, false, &mut isNew) {
+      const slot = &self.slots.asSlice()[at]
+      if (slot.ready.load(Ordering.Acquire) != 0 && slot.high == key.high) { return .Some(slot.tokens.asBytes()) }
+    }
+    return .None
+  }
+
+  // Only the thread that took the place `at` may give it something, and only once.
+  unsafe fn give(self: &Self, at: usize, key: Key128, tokens: ByteBuf) {
+    const slot = &self.slots.asSlice()[at]
+    var mine = &mut *@cast<*SharedFile>(@cast<*const SharedFile>(slot))
+    mine.high = key.high
+    mine.tokens = tokens
+    slot.ready.store(1, Ordering.Release)
+  }
+}
+
 /// Persistent 4-layer + no-op cache backed by `c.disk_cache.DiskCache` (mapped read-only segments).
 pub owned struct PersistCache {
   _alloc: AllocRef,
@@ -238,6 +305,8 @@ pub owned struct PersistCache {
   /// Under which key the unit that is compiled now is kept, or zero.
   pub unitKey: Key128,
   pub counters: PersistCounters,
+  // What the threads of this build share.
+  shared: Option<*const SharedTokens>,
 }
 
 // =================================================================================================
@@ -1802,7 +1871,6 @@ fn readInputs(
   batch: &mut UnitInputStats,
   allowChanged: bool,
   changed: &mut Vec<usize>,
-  dirsMoved: &mut bool,
 ) -> Result<Option<UnitInputs>, AllocError> {
   const count = @cast<usize>(readU32(src, r))
   if (!r.ok || count > (src.len - r.pos) / 39) { return .Ok(.None) }
@@ -1842,7 +1910,6 @@ fn readInputs(
   const absentCount = @cast<usize>(readU32(src, r))
   if (!r.ok || absentCount > (src.len - r.pos) / 6) { return .Ok(.None) }
   if (movedDirs.len() > 0 && !out.absentKnown) { return .Ok(.None) }
-  *dirsMoved = movedDirs.len() > 0
   if (allowChanged) { try out.absent.reserve(absentCount) }
   for (var i: usize = 0; i < absentCount; i++) {
     const dir = readU16(src, r)
@@ -1889,8 +1956,7 @@ fn decodeUnitFragment(
   if (readU32(src, &mut r) != MAGIC_FRAG || !r.ok) { return .Ok(.None) }
   const record = readBytesView(src, &mut r)
   var changed = Vec<usize>.new(a)
-  var movedDirs = false
-  var inputs = match try readInputs(a, src, &mut r, batch, allowChanged, &mut changed, &mut movedDirs) {
+  var inputs = match try readInputs(a, src, &mut r, batch, allowChanged, &mut changed) {
     .Some(found) => found,
     .None => { return .Ok(.None) },
   }
@@ -1915,7 +1981,6 @@ fn decodeUnitFragment(
     .stderrBytes = stderrBytes,
     .inputs = inputs,
     .changed = changed,
-    .movedDirs = movedDirs,
   }))
 }
 
@@ -2016,6 +2081,7 @@ impl PersistCache {
       .isOutdated = false,
       .unitKey = Key128 { .high = 0, .low = 0 },
       .counters = emptyCounters(),
+      .shared = .None,
     }
   }
 
@@ -2025,9 +2091,10 @@ impl PersistCache {
   }
 
   /// Requires the committed index owner to remain alive and unpublished
-  /// until the worker has transferred its staged records and dropped.
-  pub unsafe fn worker(a: AllocRef, source: Option<CommittedIndex>) -> PersistCache {
+  /// until the worker has transferred its staged records and dropped, and `shared` to outlive it.
+  pub unsafe fn worker(a: AllocRef, source: Option<CommittedIndex>, shared: &SharedTokens) -> PersistCache {
     var cache = PersistCache.disabled(a)
+    cache.shared = .Some(@cast<*const SharedTokens>(shared))
     if let .Some(index) = source {
       cache.disk = .Some(DiskCache.worker(a, index))
     }
@@ -2090,6 +2157,7 @@ impl PersistCache {
         .isOutdated = false,
         .unitKey = Key128 { .high = 0, .low = 0 },
         .counters = emptyCounters(),
+        .shared = .None,
       }),
       .Err(err) => match err {
         DiskCacheFailure.Cache(_) => .Ok(PersistCache.disabled(a)),
@@ -2231,6 +2299,12 @@ impl PersistCache {
       },
       .None => Option<TokenFile>.None,
     }
+    if (Type.isVariant(&decoded, .None)) {
+      if let .Some(shared) = self.shared {
+        const tokens = unsafe { (&*shared).find(key) }
+        if let .Some(found) = tokens { decoded = try decodeTokenFile(a, found, rawBytes, contentHash, dialect, idents) }
+      }
+    }
     var hit = false
     match &decoded {
       .Some(_) => { hit = true },
@@ -2283,6 +2357,13 @@ impl PersistCache {
   ) -> Result<bool, AllocError> {
     if (!self.isEnabled()) { return .Ok(true) }
     const key = makeL1Key(tf.contentHash, tf.dialect)
+    var isNew = false
+    var place = Option<usize>.None
+    if let .Some(shared) = self.shared {
+      place = unsafe { (&*shared).place(key, true, &mut isNew) }
+      // Another thread stores it.
+      if (!isNew && Type.isVariant(&place, .Some)) { return .Ok(true) }
+    }
     var encoded = try encodeTokenFile(self._alloc, tf, rawBytes, idents)
     var stored = false
     match &mut self.disk {
@@ -2301,6 +2382,9 @@ impl PersistCache {
     }
     if (stored) {
       self.counters.l1Stores = self.counters.l1Stores + 1
+    }
+    if let .Some(at) = place {
+      if let .Some(shared) = self.shared { unsafe { (&*shared).give(at, key, encoded) } }
     }
     return .Ok(true)
   }
@@ -3395,4 +3479,23 @@ test "c.persist_cache an input that changed just before the build gets a stamp t
   expectTrue(sameStatEntry(live, recordable(live, changed + CLOCK_TICK_NS)))
   const gone = expectOk(batch.stat(expectOk(td.join("none.c")).asBytes()))
   expectTrue(sameStatEntry(gone, recordable(gone, 0)))
+}
+
+test "c.persist_cache threads find shared tokens once they are complete, and a place has one owner" {
+  var a = testAlloc()
+  const shared = expectOk(SharedTokens.new(a))
+  const key: Key128 = { .high = 5, .low = 8 }
+  const other: Key128 = { .high = 5, .low = 32 }
+  var isNew = false
+  const at = shared.place(key, true, &mut isNew)
+  expectTrue(isNew && Type.isVariant(&at, .Some))
+  expectNone<&[u8]>(shared.find(key))
+  isNew = false
+  _ = shared.place(key, true, &mut isNew)
+  expectFalse(isNew)
+  if let .Some(mine) = at { unsafe { shared.give(mine, key, expectOk(ByteBuf.fromStr(a, "tokens"))) } }
+  if let .Some(found) = shared.find(key) { expectEqual(found.len, 6usize) } else { expectTrue(false) }
+  expectNone<&[u8]>(shared.find(other))
+  _ = shared.place(other, true, &mut isNew)
+  expectTrue(isNew)
 }
