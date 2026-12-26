@@ -137,7 +137,7 @@ A constant index outside a fixed array is an error in every build (`V0102`). A p
 - no use of null, also not as a function that is called
 - no use of an array element that nothing has written, where some bytes are no value of its type, as for a `bool`, a reference or a function pointer. The borrow checker asks for a first value of the whole array (`V0069`), so only `unsafe` code can read such an element
 - no use of a local after its block has ended, also where the borrow checker missed it
-- every call keeps the `requires` of the function it calls
+- every call keeps the `requires` of the function it calls. A call of a `const fn` that the compiler runs itself, as in `const A = f(3)`, leaves nothing to prove, so the compiler checks it there: a broken `requires` is an error (`V0065`) that stops the command, and what such a clause calls has to be a `const fn` as well
 
 ```silk
 fn readU16(data: &[u8], at: usize) -> u16
