@@ -364,17 +364,21 @@ pub fn _hdrWakeBatch(buf: &[8]Waker, cnt: usize) {
   }
 }
 
-pub unsafe fn _hdrWaitDoneUninterruptible(hdr: *_FiberHeader, rt: &mut dyn Runtime) {
-  if (hdr == nullptr) return
-  while (!_hdrIsDone(hdr)) {
-    const w = rt.preparePark()
-    // The waker is invalid outside of a fiber, where `parkRaw` lets the others run for a while.
-    if (w.isValid() && !_hdrTryRegisterWaiter(hdr, w)) {
-      rt.cancelPark()
-      return
-    }
-    _ = rt.parkRaw(false)
+/// Lets others run while the fiber of `hdr` does. False once it has ended.
+unsafe fn _hdrPark(hdr: *_FiberHeader, rt: &mut dyn Runtime) -> bool {
+  if (_hdrIsDone(hdr)) { return false }
+  const w = rt.preparePark()
+  // The waker is invalid outside of a fiber, where `parkRaw` lets the others run for a while.
+  if (w.isValid() && !_hdrTryRegisterWaiter(hdr, w)) {
+    rt.cancelPark()
+    return false
   }
+  _ = rt.parkRaw(false)
+  return true
+}
+
+pub unsafe fn _hdrWaitDoneUninterruptible(hdr: *_FiberHeader, rt: &mut dyn Runtime) {
+  while (_hdrPark(hdr, rt)) {}
 }
 
 pub fn _fiberStateAlloc<T, E>(alloc: AllocRef, initRefs: u32) -> *_FiberState<T, E> {
@@ -787,53 +791,46 @@ pub effect fn forkLocalVoid(eff: HeapEffect<'static, void ? Runtime>) -> Fiber<U
 // Structured concurrency scope: Drop auto-interrupts and joins all remaining child fibers in LIFO order.
 pub struct _ScopeChild {
   hdr: *_FiberHeader,
-  fiberId: u64,
+  // The scheduler that it runs on.
+  rtRef: RuntimeRef,
   releaseFn: *unsafe fn(*void),
 }
 
 /// Its fibers may borrow what lives for `'a`, longer than the scope itself: dropping it interrupts them and waits for
-/// those that have begun. One that has not will not run any more. The scope stays in the variable that it was opened
-/// for, so nothing can keep it from being dropped.
+/// those that have begun, each on the scheduler that it was started on. One that has not will not run any more. The
+/// scope stays in the variable that it was opened for, so nothing can keep it from being dropped.
 [[scoped]]
 pub owned struct FiberScope<'a> {
   _rtRef: RuntimeRef,
   _children: Vec<_ScopeChild>,
-  _closed: bool,
 }
 
-unsafe fn _scopeRelease(child: _ScopeChild) {
+pub unsafe fn _scopeRelease(child: _ScopeChild) {
   const release = child.releaseFn
   release(@cast<*void>(child.hdr))
 }
 
+pub unsafe fn _scopeEnd(scope: &mut FiberScope, child: _ScopeChild) {
+  var rtRef = child.rtRef
+  rtRef.interruptRaw((*child.hdr).fiberId)
+  if (rtRef._raw[0] == scope._rtRef._raw[0]) {
+    _hdrWaitDoneUninterruptible(child.hdr, &mut rtRef)
+    return
+  }
+  // It may wait for a fiber beside the caller, so both schedulers go on.
+  while (_hdrPark(child.hdr, &mut rtRef)) { _ = scope._rtRef.parkTimeoutRaw(1, false) }
+}
+
 pub unsafe fn _scopeCleanup(scope: &mut FiberScope) {
-  if (scope._closed) return
-  scope._closed = true
   while (true) {
-    const last = scope._children.asSlice()
-    if (last.len == 0) return
-    if (!_hdrIsDone(last[last.len - 1].hdr)) { break }
-    if let .Some(child) = scope._children.pop() { _scopeRelease(child) }
+    const children = scope._children.asSlice()
+    if (children.len == 0) { return }
+    const last = children[children.len - 1]
+    // Only a scheduler that is not finished has a child that is not done: see `LocalScheduler.drop`.
+    if (!_hdrIsDone(last.hdr)) { _scopeEnd(scope, last) }
+    _ = scope._children.pop()
+    _scopeRelease(last)
   }
-  // Only a scheduler that is not finished has a child that is not done: see `LocalScheduler.drop`.
-  var rtRef = scope._rtRef
-  var rt: &mut dyn Runtime = &mut rtRef
-  var prev = rt.enterUninterruptible()
-  while (scope._children.len() > 0) {
-    match scope._children.pop() {
-      .Some(child) => {
-        if (!_hdrIsDone(child.hdr)) {
-          if (child.fiberId != 0) {
-            rt.interruptRaw(child.fiberId)
-          }
-          _hdrWaitDoneUninterruptible(child.hdr, rt)
-        }
-        _scopeRelease(child)
-      },
-      .None => { break },
-    }
-  }
-  rt.exitUninterruptible(prev)
 }
 
 impl<'a> Drop for FiberScope<'a> {
@@ -842,24 +839,19 @@ impl<'a> Drop for FiberScope<'a> {
   }
 }
 
-pub unsafe fn _scopeTrack<T, E>(scope: &mut FiberScope, f: &Fiber<T, E>) {
+pub unsafe fn _scopeTrack<T, E>(scope: &mut FiberScope, rtRef: RuntimeRef, f: &Fiber<T, E>) {
   if (f._state == nullptr) return
   var child: _ScopeChild = {
     .hdr = &mut (*f._state).hdr,
-    .fiberId = f._fiberId.id,
+    .rtRef = rtRef,
     .releaseFn = _fiberStateReleaseRaw<T, E>,
   }
   match scope._children.push(child) {
     .Ok(_) => {},
     .Err(_) => {
       // Failed to track child in scope Vec: interrupt, await, and release scope's ref immediately.
-      var rtRef = scope._rtRef
-      var rt: &mut dyn Runtime = &mut rtRef
-      if (child.fiberId != 0) {
-        rt.interruptRaw(child.fiberId)
-      }
-      _hdrWaitDoneUninterruptible(child.hdr, rt)
-      _fiberStateRelease<T, E>(f._state)
+      _scopeEnd(scope, child)
+      _scopeRelease(child)
     },
   }
 }
@@ -868,7 +860,7 @@ impl<'a> FiberScope<'a> {
   pub effect fn open() -> FiberScope<'a> ? Runtime {
     const rtRef = unsafe { Runtime.handle() }
     return {
-      ._rtRef = rtRef, ._children = Vec<_ScopeChild>.new(rtRef.allocator()), ._closed = false
+      ._rtRef = rtRef, ._children = Vec<_ScopeChild>.new(rtRef.allocator())
     }
   }
 
@@ -879,45 +871,46 @@ impl<'a> FiberScope<'a> {
   pub effect fn fork<T: Send, E: Send>(self: &mut Self, eff: send HeapEffect<'a, T ! E ? Runtime>) -> Fiber<T, E> ? Runtime {
     var rtRef = unsafe { Runtime.handle() }
     var f = unsafe { _spawnFiberWithRefs<T, E>(&mut rtRef, eff, false, 3) }
-    unsafe { _scopeTrack<T, E>(self, &f) }
+    unsafe { _scopeTrack<T, E>(self, rtRef, &f) }
     return f
   }
 
   pub effect fn forkOk<T: Send>(self: &mut Self, eff: send HeapEffect<'a, T ? Runtime>) -> Fiber<T, NoErr> ? Runtime {
     var rtRef = unsafe { Runtime.handle() }
     var f = unsafe { _spawnFiberOkWithRefs<T>(&mut rtRef, eff, false, 3) }
-    unsafe { _scopeTrack<T, NoErr>(self, &f) }
+    unsafe { _scopeTrack<T, NoErr>(self, rtRef, &f) }
     return f
   }
 
   pub effect fn forkVoid(self: &mut Self, eff: send HeapEffect<'a, void ? Runtime>) -> Fiber<Unit, NoErr> ? Runtime {
     var rtRef = unsafe { Runtime.handle() }
     var f = unsafe { _spawnFiberVoidWithRefs(&mut rtRef, eff, false, 3) }
-    unsafe { _scopeTrack<Unit, NoErr>(self, &f) }
+    unsafe { _scopeTrack<Unit, NoErr>(self, rtRef, &f) }
     return f
   }
 
   pub effect fn forkLocal<T, E>(self: &mut Self, eff: HeapEffect<'a, T ! E ? Runtime>) -> Fiber<T, E> ? Runtime {
     var rtRef = unsafe { Runtime.handle() }
     var f = unsafe { _spawnFiberWithRefs<T, E>(&mut rtRef, eff, true, 3) }
-    unsafe { _scopeTrack<T, E>(self, &f) }
+    unsafe { _scopeTrack<T, E>(self, rtRef, &f) }
     return f
   }
 
   pub effect fn forkLocalOk<T>(self: &mut Self, eff: HeapEffect<'a, T ? Runtime>) -> Fiber<T, NoErr> ? Runtime {
     var rtRef = unsafe { Runtime.handle() }
     var f = unsafe { _spawnFiberOkWithRefs<T>(&mut rtRef, eff, true, 3) }
-    unsafe { _scopeTrack<T, NoErr>(self, &f) }
+    unsafe { _scopeTrack<T, NoErr>(self, rtRef, &f) }
     return f
   }
 
   pub effect fn forkLocalVoid(self: &mut Self, eff: HeapEffect<'a, void ? Runtime>) -> Fiber<Unit, NoErr> ? Runtime {
     var rtRef = unsafe { Runtime.handle() }
     var f = unsafe { _spawnFiberVoidWithRefs(&mut rtRef, eff, true, 3) }
-    unsafe { _scopeTrack<Unit, NoErr>(self, &f) }
+    unsafe { _scopeTrack<Unit, NoErr>(self, rtRef, &f) }
     return f
   }
 
+  /// Ends the fibers that it has so far.
   pub effect fn close(self: &mut Self) ? Runtime {
     unsafe { _scopeCleanup(self) }
   }
