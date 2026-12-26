@@ -1,0 +1,2160 @@
+//! Memory as terms: what each load reads after any sequence of stores, copies and unknown changes.
+//!
+//! Memory is split into regions that no address can cross: a stack slot, the target of an exclusive
+//! parameter, a constant object, and everything else ("outside"), whose offsets are whole addresses.
+//! The content of a region is a chain of writes, newest first, that ends in unknown bytes. A chain
+//! is never changed, so states share them.
+//!
+//! An address is an ordinary term: the variable that stands for its region's start plus an offset.
+//! An address made of values the proof knows nothing about ("wild") may point into any region whose
+//! address left the proof ("exposed"), and is treated that way. So each region that a wild value may
+//! point into has to be exposed before that value exists. One type keeps this rule: a wild value is
+//! made from a `Class`, only this file can make a `Class`, and whatever makes a wild one exposes first.
+//!
+//! Values leave the proof when unknown code gets them or when they are stored where unknown code can
+//! read. `expose` and `hold` see to that. A term shows every region whose address it is made of, however
+//! it is made, so they find all of them.
+import backend.ssa_data { DataObject }
+import lang.verify.program { NONE, Program }
+import lang.verify.solver { Solver }
+import lang.verify.term { FALSE, TRUE, TermMap, Terms, arityOf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { startsWith }
+
+/// The maker of values that a loop left.
+pub const LOOP: u32 = NONE - 1
+/// The size of a range that covers its whole region, or of a region of unknown size.
+pub const WHOLE: u64 = ~0u64
+/// The region of every address that is not in another one.
+pub const OUTSIDE: u32 = 0
+
+/// What a term is made of. `LOCAL` is an address that shows its region, `WILD` may be any exposed address.
+pub const LOCAL: u8 = 1
+pub const CONSTANT: u8 = 2
+pub const WILD: u8 = 4
+/// A number made from single bits of `LOCAL` addresses. Its parts show their regions.
+pub const NUMBER: u8 = 8
+/// The address of an object that the program may change.
+pub const GLOBAL: u8 = 16
+/// A number that can be an exposed address, bit by bit. Where it is used as an address it becomes wild.
+pub const BITS: u8 = 32
+/// The address of a constant, which does not show: one that was forgotten which it is, or read from a constant.
+pub const LOST: u8 = 64
+const SHOWN: u8 = LOCAL | NUMBER
+
+// The marks of values, and of all that a region holds. Next to what a term is made of, each says that something good is
+// known: whatever makes a value gives it the marks that it can vouch for, and one that has none is in doubt. So a path
+// that forgets a mark costs a proof, and makes no wrong one. The values that meet have the marks that all of them have,
+// see `both`.
+//
+/// An address among the values is good for as many bytes as the program says when it reads it as a raw pointer. It is
+/// none that leads into an object of the program or came from a function of it.
+const OUTER: u16 = 256
+/// It is not null, as far as the program and what it got say.
+pub const SOLID: u16 = 512
+/// That goes for a function as well, which nothing but its type vouches for. A null from a function of the program is
+/// left to whoever reads through it, but whoever calls it has to know.
+pub const REAL: u16 = 1024
+/// Something wrote all of the bytes.
+const WRITTEN: u16 = 2048
+/// All of these.
+const GOOD: u16 = OUTER | SOLID | REAL | WRITTEN
+// Nothing wrote any of the bytes. The compiler lets nobody read them.
+const BLANK: u16 = 4096
+const MARKS: u16 = GOOD | BLANK
+// What only a class has: there are values.
+const SEEN: u16 = 128
+// In the place of it, for a term: an address was seen among the variables in it.
+const IS_ADDRESS: u16 = 128
+
+// What is known of values of which each is one of the two kinds.
+fn both(x: u16, y: u16) -> u16 { return ((x | y) & ~MARKS) | (x & y & MARKS) }
+
+/// How the program uses a value, which decides what a number in it means.
+pub enum Use : u8 {
+  /// It moves bytes of any type.
+  Bytes,
+  Number,
+  /// An address that is no raw pointer from outside.
+  Address,
+  Raw,
+}
+
+// Where the addresses are that a loop chose in a constant: a multiple of `step` past `first`, or right there when `step`
+// is 0.
+struct Entries { region: u32, first: u64, step: u64 }
+
+const NO_PLACE: Place = Place { .region = NONE, .root = 0, .low = 0 }
+const NO_ENTRIES: Entries = Entries { .region = NONE, .first = 0, .step = 0 }
+
+/// What the values are that something left in one place: what they are made of and their marks, and the one region that
+/// all are addresses in, or the entries of a constant that all are addresses of.
+pub struct Class {
+  holds: u16,
+  _region: u32,
+  _entries: Entries,
+}
+
+/// The class of no value at all.
+pub const UNSEEN: Class = Class { .holds = MARKS, ._region = NONE, ._entries = NO_ENTRIES }
+/// Numbers that have nothing to do with addresses.
+pub const HARMLESS: Class = Class { .holds = SEEN | GOOD, ._region = NONE, ._entries = NO_ENTRIES }
+/// What is in a variable before anything is, where the compiler looks after it.
+pub const EMPTY: Class = Class { .holds = SEEN | BLANK | WRITTEN, ._region = NONE, ._entries = NO_ENTRIES }
+/// The same where nobody does.
+pub const LEFTOVER: Class = Class { .holds = SEEN | BLANK, ._region = NONE, ._entries = NO_ENTRIES }
+
+fn plain(holds: u16) -> Class { return Class { .holds = SEEN | holds, ._region = NONE, ._entries = NO_ENTRIES } }
+
+impl Class {
+  /// The region that all values are addresses in, or `NONE`.
+  pub fn region(self: &Self) -> u32 { return self._region }
+  pub fn isSame(self: &Self, other: Class) -> bool {
+    const x = &self._entries
+    const y = &other._entries
+    return self.holds == other.holds && self._region == other._region && x.region == y.region && x.first == y.first && x.step == y.step
+  }
+  fn isUnseen(self: &Self) -> bool { return (self.holds & SEEN) == 0 }
+  fn isBlank(self: &Self) -> bool { return (self.holds & BLANK) != 0 && !self.isUnseen() }
+
+  /// The class of what a function of the program with a contract gives back. All that anyone promises for it is the
+  /// contract and its type, so a raw pointer may be null.
+  pub fn fromResult(self: &Self) -> Class { return plain((self.holds & ~MARKS) | WRITTEN) }
+
+  pub fn marks(self: &Self) -> u16 { return self.holds & MARKS }
+
+  /// This without the marks that are not in `marks`.
+  pub fn within(self: &Self, marks: u16) -> Class { return plain((self.holds & ~MARKS) | (self.holds & marks & MARKS)) }
+
+  /// The class of what such a function leaves in memory. A raw pointer there is taken for good, as every container
+  /// does with its elements, but not one that is called.
+  pub fn fromWrites(self: &Self) -> Class { return plain((self.holds & ~MARKS) | OUTER | SOLID | WRITTEN) }
+}
+
+fn greatestIn(x: u64, y: u64) -> u64 {
+  var a = x
+  var b = y
+  while (b != 0) {
+    const rest = a % b
+    a = b
+    b = rest
+  }
+  return a
+}
+
+// The entries of both, or none when no one table has them.
+fn entriesOf(x: &Entries, y: &Entries) -> Entries {
+  if (x.region != y.region || x.region == NONE) { return NO_ENTRIES }
+  const apart: u64 = x.first > y.first ? x.first - y.first : y.first - x.first
+  const step = greatestIn(greatestIn(x.step, y.step), apart)
+  return Entries { .region = x.region, .first = step == 0 ? x.first : x.first % step, .step = step }
+}
+
+// What can use an exposed address: only methods that have to forget it, any code that is not known, or that and whoever
+// finds it in memory. Each is more than the one before.
+const LENT: u8 = 1
+const KEPT: u8 = 2
+const FOUND: u8 = 3
+
+const MOST_TARGETS: usize = 8
+// The same where nothing but whether it is inside of them is asked.
+const MOST_KNOWN: usize = 64
+const MOST_ELEMENTS: u64 = 256
+const MOST_SETTLED: u32 = 64
+// How many parts of an address are looked at for a power of two that divides it.
+const MOST_NESTED: u32 = 8
+// How many summands of an address are looked at for what it is computed from.
+pub const MOST_SUMMANDS: u32 = 64
+// How many bytes are looked at one by one when the marks of a whole region do not say enough.
+const MOST_READ: u64 = 128
+// How many choices of an address to go through for null.
+const MOST_CHOICES: u32 = 512
+// A read that is about to be nested this deep reads what is below first, this many links apart, so that it
+// finds the rest done. Past the second number it gives up.
+const DEEP: u32 = 128
+const MOST_DEEP: u32 = 1024
+// What a read that is part of another one costs beside the links it goes through, in links.
+const READING: u64 = 16
+/// More than any budget.
+pub const GIVEN_UP: u64 = 1u64 << 60
+
+pub enum Source : u8 {
+  /// An argument of the function to prove. `owner` is its position.
+  Input,
+  /// Bytes that memory held on entry. `owner` is the piece.
+  Entry,
+  /// The start of region `owner`.
+  Base,
+  /// The address of entity `owner`.
+  Symbol,
+  /// Anything the proof does not know. `owner` is the called entity, or `NONE`.
+  Opaque,
+}
+
+/// What a proof may take an address for that it knows nothing else about.
+pub enum Trust : u8 {
+  /// Nothing read it as an address yet.
+  Unseen,
+  /// One of an object that ends somewhere, or a number. This is what every address is until its type says otherwise.
+  Limited,
+  /// A raw pointer that came from outside as one. Whoever uses it says that it is good for that.
+  Raw,
+}
+
+pub struct Origin {
+  pub source: Source,
+  pub trust: Trust,
+  // Any of `WILD`, `BITS` and `LOST`, and its marks.
+  holds: u16,
+  pub owner: u32,
+  pub place: u64,
+  pub variable: u32,
+  facts: u32,
+}
+
+pub enum RegionKind : u8 { Outside, Slot, Exclusive, Constant, Runtime }
+
+pub struct Region {
+  pub kind: RegionKind,
+  pub isExposed: bool,
+  /// Whether an address that nothing is known of can be one in here. When only code that is not known can see it, that
+  /// takes an address which such code gave or wrote, see `isKept`.
+  pub isFound: bool,
+  /// Whether code that is not known may have kept an address in here for later. Not when only methods got one that
+  /// have to keep a contract, see `Executor.checkKeeping`.
+  pub isKept: bool,
+  pub isDead: bool,
+  /// Whether it is a slot that only exists from where it starts to where it ends, see `Executor.isGone`.
+  pub isScoped: bool,
+  /// What was ever stored in it. For one that is not followed also the marks that all in it has.
+  pub holds: u16,
+  /// Whether its address can be null, as that of an empty slice.
+  pub isNullable: bool,
+  /// Whether the program itself uses it, not only a contract.
+  pub isProgram: bool,
+  /// Where a state keeps its content, or `NONE` when no state does: that of a constant, or of a dead region.
+  pub cell: u32,
+  pub base: u32,
+  pub size: u64,
+  pub alignment: u64,
+  pub entity: u32,
+  /// Its content before any write.
+  pub start: u32,
+  // What it holds, linked by `next`.
+  held: u32,
+  visit: u32,
+}
+
+/// A moment of a run, by how much there was. `NOWHERE` where one of the two says nothing.
+pub struct Made {
+  pub variables: usize,
+  pub epochs: usize,
+}
+
+pub const NOWHERE: usize = ~0usize
+
+/// `root + low` bytes into a region.
+pub struct Place {
+  pub region: u32,
+  pub root: u32,
+  pub low: u64,
+}
+
+/// One of the places an address can be. The guards of all of them cover every case.
+pub struct Target {
+  pub guard: u32,
+  pub at: Place,
+}
+
+enum LinkKind : u8 { Start, Store, Fill, Copy, Unknown, Join }
+
+struct Link {
+  kind: LinkKind,
+  before: u32,
+  // The range it writes: `size` bytes, or `length` when that is a term.
+  root: u32,
+  low: u64,
+  size: u64,
+  length: u32,
+  // A stored value, a filled byte, an epoch, or a join's guard.
+  value: u32,
+  // The marks of what it writes, and those that all of the content has after it. That is more than all has that was ever
+  // in the region.
+  own: u16,
+  marks: u16,
+  // What a copy read. A join's second chain is `from`.
+  from: u32,
+  source: Place,
+}
+
+/// The content of a region after some of it was forgotten, and what is there now.
+pub struct Forgotten {
+  pub head: u32,
+  pub class: Class,
+}
+
+// Bytes nothing is known about but that they stay the same.
+struct Epoch {
+  isEntry: bool,
+  holds: u16,
+  owner: u32,
+  place: u64,
+  // Its pieces known to the solver, linked by `nextSettled`.
+  settled: u32,
+  count: u32,
+}
+
+// The bytes of an epoch that some load asked for.
+struct Piece {
+  region: u32,
+  epoch: u32,
+  root: u32,
+  low: u64,
+  size: u32,
+  variable: u32,
+  next: u32,
+  nextSettled: u32,
+}
+
+/// Where bytes held on entry are.
+pub struct EntryPiece {
+  pub region: u32,
+  pub root: u32,
+  pub low: u64,
+  pub size: u32,
+}
+
+// A read that another one comes to.
+struct Below { head: u32, at: Place }
+
+struct Fact { term: u32, next: u32 }
+
+// A region holds `term`, which shows addresses, or whatever region `source` holds.
+struct Held { term: u32, source: u32, next: u32 }
+
+struct Entry { a: u32, b: u32, c: u64, d: u32, value: u32, turn: u32 }
+
+/// A map from four numbers to one. Clearing it takes no time.
+pub owned struct Table {
+  _entries: Vec<Entry>,
+  _count: usize,
+  _turn: u32,
+}
+
+impl Table {
+  pub fn new(a: AllocRef) -> Result<Self, AllocError> {
+    const none = Entry { .a = 0, .b = 0, .c = 0, .d = 0, .value = 0, .turn = 0 }
+    var entries = Vec<Entry>.new(a)
+    try entries.pushRepeated(none, 256)
+    return .Ok(Table { ._entries = entries, ._count = 0, ._turn = 1 })
+  }
+
+  pub fn clear(self: &mut Self) {
+    self._count = 0
+    self._turn++
+    if (self._turn != 0) { return }
+    var entries = self._entries.asMutSlice()
+    for (var i = 0usize; i < entries.len; i++) { entries[i].turn = 0 }
+    self._turn = 1
+  }
+
+  fn placeOf(self: &Self, a: u32, b: u32, c: u64, d: u32) -> usize {
+    var hash = (@cast<u64>(a) << 32 | b) * 0x9E3779B97F4A7C15u64
+    hash = (hash ^ (hash >> 32) ^ c) * 0xD6E8FEB86659FD93u64
+    hash = (hash ^ (hash >> 32) ^ d) * 0x9E3779B97F4A7C15u64
+    const entries = self._entries.asSlice()
+    const last = entries.len - 1
+    var at = @cast<usize>(hash >> 32) & last
+    while (entries[at].turn == self._turn) {
+      const e = &entries[at]
+      if (e.a == a && e.b == b && e.c == c && e.d == d) { return at }
+      at = (at + 1) & last
+    }
+    return at
+  }
+
+  /// The value of a key, or `NONE`.
+  pub fn get(self: &Self, a: u32, b: u32, c: u64, d: u32) -> u32 {
+    const e = &self._entries.asSlice()[self.placeOf(a, b, c, d)]
+    return e.turn == self._turn ? e.value : NONE
+  }
+
+  pub fn set(self: &mut Self, a: u32, b: u32, c: u64, d: u32, value: u32) -> Result<bool, AllocError> {
+    if ((self._count + 1) * 2 > self._entries.len()) {
+      const none = Entry { .a = 0, .b = 0, .c = 0, .d = 0, .value = 0, .turn = 0 }
+      var bigger = Vec<Entry>.new(self._entries.allocator())
+      try bigger.pushRepeated(none, self._entries.len() * 2)
+      var old = Table { ._entries = bigger, ._count = 0, ._turn = 1 }
+      const entries = self._entries.asSlice()
+      for (var i = 0usize; i < entries.len; i++) {
+        const e = entries[i]
+        if (e.turn == self._turn) { try old.set(e.a, e.b, e.c, e.d, e.value) }
+      }
+      *self = old
+    }
+    const at = self.placeOf(a, b, c, d)
+    if (self._entries.asSlice()[at].turn != self._turn) { self._count++ }
+    self._entries.asMutSlice()[at] = Entry { .a = a, .b = b, .c = c, .d = d, .value = value, .turn = self._turn }
+    return .Ok(true)
+  }
+}
+
+// How far one address is from another: `delta` bytes, or a term.
+struct Gap {
+  isKnown: bool,
+  isApart: bool,
+  delta: u64,
+  term: u32,
+}
+
+enum Cover : u8 { Inside, Apart, Partly }
+
+// How `size` bytes that start `delta` past the start of a range of `length` bytes lie to it.
+fn coverOf(delta: u64, size: u32, length: u64) -> Cover {
+  if (length == WHOLE) { return .Inside }
+  if (length == 0) { return .Apart }
+  if (delta < length) { return length - delta >= size ? .Inside : .Partly }
+  return 0 - delta >= size ? .Apart : .Partly
+}
+
+// Whether one of the addresses at `first`, `first + step` and so on in `object` is null. Only the first when `step` is 0.
+fn hasNull(object: &DataObject, first: u64, step: u64) -> bool {
+  const bytes = object.image.asBytes()
+  const pointers = object.pointers.asSlice()
+  if (first > bytes.len || bytes.len - first < 8) { return true }
+  const count: u64 = step == 0 ? 1 : (bytes.len - first - 8) / step + 1
+  // They are in order of their places. One that is not only counts as null.
+  var next = 0usize
+  for (var k = 0u64; k < count; k++) {
+    const at = first + k * step
+    while (next < pointers.len && pointers[next].offset < at) { next++ }
+    if (next < pointers.len && pointers[next].offset == at) { continue }
+    var isZero = true
+    for (var i = 0u64; i < 8; i++) { if (bytes[at + i] != 0) { isZero = false } }
+    if (isZero) { return true }
+  }
+  return false
+}
+
+pub owned struct Memory<'a> {
+  pub terms: Terms,
+  pub origins: Vec<Origin>,
+  pub regions: Vec<Region>,
+  /// How often a region was exposed, or to more code than before.
+  pub exposures: u32,
+  /// How often another constant was.
+  pub losses: u32,
+  // The marks that all has in the constants that left the proof, and in those that they lead to.
+  pub lost: u16,
+  // By entity, the marks of all that a constant has, or 0. They stay the same from proof to proof.
+  constants: Vec<u16>,
+  // By entity, whether the constant is one of those that left.
+  isLost: Vec<bool>,
+  // Those that are, and those still to go through.
+  lostOnes: Vec<u32>,
+  // For variables that a loop left: the entries that they are addresses of.
+  entries: TermMap<Entries>,
+  // The distances that an index added to an address. None of them wraps.
+  steps: TermMap<bool>,
+  // Terms whose constants all left the proof.
+  parted: TermMap<bool>,
+  // Whether code that kept nothing got the address of a region.
+  isLent: bool,
+  /// Whether what `expose` gets goes only to code that is not known, see `Region.isFound`.
+  pub isLending: bool,
+  /// Whether that code also has to forget it, see `Region.isKept`.
+  pub isPromised: bool,
+  // Whether there is any memory that nothing wrote.
+  pub isAnyUnset: bool,
+  /// The variables that are raw pointers from outside, in the order in which they were seen.
+  pub raws: Vec<u32>,
+  // After how many places that are not known `aimWhen` still goes on.
+  aimingOn: u32,
+  /// Whether an address of a region that has ended is somewhere where nothing is known of it.
+  pub isAnyStray: bool,
+  pub targets: Vec<Target>,
+  /// Whether inputs are numbers. Bytes held on entry then come from `bytes`: by region, `objectOf`
+  /// the root, and offset.
+  pub isConcrete: bool,
+  pub bytes: Table,
+  /// How many bytes were read that `bytes` does not have.
+  pub gaps: u64,
+  program: &'a Program<'a>,
+  links: Vec<Link>,
+  epochs: Vec<Epoch>,
+  pieces: Vec<Piece>,
+  // The first piece of an epoch and root.
+  firstPiece: Table,
+  reads: Table,
+  held: Vec<Held>,
+  facts: Vec<Fact>,
+  // What each term is made of, for the first terms.
+  kinds: Vec<u8>,
+  // The marks of each term as a number, for the first terms, and `IS_ADDRESS`.
+  marks: Vec<u16>,
+  // Terms whose variables' facts the solver has.
+  settled: Vec<bool>,
+  stack: Vec<u32>,
+  // The address of each entity, or `NONE`.
+  symbols: Vec<u32>,
+  /// The entities that have one, whose data the proof may have read.
+  pub named: Vec<u32>,
+  visit: u32,
+  // Terms whose regions are all exposed: to what, see `LENT`.
+  exposed: TermMap<u8>,
+  // What `expose` still has to go through.
+  leaving: Vec<u32>,
+  /// Terms that the program used as addresses.
+  pub pointers: TermMap<bool>,
+  /// Terms that the program compared with null.
+  pub doubted: TermMap<bool>,
+  // Terms that a loop computed as numbers, possibly along paths that an address decided.
+  numbers: TermMap<bool>,
+  // Terms that the program used as addresses though they are no raw pointers from outside. Their parts may not tell.
+  limited: TermMap<bool>,
+  // The last address that was read, and the variables that it was the first to show.
+  latest: u32,
+  fresh: Vec<u32>,
+  /// How many links reads went through.
+  pub looks: u64,
+  depth: u32,
+}
+
+impl<'a> Memory<'a> {
+  pub fn new(a: AllocRef, program: &'a Program<'a>) -> Result<Memory<'a>, AllocError> {
+    return .Ok(Memory {
+      .terms = try Terms.new(a), .origins = Vec<Origin>.new(a), .regions = Vec<Region>.new(a), .exposures = 0, .isLent = false, .isLending = false, .isPromised = false,
+      .losses = 0, .lost = GOOD, .constants = Vec<u16>.new(a), .isLost = Vec<bool>.new(a), .lostOnes = Vec<u32>.new(a), .entries = TermMap<Entries>.new(a),
+      .steps = TermMap<bool>.new(a), .parted = TermMap<bool>.new(a), .marks = Vec<u16>.new(a), .isAnyUnset = false, .isAnyStray = false, .aimingOn = 0, .raws = Vec<u32>.new(a),
+      .targets = Vec<Target>.new(a), .isConcrete = false, .bytes = try Table.new(a), .gaps = 0, .program = program,
+      .links = Vec<Link>.new(a), .epochs = Vec<Epoch>.new(a), .pieces = Vec<Piece>.new(a),
+      .firstPiece = try Table.new(a), .reads = try Table.new(a), .held = Vec<Held>.new(a), .facts = Vec<Fact>.new(a),
+      .kinds = Vec<u8>.new(a), .settled = Vec<bool>.new(a), .stack = Vec<u32>.new(a), .symbols = Vec<u32>.new(a), .named = Vec<u32>.new(a),
+      .visit = 0, .exposed = TermMap<u8>.new(a), .leaving = Vec<u32>.new(a), .pointers = TermMap<bool>.new(a),
+      .doubted = TermMap<bool>.new(a), .numbers = TermMap<bool>.new(a), .limited = TermMap<bool>.new(a),
+      .latest = NONE, .fresh = Vec<u32>.new(a), .looks = 0, .depth = 0,
+    })
+  }
+
+  /// Forgets everything but the program and `bytes`.
+  pub fn clear(self: &mut Self) -> Result<bool, AllocError> {
+    try self.terms.clear()
+    self.origins.clear()
+    self.regions.clear()
+    self.exposures = 0
+    self.losses = 0
+    self.lost = GOOD
+    while let .Some(id) = self.lostOnes.pop() { self.isLost.asMutSlice()[id] = false }
+    self.entries.reset()
+    self.steps.reset()
+    self.parted.reset()
+    self.marks.clear()
+    self.isLent = false
+    self.isLending = false
+    self.isPromised = false
+    self.isAnyUnset = false
+    self.isAnyStray = false
+    self.raws.clear()
+    self.links.clear()
+    self.epochs.clear()
+    self.pieces.clear()
+    self.firstPiece.clear()
+    self.reads.clear()
+    self.held.clear()
+    self.facts.clear()
+    self.kinds.clear()
+    self.settled.clear()
+    self.exposed.reset()
+    self.pointers.reset()
+    self.doubted.reset()
+    self.numbers.reset()
+    self.limited.reset()
+    self.latest = NONE
+    self.fresh.clear()
+    self.looks = 0
+    self.depth = 0
+    self.gaps = 0
+    if (self.symbols.isEmpty()) { try self.symbols.pushRepeated(NONE, self.program.entityCount()) }
+    for (var i = 0usize; i < self.named.len(); i++) { self.symbols.asMutSlice()[*self.named.at(i)] = NONE }
+    self.named.clear()
+    const start = try self.startLink(true, GOOD, NONE, 0)
+    const zero = try self.word(0)
+    return self.regions.push(Region {
+      .kind = .Outside, .isExposed = true, .isFound = true, .isKept = true, .isDead = false, .isScoped = false, .holds = 0, .isNullable = true, .isProgram = true,
+      .cell = 0, .base = zero, .size = WHOLE, .alignment = 1, .entity = NONE, .start = start, .held = NONE, .visit = 0,
+    })
+  }
+
+  pub fn word(self: &mut Self, value: u64) -> Result<u32, AllocError> { return self.terms.constant(64, value, 0) }
+
+  /// A new symbol that is no address the proof knows. What comes in, or is of the program, has the marks that its kind
+  /// of source vouches for. Nothing vouches for anything else, which is what `unknown` is for.
+  pub fn variable(self: &mut Self, width: u32, source: Source, owner: u32, place: u64) -> Result<u32, AllocError> {
+    const marks: u16 = match source {
+      .Input => GOOD,
+      .Base | .Symbol => SOLID | REAL | WRITTEN,
+      .Entry | .Opaque => 0,
+    }
+    return self.symbolOf(width, source, marks, owner, place)
+  }
+
+  fn symbolOf(self: &mut Self, width: u32, source: Source, holds: u16, owner: u32, place: u64) -> Result<u32, AllocError> {
+    const t = try self.terms.variable(width, @cast<u32>(self.origins.len()))
+    try self.origins.push(Origin {
+      .source = source, .trust = .Unseen, .holds = holds, .owner = owner, .place = place, .variable = t, .facts = NONE,
+    })
+    return .Ok(t)
+  }
+
+  /// The class of whatever unknown code or memory makes of `from`. It is `NONE` when all they had to make
+  /// it from had left the proof before. What such code gives is taken for what its type says.
+  pub fn anything(self: &mut Self, from: u32) -> Result<Class, AllocError> {
+    if (from != NONE) { try self.expose(from) }
+    return .Ok(plain(WILD | GOOD))
+  }
+
+  /// `class` for an address that was made from `value`.
+  pub fn madeFrom(self: &mut Self, class: Class, value: u32, use: Use) -> Result<Class, AllocError> {
+    const marks = try self.marksOf(value, use)
+    return .Ok(class.within(marks))
+  }
+
+  /// Whether `t` is bytes from memory that could be a raw pointer from outside if their type says so.
+  pub fn isOpen(self: &Self, t: u32) -> bool {
+    if (!self.terms.isVariable(t)) { return false }
+    const origin = self.originOf(t)
+    return origin.trust != .Limited && (origin.holds & OUTER) != 0
+  }
+
+  /// `class` for what is at an address that can be that of a constant that left the proof.
+  pub fn heldInLost(self: &Self, class: Class) -> Class { return class.within(self.lost) }
+
+  /// Like `anything`, for what is only a number.
+  pub fn anyNumber(self: &mut Self, from: u32) -> Result<Class, AllocError> {
+    if (from != NONE) { try self.expose(from) }
+    return .Ok(plain(BITS | GOOD))
+  }
+
+  /// Any value of the class `class`. `entity` is the function that made it, or `NONE`.
+  pub fn unknown(self: &mut Self, width: u32, class: Class, entity: u32, place: u64) -> Result<u32, AllocError> {
+    const holds = class.holds & ~SEEN
+    if (class.region() != NONE) {
+      const offset = try self.symbolOf(width, .Opaque, BITS | (holds & MARKS), entity, place)
+      return self.terms.add(self.regions.at(class.region()).base, offset)
+    }
+    const t = try self.symbolOf(width, .Opaque, holds, entity, place)
+    if (class._entries.region != NONE && width == 64) { try self.entries.add(t, class._entries) }
+    return .Ok(t)
+  }
+
+  pub fn originOf(self: &Self, variable: u32) -> Origin { return *self.origins.at(self.terms.variableTag(variable)) }
+
+  /// Whether a fact is known about `variable`.
+  pub fn isDescribed(self: &Self, variable: u32) -> bool { return self.originOf(variable).facts != NONE }
+
+  /// What `t` is made of: `LOCAL`, `CONSTANT` and so on.
+  pub fn kindOf(self: &mut Self, t: u32) -> Result<u8, AllocError> {
+    while (self.kinds.len() <= t) {
+      const node = self.terms.node(@cast<u32>(self.kinds.len()))
+      const arity = arityOf(node.op)
+      const kinds = self.kinds.asSlice()
+      var kind = 0u8
+      if (node.op == .Variable) {
+        const origin = *self.origins.at(node.a)
+        if (origin.source == .Base) { kind = self.regions.at(origin.owner).kind == .Constant ? CONSTANT : LOCAL }
+        if (origin.source == .Symbol) {
+          const what = self.program.entity(origin.owner)
+          if (what.function == NONE && !what.isConstant) { kind = GLOBAL }
+        }
+        kind |= @cast<u8>(origin.holds & 127)
+      }
+      if (arity > 0) { kind = kinds[node.a] }
+      if (arity > 1) { kind |= kinds[node.b] }
+      if (arity > 2) { kind |= kinds[node.c] }
+      // A bit is no address, but many of them can make one.
+      if (node.width == 1) { kind = (kind & (LOCAL | NUMBER)) != 0 ? NUMBER : (kind & (WILD | BITS)) != 0 ? BITS : 0u8 }
+      try self.kinds.push(kind)
+    }
+    return .Ok(*self.kinds.at(t))
+  }
+
+  // Facts.
+  /// Says that `fact` holds in every execution. It reaches the solver along with `variable` only, since it says
+  /// nothing about what else is in it.
+  pub fn addFactAbout(self: &mut Self, variable: u32, fact: u32) -> Result<bool, AllocError> {
+    if (fact == TRUE) { return .Ok(false) }
+    var origin = &mut self.origins.asMutSlice()[self.terms.variableTag(variable)]
+    try self.facts.push(Fact { .term = fact, .next = origin.facts })
+    origin.facts = @cast<u32>(self.facts.len() - 1)
+    return .Ok(true)
+  }
+
+  /// Says that `fact` holds in every execution. It reaches the solver along with any variable in it.
+  pub fn addFact(self: &mut Self, fact: u32) -> Result<bool, AllocError> {
+    if (fact == TRUE) { return .Ok(false) }
+    self.stack.clear()
+    try self.stack.push(fact)
+    var at = 0usize
+    // Facts are small, so a repeated term costs little.
+    while (at < self.stack.len()) {
+      const t = self.stack.asSlice()[at]
+      const node = self.terms.node(t)
+      at++
+      if (node.op == .Variable) {
+        var origin = &mut self.origins.asMutSlice()[node.a]
+        if (origin.facts != NONE && self.facts.at(origin.facts).term == fact) { continue }
+        try self.facts.push(Fact { .term = fact, .next = origin.facts })
+        origin.facts = @cast<u32>(self.facts.len() - 1)
+      }
+      const arity = arityOf(node.op)
+      if (arity > 0) { try self.stack.push(node.a) }
+      if (arity > 1) { try self.stack.push(node.b) }
+      if (arity > 2) { try self.stack.push(node.c) }
+    }
+    return .Ok(true)
+  }
+
+  /// Gives `solver` every fact about the variables of `t`, and about theirs.
+  pub fn settle(self: &mut Self, solver: &mut Solver, t: u32) -> Result<bool, AllocError> {
+    self.stack.clear()
+    try self.stack.push(t)
+    while let .Some(next) = self.stack.pop() {
+      if (self.settled.len() <= next) { try self.settled.pushRepeated(false, self.terms.count() - self.settled.len()) }
+      if (self.settled.asSlice()[next]) { continue }
+      self.settled.asMutSlice()[next] = true
+      const node = self.terms.node(next)
+      const arity = arityOf(node.op)
+      if (arity > 0) { try self.stack.push(node.a) }
+      if (arity > 1) { try self.stack.push(node.b) }
+      if (arity > 2) { try self.stack.push(node.c) }
+      if (node.op != .Variable) { continue }
+      const origin = *self.origins.at(node.a)
+      if (origin.source == .Base) { try self.settleBase(solver, origin.owner) }
+      var fact = origin.facts
+      while (fact != NONE) {
+        const known = *self.facts.at(fact)
+        try solver.assume(&mut self.terms, known.term)
+        try self.stack.push(known.term)
+        fact = known.next
+      }
+      if (origin.source == .Entry || (origin.source == .Opaque && self.isPiece(origin.owner, next))) {
+        try self.settlePiece(solver, origin.owner)
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Whether a question depended on `t`. Otherwise its value in a model means nothing.
+  pub fn isSettled(self: &Self, t: u32) -> bool { return t < self.settled.len() && self.settled.asSlice()[t] }
+
+  // What is always true of the start of a region.
+  fn settleBase(self: &mut Self, solver: &mut Solver, id: u32) -> Result<bool, AllocError> {
+    const region = *self.regions.at(id)
+    if (region.isNullable) { return .Ok(false) }
+    const zero = try self.word(0)
+    const isAbove = try self.terms.ult(zero, region.base)
+    try solver.assume(&mut self.terms, isAbove)
+    if (region.size != WHOLE && region.size != 0) {
+      const end = try self.word(0 - region.size)
+      const isBelow = try self.terms.ult(region.base, end)
+      try solver.assume(&mut self.terms, isBelow)
+    }
+    if (region.alignment > 1 && (region.alignment & (region.alignment - 1)) == 0) {
+      const mask = try self.word(region.alignment - 1)
+      const rest = try self.terms.and(region.base, mask)
+      const isAligned = try self.terms.eq(rest, zero)
+      try solver.assume(&mut self.terms, isAligned)
+    }
+    return .Ok(true)
+  }
+
+  fn isPiece(self: &Self, owner: u32, variable: u32) -> bool {
+    return owner < self.pieces.len() && self.pieces.at(owner).variable == variable
+  }
+
+  // Equal addresses hold equal bytes, also when only the solver can tell that they are equal.
+  fn settlePiece(self: &mut Self, solver: &mut Solver, id: u32) -> Result<bool, AllocError> {
+    const piece = *self.pieces.at(id)
+    const epoch = *self.epochs.at(piece.epoch)
+    if (epoch.count >= MOST_SETTLED) { return .Ok(false) }
+    var other = epoch.settled
+    while (other != NONE) {
+      const known = *self.pieces.at(other)
+      other = known.nextSettled
+      if (known.root == piece.root) { continue }
+      const isWider = known.size > piece.size
+      const wide = isWider ? known : piece
+      const narrow = isWider ? piece : known
+      if (narrow.size != wide.size && narrow.size != 1) { continue }
+      const gap = try self.gapOf(piece.region, narrow.root, narrow.low, wide.root, wide.low)
+      if (gap.isApart || gap.isKnown) { continue }
+      for (var i = 0u32; i + narrow.size <= wide.size; i++) {
+        const offset = try self.word(i)
+        const isSame = try self.terms.eq(gap.term, offset)
+        if (isSame == FALSE) { continue }
+        const part = try self.terms.extract(wide.variable, i * 8, narrow.size * 8)
+        const agrees = try self.terms.eq(narrow.variable, part)
+        const fact = try self.terms.implies(isSame, agrees)
+        try solver.assume(&mut self.terms, fact)
+        try self.stack.push(fact)
+      }
+    }
+    self.pieces.asMutSlice()[id].nextSettled = epoch.settled
+    var at = &mut self.epochs.asMutSlice()[piece.epoch]
+    at.settled = id
+    at.count++
+    return .Ok(true)
+  }
+
+  // Addresses.
+  pub fn makeRegion(self: &mut Self, kind: RegionKind, cell: u32, size: u64, alignment: u64, isNullable: bool, entity: u32) -> Result<u32, AllocError> {
+    const id = @cast<u32>(self.regions.len())
+    const base = try self.variable(64, .Base, id, 0)
+    // Nobody noted what these hold. A constant has any numbers. What a runtime object holds is not followed.
+    const holds: u16 = kind == .Constant ? BITS | try self.marksOfConstant(entity) : kind == .Runtime ? WILD | BITS | GOOD : 0u8
+    const start = try self.startLink(kind == .Exclusive, kind == .Slot ? EMPTY.holds & MARKS : GOOD, NONE, 0)
+    try self.regions.push(Region {
+      // The code around the proof can read what is stored for it.
+      .kind = kind, .isExposed = kind == .Runtime, .isFound = kind == .Runtime, .isKept = kind == .Runtime, .isDead = false, .isScoped = false, .holds = holds, .isNullable = isNullable,
+      .isProgram = false, .cell = cell, .base = base, .size = size, .alignment = alignment, .entity = entity, .start = start,
+      .held = NONE, .visit = 0,
+    })
+    return .Ok(id)
+  }
+
+  /// The storage of `region` is gone. Its cell now belongs to whatever comes next.
+  pub fn end(self: &mut Self, region: u32) {
+    var gone = &mut self.regions.asMutSlice()[region]
+    gone.isDead = true
+    gone.cell = NONE
+    if (gone.isFound) { self.isAnyStray = true }
+  }
+
+  /// The address of a function or an object.
+  pub fn symbol(self: &mut Self, entity: u32) -> Result<u32, AllocError> {
+    const known = *self.symbols.at(entity)
+    if (known != NONE) { return .Ok(known) }
+    const what = self.program.entity(entity)
+    var address = NONE
+    if (what.isConstant && what.object != NONE) {
+      const size = @cast<u64>(self.program.object(what.object).image.len())
+      const region = try self.makeRegion(.Constant, NONE, size, 1, false, entity)
+      address = self.regions.at(region).base
+    } else if (what.function == NONE && startsWith(what.name, "__silk_")) {
+      const region = try self.makeRegion(.Runtime, NONE, WHOLE, 1, false, entity)
+      address = self.regions.at(region).base
+    } else {
+      address = try self.variable(64, .Symbol, entity, 0)
+      const zero = try self.word(0)
+      const isAbove = try self.terms.ult(zero, address)
+      try self.addFact(isAbove)
+    }
+    self.symbols.asMutSlice()[entity] = address
+    try self.named.push(entity)
+    return .Ok(address)
+  }
+
+  /// Splits a constant off a sum.
+  pub fn split(self: &mut Self, region: u32, offset: u32) -> Result<Place, AllocError> {
+    const node = self.terms.node(offset)
+    if (node.op == .Constant) {
+      const zero = try self.word(0)
+      return .Ok(Place { .region = region, .root = zero, .low = self.terms.constLow(offset) })
+    }
+    if (node.op == .Add && self.terms.isConst(node.b)) {
+      return .Ok(Place { .region = region, .root = node.a, .low = self.terms.constLow(node.b) })
+    }
+    if (node.op == .Shl && self.terms.isConst(node.b)) {
+      const inner = self.terms.node(node.a)
+      if (inner.op == .Add && self.terms.isConst(inner.b)) {
+        const root = try self.terms.shl(inner.a, node.b)
+        return .Ok(Place {
+          .region = region, .root = root, .low = self.terms.constLow(inner.b) << self.terms.constLow(node.b)
+        })
+      }
+    }
+    return .Ok(Place { .region = region, .root = offset, .low = 0 })
+  }
+
+  /// `at` as an offset in its region.
+  pub fn offsetOf(self: &mut Self, at: Place) -> Result<u32, AllocError> {
+    const low = try self.word(at.low)
+    return self.terms.add(at.root, low)
+  }
+
+  // The only part of the sum `t` that has a region's start in it, or `NONE`.
+  fn baseIn(self: &mut Self, t: u32) -> Result<u32, AllocError> {
+    var at = t
+    while (true) {
+      const node = self.terms.node(at)
+      if (node.op != .Add && node.op != .Sub) { return .Ok(at) }
+      const inFirst = (try self.kindOf(node.a) & (LOCAL | CONSTANT)) != 0
+      const inSecond = (try self.kindOf(node.b) & (LOCAL | CONSTANT)) != 0
+      if (inFirst && inSecond) { return .Ok(NONE) }
+      if (inSecond && node.op == .Sub) { return .Ok(NONE) }
+      at = inFirst ? node.a : node.b
+    }
+    return .Ok(NONE)
+  }
+
+  /// The place of `address` when it is in one known region. Otherwise its region is `NONE`.
+  pub fn locate(self: &mut Self, address: u32) -> Result<Place, AllocError> {
+    const nowhere = Place { .region = NONE, .root = 0, .low = 0 }
+    const kind = try self.kindOf(address)
+    if ((kind & (LOCAL | CONSTANT)) == 0) { return self.split(OUTSIDE, address) }
+    const base = try self.baseIn(address)
+    if (base == NONE || !self.terms.isVariable(base)) { return .Ok(nowhere) }
+    const offset = try self.terms.sub(address, base)
+    if ((try self.kindOf(offset) & LOCAL) != 0) { return .Ok(nowhere) }
+    return self.split(self.originOf(base).owner, offset)
+  }
+
+  /// Fills `targets` with the places `address` can be. False when they cannot be listed: then it
+  /// may be anywhere that is exposed.
+  pub fn aim(self: &mut Self, address: u32) -> Result<bool, AllocError> {
+    self.targets.clear()
+    self.aimingOn = 0
+    return self.aimWhen(TRUE, address)
+  }
+
+  /// The same for an address that can also be one that nothing is known of: only the places that are known. False when
+  /// some region hides in it that cannot be listed.
+  pub fn aimKnown(self: &mut Self, address: u32) -> Result<bool, AllocError> {
+    self.targets.clear()
+    self.aimingOn = MOST_CHOICES
+    return self.aimWhen(TRUE, address)
+  }
+
+  fn aimWhen(self: &mut Self, guard: u32, address: u32) -> Result<bool, AllocError> {
+    if (guard == FALSE) { return .Ok(true) }
+    const at = try self.locate(address)
+    if (at.region != NONE) {
+      // Nothing local is exposed, so even a wild address points outside.
+      if (at.region == OUTSIDE && (try self.kindOf(address) & WILD) != 0 && self.exposures != 0) {
+        if (self.aimingOn == 0) { return .Ok(false) }
+        self.aimingOn -= 1
+        return .Ok(true)
+      }
+      if (self.targets.len() == (self.aimingOn == 0 ? MOST_TARGETS : MOST_KNOWN)) { return .Ok(false) }
+      try self.targets.push(Target { .guard = guard, .at = at })
+      return .Ok(true)
+    }
+    const base = try self.baseIn(address)
+    if (base == NONE || self.terms.opOf(base) != .Ite) { return .Ok(false) }
+    const node = self.terms.node(base)
+    const rest = try self.terms.sub(address, base)
+    const first = try self.terms.add(rest, node.b)
+    const firstGuard = try self.terms.and(guard, node.a)
+    if (!try self.aimWhen(firstGuard, first)) { return .Ok(false) }
+    const second = try self.terms.add(rest, node.c)
+    const isSecond = try self.terms.not(node.a)
+    const secondGuard = try self.terms.and(guard, isSecond)
+    return self.aimWhen(secondGuard, second)
+  }
+
+  // Exposure.
+  /// Notes that `region` now holds `value`.
+  pub fn hold(self: &mut Self, region: u32, value: u32) -> Result<bool, AllocError> {
+    const kind = try self.kindOf(value)
+    const isShown = (kind & SHOWN) != 0
+    if ((kind & CONSTANT) != 0) { try self.loseIn(value) }
+    const holds = self.nakedOf(value, kind) | (isShown ? LOCAL : 0u8)
+    self.regions.asMutSlice()[region].holds |= holds
+    return isShown ? self.addHeld(region, value, NONE) : .Ok(false)
+  }
+
+  /// Notes that `region` now holds whatever is in `source`.
+  pub fn holdAll(self: &mut Self, region: u32, source: u32) -> Result<bool, AllocError> {
+    const from = *self.regions.at(source)
+    if (from.kind == .Constant) { try self.lose(from.entity) }
+    self.regions.asMutSlice()[region].holds |= from.holds & ~MARKS
+    return region == source || (from.holds & LOCAL) == 0 ? .Ok(false) : self.addHeld(region, NONE, source)
+  }
+
+  /// The marks that all in `region` has while its content is `head`. For content that is not followed, those that all in
+  /// it ever has.
+  pub fn marksIn(self: &Self, region: u32, head: u32) -> u16 {
+    const what = self.regions.at(region)
+    return (what.kind == .Constant || what.kind == .Runtime ? what.holds : self.links.at(head).marks) & MARKS
+  }
+
+  /// Whether nothing but plain numbers is in `region`, whose content is `head`.
+  pub fn isPlain(self: &Self, region: u32, head: u32) -> bool {
+    return (self.regions.at(region).holds & ~MARKS) == 0 && self.marksIn(region, head) == GOOD
+  }
+
+  /// The same, but looked at more closely where one of `needed` is missing and the region is small.
+  pub fn marksOfAll(self: &mut Self, region: u32, head: u32, needed: u16) -> Result<u16, AllocError> {
+    const size = self.regions.at(region).size
+    const all = Place { .region = region, .root = try self.word(0), .low = 0 }
+    return self.marksAt(all, head, size, needed)
+  }
+
+  // The marks of the `size` bytes at `from`, whose region has the content `head`. What all in the region has says less
+  // than the bytes themselves, which are looked at when one of `needed` is missing there and they are few.
+  fn marksAt(self: &mut Self, from: Place, head: u32, size: u64, needed: u16) -> Result<u16, AllocError> {
+    const all = self.marksIn(from.region, head)
+    if ((needed & GOOD & ~all) == 0 || size > MOST_READ) { return .Ok(all) }
+    var marks = GOOD
+    for (var i = 0u64; i < size; i += 8) {
+      const bytes: u32 = size - i < 8 ? @cast<u32>(size - i) : 8
+      const at = Place { .region = from.region, .root = from.root, .low = from.low + i }
+      var room = MOST_SETTLED
+      var word = self.wordMarks(at, head, bytes, &mut room)
+      // What the bytes are now can say more than who wrote them.
+      if ((needed & marks & ~word) != 0) {
+        const value = try self.read(head, at, bytes)
+        word |= Self.settledOf(try self.marksOf(value, .Bytes))
+      }
+      marks &= word
+    }
+    return .Ok(marks)
+  }
+
+  // The marks of at most 8 bytes, by who wrote them. That tells a number from an address, which the bytes do not.
+  fn wordMarks(self: &Self, place: Place, first: u32, size: u32, room: &mut u32) -> u16 {
+    if (self.regions.at(place.region).kind == .Constant || self.regions.at(place.region).kind == .Runtime) { return self.marksIn(place.region, first) }
+    var marks = GOOD
+    // Whatever is a number in part is no address.
+    var isNumber = size < 8
+    var head = first
+    var at = place
+    while (true) {
+      const link = self.links.at(head)
+      if (*room == 0 || link.kind == .Start || link.marks == GOOD) {
+        marks &= link.marks
+        break
+      }
+      *room -= 1
+      if (link.kind == .Join) {
+        marks &= self.wordMarks(at, link.before, size, room) & self.wordMarks(at, link.from, size, room)
+        break
+      }
+      const isKnown = link.length == NONE && link.root == at.root
+      const delta = at.low - link.low
+      const cover: Cover = isKnown ? coverOf(delta, size, link.size) : .Partly
+      if (cover == .Inside) {
+        const source = Place {
+          .region = link.source.region, .root = link.source.root, .low = link.source.low + delta
+        }
+        marks &= link.kind == .Copy ? self.wordMarks(source, link.from, size, room) : link.own
+        break
+      }
+      if (cover == .Partly) {
+        marks &= link.own
+        if (isKnown && link.kind == .Store && link.size < 8) { isNumber = true }
+      }
+      head = link.before
+    }
+    return isNumber ? marks | SOLID | REAL : marks
+  }
+
+  /// `class` without the marks that these bytes do not have.
+  pub fn copiedFrom(self: &mut Self, class: Class, from: Place, head: u32, size: u64) -> Result<Class, AllocError> {
+    const marks = try self.marksAt(from, head, size, class.holds)
+    return .Ok(class.within(marks))
+  }
+
+  fn addHeld(self: &mut Self, region: u32, term: u32, source: u32) -> Result<bool, AllocError> {
+    var into = &mut self.regions.asMutSlice()[region]
+    if (into.isExposed) {
+      const isFound = into.isFound
+      const isLending = self.isLending
+      const isPromised = self.isPromised
+      self.isLending = !isFound
+      self.isPromised = !into.isKept
+      if (source != NONE) { try self.exposeHeld(source) } else { try self.expose(term) }
+      self.isLending = isLending
+      self.isPromised = isPromised
+      if (isFound) { return .Ok(true) }
+      into = &mut self.regions.asMutSlice()[region]
+    }
+    try self.held.push(Held { .term = term, .source = source, .next = into.held })
+    into.held = @cast<u32>(self.held.len() - 1)
+    return .Ok(true)
+  }
+
+  /// Notes that code outside the proof can see `value`, and so every region that it shows and all that these hold.
+  pub fn expose(self: &mut Self, value: u32) -> Result<bool, AllocError> {
+    try self.leaving.push(value)
+    return self.exposeAll()
+  }
+
+  /// Notes that code outside the proof used the address `value` and left it nowhere. What it changed elsewhere is not
+  /// followed any closer than after `expose`, which would only make it more to ask.
+  pub fn lend(self: &mut Self, value: u32) -> Result<bool, AllocError> {
+    if (!self.isLent && (try self.kindOf(value) & SHOWN) != 0) {
+      self.isLent = true
+      self.exposures++
+    }
+    return .Ok(true)
+  }
+
+  /// Notes that code outside the proof can see whatever `region` holds.
+  pub fn exposeHeld(self: &mut Self, region: u32) -> Result<bool, AllocError> {
+    try self.leaveHeld(region)
+    return self.exposeAll()
+  }
+
+  /// Whether `t` may tell where something is that only the proof knows.
+  pub fn isShown(self: &mut Self, t: u32) -> Result<bool, AllocError> { return .Ok((try self.kindOf(t) & SHOWN) != 0) }
+
+  /// The same without the addresses that are right in `region`: the regions that they lead to are added to `near`, and
+  /// what these hold can be seen.
+  pub fn exposeBehind(self: &mut Self, region: u32, near: &mut Vec<u32>) -> Result<bool, AllocError> {
+    const start = near.len()
+    self.visit++
+    var regions = Vec<u32>.new(self.links.allocator())
+    var terms = Vec<u32>.new(self.links.allocator())
+    try regions.push(region)
+    while let .Some(next) = regions.pop() {
+      if (self.regions.at(next).visit == self.visit) { continue }
+      self.regions.asMutSlice()[next].visit = self.visit
+      for (var at = self.regions.at(next).held; at != NONE; at = self.held.at(at).next) {
+        const held = *self.held.at(at)
+        if (held.source != NONE) { try regions.push(held.source) } else { try terms.push(held.term) }
+      }
+    }
+    while let .Some(t) = terms.pop() {
+      if ((try self.kindOf(t) & SHOWN) == 0) { continue }
+      const at: Place = self.terms.widthOf(t) == 64 ? try self.locate(t) : Place { .region = NONE, .root = 0, .low = 0 }
+      if (at.region == NONE || at.region == OUTSIDE || self.regions.at(at.region).kind == .Constant) {
+        try self.expose(t)
+        continue
+      }
+      try self.expose(at.root)
+      if (!self.regions.at(at.region).isExposed) { try near.push(at.region) }
+    }
+    for (var i = start; i < near.len(); i++) { try self.exposeHeld(*near.at(i)) }
+    return .Ok(true)
+  }
+
+  // Goes through `leaving`. Nothing is ever hidden again, so each term counts once.
+  fn exposeAll(self: &mut Self) -> Result<bool, AllocError> {
+    const to: u8 = !self.isLending ? FOUND : self.isPromised ? LENT : KEPT
+    while let .Some(t) = self.leaving.pop() {
+      if ((try self.kindOf(t) & CONSTANT) != 0) { try self.loseIn(t) }
+      const before = self.exposed.find(t)
+      if ((try self.kindOf(t) & SHOWN) == 0 || (before != NONE && *self.exposed.at(before) >= to)) { continue }
+      if (before == NONE) { try self.exposed.add(t, to) } else { *self.exposed.atMut(before) = to }
+      const node = self.terms.node(t)
+      if (node.op == .Variable) {
+        const region = self.originOf(t).owner
+        const what = *self.regions.at(region)
+        if (what.isExposed && (to == LENT || (to == KEPT ? what.isKept : what.isFound))) { continue }
+        const into = &mut self.regions.asMutSlice()[region]
+        into.isExposed = true
+        into.isKept = what.isKept || to != LENT
+        into.isFound = what.isFound || to == FOUND
+        if (to == FOUND && what.isDead) { self.isAnyStray = true }
+        self.exposures++
+        try self.leaveHeld(region)
+        continue
+      }
+      const arity = arityOf(node.op)
+      if (arity > 0) { try self.leaving.push(node.a) }
+      if (arity > 1) { try self.leaving.push(node.b) }
+      if (arity > 2) { try self.leaving.push(node.c) }
+    }
+    return .Ok(true)
+  }
+
+  // The marks of all that the constant `entity` has.
+  fn marksOfConstant(self: &mut Self, entity: u32) -> Result<u16, AllocError> {
+    if (self.constants.isEmpty()) { try self.constants.pushRepeated(0, self.program.entityCount()) }
+    if (*self.constants.at(entity) == 0) {
+      const object: &'a DataObject = self.program.object(self.program.entity(entity).object)
+      // An address in a packed struct can lie anywhere.
+      var step = greatestIn(8, @cast<u64>(object.alignment))
+      const pointers = object.pointers.asSlice()
+      for (var i = 0usize; i < pointers.len; i++) { step = greatestIn(step, pointers[i].offset) }
+      const marks: u16 = object.image.len() < 8 ? GOOD : self.marksOfEntries(object, 0, step)
+      self.constants.asMutSlice()[entity] = marks
+    }
+    return .Ok(*self.constants.at(entity))
+  }
+
+  // The marks of the addresses at `first`, `first + step` and so on in `object`. Those that lead somewhere lead into an
+  // object of the program, or to a function. No program looks for bytes behind one.
+  fn marksOfEntries(self: &Self, object: &DataObject, first: u64, step: u64) -> u16 {
+    var marks = GOOD
+    const pointers = object.pointers.asSlice()
+    for (var i = 0usize; i < pointers.len; i++) {
+      const target = self.program.find(pointers[i].symbol.asBytes())
+      if (target == NONE || self.program.entity(target).function == NONE) { marks = SOLID | REAL | WRITTEN }
+    }
+    return hasNull(object, first, step) ? marks & ~(SOLID | REAL) : marks
+  }
+
+  /// Notes that the address of the constant `entity` can turn up where the proof does not see it. What is behind any
+  /// address that the proof knows nothing of can then be what the constant holds, and so on.
+  pub fn lose(self: &mut Self, entity: u32) -> Result<bool, AllocError> {
+    if (self.isLost.isEmpty()) { try self.isLost.pushRepeated(false, self.program.entityCount()) }
+    if (self.isLost.asSlice()[entity]) { return .Ok(false) }
+    self.losses++
+    var next = self.lostOnes.len()
+    self.isLost.asMutSlice()[entity] = true
+    try self.lostOnes.push(entity)
+    while (next < self.lostOnes.len()) {
+      const id = *self.lostOnes.at(next)
+      const what = self.program.entity(id)
+      next++
+      // What a variable of the program holds is not for its first value to say.
+      if (!what.isConstant || what.object == NONE) { continue }
+      // Only the calls of methods read these, and know what is there.
+      if (self.program.isTable(what.object)) { continue }
+      self.lost &= try self.marksOfConstant(id)
+      // It cannot get any worse.
+      if (self.lost == WRITTEN) { break }
+      const object: &'a DataObject = self.program.object(what.object)
+      const pointers = object.pointers.asSlice()
+      for (var i = 0usize; i < pointers.len; i++) {
+        const target = self.program.find(pointers[i].symbol.asBytes())
+        if (target == NONE || self.isLost.asSlice()[target]) { continue }
+        self.isLost.asMutSlice()[target] = true
+        try self.lostOnes.push(target)
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// The same for the constants whose addresses `value` is made of.
+  pub fn loseIn(self: &mut Self, value: u32) -> Result<bool, AllocError> {
+    if ((try self.kindOf(value) & CONSTANT) == 0) { return .Ok(false) }
+    var terms = Vec<u32>.new(self.links.allocator())
+    try terms.push(value)
+    // Those whose parts are done already. A choice of many entries shares most of them.
+    while let .Some(t) = terms.pop() {
+      if ((try self.kindOf(t) & CONSTANT) == 0) { continue }
+      const node = self.terms.node(t)
+      if (node.op == .Variable) {
+        const entity = self.regions.at(self.originOf(t).owner).entity
+        try self.lose(entity)
+        continue
+      }
+      if (self.parted.find(t) != NONE) { continue }
+      try self.parted.add(t, true)
+      const arity = arityOf(node.op)
+      if (arity > 0) { try terms.push(node.a) }
+      if (arity > 1) { try terms.push(node.b) }
+      if (arity > 2) { try terms.push(node.c) }
+    }
+    return .Ok(true)
+  }
+
+  // Adds the terms that `region` holds to `leaving`.
+  fn leaveHeld(self: &mut Self, region: u32) -> Result<bool, AllocError> {
+    self.visit++
+    var regions = Vec<u32>.new(self.links.allocator())
+    try regions.push(region)
+    while let .Some(next) = regions.pop() {
+      if (self.regions.at(next).visit == self.visit) { continue }
+      self.regions.asMutSlice()[next].visit = self.visit
+      for (var at = self.regions.at(next).held; at != NONE; at = self.held.at(at).next) {
+        const held = *self.held.at(at)
+        if (held.source != NONE) { try regions.push(held.source) } else { try self.leaving.push(held.term) }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Whether an address in `to` can be found by way of what `from` holds: one that was stored there, or in what such an
+  /// address leads to. What is not known in detail counts as any exposed address.
+  pub fn leadsTo(self: &mut Self, from: u32, to: u32) -> Result<bool, AllocError> {
+    self.visit++
+    const isFound = self.regions.at(to).isFound
+    // What code that is not known kept, it can have left where it wrote.
+    const isOpen = isFound || self.regions.at(to).isKept
+    // Any memory can hold addresses of what is outside.
+    if (isFound && (self.regions.at(OUTSIDE).holds & (LOCAL | WILD)) != 0) { return .Ok(true) }
+    var regions = Vec<u32>.new(self.links.allocator())
+    var terms = Vec<u32>.new(self.links.allocator())
+    try regions.push(from)
+    while let .Some(next) = regions.pop() {
+      const region = *self.regions.at(next)
+      if (region.visit == self.visit || region.kind == .Constant) { continue }
+      self.regions.asMutSlice()[next].visit = self.visit
+      if (isOpen && (region.holds & WILD) != 0) { return .Ok(true) }
+      for (var at = region.held; at != NONE; at = self.held.at(at).next) {
+        const held = *self.held.at(at)
+        if (held.source != NONE) { try regions.push(held.source) } else { try terms.push(held.term) }
+      }
+      while let .Some(t) = terms.pop() {
+        if ((try self.kindOf(t) & SHOWN) == 0) { continue }
+        const node = self.terms.node(t)
+        if (node.op == .Variable) {
+          const owner = self.originOf(t).owner
+          if (owner == to) { return .Ok(true) }
+          try regions.push(owner)
+          continue
+        }
+        const arity = arityOf(node.op)
+        if (arity > 0) { try terms.push(node.a) }
+        if (arity > 1) { try terms.push(node.b) }
+        if (arity > 2) { try terms.push(node.c) }
+      }
+    }
+    return .Ok(false)
+  }
+
+  // Classes.
+  /// Notes that a loop computed `value`, which is no pointer. A number can be made to equal an address by the
+  /// path alone, bit by bit, and what a loop leaves does not show the path.
+  pub fn noteNumber(self: &mut Self, value: u32) -> Result<bool, AllocError> {
+    if (self.terms.isConst(value) || self.terms.isVariable(value) || self.numbers.find(value) != NONE) { return .Ok(false) }
+    try self.numbers.add(value, true)
+    return .Ok(true)
+  }
+
+  // What `value`, whose kind is `kind`, is made of besides the regions it shows.
+  fn nakedOf(self: &Self, value: u32, kind: u8) -> u16 {
+    const holds = @cast<u16>(kind & (WILD | LOST)) | ((kind & CONSTANT) != 0 ? LOST : 0u8)
+    if (self.pointers.find(value) != NONE) { return holds }
+    const isNumber = (kind & (NUMBER | BITS)) != 0 || self.numbers.find(value) != NONE
+    return isNumber || (self.terms.isConst(value) && self.terms.constValue(value) != 0) ? holds | BITS : holds
+  }
+
+  /// The marks of `value`, which the program uses as `use` says.
+  pub fn marksOf(self: &mut Self, value: u32, use: Use) -> Result<u16, AllocError> {
+    if (use == .Address && (try self.partMarks(value) & OUTER) != 0 && self.limited.find(value) == NONE) {
+      try self.limited.add(value, true)
+      self.reviseFrom(value)
+    }
+    const marks = try self.partMarks(value) & MARKS
+    // Fewer bytes are no address, so a zero there is a number.
+    if (use == .Number || self.terms.widthOf(value) < 64) { return .Ok(marks) }
+    var room = MOST_CHOICES
+    return .Ok(marks & self.solidIn(value, &mut room))
+  }
+
+  // All marks but those that a null in `value` takes, unless it is only part of a number.
+  fn solidIn(self: &Self, value: u32, room: &mut u32) -> u16 {
+    if (*room == 0) { return 0 }
+    *room -= 1
+    const n = self.terms.node(value)
+    // Part of a packed pointer may be next to something else.
+    if (n.op == .Ite || n.op == .Concat) {
+      return self.solidIn(n.op == .Ite ? n.c : n.a, room) & self.solidIn(n.b, room)
+    }
+    return n.op == .Constant && self.terms.constValue(value) == 0 ? MARKS & ~(SOLID | REAL) : MARKS
+  }
+
+  /// Adds each value of 8 bytes that has the mark `mark` and of which `t` has some bytes.
+  pub fn movedIn(self: &mut Self, t: u32, mark: u16, into: &mut Vec<u32>, room: &mut u32) -> Result<bool, AllocError> {
+    if (*room == 0) { return .Ok(false) }
+    *room -= 1
+    const n = self.terms.node(t)
+    if (n.op == .Variable && n.width == 64 && (try self.partMarks(t) & mark) != 0) {
+      for (var i = 0usize; i < into.len(); i++) { if (*into.at(i) == t) { return .Ok(true) } }
+      try into.push(t)
+    }
+    if (n.op == .Extract || n.op == .Zext || n.op == .Shl || n.op == .Lshr || n.op == .Concat || n.op == .Or) {
+      try self.movedIn(n.a, mark, into, room)
+    }
+    if (n.op == .Ite) { try self.movedIn(n.c, mark, into, room) }
+    if (n.op == .Ite || n.op == .Concat || n.op == .Or) { try self.movedIn(n.b, mark, into, room) }
+    return .Ok(true)
+  }
+
+  /// Whether `t` is the bits of `value` from bit `low`.
+  pub fn isStill(self: &mut Self, t: u32, value: u32, low: u32, room: &mut u32) -> Result<u32, AllocError> {
+    const n = self.terms.node(t)
+    if (n.op == .Concat) {
+      const below = try self.isStill(n.b, value, low, room)
+      const above = try self.isStill(n.a, value, low + self.terms.widthOf(n.b), room)
+      return self.terms.and(above, below)
+    }
+    const width = self.terms.widthOf(t)
+    const bits = try self.terms.extract(value, low, width)
+    if (n.op != .Ite || t == bits || *room == 0) { return self.terms.eq(t, bits) }
+    *room -= 1
+    const first = try self.isStill(n.b, value, low, room)
+    const second = try self.isStill(n.c, value, low, room)
+    return self.terms.ite(n.a, first, second)
+  }
+
+  // The marks of `t` when the constants in it are numbers, and `IS_ADDRESS`. A term is known by what it is made of.
+  fn partMarks(self: &mut Self, t: u32) -> Result<u16, AllocError> {
+    while (self.marks.len() <= t) {
+      const at = @cast<u32>(self.marks.len())
+      const node = self.terms.node(at)
+      const known = self.marks.asSlice()
+      var marks = GOOD
+      match node.op {
+        .Constant | .Eq | .Ult | .Slt => {},
+        .Variable => {
+          const origin = self.origins.at(node.a)
+          marks = origin.holds & MARKS
+          if (origin.trust == .Limited) { marks &= ~OUTER }
+          if (origin.trust != .Unseen || origin.source == .Base || origin.source == .Symbol) { marks |= IS_ADDRESS }
+        },
+        .Ite => { marks = both(known[node.b], known[node.c]) },
+        _ => {
+          const first = known[node.a]
+          const second = arityOf(node.op) > 1 ? known[node.b] : first
+          marks = both(first, second)
+          // Of an address and a distance only the address says that the sum is not null.
+          if ((node.op == .Add || node.op == .Sub) && ((first ^ second) & IS_ADDRESS) != 0) {
+            marks = (marks & ~(SOLID | REAL)) | (((first & IS_ADDRESS) != 0 ? first : second) & (SOLID | REAL))
+          }
+          // Only these move an address, or a part of one.
+          const isMoved = node.op == .Add || node.op == .Sub || node.op == .Extract || node.op == .Concat || node.op == .Zext
+          if (!isMoved && (marks & IS_ADDRESS) != 0) { marks &= ~OUTER }
+        },
+      }
+      if (self.limited.find(at) != NONE) { marks &= ~OUTER }
+      if (self.doubted.find(at) != NONE) { marks &= ~(SOLID | REAL) }
+      try self.marks.push(marks)
+    }
+    return .Ok(*self.marks.at(t))
+  }
+
+  // Something else is known of `t`, so also of the terms made of it, which all come after it.
+  fn reviseFrom(self: &mut Self, t: u32) { if (t < self.marks.len()) { self.marks.truncate(t) } }
+
+  /// Notes that the program compared the address `value` with null, so that it counts as one that may be.
+  pub fn doubt(self: &mut Self, value: u32) -> Result<bool, AllocError> {
+    if (self.doubted.find(value) != NONE) { return .Ok(false) }
+    try self.doubted.add(value, true)
+    self.reviseFrom(value)
+    return .Ok(true)
+  }
+
+  /// Notes that the program added the distance `t` to an address.
+  pub fn noteDistance(self: &mut Self, t: u32) -> Result<bool, AllocError> {
+    if (self.terms.isConst(t) || self.steps.find(t) != NONE) { return .Ok(false) }
+    try self.steps.add(t, true)
+    return .Ok(true)
+  }
+
+  /// Notes that nothing has written the `size` bytes at `at`.
+  pub fn leave(self: &mut Self, before: u32, at: Place, size: u64, place: u64) -> Result<Forgotten, AllocError> {
+    self.isAnyUnset = true
+    return self.renew(before, at, size, NONE, LEFTOVER, NONE, place)
+  }
+
+  /// Whether some bytes of `region`, whose content is `head`, may be ones that nothing wrote.
+  pub fn hasUnset(self: &Self, region: u32, head: u32) -> bool { return self.isAnyUnset && (self.marksIn(region, head) & WRITTEN) == 0 }
+
+  /// Whether no byte of `value` is one that nothing may have written.
+  pub fn isSet(self: &mut Self, value: u32) -> Result<bool, AllocError> {
+    return .Ok(!self.isAnyUnset || (try self.partMarks(value) & WRITTEN) != 0)
+  }
+
+  // Trust.
+  /// Says that the address `t`, just read or computed from a number, is one of an object that ends somewhere, unless
+  /// it was seen before.
+  pub fn limit(self: &mut Self, t: u32) -> Result<bool, AllocError> {
+    if (self.isConcrete) { return .Ok(false) }
+    self.latest = t
+    self.fresh.clear()
+    var room = MOST_SETTLED
+    return self.limitPart(t, &mut room)
+  }
+
+  fn limitPart(self: &mut Self, t: u32, room: &mut u32) -> Result<bool, AllocError> {
+    if (*room == 0) { return .Ok(false) }
+    *room -= 1
+    const n = self.terms.node(t)
+    if (n.op == .Variable) {
+      var origin = &mut self.origins.asMutSlice()[n.a]
+      if (origin.trust != .Unseen) { return .Ok(false) }
+      origin.trust = .Limited
+      self.reviseFrom(t)
+      try self.fresh.push(n.a)
+      return .Ok(true)
+    }
+    // The parts of a sum were seen for themselves, and may be numbers.
+    if (n.op != .Ite) { return .Ok(false) }
+    try self.limitPart(n.b, room)
+    return self.limitPart(n.c, room)
+  }
+
+  /// Says that the type of `t`, the address that was just read or given back, is a raw pointer. The first read of a
+  /// value decides: from a reference or a slice, safe code gets a raw pointer only after it read them as what they are.
+  pub fn trust(self: &mut Self, t: u32) -> Result<bool, AllocError> {
+    if (self.latest != t) { return .Ok(false) }
+    while let .Some(id) = self.fresh.pop() {
+      const origin = *self.origins.at(id)
+      if ((origin.holds & OUTER) == 0) { continue }
+      self.origins.asMutSlice()[id].trust = .Raw
+      self.reviseFrom(origin.variable)
+      try self.raws.push(origin.variable)
+    }
+    return .Ok(true)
+  }
+
+  /// What `value` may point at, used as `use` says. Its class forgets all that the term shows but one region, so the
+  /// rest is exposed.
+  pub fn classOf(self: &mut Self, value: u32, use: Use) -> Result<Class, AllocError> {
+    const kind = try self.kindOf(value)
+    const holds = self.nakedOf(value, kind) | try self.marksOf(value, use)
+    const isAddress = self.terms.widthOf(value) == 64
+    if ((kind & (SHOWN | CONSTANT)) == 0) {
+      var class = plain(holds)
+      if (isAddress && (kind & LOST) != 0) { class._entries = try self.entriesAt(value) }
+      return .Ok(class)
+    }
+    if ((kind & (LOCAL | CONSTANT)) != 0 && isAddress) {
+      const at = try self.locate(value)
+      if (at.region != NONE && at.region != OUTSIDE) {
+        try self.expose(at.root)
+        const region = *self.regions.at(at.region)
+        if (region.kind != .Constant) {
+          return .Ok(Class { .holds = SEEN | LOCAL | (holds & MARKS), ._region = at.region, ._entries = NO_ENTRIES })
+        }
+        try self.lose(region.entity)
+        const step = self.strideOf(at.root, MOST_NESTED)
+        const first = at.low + (self.terms.isConst(at.root) ? self.terms.constLow(at.root) : 0u64)
+        return .Ok(Class {
+          .holds = SEEN | LOST | (holds & MARKS), ._region = NONE,
+          ._entries = Entries { .region = at.region, .first = step == 0 ? first : first % step, .step = step },
+        })
+      }
+    }
+    try self.expose(value)
+    return .Ok(plain(holds | ((kind & LOCAL) != 0 ? WILD : 0u8)))
+  }
+
+  // The entries that `value` is an address of, or none if that is not known.
+  fn entriesAt(self: &mut Self, value: u32) -> Result<Entries, AllocError> {
+    const at = try self.split(OUTSIDE, value)
+    const found = self.entries.find(at.root)
+    if (found == NONE) { return .Ok(NO_ENTRIES) }
+    var all = *self.entries.at(found)
+    all.first += at.low
+    if (all.step != 0) { all.first %= all.step }
+    return .Ok(all)
+  }
+
+  // A number that divides `t`, or 0 when it is a constant.
+  fn strideOf(self: &Self, t: u32, depth: u32) -> u64 {
+    if (self.terms.isConst(t)) { return 0 }
+    if (self.steps.find(t) != NONE) { return self.factorOf(t, depth) }
+    const node = self.terms.node(t)
+    if (depth == 0 || (node.op != .Add && node.op != .Sub)) { return 1u64 << self.zerosOf(t, depth) }
+    // The rest of a sum is counted from its start, so a constant in it divides nothing.
+    const second = self.terms.isConst(node.b) ? self.terms.constLow(node.b) : self.strideOf(node.b, depth - 1)
+    return greatestIn(self.strideOf(node.a, depth - 1), second)
+  }
+
+  // The number that `t` is a multiple of, which is a product that does not wrap.
+  fn factorOf(self: &Self, t: u32, depth: u32) -> u64 {
+    const node = self.terms.node(t)
+    const isProduct = (node.op == .Mul || node.op == .Shl) && self.terms.isConst(node.b)
+    const by: u64 = isProduct ? self.terms.constLow(node.b) : 0
+    const least = 1u64 << self.zerosOf(t, depth)
+    if (depth == 0 || by == 0 || by >= (node.op == .Shl ? 32u64 : 1u64 << 32)) { return least }
+    const rest = self.factorOf(node.a, depth - 1)
+    // More than any table has. A power of two always divides.
+    if (rest >> 31 != 0) { return least }
+    return node.op == .Shl ? rest << by : rest * by
+  }
+
+  /// The class of everything that is in `region`, whose content is `head`.
+  pub fn classOfAll(self: &mut Self, region: u32, head: u32) -> Result<Class, AllocError> {
+    const what = *self.regions.at(region)
+    const holds = (what.holds & ~MARKS) | self.marksIn(region, head)
+    if (what.kind == .Constant) {
+      try self.lose(what.entity)
+      return .Ok(plain(holds | LOST))
+    }
+    if ((what.holds & LOCAL) == 0) { return .Ok(plain(holds)) }
+    try self.exposeHeld(region)
+    return .Ok(plain((holds & ~LOCAL) | WILD | BITS))
+  }
+
+  /// `class` for a range of `size` bytes. Only one of 8 bytes can be an address in a known region. Any other
+  /// can hold several addresses, or parts of one, so for it such a region has left the proof.
+  pub fn classOver(self: &mut Self, class: Class, size: u64) -> Result<Class, AllocError> {
+    if (size == 8) { return .Ok(class) }
+    return class.region() == NONE ? .Ok(class.isUnseen() ? class : plain(class.holds)) : self.joinClasses(class, HARMLESS)
+  }
+
+  /// The class of the values of both.
+  pub fn joinClasses(self: &mut Self, x: Class, y: Class) -> Result<Class, AllocError> {
+    if (x.isSame(y) || y.isUnseen()) { return .Ok(x) }
+    if (x.isUnseen()) { return .Ok(y) }
+    // What nothing wrote may be any number, so also one that is an address in the region. Nobody may use it as one.
+    if (x.isBlank() || y.isBlank()) {
+      var known: Class = x.isBlank() ? y : x
+      const blank: Class = x.isBlank() ? x : y
+      known.holds &= Self.settledOf(blank.holds) | ~GOOD
+      return .Ok(known)
+    }
+    var all = plain(both(x.holds, y.holds))
+    all._entries = entriesOf(&x._entries, &y._entries)
+    if (x.region() != NONE && x.region() == y.region()) {
+      return .Ok(Class {
+        .holds = SEEN | LOCAL | (all.holds & MARKS), ._region = x.region(), ._entries = NO_ENTRIES
+      })
+    }
+    const classes: [2]Class = { x, y }
+    for (var i = 0usize; i < 2; i++) {
+      const region = classes[i].region()
+      if (region == NONE) { continue }
+      const base = self.regions.at(region).base
+      try self.expose(base)
+      all.holds = (all.holds & ~LOCAL) | WILD
+    }
+    return .Ok(all)
+  }
+
+  // Writes. Each returns the content after it.
+  // All content is made here. Its marks are those of what is written, which are `marks`, and of all that it leaves.
+  fn makeLink(self: &mut Self, kind: LinkKind, before: u32, at: Place, size: u64, length: u32, value: u32, marks: u16) -> Result<u32, AllocError> {
+    var all = Self.settledOf(marks)
+    const isAll = length == NONE && at.region != NONE && at.low == 0 && self.terms.isConst(at.root) && self.terms.constLow(at.root) == 0 && size >= self.regions.at(at.region).size
+    if (before != NONE && !isAll) { all &= self.links.at(before).marks }
+    try self.links.push(Link {
+      .kind = kind, .before = before, .root = at.root, .low = at.low, .size = size, .length = length, .value = value,
+      .own = Self.settledOf(marks), .marks = all, .from = NONE, .source = at,
+    })
+    return .Ok(@cast<u32>(self.links.len() - 1))
+  }
+
+  // Nobody reads what is blank, so it takes no mark from what is around it.
+  fn settledOf(marks: u16) -> u16 {
+    return (marks & BLANK) != 0 ? OUTER | SOLID | REAL | (marks & WRITTEN) : marks & GOOD
+  }
+
+  fn makeEpoch(self: &mut Self, isEntry: bool, holds: u16, owner: u32, place: u64) -> Result<u32, AllocError> {
+    try self.epochs.push(Epoch {
+      .isEntry = isEntry, .holds = holds, .owner = owner, .place = place, .settled = NONE, .count = 0
+    })
+    return .Ok(@cast<u32>(self.epochs.len() - 1))
+  }
+
+  // Content of which only this is known, `isEntry` when the inputs decide it.
+  fn startLink(self: &mut Self, isEntry: bool, holds: u16, owner: u32, place: u64) -> Result<u32, AllocError> {
+    const epoch = try self.makeEpoch(isEntry, holds, owner, place)
+    return self.makeLink(.Start, NONE, NO_PLACE, WHOLE, NONE, epoch, holds)
+  }
+
+  /// Stores `value`, which has these marks.
+  pub fn store(self: &mut Self, before: u32, at: Place, size: u32, value: u32, marks: u16) -> Result<u32, AllocError> {
+    var under = before
+    const last = *self.links.at(before)
+    // The previous write to the same bytes is gone.
+    if (last.kind == .Store && last.root == at.root && last.low == at.low && last.size <= size) { under = last.before }
+    return self.makeLink(.Store, under, at, size, NONE, value, marks)
+  }
+
+  /// Sets `size` bytes to `byte`, or `length` bytes when that is not `NONE`.
+  pub fn fill(self: &mut Self, before: u32, at: Place, size: u64, length: u32, byte: u32) -> Result<u32, AllocError> {
+    var word = byte
+    for (var i = 0u32; i < 3; i++) { word = try self.terms.concat(word, word) }
+    const marks = try self.marksOf(word, .Bytes)
+    return self.makeLink(.Fill, before, at, size, length, byte, marks)
+  }
+
+  /// Copies from `source`, whose region's content is `from`.
+  pub fn copy(self: &mut Self, before: u32, at: Place, size: u64, length: u32, from: u32, source: Place) -> Result<u32, AllocError> {
+    const least = self.links.at(before).marks
+    const marks = try self.marksAt(source, from, length == NONE ? size : WHOLE, least)
+    const link = try self.makeLink(.Copy, before, at, size, length, NONE, marks)
+    var made = &mut self.links.asMutSlice()[link]
+    made.from = from
+    made.source = source
+    return .Ok(link)
+  }
+
+  /// Whether nothing was written yet to the `size` bytes at `at` of a variable whose content is `head`.
+  pub fn isUntouched(self: &Self, head: u32, at: Place, size: u64) -> bool {
+    if (self.regions.at(at.region).kind != .Slot) { return false }
+    var next = head
+    for (var room = MOST_SETTLED; room != 0; room--) {
+      const link = self.links.at(next)
+      if (link.kind == .Start) {
+        const epoch = self.epochs.at(link.value)
+        return epoch.owner == NONE && (epoch.holds & BLANK) != 0
+      }
+      const isApart = link.kind != .Join && link.length == NONE && link.root == at.root && at.low - link.low >= link.size && link.low - at.low >= size
+      if (!isApart) { return false }
+      next = link.before
+    }
+    return false
+  }
+
+  /// Forgets `size` bytes, or `length` bytes when that is not `NONE`, or the whole region when `size` is `WHOLE`.
+  /// Only that what may now be there is of the class `values` is known. It has at most the marks that all in the region
+  /// had before, since whoever writes there can have moved or left what was there.
+  pub fn forget(
+    self: &mut Self, before: u32, at: Place, size: u64, length: u32, values: Class, owner: u32, place: u64
+  ) -> Result<Forgotten, AllocError> {
+    const marks = try self.marksOfAll(at.region, before, values.holds)
+    return self.renew(before, at, size, length, values.within(marks), owner, place)
+  }
+
+  /// The same where `values` is the class of all that is there after it.
+  pub fn renew(
+    self: &mut Self, before: u32, at: Place, size: u64, length: u32, values: Class, owner: u32, place: u64
+  ) -> Result<Forgotten, AllocError> {
+    var class = try self.classOver(values, length == NONE ? size : WHOLE)
+    if (class.region() != NONE) {
+      // One address, so 8 bytes.
+      const value = try self.unknown(64, class, owner, place)
+      try self.hold(at.region, value)
+      const head = try self.store(before, at, 8, value, class.holds)
+      return .Ok(Forgotten { .head = head, .class = class })
+    }
+    self.regions.asMutSlice()[at.region].holds |= class.holds & ~(SEEN | MARKS)
+    // Entries go with a value, and an epoch has many.
+    if (class._entries.region != NONE) {
+      const value = try self.unknown(64, class, owner, place)
+      const head = try self.store(before, at, 8, value, class.holds)
+      return .Ok(Forgotten { .head = head, .class = class })
+    }
+    const epoch = try self.makeEpoch(false, class.holds & ~SEEN, owner, place)
+    const isAll = size == WHOLE && length == NONE
+    const head = try self.makeLink(isAll ? .Start : .Unknown, isAll ? NONE : before, at, size, length, epoch, class.holds)
+    return .Ok(Forgotten { .head = head, .class = class })
+  }
+
+  /// `first` when `guard` holds, else `second`.
+  pub fn join(self: &mut Self, guard: u32, first: u32, second: u32) -> Result<u32, AllocError> {
+    if (first == second || guard == TRUE) { return .Ok(first) }
+    if (guard == FALSE) { return .Ok(second) }
+    const marks = self.links.at(second).marks
+    const link = try self.makeLink(.Join, first, NO_PLACE, WHOLE, NONE, guard, marks)
+    self.links.asMutSlice()[link].from = second
+    return .Ok(link)
+  }
+
+  // Whether these are the addresses of two objects, which never share a byte. C code can give one object
+  // two names, so at least one of the two has to be in the program itself.
+  fn isApart(self: &Self, x: Origin, y: Origin) -> bool {
+    if (x.source != .Symbol || y.source != .Symbol) { return false }
+    const first = self.program.entity(x.owner)
+    const second = self.program.entity(y.owner)
+    return first.object != NONE || first.function != NONE || second.object != NONE || second.function != NONE
+  }
+
+  /// Whether these are addresses that start two objects.
+  pub fn areObjects(self: &Self, x: u32, y: u32) -> bool {
+    return self.terms.isVariable(x) && self.terms.isVariable(y) && self.isApart(self.originOf(x), self.originOf(y))
+  }
+
+  // Whether these are addresses in two different objects. The executor asks of every access at an address that adds
+  // something to that of an object of known size that it stays in there, see `Executor.isInSource`. So a place that is
+  // used at all is in the object it is computed from. It must find the object the same way.
+  fn isInOthers(self: &Self, root: u32, otherRoot: u32) -> bool {
+    const first = self.symbolIn(root)
+    const second = first == NONE ? NONE : self.symbolIn(otherRoot)
+    if (second == NONE || first == second || !self.isApart(self.originOf(first), self.originOf(second))) { return false }
+    return (first == root || self.sizeOf(first) != 0) && (second == otherRoot || self.sizeOf(second) != 0)
+  }
+
+  // Reads.
+  // How far the first of two places in `region` is from the second.
+  fn gapOf(self: &mut Self, region: u32, root: u32, low: u64, otherRoot: u32, otherLow: u64) -> Result<Gap, AllocError> {
+    const by = low - otherLow
+    // Only there an offset is an address. In any other region it is a number, whatever it was computed from.
+    const isAddress = region == OUTSIDE
+    if (root == otherRoot) { return .Ok(Gap { .isKnown = true, .isApart = false, .delta = by, .term = NONE }) }
+    if (isAddress && self.terms.isVariable(root) && self.terms.isVariable(otherRoot)) {
+      const isApart = self.isApart(self.originOf(root), self.originOf(otherRoot))
+      if (isApart) { return .Ok(Gap { .isKnown = false, .isApart = true, .delta = 0, .term = NONE }) }
+    }
+    const difference = try self.terms.sub(root, otherRoot)
+    const rest = try self.word(by)
+    const term = try self.terms.add(difference, rest)
+    if (!self.terms.isConst(term)) {
+      return .Ok(Gap {
+        .isKnown = false, .isApart = isAddress && self.isInOthers(root, otherRoot), .delta = 0, .term = term
+      })
+    }
+    return .Ok(Gap { .isKnown = true, .isApart = false, .delta = self.terms.constLow(term), .term = NONE })
+  }
+
+  // A power of two that divides `t`, as its exponent.
+  fn zerosOf(self: &Self, t: u32, depth: u32) -> u32 {
+    if (depth == 0) { return 0 }
+    const node = self.terms.node(t)
+    if (node.op == .Constant) {
+      const value = self.terms.constLow(t)
+      var zeros = 0u32
+      while (zeros < 63 && ((value >> zeros) & 1) == 0) { zeros++ }
+      return zeros
+    }
+    if (node.op == .Shl && self.terms.isConst(node.b)) {
+      const total = self.zerosOf(node.a, depth - 1) + @cast<u32>(self.terms.constLow(node.b))
+      return total < 63 ? total : 63
+    }
+    if (node.op == .Mul) {
+      const total = self.zerosOf(node.a, depth - 1) + self.zerosOf(node.b, depth - 1)
+      return total < 63 ? total : 63
+    }
+    if (node.op == .Add || node.op == .Sub) {
+      const first = self.zerosOf(node.a, depth - 1)
+      const second = self.zerosOf(node.b, depth - 1)
+      return first < second ? first : second
+    }
+    return 0
+  }
+
+  /// The `size` bytes at `at` of a region whose content is `head`, the first one lowest.
+  pub fn read(self: &mut Self, head: u32, at: Place, size: u32) -> Result<u32, AllocError> {
+    const region = *self.regions.at(at.region)
+    if (region.kind == .Runtime) { return self.fromOutside(size * 8, region.holds & MARKS, region.entity) }
+    if (region.kind == .Constant) { return self.readConstant(at, size) }
+    const where = at.region << 5 | size
+    const known = self.reads.get(head, at.root, at.low, where)
+    if (known != NONE) { return .Ok(known) }
+    // Outside of another read, it is part of an instruction, which has its own cost.
+    if (self.depth > 0) { self.looks += READING }
+    if (self.depth == MOST_DEEP) {
+      self.looks = GIVEN_UP
+      return self.fromOutside(size * 8, 0, NONE)
+    }
+    self.depth++
+    if (self.depth % DEEP == 0) { try self.readBelow(head, at, size) }
+    const gaps = self.gaps
+    const value = try self.readLinks(head, at, size)
+    self.depth--
+    // Whoever reads a gap again has to see it.
+    if (gaps == self.gaps) { try self.reads.set(head, at.root, at.low, where, value) }
+    return .Ok(value)
+  }
+
+  // Bytes that are not followed. No address of the proof is among them that has not left it.
+  fn fromOutside(self: &mut Self, width: u32, marks: u16, entity: u32) -> Result<u32, AllocError> {
+    return self.unknown(width, plain(WILD | marks), entity, 0)
+  }
+
+  // Bytes of the constant `entity` or `NONE`, with these marks. An address among them is one of the program itself.
+  fn fromConstant(self: &mut Self, width: u32, marks: u16, entity: u32) -> Result<u32, AllocError> {
+    if (entity != NONE) { try self.lose(entity) }
+    return self.unknown(width, plain(LOST | marks), entity, 0)
+  }
+
+  // Reads what a read of `head` comes to later, the last first.
+  fn readBelow(self: &mut Self, first: u32, place: Place, size: u32) -> Result<bool, AllocError> {
+    var steps = Vec<Below>.new(self.links.allocator())
+    var head = first
+    var at = place
+    var passed = 0u32
+    // The other side of the last join, for when this one ends at a write.
+    var other = Below { .head = NONE, .at = place }
+    while (true) {
+      const link = *self.links.at(head)
+      if (link.kind == .Start) { break }
+      self.looks++
+      passed++
+      head = link.before
+      // Whether `readLinks` calls `read` for the rest.
+      var isNested = link.kind == .Join
+      if (isNested) {
+        // The older side has less of its own before both meet.
+        const isOlder = link.from < link.before
+        if (isOlder) { head = link.from }
+        other = Below { .head = isOlder ? link.before : link.from, .at = at }
+      } else {
+        const gap = try self.gapOf(at.region, at.root, at.low, link.root, link.low)
+        if (gap.isKnown && link.length == NONE) {
+          const cover = coverOf(gap.delta, size, link.size)
+          if (cover == .Partly || (cover == .Inside && link.kind != .Copy)) {
+            if (other.head == NONE) { break }
+            head = other.head
+            at = other.at
+            other.head = NONE
+            continue
+          }
+          if (cover == .Inside) {
+            isNested = true
+            head = link.from
+            at = Place {
+              .region = link.source.region, .root = link.source.root, .low = link.source.low + gap.delta
+            }
+            if (self.regions.at(at.region).kind == .Constant || self.regions.at(at.region).kind == .Runtime) { break }
+          }
+        } else {
+          isNested = !gap.isApart
+        }
+      }
+      if (!isNested || passed < DEEP) { continue }
+      passed = 0
+      try steps.push(Below { .head = head, .at = at })
+      if (link.kind == .Join) { try steps.push(other) }
+    }
+    while let .Some(step) = steps.pop() { try self.read(step.head, step.at, size) }
+    return .Ok(true)
+  }
+
+  fn readApart(self: &mut Self, head: u32, at: Place, size: u32) -> Result<u32, AllocError> {
+    var value = try self.read(head, at, 1)
+    for (var i = 1u32; i < size; i++) {
+      const next = try self.read(head, Place { .region = at.region, .root = at.root, .low = at.low + i }, 1)
+      value = try self.terms.concat(next, value)
+    }
+    return .Ok(value)
+  }
+
+  // What `link` wrote at `delta` bytes, or the term `gap` of bytes, past its start.
+  fn written(self: &mut Self, link: &Link, at: Place, size: u32, delta: u64, gap: u32) -> Result<u32, AllocError> {
+    if (link.kind == .Fill) {
+      var value = link.value
+      for (var i = 1u32; i < size; i++) { value = try self.terms.concat(link.value, value) }
+      return .Ok(value)
+    }
+    if (link.kind == .Unknown) { return self.readEpoch(link.value, at, size) }
+    if (link.kind == .Copy) {
+      if (gap == NONE) {
+        return self.read(link.from, Place {
+          .region = link.source.region, .root = link.source.root, .low = link.source.low + delta
+        }, size)
+      }
+      const offset = try self.terms.add(link.source.root, gap)
+      const low = try self.word(link.source.low)
+      const total = try self.terms.add(offset, low)
+      const source = try self.split(link.source.region, total)
+      return self.read(link.from, source, size)
+    }
+    if (gap == NONE) { return self.terms.extract(link.value, @cast<u32>(delta) * 8, size * 8) }
+    const width = self.terms.widthOf(link.value)
+    if (width <= size * 8) { return .Ok(link.value) }
+    const three = try self.word(3)
+    const bits = try self.terms.shl(gap, three)
+    const by = width < 64 ? try self.terms.extract(bits, 0, width) : try self.terms.zext(bits, width)
+    const shifted = try self.terms.lshr(link.value, by)
+    return self.terms.extract(shifted, 0, size * 8)
+  }
+
+  fn readLinks(self: &mut Self, first: u32, at: Place, size: u32) -> Result<u32, AllocError> {
+    var head = first
+    while (true) {
+      const link = *self.links.at(head)
+      self.looks++
+      if (link.kind == .Start) { return self.readEpoch(link.value, at, size) }
+      if (link.kind == .Join) {
+        const x = try self.read(link.before, at, size)
+        const y = try self.read(link.from, at, size)
+        return self.terms.ite(link.value, x, y)
+      }
+      const gap = try self.gapOf(at.region, at.root, at.low, link.root, link.low)
+      if (gap.isApart) {
+        head = link.before
+        continue
+      }
+      if (gap.isKnown && link.length == NONE) {
+        const cover = coverOf(gap.delta, size, link.size)
+        if (cover == .Inside) { return self.written(&link, at, size, gap.delta, NONE) }
+        if (cover == .Partly) { return self.readApart(head, at, size) }
+        head = link.before
+        continue
+      }
+      // Whether the bytes were written depends on values.
+      const offset = gap.isKnown ? try self.word(gap.delta) : gap.term
+      const length = link.length != NONE ? link.length : try self.word(link.size)
+      if (size > 1) {
+        // When the distance and the length are multiples of the size, they cannot overlap the range by half.
+        const step = 1u64 << self.zerosOf(offset, MOST_NESTED)
+        const unit = 1u64 << self.zerosOf(length, MOST_NESTED)
+        if (step < size || unit < size) { return self.readApart(head, at, size) }
+      }
+      if (size > 1 && link.length == NONE && link.size == size) {
+        const zero = try self.word(0)
+        const isSame = try self.terms.eq(offset, zero)
+        const value = try self.written(&link, at, size, 0, NONE)
+        const under = try self.read(link.before, at, size)
+        return self.terms.ite(isSame, value, under)
+      }
+      const isInside = try self.terms.ult(offset, length)
+      if (isInside == FALSE) {
+        head = link.before
+        continue
+      }
+      const value = try self.written(&link, at, size, gap.delta, gap.isKnown ? NONE : gap.term)
+      if (isInside == TRUE) { return .Ok(value) }
+      const under = try self.read(link.before, at, size)
+      return self.terms.ite(isInside, value, under)
+    }
+    return .Ok(NONE)
+  }
+
+  fn readEpoch(self: &mut Self, id: u32, at: Place, size: u32) -> Result<u32, AllocError> {
+    const epoch = *self.epochs.at(id)
+    if (epoch.isEntry && self.isConcrete && (self.terms.isConst(at.root) || self.objectOf(at.root) != 0)) {
+      const object = self.objectOf(at.root)
+      var value = 0u128
+      for (var i = size; i > 0; i--) {
+        const byte = self.bytes.get(at.region, object, at.low + i - 1, 0)
+        if (byte == NONE) { self.gaps++ }
+        value = value << 8 | (byte == NONE ? 0 : byte)
+      }
+      return self.terms.wide(size * 8, value)
+    }
+    const first = self.firstPiece.get(id, at.root, at.region, 0)
+    var next = first
+    while (next != NONE) {
+      const piece = *self.pieces.at(next)
+      const delta = at.low - piece.low
+      if (coverOf(delta, size, piece.size) == .Inside) { return self.terms.extract(piece.variable, @cast<u32>(delta) * 8, size * 8) }
+      next = piece.next
+    }
+    const owner = @cast<u32>(self.pieces.len())
+    const holds = try self.heldBy(epoch.holds, at, size)
+    const value = try self.symbolOf(size * 8, epoch.isEntry ? .Entry : .Opaque, holds, owner, epoch.place)
+    try self.pieces.push(Piece {
+      .region = at.region, .epoch = id, .root = at.root, .low = at.low, .size = size, .variable = value, .next = first,
+      .nextSettled = NONE,
+    })
+    try self.firstPiece.set(id, at.root, at.region, 0, owner)
+    // Pieces that share bytes agree on them.
+    next = first
+    while (next != NONE) {
+      const piece = *self.pieces.at(next)
+      next = piece.next
+      for (var i = 0u32; i < size; i++) {
+        const delta = at.low + i - piece.low
+        if (delta >= piece.size) { continue }
+        const mine = try self.terms.extract(value, i * 8, 8)
+        const other = try self.terms.extract(piece.variable, @cast<u32>(delta) * 8, 8)
+        const agrees = try self.terms.eq(mine, other)
+        try self.addFact(agrees)
+      }
+    }
+    return .Ok(value)
+  }
+
+  // What is known of `size` bytes at `at`, which are of an epoch that holds `holds`. The address of a constant that does
+  // not show is one of outside, and what is there is what the constant has.
+  fn heldBy(self: &mut Self, holds: u16, at: Place, size: u32) -> Result<u16, AllocError> {
+    if (at.region != OUTSIDE || self.lostOnes.isEmpty()) { return .Ok(holds) }
+    if ((try self.kindOf(at.root) & (WILD | LOST)) == 0) { return .Ok(holds) }
+    var marks = self.lost
+    const found = self.entries.find(at.root)
+    if (found != NONE && size == 8) {
+      const entries = *self.entries.at(found)
+      const object: &'a DataObject = self.program.object(self.program.entity(self.regions.at(entries.region).entity).object)
+      const first = entries.first + at.low
+      marks = self.marksOfEntries(object, entries.step == 0 ? first : first % entries.step, entries.step)
+    }
+    return .Ok(both(holds, marks | LOST))
+  }
+
+  fn readConstant(self: &mut Self, at: Place, size: u32) -> Result<u32, AllocError> {
+    const region = *self.regions.at(at.region)
+    const entity = self.program.entity(region.entity)
+    const object: &'a DataObject = self.program.object(entity.object)
+    const total = @cast<u64>(object.image.len())
+    if (self.terms.isConst(at.root)) {
+      const offset = at.low + self.terms.constLow(at.root)
+      return self.constantAt(object, offset, size)
+    }
+    // The address is in bounds, so it is one of these.
+    const step = 1u64 << self.zerosOf(at.root, MOST_NESTED)
+    if (size > total) { return self.fromConstant(size * 8, WRITTEN, region.entity) }
+    var offset = step > total ? at.low : at.low % step
+    if ((total - size) / step >= MOST_ELEMENTS) {
+      return self.fromConstant(size * 8, self.marksOfEntries(object, size == 8 ? offset : 0u64, size == 8 ? step : 8u64), region.entity)
+    }
+    var value = NONE
+    while (offset <= total - size) {
+      const found = try self.constantAt(object, offset, size)
+      if (value == NONE) {
+        value = found
+      } else if (found != value) {
+        const root = try self.word(offset - at.low)
+        const isHere = try self.terms.eq(at.root, root)
+        value = try self.terms.ite(isHere, found, value)
+      }
+      if (total - offset < step) { break }
+      offset += step
+    }
+    return value == NONE ? self.fromConstant(size * 8, WRITTEN, region.entity) : .Ok(value)
+  }
+
+  fn constantAt(self: &mut Self, object: &'a DataObject, offset: u64, size: u32) -> Result<u32, AllocError> {
+    const bytes = object.image.asBytes()
+    if (offset > bytes.len || bytes.len - offset < size) { return self.fromConstant(size * 8, WRITTEN, NONE) }
+    const pointers = object.pointers.asSlice()
+    // A later address in the same place replaces an earlier one.
+    for (var i = pointers.len; i > 0; i--) {
+      const p = &pointers[i - 1]
+      if (offset + size <= p.offset || p.offset + 8 <= offset) { continue }
+      const entity = self.program.find(p.symbol.asBytes())
+      if (p.offset != offset || p.size != 8 || size != 8 || p.blockTag != 0 || entity == NONE) {
+        // Part of an address is not null as far as it tells.
+        if (entity != NONE) { try self.lose(entity) }
+        return self.fromConstant(size * 8, SOLID | REAL | WRITTEN, NONE)
+      }
+      const base = try self.symbol(entity)
+      const addend = try self.word(@cast<u64>(p.addend))
+      return self.terms.add(base, addend)
+    }
+    var value = 0u128
+    for (var i = size; i > 0; i--) { value = value << 8 | bytes[offset + i - 1] }
+    return self.terms.wide(size * 8, value)
+  }
+
+  /// One more than the entity whose address `t` is, or 0.
+  pub fn objectOf(self: &Self, t: u32) -> u32 {
+    if (!self.terms.isVariable(t)) { return 0 }
+    const origin = self.originOf(t)
+    return origin.source == .Symbol ? origin.owner + 1 : 0
+  }
+
+  /// How many bytes the object with the address `symbol` has, or 0 when that is not known.
+  pub fn sizeOf(self: &Self, symbol: u32) -> u64 {
+    const object = self.program.entity(self.originOf(symbol).owner).object
+    return object == NONE ? 0 : self.program.object(object).image.len()
+  }
+
+  /// The variable for the address of an entity that `t` is or adds something to, or `NONE`.
+  pub fn symbolIn(self: &Self, t: u32) -> u32 {
+    var steps = MOST_SUMMANDS
+    return self.symbolWithin(t, &mut steps)
+  }
+
+  /// The same with `steps` summands left to look at. When none is left, `NONE` only means that it was not found.
+  pub fn symbolWithin(self: &Self, t: u32, steps: &mut u32) -> u32 {
+    var at = t
+    while (*steps != 0) {
+      *steps -= 1
+      const node = self.terms.node(at)
+      const isRounded = node.op == .And && self.terms.isConst(node.b) && self.terms.constLow(node.b) >> 63 != 0
+      if (node.op != .Add && node.op != .Sub && !isRounded) { return self.objectOf(at) != 0 ? at : NONE }
+      if (node.op == .Add) {
+        const symbol = self.symbolWithin(node.b, steps)
+        if (symbol != NONE) { return symbol }
+      }
+      at = node.a
+    }
+    return NONE
+  }
+
+  /// The entity whose call made the opaque `variable`, `LOOP`, or `NONE`.
+  pub fn makerOf(self: &Self, variable: u32) -> u32 {
+    const origin = self.originOf(variable)
+    if (origin.source != .Opaque || !self.isPiece(origin.owner, variable)) { return origin.owner }
+    return self.epochs.at(self.pieces.at(origin.owner).epoch).owner
+  }
+
+  /// How many variables and how many kinds of unknown memory there are, to tell later what a call made.
+  pub fn countMade(self: &Self) -> Made { return Made { .variables = self.origins.len(), .epochs = self.epochs.len() } }
+
+  /// The same for the time when `variable` was made, or the memory that it was read from.
+  pub fn madeAt(self: &Self, variable: u32) -> Made {
+    const origin = self.originOf(variable)
+    const isPiece = (origin.source == .Opaque || origin.source == .Entry) && self.isPiece(origin.owner, variable)
+    return Made {
+      .variables = isPiece ? NOWHERE : self.terms.variableTag(variable), .epochs = isPiece ? self.pieces.at(origin.owner).epoch : NOWHERE
+    }
+  }
+
+  /// The entity that gave back the opaque `variable` when it was called, or `NONE` when it did not come from a call.
+  pub fn giverOf(self: &Self, variable: u32) -> u32 {
+    const origin = self.originOf(variable)
+    const isResult = origin.source == .Opaque && origin.owner != LOOP && !self.isPiece(origin.owner, variable)
+    return isResult ? origin.owner : NONE
+  }
+
+  /// A piece of memory held on entry that `variable` stands for.
+  pub fn entryPiece(self: &Self, variable: u32) -> EntryPiece {
+    const piece = *self.pieces.at(self.originOf(variable).owner)
+    return EntryPiece { .region = piece.region, .root = piece.root, .low = piece.low, .size = piece.size }
+  }
+}

@@ -54,9 +54,14 @@ resident LLVM daemon are disabled. The script prints both SHA-256 digests
 and fails if `silk2` and `silk3` differ.
 
 For a shorter development cycle, build just the CLI with allocation checks.
+The seed cannot read the contracts in `stdlib/` yet, so
+`tools/build-stage1.sh` hands it a copy without them. Use the stage 1
+compiler for everything else.
 
 ```sh
-"$stage0" --stdlib stdlib --root compiler/src --cfg allocChecks \
+mkdir -p build/stage1
+tools/build-stage1.sh "$stage0" build/stage1/silk
+build/stage1/silk --stdlib stdlib --root compiler/src --cfg allocChecks \
   -o build/silk1 compiler/src/main.silk
 ```
 
@@ -92,6 +97,16 @@ SILK_EXE="$silk" "$silk" test --stdlib stdlib --root compiler/src \
   compiler/src/lang/tests/runtime.silk
 "$silk" --stdlib stdlib --root lsp -o "$(dirname "$silk")/silk-lsp" lsp/main.silk
 ```
+
+### Verifier
+
+The `lang` suite includes the tests of `silk verify`. While you work on the verifier, run them alone:
+
+```sh
+"$silk" test --stdlib stdlib --root compiler/src compiler/src/lang/verify/mod.silk --filter lang.verify
+```
+
+After a change to the solver, also [compare its answers with another solver](../docs/verification.md#check-the-solver-against-another-one).
 
 ### C and ELF integration
 

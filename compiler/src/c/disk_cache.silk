@@ -15,7 +15,10 @@
 //!
 //! Zero-copy reads are exposed via [`DiskCache.getSlice`], returning a `&[u8]` directly into
 //! the read-only `MappedFile` (or uncommitted staged buffer) without heap allocation.
+//! The table holds a checksum of every payload. Builds trust their files and do not look at it.
+//! After [`DiskCache.checkRecords`] a payload that does not match counts as absent.
 import driver.write_in_place { writeAt }
+import semantic.content_hash { firstWord }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.encoding.endian { appendU32Le, appendU64Le }
@@ -39,9 +42,12 @@ const SEGMENT_HEADER_BYTES: usize = 16
 const INDEX_HEADER_BYTES: usize = 20
 const INDEX_RECORD_BYTES: usize = 16
 const INDEX_CHECK_BYTES: usize = 8
-const ENTRY_BYTES: usize = 24
+// Key, offset, length and checksum of the payload.
+const ENTRY_BYTES: usize = 32
 const FOOTER_BYTES: usize = 12
 const EMPTY_HASH_SLOT: u32 = ~0u32
+// After more damaged records than this a compaction keeps only what is newer.
+const MAX_DAMAGED: usize = 64
 
 /// A 128-bit content key used to address cached records.
 pub struct Key128 {
@@ -158,62 +164,61 @@ impl Key128 {
   }
 }
 
-// The index stores the segment filename suffix verbatim. Older segments
-// keep their original names and the 128-bit record keys above stay stable.
-// Use XXH64 over the payload, seeded with the segment ID (the only variable
-// field of the SILKSEG2 header). Four independent lanes hide multiply latency.
-const PRIME1: u64 = 0x9E3779B185EBCA87u64
-const PRIME2: u64 = 0xC2B2AE3D27D4EB4Fu64
-const PRIME3: u64 = 0x165667B19E3779F9u64
-const PRIME4: u64 = 0x85EBCA77C2B2AE63u64
-const PRIME5: u64 = 0x27D4EB2F165667C5u64
+// The hash of the manifest, and of each payload with its key as the seed. The 128-bit record keys
+// above stay stable. Every step multiplies two words and folds the 128 bits of the product. Three
+// independent lanes hide the latency of that.
+const MIX0: u64 = 0x9E3779B185EBCA87u64
+const MIX1: u64 = 0xC2B2AE3D27D4EB4Fu64
+const MIX2: u64 = 0x165667B19E3779F9u64
+const MIX3: u64 = 0x85EBCA77C2B2AE63u64
 
-fn segmentRound(lane: u64, word: u64) -> u64 {
-  return rotl64(lane + word * PRIME2, 31) * PRIME1
+fn foldProduct(a: u64, b: u64) -> u64 {
+  const product = @cast<u128>(a) * @cast<u128>(b)
+  return @cast<u64>(product) ^ @cast<u64>(product >> 64)
 }
 
-fn mergeLane(hash: u64, lane: u64) -> u64 {
-  return (hash ^ segmentRound(0, lane)) * PRIME1 + PRIME4
+// Mixes the 16 bytes at `p` into `lane`.
+unsafe fn foldPair(p: *const u8, mix: u64, lane: u64) -> u64 {
+  var words: [2]u64 = {}
+  _ = @memcpy(@cast<*void>(&mut words), @cast<*const void>(p), 16)
+  static if (!Target.isLittleEndian) {
+    words[0] = @bswap(words[0])
+    words[1] = @bswap(words[1])
+  }
+  return foldProduct(words[0] ^ mix, words[1] ^ lane)
 }
 
-/// A fast 64-bit hash of `bytes`, which finds damage and accidental changes. The cache uses it for
-/// its segments with their number as `id`.
-pub fn segmentHash(id: u32, bytes: &[u8]) -> u64 {
-  const seed = @cast<u64>(id)
-  var h = seed + PRIME5
+fn seededHash(seed: u64, bytes: &[u8]) -> u64 {
+  var h = seed ^ MIX0
   var i: usize = 0
-  if (bytes.len >= 32) {
-    var a = seed + PRIME1 + PRIME2
-    var b = seed + PRIME2
-    var c = seed
-    var d = seed - PRIME1
-    while (bytes.len - i >= 32) {
-      a = segmentRound(a, readU64Le(bytes, i))
-      b = segmentRound(b, readU64Le(bytes, i + 8))
-      c = segmentRound(c, readU64Le(bytes, i + 16))
-      d = segmentRound(d, readU64Le(bytes, i + 24))
-      i += 32
+  unsafe {
+    if (bytes.len >= 48) {
+      var b = seed ^ MIX1
+      var c = seed ^ MIX2
+      while (bytes.len - i >= 48) {
+        h = foldPair(bytes.ptr + i, MIX1, h)
+        b = foldPair(bytes.ptr + i + 16, MIX2, b)
+        c = foldPair(bytes.ptr + i + 32, MIX3, c)
+        i += 48
+      }
+      h = foldProduct(h ^ MIX2, b ^ MIX3) ^ c
     }
-    h = rotl64(a, 1) + rotl64(b, 7) + rotl64(c, 12) + rotl64(d, 18)
-    h = mergeLane(mergeLane(mergeLane(mergeLane(h, a), b), c), d)
+    while (bytes.len - i >= 16) {
+      h = foldPair(bytes.ptr + i, MIX1, h)
+      i += 16
+    }
   }
-  h += @cast<u64>(bytes.len)
-  while (bytes.len - i >= 8) {
-    h = rotl64(h ^ segmentRound(0, readU64Le(bytes, i)), 27) * PRIME1 + PRIME4
-    i += 8
-  }
-  if (bytes.len - i >= 4) {
-    h = rotl64(h ^ (@cast<u64>(readU32Le(bytes, i)) * PRIME1), 23) * PRIME2 + PRIME3
-    i += 4
-  }
-  while (i < bytes.len) {
-    h = rotl64(h ^ (@cast<u64>(bytes[i]) * PRIME5), 11) * PRIME1
-    i += 1
-  }
-  h = (h ^ (h >> 33)) * PRIME2
-  h = (h ^ (h >> 29)) * PRIME3
-  return h ^ (h >> 32)
+  const last = bytes[i..]
+  const high = last.len > 8 ? firstWord(last[8..]) : 0u64
+  h = foldProduct(firstWord(last) ^ MIX1, high ^ h)
+  return foldProduct(h ^ MIX2, @cast<u64>(bytes.len) ^ MIX3)
 }
+
+/// A fast 64-bit hash of `bytes`, which finds damage and accidental changes. The manifest has one
+/// with the number of the next segment as `id`.
+pub fn segmentHash(id: u32, bytes: &[u8]) -> u64 { return seededHash(@cast<u64>(id), bytes) }
+
+fn payloadHash(key: Key128, bytes: &[u8]) -> u64 { return seededHash(key.high ^ key.low, bytes) }
 
 /// Retention bounds enforced automatically on flush.
 pub struct RetentionPolicy {
@@ -310,12 +315,14 @@ owned struct Manifest {
 pub struct CommittedIndex {
   segments: *const SegmentRecord,
   segmentCount: usize,
+  isChecked: bool,
 }
 
 /// Persistent content-addressed segment store backed by read-only `mmap`.
 pub owned struct DiskCache {
   _alloc: AllocRef,
   borrowed: Option<CommittedIndex>,
+  isChecked: bool,
   root: ByteBuf,
   indexPath: ByteBuf,
   policy: RetentionPolicy,
@@ -364,7 +371,7 @@ fn cacheError(a: AllocRef, message: &[u8]) -> DiskCacheFailure {
 fn loadSegmentRecord(data: &[u8], start: u64, size: u64) -> Option<SegmentRecord> {
   if (start > @cast<u64>(data.len) || size > @cast<u64>(data.len) - start) { return .None }
   const slice = data[@cast<usize>(start)..@cast<usize>(start + size)]
-  if (slice.len < SEGMENT_HEADER_BYTES + FOOTER_BYTES || !sameBytes(slice[0..8], "SILKSEG3")) { return .None }
+  if (slice.len < SEGMENT_HEADER_BYTES + FOOTER_BYTES || !sameBytes(slice[0..8], "SILKSEG5")) { return .None }
   var footer = slice.len - FOOTER_BYTES
   var count = @cast<usize>(readU32Le(slice, footer))
   var unique = @cast<usize>(readU32Le(slice, footer + 4))
@@ -396,6 +403,13 @@ fn fillSlots(a: AllocRef, cap: usize) -> Result<Vec<u32>, AllocError> {
   var table = try Vec<u32>.withCapacity(a, cap)
   try table.pushRepeated(EMPTY_HASH_SLOT, cap)
   return .Ok(table)
+}
+
+fn hasKey(keys: &[Key128], key: Key128) -> bool {
+  for (var i: usize = 0; i < keys.len; i++) {
+    if (Key128.equals(keys[i], key)) { return true }
+  }
+  return false
 }
 
 fn lookupStagedIndex(slots: &[u32], keys: &[Key128], key: Key128) -> Option<usize> {
@@ -502,6 +516,20 @@ impl SegmentRecord {
     return .Some(bytes[start..start + len])
   }
 
+  // The payload, or nothing if it is not what was stored under this key and `isChecked` is set.
+  fn read(self: &Self, index: usize, isChecked: bool) -> Option<&[u8]> {
+    return isChecked ? self.intact(index) : self.value(index)
+  }
+
+  // Nothing if the payload is not what was stored under this key.
+  fn intact(self: &Self, index: usize) -> Option<&[u8]> {
+    if let .Some(bytes) = self.value(index) {
+      const sum = readU64Le(self.asBytes(), self.records + index * ENTRY_BYTES + 24)
+      if (sum == payloadHash(self.key(index), bytes)) { return .Some(bytes) }
+    }
+    return .None
+  }
+
   fn find(self: &Self, key: Key128) -> Option<usize> {
     var bytes = self.asBytes()
     var mask = self.capacity - 1
@@ -518,7 +546,7 @@ impl SegmentRecord {
 }
 
 fn encodeIndex(a: AllocRef, next: u32, file: u32, segments: &[SegmentRecord]) -> Result<ByteBuf, AllocError> {
-  var out = try ByteBuf.fromStr(a, "SILKIDX3")
+  var out = try ByteBuf.fromStr(a, "SILKIDX5")
   try appendU32Le(&mut out, next)
   try appendU32Le(&mut out, file)
   try appendU32Le(&mut out, @cast<u32>(segments.len))
@@ -531,7 +559,7 @@ fn encodeIndex(a: AllocRef, next: u32, file: u32, segments: &[SegmentRecord]) ->
 }
 
 fn decodeIndex(a: AllocRef, raw: &[u8]) -> Result<Option<Manifest>, AllocError> {
-  if (raw.len < INDEX_HEADER_BYTES + INDEX_CHECK_BYTES || !sameBytes(raw[..8], "SILKIDX3")) { return .Ok(.None) }
+  if (raw.len < INDEX_HEADER_BYTES + INDEX_CHECK_BYTES || !sameBytes(raw[..8], "SILKIDX5")) { return .Ok(.None) }
   const count = @cast<usize>(readU32Le(raw, 16))
   if (count > (raw.len - INDEX_HEADER_BYTES - INDEX_CHECK_BYTES) / INDEX_RECORD_BYTES) { return .Ok(.None) }
   const end = INDEX_HEADER_BYTES + count * INDEX_RECORD_BYTES
@@ -568,7 +596,7 @@ fn readIndex(a: AllocRef, path: str) -> Result<Option<Manifest>, AllocError> {
 
 fn encodeSegmentHeader(a: AllocRef, segmentId: u32) -> Result<ByteBuf, AllocError> {
   var out = try ByteBuf.withCapacity(a, SEGMENT_HEADER_BYTES)
-  _ = try out.pushStr("SILKSEG3")
+  _ = try out.pushStr("SILKSEG5")
   _ = try appendU32Le(&mut out, segmentId)
   _ = try appendU32Le(&mut out, 0)
   return .Ok(out)
@@ -585,8 +613,9 @@ fn endOf(segments: &[SegmentRecord]) -> u64 {
 }
 
 impl DiskCache {
-  /// Probe newest first, without a full cache handle.
-  pub fn readPublished(a: AllocRef, root: str, key: Key128) -> Result<Option<ByteBuf>, AllocError> {
+  /// Probe newest first, without a full cache handle. With `isChecked` a damaged record counts as
+  /// absent.
+  pub fn readPublished(a: AllocRef, root: str, key: Key128, isChecked: bool) -> Result<Option<ByteBuf>, AllocError> {
     var path = try path_mod.join(a, root, "store.bin")
     if let .Some(manifest) = try readIndex(a, path.asStr()) {
       var dataPath = try dataPathFor(a, root, manifest.file)
@@ -601,7 +630,7 @@ impl DiskCache {
         const start = manifest.starts.asSlice()[i - 1]
         if let .Some(seg) = loadSegmentRecord(file.asBytes(), start, manifest.sizes.asSlice()[i - 1]) {
           if let .Some(at) = seg.find(key) {
-            if let .Some(bytes) = seg.value(at) { return .Ok(.Some(try ByteBuf.fromSlice(a, bytes))) }
+            if let .Some(bytes) = seg.read(at, isChecked) { return .Ok(.Some(try ByteBuf.fromSlice(a, bytes))) }
             return .Ok(.None)
           }
         }
@@ -627,6 +656,7 @@ impl DiskCache {
     var out = DiskCache {
       ._alloc = a,
       .borrowed = Option<CommittedIndex>.None,
+      .isChecked = false,
       .root = try ByteBuf.fromStr(a, root),
       .indexPath = try path_mod.join(a, root, "store.bin"),
       .policy = policy,
@@ -690,6 +720,7 @@ impl DiskCache {
     if let .Some(index) = self.borrowed { return index }
     return CommittedIndex {
       .segments = self.segments.asSlice().ptr, .segmentCount = self.segments.len(),
+      .isChecked = self.isChecked,
     }
   }
 
@@ -697,7 +728,7 @@ impl DiskCache {
   /// until every worker and every view obtained from it has been dropped.
   pub unsafe fn worker(a: AllocRef, index: CommittedIndex) -> DiskCache {
     return DiskCache {
-      ._alloc = a, .borrowed = Option<CommittedIndex>.Some(index),
+      ._alloc = a, .borrowed = Option<CommittedIndex>.Some(index), .isChecked = index.isChecked,
       .root = ByteBuf.new(a), .indexPath = ByteBuf.new(a),
       .policy = RetentionPolicy.defaultPolicy(),
       .nextSegmentId = 1, .dataFile = 0, .compactions = 0, .mapped = Vec<CacheFile>.new(a),
@@ -706,6 +737,9 @@ impl DiskCache {
       .stagedPayload = ByteBuf.new(a), .stagedHashSlots = Vec<u32>.new(a), .stagedUniqueCount = 0,
     }
   }
+
+  /// From now on a damaged payload is a miss, also for workers made later and in [`DiskCache.readAlso`].
+  pub fn checkRecords(self: &mut Self) { self.isChecked = true }
 
   fn committedSegments(self: &Self) -> &[SegmentRecord] {
     if let .Some(index) = self.borrowed {
@@ -940,11 +974,11 @@ impl DiskCache {
     var i = segments.len
     while (i > 0) {
       i--
-      if let .Some(index) = segments[i].find(key) { return segments[i].value(index) }
+      if let .Some(index) = segments[i].find(key) { return segments[i].read(index, self.isChecked) }
     }
     var others = self.others.asSlice()
     for (i = others.len; i > 0; i--) {
-      if let .Some(index) = others[i - 1].find(key) { return others[i - 1].value(index) }
+      if let .Some(index) = others[i - 1].find(key) { return others[i - 1].read(index, self.isChecked) }
     }
     return .None
   }
@@ -959,7 +993,8 @@ impl DiskCache {
           // Another record of the segment, or of a newer one, may have taken its place.
           if (index != k || out.contains(key)) { continue }
         }
-        if let .Some(bytes) = segments[i - 1].value(k) {
+        // Copying a damaged payload would give it a checksum that matches.
+        if let .Some(bytes) = segments[i - 1].intact(k) {
           if (keep(bytes)) { try out.put(key, bytes) }
         }
       }
@@ -1041,6 +1076,7 @@ impl DiskCache {
     var offsets = self.stagedOffsets.asSlice()
     var lengths = self.stagedLengths.asSlice()
     var slots = self.stagedHashSlots.asSlice()
+    var payload = self.stagedPayload.asBytes()
     var size = keys.len * ENTRY_BYTES + slots.len * 4 + FOOTER_BYTES
     var buf = try ByteBuf.withCapacity(self._alloc, size)
     // Fill the packed table directly. Even the cold compiler build need
@@ -1050,13 +1086,15 @@ impl DiskCache {
       var bytes = buf.asMutBytes()
       for (var i: usize = 0; i < keys.len; i++) {
         var k = reversed ? keys.len - 1 - i : i
-        var words: [6]u32 = {
+        var start = @cast<usize>(offsets[k]) - SEGMENT_HEADER_BYTES
+        var sum = payloadHash(keys[k], payload[start..start + @cast<usize>(lengths[k])])
+        var words: [8]u32 = {
           @cast<u32>(keys[k].high), @cast<u32>(keys[k].high >> 32),
           @cast<u32>(keys[k].low), @cast<u32>(keys[k].low >> 32),
-          offsets[k], lengths[k],
+          offsets[k], lengths[k], @cast<u32>(sum), @cast<u32>(sum >> 32),
         }
         static if (!Target.isLittleEndian) {
-          for (var j = 0usize; j < 6; j++) { words[j] = @bswap(words[j]) }
+          for (var j = 0usize; j < 8; j++) { words[j] = @bswap(words[j]) }
         }
         unsafe {
           _ = @memcpy(@cast<*void>(bytes.ptr + i * ENTRY_BYTES), @cast<*const void>(&words[0]), ENTRY_BYTES)
@@ -1221,6 +1259,8 @@ impl DiskCache {
     var size = @cast<u64>(SEGMENT_HEADER_BYTES + FOOTER_BYTES)
     var records = Vec<SegmentRecord>.new(a)
     for (var i: usize = 0; i < segs.len; i++) { try records.push(segs[i]) }
+    // Keys of damaged records. An older version of one must not come back.
+    var damaged = Vec<Key128>.new(a)
     while (s > keep && self.policy.maxSegments > 0 && self.stagedUniqueCount < self.policy.maxEntries) {
       s--
       const at = &records.asSlice()[s]
@@ -1233,7 +1273,9 @@ impl DiskCache {
         i--
         var key = segment.key(i)
         if let .Some(_) = lookupStagedIndex(self.stagedHashSlots.asSlice(), self.stagedKeys.asSlice(), key) { continue }
-        if let .Some(value) = segment.value(i) {
+        if (hasKey(damaged.asSlice(), key)) { continue }
+        // Copying a damaged payload would give it a checksum that matches.
+        if let .Some(value) = segment.intact(i) {
           var next = size + @cast<u64>(value.len + ENTRY_BYTES)
           var slots = nextPow2((self.stagedUniqueCount + 1) * 2)
           if (next + @cast<u64>(slots * 4) > budget || next > 0x7FFFFFFFu64) {
@@ -1246,6 +1288,12 @@ impl DiskCache {
             return match failed { .Alloc(oom) => .Err(oom), .Cache(_) => .Ok("failed to compact cache") }
           }
           size = next
+        } else {
+          if (damaged.len() == MAX_DAMAGED) {
+            s = keep
+            break
+          }
+          try damaged.push(key)
         }
       }
     }
@@ -1286,6 +1334,7 @@ test "DiskCache put, zero-copy getSlice, mmap flush, reopen, mergeStaged, and co
   var k1 = Key128.hash("artifact-1")
   var k2 = Key128.hash("artifact-2")
   var k3 = Key128.hash("artifact-3")
+  var k4 = Key128.hash("artifact-4")
   expectFalse(Key128.equals(k1, k2))
 
   // Open, stage, overwrite staged key, verify zero-copy getSlice, flush, and check mmap stats.
@@ -1356,7 +1405,6 @@ test "DiskCache put, zero-copy getSlice, mmap flush, reopen, mergeStaged, and co
   {
     var stale = expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), defPol))
     var compactCache = expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), tightPol))
-    var k4 = Key128.hash("artifact-4")
     _ = expectOk<bool, DiskCacheFailure>(compactCache.put(k4, "payload-four"))
     _ = expectOk<bool, DiskCacheFailure>(compactCache.flush())
     var st = compactCache.stats()
@@ -1382,6 +1430,35 @@ test "DiskCache put, zero-copy getSlice, mmap flush, reopen, mergeStaged, and co
     match latest.getSlice(k3) {
       .Some(value) => { expectStrEqual(value, "updated") },
       .None => { expectTrue(false) },
+    }
+  }
+
+  // One flipped bit in the newest payload: absent for a reader that checks, and also after a compaction,
+  // which must neither bring back the version before it nor lose the older record k4.
+  {
+    var path = ByteBuf.new(a)
+    var first: usize = 0
+    {
+      var cache = expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), defPol))
+      const last = &cache.segments.asSlice()[cache.segments.len() - 1]
+      path = expectOk(dataPathFor(a, td.path(), cache.dataFile))
+      first = @cast<usize>(last.start) + SEGMENT_HEADER_BYTES
+    }
+    var raw = expectOk<ByteBuf, FsError>(fs.readFile(a, path.asStr()))
+    raw.asMutBytes()[first] ^= 1
+    _ = expectOk<bool, FsError>(fs.writeFile(a, path.asStr(), raw.asBytes()))
+    expectFalse(Type.isVariant(&expectOk(DiskCache.readPublished(a, td.path(), k3, true)), .Some))
+    for (var i = 0; i < 2; i++) {
+      var cache = expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), i == 0 ? defPol : tightPol))
+      cache.checkRecords()
+      if (i != 0) {
+        _ = expectOk<bool, DiskCacheFailure>(cache.put(k2, "two"))
+        _ = expectOk<bool, DiskCacheFailure>(cache.flush())
+      }
+      var worker = unsafe { DiskCache.worker(a, cache.committed()) }
+      expectFalse(worker.contains(k3))
+      expectEqual<bool>(worker.contains(k2), i != 0)
+      expectTrue(worker.contains(k4))
     }
   }
 }
@@ -1428,4 +1505,16 @@ test "a store is read behind another one and never changed" {
   expectEqual(cache.stats().entryCount, 1usize)
   var again = expectOk(DiskCache.open(a, shared.asStr(), RetentionPolicy.defaultPolicy()))
   expectRecord(&again, one, "keep")
+
+  // A reader that checks finds the damage there, too.
+  var parts: [1]str = { "K" }
+  const at = again.segments.asSlice()[0].start + @cast<u64>(SEGMENT_HEADER_BYTES)
+  var path = expectOk(dataPathFor(a, shared.asStr(), again.dataFile))
+  _ = expectOk(writeAt(a, path.asStr(), at, parts[0..1], false))
+  fresh = expectOk(path_mod.join(a, td.path(), "checked"))
+  var checked = expectOk(DiskCache.open(a, fresh.asStr(), RetentionPolicy.defaultPolicy()))
+  _ = expectOk(checked.readAlso(shared.asStr()))
+  expectRecord(&checked, one, "Keep")
+  checked.checkRecords()
+  expectFalse(checked.contains(one))
 }

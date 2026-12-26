@@ -19,6 +19,7 @@ import lang.layout as Layout
 import lang.layout { FieldLayout }
 import lang.lower_data as LD
 import lang.lower_ssa.calls_builtins as Calls
+import lang.lower_ssa.contracts as Contracts
 import lang.lower_ssa.numeric as Num
 import lang.lower_ssa.state {
   DropEntry,
@@ -35,6 +36,7 @@ import lang.lower_ssa.state {
   f64BitsToF16Ssa,
   f64BitsToX87HiSsa,
   f64BitsToX87LoSsa,
+  fillsBits,
   findOverwriteDropEntry,
   isAggregateType,
   isBoolCType,
@@ -434,12 +436,14 @@ fn lowerLValueSubscript(
     const sliceAddr = try lowerExpr(ctx, ex.lhs, body, unitDecls, session, embedPool, idents)
     const pKind = Kind.address(ctx.ptrBits)
     const ptrVal = try ctx.f.load(pKind, sliceAddr, 0, @cast<usize>(ctx.ptrBytes))
-    const len = session.silkBoundsChecks
+    const len = session.silkBoundsChecks || session.verify
       ? try ctx.f.load(Kind.integer(ctx.ptrBits), sliceAddr, ctx.ptrBytes, @cast<usize>(ctx.ptrBytes)) : noValue
     const idxVal = try lowerExpr(ctx, ex.rhs, body, unitDecls, session, embedPool, idents)
     const idxEx2 = body.typed.exprRef(ex.rhs)
     const idxWord = try Silk.indexWord(ctx, idxVal, idxEx2.ty, len != noValue, &session.types)
-    if (len != noValue) {
+    if (session.verify) {
+      try Contracts.markElement(ctx, idxWord, ptrVal, len, baseEx.ty, &session.types, ex.span)
+    } else if (len != noValue) {
       try Silk.checkBounds(ctx, .Index, ex.rhs, idxWord, len, ex.stringDataStart, body, session)
     }
     const elemSz = (try ctx.layoutOf(&session.types, ex.ty)).size
@@ -461,9 +465,12 @@ fn lowerLValueSubscript(
     : try lowerExpr(ctx, ptrExprId, body, unitDecls, session, embedPool, idents)
   const idxVal = try lowerExpr(ctx, intExprId, body, unitDecls, session, embedPool, idents)
   const idxEx2 = body.typed.exprRef(intExprId)
-  const limit = session.silkBoundsChecks ? session.types.fixedArrayLen(body.typed.exprRef(ptrExprId).ty) : Option<u64>.None
+  const isLimited = session.silkBoundsChecks || session.verify
+  const limit = isLimited ? session.types.fixedArrayLen(body.typed.exprRef(ptrExprId).ty) : Option<u64>.None
   const idxWord = try Silk.indexWord(ctx, idxVal, idxEx2.ty, Type.isVariant(&limit, .Some), &session.types)
-  if let .Some(count) = limit {
+  if (session.verify) {
+    try Contracts.markElement(ctx, idxWord, ptrVal, noValue, body.typed.exprRef(ptrExprId).ty, &session.types, ex.span)
+  } else if let .Some(count) = limit {
     const len = try ctx.f.integer(ctx.ptrBits, count)
     try Silk.checkBounds(ctx, .Index, intExprId, idxWord, len, ex.stringDataStart, body, session)
   }
@@ -583,6 +590,7 @@ fn lowerLValueMemberAccess(
         if (fl.isBitField && fl.bitWidth > 0) {
           return ctx.bitFieldLValue(baseAddr, recTy, &fl, ex.ty, isVol || isVolatileType(&session.types, recTy), &session.types)
         }
+        if (session.verify && fl.byteOffset == 0) { try Contracts.markSlice(ctx, baseAddr, recTy, &session.types) }
         const addr = (fl.byteOffset == 0)
         ? baseAddr
           : try ctx.f.offset(baseAddr, fl.byteOffset)
@@ -695,8 +703,7 @@ pub fn lowerLValue(
       if (ex.lhs != NO_EXPR) {
         return lowerLValue(ctx, ex.lhs, body, unitDecls, session, embedPool, idents)
       }
-      const nullP = try ctx.f.null()
-      return .Ok(plainLValue(nullP, ex.ty, isVol))
+      return lowerTemporary(ctx, exprId, body, unitDecls, session, embedPool, idents)
     },
     ExprKind.BrandWrap => {
       return lowerLValue(ctx, ex.lhs, body, unitDecls, session, embedPool, idents)
@@ -707,6 +714,7 @@ pub fn lowerLValue(
 
 /// The storage of an rvalue used as a place, such as the call in `f().field`.
 /// An owned value stays there until its full expression ends.
+/// `ownedValue` may name a variable, as in `&(c ? a : b)`, and gets a copy.
 fn lowerTemporary(
   ctx: &mut SsaLowerer,
   exprId: u32,
@@ -718,7 +726,14 @@ fn lowerTemporary(
 ) -> Result<LValue, AllocError> {
   const ex = body.typed.exprRef(exprId)
   const isVol = isVolatileType(&session.types, ex.ty)
-  const v = try lowerExpr(ctx, exprId, body, unitDecls, session, embedPool, idents)
+  const isShared = ctx.ownedValue == exprId
+  var v = try lowerExpr(ctx, exprId, body, unitDecls, session, embedPool, idents)
+  if (isShared && v != noValue && isAggregateType(&session.types, ex.ty)) {
+    const own = try ctx.layoutOf(&session.types, ex.ty)
+    const copy = try ctx.f.slotOf(own.size, own.align)
+    if (own.size > 0) { try ctx.f.copyBytes(copy, v, own.size) }
+    v = copy
+  }
   if (ctx.hasActiveDrops && v != noValue && ctx.f.isOpen() && body.typed.ownsTemporary(exprId, &session.types)) {
     return .Ok(plainLValue(try ctx.addTemporary(exprId, v, ex.ty, &session.types), ex.ty, isVol))
   }
@@ -1036,9 +1051,13 @@ fn lowerCondition(
 ) -> Result<u64, AllocError> {
   const ex = body.typed.exprRef(exprId)
   try ctx.pushBranchScope()
-  const value = ex.kind == ExprKind.BinaryOp
-    ? try lowerBinaryOp(ctx, exprId, ex, true, body, unitDecls, session, embedPool, idents)
-  : try lowerExpr(ctx, exprId, body, unitDecls, session, embedPool, idents)
+  var value = noValue
+  if (ex.kind == ExprKind.BinaryOp) {
+    const raw = try lowerBinaryOp(ctx, exprId, ex, true, body, unitDecls, session, embedPool, idents)
+    value = try Num.cutToWidth(ctx, raw, ex.ty, &session.types)
+  } else {
+    value = try lowerExpr(ctx, exprId, body, unitDecls, session, embedPool, idents)
+  }
   const flag = try Num.toBoolFlag(ctx, value, ex.ty, &session.types)
   try ctx.popTempScope(&session.types)
   return .Ok(flag)
@@ -1129,6 +1148,9 @@ fn lowerExprCore(
       ? try lowerPointer(ctx, ex.lhs, body, unitDecls, session, embedPool, idents)
       : try lowerExpr(ctx, ex.lhs, body, unitDecls, session, embedPool, idents)
       const innerEx = body.typed.exprRef(ex.lhs)
+      if (session.verify) {
+        try Contracts.markRefCast(ctx, inner, innerEx.ty, ex.ty, &session.types, ex.span)
+      }
       return Num.convertValue(ctx, inner, innerEx.ty, ex.ty, &session.types)
     },
     ExprKind.UnaryOp => {
@@ -1288,6 +1310,7 @@ fn lowerWithTemporaries(
 /// Ends the block after an expression that never has a value.
 fn endNever(ctx: &mut SsaLowerer, exprId: u32, body: &TypedBody, session: &DeclSession) -> Result<u64, AllocError> {
   if (exprId != NO_EXPR && ctx.f.isOpen() && session.types.isNever(body.typed.exprRef(exprId).ty)) {
+    if (session.verify) { try Contracts.markGone(ctx) }
     try ctx.f.unreachable()
   }
   return .Ok(noValue)
@@ -1306,7 +1329,9 @@ pub fn lowerExpr(
 ) -> Result<u64, AllocError> {
   const lower = ctx.hasActiveDrops ? lowerWithTemporaries : lowerExprCore
   const val = try lower(ctx, exprId, body, unitDecls, session, embedPool, idents)
-  return val == noValue ? endNever(ctx, exprId, body, session) : .Ok(val)
+  if (val == noValue) { return endNever(ctx, exprId, body, session) }
+  if (!session.types.hasBitInt) { return .Ok(val) }
+  return Num.cutToWidth(ctx, val, body.typed.exprRef(exprId).ty, &session.types)
 }
 
 fn lowerUnaryComplex(
@@ -1369,19 +1394,6 @@ fn lowerUnaryMinus(
     const conv = try Num.convertValue(ctx, v, srcEx.ty, ex.ty, &session.types)
     return Num.lowerDecimalUnaryNeg(ctx, conv, ex.ty, &session.types)
   }
-  if (isFloat16CType(&session.types, ex.ty)) {
-    const conv = try Num.convertValue(ctx, v, srcEx.ty, ex.ty, &session.types)
-    const signMask = try ctx.f.integer(16, 0x8000u64)
-    return ctx.f.binary(Binary.Xor, conv, signMask)
-  }
-  if (isFloat128CType(&session.types, ex.ty)) {
-    const conv = try Num.convertValue(ctx, v, srcEx.ty, ex.ty, &session.types)
-    return Num.lowerFloat128UnaryNeg(ctx, conv)
-  }
-  if (isX87LongDoubleCType(&session.types, ex.ty, &ctx.target)) {
-    const conv = try Num.convertValue(ctx, v, srcEx.ty, ex.ty, &session.types)
-    return Num.lowerX87UnaryNeg(ctx, conv)
-  }
   if (isComplexType(&session.types, ex.ty)) {
     const cSlot = try Num.convertToComplex(ctx, v, srcEx.ty, ex.ty, &session.types)
     const elemTy = session.types.complexElementType(ex.ty)
@@ -1389,20 +1401,52 @@ fn lowerUnaryMinus(
     const elemKind = cTypeToSsaKind(&session.types, elemTy, &ctx.target)
     const re = try ctx.f.load(elemKind, cSlot, 0, @cast<usize>(elemLay.align))
     const im = try ctx.f.load(elemKind, cSlot, elemLay.size, @cast<usize>(elemLay.align))
-    const nRe = try ctx.f.negate(re)
-    const nIm = try ctx.f.negate(im)
+    const nRe = try Num.negateReal(ctx, re, elemTy, &session.types)
+    const nIm = try Num.negateReal(ctx, im, elemTy, &session.types)
     const out = try ctx.f.slotOf(elemLay.size * 2, elemLay.align)
     try ctx.f.store(nRe, out, 0, @cast<usize>(elemLay.align))
     try ctx.f.store(nIm, out, elemLay.size, @cast<usize>(elemLay.align))
     return .Ok(out)
   }
   const conv = try Num.convertValue(ctx, v, srcEx.ty, ex.ty, &session.types)
-  if (isFloatCType(&session.types, ex.ty)) {
-    return ctx.f.negate(conv)
+  if (session.types.isFloating(ex.ty)) {
+    return Num.negateReal(ctx, conv, ex.ty, &session.types)
   }
   const k = ctx.f.kindOf(conv)
   const z = try ctx.f.constant(k, 0)
   return ctx.f.binary(Binary.Sub, z, conv)
+}
+
+/// What `++` or `--` makes of the number `old` of the type `ty`.
+fn steppedValue(ctx: &mut SsaLowerer, old: u64, ty: TypeId, isInc: bool, decRoundMode: u8, types: &TypeArena) -> Result<u64, AllocError> {
+  const op = isInc ? BinaryOpKind.Add : BinaryOpKind.Sub
+  if (isX87LongDoubleCType(types, ty, &ctx.target)) {
+    const oneX87 = try ctx.f.wideConstant(0x8000000000000000u64, 0x3fffu64)
+    return Num.lowerX87BinOp(ctx, op, old, oneX87)
+  }
+  if (isFloatCType(types, ty)) {
+    const k = ctx.f.kindOf(old)
+    const oneBits: u64 = (k.bits == 32usize) ? 0x3F800000u64 : 0x3FF0000000000000u64
+    const oneC = try ctx.f.exactConstant(k, oneBits, 0)
+    return ctx.f.binary(isInc ? Binary.Add : Binary.Sub, old, oneC)
+  }
+  if (isBoolCType(types, ty)) {
+    if (isInc) { return ctx.f.integer(8, 1) }
+    const fl = try Num.toBoolFlag(ctx, old, ty, types)
+    const tFlag = try ctx.f.flag(true)
+    const inv = try ctx.f.binary(Binary.Xor, fl, tFlag)
+    return ctx.f.cast(Cast.ZExt, inv, Kind.integer(8))
+  }
+  if (types.isInteger(ty) && !isWideBitIntCType(types, ty)) {
+    const oneC = try ctx.f.constant(ctx.f.kindOf(old), 1)
+    const next = try ctx.f.binary(isInc ? Binary.Add : Binary.Sub, old, oneC)
+    return Num.cutToWidth(ctx, next, ty, types)
+  }
+  // The other numbers are bits in an integer or in memory, so adding 1 to them says nothing.
+  const oneC = try ctx.f.integer(32, 1)
+  const one = try Num.convertValue(ctx, oneC, types.intType(), ty, types)
+  if (isDecimalCType(types, ty)) { return Num.lowerDecimalBinOp(ctx, op, old, one, ty, decRoundMode, types) }
+  return Num.applyBinOp(ctx, op, old, one, ty, types)
 }
 
 fn lowerUnaryIncDecAtomic(
@@ -1427,42 +1471,24 @@ fn lowerUnaryIncDecAtomic(
     const res = try Num.atomicIntToScalar(ctx, isPre ? newInt : oldInt, dstKind)
     return .Ok(.Some(res))
   }
-  if (!isFloatCType(types, lv.ty) && !isBoolCType(types, lv.ty)) {
+  if (fillsBits(types, lv.ty, lay.size, &ctx.target)) {
     const oneC = try ctx.f.constant(intKind, 1)
     const oldInt = try ctx.f.atomicModify(isInc ? Modify.Add : Modify.Sub, lv.addr, oneC)
     const newInt = try ctx.f.binary(isInc ? Binary.Add : Binary.Sub, oldInt, oneC)
     const res = try Num.atomicIntToScalar(ctx, isPre ? newInt : oldInt, dstKind)
     return .Ok(.Some(res))
   }
-  // CAS loop for atomic float / `_Bool` `++`/`--`.
-  const retryBlk = try ctx.f.newBlock()
-  const doneBlk = try ctx.f.newBlock()
-  const resParam = try ctx.f.addParameter(doneBlk, dstKind)
-  try ctx.f.jump(retryBlk)
-  ctx.f.startBlock(retryBlk)
-  const oldRaw = try ctx.f.atomicLoad(intKind, lv.addr)
-  const oldVal = try Num.atomicIntToScalar(ctx, oldRaw, dstKind)
-  var nextVal = oldVal
-  if (isFloatCType(types, lv.ty)) {
-    const oneBits: u64 = (dstKind.bits == 32usize) ? 0x3F800000u64 : 0x3FF0000000000000u64
-    const oneC = try ctx.f.exactConstant(dstKind, oneBits, 0)
-    nextVal = try ctx.f.binary(isInc ? Binary.Add : Binary.Sub, oldVal, oneC)
-  } else if (isInc) {
-    nextVal = try ctx.f.integer(8, 1)
-  } else {
-    const fl = try Num.toBoolFlag(ctx, oldVal, lv.ty, types)
-    const tFlag = try ctx.f.flag(true)
-    const inv = try ctx.f.binary(Binary.Xor, fl, tFlag)
-    nextVal = try ctx.f.cast(Cast.ZExt, inv, Kind.integer(8))
-  }
-  const nextRaw = try Num.scalarToAtomicInt(ctx, nextVal, lay.size)
-  const chk = try ctx.f.compareExchange(lv.addr, oldRaw, nextRaw)
-  const retV = isPre ? nextVal : oldVal
-  const doneArgs: [1]u64 = { retV }
-  try ctx.f.branchWith(chk.overflow, doneBlk, doneArgs[..], retryBlk, emptyU64())
-  ctx.f.startBlock(doneBlk)
-  return .Ok(.Some(resParam))
+  return .Ok(.None)
 }
+
+fn updateAtomic(
+  ctx: &mut SsaLowerer,
+  lv: LValue,
+  ex: TypedExpr,
+  rhsV: u64,
+  rhsTy: TypeId,
+  types: &TypeArena,
+) -> Result<u64, AllocError>
 
 fn lowerUnaryIncDec(
   ctx: &mut SsaLowerer,
@@ -1480,37 +1506,26 @@ fn lowerUnaryIncDec(
   if (session.types.isAtomic(lv.ty)) {
     match try lowerUnaryIncDecAtomic(ctx, lv, isInc, isPre, &session.types) {
       .Some(v) => { return .Ok(v) },
-      .None => {},
+      .None => { return updateAtomic(ctx, lv, ex, noValue, TypeId.invalid(), &session.types) },
     }
   }
-  const oldVal = try Num.loadLValue(ctx, lv, &session.types)
+  const current = try Num.loadLValue(ctx, lv, &session.types)
+  var oldVal = try Num.cutToWidth(ctx, current, lv.ty, &session.types)
+  // A value in memory stands for the place itself, which the store changes.
+  if (!isPre && isAggregateType(&session.types, lv.ty)) {
+    const lay = try ctx.layoutOf(&session.types, lv.ty)
+    const copy = try ctx.f.slotOf(lay.size, lay.align)
+    try ctx.f.copyBytes(copy, oldVal, lay.size)
+    oldVal = copy
+  }
   var newVal = oldVal
   if (session.types.isPointer(lv.ty)) {
     const pNode = session.types.node(session.types.unbrandValue(lv.ty))
     const stride = (try ctx.layoutOf(&session.types, pNode.inner)).size
     const delta = isInc ? stride : (0u64 - stride)
     newVal = try ctx.f.offset(oldVal, delta)
-  } else if (isX87LongDoubleCType(&session.types, lv.ty, &ctx.target)) {
-    const oneX87 = try ctx.f.wideConstant(0x8000000000000000u64, 0x3fffu64)
-    newVal = try Num.lowerX87BinOp(ctx, isInc ? BinaryOpKind.Add : BinaryOpKind.Sub, oldVal, oneX87)
-  } else if (isFloatCType(&session.types, lv.ty)) {
-    const k = ctx.f.kindOf(oldVal)
-    const oneBits: u64 = (k.bits == 32usize) ? 0x3F800000u64 : 0x3FF0000000000000u64
-    const oneC = try ctx.f.exactConstant(k, oneBits, 0)
-    newVal = try ctx.f.binary(isInc ? Binary.Add : Binary.Sub, oldVal, oneC)
-  } else if (isBoolCType(&session.types, lv.ty)) {
-    if (isInc) {
-      newVal = try ctx.f.integer(8, 1)
-    } else {
-      const fl = try Num.toBoolFlag(ctx, oldVal, lv.ty, &session.types)
-      const tFlag = try ctx.f.flag(true)
-      const inv = try ctx.f.binary(Binary.Xor, fl, tFlag)
-      newVal = try ctx.f.cast(Cast.ZExt, inv, Kind.integer(8))
-    }
   } else {
-    const k = ctx.f.kindOf(oldVal)
-    const oneC = try ctx.f.constant(k, 1)
-    newVal = try ctx.f.binary(isInc ? Binary.Add : Binary.Sub, oldVal, oneC)
+    newVal = try steppedValue(ctx, oldVal, lv.ty, isInc, ex.decRoundMode, &session.types)
   }
   const stored = try Num.storeLValue(ctx, lv, newVal, lv.ty, &session.types)
   return .Ok(isPre ? stored : oldVal)
@@ -1527,7 +1542,7 @@ fn lowerUnaryOp(
 ) -> Result<u64, AllocError> {
   match ex.unaryOp {
     UnaryOpKind.AddrOf | UnaryOpKind.BorrowShared | UnaryOpKind.BorrowMut => {
-      const lv = try lowerLValue(ctx, ex.lhs, body, unitDecls, session, embedPool, idents)
+      const lv = try ctx.callLowerBorrowed(ex.lhs, body, unitDecls, session, embedPool, idents)
       return .Ok(lv.addr)
     },
     UnaryOpKind.Move => {
@@ -1726,7 +1741,6 @@ fn tryLowerBinaryCompoundAtomic(
   if (lay.size != 1 && lay.size != 2 && lay.size != 4 && lay.size != 8) {
     return .Ok(.None)
   }
-  const intKind = Kind.integer(@cast<usize>(lay.size) * 8usize)
   const dstKind = cTypeToSsaKind(types, lv.ty, &ctx.target)
   const baseLvTy = types.unbrandValue(lv.ty)
   if (types.isPointer(baseLvTy)
@@ -1747,7 +1761,8 @@ fn tryLowerBinaryCompoundAtomic(
     const res = try Num.atomicIntToScalar(ctx, newInt, dstKind)
     return .Ok(.Some(res))
   }
-  const isDirectRmw = !isFloatCType(types, baseLvTy) && !isBoolCType(types, baseLvTy)
+  // A number with a fraction may change the integer in another way than its own integer part.
+  const isDirectRmw = fillsBits(types, baseLvTy, lay.size, &ctx.target) && types.isInteger(rhsEx.ty)
   && (ex.binaryOp == BinaryOpKind.AddAssign || ex.binaryOp == BinaryOpKind.SubAssign
     || ex.binaryOp == BinaryOpKind.AndAssign || ex.binaryOp == BinaryOpKind.OrAssign
     || ex.binaryOp == BinaryOpKind.XorAssign)
@@ -1773,32 +1788,114 @@ fn tryLowerBinaryCompoundAtomic(
     const res = try Num.atomicIntToScalar(ctx, newInt, dstKind)
     return .Ok(.Some(res))
   }
-  // CAS loop for atomic `*=`, `/=`, `%=`, `<<=`, `>>=`, or atomic float!
+  return .Ok(.None)
+}
+
+struct Computed { value: u64, ty: TypeId }
+
+/// What `op=` in `ex` makes of the number `old` of the type `ty`, in the type that it is computed
+/// in. `leftTy` is what `ty` is promoted to where that is not just a question of the type.
+fn compoundValue(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  old: u64,
+  ty: TypeId,
+  leftTy: TypeId,
+  rhsV: u64,
+  rhsTy: TypeId,
+  types: &TypeArena,
+) -> Result<Computed, AllocError> {
+  const op = ex.binaryOp
+  if (isComplexType(types, ty) || isComplexType(types, rhsTy)) {
+    const opTy = ctx.commonArithType(ty, rhsTy, types)
+    const left = try Num.convertToComplex(ctx, old, ty, opTy, types)
+    const right = try Num.convertToComplex(ctx, rhsV, rhsTy, opTy, types)
+    return .Ok(Computed { .value = try Num.lowerComplexBinOp(ctx, op, left, right, opTy, types), .ty = opTy })
+  }
+  const isShift = op == BinaryOpKind.ShlAssign || op == BinaryOpKind.ShrAssign
+  var opTy = types.unbrandValue(ty)
+  if (!isShift) {
+    opTy = types.unbrandValue(ctx.commonArithType(leftTy, rhsTy, types))
+  } else if (scalarBitWidth(types, ty, &ctx.target) < 32usize) {
+    opTy = types.intType()
+  }
+  const left = try Num.convertValue(ctx, old, ty, opTy, types)
+  // The amount of a shift stays narrow.
+  const rightTy = isShift && isWideBitIntCType(types, opTy) ? types.unsignedIntType() : opTy
+  const right = try Num.convertValue(ctx, rhsV, rhsTy, rightTy, types)
+  const value = isDecimalCType(types, opTy)
+  ? try Num.lowerDecimalBinOp(ctx, op, left, right, opTy, ex.decRoundMode, types)
+  : try Num.applyBinOp(ctx, op, left, right, opTy, types)
+  return .Ok(Computed { .value = try Num.cutToWidth(ctx, value, opTy, types), .ty = opTy })
+}
+
+/// Lowers the `++`, `--` or `op=` in `ex` on the atomic object `lv`, which no single instruction
+/// does: computes from the value seen and stores where nothing else has come in between.
+fn updateAtomic(
+  ctx: &mut SsaLowerer,
+  lv: LValue,
+  ex: TypedExpr,
+  rhsV: u64,
+  rhsTy: TypeId,
+  types: &TypeArena,
+) -> Result<u64, AllocError> {
+  const ty = types.unbrandValue(lv.ty)
+  const lay = try ctx.layoutOf(types, lv.ty)
+  const isStep = ex.kind == ExprKind.UnaryOp
+  const isInc = isStep && (ex.unaryOp == UnaryOpKind.PreInc || ex.unaryOp == UnaryOpKind.PostInc)
+  const givesOld = isStep && (ex.unaryOp == UnaryOpKind.PostInc || ex.unaryOp == UnaryOpKind.PostDec)
+  const isAgg = isAggregateType(types, ty)
+  const isLockFree = !isAgg && (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8)
+  const kind = cTypeToSsaKind(types, ty, &ctx.target)
+  // Otherwise the values are exchanged in memory.
+  var seen = noValue
+  var next = noValue
+  if (!isLockFree) {
+    seen = try ctx.f.slotOf(lay.size, lay.align)
+    next = try ctx.f.slotOf(lay.size, lay.align)
+    const size = try ctx.f.word(lay.size)
+    const order = try ctx.f.integer(32, 5)
+    const args: [4]u64 = { size, lv.addr, seen, order }
+    _ = try ctx.emitSimpleCCall("__atomic_load", args[..], Kind.unit())
+  }
   const retryBlk = try ctx.f.newBlock()
   const doneBlk = try ctx.f.newBlock()
-  const resParam = try ctx.f.addParameter(doneBlk, dstKind)
+  const result = isAgg ? (givesOld ? seen : next) : try ctx.f.addParameter(doneBlk, kind)
   try ctx.f.jump(retryBlk)
   ctx.f.startBlock(retryBlk)
-  const oldRaw = try ctx.f.atomicLoad(intKind, lv.addr)
-  const oldVal = try Num.atomicIntToScalar(ctx, oldRaw, dstKind)
-  var opTy = baseLvTy
-  if (ex.binaryOp == BinaryOpKind.ShlAssign || ex.binaryOp == BinaryOpKind.ShrAssign) {
-    if (scalarBitWidth(types, baseLvTy, &ctx.target) < 32usize) {
-      opTy = types.intType()
-    }
-  } else {
-    opTy = ctx.commonArithType(baseLvTy, rhsEx.ty, types)
+  var oldRaw = noValue
+  var old = seen
+  if (isLockFree) {
+    oldRaw = try ctx.f.atomicLoad(Kind.integer(@cast<usize>(lay.size) * 8usize), lv.addr)
+    old = try Num.atomicIntToScalar(ctx, oldRaw, kind)
+  } else if (!isAgg) {
+    old = try ctx.f.load(kind, seen, 0, @cast<usize>(lay.align))
   }
-  const lC = try Num.convertValue(ctx, oldVal, baseLvTy, opTy, types)
-  const rC = try Num.convertValue(ctx, rhsV, rhsEx.ty, opTy, types)
-  const comp = try Num.applyBinOp(ctx, ex.binaryOp, lC, rC, opTy, types)
-  const nextVal = try Num.convertValue(ctx, comp, opTy, baseLvTy, types)
-  const nextRaw = try Num.scalarToAtomicInt(ctx, nextVal, lay.size)
-  const chk = try ctx.f.compareExchange(lv.addr, oldRaw, nextRaw)
-  const doneArgs: [1]u64 = { nextVal }
-  try ctx.f.branchWith(chk.overflow, doneBlk, doneArgs[..], retryBlk, emptyU64())
+  old = try Num.cutToWidth(ctx, old, ty, types)
+  var value = noValue
+  if (isStep) {
+    value = try steppedValue(ctx, old, ty, isInc, ex.decRoundMode, types)
+  } else {
+    const computed = try compoundValue(ctx, ex, old, ty, ty, rhsV, rhsTy, types)
+    value = try Num.convertValue(ctx, computed.value, computed.ty, ty, types)
+  }
+  var swapped = noValue
+  if (isLockFree) {
+    const nextRaw = try Num.scalarToAtomicInt(ctx, value, lay.size)
+    swapped = (try ctx.f.compareExchange(lv.addr, oldRaw, nextRaw)).overflow
+  } else {
+    if (isAgg) { try ctx.f.copyBytes(next, value, lay.size) }
+    else { try ctx.f.store(value, next, 0, @cast<usize>(lay.align)) }
+    const size = try ctx.f.word(lay.size)
+    const order = try ctx.f.integer(32, 5)
+    const args: [6]u64 = { size, lv.addr, seen, next, order, order }
+    const ok = try ctx.emitSimpleCCall("__atomic_compare_exchange", args[..], Kind.integer(8))
+    swapped = try ctx.f.nonzeroInteger(ok, Kind.integer(8))
+  }
+  const doneArgs: [1]u64 = { givesOld ? old : value }
+  try ctx.f.branchWith(swapped, doneBlk, isAgg ? emptyU64() : doneArgs[..], retryBlk, emptyU64())
   ctx.f.startBlock(doneBlk)
-  return .Ok(.Some(resParam))
+  return .Ok(result)
 }
 
 fn lowerBinaryCompound(
@@ -1824,18 +1921,11 @@ fn lowerBinaryCompound(
   if (session.types.isAtomic(lv.ty)) {
     match try tryLowerBinaryCompoundAtomic(ctx, ex, lv, rhsV, rhsEx, &session.types) {
       .Some(v) => { return .Ok(v) },
-      .None => {},
+      .None => { return updateAtomic(ctx, lv, ex, rhsV, rhsEx.ty, &session.types) },
     }
   }
 
   const lhsCur = try Num.loadLValue(ctx, lv, &session.types)
-  if (isComplexType(&session.types, lv.ty) || isComplexType(&session.types, rhsEx.ty)) {
-    const opTy = ctx.commonArithType(lv.ty, rhsEx.ty, &session.types)
-    const lC = try Num.convertToComplex(ctx, lhsCur, lv.ty, opTy, &session.types)
-    const rC = try Num.convertToComplex(ctx, rhsV, rhsEx.ty, opTy, &session.types)
-    const comp = try Num.lowerComplexBinOp(ctx, ex.binaryOp, lC, rC, opTy, &session.types)
-    return Num.storeLValue(ctx, lv, comp, opTy, &session.types)
-  }
   if (session.types.isPointer(lv.ty)
     && (ex.binaryOp == BinaryOpKind.AddAssign || ex.binaryOp == BinaryOpKind.SubAssign)) {
     const pNode = session.types.node(session.types.unbrandValue(lv.ty))
@@ -1851,29 +1941,10 @@ fn lowerBinaryCompound(
     const nextP = try ctx.f.indexed(lhsCur, delta)
     return Num.storeLValue(ctx, lv, nextP, lv.ty, &session.types)
   }
-  // Compute common arithmetic type for the operation.
-  var opTy = lv.ty
-  if (ex.binaryOp == BinaryOpKind.ShlAssign || ex.binaryOp == BinaryOpKind.ShrAssign) {
-    if (scalarBitWidth(&session.types, lv.ty, &ctx.target) < 32usize) {
-      opTy = session.types.intType()
-    }
-  } else {
-    opTy = ctx.commonArithType(lv.ty, rhsEx.ty, &session.types)
-  }
-  const lConv = try Num.convertValue(ctx, lhsCur, lv.ty, opTy, &session.types)
-  var computed = noValue
-  if (isWideBitIntCType(&session.types, opTy)
-    && (ex.binaryOp == BinaryOpKind.ShlAssign || ex.binaryOp == BinaryOpKind.ShrAssign)) {
-    const rSh = try Num.convertValue(ctx, rhsV, rhsEx.ty, session.types.unsignedIntType(), &session.types)
-    computed = try Num.lowerWideBitIntBinOp(ctx, ex.binaryOp, lConv, rSh, opTy, &session.types)
-  } else if (isDecimalCType(&session.types, opTy)) {
-    const rConv = try Num.convertValue(ctx, rhsV, rhsEx.ty, opTy, &session.types)
-    computed = try Num.lowerDecimalBinOp(ctx, ex.binaryOp, lConv, rConv, opTy, ex.decRoundMode, &session.types)
-  } else {
-    const rConv = try Num.convertValue(ctx, rhsV, rhsEx.ty, opTy, &session.types)
-    computed = try Num.applyBinOp(ctx, ex.binaryOp, lConv, rConv, opTy, &session.types)
-  }
-  return Num.storeLValue(ctx, lv, computed, opTy, &session.types)
+  const leftTy = lv.isBitField ? session.types.integerPromote(lv.ty, lv.bitWidth, &ctx.target) : lv.ty
+  const old = try Num.cutToWidth(ctx, lhsCur, lv.ty, &session.types)
+  const computed = try compoundValue(ctx, ex, old, lv.ty, leftTy, rhsV, rhsEx.ty, &session.types)
+  return Num.storeLValue(ctx, lv, computed.value, computed.ty, &session.types)
 }
 
 fn tryLowerBinaryFma(
@@ -2007,6 +2078,17 @@ fn lowerBinaryCompare(
     const lIm = try ctx.f.load(elemKind, lSlot, elemLay.size, al)
     const rRe = try ctx.f.load(elemKind, rSlot, 0, al)
     const rIm = try ctx.f.load(elemKind, rSlot, elemLay.size, al)
+    if (!elemKind.isFloat()) {
+      const sameRe = try Num.realsEqual(ctx, lRe, rRe, elemTy, types)
+      const sameIm = try Num.realsEqual(ctx, lIm, rIm, elemTy, types)
+      var answer = try ctx.f.binary(Binary.And, sameRe, sameIm)
+      if (ex.binaryOp != BinaryOpKind.Eq) {
+        const yes = try ctx.f.flag(true)
+        answer = try ctx.f.binary(Binary.Xor, answer, yes)
+      }
+      if (flagOnly) { return .Ok(answer) }
+      return ctx.f.cast(Cast.ZExt, answer, Kind.integer(32))
+    }
     if (ex.binaryOp == BinaryOpKind.Eq) {
       const eqRe = try ctx.f.compare(Predicate.Oeq, lRe, rRe)
       const eqIm = try ctx.f.compare(Predicate.Oeq, lIm, rIm)
@@ -2156,14 +2238,7 @@ fn tryLowerBinaryImaginary(
     if (ex.binaryOp == BinaryOpKind.Mul) {
       // `(a*i) * (b*i) = -(a * b)` (real!)
       const prod = try Num.applyBinOp(ctx, BinaryOpKind.Mul, lv, rv, realTy, types)
-      if (isFloat128CType(types, realTy)) {
-        return .Ok(.Some(try Num.lowerFloat128UnaryNeg(ctx, prod)))
-      }
-      if (isFloat16CType(types, realTy)) {
-        const signMask = try ctx.f.integer(16, 0x8000u64)
-        return .Ok(.Some(try ctx.f.binary(Binary.Xor, prod, signMask)))
-      }
-      return .Ok(.Some(try ctx.f.negate(prod)))
+      return .Ok(.Some(try Num.negateReal(ctx, prod, realTy, types)))
     }
     if (ex.binaryOp == BinaryOpKind.Div) {
       // `(a*i) / (b*i) = a / b` (real!)
@@ -2180,9 +2255,9 @@ fn tryLowerBinaryImaginary(
     var im = lIsImag ? lv : rv
     if (ex.binaryOp == BinaryOpKind.Sub) {
       if (lIsImag) {
-        re = try ctx.f.negate(re)
+        re = try Num.negateReal(ctx, re, realTy, types)
       } else {
-        im = try ctx.f.negate(im)
+        im = try Num.negateReal(ctx, im, realTy, types)
       }
     }
     try ctx.f.store(re, out, 0, al)
@@ -2197,7 +2272,7 @@ fn tryLowerBinaryImaginary(
     if (lIsImag) {
       return .Ok(.Some(q))
     }
-    return .Ok(.Some(try ctx.f.negate(q)))
+    return .Ok(.Some(try Num.negateReal(ctx, q, realTy, types)))
   }
   return .Ok(.None)
 }
@@ -2356,9 +2431,9 @@ fn lowerConditional(
   ctx.f.startBlock(thenBlk)
   const tv = try lowerArm(ctx, ex.rhs, isVoid, body, unitDecls, session, embedPool, idents)
   if (!resKind.isUnit()) {
-    const tConv = isAgg
-      ? tv
-      : try Num.convertValue(ctx, tv, body.typed.exprRef(ex.rhs).ty, ex.ty, &session.types)
+    // Numbers in memory (complex ones, wide bit-ints) may differ in type from the result too.
+    const thenTy = body.typed.exprRef(ex.rhs).ty
+    const tConv = isAgg && thenTy.equals(ex.ty) ? tv : try Num.convertValue(ctx, tv, thenTy, ex.ty, &session.types)
     const args: [1]u64 = { tConv }
     try ctx.f.jumpWith(mergeBlk, args[..])
   } else {
@@ -2368,9 +2443,8 @@ fn lowerConditional(
   ctx.f.startBlock(elseBlk)
   const ev = try lowerArm(ctx, ex.extra, isVoid, body, unitDecls, session, embedPool, idents)
   if (!resKind.isUnit()) {
-    const eConv = isAgg
-      ? ev
-      : try Num.convertValue(ctx, ev, body.typed.exprRef(ex.extra).ty, ex.ty, &session.types)
+    const elseTy = body.typed.exprRef(ex.extra).ty
+    const eConv = isAgg && elseTy.equals(ex.ty) ? ev : try Num.convertValue(ctx, ev, elseTy, ex.ty, &session.types)
     const args: [1]u64 = { eConv }
     try ctx.f.jumpWith(mergeBlk, args[..])
   } else {
@@ -2413,6 +2487,7 @@ fn lowerStmtExprLocalDeclNode(
   const slot = try ctx.f.slotOf(lay.size, lay.align)
   try ctx.stmtExprLocalIds.push(nd.localDeclId)
   try ctx.stmtExprLocalAddrs.push(slot)
+  if (session.verify && ctx.f.isOpen() && nd.localInitId == NO_INIT) { try Contracts.markUnset(ctx, slot, nd.localTy, &session.types) }
   if (ctx.f.isOpen() && nd.localInitId != NO_INIT) {
     try ctx.pushTempScope()
     ctx.freshInit = true
@@ -2792,6 +2867,7 @@ fn evalMatchScrutinee(
     const addr = try lowerExpr(ctx, md.scrutineeId, body, unitDecls, session, embedPool, idents)
     if (md.isTaggedEnum) {
       const tv = try Num.loadLValue(ctx, plainLValue(addr, md.tagTy, false), &session.types)
+      if (ctx.isVerified) { try Contracts.markTag(ctx, tv, md.scrutineeTy, &session.types) }
       return .Ok(MatchScrutinee { .scrutAddr = addr, .rawTagVal = tv })
     }
     const refInnerTy = session.types.unbrandValue(session.types.node(session.types.unbrandValue(md.scrutineeTy)).inner)
@@ -2807,6 +2883,7 @@ fn evalMatchScrutinee(
       try ctx.splitTemporary(md.scrutineeId, body, &session.types, idents)
     }
     const tv = try Num.loadLValue(ctx, plainLValue(addr, md.tagTy, false), &session.types)
+    if (ctx.isVerified) { try Contracts.markTag(ctx, tv, md.scrutineeTy, &session.types) }
     return .Ok(MatchScrutinee { .scrutAddr = addr, .rawTagVal = tv })
   }
   const tv = try lowerExpr(ctx, md.scrutineeId, body, unitDecls, session, embedPool, idents)
@@ -2840,12 +2917,13 @@ fn dropUnboundMatchVariantFields(
   const vs = rec.variants.asSlice()
   const payloadOff = Layout.payloadOffset(types, scrutTag, &ctx.target)
   const wantTag = casesSlice[c0Idx].value
+  const tagTy = types.tagRecord(scrutTag).enumUnderlying
   const bStart = @cast<usize>(arm.bindingsStart)
   const bLen = @cast<usize>(arm.bindingsLen)
   var vi: usize = 0
   while (vi < vs.len) {
     const vSpec = &vs[vi]
-    if (vSpec.tagValue.toI64Trunc() == wantTag) {
+    if (types.labelOf(tagTy, vSpec.tagValue, &ctx.target).equals(wantTag)) {
       const pKind = vSpec.payloadKind
       const pTy = vSpec.payloadTy
       if (pTy.isValid() && ((pKind == VariantPayloadKind.Tuple && vSpec.arity > 1) || pKind == VariantPayloadKind.Struct)) {
@@ -2969,8 +3047,10 @@ fn lowerMatchArm(
       }
       try ctx.f.jump(mergeBlk)
     } else if (isAgg) {
-      if (armVal != noValue && resAggSize > 0) {
-        try ctx.f.copyBytes(resSlot, armVal, resAggSize)
+      const same = arm.bodyTy.equals(ex.ty)
+      const value = same ? armVal : try Num.convertValue(ctx, armVal, arm.bodyTy, ex.ty, &session.types)
+      if (value != noValue && resAggSize > 0) {
+        try ctx.f.copyBytes(resSlot, value, resAggSize)
       }
       if (ctx.hasActiveDrops) {
         try ctx.popDropScope(&session.types)
@@ -2990,6 +3070,14 @@ fn lowerMatchArm(
   return .Ok(true)
 }
 
+/// The integer of 32 to 128 bits to switch on for `value` of type `ty`. Only a plain enum can be
+/// wider, and `TypeArena.canSwitchOn` made sure that 64 bits are enough for its labels.
+fn switchOperand(ctx: &mut SsaLowerer, value: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+  const kind = ctx.f.kindOf(value)
+  if (kind.isInteger() && kind.bits < 32) { return Num.convertValue(ctx, value, ty, types.intType(), types) }
+  return kind.bits > 128 ? ctx.f.cast(Cast.Trunc, value, Kind.integer(64)) : .Ok(value)
+}
+
 /// Lowers a `silk` `match` / `if let` / `while let` expression/statement (`ExprKind.Match`, `S5`)
 /// with borrowed or owned scrutinees, destructuring bindings, and value-yielding or diverging arms.
 fn lowerMatch(
@@ -3006,11 +3094,8 @@ fn lowerMatch(
   const scrutIsRef = session.types.isRef(md.scrutineeTy)
   const scrut = try evalMatchScrutinee(ctx, md, scrutEx, scrutIsRef, body, unitDecls, session, embedPool, idents)
 
-  const rawTagKind = ctx.f.kindOf(scrut.rawTagVal)
-  const swVal = (rawTagKind.isInteger() && rawTagKind.bits < 32usize)
-  ? try Num.convertValue(ctx, scrut.rawTagVal, md.tagTy, session.types.intType(), &session.types)
-  : scrut.rawTagVal
-  const swBits = ctx.f.kindOf(swVal).bits
+  const swVal = try switchOperand(ctx, scrut.rawTagVal, md.tagTy, &session.types)
+  const swSigned = isSignedCType(&session.types, md.tagTy, &ctx.target)
 
   const armsSlice = body.typed.matchArms.asSlice()
   const casesSlice = body.typed.matchCases.asSlice()
@@ -3070,19 +3155,14 @@ fn lowerMatch(
       while (ci < cLen && cStart + ci < casesSlice.len) {
         const c = casesSlice[cStart + ci]
         if (!c.isWildcard) {
-          const rawBits = @cast<u64>(c.value)
-          const maskedBits = (swBits < 64usize)
-          ? (rawBits & ((1u64 << @cast<u64>(swBits)) - 1u64))
-          : rawBits
-          try pairs.push(maskedBits)
-          try pairs.push(@cast<u64>(targetBlk))
+          try ctx.f.addCase(&mut pairs, swVal, swSigned, c.value.lo, c.value.hi, targetBlk)
         }
         ci = ci + 1usize
       }
     }
     ai = ai + 1usize
   }
-  try ctx.f.switchOn(swVal, pairs.asSlice(), otherwiseBlk)
+  try ctx.f.switchWide(swVal, swSigned, pairs.asSlice(), otherwiseBlk)
 
   ai = 0
   while (ai < aLen && aStart + ai < armsSlice.len) {
@@ -3292,8 +3372,9 @@ fn lowerStmtExprItem(
 /// Whether a block-scoped local of type `ty` gets lifetime markers: only
 /// structured bodies (no labels, so nothing jumps past a declaration),
 /// without line info, inside a compound statement, and with no drop glue.
+/// The verifier has line info, but has to know where a slot ends in a build without.
 fn scopesLocal(ctx: &SsaLowerer, body: &TypedBody, ty: TypeId, session: &DeclSession) -> bool {
-  return !ctx.lines && body.labels.isEmpty() && !ctx.scopeSlotStarts.isEmpty() && !ctx.inClosureScope()
+  return (!ctx.lines || ctx.isVerified) && body.labels.isEmpty() && !ctx.scopeSlotStarts.isEmpty() && !ctx.inClosureScope()
   && !session.types.hasDrop(ty) && isAggregateType(&session.types, ty)
 }
 
@@ -3364,6 +3445,7 @@ fn lowerStmtDecl(
   if (ld.isStaticLocal || ld.isExtern) {
     return .Ok(true)
   }
+  if (session.verify && Contracts.isContract(ctx, idents) && Contracts.isOld(idents.spelling(ld.name))) { try Contracts.startOld(ctx) }
   if (ld.isVla) {
     // Compute runtime VLA total byte size (`CON-4`, `TY-17`) and allocate via `dynamicSlot`!
     const elemTy = vlaElementType(&session.types, ld.ty)
@@ -3490,6 +3572,15 @@ fn lowerStmtDecl(
     const lay = try ctx.layoutOf(&session.types, ld.ty)
     slotAddr = try startScopedSlot(ctx, lay.size, lay.align)
     ctx.localAddrs.asMutSlice()[lid] = slotAddr
+  }
+  if (session.verify && ctx.f.isOpen() && ld.initId == NO_INIT && slotAddr != noValue) {
+    try Contracts.markUnset(ctx, slotAddr, ld.ty, &session.types)
+  }
+  if (session.verify && ctx.f.isOpen() && Contracts.isContract(ctx, idents)) {
+    const name = idents.spelling(ld.name)
+    const address = ctx.localAddrs.asSlice()[lid]
+    if (sameBytesSsa(name, "result")) { try Contracts.describe(ctx, name, ld.ty, address, &session.types, false) }
+    else if (Contracts.isOld(name)) { try Contracts.describeOld(ctx, name, address) }
   }
   if (ctx.hasActiveDrops) {
     if (ctx.f.isOpen()) {
@@ -3706,18 +3797,13 @@ fn lowerStmtSwitch(
   if (ctx.f.isOpen()) {
     const ctrlV = try lowerFullExpr(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
     const ctrlEx = body.typed.exprRef(st.exprId)
-    const ctrlKind = ctx.f.kindOf(ctrlV)
-    // Widen narrow switch control values to 32-bit/64-bit integer for SSA `switchOn`.
-    const swVal = (ctrlKind.isInteger() && ctrlKind.bits < 32usize)
-    ? try Num.convertValue(ctx, ctrlV, ctrlEx.ty, session.types.intType(), &session.types)
-    : ctrlV
+    const swVal = try switchOperand(ctx, ctrlV, ctrlEx.ty, &session.types)
     const swRec = body.switches.asSlice()[@cast<usize>(st.switchIdx)]
     const otherwiseBlk = (swRec.hasDefault && swRec.defaultLabelId != NO_LABEL)
     ? ctx.labelBlocks.asSlice()[@cast<usize>(swRec.defaultLabelId)]
     : afterBlk
     var pairs = Vec<u64>.new(ctx._alloc)
     const cases = body.switchCases.asSlice()
-    const swBits = ctx.f.kindOf(swVal).bits
     const swKind = ctx.f.kindOf(swVal)
     const swSigned = isSignedCType(&session.types, swRec.ctrlTy, &ctx.target)
     // First check any GNU case ranges `case lo ... hi:` (`EXT-1`) cleanly!
@@ -3727,8 +3813,8 @@ fn lowerStmtSwitch(
       if (c.switchIdx == st.switchIdx && !c.isDefault && c.isRange && c.labelId != NO_LABEL) {
         const targetBlk = ctx.labelBlocks.asSlice()[@cast<usize>(c.labelId)]
         const nextCheckBlk = try ctx.f.newBlock()
-        const loC = try ctx.f.constant(swKind, @cast<u64>(c.value))
-        const hiC = try ctx.f.constant(swKind, @cast<u64>(c.valueEnd))
+        const loC = try ctx.f.labelConstant(swKind, c.value.lo, c.value.hi)
+        const hiC = try ctx.f.labelConstant(swKind, c.valueEnd.lo, c.valueEnd.hi)
         const geLo = try ctx.f.compare(swSigned ? Predicate.Sge : Predicate.Uge, swVal, loC)
         const leHi = try ctx.f.compare(swSigned ? Predicate.Sle : Predicate.Ule, swVal, hiC)
         const inRange = try ctx.f.binary(Binary.And, geLo, leHi)
@@ -3741,17 +3827,12 @@ fn lowerStmtSwitch(
     while (ci < swRec.endCase) {
       const c = cases[ci]
       if (c.switchIdx == st.switchIdx && !c.isDefault && !c.isRange && c.labelId != NO_LABEL) {
-        const rawBits = @cast<u64>(c.value)
-        const maskedBits = (swBits < 64usize)
-        ? (rawBits & ((1u64 << @cast<u64>(swBits)) - 1u64))
-        : rawBits
         const targetBlk = ctx.labelBlocks.asSlice()[@cast<usize>(c.labelId)]
-        try pairs.push(maskedBits)
-        try pairs.push(@cast<u64>(targetBlk))
+        try ctx.f.addCase(&mut pairs, swVal, swSigned, c.value.lo, c.value.hi, targetBlk)
       }
       ci = ci + 1usize
     }
-    try ctx.f.switchOn(swVal, pairs.asSlice(), otherwiseBlk)
+    try ctx.f.switchWide(swVal, swSigned, pairs.asSlice(), otherwiseBlk)
   }
   const swDepth = ctx.dropScopeStarts.len()
   try ctx.breakTargets.push(afterBlk)
@@ -3920,7 +4001,7 @@ pub fn lowerStmt(
   }
   const st = body.stmts.asSlice()[@cast<usize>(stmtId)]
   if (st.kind != StmtKind.Compound && st.kind != StmtKind.UnsafeBlock) {
-    ctx.locateAt(st.span.chunkInstance, st.span.line, st.span.col)
+    ctx.locateAt(st.span)
   }
 
   match st.kind {

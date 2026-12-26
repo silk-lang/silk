@@ -1,0 +1,581 @@
+//! Decides whether a function keeps its contract.
+//!
+//! The executor leaves obligations, each under the path it was met on. The solver looks for inputs
+//! that are on the path and break it. When there are none, it is proved. When there are some, they
+//! are run through the function as numbers: only inputs that really break the contract make it
+//! `Failed`. Anything else is `Unknown`, with the reason.
+//!
+//! Two more things keep a proof from being empty: some input has to satisfy every `requires`, and
+//! the function has to return for some of them.
+import lang.verify.exec { Check, Executor, Reason, Shown }
+import lang.verify.memory { LOOP, OUTSIDE, Place, WHOLE }
+import lang.verify.path { DEAD, START }
+import lang.verify.program { Blind, Implementation, NONE, Program }
+import lang.verify.shape { Leaf, Shape }
+import lang.verify.solver { Answer }
+import lang.verify.term { FALSE, TRUE, arityOf, signedOf }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { endsWith }
+
+pub enum Outcome : u8 {
+  Proved,
+  /// Proved for every call that returns. A loop without `decreases` or a recursion may never end.
+  Partial,
+  /// Proved if contracts that have no body here are kept: those of interfaces and of extern functions.
+  Conditional,
+  Unknown,
+  Failed,
+}
+
+/// Why an obligation is `Unknown`.
+pub enum Doubt : u8 {
+  None,
+  /// The solver ran out of its budget.
+  Budget,
+  /// The executor met something it has no model for. `Finding.reason` says what.
+  Unsupported,
+  /// It depends on what a function gave back or wrote, which nothing describes well enough.
+  Call,
+  /// It depends on memory that a function wrote which may write more than what is right behind its arguments.
+  Reached,
+  /// It depends on the state in a loop, which the invariants do not describe well enough.
+  Loop,
+  /// It depends on the state in a loop that has no invariant.
+  OpenLoop,
+  /// It depends on memory behind an address that is not known, or on what a call through one did.
+  Memory,
+  /// It depends on a value that has no exact model, such as a float.
+  Value,
+  /// Inputs seemed to break it but did not when run.
+  Replay,
+  /// All inputs that break it have an exclusive reference behind a shared one that overlaps another. See
+  /// `Executor.withoutOverlaps`.
+  Overlap,
+  /// No input satisfies every `requires`.
+  NoInput,
+  /// The function returns for no input.
+  NoReturn,
+}
+
+/// One thing that was not proved.
+pub owned struct Finding {
+  pub outcome: Outcome,
+  pub check: Check,
+  pub doubt: Doubt,
+  pub reason: Reason,
+  /// The function it is about, such as the one called or the one that is not known, or `NONE`.
+  pub entity: u32,
+  /// The place, and the function it is in by its position in the program.
+  pub place: u64,
+  pub function: u32,
+  /// The calls that lead there from the contract, innermost first.
+  pub calls: Vec<Call>,
+  /// For `OpenLoop`, where that loop is.
+  pub loop: Call,
+  /// For `Requires`, where the condition stands.
+  pub clause: Call,
+  /// Inputs that break it, such as `a = 3, data.len = 0`.
+  pub witness: ByteBuf,
+}
+
+pub struct Call {
+  /// The calling function by its position in the program.
+  pub function: u32,
+  pub place: u64,
+}
+
+pub owned struct Report {
+  pub contract: u32,
+  pub target: u32,
+  /// For the contract of an interface method, the method table that `target` is in, else `NONE`.
+  pub table: u32,
+  pub outcome: Outcome,
+  pub findings: Vec<Finding>,
+  /// The other contracts that the proof takes for granted, some of them twice. For those of interface
+  /// methods, `Program.implementations` lists what the program itself has to prove.
+  pub uses: Vec<u32>,
+  /// The calls that the proof takes to return without knowing what they call.
+  pub blind: Vec<Blind>,
+  /// How many obligations there were, and how many of them needed the solver.
+  pub obligations: u32,
+  pub queries: u32,
+  /// Some loop has no `decreases`, or the function calls itself, so it was not proved to end. A call
+  /// that comes back through another contract does not show here.
+  pub isPartial: bool,
+}
+
+// How many inputs of a counterexample to make small, and how small to try.
+const MOST_INPUTS: usize = 8
+const BOUNDS: [4]u64 = { 0, 1, 16, 256 }
+// How much work a smaller counterexample is worth, as a budget for the solver.
+const SHRINK_BUDGET: u64 = 10000
+const MOST_SHOWN: u64 = 16
+// How many steps may go into explaining what could not be proved, for one contract. A part of a condition that
+// is looked at counts as this many.
+const MOST_TRACED: u64 = 20000000
+const LOOKING: u64 = 8
+// Into how many sides a condition is split at most, and how far back on its path the one is looked for that stops the
+// program.
+const MOST_SIDES: usize = 16
+const NEAR_STEPS: u32 = 4
+// Where shared memory in a counterexample is, if it can be.
+const FIRST_PLACE: u64 = 65536
+const LAST_PLACE: u64 = 1048576
+
+// Whether a leaf of this kind is an address that the solver chooses.
+fn isAddressKind(kind: u8) -> bool { return kind == 'n' || kind == 'x' || kind == 'r' || kind == 'm' || kind == 'p' }
+
+fn writeNumber(out: &mut ByteBuf, value: u128) -> Result<bool, AllocError> {
+  var digits: [40]u8 = {}
+  var count = 0usize
+  var rest = value
+  while (rest != 0 || count == 0) {
+    digits[count] = '0' + @cast<u8>(rest % 10)
+    rest /= 10
+    count++
+  }
+  while (count > 0) {
+    count--
+    try out.push(digits[count])
+  }
+  return .Ok(true)
+}
+
+fn writeValue(out: &mut ByteBuf, leaf: &Leaf, value: u128) -> Result<bool, AllocError> {
+  if (leaf.kind == 'b') { return out.pushStr(value == 0 ? "false" : "true") }
+  if (leaf.kind == 't') { try out.pushStr("variant ") }
+  if (leaf.kind == 's') {
+    const number = signedOf(value, @cast<u32>(leaf.count))
+    if (number < 0) {
+      try out.push('-')
+      return writeNumber(out, 0u128 - @cast<u128>(number))
+    }
+  }
+  return writeNumber(out, value)
+}
+
+/// Proves contracts of one program. It keeps its memory from one to the next.
+pub owned struct Checker<'a> {
+  pub executor: Executor<'a>,
+  /// Whether addresses have 32 bits. The model gives them 64 and loses track of one that was stored, so an
+  /// access through it that seems wrong is not known to be.
+  pub isNarrow: bool,
+  _replay: Executor<'a>,
+  // The steps spent on explaining the findings of this contract.
+  _traced: u64,
+  _sides: Vec<u32>,
+  _program: &'a Program<'a>,
+  _a: AllocRef,
+}
+
+impl<'a> Checker<'a> {
+  pub fn new(a: AllocRef, program: &'a Program<'a>) -> Result<Checker<'a>, AllocError> {
+    var replay = try Executor.new(a, program)
+    replay.memory.isConcrete = true
+    return .Ok(Checker {
+      .executor = try Executor.new(a, program), ._replay = replay, ._traced = 0, ._sides = Vec<u32>.new(a), ._program = program, ._a = a, .isNarrow = false,
+    })
+  }
+
+  /// Proves the contract of the entity `target`, which must have one.
+  pub fn prove(self: &mut Self, target: u32) -> Result<Report, AllocError> {
+    return self.proveWith(self._program.entity(target).contract, target, NONE)
+  }
+
+  /// Proves that a method keeps the contract of the interface method it implements. Calls through the
+  /// interface rely on this for every implementation, those of other programs included.
+  pub fn proveImplementation(self: &mut Self, of: Implementation) -> Result<Report, AllocError> {
+    return self.proveWith(of.contract, of.target, of.table)
+  }
+
+  fn proveWith(self: &mut Self, contract: u32, target: u32, table: u32) -> Result<Report, AllocError> {
+    var report = Report {
+      .contract = contract, .target = target, .table = table, .outcome = .Proved, .findings = Vec<Finding>.new(self._a),
+      .uses = Vec<u32>.new(self._a), .blind = Vec<Blind>.new(self._a), .obligations = 0, .queries = 0, .isPartial = false,
+    }
+    self._traced = 0
+    try self.executor.explore(contract, target, table)
+    try self.checkPath(&mut report, self.executor.assumed, .Requires, .NoInput)
+    const count = self.executor.obligations.len()
+    for (var i = 0usize; i < count; i++) { try self.discharge(&mut report, i) }
+    // What is wrong before the end may be all that keeps it from returning. Then that is the finding.
+    if (report.findings.isEmpty()) { try self.checkPath(&mut report, self.executor.returned, .Ensures, .NoReturn) }
+    report.obligations = self.executor.simple + @cast<u32>(count)
+    report.isPartial = self.executor.isPartial
+    const used = self.executor.used.asSlice()
+    for (var i = 0usize; i < used.len; i++) {
+      if (used[i] == contract) { report.isPartial = true } else if (self._program.isContract(used[i])) { try report.uses.push(used[i]) }
+    }
+    const trusted = self.executor.trusted.asSlice()
+    try report.uses.pushSlice(trusted)
+    try report.blind.pushSlice(self.executor.blind.asSlice())
+    if (report.outcome == .Proved && trusted.len != 0) { report.outcome = .Conditional }
+    if (report.outcome == .Proved && report.isPartial) { report.outcome = .Partial }
+    return .Ok(report)
+  }
+
+  fn add(self: &Self, report: &mut Report, finding: Finding) -> Result<bool, AllocError> {
+    if (finding.outcome > report.outcome) { report.outcome = finding.outcome }
+    return report.findings.push(finding)
+  }
+
+  fn finding(self: &Self, check: Check, doubt: Doubt, function: u32, place: u64) -> Finding {
+    return Finding {
+      .outcome = .Unknown, .check = check, .doubt = doubt, .reason = .None, .entity = NONE, .place = place, .function = function,
+      .calls = Vec<Call>.new(self._a), .loop = Call { .function = NONE, .place = 0 }, .clause = Call { .function = NONE, .place = 0 }, .witness = ByteBuf.new(self._a),
+    }
+  }
+
+  // Adds a finding unless some input leads to `path`. A proof about no input at all, or about a function
+  // that never returns, says nothing.
+  fn checkPath(self: &mut Self, report: &mut Report, path: u32, check: Check, doubt: Doubt) -> Result<bool, AllocError> {
+    if (path == START) { return .Ok(true) }
+    report.queries++
+    const answer = try self.executor.ask(path, TRUE)
+    if (answer == .Sat) { return .Ok(true) }
+    const function = self._program.entity(report.target).function
+    const place = function == NONE ? 0u64 : self._program.function(function).block(0).startPlace
+    return self.add(report, self.finding(check, answer == .Unsat ? doubt : .Budget, function, place))
+  }
+
+  fn discharge(self: &mut Self, report: &mut Report, at: usize) -> Result<bool, AllocError> {
+    const wanted = *self.executor.obligations.at(at)
+    const site = *self.executor.sites.at(wanted.site)
+    for (var i = 0usize; i < report.findings.len(); i++) {
+      // Another turn or another way to the same thing.
+      const known = report.findings.at(i)
+      if (known.place == wanted.place && known.check == wanted.check && known.function == site.function && known.reason == wanted.reason) { return .Ok(false) }
+    }
+    var broken = NONE
+    const answer = try self.askSides(report, wanted.path, wanted.condition, &mut broken)
+    if (answer == .Unsat) { return .Ok(true) }
+    var finding = self.finding(wanted.check, answer == .Unknown ? .Budget : .Replay, site.function, wanted.place)
+    finding.entity = wanted.entity
+    finding.clause = Call { .function = wanted.contract, .place = wanted.clause }
+    finding.reason = wanted.reason
+    if (wanted.reason == .Alias) { try self.executor.writePair(&mut finding.witness, wanted.pair) }
+    var step = site
+    while (step.before != NONE) {
+      const caller = *self.executor.sites.at(step.before)
+      try finding.calls.push(Call { .function = caller.function, .place = step.place })
+      step = caller
+    }
+    // A type that was not looked into has no reason of its own, unlike what is not modeled.
+    if (wanted.check == .Unsupported && (answer == .Sat || wanted.reason != .Type)) {
+      finding.doubt = .Unsupported
+    } else if (answer == .Sat && self._traced > MOST_TRACED) {
+      finding.doubt = .Budget
+    } else if (answer == .Sat) {
+      const apart = try self.executor.withoutOverlaps(broken)
+      if (apart != broken) {
+        report.queries++
+        if (try self.executor.ask(wanted.path, apart) != .Sat) {
+          finding.doubt = .Overlap
+          return self.add(report, finding)
+        }
+      }
+      // Rather inputs that can be run to the end.
+      var goal = try self.executor.withoutOpenLoops(apart)
+      if (goal != broken) {
+        report.queries++
+        if (try self.executor.ask(wanted.path, goal) != .Sat) { goal = apart }
+      }
+      report.queries += try self.shrink(wanted.path, goal)
+      self._replay.expected = wanted.place
+      try self.replay(report)
+      const failed = self._replay.obligations.asSlice()
+      const isClean = failed.len == 0
+      // What the model says nothing of is no input that anybody could give.
+      const isTracked = (!self.isNarrow || wanted.check != .Access) && !self._replay.isInvented
+      // A path that depends on what is not known, such as a float, may be one that no run takes.
+      const isCertain = !isClean && failed[0].path == START && failed[0].condition == FALSE
+      if (isCertain && isTracked && failed[0].check == wanted.check && failed[0].place == wanted.place
+        && self._replay.sites.at(failed[0].site).function == site.function) {
+        finding.outcome = .Failed
+        finding.doubt = .None
+        try self.writeWitness(&mut finding.witness)
+      } else if (!try self.blame(&mut finding, wanted.path, broken) && wanted.isBeyond && isClean && self._replay.isMet && isTracked) {
+        // The run got through, but nothing that it depends on is unknown: it read what is not its own.
+        finding.outcome = .Failed
+        finding.doubt = .None
+        try self.writeWitness(&mut finding.witness)
+      }
+    }
+    return self.add(report, finding)
+  }
+
+  // Whether `condition` can be false on `path`. An `and` is asked for side by side, each with those before it taken for
+  // true: `x && y` is false exactly if `x` is, or if `x` is true and `y` false. One of these is a plain claim, where
+  // all together would be a choice on top of those that the proof has to go through anyway. What only stops the
+  // program where some `and` is false, as an `assert` does, is the same question. `broken` is the side that the answer
+  // is about.
+  fn askSides(self: &mut Self, report: &mut Report, path: u32, condition: u32, broken: &mut u32) -> Result<Answer, AllocError> {
+    self._sides.clear()
+    if (condition != FALSE) { try self._sides.push(condition) }
+    var at = path
+    for (var i = 0u32; i < NEAR_STEPS && at != START && self._sides.isEmpty(); i++) {
+      const step = self.executor.memory.terms.node(self.executor.paths.conditionOf(at))
+      if (step.op == .Not && self.executor.memory.terms.opOf(step.a) == .And) { try self._sides.push(step.a) }
+      at = self.executor.paths.before(at)
+    }
+    for (var i = 0usize; i < self._sides.len();) {
+      const n = self.executor.memory.terms.node(*self._sides.at(i))
+      if (n.op != .And || self._sides.len() == MOST_SIDES) {
+        i++
+        continue
+      }
+      self._sides.asMutSlice()[i] = n.a
+      try self._sides.push(n.b)
+    }
+    var before = TRUE
+    *broken = TRUE
+    for (var i = 0usize; i < self._sides.len(); i++) {
+      const side = *self._sides.at(i)
+      const isBroken = try self.executor.memory.terms.not(side)
+      *broken = try self.executor.memory.terms.and(isBroken, before)
+      before = try self.executor.memory.terms.and(before, side)
+      report.queries++
+      const answer = try self.executor.ask(path, *broken)
+      if (answer != .Unsat) { return .Ok(answer) }
+    }
+    if (!self._sides.isEmpty()) { return .Ok(.Unsat) }
+    report.queries++
+    return self.executor.ask(path, TRUE)
+  }
+
+  // Asks whether `extra` can hold on top of `goal`, and makes it part of it if so.
+  fn narrow(self: &mut Self, path: u32, goal: &mut u32, extra: u32) -> Result<bool, AllocError> {
+    const smaller = try self.executor.memory.terms.and(*goal, extra)
+    if (smaller == *goal) { return .Ok(true) }
+    if (try self.executor.ask(path, smaller) != .Sat) { return .Ok(false) }
+    *goal = smaller
+    return .Ok(true)
+  }
+
+  // Adds to `broken` that the addresses among the inputs are away from null, as far as they can be.
+  fn placed(self: &mut Self, path: u32, broken: u32, queries: &mut u32) -> Result<u32, AllocError> {
+    var goal = broken
+    const budget = self.executor.solver.budget
+    // Whether each one is asked for by itself, as when one of them has to be null.
+    for (var isEach = false; ; isEach = true) {
+      var all = TRUE
+      for (var i = 0usize; i < self.executor.shown.len(); i++) {
+        const shown = *self.executor.shown.at(i)
+        if (shown.value == NONE || self.executor.memory.terms.isConst(shown.value) || !isAddressKind(self.kindOf(shown))) { continue }
+        const width = self.executor.memory.terms.widthOf(shown.value)
+        const least = try self.executor.memory.terms.constant(width, FIRST_PLACE, 0)
+        const most = try self.executor.memory.terms.constant(width, LAST_PLACE, 0)
+        const isAbove = try self.executor.memory.terms.ule(least, shown.value)
+        const isBelow = try self.executor.memory.terms.ule(shown.value, most)
+        const isReal = try self.executor.memory.terms.and(isAbove, isBelow)
+        if (!isEach) {
+          all = try self.executor.memory.terms.and(all, isReal)
+          continue
+        }
+        *queries += 1
+        _ = try self.narrow(path, &mut goal, isReal)
+      }
+      self.executor.solver.budget = budget
+      if (isEach || all == TRUE) { return .Ok(goal) }
+      *queries += 1
+      const together = try self.executor.memory.terms.and(broken, all)
+      const answer = try self.executor.ask(path, together)
+      if (answer == .Sat) { return .Ok(together) }
+      // What took all the time for one question must not take it for each of many.
+      if (answer == .Unknown && budget > SHRINK_BUDGET) { self.executor.solver.budget = SHRINK_BUDGET }
+    }
+  }
+
+  // Looks for small inputs that break the same thing, and leaves the solver with a model of them.
+  fn shrink(self: &mut Self, path: u32, broken: u32) -> Result<u32, AllocError> {
+    // Without real addresses the inputs cannot be run, so this gets all the time that the proof had, and one
+    // question for all of them where that works.
+    var queries = 0u32
+    var goal = try self.placed(path, broken, &mut queries)
+    const budget = self.executor.solver.budget
+    if (budget > SHRINK_BUDGET) { self.executor.solver.budget = SHRINK_BUDGET }
+    var tried = 0usize
+    // Lengths first.
+    for (var round = 0u32; round < 2; round++) {
+      for (var i = 0usize; i < self.executor.shown.len() && tried < MOST_INPUTS; i++) {
+        const shown = *self.executor.shown.at(i)
+        if (shown.value == NONE || self.executor.memory.terms.isConst(shown.value)) { continue }
+        const kind = self.kindOf(shown)
+        if ((kind == 'l' ? 0u32 : 1u32) != round || isAddressKind(kind) || kind == 'o') { continue }
+        const width = self.executor.memory.terms.widthOf(shown.value)
+        tried++
+        for (var b = 0usize; b < 4; b++) {
+          if (width < 16 && BOUNDS[b] >= 16) { break }
+          const bound = try self.executor.memory.terms.constant(width, BOUNDS[b], 0)
+          const isSmall = try self.executor.memory.terms.ule(shown.value, bound)
+          queries++
+          if (try self.narrow(path, &mut goal, isSmall)) { break }
+        }
+      }
+    }
+    self.executor.solver.budget = budget
+    _ = try self.executor.ask(path, goal)
+    return .Ok(queries + 1)
+  }
+
+  fn kindOf(self: &Self, shown: Shown) -> u8 {
+    var shape = Shape.of(self._program.entity(shown.entity).name)
+    for (var n = 0u32; n < shown.leaf; n++) { _ = shape.next() }
+    if let .Some(leaf) = shape.next() { return leaf.kind }
+    return 'o'
+  }
+
+  fn modelOf(self: &mut Self, t: u32) -> Result<u128, AllocError> { return self.executor.solver.valueOf(&self.executor.memory.terms, t) }
+
+  // Runs the function on the inputs of the solver's model.
+  fn replay(self: &mut Self, report: &Report) -> Result<bool, AllocError> {
+    self._replay.inputs.clear()
+    self._replay.memory.bytes.clear()
+    for (var i = 0usize; i < self.executor.memory.origins.len(); i++) {
+      const origin = *self.executor.memory.origins.at(i)
+      if (origin.source != .Input && origin.source != .Entry) { continue }
+      const value = try self.modelOf(origin.variable)
+      if (origin.source == .Input) {
+        while (self._replay.inputs.len() <= origin.owner) { try self._replay.inputs.push(0) }
+        self._replay.inputs.asMutSlice()[origin.owner] = value
+        continue
+      }
+      // It may share bytes with a piece that does have a value.
+      if (!self.executor.memory.isSettled(origin.variable)) { continue }
+      const piece = self.executor.memory.entryPiece(origin.variable)
+      // The run finds what an entity holds by the entity, not by its address in the model.
+      const symbol: u32 = piece.region == OUTSIDE ? self.executor.memory.symbolIn(piece.root) : NONE
+      const object: u32 = symbol == NONE ? 0u32 : self.executor.memory.objectOf(symbol)
+      const start: u64 = symbol == NONE ? 0u64 : @cast<u64>(try self.modelOf(symbol))
+      const root = @cast<u64>(try self.modelOf(piece.root)) - start
+      for (var b = 0u32; b < piece.size; b++) {
+        // The first piece counts. A later one can be of a turn that these inputs never reach.
+        if (self._replay.memory.bytes.get(piece.region, object, root + piece.low + b, 0) != NONE) { continue }
+        try self._replay.memory.bytes.set(piece.region, object, root + piece.low + b, 0, @cast<u32>((value >> (b * 8)) & 0xFF))
+      }
+    }
+    try self._replay.explore(report.contract, report.target, report.table)
+    self._traced += self._replay.steps
+    return .Ok(true)
+  }
+
+  // Finds the unknown value that an obligation seems to depend on.
+  fn blame(self: &mut Self, finding: &mut Finding, path: u32, broken: u32) -> Result<bool, AllocError> {
+    const count = self.executor.memory.terms.count()
+    var isSeen = Vec<bool>.new(self._a)
+    try isSeen.pushRepeated(false, count)
+    var work = Vec<u32>.new(self._a)
+    try work.push(broken)
+    var at = path
+    while (at != START) {
+      try work.push(self.executor.paths.conditionOf(at))
+      at = self.executor.paths.before(at)
+    }
+    // The goal comes first, since it is what the user asked about.
+    for (var i = 0usize; i < work.len(); i++) {
+      self._traced += LOOKING
+      const t = *work.at(i)
+      if (isSeen.asSlice()[t]) { continue }
+      isSeen.asMutSlice()[t] = true
+      const node = self.executor.memory.terms.node(t)
+      if (node.op == .Variable) {
+        const taken = self.executor.takenFrom.find(t)
+        if (taken != NONE) {
+          try work.push(*self.executor.takenFrom.at(taken))
+          continue
+        }
+        const origin = self.executor.memory.originOf(t)
+        if (origin.source != .Opaque) { continue }
+        const maker = self.executor.memory.makerOf(t)
+        finding.doubt = maker == LOOP ? .Loop : maker != NONE ? .Call : origin.place != 0 ? .Memory : .Value
+        if (finding.doubt == .Call) {
+          finding.entity = maker
+          const function = self._program.entity(maker).function
+          const isResult = self.executor.memory.giverOf(t) != NONE
+          if (function != NONE && !isResult && try self.executor.mayWriteAnything(function)) { finding.doubt = .Reached }
+        }
+        for (var o = 0usize; o < self.executor.openLoops.len() && finding.doubt == .Loop; o++) {
+          const open = *self.executor.openLoops.at(o)
+          if (open.place != origin.place) { continue }
+          finding.doubt = .OpenLoop
+          finding.loop = Call { .function = open.function, .place = open.place }
+        }
+        return .Ok(true)
+      }
+      const arity = arityOf(node.op)
+      if (arity > 0) { try work.push(node.a) }
+      if (arity > 1) { try work.push(node.b) }
+      if (arity > 2) { try work.push(node.c) }
+    }
+    return .Ok(false)
+  }
+
+  // Writes the parameters of the last run as the source names them.
+  fn writeWitness(self: &mut Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self._replay.shown.len(); i++) {
+      const shown = *self._replay.shown.at(i)
+      // A method that implements an interface shows its `self`, and so does a contract of its own.
+      var isKnown = shown.value == NONE
+      for (var k = 0usize; k < i; k++) {
+        const other = self._replay.shown.at(k)
+        if (other.value != NONE && other.entity == shown.entity && other.leaf == shown.leaf) { isKnown = true }
+      }
+      if (isKnown) { continue }
+      const entity = self._program.entity(shown.entity)
+      var shape = Shape.of(entity.name)
+      const name = shape.name
+      var leaf = shape.next()
+      for (var n = 0u32; n < shown.leaf; n++) { leaf = shape.next() }
+      if let .Some(found) = leaf {
+        // Nor is an interface reference shown.
+        if (found.kind == 'p' && endsWith(entity.name, "vtable@8:p!")) { continue }
+        // References are shown by what they point at.
+        if (found.kind == 'r' || found.kind == 'm' || found.kind == 'o' || !self._replay.memory.terms.isConst(shown.value)) {
+          if (found.kind != 'x') { continue }
+        }
+        const mark = out.len()
+        if (mark != 0) { try out.pushStr(", ") }
+        const isPointee = found.path.len != 0 && found.path[0] == '*'
+        const path = isPointee ? found.path[1..] : found.path
+        if (isPointee) { try out.push('*') }
+        try out.pushBytes(name)
+        if (path.len != 0 && path[0] != '[') { try out.push('.') }
+        try out.pushBytes(path)
+        try out.pushStr(" = ")
+        if (found.kind == 'n' || found.kind == 'x') {
+          if (!try self.writeElements(out, &found, i)) { out.truncate(mark) }
+        } else {
+          const value = self._replay.memory.terms.constValue(shown.value)
+          try writeValue(out, &found, value)
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  // The elements of the slice whose address is shown at `at`, when there are few.
+  fn writeElements(self: &mut Self, out: &mut ByteBuf, leaf: &Leaf, at: usize) -> Result<bool, AllocError> {
+    if (at + 1 >= self._replay.shown.len() || leaf.count == 0 || leaf.count > 8) { return .Ok(false) }
+    const length = self._replay.shown.at(at + 1).value
+    const start = self._replay.shown.at(at).value
+    if (length == NONE || !self._replay.memory.terms.isConst(length)) { return .Ok(false) }
+    const count = self._replay.memory.terms.constLow(length)
+    if (count == 0 || count > MOST_SHOWN) { return .Ok(false) }
+    const place = try self._replay.memory.locate(start)
+    if (place.region == NONE) { return .Ok(false) }
+    const head = self._replay.memory.regions.at(place.region).start
+    try out.push('{')
+    for (var i = 0u64; i < count; i++) {
+      const element = Place { .region = place.region, .root = place.root, .low = place.low + i * leaf.count }
+      const value = try self._replay.memory.read(head, element, @cast<u32>(leaf.count))
+      if (!self._replay.memory.terms.isConst(value)) { return .Ok(false) }
+      try out.pushStr(i == 0 ? " " : ", ")
+      try out.pushU64(self._replay.memory.terms.constLow(value))
+    }
+    try out.pushStr(" }")
+    return .Ok(true)
+  }
+}

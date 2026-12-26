@@ -1,0 +1,723 @@
+//! One module of the program under proof.
+//!
+//! A module is parsed once. Its functions are typed and lowered when something asks for their
+//! symbol, so what no contract reaches costs nothing. Everything here belongs to one worker at a time.
+import backend.ssa_data { DataObject }
+import backend.ssa_function { SsaFunction }
+import backend.ssa_legalize as ssa_legalize
+import c.embed { EmbedPool }
+import c.ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.preprocessor { PreprocessedUnit }
+import lang.borrow_check { BorrowStats }
+import lang.compile_unit as CU
+import lang.compile_unit.mono { drainMonoRefsInUnit }
+import lang.compile_unit.reads { bodyEffectWireTy }
+import lang.config { PACKAGE_PREFIX, PRELUDE_MODULE, mangleSymbol }
+import lang.contract_weave as Weave
+import lang.diag { ResolvedDiagnostic, Severity }
+import lang.driver {
+  BuildCtx, cloneFlags, featuresFromOptions, formatResolvedDiagnostics, replayUnitDiagnostics, silkOptLevel
+}
+import lang.lower_data as LD
+import lang.lower_data { CDataObject }
+import lang.generics { GenericContract, GenericTemplateKind, templateOf }
+import lang.lower_ssa as LS
+import lang.lower_ssa.state { FOREIGN_FILE }
+import lang.module_graph { ModuleImportEdge, ModuleNode }
+import lang.module_interface as MI { DependencyRef, DependencyView, ModuleInterface }
+import lang.parser as Parser { DeclSession, ParseUnitResult, SilkParseConfig }
+import lang.parser.core { silkTypeDisplayName }
+import lang.reconcile { ReconcileDiag, formatReconcileSymbol }
+import lang.scope { BodyScope, DeclKind, Linkage }
+import lang.stmt { TypedBody }
+import lang.token_stream as TS
+import lang.type { TypeArena, TypeId, TypeKind }
+import lang.typed_tree { NO_ASM_LABEL, NO_LINK_NAME, NO_MONO_TEMPLATE, TypedDecl }
+import lang.verify.cache { digestOfFunction, digestOfObject }
+import lang.verify.names { labelSymbol, plainSymbol }
+import lang.verify.program { OWNER, Program }
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.text { endsWith, eq, findByte, findStr, startsWith }
+
+const NONE: u32 = ~0u32
+pub const CONTRACT: str = "$contract"
+/// Starts the symbol of every instance of a generic function: `silk_mono__<module>:<name>__<hash>`.
+pub const INSTANCE: str = "silk_mono__"
+const MARKER: str = "__silk_verify_"
+const DYN: str = "__silk_verify_dyn:"
+
+/// What a module must know of its surroundings to be parsed.
+pub owned struct Source {
+  pub node: *const ModuleNode,
+  pub text: ByteBuf,
+  /// The modules it can name, and their published interfaces, which stay where they are.
+  pub ids: Vec<u32>,
+  pub interfaces: Vec<*const ModuleInterface>,
+}
+
+struct Home {
+  /// Position among the function bodies, or among the declarations for an object.
+  at: u32,
+  isFunction: bool,
+  isLocal: bool,
+}
+
+pub owned struct Unit {
+  _alloc: AllocRef,
+  pub id: u32,
+  pub source: Source,
+  pub hasErrors: bool,
+  pub errors: ByteBuf,
+  reported: HashMap<u64, bool>,
+  pub functions: Vec<SsaFunction>,
+  pub objects: Vec<DataObject>,
+  /// For each function, whether it destroys a value, and for each object, whether the compiler made it for a
+  /// constant or for a table of methods. Known once the unit is sealed.
+  pub isDestructor: Vec<bool>,
+  pub isMade: Vec<bool>,
+  /// For each object, whether the module declares it as something that can be written.
+  pub canChange: Vec<bool>,
+  /// The symbols that another module has to define, or can define as well.
+  pub missing: Vec<ByteBuf>,
+  /// The symbols that the module defines under a name of its own and that others can see, as identifiers.
+  named: Vec<u32>,
+  /// The last assembler label that a declaration gives to a name of the source.
+  labels: HashMap<u32, u32>,
+  /// The contracts of interface methods that are called through an interface.
+  pub announced: Vec<ByteBuf>,
+  /// The digests of the functions and objects, once the unit is sealed.
+  pub functionDigests: Vec<ContentHash>,
+  pub objectDigests: Vec<ContentHash>,
+  /// What to lower next, as identifiers.
+  wanted: Vec<u32>,
+  asked: HashMap<u32, bool>,
+  /// Lowered functions and objects that have no declaration, such as closures and strings.
+  made: HashMap<u32, bool>,
+  homes: HashMap<u32, Home>,
+  seenBodies: usize,
+  seenDecls: usize,
+  isIndexed: bool,
+  chunks: ChunkPool,
+  embeds: EmbedPool,
+  idents: IdentTable,
+  text: PreprocessedUnit,
+  session: DeclSession,
+  parsed: ParseUnitResult,
+  bodies: Vec<TypedBody>,
+  /// For each body record, its position in `bodies`, or `NONE`.
+  typed: Vec<u32>,
+  bodyScope: BodyScope,
+  monoIds: Vec<u32>,
+  monoNames: Vec<u32>,
+  fileCursor: usize,
+  bodyCursor: usize,
+  thunks: Vec<ByteBuf>,
+}
+
+fn viewsOf(a: AllocRef, source: &Source) -> Result<Vec<DependencyRef>, AllocError> {
+  var refs = try Vec<DependencyRef>.withCapacity(a, source.interfaces.len())
+  for (var i = 0usize; i < source.interfaces.len(); i++) {
+    // An interface is published before anything that imports it is opened, and never replaced.
+    try refs.push(DependencyRef { .iface = unsafe { &*source.interfaces.asSlice()[i] } })
+  }
+  return .Ok(refs)
+}
+
+fn dependencies<'a>(refs: &'a [DependencyRef<'a>], ids: &'a [u32]) -> DependencyView<'a> {
+  return DependencyView {
+    .deferCallableBodies = true, .items = { .ptr = nullptr, .len = 0 }, .ids = ids, .indexed = false, .projection = refs,
+  }
+}
+
+/// Writes the errors among `diags` to `out`, each one once, and says whether there were any. `seen`
+/// holds the hashes of what `out` has.
+fn keepErrors(a: AllocRef, out: &mut ByteBuf, seen: &mut HashMap<u64, bool>, diags: &[ResolvedDiagnostic]) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < diags.len; i++) {
+    if (diags[i].severity != Severity.Error) { continue }
+    var text = ByteBuf.new(a)
+    _ = try formatResolvedDiagnostics(a, &mut text, diags[i..i + 1])
+    const isKnown = try seen.insert(ContentHash.of(text.asBytes()).high, true)
+    if (Type.isVariant(&isKnown, .Some)) { continue }
+    // The contract repeats the header of its function, and so what is wrong there.
+    var place = try diags[i].file.clone(a)
+    try place.push(':')
+    try place.pushU64(@cast<u64>(diags[i].line))
+    try place.push(':')
+    try place.pushU64(@cast<u64>(diags[i].col))
+    try place.push(':')
+    try place.pushU64(@cast<u64>(diags[i].code))
+    const isSame = try seen.insert(ContentHash.of(place.asBytes()).high, true)
+    if (Type.isVariant(&isSame, .Some) && Type.isVariant(&findStr(diags[i].message.asBytes(), CONTRACT, 0), .Some)) { continue }
+    try out.pushBytes(text.asBytes())
+  }
+  return .Ok(CU.hasResolvedError(diags))
+}
+
+/// Writes the path of a module and a dot, or nothing without a path.
+pub fn writeModule(out: &mut ByteBuf, path: &[u8]) -> Result<bool, AllocError> {
+  if (path.len == 0) { return .Ok(true) }
+  try out.pushBytes(startsWith(path, PACKAGE_PREFIX) ? path[PACKAGE_PREFIX.len..] : path)
+  return out.push('.')
+}
+
+fn writeTypes(out: &mut ByteBuf, types: &TypeArena, all: &[TypeId]) -> Result<bool, AllocError>
+
+/// Writes `ty` as a type argument in source code.
+fn writeType(out: &mut ByteBuf, types: &TypeArena, ty: TypeId) -> Result<bool, AllocError> {
+  const node = types.valueNode(ty)
+  if (node.kind == TypeKind.Tag && types.tagRecord(node.tag).genericArgTypes.len() != 0) {
+    const record = types.tagRecord(node.tag)
+    try out.pushBytes(record.genericTemplateName.asBytes())
+    return writeTypes(out, types, record.genericArgTypes.asSlice())
+  }
+  const name = try silkTypeDisplayName(types, ty, false, 0)
+  return out.pushBytes(name.asBytes())
+}
+
+fn writeTypes(out: &mut ByteBuf, types: &TypeArena, all: &[TypeId]) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < all.len; i++) {
+    try out.pushStr(i == 0 ? "<" : ", ")
+    try writeType(out, types, all[i])
+  }
+  return out.push('>')
+}
+
+fn symbolOf(a: AllocRef, d: &TypedDecl, session: &DeclSession, idents: &IdentTable, target: &CTarget) -> Result<ByteBuf, AllocError> {
+  const symbol = try formatReconcileSymbol(a, idents.spelling(d.name), d.asmLabelIdx, session.asmLabels.asSlice(), d.linkNameIdx, session.linkNames.asSlice(), target)
+  const plain = plainSymbol(symbol.asBytes())
+  return plain.len == symbol.len() ? .Ok(symbol) : ByteBuf.fromSlice(a, plain)
+}
+
+// Whether others can see what `d` defines, under a name that the source gives in full.
+fn isNamed(d: &TypedDecl) -> bool {
+  return d.linkage != Linkage.Internal && (d.linkNameIdx == NO_LINK_NAME || d.asmLabelIdx != NO_ASM_LABEL)
+}
+
+fn pathOf(source: &Source) -> &[u8] { return unsafe { &*source.node }.canonicalPath.asBytes() }
+
+struct Names<'a> {
+  path: &'a [u8],
+  idents: &'a mut IdentTable,
+  homes: &'a HashMap<u32, Home>,
+  made: &'a HashMap<u32, bool>,
+}
+
+impl<'a> Names<'a> {
+  /// The name of `symbol` in the program if it is not its own: one that only the module sees gets
+  /// the module's path, so that two modules can use the same name.
+  fn of(self: &mut Self, a: AllocRef, symbol: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+    if (startsWith(symbol, MARKER)) { return .Ok(.None) }
+    const plain = plainSymbol(symbol)
+    if (plain.len != symbol.len) {
+      const known = try self.of(a, plain)
+      return Type.isVariant(&known, .Some) ? .Ok(known) : .Ok(.Some(try ByteBuf.fromSlice(a, plain)))
+    }
+    // A contract is always private to its module, and it is named after its function.
+    const isContract = endsWith(symbol, CONTRACT)
+    const base = isContract ? symbol[0..symbol.len - CONTRACT.len] : symbol
+    const name = try self.idents.intern(base)
+    if let .Some(home) = self.homes.get(&name) {
+      if (!home.isLocal) { return .Ok(.None) }
+    } else if (isContract || !self.made.contains(&name)) {
+      return .Ok(.None)
+    }
+    var out = try ByteBuf.fromSlice(a, base)
+    try out.push(OWNER)
+    try out.pushBytes(self.path)
+    try out.push(OWNER)
+    if (isContract) { try out.pushStr(CONTRACT) }
+    return .Ok(.Some(out))
+  }
+}
+
+impl Unit {
+  /// Parses the module's declarations.
+  pub fn open(a: AllocRef, b: BuildCtx, id: u32, source: Source) -> Result<Unit, AllocError> {
+    const node = unsafe { &*source.node }
+    var idents = try IdentTable.new(a)
+    var chunks = ChunkPool.new(a)
+    const embeds = EmbedPool.new(a)
+    var text = try TS.lexSilkUnitForBuild(a, node.filePath.asBytes(), source.text.asBytes(), &mut chunks, &mut idents)
+    _ = try Weave.weave(a, source.text.asBytes(), &mut text, &mut chunks, &mut idents, node.hasContracts)
+    var errors = ByteBuf.new(a)
+    var reported = HashMap<u64, bool>.new(a)
+    const lexed = try replayUnitDiagnostics(a, &text, b.policy)
+    const isBroken = try keepErrors(a, &mut errors, &mut reported, lexed.asSlice())
+    const config = SilkParseConfig {
+      .enabled = true,
+      .strictUnsafe = b.opts.strictUnsafe,
+      .modulePath = try ByteBuf.fromSlice(a, node.canonicalPath.asBytes()),
+      .moduleId = id,
+      .isEntry = node.isEntry,
+      .silkOptLevel = silkOptLevel(b.opts.optLevel),
+      .silkDebugInfo = b.opts.debugLevel > 0,
+      .silkIsTestBuild = false,
+      .verify = true,
+      .silkCfgFlags = try cloneFlags(a, b.opts.cfgFlags.asSlice()),
+    }
+    var session = try DeclSession.make(a, false)
+    session.features = featuresFromOptions(b.opts)
+    const refs = try viewsOf(a, &source)
+    const deps = dependencies(refs.asSlice(), source.ids.asSlice())
+    const parsed = try Parser.parseUnitWithView(a, text.chunks.asSlice(), b.mode, b.target, b.hosted, b.modeHash, &mut session,
+      &chunks, &embeds, &mut idents, &config, node.imports.asSlice(), &deps)
+    var diags = Vec<ResolvedDiagnostic>.new(a)
+    _ = try CU.replayParserDiagsInto(a, &text, CU.defaultUnitFile(&text), parsed.diags.asSlice(), &session, b.policy, &mut diags)
+    const isWrong = try keepErrors(a, &mut errors, &mut reported, diags.asSlice())
+    return .Ok(Unit {
+      ._alloc = a, .id = id, .source = source, .hasErrors = isBroken || isWrong || parsed.errorCount != 0, .errors = errors, .reported = reported,
+      .functions = Vec<SsaFunction>.new(a),
+      .objects = Vec<DataObject>.new(a), .isDestructor = Vec<bool>.new(a), .isMade = Vec<bool>.new(a), .canChange = Vec<bool>.new(a), .missing = Vec<ByteBuf>.new(a), .named = Vec<u32>.new(a), .labels = HashMap<u32, u32>.new(a), .announced = Vec<ByteBuf>.new(a),
+      .functionDigests = Vec<ContentHash>.new(a), .objectDigests = Vec<ContentHash>.new(a), .wanted = Vec<u32>.new(a),
+      .asked = HashMap<u32, bool>.new(a), .made = HashMap<u32, bool>.new(a), .homes = HashMap<u32, Home>.new(a),
+      .seenBodies = 0, .seenDecls = 0, .isIndexed = false, .chunks = chunks, .embeds = embeds, .idents = idents, .text = text,
+      .session = session, .parsed = parsed, .bodies = Vec<TypedBody>.new(a), .typed = Vec<u32>.new(a), .bodyScope = try BodyScope.make(a),
+      .monoIds = Vec<u32>.new(a), .monoNames = Vec<u32>.new(a), .fileCursor = 0, .bodyCursor = 0, .thunks = Vec<ByteBuf>.new(a),
+    })
+  }
+
+  pub fn path(self: &Self) -> &[u8] { return pathOf(&self.source) }
+
+  /// The file of the module.
+  pub fn file(self: &Self) -> &[u8] { return unsafe { &*self.source.node }.filePath.asBytes() }
+
+  /// The file that `place` in one of the functions is in.
+  pub fn fileOf(self: &Self, place: u64) -> &[u8] {
+    const instance = (place >> 48) & 0x7FFF
+    // Code of a generic function of another module.
+    if ((instance & FOREIGN_FILE) != 0) {
+      return self.session.generics.foreignFiles.at(@cast<usize>(instance & (FOREIGN_FILE - 1)) - 1).asBytes()
+    }
+    if (instance != 0 && instance <= @cast<u64>(self.text.positionMap.instances.len())) {
+      const path = self.text.positionMap.instancePath(@cast<u32>(instance - 1))
+      if (path.len != 0) { return path }
+    }
+    return self.file()
+  }
+
+  /// What modules that import this one see of it.
+  pub fn published(self: &mut Self, b: BuildCtx) -> Result<ModuleInterface, AllocError> {
+    const a = self._alloc
+    try self.session.generics.indexTemplates()
+    const node = unsafe { &*self.source.node }
+    const refs = try viewsOf(a, &self.source)
+    const deps = dependencies(refs.asSlice(), self.source.ids.asSlice())
+    const edges = try CU.convertImportEdges(a, node.imports.asSlice())
+    var iface = try MI.buildModuleInterfaceView(a, node.canonicalPath.asBytes(), node.isEntry, &self.parsed.typed,
+      self.session.constVals.asSlice(), &self.parsed.scope, &self.session.types, &self.session.generics, &self.session.interfaces,
+      &self.idents, b.target, edges.asSlice(), &deps)
+    _ = try MI.setLocalTemplateSourcePath(&mut iface, CU.defaultUnitFile(&self.text))
+    return .Ok(iface)
+  }
+
+  // Notes where the declaration `at` is defined, also for a label that only another declaration of it has.
+  fn addHome(self: &mut Self, b: BuildCtx, at: usize, home: Home) -> Result<bool, AllocError> {
+    const a = self._alloc
+    const d = self.parsed.typed.decls.asSlice()[at]
+    const symbol = try symbolOf(a, &d, &self.session, &self.idents, b.target)
+    const name = try self.idents.intern(symbol.asBytes())
+    _ = try self.homes.insert(name, home)
+    if (isNamed(&d)) { try self.named.push(name) }
+    if (d.asmLabelIdx != NO_ASM_LABEL) { return .Ok(true) }
+    const label = match self.labels.get(&d.name) { .Some(found) => *found, .None => { return .Ok(true) } }
+    const full = try labelSymbol(a, self.session.asmLabels.at(@cast<usize>(label)).asBytes(), b.target)
+    const other = try self.idents.intern(plainSymbol(full.asBytes()))
+    _ = try self.homes.insert(other, home)
+    if (!home.isLocal) { try self.named.push(other) }
+    return .Ok(true)
+  }
+
+  /// Finds the symbols of the declarations that came since the last call.
+  fn index(self: &mut Self, b: BuildCtx) -> Result<bool, AllocError> {
+    const count = self.parsed.typed.decls.len()
+    for (var i = self.seenDecls; i < count; i++) {
+      const d = self.parsed.typed.decls.at(i)
+      if (!d.isImported && d.asmLabelIdx != NO_ASM_LABEL) { _ = try self.labels.insert(d.name, d.asmLabelIdx) }
+    }
+    while (self.seenDecls < count) {
+      const at = self.seenDecls
+      self.seenDecls++
+      const d = self.parsed.typed.decls.at(at)
+      if (d.isImported || d.kind != DeclKind.Object || !(d.isDefined || d.isTentative) || !self.session.types.isComplete(d.ty)) { continue }
+      const isLocal = d.linkage == Linkage.Internal
+      try self.addHome(b, at, Home { .at = @cast<u32>(at), .isFunction = false, .isLocal = isLocal })
+    }
+    while (self.seenBodies < self.parsed.typed.bodies.len()) {
+      const body = self.seenBodies
+      self.seenBodies++
+      const at = @cast<usize>(self.parsed.typed.bodies.at(body).declId)
+      const isLocal = self.parsed.typed.decls.at(at).linkage == Linkage.Internal
+      try self.addHome(b, at, Home { .at = @cast<u32>(body), .isFunction = true, .isLocal = isLocal })
+    }
+    return .Ok(true)
+  }
+
+  fn prepare(self: &mut Self, b: BuildCtx) -> Result<bool, AllocError> {
+    if (self.isIndexed) { return .Ok(true) }
+    self.isIndexed = true
+    try self.session.interfaces.rebuildIndexes()
+    return self.drain(b)
+  }
+
+  /// The contracts of the module that hold for one function, in source order: those of functions with
+  /// a body and of the methods of interfaces.
+  pub fn contracts(self: &mut Self, b: BuildCtx) -> Result<Vec<ByteBuf>, AllocError> {
+    const a = self._alloc
+    var found = Vec<ByteBuf>.new(a)
+    if (self.hasErrors) { return .Ok(found) }
+    try self.prepare(b)
+    const records = self.parsed.typed.bodies.asSlice()
+    for (var i = 0usize; i < records.len; i++) {
+      if (records[i].monoTemplateIdx != NO_MONO_TEMPLATE) { continue }
+      const d = self.parsed.typed.decls.at(@cast<usize>(records[i].declId))
+      const symbol = try symbolOf(a, d, &self.session, &self.idents, b.target)
+      if (!endsWith(symbol.asBytes(), CONTRACT)) { continue }
+      const base = symbol.asBytes()[0..symbol.len() - CONTRACT.len]
+      const target = try self.idents.intern(base)
+      // Between an interface and its method there is a dollar sign.
+      if (self.homes.contains(&target) || Type.isVariant(&findByte(base, '$', 0), .Some)) { try found.push(symbol) }
+    }
+    return .Ok(found)
+  }
+
+  /// The contracts of the module that every instance of a generic function has to keep.
+  pub fn genericContracts(self: &Self) -> Result<Vec<GenericContract>, AllocError> {
+    return self.session.generics.localContracts(self._alloc)
+  }
+
+  /// Types every function of the module, and asks for each instance that they use of a function with
+  /// one of the contracts whose templates are `generic`.
+  pub fn wantInstances(self: &mut Self, b: BuildCtx, generic: &IdentTable) -> Result<bool, AllocError> {
+    if (self.hasErrors) { return .Ok(true) }
+    try self.prepare(b)
+    for (var i = 0usize; i < self.parsed.typed.bodies.len() && !self.hasErrors; i++) {
+      _ = try self.typeBody(b, i)
+      // The instances that the last one uses come after it.
+      if (i + 1 == self.parsed.typed.bodies.len()) { try self.drain(b) }
+    }
+    for (var i = 0usize; i < self.session.generics.monoFns.len(); i++) {
+      const symbol = try self.session.generics.monoFns.at(i).mangledName.clone(self._alloc)
+      const template = templateOf(symbol.asBytes())
+      if (template.len != 0 && Type.isVariant(&generic.lookup(template), .Some)) { try self.want(symbol.asBytes()) }
+    }
+    return .Ok(true)
+  }
+
+  /// Writes the type arguments of the instance `symbol`. False when the module does not use it.
+  pub fn writeTypeArguments(self: &Self, out: &mut ByteBuf, symbol: &[u8]) -> Result<bool, AllocError> {
+    const instances = self.session.generics.monoFns.asSlice()
+    for (var i = 0usize; i < instances.len; i++) {
+      if (!eq(instances[i].mangledName.asBytes(), symbol)) { continue }
+      try writeTypes(out, &self.session.types, instances[i].argTypes.asSlice())
+      return .Ok(true)
+    }
+    return .Ok(false)
+  }
+
+  /// Writes the type that the method `symbol` implements an interface for, with its module. False when no `impl`
+  /// of the module has that method.
+  pub fn writeImplementer(self: &Self, out: &mut ByteBuf, symbol: &[u8]) -> Result<bool, AllocError> {
+    const all = self.session.interfaces.impls.asSlice()
+    for (var i = 0usize; i < all.len; i++) {
+      if (all[i].isImported) { continue }
+      for (var m = 0usize; m < all[i].methodLinkSymbols.len(); m++) {
+        if (!eq(all[i].methodLinkSymbols.at(m).asBytes(), symbol)) { continue }
+        const node = self.session.types.valueNode(all[i].targetTy)
+        const path = node.kind == TypeKind.Tag ? self.session.types.tagRecord(node.tag).identity.ownerModule.asBytes() : ""
+        try writeModule(out, path)
+        try writeType(out, &self.session.types, all[i].targetTy)
+        return .Ok(true)
+      }
+    }
+    return .Ok(false)
+  }
+
+  /// What the module has to keep the interface method contract `contract`: the method tables of the types
+  /// that it implements the interface for, and the default method of an ambient interface.
+  pub fn tablesFor(self: &Self, contract: &[u8]) -> Result<Vec<ByteBuf>, AllocError> {
+    const a = self._alloc
+    var found = Vec<ByteBuf>.new(a)
+    const all = self.session.interfaces.impls.asSlice()
+    for (var i = 0usize; i < all.len; i++) {
+      if (all[i].isImported || all[i].vtableLinkSymbol.len() == 0) { continue }
+      var start = try mangleSymbol(a, all[i].ifaceOwnerModule.asBytes(), all[i].ifaceName.asBytes())
+      try start.push('$')
+      if (startsWith(contract, start.asBytes())) { try found.push(try all[i].vtableLinkSymbol.clone(a)) }
+    }
+    const interfaces = self.session.interfaces.interfaces.asSlice()
+    for (var i = 0usize; i < interfaces.len; i++) {
+      if (interfaces[i].isImported || !interfaces[i].isAmbient) { continue }
+      const defaults = interfaces[i].defaultMethodSymbols.asSlice()
+      for (var m = 0usize; m < defaults.len; m++) {
+        var name = try mangleSymbol(a, interfaces[i].ownerModule.asBytes(), interfaces[i].name.asBytes())
+        try name.push('$')
+        try name.pushBytes(interfaces[i].methods.at(m).name.asBytes())
+        try name.pushStr(CONTRACT)
+        if (eq(contract, name.asBytes())) { try found.push(try defaults[m].clone(a)) }
+      }
+    }
+    return .Ok(found)
+  }
+
+  /// Whether the module defines `symbol`.
+  pub fn defines(self: &mut Self, b: BuildCtx, symbol: &[u8]) -> Result<bool, AllocError> {
+    if (self.hasErrors) { return .Ok(false) }
+    try self.prepare(b)
+    return .Ok(match self.idents.lookup(symbol) { .Some(name) => self.homes.contains(&name), .None => false })
+  }
+
+  /// Whether the module implements an interface of the module `path`.
+  pub fn implementsFrom(self: &Self, path: &[u8]) -> bool {
+    const all = self.session.interfaces.impls.asSlice()
+    for (var i = 0usize; i < all.len; i++) {
+      if (!all[i].isImported && eq(all[i].ifaceOwnerModule.asBytes(), path)) { return true }
+    }
+    return false
+  }
+
+  /// A symbol that the module defines and that others can see, but of which `program` has no definition.
+  pub fn lost(self: &Self, program: &Program) -> Option<&[u8]> {
+    for (var i = 0usize; i < self.named.len(); i++) {
+      const symbol = self.idents.spelling(self.named.asSlice()[i])
+      const id = program.find(symbol)
+      if (id != NONE && program.entity(id).function == NONE && program.entity(id).object == NONE) { return .Some(symbol) }
+    }
+    return .None
+  }
+
+  /// Asks for the function or object `symbol`, and for the contract of a function.
+  pub fn want(self: &mut Self, symbol: &[u8]) -> Result<bool, AllocError> {
+    if (startsWith(symbol, MARKER)) {
+      if (!startsWith(symbol, DYN)) { return .Ok(true) }
+      try self.announced.push(try ByteBuf.fromSlice(self._alloc, symbol[DYN.len..]))
+      return self.want(symbol[DYN.len..])
+    }
+    const name = try self.idents.intern(plainSymbol(symbol))
+    if (Type.isVariant(&(try self.asked.insert(name, true)), .Some)) { return .Ok(true) }
+    try self.wanted.push(name)
+    return .Ok(true)
+  }
+
+  fn make(self: &mut Self, symbol: &[u8]) -> Result<bool, AllocError> {
+    _ = try self.made.insert(try self.idents.intern(plainSymbol(symbol)), true)
+    return .Ok(true)
+  }
+
+  fn addObject(self: &mut Self, object: DataObject) -> Result<bool, AllocError> {
+    try self.make(object.symbol.asBytes())
+    const pointers = object.pointers.asSlice()
+    for (var i = 0usize; i < pointers.len; i++) { try self.want(pointers[i].symbol.asBytes()) }
+    return self.objects.push(object)
+  }
+
+  fn addObjects(self: &mut Self, objects: Vec<CDataObject>) -> Result<bool, AllocError> {
+    while let .Some(object) = objects.pop() { try self.addObject(object.data) }
+    return .Ok(true)
+  }
+
+  fn addFunction(self: &mut Self, lowered: LS.LoweredBodySsa) -> Result<bool, AllocError> {
+    _ = try ssa_legalize.legalize(&mut lowered.function, { .widenNarrowWide = true, .lowerWideDivRem = false, .lowerWideFloatCasts = false })
+    try self.make(lowered.function.name())
+    for (var i = 0usize; i < lowered.function.symbolCount(); i++) { try self.want(lowered.function.symbolName(i)) }
+    try self.addObjects(lowered.localObjects)
+    return self.functions.push(lowered.function)
+  }
+
+  // Types the function body `record`, unless that was done, and gives its position in `bodies`.
+  fn typeBody(self: &mut Self, b: BuildCtx, record: usize) -> Result<usize, AllocError> {
+    const a = self._alloc
+    while (self.typed.len() <= record) { try self.typed.push(NONE) }
+    const known = self.typed.asSlice()[record]
+    if (known != NONE) { return .Ok(@cast<usize>(known)) }
+    const refs = try viewsOf(a, &self.source)
+    const deps = dependencies(refs.asSlice(), self.source.ids.asSlice())
+    var stats = BorrowStats.empty(a)
+    var diags = Vec<ResolvedDiagnostic>.new(a)
+    const body = try CU.typeBody(a, a, &deps, &self.text, &self.parsed, record, b.mode, b.target, b.hosted, &mut self.session,
+      &mut self.bodyScope, &self.chunks, &self.embeds, &mut self.idents, true, false, &mut stats, &mut diags)
+    try self.bodies.push(body)
+    const last = self.bodies.len() - 1
+    self.typed.asMutSlice()[record] = @cast<u32>(last)
+    const reconciled = Vec<ReconcileDiag>.new(a)
+    _ = try CU.appendBodyAndReconcileDiags(a, &mut diags, &self.text, self.bodies.asSlice()[last..], reconciled.asSlice(), b.policy,
+      &self.session, self.parsed.typed.decls.asSlice())
+    if (try keepErrors(a, &mut self.errors, &mut self.reported, diags.asSlice())) { self.hasErrors = true }
+    return .Ok(last)
+  }
+
+  // Declares the instances that the bodies typed since the last call use.
+  fn drain(self: &mut Self, b: BuildCtx) -> Result<bool, AllocError> {
+    try drainMonoRefsInUnit(self._alloc, &mut self.parsed, &self.session, &mut self.bodies, &mut self.monoIds, &mut self.monoNames,
+      &mut self.idents, &mut self.fileCursor, &mut self.bodyCursor)
+    return self.index(b)
+  }
+
+  fn lowerBody(self: &mut Self, b: BuildCtx, name: u32, at: usize, facts: &mut Vec<LS.LinkFact>) -> Result<bool, AllocError> {
+    const a = self._alloc
+    const isX86 = b.target.id() == Id.X8664UnknownLinuxGnu
+    const symbol = try ByteBuf.fromSlice(a, self.idents.spelling(name))
+    const body = &self.bodies.asSlice()[at]
+    const decls = self.parsed.typed.decls.asSlice()
+    var lowered = try LS.emptyBody(a, b.target)
+    try LS.lowerFunctionBodyInto(&mut lowered, a, symbol.asBytes(), body, decls, b.mode, b.target, &self.session, &self.embeds, &self.idents,
+      true, false, false, bodyEffectWireTy(&self.parsed.typed, body.declId), facts, false, isX86, false, false)
+    var others = Vec<LS.LoweredBodySsa>.new(a)
+    if (CU.hasClosureOrEffectThunks(body)) {
+      others = try LS.lowerLambdaFunctions(a, symbol.asBytes(), body, decls, b.mode, b.target, &self.session, &self.embeds, &self.idents,
+        true, false, &mut self.thunks, facts.asSlice())
+      try LS.lowerEffectFunctions(a, symbol.asBytes(), body, decls, b.mode, b.target, &self.session, &self.embeds, &self.idents, true, false, &mut others)
+    } else if (lowered.dropRoots.len() != 0) {
+      others = try LS.lowerCalledDropGlue(a, lowered.dropRoots.asSlice(), decls, b.target, &self.session, &self.idents, &mut self.thunks, facts.asSlice())
+    }
+    try self.addFunction(lowered)
+    while let .Some(other) = others.pop() { try self.addFunction(other) }
+    return .Ok(true)
+  }
+
+  fn lowerObject(self: &mut Self, b: BuildCtx, name: u32, home: Home) -> Result<bool, AllocError> {
+    const a = self._alloc
+    const d = self.parsed.typed.decls.asSlice()[@cast<usize>(home.at)]
+    const symbol = try ByteBuf.fromSlice(a, self.idents.spelling(name))
+    var others = Vec<CDataObject>.new(a)
+    const object = try LD.lowerFileObject(a, symbol.asBytes(), d, !home.isLocal, home.isLocal, d.isTentative, &self.parsed.typed, &self.session,
+      &self.embeds, b.target, &mut others)
+    try self.addObject(object.data)
+    return self.addObjects(others)
+  }
+
+  /// Lowers what was asked for and everything in the module that it leads to.
+  pub fn lower(self: &mut Self, b: BuildCtx) -> Result<bool, AllocError> {
+    const a = self._alloc
+    if (self.hasErrors) { return .Ok(true) }
+    try self.prepare(b)
+    while (self.wanted.len() != 0 && !self.hasErrors) {
+      const wanted = replace(&mut self.wanted, Vec<u32>.new(a))
+      var names = Vec<u32>.new(a)
+      var bodies = Vec<usize>.new(a)
+      // Type everything before lowering anything: typing adds declarations, which lowering looks up.
+      for (var i = 0usize; i < wanted.len(); i++) {
+        const name = wanted.asSlice()[i]
+        if (self.made.contains(&name)) { continue }
+        const home = match self.homes.get(&name) {
+          .Some(found) => *found,
+          .None => {
+            try self.missing.push(try ByteBuf.fromSlice(a, self.idents.spelling(name)))
+            continue
+          },
+        }
+        // Another module may define it too.
+        if (!home.isLocal) { try self.missing.push(try ByteBuf.fromSlice(a, self.idents.spelling(name))) }
+        if (!home.isFunction) {
+          try self.lowerObject(b, name, home)
+          continue
+        }
+        var symbol = try ByteBuf.fromSlice(a, self.idents.spelling(name))
+        if (endsWith(symbol.asBytes(), CONTRACT)) {
+          const target = try self.idents.intern(symbol.asBytes()[0..symbol.len() - CONTRACT.len])
+          if (self.homes.contains(&target)) { try self.want(symbol.asBytes()[0..symbol.len() - CONTRACT.len]) }
+        } else {
+          try symbol.pushStr(CONTRACT)
+          const contract = try self.idents.intern(symbol.asBytes())
+          if (self.homes.contains(&contract)) { try self.want(symbol.asBytes()) }
+        }
+        try bodies.push(try self.typeBody(b, @cast<usize>(home.at)))
+        try names.push(name)
+      }
+      if (self.hasErrors || names.len() == 0) { continue }
+      try self.drain(b)
+      var facts = try LS.linkFactsOf(a, self.parsed.typed.decls.asSlice())
+      for (var i = 0usize; i < names.len(); i++) {
+        try self.lowerBody(b, names.asSlice()[i], bodies.asSlice()[i], &mut facts)
+      }
+    }
+    return .Ok(true)
+  }
+
+  // Whether the compiler made `symbol` and named it for `prefix`. A program can export any name.
+  fn isGenerated(self: &Self, symbol: &[u8], prefix: str) -> bool {
+    if (!startsWith(symbol, prefix)) { return false }
+    return match self.idents.lookup(symbol) { .Some(name) => !self.homes.contains(&name), .None => true }
+  }
+
+  // Finds out what the functions and objects are for from the declarations: their symbols can mislead.
+  fn classify(self: &mut Self) -> Result<bool, AllocError> {
+    var special = HashMap<u32, bool>.new(self._alloc)
+    const all = self.session.interfaces.impls.asSlice()
+    for (var i = 0usize; i < all.len; i++) {
+      if (all[i].isImported) { continue }
+      _ = try special.insert(try self.idents.intern(all[i].vtableLinkSymbol.asBytes()), true)
+      if (!eq(all[i].ifaceOwnerModule.asBytes(), PRELUDE_MODULE) || !eq(all[i].ifaceName.asBytes(), "Drop")) { continue }
+      const methods = all[i].methodLinkSymbols.asSlice()
+      for (var m = 0usize; m < methods.len; m++) { _ = try special.insert(try self.idents.intern(methods[m].asBytes()), true) }
+    }
+    const instances = self.session.generics.monoFns.asSlice()
+    for (var i = 0usize; i < instances.len; i++) {
+      if (self.session.generics.templates.at(@cast<usize>(instances[i].templateIdx)).kind != GenericTemplateKind.GenericDropImpl) { continue }
+      _ = try special.insert(try self.idents.intern(instances[i].mangledName.asBytes()), true)
+    }
+    for (var i = 0usize; i < self.functions.len(); i++) {
+      const name = try self.idents.intern(self.functions.at(i).name())
+      const isDestructor = special.contains(&name) || self.isGenerated(self.functions.at(i).name(), "__silk_drop__")
+      try self.isDestructor.push(isDestructor)
+    }
+    for (var i = 0usize; i < self.objects.len(); i++) {
+      const name = try self.idents.intern(self.objects.at(i).symbol.asBytes())
+      const isMade = special.contains(&name) || self.isGenerated(self.objects.at(i).symbol.asBytes(), "__silk_cv_")
+      try self.isMade.push(isMade)
+      var canChange = false
+      if let .Some(home) = self.homes.get(&name) {
+        const typed = &self.parsed.typed.decls.asSlice()[@cast<usize>(home.at)]
+        canChange = !home.isFunction && !LD.isUnchangingObject(&self.session.types, typed.ty) && !typed.isConstexpr
+      }
+      try self.canChange.push(canChange)
+    }
+    return .Ok(true)
+  }
+
+  /// Gives every symbol its name in the program, once nothing more is lowered. The digests are about
+  /// the names in the module: two modules may have the same function or instance.
+  pub fn seal(self: &mut Self) -> Result<bool, AllocError> {
+    const a = self._alloc
+    try self.classify()
+    var names: Names = {
+      .path = pathOf(&self.source), .idents = &mut self.idents, .homes = &self.homes, .made = &self.made
+    }
+    var functions = self.functions.asMutSlice()
+    for (var i = 0usize; i < functions.len; i++) {
+      try self.functionDigests.push(digestOfFunction(&functions[i]))
+      if let .Some(name) = try names.of(a, functions[i].name()) { functions[i].symbol = name }
+      for (var s = 0usize; s < functions[i].symbolCount(); s++) {
+        if let .Some(name) = try names.of(a, functions[i].symbolName(s)) { functions[i].renameSymbol(s, name) }
+      }
+    }
+    var objects = self.objects.asMutSlice()
+    for (var i = 0usize; i < objects.len; i++) {
+      try self.objectDigests.push(digestOfObject(&objects[i]))
+      if let .Some(name) = try names.of(a, objects[i].symbol.asBytes()) { objects[i].symbol = name }
+      var pointers = objects[i].pointers.asMutSlice()
+      for (var p = 0usize; p < pointers.len; p++) {
+        if let .Some(name) = try names.of(a, pointers[p].symbol.asBytes()) { pointers[p].symbol = name }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// The name in the program of the contract or function `symbol` of this module.
+  pub fn nameOf(self: &mut Self, symbol: &[u8]) -> Result<ByteBuf, AllocError> {
+    const a = self._alloc
+    var names: Names = {
+      .path = pathOf(&self.source), .idents = &mut self.idents, .homes = &self.homes, .made = &self.made
+    }
+    if let .Some(name) = try names.of(a, symbol) { return .Ok(name) }
+    return ByteBuf.fromSlice(a, symbol)
+  }
+}

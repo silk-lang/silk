@@ -1,0 +1,427 @@
+# Contracts and proofs (`silk verify`)
+
+A contract says what a function expects and what it gives back. `silk verify` proves that the function keeps it for every possible input, or shows inputs that break it. Contracts are optional. Ordinary builds ignore them, so they cost nothing at compile time or at run time.
+
+```silk
+fn atLeast(value: u32, low: u32) -> u32
+  ensures { result >= value && result >= low }
+{
+  return value > low ? value : low
+}
+
+fn midpoint(a: u32, b: u32) -> u32
+  requires { a <= b }
+  ensures { a <= result && result <= b }
+{
+  return (a + b) / 2
+}
+```
+
+```console
+$ silk verify mid.silk
+mid.silk:9:13: error: this `ensures` does not hold
+  in the contract of `mid.midpoint`
+  with a = 1, b = 4294967295
+2 contracts: 1 proved, 1 failed (1.5 ms)
+```
+
+The sum wraps, so `midpoint` returns 0 for these inputs. With `return a + (b - a) / 2` both contracts are proved. Integers in a proof behave as they do in the program: they have a width, they wrap, and a cast can drop bits.
+
+In a project, run `silk verify` without a file. The examples below print paths as file names only.
+
+## Write a contract
+
+| Clause | Where | Meaning |
+| --- | --- | --- |
+| `requires { condition }` | function | Has to hold for every call. Nothing checks it at run time |
+| `ensures { condition }` | function | Holds whenever the function returns. `result` is the returned value |
+| `ensures .Ok(value) { condition }` | function | Holds whenever the function returns that variant |
+| `invariant { condition }` | `while`, `while let`, `for` | Holds before the first turn and after every turn |
+| `decreases { integer }` | `while`, `while let`, `for` | Gets smaller on every turn, so the loop ends. It is compared as an unsigned number, so it cannot step below zero |
+
+Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. The sides of an `&&` are proved one after the other, and a message points at the one that fails. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
+
+### Results and old values
+
+`old(e)` in an `ensures` is the value of `e` on entry, so `e` cannot use a name that the clause binds around it. If `e` has no value for some inputs, such as `a[n - 1]` for `n == 0`, the clause fails only where it uses it: `n == 0 || result == old(a[n - 1])` is fine, and so is an `old` in a clause for a variant that is not returned then. A variant pattern covers one outcome of a `Result`, an `Option` or another tagged enum. A variant with named fields needs a `match` in the condition: `ensures { match &result { .Box { w } => *w == 3, _ => true } }`.
+
+```silk
+enum ParseError { Empty, NotADigit }
+
+fn digit(text: &[u8]) -> Result<u8, ParseError>
+  ensures .Ok(value) { value <= 9 && text.len != 0 }
+  ensures .Err(_) { text.len == 0 || text[0] < '0' || text[0] > '9' }
+{
+  if (text.len == 0) { return .Err(.Empty) }
+  const c = text[0]
+  if (c < '0' || c > '9') { return .Err(.NotADigit) }
+  return .Ok(c - '0')
+}
+
+struct Cursor { at: usize, end: usize }
+
+impl Cursor {
+  fn advance(self: &mut Self, count: usize) -> bool
+    requires { self.at <= self.end }
+    ensures { self.at <= self.end && self.end == old(self.end) }
+    ensures { self.at == old(self.at) + (result ? count : 0) }
+  {
+    if (count > self.end - self.at) { return false }
+    self.at += count
+    return true
+  }
+}
+```
+
+The `ensures` of an `effect fn` describes a successful run. Its `result` is the plain value, and nothing is said about a run that fails.
+
+### Loops
+
+A loop that ends after a small fixed number of turns needs nothing. Any other loop needs an `invariant`, because the proof looks at one turn that stands for all of them. It knows only the invariant about whatever the loop changes.
+
+```silk
+fn indexOf(data: &[u8], wanted: u8) -> usize
+  ensures { result <= data.len }
+  ensures { result == data.len || data[result] == wanted }
+{
+  var i: usize = 0
+  while (i < data.len && data[i] != wanted)
+    invariant { i <= data.len }
+    decreases { data.len - i }
+  {
+    i += 1
+  }
+  return i
+}
+```
+
+Without `decreases` the contract is proved only for calls that return. That is reported as `partial`.
+
+The clauses of a `while let` hold before each evaluation of its condition, so they cannot use the names that the pattern binds. Here `Queue.pop` has the clause `ensures .Some(_) { self.len < old(self.len) }`:
+
+```silk
+while let .Some(item) = queue.pop()
+  invariant { queue.len <= 16 }
+  decreases { queue.len }
+{
+  sum += item
+}
+```
+
+Braces in the condition of a `while let` with clauses, such as those of a struct literal, need parentheses around them. Those of `match` and `unsafe` do not.
+
+### What an expression can use
+
+An expression can read parameters, fields, elements and constants, and call functions. A called function is looked into, whatever its own contract says. The expression cannot change memory that the caller sees, use an ambient service, read a mutable global, or reach code without a body. Such a contract is reported as an error and stays `unknown`. There is no "for all elements": a property of a whole slice can only be stated for a length that is fixed or small.
+
+## What is checked besides the clauses
+
+A constant index outside a fixed array is an error in every build (`V0102`). A program checks other indexes and ranges while it runs, but only at `-O0` or with `-fbounds-checks`, and optimizing builds leave these checks out. A proof does not rely on them. It shows for all code that the contract reaches:
+
+- every index and range of a slice or an array is in bounds
+- no division by zero, and no signed minimum divided by -1
+- no failed assertion, `panic.die`, `@trap()` or `@unreachable()`, and no `switch` that ends a function without a case for the value
+- no use of null, also not as a function that is called
+- no use of an array element that nothing has written, where some bytes are no value of its type, as for a `bool`, a reference or a function pointer. The borrow checker does not follow which elements are written, so an ordinary build does not find these reads
+- no use of a local after its block has ended, also where the borrow checker missed it
+- every call keeps the `requires` of the function it calls
+
+```silk
+fn readU16(data: &[u8], at: usize) -> u16
+  requires { at + 2 <= data.len }
+{
+  return @cast<u16>(data[at]) << 8 | @cast<u16>(data[at + 1])
+}
+```
+
+```console
+$ silk verify read.silk
+read.silk:4:21: error: this index is out of bounds
+  in the contract of `read.readU16`
+  with data.len = 0, at = 18446744073709551614
+1 contract: 1 failed (1.6 ms)
+```
+
+`requires { data.len >= 2 && at <= data.len - 2 }` cannot wrap and is proved. To check a function that has nothing to promise, give it `ensures { true }`.
+
+**Code that no contract reaches is not checked.** A `main` without a contract can break the `requires` of a function it calls, and nothing is reported. The same goes for an `invariant` in a function that no contract reaches, and for code there that does not even compile. An ordinary build finds that.
+
+## Outcomes
+
+| Outcome | Meaning |
+| --- | --- |
+| `proved` | Kept by every call that satisfies the `requires` |
+| `partial` | Kept by every call that returns. A loop has no `decreases`, or a function can call itself, directly or through others, or a call through an interface or a function pointer can lead to code like that |
+| `conditional` | Proved, but from another contract that is not proved, or with a call that can mean a function whose `requires` nothing checks there. The message names it |
+| `unknown` | Not decided. The message says why |
+| `failed` | Broken. The inputs in the message were run through the function to confirm it |
+| `not checked` | Nothing in the program gives a generic function its types, or implements the interface method |
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | Every contract is `proved` or `partial`, or there is none |
+| 1 | A contract is `failed`, or code that a contract needs does not compile |
+| 2 | The command line is wrong |
+| 3 | Something is `conditional`, `unknown` or `not checked`, or no contract matches the filter |
+
+A `requires` that no input satisfies would make every `ensures` true. That is reported as `unknown`, and so is a function that never returns.
+
+**A `partial` contract says nothing about a call that does not end**, yet it exits with 0. Read the notes. A recursive function is `partial` at best, because `decreases` is for loops only.
+
+## What a proof takes for granted
+
+A proof is about the program as the compiler lowers it, before optimization. It relies on the compiler and on the following. If one of these is wrong, so is the proof.
+
+- **Raw pointers are valid.** They point at values of the type that they are read as. `unsafe` says so, and dangling pointers, an index past the end of raw memory or a `u8` from outside that is read as a `bool` are not found. An access that is computed from the address of a global or of a slice in a parameter, though, has to stay inside it, also when it is chosen among several. Two raw pointers may point to the same place, but a distance added to one stays in the object that it points into. A pointer that the program compares with null must not be null where it is used, and neither must one that a function with a contract gives back: its `ensures` has to say so, as in `ensures { result.next != nullptr }`, unless the type is a reference. One that such a function leaves in memory is taken to be good, as in the fields of a container.
+- **Function pointers from outside can be called.** That is a `*fn` in a parameter, in memory that a parameter leads to, or from unknown code. One that a function with a contract gives back or may have written, one out of a constant table, and one that the program sets itself have to be shown not to be null where they are called. For a table, no entry that the index can reach may be null. A closure and the methods behind a `dyn` are never null, so where a program makes a closure of a `*fn`, it has to show that for the `*fn`.
+- **An exclusive reference is the only way to its target.** An exclusive reference in a parameter, also inside a struct, an enum, an array, a closure, an effect or a service, points at memory that no other parameter reaches, not even the struct that holds the reference, and at no global that the function or what it calls can change. Behind a shared reference it can be shared like the struct around it, so there it is only taken to point outside that struct. This is a `requires` that nobody writes down. The borrow checker refuses safe code that breaks this where it sees it, and also a write through a `&mut` that lies behind a `&` (`V0078`). But it does not look at what `unsafe` code does with raw pointers, and no proof relies on it. So whoever calls a function with a contract has to show it, and what cannot be shown is `unknown` with a message that names the two. Two references are apart only for a reason that the proof has seen: they point into different objects, at different places of one object, or the caller was given them as apart. Where a reference came from is no such reason. One that code which is not known gave back, alone or inside a struct, that a loop or a called function chose, or that lay behind other references, may point at anything that the program had shown to that code, or at any global that has the room. A global that the program changes can also be reached by what another global holds. The same goes for what code that is not known may have kept: once such a call got the address of a local, a function that can reach such code must not get an exclusive reference to that local. A method whose interface has a contract does not count, since each implementation is checked for not keeping an address. So `r.read(buffer[..])` followed by `parse(buffer[..], options)` needs a contract on `read`, `ensures { true }` is enough, when `options` holds references of its own. Most calls pass all this without a question to the solver. A caller without a contract is not checked, as with every `requires`. A function without a contract is looked into with the references that it really gets, so nothing is taken for granted there.
+- **What a raw pointer leads to is left to `unsafe`.** A raw pointer from outside is taken to point elsewhere than the exclusive references next to it, and a raw pointer behind such a reference not back into the same memory. That does not hold for one that code which is not known gave back after such code got the address, in the same call or in an earlier one, for one that the program made of a reference, and for one that is null or from outside only on some paths. There the caller has to show it like for a reference. To make a slice of an address says nothing about it either. A function that makes or passes on such an alias has to say so in its safety comment. What an allocator hands out can so be a part of the allocator itself, which only counts when both go to the same function or that function calls code that is not known. An `AllocRef` hides one, too: it keeps the address of its allocator. So a contract must not take an exclusive reference to an allocator next to a container that uses it.
+- **References and slices are whole.** A reference points at a whole value, also when `unsafe` code made it. A slice in a parameter, also in a struct, an enum or an array, points at as many elements as its `len` says. For that, a function that makes a slice as in `{ .ptr = p, .len = n }` has to show that the slice is empty, or that all of it lies in something whose length is known: an object, a parameter, or a slice or a reference that the function was given, read or got from a call. Else its contract is `unknown`. Only an address that was a raw pointer when it came from outside is taken to be good for any length: a parameter, what memory holds, also when a function of the program left it there, or what unknown code gave back, such as an `extern` function, an allocator or an interface method without a contract, once it cannot be null. One that a function of the program with a contract of its own gives back is not. Neither is a number, nor an address that the program got from a reference, a slice or an object, also after a loop or memory hides which one it was. A caller that passes such a pointer on in a slice has to show that it is not null, too. Nothing is known of the address of any other slice: one that the function makes itself, one that a called function gives back, one in the `self` of an interface method, or one behind another reference or slice. A slice that `unsafe` code changes by its fields, and one in the initial value of a constant, are not looked at. An empty slice can point anywhere, and a reference to a field of a packed struct need not be aligned.
+- **Unknown code returns and respects its types.** Only a function that gives back `never` does not return, and that is taken from its type. This covers `extern` functions, C headers, and function pointers and interface methods whose code is not known. Such a call can give back any value and change any memory it can reach. It may keep an address, use it later, give it back or leave it in memory that it can reach. An allocator call is one of them, so an allocation may fail in every proof. Where the proof cannot tell which code an interface method without a contract or a function pointer leads to, it looks through the candidates in the project for loops and for calls that lead back, and is `partial` if there are any. It does not see a panic or a broken `requires` in them, and it does not look at the candidates in the standard library. If a candidate has a `requires` of its own, nothing shows that the call keeps it, so the contract is `conditional` and the report names the candidate. The same goes for a candidate with a contract that takes an exclusive reference, unless the caller shows, as for a call by name, that the references which it passes are apart. For a function pointer the candidates are the functions whose address is taken in code that some contract reaches, so what a `main` without a contract passes is not one. A contract on the method covers all of this.
+- **There is one thread and enough stack.** Atomic values count as unknown.
+- **The optimizer is right.** LLVM 18 has a known fault on x86-64: it can compile a comparison of a number with its own rotation by 24 (32 bits) or by 48 or 56 (64 bits) wrongly. Silk keeps such comparisons away from it, except where only a `-flto=thin` link shows that a value is compared with its own rotation, or where Silk has to run Clang because it cannot load `libLLVM`.
+
+These are not modeled. A contract that depends on one is `unknown`:
+
+- the values of floats. A float that the integer type does not hold gives some integer when it is cast, and not always the same one, and the bits of a NaN may differ from one computation to the next
+- products and quotients of integers wider than 128 bits, and SIMD vectors
+- what a mutable global holds, which can be any value on entry
+- a write through one object at an address that was computed from the address of another
+- an index into an array whose type does not say its length, such as an `extern` array of a C header
+- casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it
+- addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
+
+A plain `enum`, one without payloads, may hold any value of its integer type. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag. A contract about its number can fail with a value that has no name. So can one of a function that ends in a `switch` with a case for every name and no `default`: the program traps there for any other value. A `match` takes its last arm then.
+
+## Calls
+
+A call to a function with a contract is seen through that contract. The caller proves the `requires`, and then knows the `ensures` and nothing else. What the function writes through a `&mut T` or `&mut [T]` stays inside that value or slice, so the rest of an array keeps its content when a part of it is passed on. Through a raw pointer the function may write the whole object. The same goes for a reference or a slice inside a struct: a caller that has to know what is next to it passes the slice as an argument of its own. A function without a contract is looked into at each call. If the address of the called function is a choice of up to eight functions of the program, as with `isUp ? next : last` or a small constant table, each of them is looked into.
+
+```silk
+fn next(x: u32) -> u32
+  requires { x < 1000 }
+  ensures { result > x }
+{
+  return x + 1
+}
+
+fn twice(x: u32) -> u32
+  requires { x < 500 }
+  ensures { result == x + 2 }
+{
+  return next(next(x))
+}
+```
+
+```console
+$ silk verify calls.silk
+calls.silk:12:15: error: cannot show that this call keeps the `requires` of `calls.next`: too little is known of what `calls.next` gives back or writes; say it in an `ensures`
+  in the contract of `calls.twice`
+calls.silk:2:3: note: this is what the call has to keep
+calls.silk:10:3: error: cannot show that this `ensures` holds: too little is known of what `calls.next` gives back or writes; say it in an `ensures`
+  in the contract of `calls.twice`
+2 contracts: 1 proved, 1 unknown (1.8 ms)
+```
+
+`ensures { result == x + 1 }` on `next` proves both. For the same reason a new contract on a helper can turn a proved caller into an unknown one.
+
+A run covers the contracts of the project, and what the project implements of interfaces of the standard library whose methods have contracts. Contracts of the standard library that these proofs rely on are proved too, and counted separately. The rest of the library is left out. To verify a library module itself, name its file.
+
+The project is what its targets import. A run without `--target` goes through every target of `tasks.silk` and names each one. As for the members of a [workspace](workspaces.md), the exit status is then 0 only if it is 0 for all of them, else 1. A module with contracts that only a `test import` reaches is named in a note and not checked, unless you name its file. A test import that cannot be read is named as well.
+
+### Generic functions
+
+Each instance is proved on its own, since `T` decides widths and layouts. The message names the types.
+
+```silk
+fn fits<T>(value: u64) -> bool
+  ensures { !result || value <= 255 }
+{
+  return value <= Type.sizeOf<T>() * 255
+}
+
+fn main() -> i32 {
+  return fits<u8>(3) && fits<u32>(3) ? 0 : 1
+}
+```
+
+```console
+$ silk verify fits.silk
+fits.silk:2:3: error: this `ensures` does not hold
+  in the contract of `fits.fits<u32>`
+  with value = 256
+2 contracts: 1 proved, 1 failed (1.6 ms)
+```
+
+A generic function that nothing instantiates is `not checked`. The contract of a public one can only use public names, as its body does.
+
+### Interfaces
+
+The contract of an interface method binds every type that implements it. Each implementation in the program is proved against it, and a call through the interface relies on it.
+
+```silk
+interface Source {
+  /// Copies at most `out.len` bytes and says how many.
+  fn read(self: &mut Self, out: &mut [u8]) -> usize
+    ensures { result <= out.len }
+}
+
+struct Broken { left: usize }
+
+impl Source for Broken {
+  fn read(self: &mut Self, out: &mut [u8]) -> usize {
+    _ = out
+    return self.left
+  }
+}
+
+fn readTwice(source: &mut dyn Source, out: &mut [u8]) -> usize
+  ensures { result <= out.len }
+{
+  const first = source.read(out)
+  return first + source.read(out[first..])
+}
+```
+
+```console
+$ silk verify source.silk
+source.silk:4:5: error: this `ensures` does not hold
+  in the contract of `source.Source.read` as implemented by `source.Broken.read`
+  with out.len = 0, self.left = 1
+source.silk:18:1: error: `source.readTwice` relies on the contract of `source.Source.read`, which is not proved
+2 contracts: 1 conditional, 1 failed (1.8 ms)
+```
+
+The default methods of an ambient interface have to keep its contracts as well. A method that implements one must not keep an address that it is lent, neither in `self` nor behind another argument, and may give one back only if the return type holds an address. A caller sees only the contract of the interface, and that does not say it. If no type of the program implements the method, its contract is `not checked` and its users are `conditional`. A method can have a contract only if the interface works behind `dyn` and the receiver is `&Self` or `&mut Self`. An implementation can have a contract of its own for direct calls. If its `requires` asks for more than the interface does, that is not reported, unless the method of the interface has no contract at all: then a call through the interface is `conditional`. A call that the type or a generic bound resolves goes to the implementation. Its body or its own contract decides there, and the `requires` of the interface is not checked.
+
+## Help a proof
+
+- **The loop is the usual reason.** "The `invariant` of a loop says too little" means that something the loop changes is not described. Name every changed variable that matters afterwards, and bound every index.
+
+  ```silk
+  fn count(data: &[u8], wanted: u8) -> usize
+    ensures { result <= data.len }
+  {
+    var found: usize = 0
+    for (var i: usize = 0; i < data.len; i++)
+      invariant { found <= i && i <= data.len }
+      decreases { data.len - i }
+    {
+      if (data[i] == wanted) { found += 1 }
+    }
+    return found
+  }
+  ```
+
+  With `i <= data.len` alone the `ensures` is `unknown`, because `found` could be anything.
+- **Write bounds that cannot wrap.** Prefer `at <= len && n <= len - at` to `at + n <= len`.
+- **Split a function.** Give the hard step a function of its own with a `requires` and an `ensures`. Its proof does not see the rest, and its callers do not see its body.
+- **Fill a new `Vec` through a helper.** A new vector has no memory yet, and an `invariant` cannot say when that changes, since its fields are private. In a function that gets the vector as a `&mut Vec<T>`, its length is enough:
+
+  ```silk
+  fn addEvens(out: &mut Vec<u32>, xs: &[u32]) -> Result<bool, AllocError>
+    requires { out.len() == 0 }
+    ensures .Ok(_) { out.len() <= xs.len }
+  {
+    for (var i = 0usize; i < xs.len; i++)
+      invariant { i <= xs.len && out.len() <= i }
+      decreases { xs.len - i }
+    {
+      if (xs[i] % 2 == 0) { try out.push(xs[i]) }
+    }
+    return .Ok(true)
+  }
+
+  fn evens(a: AllocRef, xs: &[u32]) -> Result<Vec<u32>, AllocError>
+    ensures .Ok(v) { v.len() <= xs.len }
+  {
+    var v = Vec<u32>.new(a)
+    try addEvens(&mut v, xs)
+    return .Ok(v)
+  }
+  ```
+- **Say what a helper gives back.** "Say it in an `ensures`" names the function whose contract is too weak.
+- **Raise the budget last.** "The solver gave up" usually comes from multiplying or dividing unknown numbers. Rounding to a multiple, as in `n / size * size`, and counting elements, as in `count * size / size`, are fine, but products of products are not. A small multiple of `--budget` is worth a try. If that does not help, change the contract: use a narrower type, a bound in `requires`, or a statement without the product.
+
+## Options
+
+| Option | Effect |
+| --- | --- |
+| `--filter <text>` | Only contracts whose name, such as `main.twice`, contains the text |
+| `--budget <n>` | Units of solver work for one question, 600000 by default. One contract may use twice the default, or `n` if that is more |
+| `--timings` | Print the time of each phase and contract, and which proofs came from the cache |
+| `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2. A run over several targets makes a directory for each one in `<dir>`, and a run over the members of a workspace one for each member |
+| `--no-cache` | Prove everything again |
+| `-j <n>` | Limit parallel work |
+
+`--root`, `--stdlib`, `--cfg`, `--cache-dir` and `-O` work as for a build, and `-m <member>` selects a [workspace](workspaces.md) member. In a project, `--target <name>` selects one target of `tasks.silk`. With a file, `--target <triple>` names the platform, which is the host otherwise.
+
+A proof holds for the code that one configuration compiles: one platform, because the size and layout of types depend on it, one set of `--cfg` flags and one `-O` level, because `static if` can ask for `Build.cfg` and `Build.optLevel`. The flags for checks at run time (`boundsChecks`, `boundsTraps`, `boundsDropped`) are not set in a proof at any level. Verify a release with the `-O` it is built with. In a project all of these come from the target. `Build.isTest` is false in a proof, so code that only a test build has is not checked.
+
+C sources, objects and archives of a target are unknown code. If one of them defines a function of the C library such as `exit` or `memcpy`, that function is unknown too. Libraries that `-l` names are not looked into.
+
+The budget counts work, not time, so a slow machine decides the same contracts as a fast one. What comes before the solver is bounded in the same way: a contract whose code takes too many steps to follow is `unknown` because "there are too many paths", which a larger budget does not change. Each of these limits is reported once for a contract, with the number of other checks that it leaves open.
+
+## Caching
+
+Proofs are kept in the [compiler cache](workspaces.md#cache-locations).
+
+- When no file changed, the last report is printed again. The summary says "no change".
+- After an edit, a contract is proved again only if code or data that it can reach has changed. That includes the bodies of functions with contracts of their own, because a proof looks up what they write and whether they can call back. Comments, moved lines and renamed locals change nothing.
+- Only `proved` and `partial` are kept. Everything else is tried again, so messages always point at the current source.
+- Everything that `silk verify` reads from the cache has a checksum. A damaged entry counts as missing. An ordinary build does not look at the checksums, so use `--no-cache` or remove the cache if a disk is suspect.
+
+```console
+$ silk verify --timings calls.silk
+0.0 ms  cached  proved  `calls.next`
+0.0 ms  cached  proved  `calls.twice`
+0.3 ms  discover
+0.9 ms  load
+0.0 ms  prove
+1 of 1 modules parsed, 4 functions lowered
+2 contracts: 2 proved (1.4 ms)
+```
+
+An ordinary build replaces every clause with spaces before it hashes or parses the file. Editing a contract therefore recompiles nothing, and the executable is the same with or without contracts. It also means that only `silk verify` finds a mistake inside a clause.
+
+## How it works
+
+This part is for people who change the verifier. The code is in `compiler/src/lang/verify/`. The rules it must keep are in [invariant `S16`](invariants.md).
+
+1. **Weave.** In a verify build, `lang.contract_weave` turns the clauses of `f` into a function `f$contract` between lexing and parsing. It states the `requires`, calls `f`, and states the `ensures`. Loop clauses move in front of the loop condition. Type checking, borrow checking and lowering then see ordinary code.
+2. **Lower.** The contracts in scope ask for their functions, and those for what they call, across modules. Each body becomes SSA, without optimization. Nothing is compiled or linked.
+3. **Execute.** The executor runs `f$contract` once with symbols for the inputs. Paths are merged where they meet and not listed one by one. Whatever has to hold becomes an obligation, with the path it was met on. What the executor cannot model becomes an obligation that cannot be met.
+4. **Decide.** Values are bit-vector terms that are simplified as they are made, so many obligations become `true` right away. For the rest, a step over whole words finds contradictions between linear facts. What is left goes to a SAT solver, bit by bit.
+5. **Confirm.** When the solver finds inputs, the same executor runs them as numbers. Only inputs that really break the contract are reported as `failed`.
+
+**Why SSA.** The lowering already defines widths, casts, enums, effects and destructors. A verifier for the syntax tree would define all of that a second time, and could differ from the program that runs.
+
+**Why an own solver.** Most contracts take well under a millisecond, less than it takes to start an external solver. The obligations are also narrow: fixed widths, few variables, mostly bounds. An own solver works in the process and on every host, with nothing to install.
+
+**Cache keys.** The key of a proof covers the SSA of everything that can be reached from the contract, including data and method tables, and the names that have no body. It also covers the compiler and the budget. Source positions are left out. Whatever a proof reads must be in the key. `cache.silk` walks the fields of an instruction by reflection, so a new field is part of the key by itself. What a proof relies on is looked at again on every run and is not part of its record.
+
+| Look in | For |
+| --- | --- |
+| `lang/contract_clauses.silk`, `lang/contract_weave.silk` | What counts as a clause, and the code it becomes |
+| `lang/lower_ssa/contracts.silk` | Markers in the SSA for clauses, bounds and the shape of parameters |
+| `run.silk`, `report.silk` | The command, its scope, the messages and the exit status |
+| `load.silk`, `unit.silk` | Finding and lowering the functions that proofs need |
+| `prove.silk`, `cache.silk` | Parallel proofs, what they rely on, and what is kept |
+| `contract.silk` | From obligations to an outcome, and counterexamples |
+| `exec.silk`, `memory.silk`, `plan.silk`, `path.silk` | Running a function on symbols: instructions, memory, loops, paths |
+| `flow.silk`, `keep.silk` | What a called function tells about its arguments, and which addresses it keeps, gives back or writes behind |
+| `term.silk`, `solver.silk`, `reason.silk`, `linear.silk` | Terms and the steps over whole words |
+| `blast.silk`, `sat.silk` | The bit-level step |
+
+### Check the solver against another one
+
+`--smt-out` writes one file per contract. The answer that Silk found follows each question as a comment. Compare them with any solver for SMT-LIB 2, such as Z3:
+
+```sh
+silk verify --smt-out questions calls.silk
+for file in questions/*.smt2; do
+  diff <(grep -E '^; (sat|unsat|unknown)$' "$file" | cut -c3-) <(z3 "$file") || echo "$file"
+done
+```
+
+An answer of `unknown` on one side is no contradiction. `sat` against `unsat` is a bug in one of the two. This checks the solver only. The executor is checked by contracts with a known outcome in `tests.silk`, which hold wrong contracts next to right ones.

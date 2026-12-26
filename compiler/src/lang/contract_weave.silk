@@ -1,0 +1,1139 @@
+//! Turns contract clauses into ordinary code for `silk verify`, between lexing and parsing.
+//!
+//! A function `f` with clauses gets a neighbour that states them around one call of it:
+//!
+//!   fn f$contract(<parameters of f>) {
+//!     @verifyRequires(<expression>)
+//!     const old$0 = @verifyOld(<argument of an `old`>)
+//!     const result = f(<parameters>)
+//!     @verifyEnsures(<expression>), in an arm of `match &result` for a clause with a pattern
+//!   }
+//!
+//! The clauses of a loop move in front of its condition. `while let P = e` with clauses becomes
+//! `while (<clauses>) { if let P = e { .. } else { break } }`, which is what it means. Every token made here keeps the position of
+//! the clause it stands for, so later diagnostics point into the source.
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc as Loc
+import c.loc { LineCol }
+import c.macro_table { ChunkPool, PpToken }
+import c.preprocessor { PreprocessedUnit }
+import c.token as Tok
+import lang.analyze.scan { isSilkKeyword }
+import lang.config { CONTRACT_SUFFIX }
+import lang.contract_clauses { ClauseKind, ClauseScanner }
+import lang.token_stream as TS
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace, swap }
+import std.text { endsWith, eq, startsWith }
+
+/// One contract found in a unit.
+pub struct WovenContract {
+  /// The function, or `Interface$method` for a contract on an interface method.
+  pub name: u32,
+  pub line: u32,
+  pub col: u32,
+  /// Every instance of a generic function has a contract of its own, and without one nothing is
+  /// proved. See `Unit.genericContracts`.
+  pub generic: bool,
+}
+
+/// A clause by token index: its word, its braces and, for `ensures .Ok(n)`, the pattern between.
+struct Clause {
+  kind: ClauseKind,
+  word: usize,
+  open: usize,
+  close: usize,
+  /// Whether it is the first behind the header of a `while let`.
+  isLet: bool,
+}
+
+struct Header {
+  fnAt: usize,
+  /// The parentheses of the parameter list.
+  open: usize,
+  close: usize,
+  isVoid: bool,
+  /// The error and service rows of an effect function.
+  rows: usize,
+  rowsEnd: usize,
+  /// Its clauses.
+  first: usize,
+  last: usize,
+}
+
+enum BlockKind : u8 { Group, Other, Do, Impl, Interface, Function }
+
+struct Block {
+  kind: BlockKind,
+  generic: bool,
+  /// Why its functions cannot have contracts, or empty.
+  refusal: str<'static>,
+  /// Token index of an interface's name.
+  name: usize,
+  /// The tokens of the interface in `impl Interface for T`, empty for the methods of the type itself.
+  path: [2]usize,
+  /// The first of `contracts` that belongs behind this block.
+  contracts: usize,
+  /// Where the block starts in `out`.
+  start: usize,
+}
+
+struct Words {
+  receiver: u32,
+  selfType: u32,
+  old: u32,
+  result: u32,
+}
+
+const NONE: usize = ~0usize
+
+/// A block about which nothing is known yet.
+fn plainBlock(kind: BlockKind) -> Block {
+  return Block {
+    .kind = kind, .generic = false, .refusal = "", .name = 0, .path = { 0, 0 }, .contracts = NONE, .start = 0
+  }
+}
+
+fn opens(kind: u8) -> bool {
+  return kind == Tok.TK_LPAREN || kind == Tok.TK_LBRACKET || kind == Tok.TK_LBRACE
+}
+
+fn closes(kind: u8) -> bool {
+  return kind == Tok.TK_RPAREN || kind == Tok.TK_RBRACKET || kind == Tok.TK_RBRACE
+}
+
+fn angleStep(kind: u8) -> i32 {
+  if (kind == Tok.TK_LT) { return 1 }
+  if (kind == Tok.TK_GT) { return -1 }
+  return kind == Tok.TK_RSHIFT ? -2 : 0
+}
+
+owned struct Weaver<'a> {
+  alloc: AllocRef,
+  text: &'a [u8],
+  tokens: Vec<PpToken>,
+  locs: Vec<LineCol>,
+  out: Vec<PpToken>,
+  outLocs: Vec<LineCol>,
+  idents: &'a mut IdentTable,
+  unit: &'a mut PreprocessedUnit,
+  words: Words,
+  clauses: Vec<Clause>,
+  blocks: Vec<Block>,
+  /// Open parentheses, as indices into `tokens` and `out`.
+  parens: Vec<[2]usize>,
+  lastParens: [2]usize,
+  /// Where the `while` of the last `while let` is in `out`.
+  letLoop: usize,
+  /// The closing braces of the `while let` bodies that need an end, the innermost last.
+  letEnds: Vec<usize>,
+  /// The header being read, `NONE` outside one, and how many parentheses surround it.
+  fnAt: usize,
+  fnParens: usize,
+  /// The contract of that header by index into `contracts`, or `NONE`.
+  fnContract: usize,
+  /// What the last `impl` or `interface` said, until its brace opens.
+  pending: Option<Block>,
+  contracts: Vec<Header>,
+  /// Where the last `do` block ended in `out`.
+  doEnd: usize,
+  /// A `do` without braces came by, so a later `while` of this block may end it.
+  bareDo: bool,
+  found: Vec<WovenContract>,
+}
+
+impl<'a> Weaver<'a> {
+  fn kindAt(self: &Self, i: usize) -> u8 {
+    return i < self.tokens.len() ? self.tokens.asSlice()[i].kind : Tok.TK_EOF
+  }
+
+  fn spelling(self: &Self, i: usize) -> &[u8] {
+    if (self.kindAt(i) != Tok.TK_IDENT) { return "" }
+    return self.idents.spelling(self.tokens.asSlice()[i].ident)
+  }
+
+  // Whether token `i` is what a single dot selects. The two dots of a range select nothing.
+  fn isSelected(self: &Self, i: usize) -> bool {
+    return i > 0 && self.kindAt(i - 1) == Tok.TK_DOT && (i == 1 || self.kindAt(i - 2) != Tok.TK_DOT)
+  }
+
+  fn isWord(self: &Self, i: usize, word: u32) -> bool {
+    return self.kindAt(i) == Tok.TK_IDENT && self.tokens.asSlice()[i].ident == word && !self.isSelected(i)
+  }
+
+  fn report(self: &mut Self, code: u16, at: usize, message: str, severity: u8) -> Result<bool, AllocError> {
+    const where = self.locs.asSlice()[at]
+    return TS.addSilkLexDiag(&mut self.unit.diagnostics, &mut self.unit.diagStrings, &mut self.unit.errorCount,
+      code, Loc.GRP_NONE, severity, @cast<u32>(at), where.line, where.col, message)
+  }
+
+  fn fail(self: &mut Self, code: u16, at: usize, message: str) -> Result<bool, AllocError> {
+    return self.report(code, at, message, Loc.SEV_ERROR)
+  }
+
+  // -------------------------------------------------------------------------
+  // Output
+  // -------------------------------------------------------------------------
+  fn copy(self: &mut Self, i: usize) -> Result<bool, AllocError> {
+    try self.out.push(self.tokens.asSlice()[i])
+    return self.outLocs.push(self.locs.asSlice()[i])
+  }
+
+  fn copyRange(self: &mut Self, start: usize, end: usize) -> Result<bool, AllocError> {
+    try self.out.pushSlice(self.tokens.asSlice()[start..end])
+    return self.outLocs.pushSlice(self.locs.asSlice()[start..end])
+  }
+
+  /// A new token at the position and with the width of token `at`.
+  fn punct(self: &mut Self, kind: u8, at: usize) -> Result<bool, AllocError> {
+    return self.put(kind, Ident.NONE, at)
+  }
+
+  fn word(self: &mut Self, text: &[u8], at: usize) -> Result<bool, AllocError> {
+    const ident = try self.idents.intern(text)
+    return self.put(Tok.TK_IDENT, ident, at)
+  }
+
+  fn put(self: &mut Self, kind: u8, ident: u32, at: usize) -> Result<bool, AllocError> {
+    const origin = self.tokens.asSlice()[at]
+    try self.out.push(PpToken {
+      .kind = kind, .flags = Tok.FLAG_SPACE, .pad = 0, .ident = ident, .textStart = origin.textStart, .textLen = origin.textLen,
+    })
+    return self.outLocs.push(self.locs.asSlice()[at])
+  }
+
+  /// Statements made here can share a line. The parser takes a semicolon in column 0 for a line break.
+  fn endStatement(self: &mut Self) -> Result<bool, AllocError> {
+    const last = self.outLocs.asSlice()[self.outLocs.len() - 1]
+    try self.out.push(PpToken {
+      .kind = Tok.TK_SEMI, .flags = Tok.FLAG_NONE, .pad = 0, .ident = Ident.NONE, .textStart = 0, .textLen = 0,
+    })
+    return self.outLocs.push(LineCol { .line = last.line, .col = 0 })
+  }
+
+  fn numbered(self: &mut Self, prefix: str, number: usize, at: usize) -> Result<bool, AllocError> {
+    var name = try ByteBuf.fromStr(self.alloc, prefix)
+    try name.pushU64(@cast<u64>(number))
+    return self.word(name.asBytes(), at)
+  }
+
+  // -------------------------------------------------------------------------
+  // Clauses
+  // -------------------------------------------------------------------------
+  /// Resolves the clauses of the text to tokens. Both start from the same bytes.
+  fn locateClauses(self: &mut Self, source: &[u8]) -> Result<bool, AllocError> {
+    var scanner = ClauseScanner.new(source)
+    var i: usize = 0
+    while let .Some(clause) = scanner.next() {
+      while (i < self.tokens.len() && @cast<usize>(self.tokens.asSlice()[i].textStart) < clause.start) { i += 1 }
+      const word = i
+      while (i < self.tokens.len() && @cast<usize>(self.tokens.asSlice()[i].textStart) < clause.end - 1) { i += 1 }
+      const tokens = self.tokens.asSlice()
+      const known = tokens.len
+      if (word >= tokens.len || @cast<usize>(tokens[word].textStart) != clause.start || self.kindAt(i) != Tok.TK_RBRACE) {
+        // Only an unterminated literal or comment can hide a clause from the lexer.
+        try self.fail(TS.DIAG_CONTRACT_MISPLACED, word < known ? word : known - 1, "contract clause is not closed")
+        return .Ok(false)
+      }
+      var open = word + 1
+      if (tokens[open].kind == Tok.TK_DOT) {
+        open += 2
+        if (tokens[open].kind == Tok.TK_LPAREN) { open = self.matching(open) + 1 }
+      }
+      try self.clauses.push(Clause { .kind = clause.kind, .word = word, .open = open, .close = i, .isLet = clause.isLet })
+    }
+    return .Ok(true)
+  }
+
+  /// The token that closes the group opened at `open`.
+  fn matching(self: &Self, open: usize) -> usize {
+    const tokens = self.tokens.asSlice()
+    var depth: usize = 0
+    for (var i = open; i < tokens.len; i++) {
+      if (opens(tokens[i].kind)) { depth += 1 }
+      else if (closes(tokens[i].kind)) {
+        depth -= 1
+        if (depth == 0) { return i }
+      }
+    }
+    return tokens.len
+  }
+
+  /// Past the `<...>` that opens at `at`.
+  fn pastAngles(self: &Self, at: usize) -> usize {
+    var depth: i32 = 0
+    for (var i = at; i < self.tokens.len(); i++) {
+      depth += angleStep(self.kindAt(i))
+      if (depth <= 0) { return i + 1 }
+    }
+    return self.tokens.len()
+  }
+
+  /// Whether `<...>` at `at` declares a type parameter. Lifetimes alone do not make a function generic.
+  fn hasTypeParameters(self: &Self, at: usize) -> bool {
+    if (self.kindAt(at) != Tok.TK_LT) { return false }
+    const end = self.pastAngles(at)
+    for (var i = at; i < end; i++) { if (self.kindAt(i) == Tok.TK_IDENT) { return true } }
+    return false
+  }
+
+  fn isOldCall(self: &Self, i: usize) -> bool {
+    return self.isWord(i, self.words.old) && self.kindAt(i + 1) == Tok.TK_LPAREN
+  }
+
+  /// Whether the `|` or `||` at `i` starts a closure, and is not an operator.
+  fn startsClosure(self: &Self, i: usize) -> bool {
+    if (self.kindAt(i) != Tok.TK_PIPE && self.kindAt(i) != Tok.TK_PIPE_PIPE) { return false }
+    const before = self.kindAt(i - 1)
+    if (before != Tok.TK_IDENT) { return before != Tok.TK_PP_NUMBER && !closes(before) }
+    const word = self.spelling(i - 1)
+    return !self.isSelected(i - 1) && (eq(word, "move") || eq(word, "mut") || eq(word, "send") || eq(word, "return") || eq(word, "else"))
+  }
+
+  /// The end of the body in braces of the closure that starts at `i`, or `i` if it has none.
+  fn closureEnd(self: &Self, i: usize, limit: usize) -> usize {
+    var at = i + 1
+    if (self.kindAt(i) == Tok.TK_PIPE) {
+      while (at < limit && self.kindAt(at) != Tok.TK_PIPE) { at += 1 }
+      at += 1
+    }
+    if (self.kindAt(at) == Tok.TK_ARROW) {
+      while (at < limit && self.kindAt(at) != Tok.TK_LBRACE) {
+        if (self.kindAt(at) == Tok.TK_COMMA || closes(self.kindAt(at))) { return i }
+        at = opens(self.kindAt(at)) ? self.matching(at) + 1 : at + 1
+      }
+    }
+    return at < limit && self.kindAt(at) == Tok.TK_LBRACE ? self.matching(at) : i
+  }
+
+  /// Rejects what would let a clause skip its own check.
+  fn checkClause(self: &mut Self, clause: Clause) -> Result<bool, AllocError> {
+    // A `return` before this place only leaves a closure.
+    var closure: usize = 0
+    for (var i = clause.open + 1; i < clause.close; i++) {
+      if (self.startsClosure(i)) {
+        const end = self.closureEnd(i, clause.close)
+        if (end > closure && end != i) { closure = end }
+      }
+      if (self.kindAt(i) != Tok.TK_IDENT || self.isSelected(i)) { continue }
+      const word = self.spelling(i)
+      if (i < closure && eq(word, "return")) { continue }
+      if (eq(word, "return") || eq(word, "break") || eq(word, "continue") || eq(word, "goto")
+        || eq(word, "try") || eq(word, "run") || eq(word, "fail") || eq(word, "defer") || eq(word, "asm")) {
+        try self.fail(TS.DIAG_CONTRACT_EFFECT, i, "contract clause must not leave the clause")
+        return .Ok(false)
+      }
+      if (clause.kind != ClauseKind.Ensures && self.isOldCall(i)) {
+        try self.fail(TS.DIAG_CONTRACT_OLD_SCOPE, i, "'old' is only available in 'ensures'")
+        return .Ok(false)
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Whether the expression that starts at `at` may still go on at `place`: no comma or bracket in between ends it.
+  fn reaches(self: &Self, at: usize, place: usize) -> bool {
+    var i = at
+    while (i < place) {
+      const kind = self.kindAt(i)
+      if (kind == Tok.TK_COMMA || closes(kind)) { return false }
+      if (opens(kind)) {
+        i = self.matching(i)
+        // Whatever stands in a group belongs to the expression, commas too.
+        if (i >= place) { return true }
+      }
+      i += 1
+    }
+    return at <= place
+  }
+
+  /// Whether at `from`, `clause` has bound `name` itself: in its pattern, a match arm, a closure or a declaration.
+  /// What it binds from there to `to` does not count.
+  fn binds(self: &Self, clause: Clause, name: u32, from: usize, to: usize) -> bool {
+    if (name == self.words.result) { return true }
+    for (var i = clause.word + 1; i < clause.open; i++) { if (self.isWord(i, name)) { return true } }
+    for (var i = clause.open + 1; i < clause.close; i++) {
+      if (i == from) { i = to }
+      if (self.kindAt(i) == Tok.TK_EQ && self.kindAt(i + 1) == Tok.TK_GT) {
+        // Back over the pattern to the start of the arm. It may have a guard.
+        const isInArm = self.reaches(i + 2, from)
+        var k = i
+        while (k > clause.open + 1) {
+          k -= 1
+          const kind = self.kindAt(k)
+          if (closes(kind) && (k + 1 == i || kind != Tok.TK_RBRACE)) {
+            const end = k
+            k = self.openingOf(clause.open, end)
+            for (var inner = k; inner < end; inner++) { if (self.isWord(inner, name) && (isInArm || (k < from && from < i))) { return true } }
+          } else if (kind == Tok.TK_COMMA || kind == Tok.TK_LBRACE || kind == Tok.TK_RBRACE) {
+            break
+          } else if (self.isWord(k, name) && (isInArm || (k < from && from < i))) {
+            return true
+          }
+        }
+        continue
+      }
+      if (self.kindAt(i) == Tok.TK_PIPE) {
+        if (!self.startsClosure(i)) { continue }
+        var isNamed = false
+        i += 1
+        while (i < clause.close && self.kindAt(i) != Tok.TK_PIPE) {
+          if (self.isWord(i, name)) { isNamed = true }
+          i += 1
+        }
+        if (isNamed && self.reaches(i + 1, from)) { return true }
+        continue
+      }
+      const word = self.spelling(i)
+      if (eq(word, "let") || eq(word, "const") || eq(word, "var")) {
+        for (var k = i + 1; k < clause.close && self.kindAt(k) != Tok.TK_EQ; k++) { if (self.isWord(k, name)) { return true } }
+      } else if (self.isWord(i, name) && eq(self.spelling(i + 1), "in")) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// The token that opens the group closed at `close`, not before `limit`.
+  fn openingOf(self: &Self, limit: usize, close: usize) -> usize {
+    var depth: usize = 0
+    var i = close + 1
+    while (i > limit) {
+      i -= 1
+      if (closes(self.kindAt(i))) { depth += 1 }
+      else if (opens(self.kindAt(i))) {
+        depth -= 1
+        if (depth == 0) { return i }
+      }
+    }
+    return limit
+  }
+
+  /// `const old$N = @verifyOld(e)` for every `old(e)` of the clause.
+  fn hoistOld(self: &mut Self, clause: Clause, count: &mut usize) -> Result<bool, AllocError> {
+    var i = clause.open + 1
+    while (i < clause.close) {
+      if (!self.isOldCall(i)) {
+        i += 1
+        continue
+      }
+      const end = self.matching(i + 1)
+      for (var k = i + 2; k < end; k++) {
+        if (self.isOldCall(k)) {
+          return self.fail(TS.DIAG_CONTRACT_OLD_SCOPE, k, "'old' cannot be nested")
+        }
+        if (self.kindAt(k) == Tok.TK_IDENT && !self.isSelected(k) && self.binds(clause, self.tokens.asSlice()[k].ident, i + 1, end)) {
+          return self.fail(TS.DIAG_CONTRACT_OLD_SCOPE, k, "'old' cannot use a name that only exists after the call")
+        }
+      }
+      try self.word("const", i)
+      try self.numbered("old$", *count, i)
+      *count += 1
+      try self.punct(Tok.TK_EQ, i)
+      try self.punct(TS.TK_SILK_AT, i)
+      try self.word("verifyOld", i)
+      try self.copyRange(i + 1, end + 1)
+      try self.endStatement()
+      i = end + 1
+    }
+    return .Ok(true)
+  }
+
+  /// Whether the token at `at` names something that the pattern of `clause` binds.
+  fn isPayload(self: &Self, clause: Clause, at: usize) -> bool {
+    // `_` binds nothing.
+    if (self.kindAt(at) != Tok.TK_IDENT || self.isSelected(at) || eq(self.spelling(at), "_")) { return false }
+    const name = self.tokens.asSlice()[at].ident
+    for (var i = clause.word + 1; i < clause.open; i++) {
+      if (self.isWord(i, name)) { return true }
+    }
+    return false
+  }
+
+  /// `@verify*(expression)`, with every `old(e)` replaced by its hoisted value.
+  fn marker(self: &mut Self, clause: Clause, count: &mut usize) -> Result<bool, AllocError> {
+    const pattern = clause.open != clause.word + 1
+    if (pattern) {
+      // match &result { .Ok(n) => @verifyEnsures(expression), _ => true }, where `n` in the expression is `(*n)`.
+      // By value, the first clause would move the payload.
+      try self.word("match", clause.word)
+      try self.punct(Tok.TK_AMP, clause.word)
+      try self.word("result", clause.word)
+      try self.punct(Tok.TK_LBRACE, clause.word)
+      try self.copyRange(clause.word + 1, clause.open)
+      try self.arrow(clause.word)
+    }
+    try self.punct(TS.TK_SILK_AT, clause.word)
+    try self.word(match clause.kind {
+      .Requires => "verifyRequires",
+      .Ensures => "verifyEnsures",
+      .Invariant => "verifyInvariant",
+      .Decreases => "verifyDecreases",
+    }, clause.word)
+    try self.punct(Tok.TK_LPAREN, clause.word)
+    var i = clause.open + 1
+    while (i < clause.close) {
+      if (clause.kind == ClauseKind.Ensures && self.isOldCall(i)) {
+        try self.numbered("old$", *count, i)
+        *count += 1
+        i = self.matching(i + 1) + 1
+      } else if (self.isPayload(clause, i)) {
+        try self.punct(Tok.TK_LPAREN, i)
+        try self.punct(Tok.TK_STAR, i)
+        try self.copy(i)
+        try self.punct(Tok.TK_RPAREN, i)
+        i += 1
+      } else {
+        try self.copy(i)
+        i += 1
+      }
+    }
+    try self.punct(Tok.TK_RPAREN, clause.word)
+    if (pattern) {
+      try self.punct(Tok.TK_COMMA, clause.word)
+      try self.word("_", clause.word)
+      try self.arrow(clause.word)
+      try self.word("true", clause.word)
+      try self.punct(Tok.TK_RBRACE, clause.word)
+    }
+    return .Ok(true)
+  }
+
+  fn arrow(self: &mut Self, at: usize) -> Result<bool, AllocError> {
+    try self.punct(Tok.TK_EQ, at)
+    return self.punct(Tok.TK_GT, at)
+  }
+
+  // -------------------------------------------------------------------------
+  // Loops
+  // -------------------------------------------------------------------------
+  /// Reports clauses that no loop takes. Gives false for those.
+  fn checkLoop(self: &mut Self, first: usize, last: usize) -> Result<bool, AllocError> {
+    var measures: usize = 0
+    for (var c = first; c <= last; c++) {
+      const clause = self.clauses.asSlice()[c]
+      if (clause.kind == ClauseKind.Requires || clause.kind == ClauseKind.Ensures) {
+        try self.fail(TS.DIAG_CONTRACT_MISPLACED, clause.word, "a loop takes 'invariant' and 'decreases'")
+        return .Ok(false)
+      }
+      if (clause.kind == ClauseKind.Decreases) { measures += 1 }
+      if (measures > 1) {
+        try self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, clause.word, "a loop takes one 'decreases'")
+        return .Ok(false)
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// The clauses of a loop as one condition.
+  fn loopMarkers(self: &mut Self, first: usize, last: usize) -> Result<bool, AllocError> {
+    const word = self.clauses.asSlice()[first].word
+    var olds: usize = 0
+    for (var c = first; c <= last; c++) {
+      // No `&&`: a condition that is computed as a value, as in a closure, would branch around the rest.
+      if (c != first) { try self.punct(Tok.TK_AMP, word) }
+      const clause = self.clauses.asSlice()[c]
+      try self.marker(clause, &mut olds)
+    }
+    return .Ok(true)
+  }
+
+  /// Splits a `while let` whose header is in `out`. `walk` ends it behind the body.
+  fn weaveLet(self: &mut Self, first: usize, last: usize) -> Result<bool, AllocError> {
+    if (!try self.checkLoop(first, last)) { return .Ok(true) }
+    const word = self.clauses.asSlice()[first].word
+    const start = self.letLoop + 1
+    var header = Vec<PpToken>.new(self.alloc)
+    var headerLocs = Vec<LineCol>.new(self.alloc)
+    try header.pushSlice(self.out.asSlice()[start..])
+    try headerLocs.pushSlice(self.outLocs.asSlice()[start..])
+    self.out.truncate(start)
+    self.outLocs.truncate(start)
+    try self.punct(Tok.TK_LPAREN, word)
+    try self.loopMarkers(first, last)
+    try self.punct(Tok.TK_RPAREN, word)
+    try self.punct(Tok.TK_LBRACE, word)
+    try self.word("if", word)
+    try self.out.pushSlice(header.asSlice())
+    try self.outLocs.pushSlice(headerLocs.asSlice())
+    return self.letEnds.push(self.matching(self.clauses.asSlice()[last].close + 1))
+  }
+
+  fn endLet(self: &mut Self, at: usize) -> Result<bool, AllocError> {
+    _ = self.letEnds.pop()
+    try self.word("else", at)
+    try self.punct(Tok.TK_LBRACE, at)
+    try self.word("break", at)
+    try self.endStatement()
+    try self.punct(Tok.TK_RBRACE, at)
+    return self.punct(Tok.TK_RBRACE, at)
+  }
+
+  /// Puts the clauses in front of the condition in parentheses, which is already in `out`.
+  fn weaveLoop(self: &mut Self, first: usize, last: usize) -> Result<bool, AllocError> {
+    const keyword = self.lastParens[0] - 1
+    const word = self.clauses.asSlice()[first].word
+    const isFor = eq(self.spelling(keyword), "for")
+    if (isFor && keyword > 0 && (eq(self.spelling(keyword - 1), "static") || eq(self.spelling(keyword - 1), "comptime"))) {
+      return self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, word, "a 'static for' has no iterations to prove")
+    }
+    if (!isFor && (self.bareDo || self.doEnd == self.lastParens[1] - 1)) {
+      return self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, word, "'do while' loops cannot carry contracts yet")
+    }
+    if (!try self.checkLoop(first, last)) { return .Ok(true) }
+    // Everything after the opening parenthesis, up to and including the closing one.
+    const start = self.lastParens[1] + 1
+    var tail = Vec<PpToken>.new(self.alloc)
+    var tailLocs = Vec<LineCol>.new(self.alloc)
+    try tail.pushSlice(self.out.asSlice()[start..])
+    try tailLocs.pushSlice(self.outLocs.asSlice()[start..])
+    var from: usize = 0
+    var to = tail.len() - 1
+    if (isFor) {
+      var depth: usize = 0
+      var separators: usize = 0
+      for (var i: usize = 0; i + 1 < tail.len(); i++) {
+        const kind = tail.asSlice()[i].kind
+        if (opens(kind)) { depth += 1 }
+        else if (closes(kind)) { depth -= 1 }
+        else if (kind == Tok.TK_SEMI && depth == 0) {
+          if (separators == 0) { from = i + 1 } else { to = i }
+          separators += 1
+        }
+      }
+      if (separators != 2) {
+        return self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, word, "only 'while' and 'for (init; condition; step)' loops can carry contracts")
+      }
+    }
+    self.out.truncate(start + from)
+    self.outLocs.truncate(start + from)
+    try self.loopMarkers(first, last)
+    if (from != to) {
+      try self.punct(Tok.TK_AMP_AMP, word)
+      try self.punct(Tok.TK_LPAREN, word)
+      try self.out.pushSlice(tail.asSlice()[from..to])
+      try self.outLocs.pushSlice(tailLocs.asSlice()[from..to])
+      try self.punct(Tok.TK_RPAREN, word)
+    }
+    try self.out.pushSlice(tail.asSlice()[to..])
+    return self.outLocs.pushSlice(tailLocs.asSlice()[to..])
+  }
+
+  // -------------------------------------------------------------------------
+  // Functions
+  // -------------------------------------------------------------------------
+  fn hasModifier(self: &Self, fnAt: usize, modifier: str) -> bool {
+    var i = fnAt
+    while (i > 0 && self.kindAt(i - 1) == Tok.TK_IDENT) {
+      i -= 1
+      if (eq(self.spelling(i), modifier)) { return true }
+      if (!isSilkKeyword(self.spelling(i))) { return false }
+    }
+    return false
+  }
+
+  /// Reads the header that the clauses close. The contract itself follows the function's body.
+  fn beginFunction(self: &mut Self, first: usize, last: usize) -> Result<bool, AllocError> {
+    const fnAt = self.fnAt
+    const word = self.clauses.asSlice()[first].word
+    for (var c = first; c <= last; c++) {
+      const clause = self.clauses.asSlice()[c]
+      if (clause.kind == ClauseKind.Invariant || clause.kind == ClauseKind.Decreases) {
+        return self.fail(TS.DIAG_CONTRACT_MISPLACED, clause.word, "a function takes 'requires' and 'ensures'")
+      }
+    }
+    const typed = fnAt + 2
+    const open = self.kindAt(typed) == Tok.TK_LT ? self.pastAngles(typed) : typed
+    const close = self.kindAt(open) == Tok.TK_LPAREN ? self.matching(open) : word
+    if (close >= word) {
+      return self.fail(TS.DIAG_CONTRACT_MISPLACED, word, "contract clause does not follow a function header")
+    }
+    // The return type runs to the rows of an effect function or to the first clause.
+    const effect = self.hasModifier(fnAt, "effect")
+    var rows = word
+    var depth: usize = 0
+    for (var i = close + 1; i < word; i++) {
+      const kind = self.kindAt(i)
+      if (opens(kind)) { depth += 1 }
+      else if (closes(kind)) { depth -= 1 }
+      else if (depth == 0 && effect && (kind == Tok.TK_BANG || kind == Tok.TK_QUESTION)) {
+        rows = i
+        break
+      }
+    }
+    const isVoid = close + 1 == rows || (rows == close + 3 && (eq(self.spelling(close + 2), "void") || eq(self.spelling(close + 2), "never")))
+    const header = Header {
+      .fnAt = fnAt, .open = open, .close = close, .isVoid = isVoid, .rows = rows, .rowsEnd = word, .first = first, .last = last,
+    }
+    const refusal = self.owner().refusal
+    if (refusal.len != 0) { return self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, word, refusal) }
+    const inInterface = self.innermost() == BlockKind.Interface
+    if (!inInterface && (self.kindAt(self.clauses.asSlice()[last].close + 1) != Tok.TK_LBRACE || self.hasModifier(fnAt, "extern"))) {
+      return self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, word, "a contract belongs on the definition of a function, and nothing can be proved without a body")
+    }
+    if (inInterface) { self.fnAt = NONE } else { self.fnContract = self.contracts.len() }
+    return self.contracts.push(header)
+  }
+
+  /// Whether an interface declared anywhere in the file has the name at `at`.
+  fn isInterface(self: &Self, at: usize) -> bool {
+    for (var i: usize = 1; i < self.tokens.len(); i++) {
+      if (self.kindAt(i) == Tok.TK_IDENT && self.tokens.asSlice()[i].ident == self.tokens.asSlice()[at].ident
+        && eq(self.spelling(i - 1), "interface")) { return true }
+    }
+    return false
+  }
+
+  fn innermost(self: &Self) -> BlockKind {
+    return self.blocks.isEmpty() ? BlockKind.Other : self.blocks.asSlice()[self.blocks.len() - 1].kind
+  }
+
+  /// The tokens before the `for` of the `impl` whose name starts at `at`, or none.
+  fn interfacePath(self: &Self, at: usize) -> [2]usize {
+    var end = at
+    while (self.kindAt(end) == Tok.TK_IDENT && self.kindAt(end + 1) == Tok.TK_DOT) { end += 2 }
+    end += 1
+    return [2]usize { at, eq(self.spelling(end), "for") ? end : at }
+  }
+
+  /// The names of the parameters, by token index. Reports one that cannot be passed on, or that hides
+  /// what the call starts with, which is at `calleeAt`.
+  fn parameters(self: &mut Self, header: &Header, calleeAt: usize, names: &mut Vec<usize>) -> Result<bool, AllocError> {
+    var angles: i32 = 0
+    var depth: usize = 0
+    var starts = true
+    for (var i = header.open + 1; i < header.close; i++) {
+      if (starts) {
+        starts = false
+        var k = i
+        while (self.kindAt(k) == Tok.TK_IDENT && self.kindAt(k + 1) == Tok.TK_IDENT) { k += 1 }
+        const next = self.kindAt(k + 1)
+        if (self.kindAt(k) != Tok.TK_IDENT || (next != Tok.TK_COLON && next != Tok.TK_COMMA && next != Tok.TK_RPAREN)) {
+          try self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, i, "a function with a contract needs a name for every parameter")
+          return .Ok(false)
+        }
+        if (self.isWord(k, self.words.result)) {
+          try self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, k, "'result' names the returned value in a contract, so no parameter can use it")
+          return .Ok(false)
+        }
+        if (calleeAt != NONE && self.tokens.asSlice()[k].ident == self.tokens.asSlice()[calleeAt].ident) {
+          try self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, k, "a parameter hides the function or interface of the same name, so the contract cannot call it")
+          return .Ok(false)
+        }
+        try names.push(k)
+      }
+      const kind = self.kindAt(i)
+      angles += angleStep(kind)
+      if (opens(kind)) { depth += 1 }
+      else if (closes(kind)) { depth -= 1 }
+      else if (kind == Tok.TK_COMMA && depth == 0 && angles <= 0) { starts = i + 1 < header.close }
+    }
+    return .Ok(true)
+  }
+
+  /// Copies header tokens. In an interface, `Self` becomes the `dyn` type that the calls go through.
+  fn copyHeader(self: &mut Self, start: usize, end: usize, names: &[usize], owner: &Block) -> Result<bool, AllocError> {
+    var next: usize = 0
+    for (var i = start; i < end; i++) {
+      if (next < names.len && i == names[next]) {
+        if (eq(self.spelling(i), "_")) { try self.numbered("arg$", next, i) } else { try self.copy(i) }
+        next += 1
+      } else if (owner.kind == BlockKind.Interface && self.isWord(i, self.words.selfType)) {
+        try self.word("dyn", i)
+        const interface_ = self.tokens.asSlice()[owner.name].ident
+        try self.put(Tok.TK_IDENT, interface_, i)
+      } else {
+        try self.copy(i)
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// `<T, U>` for the type parameters that open at `open`. The compiler infers lifetimes, and with a
+  /// row among the parameters it has to infer them all.
+  fn typeArguments(self: &mut Self, open: usize, at: usize) -> Result<bool, AllocError> {
+    const before = self.out.len()
+    try self.punct(Tok.TK_LT, at)
+    var depth: i32 = 1
+    var starts = true
+    for (var i = open + 1; depth > 0; i++) {
+      const kind = self.kindAt(i)
+      if (starts && (kind == Tok.TK_BANG || kind == Tok.TK_QUESTION)) {
+        self.out.truncate(before)
+        self.outLocs.truncate(before)
+        return .Ok(true)
+      }
+      if (starts && kind == Tok.TK_IDENT) {
+        if (self.out.len() != before + 1) { try self.punct(Tok.TK_COMMA, at) }
+        const ident = self.tokens.asSlice()[i].ident
+        try self.put(Tok.TK_IDENT, ident, at)
+        starts = false
+      }
+      depth += angleStep(kind)
+      if (kind == Tok.TK_COMMA && depth == 1) { starts = true }
+    }
+    return self.punct(Tok.TK_GT, at)
+  }
+
+  fn usesResult(self: &Self, header: &Header) -> bool {
+    for (var c = header.first; c <= header.last; c++) {
+      const clause = self.clauses.asSlice()[c]
+      if (clause.kind != ClauseKind.Ensures) { continue }
+      if (clause.open != clause.word + 1) { return true }
+      for (var i = clause.open; i < clause.close; i++) { if (self.isWord(i, self.words.result)) { return true } }
+    }
+    return false
+  }
+
+  /// Whether the interface that starts at `start` in `out` has a `dyn` type: only its receivers say `Self`.
+  fn hasDyn(self: &Self, start: usize) -> bool {
+    const tokens = self.out.asSlice()
+    var named = false
+    var receiver = false
+    for (var i = start; i < tokens.len; i++) {
+      const token = tokens[i]
+      if (token.kind == Tok.TK_IDENT) {
+        if (token.ident == self.words.selfType && !receiver) { return false }
+        if (eq(self.idents.spelling(token.ident), "fn") && tokens[i + 1].kind == Tok.TK_IDENT) { named = true }
+      } else if (token.kind == Tok.TK_LPAREN && named) {
+        named = false
+        receiver = true
+      } else if (token.kind == Tok.TK_COMMA || token.kind == Tok.TK_RPAREN) {
+        receiver = false
+      }
+    }
+    return true
+  }
+
+  /// Writes the contract of `header`, whose function lives in `owner`.
+  fn writeContract(self: &mut Self, header: &Header, owner: &Block) -> Result<bool, AllocError> {
+    const nameAt = header.fnAt + 1
+    const isMethod = owner.kind == BlockKind.Impl || owner.kind == BlockKind.Interface
+    var name = ByteBuf.new(self.alloc)
+    if (owner.kind == BlockKind.Interface) {
+      try name.pushBytes(self.spelling(owner.name))
+      try name.push('$')
+    }
+    try name.pushBytes(self.spelling(nameAt))
+    const typed = self.hasTypeParameters(nameAt + 1)
+    const where = self.locs.asSlice()[nameAt]
+    try self.found.push(WovenContract {
+      .name = try self.idents.intern(name.asBytes()), .line = where.line, .col = where.col, .generic = owner.generic || typed,
+    })
+    var names = Vec<usize>.new(self.alloc)
+    const byPath = owner.path[0] != owner.path[1]
+    if (!try self.parameters(header, byPath ? owner.path[0] : isMethod ? NONE : nameAt, &mut names)) { return .Ok(false) }
+    if (!isMethod && self.isWord(nameAt, self.words.result) && self.usesResult(header)) {
+      return self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, nameAt, "'result' names the returned value in a contract, so the function cannot use it")
+    }
+    if (owner.kind == BlockKind.Interface && self.kindAt(header.open + 3) == Tok.TK_STAR) {
+      return self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, header.open + 3, "a contract of an interface method needs a receiver '&Self' or '&mut Self'")
+    }
+    try name.pushStr(CONTRACT_SUFFIX)
+
+    const effect = self.hasModifier(header.fnAt, "effect")
+    if (self.hasModifier(header.fnAt, "unsafe")) { try self.word("unsafe", header.fnAt) }
+    if (effect) { try self.word("effect", header.fnAt) }
+    try self.copy(header.fnAt)
+    try self.word(name.asBytes(), nameAt)
+    try self.copyHeader(nameAt + 1, header.close + 1, names.asSlice(), owner)
+    if (effect) {
+      try self.punct(Tok.TK_ARROW, header.close)
+      try self.word("void", header.close)
+      try self.copyHeader(header.rows, header.rowsEnd, names.asSlice()[..0], owner)
+    }
+    const bodyAt = header.rowsEnd - 1
+    try self.punct(Tok.TK_LBRACE, bodyAt)
+
+    var olds: usize = 0
+    for (var c = header.first; c <= header.last; c++) {
+      const clause = self.clauses.asSlice()[c]
+      if (clause.kind != ClauseKind.Requires) { continue }
+      try self.marker(clause, &mut olds)
+      try self.endStatement()
+    }
+    for (var c = header.first; c <= header.last; c++) {
+      const clause = self.clauses.asSlice()[c]
+      if (clause.kind == ClauseKind.Ensures) { try self.hoistOld(clause, &mut olds) }
+    }
+
+    if (!header.isVoid) {
+      if (self.usesResult(header)) {
+        try self.word("const", nameAt)
+        try self.word("result", nameAt)
+      } else {
+        try self.word("_", nameAt)
+      }
+      try self.punct(Tok.TK_EQ, nameAt)
+    }
+    if (effect) { try self.word("run", nameAt) }
+    var argument: usize = 0
+    if (isMethod) {
+      // `self.name` could be a field, or a method of the type itself or of another interface.
+      if (byPath) {
+        try self.copyRange(owner.path[0], owner.path[1])
+      } else if (owner.kind == BlockKind.Interface) {
+        try self.word("self", nameAt)
+        argument = 1
+      } else {
+        try self.word("Self", nameAt)
+      }
+      try self.punct(Tok.TK_DOT, nameAt)
+    }
+    try self.copy(nameAt)
+    if (typed) { try self.typeArguments(nameAt + 1, nameAt) }
+    try self.punct(Tok.TK_LPAREN, nameAt)
+    const firstArgument = argument
+    while (argument < names.len()) {
+      if (argument != firstArgument) { try self.punct(Tok.TK_COMMA, nameAt) }
+      const at = names.asSlice()[argument]
+      const ident = self.tokens.asSlice()[at].ident
+      if (eq(self.spelling(at), "_")) { try self.numbered("arg$", argument, nameAt) }
+      else { try self.put(Tok.TK_IDENT, ident, nameAt) }
+      argument += 1
+    }
+    try self.punct(Tok.TK_RPAREN, nameAt)
+    try self.endStatement()
+
+    olds = 0
+    for (var c = header.first; c <= header.last; c++) {
+      const clause = self.clauses.asSlice()[c]
+      if (clause.kind != ClauseKind.Ensures) { continue }
+      try self.marker(clause, &mut olds)
+      try self.endStatement()
+    }
+    const end = self.clauses.asSlice()[header.last].close
+    return self.punct(Tok.TK_RBRACE, end)
+  }
+
+  // -------------------------------------------------------------------------
+  // The walk over the unit
+  // -------------------------------------------------------------------------
+  /// Consumes the run of clauses that starts at `first`. Returns the first clause after it.
+  fn clauseRun(self: &mut Self, first: usize) -> Result<usize, AllocError> {
+    const clauses = self.clauses.asSlice()
+    var last = first
+    while (last + 1 < clauses.len && clauses[last + 1].word == clauses[last].close + 1) { last += 1 }
+    const word = clauses[first].word
+    var fine = true
+    for (var c = first; c <= last; c++) {
+      const clause = self.clauses.asSlice()[c]
+      if (!try self.checkClause(clause)) { fine = false }
+    }
+    if (!fine) { return .Ok(last + 1) }
+    if (self.clauses.asSlice()[first].isLet) {
+      try self.weaveLet(first, last)
+      return .Ok(last + 1)
+    }
+    const loops = self.kindAt(word - 1) == Tok.TK_RPAREN && self.lastParens[0] > 0
+      && (eq(self.spelling(self.lastParens[0] - 1), "while") || eq(self.spelling(self.lastParens[0] - 1), "for"))
+    if (loops) {
+      try self.weaveLoop(first, last)
+    } else if (self.fnAt != NONE) {
+      try self.beginFunction(first, last)
+    } else {
+      try self.fail(TS.DIAG_CONTRACT_MISPLACED, word, "contract clause does not belong to a function or loop header")
+    }
+    return .Ok(last + 1)
+  }
+
+  /// The block that an `impl` at `i` opens.
+  fn implBlock(self: &Self, i: usize) -> Block {
+    const target = self.kindAt(i + 1) == Tok.TK_LT ? self.pastAngles(i + 1) : i + 1
+    var block = plainBlock(BlockKind.Impl)
+    block.generic = self.hasTypeParameters(i + 1)
+    block.path = self.interfacePath(target)
+    if (eq(self.spelling(target), "Drop") && eq(self.spelling(target + 1), "for")) {
+      block.refusal = "'drop' cannot have a contract, because no code calls it by name"
+    } else if (self.kindAt(target + 1) == Tok.TK_LBRACE && self.isInterface(target)) {
+      block.refusal = "a default method takes its contract from the interface"
+    }
+    return block
+  }
+
+  /// What the functions here belong to. A `static if` can stand between a method and its `impl`.
+  fn owner(self: &Self) -> Block {
+    for (var i = self.blocks.len(); i > 0; i--) {
+      const block = self.blocks.asSlice()[i - 1]
+      if (block.kind != BlockKind.Other) { return block }
+    }
+    return plainBlock(BlockKind.Other)
+  }
+
+  fn enterBlock(self: &mut Self, i: usize) -> Result<bool, AllocError> {
+    var block = plainBlock(BlockKind.Other)
+    if (i > 0 && (self.kindAt(i - 1) == Tok.TK_DOT || (self.fnAt != NONE && self.parens.len() > self.fnParens))) {
+      block.kind = BlockKind.Group
+    } else if (self.fnAt != NONE) {
+      block.kind = BlockKind.Function
+      block.contracts = self.fnContract
+      self.fnAt = NONE
+      self.fnContract = NONE
+    } else if let .Some(header) = replace(&mut self.pending, .None) {
+      block = header
+      block.contracts = self.contracts.len()
+      block.start = self.out.len()
+    } else if (i > 0 && eq(self.spelling(i - 1), "do")) {
+      block.kind = BlockKind.Do
+    }
+    return self.blocks.push(block)
+  }
+
+  fn leaveBlock(self: &mut Self) -> Result<bool, AllocError> {
+    const block = match self.blocks.pop() {
+      .Some(value) => value,
+      .None => { return .Ok(true) },
+    }
+    if (block.kind == BlockKind.Group) { return .Ok(true) }
+    self.fnAt = NONE
+    self.bareDo = false
+    if (block.kind == BlockKind.Do) { self.doEnd = self.out.len() }
+    if (block.kind == BlockKind.Function && block.contracts != NONE) {
+      const owner = self.owner()
+      const header = self.contracts.asSlice()[block.contracts]
+      try self.writeContract(&header, &owner)
+      self.contracts.truncate(block.contracts)
+    } else if (block.kind == BlockKind.Interface && block.contracts < self.contracts.len()) {
+      if (!self.hasDyn(block.start)) {
+        const word = self.clauses.asSlice()[self.contracts.asSlice()[block.contracts].first].word
+        try self.fail(TS.DIAG_CONTRACT_UNSUPPORTED, word, "no method of this interface can have a contract, because it uses 'Self' outside a receiver and so has no 'dyn' type")
+        self.contracts.truncate(block.contracts)
+      }
+      for (var c = block.contracts; c < self.contracts.len(); c++) {
+        const header = self.contracts.asSlice()[c]
+        try self.writeContract(&header, &block)
+      }
+      self.contracts.truncate(block.contracts)
+    }
+    return .Ok(true)
+  }
+
+  fn walk(self: &mut Self) -> Result<bool, AllocError> {
+    var clause: usize = 0
+    var i: usize = 0
+    while (i < self.tokens.len()) {
+      if (clause < self.clauses.len() && self.clauses.asSlice()[clause].word == i) {
+        const after = try self.clauseRun(clause)
+        i = self.clauses.asSlice()[after - 1].close + 1
+        clause = after
+        continue
+      }
+      const kind = self.kindAt(i)
+      if (kind == Tok.TK_IDENT && !self.isSelected(i)) {
+        const named = self.kindAt(i + 1) == Tok.TK_IDENT
+        const word = self.spelling(i)
+        if (word.len == 2 && eq(word, "fn")) {
+          if (named) {
+            self.fnAt = i
+            self.fnParens = self.parens.len()
+          }
+        } else if (named && eq(word, "while") && eq(self.spelling(i + 1), "let")) {
+          self.letLoop = self.out.len()
+        } else if (eq(word, "do")) {
+          if (self.kindAt(i + 1) != Tok.TK_LBRACE) { self.bareDo = true }
+        } else if (eq(word, "impl")) {
+          self.fnAt = NONE
+          self.pending = .Some(self.implBlock(i))
+        } else if (named && eq(word, "interface")) {
+          self.fnAt = NONE
+          var block = plainBlock(BlockKind.Interface)
+          block.name = i + 1
+          self.pending = .Some(block)
+        }
+      } else if (kind == Tok.TK_LPAREN) {
+        try self.parens.push([2]usize { i, self.out.len() })
+      } else if (kind == Tok.TK_RPAREN) {
+        if let .Some(opened) = self.parens.pop() { self.lastParens = opened }
+      } else if (kind == Tok.TK_LBRACE) {
+        try self.enterBlock(i)
+      }
+      try self.copy(i)
+      if (kind == Tok.TK_RBRACE) {
+        try self.leaveBlock()
+        const ends = self.letEnds.asSlice()
+        if (ends.len != 0 && ends[ends.len - 1] == i) { try self.endLet(i) }
+      }
+      i += 1
+    }
+    return .Ok(true)
+  }
+
+  /// Rejects names that would let a source file speak for the weaver.
+  fn checkNames(self: &mut Self) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < self.tokens.len(); i++) {
+      const token = self.tokens.asSlice()[i]
+      var reserved = false
+      if (token.kind == Tok.TK_IDENT) {
+        const name = self.idents.spelling(token.ident)
+        reserved = endsWith(name, CONTRACT_SUFFIX) || startsWith(name, "old$") || startsWith(name, "arg$")
+        || startsWith(name, "__silk_verify") || (i > 0 && self.kindAt(i - 1) == TS.TK_SILK_AT && startsWith(name, "verify"))
+      } else if (token.kind == Tok.TK_STRING && i > 1 && self.kindAt(i - 1) == Tok.TK_LPAREN && startsWith(self.spelling(i - 2), "asm")) {
+        const chunk = self.text[@cast<usize>(token.textStart)..][..@cast<usize>(token.textLen)]
+        reserved = startsWith(chunk, "\"__silk_verify") || endsWith(chunk, "$contract\"")
+      }
+      if (reserved) { try self.fail(TS.DIAG_CONTRACT_RESERVED, i, "name is reserved for contracts") }
+    }
+    return .Ok(true)
+  }
+}
+
+/// Weaves the contracts of the freshly lexed `unit`, whose text is `source`. Only verify builds do
+/// this: ordinary ones never see a clause. Errors join the unit's own diagnostics. `hasClauses` is
+/// false when the text is known to have none.
+pub fn weave(
+  a: AllocRef,
+  source: &[u8],
+  unit: &mut PreprocessedUnit,
+  chunks: &mut ChunkPool,
+  idents: &mut IdentTable,
+  hasClauses: bool,
+) -> Result<Vec<WovenContract>, AllocError> {
+  const chunkId = @cast<usize>(unit.chunks.asSlice()[0])
+  const chunk = &mut chunks.chunks.asMutSlice()[chunkId]
+  const words = Words {
+    .receiver = try idents.intern("self"), .selfType = try idents.intern("Self"),
+    .old = try idents.intern("old"), .result = try idents.intern("result"),
+  }
+  const count = chunk.tokens.len()
+  var weaver = Weaver {
+    .alloc = a,
+    .text = source,
+    .tokens = replace(&mut chunk.tokens, Vec<PpToken>.new(a)),
+    .locs = replace(&mut chunk.locs, Vec<LineCol>.new(a)),
+    .out = Vec<PpToken>.new(a),
+    .outLocs = Vec<LineCol>.new(a),
+    .idents = idents,
+    .unit = unit,
+    .words = words,
+    .clauses = Vec<Clause>.new(a),
+    .blocks = Vec<Block>.new(a),
+    .parens = Vec<[2]usize>.new(a),
+    .lastParens = { 0, 0 },
+    .letLoop = 0,
+    .letEnds = Vec<usize>.new(a),
+    .fnAt = NONE,
+    .fnParens = 0,
+    .fnContract = NONE,
+    .pending = .None,
+    .contracts = Vec<Header>.new(a),
+    .doEnd = NONE,
+    .bareDo = false,
+    .found = Vec<WovenContract>.new(a),
+  }
+  try weaver.checkNames()
+  if (hasClauses && count != 0 && try weaver.locateClauses(source) && !weaver.clauses.isEmpty()) {
+    try weaver.out.reserve(count + count / 4)
+    try weaver.outLocs.reserve(count + count / 4)
+    try weaver.walk()
+    swap(&mut weaver.tokens, &mut weaver.out)
+    swap(&mut weaver.locs, &mut weaver.outLocs)
+  }
+  weaver.unit.totalTokens = @cast<u64>(weaver.tokens.len())
+  swap(&mut chunk.tokens, &mut weaver.tokens)
+  swap(&mut chunk.locs, &mut weaver.locs)
+  return .Ok(replace(&mut weaver.found, Vec<WovenContract>.new(a)))
+}

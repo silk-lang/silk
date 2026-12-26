@@ -1,0 +1,1410 @@
+//! Answers whether boolean terms can hold together (`lang.verify.solver`).
+//!
+//! A question goes through steps of growing cost, and most end early:
+//!
+//! 1. The values that answered an earlier question may answer this one.
+//! 2. What the terms say about each other is put to use: an equality replaces a variable, and a condition
+//!    that is known is known everywhere.
+//! 3. `Reasoner` looks for a contradiction over whole words.
+//! 4. Shifts by an unknown amount, masks made from an unknown power of two, and values that a condition
+//!    chooses, above all in products and remainders, are hard for both `Reasoner` and the SAT solver, but easy
+//!    once the amount, the power or the condition is known. There are few such values, so each one is tried.
+//! 5. The rest becomes a circuit for the SAT solver.
+//!
+//! Most facts have nothing to do with most questions. So steps 2 and 3 are tried on the few terms nearest to the
+//! question first, then all steps on those tied to it by variables, and only then on everything.
+//!
+//! `Unsat` rests on these steps: what cannot hold together cannot hold with more terms either. `Sat` rests on nothing but evaluation: every term is evaluated under the
+//! values found before the answer is given. A question is answered from scratch, so whether it can be refuted
+//! within the budget does not depend on what was asked before.
+import lang.verify.blast { Circuit }
+import lang.verify.reason { Cuts, Reasoner }
+import lang.verify.term { Evaluation, FALSE, NONE, Node, TRUE, TermMap, Terms, arityOf, onesOf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import lang.verify.reason { Outcome }
+import lang.verify.sat { Verdict }
+test import std.random.seeded { Generator }
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+// A question about a path gets this part of the budget.
+const ASIDE: u64 = 4
+/// The defaults for `Solver.budget` and `Solver.allowance`. A propagation takes less than 0.1 us. Of the
+/// questions that end at all, most take below 5000 and few above 50000.
+pub const DEFAULT_BUDGET: u64 = 600000
+pub const DEFAULT_ALLOWANCE: u64 = 800000
+
+// Replacing terms shows new equalities. This many rounds are made for them.
+const MOST_ROUNDS: u32 = 6
+// `Reasoner` proves most of what it can within few cases, so it gets few at first. If the SAT solver does
+// not end soon either, it gets many.
+const FEW_CASES: u32 = 24
+const MANY_CASES: u32 = 400
+const FEW_PROPAGATIONS: u64 = 12000
+// For a question in which large products and quotients may be anything.
+const LOOSE_PROPAGATIONS: u64 = 4000
+const MOST_LARGE: usize = 32
+// What a question may use when the allowance is gone.
+const LEAST_BUDGET: u64 = 4000
+// How many terms are looked at to rule out that a variable is replaced by a term that contains it.
+const MOST_VISITS: u32 = 400
+// How many terms are tried before all that have to do with the question. `Reasoner` has room for about as many.
+const NEAR_TERMS: usize = 20
+// Terms further from the question than this many shared variables are not told apart.
+const MOST_DISTANCE: u32 = 6
+// All work is counted in propagations of the SAT solver. `LOOKS` variables are looked up in the time of one, and
+// one term or one variable of a circuit takes as long to build as `BUILDING` of them.
+const LOOKS: usize = 8
+const BUILDING: u64 = 4
+
+// Numbers above this are too many to try each.
+const MOST_VALUES: u32 = 64
+// Rewritten terms that trying each number may take. One takes about as long as a propagation.
+const MOST_TRIED_TERMS: u64 = 20000
+
+pub enum Answer { Unsat, Sat, Unknown }
+
+/// How many questions were settled by each step.
+pub struct Counts {
+  pub trivial: u64,
+  pub recalled: u64,
+  pub rewritten: u64,
+  pub reasoned: u64,
+  pub solved: u64,
+  /// Values found for a question that did not satisfy it. This is an error in the solver. The answer to such
+  /// a question is `Unknown`.
+  pub mismatched: u64,
+}
+
+// What came of one try. `Open` says nothing.
+enum Step { Unsat, Sat, Unknown, Open }
+
+struct Value {
+  variable: u32,
+  value: u128,
+}
+
+// The variables of a term, as a part of `Solver._variables`.
+struct Span {
+  start: usize,
+  count: usize,
+}
+
+// A term with few values: the numbers below `count`, or 0 and the powers of two below `2^(count - 1)`.
+struct Narrow {
+  term: u32,
+  count: u32,
+  isPower: bool,
+}
+
+struct Binding {
+  variable: u32,
+  term: u32,
+}
+
+pub owned struct Solver {
+  /// How much work the SAT solver may do for one question, and all steps together since `reset`, in propagations.
+  /// Past that the answer is `Unknown`. When the allowance is gone, each question still gets a little.
+  pub budget: u64,
+  pub allowance: u64,
+  /// Whether the next question is only about a path. Without an answer the proof goes on, so it gets less, and
+  /// all of these together leave half of the allowance.
+  pub isAside: bool,
+  _spent: u64,
+  pub counts: Counts,
+  _facts: Vec<u32>,
+  _isContradictory: bool,
+  _model: Evaluation,
+  // The values behind the last `Sat`.
+  _last: TermMap<Value>,
+  _spans: TermMap<Span>,
+  // The variables that stand for large products, and those products in the goals at hand.
+  _numbers: TermMap<u32>,
+  _large: Vec<u32>,
+  _variables: Vec<u32>,
+  // All terms of the question, those that matter most first.
+  _asked: Vec<u32>,
+  _waiting: Vec<u32>,
+  // Whether the SAT solver was needed for this question, and whether `Reasoner` was.
+  _isSolved: bool,
+  _isReasoned: bool,
+  // The terms to satisfy, without duplicates and top-level conjunctions.
+  _goals: Vec<u32>,
+  _kept: Vec<u32>,
+  // The goals before one of a few numbers was tried.
+  _before: Vec<u32>,
+  // What terms are known to equal.
+  _known: TermMap<u32>,
+  // What terms became in this round.
+  _rewritten: TermMap<u32>,
+  // Variables that were replaced, in order.
+  _bindings: Vec<Binding>,
+  _stack: Vec<u32>,
+  _visited: TermMap<bool>,
+  // The greatest value that a goal of the form `term < number` allows.
+  _limits: TermMap<u128>,
+  // Whether what was learned in this round changed the goals.
+  _hasLearned: bool,
+  // The variables of the terms taken in so far.
+  _reached: TermMap<bool>,
+  _reasoner: Reasoner,
+  _circuit: Circuit,
+}
+
+fn bitsOf(value: u128) -> u32 { return value == 0 ? 0 : 128 - @cast<u32>(@clz(value)) }
+
+fn isPartOfVariable(terms: &Terms, t: u32) -> bool {
+  var n = terms.node(t)
+  while (n.op == .Zext || n.op == .Extract) { n = terms.node(n.a) }
+  return n.op == .Variable
+}
+
+// 0 for a goal that compares a plain part of a variable with a constant, 1 with another such part, else 2.
+fn rankOf(terms: &Terms, goal: u32) -> u32 {
+  var n = terms.node(goal)
+  if (n.op == .Not) { n = terms.node(n.a) }
+  if (n.op != .Eq && n.op != .Ult && n.op != .Slt) { return isPartOfVariable(terms, goal) ? 0 : 2 }
+  if (!isPartOfVariable(terms, n.a)) { return 2 }
+  return terms.isConst(n.b) ? 0 : isPartOfVariable(terms, n.b) ? 1 : 2
+}
+
+/// The term of the operation of `n` for other operands.
+pub fn remake(terms: &mut Terms, n: &Node, x: u32, y: u32, z: u32) -> Result<u32, AllocError> {
+  const w = @cast<u32>(n.width)
+  return match n.op {
+    .Constant | .Variable => .Ok(x),
+    .Not => terms.not(x),
+    .And => terms.and(x, y),
+    .Or => terms.or(x, y),
+    .Xor => terms.xor(x, y),
+    .Add => terms.add(x, y),
+    .Sub => terms.sub(x, y),
+    .Mul => terms.mul(x, y),
+    .Udiv => terms.udiv(x, y),
+    .Urem => terms.urem(x, y),
+    .Shl => terms.shl(x, y),
+    .Lshr => terms.lshr(x, y),
+    .Ashr => terms.ashr(x, y),
+    .Eq => terms.eq(x, y),
+    .Ult => terms.ult(x, y),
+    .Slt => terms.slt(x, y),
+    .Ite => terms.ite(x, y, z),
+    .Extract => terms.extract(x, n.b, w),
+    .Concat => terms.concat(x, y),
+    .Zext => terms.zext(x, w),
+    .Sext => terms.sext(x, w),
+    .Popcount => terms.popcount(x),
+    .Clz => terms.clz(x),
+    .Ctz => terms.ctz(x),
+  }
+}
+
+impl Solver {
+  pub fn new(a: AllocRef) -> Self {
+    return Solver {
+      .budget = DEFAULT_BUDGET, .allowance = DEFAULT_ALLOWANCE, .isAside = false, ._spent = 0,
+      .counts = Counts {
+        .trivial = 0, .recalled = 0, .rewritten = 0, .reasoned = 0, .solved = 0, .mismatched = 0
+      },
+      ._facts = Vec<u32>.new(a), ._isContradictory = false, ._model = Evaluation.new(a), ._last = TermMap<Value>.new(a), ._spans = TermMap<Span>.new(a), ._numbers = TermMap<u32>.new(a), ._large = Vec<u32>.new(a), ._variables = Vec<u32>.new(a), ._asked = Vec<u32>.new(a), ._waiting = Vec<u32>.new(a), ._isSolved = false, ._isReasoned = false, ._goals = Vec<u32>.new(a), ._kept = Vec<u32>.new(a), ._before = Vec<u32>.new(a),
+      ._known = TermMap<u32>.new(a), ._rewritten = TermMap<u32>.new(a), ._bindings = Vec<Binding>.new(a),
+      ._stack = Vec<u32>.new(a), ._visited = TermMap<bool>.new(a), ._limits = TermMap<u128>.new(a), ._hasLearned = false, ._reached = TermMap<bool>.new(a), ._reasoner = Reasoner.new(a), ._circuit = Circuit.new(a),
+    }
+  }
+
+  /// Forgets the facts and the model. Needed whenever the terms are cleared.
+  pub fn reset(self: &mut Self) {
+    self._spent = 0
+    self._facts.clear()
+    self._isContradictory = false
+    self._model.reset()
+    self._last.reset()
+    self._spans.reset()
+    self._numbers.reset()
+    self._variables.clear()
+  }
+
+  /// Adds a fact that holds in every later question.
+  pub fn assume(self: &mut Self, terms: &Terms, t: u32) -> Result<bool, AllocError> {
+    if (t == FALSE) { self._isContradictory = true }
+    return t == TRUE ? .Ok(true) : self._facts.push(t)
+  }
+
+  /// The facts assumed since the last `reset`.
+  pub fn facts(self: &Self) -> &[u32] { return self._facts.asSlice() }
+
+  /// Whether the allowance is spent so far that every other question remains open.
+  pub fn isExhausted(self: &Self) -> bool { return self._spent / 2 > self.most() }
+
+  /// Whether all facts and all of `extra` can be true at once. What matters most is best given first: terms
+  /// are taken in by how closely they are tied to `extra[0]`.
+  pub fn check(self: &mut Self, terms: &mut Terms, extra: &[u32]) -> Result<Answer, AllocError> {
+    var isFalse = self._isContradictory
+    for (var i = 0usize; i < extra.len; i++) { isFalse = isFalse || extra[i] == FALSE }
+    if (isFalse) {
+      self.counts.trivial++
+      return .Ok(.Unsat)
+    }
+    // By now, even reading the questions takes too long.
+    if (self.isExhausted()) { return .Ok(.Unknown) }
+    self._asked.clear()
+    try self._asked.pushSlice(extra)
+    try self._asked.pushSlice(self._facts.asSlice())
+    const all = self._asked.len()
+    self._spent += all / LOOKS
+    if (try self.isSatisfied(terms, 0, all)) {
+      self.counts.recalled++
+      return .Ok(.Sat)
+    }
+    const known = terms.count()
+    const tied = try self.arrange(terms)
+    if (self.isExhausted()) { return .Ok(.Unknown) }
+    const sizes = [3]usize { tied < NEAR_TERMS ? tied : NEAR_TERMS, tied, all }
+    self._isSolved = false
+    self._isReasoned = false
+    var answer = Answer.Unknown
+    var size = 0usize
+    for (var i = 0usize; i < 3; i++) {
+      if (sizes[i] == size) { continue }
+      size = sizes[i]
+      const step = try self.decide(terms, size, size >= tied)
+      if (step == .Open) { continue }
+      if (step == .Unsat) { answer = .Unsat }
+      if (step != .Sat) { break }
+      try self.extendModel(terms, size)
+      if (!try self.isSatisfied(terms, size, all)) { continue }
+      // Some variables were set after terms had been evaluated. The answer rests on a fresh evaluation that
+      // begins with all values set.
+      try self.keepModel(terms)
+      try self.restoreModel(terms)
+      if (try self.isSatisfied(terms, 0, all)) { answer = .Sat } else { self.counts.mismatched++ }
+      break
+    }
+    self._spent += BUILDING * @cast<u64>(terms.count() - known)
+    if (self._isSolved) { self.counts.solved++ } else if (self._isReasoned) { self.counts.reasoned++ } else { self.counts.rewritten++ }
+    if (answer != .Sat) { try self.restoreModel(terms) }
+    return .Ok(answer)
+  }
+
+  /// The value of any term under the values behind the last `Sat`. Variables that no question depended on are 0.
+  pub fn valueOf(self: &mut Self, terms: &Terms, t: u32) -> Result<u128, AllocError> { return self._model.valueOf(terms, t) }
+
+  // What all questions together may use. Whoever raises the budget wants more of all.
+  fn most(self: &Self) -> u64 { return self.allowance < self.budget ? self.budget : self.allowance }
+
+  // Tries the first `size` terms of the question. For `Sat`, `_model` satisfies those.
+  fn decide(self: &mut Self, terms: &mut Terms, size: usize, maySolve: bool) -> Result<Step, AllocError> {
+    self._bindings.clear()
+    self._goals.clear()
+    try self._goals.pushSlice(self._asked.asSlice()[..size])
+    if (!try self.simplify(terms)) { return .Ok(.Unsat) }
+    self._isReasoned = true
+    try self.sortGoals(terms)
+    if (try self.refuteWith(terms, FEW_CASES, .Small)) { return .Ok(.Unsat) }
+    self._model.reset()
+    try self._reasoner.suggest(terms, &mut self._model)
+    try self.completeModel(terms)
+    if (try self.isSatisfied(terms, 0, size)) { return .Ok(.Sat) }
+    if (try self.refuteAgain(terms, FEW_CASES)) { return .Ok(.Unsat) }
+    if (!maySolve) { return .Ok(.Open) }
+    return try self.refuteEach(terms) ? .Ok(.Unsat) : self.solve(terms, size)
+  }
+
+  // Finds a term that the goals allow few values for, and that much depends on: how far something is shifted,
+  // a power of two, or else a condition that chooses a value, best an operand of a product or a remainder.
+  fn findNarrow(self: &mut Self, terms: &Terms) -> Result<Narrow, AllocError> {
+    const goals = self._goals.asSlice()
+    self._limits.reset()
+    for (var i = 0usize; i < goals.len; i++) {
+      const n = terms.node(goals[i])
+      if (n.op == .Ult && terms.isConst(n.b) && terms.constValue(n.b) != 0) {
+        const most = terms.constValue(n.b) - 1
+        const at = self._limits.find(n.a)
+        if (at == NONE) { try self._limits.add(n.a, most) } else if (most < *self._limits.at(at)) { *self._limits.atMut(at) = most }
+      }
+      // `x & (x - 1)` is 0.
+      if (n.op != .Eq || !terms.isConst(n.b) || terms.constValue(n.b) != 0 || terms.opOf(n.a) != .And) { continue }
+      const both = terms.node(n.a)
+      for (var side = 0u32; side < 2; side++) {
+        const x = side == 0 ? both.a : both.b
+        const below = terms.node(side == 0 ? both.b : both.a)
+        const w = terms.widthOf(x)
+        const isBelow = below.op == .Add && below.a == x && terms.isConst(below.b) && terms.constValue(below.b) == onesOf(w)
+        if (isBelow && w <= MOST_VALUES) { return .Ok(Narrow { .term = x, .count = w + 1, .isPower = true }) }
+      }
+    }
+    var condition = NONE
+    self._visited.reset()
+    self._stack.clear()
+    try self._stack.pushSlice(goals)
+    while let .Some(t) = self._stack.pop() {
+      if (self._visited.find(t) != NONE) { continue }
+      try self._visited.add(t, true)
+      const n = terms.node(t)
+      if (n.op == .Mul || n.op == .Udiv || n.op == .Urem) {
+        const operand = terms.node(terms.opOf(n.a) == .Ite ? n.a : n.b)
+        if (operand.op == .Ite) { condition = operand.a }
+      } else if (n.op == .Ite && condition == NONE) {
+        condition = n.a
+      }
+      if (n.op == .Shl || n.op == .Lshr || n.op == .Ashr) {
+        var by = n.b
+        while (true) {
+          const amount = terms.node(by)
+          if (amount.op == .Zext) { by = amount.a }
+          else if ((amount.op == .Sub || amount.op == .Add) && terms.isConst(amount.a)) { by = amount.b }
+          else if ((amount.op == .Sub || amount.op == .Add) && terms.isConst(amount.b)) { by = amount.a }
+          else { break }
+        }
+        const limit = self._limits.find(by)
+        const shown = terms.mostOf(by, 3)
+        const most = limit != NONE && *self._limits.at(limit) < shown ? *self._limits.at(limit) : shown
+        if (!terms.isConst(by) && most < @cast<u128>(MOST_VALUES)) {
+          return .Ok(Narrow { .term = by, .count = @cast<u32>(most) + 1, .isPower = false })
+        }
+      }
+      try self.pushOperands(terms, t)
+    }
+    self.countVisits()
+    return .Ok(Narrow { .term = condition, .count = 2, .isPower = false })
+  }
+
+  // Whether the reasoner shows that the goals contradict each other.
+  fn refute(self: &mut Self, terms: &Terms, mostCases: u32) -> Result<bool, AllocError> {
+    return try self.refuteWith(terms, mostCases, .Small) ? .Ok(true) : self.refuteAgain(terms, mostCases)
+  }
+
+  // The same with the other cuts, after small ones left it open.
+  fn refuteAgain(self: &mut Self, terms: &Terms, mostCases: u32) -> Result<bool, AllocError> {
+    const isPlainWorth = self._reasoner.isWorth(.None)
+    if (self._reasoner.isWorth(.Wide) && try self.refuteWith(terms, mostCases, .Wide)) { return .Ok(true) }
+    return isPlainWorth ? self.refuteWith(terms, mostCases, .None) : .Ok(false)
+  }
+
+  fn refuteWith(self: &mut Self, terms: &Terms, mostCases: u32, cuts: Cuts) -> Result<bool, AllocError> {
+    const outcome = try self._reasoner.refute(terms, self._goals.asSlice(), mostCases, cuts)
+    self._spent += self._reasoner.work()
+    return .Ok(outcome == .Refuted)
+  }
+
+  // Counts the terms in `_visited` as work.
+  fn countVisits(self: &mut Self) { self._spent += self._visited.len() / LOOKS }
+
+  // Whether the goals fail for each value of a term that has few. The goals are left as they were.
+  fn refuteEach(self: &mut Self, terms: &mut Terms) -> Result<bool, AllocError> {
+    const narrow = try self.findNarrow(terms)
+    if (narrow.term == NONE) { return .Ok(false) }
+    const w = terms.widthOf(narrow.term)
+    const bindings = self._bindings.len()
+    self._before.clear()
+    try self._before.pushSlice(self._goals.asSlice())
+    var isRefuted = true
+    const start = self._spent
+    for (var i = 0u32; i < narrow.count && isRefuted; i++) {
+      const value: u128 = !narrow.isPower ? @cast<u128>(i) : i == 0 ? 0u128 : 1u128 << (i - 1)
+      const number = try terms.wide(w, value)
+      const isValue = try terms.eq(narrow.term, number)
+      try self._goals.push(isValue)
+      if (try self.simplify(terms)) {
+        try self.sortGoals(terms)
+        isRefuted = try self.refute(terms, FEW_CASES)
+      }
+      if (self._spent - start > MOST_TRIED_TERMS) { isRefuted = false }
+      self._bindings.truncate(bindings)
+      self._goals.clear()
+      try self._goals.pushSlice(self._before.asSlice())
+    }
+    return .Ok(isRefuted)
+  }
+
+  // Whether the model at hand makes the terms from `start` to `end` of the question true.
+  fn isSatisfied(self: &mut Self, terms: &Terms, start: usize, end: usize) -> Result<bool, AllocError> {
+    const before = self._model.work
+    var holds = true
+    for (var i = start; i < end && holds; i++) { holds = try self._model.valueOf(terms, *self._asked.at(i)) != 0 }
+    self._spent += (self._model.work - before) / LOOKS
+    return .Ok(holds)
+  }
+
+  // The variables of `t`.
+  fn spanOf(self: &mut Self, terms: &Terms, t: u32) -> Result<Span, AllocError> {
+    const at = self._spans.find(t)
+    if (at != NONE) { return .Ok(*self._spans.at(at)) }
+    const start = self._variables.len()
+    self._visited.reset()
+    self._stack.clear()
+    try self._stack.push(t)
+    while let .Some(next) = self._stack.pop() {
+      if (self._visited.find(next) != NONE) { continue }
+      try self._visited.add(next, true)
+      if (terms.isVariable(next)) { try self._variables.push(next) } else { try self.pushOperands(terms, next) }
+    }
+    self._spent += self._visited.len() / 4
+    const span = Span { .start = start, .count = self._variables.len() - start }
+    try self._spans.add(t, span)
+    return .Ok(span)
+  }
+
+  // Adds the variables of the terms from `start` to `end` of the question to `_reached`.
+  fn reach(self: &mut Self, terms: &Terms, start: usize, end: usize) -> Result<bool, AllocError> {
+    for (var i = start; i < end; i++) {
+      const t = *self._asked.at(i)
+      const span = try self.spanOf(terms, t)
+      for (var j = span.start; j < span.start + span.count; j++) {
+        const variable = *self._variables.at(j)
+        if (self._reached.find(variable) == NONE) { try self._reached.add(variable, true) }
+      }
+      self._spent += span.count / LOOKS
+    }
+    return .Ok(true)
+  }
+
+  // Orders the question by distance from its first term: terms that share a variable with it, then terms that
+  // share one with those. Gives how many are tied to it in this way. Stops halfway when all work is spent.
+  fn arrange(self: &mut Self, terms: &Terms) -> Result<usize, AllocError> {
+    self._reached.reset()
+    self._waiting.clear()
+    try self._waiting.pushSlice(self._asked.asSlice()[1..])
+    self._asked.truncate(1)
+    var done = 0usize
+    var looked = 0usize
+    for (var distance = 0u32; done < self._asked.len(); distance++) {
+      const end = self._asked.len()
+      try self.reach(terms, done, end)
+      done = end
+      var kept = 0usize
+      for (var i = 0usize; i < self._waiting.len(); i++) {
+        const t = *self._waiting.at(i)
+        const span = try self.spanOf(terms, t)
+        var isTied = distance == MOST_DISTANCE
+        var j = span.start
+        while (j < span.start + span.count && !isTied) {
+          isTied = self._reached.find(*self._variables.at(j)) != NONE
+          j++
+        }
+        looked += 1 + j - span.start
+        if (self.isExhausted()) { return .Ok(0) }
+        if (isTied) { try self._asked.push(t) } else {
+          self._waiting.asMutSlice()[kept] = t
+          kept++
+        }
+      }
+      self._waiting.truncate(kept)
+    }
+    self._spent += looked / LOOKS
+    const tied = self._asked.len()
+    try self._asked.pushSlice(self._waiting.asSlice())
+    return .Ok(tied)
+  }
+
+  // Gives the variables that are only in later terms than the first `size` the values of the last `Sat`.
+  fn extendModel(self: &mut Self, terms: &Terms, size: usize) -> Result<bool, AllocError> {
+    self._reached.reset()
+    try self.reach(terms, 0, size)
+    for (var i = 0u32; i < self._last.len(); i++) {
+      const known = *self._last.at(i)
+      if (self._reached.find(known.variable) == NONE) { try self._model.set(terms, known.variable, known.value) }
+    }
+    return .Ok(true)
+  }
+
+  // Keeps the values of all variables of the question.
+  fn keepModel(self: &mut Self, terms: &Terms) -> Result<bool, AllocError> {
+    self._reached.reset()
+    try self.reach(terms, 0, self._asked.len())
+    for (var i = 0usize; i < self._variables.len(); i++) {
+      const variable = *self._variables.at(i)
+      if (self._reached.find(variable) == NONE) { continue }
+      const value = try self._model.valueOf(terms, variable)
+      const at = self._last.find(variable)
+      if (at == NONE) { try self._last.add(variable, Value { .variable = variable, .value = value }) }
+      else { self._last.atMut(at).value = value }
+    }
+    return .Ok(true)
+  }
+
+  // Later questions are often like earlier ones, so the values found last are kept at hand.
+  fn restoreModel(self: &mut Self, terms: &Terms) -> Result<bool, AllocError> {
+    self._model.reset()
+    for (var i = 0u32; i < self._last.len(); i++) {
+      const known = *self._last.at(i)
+      try self._model.set(terms, known.variable, known.value)
+    }
+    return .Ok(true)
+  }
+
+  // Gives the variables that were replaced their values. A later replacement may be part of an earlier one.
+  fn completeModel(self: &mut Self, terms: &Terms) -> Result<bool, AllocError> {
+    for (var i = self._bindings.len(); i > 0; i--) {
+      const binding = *self._bindings.at(i - 1)
+      const value = try self._model.valueOf(terms, binding.term)
+      try self._model.set(terms, binding.variable, value)
+    }
+    return .Ok(true)
+  }
+
+  fn solve(self: &mut Self, terms: &mut Terms, size: usize) -> Result<Step, AllocError> {
+    self._isSolved = true
+    const allowance = self.isAside ? self.most() / 2 : self.most()
+    const left = self._spent < allowance ? allowance - self._spent : 0
+    const most = left < LEAST_BUDGET ? LEAST_BUDGET : left
+    const wanted = self.isAside ? self.budget / ASIDE : self.budget
+    const budget = wanted < most ? wanted : most
+    const step = try self.solveLoose(terms, size, budget)
+    if (step != .Open) { return .Ok(step) }
+    if (self._circuit.isFull()) {
+      self._model.reset()
+      return .Ok(.Unknown)
+    }
+    const few = budget < FEW_PROPAGATIONS ? budget : FEW_PROPAGATIONS
+    var verdict = try self._circuit.solve(few)
+    if (verdict == .Unknown && budget > few) {
+      if (try self.refute(terms, MANY_CASES)) { verdict = .Unsat }
+      else { verdict = try self._circuit.solve(budget - few) }
+    }
+    self._spent += self._circuit.sat.propagations
+    if (verdict == .Unsat) { return .Ok(.Unsat) }
+    if (verdict == .Unknown) {
+      self._model.reset()
+      return .Ok(.Unknown)
+    }
+    try self.takeModel(terms)
+    if (try self.isSatisfied(terms, 0, size)) { return .Ok(.Sat) }
+    self.counts.mismatched++
+    return .Ok(.Unknown)
+  }
+
+  // Many claims hold whatever a large product or quotient is, and its circuit takes more time than all the rest. So such
+  // products are taken for numbers of their own first, and quotients for any within their bounds. A contradiction is one
+  // for the true numbers, too. A model counts only if it satisfies the question itself. Leaves the circuit of all goals
+  // as they are for `Open`.
+  fn solveLoose(self: &mut Self, terms: &mut Terms, size: usize, budget: u64) -> Result<Step, AllocError> {
+    const bindings = self._bindings.len()
+    self._before.clear()
+    try self._before.pushSlice(self._goals.asSlice())
+    const isLoose = try self.loosen(terms)
+    var isRefuted = false
+    if (isLoose) {
+      isRefuted = !try self.simplify(terms)
+      if (!isRefuted) {
+        try self.sortGoals(terms)
+        isRefuted = try self.refute(terms, FEW_CASES)
+      }
+    }
+    if (isRefuted) { return .Ok(.Unsat) }
+    try self.buildCircuit(terms, budget, true)
+    if (!isLoose && !self._circuit.hasLoose) { return .Ok(.Open) }
+    const verdict: Verdict = self._circuit.isFull() ? .Unknown : try self._circuit.solve(LOOSE_PROPAGATIONS)
+    self._spent += self._circuit.sat.propagations
+    if (verdict == .Unsat) { return .Ok(.Unsat) }
+    if (verdict == .Sat) {
+      try self.takeModel(terms)
+      if (try self.isSatisfied(terms, 0, size)) { return .Ok(.Sat) }
+    }
+    self._bindings.truncate(bindings)
+    self._goals.clear()
+    try self._goals.pushSlice(self._before.asSlice())
+    try self.buildCircuit(terms, budget, false)
+    return .Ok(.Open)
+  }
+
+  // Replaces the large products in the goals by variables. The low bits of a product come from those of its factors
+  // alone, so one of factors that are the low bits of those of a wider product is the low bits of that product. Gives
+  // whether there were any.
+  fn loosen(self: &mut Self, terms: &mut Terms) -> Result<bool, AllocError> {
+    self._large.clear()
+    self._visited.reset()
+    self._stack.clear()
+    try self._stack.pushSlice(self._goals.asSlice())
+    while let .Some(t) = self._stack.pop() {
+      if (self._visited.find(t) != NONE) { continue }
+      try self._visited.add(t, true)
+      const n = terms.node(t)
+      if (n.op == .Mul && !terms.isConst(n.b) && !terms.isConst(n.a)) {
+        const bits = bitsOf(terms.mostOf(n.a, 3)) * bitsOf(terms.mostOf(n.b, 3))
+        if (bits > self._circuit.mostGates && self._large.len() < MOST_LARGE) { try self._large.push(t) }
+      }
+      try self.pushOperands(terms, t)
+    }
+    self.countVisits()
+    if (self._large.isEmpty()) { return .Ok(false) }
+    self._known.reset()
+    self._rewritten.reset()
+    for (var i = 0usize; i < self._large.len(); i++) {
+      const t = *self._large.at(i)
+      const wide = try self.wideFor(terms, t)
+      if (wide != t) {
+        const number = try self.numberFor(terms, wide)
+        const width = terms.widthOf(t)
+        const low = try terms.extract(number, 0, width)
+        try self._known.add(t, low)
+      } else {
+        const number = try self.numberFor(terms, t)
+        try self._known.add(t, number)
+      }
+    }
+    for (var i = 0usize; i < self._goals.len(); i++) {
+      const before = *self._goals.at(i)
+      const goal = try self.rewrite(terms, before)
+      self._goals.asMutSlice()[i] = goal
+    }
+    return .Ok(true)
+  }
+
+  // The widest of the large products whose low bits are the product `t`, or `t`.
+  fn wideFor(self: &mut Self, terms: &mut Terms, t: u32) -> Result<u32, AllocError> {
+    var widest = t
+    const n = terms.node(t)
+    const w = @cast<u32>(n.width)
+    for (var i = 0usize; i < self._large.len(); i++) {
+      const other = *self._large.at(i)
+      if (terms.widthOf(other) <= terms.widthOf(widest)) { continue }
+      const m = terms.node(other)
+      const x = try terms.extract(m.a, 0, w)
+      const y = try terms.extract(m.b, 0, w)
+      if ((x == n.a && y == n.b) || (x == n.b && y == n.a)) { widest = other }
+    }
+    return .Ok(widest)
+  }
+
+  // The variable that stands for the product `t`. The tag of a variable is the caller's, who looks at every term, so it
+  // is that of one of those in `t`.
+  fn numberFor(self: &mut Self, terms: &mut Terms, t: u32) -> Result<u32, AllocError> {
+    const known = self._numbers.find(t)
+    if (known != NONE) { return .Ok(*self._numbers.at(known)) }
+    const span = try self.spanOf(terms, t)
+    const number = try terms.variable(terms.widthOf(t), terms.variableTag(*self._variables.at(span.start)))
+    try self._numbers.add(t, number)
+    return .Ok(number)
+  }
+
+  fn buildCircuit(self: &mut Self, terms: &Terms, budget: u64, isLoose: bool) -> Result<bool, AllocError> {
+    try self._circuit.reset()
+    self._circuit.isLoose = isLoose
+    self._circuit.most = budget / BUILDING
+    for (var i = 0usize; i < self._goals.len() && !self._circuit.isFull(); i++) { try self._circuit.require(terms, *self._goals.at(i)) }
+    self._spent += BUILDING * @cast<u64>(self._circuit.sat.variables())
+    return .Ok(true)
+  }
+
+  // Sets the variables of the question to the values that the circuit found.
+  fn takeModel(self: &mut Self, terms: &Terms) -> Result<bool, AllocError> {
+    self._model.reset()
+    self._visited.reset()
+    self._stack.clear()
+    try self._stack.pushSlice(self._goals.asSlice())
+    while let .Some(t) = self._stack.pop() {
+      if (self._visited.find(t) != NONE) { continue }
+      try self._visited.add(t, true)
+      if (terms.isVariable(t)) { try self._model.set(terms, t, self._circuit.valueOf(terms, t)) }
+      else { try self.pushOperands(terms, t) }
+    }
+    return self.completeModel(terms)
+  }
+
+  // Puts plain comparisons with constants first. What is known sooner makes the rest smaller, both for
+  // `Reasoner` and for the circuit.
+  fn sortGoals(self: &mut Self, terms: &Terms) -> Result<bool, AllocError> {
+    self._kept.clear()
+    for (var rank = 0u32; rank < 3; rank++) {
+      for (var i = 0usize; i < self._goals.len(); i++) {
+        const goal = *self._goals.at(i)
+        if (rankOf(terms, goal) == rank) { try self._kept.push(goal) }
+      }
+    }
+    self._goals.clear()
+    return self._goals.pushSlice(self._kept.asSlice())
+  }
+
+  fn pushOperands(self: &mut Self, terms: &Terms, t: u32) -> Result<bool, AllocError> {
+    const n = terms.node(t)
+    const arity = arityOf(n.op)
+    if (arity > 0) { try self._stack.push(n.a) }
+    if (arity > 1) { try self._stack.push(n.b) }
+    if (arity > 2) { try self._stack.push(n.c) }
+    return .Ok(true)
+  }
+
+  // Rewrites the goals by what they say about each other. Gives false when they contradict.
+  fn simplify(self: &mut Self, terms: &mut Terms) -> Result<bool, AllocError> {
+    for (var round = 0u32; round < MOST_ROUNDS; round++) {
+      const first = self._bindings.len()
+      self._hasLearned = false
+      if (!try self.learn(terms)) { return .Ok(false) }
+      self._rewritten.reset()
+      var hasChanged = false
+      for (var i = 0usize; i < self._goals.len(); i++) {
+        const goal = *self._goals.at(i)
+        const next = try self.rewriteGoal(terms, goal)
+        if (next == FALSE) { return .Ok(false) }
+        self._goals.asMutSlice()[i] = next
+        hasChanged = hasChanged || next != goal
+      }
+      self._spent += 1 + self._rewritten.len()
+      // Then no variable that was replaced is left, except those that later rounds replace.
+      for (var i = first; i < self._bindings.len(); i++) {
+        const term = self._bindings.at(i).term
+        const next = try self.rewrite(terms, term)
+        self._bindings.asMutSlice()[i].term = next
+      }
+      if ((!hasChanged && !self._hasLearned) || self.isExhausted()) { break }
+    }
+    return .Ok(true)
+  }
+
+  // Collects what the goals say into `_known`, and drops those that a replacement makes true. Gives false
+  // when two contradict.
+  fn learn(self: &mut Self, terms: &mut Terms) -> Result<bool, AllocError> {
+    self._known.reset()
+    self._kept.clear()
+    for (var i = 0usize; i < self._goals.len(); i++) {
+      var goal = *self._goals.at(i)
+      // A part can be shared many times over, so each is taken apart once.
+      while (terms.opOf(goal) == .And) {
+        const at = self._known.find(goal)
+        if (at != NONE) {
+          goal = *self._known.at(at)
+          break
+        }
+        try self._known.add(goal, TRUE)
+        const n = terms.node(goal)
+        goal = n.a
+        try self._goals.push(n.b)
+      }
+      if (goal == TRUE) { continue }
+      if (goal == FALSE) { return .Ok(false) }
+      const isNegated = terms.opOf(goal) == .Not
+      const atom = isNegated ? terms.node(goal).a : goal
+      const value = isNegated ? FALSE : TRUE
+      const at = self._known.find(atom)
+      if (at != NONE) {
+        if (*self._known.at(at) == value) { continue }
+        // Something other than a constant is no contradiction yet.
+        if (terms.isConst(*self._known.at(at))) { return .Ok(false) }
+        try self._kept.push(goal)
+        continue
+      }
+      try self._known.add(atom, value)
+      if (isNegated && terms.opOf(atom) == .Ult) { try self.learnEqual(terms, atom) }
+      if (!try self.learnSign(terms, atom, !isNegated)) { return .Ok(false) }
+      if (terms.isVariable(atom)) {
+        try self._bindings.push(Binding { .variable = atom, .term = value })
+        continue
+      }
+      if (!isNegated && terms.opOf(atom) == .Eq) {
+        const n = terms.node(atom)
+        if (try self.replace(terms, n.b, n.a)) { continue }
+        if (terms.isConst(n.b)) {
+          const other = self._known.find(n.a)
+          if (other != NONE && terms.isConst(*self._known.at(other)) && *self._known.at(other) != n.b) { return .Ok(false) }
+          if (other == NONE && !terms.isVariable(n.a)) { try self._known.add(n.a, n.b) }
+        }
+        if (try self.replace(terms, n.a, n.b) || try self.replaceAddend(terms, n.a, n.b)) { continue }
+      }
+      try self._kept.push(goal)
+    }
+    self._spent += self._goals.len() / LOOKS
+    if (!try self.learnOrder(terms)) { return .Ok(false) }
+    self._goals.clear()
+    try self._goals.pushSlice(self._kept.asSlice())
+    return .Ok(true)
+  }
+
+  // What a signed comparison says about the signs: what is above a number that is not negative is not either, and
+  // what is below a negative one is negative. Between two numbers that are not negative it says the same as the
+  // unsigned one, which products and quotients know more about, so that takes its place, along with both signs: they
+  // may be known from this very comparison. Gives false for a contradiction.
+  fn learnOrder(self: &mut Self, terms: &mut Terms) -> Result<bool, AllocError> {
+    var hasNew = true
+    while (hasNew) {
+      hasNew = false
+      for (var i = 0usize; i < self._kept.len(); i++) {
+        const goal = *self._kept.at(i)
+        const isNegated = terms.opOf(goal) == .Not
+        const n = terms.node(isNegated ? terms.node(goal).a : goal)
+        if (n.op != .Slt) { continue }
+        const low = isNegated ? n.b : n.a
+        const high = isNegated ? n.a : n.b
+        const last = terms.widthOf(low) - 1
+        const lowSign = try terms.extract(low, last, 1)
+        const highSign = try terms.extract(high, last, 1)
+        const isLow = self.flagOf(terms, lowSign)
+        const isHigh = self.flagOf(terms, highSign)
+        if (isLow == FALSE && isHigh == TRUE) { return .Ok(false) }
+        if (isHigh == TRUE && isLow == NONE) {
+          try self._kept.push(lowSign)
+          hasNew = try self.note(terms, lowSign, TRUE) || hasNew
+        }
+        if (isLow != FALSE) { continue }
+        const isBelow = try terms.ult(n.a, n.b)
+        const order = isNegated ? try terms.not(isBelow) : isBelow
+        self._kept.asMutSlice()[i] = order
+        const isLowAbove = try terms.not(lowSign)
+        const isHighAbove = try terms.not(highSign)
+        if (isLowAbove != TRUE) { try self._kept.push(isLowAbove) }
+        if (isHighAbove != TRUE) { try self._kept.push(isHighAbove) }
+        hasNew = try self.note(terms, highSign, FALSE) || hasNew
+        self._hasLearned = true
+      }
+    }
+    return .Ok(true)
+  }
+
+  // What the boolean `t` is known to be: `TRUE`, `FALSE` or `NONE`.
+  fn flagOf(self: &Self, terms: &Terms, t: u32) -> u32 {
+    if (terms.isConst(t)) { return t }
+    const at = self._known.find(t)
+    return at != NONE && terms.isConst(*self._known.at(at)) ? *self._known.at(at) : NONE
+  }
+
+  // Makes the value of a boolean known, unless something is known of it. The goal that says it stays, except for a
+  // variable, which is replaced in there, too, so its value is kept as in `learn`.
+  fn note(self: &mut Self, terms: &Terms, t: u32, value: u32) -> Result<bool, AllocError> {
+    if (terms.isConst(t) || self._known.find(t) != NONE) { return .Ok(false) }
+    try self._known.add(t, value)
+    if (terms.isVariable(t)) { try self._bindings.push(Binding { .variable = t, .term = value }) }
+    return .Ok(true)
+  }
+
+  // What a comparison with a number says about the sign of the other side. The operations on signed numbers
+  // choose by that. The comparison stays a goal and cannot contain that sign, so nothing is lost by
+  // replacing it. Gives false for a contradiction.
+  fn learnSign(self: &mut Self, terms: &mut Terms, atom: u32, isTrue: bool) -> Result<bool, AllocError> {
+    const n = terms.node(atom)
+    if ((n.op != .Slt && n.op != .Ult) || !terms.isConst(n.b)) { return .Ok(true) }
+    const w = terms.widthOf(n.a)
+    const bound = terms.constValue(n.b)
+    const half = 1u128 << (w - 1)
+    // `x < bound` says that `x` is negative for a signed bound up to 0, and that it is not for an unsigned one
+    // up to `half`. `x >= bound` says the opposite from there on.
+    const isBelow = n.op == .Slt ? bound == 0 || bound >= half : bound <= half
+    const isAbove = n.op == .Slt ? bound < half : bound >= half
+    if (!(isTrue ? isBelow : isAbove)) { return .Ok(true) }
+    const value = (n.op == .Slt) == isTrue ? TRUE : FALSE
+    const sign = try terms.extract(n.a, w - 1, 1)
+    if (terms.isConst(sign)) { return .Ok(sign == value) }
+    if (terms.opOf(sign) != .Extract || terms.node(sign).a != n.a) { return .Ok(true) }
+    const at = self._known.find(sign)
+    if (at == NONE) { return .Ok(try self._known.add(sign, value) != NONE) }
+    return .Ok(!terms.isConst(*self._known.at(at)) || *self._known.at(at) == value)
+  }
+
+  // `x < y` is false. If `y < x` is as well, the two are equal.
+  fn learnEqual(self: &mut Self, terms: &mut Terms, atom: u32) -> Result<bool, AllocError> {
+    const n = terms.node(atom)
+    if (terms.isConst(n.b)) { return .Ok(false) }
+    const reverse = try terms.ult(n.b, n.a)
+    const at = self._known.find(reverse)
+    if (at == NONE || *self._known.at(at) != FALSE) { return .Ok(false) }
+    const isSame = try terms.eq(n.a, n.b)
+    return self._goals.push(isSame)
+  }
+
+  // Makes `t` stand for `variable`, if it is a variable not replaced yet that `t` does not depend on.
+  fn replace(self: &mut Self, terms: &Terms, variable: u32, t: u32) -> Result<bool, AllocError> {
+    if (!terms.isVariable(variable) || self._known.find(variable) != NONE) { return .Ok(false) }
+    const isInside = try self.mayDepend(terms, t, variable)
+    self.countVisits()
+    if (isInside) { return .Ok(false) }
+    try self._known.add(variable, t)
+    try self._bindings.push(Binding { .variable = variable, .term = t })
+    return .Ok(true)
+  }
+
+  // Whether `t`, with what is known put in, may contain `variable`.
+  fn mayDepend(self: &mut Self, terms: &Terms, t: u32, variable: u32) -> Result<bool, AllocError> {
+    self._visited.reset()
+    self._stack.clear()
+    try self._stack.push(t)
+    while let .Some(next) = self._stack.pop() {
+      if (next == variable) { return .Ok(true) }
+      if (self._visited.find(next) != NONE) { continue }
+      if (self._visited.len() == MOST_VISITS) { return .Ok(true) }
+      try self._visited.add(next, true)
+      const at = self._known.find(next)
+      if (at != NONE) { try self._stack.push(*self._known.at(at)) }
+      else { try self.pushOperands(terms, next) }
+    }
+    return .Ok(false)
+  }
+
+  // `x == y` holds. Makes what is left of the sums stand for one of their variables. True if that says all
+  // that the equation does: for a variable that was widened, it does not say that the rest fits.
+  fn replaceAddend(self: &mut Self, terms: &mut Terms, x: u32, y: u32) -> Result<bool, AllocError> {
+    var addend = NONE
+    while (true) {
+      const rest = try terms.isolate(x, y, &mut addend)
+      if (rest == NONE) { return .Ok(false) }
+      if (terms.isVariable(addend)) {
+        if (try self.replace(terms, addend, rest)) { return .Ok(true) }
+        continue
+      }
+      const variable = terms.node(addend).a
+      const width = terms.widthOf(variable)
+      const low = try terms.extract(rest, 0, width)
+      if (try self.replace(terms, variable, low)) { return .Ok(false) }
+    }
+  }
+
+  // A goal must keep saying what it says, so only what is below its comparison is replaced.
+  fn rewriteGoal(self: &mut Self, terms: &mut Terms, goal: u32) -> Result<u32, AllocError> {
+    const isNegated = terms.opOf(goal) == .Not
+    const atom = isNegated ? terms.node(goal).a : goal
+    if (terms.isVariable(atom)) {
+      const next = try self.rewrite(terms, atom)
+      return isNegated ? terms.not(next) : .Ok(next)
+    }
+    const n = terms.node(atom)
+    if (n.op != .Eq || isNegated || !terms.isConst(n.b) || terms.isVariable(n.a)) {
+      const next = try self.rebuild(terms, atom)
+      return isNegated ? terms.not(next) : .Ok(next)
+    }
+    const left = try self.rebuild(terms, n.a)
+    return left == n.a ? .Ok(goal) : terms.eq(left, n.b)
+  }
+
+  // `t` with its operands rewritten.
+  fn rebuild(self: &mut Self, terms: &mut Terms, t: u32) -> Result<u32, AllocError> {
+    const n = terms.node(t)
+    const arity = arityOf(n.op)
+    const x: u32 = arity > 0 ? try self.rewrite(terms, n.a) : n.a
+    const y: u32 = arity > 1 ? try self.rewrite(terms, n.b) : n.b
+    const z: u32 = arity > 2 ? try self.rewrite(terms, n.c) : n.c
+    return x == n.a && y == n.b && z == n.c ? .Ok(t) : remake(terms, &n, x, y, z)
+  }
+
+  // `t` with everything replaced that is known to equal something simpler.
+  fn rewrite(self: &mut Self, terms: &mut Terms, t: u32) -> Result<u32, AllocError> {
+    const start = self._stack.len()
+    try self._stack.push(t)
+    while (self._stack.len() > start) {
+      const top = *self._stack.at(self._stack.len() - 1)
+      const waiting = self._stack.len()
+      if (self._rewritten.find(top) != NONE) {
+        self._stack.truncate(waiting - 1)
+        continue
+      }
+      var next = top
+      const at = self._known.find(top)
+      if (at != NONE) {
+        next = *self._known.at(at)
+        if (!terms.isConst(next)) {
+          const done = self._rewritten.find(next)
+          if (done == NONE) {
+            try self._stack.push(next)
+            continue
+          }
+          next = *self._rewritten.at(done)
+        }
+      } else {
+        const n = terms.node(top)
+        const arity = arityOf(n.op)
+        const x: u32 = arity > 0 ? try self.done(n.a) : n.a
+        const y: u32 = arity > 1 ? try self.done(n.b) : n.b
+        const z: u32 = arity > 2 ? try self.done(n.c) : n.c
+        if (self._stack.len() != waiting) { continue }
+        if (x != n.a || y != n.b || z != n.c) { next = try remake(terms, &n, x, y, z) }
+        else if (n.op == .Slt || n.op == .Sext) { next = try self.withoutSign(terms, top, &n) }
+      }
+      try self._rewritten.add(top, next)
+      self._stack.truncate(waiting - 1)
+    }
+    return .Ok(*self._rewritten.at(self._rewritten.find(t)))
+  }
+
+  // An operation on signed numbers that are known not to be negative, as one on unsigned ones.
+  fn withoutSign(self: &mut Self, terms: &mut Terms, t: u32, n: &Node) -> Result<u32, AllocError> {
+    const last = terms.widthOf(n.a) - 1
+    const sign = try terms.extract(n.a, last, 1)
+    if (self.flagOf(terms, sign) != FALSE) { return .Ok(t) }
+    if (n.op == .Sext) { return terms.zext(n.a, @cast<u32>(n.width)) }
+    const other = try terms.extract(n.b, last, 1)
+    return self.flagOf(terms, other) == FALSE ? terms.ult(n.a, n.b) : .Ok(t)
+  }
+
+  // What `t` became. If that is not known yet, `t` is put on the stack instead.
+  fn done(self: &mut Self, t: u32) -> Result<u32, AllocError> {
+    const at = self._rewritten.find(t)
+    if (at != NONE) { return .Ok(*self._rewritten.at(at)) }
+    try self._stack.push(t)
+    return .Ok(t)
+  }
+}
+
+static if (Build.isTest) {
+  // Adds a random term over earlier ones to `ids`.
+  fn growTerm(t: &mut Terms, ids: &mut Vec<u32>, random: &mut Generator) -> Result<bool, AllocError> {
+    const x = *ids.at(random.nextU64() % ids.len())
+    var y = *ids.at(random.nextU64() % ids.len())
+    const w = t.widthOf(x)
+    if (w > 8) { return .Ok(false) }
+    if (t.widthOf(y) != w) { y = try t.wide(w, @cast<u128>(random.nextU64()) & onesOf(w)) }
+    const flag = try t.ult(y, x)
+    const product = try t.mul(x, y)
+    const made = try match random.nextU64() % 21 {
+      0 => t.not(x),
+      1 => t.and(x, y),
+      2 => t.or(x, y),
+      3 => t.xor(x, y),
+      4 | 5 => t.add(x, y),
+      6 => t.sub(x, y),
+      7 => t.mul(x, y),
+      8 => t.udiv(x, y),
+      9 => t.urem(x, y),
+      10 => t.shl(x, y),
+      11 => t.lshr(x, y),
+      12 => t.ashr(x, y),
+      13 => t.ite(flag, x, y),
+      14 => t.concat(x, y),
+      15 => t.zext(x, w + 2),
+      16 => t.sext(x, w + 2),
+      17 => t.popcount(x),
+      18 => t.clz(x),
+      19 => t.udiv(product, y),
+      _ => t.ctz(x),
+    }
+    return ids.push(made)
+  }
+}
+
+// Every step may end a question, so a wrong step shows here. `Reasoner` and `Circuit` are also asked on their
+// own, as the steps before them would hide much of what they do.
+test "lang.verify.solver agrees with trying every value" {
+  const a = testAlloc()
+  var terms = expectOk(Terms.new(a))
+  var evaluation = Evaluation.new(a)
+  var solver = Solver.new(a)
+  var loose = Solver.new(a)
+  loose._circuit.mostGates = 0
+  var reasoner = Reasoner.new(a)
+  var circuit = Circuit.new(a)
+  var ids = Vec<u32>.new(a)
+  var goals = Vec<u32>.new(a)
+  var random = Generator.new(11)
+  var refuted = 0u32
+  for (var round = 0; round < 3000; round++) {
+    _ = expectOk(terms.clear())
+    solver.reset()
+    loose.reset()
+    ids.clear()
+    goals.clear()
+    const x = expectOk(terms.variable(2, 0))
+    const y = expectOk(terms.variable(3, 1))
+    const z = expectOk(terms.variable(3, 2))
+    _ = expectOk(ids.push(x))
+    _ = expectOk(ids.push(y))
+    _ = expectOk(ids.push(z))
+    for (var i = 0; i < 6; i++) { _ = expectOk(growTerm(&mut terms, &mut ids, &mut random)) }
+    // One bit for each of the 256 inputs that satisfy all goals so far.
+    var left: [4]u64 = { ~0u64, ~0u64, ~0u64, ~0u64 }
+    for (var step = 0; step < 4; step++) {
+      const p = *ids.at(ids.len() - 1 - random.nextU64() % 4)
+      const w = terms.widthOf(p)
+      var q = *ids.at(random.nextU64() % ids.len())
+      if (terms.widthOf(q) != w) { q = expectOk(terms.wide(w, @cast<u128>(random.nextU64()) & onesOf(w))) }
+      const goal = expectOk(match random.nextU64() % 5 {
+        0 => terms.eq(p, q),
+        1 => terms.ne(p, q),
+        2 => terms.ult(p, q),
+        3 => terms.ule(q, p),
+        _ => terms.slt(p, q),
+      })
+      _ = expectOk(goals.push(goal))
+      for (var input = 0u32; input < 256; input++) {
+        if ((left[input >> 6] >> (input & 63) & 1) == 0) { continue }
+        evaluation.reset()
+        _ = expectOk(evaluation.set(&terms, x, @cast<u128>(input & 3)))
+        _ = expectOk(evaluation.set(&terms, y, @cast<u128>((input >> 2) & 7)))
+        _ = expectOk(evaluation.set(&terms, z, @cast<u128>(input >> 5)))
+        if (expectOk(evaluation.valueOf(&terms, goal)) == 0) { left[input >> 6] &= ~(1u64 << (input & 63)) }
+      }
+      const isPossible = (left[0] | left[1] | left[2] | left[3]) != 0
+      if (!isPossible) { refuted++ }
+      const outcome = expectOk(reasoner.refute(&terms, goals.asSlice(), MANY_CASES, [3]Cuts { .Small, .Wide, .None }[random.nextU64() % 3]))
+      expectTrue(!isPossible || outcome == .Open)
+      _ = expectOk(circuit.reset())
+      for (var i = 0usize; i < goals.len(); i++) { _ = expectOk(circuit.require(&terms, *goals.at(i))) }
+      expectTrue(expectOk(circuit.solve(DEFAULT_BUDGET)) == (isPossible ? Verdict.Sat : Verdict.Unsat))
+      // With any number for each product and quotient.
+      loose._asked.clear()
+      loose._goals.clear()
+      loose._bindings.clear()
+      _ = expectOk(loose._asked.pushSlice(goals.asSlice()))
+      _ = expectOk(loose._goals.pushSlice(goals.asSlice()))
+      const step = expectOk(loose.solveLoose(&mut terms, goals.len(), DEFAULT_BUDGET))
+      expectTrue(step == .Open || (step == .Sat) == isPossible)
+      const extra = [1]u32 { goal }
+      expectTrue(expectOk(solver.check(&mut terms, extra[..])) == (isPossible ? Answer.Sat : Answer.Unsat))
+      _ = expectOk(solver.assume(&terms, goal))
+      if (!isPossible) { break }
+    }
+  }
+  expectTrue(refuted > 500)
+
+  // Each comparison with a number, with either sign.
+  for (var i = 0u32; i < 64; i++) {
+    solver.reset()
+    const n = expectOk(terms.variable(3, 0))
+    const bound = expectOk(terms.wide(3, @cast<u128>(i & 7)))
+    const isBelow = expectOk((i & 8) == 0 ? terms.ult(n, bound) : terms.slt(n, bound))
+    const limit = (i & 16) == 0 ? isBelow : expectOk(terms.not(isBelow))
+    const isNegative = expectOk(terms.extract(n, 2, 1))
+    const sign = (i & 32) == 0 ? isNegative : expectOk(terms.not(isNegative))
+    var isPossible = false
+    for (var value = 0u32; value < 8; value++) {
+      evaluation.reset()
+      _ = expectOk(evaluation.set(&terms, n, @cast<u128>(value)))
+      if (expectOk(evaluation.valueOf(&terms, limit)) == 1 && expectOk(evaluation.valueOf(&terms, sign)) == 1) { isPossible = true }
+    }
+    // The values found for the opposite are no answer.
+    const opposite = expectOk(terms.not(limit))
+    _ = expectOk(solver.check(&mut terms, [1]u32 { opposite }[..]))
+    expectTrue(expectOk(solver.check(&mut terms, [2]u32 { limit, sign }[..])) == (isPossible ? Answer.Sat : Answer.Unsat))
+  }
+}
+
+// The bounds checks that code makes most must not reach the SAT solver: there they take a thousand times as
+// long, and those with products run out of budget.
+test "lang.verify.solver proves bounds without the SAT solver" {
+  const a = testAlloc()
+  var t = expectOk(Terms.new(a))
+  var solver = Solver.new(a)
+  const x = expectOk(t.variable(64, 0))
+  const y = expectOk(t.variable(64, 1))
+  const n = expectOk(t.variable(64, 2))
+  const zero = expectOk(t.constant(64, 0, 0))
+  const three = expectOk(t.constant(64, 3, 0))
+  const four = expectOk(t.constant(64, 4, 0))
+  const size = expectOk(t.constant(64, 56, 0))
+  // Facts that have nothing to do with the questions, more than `Reasoner` has room for.
+  for (var i = 0u32; i < 30; i++) {
+    const from = expectOk(t.variable(64, 5))
+    const to = expectOk(t.variable(64, 5))
+    const above = expectOk(t.add(from, four))
+    const isBefore = expectOk(t.ult(above, to))
+    _ = expectOk(solver.assume(&t, isBefore))
+  }
+
+  // y <= n - x, x <= n: the cursor x + y does not wrap and stays within n.
+  const isWithin = expectOk(t.ule(x, n))
+  const left = expectOk(t.sub(n, x))
+  const hasRoom = expectOk(t.ule(y, left))
+  const next = expectOk(t.add(x, y))
+  const isPast = expectOk(t.ult(n, next))
+  const isWrapped = expectOk(t.ult(next, x))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isWithin, hasRoom, isPast }[..])) == .Unsat)
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isWithin, hasRoom, isWrapped }[..])) == .Unsat)
+
+  // x + 4 <= n without wrapping: x + 3 < n.
+  const end = expectOk(t.add(x, four))
+  const fits = expectOk(t.ule(end, n))
+  const isPlain = expectOk(t.ule(x, end))
+  const last = expectOk(t.add(x, three))
+  const isOut = expectOk(t.ule(n, last))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { fits, isPlain, isOut }[..])) == .Unsat)
+
+  // x <= y: subtracting with a floor of 0 gives 0.
+  const isBelow = expectOk(t.ult(x, y))
+  const rest = expectOk(t.sub(x, y))
+  const floored = expectOk(t.ite(isBelow, zero, rest))
+  const isLeft = expectOk(t.ne(floored, zero))
+  const isAtMost = expectOk(t.ule(x, y))
+  expectTrue(expectOk(solver.check(&mut t, [2]u32 { isAtMost, isLeft }[..])) == .Unsat)
+
+  // x < n and n * 56 fits: the element x ends within n * 56.
+  const most = expectOk(t.constant(64, ~0u64 / 56, 0))
+  const isIndex = expectOk(t.ult(x, n))
+  const isSmall = expectOk(t.ule(n, most))
+  const start = expectOk(t.mul(x, size))
+  const stop = expectOk(t.add(start, size))
+  const total = expectOk(t.mul(n, size))
+  const isOver = expectOk(t.ult(total, stop))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isIndex, isSmall, isOver }[..])) == .Unsat)
+
+  // x rotated by any amount and back is x.
+  const amount = expectOk(t.extract(y, 0, 6))
+  const by = expectOk(t.zext(amount, 64))
+  const all = expectOk(t.constant(64, 64, 0))
+  const others = expectOk(t.sub(all, by))
+  const right = expectOk(t.lshr(x, by))
+  const around = expectOk(t.shl(x, others))
+  const turned = expectOk(t.or(right, around))
+  const up = expectOk(t.shl(turned, by))
+  const down = expectOk(t.lshr(turned, others))
+  const back = expectOk(t.or(up, down))
+  const isTurned = expectOk(t.ne(by, zero))
+  const isOther = expectOk(t.ne(back, x))
+  expectTrue(expectOk(solver.check(&mut t, [2]u32 { isOther, isTurned }[..])) == .Unsat)
+
+  // x rounded up to a multiple of a power of two is no less than x, if it does not wrap.
+  const ones = expectOk(t.constant(64, ~0u64, 0))
+  const mask = expectOk(t.add(y, ones))
+  const shared = expectOk(t.and(y, mask))
+  const isPowerOfTwo = expectOk(t.eq(shared, zero))
+  const reach = expectOk(t.add(x, mask))
+  const isRoom = expectOk(t.ule(x, reach))
+  const cut = expectOk(t.not(mask))
+  const rounded = expectOk(t.and(reach, cut))
+  const isLess = expectOk(t.ult(rounded, x))
+  const isSome = expectOk(t.ne(y, zero))
+  expectTrue(expectOk(solver.check(&mut t, [4]u32 { isLess, isRoom, isPowerOfTwo, isSome }[..])) == .Unsat)
+
+  // The same with a remainder, for any y.
+  const part = expectOk(t.urem(x, y))
+  const missing = expectOk(t.sub(y, part))
+  const upper = expectOk(t.add(x, missing))
+  const over = expectOk(t.urem(upper, y))
+  const isRest = expectOk(t.ne(over, zero))
+  const isWhole = expectOk(t.ule(y, upper))
+  expectTrue(expectOk(solver.check(&mut t, [2]u32 { isRest, isWhole }[..])) == .Unsat)
+
+  // x * y does not wrap as x <= ~0 / y. Over y it is x, and with an offset below y the rest is that offset.
+  const mostParts = expectOk(t.udiv(ones, y))
+  const hasPlace = expectOk(t.ult(x, mostParts))
+  const area = expectOk(t.mul(x, y))
+  const parts = expectOk(t.udiv(area, y))
+  const isOff = expectOk(t.ne(parts, x))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isOff, hasPlace, isSome }[..])) == .Unsat)
+  const isOffset = expectOk(t.ult(n, y))
+  const place = expectOk(t.add(area, n))
+  const offset = expectOk(t.urem(place, y))
+  const isMoved = expectOk(t.ne(offset, n))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isMoved, hasPlace, isOffset }[..])) == .Unsat)
+  // Signed numbers of which one is positive: x / y * y + x % y is x.
+  const isPositive = expectOk(t.slt(zero, y))
+  const signedParts = expectOk(t.sdiv(x, y))
+  const signedRest = expectOk(t.srem(x, y))
+  const signedArea = expectOk(t.mul(signedParts, y))
+  const joined = expectOk(t.add(signedArea, signedRest))
+  const isBroken = expectOk(t.ne(joined, x))
+  expectTrue(expectOk(solver.check(&mut t, [2]u32 { isBroken, isPositive }[..])) == .Unsat)
+  // An amount times 100 over the whole is at most 100 if the amount is no more than the whole.
+  const amount32 = expectOk(t.variable(32, 9))
+  const whole32 = expectOk(t.variable(32, 10))
+  const factor32 = expectOk(t.variable(32, 11))
+  const isPart = expectOk(t.ule(amount32, whole32))
+  const zero32 = expectOk(t.constant(32, 0, 0))
+  const isDivisor = expectOk(t.ne(whole32, zero32))
+  const amountOf = expectOk(t.zext(amount32, 64))
+  const wholeOf = expectOk(t.zext(whole32, 64))
+  const factorOf = expectOk(t.zext(factor32, 64))
+  const hundred = expectOk(t.constant(64, 100, 0))
+  const hundreds = expectOk(t.mul(amountOf, hundred))
+  const percent = expectOk(t.udiv(hundreds, wholeOf))
+  const isTooMuch = expectOk(t.ult(hundred, percent))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isPart, isDivisor, isTooMuch }[..])) == .Unsat)
+  // The same with any factor, which is compared with the quotient.
+  const scaledUp = expectOk(t.mul(amountOf, factorOf))
+  const scaled = expectOk(t.udiv(scaledUp, wholeOf))
+  const isGreater = expectOk(t.ult(factorOf, scaled))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isPart, isDivisor, isGreater }[..])) == .Unsat)
+  // `(factor * 60 + m) * 60 + s` over 60 and then its rest is `m`, for `m` and `s` below 60.
+  const sixty = expectOk(t.constant(64, 60, 0))
+  const m = expectOk(t.urem(amountOf, sixty))
+  const s = expectOk(t.urem(wholeOf, sixty))
+  const hours = expectOk(t.mul(factorOf, sixty))
+  const minutes = expectOk(t.add(hours, m))
+  const minuteSeconds = expectOk(t.mul(minutes, sixty))
+  const seconds = expectOk(t.add(minuteSeconds, s))
+  const wholeMinutes = expectOk(t.udiv(seconds, sixty))
+  const minute = expectOk(t.urem(wholeMinutes, sixty))
+  const isOtherMinute = expectOk(t.ne(minute, m))
+  expectTrue(expectOk(solver.check(&mut t, [1]u32 { isOtherMinute }[..])) == .Unsat)
+  expectEqual(solver.counts.solved, 0u64)
+  expectEqual(solver.counts.mismatched, 0u64)
+
+  // The end of x may wrap. The values found must suit all facts.
+  expectTrue(expectOk(solver.check(&mut t, [2]u32 { fits, isOut }[..])) == .Sat)
+  expectTrue(expectOk(solver.valueOf(&t, last)) >= expectOk(solver.valueOf(&t, n)))
+  for (var i = 0usize; i < solver.facts().len; i++) {
+    const fact = solver.facts()[i]
+    expectEqual(expectOk(solver.valueOf(&t, fact)), 1u128)
+  }
+
+  // Two numbers of 16 bits and at least 256 may have the product 0: bounds say nothing once it wraps.
+  const p = expectOk(t.variable(16, 3))
+  const q = expectOk(t.variable(16, 4))
+  const small = expectOk(t.constant(16, 255, 0))
+  const nothing = expectOk(t.constant(16, 0, 0))
+  const isLargeP = expectOk(t.ult(small, p))
+  const isLargeQ = expectOk(t.ult(small, q))
+  const product = expectOk(t.mul(p, q))
+  const isNothing = expectOk(t.eq(product, nothing))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isLargeP, isLargeQ, isNothing }[..])) == .Sat)
+  // Nor does the product of the same numbers with more room.
+  const wideP = expectOk(t.zext(p, 32))
+  const wideQ = expectOk(t.zext(q, 32))
+  const whole = expectOk(t.mul(wideP, wideQ))
+  const limit = expectOk(t.constant(32, 65600, 0))
+  const roof = expectOk(t.constant(32, 100000, 0))
+  const isLargeWhole = expectOk(t.ult(limit, whole))
+  const isLimited = expectOk(t.ult(whole, roof))
+  const isSmallProduct = expectOk(t.ult(product, small))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isLargeWhole, isLimited, isSmallProduct }[..])) == .Sat)
+  // The quotient for the divisor 0 is all ones, which is more with more room.
+  const ratio = expectOk(t.udiv(p, q))
+  const extended = expectOk(t.zext(ratio, 32))
+  const wideRatio = expectOk(t.udiv(wideP, wideQ))
+  const isUneven = expectOk(t.ne(extended, wideRatio))
+  expectTrue(expectOk(solver.check(&mut t, [1]u32 { isUneven }[..])) == .Sat)
+
+  // One quotient may be just 1 above another, whichever comes first.
+  const other = expectOk(t.variable(16, 8))
+  const otherRatio = expectOk(t.udiv(other, q))
+  const isKnownFirst = expectOk(t.ult(ratio, small))
+  const isUnder = expectOk(t.ult(ratio, otherRatio))
+  const isAbove = expectOk(t.ult(otherRatio, ratio))
+  const afterP = expectOk(t.add(p, q))
+  const afterOther = expectOk(t.add(other, q))
+  const isClose = expectOk(t.ule(other, afterP))
+  const isCloseP = expectOk(t.ule(p, afterOther))
+  expectTrue(expectOk(solver.check(&mut t, [3]u32 { isUnder, isClose, isLargeQ }[..])) == .Sat)
+  expectTrue(expectOk(solver.check(&mut t, [4]u32 { isAbove, isCloseP, isLargeQ, isKnownFirst }[..])) == .Sat)
+  // A condition that another goal gives a value is that value from then on.
+  const isAdded = expectOk(t.variable(1, 7))
+  const asNumber = expectOk(t.zext(isAdded, 16))
+  const more = expectOk(t.add(asNumber, product))
+  const isMore = expectOk(t.eq(more, ratio))
+  expectTrue(expectOk(solver.check(&mut t, [2]u32 { isMore, isAdded }[..])) == .Sat)
+  expectEqual(solver.counts.mismatched, 0u64)
+
+  // Facts that contradict each other refute any question.
+  const u = expectOk(t.variable(64, 6))
+  const isLow = expectOk(t.ult(u, four))
+  const isHigh = expectOk(t.ult(size, u))
+  _ = expectOk(solver.assume(&t, isLow))
+  _ = expectOk(solver.assume(&t, isHigh))
+  expectTrue(expectOk(solver.check(&mut t, [1]u32 { isPlain }[..])) == .Unsat)
+
+  // Each turn joins two conjunctions that share the one before. As trees, they double with each turn.
+  solver.reset()
+  var free = expectOk(t.ne(x, zero))
+  for (var i = 0u32; i < 20; i++) {
+    const odd = expectOk(t.constant(64, i * 2 + 100, 0))
+    const even = expectOk(t.constant(64, i * 2 + 101, 0))
+    const notOdd = expectOk(t.ne(x, odd))
+    const notEven = expectOk(t.ne(x, even))
+    const first = expectOk(t.and(free, notOdd))
+    const second = expectOk(t.and(free, notEven))
+    free = expectOk(t.and(first, second))
+  }
+  expectTrue(expectOk(solver.check(&mut t, [1]u32 { free }[..])) == .Sat)
+  expectTrue(solver._goals.cap() < 1000)
+
+  // The budget also limits the size of the circuit, give or take a multiplication.
+  var chain = x
+  for (var i = 0; i < 30; i++) {
+    const other = expectOk(t.xor(chain, size))
+    chain = expectOk(t.mul(chain, other))
+  }
+  const isChain = expectOk(t.eq(chain, three))
+  solver.reset()
+  solver.budget = 1000
+  solver.allowance = 1000
+  _ = expectOk(solver.check(&mut t, [1]u32 { isChain }[..]))
+  expectTrue(solver._circuit.sat.variables() < 20000)
+  // Twice this budget is more than fits.
+  solver.budget = 1u64 << 63
+  expectTrue(!solver.isExhausted())
+}

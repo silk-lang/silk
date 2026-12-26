@@ -1,0 +1,567 @@
+//! `silk verify`: proves the contracts of a program.
+//!
+//! Modules are discovered as for a build. The contracts in scope ask for their functions, and those for
+//! what they call, across modules, until nothing is missing. Only modules that are asked are opened, and
+//! only what those import has to publish an interface. Nothing is optimized, compiled or linked.
+//!
+//! A run that changes nothing replays the last report after a look at the files. After an edit only
+//! the proofs that can see the edit are done again.
+import c.disk_cache { Key128 }
+import c.ident { IdentTable }
+import c.predefs { PpMode }
+import lang.driver {
+  BuildCtx, appendDiagnostic, buildCompilePredefs, discoverGraph, failBuild, featuresFromOptions, initModulesForGraph, noOpKey,
+  openPersistForDriver, recordNoOp, resolveSilkStdlibDir, runWith, synthesizeHeaders,
+}
+import lang.llvm_codegen { CcTools }
+import lang.module_graph as MG
+import lang.options { CcOutcome, NO_MATCH }
+import lang.packages { Graph }
+import lang.persist_cache { PersistCache }
+import lang.verify.cache { compilerIdentity }
+import lang.verify.contract { Outcome }
+import lang.generics { GenericContract }
+import lang.verify.foreign { replaced }
+import lang.verify.load { Loader }
+import lang.verify.program { NONE, Program }
+import lang.verify.prove { Proof, Prover, Task, isProved }
+import lang.verify.report { Writer, writeGeneric, writeName, writeWhere }
+import lang.verify.unit { Unit }
+import semantic.content_hash { ContentHash }
+import semantic.target { Target as SemTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs { mkdirAll, writeFileAtomicParts }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.path
+import std.text { eq, findStr, startsWith }
+import std.time { Instant }
+
+/// Some contract is wrong, or the program does not compile.
+const FAILED: i32 = 1
+/// Nothing is wrong, but not everything could be proved. 2 is a wrong command line.
+const UNSURE: i32 = 3
+
+fn nameOf(outcome: Outcome) -> &'static [u8] {
+  return match outcome {
+    .Proved => "proved", .Partial => "partial", .Conditional => "conditional", .Unknown => "unknown", .Failed => "failed",
+  }
+}
+
+struct Counts {
+  proved: usize,
+  partial: usize,
+  conditional: usize,
+  unknown: usize,
+  failed: usize,
+}
+
+fn writeCount(out: &mut ByteBuf, count: usize, what: str, isFirst: &mut bool) -> Result<bool, AllocError> {
+  if (count == 0) { return .Ok(true) }
+  try out.pushStr(*isFirst ? ": " : ", ")
+  *isFirst = false
+  try out.pushU64(@cast<u64>(count))
+  try out.push(' ')
+  return out.pushStr(what)
+}
+
+fn writeCounts(out: &mut ByteBuf, proofs: &[Proof], what: str, skipped: usize) -> Result<Counts, AllocError> {
+  var counts: Counts = {}
+  for (var i = 0usize; i < proofs.len; i++) {
+    match proofs[i].outcome {
+      .Proved => { counts.proved++ },
+      .Partial => { counts.partial++ },
+      .Conditional => { counts.conditional++ },
+      .Unknown => { counts.unknown++ },
+      .Failed => { counts.failed++ },
+    }
+  }
+  try out.pushU64(@cast<u64>(proofs.len + skipped))
+  try out.pushStr(what)
+  var isFirst = true
+  try writeCount(out, counts.proved, "proved", &mut isFirst)
+  try writeCount(out, counts.partial, "partial", &mut isFirst)
+  try writeCount(out, counts.conditional, "conditional", &mut isFirst)
+  try writeCount(out, counts.unknown, "unknown", &mut isFirst)
+  try writeCount(out, counts.failed, "failed", &mut isFirst)
+  try writeCount(out, skipped, "not checked", &mut isFirst)
+  return .Ok(counts)
+}
+
+fn writeTime(out: &mut ByteBuf, micros: u64) -> Result<bool, AllocError> {
+  try out.pushU64(micros / 1000)
+  try out.push('.')
+  try out.pushU64(micros % 1000 / 100)
+  return out.pushStr(" ms")
+}
+
+// Says what a proof takes for granted, or that it does not cover calls that never return.
+fn writeLimits<'a>(out: &mut ByteBuf, writer: &Writer<'a>, prover: &Prover<'a>, proof: &Proof) -> Result<bool, AllocError> {
+  if (proof.outcome == .Partial) {
+    try writer.start(out, proof.goal.target, "note")
+    try writer.goal(out, proof.goal)
+    try out.pushStr(" is kept by every call that returns, but some call may never return: ")
+    return out.pushStr(proof.isBlind
+      ? "code that it may reach through an interface or a function pointer has a loop, or a function that can call itself\n"
+      : "a loop has no `decreases`, or a function can call itself\n")
+  }
+  if (proof.meant != NONE) {
+    try writer.start(out, proof.goal.target, "error")
+    try writer.goal(out, proof.goal)
+    try out.pushStr(" makes a call that can mean ")
+    try writer.quote(out, proof.meant)
+    try out.pushStr(proof.isMeantApart
+      ? ", and nothing shows that the exclusive references which it passes are the only ways to what they point at\n"
+      : ", and nothing shows that the `requires` of that function holds there\n")
+  }
+  for (var u = 0usize; u < proof.uses.len(); u++) {
+    const used = proof.uses.asSlice()[u]
+    var isRepeated = false
+    for (var before = 0usize; before < u; before++) { if (proof.uses.asSlice()[before] == used) { isRepeated = true } }
+    if (isRepeated || isProved(prover.worthOf(used))) { continue }
+    try writer.start(out, proof.goal.target, "error")
+    try writer.goal(out, proof.goal)
+    try out.pushStr(" relies on the contract of ")
+    try writer.quote(out, used)
+    try out.pushStr(prover.whyNot(used))
+    try out.push('\n')
+  }
+  return .Ok(true)
+}
+
+/// Whether `path` names a module that the user asks about when verifying `entry`: one of the
+/// project, or for a module of the standard library that one and those below it. With `isStdlib` the
+/// project is the standard library.
+fn isAskedFor(entry: &[u8], path: &[u8], isStdlib: bool) -> bool {
+  if (isStdlib && MG.isStdModulePath(path)) { return true }
+  if (!MG.isStdModulePath(entry)) { return !MG.isStdModulePath(path) && path.len != 0 }
+  return startsWith(path, entry) && (path.len == entry.len || path[entry.len] == '.')
+}
+
+fn matches(filter: &[u8], name: &[u8]) -> bool { return filter.len == 0 || Type.isVariant(&findStr(name, filter, 0), .Some) }
+
+// The key of the report of a whole run.
+fn reportKey(b: BuildCtx, entry: &[u8], stdlib: &[u8], tools: &CcTools) -> Result<Key128, AllocError> {
+  const build = try noOpKey(b, entry, stdlib, entry, tools)
+  const compiler = try compilerIdentity(b.alloc, b.exePath)
+  const filter = b.opts.proof.filter.asBytes()
+  var s = ContentHash.stream()
+  s.appendStr("silk-verify-v3")
+  s.appendWord(build.high, 8)
+  s.appendWord(build.low, 8)
+  s.appendWord(compiler.high, 8)
+  s.appendWord(compiler.low, 8)
+  s.appendWord(b.opts.proof.budget, 8)
+  s.appendByte(b.opts.strictUnsafe ? 1 : 0)
+  s.append(filter)
+  const hash = s.finish()
+  return .Ok(Key128 { .high = hash.high, .low = hash.low })
+}
+
+// Ends the report with the time, which is not part of what is kept.
+fn finish(a: AllocRef, status: i32, report: ByteBuf, start: Instant, note: str) -> Result<CcOutcome, AllocError> {
+  try report.pushStr(" (")
+  try report.pushStr(note)
+  try writeTime(&mut report, start.elapsed().asUs())
+  try report.pushStr(")\n")
+  return .Ok(CcOutcome { .status = status, .output = ByteBuf.new(a), .errors = report })
+}
+
+fn writeTimings<'a>(out: &mut ByteBuf, writer: &Writer<'a>, proofs: &[Proof], times: &[u64]) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < proofs.len; i++) {
+    try writeTime(out, proofs[i].time)
+    try out.pushStr(proofs[i].isCached ? "  cached  " : "  ")
+    try out.pushStr(nameOf(proofs[i].outcome))
+    try out.pushStr("  ")
+    try writer.goal(out, proofs[i].goal)
+    try out.push('\n')
+  }
+  const names: [3]str = { "discover", "load", "prove" }
+  for (var i = 0usize; i < 3; i++) {
+    try writeTime(out, times[i])
+    try out.pushStr("  ")
+    try out.pushStr(names[i])
+    try out.push('\n')
+  }
+  return .Ok(true)
+}
+
+// Room for a number and the extension in the 255 bytes that a file name can have.
+const LONGEST_TITLE: usize = 200
+
+// Writes the questions that each proof asked the solver to a file of its own in `dir`. False when that
+// is not possible.
+fn exportQuestions<'a>(a: AllocRef, errors: &mut ByteBuf, dir: &[u8], writer: &Writer<'a>, proofs: &[Proof]) -> Result<bool, AllocError> {
+  var file = try ByteBuf.fromSlice(a, dir)
+  var isWritten = Type.isVariant(&mkdirAll(a, dir), .Ok)
+  var names = Vec<ByteBuf>.new(a)
+  for (var i = 0usize; i < proofs.len && isWritten; i++) {
+    var title = ByteBuf.new(a)
+    try writer.goal(&mut title, proofs[i].goal)
+    var name = ByteBuf.new(a)
+    var isGap = false
+    for (var c = 0usize; c < title.len(); c++) {
+      const byte = title.asBytes()[c]
+      const isPlain = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '.'
+      if (!isPlain) { isGap = name.len() != 0 }
+      else {
+        if (isGap) { try name.push('_') }
+        isGap = false
+        try name.push(byte)
+      }
+    }
+    // The first line of the file has all of it.
+    name.truncate(LONGEST_TITLE)
+    var count = 1u64
+    for (var n = 0usize; n < names.len(); n++) { if (eq(names.at(n).asBytes(), name.asBytes())) { count++ } }
+    try names.push(try name.clone(a))
+    if (count != 1) {
+      try name.push('-')
+      try name.pushU64(count)
+    }
+    try name.pushStr(".smt2")
+    file = try path.join(a, dir, name.asBytes())
+    const parts: [_]str = { "; ", title.asStr(), "\n", proofs[i].script.asStr() }
+    isWritten = Type.isVariant(&writeFileAtomicParts(a, file.asStr(), parts[..]), .Ok)
+  }
+  if (!isWritten) {
+    try errors.pushStr("silk: cannot write to ")
+    try errors.pushBytes(file.asBytes())
+    try errors.push('\n')
+  }
+  return .Ok(isWritten)
+}
+
+/// The contracts that a run is about: the module of each one and its symbol there.
+owned struct Asked {
+  modules: Vec<u32>,
+  symbols: Vec<ByteBuf>,
+  /// How many of them are from the project. The rest are of interfaces from outside that it implements.
+  own: usize,
+  /// How many contracts nothing in the program can check.
+  skipped: usize,
+}
+
+// Finds the contracts of the modules `scope` that match the filter, and lowers what their proofs need.
+fn collect(
+  b: BuildCtx, loader: &mut Loader, scope: &[u32], persist: &mut PersistCache, errors: &mut ByteBuf,
+) -> Result<Option<Asked>, AllocError> {
+  const a = b.alloc
+  const filter = b.opts.proof.filter.asBytes()
+  var asked = Asked {
+    .modules = Vec<u32>.new(a), .symbols = Vec<ByteBuf>.new(a), .own = 0, .skipped = 0
+  }
+  var owners = Vec<u32>.new(a)
+  for (var i = 0usize; i < scope.len; i++) { if (loader.hasContracts(scope[i])) { try owners.push(scope[i]) } }
+  if (!try loader.open(owners.asSlice(), persist, errors)) { return .Ok(.None) }
+  var generic = Vec<GenericContract>.new(a)
+  var genericOwners = Vec<u32>.new(a)
+  for (var i = 0usize; i < owners.len(); i++) {
+    const id = owners.asSlice()[i]
+    var contracts = try loader.unit(id).contracts(b)
+    for (var c = 0usize; c < contracts.len(); c++) {
+      var name = ByteBuf.new(a)
+      try writeName(&mut name, contracts.at(c).asBytes(), loader.unit(id).path())
+      if (!matches(filter, name.asBytes())) { continue }
+      try loader.want(id, contracts.at(c).asBytes())
+      try asked.modules.push(id)
+      try asked.symbols.push(try contracts.at(c).clone(a))
+    }
+    var others = try loader.unit(id).genericContracts()
+    for (var c = 0usize; c < others.len(); c++) {
+      var name = ByteBuf.new(a)
+      try writeGeneric(&mut name, others.at(c).function())
+      if (!matches(filter, name.asBytes())) { continue }
+      try generic.push(try others.at(c).clone(a))
+      try genericOwners.push(id)
+    }
+  }
+  if (generic.len() != 0 && !try loader.wantInstances(generic.asSlice(), genericOwners.asSlice(), scope, persist, errors)) { return .Ok(.None) }
+  const promises = match try loader.wantOwn(scope, persist, errors) { .Some(found) => found, .None => { return .Ok(.None) } }
+  for (var i = 0usize; i < promises.contracts.len(); i++) {
+    const id = promises.modules.asSlice()[i]
+    var name = ByteBuf.new(a)
+    try writeName(&mut name, promises.contracts.at(i).asBytes(), loader.unit(id).path())
+    if (matches(filter, name.asBytes())) { try loader.want(id, promises.contracts.at(i).asBytes()) }
+  }
+  if (!try loader.lower(persist, errors)) { return .Ok(.None) }
+  const instances = try loader.findInstances(generic.asSlice())
+  var next = 0usize
+  for (var i = 0usize; i < generic.len(); i++) {
+    const first = next
+    for (; next < instances.len() && instances.at(next).contract == i; next++) {
+      const instance = *instances.at(next)
+      try asked.modules.push(instance.module)
+      try asked.symbols.push(try ByteBuf.fromSlice(a, loader.unit(instance.module).functions.at(instance.function).name()))
+    }
+    if (next != first) { continue }
+    const contract = generic.at(i)
+    asked.skipped++
+    try writeWhere(errors, loader.unit(genericOwners.asSlice()[i]).file(), @cast<u64>(contract.line), @cast<u64>(contract.col), "note")
+    try errors.pushStr("the contract of `")
+    try writeGeneric(errors, contract.function())
+    try errors.pushStr("` is not checked, because no code here gives its function type arguments\n")
+  }
+  asked.own = asked.symbols.len()
+  for (var i = 0usize; i < promises.contracts.len(); i++) {
+    const id = promises.modules.asSlice()[i]
+    var name = ByteBuf.new(a)
+    try writeName(&mut name, promises.contracts.at(i).asBytes(), loader.unit(id).path())
+    if (!matches(filter, name.asBytes())) { continue }
+    try asked.modules.push(id)
+    try asked.symbols.push(try promises.contracts.at(i).clone(a))
+  }
+  return .Ok(.Some(asked))
+}
+
+// Only its module sees most of what a unit defines, and then the symbol says so (`Unit.seal`). Two
+// definitions of one symbol are two that every module sees, and nothing says which one is meant.
+fn reportClash(a: AllocRef, errors: &mut ByteBuf, unit: &Unit, symbol: &[u8], place: u64) -> Result<CcOutcome, AllocError> {
+  try writeWhere(errors, unit.fileOf(place), (place >> 24) & 0xFFFFFF, place & 0xFFFFFF, "error")
+  try errors.pushStr("another module defines `")
+  try writeName(errors, symbol, unit.path())
+  try errors.pushStr("` under the same symbol, `")
+  try errors.pushBytes(symbol)
+  try errors.pushStr("`\n")
+  return .Ok(failBuild(a, replace(errors, ByteBuf.new(a))))
+}
+
+fn reportLost(a: AllocRef, errors: &mut ByteBuf, what: str, symbol: &[u8]) -> Result<CcOutcome, AllocError> {
+  try errors.pushStr("silk: the ")
+  try errors.pushStr(what)
+  try errors.pushStr(" of `")
+  try writeName(errors, symbol, "")
+  try errors.pushStr("` was lost; this is a bug in the compiler\n")
+  return .Ok(failBuild(a, replace(errors, ByteBuf.new(a))))
+}
+
+// Names the modules of the project in `all` that `graph` lacks because only tests import them, if they
+// have contracts. Says whether it lacks any, with contracts or not.
+fn noteTestModules(a: AllocRef, errors: &mut ByteBuf, all: &MG.ModuleGraph, graph: &MG.ModuleGraph, entry: &[u8], isStdlib: bool) -> Result<bool, AllocError> {
+  var names = try IdentTable.new(a)
+  for (var i = 0usize; i < graph.modules.len(); i++) { _ = try names.intern(graph.modules.at(i).canonicalPath.asBytes()) }
+  var isAny = false
+  for (var i = 0usize; i < all.modules.len(); i++) {
+    const node = all.modules.at(i)
+    const path = node.canonicalPath.asBytes()
+    if (!isAskedFor(entry, path, isStdlib) || Type.isVariant(&names.lookup(path), .Some)) { continue }
+    isAny = true
+    if (!node.hasContracts) { continue }
+    try writeWhere(errors, node.filePath.asBytes(), 0, 0, "note")
+    try errors.pushStr("the contracts of `")
+    try errors.pushBytes(path)
+    try errors.pushStr("` are not checked, because only tests import it; name the file to check them\n")
+  }
+  return .Ok(isAny)
+}
+
+/// Verifies the program that starts at `entry`. It has the signature of a build.
+pub fn run(
+  b: BuildCtx, entry: &[u8], sources: &[ByteBuf], objects: &[ByteBuf], tools: &CcTools, persist: &mut PersistCache,
+) -> Result<CcOutcome, AllocError> {
+  const a = b.alloc
+  const opts = b.opts
+  const start = Instant.now()
+  const stdlib = try resolveSilkStdlibDir(a, opts, b.workingDir, b.exeDir)
+  const key = try reportKey(b, entry, stdlib.asBytes(), tools)
+  // Kept proofs have no questions to export.
+  const isExporting = opts.proof.smtOut.len() != 0
+  // What a kept report depends on is only known of modules.
+  const isReplayable = sources.len + objects.len == 0 && !opts.proof.timings && !isExporting
+  if (!opts.noDiskCache && isReplayable) {
+    if let .Some(hit) = try PersistCache.probeNoOp(a, b.cacheDir, b.exePath, key, true) {
+      const kept = hit.packageTable.asBytes()
+      if (kept.len != 0) {
+        if (hit.restamped.len() != 0) {
+          _ = replace(persist, try openPersistForDriver(a, true, b.cacheDir, b.exePath))
+          try persist.restampNoOp(key, hit.restamped.asBytes())
+        }
+        return finish(a, @cast<i32>(kept[0]), try ByteBuf.fromSlice(a, kept[1..]), start, "no change, ")
+      }
+    }
+  }
+  _ = replace(persist, try openPersistForDriver(a, !opts.noDiskCache, b.cacheDir, b.exePath))
+  // A damaged interface or token would give the proof of another program.
+  persist.checkRecords()
+
+  var errors = ByteBuf.new(a)
+  const macros = PpMode.fromTargetWithFeatures(b.mode, b.target, b.hosted, featuresFromOptions(opts))
+  const predefs = match try buildCompilePredefs(a, opts, b.target, b.workingDir, &macros) {
+    .Ok(value) => value,
+    .Err(message) => { return .Ok(failBuild(a, message)) },
+  }
+  var packages = try opts.packages.duplicate(a)
+  var found = try discoverGraph(a, b.target.id(), opts, b.workingDir, entry, stdlib.asBytes(), persist, &mut packages, false)
+  if (!found.result.ok) {
+    const diags = found.result.diagnostics.asSlice()
+    for (var i = 0usize; i < diags.len; i++) {
+      try appendDiagnostic(&mut errors, diags[i].filePath.asBytes(), diags[i].line, diags[i].col, diags[i].code, diags[i].message.asBytes())
+    }
+    return .Ok(failBuild(a, errors))
+  }
+  const discovered = start.elapsed().asUs()
+  var mods = try initModulesForGraph(a, &found.result.graph)
+  if (!try synthesizeHeaders(b, predefs.asBytes(), &mut found.result.graph, &mut mods, persist, &mut errors)) { return .Ok(failBuild(a, errors)) }
+  const replacedNames = match try replaced(b, predefs.asBytes(), sources, objects, &mut errors) {
+    .Some(names) => names,
+    .None => { return .Ok(failBuild(a, errors)) },
+  }
+  const hasHeaders = mods.ifaces.len() != mods.silkModCount
+  const graph = &found.result.graph
+  const nodes = graph.modules.asSlice()
+  var loader = try Loader.new(b, graph, mods)
+
+  const entryPath = nodes[@cast<usize>(graph.entryId)].canonicalPath.asBytes()
+  const isStdlib = eq(graph.rootDir.asBytes(), stdlib.asBytes())
+  var scope = Vec<u32>.new(a)
+  var isInScope = try Vec<bool>.zeroed(a, nodes.len)
+  for (var i = 0usize; i < nodes.len; i++) {
+    if (!isAskedFor(entryPath, nodes[i].canonicalPath.asBytes(), isStdlib)) { continue }
+    try scope.push(@cast<u32>(i))
+    isInScope.asMutSlice()[i] = true
+  }
+  // What the run is about, and so what a kept report depends on.
+  var whole = graph
+  var allPackages = try opts.packages.duplicate(a)
+  const all = try discoverGraph(a, b.target.id(), opts, b.workingDir, entry, stdlib.asBytes(), persist, &mut allPackages, true)
+  // Nothing would notice when the missing modules appear, so such a report is not kept.
+  const isWhole = all.result.ok || !opts.proof.filter.isEmpty()
+  if (!isWhole) {
+    const why = all.result.diagnostics.asSlice()
+    if (why.len != 0) {
+      try writeWhere(&mut errors, why[0].filePath.asBytes(), why[0].line, why[0].col, "note")
+    }
+    else { try errors.pushStr("note: ") }
+    try errors.pushStr("the modules that only tests import are left out, because they cannot be read")
+    if (why.len != 0) {
+      try errors.pushStr(": ")
+      try errors.pushBytes(why[0].message.asBytes())
+    }
+    try errors.push('\n')
+  }
+  if (all.result.ok && opts.proof.filter.isEmpty() && try noteTestModules(a, &mut errors, &all.result.graph, graph, entryPath, isStdlib)) {
+    whole = &all.result.graph
+    packages = allPackages
+  }
+  var asked = match try collect(b, &mut loader, scope.asSlice(), persist, &mut errors) {
+    .Some(found) => found,
+    .None => { return .Ok(failBuild(a, errors)) },
+  }
+  try loader.seal()
+
+  var program = try Program.new(a)
+  var owners = Vec<u32>.new(a)
+  // For each function, whether it is from the standard library.
+  var isLibrary = Vec<bool>.new(a)
+  var functionDigests = Vec<ContentHash>.new(a)
+  var objectDigests = Vec<ContentHash>.new(a)
+  const units = try loader.units()
+  for (var i = 0usize; i < units.len(); i++) {
+    // The loader keeps the units where they are until the end.
+    const unit: &Unit = unsafe { &*units.asSlice()[i] }
+    const isStd = loader.isLibrary(unit.id)
+    for (var f = 0usize; f < unit.functions.len(); f++) {
+      const function = unit.functions.at(f)
+      if (!try program.addFunction(function, unit.isDestructor.asSlice()[f])) {
+        return reportClash(a, &mut errors, unit, function.name(), function.block(0).startPlace)
+      }
+      try owners.push(@cast<u32>(i))
+      try isLibrary.push(isStd)
+      try functionDigests.push(unit.functionDigests.asSlice()[f])
+    }
+    const first = objectDigests.len()
+    for (var o = 0usize; o < unit.objects.len(); o++) {
+      const digest = unit.objectDigests.asSlice()[o]
+      const symbol = unit.objects.at(o).symbol.asBytes()
+      if (try program.addObject(unit.objects.at(o), unit.isMade.asSlice()[o], unit.canChange.asSlice()[o])) {
+        try objectDigests.push(digest)
+        continue
+      }
+      // Two functions of a module may use the same text.
+      const known = @cast<usize>(program.entity(program.find(symbol)).object)
+      if (known < first || !digest.eq(objectDigests.asSlice()[known])) { return reportClash(a, &mut errors, unit, symbol, 0) }
+    }
+  }
+  for (var i = 0usize; i < replacedNames.len(); i++) { try program.addForeign(*replacedNames.at(i)) }
+  try program.finish()
+  // Code that is there but was not found would count as code outside the program. Only the methods of interfaces,
+  // which have a `$` in the name, and what C code defines have none.
+  for (var i = 0u32; i < program.entityCount(); i++) {
+    const what = program.entity(i)
+    if (what.function != NONE || what.object != NONE || !startsWith(what.name, "silk_")) { continue }
+    if (!Type.isVariant(&findStr(what.name, "$", 0), .None)) { continue }
+    return reportLost(a, &mut errors, "code", what.name)
+  }
+  for (var i = 0usize; i < units.len(); i++) {
+    if let .Some(symbol) = unsafe { &*units.asSlice()[i] }.lost(&program) { return reportLost(a, &mut errors, "code", symbol) }
+  }
+  const loaded = start.elapsed().asUs()
+  var prover = try Prover.new(b, &program, &loader, functionDigests.asSlice(), objectDigests.asSlice(), isLibrary.asSlice(), isInScope.asSlice())
+  const writer = Writer { .program = &program, .units = units.asSlice(), .owners = owners.asSlice() }
+  var tasks = Vec<Task>.new(a)
+  for (var i = 0usize; i < asked.symbols.len(); i++) {
+    const symbol = try loader.unit(asked.modules.asSlice()[i]).nameOf(asked.symbols.at(i).asBytes())
+    const contract = program.find(symbol.asBytes())
+    if (contract == NONE || !program.isContract(contract)) {
+      return reportLost(a, &mut errors, "contract", symbol.asBytes())
+    }
+    if (try prover.ask(contract, i >= asked.own, &mut tasks, persist)) { continue }
+    asked.skipped++
+    try writer.start(&mut errors, contract, "note")
+    try errors.pushStr("the contract of ")
+    try writer.quote(&mut errors, contract)
+    try errors.pushStr(" is not checked, because no type of the program implements the method\n")
+  }
+  const askedCount = tasks.len()
+  const skipped = asked.skipped
+  try prover.prove(tasks, persist)
+  const proved = start.elapsed().asUs()
+
+  const proofs = prover.proofs.asSlice()
+  for (var i = 0usize; i < proofs.len; i++) {
+    try writer.findings(&mut errors, proofs[i].goal, proofs[i].findings.asSlice())
+    if (proofs[i].outcome == .Conditional || proofs[i].outcome == .Partial) { try writeLimits(&mut errors, &writer, &prover, &proofs[i]) }
+  }
+  if (isExporting && !try exportQuestions(a, &mut errors, opts.proof.smtOut.asBytes(), &writer, proofs)) { return .Ok(failBuild(a, errors)) }
+  if (opts.proof.timings) {
+    const times: [3]u64 = { discovered, loaded - discovered, proved - loaded }
+    try writeTimings(&mut errors, &writer, proofs, times[..])
+    try errors.pushU64(@cast<u64>(loader.opened))
+    try errors.pushStr(" of ")
+    try errors.pushU64(@cast<u64>(nodes.len))
+    try errors.pushStr(" modules parsed, ")
+    try errors.pushU64(@cast<u64>(program.functionCount()))
+    try errors.pushStr(" functions lowered\n")
+  }
+  if (askedCount + skipped == 0) {
+    const isAll = opts.proof.filter.isEmpty()
+    try errors.pushStr(isAll ? "no contracts to prove" : "no contract matches the filter")
+    return finish(a, isAll ? 0 : NO_MATCH, errors, start, "")
+  }
+  const counts = try writeCounts(&mut errors, proofs[0..askedCount], askedCount + skipped == 1 ? " contract" : " contracts", skipped)
+  var status = counts.failed != 0 ? FAILED : counts.unknown + counts.conditional + skipped != 0 ? UNSURE : 0
+  if (proofs.len != askedCount) {
+    try errors.pushStr("; ")
+    const others = try writeCounts(&mut errors, proofs[askedCount..], " more they rely on", 0)
+    if (others.failed != 0) { status = FAILED }
+  }
+  if (!hasHeaders && isReplayable && isWhole) {
+    // The entry file stands in for the output that a build would have.
+    var kept = ByteBuf.new(a)
+    try kept.push(@cast<u8>(status))
+    try kept.pushBytes(errors.asBytes())
+    const none = ContentHash { .high = 0, .low = 0 }
+    try recordNoOp(a, whole, &packages, kept.asBytes(), key, { .code = none, .places = none }, entry, false, persist)
+  }
+  try loader.close()
+  return finish(a, status, errors, start, "")
+}
+
+/// Runs `silk verify` on the command line that `lang.driver.runWithPackage` would build.
+pub fn runWithPackage(
+  a: AllocRef, args: &[ByteBuf], defaultTarget: SemTarget, workingDir: &[u8], exePath: &[u8], hostTools: CcTools, pkg: Graph,
+) -> Result<CcOutcome, AllocError> {
+  return runWith(a, args, defaultTarget, workingDir, exePath, hostTools, pkg, .Some(&run))
+}

@@ -25,7 +25,6 @@ import backend.ssa_function {
 import c.embed { EmbedPool }
 import c.ident as Ident
 import c.ident { IdentTable }
-import c.loc as Loc
 import c.standard { LanguageMode }
 import lang.closures as Closures
 import lang.effects as Effects
@@ -35,6 +34,7 @@ import lang.layout { FieldLayout, RecordLayout }
 import lang.lower_data { CDataObject }
 import lang.lower_ssa.body as Body
 import lang.lower_ssa.calls_builtins as Calls
+import lang.lower_ssa.contracts as Contracts
 import lang.lower_ssa.expr_stmt as ExprStmt
 import lang.lower_ssa.numeric as Num
 import lang.lower_ssa.state {
@@ -60,6 +60,7 @@ import lang.lower_ssa.state {
   mangleHeapClosureDropSymbol,
   mangleHeapEffectDropSymbol,
   markFunctionAttributes,
+  placeOf,
   plainLValue,
   resolveAllocatorMethods,
   resolveDeclLinkSymbol,
@@ -165,10 +166,7 @@ fn beginSyntheticFn(
 
   var f = try SsaFunction.make(a, fnSymbol, ptrBits)
   f.inboundsIndex = true
-  if (lines && span.line != 0 && span.chunkInstance != Loc.NO_INSTANCE) {
-    const file = (@cast<u64>(span.chunkInstance) + 1) << 48
-    f.locate(file | ((@cast<u64>(span.line) << 24) | @cast<u64>(span.col)))
-  }
+  if (lines || session.verify) { f.locate(placeOf(span, session.verify)) }
 
   var retCls = try Body.classifyCAbiReturn(a, &session.types, retTy, target, false)
   f.setCallingConvention(CallingConvention.C, false, toAbiExtension(retCls.extension))
@@ -297,6 +295,7 @@ fn beginSyntheticFn(
     .sretPtr = sretPtr,
     .sretLocal = ~0u32,
     .freshInit = false,
+    .ownedValue = NO_EXPR,
     .initDepth = 0,
     .sharedInits = Vec<SharedInit>.new(a),
     .scopeSlots = Vec<usize>.new(a),
@@ -317,7 +316,8 @@ fn beginSyntheticFn(
     .useRealIndirectBr = false,
     .indirectDests = Vec<usize>.new(a),
     .dispatchBlock = ~0usize,
-    .lines = lines,
+    .lines = lines || session.verify,
+    .isVerified = session.verify,
     .hasX86Fma = hasX86Fma,
     .linkFacts = linkFacts,
     .activeLambdaIdx = ~0u32,
@@ -423,6 +423,7 @@ fn lowerEffectThunkBody(
   }
 
   if (th.kind == EffectThunkKind.FnCall) {
+    if (session.verify) { try Contracts.markForward(&mut sf.lowerer) }
     if (th.envTy.isValid() && session.types.hasDrop(th.envTy)) {
       const liveOff = try sf.lowerer.recordTagOrTyFieldOffset(&session.types, th.envTagId, th.envTy, th.argCount)
       const liveAddr = (liveOff == 0) ? envBase : try sf.lowerer.f.offset(envBase, liveOff)
@@ -571,7 +572,6 @@ fn tryCallSuspendRuntimeMethod(
             if (sameBytesSsa(ms[mi].name.asBytes(), methodName)) {
               const retTy = ms[mi].retTy
               const vtTag = ir.vtableTagId
-              const vtTy = ir.vtableTy
               const vtFields = types.tagRecord(vtTag).fields.asSlice()
               const fnPtrTy = (mi < vtFields.len) ? vtFields[mi].ty : TypeId.invalid()
               const fnTy = (fnPtrTy.isValid() && types.isPointer(fnPtrTy))
@@ -585,18 +585,16 @@ fn tryCallSuspendRuntimeMethod(
               const svcSlot = paramSlots[si]
               const dataPtr = try lowerer.f.load(ptrKind, svcSlot, 0, ptrAlign)
               const vtPtr = try lowerer.f.load(ptrKind, svcSlot, lowerer.ptrBytes, ptrAlign)
-              const vtOff = try lowerer.recordTagOrTyFieldOffset(types, vtTag, vtTy, @cast<u32>(mi))
-              const fnPtr = try lowerer.f.load(ptrKind, vtPtr, vtOff, ptrAlign)
+              const callee = try Contracts.loadMethod(lowerer, session, vtPtr, ifIdx, @cast<u32>(mi))
               const fnParams = types.node(fnTy).params.asSlice()
               const voidPtrTy = (fnParams.len > 0usize) ? fnParams[0] : types.voidType()
-              const emptySym: &[u8] = ""
               return Calls.lowerCallValues(
                 lowerer,
                 fnTy,
                 retTy,
                 false,
-                emptySym,
-                fnPtr,
+                callee.contract.asBytes(),
+                callee.address,
                 true,
                 dataPtr,
                 voidPtrTy,
@@ -1625,6 +1623,7 @@ fn lowerCombCatchAll(
 
   sf.lowerer.f.startBlock(okBlk)
   if (srcInfo.okTy.isValid() && types.isNever(srcInfo.okTy)) {
+    if (session.verify) { try Contracts.markGone(&mut sf.lowerer) }
     try sf.lowerer.f.unreachable()
   } else if (!dstUsesWire) {
     if (srcResIsVoid || !srcInfo.okTy.isValid() || types.isVoid(srcInfo.okTy)) {
@@ -2406,7 +2405,7 @@ fn lowerDropGlueFn(
             swTag = try f.cast(Cast.ZExt, rawTag, Kind.integer(32))
           }
         }
-        const swBits = f.kindOf(swTag).bits
+        const swSigned = isSignedCType(types, tagTy, target)
         const doneBlk = try f.newBlock()
         var armBlks = Vec<usize>.new(a)
         var armPayTys = Vec<TypeId>.new(a)
@@ -2415,16 +2414,14 @@ fn lowerDropGlueFn(
         while (vi < vs.len) {
           if (vs[vi].payloadTy.isValid() && types.hasDrop(vs[vi].payloadTy)) {
             const armBlk = try f.newBlock()
-            const rawBits = vs[vi].tagValue.lo
-            const maskedBits = (swBits < 64usize) ? (rawBits & ((1u64 << @cast<u64>(swBits)) - 1)) : rawBits
-            try pairs.push(maskedBits)
-            try pairs.push(@cast<u64>(armBlk))
+            const label = types.labelOf(tagTy, vs[vi].tagValue, target)
+            try f.addCase(&mut pairs, swTag, swSigned, label.lo, label.hi, armBlk)
             try armBlks.push(armBlk)
             try armPayTys.push(vs[vi].payloadTy)
           }
           vi = vi + 1usize
         }
-        try f.switchOn(swTag, pairs.asSlice(), doneBlk)
+        try f.switchWide(swTag, swSigned, pairs.asSlice(), doneBlk)
         const abSlice = armBlks.asSlice()
         const ptSlice = armPayTys.asSlice()
         var ai: usize = 0
