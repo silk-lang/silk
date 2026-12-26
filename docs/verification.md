@@ -348,7 +348,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 | Option | Effect |
 | --- | --- |
 | `--filter <text>` | Only contracts whose name, such as `main.twice`, contains the text |
-| `--budget <n>` | Units of solver work for one question, 600000 by default. One contract may use twice the default, or `n` if that is more |
+| `--budget <n>` | Units of solver work for one question, 600000 by default. One contract may use 800000, or `n` if that is more |
 | `--timings` | Print the time of each phase and contract, and which proofs came from the cache |
 | `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2. A run over several targets makes a directory for each one in `<dir>`, and a run over the members of a workspace one for each member |
 | `--no-cache` | Prove everything again |
