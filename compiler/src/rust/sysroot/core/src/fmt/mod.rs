@@ -314,7 +314,11 @@ impl<'a> ArgumentV1<'a> {
 
     /// Creates a `usize` count argument for dynamic width/precision `Count::Param`.
     #[inline]
+    #[track_caller]
     pub fn from_usize(x: &usize) -> ArgumentV1<'_> {
+        if *x > u16::MAX as usize {
+            crate::panicking::panic("Formatting argument out of range");
+        }
         ArgumentV1 {
             value: x as *const usize as *const (),
             formatter: None,

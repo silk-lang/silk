@@ -483,6 +483,10 @@ pub struct OpenOptions {
     mode: u32,
 }
 
+fn invalid_input(message: &'static str) -> Error {
+    Error::new(ErrorKind::InvalidInput, message)
+}
+
 impl OpenOptions {
     #[must_use]
     pub fn new() -> OpenOptions {
@@ -545,7 +549,12 @@ impl OpenOptions {
             (true, true, false) => Ok(unix::O_RDWR),
             (false, _, true) => Ok(unix::O_WRONLY | unix::O_APPEND),
             (true, _, true) => Ok(unix::O_RDWR | unix::O_APPEND),
-            (false, false, false) => Err(Error::from_raw_os_error(unix::EINVAL)),
+            (false, false, false) if self.create || self.create_new || self.truncate => {
+                Err(invalid_input("creating or truncating a file requires write or append access"))
+            }
+            (false, false, false) => {
+                Err(invalid_input("must specify at least one of read, write, or append access"))
+            }
         }
     }
 
@@ -554,12 +563,14 @@ impl OpenOptions {
             (true, false) => {}
             (false, false) => {
                 if self.truncate || self.create || self.create_new {
-                    return Err(Error::from_raw_os_error(unix::EINVAL));
+                    return Err(invalid_input(
+                        "creating or truncating a file requires write or append access",
+                    ));
                 }
             }
             (_, true) => {
                 if self.truncate && !self.create_new {
-                    return Err(Error::from_raw_os_error(unix::EINVAL));
+                    return Err(invalid_input("append and truncate cannot both be enabled"));
                 }
             }
         }

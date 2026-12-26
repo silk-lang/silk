@@ -589,7 +589,12 @@ pub(crate) fn resolve_range<R: RangeBounds<usize>>(range: &R, len: usize) -> (us
             }
             e + 1
         }
-        Bound::Excluded(&e) => e,
+        Bound::Excluded(&e) => {
+            if e > len {
+                slice_index_fail(0, e, len)
+            }
+            e
+        }
         Bound::Unbounded => len,
     };
     let start = match range.start_bound() {

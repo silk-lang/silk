@@ -9,7 +9,8 @@ pub fn format(args: Arguments<'_>) -> String {
         return String::from(s);
     }
     let mut output = String::new();
-    let _ = core::fmt::write(&mut output, args);
+    core::fmt::write(&mut output, args)
+        .expect("a formatting trait implementation returned an error when the underlying stream did not");
     output
 }
 

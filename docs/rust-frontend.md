@@ -100,7 +100,14 @@ futures, builds and runs this way. For each further crate type of one call the d
 
 The type checker defers a projection that has open variables (`InferTable.deferProjections`, `deferredAssoc`) and
 restores it when the variables are known. MIR construction shares the drop blocks that leave a scope by several ways
-(`mergeDropBlocks`).
+(`mergeDropBlocks`). Calls with more than eight values to drop share the
+blocks that clean up after a panic (`sharedCleanup`); the normal ways out still have a chain of drops each.
+
+The library in `sysroot` is written from the documentation. Some of what it does not promise is kept equal to rustc's,
+because programs show it: the layout and hash function of hash maps, and so their order for a fixed hasher, the way
+types hash themselves, and the fields that `Debug` prints. The vector intrinsics of x86 are plain Rust loops or `asm!`.
+`inline_asm.silk` turns the template of `asm!` into AT&T text for both backends, and `target_features.silk` knows the
+features of the CPU that `#[target_feature]` names.
 
 ## Remaining work
 

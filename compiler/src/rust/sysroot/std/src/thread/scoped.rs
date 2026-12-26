@@ -87,6 +87,7 @@ impl fmt::Debug for Scope<'_, '_> {
     }
 }
 
+#[track_caller]
 pub fn scope<'env, F, T>(f: F) -> T
 where
     F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,

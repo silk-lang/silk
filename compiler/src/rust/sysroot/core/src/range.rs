@@ -460,6 +460,10 @@ impl<A: Step> Iterator for RangeFromIter<A> {
             self.exhausted = false;
         }
         let value = self.start.clone();
+        if !crate::intrinsics::overflow_checks() {
+            self.start = A::forward(value.clone(), 1);
+            return Some(value);
+        }
         match A::forward_checked(value.clone(), 1) {
             Some(next) => self.start = next,
             None => self.exhausted = true,

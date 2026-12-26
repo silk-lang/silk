@@ -322,7 +322,6 @@ impl Duration {
 
     /// The nearest duration.
     #[inline]
-    #[track_caller]
     pub fn from_secs_f64(secs: f64) -> Duration {
         match Self::try_from_secs_f64(secs) {
             Ok(d) => d,
@@ -332,7 +331,6 @@ impl Duration {
 
     /// The nearest duration.
     #[inline]
-    #[track_caller]
     pub fn from_secs_f32(secs: f32) -> Duration {
         Self::from_secs_f64(secs as f64)
     }
@@ -379,28 +377,24 @@ impl Duration {
 
     /// This duration `rhs` times.
     #[inline]
-    #[track_caller]
     pub fn mul_f64(self, rhs: f64) -> Duration {
         Duration::from_secs_f64(rhs * self.as_secs_f64())
     }
 
     /// This duration `rhs` times.
     #[inline]
-    #[track_caller]
     pub fn mul_f32(self, rhs: f32) -> Duration {
         self.mul_f64(rhs as f64)
     }
 
     /// This duration divided by `rhs`.
     #[inline]
-    #[track_caller]
     pub fn div_f64(self, rhs: f64) -> Duration {
         Duration::from_secs_f64(self.as_secs_f64() / rhs)
     }
 
     /// This duration divided by `rhs`.
     #[inline]
-    #[track_caller]
     pub fn div_f32(self, rhs: f32) -> Duration {
         self.div_f64(rhs as f64)
     }
@@ -536,6 +530,7 @@ impl MulAssign<u32> for Duration {
 impl Div<u32> for Duration {
     type Output = Duration;
     #[inline]
+    #[track_caller]
     fn div(self, rhs: u32) -> Duration {
         match self.checked_div(rhs) {
             Some(d) => d,
@@ -546,6 +541,7 @@ impl Div<u32> for Duration {
 
 impl DivAssign<u32> for Duration {
     #[inline]
+    #[track_caller]
     fn div_assign(&mut self, rhs: u32) {
         *self = *self / rhs;
     }
@@ -553,13 +549,13 @@ impl DivAssign<u32> for Duration {
 
 impl Sum for Duration {
     fn sum<I: Iterator<Item = Duration>>(iter: I) -> Duration {
-        iter.fold(Duration::ZERO, |a, b| a + b)
+        iter.fold(Duration::ZERO, |a, b| a.checked_add(b).expect("overflow in iter::sum over durations"))
     }
 }
 
 impl<'a> Sum<&'a Duration> for Duration {
     fn sum<I: Iterator<Item = &'a Duration>>(iter: I) -> Duration {
-        iter.fold(Duration::ZERO, |a, &b| a + b)
+        iter.copied().sum()
     }
 }
 

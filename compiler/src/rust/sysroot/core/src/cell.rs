@@ -537,6 +537,7 @@ impl<T: ?Sized> RefCell<T> {
 
 impl<T: Clone> Clone for RefCell<T> {
     #[inline]
+    #[track_caller]
     fn clone(&self) -> RefCell<T> {
         RefCell::new(self.borrow().clone())
     }
@@ -808,11 +809,9 @@ impl<T> OnceCell<T> {
         if let Some(val) = self.get() {
             return val;
         }
-        let val = f();
-        let _ = self.set(val);
-        match self.get() {
-            Some(v) => v,
-            None => unsafe { crate::hint::unreachable_unchecked() },
+        match self.try_insert(f()) {
+            Ok(v) => v,
+            Err(_) => panic!("reentrant init"),
         }
     }
 
@@ -825,13 +824,10 @@ impl<T> OnceCell<T> {
             return Ok(val);
         }
         match f() {
-            Ok(val) => {
-                let _ = self.set(val);
-                Ok(match self.get() {
-                    Some(v) => v,
-                    None => unsafe { crate::hint::unreachable_unchecked() },
-                })
-            }
+            Ok(val) => match self.try_insert(val) {
+                Ok(v) => Ok(v),
+                Err(_) => panic!("reentrant init"),
+            },
             Err(e) => Err(e),
         }
     }

@@ -982,7 +982,7 @@ pub trait ExactSizeIterator: Iterator {
     #[inline]
     fn len(&self) -> usize {
         let (lower, upper) = self.size_hint();
-        let _ = upper;
+        assert_eq!(upper, Some(lower));
         lower
     }
 
