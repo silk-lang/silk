@@ -1,0 +1,331 @@
+//! Lets a loop that counts in a table keep what its test reads from memory in registers.
+//!
+//! In `for (i = 0; i < p->width; i++) counts[in[i] >> 2]++;` the store could change `p->width` for
+//! all the function knows. Where it goes depends on the data, so nothing that follows the counter
+//! finds its place, but the shift says that it stays in the first 64 elements. `separate` puts a
+//! copy of such a loop beside it that reads the fixed places of its test once. One question in
+//! front of the loop picks the copy: whether these places are apart from the whole table.
+import backend.ssa_appends { definedInside, loopBody, usesOutside }
+import backend.ssa_apart_loops { copyExit, copyInstruction, mapped }
+import backend.ssa_function { Binary, BlockExit, Cast, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const MOST_INSTRUCTIONS: usize = 64
+const MOST_PLACES: usize = 4
+const MOST_TABLE: u64 = 1u64 << 24
+
+/// The largest number an index into a table may stand for.
+pub const MOST_INDEX: u64 = 1u64 << 20
+
+// `size` bytes at `offset` past an address from outside the loop.
+struct Place { base: u64, offset: u64, size: u64 }
+
+fn nothing() -> &'static [u64] {
+  var empty: &'static [u64] = { .ptr = nullptr, .len = 0 }
+  return empty
+}
+
+fn largest(bits: usize) -> u64 { return bits >= 64 ? ~0u64 : (1u64 << @cast<u64>(bits)) - 1 }
+
+// The largest number `value` can be, as far as its own calculation says.
+fn mostOf(f: &SsaFunction, value: u64, depth: usize) -> u64 {
+  const kind = f.kindOf(value)
+  if (!kind.isInteger() || kind.isVector() || kind.bits > 64) { return ~0u64 }
+  const all = largest(kind.bits)
+  if (f.isBits(value)) { return f.constantOf(value).low & all }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0) { return all }
+  const operands = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Cast { operation } => {
+      if (operation != Cast.ZExt && operation != Cast.Trunc) { return all }
+      const inner = mostOf(f, operands[0], depth - 1)
+      return inner < all ? inner : all
+    },
+    Operation.Binary { operation } => {
+      match operation {
+        Binary.Add | Binary.Mul | Binary.And | Binary.Shl | Binary.LShr => {},
+        _ => { return all },
+      }
+      const left = mostOf(f, operands[0], depth - 1)
+      const right = mostOf(f, operands[1], depth - 1)
+      if (operation == Binary.And) { return left < right ? left : right }
+      if (operation == Binary.Add) { return left <= all && right <= all - left ? left + right : all }
+      if (operation == Binary.Mul) { return right == 0 || left <= all / right ? left * right : all }
+      if (!f.isBits(operands[1]) || right >= @cast<u64>(kind.bits)) { return all }
+      if (operation == Binary.LShr) { return left >> right }
+      return left <= all >> right ? left << right : all
+    },
+    _ => { return all },
+  }
+}
+
+// The whole table that the store `id` goes to.
+fn tableOf(f: &SsaFunction, inside: &[bool], id: usize, offset: u64) -> Place {
+  const no: Place = { .base = none(), .offset = 0, .size = 0 }
+  var at = f.operandsOf(id)[1]
+  var place = offset
+  var reach = @cast<u64>(f.kindOf(f.operandsOf(id)[0]).storeSize())
+  for (var depth = 0usize; definedInside(f, inside, at); depth++) {
+    const by = f.producerOf(at)
+    if (by == NONE || depth == 4) { return no }
+    match f.instructionRef(by).operation {
+      Operation.Offset { offset: bytes } => { place += bytes },
+      Operation.Index { .. } => {
+        const most = mostOf(f, f.operandsOf(by)[1], 12)
+        if (most >= MOST_TABLE) { return no }
+        reach += most
+      },
+      _ => { return no },
+    }
+    at = f.operandsOf(by)[0]
+  }
+  if (reach == 0 || place >= MOST_TABLE || !f.kindOf(at).isAddress()) { return no }
+  return Place { .base = at, .offset = place, .size = reach }
+}
+
+// Whether an instruction only calculates.
+fn onlyCalculates(f: &SsaFunction, id: usize) -> bool {
+  match f.instructionRef(id).operation {
+    Operation.Binary { .. } | Operation.Cast { .. } | Operation.Compare { .. } | Operation.Index { .. } | Operation.Offset { .. }
+    | Operation.Select | Operation.Extreme { .. } => { return f.instructionRef(id).secondKind.isUnit() },
+    _ => { return false },
+  }
+}
+
+owned struct Shape {
+  header: usize,
+  body: usize,
+  before: usize,
+  edge: usize,
+  table: Place,
+  // For each instruction of the header, whether it finds the same in every turn.
+  fixed: Vec<bool>,
+  reads: Vec<Place>,
+}
+
+fn takeLoop(f: &SsaFunction, graph: &SsaGraph, inside: &[bool], x: &mut Shape) -> Result<bool, AllocError> {
+  const head = f.block(x.header)
+  const back = inside[head.edges.at(0).block] ? 0usize : 1usize
+  x.body = head.edges.at(back).block
+  if (!inside[x.body] || inside[head.edges.at(1 - back).block] || x.body == x.header) { return .Ok(false) }
+  const body = f.block(x.body)
+  if (body.exit != BlockExit.Jump || body.edges.at(0).block != x.header || head.addressTag != 0 || body.addressTag != 0
+    || head.instructions.len() + body.instructions.len() > MOST_INSTRUCTIONS) { return .Ok(false) }
+  const from = graph.predecessorsOf(x.header)
+  for (var i = 0usize; i < from.len; i++) {
+    if (inside[from[i]] || !graph.reaches(from[i])) { continue }
+    if (x.before != NONE || f.block(from[i]).exit == BlockExit.IndirectBranch) { return .Ok(false) }
+    x.before = from[i]
+    const edges = f.block(from[i]).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block != x.header) { continue }
+      if (x.edge != NONE) { return .Ok(false) }
+      x.edge = e
+    }
+  }
+  if (x.before == NONE || x.edge == NONE) { return .Ok(false) }
+  // One store, to a table, and plain reads.
+  const ids = body.instructions.asSlice()
+  for (var k = 0usize; k < ids.len; k++) {
+    if (f.instructionRef(ids[k]).removed) { continue }
+    match f.instructionRef(ids[k]).operation {
+      Operation.Load { isVolatile, .. } => { if (isVolatile) { return .Ok(false) } },
+      Operation.Store { offset, isVolatile, .. } => {
+        if (isVolatile || x.table.size != 0) { return .Ok(false) }
+        x.table = tableOf(f, inside, ids[k], offset)
+        if (x.table.size == 0) { return .Ok(false) }
+      },
+      _ => { if (!onlyCalculates(f, ids[k])) { return .Ok(false) } },
+    }
+  }
+  if (x.table.size == 0) { return .Ok(false) }
+  x.fixed = try Vec<bool>.zeroed(f.allocator(), f.instructionCount())
+  const tests = head.instructions.asSlice()
+  for (var k = 0usize; k < tests.len; k++) {
+    const inst = f.instructionRef(tests[k])
+    if (inst.removed) { continue }
+    var isFixed = true
+    const operands = f.operandsOf(tests[k])
+    for (var i = 0usize; i < operands.len; i++) {
+      if (!definedInside(f, inside, operands[i])) { continue }
+      const maker = f.producerOf(operands[i])
+      if (maker == NONE || !x.fixed.asSlice()[maker]) { isFixed = false }
+    }
+    if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+      if (isVolatile || !isFixed) { return .Ok(false) }
+      var base = operands[0]
+      var place = offset
+      while (definedInside(f, inside, base)) {
+        const at = f.producerOf(base)
+        if let Operation.Offset { offset: bytes } = f.instructionRef(at).operation { place += bytes } else { return .Ok(false) }
+        base = f.operandsOf(at)[0]
+      }
+      if (x.reads.len() == MOST_PLACES || place >= MOST_TABLE || !f.kindOf(base).isAddress()) { return .Ok(false) }
+      try x.reads.push(Place { .base = base, .offset = place, .size = @cast<u64>(inst.kind.storeSize()) })
+    } else if (!onlyCalculates(f, tests[k])) { return .Ok(false) }
+    x.fixed.asMutSlice()[tests[k]] = isFixed
+  }
+  if (x.reads.isEmpty()) { return .Ok(false) }
+  const later = try usesOutside(f, graph, inside)
+  return .Ok(later.isEmpty())
+}
+
+/// Whether the `size` bytes from `start` and the `other` bytes from `next` have none in common,
+/// wherever addresses wrap. All four are numbers.
+pub fn askApart(f: &mut SsaFunction, start: u64, size: u64, next: u64, other: u64) -> Result<u64, AllocError> {
+  const ahead = try f.binary(Binary.Sub, next, start)
+  const behind = try f.binary(Binary.Sub, start, next)
+  const after = try f.compare(Predicate.Uge, ahead, size)
+  const before = try f.compare(Predicate.Uge, behind, other)
+  return f.binary(Binary.And, after, before)
+}
+
+fn startOf(f: &mut SsaFunction, place: &Place) -> Result<u64, AllocError> {
+  const base = try f.cast(Cast.PtrToInt, place.base, Kind.integer(64))
+  if (place.offset == 0) { return .Ok(base) }
+  const more = try f.integer(64, place.offset)
+  return f.binary(Binary.Add, base, more)
+}
+
+fn copyLoop(f: &mut SsaFunction, x: &Shape) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var now = Vec<u64>.new(a)
+  try now.pushRepeated(none(), f.valueCount())
+  var copies = Vec<usize>.new(a)
+  try copies.pushRepeated(NONE, f.blockCount())
+  var passed = Vec<u64>.new(a)
+  try passed.pushSlice(f.block(x.before).edges.at(x.edge).arguments.asSlice())
+  const front = try f.newBlock()
+  const blocks: [2]usize = { x.header, x.body }
+  for (var i = 0usize; i < 2; i++) {
+    const made = try f.newBlock()
+    copies.asMutSlice()[blocks[i]] = made
+    for (var k = 0usize; k < f.block(blocks[i]).parameters.len(); k++) {
+      const param = f.block(blocks[i]).parameters.asSlice()[k]
+      const kind = f.kindOf(param)
+      now.asMutSlice()[@cast<usize>(param)] = try f.addParameter(made, kind)
+    }
+  }
+  f.startBlock(front)
+  const place = f.block(x.header).place
+  const tests = f.block(x.header).instructions.len()
+  for (var k = 0usize; k < tests; k++) {
+    const id = f.block(x.header).instructions.asSlice()[k]
+    if (!f.instructionRef(id).removed && x.fixed.asSlice()[id]) { _ = try copyInstruction(f, &mut now, id) }
+  }
+  f.locate(place)
+  const table = try startOf(f, &x.table)
+  const size = try f.integer(64, x.table.size)
+  var test = none()
+  for (var i = 0usize; i < x.reads.len(); i++) {
+    const read = x.reads.asSlice()[i]
+    const at = try startOf(f, &read)
+    const bytes = try f.integer(64, read.size)
+    const isApart = try askApart(f, table, size, at, bytes)
+    test = test == none() ? isApart : try f.binary(Binary.And, test, isApart)
+  }
+  _ = try f.branchWith(test, copies.asSlice()[x.header], passed.asSlice(), x.header, passed.asSlice())
+  for (var i = 0usize; i < 2; i++) {
+    f.startBlock(copies.asSlice()[blocks[i]])
+    const count = f.block(blocks[i]).instructions.len()
+    for (var k = 0usize; k < count; k++) {
+      const id = f.block(blocks[i]).instructions.asSlice()[k]
+      if (!f.instructionRef(id).removed && !x.fixed.asSlice()[id]) { _ = try copyInstruction(f, &mut now, id) }
+    }
+    _ = try copyExit(f, now.asSlice(), copies.asSlice(), blocks[i])
+  }
+  _ = try f.setEdge(x.before, x.edge, front, nothing())
+  return .Ok(true)
+}
+
+/// Copies loops that count in a table and whose test reads memory. Answers whether there were any;
+/// `graph` does not describe the function then.
+pub fn separate(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  const a = f.allocator()
+  const order = graph.reversePostorder()
+  var changed = false
+  for (var i = order.len; i > 0; i--) {
+    const header = order[i - 1]
+    if (f.block(header).exit != BlockExit.Branch || f.block(header).parameters.isEmpty()) { continue }
+    var reads = false
+    const ids = f.block(header).instructions.asSlice()
+    for (var k = 0usize; k < ids.len && !reads; k++) {
+      if (f.instructionRef(ids[k]).removed) { continue }
+      if let Operation.Load { .. } = f.instructionRef(ids[k]).operation { reads = true }
+    }
+    if (!reads) { continue }
+    var latches = 0usize
+    const inside = try loopBody(f, graph, header, &mut latches)
+    if (latches != 1) { continue }
+    var x: Shape = {
+      .header = header, .body = NONE, .before = NONE, .edge = NONE, .table = Place { .base = none(), .offset = 0, .size = 0 },
+      .fixed = Vec<bool>.new(a), .reads = Vec<Place>.new(a),
+    }
+    var blocks = 0usize
+    for (var b = 0usize; b < inside.len(); b++) { if (inside.asSlice()[b]) { blocks++ } }
+    if (blocks != 2 || !(try takeLoop(f, graph, inside.asSlice(), &mut x))) { continue }
+    _ = try copyLoop(f, &x)
+    changed = true
+  }
+  if (changed) { _ = try f.compact() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_tallies reads the bound of a loop once when the table is apart from it" {
+  var a = testAlloc()
+  const word = Kind.integer(64)
+  const half = Kind.integer(32)
+  // for (i = 0; i < p->width; i++) counts[in[i] >> 2] += 1;
+  // 1: the index is not bounded. 2: another store. 3: the bound is read from where the counter
+  // says. 4: something is called. 5: the count is used afterwards.
+  for (var variant = 0usize; variant < 6; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(word)
+    const fields = expectOk(f.argument(Kind.address(64)))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const counts = expectOk(f.argument(Kind.address(64)))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const zero = expectOk(f.integer(64, 0))
+    const one = expectOk(f.integer(64, 1))
+    const two = expectOk(f.integer(64, 2))
+    const small = expectOk(f.integer(32, 1))
+    var first: [1]u64 = { zero }
+    f.startBlock(0)
+    _ = expectOk(f.jumpWith(1, first[..]))
+    f.startBlock(1)
+    const place = variant == 3 ? expectOk(f.indexed(fields, i)) : fields
+    const bound = expectOk(f.load(word, place, 8, 8))
+    const more = expectOk(f.compare(Predicate.Ult, i, bound))
+    _ = expectOk(f.branchIf(more, 2, 3))
+    f.startBlock(2)
+    const read = expectOk(f.indexed(from, i))
+    const byte = expectOk(f.load(variant == 1 ? word : Kind.integer(8), read, 0, 1))
+    const wide = variant == 1 ? byte : expectOk(f.cast(Cast.ZExt, byte, word))
+    const high = expectOk(f.binary(Binary.LShr, wide, two))
+    const scaled = expectOk(f.binary(Binary.Shl, high, two))
+    const at = expectOk(f.indexed(counts, scaled))
+    const before = expectOk(f.load(half, at, 0, 4))
+    const after = expectOk(f.binary(Binary.Add, before, small))
+    _ = expectOk(f.store(after, at, 0, 4))
+    if (variant == 2) { _ = expectOk(f.store(small, read, 0, 1)) }
+    if (variant == 4) { _ = expectOk(f.call("other", nothing(), Kind.unit())) }
+    var again: [1]u64 = { expectOk(f.binary(Binary.Add, i, one)) }
+    _ = expectOk(f.jumpWith(1, again[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(variant == 5 ? i : zero))
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(separate(&mut f, &graph)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    // The question, and a copy of the test and the body.
+    expectEqual(f.blockCount(), variant == 0 ? 7usize : 4usize)
+  }
+}
