@@ -65,15 +65,16 @@ A function gets the running machine `m`. It can change `m.context`, and returns 
 | `.Ignore` | Not handled here. The parent is asked next |
 | `.History(state)`, `.DeepHistory(state)` | Return to the child that was active when this state was left, or to all levels below it |
 
-`m` is a `Running<State, Event, Order, Task>`: the actor, lent for the step. It has the methods of the `Actor` that `start` returns, but cannot be moved, replaced or kept. A function that several transitions share takes it like this:
+`m` is a `machine.Running<State, Event, Order, Task>`: the actor, lent for the step. It has the methods of the `Actor` that `start` returns, but cannot be moved, replaced or kept. Functions that several transitions share take it like this:
 
 ```silk
-fn addTax(m: &mut Running<State, Event, Order, Task>) { m.context.total += m.context.total / 10 }
+fn canPay(m: &machine.Running<State, Event, Order, Task>) -> bool { return m.context.total > 0 }
+fn addTax(m: &mut machine.Running<State, Event, Order, Task>) { m.context.total += m.context.total / 10 }
 ```
 
-Outside of a step, `addTax(order.running())` does the same with an actor of your own.
+`Running` and `Actor` are different types, so a function that takes an `Actor` does not accept `m`. The other way round there are two methods: with an actor of your own, call `canPay(order.view())` and `addTax(order.running())`.
 
-`m.send(event)` queues an event until the step is over. `m.perform(task)` asks for work. `m.sendAfter(delay, event)` sets a timer that outlives the state, and `m.cancel(id)` removes it.
+`m.send(event)` queues an event until the step is over. `m.perform(task)` asks for work. `m.sendAfter(delay, event)` sets a timer that outlives the state, and `m.cancel(id)` removes it. `m.stop()` and `m.fail(why)` end the machine as soon as the function has returned: no state is entered after that and no event is handled.
 
 A state can also have:
 
@@ -90,7 +91,9 @@ A state can also have:
 
 A transition leaves and enters only what lies between the state that owns it and its target. Their closest common parent stays, and so do regions the target is not in.
 
-The chart itself takes `.on`, `.after` and `.entry` too, and `.invariants`: conditions the context meets after every step. When one is broken the machine stops with `.Failed(.Invariant(name))`.
+The chart itself takes `.on`, `.after` and `.entry` too. It is not a state, so a function in its `.entry` or `.after` names a second parameter that means nothing: `.entry = |m, _| { ... }`.
+
+`.invariants` are conditions the context meets after every step, the last one included. When one is broken the machine stops with `.Failed(.Invariant(name))`.
 
 ## Time and tasks
 
@@ -239,7 +242,7 @@ if let .Some(index) = walk.to(.Declined) {
 
 `store.save(&order, a, &mut bytes)` writes an actor with its timers, its running tasks and the actors it spawned, and `store.load(a, &CHECKOUT, bytes)` continues it. No entry function runs again, and tasks that were running are asked for again under the same id. Take every `nextAction` before saving.
 
-States, events, tasks and the context of a saved machine hold no text (`str`): a loaded actor may outlive the bytes. Use an enum for a fixed set of texts, or a number that the program looks up.
+States, events, tasks and the context of a saved machine hold no text (`str`): a loaded actor may outlive the bytes. Use an enum for a fixed set of texts, or a number that the program looks up. A machine with text can still be spawned, but then the actors around it cannot be saved either.
 
 A chart has a `.version`. After raising it, read an old save with the old types and choose where to go on:
 
