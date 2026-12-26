@@ -1,0 +1,231 @@
+//! Calls in loops that give the same address every time.
+//!
+//! The C library tells where a thread keeps `errno` and the tables behind `isspace` and `toupper`
+//! by functions without parameters that it declares `const`. A loop over a text calls one of them
+//! for every character. The call goes ahead of the outermost loop that makes it on every turn, and
+//! what is read through the address can follow it if the loop writes nothing.
+//!
+//! `const` alone does not allow that. The call may come after a test that decides whether the
+//! function can be called at all, and its new place is ahead of the test. So this is only done for
+//! the functions in [`isHarmless`], which always return and do nothing else.
+import backend.ssa_function {
+  Binary, BlockExit, CallingConvention, Kind, Operation, Predicate, SsaFunction, none
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_loop_util { preheaderOf }
+import backend.ssa_verification as ssa_verification
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.text { eq as sameBytes }
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// Each address needs a register or a place in the frame for as long as the loop runs.
+const MOST: usize = 4
+
+fn isHarmless(name: &[u8]) -> bool {
+  const names: [4]str = { "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc", "__errno_location" }
+  for (var i: usize = 0; i < 4; i++) { if (sameBytes(names[i], name)) { return true } }
+  return false
+}
+
+// The function that instruction `id` calls if it is one of `names` and gives an address for nothing.
+fn stableCallee(f: &SsaFunction, id: usize, names: &[ByteBuf]) -> usize {
+  const inst = f.instructionRef(id)
+  if (inst.removed) { return NOTHING }
+  if let Operation.Call { symbol, fixed, abi, returnsTwice } = inst.operation {
+    if (returnsTwice || fixed != NOTHING || inst.operandCount != 0 || inst.resultCount() != 1 || !inst.kind.isAddress()
+      || (abi != NOTHING && (f.callAbi(abi).callingConvention != CallingConvention.C || f.callAbi(abi).parameterCount != 0))) { return NOTHING }
+    const name = f.symbolName(symbol)
+    for (var i: usize = 0; i < names.len; i++) { if (sameBytes(names[i].asBytes(), name)) { return isHarmless(name) ? symbol : NOTHING } }
+  }
+  return NOTHING
+}
+
+fn callsIn(f: &SsaFunction, block: usize, symbol: usize, names: &[ByteBuf]) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  for (var i: usize = 0; i < ids.len; i++) { if (stableCallee(f, ids[i], names) == symbol) { return true } }
+  return false
+}
+
+// The blocks of the loop at `header`. None if there is no loop.
+fn loopAt(f: &SsaFunction, graph: &SsaGraph, header: usize) -> Result<Vec<bool>, AllocError> {
+  const a = f.allocator()
+  var inside = Vec<bool>.new(a)
+  var work = Vec<usize>.new(a)
+  const incoming = graph.predecessorsOf(header)
+  for (var i: usize = 0; i < incoming.len; i++) {
+    if (!graph.reaches(incoming[i]) || !graph.dominates(header, incoming[i])) { continue }
+    if (inside.isEmpty()) {
+      try inside.pushRepeated(false, f.blockCount())
+      inside.asMutSlice()[header] = true
+    }
+    if (!inside.asSlice()[incoming[i]]) {
+      inside.asMutSlice()[incoming[i]] = true
+      try work.push(incoming[i])
+    }
+  }
+  while let .Some(block) = work.pop() {
+    const before = graph.predecessorsOf(block)
+    for (var i: usize = 0; i < before.len; i++) {
+      if (inside.asSlice()[before[i]] || !graph.reaches(before[i])) { continue }
+      inside.asMutSlice()[before[i]] = true
+      try work.push(before[i])
+    }
+  }
+  return .Ok(inside)
+}
+
+// Whether no turn of the loop at `header` gets back to it without a call of `symbol`.
+fn everyTurn(f: &SsaFunction, inside: &[bool], header: usize, symbol: usize, names: &[ByteBuf]) -> Result<bool, AllocError> {
+  if (callsIn(f, header, symbol, names)) { return .Ok(true) }
+  const a = f.allocator()
+  var seen = try Vec<bool>.zeroed(a, inside.len)
+  var work = Vec<usize>.new(a)
+  try work.push(header)
+  while let .Some(block) = work.pop() {
+    const edges = f.block(block).edges.asSlice()
+    for (var i: usize = 0; i < edges.len; i++) {
+      const to = edges[i].block
+      if (to == header) { return .Ok(false) }
+      if (to >= inside.len || !inside[to] || seen.asSlice()[to] || callsIn(f, to, symbol, names)) { continue }
+      seen.asMutSlice()[to] = true
+      try work.push(to)
+    }
+  }
+  return .Ok(true)
+}
+
+// Moves the calls of `symbol` ahead of the outermost loop for each. `same` gets the address that takes
+// the place of another.
+fn hoistOne(f: &mut SsaFunction, graph: &SsaGraph, symbol: usize, names: &[ByteBuf], same: &mut Vec<u64>) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var any = false
+  // An outer loop comes before those in it. A block that is added here leads to a loop that comes
+  // later or to this one, so that `graph` still holds for the rest.
+  const sequence = graph.reversePostorder()
+  for (var at: usize = 0; at < sequence.len; at++) {
+    const header = sequence[at]
+    const inside = try loopAt(f, graph, header)
+    if (inside.isEmpty()) { continue }
+    var calls = Vec<usize>.new(a)
+    for (var b: usize = 0; b < inside.len(); b++) {
+      if (!inside.asSlice()[b]) { continue }
+      const ids = f.block(b).instructions.asSlice()
+      for (var i: usize = 0; i < ids.len; i++) { if (stableCallee(f, ids[i], names) == symbol) { try calls.push(ids[i]) } }
+    }
+    if (calls.isEmpty() || !try everyTurn(f, inside.asSlice(), header, symbol, names)) { continue }
+    const ahead = try preheaderOf(f, graph, inside.asSlice(), header)
+    const first = calls.asSlice()[0]
+    const end = f.block(ahead).instructions.len()
+    _ = try f.moveInstruction(first, ahead, end)
+    for (var i: usize = 1; i < calls.len(); i++) {
+      const other = calls.asSlice()[i]
+      same.asMutSlice()[@cast<usize>(f.instructionRef(other).result)] = f.instructionRef(first).result
+      f.remove(other)
+    }
+    any = true
+  }
+  return .Ok(any)
+}
+
+/// Moves calls of the functions in `names`, which are declared `const`, out of the loops of `f`.
+/// Answers whether it moved any.
+pub fn hoist(f: &mut SsaFunction, names: &[ByteBuf]) -> Result<bool, AllocError> {
+  if (names.len == 0 || f.blockCount() < 2 || f.hasReturnsTwice() || f.hasIndirectBranch()) { return .Ok(false) }
+  var symbols = Vec<usize>.new(f.allocator())
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var i: usize = 0; i < ids.len; i++) {
+      if let Operation.InlineAsm { .. } = f.instructionRef(ids[i]).operation { return .Ok(false) }
+      const symbol = stableCallee(f, ids[i], names)
+      if (symbol == NOTHING || symbols.len() == MOST) { continue }
+      var known = false
+      for (var k: usize = 0; k < symbols.len(); k++) { if (symbols.asSlice()[k] == symbol) { known = true } }
+      if (!known) { try symbols.push(symbol) }
+    }
+  }
+  var any = false
+  for (var k: usize = 0; k < symbols.len(); k++) {
+    const graph = try SsaGraph.of(f.allocator(), f)
+    if (!graph.hasBackEdge()) { break }
+    var same = Vec<u64>.new(f.allocator())
+    try same.pushRepeated(none(), f.valueCount())
+    if (!try hoistOne(f, &graph, symbols.asSlice()[k], names, &mut same)) { continue }
+    // The blocks that were added have parameters.
+    try same.pushRepeated(none(), f.valueCount() - same.len())
+    f.substitute(&mut same)
+    f.sweep()
+    any = true
+  }
+  return .Ok(any)
+}
+
+test "backend.ssa_stable_calls moves a call out of the loops that make it on every turn" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  const pointer = Kind.address(64)
+  // for (j = 0; j < n; j++) sum += j == 7 ? *place() : *place(), where `place` is `__errno_location`.
+  // 1: only one of the two arms calls it. 2: a function that is only `const`. 3: it is not declared so.
+  for (var variant: usize = 0; variant < 4; variant++) {
+    const name: str = variant == 2 ? "place" : "__errno_location"
+    var f = expectOk(SsaFunction.make(a, "turns", 64))
+    const n = expectOk(f.argument(word))
+    f.setResult(word)
+    const entry = expectOk(f.newBlock())
+    const header = expectOk(f.newBlock())
+    const body = expectOk(f.newBlock())
+    const one = expectOk(f.newBlock())
+    const two = expectOk(f.newBlock())
+    const after = expectOk(f.newBlock())
+    const exit = expectOk(f.newBlock())
+    f.startBlock(entry)
+    const zero = expectOk(f.integer(64, 0))
+    const start: [2]u64 = { zero, zero }
+    _ = expectOk(f.jumpWith(header, start[..]))
+    const j = expectOk(f.addParameter(header, word))
+    const sum = expectOk(f.addParameter(header, word))
+    f.startBlock(header)
+    const isMore = expectOk(f.compare(Predicate.Ult, j, n))
+    _ = expectOk(f.branchIf(isMore, body, exit))
+    f.startBlock(body)
+    const seven = expectOk(f.integer(64, 7))
+    const isSeven = expectOk(f.compare(Predicate.Eq, j, seven))
+    _ = expectOk(f.branchIf(isSeven, one, two))
+    const nothing: [0]u64 = {}
+    f.startBlock(one)
+    var first = zero
+    if (variant != 1) {
+      const at = expectOk(f.call(name, nothing[..], pointer))
+      first = expectOk(f.load(word, at, 0, 8))
+    }
+    var given: [1]u64 = { first }
+    _ = expectOk(f.jumpWith(after, given[..]))
+    f.startBlock(two)
+    const at = expectOk(f.call(name, nothing[..], pointer))
+    given[0] = expectOk(f.load(word, at, 0, 8))
+    _ = expectOk(f.jumpWith(after, given[..]))
+    const more = expectOk(f.addParameter(after, word))
+    f.startBlock(after)
+    const step = expectOk(f.integer(64, 1))
+    var again: [2]u64 = { expectOk(f.binary(Binary.Add, j, step)), 0 }
+    again[1] = expectOk(f.binary(Binary.Add, sum, more))
+    _ = expectOk(f.jumpWith(header, again[..]))
+    f.startBlock(exit)
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    var names = Vec<ByteBuf>.new(a)
+    if (variant != 3) { _ = expectOk(names.push(expectOk(ByteBuf.fromStr(a, name)))) }
+    expectTrue(expectOk(hoist(&mut f, names.asSlice())) == (variant == 0))
+    expectTrue(match expectOk(ssa_verification.check(a, &f)) { .None => true, .Some(_) => false })
+    var calls: usize = 0
+    for (var i: usize = 0; i < f.instructionCount(); i++) {
+      if (!f.instructionRef(i).removed && Type.isVariant(&f.instructionRef(i).operation, .Call)) {
+        calls++
+        expectTrue((f.instructionRef(i).block == 0) == (variant == 0))
+      }
+    }
+    expectEqual(calls, variant == 0 || variant == 1 ? 1usize : 2usize)
+  }
+}
