@@ -1,0 +1,176 @@
+//! The standard library as every compilation starts with it, in a file that is mapped instead of
+//! read (`rust.sysroot_image`).
+//!
+//! The image has the symbols, the metadata and the imported types, traits and impls of `core`,
+//! `alloc` and `std`, exactly as loading these three crates into an empty compilation leaves them.
+//! It lives in an arena of `driver.memory_image` and stands next to the crates that it was made from.
+import driver.memory_image as memory_image
+import driver.memory_image { Arena }
+import rust.crate_loader { ExternCrates, LoadedCrate }
+import rust.layout as layout
+import rust.mono as mono
+import rust.options { Edition }
+import rust.span { IdentInterner }
+import rust.traits { ImportedCrates, TraitEnv }
+import rust.types { TypeArena }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.fs { StatBatch }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.layout as mem_layout
+import std.mem.ops { replace, take }
+import std.path as path_mod
+import std.text { eq }
+
+// Away from the C session's arena, and as far from everything else.
+const BASE: usize = 0x180000000000usize
+const RESERVED: usize = 0x1000000000usize
+const FILE: str = "sysroot_image.bin"
+const CRATE_COUNT: usize = 3
+const CRATES: [CRATE_COUNT]str = { "core", "alloc", "std" }
+
+/// The loaded standard library.
+pub owned struct Sysroot {
+  pub interner: IdentInterner,
+  pub crates: Vec<LoadedCrate>,
+  pub imported: ImportedCrates,
+}
+
+/// The memory of a mapped image. It has to outlive everything that came from the image.
+pub struct SysrootImage {
+  arena: *Arena,
+  // Where the `Option<Sysroot>` is.
+  root: *Option<Sysroot>,
+}
+
+impl Drop for SysrootImage {
+  fn drop(self: &mut Self) {
+    unsafe { memory_image.unmap(self.arena) }
+  }
+}
+
+impl SysrootImage {
+  /// Moves the library out. Only the first call gives it.
+  pub fn takeSysroot(self: &mut Self) -> Option<Sysroot> {
+    return unsafe { take<Sysroot>(&mut *self.root) }
+  }
+}
+
+fn crateFile(a: AllocRef, dir: str, crateName: str, ending: str) -> Result<ByteBuf, AllocError> {
+  var name = try ByteBuf.fromStr(a, "lib")
+  try name.pushStr(crateName)
+  try name.pushStr(ending)
+  return path_mod.join(a, dir, name.asStr())
+}
+
+// The state of the files that an image is made from.
+fn keyOf(a: AllocRef, dir: str, targetTriple: str) -> Result<Option<ContentHash>, AllocError> {
+  var s = ContentHash.stream()
+  s.appendWord(@cast<u64>(dir.len), 8)
+  s.appendStr(dir)
+  s.appendStr(targetTriple)
+  var batch = StatBatch.new(a)
+  const endings: [2]str = { ".vrmeta", ".vrmir" }
+  for (var i: usize = 0; i < CRATE_COUNT * 2; i++) {
+    var path = try crateFile(a, dir, CRATES[i / 2], endings[i % 2])
+    const stat = try batch.stat(path.asBytes())
+    if (!stat.exists) { return .Ok(.None) }
+    s.appendWord(stat.size, 8)
+    s.appendWord(@cast<u64>(stat.mtimeSec), 8)
+    s.appendWord(@cast<u64>(stat.mtimeNsec), 8)
+    s.appendWord(@cast<u64>(stat.ctimeSec), 8)
+    s.appendWord(@cast<u64>(stat.ctimeNsec), 8)
+  }
+  return memory_image.fullKey(a, "rust-sysroot-v1", s.finish())
+}
+
+/// The image in `dir`, where the built standard library is, or `None` if there is none that this
+/// compiler can use.
+pub fn open(a: AllocRef, dir: str, targetTriple: str) -> Result<Option<SysrootImage>, AllocError> {
+  static if (memory_image.SUPPORTED) {
+    const key = match try keyOf(a, dir, targetTriple) { .Some(k) => k, .None => { return .Ok(.None) } }
+    var path = try path_mod.join(a, dir, FILE)
+    const arena = try memory_image.mapFile(a, path.asStr(), BASE, RESERVED, key)
+    if (arena == nullptr) { return .Ok(.None) }
+    unsafe {
+      _ = memory_image.bind(arena)
+      var image = SysrootImage { .arena = arena, .root = @cast<*Option<Sysroot>>((*arena).root) }
+      if let .Some(sysroot) = &mut *image.root {
+        const crates = sysroot.crates.asMutSlice()
+        for (var i: usize = 0; i < crates.len; i++) {
+          var metaPath = try crateFile(a, dir, CRATES[i], ".vrmeta")
+          var mirPath = try crateFile(a, dir, CRATES[i], ".vrmir")
+          const metaFile = match fs.MappedFile.openReadOnly(a, metaPath.asStr()) { .Ok(f) => f, .Err(_) => { return .Ok(.None) } }
+          const mirFile = match fs.MappedFile.openReadOnly(a, mirPath.asStr()) { .Ok(f) => f, .Err(_) => { return .Ok(.None) } }
+          if let .Some(m) = &mut crates[i].meta { m.attachMapping(metaFile) }
+          crates[i].mir = .Some(mono.VrmirBytes.Mapped(mirFile))
+        }
+      }
+      return .Ok(.Some(image))
+    }
+  } else {
+    return .Ok(.None)
+  }
+}
+
+// Loads and imports the crates in `dir` with everything in the arena of `at`.
+unsafe fn fill(at: AllocRef, dir: str, targetTriple: str) -> Result<Option<usize>, AllocError> {
+  var interner = try IdentInterner.new(at)
+  var exts = try ExternCrates.new(at, "")
+  for (var i: usize = 0; i < CRATE_COUNT; i++) {
+    if (!try exts.loadSysrootCrate(CRATES[i], dir, &mut interner)) { return .Ok(.None) }
+    // Each depends only on the ones before it.
+    if (exts.list.len() != i + 1) { return .Ok(.None) }
+    const m = match &exts.list.asSlice()[i].meta { .Some(found) => found, .None => { return .Ok(.None) } }
+    if (!eq(m.targetTriple.asStr(), targetTriple)) { return .Ok(.None) }
+  }
+  var imported = ImportedCrates {
+    .types = try TypeArena.new(at),
+    .adts = layout.AdtRegistry.new(at),
+    // Whoever takes it sets the edition.
+    .traitEnv = try TraitEnv.new(at, Edition.E2021),
+    .count = CRATE_COUNT,
+  }
+  const loaded = exts.list.asMutSlice()
+  for (var i: usize = 0; i < loaded.len; i++) {
+    if let .Some(m) = &mut loaded[i].meta {
+      _ = try imported.traitEnv.importCrateMetadata(@cast<u32>(i + 1), m, &mut imported.types, &mut imported.adts, &interner)
+      m.detachMapping()
+    }
+    loaded[i].mir = .None
+  }
+  const root = @cast<*Option<Sysroot>>(try at.allocZeroed(mem_layout.of<Option<Sysroot>>()))
+  *root = .Some(Sysroot {
+    .interner = interner, .crates = replace(&mut exts.list, Vec<LoadedCrate>.new(at)), .imported = imported
+  })
+  return .Ok(.Some(@cast<usize>(root)))
+}
+
+/// Leaves an image in `dir` for later compilations. This one cannot use it.
+pub fn make(a: AllocRef, dir: str, targetTriple: str) -> Result<bool, AllocError> {
+  static if (memory_image.SUPPORTED) {
+    const key = match try keyOf(a, dir, targetTriple) { .Some(k) => k, .None => { return .Ok(false) } }
+    var path = try path_mod.join(a, dir, FILE)
+    // Where nothing can be written, every build would do this work for nothing.
+    var probe = try ByteBuf.fromStr(a, path.asStr())
+    try probe.pushStr(".probe")
+    if let .Err(_) = fs.writeFile(a, probe.asStr(), "") { return .Ok(false) }
+    _ = fs.removeFile(a, probe.asStr())
+    const arena = memory_image.mapNew(BASE, RESERVED, key)
+    if (arena == nullptr) { return .Ok(false) }
+    unsafe {
+      var done = false
+      if let .Some(root) = try fill(memory_image.bind(arena), dir, targetTriple) {
+        (*arena).root = root
+        done = try (*arena).write(a, path.asStr())
+      }
+      memory_image.unmap(arena)
+      return .Ok(done)
+    }
+  } else {
+    return .Ok(false)
+  }
+}
