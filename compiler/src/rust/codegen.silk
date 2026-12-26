@@ -36,10 +36,12 @@ import backend.ssa_function {
   Kind,
   OptLevel as SsaOptLevel,
   SsaFunction,
+  SsaTarget,
   attributeAlwaysInline,
   attributeInlineHint,
   attributeNoInline,
 }
+import backend.ssa_inline { InlineCandidate }
 import backend.ssa_legalize { LegalizeOptions, legalize as ssaLegalize }
 import backend.ssa_llvm as ssa_llvm
 import backend.ssa_llvm { EmitError as LlvmEmitError, EmitOptions as LlvmEmitOptions }
@@ -78,6 +80,7 @@ import driver.wasm_names { FunctionNames }
 import driver.worker_group { WorkerContext, runWorkers }
 import rust.options { BackendKind, CrateType, EmitKind, EmitSpec, LtoKind, OptLevel, RustOptions }
 import rust.runtime as rust_rt
+import rust.unit_inline { InlinedUnit, inlineUnit }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
 import semantic.intern_index { combineHash, InternIndex, NO_ENTRY }
@@ -1188,6 +1191,8 @@ unsafe impl Send for DirectEmitSlot {}
 
 struct DirectEmitQueue {
   fns: *const LoweredFunction,
+  /// The functions after inlining, or null.
+  inlined: *InlinedUnit,
   slots: *DirectEmitSlot,
   count: usize,
   next: AtomicUsize,
@@ -1197,15 +1202,13 @@ struct DirectEmitQueue {
   qualifyLocals: bool,
 }
 
-fn emitDirectFunction(sysA: AllocRef, q: &DirectEmitQueue, lf: &LoweredFunction, slot: &mut DirectEmitSlot) -> Result<bool, AllocError> {
-  var f = try lf.function.clone(sysA)
-  _ = try prepareFunctionForBackend(sysA, &mut f, q.targetId, BackendKind.Direct, q.optLevel)
-  const expSym = lf.exported.asBytes()
+fn emitPreparedFunction(sysA: AllocRef, q: &DirectEmitQueue, f: &mut SsaFunction, expSym: &[u8], slot: &mut DirectEmitSlot) -> Result<bool, AllocError> {
   var linkSym = (q.qualifyLocals && expSym.len == 0usize)
   ? try qualifyInternalName(sysA, q.cguIdx, f.name())
   : try ByteBuf.fromSlice(sysA, f.name())
   if (q.targetId == TargetId.X8664UnknownLinuxGnu) {
-    match x86_emit.emit(sysA, &f, linkSym.asBytes(), expSym, toSsaOptLevel(q.optLevel)) {
+    var offsets = Vec<i32>.new(sysA)
+    match x86_emit.emitWithSlots(sysA, f, linkSym.asBytes(), expSym, "", toSsaOptLevel(q.optLevel), false, &mut offsets) {
       .Ok(v) => { slot.x86 = v },
       .Err(err) => {
         match err {
@@ -1215,7 +1218,7 @@ fn emitDirectFunction(sysA: AllocRef, q: &DirectEmitQueue, lf: &LoweredFunction,
       },
     }
   } else {
-    match aarch64_emit.emit(sysA, &f, linkSym.asBytes(), expSym) {
+    match aarch64_emit.emit(sysA, f, linkSym.asBytes(), expSym) {
       .Ok(v) => { slot.a64 = v },
       .Err(err) => {
         match err {
@@ -1228,6 +1231,20 @@ fn emitDirectFunction(sysA: AllocRef, q: &DirectEmitQueue, lf: &LoweredFunction,
   return .Ok(true)
 }
 
+fn emitDirectFunction(sysA: AllocRef, q: &DirectEmitQueue, lf: &LoweredFunction, slot: &mut DirectEmitSlot) -> Result<bool, AllocError> {
+  var f = try lf.function.clone(sysA)
+  _ = try prepareFunctionForBackend(sysA, &mut f, q.targetId, BackendKind.Direct, q.optLevel)
+  return emitPreparedFunction(sysA, q, &mut f, lf.exported.asBytes(), slot)
+}
+
+fn emitInlinedFunction(sysA: AllocRef, q: &DirectEmitQueue, f: &mut SsaFunction, exported: &[u8], slot: &mut DirectEmitSlot) -> Result<bool, AllocError> {
+  const target = q.targetId == TargetId.X8664UnknownLinuxGnu ? SsaTarget.X86 : SsaTarget.Neon
+  const none: &'static [DataObject] = { .ptr = nullptr, .len = 0 }
+  var skipped = Skipped.none(sysA)
+  _ = try ssa_pipeline.prepareWithData(f, toSsaOptLevel(q.optLevel), &skipped, false, false, none, none, target)
+  return emitPreparedFunction(sysA, q, f, exported, slot)
+}
+
 fn runDirectEmitQueue(worker: WorkerContext) -> bool {
   var sysA = workerAllocRef()
   unsafe {
@@ -1236,6 +1253,14 @@ fn runDirectEmitQueue(worker: WorkerContext) -> bool {
       var i = q.next.fetchAdd(1, Ordering.Relaxed)
       if (i >= q.count) { break }
       var slot = &mut *(q.slots + i)
+      if (q.inlined != nullptr) {
+        var unit = &mut *q.inlined
+        if (unit.omit.asSlice()[i]) { continue }
+        if let .Err(_) = emitInlinedFunction(sysA, q, &mut unit.functions.asMutSlice()[i].function, (*(q.fns + i)).exported.asBytes(), slot) {
+          slot.oom = true
+        }
+        continue
+      }
       if let .Err(_) = emitDirectFunction(sysA, q, &*(q.fns + i), slot) {
         slot.oom = true
       }
@@ -1252,6 +1277,7 @@ fn emitDirectFunctions(
   targetId: TargetId,
   optLevel: OptLevel,
   qualifyLocals: bool,
+  inlined: *InlinedUnit,
 ) -> Result<Vec<DirectEmitSlot>, CodegenError> {
   var sysA = workerAllocRef()
   var slots = match Vec<DirectEmitSlot>.withCapacity(sysA, fns.len) {
@@ -1266,6 +1292,7 @@ fn emitDirectFunctions(
   unsafe {
     var queue: DirectEmitQueue = {
       .fns = fns.ptr,
+      .inlined = inlined,
       .slots = slots.asMutSlice().ptr,
       .count = fns.len,
       .next = AtomicUsize.new(0),
@@ -1321,11 +1348,23 @@ fn emitCguDirectFragment(
   const internals = internalSyms.asSlice()
   const internalIndex = try indexNames(a, internals)
 
+  var unitInlined = InlinedUnit { .functions = Vec<InlineCandidate>.new(a), .omit = Vec<bool>.new(a) }
+  const inlines = optLevel != OptLevel.O0 && !rust_rt.isWasmTarget(targetId)
+  if (inlines) {
+    unitInlined = match inlineUnit(workerAllocRef(), fnMut, objSlice, toSsaOptLevel(optLevel)) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+  }
+  var inlined: *InlinedUnit = nullptr
+  if (inlines) { unsafe { inlined = @cast<*InlinedUnit>(&mut unitInlined) } }
+
   if (targetId == TargetId.X8664UnknownLinuxGnu) {
     var frag = X86Fragment.new(a)
-    var slots = try emitDirectFunctions(a, cguIdx, fnMut, targetId, optLevel, qualifyLocals)
+    var slots = try emitDirectFunctions(a, cguIdx, fnMut, targetId, optLevel, qualifyLocals, inlined)
     var sMut = slots.asMutSlice()
     for (var fi: usize = 0; fi < sMut.len; fi++) {
+      if (inlines && unitInlined.omit.asSlice()[fi]) { continue }
       if (sMut[fi].oom) { return .Err(.Alloc(.OutOfMemory)) }
       if let .Some(detail) = &sMut[fi].unsupported {
         return .Err(cgErr2(a, "x86 direct emit unsupported: ", detail.asBytes()))
@@ -1364,9 +1403,10 @@ fn emitCguDirectFragment(
 
   if (targetId == TargetId.Aarch64AppleDarwin) {
     var frag = A64Fragment.new(a)
-    var slots = try emitDirectFunctions(a, cguIdx, fnMut, targetId, optLevel, qualifyLocals)
+    var slots = try emitDirectFunctions(a, cguIdx, fnMut, targetId, optLevel, qualifyLocals, inlined)
     var sMut = slots.asMutSlice()
     for (var fi: usize = 0; fi < sMut.len; fi++) {
+      if (inlines && unitInlined.omit.asSlice()[fi]) { continue }
       if (sMut[fi].oom) { return .Err(.Alloc(.OutOfMemory)) }
       if let .Some(detail) = &sMut[fi].unsupported {
         return .Err(cgErr2(a, "aarch64 direct emit unsupported: ", detail.asBytes()))

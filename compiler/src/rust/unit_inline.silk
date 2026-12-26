@@ -1,0 +1,140 @@
+//! Inlining across one codegen unit for the native direct backends (`rust.unit_inline`).
+//!
+//! The direct path has no inliner of its own after lowering, so every function of a unit is first
+//! cleaned (in parallel), then `backend.ssa_inline` works through the unit from the callees to the
+//! callers, and private functions that nothing refers to afterwards are left out.
+import backend.ssa_data { DataObject, LoweredFunction }
+import backend.ssa_function {
+  OptLevel,
+  SsaFunction,
+  attributeAlwaysInline,
+  attributeCold,
+  attributeInlineHint,
+  attributeNoInline,
+}
+import backend.ssa_inline { InlineBudget, InlineCandidate, InlineHint, TrapOriginTable, inlineForBuild }
+import backend.ssa_legalize { LegalizeOptions, legalize }
+import backend.ssa_pipeline as ssa_pipeline
+import backend.ssa_pipeline { Skipped }
+import backend.ssa_verification as ssa_verification
+import c.compile_unit { renameIndex, renameLookup, retainReferenced }
+import driver.worker_group { WorkerContext, runWorkers }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.sync.atomic { AtomicUsize, Ordering }
+import std.thread as thread
+
+/// The functions of a unit after inlining, in the order of the unit.
+pub owned struct InlinedUnit {
+  pub functions: Vec<InlineCandidate>,
+  /// Which functions need no code of their own.
+  pub omit: Vec<bool>,
+}
+
+struct CleanQueue {
+  a: AllocRef,
+  source: *const LoweredFunction,
+  into: *Option<SsaFunction>,
+  count: usize,
+  next: AtomicUsize,
+  level: OptLevel,
+}
+
+fn cleanCopy(a: AllocRef, from: &SsaFunction, level: OptLevel) -> Result<SsaFunction, AllocError> {
+  _ = try ssa_verification.verify(a, from, "rust.lower_ssa")
+  var f = try from.clone(a)
+  _ = try legalize(&mut f, LegalizeOptions { .widenNarrowWide = true, .lowerWideDivRem = false, .lowerWideFloatCasts = false })
+  var skipped = Skipped.none(a)
+  _ = try ssa_pipeline.preInlineClean(&mut f, level, &skipped)
+  return .Ok(f)
+}
+
+fn runClean(worker: WorkerContext) -> bool {
+  unsafe {
+    var q = &*@cast<*const CleanQueue>(worker.context)
+    while (true) {
+      const i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.count) { return true }
+      match cleanCopy(q.a, &(*(q.source + i)).function, q.level) {
+        .Ok(f) => { *(q.into + i) = .Some(f) },
+        .Err(_) => { return false },
+      }
+    }
+  }
+  return true
+}
+
+fn hintOf(f: &SsaFunction) -> InlineHint {
+  const attributes = f.cAttributes
+  if ((attributes & attributeAlwaysInline) != 0) { return InlineHint.Always }
+  if ((attributes & (attributeNoInline | attributeCold)) != 0) { return InlineHint.Never }
+  return (attributes & attributeInlineHint) != 0 ? InlineHint.Hint : InlineHint.Default
+}
+
+fn budgetOf(level: OptLevel) -> InlineBudget {
+  var budget = level.isSize() ? InlineBudget.size() : InlineBudget.directSpeed()
+  budget.cleanCallers = true
+  return budget
+}
+
+/// Copies `functions` with `a`, which has to be safe for use by several threads, and inlines the
+/// copies into each other. `objects` are the data of the unit, which can point to functions.
+pub fn inlineUnit(a: AllocRef, functions: &[LoweredFunction], objects: &[DataObject], level: OptLevel) -> Result<InlinedUnit, AllocError> {
+  var copies = try Vec<Option<SsaFunction>>.withCapacity(a, functions.len)
+  for (var i: usize = 0; i < functions.len; i++) { try copies.push(.None) }
+  unsafe {
+    var queue: CleanQueue = {
+      .a = a, .source = functions.ptr, .into = copies.asMutSlice().ptr, .count = functions.len,
+      .next = AtomicUsize.new(0), .level = level,
+    }
+    _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runClean, functions.len, thread.availableParallelism())
+  }
+  var names = try Vec<ByteBuf>.withCapacity(a, functions.len)
+  var cands = try Vec<InlineCandidate>.withCapacity(a, functions.len)
+  for (var i: usize = 0; i < functions.len; i++) {
+    const f = match replace(&mut copies.asMutSlice()[i], .None) {
+      .Some(v) => v,
+      .None => { return .Err(.OutOfMemory) },
+    }
+    try names.push(try ByteBuf.fromSlice(a, f.name()))
+    const hint = hintOf(&f)
+    try cands.push(InlineCandidate {
+      .function = f, .hint = hint, .internal = functions[i].exported.isEmpty(), .addressTaken = false,
+      .trapOrigins = TrapOriginTable.empty(a),
+    })
+  }
+  const slots = try renameIndex(a, names.asSlice())
+  for (var i: usize = 0; i < objects.len; i++) {
+    const pointers = objects[i].pointers.asSlice()
+    for (var j: usize = 0; j < pointers.len; j++) {
+      const at = renameLookup(pointers[j].symbol.asBytes(), names.asSlice(), slots.asSlice())
+      if (at != ~0usize) { cands.asMutSlice()[at].addressTaken = true }
+    }
+  }
+  const nowhere: &'static [bool] = { .ptr = nullptr, .len = 0 }
+  _ = try inlineForBuild(a, &mut cands, budgetOf(level), level == OptLevel.O3, false, nowhere)
+
+  // Something omitted can be all that refers to another function.
+  var omit = try Vec<bool>.zeroed(a, cands.len())
+  while (true) {
+    var more = false
+    var unused = try Vec<bool>.zeroed(a, cands.len())
+    for (var i: usize = 0; i < cands.len(); i++) {
+      const cand = &cands.asSlice()[i]
+      unused.asMutSlice()[i] = cand.internal && !cand.addressTaken && !omit.asSlice()[i]
+    }
+    retainReferenced(cands.asSlice(), unused.asMutSlice(), names.asSlice(), slots.asSlice())
+    for (var i: usize = 0; i < cands.len(); i++) {
+      if (!unused.asSlice()[i]) { continue }
+      omit.asMutSlice()[i] = true
+      more = true
+      // Its references no longer count.
+      cands.asMutSlice()[i].function = try SsaFunction.new(a, "", 64)
+    }
+    if (!more) { break }
+  }
+  return .Ok(InlinedUnit { .functions = cands, .omit = omit })
+}
