@@ -25,7 +25,9 @@
 //! into wider sums look like this. Here the arrays must be apart, and the function asks about the
 //! range each has in all turns of the loop where that is unknown. An index that a turn chooses, such
 //! as that of a neighbour kept within the image, reaches from the lowest choice to the highest.
-import backend.ssa_apart_loops { copyExit, copyInstruction }
+//! In C an index mostly has 32 bits and wraps there. It is taken for one of 64 bits, and the function
+//! also asks whether that never is another number.
+import backend.ssa_apart_loops { copyExit, copyInstruction, isCounted, signedOf }
 import backend.ssa_appends { loopBody, usesOutside }
 import backend.ssa_folding { activeBits }
 import backend.ssa_function {
@@ -34,6 +36,7 @@ import backend.ssa_function {
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_memory { escapedExclusives, escapedSlots, mayAlias, placeOf }
 import backend.x86_frame.types { Weave, uniformVecConst, weaveOf }
+import compiler_bug
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -74,8 +77,12 @@ struct Spot { base: u64, index: u64, scale: u64, widened: Cast, offset: u64 }
 // A question whether two addresses are `wanted` apart, modulo four.
 struct Question { first: u64, second: u64, wanted: u64 }
 
-// A loop's counter, or `none()`: a turn starts with one from `first` to below `bound`.
-struct Turns { counter: u64, first: u64, bound: u64 }
+// A loop's counter, or `none()`: a turn starts with one from `first` to below `bound`. `within` has
+// the bits of all numbers that must be below 2^32 for no arithmetic of 32 bits to matter.
+struct Turns { counter: u64, first: u64, bound: u64, within: u64 }
+
+// Where a choice went one way because of it, `value` is not below `least`.
+struct Floor { value: u64, least: u64 }
 
 // A question whether the eight bytes stored at `into` past `target` are apart from `count` bytes at
 // `offset` past `address`, whichever turns the two belong to.
@@ -474,7 +481,9 @@ fn isOutside(f: &SsaFunction, s: &Site, value: u64) -> bool {
   return block < s.inside.len() && !s.inside.asSlice()[block]
 }
 
-fn noTurns() -> Turns { return Turns { .counter = none(), .first = none(), .bound = none() } }
+fn noTurns() -> Turns {
+  return Turns { .counter = none(), .first = none(), .bound = none(), .within = none() }
+}
 
 // The number that `value` is below when the branch on `test` goes the way `taken`.
 fn belowOf(f: &SsaFunction, test: u64, value: u64, taken: bool) -> u64 {
@@ -523,7 +532,7 @@ fn turnsOf(f: &SsaFunction, graph: &SsaGraph, s: &Site) -> Turns {
   if (back == NONE) { return noTurns() }
   const params = f.block(header).parameters.asSlice()
   for (var i = 0usize; i < params.len; i++) {
-    if (!f.kindOf(params[i]).equals(Kind.integer(64))) { continue }
+    if (!isCounted(f.kindOf(params[i]))) { continue }
     const next = f.block(latch).edges.asSlice()[back].arguments.asSlice()[i]
     const id = f.producerOf(next)
     if (id == NONE) { continue }
@@ -539,34 +548,161 @@ fn turnsOf(f: &SsaFunction, graph: &SsaGraph, s: &Site) -> Turns {
         if (on != NONE) { bound = belowOf(f, f.block(header).value, params[i], on == 0) }
       }
       if (bound == none() || !isOutside(f, s, bound)) { continue }
-      return Turns { .counter = params[i], .first = f.block(s.before).edges.asSlice()[entry].arguments.asSlice()[i], .bound = bound }
+      return Turns {
+        .counter = params[i], .first = f.block(s.before).edges.asSlice()[entry].arguments.asSlice()[i], .bound = bound, .within = none()
+      }
     }
   }
   return noTurns()
 }
 
+// What `condition` tells of a number where it holds, or else where it does not.
+// `known` is what others told. Below zero, a number is large for comparisons of unsigned ones, and
+// one of 32 bits may have wrapped. The counter does neither.
+fn floorOf(f: &SsaFunction, counter: u64, condition: u64, isFirst: bool, known: Floor) -> Floor {
+  const test = f.producerOf(condition)
+  if (test == NONE) { return known }
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+    const pair = f.operandsOf(test)
+    const isCounter = pair[0] == counter
+    if ((!isCounter && !f.kindOf(pair[0]).equals(Kind.integer(64))) || !f.isBits(pair[1])) { return known }
+    const than = signedOf(f, pair[1])
+    if (than >= 1u64 << 31) { return known }
+    var isAtLeast = false
+    var least = than
+    match predicate {
+      Predicate.Slt => { isAtLeast = !isFirst },
+      Predicate.Sge => { isAtLeast = isFirst },
+      Predicate.Sle => {
+        isAtLeast = !isFirst
+        least += 1
+      },
+      Predicate.Sgt => {
+        isAtLeast = isFirst
+        least += 1
+      },
+      Predicate.Ult => { isAtLeast = isCounter && !isFirst },
+      Predicate.Uge => { isAtLeast = isCounter && isFirst },
+      Predicate.Ule => {
+        isAtLeast = isCounter && !isFirst
+        least += 1
+      },
+      Predicate.Ugt => {
+        isAtLeast = isCounter && isFirst
+        least += 1
+      },
+      Predicate.Eq => {
+        isAtLeast = isCounter && !isFirst && than == 0
+        least = 1
+      },
+      Predicate.Ne => {
+        isAtLeast = isCounter && isFirst && than == 0
+        least = 1
+      },
+      _ => {},
+    }
+    if (isAtLeast) { return Floor { .value = pair[0], .least = least } }
+  }
+  return known
+}
+
+// What the one branch that leads to `block` tells.
+fn floorInto(f: &SsaFunction, s: &Site, counter: u64, block: usize, known: Floor) -> Floor {
+  var found = known
+  var ways = 0usize
+  for (var b = 0usize; b < s.inside.len(); b++) {
+    if (!s.inside.asSlice()[b]) { continue }
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block != block) { continue }
+      ways++
+      if (f.block(b).exit == BlockExit.Branch) { found = floorOf(f, counter, f.block(b).value, e == 0, known) }
+    }
+  }
+  return ways == 1 ? found : known
+}
+
+// The values that one may be, and what is known where it is each.
+struct Choices { count: usize, values: [4]u64, floors: [4]Floor }
+
+// What `value` may be: either operand of a choice, or what each way into the block it is a parameter
+// of hands over. None if it is neither or there are too many. `known` holds for all.
+fn choicesOf(f: &SsaFunction, s: &Site, counter: u64, value: u64, known: Floor) -> Choices {
+  var c: Choices = { .count = 0, .values = {}, .floors = { known, known, known, known } }
+  const id = f.producerOf(value)
+  if (id != NONE) {
+    const operands = f.operandsOf(id)
+    match f.instructionRef(id).operation {
+      Operation.Select => {
+        c.values = { operands[1], operands[2], none(), none() }
+        c.floors = {
+          floorOf(f, counter, operands[0], true, known), floorOf(f, counter, operands[0], false, known), known, known
+        }
+        c.count = 2
+      },
+      Operation.Extreme { .. } => {
+        c.values = { operands[0], operands[1], none(), none() }
+        c.count = 2
+      },
+      _ => {},
+    }
+    return c
+  }
+  const v = f.valueRef(value)
+  const entry = edgeInto(f, s, s.before, NONE)
+  if (v.definition != Definition.Parameter || entry == NONE) { return c }
+  const header = f.block(s.before).edges.asSlice()[entry].block
+  if (v.owner == header) { return c }
+  for (var b = 0usize; b < s.inside.len(); b++) {
+    if (!s.inside.asSlice()[b]) { continue }
+    const from = f.block(b)
+    const edges = from.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block != v.owner) { continue }
+      if (c.count == 4 || (from.exit != BlockExit.Jump && from.exit != BlockExit.Branch)) {
+        c.count = 0
+        return c
+      }
+      c.values[c.count] = edges[e].arguments.asSlice()[v.index]
+      if (from.exit == BlockExit.Branch) { c.floors[c.count] = floorOf(f, counter, from.value, e == 0, known) }
+      else if (b != header) { c.floors[c.count] = floorInto(f, s, counter, b, known) }
+      c.count++
+    }
+  }
+  return c
+}
+
 // Whether `spanOf` can tell the lowest and the highest `value` of all turns. `room` is by how many
 // bits it may be scaled. Adds the numbers from outside the loop to the leaves: when none has more
-// than 40 bits, nothing here wraps.
+// than 40 bits, nothing here wraps. Arithmetic of 32 bits is taken for that of 64, which has the same
+// low half. What it was made longer from must then be one of 32 bits, and `askRanges` asks for that.
 fn spans(f: &SsaFunction, s: &Site, x: &mut Four, value: u64, depth: usize, room: u64) -> Result<bool, AllocError> {
-  if (!f.kindOf(value).equals(Kind.integer(64))) { return .Ok(false) }
+  if (!isCounted(f.kindOf(value))) { return .Ok(false) }
   if (value == x.turns.counter) { return .Ok(true) }
-  if (f.isBits(value)) { return .Ok(f.constantOf(value).low + (1u64 << 31) < 1u64 << 32) }
+  if (f.isBits(value)) { return .Ok(signedOf(f, value) + (1u64 << 31) < 1u64 << 32) }
   if (isOutside(f, s, value)) {
+    if (f.kindOf(value).bits == 32) { return .Ok(!f.isConstant(value)) }
     for (var i = 0usize; i < x.leaves.len(); i++) { if (x.leaves.asSlice()[i] == value) { return .Ok(true) } }
     try x.leaves.push(value)
     return .Ok(x.leaves.len() <= MOST_LEAVES)
   }
+  const choices = choicesOf(f, s, x.turns.counter, value, Floor { .value = none(), .least = 0 })
+  if (choices.count != 0) {
+    // Up to four ways cost as much as two choices.
+    const cost: usize = f.producerOf(value) == NONE ? 2 : 1
+    var known = depth >= cost
+    for (var i = 0usize; known && i < choices.count; i++) { known = try spans(f, s, x, choices.values[i], depth - cost, room) }
+    return .Ok(known)
+  }
   const id = f.producerOf(value)
-  if (id == NONE || depth == 0) { return .Ok(false) }
+  if (id == NONE) { return .Ok(false) }
   const operands = f.operandsOf(id)
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    if (operation != Cast.ZExt && operation != Cast.SExt && operation != Cast.Trunc) { return .Ok(false) }
+    return spans(f, s, x, operands[0], depth, room)
+  }
+  if (depth == 0) { return .Ok(false) }
   match f.instructionRef(id).operation {
-    Operation.Select => {
-      return .Ok((try spans(f, s, x, operands[1], depth - 1, room)) && (try spans(f, s, x, operands[2], depth - 1, room)))
-    },
-    Operation.Extreme { .. } => {
-      return .Ok((try spans(f, s, x, operands[0], depth - 1, room)) && (try spans(f, s, x, operands[1], depth - 1, room)))
-    },
     Operation.Binary { operation } => {
       if (operation == Binary.Add || operation == Binary.Sub) {
         return .Ok((try spans(f, s, x, operands[0], depth - 1, room)) && (try spans(f, s, x, operands[1], depth - 1, room)))
@@ -998,30 +1134,70 @@ fn numberOf(f: &mut SsaFunction, s: &mut Site, address: u64) -> Result<u64, Allo
   return putCast(f, s, Cast.PtrToInt, address, Kind.integer(64))
 }
 
+// `value` in 64 bits, which has as many or 32.
+fn widened(f: &mut SsaFunction, s: &mut Site, value: u64) -> Result<u64, AllocError> {
+  if (f.kindOf(value).bits == 64) { return .Ok(value) }
+  if (f.isBits(value)) { return f.integer(64, f.constantOf(value).low) }
+  return putCast(f, s, Cast.ZExt, value, Kind.integer(64))
+}
+
+fn spanAnyway(f: &mut SsaFunction, s: &mut Site, turns: &mut Turns, value: u64, highest: bool, known: Floor) -> Result<u64, AllocError>
+
 // The highest, or the lowest, `value` of all turns. A choice can go either way.
-fn spanOf(f: &mut SsaFunction, s: &mut Site, turns: &Turns, value: u64, highest: bool) -> Result<u64, AllocError> {
+fn spanOf(f: &mut SsaFunction, s: &mut Site, turns: &mut Turns, value: u64, highest: bool, known: Floor) -> Result<u64, AllocError> {
+  const span = try spanAnyway(f, s, turns, value, highest, known)
+  if (highest || value != known.value) { return .Ok(span) }
+  const least = try f.integer(64, known.least)
+  var pair: [2]u64 = { span, least }
+  return put(f, s, Operation.Extreme { .which = Extreme.SignedMaximum }, Kind.integer(64), pair[..])
+}
+
+// The same but for what is known of `value` itself.
+fn spanAnyway(f: &mut SsaFunction, s: &mut Site, turns: &mut Turns, value: u64, highest: bool, known: Floor) -> Result<u64, AllocError> {
   if (value == turns.counter) {
     if (!highest) { return .Ok(turns.first) }
     return with(f, s, Binary.Sub, turns.bound, 1)
   }
-  if (isOutside(f, s, value)) { return .Ok(value) }
-  const id = f.producerOf(value)
-  const operation = f.instructionRef(id).operation
-  var pair: [2]u64 = { f.operandsOf(id)[0], f.operandsOf(id)[1] }
-  if let Operation.Binary { operation: does } = operation {
-    pair[0] = try spanOf(f, s, turns, pair[0], highest)
-    if (does == Binary.Add || does == Binary.Sub) { pair[1] = try spanOf(f, s, turns, pair[1], highest == (does == Binary.Add)) }
-    return putBinary(f, s, does, pair[0], pair[1])
+  if (f.isBits(value)) { return f.integer(64, signedOf(f, value)) }
+  if (isOutside(f, s, value)) { return widened(f, s, value) }
+  const choices = choicesOf(f, s, turns.counter, value, known)
+  if (choices.count != 0) {
+    var span = none()
+    for (var i = 0usize; i < choices.count; i++) {
+      const next = try spanOf(f, s, turns, choices.values[i], highest, choices.floors[i])
+      if (span == none() || span == next) {
+        span = next
+        continue
+      }
+      var pair: [2]u64 = { span, next }
+      span = try put(f, s, Operation.Extreme { .which = highest ? Extreme.SignedMaximum : Extreme.SignedMinimum }, Kind.integer(64), pair[..])
+    }
+    return .Ok(span)
   }
-  if let Operation.Select = operation { pair = { f.operandsOf(id)[1], f.operandsOf(id)[2] } }
-  pair[0] = try spanOf(f, s, turns, pair[0], highest)
-  pair[1] = try spanOf(f, s, turns, pair[1], highest)
-  if (pair[0] == pair[1]) { return .Ok(pair[0]) }
-  return put(f, s, Operation.Extreme { .which = highest ? Extreme.SignedMaximum : Extreme.SignedMinimum }, Kind.integer(64), pair[..])
+  const id = f.producerOf(value)
+  var pair: [2]u64 = { f.operandsOf(id)[0], none() }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    const span = try spanOf(f, s, turns, pair[0], highest, known)
+    if (operation == Cast.Trunc) { return .Ok(span) }
+    const part = operation == Cast.SExt ? try with(f, s, Binary.Add, span, 1u64 << 31) : span
+    turns.within = turns.within == none() ? part : try putBinary(f, s, Binary.Or, turns.within, part)
+    return .Ok(span)
+  }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    pair[1] = f.operandsOf(id)[1]
+    pair[0] = try spanOf(f, s, turns, pair[0], highest, known)
+    // Else a shift, or a number to multiply with.
+    if (operation == Binary.Add || operation == Binary.Sub) {
+      pair[1] = try spanOf(f, s, turns, pair[1], highest == (operation == Binary.Add), known)
+    }
+    else { pair[1] = try f.integer(64, f.constantOf(pair[1]).low) }
+    return putBinary(f, s, operation, pair[0], pair[1])
+  }
+  compiler_bug.panic("ssa_lanes: a number without a span")
 }
 
 // The highest, or the lowest, `address` of all turns, as a number.
-fn reachOf(f: &mut SsaFunction, s: &mut Site, turns: &Turns, address: u64, highest: bool) -> Result<u64, AllocError> {
+fn reachOf(f: &mut SsaFunction, s: &mut Site, turns: &mut Turns, address: u64, highest: bool) -> Result<u64, AllocError> {
   if (isOutside(f, s, address)) { return numberOf(f, s, address) }
   const id = f.producerOf(address)
   const operation = f.instructionRef(id).operation
@@ -1031,7 +1207,7 @@ fn reachOf(f: &mut SsaFunction, s: &mut Site, turns: &Turns, address: u64, highe
     return with(f, s, Binary.Add, from, offset)
   }
   const chosen = f.operandsOf(id)[1]
-  const index = try spanOf(f, s, turns, chosen, highest)
+  const index = try spanOf(f, s, turns, chosen, highest, Floor { .value = none(), .least = 0 })
   const from = try reachOf(f, s, turns, base, highest)
   return putBinary(f, s, Binary.Add, from, index)
 }
@@ -1043,8 +1219,12 @@ fn putCompare(f: &mut SsaFunction, s: &mut Site, predicate: Predicate, left: u64
 
 // Whether the counter and the leaves are as small as `spans` wants them and all ranges are apart.
 fn askRanges(f: &mut SsaFunction, s: &mut Site, x: &Four) -> Result<u64, AllocError> {
-  const turns = &x.turns
+  var turns = x.turns
+  turns.first = try widened(f, s, turns.first)
+  turns.bound = try widened(f, s, turns.bound)
   var all = try putBinary(f, s, Binary.Or, turns.first, turns.bound)
+  // One of 32 bits must not wrap in the turn that steps past the bound: 30 bits at most.
+  if (f.kindOf(turns.counter).bits == 32) { all = try with(f, s, Binary.Shl, all, 10) }
   for (var i = 0usize; i < x.leaves.len(); i++) { all = try putBinary(f, s, Binary.Or, all, x.leaves.asSlice()[i]) }
   const large = try f.integer(64, 1u64 << 40)
   const isSmall = try putCompare(f, s, Predicate.Ult, all, large)
@@ -1052,10 +1232,10 @@ fn askRanges(f: &mut SsaFunction, s: &mut Site, x: &Four) -> Result<u64, AllocEr
   var answer = try putBinary(f, s, Binary.And, isSmall, isBelow)
   for (var i = 0usize; i < x.ranges.len(); i++) {
     const r = x.ranges.asSlice()[i]
-    const to = try reachOf(f, s, turns, r.target, false)
-    const toLast = try reachOf(f, s, turns, r.target, true)
-    const from = try reachOf(f, s, turns, r.address, false)
-    const fromLast = try reachOf(f, s, turns, r.address, true)
+    const to = try reachOf(f, s, &mut turns, r.target, false)
+    const toLast = try reachOf(f, s, &mut turns, r.target, true)
+    const from = try reachOf(f, s, &mut turns, r.address, false)
+    const fromLast = try reachOf(f, s, &mut turns, r.address, true)
     const stored = try putBinary(f, s, Binary.Sub, toLast, to)
     const loads = try putBinary(f, s, Binary.Sub, fromLast, from)
     // Two ranges are apart when the last byte of the one, counted from the first of the other, is
@@ -1067,6 +1247,11 @@ fn askRanges(f: &mut SsaFunction, s: &mut Site, x: &Four) -> Result<u64, AllocEr
     const together = try with(f, s, Binary.Add, both, 8 + r.count - 1)
     const isApart = try putCompare(f, s, Predicate.Uge, distance, together)
     answer = try putBinary(f, s, Binary.And, answer, isApart)
+  }
+  if (turns.within != none()) {
+    const end = try f.integer(64, 1u64 << 32)
+    const isWithin = try putCompare(f, s, Predicate.Ult, turns.within, end)
+    answer = try putBinary(f, s, Binary.And, answer, isWithin)
   }
   return .Ok(answer)
 }
@@ -1927,6 +2112,79 @@ test "backend.ssa_lanes joins four numbers of 16 bits and asks whether the array
     expectNone(expectOk(verify.check(a, &f)))
     // For arrays that overlap a copy of the loop goes on number by number.
     expectEqual(f.blockCount(), variant == 2 ? blocks + 1 : blocks)
+  }
+}
+
+// `for (var x = 0u32; x < n; x++) for c below 4 { to[4 * x + c] = from[(x < 2 ? 0 : x - 2) * 4 + c] * 6 }`,
+// bytes to numbers of 16 bits, with all of an index in 32 bits. `isKnown` is false for an index
+// with some other operation, of which nothing says how far it reaches. For `isBranched` the choice is
+// between two ways to a block.
+fn clampedWidener(a: AllocRef, isVolatile: bool, isKnown: bool, isBranched: bool) -> Result<SsaFunction, AllocError> {
+  const number = Kind.integer(32)
+  const word = Kind.integer(64)
+  var f = try SsaFunction.make(a, "clamped_widener", 64)
+  const to = try f.argument(Kind.address(64))
+  const from = try f.argument(Kind.address(64))
+  const n = try f.argument(number)
+  const entry = try f.newBlock()
+  const body = try f.newBlock()
+  const done = try f.newBlock()
+  const x = try f.addParameter(body, number)
+  f.startBlock(entry)
+  const zero = try f.integer(32, 0)
+  const two = try f.integer(32, 2)
+  const six = try f.integer(32, 6)
+  var single: [1]u64 = { zero }
+  _ = try f.jumpWith(body, single[..])
+  f.startBlock(body)
+  const isFirst = try f.compare(Predicate.Ult, x, two)
+  const before = try f.binary(isKnown ? Binary.Sub : Binary.Xor, x, two)
+  var near = none()
+  if (isBranched) {
+    const joined = try f.newBlock()
+    near = try f.addParameter(joined, number)
+    var low: [1]u64 = { zero }
+    var high: [1]u64 = { before }
+    _ = try f.branchWith(isFirst, joined, low[..], joined, high[..])
+    f.startBlock(joined)
+  } else { near = try f.select(isFirst, zero, before) }
+  const left = try f.binary(Binary.Shl, near, two)
+  const middle = try f.binary(Binary.Shl, x, two)
+  for (var c = 0u64; c < 4; c++) {
+    const lane = try f.integer(32, c)
+    const one = try f.integer(64, 1)
+    const at = try f.binary(Binary.Add, left, lane)
+    const wide = try f.cast(Cast.ZExt, at, word)
+    const source = try f.indexed(from, wide)
+    const byte = isVolatile ? try f.loadVolatile(Kind.integer(8), source, 0, 1) : try f.load(Kind.integer(8), source, 0, 1)
+    const each = try f.cast(Cast.ZExt, byte, number)
+    const product = try f.binary(Binary.Mul, each, six)
+    const half = try f.cast(Cast.Trunc, product, Kind.integer(16))
+    const into = try f.binary(Binary.Add, middle, lane)
+    const index = try f.cast(Cast.ZExt, into, word)
+    const twice = try f.binary(Binary.Shl, index, one)
+    const target = try f.indexed(to, twice)
+    _ = try f.store(half, target, 0, 2)
+  }
+  const step = try f.integer(32, 1)
+  const next = try f.binary(Binary.Add, x, step)
+  single[0] = next
+  const goes = try f.compare(Predicate.Ult, next, n)
+  _ = try f.branchWith(goes, body, single[..], done, nothing())
+  f.startBlock(done)
+  _ = try f.ret(none())
+  _ = try f.finish()
+  return .Ok(f)
+}
+
+test "backend.ssa_lanes finds how far an index of 32 bits reaches, but for volatile bytes and other operations" {
+  const a = testAlloc()
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(clampedWidener(a, variant == 1, variant != 2, variant == 3))
+    const graph = expectOk(SsaGraph.of(a, &f))
+    var tried = Vec<bool>.new(a)
+    expectTrue(expectOk(joinHalves(&mut f, &graph, &mut tried)) == (variant == 0 || variant == 3))
+    expectNone(expectOk(verify.check(a, &f)))
   }
 }
 
