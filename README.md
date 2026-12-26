@@ -44,7 +44,8 @@ The [Release workflow](https://github.com/silk-lang/silk/actions/workflows/relea
 For a development build, run `silk build` from the repository
 root. The compiler lands at `compiler/.silk-cache/out/silk`. Add `--all` to build
 `lsp/.silk-cache/out/silk-lsp` too. If your installed compiler still requires statement
-semicolons, build the new CLI from the repository root first.
+semicolons, or reports `C0156` in files of `stdlib/` because it cannot read contracts, build
+the new CLI from the repository root first.
 
 ```sh
 tools/build-stage0.sh
@@ -201,7 +202,7 @@ silk plan          # Print a JSON build request without running build steps
 silk build         # Build the default target (pass --trace for cache details)
 silk run           # Build and run the default executable target
 silk test          # Build and run test targets (with surgical per-test caching)
-silk verify        # Prove the contracts of the default target
+silk verify        # Prove the contracts of every target
 silk task --list   # List custom tasks defined in tasks.silk
 silk task <name>   # Run a named task (pass task args directly)
 ```
@@ -337,7 +338,7 @@ silk test --target custom
 
 ### Contracts and proofs (`silk verify`)
 
-Say what a function expects and gives back, and let `silk verify` prove it for every input or show inputs that break it. It also finds an index out of bounds, a division by zero and a failed assertion in the code that a contract reaches.
+Say what a function expects and gives back, and let `silk verify` prove it for every input, show inputs that break it, or say that it cannot decide. It also finds an index out of bounds, a division by zero and a failed assertion in the code that a contract reaches.
 
 ```silk
 fn indexOf(data: &[u8], wanted: u8) -> usize

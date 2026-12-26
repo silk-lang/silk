@@ -1,6 +1,6 @@
 # Contracts and proofs (`silk verify`)
 
-A contract says what a function expects and what it gives back. `silk verify` proves that the function keeps it for every possible input, or shows inputs that break it. Contracts are optional. Ordinary builds ignore them, so they cost nothing at compile time or at run time.
+A contract says what a function expects and what it gives back. `silk verify` proves that the function keeps it for every possible input, shows inputs that break it, or says that it cannot decide. [What a proof takes for granted](#what-a-proof-takes-for-granted) lists what a proof relies on. Contracts are optional. Ordinary builds ignore them, so they cost nothing at compile time or at run time.
 
 ```silk
 fn atLeast(value: u32, low: u32) -> u32
@@ -319,6 +319,10 @@ The default methods of an ambient interface have to keep its contracts as well. 
 - **Fill a new `Vec` through a helper.** A new vector has no memory yet, and an `invariant` cannot say when that changes, since its fields are private. In a function that gets the vector as a `&mut Vec<T>`, its length is enough:
 
   ```silk
+  import std.collections.vec { Vec }
+  import std.mem.allocator { AllocRef }
+  import std.mem.layout { AllocError }
+
   fn addEvens(out: &mut Vec<u32>, xs: &[u32]) -> Result<bool, AllocError>
     requires { out.len() == 0 }
     ensures .Ok(_) { out.len() <= xs.len }
@@ -348,7 +352,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 | Option | Effect |
 | --- | --- |
 | `--filter <text>` | Only contracts whose name, such as `main.twice`, contains the text |
-| `--budget <n>` | Units of solver work for one question, 600000 by default. One contract may use twice the default, or `n` if that is more |
+| `--budget <n>` | Units of solver work for one question, 600000 by default. One contract may use 800000 in all, or `n` if that is more |
 | `--timings` | Print the time of each phase and contract, and which proofs came from the cache |
 | `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2. A run over several targets makes a directory for each one in `<dir>`, and a run over the members of a workspace one for each member |
 | `--no-cache` | Prove everything again |
@@ -356,7 +360,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 
 `--root`, `--stdlib`, `--cfg`, `--cache-dir` and `-O` work as for a build, and `-m <member>` selects a [workspace](workspaces.md) member. In a project, `--target <name>` selects one target of `tasks.silk`. With a file, `--target <triple>` names the platform, which is the host otherwise.
 
-A proof holds for the code that one configuration compiles: one platform, because the size and layout of types depend on it, one set of `--cfg` flags and one `-O` level, because `static if` can ask for `Build.cfg` and `Build.optLevel`. The flags for checks at run time (`boundsChecks`, `boundsTraps`, `boundsDropped`) are not set in a proof at any level. Verify a release with the `-O` it is built with. In a project all of these come from the target. `Build.isTest` is false in a proof, so code that only a test build has is not checked.
+A proof holds for the code that one configuration compiles: one platform, because the size and layout of types depend on it, one set of `--cfg` flags and one `-O` level, because `static if` can ask for `Build.cfg` and `Build.optLevel`. The flags for checks at run time (`boundsChecks`, `boundsTraps`, `boundsDropped`) are not set in a proof at any level. Verify a release with the `-O` it is built with. In a project all of these come from the target. `Build.isTest` is false in a proof, so code that only a test build has is not checked. For `x86_64-pc-windows-msvc` some contracts of the standard library, such as that of `std.encoding.protobuf.readVarint`, cannot be decided yet, so proofs that rely on them end with status 3.
 
 C sources, objects and archives of a target are unknown code. If one of them defines a function of the C library such as `exit` or `memcpy`, that function is unknown too. Libraries that `-l` names are not looked into.
 
@@ -404,14 +408,18 @@ This part is for people who change the verifier. The code is in `compiler/src/la
 | --- | --- |
 | `lang/contract_clauses.silk`, `lang/contract_weave.silk` | What counts as a clause, and the code it becomes |
 | `lang/lower_ssa/contracts.silk` | Markers in the SSA for clauses, bounds and the shape of parameters |
+| `shape.silk` | The shape of parameters and arguments in the names of these markers |
 | `run.silk`, `report.silk` | The command, its scope, the messages and the exit status |
 | `load.silk`, `unit.silk` | Finding and lowering the functions that proofs need |
+| `names.silk`, `foreign.silk` | Symbols that a module names itself, and what C sources and linked files define |
+| `program.silk`, `graph.silk` | The functions, data and contracts that a proof may look at, and what leads to what among them |
 | `prove.silk`, `cache.silk` | Parallel proofs, what they rely on, and what is kept |
 | `contract.silk` | From obligations to an outcome, and counterexamples |
 | `exec.silk`, `memory.silk`, `plan.silk`, `path.silk` | Running a function on symbols: instructions, memory, loops, paths |
 | `flow.silk`, `keep.silk` | What a called function tells about its arguments, and which addresses it keeps, gives back or writes behind |
-| `term.silk`, `solver.silk`, `reason.silk`, `linear.silk` | Terms and the steps over whole words |
+| `term.silk`, `arithmetic.silk`, `solver.silk`, `reason.silk`, `linear.silk` | Terms, integer instructions as terms, and the steps over whole words |
 | `blast.silk`, `sat.silk` | The bit-level step |
+| `smtlib.silk` | Questions as SMT-LIB 2 for another solver |
 
 ### Check the solver against another one
 
