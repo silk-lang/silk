@@ -369,7 +369,7 @@ Proofs are kept in the [compiler cache](workspaces.md#cache-locations).
 - When no file changed, the last report is printed again. The summary says "no change".
 - After an edit, a contract is proved again only if code or data that it can reach has changed. That includes the bodies of functions with contracts of their own, because a proof looks up what they write and whether they can call back. Comments, moved lines and renamed locals change nothing.
 - Only `proved` and `partial` are kept. Everything else is tried again, so messages always point at the current source.
-- Everything that `silk verify` reads from the cache has a checksum. A damaged entry counts as missing. An ordinary build does not look at the checksums, so use `--no-cache` or remove the cache if a disk is suspect.
+- Everything that `silk verify` reads from the cache has a checksum. A damaged entry counts as missing, and so does one of an ordinary build, which neither writes nor looks at checksums. So the first run after a build reads the modules again. Builds do not see damage, so use `--no-cache` or remove the cache if a disk is suspect.
 
 ```console
 $ silk verify --timings calls.silk
