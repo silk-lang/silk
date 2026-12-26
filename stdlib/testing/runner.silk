@@ -5,7 +5,7 @@ import std.testing.cache as cache
 import std.testing.environment as environment
 import std.testing.cache { SeenTable, TestCache, CarriedEntry }
 import std.testing.observe as observe
-import std.panic { Panic }
+import std.panic { Panic, die }
 import std.log as log
 import std.log { Logger, LogLevel, MemoryLogger }
 import std.io as io
@@ -68,6 +68,7 @@ const FMT_TAP: u8 = 2
 const OUTCOME_OK: u8 = 0
 const OUTCOME_FAILED: u8 = 1
 const OUTCOME_SKIPPED: u8 = 2
+const OUTCOME_PANICKED: u8 = 3
 
 // --- Per-Test Thread-Safe Leak-Tracking Allocator ---
 // A thread or a static variable can keep an `AllocRef` for longer than the test that got it, so one of these stays
@@ -203,13 +204,6 @@ unsafe impl Allocator for TrackingAllocator {
   }
 }
 
-unsafe fn makeTestMemory(a: AllocRef) -> *TrackingAllocator {
-  const raw = match a.alloc(of<TrackingAllocator>()) { .Ok(p) => p, .Err(_) => { return nullptr } }
-  const memory = @cast<*TrackingAllocator>(raw)
-  *memory = TrackingAllocator.new()
-  return memory
-}
-
 /// How many seconds a test waits for threads that hold memory of its allocator, if its limit is not lower.
 const THREAD_WAIT_SECS: u32 = 5
 
@@ -237,8 +231,7 @@ struct FiberRunState {
   failures: *Vec<StoredFailure>,
   notes: *Vec<ByteBuf>,
   skipReason: *ByteBuf,
-  /// Where the scopes of the test start.
-  opened: u64,
+  panicMsg: *ByteBuf,
 }
 
 struct ActiveTestRunner {
@@ -337,14 +330,10 @@ impl Panic for ActivePanicHandler {
       if (st == nullptr) {
         os_thread.abort()
       }
-      (*st).outcome = OUTCOME_FAILED
-      if ((*st).failures != nullptr) {
-        const a = (*st).runnerAlloc
-        _ = (*(*st).failures).push({
-          .title = match ByteBuf.fromStr(a, "panic") { .Ok(b) => b, .Err(_) => ByteBuf.new(a) },
-          .message = match ByteBuf.fromStr(a, msg) { .Ok(b) => b, .Err(_) => ByteBuf.new(a) },
-          .expected = ByteBuf.new(a), .actual = ByteBuf.new(a), .diff = ByteBuf.new(a),
-        })
+      (*st).outcome = OUTCOME_PANICKED
+      if ((*st).panicMsg != nullptr) {
+        (*(*st).panicMsg).clear()
+        _ = (*(*st).panicMsg).pushStr(msg)
       }
       unwindTestTlsAndSwitchBack(st)
     }
@@ -363,11 +352,12 @@ unsafe fn testFiberEntry(raw: *void) {
   unwindTestTlsAndSwitchBack(st)
 }
 
-/// Waits for whom the frames of a test that ended in the middle still serve.
-unsafe fn finishFiberEntry(raw: *void) {
-  const st = @cast<*FiberRunState>(raw)
-  threads.joinSince((*st).opened)
-  unwindTestTlsAndSwitchBack(st)
+fn newTracker(a: AllocRef) -> *TrackingAllocator {
+  const p = match a.alloc(of<TrackingAllocator>()) {
+    .Ok(p) => @cast<*TrackingAllocator>(p), .Err(_) => { die("no memory for a test") }
+  }
+  unsafe { *p = TrackingAllocator.new() }
+  return p
 }
 
 effect fn switchToTestFiber(st: *FiberRunState) {
@@ -1345,6 +1335,7 @@ pub unsafe fn main(argc: i32, argv: **u8) -> i32 {
     },
   }
 
+  var testAllocInst = newTracker(a)
   var watchBuf = match ByteBuf.withCapacity(a, WATCH_BUF_BYTES) {
     .Ok(b) => b,
     .Err(_) => {
@@ -1365,7 +1356,6 @@ pub unsafe fn main(argc: i32, argv: **u8) -> i32 {
     }
   }
   var watchPtr = watchBuf.asMutBytes().ptr
-  var testMemory: *TrackingAllocator = nullptr
 
   var runStartNs = os_fs.monotonicNowNs()
 
@@ -1436,16 +1426,11 @@ pub unsafe fn main(argc: i32, argv: **u8) -> i32 {
     var failures = Vec<StoredFailure>.new(a)
     var notes = Vec<ByteBuf>.new(a)
     var skipReason = ByteBuf.new(a)
+    var panicMsg = ByteBuf.new(a)
     var memLogger = MemoryLogger.new(a, LogLevel.Trace)
 
-    if (testMemory == nullptr || !(*testMemory).reset()) {
-      testMemory = makeTestMemory(a)
-      if (testMemory == nullptr) {
-        io.eprintln("silk test runner: failed to allocate the memory of a test")
-        return 2
-      }
-    }
-    threads.countThreads(&mut (*testMemory)._threads)
+    threads.countThreads(&mut (*testAllocInst)._threads)
+    var testAllocRef = AllocRef.from(&mut *testAllocInst)
 
     var state: FiberRunState = {
       .runnerCtx = {},
@@ -1453,11 +1438,11 @@ pub unsafe fn main(argc: i32, argv: **u8) -> i32 {
       .testFn = desc.run,
       .outcome = OUTCOME_OK,
       .runnerAlloc = a,
-      .testAlloc = AllocRef.from(&mut *testMemory),
+      .testAlloc = testAllocRef,
       .failures = @cast<*Vec<StoredFailure>>(&mut failures),
       .notes = @cast<*Vec<ByteBuf>>(&mut notes),
       .skipReason = @cast<*ByteBuf>(&mut skipReason),
-      .opened = threads.markScopes(),
+      .panicMsg = @cast<*ByteBuf>(&mut panicMsg),
     }
 
     var stPtr = @cast<*FiberRunState>(&mut state)
@@ -1483,52 +1468,45 @@ pub unsafe fn main(argc: i32, argv: **u8) -> i32 {
     // A test that was left in the middle can have left providers of its own.
     around.enter()
 
-    // A test that was left in the middle keeps its frames for whom they lent something to. A fiber among those can
-    // fail too, which is reported behind the failure of the test.
-    var outcome = state.outcome
-    while (state.outcome != OUTCOME_OK) {
-      stack = match os_thread.allocGuardedStack(TEST_STACK_BYTES) {
-        .Ok(s) => s,
-        .Err(_) => {
-          io.eprintln("silk test runner: failed to allocate guarded fiber stack")
-          return 2
-        },
-      }
-      state.outcome = OUTCOME_OK
-      unsafe {
-        os_thread.contextInit(&mut state.testCtx, stack, finishFiberEntry, @cast<*void>(stPtr))
-      }
-      run switchToTestFiber(stPtr)
-      |> Effect.provide(&mut activeRunner)
-      |> Effect.provide(&mut activePanic)
-      |> Effect.provide(&mut memLogger)
-      around.enter()
-      if (state.outcome == OUTCOME_FAILED) { outcome = OUTCOME_FAILED }
+    if (state.outcome != OUTCOME_OK) {
+      // The test was left in the middle. Its frames and its memory stay, as its fibers and threads may go on.
+      stack = match os_thread.allocGuardedStack(TEST_STACK_BYTES) { .Ok(s) => s, .Err(_) => { die("no memory for the next test") } }
     }
     if (timeoutSecs > 0) {
       _ = alarm(0)
     }
-    if (leakCheck && outcome == OUTCOME_OK && failures.isEmpty()) {
+    if (leakCheck && state.outcome == OUTCOME_OK && failures.isEmpty()) {
       const wait = timeoutSecs > 0 && timeoutSecs < THREAD_WAIT_SECS ? timeoutSecs : THREAD_WAIT_SECS
-      waitForThreads(&*testMemory, os_fs.monotonicNowNs() + @cast<u64>(wait) * 1000000000)
+      waitForThreads(&*testAllocInst, os_fs.monotonicNowNs() + @cast<u64>(wait) * 1000000000)
     }
     observe.stop()
     var t1 = os_fs.monotonicNowNs()
     var durNs = (t1 >= t0) ? (t1 - t0) : @cast<u64>(0)
 
     var statusStr: str = "pass"
-    if (outcome == OUTCOME_SKIPPED) {
+    if (state.outcome == OUTCOME_SKIPPED) {
       skipped = skipped + 1
       statusStr = "skip"
-    } else if (outcome == OUTCOME_FAILED || !failures.isEmpty()) {
+    } else if (state.outcome == OUTCOME_PANICKED) {
+      failed = failed + 1
+      statusStr = "fail"
+      var pf: StoredFailure = {
+        .title = match ByteBuf.fromStr(a, "panic") { .Ok(b) => b, .Err(_) => ByteBuf.new(a) },
+        .message = match panicMsg.clone(a) { .Ok(b) => b, .Err(_) => ByteBuf.new(a) },
+        .expected = ByteBuf.new(a),
+        .actual = ByteBuf.new(a),
+        .diff = ByteBuf.new(a),
+      }
+      _ = failures.push(pf)
+    } else if (state.outcome == OUTCOME_FAILED || !failures.isEmpty()) {
       failed = failed + 1
       statusStr = "fail"
     } else {
       var leaked = false
       if (leakCheck) {
-        const running = (*testMemory).threads()
-        var liveA = (*testMemory).liveAllocs()
-        var liveB = (*testMemory).liveBytes()
+        const running = (*testAllocInst).threads()
+        var liveA = (*testAllocInst).liveAllocs()
+        var liveB = (*testAllocInst).liveBytes()
         if (liveA != 0 || liveB != 0) {
           leaked = true
           failed = failed + 1
@@ -1582,6 +1560,7 @@ pub unsafe fn main(argc: i32, argv: **u8) -> i32 {
       &notes,
       &memLogger
     )
+    if (state.outcome != OUTCOME_OK || !(*testAllocInst).reset()) { testAllocInst = newTracker(a) }
 
     ord = ord + 1
   }

@@ -379,6 +379,8 @@ The server ships with the compiler, next to `silk`. It needs no build before it 
 
 `silk-lsp` is a dual Silk (`.silk`) + C (`.c`/`.h`) LSP 3.17 server written in Silk (`lsp/`) and backed by the persistent `silk --analyze-server` engine with zero-disk-write overlays and automatic `compile_commands.json` discovery. It supports live diagnostics, hover, go-to-definition (across Silk modules, `std.*`, and `import c` into C headers), references, completions, document/workspace symbols, semantic tokens, formatting, rename, and `$/cancelRequest`.
 
+Imports complete as you type them, from the first part of the path to the names in braces. Completion also offers names that the file does not import yet and adds the import, and a quick fix does the same for a name that is already there. To look around the standard library, type `import std.`, hover a module for its description and names, go to its definition, or search the workspace symbols, which include the library. Editors can show it as a tree with two requests of our own: `silk/modules` lists the modules, and `silk/exports` with the `uri` of one lists what it offers.
+
 ```sh
 # Build both silk and silk-lsp into build/release/
 tools/build-silk.sh
