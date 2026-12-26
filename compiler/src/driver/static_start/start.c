@@ -100,6 +100,12 @@ __attribute__((weak)) void __silk_rt_exit(int status) { _exit(status); }
 int getpid(void) { return (int)CALL0(SYS_getpid); }
 u32 getuid(void) { return (u32)CALL0(SYS_getuid); }
 int sched_yield(void) { return (int)CALL0(SYS_sched_yield); }
+
+/* A lock of std asks for a futex through this, though only where another thread holds it. */
+long syscall(long number, long a, long b, long c, long d, long e, long f) {
+  return check(__silk_rt_syscall(a, b, c, d, e, f, number));
+}
+
 int nanosleep(const void *wanted, void *left) { return (int)CALL2(SYS_nanosleep, wanted, left); }
 
 /* ---- Heap ----

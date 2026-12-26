@@ -102,7 +102,7 @@ Multi-module showcase of `silk`'s fast NLL borrow checker:
 ### 10. [`drop_and_closures/`](drop_and_closures/main.silk) (`guards.silk`, `main.silk`) (`B3`–`B4`, `std.mem.*`)
 Multi-module showcase of deterministic `Drop` elaboration and allocator-backed escaping closures & effects:
 - `impl Drop for ScopeGuard` verifying exact LIFO destruction order across nested blocks, early `return`, `try`, `fail`, and conditional-move dynamic drop flags (`guards.silk`, `main.silk`)
-- Heap-allocated escaping multi-word closures (`Closure.alloc` / `HeapClosure`), escaping effect combinators (`Effect.alloc` / `HeapEffect`), and arena-backed escaping effects (`Effect.allocIn(&mut arena, ...) -> Effect<'b, i32>`), verified leak-free with `--cfg allocChecks`
+- Heap-allocated escaping multi-word closures (`Closure.alloc` / `HeapClosure`) and effect combinators (`Effect.alloc` / `HeapEffect`), which free their memory when they are dropped, and arena-backed escaping effects (`Effect.allocIn(&mut arena, ...) -> Effect<'b, i32>`), verified leak-free with `--cfg allocChecks`
 
 ```sh
 ./build/release/silk --root examples/drop_and_closures --cache-dir /tmp/silk-drop-cache -O2 -o /tmp/silk-drop examples/drop_and_closures/main.silk && /tmp/silk-drop
@@ -134,10 +134,10 @@ Multi-module showcase of Silk's unified Effect-style fibers, explicit `Io` servi
 ./build/release/silk --root examples/fibers_and_io --backend=llvm -O2 --cfg allocChecks -o /tmp/silk-fio-chk examples/fibers_and_io/main.silk && /tmp/silk-fio-chk
 ```
 
-### 13. [`c_interop/`](c_interop/main.silk) (`mylib.h`, `mylib.c`, `main.silk`) (`import c`, `export fn`, `--emit-header`, `std.io`, `std.log`)
+### 13. [`c_interop/`](c_interop/main.silk) (`mylib.h`, `mylib.c`, `main.silk`) (`import c`, `unsafe export fn`, `--emit-header`, `std.io`, `std.log`)
 Preprocessor-free bidirectional C ↔ Silk interop built directly in one command (mixed `.silk` + `.c` compilation):
 - Cached namespaced C header import (`import c "mylib.h" as clib;`) bringing C structs (`clib.Vec2`), constant macros (`clib.MYLIB_BIAS`), and `unsafe`-gated C functions (`clib.vec2_dot`, `clib.call_silk_hook`) into Silk with zero `#include` directives
-- Silk-to-C callback export (`pub export fn silk_double(x: i32) -> i32`) called directly from `mylib.c` (`call_silk_hook`), plus `--emit-header` generation of a C header for exported Silk symbols
+- Silk-to-C callback export (`pub unsafe export fn silk_double(x: i32) -> i32`) called directly from `mylib.c` (`call_silk_hook`), plus `--emit-header` generation of a C header for exported Silk symbols
 - Structured logging via `std.log` (`StderrLogger` + `log.infoWith`) and zero-allocation formatted stdout via `std.io.StackBufWriter` + `std.fmt.writeTemplate`
 
 ```sh

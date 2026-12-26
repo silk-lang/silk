@@ -117,7 +117,7 @@ import std.schema.yaml
 import std.schema { Schema, builder, build, field }
 import std.mem.allocator { AllocRef }
 
-struct Service { pub name: str, pub port: u16 }
+struct Service<'a> { pub name: str<'a>, pub port: u16 }
 const SERVICE: Schema<Service> = build<Service>(field<Service>(builder<Service>(), .port,
   { .alias = "listen", .hasMinInt = true, .minInt = 1 }))
 

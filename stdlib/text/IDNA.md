@@ -10,7 +10,7 @@ import std.io
 
 fn main() -> i32 {
   var system = makeSystemAllocator()
-  var a = AllocRef.from(&mut system)
+  var a = system.allocRef()
   var host = match idna.toAscii(a, "Bücher.example", idna.Options.strict()) {
     .Ok(name) => name, .Err(_) => { return 1 },
   }

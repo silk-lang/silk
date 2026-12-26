@@ -13,7 +13,7 @@ import std.http.pool
 
 fn main() -> i32 {
   var sys = SystemAllocator.new()
-  var a = sys.syncAllocRef().asAllocRef()
+  var a = sys.allocRef()
   var options = http.Options.defaults()
   options.maxBody = 8192
   var client = pool.plain(a, options, pool.Limits.defaults())

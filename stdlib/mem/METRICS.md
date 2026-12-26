@@ -13,7 +13,7 @@ fn main() -> i32 {
   var backing = SystemAllocator.new()
   var measured = MeteredAllocator.new(&mut backing)
   {
-    var buf = match ByteBuf.fromStr(AllocRef.from(&mut measured), "bench") {
+    var buf = match ByteBuf.fromStr(unsafe { AllocRef.from(&mut measured) }, "bench") {
       .Ok(value) => value,
       .Err(_) => { return 1 },
     }

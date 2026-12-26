@@ -39,7 +39,7 @@ Define Copy records with **public fields** and fixed-width numeric types. Reflec
 import std.wasm.codec
 import std.wasm.bridge { WireError }
 
-struct Packet { pub sequence: u32, pub payload: str }
+struct Packet<'a> { pub sequence: u32, pub payload: str<'a> }
 
 fn roundTrip(input: &[u8], output: &mut [u8]) -> Result<usize, WireError> {
   var packet: Packet = {}

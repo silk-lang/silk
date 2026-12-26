@@ -14,7 +14,7 @@ import std.io
 
 fn main() -> i32 {
   var sys = SystemAllocator.new()
-  var a = AllocRef.from(&mut sys)
+  var a = sys.allocRef()
   var repo = match Repository.open(a, ".") {
     .Ok(r) => r, .Err(_) => { return 1 },
   }

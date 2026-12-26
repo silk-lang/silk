@@ -61,7 +61,7 @@ import std.cli.completion
 import std.mem.system { SystemAllocator }
 import std.io
 
-struct Args { pub file: str, pub quiet: bool }
+struct Args<'a> { pub file: str<'a>, pub quiet: bool }
 
 const SPEC = static {
   cli.builder<Args>("demo-tool", "demo")
@@ -72,7 +72,7 @@ const SPEC = static {
 
 fn main() -> i32 {
   var sys = SystemAllocator.new()
-  var a = sys.syncAllocRef().asAllocRef()
+  var a = sys.allocRef()
   var commands: [2]cli.CommandEntry = { { "push", "" }, { "pull", "" } }
   var script = match completion.script<Args>(a, SPEC, commands[..], completion.Shell.Bash) {
     .Ok(buf) => buf, .Err(_) => { return 1 },
