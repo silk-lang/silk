@@ -90,10 +90,7 @@ pub struct Args {
 impl Iterator for Args {
     type Item = String;
     fn next(&mut self) -> Option<String> {
-        self.inner.next().map(|s| {
-            s.into_string()
-                .unwrap_or_else(|os| os.to_string_lossy().into_owned())
-        })
+        self.inner.next().map(|s| s.into_string().unwrap())
     }
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -103,10 +100,7 @@ impl Iterator for Args {
 
 impl DoubleEndedIterator for Args {
     fn next_back(&mut self) -> Option<String> {
-        self.inner.next_back().map(|s| {
-            s.into_string()
-                .unwrap_or_else(|os| os.to_string_lossy().into_owned())
-        })
+        self.inner.next_back().map(|s| s.into_string().unwrap())
     }
 }
 
@@ -260,14 +254,7 @@ pub struct Vars {
 impl Iterator for Vars {
     type Item = (String, String);
     fn next(&mut self) -> Option<(String, String)> {
-        self.inner.next().map(|(k, v)| {
-            (
-                k.into_string()
-                    .unwrap_or_else(|os| os.to_string_lossy().into_owned()),
-                v.into_string()
-                    .unwrap_or_else(|os| os.to_string_lossy().into_owned()),
-            )
-        })
+        self.inner.next().map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
     }
 }
 
