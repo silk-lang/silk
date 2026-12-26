@@ -2380,6 +2380,8 @@ pub owned struct Modules {
   workers: Workers,
   // The arena for interfaces from the cache.
   lender: Option<AllocRef>,
+  // One more for each thread that helps to read them, see `loadInterfaces`.
+  helpers: Vec<AllocRef>,
   hasWarnings: bool,
   // The program was changed in place.
   isPatched: bool,
@@ -2431,6 +2433,7 @@ fn moduleDone(alloc: AllocRef, mods: &mut Modules, reused: bool) {
 fn newModules(a: AllocRef) -> Result<Modules, AllocError> {
   return .Ok(Modules {
     .lender = Option<AllocRef>.None,
+    .helpers = Vec<AllocRef>.new(a),
     .workers = Workers { .handles = Vec<Hand>.new(a) },
     .hasWarnings = false,
     .isPatched = false,
@@ -2485,6 +2488,7 @@ pub fn initModulesForGraph(a: AllocRef, graph: &ModuleGraph) -> Result<Modules, 
   var zeroHash: ContentHash = { .high = 0, .low = 0 }
   var mods: Modules = {
     .lender = Option<AllocRef>.None,
+    .helpers = Vec<AllocRef>.new(a),
     .workers = Workers { .handles = Vec<Hand>.new(a) },
     .hasWarnings = false,
     .isPatched = false,
@@ -2579,6 +2583,80 @@ fn ensureInterfaceLoaded(
     return nameOwnFiles(a, mods, modId)
   }
   return .Ok(false)
+}
+
+// An interface to read from the cache.
+owned struct LoadJob<'a> {
+  module: usize,
+  bytes: &'a [u8],
+  read: Option<ModuleInterface>,
+}
+
+struct LoadQueue<'a> {
+  next: AtomicUsize,
+  jobs: *LoadJob<'a>,
+  count: usize,
+  // Each thread takes an arena of its own.
+  thread: AtomicUsize,
+  arenas: *const AllocRef,
+}
+
+fn runLoads(worker: WorkerContext) -> bool {
+  unsafe {
+    var q = &*@cast<*const LoadQueue<'static>>(worker.context)
+    const arena = q.arenas[q.thread.fetchAdd(1, Ordering.Relaxed)]
+    while (true) {
+      const i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.count) { break }
+      var job = &mut *(q.jobs + i)
+      match MI.lendInterface(arena, job.bytes) {
+        .Ok(found) => { job.read = found },
+        .Err(_) => { return false },
+      }
+    }
+  }
+  return true
+}
+
+// Bytes of interfaces that are worth another thread.
+const LOAD_BYTES: usize = 256 * 1024
+
+// Loads those of `ids` that the cache has, by several threads if there is much to read.
+fn loadInterfaces(a: AllocRef, mods: &mut Modules, persist: &PersistCache, ids: &[u32]) -> Result<bool, AllocError> {
+  if (mods.helpers.len() == 0) { return .Ok(true) }
+  const own = match mods.lender { .Some(arena) => arena, .None => { return .Ok(true) } }
+  var jobs = Vec<LoadJob>.new(a)
+  var size: usize = 0
+  for (var i: usize = 0; i < ids.len; i++) {
+    const id = @cast<usize>(ids[i])
+    if (id >= mods.silkModCount || mods.ifaceLoaded.asSlice()[id]) { continue }
+    if let .Some(bytes) = persist.lentInterface(mods.ifaceKeys.asSlice()[id]) {
+      size += bytes.len
+      try jobs.push(LoadJob { .module = id, .bytes = bytes, .read = .None })
+    }
+  }
+  const useful = size / LOAD_BYTES
+  if (useful < 2) { return .Ok(true) }
+  var arenas = try Vec<AllocRef>.withCapacity(a, mods.helpers.len() + 1)
+  try arenas.push(own)
+  for (var i: usize = 0; i < mods.helpers.len(); i++) { try arenas.push(*mods.helpers.at(i)) }
+  // Each job belongs to one thread, and nothing here moves before all of them are done.
+  unsafe {
+    var queue: LoadQueue = {
+      .next = AtomicUsize.new(0), .jobs = jobs.asMutSlice().ptr, .count = jobs.len(),
+      .thread = AtomicUsize.new(0), .arenas = arenas.asSlice().ptr,
+    }
+    try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runLoads, jobs.len(), useful < arenas.len() ? useful : arenas.len())
+  }
+  for (var i: usize = 0; i < jobs.len(); i++) {
+    const id = jobs.at(i).module
+    if let .Some(read) = replace(&mut jobs.asMutSlice()[i].read, Option<ModuleInterface>.None) {
+      _ = replace(&mut mods.ifaces.asMutSlice()[id], read)
+      mods.ifaceLoaded.asMutSlice()[id] = true
+      _ = try nameOwnFiles(a, mods, id)
+    }
+  }
+  return .Ok(true)
 }
 
 owned struct HeaderImport {
@@ -3155,7 +3233,13 @@ pub fn collectNeededDepIds(
       try deps.push(edges[i].targetModuleId)
     }
   }
+  // The modules from `from` on are loaded together, then the ones that they lead to.
+  var from: usize = 0
   for (var i: usize = 0; i < deps.len(); i++) {
+    if (i == from) {
+      from = deps.len()
+      _ = try loadInterfaces(a, mods, persist, deps.asSlice()[i..])
+    }
     const leads = try leadsOf(a, mods, persist, @cast<usize>(*deps.at(i)))
     for (var j: usize = 0; j < leads.len; j++) {
       const at = @cast<usize>(leads[j])
@@ -5994,6 +6078,10 @@ fn compileGraph(
   // The graph and interfaces from the cache, which all live until the end.
   var system = SystemAllocator.new()
   var arena = try Arena.makeArenaWithCapacity(&mut system, 65536)
+  // For the threads that help to read interfaces. They never move.
+  const helperCount = opts.differential ? 0 : defaultWorkerCount(opts) - 1
+  var helperSystem = SystemAllocator.new()
+  var helperArenas = try Vec<Arena.ArenaAllocator>.withCapacity(a, helperCount)
   persist.lendsScans = true
   var discovery = try discoverGraph(unsafe { AllocRef.from(&mut arena) }, b.target.id(), opts, b.workingDir, entry, stdlib, persist, &mut packages, false)
   if (!discovery.result.ok) {
@@ -6036,6 +6124,12 @@ fn compileGraph(
   var mods = try initModulesForGraph(a, &discovery.result.graph)
   mods.places = try placesTable(a, opts, &discovery.result.graph)
   mods.lender = .Some(unsafe { AllocRef.from(&mut arena) })
+  for (var i: usize = 0; i < helperCount; i++) {
+    unsafe {
+      try helperArenas.push(Arena.makeArena(&mut *@cast<*SystemAllocator>(&helperSystem)))
+      try mods.helpers.push(AllocRef.from(&mut helperArenas.asMutSlice()[i]))
+    }
+  }
   // The modules of a package lie where its manifest says.
   var roots = try ByteBuf.fromSlice(a, b.root)
   for (var p: usize = 0; p < packages.nodes.len(); p++) {
