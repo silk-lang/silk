@@ -16,12 +16,16 @@
 //! picture, which the loop reads and writes byte by byte. A lane of 32 bits then is one record, a
 //! byte of it is shifted and cut out, and the bytes written are put together. Bounds on the
 //! values show which products and divisions are cheap.
+//!
+//! Instead of writing records, such a loop can count in a table: `counts[f(r, g, b)]++`. The indices
+//! of four records are calculated at once, and the elements are changed one after another.
 import backend.ssa_apart_loops { linearOf }
 import backend.ssa_function {
   Binary, BlockExit, Cast, Extreme, Kind, Operation, Predicate, SsaFunction, none,
 }
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_memory { escapedExclusives, escapedSlots, mayAlias, placeOf }
+import backend.ssa_tallies { MOST_INDEX, askApart }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -34,6 +38,8 @@ const MOST_STREAMS: usize = 10
 const MOST_QUESTIONS: usize = 8
 const MOST_RECORD_INSTRUCTIONS: usize = 160
 const RECORD: u64 = 4
+// What the index of a table has to take, in instructions.
+const LEAST_WORK: usize = 6
 
 // Elements of `size` bytes read or written one after another.
 struct Stream {
@@ -54,6 +60,20 @@ struct Field {
 // What is known of a value in a loop over records: it is at most `most`, and its lane has nothing
 // above it when `isExact`. The lane always agrees with it in the bits both have.
 struct Bound { most: u64, isExact: bool }
+
+// An element of a table that each turn reads, changes and writes back: `size` bytes at `offset` past
+// `base` and `index << shift`. The index is at most `most`.
+struct Tally {
+  load: usize,
+  change: usize,
+  store: usize,
+  base: u64,
+  offset: u64,
+  index: u64,
+  shift: u64,
+  size: u64,
+  most: u64,
+}
 
 owned struct Loop {
   block: usize,
@@ -79,6 +99,14 @@ owned struct Loop {
   bounds: Vec<Bound>,
   // How many elements at the end the vectors must leave alone.
   spare: u64,
+  tally: Tally,
+  isForLlvm: bool,
+}
+
+fn noTally() -> Tally {
+  return Tally {
+    .load = NONE, .change = NONE, .store = NONE, .base = none(), .offset = 0, .index = none(), .shift = 0, .size = 0, .most = 0
+  }
 }
 
 fn nothing() -> &'static [u64] {
@@ -581,6 +609,91 @@ fn takeRecordValue(f: &SsaFunction, x: &mut Loop, id: usize) -> bool {
   return true
 }
 
+// The instruction of the loop that uses `value`, as its first operand, if there is only one use.
+fn onlyUser(f: &SsaFunction, x: &Loop, value: u64) -> usize {
+  var user = NONE
+  const ids = f.block(x.block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    if (f.instructionRef(ids[i]).removed) { continue }
+    const operands = f.operandsOf(ids[i])
+    for (var k = 0usize; k < operands.len; k++) {
+      if (operands[k] != value) { continue }
+      if (user != NONE || k != 0) { return NONE }
+      user = ids[i]
+    }
+  }
+  return user
+}
+
+// Takes the read of an element of a table that the loop changes and writes back, for nothing else.
+fn takeTally(f: &SsaFunction, x: &mut Loop, load: usize, offset: u64, kind: Kind) -> bool {
+  if (x.tally.load != NONE || !kind.isInteger() || kind.isVector() || (kind.bits != 8 && kind.bits != 16 && kind.bits != 32 && kind.bits != 64)) { return false }
+  var t = noTally()
+  t.load = load
+  t.offset = offset
+  t.size = @cast<u64>(kind.storeSize())
+  const address = f.operandsOf(load)[0]
+  const value = f.instructionRef(load).result
+  // It is changed by a number from outside, perhaps as a wider number that is cut again, and stored.
+  // Low bits of the result only take low bits, so the element's own width does.
+  var user = onlyUser(f, x, value)
+  if (user == NONE) { return false }
+  if let Operation.Cast { operation } = f.instructionRef(user).operation {
+    if (operation != Cast.ZExt && operation != Cast.SExt) { return false }
+    user = onlyUser(f, x, f.instructionRef(user).result)
+    if (user == NONE) { return false }
+  }
+  t.change = user
+  if let Operation.Binary { operation } = f.instructionRef(user).operation {
+    if (operation != Binary.Add && operation != Binary.Sub && operation != Binary.Or && operation != Binary.Xor && operation != Binary.And) { return false }
+    if (isInside(f, x, f.operandsOf(user)[1])) { return false }
+  } else { return false }
+  user = onlyUser(f, x, f.instructionRef(user).result)
+  if (user == NONE) { return false }
+  if let Operation.Cast { operation } = f.instructionRef(user).operation {
+    if (operation != Cast.Trunc || !f.instructionRef(user).kind.equals(kind)) { return false }
+    user = onlyUser(f, x, f.instructionRef(user).result)
+    if (user == NONE) { return false }
+  }
+  if let Operation.Store { offset: to, isVolatile, .. } = f.instructionRef(user).operation {
+    const operands = f.operandsOf(user)
+    if (isVolatile || to != offset || operands[1] != address || !f.kindOf(operands[0]).equals(kind)) { return false }
+    t.store = user
+  }
+  if (t.store == NONE) { return false }
+  var at = address
+  for (var depth = 0usize; isInside(f, x, at); depth++) {
+    const by = f.producerOf(at)
+    if (by == NONE || depth == 4) { return false }
+    match f.instructionRef(by).operation {
+      Operation.Offset { offset: bytes } => { t.offset += bytes },
+      Operation.Index { .. } => {
+        if (t.index != none()) { return false }
+        t.index = f.operandsOf(by)[1]
+      },
+      _ => { return false },
+    }
+    at = f.operandsOf(by)[0]
+  }
+  t.base = at
+  if (t.index == none() || t.offset >= 1u64 << 30 || !f.kindOf(at).isAddress() || !isInside(f, x, t.index) || t.index == x.counter) { return false }
+  const scaled = f.producerOf(t.index)
+  if let Operation.Binary { operation } = f.instructionRef(scaled).operation {
+    if (operation == Binary.Shl) {
+      t.shift = constantAmount(f, f.operandsOf(scaled)[1], 64)
+      if (t.shift > 6) { return false }
+      t.index = f.operandsOf(scaled)[0]
+    }
+  }
+  if (!isInside(f, x, t.index) || t.index == x.counter) { return false }
+  if let Operation.Cast { operation } = f.instructionRef(f.producerOf(t.index)).operation {
+    if (operation == Cast.ZExt) { t.index = f.operandsOf(f.producerOf(t.index))[0] }
+  }
+  if (!isInside(f, x, t.index) || t.index == x.counter) { return false }
+  x.tally = t
+  return true
+}
+
 // Finds the records, the bytes of them and what is calculated from them.
 fn takeRecords(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
   const a = f.allocator()
@@ -598,9 +711,12 @@ fn takeRecords(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
     if (inst.removed) { continue }
     match inst.operation {
       Operation.Load { offset, isVolatile, .. } => {
-        if (isVolatile || !(try addField(f, x, inside.asSlice(), ids[i], offset, inst.kind, false))) { return .Ok(false) }
+        if (isVolatile) { return .Ok(false) }
+        if (try addField(f, x, inside.asSlice(), ids[i], offset, inst.kind, false)) { continue }
+        if (!takeTally(f, x, ids[i], offset, inst.kind)) { return .Ok(false) }
       },
       Operation.Store { offset, isVolatile, .. } => {
+        if (ids[i] == x.tally.store) { continue }
         const kind = f.kindOf(f.operandsOf(ids[i])[0])
         if (isVolatile || !(try addField(f, x, inside.asSlice(), ids[i], offset, kind, true))) { return .Ok(false) }
       },
@@ -623,12 +739,17 @@ fn takeRecords(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
     } else if ((touched & 1) == 0) { return .Ok(false) }
     else if ((touched & 8) == 0) { x.spare = 1 }
   }
-  if (stores == 0) { return .Ok(false) }
-  // What the bytes written are made of.
+  // Either all go to records or one goes to a table.
+  if ((stores == 0) == (x.tally.store == NONE)) { return .Ok(false) }
+  // What the bytes written are made of, or the index.
   for (var i = ids.len; i > 0; i--) {
     const id = ids[i - 1]
     const inst = f.instructionRef(id)
     if (inst.removed) { continue }
+    if (id == x.tally.store) {
+      x.needs.asMutSlice()[f.producerOf(x.tally.index)] = 1
+      continue
+    }
     const operands = f.operandsOf(id)
     var count = operands.len
     if let Operation.Store { .. } = inst.operation { count = 1 }
@@ -645,11 +766,17 @@ fn takeRecords(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
       if (isInside(f, x, operands[k])) { x.needs.asMutSlice()[f.producerOf(operands[k])] = 1 }
     }
   }
+  var needed = 0usize
   for (var i = 0usize; i < ids.len; i++) {
     if (f.instructionRef(ids[i]).removed || x.needs.asSlice()[ids[i]] == 0) { continue }
     if (!takeRecordValue(f, x, ids[i])) { return .Ok(false) }
+    needed++
   }
-  return .Ok(true)
+  if (x.tally.store == NONE) { return .Ok(true) }
+  // Taking the lanes apart again only pays after some work, and the table must have an end.
+  const bound = boundOf(f, x, x.tally.index)
+  x.tally.most = bound.most
+  return .Ok(needed >= LEAST_WORK && bound.isExact && bound.most < MOST_INDEX)
 }
 
 // What the vector loop is made with.
@@ -751,10 +878,10 @@ fn copyBinary(f: &mut SsaFunction, x: &Loop, m: &mut Made, id: usize, operation:
   const bits = @cast<u64>(x.needs.asSlice()[id])
   const left = try laned(f, x, m, first, lane)
   if (operation == Binary.Mul && f.isBits(second)) {
-    // One or two bits: shifts are quicker.
+    // One or two bits: shifts are quicker, but for a product of 16 bits, which is one instruction.
     const by = f.constantOf(second).low & ((1u64 << lane) - 1)
-    if (areShifts(by)) {
-      const rest = by & (by - 1)
+    const rest = by & (by - 1)
+    if (areShifts(by) && (rest == 0 || lane != 16)) {
       var low = left
       const small = lengthOf(by ^ rest) - 1
       if (small != 0) {
@@ -800,7 +927,9 @@ fn readLanes(f: &mut SsaFunction, m: &Made, address: u64, offset: u64, size: u64
 fn writeLanes(f: &mut SsaFunction, m: &Made, value: u64, address: u64, offset: u64, size: u64) -> Result<bool, AllocError> {
   const bytes = m.lanes * size
   if (bytes == 16) { return f.store(value, address, offset, 1) }
-  const whole = try as(f, value, laneKind(bytes * 8))
+  // A lane of floating point leaves for memory without a detour through another register.
+  const isLarge = bytes >= 4
+  const whole = try as(f, value, isLarge ? Kind.vector(Kind.floating(@cast<usize>(bytes * 8)), @cast<usize>(16 / bytes)) : laneKind(bytes * 8))
   const at = try f.integer(32, 0)
   const part = try f.extractElement(whole, at)
   return f.store(part, address, offset, 1)
@@ -1008,6 +1137,47 @@ fn recordOf(f: &mut SsaFunction, x: &Loop, m: &Made, s: usize) -> Result<u64, Al
   return f.binary(Binary.Or, whole, rest)
 }
 
+// Changes the elements of the table that four records stand for, one after another.
+fn copyTally(f: &mut SsaFunction, x: &Loop, m: &Made) -> Result<bool, AllocError> {
+  const t = x.tally
+  const word = Kind.integer(64)
+  const lanes = try recordLane(f, x, m, t.index)
+  const pairs = try as(f, lanes, laneKind(64))
+  const inst = f.instruction(t.change)
+  var by = f.operandsOf(t.change)[1]
+  const kind = f.instructionRef(t.load).kind
+  if (f.isBits(by)) { by = try f.constant(kind, f.constantOf(by).low) }
+  else if (!f.kindOf(by).equals(kind)) { by = try f.cast(Cast.Trunc, by, kind) }
+  var alignment = 1usize
+  if let Operation.Load { alignment: known, .. } = f.instructionRef(t.load).operation { alignment = known }
+  const half = try f.integer(64, 32)
+  const shift = try f.integer(64, t.shift)
+  for (var i = 0u64; i < 4; i++) {
+    const at = try f.integer(32, i / 2)
+    var index = none()
+    if (i % 2 == 0 && x.isForLlvm) {
+      // LLVM 18 can lose the mask that cuts a lane of 64 bits in two, and then takes both halves.
+      const place = try f.integer(32, i)
+      const low = try f.extractElement(lanes, place)
+      index = try f.cast(Cast.ZExt, low, word)
+    } else if (i % 2 == 0) {
+      const pair = try f.extractElement(pairs, at)
+      const low = try f.cast(Cast.Trunc, pair, Kind.integer(32))
+      index = try f.cast(Cast.ZExt, low, word)
+    } else {
+      const pair = try f.extractElement(pairs, at)
+      index = try f.binary(Binary.LShr, pair, half)
+    }
+    if (t.shift != 0) { index = try f.binary(Binary.Shl, index, shift) }
+    const element = try f.indexed(t.base, index)
+    const before = try f.load(kind, element, t.offset, alignment)
+    var pairOf: [2]u64 = { before, by }
+    const after = try f.addInstruction(inst.operation, kind, pairOf[..])
+    _ = try f.store(after, element, t.offset, alignment)
+  }
+  return .Ok(true)
+}
+
 fn copyRecords(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, AllocError> {
   const count = f.block(x.block).instructions.len()
   try m.records.pushRepeated(none(), x.streams.len())
@@ -1015,8 +1185,12 @@ fn copyRecords(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, Allo
   for (var i = 0usize; i < count; i++) {
     const id = f.block(x.block).instructions.asSlice()[i]
     const inst = f.instruction(id)
-    if (inst.removed) { continue }
+    if (inst.removed || id == x.tally.load) { continue }
     f.locate(inst.place)
+    if (id == x.tally.store) {
+      _ = try copyTally(f, x, m)
+      continue
+    }
     var made = none()
     match inst.operation {
       Operation.Load { .. } => {
@@ -1197,6 +1371,21 @@ fn build(f: &mut SsaFunction, x: &Loop, lanes: u64, asked: &[usize]) -> Result<b
     const isApart = try f.compare(Predicate.Uge, distance, reach)
     apart = try both(f, apart, isApart)
   }
+  if (x.tally.store != NONE) {
+    const root = try f.cast(Cast.PtrToInt, x.tally.base, word)
+    const past = try f.integer(64, x.tally.offset)
+    const table = try f.binary(Binary.Add, root, past)
+    const size = try f.integer(64, (x.tally.most << x.tally.shift) + x.tally.size)
+    const each = try f.integer(64, RECORD)
+    const bytes = try f.binary(Binary.Mul, count, each)
+    for (var s = 0usize; s < x.streams.len(); s++) {
+      const start = try f.cast(Cast.PtrToInt, m.starts.asSlice()[s], word)
+      const offset = try f.integer(64, x.streams.asSlice()[s].offset)
+      const from = try f.binary(Binary.Add, start, offset)
+      const isApart = try askApart(f, table, size, from, bytes)
+      apart = try both(f, apart, isApart)
+    }
+  }
   const step = try f.integer(64, lanes)
   const kept = try f.integer(64, lanes + x.spare)
   const last = try f.binary(Binary.Sub, count, kept)
@@ -1249,8 +1438,8 @@ fn isUsedLater(f: &SsaFunction, graph: &SsaGraph, x: &Loop) -> bool {
 }
 
 /// Puts loops on vectors in front of loops over integer arrays. Answers whether there were any;
-/// `graph` describes the new blocks then.
-pub fn vectorize(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
+/// `graph` describes the new blocks then. With `isForLlvm`, LLVM compiles the function afterwards.
+pub fn vectorize(f: &mut SsaFunction, graph: &mut SsaGraph, isForLlvm: bool) -> Result<bool, AllocError> {
   if (f.addressBits != 64 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
   const a = f.allocator()
   const count = f.blockCount()
@@ -1260,7 +1449,7 @@ pub fn vectorize(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, Allo
     var x: Loop = {
       .block = b, .before = NONE, .edge = NONE, .out = 0, .counter = none(), .next = none(), .test = none(), .first = none(),
       .bound = none(), .isSigned = false, .limit = 0, .streams = Vec<Stream>.new(a), .needs = Vec<u8>.new(a), .lanes = Vec<u8>.new(a),
-      .isOfRecords = false, .fields = Vec<Field>.new(a), .bounds = Vec<Bound>.new(a), .spare = 0,
+      .isOfRecords = false, .fields = Vec<Field>.new(a), .bounds = Vec<Bound>.new(a), .spare = 0, .tally = noTally(), .isForLlvm = isForLlvm,
     }
     if (!takeCount(f, graph, &mut x)) { continue }
     const limit = x.limit
@@ -1346,7 +1535,7 @@ test "backend.ssa_map_loops works in lanes as wide as the bits that matter" {
     _ = expectOk(f.ret(last))
     _ = expectOk(f.finish())
     var graph = expectOk(SsaGraph.of(a, &f))
-    expectTrue(expectOk(vectorize(&mut f, &mut graph)) == (variant < 2))
+    expectTrue(expectOk(vectorize(&mut f, &mut graph, false)) == (variant < 2))
     expectNone(expectOk(verify.check(a, &f)))
     expectTrue((lanesOf(&f, 16) != 0) == (variant < 2))
     expectTrue((lanesOf(&f, 32) != 0) == (variant == 1))
@@ -1383,7 +1572,7 @@ test "backend.ssa_map_loops reads no elements that nobody looks at" {
   _ = expectOk(f.ret(none()))
   _ = expectOk(f.finish())
   var graph = expectOk(SsaGraph.of(a, &f))
-  expectTrue(expectOk(vectorize(&mut f, &mut graph)))
+  expectTrue(expectOk(vectorize(&mut f, &mut graph, false)))
   // Sixteen of the 16-bit elements would not fit one vector.
   expectNone(expectOk(verify.check(a, &f)))
 }
@@ -1467,7 +1656,66 @@ test "backend.ssa_map_loops takes four records of bytes at once" {
     _ = expectOk(f.ret(none()))
     _ = expectOk(f.finish())
     var graph = expectOk(SsaGraph.of(a, &f))
-    expectTrue(expectOk(vectorize(&mut f, &mut graph)) == (variant == 0))
+    expectTrue(expectOk(vectorize(&mut f, &mut graph, false)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue((lanesOf(&f, 32) != 0) == (variant == 0))
+  }
+}
+
+test "backend.ssa_map_loops counts four records at once" {
+  var a = testAlloc()
+  const word = Kind.integer(64)
+  const whole = Kind.integer(32)
+  const byte = Kind.integer(8)
+  // `counts[(77 * p[4 * i] + 150 * p[4 * i + 1] + 29 * p[4 * i + 2]) >> 8] += 1`. 1: by the counter.
+  // 2: what the element was is used once more. 3: another element is written. 4: the sum itself is
+  // the index, of a table too large. 5: the store is volatile.
+  for (var variant = 0usize; variant < 6; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const p = expectOk(f.argument(Kind.address(64)))
+    const counts = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const two = expectOk(f.integer(64, 2))
+    var first: [1]u64 = { zero }
+    _ = expectOk(f.jumpWith(1, first[..]))
+    f.startBlock(1)
+    const place = expectOk(f.binary(Binary.Shl, i, two))
+    const from = expectOk(f.indexed(p, place))
+    const factors: [3]u64 = { 77, 150, variant == 4 ? 29000u64 : 29u64 }
+    var sum = none()
+    for (var k = 0usize; k < 3; k++) {
+      const read = expectOk(f.load(byte, from, @cast<u64>(k), 1))
+      const wide = expectOk(f.cast(Cast.ZExt, read, whole))
+      const by = expectOk(f.integer(32, factors[k]))
+      const part = expectOk(f.binary(Binary.Mul, wide, by))
+      sum = k == 0 ? part : expectOk(f.binary(Binary.Add, sum, part))
+    }
+    const eight = expectOk(f.integer(32, 8))
+    const index = variant == 4 ? sum : expectOk(f.binary(Binary.LShr, sum, eight))
+    const wideIndex = expectOk(f.cast(Cast.ZExt, index, word))
+    const scaled = expectOk(f.binary(Binary.Shl, wideIndex, two))
+    const at = expectOk(f.indexed(counts, scaled))
+    const before = expectOk(f.load(whole, at, 0, 4))
+    const once = expectOk(f.integer(32, 1))
+    const by = variant == 1 ? expectOk(f.cast(Cast.Trunc, i, whole)) : once
+    const after = expectOk(f.binary(Binary.Add, before, by))
+    if (variant == 5) { _ = expectOk(f.storeVolatile(after, at, 0, 4)) }
+    else { _ = expectOk(f.store(after, at, variant == 3 ? 4 : 0, 4)) }
+    if (variant == 2) { _ = expectOk(f.store(before, counts, 0, 4)) }
+    const one = expectOk(f.integer(64, 1))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const more = expectOk(f.compare(Predicate.Ult, next, n))
+    var again: [1]u64 = { next }
+    _ = expectOk(f.branchWith(more, 1, again[..], 2, nothing()))
+    f.startBlock(2)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(vectorize(&mut f, &mut graph, variant == 0)) == (variant == 0))
     expectNone(expectOk(verify.check(a, &f)))
     expectTrue((lanesOf(&f, 32) != 0) == (variant == 0))
   }
