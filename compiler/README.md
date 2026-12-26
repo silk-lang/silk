@@ -41,8 +41,8 @@ The recipe requests four linker workers. The ThinLTO driver currently forwards
 only library paths and libraries, so LLD can use more workers.
 macOS release builds continue to use ordinary LLVM O2.
 
-A profile of what the compiler does most makes it 3 to 10% faster (Linux only,
-not used by the releases). With `llvm-18` and `libclang-rt-18-dev` installed as well:
+A profile of what the compiler does most makes it 3 to 9% faster. The Linux releases are built
+with one. To do the same, with `llvm-18` and `libclang-rt-18-dev` installed as well:
 
 ```sh
 tools/build-profile.sh build/stage1/silk build/silk.profdata
