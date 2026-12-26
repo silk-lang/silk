@@ -5,7 +5,6 @@ import std.mem.allocator { Allocator, AllocRef, SyncAllocRef, allocRawArray, all
 import std.collections.vec { Vec }
 import std.os.thread as os_thread
 import std.sync.atomic { Ordering, AtomicBool, AtomicUsize }
-import std.os.thread_start as scopes { OpenScope }
 import std.runtime.types {
   Unit,
   NoErr,
@@ -43,9 +42,6 @@ pub suspend interface Runtime {
   fn parkTimeoutRaw(self: &mut Self, timeoutMs: u64, interruptible: bool) -> u8
   fn cancelPark(self: &mut Self)
   fn allocator(self: &Self) -> AllocRef
-  /// For a frame that was left while the fiber of `hdr` borrows from it: the fiber ends, or it never runs again.
-  /// False if it still runs at the time `until` of `monotonicNowMs`.
-  unsafe fn leaveRaw(self: &mut Self, hdr: *_FiberHeader, until: u64) -> bool
   /// The scheduler itself, not what forwards to it. Dead with the scheduler.
   unsafe fn handle(self: &mut Self) -> RuntimeRef
   fn workerCount(self: &Self) -> usize
@@ -111,9 +107,6 @@ unsafe impl Runtime for RuntimeRef {
   }
   fn allocator(self: &Self) -> AllocRef {
     return unsafe { self._target().allocator() }
-  }
-  unsafe fn leaveRaw(self: &mut Self, hdr: *_FiberHeader, until: u64) -> bool {
-    return self._target().leaveRaw(hdr, until)
   }
   unsafe fn handle(self: &mut Self) -> RuntimeRef {
     return self._target().handle()
@@ -266,14 +259,14 @@ pub unsafe fn _hdrDrainWaitersLocked(hdr: *_FiberHeader, outBuf: *[8]Waker) -> u
   return i
 }
 
-/// The fiber has ended, or never runs again. With `_HDR_DONE_TAKEN` it has no result: who awaits it gets `Interrupted`.
+/// The fiber has ended and left its result.
 [[gnu::noinline]]
-pub unsafe fn _hdrFinish(hdr: *_FiberHeader, done: u32) {
+pub unsafe fn _hdrFinish(hdr: *_FiberHeader) {
   var wakers: [8]Waker = {}
   _hdrLock(@cast<*u32>(&mut (*hdr).lock))
   // First, as a waiter that sees `done` without the lock may go on, and its scheduler end.
   const count = _hdrDrainWaitersLocked(hdr, @cast<*[8]Waker>(&mut wakers))
-  @atomicStore(@cast<*u32>(&mut (*hdr).done), done, 3)
+  @atomicStore(@cast<*u32>(&mut (*hdr).done), _HDR_DONE_PRESENT, 3)
   _hdrUnlock(@cast<*u32>(&mut (*hdr).lock))
   _hdrWakeBatch(&wakers, count)
 }
@@ -286,27 +279,17 @@ pub fn _hdrWakeBatch(buf: &[8]Waker, cnt: usize) {
   }
 }
 
-/// Lets others run while the fiber of `hdr` does, for `limit` ms at most. False once it has ended.
 [[gnu::noinline]]
-unsafe fn _hdrPark(hdr: *_FiberHeader, rt: &mut dyn Runtime, limit: Option<u64>) -> bool {
-  if (_hdrIsDone(hdr)) { return false }
-  const w = rt.preparePark()
-  // The waker is invalid outside of a fiber, where parking lets the others run for a while.
-  if (w.isValid() && !_hdrTryRegisterWaiter(hdr, w)) {
-    rt.cancelPark()
-    return false
-  }
-  if let .Some(ms) = limit {
-    _ = rt.parkTimeoutRaw(ms, false)
-    _hdrForgetWaiter(hdr, w)
-  } else {
+pub unsafe fn _hdrWaitDoneUninterruptible(hdr: *_FiberHeader, rt: &mut dyn Runtime) {
+  while (!_hdrIsDone(hdr)) {
+    const w = rt.preparePark()
+    // The waker is invalid outside of a fiber, where `parkRaw` lets the others run for a while.
+    if (w.isValid() && !_hdrTryRegisterWaiter(hdr, w)) {
+      rt.cancelPark()
+      return
+    }
     _ = rt.parkRaw(false)
   }
-  return true
-}
-
-pub unsafe fn _hdrWaitDoneUninterruptible(hdr: *_FiberHeader, rt: &mut dyn Runtime) {
-  while (_hdrPark(hdr, rt, .None)) {}
 }
 
 /// Waits for the end of the fiber of `hdr`. False if it still runs and the caller was interrupted before.
@@ -324,14 +307,11 @@ pub unsafe fn _hdrAwait(hdr: *_FiberHeader, rt: &mut dyn Runtime) -> bool {
   return true
 }
 
-/// Interrupts the fiber of `hdr` and waits for its end. False if it still runs at the time `until`.
-pub unsafe fn _hdrStopWithin(hdr: *_FiberHeader, rt: &mut dyn Runtime, until: u64) -> bool {
-  rt.interruptRaw((*hdr).fiberId)
-  while (true) {
-    const now = os_thread.monotonicNowMs()
-    if (now >= until) { return _hdrIsDone(hdr) }
-    if (!_hdrPark(hdr, rt, .Some(until - now))) { return true }
-  }
+/// `rt` is the scheduler of the fiber. Another thread may end it once the fiber has ended, for which that needs the lock.
+unsafe fn _hdrInterrupt(hdr: *_FiberHeader, rt: &mut dyn Runtime) {
+  _hdrLock(@cast<*u32>(&mut (*hdr).lock))
+  if (!_hdrIsDone(hdr)) { rt.interruptRaw((*hdr).fiberId) }
+  _hdrUnlock(@cast<*u32>(&mut (*hdr).lock))
 }
 
 pub fn _fiberStateAlloc<T, E>(alloc: AllocRef, initRefs: u32) -> *_FiberState<T, E> {
@@ -350,7 +330,7 @@ pub unsafe fn _fiberStateComplete<T, E>(st: *_FiberState<T, E>, ex: Exit<T, E>) 
   if (st == nullptr) return
   // Nobody reads it before `done`.
   (*st).result = .Some(ex)
-  _hdrFinish(&mut (*st).hdr, _HDR_DONE_PRESENT)
+  _hdrFinish(&mut (*st).hdr)
 }
 
 pub unsafe fn _fiberStateTakeResult<T, E>(st: *_FiberState<T, E>) -> Option<Exit<T, E>> {
@@ -716,13 +696,13 @@ pub struct _ScopeChild {
 }
 
 /// Its fibers may borrow what lives for `'a`, longer than the scope itself: dropping it interrupts them and waits for
-/// those that have begun, each on the scheduler that it was started on. One that has not will not run any more. The
-/// scope stays in the variable that it was opened for, so nothing can keep it from being dropped.
+/// those that have begun. One that has not will not run any more. The scope stays in the variable that it was opened
+/// for, so nothing can keep it from being dropped. It runs no scheduler but the one that it was opened on: a fiber on
+/// another `LocalScheduler` ends only if somebody runs that.
 [[scoped]]
 pub owned struct FiberScope<'a> {
   _rtRef: RuntimeRef,
   _children: Vec<_ScopeChild>,
-  _open: OpenScope,
 }
 
 pub unsafe fn _scopeRelease(child: _ScopeChild) {
@@ -731,12 +711,9 @@ pub unsafe fn _scopeRelease(child: _ScopeChild) {
 }
 
 pub unsafe fn _scopeEnd(scope: &mut FiberScope, child: _ScopeChild) {
-  var rtRef = child.rtRef
-  rtRef.interruptRaw((*child.hdr).fiberId)
-  while (_hdrPark(child.hdr, &mut rtRef, .None)) {
-    // It may wait for a fiber beside the caller, so both schedulers go on.
-    if (rtRef._raw[0] != scope._rtRef._raw[0]) { _ = scope._rtRef.parkTimeoutRaw(1, false) }
-  }
+  var at = child.rtRef
+  _hdrInterrupt(child.hdr, &mut at)
+  _hdrWaitDoneUninterruptible(child.hdr, &mut scope._rtRef)
 }
 
 pub unsafe fn _scopeCleanup(scope: &mut FiberScope) {
@@ -753,21 +730,8 @@ pub unsafe fn _scopeCleanup(scope: &mut FiberScope) {
 
 impl<'a> Drop for FiberScope<'a> {
   fn drop(self: &mut Self) {
-    unsafe {
-      _scopeCleanup(self)
-      scopes.closeScope(&mut self._open)
-    }
+    unsafe { _scopeCleanup(self) }
   }
-}
-
-/// `_scopeCleanup` for a scope whose frame was left.
-pub unsafe fn _scopeLeave(raw: *void, until: u64) -> bool {
-  const children = (*@cast<*FiberScope>(raw))._children.asSlice()
-  for (var i = children.len; i > 0; i--) {
-    var child = children[i - 1]
-    if (!_hdrIsDone(child.hdr) && !child.rtRef.leaveRaw(child.hdr, until)) { return false }
-  }
-  return true
 }
 
 pub unsafe fn _scopeTrack<T, E>(scope: &mut FiberScope, rtRef: RuntimeRef, f: &Fiber<T, E>) {
@@ -779,9 +743,7 @@ pub unsafe fn _scopeTrack<T, E>(scope: &mut FiberScope, rtRef: RuntimeRef, f: &F
 
 pub unsafe fn _scopeAdd(scope: &mut FiberScope, child: _ScopeChild) {
   match scope._children.push(child) {
-    .Ok(_) => {
-      if (scopes.hasOpenScopes()) { scopes.openScope(&mut scope._open, scope, &_scopeLeave) }
-    },
+    .Ok(_) => {},
     .Err(_) => {
       // Failed to track child in scope Vec: interrupt, await, and release scope's ref immediately.
       _scopeEnd(scope, child)
@@ -794,7 +756,7 @@ impl<'a> FiberScope<'a> {
   pub effect fn open() -> FiberScope<'a> ? Runtime {
     const rtRef = unsafe { Runtime.handle() }
     return {
-      ._rtRef = rtRef, ._children = Vec<_ScopeChild>.new(rtRef.allocator()), ._open = scopes.noScope()
+      ._rtRef = rtRef, ._children = Vec<_ScopeChild>.new(rtRef.allocator())
     }
   }
 
