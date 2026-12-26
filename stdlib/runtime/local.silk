@@ -7,7 +7,7 @@ import std.mem.system { SystemAllocator }
 import std.sync.atomic { AtomicBool, AtomicUsize, Ordering }
 import std.sync.raw_mutex { RawMutex }
 import std.os.thread as os_thread
-import std.os.strand { abandon, isWithin, resume, running, Strand }
+import std.os.strand { abandon, Inside, resume, running, Strand, StrandEvent, tellAll }
 import std.panic { die }
 import std.runtime.types {
   Unit,
@@ -62,8 +62,6 @@ pub struct _LocalWake {
 }
 
 pub struct _LocalFiber {
-  // First, for `breakDown`.
-  strand: Strand,
   id: u64,
   state: u8,
   started: bool,
@@ -79,6 +77,7 @@ pub struct _LocalFiber {
   entry: *unsafe fn(*void, RuntimeRef),
   arg: *void,
   inner: *void,
+  strand: Strand,
   // These three are there once it is `started`.
   stack: os_thread.GuardedStack,
   ctx: os_thread.FiberContext,
@@ -91,6 +90,12 @@ pub struct _Turn {
   next: *_Turn,
 }
 
+/// The place of a step in the strand that runs it.
+pub struct _Step {
+  link: Inside,
+  inner: *_LocalInner,
+}
+
 pub struct _LocalInner {
   // First, for `Waker`.
   wakes: AtomicUsize,
@@ -100,8 +105,14 @@ pub struct _LocalInner {
   nextFiberId: u64,
   nextTimerSeq: u64,
   pendingAction: u8,
-  // In the middle of a step: see `current` for whether it is the caller.
+  // The caller, or what that runs inside of. None for a caller that only has a borrow of the scheduler, also while the
+  // fiber of the step is suspended in the middle of it, inside of another one, or was left there by `expectPanic`.
   currentFiber: *_LocalFiber,
+  // Whose step has not ended.
+  stepFiber: *_LocalFiber,
+  // Its fiber was left, so it runs none any more. What the others borrow may be gone.
+  isBroken: bool,
+  step: _Step,
   // `running()` of `thread`.
   running: **Strand,
   turns: *_Turn,
@@ -130,29 +141,29 @@ fn timerLess(a: _LocalTimer, b: _LocalTimer) -> bool {
 
 fn readyPush(inner: *_LocalInner, f: *_LocalFiber) -> bool {
   unsafe {
-    if ((*inner).readyLen == (*inner).readyCap) {
-      var newCap: usize = ((*inner).readyCap == 0) ? 16 : ((*inner).readyCap * 2)
-      var newBuf = match allocRawArray<*_LocalFiber>((*inner).alloc, newCap) {
-        .Ok(p) => p,
-        .Err(_) => { return false },
-      }
-      var i: usize = 0
-      while (i < (*inner).readyLen) {
-        var srcIdx = ((*inner).readyHead + i) % (*inner).readyCap
-        *(newBuf + i) = *((*inner).readyBuf + srcIdx)
-        i += 1
-      }
-      if ((*inner).readyBuf != nullptr && (*inner).readyCap > 0) {
-        freeRawArray<*_LocalFiber>((*inner).alloc, (*inner).readyBuf, (*inner).readyCap)
-      }
-      (*inner).readyBuf = newBuf
-      (*inner).readyHead = 0
-      (*inner).readyCap = newCap
-    }
+    if ((*inner).readyLen == (*inner).readyCap && !readyGrow(inner)) { return false }
     var tail = ((*inner).readyHead + (*inner).readyLen) % (*inner).readyCap
     *((*inner).readyBuf + tail) = f
     (*inner).readyLen += 1
   }
+  return true
+}
+
+[[gnu::noinline]]unsafe fn readyGrow(inner: *_LocalInner) -> bool {
+  const newCap: usize = ((*inner).readyCap == 0) ? 16 : ((*inner).readyCap * 2)
+  const newBuf = match allocRawArray<*_LocalFiber>((*inner).alloc, newCap) {
+    .Ok(p) => p,
+    .Err(_) => { return false },
+  }
+  for (var i: usize = 0; i < (*inner).readyLen; i++) {
+    *(newBuf + i) = *((*inner).readyBuf + ((*inner).readyHead + i) % (*inner).readyCap)
+  }
+  if ((*inner).readyBuf != nullptr) {
+    freeRawArray<*_LocalFiber>((*inner).alloc, (*inner).readyBuf, (*inner).readyCap)
+  }
+  (*inner).readyBuf = newBuf
+  (*inner).readyHead = 0
+  (*inner).readyCap = newCap
   return true
 }
 
@@ -273,7 +284,7 @@ fn localWakeFn(data: *void, fid: u64, epoch: u64) {
   sendMail(inner, { .fiberId = fid, .epoch = epoch, .isInterrupt = false })
 }
 
-fn sendMail(inner: *_LocalInner, wake: _LocalWake) {
+[[gnu::noinline]]fn sendMail(inner: *_LocalInner, wake: _LocalWake) {
   unsafe {
     (*inner).mailLock.lock()
     _ = (*inner).mail.push(wake)
@@ -295,7 +306,7 @@ fn openMail(inner: *_LocalInner) {
   }
 }
 
-fn wakeHere(inner: *_LocalInner, fid: u64, epoch: u64) {
+[[gnu::noinline]]fn wakeHere(inner: *_LocalInner, fid: u64, epoch: u64) {
   var f = findFiber(inner, fid)
   if (f == nullptr) return
   unsafe {
@@ -315,7 +326,7 @@ fn wakeHere(inner: *_LocalInner, fid: u64, epoch: u64) {
   }
 }
 
-fn interruptHere(inner: *_LocalInner, fid: u64, by: u64) {
+[[gnu::noinline]]fn interruptHere(inner: *_LocalInner, fid: u64, by: u64) {
   const target = findFiber(inner, fid)
   if (target == nullptr) return
   unsafe {
@@ -347,23 +358,10 @@ fn localFiberBoot(raw: *void) {
   }
 }
 
-/// The fiber that the caller is, or runs inside of. None for a caller that only has a borrow of the scheduler, also
-/// while one of its fibers is suspended in the middle of a step, or was left there by `expectPanic`.
-fn current(inner: &_LocalInner) -> *_LocalFiber {
-  const f = inner.currentFiber
-  return unsafe { f == nullptr || !isWithin(*inner.running, &mut (*f).strand) } ? nullptr : f
-}
-
-/// `expectPanic` has caught a panic of its fiber, so it runs none any more. What the others borrow may be gone.
-fn isBroken(inner: &_LocalInner) -> bool {
-  const f = inner.currentFiber
-  return f != nullptr && unsafe { (*f).strand.isLeft }
-}
-
 unsafe impl Runtime for _LocalInner {
   unsafe fn spawnRaw(self: &mut Self, entry: *unsafe fn(*void, RuntimeRef), arg: *void, pinned: bool) -> u64 {
     _ = pinned
-    if (isBroken(self)) { return 0 }
+    if (self.isBroken) { return 0 }
     var raw = match self.alloc.alloc(of<_LocalFiber>()) {
       .Ok(p) => p,
       .Err(_) => { return 0 },
@@ -387,7 +385,7 @@ unsafe impl Runtime for _LocalInner {
       (*f).entry = entry
       (*f).arg = arg
       (*f).inner = @cast<*void>(self)
-      _newStrand(&mut (*f).strand, self, .Some(breakDown))
+      _newStrand(&mut (*f).strand, self)
     }
     match self.fibers.insert(fid, f) {
       .Ok(_) => {},
@@ -405,7 +403,7 @@ unsafe impl Runtime for _LocalInner {
   }
 
   fn yieldRaw(self: &mut Self) -> bool {
-    var f = current(self)
+    var f = self.currentFiber
     if (f == nullptr) return false
     unsafe {
       if ((*f).interruptRequested && (*f).uninterruptibleDepth == 0) {
@@ -418,7 +416,7 @@ unsafe impl Runtime for _LocalInner {
   }
 
   fn sleepRaw(self: &mut Self, ms: u64) -> bool {
-    var f = current(self)
+    var f = self.currentFiber
     if (f == nullptr) return false
     unsafe {
       if ((*f).interruptRequested && (*f).uninterruptibleDepth == 0) {
@@ -446,17 +444,17 @@ unsafe impl Runtime for _LocalInner {
   }
 
   fn currentFiberId(self: &Self) -> FiberId {
-    const f = current(self)
+    const f = self.currentFiber
     return f == nullptr ? fiberIdNone() : fiberId(unsafe { (*f).id })
   }
 
   fn isInterrupted(self: &Self) -> bool {
-    const f = current(self)
+    const f = self.currentFiber
     return f != nullptr && unsafe { (*f).interruptRequested && (*f).uninterruptibleDepth == 0 }
   }
 
   fn interrupterIdRaw(self: &Self) -> u64 {
-    const f = current(self)
+    const f = self.currentFiber
     return f == nullptr ? 0 : unsafe { (*f).interrupterId }
   }
 
@@ -465,13 +463,13 @@ unsafe impl Runtime for _LocalInner {
       sendMail(self, { .fiberId = targetId, .epoch = 0, .isInterrupt = true })
       return true
     }
-    if (isBroken(self)) return false
+    if (self.isBroken) return false
     interruptHere(self, targetId, self.currentFiberId().id)
     return true
   }
 
   fn enterUninterruptible(self: &mut Self) -> u32 {
-    const f = current(self)
+    const f = self.currentFiber
     if (f == nullptr) return 0
     unsafe {
       var prev = (*f).uninterruptibleDepth
@@ -481,12 +479,12 @@ unsafe impl Runtime for _LocalInner {
   }
 
   fn exitUninterruptible(self: &mut Self, prevDepth: u32) {
-    const f = current(self)
+    const f = self.currentFiber
     if (f != nullptr) { unsafe { (*f).uninterruptibleDepth = prevDepth } }
   }
 
   unsafe fn preparePark(self: &mut Self) -> Waker {
-    var f = current(self)
+    var f = self.currentFiber
     if (f == nullptr) return Waker.empty()
     unsafe {
       (*f).parkEpoch += 1
@@ -497,7 +495,7 @@ unsafe impl Runtime for _LocalInner {
   }
 
   fn parkRaw(self: &mut Self, interruptible: bool) -> bool {
-    var f = current(self)
+    var f = self.currentFiber
     if (f == nullptr) {
       runOthers(self, NO_LIMIT)
       return false
@@ -528,7 +526,7 @@ unsafe impl Runtime for _LocalInner {
   }
 
   fn parkTimeoutRaw(self: &mut Self, timeoutMs: u64, interruptible: bool) -> u8 {
-    var f = current(self)
+    var f = self.currentFiber
     if (f == nullptr) {
       runOthers(self, timeoutMs)
       return PARK_TIMEOUT
@@ -568,7 +566,7 @@ unsafe impl Runtime for _LocalInner {
   }
 
   fn cancelPark(self: &mut Self) {
-    var f = current(self)
+    var f = self.currentFiber
     if (f == nullptr) return
     unsafe {
       (*f).parkEpoch += 1
@@ -590,7 +588,7 @@ unsafe impl Runtime for _LocalInner {
     return 1
   }
 
-  fn goesOnAlone(self: &Self) -> bool { return isBroken(self) }
+  fn goesOnAlone(self: &Self) -> bool { return self.isBroken }
 }
 
 fn nextTimer(inner: *_LocalInner) -> Option<u64> {
@@ -603,23 +601,34 @@ fn nextTimer(inner: *_LocalInner) -> Option<u64> {
   return .None
 }
 
-/// Its fibers that are suspended never go on, once `strand` was left in the middle of a step.
-unsafe fn breakDown(strand: *Strand) {
-  const f = @cast<*_LocalFiber>(strand)
-  const inner = @cast<*_LocalInner>((*f).inner)
-  if ((*inner).currentFiber != f) { return }
-  for (var i: usize = 0; i < (*inner).fibers.slotCount(); i++) {
-    if let .Some(slot) = (*inner).fibers.slotVal(i) {
-      const it = &mut (**slot).strand
-      if (!(*it).isLeft) { abandon((*it).top, (*it).outer) }
-    }
+unsafe fn tellStep(link: *Inside, event: StrandEvent) {
+  const inner = (*@cast<*_Step>(link)).inner
+  const f = (*inner).stepFiber
+  match event {
+    .Suspended => {
+      tellAll((*f).strand.inside, nullptr, event)
+      (*inner).currentFiber = nullptr
+    },
+    .Resumed => {
+      (*inner).currentFiber = f
+      tellAll((*f).strand.inside, nullptr, event)
+    },
+    .Left => {
+      (*inner).currentFiber = nullptr
+      (*inner).isBroken = true
+      abandon(&mut (*f).strand)
+      // The others never go on either.
+      for (var i: usize = 0; i < (*inner).fibers.slotCount(); i++) {
+        if let .Some(slot) = (*inner).fibers.slotVal(i) { abandon(&mut (**slot).strand) }
+      }
+      endTurn(inner)
+    },
   }
-  endTurn(inner)
 }
 
 /// Lets the fibers go on for a while, at most `ms`, for a caller that waits and is no fiber of `inner` itself.
 fn runOthers(inner: *_LocalInner, ms: u64) {
-  if (isBroken(unsafe { &*inner })) {
+  if (unsafe { (*inner).isBroken }) {
     os_thread.sleepMs(1)
     return
   }
@@ -639,10 +648,10 @@ fn runOthers(inner: *_LocalInner, ms: u64) {
 /// Waits until the step has ended that another fiber takes. That one is suspended, and can only go on if the caller is a
 /// fiber too. False if it does not end.
 [[gnu::noinline]]fn awaitTurn(inner: *_LocalInner) -> bool {
-  if (isBroken(unsafe { &*inner })) { die("a fiber of this scheduler has panicked, so it runs no more") }
-  if (current(unsafe { &*inner }) != nullptr) { die("a fiber cannot run its own scheduler") }
-  while (unsafe { (*inner).currentFiber } != nullptr) {
-    if (isBroken(unsafe { &*inner })) { return false }
+  if (unsafe { (*inner).isBroken }) { die("a fiber of this scheduler has panicked, so it runs no more") }
+  if (unsafe { (*inner).currentFiber } != nullptr) { die("a fiber cannot run its own scheduler") }
+  while (unsafe { (*inner).stepFiber } != nullptr) {
+    if (unsafe { (*inner).isBroken }) { return false }
     unsafe {
       var own = match _ownRuntime() { .Some(rt) => rt, .None => { return false } }
       var turn: _Turn = { .waker = own.preparePark(), .next = (*inner).turns }
@@ -664,9 +673,26 @@ fn runOthers(inner: *_LocalInner, ms: u64) {
   }
 }
 
+/// Gives the strand that runs the step.
+unsafe fn beginStep(inner: *_LocalInner, f: *_LocalFiber) -> *Strand {
+  const caller = *(*inner).running
+  (*inner).stepFiber = f
+  (*inner).currentFiber = f
+  (*inner).step.link.outer = (*caller).inside
+  (*caller).inside = &mut (*inner).step.link
+  return caller
+}
+
+unsafe fn endStep(inner: *_LocalInner, caller: *Strand) {
+  (*caller).inside = (*inner).step.link.outer
+  (*inner).stepFiber = nullptr
+  (*inner).currentFiber = nullptr
+  if ((*inner).turns != nullptr) { endTurn(inner) }
+}
+
 fn stepInner(inner: *_LocalInner) -> bool {
   if (inner == nullptr) return false
-  if (unsafe { (*inner).currentFiber } != nullptr && !awaitTurn(inner)) { return false }
+  if (unsafe { (*inner).stepFiber } != nullptr && !awaitTurn(inner)) { return false }
   if (unsafe { (*inner).hasMail.load(Ordering.Acquire) }) openMail(inner)
   if (unsafe { (*inner).timers.len() } > 0) fireDueTimers(inner)
   var f = readyPop(inner)
@@ -683,12 +709,11 @@ fn stepInner(inner: *_LocalInner) -> bool {
         .Err(_) => {
           // What is interrupted before it begins only ends, and for that this stack is enough.
           (*f).interruptRequested = true
-          (*inner).currentFiber = f
-          (*f).strand.outer = *(*inner).running
+          const caller = beginStep(inner, f)
           *(*inner).running = &mut (*f).strand
           (*f).entry((*f).arg, RuntimeRef.from(&mut *inner))
-          *(*inner).running = (*f).strand.outer
-          (*inner).currentFiber = nullptr
+          *(*inner).running = caller
+          endStep(inner, caller)
           var fid = (*f).id
           _ = (*inner).fibers.remove(&fid)
           (*inner).alloc.free(@cast<*void>(f), of<_LocalFiber>())
@@ -697,11 +722,10 @@ fn stepInner(inner: *_LocalInner) -> bool {
       }
     }
     (*f).state = LF_RUNNING
-    (*inner).currentFiber = f
     (*inner).pendingAction = ACT_NONE
+    const caller = beginStep(inner, f)
     resume((*inner).running, &mut (*f).strand, &mut (*f).ctx, &mut (*inner).schedCtx, &mut (*inner).schedTls)
-    (*inner).currentFiber = nullptr
-    if ((*inner).turns != nullptr) { endTurn(inner) }
+    endStep(inner, caller)
     var act = (*inner).pendingAction
     (*inner).pendingAction = ACT_NONE
     if (act == ACT_YIELD) {
@@ -820,8 +844,7 @@ impl Drop for LocalScheduler {
     if (inner == nullptr) return
     self._inner = nullptr
     unsafe {
-      // The fiber was left by `expectPanic`: see `isBroken`.
-      if ((*inner).currentFiber != nullptr) return
+      if ((*inner).stepFiber != nullptr) return
       // Interrupt and drain any remaining live fibers cleanly so their Drops & HeapEffects unwind.
       var rounds: usize = 0
       while ((*inner).fibers.len() > 0 && rounds < 64) {
@@ -878,7 +901,6 @@ impl Drop for LocalScheduler {
         (*inner).readyBuf = nullptr
         (*inner).readyCap = 0
         (*inner).readyLen = 0
-        (*inner).currentFiber = nullptr
         return
       }
       alloc.free(@cast<*void>(inner), of<_LocalInner>())
@@ -955,7 +977,7 @@ unsafe impl Runtime for LocalScheduler {
     return 1
   }
   fn goesOnAlone(self: &Self) -> bool {
-    return self._inner == nullptr || isBroken(unsafe { &*self._inner })
+    return self._inner == nullptr || unsafe { (*self._inner).isBroken }
   }
 }
 
@@ -985,6 +1007,9 @@ impl LocalScheduler {
       (*inner).nextTimerSeq = 1
       (*inner).pendingAction = ACT_NONE
       (*inner).currentFiber = nullptr
+      (*inner).stepFiber = nullptr
+      (*inner).isBroken = false
+      (*inner).step = { .link = { .outer = nullptr, .tell = tellStep }, .inner = inner }
       (*inner).running = running()
       (*inner).turns = nullptr
       (*inner).schedCtx = emptyCtx
