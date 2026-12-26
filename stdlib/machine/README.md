@@ -128,7 +128,7 @@ const workers: [2]Worker = { live.worker(work), live.worker(carry) }
 run playAll(&mut folder, &inbox, { .workers = &workers, .news = .Some(news.clone()) })
 ```
 
-Any fiber can `run inbox.send(event)` on a clone of the inbox, or `run inbox.sendTo(ref, event)` for a spawned actor. `play` returns when the machine is done or the inbox is closed. The runtime keeps the time, so a test on `LocalScheduler` runs thirty seconds at once.
+Any fiber can `run inbox.send(event)` on a clone of the inbox, or `run inbox.sendTo(ref, event)` for a spawned actor. `play` returns when the machine is done or the inbox is closed. On a `WorkStealingScheduler` it has to run in a fiber, as with `blockOn`. The runtime keeps the time, so a test on `LocalScheduler` runs thirty seconds at once.
 
 ## Actors
 
