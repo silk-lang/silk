@@ -98,6 +98,17 @@ SILK_EXE="$silk" "$silk" test --stdlib stdlib --root compiler/src \
 "$silk" --stdlib stdlib --root lsp -o "$(dirname "$silk")/silk-lsp" lsp/main.silk
 ```
 
+### Contracts of the compiler
+
+Some functions have [contracts](../docs/verification.md): instruction encoders,
+constant folding, rounding of float constants, size classes. After a change to
+one of them, prove them again. Two need more than the default budget: the
+encoder of AArch64 bit masks and the rounding to `f32`.
+
+```sh
+"$silk" verify --stdlib stdlib --root compiler/src --budget 30000000 compiler/src/main.silk
+```
+
 ### Verifier
 
 The `lang` suite includes the tests of `silk verify`. While you work on the verifier, run them alone:

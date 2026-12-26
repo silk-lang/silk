@@ -114,6 +114,19 @@ Braces in the condition of a `while let` with clauses, such as those of a struct
 
 An expression can read parameters, fields, elements and constants, and call functions. A called function is looked into, whatever its own contract says. The expression cannot change memory that the caller sees, use an ambient service, read a mutable global, or reach code without a body. Such a contract is reported as an error and stays `unknown`. There is no "for all elements": a property of a whole slice can only be stated for a length that is fixed or small.
 
+A proof holds for all values of the parameters, though. So a property of every bit or byte goes on an empty function that takes the place as a parameter:
+
+```silk
+fn lowOnes(count: u64) -> u64 {
+  return count >= 64 ? ~0u64 : (1u64 << count) - 1
+}
+
+fn everyBit(count: u64, at: u64)
+  requires { at < 64 }
+  ensures { (lowOnes(count) >> at & 1 == 1) == (at < count) }
+{}
+```
+
 ## What is checked besides the clauses
 
 A constant index outside a fixed array is an error in every build (`V0102`). A program checks other indexes and ranges while it runs, but only at `-O0` or with `-fbounds-checks`, and optimizing builds leave these checks out. A proof does not rely on them. It shows for all code that the contract reaches:
@@ -386,7 +399,7 @@ An ordinary build replaces every clause with spaces before it hashes or parses t
 
 ## How it works
 
-This part is for people who change the verifier. The code is in `compiler/src/lang/verify/`. The rules it must keep are in [invariant `S16`](invariants.md).
+This part is for people who change the verifier. The compiler has contracts in its own sources, which [`compiler/README.md`](../compiler/README.md#contracts-of-the-compiler) tells how to prove. The code is in `compiler/src/lang/verify/`. The rules it must keep are in [invariant `S16`](invariants.md).
 
 1. **Weave.** In a verify build, `lang.contract_weave` turns the clauses of `f` into a function `f$contract` between lexing and parsing. It states the `requires`, calls `f`, and states the `ensures`. Loop clauses move in front of the loop condition. Type checking, borrow checking and lowering then see ordinary code.
 2. **Lower.** The contracts in scope ask for their functions, and those for what they call, across modules. Each body becomes SSA, without optimization. Nothing is compiled or linked.
