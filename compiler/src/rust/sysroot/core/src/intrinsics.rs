@@ -11,6 +11,13 @@ extern "rust-intrinsic" {
     /// Whether the crate that instantiates the caller checks arithmetic overflow.
     pub fn overflow_checks() -> bool;
     pub fn spin_loop_hint();
+    /// Runs the instructions of an `asm!` call. `text` must be a literal, as the compiler writes it.
+    /// `values` are the `const` operands and `symbols` references to what the `sym` operands name.
+    pub fn inline_asm<const N: usize, S>(text: &'static str, slots: *mut u128, values: [i128; N], symbols: S);
+    /// The body of a naked function.
+    pub fn naked_asm<const N: usize, S>(text: &'static str, values: [i128; N], symbols: S) -> !;
+    /// The variable arguments of the function that calls it, with the lifetime of a local of that function.
+    pub fn va_start<'f>(frame: &'f ()) -> crate::ffi::VaList<'f>;
     pub fn caller_location() -> &'static crate::panic::Location<'static>;
 
     pub fn size_of<T>() -> usize;
@@ -20,7 +27,7 @@ extern "rust-intrinsic" {
     pub fn needs_drop<T: ?Sized>() -> bool;
     pub fn type_id<T: ?Sized + 'static>() -> u128;
     pub fn type_name<T: ?Sized>() -> &'static str;
-    pub fn discriminant_value<T>(v: &T) -> u64;
+    pub fn discriminant_value<T>(v: &T) -> <T as crate::marker::DiscriminantKind>::Discriminant;
 
     pub fn transmute<Src, Dst>(src: Src) -> Dst;
     pub fn transmute_unchecked<Src, Dst>(src: Src) -> Dst;
@@ -257,7 +264,7 @@ mod shims {
     }
 
     #[inline(always)]
-    pub unsafe fn size_of_val<T: ?Sized>(val: *const T) -> usize {
+    pub const unsafe fn size_of_val<T: ?Sized>(val: *const T) -> usize {
         ::core::mem::size_of_val(&*val)
     }
 
@@ -317,7 +324,7 @@ mod shims {
     }
 
     #[inline(always)]
-    pub fn forget<T>(arg: T) {
+    pub const fn forget<T>(arg: T) {
         ::core::mem::forget(arg);
     }
 
@@ -327,7 +334,7 @@ mod shims {
     }
 
     #[inline(always)]
-    pub unsafe fn raw_eq<T>(a: &T, b: &T) -> bool {
+    pub const unsafe fn raw_eq<T>(a: &T, b: &T) -> bool {
         let sz = ::core::mem::size_of::<T>();
         let pa = (a as *const T) as *const u8;
         let pb = (b as *const T) as *const u8;
@@ -364,4 +371,25 @@ pub use shims::{
 #[inline(always)]
 pub unsafe fn abort() -> ! {
     ::core::panic!("intrinsic abort")
+}
+
+/// The bits of an input of `asm!`. The type checker compares `T` with the registers that `place`
+/// stands for.
+#[inline(always)]
+pub fn asm_in<T>(value: T, place: u32) -> u128 {
+    let _ = place;
+    let value = crate::mem::ManuallyDrop::new(value);
+    let mut bits = 0u128;
+    let size = crate::mem::size_of::<T>();
+    assert!(size <= 16);
+    unsafe { crate::ptr::copy_nonoverlapping(&raw const value as *const u8, &raw mut bits as *mut u8, size) };
+    bits
+}
+
+/// The output of `asm!` that has these bits.
+#[inline(always)]
+pub fn asm_out<T>(bits: u128, place: u32) -> T {
+    let _ = place;
+    assert!(crate::mem::size_of::<T>() <= 16);
+    unsafe { crate::ptr::read(&raw const bits as *const T) }
 }

@@ -21,10 +21,10 @@ pub(crate) enum FloatErrorKind {
 impl Clone for ParseFloatError {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        ParseFloatError { kind: self.kind }
     }
 }
-impl Copy for ParseFloatError {}
+#[automatically_derived]
 impl PartialEq for ParseFloatError {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

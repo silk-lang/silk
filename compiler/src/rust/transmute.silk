@@ -1,0 +1,316 @@
+//! Checks that `transmute` changes no sizes (`rust.transmute`), also where a type depends on
+//! parameters: rustc's `check_transmutes` with its `SizeSkeleton`.
+import rust.diag { DiagBag, DiagCode }
+import rust.layout { AdtKind }
+import rust.mono { ensureLayout, eraseRegionsInTy }
+import rust.span { IdentInterner }
+import rust.traits { InferTable, substTy }
+import rust.typeck { CrateTypeckResult, TransmuteUse }
+import rust.types {
+  ConstVal, ConstValKind, GenericArg, GenericArgKind, GenericArgs, NO_TY, TY_FLAG_INFER, TY_FLAG_OPAQUE, TY_FLAG_PARAM, TY_FLAG_PROJECTION, TyId, TyKind
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text as text
+
+const MAX_DEPTH: u32 = 32u32
+
+enum SkeletonKind : u8 {
+  /// `size` and `align`.
+  Known,
+  /// A pointer whose metadata depends on the type `tail`.
+  Pointer,
+  /// The size depends on a parameter.
+  Generic,
+  /// Nothing can be said, as after another error.
+  Unknown,
+}
+
+struct Skeleton {
+  kind: SkeletonKind,
+  size: u64,
+  align: u32,
+  tail: TyId,
+  nonZero: bool,
+}
+
+fn skeletonOf(kind: SkeletonKind) -> Skeleton {
+  return Skeleton { .kind = kind, .size = 0u64, .align = 0u32, .tail = NO_TY, .nonZero = false }
+}
+
+/// What stands for a parameter when the layout of a type that names it is tried.
+enum Probe : u8 {
+  Small,
+  Large,
+  /// As `Small`, but unsized where the parameter may be.
+  Slice,
+}
+
+struct Skeletons<'a> {
+  a: AllocRef,
+  t: &'a mut CrateTypeckResult,
+  envId: u32,
+}
+
+impl<'a> Skeletons<'a> {
+  fn normalize(self: &mut Self, ty: TyId) -> Result<TyId, AllocError> {
+    var infer = InferTable.new(self.a)
+    const n = try self.t.traitSolver.normalizeTy(&self.t.traitEnv, &mut self.t.types, &mut infer, self.envId, ty)
+    return eraseRegionsInTy(self.a, &mut self.t.types, n)
+  }
+
+  fn isSized(self: &mut Self, ty: TyId) -> Result<bool, AllocError> {
+    const sized = self.t.traitEnv.wellKnown.traitSized
+    if (!sized.isValid()) { return .Ok(true) }
+    var infer = InferTable.new(self.a)
+    const r = try self.t.traitSolver.solveTrait(
+      &self.t.traitEnv, &mut self.t.types, &mut infer, self.envId, sized, ty, GenericArgs.empty()
+    )
+    return .Ok(r.isProven())
+  }
+
+  /// The value that stands for a constant parameter.
+  fn count(self: &Self, p: Probe) -> ConstVal {
+    return ConstVal.fromUint(self.t.types.tyUsize, (p == Probe.Large) ? 101u64 : 1u64)
+  }
+
+  /// `ty` with `p` in the place of its parameters and of the projections that depend on them.
+  fn probe(self: &mut Self, ty: TyId, p: Probe, depth: u32) -> Result<TyId, AllocError> {
+    if (depth > MAX_DEPTH || (self.t.types.tyFlags(ty) & (TY_FLAG_PARAM | TY_FLAG_PROJECTION)) == 0u8) { return .Ok(ty) }
+    const n = *self.t.types.node(ty)
+    match n.kind {
+      TyKind.Param | TyKind.Projection => {
+        if (p == Probe.Large) {
+          const u = self.t.types.tyU64
+          return self.t.types.mkArray(u, self.count(p))
+        }
+        if (p == Probe.Slice && !(try self.isSized(ty))) {
+          const u = self.t.types.tyU8
+          return self.t.types.mkSlice(u)
+        }
+        return .Ok(self.t.types.tyUnit)
+      },
+      TyKind.Ref => {
+        const inner1 = try self.probe(n.inner, p, depth + 1u32)
+        return self.t.types.mkRef(n.region, inner1, n.mutability)
+      },
+      TyKind.RawPtr => {
+        const inner2 = try self.probe(n.inner, p, depth + 1u32)
+        return self.t.types.mkRawPtr(inner2, n.mutability)
+      },
+      TyKind.Slice => {
+        const inner3 = try self.probe(n.inner, p, depth + 1u32)
+        return self.t.types.mkSlice(inner3)
+      },
+      TyKind.Array => {
+        const inner4 = try self.probe(n.inner, p, depth + 1u32)
+        const len = (n.constVal.kind == ConstValKind.Param) ? self.count(p) : n.constVal
+        return self.t.types.mkArray(inner4, len)
+      },
+      TyKind.Tuple => {
+        var elems = try Vec<TyId>.fromSlice(self.a, self.t.types.tyListSlice(n.tyList))
+        for (var i: usize = 0; i < elems.len(); i++) {
+          const e = try self.probe(elems.asSlice()[i], p, depth + 1u32)
+          elems.asMutSlice()[i] = e
+        }
+        return self.t.types.mkTuple(elems.asSlice())
+      },
+      TyKind.Adt => {
+        var args = try Vec<GenericArg>.fromSlice(self.a, self.t.types.genericArgsSlice(n.args))
+        for (var i: usize = 0; i < args.len(); i++) {
+          const g = args.asSlice()[i]
+          if (g.kind == GenericArgKind.TypeArg) {
+            const e = try self.probe(g.ty, p, depth + 1u32)
+            args.asMutSlice()[i] = GenericArg.ofType(e)
+          } else if (g.kind == GenericArgKind.ConstArg && g.constVal.kind == ConstValKind.Param) {
+            args.asMutSlice()[i] = GenericArg.ofConst(self.count(p))
+          }
+        }
+        const ga = try self.t.types.internGenericArgs(args.asSlice())
+        return self.t.types.mkAdt(n.defId, ga)
+      },
+      _ => { return .Ok(ty) },
+    }
+  }
+
+  fn layoutOf(self: &mut Self, ty: TyId) -> Skeleton {
+    match ensureLayout(
+      self.a, &mut self.t.types, &self.t.traitEnv, &mut self.t.traitSolver, &mut self.t.layoutEng, &self.t.adts, ty, 0u32
+    ) {
+      .Ok(id) => {
+        const l = self.t.layoutEng.get(id)
+        if (l.isUnsized) { return skeletonOf(SkeletonKind.Unknown) }
+        return Skeleton {
+          .kind = SkeletonKind.Known, .size = l.size, .align = l.align, .tail = NO_TY, .nonZero = false
+        }
+      },
+      .Err(_) => { return skeletonOf(SkeletonKind.Unknown) },
+    }
+  }
+
+  /// The type at the end of the fields that `ty` ends in.
+  fn tailOf(self: &mut Self, tyIn: TyId) -> Result<TyId, AllocError> {
+    var ty = tyIn
+    for (var d: u32 = 0u32; d < MAX_DEPTH; d++) {
+      const n = *self.t.types.node(ty)
+      if (n.kind == TyKind.Tuple && n.tyList.len > 0u32) {
+        ty = self.t.types.tyListSlice(n.tyList)[@cast<usize>(n.tyList.len) - 1usize]
+        continue
+      }
+      if (n.kind != TyKind.Adt) { break }
+      var last = NO_TY
+      if let .Some(def) = self.t.adts.get(n.defId) {
+        if (def.kind != AdtKind.Struct || def.variants.isEmpty()) { break }
+        const fs = def.variants.asSlice()[0].fields.asSlice()
+        if (fs.len > 0) { last = fs[fs.len - 1usize].ty }
+      }
+      if (last == NO_TY) { break }
+      const s = try substTy(self.a, &mut self.t.types, last, n.args)
+      ty = try self.normalize(s)
+    }
+    return .Ok(ty)
+  }
+
+  /// The one pointer among the fields of a variant whose others take no space.
+  fn soleField(self: &mut Self, fields: &[TyId], args: GenericArgs, depth: u32) -> Result<Skeleton, AllocError> {
+    var out = skeletonOf(SkeletonKind.Known)
+    for (var i: usize = 0; i < fields.len; i++) {
+      const s = try substTy(self.a, &mut self.t.types, fields[i], args)
+      const ft = try self.normalize(s)
+      const f = try self.of(ft, depth + 1u32)
+      if (f.kind == SkeletonKind.Known) {
+        if (f.size != 0u64 || f.align != 1u32) { return .Ok(skeletonOf(SkeletonKind.Generic)) }
+      } else if (f.kind == SkeletonKind.Pointer && out.kind != SkeletonKind.Pointer) {
+        out = f
+      } else {
+        return .Ok(skeletonOf((f.kind == SkeletonKind.Unknown) ? SkeletonKind.Unknown : SkeletonKind.Generic))
+      }
+    }
+    return .Ok(out)
+  }
+
+  fn of(self: &mut Self, ty: TyId, depth: u32) -> Result<Skeleton, AllocError> {
+    const flags = self.t.types.tyFlags(ty)
+    if (depth > MAX_DEPTH || ty == NO_TY || (flags & (TY_FLAG_INFER | TY_FLAG_OPAQUE)) != 0u8) {
+      return .Ok(skeletonOf(SkeletonKind.Unknown))
+    }
+    if ((flags & (TY_FLAG_PARAM | TY_FLAG_PROJECTION)) == 0u8) { return .Ok(self.layoutOf(ty)) }
+    const n = *self.t.types.node(ty)
+    if (n.kind == TyKind.Param || n.kind == TyKind.Projection) { return .Ok(skeletonOf(SkeletonKind.Generic)) }
+    if (n.kind == TyKind.Closure || n.kind == TyKind.Coroutine || n.kind == TyKind.Error) {
+      return .Ok(skeletonOf(SkeletonKind.Unknown))
+    }
+
+    const smallTy = try self.probe(ty, Probe.Small, 0u32)
+    const small = self.layoutOf(smallTy)
+    const largeTy = try self.probe(ty, Probe.Large, 0u32)
+    const large = self.layoutOf(largeTy)
+    const sliceTy = try self.probe(ty, Probe.Slice, 0u32)
+    const slice = self.layoutOf(sliceTy)
+    if (small.kind == SkeletonKind.Known && large.kind == SkeletonKind.Known && slice.kind == SkeletonKind.Known
+      && small.size == large.size && small.size == slice.size) {
+      return .Ok(small)
+    }
+
+    match n.kind {
+      TyKind.Ref | TyKind.RawPtr => {
+        const tail = try self.tailOf(n.inner)
+        const k = self.t.types.node(tail).kind
+        if (k != TyKind.Param && k != TyKind.Projection) { return .Ok(skeletonOf(SkeletonKind.Unknown)) }
+        return .Ok(Skeleton {
+          .kind = SkeletonKind.Pointer, .size = 0u64, .align = 0u32, .tail = tail, .nonZero = n.kind == TyKind.Ref
+        })
+      },
+      TyKind.Array => {
+        if (n.constVal.kind == ConstValKind.Uint && n.constVal.lo == 0u64) {
+          var none = skeletonOf(SkeletonKind.Known)
+          none.align = 0u32
+          return .Ok(none)
+        }
+        return .Ok(skeletonOf(SkeletonKind.Generic))
+      },
+      TyKind.Adt => {
+        var fields0 = Vec<TyId>.new(self.a)
+        var fields1 = Vec<TyId>.new(self.a)
+        var variants: usize = 0
+        var rangeStart = false
+        if let .Some(def) = self.t.adts.get(n.defId) {
+          variants = def.variants.len()
+          if (def.kind == AdtKind.Union || variants == 0usize || variants > 2usize) { return .Ok(skeletonOf(SkeletonKind.Generic)) }
+          const f0 = def.variants.asSlice()[0].fields.asSlice()
+          for (var i: usize = 0; i < f0.len; i++) { try fields0.push(f0[i].ty) }
+          if (variants == 2usize) {
+            const f1 = def.variants.asSlice()[1].fields.asSlice()
+            for (var i: usize = 0; i < f1.len; i++) { try fields1.push(f1[i].ty) }
+          }
+          rangeStart = def.repr.validRangeActive && def.repr.validStart.lo != 0u64
+        } else {
+          return .Ok(skeletonOf(SkeletonKind.Unknown))
+        }
+        var v0 = try self.soleField(fields0.asSlice(), n.args, depth)
+        if (v0.kind == SkeletonKind.Unknown || v0.kind == SkeletonKind.Generic) { return .Ok(v0) }
+        if (variants == 1usize) {
+          if (v0.kind != SkeletonKind.Pointer) { return .Ok(skeletonOf(SkeletonKind.Generic)) }
+          v0.nonZero = v0.nonZero || rangeStart
+          return .Ok(v0)
+        }
+        const v1 = try self.soleField(fields1.asSlice(), n.args, depth)
+        if (v1.kind == SkeletonKind.Unknown || v1.kind == SkeletonKind.Generic) { return .Ok(v1) }
+        var some = (v0.kind == SkeletonKind.Pointer) ? v0 : v1
+        const none = (v0.kind == SkeletonKind.Pointer) ? v1 : v0
+        if (some.kind != SkeletonKind.Pointer || !some.nonZero || none.kind != SkeletonKind.Known) {
+          return .Ok(skeletonOf(SkeletonKind.Generic))
+        }
+        some.nonZero = false
+        return .Ok(some)
+      },
+      TyKind.Tuple => { return .Ok(skeletonOf(SkeletonKind.Generic)) },
+      _ => { return .Ok(skeletonOf(SkeletonKind.Unknown)) },
+    }
+  }
+
+  /// The type in the only field of an enum with two variants, such as `F` of `Option<F>`.
+  fn optionPayload(self: &mut Self, ty: TyId) -> TyId {
+    const n = self.t.types.node(ty)
+    if (n.kind != TyKind.Adt || !n.defId.equals(self.t.traitEnv.wellKnown.tyOption)) { return ty }
+    const ga = self.t.types.genericArgsSlice(n.args)
+    return (ga.len > 0 && ga[0].kind == GenericArgKind.TypeArg) ? ga[0].ty : ty
+  }
+}
+
+/// Reports the `transmute`s between types of different sizes, and marks the bodies they are in.
+pub fn checkTransmutes(a: AllocRef, typeck: &mut CrateTypeckResult, interner: &IdentInterner, diags: &mut DiagBag) -> Result<bool, AllocError> {
+  // The standard library is generic over what its users make sure of.
+  if (typeck.traitEnv.allowBuiltinInherentImpls) { return .Ok(true) }
+  for (var i: usize = 0; i < typeck.transmutes.len(); i++) {
+    const u: TransmuteUse = typeck.transmutes.asSlice()[i]
+    if (!text.eq(interner.resolve(u.name), "transmute")) { continue }
+    if let .Some(fr) = typeck.fnResults.get(&u.owner.index) { if (fr.hasErrors) { continue } }
+    var code = DiagCode.TransmuteSizeMismatch
+    {
+      var s = Skeletons { .a = a, .t = typeck, .envId = u.paramEnvId }
+      const from = try s.normalize(u.fromTy)
+      const to = try s.normalize(u.toTy)
+      if (from == to) { continue }
+      const sf = try s.of(from, 0u32)
+      if (sf.kind == SkeletonKind.Unknown) { continue }
+      const st = try s.of(to, 0u32)
+      if (st.kind == SkeletonKind.Unknown) { continue }
+      if (sf.kind == SkeletonKind.Known && st.kind == SkeletonKind.Known && sf.size == st.size) { continue }
+      if (sf.kind == SkeletonKind.Pointer && st.kind == SkeletonKind.Pointer && sf.tail == st.tail) { continue }
+      const payload = s.optionPayload(from)
+      const isPointerSize = st.kind == SkeletonKind.Known && st.size == @cast<u64>(s.t.layoutEng.ctarget.pointerLayout().size)
+      if (s.t.types.node(payload).kind == TyKind.FnDef && isPointerSize && sf.kind == SkeletonKind.Known) {
+        code = DiagCode.TransmuteFnItem
+      }
+    }
+    _ = try diags.emitError(
+      code, u.span,
+      (code == DiagCode.TransmuteFnItem) ? "can't transmute zero-sized type" : "cannot transmute between types of different sizes, or dependently-sized types"
+    )
+    typeck.hasErrors = true
+    if let .Some(fr) = typeck.fnResults.getMut(&u.owner.index) { fr.hasErrors = true }
+  }
+  return .Ok(true)
+}

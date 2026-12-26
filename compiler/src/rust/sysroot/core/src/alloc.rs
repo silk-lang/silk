@@ -15,10 +15,10 @@ pub struct LayoutError;
 impl Clone for LayoutError {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        LayoutError
     }
 }
-impl Copy for LayoutError {}
+#[automatically_derived]
 impl PartialEq for LayoutError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -58,6 +58,7 @@ impl Clone for AllocError {
     }
 }
 impl Copy for AllocError {}
+#[automatically_derived]
 impl PartialEq for AllocError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -81,6 +82,7 @@ impl fmt::Display for AllocError {
 impl crate::error::Error for AllocError {}
 
 /// Layout of a block of memory.
+#[derive(Hash)]
 pub struct Layout {
     size: usize,
     align: NonZeroUsize,
@@ -95,6 +97,7 @@ impl Clone for Layout {
 
 impl Copy for Layout {}
 
+#[automatically_derived]
 impl PartialEq for Layout {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -108,7 +111,7 @@ impl fmt::Debug for Layout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Layout")
             .field("size", &self.size)
-            .field("align", &self.align.get())
+            .field("align", &format_args!("{} (1 << {})", self.align, self.align.trailing_zeros()))
             .finish()
     }
 }
@@ -159,7 +162,7 @@ impl Layout {
 
     /// Produces layout describing a record that could be used to allocate backing structure behind `T`.
     #[inline]
-    pub fn for_value<T: ?Sized>(t: &T) -> Self {
+    pub const fn for_value<T: ?Sized>(t: &T) -> Self {
         let size = mem::size_of_val(t);
         let align = mem::align_of_val(t);
         unsafe { Layout::from_size_align_unchecked(size, align) }
@@ -167,10 +170,16 @@ impl Layout {
 
     /// Produces layout describing the pointed-to value.
     #[inline]
-    pub unsafe fn for_value_raw<T: ?Sized>(t: *const T) -> Self {
+    pub const unsafe fn for_value_raw<T: ?Sized>(t: *const T) -> Self {
         let size = crate::intrinsics::size_of_val(t);
         let align = crate::intrinsics::min_align_of_val(t);
         Layout::from_size_align_unchecked(size, align)
+    }
+
+    /// Creates a dangling pointer that satisfies the alignment.
+    #[inline(always)]
+    pub const fn dangling_ptr(&self) -> NonNull<u8> {
+        self.dangling()
     }
 
     /// Creates a dangling `NonNull<u8>` aligned to `self.align()`.
@@ -213,8 +222,13 @@ impl Layout {
     #[inline]
     pub const fn repeat(&self, n: usize) -> Result<(Self, usize), LayoutError> {
         let padded_size = self.size() + self.padding_needed_for(self.align());
-        let alloc_size = match crate::num::checked_mul_usize(padded_size, n) {
-            crate::option::Option::Some(v) => v,
+        // No padding follows the last instance.
+        let (before_last, last) = if n == 0 { (0, 0) } else { (n - 1, self.size()) };
+        let alloc_size = match crate::num::checked_mul_usize(padded_size, before_last) {
+            crate::option::Option::Some(v) => match crate::num::checked_add_usize(v, last) {
+                crate::option::Option::Some(v) => v,
+                crate::option::Option::None => return Err(LayoutError),
+            },
             crate::option::Option::None => return Err(LayoutError),
         };
         match Layout::from_size_align(alloc_size, self.align()) {
@@ -438,4 +452,45 @@ unsafe impl<A: Allocator + ?Sized> Allocator for &A {
     ) -> Result<NonNull<[u8]>, AllocError> {
         (**self).shrink(ptr, old_layout, new_layout)
     }
+}
+
+/// Sends the allocations of the program to the static that has `#[global_allocator]`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __silk_global_alloc {
+    ($global:ident) => {
+        const _: () = {
+            #[unsafe(export_name = "__rust_alloc")]
+            unsafe extern "C" fn alloc(size: usize, align: usize) -> *mut u8 {
+                unsafe {
+                    let layout = $crate::alloc::Layout::from_size_align_unchecked(size, align);
+                    $crate::alloc::GlobalAlloc::alloc(&$global, layout)
+                }
+            }
+
+            #[unsafe(export_name = "__rust_alloc_zeroed")]
+            unsafe extern "C" fn alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+                unsafe {
+                    let layout = $crate::alloc::Layout::from_size_align_unchecked(size, align);
+                    $crate::alloc::GlobalAlloc::alloc_zeroed(&$global, layout)
+                }
+            }
+
+            #[unsafe(export_name = "__rust_dealloc")]
+            unsafe extern "C" fn dealloc(ptr: *mut u8, size: usize, align: usize) {
+                unsafe {
+                    let layout = $crate::alloc::Layout::from_size_align_unchecked(size, align);
+                    $crate::alloc::GlobalAlloc::dealloc(&$global, ptr, layout)
+                }
+            }
+
+            #[unsafe(export_name = "__rust_realloc")]
+            unsafe extern "C" fn realloc(ptr: *mut u8, size: usize, align: usize, new_size: usize) -> *mut u8 {
+                unsafe {
+                    let layout = $crate::alloc::Layout::from_size_align_unchecked(size, align);
+                    $crate::alloc::GlobalAlloc::realloc(&$global, ptr, layout, new_size)
+                }
+            }
+        };
+    };
 }

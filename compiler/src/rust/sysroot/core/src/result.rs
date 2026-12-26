@@ -76,7 +76,7 @@ impl<T, E> Result<T, E> {
     }
 
     #[inline]
-    pub fn as_mut(&mut self) -> Result<&mut T, &mut E> {
+    pub const fn as_mut(&mut self) -> Result<&mut T, &mut E> {
         match *self {
             Ok(ref mut x) => Ok(x),
             Err(ref mut e) => Err(e),
@@ -88,6 +88,15 @@ impl<T, E> Result<T, E> {
         match self {
             Ok(t) => Ok(op(t)),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Applies `f` to the contained `Ok` value, or returns the default of `U`.
+    #[inline]
+    pub fn map_or_default<U: crate::default::Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => U::default(),
         }
     }
 
@@ -317,7 +326,7 @@ impl<T, E> Result<T, E> {
 
 impl<T, E> Result<&T, E> {
     #[inline]
-    pub fn copied(self) -> Result<T, E>
+    pub const fn copied(self) -> Result<T, E>
     where
         T: Copy,
     {
@@ -341,7 +350,7 @@ impl<T, E> Result<&T, E> {
 
 impl<T, E> Result<&mut T, E> {
     #[inline]
-    pub fn copied(self) -> Result<T, E>
+    pub const fn copied(self) -> Result<T, E>
     where
         T: Copy,
     {
@@ -365,7 +374,7 @@ impl<T, E> Result<&mut T, E> {
 
 impl<T, E> Result<Option<T>, E> {
     #[inline]
-    pub fn transpose(self) -> Option<Result<T, E>> {
+    pub const fn transpose(self) -> Option<Result<T, E>> {
         match self {
             Ok(Some(x)) => Some(Ok(x)),
             Ok(None) => None,
@@ -376,7 +385,7 @@ impl<T, E> Result<Option<T>, E> {
 
 impl<T, E> Result<Result<T, E>, E> {
     #[inline]
-    pub fn flatten(self) -> Result<T, E> {
+    pub const fn flatten(self) -> Result<T, E> {
         match self {
             Ok(inner) => inner,
             Err(e) => Err(e),
@@ -414,6 +423,7 @@ impl<T: Clone, E: Clone> Clone for Result<T, E> {
 
 impl<T: Copy, E: Copy> Copy for Result<T, E> {}
 
+#[automatically_derived]
 impl<T: PartialEq, E: PartialEq> PartialEq for Result<T, E> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -454,15 +464,10 @@ impl<T: Ord, E: Ord> Ord for Result<T, E> {
 impl<T: Hash, E: Hash> Hash for Result<T, E> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
+        crate::mem::discriminant(self).hash(state);
         match self {
-            Ok(x) => {
-                0u8.hash(state);
-                x.hash(state);
-            }
-            Err(e) => {
-                1u8.hash(state);
-                e.hash(state);
-            }
+            Ok(x) => x.hash(state),
+            Err(e) => e.hash(state),
         }
     }
 }
@@ -481,7 +486,6 @@ impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Result<T, F> {
     fn from_residual(residual: Result<Infallible, E>) -> Self {
         match residual {
             Err(e) => Err(From::from(e)),
-            Ok(inf) => match inf {},
         }
     }
 }
@@ -505,7 +509,7 @@ impl<T, E> Try for Result<T, E> {
 }
 
 // --- Iterators over Result ---
-
+#[derive(Debug)]
 pub struct Iter<'a, T: 'a> {
     inner: Option<&'a T>,
 }
@@ -538,7 +542,7 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
 }
 impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
 impl<'a, T> FusedIterator for Iter<'a, T> {}
-
+#[derive(Debug)]
 pub struct IterMut<'a, T: 'a> {
     inner: Option<&'a mut T>,
 }
@@ -564,7 +568,7 @@ impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
 }
 impl<'a, T> ExactSizeIterator for IterMut<'a, T> {}
 impl<'a, T> FusedIterator for IterMut<'a, T> {}
-
+#[derive(Debug)]
 pub struct IntoIter<T> {
     inner: Option<T>,
 }

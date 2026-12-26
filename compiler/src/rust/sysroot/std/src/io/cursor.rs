@@ -2,7 +2,7 @@ use alloc_crate::boxed::Box;
 use alloc_crate::vec::Vec;
 use core::cmp;
 
-use crate::io::{BufRead, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
+use crate::io::{BufRead, Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Seek, SeekFrom, Write};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cursor<T> {
@@ -27,7 +27,7 @@ impl<T> Cursor<T> {
     }
 
     #[inline]
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         &mut self.inner
     }
 
@@ -37,21 +37,17 @@ impl<T> Cursor<T> {
     }
 
     #[inline]
-    pub fn set_position(&mut self, pos: u64) {
+    pub const fn set_position(&mut self, pos: u64) {
         self.pos = pos;
     }
 }
 
 impl<T: AsRef<[u8]>> Cursor<T> {
+    /// The bytes behind the position.
     #[inline]
-    pub fn remaining_slice(&self) -> &[u8] {
-        let len = self.pos.min(self.inner.as_ref().len() as u64) as usize;
-        &self.inner.as_ref()[len..]
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.pos >= self.inner.as_ref().len() as u64
+    fn rest(&self) -> &[u8] {
+        let all = self.inner.as_ref();
+        &all[self.pos.min(all.len() as u64) as usize..]
     }
 }
 
@@ -78,14 +74,18 @@ impl<T: AsRef<[u8]>> Seek for Cursor<T> {
 
 impl<T: AsRef<[u8]>> Read for Cursor<T> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let mut slice = self.remaining_slice();
+        let mut slice = self.rest();
         let n = Read::read(&mut slice, buf)?;
         self.pos += n as u64;
         Ok(n)
     }
 
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        super::read_each(self, bufs)
+    }
+
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        let mut slice = self.remaining_slice();
+        let mut slice = self.rest();
         let res = Read::read_exact(&mut slice, buf);
         match res {
             Ok(()) => self.pos += buf.len() as u64,
@@ -97,7 +97,7 @@ impl<T: AsRef<[u8]>> Read for Cursor<T> {
 
 impl<T: AsRef<[u8]>> BufRead for Cursor<T> {
     fn fill_buf(&mut self) -> Result<&[u8]> {
-        Ok(self.remaining_slice())
+        Ok(self.rest())
     }
 
     fn consume(&mut self, amt: usize) {
@@ -116,6 +116,15 @@ impl Write for Cursor<&mut [u8]> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         slice_write(&mut self.pos, self.inner, buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -142,6 +151,15 @@ impl Write for Cursor<&mut Vec<u8>> {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<()> {
         Ok(())
@@ -166,6 +184,15 @@ impl Write for Cursor<Vec<u8>> {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<()> {
         Ok(())
@@ -176,6 +203,15 @@ impl Write for Cursor<Box<[u8]>> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         slice_write(&mut self.pos, &mut self.inner, buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        super::write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]

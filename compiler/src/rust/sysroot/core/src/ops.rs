@@ -4,6 +4,7 @@
 mod lang_ops {
     use crate::clone::Clone;
     use crate::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
+    use crate::default::Default;
     use crate::fmt;
     use crate::hash::{Hash, Hasher};
     use crate::marker::{Copy, Sized};
@@ -126,8 +127,8 @@ mod lang_ops {
 
     #[lang = "async_fn_once"]
     pub trait AsyncFnOnce<Args> {
-        type CallOnceFuture: crate::future::Future<Output = Self::Output>;
         type Output;
+        type CallOnceFuture: crate::future::Future<Output = Self::Output>;
         extern "rust-call" fn async_call_once(self, args: Args) -> Self::CallOnceFuture;
     }
 
@@ -142,6 +143,43 @@ mod lang_ops {
     #[lang = "async_fn"]
     pub trait AsyncFn<Args>: AsyncFnMut<Args> {
         extern "rust-call" fn async_call(&self, args: Args) -> Self::CallRefFuture<'_>;
+    }
+
+    // What can be called and returns a future.
+    impl<Args, F: FnOnce<Args>> AsyncFnOnce<Args> for F
+    where
+        F::Output: crate::future::Future,
+    {
+        type CallOnceFuture = F::Output;
+        type Output = <F::Output as crate::future::Future>::Output;
+        extern "rust-call" fn async_call_once(self, args: Args) -> F::Output {
+            self.call_once(args)
+        }
+    }
+
+    impl<Args, F: FnMut<Args>> AsyncFnMut<Args> for F
+    where
+        F::Output: crate::future::Future,
+    {
+        type CallRefFuture<'a> = F::Output where F: 'a;
+        extern "rust-call" fn async_call_mut(&mut self, args: Args) -> F::Output {
+            self.call_mut(args)
+        }
+    }
+
+    impl<Args, F: Fn<Args>> AsyncFn<Args> for F
+    where
+        F::Output: crate::future::Future,
+    {
+        extern "rust-call" fn async_call(&self, args: Args) -> F::Output {
+            self.call(args)
+        }
+    }
+
+    /// The one call of an async closure that lends itself to its futures: the future owns it.
+    #[lang = "async_lend_once"]
+    pub async fn async_lend_once<F: AsyncFnMut<Args>, Args>(mut f: F, args: Args) -> F::Output {
+        f.async_call_mut(args).await
     }
 
     macro_rules! bin_op_trait {
@@ -209,18 +247,21 @@ mod lang_ops {
     }
 
     /// A range only bounded inclusively below (`start..`).
+    #[derive(Hash)]
     #[lang = "RangeFrom"]
     pub struct RangeFrom<Idx> {
         pub start: Idx,
     }
 
     /// A range only bounded exclusively above (`..end`).
+    #[derive(Hash)]
     #[lang = "RangeTo"]
     pub struct RangeTo<Idx> {
         pub end: Idx,
     }
 
     /// A range bounded inclusively below and above (`start..=end`).
+    #[derive(Hash)]
     #[lang = "RangeInclusive"]
     pub struct RangeInclusive<Idx> {
         pub(crate) start: Idx,
@@ -229,6 +270,7 @@ mod lang_ops {
     }
 
     /// A range only bounded inclusively above (`..=end`).
+    #[derive(Hash)]
     #[lang = "RangeToInclusive"]
     pub struct RangeToInclusive<Idx> {
         pub end: Idx,
@@ -241,6 +283,7 @@ mod lang_ops {
         }
     }
     impl Copy for RangeFull {}
+    #[automatically_derived]
     impl PartialEq for RangeFull {
         #[inline]
         fn eq(&self, _other: &Self) -> bool {
@@ -258,6 +301,22 @@ mod lang_ops {
         }
     }
 
+    impl Default for RangeFull {
+        #[inline]
+        fn default() -> Self {
+            RangeFull
+        }
+    }
+    impl<Idx: Default> Default for Range<Idx> {
+        #[inline]
+        fn default() -> Self {
+            Range {
+                start: Idx::default(),
+                end: Idx::default(),
+            }
+        }
+    }
+
     impl<Idx: Clone> Clone for Range<Idx> {
         #[inline]
         fn clone(&self) -> Self {
@@ -267,7 +326,7 @@ mod lang_ops {
             }
         }
     }
-    impl<Idx: Copy> Copy for Range<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for Range<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -314,7 +373,7 @@ mod lang_ops {
             }
         }
     }
-    impl<Idx: Copy> Copy for RangeFrom<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeFrom<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -348,6 +407,7 @@ mod lang_ops {
         }
     }
     impl<Idx: Copy> Copy for RangeTo<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeTo<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -374,6 +434,7 @@ mod lang_ops {
 
     impl<Idx> RangeInclusive<Idx> {
         #[inline]
+        #[rustc_promotable]
         pub const fn new(start: Idx, end: Idx) -> Self {
             RangeInclusive {
                 start,
@@ -424,7 +485,7 @@ mod lang_ops {
             }
         }
     }
-    impl<Idx: Copy> Copy for RangeInclusive<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeInclusive<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -436,7 +497,8 @@ mod lang_ops {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             try_res!(self.start.fmt(f));
             try_res!(f.write_str("..="));
-            self.end.fmt(f)
+            try_res!(self.end.fmt(f));
+            if self.exhausted { f.write_str(" (exhausted)") } else { Ok(()) }
         }
     }
 
@@ -449,6 +511,7 @@ mod lang_ops {
         }
     }
     impl<Idx: Copy> Copy for RangeToInclusive<Idx> {}
+    #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeToInclusive<Idx> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -474,6 +537,7 @@ mod lang_ops {
     }
 
     /// An endpoint of a range of keys.
+    #[derive(Hash)]
     pub enum Bound<T> {
         Included(T),
         Excluded(T),
@@ -491,7 +555,7 @@ mod lang_ops {
         }
 
         #[inline]
-        pub fn as_mut(&mut self) -> Bound<&mut T> {
+        pub const fn as_mut(&mut self) -> Bound<&mut T> {
             match *self {
                 Bound::Included(ref mut x) => Bound::Included(x),
                 Bound::Excluded(ref mut x) => Bound::Excluded(x),
@@ -522,7 +586,7 @@ mod lang_ops {
 
     impl<T: Copy> Bound<&T> {
         #[inline]
-        pub fn copied(self) -> Bound<T> {
+        pub const fn copied(self) -> Bound<T> {
             match self {
                 Bound::Included(x) => Bound::Included(*x),
                 Bound::Excluded(x) => Bound::Excluded(*x),
@@ -542,6 +606,7 @@ mod lang_ops {
         }
     }
     impl<T: Copy> Copy for Bound<T> {}
+    #[automatically_derived]
     impl<T: PartialEq> PartialEq for Bound<T> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
@@ -640,7 +705,7 @@ mod lang_ops {
         #[inline]
         fn end_bound(&self) -> Bound<&T> {
             if self.exhausted {
-                Bound::Excluded(&self.start)
+                Bound::Excluded(&self.end)
             } else {
                 Bound::Included(&self.end)
             }
@@ -679,14 +744,75 @@ mod lang_ops {
             self.1
         }
     }
+
+    impl<'a, T> RangeBounds<T> for Range<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Included(self.start)
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Excluded(self.end)
+        }
+    }
+
+    impl<'a, T> RangeBounds<T> for RangeFrom<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Included(self.start)
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Unbounded
+        }
+    }
+
+    impl<'a, T> RangeBounds<T> for RangeTo<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Unbounded
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Excluded(self.end)
+        }
+    }
+
+    impl<'a, T> RangeBounds<T> for RangeInclusive<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Included(self.start)
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Included(self.end)
+        }
+    }
+
+    impl<'a, T> RangeBounds<T> for RangeToInclusive<&'a T> {
+        #[inline]
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Unbounded
+        }
+        #[inline]
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Included(self.end)
+        }
+    }
+
+    /// The ranges with exactly one bound.
+    pub trait OneSidedRange<T>: RangeBounds<T> {}
+    impl<T> OneSidedRange<T> for RangeTo<T> {}
+    impl<T> OneSidedRange<T> for RangeFrom<T> {}
+    impl<T> OneSidedRange<T> for RangeToInclusive<T> {}
 }
 
 #[cfg(silk_rustc)]
 pub use lang_ops::{
     Add, AddAssign, AsyncFn, AsyncFnMut, AsyncFnOnce, BitAnd, BitAndAssign, BitOr, BitOrAssign,
     BitXor, BitXorAssign, Bound, CoerceUnsized, Deref, DerefMut, DispatchFromDyn, Div, DivAssign,
-    Drop, Fn, FnMut, FnOnce, Index, IndexMut, Mul, MulAssign, Neg, Not, Range, RangeBounds,
-    RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Receiver, Rem, RemAssign, Shl,
+    Drop, Fn, FnMut, FnOnce, Index, IndexMut, Mul, MulAssign, Neg, Not, OneSidedRange, Range,
+    RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Receiver, Rem, RemAssign, Shl,
     ShlAssign, Shr, ShrAssign, Sub, SubAssign,
 };
 
@@ -697,6 +823,9 @@ pub use ::core::ops::{
     Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Rem,
     RemAssign, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
 };
+
+#[cfg(not(silk_rustc))]
+pub trait OneSidedRange<T>: RangeBounds<T> {}
 
 #[cfg(not(silk_rustc))]
 pub trait CoerceUnsized<T: ?Sized> {}
@@ -743,6 +872,24 @@ impl<B, C> ControlFlow<B, C> {
     }
 
     #[inline]
+    pub const fn break_ok(self) -> Result<B, C> {
+        match self {
+            ControlFlow::Continue(c) => Err(c),
+            ControlFlow::Break(b) => Ok(b),
+        }
+    }
+
+    /// The value of `Continue` as `Ok`, or of `Break` as `Err`.
+    #[inline]
+    pub const fn continue_ok(self) -> Result<C, B> {
+        match self {
+            ControlFlow::Continue(c) => Ok(c),
+            ControlFlow::Break(b) => Err(b),
+        }
+    }
+
+    /// The value of `Break`, if any.
+    #[inline]
     pub fn break_value(self) -> Option<B> {
         match self {
             ControlFlow::Break(b) => Some(b),
@@ -787,6 +934,7 @@ impl<B: Clone, C: Clone> Clone for ControlFlow<B, C> {
 
 impl<B: Copy, C: Copy> Copy for ControlFlow<B, C> {}
 
+#[automatically_derived]
 impl<B: PartialEq, C: PartialEq> PartialEq for ControlFlow<B, C> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -803,15 +951,10 @@ impl<B: Eq, C: Eq> Eq for ControlFlow<B, C> {}
 impl<B: Hash, C: Hash> Hash for ControlFlow<B, C> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
+        crate::mem::discriminant(self).hash(state);
         match self {
-            ControlFlow::Continue(c) => {
-                0u8.hash(state);
-                c.hash(state);
-            }
-            ControlFlow::Break(b) => {
-                1u8.hash(state);
-                b.hash(state);
-            }
+            ControlFlow::Continue(c) => c.hash(state),
+            ControlFlow::Break(b) => b.hash(state),
         }
     }
 }
@@ -850,7 +993,6 @@ impl<B, C> FromResidual<ControlFlow<B, crate::convert::Infallible>> for ControlF
     fn from_residual(residual: ControlFlow<B, crate::convert::Infallible>) -> Self {
         match residual {
             ControlFlow::Break(b) => ControlFlow::Break(b),
-            ControlFlow::Continue(inf) => match inf {},
         }
     }
 }

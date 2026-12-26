@@ -188,6 +188,10 @@ struct CursorPos<K, V> {
     idx: usize,
 }
 
+// Whose entries these are is for the iterator to say, with its `PhantomData`.
+unsafe impl<K, V> Send for CursorPos<K, V> {}
+unsafe impl<K, V> Sync for CursorPos<K, V> {}
+
 impl<K, V> Copy for CursorPos<K, V> {}
 
 impl<K, V> Clone for CursorPos<K, V> {
@@ -232,6 +236,11 @@ unsafe fn step_forward<K, V>(pos: CursorPos<K, V>) -> Option<CursorPos<K, V>> {
         None
     }
 }
+
+mod more;
+
+pub use more::ExtractIf;
+pub(super) use more::RawExtractIf;
 
 unsafe fn step_backward<K, V>(pos: CursorPos<K, V>) -> Option<CursorPos<K, V>> {
     unsafe {
@@ -496,7 +505,7 @@ impl<K, V> BTreeMap<K, V> {
         idx: usize,
         key: K,
         val: V,
-    ) -> *mut V {
+    ) -> CursorPos<K, V> {
         unsafe {
             self.length += 1;
             let n = leaf.as_ptr();
@@ -509,7 +518,7 @@ impl<K, V> BTreeMap<K, V> {
                 (*n).keys[idx].write(key);
                 (*n).vals[idx].write(val);
                 (*n).len = (len + 1) as u16;
-                return (*n).vals[idx].as_mut_ptr();
+                return CursorPos { node: leaf, idx };
             }
 
             // Full leaf: split 12 elements into left(5), median(1), right(6).
@@ -542,20 +551,14 @@ impl<K, V> BTreeMap<K, V> {
             ptr::copy_nonoverlapping(tmp_v.as_ptr().add(left_len + 1), (*r).vals.as_mut_ptr(), right_len);
             (*r).len = right_len as u16;
 
-            let mut target_val_ptr: *mut V = if idx < left_len {
-                (*n).vals[idx].as_mut_ptr()
+            let median = self.push_split_up(leaf, med_k, med_v, right);
+            if idx < left_len {
+                CursorPos { node: leaf, idx }
             } else if idx > left_len {
-                (*r).vals[idx - left_len - 1].as_mut_ptr()
+                CursorPos { node: right, idx: idx - left_len - 1 }
             } else {
-                // Median was the newly inserted entry: track through push_up
-                ptr::null_mut()
-            };
-
-            let med_val_ptr = self.push_split_up(leaf, med_k, med_v, right);
-            if target_val_ptr.is_null() {
-                target_val_ptr = med_val_ptr;
+                median
             }
-            target_val_ptr
         }
     }
 
@@ -565,9 +568,9 @@ impl<K, V> BTreeMap<K, V> {
         mut med_k: K,
         mut med_v: V,
         mut right: NonNull<LeafNode<K, V>>,
-    ) -> *mut V {
+    ) -> CursorPos<K, V> {
         unsafe {
-            let mut tracked_ptr: *mut V = ptr::null_mut();
+            let mut tracked: Option<CursorPos<K, V>> = None;
             loop {
                 let Some(parent) = left.as_ref().parent else {
                     let new_root = InternalNode::new(left.as_ref().height + 1);
@@ -577,11 +580,9 @@ impl<K, V> BTreeMap<K, V> {
                     (*nr).data.len = 1;
                     set_edge(new_root, 0, left);
                     set_edge(new_root, 1, right);
-                    if tracked_ptr.is_null() {
-                        tracked_ptr = (*nr).data.vals[0].as_mut_ptr();
-                    }
-                    self.root = Some(InternalNode::as_leaf(new_root));
-                    return tracked_ptr;
+                    let root = InternalNode::as_leaf(new_root);
+                    self.root = Some(root);
+                    return tracked.unwrap_or(CursorPos { node: root, idx: 0 });
                 };
 
                 let pidx = left.as_ref().parent_idx as usize;
@@ -598,10 +599,7 @@ impl<K, V> BTreeMap<K, V> {
                     (*p).data.len = (plen + 1) as u16;
                     set_edge(parent, pidx + 1, right);
                     fix_child_parents(parent, pidx + 1, plen + 1);
-                    if tracked_ptr.is_null() {
-                        tracked_ptr = (*p).data.vals[pidx].as_mut_ptr();
-                    }
-                    return tracked_ptr;
+                    return tracked.unwrap_or(CursorPos { node: InternalNode::as_leaf(parent), idx: pidx });
                 }
 
                 // Parent internal node is full (11 keys, 12 edges): split into 5 left, 1 up, 6 right.
@@ -647,13 +645,13 @@ impl<K, V> BTreeMap<K, V> {
                 (*nr).data.len = right_len as u16;
                 fix_child_parents(new_right, 0, right_len);
 
-                if tracked_ptr.is_null() {
+                if tracked.is_none() {
                     if pidx < left_len {
-                        tracked_ptr = (*p).data.vals[pidx].as_mut_ptr();
+                        tracked = Some(CursorPos { node: InternalNode::as_leaf(parent), idx: pidx });
                     } else if pidx > left_len {
-                        tracked_ptr = (*nr).data.vals[pidx - left_len - 1].as_mut_ptr();
+                        tracked = Some(CursorPos { node: InternalNode::as_leaf(new_right), idx: pidx - left_len - 1 });
                     }
-                    // if pidx == left_len, `tracked_ptr` stays null so outer parent gets it!
+                    // if pidx == left_len, `tracked` stays empty so outer parent gets it!
                 }
 
                 left = InternalNode::as_leaf(parent);
@@ -922,6 +920,11 @@ impl<K, V> BTreeMap<K, V> {
         }
     }
 
+    /// Whether the map never had an entry, so that it has no nodes.
+    pub(super) fn is_unused(&self) -> bool {
+        self.root.is_none()
+    }
+
     fn compute_range_cursors<T: ?Sized, R>(
         &self,
         range: &R,
@@ -931,6 +934,10 @@ impl<K, V> BTreeMap<K, V> {
         T: Ord,
         R: RangeBounds<T>,
     {
+        // A map that never had an entry takes any range.
+        if self.is_unused() {
+            return (None, None);
+        }
         match (range.start_bound(), range.end_bound()) {
             (Bound::Included(s), Bound::Included(e)) if s > e => {
                 panic!("range start is greater than range end in BTreeMap");
@@ -941,8 +948,11 @@ impl<K, V> BTreeMap<K, V> {
             (Bound::Excluded(s), Bound::Included(e)) if s > e => {
                 panic!("range start is greater than range end in BTreeMap");
             }
-            (Bound::Excluded(s), Bound::Excluded(e)) if s >= e => {
+            (Bound::Excluded(s), Bound::Excluded(e)) if s > e => {
                 panic!("range start is greater than range end in BTreeMap");
+            }
+            (Bound::Excluded(s), Bound::Excluded(e)) if s == e => {
+                panic!("range start and end are equal and excluded in BTreeMap");
             }
             _ => {}
         }
@@ -1297,6 +1307,11 @@ pub struct OccupiedEntry<'a, K: 'a, V: 'a> {
     idx: usize,
 }
 
+unsafe impl<K: Send, V: Send> Send for OccupiedEntry<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for OccupiedEntry<'_, K, V> {}
+unsafe impl<K: Send, V: Send> Send for VacantEntry<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for VacantEntry<'_, K, V> {}
+
 impl<'a, K: Ord, V> Entry<'a, K, V> {
     pub fn or_insert(self, default: V) -> &'a mut V {
         match self {
@@ -1362,8 +1377,13 @@ impl<'a, K: Ord, V> VacantEntry<'a, K, V> {
     }
 
     pub fn insert(self, value: V) -> &'a mut V {
+        self.insert_entry(value).into_mut()
+    }
+
+    /// Sets the value and returns the entry with it.
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
         unsafe {
-            match self.node {
+            let pos = match self.node {
                 None => {
                     let leaf = LeafNode::new(0);
                     let l = leaf.as_ptr();
@@ -1372,13 +1392,11 @@ impl<'a, K: Ord, V> VacantEntry<'a, K, V> {
                     (*l).len = 1;
                     self.map.root = Some(leaf);
                     self.map.length = 1;
-                    (*l).vals[0].assume_init_mut()
+                    CursorPos { node: leaf, idx: 0 }
                 }
-                Some(leaf) => {
-                    let ptr = self.map.insert_at(leaf, self.idx, self.key, value);
-                    &mut *ptr
-                }
-            }
+                Some(leaf) => self.map.insert_at(leaf, self.idx, self.key, value),
+            };
+            OccupiedEntry { map: self.map, node: pos.node, idx: pos.idx }
         }
     }
 }
@@ -1942,3 +1960,17 @@ impl<'a, K, V> DoubleEndedIterator for RangeMut<'a, K, V> {
 }
 
 impl<K, V> FusedIterator for RangeMut<'_, K, V> {}
+
+impl<'a, K, V> IterMut<'a, K, V> {
+    /// What is left, for reading.
+    fn as_iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            front: self.front,
+            back: self.back,
+            len: self.len,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<K: core::panic::RefUnwindSafe, V: core::panic::RefUnwindSafe> core::panic::UnwindSafe for BTreeMap<K, V> {}

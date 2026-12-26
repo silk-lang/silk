@@ -23,13 +23,6 @@ impl Clone for TryFromSliceError {
     }
 }
 impl Copy for TryFromSliceError {}
-impl PartialEq for TryFromSliceError {
-    #[inline]
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-impl Eq for TryFromSliceError {}
 impl fmt::Debug for TryFromSliceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("TryFromSliceError").field(&()).finish()
@@ -85,7 +78,7 @@ pub const fn from_ref<T>(s: &T) -> &[T; 1] {
 
 /// Converts a mutable reference to `T` into a mutable slice of length 1 (without copying).
 #[inline(always)]
-pub fn from_mut<T>(s: &mut T) -> &mut [T; 1] {
+pub const fn from_mut<T>(s: &mut T) -> &mut [T; 1] {
     unsafe { &mut *(s as *mut T as *mut [T; 1]) }
 }
 
@@ -285,11 +278,26 @@ impl<'a, T, const N: usize> IntoIterator for &'a mut [T; N] {
     }
 }
 
-#[cfg(silk_rustc)]
-impl<T: Default, const N: usize> Default for [T; N] {
+macro_rules! array_default {
+    ($($n:literal)*) => {
+        $(
+            impl<T: Default> Default for [T; $n] {
+                #[inline]
+                fn default() -> [T; $n] {
+                    from_fn(|_| T::default())
+                }
+            }
+        )*
+    };
+}
+array_default! {
+    1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+}
+
+impl<T> Default for [T; 0] {
     #[inline]
-    fn default() -> [T; N] {
-        from_fn(|_| T::default())
+    fn default() -> [T; 0] {
+        []
     }
 }
 
@@ -346,6 +354,43 @@ where
 
 #[cfg(silk_rustc)]
 impl<T, const N: usize> [T; N] {
+    /// Returns a slice containing the entire array.
+    #[inline]
+    pub const fn as_slice(&self) -> &[T] {
+        self
+    }
+
+    /// Returns a mutable slice containing the entire array.
+    #[inline]
+    pub const fn as_mut_slice(&mut self) -> &mut [T] {
+        self
+    }
+
+    /// Borrows each element and returns an array of references.
+    #[inline]
+    pub const fn each_ref(&self) -> [&T; N] {
+        let mut out = MaybeUninit::<&T>::uninit_array::<N>();
+        let mut i = 0usize;
+        while i < N {
+            out[i] = MaybeUninit::new(&self[i]);
+            i += 1;
+        }
+        unsafe { ptr::read(&out as *const [MaybeUninit<&T>; N] as *const [&T; N]) }
+    }
+
+    /// Borrows each element mutably and returns an array of mutable references.
+    #[inline]
+    pub const fn each_mut(&mut self) -> [&mut T; N] {
+        let mut out = MaybeUninit::<&mut T>::uninit_array::<N>();
+        let base = self as *mut [T; N] as *mut T;
+        let mut i = 0usize;
+        while i < N {
+            out[i] = MaybeUninit::new(unsafe { &mut *base.add(i) });
+            i += 1;
+        }
+        unsafe { ptr::read(&out as *const [MaybeUninit<&mut T>; N] as *const [&mut T; N]) }
+    }
+
     #[inline]
     pub fn map<F, U>(self, mut f: F) -> [U; N]
     where
@@ -512,4 +557,68 @@ impl<T: crate::cmp::Ord, const N: usize> crate::cmp::Ord for [T; N] {
         let b: &[T] = other;
         a.cmp(b)
     }
+}
+
+impl<T: Copy, const N: usize> TryFrom<&mut [T]> for [T; N] {
+    type Error = TryFromSliceError;
+    #[inline]
+    fn try_from(slice: &mut [T]) -> Result<[T; N], TryFromSliceError> {
+        <[T; N]>::try_from(&*slice)
+    }
+}
+
+impl crate::convert::From<crate::convert::Infallible> for TryFromSliceError {
+    fn from(never: crate::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
+/// Replaces an identifier in a repetition.
+macro_rules! item_type {
+    ($name:ident) => {
+        T
+    };
+}
+
+macro_rules! from_tuples {
+    ($($len:literal: $($name:ident)*;)*) => {$(
+        impl<T> crate::convert::From<[T; $len]> for ($(item_type!($name),)*) {
+            #[inline]
+            fn from([$($name),*]: [T; $len]) -> Self {
+                ($($name,)*)
+            }
+        }
+
+        impl<T> crate::convert::From<($(item_type!($name),)*)> for [T; $len] {
+            #[inline]
+            fn from(($($name,)*): ($(item_type!($name),)*)) -> Self {
+                [$($name),*]
+            }
+        }
+    )*};
+}
+
+from_tuples! {
+    1: a;
+    2: a b;
+    3: a b c;
+    4: a b c d;
+    5: a b c d e;
+    6: a b c d e f;
+    7: a b c d e f g;
+    8: a b c d e f g h;
+    9: a b c d e f g h i;
+    10: a b c d e f g h i j;
+    11: a b c d e f g h i j k;
+    12: a b c d e f g h i j k l;
+}
+
+/// An array of `N` clones of `value`.
+#[inline]
+pub fn repeat<T: Clone, const N: usize>(value: T) -> [T; N] {
+    let mut rest = crate::iter::repeat_n(value, N);
+    from_fn(|_| match rest.next() {
+        Some(item) => item,
+        None => unreachable!(),
+    })
 }

@@ -10,49 +10,43 @@ use crate::ops::{ControlFlow, Deref, FnMut, FnOnce, FromResidual, Range, RangeFr
 use crate::option::Option::{self, None, Some};
 use crate::result::Result::{self, Err, Ok};
 
+mod more;
+
+pub use more::chain;
+
 /// Trait for objects which can be stepped forward/backward in a range.
 pub trait Step: Clone + PartialOrd + Sized {
     fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>);
     fn forward_checked(start: Self, count: usize) -> Option<Self>;
     fn backward_checked(start: Self, count: usize) -> Option<Self>;
-}
-
-macro_rules! impl_step_uint {
-    ($($t:ty),*) => {
-        $(
-            impl Step for $t {
-                #[inline]
-                fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>) {
-                    if *start <= *end {
-                        let d = (*end - *start) as u128;
-                        if d <= (usize::MAX as u128) {
-                            (d as usize, Some(d as usize))
-                        } else {
-                            (usize::MAX, None)
-                        }
-                    } else {
-                        (0, Some(0))
-                    }
-                }
-                #[inline]
-                fn forward_checked(start: Self, count: usize) -> Option<Self> {
-                    if count as u128 <= (<$t>::MAX - start) as u128 {
-                        Some(start + count as $t)
-                    } else {
-                        None
-                    }
-                }
-                #[inline]
-                fn backward_checked(start: Self, count: usize) -> Option<Self> {
-                    if count as u128 <= (start - <$t>::MIN) as u128 {
-                        Some(start - count as $t)
-                    } else {
-                        None
-                    }
-                }
-            }
-        )*
-    };
+    fn forward(start: Self, count: usize) -> Self {
+        Step::forward_checked(start, count).expect("overflow in `Step::forward`")
+    }
+    /// The value `count` steps on, wrapping around, and whether it did.
+    #[inline]
+    fn forward_overflowing(start: Self, count: usize) -> (Self, bool) {
+        match Step::forward_checked(start.clone(), count) {
+            Some(next) => (next, false),
+            None => (start, true),
+        }
+    }
+    #[inline]
+    fn backward_overflowing(start: Self, count: usize) -> (Self, bool) {
+        match Step::backward_checked(start.clone(), count) {
+            Some(prev) => (prev, false),
+            None => (start, true),
+        }
+    }
+    /// The next value of one that is known not to be the last.
+    #[inline]
+    fn successor(&self) -> Self {
+        Step::forward(self.clone(), 1)
+    }
+    /// The value before one that is known not to be the first.
+    #[inline]
+    fn predecessor(&self) -> Self {
+        Step::backward_checked(self.clone(), 1).expect("overflow in `Step::backward`")
+    }
 }
 
 macro_rules! impl_step_int {
@@ -61,41 +55,63 @@ macro_rules! impl_step_int {
             impl Step for $t {
                 #[inline]
                 fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>) {
-                    if *start <= *end {
-                        let d = (*end as $u).wrapping_sub(*start as $u) as u128;
-                        if d <= (usize::MAX as u128) {
-                            (d as usize, Some(d as usize))
-                        } else {
-                            (usize::MAX, None)
-                        }
-                    } else {
-                        (0, Some(0))
+                    if *start > *end {
+                        return (0, Some(0));
                     }
+                    let d = (*end as $u).wrapping_sub(*start as $u);
+                    if d as usize as $u == d {
+                        (d as usize, Some(d as usize))
+                    } else {
+                        (usize::MAX, None)
+                    }
+                }
+                #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
+                #[allow(arithmetic_overflow)]
+                #[inline]
+                fn forward(start: Self, count: usize) -> Self {
+                    let (next, over) = Self::forward_overflowing(start, count);
+                    // Panics where overflow is checked.
+                    if over {
+                        let _ = <$t>::MAX + 1;
+                    }
+                    next
                 }
                 #[inline]
                 fn forward_checked(start: Self, count: usize) -> Option<Self> {
-                    let max_steps = (<$t>::MAX as $u).wrapping_sub(start as $u) as u128;
-                    if (count as u128) <= max_steps {
-                        Some((start as $u).wrapping_add(count as $u) as $t)
-                    } else {
-                        None
-                    }
+                    let (next, over) = Self::forward_overflowing(start, count);
+                    if over { None } else { Some(next) }
                 }
                 #[inline]
                 fn backward_checked(start: Self, count: usize) -> Option<Self> {
-                    let max_steps = (start as $u).wrapping_sub(<$t>::MIN as $u) as u128;
-                    if (count as u128) <= max_steps {
-                        Some((start as $u).wrapping_sub(count as $u) as $t)
-                    } else {
-                        None
-                    }
+                    let (prev, over) = Self::backward_overflowing(start, count);
+                    if over { None } else { Some(prev) }
+                }
+                #[inline]
+                fn forward_overflowing(start: Self, count: usize) -> (Self, bool) {
+                    let left = (<$t>::MAX as $u).wrapping_sub(start as $u);
+                    let over = count as $u as usize != count || count as $u > left;
+                    ((start as $u).wrapping_add(count as $u) as $t, over)
+                }
+                #[inline]
+                fn backward_overflowing(start: Self, count: usize) -> (Self, bool) {
+                    let left = (start as $u).wrapping_sub(<$t>::MIN as $u);
+                    let over = count as $u as usize != count || count as $u > left;
+                    ((start as $u).wrapping_sub(count as $u) as $t, over)
+                }
+                #[inline]
+                fn successor(&self) -> Self {
+                    *self + 1
+                }
+                #[inline]
+                fn predecessor(&self) -> Self {
+                    *self - 1
                 }
             }
         )*
     };
 }
 
-impl_step_uint!(u8, u16, u32, u64, u128, usize);
+impl_step_int!(u8 => u8, u16 => u16, u32 => u32, u64 => u64, u128 => u128, usize => usize);
 impl_step_int!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, i128 => u128, isize => usize);
 
 impl Step for char {
@@ -163,6 +179,7 @@ pub trait Iterator {
         (0, None)
     }
 
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     #[inline]
     fn count(self) -> usize
     where
@@ -367,11 +384,7 @@ pub trait Iterator {
         F: FnMut(Self::Item) -> U,
     {
         FlatMap {
-            inner: Flatten {
-                iter: Map { iter: self, f }.fuse(),
-                frontiter: None,
-                backiter: None,
-            },
+            inner: FlattenCompat::new(Map { iter: self, f }.fuse()),
         }
     }
 
@@ -381,11 +394,7 @@ pub trait Iterator {
         Self: Sized,
         Self::Item: IntoIterator,
     {
-        Flatten {
-            iter: self.fuse(),
-            frontiter: None,
-            backiter: None,
-        }
+        Flatten { inner: FlattenCompat::new(self.fuse()) }
     }
 
     #[inline]
@@ -575,6 +584,7 @@ pub trait Iterator {
         None
     }
 
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     #[inline]
     fn position<P>(&mut self, mut predicate: P) -> Option<usize>
     where
@@ -1020,9 +1030,9 @@ pub trait FromIterator<A>: Sized {
     fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
 }
 
-impl<A> FromIterator<A> for () {
+impl FromIterator<()> for () {
     #[inline]
-    fn from_iter<T: IntoIterator<Item = A>>(iter: T) {
+    fn from_iter<T: IntoIterator<Item = ()>>(iter: T) {
         iter.into_iter().for_each(|_| {});
     }
 }
@@ -1046,24 +1056,28 @@ macro_rules! impl_sum_product_int {
     ($($t:ty),*) => {
         $(
             impl Sum for $t {
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline]
                 fn sum<I: Iterator<Item = $t>>(iter: I) -> Self {
                     iter.fold(0, |a, b| a + b)
                 }
             }
             impl<'a> Sum<&'a $t> for $t {
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline]
                 fn sum<I: Iterator<Item = &'a $t>>(iter: I) -> Self {
                     iter.fold(0, |a, &b| a + b)
                 }
             }
             impl Product for $t {
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline]
                 fn product<I: Iterator<Item = $t>>(iter: I) -> Self {
                     iter.fold(1, |a, b| a * b)
                 }
             }
             impl<'a> Product<&'a $t> for $t {
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline]
                 fn product<I: Iterator<Item = &'a $t>>(iter: I) -> Self {
                     iter.fold(1, |a, &b| a * b)
@@ -1212,11 +1226,8 @@ impl<A: Step> Iterator for Range<A> {
     #[inline]
     fn next(&mut self) -> Option<A> {
         if self.start < self.end {
-            let n = match A::forward_checked(self.start.clone(), 1) {
-                Some(n) => n,
-                None => return None,
-            };
-            let cur = mem::replace(&mut self.start, n);
+            let cur = self.start.clone();
+            self.start = cur.successor();
             Some(cur)
         } else {
             None
@@ -1225,12 +1236,45 @@ impl<A: Step> Iterator for Range<A> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        A::steps_between(&self.start, &self.end)
+        if self.start < self.end { A::steps_between(&self.start, &self.end) } else { (0, Some(0)) }
     }
 
     #[inline]
     fn count(self) -> usize {
-        A::steps_between(&self.start, &self.end).0
+        self.size_hint().1.expect("count overflowed usize")
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<A> {
+        if let Some(plus_n) = A::forward_checked(self.start.clone(), n) {
+            if plus_n < self.end {
+                self.start = plus_n.successor();
+                return Some(plus_n);
+            }
+        }
+        self.start = self.end.clone();
+        None
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<A> {
+        self.next_back()
+    }
+
+    #[inline]
+    fn min(mut self) -> Option<A>
+    where
+        A: Ord,
+    {
+        self.next()
+    }
+
+    #[inline]
+    fn max(mut self) -> Option<A>
+    where
+        A: Ord,
+    {
+        self.next_back()
     }
 }
 
@@ -1238,14 +1282,23 @@ impl<A: Step> DoubleEndedIterator for Range<A> {
     #[inline]
     fn next_back(&mut self) -> Option<A> {
         if self.start < self.end {
-            self.end = match A::backward_checked(self.end.clone(), 1) {
-                Some(n) => n,
-                None => return None,
-            };
+            self.end = self.end.predecessor();
             Some(self.end.clone())
         } else {
             None
         }
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<A> {
+        if let Some(minus_n) = A::backward_checked(self.end.clone(), n) {
+            if minus_n > self.start {
+                self.end = minus_n.predecessor();
+                return Some(self.end.clone());
+            }
+        }
+        self.end = self.start.clone();
+        None
     }
 }
 
@@ -1262,13 +1315,17 @@ impl ExactSizeIterator for Range<isize> {}
 impl<A: Step> Iterator for RangeFrom<A> {
     type Item = A;
     #[inline]
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     fn next(&mut self) -> Option<A> {
-        let n = match A::forward_checked(self.start.clone(), 1) {
-            Some(n) => n,
-            None => return None,
-        };
-        let cur = mem::replace(&mut self.start, n);
-        Some(cur)
+        let n = A::forward(self.start.clone(), 1);
+        Some(mem::replace(&mut self.start, n))
+    }
+    #[inline]
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let plus_n = A::forward(self.start.clone(), n);
+        self.start = A::forward(plus_n.clone(), 1);
+        Some(plus_n)
     }
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1278,31 +1335,31 @@ impl<A: Step> Iterator for RangeFrom<A> {
 
 impl<A: Step> FusedIterator for RangeFrom<A> {}
 
+// After the last item the start is behind the end, or `exhausted` is set if nothing is behind it.
 #[cfg(silk_rustc)]
 impl<A: Step> Iterator for RangeInclusive<A> {
     type Item = A;
     #[inline]
     fn next(&mut self) -> Option<A> {
-        if self.exhausted || !(self.start <= self.end) {
+        if self.exhausted {
             return None;
         }
-        if self.start == self.end {
-            self.exhausted = true;
-            return Some(self.start.clone());
+        if self.start < self.end {
+            let cur = self.start.clone();
+            self.start = cur.successor();
+            return Some(cur);
         }
-        let n = match A::forward_checked(self.start.clone(), 1) {
-            Some(n) => n,
-            None => {
-                self.exhausted = true;
-                return Some(self.start.clone());
-            }
-        };
-        Some(mem::replace(&mut self.start, n))
+        if self.start == self.end {
+            let (n, over) = A::forward_overflowing(self.start.clone(), 1);
+            self.exhausted = over;
+            return Some(mem::replace(&mut self.start, n));
+        }
+        None
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.exhausted || !(self.start <= self.end) {
+        if self.is_empty() {
             return (0, Some(0));
         }
         let (lo, hi) = A::steps_between(&self.start, &self.end);
@@ -1312,27 +1369,76 @@ impl<A: Step> Iterator for RangeInclusive<A> {
         };
         (lo.saturating_add(1), hi_out)
     }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.size_hint().1.expect("count overflowed usize")
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<A> {
+        if self.is_empty() {
+            return None;
+        }
+        let (plus_n, over_n) = A::forward_overflowing(self.start.clone(), n);
+        let (behind, over) = A::forward_overflowing(plus_n.clone(), 1);
+        self.start = behind;
+        self.exhausted = over_n | over;
+        if !over_n && plus_n <= self.end { Some(plus_n) } else { None }
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<A> {
+        self.next_back()
+    }
+
+    #[inline]
+    fn min(mut self) -> Option<A>
+    where
+        A: Ord,
+    {
+        self.next()
+    }
+
+    #[inline]
+    fn max(mut self) -> Option<A>
+    where
+        A: Ord,
+    {
+        self.next_back()
+    }
 }
 
 #[cfg(silk_rustc)]
 impl<A: Step> DoubleEndedIterator for RangeInclusive<A> {
     #[inline]
     fn next_back(&mut self) -> Option<A> {
-        if self.exhausted || !(self.start <= self.end) {
+        if self.exhausted {
             return None;
         }
-        if self.start == self.end {
-            self.exhausted = true;
-            return Some(self.end.clone());
+        if self.start < self.end {
+            let cur = self.end.clone();
+            self.end = cur.predecessor();
+            return Some(cur);
         }
-        let p = match A::backward_checked(self.end.clone(), 1) {
-            Some(p) => p,
-            None => {
-                self.exhausted = true;
-                return Some(self.end.clone());
-            }
-        };
-        Some(mem::replace(&mut self.end, p))
+        if self.start == self.end {
+            let (p, over) = A::backward_overflowing(self.end.clone(), 1);
+            self.exhausted = over;
+            return Some(mem::replace(&mut self.end, p));
+        }
+        None
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<A> {
+        if self.is_empty() {
+            return None;
+        }
+        let (minus_n, over_n) = A::backward_overflowing(self.end.clone(), n);
+        let (before, over) = A::backward_overflowing(minus_n.clone(), 1);
+        self.end = before;
+        self.exhausted = over_n | over;
+        if !over_n && minus_n >= self.start { Some(minus_n) } else { None }
     }
 }
 
@@ -1474,14 +1580,108 @@ impl<B, I: DoubleEndedIterator, F: FnMut(I::Item) -> Option<B>> DoubleEndedItera
 }
 impl<B, I: FusedIterator, F: FnMut(I::Item) -> Option<B>> FusedIterator for FilterMap<I, F> {}
 
+/// The state of `Flatten` and `FlatMap`: `I` yields what turns into iterators of type `U`.
+#[derive(Clone)]
+struct FlattenCompat<I, U> {
+    iter: Fuse<I>,
+    frontiter: Option<U>,
+    backiter: Option<U>,
+}
+
+impl<I, U> FlattenCompat<I, U> {
+    fn new(iter: Fuse<I>) -> Self {
+        FlattenCompat { iter, frontiter: None, backiter: None }
+    }
+}
+
+impl<I, U> Iterator for FlattenCompat<I, U>
+where
+    I: Iterator,
+    I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+    U: Iterator,
+{
+    type Item = U::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<U::Item> {
+        loop {
+            if let Some(ref mut inner) = self.frontiter {
+                if let Some(elt) = inner.next() {
+                    return Some(elt);
+                }
+                self.frontiter = None;
+            }
+            match self.iter.next() {
+                Some(next_inner) => self.frontiter = Some(next_inner.into_iter()),
+                None => {
+                    let elt = self.backiter.as_mut()?.next();
+                    if elt.is_none() {
+                        self.backiter = None;
+                    }
+                    return elt;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (flo, fhi) = self.frontiter.as_ref().map_or((0, Some(0)), U::size_hint);
+        let (blo, bhi) = self.backiter.as_ref().map_or((0, Some(0)), U::size_hint);
+        let hi = match (self.iter.size_hint(), fhi, bhi) {
+            ((0, Some(0)), Some(a), Some(b)) => a.checked_add(b),
+            _ => None,
+        };
+        (flo.saturating_add(blo), hi)
+    }
+}
+
+impl<I, U> DoubleEndedIterator for FlattenCompat<I, U>
+where
+    I: DoubleEndedIterator,
+    I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+    U: DoubleEndedIterator,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<U::Item> {
+        loop {
+            if let Some(ref mut inner) = self.backiter {
+                if let Some(elt) = inner.next_back() {
+                    return Some(elt);
+                }
+                self.backiter = None;
+            }
+            match self.iter.next_back() {
+                Some(next_inner) => self.backiter = Some(next_inner.into_iter()),
+                None => {
+                    let elt = self.frontiter.as_mut()?.next_back();
+                    if elt.is_none() {
+                        self.frontiter = None;
+                    }
+                    return elt;
+                }
+            }
+        }
+    }
+}
+
 pub struct Flatten<I>
 where
     I: Iterator,
     I::Item: IntoIterator,
 {
-    iter: Fuse<I>,
-    frontiter: Option<<I::Item as IntoIterator>::IntoIter>,
-    backiter: Option<<I::Item as IntoIterator>::IntoIter>,
+    inner: FlattenCompat<I, <I::Item as IntoIterator>::IntoIter>,
+}
+
+impl<I> Clone for Flatten<I>
+where
+    I: Iterator + Clone,
+    I::Item: IntoIterator,
+    <I::Item as IntoIterator>::IntoIter: Clone,
+{
+    fn clone(&self) -> Self {
+        Flatten { inner: self.inner.clone() }
+    }
 }
 
 impl<I> Iterator for Flatten<I>
@@ -1493,18 +1693,11 @@ where
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(ref mut inner) = self.frontiter {
-                if let Some(elt) = inner.next() {
-                    return Some(elt);
-                }
-                self.frontiter = None;
-            }
-            match self.iter.next() {
-                Some(next_inner) => self.frontiter = Some(next_inner.into_iter()),
-                None => return self.backiter.as_mut().and_then(|it| it.next()),
-            }
-        }
+        self.inner.next()
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
     }
 }
 
@@ -1516,20 +1709,10 @@ where
 {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(ref mut inner) = self.backiter {
-                if let Some(elt) = inner.next_back() {
-                    return Some(elt);
-                }
-                self.backiter = None;
-            }
-            match self.iter.next_back() {
-                Some(next_inner) => self.backiter = Some(next_inner.into_iter()),
-                None => return self.frontiter.as_mut().and_then(|it| it.next_back()),
-            }
-        }
+        self.inner.next_back()
     }
 }
+
 impl<I> FusedIterator for Flatten<I>
 where
     I: Iterator,
@@ -1537,11 +1720,17 @@ where
 {
 }
 
-pub struct FlatMap<I: Iterator, U: IntoIterator, F>
+pub struct FlatMap<I, U: IntoIterator, F> {
+    inner: FlattenCompat<Map<I, F>, U::IntoIter>,
+}
+
+impl<I: Clone, U: IntoIterator, F: Clone> Clone for FlatMap<I, U, F>
 where
-    F: FnMut(I::Item) -> U,
+    U::IntoIter: Clone,
 {
-    inner: Flatten<Map<I, F>>,
+    fn clone(&self) -> Self {
+        FlatMap { inner: self.inner.clone() }
+    }
 }
 
 impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<I, U, F> {
@@ -1549,6 +1738,10 @@ impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<
     #[inline]
     fn next(&mut self) -> Option<U::Item> {
         self.inner.next()
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
     }
 }
 
@@ -1572,6 +1765,7 @@ pub struct Enumerate<I> {
 
 impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (usize, I::Item);
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     #[inline]
     fn next(&mut self) -> Option<(usize, I::Item)> {
         let a = match self.iter.next() {
@@ -1585,6 +1779,23 @@ impl<I: Iterator> Iterator for Enumerate<I> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
+    }
+
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<(usize, I::Item)> {
+        let a = match self.iter.nth(n) {
+            Some(v) => v,
+            None => return None,
+        };
+        let i = self.count + n;
+        self.count = i + 1;
+        Some((i, a))
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.iter.count()
     }
 }
 
@@ -1649,6 +1860,28 @@ impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
 }
 
 impl<A: ExactSizeIterator, B: ExactSizeIterator> ExactSizeIterator for Zip<A, B> {}
+impl<A: FusedIterator, B: FusedIterator> FusedIterator for Zip<A, B> {}
+
+impl<A, B> DoubleEndedIterator for Zip<A, B>
+where
+    A: DoubleEndedIterator + ExactSizeIterator,
+    B: DoubleEndedIterator + ExactSizeIterator,
+{
+    fn next_back(&mut self) -> Option<(A::Item, B::Item)> {
+        let a_len = self.a.len();
+        let b_len = self.b.len();
+        for _ in b_len..a_len {
+            self.a.next_back();
+        }
+        for _ in a_len..b_len {
+            self.b.next_back();
+        }
+        match (self.a.next_back(), self.b.next_back()) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Chain<A, B> {
@@ -1689,6 +1922,20 @@ impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
             (None, Some(b)) => b.size_hint(),
             (None, None) => (0, Some(0)),
         }
+    }
+
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
+    #[inline]
+    fn count(self) -> usize {
+        let a = match self.a {
+            Some(a) => a.count(),
+            None => 0,
+        };
+        let b = match self.b {
+            Some(b) => b.count(),
+            None => 0,
+        };
+        a + b
     }
 }
 
@@ -1742,6 +1989,20 @@ impl<I: Iterator> Iterator for Take<I> {
         };
         (lo, hi)
     }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        if self.n > n {
+            self.n -= n + 1;
+            self.iter.nth(n)
+        } else {
+            if self.n > 0 {
+                self.iter.nth(self.n - 1);
+                self.n = 0;
+            }
+            None
+        }
+    }
 }
 impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {}
 impl<I: FusedIterator> FusedIterator for Take<I> {}
@@ -1770,6 +2031,38 @@ impl<I: Iterator> Iterator for Skip<I> {
             lo.saturating_sub(self.n),
             hi.map(|h| h.saturating_sub(self.n)),
         )
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        if self.n > 0 {
+            let skip = mem::take(&mut self.n);
+            match crate::num::checked_add_usize(skip, n) {
+                Some(n) => self.iter.nth(n),
+                None => match self.iter.nth(skip - 1) {
+                    Some(_) => self.iter.nth(n),
+                    None => None,
+                },
+            }
+        } else {
+            self.iter.nth(n)
+        }
+    }
+
+    #[inline]
+    fn count(mut self) -> usize {
+        if self.n > 0 && self.iter.nth(self.n - 1).is_none() {
+            return 0;
+        }
+        self.iter.count()
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<I::Item> {
+        if self.n > 0 && self.iter.nth(self.n - 1).is_none() {
+            return None;
+        }
+        self.iter.last()
     }
 }
 impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {}
@@ -1884,12 +2177,22 @@ impl<I: DoubleEndedIterator> Iterator for Rev<I> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
     }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        self.iter.nth_back(n)
+    }
 }
 
 impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
     #[inline]
     fn next_back(&mut self) -> Option<I::Item> {
         self.iter.next()
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
+        self.iter.nth(n)
     }
 }
 impl<I: DoubleEndedIterator + ExactSizeIterator> ExactSizeIterator for Rev<I> {}
@@ -1958,6 +2261,19 @@ where
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.it.size_hint()
     }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<T> {
+        self.it.nth(n).copied()
+    }
+    #[inline]
+    fn count(self) -> usize {
+        self.it.count()
+    }
+    #[inline]
+    fn last(self) -> Option<T> {
+        self.it.last().copied()
+    }
 }
 
 impl<'a, I, T: 'a> DoubleEndedIterator for Copied<I>
@@ -2003,6 +2319,34 @@ impl<I: Iterator> Peekable<I> {
     }
 
     #[inline]
+    pub fn next_if_map<R>(&mut self, f: impl FnOnce(I::Item) -> Result<R, I::Item>) -> Option<R> {
+        let rejected = match self.next() {
+            Some(item) => match f(item) {
+                Ok(mapped) => return Some(mapped),
+                Err(item) => Some(item),
+            },
+            None => None,
+        };
+        self.peeked = Some(rejected);
+        None
+    }
+
+    /// Takes the next element if `f` gives a value for it, and returns that value.
+    #[inline]
+    pub fn next_if_map_mut<R>(&mut self, f: impl FnOnce(&mut I::Item) -> Option<R>) -> Option<R> {
+        let rejected = match self.next() {
+            Some(mut item) => match f(&mut item) {
+                Some(mapped) => return Some(mapped),
+                None => Some(item),
+            },
+            None => None,
+        };
+        self.peeked = Some(rejected);
+        None
+    }
+
+    /// Takes the next element if `func` returns true for it.
+    #[inline]
     pub fn next_if(&mut self, func: impl FnOnce(&I::Item) -> bool) -> Option<I::Item> {
         match self.next() {
             Some(matched) if func(&matched) => Some(matched),
@@ -2045,6 +2389,16 @@ impl<I: Iterator> Iterator for Peekable<I> {
             None => None,
         };
         (lo.saturating_add(peek_len), hi_out)
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        match self.peeked.take() {
+            Some(None) => None,
+            Some(v @ Some(_)) if n == 0 => v,
+            Some(Some(_)) => self.iter.nth(n - 1),
+            None => self.iter.nth(n),
+        }
     }
 }
 
@@ -2235,31 +2589,30 @@ impl<B, I: Iterator, St, F: FnMut(&mut St, I::Item) -> Option<B>> Iterator for S
 
 #[derive(Clone)]
 pub struct Once<T> {
-    inner: Option<T>,
+    inner: crate::option::IntoIter<T>,
 }
 
 #[inline]
 pub fn once<T>(value: T) -> Once<T> {
-    Once { inner: Some(value) }
+    Once { inner: Some(value).into_iter() }
 }
 
 impl<T> Iterator for Once<T> {
     type Item = T;
     #[inline]
     fn next(&mut self) -> Option<T> {
-        self.inner.take()
+        self.inner.next()
     }
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = if self.inner.is_some() { 1 } else { 0 };
-        (n, Some(n))
+        self.inner.size_hint()
     }
 }
 
 impl<T> DoubleEndedIterator for Once<T> {
     #[inline]
     fn next_back(&mut self) -> Option<T> {
-        self.inner.take()
+        self.inner.next_back()
     }
 }
 impl<T> ExactSizeIterator for Once<T> {}
@@ -2369,7 +2722,7 @@ impl<A: Clone> DoubleEndedIterator for RepeatN<A> {
 impl<A: Clone> ExactSizeIterator for RepeatN<A> {}
 impl<A: Clone> FusedIterator for RepeatN<A> {}
 
-#[derive(Clone)]
+#[derive(Copy, Clone)]
 pub struct RepeatWith<F> {
     repeater: F,
 }
@@ -2405,8 +2758,6 @@ impl<T> Clone for Empty<T> {
         Empty(PhantomData)
     }
 }
-
-impl<T> Copy for Empty<T> {}
 
 impl<T> Iterator for Empty<T> {
     type Item = T;
@@ -2472,19 +2823,29 @@ impl<T, F: FnMut(&T) -> Option<T>> FusedIterator for Successors<T, F> {}
 
 impl<I: fmt::Debug, F> fmt::Debug for Map<I, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Map").field("iter", &self.iter).finish_non_exhaustive()
+        f.debug_struct("Map").field("iter", &self.iter).finish()
     }
 }
 
 impl<I: fmt::Debug, P> fmt::Debug for Filter<I, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Filter").field("iter", &self.iter).finish_non_exhaustive()
+        f.debug_struct("Filter").field("iter", &self.iter).finish()
     }
 }
 
 impl<I: fmt::Debug, F> fmt::Debug for FilterMap<I, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FilterMap").field("iter", &self.iter).finish_non_exhaustive()
+        f.debug_struct("FilterMap").field("iter", &self.iter).finish()
+    }
+}
+
+impl<I: fmt::Debug, U: fmt::Debug> fmt::Debug for FlattenCompat<I, U> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlattenCompat")
+            .field("iter", &self.iter)
+            .field("frontiter", &self.frontiter)
+            .field("backiter", &self.backiter)
+            .finish()
     }
 }
 
@@ -2495,17 +2856,12 @@ where
     <I::Item as IntoIterator>::IntoIter: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Flatten")
-            .field("iter", &self.iter)
-            .field("frontiter", &self.frontiter)
-            .field("backiter", &self.backiter)
-            .finish()
+        f.debug_struct("Flatten").field("inner", &self.inner).finish()
     }
 }
 
-impl<I: Iterator + fmt::Debug, U: IntoIterator, F> fmt::Debug for FlatMap<I, U, F>
+impl<I: fmt::Debug, U: IntoIterator, F> fmt::Debug for FlatMap<I, U, F>
 where
-    F: FnMut(I::Item) -> U,
     U::IntoIter: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2563,7 +2919,7 @@ impl<I: fmt::Debug, P> fmt::Debug for TakeWhile<I, P> {
         f.debug_struct("TakeWhile")
             .field("iter", &self.iter)
             .field("flag", &self.flag)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -2572,7 +2928,7 @@ impl<I: fmt::Debug, P> fmt::Debug for SkipWhile<I, P> {
         f.debug_struct("SkipWhile")
             .field("iter", &self.iter)
             .field("flag", &self.flag)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -2580,7 +2936,7 @@ impl<I: fmt::Debug, P> fmt::Debug for MapWhile<I, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MapWhile")
             .field("iter", &self.iter)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -2618,7 +2974,7 @@ impl<I: fmt::Debug> fmt::Debug for StepBy<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StepBy")
             .field("iter", &self.iter)
-            .field("step", &self.step)
+            .field("step_minus_one", &self.step)
             .field("first_take", &self.first_take)
             .finish()
     }
@@ -2641,7 +2997,7 @@ impl<I: fmt::Debug> fmt::Debug for Fuse<I> {
 
 impl<I: fmt::Debug, F> fmt::Debug for Inspect<I, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Inspect").field("iter", &self.iter).finish_non_exhaustive()
+        f.debug_struct("Inspect").field("iter", &self.iter).finish()
     }
 }
 
@@ -2650,7 +3006,7 @@ impl<I: fmt::Debug, St: fmt::Debug, F> fmt::Debug for Scan<I, St, F> {
         f.debug_struct("Scan")
             .field("iter", &self.iter)
             .field("state", &self.state)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -2662,7 +3018,7 @@ impl<T: fmt::Debug> fmt::Debug for Once<T> {
 
 impl<F> fmt::Debug for OnceWith<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OnceWith").finish_non_exhaustive()
+        f.write_str(if self.gen_fn.is_some() { "OnceWith(Some(_))" } else { "OnceWith(None)" })
     }
 }
 
@@ -2689,13 +3045,13 @@ impl<F> fmt::Debug for RepeatWith<F> {
 
 impl<T> fmt::Debug for Empty<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Empty").finish_non_exhaustive()
+        f.debug_struct("Empty").finish()
     }
 }
 
 impl<F> fmt::Debug for FromFn<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FromFn").finish_non_exhaustive()
+        f.debug_struct("FromFn").finish()
     }
 }
 
@@ -2703,6 +3059,6 @@ impl<T: fmt::Debug, F> fmt::Debug for Successors<T, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Successors")
             .field("next", &self.next)
-            .finish_non_exhaustive()
+            .finish()
     }
 }

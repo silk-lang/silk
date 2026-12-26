@@ -15,6 +15,8 @@ use crate::boxed::Box;
 use crate::string::String;
 use crate::vec::Vec;
 
+mod more;
+
 #[repr(C)]
 struct RcBox<T: ?Sized> {
     strong: Cell<usize>,
@@ -221,26 +223,6 @@ impl<T: ?Sized> Rc<T> {
     }
 }
 
-impl<T: Clone> Rc<T> {
-    pub fn make_mut(this: &mut Self) -> &mut T {
-        if Self::strong_count(this) != 1 {
-            *this = Rc::new((**this).clone());
-        } else if Self::weak_count(this) != 0 {
-            let swap = unsafe {
-                let inner = this.ptr.as_ptr();
-                let val = ptr::read(&*(*inner).value);
-                (*inner).strong.set(0);
-                let _weak = Weak { ptr: this.ptr };
-                Rc::new(val)
-            };
-            unsafe {
-                ptr::write(this, swap);
-            }
-        }
-        unsafe { &mut *(*this.ptr.as_ptr()).value }
-    }
-}
-
 impl Rc<dyn Any> {
     #[inline]
     pub fn downcast<T: Any>(self) -> Result<Rc<T>, Self> {
@@ -318,7 +300,7 @@ impl<T: Default> Default for Rc<T> {
 impl<T: ?Sized + PartialEq> PartialEq for Rc<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Self::ptr_eq(self, other) || **self == **other
+        **self == **other
     }
 }
 
@@ -452,7 +434,7 @@ impl<T> From<Vec<T>> for Rc<[T]> {
 
 impl<T> Weak<T> {
     #[inline]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             ptr: dangling_rc_box(),
         }
@@ -578,3 +560,42 @@ impl<T: ?Sized> fmt::Debug for Weak<T> {
         write!(f, "(Weak)")
     }
 }
+
+unsafe impl<T: ?Sized + crate::alloc::Allocator> crate::alloc::Allocator for Rc<T> {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        (**self).allocate(layout)
+    }
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        (**self).allocate_zeroed(layout)
+    }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { (**self).deallocate(ptr, layout) }
+    }
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        unsafe { (**self).grow(ptr, old, new) }
+    }
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        unsafe { (**self).grow_zeroed(ptr, old, new) }
+    }
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        unsafe { (**self).shrink(ptr, old, new) }
+    }
+}
+
+impl<T: core::panic::RefUnwindSafe + ?Sized> core::panic::UnwindSafe for Rc<T> {}
+impl<T: core::panic::RefUnwindSafe + ?Sized> core::panic::RefUnwindSafe for Rc<T> {}

@@ -2,13 +2,15 @@ use core::fmt;
 
 use crate::sync::{Condvar, Mutex};
 
-#[derive(Debug, Clone)]
-pub struct BarrierWaitResult(bool);
+#[derive(Debug)]
+pub struct BarrierWaitResult {
+    is_leader: bool,
+}
 
 impl BarrierWaitResult {
     #[inline]
     pub fn is_leader(&self) -> bool {
-        self.0
+        self.is_leader
     }
 }
 
@@ -45,12 +47,12 @@ impl Barrier {
                 .cvar
                 .wait_while(lock, |state| local_gen == state.generation_id)
                 .unwrap();
-            BarrierWaitResult(false)
+            BarrierWaitResult { is_leader: false }
         } else {
             lock.count = 0;
             lock.generation_id = lock.generation_id.wrapping_add(1);
             self.cvar.notify_all();
-            BarrierWaitResult(true)
+            BarrierWaitResult { is_leader: true }
         }
     }
 }
@@ -58,7 +60,6 @@ impl Barrier {
 impl fmt::Debug for Barrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Barrier")
-            .field("num_threads", &self.num_threads)
-            .finish()
+            .finish_non_exhaustive()
     }
 }

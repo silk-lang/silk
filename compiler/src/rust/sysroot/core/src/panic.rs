@@ -101,6 +101,17 @@ impl<'a> Location<'a> {
         Location { file, line, col }
     }
 
+    /// The name of the file as a C string.
+    #[must_use]
+    #[inline]
+    pub const fn file_as_c_str(&self) -> &'a crate::ffi::CStr {
+        // The compiler puts a NUL after the name.
+        unsafe {
+            let name = crate::slice::from_raw_parts(self.file.as_ptr(), self.file.len() + 1);
+            crate::ffi::CStr::from_bytes_with_nul_unchecked(name)
+        }
+    }
+
     /// Returns the source location of the caller of this function.
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
@@ -255,13 +266,12 @@ pub use unwind_safe_imp::{RefUnwindSafe, UnwindSafe};
 pub use ::core::panic::{RefUnwindSafe, UnwindSafe};
 
 /// A simple wrapper around a type to assert that it is unwind safe.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Default)]
 pub struct AssertUnwindSafe<T>(pub T);
 
-impl<T: crate::hash::Hash> crate::hash::Hash for AssertUnwindSafe<T> {
-    #[inline]
-    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+impl<T> crate::convert::From<T> for AssertUnwindSafe<T> {
+    fn from(value: T) -> Self {
+        AssertUnwindSafe(value)
     }
 }
 
@@ -293,21 +303,7 @@ impl<R, F: crate::ops::FnOnce() -> R> crate::ops::FnOnce<()> for AssertUnwindSaf
 }
 
 #[cfg(silk_rustc)]
-impl<R, F: crate::ops::FnMut() -> R> crate::ops::FnMut<()> for AssertUnwindSafe<F> {
-    #[inline]
-    extern "rust-call" fn call_mut(&mut self, _args: ()) -> R {
-        (self.0)()
-    }
-}
-
 #[cfg(silk_rustc)]
-impl<R, F: crate::ops::Fn() -> R> crate::ops::Fn<()> for AssertUnwindSafe<F> {
-    #[inline]
-    extern "rust-call" fn call(&self, _args: ()) -> R {
-        (self.0)()
-    }
-}
-
 impl<T: fmt::Debug> fmt::Debug for AssertUnwindSafe<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("AssertUnwindSafe").field(&self.0).finish()

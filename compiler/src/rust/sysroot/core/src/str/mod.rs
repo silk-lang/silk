@@ -12,6 +12,15 @@ use crate::option::Option::{self, None, Some};
 use crate::result::Result::{self, Err, Ok};
 use crate::slice::SliceIndex;
 
+mod lossy;
+mod more;
+
+pub use crate::prim::ParseBoolError;
+pub use lossy::{Utf8Chunk, Utf8Chunks};
+#[allow(deprecated)]
+pub use more::LinesAny;
+pub use more::{EncodeUtf16, RMatchIndices, RMatches, RSplitTerminator};
+
 /// Errors which can occur when attempting to interpret a sequence of `u8` as a string.
 pub struct Utf8Error {
     valid_up_to: usize,
@@ -42,6 +51,7 @@ impl Clone for Utf8Error {
     }
 }
 impl Copy for Utf8Error {}
+#[automatically_derived]
 impl PartialEq for Utf8Error {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -79,7 +89,7 @@ impl fmt::Display for Utf8Error {
 impl crate::error::Error for Utf8Error {}
 
 /// Validates a byte slice as UTF-8, returning `Ok(())` or `Err(Utf8Error)`.
-pub fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+pub const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
     let mut index = 0usize;
     let len = v.len();
 
@@ -216,7 +226,7 @@ pub fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
 
 /// Converts a slice of bytes to a string slice.
 #[inline]
-pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
+pub const fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
     match run_utf8_validation(v) {
         Ok(()) => Ok(unsafe { from_utf8_unchecked(v) }),
         Err(e) => Err(e),
@@ -225,7 +235,7 @@ pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
 
 /// Converts a mutable slice of bytes to a mutable string slice.
 #[inline]
-pub fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
+pub const fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
     match run_utf8_validation(v) {
         Ok(()) => Ok(unsafe { from_utf8_unchecked_mut(v) }),
         Err(e) => Err(e),
@@ -240,7 +250,7 @@ pub const unsafe fn from_utf8_unchecked(v: &[u8]) -> &str {
 
 /// Converts a mutable slice of bytes to a mutable string slice without checking UTF-8 validity.
 #[inline(always)]
-pub unsafe fn from_utf8_unchecked_mut(v: &mut [u8]) -> &mut str {
+pub const unsafe fn from_utf8_unchecked_mut(v: &mut [u8]) -> &mut str {
     &mut *(v as *mut [u8] as *mut str)
 }
 
@@ -327,6 +337,12 @@ impl<'a> Iterator for Chars<'a> {
     type Item = char;
     #[inline]
     fn next(&mut self) -> Option<char> {
+        if let [first, rest @ ..] = self.bytes {
+            if *first < 0x80 {
+                self.bytes = rest;
+                return Some(*first as char);
+            }
+        }
         let (cp, width) = match next_code_point(self.bytes) {
             Some(v) => v,
             None => return None,
@@ -344,6 +360,12 @@ impl<'a> Iterator for Chars<'a> {
 impl<'a> DoubleEndedIterator for Chars<'a> {
     #[inline]
     fn next_back(&mut self) -> Option<char> {
+        if let [rest @ .., last] = self.bytes {
+            if *last < 0x80 {
+                self.bytes = rest;
+                return Some(*last as char);
+            }
+        }
         let (cp, width) = match next_code_point_back(self.bytes) {
             Some(v) => v,
             None => return None,
@@ -356,12 +378,14 @@ impl FusedIterator for Chars<'_> {}
 
 impl fmt::Debug for Chars<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Chars").field(&self.as_str()).finish()
+        f.write_str("Chars(")?;
+        f.debug_list().entries(self.clone()).finish()?;
+        f.write_str(")")
     }
 }
 
 /// An iterator over the `char`s of a string slice, and their positions.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CharIndices<'a> {
     front_offset: usize,
     iter: Chars<'a>,
@@ -371,6 +395,14 @@ impl<'a> CharIndices<'a> {
     #[inline]
     pub fn as_str(&self) -> &'a str {
         self.iter.as_str()
+    }
+}
+
+impl<'a> CharIndices<'a> {
+    /// The position of the next character, or the length of the string at the end.
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.front_offset
     }
 }
 
@@ -412,6 +444,12 @@ pub struct Bytes<'a> {
     iter: crate::slice::Iter<'a, u8>,
 }
 
+impl fmt::Debug for Bytes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Bytes").field(&self.iter.clone().copied()).finish()
+    }
+}
+
 impl<'a> Iterator for Bytes<'a> {
     type Item = u8;
     #[inline]
@@ -434,7 +472,7 @@ impl ExactSizeIterator for Bytes<'_> {}
 impl FusedIterator for Bytes<'_> {}
 
 // --- Pattern Searching & Splitting ---
-
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchStep {
     Match(usize, usize),
     Reject(usize, usize),
@@ -454,6 +492,9 @@ pub unsafe trait Searcher<'a> {
         }
     }
 }
+
+/// A searcher that finds the same matches from both ends.
+pub trait DoubleEndedSearcher<'a>: ReverseSearcher<'a> {}
 
 pub unsafe trait ReverseSearcher<'a>: Searcher<'a> {
     fn next_back(&mut self) -> SearchStep;
@@ -491,6 +532,7 @@ pub trait Pattern<'a>: Sized {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct CharSearcher<'a> {
     haystack: &'a str,
     finger: usize,
@@ -528,6 +570,7 @@ unsafe impl<'a> Searcher<'a> for CharSearcher<'a> {
     }
 }
 
+impl<'a> DoubleEndedSearcher<'a> for CharSearcher<'a> {}
 unsafe impl<'a> ReverseSearcher<'a> for CharSearcher<'a> {
     #[inline]
     fn next_back(&mut self) -> SearchStep {
@@ -566,6 +609,7 @@ impl<'a> Pattern<'a> for char {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct StrSearcher<'a, 'b> {
     haystack: &'a str,
     needle: &'b str,
@@ -685,6 +729,7 @@ impl<'a, 'b, 'c> Pattern<'a> for &'c &'b str {
     }
 }
 
+#[derive(Clone)]
 pub struct CharPredicateSearcher<'a, F> {
     haystack: &'a str,
     finger: usize,
@@ -719,6 +764,7 @@ unsafe impl<'a, F: FnMut(char) -> bool> Searcher<'a> for CharPredicateSearcher<'
     }
 }
 
+impl<'a, F: FnMut(char) -> bool> DoubleEndedSearcher<'a> for CharPredicateSearcher<'a, F> {}
 unsafe impl<'a, F: FnMut(char) -> bool> ReverseSearcher<'a> for CharPredicateSearcher<'a, F> {
     #[inline]
     fn next_back(&mut self) -> SearchStep {
@@ -754,6 +800,7 @@ impl<'a, F: FnMut(char) -> bool> Pattern<'a> for F {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct CharSliceSearcher<'a, 'b> {
     haystack: &'a str,
     finger: usize,
@@ -788,6 +835,7 @@ unsafe impl<'a, 'b> Searcher<'a> for CharSliceSearcher<'a, 'b> {
     }
 }
 
+impl<'a, 'b> DoubleEndedSearcher<'a> for CharSliceSearcher<'a, 'b> {}
 unsafe impl<'a, 'b> ReverseSearcher<'a> for CharSliceSearcher<'a, 'b> {
     #[inline]
     fn next_back(&mut self) -> SearchStep {
@@ -873,20 +921,20 @@ impl<'a, P: Pattern<'a>> Iterator for Split<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for Split<'a, P>
+impl<'a, P: Pattern<'a>> Split<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
-    fn next_back(&mut self) -> Option<&'a str> {
+    fn from_back(&mut self) -> Option<&'a str> {
         if self.finished {
             return None;
         }
         if !self.allow_trailing_empty {
             self.allow_trailing_empty = true;
-            let s = self.next_back();
+            let s = self.from_back();
             if let Some("") = s {
-                return self.next_back();
+                return self.from_back();
             }
             return s;
         }
@@ -909,7 +957,19 @@ where
         }
     }
 }
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for Split<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.from_back()
+    }
+}
 impl<'a, P: Pattern<'a>> FusedIterator for Split<'a, P> {}
+impl<'a, P: Pattern<'a>> FusedIterator for RSplit<'a, P> where P::Searcher: ReverseSearcher<'a> {}
+impl<'a, P: Pattern<'a>> FusedIterator for SplitN<'a, P> {}
 
 pub struct RSplit<'a, P: Pattern<'a>> {
     inner: Split<'a, P>,
@@ -922,13 +982,13 @@ where
     type Item = &'a str;
     #[inline]
     fn next(&mut self) -> Option<&'a str> {
-        self.inner.next_back()
+        self.inner.from_back()
     }
 }
 
 impl<'a, P: Pattern<'a>> DoubleEndedIterator for RSplit<'a, P>
 where
-    P::Searcher: ReverseSearcher<'a>,
+    P::Searcher: DoubleEndedSearcher<'a>,
 {
     #[inline]
     fn next_back(&mut self) -> Option<&'a str> {
@@ -989,13 +1049,23 @@ impl<'a, P: Pattern<'a>> Iterator for SplitTerminator<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitTerminator<'a, P>
+impl<'a, P: Pattern<'a>> SplitTerminator<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
+    fn from_back(&mut self) -> Option<&'a str> {
+        self.inner.from_back()
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitTerminator<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
     fn next_back(&mut self) -> Option<&'a str> {
-        self.inner.next_back()
+        self.from_back()
     }
 }
 impl<'a, P: Pattern<'a>> FusedIterator for SplitTerminator<'a, P> {}
@@ -1020,7 +1090,7 @@ where
             }
             _ => {
                 self.count -= 1;
-                self.inner.next_back()
+                self.inner.from_back()
             }
         }
     }
@@ -1050,18 +1120,18 @@ impl<'a, P: Pattern<'a>> Iterator for SplitInclusive<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitInclusive<'a, P>
+impl<'a, P: Pattern<'a>> SplitInclusive<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
-    fn next_back(&mut self) -> Option<&'a str> {
+    fn from_back(&mut self) -> Option<&'a str> {
         if self.inner.finished {
             return None;
         }
         if !self.inner.allow_trailing_empty {
             self.inner.allow_trailing_empty = true;
-            match self.next_back() {
+            match self.from_back() {
                 Some(elt) if !elt.is_empty() => return Some(elt),
                 _ => {
                     if self.inner.finished {
@@ -1086,6 +1156,16 @@ where
         }
     }
 }
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitInclusive<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.from_back()
+    }
+}
 impl<'a, P: Pattern<'a>> FusedIterator for SplitInclusive<'a, P> {}
 
 pub struct Matches<'a, P: Pattern<'a>> {
@@ -1104,17 +1184,27 @@ impl<'a, P: Pattern<'a>> Iterator for Matches<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for Matches<'a, P>
+impl<'a, P: Pattern<'a>> Matches<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
-    fn next_back(&mut self) -> Option<&'a str> {
+    fn from_back(&mut self) -> Option<&'a str> {
         let haystack = self.matcher.haystack();
         match self.matcher.next_match_back() {
             Some((a, b)) => Some(unsafe { from_utf8_unchecked(&haystack.as_bytes()[a..b]) }),
             None => None,
         }
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for Matches<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.from_back()
     }
 }
 impl<'a, P: Pattern<'a>> FusedIterator for Matches<'a, P> {}
@@ -1135,17 +1225,27 @@ impl<'a, P: Pattern<'a>> Iterator for MatchIndices<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for MatchIndices<'a, P>
+impl<'a, P: Pattern<'a>> MatchIndices<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
-    fn next_back(&mut self) -> Option<(usize, &'a str)> {
+    fn from_back(&mut self) -> Option<(usize, &'a str)> {
         let haystack = self.matcher.haystack();
         match self.matcher.next_match_back() {
             Some((a, b)) => Some((a, unsafe { from_utf8_unchecked(&haystack.as_bytes()[a..b]) })),
             None => None,
         }
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for MatchIndices<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<(usize, &'a str)> {
+        self.from_back()
     }
 }
 impl<'a, P: Pattern<'a>> FusedIterator for MatchIndices<'a, P> {}
@@ -1282,6 +1382,8 @@ impl<'a> fmt::Debug for EscapeUnicode<'a> {
     }
 }
 
+#[derive(Clone)]
+#[derive(Debug)]
 pub struct Lines<'a> {
     bytes: &'a [u8],
 }
@@ -1315,6 +1417,8 @@ impl<'a> Iterator for Lines<'a> {
 
 impl FusedIterator for Lines<'_> {}
 
+#[derive(Clone)]
+#[derive(Debug)]
 pub struct SplitWhitespace<'a> {
     s: &'a str,
 }
@@ -1340,6 +1444,8 @@ impl<'a> Iterator for SplitWhitespace<'a> {
     }
 }
 
+impl FusedIterator for SplitWhitespace<'_> {}
+
 impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
     fn next_back(&mut self) -> Option<&'a str> {
         self.s = str_trim_end(self.s);
@@ -1361,6 +1467,8 @@ impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
     }
 }
 
+#[derive(Clone)]
+#[derive(Debug)]
 pub struct SplitAsciiWhitespace<'a> {
     s: &'a str,
 }
@@ -1480,22 +1588,17 @@ pub(crate) fn str_slice_error_fail(s: &str, begin: usize, end: usize) -> ! {
 
 #[inline]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn str_split_at(s: &str, mid: usize) -> (&str, &str) {
+pub const fn str_split_at(s: &str, mid: usize) -> (&str, &str) {
     if !str_is_char_boundary(s, mid) {
         str_slice_error_fail(s, 0, mid)
     }
-    let bytes = s.as_bytes();
-    unsafe {
-        (
-            from_utf8_unchecked(&bytes[..mid]),
-            from_utf8_unchecked(&bytes[mid..]),
-        )
-    }
+    let (a, b) = s.as_bytes().split_at(mid);
+    unsafe { (from_utf8_unchecked(a), from_utf8_unchecked(b)) }
 }
 
 #[inline]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn str_split_at_mut(s: &mut str, mid: usize) -> (&mut str, &mut str) {
+pub const fn str_split_at_mut(s: &mut str, mid: usize) -> (&mut str, &mut str) {
     if !str_is_char_boundary(s, mid) {
         str_slice_error_fail(s, 0, mid)
     }
@@ -1878,9 +1981,10 @@ impl SliceIndex<str> for Range<usize> {
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
     fn index(self, slice: &str) -> &str {
+        let (start, end) = (self.start, self.end);
         match self.get(slice) {
             Some(s) => s,
-            None => str_slice_error_fail(slice, self.start, self.end),
+            None => str_slice_error_fail(slice, start, end),
         }
     }
 
@@ -2142,7 +2246,7 @@ impl str {
     }
 
     #[inline]
-    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
+    pub const unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
         &mut *(self as *mut str as *mut [u8])
     }
 
@@ -2152,7 +2256,7 @@ impl str {
     }
 
     #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+    pub const fn as_mut_ptr(&mut self) -> *mut u8 {
         unsafe { self.as_bytes_mut().as_mut_ptr() }
     }
 
@@ -2177,12 +2281,12 @@ impl str {
     }
 
     #[inline]
-    pub fn split_at(&self, mid: usize) -> (&str, &str) {
+    pub const fn split_at(&self, mid: usize) -> (&str, &str) {
         str_split_at(self, mid)
     }
 
     #[inline]
-    pub fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
+    pub const fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
         str_split_at_mut(self, mid)
     }
 
@@ -2371,7 +2475,7 @@ impl str {
     }
 
     #[inline]
-    pub fn is_ascii(&self) -> bool {
+    pub const fn is_ascii(&self) -> bool {
         let bytes = self.as_bytes();
         let mut i = 0;
         while i < bytes.len() {

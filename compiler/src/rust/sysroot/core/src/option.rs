@@ -62,7 +62,7 @@ impl<T> Option<T> {
     }
 
     #[inline]
-    pub fn as_mut(&mut self) -> Option<&mut T> {
+    pub const fn as_mut(&mut self) -> Option<&mut T> {
         match *self {
             Some(ref mut x) => Some(x),
             None => None,
@@ -78,7 +78,7 @@ impl<T> Option<T> {
     }
 
     #[inline]
-    pub fn as_pin_mut(self: Pin<&mut Self>) -> Option<Pin<&mut T>> {
+    pub const fn as_pin_mut(self: Pin<&mut Self>) -> Option<Pin<&mut T>> {
         unsafe {
             match Pin::get_unchecked_mut(self).as_mut() {
                 Some(x) => Some(Pin::new_unchecked(x)),
@@ -96,16 +96,25 @@ impl<T> Option<T> {
     }
 
     #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
+    pub const fn as_mut_slice(&mut self) -> &mut [T] {
         match *self {
             Some(ref mut x) => crate::slice::from_mut(x),
             None => &mut [],
         }
     }
 
+    /// Applies `f` to the contained value, or returns the default of `U`.
+    #[inline]
+    pub fn map_or_default<U: crate::default::Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Some(x) => f(x),
+            None => U::default(),
+        }
+    }
+
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn expect(self, msg: &str) -> T {
+    pub const fn expect(self, msg: &str) -> T {
         match self {
             Some(val) => val,
             None => expect_failed(msg),
@@ -114,7 +123,7 @@ impl<T> Option<T> {
 
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn unwrap(self) -> T {
+    pub const fn unwrap(self) -> T {
         match self {
             Some(val) => val,
             None => crate::panicking::panic("called `Option::unwrap()` on a `None` value"),
@@ -149,7 +158,7 @@ impl<T> Option<T> {
     }
 
     #[inline]
-    pub unsafe fn unwrap_unchecked(self) -> T {
+    pub const unsafe fn unwrap_unchecked(self) -> T {
         match self {
             Some(val) => val,
             None => hint::unreachable_unchecked(),
@@ -337,7 +346,7 @@ impl<T> Option<T> {
     }
 
     #[inline]
-    pub fn take(&mut self) -> Option<T> {
+    pub const fn take(&mut self) -> Option<T> {
         mem::take(self)
     }
 
@@ -355,7 +364,7 @@ impl<T> Option<T> {
     }
 
     #[inline]
-    pub fn replace(&mut self, value: T) -> Option<T> {
+    pub const fn replace(&mut self, value: T) -> Option<T> {
         mem::replace(self, Some(value))
     }
 
@@ -439,7 +448,7 @@ impl<T> Option<&mut T> {
 
 impl<T, E> Option<Result<T, E>> {
     #[inline]
-    pub fn transpose(self) -> Result<Option<T>, E> {
+    pub const fn transpose(self) -> Result<Option<T>, E> {
         match self {
             Some(Ok(x)) => Ok(Some(x)),
             Some(Err(e)) => Err(e),
@@ -450,7 +459,7 @@ impl<T, E> Option<Result<T, E>> {
 
 impl<T> Option<Option<T>> {
     #[inline]
-    pub fn flatten(self) -> Option<T> {
+    pub const fn flatten(self) -> Option<T> {
         match self {
             Some(inner) => inner,
             None => None,
@@ -492,6 +501,7 @@ impl<T> Default for Option<T> {
     }
 }
 
+#[automatically_derived]
 impl<T: PartialEq> PartialEq for Option<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -532,12 +542,9 @@ impl<T: Ord> Ord for Option<T> {
 impl<T: Hash> Hash for Option<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            Some(x) => {
-                1u8.hash(state);
-                x.hash(state);
-            }
-            None => 0u8.hash(state),
+        crate::mem::discriminant(self).hash(state);
+        if let Some(x) = self {
+            x.hash(state);
         }
     }
 }
@@ -577,7 +584,6 @@ impl<T> FromResidual for Option<T> {
     fn from_residual(residual: Option<Infallible>) -> Self {
         match residual {
             None => None,
-            Some(inf) => match inf {},
         }
     }
 }
@@ -602,7 +608,7 @@ impl<T> Try for Option<T> {
 
 // --- Iterators over Option ---
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Item<A> {
     opt: Option<A>,
 }
@@ -633,6 +639,7 @@ impl<A> ExactSizeIterator for Item<A> {}
 impl<A> FusedIterator for Item<A> {}
 
 /// An iterator over a reference to the `Some` variant of an `Option`.
+#[derive(Debug)]
 pub struct Iter<'a, A: 'a> {
     inner: Item<&'a A>,
 }
@@ -670,6 +677,7 @@ impl<'a, A> ExactSizeIterator for Iter<'a, A> {}
 impl<'a, A> FusedIterator for Iter<'a, A> {}
 
 /// An iterator over a mutable reference to the `Some` variant of an `Option`.
+#[derive(Debug)]
 pub struct IterMut<'a, A: 'a> {
     inner: Item<&'a mut A>,
 }
@@ -696,6 +704,7 @@ impl<'a, A> ExactSizeIterator for IterMut<'a, A> {}
 impl<'a, A> FusedIterator for IterMut<'a, A> {}
 
 /// An iterator over the value in the `Some` variant of an `Option`.
+#[derive(Debug)]
 pub struct IntoIter<A> {
     inner: Item<A>,
 }

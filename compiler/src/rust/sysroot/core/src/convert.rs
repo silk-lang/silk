@@ -167,57 +167,70 @@ impl<T, const N: usize> AsMut<[T]> for [T; N] {
 }
 
 /// The error type for errors that can never happen.
-pub enum Infallible {}
+pub type Infallible = !;
 
-impl Clone for Infallible {
-    #[inline]
-    fn clone(&self) -> Self {
-        match *self {}
-    }
-}
-
-impl Copy for Infallible {}
-
-impl PartialEq for Infallible {
+impl PartialEq for ! {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
-        match *self {}
+        *self
     }
 }
 
-impl Eq for Infallible {}
+impl Eq for ! {}
 
-impl PartialOrd for Infallible {
+impl PartialOrd for ! {
     #[inline]
     fn partial_cmp(&self, _other: &Self) -> crate::cmp::CmpOption<Ordering> {
-        match *self {}
+        *self
     }
 }
 
-impl Ord for Infallible {
+impl Ord for ! {
     #[inline]
     fn cmp(&self, _other: &Self) -> Ordering {
-        match *self {}
+        *self
     }
 }
 
-impl Hash for Infallible {
+impl Hash for ! {
     #[inline]
     fn hash<H: Hasher>(&self, _state: &mut H) {
-        match *self {}
+        *self
     }
 }
 
-impl fmt::Debug for Infallible {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {}
+impl crate::error::Error for ! {}
+
+/// The integer types that a float converts to with `to_int_unchecked`.
+pub trait FloatToInt<Int>: Sized {
+    #[doc(hidden)]
+    unsafe fn to_int_unchecked(self) -> Int;
+}
+
+macro_rules! impl_float_to_int {
+    ($($float:ty => $($int:ty)*;)*) => {$($(
+        impl FloatToInt<$int> for $float {
+            #[inline]
+            unsafe fn to_int_unchecked(self) -> $int {
+                self as $int
+            }
+        }
+    )*)*};
+}
+
+impl_float_to_int! {
+    f32 => u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize;
+    f64 => u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize;
+}
+
+impl<T: ?Sized> AsRef<T> for ! {
+    fn as_ref(&self) -> &T {
+        *self
     }
 }
 
-impl fmt::Display for Infallible {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {}
+impl<T: ?Sized> AsMut<T> for ! {
+    fn as_mut(&mut self) -> &mut T {
+        *self
     }
 }
-
-impl crate::error::Error for Infallible {}

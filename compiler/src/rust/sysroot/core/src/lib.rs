@@ -22,6 +22,56 @@ macro_rules! try_res {
     };
 }
 
+/// The operator `?` before it had a syntax of its own.
+#[cfg(silk_rustc)]
+#[macro_export]
+#[deprecated(since = "1.39.0", note = "use the `?` operator instead")]
+macro_rules! r#try {
+    ($expr:expr $(,)?) => {
+        match $expr {
+            $crate::result::Result::Ok(val) => val,
+            $crate::result::Result::Err(err) => {
+                return $crate::result::Result::Err($crate::convert::From::from(err));
+            }
+        }
+    };
+}
+
+#[cfg(silk_rustc)]
+pub macro assert_matches {
+    ($left:expr, $(|)? $( $pattern:pat_param )|+ $( if $guard: expr )? $(,)?) => {
+        match $left {
+            $( $pattern )|+ $( if $guard )? => {}
+            ref left_val => {
+                $crate::panicking::assert_matches_failed(
+                    left_val,
+                    $crate::stringify!($($pattern)|+ $(if $guard)?),
+                    $crate::option::Option::None
+                );
+            }
+        }
+    },
+    ($left:expr, $(|)? $( $pattern:pat_param )|+ $( if $guard: expr )?, $($arg:tt)+) => {
+        match $left {
+            $( $pattern )|+ $( if $guard )? => {}
+            ref left_val => {
+                $crate::panicking::assert_matches_failed(
+                    left_val,
+                    $crate::stringify!($($pattern)|+ $(if $guard)?),
+                    $crate::option::Option::Some($crate::format_args!($($arg)+))
+                );
+            }
+        }
+    },
+}
+
+#[cfg(silk_rustc)]
+pub macro debug_assert_matches($($arg:tt)*) {
+    if $crate::cfg!(debug_assertions) {
+        $crate::assert_matches!($($arg)*);
+    }
+}
+
 pub mod alloc;
 pub mod any;
 pub mod arch;
@@ -45,6 +95,7 @@ pub mod intrinsics;
 pub mod iter;
 pub mod marker;
 pub mod mem;
+pub mod net;
 pub mod num;
 pub mod ops;
 pub mod option;
@@ -53,7 +104,9 @@ pub mod panicking;
 pub mod pin;
 pub mod prelude;
 pub mod prim;
+pub mod primitive;
 pub mod ptr;
+pub mod range;
 pub mod result;
 pub mod slice;
 pub mod str;

@@ -1,0 +1,1117 @@
+//! Usefulness of patterns: exhaustiveness and reachability of `match` arms and `let` patterns.
+//! Follows rustc's `rustc_pattern_analysis`: a matrix of patterns, one row per arm plus an implied
+//! wildcard row, is specialized by each constructor of its first column until no column is left.
+import rust.ast as ast
+import rust.metadata as meta
+import rust.resolve { ResMap }
+import rust.span { IdentInterner }
+import rust.traits as traits
+import rust.traits { InferTable, TraitEnv, TraitSolver }
+import rust.types {
+  ConstValKind,
+  DefId,
+  GenericArgKind,
+  GenericArgs,
+  IntTy,
+  NO_TY,
+  TY_FLAG_PARAM,
+  TY_FLAG_PROJECTION,
+  TyId,
+  TyKind,
+  TypeArena,
+  UintTy,
+}
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.slice as slice
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { Ordering }
+import std.num { f64FromBits }
+import std.text as text
+
+/// Index of a pattern in a [`PatArena`].
+pub type PatIdx = u32
+
+/// The wildcard pattern of every [`PatArena`].
+pub const WILD: PatIdx = 0u32
+
+const NO_LEN: u64 = ~0u64
+/// More witnesses than this are of no use in a message.
+const MAX_WITNESSES: usize = 64usize
+
+pub enum CtorKind : u8 {
+  Wild,
+  Or,
+  Struct,
+  /// A reference, or a box pattern's box.
+  Ref,
+  Union,
+  Variant,
+  Bool,
+  Int,
+  Float,
+  Str,
+  Slice,
+  /// A constant that is not matched by structure. It covers only itself.
+  Opaque,
+  /// The empty type's lack of constructors.
+  Never,
+  /// All constructors that no row of the column mentions.
+  Missing,
+  /// Values that cannot be listed.
+  NonExhaustive,
+  /// A field that is empty but private: only a wildcard can match it.
+  PrivateEmpty,
+}
+
+/// A boundary between integer values, ordered by `(kind, hi, lo)`.
+pub struct Bound {
+  /// 0 below all values, 1 before the value, 2 after `u128::MAX`, 3 above all values.
+  pub kind: u8,
+  pub hi: u64,
+  pub lo: u64,
+}
+
+pub fn boundLess(a: Bound, b: Bound) -> bool {
+  if (a.kind != b.kind) { return a.kind < b.kind }
+  if (a.kind != 1u8) { return false }
+  if (a.hi != b.hi) { return a.hi < b.hi }
+  return a.lo < b.lo
+}
+
+fn boundEq(a: Bound, b: Bound) -> bool {
+  return !boundLess(a, b) && !boundLess(b, a)
+}
+
+/// The boundary before an integer, given sign extended to 128 bits. Signed values are offset so
+/// that their order is the unsigned one.
+pub fn boundOf(lo: u64, hi: u64, isSigned: bool) -> Bound {
+  return Bound { .kind = 1u8, .hi = isSigned ? (hi ^ 0x8000000000000000u64) : hi, .lo = lo }
+}
+
+/// The boundary after the value that `b` precedes.
+pub fn boundAfter(b: Bound) -> Bound {
+  if (b.kind != 1u8) { return b }
+  if (b.lo != ~0u64) { return Bound { .kind = 1u8, .hi = b.hi, .lo = b.lo + 1u64 } }
+  if (b.hi != ~0u64) { return Bound { .kind = 1u8, .hi = b.hi + 1u64, .lo = 0u64 } }
+  return Bound { .kind = 2u8, .hi = 0u64, .lo = 0u64 }
+}
+
+const BELOW_ALL: Bound = Bound { .kind = 0u8, .hi = 0u64, .lo = 0u64 }
+const ABOVE_ALL: Bound = Bound { .kind = 3u8, .hi = 0u64, .lo = 0u64 }
+
+/// A half-open range of integer or char values.
+pub struct IntRange {
+  pub lo: Bound,
+  pub hi: Bound,
+}
+
+pub struct Ctor {
+  pub kind: CtorKind,
+  /// The variant, the bool, the string (index in `PatArena.strs`) or the opaque constant.
+  pub idx: u32,
+  /// `Int`: a half-open range. `Float`: inclusive, with the values' bits in `lo`.
+  pub range: IntRange,
+  /// `Slice`: its length (`NO_LEN` when variable), its elements before and after the rest, and the
+  /// length of the array type.
+  pub len: u64,
+  pub pre: u32,
+  pub suf: u32,
+  pub arrLen: u64,
+}
+
+impl Ctor {
+  pub fn of(kind: CtorKind) -> Ctor {
+    return Ctor {
+      .kind = kind, .idx = 0u32, .range = IntRange { .lo = BELOW_ALL, .hi = BELOW_ALL },
+      .len = NO_LEN, .pre = 0u32, .suf = 0u32, .arrLen = NO_LEN,
+    }
+  }
+
+  pub fn indexed(kind: CtorKind, idx: u32) -> Ctor {
+    var c = Ctor.of(kind)
+    c.idx = idx
+    return c
+  }
+
+  pub fn ofRange(lo: Bound, hi: Bound) -> Ctor {
+    var c = Ctor.of(CtorKind.Int)
+    c.range = IntRange { .lo = lo, .hi = hi }
+    return c
+  }
+
+  /// A float range of the values with the bits `lo` and `hi` (as f64).
+  pub fn ofFloats(lo: u64, hi: u64) -> Ctor {
+    var c = Ctor.of(CtorKind.Float)
+    c.range = IntRange {
+      .lo = Bound { .kind = 1u8, .hi = 0u64, .lo = lo }, .hi = Bound { .kind = 1u8, .hi = 0u64, .lo = hi }
+    }
+    return c
+  }
+
+  /// A slice pattern with `pre` elements before and `suf` after a `..` (`hasRest`), for an array
+  /// type of `arrLen` elements or a slice (`arrLen` is `NO_LEN`).
+  fn ofSlice(pre: u32, suf: u32, hasRest: bool, arrLen: u64) -> Ctor {
+    var c = Ctor.of(CtorKind.Slice)
+    c.arrLen = arrLen
+    c.pre = pre
+    c.suf = suf
+    const n = @cast<u64>(pre) + @cast<u64>(suf)
+    if (!hasRest || n == arrLen) {
+      c.len = n
+    }
+    return c
+  }
+
+  fn sliceArity(self: &Self) -> u64 {
+    return (self.len != NO_LEN) ? self.len : (@cast<u64>(self.pre) + @cast<u64>(self.suf))
+  }
+}
+
+pub struct Pat {
+  pub ctor: Ctor,
+  pub ty: TyId,
+  /// Its fields in `PatArena.fields`, or its alternatives when it is an or-pattern.
+  pub fieldsStart: u32,
+  pub fieldsLen: u32,
+  pub astPat: ast.PatId,
+  /// For an alternative of an or-pattern: 1 when no value reaches it so far, 2 when one does.
+  pub branchUse: u8,
+}
+
+/// The patterns of one body.
+pub owned struct PatArena {
+  pub pats: Vec<Pat>,
+  pub fields: Vec<PatIdx>,
+  pub strs: Vec<ByteBuf>,
+  pub opaques: u32,
+}
+
+impl PatArena {
+  pub fn new(a: AllocRef) -> Result<PatArena, AllocError> {
+    var pats = Vec<Pat>.new(a)
+    try pats.push(Pat {
+      .ctor = Ctor.of(CtorKind.Wild), .ty = NO_TY, .fieldsStart = 0u32, .fieldsLen = 0u32, .astPat = ast.NO_ID,
+      .branchUse = 0u8,
+    })
+    return .Ok(PatArena {
+      .pats = pats, .fields = Vec<PatIdx>.new(a), .strs = Vec<ByteBuf>.new(a), .opaques = 0u32
+    })
+  }
+
+  pub fn add(self: &mut Self, ctor: Ctor, ty: TyId, fields: &[PatIdx], astPat: ast.PatId) -> Result<PatIdx, AllocError> {
+    const start = @cast<u32>(self.fields.len())
+    try self.fields.pushSlice(fields)
+    try self.pats.push(Pat {
+      .ctor = ctor, .ty = ty, .fieldsStart = start, .fieldsLen = @cast<u32>(fields.len), .astPat = astPat, .branchUse = 0u8,
+    })
+    return .Ok(@cast<u32>(self.pats.len()) - 1u32)
+  }
+
+  /// A slice pattern; `arrLen` is the length of the array type, if it is one of a known length.
+  pub fn addSlice(
+    self: &mut Self,
+    fields: &[PatIdx],
+    pre: usize,
+    hasRest: bool,
+    arrLen: Option<u64>,
+    ty: TyId,
+    astPat: ast.PatId,
+  ) -> Result<PatIdx, AllocError> {
+    const n = match arrLen {
+      .Some(l) => l,
+      .None => NO_LEN,
+    }
+    return self.add(Ctor.ofSlice(@cast<u32>(pre), @cast<u32>(fields.len - pre), hasRest, n), ty, fields, astPat)
+  }
+
+  pub fn addStr(self: &mut Self, a: AllocRef, bytes: &[u8], ty: TyId, astPat: ast.PatId) -> Result<PatIdx, AllocError> {
+    try self.strs.push(try ByteBuf.fromSlice(a, bytes))
+    const none: [0]PatIdx = {}
+    return self.add(Ctor.indexed(CtorKind.Str, @cast<u32>(self.strs.len()) - 1u32), ty, none[0..0], astPat)
+  }
+
+  pub fn addOpaque(self: &mut Self, ty: TyId, astPat: ast.PatId) -> Result<PatIdx, AllocError> {
+    self.opaques += 1u32
+    const none: [0]PatIdx = {}
+    return self.add(Ctor.indexed(CtorKind.Opaque, self.opaques), ty, none[0..0], astPat)
+  }
+
+  fn get(self: &Self, p: PatIdx) -> Pat {
+    return self.pats.asSlice()[@cast<usize>(p)]
+  }
+
+  pub fn fieldsOf(self: &Self, p: PatIdx) -> &[PatIdx] {
+    const n = self.get(p)
+    const lo = @cast<usize>(n.fieldsStart)
+    return self.fields.asSlice()[lo..(lo + @cast<usize>(n.fieldsLen))]
+  }
+
+  /// Collects the or-pattern alternatives below `p` that no value reaches.
+  pub fn collectUnreached(self: &Self, p: PatIdx, out: &mut Vec<ast.PatId>) -> Result<bool, AllocError> {
+    const n = self.get(p)
+    if (n.branchUse == 1u8) {
+      try out.push(n.astPat)
+      return .Ok(true)
+    }
+    const fs = self.fieldsOf(p)
+    for (var i: usize = 0; i < fs.len; i++) {
+      _ = try self.collectUnreached(fs[i], out)
+    }
+    return .Ok(true)
+  }
+}
+
+/// What the analysis reads and extends. Types of fields are instantiated on demand.
+pub struct PatCx<'a> {
+  pub a: AllocRef,
+  pub arena: &'a mut PatArena,
+  pub env: &'a TraitEnv,
+  pub types: &'a mut TypeArena,
+  pub solver: &'a mut TraitSolver,
+  pub infer: &'a mut InferTable,
+  pub paramEnvId: u32,
+  pub resMap: &'a ResMap,
+  /// The body that holds the patterns, for the visibility of fields.
+  pub fromDef: DefId,
+  pub isVisible: *fn(&ResMap, DefId, DefId) -> bool,
+  pub emptyMemo: &'a mut HashMap<TyId, bool>,
+  /// Set when a type was not known well enough to decide.
+  pub undecided: bool,
+}
+
+/// One arm: its pattern and whether a guard may still reject it.
+pub struct ArmRow {
+  pub pat: PatIdx,
+  pub guarded: bool,
+}
+
+owned struct Row {
+  pats: Vec<PatIdx>,
+  relevant: bool,
+  guarded: bool,
+  useful: bool,
+  isBranch: bool,
+  parent: u32,
+}
+
+/// The place that a column matches.
+struct Place {
+  ty: TyId,
+  /// Empty, but private to another module, so that it must be treated like any other type.
+  privateEmpty: bool,
+  /// Whether the place is known to hold a valid value; a place behind a reference may not.
+  valid: bool,
+  isScrutinee: bool,
+}
+
+owned struct Matrix {
+  rows: Vec<Row>,
+  places: Vec<Place>,
+  /// Whether the implied last row, all wildcards, may still give a witness worth reporting.
+  wildRelevant: bool,
+}
+
+/// An uncovered value, printed; the last string belongs to the first column.
+owned struct Witness {
+  cols: Vec<ByteBuf>,
+}
+
+owned struct Split {
+  /// The constructors to specialize with, `Missing` standing for all that are not mentioned.
+  ctors: Vec<Ctor>,
+  /// The missing constructors to report.
+  missing: Vec<Ctor>,
+}
+
+/// The type of field `idx` of the struct, union or variant, instantiated for `ty`.
+fn adtFieldTy(cx: &mut PatCx, raw: TyId, args: GenericArgs) -> Result<TyId, AllocError> {
+  if ((cx.types.tyFlags(raw) & (TY_FLAG_PARAM | TY_FLAG_PROJECTION)) == 0u8) { return .Ok(raw) }
+  const sub = try traits.substTy(cx.a, cx.types, raw, args)
+  return cx.solver.normalizeTy(cx.env, cx.types, cx.infer, cx.paramEnvId, sub)
+}
+
+fn fieldVisible(cx: &PatCx, f: &traits.FieldInfo) -> bool {
+  if (f.defId.krate != 0u32) { return f.vis.kind == meta.MetaVisKind.Public }
+  return cx.isVisible(cx.resMap, f.defId, cx.fromDef)
+}
+
+/// Whether `ty` is known to have no values, as seen from the body: a private field elsewhere hides
+/// that its struct is empty.
+fn isEmptyTy(cx: &mut PatCx, ty: TyId, depth: u32) -> Result<bool, AllocError>
+
+fn allFieldsInhabited(cx: &mut PatCx, fields: &[traits.FieldInfo], args: GenericArgs, isEnum: bool, depth: u32) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < fields.len; i++) {
+    const fty = try adtFieldTy(cx, fields[i].ty, args)
+    if (!(try isEmptyTy(cx, fty, depth + 1u32))) { continue }
+    if (isEnum || fieldVisible(cx, &fields[i])) { return .Ok(false) }
+  }
+  return .Ok(true)
+}
+
+fn variantIsEmpty(cx: &mut PatCx, defId: DefId, args: GenericArgs, vi: usize, depth: u32) -> Result<bool, AllocError> {
+  const env = cx.env
+  if let .Some(adt) = env.getAdt(defId) {
+    return .Ok(!(try allFieldsInhabited(cx, adt.variants.asSlice()[vi].fields.asSlice(), args, true, depth)))
+  }
+  return .Ok(false)
+}
+
+fn computeEmptyTy(cx: &mut PatCx, ty: TyId, depth: u32) -> Result<bool, AllocError> {
+  const n = *cx.types.node(ty)
+  match n.kind {
+    TyKind.Never => { return .Ok(true) },
+    TyKind.Tuple => {
+      const elems = try Vec<TyId>.fromSlice(cx.a, cx.types.tyListSlice(n.tyList))
+      for (var i: usize = 0; i < elems.len(); i++) {
+        if (try isEmptyTy(cx, elems.asSlice()[i], depth + 1u32)) { return .Ok(true) }
+      }
+      return .Ok(false)
+    },
+    TyKind.Array => {
+      if (n.constVal.kind != ConstValKind.Uint || (n.constVal.lo == 0u64 && n.constVal.hi == 0u64)) { return .Ok(false) }
+      return isEmptyTy(cx, n.inner, depth + 1u32)
+    },
+    TyKind.Adt => {
+      const env = cx.env
+      if let .Some(adt) = env.getAdt(n.defId) {
+        if (adt.adtKind == meta.AdtKind.Union) { return .Ok(false) }
+        if (n.defId.krate != 0u32 && adt.isNonExhaustive) { return .Ok(false) }
+        if (adt.adtKind == meta.AdtKind.Struct) {
+          return .Ok(!(try allFieldsInhabited(cx, adt.fields.asSlice(), n.args, false, depth)))
+        }
+        for (var vi: usize = 0; vi < adt.variants.len(); vi++) {
+          if (!(try variantIsEmpty(cx, n.defId, n.args, vi, depth))) { return .Ok(false) }
+        }
+        return .Ok(true)
+      }
+      return .Ok(false)
+    },
+    _ => { return .Ok(false) },
+  }
+}
+
+fn isEmptyTy(cx: &mut PatCx, ty: TyId, depth: u32) -> Result<bool, AllocError> {
+  if (ty == NO_TY || depth > 32u32) { return .Ok(false) }
+  const k = cx.types.node(ty).kind
+  if (k != TyKind.Never && k != TyKind.Tuple && k != TyKind.Array && k != TyKind.Adt) { return .Ok(false) }
+  if let .Some(e) = cx.emptyMemo.get(&ty) { return .Ok(*e) }
+  // A type met again below itself is behind a pointer, or an error.
+  _ = try cx.emptyMemo.insert(ty, false)
+  const e = try computeEmptyTy(cx, ty, depth)
+  _ = try cx.emptyMemo.insert(ty, e)
+  return .Ok(e)
+}
+
+/// Whether every value of constructor `a` is one of `b`, for two constructors of one column.
+fn isCoveredBy(cx: &PatCx, a: &Ctor, b: &Ctor) -> bool {
+  if (b.kind == CtorKind.Wild) { return true }
+  if (a.kind != b.kind) { return false }
+  return match a.kind {
+    CtorKind.Struct | CtorKind.Ref | CtorKind.Union | CtorKind.Never => true,
+    CtorKind.Variant | CtorKind.Bool | CtorKind.Opaque => a.idx == b.idx,
+    CtorKind.Int => !boundLess(a.range.lo, b.range.lo) && !boundLess(b.range.hi, a.range.hi),
+    CtorKind.Float => f64FromBits(b.range.lo.lo) <= f64FromBits(a.range.lo.lo)
+    && f64FromBits(a.range.hi.lo) <= f64FromBits(b.range.hi.lo),
+    CtorKind.Str => text.eq(cx.arena.strs.asSlice()[@cast<usize>(a.idx)].asBytes(), cx.arena.strs.asSlice()[@cast<usize>(b.idx)].asBytes()),
+    CtorKind.Slice => (b.len != NO_LEN)
+    ? (b.len == a.sliceArity())
+    : (@cast<u64>(b.pre) + @cast<u64>(b.suf) <= a.sliceArity()),
+    _ => false,
+  }
+}
+
+/// The places of the fields of constructor `c` in a place of type `ty`.
+fn ctorPlaces(cx: &mut PatCx, c: &Ctor, place: Place) -> Result<Vec<Place>, AllocError> {
+  var out = Vec<Place>.new(cx.a)
+  if (place.ty == NO_TY) { return .Ok(out) }
+  const n = *cx.types.node(place.ty)
+  var sub = Place { .ty = NO_TY, .privateEmpty = false, .valid = place.valid, .isScrutinee = false }
+  match c.kind {
+    CtorKind.Ref => {
+      sub.valid = false
+      sub.ty = n.inner
+      if (n.kind == TyKind.Adt) {
+        const ga = cx.types.genericArgsSlice(n.args)
+        sub.ty = (ga.len > 0usize && ga[0].kind == GenericArgKind.TypeArg) ? ga[0].ty : NO_TY
+        sub.valid = place.valid
+      }
+      _ = try out.push(sub)
+    },
+    CtorKind.Slice => {
+      sub.ty = n.inner
+      const arity = c.sliceArity()
+      for (var i: u64 = 0u64; i < arity; i++) { try out.push(sub) }
+    },
+    CtorKind.Struct | CtorKind.Union | CtorKind.Variant => {
+      if (n.kind == TyKind.Tuple) {
+        const elems = cx.types.tyListSlice(n.tyList)
+        for (var i: usize = 0; i < elems.len; i++) {
+          sub.ty = elems[i]
+          try out.push(sub)
+        }
+        return .Ok(out)
+      }
+      if (c.kind == CtorKind.Union) { sub.valid = false }
+      const env = cx.env
+      if let .Some(adt) = env.getAdt(n.defId) {
+        const isVar = c.kind == CtorKind.Variant
+        const fs = isVar ? adt.variants.asSlice()[@cast<usize>(c.idx)].fields.asSlice() : adt.fields.asSlice()
+        for (var i: usize = 0; i < fs.len; i++) {
+          sub.ty = try adtFieldTy(cx, fs[i].ty, n.args)
+          sub.privateEmpty = !isVar && !fieldVisible(cx, &fs[i]) && try isEmptyTy(cx, sub.ty, 0u32)
+          try out.push(sub)
+        }
+      }
+    },
+    _ => {},
+  }
+  return .Ok(out)
+}
+
+/// The values of an integer or char type, as up to two ranges.
+fn intDomain(types: &TypeArena, ty: TyId, out: &mut [2]IntRange) -> usize {
+  const n = types.node(ty)
+  if (n.kind == TyKind.Char) {
+    out[0] = IntRange { .lo = boundOf(0u64, 0u64, false), .hi = boundOf(0xD800u64, 0u64, false) }
+    out[1] = IntRange { .lo = boundOf(0xE000u64, 0u64, false), .hi = boundOf(0x110000u64, 0u64, false) }
+    return 2usize
+  }
+  if (n.kind == TyKind.Uint) {
+    // The largest value of `usize` depends on the target, so only an open range covers it.
+    out[0] = IntRange {
+      .lo = boundOf(0u64, 0u64, false),
+      .hi = match n.uintTy {
+        UintTy.U8 => boundOf(1u64 << 8u64, 0u64, false),
+        UintTy.U16 => boundOf(1u64 << 16u64, 0u64, false),
+        UintTy.U32 => boundOf(1u64 << 32u64, 0u64, false),
+        UintTy.U64 => boundOf(0u64, 1u64, false),
+        UintTy.U128 => boundAfter(boundOf(~0u64, ~0u64, false)),
+        UintTy.Usize => ABOVE_ALL,
+      },
+    }
+    return 1usize
+  }
+  if (n.kind == TyKind.Int) {
+    if (n.intTy == IntTy.Isize) {
+      out[0] = IntRange { .lo = BELOW_ALL, .hi = ABOVE_ALL }
+    } else if (n.intTy == IntTy.I128) {
+      out[0] = IntRange {
+        .lo = boundOf(0u64, 0x8000000000000000u64, true), .hi = boundAfter(boundOf(~0u64, 0x7FFFFFFFFFFFFFFFu64, true))
+      }
+    } else {
+      const half = 1u64 << (@cast<u64>(n.intTy.bitWidth(64u32)) - 1u64)
+      out[0] = IntRange { .lo = boundOf(~half + 1u64, ~0u64, true), .hi = boundOf(half, 0u64, true) }
+    }
+    return 1usize
+  }
+  return 0usize
+}
+
+struct Edge {
+  at: Bound,
+  delta: i32,
+}
+
+fn cmpEdge(a: &Edge, b: &Edge) -> Ordering {
+  if (boundLess(a.at, b.at)) { return Ordering.Less }
+  return boundLess(b.at, a.at) ? Ordering.Greater : Ordering.Equal
+}
+
+/// Cuts `dom` at the ends of the ranges in `seen`: the parts that some range covers go to
+/// `present`, the others to `missing`.
+fn splitRange(a: AllocRef, dom: IntRange, seen: &[Ctor], present: &mut Vec<Ctor>, missing: &mut Vec<Ctor>) -> Result<bool, AllocError> {
+  var edges = Vec<Edge>.new(a)
+  for (var i: usize = 0; i < seen.len; i++) {
+    if (seen[i].kind != CtorKind.Int) { continue }
+    const r = seen[i].range
+    const lo = boundLess(r.lo, dom.lo) ? dom.lo : r.lo
+    const hi = boundLess(dom.hi, r.hi) ? dom.hi : r.hi
+    if (!boundLess(lo, hi)) { continue }
+    try edges.push(Edge { .at = lo, .delta = 1i32 })
+    try edges.push(Edge { .at = hi, .delta = -1i32 })
+  }
+  slice.sortBy<Edge>(edges.asMutSlice(), cmpEdge)
+  var cur = dom.lo
+  var open: i32 = 0i32
+  const es = edges.asSlice()
+  for (var i: usize = 0; i <= es.len; i++) {
+    const at = (i < es.len) ? es[i].at : dom.hi
+    if (boundLess(cur, at)) {
+      const part = Ctor.ofRange(cur, at)
+      if (open > 0i32) { try present.push(part) } else { try missing.push(part) }
+      cur = at
+    }
+    if (i < es.len) { open += es[i].delta }
+  }
+  return .Ok(true)
+}
+
+/// Splits the slices of a column by length: one constructor for each length that a row tells
+/// apart and one for all longer slices.
+fn splitSlices(cx: &PatCx, arrLen: u64, elemEmpty: bool, seen: &[Ctor], present: &mut Vec<Ctor>, missing: &mut Vec<Ctor>, missingEmpty: &mut Vec<Ctor>) -> Result<bool, AllocError> {
+  _ = cx
+  var maxPre: u64 = 0u64
+  var maxSuf: u64 = 0u64
+  // One more than the longest fixed length; at least 1, as the empty slice is apart from the others.
+  var fixedBound: u64 = 1u64
+  var minVar: u64 = NO_LEN
+  for (var i: usize = 0; i < seen.len; i++) {
+    const s = &seen[i]
+    if (s.kind != CtorKind.Slice) { continue }
+    if (s.len != NO_LEN) {
+      if (s.len + 1u64 > fixedBound) { fixedBound = s.len + 1u64 }
+      continue
+    }
+    if (@cast<u64>(s.pre) > maxPre) { maxPre = @cast<u64>(s.pre) }
+    if (@cast<u64>(s.suf) > maxSuf) { maxSuf = @cast<u64>(s.suf) }
+    const m = @cast<u64>(s.pre) + @cast<u64>(s.suf)
+    if (m < minVar) { minVar = m }
+  }
+  if (fixedBound > maxPre + maxSuf) { maxPre = fixedBound - maxSuf }
+  var longest = Ctor.of(CtorKind.Slice)
+  longest.arrLen = arrLen
+  longest.pre = @cast<u32>(maxPre)
+  longest.suf = @cast<u32>(maxSuf)
+  if (arrLen != NO_LEN && maxPre + maxSuf >= arrLen) {
+    longest.len = arrLen
+    longest.pre = @cast<u32>(arrLen)
+    longest.suf = 0u32
+  }
+  const first: u64 = (arrLen != NO_LEN) ? longest.sliceArity() : 0u64
+  for (var l: u64 = first; l <= longest.sliceArity(); l++) {
+    var c = longest
+    if (l < longest.sliceArity()) {
+      c = Ctor.ofSlice(@cast<u32>(l), 0u32, false, arrLen)
+    }
+    var isSeen = minVar <= l
+    for (var i: usize = 0; i < seen.len && !isSeen; i++) {
+      isSeen = seen[i].kind == CtorKind.Slice && seen[i].len == l
+    }
+    if (isSeen) {
+      try present.push(c)
+    } else if (elemEmpty && l != 0u64) {
+      try missingEmpty.push(c)
+    } else {
+      try missing.push(c)
+    }
+  }
+  return .Ok(true)
+}
+
+/// Splits the constructors of a column into those that rows mention and those that none does.
+fn splitColumn(cx: &mut PatCx, place: Place, heads: &[Ctor]) -> Result<Split, AllocError> {
+  const a = cx.a
+  var present = Vec<Ctor>.new(a)
+  var missing = Vec<Ctor>.new(a)
+  var missingEmpty = Vec<Ctor>.new(a)
+  if (place.privateEmpty) {
+    try present.push(Ctor.of(CtorKind.PrivateEmpty))
+    return .Ok(Split { .ctors = present, .missing = missing })
+  }
+  var seen = Vec<Ctor>.new(a)
+  for (var i: usize = 0; i < heads.len; i++) {
+    if (heads[i].kind == CtorKind.Opaque) {
+      try present.push(heads[i])
+    } else if (heads[i].kind != CtorKind.Wild) {
+      try seen.push(heads[i])
+    }
+  }
+  var noCtors = false
+  if (place.ty == NO_TY) {
+    cx.undecided = true
+    try missing.push(Ctor.of(CtorKind.NonExhaustive))
+  } else {
+    const n = *cx.types.node(place.ty)
+    var single = CtorKind.Wild
+    var unlisted = false
+    match n.kind {
+      TyKind.Bool => {
+        for (var b: u32 = 0u32; b < 2u32; b++) {
+          var has = false
+          for (var i: usize = 0; i < seen.len(); i++) {
+            if (seen.asSlice()[i].idx == b) { has = true }
+          }
+          if (has) { try present.push(Ctor.indexed(CtorKind.Bool, b)) } else { try missing.push(Ctor.indexed(CtorKind.Bool, b)) }
+        }
+      },
+      TyKind.Int | TyKind.Uint | TyKind.Char => {
+        var doms: [2]IntRange = {
+          IntRange { .lo = BELOW_ALL, .hi = BELOW_ALL }, IntRange { .lo = BELOW_ALL, .hi = BELOW_ALL }
+        }
+        const cnt = intDomain(cx.types, place.ty, &mut doms)
+        for (var i: usize = 0; i < cnt; i++) {
+          _ = try splitRange(a, doms[i], seen.asSlice(), &mut present, &mut missing)
+        }
+      },
+      TyKind.Slice | TyKind.Array => {
+        const known = n.kind == TyKind.Array && n.constVal.kind == ConstValKind.Uint && n.constVal.hi == 0u64
+        const elemEmpty = try isEmptyTy(cx, n.inner, 0u32)
+        _ = try splitSlices(cx, known ? n.constVal.lo : NO_LEN, elemEmpty, seen.asSlice(), &mut present, &mut missing, &mut missingEmpty)
+      },
+      TyKind.Never => { noCtors = true },
+      TyKind.Tuple => { single = CtorKind.Struct },
+      TyKind.Ref => { single = CtorKind.Ref },
+      TyKind.Adt => {
+        const env = cx.env
+        if let .Some(adt) = env.getAdt(n.defId) {
+          if (adt.adtKind == meta.AdtKind.Struct) {
+            single = (!seen.isEmpty() && seen.asSlice()[0].kind == CtorKind.Ref) ? CtorKind.Ref : CtorKind.Struct
+          } else if (adt.adtKind == meta.AdtKind.Union) {
+            single = CtorKind.Union
+          } else {
+            const isOpen = n.defId.krate != 0u32 && adt.isNonExhaustive
+            const cnt = adt.variants.len()
+            noCtors = cnt == 0usize && !isOpen
+            var has = try Vec<bool>.zeroed(a, cnt)
+            for (var i: usize = 0; i < seen.len(); i++) {
+              const s = seen.asSlice()[i]
+              if (s.kind == CtorKind.Variant && @cast<usize>(s.idx) < cnt) { has.asMutSlice()[@cast<usize>(s.idx)] = true }
+            }
+            for (var vi: usize = 0; vi < cnt; vi++) {
+              const c = Ctor.indexed(CtorKind.Variant, @cast<u32>(vi))
+              if (has.asSlice()[vi]) {
+                try present.push(c)
+              } else if (try variantIsEmpty(cx, n.defId, n.args, vi, 0u32)) {
+                try missingEmpty.push(c)
+              } else {
+                try missing.push(c)
+              }
+            }
+            if (isOpen) { try missing.push(Ctor.of(CtorKind.NonExhaustive)) }
+          }
+        } else {
+          unlisted = true
+        }
+      },
+      TyKind.Error | TyKind.Infer => {
+        cx.undecided = true
+        unlisted = true
+      },
+      _ => { unlisted = true },
+    }
+    if (single != CtorKind.Wild) {
+      const c = Ctor.of(single)
+      if (!seen.isEmpty()) {
+        try present.push(c)
+      } else if (single == CtorKind.Struct && try isEmptyTy(cx, place.ty, 0u32)) {
+        try missingEmpty.push(c)
+      } else {
+        try missing.push(c)
+      }
+    }
+    if (unlisted) {
+      for (var i: usize = 0; i < seen.len(); i++) { try present.push(seen.asSlice()[i]) }
+      try missing.push(Ctor.of(CtorKind.NonExhaustive))
+    }
+    if (noCtors) { try missingEmpty.push(Ctor.of(CtorKind.Never)) }
+  }
+
+  // A `match` directly on an empty type may leave its arms out even where the place may be invalid.
+  const canOmitEmpty = place.valid || (place.isScrutinee && noCtors)
+  const allMissing = present.isEmpty()
+  if (!missing.isEmpty() || (!missingEmpty.isEmpty() && !place.valid)) {
+    try present.push(Ctor.of(CtorKind.Missing))
+  }
+  if (!canOmitEmpty) {
+    for (var i: usize = 0; i < missingEmpty.len(); i++) { try missing.push(missingEmpty.asSlice()[i]) }
+  }
+  if (!missing.isEmpty() && allMissing && !place.isScrutinee) {
+    missing.clear()
+    try missing.push(Ctor.of(CtorKind.Wild))
+  }
+  return .Ok(Split { .ctors = present, .missing = missing })
+}
+
+fn expandOrs(cx: &PatCx, m: &Matrix) -> Result<Matrix, AllocError> {
+  var out = Matrix {
+    .rows = Vec<Row>.new(cx.a), .places = try Vec<Place>.fromSlice(cx.a, m.places.asSlice()), .wildRelevant = m.wildRelevant
+  }
+  const rs = m.rows.asSlice()
+  for (var i: usize = 0; i < rs.len; i++) {
+    const r = &rs[i]
+    const head = r.pats.asSlice()[0]
+    const isOr = cx.arena.get(head).ctor.kind == CtorKind.Or
+    const single: [1]PatIdx = { head }
+    const alts = isOr ? cx.arena.fieldsOf(head) : single[0..1]
+    for (var k: usize = 0; k < alts.len; k++) {
+      var ps = try Vec<PatIdx>.fromSlice(cx.a, r.pats.asSlice())
+      ps.asMutSlice()[0] = alts[k]
+      try out.rows.push(Row {
+        .pats = ps, .relevant = r.relevant, .guarded = r.guarded, .useful = false, .isBranch = isOr, .parent = @cast<u32>(i)
+      })
+    }
+  }
+  return .Ok(out)
+}
+
+/// The rows of `m` that match values of constructor `c`, with their first pattern replaced by the
+/// patterns of its fields.
+fn specialize(cx: &mut PatCx, m: &Matrix, c: &Ctor, ctorRelevant: bool) -> Result<Matrix, AllocError> {
+  var places = try ctorPlaces(cx, c, m.places.asSlice()[0])
+  const arity = places.len()
+  try places.pushSlice(m.places.asSlice()[1usize..m.places.len()])
+  var out = Matrix {
+    .rows = Vec<Row>.new(cx.a), .places = places, .wildRelevant = m.wildRelevant && ctorRelevant
+  }
+  const rs = m.rows.asSlice()
+  for (var i: usize = 0; i < rs.len; i++) {
+    const r = &rs[i]
+    const head = r.pats.asSlice()[0]
+    const hp = cx.arena.get(head)
+    if (!isCoveredBy(cx, c, &hp.ctor)) { continue }
+    var ps = try Vec<PatIdx>.withCapacity(cx.a, arity + r.pats.len())
+    const fs = cx.arena.fieldsOf(head)
+    // A shorter slice pattern leaves out the elements that its `..` stands for.
+    const pre = (hp.ctor.kind == CtorKind.Slice) ? @cast<usize>(hp.ctor.pre) : fs.len
+    const suf = fs.len - pre
+    for (var k: usize = 0; k < arity; k++) {
+      if (k < pre) {
+        try ps.push(fs[k])
+      } else if (k + suf >= arity) {
+        try ps.push(fs[pre + (k + suf - arity)])
+      } else {
+        try ps.push(WILD)
+      }
+    }
+    try ps.pushSlice(r.pats.asSlice()[1usize..r.pats.len()])
+    var relevant = r.relevant
+    if (!ctorRelevant && hp.ctor.kind == CtorKind.Wild) { relevant = false }
+    try out.rows.push(Row {
+      .pats = ps, .relevant = relevant, .guarded = r.guarded,
+      .useful = false, .isBranch = false, .parent = @cast<u32>(i),
+    })
+  }
+  return .Ok(out)
+}
+
+fn writeU128(out: &mut ByteBuf, hi: u64, lo: u64) -> Result<bool, AllocError> {
+  // Long division by 10 on 32-bit limbs.
+  var limbs: [4]u64 = { hi >> 32u64, hi & 0xFFFFFFFFu64, lo >> 32u64, lo & 0xFFFFFFFFu64 }
+  var digits: [40]u8 = {}
+  var n: usize = 0
+  while (true) {
+    var rem: u64 = 0u64
+    for (var i: usize = 0; i < 4usize; i++) {
+      const cur = (rem << 32u64) | limbs[i]
+      limbs[i] = cur / 10u64
+      rem = cur % 10u64
+    }
+    digits[n] = '0' + @cast<u8>(rem)
+    n += 1usize
+    if ((limbs[0] | limbs[1] | limbs[2] | limbs[3]) == 0u64) { break }
+  }
+  while (n > 0usize) {
+    n -= 1usize
+    try out.push(digits[n])
+  }
+  return .Ok(true)
+}
+
+fn boundBefore(b: Bound) -> Bound {
+  if (b.kind == 2u8) { return Bound { .kind = 1u8, .hi = ~0u64, .lo = ~0u64 } }
+  if (b.kind != 1u8) { return b }
+  return (b.lo != 0u64)
+  ? Bound { .kind = 1u8, .hi = b.hi, .lo = b.lo - 1u64 }
+  : Bound { .kind = 1u8, .hi = b.hi - 1u64, .lo = ~0u64 }
+}
+
+/// Prints the value after boundary `b` like rustc: the ends of a type's range by name.
+fn writeIntValue(cx: &PatCx, b: Bound, ty: TyId, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  const n = *cx.types.node(ty)
+  if (n.kind == TyKind.Char) {
+    const c = @cast<u32>(b.lo)
+    if (c >= 0x20u32 && c < 0x7Fu32) {
+      try out.push('\'')
+      if (c == '\'' || c == '\\') { try out.push('\\') }
+      try out.push(@cast<u8>(c))
+      _ = try out.push('\'')
+      return .Ok(true)
+    }
+    try out.pushStr("'\\u{")
+    const hex: &[u8] = "0123456789abcdef"
+    var shift: u32 = 24u32
+    var started = false
+    while (shift > 0u32) {
+      shift -= 4u32
+      const d = (c >> shift) & 0xFu32
+      if (d != 0u32 || started || shift == 0u32) {
+        started = true
+        try out.push(hex[@cast<usize>(d)])
+      }
+    }
+    try out.pushStr("}'")
+    return .Ok(true)
+  }
+  const isSigned = n.kind == TyKind.Int
+  const name = isSigned ? n.intTy.name() : n.uintTy.name()
+  var doms: [2]IntRange = {
+    IntRange { .lo = BELOW_ALL, .hi = BELOW_ALL }, IntRange { .lo = BELOW_ALL, .hi = BELOW_ALL }
+  }
+  _ = intDomain(cx.types, ty, &mut doms)
+  if (isSigned && (b.kind == 0u8 || boundEq(b, doms[0].lo))) {
+    try out.pushStr(name)
+    try out.pushStr("::MIN")
+    return .Ok(true)
+  }
+  if (b.kind != 1u8 || boundEq(boundAfter(b), doms[0].hi)
+    || (n.kind == TyKind.Uint && n.uintTy == UintTy.Usize && b.lo == ~0u64)
+    || (isSigned && n.intTy == IntTy.Isize && b.lo == 0x7FFFFFFFFFFFFFFFu64 && b.hi == 0x8000000000000000u64)) {
+    try out.pushStr(name)
+    try out.pushStr("::MAX")
+    return .Ok(true)
+  }
+  var hi = isSigned ? (b.hi ^ 0x8000000000000000u64) : b.hi
+  var lo = b.lo
+  if (isSigned && (hi >> 63u64) != 0u64) {
+    try out.push('-')
+    hi = ~hi
+    lo = ~lo + 1u64
+    if (lo == 0u64) { hi += 1u64 }
+  }
+  _ = try writeU128(out, hi, lo)
+  try out.push('_')
+  try out.pushStr(name)
+  return .Ok(true)
+}
+
+fn writeAdtFields(
+  cx: &PatCx,
+  interner: &IdentInterner,
+  kind: ast.VariantDataKind,
+  fields: &[traits.FieldInfo],
+  subs: &[ByteBuf],
+  out: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  _ = cx
+  if (fields.len == 0usize) { return .Ok(true) }
+  const isTuple = kind == ast.VariantDataKind.Tuple
+  try out.pushStr(isTuple ? "(" : " { ")
+  var wrote = false
+  for (var i: usize = 0; i < fields.len; i++) {
+    const isWild = subs.len <= i || text.eq(subs[i].asBytes(), "_")
+    if (!isTuple && isWild) { continue }
+    if (wrote) { try out.pushStr(", ") }
+    wrote = true
+    if (!isTuple) {
+      try out.pushBytes(interner.resolve(fields[i].name))
+      try out.pushStr(": ")
+    }
+    if (isWild) { try out.push('_') } else { try out.pushBytes(subs[i].asBytes()) }
+  }
+  if (!isTuple) { try out.pushStr(wrote ? ", .. }" : ".. }") } else { try out.push(')') }
+  return .Ok(true)
+}
+
+/// Prints a value of constructor `c` whose fields print as `subs`.
+fn writeCtor(cx: &PatCx, interner: &IdentInterner, c: &Ctor, ty: TyId, subs: &[ByteBuf]) -> Result<ByteBuf, AllocError> {
+  var out = ByteBuf.new(cx.a)
+  match c.kind {
+    CtorKind.Bool => { _ = try out.pushStr((c.idx != 0u32) ? "true" : "false") },
+    CtorKind.Int => {
+      const last = boundBefore(c.range.hi)
+      if (boundEq(last, c.range.lo)) {
+        _ = try writeIntValue(cx, last, ty, &mut out)
+      } else if (c.range.hi.kind == 3u8) {
+        _ = try writeIntValue(cx, c.range.lo, ty, &mut out)
+        try out.pushStr("..")
+      } else if (c.range.lo.kind == 0u8) {
+        try out.pushStr("..")
+        _ = try writeIntValue(cx, c.range.hi, ty, &mut out)
+      } else {
+        _ = try writeIntValue(cx, c.range.lo, ty, &mut out)
+        try out.pushStr("..=")
+        _ = try writeIntValue(cx, last, ty, &mut out)
+      }
+    },
+    CtorKind.Ref => {
+      try out.push('&')
+      if (subs.len > 0usize) { _ = try out.pushBytes(subs[0].asBytes()) }
+    },
+    CtorKind.Slice => {
+      try out.push('[')
+      const pre = (c.len != NO_LEN) ? subs.len : @cast<usize>(c.pre)
+      for (var i: usize = 0; i <= subs.len; i++) {
+        if (i == pre && c.len == NO_LEN) {
+          if (i > 0usize) { try out.pushStr(", ") }
+          try out.pushStr("..")
+        }
+        if (i == subs.len) { break }
+        if (i > 0usize || (pre == 0usize && c.len == NO_LEN)) { try out.pushStr(", ") }
+        try out.pushBytes(subs[i].asBytes())
+      }
+      _ = try out.push(']')
+    },
+    CtorKind.Struct | CtorKind.Union | CtorKind.Variant => {
+      const n = *cx.types.node(ty)
+      if (n.kind == TyKind.Tuple) {
+        try out.push('(')
+        for (var i: usize = 0; i < subs.len; i++) {
+          if (i > 0usize) { try out.pushStr(", ") }
+          try out.pushBytes(subs[i].asBytes())
+        }
+        try out.pushStr((subs.len == 1usize) ? ",)" : ")")
+      } else if let .Some(adt) = cx.env.getAdt(n.defId) {
+        if (c.kind == CtorKind.Variant) {
+          const v = &adt.variants.asSlice()[@cast<usize>(c.idx)]
+          if (!n.defId.equals(cx.env.wellKnown.tyOption) && !n.defId.equals(cx.env.wellKnown.tyResult)) {
+            try out.pushBytes(interner.resolve(adt.name))
+            try out.pushStr("::")
+          }
+          try out.pushBytes(interner.resolve(v.name))
+          _ = try writeAdtFields(cx, interner, v.kind, v.fields.asSlice(), subs, &mut out)
+        } else {
+          try out.pushBytes(interner.resolve(adt.name))
+          _ = try writeAdtFields(cx, interner, adt.variantDataKind, adt.fields.asSlice(), subs, &mut out)
+        }
+      } else {
+        _ = try out.push('_')
+      }
+    },
+    CtorKind.Never => { _ = try out.push('!') },
+    _ => { _ = try out.push('_') },
+  }
+  return .Ok(out)
+}
+
+/// Replaces the printed fields of `c` at the end of each witness by the constructor itself.
+fn applyCtor(
+  cx: &mut PatCx,
+  interner: &IdentInterner,
+  c: &Ctor,
+  missing: &[Ctor],
+  place: Place,
+  sub: &mut Vec<Witness>,
+  out: &mut Vec<Witness>,
+) -> Result<bool, AllocError> {
+  if (sub.isEmpty()) { return .Ok(true) }
+  if (c.kind == CtorKind.Missing) {
+    for (var mi: usize = 0; mi < missing.len && out.len() < MAX_WITNESSES; mi++) {
+      const places = try ctorPlaces(cx, &missing[mi], place)
+      var wilds = Vec<ByteBuf>.new(cx.a)
+      for (var k: usize = 0; k < places.len(); k++) { try wilds.push(try ByteBuf.fromStr(cx.a, "_")) }
+      const shown = try writeCtor(cx, interner, &missing[mi], place.ty, wilds.asSlice())
+      for (var wi: usize = 0; wi < sub.len(); wi++) {
+        var cols = Vec<ByteBuf>.new(cx.a)
+        const src = sub.asSlice()[wi].cols.asSlice()
+        for (var k: usize = 0; k < src.len; k++) { try cols.push(try ByteBuf.fromSlice(cx.a, src[k].asBytes())) }
+        try cols.push(try ByteBuf.fromSlice(cx.a, shown.asBytes()))
+        try out.push(Witness { .cols = cols })
+      }
+    }
+    return .Ok(true)
+  }
+  const arity = (try ctorPlaces(cx, c, place)).len()
+  while let .Some(wOwned) = sub.pop() {
+    var w = wOwned
+    var subs = Vec<ByteBuf>.new(cx.a)
+    for (var k: usize = 0; k < arity; k++) {
+      if let .Some(t) = w.cols.pop() { try subs.push(t) }
+    }
+    try w.cols.push(try writeCtor(cx, interner, c, place.ty, subs.asSlice()))
+    if (out.len() < MAX_WITNESSES) { try out.push(w) }
+  }
+  return .Ok(true)
+}
+
+/// Marks the rows of `m` that are useful and returns the values that no unguarded row matches.
+fn explore(cx: &mut PatCx, interner: &IdentInterner, m: &mut Matrix) -> Result<Vec<Witness>, AllocError> {
+  var out = Vec<Witness>.new(cx.a)
+  var relevant = m.wildRelevant
+  for (var i: usize = 0; i < m.rows.len() && !relevant; i++) {
+    relevant = m.rows.asSlice()[i].relevant
+  }
+  if (!relevant) { return .Ok(out) }
+  if (m.places.isEmpty()) {
+    var useful = true
+    const rs = m.rows.asMutSlice()
+    for (var i: usize = 0; i < rs.len; i++) {
+      rs[i].useful = useful
+      useful = useful && rs[i].guarded
+    }
+    if (useful && m.wildRelevant) { try out.push(Witness { .cols = Vec<ByteBuf>.new(cx.a) }) }
+    return .Ok(out)
+  }
+
+  var heads = Vec<Ctor>.new(cx.a)
+  var hasOr = false
+  var place = m.places.asSlice()[0]
+  const placeKind = (place.ty != NO_TY) ? cx.types.node(place.ty).kind : TyKind.Infer
+  for (var i: usize = 0; i < m.rows.len(); i++) {
+    const p = cx.arena.get(m.rows.asSlice()[i].pats.asSlice()[0])
+    if (p.ctor.kind == CtorKind.Or) { hasOr = true }
+    // A pattern shows the type that an opaque type of this body hides.
+    if ((placeKind == TyKind.Opaque || placeKind == TyKind.Infer) && p.ctor.kind != CtorKind.Wild && p.ctor.kind != CtorKind.Or && p.ty != NO_TY) {
+      place.ty = p.ty
+    }
+    try heads.push(p.ctor)
+  }
+  if (hasOr) {
+    var sub = try expandOrs(cx, m)
+    out = try explore(cx, interner, &mut sub)
+    for (var i: usize = 0; i < sub.rows.len(); i++) {
+      if (sub.rows.asSlice()[i].useful) {
+        m.rows.asMutSlice()[@cast<usize>(sub.rows.asSlice()[i].parent)].useful = true
+      }
+    }
+  } else {
+    m.places.asMutSlice()[0] = place
+    const split = try splitColumn(cx, place, heads.asSlice())
+    for (var ci: usize = 0; ci < split.ctors.len(); ci++) {
+      const c = split.ctors.asSlice()[ci]
+      const ctorRelevant = c.kind == CtorKind.Missing || split.missing.isEmpty()
+      var sub = try specialize(cx, m, &c, ctorRelevant)
+      var w = try explore(cx, interner, &mut sub)
+      _ = try applyCtor(cx, interner, &c, split.missing.asSlice(), place, &mut w, &mut out)
+      for (var i: usize = 0; i < sub.rows.len(); i++) {
+        if (sub.rows.asSlice()[i].useful) {
+          m.rows.asMutSlice()[@cast<usize>(sub.rows.asSlice()[i].parent)].useful = true
+        }
+      }
+    }
+  }
+  for (var i: usize = 0; i < m.rows.len(); i++) {
+    const r = &m.rows.asSlice()[i]
+    if (!r.isBranch) { continue }
+    const p = @cast<usize>(r.pats.asSlice()[0])
+    // The shared wildcard keeps no state of its own.
+    if (p == @cast<usize>(WILD)) { continue }
+    const old = cx.arena.pats.asSlice()[p].branchUse
+    cx.arena.pats.asMutSlice()[p].branchUse = (r.useful || old == 2u8) ? 2u8 : 1u8
+  }
+  return .Ok(out)
+}
+
+/// Checks the arms of a match on a place of type `ty`. `reached` tells for each arm whether a
+/// value can reach it; the result lists uncovered values, printed.
+pub fn checkArms(
+  cx: &mut PatCx,
+  interner: &IdentInterner,
+  arms: &[ArmRow],
+  ty: TyId,
+  validPlace: bool,
+  reached: &mut Vec<bool>,
+) -> Result<Vec<ByteBuf>, AllocError> {
+  var m = Matrix {
+    .rows = Vec<Row>.new(cx.a), .places = Vec<Place>.new(cx.a), .wildRelevant = true
+  }
+  try m.places.push(Place { .ty = ty, .privateEmpty = false, .valid = validPlace, .isScrutinee = true })
+  for (var i: usize = 0; i < arms.len; i++) {
+    var ps = Vec<PatIdx>.new(cx.a)
+    try ps.push(arms[i].pat)
+    try m.rows.push(Row {
+      .pats = ps, .relevant = true, .guarded = arms[i].guarded, .useful = false, .isBranch = false, .parent = @cast<u32>(i)
+    })
+  }
+  var ws = try explore(cx, interner, &mut m)
+  for (var i: usize = 0; i < m.rows.len(); i++) {
+    try reached.push(m.rows.asSlice()[i].useful)
+  }
+  var out = Vec<ByteBuf>.new(cx.a)
+  for (var i: usize = 0; i < ws.len(); i++) {
+    if let .Some(t) = ws.asMutSlice()[i].cols.pop() { try out.push(t) }
+  }
+  return .Ok(out)
+}

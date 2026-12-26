@@ -1,11 +1,15 @@
+mod more;
+mod pipe;
 pub mod buffered;
 pub mod cursor;
 pub mod error;
+pub mod prelude;
 pub mod stdio;
 
-pub use buffered::{BufReader, BufWriter, IntoInnerError, LineWriter};
+pub use buffered::{BufReader, BufWriter, IntoInnerError, LineWriter, WriterPanicked};
 pub use cursor::Cursor;
 pub use error::{Error, ErrorKind, Result};
+pub use pipe::{pipe, PipeReader, PipeWriter};
 pub use stdio::{_eprint, _print, stderr, stdin, stdout, Stderr, StderrLock, Stdin, StdinLock, Stdout, StdoutLock};
 
 use alloc_crate::boxed::Box;
@@ -28,6 +32,7 @@ pub enum SeekFrom {
     Current(i64),
 }
 
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct IoSlice<'a> {
     vec: &'a [u8],
@@ -45,7 +50,30 @@ impl<'a> IoSlice<'a> {
 
     #[inline]
     pub fn advance(&mut self, n: usize) {
-        self.vec = &self.vec[n..];
+        if self.vec.len() < n {
+            panic!("advancing IoSlice beyond its length");
+        }
+        let vec = self.vec;
+        self.vec = &vec[n..];
+    }
+
+    /// Drops the first `n` bytes of `bufs`, whole slices first.
+    pub fn advance_slices(bufs: &mut &mut [IoSlice<'a>], n: usize) {
+        let mut gone = 0;
+        let mut left = n;
+        for buf in bufs.iter() {
+            if buf.len() > left {
+                break;
+            }
+            left -= buf.len();
+            gone += 1;
+        }
+        *bufs = &mut core::mem::take(bufs)[gone..];
+        if !bufs.is_empty() {
+            bufs[0].advance(left);
+        } else if left != 0 {
+            panic!("advancing io slices beyond their length");
+        }
     }
 }
 
@@ -81,8 +109,30 @@ impl<'a> IoSliceMut<'a> {
 
     #[inline]
     pub fn advance(&mut self, n: usize) {
+        if self.vec.len() < n {
+            panic!("advancing IoSliceMut beyond its length");
+        }
         let slice = core::mem::take(&mut self.vec);
         self.vec = &mut slice[n..];
+    }
+
+    /// Drops the first `n` bytes of `bufs`, whole slices first.
+    pub fn advance_slices(bufs: &mut &mut [IoSliceMut<'a>], n: usize) {
+        let mut gone = 0;
+        let mut left = n;
+        for buf in bufs.iter() {
+            if buf.len() > left {
+                break;
+            }
+            left -= buf.len();
+            gone += 1;
+        }
+        *bufs = &mut core::mem::take(bufs)[gone..];
+        if !bufs.is_empty() {
+            bufs[0].advance(left);
+        } else if left != 0 {
+            panic!("advancing io slices beyond their length");
+        }
     }
 }
 
@@ -202,8 +252,34 @@ pub trait Read {
     where
         Self: Sized,
     {
-        Take { inner: self, limit }
+        Take { inner: self, len: limit, limit }
     }
+}
+
+/// Fills the buffers in order until a read is short.
+pub(crate) fn read_each<R: Read + ?Sized>(from: &mut R, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+    let mut total = 0;
+    for buf in bufs {
+        let n = from.read(buf)?;
+        total += n;
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Writes the buffers in order until a write is short.
+pub(crate) fn write_each<W: Write + ?Sized>(to: &mut W, bufs: &[IoSlice<'_>]) -> Result<usize> {
+    let mut total = 0;
+    for buf in bufs {
+        let n = to.write(buf)?;
+        total += n;
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 pub trait Write {
@@ -217,6 +293,12 @@ pub trait Write {
             }
         }
         self.write(&[])
+    }
+
+    /// Whether `write_vectored` writes more than its first buffer.
+    #[doc(hidden)]
+    fn __is_write_vectored(&self) -> bool {
+        false
     }
 
     fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
@@ -264,7 +346,8 @@ pub trait Write {
                 if output.error.is_err() {
                     output.error
                 } else {
-                    Err(Error::new_const(ErrorKind::Other, "formatter error"))
+                    // A `Display` impl failed though the writes did not.
+                    panic!("a formatting trait implementation returned an error when the underlying stream did not");
                 }
             }
         }
@@ -323,6 +406,28 @@ pub trait BufRead: Read {
                         buf.extend_from_slice(available);
                         (false, available.len())
                     }
+                }
+            };
+            self.consume(used);
+            read += used;
+            if done || used == 0 {
+                return Ok(read);
+            }
+        }
+    }
+
+    fn skip_until(&mut self, byte: u8) -> Result<usize> {
+        let mut read = 0;
+        loop {
+            let (done, used) = {
+                let available = match self.fill_buf() {
+                    Ok(n) => n,
+                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                match available.iter().position(|&b| b == byte) {
+                    Some(i) => (true, i + 1),
+                    None => (false, available.len()),
                 }
             };
             self.consume(used);
@@ -402,12 +507,41 @@ impl<W: Write + ?Sized> Write for &mut W {
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
         (**self).write_all(buf)
     }
+
+    #[inline]
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        (**self).write_vectored(bufs)
+    }
+
+    fn __is_write_vectored(&self) -> bool {
+        (**self).__is_write_vectored()
+    }
+
+    #[inline]
+    fn write_fmt(&mut self, fmt: fmt::Arguments<'_>) -> Result<()> {
+        (**self).write_fmt(fmt)
+    }
 }
 
 impl<S: Seek + ?Sized> Seek for &mut S {
     #[inline]
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
         (**self).seek(pos)
+    }
+
+    #[inline]
+    fn rewind(&mut self) -> Result<()> {
+        (**self).rewind()
+    }
+
+    #[inline]
+    fn stream_position(&mut self) -> Result<u64> {
+        (**self).stream_position()
+    }
+
+    #[inline]
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        (**self).seek_relative(offset)
     }
 }
 
@@ -428,6 +562,26 @@ impl<R: Read + ?Sized> Read for Box<R> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         (**self).read(buf)
     }
+
+    #[inline]
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        (**self).read_vectored(bufs)
+    }
+
+    #[inline]
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+        (**self).read_to_end(buf)
+    }
+
+    #[inline]
+    fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
+        (**self).read_to_string(buf)
+    }
+
+    #[inline]
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        (**self).read_exact(buf)
+    }
 }
 
 impl<W: Write + ?Sized> Write for Box<W> {
@@ -440,12 +594,46 @@ impl<W: Write + ?Sized> Write for Box<W> {
     fn flush(&mut self) -> Result<()> {
         (**self).flush()
     }
+
+    #[inline]
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        (**self).write_vectored(bufs)
+    }
+
+    fn __is_write_vectored(&self) -> bool {
+        (**self).__is_write_vectored()
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        (**self).write_all(buf)
+    }
+
+    #[inline]
+    fn write_fmt(&mut self, fmt: fmt::Arguments<'_>) -> Result<()> {
+        (**self).write_fmt(fmt)
+    }
 }
 
 impl<S: Seek + ?Sized> Seek for Box<S> {
     #[inline]
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
         (**self).seek(pos)
+    }
+
+    #[inline]
+    fn rewind(&mut self) -> Result<()> {
+        (**self).rewind()
+    }
+
+    #[inline]
+    fn stream_position(&mut self) -> Result<u64> {
+        (**self).stream_position()
+    }
+
+    #[inline]
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        (**self).seek_relative(offset)
     }
 }
 
@@ -471,12 +659,28 @@ impl Read for &[u8] {
         Ok(amt)
     }
 
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        read_each(self, bufs)
+    }
+
     #[inline]
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
         buf.extend_from_slice(self);
         let len = self.len();
         *self = &[];
         Ok(len)
+    }
+
+    #[inline]
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        if buf.len() > self.len() {
+            *self = &self[self.len()..];
+            return Err(Error::new_const(ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+        }
+        let (a, b) = self.split_at(buf.len());
+        buf.copy_from_slice(a);
+        *self = b;
+        Ok(())
     }
 }
 
@@ -499,6 +703,15 @@ impl Write for Vec<u8> {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
         self.extend_from_slice(buf);
@@ -519,6 +732,15 @@ impl Write for &mut [u8] {
         a.copy_from_slice(&data[..amt]);
         *self = b;
         Ok(amt)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -548,14 +770,13 @@ pub fn read_to_string<R: Read>(mut reader: R) -> Result<String> {
     Ok(s)
 }
 
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Empty {
-    _priv: (),
-}
+#[derive(Copy, Clone, Default)]
+#[non_exhaustive]
+pub struct Empty;
 
 #[inline]
 pub const fn empty() -> Empty {
-    Empty { _priv: () }
+    Empty
 }
 
 impl Read for Empty {
@@ -582,14 +803,13 @@ impl Seek for Empty {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Sink {
-    _priv: (),
-}
+#[derive(Copy, Clone, Default)]
+#[non_exhaustive]
+pub struct Sink;
 
 #[inline]
 pub const fn sink() -> Sink {
-    Sink { _priv: () }
+    Sink
 }
 
 impl Write for Sink {
@@ -598,13 +818,21 @@ impl Write for Sink {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        write_each(self, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
 }
 
-#[derive(Copy, Clone, Debug)]
 pub struct Repeat {
     byte: u8,
 }
@@ -619,6 +847,10 @@ impl Read for Repeat {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         buf.fill(self.byte);
         Ok(buf.len())
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        read_each(self, bufs)
     }
 }
 
@@ -682,6 +914,7 @@ impl<T: Read, U: Read> Read for Chain<T, U> {
 #[derive(Debug)]
 pub struct Take<T> {
     inner: T,
+    len: u64,
     limit: u64,
 }
 
@@ -693,6 +926,7 @@ impl<T> Take<T> {
 
     #[inline]
     pub fn set_limit(&mut self, limit: u64) {
+        self.len = limit;
         self.limit = limit;
     }
 
@@ -795,23 +1029,23 @@ pub trait IsTerminal {
     fn is_terminal(&self) -> bool;
 }
 
-impl IsTerminal for Stdin {
-    fn is_terminal(&self) -> bool {
-        unsafe { unix::isatty(unix::STDIN_FILENO) != 0 }
-    }
+macro_rules! impl_is_terminal {
+    ($($t:ty => $fd:ident),*) => {$(
+        impl IsTerminal for $t {
+            fn is_terminal(&self) -> bool {
+                unsafe { unix::isatty(unix::$fd) != 0 }
+            }
+        }
+    )*};
 }
-
-impl IsTerminal for Stdout {
-    fn is_terminal(&self) -> bool {
-        unsafe { unix::isatty(unix::STDOUT_FILENO) != 0 }
-    }
-}
-
-impl IsTerminal for Stderr {
-    fn is_terminal(&self) -> bool {
-        unsafe { unix::isatty(unix::STDERR_FILENO) != 0 }
-    }
-}
+impl_is_terminal!(
+    Stdin => STDIN_FILENO,
+    StdinLock<'_> => STDIN_FILENO,
+    Stdout => STDOUT_FILENO,
+    StdoutLock<'_> => STDOUT_FILENO,
+    Stderr => STDERR_FILENO,
+    StderrLock<'_> => STDERR_FILENO
+);
 
 impl IsTerminal for crate::fs::File {
     fn is_terminal(&self) -> bool {

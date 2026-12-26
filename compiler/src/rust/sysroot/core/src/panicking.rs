@@ -47,7 +47,7 @@ pub const fn panic(expr: &'static str) -> ! {
 #[cold]
 #[inline(never)]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn panic_display<T: fmt::Display>(x: &T) -> ! {
+pub const fn panic_display<T: fmt::Display>(x: &T) -> ! {
     let args = [fmt::ArgumentV1::new(x, fmt::Display::fmt)];
     let pieces = ["", ""];
     panic_fmt(fmt::Arguments::new_v1(&pieces, &args))
@@ -58,7 +58,7 @@ pub fn panic_display<T: fmt::Display>(x: &T) -> ! {
 #[inline(never)]
 #[cfg_attr(silk_rustc, lang = "panic_nounwind")]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn panic_nounwind(expr: &'static str) -> ! {
+pub const fn panic_nounwind(expr: &'static str) -> ! {
     panic_nounwind_fmt(fmt::Arguments::new_const(&[expr]), false)
 }
 
@@ -67,7 +67,7 @@ pub fn panic_nounwind(expr: &'static str) -> ! {
 #[inline(never)]
 #[cfg_attr(silk_rustc, lang = "panic_nounwind_fmt")]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn panic_nounwind_fmt(fmt: fmt::Arguments<'_>, force_no_backtrace: bool) -> ! {
+pub const fn panic_nounwind_fmt(fmt: fmt::Arguments<'_>, force_no_backtrace: bool) -> ! {
     do_panic(fmt, false, force_no_backtrace)
 }
 
@@ -84,7 +84,7 @@ pub fn panic_explicit() -> ! {
 #[inline(never)]
 #[cfg_attr(silk_rustc, lang = "panic_fmt")]
 #[cfg_attr(silk_rustc, track_caller)]
-pub fn panic_fmt(fmt: fmt::Arguments<'_>) -> ! {
+pub const fn panic_fmt(fmt: fmt::Arguments<'_>) -> ! {
     do_panic(fmt, true, false)
 }
 
@@ -155,6 +155,14 @@ pub fn panic_bounds_check(index: usize, len: usize) -> ! {
     panic_fmt(fmt::Arguments::new_v1(&pieces2, &args2))
 }
 
+/// The failure of `clamp` for the limits of a number or character; `more` is a second reason.
+#[cold]
+#[inline(never)]
+#[cfg_attr(silk_rustc, track_caller)]
+pub(crate) fn clamp_failed<T: fmt::Debug>(min: &T, max: &T, more: &str) -> ! {
+    panic!("min > max{more}. min = {min:?}, max = {max:?}")
+}
+
 /// Assertion failure entry point called by `assert_eq!` and `assert_ne!`.
 #[cold]
 #[inline(never)]
@@ -166,6 +174,24 @@ pub fn assert_failed<T: fmt::Debug + ?Sized, U: fmt::Debug + ?Sized>(
     args: Option<fmt::Arguments<'_>>,
 ) -> ! {
     assert_failed_inner(kind, &left, &right, args)
+}
+
+/// The failure of `assert_matches!`; `right` is the text of the pattern.
+#[cold]
+#[inline(never)]
+#[cfg_attr(silk_rustc, track_caller)]
+pub fn assert_matches_failed<T: fmt::Debug + ?Sized>(
+    left: &T,
+    right: &str,
+    args: Option<fmt::Arguments<'_>>,
+) -> ! {
+    struct Pattern<'a>(&'a str);
+    impl fmt::Debug for Pattern<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    assert_failed_inner(AssertKind::Match, &left, &Pattern(right), args)
 }
 
 #[cold]
@@ -223,17 +249,6 @@ fn assert_failed_inner(
             panic_fmt(fmt::Arguments::new_v1(&pieces, &ordered_args))
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-#[cfg_attr(silk_rustc, track_caller)]
-pub fn assert_matches_failed<T: fmt::Debug + ?Sized>(
-    left: &T,
-    right: &str,
-    args: Option<fmt::Arguments<'_>>,
-) -> ! {
-    assert_failed(AssertKind::Match, left, &right, args)
 }
 
 #[cold]

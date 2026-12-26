@@ -2,6 +2,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::iter::{FromIterator, FusedIterator};
+use core::marker::PhantomData;
 use core::mem::{self, ManuallyDrop};
 use core::ops::{Index, IndexMut, RangeBounds};
 use core::ptr;
@@ -9,6 +10,8 @@ use core::ptr;
 use crate::collections::TryReserveError;
 use crate::raw_vec::{unwrap_try_reserve, RawVec};
 use crate::vec::{resolve_range, Vec};
+
+mod more;
 
 pub struct VecDeque<T> {
     // head is index of first element; len is number of elements; ring wraps modulo cap().
@@ -635,21 +638,17 @@ impl<T> VecDeque<T> {
         R: RangeBounds<usize>,
     {
         let (start, end) = resolve_range(&range, self.len);
-        // Make contiguous or slice-based drain:
-        let slice = self.make_contiguous();
-        let len = slice.len();
-        let tail_start = end;
-        let tail_len = len - end;
-        unsafe {
-            self.len = start;
-            let ptr = self.buf.ptr().add(self.head);
-            let range_slice = core::slice::from_raw_parts_mut(ptr.add(start), end - start);
-            Drain {
-                deque: core::ptr::NonNull::from(self),
-                tail_start,
-                tail_len,
-                iter: range_slice.iter(),
-            }
+        let old_len = self.len;
+        // A drain that is leaked loses what follows, but no element is seen twice.
+        self.len = start;
+        Drain {
+            deque: core::ptr::NonNull::from(self),
+            start,
+            next: start,
+            next_back: end,
+            tail_start: end,
+            tail_len: old_len - end,
+            _marker: PhantomData,
         }
     }
 }
@@ -985,36 +984,59 @@ impl<'a, T> IntoIterator for &'a mut VecDeque<T> {
 
 pub struct Drain<'a, T: 'a> {
     deque: core::ptr::NonNull<VecDeque<T>>,
+    /// Where the drained range began.
+    start: usize,
+    next: usize,
+    next_back: usize,
     tail_start: usize,
     tail_len: usize,
-    iter: core::slice::Iter<'a, T>,
+    _marker: PhantomData<&'a mut T>,
 }
+
+unsafe impl<T: Send> Send for Drain<'_, T> {}
+unsafe impl<T: Sync> Sync for Drain<'_, T> {}
 
 impl<T> Iterator for Drain<'_, T> {
     type Item = T;
 
     #[inline]
     fn next(&mut self) -> Option<T> {
-        self.iter.next().map(|elt| unsafe { ptr::read(elt) })
+        if self.next == self.next_back {
+            return None;
+        }
+        let i = self.next;
+        self.next += 1;
+        unsafe {
+            let d = self.deque.as_ref();
+            Some(d.buffer_read(d.to_physical_idx(i)))
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.iter.size_hint()
+        let n = self.next_back - self.next;
+        (n, Some(n))
     }
 }
 
 impl<T> DoubleEndedIterator for Drain<'_, T> {
     #[inline]
     fn next_back(&mut self) -> Option<T> {
-        self.iter.next_back().map(|elt| unsafe { ptr::read(elt) })
+        if self.next == self.next_back {
+            return None;
+        }
+        self.next_back -= 1;
+        unsafe {
+            let d = self.deque.as_ref();
+            Some(d.buffer_read(d.to_physical_idx(self.next_back)))
+        }
     }
 }
 
 impl<T> ExactSizeIterator for Drain<'_, T> {
     #[inline]
     fn len(&self) -> usize {
-        self.iter.len()
+        self.next_back - self.next
     }
 }
 
@@ -1022,30 +1044,41 @@ impl<T> FusedIterator for Drain<'_, T> {}
 
 impl<T> Drop for Drain<'_, T> {
     fn drop(&mut self) {
+        /// Closes the gap, also when the drop of an element panics.
         struct Guard<'r, 'a, T>(&'r mut Drain<'a, T>);
-        impl<'r, 'a, T> Drop for Guard<'r, 'a, T> {
+        impl<T> Drop for Guard<'_, '_, T> {
             fn drop(&mut self) {
-                if self.0.tail_len > 0 {
-                    unsafe {
-                        let d = self.0.deque.as_mut();
-                        let start = d.len;
-                        let ptr = d.buf.ptr().add(d.head);
-                        if self.0.tail_start != start {
-                            ptr::copy(ptr.add(self.0.tail_start), ptr.add(start), self.0.tail_len);
+                let (start, tail_start, tail_len) =
+                    (self.0.start, self.0.tail_start, self.0.tail_len);
+                let gap = tail_start - start;
+                unsafe {
+                    let d = self.0.deque.as_mut();
+                    let base = d.buf.ptr();
+                    if start <= tail_len {
+                        // The front part moves up to the tail.
+                        for i in (0..start).rev() {
+                            let (from, to) = (d.to_physical_idx(i), d.to_physical_idx(i + gap));
+                            ptr::copy(base.add(from), base.add(to), 1);
                         }
-                        d.len = start + self.0.tail_len;
+                        d.head = if start + tail_len == 0 {
+                            0
+                        } else {
+                            d.to_physical_idx(gap)
+                        };
+                    } else {
+                        for i in 0..tail_len {
+                            let from = d.to_physical_idx(tail_start + i);
+                            let to = d.to_physical_idx(start + i);
+                            ptr::copy(base.add(from), base.add(to), 1);
+                        }
                     }
+                    d.len = start + tail_len;
                 }
             }
         }
-        let iter = mem::replace(&mut self.iter, [].iter());
-        let drop_len = iter.len();
-        let _guard = Guard(self);
-        if drop_len > 0 {
-            let slice_ptr = iter.as_slice().as_ptr() as *mut T;
-            unsafe {
-                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(slice_ptr, drop_len));
-            }
+        let guard = Guard(self);
+        while let Some(x) = guard.0.next() {
+            drop(x);
         }
     }
 }

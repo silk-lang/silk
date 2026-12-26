@@ -75,7 +75,7 @@ impl<'scope, T> ScopedJoinHandle<'scope, T> {
 
 impl<T> fmt::Debug for ScopedJoinHandle<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ScopedJoinHandle").finish()
+        f.debug_struct("ScopedJoinHandle").finish_non_exhaustive()
     }
 }
 
@@ -125,3 +125,8 @@ impl<'scope, 'env> Scope<'scope, 'env> {
 const _: () = {
     let _ = core::mem::size_of::<Mutex<Option<Box<dyn Any + Send>>>>();
 };
+
+unsafe impl<T> Send for ScopedJoinHandle<'_, T> {}
+unsafe impl<T> Sync for ScopedJoinHandle<'_, T> {}
+impl<T> !core::panic::UnwindSafe for ScopedJoinHandle<'_, T> {}
+impl<T> !core::panic::RefUnwindSafe for ScopedJoinHandle<'_, T> {}

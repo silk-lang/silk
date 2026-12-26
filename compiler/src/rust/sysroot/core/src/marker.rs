@@ -39,7 +39,7 @@ mod imp {
     /// Trait implemented by enum types to identify their discriminant type.
     #[lang = "discriminant_kind"]
     pub trait DiscriminantKind {
-        type Discriminant: Clone + Copy + Eq + PartialEq + Hash;
+        type Discriminant: Clone + Copy + crate::fmt::Debug + Eq + PartialEq + Hash + Send + Sync + Unpin;
     }
 
     /// Trait representing pointer metadata for dynamically sized types.
@@ -80,6 +80,7 @@ mod imp {
         }
     }
 
+    #[automatically_derived]
     impl<T: ?Sized> PartialEq for PhantomData<T> {
         #[inline]
         fn eq(&self, _other: &Self) -> bool {
@@ -110,7 +111,7 @@ mod imp {
 
     impl<T: ?Sized> fmt::Debug for PhantomData<T> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("PhantomData")
+            write!(f, "PhantomData<{}>", crate::any::type_name::<T>())
         }
     }
 
@@ -138,6 +139,7 @@ mod imp {
         }
     }
 
+    #[automatically_derived]
     impl PartialEq for PhantomPinned {
         #[inline]
         fn eq(&self, _other: &Self) -> bool {
@@ -243,7 +245,7 @@ mod imp {
 
     impl<T: ?Sized> crate::fmt::Debug for PhantomData<T> {
         fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-            f.write_str("PhantomData")
+            write!(f, "PhantomData<{}>", crate::any::type_name::<T>())
         }
     }
 

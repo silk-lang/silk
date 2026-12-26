@@ -67,27 +67,48 @@ assembly output). With Clang/LLD 19 on PATH, that test passed without changes.
 The pinned-crate benchmarks and the larger external corpora were not rerun for
 this lifetime-only change.
 
-The associated-constant issue remains reproducible with:
+Constants are evaluated twice. During type checking `const_eval` interprets the AST by name, because types need
+array lengths, const arguments and discriminants before any body is checked. After the borrow check `const_mir`
+evaluates the MIR of every constant item and static on a byte-level memory model, as rustc's interpreter does:
+its values replace the first ones, and its errors are the ones reported. A constant the AST interpreter cannot
+evaluate is deferred to it (`CrateTypeckResult.deferredConsts`), and mono calls it for constants with generic
+arguments. An evaluation that needs something the interpreter lacks ends as `Unsupported`, which is never an error
+of the program by itself.
 
-```rust
-trait C { const A: usize; const B: usize = Self::A + 1; }
-impl<T> C for Vec<T> { const A: usize = 7; }
-const N: usize = <Vec<u8> as C>::B;
-fn main() { let a = [0u8; N]; println!("{}", a.len()); }
-```
+## Cargo and procedural macros
 
-Silk emits E0080 (`constant needs impl selection`); rustc accepts it. The
-`NeedsInstance` retry is in `mono.ensureInstConst`, while free-constant evaluation
-in typeck reports the error immediately and array lengths can be evaluated during
-item lowering. Fix the phase boundary before changing the AST evaluator's impl
-matching; a name-based fallback would bypass generic impl selection.
+`silk rustc` works as Cargo's `RUSTC`: a wrapper script that runs `exec silk rustc "$@"` is enough. Cargo gets the
+version from `-vV`, the target from `--print`, the dependencies from the dep-info file and the messages from
+`--error-format=json --json=...`. A project with 135 vendored crates, among them serde_derive, syn, regex, clap and
+futures, builds and runs this way. For each further crate type of one call the driver compiles the crate again.
+
+- A library is an archive with the object files, the metadata (`.vrmeta`) and the encoded MIR (`.vrmir`). An `.rmeta`
+  file is such an archive without objects, so that Cargo can start the dependents early. A shared library has the
+  metadata at its end, before the trailer `SILKMETA`. A change of the encodings needs a new `VRMETA_VERSION` or
+  `VRMIR_VERSION`; the sysroot cache depends on both.
+- An `--extern` crate is loaded only if the program names it, as in rustc: the impls of other crates are not seen. When
+  only an expansion names one, or a library crate such as `alloc`, the driver starts again with that crate loaded.
+- `proc_macro_crate.silk` finds the macros of a `proc-macro` crate and writes the function that runs them, in Rust source.
+  `proc_macro.silk` opens the shared library in the compiler's process and passes token streams in a flat encoding. The
+  library side is `sysroot/proc_macro`, which has its own copy of the encoding. Spans travel as numbers into a table of
+  the call; `Span::call_site()` has the hygiene of the place that names the macro, which can be another expansion.
+- `snippet.silk` renders the source lines of diagnostics, and `hygiene.silk` records for each token the expansion that
+  wrote it. `$crate` is one token with the flag `TOK_FLAG_DOLLAR_CRATE`.
+- Macros of the library are matched as edition 2024, whatever the edition of the crate that calls them.
+- `asm!`, `format_args!` and the other built-in macros are expanded after the macros that they contain, so that an
+  argument may itself be a macro that gives a string.
+
+The type checker defers a projection that has open variables (`InferTable.deferProjections`, `deferredAssoc`) and
+restores it when the variables are known. MIR construction shares the drop blocks that leave a scope by several ways
+(`mergeDropBlocks`).
 
 ## Remaining work
 
-- The reference toolchain here is rustc 1.100.0. Silk's own version banner still reports `1.85.0 (silk-rust)`, as asserted by its driver tests.
+- A dylib crate as a dependency, attribute macros on statements and expressions, `proc_macro::quote!` and
+  `unused_crate_dependencies` are missing. Type ids of equal types in two versions of one crate depend on the order of loading.
 - Cross-crate async functions need downstream future identity and coroutine layout metadata, including `fieldGroups`. With `unw/co/xc/{colib,cobin}.rs`, Silk reports E0277 at the first await of `colib::two(4)`. Rustc prints `160 47 224`, `15` and `[9] [9]`.
 - Check switch-edge initialization effects for partially moved `Option<String>` in `unw/co/sz2.rs`. The `f12` future is 88 bytes under Silk and 64 under rustc. The other sizes in that program matched. Review the saved locals and no-op drops before changing layout.
-- Investigate trait default constants reading overridden associated constants in generic impls. Using the default `const B: usize = Self::A + 1` from an impl for `Vec<T>` in a free constant still produces E0080 at type checking. Check both free constants and array lengths.
+- Constants used in types (array lengths, const arguments, discriminants) still depend on the AST interpreter, which lacks trait impl selection, statics and most library functions.
 - Verify nested guarded or-patterns, closure capture precision, inferred borrowing `Vec<Box<dyn Fn()>>`, two-phase borrows with captures, and closure kinds constrained by the expected bound.
 - Check Send diagnostics when there are other type errors. Complete async closures with lending calls, AsyncFnMut mutation and AsyncFnOnce by-move bodies.
 - Compare remaining const destructor and panic diagnostics, follow-on diagnostics after E0554, dead fields, unused assignments and unused must-use values.

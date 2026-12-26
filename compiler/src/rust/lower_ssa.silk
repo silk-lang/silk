@@ -14,11 +14,16 @@ import backend.ssa_function {
   Count,
   Extreme,
   Kind,
+  MemoryEffect,
   Modify,
   OptLevel as SsaOptLevel,
   ParameterAbi,
   Predicate,
   SsaFunction,
+  attributeAlwaysInline,
+  attributeCold,
+  attributeInlineHint,
+  attributeNoInline,
   expectFalse as ssaExpectFalse,
   expectTrue as ssaExpectTrue,
   none,
@@ -26,8 +31,11 @@ import backend.ssa_function {
 import compiler_bug
 import rust.codegen as codegen_mod
 import rust.codegen { CodegenInput, CodegenUnit }
-import rust.const_eval { ConstInterp, ConstVal as CeConstVal, NO_ALLOC, f64ToIntSaturating, u128ToF64 }
-import rust.diag { DiagBag }
+import rust.const_eval {
+  ConstInterp, ConstVal as CeConstVal, NO_ALLOC, constMemoryName, defKey, f64ToIntSaturating, u128ToF64
+}
+import rust.diag { DiagBag, DiagCode }
+import rust.inline_asm { CONST_MARK, MARK_END, SYM_MARK }
 import rust.metadata as meta
 import rust.layout {
   AbiSpec,
@@ -48,6 +56,7 @@ import rust.layout {
   VariantsLayout,
   WrappingRange,
 }
+import rust.borrowck { ScalarInfo, evalKnownBinOp }
 import rust.mir {
   AggregateKind,
   AssertKind,
@@ -58,6 +67,7 @@ import rust.mir {
   CastKind,
   CoroutineBodyKind,
   LocalId,
+  NO_LOCAL,
   MirBody,
   MirConst,
   MirCrate,
@@ -77,6 +87,10 @@ import rust.mir {
   coroutineDropDefId,
 }
 import rust.mono {
+  bodyChecksOverflow,
+  ensureLayout,
+  fnCallOfReferent,
+  isIgnorableZstTy,
   MonoCrate,
   MonoInstance,
   MonoItemKind,
@@ -85,7 +99,9 @@ import rust.mono {
   TestEntry,
   VtableInstance,
   computeTypeIdHash,
+  fnItemKind,
   isNounwindBody,
+  peelToOneRef,
   ensureTraitCallSelfArg,
   eraseRegionsInArgs,
   eraseRegionsInTy,
@@ -93,6 +109,7 @@ import rust.mono {
   instantiateErasedTy,
   resolveCallableReceiverTarget,
   resolveConcreteCall,
+  resolveFnValue,
 }
 import rust.options { BackendKind, CrateType, OptLevel, PanicStrategy, RustOptions }
 import rust.runtime as rust_rt
@@ -104,11 +121,14 @@ import rust.runtime {
   SYM_PANIC_POP_FRAME,
   SYM_PANIC_PUSH_FRAME,
   SYM_CHECK_PANIC,
+  SYM_RUST_ALLOC,
   buildRuntimeUnit,
 }
 import rust.span { IdentInterner, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, SymbolId }
+import rust.traits as traits
 import rust.traits {
   FnSigInfo,
+  SeenTrait,
   GenericParamsInfo,
   ImplSourceKind,
   InferTable,
@@ -121,6 +141,7 @@ import rust.traits {
 import rust.types {
   Abi,
   closureCapturesEnd,
+  closureLends,
   ConstVal,
   ConstValKind,
   DefId,
@@ -336,14 +357,6 @@ fn isFloatTy(types: &TypeArena, ty: TyId) -> bool {
   return types.node(ty).kind == TyKind.Float
 }
 
-fn isIgnorableZstTy(types: &TypeArena, ty: TyId) -> bool {
-  if (ty == NO_TY) { return true }
-  const tn = types.node(ty)
-  if (tn.kind == TyKind.Error) { return true }
-  if (tn.kind == TyKind.Infer && tn.inferKind == InferTyKind.TyVar) { return true }
-  return false
-}
-
 fn computeTypeRepr(
   types: &mut TypeArena,
   layouts: &mut LayoutEngine,
@@ -374,6 +387,7 @@ fn computeTypeRepr(
       LayoutError.UnsizedFieldNotLast => compiler_bug.panic("rust.lower_ssa: LayoutError.UnsizedFieldNotLast in computeTypeRepr"),
       LayoutError.SizeOverflow => compiler_bug.panic("rust.lower_ssa: LayoutError.SizeOverflow in computeTypeRepr"),
       LayoutError.AllocFailed => compiler_bug.panic("rust.lower_ssa: LayoutError.AllocFailed in computeTypeRepr"),
+      LayoutError.UnknownDiscriminant => compiler_bug.panic("rust.lower_ssa: LayoutError.UnknownDiscriminant in computeTypeRepr"),
       LayoutError.InvalidType => match types.node(ty).kind {
         TyKind.Param => compiler_bug.panic("rust.lower_ssa: InvalidType(Param)"),
         TyKind.Projection => compiler_bug.panic("rust.lower_ssa: InvalidType(Projection)"),
@@ -470,6 +484,9 @@ fn computeTypeRepr(
           bBool = innerRepr.isBoolB
         }
       }
+      // The niche of a `bool` can hold the variant of an enum, which one bit cannot carry.
+      aBool = aBool && a.validRange.end.lo <= 1u64
+      bBool = bBool && b.validRange.end.lo <= 1u64
       const kA = scalarSpecToKind(a, addrBits, aBool)
       const kB = scalarSpecToKind(b, addrBits, bBool)
       return TypeRepr {
@@ -548,7 +565,6 @@ struct LocalStorage {
   ty: TyId,
   repr: TypeRepr,
   needsSlot: bool,
-  slotIdx: usize,
   slotPtr: u64,
   ssaVar: u64,
   cleanupIdx: usize,
@@ -569,6 +585,8 @@ owned struct FnLowerCtx {
   targetId: TargetId,
   externCrateIdx: u32,
   overflowChecks: bool,
+  /// Whether the body gets rustc's checks of raw pointer accesses and of transmutes to enums.
+  ubChecks: bool,
   isCleanupFn: bool,
   isCAbi: bool,
   sretPtr: u64,
@@ -587,6 +605,9 @@ owned struct FnLowerCtx {
   cArgClasses: Vec<Classification>,
   paramSsaArgs: Vec<u64>,
   constTempReady: bool,
+  /// The local that is read from static storage at `promoAddr` for now, or `NO_LOCAL`.
+  promoLocal: LocalId,
+  promoAddr: u64,
   constTempState: Vec<u8>,
   constTempBb: Vec<u32>,
   constTempSi: Vec<u32>,
@@ -619,12 +640,16 @@ struct LowerCtxEnv<'a> {
   closureMetas: &'a mut ClosureMetaCache,
   // `computeTypeReprEnv` results. A type's layout and representation never change once computed.
   reprMemo: &'a mut HashMap<TyId, TypeRepr>,
+  /// Types without a layout met so far; a function whose locals have one gets no code.
+  layoutErrors: u32,
+  layoutFailed: &'a mut HashMap<TyId, bool>,
+  /// What is being lowered, for errors.
+  curSpan: Span,
+  curSymbol: &'a [u8],
   addrBits: usize,
   ptrBytes: u64,
   panicStrCounter: u64,
 }
-
-fn ensureLayoutEnvDepth(env: &mut LowerCtxEnv, ty: TyId, depth: u32) -> Result<LayoutId, LayoutError>
 
 fn emitSliceElemDrops(
   env: &mut LowerCtxEnv,
@@ -637,211 +662,24 @@ fn emitSliceElemDrops(
 
 fn closureMetaIndex(env: &mut LowerCtxEnv, defId: DefId) -> Result<usize, AllocError>
 
-fn buildNormalizedTmpAdts(
-  env: &mut LowerCtxEnv,
-  targetDefId: DefId,
-  targetArgs: GenericArgs,
-  depth: u32,
-) -> Result<AdtRegistry, LayoutError> {
-  const def = match env.adts.get(targetDefId) {
-    .Some(d) => d,
-    .None => { return .Err(LayoutError.UnknownAdt) },
-  }
-  const vCount = def.variants.len()
-  var normVars = match Vec<AdtVariantDef>.withCapacity(env.a, vCount) {
-    .Ok(v) => v,
-    .Err(_) => { return .Err(LayoutError.AllocFailed) },
-  }
-  for (var vi: usize = 0; vi < vCount; vi++) {
-    const srcV = &def.variants.asSlice()[vi]
-    const fCount = srcV.fields.len()
-    var normFields = match Vec<AdtFieldDef>.withCapacity(env.a, fCount) {
-      .Ok(v) => v,
-      .Err(_) => { return .Err(LayoutError.AllocFailed) },
-    }
-    for (var fi: usize = 0; fi < fCount; fi++) {
-      const sf = srcV.fields.asSlice()[fi]
-      const rawNorm = match instantiateErasedTy(
-        env.a, env.types, env.traitEnv, env.solver, sf.ty, NO_TY, targetArgs
-      ) {
-        .Ok(t) => t,
-        .Err(_) => { return .Err(LayoutError.AllocFailed) },
-      }
-      const normFTy = isIgnorableZstTy(env.types, rawNorm) ? env.types.tyUnit : rawNorm
-      _ = ensureLayoutEnvDepth(env, normFTy, depth + 1u32)
-      _ = match normFields.push(AdtFieldDef { .name = sf.name, .ty = normFTy }) {
-        .Ok(_) => true,
-        .Err(_) => { return .Err(LayoutError.AllocFailed) },
-      }
-    }
-    _ = match normVars.push(AdtVariantDef {
-      .name = srcV.name,
-      .fields = normFields,
-      .hasExplicitDiscr = srcV.hasExplicitDiscr,
-      .discrLo = srcV.discrLo,
-      .discrHi = srcV.discrHi,
-    }) {
-      .Ok(_) => true,
-      .Err(_) => { return .Err(LayoutError.AllocFailed) },
-    }
-  }
-
-  var tmpAdts = AdtRegistry.new(env.a)
-  tmpAdts.wellKnown = env.adts.wellKnown
-  const existingAdts = env.adts.adts.asSlice()
-  for (var ai: usize = 0; ai < existingAdts.len; ai++) {
-    const ea = &existingAdts[ai]
-    if (ea.defId.equals(targetDefId)) { continue }
-    var copiedVars = match Vec<AdtVariantDef>.withCapacity(env.a, ea.variants.len()) {
-      .Ok(v) => v,
-      .Err(_) => { return .Err(LayoutError.AllocFailed) },
-    }
-    for (var vi: usize = 0; vi < ea.variants.len(); vi++) {
-      const sv = &ea.variants.asSlice()[vi]
-      var copiedFs = match Vec<AdtFieldDef>.fromSlice(env.a, sv.fields.asSlice()) {
-        .Ok(v) => v,
-        .Err(_) => { return .Err(LayoutError.AllocFailed) },
-      }
-      _ = match copiedVars.push(AdtVariantDef {
-        .name = sv.name,
-        .fields = copiedFs,
-        .hasExplicitDiscr = sv.hasExplicitDiscr,
-        .discrLo = sv.discrLo,
-        .discrHi = sv.discrHi,
-      }) {
-        .Ok(_) => true,
-        .Err(_) => { return .Err(LayoutError.AllocFailed) },
-      }
-    }
-    _ = try tmpAdts.registerAdt(AdtDef {
-      .defId = ea.defId,
-      .name = ea.name,
-      .kind = ea.kind,
-      .repr = ea.repr,
-      .variants = copiedVars,
-      .fieldGroups = match Vec<u32>.fromSlice(env.a, ea.fieldGroups.asSlice()) {
-        .Ok(v) => v,
-        .Err(_) => { return .Err(LayoutError.AllocFailed) },
-      },
-    })
-  }
-  _ = try tmpAdts.registerAdt(AdtDef {
-    .defId = def.defId,
-    .name = def.name,
-    .kind = def.kind,
-    .repr = def.repr,
-    .variants = normVars,
-    .fieldGroups = match Vec<u32>.fromSlice(env.a, def.fieldGroups.asSlice()) {
-      .Ok(v) => v,
-      .Err(_) => { return .Err(LayoutError.AllocFailed) },
-    },
-  })
-  return .Ok(tmpAdts)
+fn ensureLayoutEnvDepth(env: &mut LowerCtxEnv, ty: TyId, depth: u32) -> Result<LayoutId, LayoutError> {
+  return ensureLayout(env.a, env.types, env.traitEnv, env.solver, env.layouts, env.adts, ty, depth)
 }
 
-fn ensureLayoutEnvDepth(env: &mut LowerCtxEnv, ty: TyId, depth: u32) -> Result<LayoutId, LayoutError> {
-  if (ty == NO_TY || depth > 16u32) {
-    return .Err(LayoutError.InvalidType)
+/// Reports the type that contains itself or is too large, once.
+fn reportLayoutError(env: &mut LowerCtxEnv, err: LayoutError) -> Result<bool, AllocError> {
+  const ty = env.layouts.failedTy
+  if (env.layoutFailed.contains(&ty)) { return .Ok(false) }
+  _ = try env.layoutFailed.insert(ty, true)
+  const isCycle = err == LayoutError.CycleDetected
+  var msg = try ByteBuf.fromStr(env.a, isCycle ? "cycle detected when computing layout of `" : "values of the type `")
+  _ = try traits.describeTy(env.traitEnv, env.types, ty, env.interner, &mut msg)
+  try msg.pushStr(isCycle ? "`" : "` are too big for the target architecture")
+  var span = env.curSpan
+  if (isCycle && ty != NO_TY && env.types.node(ty).kind == TyKind.Adt) {
+    if let .Some(adt) = env.traitEnv.getAdt(env.types.node(ty).defId) { span = adt.span }
   }
-  const fast = env.layouts.layoutOf(env.types, env.adts, ty)
-  match fast {
-    .Ok(l) => { return .Ok(l) },
-    .Err(e) => {
-      if (e != LayoutError.InvalidType) {
-        return .Err(e)
-      }
-    },
-  }
-
-  const tn = *env.types.node(ty)
-  match tn.kind {
-    TyKind.Tuple => {
-      const elems = match Vec<TyId>.fromSlice(env.a, env.types.tyListSlice(tn.tyList)) {
-        .Ok(v) => v,
-        .Err(_) => { return .Err(LayoutError.AllocFailed) },
-      }
-      for (var i: usize = 0; i < elems.len(); i++) {
-        _ = try ensureLayoutEnvDepth(env, elems.asSlice()[i], depth + 1u32)
-      }
-      return env.layouts.layoutOf(env.types, env.adts, ty)
-    },
-    TyKind.Array | TyKind.Slice => {
-      _ = try ensureLayoutEnvDepth(env, tn.inner, depth + 1u32)
-      return env.layouts.layoutOf(env.types, env.adts, ty)
-    },
-    TyKind.Closure => {
-      const ga = match Vec<GenericArg>.fromSlice(env.a, env.types.genericArgsSlice(tn.args)) {
-        .Ok(v) => v,
-        .Err(_) => { return .Err(LayoutError.AllocFailed) },
-      }
-      for (var ci: usize = 2usize; ci < closureCapturesEnd(ga.asSlice()); ci++) {
-        if (ga.asSlice()[ci].kind == GenericArgKind.TypeArg && ga.asSlice()[ci].ty != NO_TY) {
-          _ = try ensureLayoutEnvDepth(env, ga.asSlice()[ci].ty, depth + 1u32)
-        }
-      }
-      return env.layouts.layoutOf(env.types, env.adts, ty)
-    },
-    TyKind.Adt => {
-      const tmpAdts = try buildNormalizedTmpAdts(env, tn.defId, tn.args, depth)
-      return env.layouts.layoutOf(env.types, &tmpAdts, ty)
-    },
-    TyKind.Coroutine => {
-      // The registered fields use the generics of the enclosing item: the arguments after the
-      // output and the upvar tuple.
-      const ga = match Vec<GenericArg>.fromSlice(env.a, env.types.genericArgsSlice(tn.args)) {
-        .Ok(v) => v,
-        .Err(_) => { return .Err(LayoutError.AllocFailed) },
-      }
-      var parentArgs = GenericArgs.empty()
-      if (ga.len() > 2usize) {
-        parentArgs = match env.types.internGenericArgs(ga.asSlice()[2usize..ga.len()]) {
-          .Ok(v) => v,
-          .Err(_) => { return .Err(LayoutError.AllocFailed) },
-        }
-      }
-      const tmpAdts = try buildNormalizedTmpAdts(env, tn.defId, parentArgs, depth)
-      return env.layouts.layoutOf(env.types, &tmpAdts, ty)
-    },
-    TyKind.Ref | TyKind.RawPtr => {
-      if (isIgnorableZstTy(env.types, tn.inner)) {
-        const unitTy = env.types.tyUnit
-        const unitPtrTy = (tn.kind == TyKind.Ref)
-        ? match env.types.mkRef(tn.region, unitTy, tn.mutability) {
-          .Ok(t) => t,
-          .Err(_) => { return .Err(LayoutError.AllocFailed) },
-        }
-        : match env.types.mkRawPtr(unitTy, tn.mutability) {
-          .Ok(t) => t,
-          .Err(_) => { return .Err(LayoutError.AllocFailed) },
-        }
-        const uLid = try ensureLayoutEnvDepth(env, unitPtrTy, depth + 1u32)
-        _ = match env.layouts.cache.insert(ty, uLid) {
-          .Ok(old) => old,
-          .Err(_) => { return .Err(LayoutError.AllocFailed) },
-        }
-        return .Ok(uLid)
-      }
-      if (tn.inner != NO_TY) {
-        if (env.types.node(tn.inner).kind == TyKind.Coroutine) {
-          _ = try ensureLayoutEnvDepth(env, tn.inner, depth + 1u32)
-          return env.layouts.layoutOf(env.types, env.adts, ty)
-        }
-        if (env.types.node(tn.inner).kind == TyKind.Adt) {
-          const inn = *env.types.node(tn.inner)
-          const tmpAdts = try buildNormalizedTmpAdts(env, inn.defId, inn.args, depth)
-          return env.layouts.layoutOf(env.types, &tmpAdts, ty)
-        }
-        if (env.types.node(tn.inner).kind == TyKind.Array
-          || env.types.node(tn.inner).kind == TyKind.Slice
-          || env.types.node(tn.inner).kind == TyKind.Tuple) {
-          _ = try ensureLayoutEnvDepth(env, tn.inner, depth + 1u32)
-          return env.layouts.layoutOf(env.types, env.adts, ty)
-        }
-      }
-      return .Err(LayoutError.InvalidType)
-    },
-    _ => { return .Err(LayoutError.InvalidType) },
-  }
+  return env.diags.emitError(isCycle ? DiagCode.CyclicTypeAlias : DiagCode.None, span, msg.asBytes())
 }
 
 fn computeTypeReprEnv(env: &mut LowerCtxEnv, tyIn: TyId) -> Result<TypeRepr, AllocError> {
@@ -850,51 +688,27 @@ fn computeTypeReprEnv(env: &mut LowerCtxEnv, tyIn: TyId) -> Result<TypeRepr, All
   }
   var ty = tyIn
   if (ty != NO_TY && tyHasProjection(env.types, ty)) {
-    var infer = InferTable.new(env.a)
-    ty = try env.solver.normalizeTy(env.traitEnv, env.types, &mut infer, 0u32, ty)
+    ty = try instantiateErasedTy(env.a, env.types, env.traitEnv, env.solver, ty, NO_TY, GenericArgs.empty())
   }
   if (!isIgnorableZstTy(env.types, ty)) {
     if let .Err(err) = ensureLayoutEnvDepth(env, ty, 0u32) {
+      if (err == LayoutError.CycleDetected || err == LayoutError.SizeOverflow) {
+        _ = try reportLayoutError(env, err)
+        env.layoutErrors += 1
+        return .Ok(computeTypeRepr(env.types, env.layouts, env.adts, env.types.tyUnit, env.addrBits))
+      }
       var buf = try ByteBuf.fromSlice(env.a, "rust.lower_ssa: computeTypeReprEnv LayoutError=")
       try buf.pushU64(@cast<u64>(@cast<u8>(err)))
-      const tn = *env.types.node(ty)
-      try buf.pushStr(" kind=")
-      try buf.pushU64(@cast<u64>(@cast<u8>(tn.kind)))
-      if ((tn.kind == TyKind.Ref || tn.kind == TyKind.RawPtr) && tn.inner != NO_TY) {
-        const inn = *env.types.node(tn.inner)
-        try buf.pushStr(" inner=")
-        try buf.pushU64(@cast<u64>(@cast<u8>(inn.kind)))
-        if (inn.kind == TyKind.Projection) {
-          try buf.pushStr(" proj=")
-          if (inn.name != NO_SYMBOL) { try buf.pushBytes(env.interner.resolve(inn.name)) }
-          try buf.pushStr(" tr=")
-          try buf.pushU64(@cast<u64>(inn.defId.krate))
-          try buf.pushStr(":")
-          try buf.pushU64(@cast<u64>(inn.defId.index))
-          const pga = env.types.genericArgsSlice(inn.args)
-          if (pga.len > 0usize && pga[0].kind == GenericArgKind.TypeArg && pga[0].ty != NO_TY) {
-            try buf.pushStr(" self=")
-            try buf.pushU64(@cast<u64>(@cast<u8>(env.types.node(pga[0].ty).kind)))
-          }
-        }
-      }
+      try buf.pushStr(" for `")
+      _ = try traits.describeTy(env.traitEnv, env.types, ty, env.interner, &mut buf)
+      try buf.push('`')
+      const tn = env.types.node(ty)
       if (tn.kind == TyKind.Adt) {
-        if let .Some(adt) = env.traitEnv.getAdt(tn.defId) {
-          if (adt.name != NO_SYMBOL) {
-            try buf.pushStr(" adt=")
-            try buf.pushBytes(env.interner.resolve(adt.name))
-          }
-        }
-        const ga = env.types.genericArgsSlice(tn.args)
-        for (var gi: usize = 0; gi < ga.len; gi++) {
-          try buf.pushStr(" ga=")
-          try buf.pushU64(@cast<u64>(@cast<u8>(ga[gi].kind)))
-          if (ga[gi].kind == GenericArgKind.TypeArg && ga[gi].ty != NO_TY) {
-            try buf.pushStr(":")
-            try buf.pushU64(@cast<u64>(@cast<u8>(env.types.node(ga[gi].ty).kind)))
-          }
-        }
+        try buf.pushStr(" of crate ")
+        try buf.pushU64(@cast<u64>(tn.defId.krate))
       }
+      try buf.pushStr(" in ")
+      try buf.pushBytes(env.curSymbol)
       compiler_bug.panicBytes(buf.asBytes())
     }
   }
@@ -915,6 +729,7 @@ fn addRodataBytes(
   const existing = roObjects.asSlice()
   for (var i: usize = 0; i < existing.len; i++) {
     if (text.eq(existing[i].symbol.asBytes(), sym.asBytes())) {
+      if (existing[i].alignment < align) { roObjects.asMutSlice()[i].alignment = align }
       return .Ok(sym)
     }
   }
@@ -923,6 +738,27 @@ fn addRodataBytes(
     .symbol = try sym.clone(a),
     .alignment = maxU64(1u64, align),
     .image = img,
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  })
+  return .Ok(sym)
+}
+
+/// Adds the memory of a constant under the name that `const_eval` gives equal memory which other
+/// constants point to, so that both have one address.
+fn addConstBytes(a: AllocRef, roObjects: &mut Vec<DataObject>, bytes: &[u8], align: u64) -> Result<ByteBuf, AllocError> {
+  const sym = try constMemoryName(a, bytes, align)
+  const existing = roObjects.asSlice()
+  for (var i: usize = 0; i < existing.len; i++) {
+    if (text.eq(existing[i].symbol.asBytes(), sym.asBytes())) { return .Ok(sym) }
+  }
+  try roObjects.push(DataObject {
+    .symbol = try sym.clone(a),
+    .alignment = maxU64(1u64, align),
+    .image = try ByteBuf.fromSlice(a, bytes),
     .pointers = Vec<DataPointer>.new(a),
     .framed = false,
     .local = false,
@@ -1245,14 +1081,19 @@ fn spanSite(span: Span) -> PanicSite {
 
 /// The file (as named on the command line), line and column of `span`'s start, or `<unknown>`
 /// 1:1 when it has no file here.
-struct SpanLineCol<'a> {
-  file: &'a [u8],
-  line: u32,
-  col: u32,
+pub struct SpanLineCol<'a> {
+  pub file: &'a [u8],
+  pub line: u32,
+  pub col: u32,
 }
 
-fn spanLineCol<'a>(sourceMapOpt: Option<&'a SourceMap>, span: Span, foreign: bool) -> SpanLineCol<'a> {
+pub fn spanLineCol<'a>(sourceMapOpt: Option<&'a SourceMap>, span: Span, foreign: bool) -> SpanLineCol<'a> {
   if let .Some(sm) = sourceMapOpt {
+    if (span.isForeign()) {
+      return SpanLineCol {
+        .file = sm.foreignFileName(span), .line = span.start, .col = span.end - span.start
+      }
+    }
     if (span.fileId != NO_FILE_ID && !foreign) {
       if let .Some(sf) = sm.file(span.fileId) {
         const lc = sf.lookupLineCol(span.start)
@@ -1265,14 +1106,17 @@ fn spanLineCol<'a>(sourceMapOpt: Option<&'a SourceMap>, span: Span, foreign: boo
 
 /// Byte offsets of `core::panic::Location { file: &str, line: u32, col: u32 }`: repr(Rust) keeps
 /// this order on every target (the fields are sorted by alignment, stably).
-fn locationFileOffset() -> u64 { return 0u64 }
-fn locationLineOffset(ptrBytes: u64) -> u64 { return 2u64 * ptrBytes }
-fn locationColOffset(ptrBytes: u64) -> u64 { return 2u64 * ptrBytes + 4u64 }
+pub fn locationFileOffset() -> u64 { return 0u64 }
+pub fn locationLineOffset(ptrBytes: u64) -> u64 { return 2u64 * ptrBytes }
+pub fn locationColOffset(ptrBytes: u64) -> u64 { return 2u64 * ptrBytes + 4u64 }
 
 /// Emits the address of a static `Location` for `site`'s span (deduplicated by content).
 fn emitStaticLocation(env: &mut LowerCtxEnv, f: &mut SsaFunction, span: Span, foreign: bool) -> Result<u64, AllocError> {
   const lc = spanLineCol(env.sourceMapOpt, span, foreign)
-  const fSym = try addRodataBytes(env.a, env.roObjects, "_vr_locf_", lc.file, 1u64)
+  // `Location::file_as_c_str` reads the byte after the name.
+  var file = try ByteBuf.fromSlice(env.a, lc.file)
+  try file.push(0u8)
+  const fSym = try addRodataBytes(env.a, env.roObjects, "_vr_locf_", file.asBytes(), 1u64)
   const pb = @cast<usize>(env.ptrBytes)
   const offFile = @cast<usize>(locationFileOffset())
   const offLine = @cast<usize>(locationLineOffset(env.ptrBytes))
@@ -1672,10 +1516,34 @@ fn parseDecimalU32(s: &[u8]) -> Option<u32> {
   return .Some(@cast<u32>(val))
 }
 
+/// The symbol of the static or vtable that `ce.encodeFnRelocSym` wrote as `rawSym`.
+fn resolveItemRelocSymbolName(env: &mut LowerCtxEnv, rawSym: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+  const isVt = text.startsWith(rawSym, "__silk_vtable_reloc:")
+  if (!isVt && !text.startsWith(rawSym, "__silk_static_reloc:")) { return .Ok(.None) }
+  var parts: [5]u32 = {}
+  var n: usize = 0usize
+  var from: usize = 20usize
+  for (var i: usize = 20; i <= rawSym.len && n < 5usize; i++) {
+    if (i < rawSym.len && rawSym[i] != ':') { continue }
+    if let .Some(v) = parseDecimalU32(rawSym[from..i]) { parts[n] = v }
+    n += 1usize
+    from = i + 1usize
+  }
+  const defId = DefId.new(parts[0], parts[1])
+  if (isVt) {
+    if let .Some(vtId) = env.mono.lookupVtable(parts[2], defId, GenericArgs { .start = parts[3], .len = parts[4] }) {
+      return .Ok(.Some(try env.mono.vtable(vtId).symbol.clone(env.a)))
+    }
+    return .Ok(.None)
+  }
+  if let .Some(st) = env.mono.lookupStatic(defId) { return .Ok(.Some(try env.mono.staticAt(st).symbol.clone(env.a))) }
+  return .Ok(.None)
+}
+
 fn resolveFnRelocSymbolName(env: &mut LowerCtxEnv, rawSym: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
   const prefix: &[u8] = "__silk_fn_reloc:"
   if (!text.startsWith(rawSym, prefix)) {
-    return .Ok(.None)
+    return resolveItemRelocSymbolName(env, rawSym)
   }
   const rest = rawSym[prefix.len..rawSym.len]
   var colon1: usize = ~0usize
@@ -1700,7 +1568,7 @@ fn resolveFnRelocSymbolName(env: &mut LowerCtxEnv, rawSym: &[u8]) -> Result<Opti
   if let .Some(k) = krateOpt { krate = k } else { return .Ok(.None) }
   if let .Some(ix) = indexOpt { index = ix } else { return .Ok(.None) }
   const defId = DefId.new(krate, index)
-  const kind = isClosure ? MonoItemKind.ClosureFnPtrShim : MonoItemKind.Fn
+  const kind = isClosure ? MonoItemKind.ClosureFnPtrShim : fnItemKind(env.traitEnv, defId)
   // A generic function's arguments follow as `:start:len`.
   if (colon2 + 3usize < rest.len && rest[colon2 + 2usize] == ':') {
     const argsPart = rest[(colon2 + 3usize)..rest.len]
@@ -1717,8 +1585,14 @@ fn resolveFnRelocSymbolName(env: &mut LowerCtxEnv, rawSym: &[u8]) -> Result<Opti
     if let .Some(st) = stOpt {
       if let .Some(ln) = lnOpt {
         const fnArgs = GenericArgs { .start = st, .len = ln }
+        if (isClosure) {
+          if let .Some(mId) = env.mono.lookupInstance(kind, defId, fnArgs, NO_TY) {
+            return .Ok(.Some(try env.mono.instance(mId).symbol.clone(env.a)))
+          }
+          return .Ok(.None)
+        }
         // A trait method names the selected impl's.
-        const resolved = try resolveConcreteCall(
+        const resolved = try resolveFnValue(
           env.a, defId, fnArgs, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
         )
         if let .Some(mId) = env.mono.lookupInstance(resolved.kind, resolved.defId, resolved.args, resolved.selfTy) {
@@ -1797,7 +1671,38 @@ fn internMirConstBytesObject(
     }
   }
   *elemCountOut = sliceElemCount
-  return addRodataBytes(env.a, env.roObjects, "_vr_ro_", slice, sliceAlign)
+  return addConstBytes(env.a, env.roObjects, slice, sliceAlign)
+}
+
+/// The value of const item `defId`, if it was evaluated.
+fn cachedConstVal(env: &LowerCtxEnv, defId: DefId) -> Option<CeConstVal> {
+  const at = match env.constInterp.constByDef.get(&defKey(defId)) {
+    .Some(i) => @cast<usize>(*i),
+    .None => { return .None },
+  }
+  if let .Some(cv) = &env.constInterp.constItems.asSlice()[at].cachedVal {
+    if let .Ok(c) = cv.clone(env.a, Span.empty()) { return .Some(c) }
+  }
+  return .None
+}
+
+/// The most that the stack pointer itself is aligned to.
+const STACK_ALIGN: u64 = 16
+
+/// The address of a new stack slot. One that needs more than the alignment of the stack gets room
+/// for an aligned address inside.
+fn alignedSlot(f: &mut SsaFunction, size: u64, alignment: u64) -> Result<u64, AllocError> {
+  if (alignment <= STACK_ALIGN) { return f.slotOf(maxU64(1u64, size), alignment) }
+  const start = try f.slotOf(maxU64(1u64, size) + alignment - STACK_ALIGN, STACK_ALIGN)
+  const ptrKind = f.addressKind()
+  const is32 = ptrKind.equals(Kind.address(32))
+  const word = Kind.integer(is32 ? 32usize : 64usize)
+  const from = try f.cast(Cast.PtrToInt, start, word)
+  const room = try f.exactConstant(word, alignment - 1u64, 0u64)
+  const past = try f.binary(Binary.Add, from, room)
+  const mask = try f.exactConstant(word, (is32 ? 0x1_0000_0000u64 - alignment : ~(alignment - 1u64)), 0u64)
+  const at = try f.binary(Binary.And, past, mask)
+  return f.cast(Cast.IntToPtr, at, ptrKind)
 }
 
 fn evalMirConstPair(
@@ -1846,7 +1751,7 @@ fn evalMirConstPair(
   if ((tn.kind == TyKind.FnPtr || tn.kind == TyKind.RawPtr) && mc.defId.isValid()
     && mc.val.kind != ConstValKind.Unevaluated && mc.val.kind != ConstValKind.Int && mc.val.kind != ConstValKind.Uint
     && mc.val.kind != ConstValKind.Bool && mc.val.kind != ConstValKind.Char) {
-    if let .Some(_) = env.traitEnv.getFn(mc.defId) {
+    if (!Type.isVariant(&env.traitEnv.getFn(mc.defId), .None) || !Type.isVariant(&env.traitEnv.getCtor(mc.defId), .None)) {
       const subArgs = try instantiateErasedArgs(
         env.a, env.types, env.traitEnv, env.solver, mc.genericArgs, callerArgs
       )
@@ -1913,7 +1818,7 @@ fn evalMirConstPair(
   if (mc.defId.isValid()) {
     // A generic impl's or trait's constant, evaluated by mono for the arguments of this use.
     var instCv = Option<CeConstVal>.None
-    if (!mc.genericArgs.isEmpty()) {
+    if (!mc.genericArgs.isEmpty() || mc.val.kind == ConstValKind.Unevaluated) {
       const instArgs = try instantiateErasedArgs(env.a, env.types, env.traitEnv, env.solver, mc.genericArgs, callerArgs)
       if let .Some(cv) = env.constInterp.lookupInstConst(mc.defId, instArgs) {
         if let .Ok(c) = cv.clone(env.a, Span.empty()) { instCv = .Some(c) }
@@ -2047,7 +1952,7 @@ fn evalMirConstPair(
               }
             }
           }
-          const roSym = try addRodataBytes(env.a, env.roObjects, "_vr_ro_", sl, objAlign)
+          const roSym = try addConstBytes(env.a, env.roObjects, sl, objAlign)
           const ptrVal = try f.symbolAddress(roSym.asBytes(), 0u64, false)
           if (co.isFatSlice) {
             if (repr.cls == ReprClass.ScalarPair) {
@@ -2060,17 +1965,7 @@ fn evalMirConstPair(
       }
     }
     var foundCv = instCv
-    const cItems = env.constInterp.constItems.asSlice()
-    for (var ci: usize = 0; ci < cItems.len && Type.isVariant(&foundCv, .None); ci++) {
-      if (cItems[ci].defId.equals(effConstDef)) {
-        if let .Some(cv) = &cItems[ci].cachedVal {
-          if let .Ok(cvCopy) = cv.clone(env.a, Span.empty()) {
-            foundCv = .Some(cvCopy)
-          }
-        }
-        break
-      }
-    }
+    if (Type.isVariant(&foundCv, .None)) { foundCv = cachedConstVal(env, effConstDef) }
     if let .Some(cvCopy) = foundCv {
       var tmpAux = Vec<DataObject>.new(env.a)
       const dobjRes = env.constInterp.emitDataObject(
@@ -2128,7 +2023,17 @@ fn evalMirConstPair(
     }
   }
 
-  // Zero-initialized fallback for constants without payload
+  if (repr.size > 0u64) {
+    var buf = try ByteBuf.fromSlice(env.a, "rust.lower_ssa: no value for constant `")
+    if let .Some(vi) = env.traitEnv.getValue(mc.defId) {
+      if (vi.name != NO_SYMBOL) { try buf.pushBytes(env.interner.resolve(vi.name)) }
+    }
+    try buf.pushStr("` of type `")
+    _ = try traits.describeTy(env.traitEnv, env.types, ty, env.interner, &mut buf)
+    try buf.pushStr("` in ")
+    try buf.pushBytes(env.curSymbol)
+    compiler_bug.panicBytes(buf.asBytes())
+  }
   if (repr.cls == ReprClass.Scalar) {
     if (repr.isBoolA) { return .Ok(PairVals { .v0 = try f.flag(false), .v1 = none() }) }
     if (repr.isPtr) { return .Ok(PairVals { .v0 = try f.null(), .v1 = none() }) }
@@ -2139,8 +2044,7 @@ fn evalMirConstPair(
     var v1 = repr.isBoolB ? try f.flag(false) : (repr.kindB.isAddress() ? try f.null() : try f.exactConstant(repr.kindB, 0u64, 0u64))
     return .Ok(PairVals { .v0 = v0, .v1 = v1 })
   }
-  const slot = try f.declareSlot(maxU64(1u64, repr.size), repr.align)
-  const sAddr = try f.slotAddress(slot)
+  const sAddr = try alignedSlot(f, repr.size, repr.align)
   if (repr.size > 0u64) {
     _ = try f.fill(sAddr, 0u8, repr.size)
   }
@@ -2291,6 +2195,7 @@ fn arrayOrSliceInfo(
 }
 
 fn localBaseAddr(ctx: &mut FnLowerCtx, localId: u32) -> Result<u64, AllocError> {
+  if (localId == ctx.promoLocal) { return .Ok(ctx.promoAddr) }
   if (ctx.isCleanupFn) {
     const ls = ctx.locals.asSlice()[@cast<usize>(localId)]
     if (ls.cleanupIdx != USIZE_MAX) {
@@ -2383,7 +2288,13 @@ fn resolvePlace(
   for (var pi: usize = 0; pi < projs.len(); pi++) {
     match projs.asSlice()[pi] {
       Projection.Deref => {
-        const curRepr = try computeTypeReprEnv(env, curTy)
+        var curRepr = try computeTypeReprEnv(env, curTy)
+        const ptrNode = *env.types.node(curTy)
+        if (ptrNode.kind == TyKind.Adt && ptrNode.args.len > 1u32 && ptrNode.defId.equals(env.traitEnv.wellKnown.tyBox)) {
+          // An allocator may stand after the pointer of the box.
+          const ptrField = getStructOrTupleFieldLayout(env, curTy, 0u32, 0u32)
+          curRepr = try computeTypeReprEnv(env, ptrField.ty)
+        }
         if (curAddr == none() || curRepr.cls == ReprClass.Zst) {
           const projTy = try placeTypeAfterProjs(env, ctx, body, place)
           return .Ok(PlaceResolved {
@@ -2587,6 +2498,198 @@ fn storePairToPlace(
 }
 
 // -------------------------------------------------------------------------------------------------
+// Checks Of Undefined Behavior (debug assertions)
+// -------------------------------------------------------------------------------------------------
+/// Continues in a new block when `ok` holds; otherwise panics without unwinding.
+fn emitUbCheck(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  ok: u64,
+  kind: u64,
+  msg: &[u8],
+  a: u64,
+  b: u64,
+  span: Span,
+) -> Result<bool, AllocError> {
+  const bPass = try ctx.f.newBlock()
+  const bFail = try ctx.f.newBlock()
+  _ = try ctx.f.branchExpecting(ok, bPass, bFail, ssaExpectTrue)
+  ctx.f.startBlock(bFail)
+  const site = panicSite(ctx, span)
+  _ = try emitCheckPanicCall(env, &mut ctx.f, kind, msg, site, a, b)
+  ctx.f.startBlock(bPass)
+  return .Ok(true)
+}
+
+/// Checks the raw pointer `place` is reached through, before it is read, written or borrowed: it
+/// must be aligned for its pointee, and not null unless a zero-sized value is read or written.
+fn emitPlaceUbChecks(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  place: Place,
+  isBorrow: bool,
+  span: Span,
+) -> Result<bool, AllocError> {
+  if (!ctx.ubChecks || ctx.isCleanupFn || place.projLen == 0u32) { return .Ok(true) }
+  const projs = body.placeProjections(place)
+  var di = projs.len
+  while (di > 0usize) {
+    if let Projection.Deref = projs[di - 1usize] { break }
+    di -= 1usize
+  }
+  if (di == 0usize) { return .Ok(true) }
+  di -= 1usize
+  var ptrPlace = place
+  ptrPlace.projLen = @cast<u32>(di)
+  const ptrTy = try placeTypeAfterProjs(env, ctx, body, ptrPlace)
+  if (ptrTy == NO_TY || env.types.node(ptrTy).kind != TyKind.RawPtr) { return .Ok(true) }
+  const pointee = env.types.node(ptrTy).inner
+  if ((try computeTypeReprEnv(env, ptrTy)).cls != ReprClass.Scalar) { return .Ok(true) }
+  const pr = try computeTypeReprEnv(env, pointee)
+  const ov = try loadPlacePair(env, ctx, body, ptrPlace)
+  const addr = try ctx.f.cast(Cast.PtrToInt, ov.pv.v0, ctx.wordKind)
+
+  // A borrow of a field needs only the field to be aligned.
+  var align = pr.align
+  var alignAddr = addr
+  if (isBorrow && di + 1usize < projs.len) {
+    const fieldTy = try placeTypeAfterProjs(env, ctx, body, place)
+    if (fieldTy != NO_TY) {
+      const fr = try computeTypeReprEnv(env, fieldTy)
+      const target = try resolvePlace(env, ctx, body, place)
+      align = (target.addr != none() && target.meta == none()) ? fr.align : 1u64
+      if (align > 1u64) { alignAddr = try ctx.f.cast(Cast.PtrToInt, target.addr, ctx.wordKind) }
+    }
+  }
+  const zero = try ctx.f.word(0u64)
+  if (align > 1u64) {
+    const c1 = try ctx.f.word(align - 1u64)
+    const low = try ctx.f.binary(Binary.And, alignAddr, c1)
+    const aligned = try ctx.f.compare(Predicate.Eq, low, zero)
+    const alignV = try ctx.f.word(align)
+    _ = try emitUbCheck(
+      env, ctx, aligned, rust_rt.CHECK_PANIC_MISALIGNED, "misaligned pointer dereference", alignV, alignAddr, span
+    )
+  }
+  if (isBorrow || pr.size > 0u64) {
+    const nonNull = try ctx.f.compare(Predicate.Ne, addr, zero)
+    const msg: &[u8] = isBorrow ? "null reference produced" : "null pointer dereference occurred"
+    _ = try emitUbCheck(env, ctx, nonNull, rust_rt.CHECK_PANIC_NOUNWIND, msg, none(), none(), span)
+  }
+  return .Ok(true)
+}
+
+fn emitOperandUbChecks(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  op: &Operand,
+  span: Span,
+) -> Result<bool, AllocError> {
+  return match *op {
+    Operand.Copy(pl) => emitPlaceUbChecks(env, ctx, body, pl, false, span),
+    Operand.Move(pl) => emitPlaceUbChecks(env, ctx, body, pl, false, span),
+    Operand.Constant(_) => .Ok(true),
+  }
+}
+
+fn emitAssignUbChecks(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  dest: Place,
+  rvalue: &Rvalue,
+  span: Span,
+) -> Result<bool, AllocError> {
+  if (!ctx.ubChecks || ctx.isCleanupFn) { return .Ok(true) }
+  match *rvalue {
+    Rvalue.Use(op) => { _ = try emitOperandUbChecks(env, ctx, body, &op, span) },
+    Rvalue.Repeat { operand, .. } => { _ = try emitOperandUbChecks(env, ctx, body, &operand, span) },
+    Rvalue.Cast { operand, .. } => { _ = try emitOperandUbChecks(env, ctx, body, &operand, span) },
+    Rvalue.UnaryOp { operand, .. } => { _ = try emitOperandUbChecks(env, ctx, body, &operand, span) },
+    Rvalue.BinaryOp { lhs, rhs, .. } => {
+      _ = try emitOperandUbChecks(env, ctx, body, &lhs, span)
+      _ = try emitOperandUbChecks(env, ctx, body, &rhs, span)
+    },
+    Rvalue.Ref { place, .. } => { _ = try emitPlaceUbChecks(env, ctx, body, place, true, span) },
+    Rvalue.Aggregate { opsStart, opsLen, .. } => {
+      const ops = body.rvalueOperands(opsStart, opsLen)
+      for (var i: usize = 0; i < ops.len; i++) {
+        _ = try emitOperandUbChecks(env, ctx, body, &ops[i], span)
+      }
+    },
+    _ => {},
+  }
+  return emitPlaceUbChecks(env, ctx, body, dest, false, span)
+}
+
+/// Checks the tag of the bytes at `addr`, transmuted from `srcTy`, before they become the enum `enumTy`.
+fn emitEnumTransmuteCheck(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  srcTy: TyId,
+  enumTy: TyId,
+  addr: u64,
+  span: Span,
+) -> Result<bool, AllocError> {
+  const msg = "trying to construct an enum from an invalid value"
+  const lid = match ensureLayoutEnvDepth(env, enumTy, 0u32) {
+    .Ok(l) => l,
+    .Err(_) => { return .Ok(true) },
+  }
+  var isNiche = false
+  var untagged = 0u32
+  var tagOff = 0u64
+  var tagSz = 0u8
+  var nicheRange = WrappingRange.full(1u8)
+  var isEmpty = false
+  var valid = Vec<u64>.new(env.a)
+  match &env.layouts.get(lid).variants {
+    .Empty => { isEmpty = true },
+    .Single { .. } => { return .Ok(true) },
+    .Multiple { tagEncoding, tagOffset, tagSize, untaggedVariant, nicheRange: nr, variants, .. } => {
+      isNiche = *tagEncoding == TagEncodingKind.Niche
+      untagged = *untaggedVariant
+      tagOff = *tagOffset
+      tagSz = *tagSize
+      nicheRange = *nr
+      const vs = variants.asSlice()
+      for (var i: usize = 0; i < vs.len; i++) {
+        if (!isNiche || vs[i].variantIdx != untagged) { try valid.push(vs[i].physTagLo) }
+      }
+    },
+  }
+  if (isEmpty) {
+    if let .Ok(srcLid) = ensureLayoutEnvDepth(env, srcTy, 0u32) {
+      if (env.layouts.get(srcLid).isUninhabited) { return .Ok(true) }
+    }
+    const never = try ctx.f.flag(false)
+    const c3 = try ctx.f.word(0u64)
+    return emitUbCheck(env, ctx, never, rust_rt.CHECK_PANIC_ENUM, msg, c3, none(), span)
+  }
+  if (tagSz == 0u8 || tagSz > 8u8) { return .Ok(true) }
+  const tagK = Kind.integer(@cast<usize>(tagSz) * 8usize)
+  const tag = try ctx.f.load(tagK, addr, tagOff, @cast<usize>(tagSz))
+  var ok = try ctx.f.flag(false)
+  for (var i: usize = 0; i < valid.len(); i++) {
+    const c4 = try ctx.f.exactConstant(tagK, valid.asSlice()[i], 0u64)
+    const eq = try ctx.f.compare(Predicate.Eq, tag, c4)
+    ok = try ctx.f.binary(Binary.Or, ok, eq)
+  }
+  if (isNiche) {
+    const c5 = try ctx.f.exactConstant(tagK, nicheRange.start.lo, nicheRange.start.hi)
+    const ge = try ctx.f.compare(Predicate.Uge, tag, c5)
+    const c6 = try ctx.f.exactConstant(tagK, nicheRange.end.lo, nicheRange.end.hi)
+    const le = try ctx.f.compare(Predicate.Ule, tag, c6)
+    const inRange = try ctx.f.binary(nicheRange.start.le(nicheRange.end) ? Binary.And : Binary.Or, ge, le)
+    ok = try ctx.f.binary(Binary.Or, ok, inRange)
+  }
+  const shown = try emitIntCast(&mut ctx.f, tag, false, ctx.wordKind)
+  return emitUbCheck(env, ctx, ok, rust_rt.CHECK_PANIC_ENUM, msg, shown, none(), span)
+}
+
+// -------------------------------------------------------------------------------------------------
 // Rvalue Lowering
 // -------------------------------------------------------------------------------------------------
 fn findCleanupStateId(ctx: &FnLowerCtx, mirBb: BasicBlockId) -> u64
@@ -2745,6 +2848,21 @@ fn emitCheckedBinOp(
   return f.binary(binOp, lhs, rhs)
 }
 
+/// A callable value of type `&&F` as the `&F` it points to, read through the outer references.
+fn peelCallableRefs(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, v: OperandVal) -> Result<OperandVal, AllocError> {
+  const target = peelToOneRef(env.types, v.ty)
+  if (target == v.ty) { return .Ok(v) }
+  var cur = v.ty
+  var pv = v.pv
+  var repr = v.repr
+  while (cur != target) {
+    cur = env.types.node(cur).inner
+    repr = try computeTypeReprEnv(env, cur)
+    pv = try loadPairFromAddr(&mut ctx.f, &repr, pv.v0, false)
+  }
+  return .Ok(OperandVal { .pv = pv, .repr = repr, .ty = cur })
+}
+
 fn unwrapPointeeForUnsize(env: &mut LowerCtxEnv, ty: TyId) -> TyId {
   var cur = ty
   var depth: u32 = 0u32
@@ -2809,8 +2927,8 @@ fn unwrapUnsizeTailLower(env: &mut LowerCtxEnv, srcPointee: TyId, dstPointee: Ty
       if let .Some(adt) = env.traitEnv.getAdt(sn.defId) {
         if (!adt.fields.isEmpty()) {
           const lastFieldTy = adt.fields.asSlice()[adt.fields.len() - 1usize].ty
-          srcP = try substTy(env.a, env.types, lastFieldTy, sn.args)
-          dstP = try substTy(env.a, env.types, lastFieldTy, dn.args)
+          srcP = try instantiateErasedTy(env.a, env.types, env.traitEnv, env.solver, lastFieldTy, NO_TY, sn.args)
+          dstP = try instantiateErasedTy(env.a, env.types, env.traitEnv, env.solver, lastFieldTy, NO_TY, dn.args)
           continue
         }
       }
@@ -2834,32 +2952,114 @@ fn unwrapAddrOfUnsizePairLower(env: &mut LowerCtxEnv, srcPointee: TyId, dstWhole
   return unwrapUnsizeTailLower(env, srcPointee, dstP)
 }
 
+/// The trait of object type `ty` that is no auto trait; invalid when it has none.
+fn objectTrait(types: &TypeArena, ty: TyId) -> SeenTrait {
+  const preds = types.predListSlice(types.node(ty).preds)
+  for (var i: usize = 0; i < preds.len; i++) {
+    if (preds[i].kind == ExistentialPredKind.Trait && preds[i].defId.isValid()) {
+      return SeenTrait { .defId = preds[i].defId, .args = preds[i].args }
+    }
+  }
+  return SeenTrait { .defId = DefId.invalid(), .args = GenericArgs.empty() }
+}
+
 fn lookupDynVtableMetaVal(
   env: &mut LowerCtxEnv,
   f: &mut SsaFunction,
   srcPointee: TyId,
   dstPointee: TyId,
 ) -> Result<u64, AllocError> {
-  var prDef = DefId.invalid()
-  var prRawArgs = GenericArgs.empty()
-  {
-    const preds = env.types.predListSlice(env.types.node(dstPointee).preds)
-    for (var pi: usize = 0; pi < preds.len; pi++) {
-      if (preds[pi].kind == ExistentialPredKind.Trait && preds[pi].defId.isValid()) {
-        prDef = preds[pi].defId
-        prRawArgs = preds[pi].args
-        break
-      }
-    }
-  }
-  if (prDef.isValid()) {
-    const prArgs = try eraseRegionsInArgs(env.a, env.types, prRawArgs)
-    const erasedSrc = try eraseRegionsInTy(env.a, env.types, srcPointee)
-    if let .Some(vtId) = env.mono.lookupVtable(erasedSrc, prDef, prArgs) {
-      return f.symbolAddress(env.mono.vtable(vtId).symbol.asBytes(), 0u64, false)
-    }
+  const tr = objectTrait(env.types, dstPointee)
+  const prArgs = try eraseRegionsInArgs(env.a, env.types, tr.args)
+  const erasedSrc = try eraseRegionsInTy(env.a, env.types, srcPointee)
+  if let .Some(vtId) = env.mono.lookupVtable(erasedSrc, tr.defId, prArgs) {
+    return f.symbolAddress(env.mono.vtable(vtId).symbol.asBytes(), 0u64, false)
   }
   return f.word(0u64)
+}
+
+/// The vtable a pointer to `dstPointee` needs when it comes from a pointer to `srcPointee` with
+/// vtable `vptr`, for two object types: the vtable of a supertrait may be another one.
+fn upcastVptr(
+  env: &mut LowerCtxEnv,
+  f: &mut SsaFunction,
+  srcPointee: TyId,
+  dstPointee: TyId,
+  vptr: u64,
+) -> Result<u64, AllocError> {
+  if (srcPointee == NO_TY || dstPointee == NO_TY || srcPointee == dstPointee) { return .Ok(vptr) }
+  if (env.types.node(srcPointee).kind != TyKind.Dynamic || env.types.node(dstPointee).kind != TyKind.Dynamic) {
+    return .Ok(vptr)
+  }
+  const from = objectTrait(env.types, srcPointee)
+  const to = objectTrait(env.types, dstPointee)
+  if (!from.defId.isValid() || !to.defId.isValid()) { return .Ok(vptr) }
+  const fromArgs = try eraseRegionsInArgs(env.a, env.types, from.args)
+  const toArgs = try eraseRegionsInArgs(env.a, env.types, to.args)
+  if (from.defId.equals(to.defId)) { return .Ok(vptr) }
+  const vtId = try env.traitEnv.computeVtableLayout(env.types, env.solver, env.layouts, from.defId, fromArgs)
+  const methods = env.traitEnv.vtables.asSlice()[@cast<usize>(vtId)].methodSlots.len()
+  const supers = try env.traitEnv.vtableSupers(env.types, env.solver, env.layouts, vtId)
+  var at: usize = USIZE_MAX
+  for (var i: usize = 0; i < supers.len(); i++) {
+    if (supers.asSlice()[i].matches(to.defId, toArgs)) { at = i }
+  }
+  if (at == USIZE_MAX) { return .Ok(vptr) }
+  return f.load(
+    env.addrBits == 32usize ? Kind.address(32) : Kind.address(64), vptr, @cast<u64>(3 + methods + at) * env.ptrBytes,
+    @cast<usize>(env.ptrBytes)
+  )
+}
+
+/// Unsizes the box `src` of the type `srcTy` into `destPlace`, when the box holds an allocator with a
+/// size besides the pointer.
+fn lowerUnsizeOfBoxWithAllocator(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  destPlace: Place,
+  srcTy: TyId,
+  srcRepr: &TypeRepr,
+  src: PairVals,
+  dstTy: TyId,
+  dstRepr: &TypeRepr,
+) -> Result<bool, AllocError> {
+  const sn = *env.types.node(srcTy)
+  const dn = *env.types.node(dstTy)
+  if (srcTy == dstTy || sn.kind != TyKind.Adt || dn.kind != TyKind.Adt || !dn.defId.equals(sn.defId)
+    || !sn.defId.equals(env.traitEnv.wellKnown.tyBox)) { return .Ok(false) }
+  const srcAlloc = getStructOrTupleFieldLayout(env, srcTy, 0u32, 1u32)
+  const dstAlloc = getStructOrTupleFieldLayout(env, dstTy, 0u32, 1u32)
+  if (srcAlloc.ty == NO_TY) { return .Ok(false) }
+  const allocSize = (try computeTypeReprEnv(env, srcAlloc.ty)).size
+  if (allocSize == 0u64) { return .Ok(false) }
+  const from = try ctx.f.slotOf(srcRepr.size, srcRepr.align)
+  _ = try storePairToAddr(&mut ctx.f, srcRepr, src, from, false)
+  const to = try ctx.f.slotOf(dstRepr.size, dstRepr.align)
+  const up = try unwrapUnsizePairLower(env, srcTy, dstTy)
+  const ptrBytes = @cast<usize>(env.ptrBytes)
+  const data = try ctx.f.load(ctx.ptrKind, from, 0u64, ptrBytes)
+  _ = try ctx.f.store(data, to, 0u64, ptrBytes)
+  if (up.dstPointee != NO_TY) {
+    const toKind = env.types.node(up.dstPointee).kind
+    if (toKind == TyKind.Slice) {
+      const len = try ctx.f.word(arrayOrSliceInfo(env, up.srcPointee).staticCount)
+      _ = try ctx.f.store(len, to, env.ptrBytes, ptrBytes)
+    } else if (toKind == TyKind.Dynamic) {
+      const isUpcast = env.types.node(up.srcPointee).kind == TyKind.Dynamic
+      const oldVptr = isUpcast ? try ctx.f.load(ctx.ptrKind, from, env.ptrBytes, ptrBytes) : none()
+      const vptr = isUpcast
+        ? try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, oldVptr)
+      : try lookupDynVtableMetaVal(env, &mut ctx.f, up.srcPointee, up.dstPointee)
+      _ = try ctx.f.store(vptr, to, env.ptrBytes, ptrBytes)
+    }
+  }
+  const allocTo = try ctx.f.offset(to, dstAlloc.offset)
+  const allocFrom = try ctx.f.offset(from, srcAlloc.offset)
+  _ = try ctx.f.copyBytes(allocTo, allocFrom, allocSize)
+  const out = try loadPairFromAddr(&mut ctx.f, dstRepr, to, false)
+  _ = try storePairToPlace(env, ctx, body, destPlace, out)
+  return .Ok(true)
 }
 
 fn emitAddrOfPlace(
@@ -2886,6 +3086,12 @@ fn emitAddrOfPlace(
           && env.types.node(up.srcPointee).kind != TyKind.Dynamic) {
           metaV = try lookupDynVtableMetaVal(env, &mut ctx.f, up.srcPointee, up.dstPointee)
         }
+      }
+    } else if (srcRes.ty != NO_TY) {
+      const dstRes = try resolvePlace(env, ctx, body, destPlace)
+      if (dstRes.ty != NO_TY) {
+        const up = try unwrapAddrOfUnsizePairLower(env, srcRes.ty, dstRes.ty)
+        metaV = try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, metaV)
       }
     }
     // A zero-sized place has no storage: like rustc, point at its alignment, never null.
@@ -3458,7 +3664,7 @@ fn tryLowerFnItemCastAddr(
 ) -> Result<bool, AllocError> {
   const sn = *env.types.node(srcTy)
   if (sn.kind == TyKind.FnDef) {
-    const resolved = try resolveConcreteCall(
+    const resolved = try resolveFnValue(
       env.a,
       sn.defId,
       sn.args,
@@ -3492,7 +3698,7 @@ fn tryLowerFnItemCastAddr(
         const subArgs = try instantiateErasedArgs(
           env.a, env.types, env.traitEnv, env.solver, mc.genericArgs, ctx.callerArgs
         )
-        const resolved = try resolveConcreteCall(
+        const resolved = try resolveFnValue(
           env.a,
           mc.defId,
           subArgs,
@@ -3669,23 +3875,13 @@ fn writeConstItemImage(
     }
   }
   var foundCv = Option<CeConstVal>.None
-  if (!mc.genericArgs.isEmpty()) {
+  if (!mc.genericArgs.isEmpty() || mc.val.kind == ConstValKind.Unevaluated) {
     const instArgs = try instantiateErasedArgs(env.a, env.types, env.traitEnv, env.solver, mc.genericArgs, callerArgs)
     if let .Some(cv) = env.constInterp.lookupInstConst(mc.defId, instArgs) {
       if let .Ok(c) = cv.clone(env.a, Span.empty()) { foundCv = .Some(c) }
     }
   }
-  const cItems = env.constInterp.constItems.asSlice()
-  for (var ci: usize = 0; ci < cItems.len && Type.isVariant(&foundCv, .None); ci++) {
-    if (cItems[ci].defId.equals(mc.defId)) {
-      if let .Some(cv) = &cItems[ci].cachedVal {
-        if let .Ok(cvCopy) = cv.clone(env.a, Span.empty()) {
-          foundCv = .Some(cvCopy)
-        }
-      }
-      break
-    }
-  }
+  if (Type.isVariant(&foundCv, .None)) { foundCv = cachedConstVal(env, mc.defId) }
   if let .Some(cvCopy) = foundCv {
     var tmpAux = Vec<DataObject>.new(env.a)
     const dobjRes = env.constInterp.emitDataObject(
@@ -3832,6 +4028,16 @@ fn writeConstOperandImage(
       return writeConstTempImage(env, ctx, body, pl.local, out, baseOff, ptrs, depth + 1u32)
     },
   }
+}
+
+/// Width and signedness of an integer or `bool` type of at most 64 bits; width 0 otherwise.
+fn knownScalarInfo(env: &mut LowerCtxEnv, ty: TyId) -> Result<ScalarInfo, AllocError> {
+  if (ty == NO_TY) { return .Ok(ScalarInfo { .width = 0u32, .isSignedTy = false }) }
+  const k = env.types.node(ty).kind
+  if (k == TyKind.Bool) { return .Ok(ScalarInfo { .width = 1u32, .isSignedTy = false }) }
+  if (k != TyKind.Int && k != TyKind.Uint) { return .Ok(ScalarInfo { .width = 0u32, .isSignedTy = false }) }
+  const size = (try computeTypeReprEnv(env, ty)).size
+  return .Ok(ScalarInfo { .width = size > 8u64 ? 0u32 : @cast<u32>(size) * 8u32, .isSignedTy = k == TyKind.Int })
 }
 
 fn constOperandTy(
@@ -4022,6 +4228,28 @@ fn writeConstTempImage(
         }
         return .Ok(true)
       },
+      Rvalue.BinaryOp { op: bOp, lhs, rhs } => {
+        const lTy = try constOperandTy(env, ctx, &lhs)
+        const rTy = try constOperandTy(env, ctx, &rhs)
+        const li2 = try knownScalarInfo(env, lTy)
+        const ri2 = try knownScalarInfo(env, rTy)
+        const sz = @cast<usize>(dstRepr.size)
+        if (li2.width == 0u32 || ri2.width == 0u32 || dstRepr.cls != ReprClass.Scalar || sz > 8usize) { return .Ok(false) }
+        var bufs: [16]u8 = {}
+        var noPtrs = Vec<DataPointer>.new(env.a)
+        if (!(try writeConstOperandImage(env, ctx, body, &lhs, bufs[0..8], 0usize, &mut noPtrs, depth))
+          || !(try writeConstOperandImage(env, ctx, body, &rhs, bufs[8..16], 0usize, &mut noPtrs, depth)) || !noPtrs.isEmpty()) {
+          return .Ok(false)
+        }
+        var l: u64 = 0u64
+        var r: u64 = 0u64
+        for (var i: usize = 0; i < 8usize; i++) {
+          l |= @cast<u64>(bufs[i]) << (@cast<u64>(i) * 8u64)
+          r |= @cast<u64>(bufs[8usize + i]) << (@cast<u64>(i) * 8u64)
+        }
+        const v = evalKnownBinOp(bOp, l, r, li2, ri2).val
+        return .Ok(v.known && writeLeBytes(out, baseOff, sz, v.bits, 0u64))
+      },
       Rvalue.Ref { kind, place: srcPl, .. } => {
         if (kind != BorrowKind.Shared || srcPl.projLen != 0u32) { return .Ok(false) }
         if (dstRepr.cls != ReprClass.Scalar || !dstRepr.isPtr) { return .Ok(false) }
@@ -4160,6 +4388,14 @@ fn internConstTempObject(
   return .Ok(.Some(sym))
 }
 
+fn placeHasDeref(body: &MirBody, place: Place) -> bool {
+  const projs = body.placeProjections(place)
+  for (var i: usize = 0; i < projs.len; i++) {
+    if (Type.isVariant(&projs[i], .Deref)) { return true }
+  }
+  return false
+}
+
 fn lowerAssignRvalue(
   env: &mut LowerCtxEnv,
   ctx: &mut FnLowerCtx,
@@ -4238,6 +4474,16 @@ fn lowerAssignRvalue(
         if let .Some(promoSym) = try internConstTempObject(env, ctx, body, srcPlace.local, 0u32) {
           const promoAddr = try ctx.f.symbolAddress(promoSym.asBytes(), 0u64, false)
           return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = promoAddr, .v1 = none() })
+        }
+      }
+      if (kind == BorrowKind.Shared && (srcPlace.projLen != 0u32 || dstRepr.cls == ReprClass.ScalarPair) && !placeHasDeref(body, srcPlace)) {
+        // A part of a promoted temporary, or an array borrowed as a slice (`[1, 2].iter()`).
+        if let .Some(promoSym) = try internConstTempObject(env, ctx, body, srcPlace.local, 0u32) {
+          ctx.promoAddr = try ctx.f.symbolAddress(promoSym.asBytes(), 0u64, false)
+          ctx.promoLocal = srcPlace.local
+          const r = try emitAddrOfPlace(env, ctx, body, destPlace, &dstRepr, srcPlace)
+          ctx.promoLocal = NO_LOCAL
+          return .Ok(r)
         }
       }
       return emitAddrOfPlace(env, ctx, body, destPlace, &dstRepr, srcPlace)
@@ -4384,6 +4630,10 @@ fn lowerAssignRvalue(
       if (targetRepr.cls == ReprClass.Zst) {
         return .Ok(true)
       }
+      if (targetRepr.cls == ReprClass.Aggregate
+        && try lowerUnsizeOfBoxWithAllocator(env, ctx, body, destPlace, srcTy, &srcRepr, srcPv, targetTy, &targetRepr)) {
+        return .Ok(true)
+      }
 
       match kind {
         CastKind.IntToInt => {
@@ -4453,6 +4703,11 @@ fn lowerAssignRvalue(
               return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = dataPtr, .v1 = metaVal })
             }
           }
+          if (srcRepr.cls == ReprClass.ScalarPair && targetRepr.cls == ReprClass.ScalarPair) {
+            const up = try unwrapUnsizePairLower(env, srcTy, targetTy)
+            const v1 = try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, srcPv.v1)
+            return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = srcPv.v0, .v1 = v1 })
+          }
           return storePairToPlace(env, ctx, body, destPlace, srcPv)
         },
         CastKind.PointerCoercion => {
@@ -4499,6 +4754,11 @@ fn lowerAssignRvalue(
               return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = dataPtr, .v1 = metaVal })
             }
           }
+          if (srcRepr.cls == ReprClass.ScalarPair && targetRepr.cls == ReprClass.ScalarPair) {
+            const up = try unwrapUnsizePairLower(env, srcTy, targetTy)
+            const v1 = try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, srcPv.v1)
+            return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = srcPv.v0, .v1 = v1 })
+          }
           return storePairToPlace(env, ctx, body, destPlace, srcPv)
         },
         CastKind.Unsize => {
@@ -4514,7 +4774,7 @@ fn lowerAssignRvalue(
           } else if (up.dstPointee != NO_TY && env.types.node(up.dstPointee).kind == TyKind.Dynamic) {
             if (up.srcPointee != NO_TY && env.types.node(up.srcPointee).kind == TyKind.Dynamic
               && srcRepr.cls == ReprClass.ScalarPair && srcPv.v1 != none()) {
-              metaVal = srcPv.v1
+              metaVal = try upcastVptr(env, &mut ctx.f, up.srcPointee, up.dstPointee, srcPv.v1)
             } else {
               metaVal = try lookupDynVtableMetaVal(env, &mut ctx.f, up.srcPointee, up.dstPointee)
             }
@@ -4541,8 +4801,7 @@ fn lowerAssignRvalue(
           }
           const maxSz = maxU64(maxU64(1u64, srcRepr.size), targetRepr.size)
           const maxAl = maxU64(srcRepr.align, targetRepr.align)
-          const tmpSlot = try ctx.f.declareSlot(maxSz, maxAl)
-          const tmpPtr = try ctx.f.slotAddress(tmpSlot)
+          const tmpPtr = try alignedSlot(&mut ctx.f, maxSz, maxAl)
           _ = try storePairToAddr(&mut ctx.f, &srcRepr, srcPv, tmpPtr, false)
           const outPv = try loadPairFromAddr(&mut ctx.f, &targetRepr, tmpPtr, false)
           return storePairToPlace(env, ctx, body, destPlace, outPv)
@@ -4594,8 +4853,7 @@ fn lowerAssignRvalue(
 
       var targetAddr = dstRes.addr
       if (dstRes.isVar) {
-        const s = try ctx.f.declareSlot(maxU64(1u64, dstRepr.size), dstRepr.align)
-        targetAddr = try ctx.f.slotAddress(s)
+        targetAddr = try alignedSlot(&mut ctx.f, dstRepr.size, dstRepr.align)
       }
 
       match kind {
@@ -4694,6 +4952,192 @@ fn parseAtomicOrderings(name: &[u8]) -> AtomicOrderPair {
   return AtomicOrderPair { .succ = AtomicOrdering.SeqCst, .fail = AtomicOrdering.SeqCst }
 }
 
+/// Appends the decimal text of the 128-bit integer in `bytes`.
+fn pushInt128(out: &mut ByteBuf, bytes: &[u8]) -> Result<bool, AllocError> {
+  var limbs: [4]u64 = [4]u64 { 0, 0, 0, 0 }
+  for (var i: usize = 0; i < 16; i++) {
+    limbs[i / 4] = limbs[i / 4] | (@cast<u64>(bytes[i]) << @cast<u64>((i % 4) * 8))
+  }
+  if ((bytes[15] & 128u8) != 0u8) {
+    try out.push('-')
+    var carry: u64 = 1u64
+    for (var i: usize = 0; i < 4; i++) {
+      const v = (limbs[i] ^ 0xFFFFFFFFu64) + carry
+      limbs[i] = v & 0xFFFFFFFFu64
+      carry = v >> 32u64
+    }
+  }
+  var digits: [40]u8 = [40]u8 {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  }
+  var n: usize = 0
+  while (n == 0 || (limbs[0] | limbs[1] | limbs[2] | limbs[3]) != 0u64) {
+    var rem: u64 = 0u64
+    for (var i: usize = 4; i > 0; i--) {
+      const v = (rem << 32u64) | limbs[i - 1]
+      limbs[i - 1] = v / 10u64
+      rem = v % 10u64
+    }
+    digits[n] = '0' + @cast<u8>(rem)
+    n += 1
+  }
+  for (var i = n; i > 0; i--) { try out.push(digits[i - 1]) }
+  return .Ok(true)
+}
+
+/// The symbol of the static that `op` refers to; empty for anything else. `field` is the place in a
+/// tuple, or `NO_LOCAL`.
+fn asmStaticSymbol(
+  env: &mut LowerCtxEnv, ctx: &FnLowerCtx, body: &MirBody, op: Operand, field: u32, depth: u32
+) -> Result<ByteBuf, AllocError> {
+  var local = NO_LOCAL
+  match op {
+    Operand.Constant(mc) => {
+      if (field == NO_LOCAL && mc.defId.isValid()) {
+        if let .Some(i) = env.mono.lookupStatic(mc.defId) { return env.mono.staticAt(i).symbol.clone(env.a) }
+      }
+    },
+    Operand.Copy(pl) => { if (pl.projLen == 0u32) { local = pl.local } },
+    Operand.Move(pl) => { if (pl.projLen == 0u32) { local = pl.local } },
+  }
+  const li = @cast<usize>(local)
+  if (depth > 8u32 || local == NO_LOCAL || li >= ctx.constTempState.len() || ctx.constTempState.asSlice()[li] != CONST_TEMP_ONE) {
+    return .Ok(ByteBuf.new(env.a))
+  }
+  const st = &body.basicBlocks.asSlice()[@cast<usize>(ctx.constTempBb.asSlice()[li])].statements.asSlice()[@cast<usize>(ctx.constTempSi.asSlice()[li])]
+  if let StatementKind.Assign { rvalue, .. } = st.kind {
+    match rvalue {
+      Rvalue.Use(inner) => { return asmStaticSymbol(env, ctx, body, inner, field, depth + 1u32) },
+      Rvalue.Aggregate { opsStart, opsLen, .. } => {
+        if (field < opsLen) {
+          return asmStaticSymbol(env, ctx, body, body.rvalueOperands(opsStart, opsLen)[@cast<usize>(field)], NO_LOCAL, depth + 1u32)
+        }
+      },
+      Rvalue.Ref { place, .. } => {
+        const projs = body.placeProjections(place)
+        if (field == NO_LOCAL && projs.len == 1) {
+          if let Projection.Deref = projs[0] {
+            return asmStaticSymbol(env, ctx, body, Operand.Copy(Place.fromLocal(place.local)), NO_LOCAL, depth + 1u32)
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+  return .Ok(ByteBuf.new(env.a))
+}
+
+/// The text that `rust.inline_asm` wrote, with the values of `const` operands and the symbols of
+/// `sym` operands in it. Reports what is not supported and then returns none.
+fn asmText(
+  env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, textArg: &Operand, valuesArg: &Operand, symbolsArg: &Operand, span: Span
+) -> Result<Option<ByteBuf>, AllocError> {
+  var whole: &[u8] = "!an operand"
+  if let Operand.Constant(mc) = *textArg {
+    const ec = @cast<usize>(ctx.externCrateIdx)
+    const data = (ec > 0 && ec <= env.externMir.len) ? env.externMir[ec - 1].constData.asBytes() : env.mir.constData.asBytes()
+    whole = data[@cast<usize>(mc.bytesStart)..@cast<usize>(mc.bytesStart + mc.bytesLen)]
+  }
+  var why = ByteBuf.new(env.a)
+  if (whole.len > 0 && whole[0] == '!') { try why.pushBytes(whole[1..whole.len]) }
+
+  const valuesTy = try constOperandTy(env, ctx, valuesArg)
+  const symbolsTy = try constOperandTy(env, ctx, symbolsArg)
+  var values = Vec<u8>.new(env.a)
+  if (valuesTy != NO_TY && why.isEmpty()) {
+    const size = @cast<usize>((try computeTypeReprEnv(env, valuesTy)).size)
+    for (var i: usize = 0; i < size; i++) { try values.push(0u8) }
+    var ptrs = Vec<DataPointer>.new(env.a)
+    if (size > 0 && (!(try writeConstOperandImage(env, ctx, body, valuesArg, values.asMutSlice(), 0, &mut ptrs, 0u32)) || !ptrs.isEmpty())) {
+      try why.pushStr("the value of a `const` operand")
+    }
+  }
+  var symbols = Vec<ByteBuf>.new(env.a)
+  if (symbolsTy != NO_TY && why.isEmpty() && env.types.node(symbolsTy).kind == TyKind.Tuple) {
+    const elems = try Vec<TyId>.fromSlice(env.a, env.types.tyListSlice(env.types.node(symbolsTy).tyList))
+    _ = try ensureConstTempIndex(ctx, body)
+    for (var i: usize = 0; i < elems.len(); i++) {
+      const target = *env.types.node(env.types.node(elems.asSlice()[i]).inner)
+      var symbol = ByteBuf.new(env.a)
+      if (target.kind == TyKind.FnDef) {
+        const resolved = try resolveFnValue(
+          env.a, target.defId, target.args, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
+        )
+        if let .Some(mId) = env.mono.lookupInstance(resolved.kind, resolved.defId, resolved.args, resolved.selfTy) {
+          symbol = try env.mono.instance(mId).symbol.clone(env.a)
+        }
+      } else {
+        symbol = try asmStaticSymbol(env, ctx, body, *symbolsArg, @cast<u32>(i), 0u32)
+      }
+      if (symbol.isEmpty()) { try why.pushStr("a `sym` operand") }
+      try symbols.push(symbol)
+    }
+  }
+  if (!why.isEmpty()) {
+    var msg = try ByteBuf.fromStr(env.a, "`asm!` does not support ")
+    try msg.pushBytes(why.asBytes())
+    _ = try env.diags.emitError(DiagCode.None, span, msg.asBytes())
+    return .Ok(.None)
+  }
+
+  var out = ByteBuf.new(env.a)
+  var i: usize = 0
+  while (i < whole.len) {
+    const c = whole[i]
+    if (c != CONST_MARK && c != SYM_MARK) {
+      try out.push(c)
+      i += 1
+      continue
+    }
+    var k: usize = 0
+    i += 1
+    while (i < whole.len && whole[i] != MARK_END) {
+      k = k * 10 + @cast<usize>(whole[i] - '0')
+      i += 1
+    }
+    i += 1
+    if (c == SYM_MARK) {
+      if (k < symbols.len()) { try out.pushBytes(symbols.asSlice()[k].asBytes()) }
+    } else if ((k + 1) * 16 <= values.len()) {
+      _ = try pushInt128(&mut out, values.asSlice()[k * 16..(k + 1) * 16])
+    }
+  }
+  return .Ok(.Some(out))
+}
+
+/// Lowers the instructions that `rust.inline_asm` wrote for an `asm!` or `naked_asm!` call.
+fn lowerInlineAsm(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, body: &MirBody, args: &[Operand], span: Span) -> Result<bool, AllocError> {
+  const isNaked = args.len == 3
+  const full = match try asmText(env, ctx, body, &args[0], &args[args.len - 2], &args[args.len - 1], span) {
+    .Some(t) => t,
+    .None => { return .Ok(false) },
+  }
+  const whole = full.asBytes()
+  var ends: [2]usize = [2]usize { 0, 0 }
+  var found: usize = 0
+  for (var i: usize = 0; i < whole.len && found < 2; i++) {
+    if (whole[i] == ';') {
+      ends[found] = i
+      found += 1
+    }
+  }
+  if (isNaked) {
+    const none: [0]u64 = [0]u64 {}
+    _ = try ctx.f.inlineAsm(whole[ends[1] + 1..whole.len], "", "", MemoryEffect.ReadWrite, true, true, none[0..0], Kind.unit())
+    return .Ok(true)
+  }
+  var constraint = try ByteBuf.fromStr(env.a, "{")
+  try constraint.pushBytes(whole[0..ends[0]])
+  try constraint.push('}')
+  const slots = try lowerOperandPair(env, ctx, body, &args[1])
+  const operands: [1]u64 = [1]u64 { slots.pv.v0 }
+  _ = try ctx.f.inlineAsm(
+    whole[ends[1] + 1..whole.len], constraint.asBytes(), whole[ends[0] + 1..ends[1]], MemoryEffect.ReadWrite, true, false,
+    operands[0..1], Kind.unit()
+  )
+  return .Ok(true)
+}
+
 fn lowerIntrinsicCall(
   env: &mut LowerCtxEnv,
   ctx: &mut FnLowerCtx,
@@ -4734,15 +5178,10 @@ fn lowerIntrinsicCall(
     return .Ok(true)
   }
 
-  if (text.eq(name, "overflow_checks")) {
-    // Like rustc's `#[rustc_inherit_overflow_checks]`: the crate being compiled decides.
-    const on = match env.options.overflowChecks {
-      .Some(v) => v,
-      .None => env.options.hasDebugAssertions(),
-    }
-    const onV = try ctx.f.flag(on)
-    _ = try storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = onV, .v1 = none() })
-    _ = try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)])
+  if (text.eq(name, "inline_asm") && callArgs.len == 4) {
+    _ = try lowerInlineAsm(env, ctx, body, callArgs, span)
+    if (targetBb != NO_BB) { _ = try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)]) }
+    else { _ = try ctx.f.unreachable() }
     return .Ok(true)
   }
 
@@ -4750,8 +5189,7 @@ fn lowerIntrinsicCall(
     if (callArgs.len >= 1usize) {
       const ov = try lowerOperandPair(env, ctx, body, &callArgs[0])
       if (text.eq(name, "black_box") && destRepr.cls == ReprClass.Scalar && !destRepr.isBoolA) {
-        const s = try ctx.f.declareSlot(maxU64(1u64, destRepr.size), destRepr.align)
-        const sa = try ctx.f.slotAddress(s)
+        const sa = try alignedSlot(&mut ctx.f, destRepr.size, destRepr.align)
         _ = try ctx.f.storeVolatile(ov.pv.v0, sa, 0u64, @cast<usize>(destRepr.align))
         const ld = try ctx.f.loadVolatile(destRepr.kindA, sa, 0u64, @cast<usize>(destRepr.align))
         _ = try storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = ld, .v1 = none() })
@@ -4913,11 +5351,37 @@ fn lowerIntrinsicCall(
     const ga = env.types.genericArgsSlice(calleeArgs)
     const qTy = (ga.len >= 1usize && ga[0].kind == GenericArgKind.TypeArg) ? ga[0].ty : env.types.tyUnit
     var buf = ByteBuf.new(env.a)
-    _ = try env.types.formatTy(qTy, env.interner, &mut buf)
+    if let .Some(nm) = env.mono.typeNames.get(&qTy) {
+      try buf.pushBytes(nm.asBytes())
+    } else {
+      _ = try env.types.formatTy(qTy, env.interner, &mut buf)
+    }
     const sym = try addRodataBytes(env.a, env.roObjects, "_vr_tn_", buf.asBytes(), 1u64)
     const ptrV = try ctx.f.symbolAddress(sym.asBytes(), 0u64, false)
     const lenV = try ctx.f.word(@cast<u64>(buf.len()))
     _ = try storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = ptrV, .v1 = lenV })
+    _ = try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)])
+    return .Ok(true)
+  }
+
+  if (text.eq(name, "overflow_checks")) {
+    // Like `#[rustc_inherit_overflow_checks]`: the crate being compiled decides.
+    const on = env.options.checksOverflow()
+    const onV = try ctx.f.flag(on)
+    _ = try storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = onV, .v1 = none() })
+    _ = try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)])
+    return .Ok(true)
+  }
+
+  if (text.eq(name, "va_start")) {
+    const listAddr = (destRes.addr != none() && !destRes.isVar)
+    ? destRes.addr
+      : try ctx.f.slotOf(maxU64(1u64, destRepr.size), destRepr.align)
+    _ = try ctx.f.vaStart(listAddr)
+    if (listAddr != destRes.addr || destRes.isVar) {
+      const loaded = try loadPairFromAddr(&mut ctx.f, &destRepr, listAddr, false)
+      _ = try storePairToPlace(env, ctx, body, destPlace, loaded)
+    }
     _ = try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)])
     return .Ok(true)
   }
@@ -4937,6 +5401,18 @@ fn lowerIntrinsicCall(
       const sov = try lowerOperandPair(env, ctx, body, &callArgs[0])
       const srcPv = sov.pv
       const srcRepr = sov.repr
+      if (ctx.ubChecks) {
+        const dn = *env.types.node(destRes.ty)
+        var isEnum = false
+        if (dn.kind == TyKind.Adt) {
+          if let .Some(def) = env.adts.get(dn.defId) { isEnum = def.kind == AdtKind.Enum }
+        }
+        if (isEnum) {
+          const tmp = try ctx.f.slotOf(maxU64(1u64, srcRepr.size), maxU64(srcRepr.align, destRepr.align))
+          _ = try storePairToAddr(&mut ctx.f, &srcRepr, srcPv, tmp, false)
+          _ = try emitEnumTransmuteCheck(env, ctx, sov.ty, destRes.ty, tmp, span)
+        }
+      }
       if (destRepr.cls != ReprClass.Zst) {
         if (srcRepr.cls == ReprClass.Scalar && destRepr.cls == ReprClass.Scalar && !srcRepr.isBoolA && !destRepr.isBoolA
           && srcRepr.kindA.storeSize() == destRepr.kindA.storeSize()) {
@@ -5572,6 +6048,15 @@ fn lowerIntrinsicCall(
 // -------------------------------------------------------------------------------------------------
 // Function Signature, Call Marshaling, Cleanup Frames & Terminator Lowering
 // -------------------------------------------------------------------------------------------------
+/// C passes a `va_list` parameter as a pointer to it.
+fn passVaListByPointer(env: &LowerCtxEnv, ty: TyId, cls: &mut Classification) {
+  if (cls.passing != Passing.Indirect || ty == NO_TY) { return }
+  const n = env.types.node(ty)
+  if (n.kind == TyKind.Adt && env.traitEnv.wellKnown.tyVaList.isValid() && n.defId.equals(env.traitEnv.wellKnown.tyVaList)) {
+    cls.byval = false
+  }
+}
+
 fn setupFunctionSignature(
   env: &mut LowerCtxEnv,
   ctx: &mut FnLowerCtx,
@@ -5634,7 +6119,8 @@ fn setupFunctionSignature(
     .Err(_) => Classification.ignored(env.a),
   }
 
-  ctx.f.setCallingConvention(cc, false, toAbiExtension(ctx.cRetCls.extension))
+  const isVariadic = match env.traitEnv.getFn(body.defId) { .Some(sig) => sig.isVariadic, .None => false }
+  ctx.f.setCallingConvention(cc, isVariadic, toAbiExtension(ctx.cRetCls.extension))
   match ctx.cRetCls.passing {
     Passing.Ignore | Passing.Indirect => { ctx.f.setResult(Kind.unit()) },
     Passing.Direct => {
@@ -5663,14 +6149,23 @@ fn setupFunctionSignature(
       },
       .Err(_) => Shape.unit(env.a),
     }
-    const cls = match cabi.classify(env.a, &pSh, env.target, false) {
+    var cls = match cabi.classify(env.a, &pSh, env.target, false) {
       .Ok(opt) => match opt {
         .Some(c) => c,
         .None => Classification.ignored(env.a),
       },
       .Err(_) => Classification.ignored(env.a),
     }
+    // An empty struct is no argument.
+    if (ctx.locals.asSlice()[localIdx].repr.cls == ReprClass.Zst) { cls = Classification.ignored(env.a) }
+    passVaListByPointer(env, pTy, &mut cls)
+    if (cls.passing == Passing.Coerce || cls.passing == Passing.Indirect) {
+      ctx.locals.asMutSlice()[localIdx].needsSlot = true
+    }
     try ctx.cArgClasses.push(cls)
+  }
+  if (ctx.cRetCls.passing == Passing.Coerce || ctx.cRetCls.passing == Passing.Indirect) {
+    ctx.locals.asMutSlice()[0].needsSlot = true
   }
   cabi.assignArguments(&mut ctx.cArgClasses, &ctx.cRetCls, env.target)
 
@@ -5747,9 +6242,8 @@ fn emitEntryPrologue(ctx: &mut FnLowerCtx, body: &MirBody) -> Result<bool, Alloc
       if (li == 0usize && ctx.sretPtr != none()) {
         ctx.locals.asMutSlice()[li].slotPtr = ctx.sretPtr
       } else {
-        const slot = try ctx.f.declareSlot(maxU64(1u64, ls.repr.size), ls.repr.align)
-        ctx.locals.asMutSlice()[li].slotIdx = slot
-        ctx.locals.asMutSlice()[li].slotPtr = try ctx.f.slotAddress(slot)
+        const at = try alignedSlot(&mut ctx.f, ls.repr.size, ls.repr.align)
+        ctx.locals.asMutSlice()[li].slotPtr = at
       }
       if (ctx.hasCleanup && ls.cleanupIdx != USIZE_MAX) {
         if (ls.cleanupIdx + 1usize > cleanupLocalCount) {
@@ -5819,8 +6313,7 @@ fn emitEntryPrologue(ctx: &mut FnLowerCtx, body: &MirBody) -> Result<bool, Alloc
           const ext = coercedExtent(ls.repr.size, ps, ctx.addrBits)
           var staging = ls.slotPtr
           if (ext > ls.repr.size) {
-            const sSlot = try ctx.f.declareSlot(ext, maxU64(ls.repr.align, 8u64))
-            staging = try ctx.f.slotAddress(sSlot)
+            staging = try alignedSlot(&mut ctx.f, ext, maxU64(ls.repr.align, 8u64))
           }
           for (var pi: usize = 0; pi < ps.len; pi++) {
             const av = ctx.paramSsaArgs.asSlice()[argCursor]
@@ -6220,7 +6713,7 @@ fn findVtableSlotIndex(
   traitArgs: GenericArgs,
   methodDefId: DefId,
 ) -> Option<usize> {
-  const vtId = match env.traitEnv.computeVtableLayout(env.types, env.layouts, traitDefId, traitArgs) {
+  const vtId = match env.traitEnv.computeVtableLayout(env.types, env.solver, env.layouts, traitDefId, traitArgs) {
     .Ok(v) => v,
     .Err(_) => { return .None },
   }
@@ -6240,7 +6733,7 @@ fn findDynamicTraitForMethod(traitEnv: &TraitEnv, methodDefId: DefId) -> Option<
   }
 }
 
-fn isFnTraitDef(traitEnv: &TraitEnv, traitDefId: DefId) -> bool {
+pub fn isFnTraitDef(traitEnv: &TraitEnv, traitDefId: DefId) -> bool {
   const wk = &traitEnv.wellKnown
   return traitDefId.equals(wk.traitFn)
   || traitDefId.equals(wk.traitFnMut)
@@ -6248,6 +6741,47 @@ fn isFnTraitDef(traitEnv: &TraitEnv, traitDefId: DefId) -> bool {
   || traitDefId.equals(wk.traitAsyncFn)
   || traitDefId.equals(wk.traitAsyncFnMut)
   || traitDefId.equals(wk.traitAsyncFnOnce)
+}
+
+/// Whether `target`, which a call of `method` of an `Fn` or `AsyncFn` trait runs, is a function that
+/// takes the callable and the tuple of the arguments: a method of an `AsyncFn` impl in the standard
+/// library, `async_lend_once` or a call of what is in a `Box`.
+fn takesArgTuple(env: &LowerCtxEnv, method: DefId, target: DefId) -> bool {
+  const wk = &env.traitEnv.wellKnown
+  if (!target.isValid()) { return false }
+  if (target.equals(wk.fnAsyncLendOnce) || target.equals(wk.fnBoxCallOnce) || target.equals(wk.fnBoxCallMut)
+    || target.equals(wk.fnBoxCall)) { return true }
+  if let .Some(tr) = findDynamicTraitForMethod(env.traitEnv, method) {
+    return wk.classify(tr).isAsyncFnTrait() && Type.isVariant(&env.traitEnv.firstImplWithFn(target), .Some)
+  }
+  return false
+}
+
+/// The method that a call of a `dyn` value of `traitDef` runs: the one of the `Fn` trait that it
+/// is, or else of the first of `Fn`, `FnMut` and `FnOnce` that it has as a supertrait.
+fn callMethodOfDyn(env: &mut LowerCtxEnv, traitDef: DefId, traitArgs: GenericArgs) -> DefId {
+  const wk = &env.traitEnv.wellKnown
+  var traits: [6]DefId = {
+    wk.traitFn, wk.traitFnMut, wk.traitFnOnce, wk.traitAsyncFn, wk.traitAsyncFnMut, wk.traitAsyncFnOnce,
+  }
+  var names: [6]str = { "call", "call_mut", "call_once", "async_call", "async_call_mut", "async_call_once" }
+  const own = isFnTraitDef(env.traitEnv, traitDef)
+  for (var i: usize = 0; i < 6usize; i++) {
+    if (!traits[i].isValid() || (own && !traits[i].equals(traitDef))) { continue }
+    var method = DefId.invalid()
+    if let .Some(tr) = env.traitEnv.getTrait(traits[i]) {
+      const items = tr.assocItems.asSlice()
+      for (var ai: usize = 0; ai < items.len; ai++) {
+        if (items[ai].kind == meta.AssocItemKind.AssocFn && text.eq(env.interner.resolve(items[ai].name), names[i])) {
+          method = items[ai].defId
+        }
+      }
+    }
+    if (!method.isValid()) { continue }
+    if (own) { return method }
+    if let .Some(_) = findVtableSlotIndex(env, traitDef, traitArgs, method) { return method }
+  }
+  return DefId.invalid()
 }
 
 /// Tests whether `pl` dereferences its base local as the first projection. With `marks`
@@ -6353,12 +6887,12 @@ fn scanDerefLocals(body: &MirBody, targetLocal: u32, marks: &mut [bool]) -> bool
   return false
 }
 
-fn bodyHasDerefOnLocal(body: &MirBody, targetLocal: u32) -> bool {
+pub fn bodyHasDerefOnLocal(body: &MirBody, targetLocal: u32) -> bool {
   var noMarks: [1]bool = [1]bool { false }
   return scanDerefLocals(body, targetLocal, noMarks[0..0])
 }
 
-fn isClosureEnvBody(types: &TypeArena, body: &MirBody) -> bool {
+pub fn isClosureEnvBody(types: &TypeArena, body: &MirBody) -> bool {
   if (body.locals.len() < 2usize || body.coroutine != CoroutineBodyKind.None) { return false }
   if (body.defId.isValid() && body.defId.index >= 0x60000000u32) {
     return true
@@ -6375,6 +6909,17 @@ fn isClosureEnvBody(types: &TypeArena, body: &MirBody) -> bool {
   return false
 }
 
+/// The type of local 1 of closure body `cb` as its calls pass it, given its type `ty`: a closure
+/// that borrows its environment gets a reference, though its body may say otherwise.
+pub fn closureEnvTyAsPassed(types: &mut TypeArena, cb: &MirBody, ty: TyId) -> Result<TyId, AllocError> {
+  if (!isClosureEnvBody(types, cb) || ty == NO_TY || types.node(ty).kind != TyKind.Closure) { return .Ok(ty) }
+  const ga = types.genericArgsSlice(types.node(ty).args)
+  var clKind: u64 = 2u64
+  if (ga.len >= 2usize && ga[1].kind == GenericArgKind.ConstArg) { clKind = ga[1].constVal.lo }
+  if (clKind == 2u64 && !bodyHasDerefOnLocal(cb, 1u32)) { return .Ok(ty) }
+  return types.mkRef(REGION_ERASED, ty, (clKind == 1u64) ? Mutability.Mut : Mutability.Not)
+}
+
 fn effectiveClosureEnvParamTy(
   env: &mut LowerCtxEnv,
   cb: &MirBody,
@@ -6383,18 +6928,8 @@ fn effectiveClosureEnvParamTy(
 ) -> Result<TyId, AllocError> {
   if (cb.locals.len() < 2usize) { return .Ok(NO_TY) }
   const raw = cb.locals.asSlice()[1].ty
-  var ty = try instantiateErasedTy(env.a, env.types, env.traitEnv, env.solver, raw, selfTy, args)
-  if (isClosureEnvBody(env.types, cb) && ty != NO_TY && env.types.node(ty).kind == TyKind.Closure) {
-    const ga = env.types.genericArgsSlice(env.types.node(ty).args)
-    var clKind: u64 = 2u64
-    if (ga.len >= 2usize && ga[1].kind == GenericArgKind.ConstArg) {
-      clKind = ga[1].constVal.lo
-    }
-    if (clKind != 2u64 || bodyHasDerefOnLocal(cb, 1u32)) {
-      ty = try env.types.mkRef(REGION_ERASED, ty, (clKind == 1u64) ? Mutability.Mut : Mutability.Not)
-    }
-  }
-  return .Ok(ty)
+  const ty = try instantiateErasedTy(env.a, env.types, env.traitEnv, env.solver, raw, selfTy, args)
+  return closureEnvTyAsPassed(env.types, cb, ty)
 }
 
 fn placeTypeAfterProjs(
@@ -6481,6 +7016,32 @@ fn operandPlaceOrConstTy(
     Operand.Copy(pl) => placeTypeAfterProjs(env, ctx, body, pl),
     Operand.Move(pl) => placeTypeAfterProjs(env, ctx, body, pl),
   }
+}
+
+struct PrimitiveCall {
+  traitDef: DefId,
+  method: SymbolId,
+}
+
+/// The trait method that `callee` names when it compares or clones numbers, characters or booleans.
+/// Such a call needs no call instruction: the impls in core do what the operators do.
+fn primitiveOperatorTrait(env: &LowerCtxEnv, callee: DefId, args: GenericArgs) -> Option<PrimitiveCall> {
+  const as = env.types.genericArgsSlice(args)
+  if (as .len == 0usize || as [0].kind != GenericArgKind.TypeArg) { return .None }
+  const kind = env.types.node(as [0].ty).kind
+  if (kind != TyKind.Int && kind != TyKind.Uint && kind != TyKind.Float && kind != TyKind.Bool && kind != TyKind.Char) { return .None }
+  if let .Some(traitDef) = findDynamicTraitForMethod(env.traitEnv, callee) {
+    const wk = &env.traitEnv.wellKnown
+    if (traitDef.equals(wk.traitPartialEq) || traitDef.equals(wk.traitPartialOrd)) {
+      if (as .len < 2usize || as [1].kind != GenericArgKind.TypeArg || as [1].ty != as [0].ty) { return .None }
+    } else if (!traitDef.equals(wk.traitOrd) && !traitDef.equals(wk.traitClone)) {
+      return .None
+    }
+    if let .Some(fsig) = env.traitEnv.getFn(callee) {
+      return .Some(PrimitiveCall { .traitDef = traitDef, .method = fsig.name })
+    }
+  }
+  return .None
 }
 
 fn tryLowerBuiltinTraitCall(
@@ -6662,26 +7223,16 @@ fn tryLowerBuiltinTraitCall(
   return .Ok(false)
 }
 
-struct CtorTargetInfo {
-  adtDefId: DefId,
-  variantIdx: u32,
-  isEnum: bool,
+pub struct CtorTargetInfo {
+  pub adtDefId: DefId,
+  pub variantIdx: u32,
+  pub isEnum: bool,
 }
 
-fn findCtorTargetInfo(traitEnv: &TraitEnv, defId: DefId) -> Option<CtorTargetInfo> {
+pub fn findCtorTargetInfo(traitEnv: &TraitEnv, defId: DefId) -> Option<CtorTargetInfo> {
   if (!defId.isValid()) { return .None }
-  const adts = traitEnv.adts.asSlice()
-  for (var ai: usize = 0; ai < adts.len; ai++) {
-    const a = &adts[ai]
-    if (a.ctorDefId.equals(defId) || (a.variantDataKind == ast.VariantDataKind.Tuple && a.defId.equals(defId))) {
-      return .Some(CtorTargetInfo { .adtDefId = a.defId, .variantIdx = 0u32, .isEnum = false })
-    }
-    const vs = a.variants.asSlice()
-    for (var vi: usize = 0; vi < vs.len; vi++) {
-      if (vs[vi].ctorDefId.equals(defId) || (vs[vi].kind == ast.VariantDataKind.Tuple && vs[vi].defId.equals(defId))) {
-        return .Some(CtorTargetInfo { .adtDefId = a.defId, .variantIdx = @cast<u32>(vi), .isEnum = true })
-      }
-    }
+  if let .Some(c) = traitEnv.getCtor(defId) {
+    return .Some(CtorTargetInfo { .adtDefId = c.adt.defId, .variantIdx = c.variantIdx, .isEnum = c.isVariant })
   }
   return .None
 }
@@ -6742,8 +7293,7 @@ fn emitCtorCall(
     } else {
       var targetAddr = dstRes.addr
       if (dstRes.isVar) {
-        const s = try ctx.f.declareSlot(maxU64(1u64, dstRepr.size), dstRepr.align)
-        targetAddr = try ctx.f.slotAddress(s)
+        targetAddr = try alignedSlot(&mut ctx.f, dstRepr.size, dstRepr.align)
       }
       for (var fi: usize = 0; fi < fieldPairs.len(); fi++) {
         const fr = fieldReprs.asSlice()[fi]
@@ -6803,6 +7353,57 @@ fn emitCallerLocationArg(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, span: Span
 }
 
 /// Drops closure `ty` at `addr` after a consuming call of its borrowing body (`NO_TY`: none).
+fn glueFramesEnabled(env: &LowerCtxEnv) -> bool
+
+fn emitGlueFramePush(
+  env: &LowerCtxEnv,
+  f: &mut SsaFunction,
+  cleanupSym: &[u8],
+  base: u64,
+  extra: u64,
+) -> Result<u64, AllocError>
+
+fn emitGlueFrameState(env: &LowerCtxEnv, f: &mut SsaFunction, frame: u64, state: u64) -> Result<bool, AllocError>
+
+fn emitGlueFramePop(env: &LowerCtxEnv, f: &mut SsaFunction, frame: u64) -> Result<bool, AllocError>
+
+/// The function `name` that unwinding calls for a frame of `emitGlueFramePush`: it calls `glueSym`
+/// with the base address of the frame.
+fn emitGlueCleanupFn(env: &mut LowerCtxEnv, name: &[u8], glueSym: &[u8]) -> Result<bool, AllocError> {
+  var cf = try SsaFunction.make(env.a, name, env.addrBits)
+  cf.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  const frameArg = try cf.argument(Kind.address(env.addrBits))
+  cf.setResult(Kind.unit())
+  const cb0 = try cf.newBlock()
+  cf.startBlock(cb0)
+  const pb = env.ptrBytes
+  const base = try cf.load(Kind.address(env.addrBits), frameArg, 3u64 * pb, @cast<usize>(pb))
+  var cArgs: [1]u64 = { base }
+  _ = try cf.call(glueSym, cArgs[..], Kind.unit())
+  _ = try cf.ret(none())
+  _ = try cf.finish()
+  try env.auxFunctions.push(LoweredFunction { .function = cf, .exported = ByteBuf.new(env.a) })
+  return .Ok(true)
+}
+
+/// Around a call that consumes the closure at `addr`: the frame that drops it if the call unwinds.
+fn pushConsumedClosureFrame(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, ty: TyId, addr: u64) -> Result<u64, AllocError> {
+  if (ty == NO_TY || !glueFramesEnabled(env)) { return .Ok(none()) }
+  const erasedTy = try eraseRegionsInTy(env.a, env.types, ty)
+  var glueSym = ByteBuf.new(env.a)
+  if let .Some(dgId) = env.mono.lookupDropGlue(erasedTy) {
+    glueSym = try ByteBuf.fromSlice(env.a, env.mono.instance(dgId).symbol.asBytes())
+  }
+  if (glueSym.isEmpty()) { return .Ok(none()) }
+  var name = try ByteBuf.fromSlice(env.a, ctx.f.symbol.asBytes())
+  try name.pushStr("__once_cleanup")
+  try name.pushU64(@cast<u64>(env.auxFunctions.len()))
+  const frame = try emitGlueFramePush(env, &mut ctx.f, name.asBytes(), addr, none())
+  _ = try emitGlueFrameState(env, &mut ctx.f, frame, 1u64)
+  _ = try emitGlueCleanupFn(env, name.asBytes(), glueSym.asBytes())
+  return .Ok(frame)
+}
+
 fn emitConsumedClosureDrop(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, ty: TyId, addr: u64) -> Result<bool, AllocError> {
   if (ty == NO_TY) {
     return .Ok(false)
@@ -6849,6 +7450,10 @@ fn emitCallTerminator(
   var isVariadic = false
   var fixedArgCount = USIZE_MAX
   var packAsFnTuple = false
+  // The callee of a call through an `Fn` trait is a function pointer, the receiver.
+  var receiverIsFnPtr = false
+  // The callee is `F` where the call names `&F` (see `fnCallOfReferent`).
+  var peelReceiver = false
   var callableTupTy = NO_TY
   // The callee takes a trailing `&Location` of its caller (see `takesCallerLocation`).
   var passCallerLoc = false
@@ -6887,7 +7492,13 @@ fn emitCallTerminator(
           env.a, env.types, env.traitEnv, env.solver, mc.genericArgs, ctx.callerArgs
         )
         const fnNode = *env.types.node(fTy)
-        const rawEffArgs = (fArgs.isEmpty() && fnNode.kind == TyKind.FnDef) ? fnNode.args : fArgs
+        var rawEffArgs = (fArgs.isEmpty() && fnNode.kind == TyKind.FnDef) ? fnNode.args : fArgs
+        var calleeDef = mc.defId
+        if let .Some(c) = try fnCallOfReferent(env.a, env.types, env.traitEnv, env.interner, calleeDef, rawEffArgs) {
+          calleeDef = c.method
+          rawEffArgs = c.args
+          peelReceiver = true
+        }
 
         if (mc.defId.isValid()) {
           if let .Some(fsig) = env.traitEnv.getFn(mc.defId) {
@@ -6909,23 +7520,32 @@ fn emitCallTerminator(
         var arg0Ty = NO_TY
         if (rawArgs.len >= 1usize) {
           arg0Ty = try operandPlaceOrConstTy(env, ctx, body, &rawArgs[0])
+          if (peelReceiver) { arg0Ty = peelToOneRef(env.types, arg0Ty) }
         }
 
-        if (mc.defId.isValid()) {
-          if let .Some(traitDefId) = findDynamicTraitForMethod(env.traitEnv, mc.defId) {
+        if (calleeDef.isValid()) {
+          if let .Some(traitDefId) = findDynamicTraitForMethod(env.traitEnv, calleeDef) {
             if (isFnTraitDef(env.traitEnv, traitDefId)) {
               wasFnTraitCall = true
             }
             if (rawArgs.len >= 1usize) {
-              const pt = unwrapPointeeForUnsize(env, arg0Ty)
+              var pt = unwrapPointeeForUnsize(env, arg0Ty)
+              if (pt != NO_TY && env.types.node(pt).kind == TyKind.Adt) {
+                // `self: Rc<Self>`: the object type is the callee's `Self`, not the pointee.
+                const selfArgs = try ensureTraitCallSelfArg(
+                  env.a, calleeDef, rawEffArgs, arg0Ty, env.types, env.traitEnv
+                )
+                const sa = env.types.genericArgsSlice(selfArgs)
+                if (sa.len >= 1usize && sa[0].kind == GenericArgKind.TypeArg) { pt = sa[0].ty }
+              }
               if (pt != NO_TY && env.types.node(pt).kind == TyKind.Dynamic) {
                 const preds = env.types.predListSlice(env.types.node(pt).preds)
                 for (var pi: usize = 0; pi < preds.len; pi++) {
                   if (preds[pi].kind != ExistentialPredKind.Trait) { continue }
-                  if let .Some(slotI) = findVtableSlotIndex(env, preds[pi].defId, preds[pi].args, mc.defId) {
+                  if let .Some(slotI) = findVtableSlotIndex(env, preds[pi].defId, preds[pi].args, calleeDef) {
                     isVtableDispatch = true
                     vtableSlotIdx = slotI
-                    passCallerLoc = !wasFnTraitCall && declaredTrackCaller(env.mono, mc.defId)
+                    passCallerLoc = !wasFnTraitCall && declaredTrackCaller(env.mono, calleeDef)
                     break
                   }
                 }
@@ -6934,13 +7554,19 @@ fn emitCallTerminator(
           }
         }
 
-        if (!isVtableDispatch && mc.defId.isValid()) {
+        if (!isVtableDispatch && calleeDef.isValid()) {
           const effArgs = try ensureTraitCallSelfArg(
-            env.a, mc.defId, rawEffArgs, arg0Ty, env.types, env.traitEnv
+            env.a, calleeDef, rawEffArgs, arg0Ty, env.types, env.traitEnv
           )
+          if let .Some(prim) = primitiveOperatorTrait(env, calleeDef, effArgs) {
+            if (try tryLowerBuiltinTraitCall(env, ctx, body, prim.traitDef, prim.method, rawArgs, destPlace, targetBb)) {
+              return .Ok(true)
+            }
+          }
           const resolved = try resolveConcreteCall(
-            env.a, mc.defId, effArgs, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
+            env.a, calleeDef, effArgs, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
           )
+          if (takesArgTuple(env, calleeDef, resolved.defId)) { wasFnTraitCall = false }
           if let .Some(mId) = env.mono.lookupInstance(resolved.kind, resolved.defId, resolved.args, resolved.selfTy) {
             const inst = env.mono.instance(mId)
             if (inst.isForeign && inst.bodyId == NO_BODY) {
@@ -6982,6 +7608,10 @@ fn emitCallTerminator(
             if let .Some(ctor) = findCtorTargetInfo(env.traitEnv, resolved.defId) {
               return emitCtorCall(env, ctx, body, ctor, wasFnTraitCall, rawArgs, destPlace, targetBb)
             }
+            if (wasFnTraitCall && resolved.selfTy != NO_TY && env.types.node(resolved.selfTy).kind == TyKind.FnPtr) {
+              receiverIsFnPtr = true
+              calleeAbi = env.types.node(resolved.selfTy).abi
+            }
             if let .Some(fsig) = env.traitEnv.getFn(resolved.defId) {
               if let .Some(trDefId) = findDynamicTraitForMethod(env.traitEnv, resolved.defId) {
                 if (try tryLowerBuiltinTraitCall(env, ctx, body, trDefId, fsig.name, rawArgs, destPlace, targetBb)) {
@@ -7007,9 +7637,21 @@ fn emitCallTerminator(
           Operand.Move(pl) => pl,
           _ => Place.returnPlace(),
         }
-        const fov = try lowerOperandPair(env, ctx, body, funcOp)
+        var fov = try lowerOperandPair(env, ctx, body, funcOp)
+        // `(*f)(..)` on a `dyn Fn` place is called through a reference to it.
+        if (env.types.node(fov.ty).kind == TyKind.Dynamic) {
+          const dynRes = try resolvePlace(env, ctx, body, fPl)
+          fov.ty = try env.types.mkRef(REGION_ERASED, fov.ty, Mutability.Mut)
+          fov.repr = try computeTypeReprEnv(env, fov.ty)
+          fov.pv = PairVals { .v0 = dynRes.addr, .v1 = dynRes.meta }
+        } else {
+          const rawFov = fov
+          fov = try peelCallableRefs(env, ctx, rawFov)
+        }
         const fnN = *env.types.node(fov.ty)
-        var isClosureVal = fnN.kind == TyKind.Closure
+        // One called through its `call_once` is not called through its body.
+        const lent = fnN.kind == TyKind.Closure && Type.isVariant(funcOp, .Move) && closureLends(env.types.genericArgsSlice(fnN.args))
+        var isClosureVal = fnN.kind == TyKind.Closure && !lent
         var isRefClosure = fnN.kind == TyKind.Ref && fnN.inner != NO_TY && env.types.node(fnN.inner).kind == TyKind.Closure
         if (isClosureVal || isRefClosure) {
           const clN = isClosureVal ? fnN : *env.types.node(fnN.inner)
@@ -7072,7 +7714,7 @@ fn emitCallTerminator(
           }
           const peeledFnN = (peeledFnTy != NO_TY) ? *env.types.node(peeledFnTy) : fnN
           if (peeledFnN.kind == TyKind.FnDef && peeledFnN.defId.isValid()) {
-            const resolved = try resolveConcreteCall(
+            const resolved = try resolveFnValue(
               env.a, peeledFnN.defId, peeledFnN.args, env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
             )
             if let .Some(ctor) = findCtorTargetInfo(env.traitEnv, resolved.defId) {
@@ -7114,28 +7756,8 @@ fn emitCallTerminator(
                 const prKind = pr.kind
                 const prDef = pr.defId
                 const prArgs = pr.args
-                if (prKind == ExistentialPredKind.Trait && isFnTraitDef(env.traitEnv, prDef)) {
-                  var targetMethodDef = DefId.invalid()
-                  {
-                    const wk = &env.traitEnv.wellKnown
-                    if let .Some(tr) = env.traitEnv.getTrait(prDef) {
-                      const ais = tr.assocItems.asSlice()
-                      for (var ai: usize = 0; ai < ais.len; ai++) {
-                        if (ais[ai].kind != meta.AssocItemKind.AssocFn) { continue }
-                        const mNm = env.interner.resolve(ais[ai].name)
-                        var want = (prDef.equals(wk.traitFn) && text.eq(mNm, "call"))
-                        || (prDef.equals(wk.traitFnMut) && text.eq(mNm, "call_mut"))
-                        || (prDef.equals(wk.traitFnOnce) && text.eq(mNm, "call_once"))
-                        || (prDef.equals(wk.traitAsyncFn) && text.eq(mNm, "async_call"))
-                        || (prDef.equals(wk.traitAsyncFnMut) && text.eq(mNm, "async_call_mut"))
-                        || (prDef.equals(wk.traitAsyncFnOnce) && text.eq(mNm, "async_call_once"))
-                        if (want) {
-                          targetMethodDef = ais[ai].defId
-                          break
-                        }
-                      }
-                    }
-                  }
+                if (prKind == ExistentialPredKind.Trait) {
+                  const targetMethodDef = callMethodOfDyn(env, prDef, prArgs)
                   if (targetMethodDef.isValid()) {
                     if let .Some(slotI) = findVtableSlotIndex(env, prDef, prArgs, targetMethodDef) {
                       isVtableDispatch = true
@@ -7174,7 +7796,7 @@ fn emitCallTerminator(
                   try callArgTys.push(try operandPlaceOrConstTy(env, ctx, body, &rawArgs[ai]))
                 }
                 if let .Some(ct) = try resolveCallableReceiverTarget(
-                  env.a, fov.ty, callArgTys.asSlice(), env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
+                  env.a, fov.ty, Type.isVariant(funcOp, .Move), callArgTys.asSlice(), env.types, env.traitEnv, env.solver, &env.mono.bodyByDef, env.mono.langPanicImplDef, env.interner
                 ) {
                   if let .Some(mId) = env.mono.lookupInstance(ct.resolved.kind, ct.resolved.defId, ct.resolved.args, ct.resolved.selfTy) {
                     const inst = env.mono.instance(mId)
@@ -7278,6 +7900,18 @@ fn emitCallTerminator(
     }
   }
 
+  if (peelReceiver && argTys.len() >= 1usize) {
+    const refTy = peelToOneRef(env.types, argTys.asSlice()[0])
+    while (argTys.asSlice()[0] != refTy) {
+      const inner = env.types.node(argTys.asSlice()[0]).inner
+      const innerRepr = try computeTypeReprEnv(env, inner)
+      const at = argPairs.asSlice()[0].v0
+      argPairs.asMutSlice()[0] = try loadPairFromAddr(&mut ctx.f, &innerRepr, at, false)
+      argReprs.asMutSlice()[0] = innerRepr
+      argTys.asMutSlice()[0] = inner
+    }
+  }
+
   // If `FnOnce::call_once` invokes a `Fn`/`FnMut` closure whose body expects `&Closure`/`&mut Closure`,
   // materialize the moved closure value into a stack slot (or aligned pointer for ZST) and pass its address.
   if (wasFnTraitCall && isDirect && calleeEnvParamTy != NO_TY && env.types.node(calleeEnvParamTy).kind == TyKind.Ref
@@ -7303,9 +7937,9 @@ fn emitCallTerminator(
   }
 
   // Unpack tuple arguments for `Fn`/`FnMut`/`FnOnce` calls (including 0-arg `()` and 1-arg `(x,)` closures!)
-  if ((isDirect || (isVtableDispatch && wasFnTraitCall)) && rawArgs.len == 2usize && argTys.len() == 2usize && env.types.node(argTys.asSlice()[1]).kind == TyKind.Tuple) {
+  if ((isDirect || receiverIsFnPtr || (isVtableDispatch && wasFnTraitCall)) && rawArgs.len == 2usize && argTys.len() == 2usize && env.types.node(argTys.asSlice()[1]).kind == TyKind.Tuple) {
     const tupTy = argTys.asSlice()[1]
-    const shouldUnpack = isVtableDispatch
+    const shouldUnpack = isVtableDispatch || receiverIsFnPtr
       ? true
       : (wasFnTraitCall
       ? (calleeBodyArgCount != 2u32 || (calleeSecondArgTy != NO_TY && calleeSecondArgTy != tupTy))
@@ -7342,7 +7976,7 @@ fn emitCallTerminator(
 
   // If `Fn`/`FnMut`/`FnOnce` resolved directly to a plain function (`FnDef`, `&FnDef`, `&mut FnDef`),
   // strip the callable receiver (`arg0`) since plain functions have no closure environment parameter.
-  if (wasFnTraitCall && isDirect && !calleeIsClosure && argTys.len() >= 1usize) {
+  if (wasFnTraitCall && (isDirect || receiverIsFnPtr) && !calleeIsClosure && argTys.len() >= 1usize) {
     var chkTy = argTys.asSlice()[0]
     var peelD = 0u32
     while (chkTy != NO_TY && peelD < 6u32 && env.types.node(chkTy).kind == TyKind.Ref) {
@@ -7350,6 +7984,12 @@ fn emitCallTerminator(
       peelD += 1u32
     }
     if (chkTy != NO_TY && (env.types.node(chkTy).kind == TyKind.FnDef || env.types.node(chkTy).kind == TyKind.FnPtr)) {
+      if (receiverIsFnPtr) {
+        indirectFnAddr = argPairs.asSlice()[0].v0
+        for (var di: u32 = 0u32; di < peelD; di++) {
+          indirectFnAddr = try ctx.f.load(ctx.ptrKind, indirectFnAddr, 0u64, @cast<usize>(ctx.ptrBytes))
+        }
+      }
       const rem = argPairs.len() - 1usize
       for (var ri: usize = 0; ri < rem; ri++) {
         const nextP = argPairs.asSlice()[ri + 1usize]
@@ -7466,9 +8106,11 @@ fn emitCallTerminator(
       rk1 = destRepr.kindB
     }
 
+    const closureFrame = try pushConsumedClosureFrame(env, ctx, consumedClosureTy, consumedClosureAddr)
     var res0 = isDirect
       ? try ctx.f.callWithAbi(directSym.asBytes(), ssaArgs.asSlice(), rk0, rk1, USIZE_MAX)
     : try ctx.f.callIndirectWithAbi(indirectFnAddr, ssaArgs.asSlice(), rk0, rk1, USIZE_MAX)
+    if (closureFrame != none()) { _ = try emitGlueFramePop(env, &mut ctx.f, closureFrame) }
 
     if (destRepr.cls == ReprClass.Scalar) {
       _ = try storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = res0, .v1 = none() })
@@ -7505,10 +8147,12 @@ fn emitCallTerminator(
       .Ok(opt) => match opt { .Some(s) => s, .None => Shape.unit(env.a) },
       .Err(_) => Shape.unit(env.a),
     }
-    const ac = match cabi.classify(env.a, &aSh, env.target, false) {
+    var ac = match cabi.classify(env.a, &aSh, env.target, false) {
       .Ok(opt) => match opt { .Some(c) => c, .None => Classification.ignored(env.a) },
       .Err(_) => Classification.ignored(env.a),
     }
+    if (argReprs.asSlice()[ai].cls == ReprClass.Zst) { ac = Classification.ignored(env.a) }
+    passVaListByPointer(env, argTys.asSlice()[ai], &mut ac)
     try cArgCls.push(ac)
   }
   cabi.assignArguments(&mut cArgCls, &retCls, env.target)
@@ -7769,7 +8413,7 @@ fn markCleanTarget(
 }
 
 /// Whether the check an `UnwindEdge` block covers is emitted (see `MonoInstance.unwindSource`).
-fn unwindEdgeCanUnwind(env: &LowerCtxEnv, bb: &BasicBlock) -> bool {
+fn unwindEdgeCanUnwind(checksOverflow: bool, bb: &BasicBlock) -> bool {
   const ci = match bb.unwindEdgeCheckedStmt() {
     .Some(v) => v,
     .None => { return false },
@@ -7779,10 +8423,7 @@ fn unwindEdgeCanUnwind(env: &LowerCtxEnv, bb: &BasicBlock) -> bool {
       if (op == BinOp.Div || op == BinOp.Rem) { return true }
     }
   }
-  return match env.options.overflowChecks {
-    .Some(v) => v,
-    .None => env.options.hasDebugAssertions(),
-  }
+  return checksOverflow
 }
 
 fn scanBodyReachabilityAndNeedsSlot(
@@ -7790,6 +8431,7 @@ fn scanBodyReachabilityAndNeedsSlot(
   body: &MirBody,
   callerSelfTy: TyId,
   callerArgs: GenericArgs,
+  checksOverflow: bool,
   localsOut: &mut Vec<LocalStorage>,
   reachableOut: &mut Vec<bool>,
   cleanupOut: &mut Vec<CleanupBlockMapping>,
@@ -7801,16 +8443,20 @@ fn scanBodyReachabilityAndNeedsSlot(
   }
   for (var li: usize = 0; li < nLocals; li++) {
     const rawTy = body.locals.asSlice()[li].ty
-    const ty = try instantiateErasedTy(
+    var ty = try instantiateErasedTy(
       env.a, env.types, env.traitEnv, env.solver, rawTy, callerSelfTy, callerArgs
     )
-    const repr = try computeTypeReprEnv(env, ty)
+    env.curSpan = (body.defId.krate == 0u32) ? body.locals.asSlice()[li].span : Span.empty()
+    var repr = try computeTypeReprEnv(env, ty)
+    if (body.locals.asSlice()[li].isUnused) {
+      ty = env.types.tyUnit
+      repr = try computeTypeReprEnv(env, ty)
+    }
     const mustSlot = (repr.cls == ReprClass.ScalarPair) || (repr.cls == ReprClass.Aggregate) || (li == 0usize && repr.cls != ReprClass.Scalar)
     try localsOut.push(LocalStorage {
       .ty = ty,
       .repr = repr,
       .needsSlot = mustSlot,
-      .slotIdx = USIZE_MAX,
       .slotPtr = none(),
       .ssaVar = none(),
       .cleanupIdx = USIZE_MAX,
@@ -8001,7 +8647,7 @@ fn scanBodyReachabilityAndNeedsSlot(
       },
       TerminatorKind.Assert { target, msg, unwind, cleanupBlock, .. } => {
         _ = try markNormTarget(*target, nBbs, reachableOut, &mut q)
-        if (*msg != AssertKind.UnwindEdge || unwindEdgeCanUnwind(env, bb)) {
+        if (*msg != AssertKind.UnwindEdge || unwindEdgeCanUnwind(checksOverflow, bb)) {
           _ = try addCleanupRoot(*unwind, *cleanupBlock, nBbs, &mut cleanupRoots)
         }
       },
@@ -8215,9 +8861,11 @@ fn lowerBodyBlocks(
     }
     for (var si: usize = 0; si < stmts.len; si++) {
       const st = &stmts[si]
+      env.curSpan = (body.defId.krate == 0u32) ? st.span : Span.empty()
       match st.kind {
         StatementKind.Assign { place, rvalue } => {
           ctx.checkCleanupBb = (si == edgeStmt && !isCleanupPass) ? edgeCleanup : NO_BB
+          _ = try emitAssignUbChecks(env, ctx, body, place, &rvalue, st.span)
           _ = try lowerAssignRvalue(env, ctx, body, place, &rvalue, st.span)
           ctx.checkCleanupBb = NO_BB
         },
@@ -8313,6 +8961,11 @@ fn lowerBodyBlocks(
         }
       },
       TerminatorKind.Call { func, args, destination, target, unwind, cleanupBlock } => {
+        const callArgs = args.asSlice()
+        for (var ai: usize = 0; ai < callArgs.len; ai++) {
+          _ = try emitOperandUbChecks(env, ctx, body, &callArgs[ai], term.span)
+        }
+        _ = try emitPlaceUbChecks(env, ctx, body, *destination, false, term.span)
         _ = try emitCallTerminator(
           env, ctx, body, func, args.asSlice(), *destination, *target, *unwind, *cleanupBlock, term.span
         )
@@ -8376,6 +9029,23 @@ fn emitCallerLocShim(env: &mut LowerCtxEnv, inst: &MonoInstance, bodyF: &SsaFunc
   return .Ok(true)
 }
 
+fn isNakedAsmCallee(env: &LowerCtxEnv, func: &Operand) -> bool {
+  if let Operand.Constant(mc) = *func {
+    if let .Some(fsig) = env.traitEnv.getFn(mc.defId) {
+      return fsig.abi == Abi.RustIntrinsic && fsig.name != NO_SYMBOL && text.eq(env.interner.resolve(fsig.name), "naked_asm")
+    }
+  }
+  return false
+}
+
+/// What `#[inline]` and `#[cold]` on the function of `inst` tell the backend.
+fn inlineAttributes(inst: &MonoInstance) -> u8 {
+  const cold = inst.isCold ? attributeCold : 0u8
+  if (inst.isInlineAlways) { return cold | attributeAlwaysInline }
+  if (inst.isNoInline) { return cold | attributeNoInline }
+  return inst.isInlineHint ? cold | attributeInlineHint : cold
+}
+
 fn lowerMonoFnInstance(
   env: &mut LowerCtxEnv,
   inst: &MonoInstance,
@@ -8386,10 +9056,7 @@ fn lowerMonoFnInstance(
   if (withCallerLoc) { try bodySym.pushStr(CALLER_LOC_SUFFIX) }
   const sym = bodySym.asBytes()
   var f = try SsaFunction.make(env.a, sym, env.addrBits)
-  const ovfChecks = match env.options.overflowChecks {
-    .Some(v) => v,
-    .None => env.options.hasDebugAssertions(),
-  }
+  const ovfChecks = bodyChecksOverflow(env.options, inst.externCrateIdx, body)
 
   var ctx = FnLowerCtx {
     ._alloc = env.a,
@@ -8401,6 +9068,7 @@ fn lowerMonoFnInstance(
     .targetId = env.target.id(),
     .externCrateIdx = inst.externCrateIdx,
     .overflowChecks = ovfChecks,
+    .ubChecks = inst.externCrateIdx == 0u32 && env.options.hasDebugAssertions(),
     .isCleanupFn = false,
     .isCAbi = false,
     .sretPtr = none(),
@@ -8418,7 +9086,7 @@ fn lowerMonoFnInstance(
     .cRetCls = Classification.ignored(env.a),
     .cArgClasses = Vec<Classification>.new(env.a),
     .paramSsaArgs = Vec<u64>.new(env.a),
-    .constTempReady = false,
+    .constTempReady = false, .promoLocal = NO_LOCAL, .promoAddr = none(),
     .constTempState = Vec<u8>.new(env.a),
     .constTempBb = Vec<u32>.new(env.a),
     .constTempSi = Vec<u32>.new(env.a),
@@ -8426,9 +9094,18 @@ fn lowerMonoFnInstance(
     .callerLoc = none(),
   }
 
+  const errorsBefore = env.layoutErrors
   ctx.hasCleanup = try scanBodyReachabilityAndNeedsSlot(
-    env, body, inst.selfTy, inst.substArgs, &mut ctx.locals, &mut ctx.reachable, &mut ctx.cleanupBlocks
+    env, body, inst.selfTy, inst.substArgs, ovfChecks, &mut ctx.locals, &mut ctx.reachable, &mut ctx.cleanupBlocks
   )
+  if (env.layoutErrors != errorsBefore) {
+    ctx.f.setResult(Kind.unit())
+    const empty = try ctx.f.newBlock()
+    ctx.f.startBlock(empty)
+    _ = try ctx.f.ret(none())
+    _ = try ctx.f.finish()
+    return .Ok(LoweredFunction { .function = ctx.f, .exported = ByteBuf.new(env.a) })
+  }
   const isAbortStrategy = match env.options.panicStrategy {
     .Some(ps) => ps == PanicStrategy.Abort,
     .None => false,
@@ -8445,6 +9122,29 @@ fn lowerMonoFnInstance(
   if (ctx.hasCleanup && (ctx.cleanupBlocks.len() > 0usize || nounwindFrame)) {
     ctx.cleanupSym = try ByteBuf.fromSlice(env.a, sym)
     try ctx.cleanupSym.pushStr("__unwind_cleanup")
+  }
+
+  // The caller sees the signature; the instructions find the arguments where the ABI puts them.
+  // A parameter without a name begins blocks of its own.
+  var first: usize = 0
+  for (var hops: usize = 0; hops < body.basicBlocks.len(); hops++) {
+    if let TerminatorKind.Goto { target } = &body.basicBlocks.asSlice()[first].terminator.kind {
+      first = @cast<usize>(*target)
+    } else { break }
+  }
+  if let TerminatorKind.Call { func, args, .. } = &body.basicBlocks.asSlice()[first].terminator.kind {
+    if (isNakedAsmCallee(env, func)) {
+      ctx.f.setResult(Kind.unit())
+      const only = try ctx.f.newBlock()
+      ctx.f.startBlock(only)
+      _ = try lowerInlineAsm(env, &mut ctx, body, args.asSlice(), body.basicBlocks.asSlice()[first].terminator.span)
+      _ = try ctx.f.unreachable()
+      _ = try ctx.f.finish()
+      const isShared = inst.exported || env.mono.cgus.len() > 1usize
+      return .Ok(LoweredFunction {
+        .function = ctx.f, .exported = isShared ? try bodySym.clone(env.a) : ByteBuf.new(env.a)
+      })
+    }
   }
 
   _ = try setupFunctionSignature(env, &mut ctx, body, inst.abi)
@@ -8507,6 +9207,7 @@ fn lowerMonoFnInstance(
       .targetId = env.target.id(),
       .externCrateIdx = inst.externCrateIdx,
       .overflowChecks = false,
+      .ubChecks = false,
       .isCleanupFn = true,
       .isCAbi = true,
       .sretPtr = none(),
@@ -8524,7 +9225,7 @@ fn lowerMonoFnInstance(
       .cRetCls = Classification.ignored(env.a),
       .cArgClasses = Vec<Classification>.new(env.a),
       .paramSsaArgs = Vec<u64>.new(env.a),
-      .constTempReady = false,
+      .constTempReady = false, .promoLocal = NO_LOCAL, .promoAddr = none(),
       .constTempState = Vec<u8>.new(env.a),
       .constTempBb = Vec<u32>.new(env.a),
       .constTempSi = Vec<u32>.new(env.a),
@@ -9260,19 +9961,7 @@ fn emitClosureOnceShim(
     try cleanupSym.pushStr("__unwind_cleanup")
     frame = try emitGlueFramePush(env, &mut f, cleanupSym.asBytes(), selfAddr, none())
     _ = try emitGlueFrameState(env, &mut f, frame, 1u64)
-    var cf = try SsaFunction.make(env.a, cleanupSym.asBytes(), env.addrBits)
-    cf.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
-    const frameArg = try cf.argument(Kind.address(env.addrBits))
-    cf.setResult(Kind.unit())
-    const cb0 = try cf.newBlock()
-    cf.startBlock(cb0)
-    const pb = env.ptrBytes
-    const base = try cf.load(Kind.address(env.addrBits), frameArg, 3u64 * pb, @cast<usize>(pb))
-    var cArgs: [1]u64 = { base }
-    _ = try cf.call(glueSym.asBytes(), cArgs[..], Kind.unit())
-    _ = try cf.ret(none())
-    _ = try cf.finish()
-    try env.auxFunctions.push(LoweredFunction { .function = cf, .exported = ByteBuf.new(env.a) })
+    _ = try emitGlueCleanupFn(env, cleanupSym.asBytes(), glueSym.asBytes())
   }
   var r0 = none()
   if (retRepr.cls == ReprClass.ScalarPair) {
@@ -9315,7 +10004,8 @@ fn emitVtableDataObject(
   vt: &VtableInstance,
 ) -> Result<DataObject, AllocError> {
   const pb = @cast<usize>(env.ptrBytes)
-  const slotCount = 3usize + vt.methodMonoIds.len()
+  const supers = vt.superVtableIds.asSlice()
+  const slotCount = 3usize + vt.methodMonoIds.len() + supers.len
   const totalBytes = slotCount * pb
   var img = try ByteBuf.withCapacity(env.a, totalBytes)
   for (var i: usize = 0; i < totalBytes; i++) { try img.push(0u8) }
@@ -9337,6 +10027,10 @@ fn emitVtableDataObject(
       }
       try ptrs.push(try DataPointer.make(env.a, (3usize + mi) * pb, mSym.asBytes(), 0u64, pb, 0u32))
     }
+  }
+  for (var i: usize = 0; i < supers.len; i++) {
+    const sym = env.mono.vtable(supers[i]).symbol.asBytes()
+    try ptrs.push(try DataPointer.make(env.a, (3 + mIds.len + i) * pb, sym, 0u64, pb, 0u32))
   }
   const isRoVt = ptrs.isEmpty()
   return .Ok(DataObject {
@@ -9639,6 +10333,100 @@ fn emitTestContainsFn(env: &mut LowerCtxEnv, unit: &mut Lowered) -> Result<bool,
   return .Ok(true)
 }
 
+fn bytesBefore(left: &[u8], right: &[u8]) -> bool {
+  for (var i: usize = 0; i < left.len && i < right.len; i++) {
+    if (left[i] != right[i]) { return left[i] < right[i] }
+  }
+  return left.len < right.len
+}
+
+/// Writes a `StaticText` of `std::test` at `offset`.
+fn putTestText(
+  env: &mut LowerCtxEnv,
+  img: &mut ByteBuf,
+  ptrs: &mut Vec<DataPointer>,
+  offset: usize,
+  bytes: &[u8],
+) -> Result<bool, AllocError> {
+  if (bytes.len == 0usize) { return .Ok(true) }
+  const pb = @cast<usize>(env.ptrBytes)
+  const sym = try addRodataBytes(env.a, env.roObjects, "_vr_tstr_", bytes, 1u64)
+  try ptrs.push(try DataPointer.make(env.a, offset, sym.asBytes(), 0u64, pb, 0u32))
+  writeWord(img, offset + pb, pb, @cast<u64>(bytes.len))
+  return .Ok(true)
+}
+
+/// Emits the table of tests, sorted by name, in the layout of `std::test::StaticTest`, and
+/// `__silk_rust_test_runner() -> i32` that passes it to the harness of std.
+fn emitStdTestRunner(env: &mut LowerCtxEnv, unit: &mut Lowered) -> Result<bool, AllocError> {
+  const pb = @cast<usize>(env.ptrBytes)
+  const tests = env.mono.tests.asSlice()
+  var order = Vec<usize>.new(env.a)
+  for (var i: usize = 0; i < tests.len; i++) {
+    var at = order.len()
+    while (at > 0usize && bytesBefore(tests[i].name.asBytes(), tests[order.asSlice()[at - 1usize]].name.asBytes())) {
+      at -= 1usize
+    }
+    try order.insert(at, i)
+  }
+
+  const words = 10usize * pb
+  const size = (words + 10usize + pb - 1usize) / pb * pb
+  var img = try ByteBuf.withCapacity(env.a, size * tests.len)
+  for (var i: usize = 0; i < size * tests.len; i++) { try img.push(0u8) }
+  var ptrs = Vec<DataPointer>.new(env.a)
+  for (var i: usize = 0; i < tests.len; i++) {
+    const te = &tests[order.asSlice()[i]]
+    const base = i * size
+    const testSym = env.mono.instance(te.monoId).symbol.asBytes()
+    const runSym = env.mono.instance(te.runMonoId).symbol.asBytes()
+    try ptrs.push(try DataPointer.make(env.a, base, testSym, 0u64, pb, 0u32))
+    try ptrs.push(try DataPointer.make(env.a, base + pb, runSym, 0u64, pb, 0u32))
+    _ = try putTestText(env, &mut img, &mut ptrs, base + 2usize * pb, te.name.asBytes())
+    _ = try putTestText(env, &mut img, &mut ptrs, base + 4usize * pb, te.ignoreMsg.asBytes())
+    _ = try putTestText(env, &mut img, &mut ptrs, base + 6usize * pb, te.shouldPanicMsg.asBytes())
+    _ = try putTestText(env, &mut img, &mut ptrs, base + 8usize * pb, te.sourceFile.asBytes())
+    writeWord(&mut img, base + words, 4usize, @cast<u64>(te.startLine))
+    writeWord(&mut img, base + words + 4usize, 4usize, @cast<u64>(te.startCol))
+    img.asMutBytes()[base + words + 8usize] = te.shouldPanic
+    img.asMutBytes()[base + words + 9usize] = te.ignore ? 1u8 : 0u8
+  }
+
+  var f = try SsaFunction.make(env.a, SYM_TEST_RUNNER, env.addrBits)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(Kind.integer(32))
+  const b0 = try f.newBlock()
+  f.startBlock(b0)
+  var table = try f.null()
+  if (tests.len > 0usize) {
+    table = try f.symbolAddress("_vr_tests", 0u64, false)
+    try unit.objects.push(DataObject {
+      .symbol = try ByteBuf.fromStr(env.a, "_vr_tests"),
+      .alignment = env.ptrBytes,
+      .image = img,
+      .pointers = ptrs,
+      .framed = false,
+      .local = false,
+      .readonly = false,
+      .exported = false,
+    })
+  }
+  const count = try f.word(@cast<u64>(tests.len))
+  var argAbis = try makePlainAbiList(env.a, 2usize)
+  const abi = try f.addCallAbi(CallingConvention.C, AbiExtension.None, argAbis.asSlice())
+  var args: [2]u64 = { table, count }
+  const mainSym = env.mono.instance(env.mono.testMainMonoId).symbol.asBytes()
+  const rc = try f.callWithAbi(mainSym, args[..], Kind.integer(32), Kind.unit(), abi)
+  _ = try f.ret(rc)
+  _ = try f.finish()
+  try unit.functions.push(LoweredFunction {
+    .function = f,
+    .exported = try ByteBuf.fromStr(env.a, SYM_TEST_RUNNER),
+  })
+  return .Ok(true)
+}
+
+/// The harness of programs without std: runs the tests one after the other, without options.
 fn emitTestRunner(env: &mut LowerCtxEnv, unit: &mut Lowered) -> Result<bool, AllocError> {
   const wordK = Kind.integer(env.addrBits)
   const ptrK = Kind.address(env.addrBits)
@@ -9941,6 +10729,15 @@ fn closureMetaIndex(env: &mut LowerCtxEnv, defId: DefId) -> Result<usize, AllocE
 // -------------------------------------------------------------------------------------------------
 // Public Entry Points
 // -------------------------------------------------------------------------------------------------
+/// Whether a static of the program or of one of its crates is the global allocator.
+fn definesAllocator(mono: &MonoCrate) -> bool {
+  const attrs = mono.attrList.asSlice()
+  for (var i: usize = 0; i < attrs.len; i++) {
+    if (text.eq(attrs[i].exportName.asBytes(), SYM_RUST_ALLOC)) { return true }
+  }
+  return false
+}
+
 /// Builds a [`RuntimeConfig`] matching the monomorphized crate (`main`, `lang_start`, or `--test`).
 pub fn buildRuntimeConfigForMono(
   a: AllocRef,
@@ -9949,8 +10746,10 @@ pub fn buildRuntimeConfigForMono(
   types: &TypeArena,
   targetId: TargetId,
 ) -> Result<RuntimeConfig, AllocError> {
+  const hasGlobalAllocator = definesAllocator(mono)
   if (options.isTest) {
     var cfg = try RuntimeConfig.executable(a, targetId, SYM_TEST_RUNNER, true)
+    cfg.hasGlobalAllocator = hasGlobalAllocator
     cfg.panicStrategy = match options.panicStrategy {
       .Some(p) => p,
       .None => PanicStrategy.Unwind,
@@ -9973,6 +10772,7 @@ pub fn buildRuntimeConfigForMono(
     if (mono.langStartMonoId != NO_MONO_ID) {
       cfg.langStartSymbol = try ByteBuf.fromStr(a, SYM_LANG_START_SHIM)
     }
+    cfg.hasGlobalAllocator = hasGlobalAllocator
     cfg.panicStrategy = match options.panicStrategy {
       .Some(p) => p,
       .None => PanicStrategy.Unwind,
@@ -9981,6 +10781,7 @@ pub fn buildRuntimeConfigForMono(
     return .Ok(cfg)
   }
   var cfg = RuntimeConfig.library(a, targetId)
+  cfg.hasGlobalAllocator = hasGlobalAllocator
   cfg.panicStrategy = match options.panicStrategy {
     .Some(p) => p,
     .None => PanicStrategy.Unwind,
@@ -10023,7 +10824,9 @@ pub fn lowerMonoCrateToCodegenUnits(
   }
 
   var solver = TraitSolver.new(a)
+  solver.revealAll()
   var reprMemo = HashMap<TyId, TypeRepr>.new(a)
+  var layoutFailed = HashMap<TyId, bool>.new(a)
   const cgus = mono.cgus.asSlice()
   for (var ci: usize = 0; ci < cgus.len; ci++) {
     const cgu = &cgus[ci]
@@ -10051,6 +10854,10 @@ pub fn lowerMonoCrateToCodegenUnits(
       .auxFunctions = &mut auxFns,
       .closureMetas = &mut closureMetas,
       .reprMemo = &mut reprMemo,
+      .layoutErrors = 0,
+      .layoutFailed = &mut layoutFailed,
+      .curSpan = Span.empty(),
+      .curSymbol = "",
       .addrBits = addrBits,
       .ptrBytes = ptrBytes,
       .panicStrCounter = 0u64,
@@ -10060,10 +10867,12 @@ pub fn lowerMonoCrateToCodegenUnits(
     for (var mi: usize = 0; mi < mIds.len; mi++) {
       const inst = mono.instance(mIds[mi])
       if (inst.isForeign || inst.isIntrinsic) { continue }
+      env.curSymbol = inst.symbol.asBytes()
       match inst.kind {
-        MonoItemKind.Fn | MonoItemKind.CloneShim => {
+        MonoItemKind.Fn | MonoItemKind.CloneShim | MonoItemKind.CtorShim | MonoItemKind.CallableShim | MonoItemKind.ObjectShim => {
           if let .Some(body) = mono.bodyAt(mir, externMir, inst) {
-            const lf = try lowerMonoFnInstance(&mut env, inst, body)
+            var lf = try lowerMonoFnInstance(&mut env, inst, body)
+            lf.function.cAttributes |= inlineAttributes(inst)
             try unit.functions.push(lf)
           }
         },
@@ -10101,7 +10910,11 @@ pub fn lowerMonoCrateToCodegenUnits(
         try unit.functions.push(try emitLangStartShim(&mut env, mono.langStartMonoId))
       }
       if (options.isTest) {
-        _ = try emitTestRunner(&mut env, &mut unit)
+        if (mono.testMainMonoId != NO_MONO_ID) {
+          _ = try emitStdTestRunner(&mut env, &mut unit)
+        } else {
+          _ = try emitTestRunner(&mut env, &mut unit)
+        }
       }
     }
 
@@ -11226,6 +12039,7 @@ test "rust.lower_ssa compiles & executes Drop cleanup across unwind + intrinsics
     .genericArgs = GenericArgs.empty(),
     .bytesStart = 0u32,
     .bytesLen = 0u32,
+    .item = DefId.invalid(),
   }
   _ = constAccPtr
   var locStPtr = expectOk(bDrop.addLocal(tyMutI32Ptr, Mutability.Not, NO_SYMBOL, false, true, sp))
@@ -11765,6 +12579,7 @@ test "rust.lower_ssa end-to-end mir_build+borrowck pipeline executes closures, t
     .genericArgs = GenericArgs.empty(),
     .bytesStart = 0u32,
     .bytesLen = 0u32,
+    .item = DefId.invalid(),
   }
   var bMain = expectOk(MirBody.new(a, defMain, expectSome(interner.lookup("main")), 0u32, false, sp))
   _ = expectOk(bMain.addLocal(tcRes.types.tyI32, Mutability.Mut, NO_SYMBOL, false, false, sp))

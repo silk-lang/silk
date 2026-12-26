@@ -2,6 +2,9 @@
 
 pub mod float;
 pub mod num;
+mod num_buffer;
+
+pub use num_buffer::NumBuffer;
 
 use crate::clone::Clone;
 use crate::cmp::{Eq, PartialEq};
@@ -13,6 +16,7 @@ use crate::option::Option::{self, None, Some};
 use crate::result::Result::{Err, Ok};
 
 /// The error type which is returned from formatting a message into a stream.
+#[derive(Hash, PartialOrd, Ord)]
 pub struct Error;
 
 impl Clone for Error {
@@ -22,6 +26,7 @@ impl Clone for Error {
     }
 }
 impl Copy for Error {}
+#[automatically_derived]
 impl PartialEq for Error {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -68,6 +73,7 @@ impl Clone for Alignment {
     }
 }
 impl Copy for Alignment {}
+#[automatically_derived]
 impl PartialEq for Alignment {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -107,6 +113,7 @@ pub mod rt {
             }
         }
         impl Copy for Alignment {}
+        #[automatically_derived]
         impl PartialEq for Alignment {
             #[inline]
             fn eq(&self, other: &Self) -> bool {
@@ -359,6 +366,13 @@ impl<'a> Arguments<'a> {
             fmt: None,
             args: &[],
         }
+    }
+
+    /// Like `new_const`, for a string that had arguments; `rust.const_check` rejects it by its name.
+    #[doc(hidden)]
+    #[inline]
+    pub fn new_inlined(pieces: &'a [&'static str]) -> Arguments<'a> {
+        Arguments::new_const(pieces)
     }
 
     #[inline]
@@ -1052,6 +1066,21 @@ impl<'a, 'b> DebugTuple<'a, 'b> {
         }
         self.result
     }
+
+    /// Finishes output after a mark that there are more entries.
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.result.is_ok() {
+            let end = if self.fields == 0 {
+                "(..)"
+            } else if self.fmt.alternate() {
+                "    ..\n)"
+            } else {
+                ", ..)"
+            };
+            self.result = self.fmt.write_str(end);
+        }
+        self.result
+    }
 }
 
 /// A struct to help with `fmt::Debug` implementations (`Formatter::debug_list`).
@@ -1093,6 +1122,21 @@ impl<'a, 'b> DebugList<'a, 'b> {
         }
         self.inner.result
     }
+
+    /// Finishes output after a mark that there are more entries.
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.inner.result.is_ok() {
+            let end = if !self.inner.has_fields {
+                "..]"
+            } else if self.inner.fmt.alternate() {
+                "    ..\n]"
+            } else {
+                ", ..]"
+            };
+            self.inner.result = self.inner.fmt.write_str(end);
+        }
+        self.inner.result
+    }
 }
 
 /// A struct to help with `fmt::Debug` implementations (`Formatter::debug_set`).
@@ -1131,6 +1175,21 @@ impl<'a, 'b> DebugSet<'a, 'b> {
     pub fn finish(&mut self) -> Result {
         if self.inner.result.is_ok() {
             self.inner.result = self.inner.fmt.write_str("}");
+        }
+        self.inner.result
+    }
+
+    /// Finishes output after a mark that there are more entries.
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.inner.result.is_ok() {
+            let end = if !self.inner.has_fields {
+                "..}"
+            } else if self.inner.fmt.alternate() {
+                "    ..\n}"
+            } else {
+                ", ..}"
+            };
+            self.inner.result = self.inner.fmt.write_str(end);
         }
         self.inner.result
     }
@@ -1237,6 +1296,24 @@ impl<'a, 'b> DebugMap<'a, 'b> {
     pub fn finish(&mut self) -> Result {
         if self.result.is_ok() {
             self.result = self.fmt.write_str("}");
+        }
+        self.result
+    }
+
+    /// Finishes output after a mark that there are more entries.
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.result.is_ok() && self.has_key {
+            crate::panicking::panic("attempted to finish a map with a partial entry");
+        }
+        if self.result.is_ok() {
+            let end = if !self.has_fields {
+                "..}"
+            } else if self.fmt.alternate() {
+                "    ..\n}"
+            } else {
+                ", ..}"
+            };
+            self.result = self.fmt.write_str(end);
         }
         self.result
     }
@@ -1418,13 +1495,13 @@ impl<T: ?Sized + Display> Display for &mut T {
         Display::fmt(&**self, f)
     }
 }
-impl<T: ?Sized + Pointer> Pointer for &T {
+impl<T: ?Sized> Pointer for &T {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let ptr: *const T = *self;
         Pointer::fmt(&ptr, f)
     }
 }
-impl<T: ?Sized + Pointer> Pointer for &mut T {
+impl<T: ?Sized> Pointer for &mut T {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let ptr: *const T = *self;
         Pointer::fmt(&ptr, f)
@@ -1452,6 +1529,13 @@ fwd_fmt_ref!(Octal, Binary, LowerHex, UpperHex, LowerExp, UpperExp);
 
 #[cfg(silk_rustc)]
 impl Debug for ! {
+    fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
+        match *self {}
+    }
+}
+
+#[cfg(silk_rustc)]
+impl Display for ! {
     fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
         match *self {}
     }
@@ -1517,4 +1601,25 @@ impl_debug_tuple!(
 pub fn format(args: Arguments<'_>) -> Result {
     let _ = args;
     Ok(())
+}
+
+/// A value that `f` formats, as `Debug` and as `Display`.
+#[must_use = "returns a type implementing Debug and Display, which do not have any effects unless they are used"]
+pub const fn from_fn<F: Fn(&mut Formatter<'_>) -> Result>(f: F) -> FromFn<F> {
+    FromFn(f)
+}
+
+/// What `from_fn` gives.
+pub struct FromFn<F>(F);
+
+impl<F: Fn(&mut Formatter<'_>) -> Result> Debug for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        (self.0)(f)
+    }
+}
+
+impl<F: Fn(&mut Formatter<'_>) -> Result> Display for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        (self.0)(f)
+    }
 }

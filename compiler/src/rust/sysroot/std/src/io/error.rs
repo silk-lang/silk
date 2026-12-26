@@ -15,53 +15,96 @@ pub enum ErrorKind {
     PermissionDenied,
     ConnectionRefused,
     ConnectionReset,
+    HostUnreachable,
+    NetworkUnreachable,
     ConnectionAborted,
     NotConnected,
     AddrInUse,
     AddrNotAvailable,
+    NetworkDown,
     BrokenPipe,
     AlreadyExists,
     WouldBlock,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    ReadOnlyFilesystem,
+    FilesystemLoop,
+    StaleNetworkFileHandle,
     InvalidInput,
     InvalidData,
     TimedOut,
     WriteZero,
+    StorageFull,
+    NotSeekable,
+    QuotaExceeded,
+    FileTooLarge,
+    ResourceBusy,
+    ExecutableFileBusy,
+    Deadlock,
+    CrossesDevices,
+    TooManyLinks,
+    InvalidFilename,
+    ArgumentListTooLong,
     Interrupted,
     Unsupported,
     UnexpectedEof,
     OutOfMemory,
-    IsADirectory,
-    NotADirectory,
-    DirectoryNotEmpty,
+    InProgress,
+    TooManyOpenFiles,
+    InputOutputError,
     Other,
+    #[doc(hidden)]
+    Uncategorized,
 }
 
 impl ErrorKind {
-    pub(crate) fn as_str(&self) -> &'static str {
+    pub(crate) const fn as_str(&self) -> &'static str {
         match *self {
             ErrorKind::NotFound => "entity not found",
             ErrorKind::PermissionDenied => "permission denied",
             ErrorKind::ConnectionRefused => "connection refused",
             ErrorKind::ConnectionReset => "connection reset",
+            ErrorKind::HostUnreachable => "host unreachable",
+            ErrorKind::NetworkUnreachable => "network unreachable",
             ErrorKind::ConnectionAborted => "connection aborted",
             ErrorKind::NotConnected => "not connected",
             ErrorKind::AddrInUse => "address in use",
             ErrorKind::AddrNotAvailable => "address not available",
+            ErrorKind::NetworkDown => "network down",
             ErrorKind::BrokenPipe => "broken pipe",
             ErrorKind::AlreadyExists => "entity already exists",
             ErrorKind::WouldBlock => "operation would block",
+            ErrorKind::NotADirectory => "not a directory",
+            ErrorKind::IsADirectory => "is a directory",
+            ErrorKind::DirectoryNotEmpty => "directory not empty",
+            ErrorKind::ReadOnlyFilesystem => "read-only filesystem or storage medium",
+            ErrorKind::FilesystemLoop => "filesystem loop or indirection limit (e.g. symlink loop)",
+            ErrorKind::StaleNetworkFileHandle => "stale network file handle",
             ErrorKind::InvalidInput => "invalid input parameter",
             ErrorKind::InvalidData => "invalid data",
             ErrorKind::TimedOut => "timed out",
             ErrorKind::WriteZero => "write zero",
+            ErrorKind::StorageFull => "no storage space",
+            ErrorKind::NotSeekable => "seek on unseekable file",
+            ErrorKind::QuotaExceeded => "quota exceeded",
+            ErrorKind::FileTooLarge => "file too large",
+            ErrorKind::ResourceBusy => "resource busy",
+            ErrorKind::ExecutableFileBusy => "executable file busy",
+            ErrorKind::Deadlock => "deadlock",
+            ErrorKind::CrossesDevices => "cross-device link or rename",
+            ErrorKind::TooManyLinks => "too many links",
+            ErrorKind::InvalidFilename => "invalid filename",
+            ErrorKind::ArgumentListTooLong => "argument list too long",
             ErrorKind::Interrupted => "operation interrupted",
             ErrorKind::Unsupported => "unsupported",
             ErrorKind::UnexpectedEof => "unexpected end of file",
             ErrorKind::OutOfMemory => "out of memory",
-            ErrorKind::IsADirectory => "is a directory",
-            ErrorKind::NotADirectory => "not a directory",
-            ErrorKind::DirectoryNotEmpty => "directory not empty",
+            ErrorKind::InProgress => "in progress",
+            ErrorKind::TooManyOpenFiles => "too many open files",
+            ErrorKind::InputOutputError => "input/output error",
             ErrorKind::Other => "other error",
+            ErrorKind::Uncategorized => "uncategorized error",
         }
     }
 }
@@ -152,6 +195,20 @@ impl Error {
         }
     }
 
+    /// The custom error as an `E`, or this error back when it holds none.
+    pub fn downcast<E>(self) -> core::result::Result<E, Self>
+    where
+        E: CoreError + Send + Sync + 'static,
+    {
+        match self.repr {
+            Repr::Custom(c) if c.error.is::<E>() => match c.error.downcast::<E>() {
+                Ok(error) => Ok(Box::into_inner(error)),
+                Err(_) => unreachable!(),
+            },
+            repr => Err(Error { repr }),
+        }
+    }
+
     pub fn kind(&self) -> ErrorKind {
         match self.repr {
             Repr::Os(code) => decode_os_error_kind(code),
@@ -168,28 +225,58 @@ impl Error {
     }
 }
 
+/// The system's text for an error number.
+fn os_error_text(code: i32) -> String {
+    let mut buf = [0u8; 128];
+    unsafe {
+        let _ = unix::strerror_r(code, buf.as_mut_ptr() as *mut crate::ffi::c_char, buf.len());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
 pub(crate) fn decode_os_error_kind(errno: c_int) -> ErrorKind {
     match errno {
-        unix::ENOENT => ErrorKind::NotFound,
-        unix::EACCES | unix::EPERM => ErrorKind::PermissionDenied,
-        unix::ECONNREFUSED => ErrorKind::ConnectionRefused,
-        unix::ECONNRESET => ErrorKind::ConnectionReset,
-        unix::ECONNABORTED => ErrorKind::ConnectionAborted,
-        unix::ENOTCONN => ErrorKind::NotConnected,
+        unix::E2BIG => ErrorKind::ArgumentListTooLong,
         unix::EADDRINUSE => ErrorKind::AddrInUse,
         unix::EADDRNOTAVAIL => ErrorKind::AddrNotAvailable,
-        unix::EPIPE => ErrorKind::BrokenPipe,
+        unix::EBUSY => ErrorKind::ResourceBusy,
+        unix::ECONNABORTED => ErrorKind::ConnectionAborted,
+        unix::ECONNREFUSED => ErrorKind::ConnectionRefused,
+        unix::ECONNRESET => ErrorKind::ConnectionReset,
+        unix::EDEADLK => ErrorKind::Deadlock,
+        unix::EDQUOT => ErrorKind::QuotaExceeded,
         unix::EEXIST => ErrorKind::AlreadyExists,
-        unix::EAGAIN => ErrorKind::WouldBlock,
-        unix::EINVAL => ErrorKind::InvalidInput,
-        unix::ETIMEDOUT => ErrorKind::TimedOut,
+        unix::EFBIG => ErrorKind::FileTooLarge,
+        unix::EHOSTUNREACH => ErrorKind::HostUnreachable,
         unix::EINTR => ErrorKind::Interrupted,
-        unix::EOPNOTSUPP => ErrorKind::Unsupported,
-        unix::ENOMEM => ErrorKind::OutOfMemory,
+        unix::EINVAL => ErrorKind::InvalidInput,
         unix::EISDIR => ErrorKind::IsADirectory,
+        unix::ELOOP => ErrorKind::FilesystemLoop,
+        unix::ENOENT => ErrorKind::NotFound,
+        unix::ENOMEM => ErrorKind::OutOfMemory,
+        unix::ENOSPC => ErrorKind::StorageFull,
+        unix::EMLINK => ErrorKind::TooManyLinks,
+        unix::ENAMETOOLONG => ErrorKind::InvalidFilename,
+        unix::ENETDOWN => ErrorKind::NetworkDown,
+        unix::ENETUNREACH => ErrorKind::NetworkUnreachable,
+        unix::ENOTCONN => ErrorKind::NotConnected,
         unix::ENOTDIR => ErrorKind::NotADirectory,
         unix::ENOTEMPTY => ErrorKind::DirectoryNotEmpty,
-        _ => ErrorKind::Other,
+        unix::EPIPE => ErrorKind::BrokenPipe,
+        unix::EROFS => ErrorKind::ReadOnlyFilesystem,
+        unix::ESPIPE => ErrorKind::NotSeekable,
+        unix::ESTALE => ErrorKind::StaleNetworkFileHandle,
+        unix::ETIMEDOUT => ErrorKind::TimedOut,
+        unix::ETXTBSY => ErrorKind::ExecutableFileBusy,
+        unix::EXDEV => ErrorKind::CrossesDevices,
+        unix::EINPROGRESS => ErrorKind::InProgress,
+        unix::EMFILE | unix::ENFILE => ErrorKind::TooManyOpenFiles,
+        unix::EIO => ErrorKind::InputOutputError,
+        unix::EACCES | unix::EPERM => ErrorKind::PermissionDenied,
+        unix::ENOSYS | unix::EOPNOTSUPP => ErrorKind::Unsupported,
+        unix::EAGAIN => ErrorKind::WouldBlock,
+        _ => ErrorKind::Uncategorized,
     }
 }
 
@@ -209,6 +296,7 @@ impl fmt::Debug for Error {
                 .debug_struct("Os")
                 .field("code", &code)
                 .field("kind", &decode_os_error_kind(code))
+                .field("message", &os_error_text(code))
                 .finish(),
             Repr::Simple(kind) => f.debug_tuple("Kind").field(&kind).finish(),
             Repr::SimpleMessage(kind, msg) => f
@@ -228,19 +316,7 @@ impl fmt::Debug for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.repr {
-            Repr::Os(code) => {
-                let mut buf = [0u8; 128];
-                let rc = unsafe {
-                    unix::strerror_r(code, buf.as_mut_ptr() as *mut crate::ffi::c_char, buf.len())
-                };
-                if rc == 0 {
-                    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                    let msg = String::from_utf8_lossy(&buf[..len]);
-                    write!(f, "{} (os error {})", msg, code)
-                } else {
-                    write!(f, "os error {}", code)
-                }
-            }
+            Repr::Os(code) => write!(f, "{} (os error {})", os_error_text(code), code),
             Repr::Simple(kind) => fmt::Display::fmt(&kind, f),
             Repr::SimpleMessage(_, msg) => f.write_str(msg),
             Repr::Custom(ref c) => fmt::Display::fmt(&c.error, f),
@@ -255,10 +331,25 @@ impl CoreError for Error {
             _ => None,
         }
     }
+
+    #[allow(deprecated)]
+    fn description(&self) -> &str {
+        match self.repr {
+            Repr::Os(..) | Repr::Simple(..) => self.kind().as_str(),
+            Repr::SimpleMessage(_, msg) => msg,
+            Repr::Custom(ref c) => c.error.description(),
+        }
+    }
 }
 
 impl From<alloc_crate::collections::TryReserveError> for Error {
-    fn from(e: alloc_crate::collections::TryReserveError) -> Self {
-        Error::new(ErrorKind::OutOfMemory, e)
+    fn from(_: alloc_crate::collections::TryReserveError) -> Self {
+        ErrorKind::OutOfMemory.into()
+    }
+}
+
+impl From<alloc_crate::ffi::NulError> for Error {
+    fn from(_: alloc_crate::ffi::NulError) -> Self {
+        Error::new_const(ErrorKind::InvalidInput, "data provided contains a nul byte")
     }
 }

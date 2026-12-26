@@ -63,6 +63,7 @@ impl Clone for CharTryFromError {
     }
 }
 impl Copy for CharTryFromError {}
+#[automatically_derived]
 impl PartialEq for CharTryFromError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -72,7 +73,7 @@ impl PartialEq for CharTryFromError {
 impl Eq for CharTryFromError {}
 impl fmt::Debug for CharTryFromError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CharTryFromError").finish()
+        f.debug_tuple("CharTryFromError").field(&self.0).finish()
     }
 }
 impl fmt::Display for CharTryFromError {
@@ -103,6 +104,7 @@ impl Clone for TryFromCharError {
     }
 }
 impl Copy for TryFromCharError {}
+#[automatically_derived]
 impl PartialEq for TryFromCharError {
     #[inline]
     fn eq(&self, _other: &Self) -> bool {
@@ -112,7 +114,7 @@ impl PartialEq for TryFromCharError {
 impl Eq for TryFromCharError {}
 impl fmt::Debug for TryFromCharError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TryFromCharError").finish()
+        f.debug_tuple("TryFromCharError").field(&self.0).finish()
     }
 }
 impl fmt::Display for TryFromCharError {
@@ -132,6 +134,14 @@ impl TryFrom<char> for u8 {
         } else {
             Err(TryFromCharError(()))
         }
+    }
+}
+
+impl TryFrom<char> for usize {
+    type Error = TryFromCharError;
+    #[inline]
+    fn try_from(c: char) -> Result<usize, TryFromCharError> {
+        Ok(c as u32 as usize)
     }
 }
 
@@ -162,10 +172,10 @@ enum CharErrorKind {
 impl Clone for ParseCharError {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        ParseCharError { kind: self.kind }
     }
 }
-impl Copy for ParseCharError {}
+#[automatically_derived]
 impl PartialEq for ParseCharError {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -240,7 +250,7 @@ pub const fn len_utf16(c: char) -> usize {
 }
 
 #[inline]
-pub fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
+pub const fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
     let code = c as u32;
     let len = len_utf8(c);
     if dst.len() < len {
@@ -264,18 +274,18 @@ pub fn encode_utf8_raw(c: char, dst: &mut [u8]) -> &mut str {
             dst[3] = (code & 0x3F) as u8 | 0x80;
         }
     }
-    unsafe { crate::str::from_utf8_unchecked_mut(&mut dst[..len]) }
+    unsafe { crate::str::from_utf8_unchecked_mut(dst.split_at_mut(len).0) }
 }
 
 #[inline]
-pub fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
+pub const fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
     let code = c as u32;
     if code < 0x1_0000 {
         if dst.is_empty() {
             crate::panicking::panic("encode_utf16: need 1 u16");
         }
         dst[0] = code as u16;
-        &mut dst[..1]
+        dst.split_at_mut(1).0
     } else {
         if dst.len() < 2 {
             crate::panicking::panic("encode_utf16: need 2 u16s");
@@ -283,7 +293,7 @@ pub fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
         let n = code - 0x1_0000;
         dst[0] = (0xD800 + (n >> 10)) as u16;
         dst[1] = (0xDC00 + (n & 0x3FF)) as u16;
-        &mut dst[..2]
+        dst.split_at_mut(2).0
     }
 }
 
@@ -316,7 +326,7 @@ pub const fn is_digit(c: char, radix: u32) -> bool {
 // --- Unicode Property Lookups ---
 
 #[inline]
-fn range_table_contains(table: &[(u32, u32)], cp: u32) -> bool {
+const fn range_table_contains(table: &[(u32, u32)], cp: u32) -> bool {
     let mut lo = 0usize;
     let mut hi = table.len();
     while lo < hi {
@@ -334,7 +344,7 @@ fn range_table_contains(table: &[(u32, u32)], cp: u32) -> bool {
 }
 
 #[inline]
-pub fn is_whitespace(c: char) -> bool {
+pub const fn is_whitespace(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x80 {
         matches!(cp as u8, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
@@ -344,7 +354,7 @@ pub fn is_whitespace(c: char) -> bool {
 }
 
 #[inline]
-pub fn is_control(c: char) -> bool {
+pub const fn is_control(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x80 {
         cp < 0x20 || cp == 0x7f
@@ -364,7 +374,7 @@ pub fn is_numeric(c: char) -> bool {
 }
 
 #[inline]
-pub fn is_lowercase(c: char) -> bool {
+pub const fn is_lowercase(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x80 {
         cp >= b'a' as u32 && cp <= b'z' as u32
@@ -374,7 +384,7 @@ pub fn is_lowercase(c: char) -> bool {
 }
 
 #[inline]
-pub fn is_uppercase(c: char) -> bool {
+pub const fn is_uppercase(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x80 {
         cp >= b'A' as u32 && cp <= b'Z' as u32
@@ -823,6 +833,13 @@ impl Iterator for EscapeDebug {
         self.pos += len_utf8(c) as u8;
         Some(c)
     }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rest = &self.buf[self.pos as usize..self.len as usize];
+        // Every byte but the continuation bytes starts a char.
+        let len = rest.iter().filter(|b| **b & 0xC0 != 0x80).count();
+        (len, Some(len))
+    }
 }
 impl FusedIterator for EscapeDebug {}
 impl fmt::Display for EscapeDebug {
@@ -854,10 +871,10 @@ impl DecodeUtf16Error {
 impl Clone for DecodeUtf16Error {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        DecodeUtf16Error { code: self.code }
     }
 }
-impl Copy for DecodeUtf16Error {}
+#[automatically_derived]
 impl PartialEq for DecodeUtf16Error {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -880,7 +897,7 @@ impl fmt::Display for DecodeUtf16Error {
 }
 impl crate::error::Error for DecodeUtf16Error {}
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct DecodeUtf16<I> {
     iter: I,
     buf: Option<u16>,
@@ -926,3 +943,6 @@ impl<I: Iterator<Item = u16>> Iterator for DecodeUtf16<I> {
         }
     }
 }
+
+impl<I: FusedIterator<Item = u16>> FusedIterator for DecodeUtf16<I> {}
+impl crate::iter::ExactSizeIterator for EscapeDebug {}

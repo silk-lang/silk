@@ -3,6 +3,7 @@ pub use core::panic::{AssertUnwindSafe, Location, RefUnwindSafe, UnwindSafe};
 use core::any::Any;
 use alloc_crate::boxed::Box;
 use alloc_crate::string::String;
+use alloc_crate::vec::Vec;
 use core::fmt;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -45,24 +46,24 @@ type CheckPanicFn =
     extern "C-unwind" fn(u32, *const u8, usize, *const u8, usize, u32, u32, usize, usize) -> !;
 
 /// `__silk_rust_check_panic` kinds besides a message panic (0): a bounds check (`index`, `len`),
-/// and a panic that must not unwind (escaping a function that cannot unwind, or a cleanup).
+/// and panics that must not unwind: from `CHECK_PANIC_NOUNWIND` on (escaping a function that cannot
+/// unwind, a cleanup, a null pointer), a misaligned pointer (the alignment and the address in
+/// `index` and `len`) and an invalid enum value (in `index`).
 const CHECK_PANIC_BOUNDS: u32 = 1;
 const CHECK_PANIC_NOUNWIND: u32 = 2;
+const CHECK_PANIC_MISALIGNED: u32 = 3;
+const CHECK_PANIC_ENUM: u32 = 4;
+/// No panic but a failed allocation, whose size is in `index`.
+const CHECK_ALLOC_ERROR: u32 = 5;
 
+/// The panics of a thread.
 struct TlsPanicState {
-    depth: usize,
-    payload: Option<ManuallyDrop<Box<dyn Any + Send>>>,
-    last_message: String,
-}
-
-impl Drop for TlsPanicState {
-    fn drop(&mut self) {
-        if let Some(ref mut p) = self.payload {
-            unsafe {
-                ManuallyDrop::drop(p);
-            }
-        }
-    }
+    /// How many are under way: each `catch_unwind` that ends one takes it off.
+    count: usize,
+    /// Whether the panic hook runs, or the message for it is made.
+    in_hook: bool,
+    /// The payloads of those that unwind, the last one on top.
+    payloads: Vec<Box<dyn Any + Send>>,
 }
 
 static PANIC_TLS_KEY_STATE: AtomicU32 = AtomicU32::new(0); // 0=uninit, 1=initing, 2=ready
@@ -105,9 +106,9 @@ fn tls_panic_state_mut() -> *mut TlsPanicState {
     let ptr = unsafe { unix::pthread_getspecific(key) } as *mut TlsPanicState;
     if ptr.is_null() {
         let boxed = Box::new(TlsPanicState {
-            depth: 0,
-            payload: None,
-            last_message: String::new(),
+            count: 0,
+            in_hook: false,
+            payloads: Vec::new(),
         });
         let raw = Box::into_raw(boxed);
         unsafe {
@@ -129,7 +130,7 @@ pub(crate) fn is_panicking() -> bool {
     if ptr.is_null() {
         false
     } else {
-        unsafe { (*ptr).depth > 0 }
+        unsafe { (*ptr).count > 0 }
     }
 }
 
@@ -205,7 +206,7 @@ static HOOK: RwLock<Option<HookFn>> = RwLock::new(None);
 /// panic of the process a note about `RUST_BACKTRACE`. Backtraces themselves are not captured.
 fn default_panic_hook(info: &PanicHookInfo<'_>) {
     static FIRST_PANIC: AtomicBool = AtomicBool::new(true);
-    let msg = info.payload_as_str().unwrap_or("Box<dyn Any>");
+    let msg = payload_message(info.payload);
     let tid = crate::thread::current_os_id();
     let mut out = crate::thread::with_current_name(|name| {
         let name = name.unwrap_or("<unnamed>");
@@ -221,11 +222,45 @@ fn default_panic_hook(info: &PanicHookInfo<'_>) {
         }
     });
     if backtrace_off() && FIRST_PANIC.swap(false, Ordering::Relaxed) {
-        out.push_str(
-            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
-        );
+        out.push_str(BACKTRACE_NOTE);
     }
-    let _ = crate::io::Write::write_all(&mut crate::io::stderr(), out.as_bytes());
+    if !crate::io::stdio::write_captured(format_args!("{out}")) {
+        print_raw(format_args!("{out}"));
+    }
+}
+
+const BACKTRACE_NOTE: &str =
+    "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+
+fn payload_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "Box<dyn Any>"
+    }
+}
+
+/// Writes to stderr without its lock, which the panicking thread or one that waits for it may hold.
+fn print_raw(args: fmt::Arguments<'_>) {
+    struct RawStderr;
+    impl crate::io::Write for RawStderr {
+        fn write(&mut self, buf: &[u8]) -> crate::io::Result<usize> {
+            let n = unsafe { unix::write(unix::STDERR_FILENO, buf.as_ptr() as *const c_void, buf.len()) };
+            if n < 0 { Err(crate::io::Error::last_os_error()) } else { Ok(n as usize) }
+        }
+        fn flush(&mut self) -> crate::io::Result<()> {
+            Ok(())
+        }
+    }
+    let _ = crate::io::Write::write_fmt(&mut RawStderr, args);
+}
+
+/// Ends the program because of an error that the library cannot handle.
+pub(crate) fn runtime_abort(message: &str) -> ! {
+    print_raw(format_args!("fatal runtime error: {message}, aborting\n"));
+    crate::process::abort()
 }
 
 /// Whether `RUST_BACKTRACE` asks for no backtrace (unset or `0`), read once like rustc does.
@@ -242,7 +277,10 @@ fn backtrace_off() -> bool {
     style == 1
 }
 
-extern "C" fn silent_runtime_hook(_info: *const SilkPanicInfo) {}
+/// The runtime calls this when a panic finds no `catch_unwind` in its thread.
+extern "C" fn uncaught_panic(_info: *const SilkPanicInfo) {
+    runtime_abort("failed to initiate panic, error 5")
+}
 
 pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>) {
     if crate::thread::panicking() {
@@ -252,10 +290,10 @@ pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>) {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    *g = Some(hook);
-    unsafe {
-        __silk_rust_set_panic_hook(Some(silent_runtime_hook));
-    }
+    let old = g.replace(hook);
+    drop(g);
+    // Its destructor may use the hook.
+    drop(old);
 }
 
 pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static> {
@@ -267,9 +305,6 @@ pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static> {
         Err(p) => p.into_inner(),
     };
     let prev = g.take();
-    unsafe {
-        __silk_rust_set_panic_hook(None);
-    }
     prev.unwrap_or_else(|| {
         let raw = Box::into_raw(Box::new(|info: &PanicHookInfo<'_>| default_panic_hook(info)));
         unsafe { Box::from_raw(raw as *mut (dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static)) }
@@ -290,26 +325,51 @@ where
     });
 }
 
-fn invoke_custom_hook(
-    payload: &(dyn Any + Send),
-    location: Option<&Location<'_>>,
-    can_unwind: bool,
-) -> bool {
-    let g = match HOOK.read() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    if let Some(ref hook) = *g {
-        let info = PanicHookInfo {
-            payload,
-            location,
-            can_unwind,
-        };
-        hook(&info);
-        true
-    } else {
-        false
+/// Counts a panic of this thread. A panic of the hook, or of the message for it, is not counted:
+/// the answer is false then and the program has to end.
+fn count_panic(run_hook: bool) -> bool {
+    let st = unsafe { &mut *tls_panic_state_mut() };
+    if st.in_hook {
+        return false;
     }
+    st.count += 1;
+    st.in_hook = run_hook;
+    true
+}
+
+/// The way of every panic: runs the hook and unwinds. `make` gives the payload, `text` the message
+/// when no code of the program is needed to print it.
+fn panic_with_hook(
+    make: impl FnOnce() -> Box<dyn Any + Send>,
+    text: Option<&str>,
+    location: &Location<'_>,
+    can_unwind: bool,
+) -> ! {
+    if !count_panic(true) {
+        print_raw(format_args!(
+            "panicked at {location}:\n{}\nthread panicked while processing panic. aborting.\n",
+            text.unwrap_or("")
+        ));
+        crate::process::abort();
+    }
+    let payload = make();
+    {
+        let info = PanicHookInfo { payload: &*payload, location: Some(location), can_unwind };
+        let hook = match HOOK.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        match &*hook {
+            Some(hook) => hook(&info),
+            None => default_panic_hook(&info),
+        }
+    }
+    unsafe { (*tls_panic_state_mut()).in_hook = false };
+    if !can_unwind {
+        print_raw(format_args!("thread caused non-unwinding panic. aborting.\n"));
+        crate::process::abort();
+    }
+    begin_unwind_boxed(payload, location.file(), location.line(), location.column())
 }
 
 #[inline]
@@ -318,70 +378,31 @@ fn box_any_send<T: Any + Send + 'static>(val: T) -> Box<dyn Any + Send> {
     unsafe { Box::from_raw(raw as *mut (dyn Any + Send)) }
 }
 
-#[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub fn __silk_begin_panic_any(boxed: Box<dyn Any + Send>, loc: &Location<'_>) -> ! {
-    let hook_invoked = invoke_custom_hook(&*boxed, Some(loc), true);
-    if !hook_invoked {
-        let hook_info = PanicHookInfo {
-            payload: &*boxed,
-            location: Some(loc),
-            can_unwind: true,
-        };
-        default_panic_hook(&hook_info);
-    }
-    begin_unwind_boxed(boxed, loc.file(), loc.line(), loc.column())
-}
-
-#[cold]
 #[track_caller]
 pub fn panic_any<M: Any + Send + 'static>(msg: M) -> ! {
     let loc = Location::caller();
-    let boxed = box_any_send(msg);
-    __silk_begin_panic_any(boxed, loc)
+    panic_with_hook(move || box_any_send(msg), None, loc, true)
 }
 
 #[cold]
 pub fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+    if !count_panic(false) {
+        print_raw(format_args!("thread panicked while processing panic. aborting.\n"));
+        crate::process::abort();
+    }
     let loc = Location::caller();
     begin_unwind_boxed(payload, loc.file(), loc.line(), loc.column())
 }
 
-fn begin_unwind_boxed(
-    payload: Box<dyn Any + Send>,
-    file: &str,
-    line: u32,
-    col: u32,
-) -> ! {
-    let msg_slice: (*const u8, usize) = unsafe {
-        let st = &mut *tls_panic_state_mut();
-        st.depth += 1;
-        st.last_message.clear();
-        if let Some(s) = payload.downcast_ref::<&str>() {
-            st.last_message.push_str(s);
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            st.last_message.push_str(s.as_str());
-        } else {
-            st.last_message.push_str("Box<dyn Any>");
-        }
-        let ptr = st.last_message.as_ptr();
-        let len = st.last_message.len();
-        if let Some(ref mut prev) = st.payload {
-            ManuallyDrop::drop(prev);
-        }
-        st.payload = Some(ManuallyDrop::new(payload));
-        (ptr, len)
-    };
+fn begin_unwind_boxed(payload: Box<dyn Any + Send>, file: &str, line: u32, col: u32) -> ! {
+    let message = payload_message(&*payload);
+    let (message, len) = (message.as_ptr(), message.len());
     unsafe {
-        __silk_rust_start_panic(
-            msg_slice.0,
-            msg_slice.1,
-            file.as_ptr(),
-            file.len(),
-            line,
-            col,
-        )
+        (*tls_panic_state_mut()).payloads.push(payload);
+        __silk_rust_set_panic_hook(Some(uncaught_panic));
+        __silk_rust_start_panic(message, len, file.as_ptr(), file.len(), line, col)
     }
 }
 
@@ -404,29 +425,38 @@ extern "C-unwind" fn check_panic_entry(
             core::str::from_utf8_unchecked(core::slice::from_raw_parts(file_ptr, file_len)),
         )
     };
+    if kind == CHECK_ALLOC_ERROR {
+        allocation_failed(index);
+    }
     let loc = check_location(file, line, col);
-    let boxed: Box<dyn Any + Send> = if kind == CHECK_PANIC_BOUNDS {
-        box_any_send(alloc_crate::format!(
-            "index out of bounds: the len is {} but the index is {}",
-            len, index
-        ))
-    } else {
-        box_any_send(msg)
+    let make = || -> Box<dyn Any + Send> {
+        match kind {
+            CHECK_PANIC_BOUNDS => box_any_send(alloc_crate::format!(
+                "index out of bounds: the len is {} but the index is {}",
+                len, index
+            )),
+            CHECK_PANIC_MISALIGNED => box_any_send(alloc_crate::format!(
+                "{}: address must be a multiple of {:#x} but is {:#x}",
+                msg, index, len
+            )),
+            CHECK_PANIC_ENUM => box_any_send(alloc_crate::format!("{} {:#x}", msg, index)),
+            _ => box_any_send(msg),
+        }
     };
-    let can_unwind = kind != CHECK_PANIC_NOUNWIND;
-    let hook_invoked = invoke_custom_hook(&*boxed, Some(&loc), can_unwind);
-    if !hook_invoked {
-        let hook_info = PanicHookInfo {
-            payload: &*boxed,
-            location: Some(&loc),
-            can_unwind,
-        };
-        default_panic_hook(&hook_info);
+    let text = matches!(kind, 0 | CHECK_PANIC_NOUNWIND).then_some(msg);
+    panic_with_hook(make, text, &loc, kind < CHECK_PANIC_NOUNWIND)
+}
+
+/// Ends the program after an allocation of `size` bytes has failed.
+fn allocation_failed(size: usize) -> ! {
+    static BEFORE: AtomicBool = AtomicBool::new(false);
+    print_raw(format_args!("memory allocation of {size} bytes failed\n"));
+    if BEFORE.swap(true, Ordering::Relaxed) {
+        print_raw(format_args!("skipping backtrace printing to avoid potential recursion\n"));
+    } else if backtrace_off() {
+        print_raw(format_args!("{BACKTRACE_NOTE}"));
     }
-    if !can_unwind {
-        abort_non_unwinding();
-    }
-    begin_unwind_boxed(boxed, file, line, col)
+    crate::process::abort()
 }
 
 #[cfg(silk_rustc)]
@@ -437,11 +467,6 @@ fn check_location(file: &'static str, line: u32, col: u32) -> Location<'static> 
 #[cfg(not(silk_rustc))]
 fn check_location(_file: &'static str, _line: u32, _col: u32) -> Location<'static> {
     *Location::caller()
-}
-
-fn abort_non_unwinding() -> ! {
-    crate::eprint!("thread caused non-unwinding panic. aborting.\n");
-    crate::process::abort()
 }
 
 /// Routes the panics of compiler-inserted checks through the panic hook and payload machinery.
@@ -455,13 +480,13 @@ pub fn __silk_install_check_hook() {
 #[doc(hidden)]
 #[inline(never)]
 pub fn __silk_take_caught_panic_payload(ptr: *const u8, len: usize) -> Box<dyn Any + Send> {
-    let mut took = unsafe {
+    let took = unsafe {
         let st = &mut *tls_panic_state_mut();
-        st.depth = st.depth.saturating_sub(1);
-        st.payload.take()
+        st.count = st.count.saturating_sub(1);
+        st.payloads.pop()
     };
-    if let Some(ref mut p) = took {
-        unsafe { ManuallyDrop::take(p) }
+    if let Some(payload) = took {
+        payload
     } else if !ptr.is_null() && len > 0 {
         let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
         box_any_send(String::from_utf8_lossy(bytes).into_owned())
@@ -511,28 +536,12 @@ pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(f: F) -> crate::thread::Re
 #[panic_handler]
 #[no_mangle]
 pub extern "Rust" fn rust_begin_unwind(info: &core::panic::PanicInfo<'_>) -> ! {
-    let boxed: Box<dyn Any + Send> = if let Some(s) = info.message().as_str() {
-        box_any_send(s)
-    } else {
-        let msg = alloc_crate::fmt::format(format_args!("{}", info.message()));
-        box_any_send(msg)
+    let message = info.message();
+    let text = message.as_str();
+    let make = || match text {
+        Some(s) => box_any_send(s),
+        None => box_any_send(alloc_crate::fmt::format(format_args!("{message}"))),
     };
-    let (file, line, col) = match info.location() {
-        Some(loc) => (loc.file(), loc.line(), loc.column()),
-        None => ("<unknown>", 0, 0),
-    };
-    let can_unwind = info.can_unwind();
-    let hook_invoked = invoke_custom_hook(&*boxed, info.location(), can_unwind);
-    if !hook_invoked {
-        let hook_info = PanicHookInfo {
-            payload: &*boxed,
-            location: info.location(),
-            can_unwind,
-        };
-        default_panic_hook(&hook_info);
-    }
-    if !can_unwind {
-        abort_non_unwinding();
-    }
-    begin_unwind_boxed(boxed, file, line, col)
+    let unknown = check_location("<unknown>", 0, 0);
+    panic_with_hook(make, text, info.location().unwrap_or(&unknown), info.can_unwind())
 }

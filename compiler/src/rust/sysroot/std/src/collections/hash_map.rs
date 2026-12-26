@@ -9,6 +9,9 @@ use core::ops::Index;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+mod more;
+pub use more::ExtractIf;
+
 use crate::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use crate::collections::TryReserveError;
 use crate::sys::unix::{clock_gettime, Timespec, CLOCK_MONOTONIC};
@@ -75,6 +78,22 @@ impl DefaultHasher {
         }
     }
 
+    /// Hashes the `size` bytes of `bytes`, the first one lowest. `size` is 1 to 8.
+    #[inline]
+    fn feed(&mut self, bytes: u64, size: usize) {
+        self.length = self.length.wrapping_add(size);
+        self.tail |= bytes << (8 * self.ntail);
+        let held = self.ntail + size;
+        if held < 8 {
+            self.ntail = held;
+            return;
+        }
+        self.compress_block(self.tail);
+        // What did not fit is in the highest bytes.
+        self.tail = if self.ntail == 0 { 0 } else { bytes >> (8 * (8 - self.ntail)) };
+        self.ntail = held - 8;
+    }
+
     #[inline]
     fn compress_block(&mut self, m: u64) {
         self.v3 ^= m;
@@ -92,50 +111,43 @@ impl Default for DefaultHasher {
 
 impl Hasher for DefaultHasher {
     fn write(&mut self, msg: &[u8]) {
-        let len = msg.len();
-        self.length = self.length.wrapping_add(len);
-        let mut idx = 0usize;
-
-        if self.ntail != 0 {
-            let need = 8 - self.ntail;
-            if len < need {
-                for &b in msg {
-                    self.tail |= (b as u64) << (self.ntail * 8);
-                    self.ntail += 1;
-                }
-                return;
+        let mut blocks = msg.chunks_exact(8);
+        for block in &mut blocks {
+            self.feed(u64::from_le(unsafe { ptr::read_unaligned(block.as_ptr() as *const u64) }), 8);
+        }
+        let rest = blocks.remainder();
+        if !rest.is_empty() {
+            let mut last = 0;
+            for (i, b) in rest.iter().enumerate() {
+                last |= (*b as u64) << (8 * i);
             }
-            for &b in &msg[..need] {
-                self.tail |= (b as u64) << (self.ntail * 8);
-                self.ntail += 1;
-            }
-            let block = self.tail;
-            self.tail = 0;
-            self.ntail = 0;
-            self.compress_block(block);
-            idx = need;
+            self.feed(last, rest.len());
         }
+    }
 
-        while idx + 8 <= len {
-            let m = u64::from_le_bytes([
-                msg[idx],
-                msg[idx + 1],
-                msg[idx + 2],
-                msg[idx + 3],
-                msg[idx + 4],
-                msg[idx + 5],
-                msg[idx + 6],
-                msg[idx + 7],
-            ]);
-            self.compress_block(m);
-            idx += 8;
-        }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.feed(i as u64, 1);
+    }
 
-        while idx < len {
-            self.tail |= (msg[idx] as u64) << (self.ntail * 8);
-            self.ntail += 1;
-            idx += 1;
-        }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.feed(i.to_le() as u64, 2);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.feed(i.to_le() as u64, 4);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.feed(i.to_le(), 8);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.feed(i.to_le() as u64, mem::size_of::<usize>());
     }
 
     fn finish(&self) -> u64 {
@@ -169,7 +181,7 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RandomState {
     k0: u64,
     k1: u64,
@@ -195,6 +207,12 @@ impl RandomState {
             k0: splitmix64(mix),
             k1: splitmix64(mix ^ 0xa0761d6478bd642f),
         }
+    }
+}
+
+impl fmt::Debug for RandomState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RandomState").finish_non_exhaustive()
     }
 }
 
@@ -231,13 +249,112 @@ fn is_full(tag: u8) -> bool {
     tag < 0x80
 }
 
+/// The control bytes that are looked at together. The order of the entries depends on it, so it is
+/// the one that the vector instructions of the target give.
+#[cfg(target_arch = "x86_64")]
+const GROUP: usize = 16;
+#[cfg(not(target_arch = "x86_64"))]
+const GROUP: usize = 8;
+
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+#[repr(packed)]
+struct Unaligned(u64);
+
+/// Eight control bytes, the first one lowest: all targets are little-endian. Written without
+/// calls, as they cost much where nothing is inlined.
+macro_rules! ctrl_word {
+    ($ctrl:expr, $at:expr) => {
+        unsafe { (*(($ctrl as usize + $at) as *const Unaligned)).0 }
+    };
+}
+
+/// Sets a control byte, and its copy behind the last one, which a group that wraps around reads.
+#[inline]
+unsafe fn set_ctrl(ctrl: *mut u8, cap: usize, idx: usize, value: u8) {
+    unsafe {
+        *ctrl.add(idx) = value;
+        *ctrl.add((idx.wrapping_sub(GROUP) & (cap - 1)) + GROUP) = value;
+    }
+}
+
+/// The first free slot of the group at `pos`, which may lie behind the last one.
+#[inline]
+unsafe fn free_in_group(ctrl: *const u8, pos: usize) -> Option<usize> {
+    let mut at = pos;
+    while at < pos + GROUP {
+        let free = ctrl_word!(ctrl, at) & HIGH_BITS;
+        if free != 0 {
+            return Some(at + free.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    None
+}
+
+/// The first free slot for `hash` in a table that has one.
+#[inline]
+unsafe fn free_slot(ctrl: *const u8, cap: usize, hash: u64) -> usize {
+    let mask = cap - 1;
+    let mut pos = hash as usize & mask;
+    if !is_full(unsafe { *ctrl.add(pos) }) {
+        return pos;
+    }
+    let mut stride = 0;
+    loop {
+        if let Some(free) = unsafe { free_in_group(ctrl, pos) } {
+            let idx = free & mask;
+            // A table smaller than a group has empty bytes that stand for no slot.
+            if is_full(unsafe { *ctrl.add(idx) }) {
+                return unsafe { free_in_group(ctrl, 0) }.unwrap_or(0);
+            }
+            return idx;
+        }
+        stride += GROUP;
+        pos = (pos + stride) & mask;
+    }
+}
+
+/// Marks a slot as free again, and tells whether searches may end there.
+#[inline]
+pub(super) unsafe fn erase(ctrl: *mut u8, cap: usize, idx: usize) -> bool {
+    let is_empty = |slot: usize| unsafe { *ctrl.add(slot) == CTRL_EMPTY };
+    // Whether some group around the slot has no empty byte.
+    let before = idx.wrapping_sub(GROUP) & (cap - 1);
+    let mut run = 0;
+    while run < GROUP && !is_empty(idx + run) {
+        run += 1;
+    }
+    let mut back = 0;
+    while run < GROUP && back < GROUP && !is_empty(before + GROUP - 1 - back) {
+        run += 1;
+        back += 1;
+    }
+    let empty = run < GROUP;
+    unsafe { set_ctrl(ctrl, cap, idx, if empty { CTRL_EMPTY } else { CTRL_DELETED }) };
+    empty
+}
+
 #[inline]
 fn max_load_for_cap(cap: usize) -> usize {
-    if cap == 0 {
-        0
-    } else {
-        cap - (cap / 8)
+    if cap <= 8 { cap.saturating_sub(1) } else { cap / 8 * 7 }
+}
+
+/// How many slots a table needs for `items` entries of `size` bytes.
+fn slots_for(items: usize, size: usize) -> Option<usize> {
+    if items < 15 {
+        let least = match (GROUP, size) {
+            (16, 0..=1) => 14,
+            (16, 2..=3) | (8, 0..=1) => 7,
+            _ => 3,
+        };
+        return Some(match items.max(least) {
+            0..=3 => 4,
+            4..=7 => 8,
+            _ => 16,
+        });
     }
+    (items.checked_mul(8)? / 7).checked_next_power_of_two()
 }
 
 #[inline]
@@ -265,7 +382,7 @@ fn table_layout<K, V>(cap: usize) -> Result<(Layout, usize), TryReserveError> {
         .checked_mul(mem::size_of::<(K, V)>())
         .ok_or(TryReserveError::CapacityOverflow)?;
     let total_bytes = buckets_bytes
-        .checked_add(cap)
+        .checked_add(cap + GROUP)
         .ok_or(TryReserveError::CapacityOverflow)?;
     let align = mem::align_of::<(K, V)>().max(1);
     let layout = Layout::from_size_align(total_bytes, align)
@@ -301,12 +418,7 @@ impl<K, V, S> HashMap<K, V, S> {
     pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> Self {
         let mut map = Self::with_hasher(hash_builder);
         if capacity > 0 {
-            let min_buckets = capacity
-                .checked_mul(8)
-                .and_then(|x| x.checked_add(6))
-                .map(|x| x / 7)
-                .expect("capacity overflow");
-            let new_cap = min_buckets.next_power_of_two().max(8);
+            let new_cap = slots_for(capacity, mem::size_of::<(K, V)>()).expect("capacity overflow");
             let (layout, ctrl_off) = match table_layout::<K, V>(new_cap) {
                 Ok(v) => v,
                 Err(_) => panic!("capacity overflow"),
@@ -314,7 +426,7 @@ impl<K, V, S> HashMap<K, V, S> {
             let raw = unsafe { alloc(layout) };
             let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
             unsafe {
-                ptr::write_bytes(ptr.as_ptr().add(ctrl_off), CTRL_EMPTY, new_cap);
+                ptr::write_bytes(ptr.as_ptr().add(ctrl_off), CTRL_EMPTY, new_cap + GROUP);
             }
             map.ptr = ptr;
             map.cap = new_cap;
@@ -330,7 +442,7 @@ impl<K, V, S> HashMap<K, V, S> {
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        max_load_for_cap(self.cap)
+        self.len + self.growth_left
     }
 
     #[inline]
@@ -353,30 +465,31 @@ impl<K, V, S> HashMap<K, V, S> {
         unsafe { (self.ptr.as_ptr() as *mut (K, V)).add(idx) }
     }
 
+    /// Counts the entry in slot `idx` out, whose value has a new owner.
+    #[inline]
+    unsafe fn forget_slot(&mut self, idx: usize) {
+        self.len -= 1;
+        if unsafe { erase(self.ctrl_ptr(), self.cap, idx) } {
+            self.growth_left += 1;
+        }
+    }
+
     pub fn clear(&mut self) {
-        if self.cap == 0 {
+        if self.len == 0 {
             return;
         }
-        let cap = self.cap;
-        if self.len > 0 {
+        for i in 0..self.cap {
             unsafe {
                 let ctrl = self.ctrl_ptr();
-                for i in 0..cap {
-                    if is_full(*ctrl.add(i)) {
-                        *ctrl.add(i) = CTRL_EMPTY;
-                        self.len -= 1;
-                        ptr::drop_in_place(self.bucket_ptr(i));
-                    } else {
-                        *ctrl.add(i) = CTRL_EMPTY;
-                    }
+                if is_full(*ctrl.add(i)) {
+                    set_ctrl(ctrl, self.cap, i, CTRL_EMPTY);
+                    self.len -= 1;
+                    ptr::drop_in_place(self.bucket_ptr(i));
                 }
             }
-        } else {
-            unsafe {
-                ptr::write_bytes(self.ctrl_ptr(), CTRL_EMPTY, cap);
-            }
         }
-        self.growth_left = max_load_for_cap(cap);
+        unsafe { ptr::write_bytes(self.ctrl_ptr(), CTRL_EMPTY, self.cap + GROUP) };
+        self.growth_left = max_load_for_cap(self.cap);
     }
 
     #[inline]
@@ -452,12 +565,11 @@ impl<K, V, S> HashMap<K, V, S> {
         }
         for i in 0..self.cap {
             unsafe {
-                let ctrl = self.ctrl_ptr().add(i);
-                if is_full(*ctrl) {
+                if is_full(*self.ctrl_ptr().add(i)) {
                     let b = &mut *self.bucket_ptr(i);
                     if !f(&b.0, &mut b.1) {
-                        *ctrl = CTRL_DELETED;
-                        self.len -= 1;
+                        let b = b as *mut (K, V);
+                        self.forget_slot(i);
                         ptr::drop_in_place(b);
                     }
                 }
@@ -475,12 +587,11 @@ where
         if new_cap == 0 {
             return Ok(());
         }
-        let new_cap = new_cap.next_power_of_two().max(8);
         let (layout, ctrl_off) = table_layout::<K, V>(new_cap)?;
         let raw = unsafe { alloc(layout) };
         let new_ptr = NonNull::new(raw).ok_or(TryReserveError::AllocError { layout })?;
         unsafe {
-            ptr::write_bytes(new_ptr.as_ptr().add(ctrl_off), CTRL_EMPTY, new_cap);
+            ptr::write_bytes(new_ptr.as_ptr().add(ctrl_off), CTRL_EMPTY, new_cap + GROUP);
         }
 
         let old_ptr = self.ptr;
@@ -493,20 +604,14 @@ where
         if old_cap > 0 {
             let old_ctrl = unsafe { old_ptr.as_ptr().add(old_cap * mem::size_of::<(K, V)>()) };
             let old_buckets = old_ptr.as_ptr() as *mut (K, V);
-            let mask = new_cap - 1;
             for i in 0..old_cap {
                 unsafe {
                     if is_full(*old_ctrl.add(i)) {
                         let kv = ptr::read(old_buckets.add(i));
                         let hash = make_hash(&self.hash_builder, &kv.0);
-                        let tag = h2(hash);
-                        let mut pos = (hash as usize) & mask;
-                        let mut step = 1usize;
-                        while is_full(*self.ctrl_ptr().add(pos)) {
-                            pos = (pos + step) & mask;
-                            step += 1;
-                        }
-                        *self.ctrl_ptr().add(pos) = tag;
+                        let ctrl = self.ctrl_ptr();
+                        let pos = free_slot(ctrl, new_cap, hash);
+                        set_ctrl(ctrl, new_cap, pos, h2(hash));
                         ptr::write(self.bucket_ptr(pos), kv);
                         self.growth_left -= 1;
                     }
@@ -521,6 +626,44 @@ where
         Ok(())
     }
 
+    /// Makes deleted slots empty again without a new allocation.
+    fn rehash_in_place(&mut self) {
+        let cap = self.cap;
+        let mask = cap - 1;
+        let ctrl = unsafe { self.ctrl_ptr() };
+        unsafe {
+            // From here on, deleted marks an entry that is still to be moved.
+            for i in 0..cap {
+                let c = *ctrl.add(i);
+                set_ctrl(ctrl, cap, i, if is_full(c) { CTRL_DELETED } else { CTRL_EMPTY });
+            }
+            for i in 0..cap {
+                if *ctrl.add(i) != CTRL_DELETED {
+                    continue;
+                }
+                loop {
+                    let hash = make_hash(&self.hash_builder, &(*self.bucket_ptr(i)).0);
+                    let start = hash as usize & mask;
+                    let to = free_slot(ctrl, cap, hash);
+                    let group_of = |slot: usize| (slot.wrapping_sub(start) & mask) / GROUP;
+                    if group_of(i) == group_of(to) {
+                        set_ctrl(ctrl, cap, i, h2(hash));
+                        break;
+                    }
+                    let old = *ctrl.add(to);
+                    set_ctrl(ctrl, cap, to, h2(hash));
+                    if old == CTRL_EMPTY {
+                        set_ctrl(ctrl, cap, i, CTRL_EMPTY);
+                        ptr::copy_nonoverlapping(self.bucket_ptr(i), self.bucket_ptr(to), 1);
+                        break;
+                    }
+                    ptr::swap(self.bucket_ptr(i), self.bucket_ptr(to));
+                }
+            }
+        }
+        self.growth_left = max_load_for_cap(cap) - self.len;
+    }
+
     pub fn reserve(&mut self, additional: usize) {
         if let Err(e) = self.try_reserve(additional) {
             match e {
@@ -531,21 +674,18 @@ where
     }
 
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        let required = self
-            .len
-            .checked_add(additional)
-            .ok_or(TryReserveError::CapacityOverflow)?;
-        if additional <= self.growth_left && required <= max_load_for_cap(self.cap) {
+        if additional <= self.growth_left {
             return Ok(());
         }
-        // Compute power-of-two capacity `c` such that `7 * c / 8 >= required`
-        let min_buckets = required
-            .checked_mul(8)
-            .and_then(|x| x.checked_add(6))
-            .map(|x| x / 7)
+        let required = self.len.checked_add(additional).ok_or(TryReserveError::CapacityOverflow)?;
+        let full = max_load_for_cap(self.cap);
+        if required <= full / 2 {
+            self.rehash_in_place();
+            return Ok(());
+        }
+        let slots = slots_for(required.max(full + 1), mem::size_of::<(K, V)>())
             .ok_or(TryReserveError::CapacityOverflow)?;
-        let target = min_buckets.max(self.cap).next_power_of_two().max(8);
-        self.try_rehash(target)
+        self.try_rehash(slots)
     }
 
     pub fn shrink_to_fit(&mut self) {
@@ -570,99 +710,66 @@ where
             }
             return;
         }
-        let target = ((min_items * 8 + 6) / 7).next_power_of_two().max(8);
-        if target < self.cap {
-            let _ = self.try_rehash(target);
+        if let Some(target) = slots_for(min_items, mem::size_of::<(K, V)>()) {
+            if target < self.cap {
+                let _ = self.try_rehash(target);
+            }
         }
     }
 
+    #[inline]
     fn find_slot<Q: ?Sized>(&self, key: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
         Q: Hash + Eq,
     {
-        if self.len == 0 || self.cap == 0 {
+        if self.len == 0 {
             return None;
         }
-        let hash = make_hash(&self.hash_builder, key);
-        let tag = h2(hash);
-        let mask = self.cap - 1;
-        let mut pos = (hash as usize) & mask;
-        let mut step = 1usize;
-        unsafe {
-            let ctrl = self.ctrl_ptr();
-            loop {
-                let c = *ctrl.add(pos);
-                if c == tag && (*self.bucket_ptr(pos)).0.borrow() == key {
-                    return Some(pos);
-                }
-                if c == CTRL_EMPTY {
-                    return None;
-                }
-                pos = (pos + step) & mask;
-                step += 1;
-            }
-        }
+        self.find_hashed(make_hash(&self.hash_builder, key), key)
     }
 
-    fn find_or_prepare_insert(&mut self, key: &K) -> Result<usize, usize> {
+    fn find_hashed<Q: ?Sized>(&self, hash: u64, key: &Q) -> Option<usize>
+    where
+        K: Borrow<Q>,
+        Q: Eq,
+    {
         if self.cap == 0 {
-            self.reserve(1);
+            return None;
         }
-        let hash = make_hash(&self.hash_builder, key);
         let tag = h2(hash);
+        let tags = u64::from_ne_bytes([tag; 8]);
         let mask = self.cap - 1;
-        let mut pos = (hash as usize) & mask;
-        let mut step = 1usize;
-        let mut first_deleted: Option<usize> = None;
-        unsafe {
-            let ctrl = self.ctrl_ptr();
-            loop {
-                let c = *ctrl.add(pos);
-                if c == tag && (*self.bucket_ptr(pos)).0 == *key {
-                    return Ok(pos);
-                }
-                if c == CTRL_DELETED && first_deleted.is_none() {
-                    first_deleted = Some(pos);
-                }
-                if c == CTRL_EMPTY {
-                    if let Some(del) = first_deleted {
-                        return Err(del);
-                    }
-                    if self.growth_left == 0 {
-                        let next_cap = if self.len < self.cap / 2 {
-                            self.cap
-                        } else {
-                            self.cap * 2
-                        };
-                        if let Err(e) = self.try_rehash(next_cap) {
-                            match e {
-                                TryReserveError::CapacityOverflow => panic!("capacity overflow"),
-                                TryReserveError::AllocError { layout } => handle_alloc_error(layout),
-                            }
-                        }
-                        return Err(self.find_empty_after_rehash(hash));
-                    }
-                    return Err(pos);
-                }
-                pos = (pos + step) & mask;
-                step += 1;
-            }
+        let mut pos = hash as usize & mask;
+        let mut stride = 0;
+        let ctrl = unsafe { self.ctrl_ptr() };
+        // Most entries are in the first slot of their group.
+        if unsafe { *ctrl.add(pos) == tag && key == (*self.bucket_ptr(pos)).0.borrow() } {
+            return Some(pos);
         }
-    }
-
-    fn find_empty_after_rehash(&self, hash: u64) -> usize {
-        let mask = self.cap - 1;
-        let mut pos = (hash as usize) & mask;
-        let mut step = 1usize;
-        unsafe {
-            let ctrl = self.ctrl_ptr();
-            while is_full(*ctrl.add(pos)) {
-                pos = (pos + step) & mask;
-                step += 1;
+        loop {
+            let mut any_empty = 0;
+            let mut at = pos;
+            while at < pos + GROUP {
+                let word = ctrl_word!(ctrl, at);
+                let other = word ^ tags;
+                let mut found = !(((other & !HIGH_BITS) + !HIGH_BITS) | other) & HIGH_BITS;
+                while found != 0 {
+                    let idx = (at + found.trailing_zeros() as usize / 8) & mask;
+                    if key == unsafe { &*self.bucket_ptr(idx) }.0.borrow() {
+                        return Some(idx);
+                    }
+                    found &= found - 1;
+                }
+                any_empty |= word & (word << 1) & HIGH_BITS;
+                at += 8;
             }
+            if any_empty != 0 {
+                return None;
+            }
+            stride += GROUP;
+            pos = (pos + stride) & mask;
         }
-        pos
     }
 
     #[inline]
@@ -708,22 +815,24 @@ where
     }
 
     pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-        match self.find_or_prepare_insert(&k) {
-            Ok(idx) => unsafe { Some(mem::replace(&mut (*self.bucket_ptr(idx)).1, v)) },
-            Err(idx) => {
-                let hash = make_hash(&self.hash_builder, &k);
-                unsafe {
-                    let ctrl = self.ctrl_ptr().add(idx);
-                    if *ctrl == CTRL_EMPTY {
-                        self.growth_left -= 1;
-                    }
-                    *ctrl = h2(hash);
-                    ptr::write(self.bucket_ptr(idx), (k, v));
-                    self.len += 1;
-                }
-                None
-            }
+        if self.growth_left == 0 {
+            self.reserve(1);
         }
+        let hash = make_hash(&self.hash_builder, &k);
+        if let Some(idx) = self.find_hashed(hash, &k) {
+            return Some(mem::replace(unsafe { &mut (*self.bucket_ptr(idx)).1 }, v));
+        }
+        unsafe {
+            let ctrl = self.ctrl_ptr();
+            let idx = free_slot(ctrl, self.cap, hash);
+            if *ctrl.add(idx) == CTRL_EMPTY {
+                self.growth_left -= 1;
+            }
+            set_ctrl(ctrl, self.cap, idx, h2(hash));
+            ptr::write(self.bucket_ptr(idx), (k, v));
+        }
+        self.len += 1;
+        None
     }
 
     #[inline]
@@ -742,39 +851,36 @@ where
     {
         let idx = self.find_slot(k)?;
         unsafe {
-            *self.ctrl_ptr().add(idx) = CTRL_DELETED;
-            self.len -= 1;
+            self.forget_slot(idx);
             Some(ptr::read(self.bucket_ptr(idx)))
         }
     }
 
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        if self.cap == 0 {
-            self.reserve(1);
-        }
-        match self.find_or_prepare_insert(&key) {
-            Ok(idx) => Entry::Occupied(OccupiedEntry {
-                key,
+        let hash = make_hash(&self.hash_builder, &key);
+        if let Some(idx) = self.find_hashed(hash, &key) {
+            return Entry::Occupied(OccupiedEntry {
                 idx,
                 ptr: self.ptr,
                 cap: self.cap,
                 len: &mut self.len,
+                growth_left: &mut self.growth_left,
                 _marker: PhantomData,
-            }),
-            Err(idx) => {
-                let hash = make_hash(&self.hash_builder, &key);
-                Entry::Vacant(VacantEntry {
-                    key,
-                    idx,
-                    hash,
-                    ptr: self.ptr,
-                    cap: self.cap,
-                    len: &mut self.len,
-                    growth_left: &mut self.growth_left,
-                    _marker: PhantomData,
-                })
-            }
+            });
         }
+        if self.growth_left == 0 {
+            self.reserve(1);
+        }
+        Entry::Vacant(VacantEntry {
+            key,
+            idx: unsafe { free_slot(self.ctrl_ptr(), self.cap, hash) },
+            hash,
+            ptr: self.ptr,
+            cap: self.cap,
+            len: &mut self.len,
+            growth_left: &mut self.growth_left,
+            _marker: PhantomData,
+        })
     }
 }
 
@@ -795,15 +901,15 @@ impl<#[cfg_attr(silk_rustc, may_dangle)] K, #[cfg_attr(silk_rustc, may_dangle)] 
 impl<K: Clone, V: Clone, S: Clone> Clone for HashMap<K, V, S> {
     fn clone(&self) -> Self {
         let mut out = Self::with_hasher(self.hash_builder.clone());
-        if self.len == 0 {
+        let cap = self.cap;
+        if cap == 0 {
             return out;
         }
-        let cap = self.cap;
         if let Ok((layout, ctrl_off)) = table_layout::<K, V>(cap) {
             let raw = unsafe { alloc(layout) };
             let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
             unsafe {
-                ptr::write_bytes(ptr.as_ptr().add(ctrl_off), CTRL_EMPTY, cap);
+                ptr::write_bytes(ptr.as_ptr().add(ctrl_off), CTRL_EMPTY, cap + GROUP);
             }
             out.ptr = ptr;
             out.cap = cap;
@@ -814,12 +920,13 @@ impl<K: Clone, V: Clone, S: Clone> Clone for HashMap<K, V, S> {
                     if is_full(tag) {
                         let kv = &*self.bucket_ptr(i);
                         ptr::write(out.bucket_ptr(i), (kv.0.clone(), kv.1.clone()));
-                        *out.ctrl_ptr().add(i) = tag;
+                        set_ctrl(out.ctrl_ptr(), cap, i, tag);
                         out.len += 1;
-                        out.growth_left -= 1;
                     }
                 }
             }
+            unsafe { ptr::copy_nonoverlapping(self.ctrl_ptr(), out.ctrl_ptr(), cap + GROUP) };
+            out.growth_left = self.growth_left;
         }
         out
     }
@@ -866,9 +973,7 @@ where
 
 impl<K: Eq + Hash, V, S: BuildHasher + Default> FromIterator<(K, V)> for HashMap<K, V, S> {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-        let iter = iter.into_iter();
-        let (lower, _) = iter.size_hint();
-        let mut map = Self::with_capacity_and_hasher(lower, S::default());
+        let mut map = Self::with_hasher(S::default());
         map.extend(iter);
         map
     }
@@ -878,7 +983,8 @@ impl<K: Eq + Hash, V, S: BuildHasher> Extend<(K, V)> for HashMap<K, V, S> {
     fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        self.reserve(lower);
+        // Keys that are there already are likely if there are any.
+        self.reserve(if self.is_empty() { lower } else { lower.div_ceil(2) });
         for (k, v) in iter {
             self.insert(k, v);
         }
@@ -887,9 +993,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> Extend<(K, V)> for HashMap<K, V, S> {
 
 impl<'a, K: Eq + Hash + Copy, V: Copy, S: BuildHasher> Extend<(&'a K, &'a V)> for HashMap<K, V, S> {
     fn extend<T: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, iter: T) {
-        for (&k, &v) in iter {
-            self.insert(k, v);
-        }
+        self.extend(iter.into_iter().map(|(k, v)| (*k, *v)));
     }
 }
 
@@ -909,13 +1013,18 @@ pub enum Entry<'a, K: 'a, V: 'a> {
 }
 
 pub struct OccupiedEntry<'a, K: 'a, V: 'a> {
-    key: K,
     idx: usize,
     ptr: NonNull<u8>,
     cap: usize,
     len: &'a mut usize,
+    growth_left: &'a mut usize,
     _marker: PhantomData<&'a mut (K, V)>,
 }
+
+unsafe impl<K: Send, V: Send> Send for OccupiedEntry<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for OccupiedEntry<'_, K, V> {}
+unsafe impl<K: Send, V: Send> Send for VacantEntry<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for VacantEntry<'_, K, V> {}
 
 pub struct VacantEntry<'a, K: 'a, V: 'a> {
     key: K,
@@ -994,8 +1103,10 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
 
     pub fn remove_entry(self) -> (K, V) {
         unsafe {
-            let ctrl = self.ptr.as_ptr().add(self.cap * mem::size_of::<(K, V)>() + self.idx);
-            *ctrl = CTRL_DELETED;
+            let ctrl = self.ptr.as_ptr().add(self.cap * mem::size_of::<(K, V)>());
+            if erase(ctrl, self.cap, self.idx) {
+                *self.growth_left += 1;
+            }
             *self.len -= 1;
             ptr::read(self.bucket())
         }
@@ -1025,22 +1136,6 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     pub fn remove(self) -> V {
         self.remove_entry().1
     }
-
-    #[inline]
-    pub fn replace_entry(self, value: V) -> (K, V) {
-        unsafe {
-            let b = self.bucket();
-            (
-                mem::replace(&mut (*b).0, self.key),
-                mem::replace(&mut (*b).1, value),
-            )
-        }
-    }
-
-    #[inline]
-    pub fn replace_key(self) -> K {
-        unsafe { mem::replace(&mut (*self.bucket()).0, self.key) }
-    }
 }
 
 impl<'a, K, V> VacantEntry<'a, K, V> {
@@ -1054,17 +1149,30 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
         self.key
     }
 
+    #[inline]
     pub fn insert(self, value: V) -> &'a mut V {
+        self.insert_entry(value).into_mut()
+    }
+
+    /// Puts `value` into the entry, and gives the entry.
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
         unsafe {
-            let ctrl = self.ptr.as_ptr().add(self.cap * mem::size_of::<(K, V)>() + self.idx);
-            if *ctrl == CTRL_EMPTY {
+            let ctrl = self.ptr.as_ptr().add(self.cap * mem::size_of::<(K, V)>());
+            if *ctrl.add(self.idx) == CTRL_EMPTY {
                 *self.growth_left -= 1;
             }
-            *ctrl = h2(self.hash);
+            set_ctrl(ctrl, self.cap, self.idx, h2(self.hash));
             let bucket = (self.ptr.as_ptr() as *mut (K, V)).add(self.idx);
             ptr::write(bucket, (self.key, value));
-            *self.len += 1;
-            &mut (*bucket).1
+        }
+        *self.len += 1;
+        OccupiedEntry {
+            idx: self.idx,
+            ptr: self.ptr,
+            cap: self.cap,
+            len: self.len,
+            growth_left: self.growth_left,
+            _marker: PhantomData,
         }
     }
 }
@@ -1089,7 +1197,7 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for OccupiedEntry<'_, K, V> {
         f.debug_struct("OccupiedEntry")
             .field("key", self.key())
             .field("value", self.get())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1104,6 +1212,9 @@ pub struct Iter<'a, K: 'a, V: 'a> {
     rem: usize,
     _marker: PhantomData<&'a (K, V)>,
 }
+
+unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
 
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
@@ -1161,6 +1272,9 @@ pub struct IterMut<'a, K: 'a, V: 'a> {
     rem: usize,
     _marker: PhantomData<&'a mut (K, V)>,
 }
+
+unsafe impl<K: Send, V: Send> Send for IterMut<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for IterMut<'_, K, V> {}
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
@@ -1325,6 +1439,9 @@ pub struct Drain<'a, K: 'a, V: 'a> {
     _marker: PhantomData<&'a mut (K, V)>,
 }
 
+unsafe impl<K: Send, V: Send> Send for Drain<'_, K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for Drain<'_, K, V> {}
+
 impl<K, V> Iterator for Drain<'_, K, V> {
     type Item = (K, V);
 
@@ -1338,7 +1455,7 @@ impl<K, V> Iterator for Drain<'_, K, V> {
                 let i = self.idx;
                 self.idx += 1;
                 if is_full(*ctrl.add(i)) {
-                    *ctrl.add(i) = CTRL_EMPTY;
+                    set_ctrl(ctrl, self.cap, i, CTRL_EMPTY);
                     *self.len -= 1;
                     return Some(ptr::read((self.ptr.as_ptr() as *const (K, V)).add(i)));
                 }
@@ -1372,12 +1489,15 @@ impl<K, V> Drop for Drain<'_, K, V> {
             let buckets = self.ptr.as_ptr() as *mut (K, V);
             for i in 0..self.cap {
                 let c = *ctrl.add(i);
-                *ctrl.add(i) = CTRL_EMPTY;
+                set_ctrl(ctrl, self.cap, i, CTRL_EMPTY);
                 if is_full(c) {
                     *self.len -= 1;
                     ptr::drop_in_place(buckets.add(i));
                 }
             }
+        }
+        unsafe {
+            ptr::write_bytes(self.ptr.as_ptr().add(self.cap * mem::size_of::<(K, V)>()), CTRL_EMPTY, self.cap + GROUP);
         }
         *self.len = 0;
         *self.growth_left = max_load_for_cap(self.cap);
@@ -1530,3 +1650,29 @@ const _: () = {
     let _ = mem::size_of::<MaybeUninit<u8>>();
     let _ = mem::size_of::<Box<u8>>();
 };
+
+impl<'a, K, V> IterMut<'a, K, V> {
+    /// What is left, for reading.
+    fn as_iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            ptr: self.ptr,
+            cap: self.cap,
+            idx: self.idx,
+            rem: self.rem,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<K, V> IntoIter<K, V> {
+    /// What is left, for reading.
+    fn as_iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            ptr: self.ptr,
+            cap: self.cap,
+            idx: self.idx,
+            rem: self.rem,
+            _marker: PhantomData,
+        }
+    }
+}

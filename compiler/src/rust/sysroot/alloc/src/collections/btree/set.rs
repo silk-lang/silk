@@ -3,13 +3,24 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::Hash;
 use core::iter::{FromIterator, FusedIterator};
-use core::ops::{BitAnd, BitOr, BitXor, RangeBounds, Sub};
+use core::ops::{BitAnd, BitOr, BitXor, Bound, RangeBounds, Sub};
 
 use super::map::{self, BTreeMap};
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+mod more;
+
+pub use more::ExtractIf;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BTreeSet<T> {
     map: BTreeMap<T, ()>,
+}
+
+impl<T> Default for BTreeSet<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<T> BTreeSet<T> {
@@ -163,6 +174,17 @@ impl<T> BTreeSet<T> {
         K: Ord,
         R: RangeBounds<K>,
     {
+        // The checks of the map, with the name of this type.
+        match (range.start_bound(), range.end_bound()) {
+            _ if self.map.is_unused() => {}
+            (Bound::Excluded(s), Bound::Excluded(e)) if s == e => {
+                panic!("range start and end are equal and excluded in BTreeSet")
+            }
+            (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) if s > e => {
+                panic!("range start is greater than range end in BTreeSet")
+            }
+            _ => {}
+        }
         Range {
             iter: self.map.range(range),
         }
@@ -441,6 +463,7 @@ impl<T> Clone for Range<'_, T> {
     }
 }
 
+#[derive(Debug)]
 pub struct Difference<'a, T: 'a> {
     a: Iter<'a, T>,
     b: core::iter::Peekable<Iter<'a, T>>,
@@ -471,6 +494,7 @@ impl<'a, T: Ord> Iterator for Difference<'a, T> {
     }
 }
 
+#[derive(Debug)]
 pub struct SymmetricDifference<'a, T: 'a> {
     a: core::iter::Peekable<Iter<'a, T>>,
     b: core::iter::Peekable<Iter<'a, T>>,
@@ -498,6 +522,7 @@ impl<'a, T: Ord> Iterator for SymmetricDifference<'a, T> {
     }
 }
 
+#[derive(Debug)]
 pub struct Intersection<'a, T: 'a> {
     a: core::iter::Peekable<Iter<'a, T>>,
     b: core::iter::Peekable<Iter<'a, T>>,
@@ -527,6 +552,7 @@ impl<'a, T: Ord> Iterator for Intersection<'a, T> {
     }
 }
 
+#[derive(Debug)]
 pub struct Union<'a, T: 'a> {
     a: core::iter::Peekable<Iter<'a, T>>,
     b: core::iter::Peekable<Iter<'a, T>>,

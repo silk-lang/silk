@@ -7,6 +7,10 @@ use core::ptr;
 
 use crate::boxed::Box;
 
+mod more;
+
+pub use more::ExtractIf;
+
 /// A doubly-linked list with owned nodes.
 pub struct LinkedList<T> {
     head: *mut Node<T>,
@@ -181,7 +185,7 @@ impl<T> LinkedList<T> {
     }
 }
 
-impl<T> Drop for LinkedList<T> {
+impl<#[cfg_attr(silk_rustc, may_dangle)] T> Drop for LinkedList<T> {
     fn drop(&mut self) {
         self.clear();
     }
@@ -445,3 +449,8 @@ impl<'a, T> IntoIterator for &'a mut LinkedList<T> {
         self.iter_mut()
     }
 }
+
+unsafe impl<T: Sync> Send for Iter<'_, T> {}
+unsafe impl<T: Sync> Sync for Iter<'_, T> {}
+unsafe impl<T: Send> Send for IterMut<'_, T> {}
+unsafe impl<T: Sync> Sync for IterMut<'_, T> {}

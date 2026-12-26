@@ -3,7 +3,8 @@
 import rust.ast as ast
 import rust.const_eval as ce
 import rust.diag { DiagBag, DiagCode }
-import rust.layout { AdtKind, AdtRegistry, LayoutEngine }
+import rust.layout { AdtKind, AdtRegistry, LayoutEngine, LayoutError, LayoutId }
+import rust.macro_expand { DEFAULT_RECURSION_LIMIT }
 import rust.metadata as meta
 import rust.metadata { CrateMetadata, DefKind }
 import rust.mir {
@@ -36,14 +37,18 @@ import rust.mir {
   TerminatorKind,
   UnOp,
   UnwindAction,
+  COROUTINE_DROP_DEF_FLAG,
   coroutineDropDefId,
 }
 import rust.options { CrateType, Edition, RustOptions }
 import rust.resolve { ResMap, Resolver }
-import rust.span { IdentInterner, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, SymbolId }
+import rust.span { IdentInterner, LineCol, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, SymbolId }
 import rust.token as token
 import rust.token { TokenArena, TokenKind, TokenStream, TtKind }
+import rust.traits as traits
 import rust.traits {
+  BuiltinTraitKind,
+  CtorRef,
   GenericParamsInfo,
   ImplInfo,
   ImplSourceKind,
@@ -63,6 +68,7 @@ import rust.typeck { CrateTypeckResult, NodeResolution, NodeResolutionKind, popu
 import rust.types {
   Abi,
   closureCapturesEnd,
+  closureLends,
   ConstVal,
   ConstValKind,
   DefId,
@@ -70,7 +76,9 @@ import rust.types {
   ExistentialPredKind,
   GenericArg,
   GenericArgKind,
+  InferTyKind,
   GenericArgs,
+  MAX_TY_DEPTH,
   Mutability,
   NO_CRATE,
   NO_DEF_INDEX,
@@ -108,7 +116,7 @@ pub const VRMIR_MAGIC: u32 = 0x314D5256u32 ^ 0x10101010u32 // "FRV1" -> 0x215D42
 /// Format version of `.vrmir` blobs; part of the sysroot cache key, so it also changes when the
 /// code of cached libraries changes ABI or meaning (3: `#[track_caller]` bodies take a `Location`;
 /// 4-7: fixes to how patterns and `let` lower, 8: Rust field order and aggregate clone shims).
-pub const VRMIR_VERSION: u32 = 8u32
+pub const VRMIR_VERSION: u32 = 19u32
 
 /// Classification of one monomorphized codegen item.
 pub enum MonoItemKind : u8 {
@@ -119,6 +127,13 @@ pub enum MonoItemKind : u8 {
   /// address: calls the body and drops a closure it only borrowed, as rustc's `call_once` shim does.
   ClosureOnceShim = 3,
   CloneShim = 4,
+  /// A tuple struct's or tuple variant's constructor used as a function value.
+  CtorShim = 5,
+  /// A method of an `Fn` trait in the vtable of a type that is not a closure: takes the address
+  /// of the callable and the arguments, and calls the callable.
+  CallableShim = 6,
+  /// A trait's method for an object type used as a function value: calls through the vtable.
+  ObjectShim = 7,
 }
 
 /// Canonical, region-erased lookup key for a monomorphized function, drop glue, or shim.
@@ -150,6 +165,8 @@ pub owned struct ItemAttrMeta {
   pub isIgnore: bool,
   pub ignoreMsg: ByteBuf,
   pub isThreadLocal: bool,
+  /// `#[inline]` without an argument.
+  pub isInlineHint: bool,
   pub isInlineAlways: bool,
   pub isNoInline: bool,
   pub isCold: bool,
@@ -158,11 +175,10 @@ pub owned struct ItemAttrMeta {
   pub isStart: bool,
   pub isLangPanicImpl: bool,
   pub isTrackCaller: bool,
+  pub isPromotable: bool,
+  pub legacyConstArgs: u32,
   pub isPublic: bool,
   pub span: Span,
-  pub sourceFile: ByteBuf,
-  pub startLine: u32,
-  pub startCol: u32,
 }
 
 /// One monomorphized function, synthesized drop glue, closure shim, or extern declaration.
@@ -181,6 +197,8 @@ pub owned struct MonoInstance {
   pub isForeign: bool,
   pub isIntrinsic: bool,
   pub isNoMangle: bool,
+  /// `#[inline]`, or a closure or shim, which `rustc` treats the same.
+  pub isInlineHint: bool,
   pub isInlineAlways: bool,
   pub isNoInline: bool,
   pub isCold: bool,
@@ -202,6 +220,10 @@ pub owned struct MonoInstance {
   pub mayUnwind: bool,
   /// Some cleanup edge of the body can be taken, so lowering keeps its unwind cleanup frame.
   pub needsUnwindFrame: bool,
+  /// The instance that first used this one, or `NO_MONO_ID` for a root.
+  parent: u32,
+  /// How many instances of the same definition are among this one's `parent`s.
+  sameDefDepth: u32,
 }
 
 /// One concrete `(ConcreteTy, Trait)` vtable instance matching `VtableLayout` slot order.
@@ -214,6 +236,8 @@ pub owned struct VtableInstance {
   pub symbol: ByteBuf,
   pub dropGlueMonoId: u32,
   pub methodMonoIds: Vec<u32>,
+  /// The vtables the slots after the methods point to (see `TraitEnv.vtableSupers`).
+  pub superVtableIds: Vec<u32>,
   pub size: u64,
   pub align: u32,
   pub cguIdx: u32,
@@ -239,6 +263,8 @@ pub owned struct MonoStatic {
 /// One `#[test]` entry collected when `--test` is active.
 pub owned struct TestEntry {
   pub monoId: u32,
+  /// `std::test::__silk_run_test` for the result type of the test, when std is there.
+  pub runMonoId: u32,
   pub defId: DefId,
   pub name: ByteBuf,
   pub ignore: bool,
@@ -264,6 +290,7 @@ pub owned struct CguPlan {
 pub struct BodyLoc {
   pub externCrateIdx: u32,
   pub bodyId: BodyId,
+  pub inheritsOverflowChecks: bool,
 }
 
 /// Result of resolving a trait/closure/fn call target into concrete monomorphized coordinates.
@@ -274,9 +301,9 @@ pub struct ResolvedCallTarget {
   pub selfTy: TyId,
 }
 
-struct TraitMethodDecl {
-  traitDefId: DefId,
-  methodName: SymbolId,
+pub struct TraitMethodDecl {
+  pub traitDefId: DefId,
+  pub methodName: SymbolId,
 }
 
 struct UnsizePair {
@@ -284,10 +311,30 @@ struct UnsizePair {
   dynPointee: TyId,
 }
 
+/// How the evaluation of a constant from its MIR ended.
+pub enum ConstOutcome : u8 {
+  /// It has a value.
+  Value,
+  /// An error was reported, now or before.
+  Failed,
+  /// The evaluator cannot tell.
+  Unsupported,
+}
+
+/// A vtable that a constant's value refers to.
+struct PendingVtable {
+  concreteTy: TyId,
+  traitDef: DefId,
+  traitArgs: GenericArgs,
+  user: u32,
+}
+
 /// A constant with generic arguments, used by the instance of an external body.
 pub struct ExternConstUse {
   pub defId: DefId,
   pub args: GenericArgs,
+  /// An inline constant, of this crate or another.
+  pub isInline: bool,
 }
 
 /// Complete monomorphized crate ready for [`rust.lower_ssa`].
@@ -309,7 +356,7 @@ pub owned struct MonoCrate {
   pub dropGlueByTy: HashMap<TyId, u32>,
   pub staticByDef: HashMap<DefId, u32>,
   pub bodyByDef: HashMap<DefId, BodyLoc>,
-  cloneBodies: Vec<MirBody>,
+  shimBodies: Vec<MirBody>,
   /// The resume and drop bodies of the local coroutines, which use the generics of the item they
   /// are defined in: the coroutine's arguments after its output and upvar tuple.
   pub coroutineBodyDefs: HashMap<DefId, bool>,
@@ -320,6 +367,23 @@ pub owned struct MonoCrate {
   /// Constants with generic arguments that the instances of external bodies use, with those
   /// arguments instantiated: evaluated per instance like the uses in local bodies.
   pub externConstUses: Vec<ExternConstUse>,
+  /// Constants of other crates that the bodies name and that have no scalar value, and whether they
+  /// were evaluated here.
+  externItemConsts: HashMap<DefId, bool>,
+  /// The types that `type_name` is called for, and their names (see `rust.type_names`).
+  pub typeNameTys: Vec<TyId>,
+  pub typeNames: HashMap<TyId, ByteBuf>,
+  pendingVtables: Vec<PendingVtable>,
+  /// `#![recursion_limit]` bounds how often a definition is instantiated within itself.
+  pub recursionLimit: u32,
+  /// The instance being expanded, and where in it the instances it uses are named.
+  curInstance: u32,
+  curSpan: Span,
+  /// The first instance beyond `recursionLimit`.
+  tooDeepInstance: u32,
+  /// `typeLength` by type, 0 where it is not known.
+  tyLengths: Vec<u32>,
+  tooDeepSpan: Span,
 }
 
 /// Table-of-contents entry inside a `.vrmir` external MIR archive.
@@ -358,6 +422,10 @@ pub owned struct LazyExternalMir {
   pub projTyPool: Vec<TyId>,
   projMemo: meta.TyProjectMemo,
   pub decodedMir: MirCrate,
+  /// The names of the crate's source files.
+  pub fileNames: Vec<ByteBuf>,
+  /// Where they start in `SourceMap.foreignFiles`.
+  pub fileBase: u32,
 }
 
 fn vrmirReadU32Le(b: &[u8], pos: usize) -> Option<u32> {
@@ -378,6 +446,8 @@ fn vrmirReadU64Le(b: &[u8], pos: usize) -> Option<u64> {
 
 struct VrmirCursor {
   pos: usize,
+  /// Where the files of the crate start in `SourceMap.foreignFiles`.
+  fileBase: u32,
 }
 
 impl VrmirCursor {
@@ -420,10 +490,8 @@ impl VrmirCursor {
     const f = match self.readU32(b) { .Some(v) => v, .None => { return .None } }
     const s = match self.readU32(b) { .Some(v) => v, .None => { return .None } }
     const e = match self.readU32(b) { .Some(v) => v, .None => { return .None } }
-    _ = f
-    _ = s
-    _ = e
-    return .Some(Span.empty())
+    if (f == NO_FILE_ID) { return .Some(Span.empty()) }
+    return .Some(Span.foreign(self.fileBase + f, s, e))
   }
 
   fn readPlace(self: &mut Self, b: &[u8]) -> Option<Place> {
@@ -455,6 +523,8 @@ impl LazyExternalMir {
       .projTyPool = Vec<TyId>.new(a),
       .projMemo = meta.TyProjectMemo.new(a),
       .decodedMir = try MirCrate.new(a, ""),
+      .fileNames = Vec<ByteBuf>.new(a),
+      .fileBase = 0u32,
     })
   }
 
@@ -472,7 +542,7 @@ impl LazyExternalMir {
       return LazyExternalMir.empty(a, crateNum)
     }
     const cm = crateMap.asSlice()
-    var r = VrmirCursor { .pos = 0usize }
+    var r = VrmirCursor { .pos = 0usize, .fileBase = 0u32 }
     const magic = match r.readU32(bytes) { .Some(v) => v, .None => { return LazyExternalMir.empty(a, crateNum) } }
     const ver = match r.readU32(bytes) { .Some(v) => v, .None => { return LazyExternalMir.empty(a, crateNum) } }
     if (magic != VRMIR_MAGIC || ver != VRMIR_VERSION) {
@@ -486,6 +556,19 @@ impl LazyExternalMir {
     }
     var decMir = try MirCrate.new(a, bytes[r.pos..(r.pos + cnLen)])
     r.pos += cnLen
+
+    var fileNames = Vec<ByteBuf>.new(a)
+    const fnCount = match r.readU32(bytes) {
+      .Some(v) => v, .None => { return LazyExternalMir.empty(a, crateNum) }
+    }
+    for (var fi: u32 = 0; fi < fnCount; fi++) {
+      const n = match r.readU32(bytes) {
+        .Some(v) => @cast<usize>(v), .None => { return LazyExternalMir.empty(a, crateNum) }
+      }
+      if (n > bytes.len || r.pos > bytes.len - n) { return LazyExternalMir.empty(a, crateNum) }
+      try fileNames.push(try ByteBuf.fromSlice(a, bytes[r.pos..(r.pos + n)]))
+      r.pos += n
+    }
 
     const cdLen = match r.readU32(bytes) {
       .Some(v) => @cast<usize>(v), .None => { return LazyExternalMir.empty(a, crateNum) }
@@ -555,6 +638,8 @@ impl LazyExternalMir {
       .projTyPool = projTyPool,
       .projMemo = meta.TyProjectMemo.new(a),
       .decodedMir = decMir,
+      .fileNames = fileNames,
+      .fileBase = 0u32,
     })
   }
 }
@@ -574,7 +659,8 @@ fn vrmirResolvePoolTy(
   const idx = @cast<usize>(slot)
   if (projTyPool[idx] == NO_TY) {
     const rawTy = extMeta.tyPool.asSlice()[idx]
-    projTyPool[idx] = try meta.projectTyIntoArenaMemo(a, memo, &extMeta.types, dstTypes, rawTy, crateMap)
+    // Decoding the metadata already gave its types the numbers that other crates have here.
+    projTyPool[idx] = try meta.projectTyIntoArenaMemo(a, memo, &extMeta.types, dstTypes, rawTy, crateMap[0..1])
   }
   return .Ok(projTyPool[idx])
 }
@@ -683,12 +769,20 @@ fn vrmirReadOperand(
       .genericArgs = ga,
       .bytesStart = bs,
       .bytesLen = bl,
+      .item = DefId.invalid(),
     })))
   }
   return .Ok(.None)
 }
 
 impl LazyExternalMir {
+  /// Reads only the flags of a body, which follow its definition, name and argument count.
+  pub fn inheritsOverflowChecks(self: &Self, entry: VrmirTocEntry) -> bool {
+    const at = @cast<usize>(entry.byteOff) + 16usize
+    const all = self.rawBlob.asBytes()
+    return at < all.len && (all[at] & 2u8) != 0u8
+  }
+
   pub fn ensureBodyDecoded(
     self: &mut Self,
     tocIdx: BodyId,
@@ -716,15 +810,18 @@ impl LazyExternalMir {
     const symPool = extMeta.symPool.asSlice()
     var ptPool = self.projTyPool.asMutSlice()
     var memo = &mut self.projMemo
-    var r = VrmirCursor { .pos = 0usize }
+    var r = VrmirCursor { .pos = 0usize, .fileBase = self.fileBase }
 
     const did = match r.readDefId(bytes, crateMap) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
     const nmSlot = match r.readU32(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
     const argCount = match r.readU32(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
-    const isConst = (match r.readU8(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }) != 0u8
+    const bodyFlags = match r.readU8(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
     const bSpan = match r.readSpan(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
 
-    var body = try MirBody.new(a, did, mapVrmirSym(symPool, nmSlot), argCount, isConst, bSpan)
+    var body = try MirBody.new(a, did, mapVrmirSym(symPool, nmSlot), argCount, (bodyFlags & 1u8) != 0u8, bSpan)
+    body.inheritsOverflowChecks = (bodyFlags & 2u8) != 0u8
+    body.isPromoted = (bodyFlags & 4u8) != 0u8
+    body.checksOverflow = (bodyFlags & 8u8) != 0u8
     body.scopes.clear()
 
     const locCount = match r.readU32(bytes) { .Some(v) => @cast<usize>(v), .None => { return .Ok(NO_BODY) } }
@@ -734,10 +831,11 @@ impl LazyExternalMir {
       const mutB = match r.readU8(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
       const lnSlot = match r.readU32(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
       const isArg = (match r.readU8(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }) != 0u8
-      const isTemp = (match r.readU8(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }) != 0u8
+      const tempBits = match r.readU8(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
       const lSpan = match r.readSpan(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
       const locTy = try vrmirResolvePoolTy(a, crateMap, ptPool, memo, tySlot, extMeta, dstTypes)
-      _ = try body.addLocal(locTy, @cast<Mutability>(mutB), mapVrmirSym(symPool, lnSlot), isArg, isTemp, lSpan)
+      _ = try body.addLocal(locTy, @cast<Mutability>(mutB), mapVrmirSym(symPool, lnSlot), isArg, tempBits != 0u8, lSpan)
+      body.locals.asMutSlice()[li].isUnused = (tempBits & 2u8) != 0u8
     }
 
     const scCount = match r.readU32(bytes) { .Some(v) => @cast<usize>(v), .None => { return .Ok(NO_BODY) } }
@@ -1136,7 +1234,7 @@ fn eraseRegionsTyDepth(
   ty: TyId,
   depth: u32,
 ) -> Result<TyId, AllocError> {
-  if (ty == NO_TY || depth > 128u32) {
+  if (ty == NO_TY || depth > MAX_TY_DEPTH) {
     return .Ok(ty)
   }
   // Nothing to erase, and the walk below could not reach its depth limit.
@@ -1245,7 +1343,7 @@ fn eraseRegionsArgsDepth(
   args: GenericArgs,
   depth: u32,
 ) -> Result<GenericArgs, AllocError> {
-  if (args.isEmpty() || depth > 128u32) {
+  if (args.isEmpty() || depth > MAX_TY_DEPTH) {
     return .Ok(GenericArgs.empty())
   }
   if ((types.argsFlags(args) & TY_FLAG_ERASABLE) == 0u8) {
@@ -1286,7 +1384,7 @@ fn eraseRegionsArgsDepth(
 }
 
 fn tyHasOpaqueDepth(types: &TypeArena, ty: TyId, depth: u32) -> bool {
-  if (ty == NO_TY || depth > 64u32 || (types.tyFlags(ty) & TY_FLAG_OPAQUE) == 0u8) {
+  if (ty == NO_TY || depth > MAX_TY_DEPTH || (types.tyFlags(ty) & TY_FLAG_OPAQUE) == 0u8) {
     return false
   }
   const n = types.node(ty)
@@ -1322,7 +1420,7 @@ fn revealOpaquesTyDepth(
 
 fn findTraitMethodDecl(traitEnv: &TraitEnv, defId: DefId) -> Option<TraitMethodDecl>
 
-fn selectedImplArgs(
+pub fn selectedImplArgs(
   a: AllocRef,
   imp: &ImplInfo,
   selfTy: TyId,
@@ -1333,90 +1431,6 @@ fn selectedImplArgs(
   traitSolver: &mut TraitSolver,
 ) -> Result<GenericArgs, AllocError>
 
-/// The impl's opaque type that a trait method's return-position `impl Trait` (or `async fn`
-/// future) `opaqueDef` with `args` (`[Self, trait args..., method args...]`) stands for, as rustc
-/// projects it to the selected impl's method; `NO_TY` if `traitFn` is no trait method or the impl
-/// is not found. The trait's and the impl's opaques of the method match by position.
-fn rpititImplOpaque(
-  a: AllocRef,
-  types: &mut TypeArena,
-  traitEnv: &TraitEnv,
-  traitSolver: &mut TraitSolver,
-  traitFn: DefId,
-  opaqueDef: DefId,
-  args: GenericArgs,
-) -> Result<TyId, AllocError> {
-  const tmd = match findTraitMethodDecl(traitEnv, traitFn) {
-    .Some(t) => t,
-    .None => { return .Ok(NO_TY) },
-  }
-  const gaCopy = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(args))
-  const ga = gaCopy.asSlice()
-  if (ga.len < 1usize || ga[0].kind != GenericArgKind.TypeArg) {
-    return .Ok(NO_TY)
-  }
-  const selfTy = ga[0].ty
-  var traitArgCount: usize = 0usize
-  if let .Some(tr) = traitEnv.getTrait(tmd.traitDefId) {
-    traitArgCount = @cast<usize>(tr.generics.explicitTypeAndConstCount)
-  }
-  const tEnd = (1usize + traitArgCount <= ga.len) ? (1usize + traitArgCount) : ga.len
-  const tArgs = (tEnd > 1usize) ? try types.internGenericArgs(ga[1usize..tEnd]) : GenericArgs.empty()
-  var infer = InferTable.new(a)
-  const sol = try traitSolver.solveTrait(traitEnv, types, &mut infer, 0u32, tmd.traitDefId, selfTy, tArgs)
-  if (!sol.isProven() || sol.sourceKind != ImplSourceKind.UserImpl || sol.implId == NO_TRAIT_IDX) {
-    return .Ok(NO_TY)
-  }
-  const imp = match traitEnv.getImpl(sol.implId) {
-    .Some(i) => i,
-    .None => { return .Ok(NO_TY) },
-  }
-  var implFn = DefId.invalid()
-  const ais = imp.assocItems.asSlice()
-  for (var ai: usize = 0; ai < ais.len; ai++) {
-    if (ais[ai].kind == meta.AssocItemKind.AssocFn && ais[ai].name == tmd.methodName) {
-      implFn = ais[ai].defId
-      break
-    }
-  }
-  if (!implFn.isValid()) {
-    return .Ok(NO_TY)
-  }
-  // The position of `opaqueDef` among the trait method's opaques, and the impl method's opaque there.
-  var pos: usize = 0usize
-  const ops = traitEnv.opaques.asSlice()
-  for (var oi: usize = 0; oi < ops.len; oi++) {
-    if (ops[oi].defId.equals(opaqueDef)) {
-      break
-    }
-    if (ops[oi].ownerDef.equals(traitFn)) {
-      pos++
-    }
-  }
-  var implOpaque = DefId.invalid()
-  var seen: usize = 0usize
-  for (var oi: usize = 0; oi < ops.len; oi++) {
-    if (ops[oi].ownerDef.equals(implFn)) {
-      if (seen == pos) {
-        implOpaque = ops[oi].defId
-        break
-      }
-      seen++
-    }
-  }
-  if (!implOpaque.isValid()) {
-    return .Ok(NO_TY)
-  }
-  const erasedImpl = try selectedImplArgs(a, imp, selfTy, tArgs, &mut infer, types, traitEnv, traitSolver)
-  var combined = Vec<GenericArg>.new(a)
-  try combined.pushSlice(types.genericArgsSlice(erasedImpl))
-  for (var mi: usize = tEnd; mi < ga.len; mi++) {
-    try combined.push(ga[mi])
-  }
-  const fullArgs = try types.internGenericArgs(combined.asSlice())
-  return types.mkOpaque(implOpaque, fullArgs)
-}
-
 fn revealOpaquesArgsDepth(
   a: AllocRef,
   types: &mut TypeArena,
@@ -1425,7 +1439,7 @@ fn revealOpaquesArgsDepth(
   args: GenericArgs,
   depth: u32,
 ) -> Result<GenericArgs, AllocError> {
-  if (args.isEmpty() || depth > 64u32) {
+  if (args.isEmpty() || depth > MAX_TY_DEPTH) {
     return .Ok(args)
   }
   const slCopy = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(args))
@@ -1453,13 +1467,21 @@ fn revealOpaquesTyDepth(
   ty: TyId,
   depth: u32,
 ) -> Result<TyId, AllocError> {
-  if (ty == NO_TY || depth > 64u32) {
+  if (ty == NO_TY || depth > MAX_TY_DEPTH) {
     return .Ok(ty)
   }
   const n = *types.node(ty)
   match n.kind {
     TyKind.Opaque => {
       if let .Some(opInfo) = traitEnv.getOpaque(n.defId) {
+        // The opaque type of a trait's method is the selected impl's, unless that keeps the default method.
+        var tInfer = InferTable.new(a)
+        const own = try traitSolver.implTyOfTraitOpaque(traitEnv, types, &mut tInfer, 0u32, ty, 0u32)
+        if (own.ty != NO_TY) {
+          const known = try tInfer.resolveTy(a, types, own.ty, false)
+          const norm = try traitSolver.normalizeTy(traitEnv, types, &mut tInfer, 0u32, known)
+          return revealOpaquesTyDepth(a, types, traitEnv, traitSolver, norm, depth + 1u32)
+        }
         if (opInfo.hiddenTy != NO_TY) {
           var hid = try substTy(a, types, opInfo.hiddenTy, n.args)
           if (tyHasProjection(types, hid)) {
@@ -1467,10 +1489,6 @@ fn revealOpaquesTyDepth(
             hid = try traitSolver.normalizeTy(traitEnv, types, &mut infer, 0u32, hid)
           }
           return revealOpaquesTyDepth(a, types, traitEnv, traitSolver, hid, depth + 1u32)
-        }
-        const implOpaque = try rpititImplOpaque(a, types, traitEnv, traitSolver, opInfo.ownerDef, n.defId, n.args)
-        if (implOpaque != NO_TY) {
-          return revealOpaquesTyDepth(a, types, traitEnv, traitSolver, implOpaque, depth + 1u32)
         }
       }
       return .Ok(ty)
@@ -1573,12 +1591,12 @@ pub fn instantiateErasedTy(
   if (tyHasOpaqueDepth(types, sub, 0u32)) {
     sub = try revealOpaquesTyDepth(a, types, traitEnv, traitSolver, sub, 0u32)
   }
-  if (tyHasProjection(types, sub)) {
+  // A normalized projection can name an `impl Trait` type whose own projections then normalize further.
+  for (var round: u32 = 0; round < 32u32 && tyHasProjection(types, sub); round++) {
     var infer = InferTable.new(a)
     sub = try traitSolver.normalizeTy(traitEnv, types, &mut infer, 0u32, sub)
-    if (tyHasOpaqueDepth(types, sub, 0u32)) {
-      sub = try revealOpaquesTyDepth(a, types, traitEnv, traitSolver, sub, 0u32)
-    }
+    if (!tyHasOpaqueDepth(types, sub, 0u32)) { break }
+    sub = try revealOpaquesTyDepth(a, types, traitEnv, traitSolver, sub, 0u32)
   }
   const erased = try eraseRegionsInTy(a, types, sub)
   if (useMemo) {
@@ -1639,18 +1657,197 @@ pub fn instantiateErasedArgs(
 }
 
 // -------------------------------------------------------------------------------------------------
+// Layouts of Instantiated Types
+// -------------------------------------------------------------------------------------------------
+/// Whether `ty` is laid out as `()`: an error type, or a type variable nothing constrains.
+pub fn isIgnorableZstTy(types: &TypeArena, ty: TyId) -> bool {
+  if (ty == NO_TY) { return true }
+  const tn = types.node(ty)
+  if (tn.kind == TyKind.Error) { return true }
+  if (tn.kind == TyKind.Infer && tn.inferKind == InferTyKind.TyVar) { return true }
+  return false
+}
+
+const MAX_LAYOUT_DEPTH: u32 = 512u32
+
+fn orAllocFailed<T>(r: Result<T, AllocError>) -> Result<T, LayoutError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(LayoutError.AllocFailed),
+  }
+}
+
+fn normFieldTy(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  declTy: TyId,
+  args: GenericArgs,
+) -> Result<TyId, LayoutError> {
+  const t = try orAllocFailed(instantiateErasedTy(a, types, traitEnv, traitSolver, declTy, NO_TY, args))
+  return .Ok(isIgnorableZstTy(types, t) ? types.tyUnit : t)
+}
+
+/// The layout of `ty`. The engine only substitutes the declared field types of an ADT; this
+/// normalizes the ones that name projections before it asks the engine again.
+pub fn ensureLayout(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  layouts: &mut LayoutEngine,
+  adts: &AdtRegistry,
+  ty: TyId,
+  depth: u32,
+) -> Result<LayoutId, LayoutError> {
+  if (ty == NO_TY) {
+    return .Err(LayoutError.InvalidType)
+  }
+  if (depth == 0u32) { layouts.failedTy = NO_TY }
+  if (depth > MAX_LAYOUT_DEPTH) {
+    layouts.failedTy = ty
+    return .Err(LayoutError.CycleDetected)
+  }
+  match layouts.layoutOf(types, adts, ty) {
+    .Ok(l) => { return .Ok(l) },
+    .Err(e) => {
+      if (e != LayoutError.InvalidType) {
+        return .Err(e)
+      }
+    },
+  }
+
+  const tn = *types.node(ty)
+  var parts = Vec<TyId>.new(a)
+  match tn.kind {
+    TyKind.Tuple => {
+      _ = try orAllocFailed(parts.pushSlice(types.tyListSlice(tn.tyList)))
+    },
+    TyKind.Array | TyKind.Slice => {
+      _ = try orAllocFailed(parts.push(tn.inner))
+    },
+    TyKind.Closure => {
+      const ga = types.genericArgsSlice(tn.args)
+      for (var ci: usize = 2usize; ci < closureCapturesEnd(ga); ci++) {
+        if (ga[ci].kind == GenericArgKind.TypeArg && ga[ci].ty != NO_TY) {
+          _ = try orAllocFailed(parts.push(ga[ci].ty))
+        }
+      }
+    },
+    TyKind.Adt | TyKind.Coroutine => {
+      const active = layouts.normalizing.asSlice()
+      for (var i: usize = 0; i < active.len; i++) {
+        if (active[i] == ty) {
+          layouts.failedTy = ty
+          return .Err(LayoutError.CycleDetected)
+        }
+      }
+      const def = match adts.get(tn.defId) {
+        .Some(d) => d,
+        .None => { return .Err(LayoutError.UnknownAdt) },
+      }
+      var fieldArgs = tn.args
+      if (tn.kind == TyKind.Coroutine) {
+        // The registered fields use the generics of the enclosing item: the arguments after the
+        // output and the upvar tuple.
+        fieldArgs = GenericArgs.empty()
+        const ga = try orAllocFailed(Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(tn.args)))
+        if (ga.len() > 2usize) {
+          fieldArgs = try orAllocFailed(types.internGenericArgs(ga.asSlice()[2usize..ga.len()]))
+        }
+      }
+      const vs = def.variants.asSlice()
+      for (var vi: usize = 0; vi < vs.len; vi++) {
+        const fs = vs[vi].fields.asSlice()
+        for (var fi: usize = 0; fi < fs.len; fi++) {
+          const ft = try normFieldTy(a, types, traitEnv, traitSolver, fs[fi].ty, fieldArgs)
+          _ = try orAllocFailed(parts.push(ft))
+        }
+      }
+      var old = try orAllocFailed(layouts.normFields.insert(ty, try orAllocFailed(Vec<TyId>.fromSlice(a, parts.asSlice()))))
+      _ = &old
+      _ = try orAllocFailed(layouts.normalizing.push(ty))
+      var res = Option<LayoutError>.None
+      for (var i: usize = 0; i < parts.len(); i++) {
+        const r = ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, parts.asSlice()[i], depth + 1u32)
+        if let .Err(e) = r {
+          res = .Some(e)
+          break
+        }
+      }
+      _ = layouts.normalizing.pop()
+      if let .Some(e) = res { return .Err(e) }
+      return layouts.layoutOf(types, adts, ty)
+    },
+    TyKind.Ref | TyKind.RawPtr => {
+      if (isIgnorableZstTy(types, tn.inner)) {
+        const unitPtrTy = (tn.kind == TyKind.Ref)
+        ? try orAllocFailed(types.mkRef(tn.region, types.tyUnit, tn.mutability))
+        : try orAllocFailed(types.mkRawPtr(types.tyUnit, tn.mutability))
+        const uLid = try layouts.layoutOf(types, adts, unitPtrTy)
+        _ = try orAllocFailed(layouts.cache.insert(ty, uLid))
+        return .Ok(uLid)
+      }
+      // Only the unsized tail of the pointee decides the layout of a pointer.
+      var tail = tn.inner
+      for (var d: u32 = 0u32; d < MAX_LAYOUT_DEPTH && tail != NO_TY; d++) {
+        const n = *types.node(tail)
+        if (n.kind == TyKind.Tuple && n.tyList.len > 0u32) {
+          tail = types.tyListSlice(n.tyList)[@cast<usize>(n.tyList.len) - 1usize]
+          continue
+        }
+        if (n.kind != TyKind.Adt) { break }
+        const def = match adts.get(n.defId) {
+          .Some(dd) => dd,
+          .None => { break },
+        }
+        if (def.kind != AdtKind.Struct || def.variants.isEmpty() || def.variants.asSlice()[0].fields.isEmpty()) { break }
+        const fs = def.variants.asSlice()[0].fields.asSlice()
+        const next = try normFieldTy(a, types, traitEnv, traitSolver, fs[fs.len - 1usize].ty, n.args)
+        _ = try orAllocFailed(layouts.normTails.insert(tail, next))
+        tail = next
+      }
+      return layouts.layoutOf(types, adts, ty)
+    },
+    _ => { return .Err(LayoutError.InvalidType) },
+  }
+  for (var i: usize = 0; i < parts.len(); i++) {
+    _ = try ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, parts.asSlice()[i], depth + 1u32)
+  }
+  return layouts.layoutOf(types, adts, ty)
+}
+
+// -------------------------------------------------------------------------------------------------
 // Canonical Structural Type & Instance Hashing and Mangling
 // -------------------------------------------------------------------------------------------------
 fn hashTyCanonicalDepth(
   s: &mut HashStream,
+  memo: &mut HashMap<TyId, ContentHash>,
   types: &TypeArena,
   traitEnv: &TraitEnv,
   interner: &IdentInterner,
   ty: TyId,
   depth: u32,
 ) {
-  if (ty == NO_TY || depth > 96u32) {
+  if (ty == NO_TY || depth > MAX_TY_DEPTH) {
     s.appendByte(0xFFu8)
+    return
+  }
+  // A deep type may name another one many times over: it takes part as one digest.
+  if (depth > 0u32 && types.tyHeight(ty) > 8u32) {
+    var h = ContentHash { .high = 0u64, .low = 0u64 }
+    if let .Some(known) = memo.get(&ty) {
+      h = *known
+    } else {
+      var own = ContentHash.stream()
+      hashTyCanonicalDepth(&mut own, memo, types, traitEnv, interner, ty, 0u32)
+      h = own.finish()
+      // Without memory for the memo, the same digest only takes longer.
+      _ = memo.insert(ty, h)
+    }
+    s.appendWord(h.high, 8)
+    s.appendWord(h.low, 8)
     return
   }
   const n = types.node(ty)
@@ -1661,24 +1858,24 @@ fn hashTyCanonicalDepth(
     TyKind.Float => { s.appendByte(@cast<u8>(n.floatTy)) },
     TyKind.Ref => {
       s.appendByte(@cast<u8>(n.mutability))
-      hashTyCanonicalDepth(s, types, traitEnv, interner, n.inner, depth + 1u32)
+      hashTyCanonicalDepth(s, memo, types, traitEnv, interner, n.inner, depth + 1u32)
     },
     TyKind.RawPtr => {
       s.appendByte(@cast<u8>(n.mutability))
-      hashTyCanonicalDepth(s, types, traitEnv, interner, n.inner, depth + 1u32)
+      hashTyCanonicalDepth(s, memo, types, traitEnv, interner, n.inner, depth + 1u32)
     },
     TyKind.Slice => {
-      hashTyCanonicalDepth(s, types, traitEnv, interner, n.inner, depth + 1u32)
+      hashTyCanonicalDepth(s, memo, types, traitEnv, interner, n.inner, depth + 1u32)
     },
     TyKind.Array => {
       n.constVal.hashInto(s)
-      hashTyCanonicalDepth(s, types, traitEnv, interner, n.inner, depth + 1u32)
+      hashTyCanonicalDepth(s, memo, types, traitEnv, interner, n.inner, depth + 1u32)
     },
     TyKind.Tuple => {
       const elems = types.tyListSlice(n.tyList)
       s.appendWord(@cast<u64>(elems.len), 4)
       for (var i: usize = 0; i < elems.len; i++) {
-        hashTyCanonicalDepth(s, types, traitEnv, interner, elems[i], depth + 1u32)
+        hashTyCanonicalDepth(s, memo, types, traitEnv, interner, elems[i], depth + 1u32)
       }
     },
     TyKind.FnPtr => {
@@ -1688,9 +1885,9 @@ fn hashTyCanonicalDepth(
       const params = types.tyListSlice(n.tyList)
       s.appendWord(@cast<u64>(params.len), 4)
       for (var i: usize = 0; i < params.len; i++) {
-        hashTyCanonicalDepth(s, types, traitEnv, interner, params[i], depth + 1u32)
+        hashTyCanonicalDepth(s, memo, types, traitEnv, interner, params[i], depth + 1u32)
       }
-      hashTyCanonicalDepth(s, types, traitEnv, interner, n.inner, depth + 1u32)
+      hashTyCanonicalDepth(s, memo, types, traitEnv, interner, n.inner, depth + 1u32)
     },
     TyKind.Adt | TyKind.FnDef | TyKind.Closure | TyKind.Coroutine | TyKind.Opaque | TyKind.Foreign => {
       n.defId.hashInto(s)
@@ -1708,7 +1905,7 @@ fn hashTyCanonicalDepth(
       for (var i: usize = 0; i < ga.len; i++) {
         s.appendByte(@cast<u8>(ga[i].kind))
         if (ga[i].kind == GenericArgKind.TypeArg) {
-          hashTyCanonicalDepth(s, types, traitEnv, interner, ga[i].ty, depth + 1u32)
+          hashTyCanonicalDepth(s, memo, types, traitEnv, interner, ga[i].ty, depth + 1u32)
         } else if (ga[i].kind == GenericArgKind.ConstArg) {
           ga[i].constVal.hashInto(s)
         }
@@ -1722,7 +1919,7 @@ fn hashTyCanonicalDepth(
         ps[i].defId.hashInto(s)
         s.appendWord(@cast<u64>(ps[i].itemName), 4)
         if (ps[i].ty != NO_TY) {
-          hashTyCanonicalDepth(s, types, traitEnv, interner, ps[i].ty, depth + 1u32)
+          hashTyCanonicalDepth(s, memo, types, traitEnv, interner, ps[i].ty, depth + 1u32)
         }
       }
     },
@@ -1741,7 +1938,8 @@ pub fn computeTypeIdHash(
 ) -> ContentHash {
   var s = ContentHash.stream()
   s.append("TYPEID_V1")
-  hashTyCanonicalDepth(&mut s, types, traitEnv, interner, ty, 0u32)
+  var memo = HashMap<TyId, ContentHash>.new(types.allocRef())
+  hashTyCanonicalDepth(&mut s, &mut memo, types, traitEnv, interner, ty, 0u32)
   return s.finish()
 }
 
@@ -1773,10 +1971,11 @@ fn hashArgsIntoStream(
 ) {
   const ga = types.genericArgsSlice(args)
   s.appendWord(@cast<u64>(ga.len), 4)
+  var memo = HashMap<TyId, ContentHash>.new(types.allocRef())
   for (var i: usize = 0; i < ga.len; i++) {
     s.appendByte(@cast<u8>(ga[i].kind))
     if (ga[i].kind == GenericArgKind.TypeArg) {
-      hashTyCanonicalDepth(s, types, traitEnv, interner, ga[i].ty, 0u32)
+      hashTyCanonicalDepth(s, &mut memo, types, traitEnv, interner, ga[i].ty, 0u32)
     } else if (ga[i].kind == GenericArgKind.ConstArg) {
       ga[i].constVal.hashInto(s)
     }
@@ -1803,6 +2002,9 @@ pub fn mangleSymbol(
     MonoItemKind.ClosureFnPtrShim => { _ = try out.pushStr("_VR_cshim_") },
     MonoItemKind.ClosureOnceShim => { _ = try out.pushStr("_VR_oshim_") },
     MonoItemKind.CloneShim => { _ = try out.pushStr("_VR_clone_") },
+    MonoItemKind.CtorShim => { _ = try out.pushStr("_VR_ctor_") },
+    MonoItemKind.CallableShim => { _ = try out.pushStr("_VR_call_") },
+    MonoItemKind.ObjectShim => { _ = try out.pushStr("_VR_obj_") },
   }
   try pushSanitizedIdent(&mut out, crateName)
   try out.push('_')
@@ -1818,7 +2020,8 @@ pub fn mangleSymbol(
     s.appendByte(@cast<u8>(kind))
     defId.hashInto(&mut s)
     if (selfTy != NO_TY) {
-      hashTyCanonicalDepth(&mut s, types, traitEnv, interner, selfTy, 0u32)
+      var memo = HashMap<TyId, ContentHash>.new(types.allocRef())
+      hashTyCanonicalDepth(&mut s, &mut memo, types, traitEnv, interner, selfTy, 0u32)
     }
     hashArgsIntoStream(&mut s, types, traitEnv, interner, args)
     const h = s.finish()
@@ -1841,7 +2044,8 @@ fn mangleVtableSymbol(
 ) -> Result<ByteBuf, AllocError> {
   var s = ContentHash.stream()
   s.append("VTABLE_V1")
-  hashTyCanonicalDepth(&mut s, types, traitEnv, interner, concreteTy, 0u32)
+  var memo = HashMap<TyId, ContentHash>.new(types.allocRef())
+  hashTyCanonicalDepth(&mut s, &mut memo, types, traitEnv, interner, concreteTy, 0u32)
   traitDefId.hashInto(&mut s)
   hashArgsIntoStream(&mut s, types, traitEnv, interner, traitArgs)
   const h = s.finish()
@@ -1885,6 +2089,7 @@ fn emptyItemAttr(a: AllocRef, defId: DefId, span: Span) -> ItemAttrMeta {
     .isIgnore = false,
     .ignoreMsg = ByteBuf.new(a),
     .isThreadLocal = false,
+    .isInlineHint = false,
     .isInlineAlways = false,
     .isNoInline = false,
     .isCold = false,
@@ -1893,11 +2098,10 @@ fn emptyItemAttr(a: AllocRef, defId: DefId, span: Span) -> ItemAttrMeta {
     .isStart = false,
     .isLangPanicImpl = false,
     .isTrackCaller = false,
+    .isPromotable = false,
+    .legacyConstArgs = 0u32,
     .isPublic = false,
     .span = span,
-    .sourceFile = ByteBuf.new(a),
-    .startLine = 0u32,
-    .startCol = 0u32,
   }
 }
 
@@ -1952,6 +2156,25 @@ fn extractShouldPanicExpected(tokens: &TokenArena, stream: TokenStream) -> Optio
   return extractAttrEqStrFromSlice(tokens, nodes)
 }
 
+/// The numbers in the parentheses of an attribute, as bits.
+fn extractPositions(tokens: &TokenArena, stream: TokenStream) -> u32 {
+  var bits: u32 = 0
+  const nodes = tokens.streamNodes(stream)
+  for (var i: usize = 0; i < nodes.len; i++) {
+    if (tokens.nodes.asSlice()[@cast<usize>(nodes[i])].kind != TtKind.Delimited) { continue }
+    const ch = tokens.groupChildren(nodes[i])
+    for (var j: usize = 0; j < ch.len; j++) {
+      const cn = tokens.nodes.asSlice()[@cast<usize>(ch[j])]
+      if (cn.kind != TtKind.Leaf) { continue }
+      const tok = tokens.tokens.asSlice()[@cast<usize>(cn.tokenIndex)]
+      if (tok.kind != TokenKind.IntLit) { continue }
+      const txt = tokens.dataSlice(tok.dataStart, tok.dataLen)
+      if (txt.len == 1 && txt[0] >= '0' && txt[0] <= '9') { bits = bits | (1u32 << @cast<u32>(txt[0] - '0')) }
+    }
+  }
+  return bits
+}
+
 fn extractInlineMode(tokens: &TokenArena, interner: &IdentInterner, stream: TokenStream) -> u8 {
   // 0 = default, 1 = always, 2 = never
   const nodes = tokens.streamNodes(stream)
@@ -1980,7 +2203,6 @@ fn collectAttrsForDef(
   isPublic: bool,
   span: Span,
   tokensOpt: Option<&TokenArena>,
-  sourceMapOpt: Option<&SourceMap>,
   interner: &IdentInterner,
   outAttrs: &mut Vec<ItemAttrMeta>,
   attrByDef: &mut HashMap<DefId, u32>,
@@ -1988,17 +2210,6 @@ fn collectAttrsForDef(
   if (!defId.isValid()) { return .Ok(true) }
   var metaInfo = emptyItemAttr(a, defId, span)
   metaInfo.isPublic = isPublic
-
-  if let .Some(sm) = sourceMapOpt {
-    if (span.fileId != NO_FILE_ID) {
-      if let .Some(sf) = sm.file(span.fileId) {
-        try metaInfo.sourceFile.pushBytes(sf.name.asBytes())
-        const lc = sf.lookupLineCol(span.start)
-        metaInfo.startLine = lc.line
-        metaInfo.startCol = lc.col
-      }
-    }
-  }
 
   const aIds = astArena.attrList(attrsRng)
   for (var ai: usize = 0; ai < aIds.len; ai++) {
@@ -2038,6 +2249,10 @@ fn collectAttrsForDef(
       metaInfo.isAllocErrorHandler = true
     } else if (text.eq(nm, "track_caller")) {
       metaInfo.isTrackCaller = true
+    } else if (text.eq(nm, "rustc_promotable")) {
+      metaInfo.isPromotable = true
+    } else if (text.eq(nm, "rustc_legacy_const_generics")) {
+      if let .Some(ta) = tokensOpt { metaInfo.legacyConstArgs = extractPositions(ta, attr.tokens) }
     } else if (text.eq(nm, "export_name")) {
       if let .Some(ta) = tokensOpt {
         if let .Some(en) = extractAttrEqStr(ta, attr.tokens) {
@@ -2057,6 +2272,7 @@ fn collectAttrsForDef(
         const mode = extractInlineMode(ta, interner, attr.tokens)
         if (mode == 1u8) { metaInfo.isInlineAlways = true }
         else if (mode == 2u8) { metaInfo.isNoInline = true }
+        else { metaInfo.isInlineHint = true }
       }
     } else if (text.eq(nm, "lang")) {
       if let .Some(ta) = tokensOpt {
@@ -2080,7 +2296,6 @@ fn collectAllAstAttrs(
   astArena: &ast.AstArena,
   resMap: &ResMap,
   tokensOpt: Option<&TokenArena>,
-  sourceMapOpt: Option<&SourceMap>,
   interner: &IdentInterner,
   outAttrs: &mut Vec<ItemAttrMeta>,
   attrByDef: &mut HashMap<DefId, u32>,
@@ -2095,7 +2310,7 @@ fn collectAllAstAttrs(
       .Fn { .. } | .Static { .. } | .Const { .. } => {
         if (defId.isValid()) {
           _ = try collectAttrsForDef(
-            a, astArena, it.attrs, defId, isPub, it.span, tokensOpt, sourceMapOpt, interner, outAttrs, attrByDef
+            a, astArena, it.attrs, defId, isPub, it.span, tokensOpt, interner, outAttrs, attrByDef
           )
         }
       },
@@ -2107,7 +2322,7 @@ fn collectAllAstAttrs(
           if (!aiDef.isValid()) { continue }
           const ai = &astArena.assocItems.asSlice()[@cast<usize>(aiId)]
           _ = try collectAttrsForDef(
-            a, astArena, ai.attrs, aiDef, ai.vis.kind == ast.VisKind.Public, ai.span, tokensOpt, sourceMapOpt,
+            a, astArena, ai.attrs, aiDef, ai.vis.kind == ast.VisKind.Public, ai.span, tokensOpt,
             interner, outAttrs, attrByDef
           )
         }
@@ -2120,7 +2335,7 @@ fn collectAllAstAttrs(
           if (!aiDef.isValid()) { continue }
           const ai = &astArena.assocItems.asSlice()[@cast<usize>(aiId)]
           _ = try collectAttrsForDef(
-            a, astArena, ai.attrs, aiDef, true, ai.span, tokensOpt, sourceMapOpt, interner, outAttrs, attrByDef
+            a, astArena, ai.attrs, aiDef, true, ai.span, tokensOpt, interner, outAttrs, attrByDef
           )
         }
       },
@@ -2132,7 +2347,7 @@ fn collectAllAstAttrs(
           if (!fiDef.isValid()) { continue }
           const fi = &astArena.foreignItems.asSlice()[@cast<usize>(fiId)]
           _ = try collectAttrsForDef(
-            a, astArena, fi.attrs, fiDef, fi.vis.kind == ast.VisKind.Public, fi.span, tokensOpt, sourceMapOpt,
+            a, astArena, fi.attrs, fiDef, fi.vis.kind == ast.VisKind.Public, fi.span, tokensOpt,
             interner, outAttrs, attrByDef
           )
         }
@@ -2162,6 +2377,7 @@ fn collectExternCrateAttrs(
     am.isTrackCaller = fm.trackCaller
     if (fm.inlineKind == meta.InlineKind.Always) { am.isInlineAlways = true }
     else if (fm.inlineKind == meta.InlineKind.Never) { am.isNoInline = true }
+    else if (fm.inlineKind == meta.InlineKind.Hint) { am.isInlineHint = true }
     if (fm.exportName != NO_SYMBOL) {
       try am.exportName.pushBytes(interner.resolve(fm.exportName))
     }
@@ -2179,6 +2395,16 @@ fn collectExternCrateAttrs(
     try outAttrs.push(am)
     var old = try attrByDef.insert(did, idx)
     _ = &old
+  }
+  const values = extMeta.values.asSlice()
+  for (var i: usize = 0; i < values.len; i++) {
+    if (!values[i].isThreadLocal) { continue }
+    const did = DefId.new(crateNum, values[i].defIdx)
+    var am = emptyItemAttr(a, did, Span.empty())
+    am.isThreadLocal = true
+    var old = try attrByDef.insert(did, @cast<u32>(outAttrs.len()))
+    _ = &old
+    try outAttrs.push(am)
   }
   const lis = extMeta.langItems.asSlice()
   for (var li: usize = 0; li < lis.len; li++) {
@@ -2272,8 +2498,9 @@ impl MonoCrate {
     if (inst.bodyId == NO_BODY) {
       return .None
     }
-    if (inst.kind == MonoItemKind.CloneShim) {
-      return .Some(&self.cloneBodies.asSlice()[@cast<usize>(inst.bodyId)])
+    if (inst.kind == MonoItemKind.CloneShim || inst.kind == MonoItemKind.CtorShim || inst.kind == MonoItemKind.CallableShim
+      || inst.kind == MonoItemKind.ObjectShim) {
+      return .Some(&self.shimBodies.asSlice()[@cast<usize>(inst.bodyId)])
     }
     return Self.sourceBody(localMir, externMir, inst)
   }
@@ -2432,7 +2659,11 @@ pub fn ensureTraitCallSelfArg(
   }
   const expectedWithSelf = 1usize + traitExplicitCnt + fnOwnCnt
   const curGa = types.genericArgsSlice(effArgs)
-  if (curGa.len >= expectedWithSelf) {
+  var curCount: usize = 0
+  for (var i: usize = 0; i < curGa.len; i++) {
+    if (curGa[i].kind != GenericArgKind.RegionArg) { curCount += 1usize }
+  }
+  if (curCount >= expectedWithSelf) {
     return .Ok(effArgs)
   }
 
@@ -2481,7 +2712,7 @@ pub fn ensureTraitCallSelfArg(
 
 /// Generic arguments of impl `imp` that make it apply to `selfTy` with trait arguments
 /// `tArgs`, once `infer` has proven the trait for them (region-erased).
-fn selectedImplArgs(
+pub fn selectedImplArgs(
   a: AllocRef,
   imp: &ImplInfo,
   selfTy: TyId,
@@ -2493,7 +2724,11 @@ fn selectedImplArgs(
 ) -> Result<GenericArgs, AllocError> {
   var implFresh = try freshImplArgs(a, infer, types, &imp.generics)
   const instSelf = try substTy(a, types, imp.selfTy, implFresh)
-  _ = try infer.unify(types, instSelf, selfTy)
+  if (tyHasProjection(types, instSelf)) {
+    if let .Some(args) = try traitSolver.matchImplHeader(traitEnv, types, infer, 0u32, imp, selfTy, tArgs, 0u32) { implFresh = args }
+  } else {
+    _ = try infer.unify(types, instSelf, selfTy)
+  }
   const instTArgs = try substGenericArgs(a, types, imp.traitArgs, implFresh)
   const iTCopy = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(instTArgs))
   const qTCopy = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(tArgs))
@@ -2569,7 +2804,7 @@ fn selectedImplArgs(
 }
 
 /// The trait declaring associated constant `defId` and the constant's name, if `defId` is one.
-fn findTraitConstDecl(traitEnv: &TraitEnv, defId: DefId) -> Option<TraitMethodDecl> {
+pub fn findTraitConstDecl(traitEnv: &TraitEnv, defId: DefId) -> Option<TraitMethodDecl> {
   const trs = traitEnv.traits.asSlice()
   for (var ti: usize = 0; ti < trs.len; ti++) {
     const ais = trs[ti].assocItems.asSlice()
@@ -2580,15 +2815,6 @@ fn findTraitConstDecl(traitEnv: &TraitEnv, defId: DefId) -> Option<TraitMethodDe
     }
   }
   return .None
-}
-
-/// Whether a failed evaluation is an error of the program (rustc's E0080) rather than a form
-/// the evaluator does not model.
-fn isProgramConstEvalError(kind: ce.ConstEvalErrKind) -> bool {
-  return kind == ce.ConstEvalErrKind.Overflow || kind == ce.ConstEvalErrKind.DivByZero
-    || kind == ce.ConstEvalErrKind.OutOfBounds || kind == ce.ConstEvalErrKind.AssertionFailed
-    || kind == ce.ConstEvalErrKind.Panic || kind == ce.ConstEvalErrKind.NullDeref
-    || kind == ce.ConstEvalErrKind.DanglingPointer || kind == ce.ConstEvalErrKind.UninitRead
 }
 
 /// Evaluates associated constant `defId` for the generic arguments `args` into the instance
@@ -2718,17 +2944,72 @@ fn ensureInstConst(
   return .Ok(.None)
 }
 
+/// Whether evaluating `defId`, an associated constant of this crate, failed: only its uses report that.
+fn hasNoConstValue(typeck: &CrateTypeckResult, defId: DefId) -> bool {
+  if (defId.krate != 0u32 || typeck.constValues.contains(&defId.index)) { return false }
+  return match typeck.traitEnv.getValue(defId) { .Some(vi) => vi.isAssoc, .None => false }
+}
+
+/// A constant that a body names, and its generic arguments there.
+pub struct ConstUse {
+  pub defId: DefId,
+  pub args: GenericArgs,
+}
+
+fn pushConstUse(op: &Operand, out: &mut Vec<ConstUse>) -> Result<bool, AllocError> {
+  if let .Constant(mc) = op {
+    if (mc.val.kind == ConstValKind.Unevaluated && mc.defId.isValid() && !mc.genericArgs.isEmpty()) {
+      try out.push(ConstUse { .defId = mc.defId, .args = mc.genericArgs })
+    }
+  }
+  return .Ok(true)
+}
+
+/// Adds the constants with generic arguments that `blocks` of `body` name to `out`.
+pub fn collectConstUses(body: &MirBody, blocks: &[BasicBlock], out: &mut Vec<ConstUse>) -> Result<bool, AllocError> {
+  for (var b: usize = 0; b < blocks.len; b++) {
+    const stmts = blocks[b].statements.asSlice()
+    for (var i: usize = 0; i < stmts.len; i++) {
+      if let .Assign { rvalue, .. } = &stmts[i].kind {
+        match rvalue {
+          .Use(op) => { _ = try pushConstUse(op, out) },
+          .Repeat { operand, .. } => { _ = try pushConstUse(operand, out) },
+          .Cast { operand, .. } => { _ = try pushConstUse(operand, out) },
+          .UnaryOp { operand, .. } => { _ = try pushConstUse(operand, out) },
+          .BinaryOp { lhs, rhs, .. } => {
+            _ = try pushConstUse(lhs, out)
+            _ = try pushConstUse(rhs, out)
+          },
+          .Aggregate { opsStart, opsLen, .. } => {
+            const ops = body.rvalueOperands(*opsStart, *opsLen)
+            for (var k: usize = 0; k < ops.len; k++) { _ = try pushConstUse(&ops[k], out) }
+          },
+          _ => {},
+        }
+      }
+    }
+    match &blocks[b].terminator.kind {
+      .SwitchInt { discr, .. } => { _ = try pushConstUse(discr, out) },
+      .Call { args, .. } => {
+        for (var k: usize = 0; k < args.len(); k++) { _ = try pushConstUse(&args.asSlice()[k], out) }
+      },
+      _ => {},
+    }
+  }
+  return .Ok(true)
+}
+
 /// Pushes the resolutions in `rs` that name an associated constant evaluated per instance.
 fn collectGenericConstRefs<K>(
   uses: &mut Vec<NodeResolution>,
   rs: &HashMap<K, NodeResolution>,
-  constInterp: &ce.ConstInterp,
+  typeck: &CrateTypeckResult,
 ) -> Result<bool, AllocError> {
   for (var i: usize = 0; i < rs.slotCount(); i++) {
     if (!rs.slotOccupied(i)) { continue }
     const nr = *rs.slotVal(i)
     if ((nr.kind == NodeResolutionKind.Const || nr.kind == NodeResolutionKind.AssocConst) && nr.defId.isValid()
-      && (!nr.genericArgs.isEmpty() || constInterp.isGenericAssocConst(nr.defId))) {
+      && (!nr.genericArgs.isEmpty() || typeck.constInterp.isGenericAssocConst(nr.defId) || hasNoConstValue(typeck, nr.defId))) {
       try uses.push(nr)
     }
   }
@@ -2741,6 +3022,7 @@ fn needsExternConstItems(mono: &MonoCrate, typeck: &CrateTypeckResult) -> bool {
   if (!typeck.externCtfePending) { return false }
   const uses = mono.externConstUses.asSlice()
   for (var ui: usize = 0; ui < uses.len; ui++) {
+    if (uses[ui].isInline) { continue }
     if let .Some(vi) = typeck.traitEnv.getValue(uses[ui].defId) {
       if (vi.hasConstVal) { continue }
     }
@@ -2752,10 +3034,64 @@ fn needsExternConstItems(mono: &MonoCrate, typeck: &CrateTypeckResult) -> bool {
   return false
 }
 
+/// Evaluates constants from their MIR (see `rust.const_mir`, which imports this module).
+pub interface ConstBodyEval {
+  /// Evaluates constant `defId` for the generic arguments `args`, records its value in
+  /// `typeck.constInterp`, and reports its errors, at `span` when they have no place of their own.
+  fn evalInstance(
+    self: &mut Self,
+    a: AllocRef,
+    options: &RustOptions,
+    index: &MonoCrate,
+    mir: &MirCrate,
+    lazyExts: &mut [LazyExternalMir],
+    externMeta: &[&CrateMetadata],
+    sourceMapOpt: Option<&SourceMap>,
+    interner: &IdentInterner,
+    typeck: &mut CrateTypeckResult,
+    defId: DefId,
+    args: GenericArgs,
+    span: Span,
+    diags: &mut DiagBag,
+  ) -> Result<ConstOutcome, AllocError>
+}
+
+/// Evaluates nothing: for crates whose constants typeck already evaluated.
+struct NoConstEval {
+  _unused: u8,
+}
+
+impl ConstBodyEval for NoConstEval {
+  fn evalInstance(
+    self: &mut Self,
+    a: AllocRef,
+    options: &RustOptions,
+    index: &MonoCrate,
+    mir: &MirCrate,
+    lazyExts: &mut [LazyExternalMir],
+    externMeta: &[&CrateMetadata],
+    sourceMapOpt: Option<&SourceMap>,
+    interner: &IdentInterner,
+    typeck: &mut CrateTypeckResult,
+    defId: DefId,
+    args: GenericArgs,
+    span: Span,
+    diags: &mut DiagBag,
+  ) -> Result<ConstOutcome, AllocError> {
+    return .Ok(ConstOutcome.Unsupported)
+  }
+}
+
 /// Evaluates constant `defId` for `args`, and reports its first evaluation error (once per
 /// constant, in `reported`).
 fn ensureGenericConstUse(
   a: AllocRef,
+  options: &RustOptions,
+  mono: &MonoCrate,
+  mir: &MirCrate,
+  lazyExts: &mut [LazyExternalMir],
+  externMeta: &[&CrateMetadata],
+  constEval: &mut dyn ConstBodyEval,
   astA: &ast.AstArena,
   tokensOpt: Option<&TokenArena>,
   sourceMapOpt: Option<&SourceMap>,
@@ -2763,14 +3099,20 @@ fn ensureGenericConstUse(
   typeck: &mut CrateTypeckResult,
   defId: DefId,
   args: GenericArgs,
+  span: Span,
   reported: &mut Vec<DefId>,
   diags: &mut DiagBag,
 ) -> Result<bool, AllocError> {
+  if let .Some(_) = typeck.constInterp.lookupInstConst(defId, args) { return .Ok(true) }
+  const out = try constEval.evalInstance(
+    a, options, mono, mir, lazyExts, externMeta, sourceMapOpt, interner, typeck, defId, args, span, diags
+  )
+  if (out != ConstOutcome.Unsupported) { return .Ok(true) }
   var scratch = DiagBag.new(a)
   if let .Some(e) = try ensureInstConst(
     a, astA, tokensOpt, sourceMapOpt, interner, typeck, defId, args, Span.empty(), 0u32, &mut scratch
   ) {
-    if (isProgramConstEvalError(e.kind)) {
+    if (ce.isProgramError(e.kind)) {
       for (var ri: usize = 0; ri < reported.len(); ri++) {
         if (reported.asSlice()[ri].equals(defId)) { return .Ok(true) }
       }
@@ -2781,14 +3123,29 @@ fn ensureGenericConstUse(
   return .Ok(true)
 }
 
+/// Whether the metadata of another crate keeps the bytes of its constant `defId`: a value with
+/// pointers has none.
+fn hasConstObject(lazyExts: &[LazyExternalMir], defId: DefId) -> bool {
+  if (@cast<usize>(defId.krate) > lazyExts.len) { return false }
+  const objs = lazyExts[@cast<usize>(defId.krate) - 1usize].decodedMir.constObjects.asSlice()
+  for (var i: usize = 0; i < objs.len; i++) {
+    if (objs[i].defId.equals(defId)) { return true }
+  }
+  return false
+}
+
 /// Evaluates, for the generic arguments of each instance that uses them, the associated
 /// constants of generic impls and traits (`typeck` evaluates the others), and reports their
 /// evaluation errors like rustc's post-monomorphization errors.
 fn evalGenericConstUses(
   a: AllocRef,
+  options: &RustOptions,
   mono: &MonoCrate,
   mir: &MirCrate,
   externMir: &[&MirCrate],
+  lazyExts: &mut [LazyExternalMir],
+  externMeta: &[&CrateMetadata],
+  constEval: &mut dyn ConstBodyEval,
   astA: &ast.AstArena,
   tokensOpt: Option<&TokenArena>,
   sourceMapOpt: Option<&SourceMap>,
@@ -2800,8 +3157,14 @@ fn evalGenericConstUses(
   const extUses = mono.externConstUses.asSlice()
   for (var ui: usize = 0; ui < extUses.len; ui++) {
     const u = extUses[ui]
-    if (!typeck.constInterp.isGenericAssocConst(u.defId)) { continue }
-    try ensureGenericConstUse(a, astA, tokensOpt, sourceMapOpt, interner, typeck, u.defId, u.args, &mut reported, diags)
+    if (!u.isInline && !u.args.isEmpty() && !hasNoConstValue(typeck, u.defId) && !typeck.constInterp.isGenericAssocConst(u.defId)
+      && Type.isVariant(&findTraitConstDecl(&typeck.traitEnv, u.defId), .None)) {
+      continue
+    }
+    try ensureGenericConstUse(
+      a, options, mono, mir, lazyExts, externMeta, constEval, astA, tokensOpt, sourceMapOpt, interner, typeck, u.defId, u.args, Span.empty(),
+      &mut reported, diags
+    )
   }
   const insts = mono.instances.asSlice()
   for (var ii: usize = 0; ii < insts.len; ii++) {
@@ -2816,21 +3179,115 @@ fn evalGenericConstUses(
     var uses = Vec<NodeResolution>.new(a)
     if (inst.defId.krate == 0u32) {
       if let .Some(fr) = typeck.fnResults.get(&inst.defId.index) {
-        try collectGenericConstRefs(&mut uses, &fr.nodeResolutions, &typeck.constInterp)
-        try collectGenericConstRefs(&mut uses, &fr.patResolutions, &typeck.constInterp)
+        try collectGenericConstRefs(&mut uses, &fr.nodeResolutions, typeck)
+        try collectGenericConstRefs(&mut uses, &fr.patResolutions, typeck)
+      }
+      if (inst.defId.index >= 0x60000000u32) {
+        // A closure in a constant: no instance of a function covers what it names.
+        var named = Vec<ConstUse>.new(a)
+        _ = try collectConstUses(body, body.basicBlocks.asSlice(), &mut named)
+        _ = try collectConstUses(body, body.deadBlocks.asSlice(), &mut named)
+        for (var k: usize = 0; k < named.len(); k++) {
+          var nr = NodeResolution.empty()
+          nr.kind = NodeResolutionKind.AssocConst
+          nr.defId = named.asSlice()[k].defId
+          nr.genericArgs = named.asSlice()[k].args
+          try uses.push(nr)
+        }
       }
     }
     for (var ui: usize = 0; ui < uses.len(); ui++) {
       const mc = uses.asSlice()[ui]
       const cArgs = try instantiateErasedArgs(a, &mut typeck.types, &typeck.traitEnv, &mut typeck.traitSolver, mc.genericArgs, inst.substArgs)
       if ((typeck.types.argsFlags(cArgs) & TY_FLAG_PARAM) != 0u8) { continue }
-      if (!typeck.constInterp.isGenericAssocConst(mc.defId) && Type.isVariant(&findTraitConstDecl(&typeck.traitEnv, mc.defId), .None)) {
+      if (!hasNoConstValue(typeck, mc.defId) && !typeck.constInterp.isGenericAssocConst(mc.defId) && Type.isVariant(&findTraitConstDecl(&typeck.traitEnv, mc.defId), .None)) {
         continue
       }
-      try ensureGenericConstUse(a, astA, tokensOpt, sourceMapOpt, interner, typeck, mc.defId, cArgs, &mut reported, diags)
+      try ensureGenericConstUse(
+        a, options, mono, mir, lazyExts, externMeta, constEval, astA, tokensOpt, sourceMapOpt, interner, typeck, mc.defId, cArgs, body.span,
+        &mut reported, diags
+      )
     }
   }
   return .Ok(true)
+}
+
+fn findTraitMethodByName(traitEnv: &TraitEnv, interner: &IdentInterner, traitDefId: DefId, methodName: str) -> DefId
+
+pub struct MethodCall {
+  pub method: DefId,
+  pub args: GenericArgs,
+}
+
+/// `&F` and `&mut F` implement the `Fn` traits by calling `F` through its `call` or `call_mut`:
+/// that call for a method of these traits whose `Self` is a reference. Its receiver is the
+/// innermost reference of the original one.
+pub fn fnCallOfReferent(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  interner: &IdentInterner,
+  method: DefId,
+  args: GenericArgs,
+) -> Result<Option<MethodCall>, AllocError> {
+  const ga = types.genericArgsSlice(args)
+  if (ga.len == 0usize || ga[0].kind != GenericArgKind.TypeArg || ga[0].ty == NO_TY || types.node(ga[0].ty).kind != TyKind.Ref) {
+    return .Ok(.None)
+  }
+  const decl = match findTraitMethodDecl(traitEnv, method) {
+    .Some(d) => d,
+    .None => { return .Ok(.None) },
+  }
+  const wk = &traitEnv.wellKnown
+  const isAsync = wk.classify(decl.traitDefId).isAsyncFnTrait()
+  if (!isAsync && !wk.classify(decl.traitDefId).isFnTrait()) { return .Ok(.None) }
+  var callee = ga[0].ty
+  var shared = false
+  while (types.node(callee).kind == TyKind.Ref) {
+    if (types.node(callee).mutability == Mutability.Not) { shared = true }
+    callee = types.node(callee).inner
+  }
+  const target = shared
+    ? findTraitMethodByName(traitEnv, interner, isAsync ? wk.traitAsyncFn : wk.traitFn, isAsync ? "async_call" : "call")
+  : findTraitMethodByName(traitEnv, interner, isAsync ? wk.traitAsyncFnMut : wk.traitFnMut, isAsync ? "async_call_mut" : "call_mut")
+  if (!target.isValid()) { return .Ok(.None) }
+  var list = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(args))
+  list.asMutSlice()[0] = GenericArg.ofType(callee)
+  return .Ok(.Some(MethodCall { .method = target, .args = try types.internGenericArgs(list.asSlice()) }))
+}
+
+/// `ty` without the outer references of `&&F`, down to one reference: calls look through them.
+pub fn peelToOneRef(types: &TypeArena, ty: TyId) -> TyId
+
+/// How the function item type of `defId` is instantiated: a constructor has no body of its own.
+pub fn fnItemKind(traitEnv: &TraitEnv, defId: DefId) -> MonoItemKind {
+  if let .Some(_) = traitEnv.getFn(defId) { return MonoItemKind.Fn }
+  if let .Some(_) = traitEnv.getCtor(defId) { return MonoItemKind.CtorShim }
+  return MonoItemKind.Fn
+}
+
+pub fn resolveFnValue(
+  a: AllocRef,
+  defId: DefId,
+  args: GenericArgs,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  bodyByDef: &HashMap<DefId, BodyLoc>,
+  langPanicImplDef: DefId,
+  interner: &IdentInterner,
+) -> Result<ResolvedCallTarget, AllocError>
+
+/// The function of `alloc` that runs the method of `Fn` trait `tr` of a `Box` of something sized.
+fn boxCallFn(types: &TypeArena, traitEnv: &TraitEnv, tr: DefId, selfTy: TyId) -> DefId {
+  const wk = &traitEnv.wellKnown
+  const n = types.node(selfTy)
+  const ga = types.genericArgsSlice(n.args)
+  if (n.kind != TyKind.Adt || !n.defId.equals(wk.tyBox) || ga.len == 0usize || ga[0].kind != GenericArgKind.TypeArg
+    || types.node(ga[0].ty).kind == TyKind.Dynamic) { return DefId.invalid() }
+  if (tr.equals(wk.traitFnOnce)) { return wk.fnBoxCallOnce }
+  if (tr.equals(wk.traitFnMut)) { return wk.fnBoxCallMut }
+  return tr.equals(wk.traitFn) ? wk.fnBoxCall : DefId.invalid()
 }
 
 /// Resolves a call `(calleeDefId, erasedArgs)` through trait dispatch / closures / fn items
@@ -2846,6 +3303,9 @@ pub fn resolveConcreteCall(
   langPanicImplDef: DefId,
   interner: &IdentInterner,
 ) -> Result<ResolvedCallTarget, AllocError> {
+  if let .Some(c) = try fnCallOfReferent(a, types, traitEnv, interner, calleeDefId, erasedArgs) {
+    return resolveConcreteCall(a, c.method, c.args, types, traitEnv, traitSolver, bodyByDef, langPanicImplDef, interner)
+  }
   // 1. Check if `calleeDefId` is a trait method declaration that needs concrete impl lookup.
   if let .Some(tmd) = findTraitMethodDecl(traitEnv, calleeDefId) {
     const gaCopy = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(erasedArgs))
@@ -2853,10 +3313,16 @@ pub fn resolveConcreteCall(
     if (ga.len >= 1usize && ga[0].kind == GenericArgKind.TypeArg) {
       const selfTy = ga[0].ty
       var traitArgCount: usize = 0usize
+      var traitRegionCount: u32 = 0u32
       if let .Some(tr) = traitEnv.getTrait(tmd.traitDefId) {
         traitArgCount = @cast<usize>(tr.generics.explicitTypeAndConstCount)
+        traitRegionCount = tr.generics.lifetimeCount
       }
-      const tEnd = (1usize + traitArgCount <= ga.len) ? (1usize + traitArgCount) : ga.len
+      var tEnd = (1usize + traitArgCount <= ga.len) ? (1usize + traitArgCount) : ga.len
+      // The arguments of a trait object end with the trait's lifetimes; those of a call lack them.
+      for (var ri: u32 = 0; ri < traitRegionCount && tEnd < ga.len && ga[tEnd].kind == GenericArgKind.RegionArg; ri++) {
+        tEnd += 1usize
+      }
       const tArgs = (tEnd > 1usize)
       ? try types.internGenericArgs(ga[1usize..tEnd])
       : GenericArgs.empty()
@@ -2868,6 +3334,15 @@ pub fn resolveConcreteCall(
       var infer = InferTable.new(a)
       const sol = try traitSolver.solveTrait(traitEnv, types, &mut infer, 0u32, tmd.traitDefId, selfTy, tArgs)
       if (sol.isProven()) {
+        const boxCall = boxCallFn(types, traitEnv, tmd.traitDefId, selfTy)
+        if (boxCall.isValid()) {
+          var list = try Vec<GenericArg>.fromSlice(a, ga)
+          list.asMutSlice()[0] = types.genericArgsSlice(types.node(selfTy).args)[0]
+          const la = try types.internGenericArgs(list.asSlice())
+          return .Ok(ResolvedCallTarget {
+            .kind = MonoItemKind.Fn, .defId = boxCall, .args = try eraseRegionsInArgs(a, types, la), .selfTy = NO_TY,
+          })
+        }
         if (sol.sourceKind == ImplSourceKind.UserImpl && sol.implId != NO_TRAIT_IDX) {
           if let .Some(imp) = traitEnv.getImpl(sol.implId) {
             const erasedImpl = try selectedImplArgs(a, imp, selfTy, tArgs, &mut infer, types, traitEnv, traitSolver)
@@ -2917,6 +3392,16 @@ pub fn resolveConcreteCall(
             peelD += 1u32
           }
           const sn = *types.node(peeledSelf)
+          const wk = &traitEnv.wellKnown
+          if (sn.kind == TyKind.Closure && (tmd.traitDefId.equals(wk.traitFnOnce) || tmd.traitDefId.equals(wk.traitAsyncFnOnce))
+            && closureLends(types.genericArgsSlice(sn.args))) {
+            return .Ok(ResolvedCallTarget {
+              .kind = MonoItemKind.Fn,
+              .defId = wk.fnAsyncLendOnce,
+              .args = try eraseRegionsInArgs(a, types, erasedArgs),
+              .selfTy = NO_TY,
+            })
+          }
           if (sn.kind == TyKind.Closure) {
             return .Ok(ResolvedCallTarget {
               .kind = MonoItemKind.Fn,
@@ -2945,8 +3430,15 @@ pub fn resolveConcreteCall(
           }
           const sn = *types.node(peeledSelf)
           if (sn.kind == TyKind.FnDef) {
+            const itemKind = fnItemKind(traitEnv, sn.defId)
+            if (itemKind == MonoItemKind.Fn) {
+              const itemArgs = try eraseRegionsInArgs(a, types, sn.args)
+              return resolveFnValue(
+                a, sn.defId, itemArgs, types, traitEnv, traitSolver, bodyByDef, langPanicImplDef, interner
+              )
+            }
             return .Ok(ResolvedCallTarget {
-              .kind = MonoItemKind.Fn,
+              .kind = itemKind,
               .defId = sn.defId,
               .args = try eraseRegionsInArgs(a, types, sn.args),
               .selfTy = NO_TY,
@@ -2990,11 +3482,33 @@ pub fn resolveConcreteCall(
   }
 
   return .Ok(ResolvedCallTarget {
-    .kind = MonoItemKind.Fn,
+    .kind = fnItemKind(traitEnv, calleeDefId),
     .defId = calleeDefId,
     .args = erasedArgs,
     .selfTy = NO_TY,
   })
+}
+
+/// Like [`resolveConcreteCall`], for a function value: a method of an object type needs a function
+/// that does the vtable call.
+pub fn resolveFnValue(
+  a: AllocRef,
+  defId: DefId,
+  args: GenericArgs,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  bodyByDef: &HashMap<DefId, BodyLoc>,
+  langPanicImplDef: DefId,
+  interner: &IdentInterner,
+) -> Result<ResolvedCallTarget, AllocError> {
+  var r = try resolveConcreteCall(a, defId, args, types, traitEnv, traitSolver, bodyByDef, langPanicImplDef, interner)
+  if (r.kind != MonoItemKind.Fn || !r.defId.equals(defId) || Type.isVariant(&findTraitMethodDecl(traitEnv, defId), .None)) { return .Ok(r) }
+  const ga = types.genericArgsSlice(r.args)
+  if (ga.len > 0usize && ga[0].kind == GenericArgKind.TypeArg && types.node(ga[0].ty).kind == TyKind.Dynamic) {
+    r.kind = MonoItemKind.ObjectShim
+  }
+  return .Ok(r)
 }
 
 pub struct CallableTarget {
@@ -3030,6 +3544,7 @@ fn unwrapSmartPointeeTy(
 pub fn resolveCallableReceiverTarget(
   a: AllocRef,
   rawFuncTy: TyId,
+  consumes: bool,
   argTys: &[TyId],
   types: &mut TypeArena,
   traitEnv: &TraitEnv,
@@ -3041,13 +3556,15 @@ pub fn resolveCallableReceiverTarget(
   if (rawFuncTy == NO_TY) {
     return .Ok(.None)
   }
-  const fnN = *types.node(rawFuncTy)
-  if (fnN.kind == TyKind.Closure || fnN.kind == TyKind.FnDef || fnN.kind == TyKind.FnPtr || fnN.kind == TyKind.Dynamic) {
+  const funcTy = peelToOneRef(types, rawFuncTy)
+  const fnN = *types.node(funcTy)
+  const isBody = fnN.kind == TyKind.Closure && !closureLends(types.genericArgsSlice(fnN.args))
+  if (isBody || fnN.kind == TyKind.FnDef || fnN.kind == TyKind.FnPtr || fnN.kind == TyKind.Dynamic) {
     return .Ok(.None)
   }
   var isRef = false
   var isMutRef = false
-  var recvTy = rawFuncTy
+  var recvTy = funcTy
   if (fnN.kind == TyKind.Ref && fnN.inner != NO_TY) {
     const innKind = types.node(fnN.inner).kind
     if (innKind == TyKind.Closure || innKind == TyKind.Dynamic) {
@@ -3058,12 +3575,7 @@ pub fn resolveCallableReceiverTarget(
     recvTy = fnN.inner
   }
   const deepPointee = try unwrapSmartPointeeTy(a, types, traitEnv, recvTy)
-  if (deepPointee != NO_TY) {
-    const dk = types.node(deepPointee).kind
-    if (dk == TyKind.Dynamic || dk == TyKind.Closure) {
-      return .Ok(.None)
-    }
-  }
+  if (deepPointee != NO_TY && types.node(deepPointee).kind == TyKind.Dynamic) { return .Ok(.None) }
 
   const tupTy = try types.mkTuple(argTys)
   const wk = &traitEnv.wellKnown
@@ -3086,15 +3598,18 @@ pub fn resolveCallableReceiverTarget(
       candCount = 1usize
     }
   } else {
-    candTraits[0] = wk.traitFnOnce
-    candNames[0] = "call_once"
-    candTraits[1] = wk.traitFnMut
-    candNames[1] = "call_mut"
-    candBorrows[1] = true
-    candMuts[1] = true
-    candTraits[2] = wk.traitFn
-    candNames[2] = "call"
-    candBorrows[2] = true
+    // A callee that is not moved is called by reference if it can be.
+    const once: usize = consumes ? 0usize : 2usize
+    const byRef: usize = consumes ? 1usize : 0usize
+    candTraits[once] = wk.traitFnOnce
+    candNames[once] = "call_once"
+    candTraits[byRef] = wk.traitFnMut
+    candNames[byRef] = "call_mut"
+    candBorrows[byRef] = true
+    candMuts[byRef] = true
+    candTraits[byRef + 1usize] = wk.traitFn
+    candNames[byRef + 1usize] = "call"
+    candBorrows[byRef + 1usize] = true
     candCount = 3usize
   }
 
@@ -3202,6 +3717,12 @@ fn normalReachableBlocks(a: AllocRef, body: &MirBody) -> Result<Vec<bool>, Alloc
     }
   }
   return .Ok(reach)
+}
+
+/// Whether arithmetic in `body`, from crate `krate`, is checked for overflow.
+pub fn bodyChecksOverflow(options: &RustOptions, krate: u32, body: &MirBody) -> bool {
+  if (krate != 0u32 && !body.inheritsOverflowChecks) { return body.checksOverflow }
+  return options.checksOverflow()
 }
 
 fn isOverflowCheckedBinOp(op: BinOp) -> bool {
@@ -3457,6 +3978,55 @@ pub fn implementsTrackCallerDecl(mono: &MonoCrate, traitEnv: &TraitEnv, interner
   return false
 }
 
+/// How many instances of `defId` lead from a root to `parent`, counting `parent`.
+fn depthInSameDef(mono: &MonoCrate, kind: MonoItemKind, defId: DefId, parent: u32) -> u32 {
+  var cur = parent
+  while (cur != NO_MONO_ID) {
+    const p = &mono.instances.asSlice()[@cast<usize>(cur)]
+    if (p.kind == kind && p.defId.equals(defId)) { return p.sameDefDepth + 1u32 }
+    cur = p.parent
+  }
+  return 0
+}
+
+/// An instance whose type arguments mention more types than this ends the compilation, as in rustc:
+/// a function that calls itself with a type that holds its own twice would otherwise double them
+/// long before `recursion_limit`.
+const TYPE_LENGTH_LIMIT: u32 = 0x100000u32
+
+fn capLength(n: u32) -> u32 {
+  return n > TYPE_LENGTH_LIMIT ? TYPE_LENGTH_LIMIT + 1u32 : n
+}
+
+fn argsLength(mono: &mut MonoCrate, types: &TypeArena, args: GenericArgs) -> Result<u32, AllocError>
+
+/// How many types `ty` mentions, counting repeated ones, up to about twice the limit.
+fn typeLength(mono: &mut MonoCrate, types: &TypeArena, ty: TyId) -> Result<u32, AllocError> {
+  if (ty == NO_TY) { return .Ok(0u32) }
+  const at = @cast<usize>(ty)
+  while (mono.tyLengths.len() <= at) { try mono.tyLengths.push(0u32) }
+  const known = mono.tyLengths.asSlice()[at]
+  if (known != 0u32) { return .Ok(known) }
+  const n = *types.node(ty)
+  var len = 1u32 + try typeLength(mono, types, n.inner)
+  const l = types.tyListSlice(n.tyList)
+  for (var i: usize = 0; i < l.len; i++) { len = capLength(len + try typeLength(mono, types, l[i])) }
+  len = capLength(len + try argsLength(mono, types, n.args))
+  const ps = types.predListSlice(n.preds)
+  for (var i: usize = 0; i < ps.len; i++) { len = capLength(len + try argsLength(mono, types, ps[i].args)) }
+  mono.tyLengths.asMutSlice()[at] = len
+  return .Ok(len)
+}
+
+fn argsLength(mono: &mut MonoCrate, types: &TypeArena, args: GenericArgs) -> Result<u32, AllocError> {
+  var len = 0u32
+  const ga = types.genericArgsSlice(args)
+  for (var i: usize = 0; i < ga.len; i++) {
+    if (ga[i].kind == GenericArgKind.TypeArg) { len = capLength(len + try typeLength(mono, types, ga[i].ty)) }
+  }
+  return .Ok(len)
+}
+
 fn enqueueInstance(
   a: AllocRef,
   mono: &mut MonoCrate,
@@ -3486,10 +4056,12 @@ fn enqueueInstance(
   // Locate MIR body (if present)
   var bodyId = NO_BODY
   var externCrateIdx = 0u32
+  var hasOwnChecks = false
   if (kind == MonoItemKind.Fn) {
     if let .Some(loc) = mono.bodyByDef.get(&defId) {
       bodyId = loc.bodyId
       externCrateIdx = loc.externCrateIdx
+      hasOwnChecks = loc.inheritsOverflowChecks && !options.checksOverflow()
     }
   }
 
@@ -3507,6 +4079,12 @@ fn enqueueInstance(
   } else if (kind == MonoItemKind.ClosureOnceShim) {
     rawName = "closure_once_shim"
     abi = Abi.Rust
+  } else if (kind == MonoItemKind.CtorShim) {
+    rawName = "ctor_shim"
+  } else if (kind == MonoItemKind.CallableShim) {
+    rawName = "call_shim"
+  } else if (kind == MonoItemKind.ObjectShim) {
+    rawName = "object_shim"
   } else if let .Some(fsig) = traitEnv.getFn(defId) {
     abi = fsig.abi
     isIntrinsic = fsig.abi == Abi.RustIntrinsic
@@ -3519,6 +4097,8 @@ fn enqueueInstance(
   }
 
   var isNoMangle = false
+  var isInlineHint = kind == MonoItemKind.CloneShim || kind == MonoItemKind.CtorShim || kind == MonoItemKind.CallableShim
+    || kind == MonoItemKind.ObjectShim || (kind == MonoItemKind.Fn && defId.isValid() && defId.index >= 0x60000000u32)
   var isInlineAlways = false
   var isNoInline = false
   var isCold = false
@@ -3532,6 +4112,7 @@ fn enqueueInstance(
 
   if let .Some(am) = mono.lookupAttr(defId) {
     isNoMangle = am.noMangle
+    isInlineHint = isInlineHint || am.isInlineHint
     isInlineAlways = am.isInlineAlways
     isNoInline = am.isNoInline
     isCold = am.isCold
@@ -3584,6 +4165,8 @@ fn enqueueInstance(
       traitEnv,
       interner
     )
+    // Crates without overflow checks do not share these functions with those that have them.
+    if (hasOwnChecks) { try symbol.pushStr("$unchecked") }
   }
 
   var s = ContentHash.stream()
@@ -3592,7 +4175,8 @@ fn enqueueInstance(
   defId.hashInto(&mut s)
   hashArgsIntoStream(&mut s, types, traitEnv, interner, args)
   if (selfTy != NO_TY) {
-    hashTyCanonicalDepth(&mut s, types, traitEnv, interner, selfTy, 0u32)
+    var memo = HashMap<TyId, ContentHash>.new(types.allocRef())
+    hashTyCanonicalDepth(&mut s, &mut memo, types, traitEnv, interner, selfTy, 0u32)
   }
 
   const isClosureDef = (kind == MonoItemKind.Fn || kind == MonoItemKind.ClosureFnPtrShim || kind == MonoItemKind.ClosureOnceShim)
@@ -3606,11 +4190,22 @@ fn enqueueInstance(
       initSubstArgs = try types.internGenericArgs(clCopy.asSlice()[capEnd..clCopy.len()])
     }
   }
-  if (kind == MonoItemKind.Fn && mono.coroutineBodyDefs.contains(&defId)) {
+  if (kind == MonoItemKind.Fn && (mono.coroutineBodyDefs.contains(&defId)
+    || (defId.krate != 0u32
+    && traitEnv.externCoroutines.contains(&DefId.new(defId.krate, defId.index & ~COROUTINE_DROP_DEF_FLAG))))) {
     const caCopy = try Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(args))
     if (caCopy.len() > 2usize) {
       initSubstArgs = try types.internGenericArgs(caCopy.asSlice()[2usize..caCopy.len()])
     }
+  }
+  const parent = mono.curInstance
+  const sameDefDepth = depthInSameDef(mono, kind, defId, parent)
+  // Drop glue nests in ordinary types: rustc allows it four times the depth.
+  const depthLimit = (kind == MonoItemKind.DropGlue) ? mono.recursionLimit * 4u32 : mono.recursionLimit
+  const tooLong = mono.tooDeepInstance == NO_MONO_ID && sameDefDepth > 8u32 && (try argsLength(mono, types, args)) > TYPE_LENGTH_LIMIT
+  if ((sameDefDepth > depthLimit || tooLong) && mono.tooDeepInstance == NO_MONO_ID) {
+    mono.tooDeepInstance = id
+    mono.tooDeepSpan = mono.curSpan
   }
   try mono.instances.push(MonoInstance {
     .id = id,
@@ -3627,6 +4222,7 @@ fn enqueueInstance(
     .isForeign = isForeign,
     .isIntrinsic = isIntrinsic,
     .isNoMangle = isNoMangle,
+    .isInlineHint = isInlineHint,
     .isInlineAlways = isInlineAlways,
     .isNoInline = isNoInline,
     .isCold = isCold,
@@ -3641,6 +4237,8 @@ fn enqueueInstance(
     .frameCallees = Vec<u32>.new(a),
     .mayUnwind = true,
     .needsUnwindFrame = true,
+    .parent = parent,
+    .sameDefDepth = sameDefDepth,
   })
   return .Ok(id)
 }
@@ -3648,7 +4246,7 @@ fn enqueueInstance(
 /// Whether closure type `ty` is called through a reference to it (an `Fn` or `FnMut` closure).
 fn closureBorrowsSelf(types: &TypeArena, ty: TyId) -> bool {
   const ga = types.genericArgsSlice(types.node(ty).args)
-  return ga.len >= 2usize && ga[1].kind == GenericArgKind.ConstArg && ga[1].constVal.lo < 2u64
+  return ga.len >= 2usize && ga[1].kind == GenericArgKind.ConstArg && ga[1].constVal.lo < 2u64 && !closureLends(ga)
 }
 
 fn enqueueDropGlue(
@@ -3699,7 +4297,8 @@ fn enqueueVtable(
   interner: &IdentInterner,
   options: &RustOptions,
 ) -> Result<u32, AllocError> {
-  if (!traitDefId.isValid() || rawConcreteTy == NO_TY) {
+  // An invalid `traitDefId` stands for an object type with auto traits alone.
+  if (rawConcreteTy == NO_TY || types.node(rawConcreteTy).kind == TyKind.Dynamic) {
     return .Ok(NO_MONO_ID)
   }
   const concreteTy = try eraseRegionsInTy(a, types, rawConcreteTy)
@@ -3709,8 +4308,8 @@ fn enqueueVtable(
     return .Ok(*existing)
   }
 
-  const vtLayoutId = try traitEnv.computeVtableLayout(types, layouts, traitDefId, traitArgs)
-  const lid = match layouts.layoutOf(types, adts, concreteTy) {
+  const vtLayoutId = try traitEnv.computeVtableLayout(types, traitSolver, layouts, traitDefId, traitArgs)
+  const lid = match ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, concreteTy, 0u32) {
     .Ok(l) => l,
     .Err(_) => 0u32,
   }
@@ -3749,6 +4348,21 @@ fn enqueueVtable(
       mono.langPanicImplDef,
       interner
     )
+    // A closure's body takes the address and the arguments itself; other callables need a shim.
+    const isBody = types.node(concreteTy).kind == TyKind.Closure
+      && !closureLends(types.genericArgsSlice(types.node(concreteTy).args))
+    if (!isBody && !slotTraitArgs.asSlice()[si].isEmpty()) {
+      if let .Some(decl) = findTraitMethodDecl(traitEnv, slotMethodDefs.asSlice()[si]) {
+        const dk = traitEnv.wellKnown.classify(decl.traitDefId)
+        if (dk == BuiltinTraitKind.Fn || dk == BuiltinTraitKind.FnMut || dk == BuiltinTraitKind.FnOnce) {
+          try methodMonoIds.push(try enqueueInstance(
+            a, mono, MonoItemKind.CallableShim, slotMethodDefs.asSlice()[si], slotTraitArgs.asSlice()[si], concreteTy,
+            types, traitEnv, interner, options
+            ))
+          continue
+        }
+      }
+    }
     var skipSlot = !resolved.defId.isValid()
     if (!skipSlot && !mono.bodyByDef.contains(&resolved.defId)) {
       if let .Some(_) = findTraitMethodDecl(traitEnv, resolved.defId) {
@@ -3773,7 +4387,7 @@ fn enqueueVtable(
       var slotId = mId
       // `call_once` through a vtable passes the closure's address: a body that takes the closure
       // by value reads it from there, and one that borrows it drops it after the call.
-      if (resolved.kind == MonoItemKind.Fn && types.node(concreteTy).kind == TyKind.Closure) {
+      if (resolved.kind == MonoItemKind.Fn && isBody) {
         if let .Some(decl) = findTraitMethodDecl(traitEnv, slotMethodDefs.asSlice()[si]) {
           if (decl.traitDefId.equals(traitEnv.wellKnown.traitFnOnce)) {
             slotId = try enqueueInstance(
@@ -3823,11 +4437,20 @@ fn enqueueVtable(
     .symbol = sym,
     .dropGlueMonoId = dropMonoId,
     .methodMonoIds = methodMonoIds,
+    .superVtableIds = Vec<u32>.new(a),
     .size = sz,
     .align = al,
     .cguIdx = 0u32,
     .contentHash = s.finish(),
   })
+  const supers = try traitEnv.vtableSupers(types, traitSolver, layouts, vtLayoutId)
+  for (var i: usize = 0; i < supers.len(); i++) {
+    const sup = supers.asSlice()[i]
+    const id = try enqueueVtable(
+      a, mono, concreteTy, sup.defId, sup.args, types, layouts, adts, traitEnv, traitSolver, interner, options
+    )
+    try mono.vtables.asMutSlice()[@cast<usize>(vtId)].superVtableIds.push(id)
+  }
   return .Ok(vtId)
 }
 
@@ -3888,7 +4511,7 @@ fn enqueueStatic(
     } else {
       try sym.pushBytes(rawName)
     }
-  } else if (linkName.len() > 0 && !isTls && defId.krate != 0u32) {
+  } else if (linkName.len() > 0 && defId.krate != 0u32) {
     try sym.pushBytes(linkName.asBytes())
   } else {
     sym = try mangleStaticSymbol(a, mono.crateName.asBytes(), defId, rawName)
@@ -3899,7 +4522,8 @@ fn enqueueStatic(
   defId.hashInto(&mut s)
   s.appendByte(isTls ? 1u8 : 0u8)
   s.appendByte(isExtern ? 1u8 : 0u8)
-  hashTyCanonicalDepth(&mut s, types, traitEnv, interner, erasedTy, 0u32)
+  var memo = HashMap<TyId, ContentHash>.new(types.allocRef())
+  hashTyCanonicalDepth(&mut s, &mut memo, types, traitEnv, interner, erasedTy, 0u32)
 
   try mono.statics.push(MonoStatic {
     .id = id,
@@ -3984,6 +4608,7 @@ fn unwrapUnsizeTailPair(
   a: AllocRef,
   types: &mut TypeArena,
   traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
   srcPointee: TyId,
   dstPointee: TyId,
 ) -> Result<Option<UnsizePair>, AllocError> {
@@ -4010,8 +4635,8 @@ fn unwrapUnsizeTailPair(
       if let .Some(adt) = traitEnv.getAdt(sn.defId) {
         if (!adt.fields.isEmpty()) {
           const lastFieldTy = adt.fields.asSlice()[adt.fields.len() - 1usize].ty
-          srcP = try substTy(a, types, lastFieldTy, sn.args)
-          dstP = try substTy(a, types, lastFieldTy, dn.args)
+          srcP = try instantiateErasedTy(a, types, traitEnv, traitSolver, lastFieldTy, NO_TY, sn.args)
+          dstP = try instantiateErasedTy(a, types, traitEnv, traitSolver, lastFieldTy, NO_TY, dn.args)
           continue
         }
       }
@@ -4027,12 +4652,13 @@ fn unwrapUnsizePair(
   a: AllocRef,
   types: &mut TypeArena,
   traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
   srcWhole: TyId,
   dstWhole: TyId,
 ) -> Result<Option<UnsizePair>, AllocError> {
   var srcP = try unwrapSmartPointeeTy(a, types, traitEnv, srcWhole)
   var dstP = try unwrapSmartPointeeTy(a, types, traitEnv, dstWhole)
-  return unwrapUnsizeTailPair(a, types, traitEnv, srcP, dstP)
+  return unwrapUnsizeTailPair(a, types, traitEnv, traitSolver, srcP, dstP)
 }
 
 /// Unwraps `Rvalue.Ref`/`Rvalue.RawPtr` unsizing (`&srcPlace` -> `&Dst` / `*const Dst` / `*mut Dst`),
@@ -4041,6 +4667,7 @@ fn unwrapAddrOfUnsizePair(
   a: AllocRef,
   types: &mut TypeArena,
   traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
   srcPlaceTy: TyId,
   dstPtrTy: TyId,
 ) -> Result<Option<UnsizePair>, AllocError> {
@@ -4051,7 +4678,7 @@ fn unwrapAddrOfUnsizePair(
   if (dn.kind != TyKind.Ref && dn.kind != TyKind.RawPtr) {
     return .Ok(.None)
   }
-  return unwrapUnsizeTailPair(a, types, traitEnv, srcPlaceTy, dn.inner)
+  return unwrapUnsizeTailPair(a, types, traitEnv, traitSolver, srcPlaceTy, dn.inner)
 }
 
 fn enqueueVtableForUnsizePair(
@@ -4070,24 +4697,61 @@ fn enqueueVtableForUnsizePair(
     a,
     types.predListSlice(types.node(up.dynPointee).preds)
   )
+  var principal = DefId.invalid()
+  var args = GenericArgs.empty()
   for (var pi: usize = 0; pi < preds.len(); pi++) {
     const pr = preds.asSlice()[pi]
     if (pr.kind == ExistentialPredKind.Trait && pr.defId.isValid()) {
-      _ = try enqueueVtable(
-        a, mono, up.srcPointee, pr.defId, pr.args,
-        types, layouts, adts, traitEnv, traitSolver, interner, options
-      )
+      principal = pr.defId
+      args = pr.args
       break
     }
   }
+  _ = try enqueueVtable(
+    a, mono, up.srcPointee, principal, args, types, layouts, adts, traitEnv, traitSolver, interner, options
+  )
   return .Ok(true)
 }
 
+/// Whether `defId` is a function or a constructor.
 fn hasFnSig(traitEnv: &TraitEnv, defId: DefId) -> bool {
+  if let .Some(_) = traitEnv.getCtor(defId) { return true }
   return match traitEnv.getFn(defId) {
     .Some(_) => true,
     .None => false,
   }
+}
+
+/// The functions that `sym` operands name. `args` are the type arguments of `intrinsics::inline_asm`.
+fn enqueueAsmSymbols(
+  a: AllocRef,
+  mono: &mut MonoCrate,
+  callerId: u32,
+  args: GenericArgs,
+  types: &mut TypeArena,
+  traitEnv: &mut TraitEnv,
+  traitSolver: &mut TraitSolver,
+  interner: &IdentInterner,
+  options: &RustOptions,
+) -> Result<bool, AllocError> {
+  const ga = types.genericArgsSlice(args)
+  if (ga.len == 0 || ga[ga.len - 1].kind != GenericArgKind.TypeArg) { return .Ok(true) }
+  const tuple = *types.node(ga[ga.len - 1].ty)
+  if (tuple.kind != TyKind.Tuple) { return .Ok(true) }
+  const elems = try Vec<TyId>.fromSlice(a, types.tyListSlice(tuple.tyList))
+  for (var i: usize = 0; i < elems.len(); i++) {
+    const target = *types.node(types.node(elems.asSlice()[i]).inner)
+    if (target.kind != TyKind.FnDef) { continue }
+    const resolved = try resolveFnValue(
+      a, target.defId, target.args, types, traitEnv, traitSolver, &mono.bodyByDef, mono.langPanicImplDef, interner
+    )
+    if (!resolved.defId.isValid()) { continue }
+    const id = try enqueueInstance(
+      a, mono, resolved.kind, resolved.defId, resolved.args, resolved.selfTy, types, traitEnv, interner, options
+    )
+    try mono.instances.asMutSlice()[@cast<usize>(callerId)].calleeDeps.push(id)
+  }
+  return .Ok(true)
 }
 
 fn processOperandWithArg0(
@@ -4126,10 +4790,24 @@ fn processOperandWithArg0(
           )
           return .Ok(true)
         }
-        if (!cArgs.isEmpty() && mono.instances.asSlice()[@cast<usize>(callerId)].externCrateIdx != 0u32
+        // The uses of a constant with arguments in this crate come from its resolutions.
+        if (((!cArgs.isEmpty() && mono.instances.asSlice()[@cast<usize>(callerId)].externCrateIdx != 0u32)
+          || (!vi.hasConstVal && effDefId.krate != 0u32))
           && (types.argsFlags(cArgs) & TY_FLAG_PARAM) == 0u8 && !hasFnSig(traitEnv, effDefId)) {
-          try mono.externConstUses.push(ExternConstUse { .defId = effDefId, .args = cArgs })
+          try mono.externConstUses.push(ExternConstUse { .defId = effDefId, .args = cArgs, .isInline = false })
+        } else if (cArgs.isEmpty() && effDefId.krate != 0u32 && !vi.hasConstVal && !hasFnSig(traitEnv, effDefId)
+          && !mono.externItemConsts.contains(&effDefId)) {
+          _ = try mono.externItemConsts.insert(effDefId, false)
         }
+      } else if (mc.val.kind == ConstValKind.Unevaluated && tn.kind != TyKind.FnDef && tn.kind != TyKind.Closure
+        && mono.bodyByDef.contains(&effDefId) && !hasFnSig(traitEnv, effDefId)
+        && Type.isVariant(&findTraitConstDecl(traitEnv, effDefId), .None)) {
+        try mono.externConstUses.push(ExternConstUse { .defId = effDefId, .args = cArgs, .isInline = true })
+      } else if (!cArgs.isEmpty() && mono.instances.asSlice()[@cast<usize>(callerId)].externCrateIdx != 0u32
+        && (types.argsFlags(cArgs) & TY_FLAG_PARAM) == 0u8 && Type.isVariant(&findTraitConstDecl(traitEnv, effDefId), .Some)) {
+        // The value of a trait's constant is its impl's.
+        try mono.externConstUses.push(ExternConstUse { .defId = effDefId, .args = cArgs, .isInline = false })
+        return .Ok(true)
       }
 
       if (tn.kind == TyKind.Closure) {
@@ -4143,7 +4821,8 @@ fn processOperandWithArg0(
         try mono.instances.asMutSlice()[@cast<usize>(callerId)].calleeDeps.push(cid)
         return .Ok(true)
       }
-      if (tn.kind == TyKind.FnDef || hasFnSig(traitEnv, effDefId) || mono.bodyByDef.contains(&effDefId)) {
+      // What the body of a constant names counts only as far as its value refers to it.
+      if (tn.kind == TyKind.FnDef || hasFnSig(traitEnv, effDefId)) {
         var rawEff = (cArgs.isEmpty() && tn.kind == TyKind.FnDef) ? tn.args : cArgs
         const effArgs = isCallCallee
           ? try ensureTraitCallSelfArg(a, effDefId, rawEff, arg0ErasedTy, types, traitEnv)
@@ -4151,7 +4830,8 @@ fn processOperandWithArg0(
         const resolved = try resolveConcreteCall(
           a, effDefId, effArgs, types, traitEnv, traitSolver, &mono.bodyByDef, mono.langPanicImplDef, interner
         )
-        if (!resolved.defId.isValid()) {
+        // A constructor is built in place unless its address is taken, which enqueues its shim.
+        if (!resolved.defId.isValid() || (resolved.kind == MonoItemKind.CtorShim && tn.kind == TyKind.FnDef)) {
           return .Ok(true)
         }
         if let .Some(fsig) = traitEnv.getFn(resolved.defId) {
@@ -4172,6 +4852,13 @@ fn processOperandWithArg0(
                 }
               }
               return .Ok(true)
+            }
+            if (text.eq(inm, "inline_asm") || text.eq(inm, "naked_asm")) {
+              _ = try enqueueAsmSymbols(a, mono, callerId, resolved.args, types, traitEnv, traitSolver, interner, options)
+            }
+            if (text.eq(inm, "type_name")) {
+              const ga = types.genericArgsSlice(resolved.args)
+              if (ga.len >= 1 && ga[0].kind == GenericArgKind.TypeArg) { try mono.typeNameTys.push(ga[0].ty) }
             }
           }
         }
@@ -4448,12 +5135,71 @@ fn enqueueFnPtrTarget(
   options: &RustOptions,
 ) -> Result<bool, AllocError> {
   if (!isClosure && !args.isEmpty()) {
-    const r = try resolveConcreteCall(a, defId, args, types, traitEnv, traitSolver, &mono.bodyByDef, mono.langPanicImplDef, interner)
+    const r = try resolveFnValue(a, defId, args, types, traitEnv, traitSolver, &mono.bodyByDef, mono.langPanicImplDef, interner)
     _ = try enqueueInstance(a, mono, r.kind, r.defId, r.args, r.selfTy, types, traitEnv, interner, options)
     return .Ok(true)
   }
-  const kind = isClosure ? MonoItemKind.ClosureFnPtrShim : MonoItemKind.Fn
+  const kind = isClosure ? MonoItemKind.ClosureFnPtrShim : fnItemKind(traitEnv, defId)
   _ = try enqueueInstance(a, mono, kind, defId, args, NO_TY, types, traitEnv, interner, options)
+  return .Ok(true)
+}
+
+fn enqueueRelocsFromAlloc(
+  a: AllocRef,
+  mono: &mut MonoCrate,
+  constInterp: &ce.ConstInterp,
+  allocId: ce.AllocId,
+  visited: &mut HashMap<u32, u8>,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  interner: &IdentInterner,
+  options: &RustOptions,
+) -> Result<bool, AllocError>
+
+/// Makes the function, static, vtable or allocation that `r` leads to part of the crate.
+fn enqueueRelocTarget(
+  a: AllocRef,
+  mono: &mut MonoCrate,
+  constInterp: &ce.ConstInterp,
+  r: &ce.ConstReloc,
+  visited: &mut HashMap<u32, u8>,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  interner: &IdentInterner,
+  options: &RustOptions,
+) -> Result<bool, AllocError> {
+  if (!r.isFn) {
+    if (r.targetAlloc == ce.NO_ALLOC) { return .Ok(true) }
+    return enqueueRelocsFromAlloc(
+      a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
+    )
+  }
+  if (!r.targetDefId.isValid() && r.special != ce.RelocKind.Vtable) { return .Ok(true) }
+  match r.special {
+    ce.RelocKind.Plain => {
+      _ = try enqueueFnPtrTarget(
+        a, mono, r.isClosure, r.targetDefId, r.targetArgs, types, traitEnv, traitSolver, interner, options
+      )
+    },
+    ce.RelocKind.Vtable => {
+      const key = makeVtableKey(r.targetTy, r.targetDefId, r.targetArgs)
+      if (!mono.vtableByKey.contains(&key)) {
+        try mono.pendingVtables.push(PendingVtable {
+          .concreteTy = r.targetTy, .traitDef = r.targetDefId, .traitArgs = r.targetArgs, .user = mono.curInstance
+        })
+      }
+    },
+    ce.RelocKind.Static => {
+      if let .Some(vi) = traitEnv.getValue(r.targetDefId) {
+        _ = try enqueueStatic(
+          a, mono, r.targetDefId, vi.name, vi.ty, vi.mutability, vi.isExtern, "", ce.NO_ALLOC, NO_BODY,
+          types, traitEnv, interner, options
+        )
+      }
+    },
+  }
   return .Ok(true)
 }
 
@@ -4481,15 +5227,7 @@ fn enqueueRelocsFromAlloc(
   const rels = mem.relocs.asSlice()
   for (var ri: usize = 0; ri < rels.len; ri++) {
     const r = rels[ri]
-    if (r.isFn && r.targetDefId.isValid()) {
-      _ = try enqueueFnPtrTarget(
-        a, mono, r.isClosure, r.targetDefId, r.targetArgs, types, traitEnv, traitSolver, interner, options
-      )
-    } else if (r.targetAlloc != ce.NO_ALLOC) {
-      _ = try enqueueRelocsFromAlloc(
-        a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
-      )
-    }
+    _ = try enqueueRelocTarget(a, mono, constInterp, &r, visited, types, traitEnv, traitSolver, interner, options)
   }
   return .Ok(true)
 }
@@ -4509,7 +5247,7 @@ fn enqueueRelocsFromConstVal(
   match cv {
     .FnItem { sym, defId, args, .. } => {
       if (defId.isValid()) {
-        const isCl = *sym == NO_SYMBOL && !hasFnSig(traitEnv, *defId)
+        const isCl = *sym == NO_SYMBOL && !hasFnSig(traitEnv, *defId) && fnItemKind(traitEnv, *defId) == MonoItemKind.Fn
         _ = try enqueueFnPtrTarget(a, mono, isCl, *defId, *args, types, traitEnv, traitSolver, interner, options)
       }
     },
@@ -4552,30 +5290,14 @@ fn enqueueRelocsFromConstVal(
       const rs = relocs.asSlice()
       for (var ri: usize = 0; ri < rs.len; ri++) {
         const r = rs[ri]
-        if (r.isFn && r.targetDefId.isValid()) {
-          _ = try enqueueFnPtrTarget(
-            a, mono, r.isClosure, r.targetDefId, r.targetArgs, types, traitEnv, traitSolver, interner, options
-          )
-        } else if (r.targetAlloc != ce.NO_ALLOC) {
-          _ = try enqueueRelocsFromAlloc(
-            a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
-          )
-        }
+        _ = try enqueueRelocTarget(a, mono, constInterp, &r, visited, types, traitEnv, traitSolver, interner, options)
       }
     },
     .Bytes { relocs, .. } => {
       const rs = relocs.asSlice()
       for (var ri: usize = 0; ri < rs.len; ri++) {
         const r = rs[ri]
-        if (r.isFn && r.targetDefId.isValid()) {
-          _ = try enqueueFnPtrTarget(
-            a, mono, r.isClosure, r.targetDefId, r.targetArgs, types, traitEnv, traitSolver, interner, options
-          )
-        } else if (r.targetAlloc != ce.NO_ALLOC) {
-          _ = try enqueueRelocsFromAlloc(
-            a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
-          )
-        }
+        _ = try enqueueRelocTarget(a, mono, constInterp, &r, visited, types, traitEnv, traitSolver, interner, options)
       }
     },
     _ => {},
@@ -4597,7 +5319,8 @@ fn enqueueConstOperandRelocs(
   options: &RustOptions,
 ) -> Result<bool, AllocError> {
   if let Operand.Constant(mc) = *op {
-    if (mc.defId.isValid() && mc.defId.krate == 0u32) {
+    // A generic constant's value is that of the instance.
+    if (mc.defId.isValid() && mc.defId.krate == 0u32 && mc.genericArgs.isEmpty()) {
       if let .Some(cv) = constValues.get(&mc.defId.index) {
         _ = try enqueueRelocsFromConstVal(
           a, mono, constInterp, cv, visited, types, traitEnv, traitSolver, interner, options
@@ -4746,6 +5469,132 @@ fn buildCloneShim(a: AllocRef, types: &mut TypeArena, method: DefId, selfTy: TyI
   return .Ok(body)
 }
 
+/// Builds the function that a constructor used as a function value stands for.
+fn buildCtorShim(a: AllocRef, types: &mut TypeArena, ctorDef: DefId, ctor: &CtorRef, args: GenericArgs) -> Result<MirBody, AllocError> {
+  const fields = ctor.fields()
+  const span = Span.empty()
+  var body = try MirBody.new(a, ctorDef, NO_SYMBOL, @cast<u32>(fields.len), false, span)
+  _ = try body.addLocal(try types.mkAdt(ctor.adt.defId, args), Mutability.Mut, NO_SYMBOL, false, false, span)
+  var ops = Vec<Operand>.new(a)
+  for (var i: usize = 0; i < fields.len; i++) {
+    const fTy = try substTy(a, types, fields[i].ty, args)
+    const id = try body.addLocal(fTy, Mutability.Not, NO_SYMBOL, true, false, span)
+    try ops.push(Operand.Move(Place.fromLocal(id)))
+  }
+  const kind = AggregateKind.Adt {
+    .defId = ctor.adt.defId, .variantIdx = ctor.variantIdx, .args = args, .activeField = ~0u32,
+  }
+  const rv = try body.makeAggregateRvalue(kind, ops.asSlice())
+  _ = try body.addBlock(BasicBlock.new(a, Terminator { .kind = TerminatorKind.Return, .scope = ROOT_SCOPE, .span = span }, false))
+  _ = try body.pushStmt(0u32, Statement {
+    .kind = StatementKind.Assign { .place = Place.fromLocal(0u32), .rvalue = rv }, .scope = ROOT_SCOPE, .span = span,
+  })
+  return .Ok(body)
+}
+
+/// Builds the body of a [`MonoItemKind.ObjectShim`]: a call of the trait's `method`, whose
+/// arguments `args` start with the object type.
+fn buildObjectShim(
+  a: AllocRef, types: &mut TypeArena, traitEnv: &TraitEnv, traitSolver: &mut TraitSolver, method: DefId, args: GenericArgs,
+) -> Result<MirBody, AllocError> {
+  var sigTys = Vec<TyId>.new(a)
+  if let .Some(sig) = traitEnv.getFn(method) {
+    try sigTys.push(sig.retTy)
+    try sigTys.pushSlice(sig.paramTys.asSlice())
+  }
+  const span = Span.empty()
+  var body = try MirBody.new(a, method, NO_SYMBOL, @cast<u32>(sigTys.len()) - 1u32, false, span)
+  var ops = Vec<Operand>.new(a)
+  var infer = InferTable.new(a)
+  for (var i: usize = 0; i < sigTys.len(); i++) {
+    const inst = try substTy(a, types, sigTys.asSlice()[i], args)
+    const norm = try traitSolver.normalizeTy(traitEnv, types, &mut infer, 0u32, inst)
+    const id = try body.addLocal(try eraseRegionsInTy(a, types, norm), Mutability.Mut, NO_SYMBOL, i > 0usize, false, span)
+    if (i > 0usize) { try ops.push(Operand.Move(Place.fromLocal(id))) }
+  }
+  const call = TerminatorKind.Call {
+    .func = Operand.Constant(MirConst.fnItem(try types.mkFnDef(method, args), method, args)),
+    .args = ops, .destination = Place.fromLocal(0u32), .target = 1u32,
+    .unwind = UnwindAction.Continue, .cleanupBlock = NO_BB,
+  }
+  _ = try body.addBlock(BasicBlock.new(a, Terminator { .kind = call, .scope = ROOT_SCOPE, .span = span }, false))
+  _ = try body.addBlock(BasicBlock.new(a, Terminator { .kind = TerminatorKind.Return, .scope = ROOT_SCOPE, .span = span }, false))
+  return .Ok(body)
+}
+
+/// Builds the body of a [`MonoItemKind.CallableShim`]: `method` of an `Fn` trait for the callable
+/// type `selfTy` and the arguments tuple `traitArgs[0]`.
+fn buildCallableShim(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  interner: &IdentInterner,
+  method: DefId,
+  selfTy: TyId,
+  traitArgs: GenericArgs,
+) -> Result<MirBody, AllocError> {
+  const wk = &traitEnv.wellKnown
+  var params = Vec<TyId>.new(a)
+  {
+    const ga = types.genericArgsSlice(traitArgs)
+    if (ga.len > 0usize && ga[0].kind == GenericArgKind.TypeArg && types.node(ga[0].ty).kind == TyKind.Tuple) {
+      try params.pushSlice(types.tyListSlice(types.node(ga[0].ty).tyList))
+    }
+  }
+  var outSym = NO_SYMBOL
+  if let .Some(tr) = traitEnv.getTrait(wk.traitFnOnce) {
+    for (var i: usize = 0; i < tr.assocItems.len(); i++) {
+      if (tr.assocItems.asSlice()[i].kind == meta.AssocItemKind.AssocType) { outSym = tr.assocItems.asSlice()[i].name }
+    }
+  }
+  var infer = InferTable.new(a)
+  const proj = try traitSolver.projectAssocType(
+    traitEnv, types, &mut infer, 0u32, wk.traitFnOnce, selfTy, traitArgs, outSym, GenericArgs.empty(), 0u32
+  )
+  const rawRet = (proj.normalizedTy != NO_TY) ? proj.normalizedTy : types.tyUnit
+  const retTy = try eraseRegionsInTy(a, types, rawRet)
+
+  var level = BuiltinTraitKind.FnOnce
+  if let .Some(decl) = findTraitMethodDecl(traitEnv, method) { level = wk.classify(decl.traitDefId) }
+  const span = Span.empty()
+  var body = try MirBody.new(a, method, NO_SYMBOL, @cast<u32>(params.len()) + 1u32, false, span)
+  _ = try body.addLocal(retTy, Mutability.Mut, NO_SYMBOL, false, false, span)
+  const refTy = try types.mkRef(REGION_ERASED, selfTy, level == BuiltinTraitKind.Fn ? Mutability.Not : Mutability.Mut)
+  _ = try body.addLocal(refTy, Mutability.Not, NO_SYMBOL, true, false, span)
+  var args = Vec<Operand>.new(a)
+  for (var i: usize = 0; i < params.len(); i++) {
+    const id = try body.addLocal(params.asSlice()[i], Mutability.Not, NO_SYMBOL, true, false, span)
+    try args.push(Operand.Move(Place.fromLocal(id)))
+  }
+  const n = *types.node(selfTy)
+  const inner = try body.makeProjectedPlace(1u32, [1]Projection { Projection.Deref }[0..1])
+  var func = Operand.Copy(Place.fromLocal(1u32))
+  if (n.kind == TyKind.FnDef) {
+    func = Operand.Constant(MirConst.fnItem(selfTy, n.defId, n.args))
+  } else if (n.kind == TyKind.FnPtr || n.kind == TyKind.Ref) {
+    func = Operand.Copy(inner)
+  } else if (level == BuiltinTraitKind.FnOnce) {
+    func = Operand.Move(inner)
+  }
+  const call = TerminatorKind.Call {
+    .func = func, .args = args, .destination = Place.fromLocal(0u32), .target = 1u32,
+    .unwind = UnwindAction.Continue, .cleanupBlock = NO_BB,
+  }
+  _ = try body.addBlock(BasicBlock.new(a, Terminator { .kind = call, .scope = ROOT_SCOPE, .span = span }, false))
+  _ = try body.addBlock(BasicBlock.new(a, Terminator { .kind = TerminatorKind.Return, .scope = ROOT_SCOPE, .span = span }, false))
+  return .Ok(body)
+}
+
+pub fn peelToOneRef(types: &TypeArena, ty: TyId) -> TyId {
+  var cur = ty
+  while (cur != NO_TY && types.node(cur).kind == TyKind.Ref && types.node(cur).inner != NO_TY
+    && types.node(types.node(cur).inner).kind == TyKind.Ref) {
+    cur = types.node(cur).inner
+  }
+  return cur
+}
+
 fn expandFnInstance(
   a: AllocRef,
   mono: &mut MonoCrate,
@@ -4763,6 +5612,7 @@ fn expandFnInstance(
   traitSolver: &mut TraitSolver,
   interner: &IdentInterner,
   options: &RustOptions,
+  dead: bool,
 ) -> Result<bool, AllocError> {
   const inst = mono.instance(instId)
   const callerArgs = inst.substArgs
@@ -4785,22 +5635,23 @@ fn expandFnInstance(
 
   // Unwind facts of this body (see `MonoInstance.unwindSource`), over the blocks reachable
   // without taking a cleanup edge: cleanup blocks run only while this body already unwinds.
-  const reach = try normalReachableBlocks(a, body)
-  const ovfChecks = match options.overflowChecks {
-    .Some(v) => v,
-    .None => options.hasDebugAssertions(),
-  }
+  const reach = dead ? try Vec<bool>.zeroed(a, body.deadBlocks.len()) : try normalReachableBlocks(a, body)
+  const ovfChecks = bodyChecksOverflow(options, mono.instances.asSlice()[@cast<usize>(instId)].externCrateIdx, body)
   var unwSrc = false
   var frmSrc = false
   var frmCallees = Vec<u32>.new(a)
 
-  const bbs = body.basicBlocks.asSlice()
+  mono.curInstance = instId
+  mono.curSpan = Span.empty()
+  const isLocalBody = mono.instances.asSlice()[@cast<usize>(instId)].externCrateIdx == 0u32
+  const bbs = dead ? body.deadBlocks.asSlice() : body.basicBlocks.asSlice()
   for (var bi: usize = 0; bi < bbs.len; bi++) {
     const bb = &bbs[bi]
     const isLive = reach.asSlice()[bi]
     const stmts = bb.statements.asSlice()
     for (var si: usize = 0; si < stmts.len; si++) {
       const st = &stmts[si]
+      if (isLocalBody) { mono.curSpan = st.span }
       if (isLive && ovfChecks && rvalueHasOverflowCheck(&st.kind)) {
         unwSrc = true
       }
@@ -4814,7 +5665,7 @@ fn expandFnInstance(
               if (kind != BorrowKind.Fake) {
                 const dstTy = try placeErasedTy(a, body, place, callerArgs, types, traitEnv, traitSolver)
                 const srcTy = try placeErasedTy(a, body, srcPl, callerArgs, types, traitEnv, traitSolver)
-                if let .Some(up) = try unwrapAddrOfUnsizePair(a, types, traitEnv, srcTy, dstTy) {
+                if let .Some(up) = try unwrapAddrOfUnsizePair(a, types, traitEnv, traitSolver, srcTy, dstTy) {
                   _ = try enqueueVtableForUnsizePair(
                     a, mono, up, types, layouts, adts, traitEnv, traitSolver, interner, options
                   )
@@ -4824,7 +5675,7 @@ fn expandFnInstance(
             Rvalue.RawPtr { place: srcPl, .. } => {
               const dstTy = try placeErasedTy(a, body, place, callerArgs, types, traitEnv, traitSolver)
               const srcTy = try placeErasedTy(a, body, srcPl, callerArgs, types, traitEnv, traitSolver)
-              if let .Some(up) = try unwrapAddrOfUnsizePair(a, types, traitEnv, srcTy, dstTy) {
+              if let .Some(up) = try unwrapAddrOfUnsizePair(a, types, traitEnv, traitSolver, srcTy, dstTy) {
                 _ = try enqueueVtableForUnsizePair(
                   a, mono, up, types, layouts, adts, traitEnv, traitSolver, interner, options
                 )
@@ -4853,7 +5704,7 @@ fn expandFnInstance(
                   if (types.node(srcTy).kind == TyKind.FnDef && types.node(dstTy).kind == TyKind.FnPtr) {
                     const fnN = *types.node(srcTy)
                     if (fnN.defId.isValid()) {
-                      const resolved = try resolveConcreteCall(
+                      const resolved = try resolveFnValue(
                         a, fnN.defId, fnN.args, types, traitEnv, traitSolver, &mono.bodyByDef, mono.langPanicImplDef, interner
                       )
                       if (resolved.defId.isValid()) {
@@ -4885,7 +5736,7 @@ fn expandFnInstance(
                     try mono.instances.asMutSlice()[@cast<usize>(instId)].calleeDeps.push(shimId)
                   }
                   // Unsize to `dyn Trait` vtable!
-                  if let .Some(up) = try unwrapUnsizePair(a, types, traitEnv, srcTy, dstTy) {
+                  if let .Some(up) = try unwrapUnsizePair(a, types, traitEnv, traitSolver, srcTy, dstTy) {
                     _ = try enqueueVtableForUnsizePair(
                       a, mono, up, types, layouts, adts, traitEnv, traitSolver, interner, options
                     )
@@ -4916,6 +5767,7 @@ fn expandFnInstance(
       }
     }
 
+    if (isLocalBody) { mono.curSpan = bb.terminator.span }
     match &bb.terminator.kind {
       TerminatorKind.SwitchInt { discr, .. } => {
         _ = try processOperand(a, mono, instId, callerArgs, discr, types, traitEnv, traitSolver, interner, options)
@@ -4958,7 +5810,8 @@ fn expandFnInstance(
         _ = try processOperandWithArg0(
           a, mono, instId, callerArgs, func, arg0Ty, true, types, traitEnv, traitSolver, interner, options
         )
-        const fOpTy = try operandErasedTy(a, body, func, callerArgs, types, traitEnv, traitSolver)
+        const rawFOpTy = try operandErasedTy(a, body, func, callerArgs, types, traitEnv, traitSolver)
+        const fOpTy = peelToOneRef(types, rawFOpTy)
         // A consuming call of a closure whose body borrows it drops the closure after the call, as
         // rustc's `FnOnce::call_once` shim does.
         var consumedTy = NO_TY
@@ -4975,7 +5828,8 @@ fn expandFnInstance(
         }
         if (fOpTy != NO_TY) {
           const fnN = *types.node(fOpTy)
-          if (fnN.kind == TyKind.Closure) {
+          const lent = fnN.kind == TyKind.Closure && Type.isVariant(func, .Move) && closureLends(types.genericArgsSlice(fnN.args))
+          if (fnN.kind == TyKind.Closure && !lent) {
             const cid = try enqueueInstance(
               a, mono, MonoItemKind.Fn, fnN.defId, fnN.args, NO_TY, types, traitEnv, interner, options
             )
@@ -4991,13 +5845,27 @@ fn expandFnInstance(
               Operand.Copy(_) | Operand.Move(_) => true,
               _ => false,
             }
-            if (isCopyOrMove) {
+            // A fn item that came from another crate's `impl Fn` is named by no operand.
+            var fnItemTy = fOpTy
+            while (types.node(fnItemTy).kind == TyKind.Ref) { fnItemTy = types.node(fnItemTy).inner }
+            if (isCopyOrMove && types.node(fnItemTy).kind == TyKind.FnDef) {
+              const fdN = *types.node(fnItemTy)
+              const r = try resolveFnValue(
+                a, fdN.defId, fdN.args, types, traitEnv, traitSolver, &mono.bodyByDef, mono.langPanicImplDef, interner
+              )
+              if (r.defId.isValid() && r.kind != MonoItemKind.CtorShim) {
+                const cid = try enqueueInstance(
+                  a, mono, r.kind, r.defId, r.args, r.selfTy, types, traitEnv, interner, options
+                )
+                try mono.instances.asMutSlice()[@cast<usize>(instId)].calleeDeps.push(cid)
+              }
+            } else if (isCopyOrMove) {
               var callArgTys = Vec<TyId>.new(a)
               for (var ai: usize = 0; ai < argSl.len; ai++) {
                 try callArgTys.push(try operandErasedTy(a, body, &argSl[ai], callerArgs, types, traitEnv, traitSolver))
               }
               if let .Some(ct) = try resolveCallableReceiverTarget(
-                a, fOpTy, callArgTys.asSlice(), types, traitEnv, traitSolver, &mono.bodyByDef, mono.langPanicImplDef, interner
+                a, fOpTy, Type.isVariant(func, .Move), callArgTys.asSlice(), types, traitEnv, traitSolver, &mono.bodyByDef, mono.langPanicImplDef, interner
               ) {
                 const cid = try enqueueInstance(
                   a, mono, ct.resolved.kind, ct.resolved.defId, ct.resolved.args, ct.resolved.selfTy, types, traitEnv, interner, options
@@ -5057,6 +5925,7 @@ fn expandFnInstance(
       _ => {},
     }
   }
+  if (dead) { return .Ok(true) }
   _ = try enqueueConstRelocsInBody(
     a, mono, body, constInterp, constValues, types, traitEnv, traitSolver, interner, options
   )
@@ -5149,23 +6018,20 @@ fn partitionCodegenUnits(
 }
 
 /// Demand-driven monomorphization over `mir` (and optional `externMir` / `lazyExts` / `externMeta` / AST).
-pub fn collectMonoCrateWithLazy(
+/// Starts a [`MonoCrate`]: where the bodies and attributes of all items are.
+pub fn indexCrateBodies(
   a: AllocRef,
-  options: &RustOptions,
   astOpt: Option<&ast.AstArena>,
   tokensOpt: Option<&TokenArena>,
   sourceMapOpt: Option<&SourceMap>,
   resMapOpt: Option<&ResMap>,
-  resolverOpt: Option<&Resolver>,
   interner: &IdentInterner,
-  typeck: &mut CrateTypeckResult,
+  typeck: &CrateTypeckResult,
   mir: &MirCrate,
   externMir: &[&MirCrate],
-  lazyExts: &mut [LazyExternalMir],
+  lazyExts: &[LazyExternalMir],
   externMeta: &[&CrateMetadata],
-  diags: &mut DiagBag,
 ) -> Result<MonoCrate, AllocError> {
-  _ = diags
   var crateNameBuf = try ByteBuf.fromSlice(
     a,
     mir.crateName.len() > 0 ? mir.crateName.asBytes() : "rust_crate"
@@ -5189,13 +6055,23 @@ pub fn collectMonoCrateWithLazy(
     .dropGlueByTy = HashMap<TyId, u32>.new(a),
     .staticByDef = HashMap<DefId, u32>.new(a),
     .bodyByDef = HashMap<DefId, BodyLoc>.new(a),
-    .cloneBodies = Vec<MirBody>.new(a),
+    .shimBodies = Vec<MirBody>.new(a),
     .coroutineBodyDefs = HashMap<DefId, bool>.new(a),
     .attrList = Vec<ItemAttrMeta>.new(a),
     .attrByDef = HashMap<DefId, u32>.new(a),
     .langPanicImplDef = DefId.invalid(),
     .langStartDef = DefId.invalid(),
     .externConstUses = Vec<ExternConstUse>.new(a),
+    .externItemConsts = HashMap<DefId, bool>.new(a),
+    .typeNameTys = Vec<TyId>.new(a),
+    .typeNames = HashMap<TyId, ByteBuf>.new(a),
+    .pendingVtables = Vec<PendingVtable>.new(a),
+    .recursionLimit = DEFAULT_RECURSION_LIMIT,
+    .curInstance = NO_MONO_ID,
+    .curSpan = Span.empty(),
+    .tooDeepInstance = NO_MONO_ID,
+    .tyLengths = Vec<u32>.new(a),
+    .tooDeepSpan = Span.empty(),
   }
 
   // 1. Index all local & external MIR bodies by `DefId` (including lazy `.vrmir` TOCs!)
@@ -5203,7 +6079,9 @@ pub fn collectMonoCrateWithLazy(
   for (var bi: usize = 0; bi < localBodies.len; bi++) {
     const did = localBodies[bi].defId
     if (did.isValid()) {
-      var old = try mono.bodyByDef.insert(did, BodyLoc { .externCrateIdx = 0u32, .bodyId = @cast<BodyId>(bi) })
+      var old = try mono.bodyByDef.insert(did, BodyLoc {
+        .externCrateIdx = 0u32, .bodyId = @cast<BodyId>(bi), .inheritsOverflowChecks = localBodies[bi].inheritsOverflowChecks
+      })
       _ = &old
       if (localBodies[bi].coroutine != CoroutineBodyKind.None) {
         var oldC = try mono.coroutineBodyDefs.insert(did, true)
@@ -5218,7 +6096,9 @@ pub fn collectMonoCrateWithLazy(
       if (did.isValid() && !mono.bodyByDef.contains(&did)) {
         var old = try mono.bodyByDef.insert(
           did,
-          BodyLoc { .externCrateIdx = @cast<u32>(ec + 1usize), .bodyId = @cast<BodyId>(bi) }
+          BodyLoc {
+          .externCrateIdx = @cast<u32>(ec + 1usize), .bodyId = @cast<BodyId>(bi), .inheritsOverflowChecks = eb[bi].inheritsOverflowChecks
+        }
         )
         _ = &old
       }
@@ -5233,7 +6113,8 @@ pub fn collectMonoCrateWithLazy(
         var old = try mono.bodyByDef.insert(
           did,
           BodyLoc {
-          .externCrateIdx = lazyBase + @cast<u32>(li + 1usize), .bodyId = @cast<BodyId>(ti)
+          .externCrateIdx = lazyBase + @cast<u32>(li + 1usize), .bodyId = @cast<BodyId>(ti),
+          .inheritsOverflowChecks = lazyExts[li].inheritsOverflowChecks(toc[ti])
         }
         )
         _ = &old
@@ -5245,7 +6126,7 @@ pub fn collectMonoCrateWithLazy(
   if let .Some(aa) = astOpt {
     if let .Some(rm) = resMapOpt {
       _ = try collectAllAstAttrs(
-        a, aa, rm, tokensOpt, sourceMapOpt, interner, &mut mono.attrList, &mut mono.attrByDef
+        a, aa, rm, tokensOpt, interner, &mut mono.attrList, &mut mono.attrByDef
       )
     }
   }
@@ -5271,6 +6152,161 @@ pub fn collectMonoCrateWithLazy(
       mono.langStartDef = am.defId
     }
   }
+  return .Ok(mono)
+}
+
+fn reportTooDeep(
+  a: AllocRef,
+  mono: &MonoCrate,
+  types: &TypeArena,
+  traitEnv: &TraitEnv,
+  interner: &IdentInterner,
+  diags: &mut DiagBag,
+) -> Result<bool, AllocError> {
+  const inst = mono.instance(mono.tooDeepInstance)
+  var msg = try ByteBuf.fromStr(a, "reached the recursion limit while instantiating `")
+  if (inst.kind == MonoItemKind.DropGlue) {
+    try msg.pushStr("drop_in_place::<")
+    _ = try traits.describeTy(traitEnv, types, inst.selfTy, interner, &mut msg)
+    try msg.push('>')
+  } else {
+    var name: &[u8] = "{closure}"
+    if let .Some(f) = traitEnv.getFn(inst.defId) {
+      if (f.name != NO_SYMBOL) { name = interner.resolve(f.name) }
+    }
+    try msg.pushBytes(name)
+  }
+  try msg.push('`')
+  return diags.emitError(DiagCode.None, mono.tooDeepSpan, msg.asBytes())
+}
+
+/// Removes the entries for indices from `from` on.
+fn dropLater<K>(a: AllocRef, map: &mut HashMap<K, u32>, from: usize) -> Result<bool, AllocError> {
+  var gone = Vec<K>.new(a)
+  for (var i: usize = 0; i < map.slotCount(); i++) {
+    if (map.slotOccupied(i) && @cast<usize>(*map.slotVal(i)) >= from) { try gone.push(*map.slotKey(i)) }
+  }
+  for (var i: usize = 0; i < gone.len(); i++) { _ = map.remove(&gone.asSlice()[i]) }
+  return .Ok(true)
+}
+
+/// How much of a `MonoCrate` is code to generate: what came later was only checked.
+struct MonoMark {
+  isSet: bool,
+  instances: usize,
+  vtables: usize,
+  statics: usize,
+  shims: usize,
+  constUses: usize,
+  typeNames: usize,
+}
+
+impl MonoMark {
+  fn unset() -> MonoMark {
+    return MonoMark {
+      .isSet = false, .instances = 0, .vtables = 0, .statics = 0, .shims = 0, .constUses = 0, .typeNames = 0
+    }
+  }
+
+  fn of(m: &MonoCrate) -> MonoMark {
+    return MonoMark {
+      .isSet = true,
+      .instances = m.instances.len(),
+      .vtables = m.vtables.len(),
+      .statics = m.statics.len(),
+      .shims = m.shimBodies.len(),
+      .constUses = m.externConstUses.len(),
+      .typeNames = m.typeNameTys.len(),
+    }
+  }
+
+  fn restore(self: Self, a: AllocRef, m: &mut MonoCrate) -> Result<bool, AllocError> {
+    _ = try dropLater(a, &mut m.instanceByKey, self.instances)
+    _ = try dropLater(a, &mut m.dropGlueByTy, self.instances)
+    _ = try dropLater(a, &mut m.vtableByKey, self.vtables)
+    _ = try dropLater(a, &mut m.staticByDef, self.statics)
+    m.instances.truncate(self.instances)
+    m.vtables.truncate(self.vtables)
+    m.statics.truncate(self.statics)
+    m.shimBodies.truncate(self.shims)
+    m.externConstUses.truncate(self.constUses)
+    m.typeNameTys.truncate(self.typeNames)
+    return .Ok(true)
+  }
+}
+
+fn isSpace(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Where the name of the function at `span` starts.
+fn fnNameStart(src: &[u8], span: Span) -> u32 {
+  var i = @cast<usize>(span.start)
+  const end = @cast<usize>(span.end)
+  while (i + 3usize < end && i + 3usize < src.len) {
+    if (src[i] == @cast<u8>('f') && src[i + 1usize] == @cast<u8>('n') && isSpace(src[i + 2usize])) {
+      i += 3usize
+      while (i < end && i < src.len && isSpace(src[i])) { i += 1usize }
+      return @cast<u32>(i)
+    }
+    i += 1usize
+  }
+  return span.start
+}
+
+/// The function `name` of another crate.
+fn harnessFn(traitEnv: &TraitEnv, interner: &IdentInterner, name: str) -> DefId {
+  if let .Some(sym) = interner.lookup(name) {
+    const fns = traitEnv.fns.asSlice()
+    for (var i: usize = 0; i < fns.len; i++) {
+      if (fns[i].name == sym && fns[i].defId.krate != 0u32) {
+        return fns[i].defId
+      }
+    }
+  }
+  return DefId.invalid()
+}
+
+/// Whether local bodies have code that never runs, and others name generic constants.
+fn hasDeadGenericConsts(mir: &MirCrate, typeck: &CrateTypeckResult) -> bool {
+  const bodies = mir.bodies.asSlice()
+  var hasDead = false
+  for (var i: usize = 0; i < bodies.len && !hasDead; i++) { hasDead = !bodies[i].deadBlocks.isEmpty() }
+  if (!hasDead) { return false }
+  const frs = &typeck.fnResults
+  for (var i: usize = 0; i < frs.slotCount(); i++) {
+    if (!frs.slotOccupied(i)) { continue }
+    const rs = &frs.slotVal(i).nodeResolutions
+    for (var k: usize = 0; k < rs.slotCount(); k++) {
+      if (!rs.slotOccupied(k)) { continue }
+      const nr = rs.slotVal(k)
+      if (nr.kind == NodeResolutionKind.AssocConst && nr.defId.krate == 0u32 && !nr.genericArgs.isEmpty()) { return true }
+    }
+  }
+  return false
+}
+
+pub fn collectMonoCrateWithLazy(
+  a: AllocRef,
+  options: &RustOptions,
+  astOpt: Option<&ast.AstArena>,
+  tokensOpt: Option<&TokenArena>,
+  sourceMapOpt: Option<&SourceMap>,
+  resMapOpt: Option<&ResMap>,
+  resolverOpt: Option<&Resolver>,
+  interner: &IdentInterner,
+  typeck: &mut CrateTypeckResult,
+  indexed: MonoCrate,
+  constEval: &mut dyn ConstBodyEval,
+  mir: &MirCrate,
+  externMir: &[&MirCrate],
+  lazyExts: &mut [LazyExternalMir],
+  externMeta: &[&CrateMetadata],
+  diags: &mut DiagBag,
+) -> Result<MonoCrate, AllocError> {
+  // 1, 2. The bodies and attributes of all items were indexed by `indexCrateBodies`.
+  var mono = indexed
+  typeck.traitSolver.revealAll()
+  const localBodies = mir.bodies.asSlice()
+  const lazyBase = @cast<u32>(externMir.len)
 
   // 3. Seed statics from `MirCrate.statics`
   const mStatics = mir.statics.asSlice()
@@ -5298,6 +6334,13 @@ pub fn collectMonoCrateWithLazy(
       interner,
       options
     )
+  }
+  // A static may refer to any other, so the values are only followed once each static has its own.
+  for (var si: usize = 0; si < mStatics.len; si++) {
+    var allocId = ce.NO_ALLOC
+    if (mStatics[si].defId.krate == 0u32) {
+      if let .Some(aid) = typeck.staticAllocs.get(&mStatics[si].defId.index) { allocId = *aid }
+    }
     if (allocId != ce.NO_ALLOC) {
       var visitedAllocs = HashMap<u32, u8>.new(a)
       _ = try enqueueRelocsFromAlloc(
@@ -5315,13 +6358,24 @@ pub fn collectMonoCrateWithLazy(
     }
   }
 
+  // Other crates take the values of a library's constants, and with them its functions.
+  if (isLibraryBuild(options)) {
+    var visitedAllocs = HashMap<u32, u8>.new(a)
+    for (var ci: usize = 0; ci < typeck.constValues.slotCount(); ci++) {
+      if (!typeck.constValues.slotOccupied(ci)) { continue }
+      _ = try enqueueRelocsFromConstVal(
+        a, &mut mono, &typeck.constInterp, typeck.constValues.slotVal(ci), &mut visitedAllocs, &mut typeck.types, &typeck.traitEnv,
+        &mut typeck.traitSolver, interner, options
+      )
+    }
+  }
+
   // 4. Seed reachable roots: `main`, `#[no_mangle]`, `#[export_name]`, `#[panic_handler]`,
   //    `#[test]` (when `--test`), and `pub` items (when library crate).
   const crateType = primaryCrateType(options)
   const isLib = isLibraryBuild(options)
-  if (!options.isTest && mir.entryFn != NO_BODY && @cast<usize>(mir.entryFn) < localBodies.len) {
-    const entryBody = &localBodies[@cast<usize>(mir.entryFn)]
-    const entryDid = entryBody.defId
+  if (!options.isTest && (mir.entryDef.isValid() || (mir.entryFn != NO_BODY && @cast<usize>(mir.entryFn) < localBodies.len))) {
+    const entryDid = mir.entryDef.isValid() ? mir.entryDef : localBodies[@cast<usize>(mir.entryFn)].defId
     if (entryDid.isValid()) {
       mono.entryMonoId = try enqueueInstance(
         a,
@@ -5335,11 +6389,7 @@ pub fn collectMonoCrateWithLazy(
         interner,
         options
       )
-      if (entryBody.locals.len() > 0) {
-        mono.entryRetTy = try eraseRegionsInTy(
-          a, &mut typeck.types, entryBody.locals.asSlice()[0].ty
-        )
-      }
+      if let .Some(sig) = typeck.traitEnv.getFn(entryDid) { mono.entryRetTy = try eraseRegionsInTy(a, &mut typeck.types, sig.retTy) }
       if (mono.langStartDef.isValid() && crateType == CrateType.Bin) {
         var startArgs: [1]GenericArg = { GenericArg.ofType(mono.entryRetTy) }
         const sga = try typeck.types.internGenericArgs(startArgs[0..1])
@@ -5442,17 +6492,26 @@ pub fn collectMonoCrateWithLazy(
         try tName.pushU64(@cast<u64>(did.index))
       }
       const am = &mono.attrList.asSlice()[ai]
+      var file = ByteBuf.new(a)
+      var pos = LineCol { .line = 0u32, .col = 0u32 }
+      if let .Some(sm) = sourceMapOpt {
+        if let .Some(sf) = sm.file(am.span.fileId) {
+          try file.pushBytes(sm.displayName(am.span.fileId))
+          pos = sf.lookupLineCol(fnNameStart(sf.src.asBytes(), am.span))
+        }
+      }
       try mono.tests.push(TestEntry {
         .monoId = tMonoId,
+        .runMonoId = NO_MONO_ID,
         .defId = did,
         .name = tName,
         .ignore = am.isIgnore,
         .ignoreMsg = try am.ignoreMsg.clone(a),
         .shouldPanic = am.shouldPanic,
         .shouldPanicMsg = try am.shouldPanicMsg.clone(a),
-        .sourceFile = try am.sourceFile.clone(a),
-        .startLine = am.startLine,
-        .startCol = am.startCol,
+        .sourceFile = file,
+        .startLine = pos.line,
+        .startCol = pos.col,
       })
     }
     if (noMangle || hasExport || (isLib && isPub && !isGeneric)) {
@@ -5471,26 +6530,24 @@ pub fn collectMonoCrateWithLazy(
     }
   }
 
-  // Also check `std::test::test_main_static` when `--test`
+  // The harness of std, which runs the tests and reports.
   if (options.isTest) {
-    const fnsSl = typeck.traitEnv.fns.asSlice()
-    for (var fi: usize = 0; fi < fnsSl.len; fi++) {
-      if (fnsSl[fi].name != NO_SYMBOL && text.eq(interner.resolve(fnsSl[fi].name), "test_main_static")) {
-        if (mono.bodyByDef.contains(&fnsSl[fi].defId)) {
-          mono.testMainMonoId = try enqueueInstance(
-            a,
-            &mut mono,
-            MonoItemKind.Fn,
-            fnsSl[fi].defId,
-            GenericArgs.empty(),
-            NO_TY,
-            &mut typeck.types,
-            &typeck.traitEnv,
-            interner,
-            options
-          )
-          break
-        }
+    const mainDef = harnessFn(&typeck.traitEnv, interner, "__silk_test_main")
+    const runDef = harnessFn(&typeck.traitEnv, interner, "__silk_run_test")
+    if (mainDef.isValid() && runDef.isValid()) {
+      mono.testMainMonoId = try enqueueInstance(
+        a, &mut mono, MonoItemKind.Fn, mainDef, GenericArgs.empty(), NO_TY, &mut typeck.types, &typeck.traitEnv,
+        interner, options
+      )
+      for (var ti: usize = 0; ti < mono.tests.len(); ti++) {
+        var retTy = typeck.types.tyUnit
+        if let .Some(fsig) = typeck.traitEnv.getFn(mono.tests.asSlice()[ti].defId) { retTy = fsig.retTy }
+        var retArg: [1]GenericArg = { GenericArg.ofType(retTy) }
+        const runArgs = try typeck.types.internGenericArgs(retArg[..])
+        const runId = try enqueueInstance(
+          a, &mut mono, MonoItemKind.Fn, runDef, runArgs, NO_TY, &mut typeck.types, &typeck.traitEnv, interner, options
+        )
+        mono.tests.asMutSlice()[ti].runMonoId = runId
       }
     }
   }
@@ -5529,15 +6586,46 @@ pub fn collectMonoCrateWithLazy(
   }
 
   // 5. Worklist expansion until fixed point
-  var workIdx = 0usize
+  // The newest instance comes first, as in rustc: an infinite chain of instances then ends at the
+  // recursion limit before the other branches of a tree of them are followed.
+  var seenCount = 0usize
+  var pending = Vec<u32>.new(a)
   var constRounds: u32 = 0u32
+  var mark = MonoMark.unset()
+  var deadPending = Vec<u32>.new(a)
   while (true) {
-    while (workIdx < mono.instances.len()) {
-      const curId = @cast<u32>(workIdx)
+    while (true) {
+      while (seenCount < mono.instances.len()) {
+        try pending.push(@cast<u32>(seenCount))
+        seenCount += 1usize
+      }
+      const curId = match pending.pop() {
+        .Some(v) => v,
+        .None => { break },
+      }
+      const workIdx = @cast<usize>(curId)
+      mono.curInstance = curId
       const kind = mono.instances.asSlice()[workIdx].kind
       const selfTy = mono.instances.asSlice()[workIdx].selfTy
-      if (kind == MonoItemKind.Fn || kind == MonoItemKind.CloneShim) {
+      if (kind == MonoItemKind.Fn || kind == MonoItemKind.CloneShim || kind == MonoItemKind.CtorShim || kind == MonoItemKind.CallableShim
+        || kind == MonoItemKind.ObjectShim) {
         var shim = Option<MirBody>.None
+        if (kind == MonoItemKind.CallableShim) {
+          const inst = mono.instance(curId)
+          shim = .Some(try buildCallableShim(
+            a, &mut typeck.types, &typeck.traitEnv, &mut typeck.traitSolver, interner, inst.defId, selfTy, inst.genericArgs
+            ))
+        }
+        if (kind == MonoItemKind.ObjectShim) {
+          const inst = mono.instance(curId)
+          shim = .Some(try buildObjectShim(a, &mut typeck.types, &typeck.traitEnv, &mut typeck.traitSolver, inst.defId, inst.genericArgs))
+        }
+        if (kind == MonoItemKind.CtorShim) {
+          const inst = mono.instance(curId)
+          if let .Some(ctor) = typeck.traitEnv.getCtor(inst.defId) {
+            shim = .Some(try buildCtorShim(a, &mut typeck.types, inst.defId, &ctor, inst.genericArgs))
+          }
+        }
         if (kind == MonoItemKind.CloneShim) {
           const method = mono.instances.asSlice()[workIdx].defId
           shim = .Some(try buildCloneShim(a, &mut typeck.types, method, selfTy))
@@ -5567,11 +6655,13 @@ pub fn collectMonoCrateWithLazy(
           &mut typeck.traitEnv,
           &mut typeck.traitSolver,
           interner,
-          options
+          options,
+          false
         )
+        if (mark.isSet && kind == MonoItemKind.Fn) { try deadPending.push(curId) }
         if let .Some(b) = shim {
-          mono.instances.asMutSlice()[workIdx].bodyId = @cast<u32>(mono.cloneBodies.len())
-          try mono.cloneBodies.push(b)
+          mono.instances.asMutSlice()[workIdx].bodyId = @cast<u32>(mono.shimBodies.len())
+          try mono.shimBodies.push(b)
         }
       } else if (kind == MonoItemKind.DropGlue) {
         _ = try expandDropGlue(
@@ -5606,9 +6696,26 @@ pub fn collectMonoCrateWithLazy(
         }
         try mono.instances.asMutSlice()[workIdx].calleeDeps.push(clFnId)
       }
-      workIdx += 1usize
+      mono.curInstance = NO_MONO_ID
+      if (mono.tooDeepInstance != NO_MONO_ID) {
+        _ = try reportTooDeep(a, &mono, &typeck.types, &typeck.traitEnv, interner, diags)
+        return .Ok(mono)
+      }
     }
 
+    if (!mono.pendingVtables.isEmpty()) {
+      const vts = replace(&mut mono.pendingVtables, Vec<PendingVtable>.new(a))
+      for (var vi: usize = 0; vi < vts.len(); vi++) {
+        const v = vts.asSlice()[vi]
+        mono.curInstance = v.user
+        _ = try enqueueVtable(
+          a, &mut mono, v.concreteTy, v.traitDef, v.traitArgs, &mut typeck.types, &mut typeck.layoutEng, &typeck.adts,
+          &mut typeck.traitEnv, &mut typeck.traitSolver, interner, options
+        )
+      }
+      mono.curInstance = NO_MONO_ID
+      continue
+    }
     if let .Some(astA) = astOpt {
       if let .Some(rv) = resolverOpt {
         if (needsExternConstItems(&mono, typeck)) {
@@ -5622,10 +6729,21 @@ pub fn collectMonoCrateWithLazy(
       var evalTokens = tokensOpt
       if let .Some(c) = &ctfeAst { evalAst = c }
       if let .Some(t) = &ctfeTokens { evalTokens = .Some(t) }
-      const r = evalGenericConstUses(a, &mono, mir, externMir, evalAst, evalTokens, sourceMapOpt, interner, typeck, diags)
+      const r = evalGenericConstUses(
+        a, options, &mono, mir, externMir, lazyExts, externMeta, constEval, evalAst, evalTokens, sourceMapOpt, interner, typeck, diags
+      )
       typeck.ctfeAst = ctfeAst
       typeck.ctfeTokens = ctfeTokens
       _ = try r
+    }
+    for (var i: usize = 0; i < mono.externItemConsts.slotCount(); i++) {
+      if (!mono.externItemConsts.slotOccupied(i) || *mono.externItemConsts.slotVal(i)) { continue }
+      const defId = *mono.externItemConsts.slotKey(i)
+      *mono.externItemConsts.slotValMut(i) = true
+      if (hasConstObject(lazyExts, defId)) { continue }
+      _ = try constEval.evalInstance(
+        a, options, &mono, mir, lazyExts, externMeta, sourceMapOpt, interner, typeck, defId, GenericArgs.empty(), Span.empty(), diags
+      )
     }
     // Functions that pointers in the constants evaluated per instance name (`add::<A>` in a
     // generic impl's constant) need instances too.
@@ -5639,9 +6757,32 @@ pub fn collectMonoCrateWithLazy(
         )
       }
     }
-    if (mono.instances.len() == instsBefore || constRounds >= 16u32) { break }
     constRounds += 1u32
+    if (constRounds > 64u32) { break }
+    if (mono.instances.len() != instsBefore || !mono.pendingVtables.isEmpty()) { continue }
+
+    // The constants of functions that only code which never runs mentions have to evaluate too.
+    if (!mark.isSet) {
+      if (diags.hasErrors() || !hasDeadGenericConsts(mir, typeck)) { break }
+      mark = MonoMark.of(&mono)
+      for (var i: usize = 0; i < mono.instances.len(); i++) { try deadPending.push(@cast<u32>(i)) }
+    }
+    while (true) {
+      const id = match deadPending.pop() {
+        .Some(v) => v,
+        .None => { break },
+      }
+      const depCount = mono.instances.asSlice()[@cast<usize>(id)].calleeDeps.len()
+      if (mono.instances.asSlice()[@cast<usize>(id)].externCrateIdx != 0u32) { continue }
+      _ = try expandFnInstance(
+        a, &mut mono, id, &Option<MirBody>.None, mir, externMir, lazyExts, &typeck.constInterp, &typeck.constValues, &mut typeck.types,
+        &mut typeck.layoutEng, &typeck.adts, &mut typeck.traitEnv, &mut typeck.traitSolver, interner, options, true
+      )
+      mono.instances.asMutSlice()[@cast<usize>(id)].calleeDeps.truncate(depCount)
+    }
+    if (seenCount == mono.instances.len() && mono.pendingVtables.isEmpty()) { break }
   }
+  if (mark.isSet) { try mark.restore(a, &mut mono) }
 
   _ = try computeUnwindFacts(a, &mut mono)
 
@@ -5670,9 +6811,13 @@ pub fn collectMonoCrate(
   diags: &mut DiagBag,
 ) -> Result<MonoCrate, AllocError> {
   var emptyLazy = Vec<LazyExternalMir>.new(a)
+  const indexed = try indexCrateBodies(
+    a, astOpt, tokensOpt, sourceMapOpt, resMapOpt, interner, typeck, mir, externMir, emptyLazy.asSlice(), externMeta
+  )
+  var noEval = NoConstEval { ._unused = 0u8 }
   return collectMonoCrateWithLazy(
     a, options, astOpt, tokensOpt, sourceMapOpt, resMapOpt, .None,
-    interner, typeck, mir, externMir, emptyLazy.asMutSlice(), externMeta, diags
+    interner, typeck, indexed, &mut noEval, mir, externMir, emptyLazy.asMutSlice(), externMeta, diags
   )
 }
 

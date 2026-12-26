@@ -22,12 +22,12 @@ mod imp {
         Ptr::Target: Unpin,
     {
         #[inline(always)]
-        pub fn new(pointer: Ptr) -> Pin<Ptr> {
+        pub const fn new(pointer: Ptr) -> Pin<Ptr> {
             unsafe { Pin::new_unchecked(pointer) }
         }
 
         #[inline(always)]
-        pub fn into_inner(pin: Pin<Ptr>) -> Ptr {
+        pub const fn into_inner(pin: Pin<Ptr>) -> Ptr {
             pin.__pointer
         }
     }
@@ -50,6 +50,14 @@ mod imp {
         #[inline(always)]
         pub fn as_ref(&self) -> Pin<&Ptr::Target> {
             unsafe { Pin::new_unchecked(&*self.__pointer) }
+        }
+    }
+
+    impl<'a, Ptr: DerefMut> Pin<&'a mut Pin<Ptr>> {
+        /// Gets `Pin<&mut T>` to the pinned value of the nested pointer.
+        #[inline(always)]
+        pub fn as_deref_mut(self) -> Pin<&'a mut Ptr::Target> {
+            unsafe { self.get_unchecked_mut() }.as_mut()
         }
     }
 
@@ -81,7 +89,7 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn static_ref(r: &'static T) -> Pin<&'static T> {
+        pub const fn static_ref(r: &'static T) -> Pin<&'static T> {
             unsafe { Pin::new_unchecked(r) }
         }
     }
@@ -95,7 +103,7 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn get_mut(self) -> &'a mut T
+        pub const fn get_mut(self) -> &'a mut T
         where
             T: Unpin,
         {
@@ -122,7 +130,7 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn static_mut(r: &'static mut T) -> Pin<&'static mut T> {
+        pub const fn static_mut(r: &'static mut T) -> Pin<&'static mut T> {
             unsafe { Pin::new_unchecked(r) }
         }
     }
@@ -214,11 +222,8 @@ pub use imp::Pin;
 
 /// Pins a value on the stack: `pin!(value)` is a `Pin<&mut T>` to a temporary holding `value`.
 #[cfg(silk_rustc)]
-#[macro_export]
-macro_rules! pin {
-    ($value:expr $(,)?) => {
-        $crate::pin::Pin { __pointer: &mut { $value } }
-    };
+pub macro pin($value:expr $(,)?) {
+    $crate::pin::Pin { __pointer: &mut { $value } }
 }
 
 #[cfg(not(silk_rustc))]

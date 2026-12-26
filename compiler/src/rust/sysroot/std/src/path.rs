@@ -11,6 +11,9 @@ use crate::ffi::{OsStr, OsString};
 use crate::fs;
 use crate::io;
 
+mod more;
+pub use more::absolute;
+
 pub const MAIN_SEPARATOR: char = '/';
 pub const MAIN_SEPARATOR_STR: &str = "/";
 
@@ -40,10 +43,45 @@ pub enum Prefix<'a> {
     Disk(u8),
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, Eq)]
 pub struct PrefixComponent<'a> {
     raw: &'a OsStr,
     parsed: Prefix<'a>,
+}
+
+impl PartialEq for PrefixComponent<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parsed == other.parsed
+    }
+}
+
+impl PartialOrd for PrefixComponent<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.parsed.partial_cmp(&other.parsed)
+    }
+}
+
+impl Ord for PrefixComponent<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parsed.cmp(&other.parsed)
+    }
+}
+
+impl Hash for PrefixComponent<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parsed.hash(state);
+    }
+}
+
+impl Prefix<'_> {
+    /// Whether the prefix is one that Windows takes as it is.
+    #[inline]
+    pub fn is_verbatim(&self) -> bool {
+        matches!(self, Prefix::Verbatim(_) | Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_))
+    }
 }
 
 impl<'a> PrefixComponent<'a> {
@@ -94,136 +132,116 @@ impl AsRef<Path> for Component<'_> {
     }
 }
 
+/// The components that are left. `path` still holds the root or the leading `.` while `head` is 1.
 #[derive(Clone)]
 pub struct Components<'a> {
     path: &'a [u8],
     has_root: bool,
-    include_cur_dir: bool,
-    front_done_root: bool,
-    back_trim_done: bool,
+    head: usize,
+}
+
+/// Whether a component is passed over: the space between two separators, or a `.`.
+#[inline]
+fn is_skipped(part: &[u8]) -> bool {
+    part.is_empty() || part == b"."
 }
 
 impl<'a> Components<'a> {
-    #[inline]
     pub fn as_path(&self) -> &'a Path {
-        Path::from_bytes_internal(self.path)
-    }
-
-    fn trim_trailing_slashes(&mut self) {
-        if !self.back_trim_done {
-            self.back_trim_done = true;
-            while self.path.len() > 1 && self.path[self.path.len() - 1] == b'/' {
-                self.path = &self.path[..self.path.len() - 1];
-            }
-            if self.path == b"/" && self.front_done_root {
-                self.path = &[];
+        let mut rest = self.clone();
+        if rest.head == 0 {
+            while !rest.path.is_empty() {
+                let (part, after) = rest.first_part();
+                if !is_skipped(part) {
+                    break;
+                }
+                rest.path = after;
             }
         }
+        while rest.path.len() > rest.head {
+            let (part, before) = rest.last_part();
+            if !is_skipped(part) {
+                break;
+            }
+            rest.path = before;
+        }
+        Path::from_bytes_internal(rest.path)
     }
+
+    /// The first component of a path without head, and what follows its separator.
+    #[inline]
+    fn first_part(&self) -> (&'a [u8], &'a [u8]) {
+        let path = self.path;
+        let mut end = 0;
+        while end < path.len() {
+            if path[end] == b'/' {
+                return (&path[..end], &path[end + 1..]);
+            }
+            end += 1;
+        }
+        (path, &[])
+    }
+
+    /// The last component behind the head, and what precedes its separator.
+    #[inline]
+    fn last_part(&self) -> (&'a [u8], &'a [u8]) {
+        let path = self.path;
+        let mut start = path.len();
+        while start > self.head {
+            if path[start - 1] == b'/' {
+                return (&path[start..], &path[..start - 1]);
+            }
+            start -= 1;
+        }
+        (&path[start..], &path[..start])
+    }
+
+    #[inline]
+    fn head_component(&self) -> Component<'a> {
+        if self.has_root { Component::RootDir } else { Component::CurDir }
+    }
+}
+
+#[inline]
+fn part_component(part: &[u8]) -> Component<'_> {
+    if part == b".." { Component::ParentDir } else { Component::Normal(OsStr::from_bytes_internal(part)) }
 }
 
 impl<'a> Iterator for Components<'a> {
     type Item = Component<'a>;
 
     fn next(&mut self) -> Option<Component<'a>> {
-        self.trim_trailing_slashes();
-        if self.path.is_empty() {
-            return None;
+        if self.head == 1 {
+            self.head = 0;
+            self.path = &self.path[1..];
+            return Some(self.head_component());
         }
-        if self.has_root && !self.front_done_root {
-            self.front_done_root = true;
-            while !self.path.is_empty() && self.path[0] == b'/' {
-                self.path = &self.path[1..];
+        while !self.path.is_empty() {
+            let (part, after) = self.first_part();
+            self.path = after;
+            if !is_skipped(part) {
+                return Some(part_component(part));
             }
-            return Some(Component::RootDir);
         }
-
-        loop {
-            while !self.path.is_empty() && self.path[0] == b'/' {
-                self.path = &self.path[1..];
-            }
-            if self.path.is_empty() {
-                return None;
-            }
-            let end = self
-                .path
-                .iter()
-                .position(|&b| b == b'/')
-                .unwrap_or(self.path.len());
-            let seg = &self.path[..end];
-            self.path = &self.path[end..];
-            while !self.path.is_empty() && self.path[0] == b'/' {
-                self.path = &self.path[1..];
-            }
-            if seg == b"." {
-                if self.include_cur_dir {
-                    self.include_cur_dir = false;
-                    return Some(Component::CurDir);
-                }
-                continue;
-            }
-            self.include_cur_dir = false;
-            if seg == b".." {
-                return Some(Component::ParentDir);
-            }
-            return Some(Component::Normal(OsStr::from_bytes_internal(seg)));
-        }
+        None
     }
 }
 
 impl<'a> DoubleEndedIterator for Components<'a> {
     fn next_back(&mut self) -> Option<Component<'a>> {
-        self.trim_trailing_slashes();
-        if self.path.is_empty() {
-            return None;
+        while self.path.len() > self.head {
+            let (part, before) = self.last_part();
+            self.path = before;
+            if !is_skipped(part) {
+                return Some(part_component(part));
+            }
         }
-        loop {
-            if self.path.is_empty() {
-                return None;
-            }
-            if self.path == b"/" {
-                if self.has_root && !self.front_done_root {
-                    self.front_done_root = true;
-                    self.path = &[];
-                    return Some(Component::RootDir);
-                }
-                self.path = &[];
-                return None;
-            }
-            while self.path.len() > 1 && self.path[self.path.len() - 1] == b'/' {
-                self.path = &self.path[..self.path.len() - 1];
-            }
-            if self.path == b"/" {
-                continue;
-            }
-            let slash = self.path.iter().rposition(|&b| b == b'/');
-            let (rest, seg) = match slash {
-                Some(idx) => {
-                    let seg = &self.path[idx + 1..];
-                    let mut r = &self.path[..idx];
-                    while r.len() > 1 && r[r.len() - 1] == b'/' {
-                        r = &r[..r.len() - 1];
-                    }
-                    if r.is_empty() && self.has_root {
-                        r = b"/";
-                    }
-                    (r, seg)
-                }
-                None => (&[][..], self.path),
-            };
-            self.path = rest;
-            if seg == b"." {
-                if self.include_cur_dir && rest.is_empty() && !self.has_root {
-                    self.include_cur_dir = false;
-                    return Some(Component::CurDir);
-                }
-                continue;
-            }
-            if seg == b".." {
-                return Some(Component::ParentDir);
-            }
-            return Some(Component::Normal(OsStr::from_bytes_internal(seg)));
+        if self.head == 1 {
+            self.head = 0;
+            self.path = &[];
+            return Some(self.head_component());
         }
+        None
     }
 }
 
@@ -251,13 +269,31 @@ impl Ord for Components<'_> {
 
 impl fmt::Debug for Components<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Components").field(&self.as_path()).finish()
+        struct All<'a>(&'a Components<'a>);
+        impl fmt::Debug for All<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.clone()).finish()
+            }
+        }
+        f.debug_tuple("Components").field(&All(self)).finish()
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Iter<'a> {
     inner: Components<'a>,
+}
+
+impl fmt::Debug for Iter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct All<'a>(&'a Iter<'a>);
+        impl fmt::Debug for All<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.clone()).finish()
+            }
+        }
+        f.debug_tuple("Iter").field(&All(self)).finish()
+    }
 }
 
 impl<'a> Iter<'a> {
@@ -368,16 +404,11 @@ impl Path {
     pub fn components(&self) -> Components<'_> {
         let bytes = self.inner.as_encoded_bytes();
         let has_root = bytes.first() == Some(&b'/');
-        let include_cur_dir = !has_root
-            && (bytes == b"."
-                || bytes.starts_with(b"./")
-                || bytes.starts_with(b".//"));
+        let current = bytes == b"." || bytes.starts_with(b"./");
         Components {
             path: bytes,
             has_root,
-            include_cur_dir,
-            front_done_root: false,
-            back_trim_done: false,
+            head: (has_root || current) as usize,
         }
     }
 
@@ -602,9 +633,16 @@ impl Ord for Path {
 
 impl Hash for Path {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for c in self.components() {
-            c.hash(state);
+        // Separators and what they enclose do not count, and the lengths tell `a/b` from `ab`.
+        let mut lengths = 0usize;
+        for (i, part) in self.as_os_str().as_encoded_bytes().split(|b| *b == b'/').enumerate() {
+            if part.is_empty() || (i > 0 && part == b".") {
+                continue;
+            }
+            state.write(part);
+            lengths = lengths.wrapping_add(part.len()).rotate_right(2);
         }
+        state.write_usize(lengths);
     }
 }
 
@@ -661,13 +699,6 @@ impl AsRef<Path> for OsString {
     #[inline]
     fn as_ref(&self) -> &Path {
         Path::new(self)
-    }
-}
-
-impl Default for &Path {
-    #[inline]
-    fn default() -> Self {
-        Path::new("")
     }
 }
 
@@ -740,12 +771,9 @@ impl PathBuf {
         let Some(stem) = self.file_stem() else {
             return false;
         };
-        let Some(fname) = self.file_name() else {
-            return false;
-        };
-        let fname_len = fname.len();
-        let stem_len = stem.len();
-        let trim_len = self.inner.len() - (fname_len - stem_len);
+        // Separators behind the name go too.
+        let trim_len = stem.as_encoded_bytes().as_ptr() as usize + stem.len()
+            - self.inner.as_encoded_bytes().as_ptr() as usize;
         let mut bytes = core::mem::take(&mut self.inner).into_encoded_bytes();
         bytes.truncate(trim_len);
         let ext = extension.as_ref().as_encoded_bytes();

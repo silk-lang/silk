@@ -4,17 +4,35 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::sync::{LockResult, PoisonError, TryLockError, TryLockResult};
-use crate::sys::unix::{futex_wait, futex_wake_all, futex_wake_one};
+#[cfg(target_os = "linux")]
+use crate::sys::unix::futex_wait;
+use crate::sys::unix::{futex_wake_all, futex_wake_one};
 
-const WRITE_LOCKED: u32 = (1 << 30) - 1;
+/// The state of the lock: how many readers hold it, or that a writer does, and who waits.
 const LOCKED_MASK: u32 = (1 << 30) - 1;
-const WRITERS_WAITING: u32 = 1 << 30;
-const READERS_WAITING: u32 = 1 << 31;
-const MAX_READERS: u32 = WRITE_LOCKED - 1;
+const WRITE_LOCKED: u32 = LOCKED_MASK;
+const MAX_READERS: u32 = LOCKED_MASK - 1;
+/// Readers sleep on `state`.
+const READERS_WAITING: u32 = 1 << 30;
+/// Writers sleep on `writer_notify`.
+const WRITERS_WAITING: u32 = 1 << 31;
 
 struct RawRwLock {
     state: AtomicU32,
+    /// Counts the wakeups of writers, so that a writer that goes to sleep misses none.
     writer_notify: AtomicU32,
+}
+
+#[inline]
+fn is_unlocked(state: u32) -> bool {
+    state & LOCKED_MASK == 0
+}
+
+/// Whether a reader may take the lock. It may not when others wait, so that writers get their turn;
+/// that includes readers, whom the thread that unlocks wakes if there is no writer.
+#[inline]
+fn is_readable(state: u32) -> bool {
+    state & LOCKED_MASK < MAX_READERS && state & (READERS_WAITING | WRITERS_WAITING) == 0
 }
 
 impl RawRwLock {
@@ -27,109 +45,62 @@ impl RawRwLock {
 
     #[inline]
     fn try_read(&self) -> bool {
-        let mut s = self.state.load(Ordering::Relaxed);
-        loop {
-            if (s & LOCKED_MASK) >= MAX_READERS {
-                return false;
-            }
-            if (s & WRITERS_WAITING) != 0 {
-                return false;
-            }
-            match self
-                .state
-                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(cur) => s = cur,
-            }
-        }
+        self.state
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |s| is_readable(s).then_some(s + 1))
+            .is_ok()
     }
 
     #[inline]
     fn read(&self) {
-        let s = self.state.load(Ordering::Relaxed);
-        if (s & LOCKED_MASK) < MAX_READERS
-            && (s & WRITERS_WAITING) == 0
-            && self
-                .state
-                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-        {
-            return;
+        if !self.try_read() {
+            self.read_contended();
         }
-        self.read_contended();
     }
 
     #[cold]
     fn read_contended(&self) {
-        let mut s = self.state.load(Ordering::Relaxed);
+        let mut slept = false;
+        let mut state = self.state.load(Ordering::Relaxed);
         loop {
-            if (s & LOCKED_MASK) < MAX_READERS && (s & WRITERS_WAITING) == 0 {
-                match self.state.compare_exchange_weak(
-                    s,
-                    s + 1,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
+            // A writer that turns into a reader lets the woken readers in before other writers.
+            let locked = state & LOCKED_MASK;
+            let downgraded = slept && state & READERS_WAITING == 0 && locked != 0 && locked < MAX_READERS;
+            if downgraded || is_readable(state) {
+                match self.state.compare_exchange_weak(state, state + 1, Ordering::Acquire, Ordering::Relaxed) {
                     Ok(_) => return,
-                    Err(cur) => {
-                        s = cur;
-                        continue;
-                    }
+                    Err(s) => state = s,
                 }
+                continue;
             }
-            if (s & LOCKED_MASK) == MAX_READERS {
-                panic!("too many active readers on RwLock");
-            }
-            let wait_val = s | READERS_WAITING;
-            if (s & READERS_WAITING) == 0 {
-                if let Err(cur) = self.state.compare_exchange_weak(
-                    s,
-                    wait_val,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    s = cur;
+            assert!(locked != MAX_READERS, "too many active read locks on RwLock");
+            if state & READERS_WAITING == 0 {
+                let waiting = state | READERS_WAITING;
+                if let Err(s) =
+                    self.state.compare_exchange(state, waiting, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    state = s;
                     continue;
                 }
             }
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = futex_wait(&self.state, wait_val, None);
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                crate::thread::yield_now();
-            }
-            s = self.state.load(Ordering::Relaxed);
+            wait(&self.state, state | READERS_WAITING);
+            slept = true;
+            state = self.state.load(Ordering::Relaxed);
         }
     }
 
     #[inline]
     unsafe fn read_unlock(&self) {
-        let s = self.state.fetch_sub(1, Ordering::Release) - 1;
-        if (s & LOCKED_MASK) == 0 && (s & WRITERS_WAITING) != 0 {
-            self.wake_writer();
+        let state = self.state.fetch_sub(1, Ordering::Release) - 1;
+        if is_unlocked(state) && state & WRITERS_WAITING != 0 {
+            self.wake(state);
         }
     }
 
     #[inline]
     fn try_write(&self) -> bool {
-        let mut s = self.state.load(Ordering::Relaxed);
-        loop {
-            if (s & LOCKED_MASK) != 0 {
-                return false;
-            }
-            match self.state.compare_exchange_weak(
-                s,
-                s | WRITE_LOCKED,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(cur) => s = cur,
-            }
-        }
+        self.state
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |s| is_unlocked(s).then_some(s + WRITE_LOCKED))
+            .is_ok()
     }
 
     #[inline]
@@ -145,75 +116,97 @@ impl RawRwLock {
 
     #[cold]
     fn write_contended(&self) {
-        let mut s = self.state.load(Ordering::Relaxed);
+        let mut state = self.state.load(Ordering::Relaxed);
+        // After a sleep other writers may still sleep, and only this one knows to keep the bit.
+        let mut others = 0;
         loop {
-            if (s & LOCKED_MASK) == 0 {
-                match self.state.compare_exchange_weak(
-                    s,
-                    s | WRITE_LOCKED,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
+            if is_unlocked(state) {
+                let locked = state | WRITE_LOCKED | others;
+                match self.state.compare_exchange_weak(state, locked, Ordering::Acquire, Ordering::Relaxed) {
                     Ok(_) => return,
-                    Err(cur) => {
-                        s = cur;
-                        continue;
-                    }
+                    Err(s) => state = s,
                 }
+                continue;
             }
-            let wn = self.writer_notify.load(Ordering::Acquire);
-            if (s & WRITERS_WAITING) == 0 {
-                if let Err(cur) = self.state.compare_exchange_weak(
-                    s,
-                    s | WRITERS_WAITING,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    s = cur;
+            if state & WRITERS_WAITING == 0 {
+                let waiting = state | WRITERS_WAITING;
+                if let Err(s) =
+                    self.state.compare_exchange(state, waiting, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    state = s;
                     continue;
                 }
             }
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = futex_wait(&self.writer_notify, wn, None);
+            others = WRITERS_WAITING;
+            let seen = self.writer_notify.load(Ordering::Acquire);
+            state = self.state.load(Ordering::Relaxed);
+            if is_unlocked(state) || state & WRITERS_WAITING == 0 {
+                continue;
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = wn;
-                crate::thread::yield_now();
-            }
-            s = self.state.load(Ordering::Relaxed);
+            wait(&self.writer_notify, seen);
+            state = self.state.load(Ordering::Relaxed);
         }
     }
 
     #[inline]
     unsafe fn write_unlock(&self) {
-        let prev = self
-            .state
-            .fetch_and(!(WRITE_LOCKED | READERS_WAITING | WRITERS_WAITING), Ordering::Release);
-        if (prev & READERS_WAITING) != 0 {
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = futex_wake_all(&self.state);
-            }
-        }
-        if (prev & WRITERS_WAITING) != 0 {
-            self.writer_notify.fetch_add(1, Ordering::Release);
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = futex_wake_one(&self.writer_notify);
-            }
+        let state = self.state.fetch_sub(WRITE_LOCKED, Ordering::Release) - WRITE_LOCKED;
+        if state != 0 {
+            self.wake(state);
         }
     }
 
-    #[cold]
-    fn wake_writer(&self) {
-        let _ = self.state.fetch_and(!WRITERS_WAITING, Ordering::Release);
-        self.writer_notify.fetch_add(1, Ordering::Release);
-        #[cfg(target_os = "linux")]
-        unsafe {
-            let _ = futex_wake_one(&self.writer_notify);
+    /// Turns the lock of a writer into one of a reader.
+    unsafe fn downgrade(&self) {
+        let prev = self.state.fetch_sub(WRITE_LOCKED - 1, Ordering::Release);
+        if prev & READERS_WAITING != 0 {
+            self.state.fetch_sub(READERS_WAITING, Ordering::Relaxed);
+            unsafe { futex_wake_all(&self.state) };
         }
+    }
+
+    /// Wakes a writer, or all readers when no writer sleeps, after the lock became free. When
+    /// another thread has locked it since, that one wakes them later.
+    #[cold]
+    fn wake(&self, mut state: u32) {
+        let change = |from, to| self.state.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
+        if state == WRITERS_WAITING {
+            match change(state, 0) {
+                Ok(_) => {
+                    self.wake_writer();
+                    return;
+                }
+                Err(s) => state = s,
+            }
+        }
+        if state == READERS_WAITING | WRITERS_WAITING {
+            if change(state, READERS_WAITING).is_err() || self.wake_writer() {
+                return;
+            }
+            state = READERS_WAITING;
+        }
+        if state == READERS_WAITING && change(state, 0).is_ok() {
+            unsafe { futex_wake_all(&self.state) };
+        }
+    }
+
+    /// Whether a writer slept.
+    fn wake_writer(&self) -> bool {
+        self.writer_notify.fetch_add(1, Ordering::Release);
+        unsafe { futex_wake_one(&self.writer_notify) > 0 }
+    }
+}
+
+/// Sleeps until a wakeup, unless `futex` is not `expected`.
+fn wait(futex: &AtomicU32, expected: u32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = futex_wait(futex, expected, None);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (futex, expected);
+        crate::thread::yield_now();
     }
 }
 
@@ -368,11 +361,11 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLock<T> {
                 d.field("data", &&**err.get_ref());
             }
             Err(TryLockError::WouldBlock) => {
-                d.field("data", &"<locked>");
+                d.field("data", &format_args!("<locked>"));
             }
         }
         d.field("poisoned", &self.is_poisoned());
-        d.finish()
+        d.finish_non_exhaustive()
     }
 }
 
@@ -402,6 +395,21 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLockReadGuard<'_, T> {
 impl<T: ?Sized + fmt::Display> fmt::Display for RwLockReadGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (**self).fmt(f)
+    }
+}
+
+impl<'rwlock, T: ?Sized> RwLockWriteGuard<'rwlock, T> {
+    /// Lets other readers in, without a writer in between.
+    pub fn downgrade(s: Self) -> RwLockReadGuard<'rwlock, T> {
+        let guard = core::mem::ManuallyDrop::new(s);
+        let lock = guard.lock;
+        if !guard.panicking && crate::thread::panicking() {
+            lock.poison.store(true, Ordering::Relaxed);
+        }
+        unsafe {
+            lock.inner.downgrade();
+        }
+        RwLockReadGuard { lock, _not_send: core::marker::PhantomData }
     }
 }
 

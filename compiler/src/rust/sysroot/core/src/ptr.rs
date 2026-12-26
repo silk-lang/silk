@@ -13,12 +13,14 @@ use crate::option::Option::{self, None, Some};
 
 /// Creates a null raw pointer.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn null<T>() -> *const T {
     0usize as *const T
 }
 
 /// Creates a null mutable raw pointer.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn null_mut<T>() -> *mut T {
     0usize as *mut T
 }
@@ -43,7 +45,7 @@ pub const fn from_ref<T: ?Sized>(r: &T) -> *const T {
 
 /// Converts a mutable reference to a mutable raw pointer.
 #[inline(always)]
-pub fn from_mut<T: ?Sized>(r: &mut T) -> *mut T {
+pub const fn from_mut<T: ?Sized>(r: &mut T) -> *mut T {
     r as *mut T
 }
 
@@ -65,6 +67,78 @@ macro_rules! addr_of_mut {
 
 pub use crate::addr_of;
 pub use crate::addr_of_mut;
+
+/// Creates a pointer with the given address and no provenance.
+#[inline(always)]
+pub const fn without_provenance<T>(addr: usize) -> *const T {
+    addr as *const T
+}
+
+/// Creates a mutable pointer with the given address and no provenance.
+#[inline(always)]
+pub const fn without_provenance_mut<T>(addr: usize) -> *mut T {
+    addr as *mut T
+}
+
+/// Converts an address back to a pointer, with some previously exposed provenance.
+#[inline(always)]
+pub const fn with_exposed_provenance<T>(addr: usize) -> *const T {
+    addr as *const T
+}
+
+/// Converts an address back to a mutable pointer, with some previously exposed provenance.
+#[inline(always)]
+pub const fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
+    addr as *mut T
+}
+
+/// Hashes the address (and metadata) of a pointer, not the value it points to.
+#[inline]
+pub fn hash<T: ?Sized, S: Hasher>(hashee: *const T, into: &mut S) {
+    hashee.hash(into);
+}
+
+/// `p` pointing to `data` instead, with the metadata of `p`.
+#[inline(always)]
+pub(crate) const fn set_data<T: ?Sized>(p: *const T, data: *const u8) -> *const T {
+    let mut raw = p;
+    // The data pointer is the first word of a wide pointer.
+    unsafe { *((&mut raw as *mut *const T) as *mut *const u8) = data };
+    raw
+}
+
+/// The same for mutable pointers.
+#[inline(always)]
+pub(crate) const fn set_data_mut<T: ?Sized>(p: *mut T, data: *mut u8) -> *mut T {
+    set_data(p as *const T, data as *const u8) as *mut T
+}
+
+/// The number of elements of `size` bytes to add to `addr` until it is a multiple of `align`, a power
+/// of two, or `usize::MAX` when no number is enough.
+pub(crate) fn align_offset(addr: usize, size: usize, align: usize) -> usize {
+    let off = addr & (align - 1);
+    if off == 0 {
+        return 0;
+    }
+    if size == 1 {
+        return align - off;
+    }
+    let shift = if size == 0 { align.trailing_zeros() } else { size.trailing_zeros().min(align.trailing_zeros()) };
+    let gcd = 1usize << shift;
+    if off & (gcd - 1) != 0 {
+        return usize::MAX;
+    }
+    let modulus = align >> shift;
+    let stride = (size >> shift) & (modulus - 1);
+    // The inverse of an odd number modulo a power of two; every step doubles the number of right bits.
+    let mut inv = stride;
+    let mut bits = 3;
+    while bits < usize::BITS {
+        inv = inv.wrapping_mul(2usize.wrapping_sub(stride.wrapping_mul(inv)));
+        bits *= 2;
+    }
+    ((align - off) >> shift).wrapping_mul(inv) & (modulus - 1)
+}
 
 /// Copies `count * size_of::<T>()` bytes from `src` to `dst`. The source and destination may overlap.
 #[inline(always)]
@@ -145,7 +219,7 @@ pub const unsafe fn write_unaligned<T>(dst: *mut T, src: T) {
 
 /// Moves `src` into the pointed `dst`, returning the previous `dst` value.
 #[inline]
-pub unsafe fn replace<T>(dst: *mut T, src: T) -> T {
+pub const unsafe fn replace<T>(dst: *mut T, src: T) -> T {
     let old = read(dst);
     write(dst, src);
     old
@@ -154,7 +228,7 @@ pub unsafe fn replace<T>(dst: *mut T, src: T) -> T {
 /// Swaps the values at two mutable locations of the same type, without deinitializing either.
 /// The regions may overlap.
 #[inline]
-pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
+pub const unsafe fn swap<T>(x: *mut T, y: *mut T) {
     let mut tmp = MaybeUninit::<T>::uninit();
     copy_nonoverlapping(x, tmp.as_mut_ptr(), 1);
     copy(y, x, 1);
@@ -163,14 +237,15 @@ pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
 
 /// Swaps `count * size_of::<T>()` bytes between two non-overlapping regions `x` and `y`.
 #[inline]
-pub unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
+pub const unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
     let mut a = x as *mut u8;
     let mut b = y as *mut u8;
     let total = count * mem::size_of::<T>();
     let mut i = 0usize;
+    // The bytes may be padding, or parts of pointers.
     while i + 8 <= total {
-        let pa = a.add(i) as *mut u64;
-        let pb = b.add(i) as *mut u64;
+        let pa = a.add(i) as *mut MaybeUninit<u64>;
+        let pb = b.add(i) as *mut MaybeUninit<u64>;
         let va = read_unaligned(pa);
         let vb = read_unaligned(pb);
         write_unaligned(pa, vb);
@@ -178,10 +253,11 @@ pub unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
         i += 8;
     }
     while i < total {
-        let va = *a.add(i);
-        let vb = *b.add(i);
-        *a.add(i) = vb;
-        *b.add(i) = va;
+        let pa = a.add(i) as *mut MaybeUninit<u8>;
+        let pb = b.add(i) as *mut MaybeUninit<u8>;
+        let va = *pa;
+        *pa = *pb;
+        *pb = va;
         i += 1;
     }
 }
@@ -255,7 +331,7 @@ pub fn fn_addr_eq<T: Copy, U: Copy>(f: T, g: U) -> bool {
 #[cfg_attr(silk_rustc, lang = "non_null")]
 #[repr(transparent)]
 pub struct NonNull<T: ?Sized> {
-    pointer: *const T,
+    pub(crate) pointer: *const T,
 }
 
 impl<T: ?Sized> Clone for NonNull<T> {
@@ -342,6 +418,40 @@ impl<T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<NonNull<U>> for NonNull<T> 
 impl<T: ?Sized + Unsize<U>, U: ?Sized> DispatchFromDyn<NonNull<U>> for NonNull<T> {}
 
 impl<T> NonNull<T> {
+    /// Creates a pointer with the given address and no provenance.
+    #[inline(always)]
+    pub const fn without_provenance(addr: crate::num::NonZeroUsize) -> Self {
+        NonNull {
+            pointer: addr.get() as *const T,
+        }
+    }
+
+    /// Converts an address back to a pointer, with some previously exposed provenance.
+    #[inline(always)]
+    pub fn with_exposed_provenance(addr: crate::num::NonZeroUsize) -> Self {
+        NonNull {
+            pointer: addr.get() as *const T,
+        }
+    }
+
+    /// The number of elements to add until the pointer is aligned to `align`.
+    #[inline]
+    pub fn align_offset(self, align: usize) -> usize {
+        self.as_ptr().align_offset(align)
+    }
+
+    /// Whether the pointer is aligned for `T`.
+    #[inline]
+    pub fn is_aligned(self) -> bool {
+        self.as_ptr().is_aligned()
+    }
+
+    /// The distance to `origin`, which must not be larger than `self`, in units of `T`.
+    #[inline(always)]
+    pub const unsafe fn offset_from_unsigned(self, origin: NonNull<T>) -> usize {
+        self.offset_from(origin) as usize
+    }
+
     /// Creates a new `NonNull` that is dangling, but well-aligned.
     #[inline(always)]
     pub const fn dangling() -> Self {
@@ -432,13 +542,13 @@ impl<T> NonNull<T> {
 
     /// Replaces the value at `self` with `src`, returning the old value.
     #[inline(always)]
-    pub unsafe fn replace(self, src: T) -> T {
+    pub const unsafe fn replace(self, src: T) -> T {
         replace(self.as_ptr(), src)
     }
 
     /// Swaps the values at `self` and `with`.
     #[inline(always)]
-    pub unsafe fn swap(self, with: NonNull<T>) {
+    pub const unsafe fn swap(self, with: NonNull<T>) {
         swap(self.as_ptr(), with.as_ptr());
     }
 
@@ -474,12 +584,50 @@ impl<T> NonNull<T> {
 
     /// Returns a mutable reference to `MaybeUninit<T>`.
     #[inline(always)]
-    pub unsafe fn as_uninit_mut<'a>(self) -> &'a mut MaybeUninit<T> {
+    pub const unsafe fn as_uninit_mut<'a>(self) -> &'a mut MaybeUninit<T> {
         &mut *(self.as_ptr() as *mut MaybeUninit<T>)
     }
 }
 
 impl<T: ?Sized> NonNull<T> {
+    /// Converts a reference to a `NonNull` pointer.
+    #[inline(always)]
+    pub const fn from_ref(r: &T) -> Self {
+        NonNull { pointer: r as *const T }
+    }
+
+    /// Converts a mutable reference to a `NonNull` pointer.
+    #[inline(always)]
+    pub const fn from_mut(r: &mut T) -> Self {
+        NonNull {
+            pointer: r as *mut T as *const T,
+        }
+    }
+
+    /// Exposes the provenance of the pointer and returns its address.
+    #[inline(always)]
+    pub fn expose_provenance(self) -> crate::num::NonZeroUsize {
+        self.addr()
+    }
+
+    /// The pointer with the address that `f` makes of the present one.
+    #[inline(always)]
+    pub fn map_addr<F: crate::ops::FnOnce(crate::num::NonZeroUsize) -> crate::num::NonZeroUsize>(self, f: F) -> Self {
+        self.with_addr(f(self.addr()))
+    }
+
+    /// The distance between two pointers in bytes.
+    #[inline(always)]
+    pub const unsafe fn byte_offset_from<U: ?Sized>(self, origin: NonNull<U>) -> isize {
+        self.pointer.byte_offset_from(origin.pointer)
+    }
+
+    /// The distance to `origin`, which must not be larger than `self`, in bytes.
+    #[inline(always)]
+    pub const unsafe fn byte_offset_from_unsigned<U: ?Sized>(self, origin: NonNull<U>) -> usize {
+        self.pointer.byte_offset_from_unsigned(origin.pointer)
+    }
+
     /// Creates a new `NonNull` without checking for null.
     #[inline(always)]
     pub const unsafe fn new_unchecked(ptr: *mut T) -> Self {
@@ -508,7 +656,7 @@ impl<T: ?Sized> NonNull<T> {
 
     /// Returns a unique reference to the value.
     #[inline(always)]
-    pub unsafe fn as_mut<'a>(&mut self) -> &'a mut T {
+    pub const unsafe fn as_mut<'a>(&mut self) -> &'a mut T {
         &mut *self.as_ptr()
     }
 
@@ -535,11 +683,9 @@ impl<T: ?Sized> NonNull<T> {
     /// Offsets the pointer by `count` bytes.
     #[inline(always)]
     pub const unsafe fn byte_offset(self, count: isize) -> Self {
-        let p = (self.pointer as *const u8).offset(count);
-        let mut raw = self.pointer;
-        let slot = (&mut raw as *mut *const T) as *mut *const u8;
-        *slot = p;
-        NonNull { pointer: raw }
+        NonNull {
+            pointer: set_data(self.pointer, (self.pointer as *const u8).offset(count)),
+        }
     }
 
     /// Adds `count` bytes to the pointer.
@@ -588,7 +734,19 @@ impl<T> NonNull<[T]> {
 
     /// Returns a mutable reference to a slice of `MaybeUninit<T>`.
     #[inline(always)]
-    pub unsafe fn as_uninit_slice_mut<'a>(self) -> &'a mut [MaybeUninit<T>] {
+    pub const unsafe fn as_uninit_slice_mut<'a>(self) -> &'a mut [MaybeUninit<T>] {
         crate::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut MaybeUninit<T>, self.len())
+    }
+}
+
+impl<T> crate::default::Default for *const T {
+    fn default() -> Self {
+        null()
+    }
+}
+
+impl<T> crate::default::Default for *mut T {
+    fn default() -> Self {
+        null_mut()
     }
 }

@@ -80,6 +80,41 @@ pub struct Ready<T>(Option<T>);
 
 impl<T> Unpin for Ready<T> {}
 
+impl<T> Ready<T> {
+    /// The value, unless the future was polled to completion already.
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    pub fn into_inner(self) -> T {
+        self.0.expect("Called `into_inner()` on `Ready` after completion")
+    }
+}
+
+impl<T: Clone> Clone for Ready<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Ready(self.0.clone())
+    }
+}
+
+impl<T: crate::fmt::Debug> crate::fmt::Debug for Ready<T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_tuple("Ready").field(&self.0).finish()
+    }
+}
+
+impl<T> Clone for Pending<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        pending()
+    }
+}
+
+impl<T> crate::fmt::Debug for Pending<T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("Pending").finish()
+    }
+}
+
 #[inline]
 pub fn ready<T>(t: T) -> Ready<T> {
     Ready(Some(t))
@@ -114,5 +149,11 @@ impl<T, F: FnMut(&mut Context<'_>) -> Poll<T>> Future for PollFn<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let me = unsafe { self.get_unchecked_mut() };
         (me.f)(cx)
+    }
+}
+
+impl<F> crate::fmt::Debug for PollFn<F> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("PollFn").finish()
     }
 }

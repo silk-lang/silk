@@ -7,11 +7,13 @@ use crate::convert::From;
 use crate::default::Default;
 use crate::fmt;
 use crate::marker::{Copy, Send, Sync};
+use crate::ops::FnMut;
 use crate::option::Option::{self, None, Some};
 use crate::ptr;
 use crate::result::Result::{self, Err, Ok};
 
 /// Atomic memory orderings.
+#[derive(Hash)]
 pub enum Ordering {
     Relaxed,
     Release,
@@ -28,6 +30,7 @@ impl Clone for Ordering {
 }
 impl Copy for Ordering {}
 
+#[automatically_derived]
 impl PartialEq for Ordering {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -326,7 +329,7 @@ impl AtomicBool {
     }
 
     #[inline]
-    pub fn into_inner(self) -> bool {
+    pub const fn into_inner(self) -> bool {
         self.v.into_inner() != 0
     }
 
@@ -516,7 +519,7 @@ impl AtomicBool {
         mut f: F,
     ) -> Result<bool, bool>
     where
-        F: crate::ops::FnMut(bool) -> Option<bool>,
+        F: FnMut(bool) -> Option<bool>,
     {
         let mut prev = self.load(fetch_order);
         while let Some(next) = f(prev) {
@@ -593,7 +596,7 @@ impl<T> AtomicPtr<T> {
     }
 
     #[inline]
-    pub fn into_inner(self) -> *mut T {
+    pub const fn into_inner(self) -> *mut T {
         self.p.into_inner()
     }
 
@@ -822,22 +825,10 @@ macro_rules! atomic_int {
                 unsafe { &mut *(v as *mut $int as *mut Self) }
             }
 
-            #[inline]
-            pub fn as_mut_slice(this: &mut [$name]) -> &mut [$int] {
-                unsafe {
-                    crate::slice::from_raw_parts_mut(this.as_mut_ptr() as *mut $int, this.len())
-                }
-            }
+
 
             #[inline]
-            pub fn from_mut_slice(slice: &mut [$int]) -> &mut [$name] {
-                unsafe {
-                    crate::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut $name, slice.len())
-                }
-            }
-
-            #[inline]
-            pub fn into_inner(self) -> $int {
+            pub const fn into_inner(self) -> $int {
                 self.v.into_inner()
             }
 
@@ -1154,3 +1145,134 @@ atomic_int!(AtomicUsize, usize, AtomicUsize, 8, unsigned);
 atomic_int!(AtomicIsize, isize, AtomicIsize, 4, signed);
 #[cfg(target_pointer_width = "32")]
 atomic_int!(AtomicUsize, usize, AtomicUsize, 4, unsigned);
+
+/// The initial values that `const fn new` replaced.
+macro_rules! init_consts {
+    ($($(#[$cfg:meta])* $name:ident $t:ident $new:literal;)*) => {$(
+        $(#[$cfg])*
+        #[deprecated(since = "1.34.0", note = "the `new` function is now preferred")]
+        pub const $name: $t = $t::new($new);
+    )*};
+}
+
+init_consts! {
+    ATOMIC_BOOL_INIT AtomicBool false;
+    ATOMIC_ISIZE_INIT AtomicIsize 0;
+    ATOMIC_USIZE_INIT AtomicUsize 0;
+}
+
+/// The orderings of a failed exchange that `compare_and_swap` stands for.
+const fn failure_ordering(order: Ordering) -> Ordering {
+    match order {
+        Ordering::Release | Ordering::Relaxed => Ordering::Relaxed,
+        Ordering::SeqCst => Ordering::SeqCst,
+        Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+    }
+}
+
+macro_rules! atomic_updates {
+    ($([$($generics:tt)*] $name:ty, $value:ty;)*) => {$(
+        impl $($generics)* $name {
+            /// The values of atomics that nobody else can reach.
+            #[inline]
+            pub const fn get_mut_slice(this: &mut [Self]) -> &mut [$value] {
+                unsafe { &mut *(this as *mut [Self] as *mut [$value]) }
+            }
+
+            /// Atomic access to values that nobody else can reach.
+            #[inline]
+            pub const fn from_mut_slice(v: &mut [$value]) -> &mut [Self] {
+                unsafe { &mut *(v as *mut [$value] as *mut [Self]) }
+            }
+
+            #[inline]
+            #[deprecated(since = "1.50.0", note = "Use `compare_exchange` or `compare_exchange_weak` instead")]
+            pub fn compare_and_swap(&self, current: $value, new: $value, order: Ordering) -> $value {
+                match self.compare_exchange(current, new, order, failure_ordering(order)) {
+                    Ok(old) => old,
+                    Err(old) => old,
+                }
+            }
+
+            /// Replaces the value by what `f` gives until no other thread comes between, or `f`
+            /// gives nothing.
+            #[inline]
+            pub fn try_update(
+                &self,
+                set_order: Ordering,
+                fetch_order: Ordering,
+                f: impl FnMut($value) -> Option<$value>,
+            ) -> Result<$value, $value> {
+                self.fetch_update(set_order, fetch_order, f)
+            }
+
+            /// Replaces the value by what `f` gives, and returns the old one.
+            #[inline]
+            pub fn update(
+                &self,
+                set_order: Ordering,
+                fetch_order: Ordering,
+                mut f: impl FnMut($value) -> $value,
+            ) -> $value {
+                let mut old = self.load(fetch_order);
+                loop {
+                    match self.compare_exchange_weak(old, f(old), set_order, fetch_order) {
+                        Ok(old) => return old,
+                        Err(changed) => old = changed,
+                    }
+                }
+            }
+        }
+    )*};
+}
+
+atomic_updates! {
+    [] AtomicBool, bool;
+    [<T>] AtomicPtr<T>, *mut T;
+    [] AtomicI8, i8;
+    [] AtomicU8, u8;
+    [] AtomicI16, i16;
+    [] AtomicU16, u16;
+    [] AtomicI32, i32;
+    [] AtomicU32, u32;
+    [] AtomicIsize, isize;
+    [] AtomicUsize, usize;
+}
+
+#[cfg(target_has_atomic = "64")]
+atomic_updates! {
+    [] AtomicI64, i64;
+    [] AtomicU64, u64;
+}
+
+macro_rules! address_bits {
+    ($($method:ident $op:tt;)*) => {
+        impl<T> AtomicPtr<T> {$(
+            /// Changes the address of the pointer and returns the old pointer.
+            #[inline]
+            pub fn $method(&self, val: usize, order: Ordering) -> *mut T {
+                let mut old = self.load(Ordering::Relaxed);
+                loop {
+                    let new = old.map_addr(|addr| addr $op val);
+                    match self.compare_exchange_weak(old, new, order, Ordering::Relaxed) {
+                        Ok(old) => return old,
+                        Err(changed) => old = changed,
+                    }
+                }
+            }
+        )*}
+    };
+}
+
+address_bits! {
+    fetch_or |;
+    fetch_and &;
+    fetch_xor ^;
+}
+
+/// Tells the processor that it is in a spin loop.
+#[inline]
+#[deprecated(since = "1.51.0", note = "use hint::spin_loop instead")]
+pub fn spin_loop_hint() {
+    crate::hint::spin_loop()
+}

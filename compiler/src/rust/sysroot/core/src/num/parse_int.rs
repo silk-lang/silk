@@ -7,6 +7,7 @@ use crate::marker::Copy;
 use crate::result::Result::{self, Err, Ok};
 
 /// Enum to store the various types of errors that can cause parsing an integer to fail.
+#[derive(Hash)]
 pub enum IntErrorKind {
     Empty,
     InvalidDigit,
@@ -22,6 +23,7 @@ impl Clone for IntErrorKind {
     }
 }
 impl Copy for IntErrorKind {}
+#[automatically_derived]
 impl PartialEq for IntErrorKind {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -58,10 +60,10 @@ impl ParseIntError {
 impl Clone for ParseIntError {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        ParseIntError { kind: self.kind }
     }
 }
-impl Copy for ParseIntError {}
+#[automatically_derived]
 impl PartialEq for ParseIntError {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -94,7 +96,7 @@ impl fmt::Display for ParseIntError {
 impl crate::error::Error for ParseIntError {}
 
 #[inline]
-fn char_to_digit(b: u8, radix: u32) -> crate::option::Option<u32> {
+const fn char_to_digit(b: u8, radix: u32) -> crate::option::Option<u32> {
     let d = match b {
         b'0'..=b'9' => (b - b'0') as u32,
         b'a'..=b'z' => (b - b'a') as u32 + 10,
@@ -111,18 +113,67 @@ fn char_to_digit(b: u8, radix: u32) -> crate::option::Option<u32> {
 #[cold]
 #[inline(never)]
 #[cfg_attr(silk_rustc, track_caller)]
-fn radix_fail(radix: u32) -> ! {
+const fn radix_fail(radix: u32) -> ! {
     let args = [fmt::ArgumentV1::new(&radix, fmt::Display::fmt)];
     let pieces = ["from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found ", ""];
     crate::panicking::panic_fmt(fmt::Arguments::new_v1(&pieces, &args))
 }
 
-pub(crate) fn parse_unsigned_u128(
+/// Parses a number whose magnitude is at most `neg` behind a `-`, if `signed`, and `pos` otherwise.
+/// The result is the number as the low 64 bits of two's complement.
+pub(crate) const fn parse_u64(
+    src: &str,
+    radix: u32,
+    signed: bool,
+    neg: u64,
+    pos: u64,
+) -> Result<u64, ParseIntError> {
+    if radix < 2 || radix > 36 {
+        radix_fail(radix)
+    }
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return Err(ParseIntError { kind: IntErrorKind::Empty });
+    }
+    let is_neg = signed && bytes[0] == b'-';
+    let mut i = if is_neg || bytes[0] == b'+' { 1 } else { 0 };
+    if i == len {
+        return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
+    }
+    let limit = if is_neg { neg } else { pos };
+    let r = radix as u64;
+    let cut = limit / r;
+    let mut acc = 0u64;
+    while i < len {
+        let mut d = (bytes[i] ^ b'0') as u64;
+        if d > 9 {
+            let letter = bytes[i] | 0x20;
+            if letter < b'a' || letter > b'z' {
+                return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
+            }
+            d = (letter - b'a') as u64 + 10;
+        }
+        if d >= r {
+            return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
+        }
+        if acc > cut || (acc == cut && d > limit - cut * r) {
+            return Err(ParseIntError {
+                kind: if is_neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow },
+            });
+        }
+        acc = acc * r + d;
+        i += 1;
+    }
+    Ok(if is_neg { (!acc).wrapping_add(1) } else { acc })
+}
+
+pub(crate) const fn parse_unsigned_u128(
     src: &str,
     radix: u32,
     max_val: u128,
 ) -> Result<u128, ParseIntError> {
-    if !(2..=36).contains(&radix) {
+    if radix < 2 || radix > 36 {
         radix_fail(radix)
     }
     let bytes = src.as_bytes();
@@ -144,7 +195,6 @@ pub(crate) fn parse_unsigned_u128(
 
     let mut acc: u128 = 0;
     let r = radix as u128;
-    let mut overflow = false;
     let mut i = start;
     while i < bytes.len() {
         let d = match char_to_digit(bytes[i], radix) {
@@ -155,31 +205,24 @@ pub(crate) fn parse_unsigned_u128(
                 });
             }
         };
-        if !overflow {
-            if acc > (max_val - d) / r {
-                overflow = true;
-            } else {
-                acc = acc * r + d;
-            }
+        if acc > (max_val - d) / r {
+            return Err(ParseIntError {
+                kind: IntErrorKind::PosOverflow,
+            });
         }
+        acc = acc * r + d;
         i += 1;
     }
-    if overflow {
-        Err(ParseIntError {
-            kind: IntErrorKind::PosOverflow,
-        })
-    } else {
-        Ok(acc)
-    }
+    Ok(acc)
 }
 
-pub(crate) fn parse_signed_i128(
+pub(crate) const fn parse_signed_i128(
     src: &str,
     radix: u32,
     min_abs: u128,
     max_val: u128,
 ) -> Result<i128, ParseIntError> {
-    if !(2..=36).contains(&radix) {
+    if radix < 2 || radix > 36 {
         radix_fail(radix)
     }
     let bytes = src.as_bytes();
@@ -202,7 +245,6 @@ pub(crate) fn parse_signed_i128(
     let limit = if is_neg { min_abs } else { max_val };
     let mut acc: u128 = 0;
     let r = radix as u128;
-    let mut overflow = false;
     let mut i = start;
     while i < bytes.len() {
         let d = match char_to_digit(bytes[i], radix) {
@@ -213,25 +255,16 @@ pub(crate) fn parse_signed_i128(
                 });
             }
         };
-        if !overflow {
-            if acc > (limit - d) / r {
-                overflow = true;
-            } else {
-                acc = acc * r + d;
-            }
+        if acc > (limit - d) / r {
+            return Err(ParseIntError {
+                kind: if is_neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow },
+            });
         }
+        acc = acc * r + d;
         i += 1;
     }
 
-    if overflow {
-        Err(ParseIntError {
-            kind: if is_neg {
-                IntErrorKind::NegOverflow
-            } else {
-                IntErrorKind::PosOverflow
-            },
-        })
-    } else if is_neg {
+    if is_neg {
         if acc == 0 {
             Ok(0)
         } else if acc == (i128::MIN as u128) {

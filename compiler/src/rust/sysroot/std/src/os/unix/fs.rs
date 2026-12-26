@@ -1,7 +1,7 @@
 use crate::ffi::c_void;
-use crate::fs::{self, DirEntry, File, FileType, Metadata, OpenOptions, Permissions};
-use crate::io::{Error, Result};
-use crate::os::unix::io::AsRawFd;
+use crate::fs::{self, DirBuilder, DirEntry, File, FileType, Metadata, OpenOptions, Permissions};
+use crate::io::{Error, ErrorKind, Result};
+use crate::os::unix::io::{AsFd, AsRawFd};
 use crate::path::Path;
 use crate::sys::unix;
 
@@ -16,7 +16,10 @@ pub trait MetadataExt {
     fn size(&self) -> u64;
     fn atime(&self) -> i64;
     fn mtime(&self) -> i64;
+    fn atime_nsec(&self) -> i64;
+    fn mtime_nsec(&self) -> i64;
     fn ctime(&self) -> i64;
+    fn ctime_nsec(&self) -> i64;
     fn blksize(&self) -> u64;
     fn blocks(&self) -> u64;
 }
@@ -56,27 +59,27 @@ impl MetadataExt for Metadata {
     }
     #[inline]
     fn atime(&self) -> i64 {
-        self.accessed()
-            .ok()
-            .and_then(|t| t.duration_since(crate::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+        self.raw_times()[0].0
+    }
+    #[inline]
+    fn atime_nsec(&self) -> i64 {
+        self.raw_times()[0].1
     }
     #[inline]
     fn mtime(&self) -> i64 {
-        self.modified()
-            .ok()
-            .and_then(|t| t.duration_since(crate::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+        self.raw_times()[1].0
+    }
+    #[inline]
+    fn mtime_nsec(&self) -> i64 {
+        self.raw_times()[1].1
     }
     #[inline]
     fn ctime(&self) -> i64 {
-        self.created()
-            .ok()
-            .and_then(|t| t.duration_since(crate::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+        self.raw_times()[2].0
+    }
+    #[inline]
+    fn ctime_nsec(&self) -> i64 {
+        self.raw_times()[2].1
     }
     #[inline]
     fn blksize(&self) -> u64 {
@@ -168,6 +171,38 @@ impl DirEntryExt for DirEntry {
 pub trait FileExt {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<usize>;
+
+    /// Fills `buf` with the bytes at `offset`.
+    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> Result<()> {
+        while !buf.is_empty() {
+            match self.read_at(buf, offset) {
+                Ok(0) => return Err(Error::new_const(ErrorKind::UnexpectedEof, "failed to fill whole buffer")),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes all of `buf` at `offset`.
+    fn write_all_at(&self, mut buf: &[u8], mut offset: u64) -> Result<()> {
+        while !buf.is_empty() {
+            match self.write_at(buf, offset) {
+                Ok(0) => return Err(Error::new_const(ErrorKind::WriteZero, "failed to write whole buffer")),
+                Ok(n) => {
+                    buf = &buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl FileExt for File {
@@ -214,4 +249,44 @@ pub fn symlink<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> Result<(
     } else {
         Err(Error::last_os_error())
     }
+}
+
+/// Options of unix for making a directory.
+pub trait DirBuilderExt {
+    /// Sets the mode of new directories.
+    fn mode(&mut self, mode: u32) -> &mut Self;
+}
+
+impl DirBuilderExt for DirBuilder {
+    #[inline]
+    fn mode(&mut self, mode: u32) -> &mut DirBuilder {
+        self.set_mode(mode)
+    }
+}
+
+fn check(result: crate::ffi::c_int) -> Result<()> {
+    if result == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+}
+
+/// Changes the owner and group of a file, and leaves what is `None`.
+pub fn chown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+    let path = fs::cstr_from_path(dir.as_ref())?;
+    check(unsafe { unix::chown(path.as_ptr(), uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX)) })
+}
+
+/// Like `chown` for an open file.
+pub fn fchown<F: AsFd>(fd: F, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+    check(unsafe { unix::fchown(fd.as_fd().as_raw_fd(), uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX)) })
+}
+
+/// Like `chown` for a symbolic link itself.
+pub fn lchown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+    let path = fs::cstr_from_path(dir.as_ref())?;
+    check(unsafe { unix::lchown(path.as_ptr(), uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX)) })
+}
+
+/// Makes `dir` the root directory of this process.
+pub fn chroot<P: AsRef<Path>>(dir: P) -> Result<()> {
+    let path = fs::cstr_from_path(dir.as_ref())?;
+    check(unsafe { unix::chroot(path.as_ptr()) })
 }
