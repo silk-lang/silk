@@ -54,9 +54,9 @@ resident LLVM daemon are disabled. The script prints both SHA-256 digests
 and fails if `silk2` and `silk3` differ.
 
 For a shorter development cycle, build just the CLI with allocation checks.
-The seed cannot read the contracts in `stdlib/` yet, so
-`tools/build-stage1.sh` hands it a copy without them. Use the stage 1
-compiler for everything else.
+The seed cannot read contracts yet, so `tools/build-stage1.sh` hands it a copy
+of `stdlib/` and `compiler/src/` without them. It finds only clauses that stand
+on one line. Use the stage 1 compiler for everything else.
 
 ```sh
 mkdir -p build/stage1
@@ -96,6 +96,17 @@ SILK_EXE="$silk" "$silk" test --stdlib stdlib --root compiler/src \
   --cfg allocChecks --no-cache --timeout 300 --filter ModuleCases \
   compiler/src/lang/tests/runtime.silk
 "$silk" --stdlib stdlib --root lsp -o "$(dirname "$silk")/silk-lsp" lsp/main.silk
+```
+
+### Contracts of the compiler
+
+Some functions have [contracts](../docs/verification.md): instruction encoders,
+constant folding, rounding of float constants, size classes. After a change to
+one of them, prove them again. Two need more than the default budget: the
+encoder of AArch64 bit masks and the rounding to `f32`.
+
+```sh
+"$silk" verify --stdlib stdlib --root compiler/src --budget 30000000 compiler/src/main.silk
 ```
 
 ### Verifier
