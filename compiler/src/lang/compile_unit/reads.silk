@@ -1,20 +1,20 @@
 //! Record type, symbol and interface dependencies for incremental function body reuse.
 import c.ident as Ident
 import c.ident { IdentTable }
-import c.macro_table { ChunkPool }
+import c.macro_table { ChunkPool, PpToken }
 import c.token as Tok
 import lang.body_cache { BodyReadSet, DeepType, IfaceHashBinding, LinkDigests, linkNameHash }
 import lang.generics { GenericTemplateKind }
 import lang.interfaces { InterfaceRegistry, constFnReadKey, implReadKey, methodReadKey }
 import lang.parser as Parser
 import lang.parser { DeclSession }
-import lang.scope { DeclKind, ScopeTable, TagKind }
+import lang.scope { DeclKind, NamespaceMemberKind, NO_INDEX, ScopeTable, TagKind, importKey }
 import lang.stmt { TypedBody }
 import lang.type { TypeArena, TypeId, TypeKind }
 import lang.typed_tree {
-  EffectThunkKind, ExprKind, FunctionBodyRecord, NO_ASM_LABEL, NO_DECL, NO_LINK_NAME, NO_MONO_TEMPLATE, TypedDecl, TypedUnit
+  EffectThunkKind, ExprKind, FunctionBodyRecord, NO_ASM_LABEL, NO_CONST, NO_DECL, NO_LINK_NAME, NO_MONO_TEMPLATE, TypedDecl, TypedUnit
 }
-import semantic.content_hash { ContentHash }
+import semantic.content_hash { ContentHash, HashStream }
 import std.collections.bytes { ByteBuf }
 import std.collections.hashmap { HashMap }
 import std.collections.vec { Vec }
@@ -42,13 +42,47 @@ pub fn askedOf(d: &TypedDecl) -> u64 {
   return flags
 }
 
+/// Adds the names of the typedefs in `ty`, which its digest leaves out. Debug info has them.
+fn hashTypedefs(stream: &mut HashStream, types: &TypeArena, ty: TypeId) {
+  if (!ty.isValid()) { return }
+  const node = types.node(ty)
+  match node.kind {
+    TypeKind.Scalar | TypeKind.BitInt => { return },
+    TypeKind.Tag => {
+      const rec = types.tagRecord(node.tag)
+      if (rec.isSliceFatPtr) { hashTypedefs(stream, types, rec.sliceElemTy) }
+      if (rec.isClosureFatPtr) { hashTypedefs(stream, types, rec.closureFnTy) }
+      return
+    },
+    TypeKind.Typedef => {
+      stream.appendWord(@cast<u64>(node.typedefName.len()), 4)
+      stream.append(node.typedefName.asBytes())
+    },
+    TypeKind.Function => {
+      const params = node.params.asSlice()
+      for (var i = 0usize; i < params.len; i++) {
+        if (types.node(params[i]).kind == TypeKind.Scalar) { continue }
+        stream.appendByte(@cast<u8>(i))
+        hashTypedefs(stream, types, params[i])
+      }
+    },
+    _ => {},
+  }
+  hashTypedefs(stream, types, node.inner)
+}
+
+fn hashType(stream: &mut HashStream, types: &TypeArena, ty: TypeId) {
+  const digest = Parser.typeDigest(types, ty)
+  stream.appendWord(digest.high, 8)
+  stream.appendWord(digest.low, 8)
+  hashTypedefs(stream, types, ty)
+}
+
 /// Everything of declaration `d` that decides how a body calls it: its type, and through its
 /// linkage and attributes which entry the call takes and whether it returns.
 fn callerDigest(d: &TypedDecl, types: &TypeArena) -> u64 {
   var stream = ContentHash.stream()
-  const ty = Parser.typeDigest(types, d.ty)
-  stream.appendWord(ty.high, 8)
-  stream.appendWord(ty.low, 8)
+  hashType(&mut stream, types, d.ty)
   stream.appendByte(@cast<u8>(d.linkage))
   stream.appendWord(@cast<u64>(d.storageClass), 4)
   stream.appendWord(askedOf(d) | (d.isImported ? 1u64 : 0u64), 8)
@@ -74,10 +108,130 @@ fn typeEntry(kind: &[u8], parts: &[&[u8]]) -> u64 {
   return stream.finish().low
 }
 
+/// The name behind the dot that follows token `at`, or `Ident.NONE`.
+fn memberAfter(tokens: &[PpToken], at: usize) -> u32 {
+  var isDotted = false
+  for (var i = at + 1; i < tokens.len; i++) {
+    if (tokens[i].kind == Tok.TK_NEWLINE) { continue }
+    if (isDotted) { return tokens[i].kind == Tok.TK_IDENT ? tokens[i].ident : Ident.NONE }
+    if (tokens[i].kind != Tok.TK_DOT) { return Ident.NONE }
+    isDotted = true
+  }
+  return Ident.NONE
+}
+
+fn aliasMemberKey(alias: &[u8], member: &[u8]) -> u64 {
+  const parts: [2]&[u8] = { alias, member }
+  return typeEntry("alias-member", parts[..])
+}
+
+/// What a body learns of an export that it names: how to call a function, where an object is, or which
+/// type a name stands for. Methods, implementations and layouts are reads of their own. `whole` covers
+/// all that the export leads to. It stays for exports whose content can be in the body: constants,
+/// effects, templates, interfaces and modules.
+fn exportDigest(
+  kind: DeclKind,
+  typeId: u32,
+  declId: u32,
+  whole: ContentHash,
+  decls: &[TypedDecl],
+  effects: &[bool],
+  sess: &DeclSession,
+) -> ContentHash {
+  var stream = ContentHash.stream()
+  if (kind == DeclKind.Typedef) {
+    stream.appendStr("type")
+    hashType(&mut stream, &sess.types, TypeId { .index = typeId })
+    return stream.finish()
+  }
+  if ((kind != DeclKind.Function && kind != DeclKind.Object) || declId == NO_DECL || @cast<usize>(declId) >= decls.len) { return whole }
+  const d = &decls[declId]
+  if (d.isConstFn || d.isConstexpr || d.constValIdx != NO_CONST || effects[declId]) { return whole }
+  stream.appendStr(kind == DeclKind.Function ? "function" : "object")
+  stream.appendWord(callerDigest(d, &sess.types), 8)
+  if (d.linkNameIdx != NO_LINK_NAME) { stream.append(sess.getLinkName(d.linkNameIdx)) }
+  return stream.finish()
+}
+
+/// Digests what the bodies of a module can take from its imports: each name that they gave the file
+/// scope, and each `alias.member` in the module.
+pub fn digestImports(
+  a: AllocRef,
+  unitChunks: &[u32],
+  chunkPool: &ChunkPool,
+  idents: &IdentTable,
+  sess: &DeclSession,
+  typed: &TypedUnit,
+  scope: &mut ScopeTable,
+) -> Result<bool, AllocError> {
+  const decls = typed.decls.asSlice()
+  var effects = try Vec<bool>.zeroed(a, decls.len)
+  for (var i = 0usize; i < typed.effectFns.len(); i++) { effects.asMutSlice()[typed.effectFns.at(i).declId] = true }
+  // One more than the module that each alias stands for.
+  var aliases = Vec<u32>.new(a)
+  for (var i = 0usize; i < scope.decls.len(); i++) {
+    const rec = *scope.decls.at(i)
+    if (rec.originModuleId == NO_INDEX || rec.name == Ident.NONE || rec.scopeDepth != 0) { continue }
+    if (rec.kind != DeclKind.ModuleAlias) {
+      const digest = exportDigest(rec.kind, rec.typeId, rec.declId, rec.declDigest, decls, effects.asSlice(), sess)
+      _ = try scope.bodyImportedDigests.insert(importKey(Ident.NONE, rec.name), digest)
+      continue
+    }
+    for (var m = 0usize; m < sess.depModIds.len(); m++) {
+      if (*sess.depModIds.at(m) != rec.declId) { continue }
+      var stream = ContentHash.stream()
+      stream.appendStr("alias")
+      stream.append(sess.depModPaths.at(m).asBytes())
+      _ = try scope.bodyImportedDigests.insert(importKey(Ident.NONE, rec.name), stream.finish())
+      if (aliases.isEmpty()) { aliases = try Vec<u32>.zeroed(a, idents.count()) }
+      aliases.asMutSlice()[rec.name] = rec.declId + 1
+      const none: &[u8] = {}
+      const whole: ContentHash = { .high = aliasMemberKey(idents.spelling(rec.name), none), .low = rec.declDigest.low }
+      _ = try scope.bodyImportedDigests.insert(importKey(rec.name, Ident.NONE), whole)
+      break
+    }
+  }
+  if (aliases.isEmpty()) { return .Ok(false) }
+  const targets = aliases.asSlice()
+  const chunks = chunkPool.chunks.asSlice()
+  for (var i = 0usize; i < unitChunks.len; i++) {
+    const tokens = chunks[unitChunks[i]].tokens.asSlice()
+    for (var j = 0usize; j < tokens.len; j++) {
+      if (tokens[j].kind != Tok.TK_IDENT || targets[tokens[j].ident] == 0) { continue }
+      const alias = tokens[j].ident
+      const member = memberAfter(tokens, j)
+      const pair = importKey(alias, member)
+      if (scope.bodyImportedDigests.contains(&pair)) { continue }
+      var digest = 0u64
+      if let .Some(found) = scope.lookupModuleMember(targets[alias] - 1, member) {
+        const kind = match found.kind {
+          NamespaceMemberKind.TypeDecl => DeclKind.Typedef,
+          NamespaceMemberKind.Function => DeclKind.Function,
+          NamespaceMemberKind.Object => DeclKind.Object,
+          _ => DeclKind.EnumConst,
+        }
+        digest = exportDigest(kind, found.typeId, found.declId, found.itemDigest, decls, effects.asSlice(), sess).low | 1
+      }
+      _ = try scope.bodyImportedDigests.insert(pair, { .high = aliasMemberKey(idents.spelling(alias), idents.spelling(member)), .low = digest })
+    }
+  }
+  return .Ok(true)
+}
+
+/// The key of what a method is beyond its type, by the key of its link name.
+fn methodFactsKey(link: u64) -> u64 { return link ^ 0x9E3779B97F4A7C15u64 }
+
 /// Adds which types have a method of a name, and which interfaces they implement: a new method can
 /// take the place of the one a cached body calls. Adds what each const fn is: a body holds the
-/// result of a call.
-pub fn addNameDigests(links: &mut LinkDigests, sess: &DeclSession) -> Result<bool, AllocError> {
+/// result of a call. Adds what the module takes from its aliases.
+pub fn addNameDigests(links: &mut LinkDigests, sess: &DeclSession, scope: &ScopeTable) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < scope.bodyImportedDigests.slotCount(); i++) {
+    match scope.bodyImportedDigests.slotKey(i) {
+      .Some(key) => { if (@cast<u32>(*key >> 32) == Ident.NONE) { continue } },
+      .None => { continue },
+    }
+    if let .Some(member) = scope.bodyImportedDigests.slotVal(i) { _ = try links.add(member.high, member.low) }
+  }
   const reg = &sess.interfaces
   const impls = reg.impls.asSlice()
   for (var i = 0usize; i < impls.len; i++) {
@@ -90,6 +244,10 @@ pub fn addNameDigests(links: &mut LinkDigests, sess: &DeclSession) -> Result<boo
       const isFar = reg.interfaces.at(@cast<usize>(at)).isImported && @cast<usize>(at) >= reg.importedByName
       const entry = typeEntry(isFar ? "far" : "impl", parts[..])
       const methods = reg.interfaces.at(@cast<usize>(at)).methods.asSlice()
+      const facts = reg.interfaces.at(@cast<usize>(at)).ifaceHash.low
+      for (var m = 0usize; m < ir.methodLinkSymbols.len(); m++) {
+        _ = try links.add(methodFactsKey(linkNameHash(ir.methodLinkSymbols.at(m).asBytes())), facts)
+      }
       for (var m = 0usize; m < methods.len; m++) { _ = try links.mix(methodReadKey(methods[m].name.asBytes()), entry) }
     }
   }
@@ -97,6 +255,8 @@ pub fn addNameDigests(links: &mut LinkDigests, sess: &DeclSession) -> Result<boo
   for (var i = 0usize; i < own.len; i++) {
     const parts: [1]&[u8] = { own[i].targetMangled.asBytes() }
     _ = try links.mix(methodReadKey(own[i].name.asBytes()), typeEntry("own", parts[..]))
+    const facts = own[i].methodHash.low + @cast<u64>(own[i].effectMeta.services.len())
+    _ = try links.add(methodFactsKey(linkNameHash(own[i].linkSymbol.asBytes())), facts)
   }
   const templates = sess.generics.templates.asSlice()
   for (var i = 0usize; i < templates.len; i++) {
@@ -122,12 +282,21 @@ pub fn importedBodiesKey() -> u64 {
 }
 
 /// Records a use of `declId`, unless the name at file scope already stands for it.
-fn recordDeclUse(reads: &mut BodyReadSet, declId: u32, decls: &[TypedDecl], scope: &ScopeTable, sess: &DeclSession) -> Result<bool, AllocError> {
+fn recordDeclUse(
+  reads: &mut BodyReadSet,
+  declId: u32,
+  decls: &[TypedDecl],
+  scope: &ScopeTable,
+  sess: &DeclSession,
+  known: &LinkDigests,
+) -> Result<bool, AllocError> {
   if (declId == NO_DECL || @cast<usize>(declId) >= decls.len) { return .Ok(false) }
   const d = &decls[@cast<usize>(declId)]
   if let .Some(named) = ScopeTable.peekFileOrdinary(scope, d.name) { if (named.declId == declId) { return .Ok(false) } }
   const key = linkKeyOf(d, sess)
   if (key == 0) { return .Ok(false) }
+  const facts = known.digestOf(methodFactsKey(key))
+  if (facts != 0) { _ = try reads.recordLink(methodFactsKey(key), facts) }
   return reads.recordLink(key, callerDigest(d, &sess.types))
 }
 
@@ -271,7 +440,7 @@ fn recordTagReadsFromType(
       } else if (node.tag.index < scope.bodyImportedTags.len() &&
         scope.bodyImportedTags.asSlice()[node.tag.index] != Ident.NONE) {
         var key = scope.bodyImportedTags.asSlice()[node.tag.index]
-        if let .Some(digest) = scope.bodyImportedDigests.get(&key) {
+        if let .Some(digest) = scope.bodyImportedDigests.get(&importKey(Ident.NONE, key)) {
           var kind = match rec.kind {
             .Struct => TagKind.Struct, .Union => TagKind.Union, .Enum => TagKind.Enum,
           }
@@ -378,13 +547,14 @@ fn recordEffectDeclRead(
   unitDecls: &[TypedDecl],
   scope: &ScopeTable,
   sess: &DeclSession,
+  known: &LinkDigests,
 ) -> Result<bool, AllocError> {
   var name = symIdent
   if (declId != NO_DECL && @cast<usize>(declId) < unitDecls.len) {
     name = unitDecls[@cast<usize>(declId)].name
   }
   _ = try recordName(reads, name, scope, false)
-  return recordDeclUse(reads, declId, unitDecls, scope, sess)
+  return recordDeclUse(reads, declId, unitDecls, scope, sess, known)
 }
 
 /// Records every type of `tys` as a tag read of `reads`.
@@ -527,7 +697,7 @@ pub fn collectBodyReads(
         _ = try recordName(&mut reads, fc.fnSymIdent, scope, true)
         if (fc.fnDeclId != NO_DECL && @cast<usize>(fc.fnDeclId) < unitDecls.len) {
           _ = try recordName(&mut reads, unitDecls[@cast<usize>(fc.fnDeclId)].name, scope, false)
-          _ = try recordDeclUse(&mut reads, fc.fnDeclId, unitDecls, scope, sess)
+          _ = try recordDeclUse(&mut reads, fc.fnDeclId, unitDecls, scope, sess, known)
         }
       }
     } else if (ex.kind == ExprKind.EffectThunk) {
@@ -543,7 +713,7 @@ pub fn collectBodyReads(
         tci += 1
       }
       if (th.kind == EffectThunkKind.FnCall) {
-        try recordEffectDeclRead(&mut reads, th.calleeDeclId, th.calleeSymIdent, unitDecls, scope, sess)
+        try recordEffectDeclRead(&mut reads, th.calleeDeclId, th.calleeSymIdent, unitDecls, scope, sess, known)
       }
     } else if (ex.kind == ExprKind.EffectRun) {
       const er = tb.typed.getEffectRun(ex.lhs)
@@ -553,7 +723,7 @@ pub fn collectBodyReads(
       const slice: &[TypeId] = tys[..]
       try recordTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
       if (er.isDirectCall) {
-        try recordEffectDeclRead(&mut reads, er.calleeDeclId, Ident.NONE, unitDecls, scope, sess)
+        try recordEffectDeclRead(&mut reads, er.calleeDeclId, Ident.NONE, unitDecls, scope, sess, known)
       }
     } else if (ex.kind == ExprKind.EffectFail) {
       const fd = tb.typed.getEffectFail(ex.lhs)
@@ -580,8 +750,8 @@ pub fn collectBodyReads(
       const tys: [2]TypeId = { ac.dynTy, ac.fnPtrTy }
       const slice: &[TypeId] = tys[..]
       try recordTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
-      try recordEffectDeclRead(&mut reads, ac.slotDeclId, Ident.NONE, unitDecls, scope, sess)
-      try recordEffectDeclRead(&mut reads, ac.defaultDeclId, Ident.NONE, unitDecls, scope, sess)
+      try recordEffectDeclRead(&mut reads, ac.slotDeclId, Ident.NONE, unitDecls, scope, sess, known)
+      try recordEffectDeclRead(&mut reads, ac.defaultDeclId, Ident.NONE, unitDecls, scope, sess, known)
     } else if (ex.kind == ExprKind.TypeTableRead) {
       const ttr = tb.typed.getTypeTableRead(ex.lhs)
       try recordTagReadsFromType(&mut reads, &mut visitedTags, ttr.targetTy, types, scope, ifaces, idents, 0)
@@ -603,7 +773,7 @@ pub fn collectBodyReads(
     const isFileRef = ex.kind == ExprKind.DeclRef && ex.declScopeDepth == 0
     const isEnumRef = ex.kind == ExprKind.EnumConstRef
     if (isFileRef || isEnumRef) { _ = try recordName(&mut reads, ex.symIdent, scope, true) }
-    if (isFileRef) { _ = try recordDeclUse(&mut reads, ex.declId, unitDecls, scope, sess) }
+    if (isFileRef) { _ = try recordDeclUse(&mut reads, ex.declId, unitDecls, scope, sess, known) }
     ei += 1
   }
   _ = try recordExtraReads(&mut reads, &mut visitedTags, &tb.typed, types, scope, ifaces, idents, known)
@@ -678,6 +848,10 @@ pub fn collectBodyReads(
                   || dr.kind == DeclKind.GenericFn
                   || dr.kind == DeclKind.Interface) {
                   _ = try recordName(&mut reads, bcrTok.ident, scope, false)
+                  if (dr.kind == DeclKind.ModuleAlias && (bcrTi == 0 || bcrToks[bcrTi - 1].kind != Tok.TK_DOT)) {
+                    const pair = importKey(bcrTok.ident, memberAfter(bcrToks, bcrTi))
+                    if let .Some(member) = scope.bodyImportedDigests.get(&pair) { _ = try reads.recordLink(member.high, member.low) }
+                  }
                 }
               },
               .None => {},
