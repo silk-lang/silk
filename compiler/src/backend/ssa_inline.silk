@@ -52,6 +52,8 @@ import backend.ssa_function {
 }
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_value_numbering
+import backend.ssa_threading { Threaded, definedIn, rebuild }
+import backend.ssa_unroll { cloneInstruction }
 import backend.ssa_control_flow
 import backend.ssa_dead_code
 import backend.ssa_verification as ssa_verification
@@ -3338,12 +3340,191 @@ fn endWithCall(a: AllocRef, dst: &mut SsaFunction, symbol: &[u8], callAbi: usize
   return .Ok(true)
 }
 
+// The edge that goes on along `edge` through one of the blocks `copies`, if that only jumps on.
+fn onward<'f>(f: &'f SsaFunction, edge: &'f Edge, copies: &[usize]) -> Option<&'f Edge> {
+  const next = f.block(edge.block).edges.asSlice()
+  return next.len == 1 && indexIn(copies, edge.block) != copies.len ? .Some(&next[0]) : .None
+}
+
+fn passSame(f: &SsaFunction, one: &Edge, two: &Edge) -> bool {
+  const x = one.arguments.asSlice()
+  const y = two.arguments.asSlice()
+  for (var i: usize = 0; i < x.len; i++) {
+    if (x[i] != y[i] && !(f.isBits(x[i]) && f.isBits(y[i]) && f.constantOf(x[i]).low == f.constantOf(y[i]).low)) { return false }
+  }
+  return x.len == y.len
+}
+
+// The edge by which `one` and `two`, on through the blocks `copies` that only jump on, first come to
+// the same block. None if they never do, or if it makes a difference there which way was taken.
+fn meeting<'f>(f: &'f SsaFunction, one: &'f Edge, two: &'f Edge, copies: &[usize]) -> Option<&'f Edge> {
+  var x = one
+  for (var i: usize = 0; i <= copies.len; i++) {
+    var y = two
+    for (var k: usize = 0; k <= copies.len; k++) {
+      if (x.block == y.block) {
+        const passed = x.arguments.asSlice()
+        for (var n: usize = 0; n < passed.len; n++) {
+          // A value of a block that is no longer on the way.
+          if (indexIn(copies, definedIn(f, passed[n])) != copies.len) { return .None }
+        }
+        return passSame(f, x, y) ? .Some(x) : .None
+      }
+      if let .Some(next) = onward(f, y, copies) { y = next } else { break }
+    }
+    if let .Some(next) = onward(f, x, copies) { x = next } else { break }
+  }
+  return .None
+}
+
+struct CopiedTests {
+  from: Vec<bool>,
+  edges: Vec<Threaded>,
+  arrived: Vec<Vec<u64>>,
+  computed: Vec<Vec<u64>>,
+}
+
+fn mappedTo(map: &[u64], value: u64) -> u64 {
+  return value != none() && @cast<usize>(value) < map.len && map[@cast<usize>(value)] != none() ? map[@cast<usize>(value)] : value
+}
+
+// Copies the tests of `plan` in blocks that `f` comes to again to the way into `f`, without those
+// that every call has to fail. What they led to is then where `f` starts. Only when that is one
+// block and the way back to the tests leads through it, so that a loop still has one entry. `first`
+// marks the blocks that `f` comes to once, `over` those from where the tests return. `copied` gets
+// what `rebuild` needs to know of the copies.
+fn copyTestsAhead(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan, first: &[bool], over: &[bool], copied: &mut CopiedTests) -> Result<bool, AllocError> {
+  const count = plan.count
+  var ahead = NO_INDEX
+  var useful = false
+  for (var i: usize = 0; i < count; i++) {
+    if (first[i] || !plan.exits[i] || over[i]) { continue }
+    const edges = f.block(plan.blocks[i]).edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) {
+      const to = plan.target(f, i, e)
+      if (to != count) {
+        if (over[to]) { useful = true }
+        continue
+      }
+      if (ahead != NO_INDEX && ahead != edges[e].block) { return .Ok(false) }
+      ahead = edges[e].block
+    }
+  }
+  if (!useful || ahead == NO_INDEX) { return .Ok(false) }
+  const graph = try SsaGraph.of(a, f)
+  for (var i: usize = 0; i < count; i++) {
+    if (first[i] || !plan.exits[i] || over[i]) { continue }
+    if (plan.blocks[i] == ahead) { return .Ok(false) }
+    const before = graph.predecessorsOf(plan.blocks[i])
+    for (var k: usize = 0; k < before.len; k++) {
+      const edges = f.block(before[k]).edges.asSlice()
+      const from = indexIn(plan.blocks[..count], before[k])
+      for (var e: usize = 0; e < edges.len; e++) {
+        if (edges[e].block == plan.blocks[i] && (from == count || plan.target(f, from, e) == count)
+          && !graph.dominates(ahead, before[k])) { return .Ok(false) }
+      }
+    }
+  }
+  var map = Vec<u64>.new(a)
+  try map.pushRepeated(none(), f.valueCount())
+  try copied.from.pushRepeated(false, f.blockCount())
+  var copies: [EXIT_BLOCKS]usize = {}
+  for (var i: usize = 0; i < count; i++) {
+    if (first[i] || !plan.exits[i] || over[i]) { continue }
+    const from = plan.blocks[i]
+    copied.from.asMutSlice()[from] = true
+    copies[i] = try f.newBlock()
+    for (var j: usize = 0; j < f.block(from).parameters.len(); j++) {
+      const parameter = f.block(from).parameters.asSlice()[j]
+      const kind = f.kindOf(parameter)
+      map.asMutSlice()[@cast<usize>(parameter)] = try f.addParameter(copies[i], kind)
+    }
+  }
+  // A block of the plan comes after every other that leads to it only by its edges, so go on until
+  // each is copied after those.
+  var done: [EXIT_BLOCKS]bool = {}
+  var order: [EXIT_BLOCKS]usize = {}
+  var ordered: usize = 0
+  for (var round: usize = 0; round < count; round++) {
+    for (var i: usize = 0; i < count; i++) {
+      if (copies[i] == 0 || done[i]) { continue }
+      var ready = true
+      for (var k: usize = 0; k < count; k++) {
+        if (copies[k] == 0 || done[k]) { continue }
+        for (var e: usize = 0; e < f.block(plan.blocks[k]).edges.len(); e++) { if (plan.target(f, k, e) == i) { ready = false } }
+      }
+      if (!ready) { continue }
+      done[i] = true
+      order[ordered] = copies[i]
+      ordered++
+      const from = plan.blocks[i]
+      f.startBlock(copies[i])
+      var given = Vec<u64>.new(a)
+      for (var j: usize = 0; j < f.block(from).parameters.len(); j++) {
+        try given.push(map.asSlice()[@cast<usize>(f.block(from).parameters.asSlice()[j])])
+      }
+      var results = Vec<u64>.new(a)
+      const listed = f.block(from).instructions.len()
+      for (var j: usize = 0; j < listed; j++) {
+        const id = f.block(from).instructions.asSlice()[j]
+        _ = try cloneInstruction(f, &mut map, id, copies[i], j)
+        const result = f.instructionRef(id).result
+        try results.push(result == none() ? none() : map.asSlice()[@cast<usize>(result)])
+      }
+      var ways = Vec<Edge>.new(a)
+      for (var e: usize = 0; e < f.block(from).edges.len(); e++) {
+        const to = plan.target(f, i, e)
+        if (to != count && over[to]) { continue }
+        const edge = &f.block(from).edges.asSlice()[e]
+        var passed = Vec<u64>.new(a)
+        for (var j: usize = 0; j < edge.arguments.len(); j++) { try passed.push(mappedTo(map.asSlice(), edge.arguments.asSlice()[j])) }
+        try ways.push(Edge { .block = to == count ? edge.block : copies[to], .arguments = passed })
+      }
+      const way = ways.asSlice()
+      if (way.len == 1) {
+        _ = try f.jumpWith(way[0].block, way[0].arguments.asSlice())
+      } else {
+        const test = mappedTo(map.asSlice(), f.block(from).value)
+        const expected = f.block(from).expected
+        _ = try f.branchWithExpecting(test, way[0].block, way[0].arguments.asSlice(), way[1].block, way[1].arguments.asSlice(), expected)
+      }
+      try copied.edges.push(Threaded { .from = from, .edge = 0, .through = from, .taken = 0, .by = copies[i] })
+      try copied.arrived.push(given)
+      try copied.computed.push(results)
+    }
+  }
+  // A test is not needed either when both ways come to the same.
+  for (; ordered > 0; ordered--) {
+    const at = order[ordered - 1]
+    const ways = f.block(at).edges.asSlice()
+    if (ways.len != 2) { continue }
+    if let .Some(end) = meeting(f, &ways[0], &ways[1], order[ordered..]) {
+      const next = end.block
+      var passed = Vec<u64>.new(a)
+      try passed.pushSlice(end.arguments.asSlice())
+      _ = try f.setJump(at, next, passed.asSlice())
+    }
+  }
+  for (var i: usize = 0; i < count; i++) {
+    if (!first[i]) { continue }
+    for (var e: usize = 0; e < f.block(plan.blocks[i]).edges.len(); e++) {
+      const to = plan.target(f, i, e)
+      if (to == count || copies[to] == 0) { continue }
+      var passed = Vec<u64>.new(a)
+      try passed.pushSlice(f.block(plan.blocks[i]).edges.asSlice()[e].arguments.asSlice())
+      _ = try f.setEdge(plan.blocks[i], e, copies[to], passed.asSlice())
+    }
+  }
+  return .Ok(true)
+}
+
 // Drops from `f` the tests of `plan` that every call has to fail, as it returned already if it
-// did not. What a loop or a later part of `f` tests again stays.
-fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan) -> Result<bool, AllocError> {
+// did not, and answers whether it had any. What a loop or a later part of `f` tests again stays, but
+// `f` starts after it. `whole` tells that the tests return whatever comes, `first` which of their
+// blocks `f` comes to once.
+fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan, whole: &mut bool, first: &mut [bool]) -> Result<bool, AllocError> {
   const count = plan.count
   // The blocks that only the copied edges lead to: when `f` gets there, it goes as the copy did.
-  var first: [EXIT_BLOCKS]bool = {}
   for (var i: usize = 0; i < count; i++) { first[i] = plan.exits[i] }
   for (var b: usize = 0; b < f.blockCount(); b++) {
     const edges = f.block(b).edges.asSlice()
@@ -3375,7 +3556,15 @@ fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan) -> Result<
       over[i] = all
     }
   }
-  if (over[0]) { return .Ok(false) }
+  if (over[0]) {
+    *whole = true
+    return .Ok(false)
+  }
+  var dropped = false
+  var copied = CopiedTests {
+    .from = Vec<bool>.new(a), .edges = Vec<Threaded>.new(a), .arrived = Vec<Vec<u64>>.new(a), .computed = Vec<Vec<u64>>.new(a)
+  }
+  const ahead = try copyTestsAhead(a, f, plan, first, over[..], &mut copied)
   for (var i: usize = 0; i < count; i++) {
     const blk = f.block(plan.blocks[i])
     if (!first[i] || blk.exit != BlockExit.Branch) { continue }
@@ -3387,10 +3576,62 @@ fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan) -> Result<
       var passed = Vec<u64>.new(a)
       try passed.pushSlice(other.arguments.asSlice())
       _ = try f.setJump(plan.blocks[i], next, passed.asSlice())
+      dropped = true
       break
     }
   }
-  return .Ok(true)
+  if (ahead) {
+    // The blocks of `f` have new numbers afterwards.
+    _ = try rebuild(f, copied.edges.asSlice(), copied.arrived.asSlice(), copied.computed.asSlice(), copied.from.asSlice(), false)
+  }
+  return .Ok(dropped || ahead)
+}
+
+/// What is left to do of `f` for a call that went through the tests which `copyExitTests` makes
+/// with these `limits`, and did not return there. `None` if that is all of `f`.
+pub fn afterExitTests(a: AllocRef, f: &SsaFunction, limits: ExitLimits) -> Result<Option<SsaFunction>, AllocError> {
+  var plan: ExitPlan = {}
+  if (!planExitTests(&mut plan, f, limits, none())) { return .Ok(.None) }
+  var rest = try cloneSsaFunction(a, f)
+  // The tests did the same loads, so one that nothing needs any more has no fault left to raise.
+  var done = Vec<usize>.new(a)
+  // A clone numbers its instructions anew, and dropping tests its blocks.
+  var starts: [EXIT_BLOCKS + 1]usize = {}
+  for (var i: usize = 0; i < plan.count; i++) {
+    try done.pushSlice(rest.block(plan.blocks[i]).instructions.asSlice())
+    starts[i + 1] = done.len()
+  }
+  const before = rest.instructionCount()
+  var whole = false
+  var first: [EXIT_BLOCKS]bool = {}
+  if (!try dropPassedTests(a, &mut rest, &plan, &mut whole, first[..])) { return .Ok(.None) }
+  var kept: usize = 0
+  for (var i: usize = 0; i < plan.count; i++) {
+    for (var j = starts[i]; j < starts[i + 1]; j++) {
+      if (!first[i] || !plan.exits[i]) { continue }
+      const id = done.asSlice()[j]
+      done.asMutSlice()[kept] = id
+      kept++
+    }
+  }
+  done.truncate(kept)
+  // The copies of the other tests.
+  for (var id = before; id < rest.instructionCount(); id++) { try done.push(id) }
+  kept = 0
+  for (var i: usize = 0; i < done.len(); i++) {
+    const id = done.asSlice()[i]
+    const inst = rest.instructionRef(id)
+    if (inst.removed || inst.pure || !Type.isVariant(&inst.operation, .Load) || inst.operation.isVolatile()) { continue }
+    rest.markNonTrappingLoad(id)
+    done.asMutSlice()[kept] = id
+    kept++
+  }
+  var graph = try SsaGraph.of(a, &rest)
+  _ = try ssa_dead_code.eliminate(&mut rest, &graph)
+  // The others stay where they are.
+  for (var i: usize = 0; i < kept; i++) { rest.markTrappingLoad(done.asSlice()[i]) }
+  _ = try ssa_control_flow.simplify(&mut rest)
+  return .Ok(.Some(rest))
 }
 
 /// Ends `tests`, which `copyExitTests` made of `f`, with a call of `name` as `f` is called. Its further
@@ -3470,7 +3711,10 @@ pub fn splitExitTests(a: AllocRef, f: &mut SsaFunction, name: &[u8], limits: Exi
   if (!planExitTests(&mut plan, f, limits, lead)) { return .Ok(.None) }
   var tests = try SsaFunction.make(a, f.name(), 64)
   const given = try copyPlanned(a, &mut tests, f, &plan, limits.wide, lead, call)
-  if (!try dropPassedTests(a, f, &plan)) { return .Ok(.None) }
+  var whole = false
+  var first: [EXIT_BLOCKS]bool = {}
+  _ = try dropPassedTests(a, f, &plan, &mut whole, first[..])
+  if (whole) { return .Ok(.None) }
   _ = try endWithRest(a, &mut tests, f, name, given)
   tests.cAttributes = f.cAttributes
   tests.inboundsIndex = f.inboundsIndex
@@ -7441,6 +7685,73 @@ test "backend.ssa_inline a matching entry check only increases the direct cost a
     testing.expectTrue(testHasCallTo(result, "initialize") == (variant != 0))
     testing.expectTrue(testHasCallTo(result, "observe") == (variant == 0))
     testing.expectTrue(testHasCallTo(result, "lookup") == (variant == 0))
+  }
+}
+
+test "backend.ssa_inline what follows the tests at the start does not do them again" {
+  const a = testing.testAlloc()
+  const ptr = Kind.address(64)
+  const word = Kind.integer(32)
+  // head(n): if (!p[0]) return; m = n < p[1] ? n : p[2]; step(p[0], m) …; if (p[3]) head(m); return
+  // 1: with if (n >= p[1]) { if (!p[2]) return; head(n) }, so that the tests lead to two places in
+  // the loop, and stay.
+  for (var variant: usize = 0; variant < 2; variant++) {
+    var f = testing.expectOk(SsaFunction.make(a, "again", 64))
+    const p = testing.expectOk(f.argument(ptr))
+    const x = testing.expectOk(f.argument(word))
+    var blocks: [8]usize = {}
+    for (var i: usize = 0; i < 8; i++) { blocks[i] = testing.expectOk(f.newBlock()) }
+    const head = blocks[1]
+    const n = testing.expectOk(f.addParameter(head, word))
+    const m = testing.expectOk(f.addParameter(blocks[4], word))
+    f.startBlock(blocks[0])
+    const zero = testing.expectOk(f.integer(32, 0))
+    var given: [1]u64 = { x }
+    _ = testing.expectOk(f.jumpWith(head, given[..]))
+    f.startBlock(head)
+    const first = testing.expectOk(f.load(word, p, 0, 4))
+    const ends = testing.expectOk(f.compare(Predicate.Eq, first, zero))
+    _ = testing.expectOk(f.branchIf(ends, blocks[7], blocks[2]))
+    f.startBlock(blocks[2])
+    const limit = testing.expectOk(f.load(word, p, 4, 4))
+    const less = testing.expectOk(f.compare(Predicate.Slt, n, limit))
+    given[0] = n
+    _ = testing.expectOk(f.branchWith(less, blocks[4], given[..], blocks[3], given[..0]))
+    f.startBlock(blocks[3])
+    const other = testing.expectOk(f.load(word, p, 8, 4))
+    given[0] = other
+    if (variant == 0) {
+      _ = testing.expectOk(f.jumpWith(blocks[4], given[..]))
+    } else {
+      const none = testing.expectOk(f.compare(Predicate.Eq, other, zero))
+      _ = testing.expectOk(f.branchIf(none, blocks[7], blocks[5]))
+    }
+    f.startBlock(blocks[4])
+    var both: [2]u64 = { first, m }
+    for (var i: usize = 0; i < 30; i++) { _ = testing.expectOk(f.call("step", both[..], Kind.unit())) }
+    const left = testing.expectOk(f.load(word, p, 12, 4))
+    const more = testing.expectOk(f.compare(Predicate.Ne, left, zero))
+    _ = testing.expectOk(f.branchIf(more, blocks[5], blocks[6]))
+    f.startBlock(blocks[5])
+    given[0] = variant == 1 ? n : m
+    _ = testing.expectOk(f.jumpWith(head, given[..]))
+    f.startBlock(blocks[6])
+    _ = testing.expectOk(f.jump(blocks[7]))
+    f.startBlock(blocks[7])
+    _ = testing.expectOk(f.ret(none()))
+    _ = testing.expectOk(f.finish())
+    match testing.expectOk(afterExitTests(a, &f, ExitLimits { .blocks = 24, .instructions = 64, .wide = true })) {
+      .None => { testing.expectTrue(variant == 1) },
+      .Some(rest) => {
+        testing.expectTrue(variant == 0)
+        testExpectValid(a, &rest)
+        // The first branch is the one between `n` and `p[2]`, or that after the calls.
+        var at: usize = 0
+        while (rest.block(at).edges.len() == 1) { at = rest.block(at).edges.asSlice()[0].block }
+        const test = rest.instructionRef(rest.producerOf(rest.block(at).value))
+        testing.expectTrue(match test.operation { Operation.Compare { predicate } => predicate != Predicate.Eq, _ => false })
+      },
+    }
   }
 }
 
