@@ -124,6 +124,8 @@ fn moved(at: Vec2, speed: Vec2, seconds: f32) -> Vec2 {
 
 ### Program entry
 
+`main` has no parameters, or `argc: i32` and `argv: **u8` as in C. `std.env.argsFromMain` makes a `Vec<str>` of them. A `pub fn main` with other parameters is an ordinary function that other modules can call. With `-ffreestanding` your own code calls `main`, with any parameters.
+
 In addition to a plain integer exit status, `main` can return a `Result` or a lazy `Effect`. Without a return type the program exits with 0. You can also write a fallible `effect fn main`. Any other result is an error. Provide all required services inside the program. The compiler rejects unresolved requirements at the entry point.
 
 ```silk
