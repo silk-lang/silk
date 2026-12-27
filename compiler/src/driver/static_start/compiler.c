@@ -267,6 +267,65 @@ static int own_pthread_setspecific(u32 key, const void *value) {
 
 static void *own_pthread_getspecific(u32 key) { return key < 16 ? current()->values[key] : NULL; }
 
+/* ---- Division ---- */
+
+typedef unsigned __int128 u128;
+
+/* `high` is less than `by`. */
+static u64 divideWords(u64 high, u64 low, u64 by, u64 *rest) {
+  u64 result;
+  __asm__("divq %4" : "=a"(result), "=d"(*rest) : "a"(low), "d"(high), "r"(by) : "cc");
+  return result;
+}
+
+static u128 divide(u128 a, u128 b, u128 *rest) {
+  const u64 above = (u64)(b >> 64);
+  u64 result;
+  u64 left;
+  if (above == 0) {
+    const u64 by = (u64)b;
+    const u64 first = (u64)(a >> 64) / by;
+    result = divideWords((u64)(a >> 64) % by, (u64)a, by, &left);
+    *rest = left;
+    return (u128)first << 64 | result;
+  }
+  {
+    /* The upper half of the divisor, moved up until its highest bit is set, gives the result or one more. */
+    const int spare = __builtin_clzl(above);
+    result = divideWords((u64)(a >> 65), (u64)(a >> 1), (u64)(b << spare >> 64), &left) >> (63 - spare);
+  }
+  if (result != 0) { result--; }
+  *rest = a - result * b;
+  if (*rest >= b) {
+    *rest -= b;
+    result++;
+  }
+  return result;
+}
+
+/* LLVM calls these for numbers of 128 bits. They are defined here under their own names, as the linker
+   takes them from libgcc otherwise, and that can be a shared library. */
+HIDDEN u128 __udivti3(u128 a, u128 b) {
+  u128 rest;
+  return divide(a, b, &rest);
+}
+
+HIDDEN u128 __umodti3(u128 a, u128 b) {
+  u128 rest;
+  divide(a, b, &rest);
+  return rest;
+}
+
+HIDDEN __int128 __divti3(__int128 a, __int128 b) {
+  const u128 result = __udivti3(a < 0 ? -(u128)a : (u128)a, b < 0 ? -(u128)b : (u128)b);
+  return (__int128)((a < 0) != (b < 0) ? -result : result);
+}
+
+HIDDEN __int128 __modti3(__int128 a, __int128 b) {
+  const u128 rest = __umodti3(a < 0 ? -(u128)a : (u128)a, b < 0 ? -(u128)b : (u128)b);
+  return (__int128)(a < 0 ? -rest : rest);
+}
+
 /* ---- Processes ---- */
 
 static int own_fork(void) {
@@ -913,6 +972,8 @@ static int bindNames(u64 base, const u64 *dynamic) {
   u64 sizes[2] = {0, 0};
   const Symbol *symbols = NULL;
   const char *text = NULL;
+  u64 values[512];
+  u64 count = 0;
   int i;
   for (; dynamic[0] != 0; dynamic += 2) {
     if (dynamic[0] == 5) { text = (const char *)(base + dynamic[1]); }
@@ -947,7 +1008,17 @@ static int bindNames(u64 base, const u64 *dynamic) {
         /* A weak name may have no meaning, and nothing calls the function that starts glibc. */
         if (value == 0 && symbol->info >> 4 != 2 && !startsWith(text + symbol->name, "__libc_start_main")) { return 0; }
       }
-      *(u64 *)(base + entry[0]) = value + (kind == 1 ? entry[2] : 0);
+      if (count == sizeof(values) / sizeof(values[0])) { return 0; }
+      values[count++] = value + (kind == 1 ? entry[2] : 0);
+    }
+  }
+  /* Only once every name is known: the dynamic linker adds to what it finds in the places for calls. */
+  count = 0;
+  for (i = 0; i < 2; i++) {
+    const u64 *entry = tables[i];
+    u64 size = sizes[i];
+    for (; size >= 24; size -= 24, entry += 3) {
+      if ((u32)entry[1] != 8) { *(u64 *)(base + entry[0]) = values[count++]; }
     }
   }
   return 1;
