@@ -1,4 +1,4 @@
-//! Effects that a lambda returns with an environment in its own frame.
+//! Local representation and escape checks for effect values and handlers.
 import lang.effects as Effects
 import lang.layout { isInlineEffectEnv }
 import lang.type { TypeArena }
@@ -10,6 +10,213 @@ import semantic.ctarget { CTarget }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+
+/// Only literal operands may be evaluated later. In particular a call that
+/// produces a Copy argument must still happen at construction time.
+pub fn literalArgs(unit: &TypedUnit, start: u32, count: u32) -> bool {
+  for (var i = 0u32; i < count; i++) {
+    const arg = unit.exprRef(unit.callArgs.asSlice()[start + i])
+    match arg.kind {
+      .IntLit | .CharLit | .BoolLit | .FloatLit | .NullPtrLit | .EnumConstRef => {},
+      _ => { return false },
+    }
+  }
+  return true
+}
+
+/// A closed stage can use the source's inline word as its own. Its entry
+/// point is known at compile time. Forward the original expression index so
+/// building another stage never requires walking back down the chain.
+pub fn inlineSource(unit: &TypedUnit, id: u32, types: &TypeArena, target: &CTarget) -> Result<u32, AllocError> {
+  const ex = unit.exprRef(id)
+  if (ex.kind == ExprKind.EffectComb) { return .Ok(unit.getEffectComb(ex.lhs).inlineSource) }
+  if (ex.kind != ExprKind.EffectThunk) { return .Ok(NO_EXPR) }
+  const th = unit.getEffectThunk(ex.lhs)
+  if (!th.envTy.isValid()) { return .Ok(id) }
+  if (th.kind != .FnCall || !types.isCopy(th.envTy)) { return .Ok(NO_EXPR) }
+  for (var i = 0u32; i < th.argCount; i++) {
+    if (!types.isArithmetic(unit.exprRef(unit.callArgs.asSlice()[th.argsStart + i]).ty)) { return .Ok(NO_EXPR) }
+  }
+  return .Ok(try isInlineEffectEnv(types.allocator(), th, types, target) ? id : NO_EXPR)
+}
+
+pub fn staticCallback(unit: &TypedUnit, id: u32) -> bool {
+  const arg = unit.exprRef(id)
+  if (arg.kind != ExprKind.ClosurePack) { return false }
+  const pack = unit.getClosurePack(arg.lhs)
+  return !pack.asFnPtr && unit.getLambda(pack.lambdaIdx).captures.isEmpty()
+}
+
+// Restrict frame sharing to expressions without exits, owned temporaries
+// or new loans. The normal closure path retains its full cleanup machinery.
+fn simpleValue(unit: &TypedUnit, id: u32, types: &TypeArena) -> bool {
+  if (id == NO_EXPR) { return false }
+  const ex = unit.exprRef(id)
+  if (!types.isCopy(ex.ty) || types.hasDrop(ex.ty)) { return false }
+  match ex.kind {
+    .IntLit | .CharLit | .BoolLit | .FloatLit | .NullPtrLit | .EnumConstRef
+      | .DeclRef | .CaptureRef => { return true },
+    .Cast | .BrandWrap | .MemberAccess => { return simpleValue(unit, ex.lhs, types) },
+    .Conditional => { return simpleValue(unit, ex.lhs, types) && simpleValue(unit, ex.rhs, types)
+      && simpleValue(unit, ex.extra, types) },
+    .UnaryOp => {
+      return (ex.unaryOp == .Minus || ex.unaryOp == .Plus || ex.unaryOp == .LogNot || ex.unaryOp == .BitNot)
+        && simpleValue(unit, ex.lhs, types)
+    },
+    .BinaryOp => { return simpleValue(unit, ex.lhs, types) && simpleValue(unit, ex.rhs, types) },
+    _ => { return false },
+  }
+}
+
+// All return paths must be safe before any stack loan can be omitted.
+fn handlerResult(unit: &TypedUnit, id: u32, types: &TypeArena) -> bool {
+  if (id == NO_EXPR) { return false }
+  var tail = unit.exprRef(id)
+  if (tail.kind == .Conditional) {
+    return simpleValue(unit, tail.lhs, types) && handlerResult(unit, tail.rhs, types)
+      && handlerResult(unit, tail.extra, types)
+  }
+  // A nested pipeline is also consumed before the frame exits. Keep its
+  // callbacks closed so none can retain a reference to this invocation.
+  while (tail.kind == ExprKind.EffectComb) {
+    const cb = unit.getEffectComb(tail.lhs)
+    if (cb.argExprId != NO_EXPR && !staticCallback(unit, cb.argExprId)) { return false }
+    tail = unit.exprRef(cb.srcExprId)
+  }
+  if (tail.kind != ExprKind.EffectThunk) {
+    return types.isArithmetic(tail.ty) && simpleValue(unit, id, types)
+  }
+  const th = unit.getEffectThunk(tail.lhs)
+  if (th.kind != .FnCall || (th.envTy.isValid() && types.hasDrop(th.envTy))) { return false }
+  for (var i = 0u32; i < th.argCount; i++) {
+    if (!simpleValue(unit, unit.callArgs.asSlice()[th.argsStart + i], types)) { return false }
+  }
+  return true
+}
+
+fn handlerNode(unit: &TypedUnit, id: u32, tail: bool, types: &TypeArena) -> bool {
+  const node = unit.getStmtExprNode(id)
+  match node.kind {
+    .Block => {
+      for (var i = 0u32; i < node.childrenLen; i++) {
+        const child = unit.stmtExprChildren.asSlice()[node.childrenStart + i]
+        if (!handlerNode(unit, child, tail && i + 1 == node.childrenLen, types)) { return false }
+      }
+      return true
+    },
+    .If => {
+      return simpleValue(unit, node.exprId, types) && handlerNode(unit, node.bodyNode, false, types)
+        && (node.auxNode == NO_EXPR || handlerNode(unit, node.auxNode, false, types))
+    },
+    .LocalDecl => {
+      return types.isArithmetic(node.localTy) && node.localInitId != NO_INIT
+        && simpleValue(unit, unit.initValue(node.localInitId), types)
+    },
+    .Return => { return handlerResult(unit, node.exprId, types) },
+    .Expr => { return tail ? handlerResult(unit, node.exprId, types) : simpleValue(unit, node.exprId, types) },
+    .Null => { return true },
+    _ => { return false },
+  }
+}
+
+pub fn localHandler(unit: &TypedUnit, id: u32, idx: u32, types: &TypeArena) -> bool {
+  if (id == NO_EXPR) { return false }
+  const arg = unit.exprRef(id)
+  if (arg.kind != ExprKind.ClosurePack) { return false }
+  const pack = unit.getClosurePack(arg.lhs)
+  if (pack.asFnPtr || pack.lambdaIdx != idx) { return false }
+  const lam = unit.getLambda(idx)
+  if (lam.params.len() != 1 || !types.isCopy(lam.params.at(0).ty) || types.hasDrop(lam.params.at(0).ty)
+    || (lam.envTy.isValid() && types.hasDrop(lam.envTy))) { return false }
+  if (!types.isArithmetic(lam.retTy) && !Effects.isEffectValType(types, lam.retTy)) { return false }
+  if (lam.hasBlockBody) { return handlerNode(unit, lam.bodyStmtNode, true, types) }
+  return handlerResult(unit, lam.bodyExprId, types)
+}
+
+pub fn markResult(unit: &mut TypedUnit, id: u32) {
+  if (id == NO_EXPR) { return }
+  const ex = unit.getExpr(id)
+  if (ex.kind == .EffectThunk) { unit.getMutEffectThunk(ex.lhs).localResult = true }
+  if (ex.kind == .EffectComb) { unit.getMutEffectComb(ex.lhs).localResult = true }
+  if (ex.kind == .Conditional) {
+    markResult(unit, ex.rhs)
+    markResult(unit, ex.extra)
+  }
+}
+
+pub fn markReturns(unit: &mut TypedUnit, id: u32) {
+  const node = unit.getStmtExprNode(id)
+  if (node.kind == .Return) { markResult(unit, node.exprId) }
+  if (node.kind == .If) {
+    markReturns(unit, node.bodyNode)
+    if (node.auxNode != NO_EXPR) { markReturns(unit, node.auxNode) }
+  }
+  for (var i = 0u32; i < node.childrenLen; i++) {
+    const child = unit.stmtExprChildren.asSlice()[node.childrenStart + i]
+    markReturns(unit, child)
+  }
+}
+
+// Simple chains need neither a closure call nor a thunk. First validate the
+// whole chain, then mark only nodes consumed by this run. All remaining uses
+// (including stored tasks) keep their usual ABI and evaluation order.
+fn directCall(unit: &TypedUnit, id: u32, types: &TypeArena, catches: bool, provides: bool) -> bool {
+  const ex = unit.exprRef(id)
+  if (ex.kind != ExprKind.EffectThunk) { return false }
+  const th = unit.getEffectThunk(ex.lhs)
+  if (th.kind != .FnCall || th.isSuspendible || th.errTy.isValid() != catches
+    || (catches && !types.isArithmetic(th.errTy)) || th.services.len() != (provides ? 1usize : 0usize)
+    || !types.isArithmetic(th.resTy)) { return false }
+  for (var i = 0u32; i < th.argCount; i++) {
+    const aid = unit.callArgs.asSlice()[th.argsStart + i]
+    if (!types.isArithmetic(unit.exprRef(aid).ty) || !simpleValue(unit, aid, types)) { return false }
+  }
+  return true
+}
+
+pub fn fuseRun(unit: &mut TypedUnit, root: u32, types: &TypeArena) {
+  var id = root
+  var catches = false
+  var provides = false
+  while (unit.exprRef(id).kind == .EffectComb) {
+    const cb = unit.getEffectComb(unit.exprRef(id).lhs)
+    id = cb.srcExprId
+    if (cb.kind == .ProvideExplicit) {
+      provides = true
+      break
+    }
+    if (cb.handler == NO_EXPR) { return }
+    const lam = unit.getLambda(cb.handler)
+    if (!lam.captures.isEmpty() || !types.isArithmetic(lam.params.at(0).ty)) { return }
+    if (cb.kind == .Map) { continue }
+    if (cb.kind != .FlatMap && cb.kind != .CatchAll) { return }
+    if (!types.isArithmetic(lam.retTy) && (lam.hasBlockBody || !directCall(unit, lam.bodyExprId, types, false, false))) { return }
+    if (cb.kind == .CatchAll) {
+      catches = true
+      if (unit.exprRef(id).kind == .EffectComb) {
+        const supplied = unit.getEffectComb(unit.exprRef(id).lhs)
+        if (supplied.kind != .ProvideExplicit) { return }
+        provides = true
+        id = supplied.srcExprId
+      }
+      break
+    }
+  }
+  if (!directCall(unit, id, types, catches, provides)) { return }
+  const src = unit.exprRef(id).lhs
+  unit.getMutEffectThunk(src).fused = true
+  id = root
+  while (unit.exprRef(id).kind == .EffectComb) {
+    const index = unit.exprRef(id).lhs
+    const cb = unit.getEffectComb(index)
+    unit.getMutEffectComb(index).fused = true
+    if ((cb.kind == .FlatMap || cb.kind == .CatchAll) && cb.handlerBlock == NO_EXPR) {
+      const inner = unit.getExpr(unit.getLambda(cb.handler).bodyExprId)
+      if (inner.kind == ExprKind.EffectThunk) { unit.getMutEffectThunk(inner.lhs).fused = true }
+    }
+    id = cb.srcExprId
+  }
+}
 
 fn tailExpr(unit: &TypedUnit, id: u32) -> u32 {
   const block = unit.getStmtExprNode(id)
@@ -25,7 +232,7 @@ fn escapes(
   const ex = unit.exprRef(id)
   if (!Effects.isEffectValType(types, ex.ty)) { return .Ok(false) }
   match ex.kind {
-    ExprKind.EffectComb => { return .Ok(true) },
+    ExprKind.EffectComb => { return .Ok(unit.getEffectComb(ex.lhs).inlineSource == NO_EXPR) },
     ExprKind.EffectThunk => {
       const th = unit.getEffectThunk(ex.lhs)
       if (!th.envTy.isValid()) { return .Ok(false) }
