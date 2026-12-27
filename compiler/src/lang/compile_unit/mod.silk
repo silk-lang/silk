@@ -109,7 +109,7 @@ import lang.body_cache {
   TemplateDebugRow,
   TemplateReloc,
 }
-import c.compile_unit { LocalNames, retainReferenced, renameLookup, renameIndex, buildLocalNameSet, isInLocalNameSet }
+import c.compile_unit { LocalNames, functionsNamedBy, retainReferenced, renameLookup, renameIndex, buildLocalNameSet, isInLocalNameSet }
 import c.depfile { DepEntry }
 import lang.diag as Diag
 import lang.diag {
@@ -128,10 +128,10 @@ import c.embed { EmbedPool, EmbedRun }
 import c.ident { IdentTable }
 import c.loc as Loc
 import lang.lower_data as LD
-import lang.interfaces { vtablePrefix }
+import lang.interfaces { NO_IMPL_DECL, vtablePrefix }
 import lang.lower_data { CDataObject }
 import lang.config as Config
-import lang.generics { GenericTemplate, GenericTemplateKind }
+import lang.generics { GenericTemplate, GenericTemplateKind, appendSanitized }
 import lang.lower_ssa as LS
 import c.symbol_marks as SM
 import c.symbol_marks { MarkBackend, StagedMarks, Startup }
@@ -146,6 +146,7 @@ import c.disk_cache { Key128 }
 import c.optimized_cache as OC
 import c.preprocessor as PP
 import c.preprocessor { PreprocessedUnit, SearchPaths }
+import lang.reach as Reach
 import lang.reconcile as Rec
 import lang.reconcile {
   EmitFunctionSpec,
@@ -213,6 +214,7 @@ import std.collections.slice { reverse, sortBy }
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.arena as Arena
+import std.text { findStr }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.sync { Mutex, Condvar }
 import driver.timeline as timeline
@@ -233,6 +235,7 @@ import lang.compile_unit.seen as Seen
 import lang.typed_tree { NO_ASM_LABEL, NO_LINK_NAME, NO_MONO_TEMPLATE }
 import lang.compile_unit.literals { Constants, Literals }
 import lang.compile_unit.lowered_record { putLowered, takeLowered }
+import lang.compile_unit.reserve { KeptFunction, Reserve, ReserveWriter, Standing, Traits }
 import lang.compile_unit.mono { drainMonoRefsInUnit, externalDigest, monoBodyCacheHitMissingDecl, resolveUnitMonoIdx }
 import lang.compile_unit.shared_record { PublicNames, SharedStart, addShared, readShared }
 import lang.compile_unit.replay { BodyBase, Replay, bodyBase, instanceOfDecls, isImportedInstance, readReplay, writeReplay }
@@ -247,7 +250,7 @@ import lang.stmt { DropPlan }
 import lang.body_cache { IfaceHashBinding, LinkDigests, linkNameHash }
 pub import c.compile_unit {
   CompileUnitError,
-  addBuiltinHeaderDirs,
+  addCompilerHeaders,
   findRuntimeSource,
   detectMacOsSdkRoot,
   addSysrootIncludeDirs,
@@ -2516,6 +2519,7 @@ pub fn hasClosureOrEffectThunks(body: &TypedBody) -> bool {
 
 /// Emit closure, effect and destructor thunks with the parent so cached bodies remain
 /// independently replayable. LLVM builds deduplicate shared thunks before emitting SSA.
+/// Of a parent that the build leaves out only the destructors in `left`, which others call.
 fn emitSynthetics(
   a: AllocRef, parent: &[u8], body: &TypedBody, decls: &[TypedDecl], session: &DeclSession,
   mode: LanguageMode, target: &CTarget, embedPool: &EmbedPool, idents: &IdentTable,
@@ -2523,7 +2527,7 @@ fn emitSynthetics(
   localSymbols: &mut LocalNames, localData: &mut Vec<LocalDataTemplate>, opt: &mut OptOutputs,
   singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, errorDetail: &mut ByteBuf,
   cov: &Coverage, rawBase: ContentHash, dumpSsa: bool, dump: &mut ByteBuf, facts: &[LS.LinkFact],
-  dropRoots: &[TypeId], cached: bool
+  dropRoots: &[TypeId], cached: bool, left: Option<&[ByteBuf]>
 ) -> Result<bool, AllocError> {
   var hasFma = (cfg.x86Features & x86_frame.featFma()) != 0
   // Moving an owned value through a body need not drop it. Record calls
@@ -2532,8 +2536,10 @@ fn emitSynthetics(
   var syn = Vec<LS.LoweredBodySsa>.new(a)
   const wrap = session.silkIsEntry && body.reconcileFacts.isMain
     && decls[body.declId].linkNameIdx != NO_LINK_NAME
-  const adapt = LS.isVectorEntry(parent) && LS.hasVectorEntry(&decls[@cast<usize>(body.declId)], &session.types, target)
-  if (cached || (!wrap && !dumpSsa && !cfg.emitSeenTable && !cfg.stagesSsa() && !hasClosureOrEffectThunks(body))) {
+  const adapt = Type.isVariant(&left, .None) && LS.isVectorEntry(parent) && LS.hasVectorEntry(&decls[@cast<usize>(body.declId)], &session.types, target)
+  if let .Some(wanted) = left {
+    syn = try LS.lowerWantedDropGlue(a, dropRoots, wanted, decls, target, session, idents, seenThunks, facts)
+  } else if (cached || (!wrap && !dumpSsa && !cfg.emitSeenTable && !cfg.stagesSsa() && !hasClosureOrEffectThunks(body))) {
     if (dropRoots.len == 0 && !adapt) { return .Ok(false) }
     syn = try LS.lowerCalledDropGlue(a, dropRoots, decls, target, session, idents, seenThunks, facts)
   } else {
@@ -2953,6 +2959,201 @@ fn debugByteMethod(unit: &TypedUnit, rec: &FunctionBodyRecord, types: &TypeArena
   const args = sig.params.asSlice()
   return args.len == 2 && types.isPointerOrRef(args[0]) && types.isInteger(args[1])
   && types.integerWidthBits(args[1], target) == 8
+}
+
+// Adds to `out` the functions that closures and thunks of `body` can call.
+fn hiddenCallees(body: &TypedBody, out: &mut Vec<u32>) -> Result<bool, AllocError> {
+  if (!hasClosureOrEffectThunks(body)) { return .Ok(false) }
+  const typed = &body.typed
+  const exprs = typed.exprs.asSlice()
+  for (var i: usize = 0; i < exprs.len; i++) {
+    const e = &exprs[i]
+    if (e.kind == ExprKind.DeclRef && e.declKind == DeclKind.Function && e.declId != NO_DECL) { try out.push(e.declId) }
+  }
+  const runs = typed.effectRuns.asSlice()
+  for (var i: usize = 0; i < runs.len; i++) { if (runs[i].isDirectCall) { try out.push(runs[i].calleeDeclId) } }
+  const thunks = typed.effectThunks.asSlice()
+  for (var i: usize = 0; i < thunks.len; i++) { try out.push(thunks[i].calleeDeclId) }
+  const fns = typed.fnThunks.asSlice()
+  for (var i: usize = 0; i < fns.len; i++) { try out.push(fns[i].fnDeclId) }
+  return .Ok(true)
+}
+
+// Finds which functions of a module a build needs machine code of, once others were inlined. See `lang.reach`.
+owned struct Needs<'a> {
+  alloc: AllocRef,
+  functions: &'a [InlineCandidate],
+  infos: &'a [WholeUnitFn],
+  specs: &'a [EmitFunctionSpec],
+  bodies: &'a [TypedBody],
+  names: &'a [ByteBuf],
+  slots: &'a [usize],
+  // The function of each declaration, from 1.
+  ofDecl: Vec<u32>,
+  // The functions to follow.
+  open: Vec<usize>,
+  // The constants with addresses in them, and which of them the code needs.
+  tables: Vec<ByteBuf>,
+  tableSlots: Vec<usize>,
+  tableOwners: Vec<usize>,
+  isNeeded: Vec<bool>,
+  // The destructors (`__silk_drop__*`) that the code calls.
+  glue: Vec<ByteBuf>,
+}
+
+impl<'a> Needs<'a> {
+  fn new(a: AllocRef, functions: &'a [InlineCandidate], infos: &'a [WholeUnitFn], specs: &'a [EmitFunctionSpec], bodies: &'a [TypedBody],
+    names: &'a [ByteBuf], slots: &'a [usize], declCount: usize) -> Result<Needs<'a>, AllocError> {
+    var needs = Needs {
+      .alloc = a, .functions = functions, .infos = infos, .specs = specs, .bodies = bodies, .names = names, .slots = slots,
+      .ofDecl = try Vec<u32>.zeroed(a, declCount), .open = try Vec<usize>.withCapacity(a, functions.len),
+      .tables = Vec<ByteBuf>.new(a), .tableSlots = Vec<usize>.new(a), .tableOwners = Vec<usize>.new(a), .isNeeded = Vec<bool>.new(a),
+      .glue = Vec<ByteBuf>.new(a),
+    }
+    for (var i: usize = 0; i < functions.len; i++) {
+      const decl = @cast<usize>(needs.bodyOf(i).declId)
+      if (decl < declCount) { needs.ofDecl.asMutSlice()[decl] = @cast<u32>(i) + 1 }
+      const objects = infos[i].localObjects.asSlice()
+      for (var k: usize = 0; k < objects.len; k++) {
+        if (objects[k].data.pointers.isEmpty()) { continue }
+        try needs.tables.push(try ByteBuf.fromSlice(a, objects[k].data.symbol.asBytes()))
+        try needs.tableOwners.push(i)
+      }
+    }
+    needs.tableSlots = try renameIndex(a, needs.tables.asSlice())
+    try needs.isNeeded.pushRepeated(false, needs.tables.len())
+    return .Ok(needs)
+  }
+
+  fn bodyOf(self: &Self, i: usize) -> &'a TypedBody { return &self.bodies[self.specs[self.infos[i].specIndex].bodyIndex] }
+
+  fn keep(self: &mut Self, i: usize, omit: &mut [bool]) -> Result<bool, AllocError> {
+    if (!omit[i]) { return .Ok(false) }
+    omit[i] = false
+    return self.open.push(i)
+  }
+
+  // The code or another table has the address of the table `name`, if it is one.
+  fn keepTable(self: &mut Self, name: &[u8], omit: &mut [bool]) -> Result<bool, AllocError> {
+    const at = renameLookup(name, self.tables.asSlice(), self.tableSlots.asSlice())
+    if (at == USIZE_MAX || self.isNeeded.asSlice()[at]) { return .Ok(false) }
+    self.isNeeded.asMutSlice()[at] = true
+    const objects = self.infos[*self.tableOwners.at(at)].localObjects.asSlice()
+    for (var i: usize = 0; i < objects.len; i++) {
+      if (!sameBytes(objects[i].data.symbol.asBytes(), name)) { continue }
+      const pointers = objects[i].data.pointers.asSlice()
+      for (var k: usize = 0; k < pointers.len; k++) {
+        const to = pointers[k].symbol.asBytes()
+        const f = renameLookup(to, self.names, self.slots)
+        if (f != USIZE_MAX) { try self.keep(f, omit) } else { try self.keepTable(to, omit) }
+      }
+      break
+    }
+    return .Ok(true)
+  }
+
+  // Takes out of `omit` what `name` in the code belongs to: closures and thunks go with the function they are
+  // from, also if that was inlined into others.
+  fn keepParent(self: &mut Self, name: &[u8], omit: &mut [bool]) -> Result<bool, AllocError> {
+    const isShared = hasSilkPrefix(name, "__silk_fn_thunk__") || hasSilkPrefix(name, "__silk_fp_thunk__")
+    for (var i: usize = 0; i < omit.len; i++) {
+      if (!omit[i] || !hasClosureOrEffectThunks(self.bodyOf(i))) { continue }
+      var parent = ByteBuf.new(self.alloc)
+      try appendSanitized(&mut parent, self.functions[i].function.name())
+      if (isShared || !Type.isVariant(&findStr(@cast<str>(name), parent.asStr(), 0), .None)) { try self.keep(i, omit) }
+    }
+    return .Ok(true)
+  }
+
+  // Takes the functions out of `omit` that those outside of it use, and what these use in turn.
+  fn follow(self: &mut Self, omit: &mut [bool]) -> Result<bool, AllocError> {
+    const count = self.functions.len
+    for (var i: usize = 0; i < count; i++) { if (!omit[i]) { try self.open.push(i) } }
+    var named = Vec<usize>.new(self.alloc)
+    var hidden = Vec<u32>.new(self.alloc)
+    while (true) {
+      const at = match self.open.pop() { .Some(found) => found, .None => { return .Ok(true) } }
+      const f = &self.functions[at].function
+      // Assembly can name a symbol without an SSA operand.
+      if (f.asmCount() != 0) { for (var i: usize = 0; i < count; i++) { try self.keep(i, omit) } }
+      named.clear()
+      try functionsNamedBy(f, self.names, self.slots, &mut named)
+      for (var i: usize = 0; i < named.len(); i++) { try self.keep(*named.at(i), omit) }
+      hidden.clear()
+      try hiddenCallees(self.bodyOf(at), &mut hidden)
+      for (var i: usize = 0; i < hidden.len(); i++) {
+        const decl = @cast<usize>(*hidden.at(i))
+        const target = decl < self.ofDecl.len() ? @cast<usize>(*self.ofDecl.at(decl)) : 0usize
+        if (target != 0) { try self.keep(target - 1, omit) }
+      }
+      const objects = self.infos[at].localObjects.asSlice()
+      for (var i: usize = 0; i < objects.len; i++) { try self.keepTable(objects[i].data.symbol.asBytes(), omit) }
+      for (var i: usize = 0; i < f.symbolCount(); i++) {
+        const name = f.symbolName(i)
+        if (!hasSilkPrefix(name, "__silk_")) { continue }
+        if (hasSilkPrefix(name, "__silk_drop__")) {
+          if (!containsBytes(self.glue.asSlice(), name)) { try self.glue.push(try ByteBuf.fromSlice(self.alloc, name)) }
+        } else if (!(try self.keepTable(name, omit))) { try self.keepParent(name, omit) }
+      }
+    }
+  }
+
+  // Completes `glue` with the destructors that closures and thunks call, and those that others call in turn.
+  fn completeGlue(self: &mut Self, omit: &[bool], types: &TypeArena) -> Result<bool, AllocError> {
+    const a = self.alloc
+    var roots = Vec<TypeId>.new(a)
+    for (var i: usize = 0; i < omit.len; i++) {
+      try roots.pushSlice(self.infos[i].dropRoots.asSlice())
+      const body = self.bodyOf(i)
+      if (omit[i] || !hasClosureOrEffectThunks(body)) { continue }
+      const own = try LS.dropGlueRoots(a, body, types)
+      for (var k: usize = 0; k < own.len(); k++) {
+        const name = try LS.mangleDropGlueSymbol(a, *own.at(k), types)
+        if (!containsBytes(self.glue.asSlice(), name.asBytes())) { try self.glue.push(name) }
+      }
+      try roots.pushSlice(own.asSlice())
+    }
+    if (self.glue.isEmpty()) { return .Ok(false) }
+    return LS.completeDropGlue(a, roots.asSlice(), types, &mut self.glue)
+  }
+}
+
+// Whether a build that does not reach the function `rec` can do without it. An interface can hold some.
+fn isOptional(unit: &TypedUnit, rec: &FunctionBodyRecord) -> bool {
+  const d = &unit.decls.asSlice()[@cast<usize>(rec.declId)]
+  return rec.monoTemplateIdx == NO_MONO_TEMPLATE && !d.isExportC && d.asmLabelIdx == NO_ASM_LABEL
+}
+
+// Takes the functions at `places` out of `unit` that the build can do without, and with those of an `impl` its
+// vtable. If the unit is `optimized` the functions stay until others are inlined: how often a function is
+// called decides what becomes of it, and the code of a module must not depend on who uses it.
+fn leaveOut(unit: &mut TypedUnit, places: &[u32], sess: &DeclSession, optimized: bool) -> Result<bool, AllocError> {
+  const impls = sess.interfaces.impls.asSlice()
+  for (var i: usize = 0; i < impls.len; i++) {
+    const methods = impls[i].methodDeclIds.asSlice()
+    if (impls[i].isImported || impls[i].vtableDeclId == NO_IMPL_DECL || methods.len == 0 || @cast<usize>(methods[0]) >= unit.decls.len()) { continue }
+    const first = unit.decls.asSlice()[@cast<usize>(methods[0])].span
+    if (!Reach.isListed(places, first.line, first.col)) { continue }
+    const table = &mut unit.decls.asMutSlice()[@cast<usize>(impls[i].vtableDeclId)]
+    table.isImported = true
+    table.isDefined = false
+    table.linkage = Linkage.External
+  }
+  if (optimized) { return .Ok(true) }
+  const a = unit.bodies.allocator()
+  var all = replace(&mut unit.bodies, Vec<FunctionBodyRecord>.new(a))
+  var kept = try Vec<FunctionBodyRecord>.withCapacity(a, all.len())
+  while (true) {
+    if let .Some(rec) = all.pop() {
+      const at = unit.decls.asSlice()[@cast<usize>(rec.declId)].span
+      if (!Reach.isListed(places, at.line, at.col) || !isOptional(unit, &rec)) { try kept.push(rec) }
+    } else { break }
+  }
+  try unit.bodies.reserve(kept.len())
+  while (true) {
+    if let .Some(rec) = kept.pop() { try unit.bodies.push(rec) } else { break }
+  }
+  return .Ok(true)
 }
 
 fn suppliesDebugBytes(unit: &TypedUnit, types: &TypeArena, target: &CTarget) -> bool {
@@ -3850,6 +4051,13 @@ fn keepLowered(a: AllocRef, fs: &EmitFunctionSpec, lowered: &mut LS.LoweredBodyS
   return persist.storeBodyTemplate(key, targetTagOf(target), optTagOf(cfg.optLevel), &reads, &made, idents)
 }
 
+// Tells functions apart by name, for `ReserveWriter.recount`.
+fn hashNames(a: AllocRef, functions: &[X86Function]) -> Result<Vec<u64>, AllocError> {
+  var hashes = try Vec<u64>.withCapacity(a, functions.len)
+  for (var i: usize = 0; i < functions.len; i++) { try hashes.push(InternIndex.hashBytes(0, functions[i].symbol.asBytes())) }
+  return .Ok(hashes)
+}
+
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
 /// `ssa_inline.inlineModule`, then per function either replays its optimized `BodyCache` entry
 /// (front-end reads + callee digests unchanged) or prepares and emits it; finally folds identical
@@ -4092,6 +4300,8 @@ fn emitUnitWhole<'a>(
   // 2. Inline across the unit (Tarjan SCC bottom-up) and publish every function's digests.
   var n = cands.len()
   var candIndex = try renameIndex(a, candSyms.asSlice())
+  // Whether data of the file has the address of each function.
+  var rooted = try Vec<bool>.zeroed(a, n)
   if (cfg.enableInline && n > 0) {
     var candSymSlice = candSyms.asSlice()
     var candsMut = cands.asMutSlice()
@@ -4141,6 +4351,7 @@ fn emitUnitWhole<'a>(
         oi = oi + 1
       }
     }
+    for (var i: usize = 0; i < n; i++) { rooted.asMutSlice()[i] = candsMut[i].addressTaken }
     var infoSlice = infos.asSlice()
     var ii2: usize = 0
     while (ii2 < infoSlice.len) {
@@ -4163,39 +4374,7 @@ fn emitUnitWhole<'a>(
     // Calls in synthesized functions are unavailable to interprocedural constant propagation.
     // Mark these callees as address-taken before the inliner chooses specializations.
     var hidden = Vec<u32>.new(a)
-    var bi: usize = 0
-    while (bi < bodies.len) {
-      var typed = &bodies[bi].typed
-      if (hasClosureOrEffectThunks(&bodies[bi])) {
-        var exs = typed.exprs.asSlice()
-        var ei: usize = 0
-        while (ei < exs.len) {
-          if (exs[ei].kind == ExprKind.DeclRef && exs[ei].declKind == DeclKind.Function && exs[ei].declId != NO_DECL) {
-            try hidden.push(exs[ei].declId)
-          }
-          ei = ei + 1
-        }
-        var runs = typed.effectRuns.asSlice()
-        var ri: usize = 0
-        while (ri < runs.len) {
-          if (runs[ri].isDirectCall) { try hidden.push(runs[ri].calleeDeclId) }
-          ri = ri + 1
-        }
-        var thunks = typed.effectThunks.asSlice()
-        var ti: usize = 0
-        while (ti < thunks.len) {
-          try hidden.push(thunks[ti].calleeDeclId)
-          ti = ti + 1
-        }
-        var fns = typed.fnThunks.asSlice()
-        var fi2: usize = 0
-        while (fi2 < fns.len) {
-          try hidden.push(fns[fi2].fnDeclId)
-          fi2 = fi2 + 1
-        }
-      }
-      bi = bi + 1
-    }
+    for (var i: usize = 0; i < bodies.len; i++) { try hiddenCallees(&bodies[i], &mut hidden) }
     var impls = declSess.interfaces.impls.asSlice()
     var ii3: usize = 0
     while (ii3 < impls.len) {
@@ -4301,6 +4480,63 @@ fn emitUnitWhole<'a>(
       try retainReferenced(a, functions, omit.asMutSlice(), candSyms.asSlice(), candIndex.asSlice())
     }
   }
+  // What the functions in `omit` have that others use, if the build leaves some out.
+  var glue = Vec<ByteBuf>.new(a)
+  var tables = Vec<ByteBuf>.new(a)
+  var reserve = Option<ReserveWriter>.None
+  const isPart = !stageSsa && cfg.enableInline && !bodyCache.unreached.isEmpty()
+  if (isPart) {
+    // The build needs no code of these. See `leaveOut`.
+    if (omit.isEmpty()) { try omit.pushRepeated(false, n) }
+    const absorbed = try Vec<bool>.fromSlice(a, omit.asSlice())
+    var methods = Vec<u32>.new(a)
+    const impls = declSess.interfaces.impls.asSlice()
+    for (var i = 0usize; i < impls.len; i++) { try methods.pushSlice(impls[i].methodDeclIds.asSlice()) }
+    for (var i = 0usize; i < n; i++) {
+      const fs = &fnSpecs[infos.at(i).specIndex]
+      const rec = &bodyRecs[fs.bodyIndex]
+      const at = decls[fs.declId].span
+      if (Reach.isListed(bodyCache.unreached.asSlice(), at.line, at.col) && isOptional(&parsed.typed, rec)) {
+        omit.asMutSlice()[i] = true
+        continue
+      }
+      if (!cands.at(i).internal || fs.binding != SymbolBinding.Local || rooted.asSlice()[i] || containsU32(methods.asSlice(), rec.declId)) { continue }
+      // Drop glue calls these.
+      const tmpl = rec.monoTemplateIdx
+      if (tmpl != NO_MONO_TEMPLATE && declSess.generics.templates.asSlice()[tmpl].kind == GenericTemplateKind.GenericDropImpl) { continue }
+      omit.asMutSlice()[i] = true
+    }
+    var needs = try Needs.new(a, cands.asSlice(), infos.asSlice(), fnSpecs, bodies, candSyms.asSlice(), candIndex.asSlice(), decls.len)
+    try needs.follow(omit.asMutSlice())
+    try needs.completeGlue(omit.asSlice(), &declSess.types)
+    for (var i = 0usize; i < needs.tables.len(); i++) {
+      if (*needs.isNeeded.at(i)) { try tables.push(try ByteBuf.fromSlice(a, needs.tables.at(i).asBytes())) }
+    }
+    glue = replace(&mut needs.glue, Vec<ByteBuf>.new(a))
+    if (!Type.isVariant(&bodyCache.reserve, .None)) {
+      var files = Constants.empty(a)
+      try files.addFile(fileRoObjects)
+      var writer = try ReserveWriter.new(a, defaultUnitFile(unit), n, fileRoObjects)
+      for (var i = 0usize; i < n; i++) {
+        const cand = cands.at(i)
+        const fs = &fnSpecs[infos.at(i).specIndex]
+        const isLocal = fs.binding == SymbolBinding.Local || fnAsLocal[infos.at(i).specIndex]
+        const symbol = fs.linkSymbol.asBytes()
+        // Closures and thunks need the body itself.
+        if (!omit.asSlice()[i] || absorbed.asSlice()[i] || hasClosureOrEffectThunks(&bodies[fs.bodyIndex])) {
+          try writer.pass(symbol, isLocal, !omit.asSlice()[i])
+          continue
+        }
+        const leaf = canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
+        const traits = Traits {
+          .hint = @cast<u8>(Type.tagOf(cand.hint)), .isShared = leaf || canSummarize(cand, scalarOps),
+          .isLeaf = leaf && inlineSymbol(iface, cand.function.name()),
+        }
+        try writer.keep(symbol, isLocal, fs.exportedSymbol.asBytes(), &traits, &cand.function, infos.at(i).localObjects.asSlice(), &constants, &files, fileRoObjects)
+      }
+      reserve = .Some(writer)
+    }
+  }
 
   bodyCache.laps.lap("inline")
   // Pop in unit order, releasing each processed candidate without a second vector.
@@ -4337,7 +4573,8 @@ fn emitUnitWhole<'a>(
   }
   var directTarget = isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
   const threads = !stageSsa && !cfg.mixedLink && cfg.enableInline && bodyCache.discardTemplates
-  const early = threads && publisher.waits()
+  // An interface has what can be copied of all functions, also of those that the build leaves out.
+  const early = threads && (publisher.waits() || isPart)
   {
     const several = threads && (n >= 16 || worthThreads(cands.asSlice()))
     var queue: PrepareQueue = {
@@ -4350,11 +4587,14 @@ fn emitUnitWhole<'a>(
     }
     var cs = cands.asMutSlice()
     var ins = infos.asMutSlice()
+    // The passes make tables for the code, which a function that is left out does not get.
+    var made = try Vec<usize>.withCapacity(a, isPart ? n : 0)
+    for (var i: usize = 0; isPart && i < n; i++) { try made.push(ins[i].localObjects.len()) }
     if (early) {
       // Other modules wait for the interface, and only a few functions add to it. Those go first.
       for (var i: usize = 0; i < n; i++) {
         // The candidate stack is reversed for pop(), but omit stays in emission order.
-        if (!omit.isEmpty() && omit.asSlice()[n - 1 - i]) { continue }
+        if (!isPart && !omit.isEmpty() && omit.asSlice()[n - 1 - i]) { continue }
         const fs = &fnSpecs[ins[i].specIndex]
         const summarize = canSummarize(&cs[i], scalarOps)
         const leaf = canRecordLeaf(&cs[i], nativeOps, !decls[fs.declId].isExportC, directGuards)
@@ -4367,7 +4607,7 @@ fn emitUnitWhole<'a>(
         try spread(cfg, several, @cast<*const void>(&queue), &runPrepare, &queue.next, queue.jobs.len())
       }
       for (var i = n; i > 0; i--) {
-        if (!omit.isEmpty() && omit.asSlice()[n - i]) { continue }
+        if (!isPart && !omit.isEmpty() && omit.asSlice()[n - i]) { continue }
         var cand = &mut cs[i - 1]
         var info = &mut ins[i - 1]
         const fs = &fnSpecs[info.specIndex]
@@ -4390,6 +4630,7 @@ fn emitUnitWhole<'a>(
         const traits = shareTraits(cand, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
         info.shared = .Some(try recordShared(a, iface, cand, &mut publicNames, planned.summarize, planned.nativeLeaf, &traits))
       }
+      for (var i: usize = 0; isPart && i < n; i++) { if (omit.asSlice()[n - 1 - i]) { ins[i].localObjects.truncate(*made.at(i)) } }
       _ = try publisher.send(a, iface, deps)
       queue.jobs.clear()
       queue.next = AtomicUsize.new(0)
@@ -4432,6 +4673,7 @@ fn emitUnitWhole<'a>(
     }
     var fs = &fnSpecs[info.specIndex]
     var bIdx = fs.bodyIndex
+    if let .Some(writer) = &mut reserve { try writer.place(x86Frag.objects.len(), x86Frag.functions.len()) }
     if (!omit.isEmpty() && omit.asSlice()[ci]) {
       // Preserve the constants at their original position for inlined users.
       if (!info.localObjects.isEmpty()) {
@@ -4440,8 +4682,20 @@ fn emitUnitWhole<'a>(
         var singleX86 = X86Fragment.new(a)
         const objects = info.localObjects.asSlice()
         for (var j = 0usize; j < objects.len; j++) {
+          if (isPart && !objects[j].data.pointers.isEmpty() && !containsBytes(tables.asSlice(), objects[j].data.symbol.asBytes())) { continue }
           try addDirectObject(a, &objects[j], &mut singleA64, &mut singleX86, isAarch64, &mut localData, localSymbols)
         }
+        if (isAarch64) { try appendA64Fragment(a, a64Frag, singleA64, localSymbols) }
+        else { try appendX86Fragment(a, x86Frag, singleX86, localSymbols) }
+      }
+      if (!glue.isEmpty() && !info.dropRoots.isEmpty()) {
+        var localData = Vec<LocalDataTemplate>.new(a)
+        var singleA64 = A64Fragment.new(a)
+        var singleX86 = X86Fragment.new(a)
+        const none = ContentHash { .high = 0, .low = 0 }
+        if (try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
+          cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut localData, opt, &mut singleA64, &mut singleX86,
+          errorDetail, cov, none, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), true, .Some(glue.asSlice()))) { emitFailed = true }
         if (isAarch64) { try appendA64Fragment(a, a64Frag, singleA64, localSymbols) }
         else { try appendX86Fragment(a, x86Frag, singleX86, localSymbols) }
       }
@@ -4588,7 +4842,7 @@ fn emitUnitWhole<'a>(
       var tmpLocal = Vec<LocalDataTemplate>.new(a)
       _ = try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
         cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut tmpLocal, opt, &mut tmpA64, &mut tmpX86,
-        errorDetail, cov, llvmBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))
+        errorDetail, cov, llvmBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx), .None)
       if (!kept.has(bIdx)) { bodyCache.bodiesRun += 1 }
       ci = ci + 1
       continue
@@ -4678,7 +4932,7 @@ fn emitUnitWhole<'a>(
         const none = ContentHash { .high = 0, .low = 0 }
         if (try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
           cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut localData, opt, &mut keptA64, &mut keptX86,
-          errorDetail, cov, none, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))) { emitFailed = true }
+          errorDetail, cov, none, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx), .None)) { emitFailed = true }
         if (isAarch64) { try appendA64Fragment(a, a64Frag, keptA64, localSymbols) }
         else { try appendX86Fragment(a, x86Frag, keptX86, localSymbols) }
         bodyCache.bodiesReplayed++
@@ -4762,7 +5016,7 @@ fn emitUnitWhole<'a>(
           if (!bodyCache.discardTemplates || cfg.emitSeenTable || dumpSsa) { sharedThunks.clear() }
           failed = try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
             cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut localDataTemplates, opt, &mut singleA64, &mut singleX86,
-            errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))
+            errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx), .None)
         }
         if (!failed && bodyCache.discardTemplates) {
           if let .Some(id) = saved {
@@ -4893,10 +5147,191 @@ fn emitUnitWhole<'a>(
       opt.icfFolded = @cast<u64>(try fragment_icf.foldAArch64Fragment(a, a64Frag, &addrSig, dispatch.asBytes()))
     } else if (isX86Linux) {
       _ = try renameX86Symbols(a, x86Frag, fromS, toS)
+      var before = Vec<u64>.new(a)
+      if (!Type.isVariant(&reserve, .None)) { before = try hashNames(a, x86Frag.functions.asSlice()) }
       opt.icfFolded = @cast<u64>(try fragment_icf.foldX86Fragment(a, x86Frag, &addrSig, dispatch.asBytes()))
+      if let .Some(writer) = &mut reserve {
+        if (opt.icfFolded != 0) {
+          const after = try hashNames(a, x86Frag.functions.asSlice())
+          writer.recount(before.asSlice(), after.asSlice())
+        }
+      }
+    }
+  }
+  if let .Some(writer) = &mut reserve {
+    if let .Some(place) = bodyCache.reserve {
+      const record = try writer.finish()
+      try persist.storeEncoded(place, record.asBytes())
     }
   }
   return .Ok(emitFailed)
+}
+
+// Whether `fragment` defines `name`.
+fn definesX86(fragment: &X86Fragment, name: &[u8]) -> bool {
+  const functions = fragment.functions.asSlice()
+  for (var i: usize = 0; i < functions.len; i++) { if (sameBytes(functions[i].symbol.asBytes(), name)) { return true } }
+  const objects = fragment.objects.asSlice()
+  for (var i: usize = 0; i < objects.len; i++) { if (sameBytes(objects[i].symbol.asBytes(), name)) { return true } }
+  return false
+}
+
+fn containsIndex(list: &[usize], wanted: usize) -> bool {
+  for (var i: usize = 0; i < list.len; i++) { if (list[i] == wanted) { return true } }
+  return false
+}
+
+// Whether `symbol` is a constant that `kept` came with, other than one of the file.
+fn isConstantOf(kept: &KeptFunction, symbol: &[u8]) -> bool {
+  for (var i: usize = 0; i < kept.objects.len(); i++) { if (sameBytes(kept.objects.at(i).data.symbol.asBytes(), symbol)) { return true } }
+  for (var i: usize = 0; i < kept.constants.shared.len(); i++) { if (sameBytes(kept.constants.shared.at(i).symbol.asBytes(), symbol)) { return true } }
+  return false
+}
+
+// The code of `kept` as `emitUnitWhole` makes it.
+fn emitKept(a: AllocRef, level: Level, skipped: &Skipped, symbol: &[u8], kept: &mut KeptFunction, errors: &mut ByteBuf) -> Result<Option<X86Fragment>, AllocError> {
+  const hint: InlineHint = match kept.traits.hint { 0 => .Default, 1 => .Hint, 2 => .Always, _ => .Never }
+  var cand = InlineCandidate {
+    .function = replace(&mut kept.function, try SsaFunction.make(a, "", 64)), .hint = hint, .internal = false, .addressTaken = false,
+    .trapOrigins = TrapOriginTable.empty(a),
+  }
+  var info = WholeUnitFn {
+    .prepared = Option<PreparedBody>.None, .code = Option<NativeOutput>.None, .shared = Option<Option<ByteBuf>>.None, .specIndex = 0,
+    .localObjects = Vec<CDataObject>.new(a), .literals = Literals.none(a), .dropRoots = Vec<TypeId>.new(a),
+  }
+  for (var i: usize = 0; i < kept.objects.len(); i++) {
+    const object = kept.objects.at(i)
+    try info.localObjects.push(CDataObject {
+      .data = try copyDataObject(a, &object.data), .size = object.size, .isZeroFill = object.isZeroFill,
+      .isInternalLinkage = object.isInternalLinkage, .seen = object.seen, .immutableRelocations = object.immutableRelocations,
+    })
+  }
+  // Such a function gets other numbers for its values if the interface has a copy.
+  const summarizes = canSummarize(&cand, true)
+  _ = try findLiterals(a, &mut cand, &mut info, &kept.constants, kept.files.asSlice(), !kept.traits.isShared)
+  _ = try cand.function.limitReadReach()
+  _ = try prepareBody(a, &mut cand, &mut info, level, skipped, kept.files.asSlice(), &kept.constants, SsaTarget.X86)
+  // See `recordShared`.
+  if (kept.traits.isLeaf && sparseNumbers(&cand)) {
+    if (summarizes) { return .Ok(.None) }
+    _ = try cand.function.pack()
+  }
+  _ = try info.literals.restore(a, &mut info.localObjects)
+  var a64 = A64Fragment.new(a)
+  var x86 = X86Fragment.new(a)
+  var data = Vec<LocalDataTemplate>.new(a)
+  var locals = LocalNames.new(a)
+  const cov = Coverage {
+    .modulePath = ByteBuf.new(a), .unitTag = ByteBuf.new(a), .defined = Vec<ByteBuf>.new(a), .external = Vec<ByteBuf>.new(a),
+    .dataDigest = { .high = 0, .low = 0 },
+  }
+  if (try emitDirectFunction(a, &mut cand.function, symbol, kept.exported.asBytes(), info.localObjects.asSlice(), false, true, level, &mut data, &mut locals,
+    errors, &mut a64, &mut x86, false, &cov, { .high = 0, .low = 0 }, .None)) { return .Ok(.None) }
+  _ = try info.literals.completeX86(a, &mut x86, info.localObjects.asSlice())
+  return .Ok(.Some(x86))
+}
+
+fn joinedName(a: AllocRef, prefix: &[u8], name: &[u8]) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.fromSlice(a, prefix)
+  try out.pushBytes(name)
+  return .Ok(out)
+}
+
+fn hasCode(functions: &[X86Function], code: &[u8]) -> bool {
+  for (var i: usize = 0; i < functions.len; i++) { if (sameBytes(functions[i].code.asBytes(), code)) { return true } }
+  return false
+}
+
+/// A module with more functions than it had.
+pub owned struct Extended {
+  pub fragment: X86Fragment,
+  pub locals: Vec<ByteBuf>,
+  /// What it keeps of the others.
+  pub reserve: ByteBuf,
+}
+
+/// Adds the functions called `names`, and those of the module that they need, to `encoded`, the code of the
+/// optimized module `path` that a build left them out of. `record` is what it kept of them, and `locals`
+/// has the names that belong to it. The result is the code of a module that was compiled with these
+/// functions, or nothing if that takes the module itself.
+pub fn addReserved(a: AllocRef, cfg: &UnitCodegenConfig, path: &[u8], record: &[u8], encoded: &[u8], locals: []const str, names: &[ByteBuf]) -> Result<Option<Extended>, AllocError> {
+  const prefix = try modulePrefix(a, path)
+  var reserve = match try Reserve.read(a, record, prefix.asBytes()) { .Some(found) => found, .None => { return .Ok(.None) } }
+  var fragment = try decodeX86(a, encoded)
+  var own = try Vec<ByteBuf>.withCapacity(a, locals.len)
+  for (var i: usize = 0; i < locals.len; i++) { try own.push(try ByteBuf.fromSlice(a, locals[i])) }
+  const skipped = ssa_pipeline.skippedFromEnv(a)
+  var open = Vec<usize>.new(a)
+  for (var i: usize = 0; i < names.len; i++) {
+    const at = reserve.find(names[i].asBytes())
+    if (at == USIZE_MAX || definesX86(&fragment, reserve.nameOf(at))) { return .Ok(.None) }
+    try open.push(at)
+  }
+  var errors = ByteBuf.new(a)
+  var added = Vec<X86Function>.new(a)
+  // Which function each of `added` is.
+  var which = Vec<usize>.new(a)
+  for (var next: usize = 0; next < open.len(); next++) {
+    const at = *open.at(next)
+    if (containsIndex(which.asSlice(), at)) { continue }
+    var kept = match try reserve.take(at) { .Some(found) => found, .None => { return .Ok(.None) } }
+    var single = match try emitKept(a, cfg.optLevel, &skipped, reserve.symbolOf(at), &mut kept, &mut errors) { .Some(found) => found, .None => { return .Ok(.None) } }
+    if (single.functions.len() != 1) { return .Ok(.None) }
+    var from = Vec<ByteBuf>.new(a)
+    var to = Vec<ByteBuf>.new(a)
+    // Its constants belong to the module.
+    for (var i: usize = 0; i < single.objects.len(); i++) {
+      const name = single.objects.at(i).symbol.asBytes()
+      try from.push(try ByteBuf.fromSlice(a, name))
+      try to.push(try joinedName(a, prefix.asBytes(), name))
+    }
+    const symbols = single.functions.at(0).symbols.asSlice()
+    for (var i: usize = 0; i <= symbols.len; i++) {
+      const symbol = i < symbols.len ? symbols[i].asBytes() : reserve.symbolOf(at)
+      const callee = reserve.find(symbol)
+      if (callee == USIZE_MAX) {
+        if (definesX86(&single, symbol)) { continue }
+        const inner = try joinedName(a, prefix.asBytes(), symbol)
+        if (definesX86(&fragment, inner.asBytes())) {
+          try from.push(try ByteBuf.fromSlice(a, symbol))
+          try to.push(inner)
+        } else if ((hasSilkPrefix(symbol, "__silk_") || isConstantOf(&kept, symbol)) && !definesX86(&fragment, symbol)) { return .Ok(.None) }
+        continue
+      }
+      if (callee != at && !definesX86(&fragment, reserve.nameOf(callee))) {
+        if (reserve.standingOf(callee) != Standing.Kept) { return .Ok(.None) }
+        try open.push(callee)
+      }
+      if (!reserve.isLocalAt(callee)) { continue }
+      try from.push(try ByteBuf.fromSlice(a, symbol))
+      try to.push(try ByteBuf.fromSlice(a, reserve.nameOf(callee)))
+    }
+    _ = try renameX86Symbols(a, &mut single, from.asSlice(), to.asSlice())
+    for (var i: usize = 0; i < single.objects.len(); i++) {
+      const object = single.objects.at(i)
+      // What a constant points to has to be there as well.
+      for (var k: usize = 0; k < object.pointers.len(); k++) {
+        const to = object.pointers.at(k).symbol.asBytes()
+        if (!definesX86(&single, to) && !definesX86(&fragment, to)) { return .Ok(.None) }
+      }
+      if (!definesX86(&fragment, object.symbol.asBytes())) { try own.push(try ByteBuf.fromSlice(a, object.symbol.asBytes())) }
+    }
+    try reserve.joinObjects(at, &mut fragment, replace(&mut single.objects, Vec<X86DataObject>.new(a)))
+    // In the order of the module.
+    var place = which.len()
+    while (place > 0 && *which.at(place - 1) > at) { place-- }
+    try which.insert(place, at)
+    var made = match single.functions.pop() { .Some(found) => found, .None => { return .Ok(.None) } }
+    if (reserve.isLocalAt(at)) {
+      made.exported = ByteBuf.new(a)
+      // Private functions with the same code are one. Which of them stays is for the module to say.
+      if (cfg.icf && (hasCode(fragment.functions.asSlice(), made.code.asBytes()) || hasCode(added.asSlice(), made.code.asBytes()))) { return .Ok(.None) }
+      try own.push(try ByteBuf.fromSlice(a, reserve.nameOf(at)))
+    }
+    try added.insert(place, made)
+  }
+  _ = try reserve.join(&mut fragment, added, which.asSlice())
+  return .Ok(.Some(Extended { .fragment = fragment, .locals = own, .reserve = try reserve.record() }))
 }
 
 /// Compiles one preprocessed translation unit with persistent on-disk Layer 4 `BodyCache` reuse (§4.5).
@@ -5743,7 +6178,7 @@ fn emitSingleDirectBodyMiss<'a>(
     var tmp = OptOutputs.empty(a)
     if (try emitSynthetics(a, fs.linkSymbol.asBytes(), body, decls, declSess, mode, target, embedPool, idents,
       cfg, x86FeatSlice, &mut thunks, localSymbols, &mut localDataTemplates, &mut tmp, &mut singleA64, &mut singleX86,
-      errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), lowered.dropRoots.asSlice(), false)) { return .Ok(true) }
+      errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), lowered.dropRoots.asSlice(), false, .None)) { return .Ok(true) }
     if (bodyCache.discardTemplates) {
       bodyCache.bodiesRun += 1
       bodyCache.fragmentsEmitted += 1
@@ -7636,6 +8071,7 @@ pub fn compileSilkUnitWithView<'a>(
   ) : try ModuleInterface.empty(a, path)
   _ = try MI.setLocalTemplateSourcePath(&mut iface, defaultUnitFile(unit))
   _ = try exposeConstAddresses(a, &iface, &mut parsed, declSess)
+  if (!bodyCache.unreached.isEmpty()) { try leaveOut(&mut parsed.typed, bodyCache.unreached.asSlice(), declSess, cfg.enableInline) }
   // Only scalar/inline summaries can extend the interface in compileParsedUnit.
   // Transfer ownership rather than lending parser or worker state to importers.
   if ((cfg.optLevel == Level.O2 || debugWriters(cfg, target)) && importScalarOps(cfg, target)) {

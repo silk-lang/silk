@@ -1,0 +1,352 @@
+//! The functions of an optimized module that a build left out (`lang.reach`), for an edit that needs one.
+//!
+//! They are kept as they are after inlining. What is left to do is what every function gets by itself, so
+//! a build that needs one more function does not compile its module again. `join` then puts the code where
+//! it is in a module that was compiled with the function.
+import backend.ssa_data { DataObject, DataPointer }
+import backend.ssa_function { SsaFunction }
+import backend.x86_object { Object as X86DataObject, Function as X86Function, Fragment as X86Fragment }
+import c.compile_unit { copyDataObject, contentSymbolFromPrefix, contentSymbolPrefix, renameIndex, renameLookup }
+import lang.compile_unit.literals { Constants }
+import lang.compile_unit.lowered_record { putLowered, putObjects, takeLowered, takeObjects }
+import lang.lower_data { CDataObject }
+import lang.parser.replay { ReplayReader, writeBytes, writeNumber }
+import std.collections.bytes { ByteBuf }
+import std.collections.slice { reverse }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU32Le, readU32Le, writeU32Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+const VERSION: u64 = 2
+const NONE: usize = ~0usize
+
+/// Whether the build has the function, or left it out, or needs its module to make it.
+pub enum Standing : u8 { Made, Kept, Lost }
+
+/// What decides, besides its SSA, what becomes of a function.
+pub struct Traits {
+  pub hint: u8,
+  /// Whether an interface may say something of it, and whether it may give a copy.
+  pub isShared: bool,
+  pub isLeaf: bool,
+}
+
+// Bits of a function in the record.
+const LOCAL: u64 = 4
+const SHARED: u64 = 8
+const LEAF: u64 = 16
+
+/// Collects the record of one module.
+pub owned struct ReserveWriter {
+  alloc: AllocRef,
+  out: ByteBuf,
+  // By function how many data objects and how many functions the module has before it. Among the functions
+  // are destructors and thunks, which come after the first one that needs them, even if that is left out.
+  places: Vec<u32>,
+  spots: Vec<u32>,
+}
+
+fn wrapped(a: AllocRef, data: &DataObject, named: bool) -> Result<CDataObject, AllocError> {
+  var copy = try copyDataObject(a, data)
+  const size = @cast<u64>(copy.image.len())
+  return .Ok(CDataObject { .data = copy, .isZeroFill = false, .isInternalLinkage = true, .size = size, .seen = false, .immutableRelocations = named })
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false }
+  for (var i: usize = 0; i < left.len; i++) { if (left[i] != right[i]) { return false } }
+  return true
+}
+
+fn addFile(found: &mut Vec<usize>, at: usize) -> Result<bool, AllocError> {
+  if (at == NONE) { return .Ok(false) }
+  for (var i: usize = 0; i < found.len(); i++) { if (*found.at(i) == at) { return .Ok(false) } }
+  return found.push(at)
+}
+
+fn isTable(data: &DataObject) -> bool { return data.readonly && !data.local && data.pointers.isEmpty() && !data.image.isEmpty() }
+
+impl ReserveWriter {
+  /// `file` is the one that the names of local functions follow from.
+  pub fn new(a: AllocRef, file: &[u8], count: usize, files: &[DataObject]) -> Result<ReserveWriter, AllocError> {
+    var out = ByteBuf.new(a)
+    try writeNumber(&mut out, VERSION)
+    try writeBytes(&mut out, file)
+    var hasTable = false
+    for (var i: usize = 0; i < files.len; i++) { hasTable = hasTable || isTable(&files[i]) }
+    try writeNumber(&mut out, hasTable ? 1 : 0)
+    try writeNumber(&mut out, @cast<u64>(count))
+    return .Ok(ReserveWriter { .alloc = a, .out = out, .places = try Vec<u32>.withCapacity(a, count), .spots = try Vec<u32>.withCapacity(a, count) })
+  }
+
+  /// The next function is not kept.
+  pub fn pass(self: &mut Self, symbol: &[u8], isLocal: bool, isMade: bool) -> Result<bool, AllocError> {
+    try writeBytes(&mut self.out, symbol)
+    return writeNumber(&mut self.out, @cast<u64>(Type.tagOf(isMade ? Standing.Made : Standing.Lost)) | (isLocal ? LOCAL : 0u64))
+  }
+
+  /// Keeps the next function, with its `objects` and those of others that it reads. `names` has those of the file.
+  pub fn keep(self: &mut Self, symbol: &[u8], isLocal: bool, exported: &[u8], traits: &Traits, function: &SsaFunction, objects: &[CDataObject],
+    constants: &Constants, names: &Constants, files: &[DataObject]) -> Result<bool, AllocError> {
+    const a = self.alloc
+    if (!function.canRecord()) { return self.pass(symbol, isLocal, false) }
+    try writeBytes(&mut self.out, symbol)
+    try writeNumber(&mut self.out, @cast<u64>(Type.tagOf(Standing.Kept)) | (isLocal ? LOCAL : 0u64) | (traits.isShared ? SHARED : 0u64) | (traits.isLeaf ? LEAF : 0u64))
+    var body = ByteBuf.new(a)
+    try body.push(traits.hint)
+    try writeBytes(&mut body, exported)
+    const none: &[ByteBuf] = {}
+    var whole = ByteBuf.new(a)
+    try putLowered(&mut whole, function, objects, none)
+    try writeBytes(&mut body, whole.asBytes())
+    var shared = Vec<DataObject>.new(a)
+    try constants.copyTables(a, function, &mut shared)
+    var others = Vec<CDataObject>.new(a)
+    for (var i: usize = 0; i < shared.len(); i++) {
+      try others.push(try wrapped(a, shared.at(i), constants.isNamed(shared.at(i).symbol.asBytes())))
+    }
+    var own = Vec<CDataObject>.new(a)
+    var found = Vec<usize>.new(a)
+    for (var i: usize = 0; i < function.symbolCount(); i++) { try addFile(&mut found, names.findFile(files, function.symbolName(i))) }
+    for (var i: usize = 0; i < found.len(); i++) {
+      const data = &files[*found.at(i)]
+      for (var k: usize = 0; k < data.pointers.len(); k++) { try addFile(&mut found, names.findFile(files, data.pointers.at(k).symbol.asBytes())) }
+      try own.push(try wrapped(a, data, true))
+    }
+    try putObjects(&mut body, others.asSlice())
+    try putObjects(&mut body, own.asSlice())
+    return writeBytes(&mut self.out, body.asBytes())
+  }
+
+  /// Tells for the next function how many data objects and functions the module has before it.
+  pub fn place(self: &mut Self, objects: usize, functions: usize) -> Result<bool, AllocError> {
+    try self.places.push(@cast<u32>(objects))
+    return self.spots.push(@cast<u32>(functions))
+  }
+
+  /// Counts again after some functions were taken out. `before` and `after` are the hashes of the names.
+  pub fn recount(self: &mut Self, before: &[u64], after: &[u64]) {
+    const spots = self.spots.asMutSlice()
+    var next: usize = 0
+    var kept: usize = 0
+    for (var i: usize = 0; i < spots.len; i++) {
+      const spot = @cast<usize>(spots[i])
+      while (next < spot && next < before.len) {
+        if (kept < after.len && after[kept] == before[next]) { kept++ }
+        next++
+      }
+      spots[i] = @cast<u32>(kept)
+    }
+  }
+
+  /// The record. All functions have their place.
+  pub fn finish(self: &mut Self) -> Result<ByteBuf, AllocError> {
+    for (var i: usize = 0; i < self.places.len(); i++) { try appendU32Le(&mut self.out, *self.places.at(i)) }
+    for (var i: usize = 0; i < self.spots.len(); i++) { try appendU32Le(&mut self.out, *self.spots.at(i)) }
+    return .Ok(replace(&mut self.out, ByteBuf.new(self.alloc)))
+  }
+}
+
+/// A function that was left out, ready for the passes that each function gets.
+pub owned struct KeptFunction {
+  pub traits: Traits,
+  pub exported: ByteBuf,
+  pub function: SsaFunction,
+  pub objects: Vec<CDataObject>,
+  pub constants: Constants,
+  pub files: Vec<DataObject>,
+}
+
+/// The record of one module.
+pub owned struct Reserve<'a> {
+  alloc: AllocRef,
+  record: &'a [u8],
+  file: &'a [u8],
+  hasTable: bool,
+  symbols: Vec<ByteBuf>,
+  slots: Vec<usize>,
+  standings: Vec<Standing>,
+  isLocal: Vec<bool>,
+  isShared: Vec<bool>,
+  isLeaf: Vec<bool>,
+  bodies: Vec<&'a [u8]>,
+  // See `ReserveWriter`.
+  places: Vec<u32>,
+  spots: Vec<u32>,
+  // The names of the functions in the code of the module.
+  names: Vec<ByteBuf>,
+}
+
+impl<'a> Reserve<'a> {
+  /// `prefix` is what the names that belong to the module have in front.
+  pub fn read(a: AllocRef, record: &'a [u8], prefix: &[u8]) -> Result<Option<Reserve<'a>>, AllocError> {
+    var from = ReplayReader { .data = record, .pos = 0, .ok = true }
+    if (from.number() != VERSION) { return .Ok(.None) }
+    var out = Reserve {
+      .alloc = a, .record = record, .file = from.bytes(), .hasTable = from.number() != 0, .symbols = Vec<ByteBuf>.new(a), .slots = Vec<usize>.new(a),
+      .standings = Vec<Standing>.new(a), .isLocal = Vec<bool>.new(a), .isShared = Vec<bool>.new(a), .isLeaf = Vec<bool>.new(a), .bodies = Vec<&'a [u8]>.new(a),
+      .places = Vec<u32>.new(a), .spots = Vec<u32>.new(a), .names = Vec<ByteBuf>.new(a),
+    }
+    for (var left = from.number(); left > 0 && from.ok; left--) {
+      try out.symbols.push(try ByteBuf.fromSlice(a, from.bytes()))
+      const bits = from.number()
+      const standing: Standing = match bits & 3 { 0 => .Made, 1 => .Kept, _ => .Lost }
+      try out.standings.push(standing)
+      try out.isLocal.push((bits & LOCAL) != 0)
+      try out.isShared.push((bits & SHARED) != 0)
+      try out.isLeaf.push((bits & LEAF) != 0)
+      try out.bodies.push(standing == Standing.Kept ? from.bytes() : "")
+    }
+    const count = out.symbols.len()
+    if (!from.ok || record.len - from.pos != 8 * count) { return .Ok(.None) }
+    const start = contentSymbolPrefix(out.file)
+    for (var i: usize = 0; i < count; i++) {
+      try out.places.push(readU32Le(record, from.pos + 4 * i))
+      try out.spots.push(readU32Le(record, from.pos + 4 * (count + i)))
+      var name = ByteBuf.new(a)
+      if (*out.isLocal.at(i)) {
+        try name.pushBytes(prefix)
+        const content = try contentSymbolFromPrefix(a, start, out.symbols.at(i).asBytes())
+        try name.pushBytes(content.asBytes())
+      } else { try name.pushBytes(out.symbols.at(i).asBytes()) }
+      try out.names.push(name)
+    }
+    out.slots = try renameIndex(a, out.symbols.asSlice())
+    return .Ok(.Some(out))
+  }
+
+  /// Which function has the name, or `~0`.
+  pub fn find(self: &Self, symbol: &[u8]) -> usize { return renameLookup(symbol, self.symbols.asSlice(), self.slots.asSlice()) }
+
+  pub fn symbolOf(self: &Self, i: usize) -> &[u8] { return self.symbols.at(i).asBytes() }
+  pub fn standingOf(self: &Self, i: usize) -> Standing { return *self.standings.at(i) }
+  pub fn isLocalAt(self: &Self, i: usize) -> bool { return *self.isLocal.at(i) }
+
+  /// The name that the function has in the code of the module.
+  pub fn nameOf(self: &Self, i: usize) -> &[u8] { return self.names.at(i).asBytes() }
+
+  /// The record after `join`.
+  pub fn record(self: &Self) -> Result<ByteBuf, AllocError> {
+    var out = try ByteBuf.fromSlice(self.alloc, self.record)
+    const count = self.places.len()
+    const start = out.len() - 8 * count
+    for (var i: usize = 0; i < count; i++) {
+      writeU32Le(out.asMutBytes(), start + 4 * i, *self.places.at(i))
+      writeU32Le(out.asMutBytes(), start + 4 * (count + i), *self.spots.at(i))
+    }
+    return .Ok(out)
+  }
+
+  /// The function `i`, if the record has it.
+  pub fn take(self: &Self, i: usize) -> Result<Option<KeptFunction>, AllocError> {
+    const a = self.alloc
+    const body = *self.bodies.at(i)
+    if (*self.standings.at(i) != Standing.Kept || body.len == 0) { return .Ok(.None) }
+    var from = ReplayReader { .data = body, .pos = 1, .ok = true }
+    var kept = KeptFunction {
+      .traits = { .hint = body[0], .isShared = *self.isShared.at(i), .isLeaf = *self.isLeaf.at(i) }, .exported = try ByteBuf.fromSlice(a, from.bytes()),
+      .function = try SsaFunction.make(a, "", 64), .objects = Vec<CDataObject>.new(a), .constants = Constants.empty(a), .files = Vec<DataObject>.new(a),
+    }
+    var names = Vec<ByteBuf>.new(a)
+    if (!(try takeLowered(a, from.bytes(), &mut kept.function, &mut kept.objects, &mut names))) { return .Ok(.None) }
+    const others = try takeObjects(a, &mut from)
+    try kept.constants.addShared(a, others.asSlice(), false)
+    try kept.constants.addShared(a, others.asSlice(), true)
+    if (kept.constants.shared.len() != others.len()) { return .Ok(.None) }
+    const own = try takeObjects(a, &mut from)
+    if (!from.ok || from.pos != body.len) { return .Ok(.None) }
+    var hasTable = false
+    for (var k: usize = 0; k < own.len(); k++) {
+      hasTable = hasTable || isTable(&own.at(k).data)
+      try kept.files.push(try copyDataObject(a, &own.at(k).data))
+    }
+    if (self.hasTable && !hasTable) {
+      // Some passes look for more if there is any table.
+      try kept.files.push(DataObject {
+        .symbol = try ByteBuf.fromStr(a, "silk.table"), .alignment = 1, .image = try ByteBuf.fromStr(a, "\0"), .pointers = Vec<DataPointer>.new(a), .framed = false, .local = false,
+        .readonly = true, .exported = false,
+      })
+    }
+    try kept.constants.addFile(kept.files.asSlice())
+    return .Ok(.Some(kept))
+  }
+
+  /// Puts the constants of the function `i` into `fragment`, where they are if that was compiled with it.
+  pub fn joinObjects(self: &mut Self, i: usize, fragment: &mut X86Fragment, objects: Vec<X86DataObject>) -> Result<bool, AllocError> {
+    const first = @cast<usize>(*self.places.at(i))
+    var next = first
+    var rest = objects
+    reverse<X86DataObject>(rest.asMutSlice())
+    while let .Some(object) = rest.pop() {
+      var at: usize = 0
+      while (at < fragment.objects.len() && !sameBytes(fragment.objects.at(at).symbol.asBytes(), object.symbol.asBytes())) { at++ }
+      // The first function that has it brings it.
+      if (at < next) { continue }
+      if (at < fragment.objects.len()) { _ = fragment.objects.remove(at) }
+      try fragment.objects.insert(next, object)
+      const places = self.places.asMutSlice()
+      for (var k = i + 1; k < places.len; k++) { if (@cast<usize>(places[k]) <= at) { places[k]++ } }
+      next++
+    }
+    return .Ok(true)
+  }
+
+  /// Puts `added`, the functions `which` in rising order, into `fragment` at their places.
+  pub fn join(self: &mut Self, fragment: &mut X86Fragment, added: Vec<X86Function>, which: &[usize]) -> Result<bool, AllocError> {
+    var rest = added
+    reverse<X86Function>(rest.asMutSlice())
+    const count = fragment.functions.len()
+    var all = replace(&mut fragment.functions, try Vec<X86Function>.withCapacity(self.alloc, count + which.len))
+    reverse<X86Function>(all.asMutSlice())
+    const spots = self.spots.asMutSlice()
+    var next: usize = 0
+    for (var old: usize = 0; old <= count; old++) {
+      while (next < which.len && (old == count || @cast<usize>(spots[which[next]]) <= old)) {
+        if let .Some(one) = rest.pop() { try fragment.functions.push(one) }
+        next++
+      }
+      if let .Some(one) = all.pop() { try fragment.functions.push(one) }
+    }
+    next = 0
+    for (var i: usize = 0; i < spots.len; i++) {
+      spots[i] += @cast<u32>(next)
+      if (next < which.len && which[next] == i) { next++ }
+    }
+    return .Ok(true)
+  }
+}
+
+test "lang.compile_unit.reserve: a record is read whole or not at all" {
+  var a = testAlloc()
+  const files: []const DataObject = {}
+  var writer = expectOk(ReserveWriter.new(a, "std.some", 2, files))
+  _ = expectOk(writer.pass("open", false, true))
+  _ = expectOk(writer.pass("hidden", true, false))
+  _ = expectOk(writer.place(3, 1))
+  _ = expectOk(writer.place(5, 4))
+  // The third of four functions goes.
+  const before: [4]u64 = { 11, 12, 13, 14 }
+  const after: [3]u64 = { 11, 12, 14 }
+  writer.recount(before[..], after[..])
+  const record = expectOk(writer.finish())
+  if let .Some(reserve) = expectOk(Reserve.read(a, record.asBytes(), "in_")) {
+    expectEqual(reserve.find("hidden"), 1usize)
+    expectEqual(reserve.find("other"), NONE)
+    expectTrue(reserve.standingOf(0) == Standing.Made)
+    expectTrue(reserve.standingOf(1) == Standing.Lost)
+    expectTrue(!reserve.isLocalAt(0) && reserve.isLocalAt(1))
+    expectTrue(reserve.nameOf(0) == "open")
+    expectTrue(reserve.nameOf(1)[..3] == "in_")
+    expectTrue(Type.isVariant(&expectOk(reserve.take(1)), .None))
+    expectTrue(expectOk(reserve.record()).asBytes() == record.asBytes())
+    expectEqual(*reserve.spots.at(0), 1u32)
+    expectEqual(*reserve.spots.at(1), 3u32)
+  } else { expectTrue(false) }
+  for (var end: usize = 0; end < record.len(); end++) {
+    expectTrue(Type.isVariant(&expectOk(Reserve.read(a, record.asBytes()[..end], "")), .None))
+  }
+}
