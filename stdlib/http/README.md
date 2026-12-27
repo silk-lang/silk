@@ -70,7 +70,8 @@ Use `https.pool(a, options, limits)` for verified HTTPS. Keep the client alive a
 - The pool checks a connection that has been idle for more than 100 microseconds before it sends anything. One that the peer closed, or on which bytes arrived without a request, is replaced by a new connection. TLS session tickets do not count as such bytes. A call can still fail if the peer closes at that very moment, and bytes that arrive within those 100 microseconds can go unnoticed. For a pool with another connector, install such a check with `client.checkIdle(silent)`. Without one, idle connections are reused unchecked.
 - `client.getInto(&mut msg, address)` and `client.requestInto(&mut msg, method, address, fields, body)` store the response in a message made with `Message.new(a)` and reuse its storage. Pass the same message to every call to avoid allocating for each response. The message keeps the capacity of the largest response it has held. After an error it is empty. Copy or `takeBody` anything you need before the next call.
 - The pool sends a request head together with a body of up to about 32 KiB in one write. A longer body takes a second write. The pool remembers the last address, so repeating one skips URL parsing.
-- `http.dialExclusive(host, port, timeoutMs)` is the connector for plaintext pools and WebSocket clients. It applies the timeout and calls [`useKernelTimeouts`](../net). Use `http.dial` for a stream whose descriptor you share with an event loop.
+- `http.dialExclusive(host, port, timeoutMs)` is the connector for WebSocket clients, and `http.dialPatient` the one for plaintext pools, which also waits as follows. It applies the timeout and calls [`useKernelTimeouts`](../net). Use `http.dial` for a stream whose descriptor you share with an event loop.
+- While a large body arrives, from 256 KiB with HTTPS and from 1 MB without, `http.request`, `https.request` and both pools sleep until up to 128 KiB of it are there, but for no more than a share of the receive window. A connector of your own gets this with `stream.pace = download.plain` before the first request. For TLS, set `download.sealed` on the TCP stream before the handshake. See `std.http.download`. Such a sleep ends after a tenth of a second, so an error in the middle of the body is noticed that much later.
 - Set bounds on body sizes, network timeouts and allowed destinations before accepting external URLs. A same-origin policy alone does not make an arbitrary initial address safe.
 
 ## Many requests at once
@@ -170,12 +171,37 @@ fn serve(a: SyncAllocRef, stop: &Stop) -> bool {
 - **A handler must not block.** It holds up every other connection of its thread, so leave slow work to other threads and [reply later](#reply-later). Connections with something to do are served in the order of arrival. Each gets about 10 ms at most and then goes behind the others, however much it asks for. A handler that has begun is never interrupted. New connections wait in a queue of their own until the head of their first request is there, which with TLS includes the handshake. While both queues have entries, each gets half of the time, or new connections three quarters if they have waited longer. A flood of new connections therefore cannot hold up established ones for long, nor the other way round. A handler that takes longer than 50 ms counts as 50 ms in this, so the others do not wait for as long once more.
 - `request` borrows from the buffers of the server. Copy anything that must outlive the call. The compiler does not catch a borrowed `str` that is stored in the handler.
 - Send exactly one reply, or defer it. A handler that returns without either causes status 500 and, except over HTTP/2, the end of the connection. Names and values of fields are validated before anything is sent. The server reserves the framing and connection fields. For HEAD supply what you would send for GET. The server writes its length and omits the body. It adds Content-Length and, unless `options.date` is false or you supply one, Date.
-- `send` accepts any borrowed body and copies what the socket does not take at once. `sendStatic` and `sendShared` never copy a long body. `sendOwned` takes over a buffer. `body()` returns a reusable buffer to write into, which `sendBody` sends.
+- `send` accepts any borrowed body and copies what the socket does not take at once. `sendStatic` and `sendShared` never copy a long body. `sendOwned` takes over a buffer. `body()` returns a reusable buffer to write into, which `sendBody` sends. For a part of a file see [Send files](#send-files).
 - To stop, call `request()` on the `Stop` from any thread. The server takes the connections that already wait in its listeners, as far as `maxConnections` allows, and closes the listeners. If new ones keep arriving, it stops taking them after half of `options.stopMs`. It tells HTTP/2 clients that it accepts no more requests, answers the requests that have begun and returns within `options.stopMs`, plus the time that a running handler takes. What a slow client has not read by then can be lost.
 
 `Options.defaults()` allows 1 MiB per request body, 100 fields, 65,536 connections per thread and any number of requests per connection. `headMs` bounds the time for a whole request head, `idleMs` the pause between requests. `bodyMs` and `writeMs` apply to each 16 KiB, so a slow peer survives only if it makes progress. Input that has arrived by its deadline counts even if the server was too busy to read it. While a peer does not read its responses the server reads no more of its requests. Without a free descriptor the server pauses accepting until a connection closes or 100 ms have passed.
 
 A request is validated and complete when the handler sees it. The head may take 32 KiB. The server answers a rejected request with 400, 413, 417 or 431 and closes the connection. It handles `Expect: 100-continue` by itself, after it has checked the fields and the announced length.
+
+### Send files
+
+`part` of `std.http.serve_file` turns a range of an open file into a body, for example for a request with `Range`.
+
+```silk
+import std.http.serve { Handler, Header, HttpError, Request, Response }
+import std.http.serve_file { part }
+import std.fs.reading { File }
+import std.sync.arc { Arc }
+
+owned struct Download { file: Arc<File>, size: u64 }
+
+impl Handler for Download {
+  fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
+    var fields: [1]Header = { { "Content-Type", "application/octet-stream" } }
+    return response.reply(200, "OK", fields[..], .Held(try part(&self.file, 0, self.size)))
+  }
+}
+```
+
+- Open a file once with `File.open` and share it. The reply keeps it open until the last byte is sent. `Deferred.reply` takes a part as well, without `.Held`.
+- Over plain HTTP/1.1 on Linux the system sends the file without a copy in memory. Otherwise the server reads at most 80 KiB at a time.
+- The length comes from the range and not from the file. If the file has become shorter, the connection ends before the body is complete. Over HTTP/2 only the stream is reset. The client therefore never takes the rest for the whole. Replace a file by renaming a new one over it, so that open ones stay as they are. A change in place can still show in bytes that are on their way.
+- What is not in the page cache has to come from the disk while the other connections of the thread wait, at most as much as the socket has room for. Opening a file can take as long. For slow disks open and send small files in another thread, see below.
 
 ### Reply later
 
@@ -212,7 +238,7 @@ impl Handler for Lookup {
 ```
 
 - Copy what the answer needs from the request before the handler returns.
-- `send`, `sendStatic`, `sendOwned`, `sendShared` and `close` work as in `Response`. `send` copies the whole body. The server's thread frees the buffers it gets, so their allocator must be safe for that. After an error other than `IoFailed` you can send another reply.
+- `send`, `sendStatic`, `sendOwned`, `sendShared`, `reply` and `close` work as in `Response`. `send` copies the whole body. The server's thread frees the buffers it gets, so their allocator must be safe for that. After an error other than `IoFailed` you can send another reply.
 - Dropping a `Deferred` without a reply sends status 500 and closes the connection, except over HTTP/2. No job can therefore leave a client waiting by mistake.
 - The server sets no deadline for the reply. Bound the jobs that wait, for example with status 503 from the handler when there are too many. That does not bound the memory of finished replies, see [HTTP/2 on the server](#http2-on-the-server).
 - `gone()` tells that nobody seems to wait any more: the client has closed its side of the connection or cancelled the HTTP/2 request, or the server has stopped. Check it before expensive work. Where the server uses poll, as on macOS and Windows, it learns of a closed HTTP/1.1 connection only when the connection fails. A client may also close its side and still read, so the server sends the reply in any case.
@@ -304,7 +330,7 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 
 ### Buffered client
 
-Use [std.http.websocket_client](websocket_client.silk) to connect a blocking client. `connect` accepts `ws://` addresses. With the libcrypto of OpenSSL 3 and `-lcrypto`, use `std.http.https.websocket` with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
+Use [std.http.websocket_client](websocket_client.silk) to connect a blocking client. `connect` accepts `ws://` addresses. With the libcrypto of OpenSSL 3 and `-lcrypto`, use `connect` of [std.http.websocket_https](websocket_https.silk) with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
 
 ```silk
 import std.http.websocket_client as ws { Buffers, Opcode }
@@ -338,7 +364,7 @@ Pass disjoint input, output and message storage for the life of the session. The
 
 `send` splits text and binary messages according to its final argument. It sends control payloads in one frame. `next()` returns complete messages and individual controls, replying automatically to Ping and Close. To close locally, call `send(Opcode.Close, "", 125)` and keep reading until Close or an error. Drop the session on error. Dropping releases the transport without sending additional frames.
 
-`queue` frames a message like `send` but leaves it in the output buffer while it fits, so several messages share one write. `flush` sends what is queued. `next()` also sends it before it has to wait for the peer and before it returns Close. The Close of the peer is returned even if the peer no longer takes that output. `echo` queues the payload of the latest event without a copy in the caller. `stream()` gives access to the transport for its timeouts and address. The timeout given to `connect` or `https.websocket` also bounds every later read, so set a longer one if the peer may be silent for a while. Over TLS, a read that times out ends the session. Reads of a session from `connect` or `https.websocket` wait inside the kernel where that is supported, so its descriptor is then blocking.
+`queue` frames a message like `send` but leaves it in the output buffer while it fits, so several messages share one write. `flush` sends what is queued. `next()` also sends it before it has to wait for the peer and before it returns Close. The Close of the peer is returned even if the peer no longer takes that output. `echo` queues the payload of the latest event without a copy in the caller. `stream()` gives access to the transport for its timeouts and address. The timeout given to either `connect` also bounds every later read, so set a longer one if the peer may be silent for a while. Over TLS, a read that times out ends the session. Reads of a session from either `connect` wait inside the kernel where that is supported, so its descriptor is then blocking.
 
 One read can deliver many frames into the input buffer. A payload that is at least as long as the input buffer goes straight into message storage. Buffers of 4 to 16 KiB suit small messages. A larger output buffer reduces the number of writes for large client messages, which are masked in it.
 

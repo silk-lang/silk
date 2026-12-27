@@ -1,0 +1,293 @@
+// What a server loop asks of a connection, the one without TLS, and the bodies
+// of replies while they wait for the peer.
+import std.http.head { Header, HttpError }
+import std.http.fields as rules
+import std.collections { ByteBuf }
+import std.net { Endpoint, NetError, TcpStream }
+import std.sync.arc { Arc }
+
+/// The result of one step on a nonblocking transport.
+pub enum Step {
+  /// Bytes moved. A read of zero bytes means that the peer is done.
+  Done(usize),
+  /// Call again once the socket is readable, or writable.
+  Read,
+  Write,
+  /// The connection failed.
+  Closed,
+}
+
+/// What the opening handshake has settled about the protocol.
+pub enum Spoken { Unknown, Http1, Http2 }
+
+/// A connection that never blocks. Each call does what it can at once.
+pub interface Transport {
+  fn fd(self: &Self) -> i32
+  fn peerAddress(self: &Self) -> Result<Endpoint, NetError>
+  /// Whether the connection starts with an opening handshake.
+  fn handshakes(self: &Self) -> bool
+  /// Continue the opening handshake. Done(0) means that it is complete.
+  fn advance(self: &mut Self) -> Step
+  /// Whether an opening handshake is in progress that holds much memory.
+  fn begun(self: &Self) -> bool
+  fn read(self: &mut Self, dst: &mut [u8]) -> Step
+  /// Write a prefix of the concatenated parts, which are not all empty. After
+  /// a short or refused write, the next one continues with the same bytes and
+  /// may add more behind them. They may have moved but not changed.
+  fn write(self: &mut Self, parts: &[&[u8]]) -> Step
+  /// Nothing but finish follows the output that is written from now on, so its
+  /// end may wait for that.
+  fn last(self: &mut Self)
+  /// A short write does not mean that the socket is full.
+  fn layered(self: &Self) -> bool
+  /// Whether to wait for the socket after a read of got bytes into room.
+  fn drained(self: &Self, got: usize, room: usize) -> bool
+  /// Whether the last read has stopped early, so that input may remain in the
+  /// socket although the read has asked to wait for more.
+  fn partial(self: &Self) -> bool
+  fn spoken(self: &Self) -> Spoken
+  /// Whether input waits in the socket itself.
+  fn unread(self: &Self) -> bool
+  /// Bytes that the peer's system has not confirmed yet, if this is known.
+  fn unconfirmed(self: &Self) -> Option<usize>
+  /// The output is complete. With half set, the loop goes on to read and drops
+  /// what it gets. Otherwise it is about to drop the transport. Call again
+  /// after Read or Write.
+  fn finish(self: &mut Self, half: bool) -> Step
+}
+
+static if (Target.os == TargetOs.Linux) {
+  extern fn ioctl(fd: i32, request: u64, value: *i32) -> i32
+  const SIOCOUTQ: u64 = 0x5411
+  extern fn send(fd: i32, data: *const void, len: usize, flags: i32) -> i64
+  // MSG_NOSIGNAL, MSG_DONTWAIT and MSG_MORE.
+  const HOLD: i32 = 0x4000 | 0x40 | 0x8000
+}
+
+/// What a TCP socket still has to deliver, if the system tells.
+pub fn undelivered(fd: i32) -> Option<usize> {
+  static if (Target.os == TargetOs.Linux) {
+    var count: i32 = 0
+    if (unsafe { ioctl(fd, SIOCOUTQ, &mut count) } == 0 && count >= 0) return .Some(@cast<usize>(count))
+  }
+  return .None
+}
+
+// Before bodies from this size on, Linux takes the head in a call of its own.
+// It then passes the body on in larger pieces and wakes the peer less often.
+const APART: usize = 65536
+
+pub owned struct Plain {
+  _socket: TcpStream,
+  _last: bool,
+}
+
+impl Plain {
+  pub fn new(socket: TcpStream) -> Self {
+    // Zero polls: the loop does all the waiting.
+    socket.setReadTimeoutMs(0)
+    socket.setWriteTimeoutMs(0)
+    var plain: Plain = { socket, false }
+    return plain
+  }
+}
+
+impl Transport for Plain {
+  fn fd(self: &Self) -> i32 { return self._socket.fd() }
+  fn peerAddress(self: &Self) -> Result<Endpoint, NetError> { return self._socket.peerAddress() }
+  fn handshakes(self: &Self) -> bool { return false }
+  fn advance(self: &mut Self) -> Step { return .Done(0) }
+  fn begun(self: &Self) -> bool { return false }
+
+  fn read(self: &mut Self, dst: &mut [u8]) -> Step {
+    return match self._socket.read(dst) {
+      .Ok(n) => .Done(n),
+      .Err(e) => e == NetError.Timeout ? Step.Read : Step.Closed,
+    }
+  }
+
+  fn write(self: &mut Self, parts: &[&[u8]]) -> Step {
+    static if (Target.os == TargetOs.Linux) {
+      if (parts.len == 2 && parts[0].len != 0 && parts[1].len >= APART) {
+        var n = unsafe {
+          send(self._socket.fd(), @cast<*const void>(parts[0].ptr), parts[0].len, HOLD)
+        }
+        // The call below reports any failure.
+        if (n > 0) {
+          if (@cast<usize>(n) < parts[0].len) return .Done(@cast<usize>(n))
+          return match self._socket.write(parts[1]) {
+            .Ok(m) => .Done(parts[0].len + m),
+            .Err(e) => e == NetError.Timeout ? Step.Done(parts[0].len) : Step.Closed,
+          }
+        }
+      }
+    }
+    // A plain write is the cheaper system call.
+    var one = parts.len == 1 || (parts.len == 2 && parts[1].len == 0)
+    static if (Target.os == TargetOs.Linux) {
+      // The end of the stream then travels with the last bytes, in one packet
+      // that wakes the peer once.
+      if (one && self._last) {
+        var n = unsafe {
+          send(self._socket.fd(), @cast<*const void>(parts[0].ptr), parts[0].len, HOLD)
+        }
+        if (n > 0) return .Done(@cast<usize>(n))
+      }
+    }
+    return match one ? self._socket.write(parts[0]) : self._socket.writeVectored(parts) {
+      .Ok(n) => .Done(n),
+      .Err(e) => e == NetError.Timeout ? Step.Write : Step.Closed,
+    }
+  }
+
+  fn last(self: &mut Self) { self._last = true }
+
+  // A gathered write on Windows covers only a small part at a time.
+  fn layered(self: &Self) -> bool { return Target.os == TargetOs.Windows }
+  fn drained(self: &Self, got: usize, room: usize) -> bool { return got < room && Target.os != TargetOs.Windows }
+  fn partial(self: &Self) -> bool { return false }
+  fn spoken(self: &Self) -> Spoken { return .Unknown }
+  // The loop knows from its last read.
+  fn unread(self: &Self) -> bool { return false }
+  fn unconfirmed(self: &Self) -> Option<usize> { return undelivered(self._socket.fd()) }
+  fn finish(self: &mut Self, half: bool) -> Step {
+    if (half) { _ = self._socket.shutdownWrite() }
+    return .Done(0)
+  }
+}
+
+/// The rules that do not depend on the protocol.
+pub fn checkReply(status: u16, fields: &[Header], length: usize) -> Result<bool, HttpError> {
+  if (status < 200 || status > 599) return .Err(.InvalidStartLine)
+  if ((status == 204 || status == 205 || status == 304) && length != 0) return .Err(.InvalidFraming)
+  return rules.checkHeaders(fields)
+}
+
+/// Output of one connection before the others have a turn. A peer that reads as
+/// fast could keep its loop busy.
+pub const SHARE: usize = 4194304
+
+/// Gets at a body that is not in memory. With a transport it writes first and
+/// then count bytes from an offset, as far as is possible at once. Without one it
+/// puts just these bytes into room. The loops know no more of it, so only programs
+/// that import serve_file.silk pay for that.
+pub type Way = *unsafe fn(source: *const void, at: usize, count: usize, io: Option<&mut dyn Transport>, first: &[u8], room: &mut ByteBuf) -> Step
+
+owned struct Far { source: *void, way: Way, release: *unsafe fn(source: *void) }
+
+unsafe impl Send for Far {}
+
+impl Drop for Far {
+  fn drop(self: &mut Self) { unsafe { self.release(self.source) } }
+}
+
+enum Owner { Nobody, Buffer(ByteBuf), Shared(Arc<ByteBuf>), Far(Far) }
+
+/// A body that stays valid without a copy until it has been sent.
+pub owned struct Held {
+  _owner: Owner,
+  // Into the storage of the owner, which does not move with it, or an offset.
+  _at: *const u8,
+  _left: usize,
+}
+
+/// The body of a reply: bytes that are lent for the call, or storage that goes along.
+pub enum Body<'a> { Lent(&'a [u8]), Held(Held) }
+
+impl<'a> Body<'a> {
+  pub fn len(self: &Self) -> usize {
+    return match self { .Lent(data) => data.len, .Held(held) => held.len() }
+  }
+
+  /// All of it, or nothing if it is not in memory.
+  pub fn bytes(self: &Self) -> &[u8] {
+    return match self { .Lent(data) => *data, .Held(held) => held.whole() }
+  }
+}
+
+impl Held {
+  pub fn none() -> Self {
+    var held: Held = { .Nobody, nullptr, 0 }
+    return held
+  }
+
+  pub fn fixed(data: &'static [u8]) -> Self {
+    var held: Held = { .Nobody, data.ptr, data.len }
+    return held
+  }
+
+  pub fn buffer(data: ByteBuf) -> Self {
+    var bytes = data.asBytes()
+    var at = bytes.ptr
+    var left = bytes.len
+    var held: Held = { .Buffer(data), at, left }
+    return held
+  }
+
+  /// The range must lie within the buffer.
+  pub fn shared(data: Arc<ByteBuf>, start: usize, end: usize) -> Self {
+    var bytes = data.get().asBytes()[start..end]
+    var at = bytes.ptr
+    var left = bytes.len
+    var held: Held = { .Shared(data), at, left }
+    return held
+  }
+
+  /// Takes the source over. Both functions must fit it and may run on any thread.
+  pub unsafe fn far(source: *void, way: Way, release: *unsafe fn(source: *void), start: usize, count: usize) -> Self {
+    var far: Far = { source, way, release }
+    var held: Held = { .Far(far), @cast<*const u8>(start), count }
+    return held
+  }
+
+  /// Everything, or nothing if it is not in memory.
+  pub fn whole(self: &Self) -> &[u8] {
+    if let .Far(_) = &self._owner { return "" }
+    unsafe {
+      var bytes: &[u8] = { .ptr = self._at, .len = self._left }
+      return bytes
+    }
+  }
+
+  /// Write first and then the body, up to SHARE bytes of it.
+  pub fn write(self: &Self, io: &mut dyn Transport, first: &[u8], room: &mut ByteBuf) -> Step {
+    var count = self._left < SHARE ? self._left : SHARE
+    if let .Far(far) = &self._owner {
+      return unsafe {
+        far.way(far.source, @cast<usize>(self._at), count, .Some(io), first, room)
+      }
+    }
+    var parts: [2]&[u8] = { first, self.whole()[..count] }
+    return io.write(parts[..])
+  }
+
+  /// The next bytes, up to count. What is not in memory comes into room, up to
+  /// most bytes but not less than one. None if it is not there any more.
+  pub fn load<'a>(self: &'a Self, count: usize, most: usize, room: &'a mut ByteBuf) -> Option<&'a [u8]> {
+    if (count > self._left) count = self._left
+    if let .Far(far) = &self._owner {
+      if (count > most) count = most
+      if (count == 0) count = 1
+      var step = unsafe { far.way(far.source, @cast<usize>(self._at), count, .None, "", room) }
+      if let .Closed = step { return .None }
+      return .Some(room.asBytes())
+    }
+    return .Some(self.whole()[..count])
+  }
+
+  pub fn len(self: &Self) -> usize { return self._left }
+
+  /// The memory that is freed once all bytes are sent.
+  pub fn weight(self: &Self) -> usize {
+    return match &self._owner { .Buffer(b) => b.cap(), _ => 0, }
+  }
+
+  pub fn skip(self: &mut Self, count: usize) {
+    if (count >= self._left) {
+      *self = Held.none()
+      return
+    }
+    self._at = unsafe { @cast<*const u8>(@cast<usize>(self._at) + count) }
+    self._left -= count
+  }
+}

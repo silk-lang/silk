@@ -179,7 +179,11 @@ Use [history.silk](bench/history.silk) to compare labelled runs.
 
 Compile a Silk guest with LLVM, link its exports and drive it from Node.
 
-### 17. [Perfetto trace](trace/perfetto.silk)
+### 17. [WebAssembly threads](wasm_threads/README.md)
+
+Share one memory between workers of Node.js or a browser, with locks, a queue, thread-local objects and the allocator.
+
+### 18. [Perfetto trace](trace/perfetto.silk)
 
 Write a native binary trace with two tracks, structured fields and a W3C trace context. See the [recording guide](../stdlib/trace/README.md).
 
