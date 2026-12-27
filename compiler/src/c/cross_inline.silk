@@ -19,13 +19,15 @@ import backend.fragment_icf { Role, foldX86Functions }
 import backend.ssa_data { DataObject, DataPointer }
 import backend.ssa_function { OptLevel, SsaFunction }
 import backend.ssa_inline {
-  AddressUse, CallCount, InlineBudget, InlineCandidate, InlineHint, ModuleCalls, TrapOriginTable, inlineSome
+  AddressUse, CallCount, GroupInliner, InlineBudget, InlineCandidate, InlineHint, InlineModuleResult, ModuleCalls, TrapOriginTable
 }
 import backend.x86_object { Object as X86Object, isWhole }
 import c.compile_unit as CU
 import c.compile_unit { CompiledUnit }
 import c.link_record
 import c.persist_cache { PersistCache }
+import driver.elf_input { isGlibcName }
+import driver.spare_cores { threadsFor }
 import driver.worker_group { WorkerContext, runWorkers }
 import c.disk_cache { Key128 }
 import c.optimized_cache as OC
@@ -37,8 +39,12 @@ import std.encoding.endian { appendU64Le, readU64Le }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { Ordering as Order, replace }
+import std.sync { Condvar, Mutex }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.text { eq as sameBytes }
+test import backend.ssa_function { AbiExtension, Binary, CallingConvention, Kind, ParameterAbi, Predicate }
+test import backend.ssa_inline { computeSsaDigest, inlineSome }
+test import std.testing as testing
 
 const NONE: usize = ~0usize
 
@@ -150,6 +156,36 @@ struct Queue {
   persist: *const PersistCache,
 }
 
+// The code of `waiter`, which is as it is in its record.
+fn makeWaiter(shared: AllocRef, waiter: &mut Waiter, records: *const link_record.UnitRecord) -> Result<bool, AllocError> {
+  const record = unsafe { &*(records + waiter.record) }
+  waiter.code = try CU.waitingCode(shared, &record.functions.asSlice()[waiter.recorded], waiter.exported.asBytes(), record, waiter.shared.asSlice(),
+    waiter.readable.asSlice(), &mut waiter.refusal)
+  return .Ok(true)
+}
+
+// The code of the function of `job`, unless the cache has it. The function is empty then.
+fn makeJob(
+  shared: AllocRef, job: &mut Job, f: &mut SsaFunction, records: *const link_record.UnitRecord, persist: &PersistCache,
+) -> Result<bool, AllocError> {
+  const record = unsafe { &*(records + job.record) }
+  if (persist.isEnabled()) {
+    job.key = CU.machineCodeKey(f, job.exported.asBytes(), record, job.readable.asSlice())
+    if let .Some(key) = job.key {
+      const kept = CU.keptCode(persist, key)
+      job.cached = Type.isVariant(&kept, .Some)
+    }
+  }
+  if (!job.cached) {
+    var none: &[DataObject] = {}
+    var refusal = ByteBuf.new(shared)
+    job.code = try CU.machineCode(shared, f, job.exported.asBytes(), record, none, job.readable.asSlice(), &mut refusal)
+  }
+  // Large functions take long to free, and this is the last use.
+  *f = try SsaFunction.new(shared, "", 64)
+  return .Ok(true)
+}
+
 fn runJobs(worker: WorkerContext) -> bool {
   unsafe {
     var q = &*@cast<*const Queue>(worker.context)
@@ -158,37 +194,27 @@ fn runJobs(worker: WorkerContext) -> bool {
       if (i >= q.count) { break }
       const turn = (*(q.order + i)).job
       if (turn >= q.jobCount) {
-        var waiter = &mut *(q.waiters + (turn - q.jobCount))
-        const record = &*(q.records + waiter.record)
-        const recorded = &record.functions.asSlice()[waiter.recorded]
-        match CU.waitingCode(q.alloc, recorded, waiter.exported.asBytes(), record, waiter.shared.asSlice(), waiter.readable.asSlice(),
-          &mut waiter.refusal) {
-          .Ok(code) => { waiter.code = code },
-          .Err(_) => { return false },
-        }
+        if let .Err(_) = makeWaiter(q.alloc, &mut *(q.waiters + (turn - q.jobCount)), q.records) { return false }
         continue
       }
       var job = &mut *(q.jobs + turn)
       const f = &mut (*(q.candidates + job.candidate)).function
-      const record = &*(q.records + job.record)
-      if ((*q.persist).isEnabled()) {
-        job.key = CU.machineCodeKey(f, job.exported.asBytes(), record, job.readable.asSlice())
-        if let .Some(key) = job.key {
-          if let .Some(_) = CU.keptCode(&*q.persist, key) {
-            job.cached = true
-            continue
-          }
-        }
-      }
-      var none: &[DataObject] = {}
-      var refusal = ByteBuf.new(q.alloc)
-      match CU.machineCode(q.alloc, f, job.exported.asBytes(), record, none, job.readable.asSlice(), &mut refusal) {
-        .Ok(code) => { job.code = code },
-        .Err(_) => { return false },
-      }
+      if let .Err(_) = makeJob(q.alloc, job, f, q.records, &*q.persist) { return false }
     }
   }
   return true
+}
+
+// Function `recorded` of the record of `unit` if the unit still has it. The last one has to be asked for first.
+fn takeKept(unit: &mut CompiledUnit, recorded: usize) -> Option<SsaFunction> {
+  while let .Some(last) = unit.opt.waiting.pop() {
+    if (last.recorded == recorded) { return .Some(last.function) }
+    if (last.recorded < recorded) {
+      _ = unit.opt.waiting.push(last)
+      break
+    }
+  }
+  return .None
 }
 
 // A function to read from its record.
@@ -234,6 +260,11 @@ struct Outcome {
   known: bool,
   flags: u8,
   code: Key128,
+}
+
+fn anyInlined(outcomes: &[Outcome]) -> bool {
+  for (var i: usize = 0; i < outcomes.len; i++) { if ((outcomes[i].flags & INLINED) != 0) { return true } }
+  return false
 }
 
 fn markNamed(name: &[u8], names: &[ByteBuf], slots: &[usize], marks: &mut [bool]) {
@@ -392,12 +423,10 @@ fn isMade(files: &Files, persist: &PersistCache, waiter: &mut Waiter) -> bool {
   return waiter.cached
 }
 
-// Has the code of `waiters[at]` made, unless the cache has it.
+// The code of `waiter` is needed. Unless the cache has it, this finds what it takes to make it and returns true.
 fn want(
-  a: AllocRef, shared: AllocRef, units: &[CompiledUnit], constants: &Places, slots: &[usize], files: &Files, persist: &PersistCache,
-  jobs: usize, waiters: &mut [Waiter], at: usize, turns: &mut Vec<Turn>,
+  shared: AllocRef, units: &[CompiledUnit], constants: &Places, slots: &[usize], files: &Files, persist: &PersistCache, waiter: &mut Waiter,
 ) -> Result<bool, AllocError> {
-  var waiter = &mut waiters[at]
   const record = &files.records.asSlice()[waiter.record]
   const note = &record.waiting.asSlice()[waiter.entry].note
   if (isMade(files, persist, waiter)) { return .Ok(false) }
@@ -412,9 +441,36 @@ fn want(
     object.symbol = try ByteBuf.fromSlice(shared, name)
     try (i < note.shared ? &mut waiter.shared : &mut waiter.readable).push(object)
   }
-  // An instruction takes about this many bytes in a record.
-  return turns.push(Turn { .job = jobs + at, .size = record.functions.asSlice()[waiter.recorded].bytes.len / RECORDED_BYTES })
+  return .Ok(true)
 }
+
+// How many instructions a function has before it takes anything in: one takes about `RECORDED_BYTES` in a record.
+fn recordedSize(files: &Files, waiter: &Waiter) -> usize {
+  return files.records.at(waiter.record).functions.at(waiter.recorded).bytes.len / RECORDED_BYTES
+}
+
+// The turn of `waiters[at]`, behind those of `jobs` jobs.
+fn waiterTurn(files: &Files, waiters: &[Waiter], at: usize, jobs: usize) -> Turn {
+  return Turn { .job = jobs + at, .size = recordedSize(files, &waiters[at]) }
+}
+
+// The job for candidate `i`, which has new code to get.
+fn jobOf(shared: AllocRef, units: &[CompiledUnit], i: usize, owner: usize, place: usize, record: usize) -> Result<Job, AllocError> {
+  return .Ok(Job {
+    .candidate = i, .place = place, .record = record,
+    .exported = try ByteBuf.fromSlice(shared, units[owner].x86Fragment.functions.at(place).exported.asBytes()),
+    .readable = Vec<DataObject>.new(shared), .key = .None, .code = ByteBuf.new(shared), .cached = false,
+  })
+}
+
+// Instructions whose code takes longer than to start a thread for them.
+const THREAD_WORK: usize = 16
+
+fn least(left: usize, right: usize) -> usize { return left < right ? left : right }
+
+// How many threads to use for functions with `total` instructions, the largest with `most`: that
+// takes as long as all the others may.
+fn helpful(total: usize, most: usize) -> usize { return total - most < THREAD_WORK ? 1usize : (total - most) / most + 2 }
 
 // Makes the code for `turns` on up to `workers` threads.
 fn makeAll(
@@ -423,15 +479,364 @@ fn makeAll(
 ) -> Result<bool, AllocError> {
   if (turns.isEmpty()) { return .Ok(true) }
   sortBy<Turn>(turns.asMutSlice(), largestFirst)
+  const most = turns.asSlice()[0].size
+  var total: usize = 0
+  for (var i: usize = 0; i < turns.len(); i++) { total += turns.asSlice()[i].size }
   unsafe {
     var queue: Queue = {
       .alloc = shared, .next = AtomicUsize.new(0), .jobs = jobs.ptr, .order = turns.asSlice().ptr, .count = turns.len(), .candidates = candidates.ptr,
       .jobCount = jobs.len, .waiters = waiters.ptr, .records = records.ptr, .persist = @cast<*const PersistCache>(persist),
     }
-    _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runJobs, turns.len(), workers)
+    _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runJobs, turns.len(), least(helpful(total, most), workers))
   }
   turns.clear()
   return .Ok(true)
+}
+
+// What `Line` knows of the work that is left, under its lock.
+owned struct LineState {
+  // Groups that can go through the inliner now, by their places in `Line.order`. The first in that
+  // order come first.
+  groups: Vec<usize>,
+  // Functions whose code can be made, the largest last.
+  code: Vec<Turn>,
+  // For each group how many of those that it needs are not done.
+  lacks: Vec<usize>,
+  // For each group how many groups may still read its functions: those that need it and are not
+  // free themselves, as it can come to them with a function that they take in, and the group itself
+  // until it is done. With none it is free.
+  readers: Vec<usize>,
+  // Groups that became free and are not dealt with yet.
+  free: Vec<usize>,
+  // Groups that are not done.
+  open: usize,
+  // Threads that wait for more to do.
+  waiting: usize,
+  failed: bool,
+}
+
+// The way of the functions of a program through the inliner and the back end on several threads. A
+// group waits until those are done that it needs, `needs[starts[g]..starts[g + 1]]` for group `g`.
+// The code of a function can be made when no group reads the function any more.
+struct Line<'a> {
+  alloc: AllocRef,
+  state: Mutex<LineState>,
+  // There is more to do, or the end has come.
+  more: Condvar,
+  // The groups, and the place of each there. The most urgent ones come first.
+  order: &'a [usize],
+  rank: &'a [usize],
+  starts: &'a [usize],
+  needs: &'a [usize],
+  // The other direction: the groups that need group `g`, `users[userStarts[g]..userStarts[g + 1]]`.
+  userStarts: &'a [usize],
+  users: &'a [usize],
+  program: &'a ModuleCalls,
+  inliner: *const GroupInliner<'a>,
+  candidates: *Vec<InlineCandidate>,
+  result: *InlineModuleResult,
+  coder: Option<*const Coder<'a>>,
+}
+
+// Makes the code of the functions that the inliner is done with.
+struct Coder<'a> {
+  units: &'a [CompiledUnit],
+  constants: &'a Places,
+  constantSlots: &'a [usize],
+  files: &'a Files<'a>,
+  persist: *const PersistCache,
+  outcomes: &'a [Outcome],
+  // Whether something is inlined whatever becomes of the rest.
+  anyInlined: bool,
+  owners: &'a [usize],
+  recordOf: &'a [usize],
+  placeOf: &'a [usize],
+  waiterOf: &'a [usize],
+  waiters: *Waiter,
+  // The jobs that are done, one place for each candidate.
+  made: *Option<Job>,
+}
+
+fn smallestFirst(left: &Turn, right: &Turn) -> Order { return largestFirst(right, left) }
+
+// Puts `turn` where it belongs in `turns`, which ascend.
+fn insertTurn(turns: &mut Vec<Turn>, turn: Turn) -> Result<bool, AllocError> {
+  try turns.push(turn)
+  var list = turns.asMutSlice()
+  for (var at = list.len - 1; at > 0 && smallestFirst(&list[at], &list[at - 1]) == Order.Less; at--) {
+    const other = list[at - 1]
+    list[at - 1] = list[at]
+    list[at] = other
+  }
+  return .Ok(true)
+}
+
+fn insertPlace(places: &mut Vec<usize>, place: usize) -> Result<bool, AllocError> {
+  try places.push(place)
+  var list = places.asMutSlice()
+  // The first is the last here.
+  for (var at = list.len - 1; at > 0 && list[at] > list[at - 1]; at--) {
+    const other = list[at - 1]
+    list[at - 1] = list[at]
+    list[at] = other
+  }
+  return .Ok(true)
+}
+
+// The functions of `group` are as they stay, and nothing else reads them.
+fn release(q: &Line, coder: &Coder, state: &mut LineState, group: usize) -> Result<bool, AllocError> {
+  const result = unsafe { &*q.result }
+  const members = q.program.group(group)
+  for (var m: usize = 0; m < members.len; m++) {
+    const i = members[m]
+    // Those without code to make are freed.
+    var size: usize = 0
+    if (!coder.outcomes[i].known && coder.placeOf[i] != NONE) {
+      if (*result.changed.at(i)) {
+        // Whether this one is replaced depends on the other functions.
+        if (!coder.anyInlined && *result.inlined.at(i) == 0) { continue }
+        size = unsafe { (*q.candidates).at(i).function.heldCount() }
+      } else if (coder.waiterOf[i] != NONE) {
+        size = recordedSize(coder.files, unsafe { &*(coder.waiters + coder.waiterOf[i]) })
+      }
+    }
+    try insertTurn(&mut state.code, Turn { .job = i, .size = size })
+  }
+  return .Ok(true)
+}
+
+// One group less reads those of `group`.
+fn readBefore(state: &mut LineState, group: usize) -> Result<bool, AllocError> {
+  const left = *state.readers.at(group) - 1
+  state.readers.asMutSlice()[group] = left
+  if (left == 0) { try state.free.push(group) }
+  return .Ok(left == 0)
+}
+
+fn groupDone(q: &Line, state: &mut LineState, group: usize) -> Result<bool, AllocError> {
+  state.open--
+  for (var k = q.userStarts[group]; k < q.userStarts[group + 1]; k++) {
+    const user = q.users[k]
+    const left = *state.lacks.at(user) - 1
+    state.lacks.asMutSlice()[user] = left
+    if (left == 0) { try insertPlace(&mut state.groups, q.rank[user]) }
+  }
+  const coder = match q.coder { .Some(c) => unsafe { &*c }, .None => { return .Ok(false) } }
+  try readBefore(state, group)
+  while let .Some(free) = state.free.pop() {
+    try release(q, coder, state, free)
+    for (var k = q.starts[free]; k < q.starts[free + 1]; k++) { try readBefore(state, q.needs[k]) }
+  }
+  return .Ok(true)
+}
+
+// Makes the code of candidate `i`, if it needs any. The function is empty then.
+fn codeOf(q: &Line, i: usize) -> Result<bool, AllocError> {
+  const coder = match q.coder { .Some(c) => unsafe { &*c }, .None => { return .Ok(false) } }
+  const records = coder.files.records.asSlice().ptr
+  const missing = !coder.outcomes[i].known && coder.placeOf[i] != NONE
+  unsafe {
+    var f = &mut (*q.candidates).asMutSlice()[i].function
+    if (missing && *(*q.result).changed.at(i)) {
+      var job = try jobOf(q.alloc, coder.units, i, coder.owners[i], coder.placeOf[i], coder.recordOf[i])
+      job.readable = try readableBy(q.alloc, coder.units, coder.constants, coder.constantSlots, f)
+      try makeJob(q.alloc, &mut job, f, records, &*coder.persist)
+      *(coder.made + i) = .Some(job)
+      return .Ok(true)
+    }
+    *f = try SsaFunction.new(q.alloc, "", 64)
+    if (missing && coder.waiterOf[i] != NONE) {
+      var waiter = &mut *(coder.waiters + coder.waiterOf[i])
+      if (try want(q.alloc, coder.units, coder.constants, coder.constantSlots, coder.files, &*coder.persist, waiter)) {
+        try makeWaiter(q.alloc, waiter, records)
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+// How many threads the code of the functions whose outcome is not known is worth.
+fn codeThreads(coder: &Coder, candidates: &[InlineCandidate], wanted: &[bool]) -> usize {
+  var total: usize = 0
+  var most: usize = 0
+  for (var i: usize = 0; i < candidates.len; i++) {
+    if (!wanted[i] || coder.outcomes[i].known || coder.placeOf[i] == NONE) { continue }
+    const size = candidates[i].function.heldCount()
+    total += size
+    if (size > most) { most = size }
+  }
+  return helpful(total, most)
+}
+
+fn work(q: &Line) -> Result<bool, AllocError> {
+  var noExitTests = unsafe { try Vec<bool>.zeroed(q.alloc, (*q.candidates).len()) }
+  var guard = q.state.lock()
+  while (true) {
+    var state = guard.getMut()
+    if (state.failed) { return .Ok(false) }
+    const place = state.groups.pop()
+    const turn = Type.isVariant(&place, .Some) ? Option<Turn>.None : state.code.pop()
+    if (Type.isVariant(&place, .None) && Type.isVariant(&turn, .None)) {
+      if (state.open == 0) { break }
+      state.waiting++
+      q.more.wait(&mut guard)
+      guard.getMut().waiting--
+      continue
+    }
+    // More than this thread takes, or nothing more to wait for.
+    const left = state.groups.len() + state.code.len()
+    const wake = state.open == 0 ? state.waiting : least(left, state.waiting)
+    drop(guard)
+    for (var i: usize = 0; i < wake; i++) { q.more.notifyOne() }
+    if let .Some(at) = place {
+      const group = q.order[at]
+      _ = unsafe { try (*q.inliner).run(q.alloc, &mut *q.candidates, group, &mut noExitTests, &mut *q.result) }
+      // What was found out about these while they changed may be wrong now, and other threads do not know it.
+      const members = q.program.group(group)
+      for (var m: usize = 0; m < members.len; m++) { noExitTests.asMutSlice()[members[m]] = false }
+      guard = q.state.lock()
+      try groupDone(q, guard.getMut(), group)
+    } else {
+      if let .Some(t) = turn { try codeOf(q, t.job) }
+      guard = q.state.lock()
+    }
+  }
+  const last = guard.getMut().waiting != 0
+  drop(guard)
+  if (last) { q.more.notifyAll() }
+  return .Ok(true)
+}
+
+fn runLine(worker: WorkerContext) -> bool {
+  unsafe {
+    const q = &*@cast<*const Line<'static>>(worker.context)
+    if (Type.isVariant(&work(q), .Ok)) { return true }
+    // The others would wait for what this thread had.
+    var guard = q.state.lock()
+    guard.getMut().failed = true
+    q.more.notifyAll()
+  }
+  return false
+}
+
+// How many instructions a group has.
+struct Weight {
+  group: usize,
+  size: usize,
+}
+
+fn heaviestFirst(left: &Weight, right: &Weight) -> Order {
+  if (left.size != right.size) { return left.size > right.size ? .Less : .Greater }
+  return left.group < right.group ? .Less : left.group > right.group ? .Greater : .Equal
+}
+
+fn ascending(left: &usize, right: &usize) -> Order { return *left < *right ? .Less : *left > *right ? .Greater : .Equal }
+
+// Instructions that the inliner goes through in several times what it takes to start a thread.
+const THREAD_INSTRUCTIONS: usize = 3000
+
+// Inlines in the groups of the functions that `wanted` names. `calls[callStarts[i]..callStarts[i + 1]]`
+// are the calls of function `i`. The large functions start as early as what they call lets them. With
+// `coder` this makes the code of the functions as well, except for what depends on the others.
+fn inlineWanted(
+  a: AllocRef, shared: AllocRef, candidates: &mut Vec<InlineCandidate>, inliner: &GroupInliner, program: &ModuleCalls, wanted: &[bool],
+  callStarts: &[usize], calls: &[CallCount], workers: usize, coder: Option<*const Coder>,
+) -> Result<InlineModuleResult, AllocError> {
+  const count = program.groupCount()
+  var result = try inliner.start(shared)
+  // What each group needs.
+  var starts = try Vec<usize>.withCapacity(a, count + 1)
+  var needs = Vec<usize>.new(a)
+  var last = Vec<usize>.new(a)
+  try last.pushRepeated(NONE, count)
+  var weights = Vec<Weight>.new(a)
+  var all: usize = 0
+  for (var g: usize = 0; g < count; g++) {
+    try starts.push(needs.len())
+    const group = program.group(g)
+    if (!wanted[group[0]]) { continue }
+    last.asMutSlice()[g] = g
+    var size: usize = 0
+    for (var m: usize = 0; m < group.len; m++) {
+      size += candidates.at(group[m]).function.heldCount()
+      const takes = program.takenBy(group[m])
+      const from = callStarts[group[m]]
+      const made = callStarts[group[m] + 1] - from
+      for (var k: usize = 0; k < made + takes.len; k++) {
+        const other = program.groupOf(k < made ? calls[from + k].callee : takes[k - made])
+        // One that comes later is not settled, so it stays out.
+        if (other >= g || *last.at(other) == g || !wanted[program.group(other)[0]]) { continue }
+        last.asMutSlice()[other] = g
+        try needs.push(other)
+      }
+    }
+    try weights.push(Weight { .group = g, .size = size })
+    all += size
+  }
+  try starts.push(needs.len())
+  sortBy<Weight>(weights.asMutSlice(), heaviestFirst)
+  var order = try Vec<usize>.withCapacity(a, weights.len())
+  var listed = try Vec<bool>.zeroed(a, count)
+  var some = Vec<usize>.new(a)
+  for (var w: usize = 0; w < weights.len(); w++) {
+    const first = weights.at(w).group
+    if (*listed.at(first)) { continue }
+    some.clear()
+    try some.push(first)
+    listed.asMutSlice()[first] = true
+    for (var i: usize = 0; i < some.len(); i++) {
+      const g = *some.at(i)
+      for (var k = *starts.at(g); k < *starts.at(g + 1); k++) {
+        const other = *needs.at(k)
+        if (*listed.at(other)) { continue }
+        listed.asMutSlice()[other] = true
+        try some.push(other)
+      }
+    }
+    // What a group needs has a smaller number.
+    sortBy<usize>(some.asMutSlice(), ascending)
+    for (var i: usize = 0; i < some.len(); i++) { try order.push(*some.at(i)) }
+  }
+  var rank = Vec<usize>.new(a)
+  try rank.pushRepeated(NONE, count)
+  for (var i: usize = 0; i < order.len(); i++) { rank.asMutSlice()[*order.at(i)] = i }
+  var state = LineState {
+    .groups = try Vec<usize>.withCapacity(shared, count), .code = Vec<Turn>.new(shared), .lacks = try Vec<usize>.withCapacity(shared, count),
+    .readers = Vec<usize>.new(shared), .free = Vec<usize>.new(shared), .open = order.len(), .waiting = 0, .failed = false,
+  }
+  // The other direction of `needs`.
+  var userStarts = try Vec<usize>.zeroed(a, count + 1)
+  for (var k: usize = 0; k < needs.len(); k++) { userStarts.asMutSlice()[*needs.at(k) + 1]++ }
+  for (var g: usize = 0; g < count; g++) { 
+    const before = *userStarts.at(g)
+    userStarts.asMutSlice()[g + 1] += before
+  }
+  var users = try Vec<usize>.zeroed(a, needs.len())
+  var filled = try Vec<usize>.zeroed(a, count)
+  for (var g: usize = 0; g < count; g++) {
+    for (var k = *starts.at(g); k < *starts.at(g + 1); k++) {
+      const other = *needs.at(k)
+      users.asMutSlice()[*userStarts.at(other) + *filled.at(other)] = g
+      filled.asMutSlice()[other]++
+    }
+    try state.lacks.push(*starts.at(g + 1) - *starts.at(g))
+    try state.readers.push(*userStarts.at(g + 1) - *userStarts.at(g) + 1)
+  }
+  for (var i = order.len(); i > 0; i--) { if (*state.lacks.at(*order.at(i - 1)) == 0) { try state.groups.push(i - 1) } }
+  var useful = all / THREAD_INSTRUCTIONS + 1
+  if let .Some(c) = coder {
+    const codeful = codeThreads(unsafe { &*c }, candidates.asSlice(), wanted)
+    if (codeful > useful) { useful = codeful }
+  }
+  unsafe {
+    var line: Line = {
+      .alloc = shared, .state = Mutex<LineState>.new(state), .more = Condvar.new(), .order = order.asSlice(), .rank = rank.asSlice(),
+      .starts = starts.asSlice(), .needs = needs.asSlice(), .userStarts = userStarts.asSlice(), .users = users.asSlice(), .program = program,
+      .inliner = inliner, .candidates = candidates, .result = &mut result, .coder = coder,
+    }
+    _ = try runWorkers(a, { .context = @cast<*const void>(&line) }, &runLine, useful, workers)
+  }
+  return .Ok(result)
 }
 
 fn isObject(objects: &Vec<X86Object>, name: &[u8]) -> bool {
@@ -576,7 +981,8 @@ fn addWaiters(a: AllocRef, shared: AllocRef, files: &Files, r: usize, unit: &mut
 
 /// Makes the code that functions of `units` wait for as it is without what other files define. The
 /// units stay as they are otherwise. If the backend refuses a function, `refusal` says why.
-/// `shared` is an allocator that threads can share, of which this starts at most `workers`.
+/// `shared` is an allocator that threads can share. This uses at most `workers`, and only those that
+/// the machine has free.
 pub fn finish(
   a: AllocRef, shared: AllocRef, units: &mut [CompiledUnit], persist: &mut PersistCache, workers: usize, refusal: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
@@ -608,12 +1014,15 @@ pub fn finish(
     var constants = try constantsOf(a, own)
     var slots = try CU.renameIndex(a, constants.names.asSlice())
     for (var i = start; i < waiters.len(); i++) {
-      if (!waiters.asSlice()[i].cached) { try want(a, shared, own, &constants, slots.asSlice(), &files, persist, 0, waiters.asMutSlice(), i, &mut turns) }
+      if (try want(shared, own, &constants, slots.asSlice(), &files, persist, &mut waiters.asMutSlice()[i])) {
+        try turns.push(waiterTurn(&files, waiters.asSlice(), i, 0))
+      }
     }
   }
   var noJobs: &mut [Job] = {}
   var noCandidates: &mut [InlineCandidate] = {}
-  try makeAll(a, shared, &mut turns, noJobs, noCandidates, waiters.asMutSlice(), files.records.asSlice(), persist, workers)
+  const threads = turns.len() > 1 ? threadsFor(a, workers) : 1usize
+  try makeAll(a, shared, &mut turns, noJobs, noCandidates, waiters.asMutSlice(), files.records.asSlice(), persist, threads)
   const noNames: &[CU.LocalNames] = {}
   var more = CU.LocalNames.new(a)
   try placeAll(a, units, &files, waiters.asMutSlice(), persist, false, noNames, &mut more, refusal)
@@ -623,9 +1032,10 @@ pub fn finish(
 
 /// Inlines calls between `units`, which are linked together in this order, and returns how many
 /// functions got new code for that. Every unit must have been compiled for x86-64 Linux by Direct.
-/// `whole` tells that no other object is linked in, which could call functions of the units. If the
-/// backend refuses a function that waited for its code, `refusal` says why. `needed` has what functions
-/// with code named in other units, and gets what the waiting ones did.
+/// `whole` tells that no other object is linked in, which could call functions of the units, and `closed`
+/// that nothing is linked in but libc, so that a name of libc has no other definition. If the backend
+/// refuses a function that waited for its code, `refusal` says why. `needed` has what functions with code
+/// named in other units, and gets what the waiting ones did.
 /// `shared` is an allocator that threads can share, of which this starts at most `workers`.
 pub fn inlineAcross(
   a: AllocRef,
@@ -633,6 +1043,7 @@ pub fn inlineAcross(
   units: &mut [CompiledUnit],
   persist: &mut PersistCache,
   whole: bool,
+  closed: bool,
   workers: usize,
   needed: &mut Vec<ByteBuf>,
   refusal: &mut ByteBuf,
@@ -894,6 +1305,8 @@ pub fn inlineAcross(
 
   var candidates = Vec<InlineCandidate>.new(a)
   var jobs = Vec<Job>.new(a)
+  // The jobs that are done when the inliner is.
+  var made = Vec<Option<Job>>.new(a)
   if (missing) {
     // What a function calls has to be there too, and the rest of its group.
     for (var g = program.groupCount(); g > 0; g--) {
@@ -914,10 +1327,13 @@ pub fn inlineAcross(
         }
       }
     }
+    // The units that were compiled just now still have many of the functions.
+    var bodies = try Vec<Option<SsaFunction>>.withCapacity(a, n)
     var reads = Vec<ReadJob>.new(a)
     var size: usize = 0
     for (var i: usize = 0; i < n; i++) {
-      if (!wanted.asSlice()[i]) { continue }
+      try bodies.push(wanted.asSlice()[i] ? takeKept(&mut units[owners.asSlice()[i]], recorded.asSlice()[i]) : .None)
+      if (!wanted.asSlice()[i] || Type.isVariant(bodies.at(i), .Some)) { continue }
       const f = files.records.asSlice()[recordOf.asSlice()[i]].functions.asSlice()[recorded.asSlice()[i]]
       size += f.bytes.len
       try reads.push(ReadJob { .candidate = i, .recorded = f, .function = .None })
@@ -933,8 +1349,11 @@ pub fn inlineAcross(
     for (var i: usize = 0; i < n; i++) {
       var f = try SsaFunction.new(shared, wanted.asSlice()[i] ? "" : names.asSlice()[i].asBytes(), 64)
       if (wanted.asSlice()[i]) {
-        var made = replace(&mut reads.asMutSlice()[next].function, Option<SsaFunction>.None)
-        next++
+        var made = replace(&mut bodies.asMutSlice()[i], Option<SsaFunction>.None)
+        if (Type.isVariant(&made, .None)) {
+          made = replace(&mut reads.asMutSlice()[next].function, Option<SsaFunction>.None)
+          next++
+        }
         const r = recordOf.asSlice()[i]
         const unit = &files.records.asSlice()[r]
         if let .Some(body) = made { f = body } else { return .Err(AllocError.OutOfMemory) }
@@ -946,10 +1365,17 @@ pub fn inlineAcross(
         .hint = hints.asSlice()[i],
         .internal = false,
         .addressTaken = false,
-        .trapOrigins = TrapOriginTable.empty(a),
+        .trapOrigins = TrapOriginTable.empty(shared),
       })
     }
-    var result = try inlineSome(a, &mut candidates, InlineBudget.directSpeed(), level == OptLevel.O3, &program, wanted.asSlice())
+    const inliner = try GroupInliner.of(a, candidates.asSlice(), InlineBudget.directSpeedAcross(), level == OptLevel.O3, &program)
+    for (var i: usize = 0; i < n; i++) { try made.push(Option<Job>.None) }
+    const coder: Coder = {
+      .units = units, .constants = &constants, .constantSlots = slots.asSlice(), .files = &files, .persist = persist, .outcomes = outcomes.asSlice(),
+      .anyInlined = anyInlined(outcomes.asSlice()), .owners = owners.asSlice(), .recordOf = recordOf.asSlice(), .placeOf = placeOf.asSlice(),
+      .waiterOf = waiterOf.asSlice(), .waiters = waiters.asMutSlice().ptr, .made = made.asMutSlice().ptr,
+    }
+    var result = try inlineWanted(a, shared, &mut candidates, &inliner, &program, wanted.asSlice(), callStarts.asSlice(), calls.asSlice(), workers, .Some(&coder))
     for (var i: usize = 0; i < n; i++) {
       if (!wanted.asSlice()[i]) { continue }
       // The code of a function that is here for its callers alone is known.
@@ -960,37 +1386,35 @@ pub fn inlineAcross(
       if ((flags & CHANGED) == 0) { _ = try persist.storeOptimizedBody(outcomeKey(hashes.asSlice()[i]), kept[..]) }
     }
   }
-  var inlined = false
-  for (var i: usize = 0; i < n; i++) { if ((outcomes.asSlice()[i].flags & INLINED) != 0) { inlined = true } }
+  const inlined = anyInlined(outcomes.asSlice())
   if (!inlined && waiters.isEmpty()) { return .Ok(0) }
 
+  var turns = Vec<Turn>.new(a)
   for (var i: usize = 0; inlined && i < n; i++) {
     const outcome = outcomes.asSlice()[i]
     if ((outcome.flags & CHANGED) == 0) { continue }
     const place = placeOf.asSlice()[i]
     if (place == NONE) { continue }
     if (waiterOf.asSlice()[i] != NONE) { waiters.asMutSlice()[waiterOf.asSlice()[i]].job = jobs.len() }
-    try jobs.push(Job {
-      .candidate = i,
-      .place = place,
-      .record = recordOf.asSlice()[i],
-      .exported = try ByteBuf.fromSlice(shared, units[owners.asSlice()[i]].x86Fragment.functions.asSlice()[place].exported.asBytes()),
-      .readable = outcome.known ? Vec<DataObject>.new(shared) : try readableBy(shared, units, &constants, slots.asSlice(), &candidates.asSlice()[i].function),
-      .key = .None,
-      .code = ByteBuf.new(shared),
-      .cached = outcome.known,
-    })
-  }
-  var turns = Vec<Turn>.new(a)
-  for (var i: usize = 0; i < jobs.len(); i++) {
-    if (!jobs.asSlice()[i].cached) {
-      try turns.push(Turn {
-        .job = i, .size = candidates.asSlice()[jobs.asSlice()[i].candidate].function.heldCount()
-      })
+    if (!made.isEmpty()) {
+      if let .Some(job) = replace(&mut made.asMutSlice()[i], Option<Job>.None) {
+        try jobs.push(job)
+        continue
+      }
     }
+    var job = try jobOf(shared, units, i, owners.asSlice()[i], place, recordOf.asSlice()[i])
+    job.cached = outcome.known
+    if (!outcome.known) {
+      const f = &candidates.asSlice()[i].function
+      job.readable = try readableBy(shared, units, &constants, slots.asSlice(), f)
+      try turns.push(Turn { .job = jobs.len(), .size = f.heldCount() })
+    }
+    try jobs.push(job)
   }
   for (var i: usize = 0; i < waiters.len(); i++) {
-    if (waiters.asSlice()[i].job == NONE) { try want(a, shared, units, &constants, slots.asSlice(), &files, persist, jobs.len(), waiters.asMutSlice(), i, &mut turns) }
+    var waiter = &mut waiters.asMutSlice()[i]
+    if (waiter.job != NONE || waiter.wanted) { continue }
+    if (try want(shared, units, &constants, slots.asSlice(), &files, persist, waiter)) { try turns.push(waiterTurn(&files, waiters.asSlice(), i, jobs.len())) }
   }
   try makeAll(a, shared, &mut turns, jobs.asMutSlice(), candidates.asMutSlice(), waiters.asMutSlice(), files.records.asSlice(), persist, workers)
 
@@ -1057,10 +1481,14 @@ pub fn inlineAcross(
           if (symbol >= count) { continue }
           const name = symbols.asSlice()[last - 1 - symbol].asBytes()
           if (own.asSlice()[waiter.unit].has(name) || CU.isCompilerName(name)) { continue }
-          if (all.has(name)) { try more.add(a, name) } else if (!holds(now, name)) { needs = true }
+          if (all.has(name)) { try more.add(a, name) } else if (!holds(now, name) && !(closed && isGlibcName(name))) { needs = true }
         }
       }
-      if (needs && !waiter.wanted) { try want(a, shared, units, &constants, slots.asSlice(), &files, persist, jobs.len(), waiters.asMutSlice(), at, &mut turns) }
+      if (needs && !waiter.wanted) {
+        if (try want(shared, units, &constants, slots.asSlice(), &files, persist, &mut waiters.asMutSlice()[at])) {
+          try turns.push(waiterTurn(&files, waiters.asSlice(), at, jobs.len()))
+        }
+      }
     }
     try makeAll(a, shared, &mut turns, jobs.asMutSlice(), candidates.asMutSlice(), waiters.asMutSlice(), files.records.asSlice(), persist, workers)
     try placeAll(a, units, &files, waiters.asMutSlice(), persist, changed != 0, own.asSlice(), &mut more, refusal)
@@ -1073,4 +1501,132 @@ pub fn inlineAcross(
   const none: &[ByteBuf] = {}
   try foldAll(a, units, &files, waiters.asSlice(), none)
   return .Ok(changed)
+}
+
+test "c.cross_inline threads inline what one thread does" {
+  const a = testing.testAlloc()
+  const count: usize = 400
+  const word = Kind.integer(64)
+  // Each function calls two later ones, some call a later one through its address, and two at
+  // the end call each other.
+  var digests = Vec<u64>.new(a)
+  for (var turn: usize = 0; turn < 5; turn++) {
+    var names = Vec<ByteBuf>.new(a)
+    for (var i: usize = 0; i < count; i++) {
+      var name = testing.expectOk(ByteBuf.fromStr(a, "f"))
+      for (var rest = i + 1; rest != 0; rest /= 10) { testing.expectOk(name.push(@cast<u8>(48 + rest % 10))) }
+      testing.expectOk(names.push(name))
+    }
+    var candidates = Vec<InlineCandidate>.new(a)
+    var starts = Vec<usize>.new(a)
+    var calls = Vec<CallCount>.new(a)
+    var uses = Vec<AddressUse>.new(a)
+    var taken = testing.expectOk(Vec<bool>.zeroed(a, count))
+    for (var i: usize = 0; i < count; i++) {
+      var f = testing.expectOk(SsaFunction.make(a, names.at(i).asBytes(), 64))
+      f.setResult(word)
+      var x = testing.expectOk(f.argument(word))
+      const only = testing.expectOk(f.newBlock())
+      f.startBlock(only)
+      for (var k: usize = 0; k < 6 + i % 9; k++) { x = testing.expectOk(f.binary(k % 2 == 0 ? Binary.Add : Binary.Xor, x, x)) }
+      testing.expectOk(starts.push(calls.len()))
+      const callees: [2]usize = { i == count - 2 ? count - 3 : 2 * i + 1, i == count - 3 ? count - 2 : 2 * i + 2 }
+      for (var k: usize = 0; k < 2; k++) {
+        if (callees[k] >= count) { continue }
+        const given: [1]u64 = { x }
+        x = testing.expectOk(f.call(names.at(callees[k]).asBytes(), given[..], word))
+        testing.expectOk(calls.push(CallCount { .callee = callees[k], .sites = 1, .once = 1 }))
+      }
+      if (i % 7 == 0 && i < 100) {
+        const given: [1]u64 = { x }
+        const target = testing.expectOk(f.symbolAddress(names.at(100).asBytes(), 0, false))
+        x = testing.expectOk(f.callIndirect(target, given[..], word))
+        testing.expectOk(uses.push(AddressUse { .by = i, .of = 100 }))
+        taken.asMutSlice()[100] = true
+      }
+      _ = testing.expectOk(f.ret(x))
+      _ = testing.expectOk(f.finish())
+      testing.expectOk(candidates.push(InlineCandidate {
+        .function = f, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+      }))
+    }
+    testing.expectOk(starts.push(calls.len()))
+    const tangled = testing.expectOk(Vec<bool>.zeroed(a, count))
+    const none: &[bool] = {}
+    const program = testing.expectOk(ModuleCalls.of(a, starts.asSlice(), calls.asSlice(), uses.asMutSlice(), taken, tangled.asSlice(), none, NONE))
+    var wanted = Vec<bool>.new(a)
+    testing.expectOk(wanted.pushRepeated(true, count))
+    const budget = InlineBudget.directSpeedAcross()
+    if (turn == 0) {
+      const result = testing.expectOk(inlineSome(a, &mut candidates, budget, false, &program, wanted.asSlice()))
+      testing.expectTrue(result.totalInlined > count / 4)
+      for (var i: usize = 0; i < count; i++) { testing.expectOk(digests.push(computeSsaDigest(&candidates.at(i).function) + @cast<u64>(*result.inlined.at(i)))) }
+      continue
+    }
+    const inliner = testing.expectOk(GroupInliner.of(a, candidates.asSlice(), budget, false, &program))
+    const result = testing.expectOk(inlineWanted(a, a, &mut candidates, &inliner, &program, wanted.asSlice(), starts.asSlice(), calls.asSlice(), 4, .None))
+    for (var i: usize = 0; i < count; i++) { testing.expectEqual(computeSsaDigest(&candidates.at(i).function) + @cast<u64>(*result.inlined.at(i)), *digests.at(i)) }
+  }
+}
+
+test "c.cross_inline what a function looks like while its group changes says nothing about it later" {
+  const a = testing.testAlloc()
+  const word = Kind.integer(64)
+  // `first` and `second` call each other. `second` starts with a test once `same` is in it, but
+  // `first` is looked at before that. `other` can have a copy of the test.
+  const names: [4]&[u8] = { "second", "first", "same", "other" }
+  const callees: [4]usize = { 1, 0, NONE, 0 }
+  var candidates = Vec<InlineCandidate>.new(a)
+  var starts = Vec<usize>.new(a)
+  var calls = Vec<CallCount>.new(a)
+  var uses = Vec<AddressUse>.new(a)
+  for (var i: usize = 0; i < 4; i++) {
+    testing.expectOk(starts.push(calls.len()))
+    var f = testing.expectOk(SsaFunction.make(a, names[i], 64))
+    f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+    f.setResult(word)
+    var x = testing.expectOk(f.argument(word))
+    const only = testing.expectOk(f.newBlock())
+    f.startBlock(only)
+    const plain: [1]ParameterAbi = { ParameterAbi.plain() }
+    const abi = testing.expectOk(f.addCallAbi(CallingConvention.C, AbiExtension.None, plain[..]))
+    if (i == 0) {
+      const given: [1]u64 = { x }
+      const y = testing.expectOk(f.callWithAbi(names[2], given[..], word, Kind.unit(), abi))
+      testing.expectOk(calls.push(CallCount { .callee = 2, .sites = 1, .once = 1 }))
+      const early = testing.expectOk(f.newBlock())
+      const rest = testing.expectOk(f.newBlock())
+      const limit = testing.expectOk(f.integer(64, 512))
+      const small = testing.expectOk(f.compare(Predicate.Ult, y, limit))
+      _ = testing.expectOk(f.branchIf(small, early, rest))
+      f.startBlock(early)
+      const seven = testing.expectOk(f.integer(64, 7))
+      _ = testing.expectOk(f.ret(seven))
+      f.startBlock(rest)
+    }
+    if (callees[i] != NONE) {
+      for (var k: usize = 0; k < 600; k++) {
+        const by = testing.expectOk(f.integer(64, @cast<u64>(k + 3)))
+        x = testing.expectOk(f.binary(k % 2 == 0 ? Binary.Add : Binary.Xor, x, by))
+      }
+      const given: [1]u64 = { x }
+      x = testing.expectOk(f.callWithAbi(names[callees[i]], given[..], word, Kind.unit(), abi))
+      testing.expectOk(calls.push(CallCount { .callee = callees[i], .sites = 1, .once = 1 }))
+    }
+    _ = testing.expectOk(f.ret(x))
+    _ = testing.expectOk(f.finish())
+    testing.expectOk(candidates.push(InlineCandidate {
+      .function = f, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+    }))
+  }
+  testing.expectOk(starts.push(calls.len()))
+  const taken = testing.expectOk(Vec<bool>.zeroed(a, 4))
+  const tangled = testing.expectOk(Vec<bool>.zeroed(a, 4))
+  const none: &[bool] = {}
+  const program = testing.expectOk(ModuleCalls.of(a, starts.asSlice(), calls.asSlice(), uses.asMutSlice(), taken, tangled.asSlice(), none, NONE))
+  const wanted: [4]bool = { true, true, true, true }
+  const inliner = testing.expectOk(GroupInliner.of(a, candidates.asSlice(), InlineBudget.directSpeedAcross(), false, &program))
+  _ = testing.expectOk(inlineWanted(a, a, &mut candidates, &inliner, &program, wanted[..], starts.asSlice(), calls.asSlice(), 1, .None))
+  testing.expectEqual(candidates.at(1).function.blockCount(), 1)
+  testing.expectTrue(candidates.at(3).function.blockCount() > 1)
 }

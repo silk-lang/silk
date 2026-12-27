@@ -38,8 +38,21 @@ SILK_NO_LLVM_DAEMON=1 build/stage1/silk --stdlib stdlib --root compiler/src --no
 ```
 
 The recipe requests four linker workers. The ThinLTO driver currently forwards
-only library paths and libraries, so LLD can use more workers.
+only library paths, libraries and the options that say how a program starts, so
+LLD can use more workers.
 macOS release builds continue to use ordinary LLVM O2.
+
+The compiler for Linux x86-64 can start without the dynamic linker and libc, which
+take longer to start than a small C file takes to compile. `tools/build-silk.sh` and
+the releases build it so if Clang is there. To do the same, add what this prints to
+the command:
+
+```sh
+compiler/src/driver/static_start/build-compiler.sh build/own-start
+```
+
+Such a compiler still loads libc for LLVM, for `LD_PRELOAD` and `/etc/ld.so.preload`, and with `SILK_SYSTEM_LIBC=1`
+in the environment.
 
 A profile of what the compiler does most makes it 3 to 9% faster. The Linux releases are built
 with one. To do the same, with `llvm-18` and `libclang-rt-18-dev` installed as well:

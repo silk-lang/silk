@@ -6,6 +6,7 @@
  * dynamic linker to run and no libc to initialize.
  * A program that needs anything else, such as threads, `fork`, sockets, or a C library, links with
  * glibc as usual. That is also why nothing here takes a lock: only one thread can exist.
+ * `compiler.c` builds on this file for the compiler itself, which has threads.
  *
  * `_start`, `__silk_rt_syscall`, and the memory functions `memcpy`, `memmove`, `memset`, `memcmp`,
  * `bcmp`, `memchr` and `strlen` are in `memory.s`. After a change to either file, run `build.sh`.
@@ -53,7 +54,10 @@ HIDDEN const char *__silk_rt_program = "";
 
 /* ---- Errors ---- */
 
-static int lastError;
+#ifndef SILK_RT_PER_THREAD
+#define SILK_RT_PER_THREAD
+#endif
+static SILK_RT_PER_THREAD int lastError;
 char **environ;
 
 int *__errno_location(void) {
@@ -137,8 +141,12 @@ enum {
 #define PAGE 4096ul
 #define HUGE_PAGE (2ul << 20)
 #define GROWTH (64ul << 20)
+/* `compiler.c` has values of its own for these. */
+#ifndef ORDINARY
 #define ORDINARY (2ul << 20)  /* so much of the heap comes before its first huge page */
-#define FILL (256ul << 10)
+#define FILL (256ul << 10)    /* as many bytes at most are asked for ahead of their use */
+#define FILLED (8ul << 12)    /* and only by blocks up to this size */
+#endif
 #define MAP_LIMIT (32ul << 20)
 #define LISTS 192
 
@@ -447,7 +455,7 @@ static void *largeChunk(u64 size) {
   }
   if (c == NULL) {
     /* A program may use little of a larger buffer. */
-    c = size <= 8 * PAGE ? filledFromTop(size) : size < 32 * PAGE ? fromTop(size) : shadedFromTop(size);
+    c = size <= FILLED ? filledFromTop(size) : size < 32 * PAGE ? fromTop(size) : shadedFromTop(size);
   }
   return c != NULL ? DATA(c) : NULL;
 }
@@ -730,6 +738,10 @@ int posix_memalign(void **out, u64 alignment, u64 size) {
   *out = data;
   return 0;
 }
+
+#ifdef SILK_RT_AFTER_HEAP
+#include SILK_RT_AFTER_HEAP
+#endif
 
 /* The heap above is set up by its first use, so there is nothing to tune. */
 int mallopt(int option, int value) {
@@ -1404,6 +1416,7 @@ int clock_gettime(int clock, void *out) {
 
 /* ---- Start ---- */
 
+#ifndef SILK_RT_OWN_START
 typedef void Initializer(int argc, char **argv, char **envp);
 HIDDEN extern Initializer *__init_array_start[];
 HIDDEN extern Initializer *__init_array_end[];
@@ -1483,3 +1496,4 @@ HIDDEN void __silk_rt_start(i64 *stack) {
   __silk_rt_exit(main(argc, argv, envp));
   __builtin_unreachable();
 }
+#endif

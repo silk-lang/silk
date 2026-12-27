@@ -5,6 +5,7 @@ import backend.ssa_function {
   AbiValueClass,
   ArchOperation,
   Binary,
+  Block,
   BlockExit,
   Cast,
   Constant,
@@ -1628,10 +1629,150 @@ fn extendValuesByLiveness(
   return .Ok(true)
 }
 
-/// Stage 1: Computes loop-contiguous RPO block layout, defers cold-call diamonds, assigns linear
-/// sub-points, finds natural loop headers and nesting depth, and collects initial MIR stack-slot
-/// and SSA value live intervals, weights, ABI hints, and ISA clobber points.
-pub fn buildOrderAndIntervals(
+// Visits the blocks that the first one reaches, depth first, and lists them in `post` as their
+// visits end. Returns how many. `next` holds zeros and becomes scratch.
+[[gnu::noinline]] fn visitBlocks(blocks: &[Block], visited: &mut [u8], next: &mut [usize], post: &mut [usize]) -> usize {
+  const count = blocks.len
+  if (count == 0) { return 0 }
+  // The blocks still being visited are at the end of `post`. Together with the done ones they fit.
+  var top = count - 1
+  var done = 0usize
+  visited[0] = 1
+  post[top] = 0
+  while (top < count) {
+    const block = post[top]
+    const edges = blocks[block].edges.asSlice()
+    var at = next[block]
+    var into = count
+    while (at < edges.len && into == count) {
+      const target = edges[at].block
+      at += 1
+      if (target < count && visited[target] == 0) { into = target }
+    }
+    if (into == count) {
+      top += 1
+      post[done] = block
+      done += 1
+    } else {
+      next[block] = at
+      visited[into] = 1
+      top -= 1
+      post[top] = into
+    }
+  }
+  return done
+}
+
+// Sets the size and the empty interval of each value, and says in `st` which kinds there are.
+// With `fromEntry` arguments count as defined in the first block.
+[[gnu::noinline]] fn sizeValues(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState, points: usize, fromEntry: bool) {
+  const values = function.valueSlice()
+  const sizes = plan.valueSizes.asMutSlice()
+  const weights = st.valWeights.asMutSlice()
+  const intervals = st.valIv.asMutSlice()
+  const live = st.liveValues.asMutSlice()
+  var hasFloatOrVec = plan.forgotten.hasFloat || plan.forgotten.hasVector
+  var hasVec = plan.forgotten.hasVector
+  var hasMask16 = plan.forgotten.hasMask16
+  for (var v = 0usize; v < values.len; v++) {
+    const info = &values[v]
+    const kind = &info.kind
+    if (kind.elements != 0) {
+      hasVec = true
+      hasFloatOrVec = true
+      if (kind.bits == 1 && kind.elements == 16) { hasMask16 = true }
+    } else if (kind.form == Form.Float) {
+      hasFloatOrVec = true
+    }
+    var size = 0usize
+    var start = points
+    if (info.definition == Definition.InstResult || info.definition == Definition.Parameter) {
+      size = kind.elements == 0 && kind.bits > 0 && kind.bits <= 64 ? 8 : valueSlotBytes(*kind)
+    } else {
+      // A deferred call can jump backward to a merge without forming a loop.
+      // In small acyclic functions, treat arguments as defined at entry so
+      // the predecessor walk extends them through the call only if needed.
+      // The blanket back-edge rule would keep even dying call operands live
+      // until the end of the deferred block.
+      const isArgument = info.definition == Definition.Argument
+      if (isArgument) { size = valueSlotBytes(*kind) }
+      if (size != 0) {
+        weights[v] = 1
+        start = 0
+      }
+      if (v < live.len) {
+        if (isArgument && fromEntry) { live[v].defBlock = 0 } else { live[v].head = USIZE_MAX }
+      }
+    }
+    sizes[v] = size
+    intervals[v] = Interval { .start = start, .end = 0, .hasStart = false, .hasEnd = false, .unmarked = false }
+  }
+  st.hasFloatOrVec = hasFloatOrVec
+  st.hasVec = hasVec
+  st.hasMask16 = hasMask16
+}
+
+// What the walk over the instructions notes of each value. `live` is empty where nobody asks.
+struct Notes<'a> {
+  instructions: &'a [Instruction],
+  operands: &'a [u64],
+  intervals: &'a mut [Interval],
+  uses: &'a mut [usize],
+  weights: &'a mut [u64],
+  defPoints: &'a mut [usize],
+  defBlocks: &'a mut [usize],
+  live: &'a mut [LiveValue],
+}
+
+// Notes what the instructions of `block` read and define. The first of them reads at `first`, and
+// each defines its results one point later, so that dying operands do not overlap them.
+[[gnu::noinline]] fn noteInstructions<'a>(
+  notes: &mut Notes<'a>, liveUses: &mut Vec<LiveUse>, list: &[usize], first: usize, block: usize, weight: u64
+) -> Result<bool, AllocError> {
+  const instructions = notes.instructions
+  const operands = notes.operands
+  const intervals = notes.intervals
+  const uses = notes.uses
+  const weights = notes.weights
+  const collects = notes.live.len != 0
+  const count = intervals.len
+  var point = first
+  for (var i = 0usize; i < list.len; i++) {
+    const inst = &instructions[list[i]]
+    if (!inst.removed) {
+      if (inst.result != none()) {
+        const end = @cast<usize>(inst.result) + inst.resultCount()
+        for (var id = @cast<usize>(inst.result); id < end && id < count; id++) {
+          const iv = &mut intervals[id]
+          if (point + 1 < iv.start) { iv.start = point + 1 }
+          if (point + 1 > iv.end) { iv.end = point + 1 }
+          weights[id] += weight
+          notes.defPoints[id] = point + 1
+          notes.defBlocks[id] = block
+          if (collects) { notes.live[id].defBlock = block }
+        }
+      }
+      const last = inst.operandStart + inst.operandCount
+      for (var at = inst.operandStart; at < last; at++) {
+        const id = @cast<usize>(operands[at])
+        // None is past the last value.
+        if (id >= count) { continue }
+        if (collects && notes.live[id].defBlock != block) { _ = try noteLiveUse(notes.live, liveUses, operands[at], block) }
+        const iv = &mut intervals[id]
+        if (point < iv.start) { iv.start = point }
+        if (point > iv.end) { iv.end = point }
+        uses[id] += 1
+        weights[id] += weight
+      }
+    }
+    point += 2
+  }
+  return .Ok(true)
+}
+
+// Finds the order of the blocks and the loops, defers cold-call diamonds and numbers the points.
+// Returns whether some block ends in a conditional branch.
+[[gnu::noinline]] fn orderBlocks(
   alloc: AllocRef,
   function: &SsaFunction,
   plan: &mut FramePlan,
@@ -1640,118 +1781,67 @@ pub fn buildOrderAndIntervals(
   const level = plan.level
   const isOpt = level.isOptimized()
   const blockCount = function.blockCount()
-  const slotCount = function.slotCount()
-  const valueCount = function.valueCount()
-  const features = plan.features
-  const hasAvx = (features & featAvx()) != 0
-  const hasAvx2 = (features & featAvx2()) != 0
-  const hasFma = (features & featFma()) != 0
-  const hasBmi = (features & featBmi()) != 0
-  const hasBmi2 = (features & featBmi2()) != 0
   const blocksPool = function.blocksSlice()
   const instsPool = function.instructionSlice()
-  const opPool = function.operandsSlice()
-  const valsPool = function.valueSlice()
-  const constsPool = function.constantsSlice()
-  var usesYmm = false
 
-  var visited = Vec<u8>.new(alloc)
-  var rpoOrder = try Vec<usize>.withCapacity(alloc, blockCount)
-  var rpoRank = Vec<usize>.new(alloc)
-  var preDeferRank = Vec<usize>.new(alloc)
-  var isDeferredBlock = Vec<u8>.new(alloc)
-  var predStart = Vec<usize>.new(alloc)
-  var predList = Vec<usize>.new(alloc)
+  plan.blockOrder = try Vec<usize>.withCapacity(alloc, blockCount)
   var anyDeferred = false
   var switchCount = 0usize
   var hasBranch = false
-  var blockStart = Vec<usize>.new(alloc)
-  var blockExit = Vec<usize>.new(alloc)
-  var coldBlocks = Vec<u8>.new(alloc)
-  var isTrueLoopHeader = Vec<u8>.new(alloc)
-  var loopsByHeader = Vec<BackEdge>.new(alloc)
-  var loopsByLatch = Vec<BackEdge>.new(alloc)
   var minHeader = ~0usize
   var maxLatch = 0usize
-  var layoutLoopsByHeader = Vec<BackEdge>.new(alloc)
-  var layoutLoopsByLatch = Vec<BackEdge>.new(alloc)
   var layoutMinHeader = ~0usize
   var layoutMaxLatch = 0usize
   var totalPoints = 1usize
 
   const isSingleAcyclic = blockCount == 1usize && blocksPool[0].edges.len() == 0usize
   if (isSingleAcyclic) {
-    try visited.push(1)
-    try rpoOrder.push(0usize)
-    try rpoRank.push(0usize)
-    try coldBlocks.push(0)
-    try isTrueLoopHeader.push(0)
-    try blockStart.push(1usize)
+    try st.visited.push(1)
+    try plan.blockOrder.push(0usize)
+    try st.rpoRank.push(0usize)
+    try st.coldBlocks.push(0)
+    try plan.isTrueLoopHeader.push(0)
+    try st.blockStart.push(1usize)
     const nInst0 = blocksPool[0].instructions.len()
     totalPoints = 1usize + nInst0 * 2 + 2
-    try blockExit.push(totalPoints - 1usize)
+    try st.blockExit.push(totalPoints - 1usize)
     hasBranch = blocksPool[0].exit == BlockExit.Branch
   } else {
-    visited = try Vec<u8>.zeroed(alloc, blockCount)
-    rpoRank = try Vec<usize>.zeroed(alloc, blockCount)
+    st.visited = try Vec<u8>.zeroed(alloc, blockCount)
+    st.rpoRank = try Vec<usize>.zeroed(alloc, blockCount)
     if (isOpt && blockCount >= 4) {
-      preDeferRank = try Vec<usize>.zeroed(alloc, blockCount)
-      isDeferredBlock = try Vec<u8>.zeroed(alloc, blockCount)
+      st.preDeferRank = try Vec<usize>.zeroed(alloc, blockCount)
+      st.isDeferredBlock = try Vec<u8>.zeroed(alloc, blockCount)
     }
-    blockStart = try Vec<usize>.zeroed(alloc, blockCount)
-    blockExit = try Vec<usize>.zeroed(alloc, blockCount)
-    try coldBlocks.reserve(blockCount)
+    st.blockStart = try Vec<usize>.zeroed(alloc, blockCount)
+    st.blockExit = try Vec<usize>.zeroed(alloc, blockCount)
+    try st.coldBlocks.reserve(blockCount)
     var b = 0usize
     while (b < blockCount) {
       if (blocksPool[b].exit == BlockExit.Branch) { hasBranch = true }
-      try coldBlocks.push((isColdTrapBlock(function, blockCount, b)) ? (1) : (0))
+      try st.coldBlocks.push((isColdTrapBlock(function, blockCount, b)) ? (1) : (0))
       b = b + 1usize
     }
-    const coldSlice = coldBlocks.asSlice()
+    const coldSlice = st.coldBlocks.asSlice()
     var hasAnyBackEdge = false
     var natLoopDepth = Vec<u8>.new(alloc)
     var innerHdr = Vec<usize>.new(alloc)
     var predCount = Vec<usize>.new(alloc)
     if (blockCount > 0usize) {
       // Pass 1: Initial DFS to obtain reachability and provisional RPO ranks for back-edge detection.
-      var dfsBlocks = Vec<usize>.new(alloc)
-      var dfsEdges = Vec<usize>.new(alloc)
-      var initPost = try Vec<usize>.withCapacity(alloc, blockCount)
-      const visitedMut1 = visited.asMutSlice()
-      visitedMut1[0usize] = 1
-      try dfsBlocks.push(0usize)
-      try dfsEdges.push(0usize)
-      while (dfsBlocks.len() > 0usize) {
-        const top = dfsBlocks.len() - 1usize
-        const u = dfsBlocks.asSlice()[top]
-        const nextEdge = dfsEdges.asSlice()[top]
-        const edges = blocksPool[u].edges.asSlice()
-        if (nextEdge < edges.len) {
-          const edgesMut = dfsEdges.asMutSlice()
-          edgesMut[top] = nextEdge + 1usize
-          const target = edges[nextEdge].block
-          if (target < blockCount && visitedMut1[target] == 0) {
-            visitedMut1[target] = 1
-            try dfsBlocks.push(target)
-            try dfsEdges.push(0usize)
-          }
-        } else {
-          _ = dfsBlocks.pop()
-          _ = dfsEdges.pop()
-          try initPost.push(u)
-        }
-      }
-      const initPostSlice = initPost.asSlice()
+      var initPost = try Vec<usize>.zeroed(alloc, blockCount)
+      const reached = visitBlocks(blocksPool, st.visited.asMutSlice(), st.rpoRank.asMutSlice(), initPost.asMutSlice())
+      const initPostSlice = initPost.asSlice()[..reached]
       predCount = try Vec<usize>.zeroed(alloc, blockCount)
-      const initRankMut = rpoRank.asMutSlice()
+      const initRankMut = st.rpoRank.asMutSlice()
       var rk = 0usize
       while (rk < initPostSlice.len) {
         const blkId = initPostSlice[initPostSlice.len - 1usize - rk]
         initRankMut[blkId] = rk
         rk = rk + 1usize
       }
-      const initRankSlice = rpoRank.asSlice()
-      const visSlice1 = visited.asSlice()
+      const initRankSlice = st.rpoRank.asSlice()
+      const visSlice1 = st.visited.asSlice()
       const predCountMut = predCount.asMutSlice()
       var totalPredEdges = 0usize
       b = 0usize
@@ -1781,20 +1871,20 @@ pub fn buildOrderAndIntervals(
         try fillMaxUsize(&mut innerHdr, blockCount)
         var innerHdrRank = try Vec<usize>.zeroed(alloc, blockCount)
         // Build flat CSR predecessor lists (shared by natural-loop BFS and Track 2C cold-call deferral).
-        predStart = try Vec<usize>.withCapacity(alloc, blockCount + 1usize)
+        st.predStart = try Vec<usize>.withCapacity(alloc, blockCount + 1usize)
         // The block points are assigned after the predecessor lists have been built.
-        const predCursorMut = blockStart.asMutSlice()
+        const predCursorMut = st.blockStart.asMutSlice()
         var accOff = 0usize
         b = 0usize
         while (b < blockCount) {
-          try predStart.push(accOff)
+          try st.predStart.push(accOff)
           predCursorMut[b] = accOff
           accOff = accOff + predCount.asSlice()[b]
           b = b + 1usize
         }
-        try predStart.push(accOff)
-        predList = try Vec<usize>.zeroed(alloc, totalPredEdges)
-        const predListMut = predList.asMutSlice()
+        try st.predStart.push(accOff)
+        st.predList = try Vec<usize>.zeroed(alloc, totalPredEdges)
+        const predListMut = st.predList.asMutSlice()
         b = 0usize
         while (b < blockCount) {
           if (visSlice1[b] != 0) {
@@ -1814,8 +1904,8 @@ pub fn buildOrderAndIntervals(
         }
         if (hasAnyBackEdge) {
           // Compute natural-loop depth via reverse-BFS per header.
-          const predStartSlice = predStart.asSlice()
-          const predListSlice = predList.asSlice()
+          const predStartSlice = st.predStart.asSlice()
+          const predListSlice = st.predList.asSlice()
           var markStamp = try Vec<usize>.zeroed(alloc, blockCount)
           const markMut = markStamp.asMutSlice()
           const natDepthMut = natLoopDepth.asMutSlice()
@@ -1898,14 +1988,14 @@ pub fn buildOrderAndIntervals(
       var postOrder = Vec<usize>.new(alloc)
       if (hasAnyBackEdge) {
         postOrder = try Vec<usize>.withCapacity(alloc, blockCount)
-        const visitedMut2 = visited.asMutSlice()
+        const visitedMut2 = st.visited.asMutSlice()
         b = 0usize
         while (b < blockCount) {
           visitedMut2[b] = 0
           b = b + 1usize
         }
-        Vec<usize>.clear(&mut dfsBlocks)
-        Vec<usize>.clear(&mut dfsEdges)
+        var dfsBlocks = Vec<usize>.new(alloc)
+        var dfsEdges = Vec<usize>.new(alloc)
         visitedMut2[0usize] = 1
         try dfsBlocks.push(0usize)
         try dfsEdges.push(0usize)
@@ -2016,13 +2106,13 @@ pub fn buildOrderAndIntervals(
           }
         }
       }
-      const post = (hasAnyBackEdge) ? (postOrder.asSlice()) : (initPost.asSlice())
+      const post = (hasAnyBackEdge) ? (postOrder.asSlice()) : (initPostSlice)
       var pIdx = post.len
       while (pIdx > 0usize) {
         pIdx = pIdx - 1usize
         const blkId = post[pIdx]
         if (coldSlice[blkId] == 0) {
-          try rpoOrder.push(blkId)
+          try plan.blockOrder.push(blkId)
         }
       }
       pIdx = post.len
@@ -2030,38 +2120,38 @@ pub fn buildOrderAndIntervals(
         pIdx = pIdx - 1usize
         const blkId = post[pIdx]
         if (coldSlice[blkId] != 0) {
-          try rpoOrder.push(blkId)
+          try plan.blockOrder.push(blkId)
         }
       }
       if (isOpt && blockCount >= 4) {
         anyDeferred = try deferColdCallDiamonds(
           alloc,
           function,
-          visited.asSlice(),
+          st.visited.asSlice(),
           coldSlice,
           natDepthSlice,
           innerHdrSlice,
-          predStart.asSlice(),
-          predList.asSlice(),
-          &mut rpoOrder,
-          &mut preDeferRank,
-          &mut isDeferredBlock
+          st.predStart.asSlice(),
+          st.predList.asSlice(),
+          &mut plan.blockOrder,
+          &mut st.preDeferRank,
+          &mut st.isDeferredBlock
         )
       }
     }
     // Place any unreachable blocks after all reachable blocks so every block has valid points.
     b = 0usize
     while (b < blockCount) {
-      if (visited.asSlice()[b] == 0) {
-        try rpoOrder.push(b)
+      if (st.visited.asSlice()[b] == 0) {
+        try plan.blockOrder.push(b)
       }
       b = b + 1usize
     }
 
-    const orderSlicePre = rpoOrder.asSlice()
-    const rankMut = rpoRank.asMutSlice()
-    const startMut = blockStart.asMutSlice()
-    const exitMut = blockExit.asMutSlice()
+    const orderSlicePre = plan.blockOrder.asSlice()
+    const rankMut = st.rpoRank.asMutSlice()
+    const startMut = st.blockStart.asMutSlice()
+    const exitMut = st.blockExit.asMutSlice()
     var rank = 0usize
     while (rank < orderSlicePre.len) {
       const blkIdx = orderSlicePre[rank]
@@ -2072,16 +2162,16 @@ pub fn buildOrderAndIntervals(
       rank = rank + 1usize
     }
 
-    const visitedSlice = visited.asSlice()
-    const rankSlice = rpoRank.asSlice()
-    const preDeferRankSlice = preDeferRank.asSlice()
-    const bStart = blockStart.asSlice()
-    const bExit = blockExit.asSlice()
+    const visitedSlice = st.visited.asSlice()
+    const rankSlice = st.rpoRank.asSlice()
+    const preDeferRankSlice = st.preDeferRank.asSlice()
+    const bStart = st.blockStart.asSlice()
+    const bExit = st.blockExit.asSlice()
 
     var backEdges = Vec<BackEdge>.new(alloc)
     var layoutBackEdges = Vec<BackEdge>.new(alloc)
-    isTrueLoopHeader = try Vec<u8>.zeroed(alloc, blockCount)
-    const trueHdrMut = isTrueLoopHeader.asMutSlice()
+    plan.isTrueLoopHeader = try Vec<u8>.zeroed(alloc, blockCount)
+    const trueHdrMut = plan.isTrueLoopHeader.asMutSlice()
     b = 0usize
     while (b < blockCount) {
       if (visitedSlice[b] != 0) {
@@ -2105,9 +2195,9 @@ pub fn buildOrderAndIntervals(
       }
       b = b + 1usize
     }
-    if (backEdges.len() > 0usize && predStart.len() > blockCount) {
-      const predStartHdr = predStart.asSlice()
-      const predListHdr = predList.asSlice()
+    if (backEdges.len() > 0usize && st.predStart.len() > blockCount) {
+      const predStartHdr = st.predStart.asSlice()
+      const predListHdr = st.predList.asSlice()
       const effRankHdr = (anyDeferred) ? (preDeferRankSlice) : (rankSlice)
       var markHdr = try Vec<usize>.zeroed(alloc, blockCount)
       const markHdrMut = markHdr.asMutSlice()
@@ -2168,67 +2258,131 @@ pub fn buildOrderAndIntervals(
     if (backEdges.len() > 0usize) {
       heapSortBackEdgesByHeader(&mut backEdges)
       const rawLoops = backEdges.asSlice()
-      try loopsByHeader.reserve(rawLoops.len)
+      try st.loopsByHeader.reserve(rawLoops.len)
       var rawAt = 0usize
       while (rawAt < rawLoops.len) {
         const cur = rawLoops[rawAt]
         if (rawAt == 0usize
           || cur.headerPoint != rawLoops[rawAt - 1usize].headerPoint
           || cur.latchPoint != rawLoops[rawAt - 1usize].latchPoint) {
-          try loopsByHeader.push(cur)
+          try st.loopsByHeader.push(cur)
         }
         rawAt = rawAt + 1usize
       }
-      const uniqueLoops = loopsByHeader.asSlice()
-      try loopsByLatch.pushSlice(uniqueLoops)
-      heapSortBackEdgesByLatch(&mut loopsByLatch)
+      const uniqueLoops = st.loopsByHeader.asSlice()
+      try st.loopsByLatch.pushSlice(uniqueLoops)
+      heapSortBackEdgesByLatch(&mut st.loopsByLatch)
     }
-    const loopsHeader = loopsByHeader.asSlice()
-    const loopsLatch = loopsByLatch.asSlice()
+    const loopsHeader = st.loopsByHeader.asSlice()
+    const loopsLatch = st.loopsByLatch.asSlice()
     minHeader = (loopsHeader.len > 0usize) ? (loopsHeader[0usize].headerPoint) : (~0usize)
     maxLatch = (loopsLatch.len > 0usize) ? (loopsLatch[0usize].latchPoint) : (0usize)
 
     if (anyDeferred && layoutBackEdges.len() > 0usize) {
       heapSortBackEdgesByHeader(&mut layoutBackEdges)
       const rawLayout = layoutBackEdges.asSlice()
-      try layoutLoopsByHeader.reserve(rawLayout.len)
+      try st.layoutLoopsByHeader.reserve(rawLayout.len)
       var rawAt = 0usize
       while (rawAt < rawLayout.len) {
         const cur = rawLayout[rawAt]
         if (rawAt == 0usize
           || cur.headerPoint != rawLayout[rawAt - 1usize].headerPoint
           || cur.latchPoint != rawLayout[rawAt - 1usize].latchPoint) {
-          try layoutLoopsByHeader.push(cur)
+          try st.layoutLoopsByHeader.push(cur)
         }
         rawAt = rawAt + 1usize
       }
-      const uniqueLayout = layoutLoopsByHeader.asSlice()
-      try layoutLoopsByLatch.pushSlice(uniqueLayout)
-      heapSortBackEdgesByLatch(&mut layoutLoopsByLatch)
+      const uniqueLayout = st.layoutLoopsByHeader.asSlice()
+      try st.layoutLoopsByLatch.pushSlice(uniqueLayout)
+      heapSortBackEdgesByLatch(&mut st.layoutLoopsByLatch)
     }
-    const layoutLoopsHeader = layoutLoopsByHeader.asSlice()
-    const layoutLoopsLatch = layoutLoopsByLatch.asSlice()
+    const layoutLoopsHeader = st.layoutLoopsByHeader.asSlice()
+    const layoutLoopsLatch = st.layoutLoopsByLatch.asSlice()
     layoutMinHeader = (layoutLoopsHeader.len > 0usize) ? (layoutLoopsHeader[0usize].headerPoint) : (~0usize)
     layoutMaxLatch = (layoutLoopsLatch.len > 0usize) ? (layoutLoopsLatch[0usize].latchPoint) : (0usize)
   }
 
-  const orderSlice = rpoOrder.asSlice()
-  const coldSlice = coldBlocks.asSlice()
-  const rankSlice = rpoRank.asSlice()
-  const preDeferRankSlice = preDeferRank.asSlice()
-  const isDeferredSlice = isDeferredBlock.asSlice()
-  const bStart = blockStart.asSlice()
-  const bExit = blockExit.asSlice()
-  const loopsHeader = loopsByHeader.asSlice()
+  st.anyDeferred = anyDeferred
+  st.switchCount = switchCount
+  st.totalPoints = totalPoints
+  st.minHeader = minHeader
+  st.maxLatch = maxLatch
+  st.layoutMinHeader = layoutMinHeader
+  st.layoutMaxLatch = layoutMaxLatch
+  return .Ok(hasBranch)
+}
+
+/// Stage 1: Computes loop-contiguous RPO block layout, defers cold-call diamonds, assigns linear
+/// sub-points, finds natural loop headers and nesting depth, and collects initial MIR stack-slot
+/// and SSA value live intervals, weights, ABI hints, and ISA clobber points.
+pub fn buildOrderAndIntervals(
+  alloc: AllocRef,
+  function: &SsaFunction,
+  plan: &mut FramePlan,
+  st: &mut PlanState,
+) -> Result<bool, AllocError> {
+  const hasBranch = try orderBlocks(alloc, function, plan, st)
+  const level = plan.level
+  const isOpt = level.isOptimized()
+  const blockCount = function.blockCount()
+  const slotCount = function.slotCount()
+  const valueCount = function.valueCount()
+  const features = plan.features
+  const hasAvx = (features & featAvx()) != 0
+  const hasAvx2 = (features & featAvx2()) != 0
+  const hasFma = (features & featFma()) != 0
+  const hasBmi = (features & featBmi()) != 0
+  const hasBmi2 = (features & featBmi2()) != 0
+  const blocksPool = function.blocksSlice()
+  const instsPool = function.instructionSlice()
+  const opPool = function.operandsSlice()
+  const valsPool = function.valueSlice()
+  const constsPool = function.constantsSlice()
+  var usesYmm = false
+
+  const anyDeferred = st.anyDeferred
+  const switchCount = st.switchCount
+  const totalPoints = st.totalPoints
+  // Extension runs after folding, on the original CFG. Collect def/use
+  // information here so it does not need another full instruction walk.
+  const collectLive = anyDeferred ? st.layoutLoopsByHeader.len() != 0 : st.loopsByHeader.len() != 0
+  if (collectLive) {
+    try st.liveValues.pushRepeated(LiveValue { .defBlock = USIZE_MAX, .head = 0 }, valueCount)
+  }
+
+  // `sizeValues` writes each of these two.
+  unsafe {
+    try st.valIv.reserveExact(valueCount)
+    try plan.valueSizes.reserveExact(valueCount)
+    _ = try st.valIv.extendUninitialized(valueCount)
+    _ = try plan.valueSizes.extendUninitialized(valueCount)
+  }
+  plan.valueUses = try Vec<usize>.zeroed(alloc, valueCount)
+  st.valWeights = try Vec<u64>.zeroed(alloc, valueCount)
+  // Classify each kind while sizing its interval so scalar functions need
+  // neither a separate classification pass nor the XMM eligibility tables.
+  const fromEntry = anyDeferred && st.loopsByHeader.len() == 0 && blockCount <= 64
+  sizeValues(function, plan, st, totalPoints, fromEntry)
+  const hasFloatOrVec = st.hasFloatOrVec
+  const hasVec = st.hasVec
+  const hasMask16 = st.hasMask16
+  const orderSlice = plan.blockOrder.asSlice()
+  const coldSlice = st.coldBlocks.asSlice()
+  const rankSlice = st.rpoRank.asSlice()
+  const preDeferRankSlice = st.preDeferRank.asSlice()
+  const isDeferredSlice = st.isDeferredBlock.asSlice()
+  const bStart = st.blockStart.asSlice()
+  const bExit = st.blockExit.asSlice()
+  const loopsHeader = st.loopsByHeader.asSlice()
   // Compute loop-nesting depth (distinct enclosing loop headers, capped at 4) for each block so
   // nested inner loops receive `16^depth` register-allocation priority at `level.isOptimized()`.
-  var inLoopBlock = try Vec<u8>.zeroed(alloc, blockCount)
+  st.inLoopBlock = try Vec<u8>.zeroed(alloc, blockCount)
   if (loopsHeader.len != 0) {
     // Sweep blocks in layout order. Back edges sort by ascending header then
     // descending latch, so only the first entry for a header contributes.
     // Depth is capped at four. A discarded latch ends no later than all four
     // retained latches and can never change a future capped depth.
-    var depths = inLoopBlock.asMutSlice()
+    var depths = st.inLoopBlock.asMutSlice()
     var furthest: [4]usize = { 0 }
     var h = 0usize
     var r = 0usize
@@ -2258,7 +2412,7 @@ pub fn buildOrderAndIntervals(
       r += 1
     }
   }
-  const inLoop = inLoopBlock.asSlice()
+  const inLoop = st.inLoopBlock.asSlice()
   // Blocks of loops that rarely take another turn, where values need registers no more than around them.
   var rareLoopBlock = Vec<u8>.new(alloc)
   if (isOpt && loopsHeader.len != 0) {
@@ -2272,161 +2426,61 @@ pub fn buildOrderAndIntervals(
     }
   }
   const isRare = rareLoopBlock.asSlice()
-  var blockWeights = Vec<u64>.new(alloc)
-  if (isOpt && loopsHeader.len != 0) { blockWeights = try Vec<u64>.zeroed(alloc, blockCount) }
+  if (isOpt && loopsHeader.len != 0) { st.blockWeights = try Vec<u64>.zeroed(alloc, blockCount) }
   // A block that nothing reaches may have any.
-  var blockOps = Vec<u32>.new(alloc)
-  try blockOps.pushRepeated(~0u32, blockCount)
-
-  // Extension runs after folding, on the original CFG. Collect def/use
-  // information here so it does not need another full instruction walk.
-  const collectLive = anyDeferred ? layoutLoopsByHeader.len() != 0 : loopsHeader.len != 0
-  var liveValues = Vec<LiveValue>.new(alloc)
-  var liveUses = Vec<LiveUse>.new(alloc)
-  if (collectLive) {
-    try liveValues.pushRepeated(LiveValue { .defBlock = USIZE_MAX, .head = 0 }, valueCount)
-  }
-  const live = liveValues.asMutSlice()
+  try plan.blockOps.pushRepeated(~0u32, blockCount)
 
   // Initialize MIR stack slot intervals and SSA value intervals, use counts, and weights.
-  var slotIv = Vec<Interval>.new(alloc)
-  var slotUsed = Vec<u8>.new(alloc)
   if (slotCount > 0usize) {
-    slotUsed = try Vec<u8>.zeroed(alloc, slotCount)
-    try slotIv.pushRepeated(Interval {
+    st.slotUsed = try Vec<u8>.zeroed(alloc, slotCount)
+    try st.slotIv.pushRepeated(Interval {
       .start = totalPoints, .end = 0usize, .hasStart = false, .hasEnd = false, .unmarked = false
     }, slotCount)
   }
 
-  var valIv = Vec<Interval>.new(alloc)
-  var valSizes = Vec<usize>.new(alloc)
-  var valUses = Vec<usize>.new(alloc)
-  var valWeights = Vec<u64>.new(alloc)
-  var valNoReg = try Vec<u8>.zeroed(alloc, valueCount)
-  var valNoXmm = Vec<u8>.new(alloc)
-  var valSlotIdx = Vec<usize>.new(alloc)
-  var valSlotDisp = Vec<i64>.new(alloc)
-  var valDefPt = Vec<usize>.new(alloc)
-  var valDefBlock = Vec<usize>.new(alloc)
-  var prefCallerReg = Vec<u8>.new(alloc)
-  var fusedLoadSlot = Vec<usize>.new(alloc)
-  var fusedLoadDisp = Vec<i64>.new(alloc)
-  var fusedLoadBytes = Vec<u8>.new(alloc)
-  var fusedCallStores = Vec<u8>.new(alloc)
-  var fusedBranchCond = Vec<u8>.new(alloc)
-  var fusedSelectCond = Vec<u8>.new(alloc)
-  var foldedMemLoad = Vec<u8>.new(alloc)
-  var foldedRmwVal = Vec<u8>.new(alloc)
-  var fusedNot = Vec<u8>.new(alloc)
-  var fusedTrunc = Vec<u8>.new(alloc)
-  var zextAlias = Vec<u8>.new(alloc)
-  var zextAliasSrc = Vec<usize>.new(alloc)
-  var xmmMask16 = Vec<u8>.new(alloc)
-  var valNoXmmMask16 = Vec<u8>.new(alloc)
-  var foldedAddrKind = try Vec<u8>.zeroed(alloc, valueCount)
-  var foldedAddrBase = Vec<u64>.new(alloc)
-  var foldedAddrIndex = Vec<u64>.new(alloc)
-  var foldedAddrScale = Vec<u8>.new(alloc)
-  var foldedAddrDisp = Vec<i32>.new(alloc)
+  st.valNoReg = try Vec<u8>.zeroed(alloc, valueCount)
+  plan.foldedAddrKind = try Vec<u8>.zeroed(alloc, valueCount)
 
-  // The first loop over the values below writes each of these four.
-  unsafe {
-    try valIv.reserveExact(valueCount)
-    try valSizes.reserveExact(valueCount)
-    try valUses.reserveExact(valueCount)
-    try valWeights.reserveExact(valueCount)
-    _ = try valIv.extendUninitialized(valueCount)
-    _ = try valSizes.extendUninitialized(valueCount)
-    _ = try valUses.extendUninitialized(valueCount)
-    _ = try valWeights.extendUninitialized(valueCount)
-  }
-  try fillMaxUsize(&mut valDefPt, valueCount)
-  try fillMaxUsize(&mut valDefBlock, valueCount)
-  try fillRegNoneU8(&mut prefCallerReg, valueCount)
+  try fillMaxUsize(&mut st.valDefPt, valueCount)
+  try fillMaxUsize(&mut plan.valueDefBlock, valueCount)
+  try fillRegNoneU8(&mut st.prefCallerReg, valueCount)
   if (slotCount > 0usize) {
-    try fillMaxUsize(&mut valSlotIdx, valueCount)
+    try fillMaxUsize(&mut st.valSlotIdx, valueCount)
     // Read only for values that have a slot.
-    _ = unsafe { try valSlotDisp.extendUninitialized(valueCount) }
+    _ = unsafe { try st.valSlotDisp.extendUninitialized(valueCount) }
   }
   if (hasBranch) {
-    fusedBranchCond = try Vec<u8>.zeroed(alloc, valueCount)
+    plan.fusedBranchCond = try Vec<u8>.zeroed(alloc, valueCount)
   }
   if (isOpt) {
-    fusedSelectCond = try Vec<u8>.zeroed(alloc, valueCount)
-    foldedMemLoad = try Vec<u8>.zeroed(alloc, valueCount)
-    foldedRmwVal = try Vec<u8>.zeroed(alloc, valueCount)
-    fusedNot = try Vec<u8>.zeroed(alloc, valueCount)
-    fusedTrunc = try Vec<u8>.zeroed(alloc, valueCount)
-    zextAlias = try Vec<u8>.zeroed(alloc, valueCount)
-    try fillMaxUsize(&mut zextAliasSrc, valueCount)
+    plan.fusedSelectCond = try Vec<u8>.zeroed(alloc, valueCount)
+    plan.foldedMemLoad = try Vec<u8>.zeroed(alloc, valueCount)
+    plan.foldedRmwVal = try Vec<u8>.zeroed(alloc, valueCount)
+    plan.fusedNot = try Vec<u8>.zeroed(alloc, valueCount)
+    plan.fusedTrunc = try Vec<u8>.zeroed(alloc, valueCount)
+    plan.zextAlias = try Vec<u8>.zeroed(alloc, valueCount)
+    try fillMaxUsize(&mut st.zextAliasSrc, valueCount)
   }
 
-  const valSizesMut = valSizes.asMutSlice()
-  const valIvMut = valIv.asMutSlice()
-  const valWeightsMut = valWeights.asMutSlice()
-  const valUsesMut = valUses.asMutSlice()
-  // Classify each kind while sizing its interval so scalar functions need
-  // neither a separate classification pass nor the XMM eligibility tables.
-  var hasFloatOrVec = plan.forgotten.hasFloat || plan.forgotten.hasVector
-  var hasVec = plan.forgotten.hasVector
-  var hasMask16 = plan.forgotten.hasMask16
-  var v = 0usize
-  while (v < valueCount) {
-    const info = &valsPool[v]
-    if (info.kind.elements != 0) {
-      hasVec = true
-      hasFloatOrVec = true
-      if (info.kind.bits == 1 && info.kind.elements == 16) { hasMask16 = true }
-    } else if (info.kind.form == Form.Float) {
-      hasFloatOrVec = true
-    }
-    // A deferred call can jump backward to a merge without forming a loop.
-    // In small acyclic functions, treat arguments as defined at entry so
-    // the predecessor walk extends them through the call only if needed.
-    // The blanket back-edge rule would keep even dying call operands live
-    // until the end of the deferred block.
-    if (collectLive && (info.definition == Definition.Const || info.definition == Definition.Argument)) {
-      if (info.definition == Definition.Argument && anyDeferred && loopsHeader.len == 0 && blockCount <= 64) {
-        live[v].defBlock = 0
-      } else {
-        live[v].head = USIZE_MAX
-      }
-    }
-    var sz = 0usize
-    if (info.definition != Definition.Const) {
-      if (info.kind.elements == 0 && info.kind.bits > 0usize && info.kind.bits <= 64) {
-        sz = 8
-      } else {
-        sz = valueSlotBytes(info.kind)
-      }
-    }
-    const isArgument = info.definition == Definition.Argument && sz > 0usize
-    valSizesMut[v] = sz
-    valUsesMut[v] = 0
-    valWeightsMut[v] = isArgument ? 1 : 0
-    valIvMut[v] = Interval { .start = isArgument ? 0usize : totalPoints, .end = 0, .unmarked = false }
-    v = v + 1usize
-  }
   if (hasFloatOrVec) {
-    valNoXmm = try Vec<u8>.zeroed(alloc, valueCount)
+    st.valNoXmm = try Vec<u8>.zeroed(alloc, valueCount)
   }
   const doMask16Init = isOpt && hasMask16
   if (doMask16Init) {
     // The allocator restricts XMM masks to instruction results. This table
     // tracks the additional restrictions imposed by the operations below.
-    xmmMask16 = try Vec<u8>.zeroed(alloc, valueCount)
-    valNoXmmMask16 = try Vec<u8>.zeroed(alloc, valueCount)
+    plan.xmmMask16 = try Vec<u8>.zeroed(alloc, valueCount)
+    st.valNoXmmMask16 = try Vec<u8>.zeroed(alloc, valueCount)
   }
 
   // Record SysV ABI caller-saved GP preference hints (`rdi=7, rsi=6, r8=8, r9=9`) for incoming
   // scalar arguments so arguments that fit in caller-saved GPRs home in place with zero moves.
   const incomingArgs = function.arguments.asSlice()
-  var nativeInCaller = Vec<u8>.new(alloc)
   if (incomingArgs.len > 0usize) {
-    nativeInCaller = try Vec<u8>.zeroed(alloc, valueCount)
+    st.nativeInCaller = try Vec<u8>.zeroed(alloc, valueCount)
   }
-  const prefMut = prefCallerReg.asMutSlice()
-  const nativeInMut = nativeInCaller.asMutSlice()
+  const prefMut = st.prefCallerReg.asMutSlice()
+  const nativeInMut = st.nativeInCaller.asMutSlice()
   var inGpIdx = 0usize
   var inFpIdx = 0usize
   var hasStackIncomingArgs = false
@@ -2486,53 +2540,36 @@ pub fn buildOrderAndIntervals(
   var soleCall = ~0usize
   var usesFrameAddress = false
   var hasReturnsTwice = false
-  var returnsTwicePoints = Vec<usize>.new(alloc)
   var reservedCalleeMask: u64 = 0
   const calleeBits: u64 = (1u64 << 3) | (1u64 << 12) | (1u64 << 13) | (1u64 << 14) | (1u64 << 15)
-  var clobberGpPoints = Vec<usize>.new(alloc)
-  var hardClobberGpPoints = Vec<usize>.new(alloc)
-  var clobberRdxPoints = Vec<usize>.new(alloc)
-  var nonCallClobRdxPoints = Vec<usize>.new(alloc)
-  var hardClobberRdxPoints = Vec<usize>.new(alloc)
-  var bmi2MulxPts = Vec<usize>.new(alloc)
-  var bmi2MulxOps = Vec<usize>.new(alloc)
-  var bmi2MulxHis = Vec<usize>.new(alloc)
-  var clobberRcxPoints = Vec<usize>.new(alloc)
-  var nonCallClobRcxPoints = Vec<usize>.new(alloc)
-  var hardClobberRcxPoints = Vec<usize>.new(alloc)
-  var varShiftPts = Vec<usize>.new(alloc)
-  var varShiftInsts = Vec<usize>.new(alloc)
-  var blkVarShiftCount = Vec<u8>.new(alloc)
-  if (isOpt) { blkVarShiftCount = try Vec<u8>.zeroed(alloc, blockCount) }
-  var coldCalls = Vec<ColdCall>.new(alloc)
-  var gpCalls = Vec<CallSite>.new(alloc)
-  var safeCallEndGpPoints = Vec<usize>.new(alloc)
-  var clobberXmmPoints = Vec<usize>.new(alloc)
-  var clobberXmm23Points = Vec<usize>.new(alloc)
-  var phiPeer = Vec<usize>.new(alloc)
+  if (isOpt) { st.blkVarShiftCount = try Vec<u8>.zeroed(alloc, blockCount) }
   if (isOpt && blockCount > 1usize) {
-    try fillMaxUsize(&mut phiPeer, valueCount)
+    try fillMaxUsize(&mut st.phiPeer, valueCount)
   }
-  const phiPeerMut = phiPeer.asMutSlice()
+  const phiPeerMut = st.phiPeer.asMutSlice()
   // In a short branchy function, preserving live values at conditional
   // calls can leave the common path free of callee saves. Bound the number
   // of sites so that computing the per-call save masks stays linear.
-  const considerLocalSaves = (level == OptLevel.O3 || (level == OptLevel.O2 && predStart.len() > blockCount)) && loopsHeader.len == 0 && switchCount == 0
+  const considerLocalSaves = (level == OptLevel.O3 || (level == OptLevel.O2 && st.predStart.len() > blockCount)) && loopsHeader.len == 0 && switchCount == 0
     && hasBranch && blockCount >= 4 && blockCount <= 64
   var allowColdCallSave = isOpt && (loopsHeader.len != 0 || considerLocalSaves)
 
   // Walk every block in emission RPO order to populate live ranges, use counts, SlotAddress/Offset
   // chains, clobber points, and special frame needs.
-  const slotIvMut = slotIv.asMutSlice()
-  const slotUsedMut = slotUsed.asMutSlice()
-  const slotIdxMut = valSlotIdx.asMutSlice()
-  const slotDispMut = valSlotDisp.asMutSlice()
-  const valDefPtMut = valDefPt.asMutSlice()
-  const valDefBlockMut = valDefBlock.asMutSlice()
-  const blkVarShiftMut = blkVarShiftCount.asMutSlice()
-  const noRegMut = valNoReg.asMutSlice()
-  const noXmmMut = valNoXmm.asMutSlice()
-  const noM16Mut = valNoXmmMask16.asMutSlice()
+  const slotIvMut = st.slotIv.asMutSlice()
+  const slotUsedMut = st.slotUsed.asMutSlice()
+  const slotIdxMut = st.valSlotIdx.asMutSlice()
+  const slotDispMut = st.valSlotDisp.asMutSlice()
+  var notes = Notes {
+    .instructions = instsPool, .operands = opPool,
+    .intervals = st.valIv.asMutSlice(), .uses = plan.valueUses.asMutSlice(), .weights = st.valWeights.asMutSlice(),
+    .defPoints = st.valDefPt.asMutSlice(), .defBlocks = plan.valueDefBlock.asMutSlice(),
+    .live = st.liveValues.asMutSlice()
+  }
+  const blkVarShiftMut = st.blkVarShiftCount.asMutSlice()
+  const noRegMut = st.valNoReg.asMutSlice()
+  const noXmmMut = st.valNoXmm.asMutSlice()
+  const noM16Mut = st.valNoXmmMask16.asMutSlice()
   const hasSlots = slotCount > 0usize
   const noVal = ~0u64
   // Marked slots also stay live at every use of an address derived from
@@ -2562,7 +2599,7 @@ pub fn buildOrderAndIntervals(
     } else if (blkDepth != 0) {
       blkWeight = 16
     }
-    if (!blockWeights.isEmpty()) { blockWeights.asMutSlice()[b] = blkWeight }
+    if (!st.blockWeights.isEmpty()) { st.blockWeights.asMutSlice()[b] = blkWeight }
     const paramWeight: u64 = blkWeight * 2
     const params = blk.parameters.asSlice()
     var p = 0usize
@@ -2571,10 +2608,10 @@ pub fn buildOrderAndIntervals(
       if (pv != noVal) {
         const pIdx = @cast<usize>(pv)
         if (pIdx < valueCount) {
-          if (collectLive) { live[pIdx].defBlock = b }
-          if (entryPt < valIvMut[pIdx].start) { valIvMut[pIdx].start = entryPt }
-          if (entryPt > valIvMut[pIdx].end) { valIvMut[pIdx].end = entryPt }
-          valWeightsMut[pIdx] = valWeightsMut[pIdx] + paramWeight
+          if (collectLive) { notes.live[pIdx].defBlock = b }
+          if (entryPt < notes.intervals[pIdx].start) { notes.intervals[pIdx].start = entryPt }
+          if (entryPt > notes.intervals[pIdx].end) { notes.intervals[pIdx].end = entryPt }
+          notes.weights[pIdx] = notes.weights[pIdx] + paramWeight
         }
         if (isOpt && params.len >= 2 && !hasMidBodyRspAdjust) {
           const pk = valsPool[pIdx].kind
@@ -2593,51 +2630,19 @@ pub fn buildOrderAndIntervals(
       p = p + 1usize
     }
     const insts = blk.instructions.asSlice()
+    _ = try noteInstructions(&mut notes, &mut st.liveUses, insts, entryPt + 1, b, blkWeight)
     var seen: u32 = 0
     var i = 0usize
     while (i < insts.len) {
       const pt = entryPt + i * 2 + 1usize
-      const defPt = pt + 1usize
       const instId = insts[i]
       const inst = &instsPool[instId]
       if (!inst.removed) {
-        // Record result definitions at `defPt = usePt + 1` so dying operands do not overlap.
         const rc = inst.resultCount()
-        if (inst.result != noVal) {
-          var rOff = 0usize
-          while (rOff < rc) {
-            const rvIdx = @cast<usize>(inst.result + @cast<u64>(rOff))
-            if (rvIdx < valueCount) {
-              if (defPt < valIvMut[rvIdx].start) { valIvMut[rvIdx].start = defPt }
-              if (defPt > valIvMut[rvIdx].end) { valIvMut[rvIdx].end = defPt }
-              valWeightsMut[rvIdx] = valWeightsMut[rvIdx] + blkWeight
-              valDefPtMut[rvIdx] = defPt
-              valDefBlockMut[rvIdx] = b
-              if (collectLive) { live[rvIdx].defBlock = b }
-            }
-            rOff = rOff + 1usize
-          }
-        }
-        // Record operand uses at `pt = usePt`.
         const opStart = inst.operandStart
-        const opEnd = opStart + inst.operandCount
         const emptyOps: &[u64] = {}
-        const ops = (inst.operandCount == 0usize) ? (emptyOps) : (opPool[opStart..opEnd])
+        const ops = (inst.operandCount == 0usize) ? (emptyOps) : (opPool[opStart..opStart + inst.operandCount])
         var opIdx = 0usize
-        while (opIdx < ops.len) {
-          const ov = ops[opIdx]
-          if (ov != noVal) {
-            const oIdx = @cast<usize>(ov)
-            if (oIdx < valueCount) {
-              if (collectLive && live[oIdx].defBlock != b) { try noteLiveUse(live, &mut liveUses, ov, b) }
-              if (pt < valIvMut[oIdx].start) { valIvMut[oIdx].start = pt }
-              if (pt > valIvMut[oIdx].end) { valIvMut[oIdx].end = pt }
-              valUsesMut[oIdx] = valUsesMut[oIdx] + 1usize
-              valWeightsMut[oIdx] = valWeightsMut[oIdx] + blkWeight
-            }
-          }
-          opIdx = opIdx + 1usize
-        }
         var hasSpecialEffects = false
         var isCallOpClob = false
         var supXmmVec = false
@@ -2692,9 +2697,9 @@ pub fn buildOrderAndIntervals(
           // spills on every iteration. Allow saving hot registers locally
           // on that arm, subject to the same call safety checks.
           var isColdSafeCall = allowColdCallSave && blkDepth == 0 && isSafeCall
-          if (allowColdCallSave && blkDepth != 0 && isSafeCall && predStart.len() > b + 1
-            && predStart.asSlice()[b + 1] == predStart.asSlice()[b] + 1) {
-            const pred = predList.asSlice()[predStart.asSlice()[b]]
+          if (allowColdCallSave && blkDepth != 0 && isSafeCall && st.predStart.len() > b + 1
+            && st.predStart.asSlice()[b + 1] == st.predStart.asSlice()[b] + 1) {
+            const pred = st.predList.asSlice()[st.predStart.asSlice()[b]]
             const parent = &blocksPool[pred]
             isColdSafeCall = parent.exit == BlockExit.Branch && parent.parameters.len() > 6 && inLoop[pred] == blkDepth
           }
@@ -2703,15 +2708,15 @@ pub fn buildOrderAndIntervals(
           // instead of spilling them throughout the loop. The call may return.
           if (allowColdCallSave && blkDepth != 0 && isSafeCall && ops.len == 0
             && inst.result == noVal && !inst.operation.isReturnsTwice()
-            && blk.exit == BlockExit.Jump && predStart.len() > b + 1) {
+            && blk.exit == BlockExit.Jump && st.predStart.len() > b + 1) {
             const edges = blk.edges.asSlice()
             const args = edges[0].arguments.asSlice()
-            const lo = predStart.asSlice()[b]
-            const hi = predStart.asSlice()[b + 1]
+            const lo = st.predStart.asSlice()[b]
+            const hi = st.predStart.asSlice()[b + 1]
             if (args.len == 1 && function.isBits(args[0]) && lo < hi && hi - lo <= 2) {
               isColdSafeCall = true
               for (var pIdx = lo; pIdx < hi; pIdx++) {
-                const pred = predList.asSlice()[pIdx]
+                const pred = st.predList.asSlice()[pIdx]
                 if (blocksPool[pred].exit != BlockExit.Branch) {
                   isColdSafeCall = false
                   break
@@ -2720,27 +2725,35 @@ pub fn buildOrderAndIntervals(
             }
           }
           if (clobCallerGp) {
-            try clobberGpPoints.push(pt)
+            if (st.clobberGpPoints.isEmpty()) {
+              // Most calls are in all of these.
+              const calls = insts.len - i < 32 ? insts.len - i : 32
+              try st.clobberGpPoints.reserve(calls)
+              try st.safeCallEndGpPoints.reserve(calls)
+              try st.clobberRdxPoints.reserve(calls)
+              try st.clobberRcxPoints.reserve(calls)
+            }
+            try st.clobberGpPoints.push(pt)
             if (isSafeCall) {
-              try safeCallEndGpPoints.push(pt)
+              try st.safeCallEndGpPoints.push(pt)
               recordCallGpHintsRef(function, inst, ops, valsPool, prefMut)
             }
             if (isOpt) {
-              try gpCalls.push(CallSite { .instId = instId, .pt = pt, .weight = isSafeCall ? blkWeight : U64_MAX })
+              try st.gpCalls.push(CallSite { .instId = instId, .pt = pt, .weight = isSafeCall ? blkWeight : U64_MAX })
             }
             if (isColdSafeCall) {
-              try coldCalls.push(ColdCall { .instId = instId, .pt = pt })
+              try st.coldCalls.push(ColdCall { .instId = instId, .pt = pt })
             } else if (allowColdCallSave) {
-              try hardClobberGpPoints.push(pt)
+              try st.hardClobberGpPoints.push(pt)
             }
           }
           if (clobCallerGp || (hasSpecialEffects && instClobbersRdxRef(function, inst, ops, valsPool, features))) {
-            try clobberRdxPoints.push(pt)
+            try st.clobberRdxPoints.push(pt)
             if (isOpt && !isCallOpClob) {
-              try nonCallClobRdxPoints.push(pt)
+              try st.nonCallClobRdxPoints.push(pt)
             }
             if (allowColdCallSave && !isColdSafeCall) {
-              try hardClobberRdxPoints.push(pt)
+              try st.hardClobberRdxPoints.push(pt)
             }
             if (!inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits == 64 && inst.result != noVal) {
               if let Operation.Binary { operation } = inst.operation {
@@ -2755,9 +2768,9 @@ pub fn buildOrderAndIntervals(
                       if (prefMut[mIdx] == 255) {
                         prefMut[mIdx] = 2
                       }
-                      try bmi2MulxPts.push(pt)
-                      try bmi2MulxOps.push(mIdx)
-                      try bmi2MulxHis.push(hiIdx)
+                      try st.bmi2MulxPts.push(pt)
+                      try st.bmi2MulxOps.push(mIdx)
+                      try st.bmi2MulxHis.push(hiIdx)
                     }
                   }
                 } else if (operation == Binary.UMulHi || operation == Binary.SMulHi) {
@@ -2770,12 +2783,12 @@ pub fn buildOrderAndIntervals(
             }
           }
           if (clobCallerGp || (hasSpecialEffects && instClobbersRcxRef(function, inst, ops, valsPool, constsPool, features))) {
-            try clobberRcxPoints.push(pt)
+            try st.clobberRcxPoints.push(pt)
             if (isOpt && !isCallOpClob) {
-              try nonCallClobRcxPoints.push(pt)
+              try st.nonCallClobRcxPoints.push(pt)
             }
             if (allowColdCallSave && !isColdSafeCall) {
-              try hardClobberRcxPoints.push(pt)
+              try st.hardClobberRcxPoints.push(pt)
             }
             if (!clobCallerGp && !inst.kind.isVector() && (inst.kind.bits == 32 || inst.kind.bits == 64) && ops.len >= 2) {
               const op1Const = ops[1] != noVal && valsPool[@cast<usize>(ops[1])].definition == Definition.Const
@@ -2786,8 +2799,8 @@ pub fn buildOrderAndIntervals(
                 _ => false,
               }
               if (isVarClOp) {
-                try varShiftPts.push(pt)
-                try varShiftInsts.push(instId)
+                try st.varShiftPts.push(pt)
+                try st.varShiftInsts.push(instId)
                 if (isOpt && blkVarShiftMut[b] < 255) {
                   blkVarShiftMut[b] = blkVarShiftMut[b] + 1
                 }
@@ -2802,10 +2815,10 @@ pub fn buildOrderAndIntervals(
           }
           if (isCallOpClob && inst.operation.isReturnsTwice()) {
             hasReturnsTwice = true
-            try returnsTwicePoints.push(pt)
+            try st.returnsTwicePoints.push(pt)
           }
           if (isOpt && hasSpecialEffects && hasFloatOrVec && instClobbersXmm23Ref(function, features, inst, ops, valsPool, constsPool, instsPool)) {
-            try clobberXmm23Points.push(pt)
+            try st.clobberXmm23Points.push(pt)
           }
           if (doMask16Init && !instSupportsXmmMask16Ref(inst, ops, valsPool)) {
             if (inst.result != noVal && isMask16Kind(inst.kind)) {
@@ -2999,7 +3012,7 @@ pub fn buildOrderAndIntervals(
           },
           Operation.VaStart => {
             hasVaStart = true
-            if (hasFloatOrVec) { try clobberXmmPoints.push(pt) }
+            if (hasFloatOrVec) { try st.clobberXmmPoints.push(pt) }
           },
           Operation.FrameAddress => {
             usesFrameAddress = true
@@ -3047,7 +3060,7 @@ pub fn buildOrderAndIntervals(
           },
           Operation.InlineAsm { index, .. } => {
             hasInlineAsm = true
-            if (hasFloatOrVec) { try clobberXmmPoints.push(pt) }
+            if (hasFloatOrVec) { try st.clobberXmmPoints.push(pt) }
             const inlineAsm: &InlineAsm = function.asmAt(index)
             const clob = x86_asm.parseClobberMask(inlineAsm.clobbers.asBytes())
             reservedCalleeMask = reservedCalleeMask | (clob & calleeBits)
@@ -3097,7 +3110,7 @@ pub fn buildOrderAndIntervals(
               plan.outgoingArea = bytes
             }
           }
-          if (hasFloatOrVec) { try clobberXmmPoints.push(pt) }
+          if (hasFloatOrVec) { try st.clobberXmmPoints.push(pt) }
         }
         if ((isOpt || (blockCount == 1 && !hasCall)) && hasSpecialEffects && !hasMidBodyRspAdjust
           && instMayAdjustRspRef(function, inst, ops, valsPool, instsPool, supXmmVec, supGprMask, features)) {
@@ -3106,96 +3119,32 @@ pub fn buildOrderAndIntervals(
       }
       i = i + 1usize
     }
-    blockOps.asMutSlice()[b] = seen
+    plan.blockOps.asMutSlice()[b] = seen
     // Block exit values & outgoing edge arguments.
     const exitPt = bExit[b]
     var exitClobbersGp = false
     var exitClobbersRdx = false
     var exitClobbersRcx = false
-    if (blk.value != noVal) {
-      const vi = @cast<usize>(blk.value)
+    const exits: [4]u64 = { blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue }
+    for (var k = 0usize; k < 4; k++) {
+      if (exits[k] == noVal) { continue }
+      const vi = @cast<usize>(exits[k])
       if (vi < valueCount) {
-        if (collectLive) { try noteLiveUse(live, &mut liveUses, blk.value, b) }
-        if (exitPt < valIvMut[vi].start) { valIvMut[vi].start = exitPt }
-        if (exitPt > valIvMut[vi].end) { valIvMut[vi].end = exitPt }
-        valUsesMut[vi] = valUsesMut[vi] + 1usize
-        valWeightsMut[vi] = valWeightsMut[vi] + blkWeight
+        if (collectLive) { try noteLiveUse(notes.live, &mut st.liveUses, exits[k], b) }
+        if (exitPt < notes.intervals[vi].start) { notes.intervals[vi].start = exitPt }
+        if (exitPt > notes.intervals[vi].end) { notes.intervals[vi].end = exitPt }
+        notes.uses[vi] = notes.uses[vi] + 1usize
+        notes.weights[vi] = notes.weights[vi] + blkWeight
       }
       if (hasVec) {
         const vk = valsPool[vi].kind
-        if (vk.isVector() && vk.storeSize() != 16 && !isPairOfSingles(vk)) {
+        if (vk.isVector() && (k >= 2 || vk.storeSize() != 16 && !isPairOfSingles(vk))) {
           if (vi < noXmmMut.len) { noXmmMut[vi] = 1 }
         }
         if (isGprMaskKind(vk)) {
           if (vi < noRegMut.len) { noRegMut[vi] = 1 }
         }
         if (isMask16Kind(vk)) {
-          if (vi < noM16Mut.len) { noM16Mut[vi] = 1 }
-        }
-      }
-    }
-    if (blk.secondValue != noVal) {
-      const vi = @cast<usize>(blk.secondValue)
-      if (vi < valueCount) {
-        if (collectLive) { try noteLiveUse(live, &mut liveUses, blk.secondValue, b) }
-        if (exitPt < valIvMut[vi].start) { valIvMut[vi].start = exitPt }
-        if (exitPt > valIvMut[vi].end) { valIvMut[vi].end = exitPt }
-        valUsesMut[vi] = valUsesMut[vi] + 1usize
-        valWeightsMut[vi] = valWeightsMut[vi] + blkWeight
-      }
-      if (hasVec) {
-        const vk2 = valsPool[vi].kind
-        if (vk2.isVector() && vk2.storeSize() != 16 && !isPairOfSingles(vk2)) {
-          if (vi < noXmmMut.len) { noXmmMut[vi] = 1 }
-        }
-        if (isGprMaskKind(vk2)) {
-          if (vi < noRegMut.len) { noRegMut[vi] = 1 }
-        }
-        if (isMask16Kind(vk2)) {
-          if (vi < noM16Mut.len) { noM16Mut[vi] = 1 }
-        }
-      }
-    }
-    if (blk.thirdValue != noVal) {
-      const vi = @cast<usize>(blk.thirdValue)
-      if (vi < valueCount) {
-        if (collectLive) { try noteLiveUse(live, &mut liveUses, blk.thirdValue, b) }
-        if (exitPt < valIvMut[vi].start) { valIvMut[vi].start = exitPt }
-        if (exitPt > valIvMut[vi].end) { valIvMut[vi].end = exitPt }
-        valUsesMut[vi] = valUsesMut[vi] + 1usize
-        valWeightsMut[vi] = valWeightsMut[vi] + blkWeight
-      }
-      if (hasVec) {
-        const vk3 = valsPool[vi].kind
-        if (vk3.isVector()) {
-          if (vi < noXmmMut.len) { noXmmMut[vi] = 1 }
-        }
-        if (isGprMaskKind(vk3)) {
-          if (vi < noRegMut.len) { noRegMut[vi] = 1 }
-        }
-        if (isMask16Kind(vk3)) {
-          if (vi < noM16Mut.len) { noM16Mut[vi] = 1 }
-        }
-      }
-    }
-    if (blk.fourthValue != noVal) {
-      const vi = @cast<usize>(blk.fourthValue)
-      if (vi < valueCount) {
-        if (collectLive) { try noteLiveUse(live, &mut liveUses, blk.fourthValue, b) }
-        if (exitPt < valIvMut[vi].start) { valIvMut[vi].start = exitPt }
-        if (exitPt > valIvMut[vi].end) { valIvMut[vi].end = exitPt }
-        valUsesMut[vi] = valUsesMut[vi] + 1usize
-        valWeightsMut[vi] = valWeightsMut[vi] + blkWeight
-      }
-      if (hasVec) {
-        const vk4 = valsPool[vi].kind
-        if (vk4.isVector()) {
-          if (vi < noXmmMut.len) { noXmmMut[vi] = 1 }
-        }
-        if (isGprMaskKind(vk4)) {
-          if (vi < noRegMut.len) { noRegMut[vi] = 1 }
-        }
-        if (isMask16Kind(vk4)) {
           if (vi < noM16Mut.len) { noM16Mut[vi] = 1 }
         }
       }
@@ -3217,12 +3166,12 @@ pub fn buildOrderAndIntervals(
         if (argVal != noVal) {
           const aIdxM = @cast<usize>(argVal)
           if (aIdxM < valueCount) {
-            if (collectLive) { try noteLiveUse(live, &mut liveUses, argVal, b) }
+            if (collectLive) { try noteLiveUse(notes.live, &mut st.liveUses, argVal, b) }
             if (hasSlots && slotRootMut[aIdxM] != ~0usize) { slotIvMut[slotRootMut[aIdxM]].unmarked = true }
-            if (exitPt < valIvMut[aIdxM].start) { valIvMut[aIdxM].start = exitPt }
-            if (exitPt > valIvMut[aIdxM].end) { valIvMut[aIdxM].end = exitPt }
-            valUsesMut[aIdxM] = valUsesMut[aIdxM] + 1usize
-            valWeightsMut[aIdxM] = valWeightsMut[aIdxM] + passWeight
+            if (exitPt < notes.intervals[aIdxM].start) { notes.intervals[aIdxM].start = exitPt }
+            if (exitPt > notes.intervals[aIdxM].end) { notes.intervals[aIdxM].end = exitPt }
+            notes.uses[aIdxM] = notes.uses[aIdxM] + 1usize
+            notes.weights[aIdxM] = notes.weights[aIdxM] + passWeight
             if (valsPool[aIdxM].definition != Definition.Const) {
               if (aIdxM < noM16Mut.len) { noM16Mut[aIdxM] = 1 }
               if (hasVec) {
@@ -3238,7 +3187,7 @@ pub fn buildOrderAndIntervals(
           const paramVal = targetParams[a]
           const pIdx = @cast<usize>(paramVal)
           if (pIdx < valueCount) {
-            valWeightsMut[pIdx] = valWeightsMut[pIdx] + passWeight
+            notes.weights[pIdx] = notes.weights[pIdx] + passWeight
             if (pIdx < noM16Mut.len) { noM16Mut[pIdx] = 1 }
           }
           if (phiPeerMut.len > 0usize && argVal != noVal && valsPool[@cast<usize>(argVal)].definition != Definition.Const) {
@@ -3264,19 +3213,19 @@ pub fn buildOrderAndIntervals(
       e = e + 1usize
     }
     if (exitClobbersGp) {
-      if (isOpt) { try gpCalls.push(CallSite { .instId = USIZE_MAX, .pt = exitPt, .weight = U64_MAX }) }
-      try clobberGpPoints.push(exitPt)
-      if (allowColdCallSave) { try hardClobberGpPoints.push(exitPt) }
+      if (isOpt) { try st.gpCalls.push(CallSite { .instId = USIZE_MAX, .pt = exitPt, .weight = U64_MAX }) }
+      try st.clobberGpPoints.push(exitPt)
+      if (allowColdCallSave) { try st.hardClobberGpPoints.push(exitPt) }
     }
     if (exitClobbersRdx) {
-      try clobberRdxPoints.push(exitPt)
-      if (isOpt) { try nonCallClobRdxPoints.push(exitPt) }
-      if (allowColdCallSave) { try hardClobberRdxPoints.push(exitPt) }
+      try st.clobberRdxPoints.push(exitPt)
+      if (isOpt) { try st.nonCallClobRdxPoints.push(exitPt) }
+      if (allowColdCallSave) { try st.hardClobberRdxPoints.push(exitPt) }
     }
     if (exitClobbersRcx) {
-      try clobberRcxPoints.push(exitPt)
-      if (isOpt) { try nonCallClobRcxPoints.push(exitPt) }
-      if (allowColdCallSave) { try hardClobberRcxPoints.push(exitPt) }
+      try st.clobberRcxPoints.push(exitPt)
+      if (isOpt) { try st.nonCallClobRcxPoints.push(exitPt) }
+      if (allowColdCallSave) { try st.hardClobberRcxPoints.push(exitPt) }
     }
     rpoIdx = rpoIdx + 1usize
   }
@@ -3284,34 +3233,29 @@ pub fn buildOrderAndIntervals(
   // At O0 the only address folds consume an Offset or Index in a Load
   // or Store. Keep the zero kind table and omit its payloads if impossible.
   if (isOpt || (hasMemory && hasAddress)) {
-    if (!isOpt && hasTrunc) { fusedTrunc = try Vec<u8>.zeroed(alloc, valueCount) }
-    try fillMaxU64(&mut foldedAddrBase, valueCount)
-    try fillMaxU64(&mut foldedAddrIndex, valueCount)
-    try fillOneU8(&mut foldedAddrScale, valueCount)
-    foldedAddrDisp = try Vec<i32>.zeroed(alloc, valueCount)
+    if (!isOpt && hasTrunc) { plan.fusedTrunc = try Vec<u8>.zeroed(alloc, valueCount) }
+    try fillMaxU64(&mut plan.foldedAddrBase, valueCount)
+    try fillMaxU64(&mut plan.foldedAddrIndex, valueCount)
+    try fillOneU8(&mut plan.foldedAddrScale, valueCount)
+    plan.foldedAddrDisp = try Vec<i32>.zeroed(alloc, valueCount)
   }
 
   // Commit Stage 1 results into `plan` and `st`.
   plan.usesYmm = usesYmm
-  plan.blockOrder = rpoOrder
-  plan.isTrueLoopHeader = isTrueLoopHeader
-  plan.valueSizes = valSizes
-  plan.valueUses = valUses
-  plan.valueDefBlock = valDefBlock
   plan.hasVaStart = hasVaStart
   if (!hasMidBodyRspAdjust && !hasStackIncomingArgs && !usesFrameAddress && !hasReturnsTwice) {
     plan.soleCall = soleCall
   }
   // At O2 limit local saves to calls on a conditional arm that rejoins
   // the function. Avoid pushing save/restore pairs into the common path.
-  if (considerLocalSaves && level == OptLevel.O2 && coldCalls.len() <= 3) {
-    for (var i = 0usize; i < coldCalls.len(); i++) {
-      const arm = instsPool[coldCalls.asSlice()[i].instId].block
-      const lo = predStart.asSlice()[arm]
-      if (blocksPool[arm].exit != BlockExit.Jump || predStart.asSlice()[arm + 1] != lo + 1
-        || blocksPool[predList.asSlice()[lo]].exit != BlockExit.Branch) {
+  if (considerLocalSaves && level == OptLevel.O2 && st.coldCalls.len() <= 3) {
+    for (var i = 0usize; i < st.coldCalls.len(); i++) {
+      const arm = instsPool[st.coldCalls.asSlice()[i].instId].block
+      const lo = st.predStart.asSlice()[arm]
+      if (blocksPool[arm].exit != BlockExit.Jump || st.predStart.asSlice()[arm + 1] != lo + 1
+        || blocksPool[st.predList.asSlice()[lo]].exit != BlockExit.Branch) {
         allowColdCallSave = false
-        coldCalls.clear()
+        st.coldCalls.clear()
         break
       }
     }
@@ -3319,101 +3263,22 @@ pub fn buildOrderAndIntervals(
   // Stay with the ordinary allocation if entry calls are unavoidable, or
   // a call needs special stack handling. No call may be silently dropped
   // from the hard-clobber set for a function using local saves.
-  if (considerLocalSaves && (coldCalls.len() == 0 || coldCalls.len() > 3
-    || coldCalls.asSlice()[0].pt <= bExit[0] || hasReturnsTwice || hasInlineAsm || hasVaStart
+  if (considerLocalSaves && (st.coldCalls.len() == 0 || st.coldCalls.len() > 3
+    || st.coldCalls.asSlice()[0].pt <= bExit[0] || hasReturnsTwice || hasInlineAsm || hasVaStart
     || hasDynamicSlot || hasMidBodyRspAdjust || hasStackIncomingArgs || usesFrameAddress)) {
     allowColdCallSave = false
-    coldCalls.clear()
+    st.coldCalls.clear()
   }
   plan.hasDynamicSlot = hasDynamicSlot
   plan.hasInlineAsm = hasInlineAsm
-  plan.fusedLoadBytes = fusedLoadBytes
-  plan.fusedCallStores = fusedCallStores
-  plan.fusedBranchCond = fusedBranchCond
-  plan.fusedSelectCond = fusedSelectCond
-  plan.foldedMemLoad = foldedMemLoad
-  plan.foldedRmwVal = foldedRmwVal
-  plan.fusedNot = fusedNot
-  plan.fusedTrunc = fusedTrunc
-  plan.zextAlias = zextAlias
-  plan.xmmMask16 = xmmMask16
-  plan.foldedAddrKind = foldedAddrKind
-  plan.foldedAddrBase = foldedAddrBase
-  plan.foldedAddrIndex = foldedAddrIndex
-  plan.foldedAddrScale = foldedAddrScale
-  plan.foldedAddrDisp = foldedAddrDisp
 
-  st.visited = visited
-  st.rpoRank = rpoRank
-  st.preDeferRank = preDeferRank
-  st.isDeferredBlock = isDeferredBlock
-  st.predStart = predStart
-  st.predList = predList
-  st.liveValues = liveValues
-  st.liveUses = liveUses
-  st.anyDeferred = anyDeferred
-  st.switchCount = switchCount
-  st.blockStart = blockStart
-  st.blockExit = blockExit
-  st.coldBlocks = coldBlocks
-  st.totalPoints = totalPoints
-  st.loopsByHeader = loopsByHeader
-  st.loopsByLatch = loopsByLatch
-  st.minHeader = minHeader
-  st.maxLatch = maxLatch
-  st.layoutLoopsByHeader = layoutLoopsByHeader
-  st.layoutLoopsByLatch = layoutLoopsByLatch
-  st.layoutMinHeader = layoutMinHeader
-  st.layoutMaxLatch = layoutMaxLatch
-  st.inLoopBlock = inLoopBlock
-  st.blockWeights = blockWeights
-  plan.blockOps = blockOps
-  st.slotIv = slotIv
-  st.slotUsed = slotUsed
-  st.valIv = valIv
-  st.valWeights = valWeights
-  st.valNoReg = valNoReg
-  st.valNoXmm = valNoXmm
-  st.valSlotIdx = valSlotIdx
-  st.valSlotDisp = valSlotDisp
-  st.valDefPt = valDefPt
-  st.prefCallerReg = prefCallerReg
-  st.fusedLoadSlot = fusedLoadSlot
-  st.fusedLoadDisp = fusedLoadDisp
-  st.zextAliasSrc = zextAliasSrc
-  st.valNoXmmMask16 = valNoXmmMask16
-  st.nativeInCaller = nativeInCaller
-  st.hasFloatOrVec = hasFloatOrVec
-  st.hasVec = hasVec
-  st.hasMask16 = hasMask16
   st.hasStackIncomingArgs = hasStackIncomingArgs
   st.hasMidBodyRspAdjust = hasMidBodyRspAdjust
   st.hasCall = hasCall
   st.hasReturningCall = hasReturningCall
   st.usesFrameAddress = usesFrameAddress
   st.hasReturnsTwice = hasReturnsTwice
-  st.returnsTwicePoints = returnsTwicePoints
   st.reservedCalleeMask = reservedCalleeMask
-  st.clobberGpPoints = clobberGpPoints
-  st.hardClobberGpPoints = hardClobberGpPoints
-  st.clobberRdxPoints = clobberRdxPoints
-  st.nonCallClobRdxPoints = nonCallClobRdxPoints
-  st.hardClobberRdxPoints = hardClobberRdxPoints
-  st.bmi2MulxPts = bmi2MulxPts
-  st.bmi2MulxOps = bmi2MulxOps
-  st.bmi2MulxHis = bmi2MulxHis
-  st.clobberRcxPoints = clobberRcxPoints
-  st.nonCallClobRcxPoints = nonCallClobRcxPoints
-  st.hardClobberRcxPoints = hardClobberRcxPoints
-  st.varShiftPts = varShiftPts
-  st.varShiftInsts = varShiftInsts
-  st.blkVarShiftCount = blkVarShiftCount
-  st.coldCalls = coldCalls
-  st.gpCalls = gpCalls
-  st.safeCallEndGpPoints = safeCallEndGpPoints
-  st.clobberXmmPoints = clobberXmmPoints
-  st.clobberXmm23Points = clobberXmm23Points
-  st.phiPeer = phiPeer
   st.allowColdCallSave = allowColdCallSave
   return .Ok(true)
 }

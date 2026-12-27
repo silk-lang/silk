@@ -35,7 +35,8 @@ import c.int128 { I128, U128 }
 import c.layout as Layout
 import c.literal as Lit { FloatSuffix, IntLiteralType, Keyword, WideBitIntLiteral }
 import c.loc as Loc { Loc as SourceLoc }
-import c.macro_table { ChunkPool, PpToken }
+import c.macro_table { ChunkPool, exactCopy, PpToken }
+import c.lend { Lend, lentCopy }
 import c.pragma_state { PragmaDiagKind, PragmaPlacement, PragmaState, StdcDecRoundMode, StdcSwitch, Visibility }
 import c.predefs { PpFeatureFlags }
 import c.scope as Scope {
@@ -55,6 +56,7 @@ import c.token_stream as TS {
   BodyRange,
   CToken,
   CTokenKind,
+  StreamCheckpoint,
   StreamPosition,
   StreamDiag,
   StreamDiagKind,
@@ -175,6 +177,29 @@ pub owned struct CachedChunkUnitData {
   pub constexprVals: Vec<u32>,
 }
 
+impl Lend for CachedChunkUnitData {
+  unsafe fn lend(self: &mut Self) {
+    self.exprs.giveUp()
+    self.callArgs.giveUp()
+    self.inits.giveUp()
+    self.initItems.giveUp()
+    self.decls.giveUp()
+    self.bodies.giveUp()
+    self.stringBytes.giveUp()
+    self.alignasNames.giveUp()
+    self.alignasVals.giveUp()
+    self.constexprNames.giveUp()
+    self.constexprVals.giveUp()
+  }
+}
+
+/// Someone who wants to know when a unit has read all declarations that other units can have too.
+pub struct Listener {
+  pub context: *void,
+  /// It may put another session in the place of this one, which has all of its types and constants so far (`DeclSession.view`).
+  pub run: *fn(*void, &mut DeclSession) -> Result<bool, AllocError>,
+}
+
 /// Session-wide shared declaration state for §4.3 caching across units and `--replay` steps.
 pub owned struct DeclSession {
   _alloc: AllocRef,
@@ -187,8 +212,13 @@ pub owned struct DeclSession {
   sharedConstVals: usize,
   // `chunkDigest` of the chunks of a `ChunkPool`, or zero.
   chunkDigests: Vec<ContentHash>,
+  // How many declarations the last unit had in its scopes and in its tree. The next one often has as many.
+  lastScopeDecls: usize,
+  lastTypedDecls: usize,
   pub nextTagOrdinal: u32,
   pub features: PpFeatureFlags,
+  /// Hears of it once.
+  pub listener: Option<Listener>,
 }
 
 impl DeclSession {
@@ -202,8 +232,11 @@ impl DeclSession {
       .chunkUnitData = Vec<CachedChunkUnitData>.new(a),
       .sharedConstVals = 0,
       .chunkDigests = Vec<ContentHash>.new(a),
+      .lastScopeDecls = 0,
+      .lastTypedDecls = 0,
       .nextTagOrdinal = 1,
       .features = PpFeatureFlags.defaultFlags(),
+      .listener = .None,
     })
   }
 
@@ -213,6 +246,30 @@ impl DeclSession {
 
   pub fn allocator(self: &Self) -> AllocRef {
     return self._alloc
+  }
+
+  /// What another thread needs to parse the rest of the unit whose first declarations were just read (`lentCopy`),
+  /// or with `withCache`, to parse one from the start.
+  pub unsafe fn view(self: &mut Self, a: AllocRef, withCache: bool) -> Result<DeclSession, AllocError> {
+    var constants = try Vec<ConstVal>.withCapacity(a, self.constVals.len())
+    for (var i: usize = 0; i < self.constVals.len(); i++) {
+      try constants.push(try CE.cloneConstVal(a, self.constVals.at(i)))
+    }
+    return .Ok(DeclSession {
+      ._alloc = a,
+      .types = try self.types.view(a),
+      .constVals = constants,
+      .asmLabels = try lentCopy<ByteBuf>(a, &self.asmLabels),
+      .declCache = withCache ? try self.declCache.view(a) : DeclCacheStore.make(a, true),
+      .chunkUnitData = withCache ? try lentCopy<CachedChunkUnitData>(a, &self.chunkUnitData) : Vec<CachedChunkUnitData>.new(a),
+      .sharedConstVals = 0,
+      .chunkDigests = withCache ? try Vec<ContentHash>.fromSlice(a, self.chunkDigests.asSlice()) : Vec<ContentHash>.new(a),
+      .lastScopeDecls = self.lastScopeDecls,
+      .lastTypedDecls = self.lastTypedDecls,
+      .nextTagOrdinal = self.nextTagOrdinal,
+      .features = self.features,
+      .listener = .None,
+    })
   }
 
   /// Moves the constants that another unit can use to memory of `a`, and drops the others.
@@ -240,6 +297,8 @@ impl DeclSession {
     const id = match stream.currentChunkId(chunkPool) { .Some(id) => id, .None => { return .Ok(.None) } }
     if (chunkPool.isLone(id)) { return .Ok(.None) }
     const at = @cast<usize>(id)
+    // There is no other chunk like it, so its number is enough.
+    if (chunkPool.chunks.asSlice()[at].isOnly && embedPool.runs.isEmpty()) { return .Ok(.Some(ContentHash { .high = 0, .low = @cast<u64>(id) + 1 })) }
     if (at < self.chunkDigests.len()) {
       const known = self.chunkDigests.asSlice()[at]
       if (known.high != 0 || known.low != 0) { return .Ok(.Some(known)) }
@@ -312,8 +371,65 @@ pub owned struct ParseUnitResult {
   pub errorCount: u64,
   pub declChunksReplayed: u64,
   pub declChunksRun: u64,
-  /// Canonical 128-bit digest of final file-scope declarations + pragma state (for `--differential`).
-  pub summaryDigest: ContentHash,
+}
+
+impl ParseUnitResult {
+  /// Canonical 128-bit digest of the final file-scope declarations, tags and pragma state, for `--differential`. It has
+  /// the spellings of names, never the `IdentId` of a session.
+  pub fn summaryDigest(self: &Self, a: AllocRef, idents: &IdentTable) -> Result<ContentHash, AllocError> {
+    var ordXorHi: u64 = 0
+    var ordXorLo: u64 = 0
+    // Identifiers are dense; walk backwards so only the final declaration contributes.
+    var seenOrd = try Vec<u8>.zeroed(a, idents.count())
+    const dLen = self.scope.decls.len()
+    var di2 = dLen
+    while (di2 > 0usize) {
+      di2 = di2 - 1usize
+      const rec = self.scope.decls.asSlice()[di2]
+      if (rec.scopeDepth == 0 && rec.name != Ident.NONE) {
+        if (seenOrd.asSlice()[@cast<usize>(rec.name)] == 0) {
+          seenOrd.asMutSlice()[@cast<usize>(rec.name)] = 1
+          var bs = ContentHash.stream()
+          ContentHash.append(&mut bs, "sum-ord-v1")
+          ContentHash.append(&mut bs, IdentTable.spelling(idents, rec.name))
+          ContentHash.appendWord(&mut bs, rec.declDigest.high, 8)
+          ContentHash.appendWord(&mut bs, rec.declDigest.low, 8)
+          const bh = ContentHash.finish(bs)
+          ordXorHi = (ordXorHi ^ bh.high)
+          ordXorLo = (ordXorLo ^ bh.low)
+        }
+      }
+    }
+    var tagXorHi: u64 = 0
+    var tagXorLo: u64 = 0
+    const tLen = self.scope.tags.len()
+    var ti2 = 0usize
+    while (ti2 < tLen) {
+      const trec = self.scope.tags.asSlice()[ti2]
+      if (trec.scopeDepth == 0 && trec.name != Ident.NONE) {
+        var bs = ContentHash.stream()
+        ContentHash.append(&mut bs, "sum-tag-v1")
+        ContentHash.append(&mut bs, IdentTable.spelling(idents, trec.name))
+        ContentHash.appendByte(&mut bs, ((trec.isComplete) ? (1) : (0)))
+        ContentHash.appendWord(&mut bs, trec.contentDigest.high, 8)
+        ContentHash.appendWord(&mut bs, trec.contentDigest.low, 8)
+        const bh = ContentHash.finish(bs)
+        tagXorHi = (tagXorHi ^ bh.high)
+        tagXorLo = (tagXorLo ^ bh.low)
+      }
+      ti2 = ti2 + 1usize
+    }
+    var sumStream = ContentHash.stream()
+    const prDig = PragmaState.digest(&self.pragmaState)
+    ContentHash.appendWord(&mut sumStream, ordXorHi, 8)
+    ContentHash.appendWord(&mut sumStream, ordXorLo, 8)
+    ContentHash.appendWord(&mut sumStream, tagXorHi, 8)
+    ContentHash.appendWord(&mut sumStream, tagXorLo, 8)
+    ContentHash.appendWord(&mut sumStream, prDig.high, 8)
+    ContentHash.appendWord(&mut sumStream, prDig.low, 8)
+    ContentHash.appendWord(&mut sumStream, self.errorCount, 8)
+    return .Ok(ContentHash.finish(sumStream))
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,6 +1391,8 @@ impl Parser {
       }
       try self.chunkCachedDiags.push(CachedDeclDiag {
         .tokenIndex = span.tokenIndex,
+        .start = { .line = span.line, .col = span.col },
+        .end = { .line = span.endLine, .col = span.endCol },
         .diagCode = @cast<u16>(code.ordinal()),
         .warnGroup = 0,
         .defaultSeverity = sev,
@@ -1310,6 +1428,8 @@ impl Parser {
       }
       try self.chunkCachedDiags.push(CachedDeclDiag {
         .tokenIndex = span.tokenIndex,
+        .start = { .line = span.line, .col = span.col },
+        .end = { .line = span.endLine, .col = span.endCol },
         .diagCode = @cast<u16>(code.ordinal()),
         .warnGroup = 0,
         .defaultSeverity = sev,
@@ -1318,6 +1438,15 @@ impl Parser {
       })
     }
     return .Ok(true)
+  }
+
+  // Notes how much the unit has read, and tells the listener that it needs nothing more from the session.
+  fn leaveSession(self: &Self, session: &mut DeclSession) -> Result<bool, AllocError> {
+    session.lastScopeDecls = self.scope.decls.len()
+    session.lastTypedDecls = self.typed.decls.len()
+    const listener = match session.listener { .Some(known) => known, .None => { return .Ok(false) } }
+    session.listener = .None
+    return (listener.run)(listener.context, session)
   }
 
   /// Drains any newly emitted Phase 6–7 `TokenStream` diagnostics into `Parser.diags`.
@@ -1975,7 +2104,7 @@ impl Parser {
     idents: &IdentTable
   ) -> Result<AttrSet, AllocError> {
     var attrs = AttrSet.make(self.alloc)
-    while (true) {
+    while (try self.mayHaveAttrs(chunkPool, embedPool, idents)) {
       const tok = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
       if (isKw(tok, Keyword.Extension)
         || (tok.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, tok.ident), "__extension__"))) {
@@ -2014,9 +2143,9 @@ impl Parser {
       }
       self.stream.restore(after)
     }
-    if let .Some(start) = attrs.vectorExpr {
+    if (!attrs.vectorExprs.isEmpty()) {
       const after = self.stream.save()
-      self.stream.restore(start)
+      self.stream.restore(attrs.vectorExprs.asSlice()[0])
       const expr = try Parser.parseConditionalExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
       if let .Some(n) = try Parser.evalIntConstExpr(&mut *self, expr, &*session) {
         if (n.hi == 0 && n.lo != 0 && n.lo <= 64) { attrs.vectorBytes = @cast<u32>(n.lo) }
@@ -2434,7 +2563,9 @@ impl Parser {
           typeOk = false
         } else {
           const bothReal = session.types.isReal(lhsTy) && session.types.isReal(rhsTy)
-          const bothPtr = session.types.isPointer(lhsTy) && session.types.isPointer(rhsTy)
+          // Like GCC and Clang, compare a pointer with a constant 0 too.
+          const bothPtr = (session.types.isPointer(lhsTy) && (session.types.isPointer(rhsTy) || rhs.isNullPtrConst && !session.types.isNullPtrT(rhsTy)))
+          || (session.types.isPointer(rhsTy) && lhs.isNullPtrConst && !session.types.isNullPtrT(lhsTy))
           if (bothReal) {
             match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
               .None => {
@@ -2717,6 +2848,14 @@ impl Parser {
               || (session.types.isFloating(fromTy) && session.types.isPointer(dstUnqual))) {
               try Parser.emitDiag(&mut *self, DiagCode.InvalidFloatPointerCast, castSpan)
               return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, dstUnqual, castSpan)))
+            }
+            // A structure cast to its own type is its value, for GCC and Clang.
+            if (session.types.isRecord(dstUnqual) && session.types.isRecord(fromTy)
+              && session.types.isCompatible(dstUnqual, session.types.lvalueConvert(fromTy), &self.target, self.mode)) {
+              var value = operand
+              value.isLvalue = false
+              value.span = castSpan
+              return .Ok(try self.typed.addExpr(value))
             }
             // Non-scalar cast (`CV-9`, C0107).
             if (!session.types.isScalar(dstUnqual) || !session.types.isScalar(fromTy)) {
@@ -3422,6 +3561,14 @@ impl Parser {
     return .Ok(try self.typed.addExpr(ex))
   }
 
+  fn sumOf(self: &mut Self, lhs: u32, rhs: u32, ty: TypeId, span: Span) -> Result<u32, AllocError> {
+    var sum = TT.makeExpr(ExprKind.BinaryOp, ty, span)
+    sum.binaryOp = BinaryOpKind.Add
+    sum.lhs = lhs
+    sum.rhs = rhs
+    return self.typed.addExpr(sum)
+  }
+
   /// Parses `__builtin_offsetof(type-name, member-designator)` (`CE-6`).
   fn parseBuiltinOffsetof(
     self: &mut Self,
@@ -3440,6 +3587,8 @@ impl Parser {
     try Parser.requirePunct(&mut *self, Tok.TK_COMMA, chunkPool, embedPool, idents)
 
     var totalBytes: u64 = 0
+    // What indices that are no constants add to it, as in GCC and Clang.
+    var added = NO_EXPR
     var ok = true
     // First member identifier.
     const firstMem = try Parser.next(&mut *self, chunkPool, embedPool, idents)
@@ -3494,11 +3643,26 @@ impl Parser {
             .Some(tl) => tl.size,
             .None => 0,
           }
-          match try Parser.evalIntConstExpr(&mut *self, idxId, &*session) {
-            .Some(idxV) => {
-              totalBytes = totalBytes + @cast<u64>(idxV.toI64Trunc()) * elemSz
-            },
-            .None => {},
+          const idx = self.typed.getExpr(idxId)
+          if (idx.kind != ExprKind.Error && !idx.isConstExpr && session.types.isInteger(session.types.lvalueConvert(idx.ty))) {
+            var wide = TT.makeExpr(ExprKind.Cast, sizeTy, idx.span)
+            wide.lhs = idxId
+            var size = TT.makeExpr(ExprKind.IntLit, sizeTy, idx.span)
+            size.isConstExpr = true
+            size.constValIdx = try session.addConstVal(ConstVal.fromUnsigned(U128.fromU64(elemSz), sizeTy))
+            var product = TT.makeExpr(ExprKind.BinaryOp, sizeTy, idx.span)
+            product.binaryOp = BinaryOpKind.Mul
+            product.lhs = try self.typed.addExpr(wide)
+            product.rhs = try self.typed.addExpr(size)
+            const productId = try self.typed.addExpr(product)
+            added = added == NO_EXPR ? productId : try self.sumOf(added, productId, sizeTy, idx.span)
+          } else {
+            match try Parser.evalIntConstExpr(&mut *self, idxId, &*session) {
+              .Some(idxV) => {
+                totalBytes = totalBytes + @cast<u64>(idxV.toI64Trunc()) * elemSz
+              },
+              .None => {},
+            }
           }
           curTy = elemTy
         } else {
@@ -3516,9 +3680,10 @@ impl Parser {
     var ex = TT.makeExpr(ExprKind.IntLit, sizeTy, fullSpan)
     ex.isConstExpr = true
     ex.isIntConstExpr = true
-    ex.isNullPtrConst = totalBytes == 0
+    ex.isNullPtrConst = totalBytes == 0 && added == NO_EXPR
     ex.constValIdx = try session.addConstVal(ConstVal.fromUnsigned(U128.fromU64(totalBytes), sizeTy))
-    return .Ok(try self.typed.addExpr(ex))
+    const fixedId = try self.typed.addExpr(ex)
+    return .Ok(added == NO_EXPR ? fixedId : try self.sumOf(fixedId, added, sizeTy, fullSpan))
   }
 
   /// Parses one nested statement inside a GNU statement expression `({ ... })` (`EXT-1`).
@@ -3821,7 +3986,6 @@ impl Parser {
         const nodeIdx = @cast<u32>(self.typed.stmtExprNodes.len())
         const localTagId = (0x80000000 | nodeIdx)
         const dKind = ((isTypedef) ? (DeclKind.Typedef) : (DeclKind.Object))
-        const dig = Scope.computeDeclDigest(dKind, Linkage.None, typeDigest(&session.types, finalTy), false, initId != NO_INIT, 0)
         _ = try ScopeTable.declareOrdinary(
           &mut self.scope,
           decl.name,
@@ -3829,7 +3993,7 @@ impl Parser {
           Linkage.None,
           finalTy.index,
           localTagId,
-          dig,
+          Scope.localDeclDigest(),
           decl.nameSpan.toLoc(),
           false,
           initId != NO_INIT
@@ -4388,7 +4552,9 @@ impl Parser {
     } else if (sameBytes(idBytes, "__c11_atomic_thread_fence") || sameBytes(idBytes, "__atomic_thread_fence") || sameBytes(idBytes, "__sync_synchronize")) {
       bKind = BuiltinKind.AtomicThreadFence
       retTy = session.types.voidType()
-    } else if (sameBytes(idBytes, "__c11_atomic_signal_fence") || sameBytes(idBytes, "__atomic_signal_fence")) {
+    } else if (sameBytes(idBytes, "__c11_atomic_signal_fence") || sameBytes(idBytes, "__atomic_signal_fence")
+      // Only a hint to the processor, but the compiler must read memory again after it.
+      || (sameBytes(idBytes, "__builtin_ia32_pause") && self.target.id() == TargetId.X8664UnknownLinuxGnu)) {
       bKind = BuiltinKind.AtomicSignalFence
       retTy = session.types.voidType()
     } else if (sameBytes(idBytes, "__c11_atomic_is_lock_free") || sameBytes(idBytes, "__atomic_is_lock_free") || sameBytes(idBytes, "__atomic_always_lock_free")) {
@@ -6602,12 +6768,15 @@ impl Parser {
     embedPool: &EmbedPool,
     idents: &IdentTable
   ) -> Result<DeclaratorResult, AllocError> {
-    const startTok = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
-    const startSpan = Span.fromToken(startTok)
+    try Parser.ensurePeek(&mut *self, chunkPool, embedPool, idents)
+    const startSpan = Span.fromToken(self.stream.peekTok)
 
     // 1. Parse optional leading calling-convention/attribute prefixes (`__cdecl`, `__stdcall`, etc.)
     //    and leading pointer chain `* [quals] [attrs] ...`.
-    var attrs = try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+    var attrs = AttrSet.make(self.alloc)
+    if (try self.mayHaveAttrs(chunkPool, embedPool, idents)) {
+      attrs = try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+    }
     var pointers = Vec<PointerPart>.new(self.alloc)
     var ptrAttrs = Option<AttrSet>.None
     while (try Parser.consumePunct(&mut *self, Tok.TK_STAR, chunkPool, embedPool, idents)) {
@@ -6676,11 +6845,9 @@ impl Parser {
     var name = Ident.NONE
     var nameSpan = startSpan
     var endSpan = startSpan
-    var hasInnerGroup = false
-    var innerGroupStart = TokenStream.save(&self.stream)
+    var innerGroupStart = Option<StreamCheckpoint>.None
 
-    const dt = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
-    if (isPunct(dt, Tok.TK_LPAREN)) {
+    if (try Parser.peekPunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)) {
       // Disambiguate `( nested-declarator )` vs function parameter list `( params )`!
       // It's a parameter list if `(` is immediately followed by `)` or `...` or a type/decl-specifier
       // (and we are in an abstract declarator, or `(` followed by `)`).
@@ -6697,9 +6864,8 @@ impl Parser {
         // Grouped nested declarator: remember start checkpoint, skip balanced `(...)` so we can
         // parse the OUTER postfix `[...]` / `(...)` first, then re-parse the inner declarator
         // wrapping the outer result type! (Classic inside-out C declarator resolution!)
-        hasInnerGroup = true
         try Parser.discardToken(&mut *self, chunkPool, embedPool, idents) // consume `(`
-        innerGroupStart = TokenStream.save(&self.stream)
+        innerGroupStart = .Some(TokenStream.save(&self.stream))
         var pDepth: u32 = 1
         while (pDepth > 0) {
           const sk = try Parser.next(&mut *self, chunkPool, embedPool, idents)
@@ -6715,7 +6881,7 @@ impl Parser {
           }
         }
       }
-    } else if (dt.kind == CTokenKind.Ident) {
+    } else if (self.stream.peekTok.kind == CTokenKind.Ident) {
       const idTok = try Parser.next(&mut *self, chunkPool, embedPool, idents)
       name = idTok.ident
       nameSpan = Span.fromToken(idTok)
@@ -6737,8 +6903,7 @@ impl Parser {
     const inProto = ScopeTable.currentScopeKind(&self.scope) == ScopeKind.FunctionPrototype
 
     while (true) {
-      const pt = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
-      if (isPunct(pt, Tok.TK_LBRACKET)) {
+      if (try Parser.peekPunct(&mut *self, Tok.TK_LBRACKET, chunkPool, embedPool, idents)) {
         const lb = try Parser.next(&mut *self, chunkPool, embedPool, idents)
         var sawStaticOrQual = false
         var staticQualSpan = Span.fromToken(lb)
@@ -6848,7 +7013,7 @@ impl Parser {
         continue
       }
 
-      if (isPunct(pt, Tok.TK_LPAREN)) {
+      if (try Parser.peekPunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)) {
         try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
         // A definition takes its sizes from the ranges of its parameters.
         if (!inProto && ScopeTable.isFileScope(&self.scope)) { self.sizes.clear() }
@@ -6933,7 +7098,6 @@ impl Parser {
               }
             }
             if (pDecl.name != Ident.NONE) {
-              const pDig = Scope.computeDeclDigest(DeclKind.Object, Linkage.None, typeDigest(&session.types, localAdjTy), false, false, 0)
               _ = try ScopeTable.declareOrdinary(
                 &mut self.scope,
                 pDecl.name,
@@ -6941,7 +7105,7 @@ impl Parser {
                 Linkage.None,
                 localAdjTy.index,
                 NO_DECL,
-                pDig,
+                Scope.localDeclDigest(),
                 pDecl.nameSpan.toLoc(),
                 false,
                 false
@@ -7007,9 +7171,7 @@ impl Parser {
           if (session.types.isFunction(curTy) || session.types.node(session.types.unqualified(curTy)).kind == TypeKind.Array) {
             try Parser.emitDiag(&mut *self, DiagCode.FunctionReturnInvalidType, nameSpan)
           }
-          const types = f.types.asSlice()
-          var ownedParams = try Vec<TypeId>.withCapacity(session.allocator(), types.len)
-          for (var i: usize = 0; i < types.len; i++) { try ownedParams.push(types[i]) }
+          const ownedParams = try exactCopy(session.allocator(), f.types.asSlice())
           curTy = try session.types.functionOf(curTy, ownedParams, f.isVariadic, f.hasProto, f.attrs)
           if (si == 1) {
             hasFuncDecl = true
@@ -7025,15 +7187,16 @@ impl Parser {
     // 3b. Trailing `__asm("symbol")` and `__attribute__((...))` / nullability after declarator (`EXT-2`).
     var asmLabelIdx = NO_ASM_LABEL
     while (true) {
-      const trTok = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
-      if (isKw(trTok, Keyword.Asm)) {
+      try Parser.ensurePeek(&mut *self, chunkPool, embedPool, idents)
+      if (self.stream.peekTok.kind == CTokenKind.Keyword && self.stream.peekTok.keyword == Keyword.Asm) {
         const lbl = try Parser.parseAsmLabel(&mut *self, &mut *session, chunkPool, embedPool, idents)
         if (lbl != NO_ASM_LABEL) {
           asmLabelIdx = lbl
         }
         continue
       }
-      if (try Attr.startsAttrSpecifier(&mut self.stream, chunkPool, embedPool, idents, &self.target)) {
+      if (try self.mayHaveAttrs(chunkPool, embedPool, idents)
+        && try Attr.startsAttrSpecifier(&mut self.stream, chunkPool, embedPool, idents, &self.target)) {
         const trAttrs = try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
         try attrs.absorb(&trAttrs)
         continue
@@ -7042,9 +7205,9 @@ impl Parser {
     }
 
     // 4. If we had a grouped inner declarator `( inner )`, re-parse it now wrapping `curTy`!
-    if (hasInnerGroup) {
+    if let .Some(groupStart) = innerGroupStart {
       const afterOuter = TokenStream.save(&self.stream)
-      TokenStream.restore(&mut self.stream, innerGroupStart)
+      TokenStream.restore(&mut self.stream, groupStart)
       var groupAttrs = try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
       if (try Parser.peekPunct(&mut *self, Tok.TK_STAR, chunkPool, embedPool, idents)) { groupAttrs.dropAlign() }
       var inner = try Parser.parseDeclarator(&mut *self, curTy, allowAbstract, &mut *session, chunkPool, embedPool, idents)
@@ -7055,6 +7218,12 @@ impl Parser {
       var inAttrs = replace<AttrSet>(&mut inner.attrs, AttrSet.make(self.alloc))
       try inAttrs.absorb(&groupAttrs)
       try inAttrs.absorb(&attrs)
+      // In `int (f)(int a)` only the name is in the parentheses. In `int (*f(int a))(int)` the function is.
+      if (!inner.hasFuncDecl) {
+        inParamNames = replace<Vec<u32>>(&mut outermostParamNames, Vec<u32>.new(self.alloc))
+        inParamTypes = replace<Vec<TypeId>>(&mut outermostParamTypes, Vec<TypeId>.new(self.alloc))
+        inParamVlaRanges = replace<Vec<BodyRange>>(&mut outermostParamVlaRanges, Vec<BodyRange>.new(self.alloc))
+      }
       return .Ok(DeclaratorResult {
         .name = inner.name,
         .nameSpan = inner.nameSpan,
@@ -7286,13 +7455,18 @@ impl Parser {
         // Automatic mutable locals lower InitKind.Zero directly to a fill.
         // Avoid expanding array and record elements into unused constants.
         var zIdx = NO_CONST
+        var zeroTy = targetTy
+        if (dst.isValid() && session.types.node(dst).kind == TypeKind.Array && session.types.node(dst).arrayKind == ArrayKind.Incomplete) {
+          const elemTy = session.types.node(dst).inner
+          zeroTy = try session.types.arrayOf(elemTy, ArrayKind.Constant, 0)
+        }
         if (materializeValue) {
-          const zVal = try CE.zeroConstVal(self.alloc, &session.types, targetTy, &self.target)
+          const zVal = try CE.zeroConstVal(self.alloc, &session.types, zeroTy, &self.target)
           zIdx = try session.addConstVal(zVal)
         }
         return .Ok(try self.typed.addInit(TypedInit {
           .kind = InitKind.Zero,
-          .ty = targetTy,
+          .ty = zeroTy,
           .exprId = NO_EXPR,
           .itemsStart = 0,
           .itemsLen = 0,
@@ -8839,11 +9013,23 @@ pub fn parseTranslationUnit(
     .takenLabels = Vec<u32>.new(a),
   }
 
+  try parser.scope.reserve(session.lastScopeDecls, idents.count())
+  try parser.typed.decls.reserve(session.lastTypedDecls)
   session.types.forgetDefinitions()
-  const startReplayed = session.declCache.declChunksReplayed
-  const startRun = session.declCache.declChunksRun
+  var replayed = 0 - session.declCache.declChunksReplayed
+  var run = 0 - session.declCache.declChunksRun
+  // The chunks at the end that only this unit has: its own file after the last header.
+  var ownStart = unitChunks.len
+  while (ownStart > 0 && chunkPool.isLone(unitChunks[ownStart - 1])) { ownStart-- }
 
   while (!(TokenStream.isAtEnd(&mut parser.stream, chunkPool))) {
+    if (Type.isVariant(&session.listener, .Some) && parser.stream.chunkIndex() >= ownStart && parser.scope.isFileScope()) {
+      replayed += session.declCache.declChunksReplayed
+      run += session.declCache.declChunksRun
+      try parser.leaveSession(session)
+      replayed -= session.declCache.declChunksReplayed
+      run -= session.declCache.declChunksRun
+    }
     // Check §4.3 chunk-level cache attachment point (clean file-scope start of a new chunk!).
     if (ScopeTable.isFileScope(&parser.scope) && TokenStream.atChunkStart(&mut parser.stream, chunkPool)) {
       const chunkInst = TokenStream.currentChunkInstance(&mut parser.stream, chunkPool)
@@ -8960,29 +9146,10 @@ pub fn parseTranslationUnit(
                 var bi = 0usize
                 while (bi < cBodies.len) {
                   const cb = &cBodies[bi]
-                  var pnCopy = Vec<u32>.new(a)
-                  const pns = cb.paramNames.asSlice()
-                  var k = 0usize
-                  while (k < pns.len) {
-                    try pnCopy.push(pns[k])
-                    k = k + 1usize
-                  }
-                  var ptCopy = Vec<TypeId>.new(a)
-                  const pts = cb.paramTypes.asSlice()
-                  k = 0usize
-                  while (k < pts.len) {
-                    try ptCopy.push(pts[k])
-                    k = k + 1usize
-                  }
-                  var pvCopy = Vec<BodyRange>.new(a)
-                  const pvs = cb.paramVlaRanges.asSlice()
-                  k = 0usize
-                  while (k < pvs.len) {
-                    var vr = pvs[k]
-                    vr.startChunkInstance = chunkInst
-                    vr.endChunkInstance = chunkInst
-                    try pvCopy.push(vr)
-                    k = k + 1usize
+                  var pvCopy = try exactCopy(a, cb.paramVlaRanges.asSlice())
+                  for (var k: usize = 0; k < pvCopy.len(); k++) {
+                    pvCopy.asMutSlice()[k].startChunkInstance = chunkInst
+                    pvCopy.asMutSlice()[k].endChunkInstance = chunkInst
                   }
                   var bRng = cb.bodyRange
                   bRng.startChunkInstance = chunkInst
@@ -8993,8 +9160,8 @@ pub fn parseTranslationUnit(
                     .funcName = cb.funcName,
                     .ordinal = liveOrd,
                     .bodyRange = bRng,
-                    .paramNames = pnCopy,
-                    .paramTypes = ptCopy,
+                    .paramNames = try exactCopy(a, cb.paramNames.asSlice()),
+                    .paramTypes = try exactCopy(a, cb.paramTypes.asSlice()),
                     .paramVlaRanges = pvCopy,
                     .isKrDef = cb.isKrDef,
                     .pragmaDigest = cb.pragmaDigest,
@@ -9033,10 +9200,10 @@ pub fn parseTranslationUnit(
                   .span = Span {
                     .chunkInstance = rd.loc.chunkInstance,
                     .tokenIndex = rd.loc.tokenIndex,
-                    .line = 1,
-                    .col = 1,
-                    .endLine = 1,
-                    .endCol = 2,
+                    .line = rd.start.line,
+                    .col = rd.start.col,
+                    .endLine = rd.end.line,
+                    .endCol = rd.end.col,
                   },
                   .hasNote = rd.hasNote,
                   .noteLoc = rd.noteLoc,
@@ -9087,9 +9254,7 @@ pub fn parseTranslationUnit(
                 }
                 // If `parseExternalDecl` crossed into another chunk AND consumed tokens from it
                 // (e.g. `#include "kinds.inc"` inside an enum list!), mark non-cacheable!
-                if (!(TokenStream.isAtEnd(&mut parser.stream, chunkPool))
-                  && TokenStream.currentChunkInstance(&mut parser.stream, chunkPool) != chunkInst
-                  && !(TokenStream.atChunkStart(&mut parser.stream, chunkPool))) {
+                if (TokenStream.hasReadPast(&mut parser.stream, chunkPool, chunkInst)) {
                   crossedChunkMidDecl = true
                 }
               }
@@ -9141,6 +9306,7 @@ pub fn parseTranslationUnit(
                 try DeclCacheStore.insert(&mut session.declCache, entry)
                 if (session.declCache.entries.len() > prevEntries) {
                   var capExprs = Vec<TT.TypedExpr>.new(session.allocator())
+                  try capExprs.reserveExact(parser.typed.exprs.len() - parser.chunkExprsStart)
                   // String literal bytes live in the recording unit's `dataArena`; capture them so a
                   // replaying unit rebases them into its own arena (offsets become chunk-relative).
                   var capStrings = ByteBuf.new(session.allocator())
@@ -9161,14 +9327,10 @@ pub fn parseTranslationUnit(
                     try capExprs.push(capEx)
                     ci = ci + 1usize
                   }
-                  var capArgs = Vec<u32>.new(session.allocator())
                   const caEnd = parser.typed.callArgs.len()
-                  ci = parser.chunkCallArgsStart
-                  while (ci < caEnd) {
-                    try capArgs.push(parser.typed.callArgs.asSlice()[ci])
-                    ci = ci + 1usize
-                  }
+                  const capArgs = try exactCopy(session.allocator(), parser.typed.callArgs.asSlice()[parser.chunkCallArgsStart..])
                   var capInits = Vec<TT.TypedInit>.new(session.allocator())
+                  try capInits.reserveExact(parser.typed.inits.len() - parser.chunkInitsStart)
                   const inEnd = parser.typed.inits.len()
                   ci = parser.chunkInitsStart
                   while (ci < inEnd) {
@@ -9187,54 +9349,23 @@ pub fn parseTranslationUnit(
                     try capInits.push(capInit)
                     ci = ci + 1usize
                   }
-                  var capItems = Vec<TT.InitItem>.new(session.allocator())
                   const itEnd = parser.typed.initItems.len()
-                  ci = parser.chunkInitItemsStart
-                  while (ci < itEnd) {
-                    try capItems.push(parser.typed.initItems.asSlice()[ci])
-                    ci = ci + 1usize
-                  }
-                  var capDecls = Vec<TypedDecl>.new(session.allocator())
+                  const capItems = try exactCopy(session.allocator(), parser.typed.initItems.asSlice()[parser.chunkInitItemsStart..])
                   const dcEnd = parser.typed.decls.len()
-                  ci = parser.chunkDeclsStart
-                  while (ci < dcEnd) {
-                    try capDecls.push(parser.typed.decls.asSlice()[ci])
-                    ci = ci + 1usize
-                  }
+                  const capDecls = try exactCopy(session.allocator(), parser.typed.decls.asSlice()[parser.chunkDeclsStart..])
                   var capBodies = Vec<FunctionBodyRecord>.new(session.allocator())
                   const bdSlice = parser.typed.bodies.asSlice()
                   ci = parser.chunkBodiesStart
                   while (ci < bdSlice.len) {
                     const b = &bdSlice[ci]
-                    var pnCopy = Vec<u32>.new(session.allocator())
-                    const pns = b.paramNames.asSlice()
-                    var k = 0usize
-                    while (k < pns.len) {
-                      try pnCopy.push(pns[k])
-                      k = k + 1usize
-                    }
-                    var ptCopy = Vec<TypeId>.new(session.allocator())
-                    const pts = b.paramTypes.asSlice()
-                    k = 0usize
-                    while (k < pts.len) {
-                      try ptCopy.push(pts[k])
-                      k = k + 1usize
-                    }
-                    var pvCopy = Vec<BodyRange>.new(session.allocator())
-                    const pvs = b.paramVlaRanges.asSlice()
-                    k = 0usize
-                    while (k < pvs.len) {
-                      try pvCopy.push(pvs[k])
-                      k = k + 1usize
-                    }
                     try capBodies.push(FunctionBodyRecord {
                       .declId = b.declId,
                       .funcName = b.funcName,
                       .ordinal = b.ordinal,
                       .bodyRange = b.bodyRange,
-                      .paramNames = pnCopy,
-                      .paramTypes = ptCopy,
-                      .paramVlaRanges = pvCopy,
+                      .paramNames = try exactCopy(session.allocator(), b.paramNames.asSlice()),
+                      .paramTypes = try exactCopy(session.allocator(), b.paramTypes.asSlice()),
+                      .paramVlaRanges = try exactCopy(session.allocator(), b.paramVlaRanges.asSlice()),
                       .isKrDef = b.isKrDef,
                       .pragmaDigest = b.pragmaDigest,
                       .entryPack = b.entryPack,
@@ -9303,61 +9434,9 @@ pub fn parseTranslationUnit(
   }
 
   try Parser.drainStreamDiags(&mut parser)
-
-  // Compute session-independent canonical summary digest of final file-scope declarations + tags +
-  // pragma state (keyed by identifier spelling bytes, never session-local `IdentId`, for `--differential`).
-  var ordXorHi: u64 = 0
-  var ordXorLo: u64 = 0
-  // Identifiers are dense; walk backwards so only the final declaration contributes.
-  var seenOrd = try Vec<u8>.zeroed(a, idents.count())
-  const dLen = parser.scope.decls.len()
-  var di2 = dLen
-  while (di2 > 0usize) {
-    di2 = di2 - 1usize
-    const rec = parser.scope.decls.asSlice()[di2]
-    if (rec.scopeDepth == 0 && rec.name != Ident.NONE) {
-      if (seenOrd.asSlice()[@cast<usize>(rec.name)] == 0) {
-        seenOrd.asMutSlice()[@cast<usize>(rec.name)] = 1
-        var bs = ContentHash.stream()
-        ContentHash.append(&mut bs, "sum-ord-v1")
-        ContentHash.append(&mut bs, IdentTable.spelling(idents, rec.name))
-        ContentHash.appendWord(&mut bs, rec.declDigest.high, 8)
-        ContentHash.appendWord(&mut bs, rec.declDigest.low, 8)
-        const bh = ContentHash.finish(bs)
-        ordXorHi = (ordXorHi ^ bh.high)
-        ordXorLo = (ordXorLo ^ bh.low)
-      }
-    }
-  }
-  var tagXorHi: u64 = 0
-  var tagXorLo: u64 = 0
-  const tLen = parser.scope.tags.len()
-  var ti2 = 0usize
-  while (ti2 < tLen) {
-    const trec = parser.scope.tags.asSlice()[ti2]
-    if (trec.scopeDepth == 0 && trec.name != Ident.NONE) {
-      var bs = ContentHash.stream()
-      ContentHash.append(&mut bs, "sum-tag-v1")
-      ContentHash.append(&mut bs, IdentTable.spelling(idents, trec.name))
-      ContentHash.appendByte(&mut bs, ((trec.isComplete) ? (1) : (0)))
-      ContentHash.appendWord(&mut bs, trec.contentDigest.high, 8)
-      ContentHash.appendWord(&mut bs, trec.contentDigest.low, 8)
-      const bh = ContentHash.finish(bs)
-      tagXorHi = (tagXorHi ^ bh.high)
-      tagXorLo = (tagXorLo ^ bh.low)
-    }
-    ti2 = ti2 + 1usize
-  }
-  var sumStream = ContentHash.stream()
-  const prDig = PragmaState.digest(&parser.pragmaState)
-  ContentHash.appendWord(&mut sumStream, ordXorHi, 8)
-  ContentHash.appendWord(&mut sumStream, ordXorLo, 8)
-  ContentHash.appendWord(&mut sumStream, tagXorHi, 8)
-  ContentHash.appendWord(&mut sumStream, tagXorLo, 8)
-  ContentHash.appendWord(&mut sumStream, prDig.high, 8)
-  ContentHash.appendWord(&mut sumStream, prDig.low, 8)
-  ContentHash.appendWord(&mut sumStream, parser.errorCount, 8)
-  const summaryDigest = ContentHash.finish(sumStream)
+  replayed += session.declCache.declChunksReplayed
+  run += session.declCache.declChunksRun
+  try parser.leaveSession(session)
 
   var outStringData = replace<ByteBuf>(&mut parser.stream.dataArena, ByteBuf.new(a))
   var outTyped = replace<TypedUnit>(&mut parser.typed, TypedUnit.new(a))
@@ -9372,9 +9451,8 @@ pub fn parseTranslationUnit(
     .pragmaState = outPragma,
     .diags = outDiags,
     .errorCount = parser.errorCount,
-    .declChunksReplayed = session.declCache.declChunksReplayed - startReplayed,
-    .declChunksRun = session.declCache.declChunksRun - startRun,
-    .summaryDigest = summaryDigest,
+    .declChunksReplayed = replayed,
+    .declChunksRun = run,
   })
 }
 
@@ -9474,8 +9552,10 @@ test "c.parser C23 decls, constexpr, structs, enums, _Generic, DeclCache replay,
   expectEqual(warm.declChunksReplayed, 1u64)
   expectEqual(warm.declChunksRun, 0u64)
   expectEqual(warm.typed.bodies.len(), 1usize)
-  expectEqual(warm.summaryDigest.high, cold.summaryDigest.high)
-  expectEqual(warm.summaryDigest.low, cold.summaryDigest.low)
+  const warmDigest = expectOk(warm.summaryDigest(a, &idents))
+  const coldDigest = expectOk(cold.summaryDigest(a, &idents))
+  expectEqual(warmDigest.high, coldDigest.high)
+  expectEqual(warmDigest.low, coldDigest.low)
 
   // Behind another chunk the expressions of the replayed one have other numbers.
   const before = expectOk(lexTestChunk(a, "int before = 1 + 2;", mode, &mut idents, &mut chunkPool))
