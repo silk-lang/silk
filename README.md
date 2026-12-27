@@ -217,9 +217,9 @@ silk task <name>   # Run a named task (pass task args directly)
 For LLVM link-time optimization, use `silk build --backend=llvm -O3 -flto=full` or `-flto=thin`. Use `-fno-lto` to disable it. Both manifest-only projects and targets configured by `std.build` record explicit LTO flags in the build request so `silk compile` can replay them.
 
 Project commands also take `-g`, `-fbounds-checks`, `-fno-bounds-checks`, `-ffp-contract=`, `-ffenv-access` and the CPU
-flags of the compiler, such as `-march=x86-64-v3`, `-mavx2` and `-msimd128`. They go into the build request of every target
-of the command. An option that a command does not have is an error. `silk test FILE` runs on this machine, so it refuses the
-`--target` of another one.
+flags of the compiler, such as `-march=x86-64-v3`, `-mavx2`, `-msimd128` and `-pthread`. They go into the build request of every target
+of the command. An option that a command does not have is an error. `silk test` runs tests on this machine, or in
+Node.js with `--target wasm32-unknown-unknown`, and refuses the `--target` of another one.
 
 ### Build cache
 
@@ -338,6 +338,11 @@ silk test examples/testing/main.silk --filter loadConfig --format json
 silk test examples/testing/main.silk --file math.silk --format tap --timeout 30
 silk test examples/testing/main.silk --no-cache --leak-check
 silk test examples/testing/main.silk --no-leak-check
+
+# Run the tests as WebAssembly in Node.js, which has to be on PATH. A trap fails only the test that it is in.
+# What they import must not need an operating system. In a project, this runs the default tests; a target of
+# tests can also set .targetTriple.
+silk test src/parser.silk --target wasm32-unknown-unknown
 
 # Pluggable userland test runner iterating Build.tests()
 silk test examples/testing/main.silk --test-runner examples/testing/custom_runner.silk
