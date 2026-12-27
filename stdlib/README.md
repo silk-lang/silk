@@ -46,6 +46,16 @@ fn main() -> i32 {
 - Prefer caller-owned buffers for repeated work. For a codec returning a length, use only that prefix of the destination. An append operation adds to existing output. Check the individual codec's error contract before reusing a partially written buffer.
 - Share implementations across modules. Examples include UTF-8 decoding in editor positions and parsers, percent escaping in file URIs and URL components, and slice ordering in the filesystem and build tools.
 
+## Contracts
+
+Some functions have [contracts](../docs/verification.md). Prove them from the repository root:
+
+```sh
+silk verify --stdlib stdlib --root stdlib stdlib/tests.silk
+```
+
+Until the bootstrap compiler reads contracts, each clause must stand on one line and hold no inner braces. See [build-stage1.sh](../tools/build-stage1.sh).
+
 ## Test this checkout
 
 From the repository root, point both the import root and the standard library at this tree. The first command works without OpenSSL. The second requires OpenSSL 3 and includes the HTTPS, TLS, authenticated encryption, signature and key agreement tests. The third exercises the optional ICU dictionary tables.

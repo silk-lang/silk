@@ -1,0 +1,2562 @@
+//! Hash-consed bit-vector terms (`lang.verify.term`).
+//!
+//! A term is a `u32` handle into one `Terms`. Equal terms have equal handles, and a term's operands
+//! always have smaller handles than the term itself. A boolean is a term of width 1.
+//!
+//! # Rewriting
+//! Each constructor rewrites before it stores a node, so most obligations fold to a constant:
+//!
+//! - Sums (`+`, `-`, `~`, multiplication and shift by a constant) are kept as a linear combination
+//!   of up to `MOST_ADDENDS` terms, sorted, with a common power of two taken out as a shift.
+//! - Constant right shifts, low masks and byte assembly become `Extract`, `Concat`, `Zext`, `Sext`.
+//!   Extracts move toward the leaves.
+//! - Booleans use `And`, `Xor`, `Not` and `Ite` only: `a or b` is stored as `not (not a and not b)`.
+//! - `Ult(x, k)` and `Slt(x, k)` are the only comparisons with a constant, besides `Eq(x, k)`.
+//! - A constant operand of a commutative operation comes second.
+//!
+//! These forms are not guaranteed: each outermost constructor call may do `MOST_REWRITES` steps, and
+//! after that it stores the plain node. A reader of nodes must accept every operation at every width.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.random.seeded { Generator }
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+/// The term for `false`, in every `Terms`.
+pub const FALSE: u32 = 0
+/// The term for `true`, in every `Terms`.
+pub const TRUE: u32 = 1
+
+/// Instead of a term or a place.
+pub const NONE: u32 = ~0u32
+const MOST_REWRITES: u32 = 48
+const MOST_ADDENDS: usize = 8
+const MOST_SUM_STEPS: u32 = 24
+const BOUND_DEPTH: u32 = 3
+
+/// The operations of a `Node`. Operands are `a`, `b` and `c`, in this order.
+pub enum Op : u8 {
+  // The value is `a | b << 32`, and the high half is the 64-bit constant `c` unless `c` is 0.
+  Constant,
+  // `a` is the caller's tag, `b` a serial number.
+  Variable,
+  Not, And, Or, Xor,
+  Add, Sub, Mul, Udiv, Urem,
+  Shl, Lshr, Ashr,
+  Eq, Ult, Slt,
+  Ite,
+  // `width` bits of `a` from bit `b` (a number, not a term).
+  Extract,
+  // `a` holds the high bits.
+  Concat,
+  Zext, Sext,
+  Popcount, Clz, Ctz,
+}
+
+pub struct Node {
+  pub op: Op,
+  pub width: u8,
+  pub a: u32,
+  pub b: u32,
+  pub c: u32,
+}
+
+/// How many of `a`, `b`, `c` are operand terms.
+pub fn arityOf(op: Op) -> u32 {
+  return match op {
+    .Constant | .Variable => 0,
+    .Not | .Extract | .Zext | .Sext | .Popcount | .Clz | .Ctz => 1,
+    .Ite => 3,
+    _ => 2,
+  }
+}
+
+/// The value with the low `width` bits set.
+// The optimizer loses the high half of a `u128` that is all ones, which is also what `~` is made with. So
+// neither is written here: this shifts, and `flipped` subtracts.
+pub fn onesOf(width: u32) -> u128 { return width == 0 ? 0 : (1u128 << (width - 1) << 1) - 1 }
+
+/// The complement of `value`.
+pub fn flipped(value: u128) -> u128 { return 0 - 1 - value }
+
+/// `value` read as a signed number of `width` bits.
+pub fn signedOf(value: u128, width: u32) -> i128 {
+  const unused = 128 - width
+  return @cast<i128>(value << unused) >> unused
+}
+
+fn signBit(width: u32) -> u128 { return 1u128 << (width - 1) }
+fn isPower(value: u128) -> bool { return value != 0 && (value & (value - 1)) == 0 }
+// Whether `value` is a run of ones that starts at bit 0.
+fn isLowMask(value: u128) -> bool { return (value & (value + 1)) == 0 }
+fn bitsOf(value: u128) -> u32 { return value == 0 ? 0 : 128 - @cast<u32>(@clz(value)) }
+fn lowZeros(value: u128) -> u32 { return value == 0 ? 128 : @cast<u32>(@ctz(value)) }
+fn least2(x: u128, y: u128) -> u128 { return x < y ? x : y }
+fn most2(x: u128, y: u128) -> u128 { return x > y ? x : y }
+fn isLinear(op: Op) -> bool { return op == .Add || op == .Sub || op == .Not || op == .Shl || op == .Mul }
+
+fn isWord(x: u128, y: u128) -> bool { return ((x | y) >> 64) == 0 }
+
+struct Division {
+  quotient: u128,
+  rest: u128,
+}
+
+// LLVM calls a library for `/` and `%` on 128 bits. With them, every start of the compiler would load
+// that library. Nearly all values fit in 64 bits.
+fn divide(x: u128, y: u128) -> Division {
+  if (y == 0) { return Division { .quotient = onesOf(128), .rest = x } }
+  if (isWord(x, y)) {
+    const a = @cast<u64>(x)
+    const b = @cast<u64>(y)
+    return Division { .quotient = @cast<u128>(a / b), .rest = @cast<u128>(a % b) }
+  }
+  var quotient: u128 = 0
+  var rest = x
+  if (x >= y) {
+    var shift = bitsOf(x) - bitsOf(y)
+    while (true) {
+      if ((rest >> shift) >= y) {
+        rest -= y << shift
+        quotient |= 1u128 << shift
+      }
+      if (shift == 0) { break }
+      shift -= 1
+    }
+  }
+  return Division { .quotient = quotient, .rest = rest }
+}
+
+fn divided(x: u128, y: u128) -> u128 { return divide(x, y).quotient }
+fn remainder(x: u128, y: u128) -> u128 { return divide(x, y).rest }
+fn magnitude(x: i128) -> u128 { return x < 0 ? 0u128 - @cast<u128>(x) : @cast<u128>(x) }
+
+/// `x / y` as the language defines it, for a `y` that is not zero.
+pub fn signedQuotient(x: i128, y: i128) -> i128 {
+  const quotient = @cast<i128>(divided(magnitude(x), magnitude(y)))
+  return (x < 0) != (y < 0) ? 0 - quotient : quotient
+}
+
+/// `x % y` as the language defines it, for a `y` that is not zero.
+pub fn signedRest(x: i128, y: i128) -> i128 {
+  const rest = @cast<i128>(remainder(magnitude(x), magnitude(y)))
+  return x < 0 ? 0 - rest : rest
+}
+
+/// What `node` is for the operand values `x`, `y`, `z`. `inner` is the width of the last operand
+/// (of the operands of a comparison, or of the low part of a `Concat`).
+pub fn apply(node: &Node, inner: u32, x: u128, y: u128, z: u128) -> u128 {
+  const w = @cast<u32>(node.width)
+  const value: u128 = match node.op {
+    .Constant | .Variable => 0,
+    .Not => flipped(x),
+    .And => x & y,
+    .Or => x | y,
+    .Xor => x ^ y,
+    .Add => x + y,
+    .Sub => x - y,
+    .Mul => x * y,
+    .Udiv => divided(x, y),
+    .Urem => remainder(x, y),
+    .Shl => y >= @cast<u128>(w) ? 0 : x << @cast<u32>(y),
+    .Lshr => y >= @cast<u128>(w) ? 0 : x >> @cast<u32>(y),
+    .Ashr => @cast<u128>(signedOf(x, w) >> (y >= @cast<u128>(w) ? w - 1 : @cast<u32>(y))),
+    .Eq => x == y ? 1 : 0,
+    .Ult => x < y ? 1 : 0,
+    .Slt => signedOf(x, inner) < signedOf(y, inner) ? 1 : 0,
+    .Ite => x != 0 ? y : z,
+    .Extract => x >> node.b,
+    .Concat => (x << inner) | y,
+    .Zext => x,
+    .Sext => @cast<u128>(signedOf(x, inner)),
+    .Popcount => @cast<u128>(@popcount(x)),
+    .Clz => @cast<u128>(w - bitsOf(x)),
+    .Ctz => x == 0 ? @cast<u128>(w) : @cast<u128>(lowZeros(x)),
+  }
+  return value & onesOf(w)
+}
+
+// `constant + sum of factors[i] * ids[i]`, ids ascending, factors nonzero, all modulo 2^width.
+struct Sum {
+  ids: [8]u32,
+  factors: [8]u128,
+  count: usize,
+  constant: u128,
+  mask: u128,
+  steps: u32,
+}
+
+fn emptySum(width: u32) -> Sum {
+  return Sum {
+    .ids = {}, .factors = {}, .count = 0, .constant = 0, .mask = onesOf(width), .steps = MOST_SUM_STEPS,
+  }
+}
+
+impl Sum {
+  // Gives false when there is no room for one more addend. The sum is of no use then.
+  [[nodiscard]]
+  fn addTerm(self: &mut Self, id: u32, factor: u128) -> bool {
+    const scale = factor & self.mask
+    if (scale == 0) { return true }
+    var at = self.count
+    while (at > 0 && self.ids[at - 1] >= id) { at-- }
+    if (at < self.count && self.ids[at] == id) {
+      const total = (self.factors[at] + scale) & self.mask
+      self.factors[at] = total
+      if (total != 0) { return true }
+      self.count--
+      for (var i = at; i < self.count; i++) {
+        self.ids[i] = self.ids[i + 1]
+        self.factors[i] = self.factors[i + 1]
+      }
+      return true
+    }
+    if (self.count == MOST_ADDENDS) { return false }
+    for (var i = self.count; i > at; i--) {
+      self.ids[i] = self.ids[i - 1]
+      self.factors[i] = self.factors[i - 1]
+    }
+    self.ids[at] = id
+    self.factors[at] = scale
+    self.count++
+    return true
+  }
+
+  fn negate(self: &mut Self) {
+    for (var i = 0usize; i < self.count; i++) { self.factors[i] = (0 - self.factors[i]) & self.mask }
+    self.constant = (0 - self.constant) & self.mask
+  }
+
+  // The highest power of two that divides every factor and the constant.
+  fn commonZeros(self: &Self) -> u32 {
+    var zeros = lowZeros(self.constant)
+    for (var i = 0usize; i < self.count; i++) {
+      const found = lowZeros(self.factors[i])
+      if (found < zeros) { zeros = found }
+    }
+    return zeros
+  }
+}
+
+// The values of `x` for which a comparison with a constant holds.
+struct Span {
+  valid: bool,
+  x: u32,
+  low: u128,
+  high: u128,
+}
+
+pub owned struct Terms {
+  _nodes: Vec<Node>,
+  // Open addressing: a term's hash in the high half, its handle plus one in the low half.
+  _slots: Vec<u64>,
+  _used: usize,
+  _variables: u32,
+  _nesting: u32,
+  _rewrites: u32,
+}
+
+impl Terms {
+  pub fn new(a: AllocRef) -> Result<Self, AllocError> {
+    var terms = Terms {
+      ._nodes = try Vec<Node>.withCapacity(a, 512),
+      ._slots = try Vec<u64>.zeroed(a, 1024),
+      ._used = 0,
+      ._variables = 0,
+      ._nesting = 0,
+      ._rewrites = 0,
+    }
+    try terms.addFlags()
+    return .Ok(terms)
+  }
+
+  /// Forgets every term and keeps the memory. All handles but `FALSE` and `TRUE` become invalid.
+  /// Reset an `Evaluation` of these terms as well.
+  pub fn clear(self: &mut Self) -> Result<bool, AllocError> {
+    self._nodes.clear()
+    // One large set of terms must not make every later one slower.
+    if (self._slots.len() > 64 * (self._used + 16)) { self._slots = try Vec<u64>.zeroed(self._slots.allocator(), 1024) }
+    var slots = self._slots.asMutSlice()
+    for (var i = 0usize; i < slots.len; i++) { slots[i] = 0 }
+    self._used = 0
+    self._variables = 0
+    self._nesting = 0
+    return self.addFlags()
+  }
+
+  fn addFlags(self: &mut Self) -> Result<bool, AllocError> {
+    _ = try self.make(.Constant, 1, 0, 0, 0)
+    _ = try self.make(.Constant, 1, 1, 0, 0)
+    return .Ok(true)
+  }
+
+  // Reading terms.
+  /// How many terms there are. Handles are `0..count()`.
+  pub fn count(self: &Self) -> u32 { return @cast<u32>(self._nodes.len()) }
+  pub fn node(self: &Self, t: u32) -> Node { return *self._nodes.at(@cast<usize>(t)) }
+  pub fn opOf(self: &Self, t: u32) -> Op { return self._nodes.at(@cast<usize>(t)).op }
+  pub fn widthOf(self: &Self, t: u32) -> u32 { return @cast<u32>(self._nodes.at(@cast<usize>(t)).width) }
+  pub fn isConst(self: &Self, t: u32) -> bool { return self.opOf(t) == .Constant }
+  pub fn isVariable(self: &Self, t: u32) -> bool { return self.opOf(t) == .Variable }
+  pub fn isTrue(self: &Self, t: u32) -> bool { return t == TRUE }
+  pub fn isFalse(self: &Self, t: u32) -> bool { return t == FALSE }
+  /// The tag given to `variable`.
+  pub fn variableTag(self: &Self, t: u32) -> u32 { return self._nodes.at(@cast<usize>(t)).a }
+
+  /// The low 64 bits of a constant.
+  pub fn constLow(self: &Self, t: u32) -> u64 {
+    const n = self._nodes.at(@cast<usize>(t))
+    return @cast<u64>(n.a) | (@cast<u64>(n.b) << 32)
+  }
+
+  /// The value of a constant.
+  pub fn constValue(self: &Self, t: u32) -> u128 {
+    const low = @cast<u128>(self.constLow(t))
+    const high = self._nodes.at(@cast<usize>(t)).c
+    return high == 0 ? low : low | (@cast<u128>(self.constLow(high)) << 64)
+  }
+
+  // Storing nodes.
+  // The node as it is, shared with an equal one.
+  fn make(self: &mut Self, op: Op, width: u32, a: u32, b: u32, c: u32) -> Result<u32, AllocError> {
+    if ((self._used + 1) * 2 > self._slots.len()) { try self.growSlots() }
+    const head = @cast<u64>(op) | (@cast<u64>(width) << 8) | (@cast<u64>(a) << 32)
+    const rest = @cast<u64>(b) | (@cast<u64>(c) << 32)
+    var hash = (head * 0x9E3779B97F4A7C15u64) ^ ((rest + 0x2545F4914F6CDD1Du64) * 0xD6E8FEB86659FD93u64)
+    hash = (hash ^ (hash >> 29)) * 0xBF58476D1CE4E5B9u64
+    const tag = hash >> 32
+    var slots = self._slots.asMutSlice()
+    const last = slots.len - 1
+    var at = @cast<usize>(tag) & last
+    while (slots[at] != 0) {
+      if ((slots[at] >> 32) == tag) {
+        const t = @cast<u32>(slots[at] & 0xFFFFFFFFu64) - 1
+        const n = self._nodes.at(@cast<usize>(t))
+        if (n.a == a && n.b == b && n.c == c && n.op == op && @cast<u32>(n.width) == width) { return .Ok(t) }
+      }
+      at = (at + 1) & last
+    }
+    const t = @cast<u32>(self._nodes.len())
+    try self._nodes.push(Node { .op = op, .width = @cast<u8>(width), .a = a, .b = b, .c = c })
+    slots[at] = (tag << 32) | @cast<u64>(t + 1)
+    self._used++
+    return .Ok(t)
+  }
+
+  fn growSlots(self: &mut Self) -> Result<bool, AllocError> {
+    const size = self._slots.len() * 2
+    var bigger = try Vec<u64>.zeroed(self._slots.allocator(), size)
+    var to = bigger.asMutSlice()
+    const from = self._slots.asSlice()
+    for (var i = 0usize; i < from.len; i++) {
+      if (from[i] == 0) { continue }
+      var at = @cast<usize>(from[i] >> 32) & (size - 1)
+      while (to[at] != 0) { at = (at + 1) & (size - 1) }
+      to[at] = from[i]
+    }
+    self._slots = bigger
+    return .Ok(true)
+  }
+
+  // Two terms in the order of a commutative operation: by handle, a constant last.
+  fn ordered(self: &mut Self, op: Op, width: u32, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (op == .Mul && self.opOf(x) == .Ite && self.opOf(y) == .Ite) {
+      // Two numbers that were swapped have the same product.
+      const n = self.node(x)
+      const m = self.node(y)
+      if (n.a == m.a && n.b == m.c && n.c == m.b) { return self.mul(n.b, n.c) }
+    }
+    const isSwapped = self.isConst(x) || (!self.isConst(y) && x > y)
+    return isSwapped ? self.make(op, width, y, x, 0) : self.make(op, width, x, y, 0)
+  }
+
+  // Starts one rewrite, unless the outermost constructor call used up its rewrites. This bounds the
+  // work and the recursion of every call, whatever the shape of the terms.
+  fn enter(self: &mut Self) -> bool {
+    if (self._nesting == 0) { self._rewrites = MOST_REWRITES }
+    if (self._rewrites == 0) { return false }
+    self._rewrites--
+    self._nesting++
+    return true
+  }
+
+  fn leave(self: &mut Self, t: u32) -> Result<u32, AllocError> {
+    self._nesting--
+    return .Ok(t)
+  }
+
+  // Leaves.
+  /// The constant `low + high * 2^64`, cut to `width` bits.
+  pub fn constant(self: &mut Self, width: u32, low: u64, high: u64) -> Result<u32, AllocError> {
+    return self.wide(width, @cast<u128>(low) | (@cast<u128>(high) << 64))
+  }
+
+  /// The constant `value`, cut to `width` bits.
+  pub fn wide(self: &mut Self, width: u32, value: u128) -> Result<u32, AllocError> {
+    const v = value & onesOf(width)
+    const low = @cast<u64>(v)
+    const high = @cast<u64>(v >> 64)
+    const upper: u32 = high == 0 ? 0 : try self.make(.Constant, 64, @cast<u32>(high & 0xFFFFFFFFu64), @cast<u32>(high >> 32), 0)
+    return self.make(.Constant, width, @cast<u32>(low & 0xFFFFFFFFu64), @cast<u32>(low >> 32), upper)
+  }
+
+  pub fn flag(self: &Self, v: bool) -> u32 { return v ? TRUE : FALSE }
+
+  /// A new symbol, different from every other term. `tag` is the caller's.
+  pub fn variable(self: &mut Self, width: u32, tag: u32) -> Result<u32, AllocError> {
+    const t = @cast<u32>(self._nodes.len())
+    try self._nodes.push(Node {
+      .op = .Variable, .width = @cast<u8>(width), .a = tag, .b = self._variables, .c = 0
+    })
+    self._variables++
+    return .Ok(t)
+  }
+
+  // The constant for `op` over constants.
+  fn fold(self: &mut Self, op: Op, width: u32, x: u32, y: u32) -> Result<u32, AllocError> {
+    const n = Node { .op = op, .width = @cast<u8>(width), .a = x, .b = y, .c = 0 }
+    const value = apply(&n, self.widthOf(y), self.constValue(x), self.constValue(y), 0)
+    return self.wide(width, value)
+  }
+
+  // Cheap facts.
+  // Whether one is the negation of the other.
+  fn areOpposite(self: &Self, x: u32, y: u32) -> bool {
+    const n = self._nodes.at(@cast<usize>(x))
+    if (n.op == .Not && n.a == y) { return true }
+    const m = self._nodes.at(@cast<usize>(y))
+    if (m.op == .Not && m.a == x) { return true }
+    return n.op == .Constant && m.op == .Constant && n.width == m.width &&
+      (self.constValue(x) ^ self.constValue(y)) == onesOf(@cast<u32>(n.width))
+  }
+
+  // An `Ite` with a constant arm: an operation with a constant goes into its arms.
+  fn hasConstArm(self: &Self, n: &Node) -> bool { return n.op == .Ite && (self.isConst(n.b) || self.isConst(n.c)) }
+
+  /// A value `t` never exceeds, as its shape shows down to `depth` levels.
+  pub fn mostOf(self: &Self, t: u32, depth: u32) -> u128 {
+    const n = self._nodes.at(@cast<usize>(t))
+    const all = onesOf(@cast<u32>(n.width))
+    if (n.op == .Constant) { return self.constValue(t) }
+    if (depth == 0) { return n.op == .Zext ? onesOf(self.widthOf(n.a)) : all }
+    const next = depth - 1
+    match n.op {
+      .Zext => { return self.mostOf(n.a, next) },
+      .And => { return least2(self.mostOf(n.a, next), self.mostOf(n.b, next)) },
+      .Or | .Xor => { return onesOf(bitsOf(self.mostOf(n.a, next) | self.mostOf(n.b, next))) },
+      .Add => {
+        const x = self.mostOf(n.a, next)
+        const y = self.mostOf(n.b, next)
+        return x <= all - y ? x + y : all
+      },
+      .Mul => {
+        const x = self.mostOf(n.a, next)
+        const y = self.mostOf(n.b, next)
+        return bitsOf(x) + bitsOf(y) <= @cast<u32>(n.width) ? x * y : all
+      },
+      .Udiv => {
+        const y = self.leastOf(n.b, next)
+        return y == 0 ? all : divided(self.mostOf(n.a, next), y)
+      },
+      .Urem => {
+        const x = self.mostOf(n.a, next)
+        return self.leastOf(n.b, next) == 0 ? x : least2(x, self.mostOf(n.b, next) - 1)
+      },
+      .Shl => {
+        if (!self.isConst(n.b)) { return all }
+        const x = self.mostOf(n.a, next)
+        const by = @cast<u32>(self.constLow(n.b))
+        return bitsOf(x) + by <= @cast<u32>(n.width) ? x << by : all
+      },
+      .Lshr => { return self.mostOf(n.a, next) },
+      .Ite => { return most2(self.mostOf(n.b, next), self.mostOf(n.c, next)) },
+      .Extract => { return least2(self.mostOf(n.a, next) >> n.b, all) },
+      .Concat => {
+        const by = self.widthOf(n.b)
+        return (self.mostOf(n.a, next) << by) | self.mostOf(n.b, next)
+      },
+      .Popcount | .Clz | .Ctz => { return @cast<u128>(n.width) },
+      _ => { return all },
+    }
+  }
+
+  /// A value `t` is never below.
+  pub fn leastOf(self: &Self, t: u32, depth: u32) -> u128 {
+    const n = self._nodes.at(@cast<usize>(t))
+    if (n.op == .Constant) { return self.constValue(t) }
+    if (depth == 0) { return 0 }
+    const next = depth - 1
+    match n.op {
+      .Zext => { return self.leastOf(n.a, next) },
+      .Or => { return most2(self.leastOf(n.a, next), self.leastOf(n.b, next)) },
+      .Add => {
+        const all = onesOf(@cast<u32>(n.width))
+        if (self.mostOf(n.a, next) > all - self.mostOf(n.b, next)) { return 0 }
+        return self.leastOf(n.a, next) + self.leastOf(n.b, next)
+      },
+      .Ite => { return least2(self.leastOf(n.b, next), self.leastOf(n.c, next)) },
+      .Concat => {
+        return (self.leastOf(n.a, next) << self.widthOf(n.b)) | self.leastOf(n.b, next)
+      },
+      _ => { return 0 },
+    }
+  }
+
+  // Whether the sign bit of `t` is known to be 0.
+  fn isNonNegative(self: &Self, t: u32) -> bool { return self.mostOf(t, BOUND_DEPTH) < signBit(self.widthOf(t)) }
+
+  // Whether the shape of `x` alone shows `x <= y`.
+  fn isPartOf(self: &Self, x: u32, y: u32) -> bool {
+    const n = self._nodes.at(@cast<usize>(x))
+    if (n.op == .And && (n.a == y || n.b == y)) { return true }
+    if ((n.op == .Urem || n.op == .Lshr) && n.a == y) { return true }
+    if (n.op == .Udiv && n.a == y && self.leastOf(n.b, BOUND_DEPTH) > 0) { return true }
+    const m = self._nodes.at(@cast<usize>(y))
+    return m.op == .Or && (m.a == x || m.b == x)
+  }
+
+  // Sums.
+  // `byX * x + byY * y`, or nothing when that has more addends than fit.
+  fn sumOf(self: &Self, x: u32, byX: u128, y: u32, byY: u128) -> Option<Sum> {
+    var sum = emptySum(self.widthOf(x))
+    return self.collect(&mut sum, x, byX) && self.collect(&mut sum, y, byY) ? .Some(sum) : .None
+  }
+
+  // `factor * x`, or nothing when that has more addends than fit.
+  fn multipleOf(self: &Self, x: u32, factor: u128) -> Option<Sum> {
+    var sum = emptySum(self.widthOf(x))
+    return self.collect(&mut sum, x, factor) ? .Some(sum) : .None
+  }
+
+  // Adds `factor * t` to `sum`. Gives false when that does not fit. The sum is of no use then.
+  [[nodiscard]]
+  fn collect(self: &Self, sum: &mut Sum, t: u32, factor: u128) -> bool {
+    const n = self._nodes.at(@cast<usize>(t))
+    if (n.op == .Constant) {
+      sum.constant = (sum.constant + factor * self.constValue(t)) & sum.mask
+      return true
+    }
+    if (sum.steps == 0) { return sum.addTerm(t, factor) }
+    sum.steps--
+    match n.op {
+      .Add => { return self.collect(sum, n.a, factor) && self.collect(sum, n.b, factor) },
+      .Sub => { return self.collect(sum, n.a, factor) && self.collect(sum, n.b, 0 - factor) },
+      .Not => {
+        sum.constant = (sum.constant - factor) & sum.mask
+        return self.collect(sum, n.a, 0 - factor)
+      },
+      .Mul => {
+        if (self.isConst(n.b)) { return self.collect(sum, n.a, factor * self.constValue(n.b)) }
+      },
+      // A stored shift by a constant is by less than the width.
+      .Shl => {
+        if (self.isConst(n.b)) { return self.collect(sum, n.a, factor << @cast<u32>(self.constLow(n.b))) }
+      },
+      _ => {},
+    }
+    return sum.addTerm(t, factor)
+  }
+
+  // Takes choices by one condition out of `sum` where they add up to the same in both cases, as two numbers
+  // that were swapped do: `(c ? x : y) + (c ? y : x)` is `x + y`. Leaves `sum` as it is if there are none.
+  fn mergeChoices(self: &Self, sum: &mut Sum) {
+    // Each time, choices make way for their arms, which are older terms. The limit is for long chains.
+    for (var turn = 0; turn < 32; turn++) {
+      const condition = self.sharedCondition(sum)
+      if (condition == NONE) { return }
+      // The sum with every such choice taken as its second arm, and how much more it is with the first arms.
+      var merged = Sum {
+        .ids = {}, .factors = {}, .count = 0, .constant = sum.constant, .mask = sum.mask, .steps = MOST_SUM_STEPS
+      }
+      var gap = Sum {
+        .ids = {}, .factors = {}, .count = 0, .constant = 0, .mask = sum.mask, .steps = MOST_SUM_STEPS
+      }
+      var fits = true
+      for (var i = 0usize; i < sum.count && fits; i++) {
+        const n = self._nodes.at(@cast<usize>(sum.ids[i]))
+        const factor = sum.factors[i]
+        if (n.op != .Ite || n.a != condition) { fits = merged.addTerm(sum.ids[i], factor) }
+        else {
+          fits = self.collect(&mut merged, n.c, factor) && self.collect(&mut gap, n.b, factor) && self.collect(&mut gap, n.c, 0 - factor)
+        }
+      }
+      if (!fits || gap.count != 0 || gap.constant != 0) { return }
+      *sum = merged
+    }
+  }
+
+  // The condition of two choices in `sum`, or `NONE`.
+  fn sharedCondition(self: &Self, sum: &Sum) -> u32 {
+    for (var i = 1usize; i < sum.count; i++) {
+      const n = self._nodes.at(@cast<usize>(sum.ids[i]))
+      if (n.op != .Ite) { continue }
+      for (var j = 0usize; j < i; j++) {
+        const m = self._nodes.at(@cast<usize>(sum.ids[j]))
+        if (m.op == .Ite && m.a == n.a) { return n.a }
+      }
+    }
+    return NONE
+  }
+
+  // `factor * t`, where `t` is no sum.
+  fn scaled(self: &mut Self, width: u32, t: u32, factor: u128) -> Result<u32, AllocError> {
+    if (factor == 1) { return .Ok(t) }
+    if (isPower(factor)) { return self.shifted(width, t, lowZeros(factor)) }
+    const by = try self.wide(width, factor)
+    return self.make(.Mul, width, t, by, 0)
+  }
+
+  fn shifted(self: &mut Self, width: u32, t: u32, by: u32) -> Result<u32, AllocError> {
+    if (by == 0) { return .Ok(t) }
+    const amount = try self.wide(width, @cast<u128>(by))
+    return self.make(.Shl, width, t, amount, 0)
+  }
+
+  // The one term for `sum`: `((p1 + p2 + ..) - n1 - n2 - .. + constant) << zeros`.
+  fn build(self: &mut Self, sum: &Sum, width: u32) -> Result<u32, AllocError> {
+    if (sum.count == 0) { return self.wide(width, sum.constant) }
+    const zeros = sum.commonZeros()
+    // Only the low `kept` bits of what is shifted matter. Each number is taken nearest to 0.
+    const kept = width - zeros
+    const half = signBit(kept)
+    var constant = sum.constant >> zeros
+    if (constant > half) { constant = @cast<u128>(signedOf(constant, kept)) & sum.mask }
+    if (zeros == 0 && sum.count == 1 && sum.factors[0] == sum.mask && constant == sum.mask && width > 1) {
+      return self.make(.Not, width, sum.ids[0], 0, 0)
+    }
+    var total = NONE
+    for (var i = 0usize; i < sum.count; i++) {
+      const factor = sum.factors[i] >> zeros
+      if (factor > half) { continue }
+      const part = try self.scaled(width, sum.ids[i], factor)
+      total = total == NONE ? part : try self.ordered(.Add, width, total, part)
+    }
+    if (total == NONE) {
+      total = try self.wide(width, constant)
+      constant = 0
+    }
+    for (var i = 0usize; i < sum.count; i++) {
+      const factor = sum.factors[i] >> zeros
+      if (factor <= half) { continue }
+      const part = try self.scaled(width, sum.ids[i], (0 - factor) & onesOf(kept))
+      total = try self.make(.Sub, width, total, part, 0)
+    }
+    if (constant != 0) {
+      const last = try self.wide(width, constant)
+      total = try self.make(.Add, width, total, last, 0)
+    }
+    return self.shifted(width, total, zeros)
+  }
+
+  // `factor * x + constant`, or `NONE` when the sum does not fit.
+  fn scaledSum(self: &mut Self, x: u32, factor: u128, constant: u128) -> Result<u32, AllocError> {
+    if let .Some(multiple) = self.multipleOf(x, factor) {
+      var sum = multiple
+      sum.constant = (sum.constant + constant) & sum.mask
+      return self.build(&sum, self.widthOf(x))
+    }
+    return .Ok(NONE)
+  }
+
+  /// `x + y`, wrapping.
+  pub fn add(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (w == 1) { return self.xor(x, y) }
+    if (self.isConst(x)) { return self.isConst(y) ? self.fold(.Add, w, x, y) : self.add(y, x) }
+    if (self.isConst(y)) {
+      const k = self.constValue(y)
+      if (k == 0) { return .Ok(x) }
+      const n = self.node(x)
+      if (!isLinear(n.op)) { return self.make(.Add, w, x, y, 0) }
+      if (n.op == .Add && self.isConst(n.b) && self.opOf(n.a) != .Shl) {
+        const total = (k + self.constValue(n.b)) & onesOf(w)
+        if (total == 0) { return .Ok(n.a) }
+        const last = try self.wide(w, total)
+        return self.make(.Add, w, n.a, last, 0)
+      }
+    }
+    if let .Some(found) = self.sumOf(x, 1, y, 1) {
+      var sum = found
+      self.mergeChoices(&mut sum)
+      return self.build(&sum, w)
+    }
+    return self.ordered(.Add, w, x, y)
+  }
+
+  /// `x - y`, wrapping.
+  pub fn sub(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (w == 1) { return self.xor(x, y) }
+    if (x == y) { return self.wide(w, 0) }
+    if (self.isConst(y)) {
+      const minus = try self.wide(w, 0 - self.constValue(y))
+      return self.add(x, minus)
+    }
+    if let .Some(found) = self.sumOf(x, 1, y, onesOf(w)) {
+      var sum = found
+      self.mergeChoices(&mut sum)
+      return self.build(&sum, w)
+    }
+    return self.make(.Sub, w, x, y, 0)
+  }
+
+  /// `x * y`, wrapping.
+  pub fn mul(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (w == 1) { return self.and(x, y) }
+    if (self.isConst(x)) { return self.isConst(y) ? self.fold(.Mul, w, x, y) : self.mul(y, x) }
+    if (self.isConst(y)) {
+      const product = try self.scaledSum(x, self.constValue(y), 0)
+      return product == NONE ? self.make(.Mul, w, x, y, 0) : .Ok(product)
+    }
+    const n = self.node(x)
+    const m = self.node(y)
+    if (self.enter()) {
+      const left = try self.mulQuotient(x, y)
+      const product = left != NONE ? left : try self.mulQuotient(y, x)
+      _ = try self.leave(product)
+      if (product != NONE) { return .Ok(product) }
+    }
+    if (n.op == .Zext && m.op == .Zext) {
+      const needed = self.widthOf(n.a) + self.widthOf(m.a)
+      if (needed < w) {
+        const p = try self.zext(n.a, needed)
+        const q = try self.zext(m.a, needed)
+        const product = try self.ordered(.Mul, needed, p, q)
+        return self.zext(product, w)
+      }
+    }
+    if (isLinear(n.op) || isLinear(m.op)) {
+      const product = try self.mulSums(x, y, w)
+      if (product != NONE) { return .Ok(product) }
+    }
+    return self.ordered(.Mul, w, x, y)
+  }
+
+  // `(f * (v / y) + rest) * y` as `f * (v - v % y) + rest * y`. A quotient times its divisor is at most `v`, so
+  // it does not wrap, also where the two are extended from fewer bits. For `y == 0` both are 0. Gives `NONE` if
+  // `x` has no such addend.
+  fn mulQuotient(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const m = self.node(y)
+    if (n.op == .Udiv) {
+      if (n.b != y) { return .Ok(NONE) }
+      const rest = try self.urem(n.a, y)
+      return self.sub(n.a, rest)
+    }
+    if (n.op == .Zext && m.op == .Zext && self.widthOf(n.a) == self.widthOf(m.a)) {
+      const product = self.opOf(n.a) == .Udiv ? try self.mulQuotient(n.a, m.a) : NONE
+      return product == NONE ? .Ok(NONE) : self.zext(product, self.widthOf(x))
+    }
+    if (n.op == .Extract) {
+      // The low bits of a product are the product of the low bits, so the product is made before the cut.
+      const divisor = n.b == 0 ? self.divisorIn(n.a) : NONE
+      if (divisor == NONE || try self.extract(divisor, 0, self.widthOf(x)) != y) { return .Ok(NONE) }
+      const product = try self.mulQuotient(n.a, divisor)
+      return product == NONE ? .Ok(NONE) : self.extract(product, 0, self.widthOf(x))
+    }
+    if (n.op == .Ite) {
+      // The two signs of a signed quotient. Longer choices would take too long.
+      if (self.opOf(n.b) == .Ite || self.opOf(n.c) == .Ite) { return .Ok(NONE) }
+      const p = try self.mulQuotient(n.b, y)
+      const q = p == NONE ? NONE : try self.mulQuotient(n.c, y)
+      return q == NONE ? .Ok(NONE) : self.ite(n.a, p, q)
+    }
+    if (!isLinear(n.op)) { return .Ok(NONE) }
+    if let .Some(found) = self.multipleOf(x, 1) {
+      var sum = found
+      for (var i = 0usize; i < sum.count; i++) {
+        const id = sum.ids[i]
+        const op = self.opOf(id)
+        if (op != .Udiv && op != .Zext && op != .Extract) { continue }
+        const product = try self.mulQuotient(id, y)
+        if (product == NONE) { continue }
+        const factor = sum.factors[i]
+        // Takes the addend out.
+        if (!sum.addTerm(id, 0 - factor)) { return .Ok(NONE) }
+        const others = try self.build(&sum, self.widthOf(x))
+        const rest = try self.mul(others, y)
+        if let .Some(total) = self.sumOf(product, factor, rest, 1) { return self.build(&total, self.widthOf(x)) }
+        return .Ok(NONE)
+      }
+    }
+    return .Ok(NONE)
+  }
+
+  // The divisor of a quotient `t`, or of the quotient in an arm of `t`, or `NONE`.
+  fn divisorIn(self: &Self, t: u32) -> u32 {
+    var n = self.node(t)
+    if (n.op == .Ite) { n = self.node(n.b) }
+    if (n.op == .Sub) { n = self.node(n.b) }
+    return n.op == .Udiv ? n.b : NONE
+  }
+
+  // `(f*s + k) * (g*t + l)` as a sum with the plain product `s*t`, so that products of the same two numbers
+  // meet. `NONE` when a side has more than one addend besides its constant.
+  fn mulSums(self: &mut Self, x: u32, y: u32, w: u32) -> Result<u32, AllocError> {
+    if let .Some(left) = self.multipleOf(x, 1) {
+      if let .Some(right) = self.multipleOf(y, 1) {
+        if (left.count > 1 || right.count > 1) { return .Ok(NONE) }
+        var sum = emptySum(w)
+        sum.constant = (left.constant * right.constant)&sum.mask
+        // A side can turn out to be a number.
+        var fits = true
+        if (left.count == 1 && right.count == 1) {
+          const product = try self.ordered(.Mul, w, left.ids[0], right.ids[0])
+          fits = sum.addTerm(product, left.factors[0] * right.factors[0])
+        }
+        if (left.count == 1) { fits = fits && sum.addTerm(left.ids[0], left.factors[0] * right.constant) }
+        if (right.count == 1) { fits = fits && sum.addTerm(right.ids[0], right.factors[0] * left.constant) }
+        return fits ? self.build(&sum, w) : .Ok(NONE)
+      }
+    }
+    return .Ok(NONE)
+  }
+
+  /// The unsigned quotient; all ones for a zero divisor.
+  pub fn udiv(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (self.isConst(x) && self.isConst(y)) { return self.fold(.Udiv, w, x, y) }
+    if (w == 1) {
+      const none = try self.not(y)
+      return self.or(none, x)
+    }
+    if (self.isConst(y)) {
+      const k = self.constValue(y)
+      if (k == 0) { return self.wide(w, onesOf(w)) }
+      if (isPower(k)) { return self.lshrBy(x, lowZeros(k)) }
+    }
+    const divisor = self.leastOf(y, BOUND_DEPTH)
+    if (divisor > 0) {
+      if (self.mostOf(x, BOUND_DEPTH) < divisor) { return self.wide(w, 0) }
+      const inner = self.commonWidth(x, y)
+      if (inner < w) {
+        const p = try self.extract(x, 0, inner)
+        const q = try self.extract(y, 0, inner)
+        const quotient = try self.udiv(p, q)
+        return self.zext(quotient, w)
+      }
+    }
+    return self.make(.Udiv, w, x, y, 0)
+  }
+
+  /// The unsigned remainder; `x` for a zero divisor.
+  pub fn urem(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (self.isConst(x) && self.isConst(y)) { return self.fold(.Urem, w, x, y) }
+    if (x == y) { return self.wide(w, 0) }
+    if (w == 1) {
+      const none = try self.not(y)
+      return self.and(x, none)
+    }
+    if (self.isConst(y)) {
+      const k = self.constValue(y)
+      if (k == 0) { return .Ok(x) }
+      if (isPower(k)) { return self.lowBits(x, lowZeros(k)) }
+    }
+    if (self.mostOf(x, BOUND_DEPTH) < self.leastOf(y, BOUND_DEPTH)) { return .Ok(x) }
+    const inner = self.commonWidth(x, y)
+    if (inner < w) {
+      const p = try self.extract(x, 0, inner)
+      const q = try self.extract(y, 0, inner)
+      const left = try self.urem(p, q)
+      return self.zext(left, w)
+    }
+    if (self.enter()) {
+      const rounded = try self.uremRounded(x, y)
+      _ = try self.leave(rounded)
+      if (rounded != NONE) { return .Ok(rounded) }
+    }
+    return self.make(.Urem, w, x, y, 0)
+  }
+
+  // The remainder of `v - v % y`, which is 0, and of `v - v % y + y`, which is 0 unless the sum wraps.
+  // Then the sum is below `y`. Also of a choice that has one of them. Else gives `NONE`.
+  fn uremRounded(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    if (n.op == .Ite) {
+      const first = self.opOf(n.b) == .Ite ? NONE : try self.uremRounded(n.b, y)
+      const second = self.opOf(n.c) == .Ite ? NONE : try self.uremRounded(n.c, y)
+      if (first == NONE && second == NONE) { return .Ok(NONE) }
+      const t = first != NONE ? first : try self.urem(n.b, y)
+      const e = second != NONE ? second : try self.urem(n.c, y)
+      return self.ite(n.a, t, e)
+    }
+    if (n.op != .Sub && n.op != .Add) { return .Ok(NONE) }
+    const w = self.widthOf(x)
+    if let .Some(sum) = self.multipleOf(x, 1) {
+      for (var i = 0usize; i < sum.count; i++) {
+        const rest = self.node(sum.ids[i])
+        if (rest.op != .Urem || rest.b != y || sum.factors[i] != onesOf(w)) { continue }
+        const all = try self.add(x, sum.ids[i])
+        const zero = try self.wide(w, 0)
+        if (all == rest.a) { return .Ok(zero) }
+        if (try self.add(rest.a, y) != all) { continue }
+        const isWrapped = try self.ult(x, y)
+        return self.ite(isWrapped, x, zero)
+      }
+    }
+    return .Ok(NONE)
+  }
+
+  // The narrowest width that holds both `x` and `y` as `Zext` and constant operands show it.
+  fn commonWidth(self: &Self, x: u32, y: u32) -> u32 {
+    const p = self.zextWidth(x)
+    const q = self.zextWidth(y)
+    return p > q ? p : q
+  }
+
+  fn zextWidth(self: &Self, t: u32) -> u32 {
+    const n = self._nodes.at(@cast<usize>(t))
+    if (n.op == .Zext) { return self.widthOf(n.a) }
+    if (n.op != .Constant) { return @cast<u32>(n.width) }
+    const bits = bitsOf(self.constValue(t))
+    return bits == 0 ? 1 : bits
+  }
+
+  fn negative(self: &mut Self, t: u32) -> Result<u32, AllocError> {
+    const zero = try self.wide(self.widthOf(t), 0)
+    return self.sub(zero, t)
+  }
+
+  fn signOf(self: &mut Self, t: u32) -> Result<u32, AllocError> { return self.extract(t, self.widthOf(t) - 1, 1) }
+
+  fn magnitude(self: &mut Self, t: u32, sign: u32) -> Result<u32, AllocError> {
+    const minus = try self.negative(t)
+    return self.ite(sign, minus, t)
+  }
+
+  /// The signed quotient, rounded toward zero. For a zero divisor: 1 if `x` is negative, else -1.
+  pub fn sdiv(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const p = try self.signOf(x)
+    const q = try self.signOf(y)
+    const above = try self.magnitude(x, p)
+    const below = try self.magnitude(y, q)
+    const quotient = try self.udiv(above, below)
+    const isNegative = try self.xor(p, q)
+    return self.magnitude(quotient, isNegative)
+  }
+
+  /// The signed remainder, with the sign of `x`; `x` for a zero divisor.
+  pub fn srem(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const p = try self.signOf(x)
+    const q = try self.signOf(y)
+    const above = try self.magnitude(x, p)
+    const below = try self.magnitude(y, q)
+    const left = try self.urem(above, below)
+    return self.magnitude(left, p)
+  }
+
+  // Bitwise operations.
+  /// The complement; for a boolean, the negation.
+  pub fn not(self: &mut Self, x: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const w = @cast<u32>(n.width)
+    if (n.op == .Constant) { return self.wide(w, flipped(self.constValue(x))) }
+    if (n.op == .Not) { return .Ok(n.a) }
+    if (w > 1) {
+      const isOffset = (n.op == .Add && self.isConst(n.b)) || (n.op == .Sub && self.isConst(n.a))
+      if (isOffset) {
+        const sum = try self.scaledSum(x, onesOf(w), onesOf(w))
+        if (sum != NONE) { return .Ok(sum) }
+      }
+      if (n.op == .Xor && self.isConst(n.b)) {
+        const k = try self.wide(w, flipped(self.constValue(n.b)))
+        return self.make(.Xor, w, n.a, k, 0)
+      }
+      if (n.op == .Ite && self.isConst(n.b) && self.isConst(n.c)) {
+        const p = try self.wide(w, flipped(self.constValue(n.b)))
+        const q = try self.wide(w, flipped(self.constValue(n.c)))
+        return self.ite(n.a, p, q)
+      }
+    }
+    return self.make(.Not, w, x, 0, 0)
+  }
+
+  pub fn and(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (x == y) { return .Ok(x) }
+    const w = self.widthOf(x)
+    if (self.isConst(x)) { return self.isConst(y) ? self.fold(.And, w, x, y) : self.and(y, x) }
+    if (self.isConst(y)) {
+      const k = self.constValue(y)
+      if (k == 0) { return .Ok(y) }
+      if (k == onesOf(w)) { return .Ok(x) }
+      if (isLowMask(k)) { return self.lowBits(x, bitsOf(k)) }
+    }
+    if (self.areOpposite(x, y)) { return self.wide(w, 0) }
+    if (self.enter()) {
+      const t = self.isConst(y) ? try self.andMask(x, y) : try self.andTerms(x, y)
+      return self.leave(t)
+    }
+    return self.ordered(.And, w, x, y)
+  }
+
+  // `x & mask` for a constant that is neither 0 nor a low mask.
+  fn andMask(self: &mut Self, x: u32, mask: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const w = @cast<u32>(n.width)
+    const k = self.constValue(mask)
+    match n.op {
+      .And => {
+        if (self.isConst(n.b)) {
+          const both = try self.wide(w, k & self.constValue(n.b))
+          return self.and(n.a, both)
+        }
+      },
+      .Or | .Xor => {
+        if (self.isConst(n.b) && (self.constValue(n.b) & k) == 0) { return self.and(n.a, mask) }
+      },
+      .Shl => {
+        // Bits that are 0 already need no mask.
+        if (self.isConst(n.b) && (k | onesOf(@cast<u32>(self.constLow(n.b)))) == onesOf(w)) { return .Ok(x) }
+      },
+      .Zext | .Concat | .Ite => { return self.splitBitwise(.And, x, mask) },
+      _ => {},
+    }
+    return self.make(.And, w, x, mask, 0)
+  }
+
+  fn andTerms(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    const first = try self.absorbed(x, y)
+    if (first != NONE) { return .Ok(first) }
+    const second = try self.absorbed(y, x)
+    if (second != NONE) { return .Ok(second) }
+    if (w == 1) {
+      const met = try self.andSpans(x, y)
+      return met != NONE ? .Ok(met) : self.ordered(.And, 1, x, y)
+    }
+    const n = self.node(x)
+    const m = self.node(y)
+    if (n.op == .Zext || m.op == .Zext) {
+      const p = self.zextWidth(x)
+      const q = self.zextWidth(y)
+      const inner = p < q ? p : q
+      const low = try self.extract(x, 0, inner)
+      const other = try self.extract(y, 0, inner)
+      const both = try self.and(low, other)
+      return self.zext(both, w)
+    }
+    if (self.isMaskChoice(&n)) { return self.maskChoice(&n, y) }
+    if (self.isMaskChoice(&m)) { return self.maskChoice(&m, x) }
+    return self.ordered(.And, w, x, y)
+  }
+
+  // Whether `n` is all ones or 0 by a condition.
+  fn isMaskChoice(self: &Self, n: &Node) -> bool {
+    if (n.op != .Ite || !self.isConst(n.b) || !self.isConst(n.c)) { return false }
+    const p = self.constValue(n.b)
+    const q = self.constValue(n.c)
+    return (p == 0 || q == 0) && (p | q) == onesOf(@cast<u32>(n.width))
+  }
+
+  fn maskChoice(self: &mut Self, mask: &Node, x: u32) -> Result<u32, AllocError> {
+    return self.constValue(mask.b) == 0 ? self.ite(mask.a, mask.b, x) : self.ite(mask.a, x, mask.c)
+  }
+
+  // `x & y` when `x` decides a part of `y`, else `NONE`.
+  fn absorbed(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const m = self.node(y)
+    if (m.op == .And) {
+      if (m.a == x || m.b == x) { return .Ok(y) }
+      if (self.areOpposite(x, m.a) || self.areOpposite(x, m.b)) { return self.wide(self.widthOf(x), 0) }
+    } else if (m.op == .Or) {
+      if (m.a == x || m.b == x) { return .Ok(x) }
+      if (self.areOpposite(x, m.a)) { return self.and(x, m.b) }
+      if (self.areOpposite(x, m.b)) { return self.and(x, m.a) }
+    } else if (m.op == .Ite && m.width == 1) {
+      if (m.a == x) { return self.and(x, m.b) }
+      if (self.areOpposite(x, m.a)) { return self.and(x, m.c) }
+    } else if (m.op == .Not) {
+      const p = self.node(m.a)
+      if (p.op == .And) {
+        if (self.areOpposite(x, p.a) || self.areOpposite(x, p.b)) { return .Ok(x) }
+        if (p.a == x || p.b == x) {
+          const rest = try self.not(p.a == x ? p.b : p.a)
+          return self.and(x, rest)
+        }
+      } else if (p.op == .Ite && p.width == 1 && (p.a == x || self.areOpposite(x, p.a))) {
+        const rest = try self.not(p.a == x ? p.b : p.c)
+        return self.and(x, rest)
+      }
+    }
+    return .Ok(NONE)
+  }
+
+  fn spanOf(self: &Self, t: u32) -> Span {
+    var n = self.node(t)
+    const isNegated = n.op == .Not
+    if (isNegated) { n = self.node(n.a) }
+    const isCompare = n.op == .Ult || (n.op == .Eq && !isNegated)
+    if (!isCompare || !self.isConst(n.b)) { return Span { .valid = false, .x = 0, .low = 0, .high = 0 } }
+    const k = self.constValue(n.b)
+    if (n.op == .Eq) { return Span { .valid = true, .x = n.a, .low = k, .high = k } }
+    // `x < 0` is never stored, so `k - 1` does not wrap.
+    if (isNegated) {
+      return Span { .valid = true, .x = n.a, .low = k, .high = onesOf(self.widthOf(n.a)) }
+    }
+    return Span { .valid = k > 0, .x = n.a, .low = 0, .high = k - 1 }
+  }
+
+  // `x and y` for comparisons of one term with constants, or `NONE` when both are needed.
+  fn andSpans(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const p = self.spanOf(x)
+    if (!p.valid) { return .Ok(NONE) }
+    const q = self.spanOf(y)
+    if (!q.valid || p.x != q.x) { return .Ok(NONE) }
+    const low = most2(p.low, q.low)
+    const high = least2(p.high, q.high)
+    if (low > high) { return .Ok(FALSE) }
+    if (low == p.low && high == p.high) { return .Ok(x) }
+    if (low == q.low && high == q.high) { return .Ok(y) }
+    if (low != high) { return .Ok(NONE) }
+    const only = try self.wide(self.widthOf(p.x), low)
+    return self.eq(p.x, only)
+  }
+
+  pub fn or(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (x == y) { return .Ok(x) }
+    const w = self.widthOf(x)
+    if (w == 1) {
+      const p = try self.not(x)
+      const q = try self.not(y)
+      const neither = try self.and(p, q)
+      return self.not(neither)
+    }
+    if (self.isConst(x)) { return self.isConst(y) ? self.fold(.Or, w, x, y) : self.or(y, x) }
+    if (self.isConst(y)) {
+      const k = self.constValue(y)
+      if (k == 0) { return .Ok(x) }
+      if (k == onesOf(w)) { return .Ok(y) }
+    }
+    if (self.areOpposite(x, y)) { return self.wide(w, onesOf(w)) }
+    if (self.enter()) {
+      const t = self.isConst(y) ? try self.orMask(x, y) : try self.orTerms(x, y)
+      return self.leave(t)
+    }
+    return self.ordered(.Or, w, x, y)
+  }
+
+  fn orMask(self: &mut Self, x: u32, mask: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const w = @cast<u32>(n.width)
+    const k = self.constValue(mask)
+    match n.op {
+      .Or => {
+        if (self.isConst(n.b)) {
+          const both = try self.wide(w, k | self.constValue(n.b))
+          return self.or(n.a, both)
+        }
+      },
+      .And => {
+        // `(a & j) | k` is `a | k` when `j` keeps every bit outside `k`.
+        if (self.isConst(n.b) && (self.constValue(n.b) | k) == onesOf(w)) { return self.or(n.a, mask) }
+      },
+      .Zext | .Concat | .Ite => { return self.splitBitwise(.Or, x, mask) },
+      _ => {},
+    }
+    return self.make(.Or, w, x, mask, 0)
+  }
+
+  fn orTerms(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const m = self.node(y)
+    const w = @cast<u32>(n.width)
+    if (m.op == .Or) {
+      if (m.a == x || m.b == x) { return .Ok(y) }
+      if (self.areOpposite(x, m.a) || self.areOpposite(x, m.b)) { return self.wide(w, onesOf(w)) }
+    }
+    if (n.op == .Or) {
+      if (n.a == y || n.b == y) { return .Ok(x) }
+      if (self.areOpposite(y, n.a) || self.areOpposite(y, n.b)) { return self.wide(w, onesOf(w)) }
+    }
+    if (m.op == .And && (m.a == x || m.b == x)) { return .Ok(x) }
+    if (n.op == .And && (n.a == y || n.b == y)) { return .Ok(y) }
+    const joined = try self.joined(.Or, x, y)
+    return joined != NONE ? .Ok(joined) : self.ordered(.Or, w, x, y)
+  }
+
+  // `x op y`, for `Or` and `Xor`, of parts that meet at a bit or that end below one: how bytes are
+  // put together into a word. `NONE` for anything else.
+  fn joined(self: &mut Self, op: Op, x: u32, y: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const m = self.node(y)
+    const w = @cast<u32>(n.width)
+    const p = self.commonWidth(x, y)
+    if (p < w) {
+      const low = try self.extract(x, 0, p)
+      const other = try self.extract(y, 0, p)
+      const both = try self.bitwise(op, low, other)
+      return self.zext(both, w)
+    }
+    const from = self.lowGap(&n)
+    const to = self.lowGap(&m)
+    // Both parts are 0 below `by`, or one is and the other ends there.
+    const by = from != 0 && to != 0 ? (from < to ? from : to) : from + to
+    if (by == 0) { return .Ok(NONE) }
+    const isSplit = (from != 0 && to != 0) || self.zextWidth(x) <= by || self.zextWidth(y) <= by ||
+      (n.op == .Concat && self.widthOf(n.b) == by) || (m.op == .Concat && self.widthOf(m.b) == by)
+    if (!isSplit) { return .Ok(NONE) }
+    const above = try self.extract(x, by, w - by)
+    const aboveOther = try self.extract(y, by, w - by)
+    const high = try self.bitwise(op, above, aboveOther)
+    const below = try self.extract(x, 0, by)
+    const belowOther = try self.extract(y, 0, by)
+    const low = try self.bitwise(op, below, belowOther)
+    return self.concat(high, low)
+  }
+
+  // How many low bits the shape of `n` shows to be 0.
+  fn lowGap(self: &Self, n: &Node) -> u32 {
+    if (n.op == .Shl && self.isConst(n.b)) { return @cast<u32>(self.constLow(n.b)) }
+    if (n.op != .Concat || !self.isConst(n.b)) { return 0 }
+    return self.constValue(n.b) == 0 ? self.widthOf(n.b) : 0
+  }
+
+  fn bitwise(self: &mut Self, op: Op, x: u32, y: u32) -> Result<u32, AllocError> {
+    return match op {
+      .And => self.and(x, y),
+      .Or => self.or(x, y),
+      _ => self.xor(x, y),
+    }
+  }
+
+  // `x op mask` for a `Zext`, `Concat` or `Ite` and a constant: part by part.
+  fn splitBitwise(self: &mut Self, op: Op, x: u32, mask: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const w = @cast<u32>(n.width)
+    const k = self.constValue(mask)
+    if (n.op == .Ite) {
+      if (!self.hasConstArm(&n)) { return self.make(op, w, x, mask, 0) }
+      const p = try self.bitwise(op, n.b, mask)
+      const q = try self.bitwise(op, n.c, mask)
+      return self.ite(n.a, p, q)
+    }
+    const at = n.op == .Zext ? self.widthOf(n.a) : self.widthOf(n.b)
+    const lowMask = try self.wide(at, k)
+    const highMask = try self.wide(w - at, k >> at)
+    const low = try self.bitwise(op, n.op == .Zext ? n.a : n.b, lowMask)
+    if (n.op == .Zext) { return op == .And ? self.zext(low, w) : self.concat(highMask, low) }
+    const high = try self.bitwise(op, n.a, highMask)
+    return self.concat(high, low)
+  }
+
+  pub fn xor(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (x == y) { return self.wide(w, 0) }
+    if (self.isConst(x)) { return self.isConst(y) ? self.fold(.Xor, w, x, y) : self.xor(y, x) }
+    const n = self.node(x)
+    if (self.isConst(y)) {
+      const k = self.constValue(y)
+      if (k == 0) { return .Ok(x) }
+      if (k == onesOf(w)) { return self.not(x) }
+      if (n.op == .Not || (n.op == .Xor && self.isConst(n.b))) {
+        const other = n.op == .Not ? onesOf(w) : self.constValue(n.b)
+        const both = try self.wide(w, k ^ other)
+        return self.enter() ? self.leaveXor(n.a, both) : self.make(.Xor, w, x, y, 0)
+      }
+    }
+    if (self.enter()) {
+      const t = try self.xorTerms(x, y)
+      return self.leave(t)
+    }
+    return self.ordered(.Xor, w, x, y)
+  }
+
+  fn leaveXor(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const t = try self.xor(x, y)
+    return self.leave(t)
+  }
+
+  fn xorTerms(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const m = self.node(y)
+    const w = @cast<u32>(n.width)
+    if (m.op == .Constant) {
+      if (n.op == .Zext || n.op == .Concat || n.op == .Ite) { return self.splitBitwise(.Xor, x, y) }
+      return self.make(.Xor, w, x, y, 0)
+    }
+    if (n.op == .Not || m.op == .Not) {
+      const p = n.op == .Not ? n.a : x
+      const q = m.op == .Not ? m.a : y
+      const t = try self.xor(p, q)
+      return n.op == m.op ? .Ok(t) : self.not(t)
+    }
+    if (m.op == .Xor && (m.a == x || m.b == x)) { return .Ok(m.a == x ? m.b : m.a) }
+    if (n.op == .Xor && (n.a == y || n.b == y)) { return .Ok(n.a == y ? n.b : n.a) }
+    const joined = try self.joined(.Xor, x, y)
+    return joined != NONE ? .Ok(joined) : self.ordered(.Xor, w, x, y)
+  }
+
+  /// `not x or y`.
+  pub fn implies(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const q = try self.not(y)
+    const broken = try self.and(x, q)
+    return self.not(broken)
+  }
+
+  // Shifts.
+  /// `x << y`; 0 when `y` is the width or more.
+  pub fn shl(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (self.leastOf(y, BOUND_DEPTH) >= @cast<u128>(w)) { return self.wide(w, 0) }
+    if (self.isConst(y)) { return self.shlBy(x, @cast<u32>(self.constLow(y))) }
+    if (w == 1) {
+      const stays = try self.not(y)
+      return self.and(x, stays)
+    }
+    if (self.isConst(x) && self.constValue(x) == 0) { return .Ok(x) }
+    return self.make(.Shl, w, x, y, 0)
+  }
+
+  fn shlBy(self: &mut Self, x: u32, by: u32) -> Result<u32, AllocError> {
+    if (by == 0) { return .Ok(x) }
+    const t = try self.scaledSum(x, 1u128 << by, 0)
+    return t == NONE ? self.shifted(self.widthOf(x), x, by) : .Ok(t)
+  }
+
+  /// `x >> y` with zeros from above; 0 when `y` is the width or more.
+  pub fn lshr(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (self.leastOf(y, BOUND_DEPTH) >= @cast<u128>(w)) { return self.wide(w, 0) }
+    if (self.isConst(y)) { return self.lshrBy(x, @cast<u32>(self.constLow(y))) }
+    if (w == 1) {
+      const stays = try self.not(y)
+      return self.and(x, stays)
+    }
+    if (self.isConst(x) && self.constValue(x) == 0) { return .Ok(x) }
+    return self.make(.Lshr, w, x, y, 0)
+  }
+
+  // `by` is less than the width.
+  fn lshrBy(self: &mut Self, x: u32, by: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    const high = try self.extract(x, by, w - by)
+    return self.zext(high, w)
+  }
+
+  /// `x >> y` with copies of the sign from above, also when `y` is the width or more.
+  pub fn ashr(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (w == 1) { return .Ok(x) }
+    const least = self.leastOf(y, BOUND_DEPTH)
+    if (self.isConst(y) || least >= @cast<u128>(w)) {
+      const by = least >= @cast<u128>(w) ? w - 1 : @cast<u32>(least)
+      const high = try self.extract(x, by, w - by)
+      return self.sext(high, w)
+    }
+    if (self.isNonNegative(x)) { return self.lshr(x, y) }
+    return self.make(.Ashr, w, x, y, 0)
+  }
+
+  // Comparisons.
+  /// Whether `x` equals `y`.
+  pub fn eq(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (x == y) { return .Ok(TRUE) }
+    if (self.widthOf(x) == 1) {
+      const differs = try self.xor(x, y)
+      return self.not(differs)
+    }
+    if (self.isConst(x)) { return self.isConst(y) ? .Ok(FALSE) : self.eq(y, x) }
+    if (self.enter()) {
+      const t = self.isConst(y) ? try self.eqConst(x, self.constValue(y)) : try self.eqTerms(x, y)
+      return self.leave(t)
+    }
+    return self.ordered(.Eq, 1, x, y)
+  }
+
+  /// Solves `x == y` for a variable, or a widened one, that the sums `x` and `y` have once: gives what it
+  /// equals and puts it in `addend`. The newest one made before `addend` is taken. `NONE` if there is none.
+  pub fn isolate(self: &mut Self, x: u32, y: u32, addend: &mut u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if let .Some(difference) = self.sumOf(x, 1, y, onesOf(w)) {
+      var sum = difference
+      // The addends are in the order in which they were made.
+      for (var i = sum.count; i > 0; i--) {
+        const t = sum.ids[i - 1]
+        const factor = sum.factors[i - 1]
+        const isPlain = self.isVariable(t) || (self.opOf(t) == .Zext && self.isVariable(self.node(t).a))
+        if (t >= *addend || !isPlain || (factor != 1 && factor != sum.mask)) { continue }
+        *addend = t
+        if (!sum.addTerm(t, 0 - factor)) { break }
+        if (factor == 1) { sum.negate() }
+        return self.build(&sum, w)
+      }
+    }
+    return .Ok(NONE)
+  }
+
+  fn eqValue(self: &mut Self, x: u32, value: u128) -> Result<u32, AllocError> {
+    const k = try self.wide(self.widthOf(x), value)
+    return self.eq(x, k)
+  }
+
+  fn eqConst(self: &mut Self, x: u32, k: u128) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const w = @cast<u32>(n.width)
+    const all = onesOf(w)
+    const isFixed = arityOf(n.op) == 2 && self.isConst(n.b)
+    const c: u128 = isFixed ? self.constValue(n.b) : 0
+    match n.op {
+      .Zext => { return k > onesOf(self.widthOf(n.a)) ? .Ok(FALSE) : self.eqValue(n.a, k) },
+      .Sext => {
+        const inner = self.widthOf(n.a)
+        const isReached = (@cast<u128>(signedOf(k & onesOf(inner), inner)) & all) == k
+        return isReached ? self.eqValue(n.a, k) : .Ok(FALSE)
+      },
+      .Concat => {
+        const high = try self.eqValue(n.a, k >> self.widthOf(n.b))
+        if (high == FALSE) { return .Ok(FALSE) }
+        const low = try self.eqValue(n.b, k)
+        return self.and(high, low)
+      },
+      .Not => { return self.eqValue(n.a, flipped(k)) },
+      .Xor => { if (isFixed) { return self.eqValue(n.a, k ^ c) } },
+      .And => {
+        if (isFixed) {
+          if ((k & flipped(c)) != 0) { return .Ok(FALSE) }
+          const from = lowZeros(c)
+          if (isLowMask(c >> from)) {
+            const field = try self.extract(n.a, from, bitsOf(c) - from)
+            return self.eqValue(field, k >> from)
+          }
+        }
+      },
+      .Or => {
+        if (isFixed && (c & flipped(k)) != 0) { return .Ok(FALSE) }
+        if (k == 0) {
+          const p = try self.eqValue(n.a, 0)
+          const q = try self.eqValue(n.b, 0)
+          return self.and(p, q)
+        }
+      },
+      .Shl => {
+        if (isFixed) {
+          const by = @cast<u32>(c)
+          if ((k & onesOf(by)) != 0) { return .Ok(FALSE) }
+          const kept = try self.extract(n.a, 0, w - by)
+          return self.eqValue(kept, k >> by)
+        }
+      },
+      .Add => { if (isFixed) { return self.eqValue(n.a, k - c) } },
+      .Sub => {
+        if (self.isConst(n.a)) { return self.eqValue(n.b, self.constValue(n.a) - k) }
+        const value = try self.wide(w, k)
+        return self.eqSum(x, value)
+      },
+      .Mul => {
+        // An odd factor has an inverse. Each step doubles the number of its correct bits.
+        if (isFixed && (c & 1) != 0) {
+          var inverse = c
+          for (var i = 0; i < 6; i++) { inverse *= 2 - c * inverse }
+          return self.eqValue(n.a, k * inverse)
+        }
+      },
+      .Ite => {
+        const p = self.isConst(n.b)
+        const q = self.isConst(n.c)
+        if (p || q) {
+          const first = p ? self.flag(self.constValue(n.b) == k) : try self.eqValue(n.b, k)
+          const second = q ? self.flag(self.constValue(n.c) == k) : try self.eqValue(n.c, k)
+          return self.ite(n.a, first, second)
+        }
+      },
+      .Popcount => { if (k == 0) { return self.eqValue(n.a, 0) } },
+      .Clz | .Ctz => { if (k == @cast<u128>(w)) { return self.eqValue(n.a, 0) } },
+      _ => {},
+    }
+    const value = try self.wide(w, k)
+    return self.make(.Eq, 1, x, value, 0)
+  }
+
+  fn eqTerms(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const m = self.node(y)
+    if (n.op == .Zext && m.op == .Zext) {
+      const inner = self.commonWidth(x, y)
+      const p = try self.extract(x, 0, inner)
+      const q = try self.extract(y, 0, inner)
+      return self.eq(p, q)
+    }
+    if (n.op == .Sext && m.op == .Sext && self.widthOf(n.a) == self.widthOf(m.a)) { return self.eq(n.a, m.a) }
+    if (isLinear(n.op) || isLinear(m.op)) { return self.eqSum(x, y) }
+    if (n.op == .Concat && m.op == .Concat && self.widthOf(n.b) == self.widthOf(m.b)) {
+      const high = try self.eq(n.a, m.a)
+      if (high == FALSE) { return .Ok(FALSE) }
+      const low = try self.eq(n.b, m.b)
+      return self.and(high, low)
+    }
+    if (n.op == .Ite && (n.b == y || n.c == y)) { return self.eqArm(&n, y) }
+    if (m.op == .Ite && (m.b == x || m.c == x)) { return self.eqArm(&m, x) }
+    return self.ordered(.Eq, 1, x, y)
+  }
+
+  // Whether a choice equals `y`, one of its arms.
+  fn eqArm(self: &mut Self, choice: &Node, y: u32) -> Result<u32, AllocError> {
+    const first = try self.eq(choice.b, y)
+    const second = try self.eq(choice.c, y)
+    return self.ite(choice.a, first, second)
+  }
+
+  // Cancels what both sides have in common.
+  fn eqSum(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if let .Some(found) = self.sumOf(x, 1, y, onesOf(w)) {
+      var difference = found
+      self.mergeChoices(&mut difference)
+      const same = try self.isZero(&difference, w)
+      if (same != NONE) { return .Ok(same) }
+    }
+    return self.ordered(.Eq, 1, x, y)
+  }
+
+  // Whether `sum` is 0, as an equation of two sums with small factors. `NONE` when one of them does not fit.
+  fn isZero(self: &mut Self, difference: &Sum, w: u32) -> Result<u32, AllocError> {
+    var sum = *difference
+    if (sum.count == 0) { return .Ok(self.flag(sum.constant == 0)) }
+    // `2^zeros * rest + constant == 0` needs the low bits of the constant to be 0.
+    const constant = sum.constant
+    sum.constant = 0
+    const zeros = sum.commonZeros()
+    if ((constant & onesOf(zeros)) != 0) { return .Ok(FALSE) }
+    sum.constant = constant >> zeros
+    sum.mask = onesOf(w - zeros)
+    for (var i = 0usize; i < sum.count; i++) { sum.factors[i] >>= zeros }
+    const half = signBit(w - zeros)
+    if (sum.factors[0] > half) { sum.negate() }
+    var left = emptySum(w - zeros)
+    var right = emptySum(w - zeros)
+    right.constant = (0 - sum.constant) & sum.mask
+    for (var i = 0usize; i < sum.count; i++) {
+      const id = zeros == 0 ? sum.ids[i] : try self.extract(sum.ids[i], 0, w - zeros)
+      const factor = sum.factors[i]
+      const fits = factor > half ? self.collect(&mut right, id, 0 - factor) : self.collect(&mut left, id, factor)
+      if (!fits) { return .Ok(NONE) }
+    }
+    const p = try self.build(&left, w - zeros)
+    const q = try self.build(&right, w - zeros)
+    // What is left may be a plain comparison, or terms that got simpler in fewer bits.
+    if (zeros != 0 || self.isConst(q) || (!isLinear(self.opOf(p)) && !isLinear(self.opOf(q)))) { return self.eq(p, q) }
+    return self.ordered(.Eq, 1, p, q)
+  }
+
+  pub fn ne(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const same = try self.eq(x, y)
+    return self.not(same)
+  }
+
+  /// Unsigned `x < y`.
+  pub fn ult(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (x == y) { return .Ok(FALSE) }
+    const w = self.widthOf(x)
+    if (self.isConst(x) && self.isConst(y)) { return .Ok(self.flag(self.constValue(x) < self.constValue(y))) }
+    if (w == 1) {
+      const isZero = try self.not(x)
+      return self.and(isZero, y)
+    }
+    if (self.isConst(x)) {
+      // `k < y` is `not (y < k + 1)`.
+      const k = self.constValue(x)
+      if (k == onesOf(w)) { return .Ok(FALSE) }
+      const next = try self.wide(w, k + 1)
+      const isBelow = try self.ult(y, next)
+      return self.not(isBelow)
+    }
+    if (self.enter()) {
+      const t = self.isConst(y) ? try self.ultConst(x, self.constValue(y)) : try self.ultTerms(x, y)
+      return self.leave(t)
+    }
+    return self.make(.Ult, 1, x, y, 0)
+  }
+
+  fn ultValue(self: &mut Self, x: u32, value: u128) -> Result<u32, AllocError> {
+    const k = try self.wide(self.widthOf(x), value)
+    return self.ult(x, k)
+  }
+
+  fn ultConst(self: &mut Self, x: u32, k: u128) -> Result<u32, AllocError> {
+    if (self.leastOf(x, BOUND_DEPTH) >= k) { return .Ok(FALSE) }
+    if (self.mostOf(x, BOUND_DEPTH) < k) { return .Ok(TRUE) }
+    const n = self.node(x)
+    const w = @cast<u32>(n.width)
+    if (k == 1) { return self.eqValue(x, 0) }
+    if (k == onesOf(w)) {
+      const isMost = try self.eqValue(x, k)
+      return self.not(isMost)
+    }
+    if (k == signBit(w)) {
+      const sign = try self.signOf(x)
+      return self.not(sign)
+    }
+    match n.op {
+      // The bounds decided every `k` that does not fit the narrower width.
+      .Zext => { if (k <= onesOf(self.widthOf(n.a))) { return self.ultValue(n.a, k) } },
+      .Not => {
+        const isBelow = try self.ultValue(n.a, 0 - k)
+        return self.not(isBelow)
+      },
+      .Concat => {
+        const by = self.widthOf(n.b)
+        if ((k & onesOf(by)) == 0) { return self.ultValue(n.a, k >> by) }
+        if (self.isConst(n.a) && self.constValue(n.a) == k >> by) { return self.ultValue(n.b, k) }
+      },
+      .Ite => {
+        if (self.hasConstArm(&n)) {
+          const p = try self.ultValue(n.b, k)
+          const q = try self.ultValue(n.c, k)
+          return self.ite(n.a, p, q)
+        }
+      },
+      .Udiv => {
+        if (self.isConst(n.b)) {
+          const by = self.constValue(n.b)
+          if (by != 0 && k <= divided(onesOf(w), by)) { return self.ultValue(n.a, k * by) }
+        }
+      },
+      _ => {},
+    }
+    const bound = try self.wide(w, k)
+    return self.make(.Ult, 1, x, bound, 0)
+  }
+
+  fn ultTerms(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (self.isPartOf(y, x)) { return .Ok(FALSE) }
+    const n = self.node(x)
+    const m = self.node(y)
+    const w = @cast<u32>(n.width)
+    if (n.op == .Urem && n.b == y) {
+      const isZero = try self.eqValue(y, 0)
+      return self.not(isZero)
+    }
+    const inner = self.commonWidth(x, y)
+    if (inner < w) {
+      const p = try self.extract(x, 0, inner)
+      const q = try self.extract(y, 0, inner)
+      return self.ult(p, q)
+    }
+    if (n.op == .Not && m.op == .Not) { return self.ult(m.a, n.a) }
+    if (n.op == .Concat && m.op == .Concat && self.widthOf(n.b) == self.widthOf(m.b)) {
+      if (n.a == m.a) { return self.ult(n.b, m.b) }
+      if (n.b == m.b) { return self.ult(n.a, m.a) }
+    }
+    if (self.mostOf(x, BOUND_DEPTH) < self.leastOf(y, BOUND_DEPTH)) { return .Ok(TRUE) }
+    if (self.leastOf(x, BOUND_DEPTH) >= self.mostOf(y, BOUND_DEPTH)) { return .Ok(FALSE) }
+    // An arm that nothing is below, or that is below nothing.
+    if (m.op == .Ite && (m.b == x || m.c == x || self.isNumber(m.b, 0) || self.isNumber(m.c, 0))) {
+      const p = try self.ult(x, m.b)
+      const q = try self.ult(x, m.c)
+      return self.ite(m.a, p, q)
+    }
+    if (n.op == .Ite && (n.b == y || n.c == y || self.isNumber(n.b, onesOf(w)) || self.isNumber(n.c, onesOf(w)))) {
+      const p = try self.ult(n.b, y)
+      const q = try self.ult(n.c, y)
+      return self.ite(n.a, p, q)
+    }
+    return self.make(.Ult, 1, x, y, 0)
+  }
+
+  fn isNumber(self: &Self, t: u32, value: u128) -> bool { return self.isConst(t) && self.constValue(t) == value }
+
+  /// Signed `x < y`.
+  pub fn slt(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    if (x == y) { return .Ok(FALSE) }
+    const w = self.widthOf(x)
+    if (w == 1) {
+      const isZero = try self.not(y)
+      return self.and(x, isZero)
+    }
+    if (self.isConst(x)) {
+      const k = signedOf(self.constValue(x), w)
+      if (self.isConst(y)) { return .Ok(self.flag(k < signedOf(self.constValue(y), w))) }
+      if (self.constValue(x) == signBit(w) - 1) { return .Ok(FALSE) }
+      const next = try self.wide(w, @cast<u128>(k) + 1)
+      const isBelow = try self.slt(y, next)
+      return self.not(isBelow)
+    }
+    if (self.enter()) {
+      const t = self.isConst(y) ? try self.sltConst(x, self.constValue(y)) : try self.sltTerms(x, y)
+      return self.leave(t)
+    }
+    return self.make(.Slt, 1, x, y, 0)
+  }
+
+  fn sltValue(self: &mut Self, x: u32, value: u128) -> Result<u32, AllocError> {
+    const k = try self.wide(self.widthOf(x), value)
+    return self.slt(x, k)
+  }
+
+  fn sltConst(self: &mut Self, x: u32, value: u128) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const w = @cast<u32>(n.width)
+    const k = signedOf(value, w)
+    if (value == signBit(w)) { return .Ok(FALSE) }
+    if (k == 0) { return self.signOf(x) }
+    if (self.isNonNegative(x)) { return k < 0 ? .Ok(FALSE) : self.ultValue(x, value) }
+    if (n.op == .Sext) {
+      const inner = self.widthOf(n.a)
+      const least = signedOf(signBit(inner), inner)
+      if (k <= least) { return .Ok(FALSE) }
+      return k > -(least + 1) ? .Ok(TRUE) : self.sltValue(n.a, value)
+    }
+    if (self.hasConstArm(&n)) {
+      const p = try self.sltValue(n.b, value)
+      const q = try self.sltValue(n.c, value)
+      return self.ite(n.a, p, q)
+    }
+    const bound = try self.wide(w, value)
+    return self.make(.Slt, 1, x, bound, 0)
+  }
+
+  fn sltTerms(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const n = self.node(x)
+    const m = self.node(y)
+    if (n.op == .Sext && m.op == .Sext) {
+      const p = self.widthOf(n.a)
+      const q = self.widthOf(m.a)
+      const inner = p > q ? p : q
+      const left = try self.sext(n.a, inner)
+      const right = try self.sext(m.a, inner)
+      return self.slt(left, right)
+    }
+    if (self.isNonNegative(x) && self.isNonNegative(y)) { return self.ult(x, y) }
+    return self.make(.Slt, 1, x, y, 0)
+  }
+
+  /// Unsigned `x <= y`.
+  pub fn ule(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const isAbove = try self.ult(y, x)
+    return self.not(isAbove)
+  }
+
+  /// Signed `x <= y`.
+  pub fn sle(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const isAbove = try self.slt(y, x)
+    return self.not(isAbove)
+  }
+
+  pub fn ugt(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> { return self.ult(y, x) }
+  pub fn uge(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> { return self.ule(y, x) }
+  pub fn sgt(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> { return self.slt(y, x) }
+  pub fn sge(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> { return self.sle(y, x) }
+
+  // Choices.
+  /// `t` where `condition` holds, else `e`.
+  pub fn ite(self: &mut Self, condition: u32, t: u32, e: u32) -> Result<u32, AllocError> {
+    if (condition == TRUE || t == e) { return .Ok(t) }
+    if (condition == FALSE) { return .Ok(e) }
+    const n = self.node(condition)
+    if (n.op == .Not) { return self.ite(n.a, e, t) }
+    const w = self.widthOf(t)
+    if (self.enter()) {
+      const choice = w == 1 ? try self.iteFlag(condition, t, e) : try self.iteTerms(condition, t, e)
+      return self.leave(choice)
+    }
+    return self.make(.Ite, w, condition, t, e)
+  }
+
+  fn iteFlag(self: &mut Self, c: u32, t: u32, e: u32) -> Result<u32, AllocError> {
+    if (t == TRUE || t == c) { return self.or(c, e) }
+    if (e == FALSE || e == c) { return self.and(c, t) }
+    if (t == FALSE || self.areOpposite(c, t)) {
+      const other = try self.not(c)
+      return self.and(other, e)
+    }
+    if (e == TRUE || self.areOpposite(c, e)) { return self.implies(c, t) }
+    if (self.areOpposite(t, e)) { return self.eq(c, t) }
+    return self.iteTerms(c, t, e)
+  }
+
+  fn iteTerms(self: &mut Self, c: u32, t: u32, e: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(t)
+    const n = self.node(t)
+    const m = self.node(e)
+    // One arm is another choice by the same condition, or shares an arm with this one.
+    if (n.op == .Ite) {
+      if (n.a == c) { return self.ite(c, n.b, e) }
+      if (n.c == e) {
+        const both = try self.and(c, n.a)
+        return self.ite(both, n.b, e)
+      }
+      if (n.b == e) {
+        const other = try self.not(n.a)
+        const both = try self.and(c, other)
+        return self.ite(both, n.c, e)
+      }
+    }
+    if (m.op == .Ite) {
+      if (m.a == c) { return self.ite(c, t, m.c) }
+      if (m.b == t) {
+        const either = try self.or(c, m.a)
+        return self.ite(either, t, m.c)
+      }
+      if (m.c == t) {
+        const either = try self.implies(m.a, c)
+        return self.ite(either, t, m.b)
+      }
+    }
+    const k = self.node(c)
+    if (k.op == .Eq && ((k.a == t && k.b == e) || (k.a == e && k.b == t))) { return .Ok(e) }
+    if (w > 1 && n.op == .Constant && m.op == .Constant) {
+      const p = self.constValue(t)
+      const q = self.constValue(e)
+      if (p == 1 && q == 0) { return self.zext(c, w) }
+      if (p == 0 && q == 1) {
+        const other = try self.not(c)
+        return self.zext(other, w)
+      }
+    } else if (n.op == .Zext || m.op == .Zext) {
+      const inner = self.commonWidth(t, e)
+      if (inner < w) {
+        const p = try self.extract(t, 0, inner)
+        const q = try self.extract(e, 0, inner)
+        const choice = try self.ite(c, p, q)
+        return self.zext(choice, w)
+      }
+    }
+    return self.make(.Ite, w, c, t, e)
+  }
+
+  // Widths.
+  /// The `width` bits of `t` from bit `from`.
+  pub fn extract(self: &mut Self, t: u32, from: u32, width: u32) -> Result<u32, AllocError> {
+    const n = self.node(t)
+    if (width == @cast<u32>(n.width)) { return .Ok(t) }
+    if (n.op == .Constant) { return self.wide(width, self.constValue(t) >> from) }
+    if (n.op != .Variable && self.enter()) {
+      const part = try self.extractInto(t, &n, from, width)
+      return self.leave(part)
+    }
+    return self.make(.Extract, width, t, from, 0)
+  }
+
+  // The low `count` bits of `x`, zero-extended back.
+  fn lowBits(self: &mut Self, x: u32, count: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(x)
+    if (count == 0) { return self.wide(w, 0) }
+    const low = try self.extract(x, 0, count)
+    return self.zext(low, w)
+  }
+
+  fn extractInto(self: &mut Self, t: u32, n: &Node, from: u32, width: u32) -> Result<u32, AllocError> {
+    const end = from + width
+    match n.op {
+      .Extract => { return self.extract(n.a, from + n.b, width) },
+      .Concat => {
+        const at = self.widthOf(n.b)
+        if (end <= at) { return self.extract(n.b, from, width) }
+        if (from >= at) { return self.extract(n.a, from - at, width) }
+        const high = try self.extract(n.a, 0, end - at)
+        const low = try self.extract(n.b, from, at - from)
+        return self.concat(high, low)
+      },
+      .Zext | .Sext => {
+        const at = self.widthOf(n.a)
+        if (end <= at) { return self.extract(n.a, from, width) }
+        if (n.op == .Zext && from >= at) { return self.wide(width, 0) }
+        const start = from >= at ? at - 1 : from
+        const inner = try self.extract(n.a, start, at - start)
+        return n.op == .Zext ? self.zext(inner, width) : self.sext(inner, width)
+      },
+      .Not => {
+        const x = try self.extract(n.a, from, width)
+        return self.not(x)
+      },
+      .And | .Or | .Xor => {
+        const x = try self.extract(n.a, from, width)
+        const y = try self.extract(n.b, from, width)
+        return self.bitwise(n.op, x, y)
+      },
+      .Ite => {
+        if (self.hasConstArm(n)) {
+          const x = try self.extract(n.b, from, width)
+          const y = try self.extract(n.c, from, width)
+          return self.ite(n.a, x, y)
+        }
+      },
+      .Shl => {
+        if (self.isConst(n.b)) {
+          const by = @cast<u32>(self.constLow(n.b))
+          if (end <= by) { return self.wide(width, 0) }
+          if (from >= by) { return self.extract(n.a, from - by, width) }
+          if (from == 0) {
+            const x = try self.extract(n.a, 0, width)
+            return self.shlBy(x, by)
+          }
+          const high = try self.extract(n.a, 0, end - by)
+          const low = try self.wide(by - from, 0)
+          return self.concat(high, low)
+        }
+      },
+      .Add | .Sub | .Mul => {
+        // The low bits of the result depend on the low bits of the operands alone.
+        if (from == 0) {
+          const x = try self.extract(n.a, 0, width)
+          const y = try self.extract(n.b, 0, width)
+          return match n.op {
+            .Add => self.add(x, y),
+            .Sub => self.sub(x, y),
+            _ => self.mul(x, y),
+          }
+        }
+      },
+      _ => {},
+    }
+    return self.make(.Extract, width, t, from, 0)
+  }
+
+  /// The bits of `high` above those of `low`.
+  pub fn concat(self: &mut Self, high: u32, low: u32) -> Result<u32, AllocError> {
+    const by = self.widthOf(low)
+    const w = self.widthOf(high) + by
+    if (self.isConst(high)) {
+      const k = self.constValue(high)
+      if (self.isConst(low)) { return self.wide(w, (k << by) | self.constValue(low)) }
+      if (k == 0) { return self.zext(low, w) }
+    }
+    if (self.enter()) {
+      const t = try self.concatTerms(high, low, w)
+      return self.leave(t)
+    }
+    return self.make(.Concat, w, high, low, 0)
+  }
+
+  fn concatTerms(self: &mut Self, high: u32, low: u32, w: u32) -> Result<u32, AllocError> {
+    const n = self.node(high)
+    const m = self.node(low)
+    if (n.op == .Zext) {
+      const rest = try self.concat(n.a, low)
+      return self.zext(rest, w)
+    }
+    // Pieces nest to the right.
+    if (n.op == .Concat) {
+      const rest = try self.concat(n.b, low)
+      return self.concat(n.a, rest)
+    }
+    const direct = try self.rejoined(&n, low)
+    if (direct != NONE) { return .Ok(direct) }
+    if (m.op == .Concat) {
+      if (n.op == .Constant && self.isConst(m.a)) {
+        const both = try self.concat(high, m.a)
+        return self.concat(both, m.b)
+      }
+      const joined = try self.rejoined(&n, m.a)
+      if (joined != NONE) { return self.concat(joined, m.b) }
+    }
+    return self.make(.Concat, w, high, low, 0)
+  }
+
+  // The one extract that covers `high` and `low`, if `low` is what lies right below `high`.
+  fn rejoined(self: &mut Self, high: &Node, low: u32) -> Result<u32, AllocError> {
+    const by = self.widthOf(low)
+    if (high.op != .Extract || high.b < by) { return .Ok(NONE) }
+    // `low` may have been simplified, so it is made again rather than taken apart.
+    const below = try self.extract(high.a, high.b - by, by)
+    return below == low ? self.extract(high.a, high.b - by, @cast<u32>(high.width) + by) : .Ok(NONE)
+  }
+
+  /// `t` with zeros above, `width` bits in all.
+  pub fn zext(self: &mut Self, t: u32, width: u32) -> Result<u32, AllocError> {
+    const n = self.node(t)
+    if (@cast<u32>(n.width) == width) { return .Ok(t) }
+    if (n.op == .Constant) { return self.wide(width, self.constValue(t)) }
+    return self.make(.Zext, width, n.op == .Zext ? n.a : t, 0, 0)
+  }
+
+  /// `t` with copies of its sign above, `width` bits in all.
+  pub fn sext(self: &mut Self, t: u32, width: u32) -> Result<u32, AllocError> {
+    const n = self.node(t)
+    const inner = @cast<u32>(n.width)
+    if (inner == width) { return .Ok(t) }
+    if (n.op == .Constant) { return self.wide(width, @cast<u128>(signedOf(self.constValue(t), inner))) }
+    if (n.op == .Sext) { return self.make(.Sext, width, n.a, 0, 0) }
+    if (inner == 1) {
+      const ones = try self.wide(width, onesOf(width))
+      const zero = try self.wide(width, 0)
+      return self.ite(t, ones, zero)
+    }
+    return self.isNonNegative(t) ? self.zext(t, width) : self.make(.Sext, width, t, 0, 0)
+  }
+
+  // Counts.
+  /// The number of ones.
+  pub fn popcount(self: &mut Self, t: u32) -> Result<u32, AllocError> {
+    const n = self.node(t)
+    const w = @cast<u32>(n.width)
+    if (n.op == .Constant) { return self.fold(.Popcount, w, t, t) }
+    if (w == 1) { return .Ok(t) }
+    if (n.op == .Zext) {
+      const inner = try self.popcount(n.a)
+      return self.zext(inner, w)
+    }
+    return self.make(.Popcount, w, t, 0, 0)
+  }
+
+  /// The number of zeros above the highest one; the width for 0.
+  pub fn clz(self: &mut Self, t: u32) -> Result<u32, AllocError> { return self.zerosOf(.Clz, t) }
+
+  /// The number of zeros below the lowest one; the width for 0.
+  pub fn ctz(self: &mut Self, t: u32) -> Result<u32, AllocError> { return self.zerosOf(.Ctz, t) }
+
+  fn zerosOf(self: &mut Self, op: Op, t: u32) -> Result<u32, AllocError> {
+    const w = self.widthOf(t)
+    if (self.isConst(t)) { return self.fold(op, w, t, t) }
+    return w == 1 ? self.not(t) : self.make(op, w, t, 0, 0)
+  }
+}
+
+/// A map from terms that is emptied in constant time. Its entries lie in the order they were added.
+pub owned struct TermMap<T> {
+  // By term: the turn it was added in, and its place in `_entries`.
+  _places: Vec<u64>,
+  _entries: Vec<T>,
+  _turn: u64,
+}
+
+impl<T> TermMap<T> {
+  pub fn new(a: AllocRef) -> Self {
+    return TermMap<T> { ._places = Vec<u64>.new(a), ._entries = Vec<T>.new(a), ._turn = 1 }
+  }
+
+  pub fn reset(self: &mut Self) {
+    self._entries.clear()
+    self._turn++
+    if (self._turn >> 32 == 0) { return }
+    self._places.clear()
+    self._turn = 1
+  }
+
+  pub fn len(self: &Self) -> u32 { return @cast<u32>(self._entries.len()) }
+
+  /// The place of the entry for `t`, or `NONE`.
+  pub fn find(self: &Self, t: u32) -> u32 {
+    if (t >= self._places.len()) { return NONE }
+    const place = self._places.asSlice()[t]
+    return place >> 32 == self._turn ? @cast<u32>(place & 0xFFFFFFFFu64) : NONE
+  }
+
+  pub fn at(self: &Self, place: u32) -> &T { return self._entries.at(place) }
+  pub fn atMut(self: &mut Self, place: u32) -> &mut T { return &mut self._entries.asMutSlice()[place] }
+
+  /// Adds an entry for `t`, which must have none, and gives its place.
+  pub fn add(self: &mut Self, t: u32, value: T) -> Result<u32, AllocError> {
+    const size = self._places.len()
+    if (t >= size) { try self._places.pushRepeated(0, size + t + 64) }
+    const place = @cast<u32>(self._entries.len())
+    self._places.asMutSlice()[t] = self._turn << 32 | @cast<u64>(place)
+    try self._entries.push(value)
+    return .Ok(place)
+  }
+}
+
+/// Values of terms under an assignment of the variables. A variable that was not set is 0.
+///
+/// The values found so far are kept until `reset`, so asking for many terms of one DAG visits each
+/// node once. A walk uses an explicit stack, so depth does not matter.
+pub owned struct Evaluation {
+  _values: Vec<u128>,
+  // The value of a term is known when its mark is `_turn`.
+  _marks: Vec<u32>,
+  _turn: u32,
+  _stack: Vec<u32>,
+  /// How many values were worked out so far.
+  pub work: u64,
+}
+
+impl Evaluation {
+  pub fn new(a: AllocRef) -> Self {
+    return Evaluation {
+      ._values = Vec<u128>.new(a), ._marks = Vec<u32>.new(a), ._turn = 1, ._stack = Vec<u32>.new(a), .work = 0
+    }
+  }
+
+  /// Forgets the assignment and every value. Constant time.
+  pub fn reset(self: &mut Self) {
+    self._turn++
+    if (self._turn != 0) { return }
+    self._marks.clear()
+    self._values.clear()
+    self._turn = 1
+  }
+
+  fn reach(self: &mut Self, count: u32) -> Result<bool, AllocError> {
+    const size = @cast<usize>(count)
+    if (size > self._marks.len()) {
+      try self._marks.pushRepeated(0, size - self._marks.len())
+      try self._values.pushRepeated(0, size - self._values.len())
+    }
+    return .Ok(true)
+  }
+
+  /// Assigns `value`, cut to its width, to a variable. Set every variable before asking for a term
+  /// that depends on it.
+  pub fn set(self: &mut Self, terms: &Terms, variable: u32, value: u128) -> Result<bool, AllocError> {
+    try self.reach(terms.count())
+    self._values.asMutSlice()[@cast<usize>(variable)] = value & onesOf(terms.widthOf(variable))
+    self._marks.asMutSlice()[@cast<usize>(variable)] = self._turn
+    return .Ok(true)
+  }
+
+  /// The value of `t`.
+  pub fn valueOf(self: &mut Self, terms: &Terms, t: u32) -> Result<u128, AllocError> {
+    try self.reach(terms.count())
+    const turn = self._turn
+    var values = self._values.asMutSlice()
+    var marks = self._marks.asMutSlice()
+    if (marks[@cast<usize>(t)] == turn) { return .Ok(values[@cast<usize>(t)]) }
+    try self._stack.push(t)
+    while (!self._stack.isEmpty()) {
+      const top = self._stack.asSlice()[self._stack.len() - 1]
+      const id = @cast<usize>(top)
+      if (marks[id] == turn) {
+        _ = self._stack.pop()
+        continue
+      }
+      const n = terms.node(top)
+      const arity = arityOf(n.op)
+      const waiting = self._stack.len()
+      if (arity > 0 && marks[@cast<usize>(n.a)] != turn) { try self._stack.push(n.a) }
+      if (arity > 1 && marks[@cast<usize>(n.b)] != turn) { try self._stack.push(n.b) }
+      if (arity > 2 && marks[@cast<usize>(n.c)] != turn) { try self._stack.push(n.c) }
+      if (self._stack.len() != waiting) { continue }
+      const x: u128 = arity > 0 ? values[@cast<usize>(n.a)] : 0
+      const y: u128 = arity > 1 ? values[@cast<usize>(n.b)] : 0
+      const z: u128 = arity > 2 ? values[@cast<usize>(n.c)] : 0
+      const inner = arity == 0 ? 0 : terms.widthOf(arity == 1 ? n.a : n.b)
+      values[id] = n.op == .Constant ? terms.constValue(top) : apply(&n, inner, x, y, z)
+      marks[id] = turn
+      self.work++
+      _ = self._stack.pop()
+    }
+    return .Ok(values[@cast<usize>(t)])
+  }
+}
+
+// A second, slower meaning of every operation, which shares nothing with `apply`.
+static if (Build.isTest) {
+  // `code` is the operation's number in `termFor`. `value` is that of a constant.
+  struct Step {
+    code: u32,
+    width: u32,
+    a: usize,
+    b: usize,
+    c: usize,
+    from: u32,
+    value: u128,
+  }
+
+  const STEP_CODES: u32 = 35
+  // Operations that have rules for one another: bounds and conditions, remainders, words from parts, sums,
+  // quotients.
+  const RELATED: [5][4]u32 = {
+    { 18, 16, 3, 2 }, { 10, 6, 7, 22 }, { 24, 18, 16, 4 }, { 6, 7, 8, 16 }, { 9, 8, 6, 6 }
+  }
+
+  fn slowBelow(x: u128, y: u128, w: u32) -> bool {
+    for (var i = w; i > 0; i--) {
+      const p = (x >> (i - 1)) & 1
+      const q = (y >> (i - 1)) & 1
+      if (p != q) { return q == 1 }
+    }
+    return false
+  }
+
+  fn slowDivide(x: u128, y: u128, w: u32, rest: &mut u128) -> u128 {
+    var quotient: u128 = 0
+    var left: u128 = 0
+    for (var i = w; i > 0; i--) {
+      const carry = (left >> 127) != 0
+      left = (left << 1) | ((x >> (i - 1)) & 1)
+      quotient <<= 1
+      if (carry || left >= y) {
+        left -= y
+        quotient |= 1
+      }
+    }
+    *rest = left
+    return quotient
+  }
+
+  fn slowOnes(w: u32) -> u128 {
+    var all: u128 = 0
+    for (var i = 0u32; i < w; i++) { all = (all << 1) | 1 }
+    return all
+  }
+
+  fn slowSigned(code: u32, x: u128, y: u128, w: u32) -> u128 {
+    const all = slowOnes(w)
+    const p = (x >> (w - 1)) & 1
+    const q = (y >> (w - 1)) & 1
+    var rest: u128 = 0
+    const quotient = slowDivide(p == 1 ? (0 - x) & all : x, q == 1 ? (0 - y) & all : y, w, &mut rest)
+    if (code == 11) { return p != q ? 0 - quotient : quotient }
+    return p == 1 ? 0 - rest : rest
+  }
+
+  fn slowCount(code: u32, x: u128, w: u32) -> u128 {
+    var ones: u128 = 0
+    var above: u128 = 0
+    var below: u128 = @cast<u128>(w)
+    for (var i = 0u32; i < w; i++) {
+      above++
+      if (((x >> i) & 1) == 0) { continue }
+      if (ones == 0) { below = @cast<u128>(i) }
+      ones++
+      above = 0
+    }
+    return code == 27 ? ones : code == 28 ? above : below
+  }
+
+  fn slowShift(code: u32, x: u128, y: u128, w: u32) -> u128 {
+    const sign = code == 15 ? x & (1u128 << (w - 1)) : 0
+    var value = x
+    for (var i: u128 = 0; i < y && i < @cast<u128>(w); i++) { value = code == 13 ? value << 1 : (value >> 1) | sign }
+    return value
+  }
+
+  // `inner` is the width of the operands, or of the low part of a concat.
+  fn slowValue(s: &Step, inner: u32, x: u128, y: u128, z: u128) -> u128 {
+    const flip = 1u128 << (inner - 1)
+    var rest: u128 = 0
+    const isUnsigned = s.code == 18 || s.code == 19 || s.code == 31 || s.code == 32
+    const isBelow = isUnsigned ? slowBelow(x, y, inner) : slowBelow(x ^ flip, y ^ flip, inner)
+    const isAbove = x != y && !isBelow
+    const value: u128 = match s.code {
+      2 => 0 - x - 1,
+      3 => x - (x & (0 - 1 - y)),
+      4 => (x ^ y) + (x & y),
+      5 => (x | y) - (x & y),
+      6 => x + y,
+      7 => x - y,
+      8 => x * y,
+      9 => slowDivide(x, y, inner, &mut rest),
+      10 => x - slowDivide(x, y, inner, &mut rest) * y,
+      11 | 12 => slowSigned(s.code, x, y, inner),
+      13 | 14 | 15 => slowShift(s.code, x, y, inner),
+      16 => x == y ? 1 : 0,
+      17 => x == y ? 0 : 1,
+      18 | 20 => isBelow ? 1 : 0,
+      19 | 21 => isAbove ? 0 : 1,
+      31 | 33 => isAbove ? 1 : 0,
+      32 | 34 => isBelow ? 0 : 1,
+      22 => x == 1 ? y : z,
+      23 => x >> s.from,
+      24 => (x << inner) + y,
+      25 => x,
+      26 => (x ^ flip) - flip,
+      30 => x == 1 && y == 0 ? 0 : 1,
+      _ => slowCount(s.code, x, inner),
+    }
+    return value & slowOnes(s.width)
+  }
+
+  // Terms over random operations, and the steps that made each.
+  owned struct Trial {
+    terms: Terms,
+    steps: Vec<Step>,
+    ids: Vec<u32>,
+    random: Generator,
+  }
+
+  fn cornerOf(random: &mut Generator, w: u32) -> u128 {
+    const at = @cast<u32>(random.nextU64() % @cast<u64>(w))
+    const value: u128 = match random.nextU64() % 9 {
+      0 => 0,
+      1 => 1,
+      2 => slowOnes(w),
+      3 => 1u128 << (w - 1),
+      4 => 1u128 << at,
+      5 => (1u128 << at) - 1,
+      6 => 0 - (1u128 << at),
+      7 => @cast<u128>(random.nextU64() % 6),
+      _ => (@cast<u128>(random.nextU64()) << 64) | @cast<u128>(random.nextU64()),
+    }
+    return value & slowOnes(w)
+  }
+
+  impl Trial {
+    fn below(self: &mut Self, count: usize) -> usize { return @cast<usize>(self.random.nextU64() % @cast<u64>(count)) }
+
+    fn push(self: &mut Self, s: Step) -> usize {
+      const id = expectOk(self.termFor(&s))
+      _ = expectOk(self.steps.push(s))
+      _ = expectOk(self.ids.push(id))
+      return self.ids.len() - 1
+    }
+
+    fn termFor(self: &mut Self, s: &Step) -> Result<u32, AllocError> {
+      const isLeaf = s.code < 2
+      const x: u32 = isLeaf ? 0 : self.ids.asSlice()[s.a]
+      const y: u32 = isLeaf ? 0 : self.ids.asSlice()[s.b]
+      const z: u32 = isLeaf ? 0 : self.ids.asSlice()[s.c]
+      var t = &mut self.terms
+      return match s.code {
+        0 => t.constant(s.width, @cast<u64>(s.value), @cast<u64>(s.value >> 64)),
+        1 => t.variable(s.width, @cast<u32>(s.from)),
+        2 => t.not(x),
+        3 => t.and(x, y),
+        4 => t.or(x, y),
+        5 => t.xor(x, y),
+        6 => t.add(x, y),
+        7 => t.sub(x, y),
+        8 => t.mul(x, y),
+        9 => t.udiv(x, y),
+        10 => t.urem(x, y),
+        11 => t.sdiv(x, y),
+        12 => t.srem(x, y),
+        13 => t.shl(x, y),
+        14 => t.lshr(x, y),
+        15 => t.ashr(x, y),
+        16 => t.eq(x, y),
+        17 => t.ne(x, y),
+        18 => t.ult(x, y),
+        19 => t.ule(x, y),
+        20 => t.slt(x, y),
+        21 => t.sle(x, y),
+        22 => t.ite(x, y, z),
+        23 => t.extract(x, s.from, s.width),
+        24 => t.concat(x, y),
+        25 => t.zext(x, s.width),
+        26 => t.sext(x, s.width),
+        27 => t.popcount(x),
+        28 => t.clz(x),
+        29 => t.ctz(x),
+        30 => t.implies(x, y),
+        31 => t.ugt(x, y),
+        32 => t.uge(x, y),
+        33 => t.sgt(x, y),
+        _ => t.sge(x, y),
+      }
+    }
+
+    // An earlier term brought to width `w`, most often a recent one, an operand of one or one of that width.
+    fn operand(self: &mut Self, w: u32) -> usize {
+      const count = self.ids.len()
+      var at = 0usize
+      for (var i = 0; i < 6; i++) {
+        at = self.below(2) == 0 ? count - 1 - self.below(count < 3 ? count : 3) : self.below(count)
+        // Many rules are for terms that share an operand.
+        if (self.below(3) == 0) {
+          at = self.below(2) == 0 ? self.steps.asSlice()[at].a : self.steps.asSlice()[at].b
+        }
+        if (self.steps.asSlice()[at].width == w) { return at }
+      }
+      const has = self.steps.asSlice()[at].width
+      const code: u32 = has > w ? 23 : 25 + @cast<u32>(self.below(2))
+      const from: u32 = has > w ? @cast<u32>(self.below(@cast<usize>(has - w + 1))) : 0
+      return has == w ? at : self.push(Step { .code = code, .width = w, .a = at, .b = 0, .c = 0, .from = from, .value = 0 })
+    }
+
+    fn constantStep(self: &mut Self, w: u32) -> usize {
+      const value = cornerOf(&mut self.random, w)
+      return self.push(Step { .code = 0, .width = w, .a = 0, .b = 0, .c = 0, .from = 0, .value = value })
+    }
+
+    // A sum of more variables than a `Sum` holds, of which most are taken away again.
+    fn growSum(self: &mut Self, w: u32) {
+      const first = self.ids.len()
+      const count = MOST_ADDENDS - 1 + self.below(5)
+      for (var i = 0usize; i < count; i++) {
+        _ = self.push(Step {
+          .code = 1, .width = w, .a = 0, .b = 0, .c = 0, .from = @cast<u32>(i), .value = 0
+        })
+      }
+      var sum = first
+      for (var i = 1usize; i < count; i++) {
+        sum = self.push(Step { .code = 6, .width = w, .a = sum, .b = first + i, .c = 0, .from = 0, .value = 0 })
+      }
+      const kept = self.below(count)
+      for (var i = 0usize; i < count; i++) {
+        if (i == kept || self.below(16) == 0) { continue }
+        sum = self.push(Step { .code = 7, .width = w, .a = sum, .b = first + i, .c = 0, .from = 0, .value = 0 })
+      }
+    }
+
+    fn grow(self: &mut Self, widths: &[u32], codes: &[u32]) {
+      var w = widths[self.below(widths.len)]
+      var s = Step {
+        .code = codes[self.below(codes.len)], .width = w, .a = 0, .b = 0, .c = 0, .from = 0, .value = 0
+      }
+      if (s.code == 0) {
+        s.value = cornerOf(&mut self.random, w)
+      } else if (s.code == 22) {
+        s.a = self.operand(1)
+        s.b = self.below(3) == 0 ? self.constantStep(w) : self.operand(w)
+        s.c = self.below(3) == 0 ? self.constantStep(w) : self.operand(w)
+      } else if (s.code == 23) {
+        s.a = self.operand(w)
+        s.width = 1 + @cast<u32>(self.below(@cast<usize>(w)))
+        s.from = @cast<u32>(self.below(@cast<usize>(w - s.width + 1)))
+      } else if (s.code == 24) {
+        if (w == 1) { return }
+        const low = 1 + @cast<u32>(self.below(@cast<usize>(w - 1)))
+        s.a = self.operand(w - low)
+        s.b = self.operand(low)
+      } else if (s.code == 25 || s.code == 26) {
+        const inner = 1 + @cast<u32>(self.below(@cast<usize>(w)))
+        s.a = self.operand(inner)
+      } else {
+        const isBool = s.code == 30 || (s.code >= 3 && s.code <= 5 && self.below(3) == 0)
+        if (isBool) { w = 1 }
+        const isTest = (s.code >= 16 && s.code <= 21) || s.code >= 30
+        s.width = isTest ? 1 : w
+        s.a = self.operand(w)
+        s.b = self.below(3) == 0 ? self.constantStep(w) : self.operand(w)
+      }
+      _ = self.push(s)
+    }
+  }
+}
+
+test "lang.verify.term rewriting keeps the value of random terms" {
+  const a = testAlloc()
+  const allWidths: [12]u32 = { 1, 2, 3, 7, 8, 16, 32, 63, 64, 65, 127, 128 }
+  var values = Vec<u128>.new(a)
+  var evaluation = Evaluation.new(a)
+  var trial = Trial {
+    .terms = expectOk(Terms.new(a)), .steps = Vec<Step>.new(a), .ids = Vec<u32>.new(a), .random = Generator.new(7),
+  }
+  for (var round = 0; round < 5000; round++) {
+    _ = expectOk(trial.terms.clear())
+    trial.steps.clear()
+    trial.ids.clear()
+    // Few widths and few operations at a time, so that rules meet.
+    var widths: [2]u32 = {}
+    for (var i = 0usize; i < 2; i++) { widths[i] = allWidths[trial.below(12)] }
+    var codes: [4]u32 = {}
+    const bitwise = trial.below(3)
+    for (var i = 0usize; i < 4; i++) {
+      codes[i] = 2 + @cast<u32>(trial.below(i < bitwise ? 4 : @cast<usize>(STEP_CODES) - 2))
+    }
+    if (round % 2 == 0) { codes = RELATED[trial.below(5)] }
+    for (var i = 0usize; i < 3; i++) {
+      const w = widths[i % 2]
+      _ = trial.push(Step {
+        .code = 1, .width = w, .a = 0, .b = 0, .c = 0, .from = @cast<u32>(i), .value = 0
+      })
+    }
+    if (round % 16 == 0) {
+      trial.growSum(widths[0])
+      codes[0] = 8
+    }
+    for (var i = 0; i < 8; i++) { trial.grow(widths[..], codes[..]) }
+    for (var input = 0; input < 5; input++) {
+      evaluation.reset()
+      values.clear()
+      for (var i = 0usize; i < trial.steps.len(); i++) {
+        const s = trial.steps.asSlice()[i]
+        const t = trial.ids.asSlice()[i]
+        const known = values.asSlice()
+        var expected = s.value
+        if (s.code == 1) {
+          expected = cornerOf(&mut trial.random, s.width)
+          _ = expectOk(evaluation.set(&trial.terms, t, expected))
+        } else if (s.code > 1) {
+          const inner = trial.steps.asSlice()[s.code == 24 ? s.b : s.a].width
+          expected = slowValue(&s, inner, known[s.a], known[s.b], known[s.c])
+        }
+        const found = expectOk(evaluation.valueOf(&trial.terms, t))
+        expectEqual(trial.terms.widthOf(t), s.width)
+        expectEqual(found, expected)
+        expectTrue(trial.terms.leastOf(t, BOUND_DEPTH) <= found && found <= trial.terms.mostOf(t, BOUND_DEPTH))
+        _ = expectOk(values.push(expected))
+      }
+    }
+  }
+}
+
+test "lang.verify.term rewriting decides the shapes that lowering makes" {
+  var terms = expectOk(Terms.new(testAlloc()))
+  var t = &mut terms
+  const x = expectOk(t.variable(64, 0))
+  const y = expectOk(t.variable(64, 1))
+  const b = expectOk(t.variable(1, 2))
+  const seven = expectOk(t.constant(64, 7, 0))
+  const eight = expectOk(t.constant(64, 8, 0))
+
+  // `a + b - b`, `(a + 8) * 8` against `a * 8 + 64`, and `a + 8 == b + 8`.
+  const sum = expectOk(t.add(x, y))
+  expectEqual(expectOk(t.sub(sum, y)), x)
+  const next = expectOk(t.add(x, eight))
+  const scaled = expectOk(t.mul(next, eight))
+  const three = expectOk(t.constant(64, 3, 0))
+  const shifted = expectOk(t.shl(x, three))
+  const offset = expectOk(t.constant(64, 64, 0))
+  expectEqual(expectOk(t.add(shifted, offset)), scaled)
+  const nextY = expectOk(t.add(y, eight))
+  const same = expectOk(t.eq(x, y))
+  expectEqual(expectOk(t.eq(next, nextY)), same)
+  // `8 * a + 7` is no multiple of 8.
+  const odd = expectOk(t.add(scaled, seven))
+  const scaledY = expectOk(t.shl(y, three))
+  expectEqual(expectOk(t.eq(odd, scaledY)), FALSE)
+
+  // `x / y * y` is `x - x % y`, also for the two signs of a signed quotient.
+  const quotient = expectOk(t.udiv(x, y))
+  const rest = expectOk(t.urem(x, y))
+  const zero = expectOk(t.constant(64, 0, 0))
+  const minus = expectOk(t.sub(zero, quotient))
+  const either = expectOk(t.ite(b, minus, quotient))
+  const whole = expectOk(t.sub(x, rest))
+  const minusWhole = expectOk(t.sub(rest, x))
+  expectEqual(expectOk(t.mul(either, y)), expectOk(t.ite(b, minusWhole, whole)))
+  // Also where the quotient was made with more bits, and only its low ones are multiplied.
+  const longX = expectOk(t.zext(x, 128))
+  const longY = expectOk(t.zext(y, 128))
+  const hundred = expectOk(t.constant(128, 100, 0))
+  const longArea = expectOk(t.mul(longX, hundred))
+  const longQuotient = expectOk(t.udiv(longArea, longY))
+  const cutQuotient = expectOk(t.extract(longQuotient, 0, 64))
+  const longRest = expectOk(t.urem(longArea, longY))
+  const longWhole = expectOk(t.sub(longArea, longRest))
+  expectEqual(expectOk(t.mul(cutQuotient, y)), expectOk(t.extract(longWhole, 0, 64)))
+  // The lesser and the greater of two numbers add up to the same as the two.
+  const isLess = expectOk(t.ult(x, y))
+  const lesser = expectOk(t.ite(isLess, x, y))
+  const greater = expectOk(t.ite(isLess, y, x))
+  const lesserNext = expectOk(t.add(lesser, eight))
+  expectEqual(expectOk(t.add(lesserNext, greater)), expectOk(t.add(sum, eight)))
+
+  // A `u65` in an `i128`: its mask is a pair of shifts.
+  const wideX = expectOk(t.variable(128, 3))
+  const by = expectOk(t.constant(128, 63, 0))
+  const up = expectOk(t.shl(wideX, by))
+  const low = expectOk(t.extract(wideX, 0, 65))
+  const masked = expectOk(t.zext(low, 128))
+  expectEqual(expectOk(t.lshr(up, by)), masked)
+  // A sum of two words fits in it.
+  const p = expectOk(t.zext(x, 65))
+  const q = expectOk(t.zext(y, 65))
+  const both = expectOk(t.add(p, q))
+  const most = expectOk(t.constant(65, ~0u64, 1))
+  expectEqual(expectOk(t.ult(both, most)), TRUE)
+
+  // Bytes put together give back the word.
+  const mask = expectOk(t.constant(64, 0xFF, 0))
+  var word = expectOk(t.and(x, mask))
+  for (var i = 1u64; i < 8; i++) {
+    const at = expectOk(t.constant(64, i * 8, 0))
+    const down = expectOk(t.lshr(x, at))
+    const byte = expectOk(t.and(down, mask))
+    const placed = expectOk(t.shl(byte, at))
+    word = expectOk(t.or(word, placed))
+  }
+  expectEqual(word, x)
+  // A masked index is in range.
+  const index = expectOk(t.and(x, seven))
+  expectEqual(expectOk(t.ult(index, eight)), TRUE)
+
+  // A flag stored as a byte and tested.
+  const one = expectOk(t.constant(8, 1, 0))
+  const zero = expectOk(t.constant(8, 0, 0))
+  const byte = expectOk(t.ite(b, one, zero))
+  expectEqual(expectOk(t.ne(byte, zero)), b)
+  const notB = expectOk(t.not(b))
+  expectEqual(expectOk(t.and(b, notB)), FALSE)
+  // `x < 8` and `x >= 7` leave one value; `x >= 8` contradicts it.
+  const isBelow = expectOk(t.ult(x, eight))
+  const isAtLeast = expectOk(t.ule(seven, x))
+  const isSeven = expectOk(t.eq(x, seven))
+  expectEqual(expectOk(t.and(isBelow, isAtLeast)), isSeven)
+  const isAbove = expectOk(t.ule(eight, x))
+  expectEqual(expectOk(t.and(isBelow, isAbove)), FALSE)
+}

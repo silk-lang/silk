@@ -1,0 +1,475 @@
+//! What a proof may look at: functions as the lowering made them, data objects, and what each link
+//! symbol names. A `Program` never changes once `finish` ran, so proofs can share one.
+import backend.ssa_data { DataObject }
+import backend.ssa_function { Definition, Instruction, Kind, SsaFunction, SymbolFact }
+import lang.verify.graph { Components, Graph }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { endsWith, eq, findByte, startsWith }
+
+pub const NONE: u32 = ~0u32
+
+/// Around the path of the module that follows the name of a symbol which only that module sees. No name in
+/// a source file and no path holds it.
+pub const OWNER: u8 = 0
+
+const CONTRACT_SUFFIX: str = "$contract"
+const MARKER_PREFIX: str = "__silk_verify_"
+const PARAM_PREFIX: str = "__silk_verify_param:"
+const PASSES_PREFIX: str = "__silk_verify_passes:"
+const DYN_PREFIX: str = "__silk_verify_dyn:"
+const TABLE_PREFIX: str = "silk_vtable__"
+
+/// What a call of a symbol means to the verifier.
+pub enum Role : u8 {
+  Ordinary,
+  /// The value of an `old` is evaluated from here on. A `Param` with the name of that value ends it.
+  Old,
+  Requires, Ensures, Invariant, Decreases, Bounds, Range, Param, Dyn,
+  /// The first operand is what the next call of an address passes, or where that is if the second is 0.
+  Passes,
+  /// The first operand is an integer of as many bits as the second says.
+  Unsigned, Signed,
+  /// The first operand is the tag of an enum with as many variants as the second says.
+  Tag,
+  /// The first operand is a reference to as many bytes as the second says.
+  Points,
+  /// The program makes a closure of the function pointer in the operand. A closure is never null.
+  Callable,
+  /// The operand, just read, is a raw pointer.
+  Raw,
+  /// Nothing that the next call gives back holds an address.
+  Plain,
+  /// The first two operands are the address and the length of one slice. The third is the size of an element.
+  Slice,
+  /// The program made a slice of the address and the length in the first two operands. The third is the size of an
+  /// element.
+  Made,
+  /// Nothing has written the memory at the first operand, as many bytes as the second says.
+  Unset,
+  /// A cast takes the memory at the operand for another type, whose values may not be all bytes.
+  Recast,
+  /// The first operand is an index into an array whose type does not say its length.
+  Unsized,
+  /// Says that the compiler made the function only to call another one.
+  Forward,
+  /// What was called just before has the type `never`, so it does not come back.
+  Gone,
+  /// Destroys a value. A contract's own frame skips these: its values are not the program's.
+  DropGlue,
+  /// Stops the program, as a failure or on purpose.
+  Abort, Exit,
+  CopiesBytes, FillsBytes,
+  ComparesBytes,
+  /// Reads memory and changes nothing.
+  Reads,
+}
+
+/// One link symbol. The fields are positions, or `NONE`.
+pub struct Entity<'a> {
+  pub name: &'a [u8],
+  pub role: Role,
+  pub function: u32,
+  pub object: u32,
+  /// The entity of the function's contract. For `Role.Dyn`, of the interface method's.
+  pub contract: u32,
+  /// Whether nothing writes the object while the program runs.
+  pub isConstant: bool,
+}
+
+/// A call of an address that a proof knows nothing about.
+pub struct Blind {
+  /// For a call through an interface, the entity of the contract that the method would have, else `NONE`.
+  pub contract: u32,
+  /// For any other one, what `shapeOfCall` says.
+  pub shape: u64,
+  /// Whether it was shown that the exclusive references which it passes are the only ways to what they point at.
+  pub isApart: bool,
+}
+
+/// A method of the program behind an interface method.
+pub struct Implementation {
+  /// The entity of the interface method's contract, which has no function if the method has no contract.
+  pub contract: u32,
+  /// The method table of the implementing type, and the entity in the interface method's place there.
+  pub table: u32,
+  pub target: u32,
+  /// The module that has it.
+  pub module: u32,
+}
+
+/// What the program has behind an interface method, by symbol: the method tables of the types that implement
+/// the interface, and the default method of an ambient one.
+pub owned struct Tables {
+  pub contract: ByteBuf,
+  pub symbols: Vec<ByteBuf>,
+  /// The module of each one, by its number in the graph.
+  pub modules: Vec<u32>,
+  /// Whether all of the program was looked at, and not only the modules that a run is about.
+  pub isWhole: bool,
+}
+
+pub owned struct Implementations {
+  /// Those of one contract stand together.
+  pub all: Vec<Implementation>,
+  /// Where those of each entity start, or `NONE`.
+  pub first: Vec<u32>,
+  /// For each entity, whether it is the contract of an interface method and every implementation is known.
+  pub isComplete: Vec<bool>,
+}
+
+impl Implementations {
+  /// Those of the contract `contract`.
+  pub fn of(self: &Self, contract: u32) -> &[Implementation] {
+    const all = self.all.asSlice()
+    const first = self.first.asSlice()[@cast<usize>(contract)]
+    if (first == NONE) { return all[0..0] }
+    var end = @cast<usize>(first)
+    while (end < all.len && all[end].contract == contract) { end++ }
+    return all[@cast<usize>(first)..end]
+  }
+}
+
+fn addKind(shape: u64, kind: Kind) -> u64 {
+  return (shape ^ @cast<u64>(@cast<u8>(kind.form)) ^ (@cast<u64>(kind.bits) << 8) ^ (@cast<u64>(kind.elements) << 24)) * 0x100000001B3u64
+}
+
+/// What tells the functions apart that a call can mean: how many values go in and out, and of which kinds.
+pub fn shapeOfFunction(f: &SsaFunction) -> u64 {
+  const arguments = f.arguments.asSlice()
+  var shape = f.result.isUnit() ? 1u64 : f.secondResultKind.isUnit() ? 2 : 3
+  for (var i = 0usize; i < arguments.len; i++) { shape = addKind(shape, f.kindOf(arguments[i])) }
+  return shape
+}
+
+/// The same for the call `instruction` of an address.
+pub fn shapeOfCall(f: &SsaFunction, instruction: &Instruction) -> u64 {
+  const operands = f.operandsOfInst(instruction)
+  const results = instruction.resultCount()
+  var shape = results == 0 ? 1u64 : results == 1 ? 2 : 3
+  for (var i = 1usize; i < operands.len; i++) { shape = addKind(shape, f.kindOf(operands[i])) }
+  return shape
+}
+
+/// `symbol` without the module that the name of a symbol which only its module sees ends with.
+pub fn withoutOwner(symbol: &[u8]) -> &[u8] {
+  return match findByte(symbol, OWNER, 0) { .Some(end) => symbol[0..end], .None => symbol }
+}
+
+/// The functions of the C library that the prover knows the meaning of.
+pub const C_FUNCTIONS: [8]str = { "abort", "exit", "_exit", "memcpy", "memmove", "memset", "memcmp", "strlen" }
+
+fn roleOf(name: &[u8], isDefined: bool) -> Role {
+  if (startsWith(name, MARKER_PREFIX)) {
+    if (startsWith(name, PARAM_PREFIX)) { return .Param }
+    if (startsWith(name, PASSES_PREFIX)) { return .Passes }
+    if (startsWith(name, DYN_PREFIX)) { return .Dyn }
+    const what = name[MARKER_PREFIX.len..]
+    if (eq(what, "old")) { return .Old }
+    if (eq(what, "requires")) { return .Requires }
+    if (eq(what, "ensures")) { return .Ensures }
+    if (eq(what, "invariant")) { return .Invariant }
+    if (eq(what, "decreases")) { return .Decreases }
+    if (eq(what, "bounds")) { return .Bounds }
+    if (eq(what, "range")) { return .Range }
+    if (eq(what, "unsigned")) { return .Unsigned }
+    if (eq(what, "signed")) { return .Signed }
+    if (eq(what, "tag")) { return .Tag }
+    if (eq(what, "points")) { return .Points }
+    if (eq(what, "callable")) { return .Callable }
+    if (eq(what, "raw")) { return .Raw }
+    if (eq(what, "plain")) { return .Plain }
+    if (eq(what, "slice")) { return .Slice }
+    if (eq(what, "made")) { return .Made }
+    if (eq(what, "unset")) { return .Unset }
+    if (eq(what, "recast")) { return .Recast }
+    if (eq(what, "unsized")) { return .Unsized }
+    if (eq(what, "forward")) { return .Forward }
+    if (eq(what, "gone")) { return .Gone }
+    return .Ordinary
+  }
+  // A program may provide a `Panic` with a `die` of its own. A proof shows that none is called.
+  if (eq(name, "silk_3std5panic__trap") || eq(name, "silk_3std5panic__die")) { return .Abort }
+  // The rest are `C_FUNCTIONS`, unless the program has its own.
+  if (isDefined) { return .Ordinary }
+  if (eq(name, "abort")) { return .Abort }
+  if (eq(name, "exit") || eq(name, "_exit")) { return .Exit }
+  if (eq(name, "memcpy") || eq(name, "memmove")) { return .CopiesBytes }
+  if (eq(name, "memset")) { return .FillsBytes }
+  if (eq(name, "memcmp")) { return .ComparesBytes }
+  if (eq(name, "strlen")) { return .Reads }
+  return .Ordinary
+}
+
+pub owned struct Program<'a> {
+  _functions: Vec<&'a SsaFunction>,
+  _objects: Vec<&'a DataObject>,
+  // For each object, whether it is a method table, and whether its module declares it as something to write to.
+  _isTable: Vec<bool>,
+  _canChange: Vec<bool>,
+  _entities: Vec<Entity<'a>>,
+  // Open addressing over `_entities`: a name's position plus one.
+  _table: Vec<u32>,
+  // The entity of each symbol of each function: symbol `s` of function `f` is at `_starts[f] + s`.
+  _links: Vec<u32>,
+  _starts: Vec<u32>,
+  // For each function, whether what its code names leads back to it.
+  _isRecursive: Vec<bool>,
+}
+
+impl<'a> Program<'a> {
+  pub fn new(a: AllocRef) -> Result<Program<'a>, AllocError> {
+    return .Ok(Program {
+      ._functions = Vec<&'a SsaFunction>.new(a),
+      ._objects = Vec<&'a DataObject>.new(a),
+      ._isTable = Vec<bool>.new(a), ._canChange = Vec<bool>.new(a),
+      ._entities = Vec<Entity<'a>>.new(a),
+      ._table = try Vec<u32>.zeroed(a, 256),
+      ._links = Vec<u32>.new(a),
+      ._starts = Vec<u32>.new(a), ._isRecursive = Vec<bool>.new(a),
+    })
+  }
+
+  // The place of `name` in the table: the one that holds it, or the empty one where it goes.
+  fn placeOf(self: &Self, name: &[u8]) -> usize {
+    var hash = 0xCBF29CE484222325u64 ^ @cast<u64>(name.len)
+    var i = 0usize
+    while (name.len - i >= 8) {
+      const word = @cast<u64>(name[i]) | (@cast<u64>(name[i + 1]) << 8) | (@cast<u64>(name[i + 2]) << 16)
+      | (@cast<u64>(name[i + 3]) << 24) | (@cast<u64>(name[i + 4]) << 32) | (@cast<u64>(name[i + 5]) << 40)
+      | (@cast<u64>(name[i + 6]) << 48) | (@cast<u64>(name[i + 7]) << 56)
+      hash = (hash ^ word) * 0x9E3779B97F4A7C15u64
+      hash ^= hash >> 32
+      i += 8
+    }
+    while (i < name.len) {
+      hash = (hash ^ @cast<u64>(name[i])) * 0x100000001B3u64
+      i += 1
+    }
+    hash ^= hash >> 29
+    const table = self._table.asSlice()
+    const last = table.len - 1
+    var at = @cast<usize>(hash & 0xFFFFFFFFu64) & last
+    while (table[at] != 0) {
+      if (eq(self._entities.at(@cast<usize>(table[at] - 1)).name, name)) { return at }
+      at = (at + 1) & last
+    }
+    return at
+  }
+
+  fn intern(self: &mut Self, name: &'a [u8]) -> Result<u32, AllocError> {
+    if ((self._entities.len() + 1) * 2 > self._table.len()) {
+      const size = self._table.len() * 2
+      self._table.clear()
+      try self._table.pushRepeated(0, size)
+      for (var i = 0usize; i < self._entities.len(); i++) {
+        const known = self._entities.at(i).name
+        const at = self.placeOf(known)
+        self._table.asMutSlice()[at] = @cast<u32>(i + 1)
+      }
+    }
+    const at = self.placeOf(name)
+    const found = self._table.asSlice()[at]
+    if (found != 0) { return .Ok(found - 1) }
+    const id = @cast<u32>(self._entities.len())
+    try self._entities.push(Entity {
+      .name = name, .role = roleOf(name, false), .function = NONE, .object = NONE, .contract = NONE, .isConstant = false,
+    })
+    self._table.asMutSlice()[at] = id + 1
+    return .Ok(id)
+  }
+
+  /// Adds a function's body, which destroys a value if `isDestructor`. False when the symbol has one
+  /// already, which stays.
+  pub fn addFunction(self: &mut Self, f: &'a SsaFunction, isDestructor: bool) -> Result<bool, AllocError> {
+    const id = try self.intern(f.name())
+    var entity = &mut self._entities.asMutSlice()[@cast<usize>(id)]
+    if (entity.function != NONE) { return .Ok(false) }
+    entity.role = isDestructor ? .DropGlue : roleOf(f.name(), true)
+    entity.function = @cast<u32>(self._functions.len())
+    try self._functions.push(f)
+    return .Ok(true)
+  }
+
+  /// Says that code in another language defines `name`.
+  pub fn addForeign(self: &mut Self, name: &'a [u8]) -> Result<bool, AllocError> {
+    const id = try self.intern(name)
+    self._entities.asMutSlice()[@cast<usize>(id)].role = roleOf(name, true)
+    return .Ok(true)
+  }
+
+  /// Adds a data object. `isMade` says that the compiler made it for a constant or for a table of methods: one
+  /// with addresses to fill in is writable, but only for the linker. `canChange` says that its module declares it
+  /// as something to write to. False when the symbol has an object already, which stays.
+  pub fn addObject(self: &mut Self, object: &'a DataObject, isMade: bool, canChange: bool) -> Result<bool, AllocError> {
+    const id = try self.intern(object.symbol.asBytes())
+    var entity = &mut self._entities.asMutSlice()[@cast<usize>(id)]
+    if (entity.object != NONE) { return .Ok(false) }
+    entity.object = @cast<u32>(self._objects.len())
+    entity.isConstant = (object.readonly || isMade) && !object.local
+    try self._objects.push(object)
+    try self._canChange.push(canChange)
+    try self._isTable.push(isMade && startsWith(object.symbol.asBytes(), TABLE_PREFIX))
+    return .Ok(true)
+  }
+
+  /// Resolves every name the functions and objects use. Call it once, after the last `add`.
+  pub fn finish(self: &mut Self) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self._functions.len(); i++) {
+      const f: &'a SsaFunction = self._functions.asSlice()[i]
+      try self._starts.push(@cast<u32>(self._links.len()))
+      for (var s = 0usize; s < f.symbolCount(); s++) {
+        const id = try self.intern(f.symbolName(s))
+        try self._links.push(id)
+        if (f.symbolFact(s) != SymbolFact.Unchanging) { continue }
+        // Where the program defines the object, the definition decides, and not what another module declares.
+        const object = self._entities.at(@cast<usize>(id)).object
+        if (object != NONE && self._canChange.asSlice()[@cast<usize>(object)]) { continue }
+        self._entities.asMutSlice()[@cast<usize>(id)].isConstant = true
+      }
+    }
+    for (var i = 0usize; i < self._objects.len(); i++) {
+      const object: &'a DataObject = self._objects.asSlice()[i]
+      const pointers = object.pointers.asSlice()
+      for (var p = 0usize; p < pointers.len; p++) { _ = try self.intern(pointers[p].symbol.asBytes()) }
+    }
+    for (var i = 0usize; i < self._entities.len(); i++) {
+      const name: &'a [u8] = self._entities.at(i).name
+      if (self._entities.at(i).role == .Dyn) {
+        const contract = try self.intern(name[DYN_PREFIX.len..])
+        self._entities.asMutSlice()[i].contract = contract
+      } else if (endsWith(name, CONTRACT_SUFFIX) && self._entities.at(i).function != NONE) {
+        const of = try self.intern(name[..name.len - CONTRACT_SUFFIX.len])
+        self._entities.asMutSlice()[@cast<usize>(of)].contract = @cast<u32>(i)
+      }
+    }
+    const a = self._links.allocator()
+    var calls = try Graph.new(a)
+    for (var i = 0usize; i < self._functions.len(); i++) {
+      for (var s = 0usize; s < self._functions.asSlice()[i].symbolCount(); s++) {
+        const function = self.entity(self.link(@cast<u32>(i), s)).function
+        if (function != NONE) { try calls.add(function) }
+      }
+      try calls.close()
+    }
+    const groups = try Components.new(a, &calls)
+    for (var i = 0usize; i < self._functions.len(); i++) { try self._isRecursive.push(groups.isOnCycle(&calls, @cast<u32>(i))) }
+    return .Ok(true)
+  }
+
+  /// The entity named `name`, or `NONE`.
+  pub fn find(self: &Self, name: &[u8]) -> u32 {
+    const found = self._table.asSlice()[self.placeOf(name)]
+    return found == 0 ? NONE : found - 1
+  }
+
+  pub fn entityCount(self: &Self) -> usize { return self._entities.len() }
+  pub fn entity(self: &Self, id: u32) -> Entity<'a> { return *self._entities.at(@cast<usize>(id)) }
+  pub fn functionCount(self: &Self) -> usize { return self._functions.len() }
+  pub fn function(self: &Self, at: u32) -> &'a SsaFunction { return self._functions.asSlice()[@cast<usize>(at)] }
+  pub fn object(self: &Self, at: u32) -> &'a DataObject { return self._objects.asSlice()[@cast<usize>(at)] }
+  /// Whether the code of function `at` can call it again. A function that it is given may do so even if this is false.
+  pub fn isRecursive(self: &Self, at: u32) -> bool { return self._isRecursive.asSlice()[@cast<usize>(at)] }
+  /// Whether object `at` is a table of the methods of an interface.
+  pub fn isTable(self: &Self, at: u32) -> bool { return self._isTable.asSlice()[@cast<usize>(at)] }
+
+  // The method that `table` has at `offset`, or `NONE`.
+  fn methodIn(self: &Self, offset: u64, table: u32) -> u32 {
+    if (offset == ~0u64 || self.entity(table).object == NONE) { return NONE }
+    const pointers = self.object(self.entity(table).object).pointers.asSlice()
+    for (var p = 0usize; p < pointers.len; p++) {
+      if (pointers[p].offset == offset && pointers[p].addend == 0) { return self.find(pointers[p].symbol.asBytes()) }
+    }
+    return NONE
+  }
+
+  /// The methods that `tables` name.
+  pub fn implementations(self: &Self, a: AllocRef, tables: &[Tables]) -> Result<Implementations, AllocError> {
+    var found = Implementations {
+      .all = Vec<Implementation>.new(a), .first = Vec<u32>.new(a), .isComplete = Vec<bool>.new(a)
+    }
+    try found.first.pushRepeated(NONE, self._entities.len())
+    try found.isComplete.pushRepeated(false, self._entities.len())
+    // For each contract, the entity that announces it, and a function that calls the method.
+    var markers = Vec<u32>.new(a)
+    try markers.pushRepeated(NONE, self._entities.len())
+    var callers = Vec<u32>.new(a)
+    try callers.pushRepeated(NONE, self._entities.len())
+    for (var i = 0usize; i < self._entities.len(); i++) {
+      const what = self._entities.at(i)
+      if (what.role != .Dyn) { continue }
+      markers.asMutSlice()[@cast<usize>(what.contract)] = @cast<u32>(i)
+      callers.asMutSlice()[@cast<usize>(what.contract)] = self.entity(what.contract).function
+    }
+    for (var f = 0usize; f < self._functions.len(); f++) {
+      for (var s = 0usize; s < self._functions.asSlice()[f].symbolCount(); s++) {
+        const what = self.entity(self.link(@cast<u32>(f), s))
+        if (what.role != .Dyn || callers.asSlice()[@cast<usize>(what.contract)] != NONE) { continue }
+        callers.asMutSlice()[@cast<usize>(what.contract)] = @cast<u32>(f)
+      }
+    }
+    for (var t = 0usize; t < tables.len; t++) {
+      const contract = self.find(tables[t].contract.asBytes())
+      if (contract == NONE || markers.asSlice()[@cast<usize>(contract)] == NONE) { continue }
+      const offset = self.methodOffset(callers.asSlice()[@cast<usize>(contract)], markers.asSlice()[@cast<usize>(contract)])
+      const hasContract = self.entity(contract).function != NONE
+      var isComplete = tables[t].isWhole
+      found.first.asMutSlice()[@cast<usize>(contract)] = @cast<u32>(found.all.len())
+      const symbols = tables[t].symbols.asSlice()
+      for (var s = 0usize; s < symbols.len; s++) {
+        const of = self.find(symbols[s].asBytes())
+        // A default method is called without a table.
+        const isDefault = of != NONE && self.entity(of).function != NONE
+        var target = isDefault ? of : of == NONE ? NONE : self.methodIn(offset, of)
+        // Without a contract it only counts what the call can lead to, and that is at most the whole table.
+        if (target == NONE && !hasContract) { target = of }
+        if (target == NONE) {
+          isComplete = false
+          continue
+        }
+        try found.all.push(Implementation {
+          .contract = contract, .table = isDefault ? NONE : of, .target = target, .module = tables[t].modules.asSlice()[s]
+        })
+      }
+      found.isComplete.asMutSlice()[@cast<usize>(contract)] = isComplete
+    }
+    return .Ok(found)
+  }
+
+  // Where the interface contract `function` finds its method in the table: the offset of the load
+  // that gives the callee of the call that `marker` announces.
+  fn methodOffset(self: &Self, function: u32, marker: u32) -> u64 {
+    const f = self.function(function)
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const instructions = f.block(b).instructions.asSlice()
+      var isAnnounced = false
+      for (var i = 0usize; i < instructions.len; i++) {
+        const instruction = f.instructionRef(instructions[i])
+        match instruction.operation {
+          .Call { symbol, .. } => { if (self.link(function, symbol) == marker) { isAnnounced = true } },
+          .CallIndirect { .. } => {
+            if (!isAnnounced) { continue }
+            const callee = f.valueRef(f.operandsOfInst(instruction)[0])
+            if (callee.definition != Definition.InstResult) { return ~0u64 }
+            return match f.instructionRef(callee.owner).operation { .Load { offset, .. } => offset, _ => ~0u64 }
+          },
+          _ => {},
+        }
+      }
+    }
+    return ~0u64
+  }
+
+  /// Whether `id` is a contract with a body, and not the function it is for.
+  pub fn isContract(self: &Self, id: u32) -> bool {
+    const what = self._entities.at(@cast<usize>(id))
+    return what.function != NONE && endsWith(what.name, CONTRACT_SUFFIX)
+  }
+
+  /// The entity of symbol `symbol` of function `function`.
+  pub fn link(self: &Self, function: u32, symbol: usize) -> u32 {
+    return self._links.asSlice()[@cast<usize>(self._starts.asSlice()[@cast<usize>(function)]) + symbol]
+  }
+}
