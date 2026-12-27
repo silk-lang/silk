@@ -27,7 +27,7 @@ import lang.borrow_check.cfg {
   elapsedNs,
 }
 import lang.borrow_check.captures { MAX_GIVEN }
-import lang.borrow_check.facts { ERR_PART, OK_PART, Range, TypeFacts, bareType, isStaticPart, resultTypes }
+import lang.borrow_check.facts { ERR_PART, OK_PART, Range, TypeFacts, bareType, isAlike, isStaticPart, resultTypes }
 import lang.borrow_check.regions { NestedLoans, solveBorrowCfg }
 import lang.closures { functionOf, isClosureFatPtrType }
 import lang.layout { isInlineClosureEnv, isInlineEffectEnv }
@@ -572,6 +572,45 @@ struct LabelTarget {
   span: Span,
 }
 
+/// A store of a value of type `ty` that holds a loan, in a local with the root `root` or, for `NO_PLACE`, through a
+/// reference.
+struct Overwrite { root: u32, ty: TypeId }
+
+fn addType(open: &mut Vec<TypeId>, types: &TypeArena, ty: TypeId) -> Result<bool, AllocError> {
+  const bare = bareType(types, ty)
+  if (!bare.isValid() || bare.index < SCALAR_COUNT) { return .Ok(false) }
+  const known = open.asSlice()
+  for (var i: usize = 0; i < known.len; i++) { if (known[i].equals(bare)) { return .Ok(false) } }
+  return open.push(bare)
+}
+
+/// Whether a value of type `from` is one of type `to`, has one in it or leads to one.
+fn leadsToType(types: &TypeArena, from: TypeId, to: TypeId) -> Result<bool, AllocError> {
+  var open = Vec<TypeId>.new(types.allocator())
+  var at: usize = 0
+  try open.push(bareType(types, from))
+  while (at < open.len()) {
+    const ty = open.asSlice()[at]
+    at++
+    if (!ty.isValid() || isAlike(types, ty, to)) { return .Ok(true) }
+    const n = types.node(ty)
+    match n.kind {
+      TypeKind.Ref | TypeKind.Pointer | TypeKind.Array => { _ = try addType(&mut open, types, n.inner) },
+      TypeKind.Tag => {
+        if (!n.tag.isValid()) { return .Ok(true) }
+        const rec = types.tagRecord(n.tag)
+        if (rec.isSliceFatPtr) { try addType(&mut open, types, rec.sliceElemTy) }
+        const fields = rec.fields.asSlice()
+        for (var i: usize = 0; i < fields.len; i++) { try addType(&mut open, types, fields[i].ty) }
+        const variants = rec.variants.asSlice()
+        for (var i: usize = 0; i < variants.len; i++) { try addType(&mut open, types, variants[i].payloadTy) }
+      },
+      _ => {},
+    }
+  }
+  return .Ok(false)
+}
+
 /// `slot` ends right before the call `call`, whose result goes there.
 struct WaitingSlot { slot: u32, call: u32 }
 
@@ -846,9 +885,8 @@ owned struct BodyCfgLowerer<'a, 'f> {
   waiting: Vec<WaitingSlot>,
   keptScopes: Vec<u32>,
   synthLocals: Vec<SynthLocalMap>,
-  /// The roots of the locals that the expressions so far stored a loan in. `NO_PLACE` for a store through a reference,
-  /// which may lead to any of them.
-  overwritten: Vec<u32>,
+  /// Where the expressions so far stored a loan.
+  overwritten: Vec<Overwrite>,
   /// Per-local proof of repeatable runs, computed only for a run of a local.
   repeatable: Vec<bool>,
   /// The type that a `return` of this body gives.
@@ -981,7 +1019,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       .waiting = Vec<WaitingSlot>.new(a),
       .keptScopes = Vec<u32>.new(a),
       .synthLocals = Vec<SynthLocalMap>.new(a),
-      .overwritten = Vec<u32>.new(a),
+      .overwritten = Vec<Overwrite>.new(a),
       .repeatable = Vec<bool>.new(a),
       .returnTy = returnTy,
       .nested = nested,
@@ -1376,18 +1414,14 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     // The index runs after the base and must leave alone what that borrows. The other way round allows more, and says no
     // less where the index only reads: what it reads through is then used once more after the base.
     const isLast = !isQuiet(body, types, ex.rhs, false) || !isQuiet(body, types, ex.lhs, true)
-    const isThrough = isAnyCheckedRefOrSliceOrDyn(types, baseTy)
     var ptrP = NO_PLACE
-    var held = NO_PLACE
     if (isLast && baseP == NO_PLACE && !lhsEvaluated) { ptrP = try self.lowerExpr(ex.lhs, body, types) }
-    else if (isLast && baseP != NO_PLACE && isThrough && !self.terminated) {
-      held = try self.reborrow(baseP, baseTy, .Shared, ex.span, types)
-    }
     const written = self.overwritten.len()
     _ = try self.lowerExpr(ex.rhs, body, types)
-    // The address of an array behind a reference is taken before the index may replace the reference.
-    if (baseP != NO_PLACE && self.cfg.places.asSlice()[baseP].derefCount > 0) { self.keepLoans(written, baseP) }
-    if (held != NO_PLACE && !self.terminated) { _ = try self.cfg.emitRead(self.curBlock, held, ex.span) }
+    // A reference or a slice is read, and the address of an array behind one is taken, before the index may replace it.
+    if (baseP != NO_PLACE && (isAnyCheckedRefOrSliceOrDyn(types, baseTy) || self.cfg.places.asSlice()[baseP].derefCount > 0)) {
+      try self.keepLoans(written, baseP, types)
+    }
     if (!isLast && baseP == NO_PLACE && !lhsEvaluated) {
       var through = NO_PLACE
       if (!self.terminated && !isQuiet(body, types, ex.lhs, false)) { try self.holdNamed(ex.rhs, &mut through, body, types) }
@@ -2027,23 +2061,29 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
   // ===============================================================================================
   // 4. Expression Lowering (Per-Kind Helpers for Lean Direct `-O0` Stack Frames)
   // ===============================================================================================
-  /// Notes that `place` was read before the stores from `overwritten[written]` on.
-  fn keepLoans(self: &mut Self, written: usize, place: u32) {
-    if (place == NO_PLACE) { return }
+  /// Notes that `place` was read before the stores from `overwritten[written]` on. One through a reference can only
+  /// replace what the path to `place` goes through if the root leads to a value of the type that is stored.
+  fn keepLoans(self: &mut Self, written: usize, place: u32, types: &TypeArena) -> Result<bool, AllocError> {
+    if (place == NO_PLACE) { return .Ok(false) }
     const root = self.cfg.places.asSlice()[place].rootLocal
     const all = self.overwritten.asSlice()
     for (var i = written; i < all.len; i++) {
-      if (all[i] == root || all[i] == NO_PLACE) { self.cfg.places.asMutSlice()[root].keepsLoans = true }
+      if (all[i].root == root || (all[i].root == NO_PLACE && try leadsToType(types, self.cfg.places.asSlice()[root].ty, all[i].ty))) {
+        self.cfg.places.asMutSlice()[root].keepsLoans = true
+        return .Ok(true)
+      }
     }
+    return .Ok(false)
   }
 
   /// `keepLoans` for the operands of the last call.
-  fn keepOperands(self: &mut Self, written: usize) {
-    if (self.overwritten.len() == written) { return }
+  fn keepOperands(self: &mut Self, written: usize, types: &TypeArena) -> Result<bool, AllocError> {
+    if (self.overwritten.len() == written) { return .Ok(false) }
     for (var i: usize = self.cfg.lastArgs; i < self.cfg.callArgs.len(); i++) {
       const place = self.cfg.callArgs.asSlice()[i]
-      self.keepLoans(written, place)
+      try self.keepLoans(written, place, types)
     }
+    return .Ok(true)
   }
 
   /// The value read from `place`. What is read through a reference gets its own temporary: it holds
@@ -2410,8 +2450,8 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
         if (!self.terminated && lhsP != NO_PLACE) {
           try self.requireWhole(lhsP)
           var lhsNode = self.cfg.places.asSlice()[@cast<usize>(lhsP)]
-          if (lhsNode.derefCount > 0) { self.keepLoans(written, lhsP) } else if (resHoldsLoan) {
-            try self.overwritten.push(lhsNode.rootLocal)
+          if (lhsNode.derefCount > 0) { try self.keepLoans(written, lhsP, types) } else if (resHoldsLoan) {
+            try self.overwritten.push({ .root = lhsNode.rootLocal, .ty = ex.ty })
             if (rhsP != NO_PLACE && self.cfg.places.asSlice()[rhsP].rootLocal == lhsNode.rootLocal) {
               // The value is read before the store ends the old one.
               const tmp = try self.makeTempPlace(true)
@@ -2421,7 +2461,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
             }
           }
           if (lhsNode.derefCount > 0 && !lhsNode.isRawDeref && rhsP != NO_PLACE && resHoldsLoan) {
-            try self.overwritten.push(NO_PLACE)
+            try self.overwritten.push({ .root = NO_PLACE, .ty = ex.ty })
             _ = try self.cfg.emitStoreDeref(self.curBlock, lhsP, rhsP, exprId, ex.span)
           } else {
             _ = try self.cfg.emitWriteExpr(self.curBlock, lhsP, exprId, ex.span)
@@ -2467,7 +2507,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
         const written = self.overwritten.len()
         _ = try self.lowerExpr(ex.rhs, body, types)
         if (!self.terminated && lhsP != NO_PLACE) {
-          if (self.cfg.places.asSlice()[lhsP].derefCount > 0) { self.keepLoans(written, lhsP) }
+          if (self.cfg.places.asSlice()[lhsP].derefCount > 0) { try self.keepLoans(written, lhsP, types) }
           _ = try self.cfg.emitRead(self.curBlock, lhsP, ex.span)
           _ = try self.cfg.emitWrite(self.curBlock, lhsP, ex.span)
         }
@@ -3928,20 +3968,20 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       ExprKind.DynCall => {
         const written = self.overwritten.len()
         const value = try self.lowerExprDynCall(exprId, body, types)
-        self.keepOperands(written)
+        try self.keepOperands(written, types)
         return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.Call => {
         const written = self.overwritten.len()
         const value = try self.lowerExprCall(exprId, body, types)
-        self.keepOperands(written)
+        try self.keepOperands(written, types)
         return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.ClosurePack => try self.lowerExprClosurePack(exprId, body, types),
       ExprKind.ClosureCall => {
         const written = self.overwritten.len()
         const value = try self.lowerExprClosureCall(exprId, body, types)
-        self.keepOperands(written)
+        try self.keepOperands(written, types)
         return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.ClosureAlloc => try self.lowerExprClosureAlloc(exprId, body, types),
@@ -3951,7 +3991,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       ExprKind.EffectRun => {
         const written = self.overwritten.len()
         const value = try self.lowerExprEffectRun(exprId, body, types)
-        self.keepOperands(written)
+        try self.keepOperands(written, types)
         return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.EffectFail => try self.lowerExprEffectFail(exprId, body, types),
@@ -3971,7 +4011,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       ExprKind.AmbientCall => {
         const written = self.overwritten.len()
         const value = try self.lowerExprAmbientCall(exprId, body, types)
-        self.keepOperands(written)
+        try self.keepOperands(written, types)
         return self.endTemporaries(exprId, value, made, calls, body, types)
       },
       ExprKind.InitVariant => try self.lowerExprInitVariant(exprId, body, types),
