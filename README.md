@@ -79,8 +79,12 @@ test suites and benchmark commands.
 ```sh
 silk init hello
 cd hello
-silk run  # Hello, Silk!
+silk run  # INFO Hello, Silk!
 ```
+
+The starter uses `log.info`. Use `effects.log` to create a lazy log event and
+`Effect.provide` to choose where events go. See [logging](stdlib/log/README.md)
+for examples and platform defaults.
 
 ### Statement boundaries
 
