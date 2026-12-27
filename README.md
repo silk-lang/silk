@@ -209,6 +209,11 @@ silk task <name>   # Run a named task (pass task args directly)
 
 For LLVM link-time optimization, use `silk build --backend=llvm -O3 -flto=full` or `-flto=thin`. Use `-fno-lto` to disable it. Both manifest-only projects and targets configured by `std.build` record explicit LTO flags in the build request so `silk compile` can replay them.
 
+Project commands also take `-g`, `-fbounds-checks`, `-fno-bounds-checks`, `-ffp-contract=`, `-ffenv-access` and the CPU
+flags of the compiler, such as `-march=x86-64-v3`, `-mavx2` and `-msimd128`. They go into the build request of every target
+of the command. An option that a command does not have is an error. `silk test FILE` runs on this machine, so it refuses the
+`--target` of another one.
+
 ### Build cache
 
 Project commands and direct compilation share compiler artifacts under
