@@ -9,13 +9,20 @@ The [working example](../../examples/wasm_bridge/) compiles a freestanding Silk 
 | [`std.wasm.handles`](handles.silk) | Guest and host | Generation-checked keys into caller-owned slots |
 | [`std.wasm.async_bridge`](async_bridge.silk) | Guest and host | Deferred completion, cancellation, stream credit and polling |
 | [`std.wasm.trace_bridge`](trace_bridge.silk) | Guest and host | Explicit trace contexts and completed span records |
-| [`std.wasm.memory`](memory.silk) | Freestanding wasm32 guest | Optional linker support for compiler-generated memory operations |
+| [`std.wasm.memory`](memory.silk) | Freestanding guest | `memcpy`, `memmove`, `memset` and `memcmp`, which the compiler adds to programs that call them |
 | [`std.wasm.trace_host`](trace_host.silk) | Native host | Transfer a `std.trace.SpanContext` into the guest and record returned spans |
 | [`std.wasm.bindgen`](bindgen.silk) | Native host | Generate a TypeScript `GuestExports` interface |
 
 The first five modules require no OS services or allocator. The host modules use the regular native library. The APIs adapt the [Silk Wasm bridge](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/wasm) under its [MIT license](../LICENSE-silk).
 
-When linking LLVM objects directly with `wasm-ld` and no C library, add `import std.wasm.memory` at the guest root. This supplies `memset`, `memcpy`, `memmove` and `memcmp` for operations like clearing slot arrays on the stack. Omit the import if the linker already has these symbols. Leave these unchecked functions out of the module's public exports.
+A program for `wasm32-unknown-unknown` has no operating system and no C library. The standard library fills in what it can:
+
+- `@memcpy`, `@memmove` and `@memset` of any size need no import. They become an instruction where the module may use it, and otherwise a call of a function that the compiler adds, unless the program defines one of that name. When linking `-c` objects with `wasm-ld` yourself, add `import std.wasm.memory` at the guest root, or leave it out if the linker already has these symbols. Keep these unchecked functions out of the module's public exports.
+- `@wasmMemorySize()` returns the size of the memory in pages of 64 KiB, and `@wasmMemoryGrow(pages)` adds pages and returns the old size, or the highest `usize` if there is no room.
+- [`WasmAllocator`](../mem/wasm.silk) from `std.mem` is a general allocator over that memory. It reuses what is freed, joins neighbors and grows the memory when nothing fits. `SystemAllocator` is the same heap on this target. The program may also grow the memory itself: the heap only uses the pages that it added.
+- The locks of `std.sync` work for the one thread there is. Waiting for a lock that is already held can never end, so it traps.
+- `std.math` uses [`std.math.portable`](../math/portable/), and WebAssembly's own instructions for `sqrt`, `floor`, `ceil` and `trunc`.
+- Modules that need files, processes, sockets, threads or clocks do not compile, and the message names the target and the import that led there.
 
 ## Wire format
 
