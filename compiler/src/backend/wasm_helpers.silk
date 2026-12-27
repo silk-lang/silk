@@ -1,0 +1,354 @@
+//! Functions the direct WebAssembly backend calls for 128-bit arithmetic that no instruction does:
+//! `__silkrt_udivti3`, `__silkrt_umodti3`, `__silkrt_divti3` and `__silkrt_modti3`, and the
+//! conversions between a double and a 128-bit integer `__silkrt_fixdfti`, `__silkrt_fixunsdfti`,
+//! `__silkrt_floattidf`, `__silkrt_floatuntidf`, `__silkrt_floattisf` and `__silkrt_floatuntisf`.
+//!
+//! # When to use
+//! A body calls one by name (`wasm_body`), and the link adds [`helper`] of each name that a function
+//! uses and nothing defines (`driver.wasm_link`).
+import backend.ssa_function { Binary, Cast, Count, Kind, Predicate, SsaFunction }
+import backend.wasm_emission
+import backend.wasm_object { Function, WasmError }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text as text
+
+const LOW_HALF: u64 = 0xFFFFFFFF
+
+fn lift<T>(r: Result<T, AllocError>) -> Result<T, WasmError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(WasmError.Alloc(e)),
+  }
+}
+
+/// The two 64-bit words of an integer.
+struct Words {
+  low: u64,
+  high: u64,
+}
+
+fn split(f: &mut SsaFunction, value: u64) -> Result<Words, AllocError> {
+  const word = Kind.integer(64)
+  const by = try f.wideConstant(64, 0)
+  const low = try f.cast(Cast.Trunc, value, word)
+  const shifted = try f.binary(Binary.LShr, value, by)
+  return .Ok({ .low = low, .high = try f.cast(Cast.Trunc, shifted, word) })
+}
+
+fn join(f: &mut SsaFunction, low: u64, high: u64) -> Result<u64, AllocError> {
+  const wide = Kind.integer(128)
+  const by = try f.wideConstant(64, 0)
+  const lower = try f.cast(Cast.ZExt, low, wide)
+  const upper = try f.cast(Cast.ZExt, high, wide)
+  const shifted = try f.binary(Binary.Shl, upper, by)
+  return f.binary(Binary.Or, lower, shifted)
+}
+
+// `value` with its sign changed where `sign`, all ones or zero, says so.
+fn negateWhere(f: &mut SsaFunction, value: u64, sign: u64) -> Result<u64, AllocError> {
+  const flipped = try f.binary(Binary.Xor, value, sign)
+  return f.binary(Binary.Sub, flipped, sign)
+}
+
+// The bits of `low` from `64 - shift` up, at the bottom. `shift` is below 64, and zero gives none.
+fn topBits(f: &mut SsaFunction, low: u64, shift: u64) -> Result<u64, AllocError> {
+  const one = try f.integer(64, 1)
+  const last = try f.integer(64, 63)
+  const half = try f.binary(Binary.LShr, low, one)
+  const rest = try f.binary(Binary.Xor, shift, last)
+  return f.binary(Binary.LShr, half, rest)
+}
+
+struct Digit {
+  quotient: u64,
+  rest: u64,
+}
+
+// Divides the 96 bits `high`, `digit`, `digit` being of 32, by `divisor`, whose top bit is set and
+// which is larger than `high`: a quotient of 32 bits (Knuth, algorithm D).
+fn divideDigit(f: &mut SsaFunction, high: u64, digit: u64, divisor: u64) -> Result<Digit, AllocError> {
+  const half = try f.integer(64, 32)
+  const lowMask = try f.integer(64, LOW_HALF)
+  const top = try f.binary(Binary.LShr, divisor, half)
+  const bottom = try f.binary(Binary.And, divisor, lowMask)
+  const none = try f.integer(64, 0)
+  var quotient = try f.binary(Binary.UDiv, high, top)
+  const covered = try f.binary(Binary.Mul, quotient, top)
+  var rest = try f.binary(Binary.Sub, high, covered)
+  // The estimate is at most two too large.
+  for (var pass: usize = 0; pass < 2; pass++) {
+    const needed = try f.binary(Binary.Mul, quotient, bottom)
+    const shifted = try f.binary(Binary.Shl, rest, half)
+    const left = try f.binary(Binary.Or, shifted, digit)
+    const isLarge = try f.compare(Predicate.Ugt, quotient, lowMask)
+    const isMore = try f.compare(Predicate.Ugt, needed, left)
+    const isOver = try f.binary(Binary.Or, isLarge, isMore)
+    const isKnown = try f.compare(Predicate.Ule, rest, lowMask)
+    const isWrong = try f.binary(Binary.And, isOver, isKnown)
+    const less = try f.cast(Cast.ZExt, isWrong, Kind.integer(64))
+    const more = try f.select(isWrong, top, none)
+    quotient = try f.binary(Binary.Sub, quotient, less)
+    rest = try f.binary(Binary.Add, rest, more)
+  }
+  const moved = try f.binary(Binary.Shl, high, half)
+  const dividend = try f.binary(Binary.Or, moved, digit)
+  const taken = try f.binary(Binary.Mul, quotient, divisor)
+  return .Ok({ .quotient = quotient, .rest = try f.binary(Binary.Sub, dividend, taken) })
+}
+
+// The quotient or the remainder of two 128-bit integers.
+fn division(f: &mut SsaFunction, isSigned: bool, isRemainder: bool) -> Result<bool, AllocError> {
+  const wide = Kind.integer(128)
+  const word = Kind.integer(64)
+  var left = try f.argument(wide)
+  var right = try f.argument(wide)
+  f.setResult(wide)
+  const entry = try f.newBlock()
+  const quick = try f.newBlock()
+  const slow = try f.newBlock()
+  const narrow = try f.newBlock()
+  const broad = try f.newBlock()
+  const digits = try f.newBlock()
+  const narrowEnd = try f.newBlock()
+  const broadEnd = try f.newBlock()
+  const end = try f.newBlock()
+  const part1 = try f.addParameter(digits, word)
+  const part0 = try f.addParameter(digits, word)
+  const divisor = try f.addParameter(digits, word)
+  const above = try f.addParameter(digits, word)
+  const resultLow = try f.addParameter(end, word)
+  const resultHigh = try f.addParameter(end, word)
+
+  f.startBlock(entry)
+  const none = try f.integer(64, 0)
+  const one = try f.integer(64, 1)
+  const last = try f.integer(64, 63)
+  const half = try f.integer(64, 32)
+  var sign = none
+  if (isSigned) {
+    const all = try f.wideConstant(127, 0)
+    const leftSign = try f.binary(Binary.AShr, left, all)
+    const rightSign = try f.binary(Binary.AShr, right, all)
+    left = try negateWhere(f, left, leftSign)
+    right = try negateWhere(f, right, rightSign)
+    sign = isRemainder ? leftSign : try f.binary(Binary.Xor, leftSign, rightSign)
+  }
+  const n = try split(f, left)
+  const d = try split(f, right)
+  const highs = try f.binary(Binary.Or, n.high, d.high)
+  const isQuick = try f.compare(Predicate.Eq, highs, none)
+  try f.branchIf(isQuick, quick, slow)
+
+  f.startBlock(quick)
+  const small = try f.binary(isRemainder ? Binary.URem : Binary.UDiv, n.low, d.low)
+  const smallResult: [2]u64 = { small, none }
+  try f.jumpWith(end, smallResult[..])
+
+  f.startBlock(slow)
+  const isNarrow = try f.compare(Predicate.Eq, d.high, none)
+  try f.branchIf(isNarrow, narrow, broad)
+
+  // A divisor of 64 bits: the high word of the quotient, then its rest and the low word of the
+  // dividend, moved up so the divisor's top bit is set.
+  f.startBlock(narrow)
+  const highQuotient = try f.binary(Binary.UDiv, n.high, d.low)
+  const highRest = try f.binary(Binary.URem, n.high, d.low)
+  const narrowShift = try f.countBits(Count.LeadingZeros, d.low)
+  const narrowDivisor = try f.binary(Binary.Shl, d.low, narrowShift)
+  const restUp = try f.binary(Binary.Shl, highRest, narrowShift)
+  const lowTop = try topBits(f, n.low, narrowShift)
+  const narrow1 = try f.binary(Binary.Or, restUp, lowTop)
+  const narrow0 = try f.binary(Binary.Shl, n.low, narrowShift)
+  const narrowParts: [4]u64 = { narrow1, narrow0, narrowDivisor, highQuotient }
+  try f.jumpWith(digits, narrowParts[..])
+
+  // A wider one: half the dividend by the divisor's top 64 bits. That is at most one too large once
+  // moved down again (Hacker's Delight, 9-5).
+  f.startBlock(broad)
+  const broadShift = try f.countBits(Count.LeadingZeros, d.high)
+  const divisorUp = try f.binary(Binary.Shl, d.high, broadShift)
+  const divisorTop = try topBits(f, d.low, broadShift)
+  const broadDivisor = try f.binary(Binary.Or, divisorUp, divisorTop)
+  const broad1 = try f.binary(Binary.LShr, n.high, one)
+  const highBit = try f.binary(Binary.Shl, n.high, last)
+  const lowHalf = try f.binary(Binary.LShr, n.low, one)
+  const broad0 = try f.binary(Binary.Or, highBit, lowHalf)
+  const broadParts: [4]u64 = { broad1, broad0, broadDivisor, none }
+  try f.jumpWith(digits, broadParts[..])
+
+  f.startBlock(digits)
+  const lowMask = try f.integer(64, LOW_HALF)
+  const upperDigit = try f.binary(Binary.LShr, part0, half)
+  const lowerDigit = try f.binary(Binary.And, part0, lowMask)
+  const first = try divideDigit(f, part1, upperDigit, divisor)
+  const second = try divideDigit(f, first.rest, lowerDigit, divisor)
+  const firstUp = try f.binary(Binary.Shl, first.quotient, half)
+  const quotient = try f.binary(Binary.Or, firstUp, second.quotient)
+  const wasNarrow = try f.compare(Predicate.Eq, d.high, none)
+  try f.branchIf(wasNarrow, narrowEnd, broadEnd)
+
+  f.startBlock(narrowEnd)
+  if (isRemainder) {
+    const shift = try f.countBits(Count.LeadingZeros, d.low)
+    const rest = try f.binary(Binary.LShr, second.rest, shift)
+    const parts: [2]u64 = { rest, none }
+    try f.jumpWith(end, parts[..])
+  } else {
+    const parts: [2]u64 = { quotient, above }
+    try f.jumpWith(end, parts[..])
+  }
+
+  f.startBlock(broadEnd)
+  const zeros = try f.countBits(Count.LeadingZeros, d.high)
+  const back = try f.binary(Binary.Xor, zeros, last)
+  const estimate = try f.binary(Binary.LShr, quotient, back)
+  const isSome = try f.compare(Predicate.Ne, estimate, none)
+  const less = try f.cast(Cast.ZExt, isSome, word)
+  const lowered = try f.binary(Binary.Sub, estimate, less)
+  const factor = try f.cast(Cast.ZExt, lowered, wide)
+  const covered = try f.binary(Binary.Mul, factor, right)
+  const rest = try f.binary(Binary.Sub, left, covered)
+  const isMore = try f.compare(Predicate.Uge, rest, right)
+  if (isRemainder) {
+    const reduced = try f.binary(Binary.Sub, rest, right)
+    const chosen = try f.select(isMore, reduced, rest)
+    const words = try split(f, chosen)
+    const parts: [2]u64 = { words.low, words.high }
+    try f.jumpWith(end, parts[..])
+  } else {
+    const more = try f.cast(Cast.ZExt, isMore, word)
+    const exact = try f.binary(Binary.Add, lowered, more)
+    const parts: [2]u64 = { exact, none }
+    try f.jumpWith(end, parts[..])
+  }
+
+  f.startBlock(end)
+  var result = try join(f, resultLow, resultHigh)
+  if (isSigned) { result = try negateWhere(f, result, sign) }
+  try f.ret(result)
+  return f.finish()
+}
+
+// The 128-bit integer nearest to a double, and 0 for NaN.
+fn fromFloat(f: &mut SsaFunction, isSigned: bool) -> Result<bool, AllocError> {
+  const f64Kind = Kind.floating(64)
+  const word = Kind.integer(64)
+  const toWord = isSigned ? Cast.FPToSI : Cast.FPToUI
+  const value = try f.argument(f64Kind)
+  f.setResult(Kind.integer(128))
+  const entry = try f.newBlock()
+  f.startBlock(entry)
+  const none = try f.integer(64, 0)
+  const all = try f.integer(64, ~0u64)
+  const zero = try f.constant(f64Kind, 0)
+  var size = value
+  var isBelow = none
+  if (isSigned) {
+    const negated = try f.negate(value)
+    isBelow = try f.compare(Predicate.Olt, value, zero)
+    size = try f.select(isBelow, negated, value)
+  }
+  // Both words are exact unless the high one is at its limit, which no double is.
+  const scale = try f.constant(f64Kind, (1023u64 - 64) << 52)
+  const unscale = try f.constant(f64Kind, (1023u64 + 64) << 52)
+  const scaled = try f.binary(Binary.Mul, size, scale)
+  var high = try f.cast(toWord, scaled, word)
+  const highValue = try f.cast(Cast.UIToFP, high, f64Kind)
+  const highPart = try f.binary(Binary.Mul, highValue, unscale)
+  const lowPart = try f.binary(Binary.Sub, size, highPart)
+  const digits = try f.cast(Cast.FPToUI, lowPart, word)
+  const limit = try f.integer(64, isSigned ? ~0u64 >> 1 : ~0u64)
+  const isOver = try f.compare(Predicate.Eq, high, limit)
+  var low = try f.select(isOver, all, digits)
+  if (isSigned) {
+    // The negation is ~value + 1, and ~value of the limit.
+    const sign = try f.cast(Cast.SExt, isBelow, word)
+    const flippedLow = try f.binary(Binary.Xor, low, sign)
+    const flippedHigh = try f.binary(Binary.Xor, high, sign)
+    const isExact = try f.compare(Predicate.Ne, high, limit)
+    const carries = try f.binary(Binary.And, isBelow, isExact)
+    const carry = try f.cast(Cast.ZExt, carries, word)
+    low = try f.binary(Binary.Add, flippedLow, carry)
+    const isWrapped = try f.compare(Predicate.Ult, low, carry)
+    const next = try f.cast(Cast.ZExt, isWrapped, word)
+    high = try f.binary(Binary.Add, flippedHigh, next)
+  }
+  const result = try join(f, low, high)
+  try f.ret(result)
+  return f.finish()
+}
+
+// The float of `bits` nearest to a 128-bit integer, a tie going to the even one.
+fn toFloat(f: &mut SsaFunction, isSigned: bool, bits: usize) -> Result<bool, AllocError> {
+  const word = Kind.integer(64)
+  const kind = Kind.floating(bits)
+  var value = try f.argument(Kind.integer(128))
+  f.setResult(kind)
+  const entry = try f.newBlock()
+  f.startBlock(entry)
+  const none = try f.integer(64, 0)
+  var isBelow = none
+  if (isSigned) {
+    const by = try f.wideConstant(127, 0)
+    const zero = try f.wideConstant(0, 0)
+    const sign = try f.binary(Binary.AShr, value, by)
+    isBelow = try f.compare(Predicate.Slt, value, zero)
+    value = try negateWhere(f, value, sign)
+  }
+  const words = try split(f, value)
+  // The 64 bits from the top one, and whether any below them is set in the last: that rounds once.
+  // Zero leading bits of a zero high word leave the low one, scaled by 1.
+  const zeros = try f.countBits(Count.LeadingZeros, words.high)
+  const last = try f.integer(64, 63)
+  const shift = try f.binary(Binary.And, zeros, last)
+  const up = try f.binary(Binary.Shl, words.high, shift)
+  const next = try topBits(f, words.low, shift)
+  const top = try f.binary(Binary.Or, up, next)
+  const below = try f.binary(Binary.Shl, words.low, shift)
+  const isInexact = try f.compare(Predicate.Ne, below, none)
+  const sticky = try f.cast(Cast.ZExt, isInexact, word)
+  const marked = try f.binary(Binary.Or, top, sticky)
+  const isSmall = try f.compare(Predicate.Eq, words.high, none)
+  const chosen = try f.select(isSmall, words.low, marked)
+  const rounded = try f.cast(Cast.UIToFP, chosen, kind)
+  const mantissa = try f.integer(64, bits == 64 ? 52 : 23)
+  const most = try f.integer(64, (bits == 64 ? 1023 : 127) + 64)
+  const exponent = try f.binary(Binary.Sub, most, zeros)
+  var pattern = try f.binary(Binary.Shl, exponent, mantissa)
+  if (bits == 32) { pattern = try f.cast(Cast.Trunc, pattern, Kind.integer(32)) }
+  const scale = try f.cast(Cast.Bitcast, pattern, kind)
+  var result = try f.binary(Binary.Mul, rounded, scale)
+  if (isSigned) {
+    const negated = try f.negate(result)
+    result = try f.select(isBelow, negated, result)
+  }
+  try f.ret(result)
+  return f.finish()
+}
+
+fn build(a: AllocRef, name: &[u8], addressBits: usize) -> Result<Option<SsaFunction>, AllocError> {
+  var f = try SsaFunction.make(a, name, addressBits)
+  if (text.eq(name, "__silkrt_udivti3")) { try division(&mut f, false, false) }
+  else if (text.eq(name, "__silkrt_umodti3")) { try division(&mut f, false, true) }
+  else if (text.eq(name, "__silkrt_divti3")) { try division(&mut f, true, false) }
+  else if (text.eq(name, "__silkrt_modti3")) { try division(&mut f, true, true) }
+  else if (text.eq(name, "__silkrt_fixdfti")) { try fromFloat(&mut f, true) }
+  else if (text.eq(name, "__silkrt_fixunsdfti")) { try fromFloat(&mut f, false) }
+  else if (text.eq(name, "__silkrt_floattidf")) { try toFloat(&mut f, true, 64) }
+  else if (text.eq(name, "__silkrt_floatuntidf")) { try toFloat(&mut f, false, 64) }
+  else if (text.eq(name, "__silkrt_floattisf")) { try toFloat(&mut f, true, 32) }
+  else if (text.eq(name, "__silkrt_floatuntisf")) { try toFloat(&mut f, false, 32) }
+  else { return .Ok(.None) }
+  return .Ok(.Some(f))
+}
+
+/// The function `name` for a memory with addresses of `addressBits`, if it is one of these.
+pub fn helper(a: AllocRef, name: &[u8], addressBits: usize) -> Result<Option<Function>, WasmError> {
+  if let .Some(f) = try lift(build(a, name, addressBits)) {
+    const body = try wasm_emission.emit(a, &f, false, true, false)
+    return .Ok(.Some({ .body = body, .exported = ByteBuf.new(a) }))
+  }
+  return .Ok(.None)
+}

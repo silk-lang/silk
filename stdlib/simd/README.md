@@ -40,6 +40,20 @@ fn main() -> i32 {
 - Integer addition, subtraction, multiplication and sums wrap at the lane
   width. Use `saturatingAdd` and `saturatingSubtract` for clamping. Shifts
   reject counts outside the lane width. Rotations use counts modulo the width.
+- `narrowTruncate` keeps the low half of each lane. `narrowSaturate<U>` clamps
+  signed lanes to the range of `U`, which may be unsigned: 300 becomes 255 and
+  -5 becomes 0 in `u8`.
+- `average` rounds up. `multiplyHighRounded` gives 32767 for -32768 squared,
+  its only result out of range. `multiplyAddPairs` wraps only if all four
+  factors are -32768. `absoluteDifference` of signed lanes gives the bits of an
+  unsigned lane.
+- `lookup` gives 0 for an index past the last lane, in vectors of either width.
+- `equalMask`, `lessMask` and the others make a vector whose lanes have all bits
+  set or none, and `blend(mask, a, b)` takes `a` where they are set. This is
+  faster than a `Mask` where nothing asks for the lanes' numbers. Comparisons
+  with a NaN are false.
+- `toFloat` rounds to nearest, ties to even. `toInt` truncates toward zero,
+  clamps to the range of `i32` and gives 0 for a NaN.
 - Floating-point minimum and maximum propagate NaNs and order negative zero
   before positive zero. `reduceAdd` sums from left to right.
   `reduceAddUnordered` groups pairs and can round differently.
@@ -56,17 +70,87 @@ and subtraction, high-bit masks, ASCII identifier and whitespace classification.
 On Linux, `findByte` delegates searches of at least 16 bytes to libc's
 `memchr`. Other searches use bounded word loads and scalar tails.
 
-[`CpuFeatures.detect()`](cpu.silk) queries process capabilities using glibc's
-active x86-64 features when available, Linux AArch64 auxiliary vectors or
+[`CpuFeatures.detect()`](cpu.silk) queries process capabilities using the x86-64
+instructions `cpuid` and `xgetbv`, Linux AArch64 auxiliary vectors or
 macOS arm64 system properties. Call once outside hot loops. Use `has(.Avx2)`
 or `has(.Neon)` to choose a kernel and keep a portable fallback.
 `baseline()` describes conservative architecture defaults. `byteWidth()`
 returns the widest detected packed-byte arithmetic width or zero if unknown.
 
-Silk currently exposes no general vector intrinsics or per-function CPU targets.
-The [numeric implementation](vector.silk) uses fixed-length loops. Optimized LLVM
-can emit native SIMD for these loops. Generated instructions depend on the
-target, backend and operation. All APIs also work with scalar code.
+## Vector instructions
+
+[`Vector`](vector.silk) is a safe interface to `@simd(op, dst, a, b)`, one
+operation on arrays in memory. `op` is a constant such as `SIMD_ADD`, and `dst`,
+`a` and `b` point to arrays of 8 to 64-bit integers, `f32` or `f64` that hold a
+vector of 16 or 32 bytes. The arrays may overlap. A call with arrays that the
+operation does not take is an error at compile time. The compiler's
+[`lang/simd.silk`](../../compiler/src/lang/simd.silk) defines each operation.
+
+Two operations take more arguments. `SIMD_SELECT` has a pointer to the mask.
+`SIMD_SHUFFLE` has a constant for each lane of the result, which numbers the
+lanes of `a` and then of `b`:
+
+```silk
+unsafe { @simd(SIMD_SHUFFLE, &mut out.data, &v.data, &v.data, 3, 2, 1, 0) }
+```
+
+`Vector.shuffle` takes the indices at run time and moves lane by lane.
+
+Both backends turn an operation into vector instructions for x86-64, AArch64 and
+wasm with SIMD, and into scalar code for wasm without. Results are the same
+everywhere, except for the sign and payload of a NaN that a float operation
+makes. Where a target has no single instruction, a short sequence computes the
+result. On x86-64 that depends on `-march`: `lookup` and constant shuffles of
+bytes need SSSE3 (`-march=x86-64-v2`), and Direct moves the bytes one by one
+without. Shifts by a different count in each lane, `convert`, rotations, `sqrt`,
+`fma`, the reductions, and the comparisons and `select` with a `Mask` are loops.
+
+## One program for several processors
+
+`[[gnu::target("avx2,bmi2")]]` in front of a function or method, generic or not,
+lets the compiler use these features in it, in its closures and in what is
+inlined into it. A function is never inlined where a feature of it is missing.
+Choose once at the start, as the processor stops at an instruction it lacks:
+
+```silk
+import std.simd.cpu { CpuFeatures }
+
+fn sum(values: &[u32]) -> u32 {
+  var all: u32 = 0
+  for (var i: usize = 0; i < values.len; i++) all += values[i]
+  return all
+}
+
+[[gnu::target("avx2")]]
+fn sumAvx2(values: &[u32]) -> u32 {
+  var all: u32 = 0
+  for (var i: usize = 0; i < values.len; i++) all += values[i]
+  return all
+}
+
+struct Kernels { sum: *fn(&[u32]) -> u32 }
+
+fn kernels() -> Kernels {
+  var table: Kernels = { .sum = &sum }
+  if (CpuFeatures.detect().has(.Avx2)) table.sum = &sumAvx2
+  return table
+}
+
+fn main() -> i32 {
+  const values: [3]u32 = { 1, 2, 3 }
+  return kernels().sum(values[..]) == 6 ? 0 : 1
+}
+```
+
+x86-64 has `ssse3`, `sse4.1`, `sse4.2`, `popcnt`, `lzcnt`, `bmi`, `bmi2`, `avx`,
+`avx2`, `fma`, `arch=x86-64-v2` and `arch=x86-64-v3`. AArch64 has `crc`, `lse`,
+`rdm`, `fp16`, `dotprod`, `i8mm`, `aes`, `sha2` and `sha3`. Another name is an
+error, so choose by `Target.arch` with `static if`.
+
+The methods of `Vector` are compiled for the features of the whole program, also
+when they are inlined into such a function. An `@simd` in the function itself uses
+the features of the function, so `lookup` with `pshufb` in a program for all of
+x86-64 is `@simd(SIMD_LOOKUP, ..)` in a function for `ssse3`.
 
 Adapted from [the original Silk SIMD](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/simd)
 under the [Silk license](../LICENSE-silk).
