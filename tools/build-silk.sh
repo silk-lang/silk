@@ -22,6 +22,11 @@ export SILK_NO_LLVM_DAEMON=1
 tools/build-stage1.sh "$silk" build/stage1/silk
 set --
 [ -z "${SILK_PROFILE:-}" ] || set -- -flto=thin --clang="$PWD/tools/profile-clang.sh" -Wl,--thinlto-jobs=4 -Wl,--threads=4
+# Saves most of the time to start the compiler (`static_start/compiler.c`).
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+  clang=$(command -v clang-18 || command -v clang || true)
+  [ -z "$clang" ] || set -- "$@" $(CLANG="$clang" compiler/src/driver/static_start/build-compiler.sh build/own-start)
+fi
 build/stage1/silk --no-cache --stdlib stdlib --root compiler/src --backend=llvm -O2 "$@" \
   -o build/release/silk compiler/src/main.silk
 build/release/silk --no-cache --stdlib stdlib --root lsp --backend=llvm -O2 \
