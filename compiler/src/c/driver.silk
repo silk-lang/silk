@@ -105,6 +105,9 @@ import c.unit_refit { NO_SITE }
 import c.worker_allocator { makeWorkerAllocator }
 import driver.host_rename as host_rename
 import driver.host_rename { publishExecutable }
+import driver.crew { Crew, Hand, Launch }
+import driver.spare_cores { threadsFor }
+import driver.worker_group { WorkerContext }
 import driver.worker_stack { PARSER_STACK_BYTES }
 import driver.write_in_place { rewriteFile }
 import driver.codegen_cache as codegen_cache
@@ -3534,7 +3537,7 @@ fn compareWorkerTasks(left: &CWorkerTask, right: &CWorkerTask) -> SortOrder {
   return .Equal
 }
 
-// Published before spawn. The cursor and `tokens` are the only mutable fields and the
+// Published before spawn. The cursors, `crew` and `tokens` are the only mutable fields and the
 // parent consumes results by original input index after joining all workers.
 owned struct CWorkerQueue {
   policy: WarningPolicy,
@@ -3543,6 +3546,12 @@ owned struct CWorkerQueue {
   forcedIncludes: Vec<ByteBuf>,
   tasks: Vec<CWorkerTask>,
   next: AtomicUsize,
+  crew: Crew,
+  // The threads that still have a file.
+  busy: AtomicUsize,
+  // How many more threads may start to help.
+  spare: AtomicUsize,
+  sync: SyncAllocRef,
   tokens: SharedTokens,
 }
 
@@ -3550,6 +3559,7 @@ owned struct CWorkerBatchSpec {
   alloc: AllocRef,
   queue: Arc<CWorkerQueue>,
   first: usize,
+  threads: usize,
   targetId: TargetId,
   charSigned: bool,
   mode: LanguageMode,
@@ -3596,6 +3606,22 @@ owned struct CWorkerResultBatch {
 
 unsafe impl Send for CWorkerResultBatch {}
 
+fn runHelper(at: WorkerContext) -> bool {
+  _ = unsafe { (*@cast<*const CWorkerQueue>(at.context)).crew.serve() }
+  return true
+}
+
+// The crew starts one at a time. The last thread with a file waits for them, so that they do not
+// outlive the queue.
+fn startHelper(at: *const void) -> Option<Hand> {
+  const queue = unsafe { &*@cast<*const CWorkerQueue>(at) }
+  if (queue.spare.load(Ordering.Relaxed) == 0) { return .None }
+  _ = queue.spare.fetchSub(1, Ordering.Relaxed)
+  return match unsafe { start<WorkerContext, bool>(queue.sync, WorkerContext { .context = at }, &runHelper, PARSER_STACK_BYTES) } {
+    .Ok(hand) => Option<Hand>.Some(hand), .Err(_) => Option<Hand>.None,
+  }
+}
+
 fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerResultBatch, AllocError> {
   var target = CTarget.forTarget(SemTarget.forId(spec.targetId))
   target.plainCharSigned = spec.charSigned
@@ -3606,6 +3632,12 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
   unitCfg.hosted = spec.hosted
   unitCfg.x86Features = spec.x86Features
   unitCfg.mayWait = spec.mayWait
+  {
+    const shared = spec.queue.get()
+    unitCfg.team = .Some(CU.Team {
+      .crew = &shared.crew, .launch = Launch { .context = @cast<*const void>(shared), .start = &startHelper }, .threads = spec.threads, .next = &shared.next, .files = shared.tasks.len(),
+    })
+  }
 
   var session = try PpSession.makeWithMode(wa, ppMode, false)
   session.chunkPool.runsOnce = true
@@ -3811,9 +3843,19 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
   })
 }
 
+// One thread less has a file. Returns false for the last one, which ends the crew.
+fn leaveFiles(a: AllocRef, queue: &CWorkerQueue) -> bool {
+  if (queue.busy.fetchSub(1, Ordering.AcqRel) != 1) { return true }
+  var helpers = queue.crew.close(a)
+  while (!helpers.isEmpty()) {
+    if let .Some(helper) = helpers.pop() { _ = helper.join() }
+  }
+  return false
+}
+
 fn runCWorkerBatch(spec: CWorkerBatchSpec) -> CWorkerResultBatch {
   var wa = spec.alloc
-  return match runCWorkerBatchCore(wa, &spec) {
+  const batch = match runCWorkerBatchCore(wa, &spec) {
     .Ok(rb) => rb,
     .Err(_) => CWorkerResultBatch {
       .items = Vec<CWorkerUnitResult>.new(wa),
@@ -3821,6 +3863,10 @@ fn runCWorkerBatch(spec: CWorkerBatchSpec) -> CWorkerResultBatch {
       .oom = true,
     },
   }
+  // Helps the others until none has a file.
+  const queue = spec.queue.get()
+  if (leaveFiles(wa, queue)) { _ = queue.crew.serve() }
+  return batch
 }
 
 fn setupCompilePaths(
@@ -3951,6 +3997,7 @@ fn hydrateCachedUnitHit(
 fn buildCWorkerBatches(
   syncRef: SyncAllocRef,
   effective: usize,
+  threads: usize,
   opts: &CcOptions,
   resolvedTarget: &CTarget,
   hosted: bool,
@@ -4007,12 +4054,15 @@ fn buildCWorkerBatches(
     try forcedCopy.push(try ByteBuf.fromSlice(wa, forcedSlice[ci].asBytes()))
     ci = ci + 1
   }
+  const spare = threads > effective ? threadsFor(wa, threads - effective + 1) - 1 : 0usize
   var queue = try Arc<CWorkerQueue>.new(syncRef, CWorkerQueue {
     .policy = try WarningPolicy.fromOptions(wa, opts),
     .paths = workerPaths,
     .predefs = try ByteBuf.fromSlice(wa, predefs),
     .forcedIncludes = forcedCopy,
-    .tasks = tasks, .next = AtomicUsize.new(effective), .tokens = try SharedTokens.new(wa),
+    .tasks = tasks, .next = AtomicUsize.new(effective), .crew = Crew.new(wa, effective + spare), .busy = AtomicUsize.new(effective),
+    .spare = AtomicUsize.new(spare), .sync = syncRef,
+    .tokens = try SharedTokens.new(wa),
   })
   var batches = try Vec<CWorkerBatchSpec>.withCapacity(wa, effective)
   var bi: usize = 0
@@ -4021,6 +4071,7 @@ fn buildCWorkerBatches(
       .alloc = wa,
       .queue = queue.clone(),
       .first = bi,
+      .threads = effective + spare,
       .targetId = resolvedTarget.id(),
       .charSigned = resolvedTarget.charSigned(),
       .mode = opts.mode,
@@ -4045,6 +4096,7 @@ fn buildCWorkerBatches(
 fn compileUnitsParallelInto(
   a: AllocRef,
   effective: usize,
+  threads: usize,
   opts: &CcOptions,
   resolvedTarget: &CTarget,
   hosted: bool,
@@ -4083,6 +4135,7 @@ fn compileUnitsParallelInto(
     var batches = match buildCWorkerBatches(
       syncRef,
       effective,
+      threads,
       opts,
       resolvedTarget,
       hosted,
@@ -4126,12 +4179,14 @@ fn compileUnitsParallelInto(
         while (true) {
           match batches.pop() {
             .Some(wb) => {
+              var queue = wb.queue.clone()
               match unsafe {
                 start<CWorkerBatchSpec, CWorkerResultBatch>(syncRef, wb, runCWorkerBatch, PARSER_STACK_BYTES)
               }
               {
                 .Ok(h) => { _ = handles.push(h) },
-                .Err(_) => {},
+                // The threads that started do not wait for this one.
+                .Err(_) => { _ = leaveFiles(wa, queue.get()) },
               }
             },
             .None => { break },
@@ -4634,8 +4689,13 @@ fn linkInlined(
     if (units.len() > 1) { earlier.needed = try CU.namedElsewhere(a, units.asSlice()) }
     var whole = true
     var others = units.len() > own ? rest.asSlice() : inputs
-    for (var i: usize = 0; i < others.len; i++) { if (Type.isVariant(&others[i], .Object)) { whole = false } }
-    const changed = try cross_inline.inlineAcross(a, syncRef.asAllocRef(), units.asMutSlice(), persist, whole, workers, &mut earlier.needed, refusal)
+    var closed = includeStart
+    for (var i: usize = 0; i < others.len; i++) {
+      if (Type.isVariant(&others[i], .Object)) { whole = false }
+      if let NativeLinkInput.Library { name, .. } = &others[i] { if (NLI.isSystemLibrary(name.asBytes())) { continue } }
+      closed = false
+    }
+    const changed = try cross_inline.inlineAcross(a, syncRef.asAllocRef(), units.asMutSlice(), persist, whole, closed, workers, &mut earlier.needed, refusal)
     if (changed == 0) {
       units.truncate(own)
       earlier.needed.clear()
@@ -5549,6 +5609,7 @@ fn runCompileCommand(
     ranParallel = try compileUnitsParallelInto(
       a,
       effective,
+      workerCount,
       opts,
       resolvedTarget,
       hosted,
@@ -7160,6 +7221,43 @@ test "c.driver -c -MMD writes the depfile on a cold build, a no-op cache hit, an
     expectStrEqual(twoWritten.asStr(), twoExpected.asStr())
     var oneDep = expectOk(path_mod.join(a, td.path(), "one.d"))
     expectTrue(fs.exists(a, oneDep.asStr()))
+  }
+}
+
+test "c.driver threads that share the functions of a large file make the same program as one" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    var a = testAlloc()
+    var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    var td = expectOk(tempDir())
+    // Every second function calls the other file, the rest have nothing to do with any.
+    var large = expectOk(ByteBuf.fromStr(a, "int other(int);\n"))
+    var uses = ByteBuf.new(a)
+    for (var i: usize = 0; i < 12; i++) {
+      const name = @cast<u8>('a' + i)
+      _ = expectOk(large.pushStr("int f_"))
+      _ = expectOk(large.push(name))
+      _ = expectOk(large.pushStr("(int *p, int n) {\n  int s = n;\n"))
+      for (var k: usize = 0; k < 24; k++) { _ = expectOk(large.pushStr("  if (p[s & 7] > n) s += p[n & 7] * 3; else p[s & 7] ^= s >> 1;\n")) }
+      _ = expectOk(large.pushStr(i % 2 == 0 ? "  return s;\n}\n" : "  return other(s);\n}\n"))
+      _ = expectOk(uses.pushStr(" + f_"))
+      _ = expectOk(uses.push(name))
+      _ = expectOk(uses.pushStr("(p, 5)"))
+    }
+    _ = expectOk(large.pushStr("int main(void) { int p[8] = {1, 9, 2, 8, 3, 7, 4, 6}; return (0"))
+    _ = expectOk(large.pushBytes(uses.asBytes()))
+    _ = expectOk(large.pushStr(") & 63; }\n"))
+    _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), "large.c")).asStr(), large.asStr()))
+    _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), "other.c")).asStr(), "int other(int x) { return x * 5 + 1; }\n"))
+    const program = expectOk(path_mod.join(a, td.path(), "program"))
+    const levels: [2]str = { "-O0", "-O2" }
+    for (var l: usize = 0; l < 2; l++) {
+      var alone: [7]str = { "--backend=direct", levels[l], "--no-cache", "-j1", "large.c", "other.c", "-oprogram" }
+      expectEqual(expectOk(runArgs(a, makeArgVec(a, alone[..]).asSlice(), target, td.path())).status, 0)
+      const expected = expectOk(fs.readFile(a, program.asStr()))
+      var together: [7]str = { "--backend=direct", levels[l], "--no-cache", "-j4", "large.c", "other.c", "-oprogram" }
+      expectEqual(expectOk(runArgs(a, makeArgVec(a, together[..]).asSlice(), target, td.path())).status, 0)
+      expectTrue(sameBytes(expectOk(fs.readFile(a, program.asStr())).asBytes(), expected.asBytes()))
+    }
   }
 }
 

@@ -202,6 +202,7 @@ import driver.macho_link as macho_link
 import driver.macho_link { LinkOptions as MachOLinkOptions }
 import driver.macho_resolve as macho_resolve
 import driver.native_link_input { LinkMode, NativeLinkInput }
+import driver.crew { Crew, Launch, Share }
 import driver.spare_cores { threadsFor }
 import driver.worker_group { WorkerContext, runWorkers }
 import semantic.content_hash { ContentHash, Stream, firstWord }
@@ -1471,6 +1472,25 @@ pub enum UnitBackend : u8 {
   Llvm,
 }
 
+/// The threads that compile the files of one command. One without a file helps the others.
+pub struct Team {
+  pub crew: *const Crew,
+  /// Starts one that is there for that alone, when there are fewer files than cores.
+  pub launch: Launch,
+  pub threads: usize,
+  /// The next file, and how many there are.
+  pub next: *const AtomicUsize,
+  pub files: usize,
+}
+
+unsafe impl Send for Team {}
+unsafe impl Sync for Team {}
+
+impl Team {
+  // Whether every file has a thread.
+  fn isDone(self: &Self) -> bool { return unsafe { (*self.next).load(Ordering.Relaxed) >= self.files } }
+}
+
 /// Per-unit code generation configuration (§6.2 items 10–11, §6.3, §7 M6).
 pub struct UnitCodegenConfig {
   /// `ssa_pipeline` level run on each function after inlining (direct backend).
@@ -1489,6 +1509,8 @@ pub struct UnitCodegenConfig {
   pub hosted: bool,
   /// How many threads one unit may use. More than one needs an allocator that threads can share.
   pub maxThreads: usize,
+  /// The threads that compile other files of the same command, which help when no file is left.
+  pub team: Option<Team>,
   /// Whether functions that other files' may be inlined into are left without code, which
   /// `c.cross_inline` makes (`link_record.WaitingFunction`).
   pub mayWait: bool,
@@ -1510,6 +1532,7 @@ impl UnitCodegenConfig {
       .x86Features = 0,
       .hosted = true,
       .maxThreads = 1,
+      .team = .None,
       .mayWait = false,
     }
     return cfg
@@ -1534,6 +1557,7 @@ impl UnitCodegenConfig {
       .x86Features = 0,
       .hosted = true,
       .maxThreads = 1,
+      .team = .None,
       .mayWait = false,
     }
     return cfg
@@ -2732,6 +2756,14 @@ fn callsOutside(f: &SsaFunction, names: &[ByteBuf], slots: &[usize]) -> bool {
   return false
 }
 
+// Whether `f` neither calls nor holds the address of anything in `names`.
+fn namesNone(f: &SsaFunction, names: &[ByteBuf], slots: &[usize]) -> bool {
+  for (var i: usize = 0; i < f.symbolCount(); i++) {
+    if (renameLookup(f.symbolName(i), names, slots) != USIZE_MAX) { return false }
+  }
+  return true
+}
+
 // Functions that other files of the program may define for this one.
 struct Outside {
   // Whether each identifier names one. Headers declare far more than a file calls.
@@ -3085,11 +3117,11 @@ struct CodeQueue<'a> {
   next: AtomicUsize,
 }
 
-fn runCodeJobs(worker: WorkerContext) -> bool {
+fn shareCodeJobs(worker: WorkerContext, share: Share) -> bool {
   unsafe {
     var q = &*@cast<*const CodeQueue<'static>>(worker.context)
     var skipped = Skipped.none(q.alloc)
-    while (true) {
+    while (share.stays()) {
       const i = q.next.fetchAdd(1, Ordering.Relaxed)
       if (i >= q.count) { break }
       if let .Err(_) = makeCode(q.alloc, &*q.maker, &mut *(q.jobs + (*(q.turns + i)).job), &skipped) { return false }
@@ -3098,12 +3130,21 @@ fn runCodeJobs(worker: WorkerContext) -> bool {
   return true
 }
 
+fn runCodeJobs(worker: WorkerContext) -> bool { return shareCodeJobs(worker, Share.alone()) }
+
 // Instructions that take about as long as it takes to start a thread.
 const THREAD_WORK: usize = 512
+// As much for a thread that runs already.
+const TEAM_WORK: usize = 64
+// Instructions of a function that is worth to wait for the large ones of other files.
+const WAIT_WORK: usize = 100
 
 // How many threads to use for the last passes over `cands`.
-fn threadsWorth(a: AllocRef, cands: &[InlineCandidate], maxThreads: usize) -> usize {
-  if (maxThreads <= 1) { return 1 }
+fn threadsWorth(a: AllocRef, cands: &[InlineCandidate], cfg: &UnitCodegenConfig) -> usize {
+  var team: usize = 0
+  // While files are left the others have enough to do, and the memory of each function is better free early.
+  if let .Some(t) = &cfg.team { if (t.isDone()) { team = t.threads } }
+  if (cfg.maxThreads <= 1 && team <= 1) { return 1 }
   var total: usize = 0
   var most: usize = 0
   for (var i: usize = 0; i < cands.len; i++) {
@@ -3111,11 +3152,12 @@ fn threadsWorth(a: AllocRef, cands: &[InlineCandidate], maxThreads: usize) -> us
     total += size
     if (size > most) { most = size }
   }
-  return total - most < THREAD_WORK ? 1usize : threadsFor(a, maxThreads)
+  if (total - most < (team > 1 ? TEAM_WORK : THREAD_WORK)) { return 1 }
+  return team > 1 ? team : threadsFor(a, cfg.maxThreads)
 }
 
 // Makes the code that `jobs` still need on up to `threads` threads if that pays.
-fn makeCodeTogether(a: AllocRef, maker: &CodeMaker, jobs: &mut [CodeJob], threads: usize) -> Result<bool, AllocError> {
+fn makeCodeTogether(a: AllocRef, maker: &CodeMaker, jobs: &mut [CodeJob], threads: usize, team: &Option<Team>) -> Result<bool, AllocError> {
   var turns = Vec<CodeTurn>.new(a)
   var total: usize = 0
   var most: usize = 0
@@ -3126,12 +3168,16 @@ fn makeCodeTogether(a: AllocRef, maker: &CodeMaker, jobs: &mut [CodeJob], thread
     total += size
     if (size > most) { most = size }
   }
-  if (total - most < THREAD_WORK) { return .Ok(false) }
+  if (total - most < (Type.isVariant(team, .Some) ? TEAM_WORK : THREAD_WORK)) { return .Ok(false) }
   sortBy<CodeTurn>(turns.asMutSlice(), largestTurnFirst)
   unsafe {
     var queue: CodeQueue = {
       .alloc = a, .maker = @cast<*const CodeMaker>(maker), .jobs = jobs.ptr, .turns = turns.asSlice().ptr, .count = turns.len(),
       .next = AtomicUsize.new(0),
+    }
+    if let .Some(t) = team {
+      const good = (*t.crew).spread(@cast<*const void>(&queue), &shareCodeJobs, &queue.next, turns.len(), &t.launch)
+      return good ? .Ok(true) : .Err(AllocError.OutOfMemory)
     }
     // The largest function takes as long as all the others may.
     const helpful = (total - most) / most + 2
@@ -4488,7 +4534,7 @@ fn emitUnitWhole(
     if (d.asmLabelIdx != NO_ASM_LABEL) { try outside.labels.add(a, declSess.getAsmLabel(d.asmLabelIdx)) }
     else if (@cast<usize>(d.name) < outside.isOne.len()) { outside.isOne.asMutSlice()[@cast<usize>(d.name)] = true }
   }
-  const threads = isLlvm || !bodyCache.discardTemplates || !(isAarch64 || isX86Linux) ? 1usize : threadsWorth(a, cands.asSlice(), cfg.maxThreads)
+  const threads = isLlvm || !bodyCache.discardTemplates || !(isAarch64 || isX86Linux) ? 1usize : threadsWorth(a, cands.asSlice(), cfg)
   var ci: usize = 0
   while (ci < n) {
     var cand = match cands.pop() {
@@ -4623,21 +4669,25 @@ fn emitUnitWhole(
       const large = cand.function.heldCount() > 400
       const callable = fs.binding == SymbolBinding.External && !cand.internal && cand.hint != InlineHint.Never
         && !cand.function.variadic && !(large && cand.hint == InlineHint.Always)
-      if ((callable && (!large || try ssa_inline.startsWithExitTests(a, &cand.function)))
-        || callsOutside(&cand.function, candSyms.asSlice(), candIndex.asSlice())) {
+      const offered = (callable && (!large || try ssa_inline.startsWithExitTests(a, &cand.function)))
+        || callsOutside(&cand.function, candSyms.asSlice(), candIndex.asSlice())
+      // A long one that has nothing to do with others is there only to wait. The code of all long
+      // functions of a program is made together then, the longest first.
+      const waits = mayWait && cand.function.heldCount() > WAIT_WORK
+      if (offered || (waits && namesNone(&cand.function, candSyms.asSlice(), candIndex.asSlice()))) {
         cand.function.dropPlaces()
         _ = try cand.function.pack()
         _ = try renameFunction(a, &mut cand.function, contentFrom.asSlice(), contentTo.asSlice(), contentIndex.asSlice())
-        const entry = try link_record.add(a, &mut opt.linkRecord, &cand.function, callable, cand.hint)
+        const entry = try link_record.add(a, &mut opt.linkRecord, &cand.function, callable && offered, cand.hint)
         recorded++
         if (memory.on) {
           var code = &mut memory.bodies.asMutSlice()[bIdx].code
           code.form = code.form | known_unit.IN_RECORD
           code.recorded = entry
-          code.recordFlags = link_record.flagsOf(callable, cand.hint)
+          code.recordFlags = link_record.flagsOf(callable && offered, cand.hint)
         }
         if (mayWait && !fs.isAliasTarget && !containsBytes(x86Frag.weakFunctions.asSlice(), fs.linkSymbol.asBytes())
-          && callsAny(&cand.function, &outside, idents)) {
+          && (waits || callsAny(&cand.function, &outside, idents))) {
           // Its private names are those of the record, which the link has.
           var passed = try passOn(a, &mut cand.function)
           var rest = try takeObjects(a, &mut info.localObjects, passed.names.asSlice())
@@ -4874,7 +4924,7 @@ fn emitUnitWhole(
     ci = ci + 1
   }
   if (!jobs.isEmpty()) {
-    try makeCodeTogether(a, &maker, jobs.asMutSlice(), threads)
+    try makeCodeTogether(a, &maker, jobs.asMutSlice(), threads, &cfg.team)
     for (var i: usize = 0; i < jobs.len(); i++) {
       var job = &mut jobs.asMutSlice()[i]
       if (!job.made) { try makeCode(a, &maker, job, &skipped) }
