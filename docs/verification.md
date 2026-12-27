@@ -39,7 +39,7 @@ In a project, run `silk verify` without a file. The examples below print paths a
 | `invariant { condition }` | `while`, `while let`, `for` | Holds before the first turn and after every turn |
 | `decreases { integer }` | `while`, `while let`, `for` | Gets smaller on every turn, so the loop ends. It is compared as an unsigned number, so it cannot step below zero |
 
-Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. The sides of an `&&` are proved one after the other, and a message points at the one that fails. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
+Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. The sides of an `&&` are proved one after the other, and a message points at the one that fails. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract, and a function whose `ensures` uses `result`, cannot be called that.
 
 ### Results and old values
 
