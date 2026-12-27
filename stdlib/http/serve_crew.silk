@@ -1,0 +1,189 @@
+// Spreads new connections over the loops of one server.
+//
+// All loops accept from one listener, so a connection never waits for a loop
+// that is busy while another one is not. The first loop to wake gets most of
+// them that way. So it hands a new one to a loop that sleeps and has fewer. If
+// one has fewer and is awake, this one leaves the listener to it for a while.
+import std.http.serve_poll { EPOLL }
+import std.http.waker { Waker }
+import std.collections { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.net { NetError, TcpListener, TcpStream }
+import std.sync.atomic { AtomicBool, AtomicUsize, Ordering }
+
+/// How long a loop leaves the listener alone. One that has not come round for
+/// that long may be in a slow handler, and nothing is left for it.
+pub const STUCK_MS: u64 = 3
+
+// What a seat holds besides the descriptor of a connection that was handed over.
+const AWAKE: usize = ~0usize
+const ASLEEP: usize = ~0usize - 1
+
+owned struct Seat {
+  // A loop takes nothing while it is awake, as it may be in a slow handler. One
+  // that wakes looks here before it does anything else, so what was handed to
+  // it is behind nothing.
+  state: AtomicUsize,
+  // How many connections the loop has.
+  held: AtomicUsize,
+  // When it last came round.
+  heard: AtomicUsize,
+  // Asked to look at the listener.
+  called: AtomicBool,
+  waker: Waker,
+  // Each loop writes to its own seat all the time. In one cache line with
+  // another that would slow both down.
+  _apart: [128]u8,
+}
+
+/// The listener and what else the loops of a server share.
+pub owned struct Crew {
+  _listener: TcpListener,
+  // Empty for a single loop.
+  _seats: Vec<Seat>,
+  // How many loops still accept.
+  _open: AtomicUsize,
+}
+
+/// The place of one loop at a listener, which closes with the last of them.
+pub struct Place {
+  // A Crew, or null once this loop accepts no more. Every program with a server
+  // has to know this type, so it leads to no other.
+  _crew: *void,
+  _index: usize,
+  _shared: bool,
+}
+
+impl Crew {
+  /// For so many loops. None without memory.
+  pub fn new(a: SyncAllocRef, listener: TcpListener, count: usize) -> Option<Self> {
+    var crew: Crew = { listener, Vec<Seat>.new(a.asAllocRef()), AtomicUsize.new(count) }
+    for (var i: usize = 0; i < count && count > 1; i++) {
+      var seat: Seat = {
+        AtomicUsize.new(AWAKE), AtomicUsize.new(0), AtomicUsize.new(0), AtomicBool.new(false), Waker.new(), {}
+      }
+      if let .Err(_) = crew._seats.push(seat) { return .None }
+    }
+    return .Some(crew)
+  }
+
+  /// Each belongs to one loop. The crew must stay where it is until all loops have ended.
+  pub unsafe fn place(self: &mut Self, index: usize) -> Place { return { @cast<*void>(self), index, self._seats.len() != 0 } }
+}
+
+impl Place {
+  pub fn shared(self: &Self) -> bool { return self._shared }
+
+  // Crew.place promises that it is there.
+  fn crew(self: &Self) -> &Crew { return unsafe { &*@cast<*const Crew>(self._crew) } }
+
+  /// Accept no more.
+  pub fn leave(self: &mut Self) {
+    if (self._crew == nullptr) return
+    var crew = @cast<*Crew>(self._crew)
+    self._crew = nullptr
+    self._shared = false
+    // The last one: nobody else uses the crew any more.
+    if (unsafe { (*crew)._open.fetchSub(1, Ordering.AcqRel) } == 1) unsafe { (*crew)._listener.close() }
+  }
+
+  /// The descriptor of the listener, or -1.
+  pub fn listener(self: &Self) -> i32 { return self._crew == nullptr ? -1 : self.crew()._listener.fd() }
+
+  /// A new connection for a loop that has so many now, or None if no more wait.
+  /// Those that another one should have are handed over.
+  pub fn accept(self: &Self, live: usize, now: u64) -> Result<Option<TcpStream>, NetError> {
+    while (true) {
+      if (self._crew == nullptr) return .Ok(.None)
+      var socket = match try self.crew()._listener.acceptTimeoutMs(0) { .Some(s) => s, .None => { return .Ok(.None) }, }
+      if let .Some(own) = self.give(socket, live, now) { return .Ok(.Some(own)) }
+    }
+  }
+
+  fn seats(self: &Self) -> &[Seat] {
+    var none: &[Seat] = {}
+    return self._shared ? self.crew()._seats.asSlice() : none
+  }
+
+  /// Readable once another loop wants something from this one. -1 for a loop
+  /// that nobody can wake. It gets nothing.
+  pub fn fd(self: &Self) -> i32 { return self._shared ? self.seats()[self._index].waker.fd() : -1 }
+
+  /// How many connections this loop has now.
+  pub fn count(self: &Self, live: usize) {
+    if (self._shared) self.seats()[self._index].held.store(live, Ordering.Relaxed)
+  }
+
+  /// This loop goes to sleep, and takes a connection meanwhile.
+  pub fn asleep(self: &Self) {
+    if (self.fd() >= 0) self.seats()[self._index].state.store(ASLEEP, Ordering.Release)
+  }
+
+  /// This loop is awake. Returns what it was given while it slept.
+  pub fn awake(self: &Self, now: u64) -> Option<TcpStream> {
+    if (!self._shared) return .None
+    var seat = &self.seats()[self._index]
+    seat.heard.store(@cast<usize>(now), Ordering.Relaxed)
+    var state = seat.state.swap(AWAKE, Ordering.AcqRel)
+    if (state >= ASLEEP) return .None
+    return .Some(unsafe { TcpStream.fromFd(@cast<i32>(state)) })
+  }
+
+  /// Hand a new connection to the loop with the fewest, if that sleeps.
+  /// Returns it if this one should keep it.
+  pub fn give(self: &Self, socket: TcpStream, live: usize, now: u64) -> Option<TcpStream> {
+    if (!self._shared) return .Some(socket)
+    var seats = self.seats()
+    var least = live
+    var to = seats.len
+    for (var i: usize = 0; i < seats.len; i++) {
+      var held = seats[i].held.load(Ordering.Relaxed)
+      if (held >= least || seats[i].state.load(Ordering.Relaxed) != ASLEEP) continue
+      least = held
+      to = i
+    }
+    // This takes time, so a small difference is left alone.
+    if (to == seats.len || live <= least + least / 8) return .Some(socket)
+    var fd = socket.intoFd()
+    if let .Err(_) = seats[to].state.compareExchange(ASLEEP, @cast<usize>(fd), Ordering.AcqRel, Ordering.Relaxed) {
+      return .Some(unsafe { TcpStream.fromFd(fd) })
+    }
+    seats[to].heard.store(@cast<usize>(now), Ordering.Relaxed)
+    seats[to].waker.wake()
+    return .None
+  }
+
+  /// Whether this loop should leave the listener to another one until it is
+  /// called or STUCK_MS have passed.
+  pub fn yields(self: &Self, live: usize, now: u64) -> bool {
+    var seats = self.seats()
+    for (var i: usize = 0; i < seats.len; i++) {
+      var held = seats[i].held.load(Ordering.Relaxed)
+      if (held + held / 8 + 1 >= live || @cast<u64>(seats[i].heard.load(Ordering.Relaxed)) + STUCK_MS <= now) continue
+      seats[i].called.store(true, Ordering.Release)
+      seats[i].waker.wake()
+      return true
+    }
+    return false
+  }
+
+  /// Ask the other loops to look at the listener, as this one does not take
+  /// what the system has woken it for.
+  pub fn call(self: &Self) {
+    var seats = self.seats()
+    for (var i: usize = 0; i < seats.len; i++) {
+      if (i == self._index) continue
+      seats[i].called.store(true, Ordering.Release)
+      seats[i].waker.wake()
+    }
+  }
+
+  /// Whether another loop has called since the last time.
+  pub fn called(self: &Self) -> bool {
+    if (!self._shared) return false
+    var seat = &self.seats()[self._index]
+    // epoll reports each wake once.
+    if (!EPOLL) seat.waker.clear()
+    return seat.called.swap(false, Ordering.AcqRel)
+  }
+}

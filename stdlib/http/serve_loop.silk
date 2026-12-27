@@ -19,10 +19,11 @@
 // how much they want or how often they come back.
 import std.http.head as head { Head, Header, HttpError }
 import std.http.serve_http1 { Chunks, Reply, expectsContinue, reject }
+import std.http.serve_crew { Place, STUCK_MS }
 import std.http.http2_frame { PREFACE }
 import std.http.serve_http2 { Context, LINGER_MS, Lists, Session, Standing, Wire }
 import std.http.serve_later { Later, Mail }
-import std.http.serve_poll { BATCH, EPOLL, Event, Poller, Stop, arrived }
+import std.http.serve_poll { BATCH, EPOLL, Event, Poller, Stop, arrived, lowTokens }
 import std.http.serve_transport { Held, SHARE, Spoken, Step, Transport }
 import std.http.serve_rings { NONE, Rings }
 import std.http.serve_ws as sockets { App, Assembly, Post, Posts, Socket }
@@ -33,9 +34,8 @@ import std.http.serve_types {
 import std.collections { ByteBuf, Vec }
 import std.mem.allocator { AllocRef, SyncAllocRef }
 import std.mem.ops as ops
-import std.net { TcpListener, TcpStream }
+import std.net { TcpStream }
 import std.os.thread as os
-import std.sync.arc { Arc }
 import std.text
 import std.time.civil { Date }
 import std.time.wall
@@ -82,7 +82,8 @@ pub const FREE: usize = 2
 pub const LISTENER: u64 = 0
 pub const STOP: u64 = 1
 pub const MAIL: u64 = 2
-pub const SLOTS: usize = 3
+pub const CREW: u64 = 3
+pub const SLOTS: usize = 4
 
 pub enum Phase {
   Free,
@@ -181,6 +182,15 @@ pub owned struct Conn<T> {
 pub struct Range { token: u64, from: usize, to: usize }
 
 impl<T> Conn<T> {
+  // A slot without a connection.
+  fn new(a: AllocRef, generation: u32) -> Self {
+    return {
+      .io = .None, .generation = generation, .phase = Phase.Free, .input = ByteBuf.new(a), .output = ByteBuf.new(a),
+      .held = Held.none(), .chunks = Chunks.new(0), .parts = Vec<Assembly>.new(a),
+      .session = Vec<Session>.new(a), .later = Vec<Later>.new(a),
+    }
+  }
+
   // Bytes of output that wait.
   fn unsent(self: &Self) -> usize { return self.output.len() - self.sent }
 
@@ -206,20 +216,11 @@ impl<T> Conn<T> {
   }
 }
 
-/// The listening socket. It closes with the last loop that accepts from it.
-pub owned struct Source {
-  pub listener: Arc<TcpListener>,
-  /// Other loops accept from it too.
-  pub shared: bool,
-}
-
 pub owned struct Loop<'a, T> {
   _a: AllocRef,
   _options: Options,
   _app: App<'a>,
-  // None once this loop accepts no more.
-  _source: Option<Source>,
-  _shared: bool,
+  _place: Place,
   _stop: &'a Stop,
   _mail: Mail,
   _poller: Poller,
@@ -279,8 +280,6 @@ pub owned struct Loop<'a, T> {
   // While draining, until when to take connections that wait in the listener.
   // Zero once that is over.
   _admitUntil: u64,
-  // How many may be taken from a shared listener after that.
-  _extra: usize,
 }
 
 pub fn storage(a: AllocRef, size: usize) -> Option<ByteBuf> {
@@ -369,19 +368,13 @@ pub enum Next { Go, Wait, Drop }
 pub struct Kept { from: usize, to: usize, alive: bool }
 
 impl<'a, T: Transport> Loop<'a, T> {
-  pub fn new(shared: SyncAllocRef, options: Options, app: App<'a>, source: Source, stop: &'a Stop) -> Option<Self> {
+  pub fn new(shared: SyncAllocRef, options: Options, app: App<'a>, place: Place, stop: &'a Stop) -> Option<Self> {
     var a = shared.asAllocRef()
-    // Sums of a body and its framing must not wrap.
-    if (options.maxBody > ~0usize >> 2) options.maxBody = ~0usize >> 2
-    if (options.maxMessage > ~0usize >> 2) options.maxMessage = ~0usize >> 2
-    if (options.maxConnections >= 0xfffffff0usize) options.maxConnections = 0xfffffff0usize
-    if (options.maxStreams == 0) options.maxStreams = 1
-    if (options.maxStreams > 1024) options.maxStreams = 1024
     var mail = match Mail.new(shared) { .Some(m) => m, .None => { return .None }, }
     var poller = match Poller.new(a) { .Some(p) => p, .None => { return .None }, }
     var input = match storage(a, INPUT) { .Some(b) => b, .None => { return .None }, }
     var state: Loop<'a, T> = {
-      ._a = a, ._options = options, ._app = app, ._shared = source.shared, ._source = .Some(source), ._stop = stop, ._mail = mail, ._poller = poller,
+      ._a = a, ._options = options, ._app = app, ._place = place, ._stop = stop, ._mail = mail, ._poller = poller,
       ._conns = Vec<Conn<T>>.new(a), ._deadlines = Vec<u64>.new(a), ._nearest = NEVER, ._slots = Rings.new(a), ._again = NONE,
       ._input = input, ._output = ByteBuf.new(a), ._staged = Vec<Range>.new(a), ._scratch = ByteBuf.new(a),
       ._lists = Lists.new(a), ._sender = Sender.new(Role.Server), ._posts = Posts.new(a),
@@ -397,6 +390,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     if (!self.listen()) return false
     if (self._stop.fd() >= 0 && !self._poller.listen(self._stop.fd(), STOP)) return false
     if (self._mail.fd() >= 0 && !self._poller.listen(self._mail.fd(), MAIL)) return false
+    if (self._place.fd() >= 0 && !self._poller.add(self._place.fd(), CREW)) return false
     while (true) {
       // Under load more requests have arrived by the time that the first ones
       // are answered. Sending small replies together wakes the peers less often.
@@ -418,8 +412,12 @@ impl<'a, T: Transport> Loop<'a, T> {
           }
           return true
         }
-      } else if (!self._listening && self._turn.now >= self._acceptAt && self._live < self._options.maxConnections) {
+      } else if (!self._listening && self._turn.now >= self._acceptAt && !self.full()) {
         _ = self.listen()
+      } else if (self._listening && self._place.shared() && self.full()) {
+        // The system must not wake this loop for what only another can take.
+        self.pause(NEVER)
+        self._place.call()
       }
     }
   }
@@ -428,6 +426,13 @@ impl<'a, T: Transport> Loop<'a, T> {
   [[gnu::always_inline]]
   fn busy(self: &Self) -> bool {
     return self._slots.counts[READY] != 0 || self._slots.counts[OPENING] != 0 || self._again != NONE
+  }
+
+  // Wait for an event for as long as nothing else is to be done.
+  fn sleep(self: &mut Self) -> usize {
+    var ms = self.patience()
+    if (ms != 0 && !self._draining && !self.full()) self._place.asleep()
+    return self._poller.wait(ms)
   }
 
   // Queue every connection with an event. Waits for one only if nothing else
@@ -441,7 +446,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     var whole = waiting || before >= self._nearest
     var quick = whole || self._strides[READY] != STRIDE ? 0usize : STRIDE
     var asked = waiting ? os.monotonicNowNs() : 0u64
-    var n = self._poller.wait(first ? self.patience() : 0)
+    var n = first ? self.sleep() : self._poller.wait(0)
     if (waiting) {
       // An answer that took long by chance does not count.
       var took = os.monotonicNowNs() - asked
@@ -457,12 +462,14 @@ impl<'a, T: Transport> Loop<'a, T> {
         self._dateUntil = self._turn.now + 500
       }
     }
+    var welcomed = !waiting && self._place.shared()
+    if (welcomed) self.welcome(open, n)
     var total = n
     while (true) {
       for (var i: usize = 0; i < n; i++) {
         var event = self._poller.event(i)
         if (event.token < @cast<u64>(SLOTS)) {
-          if (event.token == LISTENER) self._offers = self.accept(open)
+          if (!welcomed && (event.token == LISTENER || (event.token == CREW && self.called()))) self._offers = self.accept(open)
           if (event.token == MAIL) self.open()
           continue
         }
@@ -486,11 +493,41 @@ impl<'a, T: Transport> Loop<'a, T> {
       }
       if (!whole) break
       n = self._poller.wait(0)
+      welcomed = false
       total += n
     }
     self._polledAt = self._turn.now
     self.requeue()
     return total
+  }
+
+  // Whether another loop leaves the listener to this one.
+  fn called(self: &mut Self) -> bool {
+    if (!self._place.called()) return false
+    if (!self._listening && !self._draining) _ = self.listen()
+    return true
+  }
+
+  // Let a new connection have its first turn and answer before a handler runs
+  // that came with it and may be slow.
+  fn welcome(self: &mut Self, open: fn(TcpStream) -> Option<T>, n: usize) {
+    var tokens = lowTokens(&self._poller, n)
+    var offered = ((tokens >> CREW) & 1) != 0 && self.called()
+    if (((tokens >> LISTENER) & 1) != 0) offered = true
+    if let .Some(socket) = self._place.awake(self._turn.now) {
+      // The next one would wait for the handler of this one.
+      if (offered) self._place.call()
+      self.admit(socket, open)
+    } else if (offered) {
+      self._offers = self.accept(open)
+    }
+    var i = self._slots.front(OPENING)
+    if (i == NONE) return
+    self._slots.remove(i)
+    self.serve(i)
+    self.requeue()
+    self.charge(true, false)
+    self.sendStaged()
   }
 
   // Hand deferred replies to the connections that wait for them.
@@ -671,13 +708,8 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Whether replies wait that take less time to send than to wake a peer.
   fn light(self: &Self) -> bool { return self._staged.len() != 0 && self._output.len() < OUTPUT }
 
-  fn door(self: &Self) -> i32 {
-    return match &self._source { .Some(s) => s.listener.get().fd(), .None => -1, }
-  }
-
   fn listen(self: &mut Self) -> bool {
-    var fd = self.door()
-    self._listening = self._poller.listen(fd, LISTENER)
+    self._listening = self._poller.share(self._place.listener(), LISTENER)
     if (!self._listening) self._acceptAt = self._turn.now + REST_MS
     return self._listening
   }
@@ -685,7 +717,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn pause(self: &mut Self, until: u64) {
     self._acceptAt = until
     if (!self._listening) return
-    self._poller.remove(self.door(), LISTENER, false)
+    self._poller.remove(self._place.listener(), LISTENER, false)
     self._listening = false
   }
 
@@ -697,7 +729,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       if (self._admitUntil != 0) return 0
       if (self._drainUntil < until) until = self._drainUntil
     } else {
-      if (!self._listening && self._live < self._options.maxConnections && self._acceptAt < until) until = self._acceptAt
+      if (!self._listening && !self.full() && self._acceptAt < until) until = self._acceptAt
       if (self._stop.fd() < 0 && self._turn.now + REST_MS < until) until = self._turn.now + REST_MS
     }
     if (self._mail.fd() < 0 && self._mail.expects() && self._turn.now + DOZE_MS < until) until = self._turn.now + DOZE_MS
@@ -709,22 +741,22 @@ impl<'a, T: Transport> Loop<'a, T> {
   // True if more connections may be waiting.
   fn accept(self: &mut Self, open: fn(TcpStream) -> Option<T>) -> bool {
     var failures: usize = 0
-    // While a handler runs here, the other loops can take what is left.
-    var limit = self._shared ? 1usize : ADMIT
+    // While a handler runs here, the other loops can take what is left. During
+    // a stop only an empty listener ends this, so all that wait are taken at once.
+    var limit = self._place.shared() && !self._draining ? 1usize : ADMIT
     while (self._fresh < limit) {
-      if (self._live >= self._options.maxConnections) {
+      if (self.full()) {
         self.pause(NEVER)
         return false
       }
-      var result = match &self._source {
-        .Some(s) => s.listener.get().acceptTimeoutMs(0), .None => { return false },
+      if (!self._draining && self._place.yields(self._live, self._turn.now)) {
+        self.pause(self._turn.now + STUCK_MS)
+        return false
       }
-      match result {
-        .Ok(socket) => {
-          match socket {
-            .Some(s) => { self.admit(s, open) },
-            .None => { return false },
-          }
+      match self._place.accept(self._live, self._turn.now) {
+        .Ok(next) => {
+          var socket = match next { .Some(s) => s, .None => { return false }, }
+          self.admit(socket, open)
         },
         // A client that gave up is no reason to rest. Without descriptors
         // the listener stays readable, and trying again would only spin.
@@ -740,6 +772,9 @@ impl<'a, T: Transport> Loop<'a, T> {
     return true
   }
 
+  // Whether this loop takes no more connections.
+  fn full(self: &Self) -> bool { return self._live >= self._options.maxConnections }
+
   // Tokens carry the generation, so an event for a closed connection cannot
   // reach the next one in its slot.
   fn token(self: &Self, i: usize) -> u64 {
@@ -752,6 +787,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     var i = self._slots.front(FREE)
     var conn = &mut self._conns.asMutSlice()[i]
     self._live++
+    self._place.count(self._live)
     self._fresh++
     conn.fresh = true
     conn.young = true
@@ -765,14 +801,8 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Add a slot. False if there is no memory.
   fn grow(self: &mut Self) -> bool {
     var i = self._conns.len()
-    var a = self._a
-    var conn: Conn<T> = {
-      .io = .None, .phase = Phase.Free, .input = ByteBuf.new(a), .output = ByteBuf.new(a),
-      .held = Held.none(), .chunks = Chunks.new(0), .parts = Vec<Assembly>.new(a),
-      .session = Vec<Session>.new(a), .later = Vec<Later>.new(a),
-    }
     if (!Type.isVariant(self._deadlines.push(NEVER), .Ok)) return false
-    if (Type.isVariant(self._conns.push(conn), .Ok)) {
+    if (Type.isVariant(self._conns.push(Conn<T>.new(self._a, 0)), .Ok)) {
       if (self._slots.grow() && self._handshakes.grow()) {
         self._slots.put(FREE, i)
         return true
@@ -794,39 +824,11 @@ impl<'a, T: Transport> Loop<'a, T> {
       _ = io.finish(false)
       if (conn.watched) self._poller.remove(io.fd(), token, true)
     }
-    var a = self._a
-    conn.io = .None
-    conn.phase = Phase.Free
-    conn.input = ByteBuf.new(a)
-    conn.output = ByteBuf.new(a)
-    conn.held = Held.none()
-    conn.sent = 0
-    conn.start = 0
-    conn.seen = 0
-    conn.readable = false
-    conn.ending = false
-    conn.blocked = false
-    conn.more = false
-    conn.closing = false
-    conn.linger = false
-    conn.watched = false
-    conn.greedy = false
-    conn.eager = false
-    conn.late = false
-    conn.staged = false
-    conn.dead = false
-    conn.renew = false
-    conn.turned = false
-    conn.given = 0
-    conn.parting = false
-    conn.pinged = false
-    conn.parts.clear()
-    conn.session.clear()
-    conn.later.clear()
-    conn.generation++
+    *conn = Conn<T>.new(self._a, conn.generation + 1)
     self._slots.put(FREE, i)
     self._deadlines.asMutSlice()[i] = NEVER
     self._live--
+    self._place.count(self._live)
     // A descriptor and a slot are free again.
     if (!self._listening) self._acceptAt = self._turn.now
   }
@@ -943,22 +945,16 @@ impl<'a, T: Transport> Loop<'a, T> {
     var more = self.accept(open)
     self.sendStaged()
     self._turn.look()
-    if (more) {
-      if (self._turn.now < self._admitUntil) return
-      if (self._extra != 0) {
-        self._extra--
-        return
-      }
-    }
+    if (more && self._turn.now < self._admitUntil) return
     self._admitUntil = 0
-    self._source = .None
+    if (self._place.fd() >= 0) self._poller.remove(self._place.fd(), CREW, false)
+    self._place.leave()
   }
 
   fn drain(self: &mut Self) {
     self._draining = true
     self._drainUntil = self._turn.now + @cast<u64>(self._options.stopMs)
     self._admitUntil = self._turn.now + @cast<u64>(self._options.stopMs / 2)
-    self._extra = self._shared ? ADMIT : 0usize
     if (self._stop.fd() >= 0) self._poller.remove(self._stop.fd(), STOP, false)
     self.pause(NEVER)
     for (var i: usize = 0; i < self._conns.len(); i++) {
