@@ -1,0 +1,426 @@
+//! Takes joins of integers with two fields apart.
+//!
+//! # When to use
+//! Run [`split`] on what LLVM gets. A small struct or tagged enum, such as `Option<u32>` or `Result<u32, Error>`, comes
+//! back from a call as one integer. Where the call was inlined, each return packs the tag and the payload, the join takes
+//! the integer, and the caller unpacks it. LLVM turns such a join into a choice between two packed integers before it
+//! looks at the tag, and then keeps the shifts and a second test of what the callee has tested already.
+//!
+//! # Details
+//! A block parameter whose every use reads only its low or only its high half becomes two parameters. At least one edge has
+//! to pass a constant or an integer that was put together, so that something goes away. An edge passes the two halves as a
+//! truncation and a shift, which LLVM folds with the packing. With `inlined`, the returns of the function meet in one block
+//! that packs their halves, for the same reason: LLVM puts the function where the calls are.
+import backend.ssa_function {
+  Binary,
+  BlockExit,
+  Cast,
+  Kind,
+  Operation,
+  SsaFunction,
+  masked,
+  none,
+}
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NO_INSTRUCTION: usize = ~0usize
+const NOT_ONE: u32 = ~0u32
+
+struct Join {
+  block: usize,
+  at: usize,
+  value: u64,
+  good: bool,
+  read: bool,
+  packed: bool,
+  low: u64,
+  high: u64,
+}
+
+fn canHalve(kind: Kind) -> bool {
+  return kind.isInteger() && !kind.isVector() && (kind.bits == 64 || kind.bits == 32 || kind.bits == 16)
+}
+
+// Whether `value` was put together from parts, or is a constant.
+fn isPacked(f: &SsaFunction, value: u64) -> bool {
+  if (f.isBits(value)) { return true }
+  const id = f.producerOf(value)
+  if (id == NO_INSTRUCTION) { return false }
+  const ops = f.operandsOf(id)
+  const half = @cast<u64>(f.kindOf(value).bits / 2)
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    return operation == Cast.ZExt && @cast<u64>(f.kindOf(ops[0]).bits) <= half
+  }
+  return hasHigh(f, value)
+}
+
+// Whether `value` was put together with a high half of its own. A number that is no pair of fields rarely is.
+fn hasHigh(f: &SsaFunction, value: u64) -> bool {
+  const id = f.producerOf(value)
+  if (id == NO_INSTRUCTION) { return false }
+  const ops = f.operandsOf(id)
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    if (operation == Binary.Or) { return hasHigh(f, ops[0]) || hasHigh(f, ops[1]) }
+    return operation == Binary.Shl && f.isBits(ops[1]) && f.constantOf(ops[1]).low >= @cast<u64>(f.kindOf(value).bits / 2)
+  }
+  return false
+}
+
+// How far `id` shifts `value` right, or all ones if it is no such shift.
+fn shiftOf(f: &SsaFunction, id: usize, value: u64) -> u64 {
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    if (operation == Binary.LShr && ops[0] == value && ops[1] != value && f.isBits(ops[1])) { return f.constantOf(ops[1]).low }
+  }
+  return ~0u64
+}
+
+fn isTruncation(f: &SsaFunction, id: usize) -> bool {
+  if let Operation.Cast { operation } = f.instructionRef(id).operation { return operation == Cast.Trunc }
+  return false
+}
+
+// The half of `value`, computed at the end of `block`.
+fn halfOf(f: &mut SsaFunction, block: usize, value: u64, isHigh: bool) -> Result<u64, AllocError> {
+  const bits = f.kindOf(value).bits
+  const half = Kind.integer(bits / 2)
+  if (f.isBits(value)) {
+    const all = f.constantOf(value).low
+    return f.constant(half, masked(isHigh ? all >> @cast<u64>(bits / 2) : all, bits / 2))
+  }
+  const place = f.block(block).place
+  var from: [1]u64 = { value }
+  if (isHigh) {
+    var shifted: [2]u64 = { value, try f.integer(bits, @cast<u64>(bits / 2)) }
+    const at = f.block(block).instructions.len()
+    from[0] = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.LShr }, f.kindOf(value), shifted[..], place)
+  }
+  const end = f.block(block).instructions.len()
+  return f.insertInstruction(block, end, Operation.Cast { .operation = Cast.Trunc }, half, from[..], place)
+}
+
+fn refuse(joins: &mut [Join], index: &[u32], value: u64) {
+  if (value != none() && index[@cast<usize>(value)] != NOT_ONE) { joins[@cast<usize>(index[@cast<usize>(value)])].good = false }
+}
+
+fn insertBefore(f: &mut SsaFunction, id: usize, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  const ids = f.block(block).instructions.asSlice()
+  var at = 0usize
+  while (at < ids.len && ids[at] != id) { at++ }
+  return f.insertInstruction(block, at, operation, kind, operands, place)
+}
+
+// Lets `id`, which reads one half of the split `join` or a part of the low one behind the shift `value`, read that half.
+fn readHalf(f: &mut SsaFunction, id: usize, value: u64, join: Join, isShifted: bool) -> Result<bool, AllocError> {
+  const result = f.instructionRef(id).result
+  const kind = f.instructionRef(id).kind
+  if (isShifted) {
+    const by = f.constantOf(f.operandsOf(f.producerOf(value))[1]).low
+    const half = f.kindOf(join.low)
+    var ops: [2]u64 = { join.low, try f.integer(half.bits, by) }
+    const part = try insertBefore(f, id, Operation.Binary { .operation = Binary.LShr }, half, ops[..])
+    f.setOperand(id, 0, part)
+    return .Ok(true)
+  }
+  if (isTruncation(f, id)) {
+    if (kind.bits != f.kindOf(join.low).bits) {
+      f.setOperand(id, 0, join.low)
+      return .Ok(true)
+    }
+    _ = try f.replaceAllUses(result, join.low)
+    f.remove(id)
+    return .Ok(true)
+  }
+  const half = @cast<u64>(kind.bits / 2)
+  const by = shiftOf(f, id, value)
+  // The truncations behind a shift by less read the low half themselves.
+  if (by < half) { return .Ok(false) }
+  var high: [1]u64 = { join.high }
+  const wide = try insertBefore(f, id, Operation.Cast { .operation = Cast.ZExt }, kind, high[..])
+  if (by == half) {
+    _ = try f.replaceAllUses(result, wide)
+    f.remove(id)
+    return .Ok(true)
+  }
+  f.setOperand(id, 0, wide)
+  const rest = try f.integer(kind.bits, by - half)
+  f.setOperand(id, 1, rest)
+  return .Ok(true)
+}
+
+// Lets the returns of `f` meet in one block that gets the halves of the result, if one of them packs it.
+fn joinReturns(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (!canHalve(f.result)) { return .Ok(false) }
+  var returns = 0usize
+  var packed = false
+  const count = f.blockCount()
+  for (var b = 0usize; b < count; b++) {
+    const block = f.block(b)
+    if (block.exit != BlockExit.Return || block.value == none()) { continue }
+    if (block.thirdValue != none()) { return .Ok(false) }
+    returns++
+    if (hasHigh(f, block.value)) { packed = true }
+    // A join that is returned gets split below.
+    const params = block.parameters.asSlice()
+    for (var i = 0usize; i < params.len; i++) {
+      if (params[i] != block.value) { continue }
+      returns++
+      for (var p = 0usize; p < count; p++) {
+        const edges = f.block(p).edges.asSlice()
+        for (var e = 0usize; e < edges.len; e++) {
+          if (edges[e].block == b && hasHigh(f, *edges[e].arguments.at(i))) { packed = true }
+        }
+      }
+    }
+  }
+  if (returns < 2 || !packed) { return .Ok(false) }
+  const kind = f.result
+  const half = Kind.integer(kind.bits / 2)
+  const end = try f.newBlock()
+  var low: [1]u64 = { try f.addParameter(end, half) }
+  var high: [1]u64 = { try f.addParameter(end, half) }
+  const second = f.secondResultKind.isUnit() ? none() : try f.addParameter(end, f.secondResultKind)
+  const place = f.block(0).place
+  const widen = Operation.Cast { .operation = Cast.ZExt }
+  const wideLow = try f.insertInstruction(end, 0, widen, kind, low[..], place)
+  var shifted: [2]u64 = {
+    try f.insertInstruction(end, 1, widen, kind, high[..], place), try f.integer(kind.bits, @cast<u64>(half.bits))
+  }
+  var both: [2]u64 = {
+    wideLow, try f.insertInstruction(end, 2, Operation.Binary { .operation = Binary.Shl }, kind, shifted[..], place)
+  }
+  const whole = try f.insertInstruction(end, 3, Operation.Binary { .operation = Binary.Or }, kind, both[..], place)
+  for (var b = 0usize; b < count; b++) {
+    const value = f.block(b).value
+    if (f.block(b).exit != BlockExit.Return || value == none()) { continue }
+    var passed: [3]u64 = {
+      try halfOf(f, b, value, false), try halfOf(f, b, value, true), f.block(b).secondValue
+    }
+    _ = try f.setJump(b, end, passed[0..second == none() ? 2 : 3])
+  }
+  f.endBlock(end, BlockExit.Return)
+  f.setExitValues(end, whole, second)
+  return .Ok(true)
+}
+
+/// Splits the joins of `f` that hold two fields and, with `inlined`, what it returns. Answers whether it changed anything.
+pub fn split(f: &mut SsaFunction, inlined: bool) -> Result<bool, AllocError> {
+  if (f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  const returned = inlined && try joinReturns(f)
+  var joins = Vec<Join>.new(f.allocator())
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const params = f.block(b).parameters.asSlice()
+    for (var i = 0usize; i < params.len; i++) {
+      if (!canHalve(f.kindOf(params[i]))) { continue }
+      try joins.push({
+        .block = b, .at = i, .value = params[i], .good = true, .read = false, .packed = false, .low = none(), .high = none()
+      })
+    }
+  }
+  if (joins.isEmpty()) { return .Ok(returned) }
+  // By value, the join it is, or the one that it is the low part of behind a shift.
+  var index = Vec<u32>.new(f.allocator())
+  try index.pushRepeated(NOT_ONE, f.valueCount())
+  var shifted = Vec<u32>.new(f.allocator())
+  try shifted.pushRepeated(NOT_ONE, f.valueCount())
+  for (var j = 0usize; j < joins.len(); j++) { index.asMutSlice()[@cast<usize>(joins.at(j).value)] = @cast<u32>(j) }
+  // Whether an edge passes something packed to one. What a join passes on is looked at below.
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const params = f.block(edges[e].block).parameters.asSlice()
+      const passed = edges[e].arguments.asSlice()
+      for (var i = 0usize; i < passed.len; i++) {
+        const j = index.asSlice()[@cast<usize>(params[i])]
+        if (j != NOT_ONE && isPacked(f, passed[i])) { joins.asMutSlice()[@cast<usize>(j)].packed = true }
+      }
+    }
+  }
+  for (var id = 0usize; id < f.instructionCount(); id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    const ops = f.operandsOfInst(inst)
+    for (var k = 0usize; k < ops.len; k++) {
+      const j = index.asSlice()[@cast<usize>(ops[k])]
+      if (j == NOT_ONE) { continue }
+      const half = f.kindOf(ops[k]).bits / 2
+      if (isTruncation(f, id) && inst.kind.bits <= half) {
+        joins.asMutSlice()[@cast<usize>(j)].read = true
+        continue
+      }
+      const by = shiftOf(f, id, ops[k])
+      if (by != ~0u64 && by >= @cast<u64>(half)) {
+        joins.asMutSlice()[@cast<usize>(j)].read = true
+        continue
+      }
+      if (by != ~0u64 && by != 0) {
+        shifted.asMutSlice()[@cast<usize>(inst.result)] = j
+        continue
+      }
+      joins.asMutSlice()[@cast<usize>(j)].good = false
+    }
+  }
+  // Behind a shift by less, a truncation has to leave nothing of the high half.
+  for (var id = 0usize; id < f.instructionCount(); id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    const ops = f.operandsOfInst(inst)
+    for (var k = 0usize; k < ops.len; k++) {
+      const j = shifted.asSlice()[@cast<usize>(ops[k])]
+      if (j == NOT_ONE) { continue }
+      const by = f.constantOf(f.operandsOf(f.producerOf(ops[k]))[1]).low
+      joins.asMutSlice()[@cast<usize>(j)].read = true
+      if (!isTruncation(f, id) || by + @cast<u64>(inst.kind.bits) > @cast<u64>(f.kindOf(ops[k]).bits / 2)) { joins.asMutSlice()[@cast<usize>(j)].good = false }
+    }
+  }
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const block = f.block(b)
+    const ends: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+    for (var i = 0usize; i < 4; i++) {
+      refuse(joins.asMutSlice(), index.asSlice(), ends[i])
+      refuse(joins.asMutSlice(), shifted.asSlice(), ends[i])
+    }
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var i = 0usize; i < passed.len; i++) { refuse(joins.asMutSlice(), shifted.asSlice(), passed[i]) }
+    }
+  }
+  // A join may be passed on to another one. Then both are split or none, and what is packed for the first counts for the second.
+  var again = true
+  while (again) {
+    again = false
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const edges = f.block(b).edges.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        const params = f.block(edges[e].block).parameters.asSlice()
+        const passed = edges[e].arguments.asSlice()
+        for (var i = 0usize; i < passed.len; i++) {
+          const from = index.asSlice()[@cast<usize>(passed[i])]
+          if (from == NOT_ONE) { continue }
+          const to = index.asSlice()[@cast<usize>(params[i])]
+          const all = joins.asMutSlice()
+          const source = all[@cast<usize>(from)]
+          if (to == NOT_ONE || !all[@cast<usize>(to)].good) {
+            if (source.good) { again = true }
+            all[@cast<usize>(from)].good = false
+            continue
+          }
+          if (all[@cast<usize>(to)].read && !source.read) {
+            all[@cast<usize>(from)].read = true
+            again = true
+          }
+          if (source.packed && !all[@cast<usize>(to)].packed) {
+            all[@cast<usize>(to)].packed = true
+            again = true
+          }
+        }
+      }
+    }
+    // Without anything packed on its edges, or when nothing reads it, a join stays, and so does what goes into it.
+    for (var j = 0usize; j < joins.len() && !again; j++) {
+      if (joins.at(j).good && !(joins.at(j).packed && joins.at(j).read)) {
+        joins.asMutSlice()[j].good = false
+        again = true
+      }
+    }
+  }
+  var isAny = false
+  for (var j = 0usize; j < joins.len(); j++) {
+    if (!joins.at(j).good) { continue }
+    const half = Kind.integer(f.kindOf(joins.at(j).value).bits / 2)
+    const low = try f.addParameter(joins.at(j).block, half)
+    const high = try f.addParameter(joins.at(j).block, half)
+    joins.asMutSlice()[j].low = low
+    joins.asMutSlice()[j].high = high
+    isAny = true
+  }
+  if (!isAny) { return .Ok(returned) }
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var e = 0usize; e < f.block(b).edges.len(); e++) {
+      const target = f.block(b).edges.at(e).block
+      // The new parameters come behind the others, in the order of `joins`.
+      const old = f.block(b).edges.at(e).arguments.len()
+      for (var i = 0usize; i < old; i++) {
+        const j = index.asSlice()[@cast<usize>(*f.block(target).parameters.at(i))]
+        if (j == NOT_ONE || !joins.at(@cast<usize>(j)).good) { continue }
+        const value = *f.block(b).edges.at(e).arguments.at(i)
+        const from = index.asSlice()[@cast<usize>(value)]
+        const isJoin = from != NOT_ONE && joins.at(@cast<usize>(from)).good
+        const low = isJoin ? joins.at(@cast<usize>(from)).low : try halfOf(f, b, value, false)
+        const high = isJoin ? joins.at(@cast<usize>(from)).high : try halfOf(f, b, value, true)
+        _ = try f.appendArgument(b, e, low)
+        _ = try f.appendArgument(b, e, high)
+      }
+    }
+  }
+  const count = f.instructionCount()
+  for (var id = 0usize; id < count; id++) {
+    if (f.instructionRef(id).removed) { continue }
+    const first = f.operandsOf(id).len == 0 ? none() : f.operandsOf(id)[0]
+    if (first == none() || @cast<usize>(first) >= index.len()) { continue }
+    const j = index.asSlice()[@cast<usize>(first)]
+    if (j != NOT_ONE && joins.at(@cast<usize>(j)).good) { try readHalf(f, id, first, joins.at(@cast<usize>(j)), false) }
+    const s = shifted.asSlice()[@cast<usize>(first)]
+    if (s != NOT_ONE && joins.at(@cast<usize>(s)).good) { try readHalf(f, id, first, joins.at(@cast<usize>(s)), true) }
+  }
+  f.sweep()
+  return .Ok(true)
+}
+
+test "backend.ssa_halves passes the tag and the payload of a join apart, unless nothing packs them" {
+  var a = testAlloc()
+  for (var k = 0usize; k < 4; k++) {
+    // `Ok(c)` and `Err(1)` meet as one integer. The caller tests the tag and returns the payload or 9.
+    const bits = k < 2 ? 64usize : 32usize
+    const isOpaque = k % 2 != 0
+    const half = Kind.integer(bits / 2)
+    const wide = Kind.integer(bits)
+    var f = expectOk(SsaFunction.make(a, "at", 64))
+    f.setResult(half)
+    const c = expectOk(f.argument(half))
+    const other = expectOk(f.argument(wide))
+    for (var b = 0usize; b < 6; b++) { _ = expectOk(f.newBlock()) }
+    const value = expectOk(f.addParameter(3, wide))
+    const by = expectOk(f.integer(bits, @cast<u64>(bits / 2)))
+    const one = expectOk(f.integer(bits, 1))
+    const seven = expectOk(f.integer(bits / 2, 7))
+    const nine = expectOk(f.integer(bits / 2, 9))
+    const zero = expectOk(f.integer(8, 0))
+    f.startBlock(0)
+    const isSmall = expectOk(f.compare(Predicate.Ult, c, seven))
+    _ = expectOk(f.branchIf(isSmall, 1, 2))
+    f.startBlock(1)
+    const widened = expectOk(f.cast(Cast.ZExt, c, wide))
+    const packed = expectOk(f.binary(Binary.Shl, widened, by))
+    var good: [1]u64 = { isOpaque ? other : packed }
+    _ = expectOk(f.jumpWith(3, good[..]))
+    f.startBlock(2)
+    var bad: [1]u64 = { isOpaque ? other : one }
+    _ = expectOk(f.jumpWith(3, bad[..]))
+    f.startBlock(3)
+    const tag = expectOk(f.cast(Cast.Trunc, value, Kind.integer(8)))
+    const upper = expectOk(f.binary(Binary.LShr, value, by))
+    const payload = expectOk(f.cast(Cast.Trunc, upper, half))
+    const isGood = expectOk(f.compare(Predicate.Eq, tag, zero))
+    _ = expectOk(f.branchIf(isGood, 4, 5))
+    f.startBlock(4)
+    _ = expectOk(f.ret(payload))
+    f.startBlock(5)
+    _ = expectOk(f.ret(nine))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(split(&mut f, false)) != isOpaque)
+    expectNone(expectOk(verify.check(a, &f)))
+    if (isOpaque) { continue }
+    const passed = f.block(2).edges.at(0).arguments.asSlice()
+    expectEqual(passed.len, 3usize)
+    expectEqual(f.constantOf(passed[1]).low, 1u64)
+    expectEqual(f.constantOf(passed[2]).low, 0u64)
+  }
+}
