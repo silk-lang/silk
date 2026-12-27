@@ -11,6 +11,7 @@ The [working example](../../examples/wasm_bridge/) compiles a freestanding Silk 
 | [`std.wasm.trace_bridge`](trace_bridge.silk) | Guest and host | Explicit trace contexts and completed span records |
 | [`std.wasm.memory`](memory.silk) | Freestanding guest | `memcpy`, `memmove`, `memset` and `memcmp`, which the compiler adds to programs that call them |
 | [`std.wasm.threads`](threads.silk) | Freestanding guest | What a thread needs that the host starts in a worker, with `-pthread` |
+| [`std.wasm.workers`](workers.silk) | Freestanding guest | The workers that `std.thread` runs its threads on, with `-pthread` |
 | [`std.wasm.trace_host`](trace_host.silk) | Native host | Transfer a `std.trace.SpanContext` into the guest and record returned spans |
 | [`std.wasm.bindgen`](bindgen.silk) | Native host | Generate a TypeScript `GuestExports` interface |
 
@@ -36,9 +37,11 @@ A program for `wasm32-unknown-unknown` has no operating system and no C library.
 - The main thread of a browser may not wait. It may use `tryLock`, atomic operations and `WasmAllocator`, whose lock spins, while `Mutex.lock` traps if it has to wait.
 - `Build.cfg("wasmThreads")` is true. In `static if` with it, `unsafe` code has `@wasmAtomicWait32(p, expected, timeoutNs)`, which returns 0 when woken, 1 if the value was another one and 2 after the time, `@wasmAtomicNotify(p, count)`, which returns how many it woke, and `@wasmTlsSize()` and `@wasmTlsAlign()` for the thread-local objects.
 
-WebAssembly cannot start a thread. `threads.prepare` allocates a stack and the thread-local objects for one, and the host runs it in a worker. [threads.silk](threads.silk) lists the four steps for that, and the [example](../../examples/wasm_threads/) has a host for Node.js and browsers. `std.thread` and the executors are not there: how a guest asks its host for a thread is up to the program.
+WebAssembly cannot start a thread. `threads.prepare` allocates a stack and the thread-local objects for one, and the host runs it in a worker. [threads.silk](threads.silk) lists the four steps for that, and the [example](../../examples/wasm_threads/) has a host for Node.js and browsers. How a guest asks its host for a thread is up to the program.
 
-`silk test --target wasm32-unknown-unknown -pthread` runs tests in such a module, on one thread.
+`std.thread` works once the host runs some workers from [`workers.worker`](workers.silk): `spawn`, `scope` and `join` are the same as elsewhere, and a thread for which no worker is free does not start (`ThreadError.SpawnFailed`). `workers.startWith` is for a host that can start another one meanwhile. The runtimes of `std.runtime` are not there, as WebAssembly cannot switch between the stacks of fibers.
+
+`silk test --target wasm32-unknown-unknown -pthread` runs tests in such a module. A test can use `std.thread`, and starts on one thread.
 
 ## Wire format
 

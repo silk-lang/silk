@@ -1,0 +1,221 @@
+//! The threads of `std.thread` in a WebAssembly module with `-pthread` (`std.wasm.workers`).
+//!
+//! # When to use
+//! For a program that uses `std.thread` as anywhere else. WebAssembly cannot start a thread and a worker of the host
+//! cannot start while its parent waits, so the workers are there first: the program exports a function that returns
+//! [`worker`], and the host calls it once for each worker and runs what it gets as `std.wasm.threads` says. Each worker
+//! then runs one thread of `std.thread` after another. `examples/wasm_threads` has a program and its host.
+//!
+//! # Notes
+//! * A thread that finds no free worker does not start: `spawn` returns `ThreadError.SpawnFailed`. A worker that
+//!   [`worker`] made counts from then on, also while the host is still starting it.
+//! * If the host can start a worker while this thread waits, as from another worker, [`startWith`] says how. Then there
+//!   is one for every thread, and none has to be there before.
+//! * A thread has the stack of its worker, and `spawnWithStack` fails if it wants more.
+//! * Every thread starts with fresh thread-local objects.
+//! * Joining a thread that trapped fails, and its worker is lost. What the thread had locked stays locked.
+//! * The main thread of a browser may not wait, so it cannot join: run the program in a worker as well.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError, of }
+import std.mem.wasm { WasmAllocator }
+import std.sync.atomic { AtomicU32, Ordering }
+import std.sync.raw_mutex { RawMutex }
+import std.sync.wasm_futex as futex
+import std.wasm.threads as threads { Start }
+
+pub type OsThread = u64
+
+const EAGAIN: i32 = 11
+const EINVAL: i32 = 22
+const ESRCH: i32 = 3
+
+// How long a join waits before it looks whether the worker is still there.
+const LOOK_NS: i64 = 100000000
+
+struct Thread {
+  run: *unsafe fn(*void) -> *void,
+  arg: *void,
+  next: *Thread,
+  // Who runs it, once somebody does.
+  worker: *Start,
+  hasEnded: AtomicU32,
+  // The thread itself and who may join it.
+  owners: AtomicU32,
+}
+
+// For the following. `_free` is the number of workers without a thread, less the threads that wait for one.
+static _lock: RawMutex
+static _free: u32
+static _count: u32
+static _stack: usize
+static _first: *Thread
+static _last: *Thread
+static _isClosed: bool
+// What `startWith` got.
+static _host: Option<*unsafe fn(*Start)>
+static _hostStack: usize
+// Another number when there is something to do. Free workers wait here.
+static _news: u32
+
+static _Thread_local _self: OsThread
+
+fn heap() -> AllocRef { return WasmAllocator.new().allocRef() }
+
+/// A worker for the threads of `std.thread`, each with a stack of `stackSize` bytes. The host runs it, and frees it with
+/// `threads.release(WasmAllocator.new().allocRef(), start)` if it ends.
+pub fn worker(stackSize: usize) -> Result<*Start, AllocError> {
+  const start = try threads.prepare(heap(), stackSize, serve, nullptr)
+  unsafe {
+    (*start).arg = @cast<*void>(start)
+    _lock.lock()
+    _free += 1
+    if (_count == 0 || stackSize < _stack) { _stack = stackSize }
+    @atomicStore(&mut _count, _count + 1, 0)
+    _lock.unlock()
+  }
+  return .Ok(start)
+}
+
+/// From now on `host` gets a new worker with a stack of `stackSize` bytes when a thread finds none that is free. It must
+/// come back without waiting for the worker.
+pub fn startWith(host: *unsafe fn(*Start), stackSize: usize) {
+  unsafe {
+    _lock.lock()
+    _host = .Some(host)
+    _hostStack = stackSize
+    _lock.unlock()
+  }
+}
+
+/// Ends each worker once it has no thread to run. No thread starts any more.
+pub fn close() {
+  unsafe {
+    _lock.lock()
+    _isClosed = true
+    _free = 0
+    _lock.unlock()
+    _ = @atomicFetchAdd(&mut _news, 1u32, 3)
+    _ = futex.futexWakeAll(&_news)
+  }
+}
+
+// The next thread for the worker `start`, or none after `close`.
+unsafe fn take(start: *Start) -> *Thread {
+  _lock.lock()
+  while (_first == nullptr && !_isClosed) {
+    const seen = @atomicLoad(&_news, 2)
+    _lock.unlock()
+    _ = futex.futexWait(&_news, seen, -1)
+    _lock.lock()
+  }
+  const thread = _first
+  if (thread != nullptr) {
+    _first = (*thread).next
+    (*thread).worker = start
+  }
+  _lock.unlock()
+  return thread
+}
+
+unsafe fn serve(raw: *void) {
+  const start = @cast<*Start>(raw)
+  const own = @cast<*void>((*start).tls)
+  const size = @wasmTlsSize()
+  // The thread-local objects as they are before a thread changes them.
+  const fresh = match heap().alloc({ size + 1, 16 }) { .Ok(at) => at, .Err(_) => @trap() }
+  _ = @memcpy(fresh, own, size)
+  while (true) {
+    const thread = take(start)
+    if (thread == nullptr) { break }
+    _self = @cast<OsThread>(@cast<usize>(thread))
+    _ = (*thread).run((*thread).arg)
+    _ = @memcpy(own, fresh, size)
+    // Whoever joins the thread may start another one at once.
+    _lock.lock()
+    if (!_isClosed) { _free += 1 }
+    _lock.unlock()
+    (*thread).hasEnded.store(1, Ordering.Release)
+    _ = futex.futexWakeAll(@cast<*const u32>((*thread).hasEnded.asPtr()))
+    letGo(thread)
+  }
+  heap().free(fresh, { size + 1, 16 })
+}
+
+unsafe fn letGo(thread: *Thread) {
+  if ((*thread).owners.fetchSub(1, Ordering.AcqRel) == 1) { heap().free(@cast<*void>(thread), of<Thread>()) }
+}
+
+/// As the functions of POSIX with these names.
+pub unsafe fn createWithStack(tid: *OsThread, start: *unsafe fn(*void) -> *void, arg: *void, stackBytes: usize) -> i32 {
+  const thread = match heap().alloc(of<Thread>()) { .Ok(at) => @cast<*Thread>(at), .Err(_) => { return EAGAIN } }
+  *thread = {
+    .run = start, .arg = arg, .next = nullptr, .worker = nullptr, .hasEnded = AtomicU32.new(0), .owners = AtomicU32.new(2),
+  }
+  _lock.lock()
+  while (_free == 0 && !_isClosed) {
+    const host = match _host { .Some(starts) => starts, .None => { break } }
+    const stackSize = _hostStack
+    _lock.unlock()
+    const start = worker(stackSize)
+    if let .Ok(made) = start { host(made) }
+    _lock.lock()
+    if let .Err(_) = start { break }
+  }
+  const failure = _free == 0 ? EAGAIN : stackBytes > _stack ? EINVAL : 0
+  if (failure == 0) {
+    _free -= 1
+    if (_first == nullptr) { _first = thread } else { (*_last).next = thread }
+    _last = thread
+    *tid = @cast<OsThread>(@cast<usize>(thread))
+  }
+  _lock.unlock()
+  if (failure != 0) {
+    heap().free(@cast<*void>(thread), of<Thread>())
+    return failure
+  }
+  _ = @atomicFetchAdd(&mut _news, 1u32, 3)
+  _ = futex.futexWakeOne(&_news)
+  return 0
+}
+
+pub unsafe fn pthread_create(tid: *OsThread, attr: *const void, start: *unsafe fn(*void) -> *void, arg: *void) -> i32 {
+  return createWithStack(tid, start, arg, 0)
+}
+
+pub unsafe fn pthread_join(id: OsThread, result: **void) -> i32 {
+  const thread = @cast<*Thread>(@cast<usize>(id))
+  while ((*thread).hasEnded.load(Ordering.Acquire) == 0) {
+    _ = futex.futexWait(@cast<*const u32>((*thread).hasEnded.asPtr()), 0, LOOK_NS)
+    _lock.lock()
+    const by = (*thread).worker
+    _lock.unlock()
+    if (by != nullptr && (*by).ended.load(Ordering.Acquire) == 2 && (*thread).hasEnded.load(Ordering.Acquire) == 0) { return ESRCH }
+  }
+  letGo(thread)
+  return 0
+}
+
+pub unsafe fn pthread_detach(id: OsThread) -> i32 {
+  letGo(@cast<*Thread>(@cast<usize>(id)))
+  return 0
+}
+
+/// The number of workers, or one.
+pub fn availableCpus() -> usize {
+  const count = unsafe { @atomicLoad(&_count, 0) }
+  return count == 0 ? 1 : count
+}
+
+/// A number for the thread that calls this, 1 for one that `std.thread` has not started.
+pub fn currentThreadId() -> OsThread { return unsafe { _self } == 0 ? 1 : unsafe { _self } }
+
+pub fn sleepNs(ns: u64) {
+  const word: u32 = 0
+  const most = 1u64 << 62
+  _ = unsafe { futex.futexWait(&word, 0, @cast<i64>(ns < most ? ns : most)) }
+}
+
+pub fn sleepMs(ms: u64) { sleepNs(ms < 1u64 << 40 ? ms * 1000000 : ~0u64) }
+
+/// The host shares its processors among its workers, and nothing here can hand one over.
+pub fn yieldThread() {}

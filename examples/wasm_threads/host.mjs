@@ -16,5 +16,11 @@ for (let round = 0; round < 2; round++) {
   for (const start of starts) { guest.end(start) }
   assert.equal(guest.check(shared), 0)
 }
+
+// `std.thread` runs its threads on workers that are there before.
+const workers = Array.from({ length: 4 }, () => threads.run(guest.worker()))
+assert.equal(guest.addUp(4), 1)
+guest.close()
+await Promise.all(workers)
 await threads.close()
 console.log('threads passed')
