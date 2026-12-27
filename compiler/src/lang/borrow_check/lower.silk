@@ -12,6 +12,7 @@ import lang.borrow_check.cfg {
   CallInfo,
   CallKind,
   CaptureUse,
+  FILLED,
   Link,
   LinkEnd,
   LoanKind,
@@ -21,6 +22,7 @@ import lang.borrow_check.cfg {
   NO_PLACE,
   OUTER_LIFETIME,
   PartOwner,
+  PlacedLink,
   PlaceNode,
   ProjKind,
   Range,
@@ -433,6 +435,9 @@ fn needsCheckOnce(types: &TypeArena, ty: TypeId, strictUnsafe: bool, clear: &mut
   return false
 }
 
+/// Whether `ex` is a conversion that makes a promise. `lowerNeed` has to see it: all that takes conversions apart stops here.
+fn hasNeed(ex: &TypedExpr) -> bool { return ex.kind == ExprKind.BrandWrap && ex.stringDataStart != 0 }
+
 /// Whether `exprId` names a constant or a variable of a file, or a part of one.
 fn isFileObject(typed: &TypedUnit, exprId: u32, types: &TypeArena) -> bool {
   var id = exprId
@@ -440,6 +445,7 @@ fn isFileObject(typed: &TypedUnit, exprId: u32, types: &TypeArena) -> bool {
     const ex = typed.exprRef(id)
     if (ex.kind == ExprKind.StaticVal) { return ex.isLvalue || id != exprId }
     if (ex.kind == ExprKind.DeclRef) { return ex.isLvalue && ex.declScopeDepth == 0 }
+    if (hasNeed(ex)) { return false }
     if (ex.kind != ExprKind.BrandWrap) {
       if ((ex.kind != ExprKind.MemberAccess && ex.kind != ExprKind.Subscript) || ex.isArrow) { return false }
       const n = types.valueNode(typed.exprRef(ex.lhs).ty)
@@ -591,6 +597,8 @@ pub owned struct NestedBodies<'f> {
   thunks: Vec<NestedUse>,
   uses: Vec<CaptureUse>,
   links: Vec<Link>,
+  /// For each body the lifetimes of its captures that no result comes from.
+  lookedAt: Vec<LinkEnd>,
   facts: &'f mut TypeFacts,
 }
 
@@ -615,7 +623,7 @@ impl<'f> NestedBodies<'f> {
   fn new(a: AllocRef, facts: &'f mut TypeFacts) -> NestedBodies<'f> {
     return NestedBodies {
       .results = Vec<BorrowCheckResult>.new(a), .lambdas = Vec<NestedUse>.new(a), .thunks = Vec<NestedUse>.new(a),
-      .uses = Vec<CaptureUse>.new(a), .links = Vec<Link>.new(a), .facts = facts,
+      .uses = Vec<CaptureUse>.new(a), .links = Vec<Link>.new(a), .lookedAt = Vec<LinkEnd>.new(a), .facts = facts,
     }
   }
 }
@@ -638,6 +646,37 @@ fn changedCapture(places: &[PlaceNode], captures: &[u32], place: u32) -> usize {
 /// Whether the environment of a closure or an effect has the capture itself, not a borrow of it.
 fn isTakenByValue(c: &LambdaCapture, use: &NestedUse, index: u32) -> bool {
   return c.byValue || (index < 64 && (use.moved & bit64(index)) != 0)
+}
+
+fn isListed(all: &[LinkEnd], end: &LinkEnd, isGiven: bool) -> bool {
+  for (var i: usize = 0; i < all.len; i++) {
+    if (all[i].capture == end.capture && all[i].at == end.at && all[i].isGiven == isGiven) { return true }
+  }
+  return false
+}
+
+/// Whether a result can come from `e`, one of `all`, because a call moves it from `from` to `to`.
+fn leadsOn(all: &[LinkEnd], e: &LinkEnd, from: &LinkEnd, to: &LinkEnd) -> bool {
+  if (from.capture != e.capture || from.at != e.at || (from.isGiven && !e.isGiven)) { return false }
+  return to.capture < OUTER_LIFETIME && !isListed(all, to, false)
+}
+
+/// Takes out of `loans.lookedAt` what a call moves to where a result of a later one can come from.
+fn dropLinked(loans: &mut NestedLoans) -> Result<bool, AllocError> {
+  for (var again = !loans.links.isEmpty(); again;) {
+    again = false
+    const all = replace(&mut loans.lookedAt, Vec<LinkEnd>.new(loans.links.allocator()))
+    for (var i: usize = 0; i < all.len(); i++) {
+      const e = all.at(i)
+      var leads = false
+      for (var k: usize = 0; k < loans.links.len() && !leads; k++) {
+        const l = loans.links.at(k)
+        leads = leadsOn(all.asSlice(), e, &l.from, &l.to) || (l.both && leadsOn(all.asSlice(), e, &l.to, &l.from))
+      }
+      if (leads) { again = true } else { try loans.lookedAt.push(*e) }
+    }
+  }
+  return .Ok(true)
 }
 
 /// The place that `end` is in, with its lifetime counted from the first one there.
@@ -1541,6 +1580,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
         return self.lowerArrayResult(exprId, body, types)
       },
       ExprKind.BrandWrap => {
+        if (hasNeed(ex)) { return .Ok(NO_PLACE) }
         return self.lowerPlaceExprTracked(ex.lhs, body, types, evaluated)
       },
       _ => {
@@ -1677,24 +1717,53 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     return .Ok(allByValClean)
   }
 
-  /// Notes how the body `use` moves borrows between its captures `taken` and the outer lifetimes in the type of
-  /// the closure in `closure`.
-  fn emitLinks(self: &mut Self, use: NestedUse, caps: &[LambdaCapture], taken: &[u32], closure: u32, span: Span) -> Result<bool, AllocError> {
+  /// Notes for the closure or the effect `made`, which the last operation packed from the captures `taken`, what its
+  /// body `use` does with them. It is in one place, so that nothing of it can be left out alone.
+  fn noteBody(self: &mut Self, use: NestedUse, caps: &[LambdaCapture], taken: &[u32], made: u32, once: bool, span: Span) -> Result<bool, AllocError> {
+    if (use.links.len == 0 && use.lookedAt.len == 0) { return .Ok(true) }
+    const ops = self.cfg.blocks.asSlice()[self.curBlock].ops.asSlice()
+    var arg = ops[ops.len - 1].argsStart
+    const end = arg + ops[ops.len - 1].argCount
+    const known = self.bodies.lookedAt.asSlice()[use.lookedAt.at..use.lookedAt.at + use.lookedAt.len]
+    // Both are in the order of the captures. One without a borrow is no argument.
+    for (var c: u32 = 0; c < taken.len && arg < end; c++) {
+      if (self.cfg.callArgs.asSlice()[arg] != taken[c]) { continue }
+      const shift: u32 = isTakenByValue(&caps[c], &use, c) ? 1 : 0
+      const own = self.bodies.uses.asSlice()[use.uses.at + c]
+      if (own.isFilled) { try self.cfg.lookedAt.push({ arg, FILLED, false }) }
+      for (var i: usize = 0; i < known.len; i++) {
+        // The loan of the capture says by itself that no result has it.
+        const isNew = known[i].at > 0 || (own.isReturned && shift == 0)
+        if (known[i].capture == c && isNew) { try self.cfg.lookedAt.push({ arg, known[i].at - shift, known[i].isGiven }) }
+      }
+      arg++
+    }
+    var links = Vec<PlacedLink>.new(self.alloc)
     for (var i = use.links.at; i < use.links.at + use.links.len; i++) {
       var link = self.bodies.links.asSlice()[i]
-      const to = linkPlace(&mut link.to, taken, closure, caps, &use)
-      const from = linkPlace(&mut link.from, taken, closure, caps, &use)
-      _ = try self.cfg.emitLink(self.curBlock, to, from, link, span)
+      const isSettled = once || link.from.capture >= OUTER_LIFETIME || !self.bodies.uses.asSlice()[use.uses.at + link.from.capture].isFilled
+      const to = linkPlace(&mut link.to, taken, made, caps, &use)
+      const from = linkPlace(&mut link.from, taken, made, caps, &use)
+      try links.push({ to, from, link, isSettled })
+      // What runs once does not find what it left.
+      if (once) {
+        _ = try self.cfg.emitLinks(self.curBlock, links.asSlice(), span)
+        links.clear()
+      }
     }
+    if (!links.isEmpty()) { _ = try self.cfg.emitLinks(self.curBlock, links.asSlice(), span) }
     return .Ok(true)
   }
 
   /// The place of a closure or an effect of the type `ty` that is stored in a larger environment.
-  fn innerClosure(self: &mut Self, use: NestedUse, caps: &[LambdaCapture], taken: &[u32], ty: TypeId, span: Span) -> Result<u32, AllocError> {
+  fn innerClosure(self: &mut Self, use: NestedUse, caps: &[LambdaCapture], taken: &[u32], ty: TypeId, span: Span, once: bool, isEffect: bool, held: &[u32]) -> Result<u32, AllocError> {
     const place = try self.makeTempPlace(true)
     self.cfg.setTy(place, ty)
-    _ = try self.cfg.emitInit(self.curBlock, place, span)
-    _ = try self.emitLinks(use, caps, taken, place, span)
+    if (isEffect) {
+      _ = try self.cfg.emitEffectPack(self.curBlock, place, false, NO_PLACE, held, NO_PLACE, span)
+    }
+    else { _ = try self.cfg.emitClosurePack(self.curBlock, place, false, NO_PLACE, held, span) }
+    _ = try self.noteBody(use, caps, taken, place, once, span)
     return .Ok(place)
   }
 
@@ -1728,11 +1797,8 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     }
     var ex = body.typed.exprRef(exprId)
     match ex.kind {
-      ExprKind.BrandWrap => {
-        return self.lowerHeapEffectExpr(ex.lhs, body, types, opsPlaces)
-      },
-      ExprKind.UnaryOp => {
-        if (ex.unaryOp == UnaryOpKind.Move) {
+      ExprKind.BrandWrap | ExprKind.UnaryOp => {
+        if (!hasNeed(ex) && (ex.kind == ExprKind.BrandWrap || ex.unaryOp == UnaryOpKind.Move)) {
           return self.lowerHeapEffectExpr(ex.lhs, body, types, opsPlaces)
         }
         var ap = try self.lowerReborrowOrExpr(exprId, ex.ty, body, types)
@@ -1750,7 +1816,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
           while (true) {
             var aTmp = body.typed.exprRef(argCur)
             if (
-              aTmp.kind == ExprKind.BrandWrap
+              (aTmp.kind == ExprKind.BrandWrap && !hasNeed(aTmp))
               || (aTmp.kind == ExprKind.UnaryOp && aTmp.unaryOp == UnaryOpKind.Move)
             ) {
               argCur = aTmp.lhs
@@ -1765,6 +1831,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
             _ = try self.lowerHeapEffectExpr(argCur, body, types, opsPlaces)
           } else if (argEx.kind == ExprKind.ClosurePack) {
             // Nested combinator closure is heap/arena-allocated alongside the effect -> NO `L_env`!
+            var parts = Vec<u32>.new(self.alloc)
             var held = Vec<u32>.new(self.alloc)
             var taken = Vec<u32>.new(self.alloc)
             var dp = body.typed.getClosurePack(argEx.lhs)
@@ -1777,11 +1844,11 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
               argEx.span,
               body,
               types,
-              opsPlaces,
+              &mut parts,
               &mut held,
               &mut taken
             )
-            callee = try self.innerClosure(use, lam.captures.asSlice(), taken.asSlice(), lam.closureTy, argEx.span)
+            callee = try self.innerClosure(use, lam.captures.asSlice(), taken.asSlice(), lam.closureTy, argEx.span, closureKindOf(types, lam.closureTy).isOnce(), false, parts.asSlice())
             try opsPlaces.push(callee)
           } else {
             callee = try self.lowerReborrowOrExpr(cb.argExprId, argEx.ty, body, types)
@@ -1804,6 +1871,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
           EffectThunkKind.Block => {
             var held = Vec<u32>.new(self.alloc)
             var taken = Vec<u32>.new(self.alloc)
+            var parts = Vec<u32>.new(self.alloc)
             const use = try self.lowerThunk(ex.lhs, body, types)
             _ = try self.lowerCaptureList(
               th.captures.asSlice(),
@@ -1812,14 +1880,13 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
               ex.span,
               body,
               types,
-              opsPlaces,
+              &mut parts,
               &mut held,
               &mut taken
             )
-            if (try self.givesStorage(ex.ty, types)) {
-              return self.innerClosure(use, th.captures.asSlice(), taken.asSlice(), ex.ty, ex.span)
-            }
-            _ = try self.emitLinks(use, th.captures.asSlice(), taken.asSlice(), NO_PLACE, ex.span)
+            const made = try self.innerClosure(use, th.captures.asSlice(), taken.asSlice(), ex.ty, ex.span, true, true, parts.asSlice())
+            try opsPlaces.push(made)
+            if (try self.givesStorage(ex.ty, types)) { return .Ok(made) }
           },
         }
         return .Ok(NO_PLACE)
@@ -1925,6 +1992,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
   fn isFree(self: &mut Self, exprId: u32, body: &TypedBody, types: &TypeArena) -> Result<bool, AllocError> {
     var ex = body.typed.exprRef(exprId)
     while (ex.kind != ExprKind.DeclRef && ex.kind != ExprKind.StaticVal) {
+      if (hasNeed(ex)) { return .Ok(false) }
       match ex.kind {
         ExprKind.MemberAccess => {
           const outer = body.typed.exprRef(ex.lhs).ty
@@ -1947,6 +2015,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
   /// for all lifetimes that its type leaves open.
   fn filePlace(self: &mut Self, exprId: u32, body: &TypedBody, types: &TypeArena) -> Result<u32, AllocError> {
     const ex = body.typed.exprRef(exprId)
+    if (hasNeed(ex)) { return .Ok(NO_PLACE) }
     match ex.kind {
       ExprKind.DeclRef | ExprKind.StaticVal => {
         if (ex.kind == ExprKind.DeclRef && (!ex.isLvalue || ex.declScopeDepth > 0)) { return .Ok(NO_PLACE) }
@@ -1981,6 +2050,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
   /// `filePlace` for what the pointer `exprId` leads to.
   fn fileTarget(self: &mut Self, exprId: u32, body: &TypedBody, types: &TypeArena) -> Result<u32, AllocError> {
     const ex = body.typed.exprRef(exprId)
+    if (hasNeed(ex)) { return .Ok(NO_PLACE) }
     if (ex.kind == ExprKind.BrandWrap) { return self.fileTarget(ex.lhs, body, types) }
     if (makesPointer(ex)) {
       const isArray = ex.kind == ExprKind.UnaryOp || types.valueNode(body.typed.exprRef(ex.lhs).ty).kind == TypeKind.Array
@@ -2442,7 +2512,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     } else {
       inner = try self.lowerExpr(ex.lhs, body, types)
     }
-    if (ex.kind == ExprKind.BrandWrap && ex.stringDataStart != 0) { return self.lowerNeed(ex, inner, body) }
+    if (hasNeed(ex)) { return self.lowerNeed(ex, inner, body) }
     if (!resHoldsLoan || inner == NO_PLACE) { return .Ok(NO_PLACE) }
     if (types.isRef(lhsTy) && (isClosureFatPtrType(types, ex.ty) || try self.givesStorage(ex.ty, types))) {
       // `heap.asClosure()` names the other lifetimes of the closure or effect, which stand elsewhere in the borrow.
@@ -2459,7 +2529,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     if (self.terminated) { return .Ok(NO_PLACE) }
     var place = inner
     const source = body.typed.exprRef(ex.lhs)
-    if (source.kind != ExprKind.BrandWrap || source.stringDataStart == 0) {
+    if (!hasNeed(source)) {
       place = try self.makeTempPlace(true)
       self.cfg.setTy(place, ex.ty)
       if (inner == NO_PLACE) { _ = try self.cfg.emitInit(self.curBlock, place, ex.span) }
@@ -2900,7 +2970,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     var dstTmp = try self.makeTempPlace(true)
     self.cfg.setTy(dstTmp, ex.ty)
     _ = try self.cfg.emitClosurePack(self.curBlock, dstTmp, hasEnv, env, capTemps.asSlice(), ex.span)
-    _ = try self.emitLinks(use, caps, taken.asSlice(), dstTmp, ex.span)
+    _ = try self.noteBody(use, caps, taken.asSlice(), dstTmp, closureKindOf(types, ex.ty).isOnce(), ex.span)
     return .Ok(dstTmp)
   }
 
@@ -2975,6 +3045,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       var taken = Vec<u32>.new(self.alloc)
       const use = try self.lowerLambda(dp.lambdaIdx, closureKindOf(types, clEx.ty).isOnce(), body, types)
       try self.checkUnchanged(use, clEx, types)
+      var parts = Vec<u32>.new(self.alloc)
       _ = try self.lowerCaptureList(
         lam.captures.asSlice(),
         use,
@@ -2982,11 +3053,11 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
         ex.span,
         body,
         types,
-        &mut capTemps,
+        &mut parts,
         &mut held,
         &mut taken
       )
-      try capTemps.push(try self.innerClosure(use, lam.captures.asSlice(), taken.asSlice(), lam.closureTy, ex.span))
+      try capTemps.push(try self.innerClosure(use, lam.captures.asSlice(), taken.asSlice(), lam.closureTy, ex.span, closureKindOf(types, clEx.ty).isOnce(), false, parts.asSlice()))
     } else {
       var p = try self.lowerExpr(ca.closureExpr, body, types)
       if (p != NO_PLACE) {
@@ -3066,7 +3137,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       EffectThunkKind.Block => {
         var caps = th.captures.asSlice()
         use = try self.lowerThunk(ex.lhs, body, types)
-        var allByValClean = try self.lowerCaptureList(
+        _ = try self.lowerCaptureList(
           caps,
           use,
           true,
@@ -3077,7 +3148,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
           &mut held,
           &mut taken
         )
-        const inlineBlk = allByValClean && try isInlineEffectEnv(self.alloc, th, types, &self.target)
+        const inlineBlk = try isInlineEffectEnv(self.alloc, th, types, &self.target)
         hasEnv = self.strictUnsafe && caps.len > 0 && !inlineBlk
       },
     }
@@ -3085,7 +3156,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     : hasEnv ? try self.refillEnvironment(ex.span) : NO_PLACE
     const dstTmp = try self.typedTemp(ex.ty)
     _ = try self.cfg.emitEffectPack(self.curBlock, dstTmp, hasEnv, env, opsPlaces.asSlice(), given, ex.span)
-    _ = try self.emitLinks(use, th.captures.asSlice(), taken.asSlice(), dstTmp, ex.span)
+    _ = try self.noteBody(use, th.captures.asSlice(), taken.asSlice(), dstTmp, true, ex.span)
     return .Ok(dstTmp)
   }
 
@@ -4760,6 +4831,13 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       const at = changedCapture(places, roots, loans[i].place)
       if (at < uses.len()) { uses.asMutSlice()[at].isChanged = true }
     }
+    const links = self.cfg.links.asSlice()
+    for (var i: usize = 0; i < links.len; i++) {
+      const to = changedCapture(places, roots, links[i].to)
+      const from = links[i].link.both ? changedCapture(places, roots, links[i].from) : uses.len()
+      if (to < uses.len()) { uses.asMutSlice()[to].isChanged = true }
+      if (from < uses.len()) { uses.asMutSlice()[from].isChanged = true }
+    }
     const inputs = self.cfg.inputs.asMutSlice()
     for (var i: usize = 0; i < inputs.len; i++) {
       if (inputs[i].isCapture) {
@@ -4855,6 +4933,14 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       const result = try solveBorrowCfg(self.alloc, &mut inner.cfg, types, inner.bodies.facts, &mut loans, false)
       try inner.bodies.results.push(result)
       for (var i: u32 = 0; i < uses.len(); i++) { uses.asMutSlice()[i].isReturned = loans.isReturned(i) }
+      for (var i: usize = 0; i < loans.links.len(); i++) {
+        // More can come from an outer lifetime with each call.
+        const l = loans.links.at(i)
+        const isShared = l.both || l.to.capture == OUTER_LIFETIME || l.from.capture == OUTER_LIFETIME
+        if (l.to.capture < uses.len()) { uses.asMutSlice()[l.to.capture].isFilled = true }
+        if (isShared && l.from.capture < uses.len()) { uses.asMutSlice()[l.from.capture].isFilled = true }
+      }
+      _ = try dropLinked(&mut loans)
       const use = NestedUse {
         .lowered = true, .moved = given, .parent = self.frame,
         .uses = Range {
@@ -4863,7 +4949,11 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
         .links = Range {
           .at = @cast<u32>(inner.bodies.links.len()), .len = @cast<u32>(loans.links.len())
         },
+        .lookedAt = Range {
+          .at = @cast<u32>(inner.bodies.lookedAt.len()), .len = @cast<u32>(loans.lookedAt.len())
+        },
       }
+      try inner.bodies.lookedAt.pushSlice(loans.lookedAt.asSlice())
       try inner.bodies.uses.pushSlice(uses.asSlice())
       try inner.bodies.links.pushSlice(loans.links.asSlice())
       return .Ok(use)
