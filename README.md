@@ -12,6 +12,7 @@
 - [`stdlib/`](stdlib/README.md) — standard library guide, API conventions, platform limits and test commands
 - `examples/` — runnable examples, including bidirectional C interop ([`examples/c_interop/`](examples/c_interop/main.silk)) (see [examples/README.md](examples/README.md))
 - `docs/invariants.md` — normative language, visibility, and incrementality invariants
+- [`docs/verification.md`](docs/verification.md): contracts on functions and how `silk verify` proves them
 
 ## Install a dev build
 
@@ -43,7 +44,8 @@ The [Release workflow](https://github.com/silk-lang/silk/actions/workflows/relea
 For a development build, run `silk build` from the repository
 root. The compiler lands at `compiler/.silk-cache/out/silk`. Add `--all` to build
 `lsp/.silk-cache/out/silk-lsp` too. If your installed compiler still requires statement
-semicolons, build the new CLI from the repository root first.
+semicolons, or reports `C0156` in files of `stdlib/` because it cannot read contracts, build
+the new CLI from the repository root first.
 
 ```sh
 tools/build-stage0.sh
@@ -191,7 +193,7 @@ These settings apply to both `silk` and `silk cc`.
 
 In `tasks.silk` (`std.build`), mixed projects can pass `cSources` / `includeDirs` on `TargetSpec` (or `b.addCSources` / `b.addIncludeDirs`).
 
-### Project commands (`silk build`, `silk run`, `silk plan`, `silk task`)
+### Project commands (`silk build`, `silk run`, `silk plan`, `silk verify`, `silk task`)
 
 Run project commands from the directory containing `silk.toml`, `tasks.silk` (see [examples/tasks_app/](examples/tasks_app/tasks.silk)), or a zero-config `src/main.silk`:
 
@@ -200,6 +202,7 @@ silk plan          # Print a JSON build request without running build steps
 silk build         # Build the default target (pass --trace for cache details)
 silk run           # Build and run the default executable target
 silk test          # Build and run test targets (with surgical per-test caching)
+silk verify        # Prove the contracts of every target
 silk task --list   # List custom tasks defined in tasks.silk
 silk task <name>   # Run a named task (pass task args directly)
 ```
@@ -332,6 +335,33 @@ silk test examples/testing/main.silk --test-runner examples/testing/custom_runne
 #   b.addTest({ .name = "custom", .entry = "main.silk", .root = ".", .testRunner = "custom_runner.silk" })
 silk test --target custom
 ```
+
+### Contracts and proofs (`silk verify`)
+
+Say what a function expects and gives back, and let `silk verify` prove it for every input, show inputs that break it, or say that it cannot decide. It also finds an index out of bounds, a division by zero and a failed assertion in the code that a contract reaches.
+
+```silk
+fn indexOf(data: &[u8], wanted: u8) -> usize
+  ensures { result == data.len || data[result] == wanted }
+{
+  var i: usize = 0
+  while (i < data.len && data[i] != wanted)
+    invariant { i <= data.len }
+    decreases { data.len - i }
+  {
+    i += 1
+  }
+  return i
+}
+```
+
+```sh
+silk verify                       # Prove the contracts of the project
+silk verify src/search.silk       # Start at one file
+silk verify --filter indexOf      # Only contracts whose name holds the text
+```
+
+Ordinary builds ignore contracts, so the executable is the same with and without them. [Contracts and proofs](docs/verification.md) covers the clauses, the outcomes and what a proof takes for granted.
 
 ### Formatting (`silk fmt`)
 
