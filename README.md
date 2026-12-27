@@ -167,6 +167,11 @@ the same result on every target. Call `std.math.fma` for a fused result, or
 pass `-ffp-contract=on` to let the compiler fuse within an expression. C code
 keeps C's default and may fuse where the target has the instruction.
 
+A cast from a float to an integer drops the fraction and saturates: a value
+that does not fit gives the nearest one that does, and NaN gives 0. Constants
+and every target agree. `std.math.roundEven` rounds to the nearest whole number,
+a half to the even one, as one instruction where the target has it.
+
 On Linux and macOS, the LLVM backend can reuse a local code generation
 daemon for up to 60 seconds of idle time. Silk separates daemons by user,
 protocol version, compiler executable and explicit `SILK_LIBLLVM` selection.
