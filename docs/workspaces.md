@@ -107,6 +107,8 @@ in `silk.toml` and target details in the member's `tasks.silk`.
   the desired suites in `[defaults].test`; there is no `test --all`. Use one
   member for `--target`, `run` and `plan`. A `--cache-dir` override cannot span
   multiple members.
+- `silk verify` needs a member at the workspace root: `silk verify -m api -m web`. It does not
+  use `[defaults]`, and there is no `verify --all`.
 - `silk task` stays local unless you name members. Use `silk task -m api -m web lint`
   if both define `lint`. Put runner options **before** the task name. Arguments
   after it belong to the selected task, never to prerequisites.

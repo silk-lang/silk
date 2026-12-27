@@ -1,0 +1,918 @@
+//! An incremental SAT solver for the bit-level questions of `silk verify`.
+//!
+//! Conflict-driven clause learning over a flat clause arena. A literal is `variable << 1 | negated`.
+//! Most questions have a few thousand clauses and end after a handful of conflicts, so nothing is
+//! allocated before it is needed and nothing is preprocessed. Learned clauses follow from the clauses
+//! alone, never from the assumptions, so they stay valid for every later question.
+import std.collections.slice as slice
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+test import std.random.seeded { Generator }
+
+pub enum Verdict { Sat, Unsat, Unknown }
+
+const NONE: u32 = ~0u32
+
+// Values of a literal.
+const UNSET: u8 = 0
+const TRUE: u8 = 1
+const FALSE: u8 = 2
+
+// The phase of a variable that was never assigned: false.
+const NEGATED: u8 = 1
+
+// What the search for a learned clause found out about a variable, 0 for nothing: whether the literals that led
+// to the conflict imply it.
+const IMPLIED: u8 = 1
+const FREE: u8 = 2
+
+// Why a literal is assigned: the offset of a clause in the arena, or this bit with the other literal
+// of a clause of two, or `NONE`. Offsets stay below the bit.
+const BINARY: u32 = 1u32 << 31
+const MOST_VARIABLES: u32 = 1u32 << 29
+
+// A clause in the arena is its size, a tag and its literals. The tag of a given clause is zero. That of
+// a learned one has the low bit set, then two bits that count down the reductions it still survives
+// for having been used, then the number of decision levels among its literals (its LBD).
+const HEADER: u32 = 2
+const LEARNED: u32 = 1
+const USED_SHIFT: u32 = 1
+const USED_MASK: u32 = 3u32 << 1
+const LBD_SHIFT: u32 = 3
+const MOST_LBD: u32 = 0xffff
+const DEAD: u32 = ~0u32
+
+// Learned clauses up to `KEPT_LBD` stay forever, those up to `GOOD_LBD` survive longer after a use.
+const KEPT_LBD: u32 = 2
+const GOOD_LBD: u32 = 6
+
+// Counts of conflicts between two reductions, which grows by a step each time, and between restarts.
+const FIRST_REDUCTION: u64 = 500
+const REDUCTION_STEP: u64 = 300
+const RESTART_GAP: u64 = 10
+// How much worse than average the recent clauses must be for a restart.
+const RESTART_MARGIN: f64 = 1.15
+const DECAY: f32 = 0.95
+const MOST_STEP: f32 = 1e30
+
+struct Span {
+  start: u32,
+  len: u32,
+  cap: u32,
+}
+
+// One growing list per literal, all in one block. A full list moves to the end with twice the room,
+// so the holes left behind never outgrow the lists.
+owned struct Lists<T> {
+  spans: Vec<Span>,
+  items: Vec<T>,
+}
+
+impl<T> Lists<T> {
+  fn new(a: AllocRef) -> Self { return Lists<T> { .spans = Vec<Span>.new(a), .items = Vec<T>.new(a) } }
+
+  fn add(self: &mut Self, list: u32, item: T) -> Result<bool, AllocError> {
+    var span = self.spans.asSlice()[list]
+    if (span.len == span.cap) { span = try self.widen(list, item) }
+    self.items.asMutSlice()[span.start + span.len] = item
+    self.spans.asMutSlice()[list].len = span.len + 1
+    return .Ok(true)
+  }
+
+  // `filler` is any value, for the room not used yet.
+  [[gnu::noinline]]
+  fn widen(self: &mut Self, list: u32, filler: T) -> Result<Span, AllocError> {
+    const span = &mut self.spans.asMutSlice()[list]
+    const start = self.items.len()
+    const cap = span.cap == 0 ? 4u32 : span.cap * 2
+    if (start + cap > BINARY) { return .Err(.Overflow) }
+    try self.items.pushRepeated(filler, cap)
+    var items = self.items.asMutSlice()
+    for (var i = 0u32; i < span.len; i++) { items[start + i] = items[span.start + i] }
+    span.start = @cast<u32>(start)
+    span.cap = cap
+    return .Ok(*span)
+  }
+}
+
+// A clause that watches a literal, and another of its literals. While that one is true the clause
+// need not be read.
+struct Watch {
+  clause: u32,
+  blocker: u32,
+}
+
+// Clauses of two, under each literal's negation: what the literal implies.
+fn addBinary(implied: &mut Lists<u32>, first: u32, second: u32) -> Result<bool, AllocError> {
+  try implied.add(first ^ 1, second)
+  return implied.add(second ^ 1, first)
+}
+
+// Longer clauses, under the negations of their first two literals.
+fn watch(watches: &mut Lists<Watch>, clause: u32, first: u32, second: u32) -> Result<bool, AllocError> {
+  try watches.add(first ^ 1, Watch { .clause = clause, .blocker = second })
+  return watches.add(second ^ 1, Watch { .clause = clause, .blocker = first })
+}
+
+struct Cause {
+  level: u32,
+  reason: u32,
+}
+
+struct Node {
+  activity: f32,
+  variable: u32,
+}
+
+// The unassigned variables by activity, in a binary heap. Assigned ones may linger in it.
+owned struct Order {
+  heap: Vec<Node>,
+  count: u32,
+  places: Vec<u32>,
+  activity: Vec<f32>,
+  step: f32,
+}
+
+impl Order {
+  // Moves `node` from the hole at `from` up to its place.
+  fn raise(self: &mut Self, from: u32, node: Node) {
+    var heap = self.heap.asMutSlice()
+    var places = self.places.asMutSlice()
+    var at = from
+    while (at > 0) {
+      const up = (at - 1) >> 1
+      if (heap[up].activity >= node.activity) { break }
+      heap[at] = heap[up]
+      places[heap[at].variable] = at
+      at = up
+    }
+    heap[at] = node
+    places[node.variable] = at
+  }
+
+  fn insert(self: &mut Self, variable: u32) {
+    if (self.places.asSlice()[variable] != NONE) { return }
+    self.count += 1
+    self.raise(self.count - 1, Node { .activity = self.activity.asSlice()[variable], .variable = variable })
+  }
+
+  fn removeFirst(self: &mut Self) {
+    var heap = self.heap.asMutSlice()
+    var places = self.places.asMutSlice()
+    places[heap[0].variable] = NONE
+    self.count -= 1
+    const count = self.count
+    if (count == 0) { return }
+    const node = heap[count]
+    var at = 0u32
+    while (true) {
+      var down = at * 2 + 1
+      if (down >= count) { break }
+      if (down + 1 < count && heap[down + 1].activity > heap[down].activity) { down += 1 }
+      if (heap[down].activity <= node.activity) { break }
+      heap[at] = heap[down]
+      places[heap[at].variable] = at
+      at = down
+    }
+    heap[at] = node
+    places[node.variable] = at
+  }
+
+  fn bump(self: &mut Self, variable: u32) {
+    const activity = self.activity.asSlice()[variable] + self.step
+    self.activity.asMutSlice()[variable] = activity
+    const place = self.places.asSlice()[variable]
+    if (place != NONE) { self.raise(place, Node { .activity = activity, .variable = variable }) }
+  }
+
+  // Lets later conflicts weigh more.
+  fn decay(self: &mut Self) {
+    self.step /= DECAY
+    if (self.step < MOST_STEP) { return }
+    var all = self.activity.asMutSlice()
+    for (var i = 0usize; i < all.len; i++) { all[i] /= MOST_STEP }
+    var heap = self.heap.asMutSlice()
+    for (var i = 0u32; i < self.count; i++) { heap[i].activity /= MOST_STEP }
+    self.step /= MOST_STEP
+  }
+}
+
+/// After an `AllocError` the solver may only be dropped or `reset`.
+pub owned struct Sat {
+  pub conflicts: u64,
+  pub decisions: u64,
+  pub propagations: u64,
+  // Whether the clauses alone have no model.
+  isRefuted: bool,
+  count: u32,
+  // Every list below with an entry per variable or literal is filled up to this many variables.
+  room: u32,
+  // By literal.
+  values: Vec<u8>,
+  implied: Lists<u32>,
+  watches: Lists<Watch>,
+  // By variable. The phase is the low bit of the literal last assigned, tried first the next time.
+  causes: Vec<Cause>,
+  phases: Vec<u8>,
+  seen: Vec<u8>,
+  order: Order,
+  // The literals assigned so far, in order, and how many of them were propagated.
+  trail: Vec<u32>,
+  assigned: u32,
+  propagated: u32,
+  // Where in the trail each decision level starts.
+  levels: Vec<u32>,
+  arena: Vec<u32>,
+  // Scratch for `learn`. `stamps` marks decision levels.
+  learned: Vec<u32>,
+  marked: Vec<u32>,
+  path: Vec<[2]u32>,
+  stamps: Vec<u32>,
+  stamp: u32,
+  // For a clause of two that is violated, its second literal.
+  conflictLiteral: u32,
+  candidates: Vec<u64>,
+  nextReduction: u64,
+  reductions: u64,
+  // Moving averages of the LBD of learned clauses, and the conflict count that allows a restart.
+  recentLbd: f64,
+  averageLbd: f64,
+  nextRestart: u64,
+}
+
+fn assign(values: &mut [u8], causes: &mut [Cause], trail: &mut [u32], count: &mut u32, literal: u32, cause: Cause) {
+  values[literal] = TRUE
+  values[literal ^ 1] = FALSE
+  causes[literal >> 1] = cause
+  trail[*count] = literal
+  *count += 1
+}
+
+fn fill<T>(items: &mut [T], value: T) {
+  for (var i = 0usize; i < items.len; i++) { items[i] = value }
+}
+
+fn makeTag(lbd: u32) -> u32 {
+  const uses = lbd <= GOOD_LBD ? 2u32 : 1u32
+  return (lbd < MOST_LBD ? lbd : MOST_LBD) << LBD_SHIFT | uses << USED_SHIFT | LEARNED
+}
+
+// The number of decision levels among assigned literals. Leaves them stamped with `stamp`.
+fn countLevels(literals: &[u32], causes: &[Cause], stamps: &mut [u32], stamp: &mut u32) -> u32 {
+  *stamp += 1
+  if (*stamp == 0) {
+    for (var i = 0usize; i < stamps.len; i++) { stamps[i] = 0 }
+    *stamp = 1
+  }
+  var count = 0u32
+  for (var i = 0usize; i < literals.len; i++) {
+    const level = causes[literals[i] >> 1].level
+    if (stamps[level] == *stamp) { continue }
+    stamps[level] = *stamp
+    count += 1
+  }
+  return count
+}
+
+impl Sat {
+  pub fn new(a: AllocRef) -> Self {
+    return Sat {
+      .conflicts = 0, .decisions = 0, .propagations = 0, .isRefuted = false, .count = 0, .room = 0,
+      .values = Vec<u8>.new(a), .implied = Lists<u32>.new(a), .watches = Lists<Watch>.new(a),
+      .causes = Vec<Cause>.new(a), .phases = Vec<u8>.new(a), .seen = Vec<u8>.new(a),
+      .order = Order {
+        .heap = Vec<Node>.new(a), .count = 0, .places = Vec<u32>.new(a), .activity = Vec<f32>.new(a), .step = 1.0,
+      },
+      .trail = Vec<u32>.new(a), .assigned = 0, .propagated = 0, .levels = Vec<u32>.new(a), .arena = Vec<u32>.new(a),
+      .learned = Vec<u32>.new(a), .marked = Vec<u32>.new(a), .path = Vec<[2]u32>.new(a), .stamps = Vec<u32>.new(a),
+      .stamp = 0, .conflictLiteral = NONE, .candidates = Vec<u64>.new(a), .nextReduction = FIRST_REDUCTION,
+      .reductions = 0, .recentLbd = 0.0, .averageLbd = 0.0, .nextRestart = RESTART_GAP,
+    }
+  }
+
+  /// The number of variables.
+  pub fn variables(self: &Self) -> u32 { return self.count }
+
+  pub fn newVar(self: &mut Self) -> Result<u32, AllocError> {
+    const variable = self.count
+    if (variable == self.room) { try self.grow() }
+    self.count += 1
+    self.order.insert(variable)
+    return .Ok(variable)
+  }
+
+  [[gnu::noinline]]
+  fn grow(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.room >= MOST_VARIABLES) { return .Err(.Overflow) }
+    const more: usize = self.room == 0 ? 64u32 : self.room
+    const none = Span { .start = 0, .len = 0, .cap = 0 }
+    try self.values.pushRepeated(UNSET, more * 2)
+    try self.implied.spans.pushRepeated(none, more * 2)
+    try self.watches.spans.pushRepeated(none, more * 2)
+    try self.causes.pushRepeated(Cause { .level = 0, .reason = NONE }, more)
+    try self.phases.pushRepeated(NEGATED, more)
+    try self.seen.pushRepeated(0u8, more)
+    try self.order.heap.pushRepeated(Node { .activity = 0.0, .variable = 0 }, more)
+    try self.order.places.pushRepeated(NONE, more)
+    try self.order.activity.pushRepeated(0.0, more)
+    try self.trail.pushRepeated(0u32, more)
+    self.room += @cast<u32>(more)
+    return .Ok(true)
+  }
+
+  /// Forgets all variables and clauses but keeps the memory. Takes time for what was used only.
+  pub fn reset(self: &mut Self) {
+    const count: usize = self.count
+    const none = Span { .start = 0, .len = 0, .cap = 0 }
+    fill<u8>(self.values.asMutSlice()[..count * 2], UNSET)
+    fill<Span>(self.implied.spans.asMutSlice()[..count * 2], none)
+    fill<Span>(self.watches.spans.asMutSlice()[..count * 2], none)
+    fill<u8>(self.phases.asMutSlice()[..count], NEGATED)
+    fill<u8>(self.seen.asMutSlice()[..count], 0)
+    fill<u32>(self.order.places.asMutSlice()[..count], NONE)
+    fill<f32>(self.order.activity.asMutSlice()[..count], 0.0)
+    self.implied.items.clear()
+    self.watches.items.clear()
+    self.order.count = 0
+    self.order.step = 1.0
+    self.levels.clear()
+    self.arena.clear()
+    self.count = 0
+    self.assigned = 0
+    self.propagated = 0
+    self.isRefuted = false
+    self.conflicts = 0
+    self.decisions = 0
+    self.propagations = 0
+    self.nextReduction = FIRST_REDUCTION
+    self.reductions = 0
+    self.recentLbd = 0.0
+    self.averageLbd = 0.0
+  }
+
+  /// Whether `literal` is true in the model of the last `solve`, if that said `Sat` and no clause was
+  /// added since.
+  pub fn value(self: &Self, literal: u32) -> bool { return self.values.asSlice()[literal] == TRUE }
+
+  /// Adds a clause for good. Its literals may repeat.
+  pub fn addClause(self: &mut Self, literals: &[u32]) -> Result<bool, AllocError> {
+    self.backtrack(0)
+    if (self.isRefuted) { return .Ok(true) }
+    const offset = self.arena.len()
+    if (offset + literals.len + HEADER >= BINARY) { return .Err(.Overflow) }
+    try self.arena.reserve(literals.len + HEADER)
+    try self.arena.pushRepeated(0u32, HEADER)
+    const values = self.values.asSlice()
+    var seen = self.seen.asMutSlice()
+    var isNeeded = true
+    for (var i = 0usize; i < literals.len; i++) {
+      const literal = literals[i]
+      // Bit 0 for the literal, bit 1 for its negation.
+      const mark = 1u8 << (literal & 1)
+      const marks = seen[literal >> 1]
+      if (values[literal] == TRUE || (marks & ~mark) != 0) {
+        isNeeded = false
+        break
+      }
+      if (values[literal] == FALSE || marks != 0) { continue }
+      seen[literal >> 1] = mark
+      try self.arena.push(literal)
+    }
+    const kept = self.arena.asSlice()[offset + HEADER..]
+    for (var i = 0usize; i < kept.len; i++) { seen[kept[i] >> 1] = 0 }
+    if (isNeeded && kept.len > 2) {
+      const size = @cast<u32>(kept.len)
+      const first = kept[0]
+      const second = kept[1]
+      self.arena.asMutSlice()[offset] = size
+      return watch(&mut self.watches, @cast<u32>(offset), first, second)
+    }
+    const size = kept.len
+    const first = size > 0 ? kept[0] : NONE
+    const second = size > 1 ? kept[1] : NONE
+    self.arena.truncate(offset)
+    if (!isNeeded) { return .Ok(true) }
+    if (size == 2) { return addBinary(&mut self.implied, first, second) }
+    if (size == 1) {
+      self.imply(first, NONE)
+      self.isRefuted = try self.propagate() != NONE
+    } else { self.isRefuted = true }
+    return .Ok(true)
+  }
+
+  fn imply(self: &mut Self, literal: u32, reason: u32) {
+    const cause = Cause { .level = self.level(), .reason = reason }
+    assign(self.values.asMutSlice(), self.causes.asMutSlice(), self.trail.asMutSlice(), &mut self.assigned, literal, cause)
+  }
+
+  fn level(self: &Self) -> u32 { return @cast<u32>(self.levels.len()) }
+
+  fn backtrack(self: &mut Self, level: u32) {
+    if (self.level() <= level) { return }
+    const start = self.levels.asSlice()[level]
+    const trail = self.trail.asSlice()
+    var values = self.values.asMutSlice()
+    var phases = self.phases.asMutSlice()
+    for (var i = self.assigned; i > start; i--) {
+      const literal = trail[i - 1]
+      values[literal] = UNSET
+      values[literal ^ 1] = UNSET
+      phases[literal >> 1] = @cast<u8>(literal & 1)
+      self.order.insert(literal >> 1)
+    }
+    self.assigned = start
+    if (self.propagated > start) { self.propagated = start }
+    self.levels.truncate(level)
+  }
+
+  // Assigns all that follows from the trail. Gives the violated clause, in the form of a reason, or
+  // `NONE`.
+  fn propagate(self: &mut Self) -> Result<u32, AllocError> {
+    const level = self.level()
+    var values = self.values.asMutSlice()
+    var causes = self.causes.asMutSlice()
+    var trail = self.trail.asMutSlice()
+    var arena = self.arena.asMutSlice()
+    var assigned = self.assigned
+    var at = self.propagated
+    var conflict = NONE
+    while (at < assigned && conflict == NONE) {
+      const literal = trail[at]
+      const falsified = literal ^ 1
+      at += 1
+      const twos = self.implied.spans.asSlice()[literal]
+      const others = self.implied.items.asSlice()[twos.start..twos.start + twos.len]
+      for (var i = 0usize; i < others.len; i++) {
+        const other = others[i]
+        if (values[other] == TRUE) { continue }
+        if (values[other] == FALSE) {
+          conflict = BINARY | falsified
+          self.conflictLiteral = other
+          break
+        }
+        assign(values, causes, trail, &mut assigned, other, Cause { .level = level, .reason = BINARY | falsified })
+      }
+      if (conflict != NONE) { break }
+      const span = self.watches.spans.asSlice()[literal]
+      var items = self.watches.items.asMutSlice()
+      const end = span.start + span.len
+      var kept = span.start
+      for (var i = span.start; i < end; i++) {
+        const watch = items[i]
+        if (values[watch.blocker] == TRUE) {
+          items[kept] = watch
+          kept += 1
+          continue
+        }
+        const clause = watch.clause
+        const first: usize = clause + HEADER
+        const other = arena[first] ^ arena[first + 1] ^ falsified
+        const value = values[other]
+        items[kept] = Watch { .clause = clause, .blocker = other }
+        if (value == TRUE) {
+          kept += 1
+          continue
+        }
+        const last = first + arena[clause]
+        var next = first + 2
+        while (next < last && values[arena[next]] == FALSE) { next += 1 }
+        if (next < last) {
+          const found = arena[next]
+          arena[first] = other
+          arena[first + 1] = found
+          arena[next] = falsified
+          // The list is not `literal`'s own: `found` is not false.
+          try self.watches.add(found ^ 1, Watch { .clause = clause, .blocker = other })
+          items = self.watches.items.asMutSlice()
+          continue
+        }
+        kept += 1
+        if (value == FALSE) {
+          conflict = clause
+          for (i += 1; i < end; i++) {
+            items[kept] = items[i]
+            kept += 1
+          }
+          break
+        }
+        assign(values, causes, trail, &mut assigned, other, Cause { .level = level, .reason = clause })
+      }
+      self.watches.spans.asMutSlice()[literal].len = kept - span.start
+    }
+    self.propagations += @cast<u64>(at - self.propagated)
+    self.propagated = at
+    self.assigned = assigned
+    return .Ok(conflict)
+  }
+
+  // Marks a false literal of a clause that led to the conflict. Counts those of the last level in
+  // `open` and collects the others.
+  fn visit(self: &mut Self, literal: u32, open: &mut u32) -> Result<bool, AllocError> {
+    const variable = literal >> 1
+    const level = self.causes.asSlice()[variable].level
+    const seen = &mut self.seen.asMutSlice()[variable]
+    if (*seen != 0 || level == 0) { return .Ok(true) }
+    *seen = IMPLIED
+    try self.marked.push(variable)
+    self.order.bump(variable)
+    if (level == self.level()) {
+      *open += 1
+      return .Ok(true)
+    }
+    return self.learned.push(literal)
+  }
+
+  // Learns the clause of the first unique implication point from the violated clause, goes back to
+  // where it implies a literal, and assigns that.
+  fn learn(self: &mut Self, conflict: u32) -> Result<bool, AllocError> {
+    self.learned.clear()
+    self.marked.clear()
+    try self.learned.push(NONE)
+    var open = 0u32
+    var reason = conflict
+    var at = self.assigned
+    if ((conflict & BINARY) != 0) { try self.visit(self.conflictLiteral, &mut open) }
+    while (true) {
+      if ((reason & BINARY) != 0) { try self.visit(reason ^ BINARY, &mut open) }
+      else {
+        self.noteUse(reason)
+        const end = reason + HEADER + self.arena.asSlice()[reason]
+        // The implied literal is marked already.
+        for (var i = reason + HEADER; i < end; i++) {
+          const literal = self.arena.asSlice()[i]
+          try self.visit(literal, &mut open)
+        }
+      }
+      const trail = self.trail.asSlice()
+      const seen = self.seen.asSlice()
+      at -= 1
+      while (seen[trail[at] >> 1] == 0) { at -= 1 }
+      open -= 1
+      if (open == 0) { break }
+      reason = self.causes.asSlice()[trail[at] >> 1].reason
+    }
+    const first = self.trail.asSlice()[at] ^ 1
+    self.learned.asMutSlice()[0] = first
+    const lbd = try self.minimize()
+    var seen = self.seen.asMutSlice()
+    const marked = self.marked.asSlice()
+    for (var i = 0usize; i < marked.len; i++) { seen[marked[i]] = 0 }
+    self.order.decay()
+    self.recentLbd += (@cast<f64>(lbd) - self.recentLbd) / 32.0
+    // A plain average at first, so that the first clauses do not weigh too much.
+    const weight = self.conflicts < 4096 ? @cast<f64>(self.conflicts) : 4096.0
+    self.averageLbd += (@cast<f64>(lbd) - self.averageLbd) / weight
+
+    // The second literal to watch is one of the highest level among the others.
+    var literals = self.learned.asMutSlice()
+    if (literals.len == 1) {
+      self.backtrack(0)
+      self.imply(first, NONE)
+      return .Ok(true)
+    }
+    const causes = self.causes.asSlice()
+    var latest = 1usize
+    for (var i = 2usize; i < literals.len; i++) {
+      if (causes[literals[i] >> 1].level > causes[literals[latest] >> 1].level) { latest = i }
+    }
+    const second = literals[latest]
+    literals[latest] = literals[1]
+    literals[1] = second
+    const size = literals.len
+    const level = causes[second >> 1].level
+    self.backtrack(level)
+    if (size == 2) {
+      try addBinary(&mut self.implied, first, second)
+      self.imply(first, BINARY | second)
+      return .Ok(true)
+    }
+    const offset = self.arena.len()
+    if (offset + size + HEADER >= BINARY) { return .Err(.Overflow) }
+    const clause = @cast<u32>(offset)
+    try self.arena.push(@cast<u32>(size))
+    try self.arena.push(makeTag(lbd))
+    try self.arena.pushSlice(self.learned.asSlice())
+    try watch(&mut self.watches, clause, first, second)
+    self.imply(first, clause)
+    return .Ok(true)
+  }
+
+  // Keeps a learned clause that took part in a conflict from the next reductions, with its LBD if that
+  // is lower by now.
+  fn noteUse(self: &mut Self, clause: u32) {
+    var arena = self.arena.asMutSlice()
+    const tag = arena[clause + 1]
+    if (tag == 0 || tag >> LBD_SHIFT <= KEPT_LBD) { return }
+    const size = arena[clause]
+    const literals = arena[clause + HEADER..clause + HEADER + size]
+    const lbd = countLevels(literals, self.causes.asSlice(), self.stamps.asMutSlice(), &mut self.stamp)
+    arena[clause + 1] = makeTag(lbd < tag >> LBD_SHIFT ? lbd : tag >> LBD_SHIFT)
+  }
+
+  // Drops literals of the learned clause that the others imply. Gives the clause's LBD.
+  fn minimize(self: &mut Self) -> Result<u32, AllocError> {
+    const lbd = countLevels(self.learned.asSlice(), self.causes.asSlice(), self.stamps.asMutSlice(), &mut self.stamp)
+    var kept = 1usize
+    for (var i = 1usize; i < self.learned.len(); i++) {
+      const literal = self.learned.asSlice()[i]
+      if (try self.isImplied(literal)) { continue }
+      self.learned.asMutSlice()[kept] = literal
+      kept += 1
+    }
+    self.learned.truncate(kept)
+    return .Ok(lbd)
+  }
+
+  // Whether marked literals imply `literal`, which is marked too. Relies on the stamps of the levels in
+  // the learned clause: a literal of any other level leads to a decision that is not marked. Every variable
+  // on the way gets a mark for what was found, `IMPLIED` or `FREE`, so no other literal goes the same way
+  // again. With long clauses that would take longer than all else.
+  fn isImplied(self: &mut Self, literal: u32) -> Result<bool, AllocError> {
+    const causes = self.causes.asSlice()
+    if (causes[literal >> 1].reason == NONE) { return .Ok(false) }
+    const stamps = self.stamps.asSlice()
+    const arena = self.arena.asSlice()
+    var seen = self.seen.asMutSlice()
+    // The variables from `literal` to where the search is, each with how much of its reason is done.
+    self.path.clear()
+    try self.path.push([2]u32 { literal >> 1, 0 })
+    while (self.path.len() != 0) {
+      const last = self.path.len() - 1
+      const step = self.path.asSlice()[last]
+      const reason = causes[step[0]].reason
+      const isBinary = (reason & BINARY) != 0
+      const size: u32 = isBinary ? 1 : arena[reason]
+      var next = NONE
+      var isFree = false
+      var i = step[1]
+      while (i < size && next == NONE && !isFree) {
+        const variable = (isBinary ? reason ^ BINARY : arena[reason + HEADER + i]) >> 1
+        i += 1
+        const cause = causes[variable]
+        // The implied literal itself is in its reason, too.
+        if (variable == step[0] || seen[variable] == IMPLIED || cause.level == 0) { continue }
+        if (seen[variable] == FREE || cause.reason == NONE || stamps[cause.level] != self.stamp) { isFree = true }
+        else { next = variable }
+      }
+      if (isFree) {
+        // Nor is anything on the way here implied. `literal` keeps its mark.
+        for (var j = 1usize; j <= last; j++) {
+          const variable = self.path.asSlice()[j][0]
+          seen[variable] = FREE
+          try self.marked.push(variable)
+        }
+        return .Ok(false)
+      }
+      self.path.asMutSlice()[last][1] = i
+      if (next != NONE) {
+        try self.path.push([2]u32 { next, 0 })
+        continue
+      }
+      if (last != 0) {
+        seen[step[0]] = IMPLIED
+        try self.marked.push(step[0])
+      }
+      self.path.truncate(last)
+    }
+    return .Ok(true)
+  }
+
+  // Forgets the worse three quarters of the learned clauses that were not used lately, and what is
+  // satisfied for good, and moves the rest of the arena together. Reasons are not kept up to date, so
+  // this is only for level 0.
+  [[gnu::noinline]]
+  fn reduce(self: &mut Self) -> Result<bool, AllocError> {
+    self.reductions += 1
+    self.nextReduction = self.conflicts + FIRST_REDUCTION + REDUCTION_STEP * self.reductions
+    var arena = self.arena.asMutSlice()
+    self.candidates.clear()
+    for (var at = 0u32; at < arena.len; at += HEADER + arena[at]) {
+      const tag = arena[at + 1]
+      if (tag == 0 || tag >> LBD_SHIFT <= KEPT_LBD) { continue }
+      if ((tag & USED_MASK) != 0) {
+        arena[at + 1] = tag - (1u32 << USED_SHIFT)
+        continue
+      }
+      const size = arena[at] < 0xffff ? arena[at] : 0xffffu32
+      try self.candidates.push(@cast<u64>(tag >> LBD_SHIFT) << 48 | @cast<u64>(size) << 32 | @cast<u64>(at))
+    }
+    slice.sort<u64>(self.candidates.asMutSlice())
+    const candidates = self.candidates.asSlice()
+    for (var i = candidates.len / 4; i < candidates.len; i++) { arena[@cast<u32>(candidates[i]) + 1] = DEAD }
+
+    var spans = self.watches.spans.asMutSlice()
+    for (var i = 0u32; i < self.count * 2; i++) { spans[i].len = 0 }
+    const values = self.values.asSlice()
+    var end = 0u32
+    var next = 0u32
+    for (var at = 0u32; at < arena.len; at = next) {
+      const size = arena[at]
+      const tag = arena[at + 1]
+      next = at + HEADER + size
+      if (tag == DEAD) { continue }
+      var kept = 0u32
+      var isSatisfied = false
+      for (var i = at + HEADER; i < next; i++) {
+        const value = values[arena[i]]
+        if (value == TRUE) {
+          isSatisfied = true
+          break
+        }
+        if (value == FALSE) { continue }
+        arena[end + HEADER + kept] = arena[i]
+        kept += 1
+      }
+      if (isSatisfied) { continue }
+      // At least two are left, as all that follows was assigned.
+      const first = arena[end + HEADER]
+      const second = arena[end + HEADER + 1]
+      if (kept == 2) {
+        try addBinary(&mut self.implied, first, second)
+        continue
+      }
+      arena[end] = kept
+      arena[end + 1] = tag
+      try watch(&mut self.watches, end, first, second)
+      end += HEADER + kept
+    }
+    self.arena.truncate(end)
+    return .Ok(true)
+  }
+
+  /// Decides whether the clauses have a model in which all `assumptions` are true. Gives `Unknown` at the
+  /// first conflict after more than `budget` propagations. The solver stays usable after any verdict.
+  pub fn solve(self: &mut Self, assumptions: &[u32], budget: u64) -> Result<Verdict, AllocError> {
+    self.backtrack(0)
+    if (self.isRefuted) { return .Ok(.Unsat) }
+    // Every level assigns a variable or stands for an assumption.
+    const levels = self.room + assumptions.len + 1
+    if (self.stamps.len() < levels) { try self.stamps.pushRepeated(0u32, levels - self.stamps.len()) }
+    const start = self.propagations
+    self.nextRestart = self.conflicts + RESTART_GAP
+    while (true) {
+      const conflict = try self.propagate()
+      if (conflict != NONE) {
+        self.conflicts += 1
+        if (self.level() == 0) {
+          self.isRefuted = true
+          return .Ok(.Unsat)
+        }
+        if (self.propagations - start > budget) { return .Ok(.Unknown) }
+        try self.learn(conflict)
+        continue
+      }
+      if (self.conflicts >= self.nextReduction) {
+        // What holds at the start was propagated before the first decision.
+        self.backtrack(0)
+        try self.reduce()
+      } else if (self.conflicts >= self.nextRestart && self.recentLbd > self.averageLbd * RESTART_MARGIN) {
+        self.nextRestart = self.conflicts + RESTART_GAP
+        self.restart(@cast<u32>(assumptions.len))
+      }
+      var literal = NONE
+      while (literal == NONE && self.level() < assumptions.len) {
+        const assumption = assumptions[self.level()]
+        const value = self.values.asSlice()[assumption]
+        if (value == FALSE) { return .Ok(.Unsat) }
+        if (value == TRUE) { try self.levels.push(self.assigned) }
+        else { literal = assumption }
+      }
+      if (literal == NONE) {
+        if (self.assigned == self.count) { return .Ok(.Sat) }
+        const variable = self.nextVariable()
+        literal = variable * 2 + self.phases.asSlice()[variable]
+        self.decisions += 1
+      }
+      try self.levels.push(self.assigned)
+      self.imply(literal, NONE)
+    }
+  }
+
+  // Goes back to where the next decision differs from the one made before, at least to level `least`.
+  fn restart(self: &mut Self, least: u32) {
+    if (self.level() <= least || self.assigned == self.count) { return }
+    const next = self.nextVariable()
+    const activity = self.order.activity.asSlice()
+    const levels = self.levels.asSlice()
+    const trail = self.trail.asSlice()
+    var level = least
+    while (level < levels.len && activity[trail[levels[level]] >> 1] > activity[next]) { level += 1 }
+    self.backtrack(level)
+  }
+
+  // The most active variable that is unassigned. There must be one.
+  fn nextVariable(self: &mut Self) -> u32 {
+    while (true) {
+      const variable = self.order.heap.asSlice()[0].variable
+      if (self.values.asSlice()[variable * 2] == UNSET) { return variable }
+      self.order.removeFirst()
+    }
+  }
+}
+
+static if (Build.isTest) {
+  // A set of literals: the variables that must be true, and those that must be false.
+  struct Masks {
+    positive: u32,
+    negative: u32,
+  }
+
+  fn pick(random: &mut Generator, literals: &mut [u32], variables: u32) -> Masks {
+    var masks = Masks { .positive = 0, .negative = 0 }
+    for (var i = 0usize; i < literals.len; i++) {
+      const literal = @cast<u32>(random.nextU64() % (@cast<u64>(variables) * 2))
+      literals[i] = literal
+      if ((literal & 1) == 0) { masks.positive |= 1u32 << (literal >> 1) }
+      else { masks.negative |= 1u32 << (literal >> 1) }
+    }
+    return masks
+  }
+
+  fn isAll(masks: Masks, model: u32) -> bool {
+    return (masks.positive & ~model) == 0 && (masks.negative & model) == 0
+  }
+
+  fn satisfies(clauses: &[Masks], model: u32) -> bool {
+    for (var i = 0usize; i < clauses.len; i++) {
+      if ((clauses[i].positive & model) == 0 && (clauses[i].negative & ~model) == 0) { return false }
+    }
+    return true
+  }
+}
+
+// Random clauses over few variables, added in steps to a solver that is used again and again. Each
+// answer, with and without assumptions, must be that of trying all assignments.
+test "verify.sat: agrees with trying every assignment" {
+  const a = testAlloc()
+  var random = Generator.new(7)
+  var solver = Sat.new(a)
+  var clauses = Vec<Masks>.new(a)
+  var refuted = 0u32
+  for (var round = 0u32; round < 400; round++) {
+    const variables = 3 + round % 7
+    solver.reset()
+    clauses.clear()
+    for (var i = 0u32; i < variables; i++) { expectEqual(expectOk(solver.newVar()), i) }
+    for (var step = 0u32; step < 6; step++) {
+      for (var i = 0u32; i < variables; i++) {
+        var literals: [4]u32 = {}
+        const size = 1 + @cast<u32>(random.nextU64() % 16 + 5) / 6
+        const masks = pick(&mut random, literals[..size], variables)
+        expectOk(clauses.push(masks))
+        expectOk(solver.addClause(literals[..size]))
+      }
+      for (var question = 0u32; question < 3; question++) {
+        var assumptions: [4]u32 = {}
+        const assumed = pick(&mut random, assumptions[..question * 2], variables)
+        var hasModel = false
+        for (var model = 0u32; model < 1u32 << variables; model++) {
+          hasModel = hasModel || (isAll(assumed, model) && satisfies(clauses.asSlice(), model))
+        }
+        const verdict = expectOk(solver.solve(assumptions[..question * 2], ~0u64))
+        expectEqual(verdict, hasModel ? Verdict.Sat : Verdict.Unsat)
+        if (!hasModel) {
+          refuted += 1
+          continue
+        }
+        var model = 0u32
+        for (var i = 0u32; i < variables; i++) {
+          expectTrue(solver.value(i * 2) != solver.value(i * 2 + 1))
+          if (solver.value(i * 2)) { model |= 1u32 << i }
+        }
+        expectTrue(isAll(assumed, model) && satisfies(clauses.asSlice(), model))
+      }
+    }
+  }
+  expectTrue(refuted > 1000 && refuted < 6000)
+}
+
+// Seven pigeons do not fit in six holes unless one may stay out. The proof takes several reductions
+// of the learned clauses, and what is left of them must not rule out the other case.
+test "verify.sat: goes on after a long proof under an assumption" {
+  const a = testAlloc()
+  var solver = Sat.new(a)
+  const holes = 6u32
+  const stays = expectOk(solver.newVar()) * 2
+  for (var i = 0u32; i < (holes + 1) * holes; i++) { expectOk(solver.newVar()) }
+  for (var pigeon = 0u32; pigeon <= holes; pigeon++) {
+    var literals: [7]u32 = {}
+    for (var hole = 0u32; hole < holes; hole++) {
+      literals[hole] = 2 + (pigeon * holes + hole) * 2
+      for (var other = 0u32; other < pigeon; other++) {
+        const both: [2]u32 = { literals[hole] ^ 1, (2 + (other * holes + hole) * 2) ^ 1 }
+        expectOk(solver.addClause(both[..]))
+      }
+    }
+    literals[holes] = stays
+    expectOk(solver.addClause(literals[..pigeon == 0 ? holes + 1 : holes]))
+  }
+  const all: [1]u32 = { stays ^ 1 }
+  expectEqual(expectOk(solver.solve(all[..], 10)), Verdict.Unknown)
+  expectEqual(expectOk(solver.solve(all[..], ~0u64)), Verdict.Unsat)
+  expectTrue(solver.reductions > 0)
+  expectEqual(expectOk(solver.solve(all[..0], ~0u64)), Verdict.Sat)
+  expectTrue(solver.value(stays))
+  expectEqual(expectOk(solver.solve(all[..], ~0u64)), Verdict.Unsat)
+}
