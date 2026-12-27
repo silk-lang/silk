@@ -732,6 +732,34 @@ impl TypeAnswers {
   }
 }
 
+// A native call takes its arguments by value on each run. For blocks,
+// mutable scalar captures remain private to this local and are accessed
+// sequentially. Do not lend the environment through a result or an error.
+fn repeatableValue(body: &TypedBody, id: u32, types: &TypeArena) -> bool {
+  if (id == NO_EXPR) { return false }
+  var ex = body.typed.exprRef(id)
+  while (ex.kind == .EffectComb) {
+    const cb = body.typed.getEffectComb(ex.lhs)
+    if (cb.inlineSource != NO_EXPR) { return true }
+    // An inline handler uses fresh temporaries per invocation. The stored
+    // environment must also survive repeated calls, regardless of its size.
+    if (cb.handler == NO_EXPR) { return false }
+    const lam = body.typed.getLambda(cb.handler)
+    if (lam.envTy.isValid() && !types.isCopy(lam.envTy)) { return false }
+    ex = body.typed.exprRef(cb.srcExprId)
+  }
+  if (ex.kind != .EffectThunk) { return false }
+  const th = body.typed.getEffectThunk(ex.lhs)
+  if (th.kind == .FnCall) { return !th.envTy.isValid() || types.isCopy(th.envTy) }
+  if (th.captures.isEmpty()) { return true }
+  if (!types.isArithmetic(th.resTy) || (th.errTy.isValid() && !types.isArithmetic(th.errTy))) { return false }
+  const caps = th.captures.asSlice()
+  for (var k = 0usize; k < caps.len; k++) {
+    if (!types.isArithmetic(caps[k].outerTy) || !types.isCopy(caps[k].outerTy)) { return false }
+  }
+  return true
+}
+
 owned struct BodyCfgLowerer<'a, 'f> {
   alloc: AllocRef,
   answers: TypeAnswers,
@@ -758,6 +786,8 @@ owned struct BodyCfgLowerer<'a, 'f> {
   synthLocals: Vec<SynthLocalMap>,
   /// The roots of the locals that the expressions so far stored a loan in.
   overwritten: Vec<u32>,
+  /// Per-local proof of repeatable runs, computed only for a run of a local.
+  repeatable: Vec<bool>,
   /// The type that a `return` of this body gives.
   returnTy: TypeId,
   /// The body of a closure or an effect. It reaches the locals of `body` only as captures.
@@ -845,6 +875,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       .keptScopes = Vec<u32>.new(a),
       .synthLocals = Vec<SynthLocalMap>.new(a),
       .overwritten = Vec<u32>.new(a),
+      .repeatable = Vec<bool>.new(a),
       .returnTy = returnTy,
       .nested = nested,
       .frame = NO_DECL,
@@ -3030,7 +3061,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       EffectThunkKind.FnCall => {
         given = try self.lowerThunkArgs(th, &mut opsPlaces, &mut held, body, types)
         const inlineEff = try isInlineEffectEnv(self.alloc, th, types, &self.target)
-        hasEnv = self.strictUnsafe && th.argCount > 0 && !inlineEff
+        hasEnv = self.strictUnsafe && !th.localResult && th.envTy.isValid() && !inlineEff
       },
       EffectThunkKind.Block => {
         var caps = th.captures.asSlice()
@@ -3086,6 +3117,13 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
   ) -> Result<u32, AllocError> {
     var ex = body.typed.exprRef(exprId)
     var cb = body.typed.getEffectComb(ex.lhs)
+    if (cb.inlineSource != NO_EXPR || cb.localResult) {
+      var operands = Vec<u32>.new(self.alloc)
+      const given = try self.lowerHeapEffectExpr(exprId, body, types, &mut operands)
+      const dst = try self.typedTemp(ex.ty)
+      _ = try self.cfg.emitEffectPack(self.curBlock, dst, false, NO_PLACE, operands.asSlice(), given, ex.span)
+      return .Ok(dst)
+    }
     var srcP = try self.lowerExpr(cb.srcExprId, body, types)
     var argP: u32 = NO_PLACE
     if (cb.argExprId != NO_EXPR) {
@@ -3219,6 +3257,64 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     return .Ok(true)
   }
 
+  // An effect type is still affine at function boundaries. Only a local
+  // with a known initializer and exclusively direct runs can use this proof.
+  // Rebinding it, borrowing the slot or passing it elsewhere loses the proof.
+  fn findRepeatable(self: &mut Self, body: &TypedBody, types: &TypeArena) -> Result<bool, AllocError> {
+    const unit = &body.typed
+    const locals = body.localDecls.asSlice()
+    try self.repeatable.reserve(locals.len)
+    var uses = try Vec<usize>.withCapacity(self.alloc, locals.len)
+    for (var i = 0usize; i < locals.len; i++) { try uses.push(0usize) }
+    const exprs = unit.exprs.asSlice()
+    for (var i = 0usize; i < exprs.len; i++) {
+      const ex = &exprs[i]
+      if (ex.kind == .DeclRef && ex.declScopeDepth > 0 && ex.declId < locals.len) {
+        uses.asMutSlice()[ex.declId]++
+      }
+    }
+    const runs = unit.effectRuns.asSlice()
+    for (var i = 0usize; i < runs.len; i++) {
+      const arg = unit.exprRef(runs[i].operandId)
+      if (arg.kind == .DeclRef && arg.declScopeDepth > 0 && arg.declId < locals.len && *uses.at(arg.declId) > 0) {
+        uses.asMutSlice()[arg.declId]--
+      }
+    }
+    for (var i = 0usize; i < locals.len; i++) {
+      const local = &locals[i]
+      const candidate = *uses.at(i) == 0 && local.initId != NO_INIT && !local.isStaticLocal
+        && isEffectValType(types, local.ty) && repeatableValue(body, unit.initValue(local.initId), types)
+      try self.repeatable.push(candidate)
+    }
+    // Captures are represented by CaptureRef rather than by DeclRef.
+    for (var i = 0usize; i < unit.lambdas.len(); i++) {
+      self.excludeCaptured(unit.lambdas.at(i).captures.asSlice())
+    }
+    for (var i = 0usize; i < unit.effectThunks.len(); i++) {
+      self.excludeCaptured(unit.effectThunks.at(i).captures.asSlice())
+    }
+    return .Ok(true)
+  }
+
+  fn excludeCaptured(self: &mut Self, caps: &[LambdaCapture]) {
+    for (var i = 0usize; i < caps.len; i++) {
+      const id = caps[i].outerDeclId
+      if (id < self.repeatable.len()) { self.repeatable.asMutSlice()[id] = false }
+    }
+  }
+
+  fn runOperand(self: &mut Self, id: u32, body: &TypedBody, types: &TypeArena) -> Result<u32, AllocError> {
+    const ex = body.typed.exprRef(id)
+    if (!self.nested && ex.kind == .DeclRef && ex.declScopeDepth > 0 && ex.declId < body.localDecls.len()) {
+      if (self.repeatable.isEmpty()) { _ = try self.findRepeatable(body, types) }
+      if (*self.repeatable.at(ex.declId)) {
+        _ = try self.cfg.emitRead(self.curBlock, ex.declId, ex.span)
+        return .Ok(ex.declId)
+      }
+    }
+    return self.lowerExpr(id, body, types)
+  }
+
   fn lowerExprEffectRun(
     self: &mut Self,
     exprId: u32,
@@ -3245,7 +3341,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
         ai = ai + 1
       }
     } else {
-      try argPlaces.push(try self.lowerExpr(er.operandId, body, types))
+      try argPlaces.push(try self.runOperand(er.operandId, body, types))
     }
     // The services follow the arguments.
     for (var si: u32 = 0; si < er.svcArgCount; si++) {
