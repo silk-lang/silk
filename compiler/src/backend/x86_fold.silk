@@ -1,0 +1,267 @@
+//! One copy of the x86-64 functions and constants that a program has several times: each unit that needs an
+//! instance of a generic function or frees a value brings its own.
+//!
+//! # When to use
+//! [`foldEqual`] on a [`FragmentTable`] from which nothing else is taken, for a program without debug information.
+import backend.x86_object as x86_object
+import backend.x86_object { RelocationKind }
+import backend.x86_view { FragmentTable, NO_NAME, ViewFunction, ViewObject, isUnitName }
+import semantic.intern_index { InternIndex, NO_ENTRY, combineHash }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU64Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text as text
+test import backend.x86_object { Fragment }
+test import std.collections.bytes { ByteBuf }
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+// `__silk_u_`, sixteen digits for the unit and `_`.
+const UNIT_PREFIX: usize = 26
+
+// The name without the unit that it belongs to, or nothing for a name that is not one of those.
+fn instanceName<'a>(name: &'a [u8]) -> &'a [u8] {
+  return text.startsWith(name, "__silk_u_") && name.len > UNIT_PREFIX ? name[UNIT_PREFIX..] : ""
+}
+
+// Whether two names are of the same function or constant, as two units made it. Such copies are one for the program,
+// and nothing may tell by an address that they were two.
+fn isSameInstance(left: &[u8], right: &[u8]) -> bool {
+  const name = instanceName(left)
+  return name.len > 0 && text.eq(name, instanceName(right))
+}
+
+// Whether the instruction in front of the place `at` that a relocation fills in calls or jumps. In any other one the
+// place follows a byte below 0x40, which says that it is an address.
+fn isCall(code: &[u8], at: usize) -> bool {
+  if (at == 0) { return false }
+  const last = code[at - 1]
+  return last == 0xE8 || last == 0xE9 || (at > 1 && code[at - 2] == 0x0F && (last & 0xF0) == 0x80)
+}
+
+fn hashText(start: u64, bytes: &[u8]) -> u64 { return combineHash(InternIndex.hashBytes(start, bytes), @cast<u64>(bytes.len)) }
+
+fn sameFunction(table: &FragmentTable, left: &ViewFunction, right: &ViewFunction) -> bool {
+  if (!text.eq(left.code, right.code) || !text.eq(left.relocs, right.relocs) || !text.eq(left.rodata, right.rodata)
+    || left.uses.count != right.uses.count || left.jumps.count != right.jumps.count || left.align64 != right.align64) { return false }
+  const one = left.unwind
+  const other = right.unwind
+  if (one.hasFramePointer != other.hasFramePointer || one.pushRbpEnd != other.pushRbpEnd || one.movRbpEnd != other.movRbpEnd
+    || one.savedCalleeMask != other.savedCalleeMask || one.savesEnd != other.savesEnd
+    || one.framelessCfaOffset != other.framelessCfaOffset || one.subRspEnd != other.subRspEnd) { return false }
+  const jumps = table.jumps.asSlice()
+  for (var i: u32 = 0; i < left.jumps.count; i++) {
+    const a = jumps[left.jumps.start + i]
+    const b = jumps[right.jumps.start + i]
+    if (a.rodataOffset != b.rodataOffset || a.tableOffset != b.tableOffset || a.targetCodeOffset != b.targetCodeOffset) { return false }
+  }
+  const uses = table.uses.asSlice()
+  for (var i: u32 = 0; i < left.uses.count; i++) {
+    const a = uses[left.uses.start + i]
+    const b = uses[right.uses.start + i]
+    if (a != b && !(a == left.symbol && b == right.symbol)) { return false }
+  }
+  return true
+}
+
+fn sameObject(table: &FragmentTable, left: &ViewObject, right: &ViewObject) -> bool {
+  if (left.alignment != right.alignment || left.pointers.count != right.pointers.count || !text.eq(left.image, right.image)) { return false }
+  const pointers = table.pointers.asSlice()
+  for (var i: u32 = 0; i < left.pointers.count; i++) {
+    const a = &pointers[left.pointers.start + i]
+    const b = &pointers[right.pointers.start + i]
+    if (a.offset != b.offset || a.addend != b.addend || a.name != b.name) { return false }
+  }
+  return true
+}
+
+// A constant that only its unit knows. What C calls one has an address of its own.
+fn isFoldable(table: &FragmentTable, o: &ViewObject) -> bool {
+  return !o.dropped && !o.root && o.readonly && !o.framed && !o.local && !o.seen && !o.initializer && !o.common
+    && instanceName(table.names.asSlice()[o.symbol]).len > 0
+}
+
+/// Keeps one of each group of functions that do the same and of constants with the same bytes, and lets everything
+/// refer to that. What only calls refer to can stand for any other, as a call cannot tell which one it reached. A
+/// function whose address something takes, and a constant, only goes for the same instance from another unit. With
+/// `keepShared`, everything stays that other units than its own can know.
+pub fn foldEqual(a: AllocRef, table: &mut FragmentTable, keepShared: bool) -> Result<bool, AllocError> {
+  const names = table.names.asSlice()
+  const functionCount = table.functions.len()
+  const objectCount = table.objects.len()
+  // The names of the functions that something takes the address of.
+  var addressed = try Vec<bool>.zeroed(a, names.len)
+  const isAddressed = addressed.asMutSlice()
+  // The functions that must stay.
+  var staying = try Vec<bool>.zeroed(a, functionCount)
+  const stays = staying.asMutSlice()
+  // What is out of the link, the functions and after them the objects.
+  var left = try Vec<bool>.zeroed(a, functionCount + objectCount)
+  const isGone = left.asMutSlice()
+  // For each of them a hash of all but the names that it refers to.
+  var hashes = try Vec<u64>.zeroed(a, functionCount + objectCount)
+  const fixed = hashes.asMutSlice()
+  {
+    const functions = table.functions.asSlice()
+    const objects = table.objects.asSlice()
+    const pointers = table.pointers.asSlice()
+    var defined = try Vec<bool>.zeroed(a, names.len)
+    const isDefined = defined.asMutSlice()
+    for (var i: usize = 0; i < functionCount; i++) {
+      const f = &functions[i]
+      // The link takes the first of several.
+      isGone[i] = f.dropped || isDefined[f.symbol]
+      if (isGone[i]) { continue }
+      isDefined[f.symbol] = true
+      stays[i] = f.root || (f.exported != NO_NAME && f.exported != f.symbol) || table.isWeakFunction(f.symbol)
+      || (keepShared && !isUnitName(names[f.symbol]))
+      if (stays[i]) { isAddressed[f.symbol] = true }
+      for (var r: usize = 0; r < @cast<usize>(f.relocCount); r++) {
+        const reloc = x86_object.relocationAt(f.relocs, @cast<usize>(f.relocCount), r)
+        const target = table.targetOf(f, &reloc)
+        if (target != NO_NAME && !(reloc.kind == RelocationKind.Plt32 && isCall(f.code, reloc.offset))) { isAddressed[target] = true }
+      }
+      fixed[i] = hashText(hashText(hashText(@cast<u64>(f.uses.count), f.code), f.relocs), f.rodata)
+    }
+    for (var i: usize = 0; i < objectCount; i++) {
+      const o = &objects[i]
+      isGone[functionCount + i] = o.dropped
+      if (o.dropped) { continue }
+      for (var p = o.pointers.start; p < o.pointers.start + o.pointers.count; p++) {
+        if (pointers[p].name != NO_NAME) { isAddressed[pointers[p].name] = true }
+      }
+      fixed[functionCount + i] = hashText(@cast<u64>(o.pointers.count) + 1, o.image)
+    }
+  }
+  // Those that have the same hash as another one, whose names matter then.
+  var candidates = Vec<u32>.new(a)
+  {
+    var index = try InternIndex.withCapacity(a, functionCount + objectCount)
+    var seen = try Vec<bool>.zeroed(a, functionCount + objectCount)
+    var owners = try Vec<u32>.withCapacity(a, functionCount + objectCount)
+    for (var i: usize = 0; i < functionCount + objectCount; i++) {
+      if (isGone[i]) { continue }
+      const at = index.first(fixed[i])
+      if (at == NO_ENTRY) {
+        _ = try index.record(fixed[i])
+        try owners.push(@cast<u32>(i))
+        continue
+      }
+      seen.asMutSlice()[i] = true
+      seen.asMutSlice()[owners.asSlice()[at]] = true
+    }
+    for (var i: usize = 0; i < functionCount + objectCount; i++) { if (seen.asSlice()[i]) { try candidates.push(@cast<u32>(i)) } }
+  }
+  const listed = candidates.asSlice()
+  // What each name stands for now.
+  var stand = try Vec<u32>.withCapacity(a, names.len)
+  for (var i: usize = 0; i < names.len; i++) { try stand.push(@cast<u32>(i)) }
+  const standIn = stand.asMutSlice()
+  // Two functions that call copies of one function are equal once those are one.
+  for (var changed = true; changed;) {
+    changed = false
+    const functions = table.functions.asSlice()
+    const objects = table.objects.asSlice()
+    const uses = table.uses.asSlice()
+    var index = InternIndex.new(a)
+    var firsts = Vec<u32>.new(a)
+    // Those with an address come first, since they stay where others can go.
+    for (var pass = 0; pass < 2; pass++) {
+      for (var c: usize = 0; c < listed.len && @cast<usize>(listed[c]) < functionCount; c++) {
+        const i = @cast<usize>(listed[c])
+        const f = &functions[i]
+        if (isGone[i] || isAddressed[f.symbol] != (pass == 0)) { continue }
+        var hash = fixed[i]
+        for (var u = f.uses.start; u < f.uses.start + f.uses.count; u++) {
+          hash = combineHash(hash, uses[u] == f.symbol ? 0 : @cast<u64>(uses[u]) + 1)
+        }
+        var at = stays[i] ? NO_ENTRY : index.first(hash)
+        while (at != NO_ENTRY) {
+          const other = &functions[firsts.asSlice()[at]]
+          if ((pass == 1 || isSameInstance(names[f.symbol], names[other.symbol])) && sameFunction(table, f, other)) { break }
+          at = index.after(at)
+        }
+        if (at == NO_ENTRY) {
+          _ = try index.record(hash)
+          try firsts.push(@cast<u32>(i))
+          continue
+        }
+        standIn[f.symbol] = functions[firsts.asSlice()[at]].symbol
+        isGone[i] = true
+        changed = true
+      }
+    }
+    index = InternIndex.new(a)
+    firsts.clear()
+    for (var c: usize = 0; c < listed.len; c++) {
+      if (@cast<usize>(listed[c]) < functionCount) { continue }
+      const i = @cast<usize>(listed[c]) - functionCount
+      const o = &objects[i]
+      if (isGone[functionCount + i] || !isFoldable(table, o)) { continue }
+      var hash = fixed[functionCount + i]
+      for (var p = o.pointers.start; p < o.pointers.start + o.pointers.count; p++) {
+        hash = combineHash(hash, @cast<u64>(table.pointers.at(p).name))
+      }
+      var at = index.first(hash)
+      while (at != NO_ENTRY) {
+        const other = &objects[firsts.asSlice()[at]]
+        if (isSameInstance(names[o.symbol], names[other.symbol]) && sameObject(table, o, other)) { break }
+        at = index.after(at)
+      }
+      if (at == NO_ENTRY) {
+        _ = try index.record(hash)
+        try firsts.push(@cast<u32>(i))
+        continue
+      }
+      standIn[o.symbol] = objects[firsts.asSlice()[at]].symbol
+      isGone[functionCount + i] = true
+      changed = true
+    }
+    const allUses = table.uses.asMutSlice()
+    for (var u: usize = 0; u < allUses.len; u++) { if (allUses[u] != NO_NAME) { allUses[u] = standIn[allUses[u]] } }
+    const pointers = table.pointers.asMutSlice()
+    for (var p: usize = 0; p < pointers.len; p++) {
+      if (pointers[p].name != NO_NAME) { pointers[p].name = standIn[pointers[p].name] }
+    }
+  }
+  const functions = table.functions.asMutSlice()
+  for (var i: usize = 0; i < functionCount; i++) { functions[i].dropped = isGone[i] }
+  const objects = table.objects.asMutSlice()
+  for (var i: usize = 0; i < objectCount; i++) { objects[i].dropped = isGone[functionCount + i] }
+  return .Ok(true)
+}
+
+test "backend.x86_fold keeps apart what an address tells apart" {
+  const a = testAlloc()
+  var fragment = Fragment.new(a)
+  // Each function jumps to the name after it. The addresses of the last three are in a table.
+  const jumps: [8][2]str = {
+    { "main", "__silk_u_0123456789abcdef_one" },
+    { "__silk_u_0123456789abcdef_one", "__silk_u_0123456789abcdef_leaf" },
+    { "__silk_u_fedcba9876543210_two", "__silk_u_fedcba9876543210_end" },
+    { "__silk_u_0123456789abcdef_leaf", "puts" },
+    { "__silk_u_fedcba9876543210_end", "puts" },
+    { "__silk_u_0123456789abcdef_drop", "exit" },
+    { "__silk_u_fedcba9876543210_drop", "exit" },
+    { "__silk_u_fedcba9876543210_other", "exit" },
+  }
+  var pointers = Vec<x86_object.Pointer>.new(a)
+  for (var i: usize = 0; i < 8; i++) {
+    _ = expectOk(fragment.functions.push(expectOk(x86_object.jumpThunk(a, jumps[i][0], jumps[i][1]))))
+    fragment.functions.asMutSlice()[i].exported.clear()
+    if (i < 5) { continue }
+    const name = expectOk(ByteBuf.fromStr(a, jumps[i][0]))
+    _ = expectOk(pointers.push(x86_object.Pointer { .offset = (i - 5) * 8, .symbol = name, .addend = 0, .size = 8 }))
+  }
+  _ = expectOk(fragment.objects.push(x86_object.Object {
+    .symbol = expectOk(ByteBuf.fromStr(a, "silk_table")), .alignment = 8, .image = expectOk(ByteBuf.fromStr(a, "123456781234567812345678")),
+    .pointers = pointers,
+  }))
+  var table = FragmentTable.new(a)
+  expectTrue(expectOk(table.addFragment(&fragment)))
+  expectTrue(expectOk(foldEqual(a, &mut table, false)))
+  // `two` equals `one` once their leaves are one.
+  const stays: [8]bool = { true, true, false, true, false, true, false, true }
+  for (var i: usize = 0; i < 8; i++) { expectEqual<bool>(table.functions.at(i).dropped, !stays[i]) }
+  expectEqual(table.pointers.at(1).name, table.pointers.at(0).name)
+}
