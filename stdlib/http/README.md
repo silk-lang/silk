@@ -170,12 +170,37 @@ fn serve(a: SyncAllocRef, stop: &Stop) -> bool {
 - **A handler must not block.** It holds up every other connection of its thread, so leave slow work to other threads and [reply later](#reply-later). Connections with something to do are served in the order of arrival. Each gets about 10 ms at most and then goes behind the others, however much it asks for. A handler that has begun is never interrupted. New connections wait in a queue of their own until the head of their first request is there, which with TLS includes the handshake. While both queues have entries, each gets half of the time, or new connections three quarters if they have waited longer. A flood of new connections therefore cannot hold up established ones for long, nor the other way round. A handler that takes longer than 50 ms counts as 50 ms in this, so the others do not wait for as long once more.
 - `request` borrows from the buffers of the server. Copy anything that must outlive the call. The compiler does not catch a borrowed `str` that is stored in the handler.
 - Send exactly one reply, or defer it. A handler that returns without either causes status 500 and, except over HTTP/2, the end of the connection. Names and values of fields are validated before anything is sent. The server reserves the framing and connection fields. For HEAD supply what you would send for GET. The server writes its length and omits the body. It adds Content-Length and, unless `options.date` is false or you supply one, Date.
-- `send` accepts any borrowed body and copies what the socket does not take at once. `sendStatic` and `sendShared` never copy a long body. `sendOwned` takes over a buffer. `body()` returns a reusable buffer to write into, which `sendBody` sends.
+- `send` accepts any borrowed body and copies what the socket does not take at once. `sendStatic` and `sendShared` never copy a long body. `sendOwned` takes over a buffer. `body()` returns a reusable buffer to write into, which `sendBody` sends. For a part of a file see [Send files](#send-files).
 - To stop, call `request()` on the `Stop` from any thread. The server takes the connections that already wait in its listeners, as far as `maxConnections` allows, and closes the listeners. If new ones keep arriving, it stops taking them after half of `options.stopMs`. It tells HTTP/2 clients that it accepts no more requests, answers the requests that have begun and returns within `options.stopMs`, plus the time that a running handler takes. What a slow client has not read by then can be lost.
 
 `Options.defaults()` allows 1 MiB per request body, 100 fields, 65,536 connections per thread and any number of requests per connection. `headMs` bounds the time for a whole request head, `idleMs` the pause between requests. `bodyMs` and `writeMs` apply to each 16 KiB, so a slow peer survives only if it makes progress. Input that has arrived by its deadline counts even if the server was too busy to read it. While a peer does not read its responses the server reads no more of its requests. Without a free descriptor the server pauses accepting until a connection closes or 100 ms have passed.
 
 A request is validated and complete when the handler sees it. The head may take 32 KiB. The server answers a rejected request with 400, 413, 417 or 431 and closes the connection. It handles `Expect: 100-continue` by itself, after it has checked the fields and the announced length.
+
+### Send files
+
+`part` of `std.http.serve_file` turns a range of an open file into a body, for example for a request with `Range`.
+
+```silk
+import std.http.serve { Handler, Header, HttpError, Request, Response }
+import std.http.serve_file { part }
+import std.fs.reading { File }
+import std.sync.arc { Arc }
+
+owned struct Download { file: Arc<File>, size: u64 }
+
+impl Handler for Download {
+  fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
+    var fields: [1]Header = { { "Content-Type", "application/octet-stream" } }
+    return response.reply(200, "OK", fields[..], .Held(try part(&self.file, 0, self.size)))
+  }
+}
+```
+
+- Open a file once with `File.open` and share it. The reply keeps it open until the last byte is sent. `Deferred.reply` takes a part as well, without `.Held`.
+- Over plain HTTP/1.1 on Linux the system sends the file without a copy in memory. Otherwise the server reads at most 80 KiB at a time.
+- The length comes from the range and not from the file. If the file has become shorter, the connection ends before the body is complete. Over HTTP/2 only the stream is reset. The client therefore never takes the rest for the whole. Replace a file by renaming a new one over it, so that open ones stay as they are. A change in place can still show in bytes that are on their way.
+- What is not in the page cache has to come from the disk while the other connections of the thread wait, at most as much as the socket has room for. Opening a file can take as long. For slow disks open and send small files in another thread, see below.
 
 ### Reply later
 
@@ -212,7 +237,7 @@ impl Handler for Lookup {
 ```
 
 - Copy what the answer needs from the request before the handler returns.
-- `send`, `sendStatic`, `sendOwned`, `sendShared` and `close` work as in `Response`. `send` copies the whole body. The server's thread frees the buffers it gets, so their allocator must be safe for that. After an error other than `IoFailed` you can send another reply.
+- `send`, `sendStatic`, `sendOwned`, `sendShared`, `reply` and `close` work as in `Response`. `send` copies the whole body. The server's thread frees the buffers it gets, so their allocator must be safe for that. After an error other than `IoFailed` you can send another reply.
 - Dropping a `Deferred` without a reply sends status 500 and closes the connection, except over HTTP/2. No job can therefore leave a client waiting by mistake.
 - The server sets no deadline for the reply. Bound the jobs that wait, for example with status 503 from the handler when there are too many. That does not bound the memory of finished replies, see [HTTP/2 on the server](#http2-on-the-server).
 - `gone()` tells that nobody seems to wait any more: the client has closed its side of the connection or cancelled the HTTP/2 request, or the server has stopped. Check it before expensive work. Where the server uses poll, as on macOS and Windows, it learns of a closed HTTP/1.1 connection only when the connection fails. A client may also close its side and still read, so the server sends the reply in any case.
