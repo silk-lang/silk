@@ -1,0 +1,595 @@
+//! Lowering of `@simd` to operations on whole vectors (`lang.lower_ssa.simd`). `lang.simd` says what each
+//! operation does.
+//!
+//! # Details
+//!
+//! LLVM, and WebAssembly without `simd128`, whose code generator works lane by lane, get each operation in
+//! the vector operations of `SsaFunction`, of any shape: LLVM knows most of the instructions by those
+//! patterns, and the rest get `ArchOperation`s that it lowers to its own names for them.
+//!
+//! The direct backends keep vectors of 16 bytes in registers. They get vectors of 32 bytes in halves, and
+//! the instructions as `ArchOperation`s.
+import backend.ssa_function { ArchOperation, Binary, Cast, Extreme, Kind, Predicate, Reduction, none }
+import backend.x86_frame { featSse41, featSsse3 }
+import lang.lower_ssa.state { SsaLowerer }
+import lang.parser { DeclSession }
+import lang.simd {
+  Lanes,
+  SIMD_ADD,
+  SIMD_AND,
+  SIMD_ANY,
+  SIMD_ASHR,
+  SIMD_AVERAGE,
+  SIMD_CAST,
+  SIMD_COPY,
+  SIMD_EQUAL,
+  SIMD_FDIV,
+  SIMD_FLESS,
+  SIMD_FLESS_OR_EQUAL,
+  SIMD_FLOAT_TO_INT,
+  SIMD_FMAX,
+  SIMD_FMIN,
+  SIMD_INTERLEAVE_HIGH,
+  SIMD_INTERLEAVE_LOW,
+  SIMD_INT_TO_FLOAT,
+  SIMD_LOOKUP,
+  SIMD_LSHR,
+  SIMD_MUL,
+  SIMD_MUL_ADD_PAIRS,
+  SIMD_NARROW,
+  SIMD_NARROW_SIGNED,
+  SIMD_NARROW_UNSIGNED,
+  SIMD_OR,
+  SIMD_SABS_DIFF,
+  SIMD_SADD_SATURATE,
+  SIMD_SELECT,
+  SIMD_SEXT,
+  SIMD_SGREATER,
+  SIMD_SHL,
+  SIMD_SHUFFLE,
+  SIMD_SMAX,
+  SIMD_SMIN,
+  SIMD_SMUL_HIGH,
+  SIMD_SMUL_HIGH_ROUND,
+  SIMD_SPLAT,
+  SIMD_SSUB_SATURATE,
+  SIMD_SUB,
+  SIMD_SUM_ABS_DIFF,
+  SIMD_TRUNC,
+  SIMD_UABS_DIFF,
+  SIMD_UADD_SATURATE,
+  SIMD_UGREATER,
+  SIMD_UMAX,
+  SIMD_UMIN,
+  SIMD_USUB_SATURATE,
+  SIMD_WIDEN_HIGH,
+  SIMD_WIDEN_HIGH_SIGNED,
+  SIMD_WIDEN_LOW_SIGNED,
+  SIMD_XOR,
+  SIMD_ZEXT,
+  lanesOf,
+}
+import lang.type { TypeId }
+import semantic.target { Id }
+import std.mem.layout { AllocError }
+
+/// The processor's vector instructions.
+enum Unit {
+  /// None, or not known.
+  Any,
+  X86,
+  Neon,
+  Wasm,
+}
+
+fn unitOf(ctx: &SsaLowerer) -> Unit {
+  return match ctx.target.id() {
+    Id.X8664UnknownLinuxGnu | Id.X8664AppleDarwin | Id.X8664PcWindowsMsvc => Unit.X86,
+    Id.Aarch64AppleDarwin | Id.Aarch64UnknownLinuxGnu => Unit.Neon,
+    _ => ctx.machine.hasWasmSimd ? Unit.Wasm : Unit.Any,
+  }
+}
+
+/// Whether vectors are taken in registers of 16 bytes, and instructions by their names.
+fn inRegisters(ctx: &SsaLowerer) -> bool { return ctx.machine.isDirect && unitOf(ctx) != Unit.Any }
+
+fn has(ctx: &SsaLowerer, feature: u64) -> bool { return (ctx.machine.features & feature) != 0 }
+
+fn laneKind(lanes: &Lanes) -> Kind { return lanes.isFloat ? Kind.floating(lanes.bits) : Kind.integer(lanes.bits) }
+
+/// Integers of `bits` in a vector of the size of `like`.
+fn relaned(like: Kind, bits: usize) -> Kind { return Kind.vector(Kind.integer(bits), like.count() * like.bits / bits) }
+
+fn pair(ctx: &mut SsaLowerer, op: ArchOperation, a: u64, b: u64, result: Kind) -> Result<u64, AllocError> {
+  var operands: [2]u64 = { a, b }
+  return ctx.f.archIntrinsic(op, 0, operands[..], result)
+}
+
+fn shifted(ctx: &mut SsaLowerer, op: Binary, value: u64, by: u64) -> Result<u64, AllocError> {
+  const count = try ctx.f.constant(ctx.f.kindOf(value), by)
+  return ctx.f.binary(op, value, count)
+}
+
+/// The lanes of `a` and `b` in turn, from lane `first` on.
+fn interleave(ctx: &mut SsaLowerer, a: u64, b: u64, first: usize) -> Result<u64, AllocError> {
+  const n = ctx.f.kindOf(a).count()
+  var picks: [32]u64 = {}
+  for (var i: usize = 0; i < n; i++) { picks[i] = @cast<u64>(first + i / 2 + (i % 2) * n) }
+  return ctx.f.shuffle(a, b, picks[..n])
+}
+
+/// The lanes of `a` and then of `b`.
+fn joined(ctx: &mut SsaLowerer, a: u64, b: u64) -> Result<u64, AllocError> {
+  const n = 2 * ctx.f.kindOf(a).count()
+  var picks: [64]u64 = {}
+  for (var i: usize = 0; i < n; i++) { picks[i] = @cast<u64>(i) }
+  return ctx.f.shuffle(a, b, picks[..n])
+}
+
+/// The operands' mask where `greater ? a > b : a == b`, integers as signed ones.
+fn integerMask(ctx: &mut SsaLowerer, greater: bool, a: u64, b: u64) -> Result<u64, AllocError> {
+  const kind = ctx.f.kindOf(a)
+  const unit = unitOf(ctx)
+  if (!inRegisters(ctx) || unit == Unit.Wasm) {
+    const flags = try ctx.f.compare(greater ? Predicate.Sgt : Predicate.Eq, a, b)
+    return ctx.f.cast(Cast.SExt, flags, kind)
+  }
+  if (kind.bits < 64 || unit == Unit.Neon) {
+    return pair(ctx, greater ? ArchOperation.GreaterMask : ArchOperation.EqualMask, a, b, kind)
+  }
+  // SSE2 compares 32 bits: the high halves decide, and the low ones, without sign, when those are equal.
+  const words = Kind.vector(Kind.integer(32), 4)
+  var x = try ctx.f.cast(Cast.Bitcast, a, words)
+  var y = try ctx.f.cast(Cast.Bitcast, b, words)
+  var high: [4]u64 = { 1, 1, 3, 3 }
+  var low: [4]u64 = { 0, 0, 2, 2 }
+  const equal = try pair(ctx, ArchOperation.EqualMask, x, y, words)
+  const highEqual = try ctx.f.shuffle(equal, equal, high[..])
+  if (!greater) {
+    const lowEqual = try ctx.f.shuffle(equal, equal, low[..])
+    const both = try ctx.f.binary(Binary.And, highEqual, lowEqual)
+    return ctx.f.cast(Cast.Bitcast, both, kind)
+  }
+  const lowSigns = try ctx.f.constant(kind, 0x80000000)
+  const bias = try ctx.f.cast(Cast.Bitcast, lowSigns, words)
+  x = try ctx.f.binary(Binary.Xor, x, bias)
+  y = try ctx.f.binary(Binary.Xor, y, bias)
+  const more = try pair(ctx, ArchOperation.GreaterMask, x, y, words)
+  const highMore = try ctx.f.shuffle(more, more, high[..])
+  const lowMore = try ctx.f.shuffle(more, more, low[..])
+  const decided = try ctx.f.binary(Binary.And, highEqual, lowMore)
+  const all = try ctx.f.binary(Binary.Or, highMore, decided)
+  return ctx.f.cast(Cast.Bitcast, all, kind)
+}
+
+fn floatMask(ctx: &mut SsaLowerer, op: u64, a: u64, b: u64, result: Kind) -> Result<u64, AllocError> {
+  if (!inRegisters(ctx) || unitOf(ctx) == Unit.Wasm) {
+    const predicate = op == SIMD_EQUAL ? Predicate.Oeq : op == SIMD_FLESS ? Predicate.Olt : Predicate.Ole
+    const flags = try ctx.f.compare(predicate, a, b)
+    return ctx.f.cast(Cast.SExt, flags, result)
+  }
+  if (op == SIMD_EQUAL) { return pair(ctx, ArchOperation.EqualMask, a, b, result) }
+  return pair(ctx, op == SIMD_FLESS ? ArchOperation.GreaterMask : ArchOperation.GreaterEqualMask, b, a, result)
+}
+
+/// The products of the halfwords of `a` and `b`, in lanes of 32 bits.
+fn products(ctx: &mut SsaLowerer, isSigned: bool, a: u64, b: u64) -> Result<u64, AllocError> {
+  const wide = Kind.vector(Kind.integer(32), ctx.f.kindOf(a).count())
+  const x = try ctx.f.cast(isSigned ? Cast.SExt : Cast.ZExt, a, wide)
+  const y = try ctx.f.cast(isSigned ? Cast.SExt : Cast.ZExt, b, wide)
+  return ctx.f.binary(Binary.Mul, x, y)
+}
+
+fn highMultiply(ctx: &mut SsaLowerer, op: u64, a: u64, b: u64) -> Result<u64, AllocError> {
+  const kind = ctx.f.kindOf(a)
+  const direct = inRegisters(ctx)
+  if (op != SIMD_SMUL_HIGH_ROUND) {
+    if (direct) {
+      return pair(ctx, op == SIMD_SMUL_HIGH ? ArchOperation.MultiplyHighSigned : ArchOperation.MultiplyHighUnsigned, a, b, kind)
+    }
+    const exact = try products(ctx, op == SIMD_SMUL_HIGH, a, b)
+    const high = try shifted(ctx, Binary.LShr, exact, 16)
+    return ctx.f.cast(Cast.Trunc, high, kind)
+  }
+  const unit = unitOf(ctx)
+  if (direct && unit != Unit.X86) { return pair(ctx, ArchOperation.MultiplyHighRounded, a, b, kind) }
+  if (unit != Unit.X86) {
+    const wide = Kind.vector(Kind.integer(32), kind.count())
+    const exact = try products(ctx, true, a, b)
+    const half = try ctx.f.constant(wide, 0x4000)
+    const sum = try ctx.f.binary(Binary.Add, exact, half)
+    const rounded = try shifted(ctx, Binary.AShr, sum, 15)
+    const highest = try ctx.f.constant(wide, 32767)
+    const clamped = try ctx.f.extreme(Extreme.SignedMinimum, rounded, highest)
+    return ctx.f.cast(Cast.Trunc, clamped, kind)
+  }
+  if (has(ctx, featSsse3())) {
+    // -32768 comes only of the product that passes 32767.
+    const rounded = try pair(ctx, ArchOperation.MultiplyHighRounded, a, b, kind)
+    const lowest = try ctx.f.constant(kind, 0x8000)
+    const passed = try integerMask(ctx, false, rounded, lowest)
+    return ctx.f.binary(Binary.Xor, rounded, passed)
+  }
+  // `pmaddwd` adds the half to each product.
+  const half = try ctx.f.constant(kind, 0x4000)
+  const one = try ctx.f.constant(kind, 1)
+  const words = Kind.vector(Kind.integer(32), 4)
+  var sums: [2]u64 = {}
+  for (var i: usize = 0; i < 2; i++) {
+    const x = try interleave(ctx, a, half, 4 * i)
+    const y = try interleave(ctx, b, one, 4 * i)
+    const sum = try pair(ctx, ArchOperation.X86MultiplyAddWords, x, y, words)
+    sums[i] = try shifted(ctx, Binary.AShr, sum, 15)
+  }
+  return narrowed(ctx, false, sums[0], sums[1])
+}
+
+fn multiplyAddPairs(ctx: &mut SsaLowerer, a: u64, b: u64) -> Result<u64, AllocError> {
+  const halves = ctx.f.kindOf(a)
+  const n = halves.count() / 2
+  const sums = Kind.vector(Kind.integer(32), n)
+  if (unitOf(ctx) == Unit.X86) { return pair(ctx, ArchOperation.X86MultiplyAddWords, a, b, sums) }
+  if (inRegisters(ctx) || unitOf(ctx) == Unit.Wasm) { return pair(ctx, ArchOperation.DotI16Pairs, a, b, sums) }
+  const exact = try products(ctx, true, a, b)
+  var picks: [2][8]u64 = {}
+  for (var i: usize = 0; i < n; i++) {
+    picks[0][i] = @cast<u64>(2 * i)
+    picks[1][i] = @cast<u64>(2 * i + 1)
+  }
+  const even = try ctx.f.shuffle(exact, exact, picks[0][..n])
+  const odd = try ctx.f.shuffle(exact, exact, picks[1][..n])
+  return ctx.f.binary(Binary.Add, even, odd)
+}
+
+fn absoluteDifference(ctx: &mut SsaLowerer, isSigned: bool, a: u64, b: u64) -> Result<u64, AllocError> {
+  if (!isSigned && ctx.f.kindOf(a).bits <= 16) {
+    // One of the two is 0.
+    const over = try ctx.f.saturating(Binary.Sub, false, a, b)
+    const under = try ctx.f.saturating(Binary.Sub, false, b, a)
+    return ctx.f.binary(Binary.Or, over, under)
+  }
+  const high = try ctx.f.extreme(isSigned ? Extreme.SignedMaximum : Extreme.UnsignedMaximum, a, b)
+  const low = try ctx.f.extreme(isSigned ? Extreme.SignedMinimum : Extreme.UnsignedMinimum, a, b)
+  return ctx.f.binary(Binary.Sub, high, low)
+}
+
+fn sumAbsoluteDifferences(ctx: &mut SsaLowerer, a: u64, b: u64) -> Result<u64, AllocError> {
+  const bytes = ctx.f.kindOf(a)
+  if (inRegisters(ctx) || unitOf(ctx) == Unit.X86) {
+    return pair(ctx, ArchOperation.SumAbsoluteDifferences, a, b, relaned(bytes, 64))
+  }
+  var sums = try absoluteDifference(ctx, false, a, b)
+  for (var bits: usize = 16; bits <= 64; bits *= 2) {
+    // Neighbours, as the halves of a lane twice as wide.
+    const wide = relaned(bytes, bits)
+    const both = try ctx.f.cast(Cast.Bitcast, sums, wide)
+    const mask = try ctx.f.constant(wide, ~0u64 >> (64 - @cast<u32>(bits / 2)))
+    const low = try ctx.f.binary(Binary.And, both, mask)
+    const high = try shifted(ctx, Binary.LShr, both, @cast<u64>(bits / 2))
+    sums = try ctx.f.binary(Binary.Add, low, high)
+  }
+  return .Ok(sums)
+}
+
+/// The signed lanes of `a` and `b` clamped to half their width.
+fn narrowed(ctx: &mut SsaLowerer, toUnsigned: bool, a: u64, b: u64) -> Result<u64, AllocError> {
+  const from = ctx.f.kindOf(a)
+  const bits = from.bits / 2
+  const highest = (1u64 << (toUnsigned ? @cast<u32>(bits) : @cast<u32>(bits) - 1)) - 1
+  if (!inRegisters(ctx)) {
+    const thin = Kind.vector(Kind.integer(bits), from.count())
+    var halves: [2]u64 = { a, b }
+    for (var i: usize = 0; i < 2; i++) {
+      const upper = try ctx.f.constant(from, highest)
+      const lower = try ctx.f.constant(from, toUnsigned ? 0 : ~highest)
+      const over = try ctx.f.extreme(Extreme.SignedMaximum, halves[i], lower)
+      const within = try ctx.f.extreme(Extreme.SignedMinimum, over, upper)
+      halves[i] = try ctx.f.cast(Cast.Trunc, within, thin)
+    }
+    return joined(ctx, halves[0], halves[1])
+  }
+  const kind = relaned(from, bits)
+  if (!toUnsigned) { return pair(ctx, ArchOperation.NarrowSigned, a, b, kind) }
+  if (bits == 8 || unitOf(ctx) != Unit.X86 || has(ctx, featSse41())) { return pair(ctx, ArchOperation.NarrowUnsigned, a, b, kind) }
+  // Without `packusdw` the lanes, negative ones cleared, move down to the signed range and back.
+  const ones = try ctx.f.constant(from, ~0u64)
+  const middle = try ctx.f.constant(from, 0x8000)
+  var operands: [2]u64 = { a, b }
+  for (var i: usize = 0; i < 2; i++) {
+    const negative = try shifted(ctx, Binary.AShr, operands[i], 31)
+    const others = try ctx.f.binary(Binary.Xor, negative, ones)
+    const kept = try ctx.f.binary(Binary.And, operands[i], others)
+    operands[i] = try ctx.f.binary(Binary.Sub, kept, middle)
+  }
+  const packed = try pair(ctx, ArchOperation.NarrowSigned, operands[0], operands[1], kind)
+  const signs = try ctx.f.constant(kind, 0x8000)
+  return ctx.f.binary(Binary.Xor, packed, signs)
+}
+
+fn average(ctx: &mut SsaLowerer, a: u64, b: u64) -> Result<u64, AllocError> {
+  const kind = ctx.f.kindOf(a)
+  if (inRegisters(ctx)) { return pair(ctx, ArchOperation.AverageUnsigned, a, b, kind) }
+  const wide = Kind.vector(Kind.integer(2 * kind.bits), kind.count())
+  const x = try ctx.f.cast(Cast.ZExt, a, wide)
+  const y = try ctx.f.cast(Cast.ZExt, b, wide)
+  const one = try ctx.f.constant(wide, 1)
+  const sum = try ctx.f.binary(Binary.Add, x, y)
+  const rounded = try ctx.f.binary(Binary.Add, sum, one)
+  const half = try ctx.f.binary(Binary.LShr, rounded, one)
+  return ctx.f.cast(Cast.Trunc, half, kind)
+}
+
+/// `op` where each lane, or each eight bytes, of the result follows from the same bytes of the operands.
+fn laneByLane(ctx: &mut SsaLowerer, op: u64, a: u64, b: u64, result: Kind) -> Result<u64, AllocError> {
+  match op {
+    SIMD_ADD => { return ctx.f.binary(Binary.Add, a, b) },
+    SIMD_SUB => { return ctx.f.binary(Binary.Sub, a, b) },
+    SIMD_MUL => { return ctx.f.binary(Binary.Mul, a, b) },
+    SIMD_AND => { return ctx.f.binary(Binary.And, a, b) },
+    SIMD_OR => { return ctx.f.binary(Binary.Or, a, b) },
+    SIMD_XOR => { return ctx.f.binary(Binary.Xor, a, b) },
+    SIMD_SHL => { return ctx.f.binary(Binary.Shl, a, b) },
+    SIMD_LSHR => { return ctx.f.binary(Binary.LShr, a, b) },
+    SIMD_ASHR => { return ctx.f.binary(Binary.AShr, a, b) },
+    SIMD_FDIV => { return ctx.f.binary(Binary.SDiv, a, b) },
+    SIMD_UMIN => { return ctx.f.extreme(Extreme.UnsignedMinimum, a, b) },
+    SIMD_UMAX => { return ctx.f.extreme(Extreme.UnsignedMaximum, a, b) },
+    SIMD_SMIN => { return ctx.f.extreme(Extreme.SignedMinimum, a, b) },
+    SIMD_SMAX => { return ctx.f.extreme(Extreme.SignedMaximum, a, b) },
+    SIMD_FMIN => { return ctx.f.extreme(Extreme.FloatMinimum, a, b) },
+    SIMD_FMAX => { return ctx.f.extreme(Extreme.FloatMaximum, a, b) },
+    SIMD_UADD_SATURATE => { return ctx.f.saturating(Binary.Add, false, a, b) },
+    SIMD_SADD_SATURATE => { return ctx.f.saturating(Binary.Add, true, a, b) },
+    SIMD_USUB_SATURATE => { return ctx.f.saturating(Binary.Sub, false, a, b) },
+    SIMD_SSUB_SATURATE => { return ctx.f.saturating(Binary.Sub, true, a, b) },
+    SIMD_INT_TO_FLOAT => { return ctx.f.cast(Cast.SIToFP, a, result) },
+    SIMD_FLOAT_TO_INT => { return truncated(ctx, a, result) },
+    SIMD_AVERAGE => { return average(ctx, a, b) },
+    SIMD_UABS_DIFF | SIMD_SABS_DIFF => { return absoluteDifference(ctx, op == SIMD_SABS_DIFF, a, b) },
+    SIMD_MUL_ADD_PAIRS => { return multiplyAddPairs(ctx, a, b) },
+    SIMD_SUM_ABS_DIFF => { return sumAbsoluteDifferences(ctx, a, b) },
+    SIMD_SGREATER => { return integerMask(ctx, true, a, b) },
+    SIMD_UGREATER => {
+      const kind = ctx.f.kindOf(a)
+      if (!inRegisters(ctx) || unitOf(ctx) == Unit.Wasm) {
+        const flags = try ctx.f.compare(Predicate.Ugt, a, b)
+        return ctx.f.cast(Cast.SExt, flags, kind)
+      }
+      const sign = try ctx.f.constant(kind, 1u64 << @cast<u32>(kind.bits - 1))
+      const x = try ctx.f.binary(Binary.Xor, a, sign)
+      const y = try ctx.f.binary(Binary.Xor, b, sign)
+      return integerMask(ctx, true, x, y)
+    },
+    SIMD_EQUAL | SIMD_FLESS | SIMD_FLESS_OR_EQUAL => {
+      return ctx.f.kindOf(a).isFloat() ? floatMask(ctx, op, a, b, result) : integerMask(ctx, false, a, b)
+    },
+    _ => { return highMultiply(ctx, op, a, b) },
+  }
+}
+
+/// Floats of 32 bits rounded toward zero and clamped.
+fn truncated(ctx: &mut SsaLowerer, value: u64, result: Kind) -> Result<u64, AllocError> {
+  if (ctx.machine.isDirect || unitOf(ctx) != Unit.X86) { return ctx.f.cast(Cast.FPToSI, value, result) }
+  // `cvttps2dq` gives the lowest integer for all that does not fit: right below the range, its complement
+  // above, and for a NaN the mask clears it.
+  var operands: [1]u64 = { value }
+  const converted = try ctx.f.archIntrinsic(ArchOperation.X86TruncateFloats, 0, operands[..], result)
+  const past = try ctx.f.exactConstant(ctx.f.kindOf(value), 0x4f000000, 0)
+  const above = try floatMask(ctx, SIMD_FLESS_OR_EQUAL, past, value, result)
+  const number = try floatMask(ctx, SIMD_EQUAL, value, value, result)
+  const clamped = try ctx.f.binary(Binary.Xor, converted, above)
+  return ctx.f.binary(Binary.And, clamped, number)
+}
+
+/// The bytes of the 16 in `table` that `index` numbers, or 0 past them.
+fn lookUp(ctx: &mut SsaLowerer, table: u64, index: u64) -> Result<u64, AllocError> {
+  const kind = ctx.f.kindOf(index)
+  const unit = unitOf(ctx)
+  if (unit == Unit.Neon) { return pair(ctx, ArchOperation.Aarch64TableLookup, table, index, kind) }
+  if (unit == Unit.Wasm) { return pair(ctx, ArchOperation.SwizzleBytes, table, index, kind) }
+  // `pshufb` takes four bits of the index, and gives 0 where the top one is set.
+  const room = try ctx.f.constant(kind, 0x70)
+  const past = try ctx.f.saturating(Binary.Add, false, index, room)
+  return pair(ctx, ArchOperation.X86ShuffleBytes, table, past, kind)
+}
+
+/// Lowers `SIMD_LOOKUP` of `n` bytes.
+fn lowerLookup(ctx: &mut SsaLowerer, n: usize, to: u64, table: u64, index: u64) -> Result<bool, AllocError> {
+  const unit = unitOf(ctx)
+  if (unit == Unit.X86 ? has(ctx, featSsse3()) : unit != Unit.Any) {
+    const kind = Kind.vector(Kind.integer(8), 16)
+    const parts = n / 16
+    const sixteen = try ctx.f.constant(kind, 16)
+    var tables: [2]u64 = {}
+    var results: [2]u64 = {}
+    for (var i: usize = 0; i < parts; i++) { tables[i] = try ctx.f.load(kind, table, @cast<u64>(16 * i), 1) }
+    for (var i: usize = 0; i < parts; i++) {
+      const at = try ctx.f.load(kind, index, @cast<u64>(16 * i), 1)
+      results[i] = try lookUp(ctx, tables[0], at)
+      if (parts == 2) {
+        const past = try ctx.f.binary(Binary.Sub, at, sixteen)
+        const upper = try lookUp(ctx, tables[1], past)
+        results[i] = try ctx.f.binary(Binary.Or, results[i], upper)
+      }
+    }
+    for (var i: usize = 0; i < parts; i++) { _ = try ctx.f.store(results[i], to, @cast<u64>(16 * i), 1) }
+    return .Ok(true)
+  }
+  const byte = Kind.integer(8)
+  const word = Kind.integer(64)
+  const pointer = Kind.integer(ctx.f.addressKind().bits)
+  const zero = try ctx.f.constant(byte, 0)
+  const last = try ctx.f.constant(byte, @cast<u64>(n - 1))
+  var words: [4]u64 = {}
+  for (var i: usize = 0; i < n; i++) {
+    const at = try ctx.f.load(byte, index, @cast<u64>(i), 1)
+    const within = try ctx.f.binary(Binary.And, at, last)
+    const offset = try ctx.f.cast(Cast.ZExt, within, pointer)
+    const place = try ctx.f.indexed(table, offset)
+    const found = try ctx.f.load(byte, place, 0, 1)
+    const past = try ctx.f.compare(Predicate.Ugt, at, last)
+    const kept = try ctx.f.select(past, zero, found)
+    const picked = try ctx.f.cast(Cast.ZExt, kept, word)
+    const placed = i % 8 == 0 ? picked : try shifted(ctx, Binary.Shl, picked, @cast<u64>(8 * (i % 8)))
+    words[i / 8] = i % 8 == 0 ? placed : try ctx.f.binary(Binary.Or, words[i / 8], placed)
+  }
+  for (var i: usize = 0; i < n / 8; i++) { _ = try ctx.f.store(words[i], to, @cast<u64>(8 * i), 1) }
+  return .Ok(true)
+}
+
+/// Whether `picks` numbers a lane of part `part`, of parts of `n` lanes.
+fn reads(picks: &[u64], part: usize, n: usize) -> bool {
+  for (var i: usize = 0; i < picks.len; i++) {
+    if (picks[i] / @cast<u64>(n) == @cast<u64>(part)) { return true }
+  }
+  return false
+}
+
+/// The lanes that `picks` numbers among those of `parts`, each of which has as many as the result.
+fn pickLanes(ctx: &mut SsaLowerer, parts: &[u64], picks: &[u64]) -> Result<u64, AllocError> {
+  const n = @cast<u64>(picks.len)
+  var used: [4]usize = {}
+  var count: usize = 0
+  for (var i: usize = 0; i < parts.len; i++) {
+    if (reads(picks, i, picks.len)) { used[count++] = i }
+  }
+  var made = none()
+  for (var i: usize = 0; i < count; i += 2) {
+    const second = used[i + 1 < count ? i + 1 : i]
+    var mask: [32]u64 = {}
+    for (var j: usize = 0; j < picks.len; j++) {
+      const part = @cast<usize>(picks[j] / n)
+      mask[j] = part == used[i] ? picks[j] % n : part == second ? n + picks[j] % n : ~0u64
+    }
+    const some = try ctx.f.shuffle(parts[used[i]], parts[second], mask[..picks.len])
+    made = i == 0 ? some : try ctx.f.binary(Binary.Or, made, some)
+  }
+  return .Ok(made)
+}
+
+/// The operations between vectors of one size whose lanes differ by a factor of two, which keep all bits.
+fn lowerResize(ctx: &mut SsaLowerer, op: u64, d: &Lanes, x: &Lanes, to: u64, from: u64, more: u64) -> Result<bool, AllocError> {
+  const narrow = op == SIMD_NARROW ? d : x
+  const wide = op == SIMD_NARROW ? x : d
+  const n = narrow.count
+  const thin = Kind.vector(laneKind(narrow), n)
+  const thick = Kind.vector(laneKind(wide), wide.count)
+  if (op == SIMD_NARROW) {
+    var picks: [32]u64 = {}
+    for (var i: usize = 0; i < n; i++) { picks[i] = @cast<u64>(2 * i) }
+    const one = try ctx.f.load(thick, from, 0, wide.bits / 8)
+    const two = try ctx.f.load(thick, more, 0, wide.bits / 8)
+    const low = try ctx.f.cast(Cast.Bitcast, one, thin)
+    const high = try ctx.f.cast(Cast.Bitcast, two, thin)
+    const kept = try ctx.f.shuffle(low, high, picks[..n])
+    return ctx.f.store(kept, to, 0, narrow.bits / 8)
+  }
+  const isSigned = op == SIMD_WIDEN_LOW_SIGNED || op == SIMD_WIDEN_HIGH_SIGNED
+  const value = try ctx.f.load(thin, from, 0, narrow.bits / 8)
+  // The lane itself above its copy, shifted down, leaves its sign.
+  const above = isSigned ? value : try ctx.f.constant(thin, 0)
+  const spread = try interleave(ctx, value, above, op == SIMD_WIDEN_HIGH || op == SIMD_WIDEN_HIGH_SIGNED ? n / 2 : 0)
+  var result = try ctx.f.cast(Cast.Bitcast, spread, thick)
+  if (isSigned) { result = try shifted(ctx, Binary.AShr, result, @cast<u64>(narrow.bits)) }
+  return ctx.f.store(result, to, 0, wide.bits / 8)
+}
+
+/// Lowers `@simd(op, dst, a, b, ..)`. The parser has checked `op`, the arrays and the constants.
+pub fn lowerSimd(ctx: &mut SsaLowerer, values: &[u64], types: &[TypeId], session: &DeclSession) -> Result<u64, AllocError> {
+  if (!ctx.f.isOpen()) { return .Ok(none()) }
+  const op = ctx.f.constantOf(values[0]).low
+  const d = lanesOf(&session.types, &ctx.target, types[1])
+  const x = lanesOf(&session.types, &ctx.target, types[2])
+  const to = values[1]
+  const from = values[2]
+  const align = d.bits / 8
+  if (op == SIMD_SPLAT) {
+    const one = try ctx.f.load(laneKind(&x), from, 0, align)
+    const every = try ctx.f.splat(one, d.count)
+    _ = try ctx.f.store(every, to, 0, align)
+    return .Ok(none())
+  }
+  if (op == SIMD_ANY) {
+    const all = try ctx.f.load(Kind.vector(laneKind(&x), x.count), from, 0, align)
+    const bits = try ctx.f.reduce(Reduction.Or, all, none())
+    _ = try ctx.f.store(bits, to, 0, align)
+    return .Ok(none())
+  }
+  if (op == SIMD_COPY || op == SIMD_CAST) {
+    var value = try ctx.f.load(Kind.vector(laneKind(&x), x.count), from, 0, x.bits / 8)
+    if (op == SIMD_CAST) {
+      value = try ctx.f.cast(Cast.Bitcast, value, Kind.vector(laneKind(&d), d.count))
+    }
+    _ = try ctx.f.store(value, to, 0, align)
+    return .Ok(none())
+  }
+  if (op >= SIMD_ZEXT && op <= SIMD_TRUNC) {
+    const value = try ctx.f.load(Kind.vector(laneKind(&x), d.count), from, 0, x.bits / 8)
+    const by = op == SIMD_ZEXT ? Cast.ZExt : op == SIMD_SEXT ? Cast.SExt : Cast.Trunc
+    const converted = try ctx.f.cast(by, value, Kind.vector(laneKind(&d), d.count))
+    _ = try ctx.f.store(converted, to, 0, align)
+    return .Ok(none())
+  }
+  if (op > SIMD_TRUNC && op <= SIMD_NARROW) {
+    _ = try lowerResize(ctx, op, &d, &x, to, from, values[3])
+    return .Ok(none())
+  }
+  if (op == SIMD_LOOKUP) {
+    _ = try lowerLookup(ctx, d.count, to, from, values[3])
+    return .Ok(none())
+  }
+  const bytes = d.count * align
+  // LLVM's functions for instructions of x86-64 and wasm take 16 bytes as well.
+  const named = op == SIMD_SMUL_HIGH_ROUND || op == SIMD_MUL_ADD_PAIRS || op == SIMD_SUM_ABS_DIFF || op == SIMD_FLOAT_TO_INT
+  const onWasm = unitOf(ctx) == Unit.Wasm
+  const selects = op == SIMD_SELECT && onWasm && !ctx.machine.isDirect
+  const halved = inRegisters(ctx) || (named && unitOf(ctx) == Unit.X86) || (onWasm && op == SIMD_MUL_ADD_PAIRS) || selects
+  const parts: usize = bytes == 32 && halved ? 2 : 1
+  const step = @cast<u64>(bytes / parts)
+  // These move bits, which stay in one kind of register.
+  const moves = op == SIMD_SELECT || op == SIMD_SHUFFLE || op == SIMD_INTERLEAVE_LOW || op == SIMD_INTERLEAVE_HIGH
+  const kind = selects ? Kind.vector(Kind.integer(8), 16) : Kind.vector(moves ? Kind.integer(x.bits) : laneKind(&x), (op <= SIMD_SMAX ? d.count : x.count) / parts)
+  const isMask = op >= SIMD_EQUAL && op <= SIMD_FLESS_OR_EQUAL
+  const result = Kind.vector(isMask ? Kind.integer(d.bits) : laneKind(&d), d.count / parts)
+  // Every operand, `a` and then `b`, is read before the result is written.
+  var in: [4]u64 = {}
+  var out: [2]u64 = {}
+  const operands: usize = op == SIMD_INT_TO_FLOAT || op == SIMD_FLOAT_TO_INT ? 1 : 2
+  var picks: [32]u64 = {}
+  for (var i: usize = 0; op == SIMD_SHUFFLE && i < d.count; i++) { picks[i] = ctx.f.constantOf(values[4 + i]).low }
+  for (var i: usize = 0; i < operands * parts; i++) {
+    if (op == SIMD_SHUFFLE && !reads(picks[..d.count], i, kind.count())) { continue }
+    in[i] = try ctx.f.load(kind, i < parts ? from : values[3], @cast<u64>(i % parts) * step, x.bits / 8)
+  }
+  if (op == SIMD_NARROW_SIGNED || op == SIMD_NARROW_UNSIGNED) {
+    for (var i: usize = 0; i < parts; i++) { out[i] = try narrowed(ctx, op == SIMD_NARROW_UNSIGNED, in[2 * i], in[2 * i + 1]) }
+  } else if (op == SIMD_INTERLEAVE_LOW || op == SIMD_INTERLEAVE_HIGH) {
+    const half = op == SIMD_INTERLEAVE_LOW ? 0usize : 1usize
+    for (var i: usize = 0; i < parts; i++) {
+      out[i] = parts == 1 ? try interleave(ctx, in[0], in[1], half * kind.count() / 2)
+      : try interleave(ctx, in[half], in[2 + half], i * kind.count() / 2)
+    }
+  } else if (op == SIMD_SHUFFLE) {
+    for (var i: usize = 0; i < parts; i++) {
+      out[i] = try pickLanes(ctx, in[..2 * parts], picks[i * kind.count()..(i + 1) * kind.count()])
+    }
+  } else if (op == SIMD_SELECT) {
+    for (var i: usize = 0; i < parts; i++) {
+      const mask = try ctx.f.load(kind, values[4], @cast<u64>(i) * step, align)
+      const other = in[parts + i]
+      if (selects) {
+        // LLVM's pattern for `f32x4.pmin` takes `a <= b ? a : b` as well, and then gives the other of two zeros.
+        var asked: [3]u64 = { in[i], other, mask }
+        out[i] = try ctx.f.archIntrinsic(ArchOperation.WasmBitSelect, 0, asked[..], kind)
+        continue
+      }
+      const differing = try ctx.f.binary(Binary.Xor, in[i], other)
+      const taken = try ctx.f.binary(Binary.And, differing, mask)
+      out[i] = try ctx.f.binary(Binary.Xor, other, taken)
+    }
+  } else {
+    for (var i: usize = 0; i < parts; i++) { out[i] = try laneByLane(ctx, op, in[i], in[parts + i], result) }
+  }
+  for (var i: usize = 0; i < parts; i++) { _ = try ctx.f.store(out[i], to, @cast<u64>(i) * step, align) }
+  return .Ok(none())
+}

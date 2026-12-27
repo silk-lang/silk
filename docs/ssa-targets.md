@@ -27,7 +27,9 @@ optimizations disabled. LLVM runs its own optimization pipeline.
 | SSA operation | x86-64 | AArch64 NEON | Wasm SIMD |
 |---|---|---|---|
 | `DotI16Pairs` | `PMADDWD` | `SMULL`, `SMULL2`, `ADDP` | `i32x4.dot_i16x8_s` |
-| `EqualMaskI32` and `GreaterMaskI32` | `PCMPEQD`, `PCMPGTD` | `CMEQ`, `CMGT` | Uses ordinary vector comparisons instead |
+| `EqualMask` and `GreaterMask` | `PCMPEQ*`, `PCMPGT*` | `CMEQ`, `CMGT` | Uses ordinary vector comparisons instead |
+| `NarrowSigned` | `PACKSSWB`, `PACKSSDW` | `SQXTN`, `SQXTN2` | `i8x16.narrow_i16x8_s`, `i16x8.narrow_i32x4_s` |
+| `SumAbsoluteDifferences` | `PSADBW` | `UABD`, `UADDLP` | Minimum, maximum and pairwise additions |
 | `SwizzleBytes` | Uses a restricted arithmetic mapping for hex | `TBL` | `i8x16.swizzle` |
 
 For the dot product, the two inputs each contain eight signed halfwords.
@@ -40,6 +42,17 @@ At `-O3` the ARM path also enables scanning, guarded sums, prefix reductions,
 memory forwarding, late stack promotion and switch threading. SSE2-specific
 strategies, including sign correction for unsigned halfword multiplication,
 remain local to x86-64.
+
+## Operations of `@simd`
+
+`lang/simd.silk` numbers the operations of `std.simd.Vector`, defines their
+results and rejects arrays that they do not take. `lang/lower_ssa/simd.silk`
+composes each one for the target. The Direct backends with vector registers get
+halves of 16 bytes and the named operations above. LLVM and wasm without SIMD
+get ordinary vector instructions, in the forms that LLVM recognizes. A new
+operation needs a number in both `lang/simd.silk` and `std.simd.vector`, a
+scalar model in `stdlib/simd/lane_model.silk`, and nothing in the emitters if
+existing instructions can express it.
 
 ## Inspect the generated ARM code on Linux
 
