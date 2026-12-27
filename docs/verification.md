@@ -197,7 +197,7 @@ A proof is about the program as the compiler lowers it, before optimization. It 
 
 These are not modeled. A contract that depends on one is `unknown`:
 
-- the values of floats. A float that the integer type does not hold gives some integer when it is cast, and not always the same one, and the bits of a NaN may differ from one computation to the next
+- the values of floats, also after a cast to an integer. Equal floats give equal integers, but the bits of a NaN may differ from one computation to the next
 - products and quotients of integers wider than 128 bits, and SIMD vectors
 - what a mutable global holds, which can be any value on entry
 - a write through one object at an address that was computed from the address of another

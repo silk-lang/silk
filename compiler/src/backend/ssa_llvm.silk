@@ -51,6 +51,7 @@ import backend.ssa_function {
   ParameterAbi,
   Predicate,
   Reduction,
+  Rounding,
   SsaFunction,
   attributeAlwaysInline,
   attributeCold,
@@ -73,6 +74,7 @@ import std.collections.vec { Vec }
 import std.encoding.endian { readU16Le }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.num { f64ToBits }
 test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
 
 // Whether a shuffle keeps the low bytes of words that `pmulhuw` made and that hold no more than a
@@ -181,6 +183,17 @@ pub enum EmitError {
   Alloc(AllocError),
 }
 
+/// What a cast from a float to an integer gives for a value that the integer does not hold.
+pub enum FloatOverflow {
+  /// Any value, as in C.
+  Undefined,
+  /// The nearest integer, and 0 for NaN, through `llvm.fptosi.sat` and `llvm.fptoui.sat`.
+  Saturate,
+  /// The same result. Up to 32 bits the float is brought into range before the cast, because LLVM
+  /// takes a vector of the intrinsics apart on x86-64.
+  Clamp,
+}
+
 /// Options controlling unit-level LLVM bitcode emission.
 pub owned struct EmitOptions {
   /// Optional prefix prepended to internal (non-exported) function and data symbols and their
@@ -192,6 +205,7 @@ pub owned struct EmitOptions {
   /// `false` for targets whose LLVM SelectionDAG backend lacks constrained FP lowering (such as
   /// WebAssembly).
   pub allowStrictFloat: bool,
+  pub floatOverflow: FloatOverflow,
   /// Whether to mark internal definitions `dso_local`.
   pub dsoLocalInternal: bool,
   /// Whether instruction places become `Module.location` markers for a line table. A place is
@@ -205,9 +219,6 @@ pub owned struct EmitOptions {
   /// only the `mem*` functions `ntdll` exports, and Clang's objects bring the CRT through their
   /// `/DEFAULTLIB` directives, which these objects lack.
   pub noStringBuiltins: bool,
-  /// A float outside of the integer type gives some fixed integer (Silk), not a value that may
-  /// differ at each use (C, where the cast is undefined).
-  pub fixedFloatCasts: bool,
   /// LLVM selects the instructions for x86-64 one by one, without optimization. Address scales and
   /// loads of whole registers then have to be spelled out.
   pub fastSelection: bool,
@@ -242,11 +253,11 @@ impl EmitOptions {
       .unitPrefix = ByteBuf.new(a),
       .sourceFilename = ByteBuf.new(a),
       .allowStrictFloat = true,
+      .floatOverflow = FloatOverflow.Undefined,
       .dsoLocalInternal = true,
       .lines = false,
       .fileBase = 0,
       .noStringBuiltins = false,
-      .fixedFloatCasts = false,
       .fastSelection = false,
       .initializerSection = ByteBuf.new(a),
       .initializerPrefix = ByteBuf.new(a),
@@ -1542,14 +1553,13 @@ owned struct Emitter {
   resultCount: usize,
   /// Whether LLVM `strictfp` constrained FP lowering is active for this function.
   strictFloat: bool,
+  floatOverflow: FloatOverflow,
   /// `EmitOptions.lines` and `EmitOptions.fileBase`, and the place the last marker set.
   lines: bool,
   fileBase: u64,
   located: u64,
   /// `EmitOptions.noStringBuiltins`.
   noStringBuiltins: bool,
-  /// `EmitOptions.fixedFloatCasts`.
-  fixedFloatCasts: bool,
   fastSelection: bool,
   /// `usesBesideStrides` for fast selection, from the first product on that a GEP can scale and that is
   /// not `usedSoon`.
@@ -1975,6 +1985,55 @@ impl Emitter {
     }
   }
 
+  // `EmitOptions.floatOverflow` other than `Undefined`. The intrinsics have no `strictfp` form.
+  fn emitSaturatingCast(
+    self: &Self,
+    module: &mut Module,
+    isSigned: bool,
+    srcKind: Kind,
+    dstKind: Kind,
+    operand: u64
+  ) -> Result<u64, EmitError> {
+    const srcTy = try emitKind(module, srcKind)
+    const dstTy = try emitKind(module, dstKind)
+    const bits = dstKind.bits
+    if (self.strictFloat || self.floatOverflow != FloatOverflow.Clamp || bits > 32
+      || (srcKind.bits != 32 && srcKind.bits != 64)) {
+      const name = try mapAllocBuf(intrinsicName2(module.alloc(), isSigned ? "fptosi.sat" : "fptoui.sat", dstKind, srcKind))
+      var params: [1]u64 = { srcTy }
+      const fnType = try mapAllocU64(module.function(dstTy, params[..], false))
+      var args: [1]u64 = { operand }
+      return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, args[..]))
+    }
+    // The comparisons are false for NaN, which so becomes the lowest number. Written this way
+    // they are `maxss` and `minss`.
+    const span = 1u64 << @cast<u64>(isSigned ? bits - 1usize : bits)
+    const lowest = isSigned ? -@cast<f64>(span) : 0.0
+    const low = try mapAllocU64(module.floatConst(srcTy, f64ToBits(lowest)))
+    const above = try mapAllocU64(module.compare(Bitcode.floatOgt(), operand, low, 0))
+    var inside = try mapAllocU64(module.select(above, operand, low))
+    // A `float` does not hold the highest number of 32 bits, so the result of the cast is
+    // replaced instead.
+    const isExact = srcKind.bits == 64 || bits <= 24
+    if (isExact) {
+      const high = try mapAllocU64(module.floatConst(srcTy, f64ToBits(@cast<f64>(span - 1))))
+      const below = try mapAllocU64(module.compare(Bitcode.floatOlt(), inside, high, 0))
+      inside = try mapAllocU64(module.select(below, inside, high))
+    }
+    var res = try mapAllocU64(module.cast(castOpcode(isSigned ? Cast.FPToSI : Cast.FPToUI), inside, dstTy))
+    if (!isExact) {
+      const limit = try mapAllocU64(module.floatConst(srcTy, f64ToBits(@cast<f64>(span))))
+      const over = try mapAllocU64(module.compare(Bitcode.floatOge(), operand, limit, 0))
+      const high = try mapAllocU64(module.intConst(dstTy, span - 1))
+      res = try mapAllocU64(module.select(over, high, res))
+    }
+    if (!isSigned) { return .Ok(res) }
+    const zero = try mapAllocU64(module.zero(srcTy))
+    const ordered = try mapAllocU64(module.compare(Bitcode.floatOrd(), operand, zero, 0))
+    const nothing = try mapAllocU64(module.zero(dstTy))
+    return mapAllocU64(module.select(ordered, res, nothing))
+  }
+
   fn emitInlineAsm(
     self: &mut Self,
     module: &mut Module,
@@ -2289,12 +2348,12 @@ impl Emitter {
         const operand = try self.getValue(module, f, ops[0], renames)
         const srcKind = f.kindOf(ops[0])
         const dstTy = try emitKind(module, inst.kind)
-        var res = self.strictFloat && isStrictFloatCast(operation)
+        const isToInteger = operation == Cast.FPToSI || operation == Cast.FPToUI
+        const res = isToInteger && self.floatOverflow != FloatOverflow.Undefined
+          ? try self.emitSaturatingCast(module, operation == Cast.FPToSI, srcKind, inst.kind, operand)
+        : self.strictFloat && isStrictFloatCast(operation)
         ? try self.emitConstrainedCast(module, operation, srcKind, inst.kind, operand)
         : try mapAllocU64(module.cast(castOpcode(operation), operand, dstTy))
-        if (self.fixedFloatCasts && (operation == Cast.FPToSI || operation == Cast.FPToUI)) {
-          res = try mapAllocU64(module.freeze(res))
-        }
         self.defineValue(module, inst.result, res)
       },
       Operation.Load { offset, alignment, isVolatile } => {
@@ -2608,6 +2667,21 @@ impl Emitter {
           const argsSlice: &[u64] = args[..]
           res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice))
         }
+        self.defineValue(module, inst.result, res)
+      },
+      Operation.Round { mode } => {
+        const x = try self.getValue(module, f, ops[0], renames)
+        const valTy = try emitKind(module, inst.kind)
+        const name = try mapAllocBuf(intrinsicName(a, match mode {
+          Rounding.Down => "floor",
+          Rounding.Up => "ceil",
+          Rounding.TowardZero => "trunc",
+          Rounding.NearestEven => "rint",
+        }, inst.kind))
+        var params: [1]u64 = { valTy }
+        const fnType = try mapAllocU64(module.function(valTy, params[..], false))
+        var args: [1]u64 = { x }
+        const res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, args[..]))
         self.defineValue(module, inst.result, res)
       },
       Operation.Reduce { which } => {
@@ -3527,11 +3601,11 @@ fn emitFunctionRecordingBlocksWithSeen(
     .resultType = 0,
     .resultCount = 0,
     .strictFloat = function.strictFloat && options.allowStrictFloat,
+    .floatOverflow = options.floatOverflow,
     .lines = options.lines,
     .fileBase = options.fileBase,
     .located = 0,
     .noStringBuiltins = options.noStringBuiltins,
-    .fixedFloatCasts = options.fixedFloatCasts,
     .fastSelection = options.fastSelection,
     .seenGlobalRef = seenGlobalRef,
   }
@@ -4433,7 +4507,7 @@ test "backend.ssa_llvm lowers vectors, atomics, strictFloat, ABI coercions, indi
   _ = expectOk(emitInto(&mut singleMod, &unit.functions.asSlice()[2].function, Bitcode.linkExternal()))
   var noStrictOpts = EmitOptions.plain(a)
   noStrictOpts.allowStrictFloat = false
-  noStrictOpts.fixedFloatCasts = true
+  noStrictOpts.floatOverflow = FloatOverflow.Saturate
   _ = expectOk(emitFunction(
     &mut singleMod,
     &unit.functions.asSlice()[1].function,
@@ -4446,7 +4520,7 @@ test "backend.ssa_llvm lowers vectors, atomics, strictFloat, ABI coercions, indi
   expectTrue(containsBytes(singleBytes, "define fp128 @abi_coerced("))
   expectTrue(containsBytes(singleBytes, "fadd double %p0, %p1"))
   expectTrue(!containsBytes(singleBytes, "experimental.constrained.fadd"))
-  expectTrue(containsBytes(singleBytes, "freeze i64") && !containsBytes(irBytes, "freeze"))
+  expectTrue(containsBytes(singleBytes, "@llvm.fptosi.sat.i64.f64(") && !containsBytes(irBytes, ".sat."))
 
   // Refusal checks: ArchIntrinsic, WasmGlobalGet, and Open block must return Unsupported with 0 leaks.
   var badArch = expectOk(SsaFunction.new(a, "bad_arch", 64))
