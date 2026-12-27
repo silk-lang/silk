@@ -4,7 +4,8 @@ import std.mem.ops { read }
 import std.mem.allocator { Allocator, AllocRef, SyncAllocRef, allocRawArray, allocRawArrayZeroed, freeRawArray }
 import std.collections.vec { Vec }
 import std.os.thread as os_thread
-import std.os.strand { closeScope, newScope, openScope, OpenScope, running, Strand }
+import std.os.thread_start { closeScope, newScope, openScope, OpenScope }
+import std.os.strand { running, Strand }
 import std.sync.atomic { Ordering, AtomicBool, AtomicUsize }
 import std.runtime.types {
   Unit,
@@ -47,8 +48,11 @@ pub suspend interface Runtime {
   /// The scheduler itself, not what forwards to it. Dead with the scheduler.
   unsafe fn handle(self: &mut Self) -> RuntimeRef
   fn workerCount(self: &Self) -> usize
-  /// Whether a caller that is none of its fibers need not run it to wait for one, or cannot.
-  fn goesOnAlone(self: &Self) -> bool
+  /// Whether `expectPanic` has left one of its fibers, so that it runs none any more.
+  fn isBroken(self: &Self) -> bool
+  /// Lets the other fibers go on for about a millisecond, for one that waits for something elsewhere. That one always
+  /// counts as ready, so its scheduler does not take it for a fiber that nobody wakes.
+  fn pauseRaw(self: &mut Self)
 }
 
 impl RuntimeRef {
@@ -118,8 +122,11 @@ unsafe impl Runtime for RuntimeRef {
   fn workerCount(self: &Self) -> usize {
     return unsafe { self._target().workerCount() }
   }
-  fn goesOnAlone(self: &Self) -> bool {
-    return unsafe { self._target().goesOnAlone() }
+  fn isBroken(self: &Self) -> bool {
+    return unsafe { self._target().isBroken() }
+  }
+  fn pauseRaw(self: &mut Self) {
+    unsafe { self._target().pauseRaw() }
   }
 }
 
@@ -132,7 +139,7 @@ pub unsafe fn _ownRuntime() -> Option<RuntimeRef> {
 
 pub unsafe fn _newStrand(at: *Strand, rt: &mut dyn Runtime) {
   *at = {
-    .top = at, .inside = nullptr, .scopes = nullptr, .scheduler = RuntimeRef.from(rt)._raw
+    .top = at, .inside = nullptr, .left = nullptr, .scheduler = RuntimeRef.from(rt)._raw
   }
 }
 
@@ -305,21 +312,14 @@ pub unsafe fn _hdrFinish(hdr: *_FiberHeader) {
   _hdrUnlock(@cast<*u32>(&mut (*hdr).lock))
 }
 
-/// Interrupts the fiber and waits until it has ended or never goes on. Where `rt` need not run on the thread of the
-/// caller, that lets the other fibers of its own scheduler go on.
+/// Interrupts the fiber and waits until it has ended or never goes on.
 [[gnu::noinline]]
 pub unsafe fn _hdrEnd(hdr: *_FiberHeader, rt: &mut dyn Runtime) {
   while (!_hdrIsDone(hdr) && _hdrInterrupt(hdr)) {
     const w = rt.preparePark()
-    if (!w.isValid() && rt.goesOnAlone()) {
-      if let .Some(own) = _ownRuntime() {
-        _hdrEnd(hdr, &mut own)
-        return
-      }
-    }
     // The waker is invalid outside of a fiber, where `parkRaw` lets the others run for a while.
     if (!w.isValid()) {
-      _ = rt.parkRaw(false)
+      if (rt.isBroken()) { os_thread.sleepMs(1) } else { _ = rt.parkRaw(false) }
       continue
     }
     var place: _Waiter = { .waker = w, .next = nullptr }
@@ -330,6 +330,29 @@ pub unsafe fn _hdrEnd(hdr: *_FiberHeader, rt: &mut dyn Runtime) {
     _ = rt.parkRaw(false)
     _hdrForget(hdr, &mut place)
   }
+}
+
+/// `_hdrEnd` for a fiber whose scope `expectPanic` has left. The other fibers of the caller go on meanwhile: the fiber may
+/// wait for one of them. Without `isAlone` it returns soon, false if the fiber still runs.
+[[gnu::noinline]]
+pub unsafe fn _hdrEndLeft(hdr: *_FiberHeader, rt: RuntimeRef, isAlone: bool) -> bool {
+  // Null on a thread outside of its fibers.
+  var own: RuntimeRef = { ._raw = (**running()).scheduler }
+  const isOwn = own._raw[0] == (*hdr).rtRef._raw[0]
+  if (isOwn && isAlone) {
+    _hdrEnd(hdr, &mut own)
+    return true
+  }
+  while (!_hdrIsDone(hdr) && _hdrInterrupt(hdr)) {
+    if (isOwn) {
+      _ = own.parkTimeoutRaw(1, false)
+    } else {
+      if (!rt.isBroken() && rt._raw[0] != own._raw[0]) { _ = rt.parkTimeoutRaw(1, false) }
+      if (own._raw[0] != 0) { own.pauseRaw() } else if (rt.isBroken()) { os_thread.sleepMs(1) }
+    }
+    if (!isAlone) { return _hdrIsDone(hdr) }
+  }
+  return true
 }
 
 /// Waits for the end of the fiber of `hdr`. False if it still runs and the caller was interrupted before.
@@ -748,23 +771,31 @@ pub owned struct FiberScope<'a> {
 }
 
 /// Ends the fibers, the last one first.
-pub unsafe fn _scopeEnd(scope: &mut FiberScope, isLeft: bool) {
+pub unsafe fn _scopeEnd(scope: &mut FiberScope) {
   while (scope._child != nullptr) {
     const last = scope._child
     // Only a scheduler that is not finished has a child that is not done: see `LocalScheduler.drop`.
     if (!_hdrIsDone(last)) { _hdrEnd(last, &mut scope._rtRef) }
     scope._child = (*last).older
     const release = (*last).release
-    if (!isLeft) { release(@cast<*void>(last)) }
+    release(@cast<*void>(last))
   }
 }
 
-unsafe fn _scopeLeft(open: *OpenScope) { _scopeEnd(&mut *@cast<*FiberScope>(open), true) }
+unsafe fn _scopeLeft(open: *OpenScope, isAlone: bool) -> bool {
+  const scope = @cast<*FiberScope>(open)
+  while ((*scope)._child != nullptr) {
+    // It keeps what the fibers have left, as others in the frame may use it.
+    if (!_hdrEndLeft((*scope)._child, (*scope)._rtRef, isAlone)) { return false }
+    (*scope)._child = (*(*scope)._child).older
+  }
+  return true
+}
 
 impl<'a> Drop for FiberScope<'a> {
   fn drop(self: &mut Self) {
     unsafe {
-      _scopeEnd(self, false)
+      _scopeEnd(self)
       closeScope(&mut self._open)
     }
   }
@@ -836,7 +867,7 @@ impl<'a> FiberScope<'a> {
 
   /// Ends the fibers that it has so far.
   pub effect fn close(self: &mut Self) ? Runtime {
-    unsafe { _scopeEnd(self, false) }
+    unsafe { _scopeEnd(self) }
   }
 }
 
