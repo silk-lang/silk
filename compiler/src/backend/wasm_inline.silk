@@ -1,12 +1,14 @@
 //! Compact SSA for cross-module inlining.
 //! Wasm records follow the fragment. Native records live in the private
 //! part of the interface. Native guards can name a verified public handler.
-//! Neither format carries slots, local data or source locations.
+//! A native record of a function that asks to be inlined brings the small constant
+//! tables that it reads. Neither format carries slots, other data or source locations.
+import backend.ssa_data { DataObject, DataPointer }
 import backend.ssa_function {
-  AbiExtension, AbiValueClass, ArchOperation, CallingConvention, Binary, BlockExit, Cast, Count, Edge, Extreme, Kind, Operation, ParameterAbi, Predicate, Rounding, SsaFunction, none,
+  AbiExtension, AbiValueClass, ArchOperation, CallingConvention, Binary, BlockExit, Cast, ConstantForm, Count, Edge, Extreme, Instruction, Kind, Operation, ParameterAbi, Predicate, Rounding, SsaFunction, none,
   expectFalse as usuallyFalse, expectNone as noHint, expectTrue as usuallyTrue
 }
-import backend.ssa_inline { ExitLimits, TrapOriginTable, copyExitTests, inlineSingleCall, computeLoopBlocks }
+import backend.ssa_inline { ExitLimits, InlineHint, TrapOriginTable, copyExitTests, inlineSingleCall, computeLoopBlocks }
 import backend.ssa_verification
 import backend.ssa_graph { SsaGraph }
 import std.collections.bytes { ByteBuf }
@@ -23,6 +25,9 @@ const INLINE_BUDGET: usize = 320
 // Native names are capped at 1024 bytes. Keep the explicit inline request
 // in the high bit so a large caller can skip other records before decoding.
 const REQUESTED: u16 = 0x8000
+// The next bit is for `always_inline`, which also counts where a large caller chooses.
+const ALWAYS: u16 = 0x4000
+const NAME_LENGTH: u16 = 0x3fff
 // How much a function that asks to be inlined may hold: a method over three
 // vectors of four lanes holds about a hundred values. Value numbers stay bytes.
 const REQUESTED_HELD: usize = 240
@@ -36,6 +41,18 @@ const STEP_COST: usize = 48
 
 // Three aggregates of four floats, which AAPCS64 passes one float at a time, and four plain values.
 const MAX_ARGUMENTS: usize = 16
+
+/// The tables that one record may hold, and their bytes. Every importer of the module loads them.
+const MAX_TABLES: usize = 8
+pub const TABLE_BYTES: usize = 2048
+// The kind of a literal that is an address in a table, followed by the number of the table.
+const TABLE_ADDRESS: u8 = 200
+
+// Where a record has the name of a table.
+struct TableName {
+  at: usize,
+  len: usize,
+}
 
 fn importCost(f: &SsaFunction) -> usize { return f.heldCount() + 2 * f.blockCount() }
 
@@ -269,10 +286,26 @@ fn writeOffset(out: &mut ByteBuf, offset: u64) -> Result<bool, AllocError> {
 }
 
 // Byte-sized value numbers keep the summary bounded. Literals use 255 as
-// an escape followed by their kind and bits. No relocation can be a literal.
-fn writeValue(out: &mut ByteBuf, f: &SsaFunction, v: u64) -> Result<bool, AllocError> {
+// an escape followed by their kind and bits. The only relocations are to `tables`.
+fn writeValue(out: &mut ByteBuf, f: &SsaFunction, v: u64, tables: &[DataObject], used: &mut [8]u8) -> Result<bool, AllocError> {
   if (v == none() || instructionKind(f.kindOf(v), f.addressBits == 64) == 255) { return .Ok(false) }
   if (!f.isConstant(v)) { return out.push(@cast<u8>(v)) }
+  const constant = f.constantOf(v)
+  if (constant.form == ConstantForm.Symbol) {
+    for (var i: usize = 0; i < tables.len; i++) {
+      if (!sameBytes(tables[i].symbol.asBytes(), f.symbolName(constant.symbol))) { continue }
+      // Only the tables that the function still reads get a number.
+      var at: usize = 0
+      while (at < MAX_TABLES && used[at] != 0 && @cast<usize>(used[at]) != i + 1) { at++ }
+      if (at == MAX_TABLES || i >= 255) { return .Ok(false) }
+      used[at] = @cast<u8>(i + 1)
+      try out.push(255)
+      try out.push(TABLE_ADDRESS)
+      try out.push(@cast<u8>(at))
+      return appendU64Le(out, constant.low)
+    }
+    return .Ok(false)
+  }
   // Of the vector constants only zero is the same however wide a lane is.
   if (!f.isBits(v) || (f.kindOf(v).isVector() && f.constantOf(v).low != 0)) { return .Ok(false) }
   try out.push(255)
@@ -280,15 +313,16 @@ fn writeValue(out: &mut ByteBuf, f: &SsaFunction, v: u64) -> Result<bool, AllocE
   return appendU64Le(out, f.constantOf(v).low)
 }
 
-fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], requested: bool, prefix: bool) -> Result<bool, AllocError>
+fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], hint: InlineHint, prefix: bool, tables: &[DataObject]) -> Result<bool, AllocError>
 
-pub fn recordGuard(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, handler: usize, requested: bool) -> Result<bool, AllocError> {
+pub fn recordGuard(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, handler: usize, hint: InlineHint) -> Result<bool, AllocError> {
   var callable = Vec<bool>.new(a)
   if (handler != ~0usize) {
     _ = try callable.pushRepeated(false, f.symbolCount())
     if (handler < callable.len()) { callable.asMutSlice()[handler] = true }
   }
-  return encodeLeaf(a, records, f, callable.asSlice(), requested, false)
+  const tables: []const DataObject = {}
+  return encodeLeaf(a, records, f, callable.asSlice(), hint, false, tables)
 }
 
 fn callAbiTag(f: &SsaFunction, abi: usize, argc: usize) -> u8
@@ -296,9 +330,11 @@ fn extensionTag(e: AbiExtension) -> u8
 fn extensionOf(tag: u8) -> AbiExtension
 
 /// Records `f` when every call it makes names a symbol marked in `callable`
-/// (indexed by symbol), the callee's public linkage being verified by the caller.
-pub fn recordCalls(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], requested: bool) -> Result<bool, AllocError> {
-  return encodeLeaf(a, records, f, callable, requested, false)
+/// (indexed by symbol), the callee's public linkage being verified by the caller. The record
+/// brings those of `tables` that `f` reads. Their symbols have to name their content, so that a
+/// unit can have the same one from several modules.
+pub fn recordCalls(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], hint: InlineHint, tables: &[DataObject]) -> Result<bool, AllocError> {
+  return encodeLeaf(a, records, f, callable, hint, false, tables)
 }
 
 // The kinds of the results after the first, up to the first there is none of. The System V ABI can
@@ -312,12 +348,66 @@ fn writeMoreResults(out: &mut ByteBuf, second: Kind, third: Kind, fourth: Kind) 
   return .Ok(true)
 }
 
+fn writeCallAbi(out: &mut ByteBuf, f: &SsaFunction, inst: &Instruction, abi: usize, tag: u8, argc: usize) -> Result<bool, AllocError> {
+  // The values of the other results follow the first.
+  if (inst.resultCount() > 1 && inst.result + @cast<u64>(inst.resultCount()) > 255) { return .Ok(false) }
+  try out.push(tag)
+  try out.push(@cast<u8>(argc))
+  const params = f.callParameterAbisOf(abi)
+  for (var i: usize = 0; i < argc; i++) { try out.push(extensionTag(params[i].extension) | (params[i].groupRemaining << 2)) }
+  return writeMoreResults(out, inst.secondKind, inst.thirdKind, inst.fourthKind)
+}
+
 fn resultsOf(f: &SsaFunction) -> usize {
   return !f.fourthResultKind.isUnit() ? 4usize : !f.thirdResultKind.isUnit() ? 3usize : !f.secondResultKind.isUnit() ? 2usize : 1usize
 }
 
+// Each table that `used` numbers: its name, alignment and bytes.
+fn writeTables(out: &mut ByteBuf, tables: &[DataObject], used: &[8]u8) -> Result<bool, AllocError> {
+  var count: usize = 0
+  while (count < MAX_TABLES && used[count] != 0) { count++ }
+  try out.push(@cast<u8>(count))
+  var bytes: usize = 0
+  for (var i: usize = 0; i < count; i++) {
+    const table = &tables[@cast<usize>(used[i]) - 1]
+    const name = table.symbol.asBytes()
+    bytes += table.image.len()
+    if (name.len == 0 || name.len > 255 || table.alignment == 0 || table.alignment > 64 || bytes > TABLE_BYTES || !table.pointers.isEmpty()) { return .Ok(false) }
+    try out.push(@cast<u8>(name.len))
+    try out.pushBytes(name)
+    try out.push(@cast<u8>(table.alignment))
+    try appendU16Le(out, @cast<u16>(table.image.len()))
+    try out.pushBytes(table.image.asBytes())
+  }
+  return .Ok(true)
+}
+
+// Finds the names of the tables of a record, and copies the tables to `found`.
+fn readTables(a: AllocRef, data: &[u8], pos: &mut usize, names: &mut [8]TableName, found: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+  const count = @cast<usize>(take(data, pos))
+  if (count > MAX_TABLES) { return .Ok(false) }
+  for (var i: usize = 0; i < count; i++) {
+    const len = @cast<usize>(take(data, pos))
+    const at = *pos
+    if (len == 0 || at + len + 3 > data.len) { return .Ok(false) }
+    names[i] = TableName { .at = at, .len = len }
+    const alignment = @cast<u64>(data[at + len])
+    const size = @cast<usize>(readU16Le(data, at + len + 1))
+    *pos = at + len + 3
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0 || size > data.len - *pos) { return .Ok(false) }
+    try found.push(DataObject {
+      .symbol = try ByteBuf.fromSlice(a, data[at..at + len]), .alignment = alignment,
+      .image = try ByteBuf.fromSlice(a, data[*pos..*pos + size]), .pointers = Vec<DataPointer>.new(a),
+      .framed = false, .local = false, .readonly = true, .exported = false,
+    })
+    *pos += size
+  }
+  return .Ok(true)
+}
+
 // With `prefix`, the last block is a placeholder for a call to the original function.
-fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], requested: bool, prefix: bool) -> Result<bool, AllocError> {
+fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], hint: InlineHint, prefix: bool, tables: &[DataObject]) -> Result<bool, AllocError> {
+  const requested = hint == InlineHint.Hint || hint == InlineHint.Always
   const args = f.arguments.asSlice()
   const native = f.addressBits == 64
   const pair = native && !f.secondResultKind.isUnit()
@@ -326,6 +416,7 @@ fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[b
     || abiKind(f.secondResultKind, native) == 255 || abiKind(f.result, native) == 255 || args.len > (native ? MAX_ARGUMENTS : 8) || (!native && f.addressBits != 32)
     || f.valueCount() > 255 || f.blockCount() > 24 || f.heldCount() > (native && requested ? REQUESTED_HELD : f.result.isFloat() && native ? 128 : (pair ? 96 : 72)) || f.name().len > 1024
     || records.len() >= 65536) { return .Ok(false) }
+  var used: [8]u8 = {}
   var buf = ByteBuf.new(a)
   if (native) {
     try buf.push(@cast<u8>(f.targetFeatures().len))
@@ -368,6 +459,7 @@ fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[b
           op = callAbiTag(f, abi, f.operandsOf(ids[j]).len) == 0 && f.operandsOf(ids[j]).len == 0 && inst.kind.isUnit() ? 32u8 : 68u8
         }
       }
+      if let Operation.CallIndirect { .. } = inst.operation { if (hint == InlineHint.Always) { op = 83 } }
       if (native) {
         if let Operation.Offset { offset } = inst.operation {
           if (offset <= 0xFFFFFFFF) { op = 33 }
@@ -375,7 +467,7 @@ fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[b
       }
       // Tags from 32 on are only decoded for 64-bit native callers.
       // Only a call may yield more than one register.
-      if (op == 0 || (op >= 32 && !native) || inst.resultCount() > (op == 68 ? 4usize : 1usize) || instructionKind(inst.kind, native) == 255
+      if (op == 0 || (op >= 32 && !native) || inst.resultCount() > (op == 68 || op == 83 ? 4usize : 1usize) || instructionKind(inst.kind, native) == 255
         || abiKind(inst.secondKind, native) == 255 || abiKind(inst.thirdKind, native) == 255 || abiKind(inst.fourthKind, native) == 255) {
         return .Ok(false)
       }
@@ -391,17 +483,14 @@ fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[b
           if (name.len == 0 || name.len > 255) { return .Ok(false) }
           try buf.push(@cast<u8>(name.len))
           try buf.pushBytes(name)
-          if (op == 68) {
-            try buf.push(tag)
-            try buf.push(@cast<u8>(argc))
-            const params = f.callParameterAbisOf(abi)
-            for (var i: usize = 0; i < argc; i++) {
-              try buf.push(extensionTag(params[i].extension) | (params[i].groupRemaining << 2))
-            }
-            try writeMoreResults(&mut buf, inst.secondKind, inst.thirdKind, inst.fourthKind)
-            // The values of the other results follow the first.
-            if (inst.result + @cast<u64>(inst.resultCount()) > 255 && inst.resultCount() > 1) { return .Ok(false) }
-          }
+          if (op == 68 && !(try writeCallAbi(&mut buf, f, &inst, abi, tag, argc))) { return .Ok(false) }
+        },
+        // The address of the function is the first operand.
+        Operation.CallIndirect { fixed, abi, returnsTwice } => {
+          const argc = f.operandsOf(ids[j]).len - 1
+          const tag = callAbiTag(f, abi, argc)
+          if (fixed != ~0usize || returnsTwice || tag == 255 || argc > MAX_ARGUMENTS
+            || !(try writeCallAbi(&mut buf, f, &inst, abi, tag, argc))) { return .Ok(false) }
         },
         Operation.Shuffle { start, count } => {
           for (var i: usize = 0; i < count; i++) {
@@ -417,7 +506,7 @@ fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[b
       }
       const ops = f.operandsOf(ids[j])
       for (var i: usize = 0; i < ops.len; i++) {
-        if (!(try writeValue(&mut buf, f, ops[i]))) { return .Ok(false) }
+        if (!(try writeValue(&mut buf, f, ops[i], tables, &mut used))) { return .Ok(false) }
       }
     }
     if (prefix && b + 1 == f.blockCount() && block.exit == BlockExit.Unreachable) {
@@ -433,7 +522,7 @@ fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[b
     // Tags 6 and 7 are branches that usually hold and usually do not.
     try buf.push(@cast<u8>(exit != 2 || block.expected == noHint ? exit : block.expected == usuallyTrue ? 6 : 7))
     if (exit == 2 || exit == 3 || (exit == 0 && !f.result.isUnit())) {
-      if (!(try writeValue(&mut buf, f, block.value))) { return .Ok(false) }
+      if (!(try writeValue(&mut buf, f, block.value, tables, &mut used))) { return .Ok(false) }
     }
     if (exit == 3) {
       const cases = block.cases.asSlice()
@@ -444,7 +533,7 @@ fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[b
     if (exit == 0 && !f.secondResultKind.isUnit()) {
       const others: [3]u64 = { block.secondValue, block.thirdValue, block.fourthValue }
       for (var i: usize = 0; i < resultsOf(f) - 1; i++) {
-        if (!(try writeValue(&mut buf, f, others[i]))) { return .Ok(false) }
+        if (!(try writeValue(&mut buf, f, others[i], tables, &mut used))) { return .Ok(false) }
       }
     }
     const edges = block.edges.asSlice()
@@ -453,15 +542,20 @@ fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[b
       try buf.push(@cast<u8>(edges[i].block))
       try buf.push(@cast<u8>(passed.len))
       for (var j: usize = 0; j < passed.len; j++) {
-        if (!(try writeValue(&mut buf, f, passed[j]))) { return .Ok(false) }
+        if (!(try writeValue(&mut buf, f, passed[j], tables, &mut used))) { return .Ok(false) }
       }
     }
   }
   var tag = @cast<u16>(f.name().len)
-  if (requested && native) { tag |= REQUESTED }
+  if (requested && native) { tag |= hint == InlineHint.Always ? REQUESTED | ALWAYS : REQUESTED }
+  var front = ByteBuf.new(a)
+  if (native && !(try writeTables(&mut front, tables, &used))) { return .Ok(false) }
+  // Leave most of the room to functions without tables.
+  if (front.len() > 1 && records.len() + front.len() > 32768) { return .Ok(false) }
   try appendU16Le(records, tag)
-  try appendU16Le(records, @cast<u16>(buf.len()))
+  try appendU16Le(records, @cast<u16>(front.len() + buf.len()))
   try records.pushBytes(f.name())
+  try records.pushBytes(front.asBytes())
   return records.pushBytes(buf.asBytes())
 }
 
@@ -607,22 +701,23 @@ fn sealPrefix(a: AllocRef, records: &mut ByteBuf, f: &mut SsaFunction) -> Result
   _ = try f.unreachable()
   _ = try f.finish()
   var none: [1]bool = { false }
-  return encodeLeaf(a, records, f, none[..], false, true)
+  const tables: []const DataObject = {}
+  return encodeLeaf(a, records, f, none[..], InlineHint.Default, true, tables)
 }
 
-pub fn recordWithHint(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, requested: bool) -> Result<bool, AllocError> {
-  return recordGuard(a, records, f, ~0usize, requested)
+pub fn recordWithHint(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, hint: InlineHint) -> Result<bool, AllocError> {
+  return recordGuard(a, records, f, ~0usize, hint)
 }
 
 pub fn record(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
-  return recordGuard(a, records, f, ~0usize, false)
+  return recordGuard(a, records, f, ~0usize, InlineHint.Default)
 }
 
 fn find<'a>(records: &'a [u8], name: &[u8], onlyRequested: bool) -> &'a [u8] {
   var pos: usize = 0
   while (pos + 4 <= records.len) {
     const tag = readU16Le(records, pos)
-    const n = @cast<usize>(tag & 0x7fff)
+    const n = @cast<usize>(tag & NAME_LENGTH)
     const size = @cast<usize>(readU16Le(records, pos + 2))
     pos += 4
     if (n + size > records.len - pos) { break }
@@ -666,9 +761,17 @@ fn readOffset(data: &[u8], pos: &mut usize) -> u64 {
   return value
 }
 
-fn readValue(data: &[u8], pos: &mut usize, f: &mut SsaFunction, values: &[u64]) -> Result<u64, AllocError> {
+fn readValue(data: &[u8], pos: &mut usize, f: &mut SsaFunction, values: &[u64], tables: &[8]TableName) -> Result<u64, AllocError> {
   const id = take(data, pos)
   if (id != 255) { return .Ok(values[@cast<usize>(id)]) }
+  if (f.addressBits == 64 && *pos < data.len && data[*pos] == TABLE_ADDRESS) {
+    const at = *pos + 1
+    if (at + 9 > data.len || @cast<usize>(data[at]) >= MAX_TABLES) { return .Ok(none()) }
+    const table = tables[@cast<usize>(data[at])]
+    if (table.len == 0) { return .Ok(none()) }
+    *pos = at + 9
+    return f.definedSymbolAddress(data[table.at..table.at + table.len], readU64Le(data, at + 1), false)
+  }
   const k = f.addressBits == 64 ? readInstructionKind(take(data, pos)) : readKind(take(data, pos))
   if (k.isUnit() || *pos + 8 > data.len) { return .Ok(none()) }
   const bits = readU64Le(data, *pos)
@@ -690,12 +793,14 @@ fn readMoreResults(data: &[u8], pos: &mut usize, kinds: &mut [3]Kind) -> bool {
 
 // Rebuild into a temporary function. If a definition is out of order or the
 // record is incomplete, leave the original call and its ABI untouched.
-fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocError> {
+fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8], found: &mut Vec<DataObject>) -> Result<bool, AllocError> {
   var pos: usize = 0
+  var tables: [8]TableName = {}
   var values: [256]u64 = {}
   for (var i: usize = 0; i < 256; i++) { values[i] = none() }
   var extra: [3]Kind = { Kind.unit(), Kind.unit(), Kind.unit() }
   if (f.addressBits == 64) {
+    if (!(try readTables(a, data, &mut pos, &mut tables, found))) { return .Ok(false) }
     const size = @cast<usize>(take(data, &mut pos))
     if (pos + size > data.len) { return .Ok(false) }
     _ = try f.setFeatures(data[pos..pos + size])
@@ -745,7 +850,7 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
       const kind = take(data, &mut pos)
       const k = readInstructionKind(kind)
       if (instructionKind(k, f.addressBits == 64) != kind || (tag >= 32 && f.addressBits != 64)) { return .Ok(false) }
-      if ((tag == 31 || tag == 32) != k.isUnit() && tag != 68) { return .Ok(false) }
+      if ((tag == 31 || tag == 32) != k.isUnit() && tag != 68 && tag != 83) { return .Ok(false) }
       const id = k.isUnit() ? 255usize : @cast<usize>(take(data, &mut pos))
       if (tag == 32) {
         const size = @cast<usize>(take(data, &mut pos))
@@ -758,9 +863,9 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
         _ = try f.callWithAbi(name, args[0..0], Kind.unit(), Kind.unit(), abi)
         continue
       }
-      if (tag == 68) {
-        const size = @cast<usize>(take(data, &mut pos))
-        if (size == 0 || pos + size >= data.len) { return .Ok(false) }
+      if (tag == 68 || tag == 83) {
+        const size = tag == 83 ? 0usize : @cast<usize>(take(data, &mut pos))
+        if ((size == 0 && tag == 68) || pos + size >= data.len) { return .Ok(false) }
         const name = data[pos..pos + size]
         pos += size
         const abiTag = take(data, &mut pos)
@@ -775,14 +880,20 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
         }
         var more: [3]Kind = { Kind.unit(), Kind.unit(), Kind.unit() }
         if (!readMoreResults(data, &mut pos, &mut more) || (!more[0].isUnit() && k.isUnit())) { return .Ok(false) }
+        var target = none()
+        if (tag == 83) {
+          target = try readValue(data, &mut pos, f, values[..], &tables)
+          if (target == none() || !f.kindOf(target).isAddress()) { return .Ok(false) }
+        }
         var args: [16]u64 = {}
         for (var j: usize = 0; j < argc; j++) {
-          args[j] = try readValue(data, &mut pos, f, values[..])
+          args[j] = try readValue(data, &mut pos, f, values[..], &tables)
           if (args[j] == none()) { return .Ok(false) }
         }
         const conv = (abiTag & 1) != 0 ? CallingConvention.Silk : CallingConvention.C
         const abi = try f.addCallAbi(conv, extensionOf(abiTag >> 1), params[0..argc])
-        const r = try f.callWithAbi4(name, args[0..argc], k, more[0], more[1], more[2], abi)
+        const r = tag == 83 ? try f.callIndirectWithAbi4(target, args[0..argc], k, more[0], more[1], more[2], abi)
+          : try f.callWithAbi4(name, args[0..argc], k, more[0], more[1], more[2], abi)
         if (!k.isUnit()) { values[id] = r }
         for (var j: usize = 0; j < 3 && !more[j].isUnit(); j++) {
           if (id + j + 1 >= 255) { return .Ok(false) }
@@ -812,7 +923,7 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
         || (tag >= 62 && tag <= 65) || tag == 75 ? 1 : 2)
       var args: [3]u64 = {}
       for (var j: usize = 0; j < n; j++) {
-        args[j] = try readValue(data, &mut pos, f, values[..])
+        args[j] = try readValue(data, &mut pos, f, values[..], &tables)
         if (args[j] == none()) { return .Ok(false) }
       }
       values[id] = try f.addInstruction(op, k, args[0..n])
@@ -843,7 +954,7 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
     if (exit > 3 || (exit == 3 && f.addressBits != 64)) { return .Ok(false) }
     var v = none()
     if (exit == 2 || exit == 3 || (exit == 0 && !f.result.isUnit())) {
-      v = try readValue(data, &mut pos, f, values[..])
+      v = try readValue(data, &mut pos, f, values[..], &tables)
       if (v == none()) { return .Ok(false) }
     }
     if (exit == 3) {
@@ -863,7 +974,7 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
         if (target == 0 || target >= blocks || count > 8) { return .Ok(false) }
         var passed = Vec<u64>.new(a)
         for (var j: usize = 0; j < count; j++) {
-          const arg = try readValue(data, &mut pos, f, values[..])
+          const arg = try readValue(data, &mut pos, f, values[..], &tables)
           if (arg == none()) { return .Ok(false) }
           try passed.push(arg)
         }
@@ -887,7 +998,7 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
       counts[i] = @cast<usize>(take(data, &mut pos))
       if (targets[i] == 0 || targets[i] >= blocks || counts[i] > 8) { return .Ok(false) }
       for (var j: usize = 0; j < counts[i]; j++) {
-        const arg = try readValue(data, &mut pos, f, values[..])
+        const arg = try readValue(data, &mut pos, f, values[..], &tables)
         if (arg == none()) { return .Ok(false) }
         if (i == 0) { first[j] = arg } else { second[j] = arg }
       }
@@ -895,7 +1006,7 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
     if (exit == 0 && !extra[0].isUnit()) {
       var others: [3]u64 = { none(), none(), none() }
       for (var i: usize = 0; i < 3 && !extra[i].isUnit(); i++) {
-        others[i] = try readValue(data, &mut pos, f, values[..])
+        others[i] = try readValue(data, &mut pos, f, values[..], &tables)
         if (others[i] == none() || v == none()) { return .Ok(false) }
       }
       _ = try f.retValues(v, others[0], others[1], others[2])
@@ -936,7 +1047,8 @@ pub fn forwardWord(a: AllocRef, out: &mut ByteBuf, records: &[u8], name: &[u8]) 
   const bytes = find(records, name, false)
   if (bytes.len == 0) { return .Ok(false) }
   var body = try SsaFunction.make(a, name, 64)
-  if (!(try decode(a, &mut body, bytes)) || !combinesWords(&body)) { return .Ok(false) }
+  var tables = Vec<DataObject>.new(a)
+  if (!(try decode(a, &mut body, bytes, &mut tables)) || !combinesWords(&body)) { return .Ok(false) }
   return appendNamed(out, records, name)
 }
 
@@ -961,7 +1073,7 @@ impl ImportIndex {
     for (var pass = 0usize; pass < 2; pass++) {
       var pos = 0usize
       while (pos + 4 <= records.len) {
-        const n = @cast<usize>(readU16Le(records, pos) & 0x7fff)
+        const n = @cast<usize>(readU16Le(records, pos) & NAME_LENGTH)
         const size = @cast<usize>(readU16Le(records, pos + 2))
         if (n + size > records.len - pos - 4) { break }
         if (pass == 0) {
@@ -981,6 +1093,16 @@ impl ImportIndex {
     return .Ok(ImportIndex { .slots = slots })
   }
 
+  fn isAlways(self: &Self, records: &[u8], name: &[u8]) -> bool {
+    const slots = self.slots.asSlice()
+    for (var at = hashName(name) & (slots.len - 1); slots[at] != 0; at = (at + 1) & (slots.len - 1)) {
+      const pos = slots[at] - 1
+      const tag = readU16Le(records, pos)
+      if (sameBytes(records[pos + 4..pos + 4 + @cast<usize>(tag & NAME_LENGTH)], name)) { return (tag & ALWAYS) != 0 }
+    }
+    return false
+  }
+
   // What `find` answers.
   fn find<'a>(self: &Self, records: &'a [u8], name: &[u8], onlyRequested: bool) -> &'a [u8] {
     const slots = self.slots.asSlice()
@@ -988,7 +1110,7 @@ impl ImportIndex {
     while (slots[at] != 0) {
       const pos = slots[at] - 1
       const tag = readU16Le(records, pos)
-      const n = @cast<usize>(tag & 0x7fff)
+      const n = @cast<usize>(tag & NAME_LENGTH)
       if ((!onlyRequested || (tag & REQUESTED) != 0) && sameBytes(records[pos + 4..pos + 4 + n], name)) {
         return records[pos + 4 + n..pos + 4 + n + @cast<usize>(readU16Le(records, pos + 2))]
       }
@@ -998,7 +1120,13 @@ impl ImportIndex {
   }
 }
 
-fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex, selective: bool, direct: bool) -> Result<bool, AllocError> {
+fn holds(tables: &[DataObject], name: &[u8]) -> bool {
+  for (var i: usize = 0; i < tables.len; i++) { if (sameBytes(tables[i].symbol.asBytes(), name)) { return true } }
+  return false
+}
+
+// Adds the tables of what it inlines to `tables`, or leaves functions with tables alone without it.
+fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex, selects: bool, direct: bool, tables: Option<&mut Vec<DataObject>>) -> Result<bool, AllocError> {
   const large = caller.heldCount() > 1024
   if (caller.hasIndirectBranch() || caller.hasReturnsTwice() || (large && caller.addressBits != 64)) { return .Ok(false) }
   const count = caller.instructionCount()
@@ -1017,6 +1145,8 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &I
     const inst = caller.instruction(i)
     if (inst.removed) { continue }
     if let Operation.Call { symbol, abi, .. } = inst.operation {
+      const always = selects && direct && caller.heldCount() <= ASKED_CALLER && index.isAlways(records, caller.symbolName(symbol))
+      const selective = selects && !always
       // A tiny field accessor or predicate replaces a call with a load
       // or comparison. In large Direct callers, restrict imports to these
       // leaves and early returns that can avoid a whole call.
@@ -1024,8 +1154,8 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &I
       const guard = selective && inst.kind.isUnit() && caller.operandsOf(i).len == 2
         && abi < caller.callAbiCount() && caller.callAbi(abi).parameterCount == 2 && !caller.callParameterAbisOf(abi)[0].sret
       // So does arithmetic on integers: a mixing step of a hash, or a test of a few bits.
-      const small = direct && !accessor && inst.kind.isInteger() && !inst.kind.isVector()
-      if (direct && large && !accessor && !guard && !small) { continue }
+      const small = direct && !always && !accessor && inst.kind.isInteger() && !inst.kind.isVector()
+      if (direct && large && !accessor && !guard && !small && !always) { continue }
       if (guard) {
         const ops = caller.operandsOf(i)
         if (!caller.kindOf(ops[0]).isAddress() || !modeParameter(caller.kindOf(ops[1]))) { continue }
@@ -1059,7 +1189,8 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &I
       // calls. A self-call must not import its own early return.
       if (data.len == 0 || sameBytes(caller.name(), name)) { continue }
       var callee = try SsaFunction.make(a, name, caller.addressBits)
-      if (!(try decode(a, &mut callee, data))) { continue }
+      var found = Vec<DataObject>.new(a)
+      if (!(try decode(a, &mut callee, data, &mut found)) || (!found.isEmpty() && Type.isVariant(&tables, .None))) { continue }
       const cost = importCost(&callee)
       const step = accessor && direct && (cost > 6 || callee.symbolCount() != 0)
       if (step && (cost > STEP_COST || callee.symbolCount() > 1 || !callee.secondResultKind.isUnit())) { continue }
@@ -1084,9 +1215,9 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &I
       const wrapper = selective && callee.symbolCount() >= 2
       if (wrapper && (direct || cost > 48 || !inst.kind.isInteger())) { continue }
       if (!wrapper && !guard && !step && large && selective && !inst.kind.isFloat() && (cost > 24 || callee.blockCount() != 1)) { continue }
-      const numeric = direct && inst.kind.isFloat()
+      const numeric = direct && !always && inst.kind.isFloat()
       if (numeric && (callee.symbolCount() != 0 || !callee.secondResultKind.isUnit())) { continue }
-      if (!wrapper && !step && !small && (accessor || (direct && !numeric && !guard)) && (cost > 12 || callee.blockCount() != 1)) { continue }
+      if (!wrapper && !step && !small && (accessor || (direct && !always && !numeric && !guard)) && (cost > 12 || callee.blockCount() != 1)) { continue }
       // A large imported body can push a small wrapper over the local
       // inliner budget. Reserve that expansion for callers with loops.
       var fallback = wrapper
@@ -1135,6 +1266,11 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &I
         if (!tiny && !asked) { budget -= cost }
         stack -= bytes < stack ? bytes : stack
         changed = true
+        if let .Some(all) = &mut tables {
+          for (var j: usize = 0; j < found.len(); j++) {
+            if (!holds(all.asSlice(), found.at(j).symbol.asBytes())) { try all.push(try found.at(j).clone(a)) }
+          }
+        }
       }
     }
   }
@@ -1143,24 +1279,26 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &I
 
 pub fn inlineImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8]) -> Result<bool, AllocError> {
   const index = try ImportIndex.of(a, records)
-  return importLeaves(a, caller, records, &index, false, false)
+  return importLeaves(a, caller, records, &index, false, false, .None)
 }
 
-/// `inlineImports` with the index of `records`.
-pub fn inlineIndexed(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex) -> Result<bool, AllocError> {
-  return importLeaves(a, caller, records, index, false, false)
+/// `inlineImports` with the index of `records`. The caller's unit has to define what this adds to
+/// `tables`.
+pub fn inlineIndexed(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex, tables: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+  return importLeaves(a, caller, records, index, false, false, .Some(tables))
 }
 
 /// Import small accessors, aggregate constructors and numeric helpers
 /// with by-value inputs into larger LLVM callers.
 pub fn inlineLlvmImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex) -> Result<bool, AllocError> {
-  return importLeaves(a, caller, records, index, true, false)
+  return importLeaves(a, caller, records, index, true, false, .None)
 }
 
 /// Import accessors and early returns. Medium Direct callers can also
-/// import constructors and numeric leaves to avoid aggregate copies.
-pub fn inlineDirectImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex) -> Result<bool, AllocError> {
-  return importLeaves(a, caller, records, index, true, true)
+/// import constructors and numeric leaves to avoid aggregate copies. `always_inline` functions
+/// come as `inlineIndexed` takes them.
+pub fn inlineDirectImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex, tables: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+  return importLeaves(a, caller, records, index, true, true, .Some(tables))
 }
 
 test "wasm_inline round trips a branch and declines truncated or incompatible records" {
@@ -1201,6 +1339,7 @@ test "wasm_inline round trips a branch and declines truncated or incompatible re
 
 test "x86 inline records preserve 64-bit addresses and target feature requirements" {
   var a = testAlloc()
+  var noTables = Vec<DataObject>.new(a)
   var leaf = expectOk(SsaFunction.make(a, "read", 64))
   leaf.setResult(Kind.integer(64))
   _ = expectOk(leaf.setFeatures("+bmi2"))
@@ -1235,7 +1374,7 @@ test "x86 inline records preserve 64-bit addresses and target feature requiremen
   _ = expectOk(accessor.finish())
   expectTrue(expectOk(record(a, &mut buf, &accessor)))
   var decoded = expectOk(SsaFunction.make(a, "readByte", 64))
-  expectTrue(expectOk(decode(a, &mut decoded, find(buf.asBytes(), "readByte", false))))
+  expectTrue(expectOk(decode(a, &mut decoded, find(buf.asBytes(), "readByte", false), &mut noTables)))
   expectTrue(match decoded.instruction(0).operation { Operation.Offset { offset } => offset == 512, _ => false })
   expectTrue(match decoded.instruction(1).operation { Operation.Load { offset, .. } => offset == 65536, _ => false })
 
@@ -1258,7 +1397,7 @@ test "x86 inline records preserve 64-bit addresses and target feature requiremen
   expectFalse(expectOk(inlineLlvmImports(a, &mut caller, buf.asBytes(), &index)))
   expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())))
   var requested = ByteBuf.new(a)
-  expectTrue(expectOk(recordWithHint(a, &mut requested, &leaf, true)))
+  expectTrue(expectOk(recordWithHint(a, &mut requested, &leaf, InlineHint.Hint)))
   expectFalse(expectOk(inlineImports(a, &mut caller, requested.asBytes())))
   _ = expectOk(caller.setFeatures("+bmi2"))
   expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())))
@@ -1282,10 +1421,10 @@ test "x86 inline records preserve 64-bit addresses and target feature requiremen
   _ = expectOk(guarded.finish())
   buf.clear()
   expectFalse(expectOk(record(a, &mut buf, &guarded)))
-  expectFalse(expectOk(recordGuard(a, &mut buf, &guarded, 1, false)))
-  expectTrue(expectOk(recordGuard(a, &mut buf, &guarded, 0, false)))
+  expectFalse(expectOk(recordGuard(a, &mut buf, &guarded, 1, InlineHint.Default)))
+  expectTrue(expectOk(recordGuard(a, &mut buf, &guarded, 0, InlineHint.Default)))
   var copy = expectOk(SsaFunction.make(a, "guarded", 64))
-  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "guarded", false))))
+  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "guarded", false), &mut noTables)))
   expectTrue(copy.symbolCount() == 1 && expectOk(copy.symbolIndex("handler")) == 0)
   expectNone(expectOk(ssa_verification.check(a, &copy)))
 
@@ -1303,9 +1442,9 @@ test "x86 inline records preserve 64-bit addresses and target feature requiremen
   _ = expectOk(wrap.ret(got))
   _ = expectOk(wrap.finish())
   buf.clear()
-  expectTrue(expectOk(recordGuard(a, &mut buf, &wrap, 0, true)))
+  expectTrue(expectOk(recordGuard(a, &mut buf, &wrap, 0, InlineHint.Hint)))
   var roundTrip = expectOk(SsaFunction.make(a, "wrap", 64))
-  expectTrue(expectOk(decode(a, &mut roundTrip, find(buf.asBytes(), "wrap", false))))
+  expectTrue(expectOk(decode(a, &mut roundTrip, find(buf.asBytes(), "wrap", false), &mut noTables)))
   expectTrue(roundTrip.operandsOf(0)[0] == roundTrip.arguments.asSlice()[0])
   expectTrue(roundTrip.block(0).value == roundTrip.instruction(0).result)
   expectNone(expectOk(ssa_verification.check(a, &roundTrip)))
@@ -1340,6 +1479,7 @@ test "large x86 callers inline tiny unrequested leaves" {
 
 test "x86 inline body round trip preserves both register results" {
   var a = testAlloc()
+  var noTables = Vec<DataObject>.new(a)
   var leaf = expectOk(SsaFunction.make(a, "pair", 64))
   leaf.setResults(Kind.floating(64), Kind.integer(32))
   var x = expectOk(leaf.argument(Kind.floating(64)))
@@ -1352,7 +1492,7 @@ test "x86 inline body round trip preserves both register results" {
   expectTrue(expectOk(record(a, &mut buf, &leaf)))
   var data = find(buf.asBytes(), "pair", false)
   var copy = expectOk(SsaFunction.make(a, "pair", 64))
-  expectTrue(expectOk(decode(a, &mut copy, data)))
+  expectTrue(expectOk(decode(a, &mut copy, data, &mut noTables)))
   expectTrue(copy.result.equals(Kind.floating(64)))
   expectTrue(copy.secondResultKind.equals(Kind.integer(32)))
   expectTrue(copy.block(0).secondValue == copy.arguments.asSlice()[1])
@@ -1367,6 +1507,7 @@ fn sameName(a: &[u8], b: str) -> bool {
 
 test "x86 inline records round trip switches, wide offsets, rotates and public calls" {
   var a = testAlloc()
+  var noTables = Vec<DataObject>.new(a)
   var leaf = expectOk(SsaFunction.make(a, "pick", 64))
   leaf.setResult(Kind.integer(16))
   var p = expectOk(leaf.argument(Kind.address(64)))
@@ -1389,7 +1530,7 @@ test "x86 inline records round trip switches, wide offsets, rotates and public c
   var buf = ByteBuf.new(a)
   expectTrue(expectOk(record(a, &mut buf, &leaf)))
   var copy = expectOk(SsaFunction.make(a, "pick", 64))
-  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "pick", false))))
+  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "pick", false), &mut noTables)))
   expectNone(expectOk(ssa_verification.check(a, &copy)))
   expectTrue(copy.block(0).exit == BlockExit.Switch && copy.block(0).cases.len() == 1 && copy.block(0).cases.asSlice()[0] == 3)
   var found = false
@@ -1416,7 +1557,7 @@ test "x86 inline records round trip switches, wide offsets, rotates and public c
     var kept = ByteBuf.new(a)
     expectTrue(expectOk(record(a, &mut kept, &f)))
     var again = expectOk(SsaFunction.make(a, "guard", 64))
-    expectTrue(expectOk(decode(a, &mut again, find(kept.asBytes(), "guard", false))))
+    expectTrue(expectOk(decode(a, &mut again, find(kept.asBytes(), "guard", false), &mut noTables)))
     expectEqual(again.block(0).expected, hints[i])
   }
   // A wrapper over another public helper keeps its call, arguments and ABI;
@@ -1438,9 +1579,9 @@ test "x86 inline records round trip switches, wide offsets, rotates and public c
   expectFalse(expectOk(record(a, &mut refused, &wrap)))
   var calls = ByteBuf.new(a)
   var allowed: [1]bool = { true }
-  expectTrue(expectOk(recordCalls(a, &mut calls, &wrap, allowed[..], false)))
+  expectTrue(expectOk(recordCalls(a, &mut calls, &wrap, allowed[..], InlineHint.Default, noTables.asSlice())))
   var back = expectOk(SsaFunction.make(a, "wrap", 64))
-  expectTrue(expectOk(decode(a, &mut back, find(calls.asBytes(), "wrap", false))))
+  expectTrue(expectOk(decode(a, &mut back, find(calls.asBytes(), "wrap", false), &mut noTables)))
   expectNone(expectOk(ssa_verification.check(a, &back)))
   var sawCall = false
   for (var i: usize = 0; i < back.instructionCount(); i++) {
@@ -1481,6 +1622,7 @@ fn callAbiTag(f: &SsaFunction, abi: usize, argc: usize) -> u8 {
 
 test "x86 inline mode guards preserve fallback ABI and decline observable prefixes" {
   var a = testAlloc()
+  var noTables = Vec<DataObject>.new(a)
   var f = expectOk(SsaFunction.make(a, "update", 64))
   f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
   var obj = expectOk(f.argument(Kind.address(64)))
@@ -1509,7 +1651,7 @@ test "x86 inline mode guards preserve fallback ABI and decline observable prefix
   var buf = ByteBuf.new(a)
   expectTrue(expectOk(recordPrefix(a, &mut buf, &f)))
   var copy = expectOk(SsaFunction.make(a, "update", 64))
-  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "update", false))))
+  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "update", false), &mut noTables)))
   expectTrue(copy.symbolCount() == 1 && expectOk(copy.symbolIndex("update")) == 0)
   expectTrue(copy.callAbiCount() == 1 && copy.callParameterAbisOf(0)[1].extension == AbiExtension.Unsigned)
   expectNone(expectOk(ssa_verification.check(a, &copy)))
@@ -1553,6 +1695,7 @@ test "forward only bounded word arithmetic for generic callers" {
 
 test "x86 inline records round trip operations on four singles" {
   var a = testAlloc()
+  var noTables = Vec<DataObject>.new(a)
   const four = Kind.vector(Kind.floating(32), 4)
   const words = Kind.vector(Kind.integer(64), 2)
   const operations: [6]ArchOperation = {
@@ -1580,7 +1723,7 @@ test "x86 inline records round trip operations on four singles" {
   var buf = ByteBuf.new(a)
   expectTrue(expectOk(record(a, &mut buf, &leaf)))
   var copy = expectOk(SsaFunction.make(a, "lanes", 64))
-  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "lanes", false))))
+  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "lanes", false), &mut noTables)))
   expectNone(expectOk(ssa_verification.check(a, &copy)))
   var found = 0usize
   for (var i: usize = 0; i < copy.instructionCount(); i++) {
@@ -1601,6 +1744,7 @@ test "x86 inline records round trip operations on four singles" {
 
 test "native inline records round trip aggregates of four singles passed and returned" {
   var a = testAlloc()
+  var noTables = Vec<DataObject>.new(a)
   const single = Kind.floating(32)
   const four = Kind.vector(single, 4)
   var leaf = expectOk(SsaFunction.make(a, "lanes", 64))
@@ -1634,9 +1778,9 @@ test "native inline records round trip aggregates of four singles passed and ret
   expectNone(expectOk(ssa_verification.check(a, &leaf)))
   var buf = ByteBuf.new(a)
   const callable: [1]bool = { true }
-  expectTrue(expectOk(recordCalls(a, &mut buf, &leaf, callable[..], true)))
+  expectTrue(expectOk(recordCalls(a, &mut buf, &leaf, callable[..], InlineHint.Hint, noTables.asSlice())))
   var copy = expectOk(SsaFunction.make(a, "lanes", 64))
-  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "lanes", false))))
+  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "lanes", false), &mut noTables)))
   expectNone(expectOk(ssa_verification.check(a, &copy)))
   expectTrue(copy.result.equals(single) && copy.secondResultKind.equals(single))
   expectTrue(copy.thirdResultKind.equals(single) && copy.fourthResultKind.equals(single))
