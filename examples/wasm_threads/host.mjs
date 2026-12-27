@@ -22,5 +22,8 @@ const workers = Array.from({ length: 4 }, () => threads.run(guest.worker()))
 assert.equal(guest.addUp(4), 1)
 guest.close()
 await Promise.all(workers)
+// A worker that comes too late returns at once, and no thread waits for it.
+await threads.run(guest.worker())
+assert.equal(guest.addUp(1), 0)
 await threads.close()
 console.log('threads passed')
