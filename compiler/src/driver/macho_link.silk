@@ -30,6 +30,7 @@ import driver.macho_input {
 import driver.macho_resolve as macho_resolve
 import driver.macho_resolve { NativeManifest }
 import driver.macho_unwind as macho_unwind
+import driver.worker_group { runEach }
 import semantic.content_hash { ContentHash }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
@@ -86,6 +87,8 @@ pub owned struct LinkOptions {
   /// Native input fingerprint used by incremental validation.
   pub nativeFingerprintHigh: u64,
   pub nativeFingerprintLow: u64,
+  /// Up to how many threads link. More than one needs an allocator that threads can share.
+  pub threads: usize,
 }
 
 impl LinkOptions {
@@ -102,6 +105,7 @@ impl LinkOptions {
       .rpaths = Vec<ByteBuf>.new(a),
       .nativeFingerprintHigh = 0,
       .nativeFingerprintLow = 0,
+      .threads = 1,
     }
     return o
   }
@@ -356,27 +360,11 @@ fn alignUp(val: u64, align: u64) -> u64 {
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
-  if (a.len != b.len) {
-    return false
+  if (a.len != b.len) { return false }
+  if (a.len == 0) { return true }
+  return unsafe {
+    @memcmp(@cast<*const void>(a.ptr), @cast<*const void>(b.ptr), a.len) == 0
   }
-  var i: usize = 0
-  while (i < a.len) {
-    if (a[i] != b[i]) {
-      return false
-    }
-    i = i + 1
-  }
-  return true
-}
-
-fn zeroedBuf(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
-  var out = try ByteBuf.withCapacity(a, len)
-  var i: usize = 0
-  while (i < len) {
-    try out.push(0)
-    i = i + 1
-  }
-  return .Ok(out)
 }
 
 fn patchU64Le(out: &mut ByteBuf, at: usize, value: u64) {
@@ -530,6 +518,28 @@ pub fn codeSignatureHashOffset(identifierLen: usize) -> u64 {
   return 20u64 + 88u64 + @cast<u64>(identifierLen) + 1u64
 }
 
+// So many pages at a time are for one thread.
+const PAGE_SHARE: usize = 64
+
+struct Pages<'a> {
+  image: &'a [u8],
+  digests: &'a mut [u8],
+}
+
+fn hashPages(context: *const void, n: usize) -> bool {
+  unsafe {
+    const pages = &*@cast<*const Pages>(context)
+    var at = n * PAGE_SHARE * 4096
+    const end = pages.image.len - at < PAGE_SHARE * 4096 ? pages.image.len : at + PAGE_SHARE * 4096
+    while (at < end) {
+      const digest = Sha256.hash(pages.image[at..(end - at < 4096 ? end : at + 4096)])
+      _ = @memcpy(@cast<*void>(pages.digests.ptr + at / 128), @cast<*const void>(&digest.bytes), 32)
+      at += 4096
+    }
+  }
+  return true
+}
+
 /// Builds a valid Apple Silicon ad-hoc SHA-256 `LC_CODE_SIGNATURE` blob (`CSMAGIC_EMBEDDED_SIGNATURE`
 /// + `CSMAGIC_CODEDIRECTORY` v`0x20400`, `CS_ADHOC | CS_LINKER_SIGNED`) hashing every 4 KB page of
 /// `imagePrefix` (`0 .. imagePrefix.len`).
@@ -539,6 +549,7 @@ pub fn encodeAdHocCodeSignature(
   textFileSize: u64,
   identifier: &[u8],
   shared: bool,
+  threads: usize,
 ) -> Result<ByteBuf, AllocError> {
   var defaultIdent: &[u8] = "silk-direct"
   var ident = (identifier.len > 0) ? identifier : defaultIdent
@@ -586,18 +597,11 @@ pub fn encodeAdHocCodeSignature(
   _ = try enc.byte(&mut out, 0)
 
   // SHA-256 hash over each 4 KB page `0 .. nCodeSlots - 1`.
-  var p: u64 = 0
-  while (p < nCodeSlots) {
-    var start = @cast<usize>(p * codeSignPageSize())
-    var rem = imagePrefix.len - start
-    var chunkLen: usize = (rem < 4096) ? rem : 4096
-    var digest = Sha256.hash(imagePrefix[start..start + chunkLen])
-    try out.pushBytes(digest.asBytes())
-    p = p + 1u64
-  }
-
-  while (@cast<u64>(out.len()) < totalPadded) {
-    _ = try enc.byte(&mut out, 0)
+  const at = out.len()
+  try out.pushRepeated(0, @cast<usize>(totalPadded) - at)
+  const pages: Pages = { .image = imagePrefix, .digests = out.asMutBytes()[at..] }
+  unsafe {
+    try runEach(a, @cast<*const void>(&pages), &hashPages, (@cast<usize>(nCodeSlots) + PAGE_SHARE - 1) / PAGE_SHARE, threads)
   }
   return .Ok(out)
 }
@@ -762,13 +766,14 @@ fn symFind(tab: &LinkSymTab, name: &[u8]) -> usize {
   return NO_ENTRY
 }
 
-fn symTabIntern(
+// `h` is `InternIndex.hashBytes(0, name)`.
+fn symTabInternHashed(
   a: AllocRef,
   tab: &mut LinkSymTab,
   name: &[u8],
+  h: u64,
   synthesize: bool,
 ) -> Result<usize, AllocError> {
-  var h = InternIndex.hashBytes(0, name)
   {
     var entries = tab.entries.asSlice()
     var at = tab.index.first(h)
@@ -809,6 +814,10 @@ fn symTabIntern(
   try tab.entries.push(entry)
   _ = try tab.index.record(h)
   return .Ok(idx)
+}
+
+fn symTabIntern(a: AllocRef, tab: &mut LinkSymTab, name: &[u8], synthesize: bool) -> Result<usize, AllocError> {
+  return symTabInternHashed(a, tab, name, InternIndex.hashBytes(0, name), synthesize)
 }
 
 // ---- `LC_DYLD_CHAINED_FIXUPS` builder (`DYLD_CHAINED_PTR_64_OFFSET`, format 6) ----
@@ -1110,6 +1119,38 @@ fn encodeExportsTrie(a: AllocRef, symbols: &[LinkSym], imageBase: u64) -> Result
   return macho_exports.encode(a, exports.asSlice())
 }
 
+// The exports and the UUID have to do with nothing else, and each takes some time.
+struct Tail<'a> {
+  alloc: AllocRef,
+  symbols: &'a [LinkSym],
+  imageBase: u64,
+  text: &'a [u8],
+  constants: &'a [u8],
+  data: &'a [u8],
+  exports: ByteBuf,
+  uuid: ContentHash,
+}
+
+fn makeTail(context: *const void, n: usize) -> bool {
+  unsafe {
+    const tail = @cast<*Tail>(@cast<usize>(context))
+    if (n == 0) {
+      match encodeExportsTrie((*tail).alloc, (*tail).symbols, (*tail).imageBase) {
+        .Ok(trie) => { _ = replace(&mut (*tail).exports, trie) },
+        .Err(_) => { return false },
+      }
+      return true
+    }
+    // The same program always has the same UUID.
+    var hash = ContentHash.stream()
+    ContentHash.append(&mut hash, (*tail).text)
+    ContentHash.append(&mut hash, (*tail).constants)
+    ContentHash.append(&mut hash, (*tail).data)
+    (*tail).uuid = ContentHash.finish(hash)
+  }
+  return true
+}
+
 // ---- Section/Segment Command Writers & Helpers ----
 fn emitSegmentCmd(
   out: &mut ByteBuf,
@@ -1168,6 +1209,12 @@ pub fn funcBodyCap(codeSize: u64) -> u64 {
   return alignUp(raw, 16u64)
 }
 
+// Fills the text up to `size` with `nop`.
+fn padText(text: &mut ByteBuf, size: u64) -> Result<bool, AllocError> {
+  while (@cast<u64>(text.len()) < size) { _ = try enc.nop(text) }
+  return .Ok(true)
+}
+
 fn boundedHeadroom(base: u64, minBytes: u64, maxBytes: u64) -> u64 {
   var proportional = base / 4u64
   if (proportional < minBytes) {
@@ -1179,17 +1226,16 @@ fn boundedHeadroom(base: u64, minBytes: u64, maxBytes: u64) -> u64 {
   return proportional
 }
 
-fn mapTextOff(origOff: u64, funcs: &[SilkFuncMeta], paddedOffs: &[u64], incremental: bool) -> u64 {
-  if (!incremental || funcs.len == 0) {
-    return origOff
+// The last function that starts at or before `origOff`, or the first one. Most callers ask in order:
+// `near` is what it returned before.
+fn funcBefore(funcs: &[SilkFuncMeta], origOff: u64, near: usize) -> usize {
+  var lo = near
+  if (funcs[lo].textOff <= origOff) {
+    if (lo + 1 == funcs.len || funcs[lo + 1].textOff > origOff) { return lo }
+    lo++
+    if (lo + 1 == funcs.len || funcs[lo + 1].textOff > origOff) { return lo }
   }
-  var last = funcs.len - 1
-  var end = funcs[last].textOff + funcs[last].codeSize
-  if (origOff >= end) {
-    var cap = funcBodyCap(funcs[last].codeSize)
-    return paddedOffs[last] + cap + origOff - end
-  }
-  var lo: usize = 0
+  lo = 0
   var hi = funcs.len
   while (lo + 1 < hi) {
     var mid = lo + (hi - lo) / 2
@@ -1199,28 +1245,46 @@ fn mapTextOff(origOff: u64, funcs: &[SilkFuncMeta], paddedOffs: &[u64], incremen
       hi = mid
     }
   }
-  return paddedOffs[lo] + (origOff - funcs[lo].textOff)
+  return lo
+}
+
+fn mapTextNear(origOff: u64, funcs: &[SilkFuncMeta], paddedOffs: &[u64], incremental: bool, near: &mut usize) -> u64 {
+  if (!incremental || funcs.len == 0) {
+    return origOff
+  }
+  var last = funcs.len - 1
+  var end = funcs[last].textOff + funcs[last].codeSize
+  if (origOff >= end) {
+    var cap = funcBodyCap(funcs[last].codeSize)
+    return paddedOffs[last] + cap + origOff - end
+  }
+  *near = funcBefore(funcs, origOff, *near)
+  return paddedOffs[*near] + (origOff - funcs[*near].textOff)
+}
+
+fn mapTextOff(origOff: u64, funcs: &[SilkFuncMeta], paddedOffs: &[u64], incremental: bool) -> u64 {
+  var near: usize = 0
+  return mapTextNear(origOff, funcs, paddedOffs, incremental, &mut near)
 }
 
 fn copySliceInto(dst: &mut ByteBuf, at: usize, src: &[u8]) {
   if (src.len == 0) {
     return
   }
-  var dstMut = dst.asMutBytes()
-  var i: usize = 0
-  while (i < src.len) {
-    dstMut[at + i] = src[i]
-    i = i + 1
-  }
+  var to = dst.asMutBytes()[at..at + src.len]
+  unsafe { _ = @memcpy(@cast<*void>(to.ptr), @cast<*const void>(src.ptr), src.len) }
+}
+
+fn padTo(buf: &mut ByteBuf, size: u64) -> Result<bool, AllocError> {
+  const len = @cast<u64>(buf.len())
+  return len < size ? buf.pushRepeated(0, @cast<usize>(size - len)) : .Ok(true)
 }
 
 fn appendAtOffset(bin: &mut ByteBuf, targetOff: u64, data: &[u8]) -> Result<bool, AllocError> {
   if (data.len == 0) {
     return .Ok(true)
   }
-  while (@cast<u64>(bin.len()) < targetOff) {
-    _ = try enc.byte(bin, 0)
-  }
+  _ = try padTo(bin, targetOff)
   return bin.pushBytes(data)
 }
 
@@ -1354,52 +1418,65 @@ fn findLocalGot(slots: &[LocalGot], index: &InternIndex, section: usize, offset:
   return NO_ENTRY
 }
 
-fn findSilkFuncAtTextOff(funcs: &[SilkFuncMeta], origOff: u64) -> usize {
+fn findSilkFuncAtTextOff(funcs: &[SilkFuncMeta], origOff: u64, near: &mut usize) -> usize {
   if (funcs.len == 0) {
     return NO_ENTRY
   }
-  var lo: usize = 0
-  var hi = funcs.len
-  while (lo + 1 < hi) {
-    var mid = lo + (hi - lo) / 2
-    if (funcs[mid].textOff <= origOff) {
-      lo = mid
-    } else {
-      hi = mid
-    }
-  }
-  if (origOff >= funcs[lo].textOff && origOff < funcs[lo].textOff + funcs[lo].codeSize) {
-    return lo
-  }
-  return NO_ENTRY
+  *near = funcBefore(funcs, origOff, *near)
+  const at = *near
+  return origOff >= funcs[at].textOff && origOff < funcs[at].textOff + funcs[at].codeSize ? at : NO_ENTRY
 }
 
-fn applySectionRelocs(
-  a: AllocRef,
-  buf: &mut ByteBuf,
-  bufferVm: u64,
-  sectionIndex: usize,
-  section: &InputSection,
-  sectionVaddrs: &[u64],
-  symbols: &LinkSymTab,
-  localGots: &[LocalGot],
-  localGotIdx: &InternIndex,
+// What relocations need to know.
+struct Scope<'a> {
+  sections: &'a [InputSection],
+  sectionVaddrs: &'a [u64],
+  symbols: &'a LinkSymTab,
+  // The symbols that relocations refer to, those of a section from `starts[section]` on.
+  targets: &'a [u32],
+  starts: &'a [usize],
+  localGots: &'a [LocalGot],
+  localGotIdx: &'a InternIndex,
   gotVm: u64,
   stubsVm: u64,
   templateVm: u64,
-  funcs: &[SilkFuncMeta],
-  bodyOffs: &[u64],
+  funcs: &'a [SilkFuncMeta],
+  bodyOffs: &'a [u64],
   incremental: bool,
+}
+
+// The relocations `from .. to` of a section.
+struct RelocRange { section: usize, from: usize, to: usize }
+
+fn applyRelocs(
+  a: AllocRef,
+  buf: &mut ByteBuf,
+  bufferVm: u64,
+  scope: &Scope,
+  range: RelocRange,
   sites: &mut Vec<ChainedFixupSite>,
   frameOffsets: &mut Vec<u64>,
 ) -> Result<bool, LinkError> {
+  const sectionIndex = range.section
+  const section = &scope.sections[sectionIndex]
+  const sectionVaddrs = scope.sectionVaddrs
+  const symbols = scope.symbols
+  const targets = scope.targets[scope.starts[sectionIndex]..scope.starts[sectionIndex + 1]]
+  const localGots = scope.localGots
+  const gotVm = scope.gotVm
+  const funcs = scope.funcs
+  const bodyOffs = scope.bodyOffs
+  const incremental = scope.incremental
+  const hasTemplates = sameBytes(section.name.asBytes(), "__thread_vars")
+  var nearSite: usize = 0
+  var nearTarget: usize = 0
   var relocs = section.relocs.asSlice()
   var entries = symbols.entries.asSlice()
   var segment = macho_image_layout.segmentIndex(section.segment.asBytes())
-  var i: usize = 0
-  while (i < relocs.len) {
+  var i = range.from
+  while (i < range.to) {
     var rel = &relocs[i]
-    var off = (sectionIndex == 0) ? mapTextOff(rel.offset, funcs, bodyOffs, incremental) : rel.offset
+    var off = (sectionIndex == 0) ? mapTextNear(rel.offset, funcs, bodyOffs, incremental, &mut nearSite) : rel.offset
     var siteVm = sectionVaddrs[sectionIndex] + off
     var patch = siteVm - bufferVm
     var width: u64 = (
@@ -1422,19 +1499,16 @@ fn applySectionRelocs(
         return .Err(linkError(a, "invalid relocation target section"))
       }
       target = sectionVaddrs[rel.localSection]
-      + ((rel.localSection == 0) ? mapTextOff(rel.localOffset, funcs, bodyOffs, incremental) : rel.localOffset)
+      + ((rel.localSection == 0) ? mapTextNear(rel.localOffset, funcs, bodyOffs, incremental, &mut nearTarget) : rel.localOffset)
       if (rel.relType == macho_input.rPointerToGot32() || rel.relType == macho_input.rPointerToGot64()) {
-        var slot = findLocalGot(localGots, localGotIdx, rel.localSection, rel.localOffset)
+        var slot = findLocalGot(localGots, scope.localGotIdx, rel.localSection, rel.localOffset)
         if (slot == NO_ENTRY) {
           return .Err(linkError(a, "local pointer-to-GOT relocation has no slot"))
         }
         target = gotVm + @cast<u64>(slot) * 8u64
       }
     } else {
-      symbolIndex = symFind(symbols, rel.symbol.asBytes())
-      if (symbolIndex == NO_ENTRY) {
-        return .Err(linkError2(a, "unresolved relocation: ", rel.symbol.asBytes()))
-      }
+      symbolIndex = @cast<usize>(targets[i])
       var symbol = &entries[symbolIndex]
       dynamic = symbol.isDynamic || (symbol.weak && !symbol.privateExtern)
       bindOrdinal = symbol.bindOrdinal
@@ -1458,7 +1532,7 @@ fn applySectionRelocs(
         target = gotVm + @cast<u64>(symbol.tlvpSlotIdx) * 8u64
         dynamic = false
       } else if (rel.relType == macho_input.rBranch26() && symbol.stubIdx != NO_ENTRY) {
-        target = stubsVm + @cast<u64>(symbol.stubIdx) * 12u64
+        target = scope.stubsVm + @cast<u64>(symbol.stubIdx) * 12u64
         dynamic = false
       } else if (
         incremental
@@ -1469,10 +1543,8 @@ fn applySectionRelocs(
         && !dynamic
         && symbol.thunkSlot < funcs.len
       ) {
-        var bodyEnd = symbol.bodyVaddr + funcs[symbol.thunkSlot].codeSize
-        if (siteVm >= symbol.bodyVaddr && siteVm < bodyEnd) {
-          target = symbol.bodyVaddr
-        }
+        // A call does without the jump. If the function moves later, its old place leads there.
+        target = symbol.bodyVaddr
       }
     }
     if (rel.relType == macho_input.rJumpTable32()) {
@@ -1511,11 +1583,11 @@ fn applySectionRelocs(
       _ = try patchSigned32(a, buf, @cast<usize>(patch), @cast<i64>(target) - @cast<i64>(siteVm) + rel.addend)
     } else if (rel.relType == macho_input.rAbs64() || rel.relType == macho_input.rPointerToGot64()) {
       var value = target + @cast<u64>(rel.addend)
-      if (sameBytes(section.name.asBytes(), "__thread_vars") && (rel.offset % 24u64) == 16u64) {
-        if (dynamic || value < templateVm) {
+      if (hasTemplates && (rel.offset % 24u64) == 16u64) {
+        if (dynamic || value < scope.templateVm) {
           return .Err(linkError(a, "invalid native TLS template relocation"))
         }
-        patchU64Le(buf, @cast<usize>(patch), value - templateVm)
+        patchU64Le(buf, @cast<usize>(patch), value - scope.templateVm)
       } else {
         if (segment == 0) {
           return .Err(linkError(a, "absolute pointer relocation in non-fixup section"))
@@ -1574,6 +1646,75 @@ fn applySectionRelocs(
     i = i + 1
   }
   return .Ok(true)
+}
+
+// The text is large, and its relocations only change it.
+struct TextRelocs<'a> {
+  alloc: AllocRef,
+  // All threads write to the bytes of this one buffer, each to other ones, and none makes it grow.
+  text: *ByteBuf,
+  textVm: u64,
+  scope: &'a Scope<'a>,
+  ranges: &'a [RelocRange],
+  errors: *Option<LinkError>,
+}
+
+fn applyTextRange(context: *const void, n: usize) -> bool {
+  unsafe {
+    const work = &*@cast<*const TextRelocs>(context)
+    var sites = Vec<ChainedFixupSite>.new(work.alloc)
+    var frameOffsets = Vec<u64>.new(work.alloc)
+    if let .Err(e) = applyRelocs(work.alloc, &mut *work.text, work.textVm, work.scope, work.ranges[n], &mut sites, &mut frameOffsets) {
+      _ = replace(&mut work.errors[n], .Some(e))
+    }
+  }
+  return true
+}
+
+// So many relocations at a time are for one thread.
+const RELOC_SHARE: usize = 8192
+
+fn addRelocRanges(ranges: &mut Vec<RelocRange>, section: usize, count: usize) -> Result<bool, AllocError> {
+  for (var from: usize = 0; from < count; from += RELOC_SHARE) {
+    try ranges.push({ .section = section, .from = from, .to = count - from < RELOC_SHARE ? count : from + RELOC_SHARE })
+  }
+  return .Ok(true)
+}
+
+struct NameHashes<'a> {
+  sections: &'a [InputSection],
+  ranges: &'a [RelocRange],
+  starts: &'a [usize],
+  hashes: *u64,
+}
+
+fn hashNames(context: *const void, n: usize) -> bool {
+  unsafe {
+    const work = &*@cast<*const NameHashes>(context)
+    const range = work.ranges[n]
+    const relocs = work.sections[range.section].relocs.asSlice()
+    const start = work.starts[range.section]
+    for (var i = range.from; i < range.to; i++) {
+      if (!relocs[i].targetLocal) { work.hashes[start + i] = InternIndex.hashBytes(0, relocs[i].symbol.asBytes()) }
+    }
+  }
+  return true
+}
+
+struct ChunkHashes<'a> {
+  chunks: &'a [&'a [u8]],
+  high: *u64,
+  low: *u64,
+}
+
+fn hashChunk(context: *const void, n: usize) -> bool {
+  unsafe {
+    const work = &*@cast<*const ChunkHashes>(context)
+    const hash = macho_input.hashRawChunk(work.chunks[n])
+    work.high[n] = hash.high
+    work.low[n] = hash.low
+  }
+  return true
 }
 
 fn encodeUnwind(
@@ -1731,23 +1872,30 @@ fn linkUnit(
   _ = native
   var imageBaseVm: u64 = options.shared ? 0u64 : textBaseVm()
   var incremental = options.incremental && !options.shared
+  // A small program is linked before other threads have started.
+  const threads = fragments.len < 256 * 1024 ? 1 : options.threads
   if (options.shared && options.installName.len() == 0) {
     return .Err(linkError(a, "direct Mach-O dylib requires a logical install name"))
   }
   var chunkHashHigh = Vec<u64>.new(a)
   var chunkHashLow = Vec<u64>.new(a)
   if (incremental) {
+    var chunks = Vec<&[u8]>.new(a)
     var scan: usize = 0
     while (scan + 8 <= fragments.len) {
       var cLen = @cast<usize>(readU32Le(fragments, scan + 4))
       if (cLen < 8 || cLen > fragments.len - scan) {
         return .Err(linkError(a, "invalid Silk fragment length"))
       }
-      var hash = macho_input.hashRawChunk(fragments[scan..scan + cLen])
-      try mapAlloc(chunkHashHigh.push(hash.high))
-      try mapAlloc(chunkHashLow.push(hash.low))
+      try mapAlloc(chunks.push(fragments[scan..scan + cLen]))
       scan = scan + cLen
     }
+    chunkHashHigh = try mapAlloc(Vec<u64>.zeroed(a, chunks.len()))
+    chunkHashLow = try mapAlloc(Vec<u64>.zeroed(a, chunks.len()))
+    const work: ChunkHashes = {
+      .chunks = chunks.asSlice(), .high = chunkHashHigh.asMutSlice().ptr, .low = chunkHashLow.asMutSlice().ptr,
+    }
+    unsafe { try mapAlloc(runEach(a, @cast<*const void>(&work), &hashChunk, chunks.len(), threads)) }
   }
 
   // 3. Populate global symbol table from defined symbols and weak refs.
@@ -1802,8 +1950,29 @@ fn linkUnit(
 
   var unitSecs = unit.sections.asSlice()
   var si: usize = 0
+  var starts = try mapAlloc(Vec<usize>.withCapacity(a, unitSecs.len + 1))
+  var ranges = Vec<RelocRange>.new(a)
+  var relocCount: usize = 0
+  while (si < unitSecs.len) {
+    const count = unitSecs[si].relocs.len()
+    try mapAlloc(starts.push(relocCount))
+    _ = try mapAlloc(addRelocRanges(&mut ranges, si, count))
+    relocCount += count
+    si = si + 1
+  }
+  try mapAlloc(starts.push(relocCount))
+  var nameHashes = try mapAlloc(Vec<u64>.zeroed(a, relocCount))
+  const naming: NameHashes = {
+    .sections = unitSecs, .ranges = ranges.asSlice(), .starts = starts.asSlice(), .hashes = nameHashes.asMutSlice().ptr,
+  }
+  unsafe { try mapAlloc(runEach(a, @cast<*const void>(&naming), &hashNames, ranges.len(), threads)) }
+  var targets = try mapAlloc(Vec<u32>.zeroed(a, relocCount))
+  si = 0
   while (si < unitSecs.len) {
     var rels = unitSecs[si].relocs.asSlice()
+    const hashes = nameHashes.asSlice()[starts.asSlice()[si]..]
+    var sectionTargets = targets.asMutSlice()[starts.asSlice()[si]..]
+    const isUnwind = sameBytes(unitSecs[si].name.asBytes(), "__compact_unwind")
     var ri: usize = 0
     while (ri < rels.len) {
       var rel = &rels[ri]
@@ -1811,7 +1980,8 @@ fn linkUnit(
         _ = try mapAlloc(symTabIntern(a, &mut symtab, rel.subtractSymbol.asBytes(), true))
       }
       if (!rel.targetLocal) {
-        var symIdx = try mapAlloc(symTabIntern(a, &mut symtab, rel.symbol.asBytes(), true))
+        var symIdx = try mapAlloc(symTabInternHashed(a, &mut symtab, rel.symbol.asBytes(), hashes[ri], true))
+        sectionTargets[ri] = @cast<u32>(symIdx)
         {
           var curDefined = symtab.entries.asSlice()[symIdx].defined
           var curDynamic = symtab.entries.asSlice()[symIdx].isDynamic
@@ -1850,7 +2020,7 @@ fn linkUnit(
         var needGot = rel.relType == macho_input.rGotLoadPage21() || rel.relType == macho_input.rGotLoadPageOff12()
         var forceGot = rel.relType == macho_input.rPointerToGot32()
         || rel.relType == macho_input.rPointerToGot64()
-        || (sameBytes(unitSecs[si].name.asBytes(), "__compact_unwind") && (rel.offset % 32u64) == 16u64)
+        || (isUnwind && (rel.offset % 32u64) == 16u64)
         var weakPublic = symtab.entries.asSlice()[symIdx].weak && !symtab.entries.asSlice()[symIdx].privateExtern
         if (weakPublic && symtab.entries.asSlice()[symIdx].bindOrdinal == U64_MAX) {
           var e = &mut symtab.entries.asMutSlice()[symIdx]
@@ -1891,7 +2061,7 @@ fn linkUnit(
         && (
         rel.relType == macho_input.rPointerToGot32()
         || rel.relType == macho_input.rPointerToGot64()
-        || (sameBytes(unitSecs[si].name.asBytes(), "__compact_unwind") && (rel.offset % 32u64) == 16u64)
+        || (isUnwind && (rel.offset % 32u64) == 16u64)
         )
       ) {
         if (findLocalGot(localGots.asSlice(), &localGotIdx, rel.localSection, rel.localOffset) == NO_ENTRY) {
@@ -1949,49 +2119,34 @@ fn linkUnit(
 
   if (incremental) {
     var rawText = unitSecs[0].data.asBytes()
-    i = 0
-    while (i < silkFuncs.len) {
-      var fm = &silkFuncs[i]
-      while ((textBuf.len() % 16) != 0) {
-        _ = try mapAlloc(enc.nop(&mut textBuf))
-      }
-      var off = @cast<u64>(textBuf.len())
-      var cap = funcBodyCap(fm.codeSize)
-      try mapAlloc(textBuf.pushBytes(rawText[@cast<usize>(fm.textOff)..@cast<usize>(fm.textOff + fm.codeSize)]))
-      while (@cast<u64>(textBuf.len()) < off + cap) {
-        _ = try mapAlloc(enc.nop(&mut textBuf))
-      }
-      try mapAlloc(funcBodyOffs.push(off))
+    var size: u64 = 0
+    for (var n: usize = 0; n < silkFuncs.len; n++) {
+      const cap = funcBodyCap(silkFuncs[n].codeSize)
+      try mapAlloc(funcBodyOffs.push(size))
       try mapAlloc(funcBodyCaps.push(cap))
-      i = i + 1
+      size += cap
     }
-    var rawTail: u64 = (silkFuncs.len == 0)
+    const rawTail: u64 = (silkFuncs.len == 0)
     ? 0u64
       : (silkFuncs[silkFuncs.len - 1].textOff + silkFuncs[silkFuncs.len - 1].codeSize)
-    if (rawTail < @cast<u64>(rawText.len)) {
-      try mapAlloc(textBuf.pushBytes(rawText[@cast<usize>(rawTail)..rawText.len]))
-    }
-    while ((textBuf.len() % 16) != 0) {
-      _ = try mapAlloc(enc.nop(&mut textBuf))
-    }
-    thunksRelOff = @cast<u64>(textBuf.len())
+    const tail = rawText[@cast<usize>(rawTail)..]
+    thunksRelOff = alignUp(size + @cast<u64>(tail.len), 16u64)
     thunksCount = @cast<u64>(silkFuncs.len)
     thunksCap = thunksCount + boundedHeadroom(thunksCount, 256u64, 4096u64)
-    var tSlot: u64 = 0
-    while (tSlot < thunksCap) {
-      _ = try mapAlloc(enc.brk(&mut textBuf, 0))
-      _ = try mapAlloc(enc.brk(&mut textBuf, 0))
-      _ = try mapAlloc(enc.brk(&mut textBuf, 0))
-      tSlot = tSlot + 1u64
+    textHeadroomStart = alignUp(thunksRelOff + thunksCap * 12u64, 16u64)
+    var extraText = boundedHeadroom(textHeadroomStart, 65536u64, 4194304u64)
+    try mapAlloc(textBuf.reserve(@cast<usize>(textHeadroomStart + alignUp(extraText, 16u64))))
+    for (var n: usize = 0; n < silkFuncs.len; n++) {
+      const from = @cast<usize>(silkFuncs[n].textOff)
+      try mapAlloc(textBuf.pushBytes(rawText[from..from + @cast<usize>(silkFuncs[n].codeSize)]))
+      try mapAlloc(padText(&mut textBuf, funcBodyOffs.asSlice()[n] + funcBodyCaps.asSlice()[n]))
     }
-    while ((textBuf.len() % 16) != 0) {
-      _ = try mapAlloc(enc.nop(&mut textBuf))
-    }
-    textHeadroomStart = @cast<u64>(textBuf.len())
-    var rawLen = @cast<u64>(textBuf.len())
-    var extraText = boundedHeadroom(rawLen, 65536u64, 4194304u64)
-    var pad = try mapAlloc(zeroedBuf(a, @cast<usize>(alignUp(extraText, 16u64))))
-    try mapAlloc(textBuf.pushBytes(pad.asBytes()))
+    try mapAlloc(textBuf.pushBytes(tail))
+    try mapAlloc(padText(&mut textBuf, thunksRelOff))
+    // `brk #0` in the thunks, until some of them get a target.
+    for (var n: u64 = 0; n < thunksCap * 3u64; n++) { _ = try mapAlloc(enc.brk(&mut textBuf, 0)) }
+    try mapAlloc(padText(&mut textBuf, textHeadroomStart))
+    try mapAlloc(textBuf.pushRepeated(0, @cast<usize>(alignUp(extraText, 16u64))))
     textHeadroomEnd = @cast<u64>(textBuf.len())
   } else {
     textBuf = try mapAlloc(ByteBuf.fromSlice(a, unitSecs[0].data.asBytes()))
@@ -2010,13 +2165,10 @@ fn linkUnit(
   var constHeadroomStart = @cast<u64>(constBuf.len())
   var constHeadroomEnd = constHeadroomStart
   if (incremental) {
-    while ((constBuf.len() % 16) != 0) {
-      _ = try mapAlloc(enc.byte(&mut constBuf, 0))
-    }
+    _ = try mapAlloc(padTo(&mut constBuf, alignUp(@cast<u64>(constBuf.len()), 16u64)))
     constHeadroomStart = @cast<u64>(constBuf.len())
     var extraConst = boundedHeadroom(constHeadroomStart, 32768u64, 2097152u64)
-    var pad = try mapAlloc(zeroedBuf(a, @cast<usize>(alignUp(extraConst, 16u64))))
-    try mapAlloc(constBuf.pushBytes(pad.asBytes()))
+    try mapAlloc(constBuf.pushRepeated(0, @cast<usize>(alignUp(extraConst, 16u64))))
     constHeadroomEnd = @cast<u64>(constBuf.len())
   }
 
@@ -2024,13 +2176,10 @@ fn linkUnit(
   var dataHeadroomStart = @cast<u64>(dataSecBuf.len())
   var dataHeadroomEnd = dataHeadroomStart
   if (incremental) {
-    while ((dataSecBuf.len() % 16) != 0) {
-      _ = try mapAlloc(enc.byte(&mut dataSecBuf, 0))
-    }
+    _ = try mapAlloc(padTo(&mut dataSecBuf, alignUp(@cast<u64>(dataSecBuf.len()), 16u64)))
     dataHeadroomStart = @cast<u64>(dataSecBuf.len())
     var extraData = boundedHeadroom(dataHeadroomStart, 65536u64, 2097152u64)
-    var pad = try mapAlloc(zeroedBuf(a, @cast<usize>(alignUp(extraData, 16u64))))
-    try mapAlloc(dataSecBuf.pushBytes(pad.asBytes()))
+    try mapAlloc(dataSecBuf.pushRepeated(0, @cast<usize>(alignUp(extraData, 16u64))))
     dataHeadroomEnd = @cast<u64>(dataSecBuf.len())
   }
 
@@ -2222,22 +2371,11 @@ fn linkUnit(
 
   // Populate fixed 12-byte Silk call thunks when incremental.
   if (incremental) {
-    i = 0
-    while (i < funcCount) {
-      var thunkVa = thunksBaseVm + @cast<u64>(i) * 12u64
-      var bodyVa = textSectVmAddr + bodyOffsSlice[i]
-      var tBytes = ByteBuf.new(a)
-      _ = try emitThunk12(a, &mut tBytes, thunkVa, bodyVa)
-      var tSlice = tBytes.asBytes()
-      var dstMut = textBuf.asMutBytes()
-      var dstOff = @cast<usize>(thunksRelOff + @cast<u64>(i) * 12u64)
-      var k: usize = 0
-      while (k < 12) {
-        dstMut[dstOff + k] = tSlice[k]
-        k = k + 1
-      }
-      i = i + 1
+    var thunks = try mapAlloc(ByteBuf.withCapacity(a, funcCount * 12))
+    for (var n: usize = 0; n < funcCount; n++) {
+      _ = try emitThunk12(a, &mut thunks, thunksBaseVm + @cast<u64>(n) * 12u64, textSectVmAddr + bodyOffsSlice[n])
     }
+    copySliceInto(&mut textBuf, @cast<usize>(thunksRelOff), thunks.asBytes())
   }
 
   // 8. Build `__TEXT,__stubs`, `__DATA_CONST,__got`, `__DATA,__thread_vars`, and record chained fixups.
@@ -2253,7 +2391,7 @@ fn linkUnit(
     i = i + 1
   }
 
-  var dataConstBuf = try mapAlloc(zeroedBuf(a, @cast<usize>(dataConstSegSize)))
+  var dataConstBuf = try mapAlloc(ByteBuf.zeroed(a, @cast<usize>(dataConstSegSize)))
   var chainedSites = Vec<ChainedFixupSite>.new(a)
   var gotList = gotSyms.asSlice()
   i = 0
@@ -2309,8 +2447,8 @@ fn linkUnit(
     i = i + 1
   }
 
-  var fullTextBuf = try mapAlloc(zeroedBuf(a, @cast<usize>(textSegSize)))
-  var fullDataBuf = try mapAlloc(zeroedBuf(a, @cast<usize>(dataFileSize)))
+  var fullTextBuf = try mapAlloc(ByteBuf.zeroed(a, @cast<usize>(textSegSize)))
+  var fullDataBuf = try mapAlloc(ByteBuf.zeroed(a, @cast<usize>(dataFileSize)))
   si = 0
   while (si < unitSecs.len) {
     var placement = plan.placements.asSlice()[si]
@@ -2371,71 +2509,34 @@ fn linkUnit(
     i = i + 1
   }
   var addresses = sectionVaddrs.asSlice()
+  const scope: Scope = {
+    .sections = unitSecs,
+    .sectionVaddrs = addresses,
+    .symbols = &symtab,
+    .targets = targets.asSlice(),
+    .starts = starts.asSlice(),
+    .localGots = localSlots,
+    .localGotIdx = &localGotIdx,
+    .gotVm = gotVmAddr,
+    .stubsVm = stubsVmAddr,
+    .templateVm = tdAddress,
+    .funcs = silkFuncs,
+    .bodyOffs = bodyOffsSlice,
+    .incremental = incremental,
+  }
+  var textRanges = Vec<RelocRange>.new(a)
   si = 0
   while (si < unitSecs.len) {
-    var placement = plan.placements.asSlice()[si]
-    if (placement.output != NO_ENTRY) {
-      var segment = macho_image_layout.segmentIndex(unitSecs[si].segment.asBytes())
+    const count = unitSecs[si].relocs.len()
+    if (plan.placements.asSlice()[si].output != NO_ENTRY) {
+      const all: RelocRange = { .section = si, .from = 0, .to = count }
+      const segment = macho_image_layout.segmentIndex(unitSecs[si].segment.asBytes())
       if (segment == 0) {
-        _ = try applySectionRelocs(
-          a,
-          &mut fullTextBuf,
-          imageBaseVm,
-          si,
-          &unitSecs[si],
-          addresses,
-          &symtab,
-          localSlots,
-          &localGotIdx,
-          gotVmAddr,
-          stubsVmAddr,
-          tdAddress,
-          silkFuncs,
-          bodyOffsSlice,
-          incremental,
-          &mut chainedSites,
-          &mut funcFrameSegOff
-        )
+        _ = try mapAlloc(addRelocRanges(&mut textRanges, si, count))
       } else if (segment == 1) {
-        _ = try applySectionRelocs(
-          a,
-          &mut dataConstBuf,
-          dataConstVmAddr,
-          si,
-          &unitSecs[si],
-          addresses,
-          &symtab,
-          localSlots,
-          &localGotIdx,
-          gotVmAddr,
-          stubsVmAddr,
-          tdAddress,
-          silkFuncs,
-          bodyOffsSlice,
-          incremental,
-          &mut chainedSites,
-          &mut funcFrameSegOff
-        )
+        _ = try applyRelocs(a, &mut dataConstBuf, dataConstVmAddr, &scope, all, &mut chainedSites, &mut funcFrameSegOff)
       } else {
-        _ = try applySectionRelocs(
-          a,
-          &mut fullDataBuf,
-          dataSegVmAddr,
-          si,
-          &unitSecs[si],
-          addresses,
-          &symtab,
-          localSlots,
-          &localGotIdx,
-          gotVmAddr,
-          stubsVmAddr,
-          tdAddress,
-          silkFuncs,
-          bodyOffsSlice,
-          incremental,
-          &mut chainedSites,
-          &mut funcFrameSegOff
-        )
+        _ = try applyRelocs(a, &mut fullDataBuf, dataSegVmAddr, &scope, all, &mut chainedSites, &mut funcFrameSegOff)
         if (si == 4 && framesOrigLen > 0u64) {
           var fEntries = symtab.entries.asSlice()
           var fRelocs = unitSecs[4].relocs.asSlice()
@@ -2444,22 +2545,18 @@ fn linkUnit(
           while (fri < fRelocs.len) {
             var fRel = &fRelocs[fri]
             if (fRel.relType == macho_input.rAbs64() && !fRel.targetLocal) {
-              var fSymIdx = symFind(&symtab, fRel.symbol.asBytes())
-              if (fSymIdx != NO_ENTRY) {
-                var fSym = &fEntries[fSymIdx]
-                var fDyn = fSym.isDynamic || (fSym.weak && !fSym.privateExtern)
-                var fVal = fSym.vaddr + @cast<u64>(fRel.addend)
-                if (fDyn || fSym.vaddr != 0u64) {
-                  var site: ChainedFixupSite = {
-                    .segIdx = 1,
-                    .segOff = fBase + fRel.offset,
-                    .isBind = fDyn,
-                    .bindOrdinal = fSym.bindOrdinal,
-                    .targetVmAddr = fVal,
-                    .addend = fRel.addend,
-                  }
-                  try mapAlloc(chainedSites.push(site))
+              var fSym = &fEntries[@cast<usize>(targets.asSlice()[starts.asSlice()[4] + fri])]
+              var fDyn = fSym.isDynamic || (fSym.weak && !fSym.privateExtern)
+              if (fDyn || fSym.vaddr != 0u64) {
+                var site: ChainedFixupSite = {
+                  .segIdx = 1,
+                  .segOff = fBase + fRel.offset,
+                  .isBind = fDyn,
+                  .bindOrdinal = fSym.bindOrdinal,
+                  .targetVmAddr = fSym.vaddr + @cast<u64>(fRel.addend),
+                  .addend = fRel.addend,
                 }
+                try mapAlloc(chainedSites.push(site))
               }
             }
             fri = fri + 1
@@ -2468,6 +2565,18 @@ fn linkUnit(
       }
     }
     si = si + 1
+  }
+  var errors = try mapAlloc(Vec<Option<LinkError>>.withCapacity(a, textRanges.len()))
+  for (var n: usize = 0; n < textRanges.len(); n++) { try mapAlloc(errors.push(.None)) }
+  unsafe {
+    const work: TextRelocs = {
+      .alloc = a, .text = &mut fullTextBuf, .textVm = imageBaseVm, .scope = &scope,
+      .ranges = textRanges.asSlice(), .errors = errors.asMutSlice().ptr,
+    }
+    try mapAlloc(runEach(a, @cast<*const void>(&work), &applyTextRange, textRanges.len(), threads))
+  }
+  for (var n: usize = 0; n < errors.len(); n++) {
+    if let .Some(e) = replace(&mut errors.asMutSlice()[n], .None) { return .Err(e) }
   }
 
   var funcHasUnwind = try mapAlloc(Vec<bool>.withCapacity(a, funcCount))
@@ -2577,7 +2686,18 @@ fn linkUnit(
   var chainedOff = linkeditFileOff
   var chainedSize = @cast<u64>(chained.blob.len())
 
-  var exportsTrie = try mapAlloc(encodeExportsTrie(a, symtab.entries.asSlice(), imageBaseVm))
+  var exportsTrie = ByteBuf.new(a)
+  var uuidHash = ContentHash.of("")
+  {
+    var tail: Tail = {
+      .alloc = a, .symbols = symtab.entries.asSlice(), .imageBase = imageBaseVm,
+      .text = textBuf.asBytes(), .constants = constBuf.asBytes(), .data = fullDataBuf.asBytes(),
+      .exports = ByteBuf.new(a), .uuid = uuidHash,
+    }
+    unsafe { try mapAlloc(runEach(a, @cast<*const void>(&mut tail), &makeTail, 2, threads)) }
+    exportsTrie = replace(&mut tail.exports, ByteBuf.new(a))
+    uuidHash = tail.uuid
+  }
   var exportsOff = alignUp(chainedOff + chainedSize, 8u64)
   var exportsSize = @cast<u64>(exportsTrie.len())
 
@@ -2712,13 +2832,6 @@ fn linkUnit(
   var csDataSize = codeSignatureSize(csDataOff, identSlice.len)
   var linkeditFileSize = (csDataOff + csDataSize) - linkeditFileOff
   var linkeditVmSize = alignUp(linkeditFileSize, pageSize())
-
-  // Deterministic 16-byte UUID derived from content hash of `__text`, `__const`, and `__data`.
-  var uuidSt = ContentHash.stream()
-  ContentHash.append(&mut uuidSt, textBuf.asBytes())
-  ContentHash.append(&mut uuidSt, constBuf.asBytes())
-  ContentHash.append(&mut uuidSt, fullDataBuf.asBytes())
-  var uuidHash = ContentHash.finish(uuidSt)
 
   // 12. Serialize the complete `MH_EXECUTE` / `MH_DYLIB` binary up to `csDataOff`, then append ad-hoc `LC_CODE_SIGNATURE`.
   var bin = try mapAlloc(ByteBuf.withCapacity(a, @cast<usize>(csDataOff + csDataSize)))
@@ -2899,12 +3012,10 @@ fn linkUnit(
   _ = try mapAlloc(appendAtOffset(&mut bin, symtabOff, symtabBuf.asBytes()))
   _ = try mapAlloc(appendAtOffset(&mut bin, indirectOff, indirectBuf.asBytes()))
   _ = try mapAlloc(appendAtOffset(&mut bin, strtabOff, strtabBuf.asBytes()))
-  while (@cast<u64>(bin.len()) < csDataOff) {
-    _ = try mapAlloc(enc.byte(&mut bin, 0))
-  }
+  _ = try mapAlloc(padTo(&mut bin, csDataOff))
 
   // Compute and append ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
-  var csBlob = try mapAlloc(encodeAdHocCodeSignature(a, bin.asBytes(), textSegSize, identSlice, options.shared))
+  var csBlob = try mapAlloc(encodeAdHocCodeSignature(a, bin.asBytes(), textSegSize, identSlice, options.shared, threads))
   try mapAlloc(bin.pushBytes(csBlob.asBytes()))
 
   // 13. Build `IncrementalState` when `options.incremental` is enabled.
@@ -2940,6 +3051,8 @@ fn linkUnit(
     var placement = plan.placements.asSlice()[si]
     if (placement.output != NO_ENTRY && !sameBytes(unitSecs[si].name.asBytes(), "__compact_unwind")) {
       var isFrames = si == 4
+      const sectionTargets = targets.asSlice()[starts.asSlice()[si]..]
+      var near: usize = 0
       var rels = unitSecs[si].relocs.asSlice()
       var ri: usize = 0
       while (ri < rels.len) {
@@ -2947,7 +3060,7 @@ fn linkUnit(
         var isNative = rel.ownerChunk == macho_input.nativeOwnerChunk()
         if (rel.targetLocal) {
           if (rel.localSection == 0) {
-            var fnIdx = findSilkFuncAtTextOff(silkFuncs, rel.localOffset)
+            var fnIdx = findSilkFuncAtTextOff(silkFuncs, rel.localOffset, &mut near)
             if (fnIdx != NO_ENTRY) {
               if (isNative) {
                 nativeRefFuncs.asMutSlice()[fnIdx] = true
@@ -2959,41 +3072,38 @@ fn linkUnit(
           }
         } else {
           var tSym = rel.symbol.asBytes()
-          var tIdx = symFind(&symtab, tSym)
-          if (tIdx != NO_ENTRY) {
-            var slot = symEntriesScan[tIdx].thunkSlot
-            if (slot < funcCount) {
-              if (isNative) {
-                nativeRefFuncs.asMutSlice()[slot] = true
-                if (
-                  rel.addend != 0i64
-                  || rel.relType == macho_input.rSubtract32()
-                  || rel.relType == macho_input.rSubtract64()
-                ) {
-                  pinnedFuncs.asMutSlice()[slot] = true
-                }
+          var slot = symEntriesScan[@cast<usize>(sectionTargets[ri])].thunkSlot
+          if (slot < funcCount) {
+            if (isNative) {
+              nativeRefFuncs.asMutSlice()[slot] = true
+              if (
+                rel.addend != 0i64
+                || rel.relType == macho_input.rSubtract32()
+                || rel.relType == macho_input.rSubtract64()
+              ) {
+                pinnedFuncs.asMutSlice()[slot] = true
               }
-              if (isFrames) {
-                var prevCount = frameRefCounts.asSlice()[slot]
-                if (rel.addend != 0i64 || prevCount > 0u32) {
-                  pinnedFuncs.asMutSlice()[slot] = true
-                }
-                frameRefCounts.asMutSlice()[slot] = prevCount + 1u32
+            }
+            if (isFrames) {
+              var prevCount = frameRefCounts.asSlice()[slot]
+              if (rel.addend != 0i64 || prevCount > 0u32) {
+                pinnedFuncs.asMutSlice()[slot] = true
               }
-            } else if (isNative) {
-              var oi = silkObjIdx.first(InternIndex.hashBytes(0, tSym))
-              while (oi != NO_ENTRY) {
-                if (sameBytes(silkObjs[oi].symbol.asBytes(), tSym)) {
-                  nativeRefObjs.asMutSlice()[oi] = true
-                  break
-                }
-                oi = silkObjIdx.after(oi)
+              frameRefCounts.asMutSlice()[slot] = prevCount + 1u32
+            }
+          } else if (isNative) {
+            var oi = silkObjIdx.first(InternIndex.hashBytes(0, tSym))
+            while (oi != NO_ENTRY) {
+              if (sameBytes(silkObjs[oi].symbol.asBytes(), tSym)) {
+                nativeRefObjs.asMutSlice()[oi] = true
+                break
               }
+              oi = silkObjIdx.after(oi)
             }
           }
         }
         if (rel.subtractLocalSection == 0) {
-          var fnIdx = findSilkFuncAtTextOff(silkFuncs, rel.subtractLocalOffset)
+          var fnIdx = findSilkFuncAtTextOff(silkFuncs, rel.subtractLocalOffset, &mut near)
           if (fnIdx != NO_ENTRY) {
             if (isNative) {
               nativeRefFuncs.asMutSlice()[fnIdx] = true
@@ -3105,7 +3215,7 @@ fn linkUnit(
       .silkFrameNextStride = fNextStride,
       .symtabValueFileOff = symtabOff + @cast<u64>(symOutIdx.asSlice()[symtabIdxForFunc]) * 16u64 + 8u64,
       .chunkIdx = @cast<u32>(fm.chunkIdx),
-      .pinnedBody = pinnedFuncs.asSlice()[i],
+      .pinnedBody = pinnedFuncs.asSlice()[i] || fm.isContested,
       .nativeReferenced = nativeRefFuncs.asSlice()[i],
       .hasUnwind = funcHasUnwind.asSlice()[i],
       .debugDieFileOff = dDieFileOff,
@@ -3158,7 +3268,7 @@ fn linkUnit(
       .hasPointers = om.hasPointers,
       .isConst = om.isConst,
       .exported = om.exported,
-      .nativeReferenced = nativeRefObjs.asSlice()[i],
+      .nativeReferenced = nativeRefObjs.asSlice()[i] || om.isContested,
       .chunkIdx = @cast<u32>(om.chunkIdx),
     }
     try mapAlloc(incObjs.push(orec))
@@ -3265,7 +3375,7 @@ pub fn linkWithOptions(
   options: &LinkOptions,
   debugMap: &DebugLineMap,
 ) -> Result<LinkOutput, LinkError> {
-  var unit = try macho_input.fromAArch64Fragments(a, fragments, options.shared)
+  var unit = try macho_input.fromAArch64Fragments(a, fragments, options.shared, options.threads, !debugMap.isEmpty())
   if (macho_unwind.hasSilkFrames(&unit)) {
     _ = try macho_unwind.appendSilkRecords(a, &mut unit)
   }
@@ -3355,7 +3465,7 @@ test "driver.macho_link generates valid signed ARM64 Mach-O executable and incre
     .offset = 0, .symbol = expectOk(ByteBuf.fromStr(a, "helper")), .addend = 0, .size = 8
   }
   _ = expectOk(ptrs.push(p0))
-  var dataImg = expectOk(zeroedBuf(a, 8))
+  var dataImg = expectOk(ByteBuf.zeroed(a, 8))
   var obj: a64_obj.Object = {
     .symbol = expectOk(ByteBuf.fromStr(a, "fn_ptr")),
     .image = dataImg,

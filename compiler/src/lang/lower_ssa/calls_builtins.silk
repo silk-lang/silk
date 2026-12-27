@@ -11,12 +11,14 @@ import backend.ssa_function {
   SymbolFact,
   AbiExtension,
   AbiValueClass,
+  ArchOperation,
   AtomicOrdering,
   Binary,
   CallingConvention,
   Cast,
   Count,
   Kind,
+  MemoryEffect,
   Modify,
   ParameterAbi,
   Extreme,
@@ -93,6 +95,7 @@ import lang.lower_ssa.state {
   toAbiExtension,
 }
 import lang.parser { DeclSession }
+import lang.parser.core { silkHasSha256Block, silkTargetArchCode }
 import lang.scope { DeclKind }
 import lang.stmt { TypedBody }
 import lang.lifetimes { sameValue }
@@ -2722,6 +2725,12 @@ fn lowerBuiltinMisc(
 /// `SIMD_WIDEN_LOW` and `SIMD_WIDEN_HIGH` zero-extend one half of the lanes of `a` to twice the
 /// width, the `SIGNED` ones sign-extend it, and `SIMD_NARROW` keeps the low half of every lane of
 /// `a` and then of `b`.
+///
+/// `SIMD_SHA256` hashes one block with the instructions of the processor, which has to have them:
+/// `dst` is the state of eight words, `a` the block of 64 bytes and `b` the 64 round constants. The
+/// function that uses it is compiled for such processors, so it should hold nothing else.
+/// `SIMD_CPUID` runs `cpuid` for the leaf and subleaf at `a` and writes eax, ebx, ecx and edx to
+/// `dst`. `Build.cfg("sha256Block")` tells where both work; `cpuid` is only for x86-64.
 const SIMD_ADD: u64 = 0
 const SIMD_SUB: u64 = 1
 const SIMD_MUL: u64 = 2
@@ -2747,6 +2756,8 @@ const SIMD_WIDEN_HIGH: u64 = 24
 const SIMD_WIDEN_LOW_SIGNED: u64 = 25
 const SIMD_WIDEN_HIGH_SIGNED: u64 = 26
 const SIMD_NARROW: u64 = 27
+const SIMD_SHA256: u64 = 28
+const SIMD_CPUID: u64 = 29
 
 struct SimdOperand {
   lane: Kind,
@@ -2831,6 +2842,109 @@ fn lowerSimdMove(ctx: &mut SsaLowerer, op: u64, d: SimdOperand, x: SimdOperand, 
   return .Ok(true)
 }
 
+/// Lowers `SIMD_SHA256`. False for a target without the instructions, or if the shapes do not fit.
+fn lowerSha256Block(ctx: &mut SsaLowerer, d: SimdOperand, x: SimdOperand, y: SimdOperand, state: u64, block: u64, constants: u64) -> Result<bool, AllocError> {
+  const byte = Kind.integer(8)
+  const word = Kind.integer(32)
+  if (d.count != 8usize || !d.lane.equals(word) || x.count != 64usize || !x.lane.equals(byte) || y.count != 64usize || !y.lane.equals(word)) { return .Ok(false) }
+  if (!silkHasSha256Block(ctx.target.id())) { return .Ok(false) }
+  const isX86 = silkTargetArchCode(ctx.target.id()) == 1
+  _ = try ctx.f.setFeatures(isX86 ? "+sha,+ssse3" : "+sha2")
+  const words = Kind.vector(word, 4)
+  const bytes = Kind.vector(byte, 16)
+  var swapped: [16]u64 = {}
+  var next: [16]u64 = {}
+  for (var i: usize = 0; i < 16; i++) {
+    swapped[i] = @cast<u64>(i ^ 3)
+    next[i] = @cast<u64>(i + 4)
+  }
+  var w: [4]u64 = {}
+  for (var i: usize = 0; i < 4; i++) {
+    const loaded = try ctx.f.load(bytes, block, 16 * i, 1)
+    const turned = try ctx.f.shuffle(loaded, loaded, swapped[..])
+    w[i] = try ctx.f.cast(Cast.Bitcast, turned, words)
+  }
+  const abcd = try ctx.f.load(words, state, 0, 4)
+  const efgh = try ctx.f.load(words, state, 16, 4)
+  // x86 keeps the state as f, e, b, a and h, g, d, c.
+  const highPicks: [4]u64 = { 1, 0, 5, 4 }
+  const lowPicks: [4]u64 = { 3, 2, 7, 6 }
+  const upperHalf: [4]u64 = { 2, 3, 2, 3 }
+  var s0 = isX86 ? try ctx.f.shuffle(efgh, abcd, highPicks[..]) : abcd
+  var s1 = isX86 ? try ctx.f.shuffle(efgh, abcd, lowPicks[..]) : efgh
+  const first0 = s0
+  const first1 = s1
+  for (var round: usize = 0; round < 16; round++) {
+    const at = round & 3
+    if (round >= 4) {
+      // The next four words of the schedule take the place of the oldest four.
+      var two: [2]u64 = { w[at], w[(at + 1) & 3] }
+      const older = w[(at + 2) & 3]
+      const last = w[(at + 3) & 3]
+      if (isX86) {
+        const begun = try ctx.f.archIntrinsic(ArchOperation.X86Sha256Message1, 0, two[..], words)
+        const left = try ctx.f.cast(Cast.Bitcast, older, bytes)
+        const right = try ctx.f.cast(Cast.Bitcast, last, bytes)
+        const slid = try ctx.f.shuffle(left, right, next[..])
+        const middle = try ctx.f.cast(Cast.Bitcast, slid, words)
+        two[0] = try ctx.f.binary(Binary.Add, begun, middle)
+        two[1] = last
+        w[at] = try ctx.f.archIntrinsic(ArchOperation.X86Sha256Message2, 0, two[..], words)
+      } else {
+        const begun = try ctx.f.archIntrinsic(ArchOperation.Aarch64Sha256ScheduleUpdate0, 0, two[..], words)
+        const three: [3]u64 = { begun, older, last }
+        w[at] = try ctx.f.archIntrinsic(ArchOperation.Aarch64Sha256ScheduleUpdate1, 0, three[..], words)
+      }
+    }
+    const k = try ctx.f.load(words, constants, 16 * round, 4)
+    const wk = try ctx.f.binary(Binary.Add, w[at], k)
+    if (isX86) {
+      // Each instruction does two rounds, after which the older half of the state is the other one.
+      var three: [3]u64 = { s1, s0, wk }
+      s1 = try ctx.f.archIntrinsic(ArchOperation.X86Sha256Rounds2, 0, three[..], words)
+      three[0] = s0
+      three[1] = s1
+      three[2] = try ctx.f.shuffle(wk, wk, upperHalf[..])
+      s0 = try ctx.f.archIntrinsic(ArchOperation.X86Sha256Rounds2, 0, three[..], words)
+    } else {
+      const upper: [3]u64 = { s0, s1, wk }
+      const lower: [3]u64 = { s1, s0, wk }
+      s0 = try ctx.f.archIntrinsic(ArchOperation.Aarch64Sha256Hash, 0, upper[..], words)
+      s1 = try ctx.f.archIntrinsic(ArchOperation.Aarch64Sha256Hash2, 0, lower[..], words)
+    }
+  }
+  s0 = try ctx.f.binary(Binary.Add, s0, first0)
+  s1 = try ctx.f.binary(Binary.Add, s1, first1)
+  if (isX86) {
+    const before = s0
+    const abcdPicks: [4]u64 = { 3, 2, 7, 6 }
+    const efghPicks: [4]u64 = { 1, 0, 5, 4 }
+    s0 = try ctx.f.shuffle(before, s1, abcdPicks[..])
+    s1 = try ctx.f.shuffle(before, s1, efghPicks[..])
+  }
+  _ = try ctx.f.store(s0, state, 0, 4)
+  _ = try ctx.f.store(s1, state, 16, 4)
+  return .Ok(true)
+}
+
+/// Lowers `SIMD_CPUID`. False for a target other than x86-64, or if the shapes do not fit.
+fn lowerCpuid(ctx: &mut SsaLowerer, d: SimdOperand, x: SimdOperand, to: u64, from: u64) -> Result<bool, AllocError> {
+  const word = Kind.integer(32)
+  if (silkTargetArchCode(ctx.target.id()) != 1 || d.count != 4usize || !d.lane.equals(word) || x.count != 2usize || !x.lane.equals(word)) { return .Ok(false) }
+  const operands: [2]u64 = { to, from }
+  _ = try ctx.f.inlineAsm(
+    "movl (%rsi), %eax\nmovl 4(%rsi), %ecx\ncpuid\nmovl %eax, (%rdi)\nmovl %ebx, 4(%rdi)\nmovl %ecx, 8(%rdi)\nmovl %edx, 12(%rdi)",
+    "{rdi},{rsi}",
+    "rax,rbx,rcx,rdx",
+    MemoryEffect.ReadWrite,
+    true,
+    false,
+    operands[..],
+    Kind.unit()
+  )
+  return .Ok(true)
+}
+
 /// Lowers `@simd(op, dst, a, b)` to one vector load per operand, one SSA vector operation and one
 /// vector store, so both backends see a native vector graph instead of scalar lane loops. A
 /// non-constant `op`, operands that are not pointers to integer arrays, or a lane count that is
@@ -2857,6 +2971,13 @@ fn lowerBuiltinSimd(
   }
   if (op >= SIMD_WIDEN_LOW && op <= SIMD_NARROW) {
     if (!(try lowerSimdResize(ctx, op, d, x, y, vSlice[1], vSlice[2], vSlice[3]))) { try ctx.f.trap() }
+    return .Ok(none())
+  }
+  if (op == SIMD_SHA256 || op == SIMD_CPUID) {
+    const fits = op == SIMD_SHA256
+    ? try lowerSha256Block(ctx, d, x, y, vSlice[1], vSlice[2], vSlice[3])
+      : try lowerCpuid(ctx, d, x, vSlice[1], vSlice[2])
+    if (!fits) { try ctx.f.trap() }
     return .Ok(none())
   }
   const lanes = d.count
