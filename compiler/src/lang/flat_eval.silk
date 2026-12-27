@@ -37,6 +37,7 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.sync.atomic { AtomicU32 }
 
 /// Compiled `const fn` / instantiated generic `const fn<T>` AST stored in `DeclSession.constFnBodies`.
 pub owned struct ConstFnBody {
@@ -52,6 +53,27 @@ pub owned struct ConstFnBody {
   pub symbol: ByteBuf,
   pub inProgress: bool,
   pub evaluatedOk: bool,
+  pub flat: Fitness,
+}
+
+/// What `judge` finds out about a function, for the calls of all constants.
+pub owned struct Fitness {
+  /// Whether the function itself, without what it calls, can run as flat code.
+  isFit: bool,
+  /// How many expressions it takes to translate it, about, with its frame and constants.
+  size: u64,
+  /// The declarations of the functions that it calls.
+  callees: Vec<u32>,
+  /// Whether all that it reaches is fit too: `FIT`, `UNFIT` or 0 as long as nobody asked. The answer is always the same.
+  reach: AtomicU32,
+}
+
+const FIT: u32 = 1
+const UNFIT: u32 = 2
+
+impl Fitness {
+  /// For a function without a body yet.
+  pub fn none(a: AllocRef) -> Self { return { .isFit = false, .size = 0, .callees = Vec<u32>.new(a), .reach = AtomicU32.new(UNFIT) } }
 }
 
 /// Immutable session view passed into CTFE execution (keeps `StaticEval` decoupled from `Parser`).
@@ -71,15 +93,15 @@ pub struct EvalContext<'a> {
 const MAX_CELLS: u64 = 1048576
 /// Stands for the count of an index that was checked before.
 const CHECKED: u32 = ~0u32
-/// The steps that a call takes in `lang.static_eval` before it is worth a translation. A try that comes too early makes it
-/// `LATER` times as many. So a short call pays nothing, and a long one little more than it takes.
+/// A call that may run as flat code begins in `lang.static_eval` all the same, and starts over after so many steps, or as
+/// many as a translation is worth. Only the outermost such call does that, all steps of an evaluation count, and if flat code
+/// has to stop, for whatever reason, the evaluation goes on without it. So little is ever done twice.
 const FIRST_STEPS: u64 = 128
-const LATER: u64 = 8
-/// How many expressions and statements may be translated for each step that was taken. An
-/// expression can count twice, and eight cells of a constant count as one.
-const MADE_PER_STEP: u64 = 2
+/// How much may be translated for each step that was taken: 1 for an expression or statement, which can count twice, and 1
+/// for eight numbers or bytes of a constant. The size that `judge` finds leaves out the bytes, so this is generous.
+const MADE_PER_STEP: u64 = 4
 /// Large values cost more here than there, where copies share them. So there may be only so much of that for each
-/// step: 2 for a cell that is converted, 1 for one that is copied or cleared.
+/// step: 1 for a number that is converted, copied or cleared, 8 for each in a struct or string that is converted.
 const WORK_PER_STEP: u64 = 16
 const NO_STMT: u32 = ~0u32
 
@@ -153,28 +175,12 @@ struct Ins {
   c: u32,
 }
 
-enum FlatState { New, Ready, Unfit }
+/// A function that was translated. `args` and `result` are what a call counts for in `WORK_PER_STEP`.
+struct FlatFn { isReady: bool, start: u32, frame: u32, args: u64, result: u64 }
 
-struct FlatFn {
-  state: FlatState,
-  start: u32,
-  frame: u32,
-  /// The steps before the next try, 0 if nothing is known yet, and those taken towards them.
-  limit: u64,
-  spent: u64,
-}
-
-pub owned enum FlatResult {
-  Done(ConstVal),
-  /// `lang.static_eval` has to run the call, now or, for `Never`, always.
-  Later,
-  Never,
-  /// It takes more steps than it may.
-  Over,
-}
-
-/// How running flat code ends.
-enum End { Done, Later, Never, Over }
+/// How running flat code ends: with a result, with an error, the step limit or too much work, or because the
+/// function was not as fit as it looked.
+enum End { Done, Failed, Unfit }
 
 struct KnownConst { index: u32, ty: TypeId, at: u32 }
 
@@ -192,6 +198,8 @@ pub owned struct Flat {
   work: u64,
   made: u64,
   mayMake: u64,
+  /// Whether it had to stop once.
+  isOff: bool,
 }
 
 /// An integer type of at most 64 bits, else a width of 0.
@@ -236,7 +244,96 @@ fn sizeOf(ty: TypeId, ctx: &EvalContext) -> u32 {
   return all <= MAX_CELLS ? @cast<u32>(all) : 0
 }
 
-fn isText(ty: TypeId, ctx: &EvalContext) -> bool { return shapeOf(ty, ctx).width == 0 && Slices.isStrType(ctx.types, ty) }
+const KNOWN_SIZES: usize = 8
+
+/// The sizes of the types that came up last.
+struct Sizes { types: [KNOWN_SIZES]u32, sizes: [KNOWN_SIZES]u32, next: usize }
+
+impl Sizes {
+  fn new() -> Self {
+    var none: Sizes = {}
+    for (var i: usize = 0; i < KNOWN_SIZES; i++) { none.types[i] = ~0u32 }
+    return none
+  }
+
+  fn of(self: &mut Self, ty: TypeId, ctx: &EvalContext) -> u32 {
+    if (ctx.types.isScalarType(ty)) { return sizeOf(ty, ctx) }
+    for (var i: usize = 0; i < KNOWN_SIZES; i++) { if (self.types[i] == ty.index) { return self.sizes[i] } }
+    const size = sizeOf(ty, ctx)
+    self.types[self.next] = ty.index
+    self.sizes[self.next] = size
+    self.next = (self.next + 1) % KNOWN_SIZES
+    return size
+  }
+}
+
+/// What a cell of a value of type `ty` counts for when it is converted.
+fn weightOf(ty: TypeId, ctx: &EvalContext) -> u64 {
+  if (shapeOf(ty, ctx).width > 0) { return 1 }
+  const node = ctx.types.node(ctx.types.unbrandValue(ty))
+  return node.kind == TypeKind.Array && shapeOf(node.inner, ctx).width > 0 ? 1 : 8
+}
+
+/// Whether `Maker` knows expressions like `ex`.
+fn isKnown(ex: &TypedExpr) -> bool {
+  return match ex.kind {
+    ExprKind.IntLit | ExprKind.CharLit | ExprKind.BoolLit | ExprKind.EnumConstRef | ExprKind.SizeofExpr | ExprKind.SizeofType
+      | ExprKind.AlignofType | ExprKind.StringLit | ExprKind.DeclRef | ExprKind.StaticVal | ExprKind.Subscript | ExprKind.BinaryOp
+      | ExprKind.Cast | ExprKind.Conditional | ExprKind.Call | ExprKind.CompoundLit | ExprKind.GenericSelection | ExprKind.BrandWrap
+      | ExprKind.BuiltinCall | ExprKind.Match | ExprKind.UnsafeBlock | ExprKind.SliceRange | ExprKind.CompileError => true,
+    ExprKind.MemberAccess => !ex.isArrow && ex.declId == NO_DECL,
+    ExprKind.StmtExpr => ex.extra != 1,
+    ExprKind.UnaryOp => match ex.unaryOp {
+      UnaryOpKind.AddrOf | UnaryOpKind.BorrowShared | UnaryOpKind.BorrowMut | UnaryOpKind.Deref => false,
+      _ => true,
+    },
+    _ => false,
+  }
+}
+
+/// A look at the function with the body `unit`, when that is complete.
+pub fn judge(a: AllocRef, unit: &TypedUnit, params: &[TypeId], retTy: TypeId, ctx: &EvalContext) -> Result<Fitness, AllocError> {
+  var out = Fitness.none(a)
+  var sizes = Sizes.new()
+  // Each cell of the frame is cleared twice, once to make room and once where it begins.
+  var work = @cast<u64>(sizes.of(retTy, ctx)) * weightOf(retTy, ctx)
+  if (work == 0 && !ctx.types.isVoid(retTy)) { return .Ok(out) }
+  for (var i: usize = 0; i < params.len; i++) {
+    const cells = sizes.of(params[i], ctx)
+    if (cells == 0) { return .Ok(out) }
+    work += @cast<u64>(cells) * (weightOf(params[i], ctx) + 1)
+  }
+  const exprs = unit.exprs.asSlice()
+  const nodes = unit.stmtExprNodes.asSlice()
+  var size = @cast<u64>(exprs.len + nodes.len)
+  var lastConst = NO_CONST
+  for (var i: usize = 0; i < exprs.len; i++) {
+    const ex = &exprs[i]
+    if (!isKnown(ex)) { return .Ok(out) }
+    if (ex.kind == ExprKind.Call) {
+      const callee = unit.exprRef(ex.lhs)
+      if (callee.kind != ExprKind.DeclRef || callee.declKind != DeclKind.Function) { return .Ok(out) }
+      if (out.callees.isEmpty() || *out.callees.at(out.callees.len() - 1) != callee.declId) { try out.callees.push(callee.declId) }
+    }
+    if ((ex.kind == ExprKind.DeclRef && ex.declKind == DeclKind.Function) || ctx.types.isVoid(ex.ty)) { continue }
+    const cells = sizes.of(ex.ty, ctx)
+    if (cells == 0) { return .Ok(out) }
+    if (cells > 8 && ex.kind == ExprKind.DeclRef && ex.constValIdx != NO_CONST && ex.constValIdx != lastConst) {
+      lastConst = ex.constValIdx
+      size += @cast<u64>(cells) * weightOf(ex.ty, ctx) / 8
+    }
+  }
+  for (var i: usize = 0; i < nodes.len; i++) {
+    if (nodes[i].kind != StmtExprNodeKind.LocalDecl) { continue }
+    const cells = sizes.of(nodes[i].localTy, ctx)
+    if (cells == 0) { return .Ok(out) }
+    work += @cast<u64>(cells) * 2
+  }
+  out.isFit = true
+  out.size = size + work / WORK_PER_STEP
+  out.reach = AtomicU32.new(0)
+  return .Ok(out)
+}
 
 pub fn findConstFnBodyIdx(bodies: &[ConstFnBody], declId: u32) -> Option<usize> {
   for (var i: usize = 0; i < bodies.len; i++) {
@@ -244,6 +341,47 @@ pub fn findConstFnBodyIdx(bodies: &[ConstFnBody], declId: u32) -> Option<usize> 
   }
   return .None
 }
+
+/// A function on the way of `isFitAll`, and the callee that comes next.
+struct Visit { function: usize, next: usize }
+
+/// Whether function `index` and all that it reaches can run as flat code.
+fn isFitAll(a: AllocRef, index: usize, ctx: &EvalContext) -> Result<bool, AllocError> {
+  const bodies = ctx.constFnBodies
+  const known = bodies[index].flat.reach.load(.Relaxed)
+  if (known != 0) { return .Ok(known == FIT) }
+  var seen = try Vec<bool>.zeroed(a, bodies.len)
+  var path = Vec<Visit>.new(a)
+  try path.push({ .function = index, .next = 0 })
+  seen.asMutSlice()[index] = true
+  while (path.len() > 0) {
+    var top = &mut path.asMutSlice()[path.len() - 1]
+    const callees = bodies[top.function].flat.callees.asSlice()
+    if (top.next == callees.len) {
+      _ = path.pop()
+      continue
+    }
+    const callee = callees[top.next]
+    top.next++
+    const found = match findConstFnBodyIdx(bodies, callee) { .Some(at) => at, .None => { return .Ok(false) } }
+    if (seen.asSlice()[found]) { continue }
+    seen.asMutSlice()[found] = true
+    const body = &bodies[found]
+    // It can still be parsed, so this is no answer for good.
+    if (body.inProgress) { return .Ok(false) }
+    const reach = body.flat.reach.load(.Relaxed)
+    if (reach == FIT) { continue }
+    if (reach == UNFIT) {
+      for (var i: usize = 0; i < path.len(); i++) { bodies[path.at(i).function].flat.reach.store(UNFIT, .Relaxed) }
+      return .Ok(false)
+    }
+    try path.push({ .function = found, .next = 0 })
+  }
+  for (var i: usize = 0; i < bodies.len; i++) { if (seen.asSlice()[i]) { bodies[i].flat.reach.store(FIT, .Relaxed) } }
+  return .Ok(true)
+}
+
+fn isText(ty: TypeId, ctx: &EvalContext) -> bool { return shapeOf(ty, ctx).width == 0 && Slices.isStrType(ctx.types, ty) }
 
 pub fn resolveMemberFieldIdx(types: &TypeArena, recTy: TypeId, ex: &TypedExpr, idents: &IdentTable) -> Option<usize> {
   const uq = types.unbrandValue(recTy)
@@ -338,8 +476,8 @@ fn bitsOf(value: &ConstVal, ty: TypeId, ctx: &EvalContext) -> Option<u64> {
 }
 
 /// Writes the cells of `value`, of type `ty`, from `at` on: to `frame`, or to `data` without one. The bytes of strings
-/// go to the end of `data`.
-fn putValue(value: &ConstVal, ty: TypeId, ctx: &EvalContext, frame: Option<&mut [u64]>, at: usize, data: &mut Vec<u64>) -> Result<bool, AllocError> {
+/// go to the end of `data`, which may get as long as `room`.
+fn putValue(value: &ConstVal, ty: TypeId, ctx: &EvalContext, frame: Option<&mut [u64]>, at: usize, data: &mut Vec<u64>, room: u64) -> Result<bool, AllocError> {
   const shape = shapeOf(ty, ctx)
   const types = ctx.types
   var target = frame
@@ -352,11 +490,11 @@ fn putValue(value: &ConstVal, ty: TypeId, ctx: &EvalContext, frame: Option<&mut 
     const start = data.len()
     if (Type.isVariant(value, .Str)) {
       const bytes = (&Type.payload(value, .Str)).bytes.asBytes()
-      if (@cast<u64>(start + bytes.len) > MAX_CELLS) { return .Ok(false) }
+      if (@cast<u64>(start + bytes.len) > room) { return .Ok(false) }
       for (var i: usize = 0; i < bytes.len; i++) { try data.push(@cast<u64>(bytes[i])) }
     } else if (Type.isVariant(value, .Slice)) {
       const items = (&Type.payload(value, .Slice)).elements.asSlice()
-      if (@cast<u64>(start + items.len) > MAX_CELLS) { return .Ok(false) }
+      if (@cast<u64>(start + items.len) > room) { return .Ok(false) }
       for (var i: usize = 0; i < items.len; i++) {
         try data.push(match bitsOf(&items[i], types.scalar(ScalarKind.UnsignedChar), ctx) { .Some(b) => b, .None => { return .Ok(false) } })
       }
@@ -391,8 +529,8 @@ fn putValue(value: &ConstVal, ty: TypeId, ctx: &EvalContext, frame: Option<&mut 
     const each = @cast<usize>(sizeOf(node.inner, ctx))
     for (var i: usize = 0; i < count; i++) {
       const isPut = match &mut target {
-        .Some(cells) => try putValue(&items[i], node.inner, ctx, .Some(*cells), at + i * each, data),
-        .None => try putValue(&items[i], node.inner, ctx, .None, at + i * each, data),
+        .Some(cells) => try putValue(&items[i], node.inner, ctx, .Some(*cells), at + i * each, data, room),
+        .None => try putValue(&items[i], node.inner, ctx, .None, at + i * each, data, room),
       }
       if (!isPut) { return .Ok(false) }
     }
@@ -402,8 +540,8 @@ fn putValue(value: &ConstVal, ty: TypeId, ctx: &EvalContext, frame: Option<&mut 
   var next = at
   for (var i: usize = 0; i < items.len && i < fields.len; i++) {
     const isPut = match &mut target {
-      .Some(cells) => try putValue(&items[i], fields[i].ty, ctx, .Some(*cells), next, data),
-      .None => try putValue(&items[i], fields[i].ty, ctx, .None, next, data),
+      .Some(cells) => try putValue(&items[i], fields[i].ty, ctx, .Some(*cells), next, data, room),
+      .None => try putValue(&items[i], fields[i].ty, ctx, .None, next, data, room),
     }
     if (!isPut) { return .Ok(false) }
     next += @cast<usize>(sizeOf(fields[i].ty, ctx))
@@ -481,7 +619,7 @@ pub fn labelBits(value: I128, ty: TypeId, ctx: &EvalContext) -> Option<u64> {
   const types = ctx.types
   const isBits = types.node(types.underlyingIntegerType(ty)).kind == TypeKind.BitInt
   const all = value.toU128Bits().lo
-  const low = isBits || shape.width > 32 ? all : extend(all, 32, shape.isSigned)
+  const low = shape.width > 32 ? all : extend(all, 32, shape.isSigned)
   const bits = extend(low, shape.width, shape.isSigned)
   return bits == low || !isBits && shape.width == 64 ? .Some(bits) : .None
 }
@@ -524,14 +662,15 @@ owned struct Maker<'a> {
   steps: u32,
   /// No instruction before this one may change: a jump comes here.
   label: u32,
-  /// Whether the code may be left out, inside of an `if` or the like.
-  maybes: u32,
+  sizes: Sizes,
   isUnfit: bool,
   /// It is too early for a translation of this size.
   isEarly: bool,
 }
 
 impl Maker {
+  fn sizeOf(self: &mut Self, ty: TypeId) -> u32 { return self.sizes.of(ty, self.ctx) }
+
   fn count(self: &mut Self, units: u64) {
     self.flat.made += units
     if (self.flat.made > self.flat.mayMake) {
@@ -577,8 +716,7 @@ impl Maker {
 
   /// Something that only `lang.static_eval` can do.
   fn giveUp(self: &mut Self) -> Result<Operand, AllocError> {
-    if (self.maybes == 0) { self.isUnfit = true }
-    _ = try self.plain(Op.Give, 0, 0, 0, 0)
+    self.isUnfit = true
     return .Ok(known(0))
   }
 
@@ -676,22 +814,32 @@ impl Maker {
   }
 
   /// Translates `value` of type `ty` into the constants from `at` on.
-  fn putConst(self: &mut Self, value: &ConstVal, ty: TypeId, at: usize) -> Result<bool, AllocError> {
-    return putValue(value, ty, self.ctx, .None, at, &mut self.flat.data)
+  fn putConst(self: &mut Self, value: &ConstVal, ty: TypeId, at: usize, room: u64) -> Result<bool, AllocError> {
+    return putValue(value, ty, self.ctx, .None, at, &mut self.flat.data, room)
   }
 
   fn constPlace(self: &mut Self, index: u32, ty: TypeId) -> Result<Option<Place>, AllocError> {
-    const count = sizeOf(ty, self.ctx)
+    const count = self.sizeOf(ty)
     if (index == NO_CONST || count == 0) { return .Ok(.None) }
     const all = self.flat.known.asSlice()
     for (var i: usize = 0; i < all.len; i++) {
       if (all[i].index == index && all[i].ty.equals(ty)) { return .Ok(.Some({ .isData = true, .base = all[i].at, .index = .None, .count = CHECKED })) }
     }
     const at = self.flat.data.len()
-    self.count(@cast<u64>(count / 8))
+    self.count(@cast<u64>(count) * weightOf(ty, self.ctx) / 8)
     if (@cast<u64>(at) + @cast<u64>(count) > MAX_CELLS || self.isUnfit) { return .Ok(.None) }
     try self.flat.data.pushRepeated(0, @cast<usize>(count))
-    if (!(try self.putConst(&self.ctx.constVals[@cast<usize>(index)], ty, at))) { return .Ok(.None) }
+    const start = self.flat.data.len()
+    const room = @cast<u64>(start) + (self.flat.mayMake - self.flat.made) * 8
+    if (!(try self.putConst(&self.ctx.constVals[@cast<usize>(index)], ty, at, room < MAX_CELLS ? room : MAX_CELLS))) {
+      // There may be more room later.
+      if (room < MAX_CELLS) {
+        self.isEarly = true
+        self.isUnfit = true
+      }
+      return .Ok(.None)
+    }
+    self.count(@cast<u64>(self.flat.data.len() - start) / 8)
     try self.flat.known.push({ .index = index, .ty = ty, .at = @cast<u32>(at) })
     return .Ok(.Some({ .isData = true, .base = @cast<u32>(at), .index = .None, .count = CHECKED }))
   }
@@ -721,19 +869,20 @@ impl Maker {
       ExprKind.BrandWrap | ExprKind.GenericSelection => { return self.place(ex.lhs, isRead) },
       ExprKind.MemberAccess => {
         const recTy = self.unit.exprRef(ex.lhs).ty
-        if (ex.isArrow || ex.declId != NO_DECL || sizeOf(recTy, self.ctx) == 0 || isText(recTy, self.ctx)) { return .Ok(.None) }
+        if (ex.isArrow || ex.declId != NO_DECL || self.sizeOf(recTy) == 0 || isText(recTy, self.ctx)) { return .Ok(.None) }
         const field = match resolveMemberFieldIdx(types, recTy, ex, self.ctx.idents) { .Some(at) => at, .None => { return .Ok(.None) } }
         var place = match try self.place(ex.lhs, isRead) { .Some(p) => p, .None => { return .Ok(.None) } }
         const fields = types.tagRecord(types.node(types.unbrandValue(recTy)).tag).fields.asSlice()
-        for (var i: usize = 0; i < field; i++) { place.base += sizeOf(fields[i].ty, self.ctx) }
+        self.count(@cast<u64>(field / 4))
+        for (var i: usize = 0; i < field; i++) { place.base += self.sizeOf(fields[i].ty) }
         return .Ok(.Some(place))
       },
       ExprKind.Subscript => {
         const base = self.unit.exprRef(ex.lhs)
         const node = types.node(types.unbrandValue(base.ty))
-        const each = sizeOf(ex.ty, self.ctx)
+        const each = self.sizeOf(ex.ty)
         const indexEx = self.unit.exprRef(ex.rhs)
-        if (node.kind != TypeKind.Array || base.kind == ExprKind.StringLit || each == 0 || sizeOf(base.ty, self.ctx) == 0
+        if (node.kind != TypeKind.Array || base.kind == ExprKind.StringLit || each == 0 || self.sizeOf(base.ty) == 0
           || shapeOf(indexEx.ty, self.ctx).width == 0) { return .Ok(.None) }
         const count = @cast<u32>(node.arrayLen)
         const place = match try self.place(ex.lhs, isRead) { .Some(p) => p, .None => { return .Ok(.None) } }
@@ -746,7 +895,7 @@ impl Maker {
         if (!isRead) { return .Ok(.None) }
         // A value that is nowhere yet.
         self.steps--
-        const count = sizeOf(ex.ty, self.ctx)
+        const count = self.sizeOf(ex.ty)
         if (count == 0) { return .Ok(.None) }
         const cell = self.take(count)
         try self.value(id, cell)
@@ -887,11 +1036,9 @@ impl Maker {
       const first = try self.convert(left, self.unit.exprRef(ex.lhs).ty, types.boolType())
       try self.move_(dst, first, dst + 1)
       const skip = try self.plain(op == BinaryOpKind.LogAnd ? Op.JumpUnless : Op.JumpIf, 0, dst, 0, 0)
-      self.maybes++
       const right = try self.number(ex.rhs, true)
       const second = try self.convert(right, self.unit.exprRef(ex.rhs).ty, types.boolType())
       try self.move_(dst, second, dst + 1)
-      self.maybes--
       try self.land(skip)
       return .Ok(inCell(dst))
     }
@@ -1080,7 +1227,7 @@ impl Maker {
     if (self.isUnfit) { return .Ok(true) }
     const ex = self.unit.exprRef(id)
     const free = self.top
-    const count = sizeOf(ex.ty, self.ctx)
+    const count = self.sizeOf(ex.ty)
     if (count == 0) {
       _ = try self.giveUp()
       return .Ok(true)
@@ -1099,12 +1246,10 @@ impl Maker {
         self.steps++
         const test = try self.number(ex.lhs, true)
         const other = try self.jumpOn(Op.JumpUnless, test)
-        self.maybes++
         try self.valueAs(ex.rhs, ex.ty, dst)
         const end = try self.plain(Op.Jump, 0, 0, 0, 0)
         try self.land(other)
         try self.valueAs(ex.extra, ex.ty, dst)
-        self.maybes--
         try self.land(end)
         return .Ok(true)
       },
@@ -1175,6 +1320,12 @@ impl Maker {
     const raw = all[start..start + @cast<usize>(ex.stringDataLen)]
     const count = @cast<usize>(ex.stringUnitCount) < raw.len ? @cast<usize>(ex.stringUnitCount) : raw.len
     const at = self.flat.data.len()
+    self.count(@cast<u64>(count) / 8)
+    if (self.isUnfit) { return .Ok(true) }
+    if (@cast<u64>(at + count) > MAX_CELLS) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
     for (var i: usize = 0; i < count; i++) { try self.flat.data.push(@cast<u64>(raw[i])) }
     _ = try self.setNumber(dst, @cast<u64>(at))
     _ = try self.setNumber(dst + 1, @cast<u64>(count))
@@ -1219,19 +1370,19 @@ impl Maker {
     }
     const body = &bodies[bodyIdx]
     const params = body.paramTypes.asSlice()
-    if (!self.flat.canRun(bodyIdx, self.ctx) || params.len != @cast<usize>(ex.extra)) {
+    if (params.len != @cast<usize>(ex.extra)) {
       _ = try self.giveUp()
       return .Ok(true)
     }
     const before = self.top
     var cells: u32 = 0
-    for (var i: usize = 0; i < params.len; i++) { cells += sizeOf(params[i], self.ctx) }
+    for (var i: usize = 0; i < params.len; i++) { cells += self.sizeOf(params[i]) }
     const base = self.take(cells)
     const args = self.unit.callArgs.asSlice()
     var at = base
     for (var i: usize = 0; i < params.len; i++) {
       try self.valueAs(args[@cast<usize>(ex.rhs) + i], params[i], at)
-      at += sizeOf(params[i], self.ctx)
+      at += self.sizeOf(params[i])
     }
     _ = try self.plain(Op.Call, dst, @cast<u32>(bodyIdx), base, 0)
     self.top = before
@@ -1269,7 +1420,6 @@ impl Maker {
         }
       }
     }
-    self.maybes++
     if (!hasAll && count > 0) { _ = try self.plain(Op.Zero, dst, 0, 0, count) }
     if (!hasAll) {
       const jump = try self.plain(Op.Jump, 0, 0, 0, 0)
@@ -1294,7 +1444,6 @@ impl Maker {
       const jump = try self.plain(Op.Jump, 0, 0, 0, 0)
       try ends.push(jump)
     }
-    self.maybes--
     const end = try self.mark()
     for (var i: usize = 0; i < ends.len(); i++) { self.aim(*ends.at(i), end) }
     return .Ok(true)
@@ -1326,7 +1475,10 @@ impl Maker {
         return .Ok(true)
       },
       // It leaves the block.
-      StmtExprNodeKind.Return | StmtExprNodeKind.Break | StmtExprNodeKind.Continue => { return self.statement(id) },
+      StmtExprNodeKind.Return | StmtExprNodeKind.Break | StmtExprNodeKind.Continue => {
+        self.steps++
+        return self.statement(id)
+      },
       _ => {
         _ = try self.giveUp()
         return .Ok(true)
@@ -1338,7 +1490,7 @@ impl Maker {
   fn initial(self: &mut Self, id: u32, ty: TypeId, dst: u32) -> Result<bool, AllocError> {
     self.count(1)
     if (self.isUnfit) { return .Ok(true) }
-    const count = sizeOf(ty, self.ctx)
+    const count = self.sizeOf(ty)
     const isNumber = shapeOf(ty, self.ctx).width > 0
     if (id == NO_INIT) {
       _ = try self.plain(Op.Zero, dst, 0, 0, count)
@@ -1394,11 +1546,12 @@ impl Maker {
           _ = try self.giveUp()
           return .Ok(true)
         }
-        try self.initial(items[i].initId, node.inner, dst + index * sizeOf(node.inner, self.ctx))
+        const each = self.sizeOf(node.inner)
+        try self.initial(items[i].initId, node.inner, dst + index * each)
       } else {
         const fields = types.tagRecord(node.tag).fields.asSlice()
         var at = dst
-        for (var k: usize = 0; k < @cast<usize>(index) && k < fields.len; k++) { at += sizeOf(fields[k].ty, self.ctx) }
+        for (var k: usize = 0; k < @cast<usize>(index) && k < fields.len; k++) { at += self.sizeOf(fields[k].ty) }
         if (@cast<usize>(index) >= fields.len || isText(ty, self.ctx)) {
           _ = try self.giveUp()
           return .Ok(true)
@@ -1414,7 +1567,7 @@ impl Maker {
   fn effect(self: &mut Self, id: u32) -> Result<bool, AllocError> {
     if (self.isUnfit || id == NO_EXPR) { return .Ok(true) }
     const ex = self.unit.exprRef(id)
-    const count = sizeOf(ex.ty, self.ctx)
+    const count = self.sizeOf(ex.ty)
     if (ex.kind == ExprKind.BinaryOp && ex.binaryOp == BinaryOpKind.Assign && count > 0 && shapeOf(ex.ty, self.ctx).width == 0) { return self.assignMany(ex, count) }
     if (shapeOf(ex.ty, self.ctx).width > 0) {
       _ = try self.number(id, false)
@@ -1426,6 +1579,10 @@ impl Maker {
     }
     if (self.ctx.types.isVoid(ex.ty)) {
       match ex.kind {
+        ExprKind.CompileError => {
+          _ = try self.plain(Op.Give, 0, 0, 0, 0)
+          return .Ok(true)
+        },
         ExprKind.Call => { return self.call(ex, self.top) },
         ExprKind.Match => { return self.choose(ex, 0, 0) },
         ExprKind.StmtExpr | ExprKind.UnsafeBlock => {
@@ -1517,7 +1674,7 @@ impl Maker {
       StmtExprNodeKind.Return => { _ = try self.leave(node.exprId) },
       StmtExprNodeKind.Expr => { _ = try self.effect(node.exprId) },
       StmtExprNodeKind.LocalDecl => {
-        const count = sizeOf(node.localTy, self.ctx)
+        const count = self.sizeOf(node.localTy)
         if (count == 0) {
           _ = try self.giveUp()
           return .Ok(true)
@@ -1537,7 +1694,6 @@ impl Maker {
       StmtExprNodeKind.If => {
         const test = try self.number(node.exprId, true)
         const other = try self.jumpOn(Op.JumpUnless, test)
-        self.maybes++
         try self.statement(node.bodyNode)
         if (node.auxNode != NO_STMT) {
           const end = try self.plain(Op.Jump, 0, 0, 0, 0)
@@ -1547,7 +1703,6 @@ impl Maker {
         } else {
           _ = try self.land(other)
         }
-        self.maybes--
       },
       StmtExprNodeKind.While => { _ = try self.loop(node.exprId, NO_EXPR, node.bodyNode) },
       StmtExprNodeKind.DoWhile => {
@@ -1600,7 +1755,7 @@ impl Maker {
   }
 
   fn leave(self: &mut Self, id: u32) -> Result<bool, AllocError> {
-    const count = sizeOf(self.retTy, self.ctx)
+    const count = self.sizeOf(self.retTy)
     if (id == NO_EXPR || count == 0) {
       if (id != NO_EXPR || count != 0) { _ = try self.giveUp() }
       _ = try self.plain(Op.Return, 0, 0, 0, 0)
@@ -1632,179 +1787,146 @@ impl Maker {
   }
 }
 
-/// What is known of function `index`. One that is large has to run longer before a translation is worth it.
-fn aboutOf(functions: &Vec<FlatFn>, index: usize, ctx: &EvalContext) -> FlatFn {
-  if (index < functions.len() && functions.at(index).limit > 0) { return *functions.at(index) }
-  const unit = &ctx.constFnBodies[index].bodyTyped
-  const size = @cast<u64>(unit.exprs.len() + unit.stmtExprNodes.len())
-  return { .state = .New, .start = 0, .frame = 0, .limit = size > FIRST_STEPS ? size : FIRST_STEPS, .spent = 0 }
+fn readyOf(functions: &Vec<FlatFn>, index: usize) -> FlatFn {
+  if (index < functions.len()) { return *functions.at(index) }
+  return { .isReady = false, .start = 0, .frame = 0, .args = 0, .result = 0 }
 }
 
 impl Flat {
   pub fn new(a: AllocRef) -> Self {
     return {
       .code = Vec<Ins>.new(a), .data = Vec<u64>.new(a), .cells = Vec<u64>.new(a), .functions = Vec<FlatFn>.new(a),
-      .known = Vec<KnownConst>.new(a), .calls = Vec<CallFrame>.new(a), .work = 0, .made = 0, .mayMake = 0,
+      .known = Vec<KnownConst>.new(a), .calls = Vec<CallFrame>.new(a), .work = 0, .made = 0, .mayMake = 0, .isOff = false,
     }
   }
 
-  fn about(self: &Self, index: usize, ctx: &EvalContext) -> FlatFn { return aboutOf(&self.functions, index, ctx) }
-
-  fn setKnown(self: &mut Self, index: usize, function: FlatFn) -> Result<bool, AllocError> {
-    if (index >= self.functions.len()) {
-      try self.functions.pushRepeated({ .state = .New, .start = 0, .frame = 0, .limit = 0, .spent = 0 }, index + 1 - self.functions.len())
+  /// How many steps the call of function `index`, at `steps` of all steps so far, may take in `lang.static_eval` before
+  /// it comes here: none if it is to come at once, and nothing said if it never is.
+  pub fn turn(self: &Self, a: AllocRef, index: usize, steps: u64, ctx: &EvalContext) -> Result<Option<u64>, AllocError> {
+    if (self.isOff || !(try isFitAll(a, index, ctx))) { return .Ok(.None) }
+    var need = FIRST_STEPS
+    if (!readyOf(&self.functions, index).isReady) {
+      const made = self.made + ctx.constFnBodies[index].flat.size
+      if (made > need) { need = made }
     }
-    self.functions.asMutSlice()[index] = function
-    return .Ok(true)
-  }
-
-  pub fn setUnfit(self: &mut Self, index: usize, ctx: &EvalContext) -> Result<bool, AllocError> {
-    var function = self.about(index, ctx)
-    function.state = .Unfit
-    return self.setKnown(index, function)
-  }
-
-  /// Whether function `index` may run as flat code, as far as its types and what was tried tell.
-  fn canRun(self: &Self, index: usize, ctx: &EvalContext) -> bool {
-    const state = self.about(index, ctx).state
-    if (state != .New) { return state == .Ready }
-    const body = &ctx.constFnBodies[index]
-    if (body.inProgress || !body.evaluatedOk || (!ctx.types.isVoid(body.retTy) && sizeOf(body.retTy, ctx) == 0)
-      || body.paramLocalIds.len() != body.paramTypes.len()) { return false }
-    const params = body.paramTypes.asSlice()
-    for (var i: usize = 0; i < params.len; i++) { if (sizeOf(params[i], ctx) == 0) { return false } }
-    return true
-  }
-
-  /// How many steps a call of function `index` may take in `lang.static_eval` before it comes here: none if it is to come at
-  /// once, and nothing said if it never is.
-  pub fn turn(self: &Self, index: usize, ctx: &EvalContext) -> Option<u64> {
-    if (!self.canRun(index, ctx)) { return .None }
-    const function = self.about(index, ctx)
-    return .Some(function.spent >= function.limit ? 0 : function.limit - function.spent)
-  }
-
-  /// Notes that `lang.static_eval` took `steps` for a call of function `index`.
-  pub fn spend(self: &mut Self, index: usize, steps: u64, ctx: &EvalContext) -> Result<bool, AllocError> {
-    var function = self.about(index, ctx)
-    function.spent += steps
-    return self.setKnown(index, function)
+    return .Ok(.Some(need > steps ? need - steps : 0))
   }
 
   fn translate(self: &mut Self, a: AllocRef, index: usize, ctx: &EvalContext) -> Result<End, AllocError> {
-    if (!self.canRun(index, ctx)) {
-      try self.setUnfit(index, ctx)
-      return .Ok(.Never)
-    }
     const body = &ctx.constFnBodies[index]
+    if (self.made + body.flat.size > self.mayMake) { return .Ok(.Failed) }
     const start = self.code.len()
     const data = self.data.len()
     const consts = self.known.len()
     var end: End = .Done
-    var frame: u32 = 0
+    var function: FlatFn = { .isReady = true, .start = @cast<u32>(start), .frame = 0, .args = 0, .result = 0 }
     {
       var maker: Maker = {
         .a = a, .flat = self, .ctx = ctx, .unit = &body.bodyTyped, .retTy = body.retTy, .locals = Vec<Local>.new(a), .jumps = Vec<OpenJump>.new(a),
-        .loops = Vec<u32>.new(a), .loopCount = 0, .top = 0, .most = 0, .steps = 0, .label = @cast<u32>(start), .maybes = 0, .isUnfit = false, .isEarly = false,
+        .loops = Vec<u32>.new(a), .loopCount = 0, .top = 0, .most = 0, .steps = 0, .label = @cast<u32>(start), .sizes = Sizes.new(), .isUnfit = false, .isEarly = false,
       }
       const params = body.paramTypes.asSlice()
-      for (var i: usize = 0; i < params.len; i++) {
-        const cell = maker.take(sizeOf(params[i], ctx))
+      if (params.len != body.paramLocalIds.len()) { maker.isUnfit = true }
+      for (var i: usize = 0; i < params.len && !maker.isUnfit; i++) {
+        const size = maker.sizeOf(params[i])
+        const cell = maker.take(size)
+        function.args += @cast<u64>(size) * weightOf(params[i], ctx)
         try maker.locals.push({ .declId = *body.paramLocalIds.at(i), .cell = cell })
       }
       try maker.statement(body.rootStmtId)
       // A function that ends without a `return` gives zero.
-      const count = sizeOf(body.retTy, ctx)
+      const count = maker.sizeOf(body.retTy)
+      if (count > 0) { function.result = @cast<u64>(count) * weightOf(body.retTy, ctx) }
       const cell = maker.take(count)
       if (count > 0) { _ = try maker.plain(Op.Zero, cell, 0, 0, count) }
       _ = try maker.plain(Op.Return, 0, cell, 0, count)
-      end = maker.isEarly ? .Later : maker.isUnfit ? .Never : .Done
-      frame = maker.most
+      end = maker.isEarly ? .Failed : maker.isUnfit ? .Unfit : .Done
+      function.frame = maker.most
     }
-    if (end == .Done) {
-      var function = self.about(index, ctx)
-      function.state = .Ready
-      function.start = @cast<u32>(start)
-      function.frame = frame
-      try self.setKnown(index, function)
+    if (end != .Done) {
+      self.code.truncate(start)
+      self.data.truncate(data)
+      self.known.truncate(consts)
+      if (end == .Unfit) { body.flat.reach.store(UNFIT, .Relaxed) }
       return .Ok(end)
     }
-    self.code.truncate(start)
-    self.data.truncate(data)
-    self.known.truncate(consts)
-    if (end == .Never) { try self.setUnfit(index, ctx) }
+    if (index >= self.functions.len()) {
+      try self.functions.pushRepeated({ .isReady = false, .start = 0, .frame = 0, .args = 0, .result = 0 }, index + 1 - self.functions.len())
+    }
+    self.functions.asMutSlice()[index] = function
     return .Ok(end)
   }
 
-  /// The call of function `index` with `args`. Adds what it took to `steps`, of which there may be `maxSteps`. `lost` more were
-  /// taken for nothing. Calls go no deeper than `maxDepth`.
+  /// The call of function `index` with `args`, unless `lang.static_eval` has to run it from its start. Adds what it took to
+  /// `steps`, of which there may be `maxSteps`. `lost` more were taken for nothing. Calls go no deeper than `maxDepth`.
   pub fn call(
     self: &mut Self, a: AllocRef, index: usize, args: &[ConstVal], ctx: &EvalContext, steps: &mut u64, lost: u64, maxSteps: u64, maxDepth: u32,
-  ) -> Result<FlatResult, AllocError> {
+  ) -> Result<Option<ConstVal>, AllocError> {
     // No string is at 0, which stands for one that was never set.
     if (self.data.isEmpty()) { try self.data.push(0) }
-    var end: End = args.len == ctx.constFnBodies[index].paramTypes.len() ? .Done : .Never
+    self.calls.clear()
     self.mayMake = (*steps + lost) * MADE_PER_STEP
-    if (end == .Done && self.about(index, ctx).state != .Ready) { end = try self.translate(a, index, ctx) }
-    var result: FlatResult = .Never
-    if (end == .Done) { result = try self.callReady(a, index, args, ctx, steps, lost, maxSteps, maxDepth) } else if (end == .Later) { result = .Later }
-    if (Type.isVariant(&result, .Never)) { try self.setUnfit(index, ctx) }
-    if (Type.isVariant(&result, .Later)) {
-      var function = self.about(index, ctx)
-      function.spent = 0
-      function.limit *= LATER
-      try self.setKnown(index, function)
+    var end: End = readyOf(&self.functions, index).isReady ? .Done : try self.translate(a, index, ctx)
+    if (end == .Done) {
+      const kept = self.data.len()
+      const made = self.code.len()
+      var taken = *steps
+      end = try self.enter(a, index, args, ctx, &mut taken, lost, maxSteps, maxDepth)
+      var result: Option<ConstVal> = .None
+      if (end == .Done) {
+        const body = &ctx.constFnBodies[index]
+        const count = @cast<usize>(sizeOf(body.retTy, ctx))
+        result = .Some(count == 0 ? ConstVal.fromBool(false, body.retTy) : try constOf(a, self.cells.asSlice()[..count], body.retTy, self.data.asSlice(), ctx))
+        *steps = taken
+      }
+      // The strings of the arguments go, unless a function was translated since and its constants are behind them.
+      if (self.code.len() == made) { self.data.truncate(kept) }
+      if (end == .Done) { return .Ok(result) }
     }
-    return .Ok(result)
+    self.isOff = true
+    if (end == .Unfit) {
+      // So is all that leads there.
+      ctx.constFnBodies[index].flat.reach.store(UNFIT, .Relaxed)
+      for (var i: usize = 0; i < self.calls.len(); i++) { ctx.constFnBodies[self.calls.at(i).function].flat.reach.store(UNFIT, .Relaxed) }
+    }
+    return .Ok(.None)
   }
 
-  fn callReady(
+  /// Makes room for `need` cells, if that is not too much for `steps`.
+  fn grow(self: &mut Self, need: usize, steps: u64) -> Result<bool, AllocError> {
+    if (self.cells.len() >= need) { return .Ok(true) }
+    self.work += @cast<u64>(need - self.cells.len())
+    if (self.work > steps * WORK_PER_STEP) { return .Ok(false) }
+    try self.cells.pushRepeated(0, need - self.cells.len())
+    return .Ok(true)
+  }
+
+  /// Puts `args` in place and runs function `index` for a result at 0.
+  fn enter(
     self: &mut Self, a: AllocRef, index: usize, args: &[ConstVal], ctx: &EvalContext, steps: &mut u64, lost: u64, maxSteps: u64, maxDepth: u32,
-  ) -> Result<FlatResult, AllocError> {
-    const body = &ctx.constFnBodies[index]
-    const params = body.paramTypes.asSlice()
-    const count = @cast<usize>(sizeOf(body.retTy, ctx))
-    var size: usize = 0
-    for (var i: usize = 0; i < params.len; i++) { size += @cast<usize>(sizeOf(params[i], ctx)) }
-    self.work += @cast<u64>(size + count) * 2
-    if (self.work > (*steps + lost) * WORK_PER_STEP) { return .Ok(.Later) }
-    const need = count + @cast<usize>(self.about(index, ctx).frame)
-    if (self.cells.len() < need) { try self.cells.pushRepeated(0, need - self.cells.len()) }
-    const kept = self.data.len()
-    const made = self.code.len()
+  ) -> Result<End, AllocError> {
+    const function = readyOf(&self.functions, index)
+    const params = ctx.constFnBodies[index].paramTypes.asSlice()
+    if (args.len != params.len) { return .Ok(.Failed) }
+    const mayWork = (*steps + lost) * WORK_PER_STEP
+    self.work += function.args + function.result
+    if (self.work > mayWork) { return .Ok(.Failed) }
+    const count = @cast<usize>(sizeOf(ctx.constFnBodies[index].retTy, ctx))
+    if (!(try self.grow(count + @cast<usize>(function.frame), *steps + lost))) { return .Ok(.Failed) }
     var at = count
     for (var i: usize = 0; i < params.len; i++) {
       const each = @cast<usize>(sizeOf(params[i], ctx))
+      const start = self.data.len()
+      const room = @cast<u64>(start) + (mayWork - self.work) / 8
       var cells = self.cells.asMutSlice()
       for (var k: usize = 0; k < each; k++) { cells[at + k] = 0 }
-      if (!(try putValue(&args[i], params[i], ctx, .Some(cells), at, &mut self.data))) {
-        self.data.truncate(kept)
-        return .Ok(.Never)
+      if (!(try putValue(&args[i], params[i], ctx, .Some(cells), at, &mut self.data, room < MAX_CELLS ? room : MAX_CELLS))) {
+        return .Ok(.Failed)
       }
+      self.work += @cast<u64>(self.data.len() - start) * 8
       at += each
     }
-    self.work += @cast<u64>(self.data.len() - kept) * 2
-    const before = *steps
-    const end = try self.run(a, index, count, ctx, steps, lost, maxSteps, maxDepth)
-    var result: FlatResult = end == .Later ? .Later : end == .Over ? .Over : .Never
-    if (end != .Done) {
-      *steps = before
-      // Every function on the way would only get here again.
-      if (end == .Never) {
-        for (var i: usize = 0; i < self.calls.len(); i++) {
-          const function = self.calls.at(i).function
-          try self.setUnfit(function, ctx)
-        }
-      }
-    } else if (count == 0) {
-      result = .Done(ConstVal.fromBool(false, body.retTy))
-    } else {
-      const value = try constOf(a, self.cells.asSlice()[..count], body.retTy, self.data.asSlice(), ctx)
-      result = .Done(value)
-    }
-    // The strings of the arguments go, unless a function was translated since and its constants are behind them.
-    if (self.code.len() == made) { self.data.truncate(kept) }
-    return .Ok(result)
+    return self.run(a, index, count, ctx, steps, lost, maxSteps, maxDepth)
   }
 
   /// Runs function `index` in the frame at `start` for a result at 0, and translates what it calls on the way.
@@ -1812,11 +1934,10 @@ impl Flat {
     self: &mut Self, alloc: AllocRef, index: usize, start: usize, ctx: &EvalContext, steps: &mut u64, lost: u64, maxSteps: u64, maxDepth: u32,
   ) -> Result<End, AllocError> {
     var base = start
-    var at = @cast<usize>(self.about(index, ctx).start)
+    var at = @cast<usize>(readyOf(&self.functions, index).start)
     var taken = *steps
     var next: Option<usize> = .None
     var need = self.cells.len()
-    self.calls.clear()
     try self.calls.push({ .back = 0, .base = 0, .dst = 0, .function = index })
     while (true) {
       if let .Some(callee) = next {
@@ -1825,7 +1946,7 @@ impl Flat {
         if (end != .Done) { return .Ok(end) }
         next = .None
       }
-      if (self.cells.len() < need) { try self.cells.pushRepeated(0, need - self.cells.len()) }
+      if (!(try self.grow(need, taken + lost))) { return .Ok(.Failed) }
       var cells = self.cells.asMutSlice()
       const code = self.code.asSlice()
       const data = self.data.asSlice()
@@ -1838,54 +1959,54 @@ impl Flat {
         const width = @cast<u32>(ins.width)
         match ins.op {
           Op.Nop => {},
-          Op.Give => { return .Ok(.Never) },
+          Op.Give => { return .Ok(.Failed) },
           Op.Const => { cells[dst] = @cast<u64>(ins.a) | (@cast<u64>(ins.b) << 32) },
           Op.Copy => {
-            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Later) }
+            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Failed) }
             for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = cells[a + i] }
           },
           Op.CopyData => {
-            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Later) }
+            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Failed) }
             for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = data[@cast<usize>(ins.a) + i] }
           },
           Op.Zero => {
-            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Later) }
+            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Failed) }
             for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = 0 }
           },
           Op.Load | Op.LoadData => {
             const index = cells[a]
-            if (index >= @cast<u64>(ins.c)) { return .Ok(.Never) }
+            if (index >= @cast<u64>(ins.c)) { return .Ok(.Failed) }
             const from = @cast<usize>(ins.b) + @cast<usize>(index)
             cells[dst] = ins.op == Op.Load ? cells[base + from] : data[from]
           },
           Op.Store => {
             const index = cells[a]
-            if (index >= @cast<u64>(ins.c)) { return .Ok(.Never) }
+            if (index >= @cast<u64>(ins.c)) { return .Ok(.Failed) }
             cells[dst + @cast<usize>(index)] = cells[base + @cast<usize>(ins.b)]
           },
           Op.LoadMany => {
-            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Later) }
+            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Failed) }
             const from = base + @cast<usize>(ins.b) + @cast<usize>(cells[a])
             for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = cells[from + i] }
           },
           Op.LoadManyData => {
-            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Later) }
+            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Failed) }
             const from = @cast<usize>(ins.b) + @cast<usize>(cells[a])
             for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = data[from + i] }
           },
           Op.StoreMany => {
-            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Later) }
+            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Failed) }
             const to = dst + @cast<usize>(cells[a])
             const from = base + @cast<usize>(ins.b)
             for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[to + i] = cells[from + i] }
           },
           Op.Index => {
-            if (cells[a] >= @cast<u64>(ins.c)) { return .Ok(.Never) }
+            if (cells[a] >= @cast<u64>(ins.c)) { return .Ok(.Failed) }
             cells[dst] = cells[a] * @cast<u64>(ins.b)
           },
           Op.Byte => {
             const index = cells[base + @cast<usize>(ins.b)]
-            if (index >= cells[a + 1]) { return .Ok(.Never) }
+            if (index >= cells[a + 1]) { return .Ok(.Failed) }
             cells[dst] = extend(data[@cast<usize>(cells[a] + index)], width, ins.isSigned)
           },
           Op.SameText => {
@@ -1900,7 +2021,7 @@ impl Flat {
           Op.Cut => {
             const low = cells[base + @cast<usize>(ins.b)]
             const high = cells[base + @cast<usize>(ins.c)]
-            if (low > high || high > cells[a + 1]) { return .Ok(.Never) }
+            if (low > high || high > cells[a + 1]) { return .Ok(.Failed) }
             cells[dst] = cells[a] + low
             cells[dst + 1] = high - low
           },
@@ -1908,40 +2029,39 @@ impl Flat {
           Op.Clz | Op.Ctz | Op.Popcount | Op.Bswap => { cells[dst] = countBits(ins.op, extend(cells[a], width, false), width) },
           Op.Jump => {
             at = @cast<usize>(ins.b)
-            if (taken > maxSteps) { return .Ok(.Over) }
+            if (taken > maxSteps) { return .Ok(.Failed) }
           },
           Op.JumpIf => {
             if (cells[a] != 0) {
               at = @cast<usize>(ins.b)
-              if (taken > maxSteps) { return .Ok(.Over) }
+              if (taken > maxSteps) { return .Ok(.Failed) }
             }
           },
           Op.JumpUnless => { if (cells[a] == 0) { at = @cast<usize>(ins.b) } },
           Op.Call => {
-            const callee = aboutOf(&self.functions, @cast<usize>(ins.a), ctx)
-            if (callee.state == .New) {
+            const callee = readyOf(&self.functions, @cast<usize>(ins.a))
+            if (!callee.isReady) {
               // Once more when it is there.
               next = .Some(@cast<usize>(ins.a))
               taken -= @cast<u64>(ins.steps)
               at--
               break
             }
-            if (taken > maxSteps) { return .Ok(.Over) }
-            if (callee.state != .Ready || self.calls.len() > @cast<usize>(maxDepth)) { return .Ok(.Never) }
+            if (taken > maxSteps || self.calls.len() > @cast<usize>(maxDepth)) { return .Ok(.Failed) }
             try self.calls.push({ .back = at, .base = base, .dst = dst, .function = @cast<usize>(ins.a) })
             base += @cast<usize>(ins.b)
             at = @cast<usize>(callee.start)
             need = base + @cast<usize>(callee.frame)
-            if (@cast<u64>(need) > MAX_CELLS) { return .Ok(.Never) }
+            if (@cast<u64>(need) > MAX_CELLS) { return .Ok(.Failed) }
             if (need > cells.len) { break }
           },
           Op.Return => {
-            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Later) }
-            const frame = match self.calls.pop() { .Some(f) => f, .None => { return .Ok(.Never) } }
+            if (ins.c > 8 && !pays(&mut self.work, ins.c, taken + lost)) { return .Ok(.Failed) }
+            const frame = match self.calls.pop() { .Some(f) => f, .None => { return .Ok(.Failed) } }
             for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[frame.dst + i] = cells[a + i] }
             if (self.calls.len() == 0) {
               *steps = taken
-              return .Ok(taken <= maxSteps ? .Done : .Over)
+              return .Ok(taken <= maxSteps ? .Done : .Failed)
             }
             base = frame.base
             at = frame.back
@@ -1963,13 +2083,13 @@ impl Flat {
               Op.Xor => { out = extend(x ^ y, width, ins.isSigned) },
               Op.Or => { out = extend(x | y, width, ins.isSigned) },
               Op.Shl | Op.Shr => {
-                if (y >= @cast<u64>(width)) { return .Ok(.Never) }
+                if (y >= @cast<u64>(width)) { return .Ok(.Failed) }
                 const by = @cast<u32>(y)
                 out = extend(ins.op == Op.Shl ? x << by : ins.isSigned ? @cast<u64>(@cast<i64>(x) >> by) : x >> by, width, ins.isSigned)
               },
               _ => {
                 // Div and Mod. The one quotient that does not fit is an error.
-                if (y == 0 || (ins.isSigned && y == ~0u64)) { return .Ok(.Never) }
+                if (y == 0 || (ins.isSigned && y == ~0u64)) { return .Ok(.Failed) }
                 if (ins.isSigned) {
                   out = @cast<u64>(ins.op == Op.Div ? @cast<i64>(x) / @cast<i64>(y) : @cast<i64>(x) % @cast<i64>(y))
                 } else {
