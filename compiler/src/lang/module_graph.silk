@@ -2754,6 +2754,89 @@ fn finishScans(
   return .Ok(true)
 }
 
+// The file of a candidate. What the cache does not know about it is read by any thread, so that part
+// has its memory from an allocator all of them can use.
+owned struct FoundFile {
+  candidate: usize,
+  path: ByteBuf,
+  rel: ByteBuf,
+  modPath: ByteBuf,
+  stat: StatBatchEntry,
+  scan: Option<CachedSilkScan>,
+  // The path on the disk, if only its casing is another one.
+  actualPath: Option<ByteBuf>,
+  // Nothing if the file cannot be read.
+  source: Option<ByteBuf>,
+  imports: Vec<ParsedImport>,
+  diags: Vec<GraphDiagnostic>,
+  headerEnd: usize,
+  hasCheck: bool,
+}
+
+struct ReadQueue<'a> {
+  next: AtomicUsize,
+  files: *FoundFile,
+  count: usize,
+  overlays: &'a [SourceOverlay<'a>],
+  flags: &'a [ByteBuf],
+  tests: bool,
+  os: TargetOs,
+}
+
+fn readFound(a: AllocRef, file: &mut FoundFile, overlays: &[SourceOverlay], tests: bool, flags: &[ByteBuf], os: TargetOs) -> Result<bool, AllocError> {
+  // `M3`: verify exact on-disk casing via `F_GETPATH` on Darwin before trusting/caching.
+  if let .Some(diskPath) = try exactOnDiskPath(a, file.path.asBytes()) {
+    if (!matchesExactSuffix(diskPath.asBytes(), file.rel.asBytes())) {
+      file.actualPath = .Some(diskPath)
+      return .Ok(true)
+    }
+  }
+  if let .Some(source) = try readSnapshot(a, overlays, file.path.asBytes()) {
+    file.headerEnd = try scanImportHeader(a, source.asBytes(), file.path.asBytes(), tests, &mut file.diags, &mut file.imports, flags, os)
+    file.hasCheck = hasCheck(source.asBytes())
+    file.source = .Some(source)
+  }
+  return .Ok(true)
+}
+
+fn readQueued(worker: WorkerContext) -> bool {
+  var system = SystemAllocator.new()
+  unsafe {
+    var q = &*@cast<*const ReadQueue>(worker.context)
+    while (true) {
+      const i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.count) { break }
+      var file = &mut *(q.files + i)
+      if let .Some(_) = &file.scan { continue }
+      if let .Err(_) = readFound(system.allocRef(), file, q.overlays, q.tests, q.flags, q.os) { return false }
+    }
+  }
+  return true
+}
+
+// Reads the files that are not in the cache and looks for their imports. Discovery goes on with them
+// in the order of `files`, so it makes no difference which thread reads what.
+fn readFiles(a: AllocRef, files: &mut [FoundFile], overlays: &[SourceOverlay], tests: bool, flags: &[ByteBuf], os: TargetOs, limit: usize) -> Result<bool, AllocError> {
+  var bytes = 0usize
+  var count = 0usize
+  for (var i: usize = 0; i < files.len; i++) {
+    if let .Some(_) = &files[i].scan { continue }
+    bytes += @cast<usize>(files[i].stat.size)
+    count++
+  }
+  if (count == 0) { return .Ok(true) }
+  // As in `finishScans`: a thread has to be worth its start.
+  var workers = 1usize + bytes / 32768
+  if (workers > limit) { workers = limit }
+  if (workers > count) { workers = count }
+  var queue = ReadQueue {
+    .next = AtomicUsize.new(0), .files = files.ptr, .count = files.len,
+    .overlays = overlays, .flags = flags, .tests = tests, .os = os,
+  }
+  // Each file belongs to the one thread that takes it, and `files` stays as it is until all are done.
+  return unsafe { runWorkers(a, { .context = @cast<*const void>(&queue) }, &readQueued, files.len, workers) }
+}
+
 // Where the module `targetPath` of the standard library can be. Its two files join `statPaths`.
 fn stdCandidate(a: AllocRef, targetPath: &[u8], stdlibDir: &[u8], statPaths: &mut Vec<ByteBuf>) -> Result<FrontierCandidate, AllocError> {
   const relStd = stripStdModulePath(targetPath)
@@ -3186,6 +3269,7 @@ pub fn discoverWithPackages(
         }
       }
       const statSlice = stats.asSlice()
+      var found = Vec<FoundFile>.new(a)
       var ci: usize = 0
       while (ci < candCount) {
         const skipStdMissing = cands.asSlice()[ci].kind == ResolveKind.StdlibMissing
@@ -3216,125 +3300,84 @@ pub fn discoverWithPackages(
           : (try ByteBuf.fromSlice(a, cands.asSlice()[ci].modRel.asBytes()))
           const chosenStat = hasFile ? statSlice[fIdxSt] : statSlice[mIdxSt]
           var chosenModPath = try ByteBuf.fromSlice(a, cands.asSlice()[ci].modPath.asBytes())
-          const discoverAll = isTestBuild && discoverAllTestImports(packages, chosenModPath.asStr())
-
           // Fast path: `VMS5` hit verified against `chosenStat` (zero `open`, `read`, `F_GETPATH`, or lexing!).
-          var scanHit = false
+          var scan: Option<CachedSilkScan> = .None
           if (useScanCache) {
             const scanKey = makeSilkScanKeyConfigured(chosenAbs.asBytes(), chosenModPath.asBytes(), debugInfo, isTestBuild, flags, os)
-            match try persist.tryLoadSilkScanWithStat(a, scanKey, chosenAbs.asBytes(), chosenStat) {
-              .Some(cachedScan) => {
-                const newId = @cast<u32>(modules.len())
-                var parsed = replace(&mut cachedScan.imports, Vec<ParsedImport>.new(a))
-                const parsedCount = parsed.len()
-                _ = try modules.push(ModuleNode {
-                  .id = newId,
-                  .canonicalPath = try ByteBuf.fromSlice(a, chosenModPath.asBytes()),
-                  .filePath = try ByteBuf.fromSlice(a, chosenAbs.asBytes()),
-                  .isEntry = false,
-                  .sourceStat = chosenStat,
-                  .rawSource = ByteBuf.new(a),
-                  .blankedSource = ByteBuf.new(a),
-                  .headerEndOffset = cachedScan.headerEndOffset,
-                  .tokensHash = cachedScan.tokensHash,
-                  .contentHash = cachedScan.contentHash,
-                  .hasCheck = cachedScan.hasCheck,
-                  .places = replace(&mut cachedScan.places, Vec<u32>.new(a)),
-                  .imports = Vec<ModuleImportEdge>.new(a),
-                })
-                _ = try parsedPerModule.push(parsed)
-                _ = try demandNeedAll.push(discoverAll)
-                _ = try demandRequested.push(Vec<ByteBuf>.new(a))
-                _ = try stmtActive.push(try Vec<bool>.zeroed(a, parsedCount))
-                _ = try stmtPropagated.push(try Vec<bool>.zeroed(a, parsedCount))
-                _ = try inWorklist.push(true)
-                _ = try worklist.push(@cast<usize>(newId))
-                var cMut2 = cands.asMutSlice()
-                cMut2[ci].kind = ResolveKind.Found
-                cMut2[ci].resolvedId = newId
-                scanHit = true
-              },
-              .None => {},
-            }
+            scan = try persist.tryLoadSilkScanWithStat(a, scanKey, chosenAbs.asBytes(), chosenStat)
           }
-
-          if (!scanHit) {
-            // `M3`: verify exact on-disk casing via `F_GETPATH` on Darwin before trusting/caching.
-            var caseMismatchPath: Option<ByteBuf> = .None
-            match try exactOnDiskPath(a, chosenAbs.asBytes()) {
-              .Some(diskPath) => {
-                if (!matchesExactSuffix(diskPath.asBytes(), chosenRel.asBytes())) {
-                  caseMismatchPath = .Some(diskPath)
-                }
-              },
-              .None => {},
-            }
-            match caseMismatchPath {
-              .Some(actualDisk) => {
-                var cMut2 = cands.asMutSlice()
-                cMut2[ci].kind = ResolveKind.CaseMismatch
-                cMut2[ci].diagFilePath = chosenAbs
-                cMut2[ci].diagActualPath = actualDisk
-              },
-              .None => {
-                match try readSnapshot(a, overlays, chosenAbs.asBytes()) {
-                  .Some(depRaw) => {
-                    const newId = @cast<u32>(modules.len())
-                    const diagsBefore = diags.len()
-                    var depImports = Vec<ParsedImport>.new(a)
-                    const depHeaderEnd = try scanImportHeader(
-                      a,
-                      depRaw.asBytes(),
-                      chosenAbs.asBytes(),
-                      isTestBuild,
-                      &mut diags,
-                      &mut depImports,
-                      flags, os
-                    )
-                    try scans.push(ScanJob {
-                      .id = newId,
-                      .stat = useScanCache && diags.len() == diagsBefore
-                        ? Option<StatBatchEntry>.Some(chosenStat) : Option<StatBatchEntry>.None,
-                    })
-                    const depCount = depImports.len()
-                    _ = try modules.push(ModuleNode {
-                      .id = newId,
-                      .canonicalPath = chosenModPath,
-                      .filePath = chosenAbs,
-                      .isEntry = false,
-                      .sourceStat = chosenStat,
-                      .hasCheck = hasCheck(depRaw.asBytes()),
-                      .places = Vec<u32>.new(a),
-                      .rawSource = depRaw,
-                      .blankedSource = ByteBuf.new(a),
-                      .headerEndOffset = depHeaderEnd,
-                      .tokensHash = ContentHash { .high = 0, .low = 0 },
-                      .contentHash = ContentHash { .high = 0, .low = 0 },
-                      .imports = Vec<ModuleImportEdge>.new(a),
-                    })
-                    _ = try parsedPerModule.push(depImports)
-                    _ = try demandNeedAll.push(discoverAll)
-                    _ = try demandRequested.push(Vec<ByteBuf>.new(a))
-                    _ = try stmtActive.push(try Vec<bool>.zeroed(a, depCount))
-                    _ = try stmtPropagated.push(try Vec<bool>.zeroed(a, depCount))
-                    _ = try inWorklist.push(true)
-                    _ = try worklist.push(@cast<usize>(newId))
-                    var cMut2 = cands.asMutSlice()
-                    cMut2[ci].kind = ResolveKind.Found
-                    cMut2[ci].resolvedId = newId
-                  },
-                  .None => {
-                    var cMut2 = cands.asMutSlice()
-                    cMut2[ci].kind = ResolveKind.Found
-                    cMut2[ci].readFailed = true
-                    cMut2[ci].diagFilePath = chosenAbs
-                  },
-                }
-              },
-            }
-          }
+          var shared = SystemAllocator.new()
+          try found.push(FoundFile {
+            .candidate = ci, .path = chosenAbs, .rel = chosenRel, .modPath = chosenModPath, .stat = chosenStat, .scan = scan,
+            .actualPath = .None, .source = .None, .imports = Vec<ParsedImport>.new(shared.allocRef()),
+            .diags = Vec<GraphDiagnostic>.new(shared.allocRef()), .headerEnd = 0, .hasCheck = false,
+          })
         }
         ci = ci + 1
+      }
+      try readFiles(a, found.asMutSlice(), overlays, isTestBuild, flags, os, workers)
+      for (var i: usize = 0; i < found.len(); i++) {
+        var file = &mut found.asMutSlice()[i]
+        var cand = &mut cands.asMutSlice()[file.candidate]
+        if let .Some(diskPath) = replace(&mut file.actualPath, Option<ByteBuf>.None) {
+          cand.kind = ResolveKind.CaseMismatch
+          cand.diagFilePath = replace(&mut file.path, ByteBuf.new(a))
+          cand.diagActualPath = diskPath
+          continue
+        }
+        const newId = @cast<u32>(modules.len())
+        const discoverAll = isTestBuild && discoverAllTestImports(packages, file.modPath.asStr())
+        var node = ModuleNode {
+          .id = newId,
+          .canonicalPath = replace(&mut file.modPath, ByteBuf.new(a)),
+          .filePath = replace(&mut file.path, ByteBuf.new(a)),
+          .isEntry = false,
+          .sourceStat = file.stat,
+          .rawSource = ByteBuf.new(a),
+          .blankedSource = ByteBuf.new(a),
+          .headerEndOffset = file.headerEnd,
+          .tokensHash = ContentHash { .high = 0, .low = 0 },
+          .contentHash = ContentHash { .high = 0, .low = 0 },
+          .hasCheck = file.hasCheck,
+          .places = Vec<u32>.new(a),
+          .imports = Vec<ModuleImportEdge>.new(a),
+        }
+        var parsed = replace(&mut file.imports, Vec<ParsedImport>.new(a))
+        if let .Some(scan) = &mut file.scan {
+          node.headerEndOffset = scan.headerEndOffset
+          node.tokensHash = scan.tokensHash
+          node.contentHash = scan.contentHash
+          node.hasCheck = scan.hasCheck
+          node.places = replace(&mut scan.places, Vec<u32>.new(a))
+          parsed = replace(&mut scan.imports, Vec<ParsedImport>.new(a))
+        } else if let .Some(source) = replace(&mut file.source, Option<ByteBuf>.None) {
+          node.rawSource = source
+          try scans.push(ScanJob {
+            .id = newId,
+            .stat = useScanCache && file.diags.len() == 0 ? Option<StatBatchEntry>.Some(file.stat) : Option<StatBatchEntry>.None,
+          })
+          var fileDiags = replace(&mut file.diags, Vec<GraphDiagnostic>.new(a))
+          for (var d: usize = 0; d < fileDiags.len(); d++) {
+            const diag = &fileDiags.asSlice()[d]
+            try addDiag(a, &mut diags, diag.code, diag.filePath.asBytes(), diag.line, diag.col, try diag.message.clone(a))
+          }
+        } else {
+          cand.kind = ResolveKind.Found
+          cand.readFailed = true
+          cand.diagFilePath = replace(&mut node.filePath, ByteBuf.new(a))
+          continue
+        }
+        const parsedCount = parsed.len()
+        try modules.push(node)
+        try parsedPerModule.push(parsed)
+        try demandNeedAll.push(discoverAll)
+        try demandRequested.push(Vec<ByteBuf>.new(a))
+        try stmtActive.push(try Vec<bool>.zeroed(a, parsedCount))
+        try stmtPropagated.push(try Vec<bool>.zeroed(a, parsedCount))
+        try inWorklist.push(true)
+        try worklist.push(@cast<usize>(newId))
+        cand.kind = ResolveKind.Found
+        cand.resolvedId = newId
       }
       var fci: usize = 0
       while (fci < candCount) {
