@@ -108,7 +108,7 @@ import lang.body_cache {
   TemplateDebugRow,
   TemplateReloc,
 }
-import c.compile_unit { LocalNames, retainReferenced, renameLookup, renameIndex, buildLocalNameSet, isInLocalNameSet }
+import c.compile_unit { LocalNames, functionsNamedBy, retainReferenced, renameLookup, renameIndex, buildLocalNameSet, isInLocalNameSet }
 import c.depfile { DepEntry }
 import lang.diag as Diag
 import lang.diag {
@@ -127,10 +127,10 @@ import c.embed { EmbedPool, EmbedRun }
 import c.ident { IdentTable }
 import c.loc as Loc
 import lang.lower_data as LD
-import lang.interfaces { vtablePrefix }
+import lang.interfaces { NO_IMPL_DECL, vtablePrefix }
 import lang.lower_data { CDataObject }
 import lang.config as Config
-import lang.generics { GenericTemplate, GenericTemplateKind }
+import lang.generics { GenericTemplate, GenericTemplateKind, appendSanitized }
 import lang.lower_ssa as LS
 import c.macro_table as MT
 import c.macro_table { ChunkPool, PpToken, TokenChunk }
@@ -143,6 +143,7 @@ import c.disk_cache { Key128 }
 import c.optimized_cache as OC
 import c.preprocessor as PP
 import c.preprocessor { PreprocessedUnit, SearchPaths }
+import lang.reach as Reach
 import lang.reconcile as Rec
 import lang.reconcile {
   EmitFunctionSpec,
@@ -210,6 +211,7 @@ import std.collections.slice { reverse, sortBy }
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.arena as Arena
+import std.text { findStr }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.sync { Mutex, Condvar }
 import driver.timeline as timeline
@@ -2305,17 +2307,20 @@ struct Publisher<'a> {
   events: Option<&'a ModuleEvents>,
   module: u32,
   sent: bool,
+  // See `BodyCacheStore.sealed`.
+  sealed: Option<ContentHash>,
 }
 
 impl<'a> Publisher<'a> {
   fn waits(self: &Self) -> bool { return !self.sent && Type.isVariant(&self.events, .Some) }
 
-  fn none() -> Publisher<'a> { return Publisher { .events = .None, .module = ~0u32, .sent = false } }
+  fn none() -> Publisher<'a> { return Publisher { .events = .None, .module = ~0u32, .sent = false, .sealed = .None } }
 
   // Leaves an empty interface behind: nothing may read or extend it any more.
   fn send<'b>(self: &mut Self, a: AllocRef, iface: &mut ModuleInterface, deps: &DependencyView<'b>) -> Result<bool, AllocError> {
     if (self.sent) { return .Ok(false) }
     _ = try iface.sealBodies(a, deps)
+    if let .Some(digest) = self.sealed { iface.bodies = digest }
     if let .Some(events) = self.events {
       self.sent = true
       var ready = replace(iface, try ModuleInterface.empty(a, ""))
@@ -2549,6 +2554,7 @@ fn hasClosureOrEffectThunks(body: &TypedBody) -> bool {
 
 /// Emit closure, effect and destructor thunks with the parent so cached bodies remain
 /// independently replayable. LLVM builds deduplicate shared thunks before emitting SSA.
+/// Of a parent that the build leaves out only the destructors in `left`, which others call.
 fn emitSynthetics(
   a: AllocRef, parent: &[u8], body: &TypedBody, decls: &[TypedDecl], session: &DeclSession,
   mode: LanguageMode, target: &CTarget, embedPool: &EmbedPool, idents: &IdentTable,
@@ -2556,7 +2562,7 @@ fn emitSynthetics(
   localSymbols: &mut LocalNames, localData: &mut Vec<LocalDataTemplate>, opt: &mut OptOutputs,
   singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, errorDetail: &mut ByteBuf,
   cov: &Coverage, rawBase: ContentHash, dumpSsa: bool, dump: &mut ByteBuf, facts: &[LS.LinkFact],
-  dropRoots: &[TypeId], cached: bool
+  dropRoots: &[TypeId], cached: bool, left: Option<&[ByteBuf]>
 ) -> Result<bool, AllocError> {
   var hasFma = (cfg.x86Features & x86_frame.featFma()) != 0
   // Moving an owned value through a body need not drop it. Record calls
@@ -2565,8 +2571,10 @@ fn emitSynthetics(
   var syn = Vec<LS.LoweredBodySsa>.new(a)
   const wrap = session.silkIsEntry && body.reconcileFacts.isMain
     && decls[body.declId].linkNameIdx != NO_LINK_NAME
-  const adapt = LS.isVectorEntry(parent) && LS.hasVectorEntry(&decls[@cast<usize>(body.declId)], &session.types, target)
-  if (cached || (!wrap && !dumpSsa && !cfg.emitSeenTable && !cfg.stagesSsa() && !hasClosureOrEffectThunks(body))) {
+  const adapt = Type.isVariant(&left, .None) && LS.isVectorEntry(parent) && LS.hasVectorEntry(&decls[@cast<usize>(body.declId)], &session.types, target)
+  if let .Some(wanted) = left {
+    syn = try LS.lowerWantedDropGlue(a, dropRoots, wanted, decls, target, session, idents, seenThunks, facts)
+  } else if (cached || (!wrap && !dumpSsa && !cfg.emitSeenTable && !cfg.stagesSsa() && !hasClosureOrEffectThunks(body))) {
     if (dropRoots.len == 0 && !adapt) { return .Ok(false) }
     syn = try LS.lowerCalledDropGlue(a, dropRoots, decls, target, session, idents, seenThunks, facts)
   } else {
@@ -2986,6 +2994,201 @@ fn debugByteMethod(unit: &TypedUnit, rec: &FunctionBodyRecord, types: &TypeArena
   const args = sig.params.asSlice()
   return args.len == 2 && types.isPointerOrRef(args[0]) && types.isInteger(args[1])
   && types.integerWidthBits(args[1], target) == 8
+}
+
+// Adds to `out` the functions that closures and thunks of `body` can call.
+fn hiddenCallees(body: &TypedBody, out: &mut Vec<u32>) -> Result<bool, AllocError> {
+  if (!hasClosureOrEffectThunks(body)) { return .Ok(false) }
+  const typed = &body.typed
+  const exprs = typed.exprs.asSlice()
+  for (var i: usize = 0; i < exprs.len; i++) {
+    const e = &exprs[i]
+    if (e.kind == ExprKind.DeclRef && e.declKind == DeclKind.Function && e.declId != NO_DECL) { try out.push(e.declId) }
+  }
+  const runs = typed.effectRuns.asSlice()
+  for (var i: usize = 0; i < runs.len; i++) { if (runs[i].isDirectCall) { try out.push(runs[i].calleeDeclId) } }
+  const thunks = typed.effectThunks.asSlice()
+  for (var i: usize = 0; i < thunks.len; i++) { try out.push(thunks[i].calleeDeclId) }
+  const fns = typed.fnThunks.asSlice()
+  for (var i: usize = 0; i < fns.len; i++) { try out.push(fns[i].fnDeclId) }
+  return .Ok(true)
+}
+
+// Finds which functions of a module a build needs machine code of, once others were inlined. See `lang.reach`.
+owned struct Needs<'a> {
+  alloc: AllocRef,
+  functions: &'a [InlineCandidate],
+  infos: &'a [WholeUnitFn],
+  specs: &'a [EmitFunctionSpec],
+  bodies: &'a [TypedBody],
+  names: &'a [ByteBuf],
+  slots: &'a [usize],
+  // The function of each declaration, from 1.
+  ofDecl: Vec<u32>,
+  // The functions to follow.
+  open: Vec<usize>,
+  // The constants with addresses in them, and which of them the code needs.
+  tables: Vec<ByteBuf>,
+  tableSlots: Vec<usize>,
+  tableOwners: Vec<usize>,
+  isNeeded: Vec<bool>,
+  // The destructors (`__silk_drop__*`) that the code calls.
+  glue: Vec<ByteBuf>,
+}
+
+impl<'a> Needs<'a> {
+  fn new(a: AllocRef, functions: &'a [InlineCandidate], infos: &'a [WholeUnitFn], specs: &'a [EmitFunctionSpec], bodies: &'a [TypedBody],
+    names: &'a [ByteBuf], slots: &'a [usize], declCount: usize) -> Result<Needs<'a>, AllocError> {
+    var needs = Needs {
+      .alloc = a, .functions = functions, .infos = infos, .specs = specs, .bodies = bodies, .names = names, .slots = slots,
+      .ofDecl = try Vec<u32>.zeroed(a, declCount), .open = try Vec<usize>.withCapacity(a, functions.len),
+      .tables = Vec<ByteBuf>.new(a), .tableSlots = Vec<usize>.new(a), .tableOwners = Vec<usize>.new(a), .isNeeded = Vec<bool>.new(a),
+      .glue = Vec<ByteBuf>.new(a),
+    }
+    for (var i: usize = 0; i < functions.len; i++) {
+      const decl = @cast<usize>(needs.bodyOf(i).declId)
+      if (decl < declCount) { needs.ofDecl.asMutSlice()[decl] = @cast<u32>(i) + 1 }
+      const objects = infos[i].localObjects.asSlice()
+      for (var k: usize = 0; k < objects.len; k++) {
+        if (objects[k].data.pointers.isEmpty()) { continue }
+        try needs.tables.push(try ByteBuf.fromSlice(a, objects[k].data.symbol.asBytes()))
+        try needs.tableOwners.push(i)
+      }
+    }
+    needs.tableSlots = try renameIndex(a, needs.tables.asSlice())
+    try needs.isNeeded.pushRepeated(false, needs.tables.len())
+    return .Ok(needs)
+  }
+
+  fn bodyOf(self: &Self, i: usize) -> &'a TypedBody { return &self.bodies[self.specs[self.infos[i].specIndex].bodyIndex] }
+
+  fn keep(self: &mut Self, i: usize, omit: &mut [bool]) -> Result<bool, AllocError> {
+    if (!omit[i]) { return .Ok(false) }
+    omit[i] = false
+    return self.open.push(i)
+  }
+
+  // The code or another table has the address of the table `name`, if it is one.
+  fn keepTable(self: &mut Self, name: &[u8], omit: &mut [bool]) -> Result<bool, AllocError> {
+    const at = renameLookup(name, self.tables.asSlice(), self.tableSlots.asSlice())
+    if (at == USIZE_MAX || self.isNeeded.asSlice()[at]) { return .Ok(false) }
+    self.isNeeded.asMutSlice()[at] = true
+    const objects = self.infos[*self.tableOwners.at(at)].localObjects.asSlice()
+    for (var i: usize = 0; i < objects.len; i++) {
+      if (!sameBytes(objects[i].data.symbol.asBytes(), name)) { continue }
+      const pointers = objects[i].data.pointers.asSlice()
+      for (var k: usize = 0; k < pointers.len; k++) {
+        const to = pointers[k].symbol.asBytes()
+        const f = renameLookup(to, self.names, self.slots)
+        if (f != USIZE_MAX) { try self.keep(f, omit) } else { try self.keepTable(to, omit) }
+      }
+      break
+    }
+    return .Ok(true)
+  }
+
+  // Takes out of `omit` what `name` in the code belongs to: closures and thunks go with the function they are
+  // from, also if that was inlined into others.
+  fn keepParent(self: &mut Self, name: &[u8], omit: &mut [bool]) -> Result<bool, AllocError> {
+    const isShared = hasSilkPrefix(name, "__silk_fn_thunk__") || hasSilkPrefix(name, "__silk_fp_thunk__")
+    for (var i: usize = 0; i < omit.len; i++) {
+      if (!omit[i] || !hasClosureOrEffectThunks(self.bodyOf(i))) { continue }
+      var parent = ByteBuf.new(self.alloc)
+      try appendSanitized(&mut parent, self.functions[i].function.name())
+      if (isShared || !Type.isVariant(&findStr(@cast<str>(name), parent.asStr(), 0), .None)) { try self.keep(i, omit) }
+    }
+    return .Ok(true)
+  }
+
+  // Takes the functions out of `omit` that those outside of it use, and what these use in turn.
+  fn follow(self: &mut Self, omit: &mut [bool]) -> Result<bool, AllocError> {
+    const count = self.functions.len
+    for (var i: usize = 0; i < count; i++) { if (!omit[i]) { try self.open.push(i) } }
+    var named = Vec<usize>.new(self.alloc)
+    var hidden = Vec<u32>.new(self.alloc)
+    while (true) {
+      const at = match self.open.pop() { .Some(found) => found, .None => { return .Ok(true) } }
+      const f = &self.functions[at].function
+      // Assembly can name a symbol without an SSA operand.
+      if (f.asmCount() != 0) { for (var i: usize = 0; i < count; i++) { try self.keep(i, omit) } }
+      named.clear()
+      try functionsNamedBy(f, self.names, self.slots, &mut named)
+      for (var i: usize = 0; i < named.len(); i++) { try self.keep(*named.at(i), omit) }
+      hidden.clear()
+      try hiddenCallees(self.bodyOf(at), &mut hidden)
+      for (var i: usize = 0; i < hidden.len(); i++) {
+        const decl = @cast<usize>(*hidden.at(i))
+        const target = decl < self.ofDecl.len() ? @cast<usize>(*self.ofDecl.at(decl)) : 0usize
+        if (target != 0) { try self.keep(target - 1, omit) }
+      }
+      const objects = self.infos[at].localObjects.asSlice()
+      for (var i: usize = 0; i < objects.len; i++) { try self.keepTable(objects[i].data.symbol.asBytes(), omit) }
+      for (var i: usize = 0; i < f.symbolCount(); i++) {
+        const name = f.symbolName(i)
+        if (!hasSilkPrefix(name, "__silk_")) { continue }
+        if (hasSilkPrefix(name, "__silk_drop__")) {
+          if (!containsBytes(self.glue.asSlice(), name)) { try self.glue.push(try ByteBuf.fromSlice(self.alloc, name)) }
+        } else if (!(try self.keepTable(name, omit))) { try self.keepParent(name, omit) }
+      }
+    }
+  }
+
+  // Completes `glue` with the destructors that closures and thunks call, and those that others call in turn.
+  fn completeGlue(self: &mut Self, omit: &[bool], types: &TypeArena) -> Result<bool, AllocError> {
+    const a = self.alloc
+    var roots = Vec<TypeId>.new(a)
+    for (var i: usize = 0; i < omit.len; i++) {
+      try roots.pushSlice(self.infos[i].dropRoots.asSlice())
+      const body = self.bodyOf(i)
+      if (omit[i] || !hasClosureOrEffectThunks(body)) { continue }
+      const own = try LS.dropGlueRoots(a, body, types)
+      for (var k: usize = 0; k < own.len(); k++) {
+        const name = try LS.mangleDropGlueSymbol(a, *own.at(k), types)
+        if (!containsBytes(self.glue.asSlice(), name.asBytes())) { try self.glue.push(name) }
+      }
+      try roots.pushSlice(own.asSlice())
+    }
+    if (self.glue.isEmpty()) { return .Ok(false) }
+    return LS.completeDropGlue(a, roots.asSlice(), types, &mut self.glue)
+  }
+}
+
+// Whether a build that does not reach the function `rec` can do without it. An interface can hold some.
+fn isOptional(unit: &TypedUnit, rec: &FunctionBodyRecord) -> bool {
+  const d = &unit.decls.asSlice()[@cast<usize>(rec.declId)]
+  return rec.monoTemplateIdx == NO_MONO_TEMPLATE && !d.isExportC && d.asmLabelIdx == NO_ASM_LABEL
+}
+
+// Takes the functions at `places` out of `unit` that the build can do without, and with those of an `impl` its
+// vtable. If the unit is `optimized` the functions stay until others are inlined: how often a function is
+// called decides what becomes of it, and the code of a module must not depend on who uses it.
+fn leaveOut(unit: &mut TypedUnit, places: &[u32], sess: &DeclSession, optimized: bool) -> Result<bool, AllocError> {
+  const impls = sess.interfaces.impls.asSlice()
+  for (var i: usize = 0; i < impls.len; i++) {
+    const methods = impls[i].methodDeclIds.asSlice()
+    if (impls[i].isImported || impls[i].vtableDeclId == NO_IMPL_DECL || methods.len == 0 || @cast<usize>(methods[0]) >= unit.decls.len()) { continue }
+    const first = unit.decls.asSlice()[@cast<usize>(methods[0])].span
+    if (!Reach.isListed(places, first.line, first.col)) { continue }
+    const table = &mut unit.decls.asMutSlice()[@cast<usize>(impls[i].vtableDeclId)]
+    table.isImported = true
+    table.isDefined = false
+    table.linkage = Linkage.External
+  }
+  if (optimized) { return .Ok(true) }
+  const a = unit.bodies.allocator()
+  var all = replace(&mut unit.bodies, Vec<FunctionBodyRecord>.new(a))
+  var kept = try Vec<FunctionBodyRecord>.withCapacity(a, all.len())
+  while (true) {
+    if let .Some(rec) = all.pop() {
+      const at = unit.decls.asSlice()[@cast<usize>(rec.declId)].span
+      if (!Reach.isListed(places, at.line, at.col) || !isOptional(unit, &rec)) { try kept.push(rec) }
+    } else { break }
+  }
+  try unit.bodies.reserve(kept.len())
+  while (true) {
+    if let .Some(rec) = kept.pop() { try unit.bodies.push(rec) } else { break }
+  }
+  return .Ok(true)
 }
 
 fn suppliesDebugBytes(unit: &TypedUnit, types: &TypeArena, target: &CTarget) -> bool {
@@ -4121,6 +4324,8 @@ fn emitUnitWhole<'a>(
   // 2. Inline across the unit (Tarjan SCC bottom-up) and publish every function's digests.
   var n = cands.len()
   var candIndex = try renameIndex(a, candSyms.asSlice())
+  // Whether data of the file has the address of each function.
+  var rooted = try Vec<bool>.zeroed(a, n)
   if (cfg.enableInline && n > 0) {
     var candSymSlice = candSyms.asSlice()
     var candsMut = cands.asMutSlice()
@@ -4170,6 +4375,7 @@ fn emitUnitWhole<'a>(
         oi = oi + 1
       }
     }
+    for (var i: usize = 0; i < n; i++) { rooted.asMutSlice()[i] = candsMut[i].addressTaken }
     var infoSlice = infos.asSlice()
     var ii2: usize = 0
     while (ii2 < infoSlice.len) {
@@ -4192,39 +4398,7 @@ fn emitUnitWhole<'a>(
     // Calls in synthesized functions are unavailable to interprocedural constant propagation.
     // Mark these callees as address-taken before the inliner chooses specializations.
     var hidden = Vec<u32>.new(a)
-    var bi: usize = 0
-    while (bi < bodies.len) {
-      var typed = &bodies[bi].typed
-      if (hasClosureOrEffectThunks(&bodies[bi])) {
-        var exs = typed.exprs.asSlice()
-        var ei: usize = 0
-        while (ei < exs.len) {
-          if (exs[ei].kind == ExprKind.DeclRef && exs[ei].declKind == DeclKind.Function && exs[ei].declId != NO_DECL) {
-            try hidden.push(exs[ei].declId)
-          }
-          ei = ei + 1
-        }
-        var runs = typed.effectRuns.asSlice()
-        var ri: usize = 0
-        while (ri < runs.len) {
-          if (runs[ri].isDirectCall) { try hidden.push(runs[ri].calleeDeclId) }
-          ri = ri + 1
-        }
-        var thunks = typed.effectThunks.asSlice()
-        var ti: usize = 0
-        while (ti < thunks.len) {
-          try hidden.push(thunks[ti].calleeDeclId)
-          ti = ti + 1
-        }
-        var fns = typed.fnThunks.asSlice()
-        var fi2: usize = 0
-        while (fi2 < fns.len) {
-          try hidden.push(fns[fi2].fnDeclId)
-          fi2 = fi2 + 1
-        }
-      }
-      bi = bi + 1
-    }
+    for (var i: usize = 0; i < bodies.len; i++) { try hiddenCallees(&bodies[i], &mut hidden) }
     var impls = declSess.interfaces.impls.asSlice()
     var ii3: usize = 0
     while (ii3 < impls.len) {
@@ -4330,6 +4504,38 @@ fn emitUnitWhole<'a>(
       try retainReferenced(a, functions, omit.asMutSlice(), candSyms.asSlice(), candIndex.asSlice())
     }
   }
+  // What the functions in `omit` have that others use, if the build leaves some out.
+  var glue = Vec<ByteBuf>.new(a)
+  var tables = Vec<ByteBuf>.new(a)
+  const isPart = !stageSsa && cfg.enableInline && !bodyCache.unreached.isEmpty()
+  if (isPart) {
+    // The build needs no code of these. See `leaveOut`.
+    if (omit.isEmpty()) { try omit.pushRepeated(false, n) }
+    var methods = Vec<u32>.new(a)
+    const impls = declSess.interfaces.impls.asSlice()
+    for (var i = 0usize; i < impls.len; i++) { try methods.pushSlice(impls[i].methodDeclIds.asSlice()) }
+    for (var i = 0usize; i < n; i++) {
+      const fs = &fnSpecs[infos.at(i).specIndex]
+      const rec = &bodyRecs[fs.bodyIndex]
+      const at = decls[fs.declId].span
+      if (Reach.isListed(bodyCache.unreached.asSlice(), at.line, at.col) && isOptional(&parsed.typed, rec)) {
+        omit.asMutSlice()[i] = true
+        continue
+      }
+      if (!cands.at(i).internal || fs.binding != SymbolBinding.Local || rooted.asSlice()[i] || containsU32(methods.asSlice(), rec.declId)) { continue }
+      // Drop glue calls these.
+      const tmpl = rec.monoTemplateIdx
+      if (tmpl != NO_MONO_TEMPLATE && declSess.generics.templates.asSlice()[tmpl].kind == GenericTemplateKind.GenericDropImpl) { continue }
+      omit.asMutSlice()[i] = true
+    }
+    var needs = try Needs.new(a, cands.asSlice(), infos.asSlice(), fnSpecs, bodies, candSyms.asSlice(), candIndex.asSlice(), decls.len)
+    try needs.follow(omit.asMutSlice())
+    try needs.completeGlue(omit.asSlice(), &declSess.types)
+    for (var i = 0usize; i < needs.tables.len(); i++) {
+      if (*needs.isNeeded.at(i)) { try tables.push(try ByteBuf.fromSlice(a, needs.tables.at(i).asBytes())) }
+    }
+    glue = replace(&mut needs.glue, Vec<ByteBuf>.new(a))
+  }
 
   bodyCache.laps.lap("inline")
   // Pop in unit order, releasing each processed candidate without a second vector.
@@ -4419,6 +4625,24 @@ fn emitUnitWhole<'a>(
         const traits = shareTraits(cand, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
         info.shared = .Some(try recordShared(a, iface, cand, &mut publicNames, planned.summarize, planned.nativeLeaf, &traits))
       }
+      if (isPart) {
+        // Importers ask whether there is any body to copy (`suppliesBodies`), and the answer must not depend on
+        // what the build leaves out. So one of those serves if there is no other.
+        for (var i = n; i > 0 && iface.inlineBodies.isEmpty(); i--) {
+          if (!omit.asSlice()[n - i]) { continue }
+          var cand = &mut cs[i - 1]
+          var info = &mut ins[i - 1]
+          const fs = &fnSpecs[info.specIndex]
+          const summarize = canSummarize(cand, scalarOps)
+          const leaf = canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
+          if (!(summarize || leaf) || !inlineSymbol(iface, cand.function.name())) { continue }
+          const count = info.localObjects.len()
+          try prepareBody(a, cand, info, cfg.optLevel, &skipped, fileRoObjects, &constants, directTarget)
+          info.localObjects.truncate(count)
+          const traits = shareTraits(cand, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
+          _ = try recordShared(a, iface, cand, &mut publicNames, summarize, leaf, &traits)
+        }
+      }
       _ = try publisher.send(a, iface, deps)
       queue.jobs.clear()
       queue.next = AtomicUsize.new(0)
@@ -4469,8 +4693,20 @@ fn emitUnitWhole<'a>(
         var singleX86 = X86Fragment.new(a)
         const objects = info.localObjects.asSlice()
         for (var j = 0usize; j < objects.len; j++) {
+          if (isPart && !objects[j].data.pointers.isEmpty() && !containsBytes(tables.asSlice(), objects[j].data.symbol.asBytes())) { continue }
           try addDirectObject(a, &objects[j], &mut singleA64, &mut singleX86, isAarch64, &mut localData, localSymbols)
         }
+        if (isAarch64) { try appendA64Fragment(a, a64Frag, singleA64, localSymbols, true) }
+        else { try appendX86Fragment(a, x86Frag, singleX86, localSymbols, true) }
+      }
+      if (!glue.isEmpty() && !info.dropRoots.isEmpty()) {
+        var localData = Vec<LocalDataTemplate>.new(a)
+        var singleA64 = A64Fragment.new(a)
+        var singleX86 = X86Fragment.new(a)
+        const none = ContentHash { .high = 0, .low = 0 }
+        if (try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
+          cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut localData, opt, &mut singleA64, &mut singleX86,
+          errorDetail, cov, none, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), true, .Some(glue.asSlice()))) { emitFailed = true }
         if (isAarch64) { try appendA64Fragment(a, a64Frag, singleA64, localSymbols, true) }
         else { try appendX86Fragment(a, x86Frag, singleX86, localSymbols, true) }
       }
@@ -4617,7 +4853,7 @@ fn emitUnitWhole<'a>(
       var tmpLocal = Vec<LocalDataTemplate>.new(a)
       _ = try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
         cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut tmpLocal, opt, &mut tmpA64, &mut tmpX86,
-        errorDetail, cov, llvmBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))
+        errorDetail, cov, llvmBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx), .None)
       if (!kept.has(bIdx)) { bodyCache.bodiesRun += 1 }
       ci = ci + 1
       continue
@@ -4707,7 +4943,7 @@ fn emitUnitWhole<'a>(
         const none = ContentHash { .high = 0, .low = 0 }
         if (try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
           cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut localData, opt, &mut keptA64, &mut keptX86,
-          errorDetail, cov, none, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))) { emitFailed = true }
+          errorDetail, cov, none, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx), .None)) { emitFailed = true }
         if (isAarch64) { try appendA64Fragment(a, a64Frag, keptA64, localSymbols, true) }
         else { try appendX86Fragment(a, x86Frag, keptX86, localSymbols, true) }
         bodyCache.bodiesReplayed++
@@ -4791,7 +5027,7 @@ fn emitUnitWhole<'a>(
           if (!bodyCache.discardTemplates || cfg.emitSeenTable || dumpSsa) { sharedThunks.clear() }
           failed = try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
             cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut localDataTemplates, opt, &mut singleA64, &mut singleX86,
-            errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))
+            errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx), .None)
         }
         if (!failed && bodyCache.discardTemplates) {
           if let .Some(id) = saved {
@@ -5739,7 +5975,7 @@ fn emitSingleDirectBodyMiss<'a>(
     var tmp = OptOutputs.empty(a)
     if (try emitSynthetics(a, fs.linkSymbol.asBytes(), body, decls, declSess, mode, target, embedPool, idents,
       cfg, x86FeatSlice, &mut thunks, localSymbols, &mut localDataTemplates, &mut tmp, &mut singleA64, &mut singleX86,
-      errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), lowered.dropRoots.asSlice(), false)) { return .Ok(true) }
+      errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), lowered.dropRoots.asSlice(), false, .None)) { return .Ok(true) }
     if (bodyCache.discardTemplates) {
       bodyCache.bodiesRun += 1
       bodyCache.fragmentsEmitted += 1
@@ -7579,6 +7815,7 @@ pub fn compileSilkUnitWithView<'a>(
   ) : try ModuleInterface.empty(a, path)
   _ = try MI.setLocalTemplateSourcePath(&mut iface, defaultUnitFile(unit))
   _ = try exposeConstAddresses(a, &iface, &mut parsed, declSess)
+  if (!bodyCache.unreached.isEmpty()) { try leaveOut(&mut parsed.typed, bodyCache.unreached.asSlice(), declSess, cfg.enableInline) }
   // Only scalar/inline summaries can extend the interface in compileParsedUnit.
   // Transfer ownership rather than lending parser or worker state to importers.
   if ((cfg.optLevel == Level.O2 || debugWriters(cfg, target)) && importScalarOps(cfg, target)) {
@@ -7619,7 +7856,7 @@ pub fn compileSilkUnitWithView<'a>(
     ? suppliesDebugBytes(&parsed.typed, &declSess.types, target)
     : cfg.optLevel == Level.O3 || (cfg.backend == UnitBackend.Llvm && target.id() == Id.X8664UnknownLinuxGnu
     && suppliesWrappers(&parsed.typed, &declSess.types)) || (cfg.optLevel == Level.O2 && cfg.backend != UnitBackend.Wasm && publishesWords(&iface)) || suppliesBodies(&parsed.typed, &declSess.types, deps, cfg.backend == UnitBackend.Direct))
-  var publisher = Publisher { .events = events, .module = silkCfg.moduleId, .sent = false }
+  var publisher = Publisher { .events = events, .module = silkCfg.moduleId, .sent = false, .sealed = bodyCache.sealed }
   const isValid = parsed.errorCount == 0
   if (isValid && !delay) { _ = try publisher.send(a, &mut iface, deps) }
   var defined = Vec<ByteBuf>.new(a)

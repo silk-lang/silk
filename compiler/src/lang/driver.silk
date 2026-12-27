@@ -25,6 +25,7 @@ import driver.host_rename as host_rename
 import driver.host_rename { HeldFile, publishExecutable }
 import driver.elf_patch { Patcher, UnitKey }
 import driver.elf_table { LinkedTable }
+import backend.x86_view { FragmentTable, TableMark }
 import driver.elf_units { ElfUnits }
 import driver.crew { Crew, Hand, Launch }
 import driver.heap as heap
@@ -86,6 +87,7 @@ import lang.options {
   CcOptionsError,
   IncludeDirKind,
 }
+import lang.generics { appendSanitized }
 import lang.parser { DeclSession }
 import lang.parser.core { silkTargetOsCode }
 import lang.parser { SilkParseConfig }
@@ -98,6 +100,7 @@ import lang.persist_cache {
   makeSilkFragKey,
   makeSilkIfaceKey,
   makeSilkNoOpKey,
+  makePartKey,
 }
 import lang.project_session as ProjectSession
 import lang.token_stream as TS
@@ -122,7 +125,7 @@ import std.sync.arc { Arc }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.os.thread { availableCpus }
 import std.os.thread_start { start }
-import std.text { findStr }
+import std.text { findStr, startsWith }
 import std.time { Instant }
 pub import lang.options { CcOutcome }
 
@@ -2229,6 +2232,8 @@ struct BuildCtx<'a> {
   modeHash: ContentHash,
   fragModeHash: ContentHash,
   canStreamDirect: bool,
+  // Whether modules of the standard library may lack what the program does not use, see `lang.reach`.
+  omits: bool,
   policy: &'a WarningPolicy,
   paths: &'a SearchPaths,
   workingDir: &'a [u8],
@@ -2374,6 +2379,8 @@ owned struct Modules {
   // One more for each thread that helps to read them, see `loadInterfaces`.
   helpers: Vec<AllocRef>,
   hasWarnings: bool,
+  // What to compile again before the program can be linked.
+  lacking: Option<Lacking>,
   // The program was changed in place.
   isPatched: bool,
   silkModCount: usize,
@@ -2397,7 +2404,12 @@ owned struct Modules {
   // What `leadsTo` gives for each module, once something that imports it was compiled.
   leads: Vec<Option<Vec<u32>>>,
   cachedHit: Vec<bool>,
-  // The modules to compile although the cache has them, see `findMoved`.
+  // The modules that lack functions, see `lang.reach`, and those that must not.
+  partial: Vec<bool>,
+  whole: Vec<bool>,
+  // For each of the latter, the digest of what importers copied from it when it lacked some.
+  sealed: Vec<Option<ContentHash>>,
+  // The modules to compile although the cache has them, see `findMoved` and `compileLacking`.
   moved: Vec<bool>,
   dirty: Vec<bool>,
   rawFrags: Vec<ByteBuf>,
@@ -2428,6 +2440,7 @@ fn newModules(a: AllocRef) -> Result<Modules, AllocError> {
     .workers = Workers { .handles = Vec<Hand>.new(a) },
     .hasWarnings = false,
     .isPatched = false,
+    .lacking = Option<Lacking>.None,
     .silkModCount = 0,
     .pathIndex = try newModPathIndex(a, 0),
     .files = Vec<ByteBuf>.new(a),
@@ -2442,6 +2455,9 @@ fn newModules(a: AllocRef) -> Result<Modules, AllocError> {
     .ifaces = Vec<ModuleInterface>.new(a),
     .leads = Vec<Option<Vec<u32>>>.new(a),
     .cachedHit = Vec<bool>.new(a),
+    .partial = Vec<bool>.new(a),
+    .whole = Vec<bool>.new(a),
+    .sealed = Vec<Option<ContentHash>>.new(a),
     .moved = Vec<bool>.new(a),
     .dirty = Vec<bool>.new(a),
     .cachedA64Bytes = 0,
@@ -2483,6 +2499,7 @@ fn initModulesForGraph(a: AllocRef, graph: &ModuleGraph) -> Result<Modules, Allo
     .workers = Workers { .handles = Vec<Hand>.new(a) },
     .hasWarnings = false,
     .isPatched = false,
+    .lacking = Option<Lacking>.None,
     .silkModCount = n,
     .pathIndex = try newModPathIndex(a, n),
     .files = try Vec<ByteBuf>.withCapacity(a, n),
@@ -2497,6 +2514,9 @@ fn initModulesForGraph(a: AllocRef, graph: &ModuleGraph) -> Result<Modules, Allo
     .ifaces = try Vec<ModuleInterface>.withCapacity(a, n),
     .leads = Vec<Option<Vec<u32>>>.new(a),
     .cachedHit = try Vec<bool>.withCapacity(a, n),
+    .partial = try Vec<bool>.zeroed(a, n),
+    .whole = Vec<bool>.new(a),
+    .sealed = Vec<Option<ContentHash>>.new(a),
     .moved = Vec<bool>.new(a),
     .dirty = try Vec<bool>.withCapacity(a, n),
     .cachedA64Bytes = 0,
@@ -3231,6 +3251,9 @@ owned struct SilkWorkerModuleTask {
   filePath: ByteBuf,
   blankedSource: ByteBuf,
   places: Vec<u32>,
+  unreached: Vec<u32>,
+  // See `Modules.sealed`.
+  sealed: Option<ContentHash>,
   imports: Vec<ModuleImportEdge>,
   depModuleIds: Vec<u32>,
   dependencies: Vec<*const ModuleInterface>,
@@ -3526,6 +3549,8 @@ fn compileWorkerModule(
   var decl = try DeclSession.make(la, false)
   decl.features = spec.features
   try decl.places.fill(t.places.asSlice())
+  body.unreached = try Vec<u32>.fromSlice(la, t.unreached.asSlice())
+  body.sealed = t.sealed
 
   // Only selected slots are referenced. The coordinator has finished
   // publishing each slot before submitting this task and never replaces
@@ -3801,8 +3826,22 @@ fn startModuleWorker(at: *const void) -> Option<Hand> {
   return .None
 }
 
+// Remembers which functions the module `id` is compiled without.
+fn noteLacking(graph: &ModuleGraph, id: usize, mods: &Modules, persist: &mut PersistCache) -> Result<bool, AllocError> {
+  const none: &[u32] = {}
+  return persist.storeLacking(mods.fragmentKeys.asSlice()[id], mods.partial.asSlice()[id] && !graph.unreached.isEmpty()
+    ? graph.unreached.at(id).parts.asSlice() : none)
+}
+
+// The places of the functions that the module `id` is compiled without.
+fn placesToOmit<'a>(graph: &'a ModuleGraph, mods: &Modules, id: usize) -> &'a [u32] {
+  const none: &[u32] = {}
+  return mods.partial.asSlice()[id] && !graph.unreached.isEmpty() ? graph.unreached.at(id).places.asSlice() : none
+}
+
 fn compileModuleSerial(
   b: BuildCtx,
+  graph: &ModuleGraph,
   node: &ModuleNode,
   mods: &mut Modules,
   persist: &mut PersistCache,
@@ -3838,6 +3877,8 @@ fn compileModuleSerial(
   body.discardTemplates = !persist.isEnabled() || (b.cfg.enableInline && !b.cfg.emitSeenTable)
   body.diskOnly = !b.fresh && persist.isEnabled() && !b.cfg.enableInline && !b.cfg.stagesSsa()
   body.resetStepCounters()
+  body.unreached = try Vec<u32>.fromSlice(a, placesToOmit(graph, mods, modId))
+  body.sealed = mods.sealed.isEmpty() ? Option<ContentHash>.None : *mods.sealed.at(modId)
 
   var blanked = match try MG.ensureBlankedSource(a, node) {
     .Some(src) => src,
@@ -4109,7 +4150,9 @@ fn importHashes(b: BuildCtx, node: &ModuleNode, mods: &mut Modules, persist: &Pe
   return .Ok(hashes)
 }
 
-fn probeModule(b: BuildCtx, node: &ModuleNode, cacheable: bool, mods: &mut Modules, persist: &mut PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+fn hasUnreached(graph: &ModuleGraph, id: u32) -> bool { return !graph.unreached.isEmpty() && !graph.unreached.at(@cast<usize>(id)).parts.isEmpty() }
+
+fn probeModule(b: BuildCtx, graph: &ModuleGraph, node: &ModuleNode, cacheable: bool, mods: &mut Modules, persist: &mut PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
   const modId = node.id
   const a = b.alloc
   const opts = b.opts
@@ -4134,13 +4177,31 @@ fn probeModule(b: BuildCtx, node: &ModuleNode, cacheable: bool, mods: &mut Modul
   const embedded: &[u8] = b.cfg.emitDebug || opts.isTestBuild || b.cfg.backend == CU.UnitBackend.Llvm ? file : ""
   var fk = makeSilkFragKey(ik, @cast<u32>(opts.optLevel), b.cfg.cacheTag(), @cast<u32>(opts.debugLevel), opts.isTestBuild,
     b.fragModeHash, embedded)
+  // A module of the standard library without some of its functions has keys of its own. It keeps them once
+  // it gets the others, and with them what importers know of it.
+  var isPart = false
+  if (b.omits && MG.isStdModulePath(path)) {
+    const part = makePartKey(fk)
+    const isWhole = !mods.whole.isEmpty() && mods.whole.asSlice()[mIdx]
+    // Only the first build of a program knows what it needs.
+    if (isWhole || (cacheable && persist.containsKey(part)) || (hasUnreached(graph, modId) && !(cacheable && persist.containsKey(fk)))) {
+      ik = makePartKey(ik)
+      fk = part
+      isPart = true
+      mods.partial.asMutSlice()[mIdx] = !isWhole
+    }
+  }
   mods.ifaceKeys.asMutSlice()[mIdx] = ik
   mods.fragmentKeys.asMutSlice()[mIdx] = fk
 
-  if (!cacheable || (!mods.moved.isEmpty() && mods.moved.asSlice()[mIdx])) { return .Ok(false) }
+  if (!cacheable || (!mods.moved.isEmpty() && mods.moved.asSlice()[mIdx])) {
+    if (cacheable && isPart) { try noteLacking(graph, mIdx, mods, persist) }
+    return .Ok(false)
+  }
   var hit = try reuseModule(b, node, false, mods, persist, errors)
+  if (!hit && isPart) { try noteLacking(graph, mIdx, mods, persist) }
   // A source that was not read again has its tokens where they were.
-  if (!hit && b.cfg.emitDebug && !b.cfg.stagesSsa() && b.target.id() == TargetId.X8664UnknownLinuxGnu && !node.rawSource.isEmpty()) {
+  if (!hit && !mods.partial.asSlice()[mIdx] && mods.whole.isEmpty() && b.cfg.emitDebug && !b.cfg.stagesSsa() && b.target.id() == TargetId.X8664UnknownLinuxGnu && !node.rawSource.isEmpty()) {
     const raw = node.rawSource.asBytes()
     const header = MG.computeTokensHashExt(raw[..node.headerEndOffset < raw.len ? node.headerEndOffset : raw.len], false, opts.isTestBuild)
     var imported = match hashes { .Some(found) => found, .None => try importHashes(b, node, mods, persist) }
@@ -4274,7 +4335,7 @@ fn releaseUsers(plan: &mut ModuleSchedule, id: u32) -> Result<bool, AllocError> 
   return .Ok(true)
 }
 
-fn queueModule(b: BuildCtx, node: &ModuleNode, tasks: &mut Vec<SilkWorkerModuleTask>,
+fn queueModule(b: BuildCtx, graph: &ModuleGraph, node: &ModuleNode, tasks: &mut Vec<SilkWorkerModuleTask>,
   mods: &mut Modules, persist: &PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
   var wa = b.workerAlloc.asAllocRef()
   var blanked = match try MG.ensureBlankedSource(wa, node) {
@@ -4310,6 +4371,8 @@ fn queueModule(b: BuildCtx, node: &ModuleNode, tasks: &mut Vec<SilkWorkerModuleT
     .filePath = try ByteBuf.fromSlice(wa, node.filePath.asBytes()),
     .blankedSource = blanked,
     .places = try Vec<u32>.fromSlice(wa, node.places.asSlice()),
+    .unreached = try Vec<u32>.fromSlice(wa, placesToOmit(graph, mods, @cast<usize>(node.id))),
+    .sealed = mods.sealed.isEmpty() ? Option<ContentHash>.None : *mods.sealed.at(@cast<usize>(node.id)),
     .imports = try cloneImportEdges(wa, node.imports.asSlice()),
     .depModuleIds = ids,
     .dependencies = deps,
@@ -4481,9 +4544,9 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
     while (!plan.ready.isEmpty()) {
       if let .Some(id) = plan.ready.pop() {
         var node = &nodes[id]
-        if (try probeModule(b, node, cacheable, mods, persist, &mut plan.logs.asMutSlice()[id])) {
+        if (try probeModule(b, graph, node, cacheable, mods, persist, &mut plan.logs.asMutSlice()[id])) {
           try releaseUsers(plan, id)
-        } else if (!(try queueModule(b, node, &mut tasks, mods, persist, errors))) {
+        } else if (!(try queueModule(b, graph, node, &mut tasks, mods, persist, errors))) {
           return .Ok(false)
         }
       }
@@ -4684,7 +4747,7 @@ fn buildModules(
       var mi: usize = 0
       while (mi < lvl.len) {
         var modId = lvl[mi]
-        var hit = try probeModule(b, &nodes[modId], cacheable, mods, persist, errors)
+        var hit = try probeModule(b, graph, &nodes[modId], cacheable, mods, persist, errors)
         if (!hit) {
           try misses.push(modId)
         }
@@ -4693,7 +4756,7 @@ fn buildModules(
 
       for (var si: usize = 0; si < misses.len(); si++) {
         var node = &nodes[misses.asSlice()[si]]
-        if (!(try compileModuleSerial(b, node, mods, persist, &mut identOpt, &mut bodyOpt, encodePerMod, cSymbols, errors))) {
+        if (!(try compileModuleSerial(b, graph, node, mods, persist, &mut identOpt, &mut bodyOpt, encodePerMod, cSymbols, errors))) {
           return .Ok(false)
         }
         moduleDone(a, mods, false)
@@ -4769,6 +4832,90 @@ fn findMoved(a: AllocRef, graph: &ModuleGraph, messages: str, mods: &mut Modules
     mods.ifaceLoaded.asMutSlice()[i] = false
   }
   return .Ok(true)
+}
+
+// Finds what the program uses now that it did not when its first build left functions out, so that only
+// those are compiled as well. Leaves in `lacking.modules` those that this does not help.
+fn findReached(b: BuildCtx, graph: &mut ModuleGraph, lacking: &mut Lacking, again: &mut Vec<bool>, mods: &Modules, persist: &PersistCache) -> Result<bool, AllocError> {
+  const a = b.alloc
+  if (!graph.unreached.isEmpty()) { return .Ok(false) }
+  const partial = mods.partial.asSlice()
+  var before = try Vec<Vec<u32>>.withCapacity(a, partial.len)
+  var counts = try Vec<usize>.withCapacity(a, partial.len)
+  for (var i: usize = 0; i < partial.len; i++) {
+    var parts = Vec<u32>.new(a)
+    if (partial[i]) {
+      parts = match try persist.loadLacking(a, mods.fragmentKeys.asSlice()[i]) { .Some(found) => found, .None => { return .Ok(false) } }
+    }
+    try counts.push(parts.len())
+    try before.push(parts)
+  }
+  if (!(try MG.findNewlyReached(a, graph, before, lacking.users.asSlice()))) { return .Ok(false) }
+  for (var i: usize = 0; i < partial.len; i++) {
+    if (graph.unreached.at(i).parts.len() == *counts.at(i)) { continue }
+    again.asMutSlice()[i] = true
+    lacking.modules.asMutSlice()[i] = false
+  }
+  return .Ok(true)
+}
+
+// Compiles once more what `needs` tells, with the functions that were missing.
+fn compileLacking(b: BuildCtx, graph: &mut ModuleGraph, needs: Lacking, persist: &mut PersistCache, mods: &mut Modules, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  const a = b.alloc
+  const count = mods.partial.len()
+  var lacking = needs
+  var again = try Vec<bool>.zeroed(a, count)
+  _ = try findReached(b, graph, &mut lacking, &mut again, mods, persist)
+  if (mods.whole.isEmpty()) {
+    mods.whole = try Vec<bool>.zeroed(a, count)
+    for (var i: usize = 0; i < count; i++) { try mods.sealed.push(Option<ContentHash>.None) }
+  }
+  for (var i: usize = 0; i < count; i++) {
+    if (!lacking.modules.asSlice()[i]) { continue }
+    mods.whole.asMutSlice()[i] = true
+    again.asMutSlice()[i] = true
+  }
+  if (!b.cfg.emitDebug) {
+    // Optimized modules copy small functions from others. Those that had to call one can copy it now, and
+    // those that pass one on have to share it.
+    const nodes = graph.modules.asSlice()
+    var grows = true
+    while (grows) {
+      grows = false
+      for (var i: usize = 0; i < count; i++) {
+        if (again.asSlice()[i] || !MG.isStdModulePath(nodes[i].canonicalPath.asBytes())) { continue }
+        const edges = nodes[i].imports.asSlice()
+        for (var k: usize = 0; k < edges.len && !again.asSlice()[i]; k++) {
+          if (edges[k].isCImport || !again.asSlice()[@cast<usize>(edges[k].targetModuleId)]) { continue }
+          const items = edges[k].items.asSlice()
+          for (var j: usize = 0; j < items.len; j++) {
+            if (!items[j].isPublic) { continue }
+            again.asMutSlice()[i] = true
+            grows = true
+            break
+          }
+        }
+      }
+    }
+    for (var i: usize = 0; i < count; i++) { if (lacking.users.asSlice()[i]) { again.asMutSlice()[i] = true } }
+  }
+  for (var i: usize = 0; i < count; i++) {
+    if (!again.asSlice()[i] || Type.isVariant(mods.sealed.at(i), .Some)
+      || !MG.isStdModulePath(graph.modules.at(i).canonicalPath.asBytes())) { continue }
+    // Its importers keep their keys: they name none of the functions that it gets.
+    if (try ensureInterfaceLoaded(a, mods, persist, i)) { mods.sealed.asMutSlice()[i] = .Some(mods.ifaces.at(i).bodies) }
+  }
+  mods.moved = again
+  mods.completed = 0
+  mods.reused = 0
+  mods.leads.truncate(0)
+  for (var i: usize = 0; i < count; i++) {
+    mods.partial.asMutSlice()[i] = false
+    mods.cachedHit.asMutSlice()[i] = false
+    mods.ifaceLoaded.asMutSlice()[i] = false
+  }
+  const none = Vec<ByteBuf>.new(a)
+  return buildModules(b, graph, none.asSlice(), mods, persist, errors)
 }
 
 // Compile the integer helpers last because the decimal and floating-point
@@ -5295,6 +5442,66 @@ fn replacePlaces(b: BuildCtx, mods: &Modules, persist: &PersistCache, programKey
   return table.replace(a, path, mods.places.asBytes())
 }
 
+// Whether the compiler named something in the module `path` `symbol`.
+fn isNamedIn(a: AllocRef, symbol: &[u8], path: &[u8]) -> Result<bool, AllocError> {
+  const own = try Config.mangleSymbol(a, path, "")
+  if (!Type.isVariant(&findStr(@cast<str>(symbol), own.asStr(), 0), .None)) { return .Ok(true) }
+  var part = try ByteBuf.fromStr(a, "__")
+  try appendSanitized(&mut part, path)
+  try part.pushStr("__")
+  return .Ok(!Type.isVariant(&findStr(@cast<str>(symbol), part.asStr(), 0), .None))
+}
+
+// What was missing when a program was linked.
+owned struct Lacking {
+  // The modules that were compiled without some of it.
+  modules: Vec<bool>,
+  // Those that mention it.
+  users: Vec<bool>,
+}
+
+// Looks for functions that `table` mentions and that a module was compiled without. `starts` has the mark of
+// each module, in their order.
+fn findLacking(b: BuildCtx, graph: &ModuleGraph, table: &FragmentTable, starts: &[TableMark], mods: &Modules, errors: &mut ByteBuf) -> Result<Option<Lacking>, AllocError> {
+  const a = b.alloc
+  const partial = mods.partial.asSlice()
+  var any = false
+  for (var i: usize = 0; i < partial.len; i++) { any = any || partial[i] }
+  if (!any) { return .Ok(.None) }
+  const names = try table.missing(a, starts)
+  if (names.isEmpty()) { return .Ok(.None) }
+  const nodes = graph.modules.asSlice()
+  var lacking = Lacking { .modules = try Vec<bool>.zeroed(a, partial.len), .users = try Vec<bool>.zeroed(a, partial.len) }
+  const lacks = lacking.modules.asMutSlice()
+  for (var n: usize = 0; n < names.len(); n++) {
+    const name = names.at(n).name
+    const user = @cast<usize>(graph.topoOrder.asSlice()[names.at(n).part])
+    if (b.opts.trace) {
+      try errors.pushStr("[3/link] ")
+      try errors.pushBytes(nodes[user].canonicalPath.asBytes())
+      try errors.pushStr(" needs ")
+      try errors.pushStr(name)
+      try errors.push('\n')
+    }
+    lacking.users.asMutSlice()[user] = true
+    // Private to its module.
+    if (startsWith(name, "__") && partial[user]) {
+      lacks[user] = true
+      continue
+    }
+    var found = false
+    for (var i: usize = 0; i < partial.len; i++) {
+      if (partial[i] && (try isNamedIn(a, name, nodes[i].canonicalPath.asBytes()))) {
+        lacks[i] = true
+        found = true
+      }
+    }
+    // The name does not tell.
+    for (var i: usize = 0; !found && i < partial.len; i++) { if (partial[i]) { lacks[i] = true } }
+  }
+  return .Ok(.Some(lacking))
+}
+
 // Links a program for x86-64 Linux from what the cache and this build have of each module. Nothing is
 // decoded: the linker reads the code where it is.
 fn linkElfModules(
@@ -5304,6 +5511,7 @@ fn linkElfModules(
   persist: &PersistCache,
   linkInputs: &[NativeLinkInput],
   programKey: Key128,
+  lacking: &mut Option<Lacking>,
   errors: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
   const a = b.alloc
@@ -5329,8 +5537,10 @@ fn linkElfModules(
     try views.push(view)
   }
   try linked.table.reserve(bytes)
+  var starts = try Vec<TableMark>.withCapacity(a, order.len + 1)
   for (var i: usize = 0; i < order.len; i++) {
     const module = @cast<usize>(order[i])
+    try starts.push(linked.table.mark())
     if (mods.cachedHit.asSlice()[module]) {
       if let .Some(cached) = &views.asSlice()[i] {
         try linked.start(cached.localSymbols.asSlice())
@@ -5351,6 +5561,8 @@ fn linkElfModules(
     const unit = &mods.cUnits.asSlice()[i]
     try linked.addUnit(unit.localSymbols.asSlice(), &unit.x86Fragment, unit.debug.asBytes())
   }
+  *lacking = try findLacking(b, graph, &linked.table, starts.asSlice(), mods, errors)
+  if (Type.isVariant(lacking, .Some)) { return .Ok(false) }
   if (opts.isTestBuild) {
     const fallback = !linked.table.hasFunction("__silk_test_fail_unhandled")
     meta = try RT.buildTestMetaUnit(a, mods.tests.asSlice(), b.target, false, fallback)
@@ -5443,7 +5655,9 @@ fn linkModules(
 
   if (b.cfg.backend == CU.UnitBackend.Direct && opts.action == CcAction.Link && b.target.id() == TargetId.X8664UnknownLinuxGnu
     && !opts.differential) {
-    const ok = try linkElfModules(b, graph, mods, persist, linkInputs.asSlice(), programKey, &mut errors)
+    var lacking: Option<Lacking> = .None
+    const ok = try linkElfModules(b, graph, mods, persist, linkInputs.asSlice(), programKey, &mut lacking, &mut errors)
+    mods.lacking = lacking
     for (var i: usize = 0; i < mods.cachedHit.len(); i++) {
       if (mods.cachedHit.asSlice()[i]) { persist.counters.fragsHit += 1 }
     }
@@ -5930,6 +6144,7 @@ fn compileGraph(
   var helperSystem = SystemAllocator.new()
   var helperArenas = try Vec<Arena.ArenaAllocator>.withCapacity(a, helperCount)
   persist.lendsScans = true
+  persist.seeksUnreached = b.omits
   var discovery = try discoverGraph(unsafe { AllocRef.from(&mut arena) }, b.target.id(), opts, b.workingDir, entry, stdlib, persist, &mut packages)
   if (!discovery.result.ok) {
     var diags = discovery.result.diagnostics.asSlice()
@@ -6014,7 +6229,7 @@ fn compileGraph(
     try timeline.write(&mut errors, names.asSlice())
   }
   const canRecord = allowNoOp && persist.isEnabled() && !mods.hasWarnings && !hasCHeaders
-  const digest = linkDigest(key, mods.fragmentKeys.asSlice(), mods.places.asBytes())
+  var digest = linkDigest(key, mods.fragmentKeys.asSlice(), mods.places.asBytes())
   const isClean = canRecord && !anyDirty(mods.dirty.asSlice())
   const isLinked = isClean && (try persist.trySilkLinkUnchanged(key, digest, output.asBytes()))
   const isMoved = isClean && !isLinked && opts.action == CcAction.Link && (try replacePlaces(b, &mods, persist, key, digest, output.asStr()))
@@ -6036,6 +6251,13 @@ fn compileGraph(
   }
   if (opts.action == CcAction.Link) Events.phase(a, "linking")
   var outcome = try linkModules(b, predefs.asBytes(), &discovery.result.graph, tools, objects, &mut mods, &mut fresh, &freshGraph, persist, key, compStart, totalStart, errors)
+  // Each turn after the first makes at least one more module whole.
+  while let .Some(lacking) = replace(&mut mods.lacking, Option<Lacking>.None) {
+    errors = outcome.errors
+    if (!(try compileLacking(placed, &mut discovery.result.graph, lacking, persist, &mut mods, &mut errors))) { return .Ok(failBuild(a, errors)) }
+    digest = linkDigest(key, mods.fragmentKeys.asSlice(), mods.places.asBytes())
+    outcome = try linkModules(b, predefs.asBytes(), &discovery.result.graph, tools, objects, &mut mods, &mut fresh, &freshGraph, persist, key, compStart, totalStart, errors)
+  }
   Events.lap("link")
   if (outcome.status == 0 && canRecord) {
     try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), mods.isPatched, persist)
@@ -6214,6 +6436,10 @@ fn runSilkCompileCommand(
     && !cfg.emitDebug && !opts.dumpSsa && !opts.dumpLlvm
     && (target.id() == TargetId.Aarch64AppleDarwin || (target.id() == TargetId.X8664UnknownLinuxGnu && level.isNone()))
   && !sameBytes(plannedOut.asBytes(), "/dev/null")
+  const omits = cfg.backend == CU.UnitBackend.Direct && target.id() == TargetId.X8664UnknownLinuxGnu && opts.action == CcAction.Link
+    && hosted && cfg.emitDebug == level.isNone() && !cfg.mixedLink && !opts.differential && !opts.isTestBuild && !opts.wholeModules
+    && !opts.dumpSsa && !opts.dumpInterface && !opts.dumpCache && Type.isVariant(&opts.emitHeader, .None)
+    && objects.isEmpty() && opts.linkerArgs.isEmpty() && !NLI.hasMode(opts.linkWords.asSlice(), NLI.LinkMode.ExportDynamic)
   var stdlib = try resolveSilkStdlibDir(a, opts, workingDir, exeDir)
   var root = match &opts.rootDir {
     .Some(path) => try resolveAgainst(a, workingDir, path.asBytes()),
@@ -6234,6 +6460,7 @@ fn runSilkCompileCommand(
     .modeHash = hash,
     .fragModeHash = fragModeHash,
     .canStreamDirect = canStreamDirect,
+    .omits = omits,
     .policy = &policy,
     .paths = &paths,
     .workingDir = workingDir,

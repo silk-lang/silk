@@ -1,0 +1,495 @@
+//! Which functions of the standard library a program can reach, told by names alone.
+//!
+//! The first build of a program compiles the modules of the standard library that it imports, and it
+//! uses a part of each. `NameScan` reads the names in a source, and `findUnreached` finds the functions
+//! whose name nothing mentions that the program can reach. A build may leave those out.
+//!
+//! This only guesses, on the safe side as far as it can: any mention of a name keeps all functions
+//! with it. The compiler calls some functions that no source names. Who leaves a function out has to see
+//! that nothing calls it after all, and compile the module again if something does.
+import lang.places { packPlace }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.simd.bytes { findByte }
+test import std.collections.bytes { ByteBuf }
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+// Stands for a name where there is none. No hash of a name is that small.
+const ANY: u32 = 0
+// The name of what no program can reach, such as a test.
+const DEAD: u32 = 1
+
+const NO_PART: usize = ~0usize
+
+// A part of a source and when it counts: once both of its names do.
+struct Part {
+  name: u32,
+  owner: u32,
+  // Where the name of the function stands that this is, or 0.
+  place: u32,
+  // Its names in `names`, up to those of the next part.
+  start: u32,
+}
+
+/// The names in one source.
+pub owned struct NameScan {
+  names: Vec<u32>,
+  parts: Vec<Part>,
+  /// Whether memory ran out.
+  pub failed: bool,
+}
+
+// What a word has announced.
+enum Awaits : u8 { Nothing, FunctionName, TypeName, Items }
+
+// Braces with declarations between them.
+struct Block {
+  depth: usize,
+  // The type that it adds functions to.
+  owner: u32,
+  // Whether all of its functions count as soon as the type does.
+  isWhole: bool,
+}
+
+const fn wordBytes() -> [256]bool {
+  var table: [256]bool = {}
+  for (var b: usize = 0; b < 256; b++) {
+    table[b] = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+  }
+  return table
+}
+
+static const WORD_BYTES: [256]bool = wordBytes()
+
+const fn hashName(name: &[u8]) -> u32 {
+  var hash: u32 = 2166136261
+  for (var i: usize = 0; i < name.len; i++) { hash = (hash ^ @cast<u32>(name[i])) * 16777619 }
+  return hash < 2 ? hash + 2 : hash
+}
+
+// The end of the string or character that starts at `start`.
+fn quotedEnd(source: &[u8], start: usize) -> usize {
+  const quote = source[start]
+  var i = start + 1
+  while (i < source.len) {
+    const b = source[i]
+    i += 1
+    if (b == '\\') { i += 1 } else if (b == quote) { break }
+  }
+  return i < source.len ? i : source.len
+}
+
+// Whether a lifetime starts at `start`, and not a character.
+fn isLifetime(source: &[u8], start: usize) -> bool {
+  if (start + 2 >= source.len || !WORD_BYTES[source[start + 1]]) { return false }
+  var end = start + 2
+  while (end < source.len && WORD_BYTES[source[end]]) { end += 1 }
+  return end >= source.len || source[end] != '\''
+}
+
+// The compiler calls these for what a source writes in another way.
+const ALWAYS_COUNT: usize = 8
+static const ALWAYS: [ALWAYS_COUNT]u32 = {
+  hashName("add"), hashName("sub"), hashName("mul"), hashName("div"), hashName("scale"), hashName("neg"),
+  hashName("__silk_bounds_fail"), hashName("__silk_bounds_fail_fixed"),
+}
+
+fn isWord(word: &[u8], wanted: str) -> bool {
+  if (word.len != wanted.len) { return false }
+  for (var i: usize = 0; i < word.len; i++) { if (word[i] != wanted[i]) { return false } }
+  return true
+}
+
+impl NameScan {
+  pub fn new(a: AllocRef) -> NameScan {
+    return NameScan { .names = Vec<u32>.new(a), .parts = Vec<Part>.new(a), .failed = false }
+  }
+
+  fn open(self: &mut Self, name: u32, owner: u32, place: u32) {
+    const part = Part { .name = name, .owner = owner, .place = place, .start = @cast<u32>(self.names.len()) }
+    if let .Err(_) = self.parts.push(part) { self.failed = true }
+  }
+
+  fn add(self: &mut Self, name: u32) { if let .Err(_) = self.names.push(name) { self.failed = true } }
+
+  /// Reads all of `source`. Of a module of the standard library (`isLibrary`) it tells the declarations apart.
+  pub fn read(self: &mut Self, source: &[u8], isLibrary: bool) {
+    self.open(ANY, ANY, 0)
+    if let .Err(_) = self.readParts(source, isLibrary) { self.failed = true }
+  }
+
+  fn readParts(self: &mut Self, source: &[u8], isLibrary: bool) -> Result<bool, AllocError> {
+    var outer = Vec<Block>.new(self.names.allocator())
+    // Where the declarations are that come next.
+    var block = Block { .depth = 0, .owner = ANY, .isWhole = false }
+    var depth: usize = 0
+    var nest: usize = 0
+    var line: u32 = 1
+    var lineStart: usize = 0
+    var awaits = Awaits.Nothing
+    // The part of the `impl` whose type is still to come, or none.
+    var header = NO_PART
+    var angles: usize = 0
+    var isInterface = false
+    var isSettled = false
+    var inImport = false
+    var isKept = false
+    var i: usize = 0
+    while (i < source.len) {
+      const b = source[i]
+      if (b == '\n') {
+        line += 1
+        lineStart = i + 1
+        i += 1
+        continue
+      }
+      if (b <= ' ') {
+        i += 1
+        continue
+      }
+      if (WORD_BYTES[b]) {
+        const start = i
+        var hash: u32 = 2166136261
+        while (i < source.len && WORD_BYTES[source[i]]) {
+          hash = (hash ^ @cast<u32>(source[i])) * 16777619
+          i += 1
+        }
+        if (b <= '9') { continue }
+        if (hash < 2) { hash += 2 }
+        if (!isLibrary) {
+          self.add(hash)
+          continue
+        }
+        const word = source[start..i]
+        if (awaits == Awaits.FunctionName) {
+          // What came before is a part of its own, with nothing in it.
+          self.open(block.isWhole || isKept ? ANY : hash, isKept ? ANY : block.owner, packPlace(line, @cast<u32>(start - lineStart) + 1))
+          // It calls others of its type without naming that.
+          if (isKept && block.owner != ANY) { self.add(block.owner) }
+          awaits = Awaits.Nothing
+          isKept = false
+          continue
+        }
+        if (awaits == Awaits.TypeName) {
+          self.open(hash, ANY, 0)
+          awaits = Awaits.Nothing
+          continue
+        }
+        if (inImport) {
+          // Only an import that gives a name to something links two names.
+          if (isWord(word, "as") && depth > block.depth && !self.names.isEmpty()) {
+            const before = *self.names.at(self.names.len() - 1)
+            self.open(ANY, ANY, 0)
+            self.add(before)
+          }
+        }
+        if (depth == block.depth && nest == 0) {
+          if (header != NO_PART) {
+            if (isWord(word, "for") && angles == 0) {
+              isInterface = true
+              isSettled = false
+              self.parts.asMutSlice()[header].owner = ANY
+            } else if (isWord(word, "where")) {
+              isSettled = true
+            } else if (angles == 0 && !isSettled) {
+              // `Self` and type parameters are no names of types. Short ones are taken for such.
+              self.parts.asMutSlice()[header].owner = b >= 'A' && b <= 'Z' && word.len > 1 ? hash : ANY
+            }
+          } else if (isWord(word, "fn")) {
+            awaits = Awaits.FunctionName
+            continue
+          } else if (isWord(word, "inline") || isWord(word, "export")) {
+            // Others can have a copy of it, or call it by another name.
+            isKept = true
+          } else if (isWord(word, "impl")) {
+            self.open(ANY, ANY, 0)
+            header = self.parts.len() - 1
+            angles = 0
+            isInterface = false
+            isSettled = false
+            inImport = false
+            continue
+          } else if (isWord(word, "struct") || isWord(word, "enum") || isWord(word, "union") || isWord(word, "type")) {
+            awaits = Awaits.TypeName
+            inImport = false
+            continue
+          } else if (isWord(word, "test") || isWord(word, "import")) {
+            if (!inImport) { self.open(DEAD, ANY, 0) }
+            inImport = b == 'i'
+            awaits = Awaits.Nothing
+            continue
+          } else if (isWord(word, "static") || isWord(word, "const") || isWord(word, "var") || isWord(word, "interface") || isWord(word, "extern")) {
+            self.open(ANY, block.owner, 0)
+            inImport = false
+          } else if (isWord(word, "if") || isWord(word, "else")) {
+            awaits = Awaits.Items
+            continue
+          }
+        }
+        self.add(hash)
+        continue
+      }
+      i += 1
+      const after: u8 = i < source.len ? source[i] : 0u8
+      if (b == '/' && after == '/') {
+        i = match findByte(source, '\n', i) { .Some(end) => end, .None => source.len }
+      } else if (b == '/' && after == '*') {
+        i += 1
+        while (i + 1 < source.len && !(source[i] == '*' && source[i + 1] == '/')) {
+          if (source[i] == '\n') {
+            line += 1
+            lineStart = i + 1
+          }
+          i += 1
+        }
+        i = i + 2 < source.len ? i + 2 : source.len
+      } else if (b == '"' || (b == '\'' && !isLifetime(source, i - 1))) {
+        const end = quotedEnd(source, i - 1)
+        for (; i < end; i++) {
+          if (source[i] == '\n') {
+            line += 1
+            lineStart = i + 1
+          }
+        }
+      } else if (b == '(' || b == '[') {
+        nest += 1
+        if (header != NO_PART && nest == 1 && angles == 0) { isSettled = true }
+      } else if (b == ')' || b == ']') {
+        if (nest != 0) { nest -= 1 }
+      } else if (b == '{') {
+        depth += 1
+        if (!isLibrary || nest != 0 || depth != block.depth + 1 || (header == NO_PART && awaits != Awaits.Items)) { continue }
+        try outer.push(block)
+        block.depth = depth
+        awaits = Awaits.Nothing
+        if (header != NO_PART) {
+          block.owner = self.parts.at(header).owner
+          block.isWhole = isInterface
+          header = NO_PART
+        }
+      } else if (b == '}') {
+        if (depth == block.depth) { if let .Some(found) = outer.pop() { block = found } }
+        if (depth != 0) { depth -= 1 }
+        if (isLibrary && depth == block.depth) {
+          self.open(ANY, block.owner, 0)
+          inImport = false
+        }
+      } else if (header != NO_PART && nest == 0) {
+        if (b == '<') { angles += 1 }
+        else if (b == '>' && angles != 0) { angles -= 1 }
+        else if (angles == 0 && b != '.' && b != ':') { isSettled = true }
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+// Names that count, in a table with room for as many again.
+owned struct NameSet {
+  slots: Vec<u32>,
+}
+
+impl NameSet {
+  fn sized(a: AllocRef, names: usize) -> Result<NameSet, AllocError> {
+    var size: usize = 64
+    while (size < 2 * names) { size *= 2 }
+    return .Ok(NameSet { .slots = try Vec<u32>.zeroed(a, size) })
+  }
+
+  // Where `name` is, or the free place for it.
+  fn find(self: &Self, name: u32) -> usize {
+    const slots = self.slots.asSlice()
+    const mask = slots.len - 1
+    var at = @cast<usize>(name ^ (name >> 15)) & mask
+    while (slots[at] != 0 && slots[at] != name) { at = (at + 1) & mask }
+    return at
+  }
+
+  fn has(self: &Self, name: u32) -> bool { return name == ANY || *self.slots.at(self.find(name)) != 0 }
+
+  fn add(self: &mut Self, name: u32) {
+    const at = self.find(name)
+    self.slots.asMutSlice()[at] = name
+  }
+}
+
+fn countNames(scan: &NameScan, part: usize, known: &mut NameSet) {
+  const parts = scan.parts.asSlice()
+  const names = scan.names.asSlice()
+  const end = part + 1 < parts.len ? @cast<usize>(parts[part + 1].start) : names.len
+  for (var k = @cast<usize>(parts[part].start); k < end; k++) { known.add(names[k]) }
+}
+
+// The parts of `scan` that `known` has the names of give their own names to it. The others stay in `open`.
+fn follow(scan: &NameScan, open: &mut Vec<u32>, known: &mut NameSet) -> bool {
+  const parts = scan.parts.asSlice()
+  const waiting = open.asMutSlice()
+  var kept: usize = 0
+  for (var i: usize = 0; i < waiting.len; i++) {
+    const at = @cast<usize>(waiting[i])
+    if (!known.has(parts[at].name) || !known.has(parts[at].owner)) {
+      waiting[kept] = waiting[i]
+      kept += 1
+      continue
+    }
+    countNames(scan, at, known)
+  }
+  const found = kept != waiting.len
+  open.truncate(kept)
+  return found
+}
+
+/// Functions of a module that a build leaves out, in their order.
+pub owned struct Unreached {
+  /// Where their names are, see `isListed`.
+  pub places: Vec<u32>,
+  /// Which parts of its `NameScan` they are. Spacing and comments do not change that.
+  pub parts: Vec<u32>,
+}
+
+impl Unreached {
+  pub fn new(a: AllocRef) -> Unreached { return Unreached { .places = Vec<u32>.new(a), .parts = Vec<u32>.new(a) } }
+}
+
+/// The functions in each of `scans` that nothing the program reaches names. With `earlier`, the parts of each
+/// that the program did not reach before, all other parts count, and none of these scans has to be of the
+/// rest of the program. Nothing if a scan is missing.
+pub fn findUnreached(a: AllocRef, scans: &[NameScan], earlier: &[Vec<u32>]) -> Result<Vec<Unreached>, AllocError> {
+  var total: usize = 0
+  for (var i: usize = 0; i < scans.len; i++) {
+    if (scans[i].failed || scans[i].parts.isEmpty()) { return .Ok(Vec<Unreached>.new(a)) }
+    total += scans[i].names.len()
+  }
+  // Many names occur more than once.
+  var known = try NameSet.sized(a, total)
+  for (var i: usize = 0; i < ALWAYS_COUNT; i++) { known.add(ALWAYS[i]) }
+  var open = try Vec<Vec<u32>>.withCapacity(a, scans.len)
+  for (var i: usize = 0; i < scans.len; i++) {
+    const parts = scans[i].parts.asSlice()
+    var all = try Vec<u32>.withCapacity(a, parts.len)
+    // The next of `earlier`, which are in order.
+    var next: usize = 0
+    for (var k: usize = 0; k < parts.len; k++) {
+      if (parts[k].name == DEAD) { continue }
+      if (i < earlier.len) {
+        const before = earlier[i].asSlice()
+        while (next < before.len && @cast<usize>(before[next]) < k) { next += 1 }
+        if (next == before.len || @cast<usize>(before[next]) != k) {
+          countNames(&scans[i], k, &mut known)
+          continue
+        }
+      }
+      try all.push(@cast<u32>(k))
+    }
+    try open.push(all)
+  }
+  var found = true
+  while (found) {
+    found = false
+    for (var i: usize = 0; i < scans.len; i++) { if (follow(&scans[i], &mut open.asMutSlice()[i], &mut known)) { found = true } }
+  }
+  var lists = try Vec<Unreached>.withCapacity(a, scans.len)
+  for (var i: usize = 0; i < scans.len; i++) {
+    const parts = scans[i].parts.asSlice()
+    const left = open.at(i).asSlice()
+    var list = Unreached.new(a)
+    for (var k: usize = 0; k < left.len; k++) {
+      const place = parts[@cast<usize>(left[k])].place
+      if (place == 0) { continue }
+      try list.places.push(place)
+      try list.parts.push(left[k])
+    }
+    try lists.push(list)
+  }
+  return .Ok(lists)
+}
+
+/// Whether `places`, which are in order, have the one at `line` and `col`.
+pub fn isListed(places: &[u32], line: u32, col: u32) -> bool {
+  const wanted = packPlace(line, col)
+  var low: usize = 0
+  var high = places.len
+  while (low < high) {
+    const mid = low + (high - low) / 2
+    if (places[mid] < wanted) { low = mid + 1 } else { high = mid }
+  }
+  return low < places.len && places[low] == wanted
+}
+
+static if (Build.isTest) {
+  // The lines of the functions in `library` that `program` leaves out.
+  fn unreachedLines(library: &[str], program: str) -> Vec<u32> {
+    var a = testAlloc()
+    var source = ByteBuf.new(a)
+    for (var i: usize = 0; i < library.len; i++) {
+      _ = expectOk(source.pushStr(library[i]))
+      _ = expectOk(source.push('\n'))
+    }
+    var scans = Vec<NameScan>.new(a)
+    _ = expectOk(scans.push(NameScan.new(a)))
+    _ = expectOk(scans.push(NameScan.new(a)))
+    scans.asMutSlice()[0].read(program, false)
+    scans.asMutSlice()[1].read(source.asBytes(), true)
+    var found = expectOk(findUnreached(a, scans.asSlice(), {}))
+    expectTrue(found.at(0).places.isEmpty())
+    const places = found.at(1).places.asSlice()
+    var lines = Vec<u32>.new(a)
+    for (var line: u32 = 1; line < 100; line++) {
+      for (var col: u32 = 1; col < 100; col++) { if (isListed(places, line, col)) { _ = expectOk(lines.push(line)) } }
+    }
+    expectEqual(lines.len(), places.len)
+    return lines
+  }
+}
+
+test "lang.reach: what a program names keeps what that names in turn" {
+  const library: [9]str = {
+    "import a.b { far as near }",
+    "pub fn used() { helper(1) }",
+    "fn helper(x: i32) { near(\"other\") } // other",
+    "pub fn other() { deep() }",
+    "fn deep() {}",
+    "pub fn far() { const c = '\\'' }",
+    "const START: i32 = initial()",
+    "const fn initial() -> i32 { return 1 }",
+    "test \"t\" { other() }",
+  }
+  const left = unreachedLines(library[..], "fn main() { used() }")
+  expectEqual(left.len(), 2usize)
+  expectEqual(*left.at(0), 4u32)
+  expectEqual(*left.at(1), 5u32)
+}
+
+test "lang.reach: methods count with their type, and those of an interface all at once" {
+  const library: [24]str = {
+    "pub struct Box<T: Copy> { x: T }",
+    "impl<'a, T> Box<T> {",
+    "  pub fn get(self: &Self) -> T { return self.x }",
+    "  fn unused(self: &Self) {}",
+    "}",
+    "impl Drop for a.Box {",
+    "  fn drop(self: &mut Self) { free() }",
+    "}",
+    "fn free() {}",
+    "impl Other {",
+    "  fn get(self: &Self) { gone() }",
+    "  fn put(self: &Self, b: u8) { kept() }",
+    "}",
+    "fn gone() {}",
+    "fn kept() {}",
+    "impl Shape for Other {",
+    "  fn area(self: &Self) {}",
+    "}",
+    "impl Third {",
+    "  inline fn copied(self: &mut Self) { self.grow() }",
+    "  fn grow(self: &mut Self) { more() }",
+    "  fn idle(self: &Self) {}",
+    "}",
+    "fn more() {}",
+  }
+  const left = unreachedLines(library[..], "fn main(b: Box<i32>) { b.get() }")
+  const wanted: [7]u32 = { 4, 11, 12, 14, 15, 17, 22 }
+  expectEqual(left.len(), 7usize)
+  for (var i: usize = 0; i < 7; i++) { expectEqual(*left.at(i), wanted[i]) }
+}
