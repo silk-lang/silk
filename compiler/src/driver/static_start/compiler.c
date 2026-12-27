@@ -22,6 +22,11 @@
 #define SILK_RT_OWN_START
 #define SILK_RT_PER_THREAD _Thread_local
 #define SILK_RT_AFTER_HEAP "compiler_heap.h"
+/* The compiler fills nearly all of what it allocates. Most of its processes in a build that starts one
+   for each file need less than 4 MiB. */
+#define ORDINARY (4ul << 20)
+#define FILL (64ul << 10)
+#define FILLED (120ul << 10)
 
 /* The names in `start.c` must not take the place of those in glibc when that is in use. */
 #define __errno_location own_errno_location
@@ -1060,6 +1065,26 @@ static int bindNames(u64 base, const u64 *dynamic) {
 __asm__(".text\n.globl __silk_own_start\n.type __silk_own_start,@function\n__silk_own_start:\n"
   "  test %rdx, %rdx\n  jz own_first\n  jmp _start\n.size __silk_own_start,.-__silk_own_start\n");
 
+/* Every process writes to about this much of its heap and stack, also one that finds everything in its
+   cache. The kernel makes pages that it is asked for at once in less than half the time of a fault for
+   each. Old kernels refuse, and then the pages come with the faults. */
+#define FIRST_HEAP (32ul << 10)
+#define FIRST_STACK (32ul << 10)
+/* `c/session_image.silk` asks for more of the stack, down to here. */
+#define STACK (160ul << 10)
+
+static void makeFirstPages(const i64 *stack) {
+  const u64 end = (u64)stack & ~(PAGE - 1);
+  /* The kernel makes the stack larger for an access below it, but not for `madvise`. */
+  *(volatile u8 *)(end - STACK) = 0;
+  __silk_rt_syscall((i64)(end - FIRST_STACK), FIRST_STACK, 23, 0, 0, 0, SYS_madvise);
+  if (extend(0)) {
+    const u64 start = (u64)top & ~(PAGE - 1);
+    filled = start + FIRST_HEAP;
+    __silk_rt_syscall((i64)start, FIRST_HEAP, 23, 0, 0, 0, SYS_madvise);
+  }
+}
+
 /* `own_first`, which is `_start` in `memory.s`, comes here. */
 HIDDEN void own_rt_start(i64 *stack) {
   const int argc = (int)stack[0];
@@ -1116,6 +1141,7 @@ HIDDEN void own_rt_start(i64 *stack) {
   kernelImage = image;
   guard = random != 0 ? *(const u64 *)random & ~0xfful : 0;
   if (argc > 0) { __silk_rt_program = argv[0]; }
+  makeFirstPages(stack);
   {
     static u8 space[4096] __attribute__((aligned(64)));
     const u64 size = localSize();

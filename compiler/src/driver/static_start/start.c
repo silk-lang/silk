@@ -141,8 +141,12 @@ enum {
 #define PAGE 4096ul
 #define HUGE_PAGE (2ul << 20)
 #define GROWTH (64ul << 20)
+/* `compiler.c` has values of its own for these. */
+#ifndef ORDINARY
 #define ORDINARY (2ul << 20)  /* so much of the heap comes before its first huge page */
-#define FILL (256ul << 10)
+#define FILL (256ul << 10)    /* as many bytes at most are asked for ahead of their use */
+#define FILLED (8ul << 12)    /* and only by blocks up to this size */
+#endif
 #define MAP_LIMIT (32ul << 20)
 #define LISTS 192
 
@@ -451,7 +455,7 @@ static void *largeChunk(u64 size) {
   }
   if (c == NULL) {
     /* A program may use little of a larger buffer. */
-    c = size <= 8 * PAGE ? filledFromTop(size) : size < 32 * PAGE ? fromTop(size) : shadedFromTop(size);
+    c = size <= FILLED ? filledFromTop(size) : size < 32 * PAGE ? fromTop(size) : shadedFromTop(size);
   }
   return c != NULL ? DATA(c) : NULL;
 }
