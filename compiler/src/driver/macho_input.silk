@@ -7,9 +7,7 @@ import backend.aarch64_object {
   Fragment,
   Function,
   Object,
-  Pointer as ObjectPointer,
   RelocationKind,
-  RodataJumpEntry,
 }
 import backend.fragment_encoding { mayRepeat }
 import driver.darwin_link as darwin_link
@@ -22,6 +20,7 @@ pub import driver.macho_error {
   mapFs,
 }
 import driver.macho_tapi as tapi
+import driver.worker_group { runEach }
 import semantic.content_hash { ContentHash }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
@@ -29,6 +28,8 @@ import std.collections.vec { Vec }
 import std.encoding.endian { readU32Le }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+test import backend.aarch64_object { Pointer as ObjectPointer, RodataJumpEntry }
 test import std.testing {
   expectEqual,
   expectErr,
@@ -227,6 +228,8 @@ pub owned struct SilkFuncMeta {
   pub locations: Vec<u64>,
   /// Raw `aarch64_object` chunk index that emitted this function.
   pub chunkIdx: usize,
+  /// Whether another unit has a definition of the same name that would count without this one.
+  pub isContested: bool,
 }
 
 /// Per-data-object metadata retained from `aarch64_object.Fragment` for incremental Mach-O patching.
@@ -251,6 +254,8 @@ pub owned struct SilkObjMeta {
   pub isInitializer: bool,
   /// True for `silk_seen` test-coverage records.
   pub isSeen: bool,
+  /// Whether another unit has a definition of the same name that would count without this one.
+  pub isContested: bool,
   /// Whether the object contains pointer relocations that a scalar patch would discard.
   pub hasPointers: bool,
   /// The fragment's immutable-storage classification before section placement.
@@ -303,17 +308,11 @@ pub owned struct TbdLibrary {
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
-  if (a.len != b.len) {
-    return false
+  if (a.len != b.len) { return false }
+  if (a.len == 0) { return true }
+  return unsafe {
+    @memcmp(@cast<*const void>(a.ptr), @cast<*const void>(b.ptr), a.len) == 0
   }
-  var i: usize = 0
-  while (i < a.len) {
-    if (a[i] != b[i]) {
-      return false
-    }
-    i = i + 1
-  }
-  return true
 }
 
 impl TbdLibrary {
@@ -477,37 +476,15 @@ pub fn hashRawChunk(chunk: &[u8]) -> ContentHash {
   return ContentHash.finish(st)
 }
 
-fn alignBuf(buf: &mut ByteBuf, align: usize, padByte: u8) -> Result<bool, AllocError> {
-  if (align <= 1) {
-    return .Ok(true)
-  }
-  while ((buf.len() % align) != 0) {
-    _ = try enc.byte(buf, padByte)
-  }
-  return .Ok(true)
-}
-
-fn alignCodeNop(buf: &mut ByteBuf, align: usize) -> Result<bool, AllocError> {
-  if (align <= 4) {
-    return .Ok(true)
-  }
-  while ((buf.len() % align) != 0) {
-    _ = try enc.nop(buf)
-  }
-  return .Ok(true)
-}
-
-fn isListed(names: &Vec<ByteBuf>, index: &InternIndex, name: &[u8]) -> bool {
-  if (names.isEmpty()) { return false }
-  var probe = index.first(InternIndex.hashBytes(0, name))
-  while (probe != NO_ENTRY && !names.at(probe).eqStr(name)) { probe = index.after(probe) }
-  return probe != NO_ENTRY
+fn alignUp(value: usize, align: usize) -> usize {
+  const over = align <= 1 ? 0 : value % align
+  return over == 0 ? value : value + (align - over)
 }
 
 // The index and the symbol list advance together; no separate copy of every name is needed.
-fn hasDefinition(symbols: &Vec<InputSymbol>, index: &InternIndex, name: &[u8]) -> bool {
+fn hasDefinition(symbols: &Vec<InputSymbol>, index: &InternIndex, name: &[u8], hash: u64) -> bool {
   var entries = symbols.asSlice()
-  var probe = index.first(InternIndex.hashBytes(0, name))
+  var probe = index.first(hash)
   while (probe != NO_ENTRY) {
     if (sameBytes(entries[probe].name.asBytes(), name)) {
       return true
@@ -517,15 +494,62 @@ fn hasDefinition(symbols: &Vec<InputSymbol>, index: &InternIndex, name: &[u8]) -
   return false
 }
 
-/// The error for a name that has two strong definitions.
+/// Whether more than one unit may define the function or object with the Mach-O name `name`.
+pub fn mayRepeatHere(name: &[u8]) -> bool { return mayRepeat(name.len > 0 && name[0] == '_' ? name[1..] : name) }
+
+/// Whether `fragment` defines `name`, both as Silk has them.
+pub fn defines(fragment: &Fragment, name: &[u8]) -> bool {
+  const functions = fragment.functions.asSlice()
+  for (var i: usize = 0; i < functions.len; i++) { if (sameBytes(functions[i].symbol.asBytes(), name)) { return true } }
+  const objects = fragment.objects.asSlice()
+  for (var i: usize = 0; i < objects.len; i++) { if (sameBytes(objects[i].symbol.asBytes(), name)) { return true } }
+  return false
+}
+
+// The error for a Mach-O name that has two strong definitions.
 fn repeatedDefinition(a: AllocRef, name: &[u8]) -> LinkError {
   var text = match ByteBuf.fromStr(a, "multiple definition of `") {
     .Ok(b) => b,
     .Err(e) => { return LinkError.Alloc(e) },
   }
-  if let .Err(e) = text.pushBytes(name) { return LinkError.Alloc(e) }
+  if let .Err(e) = text.pushBytes(name.len > 0 && name[0] == '_' ? name[1..] : name) { return LinkError.Alloc(e) }
   if let .Err(e) = text.push('`') { return LinkError.Alloc(e) }
   return linkErrorFromBuf(text)
+}
+
+// A name that some unit lists as weak. A strong definition replaces the weak ones, and without one the first counts.
+struct WeakName {
+  hasStrong: bool,
+  // The unit and the item of the first weak definition.
+  unit: usize,
+  item: usize,
+  count: usize,
+  alignment: u64,
+}
+
+fn findName(names: &Vec<ByteBuf>, index: &InternIndex, name: &[u8], hash: u64) -> usize {
+  if (names.isEmpty()) { return NO_ENTRY }
+  var probe = index.first(hash)
+  while (probe != NO_ENTRY && !sameBytes(names.asSlice()[probe].asBytes(), name)) { probe = index.after(probe) }
+  return probe
+}
+
+// Whether `chunk` lists the Mach-O name `name` as weak.
+fn isWeakIn(a: AllocRef, chunk: &Chunk, name: &[u8]) -> Result<bool, AllocError> {
+  const lists: [2]&[ByteBuf] = { chunk.fragment.weakFunctions.asSlice(), chunk.fragment.weakObjects.asSlice() }
+  for (var k: usize = 0; k < 2; k++) {
+    for (var i: usize = 0; i < lists[k].len; i++) {
+      const own = try toMachOSymbol(a, lists[k][i].asBytes())
+      if (sameBytes(own.asBytes(), name)) { return .Ok(true) }
+    }
+  }
+  return .Ok(false)
+}
+
+fn isZeroed(object: &Object) -> bool {
+  const image = object.image.asBytes()
+  for (var i: usize = 0; i < image.len; i++) { if (image[i] != 0) { return false } }
+  return object.pointers.len() == 0
 }
 
 fn silkSection(
@@ -552,432 +576,224 @@ fn silkSection(
   return .Ok(sec)
 }
 
-fn zeroedBuf(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
-  var out = try ByteBuf.withCapacity(a, len)
-  var i: usize = 0
-  while (i < len) {
-    try out.push(0)
-    i = i + 1
-  }
-  return .Ok(out)
+// The sections of Silk code, see `fromAArch64Fragments`.
+const TEXT: usize = 0
+const CONST: usize = 1
+const DATA: usize = 2
+const THREAD_DATA: usize = 3
+const FRAMES: usize = 4
+const SEEN: usize = 5
+const INITIALIZERS: usize = 6
+const SECTIONS: usize = 7
+
+const NOP: u32 = 0xD503201Fu32
+// Less than this is faster to read without other threads.
+const THREADED_SIZE: usize = 256 * 1024
+
+// Where a function or an object goes, or an `owner` of `NO_ENTRY` when an earlier one has its name.
+struct Place {
+  owner: usize,
+  section: usize,
+  at: usize,
+  constAt: usize,
+  // The places of its first relocation and, for a function, of its first jump table entry.
+  reloc: usize,
+  jump: usize,
 }
 
-fn fromAArch64FragmentWithChunks(
-  a: AllocRef,
-  fragment: &Fragment,
-  shared: bool,
-  fnChunks: &[usize],
-  objChunks: &[usize],
-) -> Result<InputUnit, LinkError> {
-  var refused = fragment.refused.asSlice()
-  if (refused.len > 0) {
-    return .Err(linkError2(a, "AArch64 direct backend refused construct: ", refused[0].asBytes()))
-  }
-
-  var textData = ByteBuf.new(a)
-  var constData = ByteBuf.new(a)
-  var dataBytes = ByteBuf.new(a)
-  var threadData = ByteBuf.new(a)
-  var framesData = ByteBuf.new(a)
-  var initData = ByteBuf.new(a)
-  var seenData = ByteBuf.new(a)
-  var alignment: [7]u64 = { 16, 16, 8, 8, 8, 1, 8 }
-
-  var textRelocs = Vec<InputReloc>.new(a)
-  var constRelocs = Vec<InputReloc>.new(a)
-  var dataRelocs = Vec<InputReloc>.new(a)
-  var threadDataRelocs = Vec<InputReloc>.new(a)
-  var framesRelocs = Vec<InputReloc>.new(a)
-  var initRelocs = Vec<InputReloc>.new(a)
-
-  var symbols = Vec<InputSymbol>.new(a)
-  // A name that is declared weak resolves to zero when nothing defines it, and a strong definition
-  // in a native input replaces the one here.
-  var weakRefs = Vec<ByteBuf>.new(a)
-  var weakIdx = InternIndex.new(a)
-  for (var i: usize = 0; i < fragment.weakFunctions.len() + fragment.weakObjects.len(); i++) {
-    const fns = fragment.weakFunctions.len()
-    const listed = i < fns ? fragment.weakFunctions.at(i).asBytes() : fragment.weakObjects.at(i - fns).asBytes()
-    const canonical = try mapAlloc(toMachOSymbol(a, listed))
-    _ = try mapAlloc(weakIdx.record(InternIndex.hashBytes(0, canonical.asBytes())))
-    try mapAlloc(weakRefs.push(canonical))
-  }
-  var silkFuncs = Vec<SilkFuncMeta>.new(a)
-  var silkObjs = Vec<SilkObjMeta>.new(a)
-
-  // Deduplicate symbols across fragments by name.
-  var definedIdx = InternIndex.new(a)
-
-  var functions = fragment.functions.asSlice()
-  var at: usize = 0
-  while (at < functions.len) {
-    var f = &functions[at]
-    var canonical = try mapAlloc(toMachOSymbol(a, f.symbol.asBytes()))
-    var fSym = canonical.asBytes()
-    if (hasDefinition(&symbols, &definedIdx, fSym)) {
-      if (!mayRepeat(f.symbol.asBytes())) { return .Err(repeatedDefinition(a, f.symbol.asBytes())) }
-      at = at + 1
-      continue
-    }
-    _ = try mapAlloc(definedIdx.record(InternIndex.hashBytes(0, fSym)))
-    var funcOwner = silkFuncs.len()
-
-    _ = try mapAlloc(alignCodeNop(&mut textData, 16))
-    var codeBase = textData.len()
-    var codeSlice = f.code.asBytes()
-    try mapAlloc(textData.pushBytes(codeSlice))
-
-    var roSlice = f.rodata.asBytes()
-    var roBase = constData.len()
-    if (roSlice.len > 0) {
-      _ = try mapAlloc(alignBuf(&mut constData, 16, 0))
-      roBase = constData.len()
-      try mapAlloc(constData.pushBytes(roSlice))
-    }
-
-    var exp = f.exported.asBytes()
-    var alias = (exp.len > 0) ? try mapAlloc(toMachOSymbol(a, exp)) : ByteBuf.new(a)
-    var aliasName = alias.asBytes()
-    const isWeak = isListed(&weakRefs, &weakIdx, fSym)
-    var isPublic = sameBytes(fSym, aliasName) || (!shared && exp.len == 0 && sameBytes(fSym, "_main"))
-    // An executable has no use for the weak definitions of other images, so its own is private.
-    const hides = isWeak && !shared
-    var primarySym: InputSymbol = {
-      .name = try mapAlloc(ByteBuf.fromSlice(a, fSym)),
-      .section = 0,
-      .offset = @cast<u64>(codeBase),
-      .size = @cast<u64>(codeSlice.len),
-      .alignment = 16,
-      .isFunc = true,
-      .isTls = false,
-      .weak = isWeak,
-      .exported = isPublic && !hides,
-      .privateExtern = !isPublic || hides,
-      .local = false,
-      .common = false,
-    }
-    try mapAlloc(symbols.push(primarySym))
-
-    if (aliasName.len > 0 && !sameBytes(aliasName, fSym)) {
-      if (hasDefinition(&symbols, &definedIdx, aliasName)) {
-        return .Err(linkError2(a, "duplicate exported Mach-O symbol: ", aliasName))
-      }
-      _ = try mapAlloc(definedIdx.record(InternIndex.hashBytes(0, aliasName)))
-      var aliasSym: InputSymbol = {
-        .name = try mapAlloc(ByteBuf.fromSlice(a, aliasName)),
-        .section = 0,
-        .offset = @cast<u64>(codeBase),
-        .size = @cast<u64>(codeSlice.len),
-        .alignment = 16,
-        .isFunc = true,
-        .isTls = false,
-        .weak = false,
-        .exported = true,
-        .privateExtern = false,
-        .local = false,
-        .common = false,
-      }
-      try mapAlloc(symbols.push(aliasSym))
-    }
-
-    var fDigest = hashFunction(f)
-    var locsSlice = f.locations.asSlice()
-    var locsCopy = try mapAlloc(Vec<u64>.withCapacity(a, locsSlice.len))
-    var li: usize = 0
-    while (li < locsSlice.len) {
-      try mapAlloc(locsCopy.push(locsSlice[li]))
-      li = li + 1
-    }
-    var fChunk: usize = (at < fnChunks.len) ? fnChunks[at] : 0
-    var fMeta: SilkFuncMeta = {
-      .symbol = canonical,
-      .exported = alias,
-      .digestHigh = fDigest.high,
-      .digestLow = fDigest.low,
-      .textOff = @cast<u64>(codeBase),
-      .codeSize = @cast<u64>(codeSlice.len),
-      .rodataOff = @cast<u64>(roBase),
-      .rodataSize = @cast<u64>(roSlice.len),
-      .locations = locsCopy,
-      .chunkIdx = fChunk,
-    }
-    try mapAlloc(silkFuncs.push(fMeta))
-
-    // Function code relocations.
-    var fSyms = f.symbols.asSlice()
-    var fRelocs = f.relocations.asSlice()
-    var r: usize = 0
-    while (r < fRelocs.len) {
-      var rel = fRelocs[r]
-      var patchOff = @cast<u64>(codeBase + rel.offset)
-      match rel.kind {
-        .LocalRodataPage21 => {
-          var ir: InputReloc = {
-            .offset = patchOff,
-            .relType = rPage21(),
-            .addend = 0,
-            .targetLocal = true,
-            .localSection = 1,
-            .localOffset = @cast<u64>(roBase) + @cast<u64>(rel.addend),
-            .symbol = ByteBuf.new(a),
-            .subtractSymbol = ByteBuf.new(a),
-            .subtractLocalSection = NO_ENTRY,
-            .subtractLocalOffset = 0,
-            .ownerChunk = funcOwner,
-          }
-          _ = try mapAlloc(textRelocs.push(ir))
-        },
-        .LocalRodataPageOff12 => {
-          var ir: InputReloc = {
-            .offset = patchOff,
-            .relType = rPageOff12(),
-            .addend = 0,
-            .targetLocal = true,
-            .localSection = 1,
-            .localOffset = @cast<u64>(roBase) + @cast<u64>(rel.addend),
-            .symbol = ByteBuf.new(a),
-            .subtractSymbol = ByteBuf.new(a),
-            .subtractLocalSection = NO_ENTRY,
-            .subtractLocalOffset = 0,
-            .ownerChunk = funcOwner,
-          }
-          _ = try mapAlloc(textRelocs.push(ir))
-        },
-        _ => {
-          var rType: u64 = match rel.kind {
-            .Branch26 => rBranch26(),
-            .Page21 => rPage21(),
-            .PageOff12 => rPageOff12(),
-            .GotLoadPage21 => rGotLoadPage21(),
-            .GotLoadPageOff12 => rGotLoadPageOff12(),
-            .Abs64 => rAbs64(),
-            .TlvpLoadPage21 => rTlvpLoadPage21(),
-            .TlvpLoadPageOff12 => rTlvpLoadPageOff12(),
-            _ => rBranch26(),
-          }
-          var ir: InputReloc = {
-            .offset = patchOff,
-            .relType = rType,
-            .addend = rel.addend,
-            .targetLocal = false,
-            .localSection = 0,
-            .localOffset = 0,
-            .symbol = try mapAlloc(toMachOSymbol(a, fSyms[rel.target].asBytes())),
-            .subtractSymbol = ByteBuf.new(a),
-            .subtractLocalSection = NO_ENTRY,
-            .subtractLocalOffset = 0,
-            .ownerChunk = funcOwner,
-          }
-          _ = try mapAlloc(textRelocs.push(ir))
-        },
-      }
-      r = r + 1
-    }
-
-    // Jump-table entries in `__TEXT,__const`: `(text + codeBase + targetCodeOffset) - (const + roBase + tableOffset)`.
-    var fJumps = f.rodataJumps.asSlice()
-    var j: usize = 0
-    while (j < fJumps.len) {
-      var je = fJumps[j]
-      var jr: InputReloc = {
-        .offset = @cast<u64>(roBase + je.rodataOffset),
-        .relType = rJumpTable32(),
-        .addend = @cast<i64>(roBase + je.tableOffset),
-        .targetLocal = true,
-        .localSection = 0,
-        .localOffset = @cast<u64>(codeBase + je.targetCodeOffset),
-        .symbol = ByteBuf.new(a),
-        .subtractSymbol = ByteBuf.new(a),
-        .subtractLocalSection = NO_ENTRY,
-        .subtractLocalOffset = 0,
-        .ownerChunk = funcOwner,
-      }
-      try mapAlloc(constRelocs.push(jr))
-      j = j + 1
-    }
-
-    at = at + 1
-  }
-
-  var funcCount = silkFuncs.len()
-
-  // Static data objects.
-  var objects = fragment.objects.asSlice()
-  at = 0
-  while (at < objects.len) {
-    var obj = &objects[at]
-    var canonical = (obj.symbol.len() == 0)
-    ? ByteBuf.new(a)
-    : try mapAlloc(toMachOSymbol(a, obj.symbol.asBytes()))
-    var oSym = canonical.asBytes()
-    if (oSym.len > 0) {
-      if (hasDefinition(&symbols, &definedIdx, oSym)) {
-        if (!mayRepeat(obj.symbol.asBytes())) { return .Err(repeatedDefinition(a, obj.symbol.asBytes())) }
-        at = at + 1
-        continue
-      }
-      _ = try mapAlloc(definedIdx.record(InternIndex.hashBytes(0, oSym)))
-    }
-    var objOwner = funcCount + silkObjs.len()
-
-    var align: usize = (obj.alignment == 0u64) ? 1 : @cast<usize>(obj.alignment)
-    var img = obj.image.asBytes()
-    var ptrs = obj.pointers.asSlice()
-
-    var secIdx: usize = 2
-    var base: usize = 0
-    if (obj.initializer) {
-      // dyld calls each address in `__mod_init_func` before `main`.
-      secIdx = 6
-      _ = try mapAlloc(alignBuf(&mut initData, align, 0))
-      base = initData.len()
-      try mapAlloc(initData.pushBytes(img))
-    } else if (obj.framed) {
-      secIdx = 4
-      _ = try mapAlloc(alignBuf(&mut framesData, align, 0))
-      base = framesData.len()
-      try mapAlloc(framesData.pushBytes(img))
-    } else if (obj.seen) {
-      secIdx = 5
-      _ = try mapAlloc(alignBuf(&mut seenData, align, 0))
-      base = seenData.len()
-      try mapAlloc(seenData.pushBytes(img))
-    } else if (obj.local) {
-      secIdx = 3
-      _ = try mapAlloc(alignBuf(&mut threadData, align, 0))
-      base = threadData.len()
-      try mapAlloc(threadData.pushBytes(img))
-    } else if (obj.readonly && ptrs.len == 0) {
-      secIdx = 1
-      _ = try mapAlloc(alignBuf(&mut constData, align, 0))
-      base = constData.len()
-      try mapAlloc(constData.pushBytes(img))
-    } else {
-      secIdx = 2
-      _ = try mapAlloc(alignBuf(&mut dataBytes, align, 0))
-      base = dataBytes.len()
-      try mapAlloc(dataBytes.pushBytes(img))
-    }
-
-    if (obj.alignment > alignment[secIdx]) {
-      alignment[secIdx] = obj.alignment
-    }
-    if (oSym.len > 0) {
-      const isWeak = isListed(&weakRefs, &weakIdx, oSym)
-      const hides = isWeak && !shared
-      var objSym: InputSymbol = {
-        .name = try mapAlloc(ByteBuf.fromSlice(a, oSym)),
-        .section = secIdx,
-        .offset = @cast<u64>(base),
-        .size = @cast<u64>(img.len),
-        .alignment = (obj.alignment == 0u64) ? 1u64 : obj.alignment,
-        .isFunc = false,
-        .isTls = obj.local,
-        .weak = isWeak,
-        .exported = obj.exported && !hides,
-        .privateExtern = !obj.exported || hides,
-        .local = false,
-        .common = false,
-      }
-      try mapAlloc(symbols.push(objSym))
-      var oDigest = hashObject(obj)
-      var oChunk: usize = (at < objChunks.len) ? objChunks[at] : 0
-      var oMeta: SilkObjMeta = {
-        .symbol = canonical,
-        .digestHigh = oDigest.high,
-        .digestLow = oDigest.low,
-        .section = secIdx,
-        .offset = @cast<u64>(base),
-        .size = @cast<u64>(img.len),
-        .isTls = obj.local,
-        .isFramed = obj.framed,
-        .isInitializer = obj.initializer,
-        .isSeen = obj.seen,
-        .hasPointers = ptrs.len != 0,
-        .isConst = obj.readonly,
-        .exported = obj.exported,
-        .chunkIdx = oChunk,
-      }
-      try mapAlloc(silkObjs.push(oMeta))
-    }
-
-    var p: usize = 0
-    while (p < ptrs.len) {
-      var ptr = &ptrs[p]
-      var rel: InputReloc = {
-        .offset = @cast<u64>(base + ptr.offset),
-        .relType = rAbs64(),
-        .addend = @cast<i64>(ptr.addend),
-        .targetLocal = false,
-        .localSection = 0,
-        .localOffset = 0,
-        .symbol = try mapAlloc(toMachOSymbol(a, ptr.symbol.asBytes())),
-        .subtractSymbol = ByteBuf.new(a),
-        .subtractLocalSection = NO_ENTRY,
-        .subtractLocalOffset = 0,
-        .ownerChunk = objOwner,
-      }
-      if (secIdx == 4) {
-        try mapAlloc(framesRelocs.push(rel))
-      } else if (secIdx == 6) {
-        try mapAlloc(initRelocs.push(rel))
-      } else if (secIdx == 3) {
-        try mapAlloc(threadDataRelocs.push(rel))
-      } else {
-        try mapAlloc(dataRelocs.push(rel))
-      }
-      p = p + 1
-    }
-
-    at = at + 1
-  }
-
-  var sections = try mapAlloc(Vec<InputSection>.withCapacity(a, 6))
-  try mapAlloc(sections.push(
-    try mapAlloc(silkSection(a, SectionKind.Text, "__TEXT", "__text", 0x80000400u64, alignment[0], textData, textRelocs))
-    ))
-  try mapAlloc(sections.push(
-    try mapAlloc(silkSection(a, SectionKind.Const, "__TEXT", "__const", 0u64, alignment[1], constData, constRelocs))
-    ))
-  try mapAlloc(sections.push(
-    try mapAlloc(silkSection(a, SectionKind.Data, "__DATA", "__data", 0u64, alignment[2], dataBytes, dataRelocs))
-    ))
-  try mapAlloc(sections.push(
-    try mapAlloc(silkSection(a, SectionKind.ThreadData, "__DATA", "__thread_data", 0x11u64, alignment[3], threadData, threadDataRelocs))
-    ))
-  try mapAlloc(sections.push(
-    try mapAlloc(silkSection(a, SectionKind.SilkFrames, "__DATA", "__silk_frames", 0u64, alignment[4], framesData, framesRelocs))
-    ))
-  try mapAlloc(sections.push(
-    try mapAlloc(silkSection(a, SectionKind.SilkSeen, "__DATA", "__silk_seen", 0u64, alignment[5], seenData, Vec<InputReloc>.new(a)))
-    ))
-  if (initData.len() > 0) {
-    try mapAlloc(sections.push(
-      try mapAlloc(silkSection(a, SectionKind.Data, "__DATA_CONST", "__mod_init_func", 9u64, alignment[6], initData, initRelocs))
-      ))
-  }
-
-  var unit: InputUnit = {
-    .sections = sections,
-    .symbols = symbols,
-    .weakRefs = weakRefs,
-    .undefineds = Vec<ByteBuf>.new(a),
-    .linkerOptions = Vec<ByteBuf>.new(a),
-    .minos = 0,
-    .silkFuncs = silkFuncs,
-    .silkObjs = silkObjs,
-  }
-  return .Ok(unit)
+// One encoded fragment. What there is for each item comes for all functions first, then for all objects.
+owned struct Chunk {
+  // Its functions and objects have Mach-O names, what they refer to has not.
+  fragment: Fragment,
+  hashes: Vec<u64>,
+  digests: Vec<ContentHash>,
+  places: Vec<Place>,
+  // By item, whether another definition of its weak name counts. Empty without any.
+  isLost: Vec<bool>,
 }
 
-/// Converts a fragment into a canonical Mach-O unit. Only executable entry points get implicit visibility.
-pub fn fromAArch64Fragment(
-  a: AllocRef,
-  fragment: &Fragment,
-  shared: bool,
-) -> Result<InputUnit, LinkError> {
-  var empty: &[usize] = {}
-  return fromAArch64FragmentWithChunks(a, fragment, shared, empty, empty)
+struct SilkSection { kind: SectionKind, segment: str, name: str, flags: u64 }
+
+const SILK_SECTIONS: [7]SilkSection = {
+  { SectionKind.Text, "__TEXT", "__text", 0x80000400u64 },
+  { SectionKind.Const, "__TEXT", "__const", 0u64 },
+  { SectionKind.Data, "__DATA", "__data", 0u64 },
+  { SectionKind.ThreadData, "__DATA", "__thread_data", 0x11u64 },
+  { SectionKind.SilkFrames, "__DATA", "__silk_frames", 0u64 },
+  { SectionKind.SilkSeen, "__DATA", "__silk_seen", 0u64 },
+  { SectionKind.Data, "__DATA_CONST", "__mod_init_func", 9u64 },
+}
+
+// The section that has the relocations of an object in `section`.
+fn relocSection(section: usize) -> usize {
+  return section == CONST || section == SEEN ? DATA : section
+}
+
+struct Reading<'a> {
+  alloc: AllocRef,
+  bytes: &'a [&'a [u8]],
+  hasPlaces: bool,
+  chunks: *Chunk,
+  // The contents, their sizes and the relocations of the sections.
+  data: [7]*u8,
+  sizes: [7]usize,
+  relocs: [7]*InputReloc,
+}
+
+fn addName(a: AllocRef, chunk: &mut Chunk, name: &mut ByteBuf, digest: ContentHash) -> Result<bool, AllocError> {
+  if (name.len() != 0) { *name = try toMachOSymbol(a, name.asBytes()) }
+  try chunk.hashes.push(InternIndex.hashBytes(0, name.asBytes()))
+  return chunk.digests.push(digest)
+}
+
+fn readChunk(a: AllocRef, bytes: &[u8], hasPlaces: bool) -> Result<Chunk, AllocError> {
+  // The caller keeps the bytes for longer than the chunks.
+  var fragment = unsafe { try a64_obj.decodeLent(a, bytes, hasPlaces) }
+  const count = fragment.functions.len() + fragment.objects.len()
+  var chunk: Chunk = {
+    .fragment = Fragment.new(a),
+    .hashes = try Vec<u64>.withCapacity(a, count),
+    .digests = try Vec<ContentHash>.withCapacity(a, count),
+    .places = try Vec<Place>.withCapacity(a, count),
+    .isLost = Vec<bool>.new(a),
+  }
+  var functions = fragment.functions.asMutSlice()
+  for (var i: usize = 0; i < functions.len; i++) {
+    const digest = hashFunction(&functions[i])
+    try addName(a, &mut chunk, &mut functions[i].symbol, digest)
+    if (functions[i].exported.len() != 0) {
+      functions[i].exported = try toMachOSymbol(a, functions[i].exported.asBytes())
+    }
+  }
+  var objects = fragment.objects.asMutSlice()
+  for (var i: usize = 0; i < objects.len; i++) {
+    const digest = hashObject(&objects[i])
+    try addName(a, &mut chunk, &mut objects[i].symbol, digest)
+  }
+  chunk.fragment = fragment
+  return .Ok(chunk)
+}
+
+fn readOne(context: *const void, n: usize) -> bool {
+  unsafe {
+    const reading = &*@cast<*const Reading>(context)
+    match readChunk(reading.alloc, reading.bytes[n], reading.hasPlaces) {
+      .Ok(chunk) => { _ = replace(&mut reading.chunks[n], chunk) },
+      .Err(_) => { return false },
+    }
+  }
+  return true
+}
+
+fn relocAt(a: AllocRef, offset: usize, relType: u64, owner: usize) -> InputReloc {
+  return {
+    .offset = @cast<u64>(offset),
+    .relType = relType,
+    .addend = 0,
+    .targetLocal = true,
+    .localSection = 0,
+    .localOffset = 0,
+    .symbol = ByteBuf.new(a),
+    .subtractSymbol = ByteBuf.new(a),
+    .subtractLocalSection = NO_ENTRY,
+    .subtractLocalOffset = 0,
+    .ownerChunk = owner,
+  }
+}
+
+fn relocTo(a: AllocRef, offset: usize, relType: u64, owner: usize, symbol: &[u8], addend: i64, isOk: &mut bool) -> InputReloc {
+  var rel = relocAt(a, offset, relType, owner)
+  rel.targetLocal = false
+  rel.addend = addend
+  match toMachOSymbol(a, symbol) {
+    .Ok(name) => { rel.symbol = name },
+    .Err(_) => { *isOk = false },
+  }
+  return rel
+}
+
+fn relocType(kind: RelocationKind) -> u64 {
+  return match kind {
+    .Branch26 => rBranch26(),
+    .Page21 | .LocalRodataPage21 => rPage21(),
+    .PageOff12 | .LocalRodataPageOff12 => rPageOff12(),
+    .GotLoadPage21 => rGotLoadPage21(),
+    .GotLoadPageOff12 => rGotLoadPageOff12(),
+    .Abs64 => rAbs64(),
+    .TlvpLoadPage21 => rTlvpLoadPage21(),
+    .TlvpLoadPageOff12 => rTlvpLoadPageOff12(),
+  }
+}
+
+unsafe fn copyTo(data: *u8, at: usize, bytes: &[u8]) {
+  if (bytes.len != 0) { _ = @memcpy(@cast<*void>(data + at), @cast<*const void>(bytes.ptr), bytes.len) }
+}
+
+// Writes what a chunk has to its places, which are for it alone. Every relocation gets a value even without memory.
+fn placeOne(context: *const void, n: usize) -> bool {
+  var isOk = true
+  unsafe {
+    const reading = &*@cast<*const Reading>(context)
+    const a = reading.alloc
+    const chunk = &reading.chunks[n]
+    const places = chunk.places.asSlice()
+    const functions = chunk.fragment.functions.asSlice()
+    for (var i: usize = 0; i < functions.len; i++) {
+      const place = places[i]
+      if (place.owner == NO_ENTRY) { continue }
+      const f = &functions[i]
+      copyTo(reading.data[TEXT], place.at, f.code.asBytes())
+      for (var end = place.at + f.code.len(); end % 16 != 0 && end < reading.sizes[TEXT]; end += 4) {
+        _ = @memcpy(@cast<*void>(reading.data[TEXT] + end), @cast<*const void>(&NOP), 4)
+      }
+      copyTo(reading.data[CONST], place.constAt, f.rodata.asBytes())
+
+      const symbols = f.symbols.asSlice()
+      const relocs = f.relocations.asSlice()
+      for (var r: usize = 0; r < relocs.len; r++) {
+        const from = relocs[r]
+        const at = place.at + from.offset
+        const relType = relocType(from.kind)
+        if (from.kind == RelocationKind.LocalRodataPage21 || from.kind == RelocationKind.LocalRodataPageOff12) {
+          var rel = relocAt(a, at, relType, place.owner)
+          rel.localSection = CONST
+          rel.localOffset = @cast<u64>(place.constAt) + @cast<u64>(from.addend)
+          reading.relocs[TEXT][place.reloc + r] = rel
+        } else {
+          reading.relocs[TEXT][place.reloc + r] = relocTo(a, at, relType, place.owner, symbols[from.target].asBytes(), from.addend, &mut isOk)
+        }
+      }
+
+      // An entry is `(text + at + targetCodeOffset) - (const + constAt + tableOffset)`.
+      const jumps = f.rodataJumps.asSlice()
+      for (var j: usize = 0; j < jumps.len; j++) {
+        var rel = relocAt(a, place.constAt + jumps[j].rodataOffset, rJumpTable32(), place.owner)
+        rel.addend = @cast<i64>(place.constAt + jumps[j].tableOffset)
+        rel.localOffset = @cast<u64>(place.at + jumps[j].targetCodeOffset)
+        reading.relocs[CONST][place.jump + j] = rel
+      }
+    }
+    const objects = chunk.fragment.objects.asSlice()
+    for (var i: usize = 0; i < objects.len; i++) {
+      const place = places[functions.len + i]
+      if (place.owner == NO_ENTRY) { continue }
+      copyTo(reading.data[place.section], place.at, objects[i].image.asBytes())
+      const pointers = objects[i].pointers.asSlice()
+      for (var p: usize = 0; p < pointers.len; p++) {
+        const to = &pointers[p]
+        reading.relocs[relocSection(place.section)][place.reloc + p] = relocTo(a, place.at + to.offset, rAbs64(), place.owner, to.symbol.asBytes(), @cast<i64>(to.addend), &mut isOk)
+      }
+    }
+  }
+  return isOk
+}
+
+fn objectSection(o: &Object) -> usize {
+  if (o.initializer) { return INITIALIZERS }
+  if (o.framed) { return FRAMES }
+  if (o.seen) { return SEEN }
+  if (o.local) { return THREAD_DATA }
+  return o.readonly && o.pointers.len() == 0 ? CONST : DATA
 }
 
 /// Converts back-to-back encoded [`a64_obj.Fragment`]s into one unified [`InputUnit`].
@@ -990,36 +806,318 @@ pub fn fromAArch64Fragment(
 /// - `4`: `__DATA,__silk_frames`
 /// - `5`: `__DATA,__silk_seen`
 /// - `6`: `__DATA_CONST,__mod_init_func`, only when a function runs before `main`
+///
+/// Only executable entry points get implicit visibility. More than one of `threads` needs an `a` that
+/// threads can share. Without `hasPlaces` the functions have no `locations`.
 pub fn fromAArch64Fragments(
   a: AllocRef,
   fragments: &[u8],
   shared: bool,
+  threads: usize,
+  hasPlaces: bool,
 ) -> Result<InputUnit, LinkError> {
-  var merged = Fragment.new(a)
-  var origins = a64_obj.Origins { .functions = Vec<usize>.new(a), .objects = Vec<usize>.new(a) }
+  var bytes = Vec<&[u8]>.new(a)
+  var chunks = Vec<Chunk>.new(a)
   var at: usize = 0
-  var chunkIdx: usize = 0
-  var parsedChunks = true
-  while (at + 8 <= fragments.len) {
-    if (@cast<u64>(readU32Le(fragments, at)) != 0x34366100u64) {
-      parsedChunks = false
-      break
-    }
-    var length = @cast<usize>(readU32Le(fragments, at + 4))
-    if (length < 8 || at + length > fragments.len) {
-      parsedChunks = false
-      break
-    }
-    var part = try mapAlloc(a64_obj.decode(a, fragments[at..at + length]))
-    _ = try mapAlloc(a64_obj.absorbFrom(&mut merged, &mut part, &mut origins, chunkIdx))
-    at = at + length
-    chunkIdx = chunkIdx + 1
+  while (at + 8 <= fragments.len && @cast<u64>(readU32Le(fragments, at)) == a64_obj.magic()) {
+    const length = @cast<usize>(readU32Le(fragments, at + 4))
+    if (length < 8 || length > fragments.len - at) { break }
+    try mapAlloc(bytes.push(fragments[at..at + length]))
+    try mapAlloc(chunks.push({
+      .fragment = Fragment.new(a), .hashes = Vec<u64>.new(a), .digests = Vec<ContentHash>.new(a), .places = Vec<Place>.new(a),
+      .isLost = Vec<bool>.new(a),
+    }))
+    at += length
   }
-  if (parsedChunks && at == fragments.len) {
-    return fromAArch64FragmentWithChunks(a, &merged, shared, origins.functions.asSlice(), origins.objects.asSlice())
+  const limit = fragments.len < THREADED_SIZE ? 1 : threads
+  var reading: Reading = {
+    .alloc = a, .bytes = bytes.asSlice(), .hasPlaces = hasPlaces, .chunks = chunks.asMutSlice().ptr,
+    .data = {}, .sizes = {}, .relocs = {},
   }
-  var decoded = try mapAlloc(a64_obj.decode(a, fragments))
-  return fromAArch64Fragment(a, &decoded, shared)
+  // The threads only write to one chunk each, and in the second round to its places.
+  unsafe { try mapAlloc(runEach(a, @cast<*const void>(&reading), &readOne, bytes.len(), limit)) }
+
+  var alignment: [7]u64 = { 16, 16, 8, 8, 8, 1, 8 }
+  var sizes: [7]usize = {}
+  var relocCounts: [7]usize = {}
+  var symbols = Vec<InputSymbol>.new(a)
+  var silkFuncs = Vec<SilkFuncMeta>.new(a)
+  var silkObjs = Vec<SilkObjMeta>.new(a)
+
+  var definedIdx = InternIndex.new(a)
+  var parts = chunks.asMutSlice()
+  for (var n: usize = 0; n < parts.len; n++) {
+    const refused = parts[n].fragment.refused.asSlice()
+    if (refused.len > 0) {
+      return .Err(linkError2(a, "AArch64 direct backend refused construct: ", refused[0].asBytes()))
+    }
+  }
+
+  // A name that is weak resolves to zero when nothing defines it.
+  var weakNames = Vec<ByteBuf>.new(a)
+  var weakIdx = InternIndex.new(a)
+  var weak = Vec<WeakName>.new(a)
+  for (var k: usize = 0; k < 2 * parts.len; k++) {
+    const fragment = &parts[k % parts.len].fragment
+    const listed = k < parts.len ? fragment.weakFunctions.asSlice() : fragment.weakObjects.asSlice()
+    for (var i: usize = 0; i < listed.len; i++) {
+      const name = try mapAlloc(toMachOSymbol(a, listed[i].asBytes()))
+      const hash = InternIndex.hashBytes(0, name.asBytes())
+      if (findName(&weakNames, &weakIdx, name.asBytes(), hash) != NO_ENTRY) { continue }
+      _ = try mapAlloc(weakIdx.record(hash))
+      try mapAlloc(weakNames.push(name))
+      try mapAlloc(weak.push(WeakName { .hasStrong = false, .unit = NO_ENTRY, .item = 0, .count = 0, .alignment = 1 }))
+    }
+  }
+  for (var n: usize = 0; n < parts.len && !weakNames.isEmpty(); n++) {
+    const functions = parts[n].fragment.functions.len()
+    for (var i: usize = 0; i < parts[n].hashes.len(); i++) {
+      const isObject = i >= functions
+      const name = isObject ? parts[n].fragment.objects.asSlice()[i - functions].symbol.asBytes() : parts[n].fragment.functions.asSlice()[i].symbol.asBytes()
+      const id = findName(&weakNames, &weakIdx, name, parts[n].hashes.asSlice()[i])
+      if (id == NO_ENTRY) { continue }
+      const own = &mut weak.asMutSlice()[id]
+      own.count += 1
+      if (isObject && parts[n].fragment.objects.asSlice()[i - functions].alignment > own.alignment) {
+        own.alignment = parts[n].fragment.objects.asSlice()[i - functions].alignment
+      }
+      if (!(try mapAlloc(isWeakIn(a, &parts[n], name)))) {
+        own.hasStrong = true
+      } else if (own.unit == NO_ENTRY) {
+        own.unit = n
+        own.item = i
+      } else if (isObject && own.item >= parts[own.unit].fragment.functions.len()) {
+        // Of two common symbols the larger one counts.
+        const first = own.item - parts[own.unit].fragment.functions.len()
+        const kept = &parts[own.unit].fragment.objects.asSlice()[first]
+        const other = &parts[n].fragment.objects.asSlice()[i - functions]
+        if (kept.image.len() < other.image.len() && isZeroed(kept) && isZeroed(other)) {
+          const image = replace(&mut parts[n].fragment.objects.asMutSlice()[i - functions].image, ByteBuf.new(a))
+          _ = replace(&mut parts[own.unit].fragment.objects.asMutSlice()[first].image, image)
+        }
+      }
+    }
+  }
+
+  for (var n: usize = 0; n < parts.len; n++) {
+    var isAnyWeak = false
+    for (var i: usize = 0; i < parts[n].hashes.len() && !weakNames.isEmpty(); i++) {
+      if (weakIdx.first(parts[n].hashes.asSlice()[i]) != NO_ENTRY) { isAnyWeak = true }
+    }
+    // By item, whether a definition of its name in another place counts.
+    var isLost = Vec<bool>.new(a)
+    if (isAnyWeak) {
+      isLost = try mapAlloc(Vec<bool>.zeroed(a, parts[n].hashes.len()))
+      const functions = parts[n].fragment.functions.len()
+      for (var i: usize = 0; i < isLost.len(); i++) {
+        const name = i >= functions ? parts[n].fragment.objects.asSlice()[i - functions].symbol.asBytes() : parts[n].fragment.functions.asSlice()[i].symbol.asBytes()
+        const id = findName(&weakNames, &weakIdx, name, parts[n].hashes.asSlice()[i])
+        if (id == NO_ENTRY || !(try mapAlloc(isWeakIn(a, &parts[n], name)))) { continue }
+        const own = weak.asSlice()[id]
+        isLost.asMutSlice()[i] = own.hasStrong || own.unit != n || own.item != i
+      }
+    }
+    parts[n].isLost = isLost
+  }
+
+  for (var n: usize = 0; n < parts.len; n++) {
+    var functions = parts[n].fragment.functions.asMutSlice()
+    for (var i: usize = 0; i < functions.len; i++) {
+      var f = &mut functions[i]
+      const name = f.symbol.asBytes()
+      const hash = parts[n].hashes.asSlice()[i]
+      const isLost = i < parts[n].isLost.len() && parts[n].isLost.asSlice()[i]
+      if (isLost || hasDefinition(&symbols, &definedIdx, name, hash)) {
+        if (!isLost && !mayRepeatHere(name)) { return .Err(repeatedDefinition(a, name)) }
+        try mapAlloc(parts[n].places.push({ .owner = NO_ENTRY, .section = TEXT, .at = 0, .constAt = 0, .reloc = 0, .jump = 0 }))
+        continue
+      }
+      const weakId = findName(&weakNames, &weakIdx, name, hash)
+      const isWeak = weakId != NO_ENTRY && !weak.asSlice()[weakId].hasStrong
+      // An executable has no use for the weak definitions of other images, so its own is private.
+      const hides = isWeak && !shared
+      _ = try mapAlloc(definedIdx.record(hash))
+      const codeBase = alignUp(sizes[TEXT], 16)
+      sizes[TEXT] = codeBase + f.code.len()
+      const roBase = f.rodata.len() == 0 ? sizes[CONST] : alignUp(sizes[CONST], 16)
+      sizes[CONST] = roBase + f.rodata.len()
+      try mapAlloc(parts[n].places.push({
+        .owner = silkFuncs.len(), .section = TEXT, .at = codeBase, .constAt = roBase,
+        .reloc = relocCounts[TEXT], .jump = relocCounts[CONST],
+      }))
+      relocCounts[TEXT] += f.relocations.len()
+      relocCounts[CONST] += f.rodataJumps.len()
+
+      const alias = f.exported.asBytes()
+      const isPublic = sameBytes(name, alias) || (!shared && alias.len == 0 && sameBytes(name, "_main"))
+      var primarySym: InputSymbol = {
+        .name = try mapAlloc(ByteBuf.fromSlice(a, name)),
+        .section = TEXT,
+        .offset = @cast<u64>(codeBase),
+        .size = @cast<u64>(f.code.len()),
+        .alignment = 16,
+        .isFunc = true,
+        .isTls = false,
+        .weak = isWeak,
+        .exported = isPublic && !hides,
+        .privateExtern = !isPublic || hides,
+        .local = false,
+        .common = false,
+      }
+      try mapAlloc(symbols.push(primarySym))
+      if (alias.len > 0 && !sameBytes(alias, name)) {
+        const aliasHash = InternIndex.hashBytes(0, alias)
+        if (hasDefinition(&symbols, &definedIdx, alias, aliasHash)) {
+          return .Err(linkError2(a, "duplicate exported Mach-O symbol: ", alias))
+        }
+        _ = try mapAlloc(definedIdx.record(aliasHash))
+        var aliasSym: InputSymbol = {
+          .name = try mapAlloc(ByteBuf.fromSlice(a, alias)),
+          .section = TEXT,
+          .offset = @cast<u64>(codeBase),
+          .size = @cast<u64>(f.code.len()),
+          .alignment = 16,
+          .isFunc = true,
+          .isTls = false,
+          .weak = false,
+          .exported = true,
+          .privateExtern = false,
+          .local = false,
+          .common = false,
+        }
+        try mapAlloc(symbols.push(aliasSym))
+      }
+      const digest = parts[n].digests.asSlice()[i]
+      var meta: SilkFuncMeta = {
+        .symbol = replace(&mut f.symbol, ByteBuf.new(a)),
+        .exported = replace(&mut f.exported, ByteBuf.new(a)),
+        .digestHigh = digest.high,
+        .digestLow = digest.low,
+        .textOff = @cast<u64>(codeBase),
+        .codeSize = @cast<u64>(f.code.len()),
+        .rodataOff = @cast<u64>(roBase),
+        .rodataSize = @cast<u64>(f.rodata.len()),
+        .locations = replace(&mut f.locations, Vec<u64>.new(a)),
+        .chunkIdx = n,
+        .isContested = weakId != NO_ENTRY && weak.asSlice()[weakId].count > 1,
+      }
+      try mapAlloc(silkFuncs.push(meta))
+    }
+  }
+
+  const funcCount = silkFuncs.len()
+  for (var n: usize = 0; n < parts.len; n++) {
+    const functions = parts[n].fragment.functions.len()
+    var objects = parts[n].fragment.objects.asMutSlice()
+    for (var i: usize = 0; i < objects.len; i++) {
+      var o = &mut objects[i]
+      const name = o.symbol.asBytes()
+      const hash = parts[n].hashes.asSlice()[functions + i]
+      if (name.len > 0) {
+        const isLost = functions + i < parts[n].isLost.len() && parts[n].isLost.asSlice()[functions + i]
+        if (isLost || hasDefinition(&symbols, &definedIdx, name, hash)) {
+          if (!isLost && !mayRepeatHere(name)) { return .Err(repeatedDefinition(a, name)) }
+          try mapAlloc(parts[n].places.push({ .owner = NO_ENTRY, .section = DATA, .at = 0, .constAt = 0, .reloc = 0, .jump = 0 }))
+          continue
+        }
+        _ = try mapAlloc(definedIdx.record(hash))
+      }
+      const weakId = name.len == 0 ? NO_ENTRY : findName(&weakNames, &weakIdx, name, hash)
+      const isWeak = weakId != NO_ENTRY && !weak.asSlice()[weakId].hasStrong
+      const hides = isWeak && !shared
+      if (weakId != NO_ENTRY && weak.asSlice()[weakId].alignment > o.alignment) { o.alignment = weak.asSlice()[weakId].alignment }
+      const section = objectSection(o)
+      const base = alignUp(sizes[section], @cast<usize>(o.alignment))
+      sizes[section] = base + o.image.len()
+      const relocs = relocSection(section)
+      try mapAlloc(parts[n].places.push({
+        .owner = funcCount + silkObjs.len(), .section = section, .at = base, .constAt = 0,
+        .reloc = relocCounts[relocs], .jump = 0,
+      }))
+      relocCounts[relocs] += o.pointers.len()
+      if (o.alignment > alignment[section]) { alignment[section] = o.alignment }
+      if (name.len == 0) { continue }
+      var objSym: InputSymbol = {
+        .name = try mapAlloc(ByteBuf.fromSlice(a, name)),
+        .section = section,
+        .offset = @cast<u64>(base),
+        .size = @cast<u64>(o.image.len()),
+        .alignment = (o.alignment == 0u64) ? 1u64 : o.alignment,
+        .isFunc = false,
+        .isTls = o.local,
+        .weak = isWeak,
+        .exported = o.exported && !hides,
+        .privateExtern = !o.exported || hides,
+        .local = false,
+        .common = false,
+      }
+      try mapAlloc(symbols.push(objSym))
+      const digest = parts[n].digests.asSlice()[functions + i]
+      var meta: SilkObjMeta = {
+        .symbol = replace(&mut o.symbol, ByteBuf.new(a)),
+        .digestHigh = digest.high,
+        .digestLow = digest.low,
+        .section = section,
+        .offset = @cast<u64>(base),
+        .size = @cast<u64>(o.image.len()),
+        .isTls = o.local,
+        .isFramed = o.framed,
+        .isInitializer = o.initializer,
+        .isSeen = o.seen,
+        .isContested = weakId != NO_ENTRY && weak.asSlice()[weakId].count > 1,
+        .hasPointers = o.pointers.len() != 0,
+        .isConst = o.readonly,
+        .exported = o.exported,
+        .chunkIdx = n,
+      }
+      try mapAlloc(silkObjs.push(meta))
+    }
+  }
+
+  var weakRefs = Vec<ByteBuf>.new(a)
+  for (var i: usize = 0; i < weak.len(); i++) {
+    if (!weak.asSlice()[i].hasStrong) { try mapAlloc(weakRefs.push(replace(&mut weakNames.asMutSlice()[i], ByteBuf.new(a)))) }
+  }
+
+  var data = try mapAlloc(Vec<ByteBuf>.withCapacity(a, SECTIONS))
+  var relocs = try mapAlloc(Vec<Vec<InputReloc>>.withCapacity(a, SECTIONS))
+  for (var s: usize = 0; s < SECTIONS; s++) {
+    try mapAlloc(data.push(try mapAlloc(ByteBuf.zeroed(a, sizes[s]))))
+    try mapAlloc(relocs.push(try mapAlloc(Vec<InputReloc>.withCapacity(a, relocCounts[s]))))
+  }
+  reading.sizes = sizes
+  for (var s: usize = 0; s < SECTIONS; s++) {
+    reading.data[s] = data.asMutSlice()[s].asMutBytes().ptr
+    reading.relocs[s] = unsafe { try mapAlloc(relocs.asMutSlice()[s].extendUninitialized(relocCounts[s])) }
+  }
+  unsafe {
+    if let .Err(e) = runEach(a, @cast<*const void>(&reading), &placeOne, bytes.len(), limit) {
+      // Zeros own nothing, so the lists can be dropped.
+      for (var s: usize = 0; s < SECTIONS; s++) {
+        if (relocCounts[s] != 0) { _ = @memset(@cast<*void>(reading.relocs[s]), 0, relocCounts[s] * Type.sizeOf<InputReloc>()) }
+      }
+      return .Err(.Alloc(e))
+    }
+  }
+
+  var sections = try mapAlloc(Vec<InputSection>.withCapacity(a, SECTIONS))
+  for (var s: usize = 0; s < SECTIONS; s++) {
+    if (s == INITIALIZERS && sizes[s] == 0) { break }
+    var contents = replace(&mut data.asMutSlice()[s], ByteBuf.new(a))
+    var list = replace(&mut relocs.asMutSlice()[s], Vec<InputReloc>.new(a))
+    const section = SILK_SECTIONS[s]
+    try mapAlloc(sections.push(try mapAlloc(silkSection(a, section.kind, section.segment, section.name, section.flags, alignment[s], contents, list))))
+  }
+  return .Ok({
+    .sections = sections,
+    .symbols = symbols,
+    .weakRefs = weakRefs,
+    .undefineds = Vec<ByteBuf>.new(a),
+    .linkerOptions = Vec<ByteBuf>.new(a),
+    .minos = 0,
+    .silkFuncs = silkFuncs,
+    .silkObjs = silkObjs,
+  })
 }
 
 fn appendNames(a: AllocRef, to: &mut Vec<ByteBuf>, names: &[ByteBuf]) -> Result<bool, AllocError> {
@@ -1042,7 +1140,7 @@ pub fn parseTbdV4(a: AllocRef, text: &[u8]) -> Result<TbdLibrary, LinkError> {
   lib.compatibilityVersion = root.compatibilityVersion
 
   var pending = Vec<usize>.new(a)
-  var visited = try mapAlloc(zeroedBuf(a, docs.len))
+  var visited = try mapAlloc(ByteBuf.zeroed(a, docs.len))
   try mapAlloc(pending.push(0))
   var at: usize = 0
   while (at < pending.len()) {
@@ -1145,7 +1243,7 @@ test "driver.macho_input converts AArch64 fragments and flattens builtin libSyst
   _ = expectOk(frag.objects.push(obj))
   var encoded = expectOk(frag.encode())
 
-  var unit = expectOk(fromAArch64Fragments(a, encoded.asBytes(), false))
+  var unit = expectOk(fromAArch64Fragments(a, encoded.asBytes(), false, 1, true))
   expectEqual(unit.sections.len(), 6usize)
   expectEqual(unit.symbols.len(), 2usize)
   expectStrEqual(unit.symbols.asSlice()[0].name.asStr(), "_main")
