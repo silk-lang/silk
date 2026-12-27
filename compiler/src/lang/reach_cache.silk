@@ -1,0 +1,274 @@
+//! Finds again in each build what a program does not reach of the standard library (`lang.reach`).
+//!
+//! That follows from the names in all sources, and most builds change one of them. So the cache keeps
+//! the names of each source, and the outcome for each set of names that count. A name counts if a
+//! function or a type of the library has it. An edit that uses no other of these finds the outcome of
+//! the build before it.
+//!
+//! The outcome is the same in the first build and after any edits: a program does not depend on what
+//! was built before it.
+import lang.module_graph { ModuleGraph, ModuleNode, isStdModulePath }
+import lang.persist_cache { PersistCache }
+import lang.reach { NameScan, NameSet, Unreached, appendWords, findUnreached }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.slice { sort }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU32Le, appendU64Le, readU32Le, readU64Le }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.mem.system { SystemAllocator }
+
+// The names in a source of the library are apart by declaration.
+const NAMES: str = "silk-names-v3:"
+const LIBRARY_NAMES: str = "silk-library-names-v4:"
+const DECLARED: str = "silk-declared-v1:"
+const PRESENT: str = "silk-present-v1:"
+const OUTCOME: str = "silk-reach-v3:"
+
+// What a record of names starts with: a library, and how many names follow that count with it.
+const HEADER: usize = 20
+
+fn pushHash(out: &mut ByteBuf, hash: ContentHash) -> Result<bool, AllocError> {
+  try appendU64Le(out, hash.high)
+  return appendU64Le(out, hash.low)
+}
+
+fn hashAt(bytes: &[u8], at: usize) -> ContentHash {
+  return ContentHash { .high = readU64Le(bytes, at), .low = readU64Le(bytes, at + 8) }
+}
+
+// Where the names that count end in `record`, or 0 if it is none.
+fn countingEnd(record: &[u8]) -> usize {
+  if (record.len < HEADER) { return 0 }
+  const count = @cast<usize>(readU32Le(record, HEADER - 4))
+  return count > (record.len - HEADER) / 4 ? 0 : HEADER + count * 4
+}
+
+// The names in the source of `node`, from the cache if it has them. False if there is no way to read it.
+fn readNames(a: AllocRef, node: &ModuleNode, persist: &PersistCache, scan: &mut NameScan) -> Result<bool, AllocError> {
+  const isLibrary = isStdModulePath(node.canonicalPath.asBytes())
+  if let .Some(record) = persist.kept(isLibrary ? LIBRARY_NAMES : NAMES, node.contentHash) {
+    const start = countingEnd(record)
+    if (start != 0 && (try scan.decode(record[start..]))) { return .Ok(true) }
+  }
+  if (!node.rawSource.isEmpty()) { scan.read(node.rawSource.asBytes(), isLibrary) }
+  else if let .Ok(source) = fs.readFile(a, node.filePath.asStr()) { scan.read(source.asBytes(), isLibrary) }
+  else { return .Ok(false) }
+  return scan.failed ? .Err(AllocError.OutOfMemory) : .Ok(true)
+}
+
+struct Finder<'a> {
+  alloc: AllocRef,
+  graph: &'a mut ModuleGraph,
+  persist: &'a mut PersistCache,
+  library: ContentHash,
+  // The names that count, once known.
+  counting: Option<NameSet>,
+}
+
+impl<'a> Finder<'a> {
+  // Fills `graph.names` for the module `id`. False if there is no way to.
+  fn load(self: &mut Self, id: usize) -> Result<bool, AllocError> {
+    if (!self.graph.names.at(id).isEmpty()) { return .Ok(true) }
+    var scan = NameScan.new(self.alloc)
+    if (!(try readNames(self.alloc, self.graph.modules.at(id), self.persist, &mut scan))) { return .Ok(false) }
+    self.graph.names.asMutSlice()[id] = scan
+    return .Ok(true)
+  }
+
+  // Keeps `graph.names` for the module `id`, which has them, with those that count.
+  fn keep(self: &mut Self, id: usize, counting: &[u32]) -> Result<bool, AllocError> {
+    var record = ByteBuf.new(self.alloc)
+    try pushHash(&mut record, self.library)
+    try appendU32Le(&mut record, @cast<u32>(counting.len))
+    try appendWords(&mut record, counting)
+    try self.graph.names.at(id).encode(&mut record)
+    const node = self.graph.modules.at(id)
+    return self.persist.keep(isStdModulePath(node.canonicalPath.asBytes()) ? LIBRARY_NAMES : NAMES, node.contentHash, record.asBytes())
+  }
+
+  // Fills `counting`. False if there is no way to.
+  fn findCounting(self: &mut Self) -> Result<bool, AllocError> {
+    if (!Type.isVariant(&self.counting, .None)) { return .Ok(true) }
+    if let .Some(record) = self.persist.kept(DECLARED, self.library) { self.counting = try NameSet.decode(self.alloc, record) }
+    if (!Type.isVariant(&self.counting, .None)) { return .Ok(true) }
+    const nodes = self.graph.modules.asSlice()
+    var libraries = Vec<usize>.new(self.alloc)
+    for (var i: usize = 0; i < nodes.len; i++) { if (isStdModulePath(nodes[i].canonicalPath.asBytes())) { try libraries.push(i) } }
+    var total: usize = 0
+    for (var i: usize = 0; i < libraries.len(); i++) {
+      if (!(try self.load(*libraries.at(i)))) { return .Ok(false) }
+      total += 2 * self.graph.names.at(*libraries.at(i)).partCount()
+    }
+    var set = try NameSet.sized(self.alloc, total)
+    for (var i: usize = 0; i < libraries.len(); i++) { self.graph.names.at(*libraries.at(i)).declare(&mut set) }
+    var record = ByteBuf.new(self.alloc)
+    try set.encode(&mut record)
+    try self.persist.keep(DECLARED, self.library, record.asBytes())
+    self.counting = .Some(set)
+    return .Ok(true)
+  }
+
+  // Stands for the names that count of all modules of the program. Each has a record.
+  fn digest(self: &mut Self) -> Result<Option<ContentHash>, AllocError> {
+    if (!(try self.findCounting())) { return .Ok(.None) }
+    const set = match &self.counting { .Some(found) => found, .None => { return .Ok(.None) } }
+    var marks = try Vec<u64>.zeroed(self.alloc, set.size() / 64)
+    for (var i: usize = 0; i < self.graph.modules.len(); i++) {
+      const node = self.graph.modules.at(i)
+      if (isStdModulePath(node.canonicalPath.asBytes())) { continue }
+      const record = match self.persist.kept(NAMES, node.contentHash) { .Some(found) => found, .None => { return .Ok(.None) } }
+      const end = countingEnd(record)
+      if (end == 0) { return .Ok(.None) }
+      for (var from = HEADER; from < end; from += 4) {
+        const at = set.find(readU32Le(record, from))
+        marks.asMutSlice()[at / 64] |= 1u64 << @cast<u32>(at % 64)
+      }
+    }
+    var s = ContentHash.stream()
+    s.appendWord(self.library.high, 8)
+    s.appendWord(self.library.low, 8)
+    for (var i: usize = 0; i < marks.len(); i++) { s.appendWord(*marks.at(i), 8) }
+    return .Ok(.Some(s.finish()))
+  }
+
+  // Sees to it that the module `id` has a record with the names that count. False if there is no way to.
+  fn note(self: &mut Self, id: usize) -> Result<bool, AllocError> {
+    if (self.graph.names.at(id).isEmpty()) {
+      if let .Some(record) = self.persist.kept(NAMES, self.graph.modules.at(id).contentHash) {
+        if (record.len > HEADER && ContentHash.equals(hashAt(record, 0), self.library)) { return .Ok(true) }
+      }
+    }
+    if (!(try self.load(id)) || !(try self.findCounting())) { return .Ok(false) }
+    var found = Vec<u32>.new(self.alloc)
+    if let .Some(set) = &self.counting { try self.graph.names.at(id).listCounting(set, &mut found) }
+    sort<u32>(found.asMutSlice())
+    var count: usize = 0
+    for (var i: usize = 0; i < found.len(); i++) {
+      const name = *found.at(i)
+      if (count != 0 && *found.at(count - 1) == name) { continue }
+      found.asMutSlice()[count] = name
+      count++
+    }
+    found.truncate(count)
+    return self.keep(id, found.asSlice())
+  }
+}
+
+// For each module of the library the number of its parts and a bit for each, set if it is not reached.
+fn encodeOutcome(graph: &ModuleGraph, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < graph.modules.len(); i++) {
+    if (!isStdModulePath(graph.modules.at(i).canonicalPath.asBytes())) { continue }
+    const count = graph.names.at(i).partCount()
+    try appendU32Le(out, @cast<u32>(count))
+    const start = out.len()
+    try out.pushRepeated(0, (count + 7) / 8)
+    const parts = graph.unreached.at(i).parts.asSlice()
+    var bits = out.asMutBytes()[start..]
+    for (var k: usize = 0; k < parts.len; k++) { bits[parts[k] / 8] |= 1u8 << (parts[k] % 8) }
+  }
+  return .Ok(true)
+}
+
+fn decodeOutcome(graph: &mut ModuleGraph, record: &[u8]) -> Result<bool, AllocError> {
+  var at: usize = 0
+  for (var i: usize = 0; i < graph.modules.len(); i++) {
+    if (!isStdModulePath(graph.modules.at(i).canonicalPath.asBytes())) { continue }
+    if (record.len - at < 4) { return .Ok(false) }
+    const count = readU32Le(record, at)
+    at += 4
+    if (@cast<usize>(count + 7) / 8 > record.len - at) { return .Ok(false) }
+    var list = &mut graph.unreached.asMutSlice()[i]
+    for (var k: u32 = 0; k < count; k++) {
+      const b = record[at + @cast<usize>(k) / 8]
+      if (b == 0) { k |= 7 } else if ((b & (1u8 << (k % 8))) != 0) { try list.parts.push(k) }
+    }
+    at += @cast<usize>(count + 7) / 8
+  }
+  return .Ok(at == record.len)
+}
+
+/// Whether the cache has no program yet with one of the modules of the library, with the options `mode`.
+pub fn isNew(graph: &ModuleGraph, persist: &PersistCache, mode: ContentHash) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < graph.modules.len(); i++) {
+    const node = graph.modules.at(i)
+    if (!isStdModulePath(node.canonicalPath.asBytes())) { continue }
+    if (Type.isVariant(&persist.kept(PRESENT, ContentHash.ofWords(node.contentHash.high, node.contentHash.low, mode.high, mode.low)), .None)) { return .Ok(true) }
+  }
+  return .Ok(false)
+}
+
+/// Makes `isNew` false for the modules of `graph`.
+pub fn note(graph: &ModuleGraph, persist: &mut PersistCache, mode: ContentHash) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < graph.modules.len(); i++) {
+    const node = graph.modules.at(i)
+    if (!isStdModulePath(node.canonicalPath.asBytes())) { continue }
+    const id = ContentHash.ofWords(node.contentHash.high, node.contentHash.low, mode.high, mode.low)
+    if (Type.isVariant(&persist.kept(PRESENT, id), .None)) { try persist.keep(PRESENT, id, "x") }
+  }
+  return .Ok(true)
+}
+
+/// Fills `graph.unreached`, see `findUnreached` for `isSteady`. Leaves it empty if a source cannot be read any more.
+pub fn findLeftOut(a: AllocRef, graph: &mut ModuleGraph, persist: &mut PersistCache, isSteady: bool) -> Result<bool, AllocError> {
+  const count = graph.modules.len()
+  while (graph.names.len() < count) { try graph.names.push(NameScan.new(a)) }
+  var library = ContentHash.stream()
+  for (var i: usize = 0; i < count; i++) {
+    const node = graph.modules.at(i)
+    if (!isStdModulePath(node.canonicalPath.asBytes())) { continue }
+    library.appendWord(node.contentHash.high, 8)
+    library.appendWord(node.contentHash.low, 8)
+  }
+  var system = SystemAllocator.new()
+  var finder = Finder { .alloc = system.allocRef(), .graph = graph, .persist = persist, .library = library.finish(), .counting = .None }
+  const isKept = finder.persist.isEnabled()
+  const none: []const u32 = {}
+  for (var i: usize = 0; isKept && i < count; i++) {
+    if (isStdModulePath(finder.graph.modules.at(i).canonicalPath.asBytes())) {
+      if (!finder.graph.names.at(i).isEmpty()) { try finder.keep(i, none) }
+    } else if (!(try finder.note(i))) { return .Ok(false) }
+  }
+  var id: ContentHash = { .high = 0, .low = 0 }
+  if (isKept) {
+    const names = match try finder.digest() { .Some(found) => found, .None => { return .Ok(false) } }
+    id = ContentHash.ofWords(names.high, names.low, isSteady ? 1 : 0, 0)
+  }
+  for (var i: usize = 0; i < count; i++) { try finder.graph.unreached.push(Unreached.new(a)) }
+  if (isKept) {
+    if let .Some(record) = finder.persist.kept(OUTCOME, id) {
+      if (try decodeOutcome(finder.graph, record)) { return .Ok(true) }
+      for (var i: usize = 0; i < count; i++) { finder.graph.unreached.asMutSlice()[i].parts.clear() }
+    }
+  }
+  for (var i: usize = 0; i < count; i++) {
+    if (try finder.load(i)) { continue }
+    finder.graph.unreached.truncate(0)
+    return .Ok(false)
+  }
+  try findUnreached(finder.graph.names.asSlice(), isSteady, finder.graph.unreached.asMutSlice())
+  if (isKept) {
+    var record = ByteBuf.new(finder.alloc)
+    try encodeOutcome(finder.graph, &mut record)
+    try finder.persist.keep(OUTCOME, id, record.asBytes())
+  }
+  return .Ok(true)
+}
+
+/// Where the functions stand that a build leaves out of the module `id`, for `isListed`.
+pub fn placesLeftOut(a: AllocRef, graph: &ModuleGraph, persist: &PersistCache, id: usize) -> Result<Vec<u32>, AllocError> {
+  var places = Vec<u32>.new(a)
+  if (graph.unreached.isEmpty()) { return .Ok(places) }
+  const parts = graph.unreached.at(id).parts.asSlice()
+  if (parts.len == 0) { return .Ok(places) }
+  var system = SystemAllocator.new()
+  var own = NameScan.new(system.allocRef())
+  if (graph.names.at(id).isEmpty() && !(try readNames(system.allocRef(), graph.modules.at(id), persist, &mut own))) { return .Ok(places) }
+  const scan = graph.names.at(id).isEmpty() ? &own : graph.names.at(id)
+  try places.reserve(parts.len)
+  for (var i: usize = 0; i < parts.len; i++) { try places.push(scan.placeOf(@cast<usize>(parts[i]))) }
+  return .Ok(places)
+}

@@ -6,21 +6,22 @@
 //! what everything else waits for. Batches only choose who does the work: owners use the results
 //! in their own order. Extras come last: work that only the end of the build waits for.
 import driver.worker_group { WorkerContext }
+import driver.worker_stack { PARSER_STACK_BYTES }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
 import std.mem.ops { replace }
+import std.mem.system { SystemAllocator }
 import std.sync { Condvar, Mutex }
 import std.sync.atomic { AtomicUsize, Ordering }
-import std.os.thread_start { JoinHandle }
-test import driver.worker_stack { PARSER_STACK_BYTES }
-test import std.mem.system { SystemAllocator }
-test import std.testing { expectEqual, expectTrue }
+import std.os.thread_start { JoinHandle, start }
+test import std.testing { expectEqual, expectOk, expectTrue }
 test import std.thread { spawnWithStack }
 
 pub type Hand = JoinHandle<bool>
 
-// Lives on the stack of its owner, which stays until every helper has left.
-struct Batch {
+/// Items for whoever has nothing better to do. It lives where its owner stays until every helper has left.
+pub struct Batch {
   context: *const void,
   run: *fn(WorkerContext, Share) -> bool,
   // The next item and how many there are. Items are claimed by adding to `next`.
@@ -28,6 +29,19 @@ struct Batch {
   count: usize,
   helpers: usize,
   good: bool,
+  // Whether others come first.
+  isLast: bool,
+}
+
+fn runNothing(at: WorkerContext, share: Share) -> bool { return true }
+
+impl Batch {
+  pub fn none() -> Batch { return Batch.empty(nullptr, &runNothing, nullptr) }
+
+  /// One without items yet, see [`Crew.post`].
+  pub fn empty(context: *const void, run: *fn(WorkerContext, Share) -> bool, next: *const AtomicUsize) -> Batch {
+    return Batch { .context = context, .run = run, .next = next, .count = 0, .helpers = 0, .good = true, .isLast = true }
+  }
 }
 
 /// How a thread takes part in a batch.
@@ -53,17 +67,20 @@ owned struct CrewState {
   batches: Vec<*Batch>,
   hands: Vec<Hand>,
   closed: bool,
+  // Whether the owner of the crew stops helping.
+  released: bool,
 }
 
 pub owned struct Crew {
   state: Mutex<CrewState>,
   work: Condvar,
-  // A helper left the batch of an owner that waits for it.
+  // A helper left the batch of an owner that waits for it, or the owner of the crew is released.
   left: Condvar,
   // `CrewState.waiting`, for looks without the lock.
   pressing: AtomicUsize,
-  // The most threads.
+  // The most threads, and how many of them the crew starts.
   limit: usize,
+  started: usize,
 }
 
 unsafe impl Send for Crew {}
@@ -87,9 +104,28 @@ impl Crew {
   pub fn new(a: AllocRef, limit: usize) -> Crew {
     return Crew {
       .state = Mutex<CrewState>.new(CrewState {
-        .waiting = 0, .extras = 0, .idle = 0, .batches = Vec<*Batch>.new(a), .hands = Vec<Hand>.new(a), .closed = false,
+        .waiting = 0, .extras = 0, .idle = 0, .batches = Vec<*Batch>.new(a), .hands = Vec<Hand>.new(a), .closed = false, .released = false,
       }),
-      .work = Condvar.new(), .left = Condvar.new(), .pressing = AtomicUsize.new(0), .limit = limit,
+      .work = Condvar.new(), .left = Condvar.new(), .pressing = AtomicUsize.new(0), .limit = limit, .started = limit,
+    }
+  }
+
+  /// One with a member from the start: its owner, who calls [`Crew.assist`] after giving out tasks.
+  pub fn withOwner(a: AllocRef, limit: usize) -> Crew {
+    var crew = Crew.new(a, limit)
+    crew.started = limit == 0 ? 0 : limit - 1
+    return crew
+  }
+
+  /// Starts all threads for work that is certain to come, since they take a while to be there.
+  pub fn gather(self: &Self, launch: &Launch) {
+    var guard = self.state.lock()
+    var state = guard.getMut()
+    while (state.hands.len() < self.started) {
+      match (launch.start)(launch.context){
+        .Some(hand) => { _ = state.hands.push(hand) },
+        .None => { break },
+      }
     }
   }
 
@@ -99,7 +135,7 @@ impl Crew {
       if (more == 1) { self.work.notifyOne() } else { self.work.notifyAll() }
     }
     var missing = state.waiting + state.extras + more
-    while (missing > state.idle && state.hands.len() < self.limit) {
+    while (missing > state.idle && state.hands.len() < self.started) {
       match (launch.start)(launch.context){
         .Some(hand) => { _ = state.hands.push(hand) },
         .None => { break },
@@ -116,10 +152,11 @@ impl Crew {
     self.call(state, 1, launch)
     state.waiting++
     self.pressing.store(state.waiting, Ordering.Relaxed)
-    return !state.hands.isEmpty()
+    return !state.hands.isEmpty() || self.started < self.limit
   }
 
-  /// `count` more extras wait, unless the crew has ended. False when there is no thread to take them.
+  /// `count` more extras wait, unless the crew has ended. False when there is no thread to take them. The owner does
+  /// not count, since it can leave before they are done.
   pub fn submitExtras(self: &Self, count: usize, launch: &Launch) -> bool {
     var guard = self.state.lock()
     var state = guard.getMut()
@@ -138,24 +175,33 @@ impl Crew {
     return replace(&mut state.hands, Vec<Hand>.new(a))
   }
 
-  fn next(self: &Self) -> Call {
+  fn next(self: &Self, isOwner: bool) -> Call {
     var guard = self.state.lock()
     while (true) {
       var state = guard.getMut()
-      if (state.closed) { return .End }
+      if (state.closed || (isOwner && state.released)) { return .End }
+      if (isOwner && self.started == self.limit) {
+        self.left.wait(&mut guard)
+        continue
+      }
       if (state.waiting != 0) {
         state.waiting--
         self.pressing.store(state.waiting, Ordering.Relaxed)
         return .Task
       }
+      var chosen: *Batch = nullptr
       for (var i: usize = 0; i < state.batches.len(); i++) {
         const batch = *state.batches.at(i)
         unsafe {
           if ((*(*batch).next).load(Ordering.Relaxed) < (*batch).count && (*batch).helpers + 1 < self.limit) {
-            (*batch).helpers++
-            return .Help(batch)
+            chosen = batch
+            if (!(*batch).isLast) { break }
           }
         }
+      }
+      if (chosen != nullptr) {
+        unsafe { (*chosen).helpers++ }
+        return .Help(chosen)
       }
       if (state.extras != 0) {
         state.extras--
@@ -179,9 +225,22 @@ impl Crew {
 
   /// Helps where there is something to do until a task or an extra waits, which the caller has to
   /// take, or the crew ends.
-  pub fn serve(self: &Self) -> Turn {
+  pub fn serve(self: &Self) -> Turn { return self.help(false) }
+
+  /// `serve` for the owner of the crew, until [`Crew.release`]. It only waits if the crew is not one [`Crew.withOwner`].
+  pub fn assist(self: &Self) -> Turn { return self.help(true) }
+
+  /// Sends the owner back to its own work. Those who help the crew can go on.
+  pub fn release(self: &Self) {
+    var guard = self.state.lock()
+    guard.getMut().released = true
+    self.work.notifyAll()
+    self.left.notifyAll()
+  }
+
+  fn help(self: &Self, isOwner: bool) -> Turn {
     while (true) {
-      match self.next() {
+      match self.next(isOwner) {
         .Task => { return .Task },
         .Extra => { return .Extra },
         .Help(batch) => {
@@ -199,9 +258,9 @@ impl Crew {
   /// Runs `run` here and in every thread that is or gets free, until the `count` items that it
   /// claims through `next` are done. The context has to allow that and use a thread-safe allocator.
   pub unsafe fn spread(self: &Self, context: *const void, run: *fn(WorkerContext, Share) -> bool, next: &AtomicUsize, count: usize, launch: &Launch) -> bool {
-    var batch = Batch {
-      .context = context, .run = run, .next = @cast<*const AtomicUsize>(next), .count = count, .helpers = 0, .good = true,
-    }
+    var batch = Batch.empty(context, run, @cast<*const AtomicUsize>(next))
+    batch.count = count
+    batch.isLast = false
     var shared = false
     if (count > 1 && self.limit > 1) {
       var guard = self.state.lock()
@@ -214,19 +273,72 @@ impl Crew {
       }
     }
     const good = run (WorkerContext { .context = context }, Share.alone())
-    if (!shared) { return good }
+    return shared ? unsafe { self.finish(&mut batch) } && good : good
+  }
+
+  /// Lets threads help with `batch`, which gets its items later, until [`Crew.finish`]. What `spread` asks
+  /// for holds here too.
+  pub unsafe fn post(self: &Self, batch: *Batch) -> Result<bool, AllocError> {
+    var guard = self.state.lock()
+    return guard.getMut().batches.push(batch)
+  }
+
+  /// `count` more items are there, enough to start so many `threads` for them.
+  pub unsafe fn grow(self: &Self, batch: *Batch, count: usize, threads: usize, launch: &Launch) {
+    var guard = self.state.lock()
+    unsafe { (*batch).count += count }
+    self.call(guard.getMut(), threads, launch)
+  }
+
+  /// Waits for those who help with `batch`, whose items are all claimed. False if one of them failed.
+  pub unsafe fn finish(self: &Self, batch: *Batch) -> bool {
     var guard = self.state.lock()
     {
       var batches = &mut guard.getMut().batches
       for (var i: usize = 0; i < batches.len(); i++) {
-        if (*batches.at(i) == &mut batch) {
+        if (*batches.at(i) == batch) {
           _ = batches.swapRemove(i)
           break
         }
       }
     }
-    while (batch.helpers != 0) { self.left.wait(&mut guard) }
-    return good && batch.good
+    unsafe {
+      while ((*batch).helpers != 0) { self.left.wait(&mut guard) }
+      return (*batch).good
+    }
+  }
+}
+
+// ---- A crew that only helps ----
+
+fn runHelper(at: WorkerContext) -> bool {
+  const crew = unsafe { &*@cast<*const Crew>(at.context) }
+  while (!Type.isVariant(&crew.serve(), .End)) {}
+  return true
+}
+
+fn startHelper(at: *const void) -> Option<Hand> {
+  var system = SystemAllocator.new()
+  return match unsafe { start<WorkerContext, bool>(system.syncAllocRef(), WorkerContext { .context = at }, &runHelper, PARSER_STACK_BYTES) } {
+    .Ok(hand) => Option<Hand>.Some(hand), .Err(_) => Option<Hand>.None,
+  }
+}
+
+/// Threads that help the calling one with batches until this is dropped. It must not move once `launch` was called.
+pub owned struct Helpers { pub crew: Crew }
+
+impl Helpers {
+  /// Up to `limit` threads with the calling one.
+  pub fn new(a: AllocRef, limit: usize) -> Helpers { return Helpers { .crew = Crew.withOwner(a, limit) } }
+
+  pub fn launch(self: &Self) -> Launch { return Launch { .context = @cast<*const void>(&self.crew), .start = &startHelper } }
+}
+
+impl Drop for Helpers {
+  fn drop(self: &mut Self) {
+    var system = SystemAllocator.new()
+    var hands = self.crew.close(system.allocRef())
+    while let .Some(hand) = hands.pop() { _ = hand.join() }
   }
 }
 
@@ -320,4 +432,31 @@ test "driver.crew: a batch of two asks for a thread, and gets done without one" 
   expectEqual(t.sum.load(Ordering.Relaxed), 1997usize)
   expectEqual(t.tasks.load(Ordering.Relaxed), 1usize)
   expectTrue(!t.crew.submit(&launch))
+}
+
+test "driver.crew: threads help with a batch that grows, and the owner of a crew with its tasks" {
+  var system = SystemAllocator.new()
+  var t = TestCrew {
+    .crew = Crew.withOwner(system.syncAllocRef().asAllocRef(), 3), .tasks = AtomicUsize.new(0), .extras = AtomicUsize.new(0), .next = AtomicUsize.new(0), .sum = AtomicUsize.new(0),
+    .alloc = SystemAllocator.new(), .start = &testNoThread,
+  }
+  const helpers = Helpers.new(system.syncAllocRef().asAllocRef(), 3)
+  const launch = helpers.launch()
+  helpers.crew.gather(&launch)
+  var batch = Batch.empty(@cast<*const void>(&t), &testItems, &t.next)
+  unsafe {
+    _ = expectOk(helpers.crew.post(&mut batch))
+    helpers.crew.grow(&mut batch, 400, 1, &launch)
+    helpers.crew.grow(&mut batch, 600, 2, &launch)
+  }
+  expectTrue(testItems(WorkerContext { .context = @cast<*const void>(&t) }, Share.alone()))
+  expectTrue(unsafe { helpers.crew.finish(&mut batch) })
+  expectEqual(t.sum.load(Ordering.Relaxed), 499500usize)
+  // Nobody else could take this task.
+  expectTrue(t.crew.submit(&Launch { .context = @cast<*const void>(&t), .start = &testNoThread }))
+  expectTrue(Type.isVariant(&t.crew.assist(), .Task))
+  // It does not wait for extras, so somebody else has to be there for them.
+  expectTrue(!t.crew.submitExtras(1, &Launch { .context = @cast<*const void>(&t), .start = &testNoThread }))
+  t.crew.release()
+  expectTrue(Type.isVariant(&t.crew.assist(), .End))
 }

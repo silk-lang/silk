@@ -77,6 +77,16 @@ using the lowered Wasm signature at each call site. Conflicting
 signatures for the same name fail at link time. Hosts must implement
 all imports reported by `WebAssembly.Module.imports`.
 
+## Shared Wasm memory
+
+`-pthread` on `wasm32-unknown-unknown` sets the cfg flag `wasmThreads`,
+which is part of the keys for code, and `wasm-threads-v1` is the version
+of how that code is made. Atomic operations then use the instructions for
+shared memory (`wasm_body.atomicModify`), thread-local objects are at an
+offset from `__tls_base`, and the linker writes passive segments that the
+first instance copies. For LLVM the same flag adds the feature `atomics`
+and the options of `wasm-ld`.
+
 For formatting into memory without file descriptors, use `std.io.sink`
 for `Writer`, `ByteBufWriter` and `IoError`. Hosted I/O modules re-export
 these types. A freestanding panic traps.

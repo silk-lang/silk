@@ -53,6 +53,7 @@ import backend.ssa_function {
   none,
 }
 import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction { innerLoops }
 import backend.ssa_value_numbering
 import backend.ssa_threading { Threaded, definedIn, rebuild }
 import backend.ssa_unroll { cloneInstruction }
@@ -158,9 +159,16 @@ pub struct InlineBudget {
   /// Hard ceiling on total caller instruction count after inlining.
   pub maxCallerInstructions: usize,
   /// Callees with at most this many instructions are inlined even into a caller past
-  /// `maxCallerInstructions` (whole-unit inlining only): they replace a call with about as much
-  /// code as the call itself, and a large interpreter loop is where they run most.
+  /// `maxCallerInstructions` (whole-unit inlining only), up to a few times that or the caller's own
+  /// size: they replace a call with about as much code as the call itself, and a large interpreter
+  /// loop is where they run most.
   pub smallCalleeInstructions: usize,
+  /// The size up to which a caller takes in whatever the other limits allow, zero for no such size.
+  /// Past it a call costs little next to what the caller does, and each copy costs compile time: the
+  /// passes over one function run on one thread. A caller that was large itself may grow to `growth`
+  /// percent of its own size. Tiny callees, and calls in short loops, may go past both.
+  pub largeCaller: usize,
+  pub growth: usize,
   /// Copy tests that let a function too large to inline return at once to its calls.
   pub exitTests: bool,
   /// Hard ceiling on total stack-slot bytes added to a caller by inlined callee slots.
@@ -194,6 +202,8 @@ impl InlineBudget {
       .alwaysThreshold = 1200,
       .maxCallerInstructions = 2048,
       .smallCalleeInstructions = 0,
+      .largeCaller = 0,
+      .growth = 0,
       .exitTests = false,
       .maxStackGrowthBytes = 4096,
       .maxDepth = 6,
@@ -216,6 +226,25 @@ impl InlineBudget {
     return budget
   }
 
+  /// The budget of `directSpeed` for C, with limits that fit the size of its functions. Code of Silk
+  /// is full of small calls, and what a function took in of them counts until the passes after the
+  /// inliner fold it. A sum of five vectors can have 300 instructions that way.
+  pub fn directSpeedC() -> InlineBudget {
+    var budget = InlineBudget.directSpeed()
+    budget.largeCaller = 1500
+    budget.growth = 250
+    return budget
+  }
+
+  /// The budget of `directSpeedC` for calls between the files of a program. The callers have grown in
+  /// their files before.
+  pub fn directSpeedAcross() -> InlineBudget {
+    var budget = InlineBudget.directSpeedC()
+    budget.largeCaller = 1000
+    budget.growth = 100
+    return budget
+  }
+
   /// Size-oriented optimization budget (`-Os` / `Level.Size`).
   pub fn size() -> InlineBudget {
     return InlineBudget {
@@ -234,6 +263,8 @@ impl InlineBudget {
       .alwaysThreshold = 400,
       .maxCallerInstructions = 1024,
       .smallCalleeInstructions = 0,
+      .largeCaller = 0,
+      .growth = 0,
       .exitTests = false,
       .maxStackGrowthBytes = 1024,
       .maxDepth = 3,
@@ -260,6 +291,8 @@ impl InlineBudget {
       .alwaysThreshold = 1200,
       .maxCallerInstructions = 2048,
       .smallCalleeInstructions = 0,
+      .largeCaller = 0,
+      .growth = 0,
       .exitTests = false,
       .maxStackGrowthBytes = 4096,
       .maxDepth = 4,
@@ -287,6 +320,8 @@ impl InlineBudget {
       .alwaysThreshold = 16000,
       .maxCallerInstructions = 6000,
       .smallCalleeInstructions = 0,
+      .largeCaller = 0,
+      .growth = 0,
       .exitTests = false,
       .maxStackGrowthBytes = 16384,
       .maxDepth = 8,
@@ -314,6 +349,8 @@ impl InlineBudget {
       .alwaysThreshold = 4000,
       .maxCallerInstructions = 3200,
       .smallCalleeInstructions = 0,
+      .largeCaller = 0,
+      .growth = 0,
       .exitTests = false,
       .maxStackGrowthBytes = 4096,
       .maxDepth = 6,
@@ -2043,36 +2080,45 @@ owned struct SccGraph {
   sccCount: usize,
 }
 
-// Indices remain stable while function bodies are being spliced. Resolve names
-// once per probe chain instead of scanning the entire module at every call site.
-fn candidateIndex(a: AllocRef, candidates: &[InlineCandidate]) -> Result<Vec<usize>, AllocError> {
-  if (candidates.len < 12) { return .Ok(Vec<usize>.new(a)) }
-  var capacity: usize = 32
-  while (capacity < candidates.len * 2) { capacity *= 2 }
-  var table = try fillVec<usize>(a, capacity, NO_INDEX)
-  var slots = table.asMutSlice()
-  for (var i: usize = 0; i < candidates.len; i++) {
-    var pos = @cast<usize>(hashBytes(0, candidates[i].function.name())) & (capacity - 1)
-    while (slots[pos] != NO_INDEX) { pos = (pos + 1) & (capacity - 1) }
-    slots[pos] = i
-  }
-  return .Ok(table)
+// Which candidate has a name. Indices remain stable while function bodies are being spliced. Resolve
+// names once per probe chain instead of scanning the entire module at every call site. It has the
+// names itself, as another thread may be at work on the function.
+owned struct CandidateIndex {
+  slots: Vec<usize>,
+  starts: Vec<usize>,
+  names: ByteBuf,
 }
 
-fn findCandidateBySymbol(index: &[usize], candidates: &[InlineCandidate], name: &[u8]) -> usize {
-  if (index.len == 0) {
+impl CandidateIndex {
+  fn of(a: AllocRef, candidates: &[InlineCandidate]) -> Result<CandidateIndex, AllocError> {
+    var capacity: usize = 32
+    while (capacity < candidates.len * 2) { capacity *= 2 }
+    var out: CandidateIndex = {
+      .slots = try fillVec<usize>(a, capacity, NO_INDEX), .starts = try Vec<usize>.withCapacity(a, candidates.len + 1), .names = ByteBuf.new(a)
+    }
+    var slots = out.slots.asMutSlice()
     for (var i: usize = 0; i < candidates.len; i++) {
-      if (sameBytes(candidates[i].function.name(), name)) { return i }
+      try out.starts.push(out.names.len())
+      try out.names.pushBytes(candidates[i].function.name())
+      var pos = @cast<usize>(hashBytes(0, candidates[i].function.name())) & (capacity - 1)
+      while (slots[pos] != NO_INDEX) { pos = (pos + 1) & (capacity - 1) }
+      slots[pos] = i
+    }
+    try out.starts.push(out.names.len())
+    return .Ok(out)
+  }
+
+  fn find(self: &Self, name: &[u8]) -> usize {
+    const slots = self.slots.asSlice()
+    const starts = self.starts.asSlice()
+    var pos = @cast<usize>(hashBytes(0, name)) & (slots.len - 1)
+    while (slots[pos] != NO_INDEX) {
+      const i = slots[pos]
+      if (sameBytes(self.names.asBytes()[starts[i]..starts[i + 1]], name)) { return i }
+      pos = (pos + 1) & (slots.len - 1)
     }
     return NO_INDEX
   }
-  var pos = @cast<usize>(hashBytes(0, name)) & (index.len - 1)
-  while (index[pos] != NO_INDEX) {
-    const i = index[pos]
-    if (sameBytes(candidates[i].function.name(), name)) { return i }
-    pos = (pos + 1) & (index.len - 1)
-  }
-  return NO_INDEX
 }
 
 // The cycles of the graph in which `u` leads to `targets[starts[u]..starts[u + 1]]`. It looks at
@@ -2246,7 +2292,7 @@ fn orderedCycles(
 }
 
 fn computeCallGraphSccs(
-  a: AllocRef, index: &[usize], candidates: &[InlineCandidate], uses: &mut [AddressUse],
+  a: AllocRef, index: &CandidateIndex, candidates: &[InlineCandidate], uses: &mut [AddressUse],
 ) -> Result<OrderedGraph, AllocError> {
   const n = candidates.len
   // Build adjacency list `adjStart` / `adjTargets` and self-loop flags.
@@ -2265,7 +2311,7 @@ fn computeCallGraphSccs(
       var ii: usize = 0
       while (ii < insts.len) {
         if let Operation.Call { symbol, .. } = f.instructionRef(insts[ii]).operation {
-          const v = findCandidateBySymbol(index, candidates, f.symbolName(symbol))
+          const v = index.find(f.symbolName(symbol))
           if (v != NO_INDEX) {
             if (v == u) {
               selfLoop.asMutSlice()[u] = true
@@ -2543,7 +2589,7 @@ fn functionAddress(f: &SsaFunction, value: u64) -> usize
 // addresses that a callee has now to `addressUses`.
 fn propagateInternalConstArgs(
   a: AllocRef,
-  index: &[usize],
+  index: &CandidateIndex,
   candidates: &mut Vec<InlineCandidate>,
   addrTaken: &[bool],
   callSiteCounts: &[usize],
@@ -2662,7 +2708,7 @@ fn propagateInternalConstArgs(
             const inst = caller.instructionRef(id)
             if (!inst.removed) {
               if let Operation.Call { symbol, fixed, abi, .. } = inst.operation {
-                const calleeIdx = findCandidateBySymbol(index, candSlice, caller.symbolName(symbol))
+                const calleeIdx = index.find(caller.symbolName(symbol))
                 if (calleeIdx != NO_INDEX) {
                   const cStart = pStartSlice[calleeIdx]
                   const cEnd = pStartSlice[calleeIdx + 1]
@@ -2701,7 +2747,7 @@ fn propagateInternalConstArgs(
                             var ev = evalConstArgBits(caller, arg, 4)
                             if (cKind.isAddress()) {
                               const symbol = functionAddress(caller, arg)
-                              const at = symbol == NO_INDEX ? NO_INDEX : findCandidateBySymbol(index, candSlice, caller.symbolName(symbol))
+                              const at = symbol == NO_INDEX ? NO_INDEX : index.find(caller.symbolName(symbol))
                               // The callee is better off with its argument than with an address it still calls through.
                               if (at != NO_INDEX && candSlice[at].hint != InlineHint.Never) { ev = ConstArgEval { .ok = true, .low = @cast<u64>(at), .high = 0 } }
                             }
@@ -3960,6 +4006,72 @@ fn wordWriter(f: &SsaFunction) -> bool {
 // of them end up in registers.
 const recursiveFrameBytes: u64 = 2048
 
+// How often the larger of the cap and its own size small callees may bring a caller to. Large real
+// functions, as in SQLite, get past 4 times.
+const SMALL_GROWTH: usize = 8
+
+// The most instructions of a callee that may bring its caller past `InlineBudget.largeCaller`: about as
+// many as the call takes, with the registers that it saves and what it keeps from moving. The
+// further past the limit, the fewer.
+const TINY_CALLEE: usize = 40
+// The same for a call that the program makes a few times at most.
+const TINY_ONCE: usize = 8
+
+// The most instructions of a loop, with the callee, that takes in what it calls whatever its function
+// has: there the call is much of the work.
+const SHORT_LOOP: usize = 200
+
+// The most instructions that copies of one function are to add to the program, if it was copied to
+// every call. With more, calls that are not in a loop stay, except in callers no longer than
+// `SHORT_LOOP`. Only for budgets with `largeCaller`.
+const MOST_COPIED: usize = 1000
+
+// The loops of a function: for each block the header of the innermost one, and for each header how
+// many instructions its loop has, not counting the loops in it.
+owned struct LoopSizes {
+  headers: Vec<usize>,
+  sizes: Vec<usize>,
+}
+
+impl LoopSizes {
+  fn of(a: AllocRef, f: &SsaFunction) -> Result<LoopSizes, AllocError> {
+    const count = f.blockCount()
+    var graph = try SsaGraph.withoutChildren(a, f)
+    var depth = try Vec<usize>.zeroed(a, count)
+    var out: LoopSizes = { .headers = try innerLoops(f, &graph, depth.asMutSlice()), .sizes = try Vec<usize>.zeroed(a, count) }
+    for (var b: usize = 0; b < count; b++) {
+      const header = *out.headers.at(b)
+      if (header != NO_INDEX) { out.sizes.asMutSlice()[header] += f.block(b).instructions.len() }
+    }
+    return .Ok(out)
+  }
+
+  // Whether `block` lies in a loop that is still short with `more` instructions.
+  fn isShort(self: &Self, block: usize, more: usize) -> bool {
+    const header = *self.headers.at(block)
+    return header != NO_INDEX && *self.sizes.at(header) + more <= SHORT_LOOP
+  }
+
+  // Notes that a callee of `size` instructions became `blocks` blocks behind the others, at `block`.
+  fn grew(self: &mut Self, block: usize, blocks: usize, size: usize) -> Result<bool, AllocError> {
+    const header = *self.headers.at(block)
+    if (header != NO_INDEX) { self.sizes.asMutSlice()[header] += size }
+    try self.headers.pushRepeated(header, blocks)
+    return .Ok(true)
+  }
+}
+
+// Whether `callee` is too large to bring `caller`, which had `ownSize` instructions, past the size that
+// `budget` has for it. `once` is for a call that the program makes a few times at most.
+fn passesLimit(budget: &InlineBudget, caller: &SsaFunction, callee: &SsaFunction, ownSize: usize, once: bool) -> bool {
+  const size = callee.heldCount()
+  if (budget.largeCaller == 0 || size <= TINY_ONCE) { return false }
+  const grown = ownSize * budget.growth / 100
+  const limit = grown > budget.largeCaller ? grown : budget.largeCaller
+  const all = caller.heldCount() + size
+  return all > limit && (once || size * all > TINY_CALLEE * limit)
+}
+
 fn evaluateModuleCallSite(
   candidates: &[InlineCandidate],
   sccSnapshots: &[SsaFunction],
@@ -3980,6 +4092,10 @@ fn evaluateModuleCallSite(
   specializeWrapper: bool,
   specializeState: bool,
   callerCyclic: bool,
+  // What the caller held before anything was inlined.
+  ownSize: usize,
+  // Whether the copy costs more than the call: the caller would get too large, or there are many.
+  notWorth: bool,
 ) -> ModuleCallEval {
   const callerRef = &candidates[callerIdx].function
   const calleeRef = (sameScc && snapPos != NO_INDEX)
@@ -4001,6 +4117,15 @@ fn evaluateModuleCallSite(
   // Caller growth & stack growth hard caps.
   const calleeHeld = calleeRef.heldCount()
   if (calleeHeld > budget.smallCalleeInstructions && callerRef.heldCount() + calleeHeld > (candidates[calleeIdx].internal && callSiteCounts[calleeIdx] == 1 ? 4 : 1) * budget.maxCallerInstructions) {
+    return ModuleCallEval { .reason = DeclineReason.CallerSizeCap, .slotBytes = 0 }
+  }
+  if (notWorth) {
+    return ModuleCallEval { .reason = DeclineReason.CallerSizeCap, .slotBytes = 0 }
+  }
+  // Small callees may go past the cap, but where each brings calls of others the caller would double
+  // with every level of them.
+  if (calleeHint != InlineHint.Always
+    && callerRef.heldCount() + calleeHeld > SMALL_GROWTH * (ownSize > budget.maxCallerInstructions ? ownSize : budget.maxCallerInstructions)) {
     return ModuleCallEval { .reason = DeclineReason.CallerSizeCap, .slotBytes = 0 }
   }
   // A small callee's slots hold its parameters and locals, which promotion removes; still
@@ -4282,12 +4407,12 @@ fn evaluateModuleCallSite(
 // A forced-inline dispatcher can look enormous until the caller fixes its
 // modes. Only retry size decisions for small wrappers on the native speed
 // path. The original safety checks and the stack budget still apply.
-fn callsLargeDispatcher(caller: &SsaFunction, index: &[usize], candidates: &[InlineCandidate]) -> bool {
+fn callsLargeDispatcher(caller: &SsaFunction, index: &CandidateIndex, candidates: &[InlineCandidate]) -> bool {
   for (var i: usize = 0; i < caller.instructionCount(); i++) {
     const inst = caller.instructionRef(i)
     if (inst.removed) { continue }
     if let Operation.Call { symbol, .. } = inst.operation {
-      const idx = findCandidateBySymbol(index, candidates, caller.symbolName(symbol))
+      const idx = index.find(caller.symbolName(symbol))
       if (idx != NO_INDEX && candidates[idx].hint == InlineHint.Always && candidates[idx].internal
         && candidates[idx].function.heldCount() > 256) { return true }
     }
@@ -4414,7 +4539,7 @@ fn hasOtherCycle(f: &SsaFunction, graph: &SsaGraph) -> bool {
 
 // Which functions the program of `candidates` runs a few times at most: `main`, and those that only
 // such functions call, by name and outside loops.
-fn rarelyRun(a: AllocRef, index: &[usize], candidates: &[InlineCandidate], scc: &SccGraph, sites: &[usize],
+fn rarelyRun(a: AllocRef, index: &CandidateIndex, candidates: &[InlineCandidate], scc: &SccGraph, sites: &[usize],
   addrTaken: &[bool], elsewhere: &[bool], anyCycle: bool) -> Result<Vec<bool>, AllocError> {
   var rare = try Vec<bool>.zeroed(a, candidates.len)
   // The sites outside loops found so far in functions that run rarely.
@@ -4434,7 +4559,7 @@ fn rarelyRun(a: AllocRef, index: &[usize], candidates: &[InlineCandidate], scc: 
       const ids = f.block(b).instructions.asSlice()
       for (var k: usize = 0; k < ids.len; k++) {
         if let Operation.Call { symbol, .. } = f.instructionRef(ids[k]).operation {
-          const callee = findCandidateBySymbol(index, candidates, f.symbolName(symbol))
+          const callee = index.find(f.symbolName(symbol))
           if (callee != NO_INDEX) { seen.asMutSlice()[callee] += 1 }
         }
       }
@@ -4931,7 +5056,7 @@ pub fn countCalls(a: AllocRef, f: &SsaFunction) -> Result<CallSummary, AllocErro
   return .Ok(out)
 }
 
-/// What `inlineSome` knows of all functions of a program.
+/// What `GroupInliner` knows of all functions of a program.
 pub owned struct ModuleCalls {
   graph: SccGraph,
   settled: Vec<bool>,
@@ -5005,6 +5130,8 @@ impl ModuleCalls {
     return self.graph.sccMembers.asSlice()[starts[i]..starts[i + 1]]
   }
 
+  pub fn groupOf(self: &Self, i: usize) -> usize { return self.graph.sccOf.asSlice()[i] }
+
   pub fn isCyclic(self: &Self, i: usize) -> bool { return self.graph.sccCyclic.asSlice()[self.graph.sccOf.asSlice()[i]] }
 
   /// The functions of which function `i` takes the address, each once.
@@ -5023,21 +5150,25 @@ impl ModuleCalls {
   pub fn isRare(self: &Self, i: usize) -> bool { return !self.rare.isEmpty() && self.rare.asSlice()[i] }
 }
 
+// The slot of the caller that argument `v` of a call is an address in, or `NO_INDEX`.
+fn slotBehind(f: &SsaFunction, v: u64) -> usize {
+  var value = v
+  for (var steps: usize = 0; steps < 8; steps++) {
+    const producer = f.producerOf(value)
+    if (producer == NO_INDEX) { break }
+    const made = f.instructionRef(producer).operation
+    if let Operation.SlotAddress { slot } = made { return slot }
+    if let Operation.Offset { .. } = made { value = f.operandsOf(producer)[0] }
+    else if let Operation.Index { .. } = made { value = f.operandsOf(producer)[0] }
+    else { break }
+  }
+  return NO_INDEX
+}
+
 // Whether an argument of `call` is an address in a slot of the caller.
 fn passesSlot(f: &SsaFunction, call: usize) -> bool {
   const ops = f.operandsOf(call)
-  for (var i: usize = 0; i < ops.len; i++) {
-    var v = ops[i]
-    for (var steps: usize = 0; steps < 8; steps++) {
-      const producer = f.producerOf(v)
-      if (producer == NO_INDEX) { break }
-      const made = f.instructionRef(producer).operation
-      if let Operation.SlotAddress { .. } = made { return true }
-      if let Operation.Offset { .. } = made { v = f.operandsOf(producer)[0] }
-      else if let Operation.Index { .. } = made { v = f.operandsOf(producer)[0] }
-      else { break }
-    }
-  }
+  for (var i: usize = 0; i < ops.len; i++) { if (slotBehind(f, ops[i]) != NO_INDEX) { return true } }
   return false
 }
 
@@ -5082,6 +5213,32 @@ fn usedByLoops(a: AllocRef, f: &SsaFunction, graph: &SsaGraph, loops: &[bool]) -
   return .Ok(used)
 }
 
+// Which slots of `f` have an address that is one of the values `used`.
+fn slotsOf(a: AllocRef, f: &SsaFunction, used: &[bool]) -> Result<Vec<bool>, AllocError> {
+  var slots = try Vec<bool>.zeroed(a, f.slotCount())
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var k: usize = 0; k < ids.len; k++) {
+      const inst = f.instructionRef(ids[k])
+      if let Operation.SlotAddress { slot } = inst.operation {
+        const address = @cast<usize>(inst.result)
+        if (address < used.len && used[address]) { slots.asMutSlice()[slot] = true }
+      }
+    }
+  }
+  return .Ok(slots)
+}
+
+// Whether an argument of `call` is an address in one of `slots`, which may lack the newest ones.
+fn passesOneOf(f: &SsaFunction, call: usize, slots: &[bool]) -> bool {
+  const ops = f.operandsOf(call)
+  for (var i: usize = 0; i < ops.len; i++) {
+    const slot = slotBehind(f, ops[i])
+    if (slot < slots.len && slots[slot]) { return true }
+  }
+  return false
+}
+
 // Whether no loop gains from inlining `call`, which runs a few times at most: the callee has none,
 // and the loops of the caller use neither what the call returns nor a slot that it takes.
 fn onlySavesCall(a: AllocRef, caller: &SsaFunction, callee: &SsaFunction, loops: &[bool], used: &[bool], call: usize) -> Result<bool, AllocError> {
@@ -5101,22 +5258,37 @@ fn noteAddress(of: usize, by: usize, taken: &mut [bool], last: &mut [usize], use
   return .Ok(true)
 }
 
-// Inlines in every group of `scc`, or in those that `wanted` names when it is not empty.
-fn inlineGroups(
-  a: AllocRef,
-  index: &[usize],
-  candidates: &mut Vec<InlineCandidate>,
+// What the inliner knows of all candidates before it changes any.
+struct InlineFacts<'a> {
+  index: &'a CandidateIndex,
   budget: InlineBudget,
   specialize: bool,
+  scc: &'a SccGraph,
+  settled: &'a [bool],
+  sites: &'a [usize],
+  taken: &'a [bool],
+  rare: &'a [bool],
+}
+
+fn nothingInlined(a: AllocRef, n: usize, decisions: Vec<InlinerDecisions>, groups: usize) -> Result<InlineModuleResult, AllocError> {
+  return .Ok(InlineModuleResult {
+    .decisions = decisions, .changed = try Vec<bool>.zeroed(a, n), .inlined = try Vec<usize>.zeroed(a, n), .totalInlined = 0, .sccCount = groups,
+  })
+}
+
+// Inlines in group `c`, whose callees outside of it are done, and says how many calls went. It
+// changes only the members of the group, and of `result` only what is about them, so different
+// threads may do this for different groups. `noExitTests` remembers the functions without tests to
+// copy.
+fn inlineGroup(
+  a: AllocRef,
+  facts: &InlineFacts,
+  candidates: &mut Vec<InlineCandidate>,
+  c: usize,
   recordReads: bool,
-  decisions: Vec<InlinerDecisions>,
-  scc: &SccGraph,
-  settled: &[bool],
-  callSiteCounts: &[usize],
-  addrTaken: &[bool],
-  rare: &[bool],
-  wanted: &[bool],
-) -> Result<InlineModuleResult, AllocError>
+  noExitTests: &mut Vec<bool>,
+  result: &mut InlineModuleResult,
+) -> Result<usize, AllocError>
 
 /// Whole-unit emission needs the same transformations but can omit the
 /// per-caller read sets and SSA snapshots used to replay individual bodies.
@@ -5133,8 +5305,8 @@ pub fn inlineForBuild(
   elsewhere: &[bool],
 ) -> Result<InlineModuleResult, AllocError> {
   const n = candidates.len()
-  var table = try candidateIndex(a, candidates.asSlice())
-  const index = table.asSlice()
+  var table = try CandidateIndex.of(a, candidates.asSlice())
+  const index = &table
   // Count direct call sites and address-taken symbols across the module so single-callsite
   // internal (`static`) callees receive a zero-growth inlining bonus and constant-arg propagation.
   var callSiteCounts = try Vec<usize>.zeroed(a, n)
@@ -5163,7 +5335,7 @@ pub fn inlineForBuild(
           const inst = f.instructionRef(id)
           if (!inst.removed) {
             if let Operation.Call { symbol, .. } = inst.operation {
-              const ci = findCandidateBySymbol(index, candSlice, f.symbolName(symbol))
+              const ci = index.find(f.symbolName(symbol))
               if (ci != NO_INDEX) {
                 const prevCount = callSiteCounts.asSlice()[ci]
                 callSiteCounts.asMutSlice()[ci] = prevCount + 1
@@ -5175,7 +5347,7 @@ pub fn inlineForBuild(
               if (f.isConstant(ops[oi])) {
                 const kc = f.constantOf(ops[oi])
                 if (kc.form == ConstantForm.Symbol) {
-                  const ci = findCandidateBySymbol(index, candSlice, f.symbolName(kc.symbol))
+                  const ci = index.find(f.symbolName(kc.symbol))
                   if (ci != NO_INDEX) {
                     try noteAddress(ci, scanIdx, addrTaken.asMutSlice(), takenBy.asMutSlice(), &mut uses)
                   }
@@ -5193,7 +5365,7 @@ pub fn inlineForBuild(
           if (xv != none() && f.isConstant(xv)) {
             const kc = f.constantOf(xv)
             if (kc.form == ConstantForm.Symbol) {
-              const ci = findCandidateBySymbol(index, candSlice, f.symbolName(kc.symbol))
+              const ci = index.find(f.symbolName(kc.symbol))
               if (ci != NO_INDEX) {
                 try noteAddress(ci, scanIdx, addrTaken.asMutSlice(), takenBy.asMutSlice(), &mut uses)
               }
@@ -5210,7 +5382,7 @@ pub fn inlineForBuild(
             if (f.isConstant(args[ai])) {
               const kc = f.constantOf(args[ai])
               if (kc.form == ConstantForm.Symbol) {
-                const ci = findCandidateBySymbol(index, candSlice, f.symbolName(kc.symbol))
+                const ci = index.find(f.symbolName(kc.symbol))
                 if (ci != NO_INDEX) {
                   try noteAddress(ci, scanIdx, addrTaken.asMutSlice(), takenBy.asMutSlice(), &mut uses)
                 }
@@ -5268,442 +5440,494 @@ pub fn inlineForBuild(
   if (elsewhere.len != 0) {
     rare = try rarelyRun(a, index, candidates.asSlice(), scc, callSiteCounts.asSlice(), addrTaken.asSlice(), elsewhere, budget.anyCycle)
   }
-  return inlineGroups(a, index, candidates, budget, specialize, recordReads, decisions, scc, ordered.settled.asSlice(), callSiteCounts.asSlice(), addrTaken.asSlice(), rare.asSlice(), rare.asSlice()[0..0])
-}
-
-// Inlines in every group of `scc`, or in those that `wanted` names when it is not empty.
-fn inlineGroups(
-  a: AllocRef,
-  index: &[usize],
-  candidates: &mut Vec<InlineCandidate>,
-  budget: InlineBudget,
-  specialize: bool,
-  recordReads: bool,
-  decisions: Vec<InlinerDecisions>,
-  scc: &SccGraph,
-  settled: &[bool],
-  callSiteCounts: &[usize],
-  addrTaken: &[bool],
-  rare: &[bool],
-  wanted: &[bool],
-) -> Result<InlineModuleResult, AllocError> {
-  const n = candidates.len()
-  var noExitTests = try Vec<bool>.zeroed(a, n)
-  var totalInlined: usize = 0
-  var changed = try Vec<bool>.zeroed(a, n)
-  var inlined = try Vec<usize>.zeroed(a, n)
-  var c: usize = 0
-  while (c < scc.sccCount) {
-    const mStart = scc.sccStart.asSlice()[c]
-    const mEnd = scc.sccStart.asSlice()[c + 1]
-    const isCyclic = scc.sccCyclic.asSlice()[c]
-    if (wanted.len != 0 && !wanted[scc.sccMembers.asSlice()[mStart]]) {
-      c++
-      continue
-    }
-
-    // For a cyclic SCC, snapshot pre-inlining copies of all SCC members so intra-SCC inlining
-    // reads pre-inlining SSA and pre-inlining digests (§4.4).
-    var sccSnapshots = Vec<SsaFunction>.new(a)
-    var sccTrapSnapshots = Vec<TrapOriginTable>.new(a)
-    if (isCyclic) {
-      const candSlice = candidates.asSlice()
-      var m = mStart
-      while (m < mEnd) {
-        const memberIdx = scc.sccMembers.asSlice()[m]
-        _ = try sccSnapshots.push(try cloneSsaFunction(a, &candSlice[memberIdx].function))
-        _ = try sccTrapSnapshots.push(try candSlice[memberIdx].trapOrigins.clone(a))
-        m = m + 1
-      }
-    }
-
-    var m = mStart
-    while (m < mEnd) {
-      const callerIdx = scc.sccMembers.asSlice()[m]
-      var addedStackBytes: u64 = 0
-      const wrapper = specialize && !isCyclic && candidates.asSlice()[callerIdx].function.heldCount() <= 8
-      const localState = specialize && !isCyclic && hasLocalStateChain(&candidates.asSlice()[callerIdx].function)
-      const initialSize = candidates.asSlice()[callerIdx].function.heldCount()
-      const nativeSpeed = specialize && budget.smallCalleeInstructions > 0 && candidates.asSlice()[callerIdx].function.addressBits == 64
-      const dispatch = nativeSpeed && !isCyclic && initialSize <= budget.smallCalleeInstructions * 2
-      var pointerSplit = false
-      var modeTrials: usize = 0
-      var stateSpliced = false
-      var exitTestSites: usize = 0
-      var inlinedHere: usize = 0
-      // Whether a call through an address is one by name now, and a hash of what became of them.
-      var named = false
-      var throughAddress: u64 = 0
-      var depth: usize = 0
-
-      // Build CFG facts only for a local call that reaches the cost model.
-      // Retain both sets until a splice changes the control flow.
-      var coldBlocks = Vec<bool>.new(a)
-      var loopBlocks = Vec<bool>.new(a)
-      const isRare = rare.len != 0 && rare[callerIdx]
-      // What `usedByLoops` found, only where that matters.
-      var loopValues = Vec<bool>.new(a)
-      var needGraph = true
-      // Whether blocks spliced in this round have flags of their own.
-      var mixed = false
-      while (depth < budget.maxDepth) {
-        if (mixed || isRare) {
-          needGraph = true
-          mixed = false
-        }
-        // A newly inlined wrapper can leave constant modes behind a
-        // select or a branch. Expose them before charging the next call.
-        if (dispatch && depth == 1 && candidates.asSlice()[callerIdx].trapOrigins.entries.len() == 0
-          && candidates.asSlice()[callerIdx].function.heldCount() <= budget.smallCalleeInstructions * 2
-          && callsLargeDispatcher(&candidates.asSlice()[callerIdx].function, index, candidates.asSlice())) {
-          var caller = &mut candidates.asMutSlice()[callerIdx].function
-          var graph = try SsaGraph.of(a, caller)
-          _ = try ssa_value_numbering.number(caller, &graph)
-          _ = try ssa_control_flow.simplify(caller)
-          needGraph = true
-        }
-        // Collect all non-removed direct call instructions in current caller. A call through what
-        // turned out to be the address of a finished function is one of them.
-        var callInsts = Vec<usize>.new(a)
-        {
-          const callerRef = &candidates.asSlice()[callerIdx].function
-          const bc = callerRef.blockCount()
-          var b: usize = 0
-          while (b < bc) {
-            const insts = callerRef.block(b).instructions.asSlice()
-            var ii: usize = 0
-            while (ii < insts.len) {
-              match callerRef.instructionRef(insts[ii]).operation {
-                Operation.Call { .. } => { _ = try callInsts.push(insts[ii]) },
-                Operation.CallIndirect { .. } => {
-                  const symbol = callerRef.knownCallee(insts[ii])
-                  if (symbol != NO_INDEX) {
-                    const target = callerRef.symbolName(symbol)
-                    const calleeIdx = findCandidateBySymbol(index, candidates.asSlice(), target)
-                    if (calleeIdx != NO_INDEX) {
-                      const becomes = settled[calleeIdx] && scc.sccOf.asSlice()[calleeIdx] < c
-                      && candidates.asSlice()[calleeIdx].hint != InlineHint.Never
-                      && matchesDefinition(callerRef, insts[ii], &candidates.asSlice()[calleeIdx].function)
-                      if (becomes) { _ = try callInsts.push(insts[ii]) }
-                      throughAddress = hashBytes(throughAddress * 2 + (becomes ? 1u64 : 0u64) + 1, target)
-                    }
-                  }
-                },
-                _ => {},
-              }
-              ii = ii + 1
-            }
-            b = b + 1
-          }
-        }
-        for (var i: usize = 0; throughAddress != 0 && i < callInsts.len(); i++) {
-          var caller = &mut candidates.asMutSlice()[callerIdx].function
-          const symbol = caller.knownCallee(callInsts.asSlice()[i])
-          if (symbol == NO_INDEX) { continue }
-          caller.callByName(callInsts.asSlice()[i], symbol)
-          named = true
-        }
-
-        var splicedInRound = false
-        const callSlice = callInsts.asSlice()
-        var ci: usize = 0
-        while (ci < callSlice.len) {
-          const instId = callSlice[ci]
-          const call = candidates.asSlice()[callerIdx].function.instructionRef(instId)
-          if (call.removed) {
-            ci = ci + 1
-            continue
-          }
-          const callBlk = call.block
-          var symIdx = NO_INDEX
-          if let Operation.Call { symbol, .. } = call.operation {
-            symIdx = symbol
-          }
-          if (symIdx == NO_INDEX) {
-            ci = ci + 1
-            continue
-          }
-          const name = candidates.asSlice()[callerIdx].function.symbolName(symIdx)
-          const calleeIdx = findCandidateBySymbol(index, candidates.asSlice(), name)
-          // Only a recorded decision needs the symbol after splicing the call.
-          var calleeName = recordReads ? try ByteBuf.fromSlice(a, name) : ByteBuf.new(a)
-          if (calleeIdx == NO_INDEX) {
-            if (recordReads) {
-              var decSlice = decisions.asMutSlice()
-              _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), false, false, DeclineReason.NoDefinition, 0, false)
-            }
-            ci = ci + 1
-            continue
-          }
-
-          const sameScc = scc.sccOf.asSlice()[calleeIdx] == c
-          var calleeDigest = 0u64
-          if (recordReads) {
-            const decision = &decisions.asSlice()[calleeIdx]
-            calleeDigest = sameScc ? decision.preDigest : decision.postDigest
-          }
-          const calleeHint = candidates.asSlice()[calleeIdx].hint
-
-          // Do not self-inline directly into self; intra-SCC non-self calls allowed once (depth == 0)
-          // from pre-inlining snapshot, and calls to recursive callees (`calleeInCycle`) from an
-          // external caller are capped at `depth == 0` (at most 1 level) to prevent exponential 2^D
-          // tree-recursion blowup and spill frames.
-          const calleeInCycle = scc.sccCyclic.asSlice()[scc.sccOf.asSlice()[calleeIdx]]
-          if (calleeIdx == callerIdx || ((sameScc || calleeInCycle) && depth > 0)) {
-            if (recordReads) {
-              var decSlice = decisions.asMutSlice()
-              _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, DeclineReason.RecursiveCap, calleeDigest, sameScc)
-            }
-            ci = ci + 1
-            continue
-          }
-
-          var snapPos = NO_INDEX
-          if (sameScc) {
-            var sm = mStart
-            while (sm < mEnd) {
-              if (scc.sccMembers.asSlice()[sm] == calleeIdx) {
-                snapPos = sm - mStart
-                break
-              }
-              sm = sm + 1
-            }
-          }
-
-          // checkSafety rejects Never before inspecting the call site.
-          if (needGraph && calleeHint != InlineHint.Never) {
-            const caller = &candidates.asSlice()[callerIdx].function
-            var graph = try SsaGraph.withoutChildren(a, caller)
-            coldBlocks = try computeColdBlocks(a, caller, &graph)
-            loopBlocks = try computeLoopBlocks(a, caller, &graph, budget.anyCycle)
-            if (isRare) { loopValues = try usedByLoops(a, caller, &graph, loopBlocks.asSlice()) }
-            needGraph = false
-          }
-          var evalRes = evaluateModuleCallSite(
-            candidates.asSlice(),
-            sccSnapshots.asSlice(),
-            addrTaken,
-            callSiteCounts,
-            coldBlocks.asSlice(),
-            loopBlocks.asSlice(),
-            callerIdx,
-            calleeIdx,
-            instId,
-            callBlk,
-            sameScc,
-            snapPos,
-            calleeHint,
-            addedStackBytes,
-            &budget,
-            nativeSpeed,
-            wrapper && !calleeInCycle && depth < 2 && inlinedHere < 2,
-            localState && !calleeInCycle && depth < 2 && inlinedHere < 6,
-            isCyclic
-          )
-          if (isRare && calleeHint != InlineHint.Always && evalRes.reason == DeclineReason.Inlined
-            && try onlySavesCall(a, &candidates.asSlice()[callerIdx].function, &candidates.asSlice()[calleeIdx].function, loopBlocks.asSlice(), loopValues.asSlice(), instId)) {
-            evalRes = ModuleCallEval { .reason = DeclineReason.ColdBlock, .slotBytes = 0 }
-          }
-          // A single state transition at the original call depth may
-          // exceed the normal LLVM speed budget in a large dispatcher.
-          // Keep the full safety checks, stack limit and relative growth cap.
-          if (evalRes.reason == DeclineReason.CallerSizeCap && budget.loopStateThreshold > 0 && !stateSpliced
-            && depth == 0 && !sameScc && !calleeInCycle && !addrTaken[calleeIdx]
-            && candidates.asSlice()[calleeIdx].internal && callSiteCounts[calleeIdx] <= 4) {
-            const callee = &candidates.asSlice()[calleeIdx].function
-            const caller = &candidates.asSlice()[callerIdx].function
-            if (caller.addressBits == 64 && initialSize <= budget.maxCallerInstructions * 2
-              && callee.result.isUnit() && callee.block(0).exit == BlockExit.Switch
-              && callee.heldCount() <= initialSize / 3
-              && caller.heldCount() + callee.heldCount() <= initialSize + initialSize / 3
-              && ci > 0 && sharedStateUpdate(caller, callSlice[ci - 1], instId)
-              && estimateCalleeCost(callee) <= budget.alwaysThreshold * 3
-              && !calleeUsesDynamicSlot(callee)
-              && addedStackBytes + calleeStackBytes(callee) <= budget.maxStackGrowthBytes) {
-              stateSpliced = true
-              evalRes = ModuleCallEval { .reason = DeclineReason.Inlined, .slotBytes = calleeStackBytes(callee) }
-            }
-          }
-          // Only retry cost rejections after all ordinary safety checks.
-          // Charge the full stack footprint even for a small callee.
-          if (evalRes.reason == DeclineReason.CostExceeded && budget.smallCalleeInstructions > 0
-            && depth == 0 && !sameScc && !calleeInCycle && !addrTaken[calleeIdx]
-            && callSiteCounts[calleeIdx] == 1) {
-            const callee = &candidates.asSlice()[calleeIdx].function
-            const caller = &candidates.asSlice()[callerIdx].function
-            if (caller.addressBits == 64 && callee.result.isFloat()
-              && callee.heldCount() <= budget.smallCalleeInstructions * 2
-              && caller.heldCount() + callee.heldCount() <= budget.maxCallerInstructions
-              && estimateCalleeCost(callee) <= budget.alwaysThreshold
-              && addedStackBytes + calleeStackBytes(callee) <= budget.maxStackGrowthBytes
-              && try aggregateScalarCall(a, callee)) {
-              evalRes = ModuleCallEval { .reason = DeclineReason.Inlined, .slotBytes = calleeStackBytes(callee) }
-            }
-          }
-          const retry = (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
-          && dispatch && calleeHint == InlineHint.Always && !calleeInCycle && depth < 2 && modeTrials < 4
-            && candidates.asSlice()[calleeIdx].internal
-            && candidates.asSlice()[calleeIdx].trapOrigins.entries.len() == 0
-            && canSpecializeModes(&candidates.asSlice()[callerIdx].function, instId,
-            &candidates.asSlice()[calleeIdx].function, &budget, initialSize)
-          // Never copy a recursive body or inspect the current SCC.
-          // After the ordinary safety and cost checks, one short guard
-          // can share the single state-update allowance. The original
-          // call stays on the slow edge with its full ABI.
-          var guard = false
-          if (!retry && !stateSpliced && depth == 0
-            && !sameScc && calleeInCycle && budget.loopStateThreshold > 0 && !addrTaken[calleeIdx]
-            && (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
-            && candidates.asSlice()[callerIdx].function.operandsOf(instId).len == 1) {
-            if (candidates.asSlice()[callerIdx].function.heldCount() + 6 <= budget.maxCallerInstructions) {
-              guard = try inlineFieldGuard(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins)
-            }
-          }
-          // A private leaf can use the same allowance for an early zero
-          // return. CostExceeded follows signature, feature and stack checks.
-          if (!retry && !guard && !stateSpliced && depth == 0 && !sameScc && !calleeInCycle
-            && budget.smallCalleeInstructions > 0 && !addrTaken[calleeIdx]
-            && candidates.asSlice()[calleeIdx].internal && evalRes.reason == DeclineReason.CostExceeded
-            && candidates.asSlice()[callerIdx].function.operandsOf(instId).len == 2
-            && candidates.asSlice()[callerIdx].function.heldCount() + 8 <= budget.maxCallerInstructions) {
-            guard = try inlineFieldGuard(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins)
-          }
-          var exitTests = false
-          if (!retry && !guard && budget.exitTests && depth == 0 && exitTestSites < 8
-            && (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
-            && candidates.asSlice()[callerIdx].function.heldCount() + EXIT_INSTRUCTIONS + 4 <= budget.maxCallerInstructions) {
-            exitTests = try inlineExitTests(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins, noExitTests.asMutSlice())
-            if (exitTests) { exitTestSites++ }
-          }
-          if (!retry && !guard && !exitTests && evalRes.reason != DeclineReason.Inlined) {
-            if (nativeSpeed && depth == 0 && !pointerSplit && !sameScc && !calleeInCycle
-              && evalRes.reason == DeclineReason.CostExceeded && candidates.asSlice()[calleeIdx].internal
-              && !addrTaken[calleeIdx] && callBlk < loopBlocks.len() && loopBlocks.asSlice()[callBlk]
-              && addedStackBytes + 8 <= budget.maxStackGrowthBytes && initialSize <= budget.maxCallerInstructions
-              && hasSlotAddressOperand(&candidates.asSlice()[callerIdx].function, instId)) {
-              const arg = borrowedPointer(&candidates.asSlice()[callerIdx].function, &candidates.asSlice()[calleeIdx].function, instId)
-              if (arg != NO_INDEX) {
-                pointerSplit = try splitPointer(&mut candidates.asMutSlice()[callerIdx].function, instId, arg)
-                if (pointerSplit) { addedStackBytes += 8 }
-              }
-            }
-            if (recordReads) {
-              var decSlice = decisions.asMutSlice()
-              _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, evalRes.reason, calleeDigest, sameScc)
-            }
-            ci = ci + 1
-            continue
-          }
-
-          var slotBytes = evalRes.slotBytes
-          var spliced = false
-          if (exitTests) {
-            slotBytes = 0
-            spliced = true
-          } else if (guard) {
-            slotBytes = 0
-            spliced = true
-            stateSpliced = true
-          } else if (retry) {
-            // Retry specializes a nonrecursive callee. Only this path
-            // rewrites its SSA before deciding whether to inline.
-            var calleeCopy = try cloneSsaFunction(a, &candidates.asSlice()[calleeIdx].function)
-            modeTrials++
-            const caller = &candidates.asSlice()[callerIdx].function
-            const before = calleeCopy.heldCount()
-            _ = try specializeModes(a, caller, instId, &mut calleeCopy)
-            const after = calleeCopy.heldCount()
-            slotBytes = calleeStackBytes(&calleeCopy)
-            // Require a substantial reduction and charge the surviving
-            // instructions against the ordinary caller and stack limits.
-            if (after * 4 > before * 3 || after + caller.heldCount() > budget.maxCallerInstructions
-              || estimateCalleeCost(&calleeCopy) > budget.alwaysThreshold * 3
-              || addedStackBytes + slotBytes > budget.maxStackGrowthBytes) {
-              if (recordReads) {
-                var decSlice = decisions.asMutSlice()
-                _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, evalRes.reason, calleeDigest, sameScc)
-              }
-              ci++
-              continue
-            }
-            var traps = try candidates.asSlice()[calleeIdx].trapOrigins.clone(a)
-            var dest = &mut candidates.asMutSlice()[callerIdx]
-            spliced = try inlineSingleCall(a, &mut dest.function, &mut dest.trapOrigins,
-              instId, &calleeCopy, &traps, budget.recordTrapOrigins)
-          } else if (sameScc && snapPos != NO_INDEX) {
-            var dest = &mut candidates.asMutSlice()[callerIdx]
-            spliced = try inlineSingleCall(a, &mut dest.function, &mut dest.trapOrigins,
-              instId, &sccSnapshots.asSlice()[snapPos], &sccTrapSnapshots.asSlice()[snapPos], budget.recordTrapOrigins)
-          } else {
-            spliced = try spliceDistinct(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins)
-          }
-          if (spliced) {
-            addedStackBytes = addedStackBytes + slotBytes
-            inlinedHere = inlinedHere + 1
-            totalInlined = totalInlined + 1
-            splicedInRound = true
-            if (recordReads) {
-              var decSlice = decisions.asMutSlice()
-              _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, true, DeclineReason.Inlined, calleeDigest, sameScc)
-            }
-            // A returning DAG splits the call site into its prefix,
-            // the copied blocks and a shared continuation. Specialization
-            // and recursion can splice a different body. Any body that
-            // returns leaves the flags of this round's other calls as they
-            // were, unless its loop makes a cold call site warm.
-            const callee = &candidates.asSlice()[calleeIdx].function
-            const added = callee.blockCount() + 1
-            const uniform = returnsThroughContinuation(callee)
-            if (!retry && !guard && !sameScc && !exitTests
-              && (uniform || (callBlk < coldBlocks.len() && !coldBlocks.asSlice()[callBlk] && try reachesReturn(a, callee)))
-              && candidates.asSlice()[callerIdx].function.blockCount() == coldBlocks.len() + added) {
-              const cold = coldBlocks.asSlice()[callBlk]
-              const loop = loopBlocks.asSlice()[callBlk]
-              try coldBlocks.pushRepeated(cold, added)
-              try loopBlocks.pushRepeated(loop, added)
-              if (!uniform) { mixed = true }
-            } else {
-              needGraph = true
-            }
-          }
-          ci = ci + 1
-        }
-        if (!splicedInRound) {
-          break
-        }
-        depth = depth + 1
-      }
-
-      changed.asMutSlice()[callerIdx] = inlinedHere != 0 || pointerSplit || named
-      inlined.asMutSlice()[callerIdx] = inlinedHere
-      if (recordReads) {
-        const postD = !changed.asSlice()[callerIdx] ? decisions.asSlice()[callerIdx].preDigest
-          : computeSsaDigest(&candidates.asSlice()[callerIdx].function)
-        var decSlice = decisions.asMutSlice()
-        decSlice[callerIdx].postDigest = postD
-        decSlice[callerIdx].inlinedCallCount = inlinedHere
-        // The order of the functions decides on such calls, so an edit elsewhere can change them.
-        if (throughAddress != 0) { decSlice[callerIdx].constArgHash = decSlice[callerIdx].constArgHash * 31 + throughAddress }
-      }
-      m = m + 1
-    }
-    c = c + 1
+  const facts: InlineFacts = {
+    .index = index, .budget = budget, .specialize = specialize, .scc = scc, .settled = ordered.settled.asSlice(), .sites = callSiteCounts.asSlice(),
+    .taken = addrTaken.asSlice(), .rare = rare.asSlice(),
   }
-
-  var result: InlineModuleResult = {
-    .decisions = decisions,
-    .changed = changed,
-    .inlined = inlined,
-    .totalInlined = totalInlined,
-    .sccCount = scc.sccCount,
+  var noExitTests = try Vec<bool>.zeroed(a, n)
+  var result = try nothingInlined(a, n, decisions, scc.sccCount)
+  for (var c: usize = 0; c < scc.sccCount; c++) {
+    result.totalInlined += try inlineGroup(a, &facts, candidates, c, recordReads, &mut noExitTests, &mut result)
   }
   return .Ok(result)
 }
 
-/// Inlines in the functions that `wanted` names, as `inlineForBuild` does with all functions. It has
-/// to name their callees too, and the settled functions whose addresses they take, except for those
-/// that are never inlined. The others need no more than their name and that hint. The constants that
-/// private functions always get as arguments have to be in place (`constantArguments`).
+fn inlineGroup(
+  a: AllocRef,
+  facts: &InlineFacts,
+  candidates: &mut Vec<InlineCandidate>,
+  c: usize,
+  recordReads: bool,
+  noExitTests: &mut Vec<bool>,
+  result: &mut InlineModuleResult,
+) -> Result<usize, AllocError> {
+  const index = facts.index
+  const budget = facts.budget
+  const specialize = facts.specialize
+  const scc = facts.scc
+  const settled = facts.settled
+  const callSiteCounts = facts.sites
+  const addrTaken = facts.taken
+  const rare = facts.rare
+  const mStart = scc.sccStart.asSlice()[c]
+  const mEnd = scc.sccStart.asSlice()[c + 1]
+  const isCyclic = scc.sccCyclic.asSlice()[c]
+  var totalInlined: usize = 0
+
+  // For a cyclic SCC, snapshot pre-inlining copies of all SCC members so intra-SCC inlining
+  // reads pre-inlining SSA and pre-inlining digests (§4.4).
+  var sccSnapshots = Vec<SsaFunction>.new(a)
+  var sccTrapSnapshots = Vec<TrapOriginTable>.new(a)
+  if (isCyclic) {
+    const candSlice = candidates.asSlice()
+    var m = mStart
+    while (m < mEnd) {
+      const memberIdx = scc.sccMembers.asSlice()[m]
+      _ = try sccSnapshots.push(try cloneSsaFunction(a, &candSlice[memberIdx].function))
+      _ = try sccTrapSnapshots.push(try candSlice[memberIdx].trapOrigins.clone(a))
+      m = m + 1
+    }
+  }
+
+  var m = mStart
+  while (m < mEnd) {
+    const callerIdx = scc.sccMembers.asSlice()[m]
+    var addedStackBytes: u64 = 0
+    const wrapper = specialize && !isCyclic && candidates.asSlice()[callerIdx].function.heldCount() <= 8
+    const localState = specialize && !isCyclic && hasLocalStateChain(&candidates.asSlice()[callerIdx].function)
+    const initialSize = candidates.asSlice()[callerIdx].function.heldCount()
+    const nativeSpeed = specialize && budget.smallCalleeInstructions > 0 && candidates.asSlice()[callerIdx].function.addressBits == 64
+    const dispatch = nativeSpeed && !isCyclic && initialSize <= budget.smallCalleeInstructions * 2
+    var pointerSplit = false
+    var modeTrials: usize = 0
+    var stateSpliced = false
+    var exitTestSites: usize = 0
+    var inlinedHere: usize = 0
+    // Whether a call through an address is one by name now, and a hash of what became of them.
+    var named = false
+    var throughAddress: u64 = 0
+    var depth: usize = 0
+
+    // Build CFG facts only for a local call that reaches the cost model.
+    // Retain both sets until a splice changes the control flow.
+    var coldBlocks = Vec<bool>.new(a)
+    var loopBlocks = Vec<bool>.new(a)
+    // Only for a caller that gets large.
+    var loopSizes: LoopSizes = { .headers = Vec<usize>.new(a), .sizes = Vec<usize>.new(a) }
+    var loopSlots = Vec<bool>.new(a)
+    const isRare = rare.len != 0 && rare[callerIdx]
+    // What `usedByLoops` found, only where that matters.
+    var loopValues = Vec<bool>.new(a)
+    var needGraph = true
+    // Whether blocks spliced in this round have flags of their own.
+    var mixed = false
+    while (depth < budget.maxDepth) {
+      if (mixed || isRare) {
+        needGraph = true
+        mixed = false
+      }
+      // A newly inlined wrapper can leave constant modes behind a
+      // select or a branch. Expose them before charging the next call.
+      if (dispatch && depth == 1 && candidates.asSlice()[callerIdx].trapOrigins.entries.len() == 0
+        && candidates.asSlice()[callerIdx].function.heldCount() <= budget.smallCalleeInstructions * 2
+        && callsLargeDispatcher(&candidates.asSlice()[callerIdx].function, index, candidates.asSlice())) {
+        var caller = &mut candidates.asMutSlice()[callerIdx].function
+        var graph = try SsaGraph.of(a, caller)
+        _ = try ssa_value_numbering.number(caller, &graph)
+        _ = try ssa_control_flow.simplify(caller)
+        needGraph = true
+      }
+      // Collect all non-removed direct call instructions in current caller. A call through what
+      // turned out to be the address of a finished function is one of them.
+      var callInsts = Vec<usize>.new(a)
+      {
+        const callerRef = &candidates.asSlice()[callerIdx].function
+        const bc = callerRef.blockCount()
+        var b: usize = 0
+        while (b < bc) {
+          const insts = callerRef.block(b).instructions.asSlice()
+          var ii: usize = 0
+          while (ii < insts.len) {
+            match callerRef.instructionRef(insts[ii]).operation {
+              Operation.Call { .. } => { _ = try callInsts.push(insts[ii]) },
+              Operation.CallIndirect { .. } => {
+                const symbol = callerRef.knownCallee(insts[ii])
+                if (symbol != NO_INDEX) {
+                  const target = callerRef.symbolName(symbol)
+                  const calleeIdx = index.find(target)
+                  if (calleeIdx != NO_INDEX) {
+                    const becomes = settled[calleeIdx] && scc.sccOf.asSlice()[calleeIdx] < c
+                    && candidates.asSlice()[calleeIdx].hint != InlineHint.Never
+                    && matchesDefinition(callerRef, insts[ii], &candidates.asSlice()[calleeIdx].function)
+                    if (becomes) { _ = try callInsts.push(insts[ii]) }
+                    throughAddress = hashBytes(throughAddress * 2 + (becomes ? 1u64 : 0u64) + 1, target)
+                  }
+                }
+              },
+              _ => {},
+            }
+            ii = ii + 1
+          }
+          b = b + 1
+        }
+      }
+      for (var i: usize = 0; throughAddress != 0 && i < callInsts.len(); i++) {
+        var caller = &mut candidates.asMutSlice()[callerIdx].function
+        const symbol = caller.knownCallee(callInsts.asSlice()[i])
+        if (symbol == NO_INDEX) { continue }
+        caller.callByName(callInsts.asSlice()[i], symbol)
+        named = true
+      }
+
+      var splicedInRound = false
+      const callSlice = callInsts.asSlice()
+      var ci: usize = 0
+      while (ci < callSlice.len) {
+        const instId = callSlice[ci]
+        const call = candidates.asSlice()[callerIdx].function.instructionRef(instId)
+        if (call.removed) {
+          ci = ci + 1
+          continue
+        }
+        const callBlk = call.block
+        var symIdx = NO_INDEX
+        if let Operation.Call { symbol, .. } = call.operation {
+          symIdx = symbol
+        }
+        if (symIdx == NO_INDEX) {
+          ci = ci + 1
+          continue
+        }
+        const name = candidates.asSlice()[callerIdx].function.symbolName(symIdx)
+        const calleeIdx = index.find(name)
+        // Only a recorded decision needs the symbol after splicing the call.
+        var calleeName = recordReads ? try ByteBuf.fromSlice(a, name) : ByteBuf.new(a)
+        if (calleeIdx == NO_INDEX) {
+          if (recordReads) {
+            var decSlice = result.decisions.asMutSlice()
+            _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), false, false, DeclineReason.NoDefinition, 0, false)
+          }
+          ci = ci + 1
+          continue
+        }
+
+        const sameScc = scc.sccOf.asSlice()[calleeIdx] == c
+        var calleeDigest = 0u64
+        if (recordReads) {
+          const decision = &result.decisions.asSlice()[calleeIdx]
+          calleeDigest = sameScc ? decision.preDigest : decision.postDigest
+        }
+        const calleeHint = candidates.asSlice()[calleeIdx].hint
+
+        // Do not self-inline directly into self; intra-SCC non-self calls allowed once (depth == 0)
+        // from pre-inlining snapshot, and calls to recursive callees (`calleeInCycle`) from an
+        // external caller are capped at `depth == 0` (at most 1 level) to prevent exponential 2^D
+        // tree-recursion blowup and spill frames.
+        const calleeInCycle = scc.sccCyclic.asSlice()[scc.sccOf.asSlice()[calleeIdx]]
+        if (calleeIdx == callerIdx || ((sameScc || calleeInCycle) && depth > 0)) {
+          if (recordReads) {
+            var decSlice = result.decisions.asMutSlice()
+            _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, DeclineReason.RecursiveCap, calleeDigest, sameScc)
+          }
+          ci = ci + 1
+          continue
+        }
+
+        var snapPos = NO_INDEX
+        if (sameScc) {
+          var sm = mStart
+          while (sm < mEnd) {
+            if (scc.sccMembers.asSlice()[sm] == calleeIdx) {
+              snapPos = sm - mStart
+              break
+            }
+            sm = sm + 1
+          }
+        }
+
+        // checkSafety rejects Never before inspecting the call site.
+        if (needGraph && calleeHint != InlineHint.Never) {
+          const caller = &candidates.asSlice()[callerIdx].function
+          var graph = try SsaGraph.withoutChildren(a, caller)
+          coldBlocks = try computeColdBlocks(a, caller, &graph)
+          loopBlocks = try computeLoopBlocks(a, caller, &graph, budget.anyCycle)
+          if (isRare) { loopValues = try usedByLoops(a, caller, &graph, loopBlocks.asSlice()) }
+          loopSlots.clear()
+          needGraph = false
+        }
+        var notWorth = false
+        {
+          const caller = &candidates.asSlice()[callerIdx].function
+          const body = snapPos != NO_INDEX ? sccSnapshots.at(snapPos) : &candidates.asSlice()[calleeIdx].function
+          const isInLoop = callBlk < loopBlocks.len() && loopBlocks.asSlice()[callBlk]
+          const once = isRare && callBlk < loopBlocks.len() && !isInLoop
+          const isEverywhere = budget.largeCaller != 0 && !isInLoop && body.heldCount() > TINY_ONCE
+            && callSiteCounts[calleeIdx] * body.heldCount() > MOST_COPIED && caller.heldCount() + body.heldCount() > SHORT_LOOP
+          if (calleeHint != InlineHint.Never && calleeHint != InlineHint.Always && (isEverywhere || passesLimit(&budget, caller, body, initialSize, once))) {
+            if (loopSizes.headers.len() != caller.blockCount()) { loopSizes = try LoopSizes.of(a, caller) }
+            notWorth = isEverywhere || !loopSizes.isShort(callBlk, body.heldCount())
+            // A local whose address one call takes stays in memory in all the loops.
+            if (notWorth && body.heldCount() <= TINY_CALLEE && passesSlot(caller, instId)) {
+              if (loopSlots.isEmpty()) {
+                var graph = try SsaGraph.withoutChildren(a, caller)
+                const used = try usedByLoops(a, caller, &graph, loopBlocks.asSlice())
+                loopSlots = try slotsOf(a, caller, used.asSlice())
+              }
+              notWorth = !passesOneOf(caller, instId, loopSlots.asSlice())
+            }
+          }
+        }
+        var evalRes = evaluateModuleCallSite(
+          candidates.asSlice(),
+          sccSnapshots.asSlice(),
+          addrTaken,
+          callSiteCounts,
+          coldBlocks.asSlice(),
+          loopBlocks.asSlice(),
+          callerIdx,
+          calleeIdx,
+          instId,
+          callBlk,
+          sameScc,
+          snapPos,
+          calleeHint,
+          addedStackBytes,
+          &budget,
+          nativeSpeed,
+          wrapper && !calleeInCycle && depth < 2 && inlinedHere < 2,
+          localState && !calleeInCycle && depth < 2 && inlinedHere < 6,
+          isCyclic,
+          initialSize,
+          notWorth
+        )
+        if (isRare && calleeHint != InlineHint.Always && evalRes.reason == DeclineReason.Inlined
+          && try onlySavesCall(a, &candidates.asSlice()[callerIdx].function, &candidates.asSlice()[calleeIdx].function, loopBlocks.asSlice(), loopValues.asSlice(), instId)) {
+          evalRes = ModuleCallEval { .reason = DeclineReason.ColdBlock, .slotBytes = 0 }
+        }
+        // A single state transition at the original call depth may
+        // exceed the normal LLVM speed budget in a large dispatcher.
+        // Keep the full safety checks, stack limit and relative growth cap.
+        if (evalRes.reason == DeclineReason.CallerSizeCap && budget.loopStateThreshold > 0 && !stateSpliced
+          && depth == 0 && !sameScc && !calleeInCycle && !addrTaken[calleeIdx]
+          && candidates.asSlice()[calleeIdx].internal && callSiteCounts[calleeIdx] <= 4) {
+          const callee = &candidates.asSlice()[calleeIdx].function
+          const caller = &candidates.asSlice()[callerIdx].function
+          if (caller.addressBits == 64 && initialSize <= budget.maxCallerInstructions * 2
+            && callee.result.isUnit() && callee.block(0).exit == BlockExit.Switch
+            && callee.heldCount() <= initialSize / 3
+            && caller.heldCount() + callee.heldCount() <= initialSize + initialSize / 3
+            && ci > 0 && sharedStateUpdate(caller, callSlice[ci - 1], instId)
+            && estimateCalleeCost(callee) <= budget.alwaysThreshold * 3
+            && !calleeUsesDynamicSlot(callee)
+            && addedStackBytes + calleeStackBytes(callee) <= budget.maxStackGrowthBytes) {
+            stateSpliced = true
+            evalRes = ModuleCallEval { .reason = DeclineReason.Inlined, .slotBytes = calleeStackBytes(callee) }
+          }
+        }
+        // Only retry cost rejections after all ordinary safety checks.
+        // Charge the full stack footprint even for a small callee.
+        if (evalRes.reason == DeclineReason.CostExceeded && budget.smallCalleeInstructions > 0
+          && depth == 0 && !sameScc && !calleeInCycle && !addrTaken[calleeIdx]
+          && callSiteCounts[calleeIdx] == 1) {
+          const callee = &candidates.asSlice()[calleeIdx].function
+          const caller = &candidates.asSlice()[callerIdx].function
+          if (caller.addressBits == 64 && callee.result.isFloat()
+            && callee.heldCount() <= budget.smallCalleeInstructions * 2
+            && caller.heldCount() + callee.heldCount() <= budget.maxCallerInstructions
+            && estimateCalleeCost(callee) <= budget.alwaysThreshold
+            && addedStackBytes + calleeStackBytes(callee) <= budget.maxStackGrowthBytes
+            && try aggregateScalarCall(a, callee)) {
+            evalRes = ModuleCallEval { .reason = DeclineReason.Inlined, .slotBytes = calleeStackBytes(callee) }
+          }
+        }
+        const retry = (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
+        && dispatch && calleeHint == InlineHint.Always && !calleeInCycle && depth < 2 && modeTrials < 4
+          && candidates.asSlice()[calleeIdx].internal
+          && candidates.asSlice()[calleeIdx].trapOrigins.entries.len() == 0
+          && canSpecializeModes(&candidates.asSlice()[callerIdx].function, instId,
+          &candidates.asSlice()[calleeIdx].function, &budget, initialSize)
+        // Never copy a recursive body or inspect the current SCC.
+        // After the ordinary safety and cost checks, one short guard
+        // can share the single state-update allowance. The original
+        // call stays on the slow edge with its full ABI.
+        var guard = false
+        if (!retry && !stateSpliced && depth == 0
+          && !sameScc && calleeInCycle && budget.loopStateThreshold > 0 && !addrTaken[calleeIdx]
+          && (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
+          && candidates.asSlice()[callerIdx].function.operandsOf(instId).len == 1) {
+          if (candidates.asSlice()[callerIdx].function.heldCount() + 6 <= budget.maxCallerInstructions) {
+            guard = try inlineFieldGuard(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins)
+          }
+        }
+        // A private leaf can use the same allowance for an early zero
+        // return. CostExceeded follows signature, feature and stack checks.
+        if (!retry && !guard && !stateSpliced && depth == 0 && !sameScc && !calleeInCycle
+          && budget.smallCalleeInstructions > 0 && !addrTaken[calleeIdx]
+          && candidates.asSlice()[calleeIdx].internal && evalRes.reason == DeclineReason.CostExceeded
+          && candidates.asSlice()[callerIdx].function.operandsOf(instId).len == 2
+          && candidates.asSlice()[callerIdx].function.heldCount() + 8 <= budget.maxCallerInstructions) {
+          guard = try inlineFieldGuard(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins)
+        }
+        var exitTests = false
+        if (!retry && !guard && budget.exitTests && depth == 0 && exitTestSites < 8
+          && (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
+          && candidates.asSlice()[callerIdx].function.heldCount() + EXIT_INSTRUCTIONS + 4 <= budget.maxCallerInstructions) {
+          exitTests = try inlineExitTests(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins, noExitTests.asMutSlice())
+          if (exitTests) { exitTestSites++ }
+        }
+        if (!retry && !guard && !exitTests && evalRes.reason != DeclineReason.Inlined) {
+          if (nativeSpeed && depth == 0 && !pointerSplit && !sameScc && !calleeInCycle
+            && evalRes.reason == DeclineReason.CostExceeded && candidates.asSlice()[calleeIdx].internal
+            && !addrTaken[calleeIdx] && callBlk < loopBlocks.len() && loopBlocks.asSlice()[callBlk]
+            && addedStackBytes + 8 <= budget.maxStackGrowthBytes && initialSize <= budget.maxCallerInstructions
+            && hasSlotAddressOperand(&candidates.asSlice()[callerIdx].function, instId)) {
+            const arg = borrowedPointer(&candidates.asSlice()[callerIdx].function, &candidates.asSlice()[calleeIdx].function, instId)
+            if (arg != NO_INDEX) {
+              pointerSplit = try splitPointer(&mut candidates.asMutSlice()[callerIdx].function, instId, arg)
+              if (pointerSplit) { addedStackBytes += 8 }
+            }
+          }
+          if (recordReads) {
+            var decSlice = result.decisions.asMutSlice()
+            _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, evalRes.reason, calleeDigest, sameScc)
+          }
+          ci = ci + 1
+          continue
+        }
+
+        var slotBytes = evalRes.slotBytes
+        var spliced = false
+        if (exitTests) {
+          slotBytes = 0
+          spliced = true
+        } else if (guard) {
+          slotBytes = 0
+          spliced = true
+          stateSpliced = true
+        } else if (retry) {
+          // Retry specializes a nonrecursive callee. Only this path
+          // rewrites its SSA before deciding whether to inline.
+          var calleeCopy = try cloneSsaFunction(a, &candidates.asSlice()[calleeIdx].function)
+          modeTrials++
+          const caller = &candidates.asSlice()[callerIdx].function
+          const before = calleeCopy.heldCount()
+          _ = try specializeModes(a, caller, instId, &mut calleeCopy)
+          const after = calleeCopy.heldCount()
+          slotBytes = calleeStackBytes(&calleeCopy)
+          // Require a substantial reduction and charge the surviving
+          // instructions against the ordinary caller and stack limits.
+          if (after * 4 > before * 3 || after + caller.heldCount() > budget.maxCallerInstructions
+            || estimateCalleeCost(&calleeCopy) > budget.alwaysThreshold * 3
+            || addedStackBytes + slotBytes > budget.maxStackGrowthBytes) {
+            if (recordReads) {
+              var decSlice = result.decisions.asMutSlice()
+              _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, evalRes.reason, calleeDigest, sameScc)
+            }
+            ci++
+            continue
+          }
+          var traps = try candidates.asSlice()[calleeIdx].trapOrigins.clone(a)
+          var dest = &mut candidates.asMutSlice()[callerIdx]
+          spliced = try inlineSingleCall(a, &mut dest.function, &mut dest.trapOrigins,
+            instId, &calleeCopy, &traps, budget.recordTrapOrigins)
+        } else if (sameScc && snapPos != NO_INDEX) {
+          var dest = &mut candidates.asMutSlice()[callerIdx]
+          spliced = try inlineSingleCall(a, &mut dest.function, &mut dest.trapOrigins,
+            instId, &sccSnapshots.asSlice()[snapPos], &sccTrapSnapshots.asSlice()[snapPos], budget.recordTrapOrigins)
+        } else {
+          spliced = try spliceDistinct(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins)
+        }
+        if (spliced) {
+          addedStackBytes = addedStackBytes + slotBytes
+          inlinedHere = inlinedHere + 1
+          totalInlined = totalInlined + 1
+          splicedInRound = true
+          if (recordReads) {
+            var decSlice = result.decisions.asMutSlice()
+            _ = try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, true, DeclineReason.Inlined, calleeDigest, sameScc)
+          }
+          // A returning DAG splits the call site into its prefix,
+          // the copied blocks and a shared continuation. Specialization
+          // and recursion can splice a different body. Any body that
+          // returns leaves the flags of this round's other calls as they
+          // were, unless its loop makes a cold call site warm.
+          const callee = &candidates.asSlice()[calleeIdx].function
+          const added = callee.blockCount() + 1
+          const uniform = returnsThroughContinuation(callee)
+          if (!retry && !guard && !sameScc && !exitTests
+            && (uniform || (callBlk < coldBlocks.len() && !coldBlocks.asSlice()[callBlk] && try reachesReturn(a, callee)))
+            && candidates.asSlice()[callerIdx].function.blockCount() == coldBlocks.len() + added) {
+            const cold = coldBlocks.asSlice()[callBlk]
+            const loop = loopBlocks.asSlice()[callBlk]
+            try coldBlocks.pushRepeated(cold, added)
+            try loopBlocks.pushRepeated(loop, added)
+            if (loopSizes.headers.len() + added == coldBlocks.len()) { try loopSizes.grew(callBlk, added, callee.heldCount()) }
+            if (!uniform) { mixed = true }
+          } else {
+            needGraph = true
+          }
+        }
+        ci = ci + 1
+      }
+      if (!splicedInRound) {
+        break
+      }
+      depth = depth + 1
+    }
+
+    result.changed.asMutSlice()[callerIdx] = inlinedHere != 0 || pointerSplit || named
+    result.inlined.asMutSlice()[callerIdx] = inlinedHere
+    if (recordReads) {
+      const postD = !result.changed.asSlice()[callerIdx] ? result.decisions.asSlice()[callerIdx].preDigest
+        : computeSsaDigest(&candidates.asSlice()[callerIdx].function)
+      var decSlice = result.decisions.asMutSlice()
+      decSlice[callerIdx].postDigest = postD
+      decSlice[callerIdx].inlinedCallCount = inlinedHere
+      // The order of the functions decides on such calls, so an edit elsewhere can change them.
+      if (throughAddress != 0) { decSlice[callerIdx].constArgHash = decSlice[callerIdx].constArgHash * 31 + throughAddress }
+    }
+    m = m + 1
+  }
+  return .Ok(totalInlined)
+}
+
+/// The inliner for some functions of a program, group by group.
+pub owned struct GroupInliner<'a> {
+  index: CandidateIndex,
+  budget: InlineBudget,
+  specialize: bool,
+  calls: &'a ModuleCalls,
+}
+
+impl<'a> GroupInliner<'a> {
+  pub fn of(a: AllocRef, candidates: &[InlineCandidate], budget: InlineBudget, specialize: bool, calls: &'a ModuleCalls) -> Result<GroupInliner<'a>, AllocError> {
+    return .Ok(GroupInliner { .index = try CandidateIndex.of(a, candidates), .budget = budget, .specialize = specialize, .calls = calls })
+  }
+
+  /// What `run` fills in.
+  pub fn start(self: &Self, a: AllocRef) -> Result<InlineModuleResult, AllocError> {
+    return nothingInlined(a, self.calls.taken.len(), Vec<InlinerDecisions>.new(a), self.calls.groupCount())
+  }
+
+  /// Inlines in the functions of `group`, as `inlineForBuild` does in all functions. The groups
+  /// that they call have to be done, and those of settled functions whose addresses they take,
+  /// except for functions that are never inlined; of those the name and the hint are enough. The
+  /// constants that private functions always get as arguments have to be in place
+  /// (`constantArguments`). Different threads may do this for different groups, each with a
+  /// `noExitTests` of its own, which has a false for each candidate at first.
+  pub fn run(self: &Self, a: AllocRef, candidates: &mut Vec<InlineCandidate>, group: usize, noExitTests: &mut Vec<bool>,
+    result: &mut InlineModuleResult) -> Result<usize, AllocError> {
+    const facts: InlineFacts = {
+      .index = &self.index, .budget = self.budget, .specialize = self.specialize, .scc = &self.calls.graph, .settled = self.calls.settled.asSlice(),
+      .sites = self.calls.sites.asSlice(), .taken = self.calls.taken.asSlice(), .rare = self.calls.rare.asSlice(),
+    }
+    return inlineGroup(a, &facts, candidates, group, false, noExitTests, result)
+  }
+}
+
+/// Inlines in the functions that `wanted` names, one group after the other. It has to name their
+/// callees too, and the settled functions whose addresses they take, except for those that are never
+/// inlined.
 pub fn inlineSome(
   a: AllocRef,
   candidates: &mut Vec<InlineCandidate>,
@@ -5712,9 +5936,13 @@ pub fn inlineSome(
   calls: &ModuleCalls,
   wanted: &[bool],
 ) -> Result<InlineModuleResult, AllocError> {
-  var table = try candidateIndex(a, candidates.asSlice())
-  return inlineGroups(a, table.asSlice(), candidates, budget, specialize, false, Vec<InlinerDecisions>.new(a), &calls.graph,
-    calls.settled.asSlice(), calls.sites.asSlice(), calls.taken.asSlice(), calls.rare.asSlice(), wanted)
+  const inliner = try GroupInliner.of(a, candidates.asSlice(), budget, specialize, calls)
+  var result = try inliner.start(a)
+  var noExitTests = try Vec<bool>.zeroed(a, candidates.len())
+  for (var g: usize = 0; g < calls.groupCount(); g++) {
+    if (wanted[calls.group(g)[0]]) { result.totalInlined += try inliner.run(a, candidates, g, &mut noExitTests, &mut result) }
+  }
+  return .Ok(result)
 }
 
 /// Runs bottom-up SCC-ordered SSA inlining across `candidates` under `budget`.
@@ -7527,6 +7755,162 @@ test "backend.ssa_inline inlineModule bottom-up SCC, mutual recursion snapshot, 
   testing.expectTrue(decs[2].inCycle)
   testing.expectTrue(decs[3].inCycle)
   testing.expectEqual(decs[2].sccId, decs[3].sccId)
+}
+
+test "backend.ssa_inline small functions bring a caller past the cap, but only so far" {
+  const a = testing.testAlloc()
+  const word = Kind.integer(64)
+  var candidates = Vec<InlineCandidate>.new(a)
+  for (var which = 0usize; which < 2; which++) {
+    var f = testing.expectOk(SsaFunction.make(a, which == 0 ? "small" : "many", 64))
+    f.setResult(word)
+    var x = testing.expectOk(f.argument(word))
+    const only = testing.expectOk(f.newBlock())
+    f.startBlock(only)
+    for (var i = 0usize; i < 40; i++) {
+      var args: [1]u64 = { x }
+      if (which == 1) { x = testing.expectOk(f.call("small", args[..], word)) }
+      else if (i < 16) { x = testing.expectOk(f.binary(i % 2 == 0 ? Binary.Add : Binary.Xor, x, x)) }
+    }
+    _ = testing.expectOk(f.ret(x))
+    _ = testing.expectOk(f.finish())
+    _ = testing.expectOk(candidates.push(InlineCandidate {
+      .function = f, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+    }))
+  }
+  var budget = InlineBudget.directSpeed()
+  budget.maxCallerInstructions = 64
+  _ = testing.expectOk(inlineModule(a, &mut candidates, budget))
+  const held = candidates.asSlice()[1].function.heldCount()
+  testing.expectTrue(held > 128)
+  testing.expectTrue(held <= 64 * SMALL_GROWTH)
+}
+
+test "backend.ssa_inline a large caller takes in only what its loops gain from" {
+  const a = testing.testAlloc()
+  // `main` has more instructions than the budget wants, a slot that its short loop reads, and one that
+  // only `fill_apart` takes. The loop starts from what `few` returns.
+  const names: [6]str = { "wide", "wide_in_loop", "narrow", "few", "fill", "fill_apart" }
+  const sizes: [6]usize = { 60, 60, 36, 12, 34, 34 }
+  for (var variant: usize = 0; variant < 4; variant++) {
+    const word = Kind.integer(64)
+    var f = testing.expectOk(SsaFunction.make(a, "main", 64))
+    f.setResult(word)
+    var x = testing.expectOk(f.argument(word))
+    const entry = testing.expectOk(f.newBlock())
+    const body = testing.expectOk(f.newBlock())
+    const done = testing.expectOk(f.newBlock())
+    const turn = testing.expectOk(f.addParameter(body, word))
+    f.startBlock(entry)
+    const slot = testing.expectOk(f.slotOf(8, 8))
+    const apart = testing.expectOk(f.slotOf(8, 8))
+    for (var i: usize = 0; i < (variant == 3 ? 1600usize : 220usize); i++) { x = testing.expectOk(f.binary(i % 2 == 0 ? Binary.Add : Binary.Xor, x, x)) }
+    for (var k: usize = 0; k < 6; k++) {
+      if (k == 1) { continue }
+      var args: [1]u64 = { k == 4 ? slot : k == 5 ? apart : x }
+      const made = testing.expectOk(f.call(names[k], args[..], k < 4 ? word : Kind.unit()))
+      if (k < 4) { x = made }
+    }
+    var starts: [1]u64 = { x }
+    _ = testing.expectOk(f.jumpWith(body, starts[..]))
+    f.startBlock(body)
+    var turns: [1]u64 = { turn }
+    const inner = testing.expectOk(f.call("wide_in_loop", turns[..], word))
+    const read = testing.expectOk(f.load(word, slot, 0, 8))
+    var nexts: [1]u64 = { testing.expectOk(f.binary(Binary.Add, inner, read)) }
+    const again = testing.expectOk(f.compare(Predicate.Ult, nexts[0], x))
+    _ = testing.expectOk(f.branchWith(again, body, nexts[..], done, emptyU64()))
+    f.startBlock(done)
+    _ = testing.expectOk(f.ret(x))
+    _ = testing.expectOk(f.finish())
+    var cands = Vec<InlineCandidate>.new(a)
+    testing.expectOk(cands.push({
+      .function = f, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+    }))
+    for (var k: usize = 0; k < 6; k++) {
+      var g = testing.expectOk(SsaFunction.make(a, names[k], 64))
+      if (k < 4) { g.setResult(word) }
+      const given = testing.expectOk(g.argument(k < 4 ? word : Kind.address(64)))
+      const only = testing.expectOk(g.newBlock())
+      g.startBlock(only)
+      var y = k < 4 ? given : testing.expectOk(g.load(word, given, 0, 8))
+      for (var i: usize = 0; i < sizes[k]; i++) { y = testing.expectOk(g.binary(i % 2 == 0 ? Binary.Add : Binary.Xor, y, y)) }
+      if (k >= 4) { _ = testing.expectOk(g.store(y, given, 0, 8)) }
+      _ = testing.expectOk(g.ret(k < 4 ? y : none()))
+      _ = testing.expectOk(g.finish())
+      testing.expectOk(cands.push({
+        .function = g, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+      }))
+    }
+    var budget = InlineBudget.directSpeed()
+    budget.threshold = 2000
+    // 0: the caller has room. 1: it is past the limit. 2: the same, and it runs once. 3: Silk has no
+    // such limit.
+    if (variant != 3) {
+      budget.largeCaller = variant == 0 ? 1000 : 200
+      budget.growth = 100
+    }
+    const limited = variant == 1 || variant == 2
+    const elsewhere: [7]bool = { variant != 2, false, false, false, false, false, false }
+    _ = testing.expectOk(inlineForBuild(a, &mut cands, budget, false, false, elsewhere[..]))
+    const main = &cands.asSlice()[0].function
+    testExpectValid(a, main)
+    testing.expectTrue(testHasCallTo(main, "wide") == limited)
+    testing.expectTrue(testHasCallTo(main, "narrow") == limited)
+    testing.expectTrue(testHasCallTo(main, "fill_apart") == limited)
+    testing.expectTrue(testHasCallTo(main, "few") == (variant == 2))
+    testing.expectFalse(testHasCallTo(main, "wide_in_loop"))
+    testing.expectFalse(testHasCallTo(main, "fill"))
+  }
+}
+
+test "backend.ssa_inline a function that many places call is copied to loops and short callers only" {
+  const a = testing.testAlloc()
+  const word = Kind.integer(64)
+  // Many calls, then few.
+  for (var variant: usize = 0; variant < 2; variant++) {
+    const names: [5]str = { "often", "long", "loops", "short", "others" }
+    var cands = Vec<InlineCandidate>.new(a)
+    for (var which: usize = 0; which < 5; which++) {
+      var f = testing.expectOk(SsaFunction.make(a, names[which], 64))
+      f.setResult(word)
+      var x = testing.expectOk(f.argument(word))
+      const entry = testing.expectOk(f.newBlock())
+      const body = testing.expectOk(f.newBlock())
+      const turn = testing.expectOk(f.addParameter(body, word))
+      f.startBlock(entry)
+      // "often" has 30 instructions, and "long" and "loops" are no short callers.
+      const own: [5]usize = { 30, 220, 220, 5, 0 }
+      for (var i: usize = 0; i < own[which]; i++) { x = testing.expectOk(f.binary(i % 2 == 0 ? Binary.Add : Binary.Xor, x, x)) }
+      const count: usize = which == 1 || which == 3 ? 1 : which == 4 ? (variant == 0 ? 40 : 4) : 0
+      for (var i: usize = 0; i < count; i++) {
+        const given: [1]u64 = { x }
+        x = testing.expectOk(f.call("often", given[..], word))
+      }
+      const starts: [1]u64 = { x }
+      _ = testing.expectOk(f.jumpWith(body, starts[..]))
+      f.startBlock(body)
+      if (which == 2) {
+        const given: [1]u64 = { turn }
+        const nexts: [1]u64 = { testing.expectOk(f.call("often", given[..], word)) }
+        const again = testing.expectOk(f.compare(Predicate.Ult, nexts[0], x))
+        const done = testing.expectOk(f.newBlock())
+        _ = testing.expectOk(f.branchWith(again, body, nexts[..], done, emptyU64()))
+        f.startBlock(done)
+      }
+      _ = testing.expectOk(f.ret(turn))
+      _ = testing.expectOk(f.finish())
+      testing.expectOk(cands.push({
+        .function = f, .hint = which == 4 ? InlineHint.Never : InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+      }))
+    }
+    var budget = InlineBudget.directSpeedC()
+    budget.threshold = 2000
+    _ = testing.expectOk(inlineModule(a, &mut cands, budget))
+    testing.expectTrue(testHasCallTo(&cands.asSlice()[1].function, "often") == (variant == 0))
+    testing.expectFalse(testHasCallTo(&cands.asSlice()[2].function, "often"))
+    testing.expectFalse(testHasCallTo(&cands.asSlice()[3].function, "often"))
+  }
 }
 
 test "backend.ssa_inline SsaInlinePool buildPoolCallee, inlinePoolLeaves, inlinePoolLeavesCopy, inlineFromPool" {
