@@ -25,7 +25,7 @@ fn main() -> i32 {
 | Task | Start here |
 | --- | --- |
 | Allocate, store and search | [Memory and allocators](mem/), [allocation metrics](mem/METRICS.md), [interning](mem/intern.silk), [collections and sorting](collections/), [key hashing](hash/) |
-| Calculate and transform | [Numbers](num/), [math](math/), [numeric vectors and CPU features](simd/), [affine geometry](geometry/), [colors](color/) |
+| Calculate and transform | [Numbers](num/), [math](math/), [math with the same bits on every target](math/portable/mod.silk), [numeric vectors and CPU features](simd/), [affine geometry](geometry/), [colors](color/) |
 | Process text | [UTF-8, Unicode, segmentation, bidi, patterns and edit distance](text/), [IDNA](text/IDNA.md), [dictionary line breaks](text/DICTIONARY.md), [formatting](fmt/), [Markdown](markdown/) |
 | Read or write documents | [JSON and JSON Schema](json/), [TOML](toml/), [YAML](yaml/), [XML](xml/), [MessagePack](msgpack/), [typed schemas](schema/) |
 | Work with binary data | [Endian, hex, Base64, UUID, PEM and protobuf wire fields](encoding/), [compression and archives](compress/) |
