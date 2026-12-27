@@ -32,6 +32,8 @@ node examples/wasm_bridge/memory.mjs "$work/memory.wasm"
 
 ## LLVM
 
+LLVM code uses SIMD128 under the same options as Direct, and the bulk memory, sign extension and saturating conversion instructions always.
+
 Use LLVM and `wasm-ld` to choose the guest exports. Silk writes the dependency objects alongside the entry object. Use a fresh directory to keep the link inputs isolated.
 
 ```sh

@@ -126,6 +126,8 @@ typedef struct Thread {
   void *values[16];
 } Thread;
 
+#define LEAST_STACK (8ul << 20)
+
 static const Header *locals;
 static u64 loadedAt;
 static u64 guard;
@@ -197,8 +199,20 @@ static int own_pthread_attr_setstacksize(u64 *attributes, u64 size) {
   return 0;
 }
 
-static int own_pthread_create(u64 *out, const u64 *attributes, void *(*run)(void *), void *argument) {
-  const u64 stack = attributes != NULL && attributes[0] != 0 ? attributes[0] : 8ul << 20;
+/* As large as the user lets that of the first thread be (`ulimit -s`), so that either can compile a deeply
+   nested file. It takes no memory before it is used. */
+static u64 stackSize(void) {
+  static u64 known;
+  u64 limits[2];
+  u64 size = __atomic_load_n(&known, __ATOMIC_RELAXED);
+  if (size != 0) { return size; }
+  size = LEAST_STACK;
+  if (__silk_rt_syscall(0, 3, 0, (i64)limits, 0, 0, 302) == 0 && limits[0] > size && limits[0] < 1ul << 40) { size = limits[0]; }
+  __atomic_store_n(&known, size, __ATOMIC_RELAXED);
+  return size;
+}
+
+static int startThread(u64 *out, u64 stack, void *(*run)(void *), void *argument) {
   const u64 size = (stack + localSize() + sizeof(Thread) + 2 * PAGE - 1) & ~(PAGE - 1); /* with a guard page */
   Thread *t;
   i64 result;
@@ -235,6 +249,13 @@ static int own_pthread_create(u64 *out, const u64 *attributes, void *(*run)(void
   }
   *out = (u64)t;
   return 0;
+}
+
+static int own_pthread_create(u64 *out, const u64 *attributes, void *(*run)(void *), void *argument) {
+  int result;
+  if (attributes != NULL && attributes[0] != 0) { return startThread(out, attributes[0], run, argument); }
+  result = startThread(out, stackSize(), run, argument);
+  return result != 0 && stackSize() > LEAST_STACK ? startThread(out, LEAST_STACK, run, argument) : result;
 }
 
 static int own_pthread_join(u64 thread, void **result) {
@@ -343,16 +364,17 @@ static int own_execve(const char *path, char **argv, char **envp) { return (int)
 static int run(const char *path, char **argv, char **envp) {
   own_execve(path, argv, envp);
   if (lastError == ENOEXEC) { /* a script without a first line that tells who reads it */
-    char *shell[256];
-    u64 i = 0;
+    char **shell;
+    u64 count = 0;
+    while (argv[count] != NULL) { count++; }
+    shell = (char **)malloc((count + 3) * sizeof(char *));
+    if (shell == NULL) { return -1; }
     shell[0] = "/bin/sh";
     shell[1] = (char *)path;
-    while (argv[i] != NULL && argv[i + 1] != NULL && i < 252) {
-      shell[i + 2] = argv[i + 1];
-      i++;
-    }
-    shell[i + 2] = NULL;
+    shell[2] = NULL;
+    if (count > 1) { memcpy(shell + 2, argv + 1, count * sizeof(char *)); }
     own_execve(shell[0], shell, envp);
+    free(shell);
   }
   return -1;
 }
@@ -687,12 +709,16 @@ static float own_strtof(const char *text, char **end) { return (float)decimal(te
 
 /* ---- Libraries ---- */
 
+static const char *startedAs;
+
 static void startAnew(void) {
   char **envp = environ;
   char *link = "/proc/self/exe";
   extern HIDDEN i64 *own_stack;
   if (getenv("SILK_SYSTEM_LIBC") == NULL && setenv("SILK_SYSTEM_LIBC", "1", 1) == 0) { envp = environ; }
   own_execve(link, (char **)(own_stack + 1), envp);
+  /* Without /proc, the name that the kernel started. */
+  if (startedAs != NULL) { own_execve(startedAs, (char **)(own_stack + 1), envp); }
 }
 
 /* Libraries need the real libc, so the whole command starts again with it. */
@@ -883,8 +909,13 @@ static int mayUseLlvm(char **argv) {
     const char *word = argv[i];
     if (startsWith(word, "--backend=direct")) { isDirect = 1; }
     if (startsWith(word, "--backend=llvm") || startsWith(word, "-flto") || startsWith(word, "--clang=")
-        || startsWith(word, "-shared") || startsWith(word, "llvm")) {
+        || startsWith(word, "-shared") || startsWith(word, "llvm") || startsWith(word, "--dump=")) {
       return 1;
+    }
+    /* Most other machines have only that backend. */
+    if (startsWith(word, "--target")) {
+      const char *machine = word[8] == '=' ? word + 9 : argv[i + 1];
+      if (machine != NULL && !startsWith(machine, "x86_64-unknown-linux") && !startsWith(machine, "x86_64-linux")) { return 1; }
     }
   }
   return isProject && !isDirect;
@@ -1046,17 +1077,20 @@ HIDDEN void own_rt_start(i64 *stack) {
   u64 image = 0;
   u64 random = 0;
   u64 i;
+  const char *name = NULL;
   int isSystem = mayUseLlvm(argv);
   for (; *variable != NULL; variable++) {
     const char *text = *variable;
     if (text[0] == 'L' && (startsWith(text, "LD_PRELOAD=") || startsWith(text, "LD_AUDIT="))) { isSystem = 1; }
     if (text[0] == 'S' && startsWith(text, "SILK_SYSTEM_LIBC=")) { isSystem = 1; }
   }
+  if (__silk_rt_syscall((i64)"/etc/ld.so.preload", 4, 0, 0, 0, 0, SYS_access) == 0) { isSystem = 1; }
   extra = (u64 *)(variable + 1);
   for (each = extra; each[0] != 0; each += 2) {
     if (each[0] == 3) { headers = (const Header *)each[1]; }
     if (each[0] == 5) { count = each[1]; }
     if (each[0] == 25) { random = each[1]; }
+    if (each[0] == 31) { name = (const char *)each[1]; }
     if (each[0] == 33) { image = each[1]; }
   }
   for (i = 0; i < count; i++) {
@@ -1076,6 +1110,7 @@ HIDDEN void own_rt_start(i64 *stack) {
     if (to > from) { __silk_rt_syscall((i64)from, (i64)(to - from), 1, 0, 0, 0, SYS_mprotect); }
   }
   own_stack = stack;
+  startedAs = name;
   environ = envp;
   loadedAt = base;
   kernelImage = image;

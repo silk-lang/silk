@@ -17,6 +17,7 @@ import backend.ssa_function {
   Predicate,
   noValue,
 }
+import backend.x86_frame { featFma }
 import lang.layout as Layout
 import lang.lower_ssa.contracts as Contracts
 import lang.lower_ssa.state {
@@ -320,6 +321,21 @@ pub fn convertValue(
   return convertPlainValue(ctx, val, srcTy, dstU, types)
 }
 
+// The nearest number to `val` that an integer of `width` bits holds.
+fn clampBitInt(ctx: &mut SsaLowerer, val: u64, width: usize, isSigned: bool) -> Result<u64, AllocError> {
+  const k = ctx.f.kindOf(val)
+  const top = isSigned ? width - 1usize : width
+  const maxLow = top >= 64 ? ~0u64 : (1u64 << @cast<u64>(top)) - 1
+  const maxHigh = top <= 64 ? 0u64 : (1u64 << @cast<u64>(top - 64usize)) - 1
+  const most = k.bits > 64 ? try ctx.f.wideConstant(maxLow, maxHigh) : try ctx.f.constant(k, maxLow)
+  const isAbove = try ctx.f.compare(isSigned ? Predicate.Sgt : Predicate.Ugt, val, most)
+  const capped = try ctx.f.select(isAbove, most, val)
+  if (!isSigned) { return .Ok(capped) }
+  const least = k.bits > 64 ? try ctx.f.wideConstant(~maxLow, ~maxHigh) : try ctx.f.constant(k, ~maxLow)
+  const isBelow = try ctx.f.compare(Predicate.Slt, capped, least)
+  return ctx.f.select(isBelow, least, capped)
+}
+
 fn convertPlainValue(
   ctx: &mut SsaLowerer,
   val: u64,
@@ -394,10 +410,12 @@ fn convertPlainValue(
 
   // Float -> Int
   if (srcKind.isFloat() && dstKind.isInteger()) {
-    if (isSignedCType(types, dstU, &ctx.target)) {
-      return .Ok(try ctx.f.cast(Cast.FPToSI, val, dstKind))
+    const isSigned = isSignedCType(types, dstU, &ctx.target)
+    const whole = try ctx.f.cast(isSigned ? Cast.FPToSI : Cast.FPToUI, val, dstKind)
+    if (dn.kind == TypeKind.BitInt && @cast<usize>(dn.bitIntWidth) < dstKind.bits) {
+      return clampBitInt(ctx, whole, @cast<usize>(dn.bitIntWidth), isSigned)
     }
-    return .Ok(try ctx.f.cast(Cast.FPToUI, val, dstKind))
+    return .Ok(whole)
   }
 
   // Int <-> Int
@@ -1310,7 +1328,7 @@ pub fn hasHwFma(ctx: &SsaLowerer) -> bool {
     || fpTid == Id.X8664PcWindowsMsvc
   return fpTid == Id.Aarch64AppleDarwin
     || fpTid == Id.Aarch64UnknownLinuxGnu
-    || (ctx.hasX86Fma && isX86Target)
+    || (isX86Target && (ctx.machine.features & featFma()) != 0)
 }
 
 /// Emits inline SSA for constant-size `memcpy` (`memKind == 0`, `0 <= sizeBytes <= 64`),
@@ -1518,6 +1536,64 @@ fn wideBitIntToBool(ctx: &mut SsaLowerer, slot: u64, ty: TypeId, types: &TypeAre
   return .Ok(try ctx.f.compare(Predicate.Ne, acc, z))
 }
 
+// Stores the integer of `width` bits nearest to the float `val`, or 0 for NaN, in the `limbs` words of
+// 32 bits at `slot`.
+fn storeFloatLimbs(ctx: &mut SsaLowerer, val: u64, slot: u64, limbs: u32, width: u32, isSigned: bool) -> Result<bool, AllocError> {
+  const f64Kind = Kind.floating(64)
+  const word = Kind.integer(64)
+  const wide = ctx.f.kindOf(val).bits < 64 ? try ctx.f.cast(Cast.FPExt, val, f64Kind) : val
+  const bits = try ctx.f.cast(Cast.Bitcast, wide, word)
+  const signless = try ctx.f.integer(64, ~0u64 >> 1)
+  const magnitude = try ctx.f.binary(Binary.And, bits, signless)
+  const size = try ctx.f.cast(Cast.Bitcast, magnitude, f64Kind)
+  const zero = try ctx.f.constant(f64Kind, 0)
+  const none = try ctx.f.integer(64, 0)
+  const all = try ctx.f.integer(64, ~0u64)
+  const isBelow = try ctx.f.compare(Predicate.Olt, wide, zero)
+  // No double reaches 2^1024.
+  const top = isSigned ? width - 1 : width
+  const infinity = 0x7FF0000000000000u64
+  // From 2^120 on a double has no bits below 2^64.
+  const far = try ctx.f.constant(f64Kind, @cast<u64>(1023 + 120) << 52)
+  const limit = try ctx.f.constant(f64Kind, top >= 1024 ? infinity : @cast<u64>(top + 1023) << 52)
+  const isAbove = try ctx.f.compare(Predicate.Oge, size, limit)
+  // The negation of the words below is ~word, plus one while they are all zero.
+  var carries = try ctx.f.flag(true)
+  for (var at: u32 = 0; at < limbs; at += 2) {
+    const shift = at * 32
+    var digits = none
+    if (shift < 1024) {
+      const scale = try ctx.f.constant(f64Kind, @cast<u64>(1023 - shift) << 52)
+      const scaled = try ctx.f.binary(Binary.Mul, size, scale)
+      const whole = try ctx.f.cast(Cast.FPToUI, scaled, Kind.integer(128))
+      const low = try splitI128Lo(ctx, whole)
+      const isFar = try ctx.f.compare(Predicate.Oge, scaled, far)
+      digits = try ctx.f.select(isFar, none, low)
+    }
+    // The largest number, which negated and less one is the smallest.
+    const held = top <= shift ? 0u64 : top - shift >= 64 ? ~0u64 : (1u64 << @cast<u64>(top - shift)) - 1
+    var most = try ctx.f.integer(64, held)
+    if (isSigned) {
+      const flipped = try ctx.f.binary(Binary.Xor, digits, all)
+      const carry = try ctx.f.cast(Cast.ZExt, carries, word)
+      const negated = try ctx.f.binary(Binary.Add, flipped, carry)
+      const isZero = try ctx.f.compare(Predicate.Eq, digits, none)
+      carries = try ctx.f.binary(Binary.And, carries, isZero)
+      digits = try ctx.f.select(isBelow, negated, digits)
+      const least = try ctx.f.integer(64, ~held)
+      most = try ctx.f.select(isBelow, least, most)
+    } else {
+      digits = try ctx.f.select(isBelow, none, digits)
+      most = try ctx.f.select(isBelow, none, most)
+    }
+    digits = try ctx.f.select(isAbove, most, digits)
+    const place = @cast<u64>(at) * 4
+    if (at + 1 == limbs) { digits = try ctx.f.cast(Cast.Trunc, digits, Kind.integer(32)) }
+    try ctx.f.store(digits, slot, place, 4)
+  }
+  return .Ok(true)
+}
+
 fn convertToWideBitInt(
   ctx: &mut SsaLowerer,
   val: u64,
@@ -1568,6 +1644,10 @@ fn convertToWideBitInt(
     return .Ok(slot)
   }
 
+  if (ctx.f.kindOf(val).isFloat()) {
+    try storeFloatLimbs(ctx, val, slot, totalSlotLimbs, dstWidth, dstSigned)
+    return .Ok(slot)
+  }
   if (types.isFloating(srcTy) && !isDecimalCType(types, srcTy)) {
     const quad = try convertToFloat128(ctx, val, srcTy, types)
     const from = try ctx.f.slotOf(16, 16)
