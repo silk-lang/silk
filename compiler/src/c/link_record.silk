@@ -5,8 +5,12 @@
 //! any later pass: those that other files may take in, and those that call something the unit does
 //! not define. It names the code generator and the options it was made with, and `c.cross_inline`
 //! combines only units that agree on them.
+//!
+//! A function that can still take in another file's has no machine code yet. The record then says what
+//! else its code depends on, and `c.cross_inline` makes it, in a program or for an object file.
 import backend.ssa_function { OptLevel, SsaFunction, recordLayout }
 import backend.ssa_inline { CallCount, CallSummary, InlineBudget, InlineHint, summarizeCalls }
+import c.disk_cache { Key128 }
 import c.optimized_cache
 import semantic.content_hash { ContentHash }
 import std.collections.bytes { ByteBuf }
@@ -16,7 +20,7 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.text { eq as sameBytes }
 test import backend.ssa_function { none }
-test import std.testing { expectOk, expectEqual, expectTrue, testAlloc }
+test import std.testing { expectOk, expectEqual, expectFalse, expectTrue, testAlloc }
 
 // The layout (16 bytes), the mode (16), the instruction sets (8), the level (4) and the length of
 // the names (4) come before the names and the functions.
@@ -26,6 +30,101 @@ const CALLABLE: u32 = 1
 const FOLDED: u32 = 0x80000000
 // The entry names a function that the unit declares `noinline` and may not define.
 const KEPT: u32 = 0x40000000
+// The entry is about a function of the record that has no code yet.
+const WAITING: u32 = 0x20000000
+// The entry has the places of functions with code that may still become one.
+const FOLDABLE: u32 = 0x10000000
+
+/// What the code of a function depends on beside its record entry, and where it goes.
+pub owned struct CodeNote {
+  /// Where the cache keeps the code.
+  pub key: Key128,
+  /// How many objects of the unit in front of its place are its own.
+  pub own: usize,
+  /// The constants it may read. Those of the file, of which there are `shared`, come first.
+  pub readable: Vec<ByteBuf>,
+  pub shared: usize,
+  /// The string literals that it only passes on. The kept code has placeholders for them.
+  pub literals: Vec<ByteBuf>,
+}
+
+/// A function without machine code.
+pub owned struct WaitingFunction<'a> {
+  pub name: &'a [u8],
+  /// Which of the record's functions it is.
+  pub recorded: usize,
+  /// Where in the unit's objects those go that come with the code.
+  pub place: usize,
+  /// Whether it may become one with a function that has the same code.
+  pub canFold: bool,
+  pub note: CodeNote,
+}
+
+fn putCount(out: &mut ByteBuf, value: usize) -> Result<bool, AllocError> {
+  var rest = value
+  while (rest > 127) {
+    try out.push(@cast<u8>(rest & 127) | 128)
+    rest = rest >> 7
+  }
+  try out.push(@cast<u8>(rest))
+  return .Ok(true)
+}
+
+fn takeCount(bytes: &[u8], at: &mut usize) -> usize {
+  var value: usize = 0
+  for (var shift: u32 = 0; *at < bytes.len && shift < 63; shift += 7) {
+    const b = bytes[*at]
+    *at += 1
+    value |= @cast<usize>(b & 127) << shift
+    if (b < 128) { break }
+  }
+  return value
+}
+
+fn putNames(out: &mut ByteBuf, names: &[ByteBuf]) -> Result<bool, AllocError> {
+  try putCount(out, names.len)
+  for (var i: usize = 0; i < names.len; i++) {
+    try putCount(out, names[i].len())
+    try out.pushBytes(names[i].asBytes())
+  }
+  return .Ok(true)
+}
+
+fn takeNames(a: AllocRef, bytes: &[u8], at: &mut usize) -> Result<Option<Vec<ByteBuf>>, AllocError> {
+  var names = Vec<ByteBuf>.new(a)
+  const count = takeCount(bytes, at)
+  for (var i: usize = 0; i < count; i++) {
+    const size = takeCount(bytes, at)
+    if (size == 0 || size > bytes.len - *at) { return .Ok(.None) }
+    try names.push(try ByteBuf.fromSlice(a, bytes[*at..*at + size]))
+    *at += size
+  }
+  return .Ok(.Some(names))
+}
+
+impl CodeNote {
+  pub fn encode(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    try appendU64Le(out, self.key.high)
+    try appendU64Le(out, self.key.low)
+    try putCount(out, self.own)
+    try putCount(out, self.shared)
+    try putNames(out, self.readable.asSlice())
+    try putNames(out, self.literals.asSlice())
+    return .Ok(true)
+  }
+
+  pub fn decode(a: AllocRef, bytes: &[u8]) -> Result<Option<CodeNote>, AllocError> {
+    if (bytes.len < 16) { return .Ok(.None) }
+    var at: usize = 16
+    const own = takeCount(bytes, &mut at)
+    const shared = takeCount(bytes, &mut at)
+    var readable = match try takeNames(a, bytes, &mut at) { .Some(found) => found, .None => { return .Ok(.None) } }
+    var literals = match try takeNames(a, bytes, &mut at) { .Some(found) => found, .None => { return .Ok(.None) } }
+    return .Ok(.Some(CodeNote {
+      .key = Key128 { .high = readU64Le(bytes, 0), .low = readU64Le(bytes, 8) }, .own = own, .readable = readable, .shared = shared, .literals = literals
+    }))
+  }
+}
 
 /// A function in a record. `function` makes it from `bytes`.
 pub struct RecordedFunction<'a> {
@@ -53,6 +152,11 @@ pub owned struct UnitRecord<'a> {
   pub foldedTo: Vec<ByteBuf>,
   /// Functions that must stay calls although another file defines them.
   pub kept: Vec<ByteBuf>,
+  /// In the order that they have in the unit.
+  pub waiting: Vec<WaitingFunction<'a>>,
+  /// The places in the unit of functions that have code and may become one with another that has the
+  /// same, which they can call functions of `waiting` for.
+  pub foldable: Vec<usize>,
 }
 
 fn layout(a: AllocRef) -> Result<ContentHash, AllocError> {
@@ -62,27 +166,6 @@ fn layout(a: AllocRef) -> Result<ContentHash, AllocError> {
   s.appendStr("calls-v1")
   s.appendStr(optimized_cache.nativeRevision())
   return .Ok(s.finish())
-}
-
-fn putCount(out: &mut ByteBuf, value: usize) -> Result<bool, AllocError> {
-  var rest = value
-  while (rest > 127) {
-    try out.push(@cast<u8>(rest & 127) | 128)
-    rest = rest >> 7
-  }
-  try out.push(@cast<u8>(rest))
-  return .Ok(true)
-}
-
-fn takeCount(bytes: &[u8], at: &mut usize) -> usize {
-  var value: usize = 0
-  for (var shift: u32 = 0; *at < bytes.len && shift < 63; shift += 7) {
-    const b = bytes[*at]
-    *at += 1
-    value |= @cast<usize>(b & 127) << shift
-    if (b < 128) { break }
-  }
-  return value
 }
 
 fn putCalls(out: &mut ByteBuf, calls: &CallSummary) -> Result<bool, AllocError> {
@@ -194,6 +277,86 @@ pub fn addKept(record: &mut ByteBuf, name: &[u8]) -> Result<bool, AllocError> {
   return .Ok(true)
 }
 
+/// Notes that `name`, function `recorded` of the record, has no code yet.
+pub fn addWaiting(record: &mut ByteBuf, name: &[u8], recorded: usize, place: usize, canFold: bool, note: &[u8]) -> Result<bool, AllocError> {
+  try appendU32Le(record, @cast<u32>(name.len + note.len + 13))
+  try appendU32Le(record, WAITING)
+  try appendU32Le(record, @cast<u32>(name.len))
+  try appendU32Le(record, @cast<u32>(recorded))
+  try appendU32Le(record, @cast<u32>(place))
+  try record.push(canFold ? 1 : 0)
+  try record.pushBytes(name)
+  try record.pushBytes(note)
+  return .Ok(true)
+}
+
+/// Notes which functions with code may still become one.
+pub fn addFoldable(a: AllocRef, record: &mut ByteBuf, places: &[usize]) -> Result<bool, AllocError> {
+  var packed = ByteBuf.new(a)
+  try putCount(&mut packed, places.len)
+  for (var i: usize = 0; i < places.len; i++) { try putCount(&mut packed, places[i]) }
+  try appendU32Le(record, @cast<u32>(packed.len()))
+  try appendU32Le(record, FOLDABLE)
+  return record.pushBytes(packed.asBytes())
+}
+
+// Where the first entry is.
+fn entriesOf(record: &[u8]) -> usize {
+  if (record.len < HEADER) { return record.len }
+  const names = @cast<usize>(readU32Le(record, 44))
+  return names > record.len - HEADER ? record.len : HEADER + names
+}
+
+/// Whether a function of the unit has no code yet.
+pub fn hasWaiting(record: &[u8]) -> bool {
+  for (var at = entriesOf(record); at + 8 <= record.len; at += 8 + @cast<usize>(readU32Le(record, at))) {
+    if (readU32Le(record, at + 4) == WAITING) { return true }
+  }
+  return false
+}
+
+/// What the functions without code name.
+pub fn namedByWaiting<'a>(a: AllocRef, record: &'a [u8]) -> Result<Vec<&'a [u8]>, AllocError> {
+  var out = Vec<&'a [u8]>.new(a)
+  // Where the functions start, which come before what is said of them.
+  var functions = Vec<usize>.new(a)
+  var next: usize = 0
+  for (var at = entriesOf(record); at + 8 <= record.len; at = next) {
+    next = at + 8 + @cast<usize>(readU32Le(record, at))
+    const flags = readU32Le(record, at + 4)
+    if (next > record.len) { break }
+    if (flags < FOLDABLE) { try functions.push(at) }
+    if (flags != WAITING) { continue }
+    const from = functions.asSlice()[@cast<usize>(readU32Le(record, at + 12))]
+    const bytes = record[from + 28 + @cast<usize>(readU32Le(record, from + 24))..from + 8 + @cast<usize>(readU32Le(record, from))]
+    if let .Some(names) = try SsaFunction.encodedNames(a, bytes) {
+      for (var i: usize = 1; i < names.len(); i++) { try out.push(names.asSlice()[i]) }
+    }
+  }
+  return .Ok(out)
+}
+
+/// The record once every function of the unit has code, and has the functions `to` in place of `from`.
+/// Those that were gone before now have `others` in their place.
+pub fn finished(a: AllocRef, record: &[u8], from: &[ByteBuf], to: &[ByteBuf], others: &[ByteBuf]) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.withCapacity(a, record.len)
+  var at = entriesOf(record)
+  try out.pushBytes(record[0..at])
+  var folded: usize = 0
+  while (at + 8 <= record.len) {
+    const next = at + 8 + @cast<usize>(readU32Le(record, at))
+    const flags = readU32Le(record, at + 4)
+    if (next > record.len) { break }
+    if ((flags & FOLDED) != 0) {
+      try addFolded(&mut out, record[at + 8..at + 8 + @cast<usize>(flags & ~FOLDED)], others[folded].asBytes())
+      folded++
+    } else if (flags != WAITING && flags != FOLDABLE) { try out.pushBytes(record[at..next]) }
+    at = next
+  }
+  for (var i: usize = 0; i < from.len; i++) { try addFolded(&mut out, from[i].asBytes(), to[i].asBytes()) }
+  return .Ok(out)
+}
+
 /// Whether units with these records can be combined.
 pub fn agree(left: &[u8], right: &[u8]) -> bool {
   return left.len >= HEADER && right.len >= HEADER && sameBytes(left[0..44], right[0..44])
@@ -213,6 +376,8 @@ pub fn read<'a>(a: AllocRef, record: &'a [u8]) -> Result<Option<UnitRecord<'a>>,
     .folded = Vec<ByteBuf>.new(a),
     .foldedTo = Vec<ByteBuf>.new(a),
     .kept = Vec<ByteBuf>.new(a),
+    .waiting = Vec<WaitingFunction<'a>>.new(a),
+    .foldable = Vec<usize>.new(a),
   }
   const names = @cast<usize>(readU32Le(record, 44))
   if (names > record.len - HEADER) { return .Ok(.None) }
@@ -231,6 +396,27 @@ pub fn read<'a>(a: AllocRef, record: &'a [u8]) -> Result<Option<UnitRecord<'a>>,
     if (size > record.len - at - 8) { return .Ok(.None) }
     if (flags == KEPT) {
       try unit.kept.push(try ByteBuf.fromSlice(a, record[at + 8..at + 8 + size]))
+      at = at + 8 + size
+      continue
+    }
+    if (flags == WAITING) {
+      const length = size < 13 ? size : @cast<usize>(readU32Le(record, at + 8))
+      if (size < 13 || length > size - 13) { return .Ok(.None) }
+      const recorded = @cast<usize>(readU32Le(record, at + 12))
+      if (recorded >= unit.functions.len()) { return .Ok(.None) }
+      var note = match try CodeNote.decode(a, record[at + 21 + length..at + 8 + size]) { .Some(found) => found, .None => { return .Ok(.None) } }
+      try unit.waiting.push(WaitingFunction {
+        .name = record[at + 21..at + 21 + length], .recorded = recorded, .place = @cast<usize>(readU32Le(record, at + 16)),
+        .canFold = record[at + 20] != 0, .note = note
+      })
+      at = at + 8 + size
+      continue
+    }
+    if (flags == FOLDABLE) {
+      var from: usize = 0
+      const packed = record[at + 8..at + 8 + size]
+      const count = takeCount(packed, &mut from)
+      for (var i: usize = 0; i < count && from < packed.len; i++) { try unit.foldable.push(takeCount(packed, &mut from)) }
       at = at + 8 + size
       continue
     }
@@ -368,6 +554,15 @@ test "c.link_record a record gives back its unit, and a damaged one gives nothin
   _ = expectOk(add(a, &mut record, &f, true, InlineHint.Hint))
   _ = expectOk(add(a, &mut record, &f, false, InlineHint.Never))
   _ = expectOk(addKept(&mut record, "elsewhere"))
+  var note: CodeNote = { .key = Key128 { .high = 3, .low = 4 }, .own = 1, .readable = Vec<ByteBuf>.new(a), .shared = 1, .literals = Vec<ByteBuf>.new(a) }
+  _ = expectOk(note.readable.push(expectOk(ByteBuf.fromStr(a, "table"))))
+  var packed = ByteBuf.new(a)
+  _ = expectOk(note.encode(&mut packed))
+  expectFalse(hasWaiting(record.asBytes()))
+  _ = expectOk(addWaiting(&mut record, "f", 1, 300, true, packed.asBytes()))
+  expectTrue(hasWaiting(record.asBytes()))
+  const places: [2]usize = { 2, 200 }
+  _ = expectOk(addFoldable(a, &mut record, places[..]))
   _ = expectOk(addFolded(&mut record, "twin", "f"))
   if let .Some(unit) = expectOk(read(a, record.asBytes())) {
     expectEqual(unit.features, 5u64)
@@ -384,6 +579,12 @@ test "c.link_record a record gives back its unit, and a damaged one gives nothin
     if let .Some(back) = expectOk(both[1].function(a)) { expectTrue(sameBytes(back.name(), "f")) } else { expectTrue(false) }
     expectEqual(unit.kept.len(), 1usize)
     expectTrue(sameBytes(unit.kept.asSlice()[0].asBytes(), "elsewhere"))
+    expectEqual(unit.waiting.len(), 1usize)
+    const waiting = &unit.waiting.asSlice()[0]
+    expectTrue(sameBytes(waiting.name, "f") && waiting.recorded == 1 && waiting.place == 300 && waiting.canFold)
+    expectTrue(unit.foldable.len() == 2 && unit.foldable.asSlice()[1] == 200)
+    expectTrue(waiting.note.key.low == 4 && waiting.note.own == 1 && waiting.note.shared == 1)
+    expectTrue(sameBytes(waiting.note.readable.asSlice()[0].asBytes(), "table"))
     expectEqual(unit.folded.len(), 1usize)
     expectTrue(sameBytes(unit.folded.asSlice()[0].asBytes(), "twin"))
     expectTrue(sameBytes(unit.foldedTo.asSlice()[0].asBytes(), "f"))
