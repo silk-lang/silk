@@ -31,7 +31,7 @@ import lang.const_eval {
 import lang.const_val { ConstList, ConstVal, RoundMode }
 import lang.diag { DiagCode }
 pub import lang.flat_eval { ConstFnBody, EvalContext }
-import lang.flat_eval { Flat, compoundAssignToBinOp, compoundOperationType, findConstFnBodyIdx, labelBits, resolveMemberFieldIdx }
+import lang.flat_eval { Flat, FlatResult, compoundAssignToBinOp, compoundOperationType, findConstFnBodyIdx, labelBits, resolveMemberFieldIdx }
 import lang.exact_math { ExactCall, ExactMath, evaluateExact, exactCallOf, hasTwoOperands }
 import lang.layout as Layout
 import lang.layout { FieldLayout, RecordLayout, TypeLayout }
@@ -197,6 +197,10 @@ owned struct EvalState {
   toDrop: i64,
   /// What of the functions runs as flat code.
   flat: Flat,
+  /// The steps of calls that started over as flat code.
+  lost: u64,
+  /// Whether `maxSteps` is that of a call that would start over.
+  isLimited: bool,
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
@@ -2225,34 +2229,25 @@ fn pushArgFrame<'a>(
   return state.frames.push(frame)
 }
 
-/// What there is to do for a call.
-enum Prepared {
-  /// Nothing, for evaluation failed.
-  Failed,
-  /// Nothing, for the call ran as flat code.
-  Done,
-  /// Run the function with this number, whose frame is there.
-  Run(usize),
-}
-
+/// The function that `ex` calls, and its arguments.
 [[gnu::noinline]]
-fn prepareCallFrame<'a>(
+fn prepareCall<'a>(
   a: AllocRef,
   state: &mut EvalState,
   unit: &TypedUnit,
   ex: &TypedExpr,
   ctx: &EvalContext<'a>,
-  out: &mut ConstVal,
-) -> Result<Prepared, AllocError> {
+  argVals: &mut Vec<ConstVal>,
+) -> Result<Option<usize>, AllocError> {
   const argsSlice = unit.callArgs.asSlice()
   const aStart = @cast<usize>(ex.rhs)
   const aCnt = @cast<usize>(ex.extra)
-  var argVals = try Vec<ConstVal>.withCapacity(a, aCnt)
+  try argVals.reserveExact(aCnt)
   var ai: usize = 0
   while (ai < aCnt && aStart + ai < argsSlice.len) {
     var av = try evalExpr(a, state, unit, argsSlice[aStart + ai], ctx)
     if (hasLeft(state)) {
-      return .Ok(.Failed)
+      return .Ok(.None)
     }
     try argVals.push(av)
     ai = ai + 1usize
@@ -2265,7 +2260,7 @@ fn prepareCallFrame<'a>(
   } else {
     const fnVal = try evalExpr(a, state, unit, ex.lhs, ctx)
     if (hasLeft(state)) {
-      return .Ok(.Failed)
+      return .Ok(.None)
     }
     if (Type.isVariant(&fnVal, .Address)) {
       const addr = &(&Type.payload(&fnVal, .Address)).addr
@@ -2276,13 +2271,13 @@ fn prepareCallFrame<'a>(
         .None => {
           var emptyMsg: &[u8] = ""
           _ = try setEvalErrorStr(a, state, DiagCode.NonConstFnInStaticEval, emptyMsg, ex.span)
-          return .Ok(.Failed)
+          return .Ok(.None)
         },
       }
     } else {
       var emptyMsg: &[u8] = ""
       _ = try setEvalErrorStr(a, state, DiagCode.NonConstFnInStaticEval, emptyMsg, ex.span)
-      return .Ok(.Failed)
+      return .Ok(.None)
     }
   }
 
@@ -2294,34 +2289,29 @@ fn prepareCallFrame<'a>(
           if (!d.isConstFn) {
             var emptyMsg: &[u8] = ""
             _ = try setEvalErrorStr(a, state, DiagCode.NonConstFnInStaticEval, emptyMsg, ex.span)
-            return .Ok(.Failed)
+            return .Ok(.None)
           }
         },
         .None => {
           // The parser lets a function with the name of an exact one of C through.
           if (@cast<usize>(targetDeclId) < ctx.fileSymbols.len) {
             _ = try setEvalErrorStr(a, state, DiagCode.NonConstFnInStaticEval, "", ex.span)
-            return .Ok(.Failed)
+            return .Ok(.None)
           }
         },
       }
       _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "const fn body not available during static evaluation", ex.span)
-      return .Ok(.Failed)
+      return .Ok(.None)
     },
   }
 
   if (state.depth >= state.maxDepth) {
     var emptyMsg: &[u8] = ""
     _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalRecursionLimit, emptyMsg, ex.span)
-    return .Ok(.Failed)
+    return .Ok(.None)
   }
 
-  if let .Some(result) = try state.flat.call(a, bodyIdx, argVals.asSlice(), ctx, &mut state.steps, state.maxSteps, state.maxDepth - state.depth - 1) {
-    *out = result
-    return .Ok(.Done)
-  }
-  _ = try pushArgFrame(a, state, &ctx.constFnBodies[bodyIdx], argVals.asSlice(), ex.span, ctx)
-  return .Ok(state.failed ? .Failed : .Run(bodyIdx))
+  return .Ok(.Some(bodyIdx))
 }
 
 [[gnu::noinline]]
@@ -2349,6 +2339,87 @@ fn writeCallReturn<'a>(
   return .Ok(true)
 }
 
+/// Runs function `bodyIdx` with `args`, `deeper` levels below. A long call starts over as flat code, if it can. False if it failed.
+fn runBody<'a>(
+  a: AllocRef, state: &mut EvalState, bodyIdx: usize, args: &[ConstVal], deeper: u32, span: Span, ctx: &EvalContext<'a>, out: &mut ConstVal,
+) -> Result<bool, AllocError> {
+  const body = &ctx.constFnBodies[bodyIdx]
+  const maxSteps = state.maxSteps
+  const before = state.steps
+  while (true) {
+    const turn = state.flat.turn(bodyIdx, ctx)
+    var isLimited = false
+    if let .Some(steps) = turn {
+      if (steps == 0) {
+        match try state.flat.call(a, bodyIdx, args, ctx, &mut state.steps, state.lost, maxSteps, state.maxDepth - state.depth - deeper) {
+          .Done(result) => {
+            *out = result
+            return .Ok(true)
+          },
+          .Later | .Never => { continue },
+          .Over => {
+            // The call around has a limit of its own. The last one is an error, which the tree gives its place.
+            if (state.isLimited) {
+              state.steps = maxSteps + 1
+              _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalStepLimit, "", span)
+              return .Ok(false)
+            }
+            try state.flat.setUnfit(bodyIdx, ctx)
+            continue
+          },
+        }
+      }
+      isLimited = before + steps < maxSteps
+      if (isLimited) { state.maxSteps = before + steps }
+    }
+    const wasLimited = state.isLimited
+    if (isLimited) { state.isLimited = true }
+    const frames = state.frames.len()
+    const ptrs = state.ptrs.len()
+    const slices = state.roSlices.len()
+    const vecs = state.vecs.len()
+    const strs = state.strs.len()
+    const toDrop = state.toDrop
+    const flow = state.flow
+    const depth = state.depth
+    const isCallOnly = state.isCallOnly
+    _ = try pushArgFrame(a, state, body, args, span, ctx)
+    if (!state.failed) {
+      state.flow = FlowKind.Normal
+      state.depth += deeper
+      _ = try evalStmtVoid(a, state, &body.bodyTyped, body.rootStmtId, ctx)
+      state.depth -= deeper
+    }
+    state.maxSteps = maxSteps
+    state.isLimited = wasLimited
+    if (isLimited && state.failed && state.errCode == DiagCode.StaticEvalStepLimit) {
+      // Nothing outside knows of the call yet.
+      const taken = state.steps - before
+      state.lost += taken
+      try state.flat.spend(bodyIdx, taken, ctx)
+      state.frames.truncate(frames)
+      state.ptrs.truncate(ptrs)
+      state.roSlices.truncate(slices)
+      state.vecs.truncate(vecs)
+      state.strs.truncate(strs)
+      state.steps = before
+      state.toDrop = toDrop
+      state.flow = flow
+      state.depth = depth
+      state.isCallOnly = isCallOnly
+      state.failed = false
+      state.thrown = false
+      state.retVal = placeholderConstVal()
+      state.errDetail = ByteBuf.new(a)
+      continue
+    }
+    _ = state.frames.pop()
+    if (state.failed) { return .Ok(false) }
+    if (deeper > 0 && !Type.isVariant(&turn, .None)) { try state.flat.spend(bodyIdx, state.steps - before, ctx) }
+    return writeCallReturn(a, state, body.retTy, flow, span, ctx, out)
+  }
+}
+
 fn evalCallInto<'a>(
   a: AllocRef,
   state: &mut EvalState,
@@ -2367,23 +2438,11 @@ fn evalCallInto<'a>(
       return .Ok(!hasLeft(state))
     }
   }
-  const bodyIdx = match try prepareCallFrame(a, state, unit, ex, ctx, out) {
-    .Run(value) => value,
-    .Done => { return .Ok(true) },
-    .Failed => { return .Ok(false) },
-  }
-  const fnBody = &ctx.constFnBodies[bodyIdx]
-  const savedFlow = state.flow
-  state.flow = FlowKind.Normal
-  state.depth = state.depth + 1u32
-  _ = try evalStmtVoid(a, state, &fnBody.bodyTyped, fnBody.rootStmtId, ctx)
-  state.depth = state.depth - 1u32
-  _ = state.frames.pop()
-  if (state.failed) {
-    if (state.thrown && state.depth == 0) { state.errSpan = ex.span }
-    return .Ok(false)
-  }
-  return writeCallReturn(a, state, fnBody.retTy, savedFlow, ex.span, ctx, out)
+  var args = Vec<ConstVal>.new(a)
+  const bodyIdx = match try prepareCall(a, state, unit, ex, ctx, &mut args) { .Some(value) => value, .None => { return .Ok(false) } }
+  if (try runBody(a, state, bodyIdx, args.asSlice(), 1, ex.span, ctx, out)) { return .Ok(true) }
+  if (state.failed && state.thrown && state.depth == 0) { state.errSpan = ex.span }
+  return .Ok(false)
 }
 
 /// Whether the label `label` equals `value` where the running program compares fewer bits of it.
@@ -3168,26 +3227,112 @@ fn mayChange(unit: &TypedUnit, id: u32) -> bool {
     ExprKind.IntLit | ExprKind.CharLit | ExprKind.BoolLit | ExprKind.EnumConstRef | ExprKind.StaticVal | ExprKind.DeclRef => false,
     ExprKind.Cast | ExprKind.BrandWrap | ExprKind.MemberAccess => mayChange(unit, ex.lhs),
     ExprKind.Subscript => mayChange(unit, ex.lhs) || mayChange(unit, ex.rhs),
+    ExprKind.UnaryOp => match ex.unaryOp {
+      UnaryOpKind.Minus | UnaryOpKind.BitNot | UnaryOpKind.LogNot | UnaryOpKind.Deref => mayChange(unit, ex.lhs),
+      _ => true,
+    },
+    ExprKind.Conditional => mayChange(unit, ex.lhs) || mayChange(unit, ex.rhs) || mayChange(unit, ex.extra),
     ExprKind.BinaryOp => ex.binaryOp == BinaryOpKind.Assign || compoundAssignToBinOp(ex.binaryOp) != ex.binaryOp
       || mayChange(unit, ex.lhs) || mayChange(unit, ex.rhs),
     _ => true,
   }
 }
 
-/// The steps to the array `id` if it is in a local and reached without a pointer, else 0.
-fn stepsToLocal<'a>(unit: &TypedUnit, id: u32, ctx: &EvalContext<'a>) -> u64 {
+/// Whether `id` is a local, what a pointer or reference points at, or a part of either.
+fn isInMemory<'a>(unit: &TypedUnit, id: u32, ctx: &EvalContext<'a>) -> bool {
   var ex = unit.exprRef(id)
-  var steps: u64 = 1
   while (true) {
     match ex.kind {
-      ExprKind.DeclRef => { return ex.declScopeDepth > 0 && ex.declId != NO_DECL && ex.constValIdx == NO_CONST ? steps : 0 },
-      ExprKind.MemberAccess => { if (ex.isArrow) { return 0 } },
-      ExprKind.Subscript => { if (ctx.types.valueNode(unit.exprRef(ex.lhs).ty).kind != TypeKind.Array) { return 0 } },
-      _ => { return 0 },
+      ExprKind.DeclRef => { return ex.declScopeDepth > 0 && ex.declId != NO_DECL && ex.constValIdx == NO_CONST },
+      ExprKind.UnaryOp => { return ex.unaryOp == UnaryOpKind.Deref },
+      ExprKind.MemberAccess => {
+        if (ex.declId != NO_DECL) { return false }
+        if (ex.isArrow) { return true }
+        const node = ctx.types.valueNode(unit.exprRef(ex.lhs).ty)
+        if (node.kind != TypeKind.Tag || ctx.types.tagRecord(node.tag).kind != TagKind.Struct) { return false }
+      },
+      ExprKind.Subscript => { if (ctx.types.valueNode(unit.exprRef(ex.lhs).ty).kind != TypeKind.Array) { return false } },
+      _ => { return false },
     }
     ex = unit.exprRef(ex.lhs)
-    steps++
   }
+}
+
+fn addField<'a>(
+  a: AllocRef, state: &mut EvalState, unit: &TypedUnit, ex: &TypedExpr, recTy: TypeId, base: EvalPtr, ctx: &EvalContext<'a>,
+) -> Result<Option<EvalPtr>, AllocError> {
+  _ = unit
+  var place = base
+  const node = ctx.types.node(ctx.types.unbrandValue(recTy))
+  const isUnion = node.kind == TypeKind.Tag && ctx.types.tagRecord(node.tag).kind == TagKind.Union
+  match resolveMemberFieldIdx(ctx.types, recTy, ex, ctx.idents) {
+    .Some(field) => {
+      try place.steps.push({ .kind = isUnion ? PlaceStepKind.UnionField : PlaceStepKind.Field, .index = @cast<u32>(field) })
+      return .Ok(.Some(place))
+    },
+    .None => {},
+  }
+  _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "cannot read struct/union member in static evaluation", ex.span)
+  return .Ok(.None)
+}
+
+/// The index of the element `ex`.
+fn evalIndex<'a>(a: AllocRef, state: &mut EvalState, unit: &TypedUnit, ex: &TypedExpr, ctx: &EvalContext<'a>) -> Result<Option<u64>, AllocError> {
+  const value = try evalExpr(a, state, unit, ex.rhs, ctx)
+  if (hasLeft(state)) { return .Ok(.None) }
+  const index = match extractIndex(&value) {
+    .Some(known) => known,
+    .None => {
+      _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "non-integer subscript in static evaluation", ex.span)
+      return .Ok(.None)
+    },
+  }
+  if (index < 0) {
+    _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "negative index in static evaluation", ex.span)
+    return .Ok(.None)
+  }
+  return .Ok(.Some(@cast<u64>(index)))
+}
+
+/// The place of `id`, for which `isInMemory` holds, with the steps, the checks and the messages that its value has.
+fn evalReadPlace<'a>(
+  a: AllocRef, state: &mut EvalState, unit: &TypedUnit, id: u32, ctx: &EvalContext<'a>,
+) -> Result<Option<EvalPtr>, AllocError> {
+  const ex = unit.exprRef(id)
+  if (!(try tickStep(a, state, ex.span))) { return .Ok(.None) }
+  if (ex.kind == ExprKind.DeclRef) { return evalLValuePlace(a, state, unit, id, ctx) }
+  if (ex.kind == ExprKind.Subscript) {
+    var place = match try evalReadPlace(a, state, unit, ex.lhs, ctx) { .Some(p) => p, .None => { return .Ok(.None) } }
+    const at = match try evalIndex(a, state, unit, ex, ctx) { .Some(value) => value, .None => { return .Ok(.None) } }
+    if (at >= ctx.types.valueNode(unit.exprRef(ex.lhs).ty).arrayLen) {
+      _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "subscript index out of bounds in static evaluation", ex.span)
+      return .Ok(.None)
+    }
+    try place.steps.push({ .kind = PlaceStepKind.Index, .index = at < @cast<u64>(~0u32) ? @cast<u32>(at) : ~0u32 })
+    return .Ok(.Some(place))
+  }
+  const isPointer = ex.kind == ExprKind.UnaryOp || ex.isArrow
+  if (!isPointer) {
+    var place = match try evalReadPlace(a, state, unit, ex.lhs, ctx) { .Some(p) => p, .None => { return .Ok(.None) } }
+    return addField(a, state, unit, ex, unit.exprRef(ex.lhs).ty, place, ctx)
+  }
+  const pointer = try evalPointer(a, state, unit, ex.lhs, ctx)
+  if (hasLeft(state)) { return .Ok(.None) }
+  var target: Option<EvalPtr> = .None
+  if let .Some(pid) = parseCtfePtrId(&pointer) { target = try cloneStatePtrById(a, state, pid) }
+  var place = match target {
+    .Some(p) => p,
+    .None => {
+      const message = ex.isArrow ? "null arrow dereference in static evaluation" : "cannot dereference pointer in static evaluation"
+      _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, message, ex.span)
+      return .Ok(.None)
+    },
+  }
+  settleOffset(&mut place)
+  // The whole value has to be there, as for a read of it.
+  if (Type.isVariant(&(try evalReadPtr(a, state, &place, ctx, ex.span)), .None)) { return .Ok(.None) }
+  if (!ex.isArrow) { return .Ok(.Some(place)) }
+  return addField(a, state, unit, ex, ctx.types.node(ctx.types.unbrandValue(unit.exprRef(ex.lhs).ty)).inner, place, ctx)
 }
 
 fn evalSubscriptExpr<'a>(
@@ -3202,27 +3347,18 @@ fn evalSubscriptExpr<'a>(
   const uqBase = ctx.types.unbrandValue(baseEx.ty)
   const bNode = ctx.types.node(uqBase)
   // The element is read after an index that changes the array.
-  const late = bNode.kind == TypeKind.Array && mayChange(unit, ex.rhs) ? stepsToLocal(unit, ex.lhs, ctx) : 0
-  state.steps += late
-  if (late == 0 && (Slices.isSliceFatPtrType(ctx.types, uqBase) || bNode.kind == TypeKind.Array)) {
+  if (bNode.kind == TypeKind.Array && mayChange(unit, ex.rhs) && isInMemory(unit, ex.lhs, ctx)) {
+    // The step of this expression is counted.
+    state.steps--
+    const place = match try evalReadPlace(a, state, unit, exprId, ctx) { .Some(p) => p, .None => { return .Ok(placeholderConstVal()) } }
+    return .Ok(match try evalReadPtr(a, state, &place, ctx, ex.span) { .Some(value) => value, .None => placeholderConstVal() })
+  }
+  if (Slices.isSliceFatPtrType(ctx.types, uqBase) || bNode.kind == TypeKind.Array) {
     const baseVal = try evalArrayBase(a, state, unit, ex.lhs, ctx)
-    const idxVal = try evalExpr(a, state, unit, ex.rhs, ctx)
-    if (hasLeft(state)) {
-      return .Ok(placeholderConstVal())
-    }
-    const idx = match extractIndex(&idxVal) {
-      .Some(value) => value,
-      .None => {
-        _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "non-integer subscript in static evaluation", ex.span)
-        return .Ok(placeholderConstVal())
-      },
-    }
-    if (idx < 0) {
-      _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "negative index in static evaluation", ex.span)
-      return .Ok(placeholderConstVal())
-    }
+    if (hasLeft(state)) { return .Ok(placeholderConstVal()) }
+    const idx = match try evalIndex(a, state, unit, ex, ctx) { .Some(value) => value, .None => { return .Ok(placeholderConstVal()) } }
     if let .Some(view) = viewOf(&baseVal, ctx.types) {
-      const place = match try elementPlace(a, state, view, @cast<u64>(idx), false, ex.span) {
+      const place = match try elementPlace(a, state, view, idx, false, ex.span) {
         .Some(p) => p, .None => { return .Ok(placeholderConstVal()) },
       }
       return .Ok(match try evalReadPtr(a, state, &place, ctx, ex.span) { .Some(v) => v, .None => placeholderConstVal() })
@@ -3233,7 +3369,7 @@ fn evalSubscriptExpr<'a>(
       if (ui < bs.len) {
         return .Ok(makeU64OfTy(@cast<u64>(bs[ui]), ex.ty, ctx.types, ctx.target))
       }
-    } else if let .Some(element) = try elementAt(a, ctx.types, &baseVal, @cast<u64>(idx), ctx.target) {
+    } else if let .Some(element) = try elementAt(a, ctx.types, &baseVal, idx, ctx.target) {
       return .Ok(element)
     }
     _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "subscript index out of bounds in static evaluation", ex.span)
@@ -4363,6 +4499,8 @@ fn makeInitialState(a: AllocRef) -> EvalState {
     .isCallOnly = false,
     .toDrop = 0,
     .flat = Flat.new(a),
+    .lost = 0,
+    .isLimited = false,
   }
 }
 
@@ -4388,19 +4526,9 @@ pub fn evalConstFnCall<'a>(
     },
   }
   var state = makeInitialState(a)
-  if let .Some(result) = try state.flat.call(a, bodyIdx, args, ctx, &mut state.steps, state.maxSteps, state.maxDepth) {
-    *isCallOnly = false
-    return .Ok(EvalOutcome.Ok { .val = result })
-  }
-  const fnBody = &ctx.constFnBodies[bodyIdx]
-  _ = try pushArgFrame(a, &mut state, fnBody, args, callSpan, ctx)
   for (var i = 0usize; i < args.len; i++) { state.toDrop += try countOwned(a, &args[i], ctx) }
-  _ = try evalStmtNode(a, &mut state, &fnBody.bodyTyped, fnBody.rootStmtId, false, ctx)
-  _ = state.frames.pop()
   var res = placeholderConstVal()
-  if (!state.failed) {
-    _ = try writeCallReturn(a, &mut state, fnBody.retTy, FlowKind.Normal, callSpan, ctx, &mut res)
-  }
+  _ = try runBody(a, &mut state, bodyIdx, args, 0, callSpan, ctx, &mut res)
   try checkDrops(a, &mut state, &res, callSpan, ctx)
   *isCallOnly = state.isCallOnly
   if (state.failed) {
