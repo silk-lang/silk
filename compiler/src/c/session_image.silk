@@ -33,6 +33,7 @@ const SUPPORTED: bool = Target.os == TargetOs.Linux && Type.sizeOf<usize>() == 8
 static if (Target.os == TargetOs.Linux) {
   extern fn mmap(addr: *void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *void
   extern fn munmap(addr: *void, len: usize) -> i32
+  extern fn madvise(addr: *void, len: usize, advice: i32) -> i32
   extern fn lseek(fd: i32, offset: i64, origin: i32) -> i64
 }
 
@@ -48,19 +49,24 @@ const MAP_ANONYMOUS: i32 = 32
 const MAP_NORESERVE: i32 = 0x4000
 const MAP_FIXED_NOREPLACE: i32 = 0x100000
 const MAGIC: u64 = 0x31474D4953535343 // "CSSSIMG1"
+// Values for `madvise`: have the pages of a range ready, to be read or to be written to.
+const MADV_POPULATE_READ: i32 = 22
+const MADV_POPULATE_WRITE: i32 = 23
 const VTABLE_WORDS: usize = 8
 const SMALL: usize = 1024
 const SMALL_LISTS: usize = SMALL / 16 + 1
 const LARGE_LISTS: usize = 8 * 32
 // Less text than this is not worth a file.
 const MIN_TEXT: usize = 8192
+// The arena gets its pages in steps of up to this size.
+const STEP: usize = 64 << 10
 // How much a file may grow beyond twice its first size before a new one is started.
 const SLACK: usize = 6 << 20
 // How many files one cache keeps.
 const MAX_FILES: usize = 8
 const PREFIX: str = "session_"
-// Addresses that differ in the bits from this one on are far from each other.
-const FAR: usize = 44
+// Above the memory of a process. Some kernels have a page there, at one address for all.
+const KERNEL: usize = 0x8000000000000000usize
 
 owned struct Sessions {
   pp: PpSession,
@@ -85,6 +91,9 @@ struct Arena {
   first: usize,
   // How much text the processes read whose work is in the file.
   text: usize,
+  // Up to where this process has asked for pages, and where it began to.
+  ready: usize,
+  since: usize,
 }
 
 // The size that a request is rounded up to, and the list of such blocks.
@@ -131,7 +140,26 @@ impl Arena {
     const start = (self.top + align - 1) & ~(align - 1)
     if (start + class.size > BASE + RESERVED) { return .Err(AllocError.OutOfMemory) }
     self.top = start + class.size
+    if (self.top > self.ready) { self.prepare(start, class.size) }
     return .Ok(unsafe { @cast<*void>(start) })
+  }
+
+  // Has the kernel make several pages at once, which costs much less than a fault for each. Not those of
+  // a large block: it can be a table that stays almost empty.
+  fn prepare(self: &mut Self, start: usize, size: usize) {
+    static if (Target.os == TargetOs.Linux) {
+      if (size <= STEP / 2) {
+        const from = (start > self.ready ? start : self.ready) & ~(PAGE - 1)
+        const used = start - self.since
+        const more = used < 4 * PAGE ? 4 * PAGE : used < STEP ? used : STEP
+        self.ready = (start + size + more) & ~(PAGE - 1)
+        if (self.ready > BASE + RESERVED) { self.ready = BASE + RESERVED }
+        // An old kernel refuses. Then every page comes with its first use.
+        unsafe { _ = madvise(@cast<*void>(from), self.ready - from, MADV_POPULATE_WRITE) }
+        return
+      }
+    }
+    self.ready = start + size
   }
 }
 
@@ -205,6 +233,11 @@ pub struct Image {
   began: u64,
 }
 
+static endsProcess: bool = false
+
+/// Tells that the process ends after the next compilation, which then leaves its session to the system.
+pub fn endAfterCompile() { unsafe { endsProcess = true } }
+
 static if (Target.os == TargetOs.Linux) {
   fn mapNew() -> *Arena {
     unsafe {
@@ -241,7 +274,13 @@ static if (Target.os == TargetOs.Linux) {
         const rest = @cast<*void>(BASE + file)
         const flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE
         const more = mmap(rest, RESERVED - file, PROT_READ_WRITE, flags, -1, 0)
-        if (more == rest) { return .Ok(arena) }
+        if (more == rest) {
+          // Most of it is read, a little here and there.
+          _ = madvise(got, file, MADV_POPULATE_READ)
+          (*arena).ready = BASE + file
+          (*arena).since = BASE + file
+          return .Ok(arena)
+        }
         if (@cast<isize>(more) != -1) { _ = munmap(more, RESERVED - file) }
       }
       _ = munmap(got, file)
@@ -340,13 +379,92 @@ unsafe fn skipTo(fd: i32, offset: usize) -> bool {
   }
 }
 
-// Whether the page at `offset` in the arena has only zeros.
-unsafe fn isZero(offset: usize) -> bool {
-  const words = @cast<*const usize>(BASE + offset)
-  for (var i: usize = 0; i < PAGE / 8; i++) {
-    if (*(words + i) != 0) { return false }
+// Writes a part of the arena.
+unsafe fn writeAll(fd: i32, from: usize, to: usize) -> bool {
+  var done = from
+  while (done < to) {
+    const n = os_fs.write(fd, @cast<*const void>(BASE + done), to - done)
+    if (n < 0 && os_fs.errno() == os_fs.EINTR) { continue }
+    if (n <= 0) { return false }
+    done += @cast<usize>(n)
   }
   return true
+}
+
+// The memory of this process outside of the arena, as pairs of a start and an end.
+fn otherMemory(a: AllocRef) -> Result<Vec<usize>, AllocError> {
+  var out = Vec<usize>.new(a)
+  var maps = match fs.readFile(a, "/proc/self/maps") { .Ok(text) => text, .Err(_) => { return .Ok(out) } }
+  const text = maps.asBytes()
+  for (var at: usize = 0; at < text.len; at++) {
+    var value: usize = 0
+    var first: usize = 0
+    while (at < text.len && text[at] != ' ') {
+      if (text[at] == '-') {
+        first = value
+        value = 0
+      } else {
+        const digit = text[at]
+        value = value * 16 + @cast<usize>(digit <= '9' ? digit - '0' : digit - 'a' + 10)
+      }
+      at++
+    }
+    if ((first != BASE && value > BASE + RESERVED || value <= BASE) && first < KERNEL) {
+      const n = out.len()
+      if (n > 0 && out.asSlice()[n - 1] == first) {
+        out.asMutSlice()[n - 1] = value
+      } else {
+        try out.push(first)
+        try out.push(value)
+      }
+    }
+    while (at < text.len && text[at] != '\n') { at++ }
+  }
+  return .Ok(out)
+}
+
+enum Content { Zeros, Data, Stray }
+
+// Which words of the arena can be addresses outside of it.
+struct Bounds<'a> {
+  ranges: &'a [usize],
+  // From the first to the last. Few numbers are between a program that is loaded high and its stack.
+  start: usize,
+  span: usize,
+}
+
+impl Bounds {
+  // Nothing if the ranges are not known, or if small numbers would look like addresses.
+  fn around<'a>(ranges: &'a [usize]) -> Option<Bounds<'a>> {
+    const n = ranges.len
+    if (n == 0 || ranges[0] < 0x10000) { return .None }
+    return .Some({ .ranges = ranges, .start = ranges[0], .span = ranges[n - 1] - ranges[0] })
+  }
+
+  // What the page at `offset` in the arena has.
+  unsafe fn look(self: &Self, offset: usize) -> Content {
+    const words = @cast<*const usize>(BASE + offset)
+    const start = self.start
+    const span = self.span
+    var all: usize = 0
+    for (var i: usize = 0; i < PAGE / 8; i += 4) {
+      const a = *(words + i)
+      const b = *(words + i + 1)
+      const c = *(words + i + 2)
+      const d = *(words + i + 3)
+      all |= a | b | c | d
+      if (a - start >= span && b - start >= span && c - start >= span && d - start >= span) { continue }
+      if (self.has(a) || self.has(b) || self.has(c) || self.has(d)) { return .Stray }
+    }
+    return all == 0 ? .Zeros : .Data
+  }
+
+  fn has(self: &Self, word: usize) -> bool {
+    for (var k: usize = 0; k + 1 < self.ranges.len; k += 2) {
+      if (word >= self.ranges[k] && word < self.ranges[k + 1]) { return true }
+    }
+    return false
+  }
 }
 
 impl Image {
@@ -367,6 +485,8 @@ impl Image {
         if (!mapped) {
           (*arena).key = full
           (*arena).top = (BASE + Type.sizeOf<Arena>() + 15) & ~15usize
+          (*arena).ready = BASE
+          (*arena).since = BASE
         }
         var out = Image { .arena = arena, .alloc = bind(arena), .mapped = mapped, .mixed = true, .began = began }
         if (!mapped) {
@@ -402,30 +522,77 @@ impl Image {
   pub fn save(self: &mut Self, a: AllocRef, directory: &[u8], key: ContentHash, input: &[u8]) -> Result<bool, AllocError> {
     unsafe {
       var arena = &mut *self.arena
-      var sessions = &mut *@cast<*Sessions>(arena.root)
-      const own = try sessions.pp.sources.sizeOf(input)
-      const text = sessions.pp.sources.bytesRead - own
-      if (text < (self.mapped ? 2 * MIN_TEXT : MIN_TEXT) || sessions.pp.sources.torn) { return .Ok(false) }
-      try self.separate(input)
-      try sessions.pp.sources.noteFolders(a, self.began)
-      arena.text += text
-      const size = arena.top - BASE
+      var sources = &mut (*self.preprocessor()).sources
+      const text = sources.bytesRead - try sources.sizeOf(input)
+      if (text < (self.mapped ? 2 * MIN_TEXT : MIN_TEXT) || sources.torn) { return .Ok(false) }
       var path = try pathFor(a, directory, key)
-      if (!self.mapped) {
-        arena.first = size
-      } else if (size > 2 * arena.first + SLACK) {
-        // Too much of it is no longer used. The next process starts again.
-        _ = fs.removeFile(a, path.asStr())
+      var fresh = try ByteBuf.fromStr(a, path.asStr())
+      try fresh.pushStr(".new")
+      // First of all: of several processes that come here at about the same time, one does the work.
+      const fd = os_fs.open(try fresh.asCStr(), os_fs.O_WRONLY | os_fs.O_CREAT | os_fs.O_EXCL | os_fs.O_CLOEXEC, 0o644)
+      if (fd < 0) {
+        // Another process is writing it, or stopped while it did.
+        var batch = StatBatch.new(a)
+        const other = try batch.stat(fresh.asBytes())
+        if (other.exists && unixNowSecs() - other.mtimeSec > 60) { _ = os_fs.unlink(try fresh.asCStr()) }
         return .Ok(false)
       }
-      // Another process may have left more in the meantime.
-      if (try heldText(a, path.asStr(), arena.key) >= arena.text) { return .Ok(false) }
-      arena.magic = MAGIC
-      arena.size = @cast<u64>(size)
-      for (var i: usize = 0; i < VTABLE_WORDS; i++) { arena.vtable[i] = 0 }
-      if (!try self.closed(a, size)) { return .Ok(false) }
-      return self.write(a, directory, path.asStr(), size)
+      arena.text += text
+      const written = self.write(a, fd, path.asStr(), input)
+      const closed = os_fs.close(fd) == 0
+      var done = match &written { .Ok(good) => *good && closed, .Err(_) => false }
+      if (done) {
+        // ext4 writes a file to the disk at once if it takes the place of another.
+        if (Type.isVariant(&fs.removeFile(a, path.asStr()), .Err)) { try makeRoom(a, directory) }
+        done = os_fs.rename(try fresh.asCStr(), try path.asCStr()) == 0
+      }
+      if (!done) { _ = os_fs.unlink(try fresh.asCStr()) }
+      return match written { .Ok(_) => .Ok(done), .Err(oom) => .Err(oom) }
     }
+  }
+
+  // Writes the session to `fd` if it knows much more than the file at `path`.
+  unsafe fn write(self: &mut Self, a: AllocRef, fd: i32, path: str, input: &[u8]) -> Result<bool, AllocError> {
+    var arena = &mut *self.arena
+    // Another process may have left as much in the meantime.
+    const held = try heldText(a, path, arena.key)
+    if (held > 0 && held + 2 * MIN_TEXT > arena.text) { return .Ok(false) }
+    try self.separate(input)
+    try (*self.preprocessor()).sources.noteFolders(a, self.began)
+    const size = arena.top - BASE
+    if (!self.mapped) {
+      arena.first = size
+    } else if (size > 2 * arena.first + SLACK) {
+      // Too much of it is no longer used. The next process starts again.
+      _ = fs.removeFile(a, path)
+      return .Ok(false)
+    }
+    arena.magic = MAGIC
+    arena.size = @cast<u64>(size)
+    for (var i: usize = 0; i < VTABLE_WORDS; i++) { arena.vtable[i] = 0 }
+    var ranges = try otherMemory(a)
+    const bounds = match Bounds.around(ranges.asSlice()) { .Some(found) => found, .None => { return .Ok(false) } }
+    // Unused parts of tables and freed blocks are zero. Pages of zeros take no place in the file. The
+    // others are written while they are still near to the processor.
+    var from: usize = 0
+    var at: usize = 0
+    while (at < size) {
+      const content = bounds.look(at)
+      if (content == .Stray) { return .Ok(false) }
+      // The file has to end where the arena does.
+      const isData = content == .Data || at + PAGE >= size
+      const next = at + PAGE < size ? at + PAGE : size
+      if (from < at && (!isData || at - from >= STEP)) {
+        if (!writeAll(fd, from, at)) { return .Ok(false) }
+        from = at
+      }
+      if (!isData) {
+        from = next
+        if (!skipTo(fd, next)) { return .Ok(false) }
+      }
+      at = next
+    }
+    return .Ok(writeAll(fd, from, size))
   }
 
   // Gives back what the session has outside of the arena.
@@ -440,102 +607,13 @@ impl Image {
     try sessions.decl.types.makeRoom()
     return sessions.decl.moveConstVals(self.alloc)
   }
-
-  // Whether nothing in the arena can be an address outside of it.
-  unsafe fn closed(self: &Self, a: AllocRef, size: usize) -> Result<bool, AllocError> {
-    var maps = match fs.readFile(a, "/proc/self/maps") { .Ok(text) => text, .Err(_) => { return .Ok(false) } }
-    const text = maps.asBytes()
-    var starts = Vec<usize>.new(a)
-    var ends = Vec<usize>.new(a)
-    for (var at: usize = 0; at < text.len; at++) {
-      var value: usize = 0
-      var first: usize = 0
-      while (at < text.len && text[at] != ' ') {
-        if (text[at] == '-') {
-          first = value
-          value = 0
-        } else {
-          const digit = text[at]
-          value = value * 16 + @cast<usize>(digit <= '9' ? digit - '0' : digit - 'a' + 10)
-        }
-        at++
-      }
-      if (first != BASE && value > BASE + RESERVED || value <= BASE) {
-        const n = ends.len()
-        if (n > 0 && ends.asSlice()[n - 1] == first) {
-          ends.asMutSlice()[n - 1] = value
-        } else {
-          try starts.push(first)
-          try ends.push(value)
-        }
-      }
-      while (at < text.len && text[at] != '\n') { at++ }
-    }
-    const from = starts.asSlice()
-    const to = ends.asSlice()
-    const words = @cast<*const usize>(self.arena)
-    // Programs and their heaps are far below shared libraries and stacks. Few numbers are near either.
-    var low: usize = 0
-    while (low + 1 < from.len && from[low + 1] >> FAR == from[0] >> FAR) { low++ }
-    if (from.len == 0 || from[0] < 0x10000) { return .Ok(false) }
-    const start = from[0]
-    const span = to[low] - start
-    const above = low + 1 < from.len ? from[low + 1] : start
-    const reach = low + 1 < from.len ? to[from.len - 1] - above : span
-    for (var i: usize = 0; i < size / 8; i++) {
-      const word = *(words + i)
-      if (word - start >= span && word - above >= reach) { continue }
-      for (var k: usize = 0; k < from.len; k++) {
-        if (word >= from[k] && word < to[k]) { return .Ok(false) }
-      }
-    }
-    return .Ok(true)
-  }
-
-  unsafe fn write(self: &Self, a: AllocRef, directory: &[u8], path: str, size: usize) -> Result<bool, AllocError> {
-    var fresh = try ByteBuf.fromStr(a, path)
-    try fresh.pushStr(".new")
-    const fd = os_fs.open(try fresh.asCStr(), os_fs.O_WRONLY | os_fs.O_CREAT | os_fs.O_EXCL | os_fs.O_CLOEXEC, 0o644)
-    if (fd < 0) {
-      // Another process is writing it, or stopped while it did.
-      var batch = StatBatch.new(a)
-      const other = try batch.stat(fresh.asBytes())
-      if (other.exists && unixNowSecs() - other.mtimeSec > 60) { _ = os_fs.unlink(try fresh.asCStr()) }
-      return .Ok(false)
-    }
-    // Unused parts of tables and freed blocks are zero. Pages of zeros take no place in the file.
-    var done: usize = 0
-    while (done < size) {
-      if (done % PAGE == 0) {
-        var from = done
-        while (from + PAGE < size && isZero(from)) { from += PAGE }
-        if (from != done && !skipTo(fd, from)) { break }
-        done = from
-      }
-      var end = (done | (PAGE - 1)) + 1
-      while (end < size && (end + PAGE >= size || !isZero(end))) { end += PAGE }
-      const n = os_fs.write(fd, @cast<*const void>(BASE + done), (end < size ? end : size) - done)
-      if (n < 0 && os_fs.errno() == os_fs.EINTR) { continue }
-      if (n <= 0) { break }
-      done += @cast<usize>(n)
-    }
-    var ok = os_fs.close(fd) == 0 && done == size
-    if (ok) {
-      if (!self.mapped) { try makeRoom(a, directory) }
-      // ext4 writes a file to the disk at once if it takes the place of another.
-      _ = fs.removeFile(a, path)
-      var target = try ByteBuf.fromStr(a, path)
-      ok = os_fs.rename(try fresh.asCStr(), try target.asCStr()) == 0
-    }
-    if (!ok) { _ = os_fs.unlink(try fresh.asCStr()) }
-    return .Ok(ok)
-  }
 }
 
 impl Drop for Image {
   fn drop(self: &mut Self) {
     static if (SUPPORTED) {
       unsafe {
+        if (endsProcess) { return }
         _ = self.separate("")
         _ = munmap(@cast<*void>(BASE), RESERVED)
       }
