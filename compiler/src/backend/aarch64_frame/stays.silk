@@ -1,0 +1,307 @@
+//! Registers for values in memory, for as long as one is left over where they are read more than once.
+//!
+//! A value has one home for as long as it lives, and one that meets a use of every register somewhere has it in
+//! memory. Between two calls there often is a register that nothing uses, so several reads there can share one load.
+//! Such a stretch may go on into the next block where that can only be entered from this one.
+//!
+//! The home in memory keeps the value all the time. So the emitter may end a stay early, or not begin it at all.
+import backend.aarch64_frame.busy {
+  Busy,
+  FP_CALLERS,
+  FP_CALLER_COUNT,
+  FP_NEVER_ABI,
+  GP_BESIDE_CALLS,
+  GP_CALLERS,
+  GP_CALLER_COUNT,
+  fpReg,
+  gpReg,
+}
+import backend.aarch64_frame.liveness { hasPointInRange }
+import backend.aarch64_frame.types { Interval, MemFuse, Stay, USIZE_MAX }
+import backend.ssa_function { BlockExit, Operation, SsaFunction, none }
+import std.collections.slice as slice
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { Ordering }
+
+/// What `findStays` knows about the finished plan. Where values are read only decides what is worth a register.
+pub struct StayInputs<'a> {
+  pub function: &'a SsaFunction,
+  pub order: &'a [usize],
+  pub starts: &'a [usize],
+  pub exits: &'a [usize],
+  pub intervals: &'a [Interval],
+  pub sizes: &'a [usize],
+  // The places in memory, zero for a value without one.
+  pub offsets: &'a [i64],
+  // Not zero for the values that must be in memory.
+  pub noRegister: &'a [u8],
+  pub noVector: &'a [u8],
+  pub skipped: &'a [u8],
+  pub memFuse: &'a [usize],
+  pub memFuses: &'a [MemFuse],
+  // The value whose home a widened one shares, or USIZE_MAX. May be empty.
+  pub aliases: &'a [usize],
+  // The instructions that the end of each block takes in.
+  pub fusedNot: &'a [usize],
+  pub fusedCompare: &'a [usize],
+  pub fusedTest: &'a [usize],
+  pub fusedSecond: &'a [usize],
+  // Blocks in front of the prologue, or USIZE_MAX.
+  pub leaf: usize,
+}
+
+/// The registers of one bank, and where instructions change those of the caller.
+pub struct StayBank<'a> {
+  pub busy: &'a mut Busy,
+  // The registers nothing may take: those with a constant for the whole function.
+  pub taken: u32,
+  // The registers of the callee that are saved already.
+  pub saved: u32,
+  pub clobbers: &'a [usize],
+  pub otherClobbers: &'a [usize],
+  pub calls: &'a [usize],
+  pub isFloat: bool,
+}
+
+struct Read {
+  // The value named, which may share the home of the one the read is listed for.
+  named: usize,
+  point: usize,
+  // One-based, with zero ending the list.
+  next: usize,
+}
+
+struct Wanted {
+  value: usize,
+  reads: usize,
+}
+
+// The first and last read of each value, one-based, and at how many points it is read.
+struct Walk {
+  heads: Vec<usize>,
+  tails: Vec<usize>,
+  counts: Vec<usize>,
+}
+
+fn byReads(a: &Wanted, b: &Wanted) -> Ordering {
+  if (a.reads != b.reads) { return a.reads > b.reads ? Ordering.Less : Ordering.Greater }
+  return a.value < b.value ? Ordering.Less : a.value > b.value ? Ordering.Greater : Ordering.Equal
+}
+
+fn byStart(a: &Stay, b: &Stay) -> Ordering {
+  if (a.from != b.from) { return a.from < b.from ? Ordering.Less : Ordering.Greater }
+  if (a.isLoaded != b.isLoaded) { return a.isLoaded ? Ordering.Less : Ordering.Greater }
+  return a.value < b.value ? Ordering.Less : a.value > b.value ? Ordering.Greater : Ordering.Equal
+}
+
+fn isInMemory(from: &StayInputs, value: usize) -> bool {
+  if (value >= from.offsets.len || from.offsets[value] == 0 || from.sizes[value] != 8) { return false }
+  const kind = from.function.value(@cast<u64>(value)).kind
+  if ((kind.isFloat() ? from.noVector[value] : from.noRegister[value]) != 0) { return false }
+  return !kind.isVector() && !kind.isUnit() && (kind.isFloat() ? kind.bits == 32 || kind.bits == 64 : kind.bits <= 64)
+}
+
+fn noteRead(from: &StayInputs, walk: &mut Walk, reads: &mut Vec<Read>, value: u64, point: usize, depth: usize) -> Result<bool, AllocError> {
+  const named = @cast<usize>(value)
+  if (value == none() || named >= from.offsets.len || from.function.isConstant(value)) { return .Ok(false) }
+  if (isInMemory(from, named)) {
+    const home = named < from.aliases.len && from.aliases[named] != USIZE_MAX ? from.aliases[named] : named
+    // Whatever is read outside its interval may have lost its place to another value.
+    if (point <= from.intervals[home].start || point > from.intervals[home].end) { return .Ok(false) }
+    const last = walk.tails.asSlice()[home]
+    if (last != 0 && reads.asSlice()[last - 1].point == point && reads.asSlice()[last - 1].named == named) { return .Ok(true) }
+    if (last == 0 || reads.asSlice()[last - 1].point != point) { walk.counts.asMutSlice()[home] += 1 }
+    try reads.push(Read { .named = named, .point = point, .next = 0 })
+    const count = reads.len()
+    if (last == 0) { walk.heads.asMutSlice()[home] = count } else { reads.asMutSlice()[last - 1].next = count }
+    walk.tails.asMutSlice()[home] = count
+    return .Ok(true)
+  }
+  // An instruction that another one took in reads its operands there.
+  const producer = from.function.producerOf(value)
+  if (depth == 8 || producer >= from.skipped.len || from.skipped[producer] == 0) { return .Ok(false) }
+  const operands = from.function.operandsOf(producer)
+  for (var i: usize = 0; i < operands.len; i++) { _ = try noteRead(from, walk, reads, operands[i], point, depth + 1) }
+  return .Ok(true)
+}
+
+fn noteInstruction(from: &StayInputs, walk: &mut Walk, reads: &mut Vec<Read>, id: usize, point: usize) -> Result<bool, AllocError> {
+  const operands = from.function.operandsOf(id)
+  for (var i: usize = 0; i < operands.len; i++) { _ = try noteRead(from, walk, reads, operands[i], point, 0) }
+  if (id < from.memFuse.len && from.memFuse[id] != USIZE_MAX) {
+    const address = &from.memFuses[from.memFuse[id]]
+    _ = try noteRead(from, walk, reads, address.base, point, 0)
+    _ = try noteRead(from, walk, reads, address.idx, point, 0)
+  }
+  return .Ok(true)
+}
+
+fn noteBlock(from: &StayInputs, walk: &mut Walk, reads: &mut Vec<Read>, b: usize) -> Result<bool, AllocError> {
+  const block = from.function.block(b)
+  const ids = block.instructions.asSlice()
+  const atExit: [4]usize = { from.fusedNot[b], from.fusedCompare[b], from.fusedTest[b], from.fusedSecond[b] }
+  for (var i: usize = 0; i < ids.len; i++) {
+    const id = ids[i]
+    if (from.function.instructionRef(id).removed || from.skipped[id] != 0) { continue }
+    if (id == atExit[0] || id == atExit[1] || id == atExit[2] || id == atExit[3]) { continue }
+    _ = try noteInstruction(from, walk, reads, id, from.starts[b] + i)
+  }
+  const point = from.exits[b]
+  for (var i: usize = 0; i < 4; i++) {
+    if (atExit[i] != USIZE_MAX) { _ = try noteInstruction(from, walk, reads, atExit[i], point) }
+  }
+  const values: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+  for (var i: usize = 0; i < 4; i++) { _ = try noteRead(from, walk, reads, values[i], point, 0) }
+  const edges = block.edges.asSlice()
+  for (var e: usize = 0; e < edges.len; e++) {
+    const passed = edges[e].arguments.asSlice()
+    for (var i: usize = 0; i < passed.len; i++) { _ = try noteRead(from, walk, reads, passed[i], point, 0) }
+  }
+  return .Ok(true)
+}
+
+fn span(start: usize, end: usize) -> Interval {
+  return Interval { .start = start, .end = end, .hasStart = false, .hasEnd = false, .unmarked = false }
+}
+
+// The first read after `at` that is at another point.
+fn nextPoint(reads: &[Read], at: usize) -> usize {
+  var next = reads[at - 1].next
+  while (next != 0 && reads[next - 1].point == reads[at - 1].point) { next = reads[next - 1].next }
+  return next
+}
+
+// The registers that keep a value loaded before `from` until `to` is done with it.
+fn keepers(bank: &StayBank, from: usize, to: usize) -> u32 {
+  if (!hasPointInRange(bank.clobbers, from, to)) { return bank.saved | (bank.isFloat ? FP_CALLERS : GP_CALLERS) }
+  if (hasPointInRange(bank.otherClobbers, from, to) || (to > from && hasPointInRange(bank.calls, from, to - 1))) { return bank.saved }
+  return bank.saved | (bank.isFloat ? FP_NEVER_ABI : GP_BESIDE_CALLS)
+}
+
+// Gives the value with the reads from `head` on a register wherever two or more of them can share it.
+fn takeStretches(a: AllocRef, bank: &mut StayBank, reads: &[Read], home: usize, head: usize, stays: &mut Vec<Stay>) -> Result<bool, AllocError> {
+  var at = head
+  while (at != 0) {
+    // The load comes right before the first instruction that reads the value, so the register has to be free there.
+    const from = reads[at - 1].point
+    var busy = bank.taken
+    var known = from
+    var best: u32 = 0
+    var stop = nextPoint(reads, at)
+    const second = stop
+    while (stop != 0) {
+      const to = reads[stop - 1].point
+      busy |= try bank.busy.over(a, &span(known, to), false)
+      const free = keepers(bank, from, to) & ~busy
+      if (free == 0) { break }
+      best = free
+      known = to
+      stop = nextPoint(reads, stop)
+    }
+    if (best == 0) {
+      at = second
+      continue
+    }
+    const bit = @cast<usize>(@ctz(best))
+    bank.busy.take(bit, &span(from, known))
+    const reg = bank.isFloat ? fpReg(bit) : gpReg(bit)
+    const first = stays.len()
+    try stays.push(Stay { .value = home, .from = from, .to = known, .reg = reg, .isFloat = bank.isFloat, .isLoaded = true })
+    for (; at != stop; at = reads[at - 1].next) {
+      const named = reads[at - 1].named
+      var isKnown = false
+      for (var s = first; s < stays.len(); s++) { if (stays.asSlice()[s].value == named) { isKnown = true } }
+      if (!isKnown) {
+        try stays.push(Stay { .value = named, .from = from, .to = known, .reg = reg, .isFloat = bank.isFloat, .isLoaded = false })
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+// Whether `next` comes right after `b` and is entered only from there.
+fn goesOn(from: &StayInputs, entries: &[usize], b: usize, next: usize) -> bool {
+  if (entries[next] != 1 || next == 0) { return false }
+  const edges = from.function.block(b).edges.asSlice()
+  for (var e: usize = 0; e < edges.len; e++) { if (edges[e].block == next) { return true } }
+  return false
+}
+
+// Whether `b` does more than to compare and branch. The emitter may repeat a block that does not in front of a jump to
+// it, and then the blocks behind it are entered without what was loaded here.
+fn hasWork(from: &StayInputs, b: usize) -> bool {
+  const ids = from.function.block(b).instructions.asSlice()
+  for (var i: usize = 0; i < ids.len; i++) {
+    const id = ids[i]
+    const inst = from.function.instructionRef(id)
+    if (inst.removed || from.skipped[id] != 0 || id == from.fusedNot[b] || id == from.fusedCompare[b]) { continue }
+    const isMarker = match inst.operation {
+      Operation.SlotStart { .. } => true,
+      Operation.SlotEnd { .. } => true,
+      _ => false,
+    }
+    if (!isMarker) { return true }
+  }
+  return false
+}
+
+fn isCold(from: &StayInputs, b: usize) -> bool {
+  const exit = from.function.block(b).exit
+  return exit == BlockExit.Trap || exit == BlockExit.Unreachable || (from.leaf != USIZE_MAX && (b == 0 || b == from.leaf))
+}
+
+/// The stays worth having, by where they begin.
+pub fn findStays(a: AllocRef, from: &StayInputs, general: &mut StayBank, floating: &mut StayBank) -> Result<Vec<Stay>, AllocError> {
+  var stays = Vec<Stay>.new(a)
+  const count = from.offsets.len
+  var any = false
+  for (var v: usize = 0; v < count && !any; v++) { any = isInMemory(from, v) }
+  if (!any) { return .Ok(stays) }
+  const blockCount = from.function.blockCount()
+  var entryList = try Vec<usize>.zeroed(a, blockCount)
+  const entries = entryList.asMutSlice()
+  for (var b: usize = 0; b < blockCount; b++) {
+    const edges = from.function.block(b).edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) { if (edges[e].block < blockCount) { entries[edges[e].block] += 1 } }
+  }
+  var walk = Walk { .heads = try Vec<usize>.zeroed(a, count), .tails = try Vec<usize>.zeroed(a, count), .counts = try Vec<usize>.zeroed(a, count) }
+  var reads = Vec<Read>.new(a)
+  var wanted = Vec<Wanted>.new(a)
+  var rank: usize = 0
+  while (rank < from.order.len) {
+    var b = from.order[rank]
+    rank += 1
+    if (isCold(from, b)) { continue }
+    reads.clear()
+    wanted.clear()
+    _ = try noteBlock(from, &mut walk, &mut reads, b)
+    const goesFurther = hasWork(from, b)
+    while (goesFurther && rank < from.order.len && goesOn(from, entries, b, from.order[rank]) && !isCold(from, from.order[rank])) {
+      b = from.order[rank]
+      rank += 1
+      _ = try noteBlock(from, &mut walk, &mut reads, b)
+    }
+    const found = reads.asSlice()
+    for (var i: usize = 0; i < found.len; i++) {
+      const named = found[i].named
+      const home = named < from.aliases.len && from.aliases[named] != USIZE_MAX ? from.aliases[named] : named
+      const times = walk.counts.asSlice()[home]
+      if (times >= 2) { try wanted.push(Wanted { .value = home, .reads = times }) }
+      walk.counts.asMutSlice()[home] = 0
+      walk.tails.asMutSlice()[home] = 0
+    }
+    if (wanted.len() > 1) { slice.sortBy<Wanted>(wanted.asMutSlice(), byReads) }
+    const list = wanted.asSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      const isFloat = from.function.value(@cast<u64>(list[i].value)).kind.isFloat()
+      const head = walk.heads.asSlice()[list[i].value]
+      if (isFloat) { try takeStretches(a, floating, found, list[i].value, head, &mut stays) } else {
+        try takeStretches(a, general, found, list[i].value, head, &mut stays)
+      }
+    }
+  }
+  if (stays.len() > 1) { slice.sortBy<Stay>(stays.asMutSlice(), byStart) }
+  return .Ok(stays)
+}
