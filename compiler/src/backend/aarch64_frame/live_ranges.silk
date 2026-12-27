@@ -1,0 +1,453 @@
+//! Where the values that may have a register are live, block by block.
+//!
+//! Earlier stages keep one interval per value, from its first live point to its last. A value used on
+//! two sides of a branch then blocks its register, and counts as crossing every call, on paths where it
+//! is dead. [`LiveRanges.of`] walks back from each use and leaves out the blocks in which a value is dead.
+//!
+//! A fused instruction reads the operands of the ones it took in, so a use of such a result is a use of
+//! what it was made of. Within a block the instructions of a pair may trade places, so a value counts as
+//! live to the end of each block that reads it. The interval stays an upper bound for all of this.
+import backend.aarch64_frame.busy { Busy, fpBit, gpBit }
+import backend.aarch64_frame.liveness { hasPointInRange, instClobbersCallerFp, instClobbersCallerGp, instUsesValueFused }
+import backend.aarch64_frame.types { Fusions, Interval, MemFuse, USIZE_MAX, instMayCallHelper, regNone }
+import backend.ssa_function { BlockExit, Definition, SsaFunction, none }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+// One-based links, with zero ending a list.
+struct BlockUse {
+  block: usize,
+  next: usize,
+}
+
+// Chains of fused instructions are short. A value behind a longer one keeps its interval.
+const MOST_FUSED: usize = 12
+
+/// What the plan knows about blocks and fused instructions.
+pub struct RangeInputs<'a> {
+  pub function: &'a SsaFunction,
+  pub order: &'a [usize],
+  pub ranks: &'a [usize],
+  pub starts: &'a [usize],
+  pub exits: &'a [usize],
+  pub instBlock: &'a [usize],
+  pub skipped: &'a [u8],
+  pub fused: &'a [u8],
+  pub memFuse: &'a [usize],
+  pub memFuses: &'a [MemFuse],
+}
+
+struct UseWalk<'a> {
+  from: &'a RangeInputs<'a>,
+  // The first use of each value. USIZE_MAX marks one that keeps its interval.
+  heads: &'a mut [usize],
+}
+
+// The block in which `value` gets its value, or USIZE_MAX.
+fn definitionBlock(from: &RangeInputs, value: usize) -> usize {
+  const info = from.function.value(@cast<u64>(value))
+  return match info.definition {
+    Definition.Parameter => info.owner,
+    Definition.Argument => 0,
+    Definition.InstResult => info.owner < from.instBlock.len ? from.instBlock[info.owner] : USIZE_MAX,
+    _ => USIZE_MAX,
+  }
+}
+
+fn noteUse(walk: &mut UseWalk, uses: &mut Vec<BlockUse>, value: u64, block: usize, depth: usize) -> Result<bool, AllocError> {
+  const v = @cast<usize>(value)
+  if (value == none() || v >= walk.heads.len || walk.from.function.isConstant(value)) { return .Ok(true) }
+  const head = walk.heads[v]
+  if (depth > MOST_FUSED) {
+    walk.heads[v] = USIZE_MAX
+  } else if (head != USIZE_MAX && (head == 0 || uses.asSlice()[head - 1].block != block)) {
+    try uses.push(BlockUse { .block = block, .next = head })
+    walk.heads[v] = uses.len()
+  }
+  const producer = walk.from.function.producerOf(value)
+  if (producer >= walk.from.skipped.len || (walk.from.skipped[producer] == 0 && walk.from.fused[v] == 0)) { return .Ok(true) }
+  // Too deep to follow on: whatever is behind keeps its interval as well.
+  if (depth > 2 * MOST_FUSED) { return .Ok(false) }
+  const operands = walk.from.function.operandsOf(producer)
+  for (var i: usize = 0; i < operands.len; i++) {
+    if (!try noteUse(walk, uses, operands[i], block, depth + 1)) { return .Ok(false) }
+  }
+  return .Ok(true)
+}
+
+fn noteBlock(walk: &mut UseWalk, uses: &mut Vec<BlockUse>, b: usize) -> Result<bool, AllocError> {
+  const from = walk.from
+  const block = from.function.block(b)
+  const instructions = block.instructions.asSlice()
+  for (var i: usize = 0; i < instructions.len; i++) {
+    const id = instructions[i]
+    if (from.function.instructionRef(id).removed) { continue }
+    const operands = from.function.operandsOf(id)
+    for (var o: usize = 0; o < operands.len; o++) {
+      if (!try noteUse(walk, uses, operands[o], b, 0)) { return .Ok(false) }
+    }
+    if (id < from.memFuse.len && from.memFuse[id] != USIZE_MAX) {
+      const address = &from.memFuses[from.memFuse[id]]
+      if (!try noteUse(walk, uses, address.base, b, 0)) { return .Ok(false) }
+      if (!try noteUse(walk, uses, address.idx, b, 0)) { return .Ok(false) }
+    }
+  }
+  const exits: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+  for (var i: usize = 0; i < 4; i++) {
+    if (!try noteUse(walk, uses, exits[i], b, 0)) { return .Ok(false) }
+  }
+  const edges = block.edges.asSlice()
+  for (var e: usize = 0; e < edges.len; e++) {
+    const passed = edges[e].arguments.asSlice()
+    for (var i: usize = 0; i < passed.len; i++) {
+      if (!try noteUse(walk, uses, passed[i], b, 0)) { return .Ok(false) }
+    }
+  }
+  return .Ok(true)
+}
+
+/// The points at which each value is live.
+pub owned struct LiveRanges<'a> {
+  intervals: &'a [Interval],
+  // By value, where its ranges start in `pool`, and how many there are. Without any, its interval is all. Empty if
+  // that holds for all values.
+  firsts: Vec<u32>,
+  counts: Vec<u32>,
+  pool: Vec<Interval>,
+}
+
+impl<'a> LiveRanges<'a> {
+  /// The interval of each value.
+  pub fn whole(a: AllocRef, intervals: &'a [Interval]) -> LiveRanges<'a> {
+    return LiveRanges { .intervals = intervals, .firsts = Vec<u32>.new(a), .counts = Vec<u32>.new(a), .pool = Vec<Interval>.new(a) }
+  }
+
+  /// The ranges of `value` in the order of their points, one at least.
+  pub fn at(self: &Self, value: usize) -> &[Interval] {
+    if (value >= self.counts.len() || self.counts.asSlice()[value] == 0) { return self.intervals[value..value + 1] }
+    const first = @cast<usize>(self.firsts.asSlice()[value])
+    return self.pool.asSlice()[first..first + @cast<usize>(self.counts.asSlice()[value])]
+  }
+
+  /// Leaves out the blocks in which a value for which `wanted` is not zero is dead.
+  pub fn of(a: AllocRef, from: &RangeInputs, intervals: &'a [Interval], wanted: &[u8]) -> Result<LiveRanges<'a>, AllocError> {
+    var ranges = LiveRanges.whole(a, intervals)
+    const f = from.function
+    const blockCount = f.blockCount()
+    if (blockCount < 3) { return .Ok(ranges) }
+    var headList = try Vec<usize>.zeroed(a, wanted.len)
+    const heads = headList.asMutSlice()
+    var any = false
+    for (var v: usize = 0; v < wanted.len; v++) {
+      const own = intervals[v]
+      const d = definitionBlock(from, v)
+      if (wanted[v] == 0 || d >= blockCount || from.ranks[d] >= from.order.len || own.start > own.end
+        || (own.start + 1 >= from.starts[d] && own.end <= from.exits[d])) {
+        heads[v] = USIZE_MAX
+      } else { any = true }
+    }
+    if (!any) { return .Ok(ranges) }
+
+    var uses = Vec<BlockUse>.new(a)
+    var walk = UseWalk { .from = from, .heads = heads }
+    var predStarts = try Vec<usize>.zeroed(a, blockCount + 2)
+    const firstPred = predStarts.asMutSlice()
+    for (var i: usize = 0; i < from.order.len; i++) {
+      if (!try noteBlock(&mut walk, &mut uses, from.order[i])) { return .Ok(ranges) }
+      const edges = f.block(from.order[i]).edges.asSlice()
+      for (var e: usize = 0; e < edges.len; e++) { firstPred[edges[e].block + 2] += 1 }
+    }
+    for (var b: usize = 0; b < blockCount; b++) { firstPred[b + 2] += firstPred[b + 1] }
+    var predList = try Vec<usize>.zeroed(a, firstPred[blockCount + 1])
+    const preds = predList.asMutSlice()
+    for (var i: usize = 0; i < from.order.len; i++) {
+      const edges = f.block(from.order[i]).edges.asSlice()
+      for (var e: usize = 0; e < edges.len; e++) {
+        const to = edges[e].block + 1
+        preds[firstPred[to]] = from.order[i]
+        firstPred[to] += 1
+      }
+    }
+
+    ranges.firsts = try Vec<u32>.zeroed(a, wanted.len)
+    ranges.counts = try Vec<u32>.zeroed(a, wanted.len)
+    var stampList = try Vec<usize>.zeroed(a, blockCount)
+    const stamps = stampList.asMutSlice()
+    var foundList = try Vec<usize>.zeroed(a, blockCount)
+    const found = foundList.asMutSlice()
+    for (var v: usize = 0; v < wanted.len; v++) {
+      if (heads[v] == USIZE_MAX || heads[v] == 0) { continue }
+      const d = definitionBlock(from, v)
+      const own = intervals[v]
+      const stamp = v + 1
+      var n: usize = 0
+      for (var link = heads[v]; link != 0; link = uses.asSlice()[link - 1].next) {
+        const b = uses.asSlice()[link - 1].block
+        if (stamps[b] == stamp) { continue }
+        stamps[b] = stamp
+        found[n] = b
+        n++
+      }
+      var known = f.value(@cast<u64>(v)).definition != Definition.Argument || firstPred[0] == firstPred[1]
+      for (var done: usize = 0; done < n && known; done++) {
+        const b = found[done]
+        if (b == d) { continue }
+        if (firstPred[b] == firstPred[b + 1]) { known = false }
+        for (var p = firstPred[b]; p < firstPred[b + 1]; p++) {
+          if (stamps[preds[p]] == stamp) { continue }
+          stamps[preds[p]] = stamp
+          found[n] = preds[p]
+          n++
+        }
+      }
+      if (!known || stamps[d] != stamp) { continue }
+      var low = from.ranks[d]
+      var high = low
+      for (var i: usize = 0; i < n; i++) {
+        const rank = from.ranks[found[i]]
+        if (rank < low) { low = rank }
+        if (rank > high) { high = rank }
+      }
+      const first = ranges.pool.len()
+      for (var rank = low; rank <= high; rank++) {
+        const b = from.order[rank]
+        if (stamps[b] != stamp) { continue }
+        // The parameters of a block have a point of their own in front of it, and arguments are before all.
+        var start = from.starts[b] - 1
+        var end = from.exits[b]
+        if ((b == d && f.value(@cast<u64>(v)).definition == Definition.Argument) || start < own.start) { start = own.start }
+        if (end > own.end) { end = own.end }
+        if (start > end) { continue }
+        const have = ranges.pool.len()
+        if (have > first && ranges.pool.asSlice()[have - 1].end + 1 >= start) {
+          ranges.pool.asMutSlice()[have - 1].end = end
+        } else {
+          try ranges.pool.push(Interval { .start = start, .end = end, .hasStart = false, .hasEnd = false, .unmarked = false })
+        }
+      }
+      const count = ranges.pool.len() - first
+      if (count < 2) {
+        ranges.pool.truncate(first)
+        continue
+      }
+      ranges.firsts.asMutSlice()[v] = @cast<u32>(first)
+      ranges.counts.asMutSlice()[v] = @cast<u32>(count)
+    }
+    return .Ok(ranges)
+  }
+
+  /// Whether one of `points` is where `value` is live.
+  pub fn meets(self: &Self, value: usize, points: &[usize]) -> bool {
+    const live = self.at(value)
+    for (var i: usize = 0; i < live.len; i++) {
+      if (hasPointInRange(points, live[i].start, live[i].end)) { return true }
+    }
+    return false
+  }
+
+  /// Whether calls clobber registers only where `value` starts or ends.
+  pub fn isSafeAtCalls(self: &Self, value: usize, definition: Definition, otherClobbers: &[usize], calls: &[usize]) -> bool {
+    if (self.meets(value, otherClobbers)) { return false }
+    const live = self.at(value)
+    for (var i: usize = 0; i < live.len; i++) {
+      const start = i == 0 && definition == Definition.InstResult ? live[i].start + 1 : live[i].start
+      if (live[i].end > start && hasPointInRange(calls, start, live[i].end - 1)) { return false }
+    }
+    return true
+  }
+
+  /// The registers that `value` cannot have.
+  pub fn taken(self: &Self, a: AllocRef, busy: &mut Busy, value: usize, touch: bool) -> Result<u32, AllocError> {
+    const live = self.at(value)
+    var found: u32 = 0
+    for (var i: usize = 0; i < live.len; i++) { found |= try busy.over(a, &live[i], touch) }
+    return .Ok(found)
+  }
+
+  /// Gives register `bit` to `value`.
+  pub fn take(self: &Self, busy: &mut Busy, bit: usize, value: usize) {
+    const live = self.at(value)
+    for (var i: usize = 0; i < live.len; i++) { busy.take(bit, &live[i]) }
+  }
+
+  /// Whether `value` is live from `start` to `end`.
+  pub fn covers(self: &Self, value: usize, start: usize, end: usize) -> bool {
+    const live = self.at(value)
+    for (var i: usize = 0; i < live.len; i++) {
+      if (live[i].start <= start && live[i].end >= end) { return true }
+    }
+    return false
+  }
+
+  /// Whether no two of the first `count` values of `chain` are live at a time.
+  pub fn areApart(self: &Self, chain: &[8]usize, count: usize) -> bool {
+    for (var i: usize = 0; i < count; i++) {
+      const one = self.at(chain[i])
+      if (one[0].start > one[0].end) { return false }
+      for (var j = i + 1; j < count; j++) {
+        const other = self.at(chain[j])
+        var x: usize = 0
+        var y: usize = 0
+        while (x < one.len && y < other.len) {
+          const isPoint = one[x].start == one[x].end || other[y].start == other[y].end
+          const before = isPoint ? one[x].end < other[y].start : one[x].end <= other[y].start
+          const after = isPoint ? other[y].end < one[x].start : other[y].end <= one[x].start
+          if (!before && !after) { return false }
+          if (before) { x++ } else { y++ }
+        }
+      }
+    }
+    return true
+  }
+}
+
+/// Lets a value that a block makes for a parameter of the next one have the register of the parameter at once.
+pub fn coalesceJumpEdgeArgs(
+  function: &SsaFunction,
+  orderSlice: &[usize],
+  bStart: &[usize],
+  bExit: &[usize],
+  a: AllocRef,
+  live: &LiveRanges,
+  gpBusy: &mut Busy,
+  fpBusy: &mut Busy,
+  valUses: &[usize],
+  valSize: &[usize],
+  instBlock: &[usize],
+  instPos: &[usize],
+  instFusedSkip: &[u8],
+  fusions: &Fusions,
+  instMemFuse: &[usize],
+  memFuses: &[MemFuse],
+  valRegs: &mut [u8],
+  valVecs: &mut [u8],
+) -> Result<bool, AllocError> {
+  const valueCount = valUses.len
+  const instCount = instBlock.len
+  var rpoIdx = 0usize
+  while (rpoIdx < orderSlice.len) {
+    const b = orderSlice[rpoIdx]
+    const blk = function.block(b)
+    const edges = blk.edges.asSlice()
+    if (blk.exit == BlockExit.Jump && edges.len == 1usize) {
+      const edgeArgs = edges[0].arguments.asSlice()
+      const targetParams = function.block(edges[0].block).parameters.asSlice()
+      if (edgeArgs.len > 0usize && targetParams.len > 0usize) {
+        const insts = blk.instructions.asSlice()
+        const entryPt = bStart[b]
+        const exitPt = bExit[b]
+        var claimedGpMask: u64 = 0
+        var claimedFpMask: u64 = 0
+        var at = 0usize
+        while (at < edgeArgs.len && at < targetParams.len) {
+          const aVal = edgeArgs[at]
+          const pVal = targetParams[at]
+          if (aVal != none() && pVal != none() && aVal != pVal && !function.isConstant(aVal)) {
+            const aU = @cast<usize>(aVal)
+            const pU = @cast<usize>(pVal)
+            if (aU < valueCount && pU < valueCount && valSize[aU] == 8 && valSize[pU] == 8) {
+              const ak = function.value(aVal).kind
+              const pk = function.value(pVal).kind
+              const isGp = !ak.isFloat() && !ak.isVector() && !ak.isUnit() && ak.bits <= 64
+                && !pk.isFloat() && !pk.isVector() && !pk.isUnit() && pk.bits <= 64
+              const isFp = ak.isFloat() && !ak.isVector() && (ak.bits == 32 || ak.bits == 64)
+              && pk.isFloat() && !pk.isVector() && (pk.bits == 32 || pk.bits == 64)
+              if (isGp || isFp) {
+                const aReg = ((isGp) ? (valRegs[aU]) : (valVecs[aU]))
+                const pReg = ((isGp) ? (valRegs[pU]) : (valVecs[pU]))
+                const pBit = ((pReg < 64) ? ((1u64 << @cast<u64>(pReg))) : (0))
+                const alreadyClaimed = ((isGp) ? ((claimedGpMask & pBit) != 0) : ((claimedFpMask & pBit) != 0))
+                if (aReg != regNone() && pReg != regNone() && aReg != pReg && !alreadyClaimed) {
+                  const defIdx = function.producerOf(aVal)
+                  if (defIdx < instCount && instBlock[defIdx] == b && instFusedSkip[defIdx] == 0
+                    && fusions.of(defIdx).pairLoad == USIZE_MAX) {
+                    const defInst = function.instructionRef(defIdx)
+                    if (!defInst.removed && defInst.resultCount() == 1usize && !instMayCallHelper(function, defIdx)) {
+                      const defPos = instPos[defIdx]
+                      const defPt = entryPt + defPos
+                      // No other value may have `pReg` from here to the exit, where `pVal` is written. That is so
+                      // if `pVal` has it all that time, or nothing does.
+                      const rest = Interval { .start = defPt, .end = exitPt, .hasStart = false, .hasEnd = false, .unmarked = false }
+                      const isHeld = live.covers(pU, defPt, exitPt)
+                      const isFree = !isHeld && defPt < exitPt
+                        && (((isGp) ? ((try gpBusy.over(a, &rest, true)) & gpBit(pReg)) : ((try fpBusy.over(a, &rest, true)) & fpBit(pReg))) == 0)
+                      if (isHeld || isFree) {
+                        var ok = true
+                        // Ensure `pVal` is not passed for any other parameter on this jump edge.
+                        var ea = 0usize
+                        var aEdgeUses = 0usize
+                        while (ea < edgeArgs.len) {
+                          if (ea != at && edgeArgs[ea] == pVal) {
+                            ok = false
+                            break
+                          }
+                          if (edgeArgs[ea] == aVal) { aEdgeUses = aEdgeUses + 1usize }
+                          ea = ea + 1usize
+                        }
+                        if (ok) {
+                          const isCallerReg = ((isGp) ? (pReg < 19) : (pReg < 8 || pReg >= 16))
+                          var aInBlkUses = 0usize
+                          var j = defPos + 1usize
+                          while (j < insts.len && ok) {
+                            const uIdx = insts[j]
+                            const uInst = function.instructionRef(uIdx)
+                            if (!uInst.removed) {
+                              if (isCallerReg) {
+                                if (isGp && instClobbersCallerGp(function, uIdx)) {
+                                  ok = false
+                                  break
+                                }
+                                if (!isGp && instClobbersCallerFp(function, uIdx)) {
+                                  ok = false
+                                  break
+                                }
+                              }
+                              if (instUsesValueFused(
+                                function,
+                                uIdx,
+                                pVal,
+                                fusions,
+                                instMemFuse,
+                                memFuses
+                                )) {
+                                ok = false
+                                break
+                              }
+                              const uOps = function.operandsOf(uIdx)
+                              var oi = 0usize
+                              while (oi < uOps.len) {
+                                if (uOps[oi] == aVal) { aInBlkUses = aInBlkUses + 1usize }
+                                oi = oi + 1usize
+                              }
+                            }
+                            j = j + 1usize
+                          }
+                          if (ok && aInBlkUses + aEdgeUses == valUses[aU]) {
+                            if (isFree) {
+                              if (isGp) { gpBusy.take(@cast<usize>(@ctz(gpBit(pReg))), &rest) } else { fpBusy.take(@cast<usize>(@ctz(fpBit(pReg))), &rest) }
+                            }
+                            if (isGp) {
+                              valRegs[aU] = pReg
+                              claimedGpMask = claimedGpMask | pBit
+                            } else {
+                              valVecs[aU] = pReg
+                              claimedFpMask = claimedFpMask | pBit
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          at = at + 1usize
+        }
+      }
+    }
+    rpoIdx = rpoIdx + 1usize
+  }
+  return .Ok(true)
+}

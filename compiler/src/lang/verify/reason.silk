@@ -1,0 +1,1569 @@
+//! Proofs over whole words (`lang.verify.reason`).
+//!
+//! Most obligations about bounds and overflow are linear: `off + 4 <= len` and the like. Bit by bit such a
+//! proof takes milliseconds, here it takes microseconds. Each term is read as the integer it stands for. A sum
+//! that may wrap is the exact sum less a multiple of `2^width`, and that multiple is one more variable. The
+//! constraints go to `Linear`, and what is no linear constraint is decided by trying the cases: how often a
+//! sum wraps, which arm a choice takes, which part of an `and` is false.
+//!
+//! A product of two unknowns is a number of its own that grows with either of them. That is enough for the
+//! usual index `y * width + x`. A division by an unknown is read as such a product: the number divided is the
+//! quotient times the divisor plus the rest.
+//!
+//! Whatever has no linear meaning is left out, so `Refuted` is certain and `Open` means nothing. An open case
+//! still suggests values for the variables, which the caller may try.
+import lang.verify.linear { Linear, MOST_FACTOR, MOST_VALUE, NO_VARIABLE, PARTS, Part, Split }
+import lang.verify.term {
+  Evaluation, NONE, Node, TRUE, TermMap, Terms, arityOf, onesOf, signedOf, signedQuotient, signedRest
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+const BOUND_DEPTH: u32 = 3
+// How deep terms are taken apart. What lies deeper is an unknown number.
+const TERM_DEPTH: u32 = 12
+const CASE_DEPTH: u32 = 24
+// The sizes of `Sum.parts` and of `Flat.terms`.
+const MOST_PARTS: u32 = 12
+const MOST_TERMS: u32 = 8
+const SUM_STEPS: u32 = 32
+// How often a case may be looked at: this many times for each step of the search and for each fact.
+const LOOKS_PER_STEP: u32 = 1000
+const LOOKS_PER_FACT: u32 = 32
+const MOST_PRODUCTS: usize = 16
+// Quotients that are looked up when the same one is needed again.
+const MOST_QUOTIENTS: usize = 64
+// How many divisions may rest on one another.
+const MOST_NESTING: u32 = 8
+// How many cuts one question may get, and how many before the constraints are checked again.
+const MOST_CUTS: usize = 24
+const CUTS_PER_STEP: u32 = 4
+// The factors of small cuts stay below the first. Larger ones soon outgrow the tableau, which then forgets whole rows.
+// Those of 32 bits and a little more, as for the bounds of a word, stay below the second.
+const MOST_SMALL_FACTOR: i128 = 1i128 << 20
+const MOST_WIDE_FACTOR: i128 = 1i128 << 34
+
+const UNKNOWN: u8 = 0
+const YES: u8 = 1
+const NO: u8 = 2
+
+// The value of a term: a variable of the linear constraints plus `offset`, or `offset` alone if there is no
+// variable. Terms that are too wide have no usable place.
+struct Place {
+  term: u32,
+  variable: u32,
+  offset: i128,
+  isUsable: bool,
+}
+
+struct Truth {
+  term: u32,
+  value: u8,
+}
+
+struct Claim {
+  term: u32,
+  value: u8,
+}
+
+enum CaseKind { Either, Same, Choose, Apart }
+
+// Something that holds in the open cases and is no linear constraint.
+// - `Either`: `a` or `b` is false.
+// - `Same`: `a` equals `b` if `value`, else it does not. Both are booleans.
+// - `Choose`: the arm of `a ? b : c` that is taken is `value`.
+// - `Apart`: the numbers `a` and `b` differ.
+struct Case {
+  kind: CaseKind,
+  value: u8,
+  isDone: bool,
+  a: u32,
+  b: u32,
+  c: u32,
+}
+
+// A number that is `t` or `e` by a condition, or a boolean read as 0 or 1 if `t` is `NONE`.
+struct Choice {
+  condition: u32,
+  term: u32,
+  t: u32,
+  e: u32,
+  isDone: bool,
+}
+
+// `value = quotient * divisor + rest`.
+struct Quotient {
+  value: Place,
+  divisor: i128,
+  quotient: Place,
+  rest: Place,
+}
+
+// A remainder whose divisor may be 0. It is below the divisor in the cases where that is not so.
+struct Rest {
+  place: Place,
+  divisor: Place,
+}
+
+struct Pair {
+  x: u32,
+  y: u32,
+  // `x - y`.
+  variable: u32,
+}
+
+// `value = quotient * divisor + rest`, where `width` tells what the quotient is for the divisor 0. That holds
+// for the divisor 0 as well, as the rest is the value then.
+struct Division {
+  value: Place,
+  divisor: Place,
+  width: u32,
+  quotient: Place,
+  rest: Place,
+}
+
+// The product of `x` and `y`, cut to `width` bits.
+struct Product {
+  place: Place,
+  width: u32,
+  x: Place,
+  y: Place,
+  // It does not wrap when this holds.
+  exactWhen: u32,
+  // Whether it is known not to wrap in the open cases.
+  isExact: bool,
+}
+
+// Two products with a common factor: `(x + offset) * factor` and `y * factor`, where `gap` is `x - y`. That is 0
+// if it is `NO_VARIABLE`.
+struct Rivals {
+  first: u32,
+  second: u32,
+  factor: Place,
+  gap: u32,
+  offset: i128,
+  // First plus the factor less second, the reverse, and both with twice the factor. `NONE` until needed.
+  steps: [4]u32,
+}
+
+struct Range {
+  low: i128,
+  high: i128,
+}
+
+struct Next {
+  term: u32,
+  other: u32,
+  value: u8,
+}
+
+// What to go back to when a case is left.
+struct Mark {
+  bounds: usize,
+  truths: usize,
+  cases: usize,
+  done: usize,
+}
+
+// `offset` plus the sum of factors times variables. With addends that did not fit it says nothing, so only
+// `spanOf`, `make` and `rowOf`, which look at `isWhole`, read it.
+struct Sum {
+  parts: [12]Part,
+  count: u32,
+  offset: i128,
+  isWhole: bool,
+}
+
+fn newSum() -> Sum { return Sum { .parts = {}, .count = 0, .offset = 0, .isWhole = true } }
+
+// A variable that is the sum of `parts`. `sum.offset` is 0.
+struct Named {
+  variable: u32,
+  sum: Sum,
+}
+
+// Whether two sums have the same addends in the same order.
+fn hasSameParts(x: &Sum, y: &Sum) -> bool {
+  if (x.count != y.count) { return false }
+  for (var i = 0u32; i < x.count; i++) {
+    if (x.parts[i].variable != y.parts[i].variable || x.parts[i].factor != y.parts[i].factor) { return false }
+  }
+  return true
+}
+
+impl Sum {
+  fn add(self: &mut Self, place: &Place, factor: i128) {
+    if (!place.isUsable || factor >= MOST_FACTOR || factor <= 0 - MOST_FACTOR) {
+      self.isWhole = false
+      return
+    }
+    self.offset += place.offset * factor
+    if (self.offset >= MOST_VALUE || self.offset <= 0 - MOST_VALUE) { self.isWhole = false }
+    if (place.variable == NO_VARIABLE) { return }
+    for (var i = 0u32; i < self.count; i++) {
+      if (self.parts[i].variable != place.variable) { continue }
+      self.parts[i].factor += @cast<i64>(factor)
+      if (self.parts[i].factor == 0) {
+        self.count--
+        self.parts[i] = self.parts[self.count]
+      }
+      return
+    }
+    if (self.count == MOST_PARTS) {
+      self.isWhole = false
+      return
+    }
+    self.parts[self.count] = Part { .variable = place.variable, .factor = @cast<i64>(factor) }
+    self.count++
+  }
+}
+
+// `constant` plus the sum of factors times terms, modulo a power of two.
+struct Flat {
+  terms: [8]u32,
+  factors: [8]i128,
+  count: u32,
+  // Modulo `2^128`, which is a multiple of any `2^width`.
+  constant: u128,
+  steps: u32,
+}
+
+fn unusable(t: u32) -> Place { return Place { .term = t, .variable = NO_VARIABLE, .offset = 0, .isUsable = false } }
+fn isSame(x: &Place, y: &Place) -> bool { return x.variable == y.variable && x.offset == y.offset }
+fn number(t: u32, value: i128) -> Place {
+  return Place {
+    .term = t, .variable = NO_VARIABLE, .offset = value, .isUsable = value < MOST_VALUE && value > 0 - MOST_VALUE
+  }
+}
+fn floorTo(x: i128, step: i128) -> i128 {
+  const rest = signedRest(x, step)
+  return rest < 0 ? x - rest - step : x - rest
+}
+fn bitsOf(value: i128) -> u32 { return value == 0 ? 0 : 128 - @cast<u32>(@clz(@cast<u128>(value))) }
+fn isWithin(value: i128, most: i128) -> bool { return value < most && value > 0 - most }
+fn opposite(value: u8) -> u8 { return value == UNKNOWN ? UNKNOWN : YES + NO - value }
+// Whether `t` compares something with a number or tells its sign.
+fn isRange(terms: &Terms, t: u32) -> bool {
+  const n = terms.node(terms.opOf(t) == .Not ? terms.node(t).a : t)
+  if (n.op == .Extract) { return n.b + 1 == terms.widthOf(n.a) }
+  return (n.op == .Eq || n.op == .Ult || n.op == .Slt) && (terms.isConst(n.a) || terms.isConst(n.b))
+}
+fn isPower(value: u128) -> bool { return value != 0 && (value & (value - 1)) == 0 }
+
+// Adds `factor * t` to `flat`. Gives false when that does not fit. The sum is of no use then.
+[[nodiscard]]
+fn flatten(terms: &Terms, flat: &mut Flat, t: u32, w: u32, factor: i128) -> bool {
+  const n = terms.node(t)
+  if (factor >= MOST_FACTOR || factor <= 0 - MOST_FACTOR) { return false }
+  if (n.op == .Constant) {
+    flat.constant += @cast<u128>(factor) * terms.constValue(t)
+    return true
+  }
+  const isSum = flat.steps > 0
+  if (isSum) { flat.steps-- }
+  if (isSum && n.op == .Add) {
+    return flatten(terms, flat, n.a, w, factor) && flatten(terms, flat, n.b, w, factor)
+  }
+  if (isSum && n.op == .Sub) {
+    return flatten(terms, flat, n.a, w, factor) && flatten(terms, flat, n.b, w, 0 - factor)
+  }
+  if (isSum && n.op == .Not) {
+    flat.constant -= @cast<u128>(factor)
+    return flatten(terms, flat, n.a, w, 0 - factor)
+  }
+  if (isSum && (n.op == .Mul || n.op == .Shl) && terms.isConst(n.b)) {
+    const k = terms.constValue(n.b)
+    const by: i128 = n.op == .Mul ? signedOf(k, w) : k < 40 ? 1i128 << @cast<u32>(k) : MOST_FACTOR
+    if (by < MOST_FACTOR && by > 0 - MOST_FACTOR) { return flatten(terms, flat, n.a, w, factor * by) }
+  }
+  for (var i = 0u32; i < flat.count; i++) {
+    if (flat.terms[i] != t) { continue }
+    flat.factors[i] += factor
+    return true
+  }
+  if (flat.count == MOST_TERMS) { return false }
+  flat.terms[flat.count] = t
+  flat.factors[flat.count] = factor
+  flat.count++
+  return true
+}
+
+// The divisor, no constant, of the quotient that `t` is, perhaps cut or extended or with a number added. Else `NONE`.
+fn divisorOf(terms: &Terms, t: u32) -> u32 {
+  var n = terms.node(t)
+  while (n.op == .Zext || (n.op == .Extract && n.b == 0) || ((n.op == .Add || n.op == .Sub) && terms.isConst(n.b))) { n = terms.node(n.a) }
+  return n.op == .Udiv && !terms.isConst(n.b) ? n.b : NONE
+}
+
+pub enum Outcome { Refuted, Open }
+
+/// Which bounds of products `Reasoner` may add, see `Reasoner.tighten`. Each of them is true, but every one takes room
+/// from what was asked, so each way proves some things that the others do not.
+pub enum Cuts {
+  /// Those with small factors. This proves the most.
+  Small,
+  /// Also those with factors as large as the bounds of a word.
+  Wide,
+  None,
+}
+
+pub owned struct Reasoner {
+  _linear: Linear,
+  _places: TermMap<Place>,
+  // The places of terms read as signed numbers.
+  _signed: TermMap<Place>,
+  _truths: TermMap<Truth>,
+  // Places in `_truths` in the order they were decided.
+  _decided: Vec<u32>,
+  _claims: Vec<Claim>,
+  _cases: Vec<Case>,
+  // These come from the terms alone and hold in every case.
+  _choices: Vec<Choice>,
+  // What was done in the open cases: a place in `_cases` doubled, or one in `_choices` doubled plus 1.
+  _done: Vec<u32>,
+  _quotients: Vec<Quotient>,
+  _rests: Vec<Rest>,
+  _divisions: Vec<Division>,
+  _pairs: Vec<Pair>,
+  _products: Vec<Product>,
+  _rivals: Vec<Rivals>,
+  // What the variables that stand for sums are.
+  _named: Vec<Named>,
+  // Sums of products and their factors that got a bound in some case.
+  _cuts: Vec<Named>,
+  // The factors of cuts stay below this. Whether one was left out for that.
+  _mostFactor: i128,
+  _hasLarger: bool,
+  _nesting: u32,
+  // How often cuts were looked for.
+  _tightened: usize,
+  // How many more times the constraints may be checked.
+  _steps: u32,
+  // How often a claim or a case was looked at, and when to give up.
+  _looks: u32,
+  _mostLooks: u64,
+}
+
+impl Reasoner {
+  pub fn new(a: AllocRef) -> Self {
+    return Reasoner {
+      ._linear = Linear.new(a), ._places = TermMap<Place>.new(a), ._signed = TermMap<Place>.new(a),
+      ._truths = TermMap<Truth>.new(a), ._decided = Vec<u32>.new(a), ._claims = Vec<Claim>.new(a),
+      ._cases = Vec<Case>.new(a), ._choices = Vec<Choice>.new(a), ._done = Vec<u32>.new(a),
+      ._quotients = Vec<Quotient>.new(a), ._rests = Vec<Rest>.new(a), ._divisions = Vec<Division>.new(a), ._pairs = Vec<Pair>.new(a), ._products = Vec<Product>.new(a),
+      ._rivals = Vec<Rivals>.new(a), ._named = Vec<Named>.new(a), ._cuts = Vec<Named>.new(a), ._mostFactor = 0, ._hasLarger = false, ._nesting = 0, ._tightened = 0, ._steps = 0, ._looks = 0, ._mostLooks = 0,
+    }
+  }
+
+  /// Whether all of `facts` can hold together. `Refuted` says that they cannot. Gives up after looking at
+  /// `mostCases` cases. Bounds that are known sooner help more, so the strongest facts are best given first. After
+  /// `Open` with small cuts, `isWorth` tells whether other ones are worth a try.
+  pub fn refute(self: &mut Self, terms: &Terms, facts: &[u32], mostCases: u32, cuts: Cuts) -> Result<Outcome, AllocError> {
+    self._linear.reset()
+    self._places.reset()
+    self._signed.reset()
+    self._truths.reset()
+    self._decided.clear()
+    self._claims.clear()
+    self._cases.clear()
+    self._choices.clear()
+    self._done.clear()
+    self._quotients.clear()
+    self._rests.clear()
+    self._divisions.clear()
+    self._pairs.clear()
+    self._products.clear()
+    self._rivals.clear()
+    self._named.clear()
+    self._cuts.clear()
+    self._nesting = 0
+    self._hasLarger = false
+    self._mostFactor = match cuts { .Small => MOST_SMALL_FACTOR, .Wide => MOST_WIDE_FACTOR, .None => 0 }
+    self._tightened = 0
+    self._steps = mostCases
+    self._looks = 0
+    self._mostLooks = @cast<u64>(mostCases) * LOOKS_PER_STEP + @cast<u64>(facts.len) * LOOKS_PER_FACT
+    // The last claim is taken first: comparisons with numbers, for products and quotients to know them.
+    for (var i = facts.len; i > 0; i--) { if (!isRange(terms, facts[i - 1])) { try self.claim(facts[i - 1], YES) } }
+    for (var i = facts.len; i > 0; i--) { if (isRange(terms, facts[i - 1])) { try self.claim(facts[i - 1], YES) } }
+    if (try self.search(terms, 0)) { return .Ok(.Refuted) }
+    return .Ok(.Open)
+  }
+
+  /// Whether the last `refute`, left open, could end otherwise with these cuts: with wide ones if it left some out, and
+  /// without any if the tableau forgot a row after it had got some.
+  pub fn isWorth(self: &Self, cuts: Cuts) -> bool {
+    return match cuts {
+      .Small => false, .Wide => self._hasLarger, .None => self._linear.hasForgotten() && !self._cuts.isEmpty()
+    }
+  }
+
+  /// About how many propagations the last `refute` took the time of.
+  pub fn work(self: &Self) -> u64 { return @cast<u64>(self._looks) + self._linear.work() }
+
+  /// Sets the variables to the values of the case that was left open.
+  pub fn suggest(self: &Self, terms: &Terms, model: &mut Evaluation) -> Result<bool, AllocError> {
+    for (var i = 0u32; i < self._places.len(); i++) {
+      const place = self._places.at(i)
+      if (!place.isUsable || !terms.isVariable(place.term)) { continue }
+      const value = place.offset + (place.variable == NO_VARIABLE ? 0 : self._linear.valueOf(place.variable))
+      try model.set(terms, place.term, @cast<u128>(value))
+    }
+    for (var i = 0u32; i < self._truths.len(); i++) {
+      const truth = self._truths.at(i)
+      if (terms.isVariable(truth.term)) { try model.set(terms, truth.term, truth.value == YES ? 1 : 0) }
+    }
+    return .Ok(true)
+  }
+
+  // The search.
+  // Whether the claims contradict each other, in the open cases. If not, the case that stood stays open.
+  fn search(self: &mut Self, terms: &Terms, depth: u32) -> Result<bool, AllocError> {
+    while (true) {
+      if (!try self.settle(terms)) { return .Ok(true) }
+      if (self._steps == 0 || self.isTired()) { return .Ok(false) }
+      self._steps--
+      if (!self._linear.isFeasible()) { return .Ok(true) }
+      if (self._linear.isExhausted() || depth == CASE_DEPTH) { return .Ok(false) }
+      var isPossible = true
+      if (try self.tighten(&mut isPossible)) {
+        if (!isPossible) { return .Ok(true) }
+        self._steps++
+        continue
+      }
+      const mark = self.enter()
+      var next = Next { .term = NONE, .other = NONE, .value = UNKNOWN }
+      // Splitting at a fraction may go on for as many numbers as there are, so numbers that must differ and the
+      // order of two products come before that. How often a sum wraps has few values.
+      var split = self._linear.split()
+      if (split.variable == NO_VARIABLE || split.above - split.below == 1) {
+        self._looks += @cast<u32>(self._cases.len())
+        next = self.pickApart()
+        if (next.term == NONE && split.variable == NO_VARIABLE) { next = self.pickCase(terms) }
+        if (next.term == NONE) {
+          const order = self.pickRivals()
+          if (order.variable != NO_VARIABLE) { split = order }
+        } else { split.variable = NO_VARIABLE }
+      }
+      if (split.variable != NO_VARIABLE) {
+        if (try self._linear.lower(split.variable, split.below)) {
+          if (!try self.search(terms, depth + 1)) { return .Ok(false) }
+        }
+        self.leave(&mark)
+        if (!try self._linear.raise(split.variable, split.above)) { return .Ok(true) }
+        continue
+      }
+      if (next.term == NONE) { return .Ok(false) }
+      if (next.other == NONE) {
+        try self.claim(next.term, next.value)
+        if (!try self.search(terms, depth + 1)) { return .Ok(false) }
+        self.leave(&mark)
+        try self.claim(next.term, opposite(next.value))
+        continue
+      }
+      // Two numbers that differ: one is below the other.
+      if (try self.order(terms, next.term, next.other)) {
+        if (!try self.search(terms, depth + 1)) { return .Ok(false) }
+      }
+      self.leave(&mark)
+      if (!try self.order(terms, next.other, next.term)) { return .Ok(true) }
+    }
+  }
+
+  fn order(self: &mut Self, terms: &Terms, x: u32, y: u32) -> Result<bool, AllocError> {
+    const p = try self.placeOf(terms, x, TERM_DEPTH)
+    const q = try self.placeOf(terms, y, TERM_DEPTH)
+    return self.atMost(&p, &q, 1)
+  }
+
+  fn enter(self: &mut Self) -> Mark {
+    return Mark {
+      .bounds = self._linear.enter(), .truths = self._decided.len(), .cases = self._cases.len(), .done = self._done.len(),
+    }
+  }
+
+  fn leave(self: &mut Self, mark: &Mark) {
+    self._linear.leave(mark.bounds)
+    self._claims.clear()
+    for (var i = mark.truths; i < self._decided.len(); i++) { self._truths.atMut(*self._decided.at(i)).value = UNKNOWN }
+    self._decided.truncate(mark.truths)
+    for (var i = mark.done; i < self._done.len(); i++) {
+      const at = *self._done.at(i)
+      if ((at & 1) == 0) { self._cases.asMutSlice()[at >> 1].isDone = false } else { self._choices.asMutSlice()[at >> 1].isDone = false }
+    }
+    self._done.truncate(mark.done)
+    self._cases.truncate(mark.cases)
+  }
+
+  // Two numbers that must differ and do not.
+  fn pickApart(self: &Self) -> Next {
+    const cases = self._cases.asSlice()
+    for (var i = 0usize; i < cases.len; i++) {
+      const c = &cases[i]
+      if (c.kind == .Apart && !c.isDone && self.isMet(c.a, c.b)) { return Next { .term = c.a, .other = c.b, .value = YES } }
+    }
+    return Next { .term = NONE, .other = NONE, .value = UNKNOWN }
+  }
+
+  // What to try next: a boolean term and its value. A case that the solution at hand meets comes last, since
+  // it is not what is wrong with that solution.
+  fn pickCase(self: &Self, terms: &Terms) -> Next {
+    var spare = NONE
+    const cases = self._cases.asSlice()
+    for (var i = 0usize; i < cases.len; i++) {
+      const c = &cases[i]
+      if (c.isDone) { continue }
+      match c.kind {
+        .Either => {
+          const isMet = self.seems(terms, c.a, 2) == NO || self.seems(terms, c.b, 2) == NO
+          if (!isMet) { return Next { .term = c.a, .other = NONE, .value = NO } }
+          if (spare == NONE) { spare = c.a }
+        },
+        .Same | .Choose => { return Next { .term = c.a, .other = NONE, .value = YES } },
+        .Apart => {},
+      }
+    }
+    const choices = self._choices.asSlice()
+    for (var i = 0usize; i < choices.len; i++) {
+      if (!choices[i].isDone) { return Next { .term = choices[i].condition, .other = NONE, .value = NO } }
+    }
+    return Next { .term = spare, .other = NONE, .value = NO }
+  }
+
+  // Whether the condition `t` holds in the solution at hand, if that is easy to tell.
+  fn seems(self: &Self, terms: &Terms, t: u32, depth: u32) -> u8 {
+    const known = self.truthOf(terms, t, 0)
+    if (known != UNKNOWN || depth == 0) { return known }
+    const n = terms.node(t)
+    match n.op {
+      .Not => { return opposite(self.seems(terms, n.a, depth - 1)) },
+      .Eq | .Ult => {
+        const x = self.numberIn(terms, n.a, depth)
+        const y = self.numberIn(terms, n.b, depth)
+        if (x < 0 || y < 0) { return UNKNOWN }
+        return (n.op == .Eq ? x == y : x < y) ? YES : NO
+      },
+      _ => { return UNKNOWN },
+    }
+  }
+
+  // The number `t` in the solution at hand, or -1 if that is not easy to tell.
+  fn numberIn(self: &Self, terms: &Terms, t: u32, depth: u32) -> i128 {
+    const at = self._places.find(t)
+    if (at != NONE) {
+      return self._places.at(at).isUsable ? self.valueOf(self._places.at(at)) : -1
+    }
+    const w = terms.widthOf(t)
+    if (w > 64) { return -1 }
+    if (terms.isConst(t)) { return @cast<i128>(terms.constValue(t)) }
+    const n = terms.node(t)
+    if (n.op != .Add || depth == 0) { return -1 }
+    const x = self.numberIn(terms, n.a, depth - 1)
+    const y = self.numberIn(terms, n.b, depth - 1)
+    return x < 0 || y < 0 ? -1 : (x + y) & @cast<i128>(onesOf(w))
+  }
+
+  // Whether two numbers are equal in the solution at hand.
+  fn isMet(self: &Self, x: u32, y: u32) -> bool {
+    const p = self._places.at(self._places.find(x))
+    const q = self._places.at(self._places.find(y))
+    const left = p.offset + (p.variable == NO_VARIABLE ? 0 : self._linear.valueOf(p.variable))
+    return left == q.offset + (q.variable == NO_VARIABLE ? 0 : self._linear.valueOf(q.variable))
+  }
+
+  // Claims and what follows from them. These give false for a contradiction.
+  fn claim(self: &mut Self, t: u32, value: u8) -> Result<bool, AllocError> {
+    return self._claims.push(Claim { .term = t, .value = value })
+  }
+
+  // Whether the cases were looked at so often that the search ends without an answer.
+  fn isTired(self: &Self) -> bool { return @cast<u64>(self._looks) > self._mostLooks }
+
+  fn settle(self: &mut Self, terms: &Terms) -> Result<bool, AllocError> {
+    while (true) {
+      while let .Some(next) = self._claims.pop() { if (!try self.accept(terms, next)) { return .Ok(false) } }
+      if (self.isTired()) { return .Ok(true) }
+      self._looks += @cast<u32>(self._cases.len())
+      for (var i = 0u32; i < self._cases.len(); i++) {
+        if (self._cases.at(i).isDone || !try self.advance(terms, i)) { continue }
+        self._cases.asMutSlice()[i].isDone = true
+        try self._done.push(i * 2)
+      }
+      for (var i = 0u32; i < self._choices.len(); i++) {
+        const choice = *self._choices.at(i)
+        if (choice.isDone) { continue }
+        const value = self.truthOf(terms, choice.condition, 3)
+        if (value == UNKNOWN) { continue }
+        self._choices.asMutSlice()[i].isDone = true
+        try self._done.push(i * 2 + 1)
+        const place = try self.placeOf(terms, choice.term, TERM_DEPTH)
+        const arm = value == YES ? choice.t : choice.e
+        const other = choice.t == NONE ? number(NONE, value == YES ? 1 : 0) : try self.placeOf(terms, arm, TERM_DEPTH)
+        if (!try self.equate(&place, &other)) { return .Ok(false) }
+      }
+      if (self._claims.isEmpty()) {
+        for (var i = 0u32; i < self._rests.len(); i++) {
+          const rest = *self._rests.at(i)
+          const isPositive = self._linear.lowOf(rest.divisor.variable) + rest.divisor.offset > 0
+          if (isPositive && !try self.atMost(&rest.place, &rest.divisor, 1)) { return .Ok(false) }
+        }
+        self.findExact(terms)
+        for (var i = 0u32; i < self._rivals.len(); i++) { if (!try self.compete(i)) { return .Ok(false) } }
+        return .Ok(true)
+      }
+    }
+  }
+
+  // Whether `t` is known to be true or false.
+  fn truthOf(self: &Self, terms: &Terms, t: u32, depth: u32) -> u8 {
+    if (t <= TRUE) { return t == TRUE ? YES : NO }
+    const n = terms.node(t)
+    if (n.op == .Not) { return opposite(self.truthOf(terms, n.a, depth)) }
+    const at = self._truths.find(t)
+    if (at != NONE && self._truths.at(at).value != UNKNOWN) { return self._truths.at(at).value }
+    if (n.op != .And || depth == 0) { return UNKNOWN }
+    const x = self.truthOf(terms, n.a, depth - 1)
+    const y = self.truthOf(terms, n.b, depth - 1)
+    return x == NO || y == NO ? NO : x == YES && y == YES ? YES : UNKNOWN
+  }
+
+  fn accept(self: &mut Self, terms: &Terms, claim: Claim) -> Result<bool, AllocError> {
+    var t = claim.term
+    var value = claim.value
+    while (terms.opOf(t) == .Not) {
+      t = terms.node(t).a
+      value = opposite(value)
+    }
+    if (t <= TRUE) { return .Ok((t == TRUE) == (value == YES)) }
+    var at = self._truths.find(t)
+    self._looks++
+    if (at == NONE) { at = try self._truths.add(t, Truth { .term = t, .value = UNKNOWN }) }
+    const known = self._truths.at(at).value
+    if (known != UNKNOWN) { return .Ok(known == value) }
+    self._truths.atMut(at).value = value
+    try self._decided.push(at)
+    const n = terms.node(t)
+    match n.op {
+      .And => {
+        if (value == NO) { return self.addCase(.Either, NO, n.a, n.b, NONE) }
+        const isLast = isRange(terms, n.a)
+        try self.claim(isLast ? n.b : n.a, YES)
+        return self.claim(isLast ? n.a : n.b, YES)
+      },
+      .Xor => { return self.addCase(.Same, opposite(value), n.a, n.b, NONE) },
+      .Ite => { return self.addCase(.Choose, value, n.a, n.b, n.c) },
+      .Eq => {
+        if (value == YES) { try self.noteExact(terms, t, &n) }
+        const p = try self.placeOf(terms, n.a, TERM_DEPTH)
+        const q = try self.placeOf(terms, n.b, TERM_DEPTH)
+        if (!p.isUsable || !q.isUsable) { return .Ok(true) }
+        try self.compareQuotients(terms, &n, &p, &q)
+        return value == YES ? self.equate(&p, &q) : self.separate(&p, &q)
+      },
+      .Ult => {
+        const p = try self.placeOf(terms, n.a, TERM_DEPTH)
+        const q = try self.placeOf(terms, n.b, TERM_DEPTH)
+        try self.compareQuotients(terms, &n, &p, &q)
+        return value == YES ? self.atMost(&p, &q, 1) : self.atMost(&q, &p, 0)
+      },
+      .Slt => {
+        const p = try self.signedPlaceOf(terms, n.a, TERM_DEPTH)
+        const q = try self.signedPlaceOf(terms, n.b, TERM_DEPTH)
+        try self.compareQuotients(terms, &n, &p, &q)
+        return value == YES ? self.atMost(&p, &q, 1) : self.atMost(&q, &p, 0)
+      },
+      .Extract => {
+        // The sign of a number.
+        const w = terms.widthOf(n.a)
+        if (n.b + 1 != w || w > 64) { return .Ok(true) }
+        const p = try self.placeOf(terms, n.a, TERM_DEPTH)
+        const half = number(NONE, 1i128 << (w - 1))
+        return value == YES ? self.atMost(&half, &p, 0) : self.atMost(&p, &half, 1)
+      },
+      _ => { return .Ok(true) },
+    }
+  }
+
+  fn addCase(self: &mut Self, kind: CaseKind, value: u8, a: u32, b: u32, c: u32) -> Result<bool, AllocError> {
+    return self._cases.push(Case { .kind = kind, .value = value, .isDone = false, .a = a, .b = b, .c = c })
+  }
+
+  // Draws what follows from a case. Gives whether that is all there is to it.
+  fn advance(self: &mut Self, terms: &Terms, at: u32) -> Result<bool, AllocError> {
+    const c = *self._cases.at(at)
+    if (c.kind == .Apart) { return .Ok(false) }
+    const x = self.truthOf(terms, c.a, 3)
+    match c.kind {
+      .Either => {
+        if (x == NO) { return .Ok(true) }
+        if (x == YES) { return self.claim(c.b, NO) }
+        const y = self.truthOf(terms, c.b, 3)
+        return y == YES ? self.claim(c.a, NO) : .Ok(y == NO)
+      },
+      .Same => {
+        if (x != UNKNOWN) { return self.claim(c.b, c.value == YES ? x : opposite(x)) }
+        const y = self.truthOf(terms, c.b, 3)
+        return y != UNKNOWN ? self.claim(c.a, c.value == YES ? y : opposite(y)) : .Ok(false)
+      },
+      _ => {
+        if (x != UNKNOWN) { return self.claim(x == YES ? c.b : c.c, c.value) }
+        const wrong = opposite(c.value)
+        if (self.truthOf(terms, c.b, 3) == wrong) { try self.claim(c.a, NO) }
+        else if (self.truthOf(terms, c.c, 3) == wrong) { try self.claim(c.a, YES) }
+        // The case comes up again once the condition is known.
+        return .Ok(false)
+      },
+    }
+  }
+
+  // Constraints between places. Those without a usable place say nothing.
+  // `x + gap <= y`.
+  fn atMost(self: &mut Self, x: &Place, y: &Place, gap: i128) -> Result<bool, AllocError> {
+    if (!x.isUsable || !y.isUsable) { return .Ok(true) }
+    const most = y.offset - x.offset - gap
+    if (x.variable == y.variable) { return .Ok(most >= 0) }
+    if (y.variable == NO_VARIABLE) { return self._linear.lower(x.variable, most) }
+    if (x.variable == NO_VARIABLE) { return self._linear.raise(y.variable, 0 - most) }
+    // The bounds of one also bound the other, which products need to know.
+    if (!try self._linear.lower(x.variable, self._linear.highOf(y.variable) + most)) { return .Ok(false) }
+    if (!try self._linear.raise(y.variable, self._linear.lowOf(x.variable) - most)) { return .Ok(false) }
+    const isOrdered = x.variable < y.variable
+    const pair = isOrdered ? try self.pairOf(x.variable, y.variable) : try self.pairOf(y.variable, x.variable)
+    if (pair == NO_VARIABLE) { return .Ok(true) }
+    return isOrdered ? self._linear.lower(pair, most) : self._linear.raise(pair, 0 - most)
+  }
+
+  // The variable that is `x - y`, for `x < y`.
+  fn pairOf(self: &mut Self, x: u32, y: u32) -> Result<u32, AllocError> {
+    const known = self.findPair(x, y)
+    if (known != NO_VARIABLE) { return .Ok(known) }
+    const parts = [2]Part { Part { .variable = x, .factor = 1 }, Part { .variable = y, .factor = -1 } }
+    const low = self._linear.leastOf(x) - self._linear.mostOf(y)
+    const high = self._linear.mostOf(x) - self._linear.leastOf(y)
+    const variable = try self._linear.sum(parts[..], low, high)
+    if (variable != NO_VARIABLE) { try self._pairs.push(Pair { .x = x, .y = y, .variable = variable }) }
+    return .Ok(variable)
+  }
+
+  fn findPair(self: &Self, x: u32, y: u32) -> u32 {
+    const pairs = self._pairs.asSlice()
+    for (var i = 0usize; i < pairs.len; i++) { if (pairs[i].x == x && pairs[i].y == y) { return pairs[i].variable } }
+    return NO_VARIABLE
+  }
+
+  fn equate(self: &mut Self, x: &Place, y: &Place) -> Result<bool, AllocError> {
+    if (!try self.atMost(x, y, 0)) { return .Ok(false) }
+    return self.atMost(y, x, 0)
+  }
+
+  fn separate(self: &mut Self, x: &Place, y: &Place) -> Result<bool, AllocError> {
+    if (x.variable == y.variable) { return .Ok(x.offset != y.offset) }
+    if (y.variable == NO_VARIABLE) {
+      // The end of a range moves in.
+      const hole = y.offset - x.offset
+      if (self._linear.lowOf(x.variable) == hole) { return self._linear.raise(x.variable, hole + 1) }
+      if (self._linear.highOf(x.variable) == hole) { return self._linear.lower(x.variable, hole - 1) }
+    }
+    return self.addCase(.Apart, YES, x.term, y.term, NONE)
+  }
+
+  // Places.
+  fn placeOf(self: &mut Self, terms: &Terms, t: u32, depth: u32) -> Result<Place, AllocError> {
+    const at = self._places.find(t)
+    if (at != NONE) { return .Ok(*self._places.at(at)) }
+    self._looks++
+    var place = try self.define(terms, t, depth)
+    if (!place.isUsable) { place = try self.leaf(terms, t) }
+    place.term = t
+    try self._places.add(t, place)
+    return .Ok(place)
+  }
+
+  // A number about which only its bounds are known.
+  fn leaf(self: &mut Self, terms: &Terms, t: u32) -> Result<Place, AllocError> {
+    const high = terms.mostOf(t, BOUND_DEPTH)
+    if (high >= @cast<u128>(MOST_VALUE)) { return .Ok(unusable(t)) }
+    const variable = try self._linear.variable(@cast<i128>(terms.leastOf(t, BOUND_DEPTH)), @cast<i128>(high), 1)
+    return .Ok(Place { .term = t, .variable = variable, .offset = 0, .isUsable = variable != NO_VARIABLE })
+  }
+
+  fn define(self: &mut Self, terms: &Terms, t: u32, depth: u32) -> Result<Place, AllocError> {
+    const n = terms.node(t)
+    const w = terms.widthOf(t)
+    if (n.op == .Constant) {
+      const value = terms.constValue(t)
+      return .Ok(value < @cast<u128>(MOST_VALUE) ? number(t, @cast<i128>(value)) : unusable(t))
+    }
+    if (depth == 0 || n.op == .Variable) { return .Ok(unusable(t)) }
+    if (w == 1) { return self.chosen(terms, t, t, NONE, NONE) }
+    const hasNumber = arityOf(n.op) == 2 && terms.isConst(n.b)
+    const k: u128 = hasNumber ? terms.constValue(n.b) : 0
+    match n.op {
+      .Zext => { return self.placeOf(terms, n.a, depth - 1) },
+      .Sext => {
+        const x = try self.signedPlaceOf(terms, n.a, depth - 1)
+        return self.wrapped(&x, w, false)
+      },
+      .Add | .Sub | .Not => { return self.linear(terms, t, false, depth) },
+      .Shl => { return hasNumber ? self.linear(terms, t, false, depth) : .Ok(unusable(t)) },
+      .Mul => {
+        return hasNumber ? self.linear(terms, t, false, depth) : self.product(terms, t, &n, depth)
+      },
+      .Concat => {
+        const by = terms.widthOf(n.b)
+        const high = try self.placeOf(terms, n.a, depth - 1)
+        const low = try self.placeOf(terms, n.b, depth - 1)
+        if (by >= 40 || !high.isUsable || !low.isUsable) { return .Ok(unusable(t)) }
+        var sum = newSum()
+        sum.add(&high, 1i128 << by)
+        sum.add(&low, 1)
+        return self.join(&mut sum, w, false)
+      },
+      .Extract => { return self.part(terms, &n, depth) },
+      .Udiv | .Urem => {
+        const x = try self.placeOf(terms, n.a, depth - 1)
+        if (hasNumber) {
+          if (k == 0 || k >= @cast<u128>(MOST_FACTOR) || !x.isUsable) { return .Ok(unusable(t)) }
+          const both = try self.divide(&x, @cast<i128>(k))
+          return .Ok(n.op == .Udiv ? both.quotient : both.rest)
+        }
+        const y = try self.placeOf(terms, n.b, depth - 1)
+        if (x.isUsable && y.isUsable) {
+          const both = try self.divideBy(&x, &y, w)
+          return .Ok(n.op == .Udiv ? both.quotient : both.rest)
+        }
+        const place = try self.leaf(terms, t)
+        if (n.op == .Urem) {
+          try self.bound(&place, &x, 0)
+          try self.restBelow(&place, &y)
+        }
+        return .Ok(place)
+      },
+      .And => {
+        const x = try self.placeOf(terms, n.a, depth - 1)
+        const gap = hasNumber ? (onesOf(w) ^ k) + 1 : 0
+        if (isPower(gap) && x.isUsable && gap < @cast<u128>(MOST_FACTOR)) {
+          // Rounded down to a multiple of `gap`.
+          const both = try self.divide(&x, @cast<i128>(gap))
+          if (!both.rest.isUsable) { return .Ok(unusable(t)) }
+          var sum = newSum()
+          sum.add(&x, 1)
+          sum.add(&both.rest, -1)
+          return self.join(&mut sum, w, false)
+        }
+        const place = try self.leaf(terms, t)
+        try self.bound(&place, &x, 0)
+        // Rounded down, but the multiples are too large to count.
+        if (isPower(gap) && gap < @cast<u128>(MOST_VALUE)) { try self.bound(&x, &place, 1 - @cast<i128>(gap)) }
+        if (!hasNumber) {
+          const y = try self.placeOf(terms, n.b, depth - 1)
+          try self.bound(&place, &y, 0)
+        }
+        return .Ok(place)
+      },
+      .Or => {
+        const place = try self.leaf(terms, t)
+        const x = try self.placeOf(terms, n.a, depth - 1)
+        const y = try self.placeOf(terms, n.b, depth - 1)
+        try self.bound(&x, &place, 0)
+        try self.bound(&y, &place, 0)
+        return .Ok(place)
+      },
+      .Lshr => {
+        const place = try self.leaf(terms, t)
+        const x = try self.placeOf(terms, n.a, depth - 1)
+        try self.bound(&place, &x, 0)
+        return .Ok(place)
+      },
+      .Ite => { return self.chosen(terms, t, n.a, n.b, n.c) },
+      _ => { return .Ok(unusable(t)) },
+    }
+  }
+
+  // Products.
+  fn product(self: &mut Self, terms: &Terms, t: u32, n: &Node, depth: u32) -> Result<Place, AllocError> {
+    const w = @cast<u32>(n.width)
+    const x = try self.placeOf(terms, n.a, depth - 1)
+    const y = try self.placeOf(terms, n.b, depth - 1)
+    if (!x.isUsable || !y.isUsable) { return .Ok(unusable(t)) }
+    // A product that cannot wrap lies between those of the bounds.
+    const p = self.rangeOf(&x)
+    const q = self.rangeOf(&y)
+    const bits = bitsOf(p.high) + bitsOf(q.high)
+    const isExact = bits <= w && bits < 80
+    if (!isExact && w > 79) { return .Ok(unusable(t)) }
+    const low: i128 = isExact ? p.low * q.low : 0
+    const high: i128 = isExact ? p.high * q.high : (1i128 << w) - 1
+    const variable = try self._linear.variable(low, high, 1)
+    const place = Place { .term = t, .variable = variable, .offset = 0, .isUsable = variable != NO_VARIABLE }
+    if (place.isUsable) { try self.addProduct(&place, &x, &y, w, isExact ? TRUE : NONE) }
+    return .Ok(place)
+  }
+
+  // Ties a product to its factors and to the products it shares one with.
+  fn addProduct(self: &mut Self, place: &Place, x: &Place, y: &Place, w: u32, exactWhen: u32) -> Result<bool, AllocError> {
+    if (self._products.len() + 3 > MOST_PRODUCTS) { return .Ok(false) }
+    // The product with 1 tells a factor that is 0 from one that is not. One of it does for every width, as it is
+    // the factor, which fits where it was first needed.
+    if (x.variable != NO_VARIABLE && y.variable != NO_VARIABLE) {
+      try self.addUnit(x, w)
+      try self.addUnit(y, w)
+    }
+    const made = Product {
+      .place = *place, .width = w, .x = *x, .y = *y, .exactWhen = exactWhen, .isExact = false
+    }
+    return self.enlist(&made)
+  }
+
+  // `x / y` compares with `z` as `x` does with `z * y`, so that product is needed, too. `n` compares `p` and `q`.
+  fn compareQuotients(self: &mut Self, terms: &Terms, n: &Node, p: &Place, q: &Place) -> Result<bool, AllocError> {
+    for (var side = 0u32; side < 2; side++) {
+      const divisor = divisorOf(terms, side == 0 ? n.a : n.b)
+      const other = side == 0 ? q : p
+      if (divisor == NONE || !other.isUsable || other.variable == NO_VARIABLE) { continue }
+      const y = try self.placeOf(terms, divisor, TERM_DEPTH)
+      const range = self.rangeOf(other)
+      if (y.isUsable && y.variable != NO_VARIABLE && range.low >= 0) { try self.addExact(other, &y) }
+    }
+    return .Ok(true)
+  }
+
+  // Adds the product of two numbers that are not negative, as an integer of any size. No term stands for it.
+  fn addExact(self: &mut Self, x: &Place, y: &Place) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self._products.len(); i++) {
+      const known = self._products.at(i)
+      const isAlike = (isSame(&known.x, x) && isSame(&known.y, y)) || (isSame(&known.x, y) && isSame(&known.y, x))
+      if (isAlike && known.exactWhen == TRUE) { return .Ok(false) }
+    }
+    const p = self.rangeOf(x)
+    const q = self.rangeOf(y)
+    if (bitsOf(p.high) + bitsOf(q.high) >= 80) { return .Ok(false) }
+    const variable = try self._linear.variable(p.low * q.low, p.high * q.high, 1)
+    if (variable == NO_VARIABLE) { return .Ok(false) }
+    const place = Place { .term = NONE, .variable = variable, .offset = 0, .isUsable = true }
+    return self.addProduct(&place, x, y, 80, TRUE)
+  }
+
+  fn addUnit(self: &mut Self, factor: &Place, w: u32) -> Result<bool, AllocError> {
+    const one = number(NONE, 1)
+    for (var i = 0usize; i < self._products.len(); i++) {
+      const known = self._products.at(i)
+      if (isSame(&known.y, factor) && isSame(&known.x, &one)) { return .Ok(false) }
+    }
+    const made = Product {
+      .place = *factor, .width = w, .x = one, .y = *factor, .exactWhen = TRUE, .isExact = false
+    }
+    return self.enlist(&made)
+  }
+
+  fn enlist(self: &mut Self, made: &Product) -> Result<bool, AllocError> {
+    const x = &made.x
+    const y = &made.y
+    for (var i = 0u32; i < self._products.len(); i++) {
+      const other = *self._products.at(i)
+      if (isSame(&other.x, x)) { try self.addRivals(i, &other.y, y, x) }
+      else if (isSame(&other.x, y)) { try self.addRivals(i, &other.y, x, y) }
+      else if (isSame(&other.y, x)) { try self.addRivals(i, &other.x, y, x) }
+      else if (isSame(&other.y, y)) { try self.addRivals(i, &other.x, x, y) }
+    }
+    return self._products.push(*made)
+  }
+
+  // `x` over `y`, neither of which is negative, in `w` bits.
+  fn divideBy(self: &mut Self, x: &Place, y: &Place, w: u32) -> Result<Division, AllocError> {
+    for (var i = 0usize; i < self._divisions.len(); i++) {
+      const known = self._divisions.at(i)
+      if (known.width == w && isSame(&known.value, x) && isSame(&known.divisor, y)) { return .Ok(*known) }
+    }
+    const p = self.rangeOf(x)
+    const q = self.rangeOf(y)
+    var found = Division {
+      .value = *x, .divisor = *y, .width = w, .quotient = unusable(NONE), .rest = unusable(NONE)
+    }
+    const isPositive = q.low > 0
+    if (isPositive && p.high < q.low) {
+      found.quotient = number(NONE, 0)
+      found.rest = *x
+    } else {
+      const mostRest = isPositive && q.high <= p.high ? q.high - 1 : p.high
+      const rest = try self._linear.variable(0, mostRest, 1)
+      // The quotient is all ones for the divisor 0.
+      const least = q.high > 0 ? signedQuotient(p.low, q.high) : 0
+      const most = isPositive ? signedQuotient(p.high, q.low) : w < 80 ? @cast<i128>(onesOf(w)) : MOST_VALUE
+      const quotient = try self._linear.variable(least, most, 1)
+      found.rest = Place { .term = NONE, .variable = rest, .offset = 0, .isUsable = rest != NO_VARIABLE }
+      found.quotient = Place { .term = NONE, .variable = quotient, .offset = 0, .isUsable = quotient != NO_VARIABLE }
+      try self.restBelow(&found.rest, y)
+      // The quotient times the divisor is at most `x`, so it does not wrap.
+      var sum = newSum()
+      sum.add(x, 1)
+      sum.add(&found.rest, -1)
+      const product = try self.make(&sum, 0, p.high)
+      if (product.isUsable && found.quotient.isUsable) { try self.addProduct(&product, &found.quotient, y, w, TRUE) }
+    }
+    try self._divisions.push(found)
+    return .Ok(found)
+  }
+
+  // Says that a remainder is below its divisor, unless that is 0.
+  fn restBelow(self: &mut Self, rest: &Place, divisor: &Place) -> Result<bool, AllocError> {
+    if (!rest.isUsable || !divisor.isUsable) { return .Ok(false) }
+    if (self.rangeOf(divisor).low > 0) { return self.bound(rest, divisor, 1) }
+    return divisor.variable == NO_VARIABLE ? .Ok(false) : self._rests.push(Rest { .place = *rest, .divisor = *divisor })
+  }
+
+  fn addRivals(self: &mut Self, first: u32, x: &Place, y: &Place, factor: &Place) -> Result<bool, AllocError> {
+    if (factor.variable == NO_VARIABLE) { return .Ok(false) }
+    const second = @cast<u32>(self._products.len())
+    const isOrdered = x.variable <= y.variable
+    var gap = NO_VARIABLE
+    if (x.variable != y.variable) {
+      if (x.variable == NO_VARIABLE || y.variable == NO_VARIABLE) { gap = isOrdered ? x.variable : y.variable }
+      else {
+        gap = isOrdered ? try self.pairOf(x.variable, y.variable) : try self.pairOf(y.variable, x.variable)
+      }
+      if (gap == NO_VARIABLE) { return .Ok(false) }
+    }
+    const offset = x.offset - y.offset
+    return self._rivals.push(Rivals {
+      .first = isOrdered ? first : second, .second = isOrdered ? second : first, .factor = *factor, .gap = gap,
+      .offset = isOrdered ? offset : 0 - offset, .steps = { NONE, NONE, NONE, NONE },
+    })
+  }
+
+  // The operands of an overflow check: `t` says that a product is the same in twice the width.
+  fn noteExact(self: &mut Self, terms: &Terms, t: u32, n: &Node) -> Result<bool, AllocError> {
+    for (var side = 0u32; side < 2; side++) {
+      const narrow = terms.node(side == 0 ? n.a : n.b)
+      const wide = terms.node(side == 0 ? n.b : n.a)
+      if (narrow.op != .Zext || wide.op != .Mul || terms.opOf(narrow.a) != .Mul) { continue }
+      // In less room, the wide product may wrap as well.
+      if (@cast<u32>(wide.width) < 2 * terms.widthOf(narrow.a)) { continue }
+      const product = terms.node(narrow.a)
+      const x = terms.node(wide.a)
+      const y = terms.node(wide.b)
+      if (x.op != .Zext || y.op != .Zext) { continue }
+      const isAlike = (x.a == product.a && y.a == product.b) || (x.a == product.b && y.a == product.a)
+      if (!isAlike) { continue }
+      try self.placeOf(terms, narrow.a, TERM_DEPTH)
+      for (var i = 0usize; i < self._products.len(); i++) {
+        var known = &mut self._products.asMutSlice()[i]
+        if (known.place.term == narrow.a && known.exactWhen == NONE) { known.exactWhen = t }
+      }
+    }
+    return .Ok(true)
+  }
+
+  // How far the other factor of the first product is above that of the second.
+  fn gapOf(self: &Self, r: &Rivals) -> Range {
+    if (r.gap == NO_VARIABLE) { return Range { .low = r.offset, .high = r.offset } }
+    return Range {
+      .low = self._linear.lowOf(r.gap) + r.offset, .high = self._linear.highOf(r.gap) + r.offset
+    }
+  }
+
+  // Whether every value of a product that does not wrap fits in `w` bits.
+  fn fitsIn(self: &Self, made: &Product, w: u32) -> bool {
+    if (made.width <= w) { return true }
+    const place = &made.place
+    const high = place.offset + (place.variable == NO_VARIABLE ? 0 : self._linear.highOf(place.variable))
+    return w < 80 && high < (1i128 << w)
+  }
+
+  // Finds the products that do not wrap in the open cases. If the greater of two does not and fits where the
+  // lesser is, neither does the lesser.
+  fn findExact(self: &mut Self, terms: &Terms) {
+    var open = 0usize
+    for (var i = 0usize; i < self._products.len(); i++) {
+      const when = self._products.at(i).exactWhen
+      const isExact = when != NONE && self.truthOf(terms, when, 0) == YES
+      self._products.asMutSlice()[i].isExact = isExact
+      if (!isExact) { open++ }
+    }
+    var isChanged = open != 0 && open != self._products.len()
+    while (isChanged) {
+      isChanged = false
+      for (var i = 0u32; i < self._rivals.len(); i++) {
+        const r = self._rivals.at(i)
+        const first = self._products.at(r.first)
+        const second = self._products.at(r.second)
+        if (first.isExact == second.isExact) { continue }
+        const gap = self.gapOf(r)
+        const isOrdered = first.isExact ? gap.low >= 0 : gap.high <= 0
+        const hasRoom = first.isExact ? self.fitsIn(first, second.width) : self.fitsIn(second, first.width)
+        if (!isOrdered || !hasRoom) { continue }
+        self._products.asMutSlice()[first.isExact ? r.second : r.first].isExact = true
+        isChanged = true
+      }
+    }
+  }
+
+  // Puts the products in the order of their other factors. Gives false for a contradiction.
+  fn compete(self: &mut Self, at: u32) -> Result<bool, AllocError> {
+    const r = *self._rivals.at(at)
+    const gap = self.gapOf(&r)
+    const low = gap.low
+    const high = gap.high
+    const first = *self._products.at(r.first)
+    const second = *self._products.at(r.second)
+    const p = first.place
+    const q = second.place
+    const isExact = first.isExact && second.isExact
+    // Equal products wrap alike in the same width.
+    if (low == 0 && high == 0) { return isExact || first.width == second.width ? self.equate(&p, &q) : .Ok(true) }
+    if (!isExact) { return .Ok(true) }
+    if (high <= 0) {
+      if (!try self.atMost(&p, &q, 0)) { return .Ok(false) }
+      if (high < 0) { return self.step(at, &p, &q, &r.factor, 0, high < -1 ? 2 : 1) }
+    }
+    if (low >= 0) {
+      if (!try self.atMost(&q, &p, 0)) { return .Ok(false) }
+      if (low > 0) { return self.step(at, &q, &p, &r.factor, 1, low > 1 ? 2 : 1) }
+    }
+    return .Ok(true)
+  }
+
+  // Says that `lesser + times * factor <= greater`, where `times` is 1 or 2. `side` is 1 if `first` is greater.
+  fn step(self: &mut Self, at: u32, lesser: &Place, greater: &Place, factor: &Place, side: usize, times: i128) -> Result<bool, AllocError> {
+    var sum = newSum()
+    sum.add(lesser, 1)
+    sum.add(factor, times)
+    sum.add(greater, -1)
+    const which = times == 2 ? side + 2 : side
+    var variable = self._rivals.at(at).steps[which]
+    if (variable == NONE) {
+      if let .Some(range) = self.spanOf(&sum) { variable = try self.rowOf(&sum, range.low, range.high) }
+      if (variable == NO_VARIABLE) { return .Ok(true) }
+      self._rivals.asMutSlice()[at].steps[which] = variable
+    }
+    return self._linear.lower(variable, 0 - sum.offset)
+  }
+
+  // The solution at hand need not know that products are products. Bounds for the factors in the open cases,
+  // `a <= x <= b` and `c <= y <= d`, say what `x * y` can be without the product: `(x - a) * (y - c) >= 0`,
+  // `(b - x) * (d - y) >= 0`, `(b - x) * (y - c) >= 0` and `(x - a) * (d - y) >= 0`. Adds those that the solution
+  // breaks, also for the difference of two products with a common factor. Gives whether there were any, and
+  // whether they can hold.
+  fn tighten(self: &mut Self, isPossible: &mut bool) -> Result<bool, AllocError> {
+    if (self._tightened == MOST_CUTS || self._mostFactor == 0) { return .Ok(false) }
+    self._tightened++
+    var made = 0u32
+    for (var i = 0usize; i < self._products.len() && made < CUTS_PER_STEP; i++) {
+      const p = *self._products.at(i)
+      if (!p.isExact || p.x.variable == NO_VARIABLE || p.y.variable == NO_VARIABLE) { continue }
+      var product = newSum()
+      product.add(&p.place, 1)
+      const value = self.partsOf(&p.place)
+      const count = try self.cutProduct(&product, value, &p.x, &p.y, isPossible)
+      made += count
+      if (!*isPossible) { return .Ok(true) }
+    }
+    for (var i = 0u32; i < self._rivals.len() && made < CUTS_PER_STEP; i++) {
+      const r = *self._rivals.at(i)
+      const first = *self._products.at(r.first)
+      const second = *self._products.at(r.second)
+      if (!first.isExact || !second.isExact) { continue }
+      const gap = Place { .term = NONE, .variable = r.gap, .offset = r.offset, .isUsable = true }
+      var product = newSum()
+      product.add(&first.place, 1)
+      product.add(&second.place, -1)
+      const value = self.partsOf(&first.place) - self.partsOf(&second.place)
+      const count = try self.cutProduct(&product, value, &gap, &r.factor, isPossible)
+      made += count
+      if (!*isPossible) { return .Ok(true) }
+    }
+    return .Ok(made != 0)
+  }
+
+  // Adds what `tighten` says about `product`, which is `x * y` and now has `value`, in `PARTS`. Gives how much that was.
+  fn cutProduct(self: &mut Self, product: &Sum, value: i128, x: &Place, y: &Place, isPossible: &mut bool) -> Result<u32, AllocError> {
+    const p = self.partsOf(x)
+    const q = self.partsOf(y)
+    const a = self.boundsOf(x)
+    const c = self.boundsOf(y)
+    var made = 0u32
+    for (var side = 0u32; side < 4; side++) {
+      const byY = side == 0 || side == 3 ? a.low : a.high
+      const byX = side == 0 || side == 2 ? c.low : c.high
+      // Which no way takes, and the products below would not fit.
+      if (!isWithin(byX, MOST_WIDE_FACTOR) || !isWithin(byY, MOST_WIDE_FACTOR)) { continue }
+      // The product is at least `byX * x + byY * y - byX * byY` for the first two, and at most that for the others.
+      const sign: i128 = side < 2 ? 1 : -1
+      if ((byX * p + byY * q - byX * byY * PARTS - value) * sign <= 0) { continue }
+      if (!isWithin(byX, self._mostFactor) || !isWithin(byY, self._mostFactor)) {
+        self._hasLarger = true
+        continue
+      }
+      var sum = newSum()
+      sum.add(x, sign * byX)
+      sum.add(y, sign * byY)
+      for (var i = 0u32; i < product.count; i++) {
+        const part = Place { .term = NONE, .variable = product.parts[i].variable, .offset = 0, .isUsable = true }
+        sum.add(&part, 0 - sign * @cast<i128>(product.parts[i].factor))
+      }
+      sum.offset -= sign * product.offset
+      if (try self.keepBelow(&sum, sign * byX * byY, isPossible)) { made++ }
+      if (!*isPossible) { return .Ok(made) }
+    }
+    return .Ok(made)
+  }
+
+  // Says that `sum` is at most `most` in the open cases. Gives whether that says more than was known, as far as
+  // there is room for it, and clears `isPossible` for a contradiction.
+  fn keepBelow(self: &mut Self, sum: &Sum, most: i128, isPossible: &mut bool) -> Result<bool, AllocError> {
+    if (!sum.isWhole) { return .Ok(false) }
+    if (sum.count == 0) {
+      *isPossible = *isPossible && sum.offset <= most
+      return .Ok(true)
+    }
+    var variable = NO_VARIABLE
+    for (var i = 0usize; i < self._cuts.len(); i++) {
+      if (hasSameParts(&self._cuts.at(i).sum, sum)) { variable = self._cuts.at(i).variable }
+    }
+    if (variable == NO_VARIABLE) {
+      if (self._cuts.len() == MOST_CUTS) { return .Ok(false) }
+      if let .Some(range) = self.spanOf(sum) { variable = try self.rowOf(sum, range.low, range.high) }
+      if (variable == NO_VARIABLE) { return .Ok(false) }
+      try self._cuts.push(Named { .variable = variable, .sum = *sum })
+    }
+    if (self._linear.highOf(variable) <= most - sum.offset) { return .Ok(false) }
+    if (!try self._linear.lower(variable, most - sum.offset)) { *isPossible = false }
+    return .Ok(true)
+  }
+
+  // The bounds of a place in the open cases.
+  fn boundsOf(self: &Self, place: &Place) -> Range {
+    if (place.variable == NO_VARIABLE) { return Range { .low = place.offset, .high = place.offset } }
+    return Range {
+      .low = place.offset + self._linear.limitOf(place.variable, false), .high = place.offset + self._linear.limitOf(place.variable, true),
+    }
+  }
+
+  fn partsOf(self: &Self, place: &Place) -> i128 {
+    return place.offset * PARTS + (place.variable == NO_VARIABLE ? 0 : self._linear.partsOf(place.variable))
+  }
+
+  fn valueOf(self: &Self, place: &Place) -> i128 {
+    return place.offset + (place.variable == NO_VARIABLE ? 0 : self._linear.valueOf(place.variable))
+  }
+
+  // Two products that the solution at hand puts in the wrong order, as the case split of their factors.
+  fn pickRivals(self: &Self) -> Split {
+    // Whether a factor is 0 matters less often than which of two is greater.
+    var spare = Split { .variable = NO_VARIABLE, .below = 0, .above = 0 }
+    for (var i = 0u32; i < self._rivals.len(); i++) {
+      const r = self._rivals.at(i)
+      const range = self.gapOf(r)
+      const low = range.low
+      const high = range.high
+      // The order is known, and so is what follows from it.
+      if (low > 1 || high < -1 || low == high) { continue }
+      const gap = self._linear.valueOf(r.gap) + r.offset
+      const difference = self.valueOf(&self._products.at(r.first).place) - self.valueOf(&self._products.at(r.second).place)
+      const factor = self.valueOf(&r.factor)
+      // The gap below which the case ends.
+      var end: i128 = 0
+      if (gap == 0) {
+        if (difference == 0) { continue }
+        end = high > 0 ? 1 : 0
+      } else if (gap < 0) {
+        if (!self._products.at(r.second).isExact) { continue }
+        if (high < 0) { end = -1 }
+        if (gap >= end || difference <= (end - 1) * factor) { continue }
+      } else {
+        if (!self._products.at(r.first).isExact) { continue }
+        end = low > 0 ? 2 : 1
+        if (gap < end || difference >= end * factor) { continue }
+      }
+      const split = Split { .variable = r.gap, .below = end - 1 - r.offset, .above = end - r.offset }
+      const isUnit = self._products.at(r.first).x.variable == NO_VARIABLE || self._products.at(r.second).x.variable == NO_VARIABLE
+      if (!isUnit) { return split }
+      if (spare.variable == NO_VARIABLE) { spare = split }
+    }
+    return spare
+  }
+
+  // A number that depends on a condition.
+  fn chosen(self: &mut Self, terms: &Terms, t: u32, condition: u32, yes: u32, no: u32) -> Result<Place, AllocError> {
+    const place = try self.leaf(terms, t)
+    if (place.isUsable) {
+      try self._choices.push(Choice { .condition = condition, .term = t, .t = yes, .e = no, .isDone = false })
+    }
+    return .Ok(place)
+  }
+
+  // Says that `x + gap <= y` in every case.
+  fn bound(self: &mut Self, x: &Place, y: &Place, gap: i128) -> Result<bool, AllocError> {
+    if (!x.isUsable || !y.isUsable || x.variable == y.variable) { return .Ok(false) }
+    const p = self.rangeOf(x)
+    const q = self.rangeOf(y)
+    if (p.high + gap <= q.low) { return .Ok(false) }
+    var sum = newSum()
+    sum.add(x, 1)
+    sum.add(y, -1)
+    return .Ok(try self.rowOf(&sum, p.low - q.high, 0 - gap) != NO_VARIABLE)
+  }
+
+  // The bounds of a sum that hold in every case, or nothing if it lacks an addend.
+  fn spanOf(self: &Self, sum: &Sum) -> Option<Range> {
+    if (!sum.isWhole) { return .None }
+    var range = Range { .low = sum.offset, .high = sum.offset }
+    // The addends that were taken together with another, a bit for each.
+    var isTaken = 0u32
+    for (var i = 1u32; i < sum.count && !self._pairs.isEmpty(); i++) {
+      for (var j = 0u32; j < i && ((isTaken >> i) & 1) == 0; j++) {
+        // More may be known of `x - y` than of `x` and `y`, as after `y <= x`.
+        if (((isTaken >> j) & 1) != 0 || sum.parts[i].factor != 0 - sum.parts[j].factor) { continue }
+        const isOrdered = sum.parts[i].variable < sum.parts[j].variable
+        const pair = self.findPair(sum.parts[isOrdered ? i : j].variable, sum.parts[isOrdered ? j : i].variable)
+        if (pair == NO_VARIABLE) { continue }
+        const factor = @cast<i128>(sum.parts[isOrdered ? i : j].factor)
+        const least = factor * self._linear.leastOf(pair)
+        const most = factor * self._linear.mostOf(pair)
+        range.low += factor > 0 ? least : most
+        range.high += factor > 0 ? most : least
+        isTaken |= 1u32 << i | 1u32 << j
+      }
+    }
+    for (var i = 0u32; i < sum.count; i++) {
+      if (((isTaken >> i) & 1) != 0) { continue }
+      const factor = @cast<i128>(sum.parts[i].factor)
+      const least = factor * self._linear.leastOf(sum.parts[i].variable)
+      const most = factor * self._linear.mostOf(sum.parts[i].variable)
+      range.low += factor > 0 ? least : most
+      range.high += factor > 0 ? most : least
+    }
+    return .Some(range)
+  }
+
+  // A variable for the parts of `sum`, bound so that `sum` lies from `low` to `high`. `NO_VARIABLE` if that says
+  // nothing.
+  fn rowOf(self: &mut Self, sum: &Sum, low: i128, high: i128) -> Result<u32, AllocError> {
+    if (!sum.isWhole || sum.count == 0) { return .Ok(NO_VARIABLE) }
+    return self._linear.sum(sum.parts[..sum.count], low - sum.offset, high - sum.offset)
+  }
+
+  // The bounds of a place that hold in every case.
+  fn rangeOf(self: &Self, place: &Place) -> Range {
+    if (place.variable == NO_VARIABLE) { return Range { .low = place.offset, .high = place.offset } }
+    return Range {
+      .low = place.offset + self._linear.leastOf(place.variable), .high = place.offset + self._linear.mostOf(place.variable),
+    }
+  }
+
+  fn signedPlaceOf(self: &mut Self, terms: &Terms, t: u32, depth: u32) -> Result<Place, AllocError> {
+    const at = self._signed.find(t)
+    if (at != NONE) { return .Ok(*self._signed.at(at)) }
+    var place = try self.defineSigned(terms, t, depth)
+    place.term = t
+    try self._signed.add(t, place)
+    return .Ok(place)
+  }
+
+  fn defineSigned(self: &mut Self, terms: &Terms, t: u32, depth: u32) -> Result<Place, AllocError> {
+    const n = terms.node(t)
+    const w = terms.widthOf(t)
+    if (n.op == .Constant) { return .Ok(number(t, signedOf(terms.constValue(t), w))) }
+    if (depth == 0) { return .Ok(unusable(t)) }
+    if (n.op == .Sext) { return self.signedPlaceOf(terms, n.a, depth - 1) }
+    const isScaled = (n.op == .Mul || n.op == .Shl) && terms.isConst(n.b)
+    if (w > 1 && (isScaled || n.op == .Add || n.op == .Sub || n.op == .Not)) {
+      const sum = try self.linear(terms, t, true, depth)
+      if (sum.isUsable) { return .Ok(sum) }
+    }
+    const place = try self.placeOf(terms, t, depth)
+    return self.wrapped(&place, w, true)
+  }
+
+  // `x` cut to `w` bits.
+  fn wrapped(self: &mut Self, x: &Place, w: u32, isSigned: bool) -> Result<Place, AllocError> {
+    if (!x.isUsable) { return .Ok(*x) }
+    var sum = newSum()
+    sum.add(x, 1)
+    return self.join(&mut sum, w, isSigned)
+  }
+
+  fn part(self: &mut Self, terms: &Terms, n: &Node, depth: u32) -> Result<Place, AllocError> {
+    var x = try self.placeOf(terms, n.a, depth - 1)
+    const w = @cast<u32>(n.width)
+    if (!x.isUsable || n.b >= 80) { return .Ok(unusable(NONE)) }
+    if (n.b > 0) { x = (try self.divide(&x, 1i128 << n.b)).quotient }
+    if (!x.isUsable || n.b + w == terms.widthOf(n.a)) { return .Ok(x) }
+    if (w < 40) { return .Ok((try self.divide(&x, 1i128 << w)).rest) }
+    return self.wrapped(&x, w, false)
+  }
+
+  // `x`, which is not negative, over a positive number.
+  fn divide(self: &mut Self, x: &Place, divisor: i128) -> Result<Quotient, AllocError> {
+    for (var i = 0usize; i < self._quotients.len(); i++) {
+      const known = self._quotients.at(i)
+      if (known.divisor == divisor && known.value.variable == x.variable && known.value.offset == x.offset) { return .Ok(*known) }
+    }
+    const range = self.rangeOf(x)
+    var found = Quotient { .value = *x, .divisor = divisor, .quotient = unusable(NONE), .rest = unusable(NONE) }
+    const least = signedQuotient(range.low, divisor)
+    const most = signedQuotient(range.high, divisor)
+    if (least == most) {
+      const quotient = least
+      found.quotient = number(NONE, quotient)
+      found.rest = *x
+      found.rest.offset -= quotient * divisor
+    } else if (try self.divideParts(x, divisor, &mut found)) {
+      // The multiples of the divisor are gone, and what is left was divided.
+    } else if (divisor < MOST_FACTOR) {
+      const variable = try self._linear.variable(least, most, 1)
+      if (variable != NO_VARIABLE) {
+        found.quotient = Place { .term = NONE, .variable = variable, .offset = 0, .isUsable = true }
+        var sum = newSum()
+        sum.add(x, 1)
+        sum.add(&found.quotient, 0 - divisor)
+        found.rest = try self.make(&sum, 0, divisor - 1)
+        if (!found.rest.isUsable) { found.quotient = found.rest }
+      }
+    }
+    if (self._quotients.len() < MOST_QUOTIENTS) { try self._quotients.push(found) }
+    return .Ok(found)
+  }
+
+  // Divides `x` by what is known of it, so that numbers put together from parts come apart again. In `k * a + b`
+  // the multiple of `k` goes to the quotient: `k * a + b` over `k` is `a` plus `b` over `k`, and the rests are the
+  // same. That holds for every integer `a` and every `b` that is not negative, as `x` is the exact sum here, which
+  // does not wrap. Gives false if nothing is known that helps, or there is no room.
+  fn divideParts(self: &mut Self, x: &Place, divisor: i128, found: &mut Quotient) -> Result<bool, AllocError> {
+    if (x.variable == NO_VARIABLE || self._nesting == MOST_NESTING) { return .Ok(false) }
+    self._nesting++
+    const isFound = try self.divideKnown(x, divisor, found)
+    self._nesting--
+    return .Ok(isFound)
+  }
+
+  fn divideKnown(self: &mut Self, x: &Place, divisor: i128, found: &mut Quotient) -> Result<bool, AllocError> {
+    // `x` is `known.divisor * known.quotient + known.rest`, and one divisor is a multiple of the other.
+    for (var i = 0usize; i < self._quotients.len(); i++) {
+      const known = *self._quotients.at(i)
+      if (known.value.variable != x.variable || known.value.offset != x.offset || !known.rest.isUsable) { continue }
+      if (known.quotient.variable == NO_VARIABLE) { continue }
+      var quotient = newSum()
+      if (signedRest(known.divisor, divisor) == 0) {
+        const inner = try self.divide(&known.rest, divisor)
+        quotient.add(&known.quotient, signedQuotient(known.divisor, divisor))
+        quotient.add(&inner.quotient, 1)
+        found.rest = inner.rest
+      } else if (signedRest(divisor, known.divisor) == 0) {
+        const inner = try self.divide(&known.quotient, signedQuotient(divisor, known.divisor))
+        quotient.add(&inner.quotient, 1)
+        var rest = newSum()
+        rest.add(&inner.rest, known.divisor)
+        rest.add(&known.rest, 1)
+        found.rest = try self.makeNamed(&rest, 0, divisor - 1)
+      } else { continue }
+      return self.finish(&quotient, found)
+    }
+    var parts = newSum()
+    for (var i = 0usize; i < self._named.len(); i++) {
+      if (self._named.at(i).variable == x.variable) { parts = self._named.at(i).sum }
+    }
+    if (parts.count == 0) { return .Ok(false) }
+    var quotient = newSum()
+    var left = newSum()
+    for (var i = 0u32; i < parts.count; i++) {
+      const factor = @cast<i128>(parts.parts[i].factor)
+      const part = Place { .term = NONE, .variable = parts.parts[i].variable, .offset = 0, .isUsable = true }
+      if (signedRest(factor, divisor) == 0) { quotient.add(&part, signedQuotient(factor, divisor)) } else { left.add(&part, factor) }
+    }
+    if (quotient.count == 0) { return .Ok(false) }
+    left.offset = x.offset
+    // As many multiples go with them as leave the least value of the rest from 0 up.
+    if let .Some(range) = self.spanOf(&left) {
+      const by = floorTo(range.low, divisor)
+      left.offset -= by
+      quotient.offset = signedQuotient(by, divisor)
+      const value = try self.makeNamed(&left, range.low - by, range.high - by)
+      if (!value.isUsable) { return .Ok(false) }
+      const inner = try self.divide(&value, divisor)
+      quotient.add(&inner.quotient, 1)
+      found.rest = inner.rest
+      return self.finish(&quotient, found)
+    }
+    return .Ok(false)
+  }
+
+  // Makes the quotient that `divideParts` found. Gives false if something found no room.
+  fn finish(self: &mut Self, quotient: &Sum, found: &mut Quotient) -> Result<bool, AllocError> {
+    if let .Some(range) = self.spanOf(quotient) {
+      found.quotient = try self.makeNamed(quotient, range.low < 0 ? 0 : range.low, range.high)
+    }
+    if (found.quotient.isUsable && found.rest.isUsable) { return .Ok(true) }
+    found.quotient = unusable(NONE)
+    found.rest = unusable(NONE)
+    return .Ok(false)
+  }
+
+  // The number `sum`, known to lie in a range.
+  fn make(self: &mut Self, sum: &Sum, low: i128, high: i128) -> Result<Place, AllocError> {
+    if (!sum.isWhole) { return .Ok(unusable(NONE)) }
+    if (sum.count == 0) { return .Ok(number(NONE, sum.offset)) }
+    const isPlain = sum.count == 1 && sum.parts[0].factor == 1
+    const variable = isPlain ? sum.parts[0].variable : try self.rowOf(sum, low, high)
+    return .Ok(Place {
+      .term = NONE, .variable = variable, .offset = sum.offset, .isUsable = variable != NO_VARIABLE
+    })
+  }
+
+  // As `make`, for a sum that `divideParts` may take apart. A rest is none: it is what a division left of a number,
+  // so that would lead back to the number.
+  fn makeNamed(self: &mut Self, sum: &Sum, low: i128, high: i128) -> Result<Place, AllocError> {
+    const place = try self.make(sum, low, high)
+    if (place.variable != NO_VARIABLE && (sum.count > 1 || sum.parts[0].factor != 1)) {
+      try self._named.push(Named { .variable = place.variable, .sum = *sum })
+    }
+    return .Ok(place)
+  }
+
+  // `sum` cut to `w` bits: less the multiple of `2^w` that brings it into range.
+  fn join(self: &mut Self, sum: &mut Sum, w: u32, isSigned: bool) -> Result<Place, AllocError> {
+    var low = 0 - MOST_VALUE
+    var high = MOST_VALUE
+    if let .Some(range) = self.spanOf(sum) {
+      low = range.low
+      high = range.high
+    }
+    if (low <= 0 - MOST_VALUE || high >= MOST_VALUE) { return .Ok(unusable(NONE)) }
+    if (w >= 82) {
+      // All of the range fits, except below 0.
+      return low >= 0 || isSigned ? self.makeNamed(sum, low, high) : .Ok(unusable(NONE))
+    }
+    const size = 1i128 << w
+    const first = isSigned ? 0 - (size >> 1) : 0
+    const lowWrap = floorTo(low - first, size)
+    const highWrap = floorTo(high - first, size)
+    if (lowWrap == highWrap) {
+      sum.offset -= lowWrap
+      return self.makeNamed(sum, low - lowWrap, high - lowWrap)
+    }
+    const variable = try self._linear.variable(lowWrap, highWrap, size)
+    if (variable == NO_VARIABLE) { return .Ok(unusable(NONE)) }
+    const wraps = Place { .term = NONE, .variable = variable, .offset = 0, .isUsable = true }
+    sum.add(&wraps, -1)
+    return self.makeNamed(sum, first, first + size - 1)
+  }
+
+  // A sum of terms, cut to its width.
+  fn linear(self: &mut Self, terms: &Terms, t: u32, isSigned: bool, depth: u32) -> Result<Place, AllocError> {
+    const w = terms.widthOf(t)
+    var flat = Flat { .terms = {}, .factors = {}, .count = 0, .constant = 0, .steps = SUM_STEPS }
+    // A product with a large constant is not taken apart.
+    if (!flatten(terms, &mut flat, t, w, 1) || (flat.count == 1 && flat.terms[0] == t)) { return .Ok(unusable(t)) }
+    var sum = newSum()
+    // Multiples of `2^w` do not matter, so the constant is taken nearest to 0.
+    const constant = number(NONE, signedOf(flat.constant & onesOf(w), w))
+    sum.add(&constant, 1)
+    for (var i = 0u32; i < flat.count; i++) {
+      const id = flat.terms[i]
+      const place = isSigned ? try self.signedPlaceOf(terms, id, depth - 1) : try self.placeOf(terms, id, depth - 1)
+      sum.add(&place, flat.factors[i])
+    }
+    return self.join(&mut sum, w, isSigned)
+  }
+}
