@@ -114,8 +114,8 @@ pub struct EvalCacheEntry {
   pub argsHash: ContentHash,
   pub resultConstIdx: u32,
   pub failed: bool,
-  /// It failed at a `requires`.
-  pub breaksClause: bool,
+  /// Only compile-time evaluation failed, so the call can still run.
+  pub isCallOnly: bool,
   pub errCode: DiagCode,
   pub errDetailIdx: u32,
 }
@@ -207,8 +207,11 @@ owned struct EvalState {
   errSpan: Span,
   /// The error came from a `compileError` or a broken `requires`, which speak to whoever called the function.
   thrown: bool,
-  /// The error came from a `requires`, which the call breaks or which cannot run here.
-  breaksClause: bool,
+  /// The error came from a `requires`, which the call breaks or which cannot run here, or from something else
+  /// that only the running program can do.
+  isCallOnly: bool,
+  /// How many values with a destructor there were.
+  toDrop: u64,
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
@@ -1799,6 +1802,60 @@ fn evalComptimeOp<'a>(
   }
 }
 
+/// How many values with a destructor of their own `value` holds.
+fn countOwned<'a>(a: AllocRef, value: &ConstVal, ctx: &EvalContext<'a>) -> Result<u64, AllocError> {
+  const parts: &[ConstVal] = match value {
+    .Aggregate { elements, .. } => elements.asSlice(),
+    .Slice { elements, .. } => elements.asSlice(),
+    _ => { return .Ok(0) },
+  }
+  const ty = value.typeId()
+  const isSlice = Type.isVariant(value, .Slice)
+  if (!isSlice && !ctx.types.hasDrop(ty)) { return .Ok(0) }
+  const node = ctx.types.node(ctx.types.unbrandValue(ty))
+  var n: u64 = 0
+  if (!isSlice && node.kind == TypeKind.Tag) {
+    const rec = ctx.types.tagRecord(node.tag)
+    if (rec.hasOwnDropImpl) { n = 1 }
+    if (rec.isTaggedEnum) {
+      // The payload holds zeros for a variant that has none.
+      if (parts.len < 2) { return .Ok(n) }
+      const held = match extractInt(&parts[0]) { .Some(tag) => tag, .None => { return .Ok(n) } }
+      const variants = rec.variants.asSlice()
+      for (var i = 0usize; i < variants.len; i++) {
+        if (variants[i].payloadTy.isValid() && variants[i].tagValue.equals(held)) {
+          if let .Aggregate { elements, activeUnionMember, .. } = &parts[1] {
+            const at = @cast<usize>(@cast<u32>(*activeUnionMember))
+            if (at < elements.asSlice().len) { n += try countOwned(a, &elements.asSlice()[at], ctx) }
+          }
+        }
+      }
+      return .Ok(n)
+    }
+  }
+  for (var i = 0usize; i < parts.len; i++) { n += try countOwned(a, &parts[i], ctx) }
+  // An array stores no zeros at its end.
+  const count = elementCount(ctx.types, value)
+  if (count > @cast<u64>(parts.len)) {
+    if let .Some(zero) = try elementAt(a, ctx.types, value, count - 1, ctx.target) {
+      n += (count - @cast<u64>(parts.len)) * try countOwned(a, &zero, ctx)
+    }
+  }
+  return .Ok(n)
+}
+
+/// Refuses an evaluation that would have run a destructor, as only the running program does that. An owned value is
+/// moved until a destructor ends it, so each one there was is in the result `res` or was dropped on the way.
+fn checkDrops<'a>(a: AllocRef, state: &mut EvalState, res: &ConstVal, span: Span, ctx: &EvalContext<'a>) -> Result<bool, AllocError> {
+  if (state.toDrop == 0) { return .Ok(true) }
+  if (!state.failed && (try countOwned(a, res, ctx)) != state.toDrop) {
+    _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "this drops a value whose destructor cannot run at compile time", span)
+  }
+  // Another error can be a consequence of what a destructor did not do.
+  if (state.failed && !state.thrown) { state.isCallOnly = true }
+  return .Ok(!state.failed)
+}
+
 fn evalTypedInit<'a>(
   a: AllocRef,
   state: &mut EvalState,
@@ -1812,11 +1869,15 @@ fn evalTypedInit<'a>(
   }
   const init = unit.getInit(initId)
   if (init.isConst && init.constValIdx != NO_CONST) {
-    return cloneConstVal(a, &ctx.constVals[@cast<usize>(init.constValIdx)])
+    const value = &ctx.constVals[@cast<usize>(init.constValIdx)]
+    state.toDrop += try countOwned(a, value, ctx)
+    return cloneConstVal(a, value)
   }
   match init.kind {
     InitKind.Zero | InitKind.Error => {
-      return zeroConstVal(a, ctx.types, init.ty, ctx.target)
+      const zero = try zeroConstVal(a, ctx.types, init.ty, ctx.target)
+      state.toDrop += try countOwned(a, &zero, ctx)
+      return .Ok(zero)
     },
     InitKind.StringLit => {
       if (init.exprId != NO_EXPR) {
@@ -1859,6 +1920,13 @@ fn evalTypedInit<'a>(
       const uq = ctx.types.unbrandValue(init.ty)
       const node = ctx.types.node(uq)
       {
+        // What the list does not name is zero. The payload of an enum is only what the list has.
+        const drops = ctx.types.hasDrop(uq)
+        const isEnum = node.kind == TypeKind.Tag && (ctx.types.tagRecord(node.tag).isTaggedEnum || ctx.types.tagRecord(node.tag).kind == TagKind.Union)
+        var own: u64 = 0
+        if (drops) {
+          own = isEnum ? ctx.types.tagRecord(node.tag).hasOwnDropImpl ? 1 : 0 : try countOwned(a, &agg, ctx)
+        }
         if (init.activeUnionMember >= 0) {
           (&mut Type.payload(&mut agg, .Aggregate)).activeUnionMember = init.activeUnionMember
         }
@@ -1887,6 +1955,7 @@ fn evalTypedInit<'a>(
           {
             var p = &mut Type.payload(&mut agg, .Aggregate)
             var mutEls = try changeableItems(a, &mut p.elements)
+            if (drops && !isEnum) { own -= try countOwned(a, &mutEls[idx], ctx) }
             mutEls[idx] = itemVal
             if (p.isUnion) {
               p.activeUnionMember = @cast<i32>(item.index)
@@ -1894,6 +1963,7 @@ fn evalTypedInit<'a>(
           }
           ii = ii + 1usize
         }
+        state.toDrop += own
       }
       return .Ok(agg)
     },
@@ -3268,7 +3338,7 @@ fn evalBuiltinCallExpr<'a>(
     } else {
       _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "this `requires` cannot run at compile time", ex.span)
     }
-    state.breaksClause = true
+    state.isCallOnly = true
     return .Ok(placeholderConstVal())
   }
   _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "builtin call is not supported in compile-time evaluation", ex.span)
@@ -3434,6 +3504,7 @@ fn evalNonCallExprInto<'a>(
       | ExprKind.EnumConstRef | ExprKind.SizeofExpr
       | ExprKind.SizeofType | ExprKind.AlignofType | ExprKind.StaticVal => {
       *out = try evalLiteralExpr(a, unit, ex, ctx)
+      if (ex.kind == ExprKind.StaticVal) { state.toDrop += try countOwned(a, out, ctx) }
       return .Ok(true)
     },
     ExprKind.StringLit => {
@@ -3942,19 +4013,20 @@ fn makeInitialState(a: AllocRef) -> EvalState {
     .errDetail = ByteBuf.new(a),
     .errSpan = Span.empty(),
     .thrown = false,
-    .breaksClause = false,
+    .isCallOnly = false,
+    .toDrop = 0,
   }
 }
 
-/// Evaluates a compiled `const fn` (indexed by `keyDeclId`) at compile time with constant arguments. Sets `breaksClause` where it
-/// fails at a `requires`.
+/// Evaluates a compiled `const fn` (indexed by `keyDeclId`) at compile time with constant arguments. Sets `isCallOnly` where it
+/// fails at something that only the running program can do.
 pub fn evalConstFnCall<'a>(
   a: AllocRef,
   fnDeclId: u32,
   args: &[ConstVal],
   callSpan: Span,
   ctx: &EvalContext<'a>,
-  breaksClause: &mut bool,
+  isCallOnly: &mut bool,
 ) -> Result<EvalOutcome, AllocError> {
   const bodyIdx = match findConstFnBodyIdx(ctx.constFnBodies, fnDeclId) {
     .Some(value) => value,
@@ -3970,13 +4042,15 @@ pub fn evalConstFnCall<'a>(
   var state = makeInitialState(a)
   const fnBody = &ctx.constFnBodies[bodyIdx]
   _ = try pushArgFrame(a, &mut state, fnBody, args, callSpan, ctx)
+  for (var i = 0usize; i < args.len; i++) { state.toDrop += try countOwned(a, &args[i], ctx) }
   _ = try evalStmtNode(a, &mut state, &fnBody.bodyTyped, fnBody.rootStmtId, false, ctx)
   _ = state.frames.pop()
   var res = placeholderConstVal()
   if (!state.failed) {
     _ = try writeCallReturn(a, &mut state, fnBody.retTy, FlowKind.Normal, callSpan, ctx, &mut res)
   }
-  *breaksClause = state.breaksClause
+  try checkDrops(a, &mut state, &res, callSpan, ctx)
+  *isCallOnly = state.isCallOnly
   if (state.failed) {
     var detail = replace(&mut state.errDetail, ByteBuf.new(a))
     return .Ok(EvalOutcome.Error {
@@ -4021,6 +4095,7 @@ pub fn evalStaticBlock<'a>(
     state.flow = FlowKind.Normal
     res = try storedValue(a, &mut state, lastVal, expectedRetTy, ctx, blockSpan)
   }
+  try checkDrops(a, &mut state, &res, blockSpan, ctx)
   if (state.failed) {
     var detail = replace(&mut state.errDetail, ByteBuf.new(a))
     return .Ok(EvalOutcome.Error {
@@ -4054,6 +4129,7 @@ pub fn evalSingleExpr<'a>(
   })
   var val = try evalExpr(a, &mut state, unit, exprId, ctx)
   _ = state.frames.pop()
+  try checkDrops(a, &mut state, &val, sp, ctx)
   if (state.failed) {
     var detail = replace(&mut state.errDetail, ByteBuf.new(a))
     return .Ok(EvalOutcome.Error {
@@ -4341,8 +4417,8 @@ test "lang.static_eval const fn, static if, loops, pointers, recursion limit, an
   // sum_up_to(10) == 55
   var args10 = Vec<ConstVal>.new(a)
   _ = expectOk(args10.push(ConstVal.fromSigned(I128.fromI64(10), intTy)))
-  var breaksClause = false
-  const out10 = expectOk(evalConstFnCall(a, 1u32, args10.asSlice(), Span.empty(), &ctx, &mut breaksClause))
+  var isCallOnly = false
+  const out10 = expectOk(evalConstFnCall(a, 1u32, args10.asSlice(), Span.empty(), &ctx, &mut isCallOnly))
   expectTrue(Type.isVariant(&out10, .Ok))
   const v10 = &(&Type.payload(&out10, .Ok)).val
   expectTrue(Type.isVariant(v10, .Int))
@@ -4351,7 +4427,7 @@ test "lang.static_eval const fn, static if, loops, pointers, recursion limit, an
   // sum_up_to(0) == 0 (takes `if (n <= 0)` branch)
   var args0 = Vec<ConstVal>.new(a)
   _ = expectOk(args0.push(ConstVal.fromSigned(I128.fromI64(0), intTy)))
-  const out0 = expectOk(evalConstFnCall(a, 1u32, args0.asSlice(), Span.empty(), &ctx, &mut breaksClause))
+  const out0 = expectOk(evalConstFnCall(a, 1u32, args0.asSlice(), Span.empty(), &ctx, &mut isCallOnly))
   expectTrue(Type.isVariant(&out0, .Ok))
   const v0 = &(&Type.payload(&out0, .Ok)).val
   expectEqual((&Type.payload(v0, .Int)).signedVal.toI64Trunc(), 0i64)
@@ -4445,8 +4521,8 @@ test "lang.static_eval recursion depth limit" {
 
   var args0 = Vec<ConstVal>.new(a)
   _ = expectOk(args0.push(ConstVal.fromSigned(I128.fromI64(0), intTy)))
-  var breaksClause = false
-  const outRec = expectOk(evalConstFnCall(a, 2u32, args0.asSlice(), Span.empty(), &ctx, &mut breaksClause))
+  var isCallOnly = false
+  const outRec = expectOk(evalConstFnCall(a, 2u32, args0.asSlice(), Span.empty(), &ctx, &mut isCallOnly))
   expectTrue(Type.isVariant(&outRec, .Error))
   expectTrue((&Type.payload(&outRec, .Error)).code == DiagCode.StaticEvalRecursionLimit)
 }
