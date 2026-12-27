@@ -1860,3 +1860,246 @@ silk_cf128 SILK_RT_PREFIX(__divtc3)(silk_f128 a, silk_f128 b, silk_f128 c, silk_
   silk_cf128 z = { x, y };
   return z;
 }
+
+/* ============================================================================
+ * 5. Operations without a common ABI, on operands in memory
+ *
+ * The C ABIs return an x87 value, a binary128 and the complex numbers of them in ways of their own.
+ * The compiler calls these with the addresses of the result and of the operands.
+ * ============================================================================ */
+
+#define SILK_RT_LOAD(type, name, at) type name; silk_rt_memcpy(&name, at, sizeof(name))
+
+void SILK_RT_PREFIX(__silkrt_fp_xftotf)(void *out, const void *in) {
+  silk_xf80 x;
+  silk_rt_memcpy(&x, in, 10u);
+  xf80_raw a = xf80_to_raw(x);
+  uint32_t sign = (uint32_t)(a.se >> 15);
+  u128_p r;
+  if (xf80_is_nan_r(a)) {
+    r = u128_shl((u128_p){ a.sig & 0x7FFFFFFFFFFFFFFFULL, 0ULL }, 49);
+    r.hi |= F128_QNAN_HI | ((uint64_t)sign << 63);
+  } else if (xf80_is_inf_r(a)) {
+    r = f128_make_inf(sign);
+  } else if (xf80_is_zero_r(a)) {
+    r = f128_make_zero(sign);
+  } else {
+    int32_t e;
+    uint64_t m;
+    xf80_unpack_norm64(a, &sign, &e, &m);
+    r = f128_round_pack(sign, e, u128_shl((u128_p){ m, 0ULL }, 115 - 63));
+  }
+  silk_f128 z = bits_to_f128(r);
+  silk_rt_memcpy(out, &z, 16u);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_tftoxf)(void *out, const void *in) {
+  SILK_RT_LOAD(silk_f128, x, in);
+  u128_p a = f128_to_bits(x);
+  uint32_t sign = (uint32_t)(a.hi >> 63);
+  xf80_raw r;
+  if (f128_is_nan_b(a)) {
+    a.hi &= F128_FRAC_HI;
+    r.sig = 0xC000000000000000ULL | u128_shr(a, 49).lo;
+    r.se = (uint16_t)((sign << 15) | 0x7FFFu);
+  } else if (f128_is_inf_b(a)) {
+    r = xf80_make_inf(sign);
+  } else if (f128_is_zero_b(a)) {
+    r = xf80_make_zero(sign);
+  } else {
+    int32_t e;
+    u128_p m;
+    f128_unpack_norm112(a, &sign, &e, &m);
+    r = xf80_round_pack(sign, e, u128_shr_sticky(m, 112 - 66));
+  }
+  silk_xf80 z = raw_to_xf80(r);
+  silk_rt_memcpy(out, &z, 10u);
+}
+
+/* `near` was rounded from a number that `cmp` says is closer to zero (-1), equal (0) or
+ * farther from it (1). A double that is odd where digits were lost rounds on as the number would. */
+static double silk_round_odd(double near, int cmp) {
+  if (cmp == 0) { return near; }
+  uint64_t u = f64_to_u64(near);
+  if (cmp < 0) { u--; }
+  return u64_to_f64(u | 1ULL);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_tftohf)(void *out, const void *in) {
+  SILK_RT_LOAD(silk_f128, x, in);
+  double near = SILK_RT_PREFIX(__trunctfdf2)(x);
+  u128_p a = f128_to_bits(x);
+  u128_p b = f128_to_bits(SILK_RT_PREFIX(__extenddftf2)(near));
+  silk_f16 z = SILK_RT_PREFIX(__truncdfhf2)(f128_is_nan_b(a) ? near : silk_round_odd(near, u128_cmp(a, b)));
+  silk_rt_memcpy(out, &z, 2u);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_xftohf)(void *out, const void *in) {
+  silk_f128 x;
+  SILK_RT_PREFIX(__silkrt_fp_xftotf)(&x, in);
+  SILK_RT_PREFIX(__silkrt_fp_tftohf)(out, &x);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_titotf)(void *out, const void *in) {
+  SILK_RT_LOAD(silk_i128, x, in);
+  silk_f128 z = SILK_RT_PREFIX(__floattitf)(x);
+  silk_rt_memcpy(out, &z, 16u);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_untitotf)(void *out, const void *in) {
+  SILK_RT_LOAD(silk_u128, x, in);
+  silk_f128 z = SILK_RT_PREFIX(__floatuntitf)(x);
+  silk_rt_memcpy(out, &z, 16u);
+}
+
+static void silk_u128_to_xf(void *out, silk_u128 mag, uint32_t sign) {
+  xf80_raw r = xf80_make_zero(0u);
+  u128_p m = { (uint64_t)mag, (uint64_t)(mag >> 64) };
+  if (!u128_is_zero(m)) {
+    int msb = 127 - u128_clz(m);
+    r = xf80_round_pack(sign, 16383 + msb, msb <= 66 ? u128_shl(m, 66 - msb) : u128_shr_sticky(m, msb - 66));
+  }
+  silk_xf80 z = raw_to_xf80(r);
+  silk_rt_memcpy(out, &z, 10u);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_titoxf)(void *out, const void *in) {
+  SILK_RT_LOAD(silk_i128, x, in);
+  silk_u128_to_xf(out, x < 0 ? 0 - (silk_u128)x : (silk_u128)x, x < 0 ? 1u : 0u);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_untitoxf)(void *out, const void *in) {
+  SILK_RT_LOAD(silk_u128, x, in);
+  silk_u128_to_xf(out, x, 0u);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_tftoti)(void *out, const void *in) {
+  SILK_RT_LOAD(silk_f128, x, in);
+  silk_i128 z = SILK_RT_PREFIX(__fixtfti)(x);
+  silk_rt_memcpy(out, &z, 16u);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_tftounti)(void *out, const void *in) {
+  SILK_RT_LOAD(silk_f128, x, in);
+  silk_u128 z = SILK_RT_PREFIX(__fixunstfti)(x);
+  silk_rt_memcpy(out, &z, 16u);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_xftoti)(void *out, const void *in) {
+  silk_f128 x;
+  SILK_RT_PREFIX(__silkrt_fp_xftotf)(&x, in);
+  SILK_RT_PREFIX(__silkrt_fp_tftoti)(out, &x);
+}
+
+void SILK_RT_PREFIX(__silkrt_fp_xftounti)(void *out, const void *in) {
+  silk_f128 x;
+  SILK_RT_PREFIX(__silkrt_fp_xftotf)(&x, in);
+  SILK_RT_PREFIX(__silkrt_fp_tftounti)(out, &x);
+}
+
+/* The integer of `bits` bits at `in`, in words of 32 bits from the lowest up. With `odd`, a result
+ * that lost digits is odd instead of nearest, so that rounding it on to a shorter type rounds once. */
+void SILK_RT_PREFIX(__silkrt_fp_bitstotf)(void *out, const void *in, uint32_t bits, uint32_t is_signed, uint32_t odd) {
+  const uint32_t *w = (const uint32_t *)in;
+  uint32_t sign = is_signed ? (w[(bits - 1u) / 32u] >> ((bits - 1u) % 32u)) & 1u : 0u;
+  u128_p m = { 0ULL, 0ULL };
+  uint64_t carry = sign;
+  uint32_t next = 0u;
+  uint32_t lost = 0u;
+  int32_t e = 0;
+  /* Slides a window of 128 bits, and the word `next` below it, up to the highest digit. */
+  for (uint32_t i = 0; i * 32u < bits; i++) {
+    uint32_t v = w[i];
+    if (sign) {
+      carry += (uint32_t)~v;
+      v = (uint32_t)carry;
+      carry >>= 32;
+    }
+    if (bits - i * 32u < 32u) { v &= (1u << (bits % 32u)) - 1u; }
+    if (i < 4u) {
+      if (i < 2u) { m.lo |= (uint64_t)v << (32u * i); } else { m.hi |= (uint64_t)v << (32u * (i - 2u)); }
+    } else if (v != 0u) {
+      for (; e < (int32_t)(i - 3u) * 32; e += 32) {
+        lost |= next;
+        next = (uint32_t)m.lo;
+        m.lo = (m.lo >> 32) | (m.hi << 32);
+        m.hi >>= 32;
+      }
+      m.hi |= (uint64_t)v << 32;
+    }
+  }
+  u128_p r = f128_make_zero(0u);
+  if (!u128_is_zero(m)) {
+    int msb = 127 - u128_clz(m);
+    uint64_t below = (uint64_t)next << 32;
+    if (msb <= 115) {
+      m = u128_shl(m, 115 - msb);
+      /* Only a window in its first place has more free bits than `next` can fill, and then it is 0. */
+      if (msb > 83) {
+        below <<= 115 - msb;
+        m.lo |= msb == 115 ? 0ULL : (uint64_t)next >> (32 - (115 - msb));
+        below &= 0xFFFFFFFF00000000ULL;
+      }
+    } else {
+      m = u128_shr_sticky(m, msb - 115);
+    }
+    m.lo |= (below != 0ULL || lost != 0u) ? 1ULL : 0ULL;
+    if (odd && (m.lo & 7ULL) != 0ULL) { m.lo = (m.lo & ~7ULL) | 8ULL; }
+    r = f128_round_pack(sign, 16383 + e + msb, m);
+  }
+  silk_f128 z = bits_to_f128(r);
+  silk_rt_memcpy(out, &z, 16u);
+}
+
+/* The integer part of `in`, in `words` words of 32 bits from the lowest up. */
+void SILK_RT_PREFIX(__silkrt_fp_tftobits)(void *out, const void *in, uint32_t words) {
+  SILK_RT_LOAD(silk_f128, x, in);
+  uint32_t *w = (uint32_t *)out;
+  u128_p a = f128_to_bits(x);
+  uint32_t sign = 0u;
+  int32_t e = 0;
+  u128_p m = { 0ULL, 0ULL };
+  if (!f128_is_nan_b(a) && !f128_is_inf_b(a) && !f128_is_zero_b(a)) {
+    f128_unpack_norm112(a, &sign, &e, &m);
+    e -= 16383 + 112;
+    if (e < 0) {
+      m = e > -113 ? u128_shr(m, -e) : (u128_p){ 0ULL, 0ULL };
+      e = 0;
+    }
+  }
+  /* The digits reach from the bit `e` over at most five words. */
+  uint32_t part[5];
+  uint32_t shift = (uint32_t)e % 32u;
+  u128_p low = u128_shl(m, (int)shift);
+  part[0] = (uint32_t)low.lo;
+  part[1] = (uint32_t)(low.lo >> 32);
+  part[2] = (uint32_t)low.hi;
+  part[3] = (uint32_t)(low.hi >> 32);
+  part[4] = shift == 0u ? 0u : (uint32_t)(m.hi >> (64u - shift));
+  uint64_t carry = sign;
+  for (uint32_t i = 0; i < words; i++) {
+    uint32_t at = i - (uint32_t)e / 32u;
+    uint32_t v = at < 5u ? part[at] : 0u;
+    if (sign) {
+      carry += (uint32_t)~v;
+      v = (uint32_t)carry;
+      carry >>= 32;
+    }
+    w[i] = v;
+  }
+}
+
+#define SILK_RT_COMPLEX(name, parts, whole, helper)                                          \
+  void SILK_RT_PREFIX(name)(void *out, const void *left, const void *right) {                \
+    parts l[2];                                                                               \
+    parts r[2];                                                                               \
+    silk_rt_memcpy(l, left, sizeof(l));                                                       \
+    silk_rt_memcpy(r, right, sizeof(r));                                                      \
+    whole z = SILK_RT_PREFIX(helper)(l[0], l[1], r[0], r[1]);                                 \
+    silk_rt_memcpy(out, &z, sizeof(z));                                                       \
+  }
+
+SILK_RT_COMPLEX(__silkrt_fp_mulxc, silk_xf80, silk_cxdouble, __mulxc3)
+SILK_RT_COMPLEX(__silkrt_fp_divxc, silk_xf80, silk_cxdouble, __divxc3)
+SILK_RT_COMPLEX(__silkrt_fp_multc, silk_f128, silk_cf128, __multc3)
+SILK_RT_COMPLEX(__silkrt_fp_divtc, silk_f128, silk_cf128, __divtc3)

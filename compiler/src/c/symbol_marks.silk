@@ -1,0 +1,368 @@
+//! What the attributes of a C declaration ask of the linker, and how it reaches each backend: weak
+//! and hidden symbols, aliases, and functions that run before or after `main`. `silk cc` and the C
+//! sources of a Silk build both use this, so that they link alike.
+import backend.aarch64_emit as aarch64_emit
+import backend.aarch64_object { Fragment as A64Fragment, ObjectError as A64ObjectError }
+import backend.ssa_data { DataObject, LoweredFunction }
+import backend.ssa_function { AbiExtension, CallingConvention, Kind, SsaFunction, none as ssaNone }
+import backend.ssa_llvm { EmitOptions }
+import backend.ssa_pipeline as ssa_pipeline
+import backend.ssa_pipeline { Level, Skipped }
+import backend.x86_emit as x86_emit
+import backend.x86_object { Fragment as X86Fragment, ObjectError as X86ObjectError, jumpThunk as x86JumpThunk }
+import c.lower_data as LD
+import c.lower_data { CDataObject }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// Where the code of a unit goes.
+pub enum MarkBackend {
+  /// SSA that LLVM or the direct Wasm backend emits later.
+  Staged,
+  Aarch64,
+  X86,
+  /// A target without a direct backend.
+  None,
+}
+
+/// One `__attribute__((alias("target")))` declaration: `symbol` names what `target` defines.
+pub owned struct EmitAliasSpec {
+  pub symbol: ByteBuf,
+  pub target: ByteBuf,
+  pub isFunction: bool,
+  pub isInternal: bool,
+  /// The unit emits a definition of `target` of the same kind.
+  pub isDefined: bool,
+}
+
+/// What the declarations of a unit tell the linker about its symbols.
+pub owned struct SymbolMarks {
+  /// Link symbols of the functions and of the objects declared `__attribute__((weak))`, whether
+  /// the unit defines them or not.
+  pub weakFunctions: Vec<ByteBuf>,
+  pub weakObjects: Vec<ByteBuf>,
+  /// Link symbols of the variables the unit defines without a value under `-fcommon`.
+  pub commonObjects: Vec<ByteBuf>,
+  /// Link symbols of what the unit defines and shared libraries do not see.
+  pub hidden: Vec<ByteBuf>,
+  /// Those that shared libraries see but do not replace.
+  pub protected: Vec<ByteBuf>,
+  pub aliases: Vec<EmitAliasSpec>,
+}
+
+impl SymbolMarks {
+  pub fn new(a: AllocRef) -> SymbolMarks {
+    return SymbolMarks {
+      .weakFunctions = Vec<ByteBuf>.new(a),
+      .weakObjects = Vec<ByteBuf>.new(a),
+      .commonObjects = Vec<ByteBuf>.new(a),
+      .hidden = Vec<ByteBuf>.new(a),
+      .protected = Vec<ByteBuf>.new(a),
+      .aliases = Vec<EmitAliasSpec>.new(a),
+    }
+  }
+}
+
+fn copyNames(a: AllocRef, to: &mut Vec<ByteBuf>, names: &[ByteBuf]) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < names.len; i++) { try to.push(try names[i].clone(a)) }
+  return .Ok(true)
+}
+
+/// The marks of a unit whose code waits as SSA (`MarkBackend.Staged`).
+pub owned struct StagedMarks {
+  /// Symbols the unit declares or defines with `__attribute__((weak))`.
+  pub weakSymbols: Vec<ByteBuf>,
+  /// Variables the unit defines without a value under `-fcommon`.
+  pub commonSymbols: Vec<ByteBuf>,
+  /// Symbols the unit defines and shared libraries do not see.
+  pub hiddenSymbols: Vec<ByteBuf>,
+  /// Symbols the unit defines and no shared library replaces.
+  pub protectedSymbols: Vec<ByteBuf>,
+  /// The functions of other units that this one declares `noinline`.
+  pub keptSymbols: Vec<ByteBuf>,
+  /// `aliasNames[i]` is a second symbol for what the unit defines as `aliasTargets[i]`.
+  pub aliasNames: Vec<ByteBuf>,
+  pub aliasTargets: Vec<ByteBuf>,
+}
+
+impl StagedMarks {
+  pub fn new(a: AllocRef) -> StagedMarks {
+    return StagedMarks {
+      .weakSymbols = Vec<ByteBuf>.new(a),
+      .commonSymbols = Vec<ByteBuf>.new(a),
+      .hiddenSymbols = Vec<ByteBuf>.new(a),
+      .protectedSymbols = Vec<ByteBuf>.new(a),
+      .keptSymbols = Vec<ByteBuf>.new(a),
+      .aliasNames = Vec<ByteBuf>.new(a),
+      .aliasTargets = Vec<ByteBuf>.new(a),
+    }
+  }
+
+  /// Gives LLVM the marks and the section for the functions that run before `main`.
+  pub fn applyTo(self: &Self, a: AllocRef, options: &mut EmitOptions, target: &CTarget) -> Result<bool, AllocError> {
+    const id = target.id()
+    if (id == Id.Aarch64AppleDarwin || id == Id.X8664AppleDarwin) {
+      try options.initializerSection.pushStr("__DATA,__mod_init_func,mod_init_funcs")
+    } else if (id != Id.X8664PcWindowsMsvc) {
+      try options.initializerSection.pushStr(".init_array")
+    }
+    try options.initializerPrefix.pushBytes(LD.initializerPrefix())
+    try copyNames(a, &mut options.weakSymbols, self.weakSymbols.asSlice())
+    // Wasm objects have no common symbols.
+    const hasCommon = id != Id.Wasm32UnknownUnknown && id != Id.Wasm64UnknownUnknown
+    try copyNames(a, hasCommon ? &mut options.commonSymbols : &mut options.weakSymbols, self.commonSymbols.asSlice())
+    try copyNames(a, &mut options.hiddenSymbols, self.hiddenSymbols.asSlice())
+    try copyNames(a, &mut options.protectedSymbols, self.protectedSymbols.asSlice())
+    try copyNames(a, &mut options.keptSymbols, self.keptSymbols.asSlice())
+    try copyNames(a, &mut options.aliasNames, self.aliasNames.asSlice())
+    try copyNames(a, &mut options.aliasTargets, self.aliasTargets.asSlice())
+    return .Ok(true)
+  }
+}
+
+fn dropName(names: &mut Vec<ByteBuf>, name: &[u8]) {
+  for (var i = 0usize; i < names.len(); i++) {
+    if (names.at(i).eqStr(name)) {
+      _ = names.remove(i)
+      return
+    }
+  }
+}
+
+/// Lets the program's own definitions replace the ones of a runtime unit of the compiler, whose
+/// names the program does not know about.
+pub fn yieldRuntime(a: AllocRef, arm: &mut A64Fragment, intel: &mut X86Fragment) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < arm.functions.len(); i++) {
+    const name = &arm.functions.at(i).exported
+    if (!name.isEmpty()) { try arm.weakFunctions.push(try name.clone(a)) }
+  }
+  for (var i: usize = 0; i < intel.functions.len(); i++) {
+    const name = &intel.functions.at(i).exported
+    if (!name.isEmpty()) { try intel.weakFunctions.push(try name.clone(a)) }
+  }
+  return .Ok(true)
+}
+
+/// Gives the weak, hidden and protected symbols to the backend, which binds weak definitions weakly
+/// and lets weak undefined references resolve to null. Call it after `emitAliases`.
+pub fn handMarks(a: AllocRef, marks: &SymbolMarks, backend: MarkBackend, staged: &mut StagedMarks, a64: &mut A64Fragment, x86: &mut X86Fragment) -> Result<bool, AllocError> {
+  match backend {
+    .Staged => {
+      _ = try copyNames(a, &mut staged.weakSymbols, marks.weakFunctions.asSlice())
+      _ = try copyNames(a, &mut staged.weakSymbols, marks.weakObjects.asSlice())
+      _ = try copyNames(a, &mut staged.commonSymbols, marks.commonObjects.asSlice())
+      _ = try copyNames(a, &mut staged.hiddenSymbols, marks.hidden.asSlice())
+      _ = try copyNames(a, &mut staged.protectedSymbols, marks.protected.asSlice())
+    },
+    .Aarch64 => {
+      _ = try copyNames(a, &mut a64.weakFunctions, marks.weakFunctions.asSlice())
+      _ = try copyNames(a, &mut a64.weakObjects, marks.weakObjects.asSlice())
+      _ = try copyNames(a, &mut a64.weakObjects, marks.commonObjects.asSlice())
+    },
+    .X86 => {
+      _ = try copyNames(a, &mut x86.weakFunctions, marks.weakFunctions.asSlice())
+      _ = try copyNames(a, &mut x86.weakObjects, marks.weakObjects.asSlice())
+      _ = try copyNames(a, &mut x86.weakObjects, marks.commonObjects.asSlice())
+      for (var i: usize = 0; i < marks.commonObjects.len(); i++) { x86.makeCommon(marks.commonObjects.at(i).asBytes()) }
+      _ = try copyNames(a, &mut x86.hidden, marks.hidden.asSlice())
+      _ = try copyNames(a, &mut x86.protected, marks.protected.asSlice())
+    },
+    .None => {},
+  }
+  return .Ok(true)
+}
+
+/// Emits a second symbol for each alias with external linkage. LLVM emits a true alias. The direct
+/// backend emits a function that jumps to the target, so it has none for an object. A `static`
+/// alias needs no symbol: its uses name the target (`linkFactsOf`). The answer is a message about
+/// the first alias that cannot be emitted; it is empty when all are. A fragment also refuses the
+/// link for an alias it has no code for, since another definition of the name may hide that.
+pub fn emitAliases(a: AllocRef, marks: &mut SymbolMarks, backend: MarkBackend, staged: &mut StagedMarks, a64: &mut A64Fragment, x86: &mut X86Fragment) -> Result<ByteBuf, AllocError> {
+  var problem = ByteBuf.new(a)
+  for (var i: usize = 0; i < marks.aliases.len(); i++) {
+    const spec = marks.aliases.at(i)
+    if (spec.isInternal && spec.isDefined) { continue }
+    const isEmitted = spec.isDefined && (backend == MarkBackend.Staged || (backend == MarkBackend.X86 && spec.isFunction))
+    // A name that stays undefined is an error where it is used, and not null.
+    if (!isEmitted) {
+      dropName(&mut marks.weakFunctions, spec.symbol.asBytes())
+      dropName(&mut marks.weakObjects, spec.symbol.asBytes())
+    }
+    if (!spec.isDefined) {
+      if (problem.len() != 0) { continue }
+      try problem.pushStr("silk cc: alias '")
+      try problem.pushBytes(spec.symbol.asBytes())
+      try problem.pushStr("' names '")
+      try problem.pushBytes(spec.target.asBytes())
+      try problem.pushStr(spec.isFunction
+        ? "', which is not a function this translation unit defines\n"
+        : "', which is not a variable this translation unit defines\n")
+    } else if (backend == MarkBackend.Staged) {
+      try staged.aliasNames.push(try spec.symbol.clone(a))
+      try staged.aliasTargets.push(try spec.target.clone(a))
+    } else if (backend == MarkBackend.X86 && spec.isFunction) {
+      try x86.functions.push(try x86JumpThunk(a, spec.symbol.asBytes(), spec.target.asBytes()))
+    } else {
+      var refusal = try ByteBuf.fromStr(a, "__attribute__((alias)) on '")
+      try refusal.pushBytes(spec.symbol.asBytes())
+      try refusal.pushStr("'")
+      if (backend == MarkBackend.X86) { try x86.refused.push(refusal) }
+      else if (backend == MarkBackend.Aarch64) { try a64.refused.push(refusal) }
+      if (problem.len() != 0) { continue }
+      try problem.pushStr("silk cc: __attribute__((alias)) on '")
+      try problem.pushBytes(spec.symbol.asBytes())
+      try problem.pushStr(spec.isFunction
+        ? "' is not supported by the direct backend for this target; use --backend=llvm\n"
+        : "' is not supported by the direct backend for a variable with external linkage; use --backend=llvm\n")
+    }
+  }
+  return .Ok(problem)
+}
+
+// Whether programs for `target` have a table of functions to run at exit.
+fn usesFiniArray(target: &CTarget) -> bool {
+  const id = target.id()
+  return id == Id.X8664UnknownLinuxGnu || id == Id.Aarch64UnknownLinuxGnu
+}
+
+/// Builds `void sym(void) { atexit(*slot); }`, which runs at startup for a function with
+/// `__attribute__((destructor))`; `slot` is a data object that holds the function's address.
+/// `atexit` calls back in the reverse order of registration and after the handlers that `main`
+/// registers, which is when destructors run.
+fn buildDestructorThunkSsa(a: AllocRef, sym: &[u8], slot: &[u8]) -> Result<SsaFunction, AllocError> {
+  var f = try SsaFunction.new(a, sym, 64)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  var entryBlk = try f.newBlock()
+  f.startBlock(entryBlk)
+  var slotAddress = try f.symbolAddress(slot, 0, false)
+  var destructor = try f.load(f.addressKind(), slotAddress, 0, 8)
+  var args: [1]u64 = { destructor }
+  _ = try f.call("atexit", args[..], Kind.integer(32))
+  _ = try f.ret(ssaNone())
+  return .Ok(f)
+}
+
+fn handObject(a: AllocRef, object: CDataObject, backend: MarkBackend, names: &mut Vec<ByteBuf>, staged: &mut Vec<DataObject>, a64: &mut A64Fragment, x86: &mut X86Fragment) -> Result<bool, AllocError> {
+  try names.push(try object.data.symbol.clone(a))
+  match backend {
+    .Staged => { _ = try staged.push(object.data) },
+    .Aarch64 => { _ = try a64.objects.push(try LD.toAArch64Object(a, &object)) },
+    .X86 => { _ = try x86.objects.push(try LD.toX86Object(a, &object)) },
+    .None => {},
+  }
+  return .Ok(true)
+}
+
+/// A function of the unit with `__attribute__((constructor))` or `__attribute__((destructor))`:
+/// each is 0 when absent, else the priority plus one.
+pub owned struct Startup {
+  pub symbol: ByteBuf,
+  pub constructor: u32,
+  pub destructor: u32,
+}
+
+/// Emits one startup-table entry for each constructor, in order of priority and then of definition,
+/// and for each destructor an entry for a small function that hands the destructor to `atexit`, so
+/// destructors run at exit in the reverse of that order. Call this before any body is emitted, so
+/// that inlining and identical-code folding see the references to the functions. `names` receives
+/// the unit's new local symbols. The answer is false when the backend has no such table.
+pub fn emitStartups(
+  a: AllocRef,
+  startups: &[Startup],
+  target: &CTarget,
+  backend: MarkBackend,
+  names: &mut Vec<ByteBuf>,
+  stagedFunctions: &mut Vec<LoweredFunction>,
+  stagedObjects: &mut Vec<DataObject>,
+  a64: &mut A64Fragment,
+  x86: &mut X86Fragment,
+) -> Result<bool, AllocError> {
+  if (startups.len == 0) { return .Ok(true) }
+  if (backend == MarkBackend.None) { return .Ok(false) }
+  // Such a program never ends, and nothing there has `atexit`.
+  const id = target.id()
+  const neverEnds = id == Id.Wasm32UnknownUnknown || id == Id.Wasm64UnknownUnknown
+  var works = true
+  var initOrder = Vec<usize>.new(a)
+  for (var ci: usize = 0; ci < startups.len; ci++) {
+    // Two slots for each function: its constructor entry, then its destructor entry.
+    if (startups[ci].constructor != 0) { try initOrder.push(ci * 2) }
+    if (startups[ci].destructor != 0 && !neverEnds) { try initOrder.push(ci * 2 + 1) }
+  }
+  for (var oi: usize = 0; oi < initOrder.len(); oi++) {
+    var best = oi
+    var bestPriority: u32 = 0
+    for (var oj: usize = oi; oj < initOrder.len(); oj++) {
+      const slot = initOrder.asSlice()[oj]
+      const spec = &startups[slot / 2]
+      const priority = (slot % 2 == 0) ? spec.constructor : spec.destructor
+      if (oj == oi || priority < bestPriority) {
+        best = oj
+        bestPriority = priority
+      }
+    }
+    // Move the chosen slot to `oi` and keep the order of the ones it passes.
+    const chosen = initOrder.asSlice()[best]
+    for (var ok: usize = best; ok > oi; ok--) {
+      const moved = initOrder.asSlice()[ok - 1]
+      initOrder.asMutSlice()[ok] = moved
+    }
+    initOrder.asMutSlice()[oi] = chosen
+    const ci = chosen / 2
+    const fnSymbol = startups[ci].symbol.asBytes()
+    var entrySymbol = try ByteBuf.fromSlice(a, fnSymbol)
+    // glibc runs `.fini_array` after every handler that `atexit` has, wherever it was registered.
+    const inTable = chosen % 2 == 1 && usesFiniArray(target)
+    if (chosen % 2 == 1 && !inTable) {
+      // A Darwin `__asm` label starts with byte 1, which only has meaning at the start of a symbol.
+      const bare = (fnSymbol.len > 0 && fnSymbol[0] == 1) ? fnSymbol[1..fnSymbol.len] : fnSymbol
+      entrySymbol = try ByteBuf.fromStr(a, "__silk_fini.")
+      try entrySymbol.pushBytes(bare)
+      // The thunk reads the destructor's address from a data object. A pointer in an object is
+      // how the rest of the unit learns that a function's address is taken.
+      var slotSymbol = try ByteBuf.fromStr(a, "__silk_fini_slot.")
+      try slotSymbol.pushBytes(bare)
+      var thunk = try buildDestructorThunkSsa(a, entrySymbol.asBytes(), slotSymbol.asBytes())
+      var slotObject = try LD.makeFunctionPointerObject(a, slotSymbol, fnSymbol, target)
+      try handObject(a, slotObject, backend, names, stagedObjects, a64, x86)
+      try names.push(try entrySymbol.clone(a))
+      if (backend == MarkBackend.Staged) {
+        try stagedFunctions.push(LoweredFunction { .function = thunk, .exported = ByteBuf.new(a) })
+      } else {
+        var skipped = Skipped.none(a)
+        _ = try ssa_pipeline.prepare(&mut thunk, Level.O0, &skipped, true, false)
+        var emptyExp: &[u8] = ""
+        if (backend == MarkBackend.Aarch64) {
+          match aarch64_emit.emit(a, &thunk, entrySymbol.asBytes(), emptyExp) {
+            .Ok(emitted) => { _ = try a64.functions.push(emitted) },
+            .Err(err) => {
+              match err {
+                A64ObjectError.Unsupported(_) => { works = false },
+                A64ObjectError.Alloc(oom) => { return .Err(oom) },
+              }
+              continue
+            },
+          }
+        } else {
+          match x86_emit.emit(a, &thunk, entrySymbol.asBytes(), emptyExp, Level.O0) {
+            .Ok(emitted) => { _ = try x86.functions.push(emitted) },
+            .Err(err) => {
+              match err {
+                X86ObjectError.Unsupported(_) => { works = false },
+                X86ObjectError.Alloc(oom) => { return .Err(oom) },
+              }
+              continue
+            },
+          }
+        }
+      }
+    }
+    var entry = try LD.makeInitializerObject(a, inTable ? LD.finalizerPrefix() : LD.initializerPrefix(), entrySymbol.asBytes(), bestPriority - 1, target)
+    try handObject(a, entry, backend, names, stagedObjects, a64, x86)
+  }
+  return .Ok(works)
+}
