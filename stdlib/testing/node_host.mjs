@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url'
 const TRAPPED = 134
 const TIMED_OUT = 142
 
+// What a module built with `-pthread` says about the size of its memory: at most 1 GiB.
+const MOST_PAGES = 16384
+
 // The module runs on a second thread, so that this one can end a test that never returns.
 function watch() {
   const [path, ...args] = process.argv.slice(2)
@@ -96,8 +99,17 @@ function run() {
       imports[from][name] = () => { throw new Error(`the host of the tests has no function \`${from}.${name}\``) }
     }
   }
+  const isShared = WebAssembly.Module.imports(module).some(({ kind }) => kind === 'memory')
   try {
-    exports = new WebAssembly.Instance(module, imports).exports
+    // With `-pthread` the memory comes from here. How much the module needs at least, only its bytes say.
+    for (let initial = 16; exports === undefined; initial *= 2) {
+      if (isShared) { memory = imports.env.memory = new WebAssembly.Memory({ initial, maximum: MOST_PAGES, shared: true }) }
+      try {
+        exports = new WebAssembly.Instance(module, imports).exports
+      } catch (error) {
+        if (!isShared || !(error instanceof WebAssembly.LinkError) || initial === MOST_PAGES) { throw error }
+      }
+    }
     memory ??= exports.memory
     parentPort.postMessage({ exit: exports.main(0, 0) })
   } catch (error) {
