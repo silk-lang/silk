@@ -45,6 +45,7 @@ import backend.ssa_function {
   SymbolFact,
   attributeAlwaysInline,
   attributeCold,
+  attributeDropGlue,
   attributeInlineHint,
   attributeNoInline,
   masked,
@@ -52,6 +53,8 @@ import backend.ssa_function {
 }
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_value_numbering
+import backend.ssa_threading { Threaded, definedIn, rebuild }
+import backend.ssa_unroll { cloneInstruction }
 import backend.ssa_control_flow
 import backend.ssa_dead_code
 import backend.ssa_verification as ssa_verification
@@ -463,7 +466,8 @@ pub owned struct InlinerDecisions {
   /// Total number of call sites spliced into this function.
   pub inlinedCallCount: usize,
   /// Hash of the constant arguments propagated into this function by interprocedural constant
-  /// propagation (`0` when no parameters were specialized; mixed into `BodyCache` keys).
+  /// propagation, and of what became of its calls through known addresses (`0` when it has neither;
+  /// mixed into `BodyCache` keys).
   pub constArgHash: u64,
   /// Every unique callee considered while inlining this function (inlined or declined).
   pub reads: Vec<CalleeDecision>,
@@ -1317,6 +1321,32 @@ fn checkSafety(
   return DeclineReason.Inlined
 }
 
+// Whether the call `call` of `caller` through an address passes and takes just what `callee` is
+// defined with. Calling it by name is no use otherwise, and not every target allows it.
+fn matchesDefinition(caller: &SsaFunction, call: usize, callee: &SsaFunction) -> bool {
+  const inst = caller.instructionRef(call)
+  if let Operation.CallIndirect { fixed, abi, .. } = inst.operation {
+    if (fixed != NO_INDEX || callee.variadic || callee.blockCount() == 0) { return false }
+    const args = callee.arguments.asSlice()
+    const ops = caller.operandsOf(call)
+    if (ops.len != args.len + 1) { return false }
+    const described = abi != NO_INDEX && abi < caller.callAbiCount()
+    const convention = described ? caller.callAbi(abi).callingConvention : CallingConvention.Silk
+    if (convention != callee.callingConvention) { return false }
+    for (var i: usize = 0; i < args.len; i++) {
+      if (!caller.kindOf(ops[i + 1]).equals(callee.kindOf(args[i]))) { return false }
+      const own = callee.argumentAbi(i)
+      var passed = ParameterAbi.plain()
+      if (described && i < caller.callParameterAbisOf(abi).len) { passed = caller.callParameterAbisOf(abi)[i] }
+      if (passed.byvalSize != own.byvalSize || passed.sret != own.sret || passed.extension != own.extension
+        || passed.groupRemaining != own.groupRemaining) { return false }
+    }
+    return inst.kind.equals(callee.result) && inst.secondKind.equals(callee.secondResultKind)
+      && inst.thirdKind.equals(callee.thirdResultKind) && inst.fourthKind.equals(callee.fourthResultKind)
+  }
+  return false
+}
+
 /// Estimates the inline expansion cost of `callee` in abstract instruction-weight units.
 pub fn estimateCalleeCost(callee: &SsaFunction) -> i64 {
   const blocks = callee.blocksSlice()
@@ -2044,8 +2074,9 @@ fn findCandidateBySymbol(index: &[usize], candidates: &[InlineCandidate], name: 
   return NO_INDEX
 }
 
-// The cycles of the graph in which `u` leads to `targets[starts[u]..starts[u + 1]]`.
-fn cyclesOf(a: AllocRef, n: usize, adjStart: &[usize], adjTargets: &[usize], selfLoop: &[bool]) -> Result<SccGraph, AllocError> {
+// The cycles of the graph in which `u` leads to `targets[starts[u]..starts[u + 1]]`. It looks at
+// the functions in the order of `roots` unless that is empty.
+fn cyclesOf(a: AllocRef, n: usize, adjStart: &[usize], adjTargets: &[usize], selfLoop: &[bool], roots: &[usize]) -> Result<SccGraph, AllocError> {
   // Iterative Tarjan's SCC algorithm (no recursion limit risk on deep call graphs).
   var index = try fillVec<usize>(a, n, NO_INDEX)
   var lowlink = try fillVec<usize>(a, n, NO_INDEX)
@@ -2061,8 +2092,9 @@ fn cyclesOf(a: AllocRef, n: usize, adjStart: &[usize], adjTargets: &[usize], sel
   var nextIdx: usize = 0
   var sccCount: usize = 0
 
-  var root: usize = 0
-  while (root < n) {
+  var next: usize = 0
+  while (next < n) {
+    const root = roots.len == 0 ? next : roots[next]
     if (index.asSlice()[root] == NO_INDEX) {
       index.asMutSlice()[root] = nextIdx
       lowlink.asMutSlice()[root] = nextIdx
@@ -2132,7 +2164,7 @@ fn cyclesOf(a: AllocRef, n: usize, adjStart: &[usize], adjTargets: &[usize], sel
         }
       }
     }
-    root = root + 1
+    next = next + 1
   }
   _ = try sccStart.push(sccMembers.len())
   var out: SccGraph = {
@@ -2145,7 +2177,76 @@ fn cyclesOf(a: AllocRef, n: usize, adjStart: &[usize], adjTargets: &[usize], sel
   return .Ok(out)
 }
 
-fn computeCallGraphSccs(a: AllocRef, index: &[usize], candidates: &[InlineCandidate]) -> Result<SccGraph, AllocError> {
+/// Function `by` takes the address of function `of`.
+pub struct AddressUse {
+  pub by: usize,
+  pub of: usize,
+}
+
+fn byTaker(left: &AddressUse, right: &AddressUse) -> SortOrder {
+  if (left.by != right.by) { return left.by < right.by ? .Less : .Greater }
+  return left.of < right.of ? .Less : left.of > right.of ? .Greater : .Equal
+}
+
+// Which functions call each other, and which of them a call through an address can be made to call
+// by name.
+owned struct OrderedGraph {
+  graph: SccGraph,
+  settled: Vec<bool>,
+  // The addresses that function `u` takes are those of `takes[takeStarts[u]..takeStarts[u + 1]]`.
+  takeStarts: Vec<usize>,
+  takes: Vec<usize>,
+}
+
+// As `cyclesOf`, for functions that take the addresses `uses`. As far as calls allow, a function
+// comes before those that take its address. One that comes before all of them is settled: whoever
+// finds its address in a call, perhaps in what it inlined, comes later too.
+fn orderedCycles(
+  a: AllocRef, n: usize, adjStart: &[usize], adjTargets: &[usize], selfLoop: &[bool], uses: &mut [AddressUse],
+) -> Result<OrderedGraph, AllocError> {
+  var noRoots: &'static [usize] = {}
+  var takeStarts = try Vec<usize>.withCapacity(a, n + 1)
+  var takes = try Vec<usize>.withCapacity(a, uses.len)
+  if (uses.len == 0) {
+    try takeStarts.pushRepeated(0, n + 1)
+    return .Ok(OrderedGraph {
+      .graph = try cyclesOf(a, n, adjStart, adjTargets, selfLoop, noRoots), .settled = try Vec<bool>.zeroed(a, n),
+      .takeStarts = takeStarts, .takes = takes,
+    })
+  }
+  // The outcome must not depend on where the addresses were found.
+  sortBy<AddressUse>(uses, byTaker)
+  var starts = try Vec<usize>.withCapacity(a, n + 1)
+  var targets = try Vec<usize>.withCapacity(a, adjTargets.len + uses.len)
+  var next: usize = 0
+  for (var u: usize = 0; u < n; u++) {
+    try starts.push(targets.len())
+    try targets.pushSlice(adjTargets[adjStart[u]..adjStart[u + 1]])
+    const own = takes.len()
+    try takeStarts.push(own)
+    for (; next < uses.len && uses[next].by == u; next++) {
+      const of = uses[next].of
+      if (takes.len() > own && takes.asSlice()[takes.len() - 1] == of) { continue }
+      try takes.push(of)
+      try targets.push(of)
+    }
+  }
+  try starts.push(targets.len())
+  try takeStarts.push(takes.len())
+  var both = try cyclesOf(a, n, starts.asSlice(), targets.asSlice(), selfLoop, noRoots)
+  var graph = try cyclesOf(a, n, adjStart, adjTargets, selfLoop, both.sccMembers.asSlice())
+  const group = graph.sccOf.asSlice()
+  var settled = try Vec<bool>.zeroed(a, n)
+  for (var i: usize = 0; i < uses.len; i++) { settled.asMutSlice()[uses[i].of] = true }
+  for (var i: usize = 0; i < uses.len; i++) {
+    if (group[uses[i].of] >= group[uses[i].by]) { settled.asMutSlice()[uses[i].of] = false }
+  }
+  return .Ok(OrderedGraph { .graph = graph, .settled = settled, .takeStarts = takeStarts, .takes = takes })
+}
+
+fn computeCallGraphSccs(
+  a: AllocRef, index: &[usize], candidates: &[InlineCandidate], uses: &mut [AddressUse],
+) -> Result<OrderedGraph, AllocError> {
   const n = candidates.len
   // Build adjacency list `adjStart` / `adjTargets` and self-loop flags.
   var adjStart = try Vec<usize>.withCapacity(a, n + 1)
@@ -2191,7 +2292,7 @@ fn computeCallGraphSccs(a: AllocRef, index: &[usize], candidates: &[InlineCandid
     u = u + 1
   }
   _ = try adjStart.push(adjTargets.len())
-  return cyclesOf(a, n, adjStart.asSlice(), adjTargets.asSlice(), selfLoop.asSlice())
+  return orderedCycles(a, n, adjStart.asSlice(), adjTargets.asSlice(), selfLoop.asSlice(), uses)
 }
 
 // ============================================================================
@@ -2431,16 +2532,21 @@ fn evalConstArgBits(f: &SsaFunction, val: u64, depth: usize) -> ConstArgEval {
   return no
 }
 
-// Propagates uniform scalar `ConstantForm.Bits` call-site arguments into non-exported,
-// non-address-taken, non-variadic internal callees (handling self-recursive invariant pass-through
+fn kindCode(kind: Kind) -> u16
+fn functionAddress(f: &SsaFunction, value: u64) -> usize
+
+// Propagates uniform scalar `ConstantForm.Bits` call-site arguments, and addresses of candidates, into
+// non-exported, non-address-taken, non-variadic internal callees (handling self-recursive invariant pass-through
 // and up to 4 transitive rounds) without altering callee ABI/signatures. Returns a per-candidate
-// specialization hash (`0` when unspecialized) for `BodyCache` key invalidation.
+// specialization hash (`0` when unspecialized) for `BodyCache` key invalidation, and adds the
+// addresses that a callee has now to `addressUses`.
 fn propagateInternalConstArgs(
   a: AllocRef,
   index: &[usize],
   candidates: &mut Vec<InlineCandidate>,
   addrTaken: &[bool],
   callSiteCounts: &[usize],
+  addressUses: &mut Vec<AddressUse>,
 ) -> Result<Vec<u64>, AllocError> {
   const n = candidates.len()
   var hashes = try Vec<u64>.zeroed(a, n)
@@ -2509,9 +2615,7 @@ fn propagateInternalConstArgs(
         var p: usize = 0
         while (p < args.len) {
           const pKind = f.kindOf(args[p])
-          const okKind = !pKind.isVector() && !pKind.isAddress()
-          && (pKind.isInteger() || pKind.isFloat())
-          && pKind.bits > 0 && pKind.bits <= 64
+          const okKind = kindCode(pKind) != 0
           if (okKind && f.argumentAbi(p).byvalSize == 0) {
             eligible.asMutSlice()[cStart + p] = true
             anyParamEligible = true
@@ -2593,7 +2697,13 @@ fn propagateInternalConstArgs(
                           } else if (callerIdx == calleeIdx && arg == cParam) {
                             // Self-recursive invariant pass-through leaves the lattice state unchanged.
                           } else {
-                            const ev = evalConstArgBits(caller, arg, 4)
+                            var ev = evalConstArgBits(caller, arg, 4)
+                            if (cKind.isAddress()) {
+                              const symbol = functionAddress(caller, arg)
+                              const at = symbol == NO_INDEX ? NO_INDEX : findCandidateBySymbol(index, candSlice, caller.symbolName(symbol))
+                              // The callee is better off with its argument than with an address it still calls through.
+                              if (at != NO_INDEX && candSlice[at].hint != InlineHint.Never) { ev = ConstArgEval { .ok = true, .low = @cast<u64>(at), .high = 0 } }
+                            }
                             if (!ev.ok) {
                               pState.asMutSlice()[ps] = 2
                             } else {
@@ -2640,6 +2750,14 @@ fn propagateInternalConstArgs(
         p = p + 1
       }
       if (hasConst) {
+        // The names of the functions whose addresses are among them, in order.
+        var names = Vec<ByteBuf>.new(a)
+        for (var i: usize = 0; i < pCount; i++) {
+          const args = candidates.asSlice()[ci].function.arguments.asSlice()
+          if (pState.asSlice()[cStart + i] != 1 || !candidates.asSlice()[ci].function.kindOf(args[i]).isAddress()) { continue }
+          try names.push(try ByteBuf.fromSlice(a, candidates.asSlice()[@cast<usize>(pLow.asSlice()[cStart + i])].function.name()))
+        }
+        var name: usize = 0
         var candMut = candidates.asMutSlice()
         var f = &mut candMut[ci].function
         var uses = try f.useCounts()
@@ -2651,12 +2769,15 @@ fn propagateInternalConstArgs(
           const ps = cStart + p
           if (pState.asSlice()[ps] == 1) {
             const paramVal = f.arguments.asSlice()[p]
+            const isAddress = f.kindOf(paramVal).isAddress()
+            if (isAddress) { name++ }
             const pIdx = @cast<usize>(paramVal)
             if (pIdx < usesSlice.len && usesSlice[pIdx] > 0) {
               const pKind = f.kindOf(paramVal)
               const low = pLow.asSlice()[ps]
               const high = pHigh.asSlice()[ps]
-              const cVal = try f.exactConstant(pKind, low, high)
+              const cVal = isAddress ? try f.symbolAddress(names.asSlice()[name - 1].asBytes(), 0, false) : try f.exactConstant(pKind, low, high)
+              if (isAddress) { try addressUses.push(AddressUse { .by = ci, .of = @cast<usize>(low) }) }
               _ = try replParams.push(paramVal)
               _ = try replConsts.push(cVal)
               appliedState.asMutSlice()[ps] = 1
@@ -2706,7 +2827,8 @@ fn propagateInternalConstArgs(
           const paramVal = f.arguments.asSlice()[p]
           h = combineHash(h, @cast<u64>(p))
           h = hashKind(h, f.kindOf(paramVal))
-          h = combineHash(h, appliedLow.asSlice()[ps])
+          h = f.kindOf(paramVal).isAddress() ? hashBytes(h, candSliceFinal[@cast<usize>(appliedLow.asSlice()[ps])].function.name())
+          : combineHash(h, appliedLow.asSlice()[ps])
           h = combineHash(h, appliedHigh.asSlice()[ps])
         }
         p = p + 1
@@ -3338,12 +3460,191 @@ fn endWithCall(a: AllocRef, dst: &mut SsaFunction, symbol: &[u8], callAbi: usize
   return .Ok(true)
 }
 
+// The edge that goes on along `edge` through one of the blocks `copies`, if that only jumps on.
+fn onward<'f>(f: &'f SsaFunction, edge: &'f Edge, copies: &[usize]) -> Option<&'f Edge> {
+  const next = f.block(edge.block).edges.asSlice()
+  return next.len == 1 && indexIn(copies, edge.block) != copies.len ? .Some(&next[0]) : .None
+}
+
+fn passSame(f: &SsaFunction, one: &Edge, two: &Edge) -> bool {
+  const x = one.arguments.asSlice()
+  const y = two.arguments.asSlice()
+  for (var i: usize = 0; i < x.len; i++) {
+    if (x[i] != y[i] && !(f.isBits(x[i]) && f.isBits(y[i]) && f.constantOf(x[i]).low == f.constantOf(y[i]).low)) { return false }
+  }
+  return x.len == y.len
+}
+
+// The edge by which `one` and `two`, on through the blocks `copies` that only jump on, first come to
+// the same block. None if they never do, or if it makes a difference there which way was taken.
+fn meeting<'f>(f: &'f SsaFunction, one: &'f Edge, two: &'f Edge, copies: &[usize]) -> Option<&'f Edge> {
+  var x = one
+  for (var i: usize = 0; i <= copies.len; i++) {
+    var y = two
+    for (var k: usize = 0; k <= copies.len; k++) {
+      if (x.block == y.block) {
+        const passed = x.arguments.asSlice()
+        for (var n: usize = 0; n < passed.len; n++) {
+          // A value of a block that is no longer on the way.
+          if (indexIn(copies, definedIn(f, passed[n])) != copies.len) { return .None }
+        }
+        return passSame(f, x, y) ? .Some(x) : .None
+      }
+      if let .Some(next) = onward(f, y, copies) { y = next } else { break }
+    }
+    if let .Some(next) = onward(f, x, copies) { x = next } else { break }
+  }
+  return .None
+}
+
+struct CopiedTests {
+  from: Vec<bool>,
+  edges: Vec<Threaded>,
+  arrived: Vec<Vec<u64>>,
+  computed: Vec<Vec<u64>>,
+}
+
+fn mappedTo(map: &[u64], value: u64) -> u64 {
+  return value != none() && @cast<usize>(value) < map.len && map[@cast<usize>(value)] != none() ? map[@cast<usize>(value)] : value
+}
+
+// Copies the tests of `plan` in blocks that `f` comes to again to the way into `f`, without those
+// that every call has to fail. What they led to is then where `f` starts. Only when that is one
+// block and the way back to the tests leads through it, so that a loop still has one entry. `first`
+// marks the blocks that `f` comes to once, `over` those from where the tests return. `copied` gets
+// what `rebuild` needs to know of the copies.
+fn copyTestsAhead(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan, first: &[bool], over: &[bool], copied: &mut CopiedTests) -> Result<bool, AllocError> {
+  const count = plan.count
+  var ahead = NO_INDEX
+  var useful = false
+  for (var i: usize = 0; i < count; i++) {
+    if (first[i] || !plan.exits[i] || over[i]) { continue }
+    const edges = f.block(plan.blocks[i]).edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) {
+      const to = plan.target(f, i, e)
+      if (to != count) {
+        if (over[to]) { useful = true }
+        continue
+      }
+      if (ahead != NO_INDEX && ahead != edges[e].block) { return .Ok(false) }
+      ahead = edges[e].block
+    }
+  }
+  if (!useful || ahead == NO_INDEX) { return .Ok(false) }
+  const graph = try SsaGraph.of(a, f)
+  for (var i: usize = 0; i < count; i++) {
+    if (first[i] || !plan.exits[i] || over[i]) { continue }
+    if (plan.blocks[i] == ahead) { return .Ok(false) }
+    const before = graph.predecessorsOf(plan.blocks[i])
+    for (var k: usize = 0; k < before.len; k++) {
+      const edges = f.block(before[k]).edges.asSlice()
+      const from = indexIn(plan.blocks[..count], before[k])
+      for (var e: usize = 0; e < edges.len; e++) {
+        if (edges[e].block == plan.blocks[i] && (from == count || plan.target(f, from, e) == count)
+          && !graph.dominates(ahead, before[k])) { return .Ok(false) }
+      }
+    }
+  }
+  var map = Vec<u64>.new(a)
+  try map.pushRepeated(none(), f.valueCount())
+  try copied.from.pushRepeated(false, f.blockCount())
+  var copies: [EXIT_BLOCKS]usize = {}
+  for (var i: usize = 0; i < count; i++) {
+    if (first[i] || !plan.exits[i] || over[i]) { continue }
+    const from = plan.blocks[i]
+    copied.from.asMutSlice()[from] = true
+    copies[i] = try f.newBlock()
+    for (var j: usize = 0; j < f.block(from).parameters.len(); j++) {
+      const parameter = f.block(from).parameters.asSlice()[j]
+      const kind = f.kindOf(parameter)
+      map.asMutSlice()[@cast<usize>(parameter)] = try f.addParameter(copies[i], kind)
+    }
+  }
+  // A block of the plan comes after every other that leads to it only by its edges, so go on until
+  // each is copied after those.
+  var done: [EXIT_BLOCKS]bool = {}
+  var order: [EXIT_BLOCKS]usize = {}
+  var ordered: usize = 0
+  for (var round: usize = 0; round < count; round++) {
+    for (var i: usize = 0; i < count; i++) {
+      if (copies[i] == 0 || done[i]) { continue }
+      var ready = true
+      for (var k: usize = 0; k < count; k++) {
+        if (copies[k] == 0 || done[k]) { continue }
+        for (var e: usize = 0; e < f.block(plan.blocks[k]).edges.len(); e++) { if (plan.target(f, k, e) == i) { ready = false } }
+      }
+      if (!ready) { continue }
+      done[i] = true
+      order[ordered] = copies[i]
+      ordered++
+      const from = plan.blocks[i]
+      f.startBlock(copies[i])
+      var given = Vec<u64>.new(a)
+      for (var j: usize = 0; j < f.block(from).parameters.len(); j++) {
+        try given.push(map.asSlice()[@cast<usize>(f.block(from).parameters.asSlice()[j])])
+      }
+      var results = Vec<u64>.new(a)
+      const listed = f.block(from).instructions.len()
+      for (var j: usize = 0; j < listed; j++) {
+        const id = f.block(from).instructions.asSlice()[j]
+        _ = try cloneInstruction(f, &mut map, id, copies[i], j)
+        const result = f.instructionRef(id).result
+        try results.push(result == none() ? none() : map.asSlice()[@cast<usize>(result)])
+      }
+      var ways = Vec<Edge>.new(a)
+      for (var e: usize = 0; e < f.block(from).edges.len(); e++) {
+        const to = plan.target(f, i, e)
+        if (to != count && over[to]) { continue }
+        const edge = &f.block(from).edges.asSlice()[e]
+        var passed = Vec<u64>.new(a)
+        for (var j: usize = 0; j < edge.arguments.len(); j++) { try passed.push(mappedTo(map.asSlice(), edge.arguments.asSlice()[j])) }
+        try ways.push(Edge { .block = to == count ? edge.block : copies[to], .arguments = passed })
+      }
+      const way = ways.asSlice()
+      if (way.len == 1) {
+        _ = try f.jumpWith(way[0].block, way[0].arguments.asSlice())
+      } else {
+        const test = mappedTo(map.asSlice(), f.block(from).value)
+        const expected = f.block(from).expected
+        _ = try f.branchWithExpecting(test, way[0].block, way[0].arguments.asSlice(), way[1].block, way[1].arguments.asSlice(), expected)
+      }
+      try copied.edges.push(Threaded { .from = from, .edge = 0, .through = from, .taken = 0, .by = copies[i] })
+      try copied.arrived.push(given)
+      try copied.computed.push(results)
+    }
+  }
+  // A test is not needed either when both ways come to the same.
+  for (; ordered > 0; ordered--) {
+    const at = order[ordered - 1]
+    const ways = f.block(at).edges.asSlice()
+    if (ways.len != 2) { continue }
+    if let .Some(end) = meeting(f, &ways[0], &ways[1], order[ordered..]) {
+      const next = end.block
+      var passed = Vec<u64>.new(a)
+      try passed.pushSlice(end.arguments.asSlice())
+      _ = try f.setJump(at, next, passed.asSlice())
+    }
+  }
+  for (var i: usize = 0; i < count; i++) {
+    if (!first[i]) { continue }
+    for (var e: usize = 0; e < f.block(plan.blocks[i]).edges.len(); e++) {
+      const to = plan.target(f, i, e)
+      if (to == count || copies[to] == 0) { continue }
+      var passed = Vec<u64>.new(a)
+      try passed.pushSlice(f.block(plan.blocks[i]).edges.asSlice()[e].arguments.asSlice())
+      _ = try f.setEdge(plan.blocks[i], e, copies[to], passed.asSlice())
+    }
+  }
+  return .Ok(true)
+}
+
 // Drops from `f` the tests of `plan` that every call has to fail, as it returned already if it
-// did not. What a loop or a later part of `f` tests again stays.
-fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan) -> Result<bool, AllocError> {
+// did not, and answers whether it had any. What a loop or a later part of `f` tests again stays, but
+// `f` starts after it. `whole` tells that the tests return whatever comes, `first` which of their
+// blocks `f` comes to once.
+fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan, whole: &mut bool, first: &mut [bool]) -> Result<bool, AllocError> {
   const count = plan.count
   // The blocks that only the copied edges lead to: when `f` gets there, it goes as the copy did.
-  var first: [EXIT_BLOCKS]bool = {}
   for (var i: usize = 0; i < count; i++) { first[i] = plan.exits[i] }
   for (var b: usize = 0; b < f.blockCount(); b++) {
     const edges = f.block(b).edges.asSlice()
@@ -3375,7 +3676,15 @@ fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan) -> Result<
       over[i] = all
     }
   }
-  if (over[0]) { return .Ok(false) }
+  if (over[0]) {
+    *whole = true
+    return .Ok(false)
+  }
+  var dropped = false
+  var copied = CopiedTests {
+    .from = Vec<bool>.new(a), .edges = Vec<Threaded>.new(a), .arrived = Vec<Vec<u64>>.new(a), .computed = Vec<Vec<u64>>.new(a)
+  }
+  const ahead = try copyTestsAhead(a, f, plan, first, over[..], &mut copied)
   for (var i: usize = 0; i < count; i++) {
     const blk = f.block(plan.blocks[i])
     if (!first[i] || blk.exit != BlockExit.Branch) { continue }
@@ -3387,10 +3696,73 @@ fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan) -> Result<
       var passed = Vec<u64>.new(a)
       try passed.pushSlice(other.arguments.asSlice())
       _ = try f.setJump(plan.blocks[i], next, passed.asSlice())
+      dropped = true
       break
     }
   }
-  return .Ok(true)
+  if (ahead) {
+    // The blocks of `f` have new numbers afterwards.
+    _ = try rebuild(f, copied.edges.asSlice(), copied.arrived.asSlice(), copied.computed.asSlice(), copied.from.asSlice(), false)
+  }
+  return .Ok(dropped || ahead)
+}
+
+// A copy of `f` in which values and instructions have the same numbers, if that is possible. Those
+// decide which of two equal values gets a register first, so what stays of `f` is planned as before.
+fn copyWithNumbers(a: AllocRef, f: &SsaFunction) -> Result<SsaFunction, AllocError> {
+  if (f.canRecord()) {
+    var bytes = ByteBuf.new(a)
+    try f.encode(&mut bytes)
+    if let .Some(copy) = try SsaFunction.decode(a, bytes.asBytes()) { return .Ok(copy) }
+  }
+  return cloneSsaFunction(a, f)
+}
+
+/// What is left to do of `f` for a call that went through the tests which `copyExitTests` makes
+/// with these `limits`, and did not return there. `None` if that is all of `f`.
+pub fn afterExitTests(a: AllocRef, f: &SsaFunction, limits: ExitLimits) -> Result<Option<SsaFunction>, AllocError> {
+  var plan: ExitPlan = {}
+  if (!planExitTests(&mut plan, f, limits, none())) { return .Ok(.None) }
+  var rest = try copyWithNumbers(a, f)
+  // The tests did the same loads, so one that nothing needs any more has no fault left to raise.
+  var done = Vec<usize>.new(a)
+  // Dropping tests numbers the blocks anew.
+  var starts: [EXIT_BLOCKS + 1]usize = {}
+  for (var i: usize = 0; i < plan.count; i++) {
+    try done.pushSlice(rest.block(plan.blocks[i]).instructions.asSlice())
+    starts[i + 1] = done.len()
+  }
+  const before = rest.instructionCount()
+  var whole = false
+  var first: [EXIT_BLOCKS]bool = {}
+  if (!try dropPassedTests(a, &mut rest, &plan, &mut whole, first[..])) { return .Ok(.None) }
+  var kept: usize = 0
+  for (var i: usize = 0; i < plan.count; i++) {
+    for (var j = starts[i]; j < starts[i + 1]; j++) {
+      if (!first[i] || !plan.exits[i]) { continue }
+      const id = done.asSlice()[j]
+      done.asMutSlice()[kept] = id
+      kept++
+    }
+  }
+  done.truncate(kept)
+  // The copies of the other tests.
+  for (var id = before; id < rest.instructionCount(); id++) { try done.push(id) }
+  kept = 0
+  for (var i: usize = 0; i < done.len(); i++) {
+    const id = done.asSlice()[i]
+    const inst = rest.instructionRef(id)
+    if (inst.removed || inst.pure || !Type.isVariant(&inst.operation, .Load) || inst.operation.isVolatile()) { continue }
+    rest.markNonTrappingLoad(id)
+    done.asMutSlice()[kept] = id
+    kept++
+  }
+  var graph = try SsaGraph.of(a, &rest)
+  _ = try ssa_dead_code.eliminate(&mut rest, &graph)
+  // The others stay where they are.
+  for (var i: usize = 0; i < kept; i++) { rest.markTrappingLoad(done.asSlice()[i]) }
+  _ = try ssa_control_flow.simplify(&mut rest)
+  return .Ok(.Some(rest))
 }
 
 /// Ends `tests`, which `copyExitTests` made of `f`, with a call of `name` as `f` is called. Its further
@@ -3470,9 +3842,12 @@ pub fn splitExitTests(a: AllocRef, f: &mut SsaFunction, name: &[u8], limits: Exi
   if (!planExitTests(&mut plan, f, limits, lead)) { return .Ok(.None) }
   var tests = try SsaFunction.make(a, f.name(), 64)
   const given = try copyPlanned(a, &mut tests, f, &plan, limits.wide, lead, call)
-  if (!try dropPassedTests(a, f, &plan)) { return .Ok(.None) }
+  var whole = false
+  var first: [EXIT_BLOCKS]bool = {}
+  _ = try dropPassedTests(a, f, &plan, &mut whole, first[..])
+  if (whole) { return .Ok(.None) }
   _ = try endWithRest(a, &mut tests, f, name, given)
-  tests.cAttributes = f.cAttributes
+  tests.cAttributes = f.cAttributes & ~attributeDropGlue
   tests.inboundsIndex = f.inboundsIndex
   if (call != NO_INDEX) {
     const passed = try f.argument(f.kindOf(lead))
@@ -3623,9 +3998,8 @@ fn evaluateModuleCallSite(
   }
 
   // Caller growth & stack growth hard caps.
-  const callerHeld = callerRef.heldCount()
   const calleeHeld = calleeRef.heldCount()
-  if (calleeHeld > budget.smallCalleeInstructions && callerHeld + calleeHeld > (candidates[calleeIdx].internal && callSiteCounts[calleeIdx] == 1 ? 4 : 1) * budget.maxCallerInstructions) {
+  if (calleeHeld > budget.smallCalleeInstructions && callerRef.heldCount() + calleeHeld > (candidates[calleeIdx].internal && callSiteCounts[calleeIdx] == 1 ? 4 : 1) * budget.maxCallerInstructions) {
     return ModuleCallEval { .reason = DeclineReason.CallerSizeCap, .slotBytes = 0 }
   }
   // A small callee's slots hold its parameters and locals, which promotion removes; still
@@ -3652,6 +4026,9 @@ fn evaluateModuleCallSite(
   // Cost model evaluation.
   const cost = estimateCalleeCost(calleeRef)
   var thresh = (calleeHint == InlineHint.Always) ? budget.alwaysThreshold : budget.threshold
+  // What follows can only raise the threshold.
+  if (cost <= thresh) { return ModuleCallEval { .reason = DeclineReason.Inlined, .slotBytes = slotBytes } }
+  const callerHeld = callerRef.heldCount()
   if (calleeHint != InlineHint.Always) {
     if (calleeHint == InlineHint.Hint) {
       thresh = thresh + 80
@@ -4135,6 +4512,7 @@ pub struct ArgumentSource {
   pub kind: u16,
   /// Or `NO_INDEX`.
   pub parameter: usize,
+  /// For an address the function it is of, as in `callee`, or `~0`.
   pub low: u64,
   pub high: u64,
   /// The casts of the parameter, the first one last, as `castCode` or zero.
@@ -4155,10 +4533,20 @@ pub owned struct ArgumentSummary {
 
 pub const PARAMETER_USED: u16 = 0x8000
 const FLOATING: u16 = 0x100
+/// The `kindCode` of addresses.
+pub const ADDRESS: u16 = 0x200
 
-// A code for the scalars that `evalConstArgBits` works on, and zero for all other kinds.
+// The symbol of which `value` is the plain address, or `NO_INDEX`.
+fn functionAddress(f: &SsaFunction, value: u64) -> usize {
+  if (!f.isConstant(value)) { return NO_INDEX }
+  const constant = f.constantRef(value)
+  return constant.form == ConstantForm.Symbol && constant.low == 0 ? constant.symbol : NO_INDEX
+}
+
+// A code for the scalars that `evalConstArgBits` works on and for addresses, and zero for all other kinds.
 fn kindCode(kind: Kind) -> u16 {
-  if (kind.isVector() || kind.isAddress() || (!kind.isInteger() && !kind.isFloat()) || kind.bits == 0 || kind.bits > 64) { return 0 }
+  if (kind.isAddress() && !kind.isVector()) { return ADDRESS }
+  if (kind.isVector() || (!kind.isInteger() && !kind.isFloat()) || kind.bits == 0 || kind.bits > 64) { return 0 }
   return kind.isFloat() ? kind.bits | FLOATING : kind.bits
 }
 
@@ -4235,6 +4623,11 @@ fn sourceOf(f: &SsaFunction, value: u64) -> Option<ArgumentSource> {
   if (value == none()) { return .None }
   out.kind = kindCode(f.kindOf(value))
   if (out.kind == 0) { return .None }
+  const symbol = out.kind == ADDRESS ? functionAddress(f, value) : NO_INDEX
+  if (symbol != NO_INDEX) {
+    out.low = @cast<u64>(symbol)
+    return .Some(out)
+  }
   const known = evalConstArgBits(f, value, 4)
   if (known.ok) {
     out.low = known.low
@@ -4258,7 +4651,7 @@ fn sourceOf(f: &SsaFunction, value: u64) -> Option<ArgumentSource> {
       // The outermost cast is the first here.
       const code = castCode(operation, kind)
       const ops = f.operandsOf(made)
-      if (code == 0 || ops.len != 1) { return .None }
+      if (code == 0 || kind == ADDRESS || ops.len != 1) { return .None }
       out.casts[i] = code
       v = ops[0]
     } else {
@@ -4357,6 +4750,8 @@ pub fn summarizeArguments(a: AllocRef, f: &SsaFunction) -> Result<ArgumentSummar
 pub struct ConstantArgument {
   pub function: usize,
   pub argument: usize,
+  /// Whether it is the address of function `low`.
+  pub isAddress: bool,
   pub low: u64,
   pub high: u64,
 }
@@ -4428,7 +4823,7 @@ pub fn constantArguments(a: AllocRef, functions: &[ArgumentFacts], starts: &[usi
         }
         // A function that passes its own parameter on to itself.
         if (source.callee == i && source.parameter == source.argument && source.casts[0] == 0) { continue }
-        var value: ConstArgEval = { .ok = true, .low = source.low, .high = source.high }
+        var value: ConstArgEval = { .ok = source.kind != ADDRESS || source.low != ~0u64, .low = source.low, .high = source.high }
         if (source.parameter != NO_INDEX) {
           const from = first.asSlice()[i] + source.parameter
           value.ok = source.parameter < functions[i].parameters.len && slots.asSlice()[from].applied
@@ -4463,7 +4858,8 @@ pub fn constantArguments(a: AllocRef, functions: &[ArgumentFacts], starts: &[usi
         if (slot.state != 1 || slot.applied || (functions[i].parameters[p] & PARAMETER_USED) == 0) { continue }
         slot.applied = true
         changed = true
-        try out.push(ConstantArgument { .function = i, .argument = p, .low = slot.low, .high = slot.high })
+        try out.push(ConstantArgument { .function = i, .argument = p, .isAddress = functions[i].parameters[p] == (ADDRESS | PARAMETER_USED),
+          .low = slot.low, .high = slot.high })
       }
     }
     if (!changed) { break }
@@ -4472,7 +4868,8 @@ pub fn constantArguments(a: AllocRef, functions: &[ArgumentFacts], starts: &[usi
 }
 
 /// Puts the constants of `found` that are for function `which` in the place of its parameters.
-pub fn fixArguments(a: AllocRef, f: &mut SsaFunction, which: usize, found: &[ConstantArgument]) -> Result<bool, AllocError> {
+/// `names` are those of all functions.
+pub fn fixArguments(a: AllocRef, f: &mut SsaFunction, which: usize, found: &[ConstantArgument], names: &[ByteBuf]) -> Result<bool, AllocError> {
   var sub = Vec<u64>.new(a)
   var from = Vec<u64>.new(a)
   var to = Vec<u64>.new(a)
@@ -4480,7 +4877,8 @@ pub fn fixArguments(a: AllocRef, f: &mut SsaFunction, which: usize, found: &[Con
     if (found[i].function != which) { continue }
     const parameter = f.arguments.asSlice()[found[i].argument]
     const kind = f.kindOf(parameter)
-    const constant = try f.exactConstant(kind, found[i].low, found[i].high)
+    const constant = found[i].isAddress ? try f.symbolAddress(names[@cast<usize>(found[i].low)].asBytes(), 0, false)
+    : try f.exactConstant(kind, found[i].low, found[i].high)
     try from.push(parameter)
     try to.push(constant)
   }
@@ -4535,6 +4933,9 @@ pub fn countCalls(a: AllocRef, f: &SsaFunction) -> Result<CallSummary, AllocErro
 /// What `inlineSome` knows of all functions of a program.
 pub owned struct ModuleCalls {
   graph: SccGraph,
+  settled: Vec<bool>,
+  takeStarts: Vec<usize>,
+  takes: Vec<usize>,
   sites: Vec<usize>,
   taken: Vec<bool>,
   rare: Vec<bool>,
@@ -4546,14 +4947,15 @@ impl ModuleCalls {
       .graph = SccGraph {
         .sccOf = Vec<usize>.new(a), .sccCyclic = Vec<bool>.new(a), .sccStart = Vec<usize>.new(a), .sccMembers = Vec<usize>.new(a), .sccCount = 0,
       },
-      .sites = Vec<usize>.new(a), .taken = Vec<bool>.new(a), .rare = Vec<bool>.new(a),
+      .settled = Vec<bool>.new(a), .takeStarts = Vec<usize>.new(a), .takes = Vec<usize>.new(a), .sites = Vec<usize>.new(a), .taken = Vec<bool>.new(a), .rare = Vec<bool>.new(a),
     }
   }
 
   /// `calls[starts[i]..starts[i + 1]]` are the calls of function `i` to others of the program.
-  /// `taken` says of which functions something takes the address, and `elsewhere` is what
+  /// `uses` are the addresses they take of others, `taken` says of which functions anything takes the
+  /// address, and `elsewhere` is what
   /// `inlineForBuild` takes. `runsOnce` tells the function that starts the program.
-  pub fn of(a: AllocRef, starts: &[usize], calls: &[CallCount], taken: Vec<bool>, tangled: &[bool],
+  pub fn of(a: AllocRef, starts: &[usize], calls: &[CallCount], uses: &mut [AddressUse], taken: Vec<bool>, tangled: &[bool],
     elsewhere: &[bool], runsOnce: usize) -> Result<ModuleCalls, AllocError> {
     const n = taken.len()
     var targetStarts = try Vec<usize>.withCapacity(a, n + 1)
@@ -4573,7 +4975,8 @@ impl ModuleCalls {
       }
     }
     try targetStarts.push(targets.len())
-    var graph = try cyclesOf(a, n, targetStarts.asSlice(), targets.asSlice(), own.asSlice())
+    var ordered = try orderedCycles(a, n, targetStarts.asSlice(), targets.asSlice(), own.asSlice(), uses)
+    const graph = &ordered.graph
     var rare = Vec<bool>.new(a)
     if (elsewhere.len != 0) {
       rare = try Vec<bool>.zeroed(a, n)
@@ -4588,19 +4991,29 @@ impl ModuleCalls {
         for (var k = starts[i]; k < starts[i + 1]; k++) { seen.asMutSlice()[calls[k].callee] += calls[k].once }
       }
     }
-    return .Ok(ModuleCalls { .graph = graph, .sites = sites, .taken = taken, .rare = rare })
+    return .Ok(ModuleCalls { .graph = ordered.graph, .settled = ordered.settled, .takeStarts = ordered.takeStarts, .takes = ordered.takes,
+      .sites = sites, .taken = taken, .rare = rare })
   }
 
   pub fn groupCount(self: &Self) -> usize { return self.graph.sccCount }
 
   /// The functions of group `i`, which call each other in circles or are one alone. The groups
-  /// that they call come before it.
+  /// that they call come before it, and so do those of settled functions that they take the address of.
   pub fn group(self: &Self, i: usize) -> &[usize] {
     const starts = self.graph.sccStart.asSlice()
     return self.graph.sccMembers.asSlice()[starts[i]..starts[i + 1]]
   }
 
   pub fn isCyclic(self: &Self, i: usize) -> bool { return self.graph.sccCyclic.asSlice()[self.graph.sccOf.asSlice()[i]] }
+
+  /// The functions of which function `i` takes the address, each once.
+  pub fn takenBy(self: &Self, i: usize) -> &[usize] {
+    const starts = self.takeStarts.asSlice()
+    return self.takes.asSlice()[starts[i]..starts[i + 1]]
+  }
+
+  /// Whether a call through the address of function `i` can become a call of it by name.
+  pub fn isSettled(self: &Self, i: usize) -> bool { return self.settled.asSlice()[i] }
 
   pub fn sitesOf(self: &Self, i: usize) -> usize { return self.sites.asSlice()[i] }
 
@@ -4677,6 +5090,16 @@ fn onlySavesCall(a: AllocRef, caller: &SsaFunction, callee: &SsaFunction, loops:
   return .Ok(!graph.hasBackEdge())
 }
 
+// Notes that function `by` takes the address of `of`, once for all places where it does. `last` has
+// for each function which one did so last.
+fn noteAddress(of: usize, by: usize, taken: &mut [bool], last: &mut [usize], uses: &mut Vec<AddressUse>) -> Result<bool, AllocError> {
+  taken[of] = true
+  if (last[of] == by) { return .Ok(true) }
+  last[of] = by
+  try uses.push(AddressUse { .by = by, .of = of })
+  return .Ok(true)
+}
+
 // Inlines in every group of `scc`, or in those that `wanted` names when it is not empty.
 fn inlineGroups(
   a: AllocRef,
@@ -4687,6 +5110,7 @@ fn inlineGroups(
   recordReads: bool,
   decisions: Vec<InlinerDecisions>,
   scc: &SccGraph,
+  settled: &[bool],
   callSiteCounts: &[usize],
   addrTaken: &[bool],
   rare: &[bool],
@@ -4710,12 +5134,13 @@ pub fn inlineForBuild(
   const n = candidates.len()
   var table = try candidateIndex(a, candidates.asSlice())
   const index = table.asSlice()
-  var scc = try computeCallGraphSccs(a, index, candidates.asSlice())
-
   // Count direct call sites and address-taken symbols across the module so single-callsite
   // internal (`static`) callees receive a zero-growth inlining bonus and constant-arg propagation.
   var callSiteCounts = try Vec<usize>.zeroed(a, n)
   var addrTaken = try Vec<bool>.withCapacity(a, n)
+  // Which last took the address of each function.
+  var takenBy = try fillVec<usize>(a, n, NO_INDEX)
+  var uses = Vec<AddressUse>.new(a)
   {
     const candSlice = candidates.asSlice()
     var initIdx: usize = 0
@@ -4751,7 +5176,7 @@ pub fn inlineForBuild(
                 if (kc.form == ConstantForm.Symbol) {
                   const ci = findCandidateBySymbol(index, candSlice, f.symbolName(kc.symbol))
                   if (ci != NO_INDEX) {
-                    addrTaken.asMutSlice()[ci] = true
+                    try noteAddress(ci, scanIdx, addrTaken.asMutSlice(), takenBy.asMutSlice(), &mut uses)
                   }
                 }
               }
@@ -4769,7 +5194,7 @@ pub fn inlineForBuild(
             if (kc.form == ConstantForm.Symbol) {
               const ci = findCandidateBySymbol(index, candSlice, f.symbolName(kc.symbol))
               if (ci != NO_INDEX) {
-                addrTaken.asMutSlice()[ci] = true
+                try noteAddress(ci, scanIdx, addrTaken.asMutSlice(), takenBy.asMutSlice(), &mut uses)
               }
             }
           }
@@ -4786,7 +5211,7 @@ pub fn inlineForBuild(
               if (kc.form == ConstantForm.Symbol) {
                 const ci = findCandidateBySymbol(index, candSlice, f.symbolName(kc.symbol))
                 if (ci != NO_INDEX) {
-                  addrTaken.asMutSlice()[ci] = true
+                  try noteAddress(ci, scanIdx, addrTaken.asMutSlice(), takenBy.asMutSlice(), &mut uses)
                 }
               }
             }
@@ -4807,8 +5232,11 @@ pub fn inlineForBuild(
     index,
     candidates,
     addrTaken.asSlice(),
-    callSiteCounts.asSlice()
+    callSiteCounts.asSlice(),
+    &mut uses
   )
+  var ordered = try computeCallGraphSccs(a, index, candidates.asSlice(), uses.asMutSlice())
+  const scc = &ordered.graph
 
   // Snapshot pre-inlining digests for all functions.
   const count = recordReads ? n : 0usize
@@ -4837,9 +5265,9 @@ pub fn inlineForBuild(
 
   var rare = Vec<bool>.new(a)
   if (elsewhere.len != 0) {
-    rare = try rarelyRun(a, index, candidates.asSlice(), &scc, callSiteCounts.asSlice(), addrTaken.asSlice(), elsewhere, budget.anyCycle)
+    rare = try rarelyRun(a, index, candidates.asSlice(), scc, callSiteCounts.asSlice(), addrTaken.asSlice(), elsewhere, budget.anyCycle)
   }
-  return inlineGroups(a, index, candidates, budget, specialize, recordReads, decisions, &scc, callSiteCounts.asSlice(), addrTaken.asSlice(), rare.asSlice(), rare.asSlice()[0..0])
+  return inlineGroups(a, index, candidates, budget, specialize, recordReads, decisions, scc, ordered.settled.asSlice(), callSiteCounts.asSlice(), addrTaken.asSlice(), rare.asSlice(), rare.asSlice()[0..0])
 }
 
 // Inlines in every group of `scc`, or in those that `wanted` names when it is not empty.
@@ -4852,6 +5280,7 @@ fn inlineGroups(
   recordReads: bool,
   decisions: Vec<InlinerDecisions>,
   scc: &SccGraph,
+  settled: &[bool],
   callSiteCounts: &[usize],
   addrTaken: &[bool],
   rare: &[bool],
@@ -4901,6 +5330,9 @@ fn inlineGroups(
       var stateSpliced = false
       var exitTestSites: usize = 0
       var inlinedHere: usize = 0
+      // Whether a call through an address is one by name now, and a hash of what became of them.
+      var named = false
+      var throughAddress: u64 = 0
       var depth: usize = 0
 
       // Build CFG facts only for a local call that reaches the cost model.
@@ -4929,7 +5361,8 @@ fn inlineGroups(
           _ = try ssa_control_flow.simplify(caller)
           needGraph = true
         }
-        // Collect all non-removed direct call instructions in current caller.
+        // Collect all non-removed direct call instructions in current caller. A call through what
+        // turned out to be the address of a finished function is one of them.
         var callInsts = Vec<usize>.new(a)
         {
           const callerRef = &candidates.asSlice()[callerIdx].function
@@ -4939,13 +5372,35 @@ fn inlineGroups(
             const insts = callerRef.block(b).instructions.asSlice()
             var ii: usize = 0
             while (ii < insts.len) {
-              if let Operation.Call { .. } = callerRef.instructionRef(insts[ii]).operation {
-                _ = try callInsts.push(insts[ii])
+              match callerRef.instructionRef(insts[ii]).operation {
+                Operation.Call { .. } => { _ = try callInsts.push(insts[ii]) },
+                Operation.CallIndirect { .. } => {
+                  const symbol = callerRef.knownCallee(insts[ii])
+                  if (symbol != NO_INDEX) {
+                    const target = callerRef.symbolName(symbol)
+                    const calleeIdx = findCandidateBySymbol(index, candidates.asSlice(), target)
+                    if (calleeIdx != NO_INDEX) {
+                      const becomes = settled[calleeIdx] && scc.sccOf.asSlice()[calleeIdx] < c
+                      && candidates.asSlice()[calleeIdx].hint != InlineHint.Never
+                      && matchesDefinition(callerRef, insts[ii], &candidates.asSlice()[calleeIdx].function)
+                      if (becomes) { _ = try callInsts.push(insts[ii]) }
+                      throughAddress = hashBytes(throughAddress * 2 + (becomes ? 1u64 : 0u64) + 1, target)
+                    }
+                  }
+                },
+                _ => {},
               }
               ii = ii + 1
             }
             b = b + 1
           }
+        }
+        for (var i: usize = 0; throughAddress != 0 && i < callInsts.len(); i++) {
+          var caller = &mut candidates.asMutSlice()[callerIdx].function
+          const symbol = caller.knownCallee(callInsts.asSlice()[i])
+          if (symbol == NO_INDEX) { continue }
+          caller.callByName(callInsts.asSlice()[i], symbol)
+          named = true
         }
 
         var splicedInRound = false
@@ -5218,7 +5673,7 @@ fn inlineGroups(
         depth = depth + 1
       }
 
-      changed.asMutSlice()[callerIdx] = inlinedHere != 0 || pointerSplit
+      changed.asMutSlice()[callerIdx] = inlinedHere != 0 || pointerSplit || named
       inlined.asMutSlice()[callerIdx] = inlinedHere
       if (recordReads) {
         const postD = !changed.asSlice()[callerIdx] ? decisions.asSlice()[callerIdx].preDigest
@@ -5226,6 +5681,8 @@ fn inlineGroups(
         var decSlice = decisions.asMutSlice()
         decSlice[callerIdx].postDigest = postD
         decSlice[callerIdx].inlinedCallCount = inlinedHere
+        // The order of the functions decides on such calls, so an edit elsewhere can change them.
+        if (throughAddress != 0) { decSlice[callerIdx].constArgHash = decSlice[callerIdx].constArgHash * 31 + throughAddress }
       }
       m = m + 1
     }
@@ -5242,10 +5699,10 @@ fn inlineGroups(
   return .Ok(result)
 }
 
-/// Inlines in the functions that `wanted` names, whose callees it has to name too except for those
-/// that are never inlined, as `inlineForBuild` does with all functions. The others need no more
-/// than their name and that hint. The constants that private functions always get as arguments have
-/// to be in place (`constantArguments`).
+/// Inlines in the functions that `wanted` names, as `inlineForBuild` does with all functions. It has
+/// to name their callees too, and the settled functions whose addresses they take, except for those
+/// that are never inlined. The others need no more than their name and that hint. The constants that
+/// private functions always get as arguments have to be in place (`constantArguments`).
 pub fn inlineSome(
   a: AllocRef,
   candidates: &mut Vec<InlineCandidate>,
@@ -5256,7 +5713,7 @@ pub fn inlineSome(
 ) -> Result<InlineModuleResult, AllocError> {
   var table = try candidateIndex(a, candidates.asSlice())
   return inlineGroups(a, table.asSlice(), candidates, budget, specialize, false, Vec<InlinerDecisions>.new(a), &calls.graph,
-    calls.sites.asSlice(), calls.taken.asSlice(), calls.rare.asSlice(), wanted)
+    calls.settled.asSlice(), calls.sites.asSlice(), calls.taken.asSlice(), calls.rare.asSlice(), wanted)
 }
 
 /// Runs bottom-up SCC-ordered SSA inlining across `candidates` under `budget`.
@@ -7444,6 +7901,73 @@ test "backend.ssa_inline a matching entry check only increases the direct cost a
   }
 }
 
+test "backend.ssa_inline what follows the tests at the start does not do them again" {
+  const a = testing.testAlloc()
+  const ptr = Kind.address(64)
+  const word = Kind.integer(32)
+  // head(n): if (!p[0]) return; m = n < p[1] ? n : p[2]; step(p[0], m) …; if (p[3]) head(m); return
+  // 1: with if (n >= p[1]) { if (!p[2]) return; head(n) }, so that the tests lead to two places in
+  // the loop, and stay.
+  for (var variant: usize = 0; variant < 2; variant++) {
+    var f = testing.expectOk(SsaFunction.make(a, "again", 64))
+    const p = testing.expectOk(f.argument(ptr))
+    const x = testing.expectOk(f.argument(word))
+    var blocks: [8]usize = {}
+    for (var i: usize = 0; i < 8; i++) { blocks[i] = testing.expectOk(f.newBlock()) }
+    const head = blocks[1]
+    const n = testing.expectOk(f.addParameter(head, word))
+    const m = testing.expectOk(f.addParameter(blocks[4], word))
+    f.startBlock(blocks[0])
+    const zero = testing.expectOk(f.integer(32, 0))
+    var given: [1]u64 = { x }
+    _ = testing.expectOk(f.jumpWith(head, given[..]))
+    f.startBlock(head)
+    const first = testing.expectOk(f.load(word, p, 0, 4))
+    const ends = testing.expectOk(f.compare(Predicate.Eq, first, zero))
+    _ = testing.expectOk(f.branchIf(ends, blocks[7], blocks[2]))
+    f.startBlock(blocks[2])
+    const limit = testing.expectOk(f.load(word, p, 4, 4))
+    const less = testing.expectOk(f.compare(Predicate.Slt, n, limit))
+    given[0] = n
+    _ = testing.expectOk(f.branchWith(less, blocks[4], given[..], blocks[3], given[..0]))
+    f.startBlock(blocks[3])
+    const other = testing.expectOk(f.load(word, p, 8, 4))
+    given[0] = other
+    if (variant == 0) {
+      _ = testing.expectOk(f.jumpWith(blocks[4], given[..]))
+    } else {
+      const none = testing.expectOk(f.compare(Predicate.Eq, other, zero))
+      _ = testing.expectOk(f.branchIf(none, blocks[7], blocks[5]))
+    }
+    f.startBlock(blocks[4])
+    var both: [2]u64 = { first, m }
+    for (var i: usize = 0; i < 30; i++) { _ = testing.expectOk(f.call("step", both[..], Kind.unit())) }
+    const left = testing.expectOk(f.load(word, p, 12, 4))
+    const more = testing.expectOk(f.compare(Predicate.Ne, left, zero))
+    _ = testing.expectOk(f.branchIf(more, blocks[5], blocks[6]))
+    f.startBlock(blocks[5])
+    given[0] = variant == 1 ? n : m
+    _ = testing.expectOk(f.jumpWith(head, given[..]))
+    f.startBlock(blocks[6])
+    _ = testing.expectOk(f.jump(blocks[7]))
+    f.startBlock(blocks[7])
+    _ = testing.expectOk(f.ret(none()))
+    _ = testing.expectOk(f.finish())
+    match testing.expectOk(afterExitTests(a, &f, ExitLimits { .blocks = 24, .instructions = 64, .wide = true })) {
+      .None => { testing.expectTrue(variant == 1) },
+      .Some(rest) => {
+        testing.expectTrue(variant == 0)
+        testExpectValid(a, &rest)
+        // The first branch is the one between `n` and `p[2]`, or that after the calls.
+        var at: usize = 0
+        while (rest.block(at).edges.len() == 1) { at = rest.block(at).edges.asSlice()[0].block }
+        const test = rest.instructionRef(rest.producerOf(rest.block(at).value))
+        testing.expectTrue(match test.operation { Operation.Compare { predicate } => predicate != Predicate.Eq, _ => false })
+      },
+    }
+  }
+}
+
 test "backend.ssa_inline a call site tests an early return behind an inlined predicate and a converted constant" {
   const a = testing.testAlloc()
   const ptr = Kind.address(64)
@@ -7508,5 +8032,77 @@ test "backend.ssa_inline a call site tests an early return behind an inlined pre
     testExpectValid(a, user)
     testing.expectTrue(testHasCallTo(user, "busy"))
     testing.expectTrue((user.blockCount() > 1) == (variant == 0))
+  }
+}
+
+// `apply(f)` calls `f`, and `top` gives it the address of `target`. What differs in each variant
+// decides whether the call can name its function.
+test "backend.ssa_inline a call through a known address names its function if it fits and comes first" {
+  const a = testing.testAlloc()
+  const word = Kind.integer(64)
+  for (var variant: usize = 0; variant < 9; variant++) {
+    // 1: another kind of argument, 2: an offset, 3: a variadic target, 4: one that is never inlined,
+    // 5: one that calls `apply`, 6: a call that may return twice, 7: two targets, 8: only what
+    // `top` takes in tells the function.
+    var top = testing.expectOk(SsaFunction.make(a, "top", 64))
+    top.setResult(word)
+    const topStart = testing.expectOk(top.newBlock())
+    top.startBlock(topStart)
+    const given: [1]u64 = { testing.expectOk(top.symbolAddress("target", variant == 2 ? 8 : 0, false)) }
+    const once = testing.expectOk(top.call("apply", given[..], word))
+    const other: [1]u64 = { testing.expectOk(top.symbolAddress(variant == 7 ? "twin" : "target", variant == 2 ? 8 : 0, false)) }
+    const again = testing.expectOk(top.call("apply", other[..], word))
+    const sum = testing.expectOk(top.binary(Binary.Add, once, again))
+    _ = testing.expectOk(top.ret(sum))
+    _ = testing.expectOk(top.finish())
+    var apply = testing.expectOk(SsaFunction.make(a, "apply", 64))
+    apply.setResult(word)
+    const f = testing.expectOk(apply.argument(Kind.address(64)))
+    const applyStart = testing.expectOk(apply.newBlock())
+    apply.startBlock(applyStart)
+    const passed: [1]u64 = { testing.expectOk(apply.integer(variant == 1 ? 32 : 64, 7)) }
+    const answer = testing.expectOk(apply.callIndirect(f, passed[..], word))
+    const call = apply.producerOf(answer)
+    if (variant == 6) { apply.markReturnsTwice(call) }
+    _ = testing.expectOk(apply.ret(answer))
+    _ = testing.expectOk(apply.finish())
+    var candidates = Vec<InlineCandidate>.new(a)
+    _ = testing.expectOk(candidates.push(InlineCandidate {
+      .function = top, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+    }))
+    _ = testing.expectOk(candidates.push(InlineCandidate {
+      .function = apply, .hint = variant == 8 ? InlineHint.Always : InlineHint.Never, .internal = variant != 8, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+    }))
+    for (var i: usize = 0; i < 2; i++) {
+      var target = testing.expectOk(SsaFunction.make(a, i == 0 ? "target" : "twin", 64))
+      target.setResult(word)
+      const x = testing.expectOk(target.argument(word))
+      if (variant == 3) { target.setCallingConvention(CallingConvention.Silk, true, AbiExtension.None) }
+      const targetStart = testing.expectOk(target.newBlock())
+      target.startBlock(targetStart)
+      var y = testing.expectOk(target.binary(Binary.Mul, x, x))
+      if (variant == 5) { y = testing.expectOk(target.call("apply", given[0..0], word)) }
+      _ = testing.expectOk(target.ret(y))
+      _ = testing.expectOk(target.finish())
+      _ = testing.expectOk(candidates.push(InlineCandidate {
+        .function = target, .hint = variant == 4 ? InlineHint.Never : InlineHint.Default, .internal = true, .addressTaken = true, .trapOrigins = TrapOriginTable.empty(a)
+      }))
+    }
+    _ = testing.expectOk(inlineModule(a, &mut candidates, InlineBudget.directSpeed()))
+    var through: usize = 0
+    for (var i: usize = 0; i < 2; i++) {
+      const user = &candidates.asSlice()[i].function
+      if (variant != 5) { testExpectValid(a, user) }
+      if (variant == 8 && i == 1) { continue }
+      for (var k: usize = 0; k < user.instructionCount(); k++) {
+        if (user.instructionRef(k).removed) { continue }
+        if let Operation.CallIndirect { .. } = user.instructionRef(k).operation {
+          through++
+          // Nothing is won with an address in the place of the parameter then.
+          if (variant == 4) { testing.expectEqual(user.knownCallee(k), NO_INDEX) }
+        }
+      }
+    }
+    testing.expectEqual(through, variant == 0 || variant == 8 ? 0usize : 1usize)
   }
 }
