@@ -19,7 +19,7 @@ import backend.fragment_icf { Role, foldX86Functions }
 import backend.ssa_data { DataObject, DataPointer }
 import backend.ssa_function { OptLevel, SsaFunction }
 import backend.ssa_inline {
-  AddressUse, CallCount, InlineBudget, InlineCandidate, InlineHint, ModuleCalls, TrapOriginTable, inlineSome
+  AddressUse, CallCount, GroupInliner, InlineBudget, InlineCandidate, InlineHint, InlineModuleResult, ModuleCalls, TrapOriginTable
 }
 import backend.x86_object { Object as X86Object, isWhole }
 import c.compile_unit as CU
@@ -37,8 +37,12 @@ import std.encoding.endian { appendU64Le, readU64Le }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { Ordering as Order, replace }
+import std.os.thread { yieldThread }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.text { eq as sameBytes }
+test import backend.ssa_function { Binary, Kind }
+test import backend.ssa_inline { computeSsaDigest, inlineSome }
+test import std.testing as testing
 
 const NONE: usize = ~0usize
 
@@ -223,6 +227,141 @@ fn runReads(worker: WorkerContext) -> bool {
 
 // Bytes of functions that are read in about the time that it takes to start a thread.
 const THREAD_BYTES: usize = 32768
+
+// Groups of functions to inline in, on several threads. In `order` each comes behind those that it
+// needs, which are `needs[starts[g]..starts[g + 1]]` for group `g`, so one that is not done yet is
+// at work on another thread.
+struct GroupQueue<'a> {
+  alloc: AllocRef,
+  next: AtomicUsize,
+  failed: AtomicUsize,
+  order: &'a [usize],
+  starts: &'a [usize],
+  needs: &'a [usize],
+  done: &'a [AtomicUsize],
+  inliner: *const GroupInliner<'a>,
+  candidates: *Vec<InlineCandidate>,
+  result: *InlineModuleResult,
+}
+
+fn inlineInTurn(q: &GroupQueue) -> Result<bool, AllocError> {
+  unsafe {
+    var noExitTests = try Vec<bool>.zeroed(q.alloc, (*q.candidates).len())
+    while (true) {
+      const i = q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.order.len) { break }
+      const group = q.order[i]
+      for (var k = q.starts[group]; k < q.starts[group + 1]; k++) {
+        while (q.done[q.needs[k]].load(Ordering.Acquire) == 0) {
+          if (q.failed.load(Ordering.Relaxed) != 0) { return .Err(AllocError.OutOfMemory) }
+          yieldThread()
+        }
+      }
+      _ = try (*q.inliner).run(q.alloc, &mut *q.candidates, group, &mut noExitTests, &mut *q.result)
+      q.done[group].store(1, Ordering.Release)
+    }
+  }
+  return .Ok(true)
+}
+
+fn runGroups(worker: WorkerContext) -> bool {
+  unsafe {
+    const q = &*@cast<*const GroupQueue<'static>>(worker.context)
+    if (Type.isVariant(&inlineInTurn(q), .Ok)) { return true }
+    q.failed.store(1, Ordering.Relaxed)
+  }
+  return false
+}
+
+// How many instructions a group has.
+struct Weight {
+  group: usize,
+  size: usize,
+}
+
+fn heaviestFirst(left: &Weight, right: &Weight) -> Order {
+  if (left.size != right.size) { return left.size > right.size ? .Less : .Greater }
+  return left.group < right.group ? .Less : left.group > right.group ? .Greater : .Equal
+}
+
+fn ascending(left: &usize, right: &usize) -> Order { return *left < *right ? .Less : *left > *right ? .Greater : .Equal }
+
+// Instructions that the inliner goes through in several times what it takes to start a thread.
+const THREAD_INSTRUCTIONS: usize = 3000
+
+// Inlines in the groups of the functions that `wanted` names. `calls[callStarts[i]..callStarts[i + 1]]`
+// are the calls of function `i`. The large functions start as early as what they call lets them.
+fn inlineWanted(
+  a: AllocRef, shared: AllocRef, candidates: &mut Vec<InlineCandidate>, inliner: &GroupInliner, program: &ModuleCalls, wanted: &[bool],
+  callStarts: &[usize], calls: &[CallCount], workers: usize,
+) -> Result<InlineModuleResult, AllocError> {
+  const count = program.groupCount()
+  var result = try inliner.start(shared)
+  // What each group needs.
+  var starts = try Vec<usize>.withCapacity(a, count + 1)
+  var needs = Vec<usize>.new(a)
+  var last = Vec<usize>.new(a)
+  try last.pushRepeated(NONE, count)
+  var weights = Vec<Weight>.new(a)
+  var all: usize = 0
+  for (var g: usize = 0; g < count; g++) {
+    try starts.push(needs.len())
+    const group = program.group(g)
+    if (!wanted[group[0]]) { continue }
+    last.asMutSlice()[g] = g
+    var size: usize = 0
+    for (var m: usize = 0; m < group.len; m++) {
+      size += candidates.at(group[m]).function.heldCount()
+      const takes = program.takenBy(group[m])
+      const from = callStarts[group[m]]
+      const made = callStarts[group[m] + 1] - from
+      for (var k: usize = 0; k < made + takes.len; k++) {
+        const other = program.groupOf(k < made ? calls[from + k].callee : takes[k - made])
+        // One that comes later is not settled, so it stays out.
+        if (other >= g || *last.at(other) == g || !wanted[program.group(other)[0]]) { continue }
+        last.asMutSlice()[other] = g
+        try needs.push(other)
+      }
+    }
+    try weights.push(Weight { .group = g, .size = size })
+    all += size
+  }
+  try starts.push(needs.len())
+  sortBy<Weight>(weights.asMutSlice(), heaviestFirst)
+  var order = try Vec<usize>.withCapacity(a, weights.len())
+  var listed = try Vec<bool>.zeroed(a, count)
+  var some = Vec<usize>.new(a)
+  for (var w: usize = 0; w < weights.len(); w++) {
+    const first = weights.at(w).group
+    if (*listed.at(first)) { continue }
+    some.clear()
+    try some.push(first)
+    listed.asMutSlice()[first] = true
+    for (var i: usize = 0; i < some.len(); i++) {
+      const g = *some.at(i)
+      for (var k = *starts.at(g); k < *starts.at(g + 1); k++) {
+        const other = *needs.at(k)
+        if (*listed.at(other)) { continue }
+        listed.asMutSlice()[other] = true
+        try some.push(other)
+      }
+    }
+    // What a group needs has a smaller number.
+    sortBy<usize>(some.asMutSlice(), ascending)
+    for (var i: usize = 0; i < some.len(); i++) { try order.push(*some.at(i)) }
+  }
+  var done = try Vec<AtomicUsize>.withCapacity(a, count)
+  for (var g: usize = 0; g < count; g++) { try done.push(AtomicUsize.new(0)) }
+  unsafe {
+    var queue: GroupQueue = {
+      .alloc = shared, .next = AtomicUsize.new(0), .failed = AtomicUsize.new(0), .order = order.asSlice(), .starts = starts.asSlice(), .needs = needs.asSlice(),
+      .done = done.asSlice(), .inliner = inliner, .candidates = candidates, .result = &mut result,
+    }
+    const useful = all / THREAD_INSTRUCTIONS + 1
+    _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runGroups, order.len(), useful < workers ? useful : workers)
+  }
+  return .Ok(result)
+}
 
 // What the cache keeps of a function: whether it took something in or changed otherwise, and then
 // the key of its code, or the code itself when that has none.
@@ -946,10 +1085,11 @@ pub fn inlineAcross(
         .hint = hints.asSlice()[i],
         .internal = false,
         .addressTaken = false,
-        .trapOrigins = TrapOriginTable.empty(a),
+        .trapOrigins = TrapOriginTable.empty(shared),
       })
     }
-    var result = try inlineSome(a, &mut candidates, InlineBudget.directSpeedAcross(), level == OptLevel.O3, &program, wanted.asSlice())
+    const inliner = try GroupInliner.of(a, candidates.asSlice(), InlineBudget.directSpeedAcross(), level == OptLevel.O3, &program)
+    var result = try inlineWanted(a, shared, &mut candidates, &inliner, &program, wanted.asSlice(), callStarts.asSlice(), calls.asSlice(), workers)
     for (var i: usize = 0; i < n; i++) {
       if (!wanted.asSlice()[i]) { continue }
       // The code of a function that is here for its callers alone is known.
@@ -1073,4 +1213,70 @@ pub fn inlineAcross(
   const none: &[ByteBuf] = {}
   try foldAll(a, units, &files, waiters.asSlice(), none)
   return .Ok(changed)
+}
+
+test "c.cross_inline threads inline what one thread does" {
+  const a = testing.testAlloc()
+  const count: usize = 400
+  const word = Kind.integer(64)
+  // Each function calls two later ones, some call a later one through its address, and two at
+  // the end call each other.
+  var digests = Vec<u64>.new(a)
+  for (var turn: usize = 0; turn < 5; turn++) {
+    var names = Vec<ByteBuf>.new(a)
+    for (var i: usize = 0; i < count; i++) {
+      var name = testing.expectOk(ByteBuf.fromStr(a, "f"))
+      for (var rest = i + 1; rest != 0; rest /= 10) { testing.expectOk(name.push(@cast<u8>(48 + rest % 10))) }
+      testing.expectOk(names.push(name))
+    }
+    var candidates = Vec<InlineCandidate>.new(a)
+    var starts = Vec<usize>.new(a)
+    var calls = Vec<CallCount>.new(a)
+    var uses = Vec<AddressUse>.new(a)
+    var taken = testing.expectOk(Vec<bool>.zeroed(a, count))
+    for (var i: usize = 0; i < count; i++) {
+      var f = testing.expectOk(SsaFunction.make(a, names.at(i).asBytes(), 64))
+      f.setResult(word)
+      var x = testing.expectOk(f.argument(word))
+      const only = testing.expectOk(f.newBlock())
+      f.startBlock(only)
+      for (var k: usize = 0; k < 6 + i % 9; k++) { x = testing.expectOk(f.binary(k % 2 == 0 ? Binary.Add : Binary.Xor, x, x)) }
+      testing.expectOk(starts.push(calls.len()))
+      const callees: [2]usize = { i == count - 2 ? count - 3 : 2 * i + 1, i == count - 3 ? count - 2 : 2 * i + 2 }
+      for (var k: usize = 0; k < 2; k++) {
+        if (callees[k] >= count) { continue }
+        const given: [1]u64 = { x }
+        x = testing.expectOk(f.call(names.at(callees[k]).asBytes(), given[..], word))
+        testing.expectOk(calls.push(CallCount { .callee = callees[k], .sites = 1, .once = 1 }))
+      }
+      if (i % 7 == 0 && i < 100) {
+        const given: [1]u64 = { x }
+        const target = testing.expectOk(f.symbolAddress(names.at(100).asBytes(), 0, false))
+        x = testing.expectOk(f.callIndirect(target, given[..], word))
+        testing.expectOk(uses.push(AddressUse { .by = i, .of = 100 }))
+        taken.asMutSlice()[100] = true
+      }
+      _ = testing.expectOk(f.ret(x))
+      _ = testing.expectOk(f.finish())
+      testing.expectOk(candidates.push(InlineCandidate {
+        .function = f, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+      }))
+    }
+    testing.expectOk(starts.push(calls.len()))
+    const tangled = testing.expectOk(Vec<bool>.zeroed(a, count))
+    const none: &[bool] = {}
+    const program = testing.expectOk(ModuleCalls.of(a, starts.asSlice(), calls.asSlice(), uses.asMutSlice(), taken, tangled.asSlice(), none, NONE))
+    var wanted = Vec<bool>.new(a)
+    testing.expectOk(wanted.pushRepeated(true, count))
+    const budget = InlineBudget.directSpeedAcross()
+    if (turn == 0) {
+      const result = testing.expectOk(inlineSome(a, &mut candidates, budget, false, &program, wanted.asSlice()))
+      testing.expectTrue(result.totalInlined > count / 4)
+      for (var i: usize = 0; i < count; i++) { testing.expectOk(digests.push(computeSsaDigest(&candidates.at(i).function) + @cast<u64>(*result.inlined.at(i)))) }
+      continue
+    }
+    const inliner = testing.expectOk(GroupInliner.of(a, candidates.asSlice(), budget, false, &program))
+    const result = testing.expectOk(inlineWanted(a, a, &mut candidates, &inliner, &program, wanted.asSlice(), starts.asSlice(), calls.asSlice(), 4))
+    for (var i: usize = 0; i < count; i++) { testing.expectEqual(computeSsaDigest(&candidates.at(i).function) + @cast<u64>(*result.inlined.at(i)), *digests.at(i)) }
+  }
 }
