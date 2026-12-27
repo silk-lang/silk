@@ -1,0 +1,147 @@
+//! One session for all files of a command, whichever thread compiles them.
+//!
+//! The files of a program mostly include the same headers, and only the first one that does has much work with them. So the
+//! threads take turns at the preprocessor and at the parser of declarations, each of which has one session with its tokens,
+//! macros and memos of whole includes, and with its types and declarations. Function bodies, which take most of the time in
+//! the other files, are then compiled side by side: each thread works with copies of what they need of both sessions.
+//!
+//! Only the tables themselves are copied. What their elements own still belongs to the session (`c.lend`). It is never changed,
+//! and stays until the last thread is done.
+import c.embed { EmbedPool }
+import c.ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.parser { DeclSession }
+import c.preprocessor { PpSession }
+import c.read_ahead { AheadFiles, TURN_DECLS, TURN_TEXT }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { swap, take }
+import std.sync.atomic { AtomicBool, Ordering }
+
+/// The sessions of a command, and what its threads do while they wait for them (`c.read_ahead`).
+pub owned struct SharedSessions {
+  pub files: AheadFiles,
+  texts: Option<PpSession>,
+  decls: Option<DeclSession>,
+  // Which chunks of the preprocessor's session `decls` has read.
+  read: Vec<bool>,
+  // Whether a thread that read declarations with a copy found that one of those chunks means something else there.
+  hasMissed: AtomicBool,
+}
+
+unsafe impl Sync for SharedSessions {}
+unsafe impl Send for SharedSessions {}
+
+impl SharedSessions {
+  pub fn new(a: AllocRef) -> SharedSessions {
+    return SharedSessions {
+      .files = AheadFiles.new(a), .texts = .None, .decls = .None, .read = Vec<bool>.new(a),
+      .hasMissed = AtomicBool.new(false),
+    }
+  }
+
+  fn own(self: &Self) -> *SharedSessions { return @cast<*SharedSessions>(@cast<*const SharedSessions>(self)) }
+
+  /// The preprocessor's session, for the thread that has `TURN_TEXT`. The first one gets nothing, and makes it.
+  pub unsafe fn takeTexts(self: &Self) -> Option<PpSession> { return take<PpSession>(&mut (*self.own()).texts) }
+
+  /// Ends the turn.
+  pub unsafe fn giveTexts(self: &Self, session: PpSession) {
+    (*self.own()).texts = .Some(session)
+    self.files.give(TURN_TEXT)
+  }
+
+  /// The preprocessor's session after `count` turns, when nobody changes it any more.
+  pub unsafe fn lastTexts(self: &Self, count: usize) -> Result<*const PpSession, AllocError> {
+    try self.files.after(TURN_TEXT, count)
+    return match &self.texts { .Some(session) => .Ok(@cast<*const PpSession>(session)), .None => .Err(.OutOfMemory) }
+  }
+}
+
+/// What parsing and code generation need of the preprocessor's session, besides its names.
+pub owned struct TextView {
+  pub chunks: ChunkPool,
+  pub embeds: EmbedPool,
+}
+
+impl TextView {
+  /// For the unit that `session` has just preprocessed. The session must stay until the view is dropped.
+  pub unsafe fn of(a: AllocRef, session: &PpSession) -> Result<TextView, AllocError> {
+    return .Ok(TextView {
+      .chunks = try session.chunkPool.view(a), .embeds = try session.embedPool.view(a),
+    })
+  }
+}
+
+/// The names of the preprocessor's session, for a thread that only reads them. `known` is what it had for an earlier file.
+pub fn followNames(a: AllocRef, known: Option<IdentTable>, session: &PpSession) -> Result<IdentTable, AllocError> {
+  if let .Some(names) = known {
+    try names.follow(&session.idents)
+    return .Ok(names)
+  }
+  return session.idents.copy(a)
+}
+
+/// A thread's turn at the session for declarations. It ends as soon as the session has all that other files can use of the
+/// declarations of this one.
+pub struct DeclTurn {
+  sessions: *const SharedSessions,
+  alloc: AllocRef,
+  isOn: bool,
+}
+
+impl DeclTurn {
+  pub unsafe fn new(sessions: &SharedSessions, a: AllocRef) -> DeclTurn {
+    return { .sessions = sessions, .alloc = a, .isOn = false }
+  }
+
+  /// The session, for the thread that has `TURN_DECLS`. The first one makes it.
+  pub fn begin(self: &mut Self) -> Result<DeclSession, AllocError> {
+    self.isOn = true
+    const shared = unsafe { take<DeclSession>(&mut (*(*self.sessions).own()).decls) }
+    return match shared {
+      .Some(session) => .Ok(session),
+      .None => DeclSession.make(self.alloc, false),
+    }
+  }
+
+  /// Ends the turn at once if the session has read all headers of a file with these chunks, and leaves a copy in `session`
+  /// with which the file can be read.
+  pub fn endIfKnown(self: &mut Self, session: &mut DeclSession, chunks: &[u32], pool: &ChunkPool) -> Result<bool, AllocError> {
+    var own = unsafe { &mut *(*self.sessions).own() }
+    var isKnown = !own.hasMissed.load(Ordering.Relaxed)
+    if (!isKnown) { own.hasMissed.store(false, Ordering.Relaxed) }
+    for (var i: usize = 0; i < chunks.len; i++) {
+      const at = @cast<usize>(chunks[i])
+      if (pool.isLone(chunks[i])) { continue }
+      if (at >= own.read.len()) { try own.read.pushRepeated(false, at + 1 - own.read.len()) }
+      if (!own.read.asSlice()[at]) {
+        own.read.asMutSlice()[at] = true
+        isKnown = false
+      }
+    }
+    return isKnown ? self.end(session, true) : .Ok(false)
+  }
+
+  /// A file that was read with a copy has read `count` chunks again that the session knows.
+  pub fn noteMisses(self: &Self, count: u64) {
+    if (count > 0) { unsafe { (*self.sessions).hasMissed.store(true, Ordering.Relaxed) } }
+  }
+
+  /// Gives the session back and leaves a copy of it in `session`, with which the rest of the file can be read.
+  pub fn endWithCopy(self: &mut Self, session: &mut DeclSession) -> Result<bool, AllocError> {
+    return self.isOn ? self.end(session, false) : .Ok(false)
+  }
+
+  fn end(self: &mut Self, session: &mut DeclSession, withCache: bool) -> Result<bool, AllocError> {
+    var own = try unsafe { session.view(self.alloc, withCache) }
+    swap<DeclSession>(session, &mut own)
+    self.isOn = false
+    unsafe {
+      (*(*self.sessions).own()).decls = .Some(own)
+      (*self.sessions).files.give(TURN_DECLS)
+    }
+    return .Ok(true)
+  }
+}

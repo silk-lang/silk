@@ -69,7 +69,6 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.path as path_mod
-import std.sync.atomic { AtomicU64, AtomicUsize, Ordering }
 import std.time { unixNowNs }
 test import std.thread { sleepNs }
 test import std.testing {
@@ -221,80 +220,17 @@ pub struct PersistCounters {
   pub noopStores: u64,
 }
 
-// The tokens of one header.
-owned struct SharedFile {
-  // Which file it is: the low half of its key, or zero while nobody has taken it.
-  taken: AtomicU64,
-  ready: AtomicUsize,
-  // Set before `ready` and never after.
-  high: u64,
-  tokens: ByteBuf,
-}
-
-/// The tokens that the threads of one build have stored, for each other. No thread waits: a file is
-/// read again when its tokens are not there yet.
-pub owned struct SharedTokens {
-  slots: Vec<SharedFile>,
-}
-
-const SHARED_FILES: usize = 512
-
-impl SharedTokens {
-  pub fn new(a: AllocRef) -> Result<SharedTokens, AllocError> {
-    var slots = try Vec<SharedFile>.withCapacity(a, SHARED_FILES)
-    for (var i: usize = 0; i < SHARED_FILES; i++) {
-      try slots.push(SharedFile { .taken = AtomicU64.new(0), .ready = AtomicUsize.new(0), .high = 0, .tokens = ByteBuf.new(a) })
-    }
-    return .Ok(SharedTokens { .slots = slots })
-  }
-
-  // The place of `key`, or that of the first free one if `take` is set. `isNew` tells which.
-  fn place(self: &Self, key: Key128, take: bool, isNew: &mut bool) -> Option<usize> {
-    const name = key.low | 1
-    for (var i: usize = 0; i < 8; i++) {
-      const at = (@cast<usize>(key.high) + i) % SHARED_FILES
-      const slot = &self.slots.asSlice()[at]
-      var now = slot.taken.load(Ordering.Acquire)
-      if (now == 0 && take) {
-        match slot.taken.compareExchange(0, name, Ordering.AcqRel, Ordering.Acquire) {
-          .Ok(_) => {
-            *isNew = true
-            return .Some(at)
-          },
-          .Err(other) => { now = other },
-        }
-      }
-      if (now == name) { return .Some(at) }
-      if (now == 0) { return .None }
-    }
-    return .None
-  }
-
-  fn find<'a>(self: &'a Self, key: Key128) -> Option<&'a [u8]> {
-    var isNew = false
-    if let .Some(at) = self.place(key, false, &mut isNew) {
-      const slot = &self.slots.asSlice()[at]
-      if (slot.ready.load(Ordering.Acquire) != 0 && slot.high == key.high) { return .Some(slot.tokens.asBytes()) }
-    }
-    return .None
-  }
-
-  // Only the thread that took the place `at` may give it something, and only once.
-  unsafe fn give(self: &Self, at: usize, key: Key128, tokens: ByteBuf) {
-    const slot = &self.slots.asSlice()[at]
-    var mine = &mut *@cast<*SharedFile>(@cast<*const SharedFile>(slot))
-    mine.high = key.high
-    mine.tokens = tokens
-    slot.ready.store(1, Ordering.Release)
-  }
-}
-
 /// Persistent 4-layer + no-op cache backed by `c.disk_cache.DiskCache` (mapped read-only segments).
 pub owned struct PersistCache {
   _alloc: AllocRef,
   disk: Option<DiskCache>,
   // The state of source files before they were read, for the record of the whole build.
   sources: UnitInputStats,
+  // The state of directories that units looked for files in. What is recorded is then no newer than a
+  // search, and a file that appears later always makes a difference.
+  folders: UnitInputStats,
+  // What the build has written, and with that changed directories.
+  written: Vec<ByteBuf>,
   // The objects that the link has read, and what `fileHash` says of each.
   objectPaths: Vec<ByteBuf>,
   objectHashes: Vec<ContentHash>,
@@ -305,8 +241,6 @@ pub owned struct PersistCache {
   /// Under which key the unit that is compiled now is kept, or zero.
   pub unitKey: Key128,
   pub counters: PersistCounters,
-  // What the threads of this build share.
-  shared: Option<*const SharedTokens>,
 }
 
 // =================================================================================================
@@ -1804,14 +1738,37 @@ fn fileHash(a: AllocRef, path: &[u8]) -> Result<Option<ContentHash>, AllocError>
   return .Ok(.Some(ContentHash.of(bytes.asBytes())))
 }
 
-fn pushWatchList(enc: &mut ByteBuf, batch: &mut UnitInputStats, paths: &[ByteBuf], began: u64) -> Result<bool, AllocError> {
+fn hasDirPrefix(path: &[u8], dir: &[u8]) -> bool {
+  return path.len > dir.len + 1 && path[dir.len] == 47 && sameBytes(path[0..dir.len], dir)
+}
+
+// Whether one of `outputs` is below `dir`. Writing it may have changed the directory.
+fn holdsOutput(outputs: &[ByteBuf], dir: &[u8]) -> bool {
+  for (var i: usize = 0; i < outputs.len; i++) { if (hasDirPrefix(outputs[i].asBytes(), dir)) { return true } }
+  return false
+}
+
+// What `folders` has for `dir`, if that is what to record once the `outputs` are written.
+fn knownFolder(folders: &UnitInputStats, outputs: &[ByteBuf], dir: &[u8]) -> Option<StatBatchEntry> {
+  return holdsOutput(outputs, dir) ? .None : folders.find(dir)
+}
+
+fn pushWatchList(
+  enc: &mut ByteBuf,
+  batch: &mut UnitInputStats,
+  folders: &UnitInputStats,
+  paths: &[ByteBuf],
+  outputs: &[ByteBuf],
+  began: u64,
+) -> Result<bool, AllocError> {
   _ = try pushU32(enc, nonEmptyCount(paths))
   var i: usize = 0
   while (i < paths.len) {
     const path = paths[i].asBytes()
     if (path.len > 0) {
       _ = try pushBytes(enc, path)
-      _ = try pushStatEntry(enc, recordable(try batch.stat(path), began))
+      const state = match knownFolder(folders, outputs, path) { .Some(found) => found, .None => try batch.stat(path) }
+      _ = try pushStatEntry(enc, recordable(state, began))
     }
     i = i + 1
   }
@@ -1819,10 +1776,6 @@ fn pushWatchList(enc: &mut ByteBuf, batch: &mut UnitInputStats, paths: &[ByteBuf
 }
 
 const NO_DIR: u16 = 0xFFFF
-
-fn hasDirPrefix(path: &[u8], dir: &[u8]) -> bool {
-  return path.len > dir.len + 1 && path[dir.len] == 47 && sameBytes(path[0..dir.len], dir)
-}
 
 /// The directory that the name `path` is in.
 pub fn folderOf(path: &[u8]) -> &[u8] {
@@ -1848,11 +1801,13 @@ fn hasAppeared(a: AllocRef, inputs: &UnitInputs, dir: &[u8], now: StatBatchEntry
 
 // `batch` gets the state of everything but directories. The unit was made after `opened`. Returns whether
 // it would be another one now: the next build then looks again for the files that this one did not find.
+// `folders` looks at files whose state is not known.
 fn pushInputs(
   enc: &mut ByteBuf,
   a: AllocRef,
   inputs: &UnitInputs,
   batch: &mut UnitInputStats,
+  folders: &mut UnitInputStats,
   opened: u64,
 ) -> Result<bool, AllocError> {
   var outdated = false
@@ -1865,7 +1820,7 @@ fn pushInputs(
     try pushBytes(enc, file.path.asBytes())
     var stat = match file.stat {
       .Some(known) => known,
-      .None => try batch.batch.stat(file.path.asStr()),
+      .None => try folders.stat(file.path.asBytes()),
     }
     if (try hasAppeared(a, inputs, file.path.asBytes(), stat, opened)) {
       outdated = true
@@ -2053,17 +2008,18 @@ impl UnitInputStats {
 
   fn stat(self: &mut Self, path: &[u8]) -> Result<StatBatchEntry, AllocError> {
     if (self.limit == 0) { return self.batch.stat(path) }
-    var hash = InternIndex.hashBytes(0, path)
-    var i = self.index.first(hash)
-    while (i != NO_ENTRY) {
-      if (sameBytes(self.paths.asSlice()[i].asBytes(), path)) {
-        return .Ok(self.entries.asSlice()[i])
-      }
-      i = self.index.after(i)
-    }
+    if let .Some(known) = self.find(path) { return .Ok(known) }
     var value = try self.batch.stat(path)
-    try self.add(hash, path, value)
+    try self.add(InternIndex.hashBytes(0, path), path, value)
     return .Ok(value)
+  }
+
+  // The state of `path` if it is known.
+  fn find(self: &Self, path: &[u8]) -> Option<StatBatchEntry> {
+    for (var i = self.index.first(InternIndex.hashBytes(0, path)); i != NO_ENTRY; i = self.index.after(i)) {
+      if (sameBytes(self.paths.asSlice()[i].asBytes(), path)) { return .Some(self.entries.asSlice()[i]) }
+    }
+    return .None
   }
 
   fn add(self: &mut Self, hash: u64, path: &[u8], value: StatBatchEntry) -> Result<bool, AllocError> {
@@ -2088,7 +2044,8 @@ impl UnitInputStats {
   }
 
   // Whether a file that a unit did not find is there now, in a directory that changed after `opened`.
-  fn hasAppeared(self: &Self, opened: u64) -> Result<bool, AllocError> {
+  // The record has what `knownFolder` gives, so a change to the directory after that shows in it.
+  fn hasAppeared(self: &Self, folders: &UnitInputStats, outputs: &[ByteBuf], opened: u64) -> Result<bool, AllocError> {
     var batch = StatBatch.new(self.alloc)
     var dirs = Vec<usize>.new(self.alloc)
     var lengths = Vec<usize>.new(self.alloc)
@@ -2102,7 +2059,7 @@ impl UnitInputStats {
       var at: usize = 0
       while (at < dirs.len() && (lengths.asSlice()[at] != end || !sameBytes(paths[dirs.asSlice()[at]].asBytes()[0..end], path[0..end]))) { at++ }
       if (at == dirs.len()) {
-        const now = try batch.stat(folderOf(path))
+        const now = match knownFolder(folders, outputs, folderOf(path)) { .Some(known) => known, .None => try batch.stat(folderOf(path)) }
         const time = @cast<u64>(now.ctimeSec) * 1000000000 + @cast<u64>(now.ctimeNsec)
         try dirs.push(i)
         try lengths.push(end)
@@ -2121,13 +2078,14 @@ impl PersistCache {
       ._alloc = a,
       .disk = Option<DiskCache>.None,
       .sources = UnitInputStats.new(a, true),
+      .folders = UnitInputStats.new(a, true),
+      .written = Vec<ByteBuf>.new(a),
       .objectPaths = Vec<ByteBuf>.new(a),
       .objectHashes = Vec<ContentHash>.new(a),
       .opened = unixNowNs(),
       .isOutdated = false,
       .unitKey = Key128 { .high = 0, .low = 0 },
       .counters = emptyCounters(),
-      .shared = .None,
     }
   }
 
@@ -2137,10 +2095,9 @@ impl PersistCache {
   }
 
   /// Requires the committed index owner to remain alive and unpublished
-  /// until the worker has transferred its staged records and dropped, and `shared` to outlive it.
-  pub unsafe fn worker(a: AllocRef, source: Option<CommittedIndex>, shared: &SharedTokens) -> PersistCache {
+  /// until the worker has transferred its staged records and dropped.
+  pub unsafe fn worker(a: AllocRef, source: Option<CommittedIndex>) -> PersistCache {
     var cache = PersistCache.disabled(a)
-    cache.shared = .Some(@cast<*const SharedTokens>(shared))
     if let .Some(index) = source {
       cache.disk = .Some(DiskCache.worker(a, index))
     }
@@ -2197,13 +2154,14 @@ impl PersistCache {
         ._alloc = a,
         .disk = Option<DiskCache>.Some(value),
         .sources = UnitInputStats.new(a, true),
+        .folders = UnitInputStats.new(a, true),
+        .written = Vec<ByteBuf>.new(a),
         .objectPaths = Vec<ByteBuf>.new(a),
         .objectHashes = Vec<ContentHash>.new(a),
         .opened = unixNowNs(),
         .isOutdated = false,
         .unitKey = Key128 { .high = 0, .low = 0 },
         .counters = emptyCounters(),
-        .shared = .None,
       }),
       .Err(err) => match err {
         DiskCacheFailure.Cache(_) => .Ok(PersistCache.disabled(a)),
@@ -2275,8 +2233,8 @@ impl PersistCache {
     }
   }
 
-  /// Publish together so the parent can eliminate duplicate worker payloads.
-  pub fn mergeWorkers(self: &mut Self, runs: &[StagedDiskRecords]) -> Result<bool, AllocError> {
+  /// Takes over what workers staged. Their memory has to last as long as this cache.
+  pub fn mergeWorkers(self: &mut Self, runs: &mut [StagedDiskRecords]) -> Result<bool, AllocError> {
     if let .Some(disk) = &mut self.disk {
       if let .Err(err) = disk.mergeWorkers(runs) {
         if let .Alloc(oom) = err { return .Err(oom) }
@@ -2345,12 +2303,6 @@ impl PersistCache {
       },
       .None => Option<TokenFile>.None,
     }
-    if (Type.isVariant(&decoded, .None)) {
-      if let .Some(shared) = self.shared {
-        const tokens = unsafe { (&*shared).find(key) }
-        if let .Some(found) = tokens { decoded = try decodeTokenFile(a, found, rawBytes, contentHash, dialect, idents) }
-      }
-    }
     var hit = false
     match &decoded {
       .Some(_) => { hit = true },
@@ -2403,13 +2355,6 @@ impl PersistCache {
   ) -> Result<bool, AllocError> {
     if (!self.isEnabled()) { return .Ok(true) }
     const key = makeL1Key(tf.contentHash, tf.dialect)
-    var isNew = false
-    var place = Option<usize>.None
-    if let .Some(shared) = self.shared {
-      place = unsafe { (&*shared).place(key, true, &mut isNew) }
-      // Another thread stores it.
-      if (!isNew && Type.isVariant(&place, .Some)) { return .Ok(true) }
-    }
     var encoded = try encodeTokenFile(self._alloc, tf, rawBytes, idents)
     var stored = false
     match &mut self.disk {
@@ -2428,9 +2373,6 @@ impl PersistCache {
     }
     if (stored) {
       self.counters.l1Stores = self.counters.l1Stores + 1
-    }
-    if let .Some(at) = place {
-      if let .Some(shared) = self.shared { unsafe { (&*shared).give(at, key, encoded) } }
     }
     return .Ok(true)
   }
@@ -2782,9 +2724,12 @@ impl PersistCache {
     var batch = StatBatch.new(a)
     var enc = ByteBuf.new(a)
     _ = try pushU32(&mut enc, MAGIC_NOOP)
-    _ = try pushWatchList(&mut enc, &mut self.sources, watchedPaths, self.opened)
-    const appeared = try self.sources.hasAppeared(self.opened)
+    for (var o: usize = 0; o < outputPaths.len; o++) { try self.noteOutput(outputPaths[o].asBytes()) }
+    _ = try pushWatchList(&mut enc, &mut self.sources, &self.folders, watchedPaths, self.written.asSlice(), self.opened)
+    const appeared = try self.sources.hasAppeared(&self.folders, self.written.asSlice(), self.opened)
     self.sources = UnitInputStats.new(a, true)
+    self.folders = UnitInputStats.new(a, true)
+    self.written.clear()
     if (appeared) { return .Ok(true) }
     var hashed: usize = 0
     for (var o: usize = 0; o < objects.len; o++) { hashed += objects[o].byContent ? 1usize : 0usize }
@@ -2931,6 +2876,16 @@ impl PersistCache {
     return self.watchAbsent(inputs)
   }
 
+  /// Tells the state of a directory from before anything looked for a file in it.
+  pub fn noteFolder(self: &mut Self, path: &[u8], stat: StatBatchEntry) -> Result<bool, AllocError> {
+    return self.folders.remember(path, stat)
+  }
+
+  /// Tells of a file that this build has written. [`PersistCache.recordNoOpBuild`] gets most of them.
+  pub fn noteOutput(self: &mut Self, path: &[u8]) -> Result<bool, AllocError> {
+    return self.written.push(try ByteBuf.fromSlice(self._alloc, path))
+  }
+
   fn watchAbsent(self: &mut Self, inputs: &UnitInputs) -> Result<bool, AllocError> {
     const missing: StatBatchEntry = {
       .exists = false, .isDir = false, .isFile = false, .size = 0, .mtimeSec = 0, .mtimeNsec = 0, .ctimeSec = 0, .ctimeNsec = 0
@@ -2973,7 +2928,7 @@ impl PersistCache {
     _ = try pushU32(&mut enc, MAGIC_FRAG)
     // In front, for `keptRecord`.
     _ = try pushBytes(&mut enc, linkRecord)
-    if (try pushInputs(&mut enc, a, inputs, &mut self.sources, self.opened)) { self.isOutdated = true }
+    if (try pushInputs(&mut enc, a, inputs, &mut self.sources, &mut self.folders, self.opened)) { self.isOutdated = true }
     try self.watchAbsent(inputs)
     _ = try pushBytes(&mut enc, encodedA64)
     _ = try pushBytes(&mut enc, encodedX86)
@@ -2997,7 +2952,7 @@ impl PersistCache {
     var stored = false
     match &mut self.disk {
       .Some(disk) => {
-        match disk.put(fragKey, enc.asBytes()) {
+        match disk.putOwned(fragKey, enc) {
           .Ok(_) => { stored = true },
           .Err(err) => {
             match err {
@@ -3488,6 +3443,39 @@ test "c.persist_cache a header that appears during a build is found by the next 
   }
 }
 
+test "c.persist_cache a known directory is recorded as it was before the search, but for what the build writes there" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var cacheDir = expectOk(td.join("cache"))
+  var first = expectOk(td.join("first"))
+  var header = expectOk(path_mod.join(a, first.asStr(), "h.h"))
+  var output = expectOk(path_mod.join(a, first.asStr(), "out.o"))
+  _ = expectOk<bool, FsError>(fs.mkdirAll(a, first.asStr()))
+  const buildKey = Key128.hash("build")
+  var watched = Vec<ByteBuf>.new(a)
+  _ = expectOk(watched.push(expectOk(ByteBuf.fromSlice(a, first.asBytes()))))
+  var outputs = Vec<ByteBuf>.new(a)
+  _ = expectOk(outputs.push(expectOk(ByteBuf.fromSlice(a, output.asBytes()))))
+  var none: &[ByteBuf] = {}
+  var noObjects: &[LinkedObject] = {}
+  // A header appears after the search, then nothing changes, then the build writes its output there.
+  for (var step: usize = 0; step < 3; step++) {
+    // A directory that changed a moment ago would not be trusted.
+    sleepNs(CLOCK_TICK_NS)
+    var pc = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+    var batch = StatBatch.new(a)
+    _ = expectOk(pc.noteFolder(first.asBytes(), expectOk(batch.stat(first.asBytes()))))
+    if (step == 0) { _ = expectOk<bool, FsError>(fs.writeFile(a, header.asStr(), "int h;\n")) }
+    if (step == 2) { _ = expectOk<bool, FsError>(fs.writeFile(a, output.asStr(), "object")) }
+    const written = outputs.asSlice()[..step / 2]
+    _ = expectOk(pc.recordNoOpBuild(buildKey, false, watched.asSlice(), noObjects, written, none, ""))
+    _ = expectOk(pc.flush())
+    var next = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+    const hit = expectOk(next.tryNoOpHit(buildKey, true))
+    expectTrue(Type.isVariant(&hit, .Some) == (step != 0))
+  }
+}
+
 test "c.persist_cache a file that changes after its unit is taken from the cache is compiled by the next build" {
   var a = testAlloc()
   var td = expectOk(tempDir())
@@ -3529,23 +3517,4 @@ test "c.persist_cache an input that changed just before the build gets a stamp t
   expectTrue(sameStatEntry(live, recordable(live, changed + CLOCK_TICK_NS)))
   const gone = expectOk(batch.stat(expectOk(td.join("none.c")).asBytes()))
   expectTrue(sameStatEntry(gone, recordable(gone, 0)))
-}
-
-test "c.persist_cache threads find shared tokens once they are complete, and a place has one owner" {
-  var a = testAlloc()
-  const shared = expectOk(SharedTokens.new(a))
-  const key: Key128 = { .high = 5, .low = 8 }
-  const other: Key128 = { .high = 5, .low = 32 }
-  var isNew = false
-  const at = shared.place(key, true, &mut isNew)
-  expectTrue(isNew && Type.isVariant(&at, .Some))
-  expectNone<&[u8]>(shared.find(key))
-  isNew = false
-  _ = shared.place(key, true, &mut isNew)
-  expectFalse(isNew)
-  if let .Some(mine) = at { unsafe { shared.give(mine, key, expectOk(ByteBuf.fromStr(a, "tokens"))) } }
-  if let .Some(found) = shared.find(key) { expectEqual(found.len, 6usize) } else { expectTrue(false) }
-  expectNone<&[u8]>(shared.find(other))
-  _ = shared.place(other, true, &mut isNew)
-  expectTrue(isNew)
 }

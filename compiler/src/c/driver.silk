@@ -42,6 +42,7 @@ import c.diag {
   WarningPolicy,
 }
 import c.disk_cache { CommittedIndex, Key128, RetentionPolicy, StagedDiskRecords }
+import c.ident { IdentTable }
 import c.include_memo as Memo
 import c.llvm_codegen as LLVM
 import c.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions, ModuleRole }
@@ -61,7 +62,7 @@ import c.options {
   MacroArg,
 }
 import c.parser as Parser
-import c.parser { DeclSession, ParseUnitResult, ParserDiag }
+import c.parser { DeclSession, Listener, ParseUnitResult, ParserDiag }
 import c.persist_cache {
   CachedUnitFragment,
   INPUT_DEPENDENCY,
@@ -70,7 +71,6 @@ import c.persist_cache {
   INPUT_SYSTEM,
   LeafMode,
   PersistCache,
-  SharedTokens,
   UnitInput,
   UnitInputStats,
   UnitInputs,
@@ -82,8 +82,9 @@ import c.pragma_state { visibilityTag }
 import c.predefs as Predefs
 import c.predefs { FeatureOverrideTable, PpFeatureFlags, PpMode }
 import c.preprocessor as PP
-import c.preprocessor { LoadedFile, PpSession, PreprocessedUnit, SearchPaths }
+import c.preprocessor { AheadReader, LoadedFile, PpSession, PreprocessedUnit, SearchPaths }
 import c.project_session as ProjectSession
+import c.read_ahead { AheadFiles, TURN_DECLS, TURN_TEXT, Wanted }
 import c.replay_script as Replay
 import c.replay_script {
   EditKind,
@@ -97,6 +98,7 @@ import c.replay_script {
   StepRecord,
 }
 import c.session_image { Image as SessionImage }
+import c.session_share { DeclTurn, SharedSessions, TextView, followNames }
 import c.standard { LanguageMode }
 import c.symbol_marks { yieldRuntime }
 import c.target_link as TL
@@ -109,7 +111,7 @@ import driver.host_rename { publishExecutable }
 import driver.crew { Crew, Hand, Launch }
 import driver.spare_cores { threadsFor }
 import driver.worker_group { WorkerContext }
-import driver.worker_stack { PARSER_STACK_BYTES }
+import driver.worker_stack { PARSER_STACK_BYTES, warmStack }
 import driver.write_in_place { rewriteFile }
 import driver.codegen_cache as codegen_cache
 import driver.native_link_input as NLI
@@ -129,7 +131,7 @@ import std.sync.arc { Arc }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.mem.ops { Ordering as SortOrder }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { replace, swap, take }
 import std.os.fs { FsError }
 import std.path as path_mod
 import std.proc { Command }
@@ -3278,36 +3280,43 @@ fn writeCompileDepfile(
 }
 
 // Keeps where the tokens of a unit's own files are, for `unit_refit`.
-fn storePlaces(a: AllocRef, inputs: &UnitInputs, session: &mut PpSession) -> Result<bool, AllocError> {
+fn storePlaces(
+  a: AllocRef,
+  inputs: &UnitInputs,
+  session: &PpSession,
+  persist: &mut PersistCache,
+) -> Result<bool, AllocError> {
   const files = inputs.files.asSlice()
   for (var i: usize = 0; i < files.len; i++) {
     const file = &files[i]
     if ((file.flags & INPUT_SOURCE) == 0 || (file.flags & INPUT_SYSTEM) != 0) { continue }
-    if (session.sources.persist.hasTokenPlaces(file.hash, file.dialect)) { continue }
+    if (persist.hasTokenPlaces(file.hash, file.dialect)) { continue }
     if let .Some(at) = try session.sources.find(file.path.asBytes()) {
       const tokens = &session.tokenFiles.files.asSlice()[session.sources.files.asSlice()[at].tokenFileIdx]
       if (tokens.dropped) { continue }
       var places = try tokenPlaces(a, tokens)
-      try session.sources.persist.storeTokenPlaces(file.hash, file.dialect, &places)
+      try persist.storeTokenPlaces(file.hash, file.dialect, &places)
     }
   }
   return .Ok(true)
 }
 
-// Everything `unit` was made from. `lineSites` is `OptOutputs.lineSites`.
+// Everything a unit was made from, of which the preprocessor has seen `deps` and `probed`. `lineSites` is
+// `OptOutputs.lineSites`.
 fn collectUnitInputs(
   a: AllocRef,
   inputPath: &[u8],
-  unit: &PreprocessedUnit,
+  deps: &[DepEntry],
+  probed: &[u32],
   forcedSlice: &[ByteBuf],
   searchDirs: &[ByteBuf],
-  session: &mut PpSession,
+  session: &PpSession,
+  persist: &mut PersistCache,
   lineSites: &[u32],
 ) -> Result<UnitInputs, AllocError> {
   const sources = &session.sources
   var names = CU.LocalNames.new(a)
   try names.add(a, inputPath)
-  var deps = unit.dependencies.asSlice()
   var isSystem = Vec<bool>.new(a)
   // The files of the session that the first names are known to be, one behind.
   var numbers = Vec<u32>.new(a)
@@ -3324,9 +3333,7 @@ fn collectUnitInputs(
   for (var i: usize = 0; i < searchDirs.len; i++) { try names.add(a, searchDirs[i].asBytes()) }
   var out = UnitInputs.new(a)
   var known = sources.files.asSlice()
-  for (var i: usize = 0; i < unit.probed.len(); i++) {
-    try names.add(a, known[@cast<usize>(unit.probed.asSlice()[i])].path.asBytes())
-  }
+  for (var i: usize = 0; i < probed.len; i++) { try names.add(a, known[@cast<usize>(probed[i])].path.asBytes()) }
   // A session of many units has looked for much more than this one has. This one can only have looked
   // for what is called like a file that it found, or like none.
   var called = CU.LocalNames.new(a)
@@ -3335,7 +3342,7 @@ fn collectUnitInputs(
   for (var i: usize = 0; i < sources.unresolved.len(); i++) { try called.add(a, sources.unresolved.asSlice()[i].asBytes()) }
   var lastDir: &[u8] = {}
   for (var i: usize = 0; i < known.len; i++) {
-    if (known[i].exists || known[i].stale || !called.has(baseName(known[i].path.asBytes()))) { continue }
+    if (known[i].exists || !sources.isCurrent(i) || !called.has(baseName(known[i].path.asBytes()))) { continue }
     try out.absent.push(try ByteBuf.fromSlice(a, known[i].path.asBytes()))
     // A quoted name is first looked for beside the file that includes it.
     const dir = dirName(known[i].path.asBytes())
@@ -3363,7 +3370,7 @@ fn collectUnitInputs(
       input.flags = isSystem.asSlice()[i - 1] ? INPUT_DEPENDENCY | INPUT_SYSTEM : INPUT_DEPENDENCY
     }
     var at = i > 0 && i <= numbers.len() ? @cast<usize>(numbers.asSlice()[i - 1]) : known.len
-    if (at >= known.len || known[at].stale) {
+    if (at >= known.len || !sources.isCurrent(at)) {
       at = match try sources.find(input.path.asBytes()) { .Some(place) => place, .None => known.len }
     }
     if (at < known.len) {
@@ -3385,8 +3392,26 @@ fn collectUnitInputs(
     try out.sites.push(@cast<u8>(site))
     try out.sites.push(@cast<u8>(site >> 8))
   }
-  try storePlaces(a, &out, session)
+  try storePlaces(a, &out, session, persist)
   return .Ok(out)
+}
+
+// The same for a unit that `session` has preprocessed.
+fn inputsOf(
+  a: AllocRef,
+  inputPath: &[u8],
+  unit: &PreprocessedUnit,
+  forcedSlice: &[ByteBuf],
+  searchDirs: &[ByteBuf],
+  session: &mut PpSession,
+  lineSites: &[u32],
+) -> Result<UnitInputs, AllocError> {
+  var persist = PersistCache.disabled(a)
+  swap<PersistCache>(&mut session.sources.persist, &mut persist)
+  const inputs = collectUnitInputs(a, inputPath, unit.dependencies.asSlice(), unit.probed.asSlice(), forcedSlice, searchDirs,
+    session, &mut persist, lineSites)
+  swap<PersistCache>(&mut session.sources.persist, &mut persist)
+  return inputs
 }
 
 fn isX8664Target(tid: TargetId) -> bool {
@@ -3555,7 +3580,7 @@ owned struct CWorkerQueue {
   // How many more threads may start to help.
   spare: AtomicUsize,
   sync: SyncAllocRef,
-  tokens: SharedTokens,
+  sessions: SharedSessions,
 }
 
 owned struct CWorkerBatchSpec {
@@ -3573,6 +3598,7 @@ owned struct CWorkerBatchSpec {
   x86Features: u64,
   wasmSimd: bool,
   mayWait: bool,
+  keepsWaiting: bool,
   features: PpFeatureFlags,
   modeHash: ContentHash,
   usePersist: bool,
@@ -3586,6 +3612,7 @@ unsafe impl Send for CWorkerBatchSpec {}
 owned struct CWorkerUnitResult {
   leafMode: LeafMode,
   linkRecord: ByteBuf,
+  waiting: Vec<CU.KeptFunction>,
   index: usize,
   ok: bool,
   isTimeDependent: bool,
@@ -3626,6 +3653,52 @@ fn startHelper(at: *const void) -> Option<Hand> {
   }
 }
 
+fn endDeclTurn(turn: *void, session: &mut DeclSession) -> Result<bool, AllocError> {
+  return unsafe { (*@cast<*DeclTurn>(turn)).endWithCopy(session) }
+}
+
+// What `collectUnitInputs` needs of a unit that is compiled.
+owned struct SeenUnit {
+  // Where the unit is among the results.
+  at: usize,
+  path: ByteBuf,
+  dependencies: Vec<DepEntry>,
+  probed: Vec<u32>,
+  lineSites: Vec<u32>,
+}
+
+impl SeenUnit {
+  fn of(
+    a: AllocRef,
+    at: usize,
+    path: &[u8],
+    unit: &mut PreprocessedUnit,
+    lineSites: Vec<u32>,
+  ) -> Result<SeenUnit, AllocError> {
+    return .Ok(SeenUnit {
+      .at = at, .path = try ByteBuf.fromSlice(a, path), .lineSites = lineSites,
+      .dependencies = replace<Vec<DepEntry>>(&mut unit.dependencies, Vec<DepEntry>.new(a)),
+      .probed = replace<Vec<u32>>(&mut unit.probed, Vec<u32>.new(a)),
+    })
+  }
+}
+
+// Waits for a turn at one of the sessions, and reads files for the others meanwhile.
+fn waitForTurn(
+  sessions: &SharedSessions,
+  turn: usize,
+  reader: &mut AheadReader,
+  paths: &SearchPaths,
+  persist: &mut PersistCache,
+) -> Result<bool, AllocError> {
+  while (true) {
+    match try sessions.files.next(turn) {
+      .Turn => { return .Ok(true) },
+      .Read(wanted) => { _ = try reader.read(&sessions.files, paths, &wanted, persist) },
+    }
+  }
+}
+
 fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerResultBatch, AllocError> {
   var target = CTarget.forTarget(SemTarget.forId(spec.targetId))
   target.plainCharSigned = spec.charSigned
@@ -3637,6 +3710,7 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
   unitCfg.x86Features = spec.x86Features
   unitCfg.wasmSimd = spec.wasmSimd
   unitCfg.mayWait = spec.mayWait
+  unitCfg.keepsWaiting = spec.keepsWaiting
   {
     const shared = spec.queue.get()
     unitCfg.team = .Some(CU.Team {
@@ -3644,22 +3718,23 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
     })
   }
 
-  var session = try PpSession.makeWithMode(wa, ppMode, false)
-  session.chunkPool.runsOnce = true
   // The coordinator joins every worker before merging any records,
   // flushing the cache or dropping the committed index.
-  var workerPersist = unsafe { PersistCache.worker(wa, spec.committed, &spec.queue.get().tokens) }
-  _ = replace<PersistCache>(&mut session.sources.persist, workerPersist)
-  var declSession = try DeclSession.make(wa, false)
-  declSession.features = spec.features
+  var persist = unsafe { PersistCache.worker(wa, spec.committed) }
   var bodyCache = try BodyCacheStore.make(wa, false)
 
-  bodyCache.discardTemplates = !session.sources.persist.isEnabled() || unitCfg.enableInline
+  bodyCache.discardTemplates = !persist.isEnabled() || unitCfg.enableInline
   var queue = spec.queue.get()
   var tasks = queue.tasks.asSlice()
   var forcedSlice = queue.forcedIncludes.asSlice()
   var predefsSlice = queue.predefs.asBytes()
   var out = Vec<CWorkerUnitResult>.new(wa)
+  // Whose inputs are still to be collected.
+  var seen = Vec<SeenUnit>.new(wa)
+  const sessions = &queue.sessions
+  var turn = unsafe { DeclTurn.new(sessions, wa) }
+  var names = Option<IdentTable>.None
+  var reader = try AheadReader.new(wa, ppMode.dialect)
   while (true) {
     var ti = out.len() == 0 ? spec.first : queue.next.fetchAdd(1, Ordering.Relaxed)
     if (ti >= tasks.len) { break }
@@ -3668,13 +3743,24 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
     var unitErr = ByteBuf.new(wa)
     var unitHasErrors = false
 
-    var unit = try PP.preprocessUnitWithIncludes(
-      &mut session,
-      &queue.paths,
-      predefsSlice,
-      forcedSlice,
-      inputPath
-    )
+    try waitForTurn(sessions, TURN_TEXT, &mut reader, &queue.paths, &mut persist)
+    var shared = match unsafe { sessions.takeTexts() } {
+      .Some(known) => known,
+      .None => {
+        var first = try PpSession.makeWithMode(wa, ppMode, false)
+        first.chunkPool.runsOnce = true
+        first.sources.ahead = .Some(@cast<*const AheadFiles>(&sessions.files))
+        first
+      },
+    }
+    // The thread that reads a file also stores its tokens.
+    swap<PersistCache>(&mut shared.sources.persist, &mut persist)
+    var unit = try PP.preprocessUnitWithIncludes(&mut shared, &queue.paths, predefsSlice, forcedSlice, inputPath)
+    swap<PersistCache>(&mut shared.sources.persist, &mut persist)
+    // The session stays in the queue until all threads are done.
+    var view = try unsafe { TextView.of(wa, &shared) }
+    const idents = try followNames(wa, take<IdentTable>(&mut names), &shared)
+    unsafe { sessions.giveTexts(shared) }
     var unitDeps = Vec<DepEntry>.new(wa)
     if (spec.wantDeps) {
       try appendDepEntries(wa, &mut unitDeps, unit.dependencies.asSlice())
@@ -3685,7 +3771,12 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
     }
 
     var dummyP = Vec<ResolvedDiagnostic>.new(wa)
-    session.sources.persist.unitKey = tasks[ti].key
+    persist.unitKey = tasks[ti].key
+    try waitForTurn(sessions, TURN_DECLS, &mut reader, &queue.paths, &mut persist)
+    var decls = try turn.begin()
+    decls.features = spec.features
+    const isAlone = try turn.endIfKnown(&mut decls, unit.chunks.asSlice(), &view.chunks)
+    if (!isAlone) { decls.listener = .Some(Listener { .context = @cast<*void>(&mut turn), .run = &endDeclTurn }) }
     var compiled = try CU.compileUnitWithPersist(
       wa,
       &unit,
@@ -3694,15 +3785,18 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
       spec.hosted,
       &unitCfg,
       spec.modeHash,
-      &mut declSession,
+      &mut decls,
       &mut bodyCache,
-      &mut session.sources.persist,
-      &session.chunkPool,
-      &session.embedPool,
-      &session.idents,
+      &mut persist,
+      &view.chunks,
+      &view.embeds,
+      &idents,
       &queue.policy,
       &mut dummyP
     )
+    names = .Some(idents)
+    _ = try turn.endWithCopy(&mut decls)
+    if (isAlone) { turn.noteMisses(compiled.declChunksRun) }
     if (try formatResolvedDiagnostics(wa, &mut unitErr, compiled.diagnostics.asSlice())) {
       unitHasErrors = true
     }
@@ -3716,6 +3810,7 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
       try out.push(CWorkerUnitResult {
         .leafMode = leafMode,
         .linkRecord = ByteBuf.new(wa),
+        .waiting = Vec<CU.KeptFunction>.new(wa),
         .index = uIdx,
         .ok = false,
         .isTimeDependent = unit.isTimeDependent,
@@ -3775,6 +3870,7 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
         try out.push(CWorkerUnitResult {
           .leafMode = leafMode,
           .linkRecord = ByteBuf.new(wa),
+          .waiting = Vec<CU.KeptFunction>.new(wa),
           .index = uIdx,
           .ok = false,
           .isTimeDependent = unit.isTimeDependent,
@@ -3789,14 +3885,13 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
           .errOut = unitErr,
         })
       } else {
-        var noSites: &[u32] = {}
-        var watched = (spec.usePersist && !unit.isTimeDependent)
-        ? try collectUnitInputs(wa, inputPath, &unit, forcedSlice, queue.paths.dirs.asSlice(), &mut session,
-          noSites)
-        : UnitInputs.new(wa)
+        if (spec.usePersist && !unit.isTimeDependent) {
+          try seen.push(try SeenUnit.of(wa, out.len(), inputPath, &mut unit, Vec<u32>.new(wa)))
+        }
         try out.push(CWorkerUnitResult {
           .leafMode = leafMode,
           .linkRecord = ByteBuf.new(wa),
+          .waiting = Vec<CU.KeptFunction>.new(wa),
           .index = uIdx,
           .ok = true,
           .isTimeDependent = unit.isTimeDependent,
@@ -3806,7 +3901,7 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
           .encodedLlvm = encLlvm,
           .llvmFiles = llvmFilesOut,
           .localSymbols = Vec<ByteBuf>.new(wa),
-          .inputs = watched,
+          .inputs = UnitInputs.new(wa),
           .deps = unitDeps,
           .errOut = unitErr,
         })
@@ -3818,14 +3913,15 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
       var encX86 = (spec.targetId == TargetId.X8664UnknownLinuxGnu)
       ? try compiled.x86Fragment.encode()
       : ByteBuf.new(wa)
-      var watched = (spec.usePersist && !unit.isTimeDependent)
-      ? try collectUnitInputs(wa, inputPath, &unit, forcedSlice, queue.paths.dirs.asSlice(), &mut session,
-        compiled.opt.lineSites.asSlice())
-      : UnitInputs.new(wa)
+      if (spec.usePersist && !unit.isTimeDependent) {
+        const sites = replace<Vec<u32>>(&mut compiled.opt.lineSites, Vec<u32>.new(wa))
+        try seen.push(try SeenUnit.of(wa, out.len(), inputPath, &mut unit, sites))
+      }
       var locSymsOut = replace<Vec<ByteBuf>>(&mut compiled.localSymbols, Vec<ByteBuf>.new(wa))
       try out.push(CWorkerUnitResult {
         .leafMode = leafMode,
         .linkRecord = replace<ByteBuf>(&mut compiled.opt.linkRecord, ByteBuf.new(wa)),
+        .waiting = replace(&mut compiled.opt.waiting, Vec<CU.KeptFunction>.new(wa)),
         .index = uIdx,
         .ok = true,
         .isTimeDependent = unit.isTimeDependent,
@@ -3835,15 +3931,25 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
         .encodedLlvm = ByteBuf.new(wa),
         .llvmFiles = Vec<ByteBuf>.new(wa),
         .localSymbols = locSymsOut,
-        .inputs = watched,
+        .inputs = UnitInputs.new(wa),
         .deps = unitDeps,
         .errOut = unitErr,
       })
     }
   }
+  if (!seen.isEmpty()) {
+    // The session has all that is asked for as soon as no file is preprocessed any more.
+    const last = try unsafe { sessions.lastTexts(tasks.len) }
+    for (var i: usize = 0; i < seen.len(); i++) {
+      const one = seen.at(i)
+      var inputs = try collectUnitInputs(wa, one.path.asBytes(), one.dependencies.asSlice(), one.probed.asSlice(), forcedSlice,
+        queue.paths.dirs.asSlice(), unsafe { &*last }, &mut persist, one.lineSites.asSlice())
+      swap<UnitInputs>(&mut out.asMutSlice()[one.at].inputs, &mut inputs)
+    }
+  }
   return .Ok(CWorkerResultBatch {
     .items = out,
-    .staged = session.sources.persist.takeStaged(),
+    .staged = persist.takeStaged(),
     .oom = false,
   })
 }
@@ -3859,6 +3965,7 @@ fn leaveFiles(a: AllocRef, queue: &CWorkerQueue) -> bool {
 }
 
 fn runCWorkerBatch(spec: CWorkerBatchSpec) -> CWorkerResultBatch {
+  warmStack()
   var wa = spec.alloc
   const batch = match runCWorkerBatchCore(wa, &spec) {
     .Ok(rb) => rb,
@@ -3868,6 +3975,7 @@ fn runCWorkerBatch(spec: CWorkerBatchSpec) -> CWorkerResultBatch {
       .oom = true,
     },
   }
+  if (batch.oom) { spec.queue.get().sessions.files.abandon() }
   // Helps the others until none has a file.
   const queue = spec.queue.get()
   if (leaveFiles(wa, queue)) { _ = queue.crew.serve() }
@@ -4068,8 +4176,19 @@ fn buildCWorkerBatches(
     .forcedIncludes = forcedCopy,
     .tasks = tasks, .next = AtomicUsize.new(effective), .crew = Crew.new(wa, effective + spare), .busy = AtomicUsize.new(effective),
     .spare = AtomicUsize.new(spare), .sync = syncRef,
-    .tokens = try SharedTokens.new(wa),
+    .sessions = SharedSessions.new(wa),
   })
+  {
+    const shared = queue.get()
+    var mains = try Vec<Wanted>.withCapacity(wa, shared.tasks.len())
+    for (var i: usize = 0; i < shared.tasks.len(); i++) {
+      try mains.push(Wanted {
+        .name = try ByteBuf.fromSlice(wa, shared.tasks.at(i).path.asBytes()), .isPath = true, .isQuote = false, .isNext = false,
+        .dir = ByteBuf.new(wa), .dirIdx = ~0u32,
+      })
+    }
+    try shared.sessions.files.want(&mut mains)
+  }
   var batches = try Vec<CWorkerBatchSpec>.withCapacity(wa, effective)
   var bi: usize = 0
   while (bi < effective) {
@@ -4088,6 +4207,7 @@ fn buildCWorkerBatches(
       .x86Features = x86Features,
       .wasmSimd = wasmSimd,
       .mayWait = mayWait,
+      .keepsWaiting = mayWait && opts.action == CcAction.Link,
       .features = featuresFromOptions(opts),
       .modeHash = modeHash,
       .usePersist = usePersist,
@@ -4100,8 +4220,10 @@ fn buildCWorkerBatches(
   return .Ok(batches)
 }
 
+// What the units leave in the cache and in their link records stays in memory of `syncRef`.
 fn compileUnitsParallelInto(
   a: AllocRef,
+  syncRef: SyncAllocRef,
   effective: usize,
   threads: usize,
   opts: &CcOptions,
@@ -4132,13 +4254,10 @@ fn compileUnitsParallelInto(
   anyTimeDependent: &mut bool,
   depSink: &mut UnitDepSink,
 ) -> Result<bool, AllocError> {
-  var syncAlloc = makeWorkerAllocator()
-  var syncRef = unsafe { syncAlloc.syncAllocRef() }
   var wa = syncRef.asAllocRef()
   var parOom = false
   var ranParallel = false
 
-  // Inner scope ensures all `wa`-allocated batches and worker results drop before `syncAlloc` drops.
   {
     var batches = match buildCWorkerBatches(
       syncRef,
@@ -4195,7 +4314,10 @@ fn compileUnitsParallelInto(
               {
                 .Ok(h) => { _ = handles.push(h) },
                 // The threads that started do not wait for this one.
-                .Err(_) => { _ = leaveFiles(wa, queue.get()) },
+                .Err(_) => {
+                  queue.get().sessions.files.abandon()
+                  _ = leaveFiles(wa, queue.get())
+                },
               }
             },
             .None => { break },
@@ -4225,10 +4347,10 @@ fn compileUnitsParallelInto(
               try runs.push(replace<StagedDiskRecords>(&mut batch.staged, StagedDiskRecords.empty(wa)))
             }
             if (!parOom) {
-              if let .Err(_) = persist.mergeWorkers(runs.asSlice()) { parOom = true }
+              if let .Err(_) = persist.mergeWorkers(runs.asMutSlice()) { parOom = true }
             }
           }
-          var rbSlice = allBatches.asSlice()
+          var rbSlice = allBatches.asMutSlice()
           // Avoid searching every worker batch once per translation unit.
           var owners = try Vec<usize>.withCapacity(a, inputsSlice.len)
           var offsets = try Vec<usize>.withCapacity(a, inputsSlice.len)
@@ -4274,7 +4396,7 @@ fn compileUnitsParallelInto(
                 if (foundB == USIZE_MAX) {
                   *hasErrors = true
                 } else {
-                  var wr = &rbSlice[foundB].items.asSlice()[foundI]
+                  var wr = &mut rbSlice[foundB].items.asMutSlice()[foundI]
                   if (wr.errOut.len() > 0) {
                     match errOut.pushBytes(wr.errOut.asBytes()) {
                       .Ok(_) => {},
@@ -4336,13 +4458,8 @@ fn compileUnitsParallelInto(
                     }
                     cu.opt.leafMode = wr.leafMode
                     if (!wr.linkRecord.isEmpty()) {
-                      cu.opt.linkRecord = match ByteBuf.fromSlice(a, wr.linkRecord.asBytes()) {
-                        .Ok(v) => v,
-                        .Err(_) => {
-                          parOom = true
-                          break
-                        },
-                      }
+                      cu.opt.linkRecord = replace<ByteBuf>(&mut wr.linkRecord, ByteBuf.new(wa))
+                      cu.opt.waiting = replace(&mut wr.waiting, Vec<CU.KeptFunction>.new(wa))
                     }
                     if (useLlvm) {
                       var wlf = wr.llvmFiles.asSlice()
@@ -4483,7 +4600,7 @@ fn compileUnitsSerialInto(
       if (unitHasErrors) {
         *hasErrors = true
       } else if (canUseUnitCache && !unit.isTimeDependent) {
-        var unitWatched = try collectUnitInputs(
+        var unitWatched = try inputsOf(
           a,
           inputPath,
           &unit,
@@ -5104,8 +5221,7 @@ fn specializeLinks(
     if (unit.isTimeDependent) { return .Ok(false) }
     if (cache) {
       var none: &[u32] = {}
-      var here = try collectUnitInputs(a, inputsSlice[uIdx].asBytes(), &unit, forcedSlice, paths.dirs.asSlice(),
-        session, none)
+      var here = try inputsOf(a, inputsSlice[uIdx].asBytes(), &unit, forcedSlice, paths.dirs.asSlice(), session, none)
       // With the state each file had before it was read.
       for (var i: usize = 0; i < here.files.len(); i++) {
         const input = &here.files.asSlice()[i]
@@ -5264,6 +5380,8 @@ fn runCompileCommand(
   exeDir: &[u8],
   tools: &CcTools,
 ) -> Result<CcOutcome, AllocError> {
+  // First, as it goes last: the cache and the units keep what threads have made.
+  var workerMemory = makeWorkerAllocator()
   var hosted = match opts.hosted {
     .Some(v) => v,
     .None => true,
@@ -5559,6 +5677,7 @@ fn runCompileCommand(
   var bodyCache = try BodyCacheStore.make(a, false)
   bodyCache.discardTemplates = !persist.isEnabled() || unitCfg.enableInline
   _ = replace<PersistCache>(&mut session.sources.persist, persist)
+  try session.sources.tellFolders()
 
   var llvmFullLtoDebug = useLlvm && opts.lto == CcLto.Full && opts.debugLevel > 0
   var canUseUnitCache = usePersist && session.sources.persist.isEnabled() && !llvmFullLtoDebug
@@ -5628,6 +5747,7 @@ fn runCompileCommand(
     var effective = (workerCount > missCount) ? missCount : workerCount
     ranParallel = try compileUnitsParallelInto(
       a,
+      unsafe { workerMemory.syncAllocRef() },
       effective,
       workerCount,
       opts,
@@ -5713,6 +5833,7 @@ fn runCompileCommand(
       if (!wrote) {
         return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
       }
+      try session.sources.persist.noteOutput(depPaths.asSlice()[dwi].asBytes())
       dwi = dwi + 1
     }
   }
@@ -7253,8 +7374,10 @@ test "c.driver threads that share the functions of a large file make the same pr
     var a = testAlloc()
     var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
     var td = expectOk(tempDir())
-    // Every second function calls the other file, the rest have nothing to do with any.
-    var large = expectOk(ByteBuf.fromStr(a, "int other(int);\n"))
+    // Every second function calls the other file, with a string that stays, and that calls back. The rest
+    // have nothing to do with any. Several threads hand such functions to the link, which reads them from a
+    // record after one.
+    var large = expectOk(ByteBuf.fromStr(a, "int other(int, const char *);\nint deep(int x) { return x * 5 + 1; }\n"))
     var uses = ByteBuf.new(a)
     for (var i: usize = 0; i < 12; i++) {
       const name = @cast<u8>('a' + i)
@@ -7262,16 +7385,16 @@ test "c.driver threads that share the functions of a large file make the same pr
       _ = expectOk(large.push(name))
       _ = expectOk(large.pushStr("(int *p, int n) {\n  int s = n;\n"))
       for (var k: usize = 0; k < 24; k++) { _ = expectOk(large.pushStr("  if (p[s & 7] > n) s += p[n & 7] * 3; else p[s & 7] ^= s >> 1;\n")) }
-      _ = expectOk(large.pushStr(i % 2 == 0 ? "  return s;\n}\n" : "  return other(s);\n}\n"))
+      _ = expectOk(large.pushStr(i % 2 == 0 ? "  return s;\n}\n" : "  return other(s, \"text\");\n}\n"))
       _ = expectOk(uses.pushStr(" + f_"))
       _ = expectOk(uses.push(name))
-      _ = expectOk(uses.pushStr("(p, 5)"))
+      _ = expectOk(uses.pushStr("(p, i)"))
     }
-    _ = expectOk(large.pushStr("int main(void) { int p[8] = {1, 9, 2, 8, 3, 7, 4, 6}; return (0"))
+    _ = expectOk(large.pushStr("int main(void) { int p[8] = {1, 9, 2, 8, 3, 7, 4, 6}, r = 0; for (int i = 0; i < 9; i++) r += (0"))
     _ = expectOk(large.pushBytes(uses.asBytes()))
-    _ = expectOk(large.pushStr(") & 63; }\n"))
+    _ = expectOk(large.pushStr("); return r & 63; }\n"))
     _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), "large.c")).asStr(), large.asStr()))
-    _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), "other.c")).asStr(), "int other(int x) { return x * 5 + 1; }\n"))
+    _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), "other.c")).asStr(), "const char *last;\nint deep(int);\nint other(int x, const char *name) { last = name; return deep(x) ^ 3; }\n"))
     const program = expectOk(path_mod.join(a, td.path(), "program"))
     const levels: [2]str = { "-O0", "-O2" }
     for (var l: usize = 0; l < 2; l++) {
@@ -7430,6 +7553,72 @@ test "c.driver a declaration that ends in another file than it began in means th
     var cmd = Command.new(a, expectOk(path_mod.join(a, td.path(), "both")).asStr())
     var status = expectOk(cmd.status())
     expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+  }
+}
+
+test "c.driver threads that share what they read of headers make the same program, and the same messages, as one" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    var a = testAlloc()
+    var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    var td = expectOk(tempDir())
+    _ = expectOk(fs.mkdirAll(a, expectOk(path_mod.join(a, td.path(), "inc")).asStr()))
+    const files: [6][2]str = {
+      { "inc/base.h", "#ifndef BASE_H\n#define BASE_H\ntypedef struct { int v; struct Open *next; } Item;\nenum Kind { SMALL = 3, LARGE };\nstruct Open;\n#endif\n" },
+      { "inc/more.h", "#include \"base.h\"\n#ifdef WIDE\n#include \"wide.h\"\n#else\ntypedef int Number;\n#endif\nstatic inline Number twice(Number n) { return n * 2; }\n" },
+      { "inc/wide.h", "typedef long Number;\nconst static double half = 0.5;\n" },
+      // Beside the files that include it, it is found before the one of the search path.
+      { "local.h", "#define LOCAL 7\n#include_next <local.h>\n" },
+      { "inc/local.h", "#define NEXT 1\nextern int total;\n" },
+      { "main.c", "#include \"local.h\"\nint total = NEXT;\nint f_0(int); int f_1(int); int f_2(int); int f_3(int); int f_4(int); int f_5(int); int f_6(int); int f_7(int);\nint main(void) { return f_0(1) + f_1(1) + f_2(1) + f_3(1) + f_4(1) + f_5(1) + f_6(1) + f_7(1) + total == 157 ? 0 : 1; }\n" },
+    }
+    for (var i: usize = 0; i < 6; i++) {
+      _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), files[i][0])).asStr(), files[i][1]))
+    }
+    var names = Vec<ByteBuf>.new(a)
+    _ = expectOk(names.push(expectOk(ByteBuf.fromStr(a, "main.c"))))
+    for (var i: usize = 0; i < 8; i++) {
+      // Each file completes the open type in its own way, and some read the headers in another state.
+      var text = expectOk(ByteBuf.fromStr(a, i % 3 == 1 ? "#define WIDE\n" : (i % 3 == 2 ? "struct Open { char c[9]; };\n" : "")))
+      _ = expectOk(text.pushStr(i % 2 == 0 ? "#include <more.h>\n#include \"local.h\"\n" : "#include \"local.h\"\n#include <more.h>\n"))
+      if (i % 3 != 2) { _ = expectOk(text.pushStr(i % 2 == 0 ? "struct Open { long a, b; };\n" : "struct Open { short s; };\n")) }
+      _ = expectOk(text.pushStr("static const Number table[] = { SMALL, LARGE };\nint f_"))
+      _ = expectOk(text.pushI64(@cast<i64>(i)))
+      _ = expectOk(text.pushStr("(int n) {\n  Item it = { n, 0 };\n  struct Open o;\n  return (int)twice(table[n]) + it.v + (int)sizeof o + LOCAL - (int)sizeof(Number);\n}\n"))
+      var name = expectOk(ByteBuf.fromStr(a, "f"))
+      _ = expectOk(name.pushI64(@cast<i64>(i)))
+      _ = expectOk(name.pushStr(".c"))
+      _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), name.asStr())).asStr(), text.asStr()))
+      _ = expectOk(names.push(name))
+    }
+    const program = expectOk(path_mod.join(a, td.path(), "program"))
+    var expected = ByteBuf.new(a)
+    var messages = ByteBuf.new(a)
+    // First one thread and then several, all with an error at last.
+    for (var round: usize = 0; round < 6; round++) {
+      const isWrong = round >= 3
+      if (round == 3) {
+        _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), "f2.c")).asStr(), "#include <more.h>\nItem broken = { missing };\n"))
+        _ = expectOk(fs.writeFile(a, expectOk(path_mod.join(a, td.path(), "f5.c")).asStr(), "#include <more.h>\nint f_5(int n) { return n +; }\n"))
+      }
+      var flags: [17]str = {
+        "--backend=direct", "--no-cache", "-O0", "-g", "-Iinc", round % 3 == 0 ? "-j1" : "-j4", "-o", "program", "", "", "", "", "",
+        "", "", "", ""
+      }
+      for (var i: usize = 0; i < 9; i++) { flags[8 + i] = names.at(i).asStr() }
+      const result = expectOk(runArgs(a, makeArgVec(a, flags[..]).asSlice(), target, td.path()))
+      expectEqual(result.status, isWrong ? 1 : 0)
+      if (round % 3 == 0) { messages = expectOk(ByteBuf.fromSlice(a, result.errors.asBytes())) }
+      expectStrEqual(result.errors.asStr(), messages.asStr())
+      if (isWrong) { continue }
+      const made = expectOk(fs.readFile(a, program.asStr()))
+      if (round == 0) {
+        expected = expectOk(ByteBuf.fromSlice(a, made.asBytes()))
+        var cmd = Command.new(a, program.asStr())
+        const status = expectOk(cmd.status())
+        expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+      }
+      expectTrue(sameBytes(made.asBytes(), expected.asBytes()))
+    }
   }
 }
 
@@ -7711,7 +7900,7 @@ test "c.driver direct O2 a body kept from the last build follows what it calls, 
         const code = copy.takeStaged()
         expectFalse(code.keys.isEmpty())
         for (var k: usize = 0; k < code.keys.len(); k++) {
-          var zeros = expectOk(Vec<u8>.zeroed(a, @cast<usize>(code.lengths.asSlice()[k])))
+          var zeros = expectOk(Vec<u8>.zeroed(a, code.sizeOf(k)))
           _ = expectOk(disk.put(code.keys.asSlice()[k], zeros.asSlice()))
         }
         _ = expectOk(disk.flush())

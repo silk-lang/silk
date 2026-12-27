@@ -45,9 +45,10 @@ import c.pp_expr as PpExpr
 import c.pp_format as PpFormat
 import c.predefs as Predefs
 import c.predefs { FeatureOverrideTable, PpMode }
+import c.read_ahead { AheadFile, AheadFiles, Wanted }
 import c.standard { CStandard, LanguageMode }
 import c.token as Tok
-import c.token { Token, TokenFile, TokenFileCache }
+import c.token { AheadTokens, Token, TokenFile, TokenFileCache }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
 import semantic.intern_index { InternIndex, NO_ENTRY }
@@ -58,7 +59,7 @@ import std.fs as fs
 import std.fs { StatBatch, StatBatchEntry }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { replace, take }
 test import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, tempDir, testAlloc }
 import std.time { Instant, unixNowNs }
 
@@ -280,9 +281,19 @@ pub owned struct LoadedFile {
   change: u32,
 }
 
-fn inodeOf(a: AllocRef, path: &[u8]) -> u64 {
-  const name = match ByteBuf.fromSlice(a, path) { .Ok(copy) => copy, .Err(_) => { return 0 } }
-  return match fs.stat(a, name.asStr()) { .Ok(meta) => meta.ino, .Err(_) => 0u64 }
+// The state of the directory `path` and its number, which is 0 if it is not there.
+fn stateOfFolder(a: AllocRef, path: &[u8], ino: &mut u64) -> StatBatchEntry {
+  if let .Ok(meta) = fs.stat(a, path) {
+    *ino = meta.ino
+    return StatBatchEntry {
+      .exists = true, .isDir = meta.isDir, .isFile = meta.isFile, .size = meta.size,
+      .mtimeSec = meta.mtimeSec, .mtimeNsec = meta.mtimeNsec, .ctimeSec = meta.ctimeSec, .ctimeNsec = meta.ctimeNsec,
+    }
+  }
+  *ino = 0
+  return StatBatchEntry {
+    .exists = false, .isDir = false, .isFile = false, .size = 0, .mtimeSec = 0, .mtimeNsec = 0, .ctimeSec = 0, .ctimeNsec = 0,
+  }
 }
 
 // The state of a directory in which files were looked for that are not there.
@@ -292,8 +303,10 @@ owned struct KnownFolder {
   stat: Option<StatBatchEntry>,
   // Links can lead to another directory with the same times.
   ino: u64,
-  // Whether it was still so when it was last looked at.
+  // Whether `refresh` found it as it was.
   same: bool,
+  // Whether there was such a directory when `stat` was made.
+  isThere: bool,
 }
 
 /// In-memory file & negative-lookup cache (§5) so repeated include resolutions cost zero syscalls.
@@ -307,6 +320,8 @@ pub owned struct SourceStore {
   folders: Vec<KnownFolder>,
   // By file, its place in `folders` and one, or 0. It can be shorter than `files`.
   folderOfFile: Vec<u32>,
+  // By file, whether `refresh` left it to `settle` to look at its state. It can be shorter than `files`.
+  unsettled: Vec<bool>,
   /// Monotonic epoch bumped whenever virtual/disk file mappings change (keeps session include-tree
   /// fast path sound across `--replay` edits!).
   pub epoch: u64,
@@ -326,6 +341,10 @@ pub owned struct SourceStore {
   dirs: KnownDirs,
   /// Optional §4.5 persistent `DiskCache` bridge (Layer 1 `TokenFile` cross-process cache).
   pub persist: PersistCache,
+  /// Where other threads leave files that they have read.
+  pub ahead: Option<*const AheadFiles>,
+  // Whether the last new file did not come from there.
+  isReadHere: bool,
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
@@ -490,6 +509,7 @@ impl SourceStore {
       .pathIndex = InternIndex.new(a),
       .folders = Vec<KnownFolder>.new(a),
       .folderOfFile = Vec<u32>.new(a),
+      .unsettled = Vec<bool>.new(a),
       .epoch = 0,
       .changes = 0,
       .fsReads = 0,
@@ -500,6 +520,8 @@ impl SourceStore {
       .unresolved = Vec<ByteBuf>.new(a),
       .dirs = KnownDirs.new(a),
       .persist = PersistCache.disabled(a),
+      .ahead = .None,
+      .isReadHere = false,
     }
   }
 
@@ -548,6 +570,24 @@ impl SourceStore {
     return .Ok(idx)
   }
 
+  /// Whether what is known of the file at `at` was found by this process to be right.
+  pub fn isCurrent(self: &Self, at: usize) -> bool {
+    return !self.files.asSlice()[at].stale && (at >= self.unsettled.len() || !self.unsettled.asSlice()[at])
+  }
+
+  // Looks at the state of the file at `at` if `refresh` has not. Returns whether it has to be read again.
+  fn settle(self: &mut Self, at: usize) -> Result<bool, AllocError> {
+    if (at < self.unsettled.len() && self.unsettled.asSlice()[at]) {
+      self.unsettled.asMutSlice()[at] = false
+      const file = &self.files.asSlice()[at]
+      const now = try self.dirs.stat(file.path.asBytes())
+      var same = false
+      if let .Some(old) = file.stat { same = sameStatEntry(now, old) }
+      if (!same) { self.files.asMutSlice()[at].stale = true }
+    }
+    return .Ok(self.files.asSlice()[at].stale)
+  }
+
   /// The file at `pathBytes`, if something has looked for it.
   pub fn find(self: &Self, pathBytes: &[u8]) -> Result<Option<usize>, AllocError> {
     var norm = try normalizePath(self._alloc, pathBytes)
@@ -555,7 +595,7 @@ impl SourceStore {
     var probe = self.pathIndex.first(InternIndex.hashBytes(14695981039346656037u64, norm.asBytes()))
     while (probe != NO_ENTRY) {
       if (sameBytes(files[probe].path.asBytes(), norm.asBytes())) {
-        return .Ok(files[probe].stale ? .None : .Some(probe))
+        return .Ok(self.isCurrent(probe) ? .Some(probe) : .None)
       }
       probe = self.pathIndex.after(probe)
     }
@@ -602,61 +642,76 @@ impl SourceStore {
   /// Every file was looked for after `began`.
   pub fn noteFolders(self: &mut Self, a: AllocRef, began: u64) -> Result<bool, AllocError> {
     const files = self.files.asSlice()
-    var batch = StatBatch.new(a)
     var fresh = Vec<bool>.new(a)
     try fresh.pushRepeated(false, self.folders.len())
+    var places = Vec<u32>.new(a)
+    try places.reserve(files.len)
     // Names in the same directory often follow each other.
     var last: usize = 0
-    self.folderOfFile.clear()
     for (var i: usize = 0; i < files.len; i++) {
-      var place: u32 = 0
+      // What was noted for a directory that has not changed since still holds.
+      const before = i < self.folderOfFile.len() ? self.folderOfFile.asSlice()[i] : 0u32
+      if (before != 0 && !files[i].exists && !files[i].stale && self.folders.asSlice()[@cast<usize>(before) - 1].same) {
+        try places.push(before)
+        continue
+      }
       // One that is there but cannot be read can become readable without a change to the directory.
       var absent = !files[i].exists && !files[i].stale
       if let .Some(stat) = files[i].stat { absent = absent && !stat.exists } else { absent = false }
-      // What a link leads to can appear without a change to the directory.
-      if (absent) { if let .Ok(_) = fs.lstat(a, files[i].path.asStr()) { absent = false } }
-      if (absent) {
-        const dir = folderOf(files[i].path.asBytes())
-        const count = self.folders.len()
-        var k: usize = 0
-        while (k < count && !sameBytes(self.folders.asSlice()[(last + k) % count].path.asBytes(), dir)) { k++ }
-        if (k < count) {
-          last = (last + k) % count
-        } else {
-          last = count
-          try self.folders.push(KnownFolder { .path = try ByteBuf.fromSlice(self._alloc, dir), .stat = .None, .ino = 0, .same = false })
-          try fresh.push(false)
-        }
-        if (!fresh.asSlice()[last]) {
-          fresh.asMutSlice()[last] = true
-          const now = try batch.stat(dir)
-          const changed = @cast<u64>(now.ctimeSec) * 1000000000 + @cast<u64>(@cast<u32>(now.ctimeNsec))
-          self.folders.asMutSlice()[last].stat = now.exists && changed + CLOCK_TICK_NS > began ? .None : .Some(now)
-          self.folders.asMutSlice()[last].ino = inodeOf(a, dir)
-        }
-        place = @cast<u32>(last + 1)
+      if (!absent) {
+        try places.push(0)
+        continue
       }
-      try self.folderOfFile.push(place)
+      const dir = folderOf(files[i].path.asBytes())
+      const count = self.folders.len()
+      var k: usize = 0
+      while (k < count && !sameBytes(self.folders.asSlice()[(last + k) % count].path.asBytes(), dir)) { k++ }
+      if (k < count) {
+        last = (last + k) % count
+      } else {
+        last = count
+        try self.folders.push(KnownFolder { .path = try ByteBuf.fromSlice(self._alloc, dir), .stat = .None, .ino = 0, .same = false, .isThere = false })
+        try fresh.push(false)
+      }
+      var folder = &mut self.folders.asMutSlice()[last]
+      if (!fresh.asSlice()[last] && !folder.same) {
+        fresh.asMutSlice()[last] = true
+        const now = stateOfFolder(a, dir, &mut folder.ino)
+        const changed = @cast<u64>(now.ctimeSec) * 1000000000 + @cast<u64>(@cast<u32>(now.ctimeNsec))
+        folder.isThere = now.exists
+        folder.stat = now.exists && changed + CLOCK_TICK_NS > began ? .None : .Some(now)
+      }
+      // What a link leads to can appear without a change to the directory.
+      if (folder.isThere) { if let .Ok(_) = fs.lstat(a, files[i].path.asStr()) { absent = false } }
+      try places.push(absent ? @cast<u32>(last + 1) : 0u32)
     }
+    self.folderOfFile.clear()
+    try self.folderOfFile.pushSlice(places.asSlice())
     return .Ok(true)
   }
 
-  /// Looks at every file again after some time. Those that changed are read again when they are used.
-  /// As in the records of `c.persist_cache`, a directory with the same times has no new files.
+  /// Takes back what is known of the state of all files after some time. A file that is there is looked
+  /// at when it is used, and read again then if it has changed. As in the records of `c.persist_cache`,
+  /// a directory with the same times has no new files.
   pub fn refresh(self: &mut Self) -> Result<bool, AllocError> {
     self.dirs.clear()
     var folders = self.folders.asMutSlice()
     for (var i: usize = 0; i < folders.len; i++) {
-      folders[i].same = false
+      var same = false
       if let .Some(old) = folders[i].stat {
-        folders[i].same = sameStatEntry(try self.dirs.batch.stat(folders[i].path.asBytes()), old)
-          && inodeOf(self._alloc, folders[i].path.asBytes()) == folders[i].ino
+        var ino: u64 = 0
+        const now = stateOfFolder(self._alloc, folders[i].path.asBytes(), &mut ino)
+        same = sameStatEntry(now, old) && ino == folders[i].ino
       }
+      if (folders[i].same != same) { folders[i].same = same }
     }
     const places = self.folderOfFile.asSlice()
     var files = self.files.asMutSlice()
+    self.unsettled.clear()
+    try self.unsettled.reserve(files.len)
     for (var i: usize = 0; i < files.len; i++) {
-      if (files[i].stale) { continue }
+      try self.unsettled.push(files[i].exists)
+      if (files[i].exists || files[i].stale) { continue }
       if (i < places.len && places[i] != 0 && folders[@cast<usize>(places[i]) - 1].same) { continue }
       const now = try self.dirs.stat(files[i].path.asBytes())
       if let .Some(old) = files[i].stat {
@@ -664,19 +719,29 @@ impl SourceStore {
       }
       files[i].stale = true
       // A search that went past this name can now end at it.
-      if (!files[i].exists) { self.epoch++ }
+      self.epoch++
+    }
+    return .Ok(true)
+  }
+
+  /// Gives `persist` the state of the directories that `refresh` found as they were.
+  pub fn tellFolders(self: &mut Self) -> Result<bool, AllocError> {
+    if (!self.persist.isEnabled()) { return .Ok(true) }
+    for (var i: usize = 0; i < self.folders.len(); i++) {
+      const folder = &self.folders.asSlice()[i]
+      if (!folder.same) { continue }
+      if let .Some(stat) = folder.stat { try self.persist.noteFolder(folder.path.asBytes(), stat) }
     }
     return .Ok(true)
   }
 
   // Whether one of the files `ids` is not what it was at change number `since`.
-  fn anyChanged(self: &Self, ids: &[u32], since: u32) -> bool {
-    const files = self.files.asSlice()
+  fn anyChanged(self: &mut Self, ids: &[u32], since: u32) -> Result<bool, AllocError> {
     for (var i: usize = 0; i < ids.len; i++) {
       const at = @cast<usize>(ids[i])
-      if (at < files.len && (files[at].stale || files[at].change > since)) { return true }
+      if (at < self.files.len() && (try self.settle(at) || self.files.asSlice()[at].change > since)) { return .Ok(true) }
     }
-    return false
+    return .Ok(false)
   }
 
   /// Gives back the texts and tokens of all files. They are read again if they are needed.
@@ -897,7 +962,7 @@ impl SourceStore {
     var probe = self.pathIndex.first(h)
     while (probe != NO_ENTRY) {
       if (sameBytes(self.files.at(probe).path.asBytes(), normSlice)) {
-        if (self.files.at(probe).stale) { try self.reread(probe) }
+        if (try self.settle(probe)) { try self.reread(probe) }
         return .Ok(self.files.at(probe).exists ? @cast<u32>(probe) : NO_FILE)
       }
       probe = self.pathIndex.after(probe)
@@ -993,7 +1058,7 @@ impl SourceStore {
     var probe = self.pathIndex.first(h)
     while (probe != NO_ENTRY) {
       if (sameBytes(self.files.at(probe).path.asBytes(), normSlice)) {
-        if (self.files.at(probe).stale) { try self.reread(probe) }
+        if (try self.settle(probe)) { try self.reread(probe) }
         const existing = self.files.at(probe)
         if (!existing.exists) {
           return .Ok(NO_FILE)
@@ -1019,21 +1084,29 @@ impl SourceStore {
       return .Ok(@cast<u32>(foundRawIdx))
     }
 
-    const stat = try self.dirs.stat(normSlice)
-    var readOpt = stat.exists ? readFileSafe(self.text, normSlice) : Option<ByteBuf>.None
+    var ahead = Option<AheadFile>.None
+    if let .Some(files) = self.ahead { ahead = try unsafe { (*files).get(normSlice, h) } }
+    const stat = match &ahead { .Some(file) => file.stat, .None => try self.dirs.stat(normSlice) }
+    var tokens = Option<AheadTokens>.None
+    var readOpt = Option<ByteBuf>.None
+    if let .Some(file) = &mut ahead {
+      readOpt = take<ByteBuf>(&mut file.text)
+      tokens = take<AheadTokens>(&mut file.tokens)
+    } else if (stat.exists) {
+      readOpt = readFileSafe(self.text, normSlice)
+    }
     match readOpt {
       .Some(value) => {
         self.fsReads = self.fsReads + 1
         self.bytesRead += value.len()
-        const contentHash = ContentHash.of(value.asBytes())
-        const tfIdx = try self.getOrLexThroughPersist(
-          value.asBytes(),
-          contentHash,
-          dialect,
-          tokenFiles,
-          idents,
-          bypassCache
-        )
+        var isReady = false
+        if let .Some(made) = &tokens { isReady = made.file.dialect == dialect && !bypassCache }
+        const contentHash = isReady ? Type.payload(&tokens, .Some).file.contentHash : ContentHash.of(value.asBytes())
+        const tfIdx = match isReady ? take<AheadTokens>(&mut tokens) : Option<AheadTokens>.None {
+          .Some(made) => try tokenFiles.adopt(made, idents),
+          .None => try self.getOrLexThroughPersist(value.asBytes(), contentHash, dialect, tokenFiles, idents, bypassCache),
+        }
+        self.isReadHere = !isReady
         var dir = try parentDir(self._alloc, normSlice)
         const id = @cast<u32>(self.files.len())
         try self.files.push(LoadedFile {
@@ -1208,6 +1281,140 @@ pub struct ResolvedInclude {
   pub isSystemHeader: bool,
 }
 
+// Adds what `file` includes to what other threads may read ahead. The file was found in `dirIdx` of the search path. Includes that
+// depend on a condition are often not needed, and are left out.
+fn wantIncludes(files: &AheadFiles, a: AllocRef, file: &TokenFile, idents: &IdentTable, dir: &[u8], dirIdx: u32) -> Result<bool, AllocError> {
+  const tokens = file.tokens.asSlice()
+  var list = Vec<Wanted>.new(a)
+  var isGuarded = file.includeGuard != Ident.NONE
+  for (var i: usize = 0; i + 2 < tokens.len; i++) {
+    if (tokens[i].kind != Tok.TK_HASH || (tokens[i].flags & Tok.FLAG_BOL) == 0) { continue }
+    const end = file.branchEndif.asSlice()[i]
+    if (end != ~0u32) {
+      if (!isGuarded) { i = @cast<usize>(end) }
+      isGuarded = false
+      continue
+    }
+    const directive = file.tokenIdents.asSlice()[i + 1]
+    const isNext = directive == idents.wellKnown.kwIncludeNext
+    const kind = tokens[i + 2].kind
+    const isQuote = kind == Tok.TK_HEADER_QUOTE
+    if ((!isNext && directive != idents.wellKnown.kwInclude) || (!isQuote && kind != Tok.TK_HEADER_ANGLE)) { continue }
+    const text = file.tokenBytes(i + 2)
+    if (text.len < 3) { continue }
+    try list.push(Wanted {
+      .name = try ByteBuf.fromSlice(a, text[1..text.len - 1]), .isPath = false, .isQuote = isQuote, .isNext = isNext,
+      .dir = try ByteBuf.fromSlice(a, isQuote ? dir : dir[0..0]), .dirIdx = dirIdx,
+    })
+  }
+  return list.isEmpty() ? .Ok(true) : files.want(&mut list)
+}
+
+// The same for the file `id` of the session if it is a new one, which means that there were `count` files before, and no other
+// thread has read it.
+fn wantIncludesOf(
+  sources: &SourceStore,
+  tokenFiles: &TokenFileCache,
+  idents: &IdentTable,
+  id: u32,
+  count: usize,
+  dirIdx: u32,
+) -> Result<bool, AllocError> {
+  const files = match sources.ahead { .Some(files) => files, .None => { return .Ok(false) } }
+  if (id == NO_FILE || @cast<usize>(id) < count || !sources.isReadHere) { return .Ok(false) }
+  const file = sources.files.at(@cast<usize>(id))
+  return wantIncludes(unsafe { &*files }, sources._alloc, tokenFiles.files.at(file.tokenFileIdx), idents, file.dirPath.asBytes(), dirIdx)
+}
+
+/// What a thread reads files ahead with.
+pub owned struct AheadReader {
+  _alloc: AllocRef,
+  idents: IdentTable,
+  // How many names every table has.
+  firstName: u32,
+  // `AheadTokens.of`.
+  numbers: Vec<u32>,
+  dirs: KnownDirs,
+  dialect: u32,
+}
+
+impl AheadReader {
+  /// For a session with the same `dialect`.
+  pub fn new(a: AllocRef, dialect: u32) -> Result<AheadReader, AllocError> {
+    const idents = try IdentTable.new(a)
+    return .Ok(AheadReader {
+      ._alloc = a, .firstName = @cast<u32>(idents.count()), .idents = idents, .numbers = Vec<u32>.new(a), .dirs = KnownDirs.new(a),
+      .dialect = dialect,
+    })
+  }
+
+  /// Reads the file that `wanted` would find, as `lookForInclude` does. New tokens go to `persist`.
+  pub fn read(
+    self: &mut Self,
+    files: &AheadFiles,
+    paths: &SearchPaths,
+    wanted: &Wanted,
+    persist: &mut PersistCache,
+  ) -> Result<bool, AllocError> {
+    const name = wanted.name.asBytes()
+    const dialect = self.dialect
+    if (wanted.isPath || (name.len > 0 && name[0] == 47)) {
+      return self.readPath(files, try normalizePath(self._alloc, name), dialect, ~0u32, persist)
+    }
+    if (wanted.isQuote && !wanted.isNext) {
+      const extra: u32 = paths.isSystemDir(wanted.dirIdx) ? Tok.DIALECT_LINE_COMMENTS : 0
+      const path = try joinDirAndName(self._alloc, wanted.dir.asBytes(), name)
+      if (try self.readPath(files, path, dialect | extra, wanted.dirIdx, persist)) { return .Ok(true) }
+    }
+    var at: usize = wanted.isQuote ? 0 : paths.quoteCount
+    if (wanted.isNext) { at = wanted.dirIdx == ~0u32 ? 0 : @cast<usize>(wanted.dirIdx) + 1 }
+    for (; at < paths.dirs.len(); at++) {
+      const extra: u32 = paths.isSystemDir(@cast<u32>(at)) ? Tok.DIALECT_LINE_COMMENTS : 0
+      const path = try joinDirAndName(self._alloc, paths.dirs.at(at).asBytes(), name)
+      if (try self.readPath(files, path, dialect | extra, @cast<u32>(at), persist)) { return .Ok(true) }
+    }
+    return .Ok(false)
+  }
+
+  // False if there is no such file. If another thread has looked there, the rest is left to that one.
+  fn readPath(
+    self: &mut Self,
+    files: &AheadFiles,
+    path: ByteBuf,
+    dialect: u32,
+    dirIdx: u32,
+    persist: &mut PersistCache,
+  ) -> Result<bool, AllocError> {
+    const a = self._alloc
+    const place = match try files.claim(path.asBytes(), InternIndex.hashBytes(14695981039346656037u64, path.asBytes())) {
+      .Some(place) => place,
+      .None => { return .Ok(true) },
+    }
+    const stat = try self.dirs.stat(path.asBytes())
+    var text = stat.exists ? readFileSafe(a, path.asBytes()) : Option<ByteBuf>.None
+    var tokens = Option<AheadTokens>.None
+    if let .Some(raw) = &text {
+      const hash = ContentHash.of(raw.asBytes())
+      var known = Option<TokenFile>.None
+      if (persist.isEnabled()) { known = try persist.loadTokenFile(a, raw.asBytes(), hash, dialect, &mut self.idents) }
+      const file = match known {
+        .Some(file) => file,
+        .None => {
+          const made = try TokenFile.lex(a, raw.asBytes(), hash, dialect, &mut self.idents)
+          if (persist.isEnabled()) { _ = try persist.storeTokenFile(&made, raw.asBytes(), &self.idents) }
+          made
+        },
+      }
+      const dir = try parentDir(a, path.asBytes())
+      try wantIncludes(files, a, &file, &self.idents, dir.asBytes(), dirIdx)
+      tokens = .Some(try AheadTokens.of(a, file, &self.idents, self.firstName, &mut self.numbers))
+    }
+    const isThere = Type.isVariant(&text, .Some)
+    files.put(place, AheadFile { .stat = stat, .text = text, .tokens = tokens })
+    return .Ok(isThere)
+  }
+}
+
 // The part of `path` behind its last slash.
 fn lastPart(path: &[u8]) -> &[u8] {
   var start = path.len
@@ -1264,7 +1471,9 @@ fn lookForInclude(
     if (isEmbed) {
       fid = try sources.getOrLoadRaw(candidate.asBytes())
     } else {
+      const count = sources.files.len()
       fid = try sources.getOrLoadPath(candidate, incDialect, tokenFiles, idents, bypassCache)
+      try wantIncludesOf(sources, tokenFiles, idents, fid, count, includerDirIdx)
     }
     if (fid != NO_FILE) {
       return .Ok(ResolvedInclude {
@@ -1297,7 +1506,9 @@ fn lookForInclude(
     if (isEmbed) {
       fid = try sources.getOrLoadRaw(candidate.asBytes())
     } else {
+      const count = sources.files.len()
       fid = try sources.getOrLoadPath(candidate, dirDialect, tokenFiles, idents, bypassCache)
+      try wantIncludesOf(sources, tokenFiles, idents, fid, count, dirU32)
     }
     if (fid != NO_FILE) {
       return .Ok(ResolvedInclude {
@@ -1613,6 +1824,68 @@ impl PreprocessedUnit {
   }
 }
 
+/// Expanded token list returned by `expandTokens`.
+owned struct ExpandedBuffer {
+  tokens: Vec<PpToken>,
+  text: ByteBuf,
+}
+
+/// The arguments of a function-like macro where it is used.
+owned struct MacroCall {
+  tokens: Vec<PpToken>,
+  // By argument, its place in `tokens`.
+  starts: Vec<usize>,
+  lens: Vec<usize>,
+  // How many parentheses are open in the argument that is read.
+  depth: usize,
+  // Where it begins.
+  start: usize,
+  // The hide set of the parenthesis that ends the call.
+  hide: u32,
+  isClosed: bool,
+}
+
+impl MacroCall {
+  // Takes in the next token of a call that has not ended.
+  fn add(self: &mut Self, token: PpToken, hide: u32, hideSets: &HideSetPool) -> Result<bool, AllocError> {
+    var own = token
+    if (token.kind == Tok.TK_IDENT) {
+      if (hideSets.contains(hide, token.ident)) { own.flags |= Tok.FLAG_NO_EXPAND }
+    } else if (token.kind == Tok.TK_LPAREN) {
+      self.depth++
+    } else if (token.kind == Tok.TK_RPAREN) {
+      if (self.depth == 0) {
+        self.hide = hide
+        self.isClosed = true
+        return self.endArgument()
+      }
+      self.depth--
+    } else if (token.kind == Tok.TK_COMMA && self.depth == 0) {
+      try self.endArgument()
+      self.start = self.tokens.len()
+      return .Ok(true)
+    }
+    return self.tokens.push(own)
+  }
+
+  fn endArgument(self: &mut Self) -> Result<bool, AllocError> {
+    try self.starts.push(self.start)
+    return self.lens.push(self.tokens.len() - self.start)
+  }
+
+  // Takes tokens from `work` until the call or `work` ends.
+  fn takeWork(self: &mut Self, work: &mut Vec<ExpToken>, hideSets: &HideSetPool) -> Result<bool, AllocError> {
+    var left = work.len()
+    while (left > 0 && !self.isClosed) {
+      left--
+      const next = &work.asSlice()[left]
+      try self.add(next.tok, next.hideSetIdx, hideSets)
+    }
+    work.truncate(left)
+    return .Ok(true)
+  }
+}
+
 /// Active state for preprocessing one translation unit.
 /// What the innermost recording frame has noted of a name.
 struct NameMark {
@@ -1676,6 +1949,10 @@ owned struct UnitState {
   lastTopIdent: u32,
   lastTopPainted: bool,
   hideSets: HideSetPool,
+  // Buffers of macro expansion that are not in use.
+  spareCalls: Vec<MacroCall>,
+  spareBuffers: Vec<ExpandedBuffer>,
+  spareWork: Vec<Vec<ExpToken>>,
 }
 
 fn durationNanos(start: Instant, end: Instant) -> u64 {
@@ -2137,6 +2414,33 @@ fn isSpecialMacro(ident: u32, idents: &IdentTable) -> bool {
     || ident == wk.macTimestamp
 }
 
+// Notes the first and the last of the tokens that were appended to the output since it had `before`.
+fn noteOutput(unit: &mut UnitState, before: usize) {
+  const depth = unit.frames.len()
+  if (depth == 0) {
+    const added = unit.unitTokens.asSlice()[before..]
+    if (added.len == 0) { return }
+    const last = added[added.len - 1]
+    unit.lastTopKind = last.kind
+    unit.lastTopIdent = last.ident
+    unit.lastTopPainted = (last.flags & Tok.FLAG_NO_EXPAND) != 0
+    unit.unitTotalTokens += @cast<u64>(added.len)
+    return
+  }
+  const top = &mut unit.frames.asMutSlice()[depth - 1]
+  const added = top.curTokens.asSlice()[before..]
+  if (added.len == 0) { return }
+  const last = added[added.len - 1]
+  if (!top.hasFirstOutput) {
+    top.hasFirstOutput = true
+    top.startsWithLParen = added[0].kind == Tok.TK_LPAREN
+  }
+  top.lastOutputKind = last.kind
+  top.lastOutputIdent = last.ident
+  top.lastOutputPainted = (last.flags & Tok.FLAG_NO_EXPAND) != 0
+  top.totalOutputTokens += @cast<u64>(added.len)
+}
+
 // Appends the tokens of `file` from `from` to the first one that begins a directive or that a macro can stand for,
 // which it returns. `file` has no diagnostics.
 fn emitPlainTokens(unit: &mut UnitState, file: &TokenFile, from: usize, idents: &IdentTable) -> Result<usize, AllocError> {
@@ -2205,27 +2509,68 @@ fn emitPlainTokens(unit: &mut UnitState, file: &TokenFile, from: usize, idents: 
       (*outTokens).truncate(start + count)
       (*outLocs).truncate(start + count)
     }
-    const added = (*outTokens).len() - before
-    if (added == 0) { return .Ok(at) }
-    const first = (*outTokens).asSlice()[before]
-    const last = (*outTokens).asSlice()[before + added - 1]
-    if (depth == 0) {
-      unit.lastTopKind = last.kind
-      unit.lastTopIdent = last.ident
-      unit.lastTopPainted = false
-      unit.unitTotalTokens += @cast<u64>(added)
-    } else {
-      if (!(*top).hasFirstOutput) {
-        (*top).hasFirstOutput = true
-        (*top).startsWithLParen = first.kind == Tok.TK_LPAREN
-      }
-      (*top).lastOutputKind = last.kind
-      (*top).lastOutputIdent = last.ident
-      (*top).lastOutputPainted = false
-      (*top).totalOutputTokens += @cast<u64>(added)
-    }
+    noteOutput(unit, before)
   }
   return .Ok(at)
+}
+
+// Appends the tokens on top of `work` to the output, up to one that a macro or an operator can stand for.
+fn emitWork(
+  unit: &mut UnitState, work: &mut Vec<ExpToken>, text: &[u8], line: u32, col: u32, idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  const depth = unit.frames.len()
+  const lastSpecial = idents.wellKnown.macTimestamp
+  const defined = unit.macros.definitions()
+  const items = work.asSlice()
+  var left = items.len
+  unsafe {
+    const top: *RecordFrame = depth == 0 ? nullptr : &mut unit.frames.asMutSlice()[depth - 1]
+    const outTokens: *Vec<PpToken> = depth == 0 ? &mut unit.unitTokens : &mut (*top).curTokens
+    const outLocs: *Vec<LineCol> = depth == 0 ? &mut unit.unitLocs : &mut (*top).curLocs
+    const outText: *ByteBuf = depth == 0 ? &mut unit.unitText : &mut (*top).curText
+    const before = (*outTokens).len()
+    const newTokens = try (*outTokens).extendUninitialized(items.len)
+    const newLocs = try (*outLocs).extendUninitialized(items.len)
+    var count: usize = 0
+    while (left > 0) {
+      const item = &items[left - 1]
+      const kind = item.tok.kind
+      if (kind == Tok.TK_PLACEMARKER) {
+        left--
+        continue
+      }
+      const next = newTokens + count
+      *next = item.tok
+      if (kind == Tok.TK_IDENT) {
+        const name = item.tok.ident
+        if (@cast<usize>(name) < defined.len && defined[@cast<usize>(name)] != MT.UNDEF_ID || name <= lastSpecial && (
+          isSpecialMacro(name, idents) || name == idents.wellKnown.opPragma || name == idents.wellKnown.opMsPragma)) {
+          break
+        }
+        if (item.hideSetIdx != 0 && unit.hideSets.contains(item.hideSetIdx, name)) { (*next).flags |= Tok.FLAG_NO_EXPAND }
+        if (depth != 0 && name != Ident.NONE) {
+          const mark = try (*top).markOf(&mut unit.marks, name)
+          if ((mark.state & MARK_NEGATIVE) == 0) {
+            mark.state |= MARK_NEGATIVE
+            try (*top).negativeReads.push(name)
+          }
+        }
+      } else if (kind != Tok.TK_EMBED_RUN) {
+        const from = @cast<usize>(item.tok.textStart)
+        const len = @cast<usize>(item.tok.textLen)
+        (*next).textStart = @cast<u32>((*outText).len())
+        if (len == 1) { try (*outText).push(text[from]) } else { try (*outText).pushBytes(text[from..from + len]) }
+      }
+      *(newLocs + count) = LineCol { .line = line, .col = col }
+      count++
+      left--
+    }
+    (*outTokens).truncate(before + count)
+    (*outLocs).truncate((*outTokens).len())
+    noteOutput(unit, before)
+  }
+  work.truncate(left)
+  return .Ok(true)
 }
 
 // --- Macro expansion helpers ---
@@ -2259,11 +2604,14 @@ fn tokenFromFile(
   })
 }
 
+// Whether a token of this kind has its spelling in a text.
+fn hasText(kind: u8) -> bool {
+  return kind != Tok.TK_IDENT && kind != Tok.TK_EMBED_RUN && kind != Tok.TK_PLACEMARKER
+}
+
 // Copies a `PpToken` from `srcText` into `dstText`.
 fn copyPpToken(tok: PpToken, srcText: &[u8], dstText: &mut ByteBuf) -> Result<PpToken, AllocError> {
-  if (tok.kind == Tok.TK_IDENT || tok.kind == Tok.TK_EMBED_RUN || tok.kind == Tok.TK_PLACEMARKER) {
-    return .Ok(tok)
-  }
+  if (!hasText(tok.kind)) { return .Ok(tok) }
   const s = @cast<usize>(tok.textStart)
   const len = @cast<usize>(tok.textLen)
   const newStart = @cast<u32>((dstText).len())
@@ -2337,6 +2685,29 @@ owned struct PasteResult {
   isInvalid: bool,
 }
 
+// The name that the name `left` and the name or number `right` make together. Most pastes are of this kind.
+fn pasteNames(left: PpToken, right: PpToken, text: &mut ByteBuf, idents: &mut IdentTable) -> Result<Option<PpToken>, AllocError> {
+  if (left.kind != Tok.TK_IDENT || (right.kind != Tok.TK_IDENT && right.kind != Tok.TK_PP_NUMBER)) { return .Ok(.None) }
+  const end = text.len()
+  try text.pushBytes(idents.spelling(left.ident))
+  if (right.kind == Tok.TK_IDENT) {
+    try text.pushBytes(idents.spelling(right.ident))
+  } else {
+    for (var i: usize = 0; i < @cast<usize>(right.textLen); i++) {
+      const byte = text.asBytes()[@cast<usize>(right.textStart) + i]
+      try text.push(byte)
+    }
+  }
+  var out = PpToken {
+    .kind = Tok.TK_IDENT, .flags = left.flags & Tok.FLAG_SPACE, .pad = 0, .ident = Ident.NONE, .textStart = 0, .textLen = 0
+  }
+  const name = text.asBytes()[end..]
+  const isName = Tok.isPlainName(name)
+  if (isName) { out.ident = try idents.intern(name) }
+  text.truncate(end)
+  return .Ok(isName ? .Some(out) : .None)
+}
+
 // Pastes two preprocessing tokens (`a ## b`, `PP-9`), handling `TK_PLACEMARKER` cleanly and
 // diagnosing invalid pastes (where concatenation does not form a single valid pp-token).
 fn pasteTokens(
@@ -2360,6 +2731,11 @@ fn pasteTokens(
   }
   if (right.kind == Tok.TK_PLACEMARKER) {
     try (res).push(left)
+    return .Ok(PasteResult { .tokens = res, .isInvalid = false })
+  }
+
+  if let .Some(name) = try pasteNames(left, right, textBuf, idents) {
+    try res.push(name)
     return .Ok(PasteResult { .tokens = res, .isInvalid = false })
   }
 
@@ -2849,12 +3225,6 @@ fn executePragmaTokens(
   return .Ok(true)
 }
 
-/// Expanded token list returned by `expandTokens`.
-owned struct ExpandedBuffer {
-  tokens: Vec<PpToken>,
-  text: ByteBuf,
-}
-
 // A plain object-like replacement list needs no substitution. Push the
 // immutable definition directly onto the rescan stack. Pasting and internal
 // placemarkers must still go through substituteRange.
@@ -2882,6 +3252,20 @@ fn pushObjectBody(
   return .Ok(true)
 }
 
+// Puts the replacement of a macro on `work`. `flags` are those of the macro's name.
+fn pushExpanded(from: ExpandedBuffer, flags: u8, hide: u32, work: &mut Vec<ExpToken>, workText: &mut ByteBuf) -> Result<bool, AllocError> {
+  const tokens = from.tokens.asSlice()
+  const text = from.text.asBytes()
+  var j = tokens.len
+  while (j > 0) {
+    j--
+    var tok = try copyPpToken(tokens[j], text, workText)
+    if (j == 0) { tok.flags = (tok.flags & ~Tok.FLAG_SPACE) | (flags & Tok.FLAG_SPACE) }
+    try work.push(ExpToken { .tok = tok, .hideSetIdx = hide })
+  }
+  return .Ok(true)
+}
+
 fn substituteMacroBody(
   defId: u32,
   allArgToks: &[PpToken],
@@ -2898,6 +3282,79 @@ fn substituteMacroBody(
   curFileRef: u32,
 ) -> Result<ExpandedBuffer, AllocError>
 
+// Pastes `right` onto the last token of `work`. The spellings of both are in `text`.
+fn pasteOnto(
+  work: &mut Vec<ExpToken>,
+  right: PpToken,
+  inSystemHeader: bool,
+  text: &mut ByteBuf,
+  line: u32,
+  unit: &mut UnitState,
+  session: &mut PpSession,
+) -> Result<bool, AllocError> {
+  const last = work.len() - 1
+  const left = work.asSlice()[last]
+  if let .Some(name) = try pasteNames(left.tok, right, text, &mut session.idents) {
+    work.asMutSlice()[last].tok = name
+    return .Ok(true)
+  }
+  const pasted = try pasteTokens(unit._alloc, left.tok, right, text, session.dialect, &mut session.idents)
+  if (pasted.isInvalid) {
+    try emitDiag(
+      unit, Loc.DIAG_INVALID_PASTE, Loc.GRP_NONE, Loc.SEV_ERROR, inSystemHeader, line, 1,
+      "pasting does not give a valid preprocessing token"
+    )
+  }
+  work.truncate(last)
+  const tokens = pasted.tokens.asSlice()
+  for (var i: usize = 0; i < tokens.len; i++) { try work.push(ExpToken { .tok = tokens[i], .hideSetIdx = left.hideSetIdx }) }
+  return .Ok(true)
+}
+
+fn expandCall(
+  defId: u32,
+  call: &MacroCall,
+  flags: u8,
+  hide: u32,
+  work: &mut Vec<ExpToken>,
+  workText: &mut ByteBuf,
+  curLine: u32,
+  curFilePath: &[u8],
+  unit: &mut UnitState,
+  session: &mut PpSession,
+  paths: &SearchPaths,
+  curFileId: u32,
+  curDirIdx: u32,
+  curFileRef: u32,
+) -> Result<bool, AllocError>
+
+fn spareBuffer(unit: &mut UnitState) -> ExpandedBuffer {
+  if let .Some(old) = unit.spareBuffers.pop() {
+    var buffer = old
+    buffer.tokens.clear()
+    buffer.text.clear()
+    return buffer
+  }
+  return ExpandedBuffer { .tokens = Vec<PpToken>.new(unit._alloc), .text = ByteBuf.new(unit._alloc) }
+}
+
+fn spareCall(unit: &mut UnitState) -> MacroCall {
+  if let .Some(old) = unit.spareCalls.pop() {
+    var call = old
+    call.tokens.clear()
+    call.starts.clear()
+    call.lens.clear()
+    call.depth = 0
+    call.start = 0
+    call.isClosed = false
+    return call
+  }
+  return MacroCall {
+    .tokens = Vec<PpToken>.new(unit._alloc), .starts = Vec<usize>.new(unit._alloc), .lens = Vec<usize>.new(unit._alloc),
+    .depth = 0, .start = 0, .hide = 0, .isClosed = false,
+  }
+}
+
 // Expands a standalone token slice (used for macro argument pre-expansion, `#if` lines, `#include`
 // macro-expanded header names, etc.).
 fn expandSlice(
@@ -2913,10 +3370,9 @@ fn expandSlice(
   curDirIdx: u32,
   curFileRef: u32,
 ) -> Result<ExpandedBuffer, AllocError> {
-  var work = Vec<ExpToken>.new(unit._alloc)
-  var workText = ByteBuf.new(unit._alloc)
-  var outToks = Vec<PpToken>.new(unit._alloc)
-  var outText = ByteBuf.new(unit._alloc)
+  var given = spareBuffer(unit)
+  var outToks = given.tokens
+  var outText = given.text
 
   // Without identifiers there is nothing to rescan. Rebase the spelling
   // offsets exactly once and keep the original token order.
@@ -2931,6 +3387,9 @@ fn expandSlice(
     return .Ok(ExpandedBuffer { .tokens = outToks, .text = outText })
   }
 
+  var texts = spareBuffer(unit)
+  var workText = replace<ByteBuf>(&mut texts.text, ByteBuf.new(unit._alloc))
+  var work = match unit.spareWork.pop() { .Some(old) => old, .None => Vec<ExpToken>.new(unit._alloc) }
   // Push input tokens onto work stack in reverse order.
   var init = inputToks.len
   try work.reserve(init)
@@ -3528,17 +3987,7 @@ fn expandSlice(
         curDirIdx,
         curFileRef
       )
-      const subToks = (subst.tokens).asSlice()
-      const subText = (subst.text).asBytes()
-      var j = subToks.len
-      while (j > 0usize) {
-        j = j - 1usize
-        var st = try copyPpToken(subToks[j], subText, &mut workText)
-        if (j == 0usize) {
-          st.flags = ((st.flags & (~Tok.FLAG_SPACE)) | (tok.flags & Tok.FLAG_SPACE))
-        }
-        try (work).push(ExpToken { .tok = st, .hideSetIdx = newHide })
-      }
+      try pushExpanded(subst, tok.flags, newHide, &mut work, &mut workText)
       continue
     }
 
@@ -3551,80 +4000,24 @@ fn expandSlice(
 
     // Consume `(` and collect arguments, preserving Prosser painted-token status (`PP-11`).
     _ = (&mut work).pop()
-    var allArgToks = Vec<PpToken>.new(unit._alloc)
-    var argStarts = Vec<usize>.new(unit._alloc)
-    var argLens = Vec<usize>.new(unit._alloc)
-    var curArgStart = 0usize
-    var parenDepth: usize = 0
-    var rparenHide: u32 = 0
-    var closed = false
-    while ((work).len() > 0usize) {
-      var nextExp: ExpToken = {
-        .tok = PpToken { .kind = 0, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0 }, .hideSetIdx = 0
-      }
-      match work.pop() {
-        .Some(value) => { nextExp = value },
-        .None => { break },
-      }
-      var nt = nextExp.tok
-      if (nt.kind == Tok.TK_IDENT && (unit.hideSets).contains(nextExp.hideSetIdx, nt.ident)) {
-        nt.flags = (nt.flags | Tok.FLAG_NO_EXPAND)
-      }
-      if (nt.kind == Tok.TK_LPAREN) {
-        parenDepth = parenDepth + 1usize
-        try (allArgToks).push(nt)
-      } else if (nt.kind == Tok.TK_RPAREN) {
-        if (parenDepth == 0usize) {
-          rparenHide = nextExp.hideSetIdx
-          closed = true
-          try (argStarts).push(curArgStart)
-          try (argLens).push((allArgToks).len() - curArgStart)
-          break
-        }
-        parenDepth = parenDepth - 1usize
-        try (allArgToks).push(nt)
-      } else if (nt.kind == Tok.TK_COMMA && parenDepth == 0usize) {
-        try (argStarts).push(curArgStart)
-        try (argLens).push((allArgToks).len() - curArgStart)
-        curArgStart = (allArgToks).len()
-      } else {
-        try (allArgToks).push(nt)
-      }
-    }
-    if (!closed) {
+    var call = spareCall(unit)
+    try call.takeWork(&mut work, &unit.hideSets)
+    if (!call.isClosed) {
       try (outToks).push(tok)
       continue
     }
-
-    const newHide = try (unit.hideSets).intersectAndAdd(cur.hideSetIdx, rparenHide, tok.ident)
-    const subst = try substituteMacroBody(
-      defId,
-      (allArgToks).asSlice(),
-      (argStarts).asSlice(),
-      (argLens).asSlice(),
-      (workText).asBytes(),
-      curLine,
-      curFilePath,
-      unit,
-      session,
-      paths,
-      curFileId,
-      curDirIdx,
-      curFileRef
+    const newHide = try (unit.hideSets).intersectAndAdd(cur.hideSetIdx, call.hide, tok.ident)
+    try expandCall(
+      defId, &call, tok.flags, newHide, &mut work, &mut workText, curLine, curFilePath, unit, session, paths, curFileId,
+      curDirIdx, curFileRef
     )
-    const subToks = (subst.tokens).asSlice()
-    const subText = (subst.text).asBytes()
-    var j = subToks.len
-    while (j > 0usize) {
-      j = j - 1usize
-      var st = try copyPpToken(subToks[j], subText, &mut workText)
-      if (j == 0usize) {
-        st.flags = ((st.flags & (~Tok.FLAG_SPACE)) | (tok.flags & Tok.FLAG_SPACE))
-      }
-      try (work).push(ExpToken { .tok = st, .hideSetIdx = newHide })
-    }
+    try unit.spareCalls.push(call)
   }
 
+  work.clear()
+  try unit.spareWork.push(work)
+  texts.text = workText
+  try unit.spareBuffers.push(texts)
   return .Ok(ExpandedBuffer {
     .tokens = outToks,
     .text = outText,
@@ -4232,6 +4625,162 @@ fn substituteMacroBody(
   )
 }
 
+// Whether nothing in the argument `tokens` can be replaced. Notes its names as `expandSlice` would.
+fn isPlainArgument(tokens: &[PpToken], unit: &mut UnitState, idents: &IdentTable) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < tokens.len; i++) {
+    if (tokens[i].kind != Tok.TK_IDENT) { continue }
+    const name = tokens[i].ident
+    if (unit.macros.isDefined(name) || name <= idents.wellKnown.macTimestamp && (isSpecialMacro(name, idents)
+      || name == idents.wellKnown.opPragma || name == idents.wellKnown.opMsPragma)) { return .Ok(false) }
+    try noteNegativeIdent(unit, name)
+  }
+  return .Ok(true)
+}
+
+// Puts what stands for one use of the function-like macro `defId` on `work`. `flags` are those of its name, and the
+// spellings of the arguments are in `workText`.
+//
+// Most macros have neither variable arguments nor `#`. Their tokens are written once, at the place where they are read
+// from again, and share the spellings of the arguments.
+fn expandCall(
+  defId: u32,
+  call: &MacroCall,
+  flags: u8,
+  hide: u32,
+  work: &mut Vec<ExpToken>,
+  workText: &mut ByteBuf,
+  curLine: u32,
+  curFilePath: &[u8],
+  unit: &mut UnitState,
+  session: &mut PpSession,
+  paths: &SearchPaths,
+  curFileId: u32,
+  curDirIdx: u32,
+  curFileRef: u32,
+) -> Result<bool, AllocError> {
+  const at = @cast<usize>(defId)
+  const count = session.macroPool.defs.asSlice()[at].body.len()
+  var isPlain = !session.macroPool.defs.asSlice()[at].isVariadic
+  {
+    const body = session.macroPool.defs.asSlice()[at].body.asSlice()
+    for (var i: usize = 0; i < body.len; i++) {
+      if (body[i].kind == Tok.TK_HASH || body[i].kind == Tok.TK_PLACEMARKER) { isPlain = false }
+    }
+  }
+  if (!isPlain) {
+    var given = try substituteMacroBody(
+      defId, call.tokens.asSlice(), call.starts.asSlice(), call.lens.asSlice(), workText.asBytes(), curLine, curFilePath,
+      unit, session, paths, curFileId, curDirIdx, curFileRef
+    )
+    return pushExpanded(given, flags, hide, work, workText)
+  }
+
+  const base = work.len()
+  const textBase = @cast<u32>(workText.len())
+  try workText.pushBytes(session.macroPool.defs.asSlice()[at].bodyText.asBytes())
+  const args = call.tokens.asSlice()
+  var markers: usize = 0
+  var i: usize = 0
+  while (i < count) {
+    // An argument that is expanded can define nothing, but the pool may move.
+    const def = &session.macroPool.defs.asSlice()[at]
+    const body = def.body.asSlice()
+    var tok = body[i]
+    const isPaste = tok.kind == Tok.TK_HASH_HASH && i + 1 < count
+    if (isPaste) {
+      i++
+      tok = body[i]
+    }
+    i++
+    const param = tok.kind == Tok.TK_IDENT ? findParamIndex(def.params.asSlice(), tok.ident) : ~0usize
+    if (param == ~0usize) {
+      if (hasText(tok.kind)) { tok.textStart += textBase }
+      if (isPaste && work.len() > base) {
+        try pasteOnto(work, tok, def.definedInSystemHeader, workText, curLine, unit, session)
+      } else {
+        try work.push(ExpToken { .tok = tok, .hideSetIdx = hide })
+      }
+      continue
+    }
+    var from: usize = 0
+    var end: usize = 0
+    if (param < call.starts.len()) {
+      from = call.starts.asSlice()[param]
+      end = from + call.lens.asSlice()[param]
+    }
+    if (isPaste) {
+      if (from < end && work.len() > base) {
+        try pasteOnto(work, args[from], def.definedInSystemHeader, workText, curLine, unit, session)
+        from++
+      }
+      while (from < end) {
+        try work.push(ExpToken { .tok = args[from], .hideSetIdx = hide })
+        from++
+      }
+      continue
+    }
+    const first = work.len()
+    if (i < count && body[i].kind == Tok.TK_HASH_HASH) {
+      if (from == end) {
+        markers++
+        try work.push(ExpToken {
+          .tok = PpToken {
+            .kind = Tok.TK_PLACEMARKER, .flags = 0, .pad = 0, .ident = Ident.NONE, .textStart = 0, .textLen = 0
+          },
+          .hideSetIdx = hide,
+        })
+      }
+    } else if (!(try isPlainArgument(args[from..end], unit, &session.idents))) {
+      var given = try expandSlice(
+        args[from..end], workText.asBytes(), curLine, curFilePath, false, unit, session, paths, curFileId, curDirIdx,
+        curFileRef
+      )
+      const moved = @cast<u32>(workText.len())
+      try workText.pushBytes(given.text.asBytes())
+      const tokens = given.tokens.asSlice()
+      for (var k: usize = 0; k < tokens.len; k++) {
+        var next = tokens[k]
+        if (hasText(next.kind)) { next.textStart += moved }
+        try work.push(ExpToken { .tok = next, .hideSetIdx = hide })
+      }
+      try unit.spareBuffers.push(given)
+      from = end
+    }
+    while (from < end) {
+      try work.push(ExpToken { .tok = args[from], .hideSetIdx = hide })
+      from++
+    }
+    if (work.len() > first) {
+      const own = &mut work.asMutSlice()[first]
+      own.tok.flags = (own.tok.flags & ~Tok.FLAG_SPACE) | (tok.flags & Tok.FLAG_SPACE)
+    }
+  }
+
+  if (markers != 0) {
+    var kept = base
+    var tokens = work.asMutSlice()
+    for (var k = base; k < tokens.len; k++) {
+      if (tokens[k].tok.kind == Tok.TK_PLACEMARKER) { continue }
+      if (kept != k) { tokens[kept] = tokens[k] }
+      kept++
+    }
+    work.truncate(kept)
+  }
+  // The first one is read first.
+  var tokens = work.asMutSlice()
+  var low = base
+  var high = tokens.len
+  if (low < high) { tokens[low].tok.flags = (tokens[low].tok.flags & ~Tok.FLAG_SPACE) | (flags & Tok.FLAG_SPACE) }
+  while (low + 1 < high) {
+    high--
+    const other = tokens[low]
+    tokens[low] = tokens[high]
+    tokens[high] = other
+    low++
+  }
+  return .Ok(true)
+}
+
 // --- Memo validation, replay, and child-to-parent propagation (§4.2) ---
 // Validates one candidate `MemoEntry` against `unit` and `session`.
 // On match, fills `resolvedIds` (`[rootFileId, resolved(includeReads[0]), ...]`) and returns `true`.
@@ -4438,7 +4987,7 @@ fn validateCandidate(
   && ContentHash.equals(
     (session.memo.entries).asSlice()[entryIdx].recordedSearchPathsDigest,
     paths.digest
-  ) && !session.sources.anyChanged(recSlice, (session.memo.entries).asSlice()[entryIdx].recordedChanges)
+  ) && !try session.sources.anyChanged(recSlice, (session.memo.entries).asSlice()[entryIdx].recordedChanges)
   if (canFastTree) {
     session.memo.stats.includeTreeFastHits = session.memo.stats.includeTreeFastHits + 1
     var ri = 0usize
@@ -6881,6 +7430,12 @@ fn preprocessFileTokens(
       const pt = try tokenFromFile(&(session.tokenFiles.files).asSlice()[tfIdx], pos, &mut workText)
       pos = pos + 1usize
       try (work).push(ExpToken { .tok = pt, .hideSetIdx = 0 })
+    } else if (pos > 0) {
+      const from = &session.tokenFiles.files.asSlice()[tfIdx]
+      try emitWork(
+        unit, &mut work, workText.asBytes(), from.tokenLines.asSlice()[pos - 1], from.tokenCols.asSlice()[pos - 1],
+        &session.idents
+      )
     }
 
     // 2. Process top token from `work`.
@@ -7076,17 +7631,7 @@ fn preprocessFileTokens(
         dirIdx,
         fileRef
       )
-      const subToks = (subst.tokens).asSlice()
-      const subText = (subst.text).asBytes()
-      var j = subToks.len
-      while (j > 0usize) {
-        j = j - 1usize
-        var st = try copyPpToken(subToks[j], subText, &mut workText)
-        if (j == 0usize) {
-          st.flags = ((st.flags & (~Tok.FLAG_SPACE)) | (tok.flags & Tok.FLAG_SPACE))
-        }
-        try (work).push(ExpToken { .tok = st, .hideSetIdx = newHide })
-      }
+      try pushExpanded(subst, tok.flags, newHide, &mut work, &mut workText)
       continue
     }
 
@@ -7120,107 +7665,59 @@ fn preprocessFileTokens(
     }
 
     // Collect arguments from `work` then `TokenFile` (preserving Prosser painted-token status!).
-    var allArgToks = Vec<PpToken>.new(unit._alloc)
-    var argStarts = Vec<usize>.new(unit._alloc)
-    var argLens = Vec<usize>.new(unit._alloc)
-    var curArgStart = 0usize
-    var parenDepth: usize = 0
-    var rparenHide: u32 = 0
-    var closed = false
-
-    while (true) {
-      var nextExp = ExpToken { .tok = tok, .hideSetIdx = 0 }
-      var gotToken = false
-      if ((work).len() > 0usize) {
-        match (work).pop() {
-          .Some(value) => {
-            nextExp = value
-            gotToken = true
-          },
-          .None => {},
+    var call = spareCall(unit)
+    try call.takeWork(&mut work, &unit.hideSets)
+    while (!call.isClosed && pos < tokCount) {
+      const callFile = &session.tokenFiles.files.asSlice()[tfIdx]
+      const rt = callFile.tokens.asSlice()[pos]
+      if (rt.kind == Tok.TK_NEWLINE) {
+        pos = pos + 1usize
+        continue
+      }
+      // A conditional directive between the parentheses selects which lines belong to the
+      // arguments, as in GCC, Clang and MSVC. Other directives stay ordinary tokens.
+      if (rt.kind == Tok.TK_HASH && (rt.flags & Tok.FLAG_BOL) != 0) {
+        const argFile = &session.tokenFiles.files.asSlice()[tfIdx]
+        var argLineEnd = pos + 1usize
+        while (argLineEnd < tokCount && argFile.tokens.asSlice()[argLineEnd].kind != Tok.TK_NEWLINE) {
+          argLineEnd = argLineEnd + 1usize
         }
-      } else {
-        while (pos < tokCount) {
-          const rt = ((session.tokenFiles.files).asSlice()[tfIdx].tokens).asSlice()[pos]
-          if (rt.kind == Tok.TK_NEWLINE) {
-            pos = pos + 1usize
+        if (pos + 1usize < argLineEnd && argFile.tokens.asSlice()[pos + 1usize].kind == Tok.TK_IDENT) {
+          const argDirId = argFile.tokenIdents.asSlice()[pos + 1usize]
+          if (isConditionalDirective(argDirId, &session.idents)) {
+            const argDirLine = argFile.tokenLines.asSlice()[pos]
+            const argDirCol = argFile.tokenCols.asSlice()[pos]
+            const argNextPos = (argLineEnd < tokCount) ? (argLineEnd + 1usize) : (argLineEnd)
+            try replayActiveTokenLexDiags(tfIdx, pos, argLineEnd, unit, session)
+            pos = try runConditionalDirective(
+              argDirId,
+              pos,
+              argLineEnd,
+              argNextPos,
+              tfIdx,
+              tokCount,
+              argDirLine,
+              argDirCol,
+              curPathSlice,
+              &mut condTaken,
+              &mut condSawElse,
+              unit,
+              session,
+              paths,
+              fileId,
+              dirIdx,
+              fileRef
+            )
             continue
           }
-          // A conditional directive between the parentheses selects which lines belong to the
-          // arguments, as in GCC, Clang and MSVC. Other directives stay ordinary tokens.
-          if (rt.kind == Tok.TK_HASH && (rt.flags & Tok.FLAG_BOL) != 0) {
-            const argFile = &session.tokenFiles.files.asSlice()[tfIdx]
-            var argLineEnd = pos + 1usize
-            while (argLineEnd < tokCount && argFile.tokens.asSlice()[argLineEnd].kind != Tok.TK_NEWLINE) {
-              argLineEnd = argLineEnd + 1usize
-            }
-            if (pos + 1usize < argLineEnd && argFile.tokens.asSlice()[pos + 1usize].kind == Tok.TK_IDENT) {
-              const argDirId = argFile.tokenIdents.asSlice()[pos + 1usize]
-              if (isConditionalDirective(argDirId, &session.idents)) {
-                const argDirLine = argFile.tokenLines.asSlice()[pos]
-                const argDirCol = argFile.tokenCols.asSlice()[pos]
-                const argNextPos = (argLineEnd < tokCount) ? (argLineEnd + 1usize) : (argLineEnd)
-                try replayActiveTokenLexDiags(tfIdx, pos, argLineEnd, unit, session)
-                pos = try runConditionalDirective(
-                  argDirId,
-                  pos,
-                  argLineEnd,
-                  argNextPos,
-                  tfIdx,
-                  tokCount,
-                  argDirLine,
-                  argDirCol,
-                  curPathSlice,
-                  &mut condTaken,
-                  &mut condSawElse,
-                  unit,
-                  session,
-                  paths,
-                  fileId,
-                  dirIdx,
-                  fileRef
-                )
-                continue
-              }
-            }
-          }
-          const pt = try tokenFromFile(&(session.tokenFiles.files).asSlice()[tfIdx], pos, &mut workText)
-          pos = pos + 1usize
-          nextExp = ExpToken { .tok = pt, .hideSetIdx = 0 }
-          gotToken = true
-          break
         }
       }
-      if (!gotToken) {
-        break
-      }
-      var nt = nextExp.tok
-      if (nt.kind == Tok.TK_IDENT && (unit.hideSets).contains(nextExp.hideSetIdx, nt.ident)) {
-        nt.flags = (nt.flags | Tok.FLAG_NO_EXPAND)
-      }
-      if (nt.kind == Tok.TK_LPAREN) {
-        parenDepth = parenDepth + 1usize
-        try (allArgToks).push(nt)
-      } else if (nt.kind == Tok.TK_RPAREN) {
-        if (parenDepth == 0usize) {
-          rparenHide = nextExp.hideSetIdx
-          closed = true
-          try (argStarts).push(curArgStart)
-          try (argLens).push((allArgToks).len() - curArgStart)
-          break
-        }
-        parenDepth = parenDepth - 1usize
-        try (allArgToks).push(nt)
-      } else if (nt.kind == Tok.TK_COMMA && parenDepth == 0usize) {
-        try (argStarts).push(curArgStart)
-        try (argLens).push((allArgToks).len() - curArgStart)
-        curArgStart = (allArgToks).len()
-      } else {
-        try (allArgToks).push(nt)
-      }
+      const next = try tokenFromFile(callFile, pos, &mut workText)
+      pos = pos + 1usize
+      try call.add(next, 0, &unit.hideSets)
     }
 
-    if (!closed) {
+    if (!call.isClosed) {
       markNotReusable(unit)
       try emitDiag(
         unit,
@@ -7244,8 +7741,8 @@ fn preprocessFileTokens(
       metaFixed = defMeta.params.len() - 1
     }
     const metaSys = defMeta.definedInSystemHeader
-    const gotArgs = (argStarts).len()
-    const isEmptyZeroCall = gotArgs == 1usize && (argLens).asSlice()[0usize] == 0usize
+    const gotArgs = call.starts.len()
+    const isEmptyZeroCall = gotArgs == 1usize && call.lens.asSlice()[0usize] == 0usize
     var arityBad = false
     if (metaIsVar) {
       arityBad = gotArgs < metaFixed
@@ -7267,33 +7764,12 @@ fn preprocessFileTokens(
       )
     }
 
-    const newHide = try (unit.hideSets).intersectAndAdd(cur.hideSetIdx, rparenHide, tok.ident)
-    const subst = try substituteMacroBody(
-      defId,
-      (allArgToks).asSlice(),
-      (argStarts).asSlice(),
-      (argLens).asSlice(),
-      (workText).asBytes(),
-      curLine,
-      curPathSlice,
-      unit,
-      session,
-      paths,
-      fileId,
-      dirIdx,
+    const newHide = try (unit.hideSets).intersectAndAdd(cur.hideSetIdx, call.hide, tok.ident)
+    try expandCall(
+      defId, &call, tok.flags, newHide, &mut work, &mut workText, curLine, curPathSlice, unit, session, paths, fileId, dirIdx,
       fileRef
     )
-    const subToks = (subst.tokens).asSlice()
-    const subText = (subst.text).asBytes()
-    var j = subToks.len
-    while (j > 0usize) {
-      j = j - 1usize
-      var st = try copyPpToken(subToks[j], subText, &mut workText)
-      if (j == 0usize) {
-        st.flags = ((st.flags & (~Tok.FLAG_SPACE)) | (tok.flags & Tok.FLAG_SPACE))
-      }
-      try (work).push(ExpToken { .tok = st, .hideSetIdx = newHide })
-    }
+    try unit.spareCalls.push(call)
   }
   return .Ok(true)
 }
@@ -7367,6 +7843,9 @@ pub fn preprocessUnitWithMacros(
     .lastTopIdent = Ident.NONE,
     .lastTopPainted = false,
     .hideSets = try HideSetPool.make(ua),
+    .spareCalls = Vec<MacroCall>.new(ua),
+    .spareBuffers = Vec<ExpandedBuffer>.new(ua),
+    .spareWork = Vec<Vec<ExpToken>>.new(ua),
   }
 
   // Apply predefined macros + `-D` / `-U` lines via a virtual buffer (not cached as an inclusion
@@ -7415,7 +7894,9 @@ pub fn preprocessUnitWithMacros(
   }
 
   *firstDefinition = session.macroPool.defs.len()
+  const fileCount = session.sources.files.len()
   const mainId = try (session.sources).getOrLoadMode(mainFilePath, session.dialect, &mut session.tokenFiles, &mut session.idents, session.disableCaches)
+  try wantIncludesOf(&session.sources, &session.tokenFiles, &session.idents, mainId, fileCount, ~0u32)
   if (mainId == NO_FILE) {
     var outPm = replace<PositionMap>(&mut unit.positionMap, PositionMap.new(ua))
     var outDiags = replace<Vec<PpDiag>>(&mut unit.diagnostics, Vec<PpDiag>.new(ua))
@@ -7610,6 +8091,50 @@ test "c.preprocessor C23 macros, stringize #, paste ##, __VA_OPT__, #if/#elifdef
   expectTrue(findSubstr(out, "call(\"x\")"))
   expectTrue(findSubstr(out, "call(\"x\" , 1, 2)"))
   expectTrue(findSubstr(out, "99, 10, 20, 30, 0"))
+}
+
+test "c.preprocessor pasted, empty and nested arguments expand as in GCC and Clang" {
+  var a = testAlloc()
+  const target = CTarget.forId(TargetId.X8664UnknownLinuxGnu)
+  const ppMode = PpMode.fromTarget(LanguageMode.defaultMode(), &target, true)
+  var session = expectOk(PpSession.makeWithMode(a, ppMode, false))
+  const paths = SearchPaths.new(a)
+  const macros = "#define CAT(a,b) a##b\n#define XCAT(a,b) CAT(a,b)\n#define EMPTY\n#define ID(x) x\n#define F(x) x + G(x)\n"
+  const more = "#define G(x) F(x)\n#define THREE(a,b,c) a##b##c|\n#define STR(x) #x\n#define PAIR(x, ...) x: __VA_ARGS__;\n#define GLUE(x, ...) f(x, ##__VA_ARGS__)\n"
+  const cases: [16][2]str = {
+    { "CAT(1,e) CAT(x,) CAT(,y) CAT(,)", "1e x y" },
+    { "THREE(1,,3) THREE(,,)", "13| |" },
+    { "XCAT(ID(q),CAT(r,s)) XCAT(EMPTY,EMPTY)", "qrs" },
+    { "F(2)", "2 + F(2)" },
+    { "ID(F)(3)", "3 + F(3)" },
+    // The inner name was hidden when it was read, and stays that way.
+    { "ID(ID(ID)(z))", "ID(z)" },
+    { "ID(\n#ifdef EMPTY\nyes\n#else\nno\n#endif\n)", "yes" },
+    { "STR( a  \"b\\n\" )", "\"a \\\"b\\\\n\\\"\"" },
+    { "CAT(<,<=)", "<<=" },
+    { "CAT(L,'x') CAT(.,5)", "L'x' .5" },
+    { "PAIR(ID(b), ID(c), (d, e))", "b: c, (d, e);" },
+    { "GLUE(1)", "f(1)" },
+    { "GLUE(1, 2)", "f(1, 2)" },
+    { "ID((CAT)(a,b))", "(CAT)(a,b)" },
+    { "ID(CAT)(a,b)", "ab" },
+    { "ID(EMPTY)CAT(u,v)", "uv" },
+  }
+  for (var i: usize = 0; i < 16; i++) {
+    var text = expectOk(ByteBuf.fromStr(a, macros))
+    _ = expectOk(text.pushStr(more))
+    _ = expectOk(text.pushStr(cases[i][0]))
+    _ = expectOk(text.pushStr("\n"))
+    var name = expectOk(ByteBuf.fromStr(a, "/src/t"))
+    _ = expectOk(name.pushI64(@cast<i64>(i)))
+    _ = expectOk(session.sources.addVirtual(name.asStr(), text.asStr(), session.dialect, &mut session.tokenFiles, &mut session.idents))
+    const unit = expectOk(preprocessUnit(&mut session, &paths, "", name.asBytes()))
+    expectEqual(unit.errorCount, 0u64)
+    const formatted = expectOk(formatUnit(&unit, &session, false))
+    var end = formatted.len()
+    while (end > 0 && formatted.asBytes()[end - 1] == '\n') { end-- }
+    expectStrEqual(formatted.asStr()[0..end], cases[i][1])
+  }
 }
 
 test "c.preprocessor cross-unit IncludeMemo replay hit & differential parity" {
