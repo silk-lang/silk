@@ -1,0 +1,200 @@
+// Large responses: a read sleeps until a good part of the body has arrived,
+// instead of waking up for each packet. In a module of its own, so that only
+// programs that download compile it.
+import std.http.head { HttpError }
+import std.http.message { Incoming, Message }
+import std.net { TcpStream }
+test import std.io.reader { Reader }
+test import std.io.error { IoError }
+test import std.testing { expectEqual, expectErr, expectOk, expectSome, expectTrue, testAlloc }
+test import std.net { Endpoint, NetError, TcpListener }
+test import std.collections { ByteBuf }
+test import std.os.thread as os
+
+// The most and the least worth waiting for, and the share of the receive
+// window that it may be. What waits in the socket narrows the window, and a
+// sender far away must not run into its end. For one that is NEAR, in
+// microseconds, that costs little.
+const DRAUGHT: usize = 131072
+const SIP: usize = 32768
+const WINDOW_SHARE: usize = 16
+const NEAR: u32 = 1000
+const NEAR_SHARE: usize = 4
+/// What is left of one draught may be less than another, so two have to be due.
+pub const LARGE: usize = 262144
+
+static if (Target.os == TargetOs.Linux) {
+  extern fn getsockopt(fd: i32, level: i32, name: i32, value: *void, size: *u32) -> i32
+  const IPPROTO_TCP: i32 = 6
+  const TCP_INFO: i32 = 11
+  // Where struct tcp_info has the round trip time as each direction knows it,
+  // and the largest window that this end offers now. Zero is unknown.
+  const RTT_AT: usize = 17
+  const READ_RTT_AT: usize = 23
+  const WINDOW_AT: usize = 16
+}
+
+/// How much the reads of one response wait for. The window grows meanwhile, so
+/// they look at it again from time to time.
+pub struct Draught {
+  _size: usize,
+  // Look once no more than this is due.
+  _look: usize,
+}
+
+impl Draught {
+  pub fn new() -> Self { return { 1, ~0usize } }
+
+  /// What a read of this stream should wait for if so much is due.
+  pub fn next(self: &mut Self, stream: &TcpStream, due: usize) -> usize {
+    static if (Target.os == TargetOs.Linux) {
+      if (due < LARGE) return 1
+      if (self._size < DRAUGHT && due <= self._look) {
+        self._look = due - LARGE
+        var info: [32]u32 = {}
+        var size: u32 = 128
+        _ = unsafe {
+          getsockopt(stream.fd(), IPPROTO_TCP, TCP_INFO, @cast<*void>(&mut info[0]), &mut size)
+        }
+        self._size = share(info[WINDOW_AT], info[READ_RTT_AT] != 0 ? info[READ_RTT_AT] : info[RTT_AT])
+      }
+      return self._size
+    } else {
+      return 1
+    }
+  }
+}
+
+fn share(window: u32, rtt: u32) -> usize {
+  var part = @cast<usize>(window) / (rtt < NEAR ? NEAR_SHARE : WINDOW_SHARE)
+  return part > DRAUGHT ? DRAUGHT : (part < SIP ? 1 : part)
+}
+
+/// readResponseInto for a stream that can wait for more than the next piece.
+/// `expect` tells it how much the peer still has to send, around each read in
+/// a large body or chunk. After an error the stream is of no more use.
+pub fn receive<T>(msg: &mut Message, buffer: &mut [u8], stream: &mut T, maxBody: usize, headOnly: bool,
+  expect: *fn(&mut T, &mut Draught, usize)) -> Result<bool, HttpError> {
+  msg.clear()
+  var outcome = follow<T>(msg, buffer, stream, Incoming.response(maxBody, headOnly), expect)
+  if let .Err(_) = outcome { msg.clear() }
+  return outcome
+}
+
+/// receive without clearing the message after an error.
+pub fn follow<T>(msg: &mut Message, buffer: &mut [u8], stream: &mut T, incoming: Incoming,
+  expect: *fn(&mut T, &mut Draught, usize)) -> Result<bool, HttpError> {
+  var state = incoming
+  var draught = Draught.new()
+  while (true) {
+    _ = try state.run(msg, buffer, stream, LARGE)
+    if (state.done()) return .Ok(true)
+    expect(stream, &mut draught, state.due())
+    while (state.due() >= LARGE) {
+      if (try state.receive(msg, stream) == 0) return .Err(.Incomplete)
+      expect(stream, &mut draught, state.due())
+    }
+  }
+}
+
+/// The `expect` of a plain connection.
+pub fn plain(stream: &mut TcpStream, draught: &mut Draught, due: usize) { stream.wakeFor(draught.next(stream, due)) }
+
+static if (Build.isTest) {
+  // Sends a head, `size` bytes and a tail, and checks what it is told: never
+  // more than is still to come, or a reader could wait for ever.
+  struct Announced { head: str, size: usize, tail: str, told: usize, most: usize, last: usize }
+
+  impl Reader for Announced {
+    fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+      var text = self.head.len != 0 ? self.head : self.tail
+      var body = self.head.len == 0 && self.size != 0
+      var n = body ? self.size : text.len
+      if (n > 50000) n = 50000
+      if (n > buf.len) n = buf.len
+      for (var i: usize = 0; i < n; i++) buf[i] = body ? 'x' : text[i]
+      if (body) self.size -= n
+      else if (self.head.len != 0) self.head = self.head[n..]
+      else self.tail = self.tail[n..]
+      return .Ok(n)
+    }
+  }
+
+  fn trust(stream: &mut Announced, draught: &mut Draught, n: usize) {}
+
+  fn hear(stream: &mut Announced, draught: &mut Draught, n: usize) {
+    expectTrue(n <= stream.size)
+    if (n > stream.most) stream.most = n
+    stream.told++
+    stream.last = n
+  }
+}
+
+test "HTTP tells a stream how much of a large body is due and never more" {
+  var msg = Message.new(testAlloc())
+  var buffer: [1024]u8 = {}
+  var fixed: Announced = { "HTTP/1.1 200 OK\r\nContent-Length: 600000\r\n\r\n", 600000, "", 0, 0, 0 }
+  expectOk(receive<Announced>(&mut msg, buffer[..], &mut fixed, 600000, false, hear))
+  expectEqual(msg.body().len, 600000usize)
+  expectEqual(fixed.most, 600000usize)
+  // The last word lets the stream wake up for each byte again.
+  expectTrue(fixed.told > 1 && fixed.last < LARGE && msg.allowsReuse())
+  var chunked: Announced = {
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\ny\r\n493e0\r\n", 300000, "\r\n0\r\n\r\n", 0, 0, 0
+  }
+  expectOk(receive<Announced>(&mut msg, buffer[..], &mut chunked, 600000, false, hear))
+  expectEqual(msg.body().len, 300001usize)
+  expectTrue(chunked.told != 0 && chunked.last < LARGE)
+  var small: Announced = { "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", 100000, "", 0, 0, 0 }
+  expectOk(receive<Announced>(&mut msg, buffer[..], &mut small, 600000, false, hear))
+  expectEqual(small.told, 0usize)
+  var cut: Announced = { "HTTP/1.1 200 OK\r\nContent-Length: 600000\r\n\r\n", 599999, "", 0, 0, 0 }
+  // The word of the head is all there is, so this one says too much.
+  expectEqual(expectErr(receive<Announced>(&mut msg, buffer[..], &mut cut, 600000, false, trust)), HttpError.Incomplete)
+  expectEqual(msg.body().len, 0usize)
+}
+
+test "A download waits for a share of the window that a distant sender can spare" {
+  expectEqual(share(65536, 100), 1usize)
+  expectEqual(share(400000, 100), 100000usize)
+  expectEqual(share(400000, 20000), 1usize)
+  expectEqual(share(1600000, 20000), 100000usize)
+  expectEqual(share(~0u32, 20000), DRAUGHT)
+}
+
+static if (Build.isTest && Target.os == TargetOs.Linux) {
+  test "A read that waits for much returns what is there at the timeout, and the next message is not held up" {
+    var listener = expectOk(TcpListener.bind(Endpoint.loopback(0), 1))
+    var client = expectOk(TcpStream.connectTimeoutMs(expectOk(listener.localAddress()), 2000))
+    var server = expectSome(expectOk(listener.acceptTimeoutMs(2000)))
+    expectTrue(client.useKernelTimeouts())
+    var data = expectOk(ByteBuf.withCapacity(testAlloc(), 300000))
+    expectOk(data.pushRepeated('x', 300000))
+    var whole = data.asMutBytes()
+    var draught: Draught = { DRAUGHT, 0 }
+    plain(&mut client, &mut draught, whole.len)
+    client.setReadTimeoutMs(30)
+    _ = expectOk(server.writeAll("abcde"))
+    var began = os.monotonicNowMs()
+    expectEqual(expectOk(client.read(whole)), 5usize)
+    expectTrue(os.monotonicNowMs() - began >= 20)
+    expectEqual(expectErr(client.read(whole)), NetError.Timeout)
+    // The timeout has taken the wait back. The next read asks for it again.
+    plain(&mut client, &mut draught, whole.len - 5)
+    client.setReadTimeoutMs(5000)
+    _ = expectOk(server.writeAll(whole[..140000]))
+    var got = expectOk(client.read(whole))
+    expectTrue(got >= DRAUGHT)
+    // One more could now wait for more than is left.
+    began = os.monotonicNowMs()
+    plain(&mut client, &mut draught, whole.len - 5 - got)
+    while (got < 140000) got += expectOk(client.read(whole))
+    _ = expectOk(server.writeAll("x"))
+    expectEqual(expectOk(client.read(whole)), 1usize)
+    // The end of the stream wakes a read too.
+    plain(&mut client, &mut draught, whole.len)
+    server.close()
+    expectEqual(expectOk(client.read(whole)), 0usize)
+    expectTrue(os.monotonicNowMs() - began < 2500)
+  }
+}
