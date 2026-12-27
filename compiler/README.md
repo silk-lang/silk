@@ -51,7 +51,7 @@ the command:
 compiler/src/driver/static_start/build-compiler.sh build/own-start
 ```
 
-Such a compiler still loads libc for LLVM, for `LD_PRELOAD`, and with `SILK_SYSTEM_LIBC=1`
+Such a compiler still loads libc for LLVM, for `LD_PRELOAD` and `/etc/ld.so.preload`, and with `SILK_SYSTEM_LIBC=1`
 in the environment.
 
 A profile of what the compiler does most makes it 3 to 9% faster. The Linux releases are built

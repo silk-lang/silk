@@ -4,7 +4,9 @@
 # Prints what to add to the command that builds the compiler. Needs Clang.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-out=$(mkdir -p "$1" && cd "$1" && pwd)
+# As it was given: the caller splits what is printed at spaces, which the path of a checkout can have.
+out=$1
+mkdir -p "$out"
 clang=${CLANG:-clang}
 # `find` looks for names by halves.
 sed -n 's/^  {"\([^"]*\)", .*},$/\1/p' "$here/compiler.c" | LC_ALL=C sort -c
