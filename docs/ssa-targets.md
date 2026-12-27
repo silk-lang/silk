@@ -2,7 +2,9 @@
 
 The Silk and C direct frontends pass an explicit `SsaTarget` into
 `ssa_pipeline.prepareWithData`. The Wasm frontend selects scalar or SIMD
-mode in `prepareWasm`. The generic entry point keeps target-specific
+mode in `prepareWasm`: SIMD at `-O3` or with `-msimd128`, unless
+`-mno-simd128` is given. `wasm_features.usesSimd` decides it for LLVM too,
+which gets it as a target feature. The generic entry point keeps target-specific
 optimizations disabled. LLVM runs its own optimization pipeline.
 
 ## Where to add a transformation
