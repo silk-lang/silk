@@ -738,10 +738,8 @@ int mallopt(int option, int value) {
   return 0;
 }
 
-void *sbrk(i64 change) {
-  (void)change;
-  return (void *)fail(ENOMEM);
-}
+/* Tells where the heap ends. What `malloc` gives beyond that lies in a mapping. */
+void *sbrk(i64 change) { return change == 0 ? heapEnd : (void *)fail(ENOMEM); }
 
 void *mmap(void *at, u64 size, int protection, int flags, int fd, i64 offset) {
   return (void *)check(__silk_rt_syscall((i64)at, (i64)size, protection, flags, fd, offset, SYS_mmap));

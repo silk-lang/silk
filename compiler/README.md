@@ -41,6 +41,23 @@ The recipe requests four linker workers. The ThinLTO driver currently forwards
 only library paths and libraries, so LLD can use more workers.
 macOS release builds continue to use ordinary LLVM O2.
 
+A profile of what the compiler does most makes it 3 to 9% faster. The Linux releases are built
+with one. To do the same, with `llvm-18` and `libclang-rt-18-dev` installed as well:
+
+```sh
+tools/build-profile.sh build/stage1/silk build/silk.profdata
+SILK_PROFILE=build/silk.profdata tools/build-silk.sh
+```
+
+The first script builds a compiler that counts, and lets it compile parts of this repository,
+which takes about three minutes on four cores. It must never compile the benchmarks that Silk is
+measured with. The same sources and the same profile give the same compiler, but two profiles
+differ a little, so keep the file. Make a new one for new sources: after 50,000 changed lines hardly
+any of the gain was left, and the compiler was 12% larger.
+
+macOS has not been tried. A profile from Linux fits only part of the functions there, so it needs
+its own, and a Clang 18 with its profile runtime, since Apple's reads other profile versions.
+
 To advance the seed, verify both native builds of a published release,
 then update the ID and both SHA-256 values together from
 [the manifest](https://releases.silklang.org/releases.json). The installer's
