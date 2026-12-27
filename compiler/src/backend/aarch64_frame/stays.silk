@@ -2,9 +2,11 @@
 //!
 //! A value has one home for as long as it lives, and one that meets a use of every register somewhere has it in
 //! memory. Between two calls there often is a register that nothing uses, so several reads there can share one load.
-//! Such a stretch may go on into the next block where that can only be entered from this one.
+//! Such a stretch may cover any run of blocks that is entered only through the first one, and has all of each loop in it.
 //!
-//! The home in memory keeps the value all the time. So the emitter may end a stay early, or not begin it at all.
+//! Float constants that come from memory have such stays too.
+//!
+//! The home in memory keeps the value all the time, also one that has a register from where it is made. So the emitter may end a stay early, or not begin it at all.
 import backend.aarch64_frame.busy {
   Busy,
   FP_CALLERS,
@@ -17,7 +19,8 @@ import backend.aarch64_frame.busy {
   gpReg,
 }
 import backend.aarch64_frame.liveness { hasPointInRange }
-import backend.aarch64_frame.types { Interval, MemFuse, Stay, USIZE_MAX }
+import backend.aarch64_encode as enc
+import backend.aarch64_frame.types { Interval, MemFuse, Stay, USIZE_MAX, regNone }
 import backend.ssa_function { BlockExit, Operation, SsaFunction, none }
 import std.collections.slice as slice
 import std.collections.vec { Vec }
@@ -31,8 +34,12 @@ pub struct StayInputs<'a> {
   pub order: &'a [usize],
   pub starts: &'a [usize],
   pub exits: &'a [usize],
+  // How deep in loops each block lies.
+  pub depths: &'a [usize],
   pub intervals: &'a [Interval],
   pub sizes: &'a [usize],
+  // The vector registers, among them those of constants for the whole function.
+  pub vectors: &'a [u8],
   // The places in memory, zero for a value without one.
   pub offsets: &'a [i64],
   // Not zero for the values that must be in memory.
@@ -66,16 +73,21 @@ pub struct StayBank<'a> {
 }
 
 struct Read {
+  // The position of its block in the order of emission.
+  rank: usize,
   // The value named, which may share the home of the one the read is listed for.
   named: usize,
   point: usize,
+  // Whether the instruction before makes the value. Nothing may read it here.
+  isMade: bool,
   // One-based, with zero ending the list.
   next: usize,
 }
 
 struct Wanted {
   value: usize,
-  reads: usize,
+  // How often it is read, by the estimate for loops.
+  weight: u64,
 }
 
 // The first and last read of each value, one-based, and at how many points it is read.
@@ -83,10 +95,16 @@ struct Walk {
   heads: Vec<usize>,
   tails: Vec<usize>,
   counts: Vec<usize>,
+  weights: Vec<u64>,
+  // Whether some block makes the value and may read it at once.
+  isMade: Vec<bool>,
+  // The block that is looked at.
+  rank: usize,
+  weight: u64,
 }
 
-fn byReads(a: &Wanted, b: &Wanted) -> Ordering {
-  if (a.reads != b.reads) { return a.reads > b.reads ? Ordering.Less : Ordering.Greater }
+fn byWeight(a: &Wanted, b: &Wanted) -> Ordering {
+  if (a.weight != b.weight) { return a.weight > b.weight ? Ordering.Less : Ordering.Greater }
   return a.value < b.value ? Ordering.Less : a.value > b.value ? Ordering.Greater : Ordering.Equal
 }
 
@@ -103,21 +121,39 @@ fn isInMemory(from: &StayInputs, value: usize) -> bool {
   return !kind.isVector() && !kind.isUnit() && (kind.isFloat() ? kind.bits == 32 || kind.bits == 64 : kind.bits <= 64)
 }
 
+// Whether `value` is a constant that takes a load from memory at each read.
+fn isLoadedConstant(from: &StayInputs, value: usize) -> bool {
+  const v = @cast<u64>(value)
+  const kind = from.function.value(v).kind
+  if (!from.function.isBits(v) || !kind.isFloat() || kind.isVector() || from.vectors[value] != regNone()) { return false }
+  if (kind.bits != 32 && kind.bits != 64) { return false }
+  const low = kind.bits == 64 ? from.function.constantOf(v).low : from.function.constantOf(v).low & 0xFFFFFFFF
+  return low != 0 && match enc.encodeFmovImm(kind.bits == 64, low) { .Some(_) => false, .None => true }
+}
+
+fn addRead(walk: &mut Walk, reads: &mut Vec<Read>, home: usize, named: usize, point: usize, isMade: bool) -> Result<bool, AllocError> {
+  const last = walk.tails.asSlice()[home]
+  const isKnown = last != 0 && reads.asSlice()[last - 1].point == point && reads.asSlice()[last - 1].named == named
+  if (isKnown && !reads.asSlice()[last - 1].isMade) { return .Ok(true) }
+  if (last == 0 || reads.asSlice()[last - 1].point != point) { walk.counts.asMutSlice()[home] += 1 }
+  walk.weights.asMutSlice()[home] += walk.weight
+  if (isMade) { walk.isMade.asMutSlice()[home] = true }
+  try reads.push(Read { .rank = walk.rank, .named = named, .point = point, .isMade = isMade, .next = 0 })
+  const count = reads.len()
+  if (last == 0) { walk.heads.asMutSlice()[home] = count } else { reads.asMutSlice()[last - 1].next = count }
+  walk.tails.asMutSlice()[home] = count
+  return .Ok(true)
+}
+
 fn noteRead(from: &StayInputs, walk: &mut Walk, reads: &mut Vec<Read>, value: u64, point: usize, depth: usize) -> Result<bool, AllocError> {
   const named = @cast<usize>(value)
-  if (value == none() || named >= from.offsets.len || from.function.isConstant(value)) { return .Ok(false) }
+  if (value == none() || named >= from.offsets.len) { return .Ok(false) }
+  if (from.function.isConstant(value)) { return isLoadedConstant(from, named) ? addRead(walk, reads, named, named, point, false) : .Ok(false) }
   if (isInMemory(from, named)) {
     const home = named < from.aliases.len && from.aliases[named] != USIZE_MAX ? from.aliases[named] : named
     // Whatever is read outside its interval may have lost its place to another value.
     if (point <= from.intervals[home].start || point > from.intervals[home].end) { return .Ok(false) }
-    const last = walk.tails.asSlice()[home]
-    if (last != 0 && reads.asSlice()[last - 1].point == point && reads.asSlice()[last - 1].named == named) { return .Ok(true) }
-    if (last == 0 || reads.asSlice()[last - 1].point != point) { walk.counts.asMutSlice()[home] += 1 }
-    try reads.push(Read { .named = named, .point = point, .next = 0 })
-    const count = reads.len()
-    if (last == 0) { walk.heads.asMutSlice()[home] = count } else { reads.asMutSlice()[last - 1].next = count }
-    walk.tails.asMutSlice()[home] = count
-    return .Ok(true)
+    return addRead(walk, reads, home, named, point, false)
   }
   // An instruction that another one took in reads its operands there.
   const producer = from.function.producerOf(value)
@@ -130,6 +166,14 @@ fn noteRead(from: &StayInputs, walk: &mut Walk, reads: &mut Vec<Read>, value: u6
 fn noteInstruction(from: &StayInputs, walk: &mut Walk, reads: &mut Vec<Read>, id: usize, point: usize) -> Result<bool, AllocError> {
   const operands = from.function.operandsOf(id)
   for (var i: usize = 0; i < operands.len; i++) { _ = try noteRead(from, walk, reads, operands[i], point, 0) }
+  const inst = from.function.instructionRef(id)
+  const results = inst.resultCount()
+  for (var i: usize = 0; i < results; i++) {
+    const made = @cast<usize>(inst.result) + i
+    if (made < from.offsets.len && isInMemory(from, made) && point < from.intervals[made].end) {
+      _ = try addRead(walk, reads, made, made, point + 1, true)
+    }
+  }
   if (id < from.memFuse.len && from.memFuse[id] != USIZE_MAX) {
     const address = &from.memFuses[from.memFuse[id]]
     _ = try noteRead(from, walk, reads, address.base, point, 0)
@@ -173,60 +217,17 @@ fn nextPoint(reads: &[Read], at: usize) -> usize {
   return next
 }
 
+// Whether something reads the value at the point of `at`, where it is new.
+fn isReadAt(reads: &[Read], at: usize) -> bool {
+  const next = reads[at - 1].next
+  return next != 0 && reads[next - 1].point == reads[at - 1].point
+}
+
 // The registers that keep a value loaded before `from` until `to` is done with it.
 fn keepers(bank: &StayBank, from: usize, to: usize) -> u32 {
   if (!hasPointInRange(bank.clobbers, from, to)) { return bank.saved | (bank.isFloat ? FP_CALLERS : GP_CALLERS) }
   if (hasPointInRange(bank.otherClobbers, from, to) || (to > from && hasPointInRange(bank.calls, from, to - 1))) { return bank.saved }
   return bank.saved | (bank.isFloat ? FP_NEVER_ABI : GP_AT_CALLS)
-}
-
-// Gives the value with the reads from `head` on a register wherever two or more of them can share it.
-fn takeStretches(a: AllocRef, bank: &mut StayBank, reads: &[Read], home: usize, head: usize, stays: &mut Vec<Stay>) -> Result<bool, AllocError> {
-  var at = head
-  while (at != 0) {
-    // The load comes right before the first instruction that reads the value, so the register has to be free there.
-    const from = reads[at - 1].point
-    var busy = bank.taken
-    var known = from
-    var best: u32 = 0
-    var stop = nextPoint(reads, at)
-    const second = stop
-    while (stop != 0) {
-      const to = reads[stop - 1].point
-      busy |= try bank.busy.over(a, &span(known, to), false)
-      const free = keepers(bank, from, to) & ~busy
-      if (free == 0) { break }
-      best = free
-      known = to
-      stop = nextPoint(reads, stop)
-    }
-    if (best == 0) {
-      at = second
-      continue
-    }
-    const bit = @cast<usize>(@ctz(best))
-    bank.busy.take(bit, &span(from, known))
-    const reg = bank.isFloat ? fpReg(bit) : gpReg(bit)
-    const first = stays.len()
-    try stays.push(Stay { .value = home, .from = from, .to = known, .reg = reg, .isFloat = bank.isFloat, .isLoaded = true })
-    for (; at != stop; at = reads[at - 1].next) {
-      const named = reads[at - 1].named
-      var isKnown = false
-      for (var s = first; s < stays.len(); s++) { if (stays.asSlice()[s].value == named) { isKnown = true } }
-      if (!isKnown) {
-        try stays.push(Stay { .value = named, .from = from, .to = known, .reg = reg, .isFloat = bank.isFloat, .isLoaded = false })
-      }
-    }
-  }
-  return .Ok(true)
-}
-
-// Whether `next` comes right after `b` and is entered only from there.
-fn goesOn(from: &StayInputs, entries: &[usize], b: usize, next: usize) -> bool {
-  if (entries[next] != 1 || next == 0) { return false }
-  const edges = from.function.block(b).edges.asSlice()
-  for (var e: usize = 0; e < edges.len; e++) { if (edges[e].block == next) { return true } }
-  return false
 }
 
 // Whether `b` does more than to compare and branch. The emitter may repeat a block that does not in front of a jump to
@@ -252,54 +253,143 @@ fn isCold(from: &StayInputs, b: usize) -> bool {
   return exit == BlockExit.Trap || exit == BlockExit.Unreachable || (from.leaf != USIZE_MAX && (b == 0 || b == from.leaf))
 }
 
+// Blocks a stretch may cover at most.
+const MOST_BLOCKS: usize = 200
+
+// By the order of emission, the first and the last block that each block is entered from.
+struct Entries {
+  lows: Vec<usize>,
+  highs: Vec<usize>,
+}
+
+fn findEntries(a: AllocRef, from: &StayInputs) -> Result<Entries, AllocError> {
+  const count = from.order.len
+  var made = Entries { .lows = try Vec<usize>.zeroed(a, count), .highs = try Vec<usize>.zeroed(a, count) }
+  var rankList = try Vec<usize>.zeroed(a, from.function.blockCount())
+  const ranks = rankList.asMutSlice()
+  const lows = made.lows.asMutSlice()
+  const highs = made.highs.asMutSlice()
+  for (var r: usize = 0; r < count; r++) {
+    ranks[from.order[r]] = r
+    lows[r] = USIZE_MAX
+  }
+  // Whoever calls the function enters the first block.
+  if (count != 0) { lows[0] = 0 }
+  for (var r: usize = 0; r < count; r++) {
+    const edges = from.function.block(from.order[r]).edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) {
+      const to = ranks[edges[e].block]
+      if (r < lows[to]) { lows[to] = r }
+      if (r > highs[to]) { highs[to] = r }
+    }
+  }
+  return .Ok(made)
+}
+
+// How far a stretch that begins in block `first` and covers all up to block `covered` has to go to have a read at
+// `point` in block `rank` as well, or 0 if it cannot. A loop that it goes into has to be in it up to the last jump back.
+fn stretchTo(from: &StayInputs, entries: &Entries, first: usize, covered: usize, rank: usize, point: usize) -> usize {
+  const lows = entries.lows.asSlice()
+  const highs = entries.highs.asSlice()
+  var last = rank
+  var end = point
+  for (var r = covered + 1; r <= last; r++) {
+    if (lows[r] < first || lows[r] == USIZE_MAX || r - first > MOST_BLOCKS) { return 0 }
+    if (highs[r] < r) { continue }
+    if (highs[r] > last) { last = highs[r] }
+    const back = from.exits[from.order[highs[r]]]
+    if (back > end) { end = back }
+  }
+  return end
+}
+
+// Gives the value with the reads from `head` on a register wherever two or more of them can share it.
+fn takeStretches(a: AllocRef, from: &StayInputs, entries: &Entries, bank: &mut StayBank, reads: &[Read], home: usize, head: usize, stays: &mut Vec<Stay>) -> Result<bool, AllocError> {
+  var at = head
+  while (at != 0) {
+    // The load comes right before the first instruction that reads the value, so the register has to be free there.
+    const start = reads[at - 1].point
+    const first = reads[at - 1].rank
+    const staysInside = !hasWork(from, from.order[first])
+    var busy = bank.taken
+    var known = start
+    var covered = first
+    // One read is enough for a value that needs no load.
+    var best = reads[at - 1].isMade && isReadAt(reads, at) ? keepers(bank, start, start) & ~busy & ~(try bank.busy.over(a, &span(start, start), false)) : 0u32
+    var stop = nextPoint(reads, at)
+    const second = stop
+    while (stop != 0) {
+      const next = reads[stop - 1]
+      if (staysInside && next.rank != first) { break }
+      var to = next.point
+      if (next.rank > covered) { to = stretchTo(from, entries, first, covered, next.rank, to) }
+      if (to == 0) { break }
+      if (to > known) {
+        busy |= try bank.busy.over(a, &span(known, to), false)
+        const free = keepers(bank, start, to) & ~busy
+        if (free == 0) { break }
+        best = free
+        known = to
+      }
+      if (next.rank > covered) { covered = next.rank }
+      // What a loop brought in is covered too.
+      while (covered + 1 < from.order.len && from.exits[from.order[covered + 1]] <= known) { covered++ }
+      stop = nextPoint(reads, stop)
+    }
+    if (best == 0) {
+      at = second
+      continue
+    }
+    const bit = @cast<usize>(@ctz(best))
+    bank.busy.take(bit, &span(start, known))
+    const reg = bank.isFloat ? fpReg(bit) : gpReg(bit)
+    const mine = stays.len()
+    try stays.push(Stay { .value = home, .from = start, .to = known, .reg = reg, .isFloat = bank.isFloat, .isLoaded = true, .isMade = reads[at - 1].isMade })
+    for (; at != stop; at = reads[at - 1].next) {
+      const named = reads[at - 1].named
+      var isKnown = false
+      for (var s = mine; s < stays.len(); s++) { if (stays.asSlice()[s].value == named) { isKnown = true } }
+      if (!isKnown) {
+        try stays.push(Stay { .value = named, .from = start, .to = known, .reg = reg, .isFloat = bank.isFloat, .isLoaded = false, .isMade = false })
+      }
+    }
+  }
+  return .Ok(true)
+}
+
 /// The stays worth having, by where they begin.
 pub fn findStays(a: AllocRef, from: &StayInputs, general: &mut StayBank, floating: &mut StayBank) -> Result<Vec<Stay>, AllocError> {
   var stays = Vec<Stay>.new(a)
   const count = from.offsets.len
   var any = false
-  for (var v: usize = 0; v < count && !any; v++) { any = isInMemory(from, v) }
+  for (var v: usize = 0; v < count && !any; v++) { any = isInMemory(from, v) || isLoadedConstant(from, v) }
   if (!any) { return .Ok(stays) }
-  const blockCount = from.function.blockCount()
-  var entryList = try Vec<usize>.zeroed(a, blockCount)
-  const entries = entryList.asMutSlice()
-  for (var b: usize = 0; b < blockCount; b++) {
-    const edges = from.function.block(b).edges.asSlice()
-    for (var e: usize = 0; e < edges.len; e++) { if (edges[e].block < blockCount) { entries[edges[e].block] += 1 } }
+  var entries = try findEntries(a, from)
+  var walk = Walk {
+    .heads = try Vec<usize>.zeroed(a, count), .tails = try Vec<usize>.zeroed(a, count), .counts = try Vec<usize>.zeroed(a, count),
+    .weights = try Vec<u64>.zeroed(a, count), .isMade = try Vec<bool>.zeroed(a, count), .rank = 0, .weight = 0,
   }
-  var walk = Walk { .heads = try Vec<usize>.zeroed(a, count), .tails = try Vec<usize>.zeroed(a, count), .counts = try Vec<usize>.zeroed(a, count) }
   var reads = Vec<Read>.new(a)
-  var wanted = Vec<Wanted>.new(a)
-  var rank: usize = 0
-  while (rank < from.order.len) {
-    var b = from.order[rank]
-    rank += 1
+  for (var rank: usize = 0; rank < from.order.len; rank++) {
+    const b = from.order[rank]
     if (isCold(from, b)) { continue }
-    reads.clear()
-    wanted.clear()
+    const depth = from.depths[b]
+    walk.rank = rank
+    walk.weight = 1u64 << @cast<u64>((depth > 4 ? 4usize : depth) * 3)
     _ = try noteBlock(from, &mut walk, &mut reads, b)
-    const goesFurther = hasWork(from, b)
-    while (goesFurther && rank < from.order.len && goesOn(from, entries, b, from.order[rank]) && !isCold(from, from.order[rank])) {
-      b = from.order[rank]
-      rank += 1
-      _ = try noteBlock(from, &mut walk, &mut reads, b)
-    }
-    const found = reads.asSlice()
-    for (var i: usize = 0; i < found.len; i++) {
-      const named = found[i].named
-      const home = named < from.aliases.len && from.aliases[named] != USIZE_MAX ? from.aliases[named] : named
-      const times = walk.counts.asSlice()[home]
-      if (times >= 2) { try wanted.push(Wanted { .value = home, .reads = times }) }
-      walk.counts.asMutSlice()[home] = 0
-      walk.tails.asMutSlice()[home] = 0
-    }
-    if (wanted.len() > 1) { slice.sortBy<Wanted>(wanted.asMutSlice(), byReads) }
-    const list = wanted.asSlice()
-    for (var i: usize = 0; i < list.len; i++) {
-      const isFloat = from.function.value(@cast<u64>(list[i].value)).kind.isFloat()
-      const head = walk.heads.asSlice()[list[i].value]
-      if (isFloat) { try takeStretches(a, floating, found, list[i].value, head, &mut stays) } else {
-        try takeStretches(a, general, found, list[i].value, head, &mut stays)
-      }
+  }
+  var wanted = Vec<Wanted>.new(a)
+  for (var v: usize = 0; v < count; v++) {
+    if (walk.counts.asSlice()[v] >= 2 || walk.isMade.asSlice()[v]) { try wanted.push(Wanted { .value = v, .weight = walk.weights.asSlice()[v] }) }
+  }
+  if (wanted.len() > 1) { slice.sortBy<Wanted>(wanted.asMutSlice(), byWeight) }
+  const list = wanted.asSlice()
+  const found = reads.asSlice()
+  for (var i: usize = 0; i < list.len; i++) {
+    const isFloat = from.function.value(@cast<u64>(list[i].value)).kind.isFloat()
+    const head = walk.heads.asSlice()[list[i].value]
+    if (isFloat) { try takeStretches(a, from, &entries, floating, found, list[i].value, head, &mut stays) } else {
+      try takeStretches(a, from, &entries, general, found, list[i].value, head, &mut stays)
     }
   }
   if (stays.len() > 1) { slice.sortBy<Stay>(stays.asMutSlice(), byStart) }
