@@ -32,7 +32,7 @@ import driver.elf_patch { Patcher, UnitKey }
 import driver.macho_incremental { Patcher as MachOPatcher }
 import driver.elf_table { LinkedTable }
 import driver.elf_units { ElfUnits }
-import driver.crew { Crew, Hand, Launch }
+import driver.crew { Crew, Hand, Helpers, Launch, Turn }
 import driver.heap as heap
 import driver.heap { Heap }
 import driver.timeline as timeline
@@ -2111,7 +2111,7 @@ pub fn appendDiagnostic(errors: &mut ByteBuf, path: &[u8], line: u32, col: u32, 
 
 pub fn defaultWorkerCount(opts: &CcOptions) -> usize
 
-pub fn discoverGraph(
+fn discoverWith(
   a: AllocRef,
   target: TargetId,
   opts: &CcOptions,
@@ -2121,6 +2121,8 @@ pub fn discoverGraph(
   persist: &mut PersistCache,
   packages: &mut Graph,
   withTestImports: bool,
+  crew: &Crew,
+  launch: &Launch,
 ) -> Result<TestGraphResult, AllocError> {
   var os = unsafe { @cast<TargetOs>(@cast<u8>(silkTargetOsCode(target))) }
   var root = ByteBuf.new(a)
@@ -2135,7 +2137,7 @@ pub fn discoverGraph(
   if (stdlib.len > 0) { stdOpt = .Some(stdlib) }
   if (!opts.isTestBuild) {
     const empty: &[MG.SourceOverlay] = {}
-    var result = try MG.discoverWithPackages(a, entry, rootOpt, stdOpt, opts.debugLevel > 0, withTestImports, opts.verify, persist, empty, packages, opts.cfgFlags.asSlice(), os, defaultWorkerCount(opts))
+    var result = try MG.discoverWithCrew(a, entry, rootOpt, stdOpt, opts.debugLevel > 0, withTestImports, opts.verify, persist, empty, packages, opts.cfgFlags.asSlice(), os, crew, launch)
     const count = result.graph.modules.len()
     return .Ok(TestGraphResult { .result = result, .projModCount = count })
   }
@@ -2151,6 +2153,23 @@ pub fn discoverGraph(
     canon = .Some("std.testing.runner")
   }
   return MG.discoverWithRunnerPackages(a, entry, runner.asBytes(), runnerRoot, canon, rootOpt, stdOpt, opts.debugLevel > 0, persist, packages, opts.cfgFlags.asSlice(), os)
+}
+
+pub fn discoverGraph(
+  a: AllocRef,
+  target: TargetId,
+  opts: &CcOptions,
+  workingDir: &[u8],
+  entry: &[u8],
+  stdlib: &[u8],
+  persist: &mut PersistCache,
+  packages: &mut Graph,
+  withTestImports: bool,
+) -> Result<TestGraphResult, AllocError> {
+  var system = SystemAllocator.new()
+  const helpers = Helpers.new(system.allocRef(), defaultWorkerCount(opts))
+  const launch = helpers.launch()
+  return discoverWith(a, target, opts, workingDir, entry, stdlib, persist, packages, withTestImports, &helpers.crew, &launch)
 }
 
 fn lessBytes(x: &[u8], y: &[u8]) -> bool {
@@ -2412,6 +2431,8 @@ impl Drop for Workers {
 
 pub owned struct Modules {
   workers: Workers,
+  // Those that discovery had, for the first modules.
+  threads: Option<Arc<BuildThreads>>,
   // The arena for interfaces from the cache.
   lender: Option<AllocRef>,
   // One more for each thread that helps to read them, see `loadInterfaces`.
@@ -2480,6 +2501,7 @@ fn newModules(a: AllocRef) -> Result<Modules, AllocError> {
     .lender = Option<AllocRef>.None,
     .helpers = Vec<AllocRef>.new(a),
     .workers = Workers { .handles = Vec<Hand>.new(a) },
+    .threads = Option<Arc<BuildThreads>>.None,
     .hasWarnings = false,
     .isPatched = false,
     .lacking = Option<Lacking>.None,
@@ -2540,6 +2562,7 @@ pub fn initModulesForGraph(a: AllocRef, graph: &ModuleGraph) -> Result<Modules, 
     .lender = Option<AllocRef>.None,
     .helpers = Vec<AllocRef>.new(a),
     .workers = Workers { .handles = Vec<Hand>.new(a) },
+    .threads = Option<Arc<BuildThreads>>.None,
     .hasWarnings = false,
     .isPatched = false,
     .lacking = Option<Lacking>.None,
@@ -3389,14 +3412,30 @@ owned struct SilkWorkerUnitResult {
 
 unsafe impl Send for SilkWorkerUnitResult {}
 
+// The threads of a build, from the first source that is read to the last module. They hold on to this.
+owned struct BuildThreads {
+  crew: Crew,
+  launch: Launch,
+  alloc: SyncAllocRef,
+  door: Mutex<Door>,
+}
+
+unsafe impl Send for BuildThreads {}
+unsafe impl Sync for BuildThreads {}
+
+// What new threads get, and what those that are there find once there are modules to compile.
+owned struct Door {
+  threads: Option<Arc<BuildThreads>>,
+  pool: Option<Arc<ModulePool>>,
+}
+
 // Workers send owned interfaces and completion events, see `Schedule`.
 owned struct SilkWorkerQueue {
   policy: WarningPolicy,
   cfgFlags: Vec<ByteBuf>,
   cSymbols: Vec<ByteBuf>,
   events: ModuleEvents,
-  crew: Crew,
-  launch: Launch,
+  threads: Arc<BuildThreads>,
   // What the crew does with nothing else to do.
   ahead: Option<LlvmAhead>,
 }
@@ -3586,7 +3625,7 @@ fn compileWorkerModule(
   cfg.backend = spec.backend
   static if (!Build.cfg("allocChecks")) {
     // runModuleWorkerCore uses the shared system allocator in this build.
-    unsafe { cfg.setCrew(&shared.crew, &shared.launch) }
+    unsafe { cfg.setCrew(&shared.threads.get().crew, &shared.threads.get().launch) }
   }
   cfg.wasmSimd = spec.wasmSimd
   cfg.wasmHostImports = spec.wasmHostImports
@@ -3851,8 +3890,8 @@ impl ModulePool {
       var guard = self.pending.lock()
       _ = guard.getMut().push(spec)
     }
-    const queue = self.queue.get()
-    return queue.crew.submit(&queue.launch)
+    const threads = self.queue.get().threads.get()
+    return threads.crew.submit(&threads.launch)
   }
 
   // What the longest chain of modules waits for comes first.
@@ -3867,12 +3906,10 @@ impl ModulePool {
     return work.remove(best)
   }
 
-  // Ends the threads after the modules they are at.
-  fn close(self: &Self, a: AllocRef) -> Workers {
-    var hands = self.queue.get().crew.close(a)
+  // Leaves out the modules that no thread has yet.
+  fn clear(self: &Self) {
     var guard = self.pending.lock()
     guard.getMut().clear()
-    return Workers { .handles = hands }
   }
 
   fn finish(self: &Self, result: SilkWorkerUnitResult) {
@@ -3893,44 +3930,80 @@ impl ModulePool {
   }
 }
 
-fn runModuleWorker(pool: Arc<ModulePool>) -> bool {
-  const queue = pool.get().queue.get()
+fn takeTurn(pool: &ModulePool, turn: Turn) {
+  const queue = pool.queue.get()
+  match turn {
+    .Task => {
+      if let .Some(spec) = pool.receive() {
+        timeline.mark("module", spec.task.modId, false)
+        if let .Ok(r) = runModuleWorkerCore(spec.alloc, &spec) { pool.finish(r) }
+        timeline.mark("module", spec.task.modId, true)
+        queue.events.send(ModuleEvent { .id = spec.task.modId, .iface = Option<ModuleInterface>.None })
+      }
+    },
+    .Extra => {
+      if let .Some(ahead) = &queue.ahead { _ = queue.threads.get().crew.submitExtras(ahead.work(), &queue.threads.get().launch) }
+    },
+    .End => {},
+  }
+}
+
+fn runBuildThread(threads: Arc<BuildThreads>) -> bool {
+  const own = threads.get()
+  var pool = Option<Arc<ModulePool>>.None
   while (true) {
-    match queue.crew.serve() {
-      .Task => {
-        if let .Some(spec) = pool.get().receive() {
-          timeline.mark("module", spec.task.modId, false)
-          if let .Ok(r) = runModuleWorkerCore(spec.alloc, &spec) {
-            pool.get().finish(r)
-          }
-          timeline.mark("module", spec.task.modId, true)
-          queue.events.send(ModuleEvent { .id = spec.task.modId, .iface = Option<ModuleInterface>.None })
-        }
-      },
-      .Extra => {
-        if let .Some(ahead) = &queue.ahead { _ = queue.crew.submitExtras(ahead.work(), &queue.launch) }
-      },
-      .End => { return true },
+    const turn = own.crew.serve()
+    if (Type.isVariant(&turn, .End)) { return true }
+    // The modules come after discovery, but before any other turn.
+    if (Type.isVariant(&pool, .None)) {
+      var guard = own.door.lock()
+      if let .Some(found) = &guard.get().pool { pool = .Some(found.clone()) }
     }
+    if let .Some(found) = &pool { takeTurn(found.get(), turn) }
   }
   return true
 }
 
-// Where threads that start later find their pool.
-owned struct PoolDoor {
-  pool: Option<Arc<ModulePool>>,
-  alloc: SyncAllocRef,
-}
-
-fn startModuleWorker(at: *const void) -> Option<Hand> {
-  var door = unsafe { &*@cast<*const PoolDoor>(at) }
-  if let .Some(pool) = &door.pool {
-    if let .Ok(hand) = unsafe {
-      start<Arc<ModulePool>, bool>(door.alloc, pool.clone(), &runModuleWorker, PARSER_STACK_BYTES)
-    }
-    { return .Some(hand) }
+fn startBuildThread(at: *const void) -> Option<Hand> {
+  const threads = unsafe { &*@cast<*const BuildThreads>(at) }
+  var own = Option<Arc<BuildThreads>>.None
+  {
+    var guard = threads.door.lock()
+    if let .Some(found) = &guard.get().threads { own = .Some(found.clone()) }
+  }
+  if let .Some(arg) = own {
+    if let .Ok(hand) = unsafe { start<Arc<BuildThreads>, bool>(threads.alloc, arg, &runBuildThread, PARSER_STACK_BYTES) } { return .Some(hand) }
   }
   return .None
+}
+
+fn newThreads(alloc: SyncAllocRef, workers: usize) -> Result<Arc<BuildThreads>, AllocError> {
+  var threads = try Arc<BuildThreads>.new(alloc, BuildThreads {
+    .crew = Crew.withOwner(alloc.asAllocRef(), workers), .launch = Launch { .context = nullptr, .start = &startBuildThread }, .alloc = alloc,
+    .door = Mutex<Door>.new(Door { .threads = .None, .pool = .None }),
+  })
+  // Nobody else has it yet.
+  unsafe { (*@cast<*BuildThreads>(threads.get())).launch.context = @cast<*const void>(threads.get()) }
+  {
+    var guard = threads.get().door.lock()
+    guard.getMut().threads = .Some(threads.clone())
+  }
+  return .Ok(threads)
+}
+
+// Lets the threads end once they have done what they are at. Without that they would wait forever.
+fn closeThreads(a: AllocRef, threads: &BuildThreads) -> Workers {
+  const hands = threads.crew.close(a)
+  var guard = threads.door.lock()
+  _ = replace(guard.getMut(), Door { .threads = .None, .pool = .None })
+  return Workers { .handles = hands }
+}
+
+// Sees to it that the threads of a build end, however that ends.
+owned struct Team { threads: Arc<BuildThreads>, alloc: AllocRef }
+
+impl Drop for Team {
+  fn drop(self: &mut Self) { _ = closeThreads(self.alloc, self.threads.get()) }
 }
 
 // Stands for the options that decide what becomes of a source of the standard library.
@@ -4688,11 +4761,11 @@ fn offerAhead(b: BuildCtx, graph: &ModuleGraph, queue: &SilkWorkerQueue, mods: &
     .id = @cast<usize>(id), .needs = needs, .fragments = try ByteBuf.fromSlice(wa, code), .place = place,
     .file = try ByteBuf.fromSlice(wa, node.filePath.asBytes()), .prefix = try localPrefix(wa, names.asSlice(), 0),
   })
-  if (!queue.crew.submitExtras(1, &queue.launch)) { ahead.discard() }
+  if (!queue.threads.get().crew.submitExtras(1, &queue.threads.get().launch)) { ahead.discard() }
   return .Ok(true)
 }
 
-// The modules of a build on their way through the threads. One thread at a time has it (`ModuleEvents.run`):
+// The modules of a build on their way through the threads. One thread at a time has it (`ModuleEvents.begin`):
 // only that one touches the ready set, the cache and the table of interfaces.
 struct Schedule<'a> {
   b: BuildCtx<'a>,
@@ -4713,12 +4786,12 @@ struct Schedule<'a> {
 fn attendModules(at: *const void) -> bool {
   var s = unsafe { &mut *@cast<*Schedule<'static>>(at) }
   match advance(s) {
-    .Ok(waits) => { return !waits },
-    .Err(e) => {
-      s.outcome = .Err(e)
-      return true
-    },
+    .Ok(waits) => { if (waits) { return false } },
+    .Err(e) => { s.outcome = .Err(e) },
   }
+  // The thread of the build has waited for this.
+  s.queue.get().threads.get().crew.release()
+  return true
 }
 
 // Starts what can start and takes in what is done. True while threads are at work, otherwise
@@ -4839,9 +4912,9 @@ fn planAhead(b: BuildCtx, encodePerMod: bool) -> Result<Option<LlvmAhead>, Alloc
 
 fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodePerMod: bool, cacheable: bool,
   cSymbols: &[ByteBuf], mods: &mut Modules, persist: &mut PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  const threads = match &mods.threads { .Some(found) => found.clone(), .None => try newThreads(b.workerAlloc, workers) }
   var n = graph.modules.len()
   var wa = b.workerAlloc.asAllocRef()
-  var door = PoolDoor { .pool = Option<Arc<ModulePool>>.None, .alloc = b.workerAlloc }
   // Reserve both queues before launching any workers so a failed
   // allocation in a worker can always report completion.
   var queue = try Arc<SilkWorkerQueue>.new(b.workerAlloc, SilkWorkerQueue {
@@ -4849,8 +4922,7 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     .cfgFlags = try cloneFlags(wa, b.opts.cfgFlags.asSlice()),
     .cSymbols = try cloneFlags(wa, cSymbols),
     .events = try ModuleEvents.new(wa, n),
-    .crew = Crew.new(wa, workers),
-    .launch = Launch { .context = @cast<*const void>(&door), .start = &startModuleWorker },
+    .threads = threads.clone(),
     .ahead = try planAhead(b, encodePerMod),
   })
   var plan = try newSchedule(b.alloc, graph)
@@ -4859,25 +4931,35 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     .pending = Mutex<Vec<ModuleWorkerSpec>>.new(try Vec<ModuleWorkerSpec>.withCapacity(wa, n)),
     .finished = Mutex<Vec<SilkWorkerUnitResult>>.new(try Vec<SilkWorkerUnitResult>.withCapacity(wa, n)),
   })
-  door.pool = .Some(pool.clone())
+  {
+    var guard = threads.get().door.lock()
+    guard.getMut().pool = .Some(pool.clone())
+  }
   var schedule = Schedule {
     .b = b, .graph = graph, .plan = &mut plan, .queue = &queue, .pool = &pool, .encodePerMod = encodePerMod, .cacheable = cacheable,
     .mods = mods, .persist = persist, .errors = errors, .active = 0, .outcome = .Ok(false),
   }
-  unsafe { queue.get().events.run(&attendModules, @cast<*const void>(&schedule)) }
+  if (!unsafe { queue.get().events.begin(&attendModules, @cast<*const void>(&schedule)) }) {
+    while (true) {
+      const turn = threads.get().crew.assist()
+      if (Type.isVariant(&turn, .End)) { break }
+      takeTurn(pool.get(), turn)
+    }
+  }
   const outcome = schedule.outcome
   if let .Some(ahead) = &queue.get().ahead {
     if (match &outcome { .Ok(whole) => *whole, .Err(_) => false }) { ahead.finish() } else { ahead.discard() }
   }
   // On early exit discard queued work and wait for in-flight jobs, which can still hold pointers
   // to published slots.
-  var threads = pool.get().close(b.alloc)
+  pool.get().clear()
+  var workersLeft = closeThreads(b.alloc, threads.get())
   if (!(try outcome)) { return .Ok(false) }
   if (plan.nextLevel != graph.levels.len()) {
     try errors.pushStr("silk: incomplete parallel module graph\n")
     return .Ok(false)
   }
-  mods.workers = threads
+  mods.workers = workersLeft
   return .Ok(true)
 }
 
@@ -6588,7 +6670,12 @@ fn compileGraph(
   persist.lendsScans = true
   // An optimized program finds what it needs in what its first build kept.
   persist.seeksUnreached = b.omits && (b.cfg.emitDebug || !persist.hasCommitted())
-  var discovery = try discoverGraph(unsafe { AllocRef.from(&mut arena) }, b.target.id(), opts, b.workingDir, entry, stdlib, persist, &mut packages, false)
+  const team = Team { .threads = try newThreads(b.workerAlloc, defaultWorkerCount(opts)), .alloc = a }
+  const threads = team.threads.get()
+  // A first build has work for all of them at once.
+  if (!persist.hasCommitted()) { threads.crew.gather(&threads.launch) }
+  var discovery = try discoverWith(unsafe { AllocRef.from(&mut arena) }, b.target.id(), opts, b.workingDir, entry, stdlib, persist, &mut packages, false,
+    &threads.crew, &threads.launch)
   if (b.omits && discovery.result.ok && (b.cfg.emitDebug || (try ReachCache.isNew(&discovery.result.graph, persist, partsKey(b))))) {
     try ReachCache.findLeftOut(a, &mut discovery.result.graph, persist, b.cfg.emitDebug)
   }
@@ -6630,6 +6717,7 @@ fn compileGraph(
   if (opts.trace) { timeline.start() }
   Events.phase(a, "compiling")
   var mods = try initModulesForGraph(a, &discovery.result.graph)
+  mods.threads = .Some(team.threads.clone())
   mods.places = try placesTable(a, opts, &discovery.result.graph)
   mods.lender = .Some(unsafe { AllocRef.from(&mut arena) })
   for (var i: usize = 0; i < helperCount; i++) {
