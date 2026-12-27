@@ -63,7 +63,11 @@ Neither opens `../fixtures` unless an import actually reaches it.
 
 - **No task file:** the built-in task uses `<source>/main.silk` and names the target after the
   package. With neither file, the default is `src/main.silk`. Direct-file compilation and `--root`
-  do not opt into manifest resolution.
+  do not opt into manifest resolution. `silk test FILE` and `silk verify FILE` without `--root` do: they
+  read the nearest `silk.toml` whose source directory holds the file.
+- **Libraries:** in a package with `<source>/lib.silk` and no `main.silk`, `silk build` checks all that
+  `lib.silk` leads to and writes no artifact, and `silk test` runs the tests in it. A module that only a
+  `pub import` names is part of both, though a program that depends on the package can leave it out.
 - **Target policy:** omitting `.dependencies` makes every declared alias available on demand.
   `build.only(names)` narrows that set. To permit none, declare `none: [0]str = {};` and pass
   `build.only(none)`. An unknown alias in the selection fails at the target; a disabled alias

@@ -1,0 +1,2202 @@
+//! Runs loops over rows of numbers on vectors: sums, clamps, means and filters of samples.
+//!
+//! `vectorize` takes a loop that counts up by one and reads and writes 8, 16 and 32 bits in one
+//! element of each array after another. `backend.ssa_lane_facts` says what a turn calculates and
+//! in which lanes. A turn on vectors does as many elements as the narrowest array has in sixteen
+//! bytes, so values in wider lanes take several registers. The loop as it was gets what is left,
+//! and all when the vectors must not: arrays that overlap, and counters so large that an index
+//! would wrap.
+//!
+//! A row of a few elements, 16 at most of the time, takes its vectors one after another without a
+//! loop. That includes a row whose length is one only known to be at most such a number, as
+//! `min(16, n)` is where a slice ends: it asks once whether the length is that number.
+//!
+//! Sums go through the vectors as well. What the loop leaves with comes together in a new block
+//! behind it.
+import backend.ssa_appends { definedInside, usesOutside }
+import backend.ssa_apart_loops { copyExit, copyInstruction, linearOf }
+import backend.ssa_function {
+  ArchOperation, Binary, BlockExit, Cast, Extreme, Kind, Operation, Predicate, Reduction, SsaFunction, none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_lane_facts {
+  Fact, Form, Range, Term, Turn, fitsSigned, fitsUnsigned, joins, laneOf, numberAs, numberOf, placeIn, range, rangeOf, readAs, rootOf, show, signedRange,
+  softRange, spread, take, termsOf,
+}
+import backend.ssa_memory { escapes, mayAlias, placeOf }
+import backend.ssa_tallies { askApart }
+import backend.x86_frame.types { featAvx2, featSse41, parseFeatures }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+const NONE: usize = ~0usize
+const MOST_INSTRUCTIONS: usize = 160
+const MOST_STREAMS: usize = 24
+const MOST_QUESTIONS: usize = 6
+const MOST_SUMS: usize = 4
+const MOST_PARTS: usize = 6
+// As many vectors come one after another without a loop.
+const MOST_CHUNKS: u64 = 4
+
+/// Whose vectors a loop runs on.
+pub enum Unit { X86, Neon, Wasm, Llvm }
+
+/// Which loops `vectorize` takes: before loops of few turns are taken apart, those that no later
+/// pass has better vectors for, such as those of 32 bytes in `backend.ssa_idioms`. Then what is left
+/// after these passes.
+pub enum Rows { First, Rest }
+
+// A number from outside the loop that an address moves by, times `scale`.
+struct Piece { value: u64, scale: u64 }
+
+// Elements of `size` bytes read or written one after another.
+struct Stream {
+  id: usize,
+  address: u64,
+  offset: u64,
+  size: u64,
+  isStore: bool,
+  // `base`, the pieces and `add` make the address of the first element.
+  base: u64,
+  add: u64,
+  pieces: [MOST_PARTS]Piece,
+  pieceCount: usize,
+  // The first stream of those that only differ in `add`.
+  group: usize,
+  // Every turn reads the same element.
+  isFixed: bool,
+}
+
+struct Sum { parameter: usize, next: u64, bits: u64, lane: u64 }
+
+struct Added { sum: usize, term: Term }
+
+// Two groups of streams that must be apart, or at least `isAhead`: then what is read must not have
+// been written by the turns just before.
+struct Question { store: usize, other: usize, isAhead: bool }
+
+owned struct Loop {
+  header: usize,
+  body: usize,
+  // The loop tests before each turn, not after it.
+  isTestedFirst: bool,
+  before: usize,
+  edge: usize,
+  // The edges out of and into the loop, of the block that tests.
+  out: usize,
+  counter: usize,
+  first: u64,
+  bound: u64,
+  isSigned: bool,
+  limit: u64,
+  turn: Turn,
+  streams: Vec<Stream>,
+  sums: Vec<Sum>,
+  added: Vec<Added>,
+  // By instruction of the turn.
+  aside: Vec<bool>,
+  questions: Vec<Question>,
+  unit: Unit,
+  hasSse41: bool,
+  hasAvx2: bool,
+}
+
+// The elements of one turn on vectors.
+owned struct Made {
+  count: u64,
+  // By instruction of the turn: seven registers, for lanes of 8 bits, 16 and 32.
+  parts: Vec<u64>,
+  // What each stream starts at.
+  starts: Vec<u64>,
+  // The first element, as a number of elements known now or as `index`.
+  at: u64,
+  index: u64,
+  // Values from outside in every lane, made in block `home`.
+  spreads: Vec<Spread>,
+  // By stream, what a fixed one reads.
+  fixed: Vec<u64>,
+  home: usize,
+}
+
+struct Spread { value: u64, lane: u64, made: u64 }
+
+fn nothing() -> &'static [u64] {
+  var empty: &'static [u64] = {}
+  return empty
+}
+
+fn isParameter(f: &SsaFunction, x: &Loop, value: u64) -> bool {
+  const own = f.block(x.header).parameters.asSlice()
+  for (var i = 0usize; i < own.len; i++) { if (own[i] == value) { return true } }
+  return false
+}
+
+fn isInside(f: &SsaFunction, x: &Loop, value: u64) -> bool {
+  if (value == none() || f.isConstant(value)) { return false }
+  if (placeIn(f, &x.turn, value) != NONE) { return true }
+  return isParameter(f, x, value)
+}
+
+// Whether a turn needs nothing but what `block` calculates.
+fn onlyCalculates(f: &SsaFunction, block: usize) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    if (f.instructionRef(ids[i]).removed) { continue }
+    match f.instructionRef(ids[i]).operation {
+      Operation.Binary { .. } | Operation.Cast { .. } | Operation.Compare { .. } | Operation.Select | Operation.Extreme { .. }
+      | Operation.Index { .. } | Operation.Offset { .. } => {},
+      _ => { return false },
+    }
+  }
+  return true
+}
+
+// Whether the block may run where it did not before: it calculates and reads what `x` reads or
+// writes on every turn anyway.
+fn mayAlwaysRun(f: &SsaFunction, block: usize, always: &[usize]) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Binary { operation } => {
+        if (operation == Binary.UDiv || operation == Binary.SDiv || operation == Binary.URem || operation == Binary.SRem) {
+          if (!inst.kind.isFloat()) { return false }
+        }
+      },
+      Operation.Cast { .. } | Operation.Compare { .. } | Operation.Select | Operation.Extreme { .. } | Operation.Index { .. }
+      | Operation.Offset { .. } => {},
+      Operation.Load { offset, isVolatile, .. } => {
+        var isRead = false
+        for (var a = 0usize; a < always.len && !isRead; a++) {
+          const others = f.block(always[a]).instructions.asSlice()
+          for (var k = 0usize; k < others.len && !isRead; k++) {
+            const other = f.instructionRef(others[k])
+            if (other.removed) { continue }
+            match other.operation {
+              Operation.Load { offset: at, .. } => {
+                isRead = at == offset && f.operandsOf(others[k])[0] == f.operandsOf(ids[i])[0] && other.kind.bits >= inst.kind.bits
+              },
+              Operation.Store { offset: at, .. } => {
+                isRead = at == offset && f.operandsOf(others[k])[1] == f.operandsOf(ids[i])[0]
+                && f.kindOf(f.operandsOf(others[k])[0]).bits >= inst.kind.bits
+              },
+              _ => {},
+            }
+          }
+        }
+        if (isVolatile || !isRead) { return false }
+      },
+      _ => { return false },
+    }
+  }
+  return true
+}
+
+// Whether all that `block` does, vectors do as well.
+fn isForLanes(f: &SsaFunction, block: usize) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    var kind = inst.kind
+    match inst.operation {
+      Operation.Load { isVolatile, .. } => { if (isVolatile) { return false } },
+      Operation.Store { isVolatile, .. } => {
+        if (isVolatile) { return false }
+        kind = f.kindOf(f.operandsOf(ids[i])[0])
+      },
+      Operation.Index { .. } | Operation.Offset { .. } | Operation.Compare { .. } => { continue },
+      Operation.Binary { .. } | Operation.Cast { .. } | Operation.Select | Operation.Extreme { .. } => {
+        if (kind.isVector() || kind.isAddress() || kind.bits > 64 || (kind.isFloat() && kind.bits != 32)) { return false }
+        continue
+      },
+      _ => { return false },
+    }
+    if (kind.isVector() || kind.isAddress() || (kind.bits != 8 && kind.bits != 16 && kind.bits != 32)) { return false }
+  }
+  return true
+}
+
+// The block where both ways out of `block` meet again, each at most one block long.
+fn joinOf(f: &SsaFunction, graph: &SsaGraph, block: usize) -> usize {
+  if (f.block(block).exit != BlockExit.Branch) { return NONE }
+  const edges = f.block(block).edges.asSlice()
+  var ends: [2]usize = {}
+  for (var e = 0usize; e < 2; e++) {
+    const next = f.block(edges[e].block)
+    const isSide = next.exit == BlockExit.Jump && next.parameters.isEmpty() && next.addressTag == 0 && graph.predecessorsOf(edges[e].block).len == 1
+    ends[e] = isSide ? next.edges.asSlice()[0].block : edges[e].block
+    // A block with one way in may be the join of nothing.
+    if (isSide && edges[1 - e].block == edges[e].block) { return NONE }
+  }
+  var join = ends[0]
+  if (ends[0] != ends[1]) {
+    // One of the two is the join itself, which goes on with a jump.
+    if (ends[1] == edges[0].block) { join = edges[0].block }
+    else if (ends[0] == edges[1].block) { join = edges[1].block }
+    else { return NONE }
+  }
+  return graph.predecessorsOf(join).len == 2 && join != block ? join : NONE
+}
+
+// Appends what is on the two ways from `block` to `join`, and `join`.
+fn foldInto(f: &mut SsaFunction, block: usize, join: usize) -> Result<bool, AllocError> {
+  const condition = f.block(block).value
+  const place = f.block(block).place
+  if (f.block(block).exit == BlockExit.Jump) { return f.mergeBlock(block, join) }
+  var passed: [2]Vec<u64> = { Vec<u64>.new(f.allocator()), Vec<u64>.new(f.allocator()) }
+  for (var e = 0usize; e < 2; e++) {
+    const side = f.block(block).edges.asSlice()[e].block
+    if (side == join) {
+      try passed[e].pushSlice(f.block(block).edges.asSlice()[e].arguments.asSlice())
+      continue
+    }
+    try passed[e].pushSlice(f.block(side).edges.asSlice()[0].arguments.asSlice())
+    while (!f.block(side).instructions.isEmpty()) {
+      const id = f.block(side).instructions.asSlice()[0]
+      const end = f.block(block).instructions.len()
+      _ = try f.moveInstruction(id, block, end)
+    }
+  }
+  for (var p = f.block(join).parameters.len(); p > 0; p--) {
+    const one = passed[0].asSlice()[p - 1]
+    const other = passed[1].asSlice()[p - 1]
+    const parameter = f.popParameter(join)
+    var chosen = one
+    if (one != other) {
+      var operands: [3]u64 = { condition, one, other }
+      const end = f.block(block).instructions.len()
+      const kind = f.kindOf(parameter)
+      chosen = try f.insertInstruction(block, end, Operation.Select, kind, operands[..], place)
+    }
+    _ = try f.replaceAllUses(parameter, chosen)
+  }
+  _ = try f.setJump(block, join, nothing())
+  return f.mergeBlock(block, join)
+}
+
+// Makes one block of the turn of the loop at `header` where it only chooses between values: each
+// becomes a `Select`. Answers whether it did.
+fn straighten(f: &mut SsaFunction, graph: &SsaGraph, header: usize) -> Result<bool, AllocError> {
+  const edges = f.block(header).edges.asSlice()
+  var first = NONE
+  for (var e = 0usize; e < edges.len; e++) {
+    if (edges[e].block != header && graph.predecessorsOf(edges[e].block).len == 1 && f.block(edges[e].block).exit == BlockExit.Branch) { first = edges[e].block }
+  }
+  if (first == NONE || !onlyCalculates(f, header)) { return .Ok(false) }
+  // First look all the way.
+  var always = Vec<usize>.new(f.allocator())
+  var at = first
+  while (at != header) {
+    if (always.len() == 4 || f.block(at).addressTag != 0 || !isForLanes(f, at)) { return .Ok(false) }
+    try always.push(at)
+    if (f.block(at).exit == BlockExit.Jump) {
+      at = f.block(at).edges.asSlice()[0].block
+      continue
+    }
+    at = joinOf(f, graph, at)
+    if (at == NONE) { return .Ok(false) }
+  }
+  for (var i = 0usize; i + 1 < always.len(); i++) {
+    const sides = f.block(always.asSlice()[i]).edges.asSlice()
+    for (var e = 0usize; e < sides.len; e++) {
+      const side = sides[e].block
+      if (side == always.asSlice()[i + 1]) { continue }
+      if (!isForLanes(f, side) || !mayAlwaysRun(f, side, always.asSlice())) { return .Ok(false) }
+    }
+  }
+  for (var i = 1usize; i < always.len(); i++) { _ = try foldInto(f, first, always.asSlice()[i]) }
+  return .Ok(true)
+}
+
+// Finds the blocks of the loop at `header` and how it counts.
+fn takeCount(f: &SsaFunction, graph: &SsaGraph, x: &mut Loop) -> bool {
+  const head = f.block(x.header)
+  if (head.exit != BlockExit.Branch || head.parameters.isEmpty() || head.addressTag != 0 || head.isLeftOver) { return false }
+  const edges = head.edges.asSlice()
+  var inward = NONE
+  var back = 0usize
+  for (var e = 0usize; e < 2; e++) {
+    if (edges[e].block == x.header) {
+      inward = e
+      back = e
+      x.body = x.header
+    }
+  }
+  if (inward == NONE) {
+    x.isTestedFirst = true
+    for (var e = 0usize; e < 2; e++) {
+      const next = f.block(edges[e].block)
+      if (next.exit != BlockExit.Jump || next.edges.asSlice()[0].block != x.header || !next.parameters.isEmpty() || next.addressTag != 0) { continue }
+      if (graph.predecessorsOf(edges[e].block).len != 1) { continue }
+      inward = e
+      x.body = edges[e].block
+    }
+    if (inward == NONE || !onlyCalculates(f, x.header)) { return false }
+  }
+  x.out = 1 - inward
+  if (edges[x.out].block == x.header || edges[x.out].block == x.body) { return false }
+  const handed = f.block(x.body).edges.asSlice()[back].arguments.asSlice()
+  const from = graph.predecessorsOf(x.header)
+  for (var i = 0usize; i < from.len; i++) {
+    if (from[i] == x.body) { continue }
+    if (x.before != NONE || !graph.reaches(from[i]) || f.block(from[i]).exit == BlockExit.IndirectBranch) { return false }
+    x.before = from[i]
+  }
+  if (x.before == NONE) { return false }
+  const entries = f.block(x.before).edges.asSlice()
+  for (var e = 0usize; e < entries.len; e++) {
+    if (entries[e].block != x.header) { continue }
+    if (x.edge != NONE) { return false }
+    x.edge = e
+  }
+  if (x.edge == NONE) { return false }
+  const test = f.producerOf(head.value)
+  if (test == NONE || f.instructionRef(test).block != x.header) { return false }
+  var asked = Predicate.Eq
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation { asked = predicate } else { return false }
+  const sides = f.operandsOf(test)
+  // Which parameter is the one that counts?
+  for (var p = 0usize; p < handed.len; p++) {
+    const counter = head.parameters.asSlice()[p]
+    const tested = x.isTestedFirst ? counter : handed[p]
+    if (sides[0] != tested && sides[1] != tested) { continue }
+    const step = f.producerOf(handed[p])
+    if (step == NONE) { return false }
+    if let Operation.Binary { operation } = f.instructionRef(step).operation {
+      const by = f.operandsOf(step)
+      if (operation != Binary.Add || by[0] != counter || !f.isBits(by[1]) || f.constantOf(by[1]).low != 1) { return false }
+    } else { return false }
+    const isBelow = sides[0] == tested
+    x.counter = p
+    x.bound = isBelow ? sides[1] : sides[0]
+    var goes = false
+    match asked {
+      Predicate.Ult | Predicate.Slt => { goes = isBelow && inward == 0 },
+      Predicate.Ugt | Predicate.Sgt => { goes = !isBelow && inward == 0 },
+      Predicate.Uge | Predicate.Sge => { goes = isBelow && inward == 1 },
+      Predicate.Ule | Predicate.Sle => { goes = !isBelow && inward == 1 },
+      _ => {},
+    }
+    if (!goes) { return false }
+    x.isSigned = asked == Predicate.Slt || asked == Predicate.Sgt || asked == Predicate.Sge || asked == Predicate.Sle
+    const kind = f.kindOf(counter)
+    if (!kind.isInteger() || (kind.bits != 32 && kind.bits != 64) || kind.bits > f.addressBits) { return false }
+    x.limit = x.isSigned ? (1u64 << (kind.bits - 1)) - 1 : (~0u64 >> (64 - kind.bits))
+    x.first = entries[x.edge].arguments.asSlice()[p]
+    x.turn.counter = counter
+    return true
+  }
+  return false
+}
+
+// Adds what the index `value`, `scale` times, moves the address of `s` by.
+fn addPieces(f: &SsaFunction, x: &Loop, s: &mut Stream, value: u64, scale: u64, depth: usize) -> bool {
+  if (value == x.turn.counter) { return true }
+  if (f.isBits(value)) {
+    s.add += @cast<u64>(numberOf(f, value)) * scale
+    return true
+  }
+  if (!isInside(f, x, value)) {
+    if (s.pieceCount == MOST_PARTS) { return false }
+    s.pieces[s.pieceCount] = Piece { .value = value, .scale = scale }
+    s.pieceCount += 1
+    return true
+  }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0) { return false }
+  const operands = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    // `linearOf` has seen that nothing from outside is in here.
+    Operation.Cast { .. } => { return addPieces(f, x, s, operands[0], scale, depth - 1) },
+    Operation.Binary { operation } => {
+      if (operation == Binary.Add) {
+        return addPieces(f, x, s, operands[0], scale, depth - 1) && addPieces(f, x, s, operands[1], scale, depth - 1)
+      }
+      if (operation == Binary.Shl) {
+        return f.isBits(operands[1]) && addPieces(f, x, s, operands[0], scale << f.constantOf(operands[1]).low, depth - 1)
+      }
+      if (operation != Binary.Mul) { return false }
+      if (f.isBits(operands[1])) {
+        return addPieces(f, x, s, operands[0], scale * f.constantOf(operands[1]).low, depth - 1)
+      }
+      return f.isBits(operands[0]) && addPieces(f, x, s, operands[1], scale * f.constantOf(operands[0]).low, depth - 1)
+    },
+    _ => { return false },
+  }
+}
+
+fn isBesides(one: &Stream, other: &Stream) -> bool {
+  if (one.base != other.base || one.pieceCount != other.pieceCount || one.isFixed != other.isFixed) { return false }
+  for (var i = 0usize; i < one.pieceCount; i++) {
+    if (one.pieces[i].value != other.pieces[i].value || one.pieces[i].scale != other.pieces[i].scale) { return false }
+  }
+  return true
+}
+
+// How far behind `one` the stream `other` of its group is. Offsets wrap as addresses do.
+fn distanceTo(f: &SsaFunction, one: &Stream, other: &Stream) -> i64 {
+  const far = other.add - one.add
+  return f.addressBits == 32 ? @cast<i64>(@cast<i32>(far)) : @cast<i64>(far)
+}
+
+// Takes an access whose address moves by one element each turn.
+fn addStream(f: &SsaFunction, x: &mut Loop, inside: &[bool], id: usize, offset: u64, kind: Kind, isStore: bool) -> Result<bool, AllocError> {
+  if (kind.isVector() || (!kind.isInteger() && !kind.isFloat()) || (kind.bits != 8 && kind.bits != 16 && kind.bits != 32)) { return .Ok(false) }
+  if (x.streams.len() == MOST_STREAMS) { return .Ok(false) }
+  const address = f.operandsOf(id)[isStore ? 1usize : 0usize]
+  var s: Stream = {
+    .id = id, .address = address, .offset = offset, .size = @cast<u64>(kind.storeSize()), .isStore = isStore, .base = none(),
+    .add = offset, .pieces = {}, .pieceCount = 0, .group = x.streams.len(),
+    .isFixed = false,
+  }
+  var scale = 0u64
+  var limit = x.limit
+  var at = address
+  for (var depth = 0usize; isInside(f, x, at); depth++) {
+    const by = f.producerOf(at)
+    if (by == NONE || depth == 4) { return .Ok(false) }
+    match f.instructionRef(by).operation {
+      Operation.Offset { offset: bytes } => { s.add += bytes },
+      Operation.Index { .. } => {
+        const value = f.operandsOf(by)[1]
+        const index = linearOf(f, inside, x.turn.counter, value, &mut limit, 6)
+        if (!index.known || !addPieces(f, x, &mut s, value, 1, 6)) { return .Ok(false) }
+        scale += index.scale
+      },
+      _ => { return .Ok(false) },
+    }
+    at = f.operandsOf(by)[0]
+  }
+  s.isFixed = scale == 0 && !isStore
+  if (scale != s.size && !s.isFixed) { return .Ok(false) }
+  s.base = at
+  x.limit = limit
+  for (var i = x.streams.len(); i > 0; i--) {
+    if (isBesides(x.streams.at(i - 1), &s)) { s.group = x.streams.asSlice()[i - 1].group }
+  }
+  try x.streams.push(s)
+  return .Ok(true)
+}
+
+fn comesFrom(f: &SsaFunction, x: &Loop, value: u64, parameter: u64) -> bool {
+  var at = value
+  for (var depth = 0usize; depth < 16; depth++) {
+    if (at == parameter) { return true }
+    const place = placeIn(f, &x.turn, at)
+    if (place == NONE) { return false }
+    if let Operation.Binary { operation } = f.instructionRef(x.turn.ids.asSlice()[place]).operation { if (operation != Binary.Add) { return false } } else { return false }
+    const operands = f.operandsOf(x.turn.ids.asSlice()[place])
+    if (operands[1] == parameter) { return true }
+    at = operands[0]
+  }
+  return false
+}
+
+// Finds the parameters that are sums, and what a turn adds to each.
+fn takeSums(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
+  const back = x.isTestedFirst ? 0usize : 1 - x.out
+  const count = f.block(x.header).parameters.len()
+  for (var p = 0usize; p < count; p++) {
+    if (p == x.counter) { continue }
+    const parameter = f.block(x.header).parameters.asSlice()[p]
+    const kind = f.kindOf(parameter)
+    if (!kind.isInteger() || (kind.bits != 32 && kind.bits != 64) || x.sums.len() == MOST_SUMS || x.unit == Unit.Llvm) { return .Ok(false) }
+    const next = f.block(x.body).edges.asSlice()[back].arguments.asSlice()[p]
+    var at = next
+    for (var depth = 0usize; at != parameter; depth++) {
+      const place = placeIn(f, &x.turn, at)
+      if (place == NONE || depth == 16) { return .Ok(false) }
+      const id = x.turn.ids.asSlice()[place]
+      if let Operation.Binary { operation } = f.instructionRef(id).operation { if (operation != Binary.Add) { return .Ok(false) } } else { return .Ok(false) }
+      const left = f.operandsOf(id)[0]
+      const right = f.operandsOf(id)[1]
+      // The side the sum comes from, which one of the two is.
+      const isLeft = comesFrom(f, x, left, parameter)
+      if (isLeft == comesFrom(f, x, right, parameter)) { return .Ok(false) }
+      // The parts of the sum are no numbers of their own.
+      x.aside.asMutSlice()[place] = true
+      try x.added.push(Added {
+        .sum = x.sums.len(), .term = Term { .a = isLeft ? right : left, .b = none(), .isLess = false }
+      })
+      at = isLeft ? left : right
+    }
+    if (next == parameter) { return .Ok(false) }
+    try x.sums.push(Sum { .parameter = p, .next = next, .bits = @cast<u64>(kind.bits), .lane = 0 })
+  }
+  return .Ok(true)
+}
+
+// Lists the instructions of a turn.
+fn listTurn(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
+  const blocks: [2]usize = { x.header, x.body }
+  try x.turn.places.pushRepeated(NONE, f.instructionCount())
+  for (var b = 0usize; b < (x.isTestedFirst ? 2usize : 1usize); b++) {
+    const ids = f.block(blocks[b]).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      if (x.turn.ids.len() == MOST_INSTRUCTIONS) { return .Ok(false) }
+      x.turn.places.asMutSlice()[ids[i]] = x.turn.ids.len()
+      try x.turn.ids.push(ids[i])
+    }
+  }
+  return .Ok(true)
+}
+
+fn want(f: &SsaFunction, x: &mut Loop, value: u64) {
+  const at = placeIn(f, &x.turn, value)
+  if (at != NONE) { x.aside.asMutSlice()[at] = false }
+}
+
+fn streamOf(f: &SsaFunction, x: &Loop, id: usize) -> usize {
+  if let Operation.Load { .. } = f.instructionRef(id).operation {
+    for (var s = 0usize; s < x.streams.len(); s++) { if (x.streams.at(s).id == id) { return s } }
+  }
+  return NONE
+}
+
+// Finds the accesses of a turn and what is only for the counter and addresses.
+fn takeTurn(f: &SsaFunction, x: &mut Loop, inside: &[bool]) -> Result<bool, AllocError> {
+  var stores = 0usize
+  const count = x.turn.ids.len()
+  try x.aside.pushRepeated(true, count)
+  if (!(try takeSums(f, x))) { return .Ok(false) }
+  for (var i = 0usize; i < count; i++) {
+    const id = x.turn.ids.asSlice()[i]
+    match f.instructionRef(id).operation {
+      Operation.Load { offset, isVolatile, .. } => {
+        if (isVolatile || !(try addStream(f, x, inside, id, offset, f.instructionRef(id).kind, false))) { return .Ok(false) }
+      },
+      Operation.Store { offset, isVolatile, .. } => {
+        const value = f.operandsOf(id)[0]
+        if (isVolatile || isParameter(f, x, value) || !(try addStream(f, x, inside, id, offset, f.kindOf(value), true))) { return .Ok(false) }
+        x.aside.asMutSlice()[i] = false
+        want(f, x, value)
+        stores++
+      },
+      Operation.Binary { .. } | Operation.Cast { .. } | Operation.Compare { .. } | Operation.Extreme { .. } | Operation.Index { .. }
+      | Operation.Offset { .. } | Operation.Select | Operation.Saturate { .. } | Operation.Negate | Operation.SquareRoot => {},
+      _ => { return .Ok(false) },
+    }
+  }
+  for (var i = 0usize; i < x.added.len(); i++) {
+    const value = x.added.asSlice()[i].term.a
+    if (isParameter(f, x, value)) { return .Ok(false) }
+    want(f, x, value)
+  }
+  if (stores == 0 && x.sums.isEmpty()) { return .Ok(false) }
+  // Back from what is wanted.
+  var reads = 0usize
+  for (var i = count; i > 0; i--) {
+    if (x.aside.asSlice()[i - 1]) { continue }
+    const id = x.turn.ids.asSlice()[i - 1]
+    if let Operation.Store { .. } = f.instructionRef(id).operation { continue }
+    if let Operation.Load { .. } = f.instructionRef(id).operation {
+      if (!x.streams.at(streamOf(f, x, id)).isFixed) { reads++ }
+      continue
+    }
+    const operands = f.operandsOf(id)
+    for (var k = 0usize; k < operands.len; k++) {
+      if (isParameter(f, x, operands[k])) { return .Ok(false) }
+      want(f, x, operands[k])
+    }
+  }
+  return .Ok(reads > 0)
+}
+
+// Takes what is added to the sums apart and finds the lanes of all.
+fn takeLanes(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
+  if (!(try take(f, &mut x.turn, x.aside.asSlice()))) { return .Ok(false) }
+  for (var i = 0usize; i < x.turn.ids.len(); i++) {
+    const id = x.turn.ids.asSlice()[i]
+    if let Operation.Store { .. } = f.instructionRef(id).operation {
+      const value = f.operandsOf(id)[0]
+      show(f, &mut x.turn, value, @cast<u64>(f.kindOf(value).bits))
+    }
+  }
+  var terms = Vec<Added>.new(f.allocator())
+  for (var s = 0usize; s < x.sums.len(); s++) {
+    var areBytes = true
+    const bits = x.sums.asSlice()[s].bits
+    for (var i = 0usize; i < x.added.len(); i++) {
+      if (x.added.asSlice()[i].sum != s) { continue }
+      var parts = Vec<Term>.new(f.allocator())
+      if (!(try termsOf(f, &x.turn, x.added.asSlice()[i].term.a, false, 8, &mut parts))) { return .Ok(false) }
+      for (var k = 0usize; k < parts.len(); k++) {
+        const term = parts.asSlice()[k]
+        const r = rangeOf(f, &x.turn, term.a)
+        if (term.b != none() || term.isLess || !fitsUnsigned(r, 8)) { areBytes = false }
+        if (term.b == none() && bits == 64 && !fitsSigned(r, 32)) { return .Ok(false) }
+        show(f, &mut x.turn, term.a, 32)
+        if (term.b != none()) { show(f, &mut x.turn, term.b, 32) }
+        try terms.push(Added { .sum = s, .term = term })
+      }
+    }
+    x.sums.asMutSlice()[s].lane = areBytes ? 0 : bits
+  }
+  x.added.clear()
+  try x.added.pushSlice(terms.asSlice())
+  return spread(f, &mut x.turn)
+}
+
+// Whether the two are in memory that no address reaches from both.
+fn areApart(f: &SsaFunction, one: &Stream, other: &Stream, slots: &[bool], exclusives: &[bool]) -> bool {
+  const a = placeOf(f, one.base, 0)
+  const b = placeOf(f, other.base, 0)
+  return !(a.form == b.form && a.base == b.base) && !mayAlias(a, 1, b, 1, slots, exclusives, f.addressBits)
+}
+
+// Finds what must be asked when the loop runs, given that a turn on vectors does `count` elements.
+// False when a turn needs what the one before it wrote.
+fn findQuestions(f: &SsaFunction, graph: &SsaGraph, x: &mut Loop, count: u64) -> Result<bool, AllocError> {
+  var slots = Vec<bool>.new(f.allocator())
+  var exclusives = Vec<bool>.new(f.allocator())
+  var isKnown = false
+  x.questions.clear()
+  for (var i = 0usize; i < x.streams.len(); i++) {
+    if (!x.streams.at(i).isStore) { continue }
+    for (var k = 0usize; k < x.streams.len(); k++) {
+      const store = x.streams.at(i)
+      const other = x.streams.at(k)
+      if (k == i || (other.isStore && k < i)) { continue }
+      if (store.group == other.group) {
+        const far = distanceTo(f, store, other)
+        const reach = @cast<i64>(count * store.size)
+        if (store.size != other.size) { return .Ok(false) }
+        if (far >= reach || far <= -reach || far == 0) { continue }
+        // Read before it is written, or written once more later: in turn, as the vectors do.
+        if (other.isStore ? far < 0 : far > 0 && k < i) { continue }
+        return .Ok(false)
+      }
+      if (!isKnown) {
+        _ = try escapes(f, graph, &mut slots, &mut exclusives)
+        isKnown = true
+      }
+      if (areApart(f, store, other, slots.asSlice(), exclusives.asSlice())) { continue }
+      const isAhead = !other.isStore && !other.isFixed && k < i && store.size == other.size
+      var isAsked = false
+      const asked = x.questions.asMutSlice()
+      for (var q = 0usize; q < asked.len; q++) {
+        if (asked[q].store == store.group && asked[q].other == other.group) {
+          isAsked = true
+          if (!isAhead) { asked[q].isAhead = false }
+        }
+        // Two groups with a store each.
+        if (asked[q].store == other.group && asked[q].other == store.group) {
+          isAsked = true
+          asked[q].isAhead = false
+        }
+      }
+      if (isAsked) { continue }
+      if (x.questions.len() == MOST_QUESTIONS) { return .Ok(false) }
+      try x.questions.push(Question { .store = store.group, .other = other.group, .isAhead = isAhead })
+    }
+  }
+  return .Ok(true)
+}
+
+// -- Vectors
+// What holds a value in the lanes of a turn, the first elements first.
+struct Registers { each: [4]u64 }
+
+fn laneKind(lane: u64) -> Kind {
+  return Kind.vector(Kind.integer(@cast<usize>(lane)), @cast<usize>(128 / lane))
+}
+
+fn floats() -> Kind { return Kind.vector(Kind.floating(32), 4) }
+
+fn as(f: &mut SsaFunction, value: u64, kind: Kind) -> Result<u64, AllocError> {
+  return f.kindOf(value).equals(kind) ? .Ok(value) : f.cast(Cast.Bitcast, value, kind)
+}
+
+fn every(f: &mut SsaFunction, number: i64, lane: u64) -> Result<u64, AllocError> {
+  const bits = @cast<u64>(number)
+  return f.constant(laneKind(lane), lane >= 64 ? bits : bits & ((1u64 << lane) - 1))
+}
+
+fn arch(f: &mut SsaFunction, operation: ArchOperation, a: u64, b: u64, kind: Kind) -> Result<u64, AllocError> {
+  var operands: [2]u64 = { a, b }
+  return f.archIntrinsic(operation, 0, operands[..], kind)
+}
+
+// Shifts every lane. A value of a wider type may be shifted by more bits than its lane has: then nothing is left, or the
+// sign.
+fn shifted(f: &mut SsaFunction, operation: Binary, value: u64, by: u64, lane: u64) -> Result<u64, AllocError> {
+  if (by == 0) { return .Ok(value) }
+  if (by >= lane && operation != Binary.AShr) { return every(f, 0, lane) }
+  const amount = try every(f, @cast<i64>(by < lane ? by : lane - 1), lane)
+  return f.binary(operation, value, amount)
+}
+
+// The lanes of `a` and `b` in turn, of their lower halves or upper ones, in lanes twice as wide.
+fn woven(f: &mut SsaFunction, a: u64, b: u64, lane: u64, isUpper: bool) -> Result<u64, AllocError> {
+  const count = 128 / lane
+  var mask: [16]u64 = {}
+  const first = isUpper ? count / 2 : 0u64
+  for (var i = 0u64; i < count; i++) { mask[@cast<usize>(i)] = first + i / 2 + (i % 2) * count }
+  const mixed = try f.shuffle(a, b, mask[..@cast<usize>(count)])
+  return as(f, mixed, laneKind(lane * 2))
+}
+
+fn partsOf(m: &Made, lane: u64) -> usize {
+  const parts = @cast<usize>(m.count * lane / 128)
+  return parts == 0 ? 1usize : parts
+}
+
+fn alike(value: u64) -> Registers { return Registers { .each = { value, value, value, value } } }
+
+// Doubles the width of the lanes of `parts`.
+fn widened(f: &mut SsaFunction, m: &Made, parts: Registers, lane: u64, isSigned: bool) -> Result<Registers, AllocError> {
+  var made = alike(none())
+  const zero = try every(f, 0, lane)
+  for (var i = 0usize; i < partsOf(m, lane * 2); i++) {
+    const from = parts.each[i / 2]
+    if (isSigned) {
+      const above = try woven(f, from, from, lane, i % 2 == 1)
+      made.each[i] = try shifted(f, Binary.AShr, above, lane, lane * 2)
+    } else { made.each[i] = try woven(f, from, zero, lane, i % 2 == 1) }
+  }
+  return .Ok(made)
+}
+
+// Halves the width of the lanes of `parts`, whose numbers are in `r`.
+fn halved(f: &mut SsaFunction, x: &Loop, m: &Made, parts: Registers, lane: u64, r: Range) -> Result<Registers, AllocError> {
+  const half = lane / 2
+  const count = 128 / half
+  var made = alike(none())
+  var operation = ArchOperation.NarrowSigned
+  if (!fitsSigned(r, half)) { operation = ArchOperation.NarrowUnsigned }
+  for (var i = 0usize; i < partsOf(m, half); i++) {
+    var both: [2]u64 = {
+      parts.each[2 * i], 2 * i + 1 < partsOf(m, lane) ? parts.each[2 * i + 1] : parts.each[2 * i]
+    }
+    if (x.unit == Unit.Llvm) {
+      var mask: [16]u64 = {}
+      for (var k = 0u64; k < count; k++) { mask[@cast<usize>(k)] = 2 * k }
+      const low = try as(f, both[0], laneKind(half))
+      const high = try as(f, both[1], laneKind(half))
+      made.each[i] = try f.shuffle(low, high, mask[..@cast<usize>(count)])
+      continue
+    }
+    const isLow = operation == ArchOperation.NarrowUnsigned && lane == 32 && x.unit == Unit.X86 && !x.hasSse41
+    if (isLow || (!fitsSigned(r, half) && !fitsUnsigned(r, half))) {
+      const isOne = both[0] == both[1]
+      for (var k = 0usize; k < 2; k++) {
+        if (k == 1 && isOne) {
+          both[1] = both[0]
+          continue
+        }
+        if (isLow) {
+          // `packusdw` is not everywhere. With copies of its top bit above it, the half is a number with a sign.
+          const above = try shifted(f, Binary.Shl, both[k], half, lane)
+          both[k] = try shifted(f, Binary.AShr, above, half, lane)
+        } else {
+          const mask = try every(f, (1i64 << half) - 1, lane)
+          both[k] = try f.binary(Binary.And, both[k], mask)
+        }
+      }
+    }
+    made.each[i] = try arch(f, isLow ? ArchOperation.NarrowSigned : operation, both[0], both[1], laneKind(half))
+  }
+  return .Ok(made)
+}
+
+// The same for numbers that stop at the ends of `r`, in the words by which LLVM knows `packssdw` and
+// its like.
+fn packed(f: &mut SsaFunction, m: &Made, parts: Registers, lane: u64, r: Range) -> Result<Registers, AllocError> {
+  const half = lane / 2
+  const count = @cast<usize>(256 / lane)
+  const wide = Kind.vector(Kind.integer(@cast<usize>(lane)), count)
+  var made = alike(none())
+  for (var i = 0usize; i < partsOf(m, half); i++) {
+    var mask: [16]u64 = {}
+    for (var k = 0usize; k < count; k++) { mask[k] = @cast<u64>(k) }
+    const isOne = 2 * i + 1 >= partsOf(m, lane)
+    const both = try f.shuffle(parts.each[2 * i], isOne ? parts.each[2 * i] : parts.each[2 * i + 1], mask[..count])
+    const low = try f.constant(wide, @cast<u64>(r.low))
+    const high = try f.constant(wide, @cast<u64>(r.high))
+    const over = try f.extreme(Extreme.SignedMaximum, both, low)
+    const inside = try f.extreme(Extreme.SignedMinimum, over, high)
+    made.each[i] = try f.cast(Cast.Trunc, inside, laneKind(half))
+  }
+  return .Ok(made)
+}
+
+// The parts of a value in lanes of `from` bits, in `r`, in lanes of `lane` bits.
+fn fitted(f: &mut SsaFunction, x: &Loop, m: &Made, parts: Registers, from: u64, lane: u64, r: Range) -> Result<Registers, AllocError> {
+  var made = parts
+  var now = from
+  var bounds = r
+  while (now < lane) {
+    made = try widened(f, m, made, now, bounds.low < 0)
+    now *= 2
+  }
+  if (now == 32 && lane == 8 && !fitsUnsigned(r, 8) && !fitsSigned(r, 8) && x.unit != Unit.Llvm) {
+    const mask = try every(f, 255, 32)
+    for (var i = 0usize; i < partsOf(m, 32); i++) { made.each[i] = try f.binary(Binary.And, made.each[i], mask) }
+    bounds = range(0, 255)
+  }
+  while (now > lane) {
+    made = try halved(f, x, m, made, now, bounds)
+    now /= 2
+  }
+  return .Ok(made)
+}
+
+fn slotOf(lane: u64) -> usize { return lane == 8 ? 0usize : lane == 16 ? 1usize : 3usize }
+
+fn keep(m: &mut Made, at: usize, lane: u64, parts: Registers) {
+  for (var i = 0usize; i < partsOf(m, lane); i++) { m.parts.asMutSlice()[at * 7 + slotOf(lane) + i] = parts.each[i] }
+}
+
+fn kept(m: &Made, at: usize, lane: u64) -> Registers {
+  var parts = alike(none())
+  for (var i = 0usize; i < partsOf(m, lane); i++) { parts.each[i] = m.parts.asSlice()[at * 7 + slotOf(lane) + i] }
+  return parts
+}
+
+// Adds an instruction to those in front of the loop on vectors.
+fn addHome(f: &mut SsaFunction, m: &Made, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+  const end = f.block(m.home).instructions.len()
+  const place = f.block(m.home).place
+  return f.insertInstruction(m.home, end, operation, kind, operands, place)
+}
+
+fn spreadFound(m: &Made, value: u64, lane: u64) -> u64 {
+  const all = m.spreads.asSlice()
+  for (var i = 0usize; i < all.len; i++) { if (all[i].value == value && all[i].lane == lane) { return all[i].made } }
+  return none()
+}
+
+// `value`, which the loop does not change, in every lane.
+fn spreadOut(f: &mut SsaFunction, m: &mut Made, value: u64, lane: u64, isSigned: bool) -> Result<u64, AllocError> {
+  const found = spreadFound(m, value, lane)
+  if (found != none()) { return .Ok(found) }
+  const kind = f.kindOf(value)
+  var one: [1]u64 = { value }
+  if (kind.isInteger() && @cast<u64>(kind.bits) != lane) {
+    const how = @cast<u64>(kind.bits) > lane ? Cast.Trunc : isSigned || kind.bits == 1 ? Cast.SExt : Cast.ZExt
+    one[0] = try addHome(f, m, Operation.Cast { .operation = how }, Kind.integer(@cast<usize>(lane)), one[..])
+  }
+  const whole = kind.isFloat() ? floats() : laneKind(lane)
+  const made = try addHome(f, m, Operation.Splat { .count = @cast<usize>(128 / lane) }, whole, one[..])
+  try m.spreads.push(Spread { .value = value, .lane = lane, .made = made })
+  return .Ok(made)
+}
+
+// What the fixed stream `s` reads.
+fn fixedOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<u64, AllocError> {
+  if (m.fixed.isEmpty()) { try m.fixed.pushRepeated(none(), x.streams.len()) }
+  if (m.fixed.asSlice()[s] == none()) {
+    const inst = f.instruction(x.streams.at(s).id)
+    var address: [1]u64 = { m.starts.asSlice()[s] }
+    const value = try addHome(f, m, inst.operation, inst.kind, address[..])
+    m.fixed.asMutSlice()[s] = value
+  }
+  return .Ok(m.fixed.asSlice()[s])
+}
+
+// `value`, which every turn finds the same, in front of the loop.
+fn steadyOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<u64, AllocError> {
+  if (placeIn(f, &x.turn, value) == NONE) { return .Ok(value) }
+  const id = f.producerOf(value)
+  const s = streamOf(f, x, id)
+  if (s != NONE) { return fixedOf(f, x, m, s) }
+  const inst = f.instruction(id)
+  const count = f.operandsOf(id).len
+  var operands: [2]u64 = {}
+  for (var i = 0usize; i < count; i++) {
+    const operand = f.operandsOf(id)[i]
+    operands[i] = try steadyOf(f, x, m, operand)
+  }
+  return addHome(f, m, inst.operation, inst.kind, operands[0..count])
+}
+
+// How far to shift a number with room for its sign in a lane, by an amount known as the loop starts:
+// past the lane's end what counts is the sign.
+fn amountOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, amount: u64, lane: u64) -> Result<u64, AllocError> {
+  // No lane is as wide as this, so it is told from `amount` in every lane.
+  const found = spreadFound(m, amount, lane + 1)
+  if (found != none()) { return .Ok(found) }
+  const by = try steadyOf(f, x, m, amount)
+  const kind = f.kindOf(by)
+  const most = try f.constant(kind, lane - 1)
+  var pair: [2]u64 = { by, most }
+  var pick: [3]u64 = {
+    try addHome(f, m, Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), pair[..]), by, most
+  }
+  const held = try addHome(f, m, Operation.Select, kind, pick[..])
+  const made = try spreadOut(f, m, held, lane, false)
+  try m.spreads.push(Spread { .value = amount, .lane = lane + 1, .made = made })
+  return .Ok(made)
+}
+
+// The registers of `value` in lanes of `lane` bits.
+fn lanesOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64, lane: u64) -> Result<Registers, AllocError> {
+  if (f.isBits(value)) {
+    if (f.kindOf(value).isFloat()) {
+      return .Ok(alike(try f.exactConstant(floats(), f.constantOf(value).low, 0)))
+    }
+    return .Ok(alike(try every(f, numberOf(f, value), lane)))
+  }
+  if (!isInside(f, x, value)) {
+    const isSigned = rangeOf(f, &x.turn, value).low < 0
+    return .Ok(alike(try spreadOut(f, m, value, lane, isSigned)))
+  }
+  const root = rootOf(f, &x.turn, value)
+  if (!isInside(f, x, root)) { return lanesOf(f, x, m, root, lane) }
+  const at = placeIn(f, &x.turn, root)
+  const ready = kept(m, at, lane)
+  if (ready.each[0] != none()) { return .Ok(ready) }
+  const fact = x.turn.facts.asSlice()[at]
+  const s = streamOf(f, x, x.turn.ids.asSlice()[at])
+  if (s != NONE && x.streams.at(s).isFixed) {
+    const read = try fixedOf(f, x, m, s)
+    return .Ok(alike(try spreadOut(f, m, read, lane, fact.range.low < 0)))
+  }
+  var from = fact.lane
+  // A wider one is as good, and what is between may be there.
+  if (from == 8 && lane == 32 && kept(m, at, 16).each[0] != none()) { from = 16 }
+  const parts = kept(m, at, from)
+  const made = try fitted(f, x, m, parts, from, lane, fact.range)
+  keep(m, at, lane, made)
+  return .Ok(made)
+}
+
+// The same as its type reads it.
+fn readLanes(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64, lane: u64, isSigned: bool) -> Result<Registers, AllocError> {
+  if (f.isBits(value) && f.kindOf(value).isInteger()) { return .Ok(alike(try every(f, numberAs(f, value, isSigned), lane))) }
+  const bits = @cast<u64>(f.kindOf(value).bits)
+  if (bits >= lane) { return lanesOf(f, x, m, value, lane) }
+  const r = rangeOf(f, &x.turn, value)
+  if (isSigned ? fitsSigned(r, bits) : fitsUnsigned(r, bits)) { return lanesOf(f, x, m, value, lane) }
+  const parts = try lanesOf(f, x, m, value, bits)
+  return fitted(f, x, m, parts, bits, lane, isSigned ? range(-1, 0) : range(0, 1))
+}
+
+fn inverted(f: &mut SsaFunction, mask: u64, lane: u64) -> Result<u64, AllocError> {
+  const ones = try every(f, -1, lane)
+  return f.binary(Binary.Xor, mask, ones)
+}
+
+// All ones where `a > b`.
+fn greater(f: &mut SsaFunction, x: &Loop, a: u64, b: u64, lane: u64, isSigned: bool) -> Result<u64, AllocError> {
+  const kind = laneKind(lane)
+  if (x.unit == Unit.Llvm || x.unit == Unit.Wasm) {
+    const flags = try f.compare(isSigned ? Predicate.Sgt : Predicate.Ugt, a, b)
+    return f.cast(Cast.SExt, flags, kind)
+  }
+  if (isSigned) { return arch(f, ArchOperation.GreaterMask, a, b, kind) }
+  const top = try every(f, 1i64 << (lane - 1), lane)
+  const left = try f.binary(Binary.Xor, a, top)
+  const right = try f.binary(Binary.Xor, b, top)
+  return arch(f, ArchOperation.GreaterMask, left, right, kind)
+}
+
+fn compared(f: &mut SsaFunction, x: &Loop, predicate: Predicate, a: u64, b: u64, lane: u64, isSigned: bool) -> Result<u64, AllocError> {
+  const kind = laneKind(lane)
+  if (x.unit == Unit.Llvm || x.unit == Unit.Wasm) {
+    // The lanes may hold numbers below zero no more, or as well.
+    const asked = match predicate {
+      Predicate.Slt | Predicate.Ult => isSigned ? Predicate.Slt : Predicate.Ult,
+      Predicate.Sle | Predicate.Ule => isSigned ? Predicate.Sle : Predicate.Ule,
+      Predicate.Sgt | Predicate.Ugt => isSigned ? Predicate.Sgt : Predicate.Ugt,
+      Predicate.Sge | Predicate.Uge => isSigned ? Predicate.Sge : Predicate.Uge,
+      _ => predicate,
+    }
+    const flags = try f.compare(asked, a, b)
+    return f.cast(Cast.SExt, flags, kind)
+  }
+  match predicate {
+    Predicate.Eq | Predicate.Oeq => { return arch(f, ArchOperation.EqualMask, a, b, kind) },
+    Predicate.Sgt | Predicate.Ugt => { return greater(f, x, a, b, lane, isSigned) },
+    Predicate.Slt | Predicate.Ult => { return greater(f, x, b, a, lane, isSigned) },
+    Predicate.Ogt => { return arch(f, ArchOperation.GreaterMask, a, b, kind) },
+    Predicate.Oge => { return arch(f, ArchOperation.GreaterEqualMask, a, b, kind) },
+    Predicate.Olt => { return arch(f, ArchOperation.GreaterMask, b, a, kind) },
+    Predicate.Ole => { return arch(f, ArchOperation.GreaterEqualMask, b, a, kind) },
+    _ => {},
+  }
+  // The others are where one of those is not.
+  const opposite = match predicate {
+    Predicate.Ne | Predicate.Une => try arch(f, ArchOperation.EqualMask, a, b, kind),
+    Predicate.Sle | Predicate.Ule => try greater(f, x, a, b, lane, isSigned),
+    Predicate.Sge | Predicate.Uge => try greater(f, x, b, a, lane, isSigned),
+    Predicate.Ultf => try arch(f, ArchOperation.GreaterEqualMask, a, b, kind),
+    Predicate.Ulef => try arch(f, ArchOperation.GreaterMask, a, b, kind),
+    Predicate.Ugtf => try arch(f, ArchOperation.GreaterEqualMask, b, a, kind),
+    _ => try arch(f, ArchOperation.GreaterMask, b, a, kind),
+  }
+  return inverted(f, opposite, lane)
+}
+
+// 16-bit lanes of `value` that stop at the ends of their range, as `softRange` says they may.
+fn softLanes(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<Registers, AllocError> {
+  if (fitsSigned(rangeOf(f, &x.turn, value), 16)) { return lanesOf(f, x, m, value, 16) }
+  const id = f.producerOf(rootOf(f, &x.turn, value))
+  const left = f.operandsOf(id)[0]
+  const right = f.operandsOf(id)[1]
+  var made = try softLanes(f, x, m, left)
+  var operation = Binary.Add
+  if let Operation.Binary { operation: found } = f.instructionRef(id).operation { operation = found }
+  if (operation == Binary.AShr) {
+    const by = f.constantOf(right).low
+    for (var i = 0usize; i < partsOf(m, 16); i++) { made.each[i] = try shifted(f, Binary.AShr, made.each[i], by, 16) }
+    return .Ok(made)
+  }
+  const other = try softLanes(f, x, m, right)
+  for (var i = 0usize; i < partsOf(m, 16); i++) {
+    made.each[i] = try f.saturating(operation, true, made.each[i], other.each[i])
+  }
+  return .Ok(made)
+}
+
+fn heldLanes(f: &mut SsaFunction, x: &Loop, m: &mut Made, fact: Fact) -> Result<Registers, AllocError> {
+  // Bounds that no number is between leave one.
+  if (fact.low == fact.high) { return .Ok(alike(try every(f, fact.low, fact.lane))) }
+  var parts = fact.works == 16 && !fitsUnsigned(rangeOf(f, &x.turn, fact.a), 16) ? try softLanes(f, x, m, fact.a) : try lanesOf(f, x, m, fact.a, fact.works)
+  var r = rangeOf(f, &x.turn, fact.a)
+  if (fact.works == 16 && !fitsUnsigned(r, 16)) { r = range(r.low < -32768 ? -32768 : r.low, r.high > 32767 ? 32767 : r.high) }
+  var lane = fact.works
+  var isSigned = !fitsUnsigned(r, lane)
+  const wanted = range(fact.low, fact.high)
+  while (true) {
+    // Bounds that the next step to narrower lanes keeps are left to it.
+    const next = lane / 2
+    const packs = isSigned && lane > fact.lane
+    const byUnsigned = packs && fact.low == 0 && fact.high == (1i64 << next) - 1 && (next == 8 || (x.unit != Unit.X86 && x.unit != Unit.Llvm) || x.hasSse41)
+    const isLater = packs && (byUnsigned || fitsSigned(wanted, next))
+    if (!isLater) {
+      if (fact.low > r.low) {
+        const low = try every(f, fact.low, lane)
+        for (var i = 0usize; i < partsOf(m, lane); i++) {
+          parts.each[i] = try f.extreme(isSigned ? Extreme.SignedMaximum : Extreme.UnsignedMaximum, parts.each[i], low)
+        }
+      }
+      if (fact.high < r.high) {
+        const high = try every(f, fact.high, lane)
+        for (var i = 0usize; i < partsOf(m, lane); i++) {
+          parts.each[i] = try f.extreme(isSigned ? Extreme.SignedMinimum : Extreme.UnsignedMinimum, parts.each[i], high)
+        }
+      }
+      return fitted(f, x, m, parts, lane, fact.lane, wanted)
+    }
+    const ends = byUnsigned ? range(0, (1i64 << next) - 1) : signedRange(next)
+    parts = x.unit == Unit.Llvm ? try packed(f, m, parts, lane, ends) : try halved(f, x, m, parts, lane, ends)
+    lane = next
+    if (byUnsigned) { return fitted(f, x, m, parts, lane, fact.lane, wanted) }
+    const most = (1i64 << (lane - 1)) - 1
+    r = range(r.low < -most - 1 ? -most - 1 : r.low, r.high > most ? most : r.high)
+    isSigned = true
+  }
+  return .Ok(parts)
+}
+
+fn apartLanes(f: &mut SsaFunction, x: &Loop, fact: Fact, a: u64, b: u64) -> Result<u64, AllocError> {
+  const lane = fact.works
+  if (!fact.isSigned && lane <= 16) {
+    // One of the two is 0.
+    const over = try f.saturating(Binary.Sub, false, a, b)
+    const under = try f.saturating(Binary.Sub, false, b, a)
+    return f.binary(Binary.Or, over, under)
+  }
+  if (lane == 16) {
+    const high = try f.extreme(Extreme.SignedMaximum, a, b)
+    const low = try f.extreme(Extreme.SignedMinimum, a, b)
+    return f.binary(Binary.Sub, high, low)
+  }
+  const between = try f.binary(Binary.Sub, a, b)
+  const sign = try shifted(f, Binary.AShr, between, lane - 1, lane)
+  const flipped = try f.binary(Binary.Xor, between, sign)
+  return f.binary(Binary.Sub, flipped, sign)
+}
+
+fn meanLanes(f: &mut SsaFunction, x: &Loop, m: &Made, a: u64, b: u64, lane: u64) -> Result<u64, AllocError> {
+  const kind = laneKind(lane)
+  if (x.unit != Unit.Llvm) { return arch(f, ArchOperation.AverageUnsigned, a, b, kind) }
+  const wide = Kind.vector(Kind.integer(@cast<usize>(2 * lane)), @cast<usize>(128 / lane))
+  const left = try f.cast(Cast.ZExt, a, wide)
+  const right = try f.cast(Cast.ZExt, b, wide)
+  const one = try f.constant(wide, 1)
+  const sum = try f.binary(Binary.Add, left, right)
+  const rounded = try f.binary(Binary.Add, sum, one)
+  const half = try f.binary(Binary.LShr, rounded, one)
+  return f.cast(Cast.Trunc, half, kind)
+}
+
+// `a * b` in lanes of 32 bits, of numbers of 16 bits.
+fn products(f: &mut SsaFunction, x: &Loop, m: &mut Made, a: u64, b: u64) -> Result<Registers, AllocError> {
+  var made = alike(none())
+  if (x.unit == Unit.Llvm) {
+    const left = try lanesOf(f, x, m, a, 32)
+    const right = try lanesOf(f, x, m, b, 32)
+    for (var i = 0usize; i < partsOf(m, 32); i++) { made.each[i] = try f.binary(Binary.Mul, left.each[i], right.each[i]) }
+    return .Ok(made)
+  }
+  const left = try lanesOf(f, x, m, a, 16)
+  const right = try lanesOf(f, x, m, b, 16)
+  for (var i = 0usize; i < partsOf(m, 16); i++) {
+    const low = try f.binary(Binary.Mul, left.each[i], right.each[i])
+    const high = try arch(f, ArchOperation.MultiplyHighSigned, left.each[i], right.each[i], laneKind(16))
+    made.each[2 * i] = try woven(f, low, high, 16, false)
+    if (2 * i + 1 < partsOf(m, 32)) { made.each[2 * i + 1] = try woven(f, low, high, 16, true) }
+  }
+  return .Ok(made)
+}
+
+// `one` and `other` as lanes in turn, of the lower half of the register or the upper one.
+fn couple(f: &mut SsaFunction, x: &Loop, m: &mut Made, one: u64, other: u64, i: usize) -> Result<u64, AllocError> {
+  const isUpper = i % 2 == 1
+  if (f.isBits(one) && f.isBits(other)) {
+    const both = (@cast<u64>(numberOf(f, one)) & 0xffff) | (@cast<u64>(numberOf(f, other)) & 0xffff) << 16
+    const all = try f.constant(laneKind(32), both)
+    return as(f, all, laneKind(16))
+  }
+  const left = try lanesOf(f, x, m, one, 16)
+  const right = try lanesOf(f, x, m, other, 16)
+  const mixed = try woven(f, left.each[i / 2], right.each[i / 2], 16, isUpper)
+  return as(f, mixed, laneKind(16))
+}
+
+// Adds a sum of products up in lanes of 32 bits.
+fn dotLanes(f: &mut SsaFunction, x: &Loop, m: &mut Made, terms: &[Term]) -> Result<Registers, AllocError> {
+  var made: [2]Registers = { alike(none()), alike(none()) }
+  const parts = partsOf(m, 32)
+  const one = try f.integer(16, 1)
+  const zero = try f.integer(16, 0)
+  // First what is added and then what is taken away.
+  for (var side = 0usize; side < 2; side++) {
+    var waiting = NONE
+    for (var i = 0usize; i <= terms.len; i++) {
+      const isEnd = i == terms.len
+      if (!isEnd && terms[i].isLess != (side == 1)) { continue }
+      if (!isEnd && joins(f, &x.turn, terms[i]) && x.unit != Unit.Llvm && waiting == NONE) {
+        waiting = i
+        continue
+      }
+      if (isEnd && waiting == NONE) { continue }
+      var sum = alike(none())
+      if (x.unit != Unit.Llvm && (isEnd || joins(f, &x.turn, terms[i]))) {
+        const first = terms[waiting]
+        const second = isEnd ? Term { .a = zero, .b = zero, .isLess = false } : terms[i]
+        waiting = NONE
+        const isAlone = isEnd && first.b == none()
+        if (isAlone) { sum = try lanesOf(f, x, m, first.a, 32) }
+        for (var k = 0usize; k < parts && !isAlone; k++) {
+          const left = try couple(f, x, m, first.a, second.a, k)
+          const right = try couple(f, x, m, first.b == none() ? one : first.b, second.b == none() ? one : second.b, k)
+          sum.each[k] = try arch(f, ArchOperation.DotI16Pairs, left, right, laneKind(32))
+        }
+      } else if (terms[i].b != none()) { sum = try products(f, x, m, terms[i].a, terms[i].b) }
+      else { sum = try lanesOf(f, x, m, terms[i].a, 32) }
+      for (var k = 0usize; k < parts; k++) {
+        made[side].each[k] = made[side].each[k] == none() ? sum.each[k] : try f.binary(Binary.Add, made[side].each[k], sum.each[k])
+      }
+    }
+  }
+  for (var k = 0usize; k < parts; k++) {
+    if (made[1].each[k] == none()) { continue }
+    if (made[0].each[k] == none()) { made[0].each[k] = try every(f, 0, 32) }
+    made[0].each[k] = try f.binary(Binary.Sub, made[0].each[k], made[1].each[k])
+  }
+  return .Ok(made[0])
+}
+
+// Where the mask has ones `a`, and `b` elsewhere.
+fn chosen(f: &mut SsaFunction, x: &Loop, mask: u64, a: u64, b: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(a)
+  const bits = f.kindOf(mask)
+  const one = try as(f, a, bits)
+  const other = try as(f, b, bits)
+  if (f.isBits(b) && f.constantOf(b).low == 0) {
+    const some = try f.binary(Binary.And, one, mask)
+    return as(f, some, kind)
+  }
+  const differing = try f.binary(Binary.Xor, one, other)
+  const taken = try f.binary(Binary.And, differing, mask)
+  const mixed = try f.binary(Binary.Xor, other, taken)
+  return as(f, mixed, kind)
+}
+
+// `minps` and `maxps` give the second operand unless the first is less, or greater.
+fn floatExtreme(f: &SsaFunction, x: &Loop, id: usize) -> ArchOperation {
+  if (x.unit != Unit.X86) { return ArchOperation.EqualMask }
+  const operands = f.operandsOf(id)
+  const at = placeIn(f, &x.turn, operands[0])
+  if (at == NONE) { return ArchOperation.EqualMask }
+  const test = x.turn.ids.asSlice()[at]
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+    const sides = f.operandsOf(test)
+    const isLess = predicate == Predicate.Olt
+    if (!isLess && predicate != Predicate.Ogt) { return ArchOperation.EqualMask }
+    if (sides[0] == operands[1] && sides[1] == operands[2]) { return isLess ? ArchOperation.X86MinPD : ArchOperation.X86MaxPD }
+    if (sides[1] == operands[1] && sides[0] == operands[2]) { return isLess ? ArchOperation.X86MaxPD : ArchOperation.X86MinPD }
+  }
+  return ArchOperation.EqualMask
+}
+
+// Calculates instruction `at` of the turn. Gives its parts in lanes of `works` bits, and `r`, what
+// they hold.
+fn plainLanes(f: &mut SsaFunction, x: &Loop, m: &mut Made, at: usize, fact: Fact, r: &mut Range) -> Result<Registers, AllocError> {
+  const id = x.turn.ids.asSlice()[at]
+  const inst = f.instruction(id)
+  const lane = fact.works
+  const count = partsOf(m, lane)
+  const first = f.operandsOf(id)[0]
+  const second = f.operandsOf(id).len > 1 ? f.operandsOf(id)[1] : none()
+  var made = alike(none())
+  match inst.operation {
+    Operation.Cast { operation } => {
+      const from = operation == Cast.SIToFP || operation == Cast.UIToFP ? try readLanes(f, x, m, first, 32, fact.isSigned) : try lanesOf(f, x, m, first, 32)
+      for (var i = 0usize; i < count; i++) {
+        if (operation == Cast.Bitcast) {
+          made.each[i] = try as(f, from.each[i], inst.kind.isFloat() ? floats() : laneKind(32))
+        }
+        else {
+          made.each[i] = try f.cast(operation == Cast.UIToFP ? Cast.SIToFP : operation, from.each[i], inst.kind.isFloat() ? floats() : laneKind(32))
+        }
+      }
+    },
+    Operation.Compare { predicate } => {
+      const isFloat = f.kindOf(first).isFloat()
+      const left = isFloat ? try lanesOf(f, x, m, first, lane) : try readLanes(f, x, m, first, lane, fact.isSigned)
+      const right = isFloat ? try lanesOf(f, x, m, second, lane) : try readLanes(f, x, m, second, lane, fact.isSigned)
+      for (var i = 0usize; i < count; i++) {
+        made.each[i] = try compared(f, x, predicate, left.each[i], right.each[i], lane, fact.isSigned)
+      }
+    },
+    Operation.Select => {
+      const third = f.operandsOf(id)[2]
+      const left = try lanesOf(f, x, m, second, lane)
+      const right = try lanesOf(f, x, m, third, lane)
+      const extreme = floatExtreme(f, x, id)
+      if (extreme != ArchOperation.EqualMask) {
+        // The chosen one comes first, which it is when the comparison holds.
+        for (var i = 0usize; i < count; i++) {
+          made.each[i] = try arch(f, extreme, left.each[i], right.each[i], floats())
+        }
+        return .Ok(made)
+      }
+      const mask = try lanesOf(f, x, m, first, lane)
+      for (var i = 0usize; i < count; i++) {
+        made.each[i] = try chosen(f, x, mask.each[i], left.each[i], right.each[i])
+      }
+    },
+    Operation.Negate | Operation.SquareRoot => {
+      const from = try lanesOf(f, x, m, first, 32)
+      for (var i = 0usize; i < count; i++) {
+        var one: [1]u64 = { from.each[i] }
+        made.each[i] = try f.addInstruction(inst.operation, floats(), one[..])
+      }
+    },
+    Operation.Extreme { .. } | Operation.Saturate { .. } => {
+      const left = try lanesOf(f, x, m, first, lane)
+      const right = try lanesOf(f, x, m, second, lane)
+      for (var i = 0usize; i < count; i++) {
+        var pair: [2]u64 = { left.each[i], right.each[i] }
+        const each = f.kindOf(left.each[i])
+        made.each[i] = try f.addInstruction(inst.operation, each, pair[..])
+      }
+    },
+    Operation.Binary { operation } => {
+      if ((operation == Binary.LShr || operation == Binary.AShr) && !f.isBits(second)) {
+        const from = try readLanes(f, x, m, first, lane, fact.isSigned)
+        const by = try amountOf(f, x, m, second, lane)
+        for (var i = 0usize; i < count; i++) { made.each[i] = try f.binary(Binary.AShr, from.each[i], by) }
+        return .Ok(made)
+      }
+      if (operation == Binary.LShr || operation == Binary.AShr) {
+        const by = f.constantOf(second).low
+        const isSome = fact.low == 1
+        const from = isSome ? try lanesOf(f, x, m, first, lane) : try readLanes(f, x, m, first, lane, fact.isSigned)
+        const isLogical = isSome || !fact.isSigned || readAs(f, &x.turn, first, true).low >= 0
+        for (var i = 0usize; i < count; i++) {
+          made.each[i] = try shifted(f, isLogical ? Binary.LShr : Binary.AShr, from.each[i], by, lane)
+        }
+        if (isSome) { *r = range(0, (1i64 << (lane - by)) - 1) }
+        return .Ok(made)
+      }
+      if (operation == Binary.Shl) {
+        const by = f.constantOf(second).low
+        const from = try lanesOf(f, x, m, first, lane)
+        for (var i = 0usize; i < count; i++) { made.each[i] = try shifted(f, Binary.Shl, from.each[i], by, lane) }
+        return .Ok(made)
+      }
+      const left = try lanesOf(f, x, m, first, lane)
+      const right = try lanesOf(f, x, m, second, lane)
+      for (var i = 0usize; i < count; i++) { made.each[i] = try f.binary(operation, left.each[i], right.each[i]) }
+    },
+    _ => {},
+  }
+  return .Ok(made)
+}
+
+fn addressOf(f: &mut SsaFunction, x: &Loop, m: &Made, s: usize) -> Result<u64, AllocError> {
+  const start = m.starts.asSlice()[s]
+  if (m.index == none()) { return .Ok(start) }
+  const size = x.streams.at(s).size
+  const by = try f.integer(f.addressBits, size == 4 ? 2u64 : size - 1)
+  const moved = size == 1 ? m.index : try f.binary(Binary.Shl, m.index, by)
+  return f.indexed(start, moved)
+}
+
+fn load(f: &mut SsaFunction, x: &Loop, m: &Made, s: usize) -> Result<Registers, AllocError> {
+  const stream = x.streams.asSlice()[s]
+  const lane = stream.size * 8
+  const isFloat = f.instructionRef(stream.id).kind.isFloat()
+  const kind = isFloat ? floats() : laneKind(lane)
+  const address = try addressOf(f, x, m, s)
+  const offset = stream.offset + m.at * stream.size
+  const bytes = m.count * stream.size
+  var made = alike(none())
+  if (bytes >= 16) {
+    for (var i = 0usize; i < partsOf(m, lane); i++) { made.each[i] = try f.load(kind, address, offset + @cast<u64>(i) * 16, 1) }
+    return .Ok(made)
+  }
+  const part = try f.load(Kind.integer(@cast<usize>(bytes * 8)), address, offset, 1)
+  const zero = try f.constant(laneKind(bytes * 8), 0)
+  const at = try f.integer(32, 0)
+  const whole = try f.insertElement(zero, part, at)
+  made.each[0] = try as(f, whole, kind)
+  return .Ok(made)
+}
+
+fn save(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bool, AllocError> {
+  const stream = x.streams.asSlice()[s]
+  const value = f.operandsOf(stream.id)[0]
+  const parts = try lanesOf(f, x, m, value, stream.size * 8)
+  const address = try addressOf(f, x, m, s)
+  const offset = stream.offset + m.at * stream.size
+  const bytes = m.count * stream.size
+  if (bytes >= 16) {
+    for (var i = 0usize; i < partsOf(m, stream.size * 8); i++) { _ = try f.store(parts.each[i], address, offset + @cast<u64>(i) * 16, 1) }
+    return .Ok(true)
+  }
+  // A lane of floating point leaves for memory without a detour through another register.
+  const whole = try as(f, parts.each[0], Kind.vector(Kind.floating(@cast<usize>(bytes * 8)), @cast<usize>(16 / bytes)))
+  const at = try f.integer(32, 0)
+  const part = try f.extractElement(whole, at)
+  return f.store(part, address, offset, 1)
+}
+
+// One turn of the loop on vectors.
+fn copyTurn(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, AllocError> {
+  m.parts.clear()
+  try m.parts.pushRepeated(none(), x.turn.ids.len() * 7)
+  var stream = 0usize
+  for (var i = 0usize; i < x.turn.ids.len(); i++) {
+    const id = x.turn.ids.asSlice()[i]
+    const fact = x.turn.facts.asSlice()[i]
+    const place = f.instructionRef(id).place
+    f.locate(place)
+    if let Operation.Load { .. } = f.instructionRef(id).operation {
+      if (fact.lane != 0 && !x.streams.at(stream).isFixed) {
+        const loaded = try load(f, x, m, stream)
+        keep(m, i, fact.lane, loaded)
+      }
+      stream++
+      continue
+    }
+    if let Operation.Store { .. } = f.instructionRef(id).operation {
+      _ = try save(f, x, m, stream)
+      stream++
+      continue
+    }
+    if (fact.lane == 0 || fact.form == Form.Same) { continue }
+    var parts = alike(none())
+    var r = fact.range
+    var works = fact.works
+    match fact.form {
+      Form.Cut => {
+        works = fact.lane
+        parts = try lanesOf(f, x, m, fact.a, works)
+      },
+      Form.Flag => {
+        const mask = try lanesOf(f, x, m, fact.a, works)
+        const one = try every(f, 1, works)
+        for (var k = 0usize; k < partsOf(m, works); k++) { parts.each[k] = try f.binary(Binary.And, mask.each[k], one) }
+      },
+      Form.Least | Form.Most => {
+        const a = try lanesOf(f, x, m, fact.a, works)
+        const b = try lanesOf(f, x, m, fact.b, works)
+        var which = fact.isSigned ? Extreme.SignedMinimum : Extreme.UnsignedMinimum
+        if (fact.form == Form.Most) { which = fact.isSigned ? Extreme.SignedMaximum : Extreme.UnsignedMaximum }
+        for (var k = 0usize; k < partsOf(m, works); k++) { parts.each[k] = try f.extreme(which, a.each[k], b.each[k]) }
+      },
+      Form.Held => {
+        parts = try heldLanes(f, x, m, fact)
+        works = fact.lane
+      },
+      Form.Mean | Form.Apart => {
+        const a = try lanesOf(f, x, m, fact.a, works)
+        const b = try lanesOf(f, x, m, fact.b, works)
+        for (var k = 0usize; k < partsOf(m, works); k++) {
+          parts.each[k] = fact.form == Form.Mean ? try meanLanes(f, x, m, a.each[k], b.each[k], works) : try apartLanes(f, x, fact, a.each[k], b.each[k])
+        }
+      },
+      Form.Product => { parts = try products(f, x, m, fact.a, fact.b) },
+      Form.Dot => {
+        var terms = Vec<Term>.new(f.allocator())
+        _ = try termsOf(f, &x.turn, f.instructionRef(id).result, false, 8, &mut terms)
+        parts = try dotLanes(f, x, m, terms.asSlice())
+      },
+      _ => { parts = try plainLanes(f, x, m, i, fact, &mut r) },
+    }
+    if (works != fact.lane) {
+      // Lanes that hold the number are as good for who wants wider ones.
+      if (works > fact.lane && laneOf(fact.range) <= fact.lane && fitsSigned(r, works)) { keep(m, i, works, parts) }
+      parts = try fitted(f, x, m, parts, works, fact.lane, r)
+    }
+    keep(m, i, fact.lane, parts)
+  }
+  return .Ok(true)
+}
+
+// The four lanes of `parts`, or the two of 64 bits, added up in one register.
+fn together(f: &mut SsaFunction, parts: Registers, count: usize) -> Result<u64, AllocError> {
+  var sum = parts.each[0]
+  for (var i = 1usize; i < count; i++) { sum = try f.binary(Binary.Add, sum, parts.each[i]) }
+  return .Ok(sum)
+}
+
+fn laneOfSum(m: &Made, sum: Sum) -> u64 {
+  // `psadbw` adds eight bytes at once. Four have no register of their own.
+  if (sum.lane == 0) { return m.count >= 8 ? 64u64 : sum.bits }
+  return sum.lane
+}
+
+// Whether only the lower lane of what `gain` gives belongs to the sum: eight bytes make no two.
+fn isLower(m: &Made, sum: Sum) -> bool { return sum.lane == 0 && m.count == 8 }
+
+// What this turn adds to sum `s`, in lanes of `laneOfSum`.
+fn gain(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<u64, AllocError> {
+  const sum = x.sums.asSlice()[s]
+  const lane = laneOfSum(m, sum)
+  var all = none()
+  for (var i = 0usize; i < x.added.len(); i++) {
+    if (x.added.asSlice()[i].sum != s) { continue }
+    const term = x.added.asSlice()[i].term
+    var more = none()
+    const r = rangeOf(f, &x.turn, term.a)
+    if (sum.lane == 0 && m.count >= 8) {
+      var a = try lanesOf(f, x, m, term.a, 8)
+      var b = alike(try every(f, 0, 8))
+      const at = placeIn(f, &x.turn, rootOf(f, &x.turn, term.a))
+      if (at != NONE) {
+        const fact = x.turn.facts.asSlice()[at]
+        if (fact.form == Form.Apart && fact.works == 8) {
+          a = try lanesOf(f, x, m, fact.a, 8)
+          b = try lanesOf(f, x, m, fact.b, 8)
+        }
+      }
+      more = try arch(f, ArchOperation.SumAbsoluteDifferences, a.each[0], b.each[0], laneKind(64))
+    } else if (lane == 32 && m.count >= 8 && (term.b != none() || fitsSigned(r, 16))) {
+      const a = try lanesOf(f, x, m, term.a, 16)
+      const one = try f.integer(16, 1)
+      const b = try lanesOf(f, x, m, term.b == none() ? one : term.b, 16)
+      var pairs = alike(none())
+      for (var k = 0usize; k < partsOf(m, 16); k++) {
+        pairs.each[k] = try arch(f, ArchOperation.DotI16Pairs, a.each[k], b.each[k], laneKind(32))
+      }
+      more = try together(f, pairs, partsOf(m, 16))
+    } else {
+      const parts = term.b != none() ? try products(f, x, m, term.a, term.b) : try lanesOf(f, x, m, term.a, 32)
+      if (lane == 32) { more = try together(f, parts, partsOf(m, 32)) }
+      else {
+        const zero = try every(f, 0, 32)
+        for (var k = 0usize; k < partsOf(m, 32); k++) {
+          const sign = term.b == none() && r.low >= 0 ? zero : try greater(f, x, zero, parts.each[k], 32, true)
+          const low = try woven(f, parts.each[k], sign, 32, false)
+          const high = try woven(f, parts.each[k], sign, 32, true)
+          const both = try f.binary(Binary.Add, low, high)
+          more = more == none() ? both : try f.binary(Binary.Add, more, both)
+        }
+      }
+    }
+    if (term.isLess) {
+      if (all == none()) { all = try every(f, 0, lane) }
+      all = try f.binary(Binary.Sub, all, more)
+    } else { all = all == none() ? more : try f.binary(Binary.Add, all, more) }
+  }
+  return .Ok(all)
+}
+
+// Adds the lanes of `lanes`, or only the lower one, to `sum`, a number of `bits` bits.
+fn collect(f: &mut SsaFunction, sum: &mut u64, bits: u64, lanes: u64, isLowerOnly: bool) -> Result<bool, AllocError> {
+  const at = try f.integer(32, 0)
+  var whole = isLowerOnly ? try f.extractElement(lanes, at) : try f.reduce(Reduction.Add, lanes, none())
+  const has = @cast<u64>(f.kindOf(whole).bits)
+  if (has > bits) { whole = try f.cast(Cast.Trunc, whole, Kind.integer(@cast<usize>(bits))) }
+  *sum = try f.binary(Binary.Add, *sum, whole)
+  return .Ok(true)
+}
+
+// -- Blocks
+// `value` as it is in the loop's first turn, calculated in the open block.
+fn atFirst(f: &mut SsaFunction, x: &Loop, known: &mut Vec<u64>, value: u64) -> Result<u64, AllocError> {
+  if (value == x.turn.counter) { return .Ok(x.first) }
+  const at = placeIn(f, &x.turn, value)
+  if (at == NONE) { return .Ok(value) }
+  if (known.asSlice()[at] != none()) { return .Ok(known.asSlice()[at]) }
+  const id = f.producerOf(value)
+  const count = f.operandsOf(id).len
+  var operands: [4]u64 = {}
+  for (var i = 0usize; i < count; i++) {
+    const operand = f.operandsOf(id)[i]
+    operands[i] = try atFirst(f, x, known, operand)
+  }
+  const inst = f.instruction(id)
+  const made = try f.addInstruction(inst.operation, inst.kind, operands[0..count])
+  known.asMutSlice()[at] = made
+  return .Ok(made)
+}
+
+fn both(f: &mut SsaFunction, test: u64, other: u64) -> Result<u64, AllocError> {
+  return test == none() ? .Ok(other) : f.binary(Binary.And, test, other)
+}
+
+// Asks whether the arrays let the vectors run, for `count` elements and `step` in a turn on vectors.
+fn askAll(f: &mut SsaFunction, x: &Loop, starts: &[u64], count: u64, step: u64) -> Result<u64, AllocError> {
+  const bits = f.addressBits
+  const word = Kind.integer(bits)
+  var test = none()
+  for (var q = 0usize; q < x.questions.len(); q++) {
+    const asked = x.questions.asSlice()[q]
+    const groups: [2]usize = { asked.store, asked.other }
+    var sizes: [2]u64 = {}
+    // How far the nearest and the farthest are from the first of the group.
+    var low: [2]i64 = {}
+    var high: [2]i64 = {}
+    var from: [2]u64 = {}
+    for (var g = 0usize; g < 2; g++) {
+      const head = x.streams.asSlice()[groups[g]]
+      for (var i = 0usize; i < x.streams.len(); i++) {
+        const s = x.streams.asSlice()[i]
+        if (s.group != groups[g]) { continue }
+        const far = distanceTo(f, &head, &s)
+        if (far < low[g]) { low[g] = far }
+        if (far > high[g]) { high[g] = far }
+        if (s.size > sizes[g]) { sizes[g] = s.size }
+      }
+      from[g] = try f.cast(Cast.PtrToInt, starts[groups[g]], word)
+      const moved = @cast<i64>(head.offset) + low[g]
+      if (moved != 0) {
+        const by = try f.integer(bits, @cast<u64>(moved))
+        from[g] = try f.binary(Binary.Add, from[g], by)
+      }
+      high[g] -= low[g]
+    }
+    if (asked.isAhead && high[0] == 0) {
+      // Only a store shortly ahead of what is read is in the way.
+      const between = try f.binary(Binary.Sub, from[0], from[1])
+      const one = try f.integer(bits, 1)
+      const less = try f.binary(Binary.Sub, between, one)
+      const reach = try f.integer(bits, step * sizes[0] - 1 + @cast<u64>(high[1]))
+      const isAhead = try f.compare(Predicate.Uge, less, reach)
+      test = try both(f, test, isAhead)
+      continue
+    }
+    var bytes: [2]u64 = {}
+    for (var g = 0usize; g < 2; g++) {
+      if (f.isBits(count)) {
+        const elements = x.streams.asSlice()[groups[g]].isFixed ? 1u64 : f.constantOf(count).low
+        bytes[g] = try f.integer(bits, elements * sizes[g] + @cast<u64>(high[g]))
+        continue
+      }
+      const size = try f.integer(bits, sizes[g])
+      const more = try f.integer(bits, @cast<u64>(high[g]))
+      bytes[g] = x.streams.asSlice()[groups[g]].isFixed ? size : try f.binary(Binary.Mul, count, size)
+      if (high[g] != 0) { bytes[g] = try f.binary(Binary.Add, bytes[g], more) }
+    }
+    const isApart = try askApart(f, from[0], bytes[0], from[1], bytes[1])
+    test = try both(f, test, isApart)
+  }
+  return .Ok(test)
+}
+
+// The number that `bound` is at most and most often, or 0.
+fn guessed(f: &SsaFunction, bound: u64, depth: usize) -> u64 {
+  if (f.isBits(bound)) { return f.constantOf(bound).low }
+  const id = f.producerOf(bound)
+  if (id == NONE || depth == 0) { return 0 }
+  var sides: [2]u64 = {}
+  match f.instructionRef(id).operation {
+    Operation.Extreme { which } => {
+      if (which != Extreme.UnsignedMinimum && which != Extreme.SignedMinimum) { return 0 }
+      sides[0] = f.operandsOf(id)[0]
+      sides[1] = f.operandsOf(id)[1]
+    },
+    Operation.Select => {
+      sides[0] = f.operandsOf(id)[1]
+      sides[1] = f.operandsOf(id)[2]
+    },
+    _ => { return 0 },
+  }
+  const one = guessed(f, sides[0], depth - 1)
+  const other = guessed(f, sides[1], depth - 1)
+  if (one == 0 || other == 0) { return one + other }
+  return one < other ? one : other
+}
+
+// Asks whether `bound` is `number`, which it was guessed to be. Where it is chosen, by what chooses it:
+// then a row in full does without the choice.
+fn askBound(f: &mut SsaFunction, bound: u64, number: u64) -> Result<u64, AllocError> {
+  const id = f.producerOf(bound)
+  if (id != NONE) {
+    const operands = f.operandsOf(id)
+    match f.instructionRef(id).operation {
+      Operation.Select => {
+        if (f.isBits(operands[1]) && f.constantOf(operands[1]).low == number) { return .Ok(operands[0]) }
+      },
+      Operation.Extreme { which } => {
+        if (which == Extreme.UnsignedMinimum && f.isBits(operands[1]) && f.constantOf(operands[1]).low == number) {
+          const other = operands[0]
+          const most = operands[1]
+          return f.compare(Predicate.Uge, other, most)
+        }
+      },
+      _ => {},
+    }
+  }
+  const same = try f.constant(f.kindOf(bound), number)
+  return f.compare(Predicate.Eq, bound, same)
+}
+
+struct Plan {
+  // How many elements a turn on vectors does.
+  step: u64,
+  // How many there are, or 0 when that is only known as the loop starts.
+  turns: u64,
+  // Whether `turns` must be asked about.
+  isGuess: bool,
+}
+
+fn planOf(f: &SsaFunction, x: &Loop, rows: Rows) -> Plan {
+  var narrowest = 4u64
+  for (var i = 0usize; i < x.streams.len(); i++) { if (x.streams.at(i).size < narrowest) { narrowest = x.streams.at(i).size } }
+  // Lanes of 32 bits take two registers at once.
+  var plan: Plan = { .step = narrowest == 4 ? 8u64 : 16 / narrowest, .turns = 0, .isGuess = false }
+  if (f.isBits(x.first)) {
+    const first = f.constantOf(x.first).low
+    const isExact = f.isBits(x.bound)
+    const bound = guessed(f, x.bound, 5)
+    if (bound > first && bound < 1u64 << 31 && first < 1u64 << 31) {
+      const turns = bound - first
+      if (turns <= MOST_CHUNKS * plan.step || (isExact && turns <= 64)) {
+        plan.turns = turns
+        plan.isGuess = !isExact
+      }
+    } else if (isExact) { plan.step = 0 }
+  }
+  if (rows == Rows.First && (plan.turns == 0 ? x.hasAvx2 || x.unit == Unit.Neon : x.hasAvx2 && plan.turns > 16)) { plan.step = 0 }
+  while (plan.turns != 0 && plan.step > plan.turns) { plan.step /= 2 }
+  if (plan.step < 4) { plan.step = 0 }
+  return plan
+}
+
+// The values the loop leaves with: by parameter what it is after the last turn.
+fn lastOf(f: &SsaFunction, x: &Loop, p: usize) -> u64 {
+  return x.isTestedFirst ? f.block(x.header).parameters.asSlice()[p] : f.block(x.header).edges.asSlice()[1 - x.out].arguments.asSlice()[p]
+}
+
+fn lastFor(f: &SsaFunction, x: &Loop, value: u64) -> usize {
+  for (var p = 0usize; p < f.block(x.header).parameters.len(); p++) { if (lastOf(f, x, p) == value) { return p } }
+  return NONE
+}
+
+fn newMade(a: AllocRef, count: u64, home: usize) -> Made {
+  return Made {
+    .count = count, .parts = Vec<u64>.new(a), .starts = Vec<u64>.new(a), .at = 0, .index = none(), .spreads = Vec<Spread>.new(a), .fixed = Vec<u64>.new(a),
+    .home = home,
+  }
+}
+
+// Makes the block behind the loop where another way through its turns can end, in `after`, and gives
+// what the loop starts with in `entries`. False when more than its parameters leave the loop.
+fn meet(f: &mut SsaFunction, graph: &SsaGraph, x: &Loop, inside: &[bool], entries: &mut Vec<u64>, after: &mut usize) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const count = f.block(x.header).parameters.len()
+  // Everything the loop leaves with must be known where the vectors leave.
+  const uses = try usesOutside(f, graph, inside)
+  for (var i = 0usize; i < uses.len(); i++) { if (lastFor(f, x, uses.asSlice()[i].value) == NONE) { return .Ok(false) } }
+  var passed = Vec<u64>.new(a)
+  try passed.pushSlice(f.block(x.header).edges.asSlice()[x.out].arguments.asSlice())
+  for (var i = 0usize; i < passed.len(); i++) {
+    const value = passed.asSlice()[i]
+    if (definedInside(f, inside, value) && lastFor(f, x, value) == NONE) { return .Ok(false) }
+  }
+  const outside = f.block(x.header).edges.asSlice()[x.out].block
+  const made = try f.newBlock()
+  var ends = Vec<u64>.new(a)
+  var lasts = Vec<u64>.new(a)
+  try entries.pushSlice(f.block(x.before).edges.asSlice()[x.edge].arguments.asSlice())
+  for (var p = 0usize; p < count; p++) {
+    const last = lastOf(f, x, p)
+    try lasts.push(last)
+    const kind = f.kindOf(last)
+    try ends.push(try f.addParameter(made, kind))
+  }
+  for (var i = 0usize; i < uses.len(); i++) {
+    const use = uses.asSlice()[i]
+    const end = ends.asSlice()[lastFor(f, x, use.value)]
+    f.replaceInBlock(use.block, use.value, end)
+  }
+  for (var i = 0usize; i < passed.len(); i++) {
+    const at = lastFor(f, x, passed.asSlice()[i])
+    if (at != NONE && definedInside(f, inside, passed.asSlice()[i])) { passed.asMutSlice()[i] = ends.asSlice()[at] }
+  }
+  _ = try f.setEdge(x.header, x.out, made, lasts.asSlice())
+  f.startBlock(made)
+  const place = f.block(x.header).place
+  f.locate(place)
+  _ = try f.jumpWith(outside, passed.asSlice())
+  *after = made
+  return .Ok(true)
+}
+
+// Whether nothing the loop writes can be what it reads or writes elsewhere, and that is known.
+fn isApart(f: &SsaFunction, graph: &SsaGraph, x: &mut Loop, inside: &[bool], count: u64) -> Result<bool, AllocError> {
+  const ids = f.block(x.body).instructions.asSlice()
+  var stores = 0usize
+  var isKnown = true
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Load { offset, .. } => {
+        if (!(try addStream(f, x, inside, ids[i], offset, inst.kind, false))) { isKnown = false }
+      },
+      Operation.Store { offset, .. } => {
+        stores++
+        const kind = f.kindOf(f.operandsOf(ids[i])[0])
+        if (!(try addStream(f, x, inside, ids[i], offset, kind, true))) { isKnown = false }
+      },
+      _ => {},
+    }
+  }
+  if (stores == 0) { return .Ok(true) }
+  if (!isKnown || !(try findQuestions(f, graph, x, count))) { return .Ok(false) }
+  return .Ok(x.questions.isEmpty())
+}
+
+// Whether `x` is a loop over a short row, for all that is known before it runs.
+fn isShort(f: &SsaFunction, header: usize) -> bool {
+  const test = f.producerOf(f.block(header).value)
+  if (test == NONE) { return false }
+  if let Operation.Compare { .. } = f.instructionRef(test).operation {
+    for (var i = 0usize; i < 2; i++) {
+      const most = guessed(f, f.operandsOf(test)[i], 5)
+      if (most >= 4 && most <= 64) { return true }
+    }
+  }
+  return false
+}
+
+// Copies the loop for a row in full, whose number of turns the copy knows.
+fn settle(f: &mut SsaFunction, graph: &SsaGraph, x: &Loop, plan: Plan, inside: &[bool]) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var entries = Vec<u64>.new(a)
+  var after = NONE
+  if (!(try meet(f, graph, x, inside, &mut entries, &mut after))) { return .Ok(false) }
+  var now = Vec<u64>.new(a)
+  try now.pushRepeated(none(), f.valueCount())
+  var copies = Vec<usize>.new(a)
+  try copies.pushRepeated(NONE, f.blockCount())
+  const ask = try f.newBlock()
+  _ = try f.setEdge(x.before, x.edge, ask, nothing())
+  var blocks: [2]usize = { x.header, x.body }
+  const held = x.header == x.body ? 1usize : 2usize
+  for (var i = 0usize; i < held; i++) {
+    const made = try f.newBlock()
+    copies.asMutSlice()[blocks[i]] = made
+    for (var k = 0usize; k < f.block(blocks[i]).parameters.len(); k++) {
+      const parameter = f.block(blocks[i]).parameters.asSlice()[k]
+      const kind = f.kindOf(parameter)
+      now.asMutSlice()[@cast<usize>(parameter)] = try f.addParameter(made, kind)
+    }
+  }
+  f.startBlock(ask)
+  const place = f.block(x.header).place
+  f.locate(place)
+  const most = f.constantOf(x.first).low + plan.turns
+  const test = try askBound(f, x.bound, most)
+  _ = try f.branchWith(test, copies.asSlice()[x.header], entries.asSlice(), x.header, entries.asSlice())
+  if (@cast<usize>(x.bound) < now.len()) {
+    now.asMutSlice()[@cast<usize>(x.bound)] = try f.constant(f.kindOf(x.bound), most)
+  }
+  for (var i = 0usize; i < held; i++) {
+    f.startBlock(copies.asSlice()[blocks[i]])
+    const count = f.block(blocks[i]).instructions.len()
+    for (var k = 0usize; k < count; k++) {
+      const id = f.block(blocks[i]).instructions.asSlice()[k]
+      if (!f.instructionRef(id).removed) { _ = try copyInstruction(f, &mut now, id) }
+    }
+    _ = try copyExit(f, now.asSlice(), copies.asSlice(), blocks[i])
+  }
+  return .Ok(true)
+}
+
+// Gives the parameters of the loop, after `done` elements, their places in `into`.
+fn handOver(f: &mut SsaFunction, x: &Loop, done: u64, sums: &[u64], into: &mut Vec<u64>) -> Result<bool, AllocError> {
+  const kind = f.kindOf(x.turn.counter)
+  const taken = @cast<usize>(kind.bits) == f.addressBits ? done : try f.cast(Cast.Trunc, done, kind)
+  into.asMutSlice()[x.counter] = try f.binary(Binary.Add, x.first, taken)
+  for (var s = 0usize; s < x.sums.len(); s++) { into.asMutSlice()[x.sums.asSlice()[s].parameter] = sums[s] }
+  return .Ok(true)
+}
+
+// Ends the open block: behind the loop when `now[0]`, the elements that are done, are all of `turns`,
+// or else in block `otherwise`. The sums so far follow in `now`.
+fn leave(f: &mut SsaFunction, x: &Loop, turns: u64, now: &[u64], after: usize, otherwise: usize, passed: &[u64]) -> Result<bool, AllocError> {
+  var ends = Vec<u64>.new(f.allocator())
+  try ends.pushRepeated(none(), x.sums.len() + 1)
+  _ = try handOver(f, x, now[0], now[1..], &mut ends)
+  const isDone = try f.compare(Predicate.Eq, now[0], turns)
+  return f.branchWith(isDone, after, ends.asSlice(), otherwise, passed)
+}
+
+fn build(f: &mut SsaFunction, graph: &SsaGraph, x: &mut Loop, plan: Plan, inside: &[bool]) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const word = Kind.integer(f.addressBits)
+  const kind = f.kindOf(x.turn.counter)
+  const place = f.block(x.header).place
+  const count = f.block(x.header).parameters.len()
+  var entries = Vec<u64>.new(a)
+  var after = NONE
+  if (!(try meet(f, graph, x, inside, &mut entries, &mut after))) { return .Ok(false) }
+  const ask = try f.newBlock()
+  const home = try f.newBlock()
+  _ = try f.setEdge(x.before, x.edge, ask, nothing())
+  // Are there enough?
+  f.startBlock(ask)
+  f.locate(place)
+  var test = none()
+  var turns = none()
+  if (plan.turns != 0) {
+    turns = try f.integer(f.addressBits, plan.turns)
+    if (plan.isGuess) {
+      test = try askBound(f, x.bound, f.constantOf(x.first).low + plan.turns)
+    }
+  } else {
+    test = try f.compare(x.isSigned ? Predicate.Slt : Predicate.Ult, x.first, x.bound)
+    const narrow = try f.binary(Binary.Sub, x.bound, x.first)
+    turns = kind.bits == word.bits ? narrow : try f.cast(Cast.ZExt, narrow, word)
+    const least = try f.integer(f.addressBits, plan.step / 2)
+    const enough = try f.compare(Predicate.Uge, turns, least)
+    test = try both(f, test, enough)
+    const most = x.isSigned ? (1u64 << (kind.bits - 1)) - 1 : (~0u64 >> (64 - kind.bits))
+    if (x.limit != most) {
+      const one = try f.constant(kind, 1)
+      const last = try f.binary(Binary.Sub, x.bound, one)
+      const limit = try f.constant(kind, x.limit)
+      const fits = try f.compare(Predicate.Ule, last, limit)
+      test = try both(f, test, fits)
+    }
+    if (x.isSigned && !(f.isBits(x.first) && f.constantOf(x.first).low <= x.limit)) {
+      const zero = try f.constant(kind, 0)
+      const positive = try f.compare(Predicate.Sge, x.first, zero)
+      test = try both(f, test, positive)
+    }
+  }
+  if (test == none()) { _ = try f.jump(home) } else { _ = try f.branchWith(test, home, nothing(), x.header, entries.asSlice()) }
+  // Are they apart?
+  f.startBlock(home)
+  f.locate(place)
+  var m = newMade(a, plan.step, home)
+  var known = Vec<u64>.new(a)
+  try known.pushRepeated(none(), x.turn.ids.len())
+  for (var s = 0usize; s < x.streams.len(); s++) {
+    const address = x.streams.at(s).address
+    try m.starts.push(try atFirst(f, x, &mut known, address))
+  }
+  const apart = try askAll(f, x, m.starts.asSlice(), turns, plan.step)
+  const body = try f.newBlock()
+  // The sums so far, and how many elements are done.
+  var sums = Vec<u64>.new(a)
+  try sums.pushSlice(entries.asSlice())
+  var left = none()
+  if (plan.turns != 0 && plan.turns / plan.step <= MOST_CHUNKS) {
+    if (apart == none()) { _ = try f.jump(body) } else { _ = try f.branchWith(apart, body, nothing(), x.header, entries.asSlice()) }
+    f.startBlock(body)
+    var done = 0u64
+    var lanes: [MOST_SUMS]u64 = {}
+    var widths: [MOST_SUMS]u64 = {}
+    var lower: [MOST_SUMS]bool = {}
+    for (var s = 0usize; s < MOST_SUMS; s++) { lanes[s] = none() }
+    while (plan.turns - done >= m.count && m.count >= 4) {
+      m.at = done
+      _ = try copyTurn(f, x, &mut m)
+      for (var s = 0usize; s < x.sums.len(); s++) {
+        const sum = x.sums.asSlice()[s]
+        var more = try gain(f, x, &mut m, s)
+        if (lanes[s] != none() && widths[s] != laneOfSum(&m, sum)) {
+          _ = try collect(f, &mut sums.asMutSlice()[sum.parameter], sum.bits, lanes[s], lower[s])
+          lanes[s] = none()
+        }
+        const isHalf = isLower(&m, sum)
+        if (lanes[s] == none()) { lower[s] = isHalf }
+        if (isHalf != lower[s]) {
+          // From here on both lanes count.
+          const zero = try every(f, 0, 64)
+          const mask: [2]u64 = { 0, 2 }
+          const some = lower[s] ? lanes[s] : more
+          const cleared = try f.shuffle(some, zero, mask[..])
+          if (lower[s]) { lanes[s] = cleared } else { more = cleared }
+          lower[s] = false
+        }
+        widths[s] = laneOfSum(&m, sum)
+        lanes[s] = lanes[s] == none() ? more : try f.binary(Binary.Add, lanes[s], more)
+      }
+      done += m.count
+      while (plan.turns - done < m.count && m.count >= 8) { m.count /= 2 }
+    }
+    f.locate(place)
+    for (var s = 0usize; s < x.sums.len(); s++) {
+      const p = x.sums.asSlice()[s].parameter
+      _ = try collect(f, &mut sums.asMutSlice()[p], x.sums.asSlice()[s].bits, lanes[s], lower[s])
+    }
+    sums.asMutSlice()[x.counter] = try f.constant(kind, f.constantOf(x.first).low + done)
+    _ = try f.jumpWith(done == plan.turns ? after : x.header, sums.asSlice())
+    return .Ok(true)
+  }
+  // Many turns, then one that does half as many elements, and one after another what is left of
+  // those. A row too short for a whole turn starts with the half.
+  const pick = try f.newBlock()
+  const rest = try f.newBlock()
+  const more = try f.newBlock()
+  const half = try f.newBlock()
+  const tail = try f.newBlock()
+  const index = try f.addParameter(body, word)
+  const halfway = try f.addParameter(half, word)
+  const taken = try f.addParameter(tail, word)
+  const zero = try f.integer(f.addressBits, 0)
+  var start = Vec<u64>.new(a)
+  var begun = Vec<u64>.new(a)
+  try start.push(zero)
+  try begun.push(zero)
+  var lanes: [MOST_SUMS]u64 = {}
+  // The sums as numbers, where the half and the tail begin.
+  var before: [MOST_SUMS]u64 = {}
+  var last: [MOST_SUMS]u64 = {}
+  for (var s = 0usize; s < x.sums.len(); s++) {
+    const sum = x.sums.asSlice()[s]
+    const lane = laneOfSum(&m, sum)
+    lanes[s] = try f.addParameter(body, laneKind(lane))
+    before[s] = try f.addParameter(half, Kind.integer(@cast<usize>(sum.bits)))
+    last[s] = try f.addParameter(tail, Kind.integer(@cast<usize>(sum.bits)))
+    try start.push(try every(f, 0, lane))
+    try begun.push(entries.asSlice()[sum.parameter])
+  }
+  const step = try f.integer(f.addressBits, plan.step)
+  const fewer = try f.integer(f.addressBits, plan.step / 2)
+  if (apart == none()) { _ = try f.jump(pick) } else { _ = try f.branchWith(apart, pick, nothing(), x.header, entries.asSlice()) }
+  f.startBlock(pick)
+  const isWhole = try f.compare(Predicate.Uge, turns, step)
+  const end = try f.binary(Binary.Sub, turns, step)
+  _ = try f.branchWith(isWhole, body, start.asSlice(), half, begun.asSlice())
+  f.startBlock(body)
+  m.index = index
+  _ = try copyTurn(f, x, &mut m)
+  var again = Vec<u64>.new(a)
+  for (var s = 0usize; s < x.sums.len(); s++) {
+    const some = try gain(f, x, &mut m, s)
+    lanes[s] = try f.binary(Binary.Add, lanes[s], some)
+  }
+  f.locate(place)
+  const next = try f.binary(Binary.Add, index, step)
+  try again.push(next)
+  try again.pushSlice(lanes[..x.sums.len()])
+  const goesOn = try f.compare(Predicate.Ule, next, end)
+  _ = try f.branchWith(goesOn, body, again.asSlice(), rest, nothing())
+  f.startBlock(rest)
+  begun.asMutSlice()[0] = next
+  for (var s = 0usize; s < x.sums.len(); s++) {
+    _ = try collect(f, &mut begun.asMutSlice()[s + 1], x.sums.asSlice()[s].bits, lanes[s], isLower(&m, x.sums.asSlice()[s]))
+  }
+  _ = try leave(f, x, turns, begun.asSlice(), after, more, nothing())
+  f.startBlock(more)
+  const left = try f.binary(Binary.Sub, turns, next)
+  const isHalf = try f.compare(Predicate.Uge, left, fewer)
+  _ = try f.branchWith(isHalf, half, begun.asSlice(), tail, begun.asSlice())
+  f.startBlock(half)
+  m.index = halfway
+  m.count = plan.step / 2
+  _ = try copyTurn(f, x, &mut m)
+  var ended = Vec<u64>.new(a)
+  try ended.push(none())
+  for (var s = 0usize; s < x.sums.len(); s++) {
+    const some = try gain(f, x, &mut m, s)
+    _ = try collect(f, &mut before[s], x.sums.asSlice()[s].bits, some, isLower(&m, x.sums.asSlice()[s]))
+    try ended.push(before[s])
+  }
+  f.locate(place)
+  ended.asMutSlice()[0] = try f.binary(Binary.Add, halfway, fewer)
+  _ = try leave(f, x, turns, ended.asSlice(), after, tail, ended.asSlice())
+  f.startBlock(tail)
+  f.locate(place)
+  _ = try handOver(f, x, taken, last[..x.sums.len()], &mut sums)
+  _ = try f.jumpWith(x.header, sums.asSlice())
+  return .Ok(true)
+}
+
+// How many operations a turn does on what it reads. One or two for each of four elements take no
+// longer than it takes to ask whether arrays overlap.
+fn workOf(f: &SsaFunction, x: &Loop) -> usize {
+  var count = 0usize
+  const ids = x.turn.ids.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    if (x.turn.facts.at(i).form == Form.Unused) { continue }
+    match f.instructionRef(ids[i]).operation {
+      Operation.Binary { .. } | Operation.Select | Operation.Extreme { .. } => { count++ },
+      _ => {},
+    }
+  }
+  return count
+}
+
+// Runs the loop `x`, whose turn is listed, on vectors. Answers whether they can.
+fn takeAll(f: &mut SsaFunction, graph: &mut SsaGraph, x: &mut Loop, rows: Rows, inside: &[bool]) -> Result<bool, AllocError> {
+  if (!(try takeTurn(f, x, inside))) { return .Ok(false) }
+  const plan = planOf(f, x, rows)
+  if (plan.step == 0 || (plan.turns != 0 && f.constantOf(x.first).low + plan.turns - 1 > x.limit)) { return .Ok(false) }
+  if (!(try takeLanes(f, x)) || !(try findQuestions(f, graph, x, plan.step))) { return .Ok(false) }
+  if (plan.turns == 4 && !plan.isGuess && x.questions.len() > 1 && workOf(f, x) < 3) { return .Ok(false) }
+  if (!(try build(f, graph, x, plan, inside))) { return .Ok(false) }
+  f.leaveOver(x.header)
+  f.leaveOver(x.body)
+  _ = try graph.follow(f)
+  return .Ok(true)
+}
+
+// Whether block `to` lies behind the loop from `first` to `last`, whose inlined blocks have later
+// numbers. Where the program stops does not count.
+fn leaves(f: &SsaFunction, to: usize, first: usize, last: usize, depth: usize) -> bool {
+  const end = f.block(to).exit
+  if ((to >= first && to <= last) || end == BlockExit.Trap || end == BlockExit.Unreachable) { return false }
+  const edges = f.block(to).edges.asSlice()
+  for (var e = 0usize; e < edges.len && depth > 0; e++) {
+    const next = edges[e].block
+    if ((next >= first && next <= last) || !leaves(f, next, first, last, depth - 1)) { return false }
+  }
+  return true
+}
+
+// Whether `value` is one that block `header` starts a turn with, or that and one.
+fn counts(f: &SsaFunction, header: usize, value: u64) -> bool {
+  const own = f.block(header).parameters.asSlice()
+  for (var i = 0usize; i < own.len; i++) { if (own[i] == value) { return true } }
+  const id = f.producerOf(value)
+  if (id == NONE) { return false }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)[0]
+    for (var i = 0usize; i < own.len; i++) { if (operation == Binary.Add && own[i] == from) { return true } }
+  }
+  return false
+}
+
+// Whether the blocks from `first` to `last` look like a loop over a row: they read numbers, call
+// nothing, end in one place, and test what counts against a small number or one that is at most that.
+fn isRow(f: &SsaFunction, first: usize, last: usize) -> bool {
+  var isMoved = false
+  var isCounted = false
+  var exits = 0usize
+  var count = 0usize
+  for (var b = first; b <= last; b++) {
+    const ids = f.block(b).instructions.asSlice()
+    count += ids.len
+    if (count > 2 * MOST_INSTRUCTIONS) { return false }
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (leaves(f, edges[e].block, first, last, 3)) { exits++ }
+    }
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      match inst.operation {
+        Operation.Call { .. } => { return false },
+        Operation.Load { .. } => { if (inst.kind.bits <= 32 && !inst.kind.isVector()) { isMoved = true } },
+        Operation.Compare { .. } => {
+          const operands = f.operandsOf(ids[i])
+          for (var k = 0usize; k < 2 && !isCounted; k++) {
+            const most = guessed(f, operands[1 - k], 5)
+            isCounted = most >= 4 && most <= 64 && counts(f, first, operands[k])
+          }
+        },
+        _ => {},
+      }
+    }
+  }
+  return isMoved && isCounted && exits < 2
+}
+
+/// Whether `shorten` may find a loop in `f`, which can be as it was written.
+pub fn mayBeShort(f: &SsaFunction) -> bool {
+  if (f.hasIndirectBranch() || f.hasReturnsTwice()) { return false }
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) { if (edges[e].block <= b && isRow(f, edges[e].block, b)) { return true } }
+  }
+  return false
+}
+
+/// Runs loops over rows on vectors. Answers whether there were any; `graph` describes the new blocks
+/// then.
+pub fn vectorize(f: &mut SsaFunction, graph: &mut SsaGraph, unit: Unit, rows: Rows) -> Result<bool, AllocError> {
+  if (f.hasIndirectBranch() || f.hasReturnsTwice() || f.strictFloat) { return .Ok(false) }
+  const a = f.allocator()
+  const count = f.blockCount()
+  const features = unit == Unit.X86 ? parseFeatures(f.targetFeatures()) : 0u64
+  var changed = false
+  var places = Vec<usize>.new(a)
+  var tried = NONE
+  for (var b = 0usize; b < count; b++) {
+    if (f.block(b).exit != BlockExit.Branch || f.block(b).parameters.isEmpty() || !graph.reaches(b)) { continue }
+    var x: Loop = {
+      .header = b, .body = b, .isTestedFirst = false, .before = NONE, .edge = NONE, .out = 0, .counter = 0, .first = none(), .bound = none(),
+      .isSigned = false, .limit = 0,
+      .turn = Turn {
+        .ids = Vec<usize>.new(a), .facts = Vec<Fact>.new(a), .places = Vec<usize>.new(a), .counter = none()
+      },
+      .streams = Vec<Stream>.new(a), .sums = Vec<Sum>.new(a), .added = Vec<Added>.new(a), .aside = Vec<bool>.new(a),
+      .questions = Vec<Question>.new(a), .unit = unit, .hasSse41 = (features & featSse41()) != 0, .hasAvx2 = (features & featAvx2()) != 0,
+    }
+    if (unit == Unit.Llvm && !isShort(f, b)) { continue }
+    if (!takeCount(f, graph, &mut x)) {
+      if (tried == b || !(try straighten(f, graph, b))) { continue }
+      _ = try graph.follow(f)
+      changed = true
+      tried = b
+      b--
+      continue
+    }
+    var inside = try Vec<bool>.zeroed(a, f.blockCount())
+    inside.asMutSlice()[x.header] = true
+    inside.asMutSlice()[x.body] = true
+    if (definedInside(f, inside.asSlice(), x.bound) || planOf(f, &x, rows).step == 0) { continue }
+    if (!(try listTurn(f, &mut x))) { continue }
+    if (unit == Unit.Llvm) {
+      const plan = planOf(f, &x, rows)
+      if (plan.turns == 0 || !isForLanes(f, x.body)) { continue }
+      // LLVM finds the vectors for what is left when nothing overlaps, once it knows the length.
+      const isLeft = plan.isGuess && try isApart(f, graph, &mut x, inside.asSlice(), plan.step)
+      x.streams.clear()
+      if (try takeAll(f, graph, &mut x, rows, inside.asSlice())) { changed = true }
+      else if (isLeft && try settle(f, graph, &x, plan, inside.asSlice())) {
+        f.leaveOver(x.header)
+        _ = try graph.follow(f)
+        changed = true
+      }
+      continue
+    }
+    if (try takeAll(f, graph, &mut x, rows, inside.asSlice())) { changed = true }
+  }
+  return .Ok(changed)
+}
+
+/// Helps LLVM with loops over short rows, which it takes apart before it has vectors for them. One
+/// whose memory may overlap runs on vectors where it does not. One that has as many turns as a slice was
+/// cut to, or fewer, gets a copy for a row in full. Answers whether there were any; `graph` describes
+/// the new blocks then.
+pub fn shorten(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> { return vectorize(f, graph, Unit.Llvm, Rows.First) }

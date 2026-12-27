@@ -3,6 +3,7 @@ import std.collections { ByteBuf, Vec }
 import std.http.head { HttpError }
 import std.http.http2 { Event, Kind, Limits, Session }
 import std.http.http2 as h2
+import std.http.serve_crew { Crew, Place, STUCK_MS }
 import std.http.serve_loop { ADMIT }
 import std.http.serve_poll { EPOLL }
 import std.http.serve_rings { NONE, Rings }
@@ -12,7 +13,8 @@ import std.http.serve {
 import std.http.websocket as ws { Receiver, Role }
 import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
-import std.net { Endpoint, TcpStream }
+import std.net { Endpoint, TcpListener, TcpStream }
+import std.sync.atomic { AtomicBool, Ordering }
 import std.sync.locks { Mutex }
 import std.testing { expectEqual, expectErr, expectOk, expectStrEq, expectTrue, testAlloc }
 import std.text
@@ -258,6 +260,91 @@ test "The time that a handler takes counts against no connection" {
   expectTrue(expectOk(worker.join()))
 }
 
+test "A new connection goes to the loop with the fewest if that sleeps" {
+  var sys = SystemAllocator.new()
+  var listener = expectOk(TcpListener.bindReusable(Endpoint.loopback(0), 8))
+  var there = expectOk(listener.localAddress())
+  var crew = match Crew.new(sys.syncAllocRef(), listener, 3) { .Some(c) => c, .None => { return }, }
+  var mine = unsafe { crew.place(0) }
+  var others: [2]Place = { unsafe { crew.place(1) }, unsafe { crew.place(2) } }
+  others[1].count(1)
+  // Nobody sleeps.
+  expectTrue(Type.isVariant(mine.give(expectOk(TcpStream.connect(there)), 2, 100), .Some))
+  others[1].asleep()
+  expectTrue(Type.isVariant(mine.give(expectOk(TcpStream.connect(there)), 1, 100), .Some))
+  others[0].asleep()
+  expectTrue(Type.isVariant(mine.give(expectOk(TcpStream.connect(there)), 2, 100), .None))
+  expectTrue(Type.isVariant(others[1].awake(100), .None))
+  expectTrue(Type.isVariant(others[0].awake(100), .Some))
+  expectTrue(Type.isVariant(others[0].awake(100), .None))
+  // It has to go to sleep again first. Until then this loop leaves it the
+  // listener if it is ahead, unless the other one is stuck.
+  expectTrue(Type.isVariant(mine.give(expectOk(TcpStream.connect(there)), 2, 100), .Some))
+  expectTrue(!mine.yields(1, 100) && !others[0].called())
+  expectTrue(mine.yields(2, 100) && others[0].called())
+  expectTrue(!mine.yields(2, 100 + STUCK_MS))
+}
+
+struct Desk { id: u8, held: *const AtomicBool }
+unsafe impl Send for Desk {}
+impl Handler for Desk {
+  fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
+    if (text.eq(request.target(), "/hold")) {
+      while (unsafe { (*self.held).load(Ordering.Acquire) }) sleepMs(1)
+    }
+    var none: [1]Header = {}
+    return response.send(200, "OK", none[..0], self.id == 0 ? "0" : "1")
+  }
+}
+owned struct Hall { server: Server, stop: *const Stop, held: *const AtomicBool }
+unsafe impl Send for Hall {}
+
+fn serveHall(hall: Hall) -> bool {
+  var desks: [2]Desk = { { 0, hall.held }, { 1, hall.held } }
+  return Type.isVariant(hall.server.runWorkers<Desk>(desks[..], unsafe { &*hall.stop }), .Ok)
+}
+
+// Which worker answers this connection.
+fn deskOf(peer: &mut TcpStream) -> usize {
+  _ = expectOk(peer.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+  var reply: [39]u8 = {}
+  _ = expectOk(peer.readExact(reply[..]))
+  expectStrEq(reply[..15], "HTTP/1.1 200 OK", "status")
+  return @cast<usize>(reply[38] - '0')
+}
+
+test "Workers get as many connections each, and none waits for a worker in a slow handler" {
+  var stop = Stop.new()
+  var held = AtomicBool.new(true)
+  var sys = SystemAllocator.new()
+  var options = Options.defaults()
+  options.date = false
+  var server = expectOk(Server.bind(sys.syncAllocRef(), Endpoint.loopback(0), 2, options))
+  var port = expectOk(server.localAddress()).port
+  var hall: Hall = { server, &stop, &held }
+  var worker = expectOk(spawnWith<Hall, bool>(sys.syncAllocRef(), hall, serveHall))
+  var peers: [2]Vec<TcpStream> = { Vec<TcpStream>.new(testAlloc()), Vec<TcpStream>.new(testAlloc()) }
+  // A worker that the system holds up gets less for that time.
+  for (var i: usize = 0; i < 32 && (peers[0].len() < 4 || peers[1].len() < 4); i++) {
+    var peer = connect(port)
+    _ = expectOk(peers[deskOf(&mut peer)].push(peer))
+    // Let both fall asleep. The same one would always wake first.
+    sleepMs(1)
+  }
+  expectTrue(peers[0].len() >= 4 && peers[1].len() >= 4)
+  // This worker would be next, and at first nobody knows that it is held up.
+  peers[0].truncate(1)
+  sleepMs(20)
+  _ = expectOk(peers[0].asMutSlice()[0].writeAll("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"))
+  for (var i: usize = 0; i < 8; i++) {
+    var peer = connect(port)
+    _ = expectOk(peers[deskOf(&mut peer)].push(peer))
+  }
+  held.store(false, Ordering.Release)
+  stop.request()
+  expectTrue(expectOk(worker.join()))
+}
+
 test "A stop lets every worker finish the requests that it has begun" {
   var stop = Stop.new()
   var sys = SystemAllocator.new()
@@ -273,12 +360,28 @@ test "A stop lets every worker finish the requests that it has begun" {
     _ = expectOk(peer.readExact(interim[..]))
     _ = expectOk(begun.push(peer))
   }
+  const ask: str = "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"
+  var others = Vec<TcpStream>.new(testAlloc())
+  for (var i: usize = 0; i < 6; i++) {
+    var peer = connect(port)
+    _ = expectOk(peer.writeAll(ask))
+    _ = expectOk(others.push(peer))
+  }
   stop.request()
-  // The listener closes although these requests go on, also if the workers share it.
+  // The listener closes although these requests go on, and although a client
+  // follows each that was answered, so that some always wait there.
   var refused = false
   for (var i: usize = 0; i < 400 && !refused; i++) {
-    sleepMs(5)
-    refused = Type.isVariant(TcpStream.connect(Endpoint.loopback(port)), .Err)
+    var next = &mut others.asMutSlice()[i % 6]
+    _ = drainPeer(next)
+    match TcpStream.connect(Endpoint.loopback(port)) {
+      .Ok(peer) => {
+        peer.setReadTimeoutMs(10000)
+        _ = peer.writeAll(ask)
+        *next = peer
+      },
+      .Err(_) => { refused = true },
+    }
   }
   expectTrue(refused)
   for (var i: usize = 0; i < 6; i++) {
