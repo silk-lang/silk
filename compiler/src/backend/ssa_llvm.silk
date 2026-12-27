@@ -51,6 +51,7 @@ import backend.ssa_function {
   ParameterAbi,
   Predicate,
   Reduction,
+  Rounding,
   SsaFunction,
   attributeAlwaysInline,
   attributeCold,
@@ -66,6 +67,7 @@ import backend.ssa_graph { SsaGraph }
 import backend.ssa_lanes { mostInPairs }
 import backend.ssa_late_choices as ssa_late_choices
 import backend.ssa_prediction as ssa_prediction
+import backend.target_features { covers }
 import backend.x86_frame.types { Weave, weaveOf }
 import semantic.intern_index { InternIndex }
 import std.collections.bytes { ByteBuf }
@@ -73,7 +75,33 @@ import std.collections.vec { Vec }
 import std.encoding.endian { readU16Le }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.num { f64ToBits }
 test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+// LLVM's own function for `operation`, or empty. Lowering makes only those of the function's target; the
+// other operations on vectors LLVM knows by the patterns of ordinary ones.
+fn archIntrinsicName(operation: ArchOperation) -> str<'static> {
+  return match operation {
+    ArchOperation.MultiplyHighUnsigned => "llvm.x86.sse2.pmulhu.w",
+    ArchOperation.X86MultiplyAddWords => "llvm.x86.sse2.pmadd.wd",
+    ArchOperation.MultiplyHighRounded => "llvm.x86.ssse3.pmul.hr.sw.128",
+    ArchOperation.SumAbsoluteDifferences => "llvm.x86.sse2.psad.bw",
+    ArchOperation.X86TruncateFloats => "llvm.x86.sse2.cvttps2dq",
+    ArchOperation.X86ShuffleBytes => "llvm.x86.ssse3.pshuf.b.128",
+    ArchOperation.Aarch64TableLookup => "llvm.aarch64.neon.tbl1.v16i8",
+    ArchOperation.SwizzleBytes => "llvm.wasm.swizzle",
+    ArchOperation.DotI16Pairs => "llvm.wasm.dot",
+    ArchOperation.WasmBitSelect => "llvm.wasm.bitselect.v16i8",
+    ArchOperation.X86Sha256Rounds2 => "llvm.x86.sha256rnds2",
+    ArchOperation.X86Sha256Message1 => "llvm.x86.sha256msg1",
+    ArchOperation.X86Sha256Message2 => "llvm.x86.sha256msg2",
+    ArchOperation.Aarch64Sha256Hash => "llvm.aarch64.crypto.sha256h",
+    ArchOperation.Aarch64Sha256Hash2 => "llvm.aarch64.crypto.sha256h2",
+    ArchOperation.Aarch64Sha256ScheduleUpdate0 => "llvm.aarch64.crypto.sha256su0",
+    ArchOperation.Aarch64Sha256ScheduleUpdate1 => "llvm.aarch64.crypto.sha256su1",
+    _ => "",
+  }
+}
 
 // Whether a shuffle keeps the low bytes of words that `pmulhuw` made and that hold no more than a
 // byte. LLVM doesn't bound such a word and would clear its high half before packing.
@@ -90,7 +118,7 @@ fn packsHighHalves(f: &SsaFunction, inst: &Instruction) -> bool {
     const id = f.producerOf(f.operandsOf(cast)[0])
     if (id == ~0usize) { return false }
     if let Operation.ArchIntrinsic { operation, .. } = f.instructionRef(id).operation {
-      if (operation != ArchOperation.X86MultiplyHighWords) { return false }
+      if (operation != ArchOperation.MultiplyHighUnsigned) { return false }
     } else { return false }
   }
   return true
@@ -181,6 +209,17 @@ pub enum EmitError {
   Alloc(AllocError),
 }
 
+/// What a cast from a float to an integer gives for a value that the integer does not hold.
+pub enum FloatOverflow {
+  /// Any value, as in C.
+  Undefined,
+  /// The nearest integer, and 0 for NaN, through `llvm.fptosi.sat` and `llvm.fptoui.sat`.
+  Saturate,
+  /// The same result. Up to 32 bits the float is brought into range before the cast, because LLVM
+  /// takes a vector of the intrinsics apart on x86-64.
+  Clamp,
+}
+
 /// Options controlling unit-level LLVM bitcode emission.
 pub owned struct EmitOptions {
   /// Optional prefix prepended to internal (non-exported) function and data symbols and their
@@ -192,6 +231,7 @@ pub owned struct EmitOptions {
   /// `false` for targets whose LLVM SelectionDAG backend lacks constrained FP lowering (such as
   /// WebAssembly).
   pub allowStrictFloat: bool,
+  pub floatOverflow: FloatOverflow,
   /// Whether to mark internal definitions `dso_local`.
   pub dsoLocalInternal: bool,
   /// Whether instruction places become `Module.location` markers for a line table. A place is
@@ -205,9 +245,6 @@ pub owned struct EmitOptions {
   /// only the `mem*` functions `ntdll` exports, and Clang's objects bring the CRT through their
   /// `/DEFAULTLIB` directives, which these objects lack.
   pub noStringBuiltins: bool,
-  /// A float outside of the integer type gives some fixed integer (Silk), not a value that may
-  /// differ at each use (C, where the cast is undefined).
-  pub fixedFloatCasts: bool,
   /// LLVM selects the instructions for x86-64 one by one, without optimization. Address scales and
   /// loads of whole registers then have to be spelled out.
   pub fastSelection: bool,
@@ -232,6 +269,9 @@ pub owned struct EmitOptions {
   pub aliasTargets: Vec<ByteBuf>,
   /// Functions the unit declares (`Module.markFunctionAddresses`).
   pub functionNames: ByteBuf,
+  /// The features that every function of the program has. LLVM's `alwaysinline` ignores that a caller may
+  /// have fewer, so a function with more gets `bitcode.ALWAYS_WHERE_FIT` instead. `None` if all have the same.
+  pub programFeatures: Option<ByteBuf>,
 }
 
 impl EmitOptions {
@@ -242,11 +282,11 @@ impl EmitOptions {
       .unitPrefix = ByteBuf.new(a),
       .sourceFilename = ByteBuf.new(a),
       .allowStrictFloat = true,
+      .floatOverflow = FloatOverflow.Undefined,
       .dsoLocalInternal = true,
       .lines = false,
       .fileBase = 0,
       .noStringBuiltins = false,
-      .fixedFloatCasts = false,
       .fastSelection = false,
       .initializerSection = ByteBuf.new(a),
       .initializerPrefix = ByteBuf.new(a),
@@ -258,6 +298,7 @@ impl EmitOptions {
       .aliasNames = Vec<ByteBuf>.new(a),
       .aliasTargets = Vec<ByteBuf>.new(a),
       .functionNames = ByteBuf.new(a),
+      .programFeatures = .None,
     }
     return opts
   }
@@ -981,7 +1022,8 @@ fn emitFunctionAttributes(
   paramCount: usize,
   strictFloat: bool,
   noStringBuiltins: bool,
-  fastSelection: bool
+  fastSelection: bool,
+  isApart: bool
 ) -> Result<u64, AllocError> {
   const a = module.alloc()
   module.beginAttributes()
@@ -1020,9 +1062,12 @@ fn emitFunctionAttributes(
     while (ca < 5) {
       if ((f.cAttributes & cFlags[ca]) != 0) {
         try fnEnc.push(0)
-        try fnEnc.push(cKinds[ca])
+        try fnEnc.push(cFlags[ca] == attributeAlwaysInline && isApart ? Bitcode.attrInlineHint() : cKinds[ca])
       }
       ca = ca + 1
+    }
+    if (isApart && (f.cAttributes & attributeAlwaysInline) != 0) {
+      try appendStringAttribute(&mut fnEnc, Bitcode.ALWAYS_WHERE_FIT, "")
     }
   }
   const features = f.targetFeatures()
@@ -1181,6 +1226,8 @@ owned struct SymbolMap {
   lookup: InternIndex,
   from: Vec<ByteBuf>,
   to: Vec<ByteBuf>,
+  // `EmitOptions.programFeatures`.
+  programFeatures: Option<ByteBuf>,
 }
 
 impl SymbolMap {
@@ -1190,6 +1237,7 @@ impl SymbolMap {
       .lookup = InternIndex.new(a),
       .from = Vec<ByteBuf>.new(a),
       .to = Vec<ByteBuf>.new(a),
+      .programFeatures = .None,
     }
     return m
   }
@@ -1542,14 +1590,13 @@ owned struct Emitter {
   resultCount: usize,
   /// Whether LLVM `strictfp` constrained FP lowering is active for this function.
   strictFloat: bool,
+  floatOverflow: FloatOverflow,
   /// `EmitOptions.lines` and `EmitOptions.fileBase`, and the place the last marker set.
   lines: bool,
   fileBase: u64,
   located: u64,
   /// `EmitOptions.noStringBuiltins`.
   noStringBuiltins: bool,
-  /// `EmitOptions.fixedFloatCasts`.
-  fixedFloatCasts: bool,
   fastSelection: bool,
   /// `usesBesideStrides` for fast selection, from the first product on that a GEP can scale and that is
   /// not `usedSoon`.
@@ -1975,6 +2022,55 @@ impl Emitter {
     }
   }
 
+  // `EmitOptions.floatOverflow` other than `Undefined`. The intrinsics have no `strictfp` form.
+  fn emitSaturatingCast(
+    self: &Self,
+    module: &mut Module,
+    isSigned: bool,
+    srcKind: Kind,
+    dstKind: Kind,
+    operand: u64
+  ) -> Result<u64, EmitError> {
+    const srcTy = try emitKind(module, srcKind)
+    const dstTy = try emitKind(module, dstKind)
+    const bits = dstKind.bits
+    if (self.strictFloat || self.floatOverflow != FloatOverflow.Clamp || bits > 32 || dstKind.isVector()
+      || (srcKind.bits != 32 && srcKind.bits != 64)) {
+      const name = try mapAllocBuf(intrinsicName2(module.alloc(), isSigned ? "fptosi.sat" : "fptoui.sat", dstKind, srcKind))
+      var params: [1]u64 = { srcTy }
+      const fnType = try mapAllocU64(module.function(dstTy, params[..], false))
+      var args: [1]u64 = { operand }
+      return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, args[..]))
+    }
+    // The comparisons are false for NaN, which so becomes the lowest number. Written this way
+    // they are `maxss` and `minss`.
+    const span = 1u64 << @cast<u64>(isSigned ? bits - 1usize : bits)
+    const lowest = isSigned ? -@cast<f64>(span) : 0.0
+    const low = try mapAllocU64(module.floatConst(srcTy, f64ToBits(lowest)))
+    const above = try mapAllocU64(module.compare(Bitcode.floatOgt(), operand, low, 0))
+    var inside = try mapAllocU64(module.select(above, operand, low))
+    // A `float` does not hold the highest number of 32 bits, so the result of the cast is
+    // replaced instead.
+    const isExact = srcKind.bits == 64 || bits <= 24
+    if (isExact) {
+      const high = try mapAllocU64(module.floatConst(srcTy, f64ToBits(@cast<f64>(span - 1))))
+      const below = try mapAllocU64(module.compare(Bitcode.floatOlt(), inside, high, 0))
+      inside = try mapAllocU64(module.select(below, inside, high))
+    }
+    var res = try mapAllocU64(module.cast(castOpcode(isSigned ? Cast.FPToSI : Cast.FPToUI), inside, dstTy))
+    if (!isExact) {
+      const limit = try mapAllocU64(module.floatConst(srcTy, f64ToBits(@cast<f64>(span))))
+      const over = try mapAllocU64(module.compare(Bitcode.floatOge(), operand, limit, 0))
+      const high = try mapAllocU64(module.intConst(dstTy, span - 1))
+      res = try mapAllocU64(module.select(over, high, res))
+    }
+    if (!isSigned) { return .Ok(res) }
+    const zero = try mapAllocU64(module.zero(srcTy))
+    const ordered = try mapAllocU64(module.compare(Bitcode.floatOrd(), operand, zero, 0))
+    const nothing = try mapAllocU64(module.zero(dstTy))
+    return mapAllocU64(module.select(ordered, res, nothing))
+  }
+
   fn emitInlineAsm(
     self: &mut Self,
     module: &mut Module,
@@ -2289,12 +2385,12 @@ impl Emitter {
         const operand = try self.getValue(module, f, ops[0], renames)
         const srcKind = f.kindOf(ops[0])
         const dstTy = try emitKind(module, inst.kind)
-        var res = self.strictFloat && isStrictFloatCast(operation)
+        const isToInteger = operation == Cast.FPToSI || operation == Cast.FPToUI
+        const res = isToInteger && self.floatOverflow != FloatOverflow.Undefined
+          ? try self.emitSaturatingCast(module, operation == Cast.FPToSI, srcKind, inst.kind, operand)
+        : self.strictFloat && isStrictFloatCast(operation)
         ? try self.emitConstrainedCast(module, operation, srcKind, inst.kind, operand)
         : try mapAllocU64(module.cast(castOpcode(operation), operand, dstTy))
-        if (self.fixedFloatCasts && (operation == Cast.FPToSI || operation == Cast.FPToUI)) {
-          res = try mapAllocU64(module.freeze(res))
-        }
         self.defineValue(module, inst.result, res)
       },
       Operation.Load { offset, alignment, isVolatile } => {
@@ -2610,6 +2706,21 @@ impl Emitter {
         }
         self.defineValue(module, inst.result, res)
       },
+      Operation.Round { mode } => {
+        const x = try self.getValue(module, f, ops[0], renames)
+        const valTy = try emitKind(module, inst.kind)
+        const name = try mapAllocBuf(intrinsicName(a, match mode {
+          Rounding.Down => "floor",
+          Rounding.Up => "ceil",
+          Rounding.TowardZero => "trunc",
+          Rounding.NearestEven => "rint",
+        }, inst.kind))
+        var params: [1]u64 = { valTy }
+        const fnType = try mapAllocU64(module.function(valTy, params[..], false))
+        var args: [1]u64 = { x }
+        const res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, args[..]))
+        self.defineValue(module, inst.result, res)
+      },
       Operation.Reduce { which } => {
         const vec = try self.getValue(module, f, ops[0], renames)
         const vecKind = f.kindOf(ops[0])
@@ -2733,43 +2844,36 @@ impl Emitter {
         self.defineValue(module, inst.result, res)
       },
       Operation.ArchIntrinsic { operation, immediate: _ } => {
-        const sha256 = match operation {
-          ArchOperation.X86Sha256Rounds2 => "llvm.x86.sha256rnds2",
-          ArchOperation.X86Sha256Message1 => "llvm.x86.sha256msg1",
-          ArchOperation.X86Sha256Message2 => "llvm.x86.sha256msg2",
-          ArchOperation.Aarch64Sha256Hash => "llvm.aarch64.crypto.sha256h",
-          ArchOperation.Aarch64Sha256Hash2 => "llvm.aarch64.crypto.sha256h2",
-          ArchOperation.Aarch64Sha256ScheduleUpdate0 => "llvm.aarch64.crypto.sha256su0",
-          ArchOperation.Aarch64Sha256ScheduleUpdate1 => "llvm.aarch64.crypto.sha256su1",
-          _ => "",
+        const name = archIntrinsicName(operation)
+        if (name.len == 0) { return .Err(unsupported(UnsupportedKind.ArchIntrinsic)) }
+        // The operands' bits have the kind that the name asks for, and so have those of a result of halfwords.
+        const taken = match operation {
+          ArchOperation.SumAbsoluteDifferences | ArchOperation.X86ShuffleBytes | ArchOperation.Aarch64TableLookup
+            | ArchOperation.SwizzleBytes | ArchOperation.WasmBitSelect => Kind.vector(Kind.integer(8), 16),
+          ArchOperation.MultiplyHighUnsigned | ArchOperation.MultiplyHighRounded | ArchOperation.X86MultiplyAddWords
+            | ArchOperation.DotI16Pairs => Kind.vector(Kind.integer(16), 8),
+          _ => f.kindOf(ops[0]),
         }
-        if (sha256.len != 0) {
-          const madeTy = try emitKind(module, inst.kind)
-          const params: [3]u64 = { madeTy, madeTy, madeTy }
-          var args: [3]u64 = {}
-          for (var i = 0usize; i < ops.len; i++) { args[i] = try self.getValue(module, f, ops[i], renames) }
-          const fnType = try mapAllocU64(module.function(madeTy, params[..ops.len], false))
-          const made = try mapAllocU64(self.callIntrinsic(module, sha256, fnType, args[..ops.len]))
-          self.defineValue(module, inst.result, made)
-          return .Ok(true)
+        const made = match operation {
+          ArchOperation.MultiplyHighUnsigned | ArchOperation.MultiplyHighRounded => taken,
+          ArchOperation.X86ShuffleBytes | ArchOperation.Aarch64TableLookup | ArchOperation.SwizzleBytes
+            | ArchOperation.WasmBitSelect => taken,
+          _ => inst.kind,
         }
-        const isHigh = operation == ArchOperation.X86MultiplyHighWords
-        if (!isHigh && operation != ArchOperation.X86MultiplyAddWords) { return .Err(unsupported(UnsupportedKind.ArchIntrinsic)) }
-        const words = Kind.vector(Kind.integer(16), 8)
-        const wordsTy = try emitKind(module, words)
-        const madeTy = isHigh ? wordsTy : try emitKind(module, inst.kind)
-        var params: [2]u64 = { wordsTy, wordsTy }
-        const fnType = try mapAllocU64(module.function(madeTy, params[..], false))
-        var args: [2]u64 = {}
-        for (var i = 0usize; i < 2; i++) {
+        const takenTy = try emitKind(module, taken)
+        const madeTy = try emitKind(module, made)
+        const arity = ops.len
+        var params: [3]u64 = { takenTy, takenTy, takenTy }
+        const fnType = try mapAllocU64(module.function(madeTy, params[..arity], false))
+        var args: [3]u64 = {}
+        for (var i = 0usize; i < arity; i++) {
           args[i] = try self.getValue(module, f, ops[i], renames)
-          if (!f.kindOf(ops[i]).equals(words)) {
-            args[i] = try mapAllocU64(module.cast(Bitcode.castBitcast(), args[i], wordsTy))
+          if (!f.kindOf(ops[i]).equals(taken)) {
+            args[i] = try mapAllocU64(module.cast(Bitcode.castBitcast(), args[i], takenTy))
           }
         }
-        const name = isHigh ? "llvm.x86.sse2.pmulhu.w" : "llvm.x86.sse2.pmadd.wd"
-        var res = try mapAllocU64(self.callIntrinsic(module, name, fnType, args[..]))
-        if (isHigh && !inst.kind.equals(words)) {
+        var res = try mapAllocU64(self.callIntrinsic(module, name, fnType, args[..arity]))
+        if (!inst.kind.equals(made)) {
           const kindTy = try emitKind(module, inst.kind)
           res = try mapAllocU64(module.cast(Bitcode.castBitcast(), res, kindTy))
         }
@@ -3405,13 +3509,16 @@ impl Emitter {
     }
 
     const fnType = try mapAllocU64(module.function(self.resultType, paramTypes.asSlice(), f.variadic))
+    var isApart = false
+    if let .Some(features) = &renames.programFeatures { isApart = !covers(features.asBytes(), f.targetFeatures()) }
     const attrs = try mapAllocU64(emitFunctionAttributes(
       module,
       f,
       args.len,
       self.strictFloat,
       self.noStringBuiltins,
-      self.fastSelection
+      self.fastSelection,
+      isApart
       ))
     const fnRef = try mapAllocU64(module.defineFunction(emittedName, fnType, linkage, attrs))
     if ((f.cAttributes & attributeDropGlue) != 0) { module.setDropGlue(fnRef) }
@@ -3527,11 +3634,11 @@ fn emitFunctionRecordingBlocksWithSeen(
     .resultType = 0,
     .resultCount = 0,
     .strictFloat = function.strictFloat && options.allowStrictFloat,
+    .floatOverflow = options.floatOverflow,
     .lines = options.lines,
     .fileBase = options.fileBase,
     .located = 0,
     .noStringBuiltins = options.noStringBuiltins,
-    .fixedFloatCasts = options.fixedFloatCasts,
     .fastSelection = options.fastSelection,
     .seenGlobalRef = seenGlobalRef,
   }
@@ -3622,6 +3729,9 @@ pub fn emitFunction(
 ) -> Result<u64, EmitError> {
   const a = module.alloc()
   var renames = SymbolMap.empty(a)
+  if let .Some(features) = &options.programFeatures {
+    renames.programFeatures = .Some(try mapAllocBuf(ByteBuf.fromSlice(a, features.asBytes())))
+  }
   return emitFunctionWith(module, function, function.name(), linkage, options, &renames)
 }
 
@@ -3666,6 +3776,9 @@ pub fn emitUnitWithSeen(
   }
 
   var renames = SymbolMap.empty(a)
+  if let .Some(features) = &options.programFeatures {
+    renames.programFeatures = .Some(try mapAllocBuf(ByteBuf.fromSlice(a, features.asBytes())))
+  }
   const prefix = options.unitPrefix.asBytes()
 
   // Register internal-symbol rewrites and export aliases before emitting definitions or bodies.
@@ -4433,7 +4546,7 @@ test "backend.ssa_llvm lowers vectors, atomics, strictFloat, ABI coercions, indi
   _ = expectOk(emitInto(&mut singleMod, &unit.functions.asSlice()[2].function, Bitcode.linkExternal()))
   var noStrictOpts = EmitOptions.plain(a)
   noStrictOpts.allowStrictFloat = false
-  noStrictOpts.fixedFloatCasts = true
+  noStrictOpts.floatOverflow = FloatOverflow.Saturate
   _ = expectOk(emitFunction(
     &mut singleMod,
     &unit.functions.asSlice()[1].function,
@@ -4446,7 +4559,7 @@ test "backend.ssa_llvm lowers vectors, atomics, strictFloat, ABI coercions, indi
   expectTrue(containsBytes(singleBytes, "define fp128 @abi_coerced("))
   expectTrue(containsBytes(singleBytes, "fadd double %p0, %p1"))
   expectTrue(!containsBytes(singleBytes, "experimental.constrained.fadd"))
-  expectTrue(containsBytes(singleBytes, "freeze i64") && !containsBytes(irBytes, "freeze"))
+  expectTrue(containsBytes(singleBytes, "@llvm.fptosi.sat.i64.f64(") && !containsBytes(irBytes, ".sat."))
 
   // Refusal checks: ArchIntrinsic, WasmGlobalGet, and Open block must return Unsupported with 0 leaks.
   var badArch = expectOk(SsaFunction.new(a, "bad_arch", 64))
@@ -4456,7 +4569,7 @@ test "backend.ssa_llvm lowers vectors, atomics, strictFloat, ABI coercions, indi
   badArch.startBlock(badB0)
   var badArchArgs: [2]u64 = { badArg, badArg }
   const badRes = expectOk(badArch.archIntrinsic(
-    ArchOperation.X86ShuffleBytes,
+    ArchOperation.X86AesEncrypt,
     0,
     badArchArgs[0..2],
     Kind.vector(Kind.integer(8), 16)

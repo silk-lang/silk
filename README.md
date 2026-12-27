@@ -124,7 +124,7 @@ fn moved(at: Vec2, speed: Vec2, seconds: f32) -> Vec2 {
 
 ### Program entry
 
-In addition to a plain integer exit status, `main` can return a `Result` or a lazy `Effect`. You can also write a fallible `effect fn main`. Provide all required services inside the program. The compiler rejects unresolved requirements at the entry point.
+In addition to a plain integer exit status, `main` can return a `Result` or a lazy `Effect`. Without a return type the program exits with 0. You can also write a fallible `effect fn main`. Any other result is an error. Provide all required services inside the program. The compiler rejects unresolved requirements at the entry point.
 
 ```silk
 fn main() -> Result<i32, u8> {
@@ -169,6 +169,11 @@ the same result on every target. Call `std.math.fma` for a fused result, or
 pass `-ffp-contract=on` to let the compiler fuse within an expression. C code
 keeps C's default and may fuse where the target has the instruction.
 
+A cast from a float to an integer drops the fraction and saturates: a value
+that does not fit gives the nearest one that does, and NaN gives 0. Constants
+and every target agree. `std.math.roundEven` rounds to the nearest whole number,
+a half to the even one, as one instruction where the target has it.
+
 On Linux and macOS, the LLVM backend can reuse a local code generation
 daemon for up to 60 seconds of idle time. Silk separates daemons by user,
 protocol version, compiler executable and explicit `SILK_LIBLLVM` selection.
@@ -179,7 +184,9 @@ These settings apply to both `silk` and `silk cc`.
 - Set `SILK_LIBLLVM` to the path of a specific shared library to try before
   the system defaults.
 - Set `SILK_NO_LIBLLVM=1` to bypass both the daemon and in-process libLLVM
-  and use external Clang for code generation.
+  and use external Clang for code generation. WebAssembly code then has no
+  SIMD, as LLVM shifts some vectors wrongly and only Silk's own use of the
+  library corrects that.
 
 ### Preprocessor-free C interop (`import c`, mixed `.silk` + `.c`, `unsafe export fn`)
 
@@ -208,6 +215,11 @@ silk task <name>   # Run a named task (pass task args directly)
 ```
 
 For LLVM link-time optimization, use `silk build --backend=llvm -O3 -flto=full` or `-flto=thin`. Use `-fno-lto` to disable it. Both manifest-only projects and targets configured by `std.build` record explicit LTO flags in the build request so `silk compile` can replay them.
+
+Project commands also take `-g`, `-fbounds-checks`, `-fno-bounds-checks`, `-ffp-contract=`, `-ffenv-access` and the CPU
+flags of the compiler, such as `-march=x86-64-v3`, `-mavx2` and `-msimd128`. They go into the build request of every target
+of the command. An option that a command does not have is an error. `silk test FILE` runs on this machine, so it refuses the
+`--target` of another one.
 
 ### Build cache
 

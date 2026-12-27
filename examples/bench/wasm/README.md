@@ -23,7 +23,7 @@ Each output column follows the module order on the command line. Each row gives 
 
 The harness gives every module the same seeded inputs. It shuffles workloads and modules, warms up for five rounds, and checks every batch result for agreement. Each call processes a series of decreasing lengths that repeats every 32 iterations. Timings exclude compilation, instantiation and the host input copy. The JSON output includes raw measurements, module order and batch sizes.
 
-The separate check script compares reductions and edit distance with JavaScript answers for short, extreme and tail inputs ending at the memory boundary. The build script keeps the LLVM intermediate objects in a fresh directory under the output path. It uses the normal LLVM backend and full LTO, plus Direct with and without SIMD128.
+The separate check script compares reductions and edit distance with JavaScript answers for short, extreme and tail inputs ending at the memory boundary. The build script keeps the LLVM intermediate objects in a fresh directory under the output path. It uses the normal LLVM backend and full LTO, both with SIMD128, plus Direct with and without it.
 
 The fourth suite, `transfer`, was set aside before rounds 12–16. It combines network byte order, rectangle math, pixel opacity and Unicode scalar checks with dependent reads and a quoted-delimiter parser. The inputs intentionally include malformed text. These six workloads now belong to the public benchmark set.
 
