@@ -1,0 +1,302 @@
+//! What the threads of a command do while they wait: they read and tokenize the files that the others will ask for.
+//!
+//! One thread at a time preprocesses and one at a time reads declarations (`c.session_share`). Reading files and splitting them
+//! into tokens is a large part of the first and needs nothing of what the preprocessor knows. So each thread that waits takes a
+//! file that something includes, and leaves its tokens here, with names that have numbers of their own.
+//!
+//! Which includes really count, only the preprocessor knows. A file that is read here and never asked for costs a little time,
+//! and changes nothing.
+import c.token { AheadTokens }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs { StatBatchEntry }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { take }
+import std.sync { Condvar, Mutex, MutexGuard }
+test import std.testing { expectOk, expectSome, expectStrEqual, expectTrue, testAlloc }
+
+/// What was found at a path.
+pub owned struct AheadFile {
+  pub stat: StatBatchEntry,
+  /// Nothing if it cannot be read.
+  pub text: Option<ByteBuf>,
+  pub tokens: Option<AheadTokens>,
+}
+
+/// An include that may be needed.
+pub owned struct Wanted {
+  /// As written, or the path if `isPath`.
+  pub name: ByteBuf,
+  pub isPath: bool,
+  pub isQuote: bool,
+  pub isNext: bool,
+  /// The directory of the file that includes it, and which one of the search path it was found in.
+  pub dir: ByteBuf,
+  pub dirIdx: u32,
+}
+
+/// What only one thread at a time may do.
+pub const TURN_TEXT: usize = 0
+pub const TURN_DECLS: usize = 1
+const TURNS: usize = 2
+// What a thread waits for: one of the turns, a file that another one reads, or the end of all turns.
+const WAIT_FILE: usize = 2
+const WAIT_END: usize = 3
+const WAITS: usize = 4
+
+owned struct AheadEntry {
+  path: ByteBuf,
+  // Whether somebody still reads it.
+  isOpen: bool,
+  file: Option<AheadFile>,
+}
+
+owned struct AheadState {
+  entries: Vec<AheadEntry>,
+  index: InternIndex,
+  // A stack, so that they are read about in the order in which one after the other would be.
+  wanted: Vec<Wanted>,
+  // The hashes of everything that was ever wanted.
+  asked: InternIndex,
+  // How much text was read that nobody has asked for yet.
+  unused: usize,
+  // How many threads wait for each of `AheadFiles.changed`.
+  sleepers: [WAITS]usize,
+  isTaken: [TURNS]bool,
+  // How often each was given back.
+  turns: [TURNS]usize,
+  isBroken: bool,
+}
+
+// How much text may wait to be asked for.
+const UNUSED_LIMIT: usize = 512 * 1024
+
+/// The turns and the files read ahead of a command.
+pub owned struct AheadFiles {
+  _alloc: AllocRef,
+  state: Mutex<AheadState>,
+  changed: [WAITS]Condvar,
+}
+
+/// What a thread that waits for a turn has to do.
+pub enum Next {
+  /// It has the turn.
+  Turn,
+  /// It reads this and asks again.
+  Read(Wanted),
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) { return false }
+  for (var i: usize = 0; i < a.len; i++) { if (a[i] != b[i]) { return false } }
+  return true
+}
+
+impl AheadFiles {
+  /// `a` is used by all threads.
+  pub fn new(a: AllocRef) -> AheadFiles {
+    return AheadFiles {
+      ._alloc = a,
+      .state = Mutex<AheadState>.new(AheadState {
+        .entries = Vec<AheadEntry>.new(a), .index = InternIndex.new(a), .wanted = Vec<Wanted>.new(a), .asked = InternIndex.new(a),
+        .unused = 0, .sleepers = { 0, 0, 0, 0 }, .isTaken = { false, false }, .turns = { 0, 0 }, .isBroken = false,
+      }),
+      .changed = { Condvar.new(), Condvar.new(), Condvar.new(), Condvar.new() },
+    }
+  }
+
+  fn sleep<'a>(self: &Self, guard: &mut MutexGuard<'a, AheadState>, what: usize) {
+    guard.getMut().sleepers[what]++
+    self.changed[what].wait(guard)
+    guard.getMut().sleepers[what]--
+  }
+
+  // Wakes as many of the threads that can read ahead as there is to read. Waking costs more than reading a short file.
+  fn wakeReaders(self: &Self, sleepers: &[usize], count: usize) {
+    var left = count
+    for (var turn: usize = 0; turn < TURNS; turn++) {
+      var here = sleepers[turn]
+      while (here > 0 && left > 0) {
+        self.changed[turn].notifyOne()
+        here--
+        left--
+      }
+    }
+  }
+
+  /// Waits for `turn`, or for something to read meanwhile. An error if another thread failed.
+  pub fn next(self: &Self, turn: usize) -> Result<Next, AllocError> {
+    var guard = self.state.lock()
+    while (true) {
+      var state = guard.getMut()
+      if (state.isBroken) { return .Err(.OutOfMemory) }
+      if (!state.isTaken[turn]) {
+        state.isTaken[turn] = true
+        return .Ok(.Turn)
+      }
+      if (state.unused < UNUSED_LIMIT) {
+        if let .Some(wanted) = state.wanted.pop() { return .Ok(.Read(wanted)) }
+      }
+      self.sleep(&mut guard, turn)
+    }
+  }
+
+  /// Ends the thread's turn.
+  pub fn give(self: &Self, turn: usize) {
+    var sleepers: [WAITS]usize = {}
+    {
+      var guard = self.state.lock()
+      var state = guard.getMut()
+      state.isTaken[turn] = false
+      state.turns[turn]++
+      sleepers = state.sleepers
+    }
+    if (sleepers[turn] > 0) { self.changed[turn].notifyOne() }
+    if (sleepers[WAIT_END] > 0) { self.changed[WAIT_END].notifyAll() }
+  }
+
+  /// Waits until `turn` was given back `count` times. An error if a thread failed.
+  pub fn after(self: &Self, turn: usize, count: usize) -> Result<bool, AllocError> {
+    var guard = self.state.lock()
+    while (guard.getMut().turns[turn] < count && !guard.getMut().isBroken) { self.sleep(&mut guard, WAIT_END) }
+    if (guard.getMut().isBroken) { return .Err(.OutOfMemory) }
+    return .Ok(true)
+  }
+
+  /// For a thread that fails: nobody has to wait for its turns or its files.
+  pub fn abandon(self: &Self) {
+    {
+      var guard = self.state.lock()
+      guard.getMut().isBroken = true
+    }
+    for (var i: usize = 0; i < WAITS; i++) { self.changed[i].notifyAll() }
+  }
+
+  /// Adds includes, of which the first is needed first. Those that something has asked for before are left out.
+  pub fn want(self: &Self, list: &mut Vec<Wanted>) -> Result<bool, AllocError> {
+    var sleepers: [WAITS]usize = {}
+    var added: usize = 0
+    {
+      var guard = self.state.lock()
+      var state = guard.getMut()
+      const before = state.wanted.len()
+      while (true) {
+        const one = match list.pop() { .Some(one) => one, .None => { break } }
+        // A thread that finds a name taken for another only does without.
+        var key = InternIndex.hashBytes(one.isNext ? @cast<u64>(one.dirIdx) + 2 : 1, one.name.asBytes())
+        if (one.isQuote) { key = InternIndex.hashBytes(key, one.dir.asBytes()) }
+        if (state.asked.first(key) != NO_ENTRY) { continue }
+        _ = try state.asked.record(key)
+        try state.wanted.push(one)
+      }
+      added = state.unused < UNUSED_LIMIT ? state.wanted.len() - before : 0
+      sleepers = state.sleepers
+    }
+    self.wakeReaders(sleepers[..], added)
+    return .Ok(true)
+  }
+
+  fn find(state: &AheadState, path: &[u8], hash: u64) -> usize {
+    var at = state.index.first(hash)
+    while (at != NO_ENTRY && !sameBytes(state.entries.at(at).path.asBytes(), path)) { at = state.index.after(at) }
+    return at
+  }
+
+  fn enter(self: &Self, state: &mut AheadState, path: &[u8], hash: u64, isOpen: bool) -> Result<usize, AllocError> {
+    try state.entries.push(AheadEntry { .path = try ByteBuf.fromSlice(self._alloc, path), .isOpen = isOpen, .file = .None })
+    return state.index.record(hash)
+  }
+
+  /// Says that this thread reads `path`, which has `hash`. It then has to call `put`. None if something has looked there.
+  pub fn claim(self: &Self, path: &[u8], hash: u64) -> Result<Option<usize>, AllocError> {
+    var guard = self.state.lock()
+    if (AheadFiles.find(guard.getMut(), path, hash) != NO_ENTRY) { return .Ok(.None) }
+    return .Ok(.Some(try self.enter(guard.getMut(), path, hash, true)))
+  }
+
+  pub fn put(self: &Self, at: usize, file: AheadFile) {
+    var isAwaited = false
+    {
+      var guard = self.state.lock()
+      var state = guard.getMut()
+      if let .Some(text) = &file.text { state.unused += text.len() }
+      var entry = &mut state.entries.asMutSlice()[at]
+      entry.file = .Some(file)
+      entry.isOpen = false
+      isAwaited = state.sleepers[WAIT_FILE] > 0
+    }
+    if (isAwaited) { self.changed[WAIT_FILE].notifyAll() }
+  }
+
+  /// What was found at `path`. If a thread is still reading it, waits for that. None if nobody has looked there, and then
+  /// nobody will: the caller does.
+  pub fn get(self: &Self, path: &[u8], hash: u64) -> Result<Option<AheadFile>, AllocError> {
+    var guard = self.state.lock()
+    const at = AheadFiles.find(guard.getMut(), path, hash)
+    if (at == NO_ENTRY) {
+      _ = try self.enter(guard.getMut(), path, hash, false)
+      return .Ok(.None)
+    }
+    while (guard.getMut().entries.at(at).isOpen) {
+      if (guard.getMut().isBroken) { return .Err(.OutOfMemory) }
+      self.sleep(&mut guard, WAIT_FILE)
+    }
+    var state = guard.getMut()
+    var file = take<AheadFile>(&mut state.entries.asMutSlice()[at].file)
+    if let .Some(found) = &file {
+      if let .Some(text) = &found.text {
+        const wasFull = state.unused >= UNUSED_LIMIT
+        state.unused -= text.len()
+        if (wasFull && state.unused < UNUSED_LIMIT) { self.wakeReaders(state.sleepers[..], state.wanted.len()) }
+      }
+    }
+    return .Ok(file)
+  }
+}
+
+static if (Build.isTest) {
+  fn wantedPath(a: AllocRef, name: str) -> Wanted {
+    return Wanted {
+      .name = expectOk(ByteBuf.fromStr(a, name)), .isPath = true, .isQuote = false, .isNext = false, .dir = ByteBuf.new(a),
+      .dirIdx = ~0u32,
+    }
+  }
+
+  fn aheadFile(a: AllocRef, text: str) -> AheadFile {
+    return AheadFile {
+      .stat = {
+        .exists = true, .isDir = false, .isFile = true, .size = 0, .mtimeSec = 0, .mtimeNsec = 0, .ctimeSec = 0, .ctimeNsec = 0,
+      },
+      .text = .Some(expectOk(ByteBuf.fromStr(a, text))), .tokens = .None,
+    }
+  }
+}
+
+test "c.read_ahead a thread gets its turn before anything to read, and one place is read once" {
+  var a = testAlloc()
+  const files = AheadFiles.new(a)
+  var list = Vec<Wanted>.new(a)
+  _ = expectOk(list.push(wantedPath(a, "/one.h")))
+  _ = expectOk(list.push(wantedPath(a, "/one.h")))
+  _ = expectOk(files.want(&mut list))
+  const first = expectOk(files.next(TURN_TEXT))
+  expectTrue(Type.isVariant(&first, .Turn))
+  // The turn is taken now, so another thread reads. The same include is only read once.
+  if let .Read(wanted) = expectOk(files.next(TURN_TEXT)) { expectStrEqual(wanted.name.asStr(), "/one.h") } else { expectTrue(false) }
+  const place = expectSome(expectOk(files.claim("/one.h", 7)))
+  expectTrue(Type.isVariant(&expectOk(files.claim("/one.h", 7)), .None))
+  files.put(place, aheadFile(a, "text"))
+  const found = expectSome(expectOk(files.get("/one.h", 7)))
+  expectStrEqual(expectSome(found.text).asStr(), "text")
+  // The hash alone does not tell which file it is. What was asked for is not read ahead any more.
+  expectTrue(Type.isVariant(&expectOk(files.get("/two.h", 7)), .None))
+  expectTrue(Type.isVariant(&expectOk(files.claim("/two.h", 7)), .None))
+  files.give(TURN_TEXT)
+  const again = expectOk(files.next(TURN_TEXT))
+  expectTrue(Type.isVariant(&again, .Turn))
+  // A thread that fails lets the others end.
+  files.abandon()
+  expectTrue(Type.isVariant(&files.next(TURN_TEXT), .Err))
+}

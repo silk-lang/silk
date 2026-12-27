@@ -45,9 +45,10 @@ import c.pp_expr as PpExpr
 import c.pp_format as PpFormat
 import c.predefs as Predefs
 import c.predefs { FeatureOverrideTable, PpMode }
+import c.read_ahead { AheadFile, AheadFiles, Wanted }
 import c.standard { CStandard, LanguageMode }
 import c.token as Tok
-import c.token { Token, TokenFile, TokenFileCache }
+import c.token { AheadTokens, Token, TokenFile, TokenFileCache }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
 import semantic.intern_index { InternIndex, NO_ENTRY }
@@ -58,7 +59,7 @@ import std.fs as fs
 import std.fs { StatBatch, StatBatchEntry }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { replace, take }
 test import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, tempDir, testAlloc }
 import std.time { Instant, unixNowNs }
 
@@ -326,6 +327,10 @@ pub owned struct SourceStore {
   dirs: KnownDirs,
   /// Optional §4.5 persistent `DiskCache` bridge (Layer 1 `TokenFile` cross-process cache).
   pub persist: PersistCache,
+  /// Where other threads leave files that they have read.
+  pub ahead: Option<*const AheadFiles>,
+  // Whether the last new file did not come from there.
+  isReadHere: bool,
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
@@ -500,6 +505,8 @@ impl SourceStore {
       .unresolved = Vec<ByteBuf>.new(a),
       .dirs = KnownDirs.new(a),
       .persist = PersistCache.disabled(a),
+      .ahead = .None,
+      .isReadHere = false,
     }
   }
 
@@ -1019,21 +1026,29 @@ impl SourceStore {
       return .Ok(@cast<u32>(foundRawIdx))
     }
 
-    const stat = try self.dirs.stat(normSlice)
-    var readOpt = stat.exists ? readFileSafe(self.text, normSlice) : Option<ByteBuf>.None
+    var ahead = Option<AheadFile>.None
+    if let .Some(files) = self.ahead { ahead = try unsafe { (*files).get(normSlice, h) } }
+    const stat = match &ahead { .Some(file) => file.stat, .None => try self.dirs.stat(normSlice) }
+    var tokens = Option<AheadTokens>.None
+    var readOpt = Option<ByteBuf>.None
+    if let .Some(file) = &mut ahead {
+      readOpt = take<ByteBuf>(&mut file.text)
+      tokens = take<AheadTokens>(&mut file.tokens)
+    } else if (stat.exists) {
+      readOpt = readFileSafe(self.text, normSlice)
+    }
     match readOpt {
       .Some(value) => {
         self.fsReads = self.fsReads + 1
         self.bytesRead += value.len()
-        const contentHash = ContentHash.of(value.asBytes())
-        const tfIdx = try self.getOrLexThroughPersist(
-          value.asBytes(),
-          contentHash,
-          dialect,
-          tokenFiles,
-          idents,
-          bypassCache
-        )
+        var isReady = false
+        if let .Some(made) = &tokens { isReady = made.file.dialect == dialect && !bypassCache }
+        const contentHash = isReady ? Type.payload(&tokens, .Some).file.contentHash : ContentHash.of(value.asBytes())
+        const tfIdx = match isReady ? take<AheadTokens>(&mut tokens) : Option<AheadTokens>.None {
+          .Some(made) => try tokenFiles.adopt(made, idents),
+          .None => try self.getOrLexThroughPersist(value.asBytes(), contentHash, dialect, tokenFiles, idents, bypassCache),
+        }
+        self.isReadHere = !isReady
         var dir = try parentDir(self._alloc, normSlice)
         const id = @cast<u32>(self.files.len())
         try self.files.push(LoadedFile {
@@ -1208,6 +1223,140 @@ pub struct ResolvedInclude {
   pub isSystemHeader: bool,
 }
 
+// Adds what `file` includes to what other threads may read ahead. The file was found in `dirIdx` of the search path. Includes that
+// depend on a condition are often not needed, and are left out.
+fn wantIncludes(files: &AheadFiles, a: AllocRef, file: &TokenFile, idents: &IdentTable, dir: &[u8], dirIdx: u32) -> Result<bool, AllocError> {
+  const tokens = file.tokens.asSlice()
+  var list = Vec<Wanted>.new(a)
+  var isGuarded = file.includeGuard != Ident.NONE
+  for (var i: usize = 0; i + 2 < tokens.len; i++) {
+    if (tokens[i].kind != Tok.TK_HASH || (tokens[i].flags & Tok.FLAG_BOL) == 0) { continue }
+    const end = file.branchEndif.asSlice()[i]
+    if (end != ~0u32) {
+      if (!isGuarded) { i = @cast<usize>(end) }
+      isGuarded = false
+      continue
+    }
+    const directive = file.tokenIdents.asSlice()[i + 1]
+    const isNext = directive == idents.wellKnown.kwIncludeNext
+    const kind = tokens[i + 2].kind
+    const isQuote = kind == Tok.TK_HEADER_QUOTE
+    if ((!isNext && directive != idents.wellKnown.kwInclude) || (!isQuote && kind != Tok.TK_HEADER_ANGLE)) { continue }
+    const text = file.tokenBytes(i + 2)
+    if (text.len < 3) { continue }
+    try list.push(Wanted {
+      .name = try ByteBuf.fromSlice(a, text[1..text.len - 1]), .isPath = false, .isQuote = isQuote, .isNext = isNext,
+      .dir = try ByteBuf.fromSlice(a, isQuote ? dir : dir[0..0]), .dirIdx = dirIdx,
+    })
+  }
+  return list.isEmpty() ? .Ok(true) : files.want(&mut list)
+}
+
+// The same for the file `id` of the session if it is a new one, which means that there were `count` files before, and no other
+// thread has read it.
+fn wantIncludesOf(
+  sources: &SourceStore,
+  tokenFiles: &TokenFileCache,
+  idents: &IdentTable,
+  id: u32,
+  count: usize,
+  dirIdx: u32,
+) -> Result<bool, AllocError> {
+  const files = match sources.ahead { .Some(files) => files, .None => { return .Ok(false) } }
+  if (id == NO_FILE || @cast<usize>(id) < count || !sources.isReadHere) { return .Ok(false) }
+  const file = sources.files.at(@cast<usize>(id))
+  return wantIncludes(unsafe { &*files }, sources._alloc, tokenFiles.files.at(file.tokenFileIdx), idents, file.dirPath.asBytes(), dirIdx)
+}
+
+/// What a thread reads files ahead with.
+pub owned struct AheadReader {
+  _alloc: AllocRef,
+  idents: IdentTable,
+  // How many names every table has.
+  firstName: u32,
+  // `AheadTokens.of`.
+  numbers: Vec<u32>,
+  dirs: KnownDirs,
+  dialect: u32,
+}
+
+impl AheadReader {
+  /// For a session with the same `dialect`.
+  pub fn new(a: AllocRef, dialect: u32) -> Result<AheadReader, AllocError> {
+    const idents = try IdentTable.new(a)
+    return .Ok(AheadReader {
+      ._alloc = a, .firstName = @cast<u32>(idents.count()), .idents = idents, .numbers = Vec<u32>.new(a), .dirs = KnownDirs.new(a),
+      .dialect = dialect,
+    })
+  }
+
+  /// Reads the file that `wanted` would find, as `lookForInclude` does. New tokens go to `persist`.
+  pub fn read(
+    self: &mut Self,
+    files: &AheadFiles,
+    paths: &SearchPaths,
+    wanted: &Wanted,
+    persist: &mut PersistCache,
+  ) -> Result<bool, AllocError> {
+    const name = wanted.name.asBytes()
+    const dialect = self.dialect
+    if (wanted.isPath || (name.len > 0 && name[0] == 47)) {
+      return self.readPath(files, try normalizePath(self._alloc, name), dialect, ~0u32, persist)
+    }
+    if (wanted.isQuote && !wanted.isNext) {
+      const extra: u32 = paths.isSystemDir(wanted.dirIdx) ? Tok.DIALECT_LINE_COMMENTS : 0
+      const path = try joinDirAndName(self._alloc, wanted.dir.asBytes(), name)
+      if (try self.readPath(files, path, dialect | extra, wanted.dirIdx, persist)) { return .Ok(true) }
+    }
+    var at: usize = wanted.isQuote ? 0 : paths.quoteCount
+    if (wanted.isNext) { at = wanted.dirIdx == ~0u32 ? 0 : @cast<usize>(wanted.dirIdx) + 1 }
+    for (; at < paths.dirs.len(); at++) {
+      const extra: u32 = paths.isSystemDir(@cast<u32>(at)) ? Tok.DIALECT_LINE_COMMENTS : 0
+      const path = try joinDirAndName(self._alloc, paths.dirs.at(at).asBytes(), name)
+      if (try self.readPath(files, path, dialect | extra, @cast<u32>(at), persist)) { return .Ok(true) }
+    }
+    return .Ok(false)
+  }
+
+  // False if there is no such file. If another thread has looked there, the rest is left to that one.
+  fn readPath(
+    self: &mut Self,
+    files: &AheadFiles,
+    path: ByteBuf,
+    dialect: u32,
+    dirIdx: u32,
+    persist: &mut PersistCache,
+  ) -> Result<bool, AllocError> {
+    const a = self._alloc
+    const place = match try files.claim(path.asBytes(), InternIndex.hashBytes(14695981039346656037u64, path.asBytes())) {
+      .Some(place) => place,
+      .None => { return .Ok(true) },
+    }
+    const stat = try self.dirs.stat(path.asBytes())
+    var text = stat.exists ? readFileSafe(a, path.asBytes()) : Option<ByteBuf>.None
+    var tokens = Option<AheadTokens>.None
+    if let .Some(raw) = &text {
+      const hash = ContentHash.of(raw.asBytes())
+      var known = Option<TokenFile>.None
+      if (persist.isEnabled()) { known = try persist.loadTokenFile(a, raw.asBytes(), hash, dialect, &mut self.idents) }
+      const file = match known {
+        .Some(file) => file,
+        .None => {
+          const made = try TokenFile.lex(a, raw.asBytes(), hash, dialect, &mut self.idents)
+          if (persist.isEnabled()) { _ = try persist.storeTokenFile(&made, raw.asBytes(), &self.idents) }
+          made
+        },
+      }
+      const dir = try parentDir(a, path.asBytes())
+      try wantIncludes(files, a, &file, &self.idents, dir.asBytes(), dirIdx)
+      tokens = .Some(try AheadTokens.of(a, file, &self.idents, self.firstName, &mut self.numbers))
+    }
+    const isThere = Type.isVariant(&text, .Some)
+    files.put(place, AheadFile { .stat = stat, .text = text, .tokens = tokens })
+    return .Ok(isThere)
+  }
+}
+
 // The part of `path` behind its last slash.
 fn lastPart(path: &[u8]) -> &[u8] {
   var start = path.len
@@ -1264,7 +1413,9 @@ fn lookForInclude(
     if (isEmbed) {
       fid = try sources.getOrLoadRaw(candidate.asBytes())
     } else {
+      const count = sources.files.len()
       fid = try sources.getOrLoadPath(candidate, incDialect, tokenFiles, idents, bypassCache)
+      try wantIncludesOf(sources, tokenFiles, idents, fid, count, includerDirIdx)
     }
     if (fid != NO_FILE) {
       return .Ok(ResolvedInclude {
@@ -1297,7 +1448,9 @@ fn lookForInclude(
     if (isEmbed) {
       fid = try sources.getOrLoadRaw(candidate.asBytes())
     } else {
+      const count = sources.files.len()
       fid = try sources.getOrLoadPath(candidate, dirDialect, tokenFiles, idents, bypassCache)
+      try wantIncludesOf(sources, tokenFiles, idents, fid, count, dirU32)
     }
     if (fid != NO_FILE) {
       return .Ok(ResolvedInclude {
@@ -7683,7 +7836,9 @@ pub fn preprocessUnitWithMacros(
   }
 
   *firstDefinition = session.macroPool.defs.len()
+  const fileCount = session.sources.files.len()
   const mainId = try (session.sources).getOrLoadMode(mainFilePath, session.dialect, &mut session.tokenFiles, &mut session.idents, session.disableCaches)
+  try wantIncludesOf(&session.sources, &session.tokenFiles, &session.idents, mainId, fileCount, ~0u32)
   if (mainId == NO_FILE) {
     var outPm = replace<PositionMap>(&mut unit.positionMap, PositionMap.new(ua))
     var outDiags = replace<Vec<PpDiag>>(&mut unit.diagnostics, Vec<PpDiag>.new(ua))
