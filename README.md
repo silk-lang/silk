@@ -184,7 +184,9 @@ These settings apply to both `silk` and `silk cc`.
 - Set `SILK_LIBLLVM` to the path of a specific shared library to try before
   the system defaults.
 - Set `SILK_NO_LIBLLVM=1` to bypass both the daemon and in-process libLLVM
-  and use external Clang for code generation.
+  and use external Clang for code generation. WebAssembly code then has no
+  SIMD, as LLVM shifts some vectors wrongly and only Silk's own use of the
+  library corrects that.
 
 ### Preprocessor-free C interop (`import c`, mixed `.silk` + `.c`, `unsafe export fn`)
 
