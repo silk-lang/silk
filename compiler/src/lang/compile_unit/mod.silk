@@ -235,6 +235,7 @@ import lang.compile_unit.seen as Seen
 import lang.typed_tree { NO_ASM_LABEL, NO_LINK_NAME, NO_MONO_TEMPLATE }
 import lang.compile_unit.literals { Constants, Literals }
 import lang.compile_unit.lowered_record { putLowered, takeLowered }
+import lang.compile_unit.reserve { KeptFunction, Reserve, ReserveWriter, Standing, Traits }
 import lang.compile_unit.mono { drainMonoRefsInUnit, externalDigest, monoBodyCacheHitMissingDecl, resolveUnitMonoIdx }
 import lang.compile_unit.shared_record { PublicNames, SharedStart, addShared, readShared }
 import lang.compile_unit.replay { BodyBase, Replay, bodyBase, instanceOfDecls, isImportedInstance, readReplay, writeReplay }
@@ -2274,20 +2275,17 @@ struct Publisher<'a> {
   events: Option<&'a ModuleEvents>,
   module: u32,
   sent: bool,
-  // See `BodyCacheStore.sealed`.
-  sealed: Option<ContentHash>,
 }
 
 impl<'a> Publisher<'a> {
   fn waits(self: &Self) -> bool { return !self.sent && Type.isVariant(&self.events, .Some) }
 
-  fn none() -> Publisher<'a> { return Publisher { .events = .None, .module = ~0u32, .sent = false, .sealed = .None } }
+  fn none() -> Publisher<'a> { return Publisher { .events = .None, .module = ~0u32, .sent = false } }
 
   // Leaves an empty interface behind: nothing may read or extend it any more.
   fn send<'b>(self: &mut Self, a: AllocRef, iface: &mut ModuleInterface, deps: &DependencyView<'b>) -> Result<bool, AllocError> {
     if (self.sent) { return .Ok(false) }
     _ = try iface.sealBodies(a, deps)
-    if let .Some(digest) = self.sealed { iface.bodies = digest }
     if let .Some(events) = self.events {
       self.sent = true
       var ready = replace(iface, try ModuleInterface.empty(a, ""))
@@ -4053,6 +4051,13 @@ fn keepLowered(a: AllocRef, fs: &EmitFunctionSpec, lowered: &mut LS.LoweredBodyS
   return persist.storeBodyTemplate(key, targetTagOf(target), optTagOf(cfg.optLevel), &reads, &made, idents)
 }
 
+// Tells functions apart by name, for `ReserveWriter.recount`.
+fn hashNames(a: AllocRef, functions: &[X86Function]) -> Result<Vec<u64>, AllocError> {
+  var hashes = try Vec<u64>.withCapacity(a, functions.len)
+  for (var i: usize = 0; i < functions.len; i++) { try hashes.push(InternIndex.hashBytes(0, functions[i].symbol.asBytes())) }
+  return .Ok(hashes)
+}
+
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
 /// `ssa_inline.inlineModule`, then per function either replays its optimized `BodyCache` entry
 /// (front-end reads + callee digests unchanged) or prepares and emits it; finally folds identical
@@ -4478,10 +4483,12 @@ fn emitUnitWhole<'a>(
   // What the functions in `omit` have that others use, if the build leaves some out.
   var glue = Vec<ByteBuf>.new(a)
   var tables = Vec<ByteBuf>.new(a)
+  var reserve = Option<ReserveWriter>.None
   const isPart = !stageSsa && cfg.enableInline && !bodyCache.unreached.isEmpty()
   if (isPart) {
     // The build needs no code of these. See `leaveOut`.
     if (omit.isEmpty()) { try omit.pushRepeated(false, n) }
+    const absorbed = try Vec<bool>.fromSlice(a, omit.asSlice())
     var methods = Vec<u32>.new(a)
     const impls = declSess.interfaces.impls.asSlice()
     for (var i = 0usize; i < impls.len; i++) { try methods.pushSlice(impls[i].methodDeclIds.asSlice()) }
@@ -4506,6 +4513,29 @@ fn emitUnitWhole<'a>(
       if (*needs.isNeeded.at(i)) { try tables.push(try ByteBuf.fromSlice(a, needs.tables.at(i).asBytes())) }
     }
     glue = replace(&mut needs.glue, Vec<ByteBuf>.new(a))
+    if (!Type.isVariant(&bodyCache.reserve, .None)) {
+      var files = Constants.empty(a)
+      try files.addFile(fileRoObjects)
+      var writer = try ReserveWriter.new(a, defaultUnitFile(unit), n, fileRoObjects)
+      for (var i = 0usize; i < n; i++) {
+        const cand = cands.at(i)
+        const fs = &fnSpecs[infos.at(i).specIndex]
+        const isLocal = fs.binding == SymbolBinding.Local || fnAsLocal[infos.at(i).specIndex]
+        const symbol = fs.linkSymbol.asBytes()
+        // Closures and thunks need the body itself.
+        if (!omit.asSlice()[i] || absorbed.asSlice()[i] || hasClosureOrEffectThunks(&bodies[fs.bodyIndex])) {
+          try writer.pass(symbol, isLocal, !omit.asSlice()[i])
+          continue
+        }
+        const leaf = canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
+        const traits = Traits {
+          .hint = @cast<u8>(Type.tagOf(cand.hint)), .isShared = leaf || canSummarize(cand, scalarOps),
+          .isLeaf = leaf && inlineSymbol(iface, cand.function.name()),
+        }
+        try writer.keep(symbol, isLocal, fs.exportedSymbol.asBytes(), &traits, &cand.function, infos.at(i).localObjects.asSlice(), &constants, &files, fileRoObjects)
+      }
+      reserve = .Some(writer)
+    }
   }
 
   bodyCache.laps.lap("inline")
@@ -4543,7 +4573,8 @@ fn emitUnitWhole<'a>(
   }
   var directTarget = isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
   const threads = !stageSsa && !cfg.mixedLink && cfg.enableInline && bodyCache.discardTemplates
-  const early = threads && publisher.waits()
+  // An interface has what can be copied of all functions, also of those that the build leaves out.
+  const early = threads && (publisher.waits() || isPart)
   {
     const several = threads && (n >= 16 || worthThreads(cands.asSlice()))
     var queue: PrepareQueue = {
@@ -4556,11 +4587,14 @@ fn emitUnitWhole<'a>(
     }
     var cs = cands.asMutSlice()
     var ins = infos.asMutSlice()
+    // The passes make tables for the code, which a function that is left out does not get.
+    var made = try Vec<usize>.withCapacity(a, isPart ? n : 0)
+    for (var i: usize = 0; isPart && i < n; i++) { try made.push(ins[i].localObjects.len()) }
     if (early) {
       // Other modules wait for the interface, and only a few functions add to it. Those go first.
       for (var i: usize = 0; i < n; i++) {
         // The candidate stack is reversed for pop(), but omit stays in emission order.
-        if (!omit.isEmpty() && omit.asSlice()[n - 1 - i]) { continue }
+        if (!isPart && !omit.isEmpty() && omit.asSlice()[n - 1 - i]) { continue }
         const fs = &fnSpecs[ins[i].specIndex]
         const summarize = canSummarize(&cs[i], scalarOps)
         const leaf = canRecordLeaf(&cs[i], nativeOps, !decls[fs.declId].isExportC, directGuards)
@@ -4573,7 +4607,7 @@ fn emitUnitWhole<'a>(
         try spread(cfg, several, @cast<*const void>(&queue), &runPrepare, &queue.next, queue.jobs.len())
       }
       for (var i = n; i > 0; i--) {
-        if (!omit.isEmpty() && omit.asSlice()[n - i]) { continue }
+        if (!isPart && !omit.isEmpty() && omit.asSlice()[n - i]) { continue }
         var cand = &mut cs[i - 1]
         var info = &mut ins[i - 1]
         const fs = &fnSpecs[info.specIndex]
@@ -4596,24 +4630,7 @@ fn emitUnitWhole<'a>(
         const traits = shareTraits(cand, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
         info.shared = .Some(try recordShared(a, iface, cand, &mut publicNames, planned.summarize, planned.nativeLeaf, &traits))
       }
-      if (isPart) {
-        // Importers ask whether there is any body to copy (`suppliesBodies`), and the answer must not depend on
-        // what the build leaves out. So one of those serves if there is no other.
-        for (var i = n; i > 0 && iface.inlineBodies.isEmpty(); i--) {
-          if (!omit.asSlice()[n - i]) { continue }
-          var cand = &mut cs[i - 1]
-          var info = &mut ins[i - 1]
-          const fs = &fnSpecs[info.specIndex]
-          const summarize = canSummarize(cand, scalarOps)
-          const leaf = canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
-          if (!(summarize || leaf) || !inlineSymbol(iface, cand.function.name())) { continue }
-          const count = info.localObjects.len()
-          try prepareBody(a, cand, info, cfg.optLevel, &skipped, fileRoObjects, &constants, directTarget)
-          info.localObjects.truncate(count)
-          const traits = shareTraits(cand, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
-          _ = try recordShared(a, iface, cand, &mut publicNames, summarize, leaf, &traits)
-        }
-      }
+      for (var i: usize = 0; isPart && i < n; i++) { if (omit.asSlice()[n - 1 - i]) { ins[i].localObjects.truncate(*made.at(i)) } }
       _ = try publisher.send(a, iface, deps)
       queue.jobs.clear()
       queue.next = AtomicUsize.new(0)
@@ -4656,6 +4673,7 @@ fn emitUnitWhole<'a>(
     }
     var fs = &fnSpecs[info.specIndex]
     var bIdx = fs.bodyIndex
+    if let .Some(writer) = &mut reserve { try writer.place(x86Frag.objects.len(), x86Frag.functions.len()) }
     if (!omit.isEmpty() && omit.asSlice()[ci]) {
       // Preserve the constants at their original position for inlined users.
       if (!info.localObjects.isEmpty()) {
@@ -5129,10 +5147,191 @@ fn emitUnitWhole<'a>(
       opt.icfFolded = @cast<u64>(try fragment_icf.foldAArch64Fragment(a, a64Frag, &addrSig, dispatch.asBytes()))
     } else if (isX86Linux) {
       _ = try renameX86Symbols(a, x86Frag, fromS, toS)
+      var before = Vec<u64>.new(a)
+      if (!Type.isVariant(&reserve, .None)) { before = try hashNames(a, x86Frag.functions.asSlice()) }
       opt.icfFolded = @cast<u64>(try fragment_icf.foldX86Fragment(a, x86Frag, &addrSig, dispatch.asBytes()))
+      if let .Some(writer) = &mut reserve {
+        if (opt.icfFolded != 0) {
+          const after = try hashNames(a, x86Frag.functions.asSlice())
+          writer.recount(before.asSlice(), after.asSlice())
+        }
+      }
+    }
+  }
+  if let .Some(writer) = &mut reserve {
+    if let .Some(place) = bodyCache.reserve {
+      const record = try writer.finish()
+      try persist.storeEncoded(place, record.asBytes())
     }
   }
   return .Ok(emitFailed)
+}
+
+// Whether `fragment` defines `name`.
+fn definesX86(fragment: &X86Fragment, name: &[u8]) -> bool {
+  const functions = fragment.functions.asSlice()
+  for (var i: usize = 0; i < functions.len; i++) { if (sameBytes(functions[i].symbol.asBytes(), name)) { return true } }
+  const objects = fragment.objects.asSlice()
+  for (var i: usize = 0; i < objects.len; i++) { if (sameBytes(objects[i].symbol.asBytes(), name)) { return true } }
+  return false
+}
+
+fn containsIndex(list: &[usize], wanted: usize) -> bool {
+  for (var i: usize = 0; i < list.len; i++) { if (list[i] == wanted) { return true } }
+  return false
+}
+
+// Whether `symbol` is a constant that `kept` came with, other than one of the file.
+fn isConstantOf(kept: &KeptFunction, symbol: &[u8]) -> bool {
+  for (var i: usize = 0; i < kept.objects.len(); i++) { if (sameBytes(kept.objects.at(i).data.symbol.asBytes(), symbol)) { return true } }
+  for (var i: usize = 0; i < kept.constants.shared.len(); i++) { if (sameBytes(kept.constants.shared.at(i).symbol.asBytes(), symbol)) { return true } }
+  return false
+}
+
+// The code of `kept` as `emitUnitWhole` makes it.
+fn emitKept(a: AllocRef, level: Level, skipped: &Skipped, symbol: &[u8], kept: &mut KeptFunction, errors: &mut ByteBuf) -> Result<Option<X86Fragment>, AllocError> {
+  const hint: InlineHint = match kept.traits.hint { 0 => .Default, 1 => .Hint, 2 => .Always, _ => .Never }
+  var cand = InlineCandidate {
+    .function = replace(&mut kept.function, try SsaFunction.make(a, "", 64)), .hint = hint, .internal = false, .addressTaken = false,
+    .trapOrigins = TrapOriginTable.empty(a),
+  }
+  var info = WholeUnitFn {
+    .prepared = Option<PreparedBody>.None, .code = Option<NativeOutput>.None, .shared = Option<Option<ByteBuf>>.None, .specIndex = 0,
+    .localObjects = Vec<CDataObject>.new(a), .literals = Literals.none(a), .dropRoots = Vec<TypeId>.new(a),
+  }
+  for (var i: usize = 0; i < kept.objects.len(); i++) {
+    const object = kept.objects.at(i)
+    try info.localObjects.push(CDataObject {
+      .data = try copyDataObject(a, &object.data), .size = object.size, .isZeroFill = object.isZeroFill,
+      .isInternalLinkage = object.isInternalLinkage, .seen = object.seen, .immutableRelocations = object.immutableRelocations,
+    })
+  }
+  // Such a function gets other numbers for its values if the interface has a copy.
+  const summarizes = canSummarize(&cand, true)
+  _ = try findLiterals(a, &mut cand, &mut info, &kept.constants, kept.files.asSlice(), !kept.traits.isShared)
+  _ = try cand.function.limitReadReach()
+  _ = try prepareBody(a, &mut cand, &mut info, level, skipped, kept.files.asSlice(), &kept.constants, SsaTarget.X86)
+  // See `recordShared`.
+  if (kept.traits.isLeaf && sparseNumbers(&cand)) {
+    if (summarizes) { return .Ok(.None) }
+    _ = try cand.function.pack()
+  }
+  _ = try info.literals.restore(a, &mut info.localObjects)
+  var a64 = A64Fragment.new(a)
+  var x86 = X86Fragment.new(a)
+  var data = Vec<LocalDataTemplate>.new(a)
+  var locals = LocalNames.new(a)
+  const cov = Coverage {
+    .modulePath = ByteBuf.new(a), .unitTag = ByteBuf.new(a), .defined = Vec<ByteBuf>.new(a), .external = Vec<ByteBuf>.new(a),
+    .dataDigest = { .high = 0, .low = 0 },
+  }
+  if (try emitDirectFunction(a, &mut cand.function, symbol, kept.exported.asBytes(), info.localObjects.asSlice(), false, true, level, &mut data, &mut locals,
+    errors, &mut a64, &mut x86, false, &cov, { .high = 0, .low = 0 }, .None)) { return .Ok(.None) }
+  _ = try info.literals.completeX86(a, &mut x86, info.localObjects.asSlice())
+  return .Ok(.Some(x86))
+}
+
+fn joinedName(a: AllocRef, prefix: &[u8], name: &[u8]) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.fromSlice(a, prefix)
+  try out.pushBytes(name)
+  return .Ok(out)
+}
+
+fn hasCode(functions: &[X86Function], code: &[u8]) -> bool {
+  for (var i: usize = 0; i < functions.len; i++) { if (sameBytes(functions[i].code.asBytes(), code)) { return true } }
+  return false
+}
+
+/// A module with more functions than it had.
+pub owned struct Extended {
+  pub fragment: X86Fragment,
+  pub locals: Vec<ByteBuf>,
+  /// What it keeps of the others.
+  pub reserve: ByteBuf,
+}
+
+/// Adds the functions called `names`, and those of the module that they need, to `encoded`, the code of the
+/// optimized module `path` that a build left them out of. `record` is what it kept of them, and `locals`
+/// has the names that belong to it. The result is the code of a module that was compiled with these
+/// functions, or nothing if that takes the module itself.
+pub fn addReserved(a: AllocRef, cfg: &UnitCodegenConfig, path: &[u8], record: &[u8], encoded: &[u8], locals: []const str, names: &[ByteBuf]) -> Result<Option<Extended>, AllocError> {
+  const prefix = try modulePrefix(a, path)
+  var reserve = match try Reserve.read(a, record, prefix.asBytes()) { .Some(found) => found, .None => { return .Ok(.None) } }
+  var fragment = try decodeX86(a, encoded)
+  var own = try Vec<ByteBuf>.withCapacity(a, locals.len)
+  for (var i: usize = 0; i < locals.len; i++) { try own.push(try ByteBuf.fromSlice(a, locals[i])) }
+  const skipped = ssa_pipeline.skippedFromEnv(a)
+  var open = Vec<usize>.new(a)
+  for (var i: usize = 0; i < names.len; i++) {
+    const at = reserve.find(names[i].asBytes())
+    if (at == USIZE_MAX || definesX86(&fragment, reserve.nameOf(at))) { return .Ok(.None) }
+    try open.push(at)
+  }
+  var errors = ByteBuf.new(a)
+  var added = Vec<X86Function>.new(a)
+  // Which function each of `added` is.
+  var which = Vec<usize>.new(a)
+  for (var next: usize = 0; next < open.len(); next++) {
+    const at = *open.at(next)
+    if (containsIndex(which.asSlice(), at)) { continue }
+    var kept = match try reserve.take(at) { .Some(found) => found, .None => { return .Ok(.None) } }
+    var single = match try emitKept(a, cfg.optLevel, &skipped, reserve.symbolOf(at), &mut kept, &mut errors) { .Some(found) => found, .None => { return .Ok(.None) } }
+    if (single.functions.len() != 1) { return .Ok(.None) }
+    var from = Vec<ByteBuf>.new(a)
+    var to = Vec<ByteBuf>.new(a)
+    // Its constants belong to the module.
+    for (var i: usize = 0; i < single.objects.len(); i++) {
+      const name = single.objects.at(i).symbol.asBytes()
+      try from.push(try ByteBuf.fromSlice(a, name))
+      try to.push(try joinedName(a, prefix.asBytes(), name))
+    }
+    const symbols = single.functions.at(0).symbols.asSlice()
+    for (var i: usize = 0; i <= symbols.len; i++) {
+      const symbol = i < symbols.len ? symbols[i].asBytes() : reserve.symbolOf(at)
+      const callee = reserve.find(symbol)
+      if (callee == USIZE_MAX) {
+        if (definesX86(&single, symbol)) { continue }
+        const inner = try joinedName(a, prefix.asBytes(), symbol)
+        if (definesX86(&fragment, inner.asBytes())) {
+          try from.push(try ByteBuf.fromSlice(a, symbol))
+          try to.push(inner)
+        } else if ((hasSilkPrefix(symbol, "__silk_") || isConstantOf(&kept, symbol)) && !definesX86(&fragment, symbol)) { return .Ok(.None) }
+        continue
+      }
+      if (callee != at && !definesX86(&fragment, reserve.nameOf(callee))) {
+        if (reserve.standingOf(callee) != Standing.Kept) { return .Ok(.None) }
+        try open.push(callee)
+      }
+      if (!reserve.isLocalAt(callee)) { continue }
+      try from.push(try ByteBuf.fromSlice(a, symbol))
+      try to.push(try ByteBuf.fromSlice(a, reserve.nameOf(callee)))
+    }
+    _ = try renameX86Symbols(a, &mut single, from.asSlice(), to.asSlice())
+    for (var i: usize = 0; i < single.objects.len(); i++) {
+      const object = single.objects.at(i)
+      // What a constant points to has to be there as well.
+      for (var k: usize = 0; k < object.pointers.len(); k++) {
+        const to = object.pointers.at(k).symbol.asBytes()
+        if (!definesX86(&single, to) && !definesX86(&fragment, to)) { return .Ok(.None) }
+      }
+      if (!definesX86(&fragment, object.symbol.asBytes())) { try own.push(try ByteBuf.fromSlice(a, object.symbol.asBytes())) }
+    }
+    try reserve.joinObjects(at, &mut fragment, replace(&mut single.objects, Vec<X86DataObject>.new(a)))
+    // In the order of the module.
+    var place = which.len()
+    while (place > 0 && *which.at(place - 1) > at) { place-- }
+    try which.insert(place, at)
+    var made = match single.functions.pop() { .Some(found) => found, .None => { return .Ok(.None) } }
+    if (reserve.isLocalAt(at)) {
+      made.exported = ByteBuf.new(a)
+      // Private functions with the same code are one. Which of them stays is for the module to say.
+      if (cfg.icf && (hasCode(fragment.functions.asSlice(), made.code.asBytes()) || hasCode(added.asSlice(), made.code.asBytes()))) { return .Ok(.None) }
+      try own.push(try ByteBuf.fromSlice(a, reserve.nameOf(at)))
+    }
+    try added.insert(place, made)
+  }
+  _ = try reserve.join(&mut fragment, added, which.asSlice())
+  return .Ok(.Some(Extended { .fragment = fragment, .locals = own, .reserve = try reserve.record() }))
 }
 
 /// Compiles one preprocessed translation unit with persistent on-disk Layer 4 `BodyCache` reuse (§4.5).
@@ -7913,7 +8112,7 @@ pub fn compileSilkUnitWithView<'a>(
     ? suppliesDebugBytes(&parsed.typed, &declSess.types, target)
     : cfg.optLevel == Level.O3 || (cfg.backend == UnitBackend.Llvm && target.id() == Id.X8664UnknownLinuxGnu
     && suppliesWrappers(&parsed.typed, &declSess.types)) || (cfg.optLevel == Level.O2 && cfg.backend != UnitBackend.Wasm && publishesWords(&iface)) || suppliesBodies(&parsed.typed, &declSess.types, deps, cfg.backend == UnitBackend.Direct))
-  var publisher = Publisher { .events = events, .module = silkCfg.moduleId, .sent = false, .sealed = bodyCache.sealed }
+  var publisher = Publisher { .events = events, .module = silkCfg.moduleId, .sent = false }
   const isValid = parsed.errorCount == 0
   if (isValid && !delay) { _ = try publisher.send(a, &mut iface, deps) }
   var defined = Vec<ByteBuf>.new(a)
