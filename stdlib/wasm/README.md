@@ -10,19 +10,34 @@ The [working example](../../examples/wasm_bridge/) compiles a freestanding Silk 
 | [`std.wasm.async_bridge`](async_bridge.silk) | Guest and host | Deferred completion, cancellation, stream credit and polling |
 | [`std.wasm.trace_bridge`](trace_bridge.silk) | Guest and host | Explicit trace contexts and completed span records |
 | [`std.wasm.memory`](memory.silk) | Freestanding guest | `memcpy`, `memmove`, `memset` and `memcmp`, which the compiler adds to programs that call them |
+| [`std.wasm.threads`](threads.silk) | Freestanding guest | What a thread needs that the host starts in a worker, with `-pthread` |
 | [`std.wasm.trace_host`](trace_host.silk) | Native host | Transfer a `std.trace.SpanContext` into the guest and record returned spans |
 | [`std.wasm.bindgen`](bindgen.silk) | Native host | Generate a TypeScript `GuestExports` interface |
 
-The first five modules require no OS services or allocator. The host modules use the regular native library. The APIs adapt the [Silk Wasm bridge](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/wasm) under its [MIT license](../LICENSE-silk).
+The modules of the guest require no OS services or allocator. The host modules use the regular native library. The APIs adapt the [Silk Wasm bridge](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/wasm) under its [MIT license](../LICENSE-silk).
 
 A program for `wasm32-unknown-unknown` has no operating system and no C library. The standard library fills in what it can:
 
 - `@memcpy`, `@memmove` and `@memset` of any size need no import. They become an instruction where the module may use it, and otherwise a call of a function that the compiler adds, unless the program defines one of that name. When linking `-c` objects with `wasm-ld` yourself, add `import std.wasm.memory` at the guest root, or leave it out if the linker already has these symbols. Keep these unchecked functions out of the module's public exports.
 - `@wasmMemorySize()` returns the size of the memory in pages of 64 KiB, and `@wasmMemoryGrow(pages)` adds pages and returns the old size, or the highest `usize` if there is no room.
 - [`WasmAllocator`](../mem/wasm.silk) from `std.mem` is a general allocator over that memory. It grows the memory when nothing fits. A freed block of up to 32 KiB serves later ones of about its size, and larger ones join their free neighbors and serve any size. `SystemAllocator` is the same heap on this target. The program may also grow the memory itself: the heap only uses the pages that it added.
-- The locks of `std.sync` work for the one thread there is. Waiting for a lock that is already held can never end, so it traps.
+- The locks of `std.sync` work for the one thread there is. Waiting for a lock that is already held can never end, so it traps. With `-pthread` they are for [several threads](#threads).
 - `std.math` uses [`std.math.portable`](../math/portable/), and WebAssembly's own instructions for `sqrt`, `floor`, `ceil` and `trunc`.
 - Modules that need files, processes, sockets, threads or clocks do not compile, and the message names the target and the import that led there.
+
+## Threads
+
+`-pthread` builds a module for `wasm32-unknown-unknown` whose memory several workers share, on both backends. A module without it does not change.
+
+- The module imports the memory as `env.memory` instead of exporting one. The host makes it with `shared: true` and a maximum of 16384 pages (1 GiB). `WebAssembly.LinkError` says that its initial size is below what the module needs.
+- The first instance fills the memory in, and later ones leave it as it is.
+- Atomic operations, also those of `std.sync.atomic`, are atomic between the threads. The locks and condition variables of `std.sync` wait and wake with the instructions for that. There is no clock: a wait with a limit that was woken for nothing starts again with the whole time.
+- The main thread of a browser may not wait. It may use `tryLock`, atomic operations and `WasmAllocator`, whose lock spins, while `Mutex.lock` traps if it has to wait.
+- `Build.cfg("wasmThreads")` is true. In `static if` with it, `unsafe` code has `@wasmAtomicWait32(p, expected, timeoutNs)`, which returns 0 when woken, 1 if the value was another one and 2 after the time, `@wasmAtomicNotify(p, count)`, which returns how many it woke, and `@wasmTlsSize()` and `@wasmTlsAlign()` for the thread-local objects.
+
+WebAssembly cannot start a thread. `threads.prepare` allocates a stack and the thread-local objects for one, and the host runs it in a worker. [threads.silk](threads.silk) lists the four steps for that, and the [example](../../examples/wasm_threads/) has a host for Node.js and browsers. `std.thread` and the executors are not there: how a guest asks its host for a thread is up to the program.
+
+`silk test --target wasm32-unknown-unknown -pthread` runs tests in such a module, on one thread.
 
 ## Wire format
 
