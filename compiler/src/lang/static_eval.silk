@@ -30,6 +30,7 @@ import lang.const_eval {
 }
 import lang.const_val { ConstList, ConstVal, RoundMode }
 import lang.diag { DiagCode }
+import lang.exact_math { ExactCall, ExactMath, evaluateExact, exactCallOf, hasTwoOperands }
 import lang.layout as Layout
 import lang.layout { FieldLayout, RecordLayout, TypeLayout }
 import lang.scope { DeclKind, Linkage }
@@ -51,6 +52,7 @@ import lang.typed_tree {
   ComptimeOpData,
   ComptimeOpKind,
   ExprKind,
+  FileSymbol,
   InitItem,
   InitKind,
   InitVariantData,
@@ -63,6 +65,7 @@ import lang.typed_tree {
   NO_DECL,
   NO_EXPR,
   NO_INIT,
+  NO_ASM_LABEL,
   NO_LINK_NAME,
   Span,
   StmtExprNode,
@@ -76,6 +79,7 @@ import lang.typed_tree {
   TypedUnit,
   UnaryOpKind,
   makeExpr,
+  fileSymbolOf,
 }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
@@ -142,6 +146,8 @@ pub struct EvalContext<'a> {
   pub constVals: &'a [ConstVal],
   pub constFnBodies: &'a [ConstFnBody],
   pub unitDecls: &'a [TypedDecl],
+  /// The declarations of the file while a body is parsed, which has none of its own.
+  pub fileSymbols: &'a [FileSymbol],
   pub linkNames: &'a [ByteBuf],
   pub target: &'a CTarget,
   pub idents: &'a IdentTable,
@@ -1454,6 +1460,18 @@ fn evalLValuePlace<'a>(
           match pOpt {
             .Some(pVal) => {
               var pRec = pVal
+              // A reference stands for the array behind it, a pointer for its first element.
+              if (pNode.kind == TypeKind.Ref) {
+                if (idx < 0) {
+                  _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "negative array index in static evaluation", ex.span)
+                  return .Ok(.None)
+                }
+                settleOffset(&mut pRec)
+                try pRec.steps.push(PlaceStep {
+                  .kind = PlaceStepKind.Index, .index = idx < @cast<i64>(~0u32) ? @cast<u32>(idx) : ~0u32
+                })
+                return .Ok(.Some(pRec))
+              }
               pRec.elemIndexOffset = pRec.elemIndexOffset + idx
               return .Ok(.Some(pRec))
             },
@@ -2106,6 +2124,120 @@ fn evalTypedInit<'a>(
   }
 }
 
+/// What a call of the function `symbol` of type `ty` does if it is a C function that compile-time evaluation runs
+/// itself: one that is only declared here, takes and gives the float type of its name, and has one correct result.
+fn exactCallOfSymbol(symbol: &FileSymbol, ty: TypeId, linkNames: &[ByteBuf], types: &TypeArena, idents: &IdentTable) -> Option<ExactCall> {
+  if (!symbol.isForeign || symbol.asmLabelIdx != NO_ASM_LABEL) { return .None }
+  const linked = @cast<usize>(symbol.linkNameIdx)
+  const found = exactCallOf(linked < linkNames.len ? linkNames[linked].asBytes() : idents.spelling(symbol.name))
+  if let .Some(call) = &found {
+    const signature = types.node(types.unbrandValue(ty))
+    if (signature.kind != TypeKind.Function || signature.isVariadic) { return .None }
+    const params = signature.params.asSlice()
+    if (params.len != (hasTwoOperands(call.operation) ? 2usize : 1usize)) { return .None }
+    const wanted = call.isSingle ? ScalarKind.Float : ScalarKind.Double
+    if (!isScalarOf(types, signature.inner, wanted)) { return .None }
+    for (var i = 0usize; i < params.len; i++) {
+      if (!isScalarOf(types, params[i], wanted)) { return .None }
+    }
+  }
+  return found
+}
+
+fn isScalarOf(types: &TypeArena, ty: TypeId, wanted: ScalarKind) -> bool {
+  const node = types.node(types.unbrandValue(ty))
+  return node.kind == TypeKind.Scalar && node.scalar == wanted
+}
+
+/// The operands `args` of `operation`, converted to `ty`, and its result.
+fn evalExactMath<'a>(
+  a: AllocRef,
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  operation: ExactMath,
+  args: &[u32],
+  ty: TypeId,
+  span: Span,
+  ctx: &EvalContext<'a>,
+) -> Result<ConstVal, AllocError> {
+  var operands: [2]f64 = {}
+  var isFloat32 = false
+  const count = hasTwoOperands(operation) ? 2usize : 1usize
+  for (var i = 0usize; i < count && i < args.len; i++) {
+    const raw = try evalExpr(a, state, unit, args[i], ctx)
+    if (hasLeft(state)) { return .Ok(placeholderConstVal()) }
+    var isKnown = false
+    match try evalCastConst(a, &raw, unit.exprRef(args[i]).ty, ty, ctx.types, ctx.target, RoundMode.Tonearest) {
+      ConstEvalOutcome.Value(converted) => {
+        if let ConstVal.Float { value, isFloat32: isSingle, .. } = &converted {
+          operands[i] = *value
+          isFloat32 = *isSingle
+          isKnown = true
+        }
+      },
+      _ => {},
+    }
+    if (!isKnown) {
+      _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "compile-time evaluation has this only for f32 and f64", span)
+      return .Ok(placeholderConstVal())
+    }
+  }
+  const result = evaluateExact(operation, operands[0], operands[1])
+  return .Ok(ConstVal.fromFloat(isFloat32 ? @cast<f64>(@cast<f32>(result)) : result, isFloat32, ty))
+}
+
+/// `@abs`, `@clz`, `@ctz`, `@popcount` or `@bswap` of `arg`.
+fn evalBitBuiltin<'a>(
+  a: AllocRef,
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  ex: &TypedExpr,
+  arg: u32,
+  ctx: &EvalContext<'a>,
+) -> Result<ConstVal, AllocError> {
+  const raw = try evalExpr(a, state, unit, arg, ctx)
+  if (hasLeft(state)) { return .Ok(placeholderConstVal()) }
+  const argTy = unit.exprRef(arg).ty
+  const width = ctx.types.integerWidthBits(ctx.types.unbrandValue(argTy), ctx.target)
+  const value = extractInt(&raw)
+  if (Type.isVariant(&value, .None) || width == 0 || width > 128) {
+    _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "compile-time evaluation has this only for integers of up to 128 bits", ex.span)
+    return .Ok(placeholderConstVal())
+  }
+  const given = match value { .Some(known) => known, .None => I128.zero() }
+  const bits = given.toU128Bits().maskWidth(width)
+  match ex.builtinKind {
+    BuiltinKind.Abs => {
+      if (!ctx.types.isSignedInteger(ctx.types.unbrandValue(argTy), ctx.target) || !given.isNegative()) { return .Ok(raw) }
+      const operand = ConstVal.fromSigned(given.neg(), ex.ty)
+      return storedValue(a, state, operand, ex.ty, ctx, ex.span)
+    },
+    BuiltinKind.Clz => {
+      return .Ok(makeIntOfTy(@cast<i64>(width - bits.bitLength()), ex.ty, ctx.types, ctx.target))
+    },
+    BuiltinKind.Ctz | BuiltinKind.Popcount => {
+      var zeros = width
+      var ones = 0i64
+      for (var i = 0u32; i < width; i++) {
+        if (!bits.getBit(i)) { continue }
+        if (ones == 0) { zeros = i }
+        ones += 1
+      }
+      const count = ex.builtinKind == BuiltinKind.Ctz ? @cast<i64>(zeros) : ones
+      return .Ok(makeIntOfTy(count, ex.ty, ctx.types, ctx.target))
+    },
+    _ => {},
+  }
+  const bytes = match ex.builtinKind { BuiltinKind.Bswap16 => 2u32, BuiltinKind.Bswap32 => 4u32, _ => 8u32 }
+  var left = bits.toU64Trunc()
+  var turned = 0u64
+  for (var i = 0u32; i < bytes; i++) {
+    turned = (turned << 8) | (left & 0xff)
+    left >>= 8
+  }
+  return storedValue(a, state, ConstVal.fromUnsigned(U128.fromU64(turned), ex.ty), ex.ty, ctx, ex.span)
+}
+
 /// Pushes the frame of a call of `fnBody`, whose parameters hold `args`.
 fn pushArgFrame<'a>(
   a: AllocRef,
@@ -2193,7 +2325,13 @@ fn prepareCallFrame<'a>(
             return .Ok(.None)
           }
         },
-        .None => {},
+        .None => {
+          // The parser lets a function with the name of an exact one of C through.
+          if (@cast<usize>(targetDeclId) < ctx.fileSymbols.len) {
+            _ = try setEvalErrorStr(a, state, DiagCode.NonConstFnInStaticEval, "", ex.span)
+            return .Ok(.None)
+          }
+        },
       }
       _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "const fn body not available during static evaluation", ex.span)
       return .Ok(.None)
@@ -2243,6 +2381,16 @@ fn evalCallInto<'a>(
   ctx: &EvalContext<'a>,
   out: &mut ConstVal,
 ) -> Result<bool, AllocError> {
+  const callee = unit.exprRef(ex.lhs)
+  const at = @cast<usize>(callee.declId)
+  if (callee.kind == ExprKind.DeclRef && callee.declKind == DeclKind.Function && (at < ctx.unitDecls.len || at < ctx.fileSymbols.len)) {
+    const symbol = at < ctx.unitDecls.len ? fileSymbolOf(&ctx.unitDecls[at]) : ctx.fileSymbols[at]
+    if let .Some(call) = exactCallOfSymbol(&symbol, callee.ty, ctx.linkNames, ctx.types, ctx.idents) {
+      const args = unit.callArgs.asSlice()[@cast<usize>(ex.rhs)..@cast<usize>(ex.rhs + ex.extra)]
+      *out = try evalExactMath(a, state, unit, call.operation, args, ex.ty, ex.span, ctx)
+      return .Ok(!hasLeft(state))
+    }
+  }
   const bodyIdxOpt = try prepareCallFrame(a, state, unit, ex, ctx)
   const bodyIdx = match bodyIdxOpt {
     .Some(value) => value,
@@ -3543,6 +3691,23 @@ fn evalBuiltinCallExpr<'a>(
     }
     state.isCallOnly = true
     return .Ok(placeholderConstVal())
+  }
+  const exact: Option<ExactMath> = match ex.builtinKind {
+    BuiltinKind.Fabs => .Some(ExactMath.Absolute),
+    BuiltinKind.Copysign => .Some(ExactMath.CopySign),
+    BuiltinKind.Floor => .Some(ExactMath.Down),
+    BuiltinKind.Ceil => .Some(ExactMath.Up),
+    _ => .None,
+  }
+  if let .Some(operation) = exact {
+    return evalExactMath(a, state, unit, operation, argsSlice[aStart..aStart + aCnt], ex.ty, ex.span, ctx)
+  }
+  match ex.builtinKind {
+    BuiltinKind.Abs | BuiltinKind.Clz | BuiltinKind.Ctz | BuiltinKind.Popcount
+      | BuiltinKind.Bswap16 | BuiltinKind.Bswap32 | BuiltinKind.Bswap64 => {
+      return evalBitBuiltin(a, state, unit, ex, argsSlice[aStart], ctx)
+    },
+    _ => {},
   }
   _ = try setEvalErrorStr(a, state, DiagCode.StaticEvalError, "builtin call is not supported in compile-time evaluation", ex.span)
   return .Ok(placeholderConstVal())
