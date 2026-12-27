@@ -2,11 +2,14 @@
 //!
 //! Maps identifier spellings (`&[u8]`) to dense `u32` identifiers (`IdentId`) and nothing else:
 //! keyword recognition is per-mode, and macro / typedef state live in per-unit tables.
+import c.literal { KEYWORD_COUNT, KEYWORDS }
+import semantic.content_hash { firstWord }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.simd.swar { identifier, SWAR_HI }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -102,33 +105,58 @@ pub struct WellKnownIdents {
   pub macStdcMbMightNeqWc: u32,
 }
 
-// Cache exact repetitions of short identifiers before computing the
-// canonical hash. The word and length together include every spelling
-// byte, even for identifiers containing embedded NULs.
+// The last names that had a hash, by their first bytes: most names of a text come again soon. The
+// two words hold up to 16 bytes, followed by zeros. A name that ends with a zero is not looked for here.
 struct Recent {
-  word: u64,
-  length: u32,
+  low: u64,
+  high: u64,
   id: u32,
 }
 
-// Two KiB per table. Zero length marks an unused slot.
-const RECENT_SLOTS: usize = 128
+// Twelve KiB per table. A slot without a first byte is unused.
+const RECENT_SLOTS: usize = 512
 
-// Called only for lengths 1 through 8. Two overlapping word reads cover
-// all 4–8 bytes without requiring alignment or reading beyond the slice.
-fn shortKey(s: &[u8]) -> u64 {
-  const n = s.len
-  if (n >= 4) {
-    var lo: u32 = 0
-    var hi: u32 = 0
-    unsafe {
-      _ = @memcpy(@cast<*void>(&mut lo), @cast<*const void>(s.ptr), 4)
-      _ = @memcpy(@cast<*void>(&mut hi), @cast<*const void>(s.ptr + (n - 4)), 4)
-    }
-    return @cast<u64>(lo) | (@cast<u64>(hi) << 32)
+/// A name at some place in a text: how long it is, and its first 16 bytes or fewer with zeros after
+/// them.
+pub struct NameSpan {
+  pub length: usize,
+  pub low: u64,
+  pub high: u64,
+}
+
+unsafe fn word(p: *const u8) -> u64 {
+  var out: u64 = 0
+  _ = @memcpy(@cast<*void>(&mut out), @cast<*const void>(p), 8)
+  static if (!Target.isLittleEndian) { out = @bswap(out) }
+  return out
+}
+
+/// The ASCII name (letters, digits, `_` and `$`) that begins at `p`. 16 bytes after its end must be
+/// readable. Anything can follow it.
+pub unsafe fn scanName(p: *const u8) -> NameSpan {
+  const low = word(p)
+  var stop = ~identifier(low, true) & SWAR_HI
+  if (stop != 0) {
+    // All bits below the mark of the first other byte, which has seven bits of its own.
+    const bits = @cast<u32>(@ctz(stop)) - 7
+    return { .length = @cast<usize>(bits / 8), .low = low & ((1u64 << bits) - 1), .high = 0 }
   }
-  if (n == 1) { return @cast<u64>(s[0]) }
-  return @cast<u64>(s[0]) | (@cast<u64>(s[1]) << 8) | (@cast<u64>(s[n - 1]) << 16)
+  var length: usize = 8
+  var high = word(p + 8)
+  stop = ~identifier(high, true) & SWAR_HI
+  if (stop != 0) {
+    const bits = @cast<u32>(@ctz(stop)) - 7
+    return { .length = 8 + @cast<usize>(bits / 8), .low = low, .high = high & ((1u64 << bits) - 1) }
+  }
+  while (stop == 0) {
+    length += 8
+    stop = ~identifier(word(p + length), true) & SWAR_HI
+  }
+  return { .length = length + @cast<usize>(@ctz(stop)) / 8, .low = low, .high = high }
+}
+
+fn recentSlot(low: u64, high: u64) -> usize {
+  return @cast<usize>(((low ^ (high * 0xBF58476D1CE4E5B9u64)) * 0x9E3779B97F4A7C15u64) >> 32) & (RECENT_SLOTS - 1)
 }
 
 /// The maps by name of a scope table, with nothing bound. A table that is done gives them to the next one, since they
@@ -205,15 +233,27 @@ fn internRaw(
 }
 
 impl IdentTable {
-  /// Creates an identifier table pre-populated with well-known preprocessor names.
+  /// Creates an identifier table with the C keywords, by their numbers, and the names that the preprocessor knows.
   pub fn new(a: AllocRef) -> Result<IdentTable, AllocError> {
-    // Every table immediately interns the preprocessing vocabulary below.
-    const initial: usize = 96
-    var bytes = try ByteBuf.withCapacity(a, 1024)
+    return IdentTable.create(a, KEYWORD_COUNT)
+  }
+
+  /// Creates an identifier table for text that is not read as C, without the C keywords.
+  pub fn withoutKeywords(a: AllocRef) -> Result<IdentTable, AllocError> {
+    return IdentTable.create(a, 0)
+  }
+
+  fn create(a: AllocRef, keywords: usize) -> Result<IdentTable, AllocError> {
+    // Every table immediately interns the keywords and the preprocessing vocabulary below.
+    const initial: usize = 192
+    var bytes = try ByteBuf.withCapacity(a, 2048)
     var offsets = try Vec<usize>.withCapacity(a, initial + 1)
     try offsets.push(0)
     var index = try InternIndex.withCapacity(a, initial)
 
+    for (var i: usize = 0; i < keywords; i++) {
+      _ = try internRaw(&mut bytes, &mut offsets, &mut index, KEYWORDS[i].text)
+    }
     const kwInclude = try internRaw(&mut bytes, &mut offsets, &mut index, "include")
     const kwIncludeNext = try internRaw(&mut bytes, &mut offsets, &mut index, "include_next")
     const kwDefine = try internRaw(&mut bytes, &mut offsets, &mut index, "define")
@@ -399,19 +439,26 @@ impl IdentTable {
   /// Returns the unique `u32` ID of `spelling`, interning it if absent.
   pub fn intern(self: &mut Self, spelling: &[u8]) -> Result<u32, AllocError> {
     const n = spelling.len
-    if (n != 0 && n <= 8) {
-      const word = shortKey(spelling)
-      const mult = 0x9E3779B97F4A7C15u64
-      const slot = @cast<usize>((word * mult) >> 32) & (RECENT_SLOTS - 1)
-      const hit = self.recent.asSlice()[slot]
-      if (@cast<usize>(hit.length) == n && hit.word == word) {
-        return .Ok(hit.id)
+    if (n == 0 || n > 16 || spelling[n - 1] == 0) { return self.internCanonical(spelling) }
+    unsafe {
+      const p = spelling.ptr
+      const name: NameSpan = {
+        .length = n, .low = n < 8 ? firstWord(spelling) : word(p),
+        .high = n <= 8 ? 0 : word(p + (n - 8)) >> @cast<u32>((16 - n) * 8),
       }
-      var id = try self.internCanonical(spelling)
-      self.recent.asMutSlice()[slot] = Recent { .word = word, .length = @cast<u32>(n), .id = id }
-      return .Ok(id)
+      return self.internName(p, &name)
     }
-    return self.internCanonical(spelling)
+  }
+
+  /// The ID of a name in a text that `scanName` found.
+  pub unsafe fn internName(self: &mut Self, p: *const u8, name: &NameSpan) -> Result<u32, AllocError> {
+    const text: &[u8] = { .ptr = p, .len = name.length }
+    if (name.length > 16) { return self.internCanonical(text) }
+    const slot = self.recent.asMutSlice().ptr + recentSlot(name.low, name.high)
+    if ((*slot).low == name.low && (*slot).high == name.high) { return .Ok((*slot).id) }
+    const id = try self.internCanonical(text)
+    *slot = Recent { .low = name.low, .high = name.high, .id = id }
+    return .Ok(id)
   }
 
   fn internCanonical(self: &mut Self, spelling: &[u8]) -> Result<u32, AllocError> {
@@ -499,8 +546,8 @@ test "IdentTable interning, lookup, hashes, and protected macros" {
   expectStrEqual(tbl.spelling(id1), "my_custom_symbol")
   expectEqual<u64>(tbl.hashOf(id1), InternIndex.hashBytes(14695981039346656037u64, "my_custom_symbol"))
 
-  // The packed words coincide, but distinct lengths must survive eviction.
   var shortId = expectOk<u32, AllocError>(tbl.intern("z"))
+  // Both have the same words.
   var paddedId = expectOk<u32, AllocError>(tbl.intern("z\0"))
   expectFalse(shortId == paddedId)
   expectEqual<u32>(shortId, expectOk<u32, AllocError>(tbl.intern("z")))

@@ -9,6 +9,7 @@ import lang.config as Config
 import lang.contract_clauses as Clauses
 import lang.packages as Packages
 import lang.packages { Graph }
+import lang.reach { NameScan, Unreached, findUnreached }
 import lang.places { PlaceScan }
 import lang.diag { DiagCode }
 import lang.persist_cache {
@@ -27,7 +28,7 @@ import std.fs as fs
 import std.fs { FsError, StatBatchEntry }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { replace, swap }
 import std.mem.system { SystemAllocator }
 import std.path as path_mod
 import std.simd.bytes { findByte }
@@ -120,6 +121,8 @@ pub owned struct ModuleGraph {
   pub modules: Vec<ModuleNode>,
   pub levels: Vec<Vec<u32>>,
   pub topoOrder: Vec<u32>,
+  /// By module, the functions that a build may leave out (`lang.reach`), or nothing.
+  pub unreached: Vec<Unreached>,
 }
 
 /// One module discovery, syntax, resolution, collision, or cycle diagnostic.
@@ -238,6 +241,20 @@ const fn identBytes() -> [256]bool {
 static const IDENT_BYTES: [256]bool = identBytes()
 
 fn isIdentCont(b: u8) -> bool { return IDENT_BYTES[b] }
+
+// The first bytes of words that `collectNamespaceMemberUses` has nothing to do with unless they name an
+// import: none of a literal with a prefix, `test` or `export`.
+const fn plainStarts() -> [256]bool {
+  var table: [256]bool = {}
+  for (var b: usize = 'a'; b <= 'z'; b++) {
+    table[b] = b != 'u' && b != 't' && b != 'e'
+    table[b - 32] = b != 'u' && b != 'l'
+  }
+  table['_'] = true
+  return table
+}
+
+static const PLAIN_STARTS: [256]bool = plainStarts()
 
 fn isHorizSpace(b: u8) -> bool {
   return b == 32 || b == 9 || b == 13 || b == 11 || b == 12
@@ -769,6 +786,134 @@ impl SpanList {
   }
 }
 
+// Where `scanSpans` is, for the tokens that it leaves to `scanPlain`.
+struct PlainRun {
+  at: usize,
+  filled: usize,
+  line: u64,
+  previousLine: u64,
+  previousEnd: usize,
+  placedLine: u64,
+  lineStart: usize,
+  braces: usize,
+  parens: usize,
+}
+
+// The most bytes of a token of `scanPlain`, and how full its buffer may be before one.
+const PLAIN_BYTES: usize = 24
+const PLAIN_FILL: usize = 520 - PLAIN_BYTES - 9
+
+// What `scanPlain` does with a byte that starts a token.
+enum Plain : u8 { None, Word, Digit, Delimiter, Operator }
+
+const fn plainKinds() -> [256]Plain {
+  var table: [256]Plain = {}
+  for (var b: usize = 0; b < 128; b++) {
+    const c = @cast<u8>(b)
+    if (c >= '0' && c <= '9') { table[b] = Plain.Digit }
+    else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') { table[b] = Plain.Word }
+    else if (c == ',' || c == ';' || c == ':' || c == '(' || c == ')' || c == '{' || c == '}') {
+      table[b] = Plain.Delimiter
+    }
+    else if (c == '=' || c == '!' || c == '<' || c == '>' || c == '&' || c == '|' || c == '-' || c == '+'
+      || c == '*' || c == '.') { table[b] = Plain.Operator }
+  }
+  return table
+}
+
+static const PLAIN_KINDS: [256]Plain = plainKinds()
+
+// Does what `scanSpans` does for as many tokens as only count in the hash, and stops before the first other
+// one. A function of its own keeps what it needs in registers.
+[[gnu::noinline]]
+fn scanPlain(source: &[u8], buf: &mut [520]u8, includeLines: bool, inSubscript: bool, run: &mut PlainRun) {
+  if (source.len < PLAIN_BYTES) { return }
+  const last = source.len - PLAIN_BYTES
+  var i = run.at
+  var filled = run.filled
+  var line = run.line
+  var lineStart = run.lineStart
+  var knowsStart = run.placedLine == line
+  var isFirst = run.previousLine != 0 && line > run.previousLine
+  var end = run.previousEnd
+  var hasToken = false
+  while (i <= last && filled <= PLAIN_FILL) {
+    const b = source[i]
+    if (b == ' ') {
+      i += 1
+      continue
+    }
+    if (b == '\n') {
+      line += 1
+      i += 1
+      lineStart = i
+      knowsStart = true
+      isFirst = hasToken || run.previousLine != 0
+      continue
+    }
+    const kind = PLAIN_KINDS[b]
+    if (kind == Plain.None) { break }
+    var next = i + 1
+    if (kind == Plain.Word || kind == Plain.Digit) {
+      while (next < source.len && IDENT_BYTES[source[next]]) { next += 1 }
+      const size = next - i
+      if (size > PLAIN_BYTES || next == source.len) { break }
+      const after = source[next]
+      if (after == '\'' || after == '"') { break }
+      if (kind == Plain.Digit) { if (after == '.' || after == '+' || after == '-') { break } }
+      // `fn`, `test`, words that name an effect and those that open a contract clause.
+      else if ((size == 2 && b == 'f') || (size == 4 && b == 't') || (size == 6 && (b | 32) == 'e')
+        || (Clauses.canOpen(b, size) && Clauses.isClauseWord(source[i..next]))) { break }
+    } else if (kind == Plain.Operator) {
+      const after = source[next]
+      if (after == b || after == '=' || after == '>') { break }
+      if (b == '!' && end != 0 && source[end - 1] == '"') { break }
+      if (b == '.' && (inSubscript || after == 'p' || (after >= '0' && after <= '9'))) { break }
+    } else if (b == '(') { run.parens += 1 }
+    else if (b == ')') { if (run.parens > 0) { run.parens -= 1 } }
+    else if (b == '{') { run.braces += 1 }
+    else if (b == '}') { if (run.braces > 0) { run.braces -= 1 } }
+    var head = @cast<u8>(next - i)
+    if (isFirst && b != '}') {
+      const before = source[end - 1]
+      if (before != '{' && before != ',' && before != ';' && !(before == ')' && b == '{')) { head |= 128 }
+    }
+    unsafe {
+      const to = @cast<*u8>(buf) + filled
+      *to = head
+      _ = @memcpy(@cast<*void>(to + 1), @cast<*const void>(source.ptr + i), 8)
+      if (next - i > 8) { _ = @memcpy(@cast<*void>(to + 9), @cast<*const void>(source.ptr + i + 8), PLAIN_BYTES - 8) }
+    }
+    filled += next - i + 1
+    if (includeLines) {
+      if (!knowsStart) {
+        lineStart = i
+        while (lineStart > 0 && source[lineStart - 1] != '\n') { lineStart -= 1 }
+        knowsStart = true
+      }
+      const place = line | (@cast<u64>(i - lineStart) << 32)
+      unsafe { _ = @memcpy(@cast<*void>(@cast<*u8>(buf) + filled), @cast<*const void>(&place), 8) }
+      filled += 8
+    }
+    isFirst = false
+    hasToken = true
+    end = next
+    i = next
+  }
+  if (hasToken) {
+    run.previousEnd = end
+    // Only whether it is before the line of the next token counts.
+    run.previousLine = isFirst ? line - 1 : line
+  }
+  if (knowsStart) {
+    run.placedLine = line
+    run.lineStart = lineStart
+  }
+  run.at = i
+  run.filled = filled
+  run.line = line
+}
+
 // Also collects the `places` that bounds checks can name, which do not count in the hash.
 // Adds the start and end of each token to `spans`. Without `isHashed` only the places count, and the
 // result says nothing.
@@ -804,7 +949,30 @@ fn scanSpans(source: &[u8], includeLines: bool, isTestBuild: bool, isHashed: boo
   // Where the last token before a skipped clause ended.
   var clauseAfter: usize = 0
   const isVerify = spans.verify
+  const runs = isHashed && !wantsSpans && !isVerify
   while (i < source.len) {
+    // The brace behind a clause goes on with the line before it.
+    if (runs && awaited == Awaited.None && (clauseAfter == 0 || clauseAfter != previousEnd)) {
+      var run = PlainRun {
+        .at = i, .filled = bufLen, .line = line, .previousLine = previousLine, .previousEnd = previousEnd,
+        .placedLine = placedLine, .lineStart = lineStart, .braces = braceDepth, .parens = parenDepth,
+      }
+      scanPlain(source, &mut buf, includeLines, subscripts != 0, &mut run)
+      i = run.at
+      bufLen = run.filled
+      line = run.line
+      previousLine = run.previousLine
+      previousEnd = run.previousEnd
+      placedLine = run.placedLine
+      lineStart = run.lineStart
+      braceDepth = run.braces
+      parenDepth = run.parens
+      if (i >= source.len) { break }
+      if (bufLen > PLAIN_FILL) {
+        ContentHash.append(&mut h, buf[..bufLen])
+        bufLen = 0
+      }
+    }
     const b = source[i]
     // Skip whitespace.
     if (isAnySpace(b)) {
@@ -1493,6 +1661,20 @@ fn collectNamespaceMemberUses(
     if (isAnySpace(b)) {
       p = skipIndent(src, p + 1)
       continue
+    }
+    if (PLAIN_STARTS[b]) {
+      const start = p
+      p += 1
+      while (p < src.len && IDENT_BYTES[src[p]]) { p += 1 }
+      const mark = nameMark(src[start..p])
+      if (prevWasDotOrArrow || (marks[mark / 8] & 1u8 << @cast<u32>(mark % 8)) == 0) {
+        // No name that matters.
+        closedParen = false
+        prevWasPubOrExport = !prevWasDotOrArrow && b == 'p' && sameBytes(src[start..p], "pub")
+        prevWasDotOrArrow = false
+        continue
+      }
+      p = start
     }
     if (b == 47 && p + 1 < src.len && src[p + 1] == 47) {
       p = lineEnd(src, p + 2)
@@ -2844,10 +3026,13 @@ struct ScanQueue {
   isHashed: bool,
   // One for each job, or nothing without bounds checks.
   places: *PlaceScan,
+  // One for each job, or nothing if all functions are wanted.
+  names: *NameScan,
 }
 
-unsafe fn scanModule(node: &mut ModuleNode, hasClauses: Option<bool>, places: *PlaceScan, lines: bool, tests: bool, verify: bool, isHashed: bool) {
+unsafe fn scanModule(node: &mut ModuleNode, hasClauses: Option<bool>, places: *PlaceScan, names: *NameScan, lines: bool, tests: bool, verify: bool, isHashed: bool) {
   const source = node.rawSource.asBytes()
+  if (names != nullptr) { (*names).read(source, isStdModulePath(node.canonicalPath.asBytes())) }
   const isPlaced = places != nullptr && node.hasCheck
   if (!isHashed && !isPlaced) {
     node.hasContracts = match hasClauses { .Some(known) => known, .None => Clauses.mayHoldClause(source) }
@@ -2869,7 +3054,7 @@ fn hashScans(worker: WorkerContext) -> bool {
       var i = q.next.fetchAdd(1, Ordering.Relaxed)
       if (i >= q.count) { break }
       const job = q.jobs + i
-      scanModule(&mut *(q.modules + @cast<usize>((*job).id)), (*job).hasClauses, q.places == nullptr ? nullptr : q.places + i, q.lines, q.tests, q.verify, q.isHashed)
+      scanModule(&mut *(q.modules + @cast<usize>((*job).id)), (*job).hasClauses, q.places == nullptr ? nullptr : q.places + i, q.names == nullptr ? nullptr : q.names + i, q.lines, q.tests, q.verify, q.isHashed)
     }
   }
   return true
@@ -2878,8 +3063,9 @@ fn hashScans(worker: WorkerContext) -> bool {
 fn finishScans(
   a: AllocRef, jobs: &[ScanJob], modules: &mut [ModuleNode], parsed: &[Vec<ParsedImport>],
   persist: &mut PersistCache, lines: bool, tests: bool, verify: bool, checks: bool, flags: &[ByteBuf], os: TargetOs, limit: usize,
-) -> Result<bool, AllocError> {
-  if (jobs.len == 0) { return .Ok(true) }
+) -> Result<Vec<Unreached>, AllocError> {
+  var unreached = Vec<Unreached>.new(a)
+  if (jobs.len == 0) { return .Ok(unreached) }
   // The workers collect places in memory of their own.
   var system = SystemAllocator.new()
   var found = Vec<PlaceScan>.new(a)
@@ -2887,6 +3073,10 @@ fn finishScans(
     try found.push(PlaceScan.new(system.allocRef(), modules[jobs[i].id].canonicalPath.asBytes()))
   }
   const places: *PlaceScan = checks ? found.asMutSlice().ptr : nullptr
+  // What the cache has of a module says nothing about its names.
+  var texts = Vec<NameScan>.new(a)
+  for (var i: usize = 0; persist.seeksUnreached && jobs.len == modules.len && i < jobs.len; i++) { try texts.push(NameScan.new(system.allocRef())) }
+  const names: *NameScan = texts.isEmpty() ? nullptr : texts.asMutSlice().ptr
   var bytes = 0usize
   for (var i: usize = 0; i < jobs.len; i++) { bytes += modules[jobs[i].id].rawSource.len() }
   // A program with debug information names the keys of its modules, for the next build.
@@ -2899,14 +3089,14 @@ fn finishScans(
     unsafe {
       var queue = ScanQueue {
         .next = AtomicUsize.new(0), .jobs = jobs.ptr, .count = jobs.len,
-        .modules = modules.ptr, .lines = lines, .tests = tests, .verify = verify, .isHashed = isHashed, .places = places,
+        .modules = modules.ptr, .lines = lines, .tests = tests, .verify = verify, .isHashed = isHashed, .places = places, .names = names,
       }
       try runWorkers(a, { .context = @cast<*const void>(&queue) }, &hashScans, jobs.len, workers)
     }
   } else {
     for (var i: usize = 0; i < jobs.len; i++) {
       unsafe {
-        scanModule(&mut modules[jobs[i].id], jobs[i].hasClauses, checks ? places + i : nullptr, lines, tests, verify, isHashed)
+        scanModule(&mut modules[jobs[i].id], jobs[i].hasClauses, checks ? places + i : nullptr, names == nullptr ? nullptr : names + i, lines, tests, verify, isHashed)
       }
     }
   }
@@ -2922,6 +3112,39 @@ fn finishScans(
       _ = try persist.storeSilkScan(key, stat, node.headerEndOffset, node.hasContracts, node.hasExports, node.hasImpls, node.tokensHash, node.contentHash, node.hasCheck, node.places.asSlice(), parsed[id].asSlice())
     }
   }
+  if (!texts.isEmpty()) {
+    const none: &[Vec<u32>] = {}
+    var lists = try findUnreached(a, texts.asSlice(), none)
+    for (var i: usize = 0; i < modules.len; i++) { try unreached.push(Unreached.new(a)) }
+    for (var i: usize = 0; i < lists.len(); i++) { swap(&mut unreached.asMutSlice()[jobs[i].id], &mut lists.asMutSlice()[i]) }
+  }
+  return .Ok(unreached)
+}
+
+/// Fills `graph.unreached` again, for a program that did not reach the parts `earlier` of each module of the
+/// standard library before and now has other names in the modules `changed`. False if a source cannot be read.
+pub fn findNewlyReached(a: AllocRef, graph: &mut ModuleGraph, earlier: Vec<Vec<u32>>, changed: &[bool]) -> Result<bool, AllocError> {
+  const nodes = graph.modules.asSlice()
+  var before = earlier
+  var ids = Vec<usize>.new(a)
+  var lists = Vec<Vec<u32>>.new(a)
+  var scans = Vec<NameScan>.new(a)
+  for (var i: usize = 0; i < nodes.len; i++) {
+    const isLibrary = isStdModulePath(nodes[i].canonicalPath.asBytes())
+    if (!isLibrary && !changed[i]) { continue }
+    var scan = NameScan.new(a)
+    if (!nodes[i].rawSource.isEmpty()) { scan.read(nodes[i].rawSource.asBytes(), isLibrary) }
+    else if let .Some(source) = try readFileBytes(a, nodes[i].filePath.asBytes()) { scan.read(source.asBytes(), isLibrary) }
+    else { return .Ok(false) }
+    try ids.push(i)
+    try scans.push(scan)
+    try lists.push(replace(&mut before.asMutSlice()[i], Vec<u32>.new(a)))
+  }
+  var found = try findUnreached(a, scans.asSlice(), lists.asSlice())
+  if (found.isEmpty()) { return .Ok(false) }
+  graph.unreached = try Vec<Unreached>.withCapacity(a, graph.modules.len())
+  for (var i: usize = 0; i < graph.modules.len(); i++) { try graph.unreached.push(Unreached.new(a)) }
+  for (var i: usize = 0; i < found.len(); i++) { swap(&mut graph.unreached.asMutSlice()[*ids.at(i)], &mut found.asMutSlice()[i]) }
   return .Ok(true)
 }
 
@@ -3154,6 +3377,7 @@ pub fn discoverWithPackages(
         .modules = modules,
         .levels = Vec<Vec<u32>>.new(a),
         .topoOrder = Vec<u32>.new(a),
+        .unreached = Vec<Unreached>.new(a),
       },
       .diagnostics = diags,
       .ok = false,
@@ -3232,6 +3456,7 @@ pub fn discoverWithPackages(
             .modules = modules,
             .levels = Vec<Vec<u32>>.new(a),
             .topoOrder = Vec<u32>.new(a),
+            .unreached = Vec<Unreached>.new(a),
           },
           .diagnostics = diags,
           .ok = false,
@@ -3615,7 +3840,7 @@ pub fn discoverWithPackages(
     }
   }
 
-  try finishScans(a, scans.asSlice(), modules.asMutSlice(), parsedPerModule.asSlice(), persist, debugInfo, isTestBuild, verify, boundsChecks, flags, os, workers)
+  const unreached = try finishScans(a, scans.asSlice(), modules.asMutSlice(), parsedPerModule.asSlice(), persist, debugInfo, isTestBuild, verify, boundsChecks, flags, os, workers)
 
   // Pass 3: deterministic edge construction, collision checks (`I5`), and resolution diagnostics.
   var cursor: usize = 0
@@ -3843,6 +4068,7 @@ pub fn discoverWithPackages(
       .modules = modules,
       .levels = levels,
       .topoOrder = topoOrder,
+      .unreached = unreached,
     },
     .diagnostics = diags,
     .ok = ok,
@@ -4116,6 +4342,7 @@ pub fn discoverWithRunnerPackages(
         .modules = merged,
         .levels = levels,
         .topoOrder = topoOrder,
+        .unreached = Vec<Unreached>.new(a),
       },
       .diagnostics = diags,
       .ok = ok,
