@@ -185,6 +185,19 @@ impl FieldBit {
   pub fn mask(self: Self) -> u64 { return 1u64 << @cast<u64>(self.field % 64) }
 }
 
+/// How many exits drop a value with code of their own. The ones after them share one copy, so that the code
+/// for the exits grows with the exits and the values, not with one times the other.
+const OWN_EXITS: u32 = 16
+
+/// What an exit does once it has dropped all it leaves.
+pub enum ExitKind : u8 {
+  Return,
+  /// Reports the error of a test.
+  TestError,
+  Break,
+  Continue,
+}
+
 /// One live value registered on `SsaLowerer.dropEntries` for deterministic LIFO drop (`#6` §3.3).
 pub struct DropEntry {
   pub addr: u64,
@@ -204,6 +217,10 @@ pub struct DropEntry {
   pub pending: u32,
   /// The expression that made this temporary or moved a field next to it, plus one, else zero.
   pub temp: u32,
+  /// How many exits drop this value with code of their own.
+  pub exits: u32,
+  /// By `ExitKind` the block, plus one, that drops this value and the ones below it for all other exits.
+  pub shared: [4]usize,
 }
 
 /// Resolved `Allocator.alloc` / `Allocator.free` dispatch metadata for `Closure.alloc` /
@@ -323,6 +340,9 @@ pub owned struct SsaLowerer {
   pub linkFacts: Vec<LinkFact>,
   /// Index of the active `LambdaRecord` when lowering a lambda body, or `u32.MAX` in a top-level fn.
   pub activeLambdaIdx: u32,
+  /// While lowering a checked handler block, return into its consumer.
+  pub handlerResult: u64,
+  pub handlerDone: usize,
   /// SSA value of the leading `env: *void` argument inside a capturing lambda/thunk, or `none()`.
   pub envParamVal: u64,
   /// Top-level parent function's link symbol (for mangling nested lambda/thunk symbols).
@@ -353,6 +373,10 @@ pub owned struct SsaLowerer {
   /// drop stack is still present. Zero disables reuse.
   pub returnDropCount: usize,
   pub returnDropBlock: usize,
+  /// The slot, plus one, where the exits that share their drops keep the result meanwhile, or zero.
+  pub resultSlot: usize,
+  /// The code of the body, for the line of the drops that its exits share.
+  pub span: Span,
   /// How many constructs with `pending` entries are being evaluated.
   pub pendingDepth: u32,
   /// Start index into `dropEntries` for each nested lexical drop scope.
@@ -2482,27 +2506,80 @@ impl SsaLowerer {
     return .Ok(true)
   }
 
-  /// Unwinds live drop scopes from top down to `targetDepth` (LIFO) without mutating scope stacks.
-  pub fn emitUnwindDropsToDepth(self: &mut Self, targetDepth: usize, types: &TypeArena) -> Result<bool, AllocError> {
+  /// Drops all that is live where the body ends, without ending the scopes.
+  pub fn emitUnwindDrops(self: &mut Self, types: &TypeArena) -> Result<bool, AllocError> {
     if (!self.hasActiveDrops || !self.f.isOpen()) {
       return .Ok(true)
     }
-    const scopeCount = self.dropScopeStarts.len()
-    var stopIdx: usize = 0
-    if (targetDepth == 0usize) {
-      stopIdx = 0
-    } else if (targetDepth < scopeCount) {
-      stopIdx = self.dropScopeStarts.asSlice()[targetDepth]
-    } else {
-      stopIdx = self.dropEntries.len()
+    for (var i = self.dropEntries.len(); i > 0; i--) {
+      const entry = self.dropEntries.asSlice()[i - 1]
+      try self.emitDropEntry(entry, types)
     }
+    return .Ok(true)
+  }
+
+  /// Drops what an exit leaves, last value first, as long as the values want code of their own for it.
+  /// Returns how many entries are left. If it is not `stop`, `joinSharedDrops` has to drop these.
+  pub fn emitOwnDrops(self: &mut Self, stop: usize, types: &TypeArena) -> Result<usize, AllocError> {
     var i = self.dropEntries.len()
-    while (i > stopIdx) {
-      i = i - 1usize
-      const ent = self.dropEntries.asSlice()[i]
+    while (i > stop) {
+      const entry = &mut self.dropEntries.asMutSlice()[i - 1]
+      if (entry.exits == OWN_EXITS) { break }
+      entry.exits += 1
+      const ent = *entry
+      i--
+      try self.emitDropEntry(ent, types)
+    }
+    return .Ok(i)
+  }
+
+  /// Continues with the code that drops the first `count` entries down to `stop` for all exits of `kind`.
+  /// Returns whether it is new, so that what follows the drops has to be emitted too.
+  pub fn joinSharedDrops(self: &mut Self, count: usize, stop: usize, kind: ExitKind, types: &TypeArena) -> Result<bool, AllocError> {
+    for (var i = count; i > stop; i--) {
+      const entry = &mut self.dropEntries.asMutSlice()[i - 1]
+      const old = entry.shared[@cast<usize>(kind)]
+      if (old != 0) {
+        try self.f.jump(old - 1)
+        return .Ok(false)
+      }
+      const block = try self.f.newBlock()
+      entry.shared[@cast<usize>(kind)] = block + 1
+      const ent = *entry
+      try self.f.jump(block)
+      self.f.startBlock(block)
+      var end = self.span
+      end.line = end.endLine
+      end.col = end.endCol
+      self.locateAt(end)
       try self.emitDropEntry(ent, types)
     }
     return .Ok(true)
+  }
+
+  /// The entries from `at` on have moved, so the code that drops them for several exits is not right for
+  /// another exit.
+  pub fn forgetSharedDrops(self: &mut Self, at: usize) {
+    if (self.returnDropCount > at) { self.returnDropCount = 0 }
+    const entries = self.dropEntries.asMutSlice()
+    for (var i = at; i < entries.len; i++) { entries[i].shared = { 0 } }
+  }
+
+  /// Leaves the innermost loop or `switch` for `target`. Its drops stop at the scope `depths` ends with.
+  pub fn leaveTo(self: &mut Self, kind: ExitKind, types: &TypeArena) -> Result<bool, AllocError> {
+    const targets = kind == ExitKind.Break ? &self.breakTargets : &self.continueTargets
+    if (!self.f.isOpen() || targets.isEmpty()) { return .Ok(true) }
+    const at = targets.len() - 1
+    const target = targets.asSlice()[at]
+    const depths = kind == ExitKind.Break ? &self.breakDropDepths : &self.continueDropDepths
+    if (self.hasActiveDrops && at < depths.len()) {
+      const depth = depths.asSlice()[at]
+      const starts = self.dropScopeStarts.asSlice()
+      const stop = depth < starts.len ? starts[depth] : self.dropEntries.len()
+      const left = try self.emitOwnDrops(stop, types)
+      if (left != stop && !try self.joinSharedDrops(left, stop, kind, types)) { return .Ok(true) }
+    }
+    return self.f.jump(target)
   }
 
   /// Opens the scope of one full expression. The temporaries its evaluation
@@ -2581,7 +2658,7 @@ impl SsaLowerer {
       const entries = self.dropEntries.asMutSlice()
       for (var k = i; k < entries.len; k++) { entries[k - 1] = entries[k] }
       _ = self.dropEntries.pop()
-      if (self.returnDropCount >= i) { self.returnDropCount = 0 }
+      self.forgetSharedDrops(i - 1)
     }
     return .Ok(result)
   }
@@ -2604,7 +2681,7 @@ impl SsaLowerer {
     entries[at] = entry
     const starts = self.dropScopeStarts.asMutSlice()
     for (var k = scope; k < starts.len; k++) { starts[k] = starts[k] + 1 }
-    if (self.returnDropCount > at) { self.returnDropCount = 0 }
+    self.forgetSharedDrops(at)
     return .Ok(true)
   }
 
@@ -2621,7 +2698,7 @@ impl SsaLowerer {
       const entries = self.dropEntries.asMutSlice()
       for (var i = at + 1; i < entries.len; i++) { entries[i - 1] = entries[i] }
       _ = self.dropEntries.pop()
-      if (self.returnDropCount > at) { self.returnDropCount = 0 }
+      self.forgetSharedDrops(at)
     }
     return .Ok(true)
   }
@@ -2636,7 +2713,7 @@ impl SsaLowerer {
       staged = try self.f.slotOf(lay.size, lay.align)
       if (lay.size > 0) { try self.f.copyBytes(staged, val, lay.size) }
     }
-    try self.emitUnwindDropsToDepth(0, types)
+    try self.emitUnwindDrops(types)
     return .Ok(staged)
   }
 

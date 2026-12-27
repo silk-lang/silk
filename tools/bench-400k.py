@@ -31,10 +31,13 @@ def generate(root):
     (root / "main.silk").write_text("\n".join(lines) + "\n")
 
 
+EFFECT_DEPTH = 16
+
+
 def generate_effects(root, mode):
     # The same 512 calls and two failure paths, using either a handwritten
     # carrier (also works on the old compiler) or the equivalent error row.
-    modules, depth = 32, 16
+    modules, depth = 32, EFFECT_DEPTH
     rows = mode != "wrapper"
     forward = mode in ("concrete", "generic")
     errors = "Disk, Network" if rows else "Failure"
@@ -55,6 +58,9 @@ def generate_effects(root, mode):
     for leaf in range(modules):
         lines.append(f"import leaf{leaf}")
         steps = [imports]
+        if mode in ("direct", "flatmap"):
+            steps += ["effect fn ident(x: i32) -> i32 { return x }",
+                      "effect fn inc(x: i32) -> i32 { return x + 1 }"]
         for i in range(depth):
             public = "pub " if i == depth - 1 else ""
             arg = f"run step{i - 1}(x)" if i else "x"
@@ -64,7 +70,14 @@ def generate_effects(root, mode):
             if not i:
                 steps += [f"  if (x == -1) {{ fail {disk} }}",
                           f"  if (x == -2) {{ fail {network} }}"]
-            steps += [f"  var v = {arg}", "  v += 1", "  return v", "}"]
+            steps.append(f"  var v = {arg}")
+            if mode == "flatmap":
+                steps.append("  return run ident(v) |> Effect.flatMap(|n| inc(n))")
+            elif mode == "direct":
+                steps += ["  const n = run ident(v)", "  return run inc(n)"]
+            else:
+                steps += ["  v += 1", "  return v"]
+            steps.append("}")
         (root / f"leaf{leaf}.silk").write_text("\n".join(steps) + "\n")
 
     lines += [f"effect fn total(x: i32) -> i32 ! {errors} {{", "  var sum: i32 = 0"]
@@ -104,9 +117,12 @@ def run_compiler(command, root, resources):
     return f", {mib:.1f} MiB peak RSS, {usage.ru_utime + usage.ru_stime:.3f} CPU s"
 
 
-def measure(compiler, backend, root, resources=False):
+def measure(compiler, backend, root, resources=False, mode=None):
     output = root / "app"
     source = root / "leaf0.silk"
+    # The same local helper is called once at every step of this leaf.
+    helper = mode in ("direct", "flatmap")
+    before, after = ("return x + 1", "return x + 2") if helper else ("v += 1", "v += 2")
     command = [
         compiler, "--root", root, "--stdlib", Path(__file__).resolve().parents[1] / "stdlib",
         "--cache-dir", root / "cache", f"--backend={backend}", "-O0",
@@ -114,12 +130,12 @@ def measure(compiler, backend, root, resources=False):
     ]
     for phase in ("cold", "unchanged", "leaf edit"):
         if phase == "leaf edit":
-            source.write_text(source.read_text().replace("v += 1", "v += 2", 1))
+            source.write_text(source.read_text().replace(before, after, 1))
         start = time.perf_counter()
         stats = run_compiler(command, root, resources)
         elapsed = time.perf_counter() - start
         status = subprocess.run([output], cwd=root).returncode
-        expected = 1 if phase == "leaf edit" else 0
+        expected = (EFFECT_DEPTH if helper else 1) if phase == "leaf edit" else 0
         if status != expected:
             raise SystemExit(f"{phase} produced exit code {status}, expected {expected}")
         print(f"{backend} {phase} {elapsed * 1000:.1f} ms{stats}", flush=True)
@@ -129,8 +145,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--backend", choices=["direct", "llvm"], default="direct")
-    parser.add_argument("--effects", choices=["wrapper", "rows", "concrete", "generic"],
-                        help="measure a separate 32-module effects workload with this error representation or forwarding helper")
+    parser.add_argument("--effects", choices=["wrapper", "rows", "concrete", "generic", "direct", "flatmap"],
+                        help="measure a separate 32-module effects workload with this error representation, forwarding helper or call style")
     parser.add_argument("--resources", action="store_true",
                         help="report per-build peak RSS and CPU time on Linux and macOS")
     args = parser.parse_args()
@@ -142,4 +158,4 @@ if __name__ == "__main__":
             generate_effects(root, args.effects)
         else:
             generate(root)
-        measure(args.compiler.resolve(strict=True), args.backend, root, args.resources)
+        measure(args.compiler.resolve(strict=True), args.backend, root, args.resources, args.effects)
