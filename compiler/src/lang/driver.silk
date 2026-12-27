@@ -59,7 +59,7 @@ import lang.c_import as CImport
 import driver.wasm_link as WL
 import lang.compile_unit as CU
 import lang.config as Config
-import lang.compile_unit { CompiledUnit, CompiledTestRecord, UnitCodegenConfig, ModuleEvents, ModuleEvent }
+import lang.compile_unit { CompiledUnit, CompiledTestRecord, UnitCodegenConfig }
 import lang.decl_cache as DC
 import lang.diag as Diag
 import lang.diag {
@@ -79,6 +79,7 @@ import lang.fiber_rt as FiberRt
 import lang.llvm_ahead { AheadPlan, AheadUnit, LlvmAhead }
 import lang.llvm_codegen as LLVM
 import lang.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions }
+import lang.module_events { ModuleEvent, ModuleEvents }
 import lang.module_graph as MG { ImportItem, ModuleGraph, ModuleImportEdge, ModuleNode, TestGraphResult }
 import lang.module_interface as MI { DependencyView, DependencyRef, ModuleInterface }
 import lang.module_refit as Refit
@@ -3388,8 +3389,7 @@ owned struct SilkWorkerUnitResult {
 
 unsafe impl Send for SilkWorkerUnitResult {}
 
-// Workers send owned interfaces and completion events. Only the coordinator
-// mutates the ready set, cache and interface table.
+// Workers send owned interfaces and completion events, see `Schedule`.
 owned struct SilkWorkerQueue {
   policy: WarningPolicy,
   cfgFlags: Vec<ByteBuf>,
@@ -3838,7 +3838,7 @@ fn runModuleWorkerCore(wa: AllocRef, spec: &ModuleWorkerSpec) -> Result<SilkWork
 
 // Reuse module threads for the lifetime of one build. Keep this pool
 // separate from SilkWorkerQueue, since every pending spec owns a queue
-// reference. Only the coordinator submits work and consumes results.
+// reference. Only `advance` submits work and consumes results.
 owned struct ModulePool {
   queue: Arc<SilkWorkerQueue>,
   pending: Mutex<Vec<ModuleWorkerSpec>>,
@@ -4569,7 +4569,7 @@ fn explainImport(a: AllocRef, graph: &ModuleGraph, module: usize, failed: &[u8],
 }
 
 fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, cacheable: bool, mods: &mut Modules,
-  persist: &mut PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  persist: &mut PersistCache, errors: &mut ByteBuf, events: &ModuleEvents) -> Result<bool, AllocError> {
   const a = b.alloc
   const opts = b.opts
   var wa = b.workerAlloc.asAllocRef()
@@ -4658,6 +4658,8 @@ fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, 
     }
     plan.nextLevel++
     plan.nextIndex = 0
+    // Modules that can start come first.
+    if (!events.isEmpty()) { break }
   }
   return .Ok(true)
 }
@@ -4690,57 +4692,96 @@ fn offerAhead(b: BuildCtx, graph: &ModuleGraph, queue: &SilkWorkerQueue, mods: &
   return .Ok(true)
 }
 
-fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
-  queue: &Arc<SilkWorkerQueue>, pool: &Arc<ModulePool>, encodePerMod: bool,
-  cacheable: bool, mods: &mut Modules, persist: &mut PersistCache,
-  errors: &mut ByteBuf) -> Result<bool, AllocError> {
+// The modules of a build on their way through the threads. One thread at a time has it (`ModuleEvents.run`):
+// only that one touches the ready set, the cache and the table of interfaces.
+struct Schedule<'a> {
+  b: BuildCtx<'a>,
+  graph: &'a ModuleGraph,
+  plan: &'a mut ModuleSchedule,
+  queue: &'a Arc<SilkWorkerQueue>,
+  pool: &'a Arc<ModulePool>,
+  encodePerMod: bool,
+  cacheable: bool,
+  mods: &'a mut Modules,
+  persist: &'a mut PersistCache,
+  errors: &'a mut ByteBuf,
+  // How many modules threads have.
+  active: usize,
+  outcome: Result<bool, AllocError>,
+}
+
+fn attendModules(at: *const void) -> bool {
+  var s = unsafe { &mut *@cast<*Schedule<'static>>(at) }
+  match advance(s) {
+    .Ok(waits) => { return !waits },
+    .Err(e) => {
+      s.outcome = .Err(e)
+      return true
+    },
+  }
+}
+
+// Starts what can start and takes in what is done. True while threads are at work, otherwise
+// `outcome` tells whether all went well.
+fn advance<'a>(s: &mut Schedule<'a>) -> Result<bool, AllocError> {
+  const b = s.b
+  const graph = s.graph
+  var plan: &mut ModuleSchedule = &mut *s.plan
+  var mods = &mut *s.mods
+  var persist = &mut *s.persist
+  var errors = &mut *s.errors
   var nodes = graph.modules.asSlice()
   var tasks = Vec<SilkWorkerModuleTask>.new(b.alloc)
-  var active = 0usize
-  var q = queue.get()
+  const q = s.queue.get()
+  s.outcome = .Ok(false)
   while (true) {
     while (!plan.ready.isEmpty()) {
       if let .Some(id) = plan.ready.pop() {
         var node = &nodes[id]
-        if (try probeModule(b, graph, node, cacheable, mods, persist, &mut plan.logs.asMutSlice()[id])) {
+        if (try probeModule(b, graph, node, s.cacheable, mods, persist, &mut plan.logs.asMutSlice()[id])) {
           try releaseUsers(plan, id)
         } else if (!(try queueModule(b, graph, node, &mut tasks, mods, persist, errors))) {
           return .Ok(false)
         }
       }
     }
-    // When only a single branch remains, the coordinator can compile it
-    // directly. Its functions can still go to other threads.
+    // The only module left is compiled right here. Its functions can still go to other threads.
     var completed = Option<SilkWorkerUnitResult>.None
     while (!tasks.isEmpty()) {
       if let .Some(task) = tasks.pop() {
         const id = task.modId
-        var spec = try moduleWorkerSpec(b, queue, encodePerMod, cacheable, persist.committed(), task)
+        var spec = try moduleWorkerSpec(b, s.queue, s.encodePerMod, s.cacheable, persist.committed(), task)
         spec.rank = *plan.ranks.at(id)
-        // The coordinator must stay available to dispatch newly unblocked
-        // users. Checked allocators cannot transfer a live interface.
+        // This thread cannot take in an event that it waits for. Checked allocators cannot transfer
+        // a live interface.
         static if (!Build.cfg("allocChecks")) {
           spec.publishEarly = b.cfg.backend != CU.UnitBackend.Wasm && !plan.users.asSlice()[id].isEmpty()
         }
-        if (active == 0 && tasks.isEmpty() && !spec.publishEarly) {
+        if (s.active == 0 && tasks.isEmpty() && !spec.publishEarly) {
           timeline.mark("module", id, false)
           completed = .Some(try runModuleWorkerCore(spec.alloc, &spec))
           timeline.mark("module", id, true)
           break
         }
-        if (!pool.get().submit(spec)) {
+        if (!s.pool.get().submit(spec)) {
           try errors.pushStr("silk: worker thread compilation failed\n")
           return .Ok(false)
         }
-        active++
+        s.active++
       }
     }
-    // Finish the ordered prefix while other branches are running. No
-    // worker borrows from the coordinator's staged cache payload.
-    if (!(try commitAvailable(b, graph, plan, cacheable, mods, persist, errors))) { return .Ok(false) }
-    if (active == 0 && Type.isVariant(&completed, .None)) { break }
-    if (active > 0) {
-      var event = q.events.receive()
+    if (Type.isVariant(&completed, .None)) {
+      var event = match q.events.next() {
+        .Some(sent) => sent,
+        .None => {
+          // Finish the ordered prefix while other branches are running. No
+          // worker borrows from the staged cache payload.
+          if (!(try commitAvailable(b, graph, plan, s.cacheable, mods, persist, errors, &q.events))) { return .Ok(false) }
+          if (!q.events.isEmpty()) { continue }
+          if (s.active != 0) { return .Ok(true) }
+          break
+        },
+      }
       const id = event.id
       if let .Some(iface) = replace(&mut event.iface, Option<ModuleInterface>.None) {
         noteInterface(mods, id, iface.modulePath.asBytes(), iface.interfaceHash, iface.extensions)
@@ -4750,8 +4791,8 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
         try releaseUsers(plan, id)
         continue
       }
-      active--
-      completed = pool.get().take(id)
+      s.active--
+      completed = s.pool.get().take(id)
     }
     var r = match completed {
       .Some(v) => v,
@@ -4771,7 +4812,8 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
     if (r.ok) moduleDone(b.alloc, mods, false)
     plan.results.asMutSlice()[id] = .Some(r)
   }
-  return .Ok(true)
+  s.outcome = .Ok(true)
+  return .Ok(false)
 }
 
 // For a program that LLVM compiles in this process, module by module (`runLlvmBackend`).
@@ -4818,7 +4860,12 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     .finished = Mutex<Vec<SilkWorkerUnitResult>>.new(try Vec<SilkWorkerUnitResult>.withCapacity(wa, n)),
   })
   door.pool = .Some(pool.clone())
-  var outcome = scheduleModules(b, graph, &mut plan, &queue, &pool, encodePerMod, cacheable, mods, persist, errors)
+  var schedule = Schedule {
+    .b = b, .graph = graph, .plan = &mut plan, .queue = &queue, .pool = &pool, .encodePerMod = encodePerMod, .cacheable = cacheable,
+    .mods = mods, .persist = persist, .errors = errors, .active = 0, .outcome = .Ok(false),
+  }
+  unsafe { queue.get().events.run(&attendModules, @cast<*const void>(&schedule)) }
+  const outcome = schedule.outcome
   if let .Some(ahead) = &queue.get().ahead {
     if (match &outcome { .Ok(whole) => *whole, .Err(_) => false }) { ahead.finish() } else { ahead.discard() }
   }
