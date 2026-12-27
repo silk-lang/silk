@@ -1,0 +1,137 @@
+// Bodies from files, for std.http.serve and std.http.serve_tls.
+import std.http.head { HttpError }
+import std.http.serve_transport { Held, Step, Transport }
+import std.collections { ByteBuf }
+import std.fs.reading { File }
+import std.os.fs as fs
+import std.sync.arc { Arc }
+
+// What goes through memory at a time, with the head: whole TLS records. A TLS
+// connection that was refused one needs at least that much again.
+const CHUNK: usize = 81920
+// Up to this size a copy costs less than the system calls that avoid it.
+const SMALL: usize = 16384
+
+/// The bytes from start to end of a file as the body of Response.reply or
+/// Deferred.reply. The file stays open until they are sent. Over plain HTTP/1.1
+/// on Linux they never enter this process. If the file has become shorter by
+/// then, the connection ends early, or over HTTP/2 the stream, so that the
+/// client can tell.
+pub fn part(file: &Arc<File>, start: u64, end: u64) -> Result<Held, HttpError> {
+  if (start > end || end > @cast<u64>(~0usize >> 1)) return .Err(.InvalidFraming)
+  // An Arc is a pointer, which release takes back.
+  static assert(Type.sizeOf<Arc<File>>() == Type.sizeOf<*void>())
+  var source: *void = nullptr
+  unsafe {
+    *@cast<*Arc<File>>(&mut source) = file.clone()
+    return .Ok(Held.far(source, pass, release, @cast<usize>(start), @cast<usize>(end - start)))
+  }
+}
+
+unsafe fn release(source: *void) { @dropInPlace<Arc<File>>(@cast<*Arc<File>>(&mut source)) }
+
+// Fill room with a piece of the file. False if it is not all there.
+fn load(file: &File, at: usize, count: usize, room: &mut ByteBuf) -> bool {
+  room.clear()
+  unsafe {
+    if let .Err(_) = room.extendUninitialized(count) { return false }
+  }
+  return match file.readAt(@cast<u64>(at), room.asMutBytes()) { .Ok(n) => n == count, .Err(_) => false, }
+}
+
+unsafe fn pass(source: *const void, at: usize, count: usize, io: Option<&mut dyn Transport>, first: &[u8], room: &mut ByteBuf) -> Step {
+  var file = (*@cast<*const Arc<File>>(&source)).get()
+  var to = match io {
+    .Some(t) => t, .None => { return load(file, at, count, room) ? .Done(count) : .Closed },
+  }
+  var moved: usize = 0
+  static if (Target.os == TargetOs.Linux) {
+    if (!to.layered() && count > SMALL) {
+      if let .Some(step) = direct(file, at, count, to.fd(), first) { return step }
+      moved = first.len
+      first = ""
+    }
+  }
+  while (true) {
+    var n = first.len < CHUNK / 2 ? CHUNK - first.len : CHUNK
+    if (n > count) n = count
+    if (!load(file, at, n, room)) return .Closed
+    var data: &[u8] = room.asBytes()
+    // A short write of a layered transport does not mean that the socket is full.
+    // The rest is here already.
+    while (true) {
+      var parts: [2]&[u8] = { first, data }
+      match to.write(parts[..]) {
+        .Done(k) => {
+          moved += k
+          if (k == first.len + data.len) break
+          if (!to.layered()) return .Done(moved)
+          var part = k < first.len ? k : first.len
+          first = first[part..]
+          data = data[k - part..]
+        },
+        .Closed => { return .Closed },
+        .Read => { return moved != 0 ? Step.Done(moved) : Step.Read },
+        .Write => { return moved != 0 ? Step.Done(moved) : Step.Write },
+      }
+    }
+    if (n == count || to.layered()) return .Done(moved)
+    first = ""
+    at += n
+    count -= n
+  }
+}
+
+static if (Target.os == TargetOs.Linux) {
+  extern fn sendfile(to: i32, from: i32, offset: *i64, count: usize) -> i64
+  extern fn send(fd: i32, data: *const void, len: usize, flags: i32) -> i64
+  extern fn pthread_sigmask(how: i32, set: *const Signals, old: *Signals) -> i32
+  extern fn sigtimedwait(set: *const Signals, info: *void, timeout: *const fs.Timespec) -> i32
+  struct Signals { words: [16]u64 }
+  const PIPE: u64 = 1u64 << 12
+  const BLOCK: i32 = 0
+  const SET: i32 = 2
+  const EPIPE: i32 = 32
+  const EINVAL: i32 = 22
+  // MSG_NOSIGNAL, MSG_DONTWAIT and MSG_MORE.
+  const HOLD: i32 = 0x4000 | 0x40 | 0x8000
+
+  // None if the file system does not support it. Only first has been sent then.
+  fn direct(file: &File, at: usize, count: usize, socket: i32, first: &[u8]) -> Option<Step> {
+    while (first.len != 0) {
+      var n = unsafe { send(socket, @cast<*const void>(first.ptr), first.len, HOLD) }
+      if (n == @cast<i64>(first.len)) break
+      if (n >= 0) return .Some(.Done(@cast<usize>(n)))
+      var err = unsafe { fs.errno() }
+      if (err != fs.EINTR) return .Some(err == fs.EAGAIN ? Step.Write : Step.Closed)
+    }
+    // Unlike send, sendfile cannot be told to raise no signal when the peer is
+    // gone, and that signal ends a program that does not expect it.
+    var pipe: Signals = {}
+    pipe.words[0] = PIPE
+    var old: Signals = {}
+    if (unsafe { pthread_sigmask(BLOCK, &pipe, &mut old) } != 0) return .Some(.Closed)
+    var sent: usize = 0
+    var err: i32 = 0
+    while (sent < count) {
+      var offset = @cast<i64>(at + sent)
+      var n = unsafe { sendfile(socket, file.fd(), &mut offset, count - sent) }
+      // A short count means that the socket is full or that the file has ended.
+      // Only another call tells which.
+      if (n > 0) {
+        sent += @cast<usize>(n)
+        continue
+      }
+      err = n == 0 ? -1 : unsafe { fs.errno() }
+      if (err != fs.EINTR) break
+    }
+    if (err == EPIPE && (old.words[0] & PIPE) == 0) {
+      var zero: fs.Timespec = {}
+      while (unsafe { sigtimedwait(&pipe, nullptr, &zero) } < 0 && unsafe { fs.errno() } == fs.EINTR) {}
+    }
+    _ = unsafe { pthread_sigmask(SET, &old, nullptr) }
+    if (err == EINVAL && sent == 0) return .None
+    if (sent < count && err != fs.EAGAIN) return .Some(.Closed)
+    return .Some(first.len + sent != 0 ? Step.Done(first.len + sent) : Step.Write)
+  }
+}

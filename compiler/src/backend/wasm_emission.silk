@@ -42,10 +42,11 @@ import backend.ssa_function {
   masked,
   none,
 }
+import backend.ssa_folding { activeBits, lowZeros }
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_webs
 import backend.wasm_body
-import backend.wasm_body { Body, Kind }
+import backend.wasm_body { Body, CopyPiece, Kind }
 import backend.wasm_module
 import backend.wasm_object
 import backend.wasm_object { Fragment, Function, RelocationKind, Translated, Unsupported, WasmError }
@@ -108,7 +109,8 @@ pub fn wasmKind(kind: SsaKind, addressBits: usize, simd128: bool) -> Kind {
 }
 
 /// The finished wasm body of `function`, for a memory threads share when `threaded`, and with
-/// WebAssembly 128-bit SIMD enabled when `simd128`.
+/// WebAssembly 128-bit SIMD enabled when `simd128`. It starts by setting the byte at the symbol
+/// `seen`, unless that is empty.
 ///
 /// # Errors
 ///
@@ -117,21 +119,21 @@ pub fn wasmKind(kind: SsaKind, addressBits: usize, simd128: bool) -> Kind {
 ///
 /// With `trees`, a value used once in its own block stays on the wasm stack where it can, and
 /// locals with disjoint live ranges can share a slot.
-fn emitInto(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, trees: bool, simd128: bool) -> Result<bool, WasmError>
+fn emitInto(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, trees: bool, simd128: bool, seen: &[u8]) -> Result<bool, WasmError>
 
-pub fn emitWithImports(a: AllocRef, function: &SsaFunction, threaded: bool, trees: bool, simd128: bool, imports: bool) -> Result<Translated, WasmError> {
+pub fn emitWithImports(a: AllocRef, function: &SsaFunction, threaded: bool, trees: bool, simd128: bool, imports: bool, seen: &[u8]) -> Result<Translated, WasmError> {
   if (function.hasReturnsTwice()) {
     return .Err(wasm_object.unsupportedError(a, "returns_twice (setjmp) unsupported in direct wasm backend", function.name()))
   }
   const graph = try lift(SsaGraph.of(a, function))
   var body = try lift(Body.make(a, function.name(), function.addressBits == 64, threaded, simd128))
   body.hostImports = imports
-  try emitInto(&mut body, function, &graph, trees, simd128)
+  try emitInto(&mut body, function, &graph, trees, simd128, seen)
   return wasm_body.finish(&mut body, trees)
 }
 
 pub fn emit(a: AllocRef, function: &SsaFunction, threaded: bool, trees: bool, simd128: bool) -> Result<Translated, WasmError> {
-  return emitWithImports(a, function, threaded, trees, simd128, false)
+  return emitWithImports(a, function, threaded, trees, simd128, false, "")
 }
 
 /// Attach private lookup tables after module-local symbols are qualified.
@@ -148,7 +150,7 @@ pub fn attachLiteralPool(a: AllocRef, function: &SsaFunction, body: &mut Transla
   }
   return frag.objects.push(wasm_object.Object {
     .symbol = pool, .alignment = 4, .image = try function.literalPool.clone(a),
-    .pointers = Vec<wasm_object.Pointer>.new(a), .framed = false, .local = false, .readonly = true,
+    .pointers = Vec<wasm_object.Pointer>.new(a), .framed = false, .seen = false, .local = false, .readonly = true,
   })
 }
 
@@ -657,6 +659,14 @@ struct ReusableWasmSlot {
   freeAfter: usize,
 }
 
+// How far past the unsigned integer `index` an address can go without wrapping: a multiple of a power of two
+// ends below the next, and one below half of the addresses leaves the other half. A negative index does not.
+fn roomPast(function: &SsaFunction, index: u64) -> u64 {
+  if (activeBits(function, index) < function.addressBits) { return (1u64 << 31) - 1 }
+  const zeros = lowZeros(function, index)
+  return (1u64 << @cast<u64>(zeros < 31 ? zeros : 31)) - 1
+}
+
 fn alignFrameUp(value: u64, align: u64) -> u64 {
   if (align <= 1) { return value }
   const rem = value % align
@@ -1039,7 +1049,7 @@ fn planSlotOffsets(emitter: &mut Emitter, function: &SsaFunction, sequence: &[us
   return .Ok(true)
 }
 
-fn emitInto(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, trees: bool, simd128: bool) -> Result<bool, WasmError> {
+fn emitInto(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, trees: bool, simd128: bool, seen: &[u8]) -> Result<bool, WasmError> {
   const bits = function.addressBits
   const sequence = graph.reversePostorder()
   var emitter = Emitter {
@@ -1105,6 +1115,14 @@ fn emitInto(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, trees: bo
     try lift(computeHoistArms(&mut emitter, function, graph, sequence))
     try lift(countUses(&mut emitter, function, sequence))
   }
+  if (seen.len != 0) {
+    const entry = try lift(wasm_body.newBlock(body))
+    try lift(wasm_body.startBlock(body, entry))
+    const flag = try lift(wasm_body.symbolAddress(body, seen, 0, false))
+    const one = try lift(wasm_body.constant(body, Kind.integer(8), 1, 0))
+    try wasm_body.store(body, one, flag, 0, 1)
+    try lift(wasm_body.jump(body, emitter.blocks.asSlice()[sequence[0]]))
+  }
   at = 0usize
   while (at < sequence.len) {
     try emitBlock(body, function, graph, &mut emitter, sequence[at])
@@ -1117,6 +1135,73 @@ fn locate(body: &mut Body, emitter: &mut Emitter, place: u64) -> Result<bool, Al
   if (place == 0 || place == emitter.place) { return .Ok(true) }
   emitter.place = place
   try wasm_body.locate(body, place)
+  return .Ok(true)
+}
+
+// How many loads from `at` in `block`, all from one address and with no other use, come before the same
+// number of stores of them that keep their distances: a copy of places that may overlap. Zero for less
+// than two.
+fn copyRun(function: &SsaFunction, emitter: &Emitter, listed: &[usize], block: usize, at: usize) -> usize {
+  if (!emitter.trees) { return 0 }
+  const first = function.instructionRef(listed[at])
+  if let Operation.Load { .. } = first.operation {} else { return 0 }
+  const user = emitter.userPosition.asSlice()[@cast<usize>(first.result)]
+  if (user == ~0usize || user < at + 2 || user >= listed.len || user - at > listed.len - user) { return 0 }
+  if let Operation.Store { .. } = function.instructionRef(listed[user]).operation {} else { return 0 }
+  const count = user - at
+  const source = function.operandsOf(listed[at])[0]
+  const destination = function.operandsOf(listed[user])[1]
+  var distance: u64 = 0
+  for (var i: usize = 0; i < count; i++) {
+    const read = function.instructionRef(listed[at + i])
+    const write = function.instructionRef(listed[user + i])
+    var from: u64 = 0
+    match &read.operation {
+      Operation.Load { offset, isVolatile, .. } => {
+        if (*isVolatile) { return 0 }
+        from = *offset
+      },
+      _ => { return 0 },
+    }
+    const value = @cast<usize>(read.result)
+    const kind = read.kind
+    if (!oneLane(kind, emitter.simd128) || kind.bits < 8 || kind.bits % 8 != 0) { return 0 }
+    if (emitter.uses.asSlice()[value] != 1 || emitter.userBlock.asSlice()[value] != block) { return 0 }
+    if (emitter.userPosition.asSlice()[value] != user + i || function.operandsOf(listed[at + i])[0] != source) { return 0 }
+    match &write.operation {
+      Operation.Store { offset, isVolatile, .. } => {
+        if (*isVolatile || (i > 0 && *offset - from != distance)) { return 0 }
+        distance = *offset - from
+      },
+      _ => { return 0 },
+    }
+    const operands = function.operandsOf(listed[user + i])
+    if (operands[0] != read.result || operands[1] != destination) { return 0 }
+  }
+  return count
+}
+
+// Emits the loads and stores of `copyRun`, which need no locals together.
+fn emitCopyRun(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, listed: &[usize]) -> Result<bool, WasmError> {
+  const count = listed.len / 2
+  const source = try lift(operand(body, function, emitter, function.operandsOf(listed[0])[0]))
+  const destination = try lift(operand(body, function, emitter, function.operandsOf(listed[count])[1]))
+  var pieces = Vec<CopyPiece>.new(body.allocator())
+  for (var i: usize = 0; i < count; i++) {
+    var piece: CopyPiece = {
+      .kind = wasmKind(function.instructionRef(listed[i]).kind, emitter.addressBits, emitter.simd128)
+    }
+    if let Operation.Load { offset, alignment, .. } = function.instruction(listed[i]).operation {
+      piece.from = offset
+      piece.readAlignment = alignment
+    }
+    if let Operation.Store { offset, alignment, .. } = function.instruction(listed[count + i]).operation {
+      piece.to = offset
+      piece.writeAlignment = alignment
+    }
+    try lift(pieces.push(piece))
+  }
+  try lift(wasm_body.copyPieces(body, destination, source, pieces.asSlice()))
   return .Ok(true)
 }
 
@@ -1140,6 +1225,12 @@ fn emitBlock(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, emitter:
   while (at < listed.len) {
     const instruction = function.instruction(listed[at])
     try lift(locate(body, emitter, instruction.place))
+    const pieces = copyRun(function, emitter, listed, block, at)
+    if (pieces != 0) {
+      try emitCopyRun(body, function, emitter, listed[at..at + 2 * pieces])
+      at += 2 * pieces
+      continue
+    }
     try emitInstruction(body, function, graph, emitter, listed[at], instruction, block, at)
     at = at + 1usize
   }
@@ -1464,7 +1555,7 @@ fn emitInstruction(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, em
           && emitter.sameBlockUses.asSlice()[res] == nUses
           && emitter.userPosition.asSlice()[res] < function.block(block).instructions.len())
       }
-      result = try lift(wasm_body.indexed(body, of[0], of[1], foldable))
+      result = try lift(wasm_body.indexed(body, of[0], of[1], foldable, roomPast(function, idxVal)))
     },
     Operation.CopyBytes { size, .. } => { _ = try lift(wasm_body.copyBytes(body, of[0], of[1], size)) },
     Operation.Fill { byte, size, .. } => { _ = try lift(wasm_body.fill(body, of[0], byte, size)) },
@@ -1476,7 +1567,7 @@ fn emitInstruction(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, em
         const declared = function.slot(slot)
         const planned = emitter.slotOffsets.asSlice()[slot]
         if (planned != ~0u64) {
-          result = try lift(wasm_body.slotAt(body, planned, declared.size))
+          result = try lift(wasm_body.slotAt(body, planned, declared.size, declared.alignment))
         } else {
           result = try lift(wasm_body.slot(body, declared.size, declared.alignment))
         }
@@ -2061,6 +2152,36 @@ test "backend.wasm_emission loops, branches, phis/webs, expression trees, fragme
   expectTrue(emitTestContainsStr(lWat.asStr(), "br_if 0"))
   expectTrue(emitTestContainsStr(lWat.asStr(), "i32.add"))
   expectTrue(emitTestContainsStr(lWat.asStr(), "return"))
+
+  // A copy of places that may overlap reads everything before it writes, without locals, and the end of the
+  // function is its return.
+  var cf = expectOk(SsaFunction.make(a, "copy_pair", 32))
+  cf.setResult(SsaKind.unit())
+  const to = expectOk(cf.argument(SsaKind.address(32)))
+  const from = expectOk(cf.argument(SsaKind.address(32)))
+  const only = expectOk(cf.newBlock())
+  cf.startBlock(only)
+  const low = expectOk(cf.load(SsaKind.integer(64), from, 0, 8))
+  const high = expectOk(cf.load(SsaKind.integer(32), from, 8, 4))
+  _ = expectOk(cf.store(low, to, 0, 8))
+  _ = expectOk(cf.store(high, to, 8, 4))
+  _ = expectOk(cf.ret(~0u64))
+  _ = expectOk(cf.finish())
+  const copied = expectOk(emit(a, &cf, false, true, false))
+  const copyWat = emitTestDisassemble(a, &copied, false, emptySig[..])
+  expectTrue(emitTestContainsStr(
+    copyWat.asStr(),
+    "(param i32 i32)\n"
+    "    local.get 0\n"
+    "    local.get 1\n"
+    "    i64.load\n"
+    "    local.get 0\n"
+    "    local.get 1\n"
+    "    i32.load offset=8\n"
+    "    i32.store offset=8\n"
+    "    i64.store\n"
+    "  )\n"
+    ))
 
   // Roundtrip emitted Translated body through wasm_object.Fragment.
   var frag = Fragment.new(a)

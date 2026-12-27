@@ -13,7 +13,7 @@ silk --stdlib "$PWD/stdlib" --root examples/wasm_bridge \
 node examples/wasm_bridge/host.mjs "$work/guest.wasm"
 ```
 
-Direct links a freestanding core module in process. It exposes memory, `main` when present, and explicit `export` functions from the entry module. Functions imported from dependencies remain internal to the module, including the raw memory helpers. At `-O3` the compiler enables SIMD128. Pass `-mno-simd128` for an engine without SIMD. Use LLVM for WASI, Wasm64, relocatable objects, mixed C inputs, debug info or threads.
+Direct links a freestanding core module in process. It exposes memory, `main` when present, and explicit `export` functions from the entry module. Functions imported from dependencies remain internal to the module, including the raw memory helpers. At `-O3` the compiler enables SIMD128. Pass `-mno-simd128` for an engine without SIMD. Use LLVM for WASI, Wasm64, relocatable objects, mixed C inputs or debug info. [Threads](../wasm_threads/) work with both.
 
 For throughput, `-O3` can generate extra lookup tables and expand loops whose branches depend on a known iteration count. These optimizations can increase download size even with SIMD disabled. Use `-Os` or `-Oz` when module size matters most.
 

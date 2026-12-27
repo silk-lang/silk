@@ -1,0 +1,941 @@
+//! What a loop over arrays calculates, and in lanes of how many bits.
+//!
+//! `take` looks at the instructions of one turn. For each value it finds a number the value stands
+//! for, whatever its type: `(a[i] as i32 - b[i] as i32) as u8` stands for a number from -255 to 255.
+//! The type's bits agree with those of the number. From the bounds of the numbers and the bits
+//! somebody looks at follows the narrowest lane each value can live in. All bits of a lane agree
+//! with the number, so where the number fits, a wider lane is one extension away.
+//!
+//! Some values are known by what they mean rather than by how they are calculated, because
+//! processors have instructions for them: the smaller of two, a number held between two others,
+//! the rounded mean, the distance between two, sums of products.
+import backend.ssa_function { Binary, Cast, Extreme, Operation, Predicate, SsaFunction, none }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+
+const NONE: usize = ~0usize
+// Numbers past this one are not followed.
+const FAR: i64 = 1i64 << 40
+
+/// What calculates a value.
+pub enum Form : u8 {
+  /// Nothing somebody looks at, or something for the counter and addresses.
+  Unused,
+  /// Its own operation, lane by lane.
+  Plain,
+  /// `a` with other bits above.
+  Same,
+  /// The low bits of `a`, read as a number of `a`'s type.
+  Cut,
+  /// 1 where `a` holds, or else 0.
+  Flag,
+  /// The smaller of `a` and `b`, and the larger.
+  Least,
+  Most,
+  /// `a`, but not below `low` or above `high`.
+  Held,
+  /// `(a + b + 1) >> 1` of numbers without sign.
+  Mean,
+  /// How far `a` and `b` are apart.
+  Apart,
+  /// `a * b` in 32 bits, of numbers of 16 bits.
+  Product,
+  /// A sum in 32 bits with such products in it.
+  Dot,
+}
+
+/// Bounds of a number.
+pub struct Range { pub low: i64, pub high: i64 }
+
+/// What is known of the result of an instruction.
+pub struct Fact {
+  pub form: Form,
+  pub range: Range,
+  pub a: u64,
+  pub b: u64,
+  pub low: i64,
+  pub high: i64,
+  /// The width of its lane, or 0 when nobody looks at it.
+  pub lane: u64,
+  /// The width it is calculated in.
+  pub works: u64,
+  /// Whether operands are taken as numbers with a sign.
+  pub isSigned: bool,
+  /// How often other instructions of the loop use it.
+  pub uses: usize,
+  // How a load is extended: 0 for not at all, 1 for zeros and 2 for signs.
+  extension: u8,
+}
+
+/// One turn of a loop: its instructions in order, and a fact for each.
+pub owned struct Turn {
+  pub ids: Vec<usize>,
+  pub facts: Vec<Fact>,
+  /// By instruction of the function: its position in `ids`, or `usize.MAX`.
+  pub places: Vec<usize>,
+  pub counter: u64,
+}
+
+/// One number of a sum of products: `a * b`, or `a` alone when `b` is `none()`.
+pub struct Term { pub a: u64, pub b: u64, pub isLess: bool }
+
+pub fn range(low: i64, high: i64) -> Range { return Range { .low = low, .high = high } }
+
+fn smaller(a: i64, b: i64) -> i64 { return a < b ? a : b }
+fn larger(a: i64, b: i64) -> i64 { return a > b ? a : b }
+
+pub fn signedRange(bits: u64) -> Range {
+  if (bits > 41) { return range(-FAR, FAR) }
+  return range(-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+}
+
+fn unsignedRange(bits: u64) -> Range { return bits > 40 ? range(-FAR, FAR) : range(0, (1i64 << bits) - 1) }
+
+pub fn fitsIn(r: Range, whole: Range) -> bool { return r.low >= whole.low && r.high <= whole.high }
+
+// Whether a type of `bits` bits reads the numbers in `r` as they are. Without sign none below zero is, however wide the type.
+fn isKept(r: Range, bits: u64, isSigned: bool) -> bool {
+  return isSigned ? fitsIn(r, signedRange(bits)) : r.low >= 0 && fitsIn(r, unsignedRange(bits))
+}
+
+pub fn fitsSigned(r: Range, bits: u64) -> bool { return bits > 41 ? r.low > -FAR && r.high < FAR : fitsIn(r, signedRange(bits)) }
+
+pub fn fitsUnsigned(r: Range, bits: u64) -> bool { return r.low >= 0 && (bits > 40 ? r.high < FAR : r.high < 1i64 << bits) }
+
+fn signedBits(r: Range) -> u64 {
+  if (fitsSigned(r, 8)) { return 8 }
+  if (fitsSigned(r, 16)) { return 16 }
+  return fitsSigned(r, 32) ? 32u64 : 64u64
+}
+
+/// The narrowest lane the numbers fit in, with or without sign.
+pub fn laneOf(r: Range) -> u64 {
+  if (fitsSigned(r, 8) || fitsUnsigned(r, 8)) { return 8 }
+  if (fitsSigned(r, 16) || fitsUnsigned(r, 16)) { return 16 }
+  return fitsSigned(r, 32) || fitsUnsigned(r, 32) ? 32u64 : 64u64
+}
+
+fn laneFor(bits: u64) -> u64 { return bits <= 8 ? 8u64 : bits <= 16 ? 16u64 : bits <= 32 ? 32u64 : 64u64 }
+
+fn unknownFact() -> Fact {
+  return Fact {
+    .form = Form.Unused, .range = range(-FAR, FAR), .a = none(), .b = none(), .low = 0, .high = 0, .lane = 0, .works = 0, .isSigned = false,
+    .uses = 0, .extension = 0,
+  }
+}
+
+/// The position of the instruction in the loop that gives `value`, or `usize.MAX`.
+pub fn placeIn(f: &SsaFunction, t: &Turn, value: u64) -> usize {
+  const id = f.producerOf(value)
+  return id == NONE || id >= t.places.len() ? NONE : t.places.asSlice()[id]
+}
+
+/// The constant `value` as a number with a sign.
+pub fn numberOf(f: &SsaFunction, value: u64) -> i64 {
+  const bits = @cast<u64>(f.kindOf(value).bits)
+  const low = f.constantOf(value).low
+  if (bits >= 64) { return @cast<i64>(low) }
+  const by = 64 - bits
+  return @cast<i64>(low << by) >> by
+}
+
+/// The constant `value` as its type reads it with or without sign.
+pub fn numberAs(f: &SsaFunction, value: u64, isSigned: bool) -> i64 {
+  const bits = @cast<u64>(f.kindOf(value).bits)
+  const number = numberOf(f, value)
+  return isSigned || number >= 0 || bits > 40 ? number : number + (1i64 << bits)
+}
+
+/// Bounds of the number `value` stands for. A constant stands for one with a sign.
+pub fn rangeOf(f: &SsaFunction, t: &Turn, value: u64) -> Range {
+  const at = placeIn(f, t, value)
+  if (at != NONE) { return t.facts.asSlice()[at].range }
+  const bits = @cast<u64>(f.kindOf(value).bits)
+  if (f.isBits(value)) {
+    const number = numberOf(f, value)
+    return number > -FAR && number < FAR ? range(number, number) : range(-FAR, FAR)
+  }
+  if (bits == 1) { return range(-1, 0) }
+  const id = f.producerOf(value)
+  if (id != NONE && f.kindOf(value).isInteger()) {
+    if let Operation.Cast { operation } = f.instructionRef(id).operation {
+      const from = f.kindOf(f.operandsOf(id)[0])
+      if (from.isInteger() && from.bits < f.kindOf(value).bits && from.bits > 1) {
+        if (operation == Cast.ZExt) { return unsignedRange(@cast<u64>(from.bits)) }
+        if (operation == Cast.SExt) { return signedRange(@cast<u64>(from.bits)) }
+      }
+    }
+  }
+  return signedRange(bits)
+}
+
+/// The number `value` stands for, as its type reads it with or without sign.
+pub fn readAs(f: &SsaFunction, t: &Turn, value: u64, isSigned: bool) -> Range {
+  const bits = @cast<u64>(f.kindOf(value).bits)
+  const whole = isSigned ? signedRange(bits) : unsignedRange(bits)
+  if (f.isBits(value) && bits < 41) { return range(numberAs(f, value, isSigned), numberAs(f, value, isSigned)) }
+  const r = rangeOf(f, t, value)
+  return isKept(r, bits, isSigned) ? r : whole
+}
+
+// Whether the number `value` stands for is the one its type reads. A constant stands for either.
+fn isRead(f: &SsaFunction, t: &Turn, value: u64, isSigned: bool) -> bool {
+  const bits = @cast<u64>(f.kindOf(value).bits)
+  if (f.isBits(value)) { return isSigned || bits < 41 || numberOf(f, value) >= 0 }
+  return isKept(rangeOf(f, t, value), bits, isSigned)
+}
+
+/// `value` before casts that do not change the number it stands for.
+pub fn rootOf(f: &SsaFunction, t: &Turn, value: u64) -> u64 {
+  var at = value
+  while (true) {
+    const place = placeIn(f, t, at)
+    if (place == NONE || t.facts.asSlice()[place].form != Form.Same) { return at }
+    at = t.facts.asSlice()[place].a
+  }
+  return at
+}
+
+fn isSame(f: &SsaFunction, t: &Turn, a: u64, b: u64) -> bool {
+  if (a == b) { return true }
+  if (f.isBits(a) || f.isBits(b)) { return false }
+  return rootOf(f, t, a) == rootOf(f, t, b)
+}
+
+// Whether the constant `value` agrees with `number` in all its bits.
+fn isNumber(f: &SsaFunction, value: u64, number: i64) -> bool {
+  if (!f.isBits(value)) { return false }
+  const bits = @cast<u64>(f.kindOf(value).bits)
+  const mask = bits >= 64 ? ~0u64 : (1u64 << bits) - 1
+  return ((f.constantOf(value).low ^ @cast<u64>(number)) & mask) == 0
+}
+
+fn binaryOf(f: &SsaFunction, t: &Turn, value: u64) -> Option<Binary> {
+  const at = placeIn(f, t, value)
+  if (at == NONE) { return .None }
+  if let Operation.Binary { operation } = f.instructionRef(t.ids.asSlice()[at]).operation { return .Some(operation) }
+  return .None
+}
+
+fn isBinary(f: &SsaFunction, t: &Turn, value: u64, wanted: Binary) -> bool {
+  if let .Some(operation) = binaryOf(f, t, value) { return operation == wanted }
+  return false
+}
+
+fn product(a: Range, b: Range) -> Range {
+  const most = 1i64 << 31
+  if (a.low < -most || a.high > 2 * most || b.low < -most || b.high > 2 * most) { return range(-FAR, FAR) }
+  if ((a.low < -most / 2 || a.high > most) && (b.low < -(1i64 << 28) || b.high > 1i64 << 28)) { return range(-FAR, FAR) }
+  const one = a.low * b.low
+  const two = a.low * b.high
+  const three = a.high * b.low
+  const four = a.high * b.high
+  return range(smaller(smaller(one, two), smaller(three, four)), larger(larger(one, two), larger(three, four)))
+}
+
+fn near(r: Range) -> Range { return r.low <= -FAR || r.high >= FAR ? range(-FAR, FAR) : r }
+
+fn shiftAmount(f: &SsaFunction, value: u64, bits: u64) -> u64 {
+  if (!f.isBits(value)) { return ~0u64 }
+  const by = f.constantOf(value).low
+  return by < bits ? by : ~0u64
+}
+
+// The bounds of a bit operation.
+fn bitRange(operation: Binary, a: Range, b: Range) -> Range {
+  if (operation == Binary.And) {
+    if (a.low >= 0 && b.low >= 0) { return range(0, smaller(a.high, b.high)) }
+    if (a.low >= 0) { return range(0, a.high) }
+    if (b.low >= 0) { return range(0, b.high) }
+  }
+  if (a.low >= 0 && b.low >= 0) {
+    var all = 1i64
+    while (all <= a.high || all <= b.high) { all *= 2 }
+    return near(range(0, all - 1))
+  }
+  // As many copies of the sign on top as both have.
+  var most = 1i64
+  while (-most > a.low || -most > b.low || most <= a.high || most <= b.high) {
+    if (most >= FAR) { return range(-FAR, FAR) }
+    most *= 2
+  }
+  return range(-most, most - 1)
+}
+
+// Adds what `value` is the sum of to `out`, as far as only this sum uses it: constants in one number.
+fn addends(f: &SsaFunction, t: &Turn, value: u64, depth: usize, out: &mut [u64], count: &mut usize, sum: &mut i64) -> bool {
+  if (f.isBits(value)) {
+    *sum += numberOf(f, value)
+    return true
+  }
+  const root = rootOf(f, t, value)
+  if (depth > 0 && isBinary(f, t, root, Binary.Add)) {
+    const id = f.producerOf(root)
+    return addends(f, t, f.operandsOf(id)[0], depth - 1, out, count, sum) && addends(f, t, f.operandsOf(id)[1], depth - 1, out, count, sum)
+  }
+  if (*count == out.len) { return false }
+  out[*count] = root
+  *count += 1
+  return true
+}
+
+// Whether `value` is the difference `a - b`, which are given back.
+fn differenceOf(f: &SsaFunction, t: &Turn, value: u64, a: &mut u64, b: &mut u64) -> bool {
+  const root = rootOf(f, t, value)
+  if (!isBinary(f, t, root, Binary.Sub)) { return false }
+  const id = f.producerOf(root)
+  *a = f.operandsOf(id)[0]
+  *b = f.operandsOf(id)[1]
+  return true
+}
+
+// Whether `value` is `from` held between bounds.
+fn isHeldFrom(f: &SsaFunction, t: &Turn, value: u64, from: u64) -> bool {
+  const at = placeIn(f, t, rootOf(f, t, value))
+  return at != NONE && t.facts.asSlice()[at].form == Form.Held && isSame(f, t, t.facts.asSlice()[at].a, from)
+}
+
+// The number `value` stands for, held to one side of `bound`.
+fn holdFact(f: &SsaFunction, t: &Turn, fact: &mut Fact, value: u64, bound: i64, isSmaller: bool) {
+  var x = rangeOf(f, t, value)
+  fact.form = Form.Held
+  fact.a = value
+  fact.low = x.low
+  fact.high = x.high
+  const at = placeIn(f, t, rootOf(f, t, value))
+  if (at != NONE && t.facts.asSlice()[at].form == Form.Held) {
+    const inner = t.facts.asSlice()[at]
+    fact.a = inner.a
+    fact.low = inner.low
+    fact.high = inner.high
+  }
+  if (isSmaller) {
+    fact.high = smaller(fact.high, bound)
+    fact.low = smaller(fact.low, bound)
+  } else {
+    fact.low = larger(fact.low, bound)
+    fact.high = larger(fact.high, bound)
+  }
+  fact.range = range(fact.low, fact.high)
+}
+
+// Whether a comparison with `right` only asks for the sign. Zero may go either way.
+fn isEdge(f: &SsaFunction, right: u64, predicate: Predicate) -> bool {
+  if (!f.isBits(right)) { return false }
+  const at = numberOf(f, right)
+  return at == 0 || (at == -1 && (predicate == Predicate.Sgt || predicate == Predicate.Sle)) || (at == 1 && (predicate == Predicate.Slt || predicate == Predicate.Sge))
+}
+
+// Finds what `condition ? chosen : otherwise` means.
+fn selectFact(f: &SsaFunction, t: &Turn, id: usize, fact: &mut Fact) {
+  const condition = f.operandsOf(id)[0]
+  const chosen = f.operandsOf(id)[1]
+  const otherwise = f.operandsOf(id)[2]
+  const one = rangeOf(f, t, chosen)
+  const other = rangeOf(f, t, otherwise)
+  fact.range = range(smaller(one.low, other.low), larger(one.high, other.high))
+  const asked = f.producerOf(condition)
+  if (placeIn(f, t, condition) == NONE) { return }
+  var predicate = Predicate.Eq
+  if let Operation.Compare { predicate: found } = f.instructionRef(asked).operation { predicate = found } else { return }
+  var left = f.operandsOf(asked)[0]
+  var right = f.operandsOf(asked)[1]
+  if (!f.kindOf(left).isInteger()) { return }
+  var isLess = false
+  var isSigned = true
+  match predicate {
+    Predicate.Slt | Predicate.Sle => { isLess = true },
+    Predicate.Sgt | Predicate.Sge => {},
+    Predicate.Ult | Predicate.Ule => {
+      isLess = true
+      isSigned = false
+    },
+    Predicate.Ugt | Predicate.Uge => { isSigned = false },
+    _ => { return },
+  }
+  if (!isRead(f, t, left, isSigned) || !isRead(f, t, right, isSigned)) { return }
+  if (f.isBits(left)) {
+    const swapped = left
+    left = right
+    right = swapped
+    isLess = !isLess
+  }
+  // `left < right ? left : right`, or the other way round, and the same with a constant next to it.
+  const takesLeft = isSame(f, t, chosen, left) || isHeldFrom(f, t, chosen, left)
+  const kept = takesLeft ? chosen : otherwise
+  const rest = takesLeft ? otherwise : chosen
+  var isPair = isSame(f, t, kept, left)
+  // What was held to one side already may be asked by the number it was before.
+  const isHeld = !isPair && f.isBits(right) && isHeldFrom(f, t, kept, left)
+  if (isHeld) { isPair = true }
+  var bound = 0i64
+  if (isPair && f.isBits(right)) {
+    const at = numberAs(f, right, isSigned)
+    const isStrict = predicate == Predicate.Slt || predicate == Predicate.Ult || predicate == Predicate.Sgt || predicate == Predicate.Ugt
+    // The numbers on the two sides of the border are `at` and one next to it.
+    const next = isLess == isStrict ? at - 1 : at + 1
+    if (isNumber(f, rest, at)) { bound = at }
+    else if (isNumber(f, rest, next)) { bound = next }
+    else { isPair = false }
+    if (isHeld && !fitsIn(range(bound, bound), rangeOf(f, t, kept))) { isPair = false }
+  } else if (isPair) { isPair = isSame(f, t, rest, right) }
+  if (isPair && fitsSigned(rangeOf(f, t, left), 64)) {
+    const isSmaller = isLess == takesLeft
+    fact.a = left
+    fact.b = right
+    fact.isSigned = isSigned
+    if (!f.isBits(right)) {
+      const x = rangeOf(f, t, left)
+      const y = rangeOf(f, t, right)
+      fact.form = isSmaller ? Form.Least : Form.Most
+      fact.range = isSmaller ? range(smaller(x.low, y.low), smaller(x.high, y.high)) : range(larger(x.low, y.low), larger(x.high, y.high))
+      return
+    }
+    holdFact(f, t, fact, kept, bound, isSmaller)
+    return
+  }
+  // `a < b ? b - a : a - b`, or a difference asked for its sign.
+  var a = none()
+  var b = none()
+  var c = none()
+  var d = none()
+  const positive = isLess ? otherwise : chosen
+  const negative = isLess ? chosen : otherwise
+  if (!isSigned && rangeOf(f, t, left).low < 0) { return }
+  if (!differenceOf(f, t, negative, &mut c, &mut d)) { return }
+  const hasPair = differenceOf(f, t, positive, &mut a, &mut b)
+  if (hasPair && isSame(f, t, a, d) && isSame(f, t, b, c)) {
+    const byPair = isSame(f, t, left, a) && isSame(f, t, right, b)
+    const bySign = isSame(f, t, left, positive) && isRead(f, t, positive, true) && isEdge(f, right, predicate)
+    if (!byPair && !bySign) { return }
+    fact.a = a
+    fact.b = b
+  } else if (f.isBits(c) && numberOf(f, c) == 0 && isSame(f, t, d, positive) && isSame(f, t, left, positive) && isEdge(f, right, predicate)) {
+    if (!hasPair) {
+      a = positive
+      b = c
+    }
+    fact.a = a
+    fact.b = b
+  } else { return }
+  const x = rangeOf(f, t, fact.a)
+  const y = rangeOf(f, t, fact.b)
+  const most = larger(x.high - y.low, y.high - x.low)
+  if (most > (1i64 << 31) - 1) {
+    fact.a = none()
+    fact.b = none()
+    return
+  }
+  fact.form = Form.Apart
+  fact.range = range(0, larger(most, 0))
+  // The distance and not its bits: a type too narrow for a sign reads it as well.
+  fact.isSigned = x.low < 0 || y.low < 0
+}
+
+fn castFact(f: &SsaFunction, t: &Turn, id: usize, operation: Cast, fact: &mut Fact) -> bool {
+  const from = f.operandsOf(id)[0]
+  const kind = f.kindOf(from)
+  const into = f.instructionRef(id).kind
+  if (kind.isVector() || kind.bits > 64 || into.bits > 64) { return false }
+  const held = @cast<u64>(kind.bits)
+  fact.a = from
+  match operation {
+    Cast.Trunc => {
+      if (into.bits < 8) { return false }
+      fact.form = Form.Same
+      fact.range = rangeOf(f, t, from)
+      return true
+    },
+    Cast.ZExt | Cast.SExt => {
+      const isSigned = operation == Cast.SExt
+      fact.range = readAs(f, t, from, isSigned)
+      if (held == 1) {
+        fact.form = isSigned ? Form.Same : Form.Flag
+        fact.range = isSigned ? range(-1, 0) : range(0, 1)
+      } else if (isRead(f, t, from, isSigned)) { fact.form = Form.Same }
+      else {
+        if (held != 8 && held != 16 && held != 32) { return false }
+        fact.form = Form.Cut
+      }
+      fact.isSigned = isSigned
+      return true
+    },
+    Cast.SIToFP | Cast.UIToFP => {
+      if (into.bits != 32 || held == 1) { return false }
+      fact.isSigned = operation == Cast.SIToFP
+      return fitsSigned(readAs(f, t, from, fact.isSigned), 32)
+    },
+    Cast.FPToSI => {
+      fact.range = signedRange(32)
+      return into.bits == 32 && held == 32
+    },
+    Cast.Bitcast => {
+      fact.range = signedRange(32)
+      return into.bits == 32 && held == 32 && !into.isAddress() && !kind.isAddress()
+    },
+    _ => { return false },
+  }
+}
+
+/// Whether every turn finds the same `value`, if nothing it reads is written.
+pub fn isSteady(f: &SsaFunction, t: &Turn, value: u64, depth: usize) -> bool {
+  if (placeIn(f, t, value) == NONE) { return true }
+  const id = f.producerOf(value)
+  if (depth == 0 || id == NONE) { return false }
+  match f.instructionRef(id).operation {
+    Operation.Load { .. } | Operation.Binary { .. } | Operation.Cast { .. } => {},
+    _ => { return false },
+  }
+  const operands = f.operandsOf(id)
+  for (var i = 0usize; i < operands.len; i++) { if (!isSteady(f, t, operands[i], depth - 1)) { return false } }
+  return true
+}
+
+fn binaryFact(f: &SsaFunction, t: &Turn, id: usize, operation: Binary, fact: &mut Fact) -> bool {
+  const kind = f.instructionRef(id).kind
+  const left = f.operandsOf(id)[0]
+  const right = f.operandsOf(id)[1]
+  if (kind.isFloat()) {
+    return kind.bits == 32 && (operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul || operation == Binary.SDiv || operation == Binary.UDiv)
+  }
+  const bits = @cast<u64>(kind.bits)
+  const a = rangeOf(f, t, left)
+  const b = rangeOf(f, t, right)
+  if (bits == 1) {
+    fact.range = range(-1, 0)
+    return operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+  }
+  match operation {
+    Binary.Add => { fact.range = near(range(a.low + b.low, a.high + b.high)) },
+    Binary.Sub => { fact.range = near(range(a.low - b.high, a.high - b.low)) },
+    Binary.Mul => { fact.range = near(product(a, b)) },
+    Binary.And | Binary.Or | Binary.Xor => { fact.range = bitRange(operation, a, b) },
+    Binary.Shl => {
+      const by = shiftAmount(f, right, bits)
+      if (by == ~0u64) { return false }
+      fact.range = by > 32 ? range(-FAR, FAR) : near(product(a, range(1i64 << by, 1i64 << by)))
+    },
+    Binary.LShr | Binary.AShr => {
+      const by = shiftAmount(f, right, bits)
+      const isSigned = operation == Binary.AShr
+      const from = readAs(f, t, left, isSigned)
+      fact.isSigned = isSigned
+      if (by == ~0u64) {
+        // By any amount: towards 0, or towards -1.
+        fact.range = range(smaller(from.low, 0), larger(from.high, -1))
+        return !f.isBits(right) && isSteady(f, t, right, 4) && fitsSigned(from, 32)
+      }
+      fact.range = range(from.low >> by, from.high >> by)
+      if (from.low <= -FAR) { fact.range = range(-FAR, FAR) }
+      if (by != 1 || from.low < 0 || !isRead(f, t, left, isSigned)) { return true }
+      // The rounded mean.
+      var sides: [2]u64 = {}
+      var count = 0usize
+      var sum = 0i64
+      if (!addends(f, t, left, 3, sides[..], &mut count, &mut sum) || count != 2 || sum != 1) { return true }
+      const x = rangeOf(f, t, sides[0])
+      const y = rangeOf(f, t, sides[1])
+      if (!fitsUnsigned(x, 16) || !fitsUnsigned(y, 16)) { return true }
+      fact.form = Form.Mean
+      fact.a = sides[0]
+      fact.b = sides[1]
+    },
+    _ => { return false },
+  }
+  return true
+}
+
+fn compareFact(f: &SsaFunction, t: &Turn, id: usize, predicate: Predicate, fact: &mut Fact) -> bool {
+  const left = f.operandsOf(id)[0]
+  const right = f.operandsOf(id)[1]
+  const kind = f.kindOf(left)
+  fact.range = range(-1, 0)
+  if (kind.isFloat()) {
+    fact.works = 32
+    return kind.bits == 32 && !kind.isVector() && (predicate == Predicate.Oeq || predicate == Predicate.Une || predicate == Predicate.Olt || predicate == Predicate.Ole
+      || predicate == Predicate.Ogt || predicate == Predicate.Oge || predicate == Predicate.Ultf || predicate == Predicate.Ulef
+      || predicate == Predicate.Ugtf || predicate == Predicate.Ugef)
+  }
+  if (!kind.isInteger() || kind.isVector() || kind.bits < 8) { return false }
+  var isSigned = predicate == Predicate.Slt || predicate == Predicate.Sle || predicate == Predicate.Sgt || predicate == Predicate.Sge
+  if (predicate == Predicate.Eq || predicate == Predicate.Ne) { isSigned = isRead(f, t, left, true) && isRead(f, t, right, true) }
+  const a = readAs(f, t, left, isSigned)
+  const b = readAs(f, t, right, isSigned)
+  const both = range(smaller(a.low, b.low), larger(a.high, b.high))
+  const width = signedBits(both)
+  fact.isSigned = true
+  fact.works = width
+  // Without room for a sign they are compared without one.
+  if (both.low >= 0 && laneOf(both) < width) {
+    fact.isSigned = false
+    fact.works = laneOf(both)
+  }
+  return fact.works <= 32
+}
+
+// Finds what instruction `id` gives. False when vectors have nothing for it.
+fn factOf(f: &SsaFunction, t: &Turn, id: usize, fact: &mut Fact) -> bool {
+  const inst = f.instructionRef(id)
+  if (inst.kind.isVector() || f.isStrictFloatOp(id)) { return false }
+  fact.form = Form.Plain
+  const bits = @cast<u64>(inst.kind.bits)
+  match inst.operation {
+    Operation.Load { .. } => {
+      const hasSign = fact.extension == 0 ? bits > 8 : fact.extension == 2
+      fact.range = hasSign ? signedRange(bits) : unsignedRange(bits)
+      return inst.kind.isFloat() ? bits == 32 : inst.kind.isInteger() && (bits == 8 || bits == 16 || bits == 32)
+    },
+    Operation.Cast { operation } => { return castFact(f, t, id, operation, fact) },
+    Operation.Binary { operation } => { return binaryFact(f, t, id, operation, fact) },
+    Operation.Compare { predicate } => { return compareFact(f, t, id, predicate, fact) },
+    Operation.Select => {
+      if (inst.kind.isFloat()) { return bits == 32 }
+      if (!inst.kind.isInteger() || bits < 8) { return false }
+      selectFact(f, t, id, fact)
+      return true
+    },
+    Operation.Extreme { which } => {
+      if (inst.kind.isFloat()) { return bits == 32 }
+      if (!inst.kind.isInteger() || bits < 8 || bits > 32) { return false }
+      const a = f.operandsOf(id)[0]
+      const b = f.operandsOf(id)[1]
+      const isSigned = which == Extreme.SignedMinimum || which == Extreme.SignedMaximum
+      const isSmaller = which == Extreme.SignedMinimum || which == Extreme.UnsignedMinimum
+      const x = readAs(f, t, a, isSigned)
+      const y = readAs(f, t, b, isSigned)
+      fact.isSigned = isSigned
+      fact.range = isSmaller ? range(smaller(x.low, y.low), smaller(x.high, y.high)) : range(larger(x.low, y.low), larger(x.high, y.high))
+      if (!isRead(f, t, a, isSigned) || !isRead(f, t, b, isSigned)) { return bits != 32 || isSigned }
+      if (f.isBits(b)) { holdFact(f, t, fact, a, y.low, isSmaller) }
+      else if (f.isBits(a)) { holdFact(f, t, fact, b, x.low, isSmaller) }
+      else {
+        fact.form = isSmaller ? Form.Least : Form.Most
+        fact.a = a
+        fact.b = b
+      }
+      return true
+    },
+    Operation.Saturate { isSigned, .. } => {
+      fact.isSigned = isSigned
+      fact.range = isSigned ? signedRange(bits) : unsignedRange(bits)
+      return inst.kind.isInteger() && (bits == 8 || bits == 16)
+    },
+    Operation.Negate | Operation.SquareRoot => { return bits == 32 },
+    _ => { return false },
+  }
+}
+
+// Somebody looks at `bits` of `value`. More than its number has are one extension away.
+fn need(f: &SsaFunction, t: &mut Turn, value: u64, bits: u64) {
+  const at = placeIn(f, t, value)
+  if (at == NONE) { return }
+  var fact = &mut t.facts.asMutSlice()[at]
+  var lane = laneFor(bits)
+  const most = f.kindOf(value).isFloat() ? 32u64 : laneOf(fact.range)
+  if (lane > most) { lane = most }
+  if (lane > fact.lane) { fact.lane = lane }
+}
+
+// The lane for all of `value` as its type reads it.
+fn needAll(f: &SsaFunction, t: &mut Turn, value: u64, isSigned: bool) {
+  const bits = isRead(f, t, value, isSigned) ? laneOf(rangeOf(f, t, value)) : @cast<u64>(f.kindOf(value).bits)
+  need(f, t, value, bits)
+}
+
+/// Bounds within which 16-bit arithmetic that stops at its ends agrees with `value`; what is past
+/// them stays past them. Nothing when it has to be calculated in wider lanes.
+pub fn softRange(f: &SsaFunction, t: &Turn, value: u64, depth: usize) -> Option<Range> {
+  if (fitsSigned(rangeOf(f, t, value), 16)) { return .Some(range(-FAR, FAR)) }
+  const root = rootOf(f, t, value)
+  const at = placeIn(f, t, root)
+  if (at == NONE || depth == 0 || t.facts.asSlice()[at].form != Form.Plain || !isRead(f, t, root, true)) { return .None }
+  const whole = signedRange(16)
+  if let .Some(operation) = binaryOf(f, t, root) {
+    const id = t.ids.asSlice()[at]
+    const left = f.operandsOf(id)[0]
+    const right = f.operandsOf(id)[1]
+    if (operation == Binary.AShr) {
+      if (!f.isBits(right)) { return .None }
+      if let .Some(inner) = softRange(f, t, left, depth - 1) {
+        const by = f.constantOf(right).low
+        return .Some(range(inner.low >> by, inner.high >> by))
+      }
+      return .None
+    }
+    if (operation != Binary.Add && operation != Binary.Sub) { return .None }
+    var moved = rangeOf(f, t, right)
+    var other = left
+    if (!fitsSigned(moved, 16)) {
+      if (operation == Binary.Sub) { return .None }
+      moved = rangeOf(f, t, left)
+      other = right
+      if (!fitsSigned(moved, 16)) { return .None }
+    }
+    if (operation == Binary.Sub) { moved = range(-moved.high, -moved.low) }
+    if let .Some(inner) = softRange(f, t, other, depth - 1) {
+      return .Some(range(larger(inner.low + moved.high, whole.low), smaller(inner.high + moved.low, whole.high)))
+    }
+  }
+  return .None
+}
+
+fn needSoft(f: &SsaFunction, t: &mut Turn, value: u64) {
+  if (fitsSigned(rangeOf(f, t, value), 16)) {
+    need(f, t, value, 16)
+    return
+  }
+  const id = f.producerOf(rootOf(f, t, value))
+  const isShift = isBinary(f, t, f.instructionRef(id).result, Binary.AShr)
+  const left = f.operandsOf(id)[0]
+  const right = f.operandsOf(id)[1]
+  needSoft(f, t, left)
+  if (!isShift) { needSoft(f, t, right) }
+}
+
+/// Whether a number held between two bounds comes from 16-bit arithmetic that stops at its ends.
+fn isSoft(f: &SsaFunction, t: &Turn, fact: Fact) -> bool {
+  if (fitsUnsigned(rangeOf(f, t, fact.a), 16)) { return false }
+  if (fitsSigned(rangeOf(f, t, fact.a), 16)) { return true }
+  if let .Some(sure) = softRange(f, t, fact.a, 6) { return fact.low >= sure.low && fact.high <= sure.high }
+  return false
+}
+
+fn isFactor(f: &SsaFunction, t: &Turn, value: u64) -> bool { return fitsSigned(rangeOf(f, t, value), 16) }
+
+// Whether `value` is a product of two numbers of 16 bits that takes 32.
+fn isProduct(f: &SsaFunction, t: &Turn, value: u64) -> bool {
+  const root = rootOf(f, t, value)
+  if (!isBinary(f, t, root, Binary.Mul)) { return false }
+  const id = f.producerOf(root)
+  return isFactor(f, t, f.operandsOf(id)[0]) && isFactor(f, t, f.operandsOf(id)[1])
+}
+
+/// Adds the numbers the sum `value` consists of to `terms`, products taken apart. A part that others
+/// use as well, or that takes 16 bits, stays whole.
+pub fn termsOf(f: &SsaFunction, t: &Turn, value: u64, isLess: bool, depth: usize, terms: &mut Vec<Term>) -> Result<bool, AllocError> {
+  if (terms.len() >= 16) { return .Ok(false) }
+  const root = f.isBits(value) ? value : rootOf(f, t, value)
+  const at = placeIn(f, t, root)
+  if (at != NONE && !fitsSigned(rangeOf(f, t, root), 16) && (t.facts.asSlice()[at].uses == 1 || depth == 8) && depth > 0) {
+    const id = t.ids.asSlice()[at]
+    const isSum = isBinary(f, t, root, Binary.Add)
+    if (isSum || isBinary(f, t, root, Binary.Sub)) {
+      if (!(try termsOf(f, t, f.operandsOf(id)[0], isLess, depth - 1, terms))) { return .Ok(false) }
+      return termsOf(f, t, f.operandsOf(id)[1], isSum ? isLess : !isLess, depth - 1, terms)
+    }
+    if (isProduct(f, t, root)) {
+      try terms.push(Term { .a = f.operandsOf(id)[0], .b = f.operandsOf(id)[1], .isLess = isLess })
+      return .Ok(true)
+    }
+  }
+  try terms.push(Term { .a = value, .b = none(), .isLess = isLess })
+  return .Ok(true)
+}
+
+/// Whether `term` goes into the instruction that adds two products.
+pub fn joins(f: &SsaFunction, t: &Turn, term: Term) -> bool { return term.b != none() || isFactor(f, t, term.a) }
+
+fn isDot(f: &SsaFunction, t: &Turn, value: u64) -> Result<bool, AllocError> {
+  var terms = Vec<Term>.new(f.allocator())
+  if (!(try termsOf(f, t, value, false, 8, &mut terms))) { return .Ok(false) }
+  var products = 0usize
+  var others = 0usize
+  for (var i = 0usize; i < terms.len(); i++) {
+    if (terms.asSlice()[i].b != none()) { products++ } else if (joins(f, t, terms.asSlice()[i])) { others++ }
+  }
+  return .Ok(products > 0 && products + others > 1)
+}
+
+// Hands on what is looked at from instruction `at` to its operands. False when no lane does.
+fn look(f: &SsaFunction, t: &mut Turn, at: usize) -> Result<bool, AllocError> {
+  const id = t.ids.asSlice()[at]
+  const inst = f.instructionRef(id)
+  var fact = t.facts.asSlice()[at]
+  if (fact.lane == 0) { return .Ok(true) }
+  if (fact.lane > 32) { return .Ok(false) }
+  var works = fact.lane
+  match fact.form {
+    Form.Same => { need(f, t, fact.a, works) },
+    Form.Cut => { need(f, t, fact.a, @cast<u64>(f.kindOf(fact.a).bits)) },
+    Form.Flag => { need(f, t, fact.a, 8) },
+    Form.Least | Form.Most => {
+      const a = rangeOf(f, t, fact.a)
+      const b = rangeOf(f, t, fact.b)
+      const both = range(smaller(a.low, b.low), larger(a.high, b.high))
+      fact.isSigned = !fitsUnsigned(both, 8)
+      works = fact.isSigned ? signedBits(both) : 8
+      if (works > 16 && fitsUnsigned(both, 16)) {
+        works = 16
+        fact.isSigned = false
+      }
+      if (works > 32) { return .Ok(false) }
+      need(f, t, fact.a, works)
+      need(f, t, fact.b, works)
+    },
+    Form.Held => {
+      if (isSoft(f, t, fact)) {
+        works = 16
+        needSoft(f, t, fact.a)
+      } else {
+        const a = rangeOf(f, t, fact.a)
+        works = fitsUnsigned(a, 16) ? 16u64 : 32u64
+        if (!fitsSigned(a, 32)) { return .Ok(false) }
+        need(f, t, fact.a, works)
+      }
+      if (fitsUnsigned(rangeOf(f, t, fact.a), 8)) { works = 8 }
+    },
+    Form.Mean | Form.Apart => {
+      const a = rangeOf(f, t, fact.a)
+      const b = rangeOf(f, t, fact.b)
+      const both = range(smaller(a.low, b.low), larger(a.high, b.high))
+      works = laneOf(both)
+      if (both.low < 0) {
+        works = signedBits(both)
+        if (works == 8) { works = 16 }
+      }
+      if (works > 32) { return .Ok(false) }
+      need(f, t, fact.a, works)
+      need(f, t, fact.b, works)
+    },
+    _ => {
+      const operands = f.operandsOf(id)
+      match inst.operation {
+        Operation.Load { .. } => { fact.lane = @cast<u64>(inst.kind.bits) },
+        Operation.Cast { operation } => {
+          works = 32
+          if (operation == Cast.SIToFP || operation == Cast.UIToFP) { needAll(f, t, operands[0], fact.isSigned) }
+          else { need(f, t, operands[0], 32) }
+        },
+        Operation.Compare { .. } => {
+          works = fact.works
+          fact.lane = works
+          need(f, t, operands[0], works)
+          need(f, t, operands[1], works)
+        },
+        Operation.Select => {
+          need(f, t, operands[0], 8)
+          need(f, t, operands[1], works)
+          need(f, t, operands[2], works)
+        },
+        Operation.Binary { operation } => {
+          if (inst.kind.isFloat()) {
+            need(f, t, operands[0], 32)
+            need(f, t, operands[1], 32)
+          } else if (inst.kind.bits == 1) {
+            // As wide as the masks it is made of.
+            works = 8
+            for (var k = 0usize; k < 2; k++) {
+              const from = placeIn(f, t, operands[k])
+              if (from != NONE && t.facts.asSlice()[from].works > works) { works = t.facts.asSlice()[from].works }
+            }
+            fact.lane = works
+            need(f, t, operands[0], 8)
+            need(f, t, operands[1], 8)
+          } else if ((operation == Binary.LShr || operation == Binary.AShr) && !f.isBits(operands[1])) {
+            const from = readAs(f, t, operands[0], fact.isSigned)
+            var all = isRead(f, t, operands[0], fact.isSigned) ? laneOf(from) : @cast<u64>(f.kindOf(operands[0]).bits)
+            // With room for a sign, copies of it are right for every amount.
+            if (all < 16) { all = 16 }
+            if (all == 16 && !fitsSigned(from, 16)) { all = 32 }
+            if (all > 32) { return .Ok(false) }
+            need(f, t, operands[0], all)
+            works = all
+          } else if (operation == Binary.LShr || operation == Binary.AShr) {
+            const by = f.constantOf(operands[1]).low
+            const isExact = isRead(f, t, operands[0], fact.isSigned)
+            var all = isExact ? laneOf(rangeOf(f, t, operands[0])) : @cast<u64>(f.kindOf(operands[0]).bits)
+            const some = laneFor(fact.lane + by)
+            // A lane that shows the bits asked for does, whatever is above them.
+            fact.low = some < all ? 1i64 : 0i64
+            if (some < all) { all = some }
+            if (all > 32) { return .Ok(false) }
+            need(f, t, operands[0], all)
+            works = all < 16 ? 16u64 : all
+          } else if (operation == Binary.Shl) {
+            if (works < 16) { works = 16 }
+            need(f, t, operands[0], works)
+          } else if (operation == Binary.Mul) {
+            if (works < 16) { works = 16 }
+            if (works == 32 && isProduct(f, t, inst.result)) {
+              fact.form = Form.Product
+              fact.a = operands[0]
+              fact.b = operands[1]
+            }
+            need(f, t, operands[0], works)
+            need(f, t, operands[1], works)
+          } else {
+            if (works == 32 && (operation == Binary.Add || operation == Binary.Sub) && try isDot(f, t, inst.result)) {
+              fact.form = Form.Dot
+              var terms = Vec<Term>.new(f.allocator())
+              _ = try termsOf(f, t, inst.result, false, 8, &mut terms)
+              for (var i = 0usize; i < terms.len(); i++) {
+                need(f, t, terms.asSlice()[i].a, 32)
+                need(f, t, terms.asSlice()[i].b, 32)
+              }
+            } else {
+              need(f, t, operands[0], works)
+              need(f, t, operands[1], works)
+            }
+          }
+        },
+        Operation.Extreme { .. } | Operation.Saturate { .. } => {
+          works = @cast<u64>(inst.kind.bits)
+          need(f, t, operands[0], works)
+          need(f, t, operands[1], works)
+        },
+        _ => {
+          for (var k = 0usize; k < operands.len; k++) { need(f, t, operands[k], 32) }
+        },
+      }
+    },
+  }
+  fact.works = works
+  t.facts.asMutSlice()[at] = fact
+  return .Ok(true)
+}
+
+/// Somebody outside of the calculation looks at `bits` of `value`, or at all of its number.
+pub fn show(f: &SsaFunction, t: &mut Turn, value: u64, bits: u64) { need(f, t, value, bits) }
+
+/// Finds a fact for each instruction. The loop's stores and sums must have been `show`n between
+/// this and `spread`. False when vectors have nothing for one of them, but for what only the counter and
+/// addresses take, which `isAside` tells.
+pub fn take(f: &SsaFunction, t: &mut Turn, isAside: &[bool]) -> Result<bool, AllocError> {
+  const count = t.ids.len()
+  for (var i = 0usize; i < count; i++) { try t.facts.push(unknownFact()) }
+  for (var i = 0usize; i < count; i++) {
+    const id = t.ids.asSlice()[i]
+    if (isAside[i]) { continue }
+    const operands = f.operandsOf(id)
+    var extension = 0u8
+    if let Operation.Cast { operation } = f.instructionRef(id).operation {
+      extension = operation == Cast.ZExt ? 1u8 : operation == Cast.SExt ? 2u8 : 0u8
+    }
+    for (var k = 0usize; k < operands.len; k++) {
+      const from = placeIn(f, t, operands[k])
+      if (from == NONE) { continue }
+      t.facts.asMutSlice()[from].uses += 1
+      const has = t.facts.asSlice()[from].extension
+      if (extension != 0 && has != 1) { t.facts.asMutSlice()[from].extension = extension }
+    }
+  }
+  for (var i = 0usize; i < count; i++) {
+    const id = t.ids.asSlice()[i]
+    if (isAside[i]) { continue }
+    if let Operation.Store { .. } = f.instructionRef(id).operation { continue }
+    const operands = f.operandsOf(id)
+    var isLoad = false
+    if let Operation.Load { .. } = f.instructionRef(id).operation { isLoad = true }
+    for (var k = 0usize; k < operands.len && !isLoad; k++) { if (operands[k] == t.counter) { return .Ok(false) } }
+    var fact = t.facts.asSlice()[i]
+    if (!factOf(f, t, id, &mut fact)) { return .Ok(false) }
+    t.facts.asMutSlice()[i] = fact
+  }
+  return .Ok(true)
+}
+
+/// Finds the lanes, from the last instruction to the first.
+pub fn spread(f: &SsaFunction, t: &mut Turn) -> Result<bool, AllocError> {
+  for (var i = t.ids.len(); i > 0; i--) { if (!(try look(f, t, i - 1))) { return .Ok(false) } }
+  return .Ok(true)
+}
