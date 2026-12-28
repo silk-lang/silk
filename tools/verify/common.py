@@ -60,5 +60,7 @@ def z3():
     try:
         import z3 as package
     except ImportError:
+        if {'-h', '--help'} & set(sys.argv):
+            return None
         sys.exit('This tool needs Z3: python3 -m pip install z3-solver')
     return package

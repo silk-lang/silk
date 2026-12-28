@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Ask a compiler about the programs that were written to break the borrow checker, and compare with the last answers.
 
-    tools/verify/corpus.py path/to/silk             the 3,300 programs that were also run, about a minute
-    tools/verify/corpus.py path/to/silk --all       all 15,868, about two minutes
+    tools/verify/corpus.py path/to/silk             the 3,600 programs that were also run, about a minute
+    tools/verify/corpus.py path/to/silk --all       all 16,561, about two minutes
     tools/verify/corpus.py path/to/silk --unpack DIR    only write the programs to DIR
     tools/verify/corpus.py path/to/silk --all --write   store the new answers in corpus.tar.xz
 
@@ -50,6 +50,13 @@ def ask(row):
     return ' '.join(codes) if codes else 'ok' if r.code == 0 else 'CRASH'
 
 
+def plain(entry):
+    """The same programs make the same archive, whoever packs them."""
+    entry.uid = entry.gid = entry.mtime = 0
+    entry.uname = entry.gname = ''
+    return entry
+
+
 with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
     answers = list(pool.map(ask, rows))
 
@@ -69,6 +76,7 @@ print(f"{len(rows)} programs: {count['changed']} changed, {count['BUG']} leaks a
 if args.write:
     with open(table_path, 'w') as out:
         out.writelines('\t'.join(row) + '\n' for row in table)
-    with tarfile.open(ARCHIVE, 'w:xz') as archive:
-        archive.add(folder, 'corpus', filter=lambda i: i.replace(uid=0, gid=0, uname='', gname='', mtime=0))
+    with tarfile.open(ARCHIVE + '.new', 'w:xz') as archive:
+        archive.add(folder, 'corpus', filter=plain)
+    os.replace(ARCHIVE + '.new', ARCHIVE)
 raise SystemExit(count['BUG'] > 0)
