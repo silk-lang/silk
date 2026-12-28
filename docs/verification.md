@@ -179,7 +179,7 @@ read.silk:4:21: error: this index is out of bounds
 
 A `requires` that no input satisfies would make every `ensures` true. That is reported as `unknown`, and so is a function that never returns.
 
-**A `partial` contract says nothing about a call that does not end**, yet it exits with 0. Read the notes. A recursive function is `partial` at best, because `decreases` is for loops only.
+**A `partial` contract says nothing about a call that does not end**, yet it exits with 0. Read the notes: they name each loop without `decreases`. A recursive function is `partial` at best, because `decreases` is for loops only.
 
 ## What a proof takes for granted
 
