@@ -22,3 +22,24 @@ done
 
 "$1" --stdlib "$copy/stdlib" --root "$copy/src" --no-cache \
   --backend=direct -O0 -o "$2" "$copy/src/main.silk"
+
+# Build the package supervisor with the new compiler, never the seed.
+# Keep TLS in the companion, outside the compiler and its isolated builds.
+out=$2
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)
+    lib=/usr/lib/x86_64-linux-gnu
+    if [ -f "$lib/libcrypto.a" ]; then
+      set -- "$lib/libcrypto.a"
+      for codec in z zstd; do
+        if [ -f "$lib/lib$codec.a" ]; then set -- "$@" "$lib/lib$codec.a"; fi
+      done
+    else
+      set -- -lcrypto
+    fi ;;
+  Darwin-arm64)
+    set -- "${SILK_OPENSSL_LIB:-/opt/homebrew/opt/openssl@3/lib}/libcrypto.a" -lz ;;
+  *) set -- -lcrypto ;;
+esac
+"$out" --stdlib stdlib --root compiler/src --no-cache --backend=direct -O2 \
+  -o "$out-pkg" compiler/src/pkg/main.silk "$@"

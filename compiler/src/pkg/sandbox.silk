@@ -1,0 +1,322 @@
+// Silk package tasks in disposable Linux namespaces. Unsupported kernels,
+// missing grants and any setup error stop the run before executing user code.
+import pkg.grant_files as grants { cstr }
+import pkg.jail as jail { Mount }
+import pkg.permissions
+import pkg.util as u
+import std.collections { ByteBuf, Vec }
+import std.env
+import std.fs
+import std.io
+import std.json { JsonDoc }
+import std.mem.allocator { AllocRef }
+import std.os.fs as os
+import std.text
+import std.text.utf8
+
+const MIB: usize = 1048576
+
+pub struct Build {
+  pub binary: str,
+  pub digest: str,
+  pub inferred: str,
+  pub build: str,
+}
+
+struct Output {
+  code: i32,
+  out: str,
+  err: str,
+}
+
+fn fail(message: str) -> i32 {
+  io.eprint("silk: ")
+  io.eprintln(message)
+  return 2
+}
+
+fn mount(a: AllocRef, from: str, to: str, writable: bool, file: bool) -> Mount {
+  return { cstr(a, from), cstr(a, to), writable, file }
+}
+
+fn add(a: AllocRef, list: &mut Vec<*const u8>, s: str) -> bool {
+  var value = cstr(a, s)
+  if (value == nullptr) return false
+  return match list.push(value) { .Ok(_) => true, .Err(_) => false }
+}
+
+// Do not forward control bytes, terminal escapes, bidi overrides or workflow
+// directives from the guest. Preserve lines and non-ASCII source diagnostics.
+fn clean(a: AllocRef, raw: str) -> str<'static> {
+  var actions = match env.get(a, "GITHUB_ACTIONS") { .Ok(v) => match v { .Some(_) => true, .None => false }, .Err(_) => true }
+  var b = ByteBuf.new(a)
+  var pos: usize = 0
+  while (pos < raw.len) {
+    var s = utf8.decodeLossy(raw, pos)
+    var c = s.cp
+    if (actions && ((c == ':' && pos > 0 && raw[pos - 1] == ':') ||
+      (c == '[' && pos >= 2 && raw[pos - 1] == '#' && raw[pos - 2] == '#'))) u.put(&mut b, " ")
+    if ((c < 32 && c != '\n' && c != '\t') || (c >= 127 && c <= 159) ||
+      (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) c = '?'
+    if let .Err(_) = utf8.append(&mut b, c) { return "" }
+    pos = s.nextPos
+  }
+  return u.keep(a, b.asStr())
+}
+
+fn capture(a: AllocRef, path: str, maximum: usize) -> Result<str<'static>, bool> {
+  var meta = match fs.lstat(a, path) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+  if (!meta.isFile || meta.size > maximum) {
+    _ = fail("sandbox output limit exceeded")
+    return .Err(false)
+  }
+  return .Ok(clean(a, u.read(a, path)))
+}
+
+fn stream(a: AllocRef, path: str) -> i32 {
+  return unsafe {
+    os.open(cstr(a, path), os.O_CLOEXEC | os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600u32)
+  }
+}
+
+fn command(a: AllocRef, tmp: str, work: str, build: bool, mounts: &[Mount],
+  prefix: &[str], args: &[str], vars: &[str], max: usize) -> Result<Output, bool> {
+  var folder = u.temp(a, tmp)
+  if (folder.len == 0 || prefix.len == 0) return .Err(false)
+  var argv = Vec<*const u8>.new(a)
+  var envp = Vec<*const u8>.new(a)
+  for (var i: usize = 0; i < prefix.len; i++) if (!add(a, &mut argv, prefix[i])) return .Err(false)
+  for (var i: usize = 0; i < args.len; i++) if (!add(a, &mut argv, args[i])) return .Err(false)
+  if (!add(a, &mut envp, "HOME=/tmp") || !add(a, &mut envp, "TMPDIR=/tmp")) return .Err(false)
+  for (var i: usize = 0; i < vars.len; i++) if (!add(a, &mut envp, vars[i])) return .Err(false)
+  if let .Err(_) = argv.push(nullptr) { return .Err(false) }
+  if let .Err(_) = envp.push(nullptr) { return .Err(false) }
+  var stdout = u.join(a, folder, "stdout")
+  var stderr = u.join(a, folder, "stderr")
+  var call: jail.Invocation = {
+    .root = cstr(a, folder), .cwd = cstr(a, work),
+    .argv = argv.asMutSlice().ptr, .envp = envp.asMutSlice().ptr,
+    .mounts = mounts, .out = stream(a, stdout), .err = stream(a, stderr), .build = build,
+  }
+  var code = unsafe { jail.run(&call) }
+  if (call.out >= 0) _ = unsafe { os.close(call.out) }
+  if (call.err >= 0) _ = unsafe { os.close(call.err) }
+  if (code < 0 || code == 126) {
+    _ = fail("sandbox setup or execution failed. Requires Linux x86-64 with user namespaces and seccomp")
+    return .Err(false)
+  }
+  var out = try capture(a, stdout, max)
+  var err = try capture(a, stderr, max)
+  return .Ok({ code, out, err })
+}
+
+fn compile(a: AllocRef, exe: str, lib: str, project: str, tmp: str, store: str, key: str) -> Result<Build, bool> {
+  var cache = u.join(a, store, "host")
+  var receipt = u.join(a, store, "digest")
+  var data: str = ""
+  var inferred: str = ""
+  var digest: str = ""
+  if (fs.exists(a, cache) && fs.exists(a, receipt)) {
+    var meta = u.read(a, receipt)
+    data = u.read(a, cache)
+    digest = u.sha(a, data)
+    if (data.len == 0 || digest != u.field(a, meta, "digest")) {
+      _ = fail("cached task executable changed")
+      return .Err(false)
+    }
+    inferred = u.field(a, meta, "inferred")
+  } else {
+    var scratch = u.temp(a, tmp)
+    if (scratch.len == 0) return .Err(false)
+    var mounts: [4]Mount = {
+      mount(a, exe, "bin/silk", false, true), mount(a, lib, "stdlib", false, false),
+      mount(a, project, "project", false, false), mount(a, scratch, "scratch", true, false),
+    }
+    var cmd: [14]str = {
+      "/bin/silk", "--stdlib", "/stdlib", "--root", "/project", "--no-cache", "-j", "1",
+      "--dump=task-host", "--backend=direct", "-O0", "-o", "/scratch/task", "tasks.silk",
+    }
+    var none: &[str] = {}
+    var result = try command(a, tmp, "/project", true, mounts[..], cmd[..], none, none, 8 * MIB)
+    if (result.code != 0) {
+      _ = fail("isolated compilation failed")
+      io.eprint(result.err)
+      io.eprint(result.out)
+      return .Err(false)
+    }
+    var marker: str = "\n--- silk permissions ---\n"
+    var begin = match text.findStr(result.err, marker, 0) {
+      .Some(v) => v + marker.len, .None => {
+        _ = fail("missing task host evidence")
+        return .Err(false)
+      },
+    }
+    var end = match text.findStr(result.err, "--- end permissions ---\n", begin) {
+      .Some(v) => v, .None => {
+        _ = fail("incomplete task host evidence")
+        return .Err(false)
+      },
+    }
+    var evidence = try permissions.taskHost(a, result.err[begin..end])
+    inferred = u.keep(a, evidence.asStr())
+    if (u.fingerprint(a, scratch).len != 64) return .Err(false)
+    data = u.read(a, u.join(a, scratch, "task"))
+    if (data.len == 0) return .Err(false)
+    digest = u.sha(a, data)
+    var fields: [5]str = { "{\"digest\":", u.quote(a, digest), ",\"inferred\":", inferred, "}" }
+    if (!u.atomic(a, cache, data) || !u.atomic(a, receipt, u.cat(a, fields[..]))) return .Err(false)
+  }
+  var host = u.join(a, tmp, "host")
+  if (inferred.len == 0 || inferred[0] != '[' || !u.atomic(a, host, data)) return .Err(false)
+  if let .Err(_) = fs.chmod(a, host, 0o500) { return .Err(false) }
+  return .Ok({ host, digest, inferred, u.keep(a, key) })
+}
+
+// The identity includes the compiler, its permission analyzer, the entire
+// immutable source revision, member selection, profile and standard library.
+pub fn compileTask(a: AllocRef, exe: str, home: str, project: str, identity: str, tmp: str) -> Result<Build, bool> {
+  var lib = u.stdlib(a, exe)
+  if (lib.len == 0 || tmp.len == 0) {
+    _ = fail("install the matching standard library beside the compiler")
+    return .Err(false)
+  }
+  var tree = u.fingerprint(a, lib)
+  if (tree.len != 64) return .Err(false)
+  var analyzer = match env.currentExe(a) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+  var fields: [9]str = {
+    "[3,", identity, ",", u.quote(a, u.sha(a, u.read(a, exe))), ",",
+    u.quote(a, u.sha(a, u.read(a, analyzer.asStr()))), ",", u.quote(a, tree), "]",
+  }
+  var key = u.sha(a, u.cat(a, fields[..]))
+  var store = u.join(a, u.join(a, home, "task-hosts"), key)
+  var lock = u.lock(a, u.join(a, store, "lock"))
+  if (lock < 0) return .Err(false)
+  var result = compile(a, exe, lib, project, tmp, store, key)
+  u.unlock(lock)
+  return result
+}
+
+fn show(result: &Output) -> i32 {
+  io.print(result.out)
+  io.eprint(result.err)
+  return result.code
+}
+
+fn copyAndRun(a: AllocRef, exe: str, name: str, args: &[str], tmp: str) -> i32 {
+  var project = u.join(a, tmp, "project")
+  var lib = u.stdlib(a, exe)
+  if (lib.len == 0) return fail("install the matching standard library beside the compiler")
+  if (!grants.project(a, project)) return fail("cannot copy local sources for isolated build")
+  io.eprintln("Isolated project copy. Build products and changes will be discarded.")
+  var mounts: [3]Mount = {
+    mount(a, exe, "bin/silk", false, true), mount(a, lib, "stdlib", false, false),
+    mount(a, project, "project", true, false)
+  }
+  var cmd: [7]str = { "/bin/silk", u.keep(a, name), "--stdlib", "/stdlib", "-j", "1", "--offline" }
+  var none: &[str] = {}
+  var result = match command(a, tmp, "/project", true, mounts[..], cmd[..], args, none, MIB) {
+    .Ok(v) => v, .Err(_) => { return 2 },
+  }
+  return show(&result)
+}
+
+pub fn local(a: AllocRef, exe: str, name: str, args: &[str]) -> i32 {
+  if ((name != "build" && name != "run" && name != "task" && name != "test" && name != "plan") ||
+    args.len == 0 || args[0] != "--sandbox") return fail("expected --sandbox immediately after build, run, task, test or plan")
+  var tmp = u.temp(a, "/tmp")
+  if (tmp.len == 0) return fail("cannot allocate isolated build directory")
+  var code = copyAndRun(a, exe, name, args[1..], tmp)
+  u.cleanup(a, tmp)
+  return code
+}
+
+// 'granted' is the checked subset selected by the caller. Staged files and
+// envp are assembled from that decision, never from the author's declaration.
+pub fn runTask(a: AllocRef, exe: str, root: str, project: str, subject: str, granted: str,
+  args: &[str], tmp: str, binary: str, confirm: bool) -> i32 {
+  if (tmp.len == 0) return fail("missing scratch directory")
+  var inputs = u.temp(a, tmp)
+  var output = u.temp(a, tmp)
+  var protocol = u.temp(a, tmp)
+  if (inputs == "" || output == "" || protocol == "") return fail("cannot create private task directories")
+  var budget: grants.Budget = { 10000, 64 * MIB }
+  var vars = Vec<str>.new(a)
+  var dest: str = ""
+  var doc = match JsonDoc.parse(a, granted) { .Ok(v) => v, .Err(_) => { return fail("invalid grants") } }
+  var keys = doc.entries(doc.root())
+  while let .Some(field) = keys.next() {
+    if (doc.kind(field.val) != .Array) return fail("invalid grant list")
+    var list = doc.entries(field.val)
+    while let .Some(item) = list.next() {
+      var name = match doc.asStr(item.val) { .Some(v) => v, .None => { return fail("invalid grant") } }
+      if (field.key == "read") {
+        if (!grants.stage(a, inputs, name, &mut budget)) return fail("cannot stage approved input")
+      } else if (field.key == "env") {
+        var value = match env.get(a, name) { .Ok(v) => v, .Err(_) => { return fail("cannot read approved variable") } }
+        if let .Some(v) = value {
+          var parts: [3]str = { name, "=", v.asStr() }
+          if let .Err(_) = vars.push(u.cat(a, parts[..])) { return 2 }
+        }
+      } else if (field.key == "create" && dest == "") {
+        dest = u.keep(a, name)
+      } else return fail("unexpected grant")
+    }
+  }
+  var mode = u.field(a, subject, "mode")
+  var task = u.field(a, subject, "task")
+  var build = mode == "build"
+  var mounts: [5]Mount = {}
+  var count: usize = 0
+  mounts[count++] = mount(a, inputs, "work", false, false)
+  if (dest != "") mounts[count++] = mount(a, output, "out", true, false)
+  var prefix: [10]str = {}
+  var n: usize = 0
+  var cwd: str = "/project"
+  if (build) {
+    var lib = u.stdlib(a, exe)
+    if (lib == "") return fail("install the matching standard library beside the compiler")
+    var copy = u.writable(a, root, u.field(a, subject, "sha256"), tmp)
+    if (copy == "") return fail("source changed before execution")
+    mounts[count++] = mount(a, exe, "bin/silk", false, true)
+    mounts[count++] = mount(a, lib, "stdlib", false, false)
+    mounts[count++] = mount(a, copy, "project", true, false)
+    var workspace = u.field(a, subject, "workspace")
+    if (!u.relative(workspace, true)) return fail("invalid task workspace")
+    cwd = u.join(a, "/project", workspace)
+    prefix[n++] = "/bin/silk"
+    prefix[n++] = "task"
+    prefix[n++] = "--offline"
+    prefix[n++] = "--stdlib"
+    prefix[n++] = "/stdlib"
+    prefix[n++] = "-j"
+    prefix[n++] = "1"
+    var member = u.field(a, subject, "member")
+    if (member != "") {
+      prefix[n++] = "-m"
+      prefix[n++] = member
+    }
+  } else {
+    if (mode != "isolated" || binary == "") return fail("invalid task mode")
+    mounts[count++] = mount(a, binary, "bin/task", false, true)
+    mounts[count++] = mount(a, project, "project", false, false)
+    mounts[count++] = mount(a, protocol, "scratch", true, false)
+    if let .Err(_) = vars.push("SILK_PROJECT_ROOT=/project") { return 2 }
+    if let .Err(_) = vars.push("SILK_CACHE_DIR=/tmp") { return 2 }
+    if let .Err(_) = vars.push("SILK_BUILD_REQUEST_OUT=/scratch/intent.json") { return 2 }
+    prefix[n++] = "/bin/task"
+    prefix[n++] = "task"
+  }
+  prefix[n++] = task
+  var result = match command(a, tmp, cwd, build, mounts[..count], prefix[..n], args, vars.asSlice(), MIB) {
+    .Ok(v) => v, .Err(_) => { return 2 },
+  }
+  if (!build) {
+    match fs.lstat(a, u.join(a, protocol, "intent.json")) {
+      .Ok(_) => { return fail("task submitted a build, review it with --build") },
+      .Err(e) => { if (e != .NotFound) return fail("cannot inspect task requests") },
+    }
+  }
+  if (result.code == 0 && dest != "" && !grants.publish(a, output, dest, confirm))
+    return fail("outputs discarded or destination unavailable")
+  return show(&result)
+}

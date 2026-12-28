@@ -10,10 +10,12 @@ exercise all of its grants.
 
 ## Try an existing task
 
-Install Python 3.11 or newer at `/usr/bin/python3` and Git at `/usr/bin/git`.
-Isolated execution also needs Linux x86-64, bubblewrap with `--disable-userns`, permission
-to create user namespaces, glibc and libseccomp. On Debian 13 install
-`python3 git bubblewrap libseccomp2`. Metadata inspection works without bubblewrap.
+The installation includes a native Silk companion, `silk-pkg`, beside the
+compiler. It uses `std.cli`, `std.toml`, `std.git` and `std.http.https`.
+No Python runtime, Git executable, or external sandbox program is needed.
+For isolated execution, use Linux x86-64 with user namespaces, mount
+namespaces and seccomp enabled. Inspection and approved native tasks do
+not create a sandbox.
 Unsupported hosts refuse sandboxed execution. Keep the installation, user cache and
 approval files outside untrusted directories.
 
@@ -151,7 +153,7 @@ The same first option works with `run`, `build`, `plan` and `test`. This mode
 copies non-hidden Silk sources and manifests, excluding build and node_modules
 directories, into a disposable offline project. It allows build subprocesses in
 the namespace. It discards changes and build products. Additional data files,
-Git dependencies, Python-based policy checks inside the guest and external
+Git dependencies, import policy checks inside the guest and external
 build tools are unavailable.
 
 ## Releases and dependency selection
@@ -234,6 +236,7 @@ calls can yield conservative findings. The standard API map covers selected
 calls and omits implicit runtime behavior. A clean report does not prove purity.
 Use isolation even when an import has an empty ceiling.
 
-Run the offline integration checks with `python3 tools/test-silk-tools.py /path/to/bin/silk`.
-They also need a C compiler. See the [design and prior art](versions-tasks-and-permissions.md)
+The two offline integration runners under `tools/test-package-*.silk`
+document their build commands. They exercise package selection, policy
+checks, isolated tasks and native approval. See the [design and prior art](versions-tasks-and-permissions.md)
 for the longer-term goals and release criteria.

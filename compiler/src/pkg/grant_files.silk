@@ -1,0 +1,253 @@
+// The guest never sees a path under the caller's tree. Resolve grants one
+// descriptor at a time, accepting neither symlink components nor hard links.
+import pkg.util as u
+import std.mem.allocator { AllocRef }
+import std.os.fs as os
+import std.collections.bytes { ByteBuf }
+import std.fs
+import std.path
+import std.text
+import std.text.utf8
+import std.io
+
+pub fn sensitive(name: str) -> bool {
+  return name == ".git" || name == ".ssh" || name == ".aws" || name == ".config" ||
+    name == ".silk-cache" || name == ".silk" || name == ".gnupg" || name == ".npmrc" ||
+    name == ".netrc" || name == "silk.lock" || name == "silk.toml" || name == "silk.work.toml" ||
+    text.startsWith(name, ".env")
+}
+
+pub fn bare(rel: str) -> str {
+  if (rel.len > 0 && rel[rel.len - 1] == '/') return rel[..rel.len - 1]
+  return rel
+}
+
+// Use the same checks at declaration review, input staging and publication.
+// Control characters and bidi overrides can misrepresent a path in a prompt.
+pub fn permittedPath(name: str) -> bool {
+  var rel = bare(name)
+  if (!u.relative(rel, false)) return false
+  var start: usize = 0
+  var i: usize = 0
+  while (i < rel.len) {
+    var rune = utf8.decodeLossy(rel, i)
+    var c = rune.cp
+    if ((c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) ||
+      (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f) return false
+    if (c == '/') {
+      if (sensitive(rel[start..i])) return false
+      start = i + 1
+    }
+    i = rune.nextPos
+  }
+  return !sensitive(rel[start..])
+}
+
+pub fn cstr(a: AllocRef, s: str) -> *const u8 {
+  if let .Some(_) = text.findByte(s, 0, 0) { return nullptr }
+  var parts: [2]str = { s, "\0" }
+  return u.cat(a, parts[..]).ptr
+}
+
+pub struct Budget {
+  pub count: usize,
+  pub bytes: u64,
+}
+
+static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+  const SAFE: i32 = os.O_CLOEXEC | os.O_NOFOLLOW
+  const DIRECTORY: i32 = SAFE | 0o200000 // O_DIRECTORY
+  const READ: i32 = SAFE | 0o4000 // O_NONBLOCK, even if a FIFO is encountered
+  extern fn openat(fd: i32, name: *const u8, flags: i32, mode: u32) -> i32
+  extern fn mkdirat(fd: i32, name: *const u8, mode: u32) -> i32
+
+  // Linux x86-64 struct stat: st_nlink is the third 64-bit field.
+  fn single(fd: i32) -> bool {
+    var data: [20]u64 = {}
+    return unsafe { os.fstat(fd, @cast<*void>(&mut data[0])) } == 0 && data[2] == 1
+  }
+
+  // Return an fd for the parent of an already validated relative name.
+  fn parentFd(a: AllocRef, rel: str, create: bool) -> i32 {
+    if (!u.relative(rel, false)) return -1
+    var fd = unsafe { os.open(".\0"[..].ptr, DIRECTORY, 0) }
+    var pos: usize = 0
+    while (fd >= 0) {
+      var end = match text.findByte(rel, '/', pos) { .Some(n) => n, .None => { break } }
+      var name = cstr(a, rel[pos..end])
+      if (create && unsafe { mkdirat(fd, name, 0o700) != 0 && os.errno() != os.EEXIST }) {
+        _ = unsafe { os.close(fd) }
+        return -1
+      }
+      var child = unsafe { openat(fd, name, DIRECTORY, 0) }
+      _ = unsafe { os.close(fd) }
+      fd = child
+      pos = end + 1
+    }
+    return fd
+  }
+
+  fn writeAll(fd: i32, data: str) -> bool {
+    var pos: usize = 0
+    while (pos < data.len) {
+      var n = unsafe { os.write(fd, data[pos..].ptr, data.len - pos) }
+      if (n <= 0) return false
+      pos += @cast<usize>(n)
+    }
+    return true
+  }
+
+  fn copyBytes(src: i32, dst: i32, size: u64) -> bool {
+    var buf: [16384]u8 = {}
+    while (true) {
+      var n = unsafe { os.read(src, buf[..].ptr, buf[..].len) }
+      if (n < 0) return false
+      if (n == 0) return size == 0
+      if (@cast<u64>(n) > size || !writeAll(dst, buf[..@cast<usize>(n)])) return false
+      size -= @cast<u64>(n)
+    }
+    return true
+  }
+
+  fn copyFile(a: AllocRef, src: i32, size: u64, dest: str) -> bool {
+    if (!single(src)) return false
+    if let .Err(_) = fs.mkdirAll(a, path.parent(dest)) { return false }
+    var dst = unsafe { os.open(cstr(a, dest), SAFE | os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600u32) }
+    if (dst < 0) return false
+    var ok = copyBytes(src, dst, size)
+    return unsafe { os.close(dst) } == 0 && ok
+  }
+
+  fn copy(a: AllocRef, fd: i32, dest: str, budget: &mut Budget, local: bool, depth: usize) -> bool {
+    if (depth > 128 || budget.count == 0) return false
+    budget.count--
+    var info: os.OsStat = {}
+    if (!unsafe { os.fstatFd(fd, &mut info) }) return false
+    if (info.isFile) {
+      if (info.size > budget.bytes) return false
+      budget.bytes -= info.size
+      return copyFile(a, fd, info.size, dest)
+    }
+    if (!info.isDir) return false
+    if let .Err(_) = fs.mkdirAll(a, dest) { return false }
+    // Read the pinned directory, even if its original name changes.
+    var dir = ByteBuf.new(a)
+    u.put(&mut dir, "/proc/self/fd/")
+    if let .Err(_) = dir.pushU64(@cast<u64>(fd)) { return false }
+    var list = match fs.listDir(a, dir.asStr()) { .Ok(v) => v, .Err(_) => { return false } }
+    for (var i: usize = 0; i < list.len(); i++) {
+      var name = list.asSlice()[i].asStr()
+      if (local && (text.startsWith(name, ".") || name == "build" || name == "node_modules")) continue
+      if (!(local ? u.relative(name, false) : permittedPath(name))) return false
+      var child = unsafe { openat(fd, cstr(a, name), READ, 0) }
+      if (child < 0) return false
+      var m: os.OsStat = {}
+      var ok = unsafe { os.fstatFd(child, &mut m) }
+      if (ok && local && !m.isDir) {
+        if (name == "silk.toml" || name == "silk.work.toml") ok = m.size <= 1048576
+        else if (!text.endsWith(name, ".silk")) {
+          _ = unsafe { os.close(child) }
+          continue
+        }
+      }
+      if (ok) ok = copy(a, child, u.join(a, dest, name), budget, local, depth + 1)
+      _ = unsafe { os.close(child) }
+      if (!ok) return false
+    }
+    return true
+  }
+
+  pub fn stage(a: AllocRef, root: str, selected: str, budget: &mut Budget) -> bool {
+    if (!permittedPath(selected)) return false
+    var rel = bare(selected)
+    var parent = parentFd(a, rel, false)
+    if (parent < 0) return false
+    var fd = unsafe { openat(parent, cstr(a, path.fileName(rel)), READ, 0) }
+    _ = unsafe { os.close(parent) }
+    if (fd < 0) return false
+    var ok = copy(a, fd, u.join(a, root, rel), budget, false, 0)
+    _ = unsafe { os.close(fd) }
+    return ok
+  }
+
+  pub fn project(a: AllocRef, dest: str) -> bool {
+    var fd = unsafe { os.open(".\0"[..].ptr, DIRECTORY, 0) }
+    if (fd < 0) return false
+    var budget: Budget = { 10001, 64 << 20 }
+    var ok = copy(a, fd, dest, &mut budget, true, 0)
+    _ = unsafe { os.close(fd) }
+    return ok
+  }
+
+  fn validOutput(rel: str) -> bool {
+    if (!permittedPath(rel) || rel[0] == '.') return false
+    return match text.findStr(rel, "/.", 0) { .Some(_) => false, .None => true }
+  }
+
+  // Preflight the entire proposal before creating its first file. Repeat the
+  // no-follow checks and require O_EXCL on creation even after this succeeds.
+  fn available(a: AllocRef, rel: str) -> bool {
+    var fd = unsafe { os.open(".\0"[..].ptr, DIRECTORY, 0) }
+    var pos: usize = 0
+    while (fd >= 0) {
+      var end = match text.findByte(rel, '/', pos) { .Some(n) => n, .None => rel.len }
+      var flags = end == rel.len ? (SAFE | 0o10000000) : DIRECTORY // O_PATH for the leaf
+      var next = unsafe { openat(fd, cstr(a, rel[pos..end]), flags, 0) }
+      var missing = next < 0 && unsafe { os.errno() == os.ENOENT }
+      _ = unsafe { os.close(fd) }
+      if (next < 0) return missing
+      if (end == rel.len) {
+        _ = unsafe { os.close(next) }
+        return false
+      }
+      pos = end + 1
+      fd = next
+    }
+    return false
+  }
+
+  fn exportFile(a: AllocRef, src: str, rel: str) -> bool {
+    var file = match fs.readFile(a, src) { .Ok(v) => v, .Err(_) => { return false } }
+    var parent = parentFd(a, rel, true)
+    if (parent < 0) return false
+    var flags = SAFE | os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    var fd = unsafe { openat(parent, cstr(a, path.fileName(rel)), flags, 0o600) }
+    _ = unsafe { os.close(parent) }
+    if (fd < 0) return false
+    var ok = writeAll(fd, file.asStr())
+    return unsafe { os.close(fd) } == 0 && ok
+  }
+
+  pub fn publish(a: AllocRef, root: str, dest: str, confirm: bool) -> bool {
+    // The guest PID namespace has exited. Validate the whole private stage
+    // before printing any of its names or creating any caller-owned files.
+    var receipt = u.fingerprint(a, root)
+    if (receipt.len != 64 || !permittedPath(dest)) return false
+    var list = match fs.walkFiles(a, root, "") { .Ok(v) => v, .Err(_) => { return false } }
+    var preview = ByteBuf.new(a)
+    u.put(&mut preview, "Proposed new files [")
+    for (var i: usize = 0; i < list.len(); i++) {
+      var rel = list.asSlice()[i].asStr()[root.len + 1..]
+      if (!validOutput(rel) || !available(a, u.join(a, bare(dest), rel))) return false
+      if (i > 0) u.put(&mut preview, ",")
+      u.put(&mut preview, u.quote(a, rel))
+    }
+    u.put(&mut preview, "]")
+    io.eprintln(preview.asStr())
+    if (confirm) {
+      io.eprint("Copy new files? [y/N] ")
+      var reply: [2]u8 = {}
+      if (unsafe { os.read(0, reply[..].ptr, 2) } != 2 || reply[0] != 'y' || reply[1] != '\n') return false
+    }
+    if (u.fingerprint(a, root) != receipt) return false
+    for (var i: usize = 0; i < list.len(); i++) {
+      var file = list.asSlice()[i].asStr()
+      if (!exportFile(a, file, u.join(a, bare(dest), file[root.len + 1..]))) return false
+    }
+    return true
+  }
+} else {
+  pub fn stage(a: AllocRef, root: str, selected: str, budget: &mut Budget) -> bool { return false }
+  pub fn project(a: AllocRef, dest: str) -> bool { return false }
+  pub fn publish(a: AllocRef, root: str, dest: str, confirm: bool) -> bool { return false }
+}
