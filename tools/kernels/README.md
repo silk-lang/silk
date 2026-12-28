@@ -5,13 +5,20 @@ scans, table lookups, ...) used as controls when an optimizer rule is chosen.
 They are not benchmarks anyone publishes; a rule is decided on programs like
 these, and the benchmark applications are only checked afterwards.
 
-    tools/kernels/check.py path/to/silk              # right results, instruction counts
-    tools/kernels/check.py old/silk new/silk         # change from old to new
-    OPT=-O3 tools/kernels/check.py path/to/silk      # another level
+From the Silk repository root, build the checker with the current compiler.
 
-Needs `gcc` (its -O0 build is the reference) and `valgrind`. Python, because
-the script only starts those two programs and compares what they print. It is
-a tool to run by hand; no suite or CI step runs it.
+```sh
+silk -o /tmp/check-kernels tools/kernels/check.silk
+/tmp/check-kernels path/to/silk
+/tmp/check-kernels old/silk new/silk
+OPT=-O3 /tmp/check-kernels path/to/silk
+```
+
+The checker runs `gcc -O0` for independent reference output and measures
+instruction counts with Valgrind's Callgrind tool. Each column subtracts
+the corresponding program's fill-and-hash cost. With two compilers, each
+percentage is the change from the first to the second. Run this comparison
+manually when investigating optimizer changes.
 
 ## Pass runs kept because of an application
 

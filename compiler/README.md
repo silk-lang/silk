@@ -3,6 +3,33 @@
 Run these commands from the repository root. Have Clang and LLVM available
 for the LLVM backend, C interop and runtime tests.
 
+## Direct toolchain
+
+With a current Silk compiler that understands the contracts in this checkout,
+build the compiler, package supervisor and language server from the repository
+root. Both commands use the Direct backend.
+
+```sh
+silk task toolchain
+silk task archive direct
+```
+
+The first command stages the three executables in `build/direct/`. The second
+writes `build/silk-direct.tar.gz` with the standard library, C headers and runtime.
+Extract the archive together and put its `bin/` on PATH. Run `silk x --help` and
+`silk lsp --version` to check both companions. The package supervisor uses
+`std.git`, `std.toml` and the standard HTTPS client. It does not invoke Git or
+a scripting runtime. See [package tools](../docs/package-tools.md) for the
+Linux features required by isolated tasks.
+
+The build host needs the native libraries for Silk TLS. On Linux x86-64 the
+package supervisor links OpenSSL 3 libcrypto statically when the archive is
+available, together with zlib and zstd if installed. A dynamic build needs
+libcrypto on the destination machine. On Apple Silicon the default archive
+is `/opt/homebrew/opt/openssl@3/lib/libcrypto.a`. The Linux release utility
+links OpenSSL and zlib for authenticated uploads. Local archiving makes no
+network requests and needs no credentials.
+
 ## Bootstrap
 
 The binary seed is Silk release `11660-211641b2ebcd`. The ID and
@@ -174,11 +201,13 @@ being measured. Compile it with optimizations for timing comparisons.
 "$silk" --stdlib stdlib --root compiler/src --backend=llvm -O2 \
   -o build/bench-silk compiler/src/bench_silk.silk
 build/bench-silk --backend=both --opt=O2
-python3 tools/bench-400k.py "$silk"
-python3 tools/bench-400k.py "$silk" --backend llvm
+"$silk" --root compiler/src -o build/bench-400k tools/bench-400k.silk
+build/bench-400k "$silk"
+build/bench-400k "$silk" --backend llvm
 ```
 
-The scale benchmark generates 200 leaf modules of 2,000 lines each plus an
+Run the scale benchmark from the repository root so every compiler uses the
+same local standard library. It generates 200 leaf modules of 2,000 lines each plus an
 entry module. It times a cold build, an unchanged rebuild and a single leaf
 edit. Each build runs in the same temporary project, and each binary must
 produce the expected exit code. Compare two compilers with the same generator
@@ -194,21 +223,26 @@ one helper from a shared module. Only its signature changes, from a fixed failur
 to a polymorphic success type, error row and service row.
 
 ```sh
-python3 tools/bench-400k.py "$silk" --effects wrapper --resources
-python3 tools/bench-400k.py "$silk" --effects rows --resources
-python3 tools/bench-400k.py "$silk" --effects concrete --resources
-python3 tools/bench-400k.py "$silk" --effects generic --resources
+build/bench-400k "$silk" --effects wrapper --resources
+build/bench-400k "$silk" --effects rows --resources
+build/bench-400k "$silk" --effects concrete --resources
+build/bench-400k "$silk" --effects generic --resources
+build/bench-400k "$silk" --effects direct --resources
+build/bench-400k "$silk" --effects flatmap --resources
 ```
 
 ### SQLbench regression check
 
 Before accepting a performance change, compare two release builds with
 matching standard libraries, headers and C runtimes on the same idle host.
-Use Python 3, a host C compiler, Ninja and a trusted SQLbench M4 checkout.
-The script imports its runner and uses a temporary build directory.
+Point the native benchmark at a trusted [SQLbench M4 checkout](https://github.com/silk-lang/sqlbench).
+It reads the C sources, Silk sources and golden fixtures directly. For
+checkouts using the older `db/vel/src` layout, the benchmark copies the
+`.vel` files into its temporary directory with a `.silk` extension.
 
 ```sh
-python3 tools/check-sqlbench.py ../sqlbench /path/to/reference/bin/silk \
+"$silk" --root compiler/src -o build/check-sqlbench tools/check-sqlbench.silk
+build/check-sqlbench ../sqlbench /path/to/reference/bin/silk \
   /path/to/candidate/bin/silk --jsonl direct.jsonl
 ```
 
@@ -217,6 +251,11 @@ For both Silk and C in debug and release, the runner resets project caches,
 disables the LLVM daemon and times through linking. Each executable must
 reproduce the golden database outside the timed interval. Sample zero warms
 the OS cache. The next 11 pairs alternate which compiler goes first.
+The runner schedules C translation units in parallel with `silk cc` and links
+with the same driver. Compare timings produced by the same runner because
+build scheduling affects wall time. The optional `--jsonl` file must be new.
+It records each checked sample, including warmups, with compiler path, profile,
+source fingerprint and wall time in seconds and nanoseconds.
 
 The check fails on an incorrect database, a failed build or a median paired
 slowdown over 10% with the candidate slower in at least 10 of 11 pairs.
