@@ -1,7 +1,8 @@
-# Versioned packages and isolated tasks
+# Versioned packages and remote tasks
 
 This is an experimental security feature. Use a disposable machine for hostile inputs.
-`silk x` always isolates the compiler and task in separate Linux sandboxes.
+By default `silk x` isolates compilation and execution in separate Linux sandboxes.
+Native mode requires separate approval and gives the entire task your account's access.
 Ordinary `build`, `test`, `run`, `task` and `compile` commands trust the local project
 and its build requests. A local `tasks.silk` can run before dependency discovery.
 Import checks provide review evidence. Every library in a native process can
@@ -10,10 +11,10 @@ exercise all of its grants.
 ## Try an existing task
 
 Install Python 3.11 or newer at `/usr/bin/python3` and Git at `/usr/bin/git`.
-Execution also needs Linux x86-64, bubblewrap with `--disable-userns`, permission
+Isolated execution also needs Linux x86-64, bubblewrap with `--disable-userns`, permission
 to create user namespaces, glibc and libseccomp. On Debian 13 install
 `python3 git bubblewrap libseccomp2`. Metadata inspection works without bubblewrap.
-Unsupported hosts refuse execution. Keep the installation, user cache and
+Unsupported hosts refuse sandboxed execution. Keep the installation, user cache and
 approval files outside untrusted directories.
 
 ```sh
@@ -28,7 +29,7 @@ The other commands print `Hello, Ada`. The task gets its own repository at
 `/project`, scratch space and bounded standard output. It has no caller files,
 caller environment, stdin, network or child processes. Isolated compilation
 uses Direct and the installed stdlib. The runner checks the cached source and
-executable on reuse. It rejects task build submissions and unsupported workspace
+executable on reuse. Use build mode for task build submissions and workspace
 prerequisites. Put runner options before the task name. One optional `--` after
 the name is removed. Remaining arguments go directly to the task.
 
@@ -39,7 +40,7 @@ For another public Git service supply `--allow-host git.example.org` and
 submodules, symlinks, redirects and checkout filters are unsupported.
 `silk x dep:codec format` selects the caller's Git dependency and runs its
 task as a separate guest. A versioned dependency must already be locked.
-Only standalone task hosts that compile from the selected tree and stdlib work.
+In isolated mode the task host must compile from the selected tree and stdlib.
 The separate guest interface is argv, staged files, environment and output.
 Normal library calls do not cross this boundary.
 
@@ -48,9 +49,60 @@ under `$SILK_HOME/task-locks`. Use `--locked` to require it. Use `--update` to
 review another release before replacing the selection. CI must use a full commit
 or an explicit locked file, plus `--deny-all` or an external `--policy FILE`.
 
+## Build or start a server
+
+Register a named task in `tasks.silk` as usual. Choose the narrowest mode that
+can run it in `silk.toml`.
+
+```toml
+[tasks.bundle]
+mode = "build"
+create = ["dist/"]
+
+[tasks.serve]
+mode = "native"
+about = "Build the web app with Node and start a loopback HTTP server"
+```
+
+- `isolated` is the default. The task sees only the selected project, scratch
+  space and approved inputs and outputs. It cannot start a process or use sockets.
+- `build` runs `silk task` in a temporary writable copy of the verified repository
+  inside the offline Linux sandbox. It can submit targets and start build
+  subprocesses. The compiler and stdlib are available. Network access and
+  external tools such as Node are unavailable. Use the usual grants for
+  `/work`, `/out` and environment variables. Only files staged in `/out` can
+  be copied back. Static findings cover only the task host.
+- `native` runs `silk task` with inherited terminal and environment in a fresh
+  copy of the verified repository. A server can print its address and stay in
+  the foreground. **All code runs as you**, including configuration, downloaded
+  tools and children. It can modify files anywhere you can, read secrets and
+  use the network. Temporary project cleanup cannot undo these effects.
+  Do not combine native mode with individual resource requests.
+
+The manifest requests a mode. It never authorizes it. For an existing project,
+use `--build` or `--native` before the task name to request that mode explicitly.
+A failed sandbox never switches to native execution. After reviewing a tool
+with a registered `serve` task, request native execution with this command.
+
+```sh
+silk x --native github:owner/tools@1.2.0 serve -- --port 3000
+```
+
+Type `allow all` for one native run, `remember all` for subsequent matching runs
+or press Enter to decline. `--allow-all` explicitly selects unrestricted native
+execution once without prompting. Use it only for code you already trust.
+It cannot be requested from a manifest or used with CI or `--update`.
+`--offline` controls Git resolution only. Native tasks can still use the network.
+
+`--deny-all` refuses build and native requests after printing the subject.
+CI ignores saved approvals. An external policy for either mode must pin that
+subject and set `mode = "build"` or `mode = "native"` under `[allow]`.
+A native policy grants unrestricted execution. Use an isolated CI worker and
+keep policies under your control.
+
 ## Request and grant access
 
-A tool can declare the following in `silk.toml`.
+An isolated or build task can declare the following in `silk.toml`.
 
 ```toml
 [package]
@@ -68,8 +120,9 @@ Before execution, review the pinned source, static findings for the whole task
 host including configuration, and the author's requests. Dynamic task registration
 limits precision. Choose once, remember, edit or deny. With no declaration the
 maximum is empty. A remembered grant binds the caller directory, origin, revision,
-snapshot digest, path, task, arguments, compiler, stdlib, host executable, evidence
-and isolation profile. Environment values are never stored. Use
+snapshot digest, path, task, arguments, mode, compiler, stdlib and runner.
+Sandboxed approvals also bind the host executable and evidence. Native approval
+does not pin tools or dependencies downloaded at run time. Environment values are never stored. Use
 `silk permissions --list` and `silk permissions --revoke DIGEST` to manage grants.
 
 An external policy can grant a subset. Copy the printed subject digest for the
@@ -85,7 +138,7 @@ env = ["NO_COLOR"]
 
 The task sees a read-only snapshot at `/work/src` and writes to `/out`. After
 success the supervisor checks the staged tree and copies new regular files only
-to `formatted/`. Interactive users preview names first. A conflict can leave
+to `formatted/`. One-time interactive grants require a final copy confirmation. Remembering a create grant also approves later copies. A conflict can leave
 earlier new files in place. Links, traversal and selected sensitive paths are
 rejected. Review entire subtrees for secrets before granting access. Code can
 print any granted data or embed it in generated files. Never automatically
