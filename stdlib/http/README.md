@@ -325,7 +325,7 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 - Where a system cannot wait for a whole ClientHello, as on Windows, a client whose hello arrives in pieces may get HTTP/1.1.
 - A finished connection ends with `close_notify`.
 - A client that sends dozens of key updates without any data is disconnected.
-- An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB. Choose `maxConnections` so that this fits into your memory.
+- An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB. While a client pauses in the middle of a large reply, up to 120 KiB of encrypted records come on top. Choose `maxConnections` so that this fits into your memory.
 - An unfinished handshake holds about 70 KiB, which costs a client only a few hundred bytes. `options.maxHandshakes` bounds their number per thread, 2,048 by default. One more drops the connection whose handshake began first, unless that client has answered and only waits for the server. Honest clients finish long before that unless new handshakes arrive faster than `maxHandshakes` per round trip.
 
 ## WebSocket
