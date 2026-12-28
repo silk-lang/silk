@@ -14,6 +14,14 @@
 - `docs/invariants.md` — normative language, visibility, and incrementality invariants
 - [`docs/verification.md`](docs/verification.md): contracts on functions and how `silk verify` proves them
 
+## Graphics and games
+
+The active [silk-modules](https://github.com/silk-lang/silk-modules) repository contains [gfx3d](https://github.com/silk-lang/silk-modules/tree/main/gfx3d) and the WebGPU bindings. Check its compiler pin before building examples. Its task and export syntax can differ from this branch.
+
+For Wasm hot loops, read large records through a borrow such as `const body = &w.bodies[i]` when you need a few fields. Assigning the record to a local makes a value copy. Keep the borrow short and update individual fields when possible.
+
+Unsuffixed floating literals and local constants inferred directly from them take the width of an `f32` operand in arithmetic and comparisons. Use an explicit `f64` annotation to keep double precision. For wasm32-unknown-unknown links, `--backend=llvm -O3` enables full link-time optimization by default. Use `-fno-lto` to opt out or `-flto=thin` to request thin LTO.
+
 ## Install a dev build
 
 Download the compiler for Linux x86-64 or Apple Silicon macOS. The [release manifest](https://releases.silklang.org/releases.json) lists all builds and their SHA-256 checksums.
