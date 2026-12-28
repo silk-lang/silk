@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Asks Z3 every question that `silk verify --smt-out` writes and compares the answers.
+
+    tools/verify/compare_z3.py path/to/silk                      the standard library and the contracts of tests.silk
+    tools/verify/compare_z3.py path/to/silk --compiler           and the contracts of the compiler
+    tools/verify/compare_z3.py path/to/silk [--root DIR] FILE... only these entry files
+
+`compiler/src/lang/verify/tests.silk` holds small functions with right and wrong contracts in one string, and none that
+`silk verify` could be asked about. So this builds a program from the sources of the compiler that proves them and
+prints the questions, with four lines of tests.silk changed in a temporary copy. For this set `--source` is what is
+tested, by default compiler/src of this checkout, and `path/to/silk` only compiles it.
+
+The output has a line for each question where `sat` stands against `unsat`, a table for each set, and the names of the
+contracts with an answer of `unsat` that Z3 left open: these rest on Silk alone. With `--second` such questions are
+asked again, in two other ways for 20 s each, which takes some minutes. With `--list` there is a line for each question
+that only one side decided. With `--out DIR` the questions with a contradiction are written to DIR. Equal questions are
+asked once.
+
+Terms are rewritten before they are written, so this checks the reasoner and the SAT solver on real questions, and
+neither the rewrite rules (check_rules.py) nor the lowering and the execution. A contract that rewriting alone proves
+has no question. Real contracts are also rarely wrong by one, so an error of one in a bound of the reasoner can stay
+unseen here, while fuzz_solver.py finds it. So run that first. A file that its `--out` keeps can be given here as
+FILE: it tells whether the reasoner or the SAT solver is wrong, or what comes before them.
+
+`unknown` on one side is no contradiction. Z3 gets little time for a question (`--z3-ms`), so how many it leaves open
+depends on the machine. Where Silk says `sat`, Z3 gets a quarter of it: a wrong `sat` can lose a proof but not make a
+false one. With `--z3-ms 10000` only a few are left, in some minutes.
+Exit status: 0 if no answer contradicts, 1 after a contradiction, 2 if there is nothing to ask or a run failed.
+Needs Z3 for Python."""
+import argparse, collections, os, re, sys, time
+from concurrent.futures import ProcessPoolExecutor
+import common
+
+z3 = common.z3()
+
+# For `--second`: another solver for bit vectors, and plain bit blasting.
+SECOND_SECONDS = 20
+SECOND_WAYS = ["z3.SimpleSolver(); solver.set('smt.bv.solver', 2)",
+               "z3.Then('simplify', 'propagate-values', 'solve-eqs', 'bit-blast', 'sat').solver()"]
+SECOND = """import resource, sys, z3
+resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
+solver = %s
+solver.from_string(sys.stdin.read())
+print(solver.check())"""
+
+# What the harness needs of tests.silk: (how often the text is there, the text, what replaces it).
+CHANGES = [
+    (1, 'fn outcomes(a: AllocRef)', 'pub fn outcomes(a: AllocRef)'),
+    (1, 'var checker = try Checker.new(a, &program)',
+     'var checker = try Checker.new(a, &program)\n  checker.executor.isExporting = true'),
+    (1, 'try describe(&mut text, &program, &report, i)\n',
+     'try text.pushStr("; contract ")\n    try describe(&mut text, &program, &report, i)\n'
+     '    try text.pushBytes(checker.executor.script.asBytes())\n'),
+    (1, 'try describe(&mut text, &program, &report, implementations.all.at(i).target)\n',
+     'try text.pushStr("; contract ")\n'
+     '    try describe(&mut text, &program, &report, implementations.all.at(i).target)\n'
+     '    try text.pushBytes(checker.executor.script.asBytes())\n'),
+]
+HARNESS = '''import driver.heap { Heap }
+import std.io as io
+import std.mem.allocator { AllocRef }
+import verify_tests { outcomes }
+
+pub fn main() -> i32 {
+  var heap = Heap.new()
+  const a = unsafe { AllocRef.from(&mut heap) }
+  match outcomes(a) {
+    .Ok(text) => {
+      io.writeStdout(text.asBytes())
+      return 0
+    },
+    .Err(_) => { return 1 },
+  }
+}
+'''
+
+
+def stop(message):
+    print(message)
+    sys.exit(2)
+
+
+def exported(silk, path, root, budget):
+    """Verifies an entry file: ({contract: its questions as text}, last line of the output)."""
+    folder = os.path.join(common.TEMP, 'questions%d' % len(os.listdir(common.TEMP)))
+    run = common.verify(silk, path, '--smt-out', folder, '--budget', str(budget), root=root, timeout=1800)
+    last = run.text.strip().split('\n')[-1]
+    if common.crashed(run) or not os.path.isdir(folder):
+        stop('silk verify %s wrote no questions (exit status %s):\n%s' % (path, run.code, run.text[-3000:]))
+    scripts = {}
+    for name in sorted(os.listdir(folder)):
+        with open(os.path.join(folder, name)) as f:
+            scripts[name[:-len('.smt2')]] = f.read()
+    return scripts, last
+
+
+def exported_tests(silk, source):
+    """The same for the contracts of tests.silk, by a program that links to the sources of the compiler."""
+    root = os.path.join(common.TEMP, 'tests')
+    os.mkdir(root)
+    for entry in os.listdir(source):
+        os.symlink(os.path.join(source, entry), os.path.join(root, entry))
+    with open(os.path.join(source, 'lang/verify/tests.silk')) as f:
+        text = f.read()
+    for times, old, new in CHANGES:
+        if text.count(old) != times:
+            stop('tests.silk has changed: `%s` is not there once. Change CHANGES in compare_z3.py.' % old.strip())
+        text = text.replace(old, new)
+    for name, content in (('verify_tests.silk', text), ('compare_z3.silk', HARNESS)):
+        with open(os.path.join(root, name), 'w') as f:
+            f.write(content)
+    exe = os.path.join(common.TEMP, 'compare_z3')
+    made = common.build(silk, os.path.join(root, 'compare_z3.silk'), exe, timeout=1800)
+    if made.code != 0:
+        stop('cannot build the program for tests.silk:\n' + made.text[:3000])
+    run = common.start([exe], 600)
+    if run.code != 0:
+        stop('the program for tests.silk ended with %s:\n%s' % (run.code, run.text[-2000:]))
+    parts = re.split(r'^; contract (\S+) (\w+).*\n', run.text, flags=re.M)
+    said = collections.Counter(parts[2::3])
+    return dict(zip(parts[1::3], parts[3::3])), '%d contracts: %s' % (
+        sum(said.values()), ', '.join('%d %s' % (n, outcome.lower()) for outcome, n in said.items()))
+
+
+def questions_of(scripts):
+    """[(contract, number of the question, its text, answer of Silk)]"""
+    found = []
+    for contract, script in scripts.items():
+        parts = re.split(r'^; (sat|unsat|unknown)\n', script, flags=re.M)
+        for i in range(0, len(parts) - 1, 2):
+            text = parts[i][parts[i].rindex('(reset)') + len('(reset)'):].replace('(check-sat)', '').strip()
+            found.append((contract, i // 2, text, parts[i + 1]))
+    return found
+
+
+def ask(job):
+    """What Z3 answers and the milliseconds it took."""
+    text, milliseconds = job
+    solver = z3.SolverFor('QF_BV')
+    solver.set('timeout', milliseconds)
+    solver.set('max_memory', 1000)  # in megabytes
+    solver.from_string(text)
+    start = time.time()
+    return str(solver.check()), (time.time() - start) * 1000
+
+
+def ask_again(text):
+    """Asks in two other ways. Each is a process of its own, as these ways do not always keep to a limit."""
+    for way in SECOND_WAYS:
+        start = time.time()
+        run = common.start([sys.executable, '-c', SECOND % way], SECOND_SECONDS, input=text)
+        if run.code == 0 and run.text.strip() in ('sat', 'unsat'):
+            break
+    else:
+        return 'unknown', SECOND_SECONDS * 1000
+    return run.text.strip(), (time.time() - start) * 1000
+
+
+def compare(pool, title, scripts, last, options):
+    """Compares one set and prints about it. Gives the numbers of questions and contradictions."""
+    questions = questions_of(scripts)
+    if not questions:
+        stop('%s: no question was written (%s)' % (title, last))
+    said = {text: mine for _, _, text, mine in questions}
+    jobs = [(text, options.z3_ms // (4 if mine == 'sat' else 1)) for text, mine in said.items()]
+    answers = dict(zip(said, pool.map(ask, jobs, chunksize=4)))
+    if options.second:
+        left = list(dict.fromkeys(q[2] for q in questions if q[3] == 'unsat' and answers[q[2]][0] == 'unknown'))
+        answers.update(zip(left, pool.map(ask_again, left)))
+    counts, wrong, alone = collections.Counter(), 0, collections.Counter()
+    for contract, i, text, mine in questions:
+        theirs, took = answers[text]
+        counts[mine, theirs] += 1
+        if {mine, theirs} == {'sat', 'unsat'}:
+            wrong += 1
+            print('CONTRADICTION in %s, question %d: silk %s, Z3 %s' % (contract, i, mine, theirs))
+            if options.out:
+                os.makedirs(options.out, exist_ok=True)
+                with open(os.path.join(options.out, '%s.%d.smt2' % (contract, i)), 'w') as f:
+                    f.write('; silk: %s, Z3: %s\n%s\n(check-sat)\n' % (mine, theirs, text))
+        if (mine, theirs) == ('unsat', 'unknown'):
+            alone[contract] += 1
+        if options.list and 'unknown' in (mine, theirs) and mine != theirs:
+            print('  %s, question %d: silk %s, Z3 %s after %.0f ms' % (contract, i, mine, theirs, took))
+    print('%s: %s\n%s: %d questions, %d distinct' % (title, last, title, len(questions), len(said)))
+    for (mine, theirs), n in sorted(counts.items()):
+        print('  silk %-8s Z3 %-8s %d' % (mine, theirs, n))
+    if alone:
+        print('  unsat by Silk alone: ' + ', '.join('%s (%d)' % pair for pair in alone.items()))
+    sys.stdout.flush()
+    return len(questions), wrong
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('silk', help='the compiler to test')
+    parser.add_argument('files', nargs='*', help='entry files instead of the usual sets')
+    parser.add_argument('--root', help='`--root` for the files, by default the folder of each')
+    parser.add_argument('--source', default=os.path.join(common.REPO, 'compiler/src'), help='sources of the compiler')
+    parser.add_argument('--budget', type=int, default=600000, help='`--budget` for the files and the standard library')
+    parser.add_argument('--compiler', action='store_true', help='also the compiler, with a budget of 30000000')
+    parser.add_argument('--z3-ms', type=int, default=1000, help='time for one question, in milliseconds')
+    parser.add_argument('--second', action='store_true', help='ask again about each `unsat` that Z3 left open')
+    parser.add_argument('--list', action='store_true', help='show each question that only one side decided')
+    parser.add_argument('--out', help='a folder for the questions with a contradiction')
+    parser.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
+    options = parser.parse_args()
+    silk, start = os.path.abspath(options.silk), time.time()
+    sets = []
+    for path in options.files:
+        sets.append((path, lambda path=path: exported(silk, path, options.root, options.budget)))
+    if not options.files:
+        library, compiler = common.STDLIB, os.path.abspath(options.source)
+        sets.append(('stdlib', lambda: exported(silk, os.path.join(library, 'tests.silk'), library, options.budget)))
+        sets.append(('tests.silk', lambda: exported_tests(silk, compiler)))
+        if options.compiler:
+            entry = os.path.join(compiler, 'main.silk')
+            sets.append(('compiler', lambda: exported(silk, entry, compiler, 30000000)))
+    questions = wrong = 0
+    with ProcessPoolExecutor(options.jobs) as pool:
+        for title, make in sets:
+            asked, bad = compare(pool, title, *make(), options)
+            questions, wrong = questions + asked, wrong + bad
+    print('compare_z3, %.0f s: %d questions, %d contradictions' % (time.time() - start, questions, wrong))
+    return 1 if wrong else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
