@@ -1841,8 +1841,19 @@ fn pushInputs(
   try pushU8(enc, inputs.absentKnown ? 1 : 0)
   const absent = inputs.absent.asSlice()
   try pushU32(enc, @cast<u32>(absent.len))
+  // The names are looked for in the same few folders again and again. One plus the place of a name in the folder.
+  var last: [64]u32 = {}
+  var bests: [64]u16 = {}
+  var skips: [64]u32 = {}
   for (var i: usize = 0; i < absent.len; i++) {
     const path = absent[i].asBytes()
+    const folder = folderOf(path)
+    const slot = (folder.len * 7 + @cast<usize>(folder[folder.len - 1]) * 5 + @cast<usize>(folder[folder.len / 2])) & 63
+    if (last[slot] != 0 && sameBytes(folderOf(absent[@cast<usize>(last[slot] - 1)].asBytes()), folder)) {
+      try pushU16(enc, bests[slot])
+      try pushBytes(enc, path[@cast<usize>(skips[slot])..path.len])
+      continue
+    }
     var best = NO_DIR
     var skip: usize = 0
     const known = dirPaths.asSlice()
@@ -1853,6 +1864,9 @@ fn pushInputs(
         skip = dir.len + 1
       }
     }
+    last[slot] = @cast<u32>(i) + 1
+    bests[slot] = best
+    skips[slot] = @cast<u32>(skip)
     try pushU16(enc, best)
     try pushBytes(enc, path[skip..path.len])
   }
@@ -2022,6 +2036,12 @@ impl UnitInputStats {
     return .None
   }
 
+  // Adds what `other` knows of files that are new here.
+  fn learn(self: &mut Self, other: &Self) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < other.paths.len(); i++) { try self.remember(other.paths.at(i).asBytes(), *other.entries.at(i)) }
+    return .Ok(true)
+  }
+
   fn add(self: &mut Self, hash: u64, path: &[u8], value: StatBatchEntry) -> Result<bool, AllocError> {
     if (self.index.len() >= self.limit) { return .Ok(false) }
     // Reserve both vectors before publishing the ordinal in the index.
@@ -2071,6 +2091,22 @@ impl UnitInputStats {
   }
 }
 
+/// What the units of one thread were made from ([`PersistCache.takeSeen`]).
+pub owned struct SeenInputs {
+  files: UnitInputStats,
+  folders: UnitInputStats,
+  isOutdated: bool,
+  stores: u64,
+}
+
+unsafe impl Send for SeenInputs {}
+
+impl SeenInputs {
+  pub fn none(a: AllocRef) -> SeenInputs {
+    return SeenInputs { .files = UnitInputStats.new(a, false), .folders = UnitInputStats.new(a, false), .isOutdated = false, .stores = 0 }
+  }
+}
+
 impl PersistCache {
   /// Returns a disabled cache handle (used under `--no-cache` and `--differential`).
   pub fn disabled(a: AllocRef) -> PersistCache {
@@ -2096,12 +2132,37 @@ impl PersistCache {
 
   /// Requires the committed index owner to remain alive and unpublished
   /// until the worker has transferred its staged records and dropped.
-  pub unsafe fn worker(a: AllocRef, source: Option<CommittedIndex>) -> PersistCache {
+  pub unsafe fn worker(a: AllocRef, owner: &PersistCache) -> Result<PersistCache, AllocError> {
     var cache = PersistCache.disabled(a)
-    if let .Some(index) = source {
-      cache.disk = .Some(DiskCache.worker(a, index))
+    cache.opened = owner.opened
+    if let .Some(index) = owner.committed() { cache.disk = .Some(DiskCache.worker(a, index)) }
+    try cache.folders.learn(&owner.folders)
+    return .Ok(cache)
+  }
+
+  /// Hands over what `storeUnitFragment` learned of the files, for [`PersistCache.addSeen`].
+  pub fn takeSeen(self: &mut Self) -> SeenInputs {
+    const a = self._alloc
+    var seen = SeenInputs {
+      .files = replace(&mut self.sources, UnitInputStats.new(a, true)), .folders = replace(&mut self.folders, UnitInputStats.new(a, true)),
+      .isOutdated = self.isOutdated, .stores = self.counters.noopStores,
     }
-    return cache
+    return seen
+  }
+
+  /// Takes over what a thread learned of the files of its units.
+  pub fn addSeen(self: &mut Self, seen: &SeenInputs) -> Result<bool, AllocError> {
+    if (seen.isOutdated) { self.isOutdated = true }
+    self.counters.noopStores += seen.stores
+    try self.sources.learn(&seen.files)
+    // The units of a thread were checked against what it saw of a folder. If others saw it change, no one
+    // state is right for the units of all.
+    for (var i: usize = 0; i < seen.folders.paths.len() && !self.isOutdated; i++) {
+      if let .Some(known) = self.folders.find(seen.folders.paths.at(i).asBytes()) {
+        if (!sameStatEntry(known, *seen.folders.entries.at(i))) { self.isOutdated = true }
+      }
+    }
+    return self.folders.learn(&seen.folders)
   }
 
   /// Opens the default persistent cache (`$SILK_HOME/cache/v1/cc` or `~/.silk/cache/v1/cc`).
@@ -2210,6 +2271,11 @@ impl PersistCache {
       .None => {},
     }
     return .Ok(true)
+  }
+
+  /// Starts to write what [`publish`] is going to, while the rest of a build goes on.
+  pub fn publishAhead(self: &mut Self) -> Result<bool, AllocError> {
+    return match &mut self.disk { .Some(disk) => disk.publishAhead(), .None => .Ok(false) }
   }
 
   /// Like `flush` for a cache that is not read afterwards.
@@ -3440,6 +3506,103 @@ test "c.persist_cache a header that appears during a build is found by the next 
       expectNone<ByteBuf>(expectOk(next.tryNoOpHit(buildKey, true)))
       expectNone<CachedUnitFragment>(expectOk(next.tryLoadUnitFragment(unitKey)))
     }
+  }
+}
+
+test "c.persist_cache a unit that a thread stores is recorded like one that the owner stores" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var folder = expectOk(td.join("first"))
+  var other = expectOk(td.join("other"))
+  var main = expectOk(td.join("main.c"))
+  _ = expectOk<bool, FsError>(fs.writeFile(a, main.asStr(), "int x;\n"))
+  _ = expectOk<bool, FsError>(fs.mkdirAll(a, folder.asStr()))
+  _ = expectOk<bool, FsError>(fs.mkdirAll(a, other.asStr()))
+  sleepNs(CLOCK_TICK_NS)
+  const unitKey = Key128.hash("unit")
+  var none: &[ByteBuf] = {}
+  // A folder that the owner knew before the search changes. In the last round the header is in it.
+  for (var appears: usize = 0; appears < 2; appears++) {
+    var records: [2]ByteBuf = { ByteBuf.new(a), ByteBuf.new(a) }
+    var outdated: [2]bool = {}
+    var before = StatBatch.new(a)
+    const known = expectOk(before.stat(folder.asBytes()))
+    var paths = Vec<ByteBuf>.new(a)
+    _ = expectOk(paths.push(expectOk(main.clone(a))))
+    _ = expectOk(paths.push(expectOk(folder.clone(a))))
+    _ = expectOk(paths.push(expectOk(other.clone(a))))
+    var inputs = expectOk(UnitInputs.fromPaths(a, paths.asSlice()))
+    inputs.absentKnown = true
+    const names: [5]str = { "h.h", "sub/h.h", "i.h", "sub/i.h", "h.h" }
+    for (var i: usize = 0; i < 5; i++) {
+      _ = expectOk(inputs.absent.push(expectOk(path_mod.join(a, i == 4 ? other.asStr() : folder.asStr(), names[i]))))
+    }
+    var owner = expectOk(PersistCache.openAt(a, expectOk(td.join("c1")).asStr(), RetentionPolicy.defaultPolicy()))
+    var plain = expectOk(PersistCache.openAt(a, expectOk(td.join("c2")).asStr(), RetentionPolicy.defaultPolicy()))
+    plain.opened = owner.opened
+    _ = expectOk(owner.noteFolder(folder.asBytes(), known))
+    _ = expectOk(plain.noteFolder(folder.asBytes(), known))
+    var file = expectOk(path_mod.join(a, folder.asStr(), appears == 1 ? "h.h" : "unrelated.h"))
+    _ = expectOk<bool, FsError>(fs.writeFile(a, file.asStr(), "int h;\n"))
+    _ = expectOk(plain.storeUnitFragment(unitKey, false, &inputs, "", "X86", "", "", LeafMode.Disabled, "", none, none, ""))
+    {
+      var thread = expectOk(unsafe { PersistCache.worker(a, &owner) })
+      _ = expectOk(thread.storeUnitFragment(unitKey, false, &inputs, "", "X86", "", "", LeafMode.Disabled, "", none, none, ""))
+      var runs = Vec<StagedDiskRecords>.new(a)
+      _ = expectOk(runs.push(thread.takeStaged()))
+      _ = expectOk(owner.mergeWorkers(runs.asMutSlice()))
+      const seen = thread.takeSeen()
+      _ = expectOk(owner.addSeen(&seen))
+    }
+    var handles: [2]*const PersistCache = { &owner, &plain }
+    for (var i: usize = 0; i < 2; i++) {
+      const handle = unsafe { &*handles[i] }
+      outdated[i] = handle.isOutdated
+      if let .Some(disk) = &handle.disk { _ = expectOk(records[i].pushBytes(expectSome<&[u8]>(disk.getSlice(unitKey)))) }
+    }
+    expectTrue(records[0].len() != 0 && sameBytes(records[0].asBytes(), records[1].asBytes()))
+    expectEqual(outdated[0], outdated[1])
+    expectTrue(outdated[0] == (appears == 1))
+    expectEqual(owner.sources.paths.len(), plain.sources.paths.len())
+    expectEqual(owner.folders.paths.len(), plain.folders.paths.len())
+  }
+}
+
+test "c.persist_cache a build whose threads saw a folder in different states is not recorded as a whole" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var folder = expectOk(td.join("first"))
+  var cacheDir = expectOk(td.join("cache"))
+  _ = expectOk<bool, FsError>(fs.mkdirAll(a, folder.asStr()))
+  sleepNs(CLOCK_TICK_NS)
+  var paths = Vec<ByteBuf>.new(a)
+  _ = expectOk(paths.push(expectOk(folder.clone(a))))
+  var none: &[ByteBuf] = {}
+  var noObjects: &[LinkedObject] = {}
+  const key = Key128.hash("build")
+  for (var changes: usize = 0; changes < 2; changes++) {
+    {
+      var owner = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+      for (var i: usize = 0; i < 2; i++) {
+        var thread = expectOk(unsafe { PersistCache.worker(a, &owner) })
+        _ = expectOk(thread.folders.stat(folder.asBytes()))
+        // Something that no unit has looked for.
+        if (i == 0 && changes == 1) {
+          var file = expectOk(path_mod.join(a, folder.asStr(), "new.h"))
+          _ = expectOk<bool, FsError>(fs.writeFile(a, file.asStr(), "int h;\n"))
+        }
+        if (i == 1) { thread.folders = UnitInputStats.new(a, true) }
+        _ = expectOk(thread.folders.stat(folder.asBytes()))
+        const seen = thread.takeSeen()
+        _ = expectOk(owner.addSeen(&seen))
+      }
+      expectTrue(owner.isOutdated == (changes == 1))
+      _ = expectOk(owner.recordNoOpBuild(key, false, paths.asSlice(), noObjects, none, none, ""))
+      _ = expectOk(owner.flush())
+    }
+    var next = expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
+    const hit = expectOk(next.tryNoOpHit(key, true))
+    expectTrue(Type.isVariant(&hit, .Some) == (changes == 0))
   }
 }
 
