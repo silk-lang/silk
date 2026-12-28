@@ -1,0 +1,2356 @@
+//! Runs a `const fn` that only uses integers of up to 64 bits, arrays, structs and strings as flat code.
+//!
+//! `lang.static_eval` walks the tree of a function anew for each step and makes a `ConstVal` of every value. A table
+//! that a loop fills costs thousands of instructions per entry that way. Here the body is translated once: a value
+//! is one cell of 64 bits for each number in it, and a string is the place of its first byte and its length.
+//!
+//! This is only a shortcut. What the translation does not know, and everything that is an error, has no result
+//! here. The call then runs in `lang.static_eval` from its start, which knows the rest and words the errors. Nothing
+//! is lost by that, because a call changes nothing but its own locals. Steps count as they do there.
+import c.ident { IdentTable }
+import c.int128 { I128, U128 }
+import lang.const_eval { commonOperandType, zeroConstVal }
+import lang.const_val { ConstList, ConstVal }
+import lang.diag { DiagCode }
+import lang.scope { DeclKind }
+import lang.slices as Slices
+import lang.type { ArrayKind, ScalarKind, TagKind, TypeArena, TypeId, TypeKind }
+import lang.typed_tree {
+  BinaryOpKind,
+  BuiltinKind,
+  ExprKind,
+  FileSymbol,
+  InitKind,
+  NO_CONST,
+  NO_DECL,
+  NO_EXPR,
+  NO_INIT,
+  StmtExprNode,
+  StmtExprNodeKind,
+  TypedDecl,
+  TypedExpr,
+  TypedUnit,
+  UnaryOpKind,
+}
+import semantic.ctarget { CTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.sync.atomic { AtomicU32 }
+
+/// Compiled `const fn` / instantiated generic `const fn<T>` AST stored in `DeclSession.constFnBodies`.
+pub owned struct ConstFnBody {
+  pub keyDeclId: u32,
+  pub keyTemplateIdx: u32,
+  pub monoArgTypes: Vec<TypeId>,
+  pub paramLocalIds: Vec<u32>,
+  pub paramTypes: Vec<TypeId>,
+  pub retTy: TypeId,
+  pub bodyTyped: TypedUnit,
+  pub rootStmtId: u32,
+  /// Link symbol of a closure hoisted out of a constant; empty for a `const fn` (`S12e`).
+  pub symbol: ByteBuf,
+  pub inProgress: bool,
+  pub evaluatedOk: bool,
+  pub flat: Fitness,
+}
+
+/// What is found out about a function once, for the calls of all constants.
+pub owned struct Fitness {
+  /// About how many expressions it takes to translate it, with its frame and constants. That many steps of its own make a
+  /// translation worth it.
+  pub size: u64,
+  /// The declarations of the functions that it calls.
+  callees: Vec<u32>,
+  /// Whether it can run as flat code with all that it reaches: `FIT`, `UNFIT`, 0 as long as nobody asked, or `WAITS` plus the
+  /// number of a function that was still being parsed. Each answer is final.
+  reach: AtomicU32,
+}
+
+const FIT: u32 = 1
+const UNFIT: u32 = 2
+const WAITS: u32 = 3
+
+impl Fitness {
+  /// For a function without a body yet.
+  pub fn none(a: AllocRef) -> Self { return { .size = 0, .callees = Vec<u32>.new(a), .reach = AtomicU32.new(UNFIT) } }
+}
+
+/// Immutable session view passed into CTFE execution (keeps `StaticEval` decoupled from `Parser`).
+pub struct EvalContext<'a> {
+  pub types: &'a TypeArena,
+  pub constVals: &'a [ConstVal],
+  pub constFnBodies: &'a [ConstFnBody],
+  pub unitDecls: &'a [TypedDecl],
+  /// The declarations of the file while a body is parsed, which has none of its own.
+  pub fileSymbols: &'a [FileSymbol],
+  pub linkNames: &'a [ByteBuf],
+  pub target: &'a CTarget,
+  pub idents: &'a IdentTable,
+}
+
+/// The most cells of one value and of the frames together.
+const MAX_CELLS: u64 = 1048576
+/// The most cells of constants.
+const MAX_DATA: u64 = 2097152
+/// Stands for the count of an index that was checked before.
+const CHECKED: u32 = ~0u32
+/// A function is translated when it took as many steps of its own in `lang.static_eval` as its translation is worth, over all
+/// constants, but at least so many. A call that gets there starts over as flat code: only the outermost one that can, and
+/// if flat code has to stop, for whatever reason, the evaluation goes on without it. So little is ever done twice.
+const FIRST_STEPS: u64 = 64
+/// How much may be translated for each step that was taken: 1 for an expression or statement, which can count twice, and 1
+/// for eight numbers or bytes of a constant. The size that `judge` finds leaves out the bytes, so this is generous.
+const MADE_PER_STEP: u64 = 4
+/// How often flat code of a function may have to stop before it stays in `lang.static_eval`.
+const MAX_STRIKES: u32 = 2
+/// How many steps may be thrown away for flat code that has to stop, besides an eighth of all steps in `lang.static_eval`.
+const MAX_WASTED: u64 = 2000
+/// The most instructions, and cells of constants or of the frames, that are kept for the next evaluation.
+const MAX_KEPT: usize = 131072
+/// Large values cost more here than there, where copies share them. So there may be only so much of that for each
+/// step: 1 for a number that is converted, copied or cleared, 8 for each in a struct or string that is converted.
+const WORK_PER_STEP: u64 = 16
+const NO_STMT: u32 = ~0u32
+
+enum Op : u8 {
+  Nop,
+  /// The call needs `lang.static_eval`.
+  Give,
+  /// dst = a | b << 32
+  Const,
+  /// dst.. = a.., c cells
+  Copy,
+  CopyData,
+  Zero,
+  /// dst = the cell at b + a, where a < c
+  Load,
+  LoadData,
+  /// The cell at dst + a = b, where a < c
+  Store,
+  /// dst.. = the c cells at b + a
+  LoadMany,
+  LoadManyData,
+  /// The c cells at dst + a = b..
+  StoreMany,
+  /// dst = a * b, where a < c
+  Index,
+  /// dst = byte b of the string at a
+  Byte,
+  SameText,
+  /// The string at dst = the bytes b..c of the string at a
+  Cut,
+  Extend,
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Mod,
+  And,
+  Xor,
+  Or,
+  Shl,
+  Shr,
+  Lt,
+  Le,
+  Eq,
+  Ne,
+  Clz,
+  Ctz,
+  Popcount,
+  Bswap,
+  Jump,
+  JumpIf,
+  JumpUnless,
+  /// Calls function a, whose frame starts at b, for a result at dst
+  Call,
+  /// Returns the c cells at a
+  Return,
+}
+
+/// An instruction on cells of the frame. `width` and `isSigned` are those of the type of the result.
+struct Ins {
+  op: Op,
+  width: u8,
+  isSigned: bool,
+  /// `b` is a number, extended from 32 bits.
+  hasNumber: bool,
+  /// The steps up to here since the instruction before.
+  steps: u32,
+  dst: u32,
+  a: u32,
+  b: u32,
+  c: u32,
+}
+
+/// What is known of a function apart from its body.
+struct FlatFn {
+  isReady: bool,
+  start: u32,
+  frame: u32,
+  /// What the arguments and the result of a call count for in `WORK_PER_STEP`, and the cells of the result.
+  args: u64,
+  result: u64,
+  count: u32,
+  /// The steps of its own since it was translated last.
+  spent: u64,
+  /// The steps that an evaluation has to take before a call of it does not stop for its work, as far as that is known.
+  need: u64,
+  strikes: u32,
+  /// Whether its last start as flat code was not worth the steps that it threw away.
+  isWary: bool,
+  /// A function on its way that was not worth a translation yet, plus 1.
+  waits: u32,
+}
+
+/// How running flat code ends: with a result, with an error or the step limit, with too much work, at a
+/// function that is not worth a translation yet, or because a function was not as fit as it looked.
+enum End { Done, Failed, Worked, Early, Unfit }
+
+struct CallFrame { back: usize, base: usize, dst: usize, function: usize }
+
+/// The functions of a module that were translated, and what else its evaluations share. All numbers in here, of types, constants
+/// and functions, stay good, because a session only adds to them.
+pub owned struct Flat {
+  code: Vec<Ins>,
+  data: Vec<u64>,
+  cells: Vec<u64>,
+  functions: Vec<FlatFn>,
+  /// Where constants are, by number and type.
+  consts: Vec<u64>,
+  constAt: HashMap<u64, u32>,
+  /// The first function with each declaration, and how many are in there.
+  bodyOf: HashMap<u32, u32>,
+  bodies: usize,
+  /// The steps in `lang.static_eval`, and those of them that were taken again because flat code had to stop.
+  spent: u64,
+  wasted: u64,
+  sizes: Sizes,
+  calls: Vec<CallFrame>,
+  /// What counts for `WORK_PER_STEP` in this evaluation, and the sizes of the functions it translated.
+  work: Work,
+  made: u64,
+  /// Whether it had to stop once in this evaluation.
+  isOff: bool,
+  waitsFor: usize,
+  /// The calls that ran to their end here.
+  pub runs: u64,
+}
+
+/// An integer type of at most 64 bits, else a width of 0.
+struct Shape { width: u32, isSigned: bool }
+
+fn shapeOf(ty: TypeId, ctx: &EvalContext) -> Shape {
+  if (!ty.isValid() || !ctx.types.isInteger(ty)) { return { .width = 0, .isSigned = false } }
+  const width = ctx.types.integerWidthBits(ty, ctx.target)
+  return { .width = width <= 64 ? width : 0, .isSigned = ctx.types.isSignedInteger(ty, ctx.target) }
+}
+
+fn extend(value: u64, width: u32, isSigned: bool) -> u64 {
+  if (width >= 64) { return value }
+  const up = value << (64 - width)
+  return isSigned ? @cast<u64>(@cast<i64>(up) >> (64 - width)) : up >> (64 - width)
+}
+
+/// What it takes to convert a value for flat code, and to make one of its result, in the unit of `WORK_PER_STEP`. Without
+/// the bytes of strings.
+struct Cost { put: u64, get: u64 }
+
+/// That for each struct, array and string, and for each number in a struct. A number in an array takes less.
+const COST_OF_MANY: u64 = 48
+const COST_OF_FIELD: u64 = 24
+
+/// The size of a record in cells, where the places of its fields begin in `Sizes.fields`, and the cost of its fields.
+struct Record { size: u32, first: u32, cost: Cost }
+
+owned struct Sizes { records: HashMap<u32, Record>, fields: Vec<u32> }
+
+impl Sizes {
+  fn new(a: AllocRef) -> Self { return { .records = HashMap<u32, Record>.new(a), .fields = Vec<u32>.new(a) } }
+
+  /// How many cells a value of type `ty` takes, or 0 for what this does not know.
+  fn of(self: &mut Self, ty: TypeId, ctx: &EvalContext) -> Result<u32, AllocError> {
+    if (!ty.isValid()) { return .Ok(0) }
+    if (shapeOf(ty, ctx).width > 0) { return .Ok(1) }
+    const types = ctx.types
+    const node = types.node(types.unbrandValue(ty))
+    if (node.kind == TypeKind.Array) {
+      const each = try self.of(node.inner, ctx)
+      if (node.arrayKind != ArrayKind.Constant || each == 0 || node.arrayLen > MAX_CELLS) { return .Ok(0) }
+      const all = node.arrayLen * @cast<u64>(each)
+      return .Ok(all <= MAX_CELLS ? @cast<u32>(all) : 0)
+    }
+    if (node.kind != TypeKind.Tag) { return .Ok(0) }
+    return .Ok((try self.record(ty, ctx)).size)
+  }
+
+  fn record(self: &mut Self, ty: TypeId, ctx: &EvalContext) -> Result<Record, AllocError> {
+    const types = ctx.types
+    const tag = types.node(types.unbrandValue(ty)).tag
+    if let .Some(known) = self.records.get(&tag.index) { return .Ok(*known) }
+    const none: Record = { .size = 0, .first = 0, .cost = { .put = 0, .get = 0 } }
+    const record = types.tagRecord(tag)
+    if (!record.isComplete) { return .Ok(none) }
+    var out = none
+    if (Slices.isStrType(types, ty)) {
+      out.size = 2
+    } else if (record.kind == TagKind.Struct && !record.isTaggedEnum && !record.isSliceFatPtr && !record.isDynFatPtr && !record.isClosureFatPtr
+      && !record.isEffectVal && !record.isStaticVec && !record.isStaticStr && !types.hasDrop(ty)) {
+      const fields = record.fields.asSlice()
+      var places = try Vec<u32>.withCapacity(self.fields.allocator(), fields.len)
+      var all: u64 = 0
+      var cost = none.cost
+      for (var i: usize = 0; i < fields.len && all <= MAX_CELLS; i++) {
+        const each = fields[i].isBitField || fields[i].isFlexibleArray ? 0u32 : try self.of(fields[i].ty, ctx)
+        if (each == 0) {
+          all = 0
+          break
+        }
+        try places.push(@cast<u32>(all))
+        all += @cast<u64>(each)
+        const more = try self.costOf(fields[i].ty, ctx)
+        cost.put += more.put > COST_OF_FIELD ? more.put : COST_OF_FIELD
+        cost.get += more.get > COST_OF_FIELD ? more.get : COST_OF_FIELD
+      }
+      if (all > 0 && all <= MAX_CELLS) {
+        out = { .size = @cast<u32>(all), .first = @cast<u32>(self.fields.len()), .cost = cost }
+        try self.fields.pushSlice(places.asSlice())
+      }
+    }
+    _ = try self.records.insert(tag.index, out)
+    return .Ok(out)
+  }
+
+  /// What it takes to convert a value of the known type `ty`.
+  fn costOf(self: &mut Self, ty: TypeId, ctx: &EvalContext) -> Result<Cost, AllocError> {
+    if (shapeOf(ty, ctx).width > 0) { return .Ok({ .put = 1, .get = 8 }) }
+    const node = ctx.types.node(ctx.types.unbrandValue(ty))
+    if (node.kind == TypeKind.Array) {
+      const isFlat = shapeOf(node.inner, ctx).width > 0
+      const each: Cost = isFlat ? { .put = 2, .get = 8 } : try self.costOf(node.inner, ctx)
+      return .Ok({ .put = COST_OF_MANY + node.arrayLen * each.put, .get = COST_OF_MANY + node.arrayLen * each.get })
+    }
+    if (node.kind != TypeKind.Tag) { return .Ok({ .put = 0, .get = 0 }) }
+    const cost = (try self.record(ty, ctx)).cost
+    return .Ok({ .put = COST_OF_MANY + cost.put, .get = COST_OF_MANY + cost.get })
+  }
+
+  /// The place of field `index` in a record of the known type `ty`.
+  fn placeOf(self: &mut Self, ty: TypeId, index: usize, ctx: &EvalContext) -> Result<u32, AllocError> {
+    const record = try self.record(ty, ctx)
+    return .Ok(*self.fields.at(@cast<usize>(record.first) + index))
+  }
+}
+
+/// Whether `Maker` knows expressions like `ex`.
+fn isKnown(ex: &TypedExpr) -> bool {
+  return match ex.kind {
+    ExprKind.IntLit | ExprKind.CharLit | ExprKind.BoolLit | ExprKind.EnumConstRef | ExprKind.SizeofExpr | ExprKind.SizeofType
+      | ExprKind.AlignofType | ExprKind.StringLit | ExprKind.DeclRef | ExprKind.StaticVal | ExprKind.Subscript | ExprKind.BinaryOp
+      | ExprKind.Cast | ExprKind.Conditional | ExprKind.Call | ExprKind.CompoundLit | ExprKind.GenericSelection | ExprKind.BrandWrap
+      | ExprKind.BuiltinCall | ExprKind.Match | ExprKind.UnsafeBlock | ExprKind.SliceRange | ExprKind.CompileError => true,
+    ExprKind.MemberAccess => !ex.isArrow && ex.declId == NO_DECL,
+    ExprKind.StmtExpr => ex.extra != 1,
+    ExprKind.UnaryOp => match ex.unaryOp {
+      UnaryOpKind.AddrOf | UnaryOpKind.BorrowShared | UnaryOpKind.BorrowMut | UnaryOpKind.Deref => false,
+      _ => true,
+    },
+    _ => false,
+  }
+}
+
+fn isText(ty: TypeId, ctx: &EvalContext) -> bool { return shapeOf(ty, ctx).width == 0 && Slices.isStrType(ctx.types, ty) }
+
+pub fn resolveMemberFieldIdx(types: &TypeArena, recTy: TypeId, ex: &TypedExpr, idents: &IdentTable) -> Option<usize> {
+  const uq = types.unbrandValue(recTy)
+  const node = types.node(uq)
+  if (node.kind != TypeKind.Tag) {
+    return .None
+  }
+  const rec = types.tagRecord(node.tag)
+  const fs = rec.fields.asSlice()
+  if (ex.symIdent != ~0u32) {
+    const sp = idents.spelling(ex.symIdent)
+    var i: usize = 0
+    while (i < fs.len) {
+      if (fs[i].name.asBytes() == sp) {
+        return .Some(i)
+      }
+      i = i + 1usize
+    }
+  }
+  const fi = @cast<usize>(ex.fieldIndex)
+  if (fi < fs.len) {
+    return .Some(fi)
+  }
+  return .None
+}
+
+pub fn compoundAssignToBinOp(op: BinaryOpKind) -> BinaryOpKind {
+  return match op {
+    BinaryOpKind.MulAssign => BinaryOpKind.Mul,
+    BinaryOpKind.DivAssign => BinaryOpKind.Div,
+    BinaryOpKind.ModAssign => BinaryOpKind.Mod,
+    BinaryOpKind.AddAssign => BinaryOpKind.Add,
+    BinaryOpKind.SubAssign => BinaryOpKind.Sub,
+    BinaryOpKind.ShlAssign => BinaryOpKind.Shl,
+    BinaryOpKind.ShrAssign => BinaryOpKind.Shr,
+    BinaryOpKind.AndAssign => BinaryOpKind.BitAnd,
+    BinaryOpKind.XorAssign => BinaryOpKind.BitXor,
+    BinaryOpKind.OrAssign => BinaryOpKind.BitOr,
+    _ => op,
+  }
+}
+
+/// The type in which `lhs op= rhs` computes before the result converts to the type of `lhs`.
+pub fn compoundOperationType<'a>(op: BinaryOpKind, lhsTy: TypeId, rhsTy: TypeId, ctx: &EvalContext<'a>) -> TypeId {
+  const types = ctx.types
+  if (types.isImaginary(lhsTy) || types.isImaginary(rhsTy) || types.isComplex(lhsTy) || types.isComplex(rhsTy)
+    || !types.isArithmetic(lhsTy) || !types.isArithmetic(rhsTy)) {
+    return lhsTy
+  }
+  if (op == BinaryOpKind.Shl || op == BinaryOpKind.Shr) {
+    return types.integerPromote(lhsTy, 0, ctx.target)
+  }
+  return commonOperandType(lhsTy, rhsTy, types, ctx.target)
+}
+
+fn isAssignment(op: BinaryOpKind) -> bool { return op == BinaryOpKind.Assign || compoundAssignToBinOp(op) != op }
+
+/// Whether `op` writes nothing but the cell `dst`.
+fn writesOne(op: Op) -> bool {
+  return match op {
+    Op.Const | Op.Load | Op.LoadData | Op.Index | Op.Byte | Op.SameText | Op.Extend | Op.Add | Op.Sub | Op.Mul | Op.Div | Op.Mod | Op.And | Op.Xor
+      | Op.Or | Op.Shl | Op.Shr | Op.Lt | Op.Le | Op.Eq | Op.Ne | Op.Clz | Op.Ctz | Op.Popcount => true,
+    _ => false,
+  }
+}
+
+/// Whether values of both types have the same cells.
+fn sameValueType(x: TypeId, y: TypeId, ctx: &EvalContext) -> bool {
+  if (shapeOf(x, ctx).width > 0) { return shapeOf(y, ctx).width > 0 }
+  if (isText(x, ctx)) { return isText(y, ctx) }
+  if (!x.isValid() || !y.isValid()) { return false }
+  const a = ctx.types.unbrandValue(x)
+  const b = ctx.types.unbrandValue(y)
+  if (a.equals(b)) { return true }
+  const from = ctx.types.node(a)
+  const to = ctx.types.node(b)
+  if (from.kind != to.kind) { return false }
+  if (from.kind == TypeKind.Array) { return from.arrayLen == to.arrayLen && sameValueType(from.inner, to.inner, ctx) }
+  return from.kind == TypeKind.Tag && from.tag.index == to.tag.index
+}
+
+fn bitsIn(value: &ConstVal, shape: Shape, isBool: bool) -> Option<u64> {
+  if (!Type.isVariant(value, .Int)) { return .None }
+  const p = &Type.payload(value, .Int)
+  if (isBool) { return .Some(p.unsignedVal.isZero() ? 0 : 1) }
+  return .Some(extend(p.unsignedVal.lo, shape.width, shape.isSigned))
+}
+
+/// The cell for the integer `value` where an object of type `ty` holds it, also if it has another type.
+fn bitsOf(value: &ConstVal, ty: TypeId, ctx: &EvalContext) -> Option<u64> {
+  return bitsIn(value, shapeOf(ty, ctx), ctx.types.isBool(ty))
+}
+
+/// Writes the cells of `value`, of type `ty`, from `at` on: to `frame`, or to `data` without one. The bytes of strings
+/// go to the end of `data`, which may get as long as `room`.
+fn putValue(value: &ConstVal, ty: TypeId, ctx: &EvalContext, frame: Option<&mut [u64]>, at: usize, data: &mut Vec<u64>, room: u64, sizes: &mut Sizes) -> Result<bool, AllocError> {
+  const shape = shapeOf(ty, ctx)
+  const types = ctx.types
+  var target = frame
+  if (shape.width > 0) {
+    const bits = match bitsOf(value, ty, ctx) { .Some(b) => b, .None => { return .Ok(false) } }
+    if let .Some(cells) = &mut target { (*cells)[at] = bits } else { data.asMutSlice()[at] = bits }
+    return .Ok(true)
+  }
+  if (isText(ty, ctx)) {
+    const start = data.len()
+    if (Type.isVariant(value, .Str)) {
+      const bytes = (&Type.payload(value, .Str)).bytes.asBytes()
+      if (@cast<u64>(start + bytes.len) > room) { return .Ok(false) }
+      for (var i: usize = 0; i < bytes.len; i++) { try data.push(@cast<u64>(bytes[i])) }
+    } else if (Type.isVariant(value, .Slice)) {
+      const items = (&Type.payload(value, .Slice)).elements.asSlice()
+      // One that was never set has no place, unlike `""`. The cells are zero already.
+      if (items.len == 0) { return .Ok(true) }
+      if (@cast<u64>(start + items.len) > room) { return .Ok(false) }
+      for (var i: usize = 0; i < items.len; i++) {
+        try data.push(match bitsOf(&items[i], types.scalar(ScalarKind.UnsignedChar), ctx) { .Some(b) => b, .None => { return .Ok(false) } })
+      }
+    } else {
+      return .Ok(false)
+    }
+    const len = data.len() - start
+    if let .Some(cells) = &mut target {
+      (*cells)[at] = @cast<u64>(start)
+      (*cells)[at + 1] = @cast<u64>(len)
+    } else {
+      data.asMutSlice()[at] = @cast<u64>(start)
+      data.asMutSlice()[at + 1] = @cast<u64>(len)
+    }
+    return .Ok(true)
+  }
+  if (!Type.isVariant(value, .Aggregate) || (&Type.payload(value, .Aggregate)).isUnion || (try sizes.of(ty, ctx)) == 0) { return .Ok(false) }
+  // What an array or a record does not store is zero, and so are the cells.
+  const items = (&Type.payload(value, .Aggregate)).elements.asSlice()
+  const node = types.node(types.unbrandValue(ty))
+  if (node.kind == TypeKind.Array) {
+    const count = @cast<u64>(items.len) < node.arrayLen ? items.len : @cast<usize>(node.arrayLen)
+    const inner = shapeOf(node.inner, ctx)
+    if (inner.width > 0) {
+      const isBool = types.isBool(node.inner)
+      for (var i: usize = 0; i < count; i++) {
+        const bits = match bitsIn(&items[i], inner, isBool) { .Some(b) => b, .None => { return .Ok(false) } }
+        if let .Some(cells) = &mut target { (*cells)[at + i] = bits } else { data.asMutSlice()[at + i] = bits }
+      }
+      return .Ok(true)
+    }
+    const each = @cast<usize>(try sizes.of(node.inner, ctx))
+    for (var i: usize = 0; i < count; i++) {
+      const isPut = match &mut target {
+        .Some(cells) => try putValue(&items[i], node.inner, ctx, .Some(*cells), at + i * each, data, room, sizes),
+        .None => try putValue(&items[i], node.inner, ctx, .None, at + i * each, data, room, sizes),
+      }
+      if (!isPut) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+  const fields = types.tagRecord(node.tag).fields.asSlice()
+  var next = at
+  for (var i: usize = 0; i < items.len && i < fields.len; i++) {
+    const isPut = match &mut target {
+      .Some(cells) => try putValue(&items[i], fields[i].ty, ctx, .Some(*cells), next, data, room, sizes),
+      .None => try putValue(&items[i], fields[i].ty, ctx, .None, next, data, room, sizes),
+    }
+    if (!isPut) { return .Ok(false) }
+    next += @cast<usize>(try sizes.of(fields[i].ty, ctx))
+  }
+  return .Ok(true)
+}
+
+fn isZero(cells: &[u64]) -> bool {
+  for (var i: usize = 0; i < cells.len; i++) { if (cells[i] != 0) { return false } }
+  return true
+}
+
+fn numberOf(bits: u64, shape: Shape, ty: TypeId) -> ConstVal {
+  return shape.isSigned ? ConstVal.fromSigned(I128.fromI64(@cast<i64>(bits)), ty) : ConstVal.fromUnsigned(U128.fromU64(bits), ty)
+}
+
+/// The constant of type `ty` that `cells` hold. Adds the bytes of strings to `bytes`.
+fn constOf(a: AllocRef, cells: &[u64], ty: TypeId, data: &[u64], ctx: &EvalContext, sizes: &mut Sizes, bytes: &mut u64) -> Result<ConstVal, AllocError> {
+  const types = ctx.types
+  const base = types.unbrandValue(ty)
+  const shape = shapeOf(base, ctx)
+  if (shape.width > 0) { return .Ok(numberOf(cells[0], shape, base)) }
+  if (isText(ty, ctx)) {
+    if (cells[0] == 0) { return zeroConstVal(a, types, ty, ctx.target) }
+    const text = data[@cast<usize>(cells[0])..@cast<usize>(cells[0] + cells[1])]
+    *bytes += cells[1]
+    var out = try ByteBuf.withCapacity(a, text.len)
+    for (var i: usize = 0; i < text.len; i++) { try out.push(@cast<u8>(text[i])) }
+    return .Ok(ConstVal.Str { .bytes = out, .ty = ty })
+  }
+  const node = types.node(base)
+  var items = Vec<ConstVal>.new(a)
+  if (node.kind == TypeKind.Array) {
+    const each = @cast<usize>(try sizes.of(node.inner, ctx))
+    var count = @cast<usize>(node.arrayLen)
+    // Zeros at the end are not stored.
+    while (count > 0 && isZero(cells[(count - 1) * each..count * each])) { count-- }
+    try items.reserveExact(count)
+    const inner = shapeOf(node.inner, ctx)
+    if (inner.width > 0) {
+      const innerTy = types.unbrandValue(node.inner)
+      for (var i: usize = 0; i < count; i++) { try items.push(numberOf(cells[i], inner, innerTy)) }
+      count = 0
+    }
+    for (var i: usize = 0; i < count; i++) { try items.push(try constOf(a, cells[i * each..(i + 1) * each], node.inner, data, ctx, sizes, bytes)) }
+  } else {
+    const fields = types.tagRecord(node.tag).fields.asSlice()
+    var at: usize = 0
+    for (var i: usize = 0; i < fields.len; i++) {
+      const each = @cast<usize>(try sizes.of(fields[i].ty, ctx))
+      try items.push(try constOf(a, cells[at..at + each], fields[i].ty, data, ctx, sizes, bytes))
+      at += each
+    }
+  }
+  return .Ok(ConstVal.Aggregate { .elements = try ConstList.of(items), .activeUnionMember = -1, .isUnion = false, .ty = base })
+}
+
+fn countBits(op: Op, bits: u64, width: u32) -> u64 {
+  if (op == Op.Popcount) { return @cast<u64>(@popcount(bits)) }
+  if (op == Op.Bswap) {
+    var out: u64 = 0
+    var left = bits
+    for (var i: u32 = 0; i < width; i += 8) {
+      out = (out << 8) | (left & 255)
+      left >>= 8
+    }
+    return out
+  }
+  if (bits == 0) { return @cast<u64>(width) }
+  return op == Op.Ctz ? @cast<u64>(@ctz(bits)) : @cast<u64>(@clz(bits)) - @cast<u64>(64 - width)
+}
+
+/// How a `match` on numbers of one type compares them.
+pub struct Labels { shape: Shape, isBits: bool }
+
+pub fn labelsOf(ty: TypeId, ctx: &EvalContext) -> Labels {
+  const types = ctx.types
+  return { .shape = shapeOf(ty, ctx), .isBits = types.node(types.underlyingIntegerType(ty)).kind == TypeKind.BitInt }
+}
+
+impl Labels {
+  /// The low bits of the label `value`, or nothing if it equals no number of the type. The running program compares the low
+  /// 32 bits of a type that has no more.
+  pub fn bitsOf(self: &Self, value: I128) -> Option<u64> {
+    const shape = self.shape
+    const all = value.toU128Bits().lo
+    const low = shape.width > 32 ? all : extend(all, 32, shape.isSigned)
+    const bits = extend(low, shape.width, shape.isSigned)
+    return bits == low || !self.isBits && shape.width == 64 ? .Some(bits) : .None
+  }
+
+  /// Whether the label `label` equals the number with the low bits `value`, if it has any.
+  pub fn isSame(self: &Self, label: I128, value: Option<u64>) -> bool {
+    const bits = match value { .Some(known) => known, .None => { return false } }
+    if (self.shape.width == 0 || (self.shape.width >= 8 && @cast<u8>(label.toU128Bits().lo ^ bits) != 0)) { return false }
+    return match self.bitsOf(label) { .Some(wanted) => wanted == bits, .None => false }
+  }
+}
+
+/// The work of one call from the outside.
+struct Work {
+  /// All that counts for `WORK_PER_STEP` in this evaluation, and what of it only made room.
+  all: u64,
+  room: u64,
+  /// The steps before the call, and how many it takes at least to pay for the work without room.
+  before: u64,
+  need: u64,
+}
+
+/// Counts `count` cells of work. False if that is too much after `steps`.
+fn pays(work: &mut Work, count: u64, steps: u64) -> bool {
+  work.all += count
+  const need = (work.all - work.room) / WORK_PER_STEP + 1 + work.before
+  if (need > steps && need - steps > work.need) { work.need = need - steps }
+  return work.all <= steps * WORK_PER_STEP
+}
+
+/// A number: a cell of the frame, or the number itself.
+struct Operand { isKnown: bool, value: u64 }
+
+fn known(value: u64) -> Operand { return { .isKnown = true, .value = value } }
+fn inCell(cell: u32) -> Operand { return { .isKnown = false, .value = @cast<u64>(cell) } }
+
+/// Where a value is: `base` in the frame or in the constants, plus the cell `index`, which is to be less than `count`.
+struct Place { isData: bool, base: u32, index: Option<u32>, count: u32 }
+
+/// An assignment to cells of locals, to any if it has an index.
+struct Write { cell: u32, count: u32 }
+
+/// A jump out of a loop or to its next turn, whose target comes later.
+struct OpenJump { at: u32, isBreak: bool, loop: u32 }
+
+owned struct Maker<'a> {
+  a: AllocRef,
+  flat: &'a mut Flat,
+  ctx: &'a EvalContext<'a>,
+  unit: &'a TypedUnit,
+  retTy: TypeId,
+  /// The cell of each local, by declaration.
+  locals: HashMap<u32, u32>,
+  writes: Vec<Write>,
+  jumps: Vec<OpenJump>,
+  /// The loops around, by number. The test and the step of a loop are outside of it.
+  loops: Vec<u32>,
+  loopCount: u32,
+  /// The next free cell and the most that were in use.
+  top: u32,
+  most: u32,
+  /// Steps that the next instruction takes along.
+  steps: u32,
+  /// No instruction before this one may change: a jump comes here.
+  label: u32,
+  isUnfit: bool,
+  /// What counts for `MADE_PER_STEP`, how much there may be, and whether it was more.
+  units: u64,
+  mayMake: u64,
+  isEarly: bool,
+}
+
+impl Maker {
+  fn sizeOf(self: &mut Self, ty: TypeId) -> Result<u32, AllocError> { return self.flat.sizes.of(ty, self.ctx) }
+
+  fn count(self: &mut Self, units: u64) {
+    self.units += units
+    if (self.units > self.mayMake) {
+      self.isEarly = true
+      self.isUnfit = true
+    }
+  }
+
+  fn here(self: &Self) -> u32 { return @cast<u32>(self.flat.code.len()) }
+
+  fn emit(self: &mut Self, op: Op, shape: Shape, dst: u32, a: u32, b: u32, c: u32) -> Result<u32, AllocError> {
+    const at = self.here()
+    try self.flat.code.push({
+      .op = op, .width = @cast<u8>(shape.width), .isSigned = shape.isSigned, .hasNumber = false, .steps = self.steps, .dst = dst, .a = a, .b = b, .c = c,
+    })
+    self.steps = 0
+    return .Ok(at)
+  }
+
+  fn plain(self: &mut Self, op: Op, dst: u32, a: u32, b: u32, c: u32) -> Result<u32, AllocError> {
+    return self.emit(op, { .width = 64, .isSigned = false }, dst, a, b, c)
+  }
+
+  fn mark(self: &mut Self) -> Result<u32, AllocError> {
+    if (self.steps > 0) { _ = try self.plain(Op.Nop, 0, 0, 0, 0) }
+    self.label = self.here()
+    return .Ok(self.label)
+  }
+
+  fn aim(self: &mut Self, jump: u32, target: u32) { self.flat.code.asMutSlice()[@cast<usize>(jump)].b = target }
+
+  /// The jump `jump` comes here.
+  fn land(self: &mut Self, jump: u32) -> Result<bool, AllocError> {
+    const target = try self.mark()
+    self.aim(jump, target)
+    return .Ok(true)
+  }
+
+  fn jumpOn(self: &mut Self, op: Op, test: Operand) -> Result<u32, AllocError> {
+    const cell = try self.cellOf(test)
+    return self.plain(op, 0, cell, 0, 0)
+  }
+
+  /// Something that only `lang.static_eval` can do.
+  fn giveUp(self: &mut Self) -> Result<Operand, AllocError> {
+    self.isUnfit = true
+    return .Ok(known(0))
+  }
+
+  fn take(self: &mut Self, count: u32) -> u32 {
+    const cell = self.top
+    self.top += count
+    if (self.top > self.most) { self.most = self.top }
+    if (@cast<u64>(self.top) > MAX_CELLS) { self.isUnfit = true }
+    return cell
+  }
+
+  fn cellOf(self: &mut Self, x: Operand) -> Result<u32, AllocError> {
+    if (!x.isKnown) { return .Ok(@cast<u32>(x.value)) }
+    const cell = self.take(1)
+    _ = try self.setNumber(cell, x.value)
+    return .Ok(cell)
+  }
+
+  fn setNumber(self: &mut Self, dst: u32, value: u64) -> Result<u32, AllocError> {
+    return self.plain(Op.Const, dst, @cast<u32>(value & 0xffffffff), @cast<u32>(value >> 32), 0)
+  }
+
+  /// `x` in the cell `dst`. The instruction that made it writes there where nothing else sees its cell.
+  fn move_(self: &mut Self, dst: u32, x: Operand, free: u32) -> Result<bool, AllocError> {
+    if (x.isKnown) {
+      _ = try self.setNumber(dst, x.value)
+      return .Ok(true)
+    }
+    const cell = @cast<u32>(x.value)
+    if (cell == dst) { return .Ok(true) }
+    const count = self.here()
+    if (cell >= free && count > self.label && count > 0) {
+      var last = &mut self.flat.code.asMutSlice()[@cast<usize>(count - 1)]
+      if (last.dst == cell && writesOne(last.op)) {
+        last.dst = dst
+        return .Ok(true)
+      }
+    }
+    _ = try self.plain(Op.Copy, dst, cell, 0, 1)
+    return .Ok(true)
+  }
+
+  /// `op` on `a` and `b`, whose second operand can be a number.
+  fn operate(self: &mut Self, op: Op, shape: Shape, a: Operand, b: Operand) -> Result<Operand, AllocError> {
+    const left = try self.cellOf(a)
+    const isShort = b.isKnown && extend(b.value, 32, true) == b.value
+    const right = isShort ? @cast<u32>(b.value & 0xffffffff) : try self.cellOf(b)
+    const dst = self.take(1)
+    const at = try self.emit(op, shape, dst, left, right, 0)
+    self.flat.code.asMutSlice()[@cast<usize>(at)].hasNumber = isShort
+    return .Ok(inCell(dst))
+  }
+
+  /// A number of type `from` as one of type `to`.
+  fn convert(self: &mut Self, x: Operand, from: TypeId, to: TypeId) -> Result<Operand, AllocError> {
+    const old = shapeOf(from, self.ctx)
+    const new = shapeOf(to, self.ctx)
+    if (old.width == 0 || new.width == 0) { return self.giveUp() }
+    if (self.ctx.types.isBool(to)) {
+      if (self.ctx.types.isBool(from)) { return .Ok(x) }
+      if (x.isKnown) { return .Ok(known(x.value != 0 ? 1 : 0)) }
+      return self.operate(Op.Ne, new, x, known(0))
+    }
+    if (old.isSigned == new.isSigned ? old.width <= new.width : !old.isSigned && old.width < new.width) { return .Ok(x) }
+    if (x.isKnown) { return .Ok(known(extend(x.value, new.width, new.isSigned))) }
+    const dst = self.take(1)
+    _ = try self.emit(Op.Extend, new, dst, @cast<u32>(x.value), 0, 0)
+    return .Ok(inCell(dst))
+  }
+
+  /// Whether an assignment since there were `since` of them can change the cell `cell`.
+  fn changes(self: &Self, since: usize, cell: u32) -> bool {
+    for (var i = since; i < self.writes.len(); i++) {
+      const to = self.writes.at(i)
+      if (to.count == CHECKED || (to.cell <= cell && cell < to.cell + to.count)) { return true }
+    }
+    return false
+  }
+
+  /// Gives up if `x`, read before `since`, does not hold any more.
+  fn keep(self: &mut Self, x: Operand, since: usize) -> Result<bool, AllocError> {
+    if (!x.isKnown && self.changes(since, @cast<u32>(x.value))) { _ = try self.giveUp() }
+    return .Ok(true)
+  }
+
+  fn keepPlace(self: &mut Self, place: Place, since: usize) -> Result<bool, AllocError> {
+    if let .Some(index) = place.index { return self.keep(inCell(index), since) }
+    return .Ok(true)
+  }
+
+  /// Translates `value` of type `ty` into the constants from `at` on.
+  fn putConst(self: &mut Self, value: &ConstVal, ty: TypeId, at: usize, room: u64) -> Result<bool, AllocError> {
+    return putValue(value, ty, self.ctx, .None, at, &mut self.flat.data, room, &mut self.flat.sizes)
+  }
+
+  fn constPlace(self: &mut Self, index: u32, ty: TypeId) -> Result<Option<Place>, AllocError> {
+    const count = try self.sizeOf(ty)
+    if (index == NO_CONST || count == 0) { return .Ok(.None) }
+    const key = @cast<u64>(index) << 32 | @cast<u64>(ty.index)
+    if let .Some(at) = self.flat.constAt.get(&key) { return .Ok(.Some({ .isData = true, .base = *at, .index = .None, .count = CHECKED })) }
+    const at = self.flat.data.len()
+    const cost = try self.flat.sizes.costOf(ty, self.ctx)
+    self.count(cost.put / 16)
+    if (@cast<u64>(at) + @cast<u64>(count) > MAX_DATA || self.isUnfit) { return .Ok(.None) }
+    try self.flat.data.pushRepeated(0, @cast<usize>(count))
+    const start = self.flat.data.len()
+    const room = @cast<u64>(start) + (self.mayMake - self.units) * 8
+    if (!(try self.putConst(&self.ctx.constVals[@cast<usize>(index)], ty, at, room < MAX_DATA ? room : MAX_DATA))) {
+      // There may be more room later.
+      if (room < MAX_DATA) {
+        self.isEarly = true
+        self.isUnfit = true
+      }
+      return .Ok(.None)
+    }
+    self.count(@cast<u64>(self.flat.data.len() - start) / 8)
+    try self.flat.consts.push(key)
+    _ = try self.flat.constAt.insert(key, @cast<u32>(at))
+    return .Ok(.Some({ .isData = true, .base = @cast<u32>(at), .index = .None, .count = CHECKED }))
+  }
+
+  fn localOf(self: &Self, ex: &TypedExpr) -> Option<u32> {
+    if (ex.declScopeDepth == 0 || ex.declId == NO_DECL) { return .None }
+    return match self.locals.get(&ex.declId) { .Some(cell) => .Some(*cell), .None => .None }
+  }
+
+  /// The place of `id`. `isRead` for its value, which each step on the way counts for, else for something to write to.
+  fn place(self: &mut Self, id: u32, isRead: bool) -> Result<Option<Place>, AllocError> {
+    self.count(1)
+    if (self.isUnfit || id == NO_EXPR) { return .Ok(.None) }
+    const ex = self.unit.exprRef(id)
+    const types = self.ctx.types
+    if (isRead) { self.steps++ }
+    match ex.kind {
+      ExprKind.DeclRef => {
+        if let .Some(cell) = self.localOf(ex) { return .Ok(.Some({ .isData = false, .base = cell, .index = .None, .count = CHECKED })) }
+        return isRead ? self.constPlace(ex.constValIdx, ex.ty) : .Ok(.None)
+      },
+      ExprKind.StaticVal => { return isRead ? self.constPlace(ex.constValIdx, ex.ty) : .Ok(.None) },
+      ExprKind.BrandWrap | ExprKind.GenericSelection => { return self.place(ex.lhs, isRead) },
+      ExprKind.MemberAccess => {
+        const recTy = self.unit.exprRef(ex.lhs).ty
+        if (ex.isArrow || ex.declId != NO_DECL || (try self.sizeOf(recTy)) == 0 || isText(recTy, self.ctx)) { return .Ok(.None) }
+        const field = match resolveMemberFieldIdx(types, recTy, ex, self.ctx.idents) { .Some(at) => at, .None => { return .Ok(.None) } }
+        var place = match try self.place(ex.lhs, isRead) { .Some(p) => p, .None => { return .Ok(.None) } }
+        place.base += try self.flat.sizes.placeOf(recTy, field, self.ctx)
+        return .Ok(.Some(place))
+      },
+      ExprKind.Subscript => {
+        const base = self.unit.exprRef(ex.lhs)
+        const node = types.node(types.unbrandValue(base.ty))
+        const each = try self.sizeOf(ex.ty)
+        const indexEx = self.unit.exprRef(ex.rhs)
+        if (node.kind != TypeKind.Array || base.kind == ExprKind.StringLit || each == 0 || (try self.sizeOf(base.ty)) == 0
+          || shapeOf(indexEx.ty, self.ctx).width == 0) { return .Ok(.None) }
+        const count = @cast<u32>(node.arrayLen)
+        const place = match try self.place(ex.lhs, isRead) { .Some(p) => p, .None => { return .Ok(.None) } }
+        const since = self.writes.len()
+        const index = try self.number(ex.rhs, true)
+        try self.keepPlace(place, since)
+        return self.element(place, index, each, count)
+      },
+      _ => {
+        if (!isRead) { return .Ok(.None) }
+        // A value that is nowhere yet.
+        self.steps--
+        const count = try self.sizeOf(ex.ty)
+        if (count == 0) { return .Ok(.None) }
+        const cell = self.take(count)
+        try self.value(id, cell)
+        return .Ok(.Some({ .isData = false, .base = cell, .index = .None, .count = CHECKED }))
+      },
+    }
+  }
+
+  /// Element `index` of the array at `from`, whose `count` elements take `each` cells.
+  fn element(self: &mut Self, from: Place, index: Operand, each: u32, count: u32) -> Result<Option<Place>, AllocError> {
+    var place = from
+    if (index.isKnown) {
+      if (index.value >= @cast<u64>(count)) { return .Ok(.None) }
+      place.base += @cast<u32>(index.value) * each
+      return .Ok(.Some(place))
+    }
+    const cell = @cast<u32>(index.value)
+    if let .Some(old) = place.index {
+      const more = self.take(1)
+      _ = try self.plain(Op.Index, more, cell, each, count)
+      const sum = try self.operate(Op.Add, { .width = 64, .isSigned = false }, inCell(old), inCell(more))
+      place.index = .Some(@cast<u32>(sum.value))
+      return .Ok(.Some(place))
+    }
+    if (each == 1) {
+      place.index = .Some(cell)
+      place.count = count
+      return .Ok(.Some(place))
+    }
+    const more = self.take(1)
+    _ = try self.plain(Op.Index, more, cell, each, count)
+    place.index = .Some(more)
+    return .Ok(.Some(place))
+  }
+
+  fn load(self: &mut Self, place: Place) -> Result<Operand, AllocError> {
+    if let .Some(index) = place.index {
+      const dst = self.take(1)
+      _ = try self.plain(place.isData ? Op.LoadData : Op.Load, dst, index, place.base, place.count)
+      return .Ok(inCell(dst))
+    }
+    return .Ok(place.isData ? known(self.flat.data.asSlice()[@cast<usize>(place.base)]) : inCell(place.base))
+  }
+
+  /// Copies the `count` cells at `place` to `dst`.
+  fn copyFrom(self: &mut Self, place: Place, dst: u32, count: u32) -> Result<bool, AllocError> {
+    if let .Some(index) = place.index {
+      if (count == 1) {
+        _ = try self.plain(place.isData ? Op.LoadData : Op.Load, dst, index, place.base, place.count)
+        return .Ok(true)
+      }
+      _ = try self.plain(place.isData ? Op.LoadManyData : Op.LoadMany, dst, index, place.base, count)
+    } else {
+      _ = try self.plain(place.isData ? Op.CopyData : Op.Copy, dst, place.base, 0, count)
+    }
+    return .Ok(true)
+  }
+
+  /// Runs `id` for the string that it is, and gives the cell of its place.
+  fn text(self: &mut Self, id: u32) -> Result<Option<u32>, AllocError> {
+    const ex = self.unit.exprRef(id)
+    if (!isText(ex.ty, self.ctx)) { return .Ok(.None) }
+    const place = match try self.place(id, true) { .Some(p) => p, .None => { return .Ok(.None) } }
+    if (!place.isData && Type.isVariant(&place.index, .None)) { return .Ok(.Some(place.base)) }
+    const dst = self.take(2)
+    return .Ok((try self.copyFrom(place, dst, 2)) ? .Some(dst) : .None)
+  }
+
+  /// The value of an integer expression. Without `isUsed`, `x++` need not keep what `x` was.
+  fn number(self: &mut Self, id: u32, isUsed: bool) -> Result<Operand, AllocError> {
+    self.count(1)
+    if (self.isUnfit) { return .Ok(known(0)) }
+    if (id == NO_EXPR) { return self.giveUp() }
+    const ex = self.unit.exprRef(id)
+    const shape = shapeOf(ex.ty, self.ctx)
+    if (shape.width == 0) { return self.giveUp() }
+    match ex.kind {
+      ExprKind.IntLit | ExprKind.CharLit | ExprKind.BoolLit | ExprKind.EnumConstRef | ExprKind.SizeofExpr | ExprKind.SizeofType | ExprKind.AlignofType => {
+        self.steps++
+        if (ex.constValIdx == NO_CONST) { return self.giveUp() }
+        return match bitsOf(&self.ctx.constVals[@cast<usize>(ex.constValIdx)], ex.ty, self.ctx) { .Some(bits) => .Ok(known(bits)), .None => self.giveUp() }
+      },
+      ExprKind.DeclRef | ExprKind.StaticVal => { return self.read(id) },
+      ExprKind.MemberAccess => {
+        const recTy = self.unit.exprRef(ex.lhs).ty
+        if (!isText(recTy, self.ctx) || ex.isArrow || ex.declId != NO_DECL) { return self.read(id) }
+        self.steps++
+        if (!(ex.symIdent != ~0u32 && self.ctx.idents.spelling(ex.symIdent) == "len") && ex.fieldIndex != 1) { return self.giveUp() }
+        return match try self.text(ex.lhs) { .Some(cell) => .Ok(inCell(cell + 1)), .None => self.giveUp() }
+      },
+      ExprKind.Subscript => {
+        if (!isText(self.unit.exprRef(ex.lhs).ty, self.ctx)) { return self.read(id) }
+        self.steps++
+        const text = match try self.text(ex.lhs) { .Some(cell) => cell, .None => { return self.giveUp() } }
+        const since = self.writes.len()
+        const index = try self.number(ex.rhs, true)
+        try self.keep(inCell(text), since)
+        const at = try self.cellOf(index)
+        const dst = self.take(1)
+        _ = try self.emit(Op.Byte, shape, dst, text, at, 0)
+        return .Ok(inCell(dst))
+      },
+      ExprKind.BrandWrap => {
+        self.steps++
+        const x = try self.number(ex.lhs, true)
+        return self.convert(x, self.unit.exprRef(ex.lhs).ty, ex.ty)
+      },
+      ExprKind.Cast => {
+        self.steps++
+        const from = self.unit.exprRef(ex.lhs).ty
+        const x = try self.number(ex.lhs, true)
+        return self.convert(x, from, ex.ty)
+      },
+      ExprKind.UnaryOp => { return self.unary(ex, shape, isUsed) },
+      ExprKind.BinaryOp => { return self.binary(ex, shape) },
+      ExprKind.BuiltinCall => { return self.builtin(ex, shape) },
+      ExprKind.Call | ExprKind.Conditional | ExprKind.Match | ExprKind.StmtExpr | ExprKind.UnsafeBlock | ExprKind.GenericSelection => {
+        const dst = self.take(1)
+        try self.value(id, dst)
+        return .Ok(inCell(dst))
+      },
+      _ => { return self.giveUp() },
+    }
+  }
+
+  fn read(self: &mut Self, id: u32) -> Result<Operand, AllocError> {
+    return match try self.place(id, true) { .Some(place) => self.load(place), .None => self.giveUp() }
+  }
+
+  fn binary(self: &mut Self, ex: &TypedExpr, shape: Shape) -> Result<Operand, AllocError> {
+    const types = self.ctx.types
+    const op = ex.binaryOp
+    if (isAssignment(op)) { return self.assign(ex) }
+    self.steps++
+    if (op == BinaryOpKind.LogAnd || op == BinaryOpKind.LogOr) {
+      const dst = self.take(1)
+      const left = try self.number(ex.lhs, true)
+      const first = try self.convert(left, self.unit.exprRef(ex.lhs).ty, types.boolType())
+      try self.move_(dst, first, dst + 1)
+      const skip = try self.plain(op == BinaryOpKind.LogAnd ? Op.JumpUnless : Op.JumpIf, 0, dst, 0, 0)
+      const right = try self.number(ex.rhs, true)
+      const second = try self.convert(right, self.unit.exprRef(ex.rhs).ty, types.boolType())
+      try self.move_(dst, second, dst + 1)
+      try self.land(skip)
+      return .Ok(inCell(dst))
+    }
+    const lhsTy = self.unit.exprRef(ex.lhs).ty
+    const rhsTy = self.unit.exprRef(ex.rhs).ty
+    if ((op == BinaryOpKind.Eq || op == BinaryOpKind.Ne) && isText(lhsTy, self.ctx) && isText(rhsTy, self.ctx)) {
+      const left = match try self.text(ex.lhs) { .Some(cell) => cell, .None => { return self.giveUp() } }
+      const since = self.writes.len()
+      const right = match try self.text(ex.rhs) { .Some(cell) => cell, .None => { return self.giveUp() } }
+      try self.keep(inCell(left), since)
+      const dst = self.take(1)
+      _ = try self.plain(Op.SameText, dst, left, right, 0)
+      return op == BinaryOpKind.Eq ? .Ok(inCell(dst)) : self.operate(Op.Eq, shape, inCell(dst), known(0))
+    }
+    const left = try self.number(ex.lhs, true)
+    const since = self.writes.len()
+    const right = try self.number(ex.rhs, true)
+    try self.keep(left, since)
+    return self.compute(op, left, right, lhsTy, rhsTy, types.unbrandValue(ex.ty))
+  }
+
+  /// `x op y` in the type `dst`, as `evalBinaryConst` has it.
+  fn compute(self: &mut Self, op: BinaryOpKind, x: Operand, y: Operand, lhsTy: TypeId, rhsTy: TypeId, dst: TypeId) -> Result<Operand, AllocError> {
+    const types = self.ctx.types
+    const shape = shapeOf(dst, self.ctx)
+    const left = shapeOf(lhsTy, self.ctx)
+    const right = shapeOf(rhsTy, self.ctx)
+    if (shape.width == 0 || left.width == 0 || right.width == 0) { return self.giveUp() }
+    const compares = match op {
+      BinaryOpKind.Lt | BinaryOpKind.Le | BinaryOpKind.Gt | BinaryOpKind.Ge | BinaryOpKind.Eq | BinaryOpKind.Ne => true,
+      _ => false,
+    }
+    if (compares) {
+      var a = x
+      var b = y
+      var isSigned = left.isSigned
+      if (left.isSigned != right.isSigned) {
+        const common = commonOperandType(lhsTy, rhsTy, types, self.ctx.target)
+        isSigned = shapeOf(common, self.ctx).isSigned
+        a = try self.convert(x, lhsTy, common)
+        b = try self.convert(y, rhsTy, common)
+      }
+      const by: Shape = { .width = 1, .isSigned = isSigned }
+      return match op {
+        BinaryOpKind.Lt => self.operate(Op.Lt, by, a, b),
+        BinaryOpKind.Le => self.operate(Op.Le, by, a, b),
+        BinaryOpKind.Gt => self.operate(Op.Lt, by, b, a),
+        BinaryOpKind.Ge => self.operate(Op.Le, by, b, a),
+        BinaryOpKind.Eq => self.operate(Op.Eq, by, a, b),
+        _ => self.operate(Op.Ne, by, a, b),
+      }
+    }
+    const isBits = op == BinaryOpKind.BitAnd || op == BinaryOpKind.BitXor || op == BinaryOpKind.BitOr
+    if (types.node(dst).kind != TypeKind.Scalar || (shape.width < 8 && !isBits)) { return self.giveUp() }
+    match op {
+      BinaryOpKind.Add => { return self.operate(Op.Add, shape, x, y) },
+      BinaryOpKind.Sub => { return self.operate(Op.Sub, shape, x, y) },
+      BinaryOpKind.Mul => { return self.operate(Op.Mul, shape, x, y) },
+      BinaryOpKind.BitAnd => { return self.operate(Op.And, shape, x, y) },
+      BinaryOpKind.BitXor => { return self.operate(Op.Xor, shape, x, y) },
+      BinaryOpKind.BitOr => { return self.operate(Op.Or, shape, x, y) },
+      BinaryOpKind.Shl => { return self.operate(Op.Shl, shape, x, y) },
+      BinaryOpKind.Shr => {
+        const a = try self.convert(x, lhsTy, dst)
+        return self.operate(Op.Shr, shape, a, y)
+      },
+      BinaryOpKind.Div | BinaryOpKind.Mod => {
+        const a = try self.convert(x, lhsTy, dst)
+        const b = try self.convert(y, rhsTy, dst)
+        return self.operate(op == BinaryOpKind.Div ? Op.Div : Op.Mod, shape, a, b)
+      },
+      _ => { return self.giveUp() },
+    }
+  }
+
+  fn storeAt(self: &mut Self, place: Place, x: Operand, free: u32) -> Result<bool, AllocError> {
+    if (place.isData) {
+      _ = try self.giveUp()
+    } else if let .Some(index) = place.index {
+      const cell = try self.cellOf(x)
+      try self.writes.push({ .cell = 0, .count = CHECKED })
+      _ = try self.plain(Op.Store, place.base, index, cell, place.count)
+    } else {
+      try self.writes.push({ .cell = place.base, .count = 1 })
+      try self.move_(place.base, x, free)
+    }
+    return .Ok(true)
+  }
+
+  /// `lhs = rhs` or `lhs op= rhs` of numbers. The result is what `lhs` holds then.
+  fn assign(self: &mut Self, ex: &TypedExpr) -> Result<Operand, AllocError> {
+    self.steps++
+    const lhsTy = self.unit.exprRef(ex.lhs).ty
+    const rhsTy = self.unit.exprRef(ex.rhs).ty
+    if (shapeOf(lhsTy, self.ctx).width == 0 || !self.ctx.types.isArithmetic(lhsTy)) { return self.giveUp() }
+    const free = self.top
+    const place = match try self.place(ex.lhs, false) { .Some(p) => p, .None => { return self.giveUp() } }
+    const since = self.writes.len()
+    var x = try self.number(ex.rhs, true)
+    try self.keepPlace(place, since)
+    if (ex.binaryOp == BinaryOpKind.Assign) {
+      x = try self.convert(x, rhsTy, lhsTy)
+    } else {
+      const op = compoundAssignToBinOp(ex.binaryOp)
+      const opTy = self.ctx.types.unbrandValue(compoundOperationType(op, lhsTy, rhsTy, self.ctx))
+      const was = try self.load(place)
+      x = try self.compute(op, was, x, lhsTy, rhsTy, opTy)
+      x = try self.convert(x, opTy, lhsTy)
+    }
+    try self.storeAt(place, x, free)
+    if (!Type.isVariant(&place.index, .None) || place.isData) { return .Ok(x) }
+    return .Ok(inCell(place.base))
+  }
+
+  fn unary(self: &mut Self, ex: &TypedExpr, shape: Shape, isUsed: bool) -> Result<Operand, AllocError> {
+    const types = self.ctx.types
+    self.steps++
+    const from = self.unit.exprRef(ex.lhs).ty
+    match ex.unaryOp {
+      UnaryOpKind.LogNot => {
+        const x = try self.number(ex.lhs, true)
+        return self.operate(Op.Eq, { .width = 1, .isSigned = false }, x, known(0))
+      },
+      UnaryOpKind.Move | UnaryOpKind.Plus => {
+        const x = try self.number(ex.lhs, true)
+        return self.convert(x, from, ex.ty)
+      },
+      UnaryOpKind.Minus | UnaryOpKind.BitNot => {
+        const given = try self.number(ex.lhs, true)
+        const x = try self.convert(given, from, ex.ty)
+        if (shape.width < 8) { return self.giveUp() }
+        return ex.unaryOp == UnaryOpKind.Minus ? self.operate(Op.Sub, shape, known(0), x) : self.operate(Op.Xor, shape, x, known(~0u64))
+      },
+      UnaryOpKind.PreInc | UnaryOpKind.PreDec | UnaryOpKind.PostInc | UnaryOpKind.PostDec => {
+        if (shape.width < 8 || types.node(types.unbrandValue(ex.ty)).kind != TypeKind.Scalar) { return self.giveUp() }
+        const isUp = ex.unaryOp == UnaryOpKind.PreInc || ex.unaryOp == UnaryOpKind.PostInc
+        const isPost = ex.unaryOp == UnaryOpKind.PostInc || ex.unaryOp == UnaryOpKind.PostDec
+        const free = self.top
+        const place = match try self.place(ex.lhs, false) { .Some(p) => p, .None => { return self.giveUp() } }
+        var was = try self.load(place)
+        if (isPost && isUsed && Type.isVariant(&place.index, .None)) {
+          const copy = self.take(1)
+          try self.move_(copy, was, copy + 1)
+          was = inCell(copy)
+        }
+        const next = try self.operate(isUp ? Op.Add : Op.Sub, shape, was, known(1))
+        try self.storeAt(place, next, free)
+        if (isPost) { return .Ok(was) }
+        return .Ok(Type.isVariant(&place.index, .None) ? inCell(place.base) : next)
+      },
+      _ => { return self.giveUp() },
+    }
+  }
+
+  fn builtin(self: &mut Self, ex: &TypedExpr, shape: Shape) -> Result<Operand, AllocError> {
+    self.steps++
+    const args = self.unit.callArgs.asSlice()
+    if (ex.extra != 1 && !(ex.builtinKind == BuiltinKind.Expect && ex.extra > 1)) { return self.giveUp() }
+    const id = args[@cast<usize>(ex.rhs)]
+    const from = self.unit.exprRef(id).ty
+    const given = shapeOf(from, self.ctx)
+    if (given.width == 0) { return self.giveUp() }
+    const op = match ex.builtinKind {
+      BuiltinKind.Clz => Op.Clz,
+      BuiltinKind.Ctz => Op.Ctz,
+      BuiltinKind.Popcount => Op.Popcount,
+      BuiltinKind.Bswap16 | BuiltinKind.Bswap32 | BuiltinKind.Bswap64 => Op.Bswap,
+      _ => Op.Nop,
+    }
+    const x = try self.number(id, true)
+    if (op == Op.Nop) {
+      if (ex.builtinKind == BuiltinKind.Expect || (ex.builtinKind == BuiltinKind.Bitcast && given.width == shape.width)) { return self.convert(x, from, ex.ty) }
+      return self.giveUp()
+    }
+    const dst = self.take(1)
+    const width = op != Op.Bswap ? given.width : ex.builtinKind == BuiltinKind.Bswap16 ? 16u32 : ex.builtinKind == BuiltinKind.Bswap32 ? 32u32 : 64u32
+    const cell = try self.cellOf(x)
+    _ = try self.emit(op, { .width = width, .isSigned = false }, dst, cell, 0, 0)
+    if (op != Op.Bswap) { return .Ok(inCell(dst)) }
+    const out = self.take(1)
+    _ = try self.emit(Op.Extend, shape, out, dst, 0, 0)
+    return .Ok(inCell(out))
+  }
+
+  /// The value of `id`, of any known type, in the cells from `dst` on.
+  fn value(self: &mut Self, id: u32, dst: u32) -> Result<bool, AllocError> {
+    self.count(1)
+    if (self.isUnfit) { return .Ok(true) }
+    const ex = self.unit.exprRef(id)
+    const free = self.top
+    const count = try self.sizeOf(ex.ty)
+    if (count == 0) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    const isNumber = shapeOf(ex.ty, self.ctx).width > 0
+    match ex.kind {
+      ExprKind.Call => {
+        try self.call(ex, dst)
+        return .Ok(true)
+      },
+      ExprKind.GenericSelection => {
+        self.steps++
+        return self.value(ex.lhs, dst)
+      },
+      ExprKind.Conditional => {
+        self.steps++
+        const test = try self.number(ex.lhs, true)
+        const other = try self.jumpOn(Op.JumpUnless, test)
+        try self.valueAs(ex.rhs, ex.ty, dst)
+        const end = try self.plain(Op.Jump, 0, 0, 0, 0)
+        try self.land(other)
+        try self.valueAs(ex.extra, ex.ty, dst)
+        try self.land(end)
+        return .Ok(true)
+      },
+      ExprKind.Match => { return self.choose(ex, dst, count) },
+      ExprKind.StmtExpr | ExprKind.UnsafeBlock => {
+        self.steps++
+        if (ex.kind == ExprKind.StmtExpr && ex.extra == 1) {
+          _ = try self.giveUp()
+          return .Ok(true)
+        }
+        return self.lastOf(ex.lhs, ex.ty, dst)
+      },
+      _ => {},
+    }
+    if (isNumber) {
+      const x = try self.number(id, true)
+      return self.move_(dst, x, free)
+    }
+    match ex.kind {
+      ExprKind.CompoundLit => {
+        self.steps++
+        return self.initial(ex.lhs, ex.ty, dst)
+      },
+      ExprKind.StringLit => {
+        self.steps++
+        return self.literal(ex, dst)
+      },
+      ExprKind.SliceRange => { return self.cut(ex, dst) },
+      ExprKind.DeclRef | ExprKind.StaticVal | ExprKind.MemberAccess | ExprKind.Subscript | ExprKind.BrandWrap => {
+        if let .Some(place) = try self.place(id, true) {
+          if (try self.copyFrom(place, dst, count)) { return .Ok(true) }
+        }
+      },
+      _ => {},
+    }
+    _ = try self.giveUp()
+    return .Ok(true)
+  }
+
+  /// The value of `id` as one of type `ty`.
+  fn valueAs(self: &mut Self, id: u32, ty: TypeId, dst: u32) -> Result<bool, AllocError> {
+    if (self.isUnfit) { return .Ok(true) }
+    if (id == NO_EXPR) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    const from = self.unit.exprRef(id).ty
+    if (shapeOf(ty, self.ctx).width > 0) {
+      const free = self.top
+      const x = try self.number(id, true)
+      const y = try self.convert(x, from, ty)
+      return self.move_(dst, y, free)
+    }
+    if (!sameValueType(from, ty, self.ctx)) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    return self.value(id, dst)
+  }
+
+  fn literal(self: &mut Self, ex: &TypedExpr, dst: u32) -> Result<bool, AllocError> {
+    if (!isText(ex.ty, self.ctx)) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    const all = self.unit.stringData.asBytes()
+    const start = @cast<usize>(ex.stringDataStart)
+    const raw = all[start..start + @cast<usize>(ex.stringDataLen)]
+    const count = @cast<usize>(ex.stringUnitCount) < raw.len ? @cast<usize>(ex.stringUnitCount) : raw.len
+    const at = self.flat.data.len()
+    self.count(@cast<u64>(count) / 8)
+    if (self.isUnfit) { return .Ok(true) }
+    if (@cast<u64>(at + count) > MAX_DATA) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    for (var i: usize = 0; i < count; i++) { try self.flat.data.push(@cast<u64>(raw[i])) }
+    _ = try self.setNumber(dst, @cast<u64>(at))
+    _ = try self.setNumber(dst + 1, @cast<u64>(count))
+    return .Ok(true)
+  }
+
+  fn cut(self: &mut Self, ex: &TypedExpr, dst: u32) -> Result<bool, AllocError> {
+    self.steps++
+    var from: Option<u32> = .None
+    if (isText(ex.ty, self.ctx)) { from = try self.text(ex.lhs) }
+    const text = match from {
+      .Some(cell) => cell,
+      .None => {
+        _ = try self.giveUp()
+        return .Ok(true)
+      },
+    }
+    const since = self.writes.len()
+    const low = ex.rhs == NO_EXPR ? known(0) : try self.number(ex.rhs, true)
+    const lowCell = try self.cellOf(low)
+    const next = self.writes.len()
+    const high = ex.extra == NO_EXPR ? inCell(text + 1) : try self.number(ex.extra, true)
+    const highCell = try self.cellOf(high)
+    try self.keep(inCell(text), since)
+    try self.keep(inCell(lowCell), next)
+    _ = try self.plain(Op.Cut, dst, text, lowCell, highCell)
+    return .Ok(true)
+  }
+
+  fn call(self: &mut Self, ex: &TypedExpr, dst: u32) -> Result<bool, AllocError> {
+    self.steps++
+    const callee = self.unit.exprRef(ex.lhs)
+    const bodies = self.ctx.constFnBodies
+    var found: Option<usize> = .None
+    if (callee.kind == ExprKind.DeclRef && callee.declKind == DeclKind.Function) { found = try self.flat.indexOf(callee.declId, bodies) }
+    const bodyIdx = match found {
+      .Some(at) => at,
+      .None => {
+        _ = try self.giveUp()
+        return .Ok(true)
+      },
+    }
+    const body = &bodies[bodyIdx]
+    const params = body.paramTypes.asSlice()
+    if (params.len != @cast<usize>(ex.extra)) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    const before = self.top
+    var cells: u32 = 0
+    for (var i: usize = 0; i < params.len; i++) { cells += try self.sizeOf(params[i]) }
+    const base = self.take(cells)
+    const args = self.unit.callArgs.asSlice()
+    var at = base
+    for (var i: usize = 0; i < params.len; i++) {
+      try self.valueAs(args[@cast<usize>(ex.rhs) + i], params[i], at)
+      at += try self.sizeOf(params[i])
+    }
+    _ = try self.plain(Op.Call, dst, @cast<u32>(bodyIdx), base, 0)
+    self.top = before
+    return .Ok(true)
+  }
+
+  fn choose(self: &mut Self, ex: &TypedExpr, dst: u32, count: u32) -> Result<bool, AllocError> {
+    self.steps++
+    const data = self.unit.getMatchExpr(ex.lhs)
+    const labels = labelsOf(data.tagTy, self.ctx)
+    const tag = labels.shape
+    if (data.isTaggedEnum || tag.width == 0) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    const given = try self.number(data.scrutineeId, true)
+    const subject = try self.convert(given, self.unit.exprRef(data.scrutineeId).ty, data.tagTy)
+    const arms = self.unit.matchArms.asSlice()[@cast<usize>(data.armsStart)..@cast<usize>(data.armsStart + data.armsLen)]
+    var tests = Vec<OpenJump>.new(self.a)
+    var ends = Vec<u32>.new(self.a)
+    var hasAll = false
+    for (var i: usize = 0; i < arms.len && !hasAll; i++) {
+      const cases = self.unit.matchCases.asSlice()[@cast<usize>(arms[i].casesStart)..@cast<usize>(arms[i].casesStart + arms[i].casesLen)]
+      if (arms[i].bindingsLen > 0) { _ = try self.giveUp() }
+      for (var k: usize = 0; k < cases.len && !hasAll && !self.isUnfit; k++) {
+        self.count(1)
+        if (cases[k].isWildcard) {
+          hasAll = true
+          const jump = try self.plain(Op.Jump, 0, 0, 0, 0)
+          try tests.push({ .at = jump, .isBreak = false, .loop = @cast<u32>(i) })
+        } else {
+          const label = match labels.bitsOf(cases[k].value) { .Some(bits) => known(bits), .None => { continue } }
+          const same = try self.operate(Op.Eq, tag, subject, label)
+          const jump = try self.plain(Op.JumpIf, 0, @cast<u32>(same.value), 0, 0)
+          try tests.push({ .at = jump, .isBreak = false, .loop = @cast<u32>(i) })
+        }
+      }
+    }
+    if (!hasAll && count > 0) { _ = try self.plain(Op.Zero, dst, 0, 0, count) }
+    if (!hasAll) {
+      const jump = try self.plain(Op.Jump, 0, 0, 0, 0)
+      try ends.push(jump)
+    }
+    var test: usize = 0
+    for (var i: usize = 0; i < arms.len && !self.isUnfit; i++) {
+      const label = try self.mark()
+      while (test < tests.len() && tests.at(test).loop == @cast<u32>(i)) {
+        self.aim(tests.at(test).at, label)
+        test++
+      }
+      const before = self.top
+      if (count == 0) {
+        if (arms[i].hasBlockBody) { try self.statement(arms[i].bodyId) } else { try self.effect(arms[i].bodyId) }
+      } else if (arms[i].hasBlockBody) {
+        try self.lastOf(arms[i].bodyId, ex.ty, dst)
+      } else {
+        try self.valueAs(arms[i].bodyId, ex.ty, dst)
+      }
+      self.top = before
+      const jump = try self.plain(Op.Jump, 0, 0, 0, 0)
+      try ends.push(jump)
+    }
+    const end = try self.mark()
+    for (var i: usize = 0; i < ends.len(); i++) { self.aim(*ends.at(i), end) }
+    return .Ok(true)
+  }
+
+  /// The value of a block, which its last statement has.
+  fn lastOf(self: &mut Self, id: u32, ty: TypeId, dst: u32) -> Result<bool, AllocError> {
+    if (self.isUnfit) { return .Ok(true) }
+    if (id == NO_STMT) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    const node = self.unit.getStmtExprNode(id)
+    match node.kind {
+      StmtExprNodeKind.Expr => {
+        self.steps++
+        return self.valueAs(node.exprId, ty, dst)
+      },
+      StmtExprNodeKind.Block => {
+        self.steps++
+        const all = self.unit.stmtExprChildren.asSlice()[@cast<usize>(node.childrenStart)..@cast<usize>(node.childrenStart + node.childrenLen)]
+        const before = self.top
+        for (var i: usize = 0; i < all.len; i++) {
+          if (i + 1 < all.len) { try self.statement(all[i]) } else { try self.lastOf(all[i], ty, dst) }
+        }
+        self.top = before
+        return .Ok(true)
+      },
+      // It leaves the block.
+      StmtExprNodeKind.Return | StmtExprNodeKind.Break | StmtExprNodeKind.Continue => {
+        self.steps++
+        return self.statement(id)
+      },
+      _ => {
+        _ = try self.giveUp()
+        return .Ok(true)
+      },
+    }
+  }
+
+  /// The value that the initializer `id` gives an object of type `ty`.
+  fn initial(self: &mut Self, id: u32, ty: TypeId, dst: u32) -> Result<bool, AllocError> {
+    self.count(1)
+    if (self.isUnfit) { return .Ok(true) }
+    const count = try self.sizeOf(ty)
+    const isNumber = shapeOf(ty, self.ctx).width > 0
+    if (id == NO_INIT) {
+      _ = try self.plain(Op.Zero, dst, 0, 0, count)
+      return .Ok(true)
+    }
+    const init = self.unit.getInit(id)
+    if (count == 0 || !sameValueType(init.ty, ty, self.ctx)) {
+      _ = try self.giveUp()
+      return .Ok(true)
+    }
+    if (init.isConst && init.constValIdx != NO_CONST) {
+      if (isNumber) {
+        match bitsOf(&self.ctx.constVals[@cast<usize>(init.constValIdx)], ty, self.ctx) {
+          .Some(bits) => { _ = try self.setNumber(dst, bits) },
+          .None => { _ = try self.giveUp() },
+        }
+        return .Ok(true)
+      }
+      match try self.constPlace(init.constValIdx, ty) {
+        .Some(place) => { _ = try self.copyFrom(place, dst, count) },
+        .None => { _ = try self.giveUp() },
+      }
+      return .Ok(true)
+    }
+    match init.kind {
+      InitKind.Zero => {
+        _ = try self.plain(Op.Zero, dst, 0, 0, count)
+        return .Ok(true)
+      },
+      InitKind.StringLit => {
+        if (init.exprId != NO_EXPR) { return self.literal(self.unit.exprRef(init.exprId), dst) }
+      },
+      InitKind.Expr => { return self.valueAs(init.exprId, ty, dst) },
+      InitKind.Aggregate => {
+        if (init.baseInit == NO_INIT && init.activeUnionMember < 0) { return self.parts(init.itemsStart, init.itemsLen, ty, dst, count) }
+      },
+      _ => {},
+    }
+    _ = try self.giveUp()
+    return .Ok(true)
+  }
+
+  fn parts(self: &mut Self, start: u32, len: u32, ty: TypeId, dst: u32, count: u32) -> Result<bool, AllocError> {
+    const types = self.ctx.types
+    const node = types.node(types.unbrandValue(ty))
+    const items = self.unit.initItems.asSlice()[@cast<usize>(start)..@cast<usize>(start + len)]
+    _ = try self.plain(Op.Zero, dst, 0, 0, count)
+    for (var i: usize = 0; i < items.len; i++) {
+      const index = items[i].index
+      const before = self.top
+      if (node.kind == TypeKind.Array) {
+        if (@cast<u64>(index) >= node.arrayLen) {
+          _ = try self.giveUp()
+          return .Ok(true)
+        }
+        const each = try self.sizeOf(node.inner)
+        try self.initial(items[i].initId, node.inner, dst + index * each)
+      } else {
+        const fields = types.tagRecord(node.tag).fields.asSlice()
+        if (@cast<usize>(index) >= fields.len || isText(ty, self.ctx)) {
+          _ = try self.giveUp()
+          return .Ok(true)
+        }
+        const at = try self.flat.sizes.placeOf(ty, @cast<usize>(index), self.ctx)
+        try self.initial(items[i].initId, fields[@cast<usize>(index)].ty, dst + at)
+      }
+      self.top = before
+    }
+    return .Ok(true)
+  }
+
+  /// An expression whose value nobody reads.
+  fn effect(self: &mut Self, id: u32) -> Result<bool, AllocError> {
+    if (self.isUnfit || id == NO_EXPR) { return .Ok(true) }
+    const ex = self.unit.exprRef(id)
+    const count = try self.sizeOf(ex.ty)
+    if (ex.kind == ExprKind.BinaryOp && ex.binaryOp == BinaryOpKind.Assign && count > 0 && shapeOf(ex.ty, self.ctx).width == 0) { return self.assignMany(ex, count) }
+    if (shapeOf(ex.ty, self.ctx).width > 0) {
+      _ = try self.number(id, false)
+      return .Ok(true)
+    }
+    if (count > 0) {
+      const cell = self.take(count)
+      return self.value(id, cell)
+    }
+    if (self.ctx.types.isVoid(ex.ty)) {
+      match ex.kind {
+        ExprKind.CompileError => {
+          _ = try self.plain(Op.Give, 0, 0, 0, 0)
+          return .Ok(true)
+        },
+        ExprKind.Call => { return self.call(ex, self.top) },
+        ExprKind.Match => { return self.choose(ex, 0, 0) },
+        ExprKind.StmtExpr | ExprKind.UnsafeBlock => {
+          if (ex.kind == ExprKind.UnsafeBlock || ex.extra != 1) {
+            self.steps++
+            return self.statement(ex.lhs)
+          }
+        },
+        _ => {},
+      }
+    }
+    if (ex.kind == ExprKind.BuiltinCall) {
+      if (ex.builtinKind == BuiltinKind.VerifyInvariant || ex.builtinKind == BuiltinKind.VerifyDecreases) {
+        self.steps++
+        return .Ok(true)
+      }
+      if (ex.builtinKind == BuiltinKind.VerifyRequires && ex.extra == 1) {
+        self.steps++
+        const test = try self.number(self.unit.callArgs.asSlice()[@cast<usize>(ex.rhs)], true)
+        const holds = try self.jumpOn(Op.JumpIf, test)
+        _ = try self.plain(Op.Give, 0, 0, 0, 0)
+        try self.land(holds)
+        return .Ok(true)
+      }
+    }
+    _ = try self.giveUp()
+    return .Ok(true)
+  }
+
+  fn assignMany(self: &mut Self, ex: &TypedExpr, count: u32) -> Result<bool, AllocError> {
+    self.steps++
+    const place = match try self.place(ex.lhs, false) {
+      .Some(p) => p,
+      .None => {
+        _ = try self.giveUp()
+        return .Ok(true)
+      },
+    }
+    const since = self.writes.len()
+    const from = self.take(count)
+    try self.valueAs(ex.rhs, self.unit.exprRef(ex.lhs).ty, from)
+    try self.keepPlace(place, since)
+    if (place.isData) {
+      _ = try self.giveUp()
+    } else if let .Some(index) = place.index {
+      try self.writes.push({ .cell = 0, .count = CHECKED })
+      _ = try self.plain(count == 1 ? Op.Store : Op.StoreMany, place.base, index, from, count == 1 ? place.count : count)
+    } else {
+      try self.writes.push({ .cell = place.base, .count = count })
+      _ = try self.plain(Op.Copy, place.base, from, 0, count)
+    }
+    return .Ok(true)
+  }
+
+  fn startLoop(self: &mut Self) -> Result<u32, AllocError> {
+    self.loopCount++
+    try self.loops.push(self.loopCount)
+    return .Ok(self.loopCount)
+  }
+
+  /// The targets of the jumps in the body of `loop`, which are not before `first`.
+  fn endLoop(self: &mut Self, loop: u32, first: usize, next: u32, end: u32) {
+    var i = first
+    while (i < self.jumps.len()) {
+      const jump = *self.jumps.at(i)
+      if (jump.loop == loop) {
+        self.aim(jump.at, jump.isBreak ? end : next)
+        _ = self.jumps.swapRemove(i)
+      } else {
+        i++
+      }
+    }
+  }
+
+  fn statement(self: &mut Self, id: u32) -> Result<bool, AllocError> {
+    self.count(1)
+    if (self.isUnfit || id == NO_STMT) { return .Ok(true) }
+    const node = self.unit.getStmtExprNode(id)
+    const before = self.top
+    self.steps++
+    match node.kind {
+      StmtExprNodeKind.Null => {},
+      StmtExprNodeKind.Break | StmtExprNodeKind.Continue => {
+        if (self.loops.isEmpty()) {
+          _ = try self.giveUp()
+          return .Ok(true)
+        }
+        const jump = try self.plain(Op.Jump, 0, 0, 0, 0)
+        _ = try self.jumps.push({ .at = jump, .isBreak = node.kind == StmtExprNodeKind.Break, .loop = *self.loops.at(self.loops.len() - 1) })
+      },
+      StmtExprNodeKind.Return => { _ = try self.leave(node.exprId) },
+      StmtExprNodeKind.Expr => { _ = try self.effect(node.exprId) },
+      StmtExprNodeKind.LocalDecl => {
+        const count = try self.sizeOf(node.localTy)
+        if (count == 0) {
+          _ = try self.giveUp()
+          return .Ok(true)
+        }
+        const cell = self.take(count)
+        try self.initial(node.localInitId, node.localTy, cell)
+        _ = try self.locals.insert(node.localDeclId, cell)
+        self.top = cell + count
+        return .Ok(true)
+      },
+      StmtExprNodeKind.Block => {
+        const all = self.unit.stmtExprChildren.asSlice()[@cast<usize>(node.childrenStart)..@cast<usize>(node.childrenStart + node.childrenLen)]
+        for (var i: usize = 0; i < all.len; i++) { _ = try self.statement(all[i]) }
+      },
+      StmtExprNodeKind.If => {
+        const test = try self.number(node.exprId, true)
+        const other = try self.jumpOn(Op.JumpUnless, test)
+        try self.statement(node.bodyNode)
+        if (node.auxNode != NO_STMT) {
+          const end = try self.plain(Op.Jump, 0, 0, 0, 0)
+          try self.land(other)
+          try self.statement(node.auxNode)
+          _ = try self.land(end)
+        } else {
+          _ = try self.land(other)
+        }
+      },
+      StmtExprNodeKind.While => { _ = try self.loop(node.exprId, NO_EXPR, node.bodyNode) },
+      StmtExprNodeKind.DoWhile => {
+        const top = try self.mark()
+        const first = self.jumps.len()
+        const loop = try self.startLoop()
+        try self.statement(node.bodyNode)
+        const next = try self.mark()
+        _ = self.loops.pop()
+        const test = try self.number(node.exprId, true)
+        const again = try self.jumpOn(Op.JumpIf, test)
+        self.aim(again, top)
+        const end = try self.mark()
+        self.endLoop(loop, first, next, end)
+      },
+      StmtExprNodeKind.For => {
+        if (node.auxNode != NO_STMT) { try self.statement(node.auxNode) } else { try self.effect(node.expr2Id) }
+        _ = try self.loop(node.exprId, node.expr3Id, node.bodyNode)
+      },
+    }
+    self.top = before
+    return .Ok(true)
+  }
+
+  fn loop(self: &mut Self, testId: u32, stepId: u32, body: u32) -> Result<bool, AllocError> {
+    const top = try self.mark()
+    const before = self.top
+    var out: Option<u32> = .None
+    if (testId != NO_EXPR) {
+      const test = try self.number(testId, true)
+      const jump = try self.jumpOn(Op.JumpUnless, test)
+      out = .Some(jump)
+    }
+    self.top = before
+    const first = self.jumps.len()
+    const loop = try self.startLoop()
+    try self.statement(body)
+    const next = try self.mark()
+    _ = self.loops.pop()
+    try self.effect(stepId)
+    const again = try self.plain(Op.Jump, 0, 0, 0, 0)
+    self.aim(again, top)
+    const end = try self.mark()
+    if let .Some(jump) = out { self.aim(jump, end) }
+    self.endLoop(loop, first, next, end)
+    self.top = before
+    return .Ok(true)
+  }
+
+  fn leave(self: &mut Self, id: u32) -> Result<bool, AllocError> {
+    const count = try self.sizeOf(self.retTy)
+    if (id == NO_EXPR || count == 0) {
+      if (id != NO_EXPR || count != 0) { _ = try self.giveUp() }
+      _ = try self.plain(Op.Return, 0, 0, 0, 0)
+      return .Ok(true)
+    }
+    const from = self.unit.exprRef(id).ty
+    var cell: u32 = 0
+    if (shapeOf(self.retTy, self.ctx).width > 0) {
+      const x = try self.number(id, true)
+      const y = try self.convert(x, from, self.retTy)
+      cell = try self.cellOf(y)
+    } else {
+      const ex = self.unit.exprRef(id)
+      var local: Option<u32> = .None
+      if (ex.kind == ExprKind.DeclRef && sameValueType(from, self.retTy, self.ctx)) { local = self.localOf(ex) }
+      match local {
+        .Some(at) => {
+          self.steps++
+          cell = at
+        },
+        .None => {
+          cell = self.take(count)
+          _ = try self.valueAs(id, self.retTy, cell)
+        },
+      }
+    }
+    _ = try self.plain(Op.Return, 0, cell, 0, count)
+    return .Ok(true)
+  }
+}
+
+fn aboutOf(functions: &Vec<FlatFn>, index: usize) -> FlatFn {
+  if (index < functions.len()) { return *functions.at(index) }
+  return {
+    .isReady = false, .start = 0, .frame = 0, .args = 0, .result = 0, .count = 0, .spent = 0, .need = 0, .strikes = 0, .isWary = false, .waits = 0,
+  }
+}
+
+/// Whether the last statement of the block `root` is a `return`.
+fn endsInReturn(unit: &TypedUnit, root: u32) -> bool {
+  if (root == NO_STMT) { return false }
+  const block = unit.getStmtExprNode(root)
+  if (block.kind != StmtExprNodeKind.Block || block.childrenLen == 0) { return false }
+  const last = unit.stmtExprChildren.asSlice()[@cast<usize>(block.childrenStart + block.childrenLen - 1)]
+  return last != NO_STMT && unit.getStmtExprNode(last).kind == StmtExprNodeKind.Return
+}
+
+/// A caller of a function in `isFitAll`, and the one before it in the list of that function.
+struct Caller { function: u32, next: u32 }
+
+/// Gives `answer` to the functions in `from`, which this empties, and to all that call them and have none yet. Those are in `isOpen`.
+fn spread(bodies: &[ConstFnBody], isOpen: &mut Vec<bool>, first: &Vec<u32>, callers: &Vec<Caller>, from: &mut Vec<u32>, answer: u32) -> Result<bool, AllocError> {
+  while (true) {
+    const at = match from.pop() { .Some(one) => @cast<usize>(one), .None => { return .Ok(true) } }
+    if (!isOpen.asSlice()[at]) { continue }
+    isOpen.asMutSlice()[at] = false
+    // One that is still parsed gets its own answer later.
+    if (!bodies[at].inProgress) { bodies[at].flat.reach.store(answer, .Relaxed) }
+    var next = first.asSlice()[at]
+    while (next > 0) {
+      const caller = callers.at(@cast<usize>(next - 1))
+      try from.push(caller.function)
+      next = caller.next
+    }
+  }
+}
+
+impl Flat {
+  pub fn new(a: AllocRef) -> Self {
+    return {
+      .code = Vec<Ins>.new(a), .data = Vec<u64>.new(a), .cells = Vec<u64>.new(a), .functions = Vec<FlatFn>.new(a), .consts = Vec<u64>.new(a),
+      .constAt = HashMap<u64, u32>.new(a), .bodyOf = HashMap<u32, u32>.new(a), .bodies = 0, .spent = 0, .wasted = 0, .sizes = Sizes.new(a),
+      .calls = Vec<CallFrame>.new(a), .work = { .all = 0, .room = 0, .before = 0, .need = 0 }, .made = 0, .isOff = false, .waitsFor = 0, .runs = 0,
+    }
+  }
+
+  /// Starts an evaluation.
+  pub fn begin(self: &mut Self) {
+    self.work = { .all = 0, .room = 0, .before = 0, .need = 0 }
+    self.made = 0
+    self.isOff = false
+    if (self.cells.len() > MAX_KEPT) { self.cells = Vec<u64>.new(self.cells.allocator()) }
+    if (self.code.len() <= MAX_KEPT && self.data.len() <= MAX_KEPT * 2) { return }
+    self.code = Vec<Ins>.new(self.code.allocator())
+    self.data = Vec<u64>.new(self.data.allocator())
+    self.consts.clear()
+    self.constAt.clear()
+    var functions = self.functions.asMutSlice()
+    for (var i: usize = 0; i < functions.len; i++) { functions[i].isReady = false }
+  }
+
+  /// The number of the function with the declaration `declId`.
+  pub fn indexOf(self: &mut Self, declId: u32, bodies: &[ConstFnBody]) -> Result<Option<usize>, AllocError> {
+    while (self.bodies < bodies.len) {
+      const key = bodies[self.bodies].keyDeclId
+      if (!self.bodyOf.contains(&key)) { _ = try self.bodyOf.insert(key, @cast<u32>(self.bodies)) }
+      self.bodies++
+    }
+    return .Ok(match self.bodyOf.get(&declId) { .Some(at) => .Some(@cast<usize>(*at)), .None => .None })
+  }
+
+  /// A look at the function with the body `unit`, when that is complete.
+  pub fn judge(self: &mut Self, a: AllocRef, unit: &TypedUnit, params: &[TypeId], retTy: TypeId, ctx: &EvalContext) -> Result<Fitness, AllocError> {
+    var out = Fitness.none(a)
+    // What the frame, the arguments and the result count for in `WORK_PER_STEP`. A result is made and returned
+    // here, often also in a function behind this one, and converted.
+    var work = @cast<u64>(try self.sizes.of(retTy, ctx)) * 2
+    if (work > 0) {
+      work += (try self.sizes.costOf(retTy, ctx)).get
+    } else if (!ctx.types.isVoid(retTy)) {
+      return .Ok(out)
+    }
+    for (var i: usize = 0; i < params.len; i++) {
+      const cells = try self.sizes.of(params[i], ctx)
+      if (cells == 0) { return .Ok(out) }
+      work += @cast<u64>(cells) + (try self.sizes.costOf(params[i], ctx)).put
+    }
+    const exprs = unit.exprs.asSlice()
+    const nodes = unit.stmtExprNodes.asSlice()
+    var size = @cast<u64>(exprs.len + nodes.len)
+    var lastConst = NO_CONST
+    for (var i: usize = 0; i < exprs.len; i++) {
+      const ex = &exprs[i]
+      if (!isKnown(ex)) { return .Ok(out) }
+      if (ex.kind == ExprKind.Call) {
+        const callee = unit.exprRef(ex.lhs)
+        if (callee.kind != ExprKind.DeclRef || callee.declKind != DeclKind.Function) { return .Ok(out) }
+        if (out.callees.isEmpty() || *out.callees.at(out.callees.len() - 1) != callee.declId) { try out.callees.push(callee.declId) }
+      }
+      if ((ex.kind == ExprKind.DeclRef && ex.declKind == DeclKind.Function) || ctx.types.isVoid(ex.ty)) { continue }
+      const cells = try self.sizes.of(ex.ty, ctx)
+      if (cells == 0) { return .Ok(out) }
+      if (cells > 8 && ex.kind == ExprKind.DeclRef && ex.constValIdx != NO_CONST && ex.constValIdx != lastConst) {
+        lastConst = ex.constValIdx
+        size += (try self.sizes.costOf(ex.ty, ctx)).put / 16
+      }
+    }
+    for (var i: usize = 0; i < nodes.len; i++) {
+      if (nodes[i].kind != StmtExprNodeKind.LocalDecl) { continue }
+      const cells = try self.sizes.of(nodes[i].localTy, ctx)
+      if (cells == 0) { return .Ok(out) }
+      // Cleared to make room and where it begins.
+      work += @cast<u64>(cells) * 2
+    }
+    out.size = size + work / WORK_PER_STEP
+    out.reach = AtomicU32.new(0)
+    return .Ok(out)
+  }
+
+  /// Whether function `index` and all that it reaches can run as flat code. Leaves an answer for each function on the way.
+  pub fn isFitAll(self: &mut Self, a: AllocRef, index: usize, ctx: &EvalContext) -> Result<bool, AllocError> {
+    const bodies = ctx.constFnBodies
+    const known = bodies[index].flat.reach.load(.Relaxed)
+    if (known == FIT || known == UNFIT) { return .Ok(known == FIT) }
+    if (known >= WAITS && bodies[@cast<usize>(known - WAITS)].inProgress) { return .Ok(false) }
+    // All that it reaches, with the callers of each: the number of its first caller plus 1, in `callers`.
+    var all = Vec<u32>.new(a)
+    var first = try Vec<u32>.zeroed(a, bodies.len)
+    var isIn = try Vec<bool>.zeroed(a, bodies.len)
+    var callers = Vec<Caller>.new(a)
+    var unfit = Vec<u32>.new(a)
+    var waiting = Vec<u32>.new(a)
+    try all.push(@cast<u32>(index))
+    isIn.asMutSlice()[index] = true
+    for (var i: usize = 0; i < all.len(); i++) {
+      const at = *all.at(i)
+      const body = &bodies[@cast<usize>(at)]
+      const reach = body.flat.reach.load(.Relaxed)
+      if (reach == FIT) { continue }
+      if (body.inProgress) {
+        try waiting.push(at)
+        continue
+      }
+      if (reach == UNFIT) {
+        try unfit.push(at)
+        continue
+      }
+      const callees = body.flat.callees.asSlice()
+      for (var k: usize = 0; k < callees.len; k++) {
+        const callee = match try self.indexOf(callees[k], bodies) {
+          .Some(found) => found,
+          .None => {
+            // It has no body, so this will not change.
+            try unfit.push(at)
+            continue
+          },
+        }
+        try callers.push({ .function = at, .next = first.asSlice()[callee] })
+        first.asMutSlice()[callee] = @cast<u32>(callers.len())
+        if (!isIn.asSlice()[callee]) {
+          isIn.asMutSlice()[callee] = true
+          try all.push(@cast<u32>(callee))
+        }
+      }
+    }
+    try spread(bodies, &mut isIn, &first, &callers, &mut unfit, UNFIT)
+    while (true) {
+      const at = match waiting.pop() { .Some(one) => one, .None => { break } }
+      var only = Vec<u32>.new(a)
+      try only.push(at)
+      try spread(bodies, &mut isIn, &first, &callers, &mut only, WAITS + at)
+    }
+    for (var i: usize = 0; i < all.len(); i++) {
+      const at = @cast<usize>(*all.at(i))
+      if (isIn.asSlice()[at]) { bodies[at].flat.reach.store(FIT, .Relaxed) }
+    }
+    return .Ok(bodies[index].flat.reach.load(.Relaxed) == FIT)
+  }
+
+  /// How many steps an evaluation has to take before the call of function `index` starts over as flat code, and nothing said if
+  /// it never does. It took `now` so far.
+  pub fn needOf(self: &Self, index: usize, now: u64, ctx: &EvalContext) -> Option<u64> {
+    const function = aboutOf(&self.functions, index)
+    if (self.isOff || function.strikes >= MAX_STRIKES || self.wasted > MAX_WASTED + self.spent / 8) { return .None }
+    var need = function.need
+    if (!function.isReady) {
+      const more = self.missing(index, ctx.constFnBodies[index].flat.size)
+      need = more > need ? more : need
+      if (need < FIRST_STEPS) { need = FIRST_STEPS }
+    }
+    if (function.waits > 0) {
+      const more = self.missing(@cast<usize>(function.waits - 1), ctx.constFnBodies[@cast<usize>(function.waits - 1)].flat.size)
+      if (more > need) { need = more }
+    }
+    // Another one like the last has to cost little next to what the function took since.
+    if (function.isWary && need > now && need - now > function.spent / 8) { return .None }
+    return .Some(need)
+  }
+
+  /// How many steps function `index`, of size `size`, still has to take before it is worth a translation.
+  pub fn missing(self: &Self, index: usize, size: u64) -> u64 {
+    const function = aboutOf(&self.functions, index)
+    return function.isReady || function.spent >= size ? 0 : size - function.spent
+  }
+
+  fn setAbout(self: &mut Self, index: usize, function: FlatFn) -> Result<bool, AllocError> {
+    if (index >= self.functions.len()) {
+      const none = aboutOf(&self.functions, index)
+      try self.functions.pushRepeated(none, index + 1 - self.functions.len())
+    }
+    self.functions.asMutSlice()[index] = function
+    return .Ok(true)
+  }
+
+  /// Notes that function `index` took `steps` of its own in `lang.static_eval`.
+  pub fn spend(self: &mut Self, index: usize, steps: u64) -> Result<bool, AllocError> {
+    var function = aboutOf(&self.functions, index)
+    function.spent += steps
+    self.spent += steps
+    return self.setAbout(index, function)
+  }
+
+  /// Notes that `steps` were taken for flat code that had to stop.
+  pub fn waste(self: &mut Self, steps: u64) { self.wasted += steps }
+
+  /// Notes that function `index` took `steps` as flat code, after `wasted` for nothing.
+  pub fn gain(self: &mut Self, index: usize, steps: u64, wasted: u64) {
+    var function = &mut self.functions.asMutSlice()[index]
+    function.isWary = steps < wasted * 2
+    if (function.isWary) { function.spent = 0 }
+  }
+
+  /// Translates function `index` if that is worth it after `steps` in this evaluation.
+  fn translate(self: &mut Self, a: AllocRef, index: usize, steps: u64, ctx: &EvalContext) -> Result<End, AllocError> {
+    const body = &ctx.constFnBodies[index]
+    var function = aboutOf(&self.functions, index)
+    if (self.made + body.flat.size > function.spent + steps) {
+      self.waitsFor = index + 1
+      return .Ok(.Early)
+    }
+    self.made += body.flat.size
+    const start = self.code.len()
+    const data = self.data.len()
+    const consts = self.consts.len()
+    var end: End = .Done
+    {
+      var maker: Maker = {
+        .a = a, .flat = self, .ctx = ctx, .unit = &body.bodyTyped, .retTy = body.retTy, .locals = HashMap<u32, u32>.new(a), .writes = Vec<Write>.new(a),
+        .jumps = Vec<OpenJump>.new(a), .loops = Vec<u32>.new(a), .loopCount = 0, .top = 0, .most = 0, .steps = 0, .label = @cast<u32>(start),
+        .units = 0, .mayMake = (body.flat.size + function.spent + steps) * MADE_PER_STEP, .isUnfit = false, .isEarly = false,
+      }
+      const params = body.paramTypes.asSlice()
+      if (params.len != body.paramLocalIds.len()) { maker.isUnfit = true }
+      function.args = 0
+      for (var i: usize = 0; i < params.len && !maker.isUnfit; i++) {
+        const size = try maker.sizeOf(params[i])
+        const cell = maker.take(size)
+        function.args += size > 0 ? (try maker.flat.sizes.costOf(params[i], ctx)).put : 0
+        _ = try maker.locals.insert(*body.paramLocalIds.at(i), cell)
+      }
+      try maker.statement(body.rootStmtId)
+      const count = try maker.sizeOf(body.retTy)
+      function.result = count > 0 ? (try maker.flat.sizes.costOf(body.retTy, ctx)).get : 0
+      function.count = count
+      if (!endsInReturn(&body.bodyTyped, body.rootStmtId)) {
+        // A function that ends without a `return` gives zero.
+        const cell = maker.take(count)
+        if (count > 0) { _ = try maker.plain(Op.Zero, cell, 0, 0, count) }
+        _ = try maker.plain(Op.Return, 0, cell, 0, count)
+      }
+      end = maker.isEarly ? .Worked : maker.isUnfit ? .Unfit : .Done
+      function.frame = maker.most
+    }
+    if (end != .Done) {
+      self.code.truncate(start)
+      self.data.truncate(data)
+      while (self.consts.len() > consts) { if let .Some(key) = self.consts.pop() { _ = self.constAt.remove(&key) } }
+      if (end == .Unfit) { body.flat.reach.store(UNFIT, .Relaxed) }
+      return .Ok(end)
+    }
+    // A call from outside converts these.
+    const least = (function.args + function.result) / WORK_PER_STEP + 1
+    if (function.need < least) { function.need = least }
+    function.isReady = true
+    function.start = @cast<u32>(start)
+    function.spent = 0
+    try self.setAbout(index, function)
+    return .Ok(end)
+  }
+
+  /// The call of function `index` with `args`, unless `lang.static_eval` has to run it from its start. Adds what it took to
+  /// `steps`, of which there may be `maxSteps`. `lost` more were taken for nothing. Calls go no deeper than `maxDepth`.
+  pub fn call(
+    self: &mut Self, a: AllocRef, index: usize, args: &[ConstVal], ctx: &EvalContext, steps: &mut u64, lost: u64, maxSteps: u64, maxDepth: u32,
+  ) -> Result<Option<ConstVal>, AllocError> {
+    // No string is at 0, which stands for one that was never set.
+    if (self.data.isEmpty()) { try self.data.push(0) }
+    self.calls.clear()
+    var end: End = aboutOf(&self.functions, index).isReady ? .Done : try self.translate(a, index, *steps + lost, ctx)
+    if (end == .Done) {
+      const kept = self.data.len()
+      const made = self.code.len()
+      var taken = *steps
+      end = try self.enter(a, index, args, ctx, &mut taken, lost, maxSteps, maxDepth)
+      var result: Option<ConstVal> = .None
+      if (end == .Done) {
+        const retTy = ctx.constFnBodies[index].retTy
+        const count = @cast<usize>(aboutOf(&self.functions, index).count)
+        if (count == 0) {
+          result = .Some(ConstVal.fromBool(false, retTy))
+        } else {
+          var bytes: u64 = 0
+          const value = try constOf(a, self.cells.asSlice()[..count], retTy, self.data.asSlice(), ctx, &mut self.sizes, &mut bytes)
+          // The next call pays for them, or waits until it can.
+          _ = pays(&mut self.work, bytes, taken + lost)
+          result = .Some(value)
+        }
+        *steps = taken
+      }
+      // The strings of the arguments go, unless a function was translated since and its constants are behind them.
+      if (self.code.len() == made) { self.data.truncate(kept) }
+      if (end == .Done) {
+        self.functions.asMutSlice()[index].need = self.work.need
+        self.runs++
+        return .Ok(result)
+      }
+    }
+    self.isOff = true
+    var function = aboutOf(&self.functions, index)
+    match end {
+      .Early => { function.waits = @cast<u32>(self.waitsFor) },
+      .Worked => {
+        // Next time it begins when the steps allow for that much.
+        const need = self.work.all / WORK_PER_STEP + 1
+        function.need = (need > function.need ? need : function.need) * 8
+        function.isWary = true
+        function.strikes++
+      },
+      .Unfit => {
+        // So is all that leads there.
+        ctx.constFnBodies[index].flat.reach.store(UNFIT, .Relaxed)
+        for (var i: usize = 0; i < self.calls.len(); i++) { ctx.constFnBodies[self.calls.at(i).function].flat.reach.store(UNFIT, .Relaxed) }
+      },
+      _ => {
+        function.isWary = true
+        function.strikes++
+      },
+    }
+    try self.setAbout(index, function)
+    return .Ok(.None)
+  }
+
+  /// Makes room for `need` cells, if that is not too much for `steps`.
+  fn grow(self: &mut Self, need: usize, steps: u64) -> Result<bool, AllocError> {
+    if (self.cells.len() >= need) { return .Ok(true) }
+    const more = @cast<u64>(need - self.cells.len())
+    self.work.room += more
+    if (!pays(&mut self.work, more, steps)) { return .Ok(false) }
+    try self.cells.pushRepeated(0, need - self.cells.len())
+    return .Ok(true)
+  }
+
+  /// Puts `args` in place and runs function `index` for a result at 0.
+  fn enter(
+    self: &mut Self, a: AllocRef, index: usize, args: &[ConstVal], ctx: &EvalContext, steps: &mut u64, lost: u64, maxSteps: u64, maxDepth: u32,
+  ) -> Result<End, AllocError> {
+    const function = aboutOf(&self.functions, index)
+    const params = ctx.constFnBodies[index].paramTypes.asSlice()
+    if (args.len != params.len) { return .Ok(.Failed) }
+    const mayWork = (*steps + lost) * WORK_PER_STEP
+    self.work.before = *steps + lost
+    self.work.need = 0
+    if (!pays(&mut self.work, function.args + function.result, *steps + lost)) { return .Ok(.Worked) }
+    const count = @cast<usize>(function.count)
+    if (!(try self.grow(count + @cast<usize>(function.frame), *steps + lost))) { return .Ok(.Worked) }
+    var at = count
+    for (var i: usize = 0; i < params.len; i++) {
+      const each = @cast<usize>(try self.sizes.of(params[i], ctx))
+      const start = self.data.len()
+      const room = @cast<u64>(start) + (mayWork - self.work.all) / 8
+      const most = @cast<u64>(start) + MAX_CELLS
+      var cells = self.cells.asMutSlice()
+      for (var k: usize = 0; k < each; k++) { cells[at + k] = 0 }
+      if (!(try putValue(&args[i], params[i], ctx, .Some(cells), at, &mut self.data, room < most ? room : most, &mut self.sizes))) {
+        return .Ok(room < most ? .Worked : .Failed)
+      }
+      _ = pays(&mut self.work, @cast<u64>(self.data.len() - start) * 8, *steps + lost)
+      at += each
+    }
+    return self.run(a, index, count, ctx, steps, lost, maxSteps, maxDepth)
+  }
+
+  /// Runs function `index` in the frame at `start` for a result at 0, and translates what it calls on the way.
+  fn run(
+    self: &mut Self, alloc: AllocRef, index: usize, start: usize, ctx: &EvalContext, steps: &mut u64, lost: u64, maxSteps: u64, maxDepth: u32,
+  ) -> Result<End, AllocError> {
+    var base = start
+    var at = @cast<usize>(aboutOf(&self.functions, index).start)
+    var taken = *steps
+    var next: Option<usize> = .None
+    var need = self.cells.len()
+    try self.calls.push({ .back = 0, .base = 0, .dst = 0, .function = index })
+    while (true) {
+      if let .Some(callee) = next {
+        const end = try self.translate(alloc, callee, taken + lost, ctx)
+        if (end != .Done) { return .Ok(end) }
+        next = .None
+      }
+      if (!(try self.grow(need, taken + lost))) { return .Ok(.Worked) }
+      var cells = self.cells.asMutSlice()
+      const code = self.code.asSlice()
+      const data = self.data.asSlice()
+      while (true) {
+        const ins = &code[at]
+        at++
+        taken += @cast<u64>(ins.steps)
+        const dst = base + @cast<usize>(ins.dst)
+        const a = base + @cast<usize>(ins.a)
+        const width = @cast<u32>(ins.width)
+        match ins.op {
+          Op.Nop => {},
+          Op.Give => { return .Ok(.Failed) },
+          Op.Const => { cells[dst] = @cast<u64>(ins.a) | (@cast<u64>(ins.b) << 32) },
+          Op.Copy => {
+            if (ins.c > 8 && !pays(&mut self.work, @cast<u64>(ins.c), taken + lost)) { return .Ok(.Worked) }
+            for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = cells[a + i] }
+          },
+          Op.CopyData => {
+            if (ins.c > 8 && !pays(&mut self.work, @cast<u64>(ins.c), taken + lost)) { return .Ok(.Worked) }
+            for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = data[@cast<usize>(ins.a) + i] }
+          },
+          Op.Zero => {
+            if (ins.c > 8 && !pays(&mut self.work, @cast<u64>(ins.c), taken + lost)) { return .Ok(.Worked) }
+            for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = 0 }
+          },
+          Op.Load | Op.LoadData => {
+            const index = cells[a]
+            if (index >= @cast<u64>(ins.c)) { return .Ok(.Failed) }
+            const from = @cast<usize>(ins.b) + @cast<usize>(index)
+            cells[dst] = ins.op == Op.Load ? cells[base + from] : data[from]
+          },
+          Op.Store => {
+            const index = cells[a]
+            if (index >= @cast<u64>(ins.c)) { return .Ok(.Failed) }
+            cells[dst + @cast<usize>(index)] = cells[base + @cast<usize>(ins.b)]
+          },
+          Op.LoadMany => {
+            if (ins.c > 8 && !pays(&mut self.work, @cast<u64>(ins.c), taken + lost)) { return .Ok(.Worked) }
+            const from = base + @cast<usize>(ins.b) + @cast<usize>(cells[a])
+            for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = cells[from + i] }
+          },
+          Op.LoadManyData => {
+            if (ins.c > 8 && !pays(&mut self.work, @cast<u64>(ins.c), taken + lost)) { return .Ok(.Worked) }
+            const from = @cast<usize>(ins.b) + @cast<usize>(cells[a])
+            for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[dst + i] = data[from + i] }
+          },
+          Op.StoreMany => {
+            if (ins.c > 8 && !pays(&mut self.work, @cast<u64>(ins.c), taken + lost)) { return .Ok(.Worked) }
+            const to = dst + @cast<usize>(cells[a])
+            const from = base + @cast<usize>(ins.b)
+            for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[to + i] = cells[from + i] }
+          },
+          Op.Index => {
+            if (cells[a] >= @cast<u64>(ins.c)) { return .Ok(.Failed) }
+            cells[dst] = cells[a] * @cast<u64>(ins.b)
+          },
+          Op.Byte => {
+            const index = cells[base + @cast<usize>(ins.b)]
+            if (index >= cells[a + 1]) { return .Ok(.Failed) }
+            cells[dst] = extend(data[@cast<usize>(cells[a] + index)], width, ins.isSigned)
+          },
+          Op.SameText => {
+            const b = base + @cast<usize>(ins.b)
+            const len = @cast<usize>(cells[a + 1])
+            if (len > 32 && !pays(&mut self.work, @cast<u64>(len / 4), taken + lost)) { return .Ok(.Worked) }
+            const x = data[@cast<usize>(cells[a])..@cast<usize>(cells[a]) + len]
+            const y = data[@cast<usize>(cells[b])..@cast<usize>(cells[b] + cells[b + 1])]
+            var isSame = x.len == y.len
+            for (var i: usize = 0; isSame && i < x.len; i++) { isSame = x[i] == y[i] }
+            cells[dst] = isSame ? 1 : 0
+          },
+          Op.Cut => {
+            const low = cells[base + @cast<usize>(ins.b)]
+            const high = cells[base + @cast<usize>(ins.c)]
+            if (low > high || high > cells[a + 1]) { return .Ok(.Failed) }
+            cells[dst] = cells[a] + low
+            cells[dst + 1] = high - low
+          },
+          Op.Extend => { cells[dst] = extend(cells[a], width, ins.isSigned) },
+          Op.Clz | Op.Ctz | Op.Popcount | Op.Bswap => { cells[dst] = countBits(ins.op, extend(cells[a], width, false), width) },
+          Op.Jump => {
+            at = @cast<usize>(ins.b)
+            if (taken > maxSteps) { return .Ok(.Failed) }
+          },
+          Op.JumpIf => {
+            if (cells[a] != 0) {
+              at = @cast<usize>(ins.b)
+              if (taken > maxSteps) { return .Ok(.Failed) }
+            }
+          },
+          Op.JumpUnless => { if (cells[a] == 0) { at = @cast<usize>(ins.b) } },
+          Op.Call => {
+            const callee = aboutOf(&self.functions, @cast<usize>(ins.a))
+            if (!callee.isReady) {
+              // Once more when it is there.
+              next = .Some(@cast<usize>(ins.a))
+              taken -= @cast<u64>(ins.steps)
+              at--
+              break
+            }
+            if (taken > maxSteps || self.calls.len() > @cast<usize>(maxDepth)) { return .Ok(.Failed) }
+            try self.calls.push({ .back = at, .base = base, .dst = dst, .function = @cast<usize>(ins.a) })
+            base += @cast<usize>(ins.b)
+            at = @cast<usize>(callee.start)
+            need = base + @cast<usize>(callee.frame)
+            if (@cast<u64>(need) > MAX_CELLS) { return .Ok(.Failed) }
+            if (need > cells.len) { break }
+          },
+          Op.Return => {
+            if (ins.c > 8 && !pays(&mut self.work, @cast<u64>(ins.c), taken + lost)) { return .Ok(.Worked) }
+            const frame = match self.calls.pop() { .Some(f) => f, .None => { return .Ok(.Failed) } }
+            for (var i: usize = 0; i < @cast<usize>(ins.c); i++) { cells[frame.dst + i] = cells[a + i] }
+            if (self.calls.len() == 0) {
+              *steps = taken
+              return .Ok(taken <= maxSteps ? .Done : .Failed)
+            }
+            base = frame.base
+            at = frame.back
+          },
+          _ => {
+            const x = cells[a]
+            const y = ins.hasNumber ? extend(@cast<u64>(ins.b), 32, true) : cells[base + @cast<usize>(ins.b)]
+            const sign: u64 = ins.isSigned ? 1u64 << 63 : 0
+            var out: u64 = 0
+            match ins.op {
+              Op.Lt => { out = (x ^ sign) < (y ^ sign) ? 1 : 0 },
+              Op.Le => { out = (x ^ sign) <= (y ^ sign) ? 1 : 0 },
+              Op.Eq => { out = x == y ? 1 : 0 },
+              Op.Ne => { out = x != y ? 1 : 0 },
+              Op.Add => { out = extend(x + y, width, ins.isSigned) },
+              Op.Sub => { out = extend(x - y, width, ins.isSigned) },
+              Op.Mul => { out = extend(x * y, width, ins.isSigned) },
+              Op.And => { out = extend(x & y, width, ins.isSigned) },
+              Op.Xor => { out = extend(x ^ y, width, ins.isSigned) },
+              Op.Or => { out = extend(x | y, width, ins.isSigned) },
+              Op.Shl | Op.Shr => {
+                if (y >= @cast<u64>(width)) { return .Ok(.Failed) }
+                const by = @cast<u32>(y)
+                out = extend(ins.op == Op.Shl ? x << by : ins.isSigned ? @cast<u64>(@cast<i64>(x) >> by) : x >> by, width, ins.isSigned)
+              },
+              _ => {
+                // Div and Mod. The one quotient that does not fit is an error.
+                if (y == 0 || (ins.isSigned && y == ~0u64)) { return .Ok(.Failed) }
+                if (ins.isSigned) {
+                  out = @cast<u64>(ins.op == Op.Div ? @cast<i64>(x) / @cast<i64>(y) : @cast<i64>(x) % @cast<i64>(y))
+                } else {
+                  out = ins.op == Op.Div ? x / y : x % y
+                }
+              },
+            }
+            cells[dst] = out
+          },
+        }
+      }
+    }
+  }
+}
