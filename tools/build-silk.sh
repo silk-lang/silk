@@ -31,3 +31,11 @@ build/stage1/silk --no-cache --stdlib stdlib --root compiler/src --backend=llvm 
   -o build/release/silk compiler/src/main.silk
 build/release/silk --no-cache --stdlib stdlib --root lsp --backend=llvm -O2 \
   -o build/release/silk-lsp lsp/main.silk
+
+mkdir -p build/release/silk-tools
+cp tools/silk-tools/*.py build/release/silk-tools/
+# Match the installed layout for sandboxed compiler invocations.
+mkdir -p build/lib/silk
+if [ ! -e build/lib/silk/stdlib ]; then
+  ln -s ../../../stdlib build/lib/silk/stdlib
+fi

@@ -4,7 +4,7 @@
 
 This document covers local and commit-pinned dependencies, `std.build` targets and replayable build requests.
 For scheduling jobs across projects without changing package resolution, see [Workspaces](workspaces.md).
-Silk does not resolve registry packages or version ranges.
+See [package tools](package-tools.md) for Git version ranges, review and isolation. Registry packages are unsupported.
 For a runnable project, see [the package example](../examples/packages/app/tasks.silk) and
 [its commands](../README.md#local-packages).
 
@@ -79,8 +79,7 @@ Neither opens `../fixtures` unless an import actually reaches it.
 
 ### Git dependencies
 
-A dependency with `git` requires `rev`, the full 40- or 64-digit hexadecimal commit
-ID. Branch names, tags and abbreviated IDs are rejected. The optional relative
+A dependency with `git` requires either a SemVer requirement in `version` or the full 40- or 64-digit hexadecimal commit ID in `rev`. The optional relative
 `path` selects a package directory within the checkout and defaults to its root.
 
 ```toml
@@ -88,21 +87,14 @@ ID. Branch names, tags and abbreviated IDs are rejected. The optional relative
 greeting = { git = "https://github.com/silk-lang/silk.git", rev = "4a646dd22cc3e1726de098bf821794565ae077ad", path = "examples/packages/salutations" }
 ```
 
-The first active import during a build, run, test or plan uses `git` on `PATH`
-to fetch the exact commit. The server must allow fetching that commit by ID.
-Silk checks the resolved commit, removes Git metadata and atomically publishes
-the source tree at `$SILK_HOME/git/<rev>` (default `~/.silk/git/<rev>`). Concurrent
-builds coordinate per commit. Later builds can run offline. Treat the shared
-tree as read-only. To fetch it again, remove the commit directory while no
-build is using it.
-
-Use HTTPS URLs. Local projects can also use an absolute repository path or
-`file:///` URL. Within a Git checkout, source directories and local path
-dependencies must remain in that checkout. Further Git dependencies must use
-HTTPS and full pins. Git symlinks are materialized as text and submodules are
-not initialized. Imported packages expose the same `lib.silk` interface as
-local dependencies. A frozen request records absolute source directories,
-so replay requires those checkouts to remain available.
+HTTPS dependencies and versioned Git sources use verified snapshots under
+`$SILK_HOME/sources/v1`. Local full-commit pins retain the existing
+`$SILK_HOME/git/<rev>` checkout store. Both can be reused offline. The server
+must allow fetching an exact commit. A local project can also use an absolute
+repository path or `file:///` URL. Within a Git checkout, source directories
+and local path dependencies must remain in that checkout. Further Git dependencies
+must use HTTPS or the GitHub shorthand. A frozen request records absolute source
+directories, so replay requires those checkouts to remain available.
 
 ### Generated files in named tasks
 
