@@ -31,6 +31,11 @@ curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 11660-2
 
 Add `$HOME/.silk/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.silk/versions`, and switches the `silk` symlink. Set `SILK_HOME` to change the install directory.
 
+Run `silk --version --json` to see the exact compiler identity. Use
+`sh install.sh --version VERSION` for a published SemVer. See the
+[package tools guide](docs/package-tools.md) for version ranges, `silk x`,
+sandbox prerequisites and import permission checks.
+
 ### Publish and pin
 
 Each push to `main` builds the self-hosted Silk compiler on Linux and macOS with LLVM at `-O2`. The release ID combines `git rev-list --count HEAD` and the first 12 characters of the commit SHA. Only after both archives upload does `releases.json` list the new ID and its checksums. The highest commit count wins `latest`, even when jobs finish out of order. A new ID with the same count wins a tie.
@@ -290,7 +295,8 @@ greeting = { git = "https://github.com/silk-lang/silk.git", rev = "4a646dd22cc3e
 ```
 
 Silk fetches a [pinned dependency](docs/package-build-plan.md#git-dependencies)
-on first import and reuses the checkout offline.
+on first import and reuses the checkout offline. Review HTTPS dependencies before
+authorizing unrestricted local use with `silk trust DIGEST`.
 
 Try the two targets in [tasks.silk](examples/packages/app/tasks.silk) with `silk` on `PATH`:
 
