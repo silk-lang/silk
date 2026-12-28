@@ -8,8 +8,8 @@
 
 The archive holds the programs and expected.tsv with three columns: the program, `ok` or the error codes, and
   leaked    an older compiler accepted it, and valgrind saw it use freed memory: it must stay refused
-  clean     accepted, and it ran clean under valgrind
-  hole      accepted, and it uses freed memory: a known gap
+  clean     correct: accepted once, and it ran clean under valgrind
+  hole      accepted, and it uses freed memory: a known gap. `--write` makes it `leaked` once it is refused
   (empty)   only the answer of the compiler is known
 BUG is a `leaked` program that is accepted. CHECK is a `clean` program that is refused now: correct code is lost,
 unless you can say why the program is wrong. Any other line needs a look; build the program and run it under valgrind.
@@ -70,6 +70,8 @@ for row, answer in zip(rows, answers):
     print(f'{kind:6}{row[0]}: {row[1]} -> {answer}  {row[2]}')
     if args.write:
         row[1] = answer
+        if row[2] == 'hole' and answer not in ('ok', 'CRASH', 'HANG'):
+            row[2] = 'leaked'
 print(f"{len(rows)} programs: {count['changed']} changed, {count['BUG']} leaks accepted, "
       f"{count['CHECK']} correct programs refused")
 

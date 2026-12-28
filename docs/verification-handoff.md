@@ -1,6 +1,6 @@
 # Handoff: tighten `silk verify` and the borrow checker
 
-This is for whoever continues the work, with nothing but this repository. It lists what is still open, why, and what to do about it, and it tells how to keep looking. Everything here was run on commit `8c1853876` (December 2026) and checked a second time by somebody else. A cause marked "by reading" was not tested.
+This is for whoever continues the work, with nothing but this repository. It lists what is still open, why, and what to do about it, and it tells how to keep looking. Everything here was run in December 2026, and what was open then was checked a second time by somebody else. A cause marked "by reading" was not tested.
 
 How contracts work for users is in [Contracts and proofs](verification.md). The rules that the code must keep are `S13` (borrows) and `S16` (proofs) in [the invariants](invariants.md). This file is a list of work: delete an entry when it is closed, and the file when it is empty.
 
@@ -8,12 +8,12 @@ How contracts work for users is in [Contracts and proofs](verification.md). The 
 
 | | |
 | --- | --- |
-| Standard library | 85 contracts: 63 `proved`, 22 `partial`, about 1 s. One on an interface method counts once for each implementation |
-| Compiler | 17 contracts, and 3 that they rely on, all `proved`, about 4 s with `--budget 30000000` |
-| Reach | 66 of 6,526 library functions and 17 of 18,348 compiler functions have a contract. Only 8 of the 1,710 library functions with `unsafe` do |
-| Wrong proofs | None found inside one function: 209,000 random contracts that a run breaks, none proved. None found in the solver: 30,000 random contracts and the 1,684 questions of the real ones agree with Z3 |
+| Standard library | 99 contracts: 77 `proved`, 22 `partial`, about 1 s. One on an interface method counts once for each implementation |
+| Compiler | 29 contracts, and 3 that they rely on, all `proved`, about 4 s with `--budget 30000000` |
+| Reach | 80 of 6,547 library functions and 29 of 18,392 compiler functions have a contract. Only 8 of the 1,710 library functions with `unsafe` do |
+| Wrong proofs | None found inside one function: 209,000 random contracts that a run breaks, none proved. None found in the solver: 30,000 random contracts and the 1,939 questions of the real ones, those of the compiler included, agree with Z3 |
 | Proofs that say too little | Yes, across calls. See [below](#2-proved-can-say-less-than-you-think) |
-| Borrow checker | Two ways are known for safe code to read freed memory. The two patches for them close 73 of the 82 programs that show it; the other 9 use `unsafe`. See [below](#1-safe-code-that-still-reads-freed-memory) |
+| Borrow checker | One way is known for safe code to read freed memory, and one for code behind `unsafe`. See [below](#1-safe-code-that-still-reads-freed-memory) |
 | Ordinary builds | Clauses are blanked, so contracts cost a build nothing |
 
 Contracts are proved in one place only: the release workflow, after a merge to `main`, on Linux. Nothing proves them on a pull request.
@@ -33,7 +33,7 @@ build/stage1/silk --stdlib stdlib --root compiler/src -o "$silk" compiler/src/ma
 tools/verify/gaps.py "$silk"
 ```
 
-The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `133 questions, 0 broken, 81 open`, with the number of each kind. When an answer changes it prints that too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
+The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `133 questions, 0 broken, 70 open`, with the number of each kind. When an answer changes it prints that too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
 
 ## Rules that must hold
 
@@ -41,7 +41,7 @@ The last command runs small programs for the gaps below. On an unchanged compile
 2. **An ordinary build pays nothing.** The clauses are blanked before hashing, and the compiler has the same bytes with and without them.
 3. **The answer depends on the sources only.** Not on time, threads, the cache, or the order of modules. Budgets count work and not seconds.
 4. **A refusal needs a reason.** When the borrow checker gets stricter, show the program that went wrong before, and look at every correct program that is refused now. `corpus.py` lists them.
-5. **Compile time is guarded.** Count instructions before and after a change to `lang/borrow_check`, `lang/lifetimes.silk` or the lowering, for example with `valgrind --tool=callgrind "$silk" --stdlib stdlib --root stdlib --no-cache -fsyntax-only stdlib/text/mod.silk` (225 million today), and time a build of the compiler. Small increases for a closed hole were accepted before, up to about 2 % on small programs.
+5. **Compile time is guarded.** Count instructions before and after a change to `lang/borrow_check`, `lang/lifetimes.silk` or the lowering, for example with `valgrind --tool=callgrind "$silk" --stdlib stdlib --root stdlib --no-cache -fsyntax-only stdlib/text/mod.silk` (229 million today), and time a build of the compiler. Small increases for a closed hole were accepted before, up to about 2 % on small programs.
 6. **Tests are dear.** Read "Tests and CI" in [`AGENTS.md`](../AGENTS.md) first. The tools in `tools/verify` are run by hand for that reason.
 
 ## What is open
@@ -70,20 +70,10 @@ return **d.g()          // reads freed memory
 - The message for a `dyn` parameter is `ClosureMismatch` (`borrow_check/cfg.silk:300`), which speaks of a closure. It needs a text of its own.
 - Do not do it for every `dyn` that keeps closures. That refuses correct code (test "what gets a closure keeps what the closure borrows").
 
-**`typed-closure-returns-captured-handle`** (hours, PATCH `typed-closure-hole`). A `move` closure whose type is written out, and whose captures have one lifetime in all, gives out a copy of a captured shared handle.
-
-```silk
-const v = u.clone()                                         // u: Arc<Mutex<&i32>>, lives longer than x
-const f: fn() -> Arc<Mutex<&i32>> = move || v.clone()
-f().get().lock().set(x.get())                               // u holds a borrow of x now, and nothing knows
-```
-
-- Cause: `elidedResult` in `borrow_check/regions.silk:2428` takes the lifetime of the only capture for the result. The two are then equal, so they are neither reported nor tied together. With two lifetimes a new one is made, and `V0075` is reported.
-- The patch makes a new lifetime for one capture as well. It costs correct programs whose closure has a written type. They work again without the type. Take it now: a hole in safe code weighs more than a type that has to go. The better fix, which takes days, lets the written type carry the link to its captures, and can follow.
 - After a change, the lines `hole -> refused` of `corpus.py` show which attacks are closed, and `CHECK` which correct programs are lost.
-- A test for either hole fits next to "what gets a closure keeps what the closure borrows" in `lang/tests/mod.silk`.
+- A test fits next to "what gets a closure keeps what the closure borrows" in `lang/tests/mod.silk`.
 
-**`raw-pointer-handle-without-marker`** (days, PATCH `raw-handle-hole` for a part). A handle of a library author that stores through a raw pointer behind `&self` needs a field of type `Shared` (`stdlib/runtime/sync.silk:143`). Without it, what one copy is given is lost for the others. This needs `unsafe`, but nothing tells the author. The patch finds `*Mutex<T>` and the like. It cannot find a raw pointer to a plain `T`.
+**`raw-pointer-handle-without-marker`** (days). A handle of a library author that stores through a raw pointer behind `&self` needs a field of type `Shared` (`stdlib/runtime/sync.silk:143`). Without it, what one copy is given is lost for the others. This needs `unsafe`, but nothing tells the author. A raw pointer to a type with an atomic part, such as `*Mutex<T>`, is found without the marker (`leadsToAtomic` in `lang/lifetimes.silk`). One to a plain `T` is not: `h1/a5_p/d04_raw_cell` in the corpus shows it. The rule refuses two correct programs (`h1/rh_g_read_short`, `h1/rh_g_arc_read_short`), which pass a handle with a shorter borrow under one lifetime name. The same value behind a plain reference is refused too.
 
 ### 2. `proved` can say less than you think
 
@@ -104,9 +94,6 @@ None of these is a wrong answer about the function itself, and most are document
 
 | Gap | What happens | Cause and next step | Size |
 | --- | --- | --- | --- |
-| `heap-of-reference-to-const-panics` | `const h: Heap<&i32> = Heap.new(al, &N)` with a `const N` crashes the compiler. The program is correct. | PATCH `heap-coercion-panic`. `heapFormOf` (`parser/core.silk:7392`) keeps the qualifier of the const, and `coresFit` (`lifetimes.silk:1954`) reads the tag of a type that is no record. | hours |
-| `heapclosure-lifetime-without-closure-panics` | `HeapClosure<'static, i32>` crashes instead of giving an error. | PATCH `heapclosure-static-panic`. `parser/typespec.silk:4739`. | hours |
-| `verify-small-stack-segv` | `silk verify` dies without a message on code nested a few hundred levels deep that builds. | PATCH `verify-stack`. `verify/run.silk` never calls `reserveStack()`. | hours |
 | `linker-aborts-on-malformed-elf` | A damaged object file aborts the linker instead of giving an error. | `driver/elf_input.silk:1587`, `:1615`, `:1625`, `:2181` add offsets that wrap. Compare by subtraction. To see it, set `e_shoff` of an object file to 2<sup>64</sup> - 64 and link it. Then give `definesIfunc` a contract: `ensures { true }` finds this fault, and is the guard. | hours |
 | `polymorphic-recursion-hangs` | A generic function or type that uses itself with a larger type argument never ends, or dies after 17 s. | `MAX_MONO_DEPTH` (`lang/generics.silk:43`) counts only nested types. Give each function instance the depth of the one that asked for it, plus one. | days |
 | `build-deep-nesting-segv` | A build dies at 2,900 to 8,600 levels of nesting. | Only generated code gets there. Measure the stack as `isTooDeep` does for const functions. | days |
@@ -121,9 +108,8 @@ Sorted by what they block.
 | `mutex-into-inner-unknown` | `AtomicU32.new(7).load() == 7` on a local | Let an atomic operation on an object that was never shown to anybody be a plain read or write (`exec.silk:5577`). | days |
 | `mem-swap-not-provable` | `std.mem.swap` exchanges two values | Addresses of two live objects differ (`exec.silk:5136`). Not true for objects that ended, for types without size and for merged constants. A mistake here is a wrong proof. | days |
 | `vec-element-with-vec-as-mut-argument` | `f(&mut rows[i])` where a row holds a `Vec` | State that the buffer that a live `Vec` owns lies outside of the object that holds the `Vec`. | weeks |
-| `products-not-multiplied-out` | `a * (b + c) == a * b + a * c` | PATCH `products` | hours |
-| `signed-division-negative-divisor` | `(a / b) * b + a % b == a` with `b < 0` | PATCH `negated-divisor` | hours |
-| `popcount-of-joined-parts` | A rotation keeps the number of ones | PATCH `popcount-parts` | hours |
+| `products-not-multiplied-out` | `a * (b + c) - a * b - a * c == 0`, and sums that are widened before the product | `sameProducts` in `term.silk` only looks when both sides have a product. Let it look when one side is a constant, and through a cast that loses nothing. | hours |
+| `popcount-of-joined-parts` | A rotation by a variable amount keeps the number of ones | A rotation by a constant is proved. For the others, split by the amount. | hours |
 | `signed-product-bound`, `product-grows-in-both-factors`, `high-half-of-wide-product`, `division-by-unknown-sums` | For `i64`, `a, b` in -10..10 give `a * b <= 100` | Four rules for `reason.silk`. Each one needs `check_rules.py` or `fuzz_solver.py` with cases that wrap. | days each |
 | `signed-division-and-high-multiply` | A signed division done with 64 bits equals the same one done with 128; the high half of a multiply | Bring both sides to one form before bits are made. It keeps two operations of constant folding without a proof. | weeks |
 | `by-value-opaque-payload` | A `Result<Option<bool>, u32>` or a `[9]bool` as a parameter by value | `lower_ssa/contracts.silk:549`: a nested payload gets no facts about its bools. | days |
@@ -144,7 +130,7 @@ Smaller ones, or with an easy way out:
 
 ### 5. Correct code that is refused
 
-All have a way out today. None is urgent.
+All have a way out. None is urgent.
 
 | Gap | Way out | Size of a fix |
 | --- | --- | --- |
@@ -155,6 +141,7 @@ All have a way out today. None is urgent.
 | `ambient-dyn-with-plain-heap-refused`, `ambient-visitor-behind-dyn-refused` | Take the plain value, a `*fn`, or `'static` | days |
 | `ambient-unnamed-closure-in-type-argument` | Name the lifetime, as the message says | low value |
 | `cell-in-closure-result-refused` | Capture a reference | days |
+| `typed-closure-returns-captured-handle`: a closure whose type is written out gives back a copy of a handle that it captured | Leave the type out, as the message says. `elidedResult` (`borrow_check/regions.silk`) cannot tell the code around the closure that the result and the capture have one lifetime. Let the written type carry the link | days |
 
 Rust refuses two more that were on this list, so they need no change: a `&'a dyn I` taken out of a list to which a shorter borrow is added under the same name, and a closure taken out of a shared cell that gets a shorter one later. Use two names.
 
@@ -169,12 +156,7 @@ Rust refuses two more that were on this list, so they need no change: a `&'a dyn
 
 ## Contracts that promise too little
 
-A proof is worth what its `ensures` says. `mutate.py` changes one token at a time and lists the changes that no contract notices. Of 384 changes to the library, 181 go unnoticed. Some of these are equal programs, but many are not. Stronger contracts are written and proved for the weakest functions:
-
-- hexadecimal digits, UTF-8 decoding, variable length integers, the scanners of `std.text.scan`, the byte searches of `std.simd.bytes`, the capacity rules of the hash map, the byte order writers
-- in the compiler: the branch patchers of AArch64, the frame size, the entries of chained fixups, and constant folding of `And`, `Or`, `Xor`, shifts, unsigned division and signed comparisons
-
-With `contracts-library-default` the 181 become 141, and 122 with `contracts-library-budget` as well. With `contracts-compiler`, 42 of 157 changes to the backend go unnoticed instead of 95 (`mutate.py --only backend --max 10`). See [the state of the patches](#patches). Constant folding is the most valuable: a wrong fold is a wrong program without a message.
+A proof is worth what its `ensures` says. `mutate.py` changes one token at a time and lists the changes that no contract notices. Of 384 changes to the library, 146 go unnoticed. Some of these are equal programs, but many are not. Stronger contracts for the search functions and scanners are written and proved, but need a larger budget: with `contracts-library-budget` the 146 become 122. In the backend, 42 of 157 changes go unnoticed (`mutate.py --only backend --max 10`). See [the state of the patches](#patches). Constant folding is the most valuable: a wrong fold is a wrong program without a message. Signed division and remainder have no contract there yet.
 
 One thing to settle first: a contract of the library that needs more than the default budget makes the proofs of every user `conditional` (`library-contract-budget`). So only clauses that the default budget proves may go into public functions. A budget that is stated next to a function would lift that.
 
@@ -184,9 +166,9 @@ Where unsafe code meets data from outside and has no contract at all, in the ord
 
 In this order. Each step makes the next one worth more.
 
-1. **Close the two holes in safe code.** Proofs rely on borrows being right.
+1. **Close the hole in safe code.** Proofs rely on borrows being right.
 2. **Make `proved` mean what a reader expects:** the first four rows of [section 2](#2-proved-can-say-less-than-you-think). Notes first, statuses after counting.
-3. **Take the patches marked ready,** and the stronger contracts that fit the default budget.
+3. **Let a contract state its own budget** (`library-contract-budget`). Then the patch `contracts-library-budget` can go in.
 4. **Guess the invariants of simple loops** (`rank2-simple-loop-invariants`, days). For a loop that counts, try `start <= i`, `i <= bound` and the measure `bound - i`. Prove each guess like a written clause and drop what fails. When the simple clauses were taken out of 55 contracts, 25 were still `proved` instead of 45, so this removes about half of the work of writing contracts.
 5. **Invariants of types** (`rank1-type-invariants`, weeks). `invariant { self._len <= 16 }` behind the header of a struct, assumed at the entry of a method and proved at every return. Without it, 46 methods of the library fail on states that no program can build. Take care with callbacks and with `Err` returns: the invariant has to hold there too.
 6. **Say what a call leaves alone** (`frame-clause-missing`, `rank3-separation-and-fresh-memory`, weeks). A clause `writes { out[at..at + 4] }` and a predicate for new memory. Today a contract on a small writer makes its callers forget the rest of the buffer. Way out until then: pass only the part, as in `put(out[at..at + 4], v)`.
@@ -201,24 +183,17 @@ In this order. Each step makes the next one worth more.
 - a certificate for the word reasoner that a small checker can verify
 - floats
 
-Small things that help everybody (hours each): name the loop without `decreases` in the note (`partial-note-does-not-name-the-loop`, PATCH `name-open-loop`), let `--filter` match the implementing type (`filter-ignores-implementation-names`), state the budget of the compiler in its `tasks.silk` so that `silk verify -m compiler` works, and add `--target aarch64-apple-darwin` to the two commands of the release (6 s, no macOS needed, all proved today).
+Small things that help everybody (hours each): let `--filter` match the implementing type (`filter-ignores-implementation-names`), state the budget of the compiler in its `tasks.silk` so that `silk verify -m compiler` works, and add `--target aarch64-apple-darwin` to the two commands of the release (6 s, no macOS needed, all proved today).
 
 ## Patches
 
-They are in `tools/verify/patches`, made for commit `8c1853876`. Each applies alone with `git apply`, except where noted. None is merged. "Tested" means: the eleven code patches together passed the suites `lang` (818), `semantic`, `backend`, `driver`, the library (461) and the module cases, gave no new leak in the corpus, left compile time as it was (user time of a compiler build 20.1 s against 20.3 s), and built the compiler twice with the same bytes. Each one alone was only built and tried on its own examples. Not run: the suite `c`, macOS, and the LLVM backend. No patch adds a test, so decide which small one it needs.
+They are in `tools/verify/patches`, made for the sources next to them. Each applies alone with `git apply`. None has a test, so decide which small one it needs.
 
 | Patch | State |
 | --- | --- |
-| `heap-coercion-panic`, `heapclosure-static-panic`, `verify-stack` | Ready |
-| `negated-divisor`, `popcount-parts`, `products` | Ready. 5,000 random contracts and 4,900 rewritten terms agree with Z3. Still open after them: a rotation by a variable amount, a comparison with a product on one side only (`a * (b + c) - a * b - a * c == 0`), and sums that are widened before the product |
-| `name-open-loop` | Ready. The format of kept proofs changes, so they are made once more |
 | `dyn-place-hole` | Not finished. Closes every known attack without `unsafe`, but it refuses 27 correct programs of the corpus, 25 of them new ones (`h1/`) that were written to test it. `gaps.py` reports `BROKEN borrow_dyn_place_in_record_ok`: see [section 1](#1-safe-code-that-still-reads-freed-memory). The suite `lang` does not notice. Some of these are refused today without a `dyn` too, as `c19_dyn_factory_elided` is; go through the list. When it lands, change `S13`, which names this gap |
-| `typed-closure-hole` | Ready. Closes every known attack. Costs: correct closures with a written type are refused until the type is left out, 4 programs in the corpus (`h1/`). The message says so. `borrow_typed_closure_ok` reports `BROKEN` with it: that is this cost |
-| `raw-handle-hole` | Ready for what it covers. It refuses two correct programs of the corpus (`h1/rh_g_read_short`, `h1/rh_g_arc_read_short`), which pass a handle with a shorter borrow under one lifetime name. The same value behind a plain reference is refused today |
 | `heap-field-raw-store` | A choice. It removes a false error, and a `Heap<&'a T>` inside a struct can then be stored through a raw pointer, as a plain `&'a T` can today |
-| `contracts-library-default` | Ready on Linux and macOS: 99 contracts, 77 `proved`, 22 `partial`, no slower. On Windows and wasm64, five contracts of byte searches and scanners and one of `std.text.utf8` need `--budget 5000000`. Leave these six out if that matters |
-| `contracts-library-budget` | Needs `contracts-library-default` first, and `--budget 10000000`. Do not merge it before a contract can state its own budget: users of `findEither` would get `conditional` |
-| `contracts-compiler` | Ready: 29 contracts instead of 17, no slower. It adds functions that only state a proof. They add about 10 KB to an unoptimized compiler and no code to an optimized one. Three functions get a new `requires`; read their callers |
+| `contracts-library-budget` | All proved with `--budget 10000000`. Do not merge it before a contract can state its own budget: users of `findEither` would get `conditional`. Five of its clauses, for `commonPrefix` and four scanners, are proved with the default budget on Linux and macOS, but not on Windows |
 
 Keep in mind when you write contracts for this repository:
 
@@ -247,7 +222,7 @@ All tools are in `tools/verify` and take the compiler as their first argument. `
 | Tool | What it tells | What it cannot see | Time |
 | --- | --- | --- | --- |
 | `gaps.py` | Which gaps of this file are open, and whether the correct program next to each still has its answer. `BROKEN` is the line to look for. After a fix, `--write` keeps the new answers | Gaps that nobody has found | 8 s |
-| `corpus.py` | 16,561 programs written to break the borrow checker. 984 of them read freed memory with an older compiler, and 82 still do (`hole`). `BUG`: one is accepted again. `CHECK`: a correct one is refused | Kinds of holes that nobody has tried | 1 min, `--all` 2 min |
+| `corpus.py` | 16,561 programs written to break the borrow checker. 1,008 of them read freed memory with an older compiler, and 58 still do (`hole`). `BUG`: one is accepted again. `CHECK`: a correct one is refused | Kinds of holes that nobody has tried | 1 min, `--all` 2 min |
 | `fuzz_programs.py` | Random programs whose contracts are compared with real runs. A false proof, a counterexample that breaks nothing, a stale kept proof | Faults that only rare inputs show; threads, floats, vectors, containers, 32-bit targets | 47 s |
 | `fuzz_solver.py` | Random contracts that Z3 answers as well, from the source text to the answer | Loops, calls, memory | 52 s |
 | `check_rules.py` | Each rewrite rule against the term it started from. It tests the sources of the checkout, not the compiler it is given | `reason.silk` and what follows it | 43 s |
@@ -283,4 +258,6 @@ Combinations that were not tried: anonymous members in generic records or with d
 
 ## Closed since the last list
 
-Rechecked and gone: `LocalScheduler.blockOnOk` losing what an effect borrows; anonymous C members losing borrows; a null `*fn` made in safe code; `@bitcast` to a struct with padding in constants; an internal error for a `match` arm with an endless loop; slow records with many handles.
+Closed, and still checked by `gaps.py`: `heap-of-reference-to-const-panics`, `heapclosure-lifetime-without-closure-panics`, `verify-small-stack-segv`, `signed-division-negative-divisor`, `partial-note-does-not-name-the-loop`. The hole of `typed-closure-returns-captured-handle` is closed at the cost named in [section 5](#5-correct-code-that-is-refused).
+
+Rechecked and gone before that: `LocalScheduler.blockOnOk` losing what an effect borrows; anonymous C members losing borrows; a null `*fn` made in safe code; `@bitcast` to a struct with padding in constants; an internal error for a `match` arm with an endless loop; slow records with many handles.

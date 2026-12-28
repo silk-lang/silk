@@ -27,7 +27,7 @@ Needs Python 3.12 or newer and Linux; `gaps.py` also needs `valgrind`, and
 (`python3 -m pip install z3-solver`). Python, because Z3 has a package for it
 and the rest only starts programs and compares what they print.
 
-- `gaps/`: one small program for each known gap, and next to it a correct one
+- `gaps/`: one small program for each gap that was found, open or closed, and next to it a correct one
   whose answer must not change.
 - `patches/`: changes that were tried and are not merged. Delete a patch when
   it lands.
