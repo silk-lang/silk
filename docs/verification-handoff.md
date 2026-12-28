@@ -13,7 +13,7 @@ How contracts work for users is in [Contracts and proofs](verification.md). The 
 | Reach | 80 of 6,547 library functions and 29 of 18,392 compiler functions have a contract. Only 8 of the 1,710 library functions with `unsafe` do |
 | Wrong proofs | None found inside one function: 209,000 random contracts that a run breaks, none proved. None found in the solver: 30,000 random contracts and the 1,939 questions of the real ones, those of the compiler included, agree with Z3 |
 | Proofs that say too little | Yes, across calls. See [below](#2-proved-can-say-less-than-you-think) |
-| Borrow checker | One way is known for safe code to read freed memory, and one for code behind `unsafe`. See [below](#1-safe-code-that-still-reads-freed-memory) |
+| Borrow checker | No way is known for safe code to read freed memory, and one for code that uses a raw pointer. See [below](#1-code-that-still-reads-freed-memory) |
 | Ordinary builds | Clauses are blanked, so contracts cost a build nothing |
 
 Contracts are proved in one place only: the release workflow, after a merge to `main`, on Linux. Nothing proves them on a pull request.
@@ -33,7 +33,7 @@ build/stage1/silk --stdlib stdlib --root compiler/src -o "$silk" compiler/src/ma
 tools/verify/gaps.py "$silk"
 ```
 
-The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `133 questions, 0 broken, 70 open`, with the number of each kind. When an answer changes it prints that too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
+The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `135 questions, 0 broken, 66 open`, with the number of each kind. When an answer changes it prints that too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
 
 ## Rules that must hold
 
@@ -48,32 +48,11 @@ The last command runs small programs for the gaps below. On an unchanged compile
 
 Sizes are for one person who knows the code: hours, days or weeks. `PATCH` marks a change that was tried and is kept in `tools/verify/patches`. See [the state of each patch](#patches).
 
-### 1. Safe code that still reads freed memory
+### 1. Code that still reads freed memory
 
-These come first. No `unsafe` is needed for the first two.
+This comes first. It needs `unsafe` in the code of a library, and nothing in the code that uses it.
 
-**`dyn-method-gives-place-for-borrow`** (days, PATCH `dyn-place-hole`, not finished). A method behind a `dyn`, or one of an effect service, gives out a place for a plain borrow. What is stored there is not tied to the object behind it.
-
-```silk
-interface G { fn g(self: &mut Self) -> &mut &i32 }
-struct A<'a> { r: &'a i32 }
-impl<'a> G for A<'a> { fn g(self: &mut Self) -> &mut &i32 { return &mut self.r } }
-// d is a `&mut dyn G` made of an A that lives longer than x
-{ const x = Heap.new(SystemAllocator.new().allocRef(), 7)
-  *d.g() = x.get() }
-return **d.g()          // reads freed memory
-```
-
-- Cause: `findEnvironment` in `lang/type.silk:4941` gives a `dyn` a hidden lifetime only if one of its methods gets or gives a closure or an effect. `assignDyn` in `borrow_check/regions.silk:1038` then ties only closures of the source to it.
-- Fix: give a `dyn` the hidden lifetime also if a method result leads to a place that can hold a borrow, and tie all lifetimes of the source to it for exactly these types. Look into record fields and payloads too: a result `struct W { p: &mut &i32 }` is the same hole.
-- The patch refuses a second call of a method that gives a place inside a record, also when nothing is stored: `borrow_dyn_place_in_record_ok` becomes `BROKEN`. Solve this first. A likely cause, not tested: the lifetime of the place itself is taken for the hidden lifetime of the object.
-- The message for a `dyn` parameter is `ClosureMismatch` (`borrow_check/cfg.silk:300`), which speaks of a closure. It needs a text of its own.
-- Do not do it for every `dyn` that keeps closures. That refuses correct code (test "what gets a closure keeps what the closure borrows").
-
-- After a change, the lines `hole -> refused` of `corpus.py` show which attacks are closed, and `CHECK` which correct programs are lost.
-- A test fits next to "what gets a closure keeps what the closure borrows" in `lang/tests/mod.silk`.
-
-**`raw-pointer-handle-without-marker`** (days). A handle of a library author that stores through a raw pointer behind `&self` needs a field of type `Shared` (`stdlib/runtime/sync.silk:143`). Without it, what one copy is given is lost for the others. This needs `unsafe`, but nothing tells the author. A raw pointer to a type with an atomic part, such as `*Mutex<T>`, is found without the marker (`leadsToAtomic` in `lang/lifetimes.silk`). One to a plain `T` is not: `h1/a5_p/d04_raw_cell` in the corpus shows it. The rule refuses two correct programs (`h1/rh_g_read_short`, `h1/rh_g_arc_read_short`), which pass a handle with a shorter borrow under one lifetime name. The same value behind a plain reference is refused too.
+**`raw-pointer-handle-without-marker`** (days). A handle of a library author that stores through a raw pointer behind `&self` needs a field of type `Shared` (`stdlib/runtime/sync.silk:143`). Without it, what one copy is given is lost for the others. This needs `unsafe`, but nothing tells the author. A raw pointer to a type with an atomic part, such as `*Mutex<T>`, is found without the marker (`leadsToAtomic` in `lang/lifetimes.silk`). One to a plain `T` is not: `h1/a5_p/d04_raw_cell` in the corpus shows it. The rule refuses two correct programs (`h1/rh_g_read_short`, `h1/rh_g_arc_read_short`), which pass a handle with a shorter borrow under one lifetime name. The same value behind a plain reference is refused too. After a change, the lines `hole -> refused` of `corpus.py` show which attacks are closed, and `CHECK` which correct programs are lost.
 
 ### 2. `proved` can say less than you think
 
@@ -191,7 +170,6 @@ They are in `tools/verify/patches`, made for the sources next to them. Each appl
 
 | Patch | State |
 | --- | --- |
-| `dyn-place-hole` | Not finished. Closes every known attack without `unsafe`, but it refuses 27 correct programs of the corpus, 25 of them new ones (`h1/`) that were written to test it. `gaps.py` reports `BROKEN borrow_dyn_place_in_record_ok`: see [section 1](#1-safe-code-that-still-reads-freed-memory). The suite `lang` does not notice. Some of these are refused today without a `dyn` too, as `c19_dyn_factory_elided` is; go through the list. When it lands, change `S13`, which names this gap |
 | `heap-field-raw-store` | A choice. It removes a false error, and a `Heap<&'a T>` inside a struct can then be stored through a raw pointer, as a plain `&'a T` can today |
 | `contracts-library-budget` | All proved with `--budget 10000000`. Do not merge it before a contract can state its own budget: users of `findEither` would get `conditional`. Five of its clauses, for `commonPrefix` and four scanners, are proved with the default budget on Linux and macOS, but not on Windows |
 
@@ -222,7 +200,7 @@ All tools are in `tools/verify` and take the compiler as their first argument. `
 | Tool | What it tells | What it cannot see | Time |
 | --- | --- | --- | --- |
 | `gaps.py` | Which gaps of this file are open, and whether the correct program next to each still has its answer. `BROKEN` is the line to look for. After a fix, `--write` keeps the new answers | Gaps that nobody has found | 8 s |
-| `corpus.py` | 16,561 programs written to break the borrow checker. 1,008 of them read freed memory with an older compiler, and 58 still do (`hole`). `BUG`: one is accepted again. `CHECK`: a correct one is refused | Kinds of holes that nobody has tried | 1 min, `--all` 2 min |
+| `corpus.py` | 16,652 programs written to break the borrow checker. 1,089 of them read freed memory with an older compiler, and 5 still do (`hole`), all with `unsafe`. `BUG`: one is accepted again. `CHECK`: a correct one is refused | Kinds of holes that nobody has tried | 1 min, `--all` 2 min |
 | `fuzz_programs.py` | Random programs whose contracts are compared with real runs. A false proof, a counterexample that breaks nothing, a stale kept proof | Faults that only rare inputs show; threads, floats, vectors, containers, 32-bit targets | 47 s |
 | `fuzz_solver.py` | Random contracts that Z3 answers as well, from the source text to the answer | Loops, calls, memory | 52 s |
 | `check_rules.py` | Each rewrite rule against the term it started from. It tests the sources of the checkout, not the compiler it is given | `reason.silk` and what follows it | 43 s |
@@ -243,7 +221,7 @@ Tools repeat what is known. All holes in the borrow checker were found by people
 5. Reduce what you find to a few lines, and add it with its twin to `tools/verify/gaps` and to `expected.tsv`.
 6. Let somebody else try to break the fix. So far almost every second review found a case that the fix had missed.
 
-Combinations that were not tried: anonymous members in generic records or with destructors; `Fiber.join` with borrows; vectors, labels and 32-bit targets in proofs; contracts of effects that fail; the standard library as the target of a function pointer in a proof; raw pointers and slices from `unsafe` code against the bullets on raw pointers and whole slices.
+Combinations that were not tried: `Fiber.join` with borrows; vectors, labels and 32-bit targets in proofs; contracts of effects that fail; the standard library as the target of a function pointer in a proof; raw pointers and slices from `unsafe` code against the bullets on raw pointers and whole slices.
 
 ## Decisions and dead ends
 
@@ -257,6 +235,11 @@ Combinations that were not tried: anonymous members in generic records or with d
 - **The verifier uses the stack of the main thread.** A direct build of the compiler gives up at fewer nested levels than one made with LLVM.
 
 ## Closed since the last list
+
+Closed, with tests in the suite `lang`:
+
+- `dyn-method-gives-place-for-borrow`. A `dyn` whose methods give a place for a borrow has the hidden lifetime that one which keeps closures has (`dynGivesPlace` in `lang/type.silk`), and all lifetimes of the object behind it are tied to it (`assignDyn`). A place in a result has the lifetimes that are behind the parameter, never that of the parameter itself. The caller, the body and the comparison of signatures share this rule, `isOwnPart` in `lang/lifetimes.silk`: change it for all three or for none. It refuses eight programs that were accepted. One read a variable of a block that had ended. Two need a lifetime of their own for a new place, as in `fn open<'n>(self: &mut Self) -> File<'n>`. The other five are refused without a `dyn` too.
+- `unnamed-member-taken-for-neighbour`. A member of an unnamed struct or union had its number in there, and was taken for the outer member with this number: borrows were lost, a move freed the value twice, a constant was wrong, and a union needed no `unsafe`. The parser now makes a step of its own for the unnamed member.
 
 Closed, and still checked by `gaps.py`: `heap-of-reference-to-const-panics`, `heapclosure-lifetime-without-closure-panics`, `verify-small-stack-segv`, `signed-division-negative-divisor`, `partial-note-does-not-name-the-loop`. The hole of `typed-closure-returns-captured-handle` is closed at the cost named in [section 5](#5-correct-code-that-is-refused).
 

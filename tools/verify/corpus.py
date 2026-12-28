@@ -2,12 +2,13 @@
 """Ask a compiler about the programs that were written to break the borrow checker, and compare with the last answers.
 
     tools/verify/corpus.py path/to/silk             the 3,600 programs that were also run, about a minute
-    tools/verify/corpus.py path/to/silk --all       all 16,561, about two minutes
+    tools/verify/corpus.py path/to/silk --all       all 16,652, about two minutes
     tools/verify/corpus.py path/to/silk --unpack DIR    only write the programs to DIR
     tools/verify/corpus.py path/to/silk --all --write   store the new answers in corpus.tar.xz
 
 The archive holds the programs and expected.tsv with three columns: the program, `ok` or the error codes, and
-  leaked    an older compiler accepted it, and valgrind saw it use freed memory: it must stay refused
+  leaked    an older compiler accepted it, and it uses freed memory, as seen by valgrind, or a variable of a block that
+            has ended, which valgrind does not see: it must stay refused
   clean     correct: accepted once, and it ran clean under valgrind
   hole      accepted, and it uses freed memory: a known gap. `--write` makes it `leaked` once it is refused
   (empty)   only the answer of the compiler is known
