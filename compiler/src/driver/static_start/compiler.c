@@ -217,6 +217,9 @@ static u64 stackSize(void) {
   return size;
 }
 
+static int own_getrlimit(int which, u64 *limits) { return (int)CALL4(302, 0, which, 0, limits); }
+static int own_setrlimit(int which, const u64 *limits) { return (int)CALL4(302, 0, which, limits, 0); }
+
 static int startThread(u64 *out, u64 stack, void *(*run)(void *), void *argument) {
   const u64 size = (stack + localSize() + sizeof(Thread) + 2 * PAGE - 1) & ~(PAGE - 1); /* with a guard page */
   Thread *t;
@@ -791,6 +794,7 @@ static const Name names[] = {
   {"getcwd", getcwd},
   {"getenv", getenv},
   {"getpid", getpid},
+  {"getrlimit", own_getrlimit},
   {"getsockopt", own_getsockopt},
   {"getuid", getuid},
   {"inotify_add_watch", own_inotify_add_watch},
@@ -853,6 +857,7 @@ static const Name names[] = {
   {"sched_yield", sched_yield},
   {"send", own_send},
   {"setenv", setenv},
+  {"setrlimit", own_setrlimit},
   {"setsid", own_setsid},
   {"setsockopt", own_setsockopt},
   {"shutdown", own_shutdown},
