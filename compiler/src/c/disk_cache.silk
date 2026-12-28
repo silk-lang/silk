@@ -27,6 +27,8 @@ import std.fs { FsError, MappedFile }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
+import std.mem.system { SystemAllocator }
+import std.os.thread_start { JoinHandle, start }
 import std.path as path_mod
 test import std.testing {
   expectEqual,
@@ -69,6 +71,12 @@ impl StagedValue {
       return view
     }
   }
+}
+
+// The same bytes for a thread that ends before they go.
+unsafe fn lasting(bytes: str) -> str<'static> {
+  const view: str<'static> = { .ptr = bytes.ptr, .len = bytes.len }
+  return view
 }
 
 // Puts `payload` behind what `chunk` has, which needs room for it.
@@ -348,6 +356,52 @@ pub struct CommittedIndex {
   isChecked: bool,
 }
 
+// Writing less than this takes less time than starting a thread.
+const AHEAD_BYTES: usize = 262144
+
+// What a thread writes. All of it belongs to the `Ahead` that waits for the thread.
+struct AheadWork {
+  path: str<'static>,
+  start: u64,
+  parts: []const str<'static>,
+}
+
+unsafe impl Send for AheadWork {}
+
+fn writeAhead(work: AheadWork) -> bool {
+  var system = SystemAllocator.new()
+  return Type.isVariant(&writeAt(system.allocRef(), work.path, work.start, work.parts, false), .Ok)
+}
+
+// The first records of the next segment, on their way to the file ([`DiskCache.publishAhead`]). The payloads
+// stay in the chunks of the handle, which only get longer.
+owned struct Ahead {
+  lock: fs.FileLock,
+  hand: Option<JoinHandle<bool>>,
+  // What the thread reads besides the chunks.
+  path: ByteBuf,
+  header: ByteBuf,
+  copied: ByteBuf,
+  parts: Vec<str<'static>>,
+  // How many records it covers, and where it ends in the segment.
+  count: usize,
+  size: usize,
+}
+
+impl Ahead {
+  // Whether everything is in the file.
+  fn wait(self: &mut Self) -> bool {
+    if let .Some(hand) = replace(&mut self.hand, Option<JoinHandle<bool>>.None) {
+      return match hand.join() { .Ok(done) => done, .Err(_) => false }
+    }
+    return false
+  }
+}
+
+impl Drop for Ahead {
+  fn drop(self: &mut Self) { _ = self.wait() }
+}
+
 /// Persistent content-addressed segment store backed by read-only `mmap`.
 pub owned struct DiskCache {
   _alloc: AllocRef,
@@ -371,6 +425,12 @@ pub owned struct DiskCache {
   stagedBytes: usize,
   stagedHashSlots: Vec<u32>,
   stagedUniqueCount: usize,
+  ahead: Option<Ahead>,
+}
+
+// The thread reads the chunks.
+impl Drop for DiskCache {
+  fn drop(self: &mut Self) { self.ahead = .None }
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
@@ -694,6 +754,7 @@ impl DiskCache {
       .stagedBytes = 0,
       .stagedHashSlots = Vec<u32>.new(a),
       .stagedUniqueCount = 0,
+      .ahead = .None,
     }
     if let .Some(manifest) = try readIndex(a, out.indexPath.asStr()) { try out.use(&manifest) }
     return .Ok(out)
@@ -756,7 +817,7 @@ impl DiskCache {
       .nextSegmentId = 1, .dataFile = 0, .compactions = 0, .mapped = Vec<CacheFile>.new(a),
       .segments = Vec<SegmentRecord>.new(a), .others = Vec<SegmentRecord>.new(a),
       .stagedKeys = Vec<Key128>.new(a), .stagedValues = Vec<StagedValue>.new(a), .stagedChunks = Vec<ByteBuf>.new(a), .stagedBytes = 0,
-      .stagedHashSlots = Vec<u32>.new(a), .stagedUniqueCount = 0,
+      .stagedHashSlots = Vec<u32>.new(a), .stagedUniqueCount = 0, .ahead = .None,
     }
   }
 
@@ -837,6 +898,7 @@ impl DiskCache {
   /// Drains all uncommitted in-memory staged writes from this handle without touching disk (used
   /// by worker threads to hand staged L1–L4 records back to the parent thread for atomic publish).
   pub fn takeStaged(self: &mut Self) -> StagedDiskRecords {
+    self.ahead = .None
     var a = self._alloc
     var keys = replace<Vec<Key128>>(&mut self.stagedKeys, Vec<Key128>.new(a))
     var values = replace<Vec<StagedValue>>(&mut self.stagedValues, Vec<StagedValue>.new(a))
@@ -968,12 +1030,12 @@ impl DiskCache {
     }
   }
 
-  // The staged payloads behind each other, between `first` and `last`. Neighbours in a chunk stay
-  // together, and when they are few `copied` gets them all.
-  fn payloadParts<'a>(self: &'a Self, first: str<'a>, last: str<'a>, copied: &'a mut ByteBuf) -> Result<Vec<str<'a>>, AllocError> {
+  // The staged payloads behind each other from number `from` on, between `first` and `last`. Neighbours in
+  // a chunk stay together, and when they are few `copied` gets them all.
+  fn payloadParts<'a>(self: &'a Self, from: usize, first: str<'a>, last: str<'a>, copied: &'a mut ByteBuf) -> Result<Vec<str<'a>>, AllocError> {
     var parts = Vec<str<'a>>.new(self._alloc)
     try parts.push(first)
-    const values = self.stagedValues.asSlice()
+    const values = self.stagedValues.asSlice()[from..]
     var size: usize = 0
     for (var i: usize = 0; i < values.len; i++) {
       const bytes = values[i].bytes()
@@ -1083,16 +1145,69 @@ impl DiskCache {
     }
   }
 
-  // Returns what went wrong, or nothing.
-  fn publishStaged(self: &mut Self) -> Result<str<'static>, AllocError> {
+  /// Starts to write what is staged now, for a later [`publish`] or [`flush`], which then has little left to
+  /// do. More can be staged and read in the meantime. Others that publish wait until then, and nobody
+  /// sees any of it if that never happens. Does nothing when another build has the lock or was here since
+  /// this handle was opened: what this one can read stays the same.
+  pub fn publishAhead(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.stagedBytes < AHEAD_BYTES || Type.isVariant(&self.ahead, .Some) || Type.isVariant(&self.borrowed, .Some)) { return .Ok(false) }
+    const lock = match try self.lockUnchanged() { .Some(held) => held, .None => { return .Ok(false) } }
+    self.discardShadowedPayloads()
+    var next = Ahead {
+      .lock = lock, .hand = .None, .count = self.stagedKeys.len(), .size = 0,
+      .path = try dataPathFor(self._alloc, self.root.asStr(), self.dataFile),
+      .header = try encodeSegmentHeader(self._alloc, self.nextSegmentId),
+      .copied = ByteBuf.new(self._alloc), .parts = Vec<str<'static>>.new(self._alloc),
+    }
+    {
+      const parts = try self.payloadParts(0, next.header.asBytes(), "", &mut next.copied)
+      for (var i: usize = 0; i < parts.len(); i++) {
+        next.size += parts.at(i).len
+        try next.parts.push(unsafe { lasting(*parts.at(i)) })
+      }
+    }
+    unsafe {
+      const work = AheadWork { .path = lasting(next.path.asStr()), .start = endOf(self.segments.asSlice()), .parts = { .ptr = next.parts.asSlice().ptr, .len = next.parts.len() } }
+      var system = SystemAllocator.new()
+      next.hand = match start<AheadWork, bool>(system.syncAllocRef(), work, &writeAhead, 0) { .Ok(hand) => .Some(hand), .Err(_) => .None }
+    }
+    self.ahead = .Some(next)
+    return .Ok(true)
+  }
+
+  // Locks the store if that takes no waiting and it is as this handle knows it.
+  fn lockUnchanged(self: &mut Self) -> Result<Option<fs.FileLock>, AllocError> {
+    var a = self._alloc
+    var lockPath = try path_mod.join(a, self.root.asStr(), "publish.lock")
+    var locked = fs.FileLock.tryAcquireExclusive(a, lockPath.asStr())
+    if (Type.isVariant(&locked, .Err)) {
+      if let .Err(_) = fs.mkdirAll(a, self.root.asStr()) { return .Ok(.None) }
+      locked = fs.FileLock.tryAcquireExclusive(a, lockPath.asStr())
+    }
+    const held = match locked {
+      .Ok(got) => match got { .Some(lock) => lock, .None => { return .Ok(.None) } },
+      .Err(_) => { return .Ok(.None) },
+    }
+    if let .Some(latest) = try readIndex(a, self.indexPath.asStr()) {
+      if (latest.next != self.nextSegmentId || latest.file != self.dataFile) { return .Ok(.None) }
+    } else {
+      if (!self.segments.isEmpty()) { return .Ok(.None) }
+      self.nextSegmentId = 1
+      try self.startFile()
+    }
+    return .Ok(.Some(held))
+  }
+
+  // Locks the store and finds out where the next segment goes. Returns what went wrong otherwise.
+  fn lockForWriting(self: &mut Self) -> Result<Result<fs.FileLock, str<'static>>, AllocError> {
     var a = self._alloc
     var lockPath = try path_mod.join(a, self.root.asStr(), "publish.lock")
     var locked = fs.FileLock.acquireExclusive(a, lockPath.asStr())
     if (Type.isVariant(&locked, .Err)) {
-      if let .Err(_) = fs.mkdirAll(a, self.root.asStr()) { return .Ok("cannot create cache directory") }
+      if let .Err(_) = fs.mkdirAll(a, self.root.asStr()) { return .Ok(.Err("cannot create cache directory")) }
       locked = fs.FileLock.acquireExclusive(a, lockPath.asStr())
-      if (Type.isVariant(&locked, .Err)) { return .Ok("cannot lock cache for publication") }
     }
+    const held = match locked { .Ok(lock) => lock, .Err(_) => { return .Ok(.Err("cannot lock cache for publication")) } }
     // Compilation is lock-free. Others may have published since this handle was opened.
     if let .Some(latest) = try readIndex(a, self.indexPath.asStr()) {
       if (latest.next != self.nextSegmentId || latest.file != self.dataFile) { try self.use(&latest) }
@@ -1101,9 +1216,28 @@ impl DiskCache {
       self.nextSegmentId = 1
       try self.startFile()
     }
+    return .Ok(.Ok(held))
+  }
+
+  // Returns what went wrong, or nothing.
+  fn publishStaged(self: &mut Self) -> Result<str<'static>, AllocError> {
+    // Where the staged payloads that are not in the file yet start, by number and in the segment.
+    var from = 0usize
+    var written = 0usize
+    var before = replace(&mut self.ahead, Option<Ahead>.None)
+    var lock = Option<fs.FileLock>.None
+    if let .Some(ahead) = &mut before {
+      // A later record that replaces one of these moves all that come after it.
+      if (ahead.wait() && !self.replacesBefore(ahead.count)) {
+        from = ahead.count
+        written = ahead.size
+      }
+    } else {
+      lock = match try self.lockForWriting() { .Ok(held) => .Some(held), .Err(problem) => { return .Ok(problem) } }
+    }
     self.discardShadowedPayloads()
     const unknown: &[u64] = {}
-    if (!(try self.appendSegment(false, unknown))) { return .Ok("failed to publish cache segment") }
+    if (!(try self.appendSegment(false, unknown, from, written))) { return .Ok("failed to publish cache segment") }
     var st = self.stats()
     if (st.totalSegmentBytes > self.policy.maxTotalBytes || st.segmentCount > self.policy.maxSegments
       || st.entryCount > self.policy.maxEntries) {
@@ -1116,11 +1250,21 @@ impl DiskCache {
   fn startFile(self: &mut Self) -> Result<bool, AllocError> {
     var a = self._alloc
     const old = self.dataFile
+    if (old == 0) {
+      // A build that did not come to its end can have left one at any number.
+      if let .Ok(found) = fs.listDir(a, self.root.asStr()) {
+        for (var i: usize = 0; i < found.len(); i++) {
+          const name = found.at(i).asStr()
+          if (name.len < 9 || !sameBytes(name[0..5], "data_") || !sameBytes(name[name.len - 4..], ".bin")) { continue }
+          var path = try path_mod.join(a, self.root.asStr(), name)
+          _ = fs.removeFile(a, path.asStr())
+        }
+      }
+    }
     while (true) {
       self.dataFile++
       var path = try dataPathFor(a, self.root.asStr(), self.dataFile)
       if (!fs.exists(a, path.asStr())) { break }
-      if (old == 0) { _ = fs.removeFile(a, path.asStr()) }
     }
     if (old == 0) {
       var names: [2]str = { "index.bin", "segments" }
@@ -1140,19 +1284,31 @@ impl DiskCache {
     return .Ok(Type.isVariant(&writeAt(self._alloc, self.indexPath.asStr(), 0, parts[0..1], false), .Ok))
   }
 
-  // Writes the staged records behind the others in the data file. They cannot be read yet.
-  fn appendSegment(self: &mut Self, reversed: bool, sums: &[u64]) -> Result<bool, AllocError> {
+  // Whether a record staged as number `count` or later has a key of one before them.
+  fn replacesBefore(self: &Self, count: usize) -> bool {
+    const keys = self.stagedKeys.asSlice()
+    const values = self.stagedValues.asSlice()
+    for (var i: usize = 0; i < count && count < keys.len; i++) {
+      if (values[i].len == 0) { continue }
+      if let .Some(last) = lookupStagedIndex(self.stagedHashSlots.asSlice(), keys, keys[i]) { if (last >= count) { return true } }
+    }
+    return false
+  }
+
+  // Writes the staged records behind the others in the data file. They cannot be read yet. The first `written`
+  // bytes are there already, with the payloads before number `from`.
+  fn appendSegment(self: &mut Self, reversed: bool, sums: &[u64], from: usize, written: usize) -> Result<bool, AllocError> {
     var a = self._alloc
     var header = try encodeSegmentHeader(a, self.nextSegmentId)
     var table = try self.encodeTable(reversed, sums)
     var path = try dataPathFor(a, self.root.asStr(), self.dataFile)
     const start = endOf(self.segments.asSlice())
-    var size: usize = 0
+    var size = written
     {
       var copied = ByteBuf.new(a)
-      const parts = try self.payloadParts(header.asBytes(), table.asBytes(), &mut copied)
+      const parts = try self.payloadParts(from, written == 0 ? header.asBytes() : "", table.asBytes(), &mut copied)
       for (var i: usize = 0; i < parts.len(); i++) { size += parts.at(i).len }
-      if let .Err(_) = writeAt(a, path.asStr(), start, parts.asSlice(), false) { return .Ok(false) }
+      if let .Err(_) = writeAt(a, path.asStr(), start + @cast<u64>(written), parts.asSlice(), false) { return .Ok(false) }
     }
     try self.segments.push(SegmentRecord {
       .start = start, .ptr = nullptr, .size = size,
@@ -1244,7 +1400,7 @@ impl DiskCache {
           .start = end, .ptr = nullptr, .size = 0, .records = 0, .count = 0, .unique = 0, .slots = 0, .capacity = 0,
         })
       }
-      if (!(try self.appendSegment(true, sums.asSlice()))) { return .Ok("failed to publish cache segment") }
+      if (!(try self.appendSegment(true, sums.asSlice(), 0, 0))) { return .Ok("failed to publish cache segment") }
       if (keep > 0) { _ = self.segments.remove(keep) }
     }
     if (!(try self.publishIndex())) { return .Ok("failed to publish cache index") }
@@ -1474,4 +1630,99 @@ test "a store is read behind another one and never changed" {
   expectRecord(&checked, one, "Keep")
   checked.checkRecords()
   expectFalse(checked.contains(one))
+}
+
+static if (Build.isTest) {
+  fn largePayload(a: AllocRef, first: u8, size: usize) -> ByteBuf {
+    var bytes = expectOk(ByteBuf.withCapacity(a, size))
+    for (var i: usize = 0; i < size; i++) { expectOk(bytes.push(@cast<u8>((i * 7 + i / 251) & 0xff) ^ first)) }
+    return bytes
+  }
+
+  // Stages the same records with and without a start ahead of the end. Returns the bytes of the data file.
+  fn publishTwoSteps(a: AllocRef, root: str, isAhead: bool, replaces: bool) -> ByteBuf {
+    var cache = expectOk(DiskCache.open(a, root, RetentionPolicy.defaultPolicy()))
+    for (var i: u64 = 0; i < 6; i++) {
+      var bytes = largePayload(a, @cast<u8>(i), 70000)
+      _ = expectOk(cache.put({ .high = 5, .low = i }, bytes.asBytes()))
+    }
+    if (isAhead) {
+      expectTrue(expectOk(cache.publishAhead()))
+      // It is on its way.
+      expectFalse(expectOk(cache.publishAhead()))
+    }
+    _ = expectOk(cache.put({ .high = 6, .low = 1 }, "later"))
+    if (replaces) { _ = expectOk(cache.put({ .high = 5, .low = 2 }, "instead")) }
+    var third = largePayload(a, 3, 70000)
+    expectRecord(&cache, { .high = 5, .low = 3 }, third.asStr())
+    _ = expectOk(cache.publish())
+    var path = expectOk(dataPathFor(a, root, cache.dataFile))
+    return expectOk(fs.readFile(a, path.asStr()))
+  }
+}
+
+test "a segment whose first part is written ahead is like any other" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  for (var replaces: usize = 0; replaces < 2; replaces++) {
+    const plain = expectOk(path_mod.join(a, td.path(), replaces == 0 ? "a0" : "a1"))
+    const ahead = expectOk(path_mod.join(a, td.path(), replaces == 0 ? "b0" : "b1"))
+    // The second round is behind the segment of the first.
+    for (var round: usize = 0; round < 2; round++) {
+      var one = publishTwoSteps(a, plain.asStr(), false, replaces == 1)
+      var two = publishTwoSteps(a, ahead.asStr(), true, replaces == 1)
+      // A later record that replaces one makes the segment shorter than what was written of it. The rest stays
+      // behind the end, where the next segment goes, and in the gap before that.
+      if (replaces == 0) { expectEqual(two.len(), one.len()) }
+      if (replaces == 0 || round == 0) { expectTrue(sameBytes(one.asBytes(), two.asBytes()[..one.len()])) }
+    }
+    var cache = expectOk(DiskCache.open(a, ahead.asStr(), RetentionPolicy.defaultPolicy()))
+    var fifth = largePayload(a, 5, 70000)
+    var second = largePayload(a, 2, 70000)
+    expectRecord(&cache, { .high = 5, .low = 5 }, fifth.asStr())
+    expectRecord(&cache, { .high = 6, .low = 1 }, "later")
+    expectRecord(&cache, { .high = 5, .low = 2 }, replaces == 1 ? "instead" : second.asStr())
+  }
+}
+
+test "nothing is written ahead while another build has the store or after it was here" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var big = largePayload(a, 1, 300000)
+  const key: Key128 = { .high = 1, .low = 1 }
+  var first = expectOk(DiskCache.open(a, td.path(), RetentionPolicy.defaultPolicy()))
+  var second = expectOk(DiskCache.open(a, td.path(), RetentionPolicy.defaultPolicy()))
+  // Too little to be worth it.
+  _ = expectOk(first.put({ .high = 2, .low = 2 }, "small"))
+  expectFalse(expectOk(first.publishAhead()))
+  _ = expectOk(first.put(key, big.asBytes()))
+  _ = expectOk(second.put({ .high = 3, .low = 3 }, big.asBytes()))
+  expectTrue(expectOk(first.publishAhead()))
+  expectFalse(expectOk(second.publishAhead()))
+  _ = expectOk(first.publish())
+  expectFalse(expectOk(second.publishAhead()))
+  _ = expectOk(second.flush())
+  expectRecord(&second, key, big.asStr())
+  expectRecord(&second, { .high = 2, .low = 2 }, "small")
+  {
+    // One that never comes to its end leaves nothing.
+    var third = expectOk(DiskCache.open(a, td.path(), RetentionPolicy.defaultPolicy()))
+    _ = expectOk(third.put({ .high = 4, .low = 4 }, big.asBytes()))
+    expectTrue(expectOk(third.publishAhead()))
+  }
+  // Not in a new store either, however often that happens.
+  const fresh = expectOk(path_mod.join(a, td.path(), "fresh"))
+  for (var i: usize = 0; i < 3; i++) {
+    var again = expectOk(DiskCache.open(a, fresh.asStr(), RetentionPolicy.defaultPolicy()))
+    _ = expectOk(again.put(key, big.asBytes()))
+    expectTrue(expectOk(again.publishAhead()))
+    if (i == 2) { _ = expectOk(again.publish()) }
+  }
+  var files: usize = 0
+  const names = expectOk(fs.listDir(a, fresh.asStr()))
+  for (var i: usize = 0; i < names.len(); i++) { if (names.at(i).asStr()[0] == 'd') { files++ } }
+  expectEqual(files, 1usize)
+  var last = expectOk(DiskCache.open(a, td.path(), RetentionPolicy.defaultPolicy()))
+  expectFalse(last.contains({ .high = 4, .low = 4 }))
+  expectRecord(&last, { .high = 3, .low = 3 }, big.asStr())
 }
