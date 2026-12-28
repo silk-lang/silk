@@ -92,6 +92,49 @@ fn main() -> i32 { return decode() }
     assert "requires Silk" in run(exe, "task", "greet", ok=False).stderr
 
 
+def task_modes(root, cmd):
+    # Reuse the guest snapshot. Exercise the real terminal decision and the
+    # installed policy reader in separate processes, without touching user state.
+    policy = root / "mode.toml"
+    def subject(*args):
+        denied = run(*cmd, "--deny-all", *args, ok=False)
+        assert "--deny-all forbids" in denied.stderr and not denied.stdout
+        return re.search(r"Subject ([0-9a-f]{64})", denied.stderr)[1]
+
+    build = subject("compile")
+    policy.write_text(f'subject="{build}"\n[allow]\nmode="build"\n')
+    assert "submitted" in run(*cmd, "--policy", policy, "compile").stdout
+    task = ["info"]
+    native = subject(*task)
+    policy.write_text(f'subject="{native}"\n[allow]\nmode="build"\n')
+    assert "approval must specify" in run(*cmd, "--policy", policy, *task, ok=False).stderr
+    policy.write_text(f'subject="{native}"\n[allow]\nmode="native"\n')
+    assert "project=" in run(*cmd, "--policy", policy, *task).stdout
+    run(*cmd, "--allow-all", *task, ok=False)  # CI requires policy
+    ci = os.environ.pop("CI")
+    try:
+        # A task argument must never grant the supervisor unrestricted access.
+        assert "approval required" in run(*cmd, *task, "--allow-all", ok=False).stderr
+        assert "project=" in run(*cmd, "--allow-all", *task).stdout
+        assert "approval required" in run(*cmd, *task, ok=False).stderr
+        master, slave = os.openpty()
+        try:
+            os.write(master, b"remember all\n")
+            approved = subprocess.run([*cmd, *task], stdin=slave, stderr=slave, stdout=subprocess.PIPE,
+                                      text=True, timeout=30, check=True)
+        finally:
+            os.close(master)
+            os.close(slave)
+        assert "project=" in approved.stdout
+        assert native in json.loads(run(exe, "permissions", "--list").stdout)
+        assert "project=" in run(*cmd, *task).stdout
+        assert "approval required" in run(*cmd, *task, "different", ok=False).stderr
+        run(exe, "permissions", "--revoke", native)
+        assert "approval required" in run(*cmd, *task, ok=False).stderr
+    finally:
+        os.environ["CI"] = ci
+
+
 def guest(root):
     import sources
     import sandbox
@@ -102,10 +145,19 @@ def guest(root):
     name = sources.key([url, rev])
     tree = store / name
     tree.mkdir(parents=True)
-    (tree / "tasks.silk").write_bytes(example.read_bytes())
+    build_task = """
+fn compileTask(ctx: &mut build.TaskCtx) -> i32 {
+  io.println("submitted")
+  return ctx.submit({ .name = "guest", .entry = "src/main.silk", .root = "src", .backend = .Direct })
+}
+"""
+    (tree / "tasks.silk").write_text(example.read_text().replace(
+        '_ = b.task("info"', '_ = b.task("compile", "submit", compileTask)\n  _ = b.task("info"') + build_task)
     (tree / "src").mkdir()
     (tree / "src/lib.silk").write_text("pub fn value() -> i32 { return 0 }\n")
-    (tree / "silk.toml").write_text('[package]\nname="demo"\n[tasks.greet]\nenv=["NO_COLOR"]\n')
+    (tree / "src/main.silk").write_text("fn main() -> i32 { return 0 }\n")
+    (tree / "silk.toml").write_text('[package]\nname="demo"\n[tasks.greet]\nenv=["NO_COLOR"]\n'
+                                    '[tasks.info]\nmode="native"\n[tasks.compile]\nmode="build"\n')
     sources.atomic(store / (name + ".json"), sources.fingerprint(tree))
     cmd = [exe, "x", "--offline", "github:example/demo@" + rev]
     info = json.loads(run(*cmd, "--inspect").stdout)
@@ -119,6 +171,7 @@ def guest(root):
     policy.write_text(f'subject="{stamp}"\n[allow]\nenv=["NO_COLOR"]\n')
     run(*cmd, "--policy", policy, *task)
     run(*cmd, "--policy", policy, *task[:-1], "changed", ok=False)
+    task_modes(root, cmd)
     # Use the exact same snapshot for a local native dependency. Approval
     # to launch an isolated task cannot authorize unrestricted native use.
     app = root / "consumer"

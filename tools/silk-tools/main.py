@@ -23,7 +23,12 @@ def remote(exe, args):
     parser.add_argument("--member")
     parser.add_argument("--allow-host", help="also permit this HTTPS Git host")
     parser.add_argument("--lock", help="explicit task lock for CI")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--build", action="store_true", help="request an isolated Silk build with subprocesses")
+    mode.add_argument("--native", action="store_true", help="request unrestricted local execution (requires approval)")
     auth = parser.add_mutually_exclusive_group()
+    auth.add_argument("--allow-all", action="store_true",
+                      help="trust this invocation with unrestricted native access, without prompting")
     auth.add_argument("--policy")
     auth.add_argument("--deny-all", action="store_true")
     # Split before the task so its options cannot modify the supervisor.
@@ -40,6 +45,10 @@ def remote(exe, args):
             seen = True
         at += 1
     opts = parser.parse_args(args[:at])
+    if opts.allow_all:
+        require(not (opts.build or opts.inspect or opts.update or os.getenv("CI")),
+                "--allow-all is for a single native run outside CI, without --build, --inspect or --update")
+        opts.native = True
     opts.task = args[at] if at < len(args) else None
     opts.args = args[at + 1:]
     return execute(exe, opts)
@@ -98,6 +107,8 @@ def main(exe, command, args):
 if __name__ == "__main__":
     try:
         sys.exit(main(Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError,
             EOFError, RecursionError, subprocess.SubprocessError) as exc:
         print("silk: " + ascii(str(exc))[1:-1], file=sys.stderr)
