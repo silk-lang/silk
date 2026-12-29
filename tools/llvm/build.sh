@@ -53,9 +53,10 @@ echo '#include <iostream>
 int silk_trial(int x) { std::cout << x; return x; }' > "$dir/trial.cpp"
 # shellcheck disable=SC2086
 "${CLANGXX:-clang++}" $common -fPIC $link "$dir/trial.cpp" -o "$dir/trial.so" -lpthread -ldl -lm
+# The C++ headers of today no longer include <cstdint> for those of LLVM 18.
 cmake -G Ninja -S "$src/llvm" -B "$dir/$stage" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="${CLANG:-clang}" -DCMAKE_CXX_COMPILER="${CLANGXX:-clang++}" \
-  -DCMAKE_C_FLAGS_RELEASE="$common" -DCMAKE_CXX_FLAGS_RELEASE="$common" -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_C_FLAGS_RELEASE="$common" -DCMAKE_CXX_FLAGS_RELEASE="$common -include cstdint" -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
   -DLLVM_TARGETS_TO_BUILD="$targets" -DLLVM_USE_LINKER=lld -DLLVM_ENABLE_ASSERTIONS=OFF \
   -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF \
   -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_LIBPFM=OFF -DLLVM_ENABLE_Z3_SOLVER=OFF -DLLVM_ENABLE_FFI=OFF \
@@ -67,8 +68,9 @@ parts="LLVMPasses LLVMBitWriter LLVMBitReader LLVMLinker LLVMTarget LLVMCore"
 for target in $(echo "$targets" | tr ';' ' '); do
   parts="$parts LLVM${target}CodeGen LLVM${target}AsmParser LLVM${target}Desc LLVM${target}Info"
 done
+# Shows every file that a newer compiler refuses, not only the first.
 # shellcheck disable=SC2086
-ninja -C "$dir/$stage" $parts
+ninja -k 0 -C "$dir/$stage" $parts
 
 "$root/tools/llvm/names.sh" > "$dir/$stage/names"
 kept=
