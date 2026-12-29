@@ -4,8 +4,8 @@
 #   tools/llvm/build.sh release <directory> <profile>   the library, optimized for that profile
 # Each writes `libsilk-llvm.so` to the directory. `release` also writes the licence.
 #
-# It has only what the compiler asks of LLVM: the functions that `backend/llvm_native.silk` names, and the
-# targets below. The build is that of LLVM with fewer parts, so the code it makes is the same.
+# It has only what the compiler asks of LLVM: the functions that `backend/llvm_native.silk` names, some of them
+# from `extension.cpp`, and the targets below. The build is that of LLVM with fewer parts, so the code it makes is the same.
 #
 # Needs clang, lld, llvm (for llvm-profdata), compiler-rt, cmake 3.20, ninja, python3 and a static libstdc++.
 # Build on an old Linux: the library runs with the glibc that it was built with, or a later one.
@@ -72,8 +72,13 @@ done
 # shellcheck disable=SC2086
 ninja -k 0 -C "$dir/$stage" $parts
 
+# shellcheck disable=SC2086
+"${CLANGXX:-clang++}" -std=c++17 $common -include cstdint -fno-rtti -fno-exceptions -fPIC -D__STDC_CONSTANT_MACROS \
+  -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -I"$src/llvm/include" -I"$dir/$stage/include" \
+  -c "$root/tools/llvm/extension.cpp" -o "$dir/$stage/extension.o"
+
 "$root/tools/llvm/names.sh" > "$dir/$stage/names"
-kept=
+kept=$dir/$stage/extension.o
 if [ "$stage" = counting ]; then
   # The compiler ends without running what libraries leave for the end, so `train.sh` calls this.
   cat > "$dir/$stage/save.c" <<'C'
@@ -81,7 +86,7 @@ int __llvm_profile_write_file(void);
 __attribute__((visibility("default"))) int silk_profile_save(void) { return __llvm_profile_write_file(); }
 C
   "${CLANG:-clang}" -O1 -fPIC -c "$dir/$stage/save.c" -o "$dir/$stage/save.o"
-  kept=$dir/$stage/save.o
+  kept="$kept $dir/$stage/save.o"
   echo silk_profile_save >> "$dir/$stage/names"
 fi
 { echo '{ global:'; sed 's/$/;/' "$dir/$stage/names"; echo 'local: *; };'; } > "$dir/$stage/exports"
@@ -90,6 +95,9 @@ fi
   -Wl,--start-group "$dir/$stage"/lib/libLLVM*.a -Wl,--end-group -Wl,--version-script="$dir/$stage/exports" \
   -lpthread -ldl -lm
 # The compiler treats a function that it does not find as a target that LLVM lacks.
+if [ "$stage" = release ] && objdump -T "$dir/libsilk-llvm.so" | grep 'UND.*GLIBC_2\.\(3[5-9]\|[4-9][0-9]\)'; then
+  echo "the library needs a newer glibc than the compiler" >&2; exit 1
+fi
 nm -D --defined-only "$dir/libsilk-llvm.so" | awk '{ print $3 }' | sort -u > "$dir/$stage/exported"
 missing=$(sort -u "$dir/$stage/names" | comm -23 - "$dir/$stage/exported")
 [ -z "$missing" ] || { echo "not in the library: $missing" >&2; exit 1; }

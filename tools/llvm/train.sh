@@ -52,6 +52,14 @@ for level in -O0 -O2; do
     run "$file for ARM $level" cc --backend=llvm --target=aarch64-unknown-linux-gnu $level --no-cache \
       -c "compiler/src/c/runtime/$file.c" -o "$work/a.o"
   done
+  # The names of the objects tell the levels apart: `run` keeps what is in this directory.
+  for part in main set grid; do
+    run "training/$part.c $level" cc --backend=llvm $level --cache-dir "$work/cache" -c "tools/llvm/training/$part.c" \
+      -o "$work/objects/$part$level.o"
+  done
+  run "link of training $level" cc --backend=llvm $level --cache-dir "$work/cache" "$work/objects/main$level.o" \
+    "$work/objects/set$level.o" "$work/objects/grid$level.o" -o "$work/a"
+  "$work/a" >&2
   run "WebAssembly $level" --backend=llvm --target=wasm32-unknown-unknown $level --no-cache --stdlib stdlib \
     --root examples/wasm_bridge -c --out-dir "$work/objects" examples/wasm_bridge/guest.silk
   run "standard library $level" test --backend=llvm $level --no-cache --stdlib stdlib --root stdlib \
