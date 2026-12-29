@@ -52,7 +52,7 @@ for level in -O0 -O2; do
     run "$file for ARM $level" cc --backend=llvm --target=aarch64-unknown-linux-gnu $level --no-cache \
       -c "compiler/src/c/runtime/$file.c" -o "$work/a.o"
   done
-  # The names of the objects tell the levels apart: `run` keeps what is in this directory.
+  # `run` leaves the objects alone. Their names tell the levels apart.
   for part in main set grid; do
     run "training/$part.c $level" cc --backend=llvm $level --cache-dir "$work/cache" -c "tools/llvm/training/$part.c" \
       -o "$work/objects/$part$level.o"
