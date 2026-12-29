@@ -1,0 +1,399 @@
+//! Takes two vectors of 16 bytes at once where a function has AVX2.
+//!
+//! `@simd` comes to the direct backends in parts of 16 bytes: whether the function that a vector operation
+//! is inlined into has registers of 32 is known only later. [`join`] looks for two such parts that are made
+//! alike and end up next to each other, in memory or in the bits of a mask, and makes both in one register.
+//!
+//! # Details
+//!
+//! A tree starts at two stores side by side, or at two masks of which one is moved up by 16 bits. Its
+//! leaves are constants, splats and loads side by side. A tree with any other leaf stays as it is, as
+//! putting two halves together costs what the join saves, and so does a function where much of the 16 byte
+//! work is needed for something else as well.
+import backend.ssa_function { ArchOperation, Binary, Cast, Kind, Operation, SsaFunction, none }
+import backend.ssa_idioms { wordLaneAddr }
+import backend.ssa_memory { clobbers }
+import backend.x86_frame.types { featAvx2, isWideArch, parseFeatures, uniformVecConst }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+
+// More nodes than this are not worth the time to look them up in a list.
+const MOST_NODES: usize = 512
+
+// Two values of 16 bytes and the one that takes their place.
+struct Pair {
+  low: u64,
+  high: u64,
+  // The later one of the instructions that make them, or `NONE` for constants.
+  after: usize,
+  kids: [2]usize,
+  wide: u64,
+}
+
+// Two instructions that a pair ends in: stores, or a mask and the sum of both masks.
+struct Root {
+  low: usize,
+  high: usize,
+  pair: usize,
+}
+
+struct Plan {
+  // The place of each instruction in its block.
+  places: Vec<usize>,
+  pairs: Vec<Pair>,
+  roots: Vec<Root>,
+  // How often a pair takes each value.
+  taken: Vec<usize>,
+}
+
+fn isHalf(kind: Kind) -> bool {
+  return kind.isVector() && kind.isInteger() && kind.storeSize() == 16 && kind.bits >= 8
+}
+
+fn doubled(kind: Kind) -> Kind { return Kind.vector(Kind.integer(kind.bits), 2 * kind.count()) }
+
+// Whether nothing between `first` and `last` of one block could tell that `first` moves to `last`.
+fn canWait(f: &SsaFunction, p: &Plan, first: usize, last: usize, isStore: bool) -> bool {
+  const list = f.block(f.instructionRef(first).block).instructions.asSlice()
+  for (var i = *p.places.at(first) + 1; i < *p.places.at(last); i++) {
+    const operation = f.instructionRef(list[i]).operation
+    if (clobbers(operation)) { return false }
+    match operation {
+      Operation.Store { .. } | Operation.CopyBytes { .. } | Operation.Fill { .. } => { return false },
+      Operation.Load { .. } => { if (isStore) { return false } },
+      _ => {},
+    }
+  }
+  return true
+}
+
+fn hasSameKinds(f: &SsaFunction, low: &[u64], high: &[u64]) -> bool {
+  if (low.len != high.len || low.len > 2) { return false }
+  for (var i: usize = 0; i < low.len; i++) {
+    if (!isHalf(f.kindOf(low[i])) || !f.kindOf(low[i]).equals(f.kindOf(high[i]))) { return false }
+  }
+  return true
+}
+
+// Whether instructions `low` and `high` do the same to their operands, and AVX2 does it to 32 bytes.
+fn isAlike(f: &SsaFunction, low: usize, high: usize) -> bool {
+  const x = f.instructionRef(low)
+  const y = f.instructionRef(high)
+  if (!hasSameKinds(f, f.operandsOf(low), f.operandsOf(high))) { return false }
+  match x.operation {
+    Operation.Binary { operation } => {
+      if let Operation.Binary { operation: other } = y.operation {
+        if (other != operation) { return false }
+        if (operation == Binary.Shl || operation == Binary.LShr) {
+          const by = uniformVecConst(f, f.operandsOf(low)[1])
+          return by < @cast<u64>(x.kind.bits) && by == uniformVecConst(f, f.operandsOf(high)[1])
+        }
+        return operation == Binary.And || operation == Binary.Or || operation == Binary.Xor || operation == Binary.Add
+          || operation == Binary.Sub
+      }
+    },
+    Operation.Saturate { operation, isSigned } => {
+      if let Operation.Saturate { operation: other, isSigned: otherSigned } = y.operation {
+        return other == operation && otherSigned == isSigned && x.kind.bits <= 16
+      }
+    },
+    Operation.ArchIntrinsic { operation, .. } => {
+      if let Operation.ArchIntrinsic { operation: other, .. } = y.operation {
+        return other == operation && isWideArch(operation, doubled(x.kind))
+      }
+    },
+    Operation.Cast { operation } => {
+      if let Operation.Cast { operation: other } = y.operation { return other == operation && operation == Cast.Bitcast }
+    },
+    _ => {},
+  }
+  return false
+}
+
+// The number of the pair of `low` and `high`, which it adds with all that it needs, or `NONE`.
+fn pairOf(f: &SsaFunction, p: &mut Plan, low: u64, high: u64) -> Result<usize, AllocError> {
+  const known = p.pairs.asSlice()
+  for (var i: usize = 0; i < known.len; i++) { if (known[i].low == low && known[i].high == high) { return .Ok(i) } }
+  const kind = f.kindOf(low)
+  if (known.len >= MOST_NODES || !isHalf(kind) || !f.kindOf(high).equals(kind)) { return .Ok(NONE) }
+  var made: Pair = { .low = low, .high = high, .after = NONE, .kids = { NONE, NONE }, .wide = none() }
+  if (f.isBits(low) && f.isBits(high)) {
+    if (f.constantOf(low).low != f.constantOf(high).low) { return .Ok(NONE) }
+    try p.pairs.push(made)
+    return .Ok(p.pairs.len() - 1)
+  }
+  const x = f.producerOf(low)
+  const y = f.producerOf(high)
+  if (x == NONE || y == NONE || f.instructionRef(x).block != f.instructionRef(y).block) { return .Ok(NONE) }
+  made.after = *p.places.at(x) < *p.places.at(y) ? y : x
+  if let Operation.Splat { .. } = f.instructionRef(x).operation {
+    if let Operation.Splat { .. } = f.instructionRef(y).operation {
+      if (f.operandsOf(x)[0] != f.operandsOf(y)[0]) { return .Ok(NONE) }
+      try p.pairs.push(made)
+      return .Ok(p.pairs.len() - 1)
+    }
+    return .Ok(NONE)
+  }
+  if let Operation.Load { offset, isVolatile, .. } = f.instructionRef(x).operation {
+    if let Operation.Load { offset: other, isVolatile: otherVolatile, .. } = f.instructionRef(y).operation {
+      var from = none()
+      var otherFrom = none()
+      const at = wordLaneAddr(f, f.operandsOf(x)[0], offset, &mut from)
+      if (isVolatile || otherVolatile || wordLaneAddr(f, f.operandsOf(y)[0], other, &mut otherFrom) != at + 16 || from != otherFrom) {
+        return .Ok(NONE)
+      }
+      if (!canWait(f, p, made.after == y ? x : y, made.after, false)) { return .Ok(NONE) }
+      try p.pairs.push(made)
+      return .Ok(p.pairs.len() - 1)
+    }
+    return .Ok(NONE)
+  }
+  if (!isAlike(f, x, y)) { return .Ok(NONE) }
+  const count = f.operandsOf(x).len
+  for (var i: usize = 0; i < count; i++) {
+    const kid = try pairOf(f, p, f.operandsOf(x)[i], f.operandsOf(y)[i])
+    if (kid == NONE) { return .Ok(NONE) }
+    made.kids[i] = kid
+  }
+  try p.pairs.push(made)
+  return .Ok(p.pairs.len() - 1)
+}
+
+// Adds what the two values end in, unless their tree cannot be joined.
+fn addRoot(f: &SsaFunction, p: &mut Plan, low: usize, high: usize, one: u64, other: u64) -> Result<bool, AllocError> {
+  const before = p.pairs.len()
+  const pair = try pairOf(f, p, one, other)
+  if (pair == NONE) {
+    p.pairs.truncate(before)
+    return .Ok(false)
+  }
+  try p.roots.push(Root { .low = low, .high = high, .pair = pair })
+  return .Ok(true)
+}
+
+// The vector whose mask `value` is, or none.
+fn maskedBy(f: &SsaFunction, value: u64) -> u64 {
+  const id = f.producerOf(value)
+  if (id == NONE) { return none() }
+  if let Operation.ArchIntrinsic { operation, .. } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)[0]
+    if (operation == ArchOperation.X86MaskPD && isHalf(f.kindOf(from))) { return from }
+  }
+  return none()
+}
+
+// Finds `low | high << 16` of two masks at instruction `id`.
+fn findMasks(f: &SsaFunction, p: &mut Plan, id: usize) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < 2; i++) {
+    const low = maskedBy(f, f.operandsOf(id)[i])
+    const moved = f.producerOf(f.operandsOf(id)[1 - i])
+    if (low == none() || moved == NONE) { continue }
+    if let Operation.Binary { operation } = f.instructionRef(moved).operation {
+      if (operation != Binary.Shl || !f.isBits(f.operandsOf(moved)[1]) || f.constantOf(f.operandsOf(moved)[1]).low != 16) { continue }
+      const high = maskedBy(f, f.operandsOf(moved)[0])
+      if (high != none()) { return addRoot(f, p, NONE, id, low, high) }
+    }
+  }
+  return .Ok(false)
+}
+
+// Finds the stores of `block` with another one 16 bytes behind.
+fn findStores(f: &SsaFunction, p: &mut Plan, block: usize) -> Result<bool, AllocError> {
+  // The last store of 16 bytes, which `copyBlock` and `@simd` have right before the next.
+  var last = NONE
+  const list = f.block(block).instructions.asSlice()
+  for (var i: usize = 0; i < list.len; i++) {
+    const id = list[i]
+    if let Operation.Store { offset, isVolatile, .. } = f.instructionRef(id).operation {
+      const value = f.operandsOf(id)[0]
+      if (isVolatile || !isHalf(f.kindOf(value))) { continue }
+      if (last != NONE) {
+        if let Operation.Store { offset: before, .. } = f.instructionRef(last).operation {
+          var from = none()
+          var otherFrom = none()
+          const at = wordLaneAddr(f, f.operandsOf(last)[1], before, &mut from)
+          if (wordLaneAddr(f, f.operandsOf(id)[1], offset, &mut otherFrom) == at + 16 && from == otherFrom && canWait(f, p, last, id, true)
+            && try addRoot(f, p, last, id, f.operandsOf(last)[0], value)) {
+            last = NONE
+            continue
+          }
+        }
+      }
+      last = id
+    }
+  }
+  return .Ok(true)
+}
+
+fn positionIn(f: &SsaFunction, id: usize) -> usize {
+  const list = f.block(f.instructionRef(id).block).instructions.asSlice()
+  for (var i: usize = 0; i < list.len; i++) { if (list[i] == id) { return i } }
+  return NONE
+}
+
+// Makes the one value of pair `at`, whose operands come before it in the list.
+fn makeWide(f: &mut SsaFunction, p: &mut Plan, at: usize) -> Result<bool, AllocError> {
+  const pair = *p.pairs.at(at)
+  const kind = doubled(f.kindOf(pair.low))
+  if (pair.after == NONE) {
+    p.pairs.asMutSlice()[at].wide = try f.constant(kind, f.constantOf(pair.low).low)
+    return .Ok(true)
+  }
+  const id = f.producerOf(pair.low)
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  var operation = f.instructionRef(id).operation
+  var operands: [2]u64 = { f.operandsOf(id)[0], none() }
+  var count: usize = 1
+  if let Operation.Splat { .. } = operation { operation = Operation.Splat { .count = kind.count() } }
+  if (pair.kids[0] != NONE) {
+    count = pair.kids[1] == NONE ? 1usize : 2usize
+    for (var i: usize = 0; i < count; i++) { operands[i] = p.pairs.at(pair.kids[i]).wide }
+  }
+  p.pairs.asMutSlice()[at].wide = try f.insertInstruction(block, positionIn(f, pair.after) + 1, operation, kind, operands[..count], place)
+  return .Ok(true)
+}
+
+fn finishRoot(f: &mut SsaFunction, p: &Plan, root: &Root) -> Result<bool, AllocError> {
+  const wide = p.pairs.at(root.pair).wide
+  const block = f.instructionRef(root.high).block
+  const place = f.instructionRef(root.high).place
+  if (root.low == NONE) {
+    const one: [1]u64 = { wide }
+    const mask = Operation.ArchIntrinsic { .operation = ArchOperation.X86MaskPD, .immediate = 0 }
+    const bits = try f.insertInstruction(block, positionIn(f, root.high), mask, Kind.integer(32), one[..], place)
+    const both = f.instructionRef(root.high).result
+    _ = try f.replaceAllUses(both, bits)
+    f.remove(root.high)
+    return .Ok(true)
+  }
+  const two: [2]u64 = { wide, f.operandsOf(root.low)[1] }
+  const store = f.instructionRef(root.low).operation
+  _ = try f.insertInstruction(block, positionIn(f, root.high), store, Kind.unit(), two[..], place)
+  f.remove(root.low)
+  f.remove(root.high)
+  return .Ok(true)
+}
+
+// Removes what makes `value` if nothing uses it, and then what only that used. A wide load reads the bytes of
+// the loads this meets, which would else have to stay as they may fault.
+fn releaseHalf(f: &mut SsaFunction, uses: &mut Vec<usize>, value: u64) -> Result<bool, AllocError> {
+  var open = Vec<u64>.new(f.allocator())
+  try open.push(value)
+  while (true) {
+    if let .Some(next) = open.pop() {
+      const id = f.producerOf(next)
+      if (id == NONE || f.instructionRef(id).removed || clobbers(f.instructionRef(id).operation) || *uses.at(@cast<usize>(next)) != 0) { continue }
+      for (var i: usize = 0; i < f.operandsOf(id).len; i++) {
+        const operand = f.operandsOf(id)[i]
+        uses.asMutSlice()[@cast<usize>(operand)]--
+        try open.push(operand)
+      }
+      f.remove(id)
+    } else { return .Ok(true) }
+  }
+}
+
+/// Joins what `f` does to halves of 32 bytes, if it has AVX2. Answers whether there was something.
+pub fn join(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if ((parseFeatures(f.targetFeatures()) & featAvx2()) == 0) { return .Ok(false) }
+  const a = f.allocator()
+  var p: Plan = {
+    .places = try Vec<usize>.zeroed(a, f.instructionCount()), .pairs = Vec<Pair>.new(a), .roots = Vec<Root>.new(a), .taken = Vec<usize>.new(a)
+  }
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const list = f.block(b).instructions.asSlice()
+    for (var i: usize = 0; i < list.len; i++) { p.places.asMutSlice()[list[i]] = i }
+  }
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const list = f.block(b).instructions.asSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      if let Operation.Binary { operation } = f.instructionRef(list[i]).operation {
+        if (operation == Binary.Or && f.instructionRef(list[i]).kind.equals(Kind.integer(32))) { _ = try findMasks(f, &mut p, list[i]) }
+      }
+    }
+    _ = try findStores(f, &mut p, b)
+  }
+  if (p.roots.len() == 0) { return .Ok(false) }
+
+  // What something else needs is calculated twice.
+  const uses = try f.useCounts()
+  p.taken = try Vec<usize>.zeroed(a, uses.len())
+  var taken = p.taken.asMutSlice()
+  for (var i: usize = 0; i < p.pairs.len(); i++) {
+    for (var k: usize = 0; k < 2; k++) {
+      const kid = p.pairs.at(i).kids[k]
+      if (kid == NONE) { continue }
+      taken[@cast<usize>(p.pairs.at(kid).low)]++
+      taken[@cast<usize>(p.pairs.at(kid).high)]++
+    }
+  }
+  for (var i: usize = 0; i < p.roots.len(); i++) {
+    const pair = p.pairs.at(p.roots.at(i).pair)
+    taken[@cast<usize>(pair.low)]++
+    taken[@cast<usize>(pair.high)]++
+  }
+  var work: usize = 0
+  var twice: usize = 0
+  for (var i: usize = 0; i < p.pairs.len(); i++) {
+    const pair = p.pairs.at(i)
+    if (pair.kids[0] == NONE) { continue }
+    work++
+    if (*uses.at(@cast<usize>(pair.low)) > taken[@cast<usize>(pair.low)] || *uses.at(@cast<usize>(pair.high)) > taken[@cast<usize>(pair.high)]) { twice++ }
+  }
+  if (4 * twice > work) { return .Ok(false) }
+
+  for (var i: usize = 0; i < p.pairs.len(); i++) { _ = try makeWide(f, &mut p, i) }
+  // What the roots are made of: halves and their addresses, or the masks of halves.
+  var parts = Vec<u64>.new(a)
+  for (var i: usize = 0; i < p.roots.len(); i++) {
+    const root = p.roots.at(i)
+    if (root.low != NONE) { try parts.pushSlice(f.operandsOf(root.low)) }
+    try parts.pushSlice(f.operandsOf(root.high))
+    _ = try finishRoot(f, &p, root)
+  }
+  var left = try f.liveUseCounts()
+  for (var i: usize = 0; i < parts.len(); i++) { _ = try releaseHalf(f, &mut left, *parts.at(i)) }
+  f.sweep()
+  return .Ok(true)
+}
+
+test "ssa_wide_vectors joins two halves of a mask, but not over a write to what they read" {
+  var a = testAlloc()
+  for (var isWritten = 0; isWritten < 2; isWritten++) {
+    var f = expectOk(SsaFunction.make(a, "marks", 64))
+    f.setResult(Kind.integer(32))
+    _ = expectOk(f.setFeatures("+avx2"))
+    const from = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const bytes = Kind.vector(Kind.integer(8), 16)
+    const wanted = expectOk(f.exactConstant(bytes, 0x22, 0))
+    var masks: [2]u64 = {}
+    var wide: i32 = 0
+    for (var i: usize = 0; i < 2; i++) {
+      var pair: [2]u64 = { expectOk(f.load(bytes, from, 16 * @cast<u64>(i), 1)), wanted }
+      if (isWritten != 0 && i == 0) { _ = expectOk(f.store(wanted, from, 16, 1)) }
+      const same: [1]u64 = { expectOk(f.archIntrinsic(ArchOperation.EqualMask, 0, pair[..], bytes)) }
+      masks[i] = expectOk(f.archIntrinsic(ArchOperation.X86MaskPD, 0, same[..], Kind.integer(32)))
+    }
+    const half = expectOk(f.integer(32, 16))
+    const moved = expectOk(f.binary(Binary.Shl, masks[1], half))
+    const both = expectOk(f.binary(Binary.Or, masks[0], moved))
+    _ = expectOk(f.ret(both))
+    _ = expectOk(f.finish())
+    const isJoined = expectOk(join(&mut f))
+    expectTrue(isJoined == (isWritten == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    for (var id: usize = 0; id < f.instructionCount(); id++) {
+      const inst = f.instructionRef(id)
+      if (!inst.removed && inst.kind.isVector()) { wide += inst.kind.storeSize() == 32 ? 1i32 : 100i32 }
+    }
+    // One load and one comparison.
+    expectEqual(wide, isWritten == 0 ? 2i32 : 400i32)
+  }
+}
