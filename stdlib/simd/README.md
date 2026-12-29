@@ -82,7 +82,8 @@ returns the widest detected packed-byte arithmetic width or zero if unknown.
 [`Vector`](vector.silk) is a safe interface to `@simd(op, dst, a, b)`, one
 operation on arrays in memory. `op` is a constant such as `SIMD_ADD`, and `dst`,
 `a` and `b` point to arrays of 8 to 64-bit integers, `f32` or `f64` that hold a
-vector of 16 or 32 bytes. The arrays may overlap. A call with arrays that the
+vector of 16 or 32 bytes. Operations on single lanes, `SIMD_BITS` and
+`SIMD_LOOKUP_NEAR` also take 64 bytes. The arrays may overlap. A call with arrays that the
 operation does not take is an error at compile time. The compiler's
 [`lang/simd.silk`](../../compiler/src/lang/simd.silk) defines each operation.
 
@@ -143,7 +144,8 @@ fn main() -> i32 {
 ```
 
 x86-64 has `ssse3`, `sse4.1`, `sse4.2`, `popcnt`, `lzcnt`, `bmi`, `bmi2`, `avx`,
-`avx2`, `fma`, `arch=x86-64-v2` and `arch=x86-64-v3`. AArch64 has `crc`, `lse`,
+`avx2`, `fma`, `pclmul`, `avx512vbmi2`, `arch=x86-64-v2`, `arch=x86-64-v3` and
+`arch=x86-64-v4`. AArch64 has `crc`, `lse`,
 `rdm`, `fp16`, `dotprod`, `i8mm`, `aes`, `sha2` and `sha3`. Another name is an
 error, so choose by `Target.arch` with `static if`.
 
