@@ -196,8 +196,11 @@ These settings apply to both `silk` and `silk cc`.
 
 - Set `SILK_NO_LLVM_DAEMON=1` to keep LLVM work in the build process when
   measuring CPU time or comparing cold builds.
+- An installed Silk for Linux brings an LLVM library (`lib/silk/libsilk-llvm.so`),
+  so it needs none from the system. [`tools/llvm`](tools/llvm/build.sh) builds it
+  from LLVM 18. Elsewhere, Silk looks for the LLVM of the system.
 - Set `SILK_LIBLLVM` to the path of a specific shared library to try before
-  the system defaults.
+  these defaults.
 - Set `SILK_NO_LIBLLVM=1` to bypass both the daemon and in-process libLLVM
   and use external Clang for code generation. WebAssembly code then has no
   SIMD, as LLVM shifts some vectors wrongly and only Silk's own use of the
