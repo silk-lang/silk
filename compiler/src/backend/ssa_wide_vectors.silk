@@ -12,8 +12,9 @@
 //! putting two halves together costs what the join saves, and so does a function where much of the work on
 //! halves is needed for something else as well.
 import backend.ssa_function { ArchOperation, Binary, Cast, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
 import backend.ssa_idioms { wordLaneAddr }
-import backend.ssa_memory { clobbers }
+import backend.ssa_memory { BaseForm, clobbers, escapedSlots, placeOf }
 import backend.x86_frame.types { featAvx2, featAvx512, isWideArch, parseFeatures, uniformVecConst }
 import std.collections.vec { Vec }
 import std.mem.layout { AllocError }
@@ -302,6 +303,18 @@ fn flagsOf(f: &mut SsaFunction, wide: u64, at: usize) -> Result<u64, AllocError>
       }
     }
   }
+  if (predicate == Predicate.Eq) {
+    // Lanes differ where their difference is not zero.
+    for (var i: usize = 0; i < 2; i++) {
+      const apart = f.producerOf(two[1 - i])
+      if (apart == NONE || !f.isBits(two[i]) || f.constantOf(two[i]).low != 0) { continue }
+      if let Operation.Binary { operation } = f.instructionRef(apart).operation {
+        if (operation != Binary.Xor) { continue }
+        two = { f.operandsOf(apart)[0], f.operandsOf(apart)[1] }
+        break
+      }
+    }
+  }
   if (predicate == Predicate.Sgt) {
     const x = try withoutBias(f, two[0])
     const y = try withoutBias(f, two[1])
@@ -317,7 +330,51 @@ fn flagsOf(f: &mut SsaFunction, wide: u64, at: usize) -> Result<u64, AllocError>
   return f.insertInstruction(block, positionIn(f, at), Operation.Cast { .operation = Cast.Bitcast }, Kind.integer(64), one[..], place)
 }
 
-fn finishRoot(f: &mut SsaFunction, p: &Plan, root: &Root) -> Result<bool, AllocError> {
+// Compares for lanes that differ where `bits`, those that are equal, is only read turned around.
+fn compareTurned(f: &mut SsaFunction, bits: u64) -> Result<bool, AllocError> {
+  const flags = f.producerOf(f.operandsOf(f.producerOf(bits))[0])
+  if let Operation.Compare { predicate } = f.instructionRef(flags).operation { if (predicate != Predicate.Eq) { return .Ok(false) } }
+  else { return .Ok(false) }
+  const uses = try f.liveUseCounts()
+  if (*uses.at(@cast<usize>(bits)) != 1) { return .Ok(false) }
+  var turned: usize = 0
+  while (turned < f.instructionCount() && (f.instructionRef(turned).removed || f.operandsOf(turned).len != 2 || f.operandsOf(turned)[0] != bits)) { turned++ }
+  if (turned == f.instructionCount()) { return .Ok(false) }
+  if let Operation.Binary { operation } = f.instructionRef(turned).operation {
+    const by = f.operandsOf(turned)[1]
+    if (operation != Binary.Xor || !f.isBits(by) || f.constantOf(by).low != ~0u64) { return .Ok(false) }
+  } else { return .Ok(false) }
+  f.setOperation(flags, Operation.Compare { .predicate = Predicate.Ne })
+  const old = f.instructionRef(turned).result
+  _ = try f.replaceAllUses(old, bits)
+  f.remove(turned)
+  return .Ok(true)
+}
+
+// Takes from `bits`, all that `low | high << half` at instruction `at` gives, what else is only of `high << half`.
+fn shareUpper(f: &mut SsaFunction, half: usize, at: usize, bits: u64, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const block = f.instructionRef(at).block
+  for (var i: usize = 0; i < 2; i++) {
+    const upper = f.producerOf(f.operandsOf(at)[i])
+    if (upper == NONE) { continue }
+    if let Operation.Binary { operation } = f.instructionRef(upper).operation { if (operation != Binary.Shl) { continue } }
+    else { continue }
+    const value = f.operandsOf(at)[i]
+    for (var id: usize = 0; id < f.instructionCount(); id++) {
+      const inst = f.instructionRef(id)
+      if (inst.removed) { continue }
+      if let Operation.Binary { operation } = inst.operation {
+        const two = f.operandsOf(id)
+        if (operation != Binary.LShr || two[0] != value || !f.isBits(two[1]) || f.constantOf(two[1]).low < @cast<u64>(half)) { continue }
+        const isAfter = inst.block == block ? positionIn(f, id) > positionIn(f, at) : graph.reaches(inst.block) && graph.dominates(block, inst.block)
+        if (isAfter) { f.setOperand(id, 0, bits) }
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+fn finishRoot(f: &mut SsaFunction, p: &Plan, root: &Root, graph: &SsaGraph) -> Result<bool, AllocError> {
   const wide = p.pairs.at(root.pair).wide
   const block = f.instructionRef(root.high).block
   const place = f.instructionRef(root.high).place
@@ -327,8 +384,10 @@ fn finishRoot(f: &mut SsaFunction, p: &Plan, root: &Root) -> Result<bool, AllocE
     const bits = p.half == 32 ? try flagsOf(f, wide, root.high)
     : try f.insertInstruction(block, positionIn(f, root.high), mask, Kind.integer(32), one[..], place)
     const both = f.instructionRef(root.high).result
+    try shareUpper(f, p.half, root.high, bits, graph)
     _ = try f.replaceAllUses(both, bits)
     f.remove(root.high)
+    if (p.half == 32) { _ = try compareTurned(f, bits) }
     return .Ok(true)
   }
   const two: [2]u64 = { wide, f.operandsOf(root.low)[1] }
@@ -359,7 +418,7 @@ fn releaseHalf(f: &mut SsaFunction, uses: &mut Vec<usize>, value: u64) -> Result
 }
 
 // Joins vectors of `half` bytes.
-fn joinHalves(f: &mut SsaFunction, half: usize) -> Result<bool, AllocError> {
+fn joinHalves(f: &mut SsaFunction, half: usize, graph: &SsaGraph) -> Result<bool, AllocError> {
   const a = f.allocator()
   var p: Plan = {
     .half = half, .places = try Vec<usize>.zeroed(a, f.instructionCount()), .pairs = Vec<Pair>.new(a), .roots = Vec<Root>.new(a), .taken = Vec<usize>.new(a)
@@ -413,7 +472,7 @@ fn joinHalves(f: &mut SsaFunction, half: usize) -> Result<bool, AllocError> {
     const root = p.roots.at(i)
     if (root.low != NONE) { try parts.pushSlice(f.operandsOf(root.low)) }
     try parts.pushSlice(f.operandsOf(root.high))
-    _ = try finishRoot(f, &p, root)
+    _ = try finishRoot(f, &p, root, graph)
   }
   var left = try f.liveUseCounts()
   for (var i: usize = 0; i < parts.len(); i++) { _ = try releaseHalf(f, &mut left, *parts.at(i)) }
@@ -421,14 +480,108 @@ fn joinHalves(f: &mut SsaFunction, half: usize) -> Result<bool, AllocError> {
   return .Ok(true)
 }
 
-/// Joins what `f` does to halves of the registers that it has. Answers whether there was something.
-pub fn join(f: &mut SsaFunction) -> Result<bool, AllocError> {
+// What `readParts` knows of a slot: the one store into it, `NONE` for none so far.
+struct Whole {
+  store: usize,
+  isOut: bool,
+}
+
+// Takes the 16 bytes that `f` reads of a slot of 64 from the vector last stored there. What a loop packed goes
+// through memory else, as the function that did it answers in a slot.
+fn readParts(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var wholes = try Vec<Whole>.withCapacity(a, f.slotCount())
+  _ = try wholes.pushRepeated(Whole { .store = NONE, .isOut = false }, f.slotCount())
+  var reads = Vec<usize>.new(a)
+  var isStored = false
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const list = f.block(b).instructions.asSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      const inst = f.instructionRef(list[i])
+      const operands = f.operandsOf(list[i])
+      match inst.operation {
+        Operation.Offset { .. } | Operation.Index { .. } => { continue },
+        _ => {},
+      }
+      for (var k: usize = 0; k < operands.len; k++) {
+        if (operands[k] == none() || !f.kindOf(operands[k]).isAddress()) { continue }
+        var offset: u64 = 0
+        var isRead = false
+        var isWhole = false
+        match inst.operation {
+          Operation.Load { offset: at, isVolatile, .. } => {
+            offset = at
+            isRead = !isVolatile && inst.kind.isVector() && inst.kind.storeSize() == 16 && inst.kind.bits >= 8
+          },
+          Operation.Store { offset: at, isVolatile, .. } => {
+            offset = at
+            const kind = f.kindOf(operands[0])
+            isWhole = k == 1 && !isVolatile && kind.isVector() && kind.storeSize() == 64 && kind.bits >= 8
+          },
+          _ => {},
+        }
+        const place = placeOf(f, operands[k], offset)
+        if (place.form != BaseForm.Slot) { continue }
+        var whole = &mut wholes.asMutSlice()[@cast<usize>(place.base)]
+        if (isWhole && place.known && place.offset == 0 && whole.store == NONE) {
+          whole.store = list[i]
+          isStored = true
+        } else if (isRead && place.known && place.offset % 16 == 0 && place.offset < 64) {
+          try reads.push(list[i])
+        } else { whole.isOut = true }
+      }
+    }
+  }
+  if (!isStored || reads.isEmpty()) { return .Ok(false) }
+
+  const escaped = try escapedSlots(f, graph)
+  var changed = false
+  for (var i: usize = 0; i < reads.len(); i++) {
+    const id = *reads.at(i)
+    const inst = f.instruction(id)
+    var place = placeOf(f, f.operandsOf(id)[0], 0)
+    if let Operation.Load { offset, .. } = inst.operation { place = placeOf(f, f.operandsOf(id)[0], offset) }
+    const slot = @cast<usize>(place.base)
+    const whole = *wholes.at(slot)
+    if (whole.isOut || whole.store == NONE || *escaped.at(slot)) { continue }
+    const block = f.instructionRef(whole.store).block
+    const isAfter = block == inst.block ? positionIn(f, whole.store) < positionIn(f, id)
+    : graph.reaches(inst.block) && graph.dominates(block, inst.block)
+    if (!isAfter) { continue }
+    const from = f.operandsOf(whole.store)[0]
+    const lane = f.kindOf(from).element()
+    const count = 16 / lane.storeSize()
+    var mask: [16]u64 = {}
+    for (var k: usize = 0; k < count; k++) { mask[k] = place.offset / @cast<u64>(lane.storeSize()) + @cast<u64>(k) }
+    const wide = f.kindOf(from)
+    const two: [2]u64 = { from, try f.constant(wide, 0) }
+    const take = try f.shuffleOperation(mask[..count])
+    const at = positionIn(f, id)
+    var part = try f.insertInstruction(inst.block, at, take, Kind.vector(lane, count), two[..], inst.place)
+    if (!f.kindOf(part).equals(inst.kind)) {
+      const one: [1]u64 = { part }
+      part = try f.insertInstruction(inst.block, at + 1, Operation.Cast { .operation = Cast.Bitcast }, inst.kind, one[..], inst.place)
+    }
+    _ = try f.replaceAllUses(inst.result, part)
+    f.remove(id)
+    changed = true
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+/// Joins what `f` does to halves of the registers that it has. Answers whether there was something. `known` is
+/// the graph of `f`, whose blocks stay.
+pub fn join(f: &mut SsaFunction, known: &SsaGraph) -> Result<bool, AllocError> {
   const features = parseFeatures(f.targetFeatures())
   if ((features & featAvx2()) == 0) { return .Ok(false) }
-  const changed = try joinHalves(f, 16)
+  var own = Option<SsaGraph>.None
+  const graph = try SsaGraph.current(f, known, &mut own)
+  const changed = try joinHalves(f, 16, graph)
   if ((features & featAvx512()) == 0) { return .Ok(changed) }
-  const again = try joinHalves(f, 32)
-  return .Ok(changed || again)
+  const again = try joinHalves(f, 32, graph)
+  const isRead = try readParts(f, graph)
+  return .Ok(changed || again || isRead)
 }
 
 test "ssa_wide_vectors joins two halves of a mask, but not over a write to what they read" {
@@ -455,7 +608,8 @@ test "ssa_wide_vectors joins two halves of a mask, but not over a write to what 
     const both = expectOk(f.binary(Binary.Or, masks[0], moved))
     _ = expectOk(f.ret(both))
     _ = expectOk(f.finish())
-    const isJoined = expectOk(join(&mut f))
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isJoined = expectOk(join(&mut f, &graph))
     expectTrue(isJoined == (isWritten == 0))
     expectNone(expectOk(verify.check(a, &f)))
     for (var id: usize = 0; id < f.instructionCount(); id++) {
@@ -497,7 +651,8 @@ test "ssa_wide_vectors takes a mask of 64 bytes from one comparison without sign
   const all = expectOk(f.binary(Binary.Or, halves[0], above))
   _ = expectOk(f.ret(all))
   _ = expectOk(f.finish())
-  expectTrue(expectOk(join(&mut f)))
+  const graph = expectOk(SsaGraph.of(a, &f))
+  expectTrue(expectOk(join(&mut f, &graph)))
   expectNone(expectOk(verify.check(a, &f)))
   var compared = 0
   for (var id: usize = 0; id < f.instructionCount(); id++) {
