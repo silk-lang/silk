@@ -5,8 +5,8 @@
 `bench.silk` prints how many gigabytes a second `std.json` parses, parses and
 walks, and writes of each file given: the fastest of fifteen samples, with
 memory of its own for every document. LLVM makes the fastest code. The direct
-backend, which is the default, parses at two thirds to three quarters of that
-speed, and writes at three quarters or more.
+backend, which is the default, parses at four fifths of that speed or more, and
+writes at two thirds or more.
 
 ```sh
 silk --stdlib "$PWD/stdlib" --root "$PWD/tools" --backend=llvm -O3 -o build/json-bench tools/json/bench.silk
