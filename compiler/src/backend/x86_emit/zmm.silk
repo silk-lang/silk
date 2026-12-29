@@ -1,0 +1,226 @@
+//! Vectors of 64 bytes in the registers of AVX-512 (`backend.x86_emit.zmm`).
+//!
+//! `x86_frame.types.takesZmm` says which instructions come here. Each needs no registers but those of its
+//! values, the first two vector registers, `rax` and one mask register. A constant is eight bytes that the
+//! instruction, or a load ahead of it, repeats.
+import backend.ssa_function {
+  ArchOperation, Binary, Cast, Definition, Instruction, Kind, Operation, Predicate, SsaFunction
+}
+import backend.x86_emit.state as xst
+import backend.x86_emit.values as xval
+import backend.x86_encode as enc
+import backend.x86_encode { Alu, Evex, EvexLanes, Mem as X86Mem }
+import backend.x86_frame.types as xf
+import std.mem.layout { AllocError }
+
+// The mask register for flags on their way from one instruction to the next.
+const FLAGS: u8 = 1
+
+const ALL: EvexLanes = { .mask = 0, .isZeroing = false }
+
+// The opcode for lanes of `bits`, given those for 8, 16, 32 and 64.
+fn byWidth(bits: usize, of8: u8, of16: u8, of32: u8, of64: u8) -> u8 { return bits == 8 ? of8 : bits == 16 ? of16 : bits == 32 ? of32 : of64 }
+
+fn packed(map: u8, isLong: bool, op: u8) -> Evex { return { .map = map, .prefix = 1, .isLong = isLong, .op = op } }
+
+// The instruction for `operation` on lanes of `kind`, other than a shift.
+fn binaryForm(operation: Binary, kind: Kind) -> Evex {
+  const bits = kind.bits
+  if (kind.isFloat()) {
+    const op: u8 = operation == Binary.Add ? 0x58 : operation == Binary.Sub ? 0x5C : 0x59
+    return { .map = 1, .prefix = bits == 64 ? 1 : 0, .isLong = bits == 64, .op = op }
+  }
+  match operation {
+    Binary.Add => { return packed(1, bits == 64, byWidth(bits, 0xFC, 0xFD, 0xFE, 0xD4)) },
+    Binary.Sub => { return packed(1, bits == 64, byWidth(bits, 0xF8, 0xF9, 0xFA, 0xFB)) },
+    Binary.Mul => { return bits == 16 ? packed(1, false, 0xD5) : packed(2, false, 0x40) },
+    // Lanes of 64 bits take a constant from memory.
+    Binary.And => { return packed(1, true, 0xDB) },
+    Binary.Or => { return packed(1, true, 0xEB) },
+    _ => { return packed(1, true, 0xEF) },
+  }
+}
+
+// Whether `value` is a constant that `form` can repeat from the eight bytes in memory.
+fn isRepeatable(function: &SsaFunction, value: u64, form: &Evex) -> bool {
+  return form.isLong && function.value(value).definition == Definition.Const && function.constantOf(value).low != 0
+}
+
+// `form` of `left` and `right` into `result`.
+fn emitPair(em: &mut xst.Emitter, function: &SsaFunction, form: &Evex, commutes: bool, left: u64, right: u64, result: u64) -> Result<bool, AllocError> {
+  const swaps = commutes && isRepeatable(function, left, form)
+  const first = swaps ? right : left
+  const second = swaps ? left : right
+  const dst = xst.dstXmmOrScratch(em, result, 0)
+  const a = try xval.zmmOrLoadVec512(em, function, first, 0)
+  if (isRepeatable(function, second, form)) {
+    const at = try xst.addRodataFp64(em, xval.repeatedLong(function.kindOf(second), function.constantOf(second).low))
+    const dispAt = try enc.evexRm(&mut em.code, form, ALL, true, 3, dst, a, X86Mem.ripRel(0))
+    try xst.addRodataReloc(em, dispAt, at)
+  } else {
+    const b = try xval.zmmOrLoadVec512(em, function, second, 1)
+    try enc.evexRr(&mut em.code, form, ALL, dst, a, b)
+  }
+  return xval.storeVec512(em, result, dst)
+}
+
+// Shifts the lanes by `amount`, less than their width.
+fn emitShift(em: &mut xst.Emitter, function: &SsaFunction, operation: Binary, kind: Kind, value: u64, amount: u64, result: u64) -> Result<bool, AllocError> {
+  const dst = xst.dstXmmOrScratch(em, result, 0)
+  const from = try xval.zmmOrLoadVec512(em, function, value, 0)
+  const by = xf.uniformVecConst(function, amount)
+  const bits = kind.bits == 8 ? 16usize : kind.bits
+  const op: u8 = bits == 16 ? 0x71 : bits == 32 ? 0x72 : 0x73
+  const which: u8 = operation == Binary.Shl ? 6 : operation == Binary.AShr ? 4 : 2
+  const form = packed(1, bits == 64, op)
+  try enc.evexRr(&mut em.code, &form, ALL, which, dst, from)
+  try enc.byte(&mut em.code, @cast<u64>(by))
+  if (kind.bits == 8 && by != 0) {
+    // The bits that came over from the neighbour go.
+    const kept = operation == Binary.Shl ? (0xFFu64 << by) & 0xFF : 0xFFu64 >> by
+    const at = try xst.addRodataFp64(em, xval.repeatedLong(kind, kept))
+    const mask = packed(1, true, 0xDB)
+    const dispAt = try enc.evexRm(&mut em.code, &mask, ALL, true, 3, dst, dst, X86Mem.ripRel(0))
+    try xst.addRodataReloc(em, dispAt, at)
+  }
+  return xval.storeVec512(em, result, dst)
+}
+
+// Sets the flags of the lanes where `predicate` holds.
+fn compare(em: &mut xst.Emitter, function: &SsaFunction, predicate: Predicate, left: u64, right: u64) -> Result<bool, AllocError> {
+  const kind = function.kindOf(left)
+  if (predicate == Predicate.Slt && function.isBits(right) && function.constantOf(right).low == 0) {
+    const from = try xval.zmmOrLoadVec512(em, function, left, 0)
+    const signs: Evex = {
+      .map = 2, .prefix = 2, .isLong = kind.bits == 16 || kind.bits == 64, .op = kind.bits <= 16 ? 0x29 : 0x39
+    }
+    return enc.evexRr(&mut em.code, &signs, ALL, FLAGS, 0, from)
+  }
+  const isUnsigned = predicate == Predicate.Ult || predicate == Predicate.Ule || predicate == Predicate.Ugt || predicate == Predicate.Uge
+  const code: u8 = match predicate {
+    Predicate.Eq => 0,
+    Predicate.Ult | Predicate.Slt => 1,
+    Predicate.Ule | Predicate.Sle => 2,
+    Predicate.Uge | Predicate.Sge => 5,
+    Predicate.Ugt | Predicate.Sgt => 6,
+    _ => 4,
+  }
+  const op: u8 = (kind.bits <= 16 ? 0x3Fu8 : 0x1Fu8) - (isUnsigned ? 1u8 : 0u8)
+  const form = packed(3, kind.bits == 16 || kind.bits == 64, op)
+  const a = try xval.zmmOrLoadVec512(em, function, left, 0)
+  const b = try xval.zmmOrLoadVec512(em, function, right, 1)
+  try enc.evexRr(&mut em.code, &form, ALL, FLAGS, a, b)
+  return enc.byte(&mut em.code, code)
+}
+
+// Fills each lane of `result` that has its flag set with ones, and the others with zeros.
+fn storeMask(em: &mut xst.Emitter, kind: Kind, result: u64) -> Result<bool, AllocError> {
+  const dst = xst.dstXmmOrScratch(em, result, 0)
+  const spread: Evex = {
+    .map = 2, .prefix = 2, .isLong = kind.bits == 16 || kind.bits == 64, .op = kind.bits <= 16 ? 0x28 : 0x38
+  }
+  try enc.evexRr(&mut em.code, &spread, ALL, dst, 0, FLAGS)
+  return xval.storeVec512(em, result, dst)
+}
+
+fn emitSplat(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, scalar: u64, result: u64) -> Result<bool, AllocError> {
+  const dst = xst.dstXmmOrScratch(em, result, 0)
+  if (kind.isFloat()) {
+    const from = try xval.xmmOrLoadFloat(em, function, scalar, 0)
+    const form = packed(2, kind.bits == 64, kind.bits == 64 ? 0x59 : 0x58)
+    try enc.evexRr(&mut em.code, &form, ALL, dst, 0, from)
+  } else {
+    const from = try xval.regOrLoad(em, function, scalar, enc.rax())
+    const form = packed(2, kind.bits == 64, byWidth(kind.bits, 0x7A, 0x7B, 0x7C, 0x7C))
+    try enc.evexRr(&mut em.code, &form, ALL, dst, 0, from)
+  }
+  return xval.storeVec512(em, result, dst)
+}
+
+// Reads a vector of 16, 32 or 64 bytes.
+fn anyVector(em: &mut xst.Emitter, function: &SsaFunction, value: u64, scratch: u8) -> Result<u8, AllocError> {
+  const size = function.kindOf(value).storeSize()
+  if (size == 64) { return xval.zmmOrLoadVec512(em, function, value, scratch) }
+  return size == 32 ? xval.ymmOrLoadVec256(em, function, value, scratch) : xval.xmmOrLoadVec128(em, function, value, scratch)
+}
+
+fn emitCast(em: &mut xst.Emitter, function: &SsaFunction, operation: Cast, kind: Kind, value: u64, result: u64) -> Result<bool, AllocError> {
+  const dst = xst.dstXmmOrScratch(em, result, 0)
+  if (operation == Cast.Bitcast) {
+    try xval.loadVec512(em, function, value, dst)
+    return xval.storeVec512(em, result, dst)
+  }
+  const from = try anyVector(em, function, value, 0)
+  const isNarrower = operation == Cast.Trunc
+  const wide = isNarrower ? function.kindOf(value).bits : kind.bits
+  const thin = isNarrower ? kind.bits : function.kindOf(value).bits
+  // Bytes to 16, 32 and 64 bits, words to 32 and 64, and 32 bits to 64.
+  const step: u8 = (thin == 8 ? 0u8 : thin == 16 ? 3u8 : 5u8) + (wide == 4 * thin ? 1u8 : wide == 8 * thin ? 2u8 : 0u8)
+  if (!isNarrower) {
+    const widen = packed(2, false, (operation == Cast.ZExt ? 0x30u8 : 0x20u8) + step)
+    try enc.evexRr(&mut em.code, &widen, ALL, dst, 0, from)
+    return xval.storeVec512(em, result, dst)
+  }
+  const narrow: Evex = { .map = 2, .prefix = 2, .isLong = false, .op = 0x30 + step }
+  try enc.evexRr(&mut em.code, &narrow, ALL, from, 0, dst)
+  return kind.storeSize() == 32 ? xval.storeVec256(em, result, dst) : xval.storeVec128(em, result, dst)
+}
+
+fn emitArch(em: &mut xst.Emitter, function: &SsaFunction, operation: ArchOperation, kind: Kind, ops: &[u64], result: u64) -> Result<bool, AllocError> {
+  match operation {
+    ArchOperation.EqualMask | ArchOperation.GreaterMask => {
+      try compare(em, function, operation == ArchOperation.EqualMask ? Predicate.Eq : Predicate.Sgt, ops[0], ops[1])
+      return storeMask(em, kind, result)
+    },
+    ArchOperation.X86CompressBytes => {
+      const home = function.value(ops[2]).definition == Definition.Const ? xf.regNone() : xst.valReg(em, ops[2])
+      const flags = home == xf.regNone() ? enc.rax() : home
+      if (home == xf.regNone()) { try xval.loadMaskBits64(em, function, ops[2], flags) }
+      try enc.kmovToMask(&mut em.code, FLAGS, flags)
+      const from = try xval.zmmOrLoadVec512(em, function, ops[0], 0)
+      // The bytes past the kept ones are of the second operand.
+      const isZeroing = function.isBits(ops[1]) && function.constantOf(ops[1]).low == 0
+      const target = isZeroing ? xst.dstXmmOrScratch(em, result, 0) : 1
+      if (!isZeroing) { try xval.loadVec512(em, function, ops[1], 1) }
+      const compress = packed(2, false, 0x63)
+      try enc.evexRr(&mut em.code, &compress, { .mask = FLAGS, .isZeroing = isZeroing }, from, 0, target)
+      return xval.storeVec512(em, result, target)
+    },
+    _ => {
+      const shuffle = packed(2, false, 0)
+      return emitPair(em, function, &shuffle, false, ops[0], ops[1], result)
+    },
+  }
+}
+
+/// Emits `inst`, one that `takesZmm` answers for.
+pub fn emit(em: &mut xst.Emitter, function: &SsaFunction, inst: &Instruction, ops: &[u64]) -> Result<bool, AllocError> {
+  const result = inst.result
+  const kind = inst.kind
+  if (xst.valXmm(em, result) == xf.regNone() && xst.valReg(em, result) == xf.regNone() && xst.valOff(em, result) == 0) { return .Ok(true) }
+  match inst.operation {
+    Operation.Binary { operation } => {
+      if (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr) {
+        return emitShift(em, function, operation, kind, ops[0], ops[1], result)
+      }
+      const form = binaryForm(operation, kind)
+      return emitPair(em, function, &form, operation != Binary.Sub, ops[0], ops[1], result)
+    },
+    Operation.Saturate { operation, isSigned } => {
+      const isBytes: u8 = kind.bits == 8 ? 0 : 1
+      const op: u8 = operation == Binary.Add ? (isSigned ? 0xECu8 : 0xDCu8) : (isSigned ? 0xE8u8 : 0xD8u8)
+      const form = packed(1, false, op + isBytes)
+      return emitPair(em, function, &form, operation == Binary.Add, ops[0], ops[1], result)
+    },
+    Operation.Compare { predicate } => {
+      try compare(em, function, predicate, ops[0], ops[1])
+      const dst = xst.dstRegOrScratch(em, result, enc.rax())
+      try enc.kmovFromMask(&mut em.code, dst, FLAGS)
+      return xval.storeMaskBits64(em, kind, result, dst)
+    },
+    Operation.Cast { operation } => { return emitCast(em, function, operation, kind, ops[0], result) },
+    Operation.ArchIntrinsic { operation, .. } => { return emitArch(em, function, operation, kind, ops, result) },
+    // `takesZmm` names no other.
+    _ => { return emitSplat(em, function, kind, ops[0], result) },
+  }
+}
