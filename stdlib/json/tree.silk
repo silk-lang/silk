@@ -1,0 +1,514 @@
+// The nodes of a `JsonDoc`, and the second pass over a JSON text, which makes them of the tokens that
+// `std.json.scan` finds.
+import std.collections.vec { Vec }
+import std.json.float { nearest, nearestOfParts }
+import std.json.number { Number }
+import std.json.scan { PADDING, SPECIAL, Scan, fill, level, load32, unescape }
+import std.num { f64ToBits }
+import std.schema.json_text { JsonError }
+
+pub enum JsonKind : u8 {
+  Null,
+  Bool,
+  Int,
+  Float,
+  Str,
+  Array,
+  Object,
+}
+
+/// How many arrays and objects can be inside each other.
+pub const MAX_DEPTH: usize = 128
+
+/// One value or key. Nodes are in the order of the text: after an array its elements, after an object each
+/// key, a string, and then its value.
+///
+/// From the lowest bit on, `about` of a scalar has the `JsonKind`, `ESCAPED`, 16 bits for the length of its
+/// spelling, and 40 bits for the place of that in the text, which for a string is that of the first quote. A
+/// length that does not fit is `LONG`, and strings do not have it. For arrays and objects the 56 bits above the
+/// kind tell the number of entries.
+///
+/// `value` has the number of an `Int`, the bits of a `Float`, 1 for true, the length of a string without
+/// quotes, and for an array or object the number of the first node after it.
+pub struct Node {
+  pub about: u64,
+  pub value: u64,
+}
+
+/// The bit of a string that has bytes to escape in JSON.
+pub const ESCAPED: u64 = 0x10
+pub const LONG: u64 = 0xFFFF
+
+[[gnu::always_inline]]
+pub inline fn kindOf(node: &Node) -> JsonKind { return unsafe { @cast<JsonKind>(@cast<u8>(node.about & 0x0F)) } }
+
+[[gnu::always_inline]]
+pub inline fn startOf(node: &Node) -> usize { return @cast<usize>(node.about >> 24) }
+
+/// The number of the node after `node`, which has the number `at`, and all that is in it.
+[[gnu::always_inline]]
+pub inline fn after(node: &Node, at: u64) -> u64 { return (node.about & 0x0F) >= @cast<u64>(JsonKind.Array) ? node.value : at + 1 }
+
+[[gnu::always_inline]]
+inline fn scalar(kind: JsonKind, start: u64, length: u64) -> u64 {
+  return @cast<u64>(kind) | ((length < LONG ? length : LONG) << 8) | (start << 24)
+}
+
+[[gnu::always_inline]]
+inline fn stringAt(start: u64) -> u64 { return @cast<u64>(JsonKind.Str) | (start << 24) }
+
+[[gnu::always_inline]]
+inline unsafe fn load16(at: *const u8) -> u16 {
+  var word: u16 = 0
+  _ = @memcpy(@cast<*void>(&mut word), @cast<*const void>(at), 2)
+  return word
+}
+
+static if (Build.cfg("simdBits")) {
+  // Operations of `@simd` (lang/simd.silk).
+  const SIMD_SUB: u32 = 1
+  const SIMD_MUL: u32 = 2
+  const SIMD_AND: u32 = 3
+  const SIMD_LSHR: u32 = 7
+  const SIMD_CAST: u32 = 20
+  const SIMD_SPLAT: u32 = 21
+  const SIMD_MUL_ADD_PAIRS: u32 = 40
+  const SIMD_NARROW_SIGNED: u32 = 42
+  const SIMD_EQUAL: u32 = 49
+  const SIMD_UGREATER: u32 = 51
+  const SIMD_BITS: u32 = 59
+
+  // The bytes of the 32 at `at` that are quotes.
+  [[gnu::always_inline]]
+  inline unsafe fn quotesOf32(at: *const u8) -> u32 {
+    const one: [1]u8 = { '"' }
+    var lanes: [32]u8 = {}
+    var bits: [1]u32 = {}
+    @simd(SIMD_SPLAT, &mut lanes, &one, &one)
+    @simd(SIMD_EQUAL, &mut lanes, @cast<*const [32]u8>(at), &lanes)
+    @simd(SIMD_BITS, &mut bits, &lanes, &lanes)
+    return bits[0]
+  }
+
+  // The bytes of the 32 at `at` that are not digits.
+  [[gnu::always_inline]]
+  inline unsafe fn notDigits(at: *const u8) -> u64 {
+    const zero: [1]u8 = { '0' }
+    const nine: [1]u8 = { 9 }
+    var lanes: [32]u8 = {}
+    var most: [32]u8 = {}
+    var bits: [1]u32 = {}
+    @simd(SIMD_SPLAT, &mut lanes, &zero, &zero)
+    @simd(SIMD_SPLAT, &mut most, &nine, &nine)
+    @simd(SIMD_SUB, &mut lanes, @cast<*const [32]u8>(at), &lanes)
+    @simd(SIMD_UGREATER, &mut lanes, &lanes, &most)
+    @simd(SIMD_BITS, &mut bits, &lanes, &lanes)
+    return bits[0]
+  }
+
+  // Of 16 bytes at `n` the last `n` have ones for a digit.
+  const KEPT: [32]u8 = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15
+  }
+
+  // The value of the digits, at most 16, before `end`. Reads 16 bytes before it.
+  [[gnu::always_inline]]
+  inline unsafe fn digitsBefore(end: *const u8, count: usize) -> u64 {
+    // Each step joins two neighbours, of which the first counts ten, a hundred and ten thousand times.
+    const ten: [8]u16 = { 2561, 2561, 2561, 2561, 2561, 2561, 2561, 2561 }
+    const eight: [8]u16 = { 8, 8, 8, 8, 8, 8, 8, 8 }
+    const hundred: [8]i16 = { 100, 1, 100, 1, 100, 1, 100, 1 }
+    const tenThousand: [8]i16 = { 10000, 1, 10000, 1, 10000, 1, 10000, 1 }
+    var bytes: [16]u8 = {}
+    var pairs: [8]u16 = {}
+    var halves: [8]i16 = {}
+    var fours: [4]i32 = {}
+    var words: [2]u64 = {}
+    @simd(SIMD_AND, &mut bytes, @cast<*const [16]u8>(end - 16), @cast<*const [16]u8>(@cast<*const u8>(&KEPT) + count))
+    @simd(SIMD_CAST, &mut pairs, &bytes, &bytes)
+    @simd(SIMD_MUL, &mut pairs, &pairs, &ten)
+    @simd(SIMD_LSHR, &mut pairs, &pairs, &eight)
+    @simd(SIMD_CAST, &mut halves, &pairs, &pairs)
+    @simd(SIMD_MUL_ADD_PAIRS, &mut fours, &halves, &hundred)
+    @simd(SIMD_NARROW_SIGNED, &mut halves, &fours, &fours)
+    @simd(SIMD_MUL_ADD_PAIRS, &mut fours, &halves, &tenThousand)
+    @simd(SIMD_CAST, &mut words, &fours, &fours)
+    return (words[0] & 0xFFFFFFFF) * 100000000 + (words[0] >> 32)
+  }
+} else {
+  // For a compiler from before the operations, which compiles this one.
+  unsafe fn quotesOf32(at: *const u8) -> u32 {
+    var bits: u32 = 0
+    for (var i: usize = 0; i < 32; i++) { bits |= @cast<u32>(*(at + i) == '"' ? 1 : 0) << @cast<u32>(i) }
+    return bits
+  }
+
+  unsafe fn notDigits(at: *const u8) -> u64 {
+    var bits: u64 = 0
+    for (var i: usize = 0; i < 32; i++) {
+      bits |= @cast<u64>(@cast<u8>(*(at + i) - '0') > 9 ? 1 : 0) << @cast<u32>(i)
+    }
+    return bits
+  }
+
+  unsafe fn digitsBefore(end: *const u8, count: usize) -> u64 {
+    var out: u64 = 0
+    for (var i = count; i > 0; i--) { out = 10 * out + @cast<u64>(*(end - i) - '0') }
+    return out
+  }
+}
+
+const fn tens() -> [20]u64 {
+  var out: [20]u64 = {}
+  out[0] = 1
+  for (var i: usize = 1; i < 20; i++) { out[i] = 10 * out[i - 1] }
+  return out
+}
+
+const TENS: [20]u64 = tens()
+
+[[gnu::always_inline]]
+inline fn isSpace(byte: u8) -> bool { return byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t' }
+
+// Reads a number the general way.
+unsafe fn readLongNumber(text: *const u8, base: u64, start: u64, next: u64, node: *Node) -> bool {
+  var length = next - start
+  while (isSpace(*(text + start + length - 1))) { length-- }
+  var spelling: str = { .ptr = text + start, .len = @cast<usize>(length) }
+  const number = match Number.parse(spelling) { .Ok(v) => v, .Err(_) => { return false } }
+  if (number.plainInteger()) {
+    match number.asI64() {
+      .Some(v) => {
+        *node = { scalar(.Int, base + start, length), @cast<u64>(v) }
+        return true
+      },
+      .None => {},
+    }
+  }
+  const value = number.approximate()
+  *node = { scalar(.Float, base + start, length), f64ToBits(value) }
+  return true
+}
+
+[[gnu::noinline]]
+unsafe fn readAnyNumber(text: *const u8, base: u64, start: u64, next: u64, node: *Node) -> bool {
+  const first = text + start
+  const negative = *first == '-'
+  const whole = first + (negative ? 1usize : 0usize)
+  // Where digits end, in the first 32 bytes.
+  var ends = notDigits(whole) | (1u64 << 32)
+  var digits = @cast<usize>(@ctz(ends))
+  var end = whole + digits
+  if (digits == 0 || (*whole == '0' && digits != 1)) { return false }
+  var value: u64 = 0
+  var exponent: i64 = 0
+  var isWhole = *end != '.'
+  if (isWhole) {
+    if (digits > 19) { return readLongNumber(text, base, start, next, node) }
+    const tail = digits < 16 ? digits : 16usize
+    value = digitsBefore(end, tail) + (digits > 16 ? digitsBefore(end - tail, digits - tail) * TENS[16] : 0)
+  } else {
+    ends &= ends - 1
+    const places = @cast<usize>(@ctz(ends)) - digits - 1
+    if (places == 0) { return false }
+    // 19 digits always fit 64 bits.
+    if (places > 16 || digits + places > 19) { return readLongNumber(text, base, start, next, node) }
+    value = (digits > 16 ? digitsBefore(end - 16, digits - 16) * TENS[16] : 0) + digitsBefore(end, digits < 16 ? digits : 16usize)
+    value = value * TENS[places] + digitsBefore(end + 1 + places, places)
+    end = end + 1 + places
+    exponent = -@cast<i64>(places)
+  }
+  if ((*end | 0x20) == 'e') {
+    end = end + 1
+    const down = *end == '-'
+    if (down || *end == '+') { end = end + 1 }
+    if (@cast<u8>(*end - '0') > 9) { return false }
+    var power: i64 = 0
+    while (@cast<u8>(*end - '0') <= 9) {
+      power = 10 * power + @cast<i64>(*end - '0')
+      if (power > 100000 || end - whole > 100) { return readLongNumber(text, base, start, next, node) }
+      end = end + 1
+    }
+    exponent += down ? -power : power
+    isWhole = false
+  }
+  const stop = @cast<u64>(end - text)
+  if (stop != next && !isSpace(*end)) { return false }
+  if (isWhole) {
+    if (value > 0x7FFFFFFFFFFFFFFF) { return readLongNumber(text, base, start, next, node) }
+    *node = {
+      @cast<u64>(JsonKind.Int) | ((stop - start) << 8) | ((base + start) << 24), negative ? 0 - value : value
+    }
+    return true
+  }
+  const bits = nearest(value, exponent)
+  *node = {
+    @cast<u64>(JsonKind.Float) | ((stop - start) << 8) | ((base + start) << 24), bits | (@cast<u64>(negative ? 1 : 0) << 63)
+  }
+  return true
+}
+
+// Makes the node of the number between `whole` and `end` if it has `digits` before its point, a constant, and
+// only decimals after it. The first 32 bits of `ends` tell what is no digit.
+[[gnu::always_inline]]
+inline unsafe fn readParts(whole: *const u8, end: *const u8, ends: u64, digits: u64, about: u64, isNegative: u64, node: *Node) -> bool {
+  const length = @cast<u64>(end - whole)
+  const places = length - digits - 1
+  if (places - 1 > 15 || (digits != 1 && *whole == '0') || @cast<u64>(@ctz(ends ^ ((1u64 << 32) | (1u64 << @cast<u32>(digits))))) != length) { return false }
+  var before = @cast<u64>(*whole & 15)
+  for (var i: usize = 1; i < @cast<usize>(digits); i++) { before = 10 * before + @cast<u64>(*(whole + i) & 15) }
+  const bits = nearestOfParts(before, digitsBefore(end, @cast<usize>(places)), @cast<usize>(places), digits == 1)
+  *node = { about, bits | (isNegative << 63) }
+  return true
+}
+
+// Reads the number at `start`. The next token is at `next`.
+[[gnu::always_inline]]
+inline unsafe fn readNumber(text: *const u8, base: u64, start: u64, next: u64, node: *Node) -> bool {
+  // Most numbers end where the next token is, and the processor goes on with that while it still looks for the
+  // end of the digits.
+  const first = text + start
+  const about = ((next - start) << 8) | ((base + start) << 24)
+  if (next - start == 1 && *first >= '0') {
+    *node = { @cast<u64>(JsonKind.Int) | about, @cast<u64>(*first & 15) }
+    return true
+  }
+  const isNegative: u64 = *first == '-' ? 1 : 0
+  const whole = first + @cast<usize>(isNegative)
+  const end = text + next
+  const length = @cast<u64>(end - whole)
+  const ends = notDigits(whole)
+  const fraction = @cast<u64>(JsonKind.Float) | about
+  if (*(whole + 1) == '.') {
+    return readParts(whole, end, ends, 1, fraction, isNegative, node) || readAnyNumber(text, base, start, next, node)
+  }
+  if (@cast<u64>(@ctz(ends | (1u64 << 32))) == length) {
+    // 18 digits always fit an `i64`.
+    if (length - 1 > 17 || (*whole == '0' && length != 1)) { return readAnyNumber(text, base, start, next, node) }
+    var value: u64 = 0
+    if (length <= 16) { value = digitsBefore(end, @cast<usize>(length)) }
+    else {
+      value = 10 * @cast<u64>(*whole & 15) + (length == 18 ? @cast<u64>(*(whole + 1) & 15) : 0)
+      value = value * (length == 18 ? TENS[16] : TENS[15]) + digitsBefore(end, 16)
+    }
+    *node = { @cast<u64>(JsonKind.Int) | about, (value ^ (0 - isNegative)) + isNegative }
+    return true
+  }
+  if (*(whole + 2) == '.') { if (readParts(whole, end, ends, 2, fraction, isNegative, node)) { return true } }
+  else if (*(whole + 3) == '.') { if (readParts(whole, end, ends, 3, fraction, isNegative, node)) { return true } }
+  return readAnyNumber(text, base, start, next, node)
+}
+
+// Where the last quote before `end` is.
+[[gnu::always_inline]]
+inline unsafe fn quoteBefore(text: *const u8, end: u64) -> u64 {
+  var at = end - 32
+  while (true) {
+    const found = quotesOf32(text + at)
+    if (found != 0) { return at + 31 - @cast<u64>(@clz(found)) }
+    at -= 32
+  }
+}
+
+// Scans on from token `used`, so that at least four tokens follow, and makes room for the nodes of all.
+// Returns the text's next error, if it has one.
+unsafe fn refill(s: &mut Scan, used: usize, nodes: &mut Vec<Node>) -> Option<JsonError> {
+  const left = s.count - used
+  for (var i: usize = 0; i < left; i++) { *(s.tokens + i) = *(s.tokens + used + i) }
+  s.count = left
+  const before = s.at
+  fill(s)
+  if (s.bad != 0) { return .Some(.InvalidString) }
+  if (s.at >= s.len) {
+    if (s.inString != 0) { return .Some(.UnexpectedEof) }
+    for (var i: usize = 0; i < PADDING; i++) { *(s.text + s.len + i) = 0 }
+    for (var i: usize = 0; i < 4; i++) { *(s.tokens + s.count++) = @cast<u32>(s.len) }
+  }
+  // The token after the last one is for a zero, which the next scan writes over.
+  const last = s.at < s.len ? s.at : s.len
+  *(s.text + last) = 0
+  *(s.tokens + s.count) = @cast<u32>(last)
+  if (nodes.len() + s.count >= 0xFFFFFFFE) { return .Some(.BufferTooSmall) }
+  if (nodes.cap() - nodes.len() < s.count) {
+    // The first window tells how many nodes a text of this length will take.
+    var room = s.count
+    if (before == 0 && s.at < s.len) { room += (s.len / s.at + 1) * (s.count - s.count / 4) }
+    match nodes.reserve(room) { .Ok(_) => {}, .Err(_) => { return .Some(.BufferTooSmall) } }
+  }
+  return .None
+}
+
+unsafe fn unexpected(s: &Scan, place: u64) -> JsonError {
+  return place >= @cast<u64>(s.len) ? .UnexpectedEof : .UnexpectedToken
+}
+
+// Makes the node of the string with escapes between the quotes at `start` and `end`, if they are right.
+unsafe fn readEscaped(s: &Scan, base: u64, start: u64, end: u64, node: *Node) -> bool {
+  const done = unescape(s, start, end)
+  const length = done & ~SPECIAL
+  *node = { stringAt(base + start) | ((done >> 63) * ESCAPED), length }
+  return done != ~0u64
+}
+
+// The first node, also where there is only room for one.
+unsafe fn firstOf(nodes: &mut Vec<Node>) -> *Node {
+  const n = nodes.len()
+  const next = match nodes.extendUninitialized(1) { .Ok(v) => v, .Err(_) => nullptr }
+  nodes.truncate(n)
+  return next - n
+}
+
+// The nodes up to `n` have been written.
+unsafe fn setLength(nodes: &mut Vec<Node>, n: usize) {
+  if (n > nodes.len()) {
+    match nodes.extendUninitialized(n - nodes.len()) { .Ok(_) => {}, .Err(_) => {} }
+  }
+}
+
+[[gnu::always_inline]]
+inline unsafe fn buildWith(s: &mut Scan, nodes: &mut Vec<Node>, place: u64, outer: usize) -> Result<bool, JsonError> {
+  match refill(s, 0, nodes) { .Some(e) => { return .Err(e) }, .None => {} }
+  const text = s.text
+  var at: *u32 = s.tokens
+  // Before `last` there are always four more tokens.
+  var last: *u32 = at + s.count - 4
+  var base = firstOf(nodes)
+  var out = base + nodes.len()
+  // The open array or object: its node, the bracket that ends it, and how many entries it has so far. The node
+  // keeps the same for the one around it. Outside all `closer` is 0.
+  var open: u64 = 0
+  var closer: u8 = 0
+  var count: u64 = 0
+  var depth = outer
+  while (true) {
+    if (at > last) {
+      const n = @cast<usize>(out - base)
+      setLength(nodes, n)
+      const used = @cast<usize>(at - s.tokens)
+      match refill(s, used, nodes) { .Some(e) => { return .Err(e) }, .None => {} }
+      base = firstOf(nodes)
+      out = base + n
+      at = s.tokens
+      last = at + s.count - 4
+    }
+    if (closer == '}') {
+      const key = @cast<u64>(*at)
+      const colon = @cast<u64>(*(at + 1))
+      const first = *(text + key)
+      // `":`
+      if (first == '"' && load16(text + colon - 1) == 0x3A22) { *out = { stringAt(place + key), colon - key - 2 } }
+      else {
+        if (first != '"' && first != '\\') { return .Err(unexpected(s, key)) }
+        if (*(text + colon) != ':') { return .Err(unexpected(s, colon)) }
+        const end = quoteBefore(text, colon)
+        if (first == '"') { *out = { stringAt(place + key), end - key - 1 } }
+        else if (!readEscaped(s, place, key, end, out)) { return .Err(.InvalidString) }
+      }
+      out = out + 1
+      at = at + 2
+    }
+    count++
+    const start = @cast<u64>(*at)
+    const next = @cast<u64>(*(at + 1))
+    at = at + 1
+    const first = *(text + start)
+    if (first == '"') {
+      *out = { stringAt(place + start), quoteBefore(text, next) - start - 1 }
+    } else if ((first | 0x20) == '{') {
+      const kind = first == '{' ? JsonKind.Object : JsonKind.Array
+      if (depth >= MAX_DEPTH) { return .Err(.UnexpectedToken) }
+      // `]` is two after `[`, as `}` is after `{`.
+      if (*(text + next) != first + 2) {
+        *out = { @cast<u64>(kind) | (count << 8), open }
+        open = @cast<u64>(out - base)
+        out = out + 1
+        depth++
+        count = 0
+        closer = first + 2
+        continue
+      }
+      *out = { @cast<u64>(kind), @cast<u64>(out - base) + 1 }
+      at = at + 1
+    } else if (first <= '9') {
+      if (!readNumber(text, place, start, next, out)) {
+        return .Err(first == '-' || first >= '0' ? .InvalidNumber : unexpected(s, start))
+      }
+    } else if (first == '\\') {
+      if (!readEscaped(s, place, start, quoteBefore(text, next), out)) { return .Err(.InvalidString) }
+    } else {
+      const word = load32(text + start)
+      var length: u64 = 4
+      var kind = JsonKind.Bool
+      var value: u64 = 1
+      if (word == 0x736C6166 && *(text + start + 4) == 'e') {
+        length = 5
+        value = 0
+      } else if (word == 0x6C6C756E) {
+        kind = .Null
+        value = 0
+      } else if (word != 0x65757274) {
+        return .Err(first == 't' || first == 'f' ? .InvalidBool : unexpected(s, start))
+      }
+      if (start + length != next && !isSpace(*(text + start + length))) { return .Err(.UnexpectedToken) }
+      *out = { @cast<u64>(kind) | (length << 8) | ((place + start) << 24), value }
+    }
+    out = out + 1
+    if (closer == 0) { break }
+    while (true) {
+      const mark = *(text + *at)
+      at = at + 1
+      if (mark == ',') { break }
+      if (mark != closer) {
+        // After the last token of the window comes one for a zero.
+        if (at <= last + 4) { return .Err(unexpected(s, @cast<u64>(*(at - 1)))) }
+        const n = @cast<usize>(out - base)
+        setLength(nodes, n)
+        const used = s.count
+        match refill(s, used, nodes) { .Some(e) => { return .Err(e) }, .None => {} }
+        base = firstOf(nodes)
+        out = base + n
+        at = s.tokens
+        last = at + s.count - 4
+        continue
+      }
+      const node = &mut *(base + @cast<usize>(open))
+      const around = node.about
+      node.about = (around & 0x0F) | (count << 8)
+      open = node.value
+      node.value = @cast<u64>(out - base)
+      count = around >> 8
+      depth--
+      if (depth == outer) {
+        closer = 0
+        break
+      }
+      closer = ((*(base + @cast<usize>(open))).about & 0x0F) == @cast<u64>(JsonKind.Object) ? '}' : ']'
+    }
+    if (closer == 0) { break }
+  }
+  setLength(nodes, @cast<usize>(out - base))
+  if (at >= last + 4) {
+    const used = s.count
+    match refill(s, used, nodes) { .Some(e) => { return .Err(e) }, .None => {} }
+    at = s.tokens
+  }
+  if (@cast<usize>(*at) != s.len) { return .Err(.UnexpectedToken) }
+  return .Ok(true)
+}
+
+unsafe fn buildBaseline(s: &mut Scan, nodes: &mut Vec<Node>, place: u64, outer: usize) -> Result<bool, JsonError> { return buildWith(s, nodes, place, outer) }
+
+static if (Build.cfg("simdBits") && Target.arch == TargetArch.X86_64) {
+  [[gnu::target("arch=x86-64-v3")]]
+  unsafe fn buildV3(s: &mut Scan, nodes: &mut Vec<Node>, place: u64, outer: usize) -> Result<bool, JsonError> { return buildWith(s, nodes, place, outer) }
+
+  /// Adds the nodes of the one value in the text that `s` scans, which is at `place` in the text of the document
+  /// and inside `outer` arrays.
+  pub unsafe fn build(s: &mut Scan, nodes: &mut Vec<Node>, place: u64, outer: usize) -> Result<bool, JsonError> {
+    return level() >= 3 ? buildV3(s, nodes, place, outer) : buildBaseline(s, nodes, place, outer)
+  }
+} else {
+  /// Adds the nodes of the one value in the text that `s` scans, which is at `place` in the text of the document
+  /// and inside `outer` arrays.
+  pub unsafe fn build(s: &mut Scan, nodes: &mut Vec<Node>, place: u64, outer: usize) -> Result<bool, JsonError> { return buildBaseline(s, nodes, place, outer) }
+}

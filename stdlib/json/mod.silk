@@ -1,14 +1,23 @@
 // Arena-backed dynamic RFC 8259 JSON DOM and streaming writer re-exports (`std.json`).
+//
+// `std.json.scan` finds the tokens of a text and `std.json.tree` makes nodes of them. A document keeps its own
+// copy of the text. Strings are decoded in their place there, and numbers keep their spelling.
 import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 pub import std.schema.json_text { JsonBufWriter, JsonError }
 import std.schema.json_text as sjson
 pub import std.json.number { Number }
+import std.json.scan { Escapes, PADDING, SLACK, Scan, escape, escapesFor, roomFor }
+pub import std.json.tree { JsonKind }
+import std.json.tree { ESCAPED, LONG, MAX_DEPTH, Node, after, build, kindOf, startOf }
+import std.num { f64FromBits, f64IsFinite, f64ToBits }
+test import std.testing { expectErr, expectOk, expectStrEqual, testAlloc }
 
 pub const JSON_NONE: u32 = 0xFFFFFFFF
-const MAX_PARSE_DEPTH: u32 = 128
 
+/// A value of a document, or a key of an object, which is a string of its own.
 pub struct JsonId {
   pub idx: u32,
 }
@@ -32,317 +41,89 @@ impl JsonId {
   }
 }
 
-pub enum JsonKind : u8 {
-  Null,
-  Bool,
-  Int,
-  Float,
-  Str,
-  Array,
-  Object,
-}
-
-pub struct JsonNode {
-  pub kind: JsonKind,
-  pub boolVal: bool,
-  pub intVal: i64,
-  pub floatVal: f64,
-  pub strStart: usize,
-  pub strLen: usize,
-  pub firstChild: u32,
-  pub childCount: u32,
-  pub keyStart: usize,
-  pub keyLen: usize,
-  pub nextSibling: u32,
-}
-
 pub struct JsonEntry<'a> {
   pub key: str<'a>,
   pub val: JsonId,
 }
 
 pub owned struct JsonDoc {
-  _nodes: Vec<JsonNode>,
-  _strings: ByteBuf,
-  _root: JsonId,
+  _nodes: Vec<Node>,
+  _text: ByteBuf,
 }
 
-fn makeNode(kind: JsonKind) -> JsonNode {
-  var n: JsonNode = {
-    .kind = kind,
-    .boolVal = false,
-    .intVal = 0,
-    .floatVal = 0.0,
-    .strStart = 0,
-    .strLen = 0,
-    .firstChild = JSON_NONE,
-    .childCount = 0,
-    .keyStart = 0,
-    .keyLen = 0,
-    .nextSibling = JSON_NONE,
-  }
-  return n
-}
-
-fn jsonStrEq(a: str, b: str) -> bool {
-  if (a.len != b.len) {
-    return false
-  }
-  var i: usize = 0
-  while (i < a.len) {
-    if (a[i] != b[i]) {
-      return false
-    }
-    i = i + 1
-  }
-  return true
-}
-
-fn sliceStrFrom(buf: &ByteBuf, start: usize, len: usize) -> str {
-  if (len == 0) {
-    return ""
-  }
-  var all = buf.asStr()
-  if (start > all.len || len > all.len - start) {
-    return ""
-  }
-  return all[start..start + len]
-}
-
-fn f64ToBits(v: f64) -> u64 {
-  var bits: u64 = 0
+// The `length` bytes of the text from `start` on, which a node has told.
+[[gnu::always_inline]]
+inline fn sliceOf(text: &ByteBuf, start: usize, length: usize) -> str {
   unsafe {
-    _ = @memcpy(@cast<*void>(&mut bits), @cast<*const void>(&v), Type.sizeOf<u64>())
+    var all: str = { .ptr = text.asBytes().ptr + start, .len = length }
+    return all
   }
-  return bits
 }
 
-fn f64IsFinite(v: f64) -> bool {
-  var bits = f64ToBits(v)
-  var exp = (bits >> 52) & 0x7FFu64
-  return exp != 0x7FFu64
+fn isEqual(a: str, b: str) -> bool {
+  if (a.len != b.len) { return false }
+  if (a.len == 0) { return true }
+  return unsafe {
+    @memcmp(@cast<*const void>(a.ptr), @cast<*const void>(b.ptr), a.len) == 0
+  }
 }
 
-fn allocNode(nodes: &mut Vec<JsonNode>, node: JsonNode) -> Result<u32, JsonError> {
-  if (nodes.len() >= 0xFFFFFFFEusize) {
-    return .Err(.BufferTooSmall)
-  }
-  var idx = @cast<u32>(nodes.len())
-  match nodes.push(node) {
-    .Ok(_) => {},
-    .Err(_) => { return .Err(.BufferTooSmall) },
-  }
-  return .Ok(idx)
+// How long the spelling of a scalar is.
+fn spellingOf(doc: &JsonDoc, node: &Node) -> usize {
+  if (kindOf(node) == .Str) { return @cast<usize>(node.value) + 2 }
+  const length = (node.about >> 8) & LONG
+  if (length < LONG) { return @cast<usize>(length) }
+  const start = startOf(node)
+  const rest = sliceOf(&doc._text, start, doc._text.len() - start)
+  return match Number.scan(rest) { .Ok(number) => number.source().len, .Err(_) => 0 }
 }
 
-fn parseNumberNode<'a>(p: &mut sjson.JsonParser<'a>, strings: &mut ByteBuf) -> Result<JsonNode, JsonError> {
-  var n = match Number.scan(p.input[p.pos..]) {
-    .Ok(v) => v, .Err(_) => { return .Err(.InvalidNumber) },
+// Reads `input` as one value inside `outer` arrays and adds its nodes. `text` has room for a copy of it.
+fn read(input: str, text: &mut ByteBuf, nodes: &mut Vec<Node>, room: &mut Vec<u64>, outer: usize) -> Result<bool, JsonError> {
+  // Tokens have 32 bits, and nodes 40 for their place.
+  if (@cast<u64>(input.len) >= (1u64 << 32) - 256 || @cast<u64>(text.len()) >= (1u64 << 40) - (1u64 << 33)) { return .Err(.BufferTooSmall) }
+  // Blocks of 64 bytes that are not in one line of the cache each take longer to read and write.
+  const isLong = input.len >= 1024
+  const skip: usize = isLong ? unsafe { @cast<usize>(input.ptr) } % 64 : 0
+  match text.reserve(input.len + PADDING + 192) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
+  // A read of 32 bytes before the end of a string can start before it.
+  if (text.len() == 0) {
+    match text.pushRepeated(0, 64) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
   }
-  var spelling = n.source()
-  p.pos += spelling.len
-  var node = makeNode(JsonKind.Float)
-  node.strStart = strings.len()
-  node.strLen = spelling.len
-  match strings.pushStr(spelling) {
-    .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) },
+  if (isLong) {
+    const past = unsafe { @cast<usize>(text.asBytes().ptr) + text.len() } % 64
+    match text.pushRepeated(0, (64 - past) % 64) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
   }
-  if (n.plainInteger()) {
-    match n.asI64() {
-      .Some(v) => {
-        node.kind = JsonKind.Int
-        node.intVal = v
-        return .Ok(node)
-      },
-      .None => {},
+  const base = text.len()
+  unsafe {
+    match text.extendUninitialized(skip + input.len + PADDING) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
+    const words = room.asMutSlice().ptr
+    var scan: Scan = {
+      .input = input.ptr - skip, .len = skip + input.len, .skip = skip, .text = text.asMutBytes().ptr + base,
+      .at = 0, .tokens = @cast<*u32>(words + 4 * escapesFor(input.len)), .count = 0, .escapes = @cast<*Escapes>(words),
+      .inString = 0, .backslashes = 0, .run = 0,
+      .follow = 0, .bounds = 0, .bad = 0,
     }
+    return build(&mut scan, nodes, @cast<u64>(base), outer)
   }
-  node.floatVal = n.approximate()
-  return .Ok(node)
 }
 
-fn parseValue<'a>(
-  p: &mut sjson.JsonParser<'a>,
-  nodes: &mut Vec<JsonNode>,
-  strings: &mut ByteBuf,
-  depth: u32,
-) -> Result<u32, JsonError> {
-  if (depth > MAX_PARSE_DEPTH) {
-    return .Err(.UnexpectedToken)
-  }
-  sjson.skipWs(p)
-  if (p.pos >= p.input.len) {
-    return .Err(.UnexpectedEof)
-  }
-  var c = p.input[p.pos]
+fn quote(text: &mut ByteBuf, value: str) -> Result<bool, AllocError> {
+  try text.push('"')
+  try text.pushStr(value)
+  try text.push('"')
+  return text.pushRepeated(0, PADDING)
+}
 
-  if (c == 'n') {
-    if (!sjson.matchLiteral(p, "null")) {
-      return .Err(.UnexpectedToken)
-    }
-    return allocNode(nodes, makeNode(JsonKind.Null))
+// What scans of texts of up to `longest` bytes write to.
+fn scanRoom(a: AllocRef, longest: usize) -> Result<Vec<u64>, JsonError> {
+  var words = Vec<u64>.new(a)
+  const count = roomFor(longest)
+  match words.reserveExact(count) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
+  unsafe {
+    match words.extendUninitialized(count) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
   }
-
-  if (c == 't') {
-    if (!sjson.matchLiteral(p, "true")) {
-      return .Err(.InvalidBool)
-    }
-    var n = makeNode(JsonKind.Bool)
-    n.boolVal = true
-    return allocNode(nodes, n)
-  }
-
-  if (c == 'f') {
-    if (!sjson.matchLiteral(p, "false")) {
-      return .Err(.InvalidBool)
-    }
-    var n = makeNode(JsonKind.Bool)
-    n.boolVal = false
-    return allocNode(nodes, n)
-  }
-
-  if (c == '"') {
-    var strStart = strings.len()
-    try sjson.parseJsonStringToBuf(p, strings)
-    var strLen = strings.len() - strStart
-    var n = makeNode(JsonKind.Str)
-    n.strStart = strStart
-    n.strLen = strLen
-    return allocNode(nodes, n)
-  }
-
-  if (c == '-' || (c >= '0' && c <= '9')) {
-    var n = try parseNumberNode(p, strings)
-    return allocNode(nodes, n)
-  }
-
-  if (c == '[') {
-    if (depth >= MAX_PARSE_DEPTH) {
-      return .Err(.UnexpectedToken)
-    }
-    p.pos = p.pos + 1
-    var arrIdx = try allocNode(nodes, makeNode(JsonKind.Array))
-    sjson.skipWs(p)
-    if (p.pos >= p.input.len) {
-      return .Err(.UnexpectedEof)
-    }
-    if (p.input[p.pos] == ']') {
-      p.pos = p.pos + 1
-      return .Ok(arrIdx)
-    }
-    var firstChild: u32 = JSON_NONE
-    var lastChild: u32 = JSON_NONE
-    var childCount: u32 = 0
-    while (true) {
-      var childIdx = try parseValue(p, nodes, strings, depth + 1)
-      if (firstChild == JSON_NONE) {
-        firstChild = childIdx
-      } else {
-        match nodes.getMut(@cast<usize>(lastChild)) {
-          .Some(prev) => { prev.nextSibling = childIdx },
-          .None => {},
-        }
-      }
-      lastChild = childIdx
-      childCount = childCount + 1
-      sjson.skipWs(p)
-      if (p.pos >= p.input.len) {
-        return .Err(.UnexpectedEof)
-      }
-      var sep = p.input[p.pos]
-      if (sep == ',') {
-        p.pos = p.pos + 1
-        continue
-      }
-      if (sep == ']') {
-        p.pos = p.pos + 1
-        break
-      }
-      return .Err(.UnexpectedToken)
-    }
-    match nodes.getMut(@cast<usize>(arrIdx)) {
-      .Some(arrNode) => {
-        arrNode.firstChild = firstChild
-        arrNode.childCount = childCount
-      },
-      .None => {},
-    }
-    return .Ok(arrIdx)
-  }
-
-  if (c == '{') {
-    if (depth >= MAX_PARSE_DEPTH) {
-      return .Err(.UnexpectedToken)
-    }
-    p.pos = p.pos + 1
-    var objIdx = try allocNode(nodes, makeNode(JsonKind.Object))
-    sjson.skipWs(p)
-    if (p.pos >= p.input.len) {
-      return .Err(.UnexpectedEof)
-    }
-    if (p.input[p.pos] == '}') {
-      p.pos = p.pos + 1
-      return .Ok(objIdx)
-    }
-    var firstChild: u32 = JSON_NONE
-    var lastChild: u32 = JSON_NONE
-    var childCount: u32 = 0
-    while (true) {
-      sjson.skipWs(p)
-      if (p.pos >= p.input.len) {
-        return .Err(.UnexpectedEof)
-      }
-      if (p.input[p.pos] != '"') {
-        return .Err(.UnexpectedToken)
-      }
-      var keyStart = strings.len()
-      try sjson.parseJsonStringToBuf(p, strings)
-      var keyLen = strings.len() - keyStart
-      try sjson.expectByte(p, ':')
-      var childIdx = try parseValue(p, nodes, strings, depth + 1)
-      match nodes.getMut(@cast<usize>(childIdx)) {
-        .Some(childNode) => {
-          childNode.keyStart = keyStart
-          childNode.keyLen = keyLen
-        },
-        .None => {},
-      }
-      if (firstChild == JSON_NONE) {
-        firstChild = childIdx
-      } else {
-        match nodes.getMut(@cast<usize>(lastChild)) {
-          .Some(prev) => { prev.nextSibling = childIdx },
-          .None => {},
-        }
-      }
-      lastChild = childIdx
-      childCount = childCount + 1
-      sjson.skipWs(p)
-      if (p.pos >= p.input.len) {
-        return .Err(.UnexpectedEof)
-      }
-      var sep = p.input[p.pos]
-      if (sep == ',') {
-        p.pos = p.pos + 1
-        continue
-      }
-      if (sep == '}') {
-        p.pos = p.pos + 1
-        break
-      }
-      return .Err(.UnexpectedToken)
-    }
-    match nodes.getMut(@cast<usize>(objIdx)) {
-      .Some(objNode) => {
-        objNode.firstChild = firstChild
-        objNode.childCount = childCount
-      },
-      .None => {},
-    }
-    return .Ok(objIdx)
-  }
-
-  return .Err(.UnexpectedToken)
+  return .Ok(words)
 }
 
 /// Append a JSON number with up to 16 significant digits. Non-finite values
@@ -539,101 +320,167 @@ pub fn writeJsonFloat<'a>(w: &mut JsonBufWriter<'a>, raw: f64) -> Result<bool, J
   return w.u64Val(@cast<u64>(exp10))
 }
 
-fn stringifyNode<'a>(
-  doc: &JsonDoc,
-  id: JsonId,
-  w: &mut JsonBufWriter<'a>,
-  depth: u32,
-) -> Result<bool, JsonError> {
-  if (depth > MAX_PARSE_DEPTH) {
-    return .Err(.UnexpectedToken)
-  }
-  var n = match doc._nodes.get(@cast<usize>(id.idx)) {
-    .Some(ptr) => ptr,
-    .None => { return .Err(.TypeMismatch) },
-  }
-  if (n.kind == JsonKind.Null) {
-    return w.nullVal()
-  }
-  if (n.kind == JsonKind.Bool) {
-    return w.boolVal(n.boolVal)
-  }
-  if (n.kind == JsonKind.Int || n.kind == JsonKind.Float) {
-    return sjson.bufWriteStr(w, sliceStrFrom(&doc._strings, n.strStart, n.strLen))
-  }
-  if (n.kind == JsonKind.Str) {
-    return sjson.bufWriteEscapedStr(w, sliceStrFrom(&doc._strings, n.strStart, n.strLen))
-  }
-  if (n.kind == JsonKind.Array) {
-    try w.beginArr()
-    var cur = n.firstChild
-    var first = true
-    while (cur != JSON_NONE) {
-      if (!first) {
-        try w.comma()
+[[gnu::always_inline]]
+inline unsafe fn copy32(to: *u8, from: *const u8) { _ = @memcpy(@cast<*void>(to), @cast<*const void>(from), 32) }
+
+// The memory of a buffer that is written directly. There are `SLACK` bytes behind `limit`.
+struct Room { start: *u8, limit: *u8 }
+
+// Makes room for `more` bytes after the first `used`.
+[[gnu::noinline]]
+unsafe fn grow(out: &mut ByteBuf, used: usize, more: usize) -> Result<Room, JsonError> {
+  out.truncate(used)
+  match out.reserve(more + SLACK) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
+  const size = out.cap()
+  match out.extendUninitialized(size - used) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
+  const start = out.asMutBytes().ptr
+  return .Ok({ start, start + size - SLACK })
+}
+
+// Writes the value `id`. The text of a string without escapes is what the text has, with its quotes, and so
+// is that of a number.
+fn write(doc: &JsonDoc, id: usize, out: &mut ByteBuf) -> Result<bool, JsonError> {
+  const nodes = doc._nodes.asSlice()
+  if (id >= nodes.len) { return .Err(.TypeMismatch) }
+  const text = doc._text.asBytes().ptr
+  const before = out.len()
+  var ends: [MAX_DEPTH]u64 = {}
+  var closers: [MAX_DEPTH]u8 = {}
+  var depth: usize = 0
+  var end: u64 = 0
+  var closer: u8 = 0
+  var isKey = false
+  var at = @cast<u64>(id)
+  unsafe {
+    // The document takes no more than its text did, unless a string has bytes to escape.
+    var room = try grow(out, before, id == 0 ? doc._text.len() : 256)
+    var to = room.start + before
+    while (true) {
+      const node = &*(nodes.ptr + at)
+      const about = node.about
+      if ((about & 0xFF) < @cast<u64>(JsonKind.Array)) {
+        const from = text + @cast<usize>(about >> 24)
+        var length = @cast<usize>((about & 0xFF) == @cast<u64>(JsonKind.Str) ? node.value + 2 : (about >> 8) & LONG)
+        if (length <= 32 && to <= room.limit) {
+          copy32(to, from)
+        } else {
+          if (length == @cast<usize>(LONG)) { length = spellingOf(doc, node) }
+          if (to > room.limit || length > @cast<usize>(room.limit - to)) {
+            const used = @cast<usize>(to - room.start)
+            room = try grow(out, used, length)
+            to = room.start + used
+          }
+          for (var i: usize = 0; i < length; i += 32) { copy32(to + i, from + i) }
+        }
+        to = to + length
+        at++
+      } else if ((about & 0xFF) >= ESCAPED) {
+        var from: *const u8 = text + startOf(node) + 1
+        const last = from + @cast<usize>(node.value)
+        *to = '"'
+        to = to + 1
+        while (true) {
+          if (to > room.limit) {
+            const used = @cast<usize>(to - room.start)
+            room = try grow(out, used, @cast<usize>(last - from) + 64)
+            to = room.start + used
+          }
+          const done = escape(to, room.limit, from, last)
+          to = done.to
+          from = done.from
+          if (from == last) { break }
+        }
+        *to = '"'
+        to = to + 1
+        at++
+      } else {
+        if (to > room.limit) {
+          const used = @cast<usize>(to - room.start)
+          room = try grow(out, used, 64)
+          to = room.start + used
+        }
+        const isObject = (about & 0xFF) == @cast<u64>(JsonKind.Object)
+        *to = isObject ? '{' : '['
+        to = to + 1
+        at++
+        if (node.value != at) {
+          ends[depth] = end
+          closers[depth] = closer
+          depth++
+          end = node.value
+          closer = isObject ? '}' : ']'
+          isKey = isObject
+          continue
+        }
+        *to = isObject ? '}' : ']'
+        to = to + 1
       }
-      first = false
-      var childId: JsonId = { .idx = cur }
-      try stringifyNode(doc, childId, w, depth + 1)
-      cur = match doc._nodes.get(@cast<usize>(cur)) {
-        .Some(cn) => cn.nextSibling,
-        .None => JSON_NONE,
+      if (isKey) {
+        *to = ':'
+        to = to + 1
+        isKey = false
+        continue
       }
+      while (depth != 0 && at == end) {
+        *to = closer
+        to = to + 1
+        depth--
+        end = ends[depth]
+        closer = closers[depth]
+        if (to > room.limit) {
+          const used = @cast<usize>(to - room.start)
+          room = try grow(out, used, 64)
+          to = room.start + used
+        }
+      }
+      if (depth == 0) { break }
+      *to = ','
+      to = to + 1
+      isKey = closer == '}'
     }
-    return w.endArr()
+    out.truncate(@cast<usize>(to - room.start))
   }
-  if (n.kind == JsonKind.Object) {
-    try w.beginObj()
-    var cur = n.firstChild
-    var first = true
-    while (cur != JSON_NONE) {
-      var cn = match doc._nodes.get(@cast<usize>(cur)) {
-        .Some(ptr) => ptr,
-        .None => { break },
-      }
-      if (!first) {
-        try w.comma()
-      }
-      first = false
-      try sjson.bufWriteEscapedStr(w, sliceStrFrom(&doc._strings, cn.keyStart, cn.keyLen))
-      try sjson.bufWriteByte(w, ':')
-      var childId: JsonId = { .idx = cur }
-      try stringifyNode(doc, childId, w, depth + 1)
-      cur = cn.nextSibling
-    }
-    return w.endObj()
-  }
-  return .Err(.TypeMismatch)
+  return .Ok(true)
 }
 
 /// Iterate array elements or object entries in source order without repeated sibling scans.
 pub struct JsonEntries<'a> {
   doc: &'a JsonDoc,
-  nextId: u32,
+  next: u64,
+  end: u64,
+  isObject: bool,
 }
 
 impl<'a> JsonEntries<'a> {
-  pub fn next(self: &mut Self) -> Option<JsonEntry<'a>> {
-    var n = match self.doc._nodes.get(@cast<usize>(self.nextId)) {
-      .Some(child) => child,
-      .None => { return .None },
+  [[gnu::always_inline]]
+  pub inline fn next(self: &mut Self) -> Option<JsonEntry<'a>> {
+    if (self.next == self.end) { return .None }
+    const nodes = self.doc._nodes.asSlice()
+    var entry: JsonEntry<'a> = { .key = "", .val = { .idx = @cast<u32>(self.next) } }
+    if (self.isObject) {
+      const key = &nodes[self.next]
+      entry.key = sliceOf(&self.doc._text, startOf(key) + 1, @cast<usize>(key.value))
+      entry.val.idx++
     }
-    var id: JsonId = { .idx = self.nextId }
-    self.nextId = n.nextSibling
-    var entry: JsonEntry = {
-      .key = sliceStrFrom(&self.doc._strings, n.keyStart, n.keyLen),
-      .val = id,
-    }
+    self.next = after(&nodes[entry.val.idx], @cast<u64>(entry.val.idx))
     return .Some(entry)
   }
 }
 
 impl JsonDoc {
   /// Object keys borrow this document. Array entries have empty keys. Scalars return no entries.
-  pub fn entries<'a>(self: &'a Self, id: JsonId) -> JsonEntries<'a> {
-    var cursor: JsonEntries<'a> = { .doc = self, .nextId = JSON_NONE }
-    match self.node(id) {
-      .Some(n) => { if (n.kind == .Object || n.kind == .Array) cursor.nextId = n.firstChild },
+  [[gnu::always_inline]]
+  pub inline fn entries<'a>(self: &'a Self, id: JsonId) -> JsonEntries<'a> {
+    var cursor: JsonEntries<'a> = { .doc = self, .next = 0, .end = 0, .isObject = false }
+    match self._nodes.get(@cast<usize>(id.idx)) {
+      .Some(n) => {
+        const kind = kindOf(n)
+        if (kind == .Object || kind == .Array) {
+          cursor.next = @cast<u64>(id.idx) + 1
+          cursor.end = n.value
+          cursor.isObject = kind == .Object
+        }
+      },
       .None => {},
     }
     return cursor
@@ -641,175 +488,141 @@ impl JsonDoc {
 
   /// Create a scalar document from decoded string bytes (without JSON quoting).
   pub fn fromString(a: AllocRef, value: str) -> Result<Self, JsonError> {
-    var nodes = Vec<JsonNode>.new(a)
-    var strings = match ByteBuf.fromStr(a, value) {
-      .Ok(v) => v, .Err(_) => { return .Err(.BufferTooSmall) },
+    var nodes = Vec<Node>.new(a)
+    var text = match ByteBuf.withCapacity(a, value.len + 2 + PADDING) { .Ok(v) => v, .Err(_) => { return .Err(.BufferTooSmall) } }
+    var special: u64 = 0
+    for (var i: usize = 0; i < value.len; i++) {
+      if (value[i] < 0x20 || value[i] == '"' || value[i] == '\\') { special = ESCAPED }
     }
-    var node = makeNode(.Str)
-    node.strLen = value.len
-    var rootId: JsonId = { .idx = try allocNode(&mut nodes, node) }
-    var doc: Self = { nodes, strings, rootId }
+    var node: Node = { @cast<u64>(JsonKind.Str) | special, @cast<u64>(value.len) }
+    match quote(&mut text, value) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
+    match nodes.push(node) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
+    var doc: Self = { nodes, text }
     return .Ok(doc)
   }
 
+  /// Read one JSON text. Strings and keys must be valid UTF-8.
   pub fn parse(a: AllocRef, input: str) -> Result<Self, JsonError> {
-    var nodes = Vec<JsonNode>.new(a)
-    var strings = ByteBuf.new(a)
-    var p: sjson.JsonParser = { .input = input, .pos = 0, .scratch = {}, .scratchLen = 0 }
-    var rootIdx = try parseValue(&mut p, &mut nodes, &mut strings, 0)
-    sjson.skipWs(&mut p)
-    if (p.pos != p.input.len) {
-      return .Err(.UnexpectedToken)
-    }
-    var rootId: JsonId = { .idx = rootIdx }
-    var doc: JsonDoc = {
-      ._nodes = nodes,
-      ._strings = strings,
-      ._root = rootId,
-    }
+    var nodes = Vec<Node>.new(a)
+    var text = ByteBuf.new(a)
+    var words = try scanRoom(a, input.len)
+    try read(input, &mut text, &mut nodes, &mut words, 0)
+    var doc: Self = { nodes, text }
     return .Ok(doc)
   }
 
   /// Parse a batch as array elements. Each source must be a complete
   /// document, and cannot close containers belonging to another source.
   pub fn parseMany(a: AllocRef, sources: &[str]) -> Result<Self, JsonError> {
-    var nodes = Vec<JsonNode>.new(a)
-    var strings = ByteBuf.new(a)
-    var rootId: JsonId = { .idx = try allocNode(&mut nodes, makeNode(.Array)) }
-    var last = JSON_NONE
-    for (var i: usize = 0; i < sources.len; i++) {
-      var p: sjson.JsonParser = { .input = sources[i], .pos = 0, .scratch = {}, .scratchLen = 0 }
-      var child = try parseValue(&mut p, &mut nodes, &mut strings, 1)
-      sjson.skipWs(&mut p)
-      if (p.pos != p.input.len) return .Err(.UnexpectedToken)
-      if (i == 0) nodes.asMutSlice()[rootId.idx].firstChild = child
-      else nodes.asMutSlice()[last].nextSibling = child
-      last = child
-    }
-    nodes.asMutSlice()[rootId.idx].childCount = @cast<u32>(sources.len)
-    var doc: JsonDoc = { nodes, strings, rootId }
+    var nodes = Vec<Node>.new(a)
+    var text = ByteBuf.new(a)
+    var longest: usize = 0
+    for (var i: usize = 0; i < sources.len; i++) { if (sources[i].len > longest) { longest = sources[i].len } }
+    var words = try scanRoom(a, longest)
+    var root: Node = { @cast<u64>(JsonKind.Array) | (@cast<u64>(sources.len) << 8), 0 }
+    match nodes.push(root) { .Ok(_) => {}, .Err(_) => { return .Err(.BufferTooSmall) } }
+    for (var i: usize = 0; i < sources.len; i++) { try read(sources[i], &mut text, &mut nodes, &mut words, 1) }
+    const end = @cast<u64>(nodes.len())
+    nodes.asMutSlice()[0].value = end
+    var doc: Self = { nodes, text }
     return .Ok(doc)
   }
 
-  pub fn root(self: &Self) -> JsonId {
-    return self._root
+  [[gnu::always_inline]]
+  pub inline fn root(self: &Self) -> JsonId {
+    return { .idx = 0 }
   }
 
+  /// How many values and keys there are. Each `idx` below this is one, a key right before its value.
   pub fn nodeCount(self: &Self) -> usize {
     return self._nodes.len()
   }
 
-  pub fn node(self: &Self, id: JsonId) -> Option<&JsonNode> {
-    return self._nodes.get(@cast<usize>(id.idx))
-  }
-
-  pub fn kind(self: &Self, id: JsonId) -> JsonKind {
+  [[gnu::always_inline]]
+  pub inline fn kind(self: &Self, id: JsonId) -> JsonKind {
     return match self._nodes.get(@cast<usize>(id.idx)) {
-      .Some(n) => n.kind,
+      .Some(n) => kindOf(n),
       .None => JsonKind.Null,
     }
   }
 
-  pub fn isNull(self: &Self, id: JsonId) -> bool {
+  [[gnu::always_inline]]
+  pub inline fn isNull(self: &Self, id: JsonId) -> bool {
     return match self._nodes.get(@cast<usize>(id.idx)) {
-      .Some(n) => n.kind == JsonKind.Null,
+      .Some(n) => kindOf(n) == .Null,
       .None => false,
     }
   }
 
-  pub fn asBool(self: &Self, id: JsonId) -> Option<bool> {
-    var n = match self._nodes.get(@cast<usize>(id.idx)) {
-      .Some(ptr) => ptr,
-      .None => { return .None },
+  [[gnu::always_inline]]
+  pub inline fn asBool(self: &Self, id: JsonId) -> Option<bool> {
+    return match self._nodes.get(@cast<usize>(id.idx)) {
+      .Some(n) => kindOf(n) == .Bool ? .Some(n.value != 0) : .None,
+      .None => .None,
     }
-    if (n.kind != JsonKind.Bool) {
-      return .None
-    }
-    return .Some(n.boolVal)
   }
 
   /// Borrow the original decimal representation. Its lifetime is this document.
   pub fn asNumber(self: &Self, id: JsonId) -> Option<Number> {
-    var n = match self.node(id) { .Some(v) => v, .None => { return .None }, }
-    if (n.kind != JsonKind.Int && n.kind != JsonKind.Float) return .None
-    return match Number.parse(sliceStrFrom(&self._strings, n.strStart, n.strLen)) {
+    var n = match self._nodes.get(@cast<usize>(id.idx)) { .Some(v) => v, .None => { return .None } }
+    const kind = kindOf(n)
+    if (kind != .Int && kind != .Float) { return .None }
+    return match Number.parse(sliceOf(&self._text, startOf(n), spellingOf(self, n))) {
       .Ok(v) => .Some(v), .Err(_) => .None,
     }
   }
 
-  pub fn asI64(self: &Self, id: JsonId) -> Option<i64> {
-    var n = match self._nodes.get(@cast<usize>(id.idx)) {
-      .Some(ptr) => ptr,
-      .None => { return .None },
+  [[gnu::always_inline]]
+  pub inline fn asI64(self: &Self, id: JsonId) -> Option<i64> {
+    return match self._nodes.get(@cast<usize>(id.idx)) {
+      .Some(n) => kindOf(n) == .Int ? .Some(@cast<i64>(n.value)) : .None,
+      .None => .None,
     }
-    if (n.kind != JsonKind.Int) {
-      return .None
-    }
-    return .Some(n.intVal)
   }
 
   pub fn asU64(self: &Self, id: JsonId) -> Option<u64> {
-    var n = match self._nodes.get(@cast<usize>(id.idx)) {
-      .Some(ptr) => ptr,
-      .None => { return .None },
-    }
-    if (n.kind == JsonKind.Float) {
-      var value = match self.asNumber(id) { .Some(v) => v, .None => { return .None }, }
-      if (!value.plainInteger()) return .None
-      return value.asU64()
-    }
-    if (n.kind != JsonKind.Int || n.intVal < 0) {
-      return .None
-    }
-    return .Some(@cast<u64>(n.intVal))
+    var n = match self._nodes.get(@cast<usize>(id.idx)) { .Some(v) => v, .None => { return .None } }
+    const kind = kindOf(n)
+    if (kind == .Int) { return @cast<i64>(n.value) < 0 ? .None : .Some(n.value) }
+    if (kind != .Float) { return .None }
+    var number = match self.asNumber(id) { .Some(v) => v, .None => { return .None } }
+    if (!number.plainInteger()) { return .None }
+    return number.asU64()
   }
 
-  pub fn asF64(self: &Self, id: JsonId) -> Option<f64> {
-    var n = match self._nodes.get(@cast<usize>(id.idx)) {
-      .Some(ptr) => ptr,
-      .None => { return .None },
+  /// The nearest `f64`, or none for a number beyond the range of the type.
+  [[gnu::always_inline]]
+  pub inline fn asF64(self: &Self, id: JsonId) -> Option<f64> {
+    var n = match self._nodes.get(@cast<usize>(id.idx)) { .Some(v) => v, .None => { return .None } }
+    const kind = kindOf(n)
+    if (kind == .Float) {
+      const value = f64FromBits(n.value)
+      return f64IsFinite(value) ? .Some(value) : .None
     }
-    if (n.kind == JsonKind.Float) {
-      if (!f64IsFinite(n.floatVal)) return .None
-      return .Some(n.floatVal)
-    }
-    if (n.kind == JsonKind.Int) {
-      return .Some(@cast<f64>(n.intVal))
-    }
-    return .None
+    return kind == .Int ? .Some(@cast<f64>(@cast<i64>(n.value))) : .None
   }
 
-  pub fn asStr(self: &Self, id: JsonId) -> Option<str> {
-    var n = match self._nodes.get(@cast<usize>(id.idx)) {
-      .Some(ptr) => ptr,
-      .None => { return .None },
+  [[gnu::always_inline]]
+  pub inline fn asStr(self: &Self, id: JsonId) -> Option<str> {
+    return match self._nodes.get(@cast<usize>(id.idx)) {
+      .Some(n) => kindOf(n) == .Str ? .Some(sliceOf(&self._text, startOf(n) + 1, @cast<usize>(n.value))) : .None,
+      .None => .None,
     }
-    if (n.kind != JsonKind.Str) {
-      return .None
-    }
-    return .Some(sliceStrFrom(&self._strings, n.strStart, n.strLen))
   }
 
+  /// The value of `key`, or of the last one of several.
   pub fn get(self: &Self, objId: JsonId, key: str) -> Option<JsonId> {
-    var obj = match self._nodes.get(@cast<usize>(objId.idx)) {
-      .Some(ptr) => ptr,
-      .None => { return .None },
-    }
-    if (obj.kind != JsonKind.Object) {
-      return .None
-    }
+    var obj = match self._nodes.get(@cast<usize>(objId.idx)) { .Some(v) => v, .None => { return .None } }
+    if (kindOf(obj) != .Object) { return .None }
+    const nodes = self._nodes.asSlice()
     var found: Option<JsonId> = .None
-    var cur = obj.firstChild
-    while (cur != JSON_NONE) {
-      var ch = match self._nodes.get(@cast<usize>(cur)) {
-        .Some(ptr) => ptr,
-        .None => { break },
+    var at = @cast<u64>(objId.idx) + 1
+    while (at != obj.value) {
+      const name = &nodes[at]
+      if (name.value == @cast<u64>(key.len) && isEqual(sliceOf(&self._text, startOf(name) + 1, key.len), key)) {
+        found = .Some({ .idx = @cast<u32>(at) + 1 })
       }
-      if (ch.keyLen == key.len && jsonStrEq(sliceStrFrom(&self._strings, ch.keyStart, ch.keyLen), key)) {
-        var id: JsonId = { .idx = cur }
-        found = .Some(id)
-      }
-      cur = ch.nextSibling
+      at = after(&nodes[at + 1], at + 1)
     }
     return found
   }
@@ -849,76 +662,81 @@ impl JsonDoc {
     }
   }
 
-  pub fn objectLen(self: &Self, objId: JsonId) -> usize {
+  [[gnu::always_inline]]
+  pub inline fn objectLen(self: &Self, objId: JsonId) -> usize {
     return match self._nodes.get(@cast<usize>(objId.idx)) {
-      .Some(n) => (n.kind == JsonKind.Object) ? @cast<usize>(n.childCount) : 0usize,
+      .Some(n) => kindOf(n) == .Object ? @cast<usize>(n.about >> 8) : 0usize,
       .None => 0usize,
     }
   }
 
   pub fn objectEntry(self: &Self, objId: JsonId, index: usize) -> Option<JsonEntry> {
-    var obj = match self._nodes.get(@cast<usize>(objId.idx)) {
-      .Some(ptr) => ptr,
-      .None => { return .None },
-    }
-    if (obj.kind != JsonKind.Object || index >= @cast<usize>(obj.childCount)) {
-      return .None
-    }
-    var cur = obj.firstChild
-    var i: usize = 0
-    while (cur != JSON_NONE) {
-      var ch = match self._nodes.get(@cast<usize>(cur)) {
-        .Some(ptr) => ptr,
-        .None => { return .None },
-      }
-      if (i == index) {
-        var valId: JsonId = { .idx = cur }
-        var entry: JsonEntry = {
-          .key = sliceStrFrom(&self._strings, ch.keyStart, ch.keyLen),
-          .val = valId,
-        }
-        return .Some(entry)
-      }
-      cur = ch.nextSibling
-      i = i + 1
-    }
-    return .None
+    if (index >= self.objectLen(objId)) { return .None }
+    var entries = self.entries(objId)
+    for (var i: usize = 0; i < index; i++) { _ = entries.next() }
+    return entries.next()
   }
 
-  pub fn arrayLen(self: &Self, arrId: JsonId) -> usize {
+  [[gnu::always_inline]]
+  pub inline fn arrayLen(self: &Self, arrId: JsonId) -> usize {
     return match self._nodes.get(@cast<usize>(arrId.idx)) {
-      .Some(n) => (n.kind == JsonKind.Array) ? @cast<usize>(n.childCount) : 0usize,
+      .Some(n) => kindOf(n) == .Array ? @cast<usize>(n.about >> 8) : 0usize,
       .None => 0usize,
     }
   }
 
   pub fn arrayGet(self: &Self, arrId: JsonId, index: usize) -> Option<JsonId> {
-    var arr = match self._nodes.get(@cast<usize>(arrId.idx)) {
-      .Some(ptr) => ptr,
-      .None => { return .None },
-    }
-    if (arr.kind != JsonKind.Array || index >= @cast<usize>(arr.childCount)) {
-      return .None
-    }
-    var cur = arr.firstChild
-    var i: usize = 0
-    while (cur != JSON_NONE) {
-      if (i == index) {
-        var id: JsonId = { .idx = cur }
-        return .Some(id)
-      }
-      var ch = match self._nodes.get(@cast<usize>(cur)) {
-        .Some(ptr) => ptr,
-        .None => { return .None },
-      }
-      cur = ch.nextSibling
-      i = i + 1
-    }
-    return .None
+    if (index >= self.arrayLen(arrId)) { return .None }
+    const nodes = self._nodes.asSlice()
+    var at = @cast<u64>(arrId.idx) + 1
+    for (var i: usize = 0; i < index; i++) { at = after(&nodes[at], at) }
+    return .Some({ .idx = @cast<u32>(at) })
   }
 
+  /// Write a value without spaces. Numbers keep their spelling.
   pub fn stringify(self: &Self, id: JsonId, out: &mut ByteBuf) -> Result<bool, JsonError> {
-    var w = JsonBufWriter.new(out)
-    return stringifyNode(self, id, &mut w, 0)
+    return write(self, @cast<usize>(id.idx), out)
   }
+}
+
+// A scan takes blocks of 64 bytes and windows of some thousand tokens, so each part of the text is put at every
+// place of a block, and the same is repeated past the end of a window.
+test "std.json reads and writes the same document at every place of a block" {
+  const spelled = "[\"\\n\",\"\\\"\" ,\"\\\\\" , {\"k\\u0065y\" : \"\\ud83d\\ude00\\/\\u65E5\\u672c\\u8a9e\\u3042\\u0001\", \"é\":[ ] }\n,-12\t, 3.25e1,true ,null\r,\"]\",{}]"
+  const written = "[\"\\n\",\"\\\"\",\"\\\\\",{\"key\":\"😀/日本語あ\\u0001\",\"é\":[]},-12,3.25e1,true,null,\"]\",{}]"
+  const wrong: [16]str = {
+    "[\"\\n\",\\\"\"]", "[\"\\q\"]", "[\"\\ud800\"]", "[\"\\u00g0\"]", "[\"a\nb\"]", "[\"\xC3(\"]", "[\"\\\"]", "[1 2]", "[01]", "[1.]",
+    "[nul]", "[1,]", "{\"a\",1}", "[1}", "[1]]", "[1.12345678901234567890\0]",
+  }
+  const a = testAlloc()
+  var text = ByteBuf.new(a)
+  var out = ByteBuf.new(a)
+  for (var shift: usize = 0; shift < 130; shift++) {
+    text.clear()
+    out.clear()
+    expectOk(text.pushRepeated(' ', shift))
+    expectOk(text.pushStr(spelled))
+    const doc = expectOk(JsonDoc.parse(a, text.asStr()))
+    _ = expectOk(doc.stringify(doc.root(), &mut out))
+    expectStrEqual(out.asStr(), written)
+    for (var i: usize = 0; i < 16; i++) {
+      text.truncate(shift)
+      expectOk(text.pushStr(wrong[i]))
+      _ = expectErr(JsonDoc.parse(a, text.asStr()))
+    }
+  }
+  text.clear()
+  out.clear()
+  var all = ByteBuf.new(a)
+  for (var i: usize = 0; i < 200; i++) {
+    expectOk(text.push(i == 0 ? '[' : ','))
+    expectOk(text.pushStr(spelled))
+    expectOk(all.push(i == 0 ? '[' : ','))
+    expectOk(all.pushStr(written))
+  }
+  expectOk(text.push(']'))
+  expectOk(all.push(']'))
+  const doc = expectOk(JsonDoc.parse(a, text.asStr()))
+  _ = expectOk(doc.stringify(doc.root(), &mut out))
+  expectStrEqual(out.asStr(), all.asStr())
 }
