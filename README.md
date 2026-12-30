@@ -251,7 +251,8 @@ by default.
 
 The installer runs `silk warm`, which compiles the common standard modules with the
 usual debug and release options. Every build with the same options starts from the
-result, also one with its own `--cache-dir`. `silk warm <options>` adds others, such as
+result, also one with its own `--cache-dir`. Only the LLVM objects among it are for builds
+with the shared cache. `silk warm <options>` adds others, such as
 `silk warm -O3`. Nothing depends on it: without a match the build compiles them itself.
 
 Try switching configurations with `silk build --trace`, `silk build --cfg fast --trace`,
