@@ -9,13 +9,19 @@
 //! The region is every block reached only through its first branch whose instructions depend on
 //! nothing but the byte. It may leave to one block or to two; the values it passes on, and which
 //! way it left when there are two, come from tables.
-import backend.ssa_data { DataObject, emitSwitchTableLoad }
+//!
+//! A loop that compares two texts without regard to case goes on while what it makes of a byte here equals what it
+//! makes of a byte there. Each side is worked out without a branch, but takes several instructions; these come from a
+//! table too. A test for equal bytes before that would be shorter still, but it is often wrong where texts differ in
+//! nothing but case.
+import backend.ssa_data { DataObject, defineReadonlySwitchTable, emitSwitchTableLoad }
 import backend.ssa_folding { evaluate, holds, isIntegerPredicate, signExtended }
 import backend.ssa_function {
   Binary, Block, BlockExit, Cast, Definition, Kind, Operation, Predicate, SsaFunction, masked, none
 }
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_room_checks { loopDepths }
+import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -26,6 +32,8 @@ const NONE: usize = ~0usize
 // A region with fewer decisions costs about what the read does.
 const LEAST_DECISIONS: usize = 3
 const MOST_BLOCKS: usize = 64
+// Less work on one side of a comparison costs no more than the read.
+const LEAST_WORK: usize = 3
 const MOST_STEPS: usize = 4096
 const MOST_DEPTH: usize = 16
 
@@ -124,7 +132,8 @@ fn valueOf(f: &SsaFunction, r: &mut Region, value: u64, ok: &mut bool) -> u64 {
   return found
 }
 
-// The byte that decides `value`: the last one on the way through casts and operations with a constant.
+// The byte that probably decides `value`: the last one on the way through casts, operations with a constant and
+// the first of several tests.
 fn byteBehind(f: &SsaFunction, value: u64) -> u64 {
   var found = none()
   var at = value
@@ -138,6 +147,8 @@ fn byteBehind(f: &SsaFunction, value: u64) -> u64 {
     if (ops.len == 1) { at = ops[0] }
     else if (ops.len == 2 && f.isConstant(ops[1])) { at = ops[0] }
     else if (ops.len == 2 && f.isConstant(ops[0])) { at = ops[1] }
+    // Several tests in one: if it is not the same byte that decides them all, no region will hold.
+    else if (ops.len > 1) { at = ops[0] }
     else { break }
   }
   return found
@@ -321,7 +332,9 @@ fn tryRegion(f: &mut SsaFunction, graph: &SsaGraph, r: &mut Region, objects: &mu
     if (used == NONE) { settled = true }
     else { r.banned.asMutSlice()[used] = true }
   }
-  if (!settled) { return .Ok(false) }
+  // Whether the first test asks only about the byte is a guess until here.
+  const asked = f.block(r.first).value
+  if (!settled || !isFunction(f, r, asked, MOST_DEPTH)) { return .Ok(false) }
 
   var a = f.allocator()
   r.bits = try Vec<u64>.zeroed(a, f.valueCount())
@@ -435,6 +448,109 @@ fn tryRegion(f: &mut SsaFunction, graph: &SsaGraph, r: &mut Region, objects: &mu
   return .Ok(true)
 }
 
+// How much work `value` is after `key`, counting what is used twice twice; 0 without a selection.
+fn workFor(f: &SsaFunction, key: u64, value: u64, depth: usize, selects: &mut bool) -> usize {
+  if (value == key || depth == 0 || f.isConstant(value)) { return 0 }
+  const id = f.producerOf(value)
+  if (id == NONE) { return 0 }
+  var count: usize = 1
+  match f.instructionRef(id).operation {
+    Operation.Cast { .. } => { count = 0 },
+    Operation.Select => { *selects = true },
+    _ => {},
+  }
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) { count += workFor(f, key, ops[i], depth - 1, selects) }
+  return count
+}
+
+// The table of `value` for each byte `key` can be, or false.
+fn sideTable(f: &SsaFunction, r: &mut Region, key: u64, value: u64, image: &mut ByteBuf) -> Result<bool, AllocError> {
+  r.key = key
+  var forms = r.form.asMutSlice()
+  for (var i = 0usize; i < forms.len; i++) { forms[i] = UNKNOWN }
+  if (!isFunction(f, r, value, MOST_DEPTH)) { return .Ok(false) }
+  var ok = true
+  for (var byte = 0usize; byte < 256; byte++) {
+    r.round++
+    r.steps = 0
+    put(r, key, @cast<u64>(byte))
+    const found = valueOf(f, r, value, &mut ok)
+    if (!ok || found > 255) { return .Ok(false) }
+    try image.push(@cast<u8>(found))
+  }
+  return .Ok(true)
+}
+
+// Reads both sides of the test that ends block `block`, which can leave a loop, from tables.
+fn tabulateSides(f: &mut SsaFunction, block: usize, objects: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+  const test = f.block(block).value
+  var at = f.isConstant(test) ? NONE : f.producerOf(test)
+  if (at == NONE) { return .Ok(false) }
+  if let Operation.Compare { predicate } = f.instructionRef(at).operation {
+    if (predicate != Predicate.Eq && predicate != Predicate.Ne) { return .Ok(false) }
+  } else { return .Ok(false) }
+  const tested = f.operandsOf(at)[0]
+  const by = f.operandsOf(at)[1]
+  if (f.isConstant(by)) {
+    at = f.isConstant(tested) || !f.isBits(by) || f.constantOf(by).low != 0 ? NONE : f.producerOf(tested)
+    if (at == NONE) { return .Ok(false) }
+    if let Operation.Binary { operation } = f.instructionRef(at).operation {
+      if (operation != Binary.Sub && operation != Binary.Xor) { return .Ok(false) }
+    } else { return .Ok(false) }
+  }
+  const sides: [2]u64 = { f.operandsOf(at)[0], f.operandsOf(at)[1] }
+  var keys: [2]u64 = {}
+  for (var i = 0usize; i < 2; i++) {
+    const kind = f.kindOf(sides[i])
+    if (f.isConstant(sides[i]) || !isWord(kind) || kind.bits < 8) { return .Ok(false) }
+    keys[i] = byteBehind(f, sides[i])
+    var selects = false
+    if (keys[i] == none() || workFor(f, keys[i], sides[i], 8, &mut selects) < LEAST_WORK || !selects) { return .Ok(false) }
+  }
+  if (keys[0] == keys[1]) { return .Ok(false) }
+  const a = f.allocator()
+  const count = f.valueCount()
+  var r: Region = {
+    .key = none(), .first = block,
+    .form = try Vec<u8>.zeroed(a, count), .bits = try Vec<u64>.zeroed(a, count), .tried = try Vec<u32>.zeroed(a, count),
+    .round = 0, .inside = Vec<bool>.new(a), .banned = Vec<bool>.new(a), .blocks = Vec<usize>.new(a), .steps = 0,
+  }
+  var images: [2]ByteBuf = { ByteBuf.new(a), ByteBuf.new(a) }
+  for (var i = 0usize; i < 2; i++) {
+    if (!(try sideTable(f, &mut r, keys[i], sides[i], &mut images[i]))) { return .Ok(false) }
+  }
+  const word = Kind.integer(64)
+  const byte = Kind.integer(8)
+  for (var i = 0usize; i < 2; i++) {
+    const old = f.producerOf(sides[i])
+    const place = f.instructionRef(old).place
+    const home = f.instructionRef(old).block
+    const listed = f.block(home).instructions.asSlice()
+    var position = 0usize
+    while (listed[position] != old) { position++ }
+    const image = try ByteBuf.fromSlice(a, images[i].asBytes())
+    const name = try defineReadonlySwitchTable(a, objects, image, 1)
+    const table = try f.definedSymbolAddress(name.asBytes(), 0, false)
+    const from: [1]u64 = { keys[i] }
+    const side = sides[i]
+    const index = try f.insertInstruction(home, position, Operation.Cast { .operation = Cast.ZExt }, word, from[..], place)
+    const parts: [2]u64 = { table, index }
+    const address = try f.insertInstruction(home, position + 1, Operation.Index { .extent = 0 }, Kind.address(64), parts[..], place)
+    const where: [1]u64 = { address }
+    var value = try f.insertInstruction(home, position + 2, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, byte, where[..], place)
+    const reading = f.producerOf(value)
+    f.markNonTrappingLoad(reading)
+    if (f.kindOf(sides[i]).bits != 8) {
+      const read: [1]u64 = { value }
+      const kind = f.kindOf(sides[i])
+      value = try f.insertInstruction(home, position + 3, Operation.Cast { .operation = Cast.ZExt }, kind, read[..], place)
+    }
+    _ = try f.replaceAllUses(side, value)
+  }
+  return .Ok(true)
+}
+
 /// Replaces regions in loops that compute only functions of one byte. Answers whether it changed
 /// anything; `graph` does not describe the function then.
 pub fn tabulate(f: &mut SsaFunction, graph: &SsaGraph, objects: &mut Vec<DataObject>) -> Result<bool, AllocError> {
@@ -445,6 +561,17 @@ pub fn tabulate(f: &mut SsaFunction, graph: &SsaGraph, objects: &mut Vec<DataObj
   var gone = Vec<bool>.new(a)
   var changed = false
   const order = graph.reversePostorder()
+  for (var i = 0usize; i < order.len && graph.hasBackEdge(); i++) {
+    const b = f.block(order[i])
+    if (b.exit != BlockExit.Branch || f.isConstant(b.value)) { continue }
+    if (depths.isEmpty()) {
+      depths = try loopDepths(f, graph)
+      try gone.pushRepeated(false, count)
+    }
+    const depth = *depths.at(order[i])
+    if (depth == 0 || (*depths.at(b.edges.at(0).block) >= depth && *depths.at(b.edges.at(1).block) >= depth)) { continue }
+    if (try tabulateSides(f, order[i], objects)) { changed = true }
+  }
   for (var i = 0usize; i < order.len; i++) {
     const first = order[i]
     const b = f.block(first)
@@ -553,5 +680,58 @@ test "backend.ssa_byte_tables reads what a chain of comparisons makes of a byte,
       for (var k = 4usize; k > 0; k--) { if (b < 10 + k * 30) { expected = @cast<u8>((k - 1) * 5 + 1) } }
       expectEqual(bytes[b], expected)
     }
+  }
+}
+
+// `while (lower(a[i]) == lower(b[i])) i++` with `lower` made of selections; `apart` leaves it out on one side.
+fn matcher(a: AllocRef, apart: bool) -> Result<SsaFunction, AllocError> {
+  const byte = Kind.integer(8)
+  const word = Kind.integer(64)
+  var f = try SsaFunction.make(a, "matcher", 64)
+  f.result = Kind.integer(64)
+  const texts: [2]u64 = { try f.argument(Kind.address(64)), try f.argument(Kind.address(64)) }
+  const entry = try f.newBlock()
+  const head = try f.newBlock()
+  const done = try f.newBlock()
+  const i = try f.addParameter(head, word)
+  f.startBlock(entry)
+  const start: [1]u64 = { try f.integer(64, 0) }
+  _ = try f.jumpWith(head, start[..])
+  f.startBlock(head)
+  var sides: [2]u64 = {}
+  const first = try f.integer(8, 65)
+  const letters = try f.integer(8, 26)
+  const by = try f.integer(8, 32)
+  for (var k = 0usize; k < 2; k++) {
+    const at = try f.indexed(texts[k], i)
+    const read = try f.load(byte, at, 0, 1)
+    const past = try f.binary(Binary.Sub, read, first)
+    const isUpper = try f.compare(Predicate.Ult, past, letters)
+    const other = try f.binary(Binary.Add, read, by)
+    sides[k] = apart && k == 1 ? read : try f.select(isUpper, other, read)
+  }
+  const one = try f.integer(64, 1)
+  const next: [1]u64 = { try f.binary(Binary.Add, i, one) }
+  const isSame = try f.compare(Predicate.Eq, sides[0], sides[1])
+  _ = try f.branchWith(isSame, head, next[..], done, next[0..0])
+  f.startBlock(done)
+  _ = try f.ret(i)
+  _ = try f.finish()
+  return .Ok(f)
+}
+
+test "backend.ssa_byte_tables reads both sides of a comparison that ends a loop, if both take work" {
+  const a = testAlloc()
+  for (var apart = 0usize; apart < 2; apart++) {
+    var f = expectOk(matcher(a, apart == 1))
+    var graph = expectOk(SsaGraph.of(a, &f))
+    var objects = Vec<DataObject>.new(a)
+    expectTrue(expectOk(tabulate(&mut f, &graph, &mut objects)) == (apart == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    // Both sides share one table.
+    expectEqual(objects.len(), apart == 0 ? 1usize : 0usize)
+    if (apart == 1) { continue }
+    const bytes = objects.at(0).image.asBytes()
+    for (var b = 0usize; b < 256; b++) { expectEqual(bytes[b], @cast<u8>(b >= 65 && b <= 90 ? b + 32 : b)) }
   }
 }

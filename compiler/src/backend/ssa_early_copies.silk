@@ -1,0 +1,375 @@
+//! Copies the bytes of a simple loop at once, in builds without optimization.
+//!
+//! # When to use
+//! Run [`copyAhead`] on an unoptimized function after its variables are values. Optimized builds know such loops from
+//! `ssa_idioms`, which needs the bounds checks to be gone.
+//!
+//! # Details
+//! `for (i = start; i < end; i++) to[x + i] = from[y + i]` is a header that only tests the counter, and one or two blocks
+//! that check the places, copy one byte and step the counter. Before the loop, a new block works out up to where every
+//! test and check passes, and copies everything up to there. The loop stays as it is and goes on from there: it ends, or
+//! it stops the program at the place that is out of bounds, after the same writes as before. A loop that would read what
+//! it has written, or that copies only a few bytes, runs as before.
+import backend.ssa_function {
+  Binary,
+  BlockExit,
+  Cast,
+  Definition,
+  Extreme,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { holdsBulk }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+// With fewer bytes the call costs more than the loop.
+const LEAST: u64 = 16
+
+const MOST_VALUES: usize = 8
+
+// A place in an array: the counter, plus `offset` unless that is `none()`.
+struct Place { value: u64, offset: u64 }
+
+struct ByteLoop {
+  header: usize,
+  /// The block that copies, and the one that jumps back.
+  body: usize,
+  last: usize,
+  counter: u64,
+  end: u64,
+  /// Values that the loop works out again each time, from others that stay the same.
+  steady: [8]u64,
+  steadyCount: usize,
+  places: [8]Place,
+  placeCount: usize,
+  /// The lengths that places are checked against, and the places.
+  bounds: [2]u64,
+  checked: [2]usize,
+  boundCount: usize,
+  from: u64,
+  fromPlace: usize,
+  to: u64,
+  toPlace: usize,
+}
+
+impl ByteLoop {
+  fn isOutside(self: &Self, f: &SsaFunction, value: u64) -> bool {
+    if (f.isConstant(value)) { return true }
+    const v = f.valueRef(value)
+    if (v.definition == Definition.Argument) { return true }
+    const block = v.definition == Definition.InstResult ? f.instructionRef(v.owner).block : v.owner
+    return block != self.header && block != self.body && block != self.last
+  }
+
+  // Whether `value` is the same on every turn.
+  fn isFixed(self: &Self, f: &SsaFunction, value: u64) -> bool {
+    for (var i: usize = 0; i < self.steadyCount; i++) { if (self.steady[i] == value) { return true } }
+    return self.isOutside(f, value)
+  }
+
+  fn placeOf(self: &Self, value: u64) -> usize {
+    for (var i: usize = 0; i < self.placeCount; i++) { if (self.places[i].value == value) { return i } }
+    return NONE
+  }
+
+  // Notes what `id` adds up or multiplies. Returns whether it is one of these, and for a value or place the loop can have.
+  fn noteSum(self: &mut Self, f: &SsaFunction, id: usize) -> bool {
+    const ops = f.operandsOf(id)
+    const result = f.instructionRef(id).result
+    match f.instructionRef(id).operation {
+      Operation.Offset { .. } => {},
+      Operation.Binary { operation } => {
+        if (operation != Binary.Add && operation != Binary.Sub && operation != Binary.Mul) { return false }
+        const isLeft = ops[0] == self.counter
+        if (operation == Binary.Add && (isLeft || ops[1] == self.counter) && self.isFixed(f, ops[isLeft ? 1 : 0])) {
+          if (self.placeCount == MOST_VALUES) { return false }
+          self.places[self.placeCount] = { .value = result, .offset = ops[isLeft ? 1 : 0] }
+          self.placeCount++
+          return true
+        }
+      },
+      _ => { return false },
+    }
+    for (var i: usize = 0; i < ops.len; i++) { if (!self.isFixed(f, ops[i])) { return false } }
+    if (self.steadyCount == MOST_VALUES) { return false }
+    self.steady[self.steadyCount] = result
+    self.steadyCount++
+    return true
+  }
+}
+
+fn isOne(f: &SsaFunction, value: u64) -> bool {
+  if (!f.isBits(value)) { return false }
+  const c = f.constantOf(value)
+  return c.low == 1 && c.high == 0
+}
+
+// The instruction that makes `address` from an array and a place in it.
+fn indexOf(f: &SsaFunction, address: u64) -> usize {
+  if (f.isConstant(address)) { return NONE }
+  const made = f.producerOf(address)
+  if (made == NONE) { return NONE }
+  if let Operation.Index { .. } = f.instructionRef(made).operation { return made }
+  return NONE
+}
+
+fn loopFrom(f: &SsaFunction, body: usize) -> Option<ByteLoop> {
+  const first = f.block(body)
+  if (first.exit != BlockExit.Jump || first.parameters.len() != 0) { return .None }
+  // The step can have a block of its own.
+  var last = body
+  if (first.edges.at(0).arguments.isEmpty()) {
+    last = first.edges.at(0).block
+    if (last == body || f.block(last).exit != BlockExit.Jump || f.block(last).parameters.len() != 0) { return .None }
+  }
+  const back = f.block(last).edges.at(0)
+  const header = back.block
+  const head = f.block(header)
+  if (header == body || header == last || back.arguments.len() != 1 || head.parameters.len() != 1 || head.exit != BlockExit.Branch
+    || head.edges.at(0).block != body || head.edges.at(1).block == body) { return .None }
+  const counter = *head.parameters.at(0)
+  if (!f.kindOf(counter).equals(Kind.integer(f.addressBits))) { return .None }
+  var loop: ByteLoop = {
+    .header = header, .body = body, .last = last, .counter = counter, .end = none(), .steady = {}, .steadyCount = 0, .places = {},
+    .placeCount = 1, .bounds = {}, .checked = {}, .boundCount = 0, .from = none(), .fromPlace = NONE, .to = none(), .toPlace = NONE,
+  }
+  loop.places[0] = { .value = counter, .offset = none() }
+  const step = f.producerOf(*back.arguments.at(0))
+  var steps = false
+  var read = NONE
+  var written = NONE
+  const blocks: [3]usize = { header, body, last }
+  for (var b: usize = 0; b < (last == body ? 2usize : 3usize); b++) {
+    const listed = f.block(blocks[b]).instructions.asSlice()
+    for (var i: usize = 0; i < listed.len; i++) {
+      const id = listed[i]
+      const inst = f.instructionRef(id)
+      const ops = f.operandsOf(id)
+      if (id == step) {
+        if let Operation.Binary { operation } = inst.operation {
+          if (b == 0 || operation != Binary.Add || ops[0] != counter || !isOne(f, ops[1])) { return .None }
+          steps = true
+          continue
+        }
+        return .None
+      }
+      if (loop.noteSum(f, id)) { continue }
+      match inst.operation {
+        Operation.Compare { predicate } => {
+          if (b != 0 || predicate != Predicate.Ult || inst.result != head.value || ops[0] != counter || !loop.isFixed(f, ops[1])) { return .None }
+          loop.end = ops[1]
+        },
+        Operation.Check { inclusive, .. } => {
+          const at = loop.placeOf(ops[0])
+          if (b == 0 || inclusive || at == NONE || !loop.isFixed(f, ops[1]) || loop.boundCount == 2 || written != NONE) { return .None }
+          loop.bounds[loop.boundCount] = ops[1]
+          loop.checked[loop.boundCount] = at
+          loop.boundCount++
+        },
+        Operation.Index { .. } => { if (b == 0 || loop.placeOf(ops[1]) == NONE || !loop.isFixed(f, ops[0])) { return .None } },
+        Operation.Load { offset, isVolatile, .. } => {
+          if (b == 0 || isVolatile || offset != 0 || read != NONE || !inst.kind.equals(Kind.integer(8))) { return .None }
+          read = id
+        },
+        Operation.Store { offset, isVolatile, .. } => {
+          if (b == 0 || isVolatile || offset != 0 || written != NONE || read == NONE || ops[0] != f.instructionRef(read).result) { return .None }
+          written = id
+        },
+        _ => { return .None },
+      }
+    }
+  }
+  if (!steps || written == NONE || loop.end == none()) { return .None }
+  const source = indexOf(f, f.operandsOf(read)[0])
+  const target = indexOf(f, f.operandsOf(written)[1])
+  if (source == NONE || target == NONE) { return .None }
+  loop.from = f.operandsOf(source)[0]
+  loop.fromPlace = loop.placeOf(f.operandsOf(source)[1])
+  loop.to = f.operandsOf(target)[0]
+  loop.toPlace = loop.placeOf(f.operandsOf(target)[1])
+  return loop.fromPlace == NONE || loop.toPlace == NONE ? .None : .Some(loop)
+}
+
+struct Maker<'a> {
+  f: &'a mut SsaFunction,
+  loop: &'a ByteLoop,
+  block: usize,
+  place: u64,
+  /// The steady values of the loop, as worked out before it.
+  known: [8]u64,
+}
+
+impl<'a> Maker<'a> {
+  fn add(self: &mut Self, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+    const end = self.f.block(self.block).instructions.len()
+    return self.f.insertInstruction(self.block, end, operation, kind, operands, self.place)
+  }
+
+  fn two(self: &mut Self, operation: Operation, kind: Kind, x: u64, y: u64) -> Result<u64, AllocError> {
+    const operands: [2]u64 = { x, y }
+    return self.add(operation, kind, operands[..])
+  }
+}
+
+impl<'a> Maker<'a> {
+  // Works out the steady values. Each comes after those it needs.
+  fn prepare(self: &mut Self) -> Result<bool, AllocError> {
+    const word = Kind.integer(self.f.addressBits)
+    for (var i: usize = 0; i < self.loop.steadyCount; i++) {
+      const id = self.f.producerOf(self.loop.steady[i])
+      const operation = self.f.instructionRef(id).operation
+      const kind = self.f.instructionRef(id).kind
+      const ops = self.f.operandsOf(id)
+      const count = ops.len
+      const x = ops[0]
+      const y = count > 1 ? ops[1] : none()
+      const first = self.fixed(x)
+      const second = self.fixed(y)
+      if (count > 1) { self.known[i] = try self.two(operation, kind, first, second) } else {
+        const one: [1]u64 = { first }
+        self.known[i] = try self.add(operation, kind, one[..])
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn fixed(self: &Self, value: u64) -> u64 {
+    for (var i: usize = 0; i < self.loop.steadyCount; i++) { if (self.loop.steady[i] == value) { return self.known[i] } }
+    return value
+  }
+
+  // The address of what the loop reaches from `base` at `place` when the counter is `start`.
+  fn addressAt(self: &mut Self, base: u64, place: usize, start: u64) -> Result<u64, AllocError> {
+    const offset = self.loop.places[place].offset
+    var at = start
+    const word = Kind.integer(self.f.addressBits)
+    const known = self.fixed(offset)
+    if (offset != none()) { at = try self.two(.Binary { .operation = Binary.Add }, word, known, start) }
+    const array = self.fixed(base)
+    const address = self.f.addressKind()
+    return self.two(.Index { .extent = 0 }, address, array, at)
+  }
+}
+
+fn copyBefore(f: &mut SsaFunction, loop: &ByteLoop) -> Result<bool, AllocError> {
+  // The only way in from outside.
+  var before = NONE
+  var edge = NONE
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    if (b == loop.last) { continue }
+    const block = f.block(b)
+    for (var e: usize = 0; e < block.edges.len(); e++) {
+      const target = block.edges.at(e).block
+      if ((target == loop.body && b != loop.header) || (target == loop.last && b != loop.body && loop.last != loop.body)) { return .Ok(false) }
+      if (target != loop.header) { continue }
+      if (before != NONE) { return .Ok(false) }
+      before = b
+      edge = e
+    }
+  }
+  if (before == NONE) { return .Ok(false) }
+  const start = *f.block(before).edges.at(edge).arguments.at(0)
+  const place = f.block(loop.header).place
+  const word = Kind.integer(f.addressBits)
+  const nothing: [1]u64 = { 0 }
+  const unchanged: [1]u64 = { start }
+  const measure = try f.addJumpBlock(loop.header, unchanged[..], place)
+  var m: Maker = { .f = f, .loop = loop, .block = measure, .place = place, .known = {} }
+  try m.prepare()
+  var top = m.fixed(loop.end)
+  for (var i: usize = 0; i < loop.boundCount; i++) {
+    // How far the counter can go. A place that is out of bounds from the start leaves nothing.
+    const offset = m.fixed(loop.places[loop.checked[i]].offset)
+    var room = m.fixed(loop.bounds[i])
+    if (offset != none()) {
+      room = try m.two(.Extreme { .which = Extreme.UnsignedMaximum }, word, room, offset)
+      room = try m.two(.Binary { .operation = Binary.Sub }, word, room, offset)
+    }
+    top = try m.two(.Extreme { .which = Extreme.UnsignedMinimum }, word, top, room)
+  }
+  top = try m.two(.Extreme { .which = Extreme.UnsignedMaximum }, word, top, start)
+  const count = try m.two(.Binary { .operation = Binary.Sub }, word, top, start)
+  const least = try m.f.constant(word, LEAST)
+  const isLong = try m.two(.Compare { .predicate = Predicate.Uge }, Kind.flag(), count, least)
+  const compare = try m.f.addJumpBlock(loop.header, unchanged[..], place)
+  m.block = compare
+  const to = try m.addressAt(loop.to, loop.toPlace, start)
+  const from = try m.addressAt(loop.from, loop.fromPlace, start)
+  const ends: [3]u64 = { to, from, count }
+  const target: [1]u64 = { to }
+  const source: [1]u64 = { from }
+  const high = try m.add(.Cast { .operation = Cast.PtrToInt }, word, target[..])
+  const low = try m.add(.Cast { .operation = Cast.PtrToInt }, word, source[..])
+  const distance = try m.two(.Binary { .operation = Binary.Sub }, word, high, low)
+  const isApart = try m.two(.Compare { .predicate = Predicate.Uge }, Kind.flag(), distance, count)
+  const reached: [1]u64 = { top }
+  const copying = try m.f.addJumpBlock(loop.header, reached[..], place)
+  m.block = copying
+  _ = try m.add(.CopyCounted, Kind.unit(), ends[..])
+  try f.setBranch(measure, isLong, compare, nothing[0..0], loop.header, unchanged[..])
+  try f.setBranch(compare, isApart, copying, nothing[0..0], loop.header, unchanged[..])
+  try f.setEdge(before, edge, measure, nothing[0..0])
+  return .Ok(true)
+}
+
+/// Whether a loop now copies its bytes before its first turn.
+pub fn copyAhead(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  var changed = false
+  const count = f.blockCount()
+  for (var b: usize = 0; b < count; b++) {
+    if let .Some(loop) = loopFrom(f, b) { if (try copyBefore(f, &loop)) { changed = true } }
+  }
+  return .Ok(changed)
+}
+
+// `for (i = 0; i < n; i++) to[i] = from[i]`, or with twice the byte.
+fn byteLoop(a: AllocRef, isCopy: bool) -> Result<SsaFunction, AllocError> {
+  const word = Kind.integer(64)
+  var f = try SsaFunction.make(a, "copy", 64)
+  const to = try f.argument(Kind.address(64))
+  const from = try f.argument(Kind.address(64))
+  const n = try f.argument(word)
+  f.setResult(Kind.unit())
+  const entry = try f.newBlock()
+  const header = try f.newBlock()
+  const body = try f.newBlock()
+  const after = try f.newBlock()
+  f.startBlock(entry)
+  const zero: [1]u64 = { try f.integer(64, 0) }
+  _ = try f.jumpWith(header, zero[..])
+  const at = try f.addParameter(header, word)
+  f.startBlock(header)
+  const more = try f.compare(Predicate.Ult, at, n)
+  _ = try f.branchIf(more, body, after)
+  f.startBlock(body)
+  const source = try f.indexed(from, at)
+  const byte = try f.load(Kind.integer(8), source, 0, 1)
+  const stored = isCopy ? byte : try f.binary(Binary.Add, byte, byte)
+  const target = try f.indexed(to, at)
+  _ = try f.store(stored, target, 0, 1)
+  const one = try f.integer(64, 1)
+  const next: [1]u64 = { try f.binary(Binary.Add, at, one) }
+  _ = try f.jumpWith(header, next[..])
+  f.startBlock(after)
+  _ = try f.ret(none())
+  _ = try f.finish()
+  return .Ok(f)
+}
+
+test "ssa_early_copies only copies ahead what the loop stores unchanged" {
+  const a = testAlloc()
+  var copy = expectOk(byteLoop(a, true))
+  expectTrue(expectOk(copyAhead(&mut copy)))
+  expectNone(expectOk(verify.check(a, &copy)))
+  expectTrue(copy.mayHold(holdsBulk))
+  var other = expectOk(byteLoop(a, false))
+  expectEqual(expectOk(copyAhead(&mut other)), false)
+}
