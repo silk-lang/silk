@@ -14,17 +14,6 @@ trap 'rm -rf "$copy"' EXIT
 rm -rf "$copy"
 mkdir -p "$copy"
 cp -R stdlib compiler/src "$copy"
-# The seed also predates outlives bounds on generic impls and treats enum
-# variants as module names. Adapt the unused codecs and conflicting constants
-# in the seed copy only. The new compiler reads the original library.
-codec="$copy/stdlib/schema/codec.silk"
-sed -E "/^impl<'a, /{ s/^impl<'a, /impl</; s/: 'a//g; }" "$codec" > "$copy/stripped"
-mv "$copy/stripped" "$codec"
-
-schema="$copy/stdlib/schema/mod.silk"
-sed -E "s/^pub const (Any|String|Int|Boolean):/pub const Field\\1:/" "$schema" > "$copy/stripped"
-mv "$copy/stripped" "$schema"
-
 clause='(requires|ensures|invariant|decreases)( [.][A-Za-z]+([(][^)]*[)])?)? [{][^{}]*[}]'
 grep -rlE "$clause" "$copy" --include='*.silk' | while read -r file; do
   sed -E -e ':a' -e "s/^([^\"]*[)}])? *$clause/\\1/" -e ta "$file" > "$copy/stripped"
