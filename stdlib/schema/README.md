@@ -3,8 +3,19 @@
 Use `Schema.Struct<T>` to give a Silk struct wire names and validation rules. Each
 key names a field of `T`. Leave out fields that need no special handling.
 
+## Decode and validate JSON
+
+Suppose your service reads `{"service":"gateway","port":8443,"enabled":true}`.
+You want to call the first field `name` in Silk and reject ports below 1024.
+
+**1. Define the data and its rules.** Save this block as `service.silk`.
+The struct describes what Silk stores. The schema describes which values
+you accept and how the JSON keys map to the fields.
+
 ```silk
 import std.schema as Schema
+import std.schema.json as Json
+import std.io
 
 struct Service<'a> {
   pub name: str<'a>,
@@ -31,6 +42,62 @@ The port must be between 1024 and 65535, inclusive. `PortSchema` itself still
 accepts 443. Each refinement returns a new rule, and repeated bounds keep
 the tightest range. A missing `retries` value passes. A present value must
 be at most 5. The codec still reads and writes `enabled` under its own name.
+
+**2. Read the input and handle errors.** Append this function to the same file.
+`decodeWithSchema` parses the JSON and checks the result in one call. Use
+the destination only after success. Keep the input alive while using strings
+borrowed from it.
+
+```silk
+fn main() -> i32 {
+  var input: str = "{\"service\":\"gateway\",\"port\":8443,\"enabled\":true}"
+  var service: Service = {}
+  match Json.decodeWithSchema(ServiceSchema, input, &mut service) {
+    .Ok(_) => {},
+    .Err(err) => {
+      match err {
+        .ValidationFailed(issue) => {
+          match issue {
+            .BelowMin { .. } => { io.println("Port must be at least 1024") },
+            _ => { io.println("Invalid service settings") },
+          }
+        },
+        _ => { io.println("Could not decode the JSON") },
+      }
+      return 1
+    },
+  }
+
+  var buffer: [256]u8 = {}
+  var n = match Json.encodeWithSchemaInto(ServiceSchema, &service, buffer[..]) {
+    .Ok(count) => count,
+    .Err(_) => { return 2 },
+  }
+  io.println(buffer[..n])
+  return 0
+}
+```
+
+**3. Run the program.** With `silk` on your path, run these commands in
+the directory containing `service.silk`.
+
+```sh
+silk -o service service.silk
+./service
+```
+
+The encoder validates the value again and writes into your buffer. Only
+the first `n` bytes belong to the JSON. The output uses the same alias and
+writes the missing optional field as `null`.
+
+```json
+{"service":"gateway","port":8443,"retries":null,"enabled":true}
+```
+
+Try changing `8443` to `80` in the input. The program prints
+`Port must be at least 1024` and exits before encoding. If you already have
+a `Service` in memory, call `check(&service)` from the first block to apply
+the same rules without parsing JSON.
 
 ## Rules
 

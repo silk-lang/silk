@@ -153,6 +153,35 @@ The runtime executes a returned effect once. An integer success value becomes th
 
 Declare independent failures and required services with comma-separated rows, as in `Effect<User ! NetworkError, DecodeError ? HttpClient, Cache>`. Use `Effect.catch<NetworkError>` to recover from a whole domain and `std.effects.with` to supply a service. The [effect rows guide](docs/effect-rows.md) and [runnable example](examples/effect_rows/main.silk) show how to preserve the rest of both rows in a library function.
 
+### Validate data with a schema
+
+Use `std.schema` when a value can have the right Silk type but still be
+invalid for your application. A `u16` can hold zero, for example, but a
+client needs a nonzero destination port.
+
+```silk
+import std.schema as Schema
+
+struct Endpoint { pub port: u16 }
+
+const EndpointSchema = Schema.Struct<Endpoint>({
+  .port = Schema.Int |> Schema.atLeast(1),
+})
+
+fn main() -> Result<i32, Schema.ValidationError> {
+  var server: Endpoint = { .port = 443 }
+  try Schema.validate(EndpointSchema, &server)
+  return .Ok(0)
+}
+```
+
+Change `443` to `0` to trigger `BelowMin`. The `try` propagates the error
+and the program exits with status 1. The [schema walkthrough](stdlib/schema/README.md#decode-and-validate-json)
+shows how to read JSON, handle a failed rule and encode a valid value.
+See [custom checks](stdlib/schema/README.md#custom-checks) for rules that
+compare fields and [transformations](stdlib/schema/README.md#transformations)
+for converting between types.
+
 ### Compile a `.silk` program directly
 
 ```sh
