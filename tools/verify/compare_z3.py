@@ -157,7 +157,7 @@ def ask_again(text):
 
 
 def compare(pool, title, scripts, last, options):
-    """Compares one set and prints about it. Gives the numbers of questions and contradictions."""
+    """Compares one set and prints about it. Return the answer pairs and contradiction count."""
     questions = questions_of(scripts)
     if not questions:
         stop('%s: no question was written (%s)' % (title, last))
@@ -188,7 +188,7 @@ def compare(pool, title, scripts, last, options):
     if alone:
         print('  unsat by Silk alone: ' + ', '.join('%s (%d)' % pair for pair in alone.items()))
     sys.stdout.flush()
-    return len(questions), wrong
+    return counts, wrong
 
 
 def main():
@@ -216,12 +216,15 @@ def main():
         if options.compiler:
             entry = os.path.join(compiler, 'main.silk')
             sets.append(('compiler', lambda: exported(silk, entry, compiler, 30000000)))
-    questions = wrong = 0
+    counts, wrong = collections.Counter(), 0
     with ProcessPoolExecutor(options.jobs) as pool:
         for title, make in sets:
-            asked, bad = compare(pool, title, *make(), options)
-            questions, wrong = questions + asked, wrong + bad
-    print('compare_z3, %.0f s: %d questions, %d contradictions' % (time.time() - start, questions, wrong))
+            answers, bad = compare(pool, title, *make(), options)
+            counts.update(answers)
+            wrong += bad
+    open_questions = sum(n for pair, n in counts.items() if 'unknown' in pair)
+    print('compare_z3, %.0f s: %d questions, %d contradictions, %d undecided by one or both, %d unsat by Silk alone' % (
+        time.time() - start, sum(counts.values()), wrong, open_questions, counts['unsat', 'unknown']))
     return 1 if wrong else 0
 
 

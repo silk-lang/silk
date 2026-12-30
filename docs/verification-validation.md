@@ -1,0 +1,126 @@
+# How to check the prover
+
+A false proof is the most urgent finding. Save the source, revision, target
+and flags. Reproduce it with a fresh cache and add the smallest failing case
+to the verifier regressions or [gap table](../tools/verify/gaps/expected.tsv).
+Keep undecided results visible. Assuming a disputed fact can turn a limitation
+into a false proof.
+
+## How much confidence does a proof deserve?
+
+1. **Read the claim.** Write down an example of a wrong result. Check that
+   the postcondition rules it out. A function can satisfy `ensures { true }`
+   and return the wrong number for every input.
+2. **Check the scope.** Run [`silk verify --audit --timings`](verification.md#audit-callers-and-coverage)
+   with the real entry, target and build options. Inspect the listed files,
+   callers and assumptions. A partial proof covers calls that return.
+3. **Check the evidence.** A checked [SAT refutation](proof-certificates.md)
+   rules out a solution to the clauses that reached SAT. A translation
+   error can change those clauses. Compare against execution and independent
+   specifications, especially when a rule or a target changes.
+4. **Track regressions.** Compare the same inputs and seed across revisions.
+   Investigate any new disagreement, drop in coverage or change from
+   `proved` to `partial`. Keep a small example for each confirmed problem.
+
+For example, comparing a folded product to the compiler's own multiplier
+once missed an incorrect shift in that multiplier. Independent checks of
+the [32-bit components and carries](verification-arithmetic.md) caught both
+sampled changes to the multiplier. General 64-bit pairs remain a separate
+proof obligation.
+
+## Run locally
+
+From the repository root on Linux x86-64, use Python 3.12+ and a compiler
+built from this revision. The [build instructions](../compiler/README.md)
+cover host dependencies. An existing build such as `build/direct/silk` works too.
+
+```sh
+tools/build-stage0.sh
+mkdir -p build/stage1
+tools/build-stage1.sh build/stage0/bin/silk build/stage1/silk
+silk=build/stage1/silk
+python3 tools/verify/campaign.py "$silk" --profile pr
+python3 tools/verify/campaign.py "$silk" --profile release
+```
+
+The scheduled profiles also need Z3. Weekly includes the nightly work.
+
+```sh
+python3 -m venv build/checks
+build/checks/bin/python -m pip install z3-solver==5.5.0.0
+build/checks/bin/python tools/verify/campaign.py "$silk" --profile weekly --seed 512
+```
+
+Each run prints the path to a fresh directory under `build/`. To choose a
+location, pass `--out DIR` with a new or empty directory. Read `summary.md`
+first. The JSON report records individual results, elapsed times and commands
+for external checks. A run is green only when both `complete` and `passed`
+are true. The driver keeps collecting evidence after a check fails. Missing
+measurements, timeouts and nonzero tool exits fail the campaign.
+
+## What runs when
+
+| Profile | Trigger and work | What to review |
+|---|---|---|
+| `pr` | Changes to verifier sources, contract handling, verifier tools or the check setup run the finite probe and existing `lang.verify` regression tests. | Unexpected verdicts, skipped tests or wrong witnesses. |
+| `release` | Before publication, the Linux release binary runs the probe and verifies `stdlib/tests.silk` and `compiler/src/main.silk` for Linux x86-64 and macOS arm64. | Unresolved proofs, missing timing rows or rejected SAT refutations fail. Partial proofs are counted separately and cover returning executions only. The macOS check cross-targets the proofs. Native execution takes place on Linux. |
+| `nightly` | Monday through Saturday at 03:23 UTC, the probe plus generated Silk programs, cache edits, independent formulas for Z3 and rewrite rules checked by Z3. | Wrong proofs, invalid witnesses, stale results, rewrite mismatches and open questions. |
+| `weekly` | Sunday at 03:23 UTC, nightly checks plus two injected verifier faults, exported SMT questions, verifier gaps, source coverage and contract mutation. | Any missed injected fault, contradiction, previously correct gap that regressed or mutation timeout fails. Review survivors and open gaps even on a green run. |
+
+The [workflow](../.github/workflows/verification.yml) uses one Linux compiler
+per run and cancels superseded PR runs. PRs skip Z3 and the long campaigns.
+The [release job](../.github/workflows/release.yml) reuses the binary built
+for publication. The focused PR filter leaves unrelated compiler and library
+changes to the scheduled and release checks. CI retains reports and logs for
+14 days. Download and preserve failures before these expire.
+
+## What independent evidence means
+
+[The finite probe](../tools/verify/finite.py) generates one program with four
+pairs of equivalent implementations. It exercises bit operations, signed
+ordering, truncating addition and array indexing. Each spelling has a true
+law and a deliberately false one. Python computes the result and truth value
+for every pair of bytes using independent integer operations. Native Silk
+must produce exactly those bytes for all 16 contracts at `-O0` and `-O2`.
+The verifier must prove all eight true contracts and refute the rest, with
+a witness indexing a false row in the checked table. The two runs use one
+and four verifier workers. This exhausts these particular domains and
+provides 2,097,152 comparisons across the two builds.
+
+The weekly fault check changes XOR to OR, then signed less-than to unsigned
+less-than, in separate builds from private copies of the compiler sources.
+Each must produce a specified false proof that the same oracle detects.
+A stale injection location, build failure or unknown answer fails the control.
+The original sources stay intact. Inspect `finite.silk`, `finite-O*.log`
+and `fault-*.log` for the clean and faulty results.
+
+[The other tools](../tools/verify/README.md) explore different failure modes.
+Generated formulas check the solver independently of Silk's SMT export.
+Exported questions cover real programs but already include Silk's rewrites.
+Look in `compare_z3.log` for questions Z3 could not settle and in
+`check_rules.log` for open rewrite obligations. When only Z3 can
+decide a generated contract, `solver-open.tsv` records it. A source coverage count
+only measures how many functions carry contracts. A surviving edit in
+`mutate.log` may preserve behavior or expose a missing requirement.
+Inspect its location and specify the required behavior before strengthening
+a contract. The weekly sample rotates up to two edits per function using the
+campaign seed. Run `tools/verify/mutate.py "$silk" --all --list` to try the
+larger fixed selection. `gaps.log` tracks changes relative to known answers. Run the full
+`tools/verify/gaps.py` with Valgrind separately for borrow-checker cases.
+
+## Replay a finding
+
+Use the revision in `report.json` from CI. Select the same profile and seed
+in **Verifier reliability** or run the individual command in the report,
+substituting local paths. The default CI seed is the GitHub run ID.
+`--jobs` limits parallel work in the external tools. `--seconds` sets the
+work window for each randomized tool, by default 60 seconds. A batch already
+started can finish later. Very short windows may miss a measurement and fail.
+Machine speed and scheduling affect how many batches run. Use the particular
+seed, kind and batch in each finding and the saved Silk or SMT input for
+exact replay.
+
+No number of green runs certifies the whole prover. The suite samples
+programs and relies on the native execution environment and independent
+references. See [the verification guide](verification.md) for the meaning
+of a proof and [the handoff](verification-handoff.md) for known limitations.

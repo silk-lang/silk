@@ -552,6 +552,48 @@ class Shapes:
             total = do(self.pick('add sub'), total, part)
         do(self.pick('add sub eq mul'), total, r.choice(parts))
 
+    def widened_sum(self):
+        def wide(i): return self.t.add('zext', self.wide, i)
+        x, y, k = self.x, self.y, self.u
+        lhs = self.do('mul', wide(self.do('add', x, y)), k)
+        rhs = self.do('add', self.do('mul', wide(x), k), self.do('mul', wide(y), self.near(k)))
+        self.do('eq', lhs, rhs)
+
+    def cancelled_products(self):
+        x, y, k = self.words
+        lhs = self.do('mul', self.do('add', x, y), k)
+        rhs = self.do('add', self.do('mul', x, k), self.do('mul', y, self.near(k)))
+        self.do('eq', self.do('sub', lhs, rhs), self.near(self.number(0)))
+
+    def upper_product(self):
+        w = self.w
+        p = self.t.add('zext', w * 2, self.x)
+        q = self.t.add('zext', w * 2, self.y)
+        cut = self.random.choice([w, w, w - 1])
+        high = self.t.extract(self.do('mul', p, self.near(q)), cut, w)
+        self.do('ult', self.x, high)
+
+    def signed_fill(self):
+        w = self.w
+        sign = self.t.extract(self.x, self.random.choice([w - 1, w - 1, w - 2]), 1)
+        high = self.near(self.number(-1, self.wide - w))
+        filled = self.t.add('concat', self.wide, high, self.x)
+        self.t.choose(sign, filled, self.t.add('zext', self.wide, self.x))
+
+    def rotated_count(self):
+        k = self.t.variable(3)
+        other = self.near(self.do('sub', self.number(0, 3), k))
+        x = self.t.variable(8)
+        left = self.do('shl', x, self.t.add('zext', 8, k))
+        right = self.do('lshr', x, self.t.add('zext', 8, other))
+        word = self.do('or', left, right)
+        self.do('popcount', self.random.choice([word, self.t.choose(self.b, x, word)]))
+
+    def signed_division(self):
+        q = self.t.extract(self.y, 0, self.random.randrange(1, self.w + 1))
+        a, b = [self.t.add('sext', 33, i) for i in (self.x, q)]
+        self.do(self.pick('sdiv srem'), a, b)
+
     def narrow_division(self):
         n = 2 * self.w
         p, q = [self.near(self.t.extend(i, n)) for i in (self.x, self.y)]
@@ -560,9 +602,10 @@ class Shapes:
             self.t.extract(r, 0, self.w)
 
 
-HARD = [Shapes.cut_quotient, Shapes.rounded, Shapes.powers, Shapes.products, Shapes.narrow_division]
+HARD = [Shapes.cut_quotient, Shapes.rounded, Shapes.powers, Shapes.products, Shapes.narrow_division,
+        Shapes.widened_sum, Shapes.cancelled_products, Shapes.upper_product, Shapes.signed_division]
 EASY = [Shapes.swapped_choices, Shapes.flags, Shapes.ranges, Shapes.joined_comparison, Shapes.extended_comparison,
-        Shapes.opposite_arms, Shapes.pieces, Shapes.long_sum]
+        Shapes.opposite_arms, Shapes.pieces, Shapes.long_sum, Shapes.signed_fill, Shapes.rotated_count]
 
 
 def named(random):

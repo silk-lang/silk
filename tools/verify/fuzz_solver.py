@@ -490,8 +490,9 @@ def main():
                 with open(options.open, 'a') as f:
                     f.writelines(still_open)
     show_table(counts)
-    print('fuzz_solver, seed %d, %.0f s: %d contracts, %d wrong' % (
-        options.seed, time.time() - start, sum(counts.values()), wrong))
+    open_questions = sum(n for pair, n in counts.items() if 'unknown' in pair)
+    print('fuzz_solver, seed %d, %.0f s: %d contracts, %d wrong, %d undecided by one or both' % (
+        options.seed, time.time() - start, sum(counts.values()), wrong, open_questions))
     return 1 if wrong else 0
 
 

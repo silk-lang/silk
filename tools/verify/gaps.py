@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs one small program for each open gap of `silk verify` and the borrow checker, and says what is no longer so.
 
-    tools/verify/gaps.py path/to/silk [-j JOBS] [--only TEXT] [--list | --write]
+    tools/verify/gaps.py path/to/silk [-j JOBS] [--verify-only] [--only TEXT] [--list | --write]
 
 The programs are in gaps/, a few long ones are made by MADE below. The first line of each says what is wrong. The table
 gaps/expected.tsv has a line for each question:
@@ -25,8 +25,8 @@ Prints a line for each answer that changed: `closed` (now right), `BROKEN` (was 
 matter as much as the gaps: a change that closes a hole must not refuse them. --list prints the table and runs nothing,
 --write stores the new answers. Exit status 1 if something is BROKEN, 2 for a wrong call, else 0.
 
-Needs valgrind, and the standard library that belongs to the compiler: that of this checkout, or the one that STDLIB
-names. It takes about 30 seconds of processor time.
+Only run rows need valgrind. Use --verify-only for the verifier suite. The standard library defaults to this
+checkout and can be overridden with STDLIB. It takes about 30 seconds of processor time.
 """
 import argparse, collections, concurrent.futures, os, re, shlex, shutil, sys
 import common
@@ -109,7 +109,7 @@ MADE = {
     # Calls without contracts are followed 96 deep.
     'prove_calls_100.silk': lambda: calls(100) + 'fn top(x: &mut u32) ensures { *x == 1 } { k100(x) }\n',
     'prove_calls_60_ok.silk': lambda: calls(60) + 'fn top(x: &mut u32) ensures { *x == 1 } { k60(x) }\n',
-    # With several workers the same question is sometimes proved and sometimes unknown, by who comes first.
+    # A worker used to lose the effect of a deep call unless it had already proved one of the helpers.
     'prove_calls_400_changes.silk': lambda: calls(400, 50) + 'fn top(x: &mut u32) -> u32 ensures { result == 5 } {\n'
                                     '  k400(x)\n  var t = 0u32\n  k400(&mut t)\n  t = 5\n  k400(x)\n  return t\n}\n',
     # The time grows with the square of the depth or count, the cube of the closures, the fifth power of the wraps.
@@ -206,6 +206,7 @@ def main():
     parser.add_argument('silk', nargs='?', help='the compiler (not needed for --list)')
     parser.add_argument('-j', type=int, default=os.cpu_count(), metavar='JOBS', help='programs at the same time')
     parser.add_argument('--only', default='', metavar='TEXT', help='only lines whose file or gap has this text')
+    parser.add_argument('--verify-only', action='store_true', help='skip build and valgrind rows')
     parser.add_argument('--list', action='store_true', help='print the table and run nothing')
     parser.add_argument('--write', action='store_true', help='store the answers in the table')
     options = parser.parse_args()
@@ -213,12 +214,14 @@ def main():
         head, *lines = f.read().splitlines()
     rows = [Row(*line.split('\t')) for line in lines]
     chosen = [r for r in rows if options.only in r.file or options.only in r.gap]
+    if options.verify_only:
+        chosen = [r for r in chosen if r.ask.split()[0] not in ('run', 'build')]
     if options.list:
         for r in chosen:
             print('%-7s %-46s %s\n%8stoday %s\n%8sright %s   [%s]'
                   % ('open' if is_open(r, r.today) else 'right', r.file, r.ask, '', r.today, '', r.right, r.gap))
         return 0
-    if not options.silk or not shutil.which('valgrind'):
+    if not options.silk or (any(r.ask.split()[0] == 'run' for r in chosen) and not shutil.which('valgrind')):
         parser.error('valgrind is missing (apt install valgrind)' if options.silk else 'the path of silk is missing')
     for name in {r.file for r in chosen} & set(MADE):
         with open(os.path.join(common.TEMP, name), 'w') as f:

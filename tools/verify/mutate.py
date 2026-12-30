@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Changes one token of a function at a time and asks `silk verify` whether a contract notices.
 
-    tools/verify/mutate.py path/to/silk [--only TEXT] [--max N] [--jobs N] [--all] [--list] [--budget N]
+    tools/verify/mutate.py path/to/silk [--only TEXT] [--max N] [--jobs N] [--all] [--list] [--budget N] [--seed N]
 
 A change that is still proved ("survives") is either an equivalent program or something that the contract does
 not say. Read the survivors with --list: a wrong program among them shows a clause that is missing.
@@ -12,7 +12,8 @@ have no contract of their own but stand in the contract of another function. Cla
 By default the functions of the standard library, with at most 5 changes for each: about a minute. --all also takes
 the compiler, with the budget that its contracts need, and up to 10 changes for each function: a few minutes.
 --only keeps the functions whose name (`encoding/hex.decode`) contains TEXT, in the library and the compiler. The
-choice of changes is random but the same in every run over the same sources.
+choice of changes is reproducible on the same sources. --seed rotates both the kinds of changes and the
+sites within each kind. Omit it to repeat the original selection.
 
 The checkout is copied to a temp folder and only the copy is changed.
 
@@ -164,16 +165,20 @@ def changes(text, function):
         yield Change('drop', m.start(1), m.end(1), '')
 
 
-def choose(text, function, label, most):
+def choose(text, function, label, most, seed=None):
     """At most `most` changes, in turn from each kind, so that no kind crowds out the others."""
     kinds = collections.OrderedDict()
     for change in changes(text, function):
         kinds.setdefault(change.kind, []).append(change)
-    for same in kinds.values():
-        random.Random(label).shuffle(same)
+    groups = list(kinds.values())
+    sample = random.Random(f'{seed}:{label}') if seed is not None else None
+    if sample:
+        sample.shuffle(groups)
+    for same in groups:
+        (sample or random.Random(label)).shuffle(same)
     order = []
-    while any(kinds.values()):
-        order += [same.pop() for same in kinds.values() if same]
+    while any(groups):
+        order += [same.pop() for same in groups if same]
     return order[:most]
 
 
@@ -186,7 +191,7 @@ class Tree:
         shutil.copytree(common.STDLIB, os.path.join(self.path, LIBRARY))
         shutil.copytree(os.path.join(common.REPO, COMPILER), os.path.join(self.path, COMPILER))
 
-    def prove(self, entry):
+    def prove(self, entry, edit=None):
         """(exit status, number of partial contracts) or 'invalid' when it does not compile, or HANG."""
         area = area_of(entry)
         command = [self.silk, 'verify', '--stdlib', os.path.join(self.path, LIBRARY),
@@ -196,6 +201,8 @@ class Tree:
         result = common.start(command + [os.path.join(self.path, entry)], timeout=60)
         if result.code == common.HANG:
             return common.HANG
+        if common.crashed(result):
+            raise RuntimeError(f'compiler exited {result.code} on {edit or entry}: {result.text[-500:]}')
         if common.codes(result.text) or not re.search(r'\d+ contracts?:', result.text):
             return 'invalid'
         # "Not checked" and "conditional" end with 0 too, but then a contract has not noticed anything.
@@ -210,7 +217,7 @@ class Tree:
         try:
             with open(path, 'w') as f:
                 f.write(text[:change.start] + change.new + text[change.end:])
-            found = self.prove(entry)
+            found = self.prove(entry, f'{file}:{describe(text, change)}')
         finally:
             with open(path, 'w') as f:
                 f.write(text)
@@ -286,6 +293,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('silk', help='the compiler to ask')
     parser.add_argument('--only', default='', metavar='TEXT', help='only functions whose name contains TEXT')
+    parser.add_argument('--seed', type=int, metavar='N', help='sample a different set of changes')
     parser.add_argument('--max', type=int, metavar='N',
                         help='at most N changes for each function (5, or 10 with --all)')
     parser.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 1), metavar='N')
@@ -322,7 +330,7 @@ def main():
                 continue
             for label, function in chosen:
                 tried = [(change, pool.submit(with_tree, Tree.try_change, file, entry, base, change))
-                         for change in choose(text, function, label, most)]
+                         for change in choose(text, function, label, most, options.seed)]
                 if tried:
                     rows.append((file, text, label, tried))
         total = report(rows, options.list)

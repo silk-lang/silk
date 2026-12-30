@@ -1,14 +1,15 @@
 # Tools for `silk verify` and the borrow checker
 
 These look for wrong proofs, for borrows that outlive their value, and for
-contracts that promise too little. Run them by hand after a change to
-`compiler/src/lang/verify`, `lang/borrow_check` or a contract. No suite or CI
-step runs them: they are random or slow, and what they find becomes a small
-test of its own.
+contracts that promise too little. The [validation guide](../../docs/verification-validation.md)
+describes the PR, release, nightly and weekly profiles, their gates and how
+to replay findings. Run individual tools while working on a change and
+reduce each finding to a small regression case.
 
 [The handoff](../../docs/verification-handoff.md#keep-checking) says which one
 to run after which change, what each cannot see, and what is still open.
 
+    tools/verify/campaign.py path/to/silk --profile pr  # finite probe and verifier regressions
     tools/verify/gaps.py path/to/silk             # the known gaps: open, closed or broken
     tools/verify/corpus.py path/to/silk           # programs that try to break the borrow checker
     tools/verify/fuzz_programs.py path/to/silk    # random programs: proofs against real runs
@@ -22,7 +23,8 @@ to run after which change, what each cannot see, and what is still open.
 stores new ones. `STDLIB` names another standard library than that of this
 checkout. The rest of each tool is explained by `--help`.
 
-Needs Python 3.12 or newer and Linux; `gaps.py` also needs `valgrind`, and
+Needs Python 3.12 or newer and Linux; `gaps.py` needs `valgrind` for run rows
+(use `--verify-only` to skip them), and
 `fuzz_solver.py`, `check_rules.py` and `compare_z3.py` need Z3
 (`python3 -m pip install z3-solver`). Python, because Z3 has a package for it
 and the rest only starts programs and compares what they print.
