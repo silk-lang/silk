@@ -103,8 +103,11 @@ MADE = {
     'crash_build_ifs.silk': lambda: nested_ifs(20000),
     'crash_build_ifs_ok.silk': lambda: nested_ifs(1000),
     'crash_build_closures.silk': lambda: nested(20000, 'const f = || { ', '}', end='\n return 0 }\n'),
-    # A constant table of more than 256 elements is not looked into.
-    'prove_table_257.silk': lambda: table(257),
+    # At 257 entries the verifier switches from individual choices to a range.
+    # The first and last entries are the only witnesses against the tighter bounds.
+    'prove_table_257.silk': lambda: table(257) + (
+        'fn tooHigh(i: usize) -> u32 requires { i < 257 } ensures { result > 0 } { return T[i] }\n'
+        'fn tooLow(i: usize) -> u32 requires { i < 257 } ensures { result < 256 } { return T[i] }\n'),
     'prove_table_256_ok.silk': lambda: table(256),
     # Calls without contracts are followed 96 deep.
     'prove_calls_100.silk': lambda: calls(100) + 'fn top(x: &mut u32) ensures { *x == 1 } { k100(x) }\n',

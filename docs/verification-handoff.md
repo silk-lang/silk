@@ -10,7 +10,7 @@ How contracts work for users is in [Contracts and proofs](verification.md). The 
 | --- | --- |
 | Standard library | 110 contracts on Linux x86-64, 71 `proved` and 39 `partial`. Each implementation of an interface method and each generic instance counts separately |
 | Compiler | 38 contracts, and 3 that they rely on, all `proved` with `--budget 30000000` |
-| Reach | 82 of 6,723 library functions and 38 of 18,936 compiler functions have a contract. Only 9 of the 1,803 library functions with `unsafe` do |
+| Reach | 82 of 6,723 library functions and 38 of 18,938 compiler functions have a contract. Only 9 of the 1,803 library functions with `unsafe` do |
 | Independent checks | The local weekly profile with seed 171027 compared 2,013 exported questions against Z3. It found zero contradictions. On 189 questions at least one solver was undecided. |
 | Proofs that say too little | Yes, across calls. See [below](#2-proved-can-say-less-than-you-think) |
 | Borrow checker | No way is known for safe code to read freed memory, and one for code that uses a raw pointer. See [below](#1-code-that-still-reads-freed-memory) |
@@ -33,7 +33,7 @@ build/stage1/silk --stdlib stdlib --root compiler/src -o "$silk" compiler/src/ma
 python3 tools/verify/gaps.py "$silk" --verify-only
 ```
 
-The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `65 questions, 0 broken, 31 open`, with the number of each kind. When an answer changes it prints that too. Omit `--verify-only` for the build and Valgrind rows too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
+The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `65 questions, 0 broken, 30 open`, with the number of each kind. When an answer changes it prints that too. Omit `--verify-only` for the build and Valgrind rows too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
 
 ## Rules that must hold
 
@@ -85,7 +85,6 @@ See the [arithmetic notes](verification-arithmetic.md) for the six newly proved 
 | `vec-element-with-vec-as-mut-argument` | `f(&mut rows[i])` where a row holds a `Vec` | State that the buffer that a live `Vec` owns lies outside of the object that holds the `Vec`. | weeks |
 | `signed-product-bound`, `product-grows-in-both-factors`, `division-by-unknown-sums` | For `i64`, `a, b` in -10..10 give `a * b <= 100` | Four rules for `reason.silk`. Each one needs `check_rules.py` or `fuzz_solver.py` with cases that wrap. | days each |
 | `by-value-opaque-payload` | A `Result<Option<bool>, u32>` or a `[9]bool` as a parameter by value | `lower_ssa/contracts.silk:549`: a nested payload gets no facts about its bools. | days |
-| `constant-table-over-256-unknown` | A table lookup with more than 256 entries | Keep the least and the largest value of the table (`memory.silk:172`). | days |
 | `clause-ignores-callee-contract` | A clause calls a function with a loop, and the message asks for an `invariant` that is there | First correct the message. | hours |
 | `windows-wasm64-result-by-pointer` | A loop passes a mutable slice to an interface on Windows and wasm64. A repeated call passes a reference inside a large struct. | Track the references inside values passed indirectly and check what the implementation retains. | days |
 | `windows-i128-results`, `wasm32-addresses` | Functions that return 128 bits on Windows; nearly everything on wasm32 | Model the move of a whole vector value; give the memory model the pointer width. | hours; weeks |
