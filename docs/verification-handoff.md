@@ -18,6 +18,8 @@ How contracts work for users is in [Contracts and proofs](verification.md). The 
 
 Read the [validation guide](verification-validation.md) for the pull request, nightly, weekly and release suites. The release profile verifies Linux x86-64 and macOS arm64 configurations on a Linux host. The [SAT checker](proof-certificates.md) checks individual refutations. It leaves earlier reasoning and translation in the trusted code. The samples here describe particular runs. The local run used 12 seconds per randomized tool. Use the latest campaign report for current counts.
 
+See the [remaining work plan](verification-roadmap.md) for priorities and checks for each stage.
+
 ## Set up
 
 Use Linux x86-64 and Python 3.12 or newer. The memory checks need Valgrind. For independent solver checks, install Z3 as described in the validation guide.
@@ -85,7 +87,7 @@ See the [arithmetic notes](verification-arithmetic.md) for the six newly proved 
 | `vec-element-with-vec-as-mut-argument` | `f(&mut rows[i])` where a row holds a `Vec` | State that the buffer that a live `Vec` owns lies outside of the object that holds the `Vec`. | weeks |
 | `signed-product-bound`, `product-grows-in-both-factors`, `division-by-unknown-sums` | For `i64`, `a, b` in -10..10 give `a * b <= 100` | Four rules for `reason.silk`. Each one needs `check_rules.py` or `fuzz_solver.py` with cases that wrap. | days each |
 | `by-value-opaque-payload` | A `Result<Option<bool>, u32>` or a `[9]bool` as a parameter by value | `lower_ssa/contracts.silk:549`: a nested payload gets no facts about its bools. | days |
-| `clause-ignores-callee-contract` | A clause calls a function with a loop, and the message asks for an `invariant` that is there | First correct the message. | hours |
+| `clause-ignores-callee-contract` | A clause calls a function with a loop. Silk now explains the unrolling limit. | Find a way to use the invariant while proving that evaluating the clause terminates and has no side effects. | hours |
 | `windows-wasm64-result-by-pointer` | A loop passes a mutable slice to an interface on Windows and wasm64. A repeated call passes a reference inside a large struct. | Track the references inside values passed indirectly and check what the implementation retains. | days |
 | `windows-i128-results`, `wasm32-addresses` | Functions that return 128 bits on Windows; nearly everything on wasm32 | Model the move of a whole vector value; give the memory model the pointer width. | hours; weeks |
 

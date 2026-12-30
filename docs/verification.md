@@ -191,7 +191,7 @@ Ordinary verification starts at the contracts reached from the entry. A proof of
 
 An audit scans the source root for unimported `.silk` files containing `requires` or `ensures`. It reports the first clause in each such file. Verify those files with an appropriate entry. The scan omits `.git` and reports unreadable paths and symbolic links without descending through them. Choose a specific source root. An audit checks one build configuration and cannot cover code disabled by configuration, uninstantiated bodies, all external callers or every unsafe assumption.
 
-An audit reports raw pointer assumptions and calls with unknown behavior. It treats proofs relying on them as `unknown`. An incomplete scan, missed file, partial proof or unresolved goal gives status 3. A confirmed failure takes precedence. The audit bypasses saved reports and proofs and cannot be combined with `--filter`. Ordinary verification still accepts partial proofs and the assumptions below. Both modes return 3 when no contract is selected across the requested targets.
+An audit reports raw pointer assumptions and calls with unknown behavior. For each affected proof, Silk points to the first such call it encountered, including calls inside helpers. It names the callee when known. It treats proofs relying on them as `unknown`. An incomplete scan, missed file, partial proof or unresolved goal gives status 3. A confirmed failure takes precedence. The audit bypasses saved reports and proofs and cannot be combined with `--filter`. Ordinary verification still accepts partial proofs and the assumptions below. Both modes return 3 when no contract is selected across the requested targets.
 
 ## What a proof takes for granted
 
