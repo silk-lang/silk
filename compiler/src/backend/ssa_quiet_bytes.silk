@@ -1,0 +1,671 @@
+//! Passes over the bytes for which a loop does nothing, sixteen at a time.
+//!
+//! A loop that decides whether a name needs quotes asks a lot about each byte: whether it is a control character, a space
+//! or one of those with a meaning. For a letter it only goes on to the next. How it asks does not matter here: `turn`
+//! takes the loop's turn for a byte as a machine would, along branches, through tables and loops over constant texts, and
+//! finds out whether all it leaves behind is the next index. Done for each of the 256 bytes, that gives the quiet ones.
+//!
+//! `accelerate` then puts a search for the first byte that is not quiet into the ways back to the loop's header. It may
+//! stop for others as well: it only knows the few ranges that have most of what texts are made of. The loop as it was
+//! takes the turn for the byte that was found.
+//!
+//! The search starts only after a turn for a byte that it knows to be quiet, for where there are special ones there are
+//! often more. The first turn is always the loop's own. The search reads bytes that the loop might not have read, but never from
+//! another page. As in `ssa_byte_search`, addresses are made from integers, so that LLVM does not take them to stay inside
+//! an object.
+import backend.ssa_appends { loopBody }
+import backend.ssa_byte_classes { ByteRange, ByteSet, KnownData, rangesOf }
+import backend.ssa_byte_pairs { Limit, belowLimit, isSignedOrder, lanesIn, turnsTo, with, withEnding }
+import backend.ssa_byte_search { Around, MOST_BLOCKS, isOutside }
+import backend.ssa_data { DataObject, contentsOf }
+import backend.ssa_folding { evaluate, holds, isIntegerPredicate, signExtended }
+import backend.ssa_function {
+  Binary, BlockExit, Cast, ConstantForm, Count, Kind, Operation, Predicate, SsaFunction, expectTrue as usuallyTrue, masked, none
+}
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const MOST_LIMITS: usize = 3
+const MOST_WAYS: usize = 4
+// Of a turn, with those of the loops inside.
+const MOST_STEPS: usize = 600
+// A turn that takes no more than these is not worth a look at sixteen bytes.
+const FEW_STEPS: usize = 16
+// Of the ranges the search knows.
+const MOST_RUNS: usize = 3
+
+// What is known of a value on a turn.
+enum Form {
+  Unknown,
+  // The number `bits`.
+  Bits,
+  // The address `bits` bytes into the known object `object`.
+  Place,
+  // What the header's parameter `bits` was when the turn began.
+  Kept,
+  // `bits` more than the index was.
+  Next,
+  // The address `bits` bytes past that of the byte.
+  Text,
+}
+
+struct Fact {
+  form: Form,
+  bits: u64,
+  object: usize,
+}
+
+struct Way { block: usize, edge: usize }
+
+owned struct Walk {
+  header: usize,
+  // The position of the index among the header's parameters, and what the text starts at.
+  at: usize,
+  base: u64,
+  facts: Vec<Fact>,
+  // The turn each fact belongs to, or the loop when it is one of a value from outside.
+  stamps: Vec<u32>,
+  now: u32,
+  loopStamp: u32,
+  given: Vec<Fact>,
+  steps: usize,
+  blocks: usize,
+  limits: [3]Limit,
+  limitCount: usize,
+  // Whether a turn depends on the index not being zero.
+  isPast: bool,
+  ways: [4]Way,
+  wayCount: usize,
+}
+
+fn unknown() -> Fact { return Fact { .form = .Unknown, .bits = 0, .object = 0 } }
+
+fn number(bits: u64) -> Fact { return Fact { .form = .Bits, .bits = bits, .object = 0 } }
+
+fn isNumber(fact: Fact) -> bool { return fact.form == Form.Bits }
+
+fn producer(f: &SsaFunction, value: u64) -> usize {
+  if (value == none() || f.isConstant(value)) { return NONE }
+  return f.producerOf(value)
+}
+
+// The address behind `value`, which may be held in a word.
+fn stripped(f: &SsaFunction, value: u64) -> u64 {
+  const id = producer(f, value)
+  if (id == NONE) { return value }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    if (operation == Cast.IntToPtr || operation == Cast.PtrToInt) { return f.operandsOf(id)[0] }
+  }
+  return value
+}
+
+fn isSame(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false }
+  for (var i = 0usize; i < left.len; i++) { if (left[i] != right[i]) { return false } }
+  return true
+}
+
+fn objectAt(data: &KnownData, object: usize) -> &DataObject {
+  if (object < data.first.len) { return &data.first[object] }
+  const rest = object - data.first.len
+  return rest < data.second.len ? &data.second[rest] : &data.third[rest - data.second.len]
+}
+
+// The place `at` bytes into the constant object `name`.
+fn placeIn(data: &KnownData, name: &[u8], at: u64) -> Fact {
+  const count = data.first.len + data.second.len + data.third.len
+  for (var i = 0usize; i < count; i++) {
+    const object = objectAt(data, i)
+    if (object.readonly && !object.local && isSame(object.symbol.asBytes(), name)) { return Fact { .form = .Place, .bits = at, .object = i } }
+  }
+  return unknown()
+}
+
+// What a load of `kind` finds at `place`.
+fn loadedFrom(data: &KnownData, place: Fact, kind: Kind) -> Fact {
+  const object = objectAt(data, place.object)
+  const size = @cast<u64>(kind.bits / 8)
+  const length = @cast<u64>(object.image.asBytes().len)
+  if (kind.isVector() || !(kind.isInteger() || kind.isAddress()) || kind.bits < 8 || kind.bits > 64 || place.bits > length || length - place.bits < size) { return unknown() }
+  const pointers = object.pointers.asSlice()
+  for (var i = 0usize; i < pointers.len; i++) {
+    const from = @cast<u64>(pointers[i].offset)
+    if (from == place.bits && @cast<u64>(pointers[i].size) == size && pointers[i].blockTag == 0) { return placeIn(data, pointers[i].symbol.asBytes(), pointers[i].addend) }
+    if (from < place.bits + size && place.bits < from + @cast<u64>(pointers[i].size)) { return unknown() }
+  }
+  const image = contentsOf(object)
+  var read: u64 = 0
+  for (var i = size; i > 0; i--) { read = (read << 8) | @cast<u64>(image[@cast<usize>(place.bits + i - 1)]) }
+  return number(read)
+}
+
+fn movedBy(place: Fact, by: u64) -> Fact { return Fact { .form = place.form, .bits = place.bits + by, .object = place.object } }
+
+// What is known of a value from outside the loop.
+fn outsideFact(f: &SsaFunction, data: &KnownData, value: u64, depth: usize) -> Fact {
+  if (f.isBits(value)) { return number(masked(f.constantOf(value).low, f.kindOf(value).bits)) }
+  if (f.isConstant(value)) {
+    const constant = f.constantOf(value)
+    return constant.form == ConstantForm.Symbol ? placeIn(data, f.symbolName(constant.symbol), constant.low) : unknown()
+  }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0) { return unknown() }
+  const inst = f.instructionRef(id)
+  match inst.operation {
+    Operation.Load { offset, isVolatile, .. } => {
+      const place = outsideFact(f, data, f.operandsOf(id)[0], depth - 1)
+      return place.form == Form.Place && !isVolatile ? loadedFrom(data, movedBy(place, offset), inst.kind) : unknown()
+    },
+    Operation.Offset { offset } => {
+      const place = outsideFact(f, data, f.operandsOf(id)[0], depth - 1)
+      return place.form == Form.Place ? movedBy(place, offset) : unknown()
+    },
+    _ => { return unknown() },
+  }
+}
+
+fn factOf(f: &SsaFunction, around: &Around, w: &mut Walk, value: u64) -> Fact {
+  const at = @cast<usize>(value)
+  const stamp = w.stamps.asSlice()[at]
+  if (stamp == w.now || stamp == w.loopStamp) { return w.facts.asSlice()[at] }
+  if (!isOutside(f, around.graph, w.header, value)) { return unknown() }
+  const found = outsideFact(f, around.data, value, 4)
+  w.facts.asMutSlice()[at] = found
+  w.stamps.asMutSlice()[at] = w.loopStamp
+  return found
+}
+
+fn learn(w: &mut Walk, value: u64, fact: Fact) {
+  w.facts.asMutSlice()[@cast<usize>(value)] = fact
+  w.stamps.asMutSlice()[@cast<usize>(value)] = w.now
+}
+
+// What a comparison of the index with `value` answers on a turn that is not the first and does not end at a limit, which
+// it notes. The index, or what follows it, is the operand `side`.
+fn askIndex(f: &SsaFunction, around: &Around, w: &mut Walk, predicate: Predicate, side: usize, past: u64, value: u64, other: Fact) -> Fact {
+  if (past > 1 || !f.kindOf(value).equals(Kind.integer(64))) { return unknown() }
+  if (isNumber(other) && other.bits <= 1 && !isSignedOrder(predicate)) {
+    // The index is at least one.
+    const isLeast = other.bits == 0 || past == 1
+    const isAbove = side == 0 ? predicate == Predicate.Ugt : predicate == Predicate.Ult
+    const isBelow = side == 0 ? predicate == Predicate.Ule : predicate == Predicate.Uge
+    const reaches = side == 0 ? predicate == Predicate.Uge : predicate == Predicate.Ule
+    const misses = side == 0 ? predicate == Predicate.Ult : predicate == Predicate.Ugt
+    if (isLeast && (isAbove || isBelow || predicate == Predicate.Ne || predicate == Predicate.Eq)) {
+      w.isPast = true
+      return number(isAbove || predicate == Predicate.Ne ? 1 : 0)
+    }
+    if (reaches || misses) {
+      w.isPast = true
+      return number(reaches ? 1 : 0)
+    }
+  }
+  if (!isOutside(f, around.graph, w.header, value)) { return unknown() }
+  const edge = belowLimit(predicate, side)
+  if (edge > 1) { return unknown() }
+  const isSigned = isSignedOrder(predicate)
+  for (var i = 0usize; i < w.limitCount; i++) {
+    const known = w.limits[i]
+    if (known.value == value && known.isNext == (past == 1) && known.isSigned == isSigned) { return number(edge == 0 ? 1 : 0) }
+  }
+  if (w.limitCount == MOST_LIMITS) { return unknown() }
+  w.limits[w.limitCount] = Limit { .at = w.at, .value = value, .isNext = past == 1, .isSigned = isSigned }
+  w.limitCount++
+  return number(edge == 0 ? 1 : 0)
+}
+
+// Takes the instruction `id` where the byte is `byte`. Answers false when it does more than find a value.
+fn step(f: &SsaFunction, around: &Around, w: &mut Walk, id: usize, byte: u64) -> bool {
+  const inst = f.instructionRef(id)
+  if (inst.operation.hasSideEffects() || inst.operation.isVolatile()) { return false }
+  const kind = inst.kind
+  const ops = f.operandsOf(id)
+  if (inst.result == none()) { return false }
+  var fact = unknown()
+  match inst.operation {
+    Operation.Load { offset, .. } => {
+      const place = factOf(f, around, w, ops[0])
+      if (place.form == Form.Text) { if (place.bits + offset == 0 && kind.equals(Kind.integer(8))) { fact = number(byte) } }
+      else if (place.form == Form.Place) { fact = loadedFrom(around.data, movedBy(place, offset), kind) }
+    },
+    Operation.Offset { offset } => {
+      const place = factOf(f, around, w, ops[0])
+      if (place.form == Form.Text || place.form == Form.Place) { fact = movedBy(place, offset) }
+    },
+    Operation.Index { .. } => {
+      const index = factOf(f, around, w, ops[1])
+      if (index.form == Form.Next && stripped(f, ops[0]) == w.base) { fact = Fact { .form = .Text, .bits = index.bits, .object = 0 } }
+      else if (isNumber(index) && f.kindOf(ops[1]).bits == 64) {
+        const place = factOf(f, around, w, ops[0])
+        if (place.form == Form.Text || place.form == Form.Place) { fact = movedBy(place, index.bits) }
+      }
+    },
+    Operation.Binary { operation } => {
+      const x = factOf(f, around, w, ops[0])
+      const y = factOf(f, around, w, ops[1])
+      if (isNumber(x) && isNumber(y) && kind.isInteger() && !kind.isVector() && kind.bits <= 64) {
+        const result = evaluate(operation, x.bits, y.bits, kind.bits)
+        if (!result.valid) { return false }
+        fact = number(result.bits)
+      } else if (operation == Binary.Add && x.form == Form.Next && isNumber(y)) { fact = movedBy(x, y.bits) }
+      else if (operation == Binary.Add && y.form == Form.Next && isNumber(x)) { fact = movedBy(y, x.bits) }
+      else if (operation == Binary.Sub && x.form == Form.Next && isNumber(y)) { fact = movedBy(x, 0 - y.bits) }
+    },
+    Operation.Compare { predicate } => {
+      if (isIntegerPredicate(predicate) && !kind.isVector() && f.kindOf(ops[0]).bits <= 64) {
+        const x = factOf(f, around, w, ops[0])
+        const y = factOf(f, around, w, ops[1])
+        if (isNumber(x) && isNumber(y)) { fact = number(holds(predicate, x.bits, y.bits, f.kindOf(ops[0]).bits) ? 1 : 0) }
+        else if (x.form == Form.Next && y.form != Form.Next) { fact = askIndex(f, around, w, predicate, 0, x.bits, ops[1], y) }
+        else if (y.form == Form.Next && x.form != Form.Next) { fact = askIndex(f, around, w, predicate, 1, y.bits, ops[0], x) }
+      }
+    },
+    Operation.Select => {
+      const test = factOf(f, around, w, ops[0])
+      if (isNumber(test) && !f.kindOf(ops[0]).isVector()) { fact = factOf(f, around, w, test.bits != 0 ? ops[1] : ops[2]) }
+    },
+    Operation.Cast { operation } => {
+      const x = factOf(f, around, w, ops[0])
+      const from = f.kindOf(ops[0])
+      if (isNumber(x) && kind.isInteger() && from.isInteger() && !kind.isVector() && !from.isVector() && kind.bits <= 64) {
+        if (operation == Cast.SExt) { fact = number(masked(signExtended(x.bits, from.bits), kind.bits)) }
+        else if (operation == Cast.ZExt || operation == Cast.Trunc) { fact = number(masked(x.bits, kind.bits)) }
+      }
+    },
+    _ => {},
+  }
+  learn(w, inst.result, fact)
+  return true
+}
+
+// Whether the loop only goes to the next byte after `byte`, on a turn that is not its first. Notes how it gets there.
+fn turn(f: &SsaFunction, around: &Around, w: &mut Walk, byte: u64) -> Result<bool, AllocError> {
+  w.now++
+  w.steps = 0
+  w.blocks = 0
+  const params = f.block(w.header).parameters.asSlice()
+  for (var i = 0usize; i < params.len; i++) {
+    const fact = Fact { .form = i == w.at ? Form.Next : Form.Kept, .bits = i == w.at ? 0u64 : @cast<u64>(i), .object = 0 }
+    learn(w, params[i], fact)
+  }
+  var block = w.header
+  while (true) {
+    const now = f.block(block)
+    const ids = now.instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      w.steps++
+      if (w.steps > MOST_STEPS || !step(f, around, w, ids[i], byte)) { return .Ok(false) }
+    }
+    w.steps++
+    w.blocks++
+    if (w.steps > MOST_STEPS) { return .Ok(false) }
+    var edge: usize = 0
+    if (now.exit == BlockExit.Branch || now.exit == BlockExit.Switch) {
+      const value = factOf(f, around, w, now.value)
+      if (!isNumber(value)) { return .Ok(false) }
+      if (now.exit == BlockExit.Branch) { edge = value.bits != 0 ? 0 : 1 }
+      else {
+        const cases = now.cases.asSlice()
+        const bits = f.kindOf(now.value).bits
+        for (var i = 0usize; i < cases.len && edge == 0; i++) { if (masked(cases[i], bits) == value.bits) { edge = i + 1 } }
+      }
+    } else if (now.exit != BlockExit.Jump) { return .Ok(false) }
+    const taken = &now.edges.asSlice()[edge]
+    if (!around.inside[taken.block]) { return .Ok(false) }
+    const args = taken.arguments.asSlice()
+    w.given.clear()
+    for (var i = 0usize; i < args.len; i++) {
+      const fact = factOf(f, around, w, args[i])
+      try w.given.push(fact)
+    }
+    if (taken.block == w.header) {
+      for (var i = 0usize; i < args.len; i++) {
+        const fact = w.given.asSlice()[i]
+        if (i == w.at ? fact.form != Form.Next || fact.bits != 1 : fact.form != Form.Kept || fact.bits != @cast<u64>(i)) { return .Ok(false) }
+      }
+      for (var i = 0usize; i < w.wayCount; i++) { if (w.ways[i].block == block && w.ways[i].edge == edge) { return .Ok(true) } }
+      if (w.wayCount == MOST_WAYS) { return .Ok(false) }
+      w.ways[w.wayCount] = Way { .block = block, .edge = edge }
+      w.wayCount++
+      return .Ok(true)
+    }
+    const names = f.block(taken.block).parameters.asSlice()
+    for (var i = 0usize; i < args.len; i++) {
+      const fact = w.given.asSlice()[i]
+      learn(w, names[i], fact)
+    }
+    block = taken.block
+  }
+}
+
+// As `turn`, and forgets the limits of a turn that is not quiet.
+fn isQuiet(f: &SsaFunction, around: &Around, w: &mut Walk, byte: u64) -> Result<bool, AllocError> {
+  const count = w.limitCount
+  const isPast = w.isPast
+  if (try turn(f, around, w, byte)) { return .Ok(true) }
+  w.limitCount = count
+  w.isPast = isPast
+  return .Ok(false)
+}
+
+// How much of a text is likely to be this byte. All those outside ASCII together count less than the digits.
+fn weightOf(byte: usize) -> usize {
+  if (byte >= 97 && byte <= 122) { return 32 }
+  if ((byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57)) { return 16 }
+  return byte < 128 ? 8 : 1
+}
+
+// The bytes outside the few runs of `quiet` that texts have most of.
+fn stopsFor(quiet: &ByteSet) -> ByteSet {
+  var left = *quiet
+  var stops = ByteSet.empty()
+  var known = ByteSet.empty()
+  for (var runs = 0usize; runs < MOST_RUNS; runs++) {
+    var best: usize = 0
+    var from: usize = 0
+    var to: usize = 0
+    var start: usize = 0
+    var weight: usize = 0
+    for (var i = 0usize; i < 256; i++) {
+      if (!left.has(i)) {
+        start = i + 1
+        weight = 0
+        continue
+      }
+      weight += weightOf(i)
+      if (weight > best) {
+        best = weight
+        from = start
+        to = i + 1
+      }
+    }
+    var chosen = ByteSet.empty()
+    for (var i = from; i < to; i++) { chosen.add(i) }
+    known.addAll(&chosen, false)
+    for (var i = 0usize; i < 4; i++) { left.words[i] &= ~chosen.words[i] }
+  }
+  stops.addAll(&known, true)
+  return stops
+}
+
+fn nothing() -> &'static [u64] {
+  var empty: &'static [u64] = {}
+  return empty
+}
+
+// Whether `byte` is none of `stops`.
+fn isQuietByte(f: &mut SsaFunction, byte: u64, stops: &ByteSet) -> Result<u64, AllocError> {
+  var quiet = ByteSet.empty()
+  quiet.addAll(stops, true)
+  var ranges: [6]ByteRange = {}
+  var isInverse = false
+  const count = rangesOf(&quiet, &mut isInverse, &mut ranges)
+  var found = try f.integer(1, 0)
+  for (var i = 0usize; i < count; i++) {
+    const isIn = try lanesIn(f, byte, ranges[i])
+    found = i == 0 ? isIn : try f.binary(Binary.Or, found, isIn)
+  }
+  if (!isInverse) { return .Ok(found) }
+  return with(f, Binary.Xor, found, 1)
+}
+
+fn emit(f: &mut SsaFunction, w: &Walk, stops: &ByteSet, graph: &SsaGraph, byte: u64) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const word = Kind.integer(64)
+  const lanes = Kind.vector(Kind.integer(8), 16)
+  const place = f.block(w.header).startPlace
+  f.locate(place)
+  const front = try f.newBlock()
+  const wide = try f.newBlock()
+  var params = Vec<u64>.new(a)
+  for (var k = 0usize; k < f.block(w.header).parameters.len(); k++) {
+    const kind = f.kindOf(f.block(w.header).parameters.asSlice()[k])
+    const param = try f.addParameter(front, kind)
+    try params.push(param)
+  }
+  var args = Vec<u64>.new(a)
+  const reader = f.instructionRef(f.producerOf(byte)).block
+  for (var i = 0usize; i < w.wayCount; i++) {
+    const way = w.ways[i]
+    args.clear()
+    try args.pushSlice(f.block(way.block).edges.asSlice()[way.edge].arguments.asSlice())
+    if (!graph.dominates(reader, way.block)) {
+      _ = try f.setEdge(way.block, way.edge, front, args.asSlice())
+      continue
+    }
+    const asks = try f.newBlock()
+    f.startBlock(asks)
+    const isKnown = try isQuietByte(f, byte, stops)
+    _ = try f.branchWith(isKnown, front, args.asSlice(), w.header, args.asSlice())
+    _ = try f.setEdge(way.block, way.edge, asks, nothing())
+  }
+
+  f.startBlock(front)
+  const index = params.asSlice()[w.at]
+  const bits = f.kindOf(w.base).equals(word) ? w.base : try f.cast(Cast.PtrToInt, w.base, word)
+  const start = try f.binary(Binary.Add, bits, index)
+  const into = try with(f, Binary.And, start, 4095)
+  const last = try f.integer(64, 4080)
+  var goes = try f.compare(Predicate.Ule, into, last)
+  if (w.isPast) {
+    const zero = try f.integer(64, 0)
+    const isPast = try f.compare(Predicate.Ne, index, zero)
+    goes = try f.binary(Binary.And, goes, isPast)
+  }
+  var rests: [3]u64 = {}
+  for (var k = 0usize; k < w.limitCount; k++) {
+    const limit = w.limits[k]
+    rests[k] = try turnsTo(f, &limit, index, &mut goes)
+  }
+  _ = try f.branchWith(goes, wide, nothing(), w.header, params.asSlice())
+
+  f.startBlock(wide)
+  const address = f.addressKind()
+  const there = try f.cast(Cast.IntToPtr, start, address)
+  const vector = try f.load(lanes, there, 0, 1)
+  const zeros = try f.constant(lanes, 0)
+  const ending = try withEnding(f, vector, stops, none())
+  const isGoing = try f.compare(Predicate.Eq, ending, zeros)
+  const going = try f.cast(Cast.Bitcast, isGoing, Kind.integer(16))
+  const ends = try with(f, Binary.Xor, going, 0xffff)
+  const found = try f.cast(Cast.ZExt, ends, word)
+  // With nothing to pass over the next turn need not wait for the sum. The hint keeps LLVM from adding zero instead.
+  const first = try with(f, Binary.And, found, 1)
+  const nil = try f.integer(64, 0)
+  const isSome = try f.compare(Predicate.Eq, first, nil)
+  const goesOn = try f.newBlock()
+  _ = try f.branchWithExpecting(isSome, goesOn, nothing(), w.header, params.asSlice(), usuallyTrue)
+
+  f.startBlock(goesOn)
+  const marked = try with(f, Binary.Or, found, 1 << 16)
+  var passed = try f.countBits(Count.TrailingZeros, marked)
+  for (var k = 0usize; k < w.limitCount; k++) {
+    const isFirst = try f.compare(Predicate.Ult, passed, rests[k])
+    passed = try f.select(isFirst, passed, rests[k])
+  }
+  args.clear()
+  try args.pushSlice(params.asSlice())
+  args.asMutSlice()[w.at] = try f.binary(Binary.Add, index, passed)
+  const sixteen = try f.integer(64, 16)
+  const isAll = try f.compare(Predicate.Eq, passed, sixteen)
+  _ = try f.branchWith(isAll, front, args.asSlice(), w.header, args.asSlice())
+  return .Ok(true)
+}
+
+// Puts a search into the loop at `header` when most of what texts have is quiet in it. `id` reads the byte. Sets `isShort`
+// when `onlyLong` keeps it from that.
+fn tryLoad(f: &mut SsaFunction, around: &Around, w: &mut Walk, id: usize, onlyLong: bool, isShort: &mut bool) -> Result<bool, AllocError> {
+  const inst = f.instructionRef(id)
+  if (inst.removed || !inst.kind.equals(Kind.integer(8))) { return .Ok(false) }
+  if let Operation.Load { offset, isVolatile, .. } = inst.operation { if (offset != 0 || isVolatile) { return .Ok(false) } }
+  else { return .Ok(false) }
+  const address = producer(f, f.operandsOf(id)[0])
+  if (address == NONE) { return .Ok(false) }
+  if let Operation.Index { .. } = f.instructionRef(address).operation {} else { return .Ok(false) }
+  const header = w.header
+  const parts = f.operandsOf(address)
+  const base = stripped(f, parts[0])
+  const params = f.block(header).parameters.asSlice()
+  var at = NONE
+  for (var i = 0usize; i < params.len; i++) { if (params[i] == parts[1] && f.kindOf(params[i]).equals(Kind.integer(64))) { at = i } }
+  if (at == NONE || !isOutside(f, around.graph, header, base)) { return .Ok(false) }
+  for (var i = w.facts.len(); i < f.valueCount(); i++) {
+    try w.facts.push(unknown())
+    try w.stamps.push(0)
+  }
+  w.at = at
+  w.base = base
+  w.now++
+  w.loopStamp = w.now
+  w.limitCount = 0
+  w.isPast = false
+  w.wayCount = 0
+  // Texts without any of these are not worth the other questions.
+  if (!(try isQuiet(f, around, w, 101)) || w.steps < FEW_STEPS) { return .Ok(false) }
+  if (onlyLong && w.blocks <= MOST_BLOCKS) {
+    *isShort = true
+    return .Ok(false)
+  }
+  var quiet = ByteSet.empty()
+  for (var i = 0usize; i < 256; i++) { if (try isQuiet(f, around, w, @cast<u64>(i))) { quiet.add(i) } }
+  // Without a limit nothing says that the index does not come around to zero.
+  if (w.isPast && w.limitCount == 0) { return .Ok(false) }
+  const stops = stopsFor(&quiet)
+  const byte = f.instructionRef(id).result
+  return emit(f, w, &stops, around.graph, byte)
+}
+
+/// Puts a search into one loop that does nothing for most bytes. Answers whether there was one; `graph` does not describe
+/// the function then. Call it again for the next, with the same `done`, which starts empty and collects the headers of
+/// the loops that were looked at. With `onlyLong` it leaves out those whose turn `ssa_byte_search` can follow. It has to
+/// come before that, which turns loops inside of such a turn into code that cannot be followed here.
+pub fn accelerate(f: &mut SsaFunction, graph: &SsaGraph, data: &KnownData, onlyLong: bool, done: &mut Vec<usize>) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  const a = f.allocator()
+  var w: Walk = {
+    .header = 0, .at = 0, .base = none(), .facts = Vec<Fact>.new(a), .stamps = Vec<u32>.new(a), .now = 0, .loopStamp = 0, .given = Vec<Fact>.new(a),
+    .steps = 0, .blocks = 0, .limits = {}, .limitCount = 0, .isPast = false, .ways = {}, .wayCount = 0,
+  }
+  const order = graph.reversePostorder()
+  for (var i = order.len; i > 0; i--) {
+    const header = order[i - 1]
+    if (f.block(header).parameters.isEmpty()) { continue }
+    const into = graph.predecessorsOf(header)
+    var isLoop = false
+    for (var k = 0usize; k < into.len; k++) { if (graph.dominates(header, into[k])) { isLoop = true } }
+    for (var k = 0usize; k < done.len(); k++) { if (*done.at(k) == header) { isLoop = false } }
+    if (!isLoop) { continue }
+    var isShort = false
+    var latches = 0usize
+    var inside = Vec<bool>.new(f.allocator())
+    // The byte is read before the first question about it, after no more than a test of the index.
+    var reader = header
+    for (var tries = 0usize; tries < 3; tries++) {
+      const count = f.block(reader).instructions.len()
+      for (var k = 0usize; k < count; k++) {
+        const id = f.block(reader).instructions.asSlice()[k]
+        if (!f.instructionRef(id).kind.equals(Kind.integer(8))) { continue }
+        w.header = header
+        if (inside.isEmpty()) { inside = try loopBody(f, graph, header, &mut latches) }
+        const around: Around = { .graph = graph, .inside = inside.asSlice(), .data = data }
+        if (try tryLoad(f, &around, &mut w, id, onlyLong, &mut isShort)) {
+          try done.push(header)
+          return .Ok(true)
+        }
+      }
+      const edges = f.block(reader).edges.asSlice()
+      const from = reader
+      for (var e = 0usize; e < edges.len && reader == from; e++) {
+        const to = edges[e].block
+        if (to != header && graph.predecessorsOf(to).len == 1 && graph.dominates(header, to)) { reader = to }
+      }
+      if (reader == from) { break }
+    }
+    if (!isShort) { try done.push(header) }
+  }
+  return .Ok(false)
+}
+
+// `for (i = 0; i < n; i++)` with a state that each of eight signs from `sign` on sets. It also stores the byte when
+// `stores`, and starts at 1 and ends at no limit but asks whether `i > 0` when `isEndless`.
+fn asker(a: AllocRef, sign: u64, signs: usize, stores: bool, isEndless: bool) -> Result<SsaFunction, AllocError> {
+  const word = Kind.integer(64)
+  const half = Kind.integer(32)
+  var f = try SsaFunction.make(a, "asker", 64)
+  const text = try f.argument(Kind.address(64))
+  const length = try f.argument(word)
+  const out = try f.argument(Kind.address(64))
+  f.setResult(half)
+  const entry = try f.newBlock()
+  const head = try f.newBlock()
+  const read = try f.newBlock()
+  const done = try f.newBlock()
+  const i = try f.addParameter(head, word)
+  const state = try f.addParameter(head, half)
+  f.startBlock(entry)
+  var given: [2]u64 = {}
+  given[0] = try f.integer(64, isEndless ? 1 : 0)
+  given[1] = try f.integer(32, 0)
+  _ = try f.jumpWith(head, given[..])
+  f.startBlock(head)
+  const zero = try f.integer(64, 0)
+  const isMore = isEndless ? try f.compare(Predicate.Ugt, i, zero) : try f.compare(Predicate.Ult, i, length)
+  _ = try f.branchIf(isMore, read, done)
+  f.startBlock(read)
+  const at = try f.indexed(text, i)
+  const byte = try f.load(Kind.integer(8), at, 0, 1)
+  if (stores) { _ = try f.store(byte, out, 0, 1) }
+  given[1] = state
+  for (var k = 0usize; k < signs; k++) {
+    const wanted = try f.integer(8, sign + @cast<u64>(k))
+    const isSign = try f.compare(Predicate.Eq, byte, wanted)
+    const number = try f.integer(32, @cast<u64>(k) + 1)
+    given[1] = try f.select(isSign, number, given[1])
+  }
+  const one = try f.integer(64, 1)
+  given[0] = try f.binary(Binary.Add, i, one)
+  _ = try f.jumpWith(head, given[..])
+  f.startBlock(done)
+  _ = try f.ret(state)
+  _ = try f.finish()
+  return .Ok(f)
+}
+
+test "backend.ssa_quiet_bytes passes over bytes only where a loop asks enough and does nothing" {
+  const a = testAlloc()
+  var empty: &'static [DataObject] = {}
+  const data = KnownData { .first = empty, .second = empty, .third = empty }
+  // 1: 'e' sets the state. 2: too few questions. 3: it stores each byte. 4: the index may come around to zero.
+  for (var kind = 0usize; kind < 5; kind++) {
+    var f = expectOk(asker(a, kind == 1 ? 98 : 33, kind == 2 ? 2 : 8, kind == 3, kind == 4))
+    var graph = expectOk(SsaGraph.of(a, &f))
+    var done = Vec<usize>.new(a)
+    // `ssa_byte_search` could follow a turn this short.
+    expectTrue(!expectOk(accelerate(&mut f, &graph, &data, true, &mut done)))
+    expectTrue(expectOk(accelerate(&mut f, &graph, &data, false, &mut done)) == (kind == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (kind != 0) { continue }
+    // The way in still leads to the loop, and the way back to a question about the byte.
+    expectEqual(f.block(0).edges.at(0).block, 1usize)
+    expectTrue(f.block(2).edges.at(0).block > 3)
+    _ = expectOk(graph.follow(&f))
+    expectTrue(!expectOk(accelerate(&mut f, &graph, &data, false, &mut done)))
+  }
+}
+
+test "backend.ssa_quiet_bytes knows the runs of bytes that texts have most of" {
+  var quiet = ByteSet.empty()
+  for (var i = 128usize; i < 256; i++) { quiet.add(i) }
+  for (var i = 48usize; i <= 57; i++) { quiet.add(i) }
+  for (var i = 65usize; i <= 90; i++) { quiet.add(i) }
+  for (var i = 97usize; i <= 122; i++) { quiet.add(i) }
+  const stops = stopsFor(&quiet)
+  expectTrue(!stops.has(97) && !stops.has(90) && !stops.has(48) && stops.has(255) && stops.has(32))
+  expectEqual(stops.count(), 256usize - 10 - 26 - 26)
+}
