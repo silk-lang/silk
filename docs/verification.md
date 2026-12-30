@@ -217,6 +217,8 @@ These are not modeled. A contract that depends on one is `unknown`:
 - casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it
 - addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
+When comparing pointers, Silk can distinguish the starts of two live, nonempty objects with known sizes. This rule covers exclusive parameter regions and local storage with explicit lifetime markers. It leaves shared references, expired slots, zero-sized values, constant objects and one-past addresses out of the comparison.
+
 For a lookup with many possible offsets in a constant table, Silk can use the smallest and largest unsigned values of the possible reads. This can prove a range such as `result < 257` even when the exact value for each index is unknown. Silk skips this step for tables containing pointers and for scans that would exceed a total of 1 MiB per proof. A partial scan supplies no bounds.
 
 For a proof, a plain `enum`, one without payloads, may hold any value of its integer type, although only `unsafe` code can make one that has no name. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag. A contract about its number can fail with a value that has no name. So can one of a function that ends in a `switch` with a case for every name and no `default`: the program traps there for any other value. A `match` takes its last arm then.

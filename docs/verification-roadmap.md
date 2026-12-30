@@ -1,18 +1,24 @@
 # Silk prover reliability plan
 
-Start from revision `7dee5ff89`. The verifier suite has 65 questions, 30 open and zero regressions. On Linux the strict library audit leaves 37 contracts and 491 callers unknown. A caller can have several reasons for an unknown result. Count distinct goals separately from diagnostics.
+The baseline is revision `7dee5ff89`. The verifier suite has 65 questions, 30 open and zero regressions. On Linux the strict library audit leaves 37 contracts and 491 callers unknown. A caller can have several reasons for an unknown result. Count distinct goals separately from diagnostics.
+
+## Progress and next decision
+
+The first two changes to private state closed two rows, covering five previously undecided claims. The suite now reports 28 open questions and zero regressions. All 634 library audit verdicts stayed the same. The first unknown call in 391 proofs is now identified at its source. Of those notes, 38 name a callee and 353 refer to indirect calls. These counts describe the first such call per proof, so one line can appear many times.
+
+**Next, investigate allocator dispatch.** The first unknown call in 27 proofs occurs at [`AllocRef.realloc`](../stdlib/mem/allocator.silk#L141). Trace one known implementation through the copy into a dynamic interface. Use a second case with an unknown allocator to check that the verifier still requires evidence about the callee. Measure changes by distinct audit verdicts. Resolving the first call may reveal another assumption.
 
 ## 1. Make an undecided result actionable
 
-* Point each audited proof at its first call with unknown behavior. Name the callee when possible and distinguish an indirect call whose target is unknown. Check the location across files and ensure repeated runs agree.
-* Explain why a function called from a clause can exceed the loop limit even if it has an invariant. Preserve the genuine failure in `prove_loop_in_clause.silk`.
-* Compare the audit against the baseline. Diagnostics alone should change no verdicts.
+* [x] Point each audited proof at its first call with unknown behavior. Name the callee when possible and distinguish an indirect call whose target is unknown. Check the location across files and ensure repeated runs agree.
+* [x] Explain why a function called from a clause can exceed the loop limit even if it has an invariant. Preserve the genuine failure in `prove_loop_in_clause.silk`.
+* [x] Compare the audit against the baseline. Diagnostics alone should change no verdicts.
 
 ## 2. Improve proofs of private state
 
-* Model integer atomic operations on live local storage that has never been exposed. Keep shared and uncertain locations conservative. Check both outcomes of a comparison, repeated reads and a value that a different thread may change.
-* Next, separate the addresses of distinct live, nonempty local objects for `prove_mem_swap.silk`. Review lifetime reuse and zero-sized values before relying on that separation.
-* Track references inside large by-value arguments across calls. Check the receiving implementation before allowing another borrow. Repeat the service-loop cases for Linux, Windows and wasm64.
+* [x] Model integer atomic operations on live local storage that has never been exposed. Keep shared and uncertain locations conservative. Check both outcomes of a comparison, repeated reads and a value that a different thread may change.
+* [x] Separate the addresses of distinct live, nonempty local objects for `prove_mem_swap.silk`. Require explicit lifetimes for locals. Check ended slots, zero-size values, shared inputs and one-past addresses.
+* [ ] Track references inside large by-value arguments across calls. Check the receiving implementation before allowing another borrow. Repeat the service-loop cases for Linux, Windows and wasm64.
 
 ## 3. Extend arithmetic and value handling
 
