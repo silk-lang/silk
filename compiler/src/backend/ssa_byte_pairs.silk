@@ -1,0 +1,513 @@
+//! Compares two texts sixteen bytes at a time.
+//!
+//! `while (i < n && a[i] == b[i]) i++` finds how far two texts agree, and a comparison that ignores case does the same
+//! after it has changed both bytes. A pair of bytes that lets the loop go on does nothing else, so `accelerate` puts a
+//! search for the first pair that does not in the way back to the loop's header. The loop as it was then takes the turn
+//! for the pair that was found, or ends at its limit.
+//!
+//! The first turn is always the loop's own: most comparisons end with it, and those cost no more than before. Only the
+//! way back of such a pair leads through the search, so other turns, such as those for letters outside ASCII, do not pay
+//! for it.
+//!
+//! The search reads bytes that the loop might not have read, but never from another page. As in `ssa_byte_search`,
+//! addresses are made from integers, so that LLVM does not take them to stay inside an object.
+import backend.ssa_appends { loopBody }
+import backend.ssa_byte_classes { ByteRange, ByteSet, KnownData, Names, bytesWhere, rangesOf, valuesOf }
+import backend.ssa_byte_search { Around, Search, castInput, followBytes, isOutside, searchFor }
+import backend.ssa_function { Binary, BlockExit, Cast, Count, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import backend.ssa_data { DataObject }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const MOST_BLOCKS: usize = 10
+const MOST_READS: usize = 8
+const MOST_LIMITS: usize = 3
+// Of the ranges of bytes that end the search, and of those that the loop changes, for each text.
+const MOST_ENDING: usize = 2
+const MOST_CHANGED: usize = 2
+
+// The way goes on while the header's parameter `at`, or what follows it when `isNext`, is below `value`.
+struct Limit {
+  at: usize,
+  value: u64,
+  isNext: bool,
+  isSigned: bool,
+}
+
+struct Pairs {
+  header: usize,
+  /// The byte of each text, where it is read, and the bytes that end the search.
+  sides: [2]Search,
+  count: usize,
+  limits: [3]Limit,
+  limitCount: usize,
+  /// What the loop compares instead of each byte, once it does.
+  isCompared: bool,
+  first: [256]u64,
+  second: [256]u64,
+  /// The last edge of the way.
+  from: usize,
+  edge: usize,
+}
+
+// A range of bytes, and what the loop adds to those in it.
+struct Change {
+  range: ByteRange,
+  by: u64,
+}
+
+fn producer(f: &SsaFunction, value: u64) -> usize {
+  if (value == none() || f.isConstant(value)) { return NONE }
+  return f.producerOf(value)
+}
+
+fn isNextOf(f: &SsaFunction, value: u64, index: u64) -> bool {
+  const id = producer(f, value)
+  if (id == NONE) { return false }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    return operation == Binary.Add && ops[0] == index && f.isBits(ops[1]) && f.constantOf(ops[1]).low == 1
+  }
+  return false
+}
+
+// Notes the text that the load `id` reads a byte of. Answers which one it is, 2 when the load reads something else, or 3
+// when there are too many.
+fn sideOf(f: &SsaFunction, around: &Around, p: &mut Pairs, id: usize) -> usize {
+  const inst = f.instructionRef(id)
+  if (!inst.kind.equals(Kind.integer(8))) { return 2 }
+  if let Operation.Load { offset, isVolatile, .. } = inst.operation { if (offset != 0 || isVolatile) { return 2 } }
+  else { return 2 }
+  const address = producer(f, f.operandsOf(id)[0])
+  if (address == NONE) { return 2 }
+  if let Operation.Index { .. } = f.instructionRef(address).operation {} else { return 2 }
+  const parts = f.operandsOf(address)
+  // The address of a slice may be held in a word.
+  const held = castInput(f, parts[0], Cast.IntToPtr)
+  const base = held == none() ? parts[0] : held
+  const params = f.block(p.header).parameters.asSlice()
+  for (var i = 0usize; i < params.len; i++) {
+    if (params[i] != parts[1]) { continue }
+    if (!f.kindOf(params[i]).equals(Kind.integer(64)) || !isOutside(f, around.graph, p.header, base)) { return 2 }
+    for (var k = 0usize; k < p.count; k++) { if (p.sides[k].at == i && p.sides[k].base == base) { return k } }
+    if (p.count == 2) { return 3 }
+    p.sides[p.count] = searchFor(p.header, i, base, inst.result, NONE)
+    p.count++
+    return p.count - 1
+  }
+  return 2
+}
+
+// The edge that equal bytes take where the loop compares what it made of them, or 2.
+fn followPair(f: &SsaFunction, around: &Around, p: &mut Pairs, names: &Names, test: usize, predicate: Predicate) -> usize {
+  if (p.isCompared || p.count != 2 || (predicate != Predicate.Eq && predicate != Predicate.Ne)) { return 2 }
+  const ops = f.operandsOf(test)
+  const one = p.sides[0].byte
+  const other = p.sides[1].byte
+  const isStraight = valuesOf(f, around.data, names, one, ops[0], &mut p.first) && valuesOf(f, around.data, names, other, ops[1], &mut p.second)
+  if (!isStraight && !(valuesOf(f, around.data, names, one, ops[1], &mut p.first) && valuesOf(f, around.data, names, other, ops[0], &mut p.second))) { return 2 }
+  p.isCompared = true
+  return predicate == Predicate.Eq ? 0 : 1
+}
+
+// The edge taken by an index that is not at an end, and notes the end. Answers 2 for any other test.
+fn followIndex(f: &SsaFunction, around: &Around, p: &mut Pairs, test: usize, predicate: Predicate) -> usize {
+  const ops = f.operandsOf(test)
+  const params = f.block(p.header).parameters.asSlice()
+  for (var i = 0usize; i < params.len; i++) {
+    for (var side = 0usize; side < 2; side++) {
+      const isNext = isNextOf(f, ops[side], params[i])
+      if (ops[side] != params[i] && !isNext) { continue }
+      const value = ops[1 - side]
+      if (p.limitCount == MOST_LIMITS || !isOutside(f, around.graph, p.header, value) || !f.kindOf(value).equals(Kind.integer(64))) { return 2 }
+      const isSigned = predicate == Predicate.Slt || predicate == Predicate.Sge || predicate == Predicate.Sgt || predicate == Predicate.Sle
+      p.limits[p.limitCount] = Limit { .at = i, .value = value, .isNext = isNext, .isSigned = isSigned }
+      p.limitCount++
+      return match predicate {
+        Predicate.Ult => side == 0 ? 0 : 2, Predicate.Slt => side == 0 ? 0 : 2,
+        Predicate.Ugt => side == 1 ? 0 : 2, Predicate.Sgt => side == 1 ? 0 : 2,
+        Predicate.Uge => side == 0 ? 1 : 2, Predicate.Sge => side == 0 ? 1 : 2,
+        Predicate.Ule => side == 1 ? 1 : 2, Predicate.Sle => side == 1 ? 1 : 2,
+        Predicate.Ne => 0, Predicate.Eq => 1,
+        _ => 2,
+      }
+    }
+  }
+  return 2
+}
+
+fn followTest(f: &SsaFunction, around: &Around, p: &mut Pairs, names: &Names, block: usize) -> usize {
+  const value = f.block(block).value
+  for (var k = 0usize; k < p.count; k++) {
+    var set = ByteSet.empty()
+    if (bytesWhere(f, around.data, names, p.sides[k].byte, value, 1, &mut set)) { return followBytes(f, around, &mut p.sides[k], block, &set) }
+  }
+  const test = producer(f, value)
+  if (test == NONE) { return 2 }
+  var predicate = Predicate.Eq
+  if let Operation.Compare { predicate: found } = f.instructionRef(test).operation { predicate = found }
+  else { return 2 }
+  const edge = followPair(f, around, p, names, test, predicate)
+  return edge < 2 ? edge : followIndex(f, around, p, test, predicate)
+}
+
+// Whether each parameter of the header is what it was, or the next index of a text.
+fn onlyCounts(f: &SsaFunction, p: &Pairs, args: &[u64]) -> bool {
+  const params = f.block(p.header).parameters.asSlice()
+  for (var j = 0usize; j < args.len; j++) {
+    const isIndex = p.sides[0].at == j || p.sides[1].at == j
+    if (isIndex ? !isNextOf(f, args[j], params[j]) : args[j] != params[j]) { return false }
+  }
+  for (var j = 0usize; j < p.limitCount; j++) { if (p.sides[0].at != p.limits[j].at && p.sides[1].at != p.limits[j].at) { return false } }
+  return true
+}
+
+// Whether a pair that is equal, and no special byte, only takes the loop to the next.
+fn isComparison(f: &SsaFunction, around: &Around, p: &mut Pairs) -> bool {
+  var from: [8]u64 = {}
+  var to: [8]u64 = {}
+  var reads: usize = 0
+  var block = p.header
+  for (var steps = 0usize; steps < MOST_BLOCKS; steps++) {
+    const now = f.block(block)
+    const ids = now.instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      if (inst.operation.hasSideEffects() || inst.operation.isVolatile()) { return false }
+      const side = sideOf(f, around, p, ids[i])
+      if (side == 3) { return false }
+      // It may read the same byte once for each question.
+      if (side < 2 && inst.result != p.sides[side].byte) {
+        if (reads == MOST_READS) { return false }
+        from[reads] = inst.result
+        to[reads] = p.sides[side].byte
+        reads++
+      }
+    }
+    var edge: usize = 0
+    if (now.exit == BlockExit.Branch) {
+      const names: Names = { .from = from[0..reads], .to = to[0..reads] }
+      edge = followTest(f, around, p, &names, block)
+    } else if (now.exit != BlockExit.Jump) { return false }
+    if (edge > 1) { return false }
+    const taken = &now.edges.asSlice()[edge]
+    if (!around.inside[taken.block]) { return false }
+    if (taken.block == p.header) {
+      p.from = block
+      p.edge = edge
+      return p.isCompared && onlyCounts(f, p, taken.arguments.asSlice())
+    }
+    if (!taken.arguments.isEmpty()) { return false }
+    block = taken.block
+  }
+  return false
+}
+
+// Puts into `out` what turns each byte into its value in `values`, for bytes that do not end the search. Answers how many
+// changes that takes, or more than `MOST_CHANGED`.
+fn changesOf(values: &[256]u64, stops: &ByteSet, out: &mut [2]Change) -> usize {
+  var count: usize = 0
+  // What the bytes before this one need, where any byte that ends the search needs the same.
+  var now: u64 = 0
+  for (var i = 0usize; i < 256; i++) {
+    if (stops.has(i)) { continue }
+    if (values[i] > 255) { return MOST_CHANGED + 1 }
+    const by = (values[i] - @cast<u64>(i)) & 255
+    if (by != 0) {
+      if (by != now) {
+        if (count == MOST_CHANGED) { return count + 1 }
+        out[count].range.low = @cast<u64>(i)
+        out[count].by = by
+        count++
+      }
+      out[count - 1].range.high = @cast<u64>(i)
+    }
+    now = by
+  }
+  return count
+}
+
+fn canCompare(p: &Pairs) -> bool {
+  var changes: [2]Change = {}
+  var ranges: [6]ByteRange = {}
+  for (var k = 0usize; k < 2; k++) {
+    var isInverse = false
+    if (p.sides[k].stops.count() == 256 || rangesOf(&p.sides[k].stops, &mut isInverse, &mut ranges) > MOST_ENDING) { return false }
+    if (changesOf(k == 0 ? &p.first : &p.second, &p.sides[k].stops, &mut changes) > MOST_CHANGED) { return false }
+  }
+  return true
+}
+
+fn nothing() -> &'static [u64] {
+  var empty: &'static [u64] = {}
+  return empty
+}
+
+fn with(f: &mut SsaFunction, operation: Binary, value: u64, by: u64) -> Result<u64, AllocError> {
+  const amount = try f.constant(f.kindOf(value), by)
+  return f.binary(operation, value, amount)
+}
+
+// Which lanes of `vector` are in `range`.
+fn lanesIn(f: &mut SsaFunction, vector: u64, range: ByteRange) -> Result<u64, AllocError> {
+  if (range.low == range.high) {
+    const only = try f.constant(f.kindOf(vector), range.low)
+    return f.compare(Predicate.Eq, vector, only)
+  }
+  if (range.high == 255) {
+    const least = try f.constant(f.kindOf(vector), range.low)
+    return f.compare(Predicate.Uge, vector, least)
+  }
+  const from = range.low == 0 ? vector : try with(f, Binary.Sub, vector, range.low)
+  const most = try f.constant(f.kindOf(vector), range.high - range.low)
+  return f.compare(Predicate.Ule, from, most)
+}
+
+// `unequal` with something in the lanes in which `vector` ends the search.
+fn withEnding(f: &mut SsaFunction, vector: u64, stops: &ByteSet, unequal: u64) -> Result<u64, AllocError> {
+  var ranges: [6]ByteRange = {}
+  var isInverse = false
+  const count = rangesOf(stops, &mut isInverse, &mut ranges)
+  const kind = f.kindOf(vector)
+  const zero = try f.constant(kind, 0)
+  const one = try f.constant(kind, 1)
+  // The ranges of those that go on leave nothing of the ones.
+  var marks = isInverse ? one : zero
+  for (var i = 0usize; i < count; i++) {
+    const isIn = try lanesIn(f, vector, ranges[i])
+    marks = isInverse ? try f.select(isIn, zero, marks) : try f.select(isIn, one, marks)
+  }
+  return count == 0 ? .Ok(unequal) : f.binary(Binary.Or, unequal, marks)
+}
+
+// What the loop compares instead of the bytes in `vector`.
+fn changed(f: &mut SsaFunction, vector: u64, values: &[256]u64, stops: &ByteSet) -> Result<u64, AllocError> {
+  var changes: [2]Change = {}
+  const count = changesOf(values, stops, &mut changes)
+  const kind = f.kindOf(vector)
+  const zero = try f.constant(kind, 0)
+  var result = vector
+  for (var i = 0usize; i < count; i++) {
+    const isIn = try lanesIn(f, vector, changes[i].range)
+    const by = try f.constant(kind, changes[i].by)
+    const added = try f.select(isIn, by, zero)
+    result = try f.binary(Binary.Add, result, added)
+  }
+  return .Ok(result)
+}
+
+fn isAscii(stops: &ByteSet) -> bool { return stops.words[0] == 0 && stops.words[1] == 0 && stops.words[2] == ~0u64 && stops.words[3] == ~0u64 }
+
+fn emit(f: &mut SsaFunction, p: &Pairs) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const word = Kind.integer(64)
+  const half = Kind.integer(16)
+  const lanes = Kind.vector(Kind.integer(8), 16)
+  const place = f.block(p.header).startPlace
+  f.locate(place)
+  const front = try f.newBlock()
+  const wide = try f.newBlock()
+  var params = Vec<u64>.new(a)
+  for (var k = 0usize; k < f.block(p.header).parameters.len(); k++) {
+    const kind = f.kindOf(f.block(p.header).parameters.asSlice()[k])
+    const param = try f.addParameter(front, kind)
+    try params.push(param)
+  }
+  var args = Vec<u64>.new(a)
+  try args.pushSlice(f.block(p.from).edges.asSlice()[p.edge].arguments.asSlice())
+  _ = try f.setEdge(p.from, p.edge, front, args.asSlice())
+
+  // Sixteen bytes of both have to be on the page of the first.
+  f.startBlock(front)
+  const zero = try f.integer(64, 0)
+  const last = try f.integer(64, 4080)
+  var starts: [2]u64 = {}
+  var goes = none()
+  for (var k = 0usize; k < 2; k++) {
+    const base = p.sides[k].base
+    const bits = f.kindOf(base).equals(word) ? base : try f.cast(Cast.PtrToInt, base, word)
+    starts[k] = try f.binary(Binary.Add, bits, params.asSlice()[p.sides[k].at])
+    const into = try with(f, Binary.And, starts[k], 4095)
+    const isWhole = try f.compare(Predicate.Ule, into, last)
+    goes = goes == none() ? isWhole : try f.binary(Binary.And, goes, isWhole)
+  }
+  // The index whose turn ends at each limit. An index that is not below it is for the loop.
+  var rests: [3]u64 = {}
+  for (var k = 0usize; k < p.limitCount; k++) {
+    const limit = p.limits[k]
+    const index = params.asSlice()[limit.at]
+    const ending = limit.isNext ? try with(f, Binary.Sub, limit.value, 1) : limit.value
+    const isBelow = try f.compare(Predicate.Ult, index, ending)
+    goes = try f.binary(Binary.And, goes, isBelow)
+    if (limit.isSigned || limit.isNext) {
+      const isNatural = try f.compare(limit.isSigned ? Predicate.Sgt : Predicate.Ne, limit.value, zero)
+      goes = try f.binary(Binary.And, goes, isNatural)
+    }
+    rests[k] = try f.binary(Binary.Sub, ending, index)
+  }
+  _ = try f.branchWith(goes, wide, nothing(), p.header, params.asSlice())
+
+  f.startBlock(wide)
+  var vectors: [2]u64 = {}
+  for (var k = 0usize; k < 2; k++) {
+    const address = f.addressKind()
+    const there = try f.cast(Cast.IntToPtr, starts[k], address)
+    vectors[k] = try f.load(lanes, there, 0, 1)
+  }
+  const x = try changed(f, vectors[0], &p.first, &p.sides[0].stops)
+  const y = try changed(f, vectors[1], &p.second, &p.sides[1].stops)
+  // One mask of all lanes that end the search costs less than one for each reason.
+  var unequal = try f.binary(Binary.Xor, x, y)
+  if (isAscii(&p.sides[0].stops) && isAscii(&p.sides[1].stops)) {
+    const both = try f.binary(Binary.Or, vectors[0], vectors[1])
+    const high = try with(f, Binary.And, both, 128)
+    unequal = try f.binary(Binary.Or, unequal, high)
+  } else {
+    for (var k = 0usize; k < 2; k++) { unequal = try withEnding(f, vectors[k], &p.sides[k].stops, unequal) }
+  }
+  const nil = try f.constant(lanes, 0)
+  const isGoing = try f.compare(Predicate.Eq, unequal, nil)
+  const going = try f.cast(Cast.Bitcast, isGoing, half)
+  const ends = try with(f, Binary.Xor, going, 0xffff)
+  const found = try f.cast(Cast.ZExt, ends, word)
+  const marked = try with(f, Binary.Or, found, 1 << 16)
+  var passed = try f.countBits(Count.TrailingZeros, marked)
+  for (var k = 0usize; k < p.limitCount; k++) {
+    const isFirst = try f.compare(Predicate.Ult, passed, rests[k])
+    passed = try f.select(isFirst, passed, rests[k])
+  }
+  args.clear()
+  try args.pushSlice(params.asSlice())
+  const one = p.sides[0].at
+  const other = p.sides[1].at
+  args.asMutSlice()[one] = try f.binary(Binary.Add, params.asSlice()[one], passed)
+  if (other != one) { args.asMutSlice()[other] = try f.binary(Binary.Add, params.asSlice()[other], passed) }
+  const sixteen = try f.integer(64, 16)
+  const isAll = try f.compare(Predicate.Eq, passed, sixteen)
+  _ = try f.branchWith(isAll, front, args.asSlice(), p.header, args.asSlice())
+  return .Ok(true)
+}
+
+/// Puts a search into one loop that compares two texts. Answers whether there was one; `graph` does not describe the
+/// function then. Call it again for the next, with the same `done`, which starts empty and collects the headers of the
+/// loops that were looked at.
+pub fn accelerate(f: &mut SsaFunction, graph: &SsaGraph, data: &KnownData, done: &mut Vec<usize>) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch()) { return .Ok(false) }
+  const order = graph.reversePostorder()
+  for (var i = order.len; i > 0; i--) {
+    const header = order[i - 1]
+    if (f.block(header).parameters.isEmpty()) { continue }
+    const into = graph.predecessorsOf(header)
+    var isLoop = false
+    for (var k = 0usize; k < into.len; k++) { if (graph.dominates(header, into[k])) { isLoop = true } }
+    for (var k = 0usize; k < done.len(); k++) { if (*done.at(k) == header) { isLoop = false } }
+    if (!isLoop) { continue }
+    try done.push(header)
+    var latches = 0usize
+    var inside = try loopBody(f, graph, header, &mut latches)
+    const around: Around = { .graph = graph, .inside = inside.asSlice(), .data = data }
+    var pairs = Pairs {
+      .header = header, .sides = { searchFor(header, 0, none(), none(), NONE), searchFor(header, 0, none(), none(), NONE) }, .count = 0,
+      .limits = {}, .limitCount = 0, .isCompared = false, .first = {}, .second = {}, .from = 0, .edge = 0,
+    }
+    if (isComparison(f, &around, &mut pairs) && canCompare(&pairs)) { return emit(f, &pairs) }
+  }
+  return .Ok(false)
+}
+
+// `while (i < n && one[i] == other[i]) i++`, which compares each byte plus `more`, only goes on below 128 when `isLow`,
+// and stores what it reads when `stores`.
+fn comparer(a: AllocRef, more: u64, isLow: bool, stores: bool) -> Result<SsaFunction, AllocError> {
+  const word = Kind.integer(64)
+  var f = try SsaFunction.make(a, "comparer", 64)
+  const one = try f.argument(Kind.address(64))
+  const other = try f.argument(Kind.address(64))
+  const length = try f.argument(word)
+  const out = try f.argument(Kind.address(64))
+  f.setResult(word)
+  const entry = try f.newBlock()
+  const head = try f.newBlock()
+  const read = try f.newBlock()
+  const test = try f.newBlock()
+  const step = try f.newBlock()
+  const done = try f.newBlock()
+  const i = try f.addParameter(head, word)
+  f.startBlock(entry)
+  var given: [1]u64 = {}
+  given[0] = try f.integer(64, 0)
+  _ = try f.jumpWith(head, given[..])
+  f.startBlock(head)
+  const isMore = try f.compare(Predicate.Ult, i, length)
+  _ = try f.branchIf(isMore, read, done)
+  f.startBlock(read)
+  const oneAt = try f.indexed(one, i)
+  const x = try f.load(Kind.integer(8), oneAt, 0, 1)
+  const otherAt = try f.indexed(other, i)
+  const y = try f.load(Kind.integer(8), otherAt, 0, 1)
+  if (stores) { _ = try f.store(x, out, 0, 1) }
+  const least = try f.integer(8, isLow ? 128 : 0)
+  const isOrdinary = try f.compare(isLow ? Predicate.Ult : Predicate.Uge, x, least)
+  _ = try f.branchIf(isOrdinary, test, done)
+  f.startBlock(test)
+  const by = try f.integer(8, more)
+  const left = try f.binary(Binary.Add, x, by)
+  const right = try f.binary(Binary.Add, y, by)
+  const isSame = try f.compare(Predicate.Eq, left, right)
+  _ = try f.branchIf(isSame, step, done)
+  f.startBlock(step)
+  const following = try f.integer(64, 1)
+  given[0] = try f.binary(Binary.Add, i, following)
+  _ = try f.jumpWith(head, given[..])
+  f.startBlock(done)
+  _ = try f.ret(i)
+  _ = try f.finish()
+  return .Ok(f)
+}
+
+test "backend.ssa_byte_pairs searches only after a turn of the loop, and only if the loop does nothing else" {
+  const a = testAlloc()
+  var empty: &'static [DataObject] = {}
+  const data = KnownData { .first = empty, .second = empty, .third = empty }
+  for (var kind = 0usize; kind < 4; kind++) {
+    var f = expectOk(comparer(a, kind == 2 ? 5 : 0, kind == 1, kind == 3))
+    var graph = expectOk(SsaGraph.of(a, &f))
+    var done = Vec<usize>.new(a)
+    expectTrue(expectOk(accelerate(&mut f, &graph, &data, &mut done)) == (kind != 3))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (kind == 3) { continue }
+    // The way in still leads to the loop, and the way back to the search.
+    expectEqual(f.block(0).edges.at(0).block, 1usize)
+    expectTrue(f.block(4).edges.at(0).block > 5)
+    _ = expectOk(graph.follow(&f))
+    expectTrue(!expectOk(accelerate(&mut f, &graph, &data, &mut done)))
+  }
+}
+
+test "backend.ssa_byte_pairs finds the ranges of bytes that a comparison changes" {
+  var values: [256]u64 = {}
+  var stops = ByteSet.empty()
+  var changes: [2]Change = {}
+  for (var i = 0usize; i < 256; i++) { values[i] = @cast<u64>(i) }
+  expectEqual(changesOf(&values, &stops, &mut changes), 0usize)
+  for (var i = 65usize; i <= 90; i++) { values[i] = @cast<u64>(i) + 32 }
+  expectEqual(changesOf(&values, &stops, &mut changes), 1usize)
+  expectTrue(changes[0].range.low == 65 && changes[0].range.high == 90 && changes[0].by == 32)
+  // Down as well as up, and a gap.
+  values[200] = 199
+  expectEqual(changesOf(&values, &stops, &mut changes), 2usize)
+  expectTrue(changes[1].range.low == 200 && changes[1].range.high == 200 && changes[1].by == 255)
+  values[210] = 3
+  expectTrue(changesOf(&values, &stops, &mut changes) > MOST_CHANGED)
+  // What ends the search may be anything.
+  stops.add(210)
+  expectEqual(changesOf(&values, &stops, &mut changes), 2usize)
+  // Two values of one byte's place do not fit into a lane.
+  values[10] = 300
+  expectTrue(changesOf(&values, &stops, &mut changes) > MOST_CHANGED)
+}
