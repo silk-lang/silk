@@ -143,7 +143,7 @@ enum {
 #define GROWTH (64ul << 20)
 /* `compiler.c` has values of its own for these. */
 #ifndef ORDINARY
-#define ORDINARY (2ul << 20)  /* so much of the heap comes before its first huge page */
+#define ORDINARY (4ul << 20)  /* so much of the heap comes before its first huge page */
 #define FILL (256ul << 10)    /* as many bytes at most are asked for ahead of their use */
 #define FILLED (8ul << 12)    /* and only by blocks up to this size */
 #endif
@@ -289,7 +289,7 @@ static int extendBy(u64 size, u64 more) {
     /* The kernel maps a page for each first touch, which can cost more than the work done in the
        page. Huge pages save that, and make random access faster. But each is cleared as a whole and
        stays in memory, however little of it is used, which small programs notice more. So only a
-       heap that has grown past its first 2 MiB gets them. */
+       heap that has grown past its first 4 MiB gets them. */
     const u64 lead = ORDINARY + PAGE;
     u64 huge;
     at = (u64)__silk_rt_syscall(0, 0, 0, 0, 0, 0, SYS_brk);
@@ -375,17 +375,32 @@ static Chunk *filledFromTop(u64 size) {
    page further into its page than the one before. */
 static Chunk *shadedFromTop(u64 size) {
   static u64 shade;
+  static u64 tail;
+  const int isLong = size >= HUGE_PAGE;
   u64 gap;
   Chunk *before;
   Chunk *c;
   if (topSize < size + 2 * PAGE + 2 * LEAST && !extend(size + 2 * PAGE)) { return fromTop(size); }
+  /* What comes after a long block often needs little. In huge pages it would take all of the one where
+     the block ends, or of the next. So those two are only huge if more such blocks follow. */
+  if (isLong && tail != 0) {
+    useHugePages(tail, tail + 2 * HUGE_PAGE);
+    tail = 0;
+  }
   gap = (shade - (u64)DATA(top)) & (PAGE - 1);
   shade += PAGE / 4;
-  if (gap == 0) { return fromTop(size); }
-  if (gap < LEAST) { gap += PAGE; }
-  before = fromTop(gap);
-  c = fromTop(size);
-  release(before, gap);
+  if (gap == 0) {
+    c = fromTop(size);
+  } else {
+    if (gap < LEAST) { gap += PAGE; }
+    before = fromTop(gap);
+    c = fromTop(size);
+    release(before, gap);
+  }
+  if (isLong && (u64)top >= ordinaryEnd && (u64)top + 2 * HUGE_PAGE <= (u64)heapEnd) {
+    tail = (u64)top & ~(HUGE_PAGE - 1);
+    __silk_rt_syscall((i64)tail, 2 * HUGE_PAGE, 15, 0, 0, 0, SYS_madvise);
+  }
   return c;
 }
 
