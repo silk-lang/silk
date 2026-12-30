@@ -384,7 +384,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 
 | Option | Effect |
 | --- | --- |
-| `--filter <text>` | Only contracts whose name, such as `main.twice`, contains the text |
+| `--filter <text>` | Match text in a contract name such as `main.twice` or an implementation name such as `util.Small.area`. A selected caller still requires all implementations it can use. |
 | `--budget <n>` | Units of solver work for one question, 600000 by default. One contract may use 800000 in all, or `n` if that is more |
 | `--audit` | [Check callers, coverage and assumptions](#audit-callers-and-coverage) |
 | `--timings` | Print phase and contract times, cache hits and the number of SAT refutations checked and rejected on this run |
