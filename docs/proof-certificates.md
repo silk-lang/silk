@@ -89,6 +89,23 @@ checker verifies the guard and the identity and order of both histories.
 When reading through the join, it compares the value selected by the
 executor with a direct conditional expression over the two reads.
 
+For a store, fill or range copy the checker inspects the new history
+entry. Its operation, address, extent, payload and predecessor must
+match the requested write. A store can omit the preceding entry only
+if that entry is a store at the same offset, the new store covers all
+its bytes, and the new predecessor is exactly the old predecessor.
+Every byte in the omitted store is then overwritten. Every other
+byte still comes from the same earlier history.
+
+A range copy must record the supplied source history, region and start.
+When following it, the checker independently reconstructs the source
+address from its root and low part. It must remain in the recorded
+region and satisfy `source address − source start = destination offset`
+modulo `2^64`. This covers both literal offsets and offsets given by
+terms. For a read guarded by an exact address match the offset is
+zero on the selected branch. The byte membership checks below justify
+the guard.
+
 For each write considered by a read after excluding disjoint regions,
 Silk reconstructs the byte offset from the read and write addresses.
 The reference uses 64-bit modular arithmetic. For a known range the
@@ -129,11 +146,12 @@ compares the equality added as a fact with direct extraction of the
 corresponding bytes.
 
 These comparisons get a separate budget. They still rely on the region
-and address supplied to the read, the history of writes and the values
-returned by each alternative. They do not independently check alias
-assumptions, disjoint regions, cache hits, the origin of a copied
-range or whether every needed overlap fact was generated. The structural checks on link identity and known ranges
-appear as Boolean results in the exported question.
+and address supplied to the read, the writes requested by the executor,
+the source history it supplies for each copy and the values returned
+by each alternative. They do not independently check alias assumptions,
+disjoint regions, cache hits or whether every needed overlap fact was
+generated. Structural checks on link identity and known ranges appear
+as Boolean results in the exported question.
 
 ### Checking every recorded obligation of a proposed proof
 

@@ -448,13 +448,32 @@ inputs below two. The first failed the destination check. The second
 left a reachable state pending at frame exit. Both yielded `unknown`
 with checking enabled. The weekly run repeats the first control.
 
+### Checking writes and reads through a copy
+
+After `8c13c8590`, the checked library run at 4,000,000 units confirmed
+56,689 memory comparisons and left 47,476 in incomplete groups. The
+contract totals stayed the same. In two private builds, dropping a
+store to a neighboring byte and reading byte zero instead of byte one
+of a copy each led to a false proof. The history and offset checks
+withheld those proofs. Z3 confirmed both differences.
+
+The translation test now includes short copies with a variable length.
+All 27 test contracts agree with the independent native and Python
+calculations, including all 343 violating rows. A separate run of
+`fuzz_programs.py --kind memory --seed 415 --batches 12 --jobs 2`
+with `--check-solver` added to verification tested 2,021 contracts.
+Of 1,409 claims contradicted by sampled execution, Silk refuted 1,218
+and left 191 unknown. It accepted none. This sampling cannot rule out
+other incorrect proofs.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
    of indirect calls. Preserve evidence requirements for any address that
    may escape.
 2. Check instruction coverage, transfer of saved values to block
-   parameters, copied ranges and the assumptions that rule out aliasing. Track which
+   parameters, the selection of memory histories at each call and the
+   assumptions that rule out aliasing. Track which
    proof steps still depend on those assumptions.
 3. Cover larger collection states, transfer limits, retry and wakeup
    behavior. Keep unsupported targets and language features separate

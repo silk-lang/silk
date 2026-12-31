@@ -66,6 +66,15 @@ ARRAYS = [
             'var word = @cast<u16>(x) | (@cast<u16>(x + 1) << 8)\n'
             '  var picked = 0u8\n  unsafe {\n    const bytes = @cast<*u8>(&mut word)\n'
             '    bytes[y & 1] = y\n    picked = bytes[(y >> 1) & 1]\n  }\n  '),
+    # A source change after the copy cannot affect its snapshot. The selected
+    # byte may fall outside the copied range and retain its previous value.
+    Example('copied', 'x < 60 && y < 8', 'dest[1 + (y & 3)] + dest[2] - x', 62,
+            lambda x, y: (x < 60) & (y < 8), lambda x, y: (x + 1, x + 2, 7, 6, x + 1, x + 2, x + 3, 6)[y],
+            'var original: [5]u8 = { 0, x, @cast<u8>(x + 1), @cast<u8>(x + 2), @cast<u8>(x + 3) }\n'
+            '  var dest: [5]u8 = { 9, 8, 7, 6, 5 }\n'
+            '  unsafe {\n'
+            '    _ = @memcpy(@cast<*void>(&mut dest[1]), @cast<*const void>(&original[1]), 2usize + ((y >> 2) & 1))\n'
+            '  }\n  original[2] = 255\n  '),
     # Both the return value and the write through a reference depend on the chosen callback.
     Example('dispatch', 'x < 64 && y < 2', 'updated + extra', 65,
             lambda x, y: (x < 64) & (y < 2),
