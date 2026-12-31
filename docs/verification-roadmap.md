@@ -191,6 +191,21 @@ move and a change to the timeout diagnostic in the Python tools.
 GitHub did not list the verifier workflow on the default branch. These
 results are local. Run the hosted profiles once the workflow is registered.
 
+## Callback evidence
+
+The callback cases in `tools/verify/gaps/proof_callee_divides_by_zero.silk`
+separate five ways a caller could lose the function it supplies. Before
+revision 22 all five callers passed even with `--check-solver`. Four now
+report division by zero through a slice, constant backing data, a nested
+reference and a typed pointer field. The indexed call with nine branches
+reports `unknown`. The matching slice cases in `proof_callee_ok.silk` prove
+the actual return value. Revision 22 invalidates earlier verdicts.
+
+These examples exercise how Silk constructs the obligations before the
+solver sees them. A successful solver replay alone cannot establish that
+every relevant call generated an obligation. Use `--audit` to expose
+assumptions about calls with no known body.
+
 ## Checking the proof steps
 
 The widened quotient regression showed why a solver can give a correct
