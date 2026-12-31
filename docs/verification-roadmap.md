@@ -1251,10 +1251,24 @@ default budget. The comparison includes structures with exclusive
 references. On wasm64 these need the local parameter copy even when
 the ABI already marks the argument as passed by value.
 
+### Checking the copy on entry to a function
+
+A private build copied the second of two structures in place of the
+first when entering a body. The values had still been correct at the
+call. On Linux x86-64 and wasm64 this led to five incorrect proofs and
+one incorrect failure. Both modes now leave all six cases unknown.
+Z3 confirmed all six differences in the altered Linux build. On macOS
+arm64 and Windows x86-64 the examples did not use that extra copy and
+kept their expected outcomes. Both modes kept all 143 outcomes with
+intact builds on the four targets. Z3 agreed on all 740 questions.
+
+The [entry check](proof-certificates.md) requires a fresh slot as well
+as equal contents. A separate check in the existing method test rejects
+a previously initialized slot even when all its bytes agree.
+
 ## Remaining priorities
 
-1. Check the further copy of a by-value argument on entry to the body,
-   arguments passed through Windows I/O, interface values from outside
+1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Check typed expressions against source clauses, their values in SSA,

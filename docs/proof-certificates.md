@@ -283,9 +283,9 @@ values against the final state, including unused result slots.
 For ordinary direct and indirect calls the checker compares the list
 prepared for dispatch with the SSA operands in order, including the
 function pointer of an indirect call. On frame entry it compares the
-installed arguments with the supplied values. This excludes addresses
-replaced by a private copy of a by-value parameter. These comparisons
-share the branch checks and are part of `--check-solver`.
+installed arguments with the supplied values. For arguments copied
+by value the contents and the storage have separate checks below.
+The direct comparisons share the branch checks in `--check-solver`.
 
 A contract's call of its own function or method has an additional check.
 The argument counts must agree after excluding any hidden result
@@ -317,10 +317,22 @@ symbolic terms. Replay includes each group in the equality checks.
 A missing range, size over the limit for distinct addresses or a gap
 encountered on a read leaves the comparison open.
 
-This checks the value passed at the call. It relies on the mapping
-from the parameter to its storage, the initialization of that storage,
-the incoming ABI size and the memory model. It does not independently
-check a further copy made when the body starts.
+When the calling convention requires another private copy on frame
+entry, both modes check it immediately after installing the argument.
+The executor saves the next region index before each copy. The actual
+argument must name the base of the stack slot created at that index,
+with the declared size. The slot must be distinct from the source.
+The checker compares its bytes with those reached from the supplied
+argument at the same position using the rule above. Two identical
+arguments still require separate new slots. This covers both entry
+into a body and use of a contract. Setting up symbolic inputs to prove
+a contract does not perform this extra copy.
+
+The argument relies on the mapping from a parameter to its storage,
+the incoming ABI size and the memory model. In particular the model
+must give new regions distinct identities and the copy operation must
+preserve the source. Comparing the source after copying would miss a
+change that altered both areas identically.
 
 With `--check-solver`, each incoming integer register must also match
 the corresponding outgoing register. Three details affect this comparison.
