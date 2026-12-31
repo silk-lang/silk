@@ -1290,6 +1290,21 @@ covers data movement from SSA through call preparation and argument
 installation. Establishing that each source expression supplied the
 right SSA operand remains a separate obligation.
 
+### Preserving floating-point arguments
+
+A private build exchanged the two floating-point arguments in the
+generated call of a contract. The examples returned the bits of one
+input as an integer. Before the change, both modes gave four incorrect
+proofs and four incorrect failures. Four other method cases already
+remained open under the rules for keeping references. Comparing all
+bits now catches the difference in all twelve cases in both modes.
+Z3 confirmed all twelve differences in each mode.
+
+The examples include 32-bit and 64-bit parameters, direct calls,
+methods and ambient defaults. Both modes kept all 203 intact outcomes
+on Linux x86-64, Windows x86-64, macOS arm64 and wasm64. Z3 agreed
+on 1,096 questions from intact builds.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside

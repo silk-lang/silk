@@ -347,6 +347,12 @@ must give new regions distinct identities and the copy operation must
 preserve the source. Comparing the source after copying would miss a
 change that altered both areas identically.
 
+A floating-point register must preserve its entire bit pattern
+from the contract to the body. Both modes use bit-vector equality.
+It distinguishes the signs of zero and preserves every NaN payload.
+This checks data movement only. It gives no guarantee about rounding,
+arithmetic or the comparison of floating-point numbers in the program.
+
 In both modes, each incoming integer register must also match
 the corresponding outgoing register. Three details affect this comparison.
 
