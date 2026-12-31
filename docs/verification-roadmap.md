@@ -19,8 +19,9 @@ Check which modules and callers are in scope. A successful audit still
 depends on the [program assumptions](verification.md#what-a-proof-takes-for-granted)
 and the [parts of the checker that remain trusted](proof-certificates.md).
 Silk compares generated clause tokens with the source and checks marker
-correspondence through parsing and SSA lowering. Expression semantics
-and binding still need an independent check.
+correspondence through parsing and SSA lowering. Some integer operands
+and pattern guards have additional checks. General expression semantics
+and name resolution remain open.
 
 | Result | What to do with the claim |
 | --- | --- |
@@ -34,6 +35,48 @@ An ordinary verification can exit successfully with partial proofs.
 Use the audit when termination and caller coverage are required.
 If an independent comparison disagrees, keep the example and resolve
 the disagreement before using the affected result.
+
+## What would establish soundness?
+
+Fix the target, build options, loaded code and contracts. Assume the
+[documented program conditions](verification.md#what-a-proof-takes-for-granted).
+The general proof concerns execution of the lowered program before
+optimization. For each legal entry state it should rule out the
+[specified failures](verification.md#what-is-checked-besides-the-clauses)
+and establish every applicable postcondition at return. For a full
+proof it must also establish termination under the stated assumptions.
+A separate argument must connect the source and its contracts to this
+program. Machine code adds the backend and runtime to the trusted parts.
+
+One way to establish the returning case is to take a concrete execution
+up to its first failure or incorrect return. Show by induction on its
+steps that some valuation of the symbolic state represents this prefix.
+Each join must retain the incoming state. Each loop summary must include
+the first iteration and be closed under the body. Each call summary
+must admit all allowed results and writes. Every fact used to discard
+a path must hold for the concrete state on that path.
+
+The first error would then satisfy a recorded violation under the path
+and its facts. If every such error contributes a disjunct to the checked
+question and a validated refutation rules out the whole disjunction,
+there can be no such execution. A reachable example only demonstrates
+consistency. It cannot prove the induction step. Termination also needs
+a well-founded decrease on every potentially repeating path.
+
+| Part of this argument | Evidence available | Work still needed |
+| --- | --- | --- |
+| Source to program | Clause tokens, typed markers, selected operands and guards | General binding, payload selection and correspondence of function bodies |
+| Execution prefixes | Integer, branch, join and memory comparisons | Completeness of the states, call effects, alias assumptions and loop summaries |
+| First error to violation | Clause records and a combined query | Independent coverage of all required checks and the facts they use |
+| Refutation | Original-question replay and SAT certificates | Justify the full translation to circuits and their clauses, and account for the checker implementation |
+| Termination | Loop measures and conservative results for cycles | Establish that all repeating paths and call targets are covered |
+
+These are open proof obligations for the general verifier. For the
+[standalone byte fragment](verification-validation.md#checking-a-byte-function-from-source),
+direct evaluation gives a separate argument for each accepted file.
+All expressions in that fragment terminate and every legal input is
+examined. This conclusion depends on the small evaluator and its stated
+semantics. It does not extend to a caller outside the file.
 
 ## Regression baseline
 
@@ -850,6 +893,17 @@ a reachability model. The previous collector accepted it with zero
 replays. The independent count identified one missing replay and the
 collector returned `unknown`. Four other contracts legitimately needed
 zero replays and still proved. Ordinary mode was unchanged.
+
+### Keeping solver mismatches local to a proof
+
+A private build simulated the solver reporting a mismatch while
+checking a byte minimum. Previously, this internal count could change
+without affecting the final proof. In both ordinary and checked modes
+the new build reported the minimum as unknown, its caller as conditional
+and a separate identity as proved, all on one worker. A second run
+rechecked the minimum and preserved the caller's dependency even
+when the caller's own work came from the cache. Revision 30 invalidates
+earlier proofs and reports which lacked this check.
 
 ## Remaining priorities
 

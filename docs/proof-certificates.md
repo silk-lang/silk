@@ -459,6 +459,16 @@ in the symbolic execution. An abstract loop state or an unknown call may
 still have no corresponding concrete execution. One possible assignment
 also cannot show that the facts admit every valid input.
 
+### Re-evaluating solver assignments
+
+When a solver assignment fails evaluation against the terms it was
+meant to satisfy, the question stays open. Even a speculative question
+can reveal this error. Silk compares the mismatch count before and after
+each task. Any increase prevents a full or partial proof for that task
+in ordinary and checked modes. The diagnostic identifies the affected
+contract. Its callers must still account for their dependency. Other
+tasks on the same worker start from the new count.
+
 ### Accepting a worker result
 
 Before following dependencies in checked mode, the collector uses the
