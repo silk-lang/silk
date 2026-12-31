@@ -28,7 +28,7 @@ fn main() -> i32 {
 }
 ```
 
-Import `std.text.word_dictionary_icu` and initialize `var tables = word_dictionary_icu.all()` for all four languages. The matcher, default line breaker and regular segmentation APIs import no dictionaries. The optional packed data totals about 1.5 MB. No ICU installation is needed.
+Import `std.text.word_dictionary_icu` and initialize `const tables = word_dictionary_icu.all()` for all four languages. The matcher, default line breaker and regular segmentation APIs import no dictionaries. The optional packed data totals about 1.5 MB. No ICU installation is needed.
 
 | Field | Table module | Words |
 | --- | --- | ---: |
