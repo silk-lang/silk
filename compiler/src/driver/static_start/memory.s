@@ -268,13 +268,43 @@ memset:
 .p2align 5
 bcmp:
 memcmp:
+  lea r8, [rdx-16]
   cmp rdx, 16
   jb 4f
-  xor ecx, ecx
-  lea r8, [rdx-16]
+  # The first 16 bytes and the next, or the last, 16 at once: which of them differ is hard to predict.
+  mov ecx, 16
+  cmp r8, rcx
+  cmovb rcx, r8
+  movups xmm0, [rdi]
+  movups xmm1, [rsi]
+  movups xmm2, [rdi+rcx]
+  movups xmm3, [rsi+rcx]
+  pcmpeqb xmm0, xmm1
+  pcmpeqb xmm2, xmm3
+  pmovmskb eax, xmm0
+  pmovmskb r9d, xmm2
+  shl r9d, 16
+  or eax, r9d
+  inc eax
+  jz 13f
+  bsf eax, eax
+  lea ecx, [rax+rcx-16]
+  cmp eax, 16
+  cmovae eax, ecx
+  movzx ecx, byte ptr [rsi+rax]
+  movzx eax, byte ptr [rdi+rax]
+  sub eax, ecx
+  ret
+13:
+  cmp rdx, 32
+  jbe 11f
+  mov ecx, 32
   lea r9, [rdx-64]
-  cmp rdx, 80
+  cmp rdx, 112
+  jae 2f
+  cmp rcx, r8
   jb 1f
+  jmp 12f
 2: # 64 at a time, up to a difference
   movups xmm0, [rdi+rcx]
   movups xmm1, [rdi+rcx+16]
