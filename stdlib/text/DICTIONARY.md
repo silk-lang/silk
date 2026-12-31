@@ -11,13 +11,13 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 
 fn main() -> i32 {
-  var sys = makeSystemAllocator()
-  var a = sys.allocRef()
+  const sys = makeSystemAllocator()
+  const a = sys.allocRef()
   var tables: Dictionaries = {}
   tables.thai = thai.dictionary()
   var offsets = Vec<usize>.new(a)
   var lines = Vec<BreakOpportunity>.new(a)
-  var s: str = "ภาษาไทย"
+  const s: str = "ภาษาไทย"
   match dictionary.words(s, &tables, &mut offsets) {
     .Ok(_) => {}, .Err(_) => { return 1 },
   }
