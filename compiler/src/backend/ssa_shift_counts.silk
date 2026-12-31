@@ -1,0 +1,270 @@
+//! Makes the numbers that shifts and rotations go by with less work.
+//!
+//! x86-64 reads the lowest bits of a count only, just like the shifts here, which go by the count modulo the
+//! width. So a mask that leaves these bits alone goes away, and so does the width in `64 - a - b`, which is
+//! `-(a + b)`; whoever reads bits off a word needs that sum as well (LLVM: `X86DAGToDAGISel::tryShiftAmountMod`).
+import backend.ssa_function { Binary, Cast, Kind, Operation, SsaFunction }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { OptLevel }
+test import backend.ssa_graph { SsaGraph }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: u64 = ~0u64
+const NOWHERE: usize = ~0usize
+
+// How many instructions a count is followed back through.
+const MOST: usize = 12
+
+// A number as `first + second + rest` modulo the width, either one possibly taken away instead.
+struct Sum {
+  first: u64,
+  second: u64,
+  takesFirst: bool,
+  takesSecond: bool,
+  rest: u64,
+  // The instructions that nothing needs without the old count.
+  saved: usize,
+}
+
+fn isShift(f: &SsaFunction, id: usize) -> bool {
+  const it = f.instructionRef(id)
+  if (it.removed || !it.kind.isInteger() || it.kind.isVector() || (it.kind.bits != 32 && it.kind.bits != 64)) { return false }
+  return match it.operation {
+    Operation.Binary { operation } => operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr,
+    Operation.Rotate { .. } => true,
+    _ => false,
+  }
+}
+
+fn isPlain(kind: Kind) -> bool { return kind.isInteger() && !kind.isVector() && kind.bits >= 8 && kind.bits <= 64 }
+
+// One step from `value` towards what its lowest bits, those in `mask`, are made of: the value to go on from, which
+// may be the second of two, and what comes on top of it.
+struct Step {
+  to: u64,
+  other: u64,
+  isTaken: bool,
+  isOtherTaken: bool,
+  rest: u64,
+  cost: usize,
+}
+
+fn stepFrom(f: &SsaFunction, value: u64, mask: u64) -> Option<Step> {
+  const id = f.producerOf(value)
+  if (id == NOWHERE || f.isConstant(value) || !isPlain(f.kindOf(value))) { return .None }
+  const operands = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Cast { operation } => {
+      if ((operation != Cast.ZExt && operation != Cast.SExt && operation != Cast.Trunc) || !isPlain(f.kindOf(operands[0]))) { return .None }
+      return .Some(Step { .to = operands[0], .other = NOTHING, .isTaken = false, .isOtherTaken = false, .rest = 0, .cost = 0 })
+    },
+    Operation.Binary { operation } => {
+      const isLeft = f.isBits(operands[0])
+      const isRight = f.isBits(operands[1])
+      if (isLeft && isRight) { return .None }
+      if (operation == Binary.And) {
+        if (isRight && (f.constantOf(operands[1]).low & mask) == mask) {
+          return .Some(Step { .to = operands[0], .other = NOTHING, .isTaken = false, .isOtherTaken = false, .rest = 0, .cost = 1 })
+        }
+        return .None
+      }
+      if (operation != Binary.Add && operation != Binary.Sub) { return .None }
+      const isSub = operation == Binary.Sub
+      if (isRight) {
+        const low = f.constantOf(operands[1]).low
+        const rest = isSub ? 0u64 - low : low
+        return .Some(Step { .to = operands[0], .other = NOTHING, .isTaken = false, .isOtherTaken = false, .rest = rest, .cost = 1 })
+      }
+      if (isLeft) {
+        const rest = f.constantOf(operands[0]).low
+        return .Some(Step { .to = operands[1], .other = NOTHING, .isTaken = isSub, .isOtherTaken = false, .rest = rest, .cost = isSub && rest != 0 ? 2 : 1 })
+      }
+      return .Some(Step { .to = operands[0], .other = operands[1], .isTaken = false, .isOtherTaken = isSub, .rest = 0, .cost = 1 })
+    },
+    _ => { return .None },
+  }
+}
+
+// What the count `value` of a shift by up to `mask` is the sum of.
+fn sumOf(f: &SsaFunction, value: u64, mask: u64, uses: &[usize]) -> Sum {
+  var sum = Sum { .first = value, .second = NOTHING, .takesFirst = false, .takesSecond = false, .rest = 0, .saved = 0 }
+  // Whether nothing else needs the first and the second one.
+  var isFree = true
+  var isSecondFree = false
+  var isSecond = false
+  for (var turn: usize = 0; turn < MOST; turn++) {
+    const at = isSecond ? sum.second : sum.first
+    if (at == NOTHING) { break }
+    const isTaken = isSecond ? sum.takesSecond : sum.takesFirst
+    var isGone = isSecond ? isSecondFree : isFree
+    if let .Some(step) = stepFrom(f, at, mask) {
+      isGone = isGone && @cast<usize>(at) < uses.len && uses[@cast<usize>(at)] == 1
+      // What stays anyway is best taken as it is.
+      if (isGone && (step.other == NOTHING || sum.second == NOTHING)) {
+        sum.saved += step.cost
+        sum.rest = isTaken ? sum.rest - step.rest : sum.rest + step.rest
+        if (step.other != NOTHING) {
+          sum.second = step.other
+          sum.takesSecond = isTaken != step.isOtherTaken
+          isSecondFree = isGone
+        }
+        if (isSecond) {
+          sum.second = step.to
+          sum.takesSecond = isTaken != step.isTaken
+          isSecondFree = isGone
+        } else {
+          sum.first = step.to
+          sum.takesFirst = isTaken != step.isTaken
+          isFree = isGone
+        }
+        continue
+      }
+    }
+    if (isSecond) { break }
+    isSecond = true
+  }
+  sum.rest = sum.rest & mask
+  return sum
+}
+
+// `left + right` for the instruction at `at` of `block`: one that is there already comes along.
+fn addAt(f: &mut SsaFunction, block: usize, at: usize, left: u64, right: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(left)
+  const count = f.block(block).instructions.len()
+  for (var i: usize = 0; i < count; i++) {
+    const id = f.block(block).instructions.asSlice()[i]
+    if let Operation.Binary { operation } = f.instructionRef(id).operation {
+      const operands = f.operandsOf(id)
+      if (f.instructionRef(id).removed || operation != Binary.Add) { continue }
+      if ((operands[0] != left || operands[1] != right) && (operands[0] != right || operands[1] != left)) { continue }
+      if (i > at) { _ = try f.moveInstruction(id, block, at) }
+      return .Ok(f.instructionRef(id).result)
+    }
+  }
+  const both: [2]u64 = { left, right }
+  const place = f.instructionRef(f.block(block).instructions.asSlice()[at]).place
+  return f.insertInstruction(block, at, Operation.Binary { .operation = Binary.Add }, kind, both[..], place)
+}
+
+fn placeIn(ids: &[usize], id: usize) -> usize {
+  for (var i: usize = 0; i < ids.len; i++) { if (ids[i] == id) { return i } }
+  return NOWHERE
+}
+
+// Makes the count of shift `id` in `block` from `sum`.
+fn rewrite(f: &mut SsaFunction, block: usize, id: usize, sum: Sum) -> Result<bool, AllocError> {
+  const kind = f.instructionRef(id).kind
+  const place = f.instructionRef(id).place
+  var count = sum.first
+  if (sum.second != NOTHING) {
+    const at = placeIn(f.block(block).instructions.asSlice(), id)
+    if (sum.takesFirst == sum.takesSecond) {
+      count = try addAt(f, block, at, sum.first, sum.second)
+    } else {
+      const both: [2]u64 = { sum.takesFirst ? sum.second : sum.first, sum.takesFirst ? sum.first : sum.second }
+      count = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.Sub }, f.kindOf(sum.first), both[..], place)
+    }
+  }
+  if (sum.takesFirst && (sum.second == NOTHING || sum.takesSecond)) {
+    const own = f.kindOf(count)
+    const at = placeIn(f.block(block).instructions.asSlice(), id)
+    if (sum.rest == 0) {
+      const none = try f.integer(own.bits, 0)
+      const both: [2]u64 = { none, count }
+      count = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.Sub }, own, both[..], place)
+    } else {
+      const ones = try f.integer(own.bits, own.bits == 64 ? ~0u64 : (1u64 << @cast<u64>(own.bits)) - 1)
+      const both: [2]u64 = { count, ones }
+      count = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.Xor }, own, both[..], place)
+    }
+  }
+  const bits = f.kindOf(count).bits
+  if (bits != kind.bits) {
+    const at = placeIn(f.block(block).instructions.asSlice(), id)
+    const one: [1]u64 = { count }
+    const cast = bits < kind.bits ? Cast.ZExt : Cast.Trunc
+    count = try f.insertInstruction(block, at, Operation.Cast { .operation = cast }, kind, one[..], place)
+  }
+  f.setOperand(id, 1usize, count)
+  return .Ok(true)
+}
+
+// Whether `sum` is made with fewer instructions than the count it stands for.
+fn isLess(f: &SsaFunction, sum: Sum, mask: u64) -> bool {
+  const isDown = sum.takesFirst && (sum.second == NOTHING || sum.takesSecond)
+  if (sum.rest != 0 && (!isDown || sum.rest != mask)) { return false }
+  if (sum.second != NOTHING && !f.kindOf(sum.first).equals(f.kindOf(sum.second))) { return false }
+  if (f.isConstant(sum.first) || (sum.second != NOTHING && f.isConstant(sum.second))) { return false }
+  return (sum.second == NOTHING ? 0usize : 1usize) + (isDown ? 1usize : 0usize) < sum.saved
+}
+
+/// Rewrites the counts of the shifts in `f` that take fewer instructions that way, and answers whether there
+/// were any. The old counts are left for the caller to remove.
+pub fn shorten(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  var hasAny = false
+  const all = f.instructionSlice()
+  for (var i: usize = 0; i < all.len && !hasAny; i++) {
+    hasAny = isShift(f, i) && !f.isConstant(f.operandsOf(i)[1]) && f.producerOf(f.operandsOf(i)[1]) != NOWHERE
+  }
+  if (!hasAny) { return .Ok(false) }
+  const uses = try f.liveUseCounts()
+  var changed = false
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    for (var i: usize = 0; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      if (!isShift(f, id) || f.isConstant(f.operandsOf(id)[1])) { continue }
+      const mask = @cast<u64>(f.instructionRef(id).kind.bits) - 1
+      const sum = sumOf(f, f.operandsOf(id)[1], mask, uses.asSlice())
+      if (!isLess(f, sum, mask)) { continue }
+      const before = f.block(b).instructions.len()
+      _ = try rewrite(f, b, id, sum)
+      i += f.block(b).instructions.len() - before
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_shift_counts takes masks and widths out of counts" {
+  // `x >> (64 - a - b & 63)` with `a + b` behind it, `y << (n & 31)`, and `x >> (62 - a & 63)`, which stays.
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  const half = Kind.integer(32)
+  var f = expectOk(SsaFunction.make(a, "count", 64))
+  f.setResult(word)
+  const x = expectOk(f.argument(word))
+  const s = expectOk(f.argument(half))
+  const n = expectOk(f.argument(half))
+  const entry = expectOk(f.newBlock())
+  f.startBlock(entry)
+  const width = expectOk(f.integer(32, 64))
+  const mask = expectOk(f.integer(32, 63))
+  const less = expectOk(f.binary(Binary.Sub, width, s))
+  const rest = expectOk(f.binary(Binary.Sub, less, n))
+  const kept = expectOk(f.binary(Binary.And, rest, mask))
+  const count = expectOk(f.cast(Cast.ZExt, kept, word))
+  const field = expectOk(f.binary(Binary.LShr, x, count))
+  const sum = expectOk(f.binary(Binary.Add, s, n))
+  const low = expectOk(f.integer(32, 31))
+  const lowest = expectOk(f.binary(Binary.And, n, low))
+  const up = expectOk(f.binary(Binary.Shl, sum, lowest))
+  const near = expectOk(f.integer(32, 62))
+  const other = expectOk(f.binary(Binary.Sub, near, s))
+  const by = expectOk(f.cast(Cast.ZExt, other, word))
+  const second = expectOk(f.binary(Binary.LShr, x, by))
+  const wide = expectOk(f.cast(Cast.ZExt, up, word))
+  const mixed = expectOk(f.binary(Binary.Xor, field, wide))
+  const all = expectOk(f.binary(Binary.Xor, mixed, second))
+  _ = expectOk(f.ret(all))
+  _ = expectOk(f.finish())
+  expectTrue(expectOk(shorten(&mut f)))
+  expectNone(expectOk(verify.check(a, &f)))
+  // The first count is what the sum lacks to nothing, the second one is `n` itself, and the third one is as before.
+  const first = f.operandsOf(f.producerOf(field))[1]
+  const below = f.operandsOf(f.producerOf(first))[0]
+  expectEqual(f.operandsOf(f.producerOf(below))[1], sum)
+  expectEqual(f.operandsOf(f.producerOf(up))[1], n)
+  expectEqual(f.operandsOf(f.producerOf(second))[1], by)
+  expectTrue(!expectOk(shorten(&mut f)))
+}
