@@ -116,7 +116,17 @@ stored value must be the SSA argument at its declared position. For
 `result` the slot must carry the result marker and the stored value
 must come from a call to the function named by the wrapper.
 
-The binding check excludes Boolean and bit-precise operands. It relies
+For the same signatures, direct Boolean parameters and results occupy
+one byte. Their promotion for a comparison must zero-extend that byte.
+A direct Boolean clause passes the load itself to its marker. As a
+side of a conjunction it tests the byte for inequality with zero.
+For a single logical negation the checker requires that test followed
+by exclusive OR with one in a one-bit register. This flips precisely
+the truth of the test. If passed to the marker as a byte, the negated
+flag must be zero-extended. In all these cases the load must trace
+back to the declared parameter or wrapped result as above.
+
+The binding check still excludes bit-precise operands. It relies
 on typed name resolution, well-formed SSA, the target data model and
 the memory rules for indirect writes. It does not distinguish two calls
 to the same function by name alone. Named constants, computed operands,

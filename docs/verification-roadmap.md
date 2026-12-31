@@ -1414,6 +1414,21 @@ kept their outcomes on all four targets. Z3 agreed on 1,522 exported
 questions. This still depends on matching the correct source parameter
 to each marker and on the rules for modeling exclusive fields.
 
+### Tracing Boolean clauses to their source values
+
+A private compiler build compared the left operand with itself in
+four Boolean equalities. In four other contracts it passed true in
+place of a direct or negated Boolean condition. All eight false claims
+proved on Linux and Windows x86-64, macOS arm64 and wasm64. Both modes
+now reject all eight during the check of the lowered clauses. The
+existing comparison test also substitutes the result for the input
+under a negation and checks that the substitution is detected.
+
+The 309 intact cases kept their outcomes on each target in both modes.
+Z3 agreed on 1,828 questions from the intact examples. These questions
+start after lowering. The separate [binding check](proof-certificates.md)
+is what detects the changed operands.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
