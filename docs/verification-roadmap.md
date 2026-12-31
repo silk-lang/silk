@@ -603,6 +603,23 @@ matched the earlier compiler on Linux x86-64, Windows x86-64, macOS
 arm64 and wasm64. This compares verifier results for each target.
 It does not test the calling conventions on native hardware.
 
+### Checking what a method returns after a fill or copy
+
+Before proof cache revision 26, the analysis of what an interface
+method could retain or return lost the value used by a variable-length
+fill and the length of both fills and copies. A method reading a byte
+after the write could reveal a bit of a borrowed address. Its explicit
+numeric postcondition held, but the interface also promises callers
+that the address stays private. Even `--check-solver` accepted the
+method and its caller because the analysis never reported that
+dependency.
+
+The [interface regression](../tools/verify/gaps/prove_dyn_call_twice.silk)
+checks the three cases separately. Each now gives `unknown` and the
+caller is `conditional`. A fill independent of the address still proves.
+The results agree on Linux and Windows x86-64, macOS arm64 and wasm64.
+Revision 26 invalidates earlier cached proofs.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

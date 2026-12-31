@@ -261,6 +261,15 @@ disjoint regions, cache hits or whether every needed overlap fact was
 generated. Structural checks on link identity and known ranges appear
 as Boolean results in the exported question.
 
+The [analysis of addresses kept by a method](../compiler/src/lang/verify/keep.silk)
+is a separate assumption. For a counted write it includes the old
+destination, the source bytes or repeated byte, and the count. The
+count determines which bytes change. Reading the result can therefore
+reveal information about the count even when the source is constant.
+The same rule applies to SSA instructions and recognized library calls.
+Checking the bytes on a particular symbolic execution does not certify
+that this analysis tracked every dependency through every call.
+
 ### Checking every recorded obligation of a proposed proof
 
 At dispatch, before calling the ordinary clause handler, Silk records
