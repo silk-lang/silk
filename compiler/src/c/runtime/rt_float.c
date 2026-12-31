@@ -905,11 +905,11 @@ static silk_u128 f128_to_u128_trunc(silk_f128 a_in, uint32_t *out_sign, bool *ou
   u128_p a = f128_to_bits(a_in);
   *out_sign = (uint32_t)(a.hi >> 63);
   *out_overflow = false;
-  if (f128_is_nan_b(a) || f128_is_inf_b(a)) {
-    *out_overflow = true;
+  if (f128_is_nan_b(a) || f128_is_zero_b(a)) {
     return 0;
   }
-  if (f128_is_zero_b(a)) {
+  if (f128_is_inf_b(a)) {
+    *out_overflow = true;
     return 0;
   }
   uint32_t s_unused;
@@ -1369,8 +1369,8 @@ static uint64_t xf80_to_u64_trunc(silk_xf80 a_in, uint32_t *out_sign, bool *out_
   xf80_raw a = xf80_to_raw(a_in);
   *out_sign = (uint32_t)(a.se >> 15);
   *out_ov = false;
-  if (xf80_is_nan_r(a) || xf80_is_inf_r(a)) { *out_ov = true; return 0ULL; }
-  if (xf80_is_zero_r(a)) { return 0ULL; }
+  if (xf80_is_nan_r(a) || xf80_is_zero_r(a)) { return 0ULL; }
+  if (xf80_is_inf_r(a)) { *out_ov = true; return 0ULL; }
   uint32_t su; int32_t ea; uint64_t ma;
   xf80_unpack_norm64(a, &su, &ea, &ma);
   int32_t unbiased = ea - 16383;
@@ -2051,16 +2051,31 @@ void SILK_RT_PREFIX(__silkrt_fp_bitstotf)(void *out, const void *in, uint32_t bi
   silk_rt_memcpy(out, &z, 16u);
 }
 
-/* The integer part of `in`, in `words` words of 32 bits from the lowest up. */
-void SILK_RT_PREFIX(__silkrt_fp_tftobits)(void *out, const void *in, uint32_t words) {
+/* The integer part of `in`, in `words` words of 32 bits from the lowest up. A number that an integer
+ * of `bits` bits does not hold gives the nearest one that it does, and NaN gives 0. */
+void SILK_RT_PREFIX(__silkrt_fp_tftobits)(void *out, const void *in, uint32_t words, uint32_t bits, uint32_t is_signed) {
   SILK_RT_LOAD(silk_f128, x, in);
   uint32_t *w = (uint32_t *)out;
   u128_p a = f128_to_bits(x);
   uint32_t sign = 0u;
   int32_t e = 0;
   u128_p m = { 0ULL, 0ULL };
-  if (!f128_is_nan_b(a) && !f128_is_inf_b(a) && !f128_is_zero_b(a)) {
-    f128_unpack_norm112(a, &sign, &e, &m);
+  if (!f128_is_nan_b(a) && !f128_is_zero_b(a)) {
+    uint32_t top = bits - (is_signed ? 1u : 0u);
+    bool infinite = f128_is_inf_b(a);
+    sign = (uint32_t)(a.hi >> 63);
+    if (!infinite) { f128_unpack_norm112(a, &sign, &e, &m); }
+    if (sign && !is_signed) {
+      sign = 0u;
+      e = 16383 + 112;
+      m = (u128_p){ 0ULL, 0ULL };
+    } else if (infinite || e - 16383 >= (int32_t)top) {
+      for (uint32_t i = 0; i < words; i++) {
+        uint32_t v = i < top / 32u ? ~0u : i == top / 32u ? (1u << (top % 32u)) - 1u : 0u;
+        w[i] = sign ? ~v : v;
+      }
+      return;
+    }
     e -= 16383 + 112;
     if (e < 0) {
       m = e > -113 ? u128_shr(m, -e) : (u128_p){ 0ULL, 0ULL };
