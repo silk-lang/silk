@@ -1,0 +1,358 @@
+//! Unrolls short loops that end for good after a known number of turns, wherever they test for that.
+//!
+//! `ssa_unroll.unroll` takes loops whose header compares the counter. Here the test may be anywhere that
+//! each turn comes past, and other tests may leave the loop before, as in
+//! `do { b = *p++; v |= (b & 127) << s; s += 7; } while (b & 128 && p < end && s < 35);`, which makes at
+//! most five turns. Each turn becomes code of its own, in which the counter is a constant, and nothing is
+//! left of its test (LLVM's `LoopUnrollPass.cpp: computeUnrollCount`, which takes the count from any exit).
+import backend.ssa_function { Binary, BlockExit, Operation, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_unroll { StepKind, cloneInstruction, holds, mapped, matchCounterStep, stepValue }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Cast, Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// The most turns (LLVM's `UnrollMaxUpperBound`), the most blocks of a loop, and the most instructions and exits of all its turns together.
+const MOST_TURNS: usize = 8
+const MOST_BLOCKS: usize = 8
+const MOST_CODE: usize = 150
+
+// A loop: its blocks in order, the header first and the one that goes back last, the block in front of
+// it, the block with the test and which of its ways stays, and how many turns there are.
+owned struct Bounded {
+  blocks: Vec<usize>,
+  entry: usize,
+  tests: usize,
+  stays: usize,
+  turns: usize,
+}
+
+fn isIn(blocks: &[usize], block: usize) -> bool {
+  for (var i = 0usize; i < blocks.len; i++) { if (blocks[i] == block) { return true } }
+  return false
+}
+
+// How many turns the loop from `header` to `latch` makes until the test of `block` leaves it, or zero if
+// that is no test of a counter or takes too long. The way `stays` leads on in the loop.
+fn turnsUntil(f: &SsaFunction, header: usize, latch: usize, entry: usize, block: usize, stays: usize) -> usize {
+  const test = f.producerOf(f.block(block).value)
+  if (test == NOWHERE) { return 0 }
+  const predicate = match f.instructionRef(test).operation { Operation.Compare { predicate } => predicate, _ => { return 0 } }
+  const compared = f.operandsOf(test)
+  const isLeft = f.isBits(compared[1])
+  if (isLeft == f.isBits(compared[0])) { return 0 }
+  const tested = isLeft ? compared[0] : compared[1]
+  const kind = f.kindOf(tested)
+  if (!kind.isInteger() || kind.isVector() || kind.bits > 64) { return 0 }
+  const limit = masked(f.constantOf(isLeft ? compared[1] : compared[0]).low, kind.bits)
+  const parameters = f.block(header).parameters.asSlice()
+  const start = f.block(entry).edges.asSlice()[f.block(entry).edgeTo(header)].arguments.asSlice()
+  const again = f.block(latch).edges.asSlice()[f.block(latch).edgeTo(header)].arguments.asSlice()
+  for (var i = 0usize; i < parameters.len; i++) {
+    if ((parameters[i] != tested && again[i] != tested) || !f.isBits(start[i])) { continue }
+    const step = matchCounterStep(f, again[i], parameters[i], kind.bits)
+    if (step.kind != StepKind.Add && step.kind != StepKind.Sub) { continue }
+    var value = masked(f.constantOf(start[i]).low, kind.bits)
+    if (parameters[i] != tested) { value = stepValue(step.kind, value, step.amount, kind.bits) }
+    for (var turn = 1usize; turn <= MOST_TURNS; turn++) {
+      const truth = isLeft ? holds(predicate, value, limit, kind.bits) : holds(predicate, limit, value, kind.bits)
+      if (truth == NOWHERE) { return 0 }
+      if ((truth == 1) != (stays == 0)) { return turn }
+      value = stepValue(step.kind, value, step.amount, kind.bits)
+    }
+    return 0
+  }
+  return 0
+}
+
+// The loop that `latch` goes back in to `header`, if it is one for this.
+fn loopOf(f: &SsaFunction, graph: &SsaGraph, header: usize, latch: usize) -> Result<Option<Bounded>, AllocError> {
+  var x: Bounded = { .blocks = Vec<usize>.new(f.allocator()), .entry = NOWHERE, .tests = NOWHERE, .stays = 0, .turns = 0 }
+  const incoming = graph.predecessorsOf(header)
+  if (incoming.len != 2 || f.block(header).parameters.isEmpty()) { return .Ok(.None) }
+  x.entry = incoming[0] == latch ? incoming[1] : incoming[0]
+  if (x.entry == latch || graph.dominates(header, x.entry)) { return .Ok(.None) }
+  // The blocks between are few and follow each other in the order.
+  const order = graph.reversePostorder()
+  const from = graph.orderOf(header)
+  const to = graph.orderOf(latch)
+  if (to - from >= MOST_BLOCKS * 2) { return .Ok(.None) }
+  try x.blocks.push(latch)
+  for (var o = to; o > from; o--) {
+    const block = order[o - 1]
+    const edges = f.block(block).edges.asSlice()
+    var isInside = false
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block != header && isIn(x.blocks.asSlice(), edges[e].block)) {
+        // Nothing goes back but the end of the turn.
+        if (graph.orderOf(edges[e].block) < o) { return .Ok(.None) }
+        isInside = true
+      }
+    }
+    if (isInside) { try x.blocks.push(block) }
+  }
+  const count = x.blocks.len()
+  if (count > MOST_BLOCKS || x.blocks.asSlice()[count - 1] != header) { return .Ok(.None) }
+  for (var i = 0usize; i < count / 2; i++) {
+    const other = x.blocks.asSlice()[i]
+    const last = x.blocks.asSlice()[count - 1 - i]
+    x.blocks.asMutSlice()[i] = last
+    x.blocks.asMutSlice()[count - 1 - i] = other
+  }
+  const blocks = x.blocks.asSlice()
+  var size = count
+  for (var i = 0usize; i < count; i++) {
+    const block = f.block(blocks[i])
+    if (block.exit != BlockExit.Branch && block.exit != BlockExit.Jump) { return .Ok(.None) }
+    const ids = block.instructions.asSlice()
+    size += ids.len
+    if (size > MOST_CODE / 2) { return .Ok(.None) }
+    for (var k = 0usize; k < ids.len; k++) {
+      const inst = f.instructionRef(ids[k])
+      if (inst.removed) { continue }
+      const isPlain = match inst.operation {
+        Operation.Load { isVolatile, .. } => !isVolatile,
+        Operation.Store { isVolatile, .. } => !isVolatile,
+        _ => inst.operation.isPure() && !inst.operation.hasSideEffects(),
+      }
+      if (!isPlain) { return .Ok(.None) }
+    }
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      // Only the last block goes back, and only to the header.
+      if (blocks[i] == latch ? edges[e].block != header && isIn(blocks, edges[e].block) : edges[e].block == header) { return .Ok(.None) }
+    }
+    // `ssa_unroll.unroll` takes the test of a header's own counter.
+    if (block.exit != BlockExit.Branch || blocks[i] == header || !graph.dominates(blocks[i], latch)) { continue }
+    const firstStays = isIn(blocks, edges[0].block)
+    if (firstStays == isIn(blocks, edges[1].block)) { continue }
+    const stays = firstStays ? 0usize : 1usize
+    const turns = turnsUntil(f, header, latch, x.entry, blocks[i], stays)
+    if (turns != 0 && (x.turns == 0 || turns < x.turns)) {
+      x.turns = turns
+      x.tests = blocks[i]
+      x.stays = stays
+    }
+  }
+  if (x.turns < 2 || size * x.turns > MOST_CODE) { return .Ok(.None) }
+  return .Ok(.Some(x))
+}
+
+// Has the blocks that only the loop leads to take what it calculates as arguments. Answers false, and
+// changes nothing, when another block behind the loop reads some of that.
+fn handOut(f: &mut SsaFunction, graph: &SsaGraph, blocks: &[usize]) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var made = try Vec<bool>.zeroed(a, f.valueCount())
+  for (var i = 0usize; i < blocks.len; i++) {
+    const parameters = f.block(blocks[i]).parameters.asSlice()
+    for (var p = 0usize; p < parameters.len; p++) { made.asMutSlice()[@cast<usize>(parameters[p])] = true }
+    const ids = f.block(blocks[i]).instructions.asSlice()
+    for (var k = 0usize; k < ids.len; k++) {
+      const inst = f.instructionRef(ids[k])
+      if (inst.removed || inst.result == none()) { continue }
+      for (var r = 0usize; r < inst.resultCount(); r++) { made.asMutSlice()[@cast<usize>(inst.result) + r] = true }
+    }
+  }
+  var into = Vec<usize>.new(a)
+  var values = Vec<u64>.new(a)
+  var read = Vec<u64>.new(a)
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (!graph.reaches(b) || isIn(blocks, b)) { continue }
+    const block = f.block(b)
+    read.clear()
+    const exits: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+    try read.pushSlice(exits[..])
+    const ids = block.instructions.asSlice()
+    for (var k = 0usize; k < ids.len; k++) { if (!f.instructionRef(ids[k]).removed) { try read.pushSlice(f.operandsOf(ids[k])) } }
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) { try read.pushSlice(edges[e].arguments.asSlice()) }
+    const first = into.len()
+    for (var i = 0usize; i < read.len(); i++) {
+      const value = read.asSlice()[i]
+      if (value == none() || !made.asSlice()[@cast<usize>(value)]) { continue }
+      var isKnown = false
+      for (var k = first; k < into.len(); k++) { isKnown = isKnown || values.asSlice()[k] == value }
+      if (isKnown) { continue }
+      try into.push(b)
+      try values.push(value)
+    }
+    if (into.len() == first) { continue }
+    const before = graph.predecessorsOf(b)
+    for (var p = 0usize; p < before.len; p++) { if (!isIn(blocks, before[p])) { return .Ok(false) } }
+  }
+  for (var i = 0usize; i < into.len(); i++) {
+    const b = into.asSlice()[i]
+    const value = values.asSlice()[i]
+    const kind = f.kindOf(value)
+    const taken = try f.addParameter(b, kind)
+    f.replaceInBlock(b, value, taken)
+    for (var k = 0usize; k < blocks.len; k++) {
+      for (var e = 0usize; e < f.block(blocks[k]).edges.len(); e++) {
+        if (f.block(blocks[k]).edges.asSlice()[e].block == b) { _ = try f.appendArgument(blocks[k], e, value) }
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+// Puts one copy of the loop's blocks for each turn behind the block in front of it.
+fn copyTurns(f: &mut SsaFunction, x: &Bounded) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const blocks = x.blocks.asSlice()
+  const header = blocks[0]
+  const latch = blocks[blocks.len - 1]
+  const values = f.valueCount()
+  var carried = Vec<u64>.new(a)
+  try carried.pushSlice(f.block(x.entry).edges.asSlice()[f.block(x.entry).edgeTo(header)].arguments.asSlice())
+  var before = x.entry
+  var map = Vec<u64>.new(a)
+  var copies = Vec<usize>.new(a)
+  var arguments = Vec<u64>.new(a)
+  const nothing: [0]u64 = {}
+  for (var turn = 1usize; turn <= x.turns; turn++) {
+    map.clear()
+    try map.pushRepeated(none(), values)
+    copies.clear()
+    for (var i = 0usize; i < blocks.len; i++) {
+      const place = f.block(blocks[i]).startPlace
+      const made = try f.addJumpBlock(header, nothing[..], place)
+      try copies.push(made)
+      for (var p = 0usize; p < f.block(blocks[i]).parameters.len(); p++) {
+        const parameter = f.block(blocks[i]).parameters.asSlice()[p]
+        const kind = f.kindOf(parameter)
+        map.asMutSlice()[@cast<usize>(parameter)] = i == 0 ? carried.asSlice()[p] : try f.addParameter(made, kind)
+      }
+    }
+    for (var i = 0usize; i < blocks.len; i++) {
+      const count = f.block(blocks[i]).instructions.len()
+      for (var k = 0usize; k < count; k++) {
+        const id = f.block(blocks[i]).instructions.asSlice()[k]
+        if (f.instructionRef(id).removed) { continue }
+        const end = f.block(copies.asSlice()[i]).instructions.len()
+        _ = try cloneInstruction(f, &mut map, id, copies.asSlice()[i], end)
+      }
+    }
+    for (var i = 0usize; i < blocks.len; i++) {
+      const made = copies.asSlice()[i]
+      _ = try f.copyExit(blocks[i], made)
+      const condition = mapped(&map, f.block(blocks[i]).value)
+      f.setExitValue(made, condition)
+      for (var e = 0usize; e < f.block(blocks[i]).edges.len(); e++) {
+        const target = f.block(blocks[i]).edges.asSlice()[e].block
+        arguments.clear()
+        for (var k = 0usize; k < f.block(blocks[i]).edges.asSlice()[e].arguments.len(); k++) {
+          try arguments.push(mapped(&map, f.block(blocks[i]).edges.asSlice()[e].arguments.asSlice()[k]))
+        }
+        if (target == header) {
+          // The next copy's header stands for its parameters.
+          carried.clear()
+          try carried.pushSlice(arguments.asSlice())
+          continue
+        }
+        var to = target
+        for (var k = 0usize; k < blocks.len; k++) { if (blocks[k] == target) { to = copies.asSlice()[k] } }
+        _ = try f.setEdge(made, e, to, arguments.asSlice())
+      }
+    }
+    // The test is decided: the last turn leaves there.
+    for (var i = 0usize; i < blocks.len; i++) {
+      if (blocks[i] != x.tests) { continue }
+      const made = copies.asSlice()[i]
+      const way = turn == x.turns ? 1 - x.stays : x.stays
+      const to = f.block(made).edges.asSlice()[way].block
+      arguments.clear()
+      try arguments.pushSlice(f.block(made).edges.asSlice()[way].arguments.asSlice())
+      if (to == header) { continue }
+      _ = try f.setJump(made, to, arguments.asSlice())
+    }
+    const start = copies.asSlice()[0]
+    const back = f.block(before).edgeTo(header)
+    if (before == x.entry || x.tests != latch) { _ = try f.setEdge(before, back, start, nothing[..]) }
+    else { _ = try f.setJump(before, start, nothing[..]) }
+    before = copies.asSlice()[blocks.len - 1]
+  }
+  return .Ok(true)
+}
+
+/// Unrolls such loops of `f`. Answers whether there were any; blocks that nothing reaches are left then.
+pub fn unroll(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.hasReturnsTwice()) { return .Ok(false) }
+  const order = graph.reversePostorder()
+  for (var o = 0usize; o < order.len; o++) {
+    const latch = order[o]
+    const block = f.block(latch)
+    if (block.isLeftOver || (block.exit != BlockExit.Branch && block.exit != BlockExit.Jump)) { continue }
+    for (var e = 0usize; e < f.block(latch).edges.len(); e++) {
+      const header = f.block(latch).edges.asSlice()[e].block
+      if (header == latch || header == 0 || graph.orderOf(header) >= o || !graph.dominates(header, latch)) { continue }
+      if let .Some(x) = try loopOf(f, graph, header, latch) {
+        // Copies of one loop change nothing in the others, but the graph no longer shows what follows it.
+        if (!(try handOut(f, graph, x.blocks.asSlice()))) { continue }
+        _ = try copyTurns(f, &x)
+        return .Ok(true)
+      }
+    }
+  }
+  return .Ok(false)
+}
+
+test "ssa_bounded_loops gives each turn of a loop with a later way out its own code" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  // 0: five turns. 1: a turn more than are taken. 2: no limit that is known. 3: the counter starts anywhere.
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "number", 64))
+    f.setResult(word)
+    const from = expectOk(f.argument(Kind.address(64)))
+    const x = expectOk(f.argument(word))
+    _ = expectOk(f.newBlock())
+    _ = expectOk(f.newBlock())
+    const p = expectOk(f.addParameter(1, Kind.address(64)))
+    const sum = expectOk(f.addParameter(1, word))
+    const shift = expectOk(f.addParameter(1, word))
+    _ = expectOk(f.newBlock())
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const zero = expectOk(f.integer(32, 0))
+    const start: [3]u64 = { from, zero, variant == 3 ? x : zero }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    const byte = expectOk(f.load(word, p, 0, 4))
+    const moved = expectOk(f.binary(Binary.Shl, byte, shift))
+    const total = expectOk(f.binary(Binary.Or, sum, moved))
+    const seven = expectOk(f.integer(32, 7))
+    const next = expectOk(f.binary(Binary.Add, shift, seven))
+    const ahead = expectOk(f.offset(p, 4))
+    const more = expectOk(f.compare(Predicate.Slt, byte, zero))
+    _ = expectOk(f.branchIf(more, 2, 3))
+    f.startBlock(2)
+    const limit = expectOk(f.integer(32, variant == 1 ? 63 : 35))
+    const isOn = expectOk(f.compare(Predicate.Slt, next, variant == 2 ? x : limit))
+    const again: [3]u64 = { ahead, total, next }
+    const nothing: [0]u64 = {}
+    _ = expectOk(f.branchWith(isOn, 1, again[..], 3, nothing[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(total))
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(unroll(&mut f, &graph)) == (variant == 0))
+    _ = expectOk(f.compact())
+    expectNone(expectOk(verify.check(a, &f)))
+    if (variant != 0) { continue }
+    _ = expectOk(graph.follow(&f))
+    expectTrue(!graph.hasBackEdge())
+    var loads = 0usize
+    var tests = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      if (f.block(b).exit == BlockExit.Branch) { tests++ }
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) { if let Operation.Load { .. } = f.instructionRef(ids[i]).operation { loads++ } }
+    }
+    expectEqual(loads, 5)
+    // The fifth turn's own test still decides which value leaves, the count's tests are gone.
+    expectEqual(tests, 5)
+  }
+}

@@ -1,3 +1,6 @@
+import std.sync { Arc, AtomicBool, Ordering }
+import std.http.stream { Producer }
+import std.mem.ops { replace, take }
 import std.http.context { makeHeader }
 pub import std.http.security { Scheme, Denial, Verify, grant }
 import std.http.security { Identity }
@@ -32,6 +35,17 @@ pub struct Action<'a> {
   source: &'a u8,
   invoke: *unsafe fn(*const void, &mut Context) -> Reply,
 }
+// The table itself is borrowed, so an inline route can safely retain the
+// slice without keeping a pointer to a temporary slice descriptor.
+pub struct Table<'a> {
+  source: &'a u8,
+  count: usize,
+  invoke: *unsafe fn(*const void, usize, &mut Context) -> Reply,
+}
+/// Same obligations as action. The callback restores exactly count contiguous T values.
+pub unsafe fn table<'a, T>(items: &'a [T], invoke: *unsafe fn(*const void, usize, &mut Context) -> Reply) -> Table<'a> {
+  return { unsafe { &*@cast<*const u8>(&items[0]) }, items.len, invoke }
+}
 pub struct Messages<'a> {
   source: &'a u8,
   invoke: *unsafe fn(*const void, &mut Socket, Opcode, &[u8]),
@@ -39,14 +53,45 @@ pub struct Messages<'a> {
 /// The object must be nonempty, safe to share between workers and outlive the route.
 /// invoke must restore exactly T and only read through the shared reference.
 pub unsafe fn action<'a, T>(obj: &'a T, invoke: *unsafe fn(*const void, &mut Context) -> Reply) -> Action<'a> {
-  var a: Action = { unsafe { &*@cast<*const u8>(obj) }, invoke }
+  const a: Action = { unsafe { &*@cast<*const u8>(obj) }, invoke }
   return a
 }
 /// Same safety contract as action.
 pub unsafe fn messages<'a, T>(obj: &'a T, invoke: *unsafe fn(*const void, &mut Socket, Opcode, &[u8])) -> Messages<'a> {
-  var m: Messages = { unsafe { &*@cast<*const u8>(obj) }, invoke }
+  const m: Messages = { unsafe { &*@cast<*const u8>(obj) }, invoke }
   return m
 }
+/// Connection-local storage for bound handlers. A session and its unfinished
+/// producers are dropped on close, including HTTP/2 resets and server shutdown.
+pub owned struct Pending { pub key: ByteBuf, pub active: Arc<AtomicBool> }
+impl Drop for Pending {
+  fn drop(self: &mut Self) { self.active.get().store(false, Ordering.Release) }
+}
+pub owned struct Channel { pub key: ByteBuf, pub producer: Producer }
+pub owned struct Session {
+  pub a: SyncAllocRef,
+  pub principal: str<'static>,
+  pub identity: Identity,
+  pub channels: Vec<Channel>,
+  pub pending: Vec<Pending>,
+  entry: usize,
+  key: u64,
+}
+pub struct Sessions<'a> {
+  source: &'a u8,
+  count: usize,
+  invoke: *unsafe fn(*const void, usize, &mut Session, &mut Socket, Opcode, &[u8]),
+}
+/// A single bound handler instead of a table. It has the same safety
+/// obligations as action() and receives a count of one.
+pub unsafe fn session<'a, T>(state: &'a T, invoke: *unsafe fn(*const void, usize, &mut Session, &mut Socket, Opcode, &[u8])) -> Sessions<'a> {
+  return { unsafe { &*@cast<*const u8>(state) }, 1, invoke }
+}
+/// As for table(), the slice must be nonempty and immutable across workers.
+pub unsafe fn sessions<'a, T>(items: &'a [T], invoke: *unsafe fn(*const void, usize, &mut Session, &mut Socket, Opcode, &[u8])) -> Sessions<'a> {
+  return { unsafe { &*@cast<*const u8>(&items[0]) }, items.len, invoke }
+}
+
 pub struct Events {
   pub opened: Event,
   pub message: Message,
@@ -59,10 +104,12 @@ pub fn echo() -> Message { return reflect }
 pub enum Target<'a> {
   Function(Handler),
   Bound(Action<'a>),
+  Table(Table<'a>),
   Fixed { media: str<'a>, data: str<'a> },
   Files { root: str<'a>, options: assets.Options },
   Socket(Events),
   TypedSocket(Messages<'a>),
+  Sessions(Sessions<'a>),
 }
 
 pub struct Route<'a> {
@@ -78,7 +125,7 @@ pub struct Route<'a> {
 }
 
 pub fn route<'a>(method: str<'a>, path: str<'a>, target: Target<'a>) -> Route<'a> {
-  var r: Route = { method, path, "", "", target, .None, false, false, true }
+  const r: Route = { method, path, "", "", target, .None, false, false, true }
   return r
 }
 pub fn get(path: str, f: Handler) -> Route { return route("GET", path, .Function(f)) }
@@ -95,7 +142,7 @@ pub fn filesWith<'a>(path: str<'a>, root: str<'a>, options: assets.Options) -> R
   return route("GET", path, .Files { .root = root, .options = options })
 }
 pub fn ws(path: str, message: Message) -> Route {
-  var events: Events = { ignore, message, ignore }
+  const events: Events = { ignore, message, ignore }
   return route("GET", path, .Socket(events))
 }
 pub fn sockets(path: str, events: Events) -> Route { return route("GET", path, .Socket(events)) }
@@ -129,7 +176,7 @@ pub struct Policy {
 }
 impl Policy {
   pub fn defaults() -> Self {
-    var p: Policy = { "", "", "Content-Type, Authorization, X-API-Key", .None, .None, .None, .None, false }
+    const p: Policy = { "", "", "Content-Type, Authorization, X-API-Key", .None, .None, .None, .None, false }
     return p
   }
 }
@@ -145,6 +192,9 @@ pub owned struct App<'a> {
   a: SyncAllocRef,
   pub policy: Policy,
   serial: u64,
+  pending: Option<Session>,
+  active: Vec<Option<Session>>,
+  free: Vec<usize>,
 }
 
 // Routes borrow immutable, shareable data. The owned buffers use the
@@ -157,7 +207,7 @@ fn mounted(path: str, mount: str) -> bool {
 
 impl<'a> App<'a> {
   pub fn build(a: SyncAllocRef, routes: &[Route<'a>]) -> Result<Self, BuildError> {
-    var app: App = { Vec<Entry<'a>>.new(a.asAllocRef()), a, Policy.defaults(), 0 }
+    var app: App = { Vec<Entry<'a>>.new(a.asAllocRef()), a, Policy.defaults(), 0, .None, Vec<Option<Session>>.new(a.asAllocRef()), Vec<usize>.new(a.asAllocRef()) }
     for (var i = 0usize; i < routes.len; i++) try app.add(routes[i])
     return .Ok(app)
   }
@@ -171,10 +221,10 @@ impl<'a> App<'a> {
     }
     if let .Err(_) = path.pushStr(r.path) { return .Err(.Memory) }
     if (!router.valid(path.asStr())) return .Err(.InvalidPath)
-    var isFile = Type.isVariant(&r.target, .Files)
-    var list = self.entries.asSlice()
+    const isFile = Type.isVariant(&r.target, .Files)
+    const list = self.entries.asSlice()
     for (var i = 0usize; i < list.len; i++) {
-      var other = &list[i]
+      const other = &list[i]
       if (r.id.len != 0 && r.id == other.spec.id) return .Err(.DuplicateId)
       if (isFile == Type.isVariant(&other.spec.target, .Files) && r.method == other.spec.method &&
         router.compare(path.asStr(), other.pattern.asStr()) == 0) return .Err(.Conflict)
@@ -186,7 +236,7 @@ impl<'a> App<'a> {
       if (path.len() > 1 && strings.endsWith(path.asStr(), "/")) return .Err(.InvalidPath)
       dir = .Some(try Directory.load(self.a, root, options))
     }
-    var entry: Entry = { r, path, dir }
+    const entry: Entry = { r, path, dir }
     if let .Err(_) = self.entries.push(entry) { return .Err(.Memory) }
     return .Ok(true)
   }
@@ -194,15 +244,17 @@ impl<'a> App<'a> {
   pub fn handle(self: &mut Self, req: &Request, res: &mut Response) -> Result<bool, HttpError> {
     self.serial++
     var pattern: str = ""
-    var result = self.routeRequest(req, res, &mut pattern)
-    if let .Some(log) = self.policy.after {
-      log(self.serial, req.method(), pattern, res.status())
+    const serial = self.serial
+    const after = self.policy.after
+    const result = self.routeRequest(req, res, &mut pattern)
+    if let .Some(log) = after {
+      log(serial, req.method(), pattern, res.status())
     }
     return result
   }
 
-  fn routeRequest<'b>(self: &'b Self, req: &Request, res: &mut Response, matched: &mut str<'b>) -> Result<bool, HttpError> {
-    var raw = req.path()
+  fn routeRequest<'b>(self: &'b mut Self, req: &Request, res: &mut Response, matched: &mut str<'b>) -> Result<bool, HttpError> {
+    const raw = req.path()
     var path = raw
     var decoded = ByteBuf.new(self.a.asAllocRef())
     if let .Some(_) = strings.findByte(raw, '%', 0) {
@@ -215,8 +267,8 @@ impl<'a> App<'a> {
   }
 }
 
-fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matched: &mut str<'b>) -> Result<bool, HttpError> {
-  var list = app.entries.asSlice()
+fn dispatch<'b>(app: &'b mut App, req: &Request, res: &mut Response, path: str, matched: &mut str<'b>) -> Result<bool, HttpError> {
+  const list = app.entries.asSlice()
   var best = list.len
   var filesAt = list.len
   var method = req.method()
@@ -230,21 +282,21 @@ fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matc
   var chosen = list.len
   var allowed = ByteBuf.new(app.a.asAllocRef())
   for (var i = 0usize; i < list.len; i++) {
-    var p = list[i].pattern.asStr()
+    const p = list[i].pattern.asStr()
     if (Type.isVariant(&list[i].spec.target, .Files)) {
       if (mounted(path, p) && (filesAt == list.len || p.len > list[filesAt].pattern.len())) filesAt = i
       continue
     }
     if (!router.matches(p, path)) continue
-    var cmp = best == list.len ? 1 : router.compare(p, list[best].pattern.asStr())
+    const cmp = best == list.len ? 1 : router.compare(p, list[best].pattern.asStr())
     if (cmp < 0) continue
     if (cmp > 0) {
       best = i
       chosen = list.len
       allowed.clear()
     }
-    var m = list[i].spec.method
-    if (req.extended() && (Type.isVariant(&list[i].spec.target, .Socket) || Type.isVariant(&list[i].spec.target, .TypedSocket))) chosen = i
+    const m = list[i].spec.method
+    if (req.extended() && (Type.isVariant(&list[i].spec.target, .Socket) || Type.isVariant(&list[i].spec.target, .TypedSocket) || Type.isVariant(&list[i].spec.target, .Sessions))) chosen = i
     else if (method == m || (method == "HEAD" && m == "GET" && chosen == list.len)) chosen = i
   }
   if (best == list.len && filesAt != list.len) {
@@ -252,7 +304,7 @@ fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matc
       chosen = filesAt
       best = filesAt
     } else {
-      var dir = &Type.payload(&list[filesAt].files, .Some)
+      const dir = &Type.payload(&list[filesAt].files, .Some)
       if let .Some(_) = dir.find(req, relative(path, list[filesAt].pattern.asStr())) { best = filesAt }
     }
   }
@@ -277,14 +329,14 @@ fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matc
     }
   }
   if (best == list.len) {
-    var missing: Problem = { 404, "not_found", "", "" }
+    const missing: Problem = { 404, "not_found", "", "" }
     return ctx.problem(missing)
   }
   if (chosen == list.len || preflight) {
-    var methods: [7]str = { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" }
+    const methods: [7]str = { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" }
     for (var v = 0usize; v < 7; v++) {
       for (var k = 0usize; k < list.len; k++) {
-        var m = list[k].spec.method
+        const m = list[k].spec.method
         if (m != methods[v] && !(v == 1 && m == "GET")) continue
         if (best == filesAt ? k != best : (Type.isVariant(&list[k].spec.target, .Files) || router.compare(list[k].pattern.asStr(), list[best].pattern.asStr()) != 0)) continue
         if (allowed.len() > 0) _ = allowed.pushStr(", ")
@@ -295,7 +347,7 @@ fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matc
     ctx.extra[ctx.count] = makeHeader("Allow", allowed.asStr())
     ctx.count++
     if (chosen == list.len) {
-      var denied: Problem = { 405, "method_not_allowed", "", "" }
+      const denied: Problem = { 405, "method_not_allowed", "", "" }
       return ctx.problem(denied)
     }
     ctx.extra[ctx.count] = makeHeader("Access-Control-Allow-Methods", allowed.asStr())
@@ -303,9 +355,17 @@ fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matc
     _ = ctx.header("Access-Control-Allow-Headers", app.policy.allowHeaders)
     return ctx.response.send(204, "No Content", ctx.extra[..ctx.count], "")
   }
-  var result = apply(&mut ctx, &list[chosen], chosen, app.policy)
+  const result = apply(&mut ctx, &list[chosen], chosen, app.policy)
+  if (Type.isVariant(&list[chosen].spec.target, .Sessions) && ctx.response.sent() &&
+    (ctx.response.status() == 101 || (req.extended() && ctx.response.status() == 200))) {
+    // Each loop opens an upgrade synchronously before dispatching the next request.
+    // Keep only one pending upgrade, including when transport setup fails.
+    const session: Session = { app.a, ctx.principal, replace(&mut ctx.verified, Identity.new()),
+      Vec<Channel>.new(ctx.alloc), Vec<Pending>.new(ctx.alloc), chosen, 0 }
+    app.pending = .Some(session)
+  }
   if (!ctx.response.sent()) {
-    var p = match result { .Ok(_) => codec.internal, .Err(e) => e, }
+    const p = match result { .Ok(_) => codec.internal, .Err(e) => e, }
     try ctx.problem(p)
   }
 
@@ -323,7 +383,7 @@ pub fn authenticate(req: &Request, auth: Authenticate) -> Result<str<'static>, P
   var headers = req.headers()
   var token: str = ""
   while (true) {
-    var h = match headers.next() { .Some(v) => v, .None => { break }, }
+    const h = match headers.next() { .Some(v) => v, .None => { break }, }
     if (!strings.eqIgnoreAsciiCase(h.name, "Authorization")) continue
     if (token.len > 0 || h.value.len <= 7 || !strings.eqIgnoreAsciiCase(h.value[..7], "Bearer ")) return .Err(codec.unauthorized)
     token = h.value[7..]
@@ -333,8 +393,8 @@ pub fn authenticate(req: &Request, auth: Authenticate) -> Result<str<'static>, P
 }
 
 pub fn authorize(req: &Request, a: AllocRef, policy: Policy, operation: str, bearer: bool, key: bool, identity: &mut Identity) -> Result<str<'static>, Problem> {
-  var authorization = match codec.lookup(.Headers(req), "Authorization", "headers") { .Ok(v) => v, .Err(_) => { return .Err(codec.unauthorized) }, }
-  var apiKey = match codec.lookup(.Headers(req), "X-API-Key", "headers") { .Ok(v) => v, .Err(_) => { return .Err(codec.unauthorized) }, }
+  const authorization = match codec.lookup(.Headers(req), "Authorization", "headers") { .Ok(v) => v, .Err(_) => { return .Err(codec.unauthorized) }, }
+  const apiKey = match codec.lookup(.Headers(req), "X-API-Key", "headers") { .Ok(v) => v, .Err(_) => { return .Err(codec.unauthorized) }, }
   var kind = Scheme.Bearer
   var token: str = ""
   if let .Some(value) = authorization {
@@ -347,7 +407,7 @@ pub fn authorize(req: &Request, a: AllocRef, policy: Policy, operation: str, bea
   } else return .Err(codec.unauthorized)
   if let .Some(verify) = policy.verify {
     var claims = ByteBuf.new(a)
-    var name = match verify(kind, operation, token, &mut claims) {
+    const name = match verify(kind, operation, token, &mut claims) {
       .Ok(n) => n, .Err(e) => {
         return .Err(match e {
           .Unauthorized => codec.unauthorized, .Forbidden => codec.forbidden, .Internal => codec.internal,
@@ -369,7 +429,7 @@ pub fn authorize(req: &Request, a: AllocRef, policy: Policy, operation: str, bea
 }
 
 fn apply(ctx: &mut Context, entry: &Entry, index: usize, policy: Policy) -> Reply {
-  var req = ctx.request
+  const req = ctx.request
   if let .Some(check) = policy.before {
     try check(ctx)
     if (ctx.response.sent()) return .Ok(true)
@@ -392,17 +452,18 @@ fn apply(ctx: &mut Context, entry: &Entry, index: usize, policy: Policy) -> Repl
   }
   match entry.spec.target {
     .Function(f) => { return f(ctx) },
+    .Table(f) => { return unsafe { f.invoke(@cast<*const void>(f.source), f.count, ctx) } },
     .Bound(f) => { return unsafe { f.invoke(@cast<*const void>(f.source), ctx) } },
     .Fixed { media, data } => {
       return ctx.send(200, media, data)
     },
     .Files { .. } => {
-      var path = relative(ctx.path, ctx.pattern)
-      var dir = &Type.payload(&entry.files, .Some)
+      const path = relative(ctx.path, ctx.pattern)
+      const dir = &Type.payload(&entry.files, .Some)
       match dir.serve(req, ctx.response, path, ctx.extra[..ctx.count]) {
         .Ok(found) => {
           if (!found) {
-            var p: Problem = { 404, "not_found", "", "" }
+            const p: Problem = { 404, "not_found", "", "" }
             return .Err(p)
           }
           ctx.status = ctx.response.status()
@@ -415,15 +476,15 @@ fn apply(ctx: &mut Context, entry: &Entry, index: usize, policy: Policy) -> Repl
       var headers = req.headers()
       var seenOrigin = false
       while (true) {
-        var h = match headers.next() { .Some(v) => v, .None => { break }, }
+        const h = match headers.next() { .Some(v) => v, .None => { break }, }
         if (!strings.eqIgnoreAsciiCase(h.name, "Origin")) continue
         if (seenOrigin) return .Err(codec.forbidden)
         seenOrigin = true
-        var origin = h.value
+        const origin = h.value
         if (policy.origin.len > 0) {
           if (origin != policy.origin) return .Err(codec.forbidden)
         } else {
-          var host = match req.header("Host") { .Some(v) => v, .None => { return .Err(codec.forbidden) }, }
+          const host = match req.header("Host") { .Some(v) => v, .None => { return .Err(codec.forbidden) }, }
           if (!((strings.startsWith(origin, "http://") && origin[7..] == host) ||
             (strings.startsWith(origin, "https://") && origin[8..] == host))) return .Err(codec.forbidden)
         }
@@ -442,9 +503,39 @@ impl<'a> SocketHandler for App<'a> {
   }
   fn opened(self: &mut Self, socket: &mut Socket) {
     if (socket.tag >= self.entries.len()) return
+    if let .Sessions(_) = self.entries.asSlice()[socket.tag].spec.target {
+      var pending = take(&mut self.pending)
+      if let .Some(s) = &mut pending {
+        if (s.entry == socket.tag) {
+          s.key = socket.id()
+          if let .Some(i) = self.free.pop() {
+            self.active.asMutSlice()[i] = pending
+            socket.tag = ~i
+            return
+          }
+          const index = self.active.len()
+          if let .Ok(_) = self.active.push(pending) {
+            socket.tag = ~index
+            return
+          }
+        }
+      }
+      _ = socket.close(1011, "session")
+      return
+    }
     if let .Socket(events) = self.entries.asSlice()[socket.tag].spec.target { events.opened(socket) }
   }
   fn message(self: &mut Self, socket: &mut Socket, op: Opcode, data: &[u8]) {
+    const index = ~socket.tag
+    if (index < self.active.len()) {
+      if let .Some(s) = &mut self.active.asMutSlice()[index] {
+        if (s.key != socket.id()) return
+        if let .Sessions(handler) = self.entries.asSlice()[s.entry].spec.target {
+          unsafe { handler.invoke(@cast<*const void>(handler.source), handler.count, s, socket, op, data) }
+        }
+      }
+      return
+    }
     if (socket.tag >= self.entries.len()) return
     match self.entries.asSlice()[socket.tag].spec.target {
       .Socket(events) => events.message(socket, op, data),
@@ -453,19 +544,28 @@ impl<'a> SocketHandler for App<'a> {
     }
   }
   fn closed(self: &mut Self, socket: &mut Socket) {
+    const index = ~socket.tag
+    if (index < self.active.len()) {
+      if let .Some(s) = &self.active.asSlice()[index] {
+        if (s.key != socket.id()) return
+        self.active.asMutSlice()[index] = .None
+        _ = self.free.push(index)
+      }
+      return
+    }
     if (socket.tag >= self.entries.len()) return
     if let .Socket(events) = self.entries.asSlice()[socket.tag].spec.target { events.closed(socket) }
   }
 }
 
 pub fn serve(app: &mut App, address: Endpoint, options: Options, stop: &Stop) -> Result<bool, BuildError> {
-  var server = match Server.bind(app.a, address, 1, options) { .Ok(s) => s, .Err(_) => { return .Err(.Listen) }, }
+  const server = match Server.bind(app.a, address, 1, options) { .Ok(s) => s, .Err(_) => { return .Err(.Listen) }, }
   return match server.runSockets(app, stop) { .Ok(ok) => .Ok(ok), .Err(_) => .Err(.Serve), }
 }
 
 pub fn run(port: u16, routes: &[Route]) -> i32 {
-  var sys = SystemAllocator.new()
-  var stop = Stop.new()
+  const sys = SystemAllocator.new()
+  const stop = Stop.new()
   var app = match App.build(sys.syncAllocRef(), routes) {
     .Ok(v) => v, .Err(_) => {
       io.eprintln("HTTP route configuration failed")
@@ -482,7 +582,7 @@ pub fn run(port: u16, routes: &[Route]) -> i32 {
 /// Build one app per worker. Each loop owns its policy and request state.
 pub fn workers(a: SyncAllocRef, apps: &mut [App], address: Endpoint, options: Options, stop: &Stop) -> Result<bool, BuildError> {
   if (apps.len == 0) return .Err(.InvalidContract)
-  var server = match Server.bind(a, address, apps.len, options) {
+  const server = match Server.bind(a, address, apps.len, options) {
     .Ok(s) => s, .Err(_) => { return .Err(.Listen) },
   }
   return match server.runSocketWorkers<App>(apps, stop) {
@@ -497,7 +597,7 @@ pub struct Stateful<'a, T> {
   pub handle: *fn(&T, &mut Context) -> Reply,
 }
 pub fn withState<'a, T: Sync>(state: &'a T, handle: *fn(&T, &mut Context) -> Reply) -> Stateful<'a, T> {
-  var bound: Stateful<'a, T> = { state, handle }
+  const bound: Stateful<'a, T> = { state, handle }
   return bound
 }
 impl<'a, T: Sync> Stateful<'a, T> {
@@ -506,6 +606,6 @@ impl<'a, T: Sync> Stateful<'a, T> {
   }
 }
 pub unsafe fn callState<T: Sync>(ptr: *const void, ctx: &mut Context) -> Reply {
-  var binding = unsafe { &*@cast<*const Stateful<T>>(ptr) }
+  const binding = unsafe { &*@cast<*const Stateful<T>>(ptr) }
   return binding.handle(binding.state, ctx)
 }

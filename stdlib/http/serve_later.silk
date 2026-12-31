@@ -7,7 +7,7 @@ import std.mem.allocator { SyncAllocRef }
 import std.mem.ops as ops
 import std.sync.arc { Arc }
 import std.sync.atomic { AtomicBool, Ordering }
-import std.sync.locks { Mutex }
+import std.sync.locks { Mutex, Condvar }
 
 /// A reply on its way to its loop.
 pub owned struct Answer {
@@ -36,12 +36,15 @@ owned struct Posted {
   // posting one cannot fail.
   answers: Vec<Option<Answer>>,
   open: usize,
+  frames: Vec<SocketFrame>,
+  bytes: usize,
   closed: bool,
 }
 
 owned struct Mailbox {
   posted: Mutex<Posted>,
   waker: Waker,
+  space: Condvar,
 }
 
 unsafe impl Send for Mailbox {}
@@ -53,13 +56,44 @@ impl Mailbox {
     var first = false
     {
       var guard = self.posted.lock()
-      var posted = guard.getMut()
+      const posted = guard.getMut()
       posted.open--
       if (posted.closed) return false
       first = posted.answers.isEmpty()
       _ = posted.answers.push(.Some(answer))
     }
     if (first) self.waker.wake()
+    return true
+  }
+}
+
+// Cross-thread completions never borrow the worker's sockets. The loop checks
+// the generation-bearing token again when delivering each frame.
+pub owned struct SocketFrame {
+  pub token: u64,
+  pub data: ByteBuf,
+  pub active: Arc<AtomicBool>,
+}
+pub owned struct SocketSender { shared: Arc<Mailbox> }
+impl SocketSender {
+  pub fn clone(self: &Self) -> Self { return { self.shared.clone() } }
+  /// Worker threads only. Wait for the loop to collect a full mailbox.
+  pub fn post(self: &Self, frame: SocketFrame) -> bool {
+    const n = frame.data.len()
+    if (n > 16777216) return false
+    const box = self.shared.get()
+    {
+      var guard = box.posted.lock()
+      while (true) {
+        if (guard.get().closed || !frame.active.get().load(Ordering.Acquire)) return false
+        if (guard.get().frames.len() < 1024 && n <= 16777216 - guard.get().bytes) break
+        box.space.wait(&mut guard)
+      }
+      const q = guard.getMut()
+      if let .Err(_) = q.frames.push(frame) { return false }
+      q.bytes += n
+    }
+    box.waker.wake()
     return true
   }
 }
@@ -102,8 +136,8 @@ unsafe impl Send for Deferred {}
 impl Drop for Deferred {
   fn drop(self: &mut Self) {
     if (self._sent) return
-    var a = self._a.asAllocRef()
-    var answer: Answer = {
+    const a = self._a.asAllocRef()
+    const answer: Answer = {
       self._token, self._stream, 0, true, Held.none(), "", Vec<Header>.new(a), ByteBuf.new(a)
     }
     _ = self._box.get().post(answer)
@@ -112,11 +146,11 @@ impl Drop for Deferred {
 
 // Append to a buffer that has room.
 fn copied(to: &mut ByteBuf, part: str) -> str<'static> {
-  var from = to.len()
+  const from = to.len()
   _ = to.pushBytes(part)
-  var bytes = to.asBytes()[from..]
+  const bytes = to.asBytes()[from..]
   unsafe {
-    var same: str<'static> = { .ptr = bytes.ptr, .len = bytes.len }
+    const same: str<'static> = { .ptr = bytes.ptr, .len = bytes.len }
     return same
   }
 }
@@ -141,7 +175,7 @@ impl Deferred {
 
   pub fn reply(self: &mut Self, status: u16, reason: str, fields: &[Header], held: Held) -> Result<bool, HttpError> {
     try self.check(status, reason, fields, held.len())
-    var a = self._a.asAllocRef()
+    const a = self._a.asAllocRef()
     var answer: Answer = {
       self._token, self._stream, status, self._close, held, "", Vec<Header>.new(a), ByteBuf.new(a)
     }
@@ -152,7 +186,7 @@ impl Deferred {
     if let .Err(_) = answer._fields.reserve(fields.len) { return .Err(.OutOfMemory) }
     answer._reason = copied(&mut answer._text, reason)
     for (var i: usize = 0; i < fields.len; i++) {
-      var field: Header = {
+      const field: Header = {
         copied(&mut answer._text, fields[i].name), copied(&mut answer._text, fields[i].value)
       }
       _ = answer._fields.push(field)
@@ -166,7 +200,7 @@ impl Deferred {
   /// reply is on its way, and nothing tells whether the client gets it.
   pub fn send(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &[u8]) -> Result<bool, HttpError> {
     try self.check(status, reason, fields, body.len)
-    var copy = match ByteBuf.fromSlice(self._a.asAllocRef(), body) { .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory) }, }
+    const copy = match ByteBuf.fromSlice(self._a.asAllocRef(), body) { .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory) }, }
     return self.reply(status, reason, fields, Held.buffer(copy))
   }
 
@@ -194,6 +228,7 @@ pub owned struct Mail {
   _box: Arc<Mailbox>,
   // Takes the place of the list in the mailbox, and has as much room.
   _taken: Vec<Option<Answer>>,
+  frames: Vec<SocketFrame>,
 }
 
 impl Drop for Mail {
@@ -201,38 +236,42 @@ impl Drop for Mail {
     var guard = self._box.get().posted.lock()
     guard.getMut().closed = true
     guard.getMut().answers.clear()
+    guard.getMut().frames.clear()
+    self._box.get().space.notifyAll()
   }
 }
 
 impl Mail {
   pub fn new(a: SyncAllocRef) -> Option<Self> {
-    var posted: Posted = { Vec<Option<Answer>>.new(a.asAllocRef()), 0, false }
-    var mailbox: Mailbox = { Mutex<Posted>.new(posted), Waker.new() }
-    var shared = match Arc<Mailbox>.new(a, mailbox) { .Ok(b) => b, .Err(_) => { return .None }, }
-    var mail: Mail = { a, shared, Vec<Option<Answer>>.new(a.asAllocRef()) }
+    const posted: Posted = { Vec<Option<Answer>>.new(a.asAllocRef()), 0, Vec<SocketFrame>.new(a.asAllocRef()), 0, false }
+    const mailbox: Mailbox = { Mutex<Posted>.new(posted), Waker.new(), Condvar.new() }
+    const shared = match Arc<Mailbox>.new(a, mailbox) { .Ok(b) => b, .Err(_) => { return .None }, }
+    const mail: Mail = { a, shared, Vec<Option<Answer>>.new(a.asAllocRef()), Vec<SocketFrame>.new(a.asAllocRef()) }
     return .Some(mail)
   }
 
+  pub fn sender(self: &Self) -> SocketSender { return { self._box.clone() } }
+  pub fn frames(self: &Self) -> &[SocketFrame] { return self.frames.asSlice() }
   /// Readable once there are answers, or -1 if they have to be looked for.
   pub fn fd(self: &Self) -> i32 { return self._box.get().waker.fd() }
 
   /// Whether a handle is open or an answer has not been taken.
   pub fn expects(self: &Self) -> bool {
-    var guard = self._box.get().posted.lock()
-    return guard.get().open != 0 || !guard.get().answers.isEmpty()
+    const guard = self._box.get().posted.lock()
+    return !guard.get().frames.isEmpty() || guard.get().open != 0 || !guard.get().answers.isEmpty()
   }
 
   /// Make a handle and note it with the connection.
   pub fn defer(self: &mut Self, token: u64, stream: u32, later: &mut Vec<Later>) -> Result<Deferred, HttpError> {
-    var gone = match Arc<AtomicBool>.new(self._a, AtomicBool.new(false)) { .Ok(g) => g, .Err(_) => { return .Err(.OutOfMemory) }, }
+    const gone = match Arc<AtomicBool>.new(self._a, AtomicBool.new(false)) { .Ok(g) => g, .Err(_) => { return .Err(.OutOfMemory) }, }
     var guard = self._box.get().posted.lock()
-    var posted = guard.getMut()
+    const posted = guard.getMut()
     if let .Err(_) = posted.answers.reserve(posted.open + 1) { return .Err(.OutOfMemory) }
     if let .Err(_) = self._taken.reserve(posted.open + 1) { return .Err(.OutOfMemory) }
-    var note: Later = { gone.clone(), .None, false, true, true }
+    const note: Later = { gone.clone(), .None, false, true, true }
     if let .Err(_) = later.push(note) { return .Err(.OutOfMemory) }
     posted.open++
-    var deferred: Deferred = { self._a, self._box.clone(), gone, token, stream, false, false }
+    const deferred: Deferred = { self._a, self._box.clone(), gone, token, stream, false, false }
     return .Ok(deferred)
   }
 
@@ -242,10 +281,16 @@ impl Mail {
     self._box.get().waker.clear()
     var guard = self._box.get().posted.lock()
     ops.swap<Vec<Option<Answer>>>(&mut guard.getMut().answers, &mut self._taken)
+    ops.swap<Vec<SocketFrame>>(&mut guard.getMut().frames, &mut self.frames)
+    guard.getMut().bytes = 0
+    if (!self.frames.isEmpty()) self._box.get().space.notifyAll()
     return self._taken.len()
   }
 
   pub fn take(self: &mut Self, index: usize) -> Option<Answer> { return ops.take(&mut self._taken.asMutSlice()[index]) }
 
-  pub fn clear(self: &mut Self) { self._taken.clear() }
+  pub fn clear(self: &mut Self) {
+    self._taken.clear()
+    self.frames.clear()
+  }
 }
