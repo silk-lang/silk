@@ -1,0 +1,362 @@
+//! Gives a loop addresses that step along in place of ones it calculates from its counter each turn.
+//!
+//! `o[n - i] = v[i]` takes a copy of `n` and a subtraction in every turn, as no address of x86-64 subtracts. An address
+//! of its own that goes down takes one addition. And where a loop has such an address already, a counter that only
+//! counts can go: the address knows as well where the loop ends.
+//!
+//! LLVM's `LoopStrengthReduce.cpp` gets both by choosing among formulae for every use in the loop
+//! (`LSRInstance::GenerateAllReuseFormulae`, and `LSRInstance::OptimizeLoopTermCond` and
+//! `canFoldTermCondOfLoop` for the end).
+//!
+//! # When to use
+//! Run [`step`] on loops of one block that test at their end, after what makes vectors of them or unrolls them, as those
+//! look for the counter.
+import backend.ssa_function { Binary, BlockExit, Operation, Predicate, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Kind }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+// Parameters a loop may have before one more is likely to end in memory.
+const MOST = 6usize
+
+struct Loop { block: usize, entry: usize, edge: usize, back: usize }
+
+fn loopAt(f: &SsaFunction, graph: &SsaGraph, block: usize) -> Option<Loop> {
+  const b = f.block(block)
+  if (block == 0 || b.exit != BlockExit.Branch || b.parameters.isEmpty() || b.parameters.len() > MOST) { return .None }
+  const back = b.edges.at(0).block == block ? 0usize : 1usize
+  if (b.edges.at(back).block != block || b.edges.at(1 - back).block == block) { return .None }
+  const before = graph.predecessorsOf(block)
+  if (before.len != 2 || (before[0] == block) == (before[1] == block)) { return .None }
+  const entry = before[0] == block ? before[1] : before[0]
+  const exit = f.block(entry).exit
+  if (!graph.reaches(entry) || (exit != BlockExit.Jump && exit != BlockExit.Branch)) { return .None }
+  return .Some(Loop { .block = block, .entry = entry, .edge = f.block(entry).edgeTo(block), .back = back })
+}
+
+fn isOutside(f: &SsaFunction, x: &Loop, value: u64) -> bool {
+  const by = f.producerOf(value)
+  if (by != NONE) { return f.instructionRef(by).block != x.block }
+  const parameters = f.block(x.block).parameters.asSlice()
+  for (var i = 0usize; i < parameters.len; i++) { if (parameters[i] == value) { return false } }
+  return true
+}
+
+// What the parameter at `at` grows by each turn, or 0: a constant that is added.
+fn stepOf(f: &SsaFunction, x: &Loop, at: usize) -> u64 {
+  const next = f.producerOf(*f.block(x.block).edges.at(x.back).arguments.at(at))
+  if (next == NONE || f.instructionRef(next).block != x.block) { return 0 }
+  const value = *f.block(x.block).parameters.at(at)
+  const operands = f.operandsOf(next)
+  if (operands[0] != value) { return 0 }
+  match f.instructionRef(next).operation {
+    Operation.Offset { offset } => { return offset },
+    Operation.Binary { operation } => {
+      if (operation != Binary.Add || !f.isBits(operands[1])) { return 0 }
+      return f.constantOf(operands[1]).low
+    },
+    _ => { return 0 },
+  }
+}
+
+// `id` is the address `base + ((limit - counter) << by)`.
+struct Down { id: usize, base: u64, limit: u64, counter: usize, by: u64 }
+
+fn downAt(f: &SsaFunction, x: &Loop, id: usize) -> Option<Down> {
+  const inst = f.instructionRef(id)
+  if (inst.removed) { return .None }
+  if let Operation.Index { .. } = inst.operation {} else { return .None }
+  const operands = f.operandsOf(id)
+  if (operands.len != 2 || !isOutside(f, x, operands[0]) || f.isConstant(operands[1])) { return .None }
+  var from = f.producerOf(operands[1])
+  if (from == NONE || f.instructionRef(from).block != x.block) { return .None }
+  var by = 0u64
+  if let Operation.Binary { operation } = f.instructionRef(from).operation {
+    if (operation == Binary.Shl) {
+      const shifted = f.operandsOf(from)
+      if (!f.isBits(shifted[1]) || f.constantOf(shifted[1]).low > 6) { return .None }
+      by = f.constantOf(shifted[1]).low
+      from = f.producerOf(shifted[0])
+      if (from == NONE || f.instructionRef(from).block != x.block) { return .None }
+    }
+  }
+  if let Operation.Binary { operation } = f.instructionRef(from).operation { if (operation != Binary.Sub) { return .None } } else { return .None }
+  const parts = f.operandsOf(from)
+  if (f.instructionRef(from).kind.bits != f.addressBits || f.isConstant(parts[0]) || !isOutside(f, x, parts[0])) { return .None }
+  const parameters = f.block(x.block).parameters.asSlice()
+  for (var i = 0usize; i < parameters.len; i++) {
+    if (parameters[i] == parts[1] && stepOf(f, x, i) != 0) {
+      return .Some(Down { .id = id, .base = operands[0], .limit = parts[0], .counter = i, .by = by })
+    }
+  }
+  return .None
+}
+
+fn append(f: &mut SsaFunction, block: usize, operation: Binary, one: u64, other: u64, place: u64) -> Result<u64, AllocError> {
+  const both: [2]u64 = { one, other }
+  return f.insertInstruction(block, f.block(block).instructions.len(), Operation.Binary { .operation = operation }, f.kindOf(one), both[..], place)
+}
+
+// `base + (distance << by)`, made at the end of `block`.
+fn addressAt(f: &mut SsaFunction, block: usize, base: u64, distance: u64, by: u64, place: u64) -> Result<u64, AllocError> {
+  var bytes = distance
+  if (by != 0) {
+    const amount = try f.constant(f.kindOf(distance), by)
+    bytes = try append(f, block, Binary.Shl, distance, amount, place)
+  }
+  const both: [2]u64 = { base, bytes }
+  const kind = f.kindOf(base)
+  return f.insertInstruction(block, f.block(block).instructions.len(), Operation.Index { .extent = 0 }, kind, both[..], place)
+}
+
+// `limit` less what the parameter at `at` starts with.
+fn distanceTo(f: &mut SsaFunction, x: &Loop, block: usize, limit: u64, at: usize, place: u64) -> Result<u64, AllocError> {
+  const start = *f.block(x.entry).edges.at(x.edge).arguments.at(at)
+  if (f.isBits(start) && f.constantOf(start).low == 0) { return .Ok(limit) }
+  return append(f, block, Binary.Sub, limit, start, place)
+}
+
+// A block between `x.entry` and the loop, for what comes before the first turn.
+fn ahead(f: &mut SsaFunction, x: &mut Loop, place: u64) -> Result<usize, AllocError> {
+  var passed = Vec<u64>.new(f.allocator())
+  try passed.pushSlice(f.block(x.entry).edges.at(x.edge).arguments.asSlice())
+  const made = try f.addJumpBlock(x.block, passed.asSlice(), place)
+  const nothing: &[u64] = {}
+  _ = try f.setEdge(x.entry, x.edge, made, nothing)
+  x.entry = made
+  x.edge = 0
+  return .Ok(made)
+}
+
+fn stepDown(f: &mut SsaFunction, x: &mut Loop, down: Down) -> Result<bool, AllocError> {
+  const place = f.instructionRef(down.id).place
+  const result = f.instructionRef(down.id).result
+  const made = try ahead(f, x, place)
+  const distance = try distanceTo(f, x, made, down.limit, down.counter, place)
+  const first = try addressAt(f, made, down.base, distance, down.by, place)
+  const back = 0 - (stepOf(f, x, down.counter) << down.by)
+  const kind = f.kindOf(down.base)
+  const address = try f.addParameter(x.block, kind)
+  const from: [1]u64 = { address }
+  const next = try f.insertInstruction(x.block, f.block(x.block).instructions.len(), Operation.Offset { .offset = back }, kind, from[..], place)
+  _ = try f.appendArgument(made, 0, first)
+  _ = try f.appendArgument(x.block, x.back, next)
+  _ = try f.replaceAllUses(result, address)
+  f.remove(down.id)
+  f.sweep()
+  return .Ok(true)
+}
+
+// Whether the loop reads or writes at a fixed distance from `address`, in every turn as it is one block.
+fn isAccessed(f: &SsaFunction, x: &Loop, address: u64) -> bool {
+  const listed = f.block(x.block).instructions.asSlice()
+  for (var i = 0usize; i < listed.len; i++) {
+    if (f.instructionRef(listed[i]).removed) { continue }
+    var at = none()
+    match f.instructionRef(listed[i]).operation {
+      Operation.Load { .. } => { at = f.operandsOf(listed[i])[0] },
+      Operation.Store { .. } => { at = f.operandsOf(listed[i])[1] },
+      _ => { continue },
+    }
+    if (at == address) { return true }
+    const by = f.producerOf(at)
+    if (by == NONE) { continue }
+    if let Operation.Offset { .. } = f.instructionRef(by).operation { if (f.operandsOf(by)[0] == address) { return true } }
+  }
+  return false
+}
+
+// Whether control comes to the loop only where `first < limit`, unsigned.
+fn isGuarded(f: &SsaFunction, graph: &SsaGraph, x: &Loop, first: u64, limit: u64) -> bool {
+  var to = x.block
+  var from = x.entry
+  for (var steps = 0usize; steps < 4; steps++) {
+    const b = f.block(from)
+    if (b.exit == BlockExit.Branch && b.edges.at(0).block != b.edges.at(1).block) {
+      const test = f.producerOf(b.value)
+      if (test != NONE) {
+        if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+          const sides = f.operandsOf(test)
+          const isTrue = b.edges.at(0).block == to
+          const isZero = f.isBits(first) && f.constantOf(first).low == 0
+          if (sides[0] == first && sides[1] == limit && ((predicate == Predicate.Ult && isTrue) || (predicate == Predicate.Uge && !isTrue))) { return true }
+          if (sides[0] == limit && sides[1] == first && ((predicate == Predicate.Ugt && isTrue) || (predicate == Predicate.Ule && !isTrue))) { return true }
+          if (isZero && sides[0] == limit && sides[1] == first && ((predicate == Predicate.Ne && isTrue) || (predicate == Predicate.Eq && !isTrue))) { return true }
+        }
+      }
+    }
+    const before = graph.predecessorsOf(from)
+    if (before.len != 1) { return false }
+    to = from
+    from = before[0]
+  }
+  return false
+}
+
+// Ends the loop by an address where its counter has no other use. After `limit - first` turns each of the two has
+// come to its end and not before: the loop reads or writes at the address in every turn, and there is no memory for it to
+// come around.
+fn dropCounter(f: &mut SsaFunction, graph: &SsaGraph, x: &mut Loop, uses: &[usize]) -> Result<bool, AllocError> {
+  const b = f.block(x.block)
+  const test = f.producerOf(b.value)
+  if (test == NONE || f.instructionRef(test).block != x.block || uses[@cast<usize>(b.value)] != 1) { return .Ok(false) }
+  var predicate = Predicate.Eq
+  if let Operation.Compare { predicate: found } = f.instructionRef(test).operation { predicate = found } else { return .Ok(false) }
+  const parameters = b.parameters.asSlice()
+  const passed = b.edges.at(x.back).arguments.asSlice()
+  const sides: [2]u64 = { f.operandsOf(test)[0], f.operandsOf(test)[1] }
+  for (var i = 0usize; i < parameters.len; i++) {
+    const next = passed[i]
+    const kind = f.kindOf(parameters[i])
+    if (!kind.isInteger() || kind.isVector() || kind.bits != f.addressBits || stepOf(f, x, i) != 1) { continue }
+    if ((sides[0] == next) == (sides[1] == next) || uses[@cast<usize>(next)] != 2 || uses[@cast<usize>(parameters[i])] != 1) { continue }
+    const isLeft = sides[0] == next
+    const limit = isLeft ? sides[1] : sides[0]
+    if (f.isConstant(limit) || !isOutside(f, x, limit)) { continue }
+    // The way back is the one on which there are more turns.
+    const isBelow = predicate == (isLeft ? Predicate.Ult : Predicate.Ugt)
+    if (x.back != 0 || (!isBelow && predicate != Predicate.Ne)) { continue }
+    const first = *f.block(x.entry).edges.at(x.edge).arguments.at(i)
+    if (isBelow && !isGuarded(f, graph, x, first, limit)) { continue }
+    for (var p = 0usize; p < parameters.len; p++) {
+      const by = stepOf(f, x, p)
+      if (!f.kindOf(parameters[p]).isAddress() || by == 0 || by > 4096 || (by & (by - 1)) != 0 || !isAccessed(f, x, parameters[p])) { continue }
+      const place = f.instructionRef(test).place
+      const start = *f.block(x.entry).edges.at(x.edge).arguments.at(p)
+      const behind = passed[p]
+      const made = try ahead(f, x, place)
+      const distance = try distanceTo(f, x, made, limit, i, place)
+      var shift = 0u64
+      while ((1u64 << shift) < by) { shift++ }
+      const end = try addressAt(f, made, start, distance, shift, place)
+      // Behind the address it compares.
+      const both: [2]u64 = { behind, end }
+      const differs = try f.insertInstruction(x.block, f.block(x.block).instructions.len(), Operation.Compare { .predicate = Predicate.Ne }, f.kindOf(f.block(x.block).value), both[..], place)
+      _ = try f.replaceAllUses(f.block(x.block).value, differs)
+      f.remove(test)
+      f.remove(f.producerOf(next))
+      var dropped = try Vec<bool>.zeroed(f.allocator(), f.block(x.block).parameters.len())
+      dropped.asMutSlice()[i] = true
+      const sources: [2]usize = { made, x.block }
+      f.dropParameters(x.block, dropped.asSlice(), sources[..])
+      f.sweep()
+      return .Ok(true)
+    }
+  }
+  return .Ok(false)
+}
+
+/// Changes one loop of `f`. Answers whether it did; then `graph` no longer describes `f`, and what the addresses were
+/// calculated from may be left without a use.
+pub fn step(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const count = f.blockCount()
+  var uses = Vec<usize>.new(f.allocator())
+  for (var b = 1usize; b < count; b++) {
+    if (!graph.reaches(b)) { continue }
+    const found = loopAt(f, graph, b)
+    if let .Some(loop) = found {
+      var x = loop
+      if (f.block(b).parameters.len() < MOST) {
+        for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+          const down = downAt(f, &x, f.block(b).instructions.asSlice()[i])
+          if let .Some(one) = down { return stepDown(f, &mut x, one) }
+        }
+      }
+      if (uses.isEmpty()) { uses = try f.liveUseCounts() }
+      if (try dropCounter(f, graph, &mut x, uses.asSlice())) { return .Ok(true) }
+    }
+  }
+  return .Ok(false)
+}
+
+test "backend.ssa_loop_steps gives a loop an address that goes down" {
+  // `do { o[n - i] = v[i]; i += 8; } while (i < n)`. 1: `n - i` without a shift. 2: `i - n`.
+  for (var variant = 0usize; variant < 3; variant++) {
+    const a = testAlloc()
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(a, "down", 64))
+    const v = expectOk(f.argument(Kind.address(64)))
+    const o = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const three = expectOk(f.constant(word, 3))
+    const eight = expectOk(f.constant(word, 8))
+    const begin: [1]u64 = { three }
+    f.startBlock(0)
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const from = expectOk(f.indexed(v, i))
+    const value = expectOk(f.load(Kind.integer(8), from, 0, 1))
+    const left = expectOk(f.binary(Binary.Sub, variant == 2 ? i : n, variant == 2 ? n : i))
+    const bytes = variant == 1 ? left : expectOk(f.binary(Binary.Shl, left, three))
+    const to = expectOk(f.indexed(o, bytes))
+    _ = expectOk(f.store(value, to, 0, 1))
+    const next = expectOk(f.binary(Binary.Add, i, eight))
+    const goes = expectOk(f.compare(Predicate.Ult, next, n))
+    const again: [1]u64 = { next }
+    const nothing: &[u64] = {}
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, nothing))
+    f.startBlock(2)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const did = expectOk(step(&mut f, &graph))
+    expectTrue(did == (variant != 2))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (!did) { continue }
+    expectEqual(f.block(1).parameters.len(), 2usize)
+    const down = f.instruction(f.producerOf(f.block(1).edges.at(0).arguments.asSlice()[1])).operation
+    if let Operation.Offset { offset } = down { expectTrue(offset == 0 - (variant == 1 ? 8u64 : 64u64)) } else { expectTrue(false) }
+    // The first one is made of `n - 3` in front of the loop.
+    const ahead = f.block(3).instructions.asSlice()
+    const subtracts = f.operandsOf(ahead[0])
+    expectTrue(subtracts[0] == n && subtracts[1] == three)
+  }
+}
+
+test "backend.ssa_loop_steps ends a loop by an address" {
+  // `if (0 < n) do { *p = 0; p += 32; i++; } while (i < n)`. 1: without the test in front. 2: `i != n` without it.
+  // 3: nothing is written there. 4: the counter is written too.
+  for (var variant = 0usize; variant < 5; variant++) {
+    const a = testAlloc()
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(a, "ends", 64))
+    const start = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const p = expectOk(f.addParameter(1, Kind.address(64)))
+    const zero = expectOk(f.constant(word, 0))
+    const one = expectOk(f.constant(word, 1))
+    const begin: [2]u64 = { zero, start }
+    const nothing: &[u64] = {}
+    f.startBlock(0)
+    if (variant == 1 || variant == 2) {
+      _ = expectOk(f.jumpWith(1, begin[..]))
+    } else {
+      const some = expectOk(f.compare(Predicate.Ult, zero, n))
+      _ = expectOk(f.branchWith(some, 1, begin[..], 2, nothing))
+    }
+    f.startBlock(1)
+    _ = expectOk(f.store(variant == 4 ? i : zero, variant == 3 ? start : p, 8, 8))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const further = expectOk(f.offset(p, 32))
+    const goes = expectOk(f.compare(variant == 2 ? Predicate.Ne : Predicate.Ult, next, n))
+    const again: [2]u64 = { next, further }
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, nothing))
+    f.startBlock(2)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const did = expectOk(step(&mut f, &graph))
+    expectTrue(did == (variant == 0 || variant == 2))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(f.block(1).parameters.len(), did ? 1usize : 2usize)
+    if (did) { expectTrue(f.operandsOf(f.producerOf(f.block(1).value))[0] == further) }
+  }
+}
