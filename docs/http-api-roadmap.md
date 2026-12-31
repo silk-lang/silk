@@ -1,25 +1,27 @@
-# HTTP API follow-up plan
+# HTTP API roadmap and verification
 
-The [current guide](../examples/http/README.md) covers the shipped API. This document proposes the next changes. Keep existing routes, contracts and synchronous callbacks source-compatible. Each step should ship with a runnable example and a focused check in the closest existing fixture.
+All eight steps have implementations in this checkout. The [HTTP guide](../examples/http/README.md) covers the public API and the [HTTP/2 guide](../stdlib/http/HTTP2.md) describes transport limits. The sections below retain the design goals and acceptance checks.
 
-## Delivery order
-
-Start with **typed streaming contracts** and **a multiplexed client**. They can proceed independently if they agree on how to open a response, read a piece, report a failure and cancel. Join them in one example before expanding the public API.
-
-| Step | Deliverable | Depends on |
+| Step | Implementation | Runnable example or fixture |
 | --- | --- | --- |
-| 1 | Typed request fields and domain errors on streams | Existing contracts |
-| 2 | HTTP/2 readers and incremental client uploads | Existing HTTP/2 session, then step 1 for typed calls |
-| 3 | Pausable upload sinks | Receive credit control shared with step 2 |
-| 4 | Full SSE events and opt-in reconnection | Step 1, then step 2 for HTTP/2 verification |
-| 5 | Multiple typed success responses | Response selection from step 1 |
-| 6 | Repeated query parameters and headers | Existing field codecs |
-| 7 | Typed principals and additional authentication schemes | Admission and dispatch from step 1 |
-| 8 | Typed WebSocket client and HTTP/2 extended CONNECT | Step 2 for HTTP/2, step 7 for shared policy |
+| 1. Typed streams | [Bindings](../stdlib/http/api/streaming.silk) and [HTTP/1.1 readers](../stdlib/http/api/reader.silk) | [Project contracts](../examples/http/feeds.silk) and [client](../examples/http/stream_client.silk) |
+| 2. Multiplexing and uploads | [HTTP/2 owner](../stdlib/http/api/h2.silk), [verified TLS](../stdlib/http/api/h2_tls.silk) and [upload writer](../stdlib/http/api/upload.silk) | [Concurrent transfers](../examples/http/multiplex.silk) |
+| 3. Pausable sinks | [Upload.offer and resume](../stdlib/http/stream.silk) | [Multipart pause](../examples/http/streams.silk) and [server loop tests](../stdlib/http/serve_tests.silk) |
+| 4. SSE | [Decoder and reconnect clock](../stdlib/http/sse.silk) | [Split event fixture](../examples/http/stream_client.silk) and [live reconnect](../examples/http/multiplex.silk) |
+| 5. Success cases | [Status tables](../stdlib/http/api/mod.silk) and [OpenAPI export](../stdlib/http/api/openapi.silk) | [Jobs](../examples/http/api.silk) |
+| 6. Repeated fields | [Ordered values](../stdlib/http/fields.silk) and [decoding](../stdlib/http/codec.silk) | [Search and response cookies](../examples/http/api.silk) |
+| 7. Typed principals | [Request-owned claims](../stdlib/http/security.silk) and [policy](../stdlib/http/web.silk) | [Upload admission](../examples/http/streams.silk) |
+| 8. WebSockets | [Typed messages](../stdlib/http/api/socket.silk), [HTTP/2 adapter](../stdlib/http/api/socket_h2.silk) and [server tunnels](../stdlib/http/serve_tunnel.silk) | [WS and HTTP/2](../examples/http/socket_client.silk) and [WSS and TLS](../examples/http/secure_client.silk) |
+
+## Local verification
+
+On Linux x86-64 the existing health-route comparison still observed zero application allocator calls for 1,000 in-process requests. An independent Node TLS peer received 262,144 upload bytes with 32 newlines over each of HTTP/1.1 and HTTP/2. With an 8 KiB receive window, one stalled download, one short GET and an upload, the Silk HTTP/2 client recorded 8,194 bytes of queued payload. This measures retained DATA, excluding allocator capacity and transport buffers. The same client handled a malformed later event and refused a new request after peer GOAWAY.
+
+A separate Node HTTP/2 client exercised cancellation during a multipart pause, a late wake, a fragmented text message with an intervening Ping, an origin rejection and an ordinary GET during a WebSocket reset. The Silk fixtures cover wake-before-park, the exact multipart file payload, typed failures, ID reset and cross-protocol socket delivery. The independent wire checks were local experiments. The repository tests remain in Silk.
 
 ## 1. Compose a stream with an endpoint
 
-Today [Feed](../stdlib/http/api/mod.silk) starts from a bare endpoint. [Admission](../stdlib/http/api/streaming.silk) compares literal paths and the [reader](../stdlib/http/api/reader.silk) assumes a GET with a 200 response.
+The original Feed shortcut represented a bare endpoint. Channel now retains the complete operation and item schema.
 
 - Let an operation declare one streaming direction, media type, item schema and limits. Preserve the existing feed builders as shortcuts. Share path matching, parameter decoding, URL building, authentication and response selection with buffered operations.
 - Bind a typed producer or sink to the operation. Have the binding apply the record codec and limits automatically. Decode path, query and header fields once. Copy any state that outlives the request borrow. Run admission and authorization once before consuming protected uploads.
@@ -84,6 +86,6 @@ Then implement [RFC 8441](https://www.rfc-editor.org/rfc/rfc8441) as a separate 
 
 **Check** a typed exchange over WS and WSS, invalid messages and clean closure. On HTTP/2, verify behavior with and without the peer setting. Reset a socket while a normal request on the same connection completes.
 
-## Review and rollout
+## Review criteria
 
 Use [the local transport](../stdlib/http/api/testing.silk) for finite wire contracts and fragmented in-memory inputs for record parsers. Reuse [server](../stdlib/http/serve_tests.silk) and [TLS](../stdlib/http/serve_tls_tests.silk) fixtures for scheduling and flow control. Keep protocol interoperability checks independent of the matching Silk encoder. Compare ordinary route allocations and peak buffering with the [previous measurements](http-api-next.md#local-checks) before enabling new defaults.

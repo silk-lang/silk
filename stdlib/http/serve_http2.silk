@@ -13,7 +13,9 @@ import std.http.serve_later { Answer, Deferred, Later, Mail }
 import std.http.serve_transport { Body, Held, SHARE, Transport, checkReply }
 import std.http.serve_rings { NONE, Rings }
 import std.http.serve_types { Exchange, Options, PROGRESS, Request, Response, Turn, replay }
-import std.http.serve_ws { App }
+import std.http.serve_ws as sockets { App, Posts }
+import std.http.serve_tunnel as tunnel { Tunnel, Handle }
+import std.http.websocket { Sender }
 import std.collections { ByteBuf, Vec }
 import std.encoding.endian
 import std.io.error { IoError }
@@ -156,9 +158,13 @@ pub struct Context<'a, 'b> {
   /// For deferred replies.
   pub mail: &'a mut Mail,
   pub token: u64,
+  pub sender: &'a mut Sender,
+  pub posts: &'a mut Posts,
+  pub serial: &'a mut u32,
 }
 
 owned struct Stream {
+  socket: Option<Tunnel>,
   producer: Vec<Producer>,
   upload: Vec<Upload>,
   id: u32,
@@ -195,6 +201,7 @@ pub enum Standing {
 
 pub owned struct Session {
   _conn: BufferedConnection,
+  _closed: Vec<Handle>,
   _event: Event,
   _streams: Vec<Stream>,
   _queues: Rings,
@@ -319,6 +326,7 @@ struct Reply<'a, 'b> {
   mail: &'a mut Mail,
   token: u64,
   later: Vec<Later>,
+  socket: Option<usize>,
 }
 
 impl<'a, 'b> Reply<'a, 'b> {
@@ -348,7 +356,11 @@ impl<'a, 'b> Exchange for Reply<'a, 'b> {
     return self.issue(status, fields, body, false)
   }
   fn upgrade(self: &mut Self, request: &Request, protocol: str, tag: usize) -> Result<bool, HttpError> {
-    return .Err(.Unsupported)
+    if (!tunnel.valid(request) || protocol != "") return .Err(.Unsupported)
+    var fields: [1]Field = { { ":status", "200", false } }
+    if let .Err(_) = self.conn.sendHeaders(self.id, fields[..], false) { return .Err(.IoFailed) }
+    self.socket = .Some(tag)
+    return .Ok(true)
   }
 
   fn defer(self: &mut Self) -> Result<Deferred, HttpError> { return self.mail.defer(self.token, self.id, &mut self.later) }
@@ -421,6 +433,7 @@ impl<'a, 'b> Reply<'a, 'b> {
 
 // What is left of a reply after the connection took all it could.
 owned struct Given {
+  socket: Option<usize>,
   producer: Vec<Producer>,
   rest: Held,
   // The size of what the peer had credit for.
@@ -454,7 +467,7 @@ fn answer<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, contex
   var bare = text.eq(method, "HEAD")
   var reply: Reply = {
     conn, wire, context.lists, context.a, id, context.date, bare, behind, Held.none(), 0,
-    context.mail, context.token, Vec<Later>.new(context.a),
+    context.mail, context.token, Vec<Later>.new(context.a), .None,
   }
   var request = Request.http2(method, h.target(), match h.header("Host") { .Some(v) => v, .None => "", }, fields, body)
   if (upload.len > 0) request = request.withUpload(&upload[0].state)
@@ -478,7 +491,7 @@ fn answer<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, contex
     }
   }
   if (reply.later.len() != 0) reply.later.asMutSlice()[0].headOnly = bare
-  var given: Given = { producers, reply.rest, bare ? 0usize : reply.taken, reply.later }
+  var given: Given = { reply.socket, producers, reply.rest, bare ? 0usize : reply.taken, reply.later }
   return given
 }
 
@@ -489,13 +502,13 @@ fn resume<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, contex
   var bare = later.headOnly
   var reply: Reply = {
     conn, wire, context.lists, context.a, id, context.date, bare, behind, Held.none(), 0,
-    context.mail, context.token, Vec<Later>.new(context.a),
+    context.mail, context.token, Vec<Later>.new(context.a), .None,
   }
   if let .Some(answer) = ops.take(&mut later.answer) {
     if (!replay(answer, &mut reply)) _ = reply.conn.reset(id, 2)
   }
   var given: Given = {
-    Vec<Producer>.new(context.a), reply.rest, bare ? 0usize : reply.taken, reply.later
+    .None, Vec<Producer>.new(context.a), reply.rest, bare ? 0usize : reply.taken, reply.later
   }
   return given
 }
@@ -503,9 +516,9 @@ fn resume<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, contex
 impl Session {
   pub fn new(a: AllocRef, options: &Options) -> Result<Self, Http2Error> {
     var limits: Limits = { options.maxStreams, options.maxBody, WINDOW, START }
-    var conn = try BufferedConnection.new(a, Role.Server, limits)
+    var conn = try BufferedConnection.newWithConnect(a, Role.Server, limits, options.extendedConnect)
     var session: Session = {
-      ._conn = conn, ._event = Event.new(a), ._streams = Vec<Stream>.new(a), ._queues = Rings.new(a), ._due = NEVER,
+      ._conn = conn, ._closed = Vec<Handle>.new(a), ._event = Event.new(a), ._streams = Vec<Stream>.new(a), ._queues = Rings.new(a), ._due = NEVER,
       ._resting = true,
     }
     return .Ok(session)
@@ -531,9 +544,33 @@ impl Session {
 
   /// A deferred reply has come. The next run sends it, unless the peer has
   /// cancelled the request.
-  pub fn fulfil(self: &mut Self, answer: Answer, now: u64) {
+  pub fn fulfil(self: &mut Self, answer: Answer, now: u64, mail: &mut Mail, options: &Options) {
     var i = match self.find(answer.stream) { .Some(i) => i, .None => { return }, }
     if (self._queues.has(PARKED, i)) {
+      if (self._streams.asSlice()[i].upload.len() != 0) {
+        var id = answer.stream
+        var sink = &mut self._streams.asMutSlice()[i].upload.asMutSlice()[0]
+        if let .Err(_) = sink.resume(answer, mail) {
+          _ = self._conn.reset(id, 8)
+          self.forget(i)
+          return
+        }
+        if (sink.complete()) self._queues.put(WAITING, i)
+        else {
+          var parked = sink.parked()
+          var due = self.watch(now + @cast<u64>(parked ? options.idleMs : options.bodyMs))
+          self._streams.asMutSlice()[i].due = due
+          if (!parked) {
+            if let .Err(_) = self._conn.consumed(id) {
+              _ = self._conn.reset(id, 8)
+              self.forget(i)
+              return
+            }
+            self._queues.put(OPEN, i)
+          }
+        }
+        return
+      }
       self._streams.asMutSlice()[i].producer.asMutSlice()[0].resume(answer)
       self.await(now)
       self._queues.put(SENDING, i)
@@ -625,7 +662,7 @@ impl Session {
     self._due = NEVER
     for (var i: usize = 0; i < self._streams.len(); i++) {
       var due = NEVER
-      if (self._queues.has(PARKED, i)) {
+      if (self._queues.has(PARKED, i) || (self._queues.has(OPEN, i) && Type.isVariant(self._streams.asSlice()[i].socket, .Some))) {
         due = self._streams.asSlice()[i].due
         if (due <= now) {
           _ = self._conn.reset(self._streams.asSlice()[i].id, 8)
@@ -967,6 +1004,7 @@ impl Session {
     }
     var stream = ops.replace(&mut self._streams.asMutSlice()[i], none)
     self._queues.put(FREE, i)
+    if let .Some(t) = &stream.socket { _ = self._closed.push(t.handle) }
     if (stream.large) self._large--
     self._held -= stream.weight
     if (stream.weight == 0 || stream.weight != self._largest) return
@@ -1029,23 +1067,47 @@ impl Session {
       var end = self._event.endStream
       // The four pseudo fields do not count.
       if (self._event.fields.len() > 4 && self._event.fields.len() - 4 > context.options.maxFields) return self.refuse(wire, id, 431, end)
+      if (headRequest(&self._event.fields).extended()) {
+        if (!Type.isVariant(context.app, .Sockets) || !tunnel.valid(&headRequest(&self._event.fields))) return self.refuse(wire, id, 400, false)
+        var given = answer(&mut self._conn, wire, context, id, &self._event.fields, "", {}, false)
+        if let .Some(tag) = given.socket {
+          try self.attach(context, id, tag)
+        } else {
+          try self.hold(context, id, given)
+          if let .None = self.find(id) { _ = self._conn.reset(id, 0) }
+        }
+        return .Ok(true)
+      }
       var uploads = Vec<Upload>.new(context.a)
       if let .Some(choose) = context.options.consume {
         var request = headRequest(&self._event.fields)
         var choice = match choose(&request, context.a) {
           .Ok(v) => v,
           .Err(status) => {
+            if (status == 401) {
+              var denial: [3]Field = {
+                { ":status", "401", false }, { "content-length", "0", false }, { "www-authenticate", context.options.uploadChallenge, false }
+              }
+              var sent = Type.isVariant(self._conn.sendHeaders(id, denial[..], true), .Ok)
+              if (!end || !sent) _ = self._conn.reset(id, sent ? 0 : 2)
+              return .Ok(true)
+            }
             return self.refuse(wire, id, status >= 400 && status <= 599 ? @cast<usize>(status) : 500usize, end)
           },
         }
         if let .Some(sink) = choice {
+          if (!end && sink.pausable()) {
+            if let .Err(_) = self._conn.manualCredit(id) { return .Err(.OutOfMemory) }
+          }
           if (end) {
-            if let .Err(_) = sink.feed("", true) { return self.refuse(wire, id, 400, true) }
+            if let .Err(_) = sink.offer("", true, context.mail, context.token, id) { return self.refuse(wire, id, 400, true) }
           }
           if let .Err(_) = uploads.push(sink) { return .Err(.OutOfMemory) }
         }
       }
-      if (end && !self.crowded()) {
+      var manual = uploads.len() != 0 && uploads.asSlice()[0].pausable()
+      var parked = manual && uploads.asSlice()[0].parked()
+      if (end && !parked && !self.crowded()) {
         var behind = self._queues.counts[SENDING] != 0
         var given = answer(&mut self._conn, wire, context, id, &self._event.fields, "", uploads.asSlice(), behind)
         return self.hold(context, id, given)
@@ -1054,9 +1116,13 @@ impl Session {
         .upload = uploads, .producer = Vec<Producer>.new(context.a), .id = id, .body = ByteBuf.new(context.a), .rest = Held.none(), .later = Vec<Later>.new(context.a),
         .fields = ops.replace(&mut self._event.fields, FieldBlock.new(context.a)), .due = NEVER,
       }
+      if (parked) {
+        stream.due = self.watch(context.turn.now + @cast<u64>(context.options.idleMs))
+        return self.keep(PARKED, stream)
+      }
       if (!end) {
         stream.due = self.watch(context.turn.now + @cast<u64>(context.options.bodyMs))
-        var large = self.encourage(id, &stream.fields)
+        var large = !manual && self.encourage(id, &stream.fields)
         try self.keep(OPEN, stream)
         if (large) self.enlarge(self._queues.last(OPEN), context)
         return .Ok(true)
@@ -1065,7 +1131,10 @@ impl Session {
     }
     if (self._event.kind == Kind.Data || self._event.kind == Kind.Trailers) {
       var i = match self.find(id) { .Some(i) => i, .None => { return .Ok(true) }, }
-      if (!self._queues.has(OPEN, i) && !self._queues.has(QUEUED, i)) return .Ok(true)
+      if (Type.isVariant(self._streams.asSlice()[i].socket, .Some)) return self.frames(context, i)
+      var sinks = self._streams.asSlice()[i].upload.asSlice()
+      var manual = sinks.len != 0 && sinks[0].pausable()
+      if (!self._queues.has(OPEN, i) && !self._queues.has(QUEUED, i) && !(manual && self._queues.has(PARKED, i))) return .Ok(true)
       if (self._event.kind == Kind.Data) {
         var data = self._conn.payload()
         self._received += data.len
@@ -1078,12 +1147,20 @@ impl Session {
         }
         var stream = &mut self._streams.asMutSlice()[i]
         if (stream.upload.len() != 0) {
-          if let .Err(e) = stream.upload.asMutSlice()[0].feed(data, self._event.endStream) {
+          if let .Err(e) = stream.upload.asMutSlice()[0].offer(data, self._event.endStream, context.mail, context.token, id) {
             self.forget(i)
             return self.refuse(wire, id, e == HttpError.BodyTooLarge ? 413usize : 400usize, self._event.endStream)
           }
         } else if let .Err(_) = stream.body.pushBytes(data) { return .Err(.OutOfMemory) }
-        if (stream.large) {
+        if (manual) {
+          if (!stream.upload.asSlice()[0].parked()) {
+            var changed = match self._conn.consumed(id) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) }, }
+            if (changed) {
+              var due = self.watch(context.turn.now + @cast<u64>(context.options.bodyMs))
+              self._streams.asMutSlice()[i].due = due
+            }
+          }
+        } else if (stream.large) {
           self._advance += data.len
           if (self._advance >= PROGRESS) self.renew(context.turn.now)
           // Half of what it may send, so that the rest arrives without a pause.
@@ -1091,13 +1168,21 @@ impl Session {
           self.enlarge(i, context)
         }
       }
-      if (self._event.endStream || self._event.kind == Kind.Trailers) {
-        if (self._event.kind == Kind.Trailers && self._streams.asSlice()[i].upload.len() != 0) {
-          if let .Err(_) = self._streams.asMutSlice()[i].upload.asMutSlice()[0].feed("", true) {
-            self.forget(i)
-            return self.refuse(wire, id, 400, true)
-          }
+      if (self._event.kind == Kind.Trailers && self._streams.asSlice()[i].upload.len() != 0) {
+        if let .Err(_) = self._streams.asMutSlice()[i].upload.asMutSlice()[0].offer("", true, context.mail, context.token, id) {
+          self.forget(i)
+          return self.refuse(wire, id, 400, true)
         }
+      }
+      if (manual && self._streams.asSlice()[i].upload.asSlice()[0].parked()) {
+        if (!self._queues.has(PARKED, i)) {
+          var due = self.watch(context.turn.now + @cast<u64>(context.options.idleMs))
+          self._streams.asMutSlice()[i].due = due
+          self._queues.put(PARKED, i)
+        }
+        return .Ok(true)
+      }
+      if (self._event.endStream || self._event.kind == Kind.Trailers) {
         if (self._streams.asSlice()[i].large) self.renew(context.turn.now)
         self._queues.put(WAITING, i)
       }
@@ -1246,6 +1331,11 @@ impl Session {
       if (i == NONE) break
       var stream = &mut self._streams.asMutSlice()[i]
       var room = self._conn.writable(stream.id)
+      if (Type.isVariant(stream.socket, .Some)) {
+        if (room == 0 && self._conn.credit(stream.id) != 0) break
+        if (!self.writeSocket(context, i)) return false
+        continue
+      }
       if (stream.producer.len() != 0 && stream.rest.len() == 0) {
         if (room == 0) {
           if (self._conn.credit(stream.id) != 0) break
@@ -1311,6 +1401,119 @@ impl Session {
       if (stream.rest.len() == 0 && stream.producer.len() == 0) self.forget(i)
       else if (self._conn.credit(stream.id) == 0) self.pause(i, now)
       else self._queues.put(SENDING, i)
+    }
+    return true
+  }
+}
+
+impl Session {
+  fn attach(self: &mut Self, context: &mut Context, id: u32, tag: usize) -> Result<bool, HttpError> {
+    *context.serial += 1
+    var key = (@cast<u64>(*context.serial) << 32) | (context.token & 0xffffffffu64) | 0x80000000u64
+    var ws = Tunnel.new(context.a, key, tag)
+    if let .Err(_) = self._conn.manualCredit(id) { return .Err(.IoFailed) }
+    ws.opened(context.app, context.posts, context.sender)
+    var sending = ws.pending() != 0
+    var due = self.watch(context.turn.now + @cast<u64>(context.options.idleMs))
+    var stream: Stream = {
+      .socket = .Some(ws), .id = id, .body = ByteBuf.new(context.a), .fields = FieldBlock.new(context.a),
+      .upload = Vec<Upload>.new(context.a), .producer = Vec<Producer>.new(context.a),
+      .rest = Held.none(), .later = Vec<Later>.new(context.a), .due = due, .left = @cast<u64>(context.options.writeMs),
+    }
+    if (sending) self.await(context.turn.now)
+    return self.keep(sending ? SENDING : OPEN, stream)
+  }
+
+  pub fn notifyClosed(self: &mut Self, app: &mut App, posts: &mut Posts, sender: &mut Sender, out: &mut ByteBuf, all: bool) {
+    for (var i = 0usize; i < self._closed.len(); i++) self._closed.asSlice()[i].closed(app, posts, sender, out)
+    self._closed.clear()
+    if (!all) return
+    for (var i = 0usize; i < self._streams.len(); i++) {
+      if let .Some(ws) = &self._streams.asSlice()[i].socket { ws.handle.closed(app, posts, sender, out) }
+    }
+  }
+  pub fn post(self: &mut Self, key: u64, data: &[u8], max: usize, now: u64) -> bool {
+    for (var i = 0usize; i < self._streams.len(); i++) {
+      var stream = &mut self._streams.asMutSlice()[i]
+      if let .Some(ws) = &mut stream.socket {
+        if (ws.handle.key != key || ws.closing) continue
+        if (ws.at > max / 2) ws.compact()
+        if (ws.pending() > max || data.len > max - ws.pending() || Type.isVariant(ws.out.pushBytes(data), .Err)) {
+          _ = self._conn.reset(stream.id, 8)
+          self.forget(i)
+          return true
+        }
+        if (self._queues.has(OPEN, i)) {
+          self.await(now)
+          self._queues.put(SENDING, i)
+        }
+        return true
+      }
+    }
+    return false
+  }
+  fn frames(self: &mut Self, context: &mut Context, i: usize) -> Result<bool, HttpError> {
+    var stream = &mut self._streams.asMutSlice()[i]
+    var id = stream.id
+    var ws = &mut Type.payload(&mut stream.socket, .Some)
+    if (self._event.kind == Kind.Data) {
+      if let .Err(e) = ws.receive(context.app, context.posts, context.sender, self._conn.payload(), context.options.maxMessage, context.options.maxBacklog) {
+        _ = sockets.putClose(&mut ws.out, context.sender, sockets.closeCode(e), "")
+        ws.closing = true
+      }
+    }
+    if (self._event.endStream || self._event.kind == Kind.Trailers) ws.closing = true
+    if (ws.pending() > context.options.maxBacklog) {
+      _ = self._conn.reset(id, 8)
+      self.forget(i)
+      return .Ok(true)
+    }
+    if (ws.pending() != 0) {
+      if (self._queues.has(OPEN, i)) {
+        self.await(context.turn.now)
+        self._queues.put(SENDING, i)
+      }
+    } else if (ws.closing) {
+      _ = self._conn.sendData(id, "", true)
+      self.forget(i)
+    } else {
+      var ms = ws.partialMessage() ? context.options.bodyMs : context.options.idleMs
+      var due = self.watch(context.turn.now + @cast<u64>(ms))
+      self._streams.asMutSlice()[i].due = due
+      if let .Err(_) = self._conn.consumed(id) { return .Err(.OutOfMemory) }
+    }
+    return .Ok(true)
+  }
+
+  fn writeSocket(self: &mut Self, context: &mut Context, i: usize) -> bool {
+    var now = context.turn.now
+    var stream = &mut self._streams.asMutSlice()[i]
+    var id = stream.id
+    var ws = &mut Type.payload(&mut stream.socket, .Some)
+    var n = match self._conn.sendData(id, ws.out.asBytes()[ws.at..], ws.closing) {
+      .Ok(v) => v, .Err(_) => {
+        self.forget(i)
+        return true
+      },
+    }
+    if (n == 0) {
+      self.pause(i, now)
+      return true
+    }
+    ws.at += n
+    var more = ws.pending() != 0
+    var closing = ws.closing
+    var partial = ws.partialMessage()
+    if (!more) ws.compact()
+    self.gave(n, now)
+    if (more) self._queues.put(SENDING, i)
+    else if (closing) self.forget(i)
+    else {
+      self._queues.put(OPEN, i)
+      var due = self.watch(now + @cast<u64>(partial ? context.options.bodyMs : context.options.idleMs))
+      self._streams.asMutSlice()[i].due = due
+      self._streams.asMutSlice()[i].left = @cast<u64>(context.options.writeMs)
+      if let .Err(_) = self._conn.consumed(id) { return false }
     }
     return true
   }
