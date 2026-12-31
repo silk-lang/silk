@@ -252,12 +252,51 @@ one of these the steps check which locals and addresses are used, but not
 the order in which the values are read.
 
 The third step does not establish what the code computes with the values.
-It skips an expression with a part that it does not follow, such as a
+That is [the next check](#checking-what-a-clause-computes). The third
+step skips an expression with a part that it does not follow, such as a
 nested `match`, a closure, a condition known in advance or a local in
-a constant expression. If two operands are passed by address, as with two
-structures given to a function, it does not detect that they changed
-places. The steps also rely on typed name resolution, the layout routines
-and the absence of indirect writes to a home.
+a constant expression. The steps also rely on typed name resolution, the
+layout routines and the absence of indirect writes to a home.
+
+### Checking what a clause computes
+
+[`values.silk`](../compiler/src/lang/verify/values.silk) follows the
+typed expression of a clause and the SSA value of its marker together,
+down to places and constants. This also covers patterns and the
+initializers of `old` values with an integer type. A mismatch
+stops verification in both modes.
+
+- **Operators.** Each needs its own SSA operation with both operands in
+  their positions. Its width and signedness follow from the types of the
+  operands by the rule for comparisons above. A shift takes both from its
+  left operand. Division, remainder, right shift and ordered
+  comparisons must be signed or unsigned accordingly.
+- **Conversions.** A wider register needs the extension that the sign of
+  the source type asks for, and a narrower one a truncation. A
+  bit-precise result must be cut to its width with a pair of shifts.
+- **`&&`, `||` and `?:`.** The left side must decide the branch. The path
+  that skips the right side must bring zero for `&&` and one for `||`.
+  Each arm of `?:` must bring its own value.
+- **Constants.** A constant must equal the value in the typed tree.
+- **Places.** They are read as in the second step above.
+- **Calls.** A direct call must name the declared function, method or
+  instance. Each integer argument is followed in its position, with the
+  conversion to the type of the parameter. References, floats and
+  structures that are places must come from exactly those places. A
+  structure can be passed by its address, by the address of its only
+  copy, or by its words in order. The check therefore notices that two
+  structures changed places.
+
+An expression that the walk does not know is accepted, and the rest of
+the clause is still checked. This applies to indexing, slices, `match`,
+builtins, closures, calls through a pointer, arithmetic with floats,
+comparisons of anything but integers, and bit fields of C. Calls with
+a result wider than 64 bits are not followed. If an argument is a wider
+integer, or a structure that is no place, the arguments behind it are
+checked only from the back up to the next one of that kind. The
+walk also gives up after 100,000 steps in one clause. It relies on the
+types and constants in the typed tree. It does not know the names of
+functions with an assembler label.
 
 ### Checking the facts attached to a type
 

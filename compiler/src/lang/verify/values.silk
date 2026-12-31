@@ -1,0 +1,774 @@
+//! Whether the wrapper of a contract computes what its clauses say.
+//!
+//! Follows the typed expression of a clause and the SSA value together,
+//! from the marker down to the places and constants. Widths, promotions
+//! and signedness come from the types of the operands and not from the
+//! lowering. An expression that this does not know, such as a float, an
+//! index or a closure, ends the walk there without an error.
+import backend.ssa_function { Binary, Cast, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import c.int128 { U128 }
+import lang.layout { typeLayout }
+import lang.scope { DeclKind }
+import lang.type { TypeId }
+import lang.typed_tree { BinaryOpKind, NO_ASM_LABEL, NO_CONST, NO_INIT, NO_LINK_NAME, TypedDecl, TypedExpr }
+import lang.verify.homes { Path, Scope, Site, follows, pathOf, precedes }
+import std.mem.allocator { AllocRef }
+import std.text { eq, startsWith }
+test import backend.ssa_function { Kind }
+test import c.ident { IdentTable }
+test import lang.parser { DeclSession }
+test import lang.reconcile { makeTestBody }
+test import lang.typed_tree { Span, makeExpr }
+test import lang.verify.homes { Home }
+test import semantic.ctarget { CTarget }
+test import std.collections.vec { Vec }
+test import std.testing { expectOk, expectTrue, testAlloc }
+
+const ABSENT: usize = ~0usize
+// How many expressions to look at before giving up on a clause without
+// an error.
+const STEPS: u32 = 100000
+
+/// An integer type, as arithmetic sees it.
+struct Shape {
+  /// Zero for any other type.
+  bits: u32,
+  isSigned: bool,
+  /// Whether it has exactly this many bits, as `u5` does, and takes no
+  /// part in promotions.
+  isPrecise: bool,
+  isBool: bool,
+}
+const OTHER: Shape = { .bits = 0, .isSigned = false, .isPrecise = false, .isBool = false }
+const INT: Shape = { .bits = 32, .isSigned = true, .isPrecise = false, .isBool = false }
+
+fn isSame(left: Shape, right: Shape) -> bool {
+  return left.bits == right.bits && left.isSigned == right.isSigned && left.isPrecise == right.isPrecise && left.isBool == right.isBool
+}
+
+// The bits of the register that holds a value of the type.
+fn widthOf(s: Shape) -> u32 {
+  return s.bits <= 8 ? 8 : s.bits <= 16 ? 16 : s.bits <= 32 ? 32 : s.bits <= 64 ? 64 : 128
+}
+
+fn isPartial(s: Shape) -> bool { return s.isPrecise && s.bits != widthOf(s) }
+
+// Small ordinary integers become `int`, which holds all their values.
+fn promoted(s: Shape) -> Shape { return !s.isPrecise && s.bits < 32 ? INT : s }
+
+// The wider type wins, and of two equally wide ones the unsigned.
+fn commonOf(left: Shape, right: Shape) -> Shape {
+  if (left.bits < 32 && right.bits < 32 && !(left.isPrecise && right.isPrecise)) { return INT }
+  if (left.bits != right.bits) { return left.bits > right.bits ? left : right }
+  const isSigned = left.isSigned && right.isSigned
+  // Only two types with an exact width have a common one.
+  return Shape {
+    .bits = left.bits, .isSigned = isSigned, .isPrecise = left.isPrecise && right.isPrecise, .isBool = false
+  }
+}
+
+enum Group { Arithmetic, Shift, Comparison, Both, Either, Unknown }
+
+fn groupOf(op: BinaryOpKind) -> Group {
+  return match op {
+    .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitXor | .BitOr => Group.Arithmetic,
+    .Shl | .Shr => Group.Shift,
+    .Lt | .Le | .Gt | .Ge | .Eq | .Ne => Group.Comparison,
+    .LogAnd => Group.Both,
+    .LogOr => Group.Either,
+    _ => Group.Unknown,
+  }
+}
+
+fn computes(op: BinaryOpKind, actual: Binary, isSigned: bool) -> bool {
+  return match op {
+    .Add => actual == .Add,
+    .Sub => actual == .Sub,
+    .Mul => actual == .Mul,
+    .Div => actual == (isSigned ? Binary.SDiv : Binary.UDiv),
+    .Mod => actual == (isSigned ? Binary.SRem : Binary.URem),
+    .BitAnd => actual == .And,
+    .BitXor => actual == .Xor,
+    .BitOr => actual == .Or,
+    .Shl => actual == .Shl,
+    .Shr => actual == (isSigned ? Binary.AShr : Binary.LShr),
+    _ => false,
+  }
+}
+
+fn compares(op: BinaryOpKind, actual: Predicate, isSigned: bool) -> bool {
+  return match op {
+    .Eq => actual == .Eq,
+    .Ne => actual == .Ne,
+    .Lt => actual == (isSigned ? Predicate.Slt : Predicate.Ult),
+    .Le => actual == (isSigned ? Predicate.Sle : Predicate.Ule),
+    .Gt => actual == (isSigned ? Predicate.Sgt : Predicate.Ugt),
+    .Ge => actual == (isSigned ? Predicate.Sge : Predicate.Uge),
+    _ => false,
+  }
+}
+
+// The instruction that makes `value`, or `ABSENT`.
+fn makerOf(f: &SsaFunction, value: u64) -> usize {
+  if (value >= f.valueCount() || f.valueRef(value).definition != .InstResult) { return ABSENT }
+  const owner = f.valueRef(value).owner
+  return f.instructionRef(owner).removed ? ABSENT : owner
+}
+
+fn isWidth(f: &SsaFunction, value: u64, bits: u32) -> bool {
+  if (value >= f.valueCount()) { return false }
+  const kind = f.kindOf(value)
+  return kind.isInteger() && !kind.isVector() && kind.bits == bits
+}
+
+fn isNumber(f: &SsaFunction, value: u64, low: u64, high: u64) -> bool {
+  if (value >= f.valueCount() || !f.isBits(value) || !f.kindOf(value).isInteger()) { return false }
+  const k = f.constantRef(value)
+  return k.low == low && k.high == high
+}
+
+// The operand of the conversion that makes `value`.
+fn castOf(f: &SsaFunction, value: u64, expected: Cast) -> u64 {
+  const at = makerOf(f, value)
+  if (at == ABSENT) { return none() }
+  const inst = f.instructionRef(at)
+  if let .Cast { operation } = inst.operation {
+    if (operation == expected && inst.operandCount == 1) { return f.operandsOfInst(inst)[0] }
+  }
+  return none()
+}
+
+struct Sides {
+  left: u64,
+  right: u64,
+}
+
+// The operands of the operation that makes `value`.
+fn sidesOf(f: &SsaFunction, value: u64, expected: Binary) -> Sides {
+  const at = makerOf(f, value)
+  if (at != ABSENT) {
+    const inst = f.instructionRef(at)
+    const args = f.operandsOfInst(inst)
+    if let .Binary { operation } = inst.operation { if (operation == expected) { return Sides { .left = args[0], .right = args[1] } } }
+  }
+  return Sides { .left = none(), .right = none() }
+}
+
+// The value before it was cut to its exact width.
+fn beforeCut(f: &SsaFunction, value: u64, s: Shape) -> u64 {
+  const width = widthOf(s)
+  const distance = @cast<u64>(width - s.bits)
+  const down = sidesOf(f, value, s.isSigned ? .AShr : .LShr)
+  if (!isWidth(f, value, width) || !isNumber(f, down.right, distance, 0)) { return none() }
+  const up = sidesOf(f, down.left, .Shl)
+  return isNumber(f, up.right, distance, 0) ? up.left : none()
+}
+
+// A flag as a number: exactly zero or one.
+fn isFlagNumber(f: &SsaFunction, value: u64) -> bool {
+  if (isNumber(f, value, 0, 0) || isNumber(f, value, 1, 0)) { return true }
+  return isWidth(f, castOf(f, value, .ZExt), 1)
+}
+
+// A value that is zero exactly if `value` is, one step closer to where
+// it comes from.
+fn nonzeroOf(f: &SsaFunction, value: u64) -> u64 {
+  const at = makerOf(f, value)
+  if (at == ABSENT) { return none() }
+  const inst = f.instructionRef(at)
+  const args = f.operandsOfInst(inst)
+  match inst.operation {
+    .Cast { operation } => { if (operation == .ZExt || operation == .SExt) { return args[0] } },
+    .Compare { predicate } => { if (predicate == .Ne && isNumber(f, args[1], 0, 0)) { return args[0] } },
+    _ => {},
+  }
+  return none()
+}
+
+struct Origin {
+  base: u64,
+  skipped: u64,
+}
+
+// An address without the numbers of bytes added to it.
+fn originOf(f: &SsaFunction, address: u64, offset: u64) -> Origin {
+  var at = address
+  var skipped = offset
+  while (true) {
+    const owner = makerOf(f, at)
+    if (owner == ABSENT) { break }
+    const step = f.instructionRef(owner)
+    if let .Offset { offset: more } = step.operation {
+      const base = f.operandsOfInst(step)[0]
+      if (base >= at) { break }
+      skipped += more
+      at = base
+    } else { break }
+  }
+  return Origin { .base = at, .skipped = skipped }
+}
+
+/// The flag that decides the marker of a side of `&&`, if the side is
+/// reached. `value` is what the marker in `block` gets, which is true
+/// as well if the side is skipped.
+pub fn reachedFlag(f: &SsaFunction, graph: &SsaGraph, block: usize, value: u64) -> u64 {
+  const incoming = graph.predecessorsOf(block)
+  for (var i = 0usize; i < incoming.len; i++) {
+    const from = f.block(incoming[i])
+    if (from.exit == .Jump && from.edges.at(0).arguments.len() != 0) { return *from.edges.at(0).arguments.at(0) }
+  }
+  return value
+}
+
+/// A walk through the clauses of one wrapper.
+pub struct Walk<'a> {
+  pub a: AllocRef,
+  pub scope: &'a Scope<'a>,
+  pub decls: &'a [TypedDecl],
+  pub f: &'a SsaFunction,
+  pub graph: &'a SsaGraph,
+  pub sites: &'a [Site],
+  /// The call that everything here comes after, or no site.
+  pub after: Site,
+  steps: u32,
+}
+
+impl<'a> Walk<'a> {
+  pub fn new(
+    a: AllocRef, scope: &'a Scope<'a>, decls: &'a [TypedDecl], f: &'a SsaFunction, graph: &'a SsaGraph, sites: &'a [Site], after: Site
+  ) -> Walk<'a> {
+    return Walk { a, scope, decls, f, graph, sites, after, .steps = 0 }
+  }
+
+  fn exprOf(self: &Self, id: u32) -> &'a TypedExpr { return self.scope.body.typed.exprRef(id) }
+
+  fn shapeOf(self: &Self, ty: TypeId) -> Shape {
+    const types = &self.scope.session.types
+    if (!ty.isValid() || types.isAtomic(ty) || !types.isInteger(ty)) { return OTHER }
+    const node = types.valueNode(ty)
+    if (node.kind == .Tag && types.tagRecord(node.tag).isTaggedEnum) { return OTHER }
+    const isBool = types.isBool(ty)
+    const isPrecise = types.isBitInt(ty)
+    const bits = types.integerWidthBits(ty, self.scope.target)
+    if (bits > 128 || (!isPrecise && !isBool && bits != 8 && bits != 16 && bits != 32 && bits != 64 && bits != 128)) { return OTHER }
+    return Shape {
+      .bits = bits, .isSigned = !isBool && types.isSignedInteger(ty, self.scope.target), .isPrecise = isPrecise, .isBool = isBool
+    }
+  }
+
+  fn typeOf(self: &Self, id: u32) -> Shape { return self.shapeOf(self.exprOf(id).ty) }
+
+  // The number that `id` is known to be in advance, with all 128 bits.
+  fn numberOf(self: &Self, id: u32) -> Option<U128> {
+    const expr = self.exprOf(id)
+    const s = self.typeOf(id)
+    if (s.bits == 0) { return .None }
+    var n = U128 { .lo = 0, .hi = 0 }
+    if (expr.constValIdx != NO_CONST) {
+      const value = self.scope.session.getConstVal(expr.constValIdx)
+      if (!Type.isVariant(value, .Int)) { return .None }
+      const known = &Type.payload(value, .Int)
+      n = known.isSigned ? U128 { .lo = known.signedVal.lo, .hi = known.signedVal.hi } : known.unsignedVal
+    } else if (expr.kind == .Cast || expr.kind == .BrandWrap) {
+      n = match self.numberOf(expr.lhs) { .Some(inner) => inner, .None => { return .None } }
+      if (s.isBool) { n = U128 { .lo = n.lo != 0 || n.hi != 0 ? 1 : 0, .hi = 0 } }
+    } else { return .None }
+    // Keep the bits of the type and fill the rest from its sign.
+    if (s.bits < 64) {
+      const mask = (1u64 << s.bits) - 1
+      const isNegative = s.isSigned && ((n.lo >> (s.bits - 1)) & 1) != 0
+      n = isNegative ? U128 { .lo = n.lo | ~mask, .hi = ~0u64 } : U128 { .lo = n.lo & mask, .hi = 0 }
+    } else if (s.bits < 128) {
+      const kept = s.bits - 64
+      const mask = kept == 0 ? 0u64 : (1u64 << kept) - 1
+      const isNegative = s.isSigned && (kept == 0 ? n.lo >> 63 : (n.hi >> (kept - 1)) & 1) != 0
+      n.hi = isNegative ? n.hi | ~mask : n.hi & mask
+    }
+    return .Some(n)
+  }
+
+  // Whether arithmetic takes `id` as its type says. A bit field of C is
+  // promoted by its own width.
+  fn isOperand(self: &Self, id: u32) -> bool { return self.typeOf(id).bits != 0 && !self.exprOf(id).isBitField }
+
+  // Whether this follows the expression at all.
+  fn isFollowed(self: &Self, id: u32) -> bool {
+    const expr = self.exprOf(id)
+    if (self.typeOf(id).bits == 0) { return false }
+    return match expr.kind {
+      .IntLit | .CharLit | .BoolLit | .EnumConstRef | .StaticVal | .SizeofType | .AlignofType => Type.isVariant(&self.numberOf(id), .Some),
+      .DeclRef | .MemberAccess => pathOf(self.scope, id).count != 0,
+      .UnaryOp => match expr.unaryOp {
+        .Plus | .Minus | .BitNot | .LogNot => self.isOperand(expr.lhs),
+        .Move => self.isFollowed(expr.lhs),
+        .Deref => pathOf(self.scope, id).count != 0,
+        _ => false,
+      },
+      .BinaryOp => groupOf(expr.binaryOp) != .Unknown && (groupOf(expr.binaryOp) == .Both || groupOf(expr.binaryOp) == .Either ||
+        (self.isOperand(expr.lhs) && self.isOperand(expr.rhs))),
+      .Conditional => !self.neverEnds(expr.rhs) && !self.neverEnds(expr.extra),
+      .Cast => self.typeOf(expr.lhs).bits != 0,
+      .BrandWrap => self.isFollowed(expr.lhs),
+      .Call => {
+        const callee = self.exprOf(expr.lhs)
+        // Wider results can come back in memory or as a pair.
+        self.typeOf(id).bits <= 64 && callee.kind == .DeclRef && callee.declKind == DeclKind.Function
+      },
+      _ => false,
+    }
+  }
+
+  fn neverEnds(self: &Self, id: u32) -> bool { return self.scope.session.types.isNever(self.exprOf(id).ty) }
+
+  // Whether what `id` converts, however often, is something that this
+  // follows.
+  fn isSourceFollowed(self: &Self, id: u32) -> bool {
+    const expr = self.exprOf(id)
+    if (!self.isFollowed(id)) { return false }
+    return expr.kind != .Cast && expr.kind != .BrandWrap || self.isSourceFollowed(expr.lhs)
+  }
+
+  // Whether the low `bits` of `value` are those of the constant `id`.
+  fn isConstant(self: &Self, id: u32, value: u64, bits: u32) -> bool {
+    const n = match self.numberOf(id) { .Some(known) => known, .None => { return !self.isSourceFollowed(id) } }
+    const k = self.f.constantRef(value)
+    if (!self.f.kindOf(value).isInteger()) { return false }
+    if (bits < 64) { return ((n.lo ^ k.low) & ((1u64 << bits) - 1)) == 0 }
+    return n.lo == k.low && (bits == 64 || (n.hi ^ k.high) << (128 - bits) == 0)
+  }
+
+  // Whether `value` is the value of `id`, in the register of its type.
+  fn isValue(self: &mut Self, id: u32, value: u64) -> bool {
+    if (self.steps >= STEPS || !self.isFollowed(id)) { return true }
+    self.steps++
+    const expr = self.exprOf(id)
+    const s = self.typeOf(id)
+    if (!isWidth(self.f, value, widthOf(s))) { return false }
+    const isPlain = expr.kind == .BrandWrap || (expr.kind == .UnaryOp && (expr.unaryOp == .Move || expr.unaryOp == .Plus))
+    if ((expr.kind == .Cast || isPlain) && !self.f.isBits(value)) { return self.isConverted(expr.lhs, value, s) }
+    if (!isPartial(s)) { return self.isMade(id, expr, s, value) }
+    // It is cut at least once. More often changes nothing.
+    for (var at = beforeCut(self.f, value, s); at != none(); at = beforeCut(self.f, at, s)) {
+      if (self.isMade(id, expr, s, at)) { return true }
+    }
+    return false
+  }
+
+  // Whether `at` is what the outermost step of `expr` gives before a cut.
+  fn isMade(self: &mut Self, id: u32, expr: &TypedExpr, s: Shape, at: u64) -> bool {
+    const f = self.f
+    if (f.isBits(at)) { return self.isConstant(id, at, isPartial(s) ? s.bits : widthOf(s)) }
+    match expr.kind {
+      .DeclRef | .MemberAccess => { return self.isRead(id, at) },
+      .Conditional => { return self.isChoice(expr, s, at) },
+      .Call => { return self.isCall(expr, at) },
+      .UnaryOp => {
+        const from = self.typeOf(expr.lhs)
+        if (expr.unaryOp == .Deref) { return self.isRead(id, at) }
+        if (expr.unaryOp == .LogNot) { return isFlagNumber(f, at) && self.isTruth(id, at) }
+        // The minus of a literal keeps the type that the literal has.
+        const keeps = expr.unaryOp == .Minus && self.exprOf(expr.lhs).kind == .IntLit && !from.isBool
+        const to = keeps ? from : promoted(from)
+        if (!isSame(to, s)) { return false }
+        const isMinus = expr.unaryOp == .Minus
+        const sides = sidesOf(f, at, isMinus ? .Sub : .Xor)
+        if (isMinus) {
+          return isNumber(f, sides.left, 0, 0) && self.isConverted(expr.lhs, sides.right, to)
+        }
+        const width = widthOf(to)
+        const ones = width >= 64 ? ~0u64 : (1u64 << width) - 1
+        return isNumber(f, sides.right, ones, width > 64 ? ~0u64 : 0) && self.isConverted(expr.lhs, sides.left, to)
+      },
+      .BinaryOp => {
+        const group = groupOf(expr.binaryOp)
+        if (group == .Either || group == .Both) { return self.isTruth(id, at) }
+        if (group == .Comparison) { return isFlagNumber(f, at) && self.isTruth(id, at) }
+        const left = self.typeOf(expr.lhs)
+        const to = group == .Shift ? promoted(left) : commonOf(left, self.typeOf(expr.rhs))
+        const made = makerOf(f, at)
+        if (made == ABSENT || !isSame(to, s)) { return false }
+        const inst = f.instructionRef(made)
+        if let .Binary { operation } = inst.operation {
+          const args = f.operandsOfInst(inst)
+          return computes(expr.binaryOp, operation, to.isSigned) && self.isConverted(expr.lhs, args[0], to) &&
+            self.isConverted(expr.rhs, args[1], to)
+        }
+        return false
+      },
+      _ => { return false },
+    }
+  }
+
+  // Whether `value` is what `id` gives after a conversion to the type
+  // `to`.
+  fn isConverted(self: &mut Self, id: u32, value: u64, to: Shape) -> bool {
+    const f = self.f
+    const from = self.typeOf(id)
+    if (from.bits == 0) { return true }
+    if (isSame(from, to)) { return self.isValue(id, value) }
+    if (!isWidth(f, value, widthOf(to))) { return false }
+    if (to.isBool) { return isFlagNumber(f, value) && self.isTruth(id, value) }
+    if (!isPartial(to)) { return self.isWidened(id, value, from, to) }
+    // An exact width needs a cut of its own.
+    for (var at = beforeCut(f, value, to); at != none(); at = beforeCut(f, at, to)) {
+      if (self.isWidened(id, at, from, to)) { return true }
+    }
+    return false
+  }
+
+  // Whether `at` is `id` brought to the register of `to`.
+  fn isWidened(self: &mut Self, id: u32, at: u64, from: Shape, to: Shape) -> bool {
+    if (self.f.isBits(at)) { return self.isConstant(id, at, isPartial(to) ? to.bits : widthOf(to)) }
+    if (widthOf(from) == widthOf(to)) { return self.isValue(id, at) }
+    const inner = castOf(self.f, at, widthOf(from) > widthOf(to) ? .Trunc : from.isSigned ? .SExt : .ZExt)
+    return inner != none() && self.isValue(id, inner)
+  }
+
+  /// Whether `value` is zero exactly if the expression `id` is.
+  pub fn isTruth(self: &mut Self, id: u32, value: u64) -> bool {
+    if (self.steps >= STEPS || !self.isFollowed(id)) { return true }
+    self.steps++
+    const expr = self.exprOf(id)
+    const s = self.typeOf(id)
+    for (var at = value; at != none(); at = nonzeroOf(self.f, at)) { if (self.isTruthHere(id, expr, s, at)) { return true } }
+    // A test skips the widening of what it tests.
+    if (expr.kind != .Cast && expr.kind != .BrandWrap && !(expr.kind == .UnaryOp && expr.unaryOp == .Plus)) { return false }
+    const from = self.typeOf(expr.lhs)
+    return (s.isBool || (widthOf(s) >= widthOf(from) && !isPartial(s))) && self.isTruth(expr.lhs, value)
+  }
+
+  fn isTruthHere(self: &mut Self, id: u32, expr: &TypedExpr, s: Shape, value: u64) -> bool {
+    const f = self.f
+    if (value >= f.valueCount()) { return false }
+    if (f.isBits(value)) {
+      const n = match self.numberOf(id) { .Some(known) => known, .None => { return !self.isSourceFollowed(id) } }
+      return isNumber(f, value, 0, 0) == (n.lo == 0 && n.hi == 0)
+    }
+    const group = expr.kind == .BinaryOp ? groupOf(expr.binaryOp) : Group.Unknown
+    if (group == .Both || group == .Either) { return self.isShortCircuit(expr, group == .Both, value) }
+    if (expr.kind == .UnaryOp && expr.unaryOp == .LogNot) {
+      const sides = sidesOf(f, value, .Xor)
+      return isWidth(f, value, 1) && isNumber(f, sides.right, 1, 0) && self.isTruth(expr.lhs, sides.left)
+    }
+    if (group == .Comparison) {
+      const to = commonOf(self.typeOf(expr.lhs), self.typeOf(expr.rhs))
+      const made = makerOf(f, value)
+      if (made == ABSENT) { return false }
+      const inst = f.instructionRef(made)
+      if let .Compare { predicate } = inst.operation {
+        const args = f.operandsOfInst(inst)
+        return compares(expr.binaryOp, predicate, to.isSigned) && self.isConverted(expr.lhs, args[0], to) && self.isConverted(expr.rhs, args[1], to)
+      }
+      return false
+    }
+    return isWidth(f, value, widthOf(s)) && self.isValue(id, value)
+  }
+
+  // The left side decides whether to evaluate the right one or to go on
+  // with a fixed answer.
+  fn isShortCircuit(self: &mut Self, expr: &TypedExpr, isBoth: bool, value: u64) -> bool {
+    const f = self.f
+    if (f.valueRef(value).definition != .Parameter) { return false }
+    if (self.neverEnds(expr.rhs)) { return true }
+    const block = f.valueRef(value).owner
+    const which = f.valueRef(value).index
+    const incoming = self.graph.predecessorsOf(block)
+    if (incoming.len != 2) { return false }
+    const left = f.block(incoming[0]).exit == .Branch ? incoming[0] : incoming[1]
+    const right = left == incoming[0] ? incoming[1] : incoming[0]
+    const test = f.block(left)
+    const done = f.block(right)
+    if (test.exit != .Branch || done.exit != .Jump) { return false }
+    const evaluate = test.edges.at(isBoth ? 0 : 1).block
+    const skip = test.edges.at(isBoth ? 1 : 0)
+    if (skip.block != block || evaluate == block || which >= skip.arguments.len() || which >= done.edges.at(0).arguments.len()) { return false }
+    if (self.graph.predecessorsOf(evaluate).len != 1 || !self.graph.dominates(evaluate, right)) { return false }
+    const other = *done.edges.at(0).arguments.at(which)
+    if (!isNumber(f, *skip.arguments.at(which), isBoth ? 0 : 1, 0) || !(isWidth(f, other, 1) || isFlagNumber(f, other))) { return false }
+    return self.isTruth(expr.lhs, test.value) && self.isTruth(expr.rhs, other)
+  }
+
+  fn isChoice(self: &mut Self, expr: &TypedExpr, to: Shape, value: u64) -> bool {
+    const f = self.f
+    if (f.valueRef(value).definition != .Parameter) { return false }
+    const block = f.valueRef(value).owner
+    const which = f.valueRef(value).index
+    const incoming = self.graph.predecessorsOf(block)
+    if (incoming.len != 2 || block == 0) { return false }
+    const test = f.block(self.graph.dominatorOf(block))
+    if (test.exit != .Branch) { return false }
+    const yes = test.edges.at(0).block
+    const no = test.edges.at(1).block
+    if (yes == no || self.graph.predecessorsOf(yes).len != 1 || self.graph.predecessorsOf(no).len != 1) { return false }
+    const first = self.graph.dominates(yes, incoming[0]) ? 0usize : 1usize
+    if (!self.graph.dominates(yes, incoming[first]) || !self.graph.dominates(no, incoming[1 - first])) { return false }
+    for (var i = 0usize; i < 2; i++) {
+      const from = f.block(incoming[i])
+      if (from.exit != .Jump || which >= from.edges.at(0).arguments.len()) { return false }
+      if (!self.isConverted(i == first ? expr.rhs : expr.extra, *from.edges.at(0).arguments.at(which), to)) { return false }
+    }
+    return self.isTruth(expr.lhs, test.value)
+  }
+
+  fn isRead(self: &Self, id: u32, value: u64) -> bool {
+    return follows(self.f, self.graph, self.sites, self.after, value, pathOf(self.scope, id))
+  }
+
+  fn isAfter(self: &Self, instruction: usize) -> bool {
+    const site = self.sites[instruction]
+    return site.block != ABSENT && (self.after.block == ABSENT || precedes(self.graph, self.after, site))
+  }
+
+  fn isCall(self: &mut Self, expr: &TypedExpr, value: u64) -> bool {
+    const f = self.f
+    const made = makerOf(f, value)
+    if (made == ABSENT || !self.isAfter(made)) { return false }
+    const inst = f.instructionRef(made)
+    if let .Call { symbol, .. } = inst.operation {
+      const callee = self.exprOf(expr.lhs)
+      if (!self.isNamed(callee, f.symbolName(symbol))) { return false }
+      const types = &self.scope.session.types
+      var node = types.valueNode(callee.ty)
+      if (node.kind == .Pointer || node.kind == .Ref) { node = types.valueNode(node.inner) }
+      if (node.kind != .Function || node.isVariadic || node.params.len() != expr.extra) { return true }
+      return self.takes(expr, node.params.asSlice(), f.operandsOfInst(inst))
+    }
+    return false
+  }
+
+  /// Whether `symbol` is what the declaration that a call names is
+  /// called in the program.
+  pub fn isNamed(self: &Self, callee: &TypedExpr, symbol: &[u8]) -> bool {
+    if (callee.declId >= self.decls.len) {
+      // An instance of a generic function has no declaration here, and
+      // its name says which one it is.
+      const instance = self.scope.idents.spelling(callee.symIdent)
+      return !startsWith(instance, "silk_mono__") || eq(symbol, instance)
+    }
+    const decl = &self.decls[callee.declId]
+    if (decl.asmLabelIdx != NO_ASM_LABEL) { return true }
+    if (decl.linkNameIdx != NO_LINK_NAME) {
+      const linked = self.scope.session.getLinkName(decl.linkNameIdx)
+      if (linked.len != 0) { return eq(symbol, linked) }
+    }
+    return eq(symbol, self.scope.idents.spelling(decl.name))
+  }
+
+  // Whether the operands of a call are the arguments of `expr` in their
+  // order. How many operands a struct takes depends on the target.
+  // Behind one that is no place, only what follows it up to the end
+  // counts, from the back.
+  fn takes(self: &mut Self, expr: &TypedExpr, params: &[TypeId], args: &[u64]) -> bool {
+    const ids = self.scope.body.typed.callArgs.asSlice()[expr.rhs..expr.rhs + expr.extra]
+    var next = 0usize
+    var i = 0usize
+    while (i < ids.len) {
+      if (self.isSingle(params[i])) {
+        if (next >= args.len || !self.isArgument(ids[i], params[i], args[next])) { return false }
+        next++
+      } else {
+        const count = self.wordsOf(ids[i], params[i], args[next..])
+        if (count == ABSENT) { break }
+        if (count == 0) { return false }
+        next += count
+      }
+      i++
+    }
+    if (i == ids.len) { return next == args.len }
+    var last = args.len
+    for (var k = ids.len; k > i + 1; k--) {
+      if (!self.isSingle(params[k - 1])) { break }
+      if (last <= next || !self.isArgument(ids[k - 1], params[k - 1], args[last - 1])) { return false }
+      last--
+    }
+    return true
+  }
+
+  // Whether a parameter of the type is one operand on every target.
+  fn isSingle(self: &Self, ty: TypeId) -> bool {
+    const types = &self.scope.session.types
+    const s = self.shapeOf(ty)
+    if (s.bits != 0) { return s.bits <= 64 }
+    const node = types.valueNode(ty)
+    return !types.isAtomic(ty) && (node.kind == .Pointer || node.kind == .Ref || (node.kind == .Scalar && (node.scalar == .Float || node.scalar == .Double)))
+  }
+
+  fn isArgument(self: &mut Self, id: u32, param: TypeId, value: u64) -> bool {
+    const types = &self.scope.session.types
+    const to = self.shapeOf(param)
+    if (to.bits != 0) { return self.isConverted(id, value, to) }
+    const expr = self.exprOf(id)
+    if (types.isPointerOrRef(param) && expr.kind == .UnaryOp && (expr.unaryOp == .BorrowShared || expr.unaryOp == .BorrowMut)) {
+      const path = pathOf(self.scope, expr.lhs)
+      return path.count == 0 || self.isAt(originOf(self.f, value, 0), path)
+    }
+    // A reference or a float that a place holds is passed as it is.
+    const from = types.valueNode(expr.ty)
+    const node = types.valueNode(param)
+    if (from.kind != node.kind || (node.kind == .Scalar && from.scalar != node.scalar) || pathOf(self.scope, id).count == 0) { return true }
+    return self.isRead(id, value)
+  }
+
+  // Whether an address is that of the place `path`.
+  fn isAt(self: &Self, at: Origin, path: Path) -> bool {
+    if (at.skipped != path.steps[path.count - 1]) { return false }
+    if (path.count == 1) { return at.base == path.root }
+    var outer = path
+    outer.count--
+    return follows(self.f, self.graph, self.sites, self.after, at.base, outer)
+  }
+
+  fn sizeOf(self: &Self, ty: TypeId) -> u64 {
+    const known = match typeLayout(self.a, &self.scope.session.types, ty, self.scope.target) { .Ok(layout) => layout, .Err(_) => { return 0 } }
+    return match known { .Some(layout) => layout.size, .None => 0 }
+  }
+
+  // Whether the only thing written to the slot at `address` is a copy
+  // of all of the place `path`.
+  fn isCopy(self: &Self, address: u64, path: Path, size: u64) -> bool {
+    const f = self.f
+    var found = false
+    for (var i = 0usize; i < f.instructionCount(); i++) {
+      const inst = f.instructionRef(i)
+      const args = f.operandsOfInst(inst)
+      if (inst.removed || args.len < 2) { continue }
+      if let .Store { offset, .. } = inst.operation { if (originOf(f, args[1], offset).base == address) { return false } }
+      if let .CopyBytes { size: bytes, .. } = inst.operation {
+        if (originOf(f, args[0], 0).base != address) { continue }
+        if (found || args[0] != address || bytes != size || !self.isAfter(i) || !self.isAt(originOf(f, args[1], 0), path)) { return false }
+        found = true
+      }
+    }
+    return found
+  }
+
+  // How many operands from the first on pass the struct `id`: its
+  // address, that of a copy or its words in order. Zero if none does,
+  // and `ABSENT` if the struct is no place that this knows.
+  fn wordsOf(self: &Self, id: u32, param: TypeId, args: &[u64]) -> usize {
+    const types = &self.scope.session.types
+    const f = self.f
+    const ty = self.exprOf(id).ty
+    const path = pathOf(self.scope, id)
+    const size = self.sizeOf(param)
+    if (path.count == 0 || types.valueNode(param).kind != .Tag || types.valueNode(ty).kind != .Tag || size == 0 || size != self.sizeOf(ty)) { return ABSENT }
+    if (args.len == 0) { return 0 }
+    if (self.isAt(originOf(f, args[0], 0), path) || self.isCopy(args[0], path, size)) { return 1 }
+    const start = path.steps[path.count - 1]
+    var end = 0u64
+    for (var i = 0usize; i < args.len; i++) {
+      const made = makerOf(f, args[i])
+      if (made == ABSENT || !self.isAfter(made)) { return i }
+      const load = f.instructionRef(made)
+      if let .Load { offset, .. } = load.operation {
+        var from = originOf(f, f.operandsOfInst(load)[0], offset)
+        if (from.skipped >= start && self.isAt(Origin { .base = from.base, .skipped = start }, path)) { from.skipped -= start } else if (!self.isCopy(from.base, path, size)) { return i }
+        if (from.skipped < end || from.skipped >= size) { return i }
+        const kind = f.kindOf(args[i])
+        end = from.skipped + kind.bits / 8
+      } else { return i }
+    }
+    return args.len
+  }
+}
+
+/// Whether each `old` value that is an integer is what the expression
+/// in its declaration gives.
+pub fn checkOldValues(walk: &mut Walk) -> bool {
+  const f = walk.f
+  const body = walk.scope.body
+  for (var i = 0usize; i < walk.scope.homes.len; i++) {
+    const home = &walk.scope.homes[i]
+    const local = body.localDecls.at(home.local)
+    if (local.isParam || local.initId == NO_INIT || !startsWith(walk.scope.idents.spelling(home.name), "old$")) { continue }
+    const init = body.typed.getInit(local.initId)
+    const to = walk.shapeOf(local.ty)
+    if (init.kind != .Expr || to.bits == 0) { continue }
+    walk.steps = 0
+    for (var k = 0usize; k < f.instructionCount(); k++) {
+      const store = f.instructionRef(k)
+      const args = f.operandsOfInst(store)
+      if (store.removed || args.len != 2 || args[1] != home.address) { continue }
+      if (Type.isVariant(&store.operation, .Store) && !walk.isConverted(init.exprId, args[0], to)) { return false }
+    }
+  }
+  return true
+}
+
+test "lang.verify a clause computes what its operators and operand types say" {
+  const a = testAlloc()
+  var session = expectOk(DeclSession.new(a, true))
+  const idents = expectOk(IdentTable.new(a))
+  const target = CTarget.forId(.X8664UnknownLinuxGnu)
+  const flags = session.types.intType()
+  const wide = session.types.unsignedIntType()
+  const byte = session.types.scalar(.UnsignedChar)
+  // `x - y > y` with a `u32` and a `u8`.
+  var body = makeTestBody(a, 0, 0, flags, flags)
+  const names: [2]TypeId = { wide, byte }
+  for (var i = 0u32; i < 2; i++) {
+    var name = makeExpr(.DeclRef, names[i], Span.empty())
+    name.declId = i
+    name.symIdent = i
+    name.declScopeDepth = 1
+    _ = expectOk(body.typed.addExpr(name))
+  }
+  var minus = makeExpr(.BinaryOp, wide, Span.empty())
+  minus.binaryOp = .Sub
+  minus.lhs = 0
+  minus.rhs = 1
+  var greater = makeExpr(.BinaryOp, flags, Span.empty())
+  greater.binaryOp = .Gt
+  greater.lhs = expectOk(body.typed.addExpr(minus))
+  greater.rhs = 1
+  const clause = expectOk(body.typed.addExpr(greater))
+
+  var f = expectOk(SsaFunction.make(a, "values$contract", 64))
+  f.setResult(Kind.integer(8))
+  const start = expectOk(f.newBlock())
+  f.startBlock(start)
+  const x = expectOk(f.slotOf(4, 4))
+  const y = expectOk(f.slotOf(1, 1))
+  const left = expectOk(f.load(Kind.integer(32), x, 0, 4))
+  const first = expectOk(f.load(Kind.integer(8), y, 0, 1))
+  const right = expectOk(f.cast(.ZExt, first, Kind.integer(32)))
+  const difference = expectOk(f.binary(.Sub, left, right))
+  const second = expectOk(f.load(Kind.integer(8), y, 0, 1))
+  const again = expectOk(f.cast(.ZExt, second, Kind.integer(32)))
+  const flag = expectOk(f.compare(.Ugt, difference, again))
+  const value = expectOk(f.cast(.ZExt, flag, Kind.integer(8)))
+  _ = expectOk(f.ret(value))
+  _ = expectOk(f.finish())
+  const graph = expectOk(SsaGraph.ofReached(a, &f))
+  var sites = Vec<Site>.new(a)
+  for (var i = 0usize; i < f.instructionCount(); i++) {
+    _ = expectOk(sites.push(Site { .block = start, .position = i }))
+  }
+  const homes: [2]Home = {
+    { .local = 0, .name = 0, .ty = wide, .address = x, .isEmpty = false }, { .local = 1, .name = 1, .ty = byte, .address = y, .isEmpty = false }
+  }
+  const scope = Scope {
+    .session = &session, .idents = &idents, .body = &body, .target = &target, .homes = homes[..]
+  }
+  const minusAt = f.valueRef(difference).owner
+  const widenAt = f.valueRef(right).owner
+  const greaterAt = f.valueRef(flag).owner
+  for (var fault = 0; fault < 6; fault++) {
+    match fault {
+      1 => { f.setOperation(minusAt, .Binary { .operation = .Add }) },
+      2 => { f.setOperand(minusAt, 0, right) },
+      3 => { f.setOperation(widenAt, .Cast { .operation = .SExt }) },
+      4 => { f.setOperation(greaterAt, .Compare { .predicate = .Sgt }) },
+      5 => { f.setOperand(greaterAt, 1, left) },
+      _ => {},
+    }
+    var walk = Walk.new(a, &scope, [0]TypedDecl {}[..], &f, &graph, sites.asSlice(), Site { .block = ABSENT, .position = 0 })
+    expectTrue(walk.isTruth(clause, value) == (fault == 0))
+    f.setOperation(minusAt, .Binary { .operation = .Sub })
+    f.setOperand(minusAt, 0, left)
+    f.setOperation(widenAt, .Cast { .operation = .ZExt })
+    f.setOperation(greaterAt, .Compare { .predicate = .Ugt })
+    f.setOperand(greaterAt, 1, again)
+  }
+}

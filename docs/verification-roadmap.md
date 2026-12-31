@@ -1524,6 +1524,53 @@ The search also showed that a parameter wider than 128 bits made the
 [parameter check](proof-certificates.md#checking-where-a-clause-reads-its-parameters)
 refuse the whole file. Such contracts are answered again.
 
+### Checking what a clause computes
+
+The names in a clause were checked, but not what the clause does with
+them. A private compiler build that translates `x + 1` as `x - 1` inside
+clauses proved `ensures { result == x + 1 }` for a function that returns
+`x - 1`. Further builds had one mistake each, only inside clauses or the
+values of `old`. All claims are false in the source, as running the
+functions shows. The previous verifier proved each on all four targets
+in both modes.
+
+| Fault | False claims |
+|---|---|
+| Another operation for `+`, `*`, `&`, `^` and `<<` | 14 |
+| The operands of `-` exchanged | 3 |
+| The other signedness for `/`, `%` and `>>` | 6 |
+| `&&` for <code>&#124;&#124;</code>, `!` left out or `?:` with its arms exchanged | 7 |
+| `<=` for `<` | 3 |
+| Another extension, or a bit-precise result that is not cut | 5 |
+| `-` or `~` left out, or another number for a literal | 7 |
+| Another function or method called | 4 |
+| Arguments exchanged, also structures and references | 6 |
+| An `old` value computed with another operation | 2 |
+
+The [walk through the expression and the
+SSA](proof-certificates.md#checking-what-a-clause-computes) now rejects
+all 57. This includes two structures passed by address that changed
+places, which was a stated limit. One unit test covers the operation, the
+order of the operands, the extension and the signedness.
+
+A mismatch is an error, so the translation of valid clauses was compared
+more widely than before. The programs combine all pairs of 31 integer
+types with 12 forms of clauses, and 1,640 functions pass 40 types of
+parameters in all pairs. Another 3,744 functions have random clauses of
+nested operators, conversions and calls. All outcomes are the same as
+before on each target. The check refused none of 31,939 further random
+functions. The first versions did refuse some, such as `@cast<u3>(65535)`,
+`-5u8` and an `i128` result on Windows. The outcomes of the standard library, also with
+`--check-solver` on Linux, of the compiler's own contracts and of the
+examples of the previous section did not change either, nor did the known
+gaps. In 21,510 generated contracts there was no wrong verdict.
+
+The search also found three valid forms that the earlier checks refused:
+`-2 < x` with a bit-precise `x` wider than 32 bits, a clause that names a
+value without any bytes, and an `ensures` of a function that returns
+`never`, which has no code. They are accepted now. For the last one the
+program must end right behind the call.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
@@ -1533,7 +1580,7 @@ refuse the whole file. Such contracts are answered again.
    source result. Compare what is noted about the arguments of a call
    through an address with their types.
 3. Check typed expressions against source clauses, what a clause
-   computes from the values it reads,
+   computes with floats, elements and `match`,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule
    out aliasing. Track which steps still depend on those assumptions.
