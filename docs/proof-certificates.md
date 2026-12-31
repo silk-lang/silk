@@ -267,6 +267,11 @@ destination, the source bytes or repeated byte, and the count. The
 count determines which bytes change. Reading the result can therefore
 reveal information about the count even when the source is constant.
 The same rule applies to SSA instructions and recognized library calls.
+For an indexed read from a local array, both the contents and the
+choice of element can affect the value. An indexed write adds that
+choice to every local word that may change, including words that may
+later be read through a shared address. A write into the caller's
+result storage also carries the choice of destination.
 Checking the bytes on a particular symbolic execution does not certify
 that this analysis tracked every dependency through every call.
 

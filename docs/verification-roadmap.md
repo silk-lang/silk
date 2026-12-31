@@ -620,6 +620,18 @@ caller is `conditional`. A fill independent of the address still proves.
 The results agree on Linux and Windows x86-64, macOS arm64 and wasm64.
 Revision 26 invalidates earlier cached proofs.
 
+### Checking which array element a method selects
+
+An index can determine a result even when every element is a constant.
+Before revision 27, the interface analysis joined the contents of a
+local array but lost the dependency on its index. It also lost the
+choice of where to store a constant before reading a fixed element.
+The [same regression](../tools/verify/gaps/prove_dyn_call_twice.silk)
+now checks the read through a helper, a write, their caller and a
+control indexed by an ordinary number. Both affected methods changed
+from `proved` to `unknown`. The caller became `conditional` and the
+control still proves. Revision 27 invalidates earlier cached proofs.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
