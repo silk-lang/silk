@@ -1,0 +1,224 @@
+// A bounded queue for slow calls. Workers receive owned bytes and a static
+// dispatch function, never a borrow of a route, a socket or a request.
+import std.rpc { Error }
+import std.rpc.server { Context, Cancel }
+import std.rpc.wire
+import std.http.web as Web
+import std.http.head { Header }
+import std.http.serve_later { SocketSender, SocketFrame, Deferred }
+import std.http.security { Identity }
+import std.http.codec
+import std.collections { Vec, ByteBuf }
+import std.json { JsonDoc }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.sync { Arc, AtomicBool, Ordering, Mutex, Condvar }
+import std.thread { JoinHandle, spawnWith }
+import std.time { Instant }
+
+pub type Dispatch = *fn(AllocRef, &Context, str, &mut ByteBuf) -> Result<bool, Error>
+owned struct Destination { sender: SocketSender, token: u64, active: Arc<AtomicBool> }
+owned struct Job {
+  input: ByteBuf,
+  claims: ByteBuf,
+  principal: str<'static>,
+  deadline: u64,
+  http: Option<Deferred>,
+  socket: Option<Destination>,
+}
+owned struct Queue { items: Vec<Job>, closed: bool }
+owned struct Shared {
+  a: SyncAllocRef,
+  queue: Mutex<Queue>,
+  ready: Condvar,
+  run: Dispatch,
+}
+pub owned struct Executor {
+  shared: Arc<Shared>,
+  workers: Vec<JoinHandle<bool>>,
+  capacity: usize,
+  timeout: u64,
+}
+impl Drop for Executor {
+  fn drop(self: &mut Self) {
+    {
+      var guard = self.shared.get().queue.lock()
+      guard.getMut().closed = true
+    }
+    self.shared.get().ready.notifyAll()
+    while (true) {
+      var worker = match self.workers.pop() { .Some(t) => t, _ => { break }, }
+      _ = worker.join()
+    }
+  }
+}
+
+impl Executor {
+  pub fn new(a: SyncAllocRef, workers: usize, capacity: usize, timeoutMs: u32, run: Dispatch) -> Result<Self, Error> {
+    if (workers == 0 || capacity == 0 || timeoutMs == 0) return .Err(.Contract)
+    var list = match Vec<Job>.withCapacity(a.asAllocRef(), capacity) { .Ok(v) => v, _ => { return .Err(.Memory) }, }
+    var shared: Shared = { a, Mutex<Queue>.new({ list, false }), Condvar.new(), run }
+    var inner = match Arc<Shared>.new(a, shared) { .Ok(s) => s, _ => { return .Err(.Memory) }, }
+    var out: Executor = {
+      inner, Vec<JoinHandle<bool>>.new(a.asAllocRef()), capacity, @cast<u64>(timeoutMs) * 1000000
+    }
+    if let .Err(_) = out.workers.reserve(workers) { return .Err(.Memory) }
+    for (var i = 0usize; i < workers; i++) {
+      var handle = match spawnWith<Arc<Shared>, bool>(a, out.shared.clone(), worker) {
+        .Ok(h) => h, _ => { return .Err(.Busy) },
+      }
+      _ = out.workers.push(handle)
+    }
+    return .Ok(out)
+  }
+  pub fn post<'a>(self: &'a Self, path: str<'a>) -> Web.Route<'a> {
+    return Web.route("POST", path, .Bound(unsafe { Web.action(self, submit) }))
+  }
+  pub fn websocket<'a>(self: &'a Self, path: str<'a>) -> Web.Route<'a> {
+    return Web.route("GET", path, .Sessions(unsafe { Web.session(self, message) }))
+  }
+  fn prepare(self: &Self, name: str<'static>, identity: &Identity, data: str) -> Result<Job, Error> {
+    if (data.len > 1048576) return .Err(.Limit)
+    var a = self.shared.get().a.asAllocRef()
+    var input = match ByteBuf.fromStr(a, data) { .Ok(v) => v, _ => { return .Err(.Memory) }, }
+    var claims = ByteBuf.new(a)
+    if let .Some(doc) = &identity.claims {
+      if let .Err(_) = doc.stringify(doc.root(), &mut claims) { return .Err(.Memory) }
+    }
+    return .Ok({ input, claims, name, Instant.now().ns + self.timeout, .None, .None })
+  }
+  fn enqueue(self: &Self, job: Job) -> bool {
+    {
+      var guard = self.shared.get().queue.lock()
+      var q = guard.getMut()
+      if (q.closed || q.items.len() >= self.capacity) return false
+      if let .Err(_) = q.items.push(job) { return false }
+    }
+    self.shared.get().ready.notifyOne()
+    return true
+  }
+}
+
+unsafe fn submit(ptr: *const void, ctx: &mut Web.Context) -> Web.Reply {
+  var pool = unsafe { &*@cast<*const Executor>(ptr) }
+  if (!ctx.is("application/json")) return .Err(codec.unsupported)
+  var job = match pool.prepare(ctx.principal, &ctx.verified, ctx.request.body()) {
+    .Ok(j) => j, .Err(e) => {
+      if let .Limit = e { return .Err(codec.tooLarge) }
+      return .Err(codec.internal)
+    },
+  }
+  {
+    var guard = pool.shared.get().queue.lock()
+    var q = guard.getMut()
+    if (q.closed || q.items.len() >= pool.capacity) return ctx.empty(503)
+    job.http = match ctx.response.defer() {
+      .Ok(reply) => .Some(reply), _ => { return .Err(codec.internal) },
+    }
+    _ = q.items.push(job)
+  }
+  pool.shared.get().ready.notifyOne()
+  return .Ok(true)
+}
+
+unsafe fn message(ptr: *const void, count: usize, session: &mut Web.Session, socket: &mut Web.Socket, op: Web.Opcode, data: &[u8]) {
+  var pool = unsafe { &*@cast<*const Executor>(ptr) }
+  if (op != Web.Opcode.Text || data.len > 1048576) {
+    _ = socket.close(1008, "expected JSON request")
+    return
+  }
+  if let .Err(_) = schedule(pool, session, socket, data) { _ = socket.close(1008, "invalid or duplicate request") }
+}
+
+fn schedule(pool: &Executor, session: &mut Web.Session, socket: &mut Web.Socket, data: str) -> Result<bool, Error> {
+  var a = session.a.asAllocRef()
+  var d = match JsonDoc.parse(a, data) { .Ok(doc) => doc, _ => { return .Err(.Protocol) }, }
+  var id = wire.string(&d, d.root(), "id")
+  if (!wire.object(&d, d.root()) || id.len == 0 || id.len > 128) return .Err(.Protocol)
+  var i = 0usize
+  while (i < session.pending.len()) {
+    var prev = &session.pending.asSlice()[i]
+    if (!prev.active.get().load(Ordering.Acquire)) {
+      _ = session.pending.swapRemove(i)
+      continue
+    }
+    if (prev.key.asStr() == id) return .Err(.Protocol)
+    i++
+  }
+  if (session.pending.len() >= 32) return .Err(.Busy)
+  var active = match Arc<AtomicBool>.new(session.a, AtomicBool.new(true)) { .Ok(v) => v, _ => { return .Err(.Memory) }, }
+  var key = match ByteBuf.fromStr(a, id) { .Ok(v) => v, _ => { return .Err(.Memory) }, }
+  var tx = match socket.sender() { .Some(v) => v, _ => { return .Err(.Transport) }, }
+  var job = try pool.prepare(session.principal, &session.identity, data)
+  var dest: Destination = { tx, socket.id(), active.clone() }
+  job.socket = .Some(dest)
+  var pending: Web.Pending = { key, active }
+  if let .Err(_) = session.pending.push(pending) { return .Err(.Memory) }
+  if (!pool.enqueue(job)) return .Err(.Busy)
+  return .Ok(true)
+}
+unsafe fn gone(ptr: *const void) -> bool {
+  var j = unsafe { &*@cast<*const Job>(ptr) }
+  if let .Some(reply) = &j.http { return reply.gone() }
+  if let .Some(dest) = &j.socket { return !dest.active.get().load(Ordering.Acquire) }
+  return true
+}
+fn execute(shared: &Shared, job: &Job, out: &mut ByteBuf) -> Result<bool, Error> {
+  var a = shared.a.asAllocRef()
+  var identity = Identity.new()
+  if (!job.claims.isEmpty()) {
+    identity.claims = match JsonDoc.parse(a, job.claims.asStr()) { .Ok(v) => .Some(v), _ => { return .Err(.Protocol) }, }
+  }
+  var ctx = Context.new(job.principal, &identity)
+  ctx.deadline = job.deadline
+  var cancel: Cancel = { unsafe { &*@cast<*const u8>(job) }, gone }
+  ctx.cancel = .Some(cancel)
+  if (ctx.cancelled()) return .Err(.Cancelled)
+  var sent = try shared.run(a, &ctx, job.input.asStr(), out)
+  if (ctx.cancelled()) return .Err(.Cancelled)
+  if (out.len() > 1048576) return .Err(.Limit)
+  return .Ok(sent)
+}
+
+fn finish(shared: &Shared, job: &mut Job) {
+  var out = ByteBuf.new(shared.a.asAllocRef())
+  var result = execute(shared, job, &mut out)
+  if let .Some(reply) = &mut job.http {
+    if (reply.gone()) return
+    match result {
+      .Ok(sent) => {
+        var headers: [1]Header = { { "Content-Type", "application/json" } }
+        if (sent) _ = reply.sendOwned(200, "OK", headers[..], out)
+        else _ = reply.send(204, "No Content", {}, "")
+      },
+      .Err(e) => {
+        if let .Cancelled = e { _ = reply.send(504, "Gateway Timeout", {}, "") }
+        else { _ = reply.send(500, "Internal Server Error", {}, "") }
+      },
+    }
+  } else if let .Some(dest) = &job.socket {
+    if (!dest.active.get().load(Ordering.Acquire)) return
+    if let .Err(_) = result {
+      out.clear()
+      if let .Ok(doc) = JsonDoc.parse(shared.a.asAllocRef(), job.input.asStr()) {
+        _ = wire.put(&mut out, "{\"jsonrpc\":\"2.0\",\"id\":")
+        _ = wire.quote(&mut out, wire.string(&doc, doc.root(), "id"))
+        _ = wire.put(&mut out, ",\"error\":{\"code\":-32001,\"message\":\"Call did not complete\"}}")
+      }
+    }
+    var frame: SocketFrame = { dest.token, out, dest.active.clone() }
+    if (!dest.sender.post(frame)) dest.active.get().store(false, Ordering.Release)
+  }
+}
+fn takeJob(shared: &Shared) -> Option<Job> {
+  var guard = shared.queue.lock()
+  while (guard.get().items.isEmpty() && !guard.get().closed) shared.ready.wait(&mut guard)
+  if (guard.get().items.isEmpty()) return .None
+  return guard.getMut().items.remove(0)
+}
+fn worker(shared: Arc<Shared>) -> bool {
+  while (true) {
+    var job = match takeJob(shared.get()) { .Some(j) => j, _ => { break }, }
+    finish(shared.get(), &mut job)
+  }
+  return true
+}
