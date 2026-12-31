@@ -804,6 +804,17 @@ bytes and the truth of the clauses matched on all 851,968 rows at each
 of `-O0` and `-O2`. This validates examples of the implementation. The
 argument for an individual claim uses the complete domain of that file.
 
+### Checking the success path of fallible calls
+
+A private build tested the payload byte in place of the status byte.
+A function returning `x` on success then appeared to satisfy
+`result == 0` because every other value skipped the postcondition.
+The previous checker accepted three such proofs. The [updated rule](proof-certificates.md#checking-typed-clauses-after-ssa-lowering)
+rejected all three, covering single and paired register results and an
+indirect return. With ordinary lowering, 56 cases across four targets
+preserved their expected answers, including failures, interruptions,
+fallible calls with an interruption path and pattern clauses.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

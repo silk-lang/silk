@@ -112,11 +112,20 @@ order, including within a block. Two exceptions matter.
 * An effect operation can fail or be interrupted. An ordinary
   postcondition can be absent on returns confined to the nonzero arm
   of a test against zero, when the zero arm leads to the marker.
-  Preconditions must still precede all returns.
+  Preconditions must still precede all returns. The condition must
+  compare the first byte of the wrapped call's result with zero.
+  The checker reads backwards from the branch through the comparison
+  and the byte load. For a register result the store at offset zero
+  must write the primary result of that call. Later stores for the
+  same slot may write higher offsets. For an indirect result the call
+  must take that slot as its first argument with the hidden return
+  address attribute. Unrecognized intervening operations prevent this
+  exception to the ordinary return rule.
 
 This relies on the body and template ranges, source locations, the
-compiler's dominator analysis and the convention for effect tags. It
-does not prove that a test examines the right tag, that a pattern
+compiler's dominator analysis and the calling convention. It assumes
+the first byte encodes the effect tag, with zero for success. It does
+not prove that the callee emits the right tag, that a pattern
 matches exactly the intended results, or that marker operands compute
 the original expressions. A path that never reaches a return still
 needs separate termination and safety checks. Loop clauses are outside
