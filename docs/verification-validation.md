@@ -126,7 +126,7 @@ denote optional syntax and a star denotes repetition.
 
 ```text
 file       = function function*
-function   = fn name ( [name : u8 [, name : u8]] ) -> u8
+function   = [const] fn name ( [name : u8 [, name : u8]] ) -> u8
              [requires { predicate }] ensures { predicate } { return expression }
 predicate  = comparison (&& comparison)*
 comparison = atom relation atom
@@ -140,7 +140,9 @@ Use ASCII identifiers beginning with a letter and distinct parameter
 names. Decimal bytes range from 0 to 255 without leading zeros. Whitespace
 is space, tab, CR or LF. The checker consumes the entire file. Comments,
 imports, attributes, calls, loops, casts and extra statements are outside
-this grammar. Silk must also accept the file.
+this grammar. Silk must also accept the file. A `const fn` has the
+same input and result semantics in this fragment. The check covers
+its body, with no calls in the file to evaluate at compile time.
 
 **Why exhaustive evaluation suffices here.** A parameter denotes the
 byte at its declared position. A decimal byte denotes its integer value.

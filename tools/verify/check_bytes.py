@@ -22,7 +22,7 @@ COMPARE = {'==': operator.eq, '!=': operator.ne, '<': operator.lt, '<=': operato
 BITS = {'&': operator.and_, '|': operator.or_, '^': operator.xor}
 # Include every character. In particular, never skip an unfamiliar source token.
 TOKEN = re.compile(r'[a-zA-Z0-9_]+|->|==|!=|<=|>=|&&|[ \t\r\n]+|.', re.ASCII)
-RESERVED = {'fn', 'u8', 'result', 'requires', 'ensures', 'return', 'true', 'false', 'main'}
+RESERVED = {'const', 'fn', 'u8', 'result', 'requires', 'ensures', 'return', 'true', 'false', 'main'}
 
 
 @dataclass(frozen=True)
@@ -103,6 +103,7 @@ class Parser:
     def parse(self):
         functions = {}
         while self.word is not None:
+            self.take('const')
             self.need('fn')
             name = self.name()
             if name in functions:

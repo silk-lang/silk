@@ -949,6 +949,17 @@ return address, a precondition and a split conjunction. A further
 120 integer contracts on each of four targets retained their expected
 outcomes, with 32 proofs and 88 failures per target.
 
+### Preserving calls of parameterless constant functions
+
+An ordinary `const fn` returning `3` with a postcondition of
+`result == 3` was rejected during clause checking. The compiler
+had replaced its call with the answer. During verification the parser
+now leaves that call in the wrapper for the prover. The same function
+with `result == 4` fails on its postcondition. A matrix of five
+contracts on four targets gave the expected 48 proofs and 32 failures
+across plain, checked and two cache-enabled runs. Uses that require a
+compile-time value still use constant evaluation.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

@@ -90,7 +90,10 @@ precede it and each reachable postcondition must follow it, including
 the order within a block. After any hidden return address, the call
 must pass each incoming argument in order, either directly or by
 loading its uniquely initialized slot. This check runs in both modes.
-It assumes well-formed SSA and the calling convention metadata.
+For a parameterless `const fn` the parser preserves the wrapper's
+call of its own function when a runtime call is allowed. Otherwise
+constant evaluation can erase the body that needs verification.
+The check assumes well-formed SSA and the calling convention metadata.
 Indirect dispatch, effects and general aggregate arguments still need
 separate reasoning.
 
