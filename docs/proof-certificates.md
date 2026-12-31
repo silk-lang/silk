@@ -349,6 +349,15 @@ call targets observed in its symbolic execution and that of its
 helpers. It excludes contract expressions. For a plain result, the
 checker also examines the symbolic return registers.
 
+Before an unknown call changes memory, the checker records the actual
+argument terms. These include integer arguments, since a number can
+encode some or all of an address. Only the buffer argument of a
+[direct synchronous system I/O call](verification.md#what-a-proof-takes-for-granted)
+is exempt. Both analyses share the decision about which calls qualify.
+This check covers the terms passed directly to calls the executor
+reaches. It does not traverse memory behind those terms or inspect a
+helper body when the executor uses only its contract.
+
 For writes outside local slots it includes the value stored or the
 fill byte, the dynamic byte count and the condition selecting a possible
 destination. In an exclusive region it includes the variable part of

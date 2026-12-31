@@ -1077,6 +1077,18 @@ a C definition of `read` and a library option, both cache modes agreed
 with fresh checked runs. Only the default target retained the partial
 I/O result. The other two left the implementation unknown.
 
+With `--check-solver`, the executor also compares actual arguments of
+unknown calls independently of the retention summary. In a private
+build omitting the new retention test, the comparison caught the
+original example on all four targets. The checked outcomes matched
+the intact build on all 42 contracts per target. Z3 confirmed six
+differences on Linux in the altered build and agreed on all 201
+questions in the intact build. The comparison cannot see through
+a helper represented only by a contract. On the Linux library at the
+default budget, the added observations confirmed 144 more comparisons
+with the same outcomes. There were 43 proved, 21 partial, 15 conditional
+and 49 unknown.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
