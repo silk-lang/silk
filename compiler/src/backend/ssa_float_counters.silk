@@ -1,0 +1,155 @@
+//! Counts in floating point where a loop converts its counter in every turn.
+//!
+//! A conversion from an integer takes two steps of the processor on x86-64 and depends on the old value of
+//! its register, an addition takes one. As long as every value of the counter is exact in the floating point
+//! type, the sums are too, so the second counter always has the value the conversion would have.
+//!
+//! LLVM does this in `LSRInstance::OptimizeShadowIV` (`LoopStrengthReduce.cpp`), on the same terms: a
+//! constant start, a constant positive step, no overflow, and as many bits in the counter as the mantissa
+//! holds. Here a constant limit lets wider counters in as well.
+import backend.ssa_function { Binary, Cast, Definition, Operation, SsaFunction }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_carried_products { bodyOf }
+import backend.ssa_induction { Counter, find, findDynamic, findRotated, findRotatedDynamic, signExtendBits }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.num { f32ToBits, f64ToBits }
+test import backend.ssa_function { Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+// Floating point values that a loop may carry before one more is likely to end in memory.
+const MOST = 8usize
+
+fn is(counter: &Option<Counter>, value: u64) -> bool {
+  if let .Some(found) = counter { return found.value == value }
+  return false
+}
+
+// How the parameter `value` of `header` counts, if it starts at a constant and never overflows.
+fn counterOf(f: &SsaFunction, graph: &SsaGraph, header: usize, value: u64) -> Option<Counter> {
+  var found = find(f, graph, header)
+  if (!is(&found, value)) { found = findRotated(f, graph, header) }
+  if (!is(&found, value)) { found = findDynamic(f, graph, header) }
+  if (!is(&found, value)) { found = findRotatedDynamic(f, graph, header, true) }
+  if (!is(&found, value)) { return .None }
+  return found
+}
+
+// Whether a float with a mantissa of `mantissa` bits has every value of `counter` exactly, as the conversion
+// `isSigned` reads it.
+fn isExact(f: &SsaFunction, counter: &Counter, isSigned: bool, mantissa: usize) -> bool {
+  if (!f.isBits(counter.initial)) { return false }
+  const bits = f.kindOf(counter.value).bits
+  if (bits > 64 || bits < 8) { return false }
+  const most = 1u64 << @cast<u32>(mantissa)
+  const highest = counter.isSigned ? ~0u64 >> @cast<u32>(65 - bits) : ~0u64 >> @cast<u32>(64 - bits)
+  var last = highest
+  if (f.isBits(counter.limit)) { last = f.constantOf(counter.limit).low & (~0u64 >> @cast<u32>(64 - bits)) }
+  const first = f.constantOf(counter.initial).low & (~0u64 >> @cast<u32>(64 - bits))
+  if (!counter.isSigned) {
+    // The first turn may come before any test, and one more must fit all the same.
+    if (first >= highest || first > most) { return false }
+    return last <= most && (!isSigned || (last <= highest >> 1 && first <= highest >> 1))
+  }
+  const low = @cast<i64>(signExtendBits(first, bits))
+  const high = f.isBits(counter.limit) ? @cast<i64>(signExtendBits(last, bits)) : @cast<i64>(highest)
+  if (low >= @cast<i64>(highest) || (low < 0 && !isSigned)) { return false }
+  return high <= @cast<i64>(most) && low <= @cast<i64>(most) && low >= -@cast<i64>(most)
+}
+
+// The bits of `value`, which a float of `bits` bits has exactly.
+fn floatBits(value: i64, bits: usize) -> u64 {
+  return bits == 32 ? @cast<u64>(f32ToBits(@cast<f32>(value))) : f64ToBits(@cast<f64>(value))
+}
+
+/// Has loops of `f` carry what their counters are in floating point. Answers whether it changed anything; the blocks stay.
+pub fn carry(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  var changed = false
+  if (f.strictFloat) { return .Ok(false) }
+  const count = f.blockCount()
+  for (var b = 0usize; b < count; b++) {
+    if (!graph.reaches(b)) { continue }
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      const inst = f.instruction(id)
+      if (inst.removed || !inst.kind.isFloat() || inst.kind.isVector() || (inst.kind.bits != 32 && inst.kind.bits != 64)) { continue }
+      var isSigned = false
+      if let Operation.Cast { operation } = inst.operation {
+        if (operation == Cast.SIToFP) { isSigned = true } else if (operation != Cast.UIToFP) { continue }
+      } else { continue }
+      const value = f.operandsOf(id)[0]
+      const from = f.value(value)
+      if (from.definition != Definition.Parameter || !from.kind.isInteger() || from.kind.isVector()) { continue }
+      const header = from.owner
+      if let .Some(counter) = counterOf(f, graph, header, value) {
+        // Not where only some turns convert it.
+        if (!graph.dominates(b, counter.latch) || !isExact(f, &counter, isSigned, inst.kind.bits == 32 ? 24usize : 53usize)) { continue }
+        var carried = 0usize
+        const params = f.block(header).parameters.asSlice()
+        for (var p = 0usize; p < params.len; p++) { if (f.kindOf(params[p]).isFloat()) { carried++ } }
+        const inside = try bodyOf(f, graph, header)
+        if (carried >= MOST || inside.isEmpty()) { continue }
+        const bits = f.kindOf(value).bits
+        const start = f.constantOf(counter.initial).low
+        // Both fit what is exact, so the sign says nothing new.
+        const begin = isSigned || counter.isSigned ? @cast<i64>(signExtendBits(start, bits)) : @cast<i64>(start)
+        const first = try f.exactConstant(inst.kind, floatBits(begin, inst.kind.bits), 0)
+        const step = try f.exactConstant(inst.kind, floatBits(@cast<i64>(counter.step), inst.kind.bits), 0)
+        const real = try f.addParameter(header, inst.kind)
+        var operands: [2]u64 = { real, step }
+        const next = try f.insertInstruction(counter.latch, f.block(counter.latch).instructions.len(), Operation.Binary { .operation = Binary.Add }, inst.kind, operands[..], inst.place)
+        _ = try f.appendArgument(counter.entry, f.block(counter.entry).edgeTo(header), first)
+        _ = try f.appendArgument(counter.latch, f.block(counter.latch).edgeTo(header), next)
+        _ = try f.replaceAllUses(inst.result, real)
+        f.remove(id)
+        changed = true
+      }
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_float_counters adds only where every value of the counter is exact" {
+  const a = testAlloc()
+  // 0: 32 bits up to an argument. 1: singles, which have 24 bits. 2: singles up to a constant. 3: 64 bits up to an
+  // argument. 4: read with a sign but counted without. 5: starts anywhere. 6: a call in the loop.
+  for (var variant = 0usize; variant < 7; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const whole = Kind.integer(variant == 3 ? 64 : 32)
+    const real = Kind.floating(variant == 1 || variant == 2 ? 32 : 64)
+    const given = expectOk(f.argument(whole))
+    const from = expectOk(f.argument(whole))
+    f.setResult(real)
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, whole))
+    const sum = expectOk(f.addParameter(1, real))
+    f.startBlock(0)
+    var first: [2]u64 = { variant == 5 ? from : expectOk(f.constant(whole, 3)), expectOk(f.constant(real, 0)) }
+    _ = expectOk(f.jumpWith(1, first[..]))
+    f.startBlock(1)
+    const nothing: &[u64] = {}
+    if (variant == 6) { _ = expectOk(f.call("other", nothing, Kind.unit())) }
+    const turned = expectOk(f.cast(variant == 4 ? Cast.SIToFP : Cast.UIToFP, i, real))
+    const more = expectOk(f.binary(Binary.Add, sum, turned))
+    const one = expectOk(f.constant(whole, 1))
+    const page = expectOk(f.constant(whole, 4096))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const goes = expectOk(f.compare(Predicate.Ult, next, variant == 2 ? page : given))
+    var again: [2]u64 = { next, more }
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, nothing))
+    f.startBlock(2)
+    _ = expectOk(f.ret(more))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const wanted = variant == 0 || variant == 2
+    const did = expectOk(carry(&mut f, &graph))
+    expectTrue(did == wanted)
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(f.instructionRef(f.producerOf(turned)).removed == wanted)
+    if (!wanted) { continue }
+    const start = f.block(0).edges.at(0).arguments.asSlice()[2]
+    expectTrue(f.constantOf(start).low == floatBits(3, real.bits))
+  }
+}
