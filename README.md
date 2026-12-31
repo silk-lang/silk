@@ -272,7 +272,7 @@ Node.js with `--target wasm32-unknown-unknown`, and refuses the `--target` of an
 say, and once more for processors with AVX2 and the rest of that level, from LLVM. It picks one when it starts, before
 `main`. Names after a comma are `--cfg` flags of the second version, so `--also=x86-64-v3,wide` compiles that one with
 `--cfg wide`. A build script sets it as `also` of the target. The program is about twice as large, takes about twice as long
-to compile, and cannot have constructors. Other targets and `-O0` ignore the option, and without Clang the build leaves
+to compile, and cannot have constructors. `--also=none` after it turns it off. Other targets and `-O0` ignore the option, and without Clang the build leaves
 the second version out and says so.
 
 ### Build cache
