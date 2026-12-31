@@ -1,0 +1,271 @@
+//! Keeps the address of a table in a value while a loop reads elements of it in several places.
+//!
+//! An access of x86-64 adds a register, a scaled index and an offset, but the address of a variable is relative
+//! to the instruction, so that each access by index needs one more instruction to have it in a register. The
+//! address is made ahead of the loop instead, once for all offsets into the variable, which then go into the
+//! accesses (LLVM: MachineLICM and the global base of X86ISelDAGToDAG `matchWrapper`).
+import backend.ssa_carried_products { bodyOf }
+import backend.ssa_function { ConstantForm, Definition, Operation, SsaFunction, holdsIndex }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_loop_util { preheaderOf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+// How many accesses make a register worth its while: what it displaces costs about two.
+const LEAST: usize = 3
+
+// The same for accesses in one block outside of such loops.
+const LEAST_IN_BLOCK: usize = 4
+
+// How many tables loops within each other hold.
+const MOST: usize = 4
+
+const FAR: u64 = 0x10000000
+
+struct Table {
+  symbol: usize,
+  // The constant that one of the accesses has.
+  value: u64,
+  count: usize,
+}
+
+// The variable whose address instruction `id` indexes, or none.
+fn tableOf(f: &SsaFunction, id: usize) -> Option<usize> {
+  if let Operation.Index { .. } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)[0]
+    if (f.isConstant(f.operandsOf(id)[1]) || f.value(from).definition != Definition.Const) { return .None }
+    const c = f.constantOf(from)
+    if (c.form == ConstantForm.Symbol && c.low < FAR) { return .Some(c.symbol) }
+  }
+  return .None
+}
+
+fn isLoopHeader(graph: &SsaGraph, block: usize) -> bool {
+  const from = graph.predecessorsOf(block)
+  for (var i: usize = 0; i < from.len; i++) { if (graph.reaches(from[i]) && graph.dominates(block, from[i])) { return true } }
+  return false
+}
+
+// How far past the address operand instruction `id` accesses memory, if value `address` is only that.
+fn offsetAt(f: &SsaFunction, id: usize, address: u64) -> Option<u64> {
+  const operands = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Load { offset, .. } => { return operands[0] == address && offset < FAR ? Option<u64>.Some(offset) : .None },
+    Operation.Store { offset, .. } => {
+      for (var k: usize = 0; k < operands.len; k++) {
+        if ((operands[k] == address) != (k == 1)) { return .None }
+      }
+      return offset < FAR ? Option<u64>.Some(offset) : .None
+    },
+    _ => { return .None },
+  }
+}
+
+// Has the one that reads the address instruction `at` of `block` makes add `low`. False if that is something else.
+fn passOn(f: &mut SsaFunction, block: usize, at: usize, low: u64, uses: &[usize]) -> bool {
+  const address = f.instructionRef(f.block(block).instructions.asSlice()[at]).result
+  if (@cast<usize>(address) >= uses.len || uses[@cast<usize>(address)] != 1) { return false }
+  const count = f.block(block).instructions.len()
+  for (var i = at + 1; i < count; i++) {
+    const id = f.block(block).instructions.asSlice()[i]
+    if let .Some(offset) = offsetAt(f, id, address) {
+      const operation = match f.instructionRef(id).operation {
+        Operation.Load { alignment, isVolatile, .. } => Operation.Load { .offset = offset + low, .alignment = alignment, .isVolatile = isVolatile },
+        Operation.Store { alignment, isVolatile, .. } => Operation.Store { .offset = offset + low, .alignment = alignment, .isVolatile = isVolatile },
+        _ => { return false },
+      }
+      f.setOperation(id, operation)
+      return true
+    }
+  }
+  return false
+}
+
+// Has the accesses in `body` to the variable `symbol` start from `held`, its address.
+fn replaceIn(f: &mut SsaFunction, body: &[usize], symbol: usize, held: u64, uses: &[usize]) -> Result<bool, AllocError> {
+  for (var b: usize = 0; b < body.len; b++) {
+    for (var i: usize = 0; i < f.block(body[b]).instructions.len(); i++) {
+      const id = f.block(body[b]).instructions.asSlice()[i]
+      const found = tableOf(f, id)
+      if let .Some(own) = found {
+        if (own != symbol) { continue }
+        const from = f.operandsOf(id)[0]
+        const low = f.constantOf(from).low
+        if (low == 0 || passOn(f, body[b], i, low, uses)) {
+          f.setOperand(id, 0, held)
+          f.setOperation(id, Operation.Index { .extent = 0 })
+          continue
+        }
+        const kind = f.kindOf(from)
+        const one: [1]u64 = { held }
+        const place = f.block(body[b]).startPlace
+        const made = try f.insertInstruction(body[b], i, Operation.Offset { .offset = low }, kind, one[..], place)
+        f.setOperand(id, 0, made)
+        i++
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+// Notes the table that instruction `id` indexes, if it does.
+fn count(f: &SsaFunction, tables: &mut Vec<Table>, id: usize) -> Result<bool, AllocError> {
+  if let .Some(symbol) = tableOf(f, id) {
+    var t: usize = 0
+    while (t < tables.len() && tables.at(t).symbol != symbol) { t++ }
+    if (t == tables.len()) { try tables.push(Table { .symbol = symbol, .value = f.operandsOf(id)[0], .count = 0 }) }
+    tables.asMutSlice()[t].count++
+    return .Ok(true)
+  }
+  return .Ok(false)
+}
+
+// Makes the address of `table` at `position` of `block`, for the accesses in `body`.
+fn holdFrom(f: &mut SsaFunction, block: usize, position: usize, table: &Table, body: &[usize], uses: &[usize]) -> Result<bool, AllocError> {
+  const kind = f.kindOf(table.value)
+  const low = f.constantOf(table.value).low
+  const one: [1]u64 = { table.value }
+  const place = f.block(body[0]).startPlace
+  const made = try f.insertInstruction(block, position, Operation.Offset { .offset = 0 - low }, kind, one[..], place)
+  return replaceIn(f, body, table.symbol, made, uses)
+}
+
+fn isCall(f: &SsaFunction, id: usize) -> bool {
+  match f.instructionRef(id).operation {
+    Operation.Call { .. } | Operation.CallIndirect { .. } | Operation.InlineAsm { .. } => { return true },
+    _ => { return false },
+  }
+}
+
+// `hold` for the accesses in `block` alone, if it has no calls.
+fn holdInBlock(f: &mut SsaFunction, block: usize, uses: &[usize]) -> Result<bool, AllocError> {
+  var tables = Vec<Table>.new(f.allocator())
+  var first = ~0usize
+  const ids = f.block(block).instructions.asSlice()
+  for (var i: usize = 0; i < ids.len; i++) {
+    if (isCall(f, ids[i])) { return .Ok(false) }
+    if (try count(f, &mut tables, ids[i]) && first == ~0usize) { first = i }
+  }
+  var changed = false
+  const body: [1]usize = { block }
+  for (var t: usize = 0; t < tables.len(); t++) {
+    if (tables.at(t).count < LEAST_IN_BLOCK) { continue }
+    _ = try holdFrom(f, block, first, tables.at(t), body[..], uses)
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+/// Makes the addresses of tables that are indexed in several places of loops ahead of these,
+/// and those of several places in one block at the first. Answers whether anything changed, blocks included.
+pub fn hold(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (!f.mayHold(holdsIndex) || f.addressBits != 64) { return .Ok(false) }
+  var isAny = false
+  for (var b: usize = 0; !isAny && b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var i: usize = 0; !isAny && i < ids.len; i++) { if let .Some(_) = tableOf(f, ids[i]) { isAny = true } }
+  }
+  if (!isAny) { return .Ok(false) }
+  const a = f.allocator()
+  const uses = try f.useCounts()
+  const order = graph.reversePostorder()
+  var taken = try Vec<usize>.zeroed(a, f.blockCount())
+  var changed = false
+  for (var at: usize = 0; at < order.len; at++) {
+    const header = order[at]
+    if (!isLoopHeader(graph, header) || *taken.at(header) >= MOST) { continue }
+    const body = try bodyOf(f, graph, header)
+    var tables = Vec<Table>.new(a)
+    for (var b: usize = 0; b < body.len(); b++) {
+      const ids = f.block(*body.at(b)).instructions.asSlice()
+      for (var i: usize = 0; i < ids.len; i++) { _ = try count(f, &mut tables, ids[i]) }
+    }
+    var ahead = ~0usize
+    var held = *taken.at(header)
+    while (held < MOST) {
+      var best: usize = 0
+      for (var t: usize = 1; t < tables.len(); t++) { if (tables.at(t).count > tables.at(best).count) { best = t } }
+      if (tables.isEmpty() || tables.at(best).count < LEAST) { break }
+      const table = *tables.at(best)
+      tables.asMutSlice()[best].count = 0
+      if (ahead == ~0usize) {
+        var inLoop = try Vec<bool>.zeroed(a, f.blockCount())
+        for (var b: usize = 0; b < body.len(); b++) { inLoop.asMutSlice()[*body.at(b)] = true }
+        ahead = try preheaderOf(f, graph, inLoop.asSlice(), header)
+      }
+      const end = f.block(ahead).instructions.len()
+      _ = try holdFrom(f, ahead, end, &table, body.asSlice(), uses.asSlice())
+      held++
+      changed = true
+    }
+    for (var b: usize = 0; b < body.len(); b++) { taken.asMutSlice()[*body.at(b)] = held }
+  }
+  for (var at: usize = 0; at < order.len; at++) { if (try holdInBlock(f, order[at], uses.asSlice())) { changed = true } }
+  return .Ok(changed)
+}
+
+test "ssa_held_tables makes the address of a table once for the loop that reads it" {
+  const a = testAlloc()
+  // 0: three reads in each turn. 1: one. 2: four in a row without a loop. 3: two.
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "sum", 64))
+    const word = Kind.integer(64)
+    f.setResult(word)
+    const n = expectOk(f.argument(word))
+    const isLoop = variant < 2
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    f.startBlock(0)
+    const start: [1]u64 = { n }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    var sum = i
+    const reads = variant == 0 ? 3usize : variant == 1 ? 1usize : variant == 2 ? 4usize : 2usize
+    const table = expectOk(f.symbolAddress("table", 64, false))
+    const further = expectOk(f.symbolAddress("table", 2112, false))
+    for (var k = 0usize; k < reads; k++) {
+      const place = expectOk(f.indexed(k == 1 ? further : table, sum))
+      const read = expectOk(f.load(word, place, 8, 8))
+      // The address of the last one is a number as well.
+      sum = expectOk(f.binary(Binary.Xor, sum, read))
+      if (k + 1 == reads) {
+        const one = expectOk(f.indexed(further, sum))
+        _ = expectOk(f.store(one, one, 0, 8))
+      }
+    }
+    const zero = expectOk(f.integer(64, 0))
+    const more = expectOk(f.compare(Predicate.Ne, isLoop ? sum : zero, zero))
+    const again: [1]u64 = { sum }
+    if (isLoop) { _ = expectOk(f.branchWith(more, 1, again[..], 2, again[..0])) } else { _ = expectOk(f.jump(2)) }
+    f.startBlock(2)
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    // The address that is stored counts as well.
+    const isTaken = reads + 1 >= (isLoop ? LEAST : LEAST_IN_BLOCK)
+    expectTrue(expectOk(hold(&mut f, &graph)) == isTaken)
+    f.sweep()
+    expectNone(expectOk(verify.check(a, &f)))
+    var left = 0usize
+    var made = 0usize
+    var offsets = 0u64
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const ids = f.block(b).instructions.asSlice()
+      for (var k = 0usize; k < ids.len; k++) {
+        if let .Some(_symbol) = tableOf(&f, ids[k]) { left++ }
+        match f.instructionRef(ids[k]).operation {
+          Operation.Offset { .. } => { made++ },
+          Operation.Load { offset, .. } => { offsets += offset },
+          _ => {},
+        }
+      }
+    }
+    expectEqual(left, isTaken ? 0usize : reads + 1)
+    // One for the table, and one for the address that is stored.
+    expectEqual(made, isTaken ? 2usize : 0usize)
+    if (isTaken) { expectEqual(offsets, @cast<u64>(reads) * 72 + 2048) }
+  }
+}
