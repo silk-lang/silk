@@ -9,6 +9,8 @@ root. These examples use `build/release/silk`.
 
 ## Examples
 
+[HTTP servers and shared contracts](http/README.md) covers routing, static files, WebSockets, schemas, a typed client, OpenAPI, streaming, workers and TLS.
+
 ### 1. [`hello/main.silk`](hello/main.silk)
 Single-file starter program:
 - `fn` declarations, `var` and `const` with type inference, modern scalars (`i32`, `i64`, `usize`)

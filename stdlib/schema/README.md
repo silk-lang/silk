@@ -3,6 +3,8 @@
 Use `Schema.Struct<T>` to give a Silk struct wire names and validation rules. Each
 key names a field of `T`. Leave out fields that need no special handling.
 
+See [HTTP servers and shared contracts](../../examples/http/README.md) for request decoding and response validation. To generate JSON Schema from a record, import `std.schema.json_schema` and call `exportSchema(allocator, schema)`. The returned byte buffer owns the document. Byte lengths and custom checks remain runtime constraints.
+
 ## Decode and validate JSON
 
 Suppose your service reads `{"service":"gateway","port":8443,"enabled":true}`.

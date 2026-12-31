@@ -1,0 +1,235 @@
+// Incremental request and response bodies. One pull per write opportunity. Callbacks
+// must not block or retain slices passed to them. State is per exchange.
+import std.http.multipart_stream { Stream }
+import std.http.head { Head, Header, HttpError }
+import std.http.fields { checkHeaders }
+import std.collections { ByteBuf, Vec }
+import std.http.serve_later { Mail, Deferred, Later, Answer }
+import std.mem.ops { replace }
+import std.mem.allocator { AllocRef }
+import std.text
+import std.text.utf8
+
+pub type Pull = *fn(&mut State, &mut ByteBuf) -> Result<bool, HttpError>
+pub type Consume = *fn(&mut State, &[u8], bool) -> Result<bool, HttpError>
+pub type Select = *fn(&Head, AllocRef) -> Option<Upload>
+pub type Finish = *fn(&mut State, bool)
+
+pub owned struct State {
+  pub alloc: AllocRef,
+  pub authorized: Option<str<'static>>,
+  pub data: ByteBuf,
+  pub index: u64,
+  pub count: usize,
+  pub finish: Option<Finish>,
+  done: bool,
+}
+impl State {
+  pub fn new(a: AllocRef) -> Self {
+    var s: State = { a, .None, ByteBuf.new(a), 0, 0, .None, false }
+    return s
+  }
+}
+impl Drop for State {
+  fn drop(self: &mut Self) {
+    if let .Some(f) = self.finish { f(self, self.done) }
+  }
+}
+
+pub owned struct Upload {
+  pub state: State,
+  pub consume: Consume,
+  decoder: Vec<Stream>,
+  pub limit: usize,
+}
+impl Upload {
+  pub fn new(a: AllocRef, consume: Consume) -> Self {
+    var u: Upload = { State.new(a), consume, Vec<Stream>.new(a), ~0usize }
+    return u
+  }
+  fn ignore(state: &mut State, data: &[u8], last: bool) -> Result<bool, HttpError> { return .Ok(true) }
+  pub fn form(a: AllocRef, decoder: Stream) -> Result<Self, HttpError> {
+    var upload = Upload.new(a, Self.ignore)
+    if let .Err(_) = upload.decoder.push(decoder) { return .Err(.OutOfMemory) }
+    return .Ok(upload)
+  }
+  pub fn feed(self: &mut Self, data: &[u8], last: bool) -> Result<bool, HttpError> {
+    if (self.state.done) return .Err(.InvalidFraming)
+    if (self.state.count > self.limit || data.len > self.limit - self.state.count) return .Err(.BodyTooLarge)
+    var size = self.state.count + data.len
+    if (self.decoder.len() != 0) try self.decoder.asMutSlice()[0].feed(&mut self.state.data, data, last)
+    else if (!(try self.consume(&mut self.state, data, last))) return .Err(.InvalidFraming)
+    self.state.count = size
+    self.state.done = last
+    return .Ok(true)
+  }
+}
+
+/// One wake permit per poll. Move it to an external event source. A dropped
+/// permit cancels the transfer. A late wake observes the abandoned Later.
+pub owned struct Wake { signal: Deferred }
+unsafe impl Send for Wake {}
+impl Wake {
+  pub fn gone(self: &Self) -> bool { return self.signal.gone() }
+  pub fn wake(self: Self) -> bool {
+    var signal = self.signal
+    if (signal.gone()) return false
+    return Type.isVariant(signal.sendStatic(204, "", {}, ""), .Ok)
+  }
+}
+pub struct Wait<'a> { mail: &'a mut Mail, token: u64, id: u32, signals: &'a mut Vec<Later> }
+impl<'a> Wait<'a> {
+  pub fn park(self: &mut Self) -> Result<Wake, HttpError> {
+    if (self.signals.len() != 0) return .Err(.InvalidFraming)
+    var w: Wake = { try self.mail.defer(self.token, self.id, self.signals) }
+    return .Ok(w)
+  }
+}
+pub enum Progress { Piece, Pending, End }
+pub type Poll = *fn(&mut State, &mut ByteBuf, &mut Wait) -> Result<Progress, HttpError>
+fn empty(s: &mut State, b: &mut ByteBuf) -> Result<bool, HttpError> { return .Ok(false) }
+
+pub enum Format { Bytes, Ndjson, Events }
+pub owned struct Producer {
+  pub state: State,
+  pub pull: Pull,
+  pub format: Format,
+  pub maxChunk: usize,
+  buffer: ByteBuf,
+  head: ByteBuf,
+  started: bool,
+  headOnly: bool,
+  pub maxTotal: usize,
+  wireBytes: usize,
+  a: AllocRef,
+  poll: Option<Poll>,
+  signals: Vec<Later>,
+  cancelled: bool,
+}
+
+fn put(out: &mut ByteBuf, data: str) -> Result<bool, HttpError> {
+  if let .Err(_) = out.pushStr(data) { return .Err(.OutOfMemory) }
+  return .Ok(true)
+}
+
+impl Producer {
+  pub fn new(a: AllocRef, format: Format, pull: Pull) -> Self {
+    var p: Producer = {
+      State.new(a), pull, format, 65536, ByteBuf.new(a), ByteBuf.new(a), false, false, ~0usize, 0, a, .None, Vec<Later>.new(a), false
+    }
+    return p
+  }
+
+  pub fn asynchronous(a: AllocRef, format: Format, poll: Poll) -> Self {
+    var p = Producer.new(a, format, empty)
+    p.poll = .Some(poll)
+    return p
+  }
+
+  pub fn parked(self: &Self) -> bool { return self.signals.len() != 0 }
+  pub fn resume(self: &mut Self, answer: Answer) {
+    if (!self.parked()) return
+    self.cancelled = answer.status != 204
+    self.signals.clear()
+  }
+  pub fn contentType(self: &Self) -> str<'static> {
+    return match self.format {
+      .Bytes => "application/octet-stream", .Ndjson => "application/x-ndjson", .Events => "text/event-stream",
+    }
+  }
+  pub fn prepare(self: &mut Self, fields: &[Header]) -> Result<bool, HttpError> {
+    if (self.started) return .Err(.InvalidFraming)
+    try checkHeaders(fields)
+    self.head.clear()
+    var mime = self.contentType()
+    var out = &mut self.head
+    try put(out, "Content-Type: ")
+    try put(out, mime)
+    try put(out, "\r\n")
+    for (var i = 0usize; i < fields.len; i++) {
+      if (text.eqIgnoreAsciiCase(fields[i].name, "Content-Type")) return .Err(.InvalidHeader)
+      try put(out, fields[i].name)
+      try put(out, ": ")
+      try put(out, fields[i].value)
+      try put(out, "\r\n")
+    }
+    return .Ok(true)
+  }
+
+  pub fn headers(self: &Self) -> str { return self.head.asStr() }
+  pub fn suppress(self: &mut Self) { self.state.done = true }
+  pub fn configure(self: &mut Self, date: str, keep: bool, headOnly: bool) -> Result<bool, HttpError> {
+    self.headOnly = headOnly
+    try put(&mut self.head, date)
+    if (!keep) try put(&mut self.head, "Connection: close\r\n")
+    return put(&mut self.head, "\r\n")
+  }
+
+  /// A single piece of representation data, independent of HTTP framing.
+  pub fn next(self: &mut Self, out: &mut ByteBuf, mail: &mut Mail, token: u64, id: u32) -> Result<Progress, HttpError> {
+    if (self.cancelled || self.parked()) return .Err(.InvalidFraming)
+    self.buffer.clear()
+    var progress = Progress.End
+    if let .Some(poll) = self.poll {
+      var wait: Wait = { mail, token, id, &mut self.signals }
+      progress = try poll(&mut self.state, &mut self.buffer, &mut wait)
+    } else if (try self.pull(&mut self.state, &mut self.buffer)) progress = .Piece
+    if ((progress == Progress.Pending) != self.parked()) return .Err(.InvalidFraming)
+    if (progress != Progress.Piece) {
+      if (self.buffer.len() != 0) return .Err(.InvalidFraming)
+      self.state.done = progress == Progress.End
+      return .Ok(progress)
+    }
+    var line = self.buffer.asStr()
+    if (line.len > self.maxChunk || line.len > 16777216) return .Err(.BodyTooLarge)
+    if (self.format != Format.Bytes) {
+      if (!utf8.isValid(line)) return .Err(.InvalidFraming)
+      if let .Some(_) = text.findByte(line, '\r', 0) { return .Err(.InvalidFraming) }
+      if let .Some(_) = text.findByte(line, '\n', 0) { return .Err(.InvalidFraming) }
+    }
+    if (self.format == Format.Bytes && line.len == 0) return .Err(.InvalidFraming)
+    if (self.format == Format.Events) try put(out, "data: ")
+    try put(out, line)
+    if (self.format != Format.Bytes) try put(out, self.format == Format.Events ? "\n\n" : "\n")
+    if (out.len() > self.maxTotal - self.wireBytes) return .Err(.BodyTooLarge)
+    self.wireBytes += out.len()
+    self.state.count += line.len
+    return .Ok(.Piece)
+  }
+
+  pub fn step(self: &mut Self, out: &mut ByteBuf, mail: &mut Mail, token: u64) -> Result<bool, HttpError> {
+    if (!self.started) {
+      self.started = true
+      try put(out, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n")
+      try put(out, self.head.asStr())
+      if (self.headOnly) self.suppress()
+      return .Ok(!self.headOnly)
+    }
+    self.head.clear()
+    var frame = replace(&mut self.head, ByteBuf.new(self.a))
+    match try self.next(&mut frame, mail, token, 0) {
+      .End => {
+        try put(out, "0\r\n\r\n")
+        return .Ok(false)
+      },
+      .Pending => {
+        self.head = frame
+        return .Ok(true)
+      },
+      .Piece => {},
+    }
+    var n = frame.len()
+    var digits: [8]u8 = {}
+    var k = 8usize
+    while (n > 0) {
+      k--
+      digits[k] = "0123456789abcdef"[n % 16]
+      n = n / 16
+    }
+    try put(out, digits[k..])
+    try put(out, "\r\n")
+    try put(out, frame.asStr())
+    self.head = frame
+    return put(out, "\r\n")
+  }
+}
