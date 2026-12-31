@@ -336,8 +336,45 @@ matches on or tests. The check does not see which of these reads it
 belongs to.
 
 The check shares the type table, the layout routines and the record flags
-for slices, closures and interfaces with the lowering. The markers that
-describe the arguments of a call through an address are not compared.
+for slices, closures and interfaces with the lowering.
+
+### Checking the markers inside a body
+
+The lowering also leaves markers at reads, calls, indexes and casts. Some
+state a fact that a proof takes for granted, such as the width of a number
+that was just read. Others ask for something, such as an index that is in
+bounds. If one of these is missing, nothing is asked. So a wrong marker
+and a missing one can both prove a false contract.
+
+In a verify build the lowering records which instructions each typed
+expression became, and the value or the address that it has. It does the
+same for calls, initializers, variables without a value and the functions
+of effects. [`sites.silk`](../compiler/src/lang/verify/sites.silk)
+compares the markers with these records before anything is proved. The
+innermost record around a marker says what it belongs to.
+
+| Marker | Must hold |
+| --- | --- |
+| `unsigned`, `signed`, `points`, `raw`, and the flag for a `bool` | The expression with this value, the result type of the call, or the object it was read from has this width and sign, a reference to at least as many bytes, a raw pointer or a `bool` |
+| `bounds`, `range`, `unsized` | Each index and each range, except into a raw pointer, has one. The index and the bounds are the values of their expressions. The length comes from the array type or from the same slice, and so do the address and the size of an element |
+| `made`, `slice` | Each slice that is written as a pointer and a length, and each read of the pointer in one, has it, with both words and the size of an element |
+| `unset` | Each array in a variable without a value has one for all of its bytes, if some bytes are no value of its elements |
+| `recast`, `callable` | Each cast of a reference to another type, each `@bitcast` to a struct that not all bytes are a value of, and each closure made of a function pointer has one with its value |
+| `passes` | The parameters of the called type, each in its place and with the facts of its type, and the value that the call passes. The object or the captures come first |
+| `plain` | The result type of the next call holds no address |
+| `gone` | The expression has the type `never`, and nothing follows in the block |
+| `tag` | The tag was read from the enum that the `match` or the test is about |
+| `forward` | The function starts a lazy call of an `effect fn`. Each such function has it |
+| `self` in a method | The first thing in the slot of `self` |
+
+A missing marker of the first kind, a missing `passes`, `plain`, `gone` or
+`tag` only loses proofs, so it is not reported. A marker at a value that
+no record knows is accepted. That happens in functions that the compiler
+makes for combinators of effects.
+
+The records come from the lowering too. If the record of an expression is
+missing, nothing notices. Whether the instructions compute what the
+expression says is not compared here.
 
 ### Checking loop clauses
 

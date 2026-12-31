@@ -458,6 +458,7 @@ This part is for people who change the verifier. The compiler has contracts in i
 | `clauses.silk`, `homes.silk`, `values.silk` | Whether the SSA of a contract holds each clause of the source, reads the parameters it names and computes what it says |
 | `loops.silk` | Whether the SSA of a body holds the clauses of its loops |
 | `types.silk` | Whether what a marker says about a value follows from its declared type |
+| `sites.silk` | Whether the markers inside a body fit the typed expressions they stand at, and none is missing |
 | `run.silk`, `audit.silk`, `report.silk` | The command, its scope, the messages and the exit status |
 | `load.silk`, `unit.silk` | Finding and lowering the functions that proofs need |
 | `names.silk`, `foreign.silk` | Symbols that a module names itself, and what C sources and linked files define |

@@ -1726,14 +1726,34 @@ passes on was compared in halves with the original, and these are not
 written alike. If they differ, all 16 bytes are compared at once. An exact
 width above 64 bits, such as `u100`, stays `unknown` there.
 
+### Markers inside a body
+
+Only the markers of clauses, parameters, results and tags were compared
+with the source. A proof trusted all others: the width of a number that is
+read, the bounds of an index, what a call through an address passes. With
+one line changed in the lowering, a contract that is false or reads out of
+bounds was proved in 36 of 57 trials. For example, `result < 16` held for
+a `u5` once its marker said four bits, and `&s[i]` was in bounds once its
+marker was gone.
+
+The lowering now records which instructions an expression became, and
+[each marker is compared](proof-certificates.md#checking-the-markers-inside-a-body)
+with the type and the operands of its expression. All of these trials are
+rejected, on every target and with `--check-solver`.
+
+The comparison of a value with its type refused two correct types: a
+struct whose only field is an array of nine addresses, and one that keeps
+a value that holds addresses as bytes, such as a `Mutex` of two `Vec`s.
+Both are accepted now.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Establish how each returned word and byte corresponds to the declared
-   source result. Compare what is noted about the arguments of a call
-   through an address with their types.
+   source result. Compare the markers in functions that the compiler
+   makes for combinators of effects.
 3. Check typed expressions against source clauses, what a clause
    computes with floats, elements and `match`,
    pattern and effect guards, paths that end early,
