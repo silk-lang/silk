@@ -127,7 +127,9 @@ equivalence for each contract. See `translation/clean-replay.log`
 and the marked queries under `translation/integers/`.
 
 For each proposed proof in these examples Z3 must also refute the
-[combined question about its obligations](proof-certificates.md#checking-every-recorded-obligation-of-a-proposed-proof).
+[combined question about its obligations](proof-certificates.md#checking-every-recorded-obligation-of-a-proposed-proof)
+and confirm that the entry and return predicates can both hold under
+the recorded facts.
 
 The weekly run also builds three controlled variants in private source trees.
 

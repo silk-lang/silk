@@ -353,6 +353,17 @@ with `--filter std.text.scan.` and `--filter std.simd.bytes.` confirmed
 all 74 and 64 obligations respectively. All 17 selected contracts and
 one dependency proved with no checks left open.
 
+### Consistency of final assumptions
+
+Checking the [entry and return model](proof-certificates.md#checking-that-a-proposed-proof-has-a-possible-execution)
+after `6fe30e4b4` confirmed all 121 proposed models before dependencies
+and other evidence were taken into account. The library verdicts at
+4,000,000 units were unchanged. As a control, a private build added a
+contradictory fact after checking entry. For a byte function returning
+its input, this let the ordinary run prove `result == 0`. Both paths
+were unconditional. The checked build withheld the proof, and Z3
+confirmed that the final facts have no model.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

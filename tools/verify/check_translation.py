@@ -183,6 +183,16 @@ def comparison_checks(folder, names, expected, kind='integer'):
             raise ValueError(f'{name}: expected one independently confirmed {expected} {kind} comparison')
 
 
+def proof_checks(folder, answers):
+    proposed = [n for n in answers if answers[n] == 'proved']
+    comparison_checks(folder, proposed, 'unsat', 'obligation')
+    for name in proposed:
+        script = (folder / f'translation.{name}.smt2').read_text()
+        queries = [q for q in questions_of({name: script}) if q[2].startswith('; reachability\n')]
+        if len(queries) != 1 or queries[0][3] != 'sat' or ask((queries[0][2], 5000))[0] != 'sat':
+            raise ValueError(f'{name}: expected one independently confirmed reachability model')
+
+
 def replay(compiler, source, stage, answers, table, wrong):
     log = source.parent / f'{stage}-replay.log'
     flags = ['-O0', '-j', '1', '--check-solver', '--budget', '8000000']
@@ -192,7 +202,7 @@ def replay(compiler, source, stage, answers, table, wrong):
     if stage == 'clean':
         comparison_checks(source.parent / 'integers', answers, 'unsat')
         comparison_checks(source.parent / 'integers', answers, 'unsat', 'branch')
-        comparison_checks(source.parent / 'integers', [n for n in answers if answers[n] == 'proved'], 'unsat', 'obligation')
+        proof_checks(source.parent / 'integers', answers)
     text = log.read_text()
     count = re.search(r'^([1-9]\d*) original solver refutations checked, 0 incomplete, (\d+) disagreements$', text, re.M)
     rejected = re.findall(r'error: `translation\.(\w+)` has a solver disagreement', text)
@@ -233,7 +243,7 @@ def check_arrays(silk, folder):
         raise ValueError(f'array translation differs: {failures}, {changes}, {wrong}, see {log}')
     comparison_checks(scripts, answers, 'unsat')
     comparison_checks(scripts, answers, 'unsat', 'branch')
-    comparison_checks(scripts, [n for n in answers if answers[n] == 'proved'], 'unsat', 'obligation')
+    proof_checks(scripts, answers)
     if not re.search(r'^[1-9]\d* branch comparisons confirmed, 0 unconfirmed$', log.read_text(), re.M):
         raise ValueError(f'incomplete branch evidence, see {log}')
     count = sum(map(len, broken.values()))

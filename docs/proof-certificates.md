@@ -82,6 +82,23 @@ This check relies on the executor to generate the necessary obligations,
 on loop analysis to keep the right ones and on the validity of the facts.
 It cannot recover a condition that never made it into the list.
 
+### Checking that a proposed proof has a possible execution
+
+Contradictory global facts would rule out every violation. The ordinary
+checks for a possible entry and a possible return can run at different
+times as the verifier collects facts. In checked mode Silk requires a
+single assignment satisfying the recorded entry and return predicates
+together with **all final solver facts**. This applies even if the
+executor recorded no obligations or both paths are unconditional.
+
+The solver builds a fresh circuit with a separate budget. For a satisfying
+answer Silk reads just the variable assignments from the circuit and uses
+the word evaluator to recompute both predicates and every fact. Missing
+or inconsistent evidence prevents proof. A model witnesses consistency
+in the symbolic execution. An abstract loop state or an unknown call may
+still have no corresponding concrete execution. One possible assignment
+also cannot show that the facts admit every valid input.
+
 ### Rechecking the comparisons externally
 
 Combine `--check-solver` with `--smt-out DIR` to append one marked
@@ -93,6 +110,9 @@ The comment `; operations N` counts the comparisons or obligations.
 An `unsat` answer rules out a discrepancy in that formula. A `sat` answer identifies a discrepancy even if both
 solvers agree that the discrepancy exists. An `unknown` answer leaves
 the comparison open.
+
+The separate `; reachability` question asks for a model, so its required
+answer is `sat`. Either solver answering `unsat` is a discrepancy.
 
 After installing [Z3 for the validation tools](verification-validation.md),
 run this from the repository root with a compiler built from this checkout.

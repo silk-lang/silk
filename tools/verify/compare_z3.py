@@ -17,7 +17,8 @@ that only one side decided. With `--out DIR` contradictions go to DIR and undeci
 asked once.
 
 With --check-solver, also ask Z3 whether a recorded integer translation or branch condition can disagree with the direct reference
-formulas and whether any recorded obligation of a proposed proof can fail. Either solver finding such an input is an error. This mode applies to CLI entry files, including the
+formulas and whether any recorded obligation of a proposed proof can fail. Also ask for a common entry and return
+model. A violation found by either solver or the absence of a model is an error. This mode applies to CLI entry files, including the
 library and compiler. The embedded tests.silk harness still asks its usual questions.
 
 By default terms are rewritten before they are written, so this checks the reasoner and the SAT solver on real questions, and
@@ -103,6 +104,7 @@ def exported(silk, path, root, budget, check_solver=False):
             scripts[name[:-len('.smt2')]] = f.read()
     if check_solver:
         totals = {kind: [0, 0] for kind in COMPARISONS}
+        models = [0, 0]
         refutations = 0
         for contract, _, text, answer in questions_of(scripts):
             if text.startswith(MARKERS):
@@ -110,11 +112,16 @@ def exported(silk, path, root, budget, check_solver=False):
                 if not entry:
                     stop(f'{contract}: malformed comparison')
                 totals[entry[1]][int(answer != 'unsat')] += int(entry[2])
+            elif text.startswith('; reachability\n'):
+                models[int(answer != 'sat')] += 1
             elif answer == 'unsat':
                 refutations += 1
         checked = re.search(r'^(\d+) original solver refutations checked,', run.text, re.M)
         if not checked or refutations < int(checked[1]):
             stop(f'{path}: missing solver refutations in export')
+        count = re.search(r'^(\d+) reachability models confirmed, (\d+) unconfirmed$', run.text, re.M)
+        if not count or models != list(map(int, count.groups())):
+            stop(f'{path}: exported reachability counts differ from the report')
         for kind, label in COMPARISONS.items():
             counts = re.search(rf'^(\d+) {label} confirmed, (\d+) unconfirmed$', run.text, re.M)
             if not counts or totals[kind] != list(map(int, counts.groups())):
@@ -231,6 +238,8 @@ def compare(pool, title, scripts, last, options, group):
                 provider, theirs = 'cvc5', extra
         counts[mine, theirs if provider == 'Z3' else 'cvc5 ' + theirs] += 1
         invalid = text.startswith(MARKERS) and 'sat' in (mine, theirs)
+        if text.startswith('; reachability\n'):
+            invalid = 'unsat' in (mine, theirs)
         if invalid or {mine, theirs} == {'sat', 'unsat'}:
             wrong += 1
             what = text.split()[1].upper() + ' MISMATCH' if invalid else 'CONTRADICTION'
