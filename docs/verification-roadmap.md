@@ -905,6 +905,23 @@ rechecked the minimum and preserved the caller's dependency even
 when the caller's own work came from the cache. Revision 30 invalidates
 earlier proofs and reports which lacked this check.
 
+### Checking wide enum postconditions
+
+The initial guard check required a single switch to dominate all
+normal returns. That rejected valid plain enums with a 128-bit tag.
+The checker now recognizes the two forms of [wide guard](proof-certificates.md)
+and uses their first comparison to check path coverage. It still
+requires a direct load, so a tag assembled from multiple loads lies
+outside this check.
+
+Across four targets, 64 true cases proved and 64 false ones failed.
+These included negative labels and values differing only in their high
+half. The 16 remaining Windows cases stayed unknown because of a vector
+return. A separate build changed signed extension to zero extension and
+changed a high bit in direct comparisons. The checker before the initial
+guard check accepted three false claims in that build. The current
+checker detected all three translation errors.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

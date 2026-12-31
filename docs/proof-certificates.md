@@ -111,14 +111,18 @@ order, including within a block. Two exceptions matter.
   arm contains this marker. The second arm must be a wildcard.
   For both generic and ordinary functions the checker reads the
   variant name before the marker, skipping any payload bindings.
-  The switch must cover every normal return. Its single explicit
+  The guard must cover every normal return. Its single explicit
   label must agree with both the typed case and the value of that
-  name in the enum declaration at the switch width. The default
-  enters a different arm.
-  Only the switch may enter the selected arm. That arm must dominate
+  name in the enum declaration. The default enters a different arm.
+  For a 128-bit load, a case outside the switch range requires
+  equality with both halves of the constant. Otherwise the switch
+  on the low half must be entered only when extending those bits
+  reproduces the original load, using the declared signedness.
+  The failed comparison must go to the switch default.
+  Only the guard may enter the selected arm. That arm must dominate
   the marker, and every return or edge leaving its region must first
   pass the marker. This includes each side of a split conjunction.
-  The switch must use a load at offset zero from the address recorded
+  The guard must use a load at offset zero from the address recorded
   for `result`, with the expected width and extension. For a tagged
   enum numbered consecutively from zero the range marker for that load
   must give the exact number of variants. For plain enums and other
