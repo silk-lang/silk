@@ -340,6 +340,19 @@ same. In a second control the claim was `result == 0`. Discarding the
 first branch hid the failure at zero, so there was no join to check.
 The split check caught the missing input and withheld the proof.
 
+### Rechecking proposed proofs
+
+With the [combined obligation check](proof-certificates.md#checking-every-recorded-obligation-of-a-proposed-proof)
+added after `518cc7044`, the same library run confirmed 513 obligations
+and left 80 unconfirmed in seven functions. The total was 63 proved,
+20 partial, 17 conditional and 27 unknown. Five functions in
+`std.text.scan` and two in `std.simd.bytes` ran out of work on the
+combined question. This held back seven proofs and affected two callers.
+No combined check found a violation. Separate runs at 30,000,000 units
+with `--filter std.text.scan.` and `--filter std.simd.bytes.` confirmed
+all 74 and 64 obligations respectively. All 17 selected contracts and
+one dependency proved with no checks left open.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

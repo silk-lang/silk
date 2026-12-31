@@ -126,7 +126,10 @@ verdicts and valid witnesses. Z3 must confirm the exported integer
 equivalence for each contract. See `translation/clean-replay.log`
 and the marked queries under `translation/integers/`.
 
-The weekly run also builds two controlled variants in private source trees.
+For each proposed proof in these examples Z3 must also refute the
+[combined question about its obligations](proof-certificates.md#checking-every-recorded-obligation-of-a-proposed-proof).
+
+The weekly run also builds three controlled variants in private source trees.
 
 * Doubling the required gap in a word-level inequality must falsely prove
   `gap1`. The translated questions must still describe every failing input.
@@ -139,8 +142,12 @@ The weekly run also builds two controlled variants in private source trees.
   The reference integer comparison must detect disagreement in all three
   subtraction contracts, including the true bound, and return status 3.
   Z3 must find that each exported difference can hold.
+* Skipping the first recorded obligation falsely proves `gap1` without
+  submitting that question to the solver. The independent check must
+  withhold the proof and Z3 must confirm that the omitted condition
+  can fail. See `translation/skipped-replay.log`.
 
-Run both controls locally with the same Z3 installation as the scheduled jobs.
+Run all three controls locally with the same Z3 installation as the scheduled jobs.
 
 ```sh
 build/checks/bin/python tools/verify/check_translation.py "$silk" --faults --out build/translation-check

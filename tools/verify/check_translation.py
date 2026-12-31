@@ -7,7 +7,7 @@ Each bounded arithmetic, array or callback example has a true bound, one that mi
 and one that misses more values. Python checks the native result and verdict
 on all byte pairs. Z3 compares the SMT query with the set of violating pairs.
 The same verdict and even a valid witness can hide a mistranslated query.
---faults builds two private variants of this checkout to test both gates.
+--faults builds three private variants to test reasoning, translation and skipped obligations.
 Needs Z3 for Python. Run from the repository root.
 """
 import argparse
@@ -192,6 +192,7 @@ def replay(compiler, source, stage, answers, table, wrong):
     if stage == 'clean':
         comparison_checks(source.parent / 'integers', answers, 'unsat')
         comparison_checks(source.parent / 'integers', answers, 'unsat', 'branch')
+        comparison_checks(source.parent / 'integers', [n for n in answers if answers[n] == 'proved'], 'unsat', 'obligation')
     text = log.read_text()
     count = re.search(r'^([1-9]\d*) original solver refutations checked, 0 incomplete, (\d+) disagreements$', text, re.M)
     rejected = re.findall(r'error: `translation\.(\w+)` has a solver disagreement', text)
@@ -232,11 +233,32 @@ def check_arrays(silk, folder):
         raise ValueError(f'array translation differs: {failures}, {changes}, {wrong}, see {log}')
     comparison_checks(scripts, answers, 'unsat')
     comparison_checks(scripts, answers, 'unsat', 'branch')
+    comparison_checks(scripts, [n for n in answers if answers[n] == 'proved'], 'unsat', 'obligation')
     if not re.search(r'^[1-9]\d* branch comparisons confirmed, 0 unconfirmed$', log.read_text(), re.M):
         raise ValueError(f'incomplete branch evidence, see {log}')
     count = sum(map(len, broken.values()))
     print(f'arrays: {len(examples)} contracts, {count} violating rows', flush=True)
     return len(examples), count
+
+
+def skip_obligation(silk, source, folder):
+    # Without this obligation there is no solver question to replay. Only
+    # the check against the executor's original list can catch the omission.
+    compiler = finite.inject(silk, 'skip', 'contract',
+                             'for (var i = 0usize; i < count; i++) { try self.discharge(&mut report, i) }',
+                             'for (var i = 1usize; i < count; i++) { try self.discharge(&mut report, i) }')
+    args = ['-O0', '--filter', 'gap1']
+    ordinary = common.verify(compiler, str(source), *args)
+    (folder / 'skipped.log').write_text(ordinary.text)
+    if ordinary.code != 0 or '1 contract: 1 proved' not in ordinary.text:
+        raise ValueError(f'skipping the obligation did not change gap1: {ordinary.text}')
+    scripts = folder / 'skipped'
+    checked = common.verify(compiler, str(source), *args, '--check-solver', '--smt-out', str(scripts))
+    (folder / 'skipped-replay.log').write_text(checked.text)
+    if (checked.code != 3 or '1 contract: 1 unknown' not in checked.text
+            or 'disagrees with its recorded obligations' not in checked.text):
+        raise ValueError(f'accepted an incomplete proof: {checked.text}')
+    comparison_checks(scripts, ['gap1'], 'sat', 'obligation')
 
 
 def check(silk, folder, faults):
@@ -282,10 +304,12 @@ def check(silk, folder, faults):
             raise ValueError('solver query or answer differs from exhaustive execution')
         if stage in ('clean', 'word'):
             replay(compiler, source, stage, answers, table, wrong)
+    if faults:
+        skip_obligation(silk, source, folder)
     added, rows = check_arrays(silk, folder / 'arrays')
     count = sum(map(len, broken.values())) + rows
     print(f'check_translation: {len(examples) + added} contracts, 65536 inputs each, {count} violating rows, '
-          f'{len(stages)-1} injected faults caught')
+          f'{len(stages)-1 + int(faults)} injected faults caught')
 
 
 def main():

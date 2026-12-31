@@ -62,14 +62,35 @@ do not establish that every block ran, that edges reached the right
 destinations, that the assumptions were valid, that the correct values
 were paired, or that memory was merged correctly.
 
-### Rechecking the integer comparisons externally
+### Checking every recorded obligation of a proposed proof
+
+Before accepting a proposed proof, including one with termination or
+dependency conditions, Silk reads the final list of obligations directly
+from symbolic execution. For each obligation it builds the conjunction
+of the recorded path and the negation of the required condition.
+The [proof checker](../compiler/src/lang/verify/prove.silk) asks whether
+any such violation can hold together with the recorded global facts.
+It uses raw operations and a fresh circuit with its own budget. It does
+not use the ordinary list of solver questions, the decomposition of a
+condition into cases, or the decisions to defer or skip a question.
+
+A checked refutation covers the entire list. A possible violation or an
+incomplete check leaves the result `unknown`. The count excludes conditions
+already simplified to true and preliminary rounds of loop analysis.
+The path checks cover shortcuts made by consulting path conditions.
+This check relies on the executor to generate the necessary obligations,
+on loop analysis to keep the right ones and on the validity of the facts.
+It cannot recover a condition that never made it into the list.
+
+### Rechecking the comparisons externally
 
 Combine `--check-solver` with `--smt-out DIR` to append one marked
-SMT-LIB question per nonempty group of integer or branch comparisons.
-Each asks if **any** reference operation can differ from Silk's term.
-It has no path assumptions. The comment `; operations N` counts the
-comparisons, including identities. An `unsat` answer establishes equality
-for that formula. A `sat` answer identifies a discrepancy even if both
+SMT-LIB question per nonempty group. Integer and branch comparisons
+ask if any reference operation can differ from Silk's term, without
+assuming that any particular path was taken. The obligation question
+includes the path predicates and global facts in the formula itself.
+The comment `; operations N` counts the comparisons or obligations.
+An `unsat` answer rules out a discrepancy in that formula. A `sat` answer identifies a discrepancy even if both
 solvers agree that the discrepancy exists. An `unknown` answer leaves
 the comparison open.
 
