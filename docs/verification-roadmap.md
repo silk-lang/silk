@@ -1630,6 +1630,80 @@ proved, 34 more than before. With `--check-solver` it is 148, 30 more. The outco
 compiler's own contracts and the known gaps did not change. The program of
 the outcome test got four functions for this.
 
+### Contracts of instances that only constant calls use
+
+A generic `const fn` has a contract for each choice of its types. A call
+with constant arguments is replaced by its value, so an instance with no
+other calls was never lowered. Its contract was missing from the report.
+With `narrows<i8>(-1)` next to `narrows<u8>(x)`, the false contract of the
+first one gave no line, and the run ended with `1 proved` and status 0.
+
+Verification now goes through all instances that a module names and
+lowers those with a contract. An ordinary build does the same as before.
+Code that only the compiler can run is typed first. If it is wrong in a
+program, the contract is `not checked` and the report names the instance.
+Any other instance that was named and not lowered is reported in the same
+way, so none can be lost without a line.
+
+Two related errors stopped the verification of correct files: an instance
+without parameters was replaced by its value inside its own contract, and
+a module could not see the contract of a private `const fn` that it
+reached through a public one.
+
+Other ways to lose a contract were searched with about 100 small programs,
+each with a false contract: methods, interfaces and their default methods,
+imports, re-exports, globals, array lengths, enumerators, `static if`,
+exported names and declarations without a body. The rest are answered or
+refused with an error. As documented, code that the configuration leaves
+out, test code, and loop clauses in functions that no contract reaches
+have no line.
+
+The [gap program](../tools/verify/gaps/proof_folded_instance.silk) checks
+the report. The unit test lowers a file as a build does and cannot see
+this.
+
+### Enums whose numbers have gaps
+
+The facts about a parameter gave the tag of an enum only if its variants
+count up from zero. For `enum G : u8 { A = 5, B(u32) = 9 }` nothing was
+known, so a function that tests all variants and then returns something
+else `failed`, with a tag that no value has. What a payload holds, such
+as a `bool`, was unknown as well.
+
+The description now has the exact [list of tags](proof-certificates.md#checking-the-facts-attached-to-a-type),
+for tags of up to 128 bits, also negative ones. `match` notes the same
+list about a tag in memory. `Type.isVariant` did not note any, also for
+an enum without gaps, so a chain of such tests on an element of a slice
+`failed` in the same way. A clause that uses it on a parameter made the
+compiler panic, which is fixed too.
+
+A list with a wrong tag would make false proofs. In a compiler that
+writes a wrong list on request, a missing, added or changed tag, another
+number of bytes, a list left out, exchanged payloads and two variants
+with one number were all refused. With the comparison switched off, most
+of them proved a false claim.
+
+A test with 24 enums in 14 places asked for each variant whether it can
+come. No impossible claim was proved, and every complete chain of tests
+was. An enum with two equal numbers stays opaque, and a chain of tests on
+it can still fail for a value it cannot have. A plain enum may hold any
+value of its integer type, as documented. The members of a union stay
+`unknown`.
+
+With this, `Type.isVariant` in a clause first reached the [check of what a
+clause computes](#checking-what-a-clause-computes), which refused it when
+its answer was compared or converted. A generator of random clauses now
+also uses variants, floats, loop clauses and generic calls. In 57,859
+functions on each of four targets the checks refused none.
+
+### Numbers of 128 bits passed on Windows
+
+A contract with a `u128` or `i128` parameter was always `unknown` on
+Windows, where the number is passed by address. The copy that the contract
+passes on was compared in halves with the original, and these are not
+written alike. If they differ, all 16 bytes are compared at once. An exact
+width above 64 bits, such as `u100`, stays `unknown` there.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside

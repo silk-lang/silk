@@ -168,7 +168,7 @@ read.silk:4:21: error: this index is out of bounds
 | `conditional` | Proved, but from another contract that is not proved, or with a call that can mean a function whose `requires` nothing checks there. The message names it |
 | `unknown` | Not decided. The message says why |
 | `failed` | Broken. The inputs in the message were run through the function to confirm it |
-| `not checked` | Nothing in the program gives a generic function its types, or implements the interface method |
+| `not checked` | Nothing in the program gives a generic function its types, or implements the interface method, or only the compiler can run the instance |
 
 | Exit status | Meaning |
 | --- | --- |
@@ -222,7 +222,7 @@ When comparing pointers, Silk can distinguish the starts of two live, nonempty o
 
 For a lookup with many possible offsets in a constant table, Silk can use the smallest and largest unsigned values of the possible reads. This can prove a range such as `result < 257` even when the exact value for each index is unknown. Silk skips this step for tables containing pointers and for scans that would exceed a total of 1 MiB per proof. A partial scan supplies no bounds.
 
-For a proof, a plain `enum`, one without payloads, may hold any value of its integer type, although only `unsafe` code can make one that has no name. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag. A contract about its number can fail with a value that has no name. So can one of a function that ends in a `switch` with a case for every name and no `default`: the program traps there for any other value. A `match` takes its last arm then.
+For a proof, a plain `enum`, one without payloads, may hold any value of its integer type, although only `unsafe` code can make one that has no name. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag. Nothing is known of the tag if two variants have the same number. A contract about its number can fail with a value that has no name. So can one of a function that ends in a `switch` with a case for every name and no `default`: the program traps there for any other value. A `match` takes its last arm then.
 
 ## Calls
 
@@ -292,7 +292,7 @@ fits.silk:2:3: error: this `ensures` does not hold
 2 contracts: 1 proved, 1 failed (1.6 ms)
 ```
 
-A generic function that nothing instantiates is `not checked`. The contract of a public one can only use public names, as its body does.
+A generic function that nothing instantiates is `not checked`. An instance of a `const fn` counts also when all of its calls have constant arguments, so that the compiler replaces them with their values. If the code of such an instance cannot be in a program, for example because it fills a `StaticVec`, its contract is `not checked`, with a line of its own. The contract of a public one can only use public names, as its body does.
 
 ### Interfaces
 
