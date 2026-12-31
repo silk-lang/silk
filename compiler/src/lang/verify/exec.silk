@@ -319,9 +319,13 @@ struct Room {
   isNumber: bool,
   isAddress: bool,
   isRaw: bool,
+  // Aligned words of an indirect value containing simple exclusive references.
+  borrowed: u16,
 }
 
-const NO_ROOM: Room = Room { .size = 0, .length = NONE, .isNumber = false, .isAddress = false, .isRaw = false }
+const NO_ROOM: Room = Room {
+  .size = 0, .length = NONE, .isNumber = false, .isAddress = false, .isRaw = false, .borrowed = 0
+}
 
 // What a write puts somewhere.
 enum Content : u8 { Value, Fill, Copy }
@@ -3180,6 +3184,28 @@ impl<'a> Executor<'a> {
     return .Ok(true)
   }
 
+  // The callee can write through each borrowed word. Expose those targets
+  // for invalidation without saying that their addresses can be kept. Any
+  // other words, and anything further behind the references, stay exposed.
+  fn lendCopy(self: &mut Self, t: u32, at: Place, words: u16) -> Result<bool, AllocError> {
+    if (at.region == NONE || at.region == OUTSIDE || self.isGone(at.region)) { return .Ok(false) }
+    const region = *self.memory.regions.at(at.region)
+    if (region.kind != .Slot || region.base != t || region.size > MOST_READ || region.size % 8 != 0) { return .Ok(false) }
+    if ((@cast<u32>(words) >> @cast<u32>(region.size / 8)) != 0) { return .Ok(false) }
+    self.memory.isLending = true
+    self.memory.isPromised = true
+    try self.memory.exposeHeld(at.region)
+    self.memory.isLending = false
+    self.memory.isPromised = false
+    const head = self.headOf(at.region)
+    for (var i = 0u32; i < region.size / 8; i++) {
+      const word = try self.memory.read(head, Place { .region = at.region, .root = at.root, .low = i * 8 }, 8)
+      if (((words >> i) & 1) != 0) { try self.exposeAt(word) }
+      else { try self.memory.expose(word) }
+    }
+    return .Ok(true)
+  }
+
   // The call of its function in a contract.
   fn callTarget(self: &mut Self, frame: &Frame, instruction: &Instruction, start: usize, count: usize) -> Result<bool, AllocError> {
     const place = instruction.place
@@ -3235,6 +3261,7 @@ impl<'a> Executor<'a> {
     const hidden = plainCount(self.program.function(frame.function)) - (count - first)
     // The regions right behind an argument that only the function can write.
     var near = Vec<u32>.new(self.cells.allocator())
+    var copies = 0u64
     const does: u32 = function == NONE ? PROMISED : try self.keptBy(function)
     for (var i = first; i < count; i++) {
       // The promise of an interface method is about addresses. Nobody asks what it does with a number.
@@ -3248,6 +3275,13 @@ impl<'a> Executor<'a> {
       const isOut = (isTold || self.kept.at(does).lends(i)) && self.told.at(told).shows(i)
       if (!isOut && self.told.at(told).shows(i)) { try self.memory.lend(t) }
       const at = try self.memory.locate(t)
+      if (does == PROMISED && i > first && i < 64) {
+        const room = try self.roomOf(frame.function, i - first + hidden)
+        if (room.borrowed != 0 && try self.lendCopy(t, at, room.borrowed)) {
+          copies |= 1u64 << i
+          continue
+        }
+      }
       if (isOut || at.region == NONE || at.region == OUTSIDE || try self.showsAddress(does, i, at)) {
         self.memory.isLending = isOut && !isTold
         // See `checkKeeping`.
@@ -3285,6 +3319,9 @@ impl<'a> Executor<'a> {
       }
     }
     for (var i = first; i < count && i < 64; i++) {
+      // The target received its own copy. Writes through it were covered by
+      // forgetExposed, and writes to that copy do not affect the caller.
+      if (((copies >> i) & 1) != 0) { continue }
       // A summary of a function that may write anything elsewhere does not list its arguments.
       const isWritten = summary.other ? self.kept.at(does).writesAny(i) : ((summary.arguments >> i) & 1) != 0
       if (!isWritten) { continue }
@@ -3515,16 +3552,41 @@ impl<'a> Executor<'a> {
     return .Ok(first + index < f.arguments.len() ? *self.rooms.at(at) : NO_ROOM)
   }
 
+  // A parameter described directly at an incoming address is passed by
+  // value in memory (see describe). Exclude variants, opaque data and
+  // references that can themselves lead to other addresses.
+  fn borrowedWords(shape: Shape) -> u16 {
+    var fields = shape
+    var words = 0u16
+    while let .Some(leaf) = fields.next() {
+      if (leaf.isGuarded || leaf.isDeep) { return 0 }
+      if (leaf.kind == 'u' || leaf.kind == 's' || leaf.kind == 'b' || leaf.kind == 'l') { continue }
+      if ((leaf.kind != 'x' && leaf.kind != 'm') || leaf.count == 0 || leaf.offset >= MOST_READ || leaf.offset % 8 != 0) { return 0 }
+      words |= 1u16 << @cast<u32>(leaf.offset / 8)
+    }
+    return words
+  }
+
   // A contract stores its arguments and then says what each place holds.
   fn findRooms(self: &mut Self, contract: u32, f: &'a SsaFunction) -> Result<bool, AllocError> {
     const start = *self.roomsOf.at(contract)
     const first = @cast<u32>(f.arguments.len() - plainCount(f))
     var stores = Vec<ArgumentStore>.new(self.cells.allocator())
+    var copies = Vec<ArgumentStore>.new(self.cells.allocator())
     for (var b = 0usize; b < f.blockCount(); b++) {
       const instructions = f.block(b).instructions.asSlice()
       for (var i = 0usize; i < instructions.len; i++) {
         const instruction = f.instructionRef(instructions[i])
         const operands = f.operandsOfInst(instruction)
+        // Windows and wasm64 copy an indirect parameter into a local slot
+        // before describing it. Other targets use its incoming storage.
+        if let .CopyBytes { size, .. } = instruction.operation {
+          const from = f.valueRef(operands[1])
+          if (from.definition != .Argument || f.isReturnAddress(operands[1])) { continue }
+          const to = placeIn(f, operands[0])
+          if (to.slot == NONE || to.offset != 0 || size != f.slot(to.slot).size) { continue }
+          try copies.push(ArgumentStore { .slot = to.slot, .offset = 0, .argument = @cast<u32>(from.owner) })
+        }
         if let .Store { offset, .. } = instruction.operation {
           if (f.valueRef(operands[0]).definition != .Argument || f.kindOf(operands[0]).storeSize() != 8) { continue }
           const at = placeIn(f, operands[1])
@@ -3537,6 +3599,10 @@ impl<'a> Executor<'a> {
           if (!startsWith(name, "__silk_verify_param:")) { continue }
           const at = placeIn(f, operands[0])
           var shape = Shape.of(name)
+          const address = f.valueRef(operands[0])
+          const copy = address.definition == .Argument && !f.isReturnAddress(operands[0])
+          ? @cast<u32>(address.owner) : argumentAt(copies.asSlice(), at.slot, at.offset)
+          if (copy != NONE) { self.rooms.asMutSlice()[start + copy].borrowed = Self.borrowedWords(shape) }
           while let .Some(leaf) = shape.next() {
             const place = argumentAt(stores.asSlice(), at.slot, at.offset + leaf.offset)
             const isNumber = leaf.kind == 'u' || leaf.kind == 's' || leaf.kind == 'b' || leaf.kind == 't' || leaf.kind == 'l'
@@ -3552,7 +3618,7 @@ impl<'a> Executor<'a> {
             const length = leaf.kind == 'x' ? argumentAt(stores.asSlice(), at.slot, at.offset + leaf.offset + 8) : NONE
             if (argument == NONE || (leaf.kind == 'x' && length == NONE)) { continue }
             const room = Room {
-              .size = leaf.count, .length = length == NONE ? NONE : length - first, .isNumber = false, .isAddress = true, .isRaw = false
+              .size = leaf.count, .length = length == NONE ? NONE : length - first, .isNumber = false, .isAddress = true, .isRaw = false, .borrowed = 0
             }
             self.rooms.asMutSlice()[start + argument] = room
           }
@@ -4029,11 +4095,21 @@ impl<'a> Executor<'a> {
     const mayGive = self.mayReturnAddress(contract)
     // See `explore`: the default of a method does not even take the object.
     const hidden: usize = taken > count ? taken - count : 0
+    const hasSelf = !startsWith(f.name(), DEFAULT_METHOD)
     for (var i = first; i < f.arguments.len(); i++) {
-      const isNumber = (try self.roomOf(contract, i - first + (i == first && hidden < 2 ? 0 : hidden))).isNumber
+      const isSelf = i == first && hasSelf
+      const room = try self.roomOf(contract, i - first + (isSelf ? 0 : hidden))
+      const isNumber = room.isNumber
       const known = self.kept.at(does)
+      // A caller can lend these words again only if no bit of their
+      // addresses leaves the method, including through a scalar result.
+      for (var offset = 0u64; offset < MOST_READ && (room.borrowed >> @cast<u32>(offset / 8)) != 0; offset += 8) {
+        if (((room.borrowed >> @cast<u32>(offset / 8)) & 1) == 0) { continue }
+        const shown = known.shownFrom(i, offset)
+        if (shown.size != 0 && shown.offset < offset + 8) { return self.oblige(.Unsupported, .Keeping, NONE, place, FALSE) }
+      }
       // What its own object holds is its own affair.
-      const isBehind = i != first && known.castsBehind(i)
+      const isBehind = !isSelf && known.castsBehind(i)
       if (!isBehind && (isNumber ? !known.casts(i) : !known.keeps(i, mayGive) && !known.tells(i))) { continue }
       return self.oblige(.Unsupported, .Keeping, NONE, place, FALSE)
     }
