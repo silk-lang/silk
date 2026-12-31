@@ -1,0 +1,1444 @@
+//! Calculates two neighbouring singles at once, in the low half of a register (`backend.ssa_float_pairs`).
+//!
+//! # When to use
+//! Run [`join`] on a function that is ready for x86-64 code, if [`mayJoin`] says so, on what the passes
+//! that make vectors of four singles leave: code that works on small vectors, field by field.
+//!
+//! # Details
+//! `p.x += v.x * t; p.y += v.y * t` does the same twice, on singles that lie side by side. It starts from
+//! two singles stored side by side, put together to a pair as calls pass them, or added up one after
+//! the other, once the same was done to both, and goes from there to what they are made of: pairs of the same operation, singles
+//! loaded side by side, one single for both, lanes of a pair that is there already. Anything else is two
+//! singles to put together. Where a step would cost more than it saves, the two are put together there.
+//!
+//! A single that something else reads as well is taken out of the pair again, or still loaded. The code
+//! only changes when it has fewer instructions afterwards.
+//!
+//! A pair is made where the first of its two singles was, or once all it needs is there, so whatever
+//! reads one of them must come later. Two loads become one where either was, if nothing in between may
+//! write what the other reads, and two stores become one where the last was, if nothing in between may
+//! read or write what the first writes.
+//!
+//! The operation is one on four lanes. The upper two hold zeros or what the lower two hold, never what
+//! the register had there before, which could be numbers that take long to calculate with.
+import backend.ssa_function {
+  Binary, Cast, Definition, Kind, Operation, SsaFunction, none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_idioms { wordLaneAddr }
+import backend.ssa_memory { escapes, mayAlias, placeOf, laneValue }
+import std.collections.slice { sortBy }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { Ordering as SortOrder }
+test import backend.ssa_dead_code
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// The most pairs one attempt looks at, and how far from where it starts.
+const MOST_NODES: usize = 24
+const MOST_DEPTH: usize = 8
+// How often an attempt starts again with fewer pairs.
+const MOST_TRIES: usize = 3
+// The most instructions between two loads or stores that become one.
+const MOST_BETWEEN: usize = 256
+// The most stores that one is compared with.
+const MOST_STORES: usize = 32
+// How far back it is looked for what is above a value in its register, and what was found.
+const MOST_CHAIN: usize = 40
+const UNKNOWN: u8 = 0
+const CLEAN: u8 = 1
+const DIRTY: u8 = 2
+
+fn oneSingle() -> Kind { return Kind.floating(32) }
+
+fn twoSingles() -> Kind { return Kind.vector(Kind.floating(32), 2) }
+
+fn isSingle(kind: Kind) -> bool { return kind.isFloat() && !kind.isVector() && kind.bits == 32 }
+
+fn isPair(kind: Kind) -> bool { return kind.isVector() && kind.isFloat() && kind.bits == 32 && kind.elements == 2 }
+
+enum Form {
+  /// Two singles put together.
+  Joined,
+  /// One single twice.
+  Same,
+  /// Lanes `mask` of `whole`, a pair the function has.
+  Held,
+  /// `whole`, which an attempt before this one put together.
+  Kept,
+  /// Lanes `mask` of the pair `kids[0]`.
+  Turned,
+  /// Loaded from `offset` past `root`.
+  Loaded,
+  /// The operation of `ids` on `kids`.
+  Made,
+}
+
+// Two singles, `lanes`, as one value. It is made in `block` before what was at position `at`.
+struct Node {
+  form: Form,
+  lanes: [2]u64,
+  ids: [2]usize,
+  kids: [2]usize,
+  mask: [2]u64,
+  whole: u64,
+  root: u64,
+  offset: u64,
+  block: usize,
+  at: usize,
+  // Where the first instruction in `block` is that needs it.
+  need: usize,
+  // Whether it is made in a block that runs less often than the one that needs it.
+  isAhead: bool,
+  isPlaced: bool,
+  isSeen: bool,
+  // Whether anything outside needs the lane on its own.
+  isAsked: [2]bool,
+  made: u64,
+}
+
+// What an attempt starts from: two stores to neighbouring places, or an instruction that puts a pair
+// together, or two singles that something adds up.
+struct Root {
+  stores: [2]usize,
+  insert: usize,
+  // What only `insert` reads.
+  splat: usize,
+  lanes: [2]u64,
+}
+
+// Something at position `at` of a block that writes `size` bytes at `offset` past `base`, or anything if `size` is 0.
+struct Write { id: usize, at: usize, base: u64, offset: u64, size: u64 }
+
+// Two singles that an attempt put together to `value` in `block`.
+struct Kept { lanes: [2]u64, block: usize, value: u64, next: usize }
+
+fn isRoot(root: &Root, id: usize) -> bool { return id == root.stores[0] || id == root.stores[1] || id == root.insert || id == root.splat }
+
+owned struct Finder {
+  // For each value the first operand that is it, for each operand the next one with the same value
+  // and whose it is, as far as `known` instructions go.
+  heads: Vec<usize>,
+  next: Vec<usize>,
+  owners: Vec<usize>,
+  known: usize,
+  // Whether an exit or an edge has the value.
+  isAtExit: Vec<bool>,
+  // Where each instruction is in its block.
+  at: Vec<usize>,
+  // One more than the number of the node that an instruction is part of, or 0.
+  member: Vec<usize>,
+  nodes: Vec<Node>,
+  // Pairs of values that this attempt puts together.
+  apart: Vec<u64>,
+  // Where instructions were added, as block and position.
+  added: Vec<usize>,
+  escaped: Vec<bool>,
+  captured: Vec<bool>,
+  clean: Vec<u8>,
+  // What writes to memory in block `written`, in its order.
+  writes: Vec<Write>,
+  written: usize,
+  kept: Vec<Kept>,
+  // The last of `kept` with this value as its first lane.
+  lastKept: Vec<usize>,
+  // How many loops each block is in.
+  loops: Vec<usize>,
+}
+
+fn emptyFinder(a: AllocRef) -> Finder {
+  return Finder {
+    .heads = Vec<usize>.new(a), .next = Vec<usize>.new(a), .owners = Vec<usize>.new(a), .known = 0,
+    .isAtExit = Vec<bool>.new(a), .at = Vec<usize>.new(a), .member = Vec<usize>.new(a), .nodes = Vec<Node>.new(a),
+    .apart = Vec<u64>.new(a), .added = Vec<usize>.new(a), .escaped = Vec<bool>.new(a), .captured = Vec<bool>.new(a),
+    .loops = Vec<usize>.new(a), .clean = Vec<u8>.new(a), .writes = Vec<Write>.new(a), .written = NOWHERE, .kept = Vec<Kept>.new(a), .lastKept = Vec<usize>.new(a),
+  }
+}
+
+fn numberBlock(f: &SsaFunction, x: &mut Finder, block: usize) {
+  const ids = f.block(block).instructions.asSlice()
+  const at = x.at.asMutSlice()
+  for (var i: usize = 0; i < ids.len; i++) { at[ids[i]] = i }
+}
+
+// Lists which operands of the instructions that are new are singles, or pairs of them.
+fn listOperands(f: &SsaFunction, x: &mut Finder) -> Result<bool, AllocError> {
+  const operands = f.operandsSlice()
+  try x.heads.pushRepeated(NOWHERE, f.valueCount() - x.heads.len())
+  try x.isAtExit.pushRepeated(false, f.valueCount() - x.isAtExit.len())
+  try x.at.pushRepeated(0, f.instructionCount() - x.at.len())
+  try x.member.pushRepeated(0, f.instructionCount() - x.member.len())
+  try x.next.pushRepeated(NOWHERE, operands.len - x.next.len())
+  try x.owners.pushRepeated(NOWHERE, operands.len - x.owners.len())
+  const all = f.instructionSlice()
+  const heads = x.heads.asMutSlice()
+  const next = x.next.asMutSlice()
+  const owners = x.owners.asMutSlice()
+  for (var id = x.known; id < all.len; id++) {
+    if (all[id].removed) { continue }
+    const start = all[id].operandStart
+    for (var i = start; i < start + all[id].operandCount; i++) {
+      if (operands[i] == none()) { continue }
+      const kind = &f.valueRef(operands[i]).kind
+      if (kind.bits != 32 || !kind.isFloat()) { continue }
+      const value = @cast<usize>(operands[i])
+      next[i] = heads[value]
+      owners[i] = id
+      heads[value] = i
+    }
+  }
+  x.known = all.len
+  return .Ok(true)
+}
+
+fn markExits(f: &SsaFunction, x: &mut Finder) {
+  const marks = x.isAtExit.asMutSlice()
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const block = f.block(b)
+    const exits: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+    for (var i: usize = 0; i < 4; i++) { if (exits[i] != none()) { marks[@cast<usize>(exits[i])] = true } }
+    const edges = block.edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var i: usize = 0; i < passed.len; i++) { if (passed[i] != none()) { marks[@cast<usize>(passed[i])] = true } }
+    }
+  }
+}
+
+// Counts for every block the loops it is in.
+fn countLoops(f: &SsaFunction, graph: &SsaGraph, x: &mut Finder) -> Result<bool, AllocError> {
+  const count = f.blockCount()
+  try x.loops.pushRepeated(0, count)
+  if (!graph.hasBackEdge()) { return .Ok(true) }
+  var inside = try Vec<usize>.zeroed(f.allocator(), count)
+  var open = Vec<usize>.new(f.allocator())
+  for (var h: usize = 0; h < count; h++) {
+    if (!graph.reaches(h)) { continue }
+    const before = graph.predecessorsOf(h)
+    open.clear()
+    for (var i: usize = 0; i < before.len; i++) {
+      if (graph.reaches(before[i]) && graph.dominates(h, before[i])) { try open.push(before[i]) }
+    }
+    if (open.isEmpty()) { continue }
+    inside.asMutSlice()[h] = h + 1
+    x.loops.asMutSlice()[h] += 1
+    while (true) {
+      const b = match open.pop() { .Some(found) => found, .None => { break } }
+      if (inside.asSlice()[b] == h + 1 || !graph.reaches(b)) { continue }
+      inside.asMutSlice()[b] = h + 1
+      x.loops.asMutSlice()[b] += 1
+      const from = graph.predecessorsOf(b)
+      for (var i: usize = 0; i < from.len; i++) { try open.push(from[i]) }
+    }
+  }
+  return .Ok(true)
+}
+
+fn offsetOf(f: &SsaFunction, id: usize) -> u64 {
+  return match f.instructionRef(id).operation {
+    Operation.Load { offset, .. } => offset,
+    Operation.Store { offset, .. } => offset,
+    _ => 0,
+  }
+}
+
+// Whether `size` bytes at `offset` past `root` may be among the `otherSize` at `otherOffset` past `address`.
+fn mayMeet(f: &SsaFunction, x: &Finder, root: u64, offset: u64, size: u64, address: u64, otherOffset: u64, otherSize: u64) -> bool {
+  var other = none()
+  const start = wordLaneAddr(f, address, otherOffset, &mut other)
+  if (other == root) { return start - offset < size || offset - start < otherSize }
+  return mayAlias(placeOf(f, root, offset), size, placeOf(f, address, otherOffset), otherSize, x.escaped.asSlice(), x.captured.asSlice(), f.addressBits)
+}
+
+// Lists what writes to memory in `block`.
+fn listWrites(f: &SsaFunction, x: &mut Finder, block: usize) -> Result<bool, AllocError> {
+  if (x.written == block) { return .Ok(true) }
+  x.written = block
+  x.writes.clear()
+  const ids = f.block(block).instructions.asSlice()
+  for (var i: usize = 0; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    var write = Write { .id = ids[i], .at = i, .base = none(), .offset = 0, .size = 0 }
+    match inst.operation {
+      Operation.Load { isVolatile, .. } => { if (!isVolatile) { continue } },
+      Operation.Store { offset, isVolatile, .. } => {
+        const ops = f.operandsOf(ids[i])
+        write.offset = wordLaneAddr(f, ops[1], offset, &mut write.base)
+        if (!isVolatile) { write.size = @cast<u64>(f.kindOf(ops[0]).storeSize()) }
+      },
+      Operation.CopyBytes { size, isVolatile } => {
+        write.offset = wordLaneAddr(f, f.operandsOf(ids[i])[0], 0, &mut write.base)
+        if (!isVolatile) { write.size = size }
+      },
+      Operation.Fill { size, isVolatile, .. } => {
+        write.offset = wordLaneAddr(f, f.operandsOf(ids[i])[0], 0, &mut write.base)
+        if (!isVolatile) { write.size = size }
+      },
+      _ => { if (!inst.operation.hasSideEffects()) { continue } },
+    }
+    try x.writes.push(write)
+  }
+  return .Ok(true)
+}
+
+// The first of the writes that is not before position `at`.
+fn writeFrom(x: &Finder, at: usize) -> usize {
+  const writes = x.writes.asSlice()
+  var low: usize = 0
+  var high = writes.len
+  while (low < high) {
+    const middle = (low + high) / 2
+    if (writes[middle].at < at) { low = middle + 1 } else { high = middle }
+  }
+  return low
+}
+
+// Whether something from position `from` to before `end` of the block that the writes are of may write the single
+// at `offset` past `root`.
+fn isWritten(f: &SsaFunction, x: &Finder, from: usize, end: usize, root: u64, offset: u64) -> bool {
+  if (end > from + MOST_BETWEEN) { return true }
+  const writes = x.writes.asSlice()
+  for (var i = writeFrom(x, from); i < writes.len && writes[i].at < end; i++) {
+    const write = &writes[i]
+    if (write.size == 0) { return true }
+    if (write.base == root) {
+      if (write.offset - offset < 4 || offset - write.offset < write.size) { return true }
+    } else if (mayAlias(placeOf(f, root, offset), 4, placeOf(f, write.base, write.offset), write.size, x.escaped.asSlice(), x.captured.asSlice(), f.addressBits)) { return true }
+  }
+  return false
+}
+
+// Whether something from position `from` to before `end` of `block`, but for stores `but`, may read or write the
+// single at `offset` past `root`.
+fn isTouched(f: &SsaFunction, x: &Finder, block: usize, from: usize, end: usize, root: u64, offset: u64, but: &[usize]) -> bool {
+  if (end > from + MOST_BETWEEN) { return true }
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = from; i < end; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed || ids[i] == but[0] || ids[i] == but[1]) { continue }
+    match inst.operation {
+      Operation.Load { offset: away, isVolatile, .. } => {
+        if (isVolatile || mayMeet(f, x, root, offset, 4, f.operandsOf(ids[i])[0], away, @cast<u64>(inst.kind.storeSize()))) { return true }
+      },
+      Operation.Store { offset: away, isVolatile, .. } => {
+        const ops = f.operandsOf(ids[i])
+        if (isVolatile || mayMeet(f, x, root, offset, 4, ops[1], away, @cast<u64>(f.kindOf(ops[0]).storeSize()))) { return true }
+      },
+      Operation.CopyBytes { size, isVolatile } => {
+        const ops = f.operandsOf(ids[i])
+        if (isVolatile || mayMeet(f, x, root, offset, 4, ops[0], 0, size) || mayMeet(f, x, root, offset, 4, ops[1], 0, size)) { return true }
+      },
+      Operation.Fill { size, isVolatile, .. } => {
+        if (isVolatile || mayMeet(f, x, root, offset, 4, f.operandsOf(ids[i])[0], 0, size)) { return true }
+      },
+      _ => { if (inst.operation.hasSideEffects() || inst.operation.readsState()) { return true } },
+    }
+  }
+  return false
+}
+
+// Whether the pair at `offset` past `root` that position `at` of the block of the writes reads was, or is before the
+// next turn, written in parts. Reading it whole would wait until the parts have reached the cache.
+fn isWrittenInParts(x: &Finder, at: usize, root: u64, offset: u64, but: &Root) -> bool {
+  const writes = x.writes.asSlice()
+  var later: [2]bool = { false, false }
+  for (var i = writeFrom(x, at > 64 ? at - 64 : 0usize); i < writes.len && writes[i].at < at + MOST_BETWEEN; i++) {
+    const write = &writes[i]
+    if (write.base != root || write.size == 0 || write.id == but.stores[0] || write.id == but.stores[1]) { continue }
+    if ((write.offset - offset >= 8 && offset - write.offset >= write.size) || (offset - write.offset < write.size && offset + 8 - write.offset <= write.size)) { continue }
+    if (write.at < at) { return true }
+    if (write.size == 4 && write.offset == offset) { later[0] = true }
+    else if (write.size == 4 && write.offset == offset + 4) { later[1] = true }
+    else { return true }
+  }
+  return later[0] != later[1]
+}
+
+// Whether a register that holds `value` holds nothing else above it than what this function calculated.
+fn isClean(f: &SsaFunction, graph: &SsaGraph, x: &mut Finder, value: u64, depth: usize) -> Result<bool, AllocError> {
+  if (value == none() || f.isConstant(value)) { return .Ok(true) }
+  if (depth == 0) { return .Ok(false) }
+  if (x.clean.len() < f.valueCount()) { try x.clean.pushRepeated(UNKNOWN, f.valueCount() - x.clean.len()) }
+  const known = x.clean.asSlice()[@cast<usize>(value)]
+  if (known != UNKNOWN) { return .Ok(known == CLEAN) }
+  // A loop that comes back here adds nothing.
+  x.clean.asMutSlice()[@cast<usize>(value)] = CLEAN
+  var found = false
+  const made = f.valueRef(value)
+  if (made.definition == Definition.Parameter) {
+    found = true
+    const before = graph.predecessorsOf(made.owner)
+    for (var i: usize = 0; i < before.len && found; i++) {
+      const edges = f.block(before[i]).edges.asSlice()
+      for (var e: usize = 0; e < edges.len && found; e++) {
+        if (edges[e].block == made.owner) { found = try isClean(f, graph, x, edges[e].arguments.asSlice()[made.index], depth - 1) }
+      }
+    }
+  } else if (made.definition == Definition.InstResult) {
+    const id = made.owner
+    const ops = f.operandsOf(id)
+    found = match f.instructionRef(id).operation {
+      Operation.Load { .. } => true,
+      Operation.Splat { .. } => isPair(made.kind),
+      Operation.Shuffle { .. } => isPair(made.kind),
+      Operation.Cast { operation } => (operation == Cast.SIToFP || operation == Cast.UIToFP) && f.kindOf(ops[0]).bits <= 64,
+      Operation.Negate | Operation.SquareRoot | Operation.Extract => try isClean(f, graph, x, ops[0], depth - 1),
+      // It keeps what the register of the left one has above.
+      Operation.Binary { operation } => try isClean(f, graph, x, ops[0], depth - 1)
+        && ((!isPair(made.kind) && (operation == Binary.Sub || operation == Binary.SDiv || operation == Binary.UDiv)) || try isClean(f, graph, x, ops[1], depth - 1)),
+      Operation.Insert => isPair(made.kind) && try isClean(f, graph, x, ops[0], depth - 1) && try isClean(f, graph, x, ops[1], depth - 1),
+      Operation.Select => try isClean(f, graph, x, ops[1], depth - 1) && try isClean(f, graph, x, ops[2], depth - 1),
+      _ => false,
+    }
+  }
+  x.clean.asMutSlice()[@cast<usize>(value)] = found ? CLEAN : DIRTY
+  return .Ok(found)
+}
+
+// The pair that `value` is a lane of, or none.
+fn pairOf(f: &SsaFunction, value: u64, lane: &mut u64) -> u64 {
+  const id = f.producerOf(value)
+  if (id == NOWHERE || f.instructionRef(id).removed) { return none() }
+  if let Operation.Extract = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    if (isPair(f.kindOf(ops[0])) && f.isBits(ops[1]) && f.constantOf(ops[1]).low < 2) {
+      *lane = f.constantOf(ops[1]).low
+      return ops[0]
+    }
+  }
+  return none()
+}
+
+// Whether instructions `one` and `other` do the same to singles.
+fn areAlike(f: &SsaFunction, one: usize, other: usize) -> bool {
+  const first = f.instructionRef(one)
+  const second = f.instructionRef(other)
+  if (first.removed || second.removed || !isSingle(first.kind) || !isSingle(second.kind) || f.isStrictFloatOp(one) || f.isStrictFloatOp(other)) { return false }
+  match first.operation {
+    Operation.Binary { operation } => {
+      if (operation != Binary.Add && operation != Binary.Sub && operation != Binary.Mul && operation != Binary.SDiv) { return false }
+      if let Operation.Binary { operation: second } = second.operation { return operation == second }
+    },
+    Operation.Negate => { if let Operation.Negate = second.operation { return true } },
+    Operation.SquareRoot => { if let Operation.SquareRoot = second.operation { return true } },
+    _ => {},
+  }
+  return false
+}
+
+// Whether loads `low` and `high` read singles that lie side by side, in this order.
+fn areNeighbours(f: &SsaFunction, low: usize, high: usize) -> bool {
+  var here = none()
+  var there = none()
+  const start = wordLaneAddr(f, f.operandsOf(low)[0], offsetOf(f, low), &mut here)
+  return wordLaneAddr(f, f.operandsOf(high)[0], offsetOf(f, high), &mut there) == start + 4 && here == there
+}
+
+fn isPlainLoad(f: &SsaFunction, id: usize) -> bool {
+  if (f.instructionRef(id).removed) { return false }
+  if let Operation.Load { isVolatile, .. } = f.instructionRef(id).operation { return !isVolatile }
+  return false
+}
+
+// How well `one` and `other` go together as the lanes of a pair.
+fn likeness(f: &SsaFunction, one: u64, other: u64, depth: usize) -> usize {
+  if (one == other) { return 4 }
+  if (f.isConstant(one) || f.isConstant(other)) { return f.isConstant(one) && f.isConstant(other) ? 2usize : 0usize }
+  var low = 0u64
+  var high = 0u64
+  const whole = pairOf(f, one, &mut low)
+  if (whole != none()) { return pairOf(f, other, &mut high) != whole ? 0usize : low == 0 && high == 1 ? 5usize : 3usize }
+  const first = f.producerOf(one)
+  const second = f.producerOf(other)
+  if (first == NOWHERE || second == NOWHERE || f.instructionRef(first).block != f.instructionRef(second).block) { return 0 }
+  if (isPlainLoad(f, first) && isPlainLoad(f, second)) { return areNeighbours(f, first, second) ? 5usize : areNeighbours(f, second, first) ? 3usize : 1usize }
+  if (!areAlike(f, first, second)) { return 0 }
+  if (depth == 0) { return 2 }
+  const left = f.operandsOf(first)
+  const right = f.operandsOf(second)
+  var best = 2usize
+  for (var i: usize = 0; i < left.len; i++) {
+    for (var j: usize = 0; j < right.len; j++) {
+      const found = likeness(f, left[i], right[j], depth - 1)
+      if (found > 1 && best < 2 + found / 2) { best = 2 + found / 2 }
+    }
+  }
+  return best
+}
+
+fn isKeptApart(x: &Finder, one: u64, other: u64) -> bool {
+  const apart = x.apart.asSlice()
+  for (var i: usize = 0; i + 1 < apart.len; i += 2) { if (apart[i] == one && apart[i + 1] == other) { return true } }
+  return false
+}
+
+fn keepApart(x: &mut Finder, node: usize) -> Result<bool, AllocError> {
+  const lanes = x.nodes.asSlice()[node].lanes
+  return x.apart.pushSlice(lanes[..])
+}
+
+fn addNode(x: &mut Finder, form: Form, one: u64, other: u64, block: usize) -> Result<usize, AllocError> {
+  try x.nodes.push(Node {
+    .form = form, .lanes = { one, other }, .ids = { NOWHERE, NOWHERE }, .kids = { NOWHERE, NOWHERE }, .mask = { 0, 1 },
+    .whole = none(), .root = none(), .offset = 0, .block = block, .at = 0, .need = NOWHERE, .isAhead = false, .isPlaced = false, .isSeen = false,
+    .isAsked = { false, false }, .made = none(),
+  })
+  return .Ok(x.nodes.len() - 1)
+}
+
+// Where the two loads can become one: before the returned position, or `NOWHERE`.
+fn placeOfLoads(f: &SsaFunction, x: &Finder, low: usize, high: usize, root: u64, offset: u64) -> usize {
+  const at = x.at.asSlice()
+  const isUp = at[low] < at[high]
+  const first = at[isUp ? low : high]
+  const last = at[isUp ? high : low]
+  if (!isWritten(f, x, first + 1, last, root, isUp ? offset + 4 : offset)) { return first + 1 }
+  if (!isWritten(f, x, first + 1, last, root, isUp ? offset : offset + 4)) { return last + 1 }
+  return NOWHERE
+}
+
+// Finds how to have `one` and `other` as a pair for something in `block`.
+fn build(f: &SsaFunction, graph: &SsaGraph, x: &mut Finder, root: &Root, one: u64, other: u64, block: usize, depth: usize) -> Result<usize, AllocError> {
+  for (var i: usize = 0; i < x.nodes.len(); i++) {
+    const node = &x.nodes.asSlice()[i]
+    if (node.lanes[0] != one || node.lanes[1] != other) { continue }
+    if (node.block == block || node.form == Form.Loaded || node.form == Form.Made) { return .Ok(i) }
+  }
+  for (var i = @cast<usize>(one) < x.lastKept.len() ? x.lastKept.asSlice()[@cast<usize>(one)] : NOWHERE; i != NOWHERE; i = x.kept.asSlice()[i].next) {
+    const kept = x.kept.asSlice()[i]
+    if (kept.lanes[1] != other || !graph.dominates(kept.block, block)) { continue }
+    const node = try addNode(x, Form.Kept, one, other, block)
+    x.nodes.asMutSlice()[node].whole = kept.value
+    return .Ok(node)
+  }
+  if (one == other) { return addNode(x, Form.Same, one, other, block) }
+  var mask: [2]u64 = { 0, 1 }
+  const whole = pairOf(f, one, &mut mask[0])
+  if (whole != none() && pairOf(f, other, &mut mask[1]) == whole) {
+    const held = try addNode(x, Form.Held, one, other, block)
+    const node = &mut x.nodes.asMutSlice()[held]
+    node.whole = whole
+    node.mask = mask
+    return .Ok(held)
+  }
+  const first = f.producerOf(one)
+  const second = f.producerOf(other)
+  if (first == NOWHERE || second == NOWHERE || first == second || depth == 0 || x.nodes.len() + 2 >= MOST_NODES || isKeptApart(x, one, other)
+    || f.instructionRef(first).block != f.instructionRef(second).block) { return addNode(x, Form.Joined, one, other, block) }
+  const home = f.instructionRef(first).block
+  if (isPlainLoad(f, first) && isPlainLoad(f, second)) {
+    const isUp = areNeighbours(f, first, second)
+    if (!isUp && areNeighbours(f, second, first)) {
+      const turned = try build(f, graph, x, root, other, one, block, depth)
+      if (x.nodes.asSlice()[turned].form != Form.Loaded) { return addNode(x, Form.Joined, one, other, block) }
+      const node = try addNode(x, Form.Turned, one, other, block)
+      x.nodes.asMutSlice()[node].kids[0] = turned
+      x.nodes.asMutSlice()[node].mask = { 1, 0 }
+      return .Ok(node)
+    }
+    if (isUp && x.member.asSlice()[first] == 0 && x.member.asSlice()[second] == 0) {
+      var base = none()
+      const offset = wordLaneAddr(f, f.operandsOf(first)[0], offsetOf(f, first), &mut base)
+      try listWrites(f, x, home)
+      const at = placeOfLoads(f, x, first, second, base, offset)
+      if (at != NOWHERE && !isWrittenInParts(x, at, base, offset, root)) {
+        const loaded = try addNode(x, Form.Loaded, one, other, home)
+        const node = &mut x.nodes.asMutSlice()[loaded]
+        node.ids = { first, second }
+        node.root = base
+        node.offset = offset
+        node.at = at
+        node.isPlaced = true
+        x.member.asMutSlice()[first] = loaded + 1
+        x.member.asMutSlice()[second] = loaded + 1
+        return .Ok(loaded)
+      }
+    }
+    return addNode(x, Form.Joined, one, other, block)
+  }
+  if (!areAlike(f, first, second) || x.member.asSlice()[first] != 0 || x.member.asSlice()[second] != 0) { return addNode(x, Form.Joined, one, other, block) }
+  const left = f.operandsOf(first)
+  const right = f.operandsOf(second)
+  const count = left.len
+  const upper: [2]u64 = { left[0], count == 2 ? left[1] : none() }
+  var lower: [2]u64 = { right[0], count == 2 ? right[1] : none() }
+  if let Operation.Binary { operation } = f.instructionRef(first).operation {
+    // The upper lanes would divide by zero.
+    if (operation == Binary.SDiv && upper[1] != lower[1]) { return addNode(x, Form.Joined, one, other, block) }
+    if (operation == Binary.Add || operation == Binary.Mul) {
+      // Most of the time nothing speaks for the other order.
+      if (likeness(f, upper[0], lower[1], 0) + likeness(f, upper[1], lower[0], 0) > 1
+        && likeness(f, upper[0], lower[1], 1) + likeness(f, upper[1], lower[0], 1) > likeness(f, upper[0], lower[0], 1) + likeness(f, upper[1], lower[1], 1)) {
+        lower = { right[1], right[0] }
+      }
+    }
+  }
+  const made = try addNode(x, Form.Made, one, other, home)
+  x.nodes.asMutSlice()[made].ids = { first, second }
+  x.member.asMutSlice()[first] = made + 1
+  x.member.asMutSlice()[second] = made + 1
+  for (var i: usize = 0; i < count; i++) {
+    const kid = try build(f, graph, x, root, upper[i], lower[i], home, depth - 1)
+    x.nodes.asMutSlice()[made].kids[i] = kid
+  }
+  return .Ok(made)
+}
+
+fn isMadeIn(f: &SsaFunction, value: u64, block: usize) -> bool {
+  const id = f.producerOf(value)
+  return id != NOWHERE && f.instructionRef(id).block == block
+}
+
+// The most that node `i` can save with all below it, before it is known where the pairs go and who else reads
+// their singles.
+fn hopeOf(f: &SsaFunction, x: &mut Finder, i: usize) -> i64 {
+  if (x.nodes.asSlice()[i].isSeen) { return 0 }
+  const node = &mut x.nodes.asMutSlice()[i]
+  node.isSeen = true
+  const kids = node.kids
+  const id = node.ids[0]
+  // Only outside of the loop it costs less.
+  const isHere = isMadeIn(f, node.lanes[0], node.block) || isMadeIn(f, node.lanes[1], node.block)
+  var hope: i64 = match node.form {
+    Form.Joined => isHere ? -2i64 : -1i64,
+    Form.Same => f.isConstant(node.lanes[0]) ? 0i64 : isHere ? -2i64 : -1i64,
+    Form.Held => 3i64,
+    Form.Kept => 0i64,
+    Form.Turned => -2i64,
+    Form.Loaded => 2i64,
+    Form.Made => match f.instructionRef(id).operation {
+      Operation.Binary { operation } => operation == Binary.SDiv ? 6i64 : 2i64,
+      Operation.SquareRoot => 6i64,
+      _ => 2i64,
+    },
+  }
+  for (var k: usize = 0; k < 2; k++) { if (kids[k] != NOWHERE) { hope += hopeOf(f, x, kids[k]) } }
+  return hope > -2 ? hope : -2i64
+}
+
+// The node of an operation that `value` is a lane of, or `NOWHERE`.
+fn madeBy(f: &SsaFunction, x: &Finder, value: u64) -> usize {
+  const id = f.producerOf(value)
+  if (id == NOWHERE || x.member.asSlice()[id] == 0) { return NOWHERE }
+  const node = x.member.asSlice()[id] - 1
+  return x.nodes.asSlice()[node].form == Form.Made ? node : NOWHERE
+}
+
+// Has pairs of singles that are lanes of another pair in the making taken from there. Keeps a pair apart
+// where that does not work.
+fn turnLanes(f: &SsaFunction, x: &mut Finder) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < x.nodes.len(); i++) {
+    const node = x.nodes.asSlice()[i]
+    if (node.form != Form.Joined && node.form != Form.Same) { continue }
+    const one = madeBy(f, x, node.lanes[0])
+    const other = madeBy(f, x, node.lanes[1])
+    if (one == NOWHERE && other == NOWHERE) { continue }
+    if (one != other) {
+      try keepApart(x, one != NOWHERE ? one : other)
+      continue
+    }
+    const lanes = x.nodes.asSlice()[one].lanes
+    const changed = &mut x.nodes.asMutSlice()[i]
+    changed.form = Form.Turned
+    changed.kids[0] = one
+    changed.mask = { node.lanes[0] == lanes[0] ? 0u64 : 1u64, node.lanes[1] == lanes[0] ? 0u64 : 1u64 }
+  }
+  return .Ok(true)
+}
+
+// The block where `value` is defined, and the position after its definition.
+fn homeOf(f: &SsaFunction, x: &Finder, value: u64, at: &mut usize) -> usize {
+  *at = 0
+  const known = f.valueRef(value)
+  if (known.definition == Definition.InstResult) {
+    *at = x.at.asSlice()[known.owner] + 1
+    return f.instructionRef(known.owner).block
+  }
+  return known.definition == Definition.Parameter ? known.owner : 0usize
+}
+
+// Finds where node `i`, made of `one` and `other` as they are, goes: to where it is needed, or outside of the loop.
+fn placeOutside(f: &SsaFunction, graph: &SsaGraph, x: &mut Finder, i: usize, one: u64, other: u64) {
+  const block = x.nodes.asSlice()[i].block
+  var at = 0usize
+  var home = homeOf(f, x, one, &mut at)
+  if (one != other && !f.isConstant(other)) {
+    var secondAt = 0usize
+    const second = homeOf(f, x, other, &mut secondAt)
+    if (second == home) { at = at > secondAt ? at : secondAt }
+    else if (second == block || (home != block && graph.dominates(home, second)) || f.isConstant(one)) {
+      home = second
+      at = secondAt
+    }
+  }
+  const node = &mut x.nodes.asMutSlice()[i]
+  node.isPlaced = true
+  node.isAhead = home != block && x.loops.asSlice()[home] < x.loops.asSlice()[block]
+  if (home == block || node.isAhead) {
+    node.block = home
+    node.at = at
+  } else { node.at = node.need == NOWHERE ? 0usize : node.need }
+}
+
+// Finds where in their blocks the nodes are needed first, `end` being where the root needs its own.
+fn findNeeds(f: &SsaFunction, x: &mut Finder, top: usize, end: usize) {
+  const own = x.at.asSlice()
+  const nodes = x.nodes.asMutSlice()
+  nodes[top].need = end
+  for (var i: usize = 0; i < nodes.len; i++) {
+    var need = nodes[i].need
+    if (nodes[i].form == Form.Made) { need = own[nodes[i].ids[0]] < own[nodes[i].ids[1]] ? own[nodes[i].ids[0]] : own[nodes[i].ids[1]] }
+    for (var k: usize = 0; k < 2; k++) {
+      const kid = nodes[i].kids[k]
+      if (kid != NOWHERE && nodes[kid].block == nodes[i].block && nodes[kid].need > need) { nodes[kid].need = need }
+    }
+  }
+}
+
+// Finds where every node goes, kids first.
+fn placeNode(f: &SsaFunction, graph: &SsaGraph, x: &mut Finder, i: usize) {
+  const node = x.nodes.asSlice()[i]
+  if (node.isPlaced) { return }
+  if (node.form == Form.Joined || node.form == Form.Same) {
+    placeOutside(f, graph, x, i, node.lanes[0], node.lanes[1])
+    return
+  }
+  if (node.form == Form.Held || node.form == Form.Kept) {
+    placeOutside(f, graph, x, i, node.whole, node.whole)
+    return
+  }
+  var at = 0usize
+  if (node.form == Form.Made) {
+    const own = x.at.asSlice()
+    at = own[node.ids[0]] < own[node.ids[1]] ? own[node.ids[0]] : own[node.ids[1]]
+  }
+  for (var k: usize = 0; k < 2; k++) {
+    if (node.kids[k] == NOWHERE) { continue }
+    placeNode(f, graph, x, node.kids[k])
+    const kid = &x.nodes.asSlice()[node.kids[k]]
+    if (kid.block == node.block && kid.at > at) { at = kid.at }
+  }
+  x.nodes.asMutSlice()[i].at = at
+  x.nodes.asMutSlice()[i].isPlaced = true
+}
+
+// Finds which lanes of nodes something else reads. Keeps a pair apart that something reads too early.
+fn askLanes(f: &SsaFunction, x: &mut Finder, root: &Root) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < x.nodes.len(); i++) {
+    const node = x.nodes.asSlice()[i]
+    const isLoad = node.form == Form.Loaded
+    if (!isLoad && node.form != Form.Made) { continue }
+    var isEarly = false
+    for (var k: usize = 0; k < 2 && !isEarly; k++) {
+      var isAsked = x.isAtExit.asSlice()[@cast<usize>(node.lanes[k])]
+      for (var use = x.heads.asSlice()[@cast<usize>(node.lanes[k])]; use != NOWHERE; use = x.next.asSlice()[use]) {
+        const id = x.owners.asSlice()[use]
+        if (f.instructionRef(id).removed || isRoot(root, id)) { continue }
+        const from = x.member.asSlice()[id]
+        if (from != 0 && x.nodes.asSlice()[from - 1].form == Form.Made) { continue }
+        if (!isLoad && f.instructionRef(id).block == node.block && x.at.asSlice()[id] < node.at) {
+          isEarly = true
+          break
+        }
+        isAsked = true
+      }
+      if (isAsked) { x.nodes.asMutSlice()[i].isAsked[k] = true }
+    }
+    if (isEarly) { try keepApart(x, i) }
+  }
+  // Singles put together are read on their own.
+  for (var i: usize = 0; i < x.nodes.len(); i++) {
+    const node = x.nodes.asSlice()[i]
+    if (node.form != Form.Joined && node.form != Form.Same) { continue }
+    for (var k: usize = 0; k < 2; k++) {
+      const id = f.producerOf(node.lanes[k])
+      if (id == NOWHERE || x.member.asSlice()[id] == 0) { continue }
+      const from = x.member.asSlice()[id] - 1
+      const lane: usize = x.nodes.asSlice()[from].lanes[0] == node.lanes[k] ? 0 : 1
+      x.nodes.asMutSlice()[from].isAsked[lane] = true
+    }
+  }
+  return .Ok(true)
+}
+
+// Whether the single `value`, loaded for one operation alone, is read by that operation.
+fn isReadInPlace(f: &SsaFunction, x: &Finder, value: u64) -> bool {
+  const use = x.heads.asSlice()[@cast<usize>(value)]
+  if (use == NOWHERE || x.next.asSlice()[use] != NOWHERE || x.isAtExit.asSlice()[@cast<usize>(value)]) { return false }
+  const id = x.owners.asSlice()[use]
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    if (ops[1] == value) { return true }
+    if (operation != Binary.Add && operation != Binary.Mul) { return false }
+    const right = f.producerOf(ops[1])
+    return right == NOWHERE || !isPlainLoad(f, right)
+  }
+  return false
+}
+
+// Whether nothing but nodes reads lane `value` of a pair the function has.
+fn isReadByNodes(f: &SsaFunction, x: &Finder, root: &Root, value: u64) -> bool {
+  if (x.isAtExit.asSlice()[@cast<usize>(value)]) { return false }
+  for (var use = x.heads.asSlice()[@cast<usize>(value)]; use != NOWHERE; use = x.next.asSlice()[use]) {
+    const id = x.owners.asSlice()[use]
+    if (f.instructionRef(id).removed || isRoot(root, id)) { continue }
+    const from = x.member.asSlice()[id]
+    if (from == 0 || x.nodes.asSlice()[from - 1].form != Form.Made) { return false }
+  }
+  return true
+}
+
+// What node `i` alone saves, in halves of an instruction. Below zero it costs.
+fn savingOf(f: &SsaFunction, graph: &SsaGraph, x: &mut Finder, root: &Root, i: usize) -> Result<i64, AllocError> {
+  const node = x.nodes.asSlice()[i]
+  match node.form {
+    Form.Joined => {
+      const isTidy = try isClean(f, graph, x, node.lanes[0], MOST_CHAIN) && try isClean(f, graph, x, node.lanes[1], MOST_CHAIN)
+      return .Ok(node.isAhead ? -1i64 : isTidy ? -2i64 : -4i64)
+    },
+    Form.Same => { return .Ok(f.isConstant(node.lanes[0]) ? 0i64 : node.isAhead ? -1i64 : -2i64) },
+    Form.Held => {
+      var saved: i64 = node.mask[0] == 0 && node.mask[1] == 1 && try isClean(f, graph, x, node.whole, MOST_CHAIN) ? 0 : -2
+      for (var k: usize = 0; k < 2; k++) {
+        if (isReadByNodes(f, x, root, node.lanes[k])) { saved += node.mask[k] == 0 ? 1i64 : 2i64 }
+      }
+      return .Ok(saved)
+    },
+    Form.Kept => { return .Ok(0) },
+    Form.Turned => { return .Ok(-2) },
+    Form.Loaded => {
+      var saved: i64 = -2
+      for (var k: usize = 0; k < 2; k++) { if (!node.isAsked[k]) { saved += isReadInPlace(f, x, node.lanes[k]) ? 1i64 : 2i64 } }
+      return .Ok(saved)
+    },
+    Form.Made => {
+      var saved: i64 = match f.instructionRef(node.ids[0]).operation {
+        Operation.Binary { operation } => operation == Binary.SDiv ? 6i64 : 2i64,
+        Operation.SquareRoot => 6i64,
+        _ => 2i64,
+      }
+      if (node.isAsked[0]) { saved -= 1 }
+      if (node.isAsked[1]) { saved -= 2 }
+      return .Ok(saved)
+    },
+  }
+}
+
+// What node `i` saves with all below it that was not counted yet. Keeps the lowest pairs apart that cost more than
+// to put their two singles together.
+fn weigh(f: &SsaFunction, graph: &SsaGraph, x: &mut Finder, root: &Root, i: usize) -> Result<i64, AllocError> {
+  if (x.nodes.asSlice()[i].isSeen) { return .Ok(0) }
+  x.nodes.asMutSlice()[i].isSeen = true
+  const node = x.nodes.asSlice()[i]
+  const before = x.apart.len()
+  var saved = try savingOf(f, graph, x, root, i)
+  for (var k: usize = 0; k < 2; k++) { if (node.kids[k] != NOWHERE) { saved += try weigh(f, graph, x, root, node.kids[k]) } }
+  const canPart = node.form == Form.Made || node.form == Form.Loaded
+  if (canPart && saved < -2 && x.apart.len() == before
+    && (saved < -4 || (try isClean(f, graph, x, node.lanes[0], MOST_CHAIN) && try isClean(f, graph, x, node.lanes[1], MOST_CHAIN)))) { try keepApart(x, i) }
+  return .Ok(saved)
+}
+
+fn forget(x: &mut Finder) {
+  const nodes = x.nodes.asSlice()
+  const member = x.member.asMutSlice()
+  for (var i: usize = 0; i < nodes.len; i++) {
+    for (var k: usize = 0; k < 2; k++) { if (nodes[i].ids[k] != NOWHERE) { member[nodes[i].ids[k]] = 0 } }
+  }
+  x.nodes.clear()
+}
+
+// Adds an instruction to `block` before what was at position `at`, after all that was added there before.
+fn addAt(f: &mut SsaFunction, x: &mut Finder, block: usize, at: usize, operation: Operation, kind: Kind, operands: &[u64], place: u64) -> Result<u64, AllocError> {
+  var position = at
+  const added = x.added.asSlice()
+  for (var i: usize = 0; i + 1 < added.len; i += 2) { if (added[i] == block && added[i + 1] <= at) { position += 1 } }
+  try x.added.push(block)
+  try x.added.push(at)
+  return f.insertInstruction(block, position, operation, kind, operands, place)
+}
+
+fn makeNode(f: &mut SsaFunction, graph: &SsaGraph, x: &mut Finder, i: usize, place: u64) -> Result<u64, AllocError> {
+  const node = x.nodes.asSlice()[i]
+  if (node.made != none()) { return .Ok(node.made) }
+  const pair = twoSingles()
+  var made = none()
+  match node.form {
+    Form.Kept => { made = node.whole },
+    Form.Same => {
+      if (f.isBits(node.lanes[0])) { made = try f.exactConstant(pair, f.constantOf(node.lanes[0]).low, 0) }
+      else {
+        const one: [1]u64 = { node.lanes[0] }
+        made = try addAt(f, x, node.block, node.at, Operation.Splat { .count = 2 }, pair, one[..], place)
+      }
+    },
+    Form.Joined => {
+      const isTidy = try isClean(f, graph, x, node.lanes[0], MOST_CHAIN) && try isClean(f, graph, x, node.lanes[1], MOST_CHAIN)
+      const second = try f.integer(32, 1)
+      const one: [1]u64 = { node.lanes[0] }
+      const both = try addAt(f, x, node.block, node.at, Operation.Splat { .count = 2 }, pair, one[..], place)
+      const parts: [3]u64 = { both, node.lanes[1], second }
+      made = try addAt(f, x, node.block, node.at, Operation.Insert, pair, parts[..], place)
+      if (!isTidy) {
+        const how = try f.shuffleOperation(node.mask[..])
+        const twice: [2]u64 = { made, made }
+        made = try addAt(f, x, node.block, node.at, how, pair, twice[..], place)
+      }
+    },
+    Form.Held | Form.Turned => {
+      made = node.form == Form.Held ? node.whole : try makeNode(f, graph, x, node.kids[0], place)
+      if (node.form == Form.Turned || node.mask[0] != 0 || node.mask[1] != 1 || !try isClean(f, graph, x, made, MOST_CHAIN)) {
+        const how = try f.shuffleOperation(node.mask[..])
+        const twice: [2]u64 = { made, made }
+        made = try addAt(f, x, node.block, node.at, how, pair, twice[..], place)
+      }
+    },
+    Form.Loaded => {
+      const from: [1]u64 = { node.root }
+      const load = Operation.Load { .offset = node.offset, .alignment = 4, .isVolatile = false }
+      const own = f.instructionRef(node.ids[0]).place
+      made = try addAt(f, x, node.block, node.at, load, pair, from[..], own)
+    },
+    Form.Made => {
+      const operation = f.instructionRef(node.ids[0]).operation
+      const own = f.instructionRef(node.ids[0]).place
+      var kids: [2]u64 = {}
+      const count: usize = node.kids[1] == NOWHERE ? 1 : 2
+      for (var k: usize = 0; k < count; k++) { kids[k] = try makeNode(f, graph, x, node.kids[k], own) }
+      made = try addAt(f, x, node.block, node.at, operation, pair, kids[..count], own)
+    },
+  }
+  // `whole` itself may still give way to another pair.
+  if (node.form == Form.Joined || node.form == Form.Same || (node.form == Form.Held && made != node.whole)) {
+    const first = @cast<usize>(node.lanes[0])
+    if (x.lastKept.len() <= first) { try x.lastKept.pushRepeated(NOWHERE, f.valueCount() - x.lastKept.len()) }
+    try x.kept.push(Kept { .lanes = node.lanes, .block = node.block, .value = made, .next = x.lastKept.asSlice()[first] })
+    x.lastKept.asMutSlice()[first] = x.kept.len() - 1
+  }
+  x.nodes.asMutSlice()[i].made = made
+  return .Ok(made)
+}
+
+// Has all that reads `from` read `to` instead.
+fn redirect(f: &mut SsaFunction, x: &mut Finder, from: u64, to: u64) -> Result<bool, AllocError> {
+  try listOperands(f, x)
+  var use = x.heads.asSlice()[@cast<usize>(from)]
+  x.heads.asMutSlice()[@cast<usize>(from)] = NOWHERE
+  while (use != NOWHERE) {
+    const after = x.next.asSlice()[use]
+    const id = x.owners.asSlice()[use]
+    const start = f.instructionRef(id).operandStart
+    f.setOperand(id, use - start, to)
+    x.next.asMutSlice()[use] = x.heads.asSlice()[@cast<usize>(to)]
+    x.heads.asMutSlice()[@cast<usize>(to)] = use
+    use = after
+  }
+  if (x.isAtExit.asSlice()[@cast<usize>(from)]) {
+    x.isAtExit.asMutSlice()[@cast<usize>(from)] = false
+    x.isAtExit.asMutSlice()[@cast<usize>(to)] = true
+    for (var b: usize = 0; b < f.blockCount(); b++) { f.replaceExitUses(b, from, to) }
+  }
+  return .Ok(true)
+}
+
+// Whether `root` stores a pair the function has, whatever is above it in its register.
+fn isStoredAsHeld(x: &Finder, root: &Root, top: usize) -> bool {
+  const node = &x.nodes.asSlice()[top]
+  return root.stores[0] != NOWHERE && node.form == Form.Held && node.mask[0] == 0 && node.mask[1] == 1
+}
+
+fn change(f: &mut SsaFunction, graph: &SsaGraph, x: &mut Finder, root: &Root, top: usize, base: u64, offset: u64) -> Result<bool, AllocError> {
+  x.added.clear()
+  var place = 0u64
+  if (root.insert != NOWHERE) { place = f.instructionRef(root.insert).place }
+  if (root.stores[0] != NOWHERE) { place = f.instructionRef(root.stores[0]).place }
+  const made = isStoredAsHeld(x, root, top) ? x.nodes.asSlice()[top].whole : try makeNode(f, graph, x, top, place)
+  if (root.stores[0] != NOWHERE) {
+    const at = x.at.asSlice()
+    const last = at[root.stores[0]] > at[root.stores[1]] ? root.stores[0] : root.stores[1]
+    const where = at[last]
+    const block = f.instructionRef(last).block
+    const parts: [2]u64 = { made, base }
+    _ = try addAt(f, x, block, where, Operation.Store { .offset = offset, .alignment = 4, .isVolatile = false }, Kind.unit(), parts[..], place)
+    f.remove(root.stores[0])
+    f.remove(root.stores[1])
+  }
+  for (var i: usize = 0; i < x.nodes.len(); i++) {
+    const node = x.nodes.asSlice()[i]
+    if (!node.isSeen) { continue }
+    const isLoad = node.form == Form.Loaded
+    if (!isLoad && node.form != Form.Made) { continue }
+    for (var k: usize = 0; k < 2; k++) {
+      if (node.isAsked[k]) {
+        if (isLoad) { continue }
+        const lane = try f.integer(32, @cast<u64>(k))
+        const from: [2]u64 = { node.made, lane }
+        const own = f.instructionRef(node.ids[k]).place
+        const single = try addAt(f, x, node.block, node.at, Operation.Extract, oneSingle(), from[..], own)
+        try redirect(f, x, node.lanes[k], single)
+      }
+    }
+  }
+  for (var i: usize = 0; i < x.nodes.len(); i++) {
+    const node = x.nodes.asSlice()[i]
+    for (var k: usize = 0; k < 2; k++) {
+      if (node.ids[k] != NOWHERE && !(node.isAsked[k] && node.form == Form.Loaded)) { f.remove(node.ids[k]) }
+    }
+  }
+  if (root.insert != NOWHERE) {
+    const whole = f.instructionRef(root.insert).result
+    try redirect(f, x, whole, made)
+    f.remove(root.insert)
+    if (root.splat != NOWHERE) { f.remove(root.splat) }
+  }
+  try listOperands(f, x)
+  x.written = NOWHERE
+  const added = x.added.asSlice()
+  var done = NOWHERE
+  for (var i: usize = 0; i < added.len; i += 2) {
+    const block = added[i]
+    if (block == done) { continue }
+    done = block
+    const ids = f.block(block).instructions.asSlice()
+    for (var j: usize = 0; j < ids.len; j++) { x.at.asMutSlice()[ids[j]] = j }
+  }
+  return .Ok(true)
+}
+
+// Tries to have what `root` starts from as a pair.
+fn attempt(f: &mut SsaFunction, graph: &SsaGraph, x: &mut Finder, root: &Root) -> Result<bool, AllocError> {
+  const isStored = root.stores[0] != NOWHERE
+  var base = none()
+  var offset = 0u64
+  var end = NOWHERE
+  var block = 0usize
+  if (isStored) {
+    offset = wordLaneAddr(f, f.operandsOf(root.stores[0])[1], offsetOf(f, root.stores[0]), &mut base)
+    const at = x.at.asSlice()
+    const isUp = at[root.stores[0]] < at[root.stores[1]]
+    const first = root.stores[isUp ? 0 : 1]
+    end = at[root.stores[isUp ? 1 : 0]]
+    block = f.instructionRef(first).block
+    if (isTouched(f, x, block, at[first] + 1, end, base, isUp ? offset : offset + 4, root.stores[..])) { return .Ok(false) }
+  } else if (root.insert != NOWHERE) {
+    end = x.at.asSlice()[root.insert]
+    block = f.instructionRef(root.insert).block
+  }
+  x.apart.clear()
+  var isDone = false
+  for (var tries: usize = 0; tries < MOST_TRIES && !isDone; tries++) {
+    const lanes = root.lanes
+    const top = try build(f, graph, x, root, lanes[0], lanes[1], block, MOST_DEPTH)
+    const form = x.nodes.asSlice()[top].form
+    if (form == Form.Joined || (form == Form.Same && !isStored)) { break }
+    // Two stores side by side, or what puts a pair together. The two that are added up are taken out of theirs.
+    const most: i64 = !isStored && root.insert == NOWHERE ? -3 : form == Form.Held ? 4 : 2
+    if (most + hopeOf(f, x, top) < 2) { break }
+    for (var i: usize = 0; i < x.nodes.len(); i++) { x.nodes.asMutSlice()[i].isSeen = false }
+    const before = x.apart.len()
+    try turnLanes(f, x)
+    if (x.apart.len() == before) {
+      findNeeds(f, x, top, end)
+      for (var i: usize = 0; i < x.nodes.len(); i++) { placeNode(f, graph, x, i) }
+      try askLanes(f, x, root)
+    }
+    if (x.apart.len() == before) {
+      const node = x.nodes.asSlice()[top]
+      if (end != NOWHERE && node.block == block && node.at > end) { break }
+      // Two stores side by side, or what puts a pair together.
+      const own: i64 = isStoredAsHeld(x, root, top) && !try isClean(f, graph, x, node.whole, MOST_CHAIN) ? 4 : isStored || root.insert != NOWHERE ? 2 : 0
+      const saved = own + try weigh(f, graph, x, root, top)
+      if (x.apart.len() == before) {
+        if (saved < 2) { break }
+        try change(f, graph, x, root, top, base, offset)
+        isDone = true
+      }
+    }
+    forget(x)
+  }
+  forget(x)
+  return .Ok(isDone)
+}
+
+// A store of a single.
+struct Stored { id: usize, block: usize, base: u64, offset: u64 }
+
+// What of a function the attempts start from: its stores of singles, sorted, what puts pairs together, and the sums
+// of singles.
+owned struct Starts {
+  stores: Vec<Stored>,
+  inserts: Vec<usize>,
+  sums: Vec<usize>,
+}
+
+fn inOrder(one: &Stored, other: &Stored) -> SortOrder {
+  if (one.block != other.block) { return one.block < other.block ? SortOrder.Less : SortOrder.Greater }
+  if (one.base != other.base) { return one.base < other.base ? SortOrder.Less : SortOrder.Greater }
+  if (one.offset != other.offset) { return one.offset < other.offset ? SortOrder.Less : SortOrder.Greater }
+  return one.id < other.id ? SortOrder.Less : SortOrder.Greater
+}
+
+fn nothing() -> Root { return Root { .stores = { NOWHERE, NOWHERE }, .insert = NOWHERE, .splat = NOWHERE, .lanes = { none(), none() } } }
+
+// Joins the stores of singles side by side.
+fn joinStores(f: &mut SsaFunction, graph: &SsaGraph, x: &mut Finder, stores: &[Stored]) -> Result<bool, AllocError> {
+  var changed = false
+  for (var i: usize = 0; i + 1 < stores.len; i++) {
+    const low = &stores[i]
+    if (f.instructionRef(low.id).removed || !graph.reaches(low.block)) { continue }
+    var best = NOWHERE
+    var distance = NOWHERE
+    const at = x.at.asSlice()
+    for (var j = i + 1; j < stores.len && j < i + MOST_STORES; j++) {
+      const high = &stores[j]
+      if (high.block != low.block || high.base != low.base || high.offset > low.offset + 4) { break }
+      if (high.offset != low.offset + 4 || f.instructionRef(high.id).removed) { continue }
+      const away = at[high.id] > at[low.id] ? at[high.id] - at[low.id] : at[low.id] - at[high.id]
+      if (away < distance) {
+        distance = away
+        best = high.id
+      }
+    }
+    if (best == NOWHERE) { continue }
+    var root = nothing()
+    root.stores = { low.id, best }
+    root.lanes = { f.operandsOf(low.id)[0], f.operandsOf(best)[0] }
+    if (try attempt(f, graph, x, &root)) { changed = true }
+  }
+  return .Ok(changed)
+}
+
+// Whether instruction `id` adds two singles, or subtracts one.
+fn isSum(f: &SsaFunction, id: usize) -> bool {
+  const inst = f.instructionRef(id)
+  if let Operation.Binary { operation } = inst.operation {
+    return !inst.removed && isSingle(inst.kind) && (operation == Binary.Add || operation == Binary.Sub)
+  }
+  return false
+}
+
+// Whether the operations that make `one` and `other` are alike, and on pairs that are there or neighbours in memory,
+// at least in part.
+fn isPromising(f: &SsaFunction, one: u64, other: u64) -> bool {
+  const first = f.producerOf(one)
+  const second = f.producerOf(other)
+  if (first == NOWHERE || second == NOWHERE || first == second || !areAlike(f, first, second)) { return false }
+  const left = f.operandsOf(first)
+  const right = f.operandsOf(second)
+  for (var i: usize = 0; i < left.len; i++) {
+    for (var j: usize = 0; j < right.len; j++) {
+      if (left[i] == right[j]) { continue }
+      if (likeness(f, left[i], right[j], 0) >= 3) { return true }
+      // One step further, as for the square of a difference.
+      const here = f.producerOf(left[i])
+      const there = f.producerOf(right[j])
+      if (here == NOWHERE || there == NOWHERE || !areAlike(f, here, there)) { continue }
+      const inner = f.operandsOf(here)
+      const outer = f.operandsOf(there)
+      for (var k: usize = 0; k < inner.len; k++) { if (inner[k] != outer[k] && likeness(f, inner[k], outer[k], 0) >= 3) { return true } }
+    }
+  }
+  return false
+}
+
+// Finds two values in `lanes` that `sum` adds up, itself or along with the sum before it, and that a pair could be.
+fn findSummands(f: &SsaFunction, sum: usize, lanes: &mut [2]u64) -> bool {
+  const ops = f.operandsOf(sum)
+  if (isPromising(f, ops[0], ops[1])) {
+    *lanes = { ops[0], ops[1] }
+    return true
+  }
+  for (var k: usize = 0; k < 2; k++) {
+    const before = f.producerOf(ops[k])
+    if (before == NOWHERE || !isSum(f, before)) { continue }
+    const earlier = f.operandsOf(before)
+    for (var i: usize = 0; i < 2; i++) {
+      if (isPromising(f, earlier[1 - i], ops[1 - k])) {
+        *lanes = { earlier[1 - i], ops[1 - k] }
+        return true
+      }
+    }
+  }
+  return false
+}
+
+// The square that `sum` adds to `+0.0`, or `none()`. A square is never `-0.0`, which that would turn into `+0.0`,
+// so the sum is the square itself: the start of a sum of squares.
+fn firstSquare(f: &SsaFunction, sum: usize) -> u64 {
+  if let Operation.Binary { operation } = f.instructionRef(sum).operation { if (operation != Binary.Add) { return none() } }
+  if (f.isStrictFloatOp(sum)) { return none() }
+  const ops = f.operandsOf(sum)
+  for (var k: usize = 0; k < 2; k++) {
+    if (!f.isBits(ops[k]) || (f.constantOf(ops[k]).low & 0xffffffff) != 0) { continue }
+    const id = f.producerOf(ops[1 - k])
+    if (id == NOWHERE || f.isStrictFloatOp(id)) { continue }
+    if let Operation.Binary { operation } = f.instructionRef(id).operation {
+      const factors = f.operandsOf(id)
+      if (operation == Binary.Mul && factors[0] == factors[1]) { return ops[1 - k] }
+    }
+  }
+  return none()
+}
+
+// Finds what attempts could start from, in one look at every instruction. Answers whether there are two singles stored
+// side by side, or put together, or worth to be added up from a pair.
+fn findStarts(f: &SsaFunction, starts: &mut Starts) -> Result<bool, AllocError> {
+  const all = f.instructionSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    const inst = &all[i]
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Store { offset, isVolatile, .. } => {
+        const ops = f.operandsOf(i)
+        if (isVolatile || !isSingle(f.kindOf(ops[0]))) { continue }
+        var base = none()
+        const start = wordLaneAddr(f, ops[1], offset, &mut base)
+        _ = try starts.stores.push(Stored { .id = i, .block = inst.block, .base = base, .offset = start })
+      },
+      Operation.Insert => { if (isPair(inst.kind)) { _ = try starts.inserts.push(i) } },
+      Operation.Binary { operation } => {
+        if ((operation == Binary.Add || operation == Binary.Sub) && isSum(f, i)) { _ = try starts.sums.push(i) }
+      },
+      _ => {},
+    }
+  }
+  sortBy<Stored>(starts.stores.asMutSlice(), inOrder)
+  if (!starts.inserts.isEmpty()) { return .Ok(true) }
+  const stores = starts.stores.asSlice()
+  for (var i: usize = 0; i + 1 < stores.len; i++) {
+    if (stores[i].block == stores[i + 1].block && stores[i].base == stores[i + 1].base && stores[i].offset + 4 == stores[i + 1].offset) { return .Ok(true) }
+  }
+  var lanes: [2]u64 = {}
+  for (var i: usize = 0; i < starts.sums.len(); i++) { if (findSummands(f, *starts.sums.at(i), &mut lanes)) { return .Ok(true) } }
+  return .Ok(false)
+}
+
+/// Whether [`join`] may find something: two singles stored in one block, or put together, or two sums. One short
+/// look at every instruction.
+pub fn mayJoin(f: &SsaFunction) -> bool {
+  const all = f.instructionSlice()
+  const operands = f.operandsSlice()
+  var last = NOWHERE
+  var sums: usize = 0
+  for (var i: usize = 0; i < all.len; i++) {
+    const inst = &all[i]
+    match inst.operation {
+      Operation.Binary { operation } => {
+        if (operation != Binary.Add || !inst.kind.isFloat() || inst.removed || !isSingle(inst.kind)) { continue }
+        sums += 1
+        if (sums == 2) { return true }
+      },
+      Operation.Store { .. } => {
+        if (inst.removed || !isSingle(f.kindOf(operands[inst.operandStart]))) { continue }
+        if (last == inst.block) { return true }
+        last = inst.block
+      },
+      Operation.Insert => { if (!inst.removed && isPair(inst.kind)) { return true } },
+      _ => {},
+    }
+  }
+  return false
+}
+
+/// Calculates with pairs of singles where that takes fewer instructions. Answers whether it changed any.
+pub fn join(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var starts = Starts { .stores = Vec<Stored>.new(a), .inserts = Vec<usize>.new(a), .sums = Vec<usize>.new(a) }
+  if (!(try findStarts(f, &mut starts))) { return .Ok(false) }
+  var x = emptyFinder(a)
+  try listOperands(f, &mut x)
+  markExits(f, &mut x)
+  for (var b: usize = 0; b < f.blockCount(); b++) { numberBlock(f, &mut x, b) }
+  _ = try escapes(f, graph, &mut x.escaped, &mut x.captured)
+  try countLoops(f, graph, &mut x)
+  var changed = try joinStores(f, graph, &mut x, starts.stores.asSlice())
+  for (var i: usize = 0; i < starts.inserts.len(); i++) {
+    const id = *starts.inserts.at(i)
+    const inst = f.instructionRef(id)
+    if (inst.removed || !graph.reaches(inst.block)) { continue }
+    var root = nothing()
+    root.insert = id
+    const under = f.operandsOf(id)[0]
+    const use = x.heads.asSlice()[@cast<usize>(under)]
+    if (f.producerOf(under) != NOWHERE && x.next.asSlice()[use] == NOWHERE && !x.isAtExit.asSlice()[@cast<usize>(under)]) {
+      if let Operation.Splat { .. } = f.instructionRef(f.producerOf(under)).operation { root.splat = f.producerOf(under) }
+    }
+    root.lanes = { laneValue(f, inst.result, 0), laneValue(f, inst.result, 1) }
+    if (root.lanes[0] == none() || root.lanes[1] == none() || !isSingle(f.kindOf(root.lanes[0])) || !isSingle(f.kindOf(root.lanes[1]))) { continue }
+    if (try attempt(f, graph, &mut x, &root)) { changed = true }
+  }
+  // Sums, of products mostly.
+  var before: [2]u64 = { none(), none() }
+  for (var i: usize = 0; i < starts.sums.len(); i++) {
+    const id = *starts.sums.at(i)
+    if (f.instructionRef(id).removed || !graph.reaches(f.instructionRef(id).block)) { continue }
+    const square = firstSquare(f, id)
+    if (square != none()) {
+      const sum = f.instructionRef(id).result
+      try redirect(f, &mut x, sum, square)
+      f.remove(id)
+      changed = true
+      continue
+    }
+    var root = nothing()
+    if (!findSummands(f, id, &mut root.lanes) || (root.lanes[0] == before[0] && root.lanes[1] == before[1])) { continue }
+    before = root.lanes
+    if (try attempt(f, graph, &mut x, &root)) { changed = true }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+// What of `f` is left after dead code is gone: loads, stores, splats, inserts, shuffles, lanes taken out, calculations.
+fn countAll(f: &mut SsaFunction) -> [7]usize {
+  const graph = expectOk(SsaGraph.of(f.allocator(), f))
+  _ = expectOk(ssa_dead_code.eliminate(f, &graph))
+  expectNone(expectOk(verify.check(f.allocator(), f)))
+  var counts: [7]usize = {}
+  for (var id: usize = 0; id < f.instructionCount(); id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    const kind: usize = match inst.operation {
+      Operation.Load { .. } => 0,
+      Operation.Store { .. } => 1,
+      Operation.Splat { .. } => 2,
+      Operation.Insert => 3,
+      Operation.Shuffle { .. } => 4,
+      Operation.Extract => 5,
+      Operation.Binary { .. } => 6,
+      _ => 7,
+    }
+    if (kind < 7) { counts[kind] += 1 }
+  }
+  return counts
+}
+
+fn expectCounts(f: &mut SsaFunction, wanted: &[7]usize) {
+  const counts = countAll(f)
+  for (var i: usize = 0; i < 7; i++) { expectEqual(counts[i], wanted[i]) }
+}
+}
+
+test "ssa_float_pairs adds to a pair that was loaded as it is" {
+  const a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "sum", 64))
+  f.setResult(twoSingles())
+  const from = expectOk(f.argument(Kind.address(64)))
+  const more = expectOk(f.argument(Kind.address(64)))
+  _ = expectOk(f.newBlock())
+  f.startBlock(0)
+  const one = expectOk(f.load(twoSingles(), from, 0, 4))
+  const other = expectOk(f.load(twoSingles(), more, 0, 4))
+  var sums: [2]u64 = {}
+  const second = expectOk(f.integer(32, 1))
+  for (var k: usize = 0; k < 2; k++) {
+    const lane = expectOk(f.integer(32, @cast<u64>(k)))
+    const x = expectOk(f.extractElement(one, lane))
+    const y = expectOk(f.extractElement(other, lane))
+    sums[k] = expectOk(f.binary(Binary.Add, x, y))
+  }
+  const low = expectOk(f.splat(sums[0], 2))
+  const both = expectOk(f.insertElement(low, sums[1], second))
+  _ = expectOk(f.ret(both))
+  _ = expectOk(f.finish())
+  const graph = expectOk(SsaGraph.of(a, &f))
+  expectTrue(expectOk(join(&mut f, &graph)))
+  const wanted: [7]usize = { 2, 0, 0, 0, 0, 0, 1 }
+  expectCounts(&mut f, &wanted)
+}
+
+static if (Build.isTest) {
+// `p[k] = p[k] + v[k] * t` for two singles side by side, `v` right behind `p`. 1: something else is written
+// before the second one is loaded. 2: `v` is loaded before anything is written, and the first sum is returned
+// as well. 3: `v` may be what was written. 4: the first sum is written elsewhere before the second is there.
+// 5: the stores are volatile.
+fn moved(variant: usize) -> SsaFunction {
+  var f = expectOk(SsaFunction.make(testAlloc(), "move", 64))
+  const single = Kind.floating(32)
+  f.setResult(single)
+  const p = expectOk(f.argument(Kind.address(64)))
+  const apart = expectOk(f.argument(Kind.address(64)))
+  const other = expectOk(f.argument(Kind.address(64)))
+  const t = expectOk(f.argument(single))
+  _ = expectOk(f.newBlock())
+  f.startBlock(0)
+  const v = variant == 3 ? apart : expectOk(f.offset(p, 8))
+  var sums: [2]u64 = {}
+  var speeds: [2]u64 = {}
+  if (variant == 2) { for (var k: usize = 0; k < 2; k++) { speeds[k] = expectOk(f.load(single, v, @cast<u64>(4 * k), 4)) } }
+  for (var k: usize = 0; k < 2; k++) {
+    const at = @cast<u64>(4 * k)
+    const speed = variant == 2 ? speeds[k] : expectOk(f.load(single, v, at, 4))
+    const before = expectOk(f.load(single, p, at, 4))
+    const way = expectOk(f.binary(Binary.Mul, speed, t))
+    // The other way around, as a sum may be.
+    sums[k] = expectOk(k == 0 ? f.binary(Binary.Add, before, way) : f.binary(Binary.Add, way, before))
+    if (variant == 5) { _ = expectOk(f.storeVolatile(sums[k], p, at, 4)) }
+    else { _ = expectOk(f.store(sums[k], p, at, 4)) }
+    if ((variant == 1 || variant == 4) && k == 0) { _ = expectOk(f.store(variant == 1 ? t : sums[0], other, 0, 4)) }
+  }
+  _ = expectOk(f.ret(variant == 2 ? sums[0] : t))
+  _ = expectOk(f.finish())
+  return f
+}
+}
+
+test "ssa_float_pairs moves a point by a pair where nothing is in the way" {
+  for (var variant: usize = 0; variant < 6; variant++) {
+    var f = moved(variant)
+    const graph = expectOk(SsaGraph.of(testAlloc(), &f))
+    expectTrue(mayJoin(&f))
+    const changed = expectOk(join(&mut f, &graph))
+    var wanted: [7]usize = { 2, 1, 1, 0, 0, variant == 2 ? 1usize : 0usize, 2 }
+    if (variant != 0 && variant != 2) { wanted = { 4, variant == 1 || variant == 4 ? 3usize : 2usize, 0, 0, 0, 0, 4 } }
+    expectTrue(changed == (variant == 0 || variant == 2))
+    expectCounts(&mut f, &wanted)
+  }
+}
+
+test "ssa_float_pairs does not look at functions without two singles side by side" {
+  var f = expectOk(SsaFunction.make(testAlloc(), "one", 64))
+  const p = expectOk(f.argument(Kind.address(64)))
+  const x = expectOk(f.argument(Kind.floating(32)))
+  _ = expectOk(f.newBlock())
+  f.startBlock(0)
+  _ = expectOk(f.store(x, p, 0, 4))
+  _ = expectOk(f.ret(none()))
+  _ = expectOk(f.finish())
+  expectFalse(mayJoin(&f))
+}
+
+test "ssa_float_pairs squares differences in pairs and adds them up in order" {
+  const a = testAlloc()
+  // 1: the sum starts with zero, which is as good as with the first square.
+  for (var variant: usize = 0; variant < 2; variant++) {
+    const single = Kind.floating(32)
+    var f = expectOk(SsaFunction.make(a, "distance", 64))
+    f.setResult(single)
+    const p = expectOk(f.argument(Kind.address(64)))
+    const q = expectOk(f.argument(Kind.address(64)))
+    var sum = expectOk(f.argument(single))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    if (variant == 1) { sum = expectOk(f.exactConstant(single, 0, 0)) }
+    for (var k: u64 = 0; k < 4; k++) {
+      const x = expectOk(f.load(single, p, 4 * k, 4))
+      const y = expectOk(f.load(single, q, 4 * k, 4))
+      const away = expectOk(f.binary(Binary.Sub, x, y))
+      const square = expectOk(f.binary(Binary.Mul, away, away))
+      sum = expectOk(f.binary(Binary.Add, sum, square))
+    }
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(mayJoin(&f))
+    expectTrue(expectOk(join(&mut f, &graph)))
+    const wanted: [7]usize = { 4, 0, 0, 0, 0, 4, variant == 0 ? 8 : 7 }
+    expectCounts(&mut f, &wanted)
+  }
+}
