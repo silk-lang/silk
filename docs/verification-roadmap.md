@@ -682,6 +682,22 @@ on all four targets. The [interface regression](../tools/verify/gaps/prove_dyn_c
 retains the write and the numeric control. The cache revision invalidates
 proofs that lacked this check.
 
+### Checking decisions independently
+
+The [expression comparison](proof-certificates.md) also covers branch
+conditions, switch case tests and indirect call targets in the method
+and the helpers it executes. This covers decisions even if no return
+register carries a value. It still relies on the executed paths and
+does not establish independence of the final memory state.
+
+In a private build using the analyses from `6a20fd10c`, checked mode
+withheld the two proofs involving signed comparisons and the two
+involving function selection. In another build the interface analysis
+ignored branches and switches. Checked mode caught both writes chosen
+by a bit or bits of an address. Z3 agreed on all six differences. The
+numeric controls and a comparison of a whole non-null reference with
+zero still proved in the private builds.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

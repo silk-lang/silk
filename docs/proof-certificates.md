@@ -167,18 +167,23 @@ argument correspondence for indirect calls, memory passed by value,
 or the hidden result address. Builtins handled without staging a call
 have their own rules.
 
-When the address analysis accepts an interface implementation with a
-plain result, the checker also examines its symbolic return registers.
-Let `R(b, x)` be one register, where `b` comprises the exclusive bases
+When the address analysis accepts an interface implementation, the
+checker examines branch conditions, switch case tests and indirect
+call targets observed in its symbolic execution and that of its
+helpers. It excludes contract expressions. For a plain result, the
+checker also examines the symbolic return registers. These observations
+are collected separately for each verification goal.
+
+Let `R(b, x)` be one observation, where `b` comprises the exclusive bases
 and input variables marked as addresses by the memory model. All
 remaining leaves, including the modeled contents of memory, are `x`.
-The checker walks the result expression in operand order and rebuilds
+The checker walks each expression in operand order and rebuilds
 the affected operations with those address leaves replaced by zero.
 It includes `R(b, x) != R(0, x)` in the branch comparison without any
 path assumptions. Zero is used only in the expression comparison.
 
-If this difference is impossible for every register, then for fixed
-`x` and any two choices `b1` and `b2`, both results equal `R(0, x)`.
+If this difference is impossible for every observation, then for fixed
+`x` and any two choices `b1` and `b2`, both values equal `R(0, x)`.
 This establishes independence for those expressions. The unconditional
 comparison may also reject a result that is independent only on valid
 paths. It relies on the original terms, their operand layout and the
