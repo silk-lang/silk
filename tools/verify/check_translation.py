@@ -138,6 +138,31 @@ def inspect(scripts, examples, broken):
     return changes, wrong
 
 
+def replay(compiler, source, stage, answers, table, wrong):
+    log = source.parent / f'{stage}-replay.log'
+    failures = finite.verify(compiler, source, ['-O0', '-j', '1', '--check-solver'], log, answers, table)
+    text = log.read_text()
+    count = re.search(r'^([1-9]\d*) original solver refutations checked, 0 incomplete, (\d+) disagreements$', text, re.M)
+    rejected = re.findall(r'error: `translation\.(\w+)` has a solver disagreement', text)
+    if (not count or int(count[2]) < len(wrong) or set(rejected) != set(wrong)
+            or failures != {name: 'unknown, expected failed' for name in wrong}):
+        raise ValueError(f'unexpected replay result {failures}, see {log}')
+    print(f'{stage}: {count[1]} original refutations checked, disagreements in {rejected}', flush=True)
+    if not wrong:
+        return
+    # Seed the ordinary caches with the known incorrect verdict. A checked
+    # run must recompute both with and without per-contract timings.
+    command = [compiler, 'verify', '--stdlib', common.STDLIB, '--root', str(source.parent),
+               '-O0', '-j', '1', '--filter', 'gap1', str(source)]
+    seed = common.start(command)
+    if seed.code or '1 proved' not in seed.text:
+        raise ValueError(f'could not seed ordinary proof cache: {seed.text}')
+    for flags in ([], ['--timings']):
+        result = common.start([*command, '--check-solver', *flags])
+        if result.code != 3 or 'solver disagreement' not in result.text or '1 unknown' not in result.text:
+            raise ValueError(f'checked verification reused an ordinary proof: {result.text}')
+
+
 def check(silk, folder, faults):
     source = folder / 'translation.silk'
     examples, answers, table, broken = probe(source)
@@ -168,6 +193,8 @@ def check(silk, folder, faults):
                 raise ValueError('the translation fault must change gap2 while preserving all verdicts and valid witnesses')
         elif changes or wrong or failures:
             raise ValueError('solver query or answer differs from exhaustive execution')
+        if stage in ('clean', 'word'):
+            replay(compiler, source, stage, answers, table, wrong)
     count = sum(map(len, broken.values()))
     print(f'check_translation: {len(examples)} contracts, 65536 inputs each, {count} violating rows, '
           f'{len(stages)-1} injected faults caught')

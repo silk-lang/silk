@@ -4,6 +4,18 @@ When `Sat.solve` answers `Unsat`, a second implementation has checked that no as
 
 This guarantee starts at the clauses supplied to `Sat.addClause`. It relies on the checker, the supplied formula and assumptions, and their correct execution. It leaves the translation from Silk to clauses, including symbolic execution, rewriting and bit blasting, in the trusted code. Some questions are answered entirely by those earlier stages. A contract marked `proved` can therefore have zero SAT certificates. See [what a proof takes for granted](verification.md#what-a-proof-takes-for-granted).
 
+## Checking the original solver question
+
+```sh
+silk verify --check-solver --timings --root src src/main.silk
+```
+
+For each nontrivial refutation, Silk now builds a fresh circuit from **all** the facts and query terms supplied to the solver, including facts omitted by the search. No learned clauses carry over. This pass skips substitution, whole-word reasoning, case splitting and approximate circuits. An answer counts only after the SAT checker confirms the refutation. An explicit literal `false` among the inputs contradicts the question directly and needs no replay.
+
+A disagreement or incomplete replay prevents a proof, even on speculative queries or dependencies. A disagreement by itself supplies no source counterexample. The command exits with status 3 unless a failure takes precedence. The replay gets a separate allowance under the same `--budget` setting. A larger budget can help when a circuit is expensive. Replay skips both reading and writing cached proofs and reports. It can be combined with `--audit` to check callers and coverage.
+
+The SAT count includes replay work. The separate line for original questions counts successful replays, incomplete checks and disagreements. A solver question starts **after** term construction. A wrong translation can therefore agree with itself. The check still relies on symbolic execution, term construction, the bit-vector circuit encoding and the SAT checker.
+
 ## What the checker does
 
 [The search](../compiler/src/lang/verify/sat.silk) records every learned clause, even ones it later forgets. [The checker](../compiler/src/lang/verify/rup.silk) keeps its own copy of the original clauses before search simplifies them, and has its own assignments and clause index. The checker infers a literal only by reading a clause whose other literals are all false.

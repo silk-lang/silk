@@ -175,7 +175,7 @@ read.silk:4:21: error: this index is out of bounds
 | 0 | At least one contract was selected and every selected contract is `proved` or `partial`. Audits require full proofs |
 | 1 | A contract or audited caller failed, or required code did not compile |
 | 2 | The command line is wrong |
-| 3 | Something is `conditional`, `unknown` or `not checked`, no contract was selected, or an audit is incomplete |
+| 3 | Something is `conditional`, `unknown` or `not checked`, no contract was selected, or an audit or solver replay is incomplete |
 
 A `requires` that no input satisfies would make every `ensures` true. That is reported as `unknown`, and so is a function that never returns.
 
@@ -391,6 +391,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 | `--filter <text>` | Match text in a contract name such as `main.twice` or an implementation name such as `util.Small.area`. A selected caller still requires all implementations it can use. |
 | `--budget <n>` | Units of solver work for one question, 600000 by default. One contract may use 800000 in all, or `n` if that is more |
 | `--audit` | [Check callers, coverage and assumptions](#audit-callers-and-coverage) |
+| `--check-solver` | [Replay solver refutations](proof-certificates.md#checking-the-original-solver-question) on fresh circuits. Skip cached proofs and reports |
 | `--timings` | Print phase and contract times, cache hits and the number of SAT refutations checked and rejected on this run |
 | `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2. A run over several targets makes a directory for each one in `<dir>`, and a run over the members of a workspace one for each member |
 | `--no-cache` | Prove everything again |
