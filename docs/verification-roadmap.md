@@ -842,6 +842,15 @@ now trigger pattern parsing. All 60 cases across four targets agreed
 with the expected outcomes, including this ordinary match and signed
 and unsigned enums with nonconsecutive labels.
 
+### Counting refutations before replay
+
+Disabling just the replay of original questions in a private build
+left a proof of the byte minimum with three checked obligations and
+a reachability model. The previous collector accepted it with zero
+replays. The independent count identified one missing replay and the
+collector returned `unknown`. Four other contracts legitimately needed
+zero replays and still proved. Ordinary mode was unchanged.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

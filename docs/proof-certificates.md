@@ -469,9 +469,16 @@ The combined question must cover as many items as the clause records
 and executor obligations counted before assembling it. That number can
 be zero, for instance for a function with only a precondition.
 
-Missing records give `unknown` and a diagnostic. These checks catch a
-worker skipping replay altogether. A count cannot detect substitution
-of one item for another or a missing item in the original lists.
+The solver counts each nontrivial refutation when the original search
+proposes it, before the decision to replay. For each worker task the
+collector compares the change in this count with the change in confirmed
+replays. They must agree for a proof. A literal false premise refutes
+the question directly and changes neither count.
+
+Missing records give `unknown` and a diagnostic. This catches a worker
+skipping replay even if it supplied the final reachability model. A
+count cannot detect substitution of one item for another or a missing
+item in the original lists.
 
 ### Rechecking the comparisons externally
 
