@@ -318,6 +318,21 @@ and read a local array and for an indexed call that writes through a
 reference. Together with arithmetic this checks 21 contracts over every
 byte pair and contains 325 violating rows.
 
+### Evidence for branch joins
+
+With the [join checks](proof-certificates.md#checking-branch-joins) added
+after `0fb025db8`, the library at 4,000,000 units retained the verdicts
+in the table. Silk confirmed 5,283 branch comparisons and left 2,465
+unconfirmed. No comparison reported a disagreement. These are counts of
+individual comparisons grouped by goal, including identities.
+
+As a control, a private build selected the opposite guard when two
+complementary paths met. For byte `x < 2`, a function returning one at
+zero and zero otherwise incorrectly proved `result == x` in that build.
+With `--check-solver` the same build returned `unknown`. Silk and Z3 each
+found an assignment violating the join equations. The unchanged build
+reported the contract failure.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

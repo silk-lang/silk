@@ -173,14 +173,14 @@ def inspect(scripts, examples, broken):
     return changes, wrong
 
 
-def integer_checks(folder, names, expected):
+def comparison_checks(folder, names, expected, kind='integer'):
     # The check has no path assumptions. An erroneous translation should
     # have a witness even if the original contracts all kept their verdicts.
     for name in names:
         script = (folder / f'translation.{name}.smt2').read_text()
-        questions = [q for q in questions_of({name: script}) if q[2].startswith('; integer comparison\n')]
+        questions = [q for q in questions_of({name: script}) if q[2].startswith(f'; {kind} comparison\n')]
         if len(questions) != 1 or questions[0][3] != expected or ask((questions[0][2], 5000))[0] != expected:
-            raise ValueError(f'{name}: expected one independently confirmed {expected} integer comparison')
+            raise ValueError(f'{name}: expected one independently confirmed {expected} {kind} comparison')
 
 
 def replay(compiler, source, stage, answers, table, wrong):
@@ -190,7 +190,7 @@ def replay(compiler, source, stage, answers, table, wrong):
         flags.extend(['--smt-out', str(source.parent / 'integers')])
     failures = finite.verify(compiler, source, flags, log, answers, table)
     if stage == 'clean':
-        integer_checks(source.parent / 'integers', answers, 'unsat')
+        comparison_checks(source.parent / 'integers', answers, 'unsat')
     text = log.read_text()
     count = re.search(r'^([1-9]\d*) original solver refutations checked, 0 incomplete, (\d+) disagreements$', text, re.M)
     rejected = re.findall(r'error: `translation\.(\w+)` has a solver disagreement', text)
@@ -229,7 +229,11 @@ def check_arrays(silk, folder):
     complete = re.search(r'^[1-9]\d* original solver refutations checked, 0 incomplete, 0 disagreements$', log.read_text(), re.M)
     if failures or changes or wrong or not complete:
         raise ValueError(f'array translation differs: {failures}, {changes}, {wrong}, see {log}')
-    integer_checks(scripts, answers, 'unsat')
+    comparison_checks(scripts, answers, 'unsat')
+    joins = [name for name, example in examples.items() if example.name in ('merged', 'dispatch')]
+    comparison_checks(scripts, joins, 'unsat', 'branch')
+    if not re.search(r'^[1-9]\d* branch comparisons confirmed, 0 unconfirmed$', log.read_text(), re.M):
+        raise ValueError(f'incomplete branch evidence, see {log}')
     count = sum(map(len, broken.values()))
     print(f'arrays: {len(examples)} contracts, {count} violating rows', flush=True)
     return len(examples), count
@@ -268,7 +272,7 @@ def check(silk, folder, faults):
             comparisons = folder / 'integer-fault'
             result = common.verify(compiler, str(source), '-O0', '--check-solver', '--filter', 'gap',
                                    '--smt-out', str(comparisons))
-            integer_checks(comparisons, ['gap0', 'gap1', 'gap2'], 'sat')
+            comparison_checks(comparisons, ['gap0', 'gap1', 'gap2'], 'sat')
             (folder / 'translation-replay.log').write_text(result.text)
             rejected = re.findall(r'error: `translation\.(gap\d)` disagrees with the reference integer operations', result.text)
             if (result.code != 3 or sorted(rejected) != ['gap0', 'gap1', 'gap2']

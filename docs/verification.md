@@ -393,7 +393,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 | `--filter <text>` | Match text in a contract name such as `main.twice` or an implementation name such as `util.Small.area`. A selected caller still requires all implementations it can use. |
 | `--budget <n>` | Units of solver work for one question, 600000 by default. One contract may use 800000 in all, or `n` if that is more |
 | `--audit` | [Check callers, coverage and assumptions](#audit-callers-and-coverage) |
-| `--check-solver` | [Check integer translations and replay solver refutations](proof-certificates.md#checking-the-original-solver-question) on fresh circuits. Skip cached proofs and reports |
+| `--check-solver` | [Check integer translations and branch joins and replay solver refutations](proof-certificates.md#checking-the-original-solver-question) on fresh circuits. Skip cached proofs and reports |
 | `--timings` | Print phase and contract times, cache hits and the number of SAT refutations checked and rejected on this run |
 | `--smt-out <dir>` | Write the questions of each contract as SMT-LIB 2. A run over several targets makes a directory for each one in `<dir>`, and a run over the members of a workspace one for each member |
 | `--no-cache` | Prove everything again |

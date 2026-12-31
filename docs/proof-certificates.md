@@ -26,11 +26,34 @@ The integer count includes identical handles. All comparisons in a goal count as
 
 The comparison starts with the operands chosen by symbolic execution. Both sides share the term store, bit-vector circuit encoding and SAT checker. It cannot establish that the compiler lowered the right instructions, explored every reachable state, modeled memory and calls correctly, or used valid assumptions. It does not cover floating point, pointer identity shortcuts or the verifier's internal path and memory operations.
 
+### Checking branch joins
+
+When two executions meet, the [path checker](../compiler/src/lang/verify/path.silk)
+builds each path predicate by conjoining its stored steps, without using
+the rules that simplify or join paths. Let `L` and `R` be the incoming
+predicates, `M` the merged predicate and `G` the guard choosing the left
+side. Silk checks both equalities for all assignments.
+
+* `(M && G) == L`
+* `(M && !G) == R`
+
+Together these require that the merged path covers exactly the two
+incoming paths and selects the right side for each input. Checking only
+the union would miss an exchanged guard. For differing result lanes and
+values live on both sides, Silk compares the merged value with a raw
+conditional expression using the same guard.
+
+The comparisons share a separate budget per goal. An incomplete check
+prevents proof. A disagreement also withholds the witness. These checks
+start with the paths and operands supplied to the merge. They do not
+establish that all incoming edges were explored, that the correct values
+were paired, or that memory was merged correctly.
+
 ### Rechecking the integer comparisons externally
 
 Combine `--check-solver` with `--smt-out DIR` to append one marked
-SMT-LIB question to each file with recorded integer operations. The
-question asks if **any** reference operation can differ from Silk's term.
+SMT-LIB question per nonempty group of integer or branch comparisons.
+Each asks if **any** reference operation can differ from Silk's term.
 It has no path assumptions. The comment `; operations N` counts the
 comparisons, including identities. An `unsat` answer establishes equality
 for that formula. A `sat` answer identifies a discrepancy even if both

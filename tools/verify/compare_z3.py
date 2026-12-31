@@ -16,7 +16,7 @@ asked again, in two other ways for 20 s each, which takes some minutes. With `--
 that only one side decided. With `--out DIR` contradictions go to DIR and undecided questions to DIR/open. Equal questions are
 asked once.
 
-With --check-solver, also ask Z3 whether a recorded integer translation can disagree with the direct reference
+With --check-solver, also ask Z3 whether a recorded integer translation or branch join can disagree with the direct reference
 formulas. Either solver finding such an input is an error. This mode applies to CLI entry files, including the
 library and compiler. The embedded tests.silk harness still asks its usual questions.
 
@@ -100,24 +100,23 @@ def exported(silk, path, root, budget, check_solver=False):
         with open(os.path.join(folder, name)) as f:
             scripts[name[:-len('.smt2')]] = f.read()
     if check_solver:
-        counts = re.search(r'^(\d+) integer operations confirmed, (\d+) unconfirmed$', run.text, re.M)
-        confirmed = unconfirmed = refutations = 0
+        totals = {'integer': [0, 0], 'branch': [0, 0]}
+        refutations = 0
         for contract, _, text, answer in questions_of(scripts):
-            if text.startswith('; integer comparison\n'):
-                entry = re.match(r'; integer comparison\n; operations ([1-9]\d*)\n', text)
+            if text.startswith(('; integer comparison\n', '; branch comparison\n')):
+                entry = re.match(r'; (integer|branch) comparison\n; operations ([1-9]\d*)\n', text)
                 if not entry:
-                    stop(f'{contract}: malformed integer comparison')
-                if answer == 'unsat':
-                    confirmed += int(entry[1])
-                else:
-                    unconfirmed += int(entry[1])
+                    stop(f'{contract}: malformed comparison')
+                totals[entry[1]][int(answer != 'unsat')] += int(entry[2])
             elif answer == 'unsat':
                 refutations += 1
         checked = re.search(r'^(\d+) original solver refutations checked,', run.text, re.M)
         if not checked or refutations < int(checked[1]):
             stop(f'{path}: missing solver refutations in export')
-        if not counts or (confirmed, unconfirmed) != tuple(map(int, counts.groups())):
-            stop(f'{path}: exported integer counts differ from the report')
+        for kind, label in [('integer', 'integer operations'), ('branch', 'branch comparisons')]:
+            counts = re.search(rf'^(\d+) {label} confirmed, (\d+) unconfirmed$', run.text, re.M)
+            if not counts or totals[kind] != list(map(int, counts.groups())):
+                stop(f'{path}: exported {kind} counts differ from the report')
         if 'has a solver disagreement' in run.text or 'the SAT checker rejected' in run.text:
             stop(f'{path}: verification reported inconsistent evidence')
     return scripts, last
@@ -229,10 +228,10 @@ def compare(pool, title, scripts, last, options, group):
             if extra in ('sat', 'unsat'):
                 provider, theirs = 'cvc5', extra
         counts[mine, theirs if provider == 'Z3' else 'cvc5 ' + theirs] += 1
-        invalid = text.startswith('; integer comparison\n') and 'sat' in (mine, theirs)
+        invalid = text.startswith(('; integer comparison\n', '; branch comparison\n')) and 'sat' in (mine, theirs)
         if invalid or {mine, theirs} == {'sat', 'unsat'}:
             wrong += 1
-            what = 'INTEGER MISMATCH' if invalid else 'CONTRADICTION'
+            what = text.split()[1].upper() + ' MISMATCH' if invalid else 'CONTRADICTION'
             print(f'{what} in {contract}, question {i}: silk {mine}, {provider} {theirs}')
             if options.out:
                 os.makedirs(options.out, exist_ok=True)
@@ -267,7 +266,7 @@ def main():
     parser.add_argument('--root', help='`--root` for the files, by default the folder of each')
     parser.add_argument('--source', default=os.path.join(common.REPO, 'compiler/src'), help='sources of the compiler')
     parser.add_argument('--budget', type=int, default=600000, help='`--budget` for the files and the standard library')
-    parser.add_argument('--check-solver', action='store_true', help='include reference integer checks for CLI entries')
+    parser.add_argument('--check-solver', action='store_true', help='include integer and branch checks for CLI entries')
     parser.add_argument('--compiler', action='store_true', help='also the compiler, with a budget of 30000000')
     parser.add_argument('--z3-ms', type=int, default=1000, help='time for one question, in milliseconds')
     parser.add_argument('--confirm-unsat', action='store_true', help='require external confirmation of every Silk refutation, using cvc5 if Z3 times out')
