@@ -68,12 +68,11 @@ import c.stmt {
   NO_STMT,
   StaticLocalRecord,
   StmtKind,
-  SwitchCaseEntry,
-  SwitchRecord,
   TypedBody,
   TypedStmt,
   parseFunctionBody,
 }
+import c.switches as Switches
 import c.token as Tok
 import c.token { TokenFile, dialectFromMode }
 import c.type {
@@ -872,6 +871,8 @@ owned struct SsaLowerer {
   sizeSlots: Vec<u64>,
   /// Pre-created SSA basic block index for each `BodyLabelRecord` (user + `case`/`default` labels!).
   labelBlocks: Vec<usize>,
+  /// The blocks of the labels in `TypedUnit.switchCases` that have none in `labelBlocks`, by entry.
+  caseBlocks: Vec<usize>,
   /// Break target stack (for loops & switches).
   breakTargets: Vec<usize>,
   /// Continue target stack (for loops only).
@@ -917,6 +918,8 @@ owned struct SsaLowerer {
   wrapSigned: bool,
   funcNameSym: ByteBuf,
   stmtExprLocalIds: Vec<u32>,
+  /// The variables of statement expressions whose declarations a `switch` can jump past, each followed by its slot.
+  skippedLocals: Vec<u64>,
   stmtExprLocalAddrs: Vec<u64>,
   /// True when computed `goto` (`&&label` / `goto *p`) in this function lowers to native
   /// `Operation.BlockAddress` + `Exit.IndirectBranch` (disabled only when label-diff `&&L1 - &&L2`
@@ -7560,6 +7563,95 @@ impl SsaLowerer {
     }
   }
 
+  /// The block of the label `entry` of a `switch`.
+  fn caseBlock(self: &Self, entry: usize, body: &TypedBody) -> usize {
+    const label = body.typed.switchCases.at(entry).labelId
+    return label != NO_LABEL ? *self.labelBlocks.at(@cast<usize>(label)) : *self.caseBlocks.at(entry)
+  }
+
+  /// Jumps to the label that the value `exprId` of the `switch` in record `idx` meets, or to `afterBlk`.
+  fn lowerDispatch(
+    self: &mut Self,
+    idx: u32,
+    exprId: u32,
+    afterBlk: usize,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (!self.f.isOpen()) { return .Ok(true) }
+    const ctrlV = try self.lowerExpr(exprId, body, unitDecls, session, embedPool, idents)
+    const ctrlKind = self.f.kindOf(ctrlV)
+    // Widen narrow switch control values to 32-bit/64-bit integer for SSA `switch`.
+    const isNarrow = ctrlKind.isInteger() && ctrlKind.bits < 32
+    const swVal = isNarrow ? try self.convertValue(ctrlV, body.typed.exprRef(exprId).ty, session.types.intType(), &session.types) : ctrlV
+    const sw = body.typed.switches.asSlice()[@cast<usize>(idx)]
+    const otherwiseBlk = sw.hasDefault ? self.caseBlock(sw.defaultCase, body) : afterBlk
+    var pairs = Vec<u64>.new(self._alloc)
+    const cases = body.typed.switchCases.asSlice()
+    const swKind = self.f.kindOf(swVal)
+    const swSigned = isSignedCType(&session.types, sw.ctrlTy, &self.target)
+    // First check any GNU case ranges `case lo ... hi:` (`EXT-1`) cleanly!
+    for (var ci = sw.firstCase; ci < sw.endCase; ci++) {
+      const c = cases[ci]
+      if (c.switchIdx == idx && !c.isDefault && c.isRange) {
+        const nextCheckBlk = try self.f.newBlock()
+        const loC = try self.f.labelConstant(swKind, c.value.lo, c.value.hi)
+        const hiC = try self.f.labelConstant(swKind, c.valueEnd.lo, c.valueEnd.hi)
+        const geLo = try self.f.compare((swSigned) ? (Predicate.Sge) : (Predicate.Uge), swVal, loC)
+        const leHi = try self.f.compare((swSigned) ? (Predicate.Sle) : (Predicate.Ule), swVal, hiC)
+        const inRange = try self.f.binary(Binary.And, geLo, leHi)
+        try self.f.branchIf(inRange, self.caseBlock(ci, body), nextCheckBlk)
+        self.f.startBlock(nextCheckBlk)
+      }
+    }
+    for (var ci = sw.firstCase; ci < sw.endCase; ci++) {
+      const c = cases[ci]
+      if (c.switchIdx == idx && !c.isDefault && !c.isRange) {
+        try self.f.addCase(&mut pairs, swVal, swSigned, c.value.lo, c.value.hi, self.caseBlock(ci, body))
+      }
+    }
+    try self.f.switchWide(swVal, swSigned, pairs.asSlice(), otherwiseBlk)
+    return .Ok(true)
+  }
+
+  /// The slot that `skipLocals` made for the variable `decl` of a statement expression, if it did.
+  fn skippedLocal(self: &Self, decl: u32) -> u64 {
+    for (var i = self.skippedLocals.len(); i > 0; i -= 2) {
+      if (*self.skippedLocals.at(i - 2) == @cast<u64>(decl)) { return *self.skippedLocals.at(i - 1) }
+    }
+    return none()
+  }
+
+  /// Makes the slots of the variables in the statement node `nodeId` before a `switch` that can jump past their
+  /// declarations. It cannot jump past one with a run-time size.
+  fn skipLocals(self: &mut Self, nodeId: u32, body: &TypedBody, session: &DeclSession) -> Result<bool, AllocError> {
+    if (nodeId == ~0u32) { return .Ok(true) }
+    const nd = body.typed.getStmtExprNode(nodeId)
+    match nd.kind {
+      StmtExprNodeKind.LocalDecl => {
+        if (nd.localDeclId == NO_DECL || session.types.hasRunTimeSize(nd.localTy)) { return .Ok(true) }
+        const lay = try self.layoutOf(&session.types, nd.localTy)
+        const slot = try self.f.slotOf(lay.size, maxU64(lay.align, @cast<u64>(nd.localAlign)))
+        try self.skippedLocals.push(@cast<u64>(nd.localDeclId))
+        _ = try self.skippedLocals.push(slot)
+      },
+      StmtExprNodeKind.Block => {
+        for (var i: u32 = 0; i < nd.childrenLen; i++) {
+          try self.skipLocals(body.typed.stmtExprChildren.asSlice()[nd.childrenStart + i], body, session)
+        }
+      },
+      StmtExprNodeKind.For | StmtExprNodeKind.If | StmtExprNodeKind.While | StmtExprNodeKind.DoWhile | StmtExprNodeKind.Case => {
+        try self.skipLocals(nd.bodyNode, body, session)
+        _ = try self.skipLocals(nd.auxNode, body, session)
+      },
+      _ => {},
+    }
+    return .Ok(true)
+  }
+
   /// Lowers one nested statement node inside a GNU statement expression `({ ... })` (`EXT-1`).
   fn lowerStmtExprNode(
     self: &mut Self,
@@ -7591,7 +7683,10 @@ impl SsaLowerer {
         const lay = try self.layoutOf(&session.types, isSized ? nd.localTy : SsaLowerer.vlaElementType(&session.types, nd.localTy))
         const align = maxU64(lay.align, @cast<u64>(nd.localAlign))
         var slot = none()
-        if (isSized) { slot = try self.f.slotOf(lay.size, align) }
+        if (isSized) {
+          slot = self.skippedLocal(nd.localDeclId)
+          if (slot == none()) { slot = try self.f.slotOf(lay.size, align) }
+        }
         else {
           const size = try self.sizeOf(&session.types, nd.localTy)
           const before = try emitStackSave(&mut self.f)
@@ -7646,7 +7741,12 @@ impl SsaLowerer {
         return .Ok(lastVal)
       },
       StmtExprNodeKind.If => {
-        if (!self.f.isOpen()) { return .Ok(none()) }
+        if (!self.f.isOpen()) {
+          if (!Switches.hasCase(&body.typed, nodeId)) { return .Ok(none()) }
+          // No path leads here, but one leads to the label, and from there to what follows.
+          const unreached = try self.f.newBlock()
+          self.f.startBlock(unreached)
+        }
         const thenBlk = try self.f.newBlock()
         const mergeBlk = try self.f.newBlock()
         var elseBlk: usize = 0usize
@@ -7752,6 +7852,35 @@ impl SsaLowerer {
           if (self.f.isOpen()) { try self.f.jump(dst) }
         }
         return .Ok(none())
+      },
+      StmtExprNodeKind.Switch => {
+        // Only its own labels are in it, so nothing leads there without it.
+        if (!self.f.isOpen()) { return .Ok(none()) }
+        const sw = body.typed.switches.asSlice()[@cast<usize>(nd.entry)]
+        const afterBlk = try self.f.newBlock()
+        while (self.caseBlocks.len() < sw.endCase) { try self.caseBlocks.push(~0usize) }
+        for (var i = sw.firstCase; i < sw.endCase; i++) {
+          if (body.typed.switchCases.at(i).switchIdx == nd.entry) {
+            const target = try self.f.newBlock()
+            self.caseBlocks.asMutSlice()[i] = target
+          }
+        }
+        const skipped = self.skippedLocals.len()
+        try self.skipLocals(nd.bodyNode, body, session)
+        try self.lowerDispatch(nd.entry, nd.exprId, afterBlk, body, unitDecls, session, embedPool, idents)
+        try self.breakTargets.push(afterBlk)
+        _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
+        _ = self.breakTargets.pop()
+        self.skippedLocals.truncate(skipped)
+        if (self.f.isOpen()) { try self.f.jump(afterBlk) }
+        self.f.startBlock(afterBlk)
+        return .Ok(none())
+      },
+      StmtExprNodeKind.Case => {
+        const target = *self.caseBlocks.at(@cast<usize>(nd.entry))
+        if (self.f.isOpen()) { try self.f.jump(target) }
+        self.f.startBlock(target)
+        return self.lowerStmtExprNode(nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
       },
       StmtExprNodeKind.Return => {
         _ = try self.lowerReturn(nd.exprId, body, unitDecls, session, embedPool, idents)
@@ -8206,17 +8335,10 @@ impl SsaLowerer {
         return self.lowerReturn(st.exprId, body, unitDecls, session, embedPool, idents)
       },
       StmtKind.If => {
+        // No path leads here, but one can lead to a label in a branch, and from there to what follows.
         if (!self.f.isOpen()) {
-          // Still lower nested statements so any user/case labels inside are defined!
-          const deadThen = try self.f.newBlock()
-          self.f.startBlock(deadThen)
-          try self.lowerStmt(st.bodyStmt, body, unitDecls, session, embedPool, idents)
-          if (st.auxStmt != NO_STMT) {
-            const deadElse = try self.f.newBlock()
-            self.f.startBlock(deadElse)
-            try self.lowerStmt(st.auxStmt, body, unitDecls, session, embedPool, idents)
-          }
-          return .Ok(true)
+          const unreached = try self.f.newBlock()
+          self.f.startBlock(unreached)
         }
         const thenBlk = try self.f.newBlock()
         const mergeBlk = try self.f.newBlock()
@@ -8242,56 +8364,7 @@ impl SsaLowerer {
       },
       StmtKind.Switch => {
         const afterBlk = try self.f.newBlock()
-        if (self.f.isOpen()) {
-          const ctrlV = try self.lowerExpr(st.exprId, body, unitDecls, session, embedPool, idents)
-          const ctrlEx = body.typed.exprRef(st.exprId)
-          const ctrlKind = self.f.kindOf(ctrlV)
-          // Widen narrow switch control values to 32-bit/64-bit integer for SSA `switch`.
-          var swVal: u64 = 0
-          if (ctrlKind.isInteger() && ctrlKind.bits < 32) {
-            swVal = try self.convertValue(ctrlV, ctrlEx.ty, session.types.intType(), &session.types)
-          } else {
-            swVal = ctrlV
-          }
-          const swRec = body.switches.asSlice()[@cast<usize>(st.switchIdx)]
-          var otherwiseBlk: usize = 0usize
-          if (swRec.hasDefault && swRec.defaultLabelId != NO_LABEL) {
-            otherwiseBlk = self.labelBlocks.asSlice()[@cast<usize>(swRec.defaultLabelId)]
-          } else {
-            otherwiseBlk = afterBlk
-          }
-          var pairs = Vec<u64>.new(self._alloc)
-          const cases = body.switchCases.asSlice()
-          var ci = 0usize
-          const swKind = self.f.kindOf(swVal)
-          const swSigned = isSignedCType(&session.types, swRec.ctrlTy, &self.target)
-          // First check any GNU case ranges `case lo ... hi:` (`EXT-1`) cleanly!
-          while (ci < cases.len) {
-            const c = cases[ci]
-            if (c.switchIdx == st.switchIdx && !c.isDefault && c.isRange && c.labelId != NO_LABEL) {
-              const targetBlk = self.labelBlocks.asSlice()[@cast<usize>(c.labelId)]
-              const nextCheckBlk = try self.f.newBlock()
-              const loC = try self.f.labelConstant(swKind, c.value.lo, c.value.hi)
-              const hiC = try self.f.labelConstant(swKind, c.valueEnd.lo, c.valueEnd.hi)
-              const geLo = try self.f.compare((swSigned) ? (Predicate.Sge) : (Predicate.Uge), swVal, loC)
-              const leHi = try self.f.compare((swSigned) ? (Predicate.Sle) : (Predicate.Ule), swVal, hiC)
-              const inRange = try self.f.binary(Binary.And, geLo, leHi)
-              try self.f.branchIf(inRange, targetBlk, nextCheckBlk)
-              self.f.startBlock(nextCheckBlk)
-            }
-            ci = ci + 1usize
-          }
-          ci = 0usize
-          while (ci < cases.len) {
-            const c = cases[ci]
-            if (c.switchIdx == st.switchIdx && !c.isDefault && !c.isRange && c.labelId != NO_LABEL) {
-              const targetBlk = self.labelBlocks.asSlice()[@cast<usize>(c.labelId)]
-              try self.f.addCase(&mut pairs, swVal, swSigned, c.value.lo, c.value.hi, targetBlk)
-            }
-            ci = ci + 1usize
-          }
-          try self.f.switchWide(swVal, swSigned, pairs.asSlice(), otherwiseBlk)
-        }
+        try self.lowerDispatch(st.switchIdx, st.exprId, afterBlk, body, unitDecls, session, embedPool, idents)
         try self.breakTargets.push(afterBlk)
         try self.lowerStmt(st.bodyStmt, body, unitDecls, session, embedPool, idents)
         _ = self.breakTargets.pop()
@@ -8816,6 +8889,7 @@ pub fn lowerFunctionBodyInto(
     .localAddrs = localAddrs,
     .sizeSlots = sizeSlots,
     .labelBlocks = labelBlocks,
+    .caseBlocks = Vec<usize>.new(a),
     .breakTargets = Vec<usize>.new(a),
     .continueTargets = Vec<usize>.new(a),
     .cleanupStack = Vec<u32>.new(a),
@@ -8845,6 +8919,7 @@ pub fn lowerFunctionBodyInto(
     .wrapSigned = session.features.wrapSigned,
     .funcNameSym = ByteBuf.new(a),
     .stmtExprLocalIds = Vec<u32>.new(a),
+    .skippedLocals = Vec<u64>.new(a),
     .stmtExprLocalAddrs = Vec<u64>.new(a),
     .useRealIndirectBr = useRealIndirectBr,
     .indirectDests = indirectDests,
