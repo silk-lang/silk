@@ -97,11 +97,23 @@ or residual coefficient leaves the original comparison for the circuit.
 The exported formula keeps the original equality even when cancellation
 succeeds, so external solvers can check the rule on each application.
 
+The checker also verifies the width of a stored value and the bits
+selected by a smaller read. A fixed offset `i` selects bits starting
+at `8*i`. For a symbolic offset the reference multiplies by eight before
+resizing the bit index, shifting right and extracting the requested low
+bits. For a read fully within a store of at most 16 bytes, this index is
+at most 120 and fits the width used for the shift. For a partial overlap,
+the reference assembles the bytes in increasing address order with the
+lowest address least significant. Each byte of a fill must equal the fill
+value. For overlapping pieces of the same unknown input, the checker
+compares the equality added as a fact with direct extraction of the
+corresponding bytes.
+
 These comparisons get a separate budget. They still rely on the region
 and address supplied to the read, the history of writes and the values
 returned by each alternative. They do not independently check alias
-assumptions, disjoint regions, cache hits, or how the bytes of a value
-are assembled. The structural checks on link identity and known ranges
+assumptions, disjoint regions, cache hits, the origin of a copied
+range or whether every needed overlap fact was generated. The structural checks on link identity and known ranges
 appear as Boolean results in the exported question.
 
 ### Checking every recorded obligation of a proposed proof

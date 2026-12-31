@@ -315,8 +315,8 @@ left open. Resolving one refutation does not settle the rest of a contract.
 The [translation check](verification-validation.md#checking-source-translation-and-word-level-answers)
 also compares complete sets of counterexamples for two ways to update
 and read a local array and for an indexed call that writes through a
-reference. Together with arithmetic this checks 21 contracts over every
-byte pair and contains 325 violating rows.
+reference. With the later byte assembly probe and arithmetic this
+checks 24 contracts over every byte pair and contains 328 violating rows.
 
 ### Evidence for branch joins
 
@@ -405,13 +405,30 @@ command after installing `z3-solver` and `bitwuzla` for Python.
 python3 tools/verify/compare_z3.py "$silk" stdlib/tests.silk --root stdlib --budget 4000000 --check-solver --confirm-unsat --fallback bitwuzla -j 2 --z3-ms 300 --out build/checked-memory
 ```
 
+### Reading parts of a stored value
+
+After `495b6021d`, byte assembly and extraction checks confirmed 48,388
+memory comparisons at the same library budget. The other 40,886
+comparisons were in groups left open. Contract totals stayed the same.
+The ten `migrateEntries` instances now have 5,689 memory comparisons,
+all confirmed by Silk and separately checked with Bitwuzla.
+
+The byte probe writes to a selected byte and reads a possibly different
+byte from the same word. The final value also depends on the order of
+both bytes in a 16-bit load. A private build assembling the bytes in
+reverse order incorrectly accepted a contract requiring the reversed
+word. In a second control, indexing in four-bit steps let the verifier
+prove that reading byte one of the number 16 yields one. The correct
+result is zero. The reference comparison caught both discrepancies,
+and Z3 confirmed them.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
    of indirect calls. Preserve evidence requirements for any address that
    may escape.
 2. Check the correspondence between lowered blocks and visited edges,
-   byte assembly and the assumptions that rule out aliasing. Track which
+   copied ranges and the assumptions that rule out aliasing. Track which
    proof steps still depend on those assumptions.
 3. Cover larger collection states, transfer limits, retry and wakeup
    behavior. Keep unsupported targets and language features separate

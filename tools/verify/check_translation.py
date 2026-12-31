@@ -3,7 +3,7 @@
 
     tools/verify/check_translation.py path/to/silk [--faults] [--out DIR]
 
-Each bounded arithmetic, array or callback example has a true bound, one that misses the maximum
+Each bounded arithmetic, array, byte or callback example has a true bound, one that misses the maximum
 and one that misses more values. Python checks the native result and verdict
 on all byte pairs. Z3 compares the SMT query with the set of violating pairs.
 The same verdict and even a valid witness can hide a mistranslated query.
@@ -60,6 +60,12 @@ ARRAYS = [
     Example('indexed', 'x < 64 && y < 4', 'pair[(y >> 1) & 1]', 66,
             lambda x, y: (x < 64) & (y < 4), lambda x, y: (x, x, 2, x + 3)[y],
             'var pair: [2]u8 = { x, y }\n  pair[y & 1] = @cast<u8>(x + y)\n  '),
+    # Patch one byte, read a selected byte and give the two assembled bytes different weights.
+    Example('patched', 'x < 29 && y < 4', 'picked + @cast<u8>(word) + 2 * @cast<u8>(word >> 8)', 89,
+            lambda x, y: (x < 29) & (y < 4), lambda x, y: (2*x + 2, 2*x + 2, 3*x + 5, x + 9)[y],
+            'var word = @cast<u16>(x) | (@cast<u16>(x + 1) << 8)\n'
+            '  var picked = 0u8\n  unsafe {\n    const bytes = @cast<*u8>(&mut word)\n'
+            '    bytes[y & 1] = y\n    picked = bytes[(y >> 1) & 1]\n  }\n  '),
     # Both the return value and the write through a reference depend on the chosen callback.
     Example('dispatch', 'x < 64 && y < 2', 'updated + extra', 65,
             lambda x, y: (x < 64) & (y < 2),

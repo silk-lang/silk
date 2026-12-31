@@ -103,7 +103,7 @@ and `fault-*.log` for the clean and faulty results.
 
 The nightly [translation check](../tools/verify/check_translation.py) compares
 **every counterexample** to the corresponding solver question. It runs
-12 arithmetic contracts, six array contracts and three callback contracts over all 65,536 byte pairs. Subtraction, a weighted sum, integer
+12 arithmetic contracts, six array contracts, three byte contracts and three callback contracts over all 65,536 byte pairs. Subtraction, a weighted sum, integer
 division and remainder each have a true bound and two tighter, false bounds.
 Native Silk executes the body when its precondition holds. Python checks
 the result and predicate for each row, including the decision to skip
@@ -160,6 +160,12 @@ of a branch and a store followed by a read whose indices can coincide.
 It uses a separate reference value for each of four legal index choices.
 The four false array contracts have 16 violating rows.
 
+The byte probe overwrites one byte of a 16-bit word and then reads a
+byte selected by another bit of the input. It combines that read with
+the two bytes of the resulting word. For each of the four legal index
+choices the reference uses one arithmetic expression. Both possible
+write locations and both possible read locations are covered.
+
 The callback probe uses an input byte to select a function from a local
 array. Each callback writes through a mutable reference and returns a
 different number. The caller adds the two values. Python computes those
@@ -171,9 +177,9 @@ the answer must agree with the table for every value of that address.
 
 The checked run must match the full input sets and supply valid witnesses
 for the false bounds. Z3 also checks the [branch comparisons](proof-certificates.md#checking-branch-joins)
-for all 21 arithmetic, array and callback contracts. It checks the
+for all 24 contracts. It checks the
 [memory selection](proof-certificates.md#checking-memory-selection)
-queries for all nine array and callback contracts. Missing
+queries for all 12 array, byte and callback contracts. Missing
 comparisons or incomplete checks fail the run. The scripts are in `translation/arrays/questions/`.
 The checks associate exported byte variables with the two arguments in
 declaration order. They cover particular two-element arrays and leave
