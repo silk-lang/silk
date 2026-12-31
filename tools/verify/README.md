@@ -14,6 +14,7 @@ to run after which change, what each cannot see, and what is still open.
     tools/verify/corpus.py path/to/silk           # programs that try to break the borrow checker
     tools/verify/fuzz_programs.py path/to/silk    # random programs: proofs against real runs
     tools/verify/fuzz_solver.py path/to/silk      # random contracts: Silk against Z3
+    tools/verify/check_bytes.py path/to/silk FILE  # independent source check for small u8 contracts
     tools/verify/check_translation.py path/to/silk # complete counterexample sets against native execution
     tools/verify/check_rules.py path/to/silk      # rewrite rules against Z3
     tools/verify/compare_z3.py path/to/silk       # the questions of the real contracts against Z3
@@ -30,6 +31,10 @@ Needs Python 3.12 or newer and Linux; `gaps.py` needs `valgrind` for run rows
 `check_translation.py`, `fuzz_solver.py`, `check_rules.py` and `compare_z3.py` need Z3
 (`python3 -m pip install z3-solver`). Python, because Z3 has a package for it
 and the rest only starts programs and compares what they print.
+
+[`check_bytes.py`](../../docs/verification-validation.md#checking-a-byte-function-from-source)
+uses Python integer operations to evaluate source directly, independently
+of the Silk compiler under test. It needs no solver package.
 
 The optional `--confirm-unsat` mode of `compare_z3.py` also needs
 `python3 -m pip install cvc5`. See [what the tool confirms](../../docs/proof-certificates.md#rechecking-the-integer-comparisons-externally).

@@ -787,6 +787,23 @@ pairs of signed and unsigned 8-, 16-, 32- and 64-bit types. The check
 also passed a generic identity, a parameter borrowed by a helper and a
 call following a short-circuit precondition.
 
+### Independent source evaluation for byte functions
+
+The [standalone byte checker](verification-validation.md#checking-a-byte-function-from-source)
+can confirm individual claims for a limited class of complete source
+files. This gives a second path to the conclusion even when the compiler
+and solver agree on an incorrect translation. With the earlier checker
+and the repeated-operand change above, Silk reported a proof and the
+source checker found 65,280 violations in 65,536 input pairs. With the
+normal compiler both reported failure. With a missing worker record,
+the source checker withheld confirmation.
+
+A separate native comparison evaluated all byte pairs for 13 functions
+covering every allowed relation and bit operation. Both the returned
+bytes and the truth of the clauses matched on all 851,968 rows at each
+of `-O0` and `-O2`. This validates examples of the implementation. The
+argument for an individual claim uses the complete domain of that file.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

@@ -99,6 +99,74 @@ A stale injection location, build failure or unknown answer fails the control.
 The original sources stay intact. Inspect `finite.silk`, `finite-O*.log`
 and `fault-*.log` for the clean and faulty results.
 
+### Checking a byte function from source
+
+To check your own small functions, save a standalone file such as
+`minimum.silk` and run the [byte checker](../tools/verify/check_bytes.py).
+
+```silk
+fn minimum(x: u8, y: u8) -> u8
+  ensures { result <= x && result <= y }
+{ return x < y ? x : y }
+```
+
+```sh
+python3 tools/verify/check_bytes.py "$silk" minimum.silk
+```
+
+For this example, the checker considers all 65,536 pairs. The claim is
+only that the result is a lower bound. Always returning zero also meets
+this specification. A proof covers exactly the written comparisons.
+
+The tool takes one snapshot and writes it as an isolated `main.silk`.
+Silk runs with `--audit --check-solver --no-cache --timings`. Separately,
+Python reads the snapshot without using Silk's tokens, typed tree, SSA,
+solver questions or witnesses. It accepts the following grammar. Brackets
+denote optional syntax and a star denotes repetition.
+
+```text
+file       = function function*
+function   = fn name ( [name : u8 [, name : u8]] ) -> u8
+             [requires { predicate }] ensures { predicate } { return expression }
+predicate  = comparison (&& comparison)*
+comparison = atom relation atom
+relation   = == | != | < | <= | > | >=
+expression = atom | atom bitop atom | comparison ? atom : atom
+bitop      = "&" | "^" | "|"
+atom       = parameter | decimal byte | result (only in ensures)
+```
+
+Use ASCII identifiers beginning with a letter and distinct parameter
+names. Decimal bytes range from 0 to 255 without leading zeros. Whitespace
+is space, tab, CR or LF. The checker consumes the entire file. Comments,
+imports, attributes, calls, loops, casts and extra statements are outside
+this grammar. Silk must also accept the file.
+
+**Why exhaustive evaluation suffices here.** A parameter denotes the
+byte at its declared position. A decimal byte denotes its integer value.
+The three bit operations act bit by bit and preserve the range 0 through
+255, even after integer promotion. Relations compare those nonnegative
+integers in ordinary order. A conditional selects exactly one byte.
+These are all the expression cases, so every body is total and yields
+the byte computed by the evaluator. Each predicate is a conjunction of
+the stated comparisons. The Cartesian product visits every assignment
+exactly once, including one empty assignment for zero parameters. For
+each assignment satisfying the precondition the checker binds `result`
+to the body value and evaluates the postcondition. Zero violations
+therefore establishes the source claim under these semantics.
+
+Exit zero requires at least one legal input per function, no violation,
+one fresh full proof per function, matching reachability counts and a
+successful Silk run. Keep the printed source digest with the results.
+Exit 1 means both found a false claim, 2 signals a disagreement and 3
+means unconfirmed, including unsupported syntax or missing evidence.
+The first violating row is computed independently.
+
+This argument assumes the stated fragment matches Silk, the checker
+implements it correctly, and Python, the file snapshot and execution
+environment work as specified. It does not certify the generated machine
+code, the verifier on other programs, or the adequacy of the specification.
+
 ### Checking source translation and word-level answers
 
 The nightly [translation check](../tools/verify/check_translation.py) compares
