@@ -342,8 +342,14 @@ in groups of eight, with a final shorter group as necessary. The groups
 partition the range. Equality of corresponding groups implies equality
 of every forwarded byte. Ordinary verification requires identical
 symbolic terms. Replay includes each group in the equality checks.
-A missing range, size over the limit for distinct addresses or a gap
-encountered on a read leaves the comparison open.
+A missing range or a gap encountered on a read leaves the comparison
+open. For larger arguments at distinct addresses, the destination
+must be the base of a stack slot of exactly the declared size. Its
+history must be a single complete copy of the expected input on top
+of the initial state of that slot. The source location and its current
+history must match the copy record, as described below. This check
+applies to a temporary prepared by the wrapper as well as to a
+private copy on frame entry.
 
 When the calling convention requires another private copy on frame
 entry, the checker records the position, address and memory history

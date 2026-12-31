@@ -1386,13 +1386,24 @@ arm64 and Windows x86-64 examples used a separate copy in the wrapper
 and still stayed open for these sizes. The 255 intact cases kept their
 outcomes on all four targets in both modes. Z3 agreed on 1,444 questions.
 
+### Checking large arguments prepared in the wrapper
+
+The same complete copy rule now covers a large temporary passed by
+the wrapper. Both modes on all four targets proved the first and
+last byte contracts and rejected the incorrect last byte contract
+for 129-byte and 4,096-byte values. A private build exchanged the
+arguments in the generated call. All six cases then stayed unknown
+on every target. The other 255 cases kept their outcomes and Z3
+agreed on 1,444 exported questions.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Establish how each returned word and byte corresponds to the declared
-   source result. Account for large argument copies in the wrapper.
+   source result. Check how the initial local copy of each parameter
+   relates to its incoming value before the contract describes it.
 3. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule
