@@ -26,6 +26,29 @@ The integer count includes identical handles. All comparisons in a goal count as
 
 The comparison starts with the operands chosen by symbolic execution. Both sides share the term store, bit-vector circuit encoding and SAT checker. It cannot establish that the compiler lowered the right instructions, explored every reachable state, modeled memory and calls correctly, or used valid assumptions. It does not cover floating point, pointer identity shortcuts or the verifier's internal path and memory operations.
 
+### Rechecking the integer comparisons externally
+
+Combine `--check-solver` with `--smt-out DIR` to append one marked
+SMT-LIB question to each file with recorded integer operations. The
+question asks if **any** reference operation can differ from Silk's term.
+It has no path assumptions. The comment `; operations N` counts the
+comparisons, including identities. An `unsat` answer establishes equality
+for that formula. A `sat` answer identifies a discrepancy even if both
+solvers agree that the discrepancy exists. An `unknown` answer leaves
+the comparison open.
+
+After installing [Z3 for the validation tools](verification-validation.md),
+run this from the repository root with a compiler built from this checkout.
+
+```sh
+python3 tools/verify/compare_z3.py "$silk" tools/verify/gaps/proof_widened_quotient.silk --check-solver --out build/integer-results -j 2
+```
+
+The command checks the exported counts against the run, asks Z3 the
+ordinary queries and the extra comparisons, and saves undecided questions
+under `open/`. It can exit successfully with open questions. No external
+answer upgrades a Silk verdict.
+
 ## What the checker does
 
 [The search](../compiler/src/lang/verify/sat.silk) records every learned clause, even ones it later forgets. [The checker](../compiler/src/lang/verify/rup.silk) keeps its own copy of the original clauses before search simplifies them, and has its own assignments and clause index. The checker infers a literal only by reading a clause whose other literals are all false.

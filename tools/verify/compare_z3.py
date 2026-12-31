@@ -16,7 +16,11 @@ asked again, in two other ways for 20 s each, which takes some minutes. With `--
 that only one side decided. With `--out DIR` contradictions go to DIR and undecided questions to DIR/open. Equal questions are
 asked once.
 
-Terms are rewritten before they are written, so this checks the reasoner and the SAT solver on real questions, and
+With --check-solver, also ask Z3 whether a recorded integer translation can disagree with the direct reference
+formulas. Either solver finding such an input is an error. This mode applies to CLI entry files, including the
+library and compiler. The embedded tests.silk harness still asks its usual questions.
+
+By default terms are rewritten before they are written, so this checks the reasoner and the SAT solver on real questions, and
 neither the rewrite rules (check_rules.py) nor the lowering and the execution. A contract that rewriting alone proves
 has no question. Real contracts are also rarely wrong by one, so an error of one in a bound of the reasoner can stay
 unseen here, while fuzz_solver.py finds it. So run that first. A file that its `--out` keeps can be given here as
@@ -80,10 +84,11 @@ def stop(message):
     sys.exit(2)
 
 
-def exported(silk, path, root, budget):
+def exported(silk, path, root, budget, check_solver=False):
     """Verifies an entry file: ({contract: its questions as text}, last line of the output)."""
     folder = os.path.join(common.TEMP, 'questions%d' % len(os.listdir(common.TEMP)))
-    run = common.verify(silk, path, '--smt-out', folder, '--budget', str(budget), root=root, timeout=1800)
+    flags = ['--check-solver'] if check_solver else []
+    run = common.verify(silk, path, '--smt-out', folder, '--budget', str(budget), *flags, root=root, timeout=1800)
     last = run.text.strip().split('\n')[-1]
     if common.crashed(run) or not os.path.isdir(folder):
         stop('silk verify %s wrote no questions (exit status %s):\n%s' % (path, run.code, run.text[-3000:]))
@@ -91,6 +96,22 @@ def exported(silk, path, root, budget):
     for name in sorted(os.listdir(folder)):
         with open(os.path.join(folder, name)) as f:
             scripts[name[:-len('.smt2')]] = f.read()
+    if check_solver:
+        counts = re.search(r'^(\d+) integer operations confirmed, (\d+) unconfirmed$', run.text, re.M)
+        confirmed = unconfirmed = 0
+        for contract, _, text, answer in questions_of(scripts):
+            if text.startswith('; integer comparison\n'):
+                entry = re.match(r'; integer comparison\n; operations ([1-9]\d*)\n', text)
+                if not entry:
+                    stop(f'{contract}: malformed integer comparison')
+                if answer == 'unsat':
+                    confirmed += int(entry[1])
+                else:
+                    unconfirmed += int(entry[1])
+        if not counts or (confirmed, unconfirmed) != tuple(map(int, counts.groups())):
+            stop(f'{path}: exported integer counts differ from the report')
+        if 'has a solver disagreement' in run.text or 'the SAT checker rejected' in run.text:
+            stop(f'{path}: verification reported inconsistent evidence')
     return scripts, last
 
 
@@ -171,9 +192,11 @@ def compare(pool, title, scripts, last, options, group):
     for index, (contract, i, text, mine) in enumerate(questions):
         theirs, took = answers[text]
         counts[mine, theirs] += 1
-        if {mine, theirs} == {'sat', 'unsat'}:
+        invalid = text.startswith('; integer comparison\n') and 'sat' in (mine, theirs)
+        if invalid or {mine, theirs} == {'sat', 'unsat'}:
             wrong += 1
-            print('CONTRADICTION in %s, question %d: silk %s, Z3 %s' % (contract, i, mine, theirs))
+            what = 'INTEGER MISMATCH' if invalid else 'CONTRADICTION'
+            print('%s in %s, question %d: silk %s, Z3 %s' % (what, contract, i, mine, theirs))
             if options.out:
                 os.makedirs(options.out, exist_ok=True)
                 with open(os.path.join(options.out, '%s.%d.smt2' % (contract, i)), 'w') as f:
@@ -204,6 +227,7 @@ def main():
     parser.add_argument('--root', help='`--root` for the files, by default the folder of each')
     parser.add_argument('--source', default=os.path.join(common.REPO, 'compiler/src'), help='sources of the compiler')
     parser.add_argument('--budget', type=int, default=600000, help='`--budget` for the files and the standard library')
+    parser.add_argument('--check-solver', action='store_true', help='include reference integer checks for CLI entries')
     parser.add_argument('--compiler', action='store_true', help='also the compiler, with a budget of 30000000')
     parser.add_argument('--z3-ms', type=int, default=1000, help='time for one question, in milliseconds')
     parser.add_argument('--second', action='store_true', help='ask again about each `unsat` that Z3 left open')
@@ -214,14 +238,14 @@ def main():
     silk, start = os.path.abspath(options.silk), time.time()
     sets = []
     for path in options.files:
-        sets.append((path, lambda path=path: exported(silk, path, options.root, options.budget)))
+        sets.append((path, lambda path=path: exported(silk, path, options.root, options.budget, options.check_solver)))
     if not options.files:
         library, compiler = common.STDLIB, os.path.abspath(options.source)
-        sets.append(('stdlib', lambda: exported(silk, os.path.join(library, 'tests.silk'), library, options.budget)))
+        sets.append(('stdlib', lambda: exported(silk, os.path.join(library, 'tests.silk'), library, options.budget, options.check_solver)))
         sets.append(('tests.silk', lambda: exported_tests(silk, compiler)))
         if options.compiler:
             entry = os.path.join(compiler, 'main.silk')
-            sets.append(('compiler', lambda: exported(silk, entry, compiler, 30000000)))
+            sets.append(('compiler', lambda: exported(silk, entry, compiler, 30000000, options.check_solver)))
     counts, wrong = collections.Counter(), 0
     with ProcessPoolExecutor(options.jobs) as pool:
         for group, (title, make) in enumerate(sets):

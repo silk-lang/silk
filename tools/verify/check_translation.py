@@ -20,7 +20,7 @@ from typing import Callable
 
 import common
 import finite
-from compare_z3 import questions_of, z3
+from compare_z3 import ask, questions_of, z3
 
 
 @dataclass(frozen=True)
@@ -138,9 +138,24 @@ def inspect(scripts, examples, broken):
     return changes, wrong
 
 
+def integer_checks(folder, names, expected):
+    # The check has no path assumptions. An erroneous translation should
+    # have a witness even if the original contracts all kept their verdicts.
+    for name in names:
+        script = (folder / f'translation.{name}.smt2').read_text()
+        questions = [q for q in questions_of({name: script}) if q[2].startswith('; integer comparison\n')]
+        if len(questions) != 1 or questions[0][3] != expected or ask((questions[0][2], 5000))[0] != expected:
+            raise ValueError(f'{name}: expected one independently confirmed {expected} integer comparison')
+
+
 def replay(compiler, source, stage, answers, table, wrong):
     log = source.parent / f'{stage}-replay.log'
-    failures = finite.verify(compiler, source, ['-O0', '-j', '1', '--check-solver', '--budget', '8000000'], log, answers, table)
+    flags = ['-O0', '-j', '1', '--check-solver', '--budget', '8000000']
+    if stage == 'clean':
+        flags.extend(['--smt-out', str(source.parent / 'integers')])
+    failures = finite.verify(compiler, source, flags, log, answers, table)
+    if stage == 'clean':
+        integer_checks(source.parent / 'integers', answers, 'unsat')
     text = log.read_text()
     count = re.search(r'^([1-9]\d*) original solver refutations checked, 0 incomplete, (\d+) disagreements$', text, re.M)
     rejected = re.findall(r'error: `translation\.(\w+)` has a solver disagreement', text)
@@ -194,7 +209,10 @@ def check(silk, folder, faults):
                 raise ValueError('the translation fault must change gap2 while preserving all verdicts and valid witnesses')
             # All three gaps use subtraction. Even the true bound must be
             # withheld when the mistranslation preserves its truth value.
-            result = common.verify(compiler, str(source), '-O0', '--check-solver', '--filter', 'gap')
+            comparisons = folder / 'integer-fault'
+            result = common.verify(compiler, str(source), '-O0', '--check-solver', '--filter', 'gap',
+                                   '--smt-out', str(comparisons))
+            integer_checks(comparisons, ['gap0', 'gap1', 'gap2'], 'sat')
             (folder / 'translation-replay.log').write_text(result.text)
             rejected = re.findall(r'error: `translation\.(gap\d)` disagrees with the reference integer operations', result.text)
             if (result.code != 3 or sorted(rejected) != ['gap0', 'gap1', 'gap2']

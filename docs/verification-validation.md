@@ -122,7 +122,9 @@ under `translation/clean/`.
 A second run uses `--check-solver --budget 8000000` on the same input.
 It requires at least one confirmed integer comparison and one checked
 solver refutation, no unresolved comparisons or replays, the same
-verdicts and valid witnesses. See `translation/clean-replay.log`.
+verdicts and valid witnesses. Z3 must confirm the exported integer
+equivalence for each contract. See `translation/clean-replay.log`
+and the marked queries under `translation/integers/`.
 
 The weekly run also builds two controlled variants in private source trees.
 
@@ -136,6 +138,7 @@ The weekly run also builds two controlled variants in private source trees.
   The changed translation computes `217 - 9`, which hides that violation.
   The reference integer comparison must detect disagreement in all three
   subtraction contracts, including the true bound, and return status 3.
+  Z3 must find that each exported difference can hold.
 
 Run both controls locally with the same Z3 installation as the scheduled jobs.
 
