@@ -1,5 +1,6 @@
 # The entry point, the system call stub and the memory functions of the static start-up code.
-# See `start.c`. Only SSE2 is used, which every x86-64 processor has, so nothing has to be detected.
+# See `start.c`. SSE2 is used, which every x86-64 processor has, so nothing has to be detected, except for
+# long moves in loops: with AVX they take half the time, which pays for asking the processor once.
 # The `rep` forms are the fastest ones for long blocks on processors since 2013 or so.
 .intel_syntax noprefix
 .section .text._start,"ax",@progbits
@@ -25,6 +26,13 @@ __silk_rt_syscall:
   syscall
   ret
 .size __silk_rt_syscall,.-__silk_rt_syscall
+
+# Whether `memmove` can use AVX: 0 is not known yet, 1 no, 2 yes.
+.section .bss.memmove_wide,"aw",@nobits
+.type memmove_wide,@object
+memmove_wide:
+  .zero 1
+.size memmove_wide,1
 
 .section .text.memmove,"ax",@progbits
 .globl memmove
@@ -108,6 +116,9 @@ memmove:
 11: # upwards
   mov r9, rsi
   sub r9, rdi
+  cmp rdx, 512
+  jae 20f
+14:
   lea r8, [rdi+rdx-64]
   lea rcx, [rdi+16]
   and rcx, -16
@@ -154,6 +165,9 @@ memmove:
   movups xmm2, [rsi+16]
   mov r9, rsi
   sub r9, rdi
+  cmp rdx, 256
+  jae 30f
+15:
   lea r8, [rdi+64]
   lea rcx, [rdi+rdx-1]
   and rcx, -16
@@ -175,6 +189,73 @@ memmove:
   movups [rdi+32], xmm4
   movups [rdi+48], xmm5
   ret
+20: # upwards with AVX
+  cmp byte ptr [rip+memmove_wide], 1
+  je 14b
+  jb 40f
+  vmovups ymm0, [rsi]
+  vmovups ymm1, [rsi+rdx-32]
+  vmovups ymm3, [rsi+rdx-64]
+  lea r8, [rdi+rdx-64]
+  lea rcx, [rdi+32]
+  and rcx, -32
+21:
+  vmovups ymm2, [rcx+r9]
+  vmovups ymm4, [rcx+r9+32]
+  vmovaps [rcx], ymm2
+  vmovaps [rcx+32], ymm4
+  add rcx, 64
+  cmp rcx, r8
+  jb 21b
+  vmovups [r8], ymm3
+  vmovups [r8+32], ymm1
+  vmovups [rax], ymm0
+  vzeroupper
+  ret
+30: # downwards with AVX
+  cmp byte ptr [rip+memmove_wide], 1
+  je 15b
+  jb 40f
+  vmovups ymm0, [rsi]
+  vmovups ymm2, [rsi+32]
+  vmovups ymm1, [rsi+rdx-32]
+  lea r8, [rdi+64]
+  lea rcx, [rdi+rdx-1]
+  and rcx, -32
+31:
+  vmovups ymm3, [rcx+r9-32]
+  vmovups ymm4, [rcx+r9-64]
+  vmovaps [rcx-32], ymm3
+  vmovaps [rcx-64], ymm4
+  sub rcx, 64
+  cmp rcx, r8
+  ja 31b
+  vmovups [rdi+rdx-32], ymm1
+  vmovups [rdi], ymm0
+  vmovups [rdi+32], ymm2
+  vzeroupper
+  ret
+40: # The first long move asks. FMA came together with fast unaligned access to 32 bytes.
+  push rbx
+  push rdx
+  mov eax, 1
+  xor ecx, ecx
+  cpuid
+  mov r8d, 1
+  and ecx, 0x18001000
+  cmp ecx, 0x18001000
+  jne 42f
+  xor ecx, ecx
+  xgetbv
+  and eax, 6
+  cmp eax, 6
+  jne 42f
+  mov r8d, 2
+42:
+  mov byte ptr [rip+memmove_wide], r8b
+  pop rdx
+  pop rbx
+  jmp memmove
 .size memmove,.-memmove
 .size memcpy,.-memcpy
 

@@ -6662,6 +6662,219 @@ pub fn packStores(f: &mut SsaFunction) -> Result<bool, AllocError> {
   return .Ok(changed)
 }
 
+// Turns the bytes of `value`, which has 32 or 64 bits, around with instructions from `at` + `added` on.
+// The backends know this form and use one instruction for it.
+fn swapBytes(f: &mut SsaFunction, block: usize, at: usize, added: &mut usize, value: u64, bits: usize, place: u64) -> Result<u64, AllocError> {
+  const word = Kind.integer(32)
+  if (bits == 64) {
+    var whole: [1]u64 = { value }
+    const low = try f.insertInstruction(block, at + *added, Operation.Cast { .operation = Cast.Trunc }, word, whole[..], place)
+    *added += 1
+    var by: [2]u64 = { value, try f.integer(64, 32) }
+    const upper = try f.insertInstruction(block, at + *added, Operation.Binary { .operation = Binary.LShr }, Kind.integer(64), by[..], place)
+    *added += 1
+    var rest: [1]u64 = { upper }
+    const high = try f.insertInstruction(block, at + *added, Operation.Cast { .operation = Cast.Trunc }, word, rest[..], place)
+    *added += 1
+    var first: [1]u64 = { try swapBytes(f, block, at, added, low, 32, place) }
+    var second: [1]u64 = { try swapBytes(f, block, at, added, high, 32, place) }
+    var top: [2]u64 = { try f.insertInstruction(block, at + *added, Operation.Cast { .operation = Cast.ZExt }, Kind.integer(64), first[..], place), by[1] }
+    *added += 1
+    const moved = try f.insertInstruction(block, at + *added, Operation.Binary { .operation = Binary.Shl }, Kind.integer(64), top[..], place)
+    *added += 1
+    var both: [2]u64 = { moved, try f.insertInstruction(block, at + *added, Operation.Cast { .operation = Cast.ZExt }, Kind.integer(64), second[..], place) }
+    *added += 1
+    const swapped = try f.insertInstruction(block, at + *added, Operation.Binary { .operation = Binary.Or }, Kind.integer(64), both[..], place)
+    *added += 1
+    return .Ok(swapped)
+  }
+  const half = try f.integer(32, 16)
+  const byte = try f.integer(32, 8)
+  const mask = try f.integer(32, 0xff00ff00)
+  var ops: [2]u64 = { value, half }
+  const turned = try f.insertInstruction(block, at + *added, Operation.Rotate { .left = false }, word, ops[..], place)
+  *added += 1
+  ops = { value, turned }
+  const mixed = try f.insertInstruction(block, at + *added, Operation.Binary { .operation = Binary.Xor }, word, ops[..], place)
+  *added += 1
+  ops = { mixed, mask }
+  const kept = try f.insertInstruction(block, at + *added, Operation.Binary { .operation = Binary.And }, word, ops[..], place)
+  *added += 1
+  ops = { kept, byte }
+  const lower = try f.insertInstruction(block, at + *added, Operation.Binary { .operation = Binary.LShr }, word, ops[..], place)
+  *added += 1
+  ops = { value, byte }
+  const next = try f.insertInstruction(block, at + *added, Operation.Rotate { .left = false }, word, ops[..], place)
+  *added += 1
+  ops = { lower, next }
+  const swapped = try f.insertInstruction(block, at + *added, Operation.Binary { .operation = Binary.Xor }, word, ops[..], place)
+  *added += 1
+  return .Ok(swapped)
+}
+
+// How many instructions from the first store of a part of a value on may hold the others.
+const PIECES_WINDOW: usize = 64
+
+// The store `id` of `size` bytes, `start` bytes from the first of them, which hold `whole` from bit `shift` on.
+struct StoredPart { id: usize, start: i64, size: usize, whole: u64, shift: usize }
+
+// The value of which the store `id` writes some bits; a size of 0 for other stores.
+fn pieceOf(f: &SsaFunction, id: usize) -> StoredPart {
+  var piece: StoredPart = { .id = id, .start = 0, .size = 0, .whole = none(), .shift = 0 }
+  if let Operation.Store { isVolatile, .. } = f.instructionRef(id).operation { if (isVolatile) { return piece } } else { return piece }
+  piece.whole = f.operandsOf(id)[0]
+  const kind = f.kindOf(piece.whole)
+  if (kind.isVector() || !kind.isInteger() || (kind.bits != 8 && kind.bits != 16 && kind.bits != 32)) { return piece }
+  // The bits that are stored have to be in the wider value too.
+  while (true) {
+    const from = f.producerOf(piece.whole)
+    if (from == ~0usize) { break }
+    const args = f.operandsOf(from)
+    var by = piece.shift
+    if let Operation.Cast { operation } = f.instructionRef(from).operation {
+      if (operation != Cast.Trunc && operation != Cast.ZExt && operation != Cast.SExt) { break }
+    } else if let Operation.Binary { operation } = f.instructionRef(from).operation {
+      if ((operation != Binary.LShr && operation != Binary.AShr) || !f.isBits(args[1]) || f.constantOf(args[1]).low >= 64) { break }
+      by += @cast<usize>(f.constantOf(args[1]).low)
+    } else { break }
+    const wider = f.kindOf(args[0])
+    if (wider.isVector() || !wider.isInteger() || wider.bits > 64 || by + kind.bits > wider.bits) { break }
+    piece.whole = args[0]
+    piece.shift = by
+  }
+  if ((piece.shift & 7) == 0 && !f.isBits(piece.whole)) { piece.size = kind.bits / 8 }
+  return piece
+}
+
+// Whether `piece` writes a byte that one of `pieces` does.
+fn overlapsPiece(pieces: &[StoredPart], piece: &StoredPart) -> bool {
+  for (var i: usize = 0; i < pieces.len; i++) {
+    if (piece.start < pieces[i].start + @cast<i64>(pieces[i].size) && pieces[i].start < piece.start + @cast<i64>(piece.size)) { return true }
+  }
+  return false
+}
+
+// Whether `pieces` fill the `width` bytes from the one at `lowest` on with neighboring bits of the value,
+// the lowest first or, if `big`, last. No two of them overlap.
+fn piecesFill(pieces: &[StoredPart], lowest: usize, width: usize, big: bool) -> bool {
+  const first = pieces[lowest]
+  var filled: usize = 0
+  for (var i: usize = 0; i < pieces.len; i++) {
+    const piece = pieces[i]
+    const far = piece.start - first.start
+    if (far + @cast<i64>(piece.size) <= 0 || far >= @cast<i64>(width)) { continue }
+    if (far < 0 || @cast<usize>(far) + piece.size > width || (big && piece.size != 1)) { return false }
+    const distance = @cast<usize>(far) * 8
+    if (big ? piece.shift + distance != first.shift : piece.shift != first.shift + distance) { return false }
+    filled += piece.size
+  }
+  return filled == width
+}
+
+/// Combines stores of the bytes of one value to neighboring places, in either order, into stores of 2, 4 or 8 bytes.
+pub fn packPieces(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  var narrow: usize = 0
+  var shifts = false
+  for (var i: usize = 0; i < f.instructionCount() && (narrow < 2 || !shifts); i++) {
+    const inst = f.instructionRef(i)
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Store { .. } => { if (f.kindOf(f.operandsOf(i)[0]).bits <= 32) { narrow++ } },
+      Operation.Binary { operation } => { if (operation == Binary.LShr || operation == Binary.AShr) { shifts = true } },
+      _ => {},
+    }
+  }
+  if (narrow < 2 || !shifts) { return .Ok(false) }
+  var changed = false
+  const top = masked(~0u64, f.addressBits)
+  const wrap = @cast<u64>(64 - f.addressBits)
+  for (var block: usize = 0; block < f.blockCount(); block++) {
+    for (var i: usize = 0; i < f.block(block).instructions.len(); i++) {
+      const first = f.block(block).instructions.asSlice()[i]
+      if (f.instructionRef(first).removed) { continue }
+      var pieces: [8]StoredPart = {}
+      pieces[0] = pieceOf(f, first)
+      if (pieces[0].size == 0) { continue }
+      var origin: u64 = 0
+      var root = none()
+      if let Operation.Store { offset, .. } = f.instructionRef(first).operation { root = offsetBaseOf(f, f.operandsOf(first)[1], offset, &mut origin) }
+      var count: usize = 1
+      var others: [12]StoredPart = {}
+      var left: usize = 0
+      const length = f.block(block).instructions.len()
+      for (var j = i + 1; j < length && j - i <= PIECES_WINDOW && count < 8; j++) {
+        const id = f.block(block).instructions.asSlice()[j]
+        const inst = f.instructionRef(id)
+        if (inst.removed) { continue }
+        if let Operation.Store { offset, .. } = inst.operation {
+          var next = pieceOf(f, id)
+          var at: u64 = 0
+          if (next.size == 0 || offsetBaseOf(f, f.operandsOf(id)[1], offset, &mut at) != root) { break }
+          next.start = @cast<i64>((at - origin) << wrap) >> wrap
+          // Bytes written twice keep their order.
+          if (overlapsPiece(pieces[..count], &next) || overlapsPiece(others[..left], &next)) { break }
+          if (next.whole == pieces[0].whole) {
+            pieces[count] = next
+            count++
+          } else {
+            // Another value may be written in turn with this one.
+            if (left == others[..].len) { break }
+            others[left] = next
+            left++
+          }
+        } else if (inst.operation.hasSideEffects() || !inst.operation.isPure() || f.mayTrap(id)) { break }
+      }
+      if (count == 1) { continue }
+      const whole = pieces[0].whole
+      const bits = f.kindOf(whole).bits
+      var done = false
+      for (var width: usize = 8; width >= 2 && !done; width /= 2) {
+        if (width * 8 > bits) { continue }
+        for (var k: usize = 0; k < count && !done; k++) {
+          const lowest = pieces[k]
+          if (lowest.size >= width || masked(origin + @cast<u64>(lowest.start), f.addressBits) > top - @cast<u64>(width)) { continue }
+          const isBig = width >= 4 && piecesFill(pieces[..count], k, width, true)
+          if (!isBig && !piecesFill(pieces[..count], k, width, false)) { continue }
+          const shift = isBig ? lowest.shift + 8 - width * 8 : lowest.shift
+          if (shift + width * 8 > bits) { continue }
+          var alignment: usize = 1
+          var offset: u64 = 0
+          if let Operation.Store { offset: from, alignment: aligned, .. } = f.instructionRef(lowest.id).operation {
+            offset = from
+            alignment = aligned
+          }
+          const place = f.instructionRef(lowest.id).place
+          const at = positionIn(f, block, lowest.id)
+          var added: usize = 0
+          var value = whole
+          if (shift > 0) {
+            var by: [2]u64 = { value, try f.integer(bits, @cast<u64>(shift)) }
+            value = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.LShr }, Kind.integer(bits), by[..], place)
+            added++
+          }
+          if (bits > width * 8) {
+            var wide: [1]u64 = { value }
+            value = try f.insertInstruction(block, at + added, Operation.Cast { .operation = Cast.Trunc }, Kind.integer(width * 8), wide[..], place)
+            added++
+          }
+          if (isBig) { value = try swapBytes(f, block, at, &mut added, value, width * 8, place) }
+          for (var m: usize = 0; m < count; m++) {
+            if (m != k && pieces[m].start >= lowest.start && pieces[m].start < lowest.start + @cast<i64>(width)) { f.remove(pieces[m].id) }
+          }
+          f.setOperand(lowest.id, 0usize, value)
+          f.setOperation(lowest.id, Operation.Store { .offset = offset, .alignment = alignment, .isVolatile = false })
+          done = true
+          changed = true
+        }
+      }
+      // The rest of the value may fill a shorter one.
+      if (done) { i-- }
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
 // Size in bytes of the plain store `id`, and whether it stores only zero bits.
 fn plainStore(f: &SsaFunction, id: usize, zero: &mut bool) -> u64 {
   if let Operation.Store { isVolatile, .. } = f.instructionRef(id).operation {
@@ -6833,7 +7046,7 @@ fn collectOrTerms(f: &SsaFunction, block: usize, value: u64, out: &mut [8]ByteLo
 }
 
 /// Fuses contiguous single-use byte-load shift/or assemblies in one block into unaligned wide
-/// loads (`u16le`, `u32le`, `u64le`, and `u32be` via `bswap32`), eliminating redundant byte loads.
+/// loads (`u16le`, `u32le`, `u64le`, and `u32be` and `u64be` via [`swapBytes`]), eliminating redundant byte loads.
 pub fn fuseWideLoads(f: &mut SsaFunction) -> Result<bool, AllocError> {
   const _alloc = f.allocator()
   const valCount = f.valueCount()
@@ -6894,7 +7107,7 @@ pub fn fuseWideLoads(f: &mut SsaFunction) -> Result<bool, AllocError> {
       if (minOff > maxOff - @cast<u64>(termCount)) { continue }
 
       var isLe = true
-      var isBe32 = termCount == 4
+      var isBig = termCount >= 4
       var seenMask: u64 = 0
       ti = 0usize
       while (ti < termCount) {
@@ -6910,10 +7123,10 @@ pub fn fuseWideLoads(f: &mut SsaFunction) -> Result<bool, AllocError> {
         }
         seenMask = (seenMask | bit)
         if (terms[ti].shiftBits != delta * 8) { isLe = false }
-        if (isBe32 && terms[ti].shiftBits != (3 - delta) * 8) { isBe32 = false }
+        if (isBig && terms[ti].shiftBits != (@cast<u64>(termCount) - 1 - delta) * 8) { isBig = false }
         ti = ti + 1usize
       }
-      if (!allOk || (!isLe && !isBe32)) { continue }
+      if (!allOk || (!isLe && !isBig)) { continue }
 
       // Ensure no memory write or clobbering side effect separates the earliest byte load from `id`.
       const orPos = at
@@ -6974,32 +7187,7 @@ pub fn fuseWideLoads(f: &mut SsaFunction) -> Result<bool, AllocError> {
       }
       added = added + 1usize
       var fused = wide
-      if (isBe32) {
-        // Big-endian 32-bit load: `i32.load align=1` + optimal Wasm MVP `bswap32`.
-        const i32K = Kind.integer(32)
-        const w32 = wide
-        const c16 = try f.integer(32, 16)
-        const c8 = try f.integer(32, 8)
-        const cMask = try f.integer(32, 0xff00ff00)
-        var _ops22: [2]u64 = { w32, c16 }
-        const r16 = try f.insertInstruction(block, orPos + added, Operation.Rotate { .left = false }, i32K, _ops22[..], place)
-        added = added + 1usize
-        var _ops23: [2]u64 = { w32, r16 }
-        const x1 = try f.insertInstruction(block, orPos + added, Operation.Binary { .operation = Binary.Xor }, i32K, _ops23[..], place)
-        added = added + 1usize
-        var _ops24: [2]u64 = { x1, cMask }
-        const m = try f.insertInstruction(block, orPos + added, Operation.Binary { .operation = Binary.And }, i32K, _ops24[..], place)
-        added = added + 1usize
-        var _ops25: [2]u64 = { m, c8 }
-        const s = try f.insertInstruction(block, orPos + added, Operation.Binary { .operation = Binary.LShr }, i32K, _ops25[..], place)
-        added = added + 1usize
-        var _ops26: [2]u64 = { w32, c8 }
-        const r8 = try f.insertInstruction(block, orPos + added, Operation.Rotate { .left = false }, i32K, _ops26[..], place)
-        added = added + 1usize
-        var _ops27: [2]u64 = { s, r8 }
-        fused = try f.insertInstruction(block, orPos + added, Operation.Binary { .operation = Binary.Xor }, i32K, _ops27[..], place)
-        added = added + 1usize
-      }
+      if (isBig) { fused = try swapBytes(f, block, orPos, &mut added, wide, wordBits, place) }
       if (kind.bits > wordBits) {
         var narrow: [1]u64 = { fused }
         fused = try f.insertInstruction(block, orPos + added, Operation.Cast { .operation = Cast.ZExt }, kind, narrow[..], place)
@@ -7702,6 +7890,52 @@ test "ssa_memory packStores and fuseWideLoads" {
     _ => false,
   })
   expectNone(expectOk(verify.check(a, &f3)))
+}
+
+test "ssa_memory packPieces stores the bytes of a value at once" {
+  var a = testAlloc()
+  // Bytes in order; last first; in turn with another value; one twice; with a read in between.
+  for (var form: usize = 0; form < 5; form++) {
+    var f = expectOk(SsaFunction.make(a, "pieces", 64))
+    const to = expectOk(f.argument(Kind.address(64)))
+    const value = expectOk(f.argument(Kind.integer(64)))
+    const other = expectOk(f.argument(Kind.integer(32)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    for (var i: u64 = 0; i < 4; i++) {
+      const by = expectOk(f.integer(64, 8 * i))
+      const moved = i == 0 ? value : expectOk(f.binary(Binary.LShr, value, by))
+      const byte = expectOk(f.cast(Cast.Trunc, moved, Kind.integer(8)))
+      _ = expectOk(f.store(byte, to, form == 1 ? 3 - i : form == 3 && i == 3 ? 2 : i, 1))
+      if (form == 2) {
+        const less = expectOk(f.integer(32, 8 * i))
+        const next = i == 0 ? other : expectOk(f.binary(Binary.LShr, other, less))
+        const second = expectOk(f.cast(Cast.Trunc, next, Kind.integer(8)))
+        _ = expectOk(f.store(second, to, 4 + i, 1))
+      }
+      if (form == 4 && i == 1) {
+        const seen = expectOk(f.load(Kind.integer(32), to, 0, 1))
+        _ = expectOk(f.store(seen, to, 16, 1))
+      }
+    }
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(packPieces(&mut f)))
+    expectNone(expectOk(verify.check(a, &f)))
+    var stores: usize = 0
+    var widest: usize = 0
+    for (var i: usize = 0; i < f.instructionCount(); i++) {
+      if (f.instructionRef(i).removed) { continue }
+      if let Operation.Store { .. } = f.instructionRef(i).operation {
+        stores++
+        const bits = f.kindOf(f.operandsOf(i)[0]).bits
+        if (bits > widest && form != 4) { widest = bits }
+      }
+    }
+    const expected: [5]usize = { 1, 1, 2, 3, 3 }
+    expectEqual(stores, expected[form])
+    if (form < 3) { expectEqual(widest, 32usize) }
+  }
 }
 
 test "ssa_memory expandCopies copies a cleared vector whole" {
