@@ -133,6 +133,8 @@ impl Direction {
 struct Stream {
   id: u32, // Zero for a free record.
   received: u32, // Next free record plus one if this one is free.
+  manual: bool,
+  tunnel: bool,
   admitted: bool, // The peer has the whole window for its body.
   window: i64,
   local: Direction,
@@ -255,6 +257,8 @@ pub owned struct Connection {
   _resetAt: usize,
   _resetBefore: u32,
   _ignored: u32,
+  _enableConnect: bool,
+  _peerConnect: bool,
   _peerLast: u32,
   _peerStreams: u32,
   _peerHeaders: usize,
@@ -333,7 +337,11 @@ impl Connection {
       try stored(self._out.pushStr(frame.PREFACE))
       endian.writeU16Be(bytes[..], 18, 2) // Disable server push.
     }
-    try appendFrame(&mut self._out, SETTINGS, 0, 0, bytes[..client ? 24 : 18])
+    if (self._enableConnect) {
+      endian.writeU16Be(bytes[..], 18, 8)
+      endian.writeU32Be(bytes[..], 20, 1)
+    }
+    try appendFrame(&mut self._out, SETTINGS, 0, 0, bytes[..client || self._enableConnect ? 24 : 18])
     // The connection window has no setting. Raise it so one stream can use its own.
     if (self._credit > 65535) try self.queueNumber(WINDOW_UPDATE, 0, self._credit - 65535)
     return .Ok(true)
@@ -468,6 +476,7 @@ impl Connection {
     if (self._active >= self._limits.maxStreams || self._active >= @cast<usize>(self._peerStreams)) return .Err(.Limit)
     var id = self._lastId == 0 ? 1u32 : self._lastId + 2
     var m = try self.validate(fields, Section.Request)
+    if (m.extended && (!self._peerConnect || end)) return .Err(.InvalidRequest)
     var local: Direction = {}
     try local.section(&m, m.headRequest, end, ~0u64)
     try self.spare()
@@ -476,6 +485,7 @@ impl Connection {
     var place = self.add(id)
     var state = at(&mut self._streams, place)
     state.head = m.headRequest
+    state.tunnel = m.extended
     state.local = local
     return .Ok(id)
   }
@@ -654,6 +664,9 @@ impl Connection {
       } else if (code == 5) {
         if (n < 16384 || n > 16777215) return .Err(.Protocol)
         // Continue using the universal minimum of 16 KiB for outgoing frames.
+      } else if (code == 8) {
+        if (n > 1 || (self._peerConnect && n == 0)) return .Err(.Protocol)
+        self._peerConnect = n == 1
       } else if (code == 6) {
         self._peerHeaders = n < 32768 ? @cast<usize>(n) : 32768usize
       }
@@ -795,7 +808,15 @@ impl Connection {
     var m = match headers.inspect(&event.fields, section) {
       .Ok(value) => value, .Err(_) => { return self.reject(id, 1, event) },
     }
-    if (section == Section.Request) state.head = m.headRequest
+    if (section == Section.Request) {
+      if (m.extended && (!self._enableConnect || self._end)) return self.reject(id, 1, event)
+      state.tunnel = m.extended
+      state.head = m.headRequest
+    }
+    if (state.tunnel && section == Section.Response && m.status >= 200) {
+      if (m.status >= 300) state.tunnel = false
+      else if (m.hasLength) return self.reject(id, 1, event)
+    }
     var kind = match state.remote.section(&m, state.head, self._end, @cast<u64>(self._limits.maxBody)) {
       .Ok(value) => value,
       .Err(e) => { return self.reject(id, e == Http2Error.BodyTooLarge ? 11 : 1, event) },
@@ -830,11 +851,11 @@ impl Connection {
     var limit = state.admitted ? self._limits.windowBytes : self._limits.startBytes
     if (!self._ack && limit < 65535) limit = 65535
     if (state.received > limit) return self.reject(id, 3, event)
-    match state.remote.advance(payload.len, end, @cast<u64>(self._limits.maxBody)) {
+    match state.remote.advance(payload.len, end, state.tunnel ? ~0u64 : @cast<u64>(self._limits.maxBody)) {
       .Ok(_) => {},
       .Err(e) => { return self.reject(id, e == Http2Error.BodyTooLarge ? 11 : 1, event) },
     }
-    if (!end && state.admitted && state.received >= (self._limits.windowBytes + 1) / 2) {
+    if (!end && !state.manual && state.admitted && state.received >= (self._limits.windowBytes + 1) / 2) {
       var credit = state.received
       state.received = 0
       try self.queueNumber(WINDOW_UPDATE, id, credit)
@@ -912,7 +933,12 @@ pub owned struct BufferedConnection {
 impl BufferedConnection {
   /// Queue the opening frames without I/O.
   pub fn new(a: AllocRef, role: Role, limits: Limits) -> Result<Self, Http2Error> {
+    return Self.newWithConnect(a, role, limits, false)
+  }
+  pub fn newWithConnect(a: AllocRef, role: Role, limits: Limits, enable: bool) -> Result<Self, Http2Error> {
+    if (enable && role != Role.Server) return .Err(.InvalidRequest)
     var conn = try Connection.new(a, role, limits)
+    conn._enableConnect = enable
     try conn.queueStart()
     var state: BufferedConnection = { conn, FrameBuffer.new(a), 0, false, false, 0, 0, 0, 0, 0 }
     return .Ok(state)
@@ -921,6 +947,7 @@ impl BufferedConnection {
   pub fn allocator(self: &Self) -> AllocRef { return self._conn._a }
   pub fn active(self: &Self) -> usize { return self._conn._active }
   pub fn draining(self: &Self) -> bool { return self._conn.draining() }
+  pub fn peerConnect(self: &Self) -> bool { return self._conn._peerConnect }
   pub fn peerSettings(self: &Self) -> bool { return self._conn._settings }
   pub fn writable(self: &Self, id: u32) -> usize { return self._blocked && self.full() ? 0 : self._conn.writable(id) }
 
@@ -1063,6 +1090,27 @@ impl BufferedConnection {
     return place.at == 0 ? 0 : @cast<usize>(self._conn._streams.asSlice()[place.at - 1].received)
   }
 
+  /// The application retains DATA for this stream. Connection credit still
+  /// advances so a blocked stream cannot prevent other streams making progress.
+  pub fn manualCredit(self: &mut Self, id: u32) -> Result<bool, Http2Error> {
+    var place = self._conn.find(id)
+    if (place.at == 0) return .Err(.StreamClosed)
+    at(&mut self._conn._streams, place).manual = true
+    return .Ok(true)
+  }
+
+  /// Called after consuming all delivered DATA, including any padding.
+  pub fn consumed(self: &mut Self, id: u32) -> Result<bool, Http2Error> {
+    var place = self._conn.find(id)
+    if (place.at == 0) return .Ok(false)
+    var stream = at(&mut self._conn._streams, place)
+    var limit = stream.admitted ? self._conn._limits.windowBytes : self._conn._limits.startBytes
+    if (stream.remote.ended || !stream.manual || stream.received < (limit + 1) / 2) return .Ok(false)
+    var amount = stream.received
+    stream.received = 0
+    return self._conn.queueNumber(WINDOW_UPDATE, id, amount)
+  }
+
   /// Let the peer send the rest of a body that Limits.startBytes holds back.
   pub fn admit(self: &mut Self, id: u32) -> Result<bool, Http2Error> { return self._conn.admit(id) }
 
@@ -1198,7 +1246,10 @@ pub owned struct Session<T> {
 impl<T> Session<T> {
   /// Take over a fresh transport and queue the opening frames without I/O.
   pub fn new(a: AllocRef, role: Role, limits: Limits, transport: T) -> Result<Self, Http2Error> {
-    var state = try BufferedConnection.new(a, role, limits)
+    return Self.newWithConnect(a, role, limits, transport, false)
+  }
+  pub fn newWithConnect(a: AllocRef, role: Role, limits: Limits, transport: T, enable: bool) -> Result<Self, Http2Error> {
+    var state = try BufferedConnection.newWithConnect(a, role, limits, enable)
     var s: Session<T> = { transport, state, STALL_MS, os.POLLOUT, os.POLLIN, false }
     return .Ok(s)
   }
@@ -1206,8 +1257,11 @@ impl<T> Session<T> {
   /// The transport, to set timeouts, inspect or close it. Do not read or write frames through it.
   pub fn transport(self: &mut Self) -> &mut T { return &mut self._io }
 
+  pub fn manualCredit(self: &mut Self, id: u32) -> Result<bool, Http2Error> { return self._state.manualCredit(id) }
+  pub fn consumed(self: &mut Self, id: u32) -> Result<bool, Http2Error> { return self._state.consumed(id) }
   pub fn active(self: &Self) -> usize { return self._state.active() }
   pub fn draining(self: &Self) -> bool { return self._state.draining() }
+  pub fn peerConnect(self: &Self) -> bool { return self._state.peerConnect() }
   pub fn peerSettings(self: &Self) -> bool { return self._state.peerSettings() }
   pub fn pending(self: &Self) -> usize { return self._state.pending() }
 
