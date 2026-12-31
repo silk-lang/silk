@@ -1,0 +1,108 @@
+// Incremental typed client for versioned NDJSON and WebSocket events.
+import std.encoding.endian { readU32Le }
+import std.rpc as Rpc { Contract, Error }
+import std.rpc.values
+import std.rpc.wire
+import std.http.api as Api
+import std.http.api.reader as records { Reader }
+import std.http.pool { Pool }
+import std.http.head { Header }
+import std.collections { ByteBuf }
+import std.json { JsonDoc, JsonId }
+import std.mem.allocator { AllocRef }
+import std.schema as S
+
+pub enum Event<A, E> { Item(A), End, Failure(E) }
+
+pub fn read<'a, P, A: 'a, E: 'a, F>(c: Contract<P, A, E, F>, doc: &'a JsonDoc, root: JsonId) -> Result<Event<A, E>, Error> {
+  if (!c.spec.streaming || !wire.object(doc, root) || doc.objectLen(root) != 2) return .Err(.InvalidResponse)
+  var version = match doc.getU64(root, "v") { .Some(v) => v, _ => { return .Err(.InvalidResponse) }, }
+  if (version != 1) return .Err(.Protocol)
+  if let .Some(done) = doc.getBool(root, "end") {
+    if (done) return .Ok(.End)
+    return .Err(.InvalidResponse)
+  }
+  if let .Some(item) = doc.get(root, "item") {
+    var v = match values.decode(c.output, c.response, .Node { .doc = doc, .id = item }) {
+      .Ok(x) => x, _ => { return .Err(.InvalidResponse) },
+    }
+    return .Ok(.Item(v))
+  }
+  var err = wire.member(doc, root, "error")
+  if (!wire.object(doc, err) || doc.kind(wire.member(doc, err, "message")) != .Str) return .Err(.InvalidResponse)
+  var code = match doc.getI64(err, "code") { .Some(n) => n, _ => { return .Err(.InvalidResponse) }, }
+  if (code == 0 || code < -2147483648 || code > 2147483647) return .Err(.InvalidResponse)
+  var id = wire.member(doc, err, "data")
+  var result = try values.read(c, @cast<i32>(code), .Node { .doc = doc, .id = id })
+  return match result { .Err(e) => .Ok(.Failure(e)), _ => .Err(.InvalidResponse), }
+}
+
+pub fn request<P, A, E, F>(a: AllocRef, c: Contract<P, A, E, F>, input: &P, id: str) -> Result<ByteBuf, Error> {
+  if (!Rpc.valid(c) || !c.spec.streaming || id.len > 128) return .Err(.Contract)
+  var body = ByteBuf.new(a)
+  try wire.put(&mut body, "{\"v\":1,\"type\":\"open\",\"method\":")
+  try wire.quote(&mut body, c.spec.name)
+  if (id != "") {
+    try wire.put(&mut body, ",\"id\":")
+    try wire.quote(&mut body, id)
+  }
+  try wire.put(&mut body, ",\"params\":")
+  try values.encode(c.input, c.request, false, input, &mut body, 65535)
+  try wire.put(&mut body, "}")
+  return .Ok(body)
+}
+
+// Only framing is shared with the HTTP record reader. Each line may be
+// a different event, so choose the schema after reading its envelope.
+pub const Lines = Api.ndjson(Api.get("rpc", "/"), S.Struct<Api.Empty>({}), 65536, 67108864)
+pub const Binary = Api.bytes(Api.get("rpc", "/"), 67108864)
+pub owned struct Stream<C> {
+  pub source: Reader<C>,
+  pub method: str<'static>,
+  pub ended: bool,
+  binary: bool,
+  a: AllocRef,
+  data: ByteBuf,
+  error: Option<JsonDoc>,
+}
+pub fn open<C, P, A, E, F>(a: AllocRef, pool: &mut Pool<C>, url: str, c: Contract<P, A, E, F>, input: &P) -> Result<Stream<C>, Error> {
+  var bytes = try request(a, c, input, "")
+  var binary = Rpc.custom(c.response)
+  var fields: [2]Header = {
+    { "Content-Type", "application/json" }, { "Accept", binary ? "application/octet-stream" : "application/x-ndjson" }
+  }
+  var entry = match pool.requestStream("POST", url, fields[..], bytes.asBytes()) { .Ok(v) => v, _ => { return .Err(.Transport) }, }
+  var source = match records.fromEntry(a, entry, binary ? Binary : Lines) { .Ok(v) => v, _ => { return .Err(.Transport) }, }
+  var stream: Stream<C> = { source, c.spec.name, false, binary, a, ByteBuf.new(a), .None }
+  return .Ok(stream)
+}
+pub fn next<'a, C, P, A: 'a, E: 'a, F>(s: &'a mut Stream<C>, c: Contract<P, A, E, F>) -> Result<Event<A, E>, Error> {
+  if (!Rpc.valid(c) || !c.spec.streaming || c.spec.name != s.method || s.ended || s.binary != Rpc.custom(c.response)) return .Err(.Contract)
+  s.ended = true
+  if (s.binary) {
+    s.data.clear()
+    if let .Err(_) = s.source.readExact(&mut s.data, 4) { return .Err(.Transport) }
+    var length = readU32Le(s.data.asBytes(), 0)
+    if (length == 0 || length > 65532) return .Err(.Limit)
+    s.data.clear()
+    if let .Err(_) = s.source.readExact(&mut s.data, length) { return .Err(.Transport) }
+    var raw = s.data.asBytes()
+    if (raw[0] == 0) {
+      var item = try values.decode(c.output, c.response, .Bytes(raw[1..]))
+      s.ended = false
+      return .Ok(.Item(item))
+    }
+    if (raw[0] == 1 && raw.len == 1) return .Ok(.End)
+    if (raw[0] != 2) return .Err(.InvalidResponse)
+    s.error = match JsonDoc.parse(s.a, raw[1..]) { .Ok(d) => .Some(d), _ => { return .Err(.InvalidResponse) }, }
+    var failed = &Type.payload(&s.error, .Some)
+    if (wire.member(failed, failed.root(), "error").isNone()) return .Err(.InvalidResponse)
+    return read(c, failed, failed.root())
+  }
+  var more = match records.nextDocument(&mut s.source, Lines) { .Ok(v) => v, _ => { return .Err(.Transport) }, }
+  if (!more) return .Err(.InvalidResponse)
+  var doc = match records.document(&s.source) { .Some(v) => v, _ => { return .Err(.InvalidResponse) }, }
+  var event = try read(c, doc, doc.root())
+  s.ended = !Type.isVariant(&event, .Item)
+  return .Ok(event)
+}
