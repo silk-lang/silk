@@ -1,0 +1,178 @@
+// A reader owns one HTTP/1.1 connection removed from a plain or TLS pool.
+// Dropping the reader (or calling cancel) closes it even mid-record.
+import std.http.api { Feed, Channel, Flow, Input, Empty, Spec, Contract }
+import std.http.api.client as Client
+import std.http.api.records
+import std.http.sse { Decoder, Event, Reconnect }
+import std.http.pool { Pool, Entry }
+import std.http.message { Incoming, Message }
+import std.http.head { Header, HttpError }
+import std.http.codec
+import std.collections { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.json { JsonDoc }
+
+pub owned struct Reader<C> {
+  a: AllocRef,
+  id: str<'static>,
+  mime: str<'static>,
+  limit: usize,
+  flow: Flow,
+  entry: Option<Entry<C>>,
+  framing: Incoming,
+  msg: Message,
+  checked: bool,
+  offset: usize,
+  line: Decoder,
+  doc: Option<JsonDoc>,
+}
+
+pub fn open<C, T>(a: AllocRef, pool: &mut Pool<C>, base: str, feed: Feed<T>, headers: &[Header]) -> Result<Reader<C>, HttpError> {
+  if (!feed.valid() || feed.endpoint.spec.method != "GET") return .Err(.Unsupported)
+  var url = ByteBuf.new(a)
+  if let .Err(_) = url.pushStr(base) { return .Err(.OutOfMemory) }
+  if let .Err(_) = url.pushStr(feed.endpoint.spec.path) { return .Err(.OutOfMemory) }
+  return connect(a, pool, url.asStr(), feed, headers)
+}
+
+pub fn connect<C, T, O>(a: AllocRef, pool: &mut Pool<C>, address: str, feed: Channel<T, O>, headers: &[Header]) -> Result<Reader<C>, HttpError> {
+  var entry = try pool.openStream(address, headers)
+  var r: Reader<C> = {
+    a, feed.endpoint.spec.id, feed.contentType(), feed.recordLimit, feed.flow, .Some(entry), Incoming.streaming(feed.totalLimit, 65536), Message.new(a), false, 0, Decoder.new(a), .None
+  }
+  return .Ok(r)
+}
+
+pub enum Opened<C> { Stream(Reader<C>), Failure(Client.Response), Stopped }
+
+/// Read the response head immediately so that a declared failure can be
+/// decoded with Client.read before the caller starts consuming records.
+pub fn openWith<C, T, P, Q, H, E, F, Z: 'static>(client: &mut Client.Client<Pool<C>>, feed: Channel<T, Contract<P, Q, H, Empty, Empty, E, F, Z>>, input: &Input<P, Q, H, Empty>) -> Result<Opened<C>, Client.Error> {
+  return openAt(client, feed, input, "")
+}
+pub fn reconnect<C, T, P, Q, H, E, F, Z: 'static>(client: &mut Client.Client<Pool<C>>, feed: Channel<T, Contract<P, Q, H, Empty, Empty, E, F, Z>>, input: &Input<P, Q, H, Empty>, clock: &mut Reconnect, nowMs: u64) -> Result<Option<Opened<C>>, Client.Error> {
+  if (feed.flow != Flow.Events) return .Err(.Contract)
+  if (!clock.ready(nowMs)) return .Ok(.None)
+  var result = try openAt(client, feed, input, clock.lastId())
+  if (Type.isVariant(result, .Stopped) || Type.isVariant(result, .Failure)) clock.cancel()
+  return .Ok(.Some(result))
+}
+pub fn openAt<C, T, P, Q, H, E, F, Z: 'static>(client: &mut Client.Client<Pool<C>>, feed: Channel<T, Contract<P, Q, H, Empty, Empty, E, F, Z>>, input: &Input<P, Q, H, Empty>, lastId: str) -> Result<Opened<C>, Client.Error> {
+  if (!feed.valid() || feed.endpoint.spec.method != "GET") return .Err(.Contract)
+  var ep = feed.endpoint
+  var url = try Client.url(client.a, client.base, ep, &input.params, &input.query)
+  var fields = try client.fields(ep.headers, &input.headers)
+  if (lastId != "") {
+    if (feed.flow != Flow.Events || ep.spec.method != "GET" || lastId.len > 4096) return .Err(.InvalidInput)
+    var value = ByteBuf.new(client.a)
+    try Client.append(&mut value, lastId)
+    try fields.add("Last-Event-ID", value)
+  }
+  try client.prepare(ep.spec, &mut fields)
+  var headers = try fields.list(client.a)
+  var r = match connect(client.a, client.transport, url.asStr(), feed, headers.asSlice()) { .Ok(v) => v, .Err(e) => { return .Err(.Transport(e)) }, }
+  if let .Err(e) = r.line.seed(lastId) { return .Err(.Transport(e)) }
+  return r.opened(ep.spec, client.accept)
+}
+
+impl<C> Reader<C> {
+  pub fn opened(self: Self, spec: Spec, accept: str) -> Result<Opened<C>, Client.Error> {
+    var r = self
+    while (true) {
+      var active = &mut Type.payload(&mut r.entry, .Some)
+      var ready = match r.framing.piece(&mut r.msg, &mut active.stream) { .Ok(v) => v, .Err(e) => { return .Err(.Transport(e)) }, }
+      if (ready) break
+    }
+    var code = match r.msg.head() { .Ok(h) => h.status, .Err(e) => { return .Err(.Transport(e)) }, }
+    if (code == 204 && r.flow == Flow.Events) return .Ok(.Stopped)
+    if (code == 200) {
+      var head = match r.msg.head() { .Ok(v) => v, .Err(e) => { return .Err(.Transport(e)) }, }
+      var kind = match head.header("Content-Type") { .Some(v) => v, .None => { return .Err(.WrongMediaType) }, }
+      if (!codec.media(kind, r.mime)) return .Err(.WrongMediaType)
+      r.checked = true
+      return .Ok(.Stream(r))
+    }
+    var body = ByteBuf.new(r.a)
+    while (true) {
+      if (r.msg.body().len > 65536 - body.len()) return .Err(.InvalidResponse)
+      try Client.append(&mut body, r.msg.body())
+      if (r.framing.done()) break
+      var entry = &mut Type.payload(&mut r.entry, .Some)
+      if let .Err(e) = r.framing.piece(&mut r.msg, &mut entry.stream) { return .Err(.Transport(e)) }
+    }
+    var head = match r.msg.head() { .Ok(v) => v, .Err(e) => { return .Err(.Transport(e)) }, }
+    return .Ok(.Failure(try Client.inspect(r.a, spec, accept, &head, body.asBytes())))
+  }
+
+  pub fn event(self: &Self) -> Event { return self.line.event() }
+  pub fn cancel(self: &mut Self) { self.entry = .None }
+
+  fn more(self: &mut Self) -> Result<bool, HttpError> {
+    return match self.receive() {
+      .Ok(v) => .Ok(v),
+      .Err(e) => {
+        self.cancel()
+        return .Err(e)
+      },
+    }
+  }
+  fn receive(self: &mut Self) -> Result<bool, HttpError> {
+    if let .None = self.entry { return .Ok(false) }
+    while (self.offset == self.msg.body().len) {
+      if (self.framing.done()) {
+        self.cancel()
+        if (self.flow != Flow.Events && !self.line.data.isEmpty()) return .Err(.Incomplete)
+        return .Ok(false)
+      }
+      self.offset = 0
+      var active = &mut Type.payload(&mut self.entry, .Some)
+      if (!(try self.framing.piece(&mut self.msg, &mut active.stream))) continue
+      if (!self.checked) {
+        var head = try self.msg.head()
+        if (head.status != 200) return .Err(.InvalidStartLine)
+        var kind = match head.header("Content-Type") { .Some(s) => s, .None => { return .Err(.InvalidHeader) }, }
+        if (!codec.media(kind, self.mime)) return .Err(.Unsupported)
+        self.checked = true
+      }
+    }
+    return .Ok(true)
+  }
+
+  pub fn nextBytes(self: &mut Self) -> Result<Option<&[u8]>, HttpError> {
+    if (self.flow != Flow.Bytes) return .Err(.Unsupported)
+    if (!(try self.more())) return .Ok(.None)
+    self.offset = self.msg.body().len
+    return .Ok(.Some(self.msg.body()))
+  }
+}
+
+/// Returned strings borrow the reader until the next mutable operation.
+pub fn next<'a, C, T: 'a, O>(self: &'a mut Reader<C>, feed: Channel<T, O>) -> Result<Option<T>, HttpError> {
+  if (self.flow == Flow.Bytes || self.flow != feed.flow || self.id != feed.endpoint.spec.id || feed.recordLimit != self.limit) return .Err(.Unsupported)
+  self.doc = .None
+  while (try self.more()) {
+    match records.take(feed, &mut self.line, self.msg.body(), &mut self.offset) {
+      .Ok(complete) => { if (!complete) continue },
+      .Err(e) => {
+        self.cancel()
+        return .Err(e)
+      },
+    }
+    self.doc = match records.json(feed, self.a, &self.line) {
+      .Ok(doc) => .Some(doc),
+      .Err(e) => {
+        self.cancel()
+        return .Err(e)
+      },
+    }
+    if (feed.flow != Flow.Events) self.line.data.clear()
+    return match records.decode(feed, &Type.payload(&self.doc, .Some)) {
+      .Ok(item) => .Ok(.Some(item)),
+      .Err(e) => {
+        self.entry = .None
+        return .Err(e)
+      },
+    }
+  }
+  return .Ok(.None)
+}

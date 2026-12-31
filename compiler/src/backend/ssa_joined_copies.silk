@@ -1,0 +1,235 @@
+//! Copies two words that are next to each other with one vector.
+//!
+//! # When to use
+//! Run [`expand`] late, when no other step looks at the words any more.
+//!
+//! # Details
+//! A record whose fields are values of their own is copied a word at a time, each through a register. A loop that moves
+//! records, as sorting does, needs those registers for something else. A vector copies two words with one load and one
+//! store.
+//!
+//! Two loads and the two stores of what they gave are joined if the words are neighbours in both places, nothing else uses
+//! them, and nothing between the two loads or between the two stores writes or could be seen by someone.
+//!
+//! A vector that is read right after its words were written one by one waits until they have left the store buffer, which
+//! costs more than the copy. That is how most records are made, so only blocks in loops that copy a few words are looked at,
+//! and never copies of a variable of the function.
+import backend.ssa_function { Kind, Operation, SsaFunction }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction { innerLoops }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Predicate }
+test import backend.ssa_verification as verify
+test import std.mem.allocator { AllocRef }
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+// How far apart the two loads, and the two stores, may be.
+const NEAR: usize = 8
+
+// The fewest words that a block has to copy.
+const FEWEST: usize = 4
+
+// `offset` bytes past `base`, which is not such a sum itself.
+struct Spot { base: u64, offset: u64 }
+
+fn spotOf(f: &SsaFunction, address: u64, offset: u64) -> Spot {
+  var spot: Spot = { .base = address, .offset = offset }
+  while (true) {
+    const id = f.producerOf(spot.base)
+    if (id == NONE) { return spot }
+    if let Operation.Offset { offset: by } = f.instructionRef(id).operation {
+      spot = { .base = f.operandsOf(id)[0], .offset = spot.offset + by }
+    } else { return spot }
+  }
+}
+
+fn isWord(kind: Kind) -> bool { return !kind.isVector() && kind.storeSize() == 8 && (kind.isInteger() || kind.isAddress()) }
+
+// Whether the instruction leaves memory alone and nobody can see when it runs.
+fn isQuiet(f: &SsaFunction, id: usize) -> bool {
+  return match f.instructionRef(id).operation {
+    Operation.Binary { .. } | Operation.Offset { .. } | Operation.Index { .. } | Operation.Cast { .. } | Operation.Compare { .. }
+      | Operation.Select | Operation.SlotAddress { .. } => true,
+    _ => false,
+  }
+}
+
+// The word that the store at `id` copies: the load of it, if nothing else uses that. `NONE` for others.
+fn copied(f: &SsaFunction, uses: &[usize], id: usize) -> usize {
+  if let Operation.Store { isVolatile, .. } = f.instructionRef(id).operation {
+    if (isVolatile || f.instructionRef(id).removed) { return NONE }
+    const value = f.operandsOf(id)[0]
+    const from = f.producerOf(value)
+    if (from == NONE || f.instructionRef(from).block != f.instructionRef(id).block || !isWord(f.kindOf(value))) { return NONE }
+    if let Operation.Load { isVolatile: isSeen, .. } = f.instructionRef(from).operation {
+      return !isSeen && uses[@cast<usize>(value)] == 1 ? from : NONE
+    }
+  }
+  return NONE
+}
+
+// Where the load or store at `id` reads or writes.
+fn placeOf(f: &SsaFunction, id: usize) -> Spot {
+  return match f.instructionRef(id).operation {
+    Operation.Store { offset, .. } => spotOf(f, f.operandsOf(id)[1], offset),
+    Operation.Load { offset, .. } => spotOf(f, f.operandsOf(id)[0], offset),
+    _ => Spot { .base = ~0u64, .offset = 0 },
+  }
+}
+
+// Whether the address is that of a variable of the function, or of some place in one.
+fn isLocal(f: &SsaFunction, address: u64) -> bool {
+  const id = f.producerOf(address)
+  if (id == NONE) { return false }
+  return match f.instructionRef(id).operation {
+    Operation.SlotAddress { .. } => true,
+    Operation.Index { .. } => isLocal(f, spotOf(f, f.operandsOf(id)[0], 0).base),
+    _ => false,
+  }
+}
+
+// The index of `id` in `listed`, before `before`.
+fn indexIn(listed: &[usize], id: usize, before: usize) -> usize {
+  for (var i = before; i > 0; i--) { if (listed[i - 1] == id) { return i - 1 } }
+  return NONE
+}
+
+// Whether only loads and quiet instructions are between two places of a block.
+fn isStill(f: &SsaFunction, listed: &[usize], from: usize, to: usize) -> bool {
+  for (var i = from + 1; i < to; i++) {
+    if (isQuiet(f, listed[i])) { continue }
+    if let Operation.Load { isVolatile, .. } = f.instructionRef(listed[i]).operation { if (!isVolatile) { continue } }
+    return false
+  }
+  return true
+}
+
+/// Joins what it can; answers whether it changed anything.
+pub fn expand(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (!graph.hasBackEdge()) { return .Ok(false) }
+  const uses = try f.useCounts()
+  var depth = try Vec<usize>.zeroed(f.allocator(), f.blockCount())
+  _ = try innerLoops(f, graph, depth.asMutSlice())
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (*depth.at(b) == 0) { continue }
+    var words = 0usize
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      if (copied(f, uses.asSlice(), *f.block(b).instructions.at(i)) != NONE) { words++ }
+    }
+    if (words < FEWEST) { continue }
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const listed = f.block(b).instructions.asSlice()
+      const first = listed[i]
+      const low = copied(f, uses.asSlice(), first)
+      if (low == NONE) { continue }
+      // The next store, with nothing in between that reads or writes.
+      var j = i + 1
+      while (j < listed.len && j <= i + NEAR && isQuiet(f, listed[j])) { j++ }
+      if (j >= listed.len || j > i + NEAR) { continue }
+      const second = listed[j]
+      const high = copied(f, uses.asSlice(), second)
+      if (high == NONE || high == low) { continue }
+      const to = placeOf(f, first)
+      const next = placeOf(f, second)
+      const from = placeOf(f, low)
+      const after = placeOf(f, high)
+      if (to.base != next.base || from.base != after.base || isLocal(f, from.base)) { continue }
+      const isUp = next.offset == to.offset + 8 && after.offset == from.offset + 8
+      const isDown = to.offset == next.offset + 8 && from.offset == after.offset + 8
+      if (!isUp && !isDown) { continue }
+      const lowAt = indexIn(listed, low, i)
+      const highAt = indexIn(listed, high, i)
+      if (lowAt == NONE || highAt == NONE) { continue }
+      const early = lowAt < highAt ? lowAt : highAt
+      const late = lowAt < highAt ? highAt : lowAt
+      if (late > early + NEAR || !isStill(f, listed, early, late)) { continue }
+      const load = isUp ? low : high
+      const store = isUp ? first : second
+      const kind = Kind.vector(Kind.integer(64), 2)
+      const loadAs = f.instruction(load).operation
+      const storeAs = f.instruction(store).operation
+      const loadPlace = f.instructionRef(load).place
+      const storePlace = f.instructionRef(store).place
+      var source: [1]u64 = { f.operandsOf(load)[0] }
+      const target = f.operandsOf(store)[1]
+      // The second store comes after both addresses are known, and so does the later load.
+      const both = try f.insertInstruction(b, late + 1, loadAs, kind, source[..], loadPlace)
+      var operands: [2]u64 = { both, target }
+      _ = try f.insertInstruction(b, j + 2, storeAs, Kind.unit(), operands[..], storePlace)
+      f.remove(first)
+      f.remove(second)
+      f.remove(low)
+      f.remove(high)
+      f.sweep()
+      changed = true
+      // Two loads before this place became one.
+      i--
+    }
+  }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // Copies four words in each turn of a loop. `change` is what is different: 1 is a store between the first two loads, 2 another
+  // use of a word, 3 a gap between the first two words where they are stored, 4 a volatile load, 5 a variable of the function
+  // that they come from, 6 no loop.
+  fn copier(a: AllocRef, change: usize) -> Result<SsaFunction, AllocError> {
+    const word = Kind.integer(64)
+    var f = try SsaFunction.make(a, "copier", 64)
+    const to = try f.argument(Kind.address(64))
+    const given = try f.argument(Kind.address(64))
+    const count = try f.argument(word)
+    f.setResult(word)
+    for (var b = 0usize; b < 3; b++) { _ = try f.newBlock() }
+    const at = try f.addParameter(1, word)
+    f.startBlock(0)
+    const zero = try f.integer(64, 0)
+    var from = given
+    if (change == 5) {
+      const slot = try f.declareSlot(32, 8)
+      from = try f.slotAddress(slot)
+    }
+    var start: [1]u64 = { zero }
+    _ = try f.jumpWith(1, start[..])
+    f.startBlock(1)
+    var words: [4]u64 = {}
+    for (var i = 0usize; i < 4; i++) {
+      const place = try f.offset(from, @cast<u64>(i) * 8)
+      words[i] = try f.load(word, place, 0, 8)
+      if (change == 1 && i == 0) { _ = try f.store(zero, to, 64, 8) }
+      if (change == 4 && i == 1) { f.setOperation(f.producerOf(words[i]), Operation.Load { .offset = 0, .alignment = 8, .isVolatile = true }) }
+    }
+    for (var i = 0usize; i < 4; i++) { _ = try f.store(words[i], to, change == 3 && i == 1 ? 48 : @cast<u64>(i) * 8, 8) }
+    const step = change == 2 ? words[1] : try f.integer(64, 1)
+    const next = try f.binary(Binary.Add, at, step)
+    const more = try f.compare(Predicate.Ult, next, count)
+    var again: [1]u64 = { next }
+    if (change == 6) { _ = try f.jumpWith(2, again[..0]) } else { _ = try f.branchWith(more, 1, again[..], 2, again[..0]) }
+    f.startBlock(2)
+    _ = try f.ret(zero)
+    _ = try f.finish()
+    return .Ok(f)
+  }
+}
+
+test "backend.ssa_joined_copies joins neighbours in a loop only if nothing else sees them" {
+  const a = testAlloc()
+  const joined: [7]usize = { 2, 1, 0, 1, 0, 0, 0 }
+  for (var change = 0usize; change < 7; change++) {
+    var f = expectOk(copier(a, change))
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(expand(&mut f, &graph)) == (joined[change] != 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    var vectors = 0usize
+    const listed = f.block(1).instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      if let Operation.Load { .. } = f.instructionRef(listed[i]).operation {
+        if (f.instructionRef(listed[i]).kind.isVector()) { vectors++ }
+      }
+    }
+    expectEqual(vectors, joined[change])
+  }
+}

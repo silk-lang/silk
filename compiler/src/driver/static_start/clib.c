@@ -723,6 +723,59 @@ static void heapSort(const Sorting *s, u8 *items, u64 count) {
   }
 }
 
+/* Items wider than `WIDE` that would need more than `MUCH_ROOM` to move are sorted by their addresses. */
+#define WIDE 64
+#define MUCH_ROOM (256ul << 10)
+#define AHEAD 8
+
+static int compareAt(const void *a, const void *b, void *with) {
+  const Sorting *s = with;
+  return s->compare(*(void *const *)a, *(void *const *)b, s->with);
+}
+
+/* Sorts the addresses of the items, and then moves each item once. Answers 0 without memory for that. */
+static int sortPlaces(const Sorting *s, u8 *items, u64 count) {
+  const u64 width = s->width;
+  const Sorting byPlace = {sizeof(u8 *), compareAt, (void *)s};
+  const int before = errno;
+  /* The addresses, the room to sort them, and the room for one item. */
+  u8 **places = malloc((count + (count - count / 2 + 1)) * sizeof(u8 *) + width);
+  u8 *spare;
+  u64 i;
+  errno = before;
+  if (places == NULL) { return 0; }
+  for (i = 0; i < count; i++) { places[i] = items + i * width; }
+  sortItems(&byPlace, (u8 *)places, count, (u8 *)(places + count));
+  spare = (u8 *)(places + count);
+  for (i = 0; i < count; i++) {
+    /* The items form circles: each goes to where another was. Where the next ones are is known, so ask for
+       them early. `ahead` may go around the circle, which does no harm. */
+    u8 *const first = items + i * width;
+    u8 *hole = first;
+    u8 *from = places[i];
+    u8 *ahead = from;
+    u64 at = i;
+    u32 k;
+    if (from == hole) { continue; }
+    for (k = 0; k < AHEAD; k++) { ahead = places[(u64)(ahead - items) / width]; }
+    memcpy(spare, hole, width);
+    do {
+      __builtin_prefetch(ahead);
+      __builtin_prefetch(ahead + width - 1);
+      ahead = places[(u64)(ahead - items) / width];
+      memcpy(hole, from, width);
+      places[at] = hole;
+      hole = from;
+      at = (u64)(from - items) / width;
+      from = places[at];
+    } while (from != first);
+    memcpy(hole, spare, width);
+    places[at] = hole;
+  }
+  free(places);
+  return 1;
+}
+
 void qsort_r(void *items, u64 count, u64 width, CompareWith *compare, void *with) {
   const Sorting s = {width, compare, with};
   u64 space[128];
@@ -730,6 +783,7 @@ void qsort_r(void *items, u64 count, u64 width, CompareWith *compare, void *with
   u8 *room = (u8 *)space;
   if (count < 2 || width == 0) { return; }
   size = (count - count / 2 + 1) * width;
+  if (width > WIDE && size > MUCH_ROOM && sortPlaces(&s, items, count)) { return; }
   if (size > sizeof(space)) {
     const int before = errno;
     room = malloc(size);

@@ -1,7 +1,7 @@
-/* Checks the block that generate.py assembles against the plain loop, for every path this CPU has: both bit
+/* Checks the block that generate.silk assembles against the plain loop, for every path this CPU has: both bit
    orders, tables of random polynomials and tables no polynomial makes, random lengths and starts, with
    unreadable pages around the data and around tables shorter than 256 entries. Then times it.
-   Usage: cc -O2 check.c -o check && ./check BLOCK   (BLOCK=file python3 generate.py saves it) */
+   Usage: cc -O2 check.c -o check && ./check BLOCK   (BLOCK=file ./generate saves it) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

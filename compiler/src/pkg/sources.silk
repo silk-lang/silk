@@ -1,0 +1,380 @@
+// One snapshot cache for package compilation and remote tasks. A lock pins
+// selection. A separate project-bound receipt authorizes native compilation.
+import pkg.git_tree
+import pkg.source_solver as solver
+import pkg.source_lock as locks { Lock, Record, fail }
+import pkg.util as u
+import lang.versions
+import std.cli
+import std.collections { ByteBuf }
+import std.fs
+import std.io
+import std.json { JsonDoc }
+import std.mem.allocator { AllocRef }
+import std.os.fs as os
+import std.path
+import std.text
+
+pub struct Snapshot { pub root: str, pub entry: str }
+struct Selection { root: str, record: Record }
+struct Tree { root: str, digest: str }
+
+fn word(c: u8) -> bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+fn validPart(s: str) -> bool {
+  if (s.len == 0 || (!word(s[0]) && s[0] != '_')) return false
+  for (var i: usize = 1; i < s.len; i++) if (!word(s[i]) && s[i] != '_' && s[i] != '.' && s[i] != '-') return false
+  return true
+}
+
+pub fn canonical(a: AllocRef, url: str) -> str<'static> {
+  for (var i: usize = 0; i < url.len; i++) if (url[i] < 32 || url[i] == 127) return ""
+  if (path.isAbsolute(url) || text.startsWith(url, "file:///")) return u.keep(a, url)
+  var repo = url
+  if (text.startsWith(url, "github:")) repo = url[7..]
+  else if (text.startsWith(url, "https://github.com/")) repo = url[19..]
+  else {
+    if (!text.startsWith(url, "https://")) return ""
+    var slash = match text.findByte(url, '/', 8) { .Some(v) => v, .None => { return "" } }
+    if (slash <= 8 || slash + 1 == url.len) return ""
+    for (var i: usize = 8; i < url.len; i++) {
+      var c = url[i]
+      if (!word(c) && c != '-' && c != '.' && !(i >= slash && (c == '/' || c == '_'))) return ""
+    }
+    return u.keep(a, url)
+  }
+  if (text.endsWith(repo, ".git")) repo = repo[..repo.len - 4]
+  var slash = match text.findByte(repo, '/', 0) { .Some(v) => v, .None => { return "" } }
+  if (!validPart(repo[..slash]) || !validPart(repo[slash + 1..])) return ""
+  var name = ByteBuf.new(a)
+  u.put(&mut name, "https://github.com/")
+  for (var i: usize = 0; i < repo.len; i++) {
+    var c = repo[i]
+    if let .Err(_) = name.push(c >= 'A' && c <= 'Z' ? c + 32 : c) { return "" }
+  }
+  u.put(&mut name, ".git")
+  return u.keep(a, name.asStr())
+}
+
+fn identity(a: AllocRef, origin: str, rev: str) -> str<'static> {
+  var parts: [5]str = { "[", u.quote(a, origin), ",", u.quote(a, rev), "]" }
+  return u.sha(a, u.cat(a, parts[..]))
+}
+
+fn publish(a: AllocRef, from: str, to: str) -> bool {
+  var src = match ByteBuf.fromStr(a, from) { .Ok(v) => v, .Err(_) => { return false } }
+  var dst = match ByteBuf.fromStr(a, to) { .Ok(v) => v, .Err(_) => { return false } }
+  var p = match src.asCStr() { .Ok(v) => v, .Err(_) => { return false } }
+  var q = match dst.asCStr() { .Ok(v) => v, .Err(_) => { return false } }
+  return unsafe { os.rename(p, q) == 0 }
+}
+
+fn install(a: AllocRef, url: str, rev: str, tmp: str, root: str, stamp: str, expected: str) -> Result<str<'static>, bool> {
+  var dest = u.join(a, tmp, "tree")
+  if (!git_tree.populate(a, url, rev, dest)) return .Err(fail("cannot read Git commit, check origin and revision"))
+  var digest = u.fingerprint(a, dest)
+  if (digest == "") return .Err(fail("unsafe or oversized snapshot"))
+  if (expected != "" && digest != expected) return .Err(fail("source differs from lock"))
+  if (!u.atomic(a, stamp, u.quote(a, digest)) || !publish(a, dest, root)) return .Err(fail("cannot publish source snapshot"))
+  return .Ok(digest)
+}
+
+fn snapshot(a: AllocRef, home: str, url: str, rev: str, expected: str, offline: bool) -> Result<Tree, bool> {
+  if (!locks.rev(rev)) return .Err(fail("expected a full commit"))
+  var store = u.join(a, home, "sources/v1")
+  var root = u.join(a, store, identity(a, url, rev))
+  var marks: [2]str = { root, ".json" }
+  var stamp = u.cat(a, marks[..])
+  marks[1] = ".lock"
+  var held = try locks.guard(a, u.cat(a, marks[..]))
+  var digest: str<'static> = ""
+  if (fs.exists(a, root)) {
+    digest = u.fingerprint(a, root)
+    if (digest == "" || text.trimAscii(u.read(a, stamp)) != u.quote(a, digest)) return .Err(fail("snapshot integrity failed"))
+  } else {
+    if (offline) return .Err(fail("offline and missing source snapshot"))
+    var tmp = u.temp(a, store)
+    if (tmp == "") return .Err(fail("cannot create temporary source directory"))
+    var result = install(a, url, rev, tmp, root, stamp, expected)
+    u.cleanup(a, tmp)
+    digest = try result
+  }
+  if (expected != "" && digest != expected) return .Err(fail("source differs from lock"))
+  return .Ok({ root, digest })
+}
+
+struct Request {
+  home: str, origin: str, spec: str, subdir: str, file: str, edge: str,
+  offline: bool, locked: bool, update: bool, preview: bool,
+}
+
+fn request(a: AllocRef, home: str, url: str, spec: str, subdir: str, file: str, edge: str,
+  offline: bool, locked: bool, update: bool, preview: bool) -> Result<Request, bool> {
+  var origin = canonical(a, url)
+  if (!path.isAbsolute(home) || origin == "" || !u.relative(subdir, true) || file == "" || edge == "") return .Err(fail("invalid Git source or path"))
+  if (locked && update) return .Err(fail("--locked and --update conflict"))
+  return .Ok({
+    u.keep(a, home), origin, u.keep(a, spec), u.keep(a, subdir), u.keep(a, file), u.keep(a, edge), offline, locked, update, preview
+  })
+}
+
+// .Err(true) is reserved for an empty tag selection during graph discovery.
+fn select(a: AllocRef, q: Request, rejected: &[str]) -> Result<Selection, bool> {
+  var held = try locks.serialize(a, q.home, q.file)
+  var doc = try Lock.load(a, q.file)
+  var prior = doc.get(q.edge)
+  var old = match prior { .Some(v) => v, .None => Record {} }
+  var fixed = locks.rev(q.spec)
+  var cached = old.revision != "" && !q.update
+  var choice: git_tree.Choice = { "", q.spec }
+  if (cached) {
+    if (old.origin != q.origin || old.path != q.subdir || old.selector != q.spec) return .Err(fail("stale lock, use explicit update"))
+    if (fixed ? old.revision != q.spec || old.version != "" : !versions.matches(q.spec, old.version)) return .Err(fail("incorrect lock selection"))
+    choice = { old.version, old.revision }
+  } else {
+    if (q.locked) return .Err(fail("missing lock entry"))
+    if (!fixed) {
+      if (q.offline) return .Err(fail("cannot discover tags offline"))
+      choice = match git_tree.tags(a, q.origin, q.subdir, q.spec, rejected) {
+        .Ok(v) => v, .Err(noMatch) => {
+          if (!noMatch) _ = fail("Git tag discovery failed")
+          return .Err(noMatch)
+        }
+      }
+      if (old.version == choice.version && old.revision != choice.rev) return .Err(fail("tag moved, review and pin a full commit"))
+    }
+  }
+  var tree = try snapshot(a, q.home, q.origin, choice.rev, cached ? old.digest : "", q.offline)
+  var base = q.subdir == "." ? tree.root : u.join(a, tree.root, q.subdir)
+  var raw = u.tomlJson(a, u.join(a, base, "silk.toml"))
+  if (raw == "") return .Err(fail("invalid package manifest"))
+  var pkg = u.field(a, raw, "package")
+  if (choice.version != "" && u.field(a, pkg, "version") != choice.version) return .Err(fail("Git tag does not match package.version"))
+  var entry: Record = {
+    q.origin, u.field(a, pkg, "name"), q.subdir, choice.rev, q.spec, tree.digest, choice.version
+  }
+  if (!old.same(&entry)) {
+    if (cached || q.locked) return .Err(fail("locked source metadata mismatch"))
+    if (!q.preview) {
+      _ = try doc.set(a, q.edge, entry)
+      _ = try doc.save(a, q.file)
+    }
+  }
+  return .Ok({ tree.root, entry })
+}
+
+pub fn resolve(a: AllocRef, exe: str, home: str, url: str, spec: str, subdir: str, lock: str, edge: str,
+  offline: bool, locked: bool, update: bool, preview: bool) -> Result<Snapshot, bool> {
+  var q = try request(a, home, url, spec, subdir, lock, edge, offline, locked, update, preview)
+  var none: &[str] = {}
+  var result = match select(a, q, none) {
+    .Ok(v) => v, .Err(miss) => {
+      if (miss) _ = fail("no release satisfies requirement")
+      return .Err(false)
+    }
+  }
+  return .Ok({ result.root, result.record.json(a, "") })
+}
+
+// A reviewed task update can only publish over the exact lock read before
+// approval. No network or user interaction happens with this file locked.
+pub fn commitUpdate(a: AllocRef, home: str, lock: str, before: str, entry: str) -> bool {
+  var held = match locks.serialize(a, home, lock) { .Ok(v) => v, .Err(_) => { return false } }
+  if (before != u.read(a, lock)) return fail("lock changed during review")
+  var doc = match Lock.load(a, lock) { .Ok(v) => v, .Err(_) => { return false } }
+  var d = match JsonDoc.parse(a, entry) { .Ok(v) => v, .Err(_) => { return false } }
+  var value = match Record.parse(a, &d, d.root(), false) { .Ok(v) => v, .Err(_) => { return false } }
+  if let .Err(_) = doc.set(a, "task", value) { return false }
+  return match doc.save(a, lock) { .Ok(_) => true, .Err(_) => false }
+}
+
+fn receipt(a: AllocRef, raw: str, project: str, digest: str) -> Option<Record> {
+  if (raw == "" || project == "") return .None
+  var d = match JsonDoc.parse(a, raw) { .Ok(v) => v, .Err(_) => { return .None } }
+  var r = match Record.parse(a, &d, d.root(), true) { .Ok(v) => v, .Err(_) => { return .None } }
+  if (u.field(a, raw, "root") != project || u.field(a, raw, "scope") != "unrestricted native package") return .None
+  if (u.sha(a, r.json(a, project)) != digest) return .None
+  return .Some(r)
+}
+
+fn authorize(a: AllocRef, home: str, project: str, s: Selection) -> i32 {
+  var root = locks.real(a, project)
+  if (root == "") return 2
+  var subject = s.record.json(a, root)
+  var digest = u.sha(a, subject)
+  var local = !text.startsWith(s.record.origin, "https://")
+  var file = u.join(a, u.join(a, home, local ? "local-sources" : "trust"), digest)
+  if let .None = receipt(a, u.read(a, file), root, digest) {
+    if (local) {
+      if (!u.atomic(a, file, subject)) return 2
+    } else {
+      if (!u.atomic(a, u.join(a, u.join(a, home, "pending"), digest), subject)) return 2
+      io.eprint(s.record.origin)
+      io.eprint("@")
+      io.eprint(s.record.revision)
+      io.eprint(" can use all host resources. After reviewing the source, authorize with silk trust ")
+      io.eprintln(digest)
+      return 2
+    }
+  }
+  io.print(digest)
+  io.print(s.root)
+  return 0
+}
+
+fn grant(a: AllocRef, home: str, digest: str) -> bool {
+  if (digest.len != 64 || !locks.hex(digest)) return fail("expected a review digest")
+  var pending = u.join(a, u.join(a, home, "pending"), digest)
+  var project = locks.real(a, ".")
+  var r = match receipt(a, u.read(a, pending), project, digest) {
+    .Some(v) => v, .None => { return fail("unknown review digest for this project") }
+  }
+  var subject = r.json(a, project)
+  io.println(subject)
+  if (!u.atomic(a, u.join(a, u.join(a, home, "trust"), digest), subject)) return false
+  return match fs.removeFile(a, pending) { .Ok(_) => true, .Err(_) => false }
+}
+
+fn verify(a: AllocRef, home: str, project: str, src: str, digest: str) -> bool {
+  if (digest.len != 64 || !locks.hex(digest)) return fail("invalid approval digest")
+  var raw = u.read(a, u.join(a, u.join(a, home, "trust"), digest))
+  var local = raw == ""
+  if (local) raw = u.read(a, u.join(a, u.join(a, home, "local-sources"), digest))
+  var r = match receipt(a, raw, locks.real(a, project), digest) {
+    .Some(v) => v, .None => { return fail("package trust missing or revoked") }
+  }
+  if (local && text.startsWith(r.origin, "https://")) return fail("missing remote package approval")
+  var tree = match snapshot(a, home, r.origin, r.revision, r.digest, true) { .Ok(v) => v, .Err(_) => { return false } }
+  if (!path.hasPrefixPath(locks.real(a, src), locks.real(a, tree.root))) return fail("frozen package outside verified checkout")
+  return true
+}
+
+fn updateDependency(a: AllocRef, home: str, alias: str) -> Result<bool, bool> {
+  var manifest = u.tomlJson(a, "silk.toml")
+  var pkg = u.field(a, manifest, "package")
+  var dep = u.field(a, u.field(a, manifest, "dependencies"), alias)
+  var parts: [3]str = { u.field(a, pkg, "name"), ".", alias }
+  var edge = u.cat(a, parts[..])
+  var subdir = u.field(a, dep, "path")
+  if (subdir == "") subdir = "."
+  var version = u.field(a, dep, "version")
+  if (!versions.requirement(version)) return .Err(fail("update requires a versioned dependency"))
+  var q = try request(a, home, u.field(a, dep, "git"), version, subdir, "silk.lock", edge, false, false, true, false)
+  var old = try Lock.load(a, q.file)
+  var before = match old.get(edge) { .Some(v) => v.json(a, ""), .None => "null" }
+  var none: &[str] = {}
+  var now = try select(a, q, none)
+  io.print("{\"before\":")
+  io.print(before)
+  io.print(",\"after\":")
+  io.print(now.record.json(a, ""))
+  io.println("}")
+  return .Ok(true)
+}
+
+// Reuse the first active choice for this origin and directory. Aliases can
+// constrain it further, even when they have different names and ranges.
+fn discover(a: AllocRef, q: Request, project: str, folder: str) -> Result<i32, bool> {
+  var session = try solver.Session.load(a, folder, project)
+  var key = identity(a, q.origin, q.subdir)
+  var pinned = session.pinned(q.edge)
+  var doc = try Lock.load(a, q.file)
+  var previous = session.previous(key, &doc)
+  if let .Some(existing) = previous {
+    if (!pinned && !q.locked) {
+      if (!versions.matches(q.spec, existing.version)) return session.retry(a, "")
+      var chosen = existing
+      chosen.selector = q.spec
+      _ = try doc.set(a, q.edge, chosen)
+      _ = try doc.save(a, q.file)
+    }
+  }
+  var rejected = try session.skip(a, key)
+  var result = match select(a, q, rejected.asSlice()) {
+    .Ok(v) => v, .Err(miss) => {
+      if (miss && !pinned && !q.offline && !q.locked) return session.retry(a, key)
+      return .Err(false)
+    }
+  }
+  if let .Some(existing) = previous {
+    if (existing.revision != result.record.revision) return session.retry(a, "")
+  } else { _ = try session.remember(a, key, q.edge, result.record) }
+  return .Ok(authorize(a, q.home, project, result))
+}
+
+fn dependency(a: AllocRef, home: str, args: &[str]) -> Result<i32, bool> {
+  var root = args[0]
+  var edgeParts: [3]str = { args[1], ".", args[2] }
+  var url = args[3]
+  var spec = args[4]
+  var subdir = args[5]
+  var fixed = locks.rev(spec)
+  var session = args[8]
+  var file = u.join(a, root, "silk.lock")
+  var edge = u.cat(a, edgeParts[..])
+  if (fixed) {
+    var pin: [7]str = { "[", u.quote(a, url), ",", u.quote(a, spec), ",", u.quote(a, subdir), "]" }
+    var pins = u.join(a, home, "pins")
+    if let .Err(_) = fs.mkdirAll(a, pins) { return .Err(fail("cannot create pin directory")) }
+    file = u.join(a, pins, u.sha(a, u.cat(a, pin[..])))
+    edge = "pin"
+  } else if (session != "") file = u.join(a, session, "candidate")
+  var q = try request(a, home, url, spec, subdir, file, edge, args[6] == "offline", !fixed && args[7] == "locked", false, false)
+  if (!fixed && session != "") return discover(a, q, root, session)
+  var none: &[str] = {}
+  var s = match select(a, q, none) {
+    .Ok(v) => v, .Err(miss) => {
+      if (miss) _ = fail("no release satisfies requirement")
+      return .Err(false)
+    }
+  }
+  return .Ok(authorize(a, home, root, s))
+}
+
+struct Subject<'a> { pub name: str<'a> }
+
+const TRUST = static {
+  cli.builder<Subject>("silk trust", "Allow a reviewed Git dependency to use all host resources in this project.")
+  |> cli.pos(.name, { .name = "digest", .required = true, .help = "Review digest printed by the compiler" })
+  |> cli.build()
+}
+
+const UPDATE = static {
+  cli.builder<Subject>("silk update", "Update a versioned Git dependency in silk.lock and report the change as JSON.")
+  |> cli.pos(.name, { .name = "dependency", .required = true, .help = "Dependency name in silk.toml" })
+  |> cli.build()
+}
+
+pub fn run(a: AllocRef, exe: str, home: str, command: str, args: &[str]) -> i32 {
+  if (!path.isAbsolute(home)) return 2
+  if (command == "resolve" && args.len == 9) {
+    return match dependency(a, home, args) { .Ok(v) => v, .Err(_) => 2 }
+  }
+  if (command == "commit-lock" && args.len == 2) {
+    return match solver.commit(a, home, args[0], args[1]) { .Ok(_) => 0, .Err(_) => 2 }
+  }
+  if (command == "verify-package" && args.len == 3) return verify(a, home, args[0], args[1], args[2]) ? 0 : 2
+  if (command != "trust" && command != "update") return 2
+  const spec = command == "trust" ? TRUST : UPDATE
+  const options = match cli.parse<Subject>(spec, args) {
+    .Ok(v) => v,
+    .Err(err) => {
+      if let .HelpRequested = err {
+        io.print(cli.helpText(spec))
+        return 0
+      }
+      io.eprint(cli.helpText(spec))
+      return 2
+    },
+  }
+  if (command == "trust") return grant(a, home, options.name) ? 0 : 2
+  return match updateDependency(a, home, options.name) {
+    .Ok(_) => 0,
+    .Err(miss) => {
+      if (miss) _ = fail("no release satisfies requirement")
+      return 2
+    }
+  }
+}

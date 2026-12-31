@@ -6,8 +6,8 @@ import compiler_bug { panic }
 import lang.borrow_check.facts { Range }
 import lang.diag { DiagCode }
 import lang.lifetimes { Need }
-import lang.stmt { DropPlan }
-import lang.type { TypeId }
+import lang.stmt { DropPlan, EarlyEnd }
+import lang.type { NO_PARAM, TypeId }
 import lang.typed_tree { NO_EXPR, Span }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
@@ -64,8 +64,12 @@ pub enum BorrowDiagKind {
   ClosureMismatch,
   /// The same where a service gets what a parameter of the type `Effect` captured.
   ServiceKeepsEffect,
+  /// A borrow goes to a place that a method behind a `dyn`, or one of a service, gives.
+  DynKeepsBorrow,
   /// A closure takes the place of another one in the same argument, and nothing says that they borrow alike.
   MixesEnvironments,
+  /// A closure with a written type gives back what a capture holds, and that type does not say so.
+  HidesCapture,
   /// A closure stands for one with a longer result, and nothing says that its own does not come from its captures.
   CaptureResult,
   /// A method of an ambient interface gets a closure or an effect that borrows something that ends.
@@ -120,7 +124,8 @@ impl BorrowDiagKind {
       BorrowDiagKind.GotoAcrossDropScope => DiagCode.InvalidDropUsage,
       BorrowDiagKind.InvalidPartialBorrow => DiagCode.InvalidPartialBorrow,
       BorrowDiagKind.LifetimeMismatch | BorrowDiagKind.StaticMismatch | BorrowDiagKind.StaticResult | BorrowDiagKind.ClosureMismatch
-        | BorrowDiagKind.ServiceKeepsEffect | BorrowDiagKind.MixesEnvironments | BorrowDiagKind.CaptureResult | BorrowDiagKind.AmbientEnvironment | BorrowDiagKind.KeepsKey => DiagCode.LifetimeMismatch,
+        | BorrowDiagKind.ServiceKeepsEffect | BorrowDiagKind.DynKeepsBorrow | BorrowDiagKind.MixesEnvironments | BorrowDiagKind.CaptureResult | BorrowDiagKind.HidesCapture | BorrowDiagKind.AmbientEnvironment
+        | BorrowDiagKind.KeepsKey => DiagCode.LifetimeMismatch,
       BorrowDiagKind.CannotBorrowConstAsMut => DiagCode.CannotBorrowConstAsMut,
       BorrowDiagKind.UnsafeOperationRequired => DiagCode.UnsafeOperationRequired,
       BorrowDiagKind.InvalidRefOperation => DiagCode.InvalidRefOperation,
@@ -231,7 +236,7 @@ pub fn formatBorrowFindingDetail(a: AllocRef, f: &BorrowFinding) -> Result<ByteB
       msg = "cannot borrow value while it is mutably borrowed"
     },
     BorrowDiagKind.MutBorrowWhileBorrowed => {
-      msg = "cannot mutably borrow value while it is already borrowed"
+      msg = "cannot mutably borrow value while it is already borrowed. For nested calls, store the inner result in a local first"
     },
     BorrowDiagKind.ServiceBorrowed => {
       msg = "the service is still borrowed by an earlier Service.get or by what one of its methods returned; use that one, or finish with it (copy its data) before the next access"
@@ -302,8 +307,14 @@ pub fn formatBorrowFindingDetail(a: AllocRef, f: &BorrowFinding) -> Result<ByteB
     BorrowDiagKind.ServiceKeepsEffect => {
       msg = "a function can run its `Effect` parameter, but a service cannot keep it; take a `HeapEffect` instead, which the caller makes with `Heap.new(allocator, ..)`"
     },
+    BorrowDiagKind.DynKeepsBorrow => {
+      msg = "what is behind this `dyn` or service may keep this borrow, which may end first, and its type has no lifetime for that; take a `&'static T`, store a copy, or take the type itself, as in `fn set<'a>(s: &mut S<'a>, x: &'a T)`. If the place is new with each call, give it a lifetime of its own in the interface, as in `fn open<'n>(self: &mut Self) -> File<'n>`"
+    },
     BorrowDiagKind.MixesEnvironments => {
       msg = "this puts a closure or an effect where the same argument has another one, but the two may borrow for different times; give them one lifetime, as in `fn mix<'a>(p: &mut Pair<HeapClosure<'a, fn()>, HeapClosure<'a, fn()>>)`. A method of an interface and a generic function need a type for it that has one for both, as in `struct Both { a: HeapClosure<fn()>, b: HeapClosure<fn()> }`"
+    },
+    BorrowDiagKind.HidesCapture => {
+      msg = "this closure gives back something that a capture holds, and what is stored there later has to last as long as that; the written type of the closure hides this. Leave the type out, as in `const f = move || queue.clone()`, or pass on the value itself and not a closure"
     },
     BorrowDiagKind.CaptureResult => {
       msg = "a closure whose result type has no lifetime may return what it captured, and that does not last as long as the program, as the result wanted here has to; if the result does not come from a capture, write its type, as in `|x| -> str<'static> { .. }`"
@@ -419,6 +430,8 @@ pub struct Link {
   pub to: LinkEnd,
   pub from: LinkEnd,
   pub both: bool,
+  /// Something in `to` leads to the cell in `from`, so that it has what others put there later. See `Regions.name`.
+  pub hides: bool,
 }
 
 /// A `Link` with the places of its ends, whose lifetimes it counts from zero there.
@@ -700,6 +713,10 @@ pub enum BorrowOpKind {
   Fit,
 }
 
+/// The `info` of a `StorageDead` that ends nothing. It asks whether the local could end there: `argsStart` is the index
+/// of the question in `BorrowCfg.earlyEnds`.
+pub const EARLY_END: u32 = 2
+
 /// One compact instruction inside a `BorrowBlock`.
 pub struct BorrowOp {
   pub kind: BorrowOpKind,
@@ -711,9 +728,9 @@ pub struct BorrowOp {
   /// Originating `TypedUnit.exprs` index (for `DropPlan.overwriteDrops`; `NO_EXPR` if none).
   pub sourceExprId: u32,
   pub span: Span,
-  /// Zero, or: one of a `StorageDead` whose place gets a new value, of a call its index in `calls` plus one, of the pack
-  /// of a partial borrow the place of the whole plus one, of the borrow of one of its fields one, and of
-  /// an assignment to a binding of a match from its scrutinee one.
+  /// Zero, or: one of a `StorageDead` whose place gets a new value and `EARLY_END` of one that only asks, of a call its
+  /// index in `calls` plus one, of the pack of a partial borrow the place of the whole plus one, of the borrow of one of
+  /// its fields one, and of an assignment to a binding of a match from its scrutinee one.
   pub info: u32,
 }
 
@@ -828,6 +845,8 @@ pub owned struct BorrowCfg {
   pub lentPlaces: Vec<u32>,
   /// See `DropPlan`.
   pub endedTemporaries: Vec<u32>,
+  /// The locals that could end early if nothing borrows them there.
+  pub earlyEnds: Vec<EarlyEnd>,
   /// Number of declared root locals/params (aligned with `DropPlan.localNeedsDrop`).
   pub rootLocalCount: u32,
   /// Structural front-end borrow/drop findings collected during CFG build (e.g. `V0081` goto, `V0082` partial field).
@@ -852,6 +871,13 @@ pub owned struct BorrowCfg {
   pub isNested: bool,
   /// That of an instance of a generic function.
   pub isInstance: bool,
+  /// `BorrowSigSummary.opaque`, and that of the function around a closure or an effect block.
+  pub opaque: u16,
+  pub opaqueAround: u16,
+  /// `BorrowSigSummary.typeArgs`.
+  pub typeArgs: u16,
+  /// `BorrowSigSummary.dropsGiven`.
+  pub dropsGiven: bool,
   /// The function type of a closure, whose lifetimes its results name.
   pub signature: TypeId,
   /// The parameter that a lifetime without a name in the result comes from, or `~0` for all.
@@ -885,6 +911,7 @@ impl BorrowCfg {
       .lastArgs = 0,
       .lentPlaces = Vec<u32>.new(a),
       .endedTemporaries = Vec<u32>.new(a),
+      .earlyEnds = Vec<EarlyEnd>.new(a),
       .rootLocalCount = 0,
       .earlyFindings = Vec<BorrowFinding>.new(a),
       .entryBlock = 0,
@@ -899,6 +926,10 @@ impl BorrowCfg {
       .effectTy = TypeId.invalid(),
       .errorTy = TypeId.invalid(),
       .isInstance = false,
+      .opaque = NO_PARAM,
+      .opaqueAround = NO_PARAM,
+      .typeArgs = NO_PARAM,
+      .dropsGiven = false,
       .signature = TypeId.invalid(),
       .isNested = false,
       .elidedParam = ~0u32,

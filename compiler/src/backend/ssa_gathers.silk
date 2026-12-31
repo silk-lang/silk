@@ -1,0 +1,579 @@
+//! Vectors of four singles that come from, or go to, places apart (`backend.ssa_gathers`).
+//!
+//! # When to use
+//! Run [`gather`] and then [`scatter`] on a function for x86-64 after the passes that load and store
+//! vectors whole: what is left is put together lane by lane.
+//!
+//! # Details
+//! Code that works on four things at a time reads a field of each into a lane, and writes the lanes
+//! back to each. A chain of inserts takes a shuffle or two for every lane, and lanes that were carried
+//! as integers go through a general register. [`gather`] joins two singles, and then two pairs. Where
+//! the lanes of a second vector lie right after those of the first, as `y` does after `x`, it loads
+//! both with one load for each lane and takes them apart with one shuffle for each vector.
+//! [`scatter`] does the reverse: two vectors woven together have the pairs that one store writes.
+import backend.ssa_function { ArchOperation, Cast, Kind, Operation, SsaFunction, none }
+import backend.ssa_idioms { wordLaneAddr }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_dead_code as ssa_dead_code
+test import backend.ssa_function { Binary }
+test import backend.ssa_graph { SsaGraph }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+
+fn oneSingle() -> Kind { return Kind.floating(32) }
+
+fn oneDouble() -> Kind { return Kind.floating(64) }
+
+fn fourSingles() -> Kind { return Kind.vector(Kind.floating(32), 4) }
+
+fn twoDoubles() -> Kind { return Kind.vector(Kind.floating(64), 2) }
+
+fn hasFourLanes(kind: Kind) -> bool { return kind.isVector() && kind.elements == 4 && kind.bits == 32 }
+
+// What `value` is a bitcast of, or `value`.
+fn uncast(f: &SsaFunction, value: u64) -> u64 {
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return value }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    if (operation == Cast.Bitcast) { return f.operandsOf(id)[0] }
+  }
+  return value
+}
+
+// The load that makes `value`, when that is all it is for.
+fn loadOf(f: &SsaFunction, uses: &[usize], value: u64) -> usize {
+  const id = f.producerOf(value)
+  if (id == NOWHERE || @cast<usize>(value) >= uses.len || uses[@cast<usize>(value)] != 1) { return NOWHERE }
+  if let Operation.Load { isVolatile, .. } = f.instructionRef(id).operation { return isVolatile ? NOWHERE : id }
+  return NOWHERE
+}
+
+fn offsetOf(f: &SsaFunction, id: usize) -> u64 {
+  return match f.instructionRef(id).operation {
+    Operation.Load { offset, .. } => offset,
+    Operation.Store { offset, .. } => offset,
+    _ => 0,
+  }
+}
+
+// Whether memory access `second`, at address operand `at` as `first` is, starts `apart` bytes after it.
+fn follows(f: &SsaFunction, first: usize, second: usize, at: usize, apart: u64) -> bool {
+  var here = none()
+  var there = none()
+  const start = wordLaneAddr(f, f.operandsOf(first)[at], offsetOf(f, first), &mut here)
+  return wordLaneAddr(f, f.operandsOf(second)[at], offsetOf(f, second), &mut there) == start + apart && here == there
+}
+
+// Where each instruction is in its block, and how many before it there have effects.
+struct Order {
+  at: Vec<usize>,
+  effects: Vec<usize>,
+}
+
+fn orderOf(f: &SsaFunction) -> Result<Order, AllocError> {
+  var order = Order {
+    .at = try Vec<usize>.zeroed(f.allocator(), f.instructionCount()),
+    .effects = try Vec<usize>.zeroed(f.allocator(), f.instructionCount()),
+  }
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    var effects = 0usize
+    for (var i: usize = 0; i < ids.len; i++) {
+      order.at.asMutSlice()[ids[i]] = i
+      order.effects.asMutSlice()[ids[i]] = effects
+      if (!f.instructionRef(ids[i]).removed && f.instructionRef(ids[i]).operation.hasSideEffects()) { effects += 1 }
+    }
+  }
+  return .Ok(order)
+}
+
+fn positionOf(f: &SsaFunction, id: usize) -> usize {
+  const ids = f.block(f.instructionRef(id).block).instructions.asSlice()
+  for (var i: usize = 0; i < ids.len; i++) { if (ids[i] == id) { return i } }
+  return ids.len
+}
+
+// A vector put together from the singles `lanes`, by the inserts that end with `id`. `loads` are the
+// loads that only it reads.
+struct Gathered {
+  id: usize,
+  lanes: [4]u64,
+  loads: [4]usize,
+  isLoaded: bool,
+}
+
+// Finds what the inserts that end with `id` put into the lanes. `zero` stands for a lane they leave clear.
+fn lanesOf(f: &SsaFunction, uses: &[usize], id: usize, zero: u64, out: &mut Gathered) -> bool {
+  *out = Gathered { .id = id, .lanes = { none(), none(), none(), none() }, .loads = {}, .isLoaded = false }
+  var at = id
+  var filled = 0usize
+  for (var steps: usize = 0; steps < 12 && filled < 4; steps++) {
+    if let Operation.Insert = f.instructionRef(at).operation {} else { return false }
+    const ops = f.operandsOf(at)
+    if (!hasFourLanes(f.instructionRef(at).kind) || !f.isBits(ops[2]) || f.constantOf(ops[2]).low >= 4) { return false }
+    const lane = @cast<usize>(f.constantOf(ops[2]).low)
+    if (out.lanes[lane] == none()) {
+      const value = uncast(f, ops[1])
+      if (!f.kindOf(value).equals(oneSingle())) { return false }
+      out.lanes[lane] = value
+      out.loads[lane] = loadOf(f, uses, value)
+      if (value != ops[1] && uses[@cast<usize>(ops[1])] != 1) { out.loads[lane] = NOWHERE }
+      filled += 1
+    }
+    if (filled == 4) { break }
+    const under = uncast(f, ops[0])
+    if (f.isBits(under) && f.constantOf(under).low == 0) {
+      if (filled < 2) { return false }
+      for (var i: usize = 0; i < 4; i++) {
+        if (out.lanes[i] != none()) { continue }
+        out.lanes[i] = zero
+        out.loads[i] = NOWHERE
+      }
+      filled = 4
+      break
+    }
+    at = f.producerOf(under)
+    if (at == NOWHERE || f.instructionRef(at).removed) { return false }
+  }
+  if (filled != 4) { return false }
+  var alike = 0usize
+  var known = 0usize
+  for (var i: usize = 0; i < 4; i++) {
+    if (out.lanes[i] == out.lanes[0]) { alike += 1 }
+    if (f.isConstant(out.lanes[i])) { known += 1 }
+  }
+  out.isLoaded = out.loads[0] != NOWHERE && out.loads[1] != NOWHERE && out.loads[2] != NOWHERE && out.loads[3] != NOWHERE
+  return alike < 4 && known < 3
+}
+
+// Whether something in the block between `id` and the later `end` reads what `id` makes.
+fn isReadBefore(f: &SsaFunction, id: usize, end: usize) -> bool {
+  const ids = f.block(f.instructionRef(id).block).instructions.asSlice()
+  const result = f.instructionRef(id).result
+  for (var i = positionOf(f, id) + 1; i < ids.len && ids[i] != end; i++) {
+    if (f.instructionRef(ids[i]).removed) { continue }
+    const ops = f.operandsOf(ids[i])
+    for (var j: usize = 0; j < ops.len; j++) { if (ops[j] == result) { return true } }
+  }
+  return false
+}
+
+// Puts an instruction right after the later of `left` and `right`, where both or one are made in
+// `block`, and otherwise before `id`.
+fn join(f: &mut SsaFunction, block: usize, id: usize, how: ArchOperation, kind: Kind, left: u64, right: u64) -> Result<u64, AllocError> {
+  var at = NOWHERE
+  const sides: [2]u64 = { left, right }
+  for (var i: usize = 0; i < 2; i++) {
+    const from = f.producerOf(sides[i])
+    if (from == NOWHERE || f.instructionRef(from).block != block) { continue }
+    const after = positionOf(f, from) + 1
+    if (at == NOWHERE || after > at) { at = after }
+  }
+  if (at == NOWHERE) { at = positionOf(f, id) }
+  const place = f.instructionRef(id).place
+  return f.insertInstruction(block, at, Operation.ArchIntrinsic { .operation = how, .immediate = 0 }, kind, sides[..], place)
+}
+
+// Loads the singles of `first` and of `second`, four bytes above it, as one word after the later of the two.
+fn loadPair(f: &mut SsaFunction, order: &Order, first: usize, second: usize) -> Result<u64, AllocError> {
+  const later = order.at.asSlice()[first] > order.at.asSlice()[second] ? first : second
+  const block = f.instructionRef(later).block
+  const load = Operation.Load { .offset = offsetOf(f, first), .alignment = 1, .isVolatile = false }
+  var address: [1]u64 = { f.operandsOf(first)[0] }
+  const place = f.instructionRef(first).place
+  const made = try f.insertInstruction(block, positionOf(f, later) + 1, load, oneDouble(), address[..], place)
+  f.markNonTrappingLoad(first)
+  f.markNonTrappingLoad(second)
+  return .Ok(made)
+}
+
+// Whether nothing is written between loads `first` and `second`.
+fn areLoadedTogether(f: &SsaFunction, order: &Order, first: usize, second: usize) -> bool {
+  return f.instructionRef(first).block == f.instructionRef(second).block && order.effects.asSlice()[first] == order.effects.asSlice()[second]
+}
+
+fn castAt(f: &mut SsaFunction, id: usize, value: u64, kind: Kind) -> Result<u64, AllocError> {
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  var one: [1]u64 = { value }
+  return f.insertInstruction(block, positionOf(f, id), Operation.Cast { .operation = Cast.Bitcast }, kind, one[..], place)
+}
+
+// Has the readers of `id` read `value`, made before `at`, instead.
+fn replaceVector(f: &mut SsaFunction, id: usize, value: u64, at: usize) -> Result<bool, AllocError> {
+  const kind = f.instructionRef(id).kind
+  var whole = value
+  if (!f.kindOf(value).equals(kind)) {
+    whole = try castAt(f, at, value, kind)
+  }
+  const result = f.instructionRef(id).result
+  _ = try f.replaceAllUses(result, whole)
+  f.remove(id)
+  return .Ok(true)
+}
+
+fn shuffleAt(f: &mut SsaFunction, id: usize, left: u64, right: u64, mask: &[u64]) -> Result<u64, AllocError> {
+  const how = try f.shuffleOperation(mask)
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  const kind = f.kindOf(left)
+  var sides: [2]u64 = { left, right }
+  return f.insertInstruction(block, positionOf(f, id), how, kind, sides[..], place)
+}
+
+// Joins words `left` and `right`, the pairs in lane `at` and the next, or loads them as they lie in memory.
+fn joinWords(f: &mut SsaFunction, order: &Order, one: &Gathered, other: &Gathered, id: usize, at: usize, left: u64, right: u64) -> Result<u64, AllocError> {
+  const first = one.loads[at]
+  const block = f.instructionRef(id).block
+  if (!areLoadedTogether(f, order, first, one.loads[at + 1]) || !follows(f, first, one.loads[at + 1], 0, 8)) {
+    return join(f, block, id, ArchOperation.X86JoinPD, twoDoubles(), left, right)
+  }
+  const from = order.at.asSlice()
+  var later = first
+  const rest: [3]usize = { other.loads[at], one.loads[at + 1], other.loads[at + 1] }
+  for (var i: usize = 0; i < 3; i++) { if (from[rest[i]] > from[later]) { later = rest[i] } }
+  const load = Operation.Load { .offset = offsetOf(f, first), .alignment = 1, .isVolatile = false }
+  var address: [1]u64 = { f.operandsOf(first)[0] }
+  const place = f.instructionRef(first).place
+  const where = f.instructionRef(later).block
+  return f.insertInstruction(where, positionOf(f, later) + 1, load, twoDoubles(), address[..], place)
+}
+
+// Loads the lanes of `one` and `other`, which lie four bytes after them, together. `false` where the
+// vectors are not needed after all of the loads.
+fn gatherTwo(f: &mut SsaFunction, order: &Order, one: &Gathered, other: &Gathered) -> Result<bool, AllocError> {
+  if (!one.isLoaded || !other.isLoaded) { return .Ok(false) }
+  const block = f.instructionRef(one.id).block
+  if (f.instructionRef(other.id).block != block) { return .Ok(false) }
+  const at = order.at.asSlice()
+  var id = at[one.id] < at[other.id] ? one.id : other.id
+  const later = id == one.id ? other.id : one.id
+  if (!isReadBefore(f, id, later)) { id = later }
+  for (var i: usize = 0; i < 4; i++) {
+    if (!areLoadedTogether(f, order, one.loads[i], other.loads[i]) || !follows(f, one.loads[i], other.loads[i], 0, 4)
+      || (f.instructionRef(one.loads[i]).block == block && (at[one.loads[i]] > at[id] || at[other.loads[i]] > at[id]))) { return .Ok(false) }
+  }
+  var words: [4]u64 = {}
+  for (var i: usize = 0; i < 4; i++) { words[i] = try loadPair(f, order, one.loads[i], other.loads[i]) }
+  const low = try joinWords(f, order, one, other, id, 0, words[0], words[1])
+  const high = try joinWords(f, order, one, other, id, 2, words[2], words[3])
+  const left = try castAt(f, id, low, fourSingles())
+  const right = try castAt(f, id, high, fourSingles())
+  const even: [4]u64 = { 0, 2, 4, 6 }
+  const odd: [4]u64 = { 1, 3, 5, 7 }
+  const first = try shuffleAt(f, id, left, right, even[..])
+  const second = try shuffleAt(f, id, left, right, odd[..])
+  _ = try replaceVector(f, one.id, first, id)
+  return replaceVector(f, other.id, second, id)
+}
+
+fn gatherOne(f: &mut SsaFunction, order: &Order, one: &Gathered) -> Result<bool, AllocError> {
+  const block = f.instructionRef(one.id).block
+  var pairs: [2]u64 = {}
+  for (var i: usize = 0; i < 2; i++) {
+    const first = one.loads[2 * i]
+    const second = one.loads[2 * i + 1]
+    if (f.isConstant(one.lanes[2 * i]) && f.isConstant(one.lanes[2 * i + 1])
+      && f.constantOf(one.lanes[2 * i]).low == 0 && f.constantOf(one.lanes[2 * i + 1]).low == 0) {
+      pairs[i] = try f.constant(oneDouble(), 0)
+    } else if (first != NOWHERE && second != NOWHERE && areLoadedTogether(f, order, first, second) && follows(f, first, second, 0, 4)) {
+      pairs[i] = try loadPair(f, order, first, second)
+    } else { pairs[i] = try join(f, block, one.id, ArchOperation.X86JoinPS, oneDouble(), one.lanes[2 * i], one.lanes[2 * i + 1]) }
+  }
+  const whole = try join(f, block, one.id, ArchOperation.X86JoinPD, twoDoubles(), pairs[0], pairs[1])
+  return replaceVector(f, one.id, whole, one.id)
+}
+
+/// Has vectors of four singles that inserts put together joined from pairs, with one load for the
+/// singles that lie side by side. Answers whether it changed any.
+pub fn gather(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  const count = f.instructionCount()
+  var isUnder = Vec<bool>.new(f.allocator())
+  for (var id: usize = 0; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed || !hasFourLanes(inst.kind)) { continue }
+    if let Operation.Insert = inst.operation {} else { continue }
+    if (isUnder.isEmpty()) { try isUnder.pushRepeated(false, count) }
+    const under = f.producerOf(uncast(f, f.operandsOf(id)[0]))
+    if (under != NOWHERE) { isUnder.asMutSlice()[under] = true }
+  }
+  if (isUnder.isEmpty()) { return .Ok(false) }
+  const uses = try f.liveUseCounts()
+  const zero = try f.constant(oneSingle(), 0)
+  var found = Vec<Gathered>.new(f.allocator())
+  for (var id: usize = 0; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed || isUnder.asSlice()[id] || !hasFourLanes(inst.kind)) { continue }
+    if let Operation.Insert = inst.operation {} else { continue }
+    var one: Gathered = {}
+    if (lanesOf(f, uses.asSlice(), id, zero, &mut one)) { try found.push(one) }
+  }
+  if (found.isEmpty()) { return .Ok(false) }
+  const order = try orderOf(f)
+  for (var i: usize = 0; i < found.len(); i++) {
+    const one = found.asSlice()[i]
+    if (f.instructionRef(one.id).removed) { continue }
+    var isDone = false
+    for (var j = i + 1; j < found.len() && !isDone; j++) {
+      const other = found.asSlice()[j]
+      if (f.instructionRef(other.id).removed) { continue }
+      isDone = try gatherTwo(f, &order, &one, &other) || try gatherTwo(f, &order, &other, &one)
+    }
+    if (!isDone) { _ = try gatherOne(f, &order, &one) }
+  }
+  f.sweep()
+  return .Ok(true)
+}
+
+// The vector of singles whose lane store `id` writes, or none.
+fn laneStored(f: &SsaFunction, id: usize, lane: &mut u64) -> u64 {
+  if let Operation.Store { isVolatile, .. } = f.instructionRef(id).operation {
+    if (isVolatile) { return none() }
+    const value = uncast(f, f.operandsOf(id)[0])
+    const from = f.producerOf(value)
+    if (from == NOWHERE || f.instructionRef(from).removed) { return none() }
+    if let Operation.Extract = f.instructionRef(from).operation {
+      const ops = f.operandsOf(from)
+      if (!hasFourLanes(f.kindOf(ops[0])) || !f.isBits(ops[1]) || f.constantOf(ops[1]).low >= 4) { return none() }
+      *lane = f.constantOf(ops[1]).low
+      const whole = uncast(f, ops[0])
+      return hasFourLanes(f.kindOf(whole)) ? whole : ops[0]
+    }
+  }
+  return none()
+}
+
+// Two stores of lane `lane` of `first` and, right after it in memory, of `second`.
+struct Scattered {
+  first: u64,
+  second: u64,
+  lane: u64,
+  low: usize,
+  high: usize,
+  last: usize,
+  isDone: bool,
+}
+
+// Takes lanes out of vectors as singles where they were taken out as integers, to be singles after all
+// or only stored. An integer would go through a general register.
+fn takeSingles(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  const word = Kind.integer(32)
+  var lanes = Vec<usize>.new(f.allocator())
+  const count = f.instructionCount()
+  for (var id: usize = 0; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed || !inst.kind.equals(word)) { continue }
+    if let Operation.Extract = inst.operation {
+      const ops = f.operandsOf(id)
+      if (hasFourLanes(f.kindOf(ops[0])) && f.isBits(ops[1]) && f.constantOf(ops[1]).low < 4) { try lanes.push(id) }
+    }
+  }
+  if (lanes.isEmpty()) { return .Ok(false) }
+  const uses = try f.liveUseCounts()
+  // How many readers of each value take it as a single, and how many store it.
+  var singles = try Vec<usize>.zeroed(f.allocator(), uses.len())
+  var stored = try Vec<usize>.zeroed(f.allocator(), uses.len())
+  for (var id: usize = 0; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    if let Operation.Cast { operation } = inst.operation {
+      if (operation == Cast.Bitcast && inst.kind.equals(oneSingle())) { singles.asMutSlice()[@cast<usize>(f.operandsOf(id)[0])] += 1 }
+    }
+    if let Operation.Store { .. } = inst.operation { stored.asMutSlice()[@cast<usize>(f.operandsOf(id)[0])] += 1 }
+  }
+  var taken = try Vec<u64>.zeroed(f.allocator(), uses.len())
+  var changed = false
+  for (var i: usize = 0; i < lanes.len(); i++) {
+    const id = lanes.asSlice()[i]
+    const result = @cast<usize>(f.instructionRef(id).result)
+    var whole = uncast(f, f.operandsOf(id)[0])
+    const isSingles = f.kindOf(whole).equals(fourSingles())
+    const readers = uses.asSlice()[result]
+    if (readers == 0 || singles.asSlice()[result] + stored.asSlice()[result] != readers || (!isSingles && singles.asSlice()[result] == 0)) { continue }
+    const lanesOf = f.operandsOf(id)[0]
+    if (!isSingles) { whole = try castAt(f, id, lanesOf, fourSingles()) }
+    const block = f.instructionRef(id).block
+    const place = f.instructionRef(id).place
+    var from: [2]u64 = { whole, f.operandsOf(id)[1] }
+    const at = positionOf(f, id)
+    taken.asMutSlice()[result] = try f.insertInstruction(block, at, Operation.Extract, oneSingle(), from[..], place)
+    changed = true
+  }
+  if (!changed) { return .Ok(false) }
+  for (var id: usize = 0; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    if let Operation.Cast { operation } = inst.operation {
+      const from = @cast<usize>(f.operandsOf(id)[0])
+      if (operation != Cast.Bitcast || from >= taken.len() || taken.asSlice()[from] == 0) { continue }
+      const result = inst.result
+      _ = try f.replaceAllUses(result, taken.asSlice()[from])
+      f.remove(id)
+      continue
+    }
+    if let Operation.Store { .. } = inst.operation {
+      const from = @cast<usize>(f.operandsOf(id)[0])
+      if (from < taken.len() && taken.asSlice()[from] != 0) { f.setOperand(id, 0, taken.asSlice()[from]) }
+    }
+  }
+  return .Ok(true)
+}
+
+/// Writes the lanes of two vectors that go side by side in memory, lane by lane, with one store for
+/// each pair, and the first or last two lanes of one vector as they are. Answers whether it changed any.
+pub fn scatter(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  var found = Vec<Scattered>.new(f.allocator())
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    var last = NOWHERE
+    var lastLane = 0u64
+    var lastWhole = none()
+    for (var i: usize = 0; i < ids.len; i++) {
+      const id = ids[i]
+      const inst = f.instructionRef(id)
+      if (inst.removed) { continue }
+      if let Operation.Load { .. } = inst.operation { last = NOWHERE }
+      if (!inst.operation.hasSideEffects()) { continue }
+      const before = last
+      const beforeLane = lastLane
+      const beforeWhole = lastWhole
+      last = NOWHERE
+      const whole = laneStored(f, id, &mut lastLane)
+      if (whole == none()) { continue }
+      last = id
+      lastWhole = whole
+      if (before == NOWHERE) { continue }
+      const isUp = follows(f, before, id, 1, 4)
+      if (!isUp && !follows(f, id, before, 1, 4)) { continue }
+      const low = isUp ? beforeLane : lastLane
+      const high = isUp ? lastLane : beforeLane
+      const first = isUp ? beforeWhole : whole
+      const second = isUp ? whole : beforeWhole
+      const isOne = first == second && low % 2 == 0 && high == low + 1
+      if (!isOne && (low != high || first == second || !f.kindOf(first).equals(f.kindOf(second)))) { continue }
+      try found.push(Scattered { .first = first, .second = second, .lane = low, .low = isUp ? before : id, .high = isUp ? id : before, .last = id, .isDone = false })
+      last = NOWHERE
+    }
+  }
+  var changed = false
+  for (var i: usize = 0; i < found.len(); i++) {
+    const one = found.asSlice()[i]
+    if (one.isDone) { continue }
+    const isOne = one.first == one.second
+    const half = one.lane / 2
+    const b = f.instructionRef(one.last).block
+    // The stores of this half of the vectors, in order.
+    var together = 0usize
+    for (var j = i; j < found.len(); j++) {
+      const other = found.asSlice()[j]
+      if (other.first == one.first && other.second == one.second && other.lane / 2 == half && f.instructionRef(other.last).block == b) { together += 1 }
+    }
+    if (!isOne && together < 2 && one.lane == 0) { continue }
+    changed = true
+    var whole = one.first
+    if (!isOne) {
+      const base = 2 * half
+      const mask: [4]u64 = { base, base + 4, base + 1, base + 5 }
+      whole = try shuffleAt(f, one.last, one.first, one.second, mask[..])
+    }
+    whole = try castAt(f, one.last, whole, twoDoubles())
+    for (var j = i; j < found.len(); j++) {
+      const other = found.asSlice()[j]
+      if (other.isDone || other.first != one.first || other.second != one.second || other.lane / 2 != half
+        || f.instructionRef(other.last).block != b) { continue }
+      const lane = @cast<u8>(isOne ? half : other.lane % 2)
+      const place = f.instructionRef(other.last).place
+      var from: [1]u64 = { whole }
+      const at = positionOf(f, other.last)
+      const word = try f.insertInstruction(b, at, Operation.ArchIntrinsic {
+        .operation = ArchOperation.X86LanePD, .immediate = lane
+      }, oneDouble(), from[..], place)
+      const store = Operation.Store { .offset = offsetOf(f, other.low), .alignment = 1, .isVolatile = false }
+      var both: [2]u64 = { word, f.operandsOf(other.low)[1] }
+      _ = try f.insertInstruction(b, at + 1, store, Kind.unit(), both[..], place)
+      f.remove(other.low)
+      f.remove(other.high)
+      found.asMutSlice()[j].isDone = true
+    }
+  }
+  if (try takeSingles(f)) { changed = true }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+// How many instructions of `f` are `asked`: 0 for loads, 1 for stores, 2 for inserts, 3 for shuffles, 4 for lanes taken out.
+fn countOf(f: &SsaFunction, asked: usize) -> usize {
+  var count = 0usize
+  for (var id: usize = 0; id < f.instructionCount(); id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    const kind: usize = match inst.operation {
+      Operation.Load { .. } => 0,
+      Operation.Store { .. } => 1,
+      Operation.Insert => 2,
+      Operation.Shuffle { .. } => 3,
+      Operation.Extract => 4,
+      _ => 5,
+    }
+    if (kind == asked) { count += 1 }
+  }
+  return count
+}
+}
+
+test "ssa_gathers loads and stores fields of four things in pairs" {
+  const a = testAlloc()
+  // 1: something is written between the loads of `x` and `y`.
+  for (var variant: usize = 0; variant < 2; variant++) {
+    var f = expectOk(SsaFunction.make(a, "points", 64))
+    var points: [4]u64 = {}
+    for (var i: usize = 0; i < 4; i++) { points[i] = expectOk(f.argument(Kind.address(64))) }
+    const other = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const words = Kind.vector(Kind.integer(32), 4)
+    var fields: [3]u64 = {}
+    for (var k: usize = 0; k < 3; k++) { fields[k] = expectOk(f.constant(words, 0)) }
+    const nothing = expectOk(f.integer(32, 0))
+    for (var i: usize = 0; i < 4; i++) {
+      const lane = expectOk(f.integer(32, @cast<u64>(i)))
+      for (var k: usize = 0; k < 3; k++) {
+        const loaded = expectOk(f.load(oneSingle(), points[i], 4 * @cast<u64>(k), 4))
+        if (variant == 1) { _ = expectOk(f.store(nothing, other, 0, 4)) }
+        const word = expectOk(f.cast(Cast.Bitcast, loaded, Kind.integer(32)))
+        fields[k] = expectOk(f.insertElement(fields[k], word, lane))
+      }
+    }
+    var moved: [3]u64 = {}
+    for (var k: usize = 0; k < 3; k++) {
+      const whole = expectOk(f.cast(Cast.Bitcast, fields[k], fourSingles()))
+      const sum = expectOk(f.binary(Binary.Add, whole, whole))
+      moved[k] = expectOk(f.cast(Cast.Bitcast, sum, words))
+    }
+    for (var i: usize = 0; i < 4; i++) {
+      const lane = expectOk(f.integer(32, @cast<u64>(i)))
+      for (var k: usize = 0; k < 3; k++) {
+        const word = expectOk(f.extractElement(moved[k], lane))
+        const back = expectOk(f.cast(Cast.Bitcast, word, oneSingle()))
+        _ = expectOk(f.store(back, points[i], 4 * @cast<u64>(k), 4))
+      }
+    }
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(gather(&mut f)))
+    expectTrue(expectOk(scatter(&mut f)))
+    var graph = expectOk(SsaGraph.of(a, &f))
+    _ = expectOk(ssa_dead_code.eliminate(&mut f, &graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(countOf(&f, 2), 0usize)
+    expectEqual(countOf(&f, 0), variant == 0 ? 8usize : 12usize)
+    expectEqual(countOf(&f, 1), variant == 0 ? 8usize : 20usize)
+    expectEqual(countOf(&f, 3), variant == 0 ? 4usize : 2usize)
+    expectEqual(countOf(&f, 4), 4usize)
+    expectFalse(expectOk(gather(&mut f)))
+  }
+}

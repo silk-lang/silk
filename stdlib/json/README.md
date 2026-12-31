@@ -9,6 +9,16 @@ entries. `std.schema.json` reads or writes typed records directly. Use
 a single-node document. `JsonDoc.parseMany(alloc, inputs)` takes a slice of
 separate JSON texts and returns a document with one array element per input.
 
+A text is strict RFC 8259 JSON in valid UTF-8, shorter than 4 GiB, with at most
+128 arrays and objects inside each other. A document keeps a copy of it, so the
+text may go away. `doc.nodeCount()` counts the values and the keys.
+
+`std.json.scan` finds brackets, commas, colons and the starts of strings and
+numbers 64 bytes at a time, in windows that fit the first cache, and
+`std.json.tree` makes 16-byte nodes of them. On x86-64 the first parse chooses
+between code for AVX-512 with VBMI2, for AVX2, and for any processor.
+[`tools/json/bench.silk`](../../tools/json/README.md#benchmark) measures it.
+
 ## Exact numbers
 
 `JsonDoc.parse` keeps the original spelling of every number in the document.
@@ -39,8 +49,8 @@ fn exactCents(a: AllocRef, input: str) -> bool {
   require integer token syntax. Unsigned fields support the full u64 range.
   The existing node kinds are preserved. Plain integers fitting i64 use
   `Int`. Other numbers use `Float`, even when their mathematical value is
-  integral. `asF64` is an approximation and returns None on overflow.
-  Raw `floatVal` can hold infinity. Use `asNumber` for exact arithmetic.
+  integral. `asF64` is the nearest `f64`, ties to even, and returns None on
+  overflow. Use `asNumber` for exact arithmetic.
 
 ## std.json.pointer
 

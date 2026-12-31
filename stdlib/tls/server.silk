@@ -92,9 +92,11 @@ const SEALED: usize = 16645
 // More input than an honest handshake has, with the longest certificate chain
 // that OpenSSL accepts.
 const GREETING: usize = 131072
-// Room for one sealed record, also if the peer asked for fragments of 512
-// bytes, and for replies to key updates.
-const HOLD: usize = 24576
+// Data whose records leave in one system call: a body of 64 KiB with its head.
+const BATCH: usize = 5 * RECORD
+// Room for these records, also if the peer asked for fragments of 512 bytes, and
+// for replies to key updates. Behind it, short parts are joined to a record.
+const HOLD: usize = BATCH + BATCH / 4 + 4096
 // Key updates that one call of tryRead answers. Each answer costs a system call
 // and new keys, and a record has room for hundreds of requests.
 const ANSWERS: usize = 32
@@ -176,6 +178,8 @@ owned struct Link {
   left: usize,
   // More data follows right after the current call.
   more: bool,
+  // The records of the current call are collected in `held` first.
+  gather: bool,
   // Whether the callbacks wait for the socket or report that they would.
   wait: bool,
   // The handshake was complete before the current call.
@@ -205,7 +209,7 @@ impl Link {
   fn new(socket: TcpStream) -> Self {
     var budget = socket.readBudget()
     var link: Link = {
-      socket, .None, false, 0, false, true, false, 0, false, 0, false, ~0usize, budget, nullptr, 0, 0
+      socket, .None, false, 0, false, false, true, false, 0, false, 0, false, ~0usize, budget, nullptr, 0, 0
     }
     return link
   }
@@ -231,8 +235,7 @@ impl Link {
 
   fn release(self: &mut Self) {
     if (self.held == nullptr) return
-    var file: str = "std.tls\0"
-    unsafe { CRYPTO_free(@cast<*void>(self.held), file.ptr, 0) }
+    unsafe { CRYPTO_free(@cast<*void>(self.held), nullptr, 0) }
     self.held = nullptr
     self.heldFrom = 0
     self.heldTo = 0
@@ -271,8 +274,7 @@ impl Link {
   fn hold(self: &mut Self, data: &[u8]) -> usize {
     unsafe {
       if (self.held == nullptr) {
-        var file: str = "std.tls\0"
-        self.held = @cast<*u8>(CRYPTO_malloc(HOLD, file.ptr, 0))
+        self.held = @cast<*u8>(CRYPTO_malloc(HOLD + RECORD, nullptr, 0))
         if (self.held == nullptr) {
           _ = self.fail(.IoFailed, true)
           return 0
@@ -280,7 +282,7 @@ impl Link {
       }
       if (self.heldFrom != 0) {
         var kept = self.heldTo - self.heldFrom
-        for (var i: usize = 0; i < kept; i++) self.held[i] = self.held[self.heldFrom + i]
+        _ = @memmove(@cast<*void>(self.held), @cast<*const void>(self.held + self.heldFrom), kept)
         self.heldFrom = 0
         self.heldTo = kept
       }
@@ -366,7 +368,8 @@ fn linkWrite(bio: *void, src: *const u8, size: i32) -> i32 {
     }
     (*link).answers--
     var n: usize = 0
-    if ((*link).push(true)) {
+    // The caller sends what is gathered.
+    if (!(*link).gather && (*link).push(true)) {
       match (more ? (*link).socket.tryWriteMore(data) : (*link).socket.tryWrite(data)) {
         .Ok(sent) => {
           match sent { .Some(count) => { n = count }, .None => {}, }
@@ -453,6 +456,10 @@ fn newContext(identity: PemFiles, clientCa: Option<str>) -> Result<*void, TlsErr
   }
 }
 
+fn waiting(step: Progress) -> Transfer {
+  return step == Progress.WantsRead ? Transfer.WantsRead : Transfer.WantsWrite
+}
+
 /// An accepted connection.
 pub owned struct Stream {
   _link: Link,
@@ -508,8 +515,7 @@ impl Stream {
   // The callback reads the list from the heap, where it stays when the stream moves.
   fn setOffer(self: &mut Self, list: &ProtocolList) -> Result<bool, TlsError> {
     unsafe {
-      var file: str = "std.tls\0"
-      self._offer = CRYPTO_malloc(Type.sizeOf<ProtocolList>(), file.ptr, 0)
+      self._offer = CRYPTO_malloc(Type.sizeOf<ProtocolList>(), nullptr, 0)
       if (self._offer == nullptr) return .Err(.Configuration)
       *@cast<*ProtocolList>(self._offer) = *list
       if (SSL_set_ex_data(self._ssl, 0, self._offer) != 1) return .Err(.Configuration)
@@ -519,8 +525,7 @@ impl Stream {
 
   fn dropOffer(self: &mut Self) {
     if (self._offer == nullptr) return
-    var file: str = "std.tls\0"
-    unsafe { CRYPTO_free(self._offer, file.ptr, 0) }
+    unsafe { CRYPTO_free(self._offer, nullptr, 0) }
     self._offer = nullptr
   }
 
@@ -530,6 +535,7 @@ impl Stream {
     self._link.fault = .None
     self._link.left = 0
     self._link.more = false
+    self._link.gather = false
     self._link.wait = wait
     self._link.ready = self._ready
     self._link.taken = 0
@@ -693,7 +699,7 @@ impl Stream {
     }
     var size = data.len > MAX_WRITE ? MAX_WRITE : data.len
     self._link.left = size
-    var rc = unsafe { SSL_write(self._ssl, @cast<*const void>(data.ptr), @cast<i32>(size)) }
+    var rc = self.put(data[..size])
     if (rc <= 0) return .Err(self.failure())
     return .Ok(@cast<usize>(rc))
   }
@@ -708,11 +714,8 @@ impl Stream {
   /// to leave first. Then wait for writability alone, since unread input would
   /// end any other level-triggered wait at once.
   pub fn tryRead(self: &mut Self, buf: []u8) -> Result<Transfer, TlsError> {
-    match try self.open(false) {
-      .Done => {},
-      .WantsRead => { return .Ok(.WantsRead) },
-      .WantsWrite => { return .Ok(.WantsWrite) },
-    }
+    var step = try self.open(false)
+    if (step != Progress.Done) return .Ok(waiting(step))
     if (buf.len == 0) return .Ok(.Done(0))
     self.enter(false)
     if (self._owed == 0 && !self._link.push(false)) {
@@ -730,10 +733,7 @@ impl Stream {
     self._link.fruitful = rc > 0
     if (rc > 0) return .Ok(.Done(@cast<usize>(rc)))
     if (unsafe { SSL_get_error(self._ssl, rc) } == ZERO_RETURN) return .Ok(.Closed)
-    match self.wanted(rc) {
-      .Some(step) => { return .Ok(step == Progress.WantsRead ? Transfer.WantsRead : Transfer.WantsWrite) },
-      .None => { return .Err(self.failure()) },
-    }
+    return .Ok(waiting(try self.stalled(rc)))
   }
 
   /// How many messages without data, such as key updates and the answers to
@@ -745,79 +745,74 @@ impl Stream {
   /// Write without waiting, whatever the socket timeouts are. The handshake
   /// comes first if it is not complete. Done counts the accepted prefix, which
   /// has left this stream. The next write must continue with the bytes that
-  /// were not accepted, from any address, and may add more after them: the
-  /// start of them can be encrypted and partly sent already.
+  /// were not accepted, from any address, and may add more after them but leave
+  /// none out: the first 80 KiB can be encrypted and partly sent already.
   pub fn tryWrite(self: &mut Self, data: &[u8]) -> Result<Transfer, TlsError> {
-    return self.send(data, false)
+    var parts: [1]&[u8] = { data }
+    return self.tryWriteVectored(parts[..])
   }
 
   /// `tryWrite` for a prefix of the concatenated parts. Small parts share
   /// one record. The rule for the next write applies to the concatenation.
   pub fn tryWriteVectored(self: &mut Self, parts: &[&[u8]]) -> Result<Transfer, TlsError> {
+    var step = try self.open(false)
+    if (step != Progress.Done) return .Ok(waiting(step))
     var total: usize = 0
     for (var i: usize = 0; i < parts.len; i++) total += parts[i].len
-    var first: usize = 0
-    while (first < parts.len && parts[first].len == 0) first++
-    if (first == parts.len) return self.send("", false)
-    var lead = parts[first]
-    if (lead.len == total || lead.len >= RECORD) return self.send(lead, lead.len < total)
-    var joined: [RECORD]u8 = {}
-    var used: usize = 0
-    for (var i = first; i < parts.len && used < RECORD; i++) {
-      var part = parts[i]
-      var n = part.len < RECORD - used ? part.len : RECORD - used
-      for (var j: usize = 0; j < n; j++) joined[used + j] = part[j]
-      used += n
-    }
-    return self.send(joined[..used], used < total)
-  }
-
-  // More data than this follows at once if `more` is set.
-  fn send(self: &mut Self, data: &[u8], more: bool) -> Result<Transfer, TlsError> {
-    match try self.open(false) {
-      .Done => {},
-      .WantsRead => { return .Ok(.WantsRead) },
-      .WantsWrite => { return .Ok(.WantsWrite) },
-    }
-    if (data.len == 0) return .Ok(.Done(0))
-    var limit = data.len > MAX_WRITE ? MAX_WRITE : data.len
-    var off: usize = 0
+    if (total == 0) return .Ok(.Done(0))
+    self.enter(false)
     // A reply to a key update may have sent what was held already.
-    if (self._owed != 0 || self._link.holds()) {
-      self.enter(false)
-      if (limit < self._owed) return .Err(self.failure())
-      if (!self._link.push(self._owed < data.len || more)) {
-        return self._link.failed() ? .Err(self.failure()) : .Ok(.WantsWrite)
-      }
-      off = self._owed
-      self._owed = 0
-    }
-    while (off < limit) {
-      var left = limit - off
-      // One record at a time, so that every accepted record can be reported.
-      var size = left > RECORD ? RECORD : left
-      self.enter(false)
-      self._link.more = left > size || limit < data.len || more
-      var rc = unsafe {
-        SSL_write(self._ssl, @cast<*const void>(data.ptr + off), @cast<i32>(size))
-      }
+    var size = self._owed
+    if (total < size) return .Err(self.failure())
+    if (size == 0 && self._link.push(true)) {
+      var i: usize = 0
+      while (parts[i].len == 0) i++
+      var head = parts[i]
+      var body: &[u8] = ""
+      // The bytes that fill no record go first, so that a head takes as few as
+      // possible of its body along.
+      var odd = (total - 1) % RECORD + 1
+      if (head.len > BATCH) head = head[..BATCH]
+      if (head.len < odd) {
+        _ = self._link.hold("")
+        if (self._link.held == nullptr) return .Err(self.failure())
+        unsafe {
+          var joined = self._link.held + HOLD
+          for (var used: usize = 0; used < odd; i++) {
+            body = parts[i]
+            var n = body.len < odd - used ? body.len : odd - used
+            _ = @memcpy(@cast<*void>(joined + used), @cast<*const void>(body.ptr), n)
+            used += n
+            body = body[n..]
+          }
+          head = { .ptr = joined, .len = odd }
+        }
+      } else if (head.len < RECORD && i + 1 < parts.len) body = parts[i + 1]
+      if (body.len > BATCH - RECORD) body = body[..BATCH - RECORD]
+      size = head.len + body.len
+      self._link.more = size < total
+      // A short reply from one place goes out from where OpenSSL has it.
+      self._link.gather = total > RECORD || self._link.held != nullptr
+      var rc = self.put(head)
+      if (rc > 0 && body.len != 0) rc = self.put(body)
       if (rc <= 0) {
         // Only the rest of a message such as a ticket can come first. No data is sealed yet.
-        match self.wanted(rc) {
-          .Some(step) => {
-            if (off != 0) return .Ok(.Done(off))
-            return .Ok(step == Progress.WantsRead ? Transfer.WantsRead : Transfer.WantsWrite)
-          },
-          .None => { return .Err(self.failure()) },
-        }
+        if (self._link.holds()) return .Err(self.failure())
+        return .Ok(waiting(try self.stalled(rc)))
       }
-      if (self._link.holds()) {
-        self._owed = size
-        return .Ok(off != 0 ? Transfer.Done(off) : Transfer.WantsWrite)
-      }
-      off += size
     }
-    return .Ok(.Done(off))
+    if (!self._link.push(size < total) && self._link.failed()) return .Err(self.failure())
+    // Records are longer than their data, so what is still held covers at least
+    // as much of it.
+    var held = self._link.heldTo - self._link.heldFrom
+    self._owed = held < size ? held : size
+    return .Ok(self._owed < size ? Transfer.Done(size - self._owed) : Transfer.WantsWrite)
+  }
+
+  fn put(self: &Self, data: &[u8]) -> i32 {
+    return unsafe {
+      SSL_write(self._ssl, @cast<*const void>(data.ptr), @cast<i32>(data.len))
+    }
   }
 
   /// Bytes that the next reads return without touching the socket.

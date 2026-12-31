@@ -1,0 +1,163 @@
+//! Makes the constants of 64 bytes that a loop reads ahead of it, where a function has AVX-512.
+//!
+//! An instruction on 64 bytes needs one of its own to load a table or to repeat a constant, on every turn of a
+//! loop. AVX-512 has 16 vector registers more than what came before, and only its instructions reach them, so
+//! that `x86_frame.regalloc` has them free for what [`hold`] moves.
+import backend.ssa_carried_products { bodyOf }
+import backend.ssa_function { Binary, ConstantForm, Definition, Operation, Predicate, SsaFunction, SymbolFact }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_loop_util { preheaderOf }
+import backend.x86_frame.types { featAvx512, isZmmKind, parseFeatures, takesZmm }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+
+// The registers that loops within each other may take in all.
+const MOST: usize = 14
+
+const NONE: usize = ~0usize
+
+// How an instruction gets one of its operands.
+enum Way : u8 {
+  // It has the constant in its own code, or this is none.
+  Inside,
+  // It repeats eight bytes from memory by itself.
+  Repeats,
+  // It needs a register.
+  Register,
+}
+
+fn wayOf(f: &SsaFunction, id: usize, operand: usize) -> Way {
+  const value = f.operandsOf(id)[operand]
+  const kind = f.kindOf(value)
+  if (!f.isBits(value) || f.constantOf(value).low == 0 || !isZmmKind(kind) || !kind.isInteger()) { return Way.Inside }
+  match f.instructionRef(id).operation {
+    Operation.Binary { operation } => {
+      if (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr) { return Way.Inside }
+      if (operation == Binary.And || operation == Binary.Or || operation == Binary.Xor) { return Way.Repeats }
+      return kind.bits == 64 ? Way.Repeats : Way.Register
+    },
+    Operation.Saturate { .. } | Operation.Compare { .. } | Operation.ArchIntrinsic { .. } => { return Way.Register },
+    _ => { return Way.Inside },
+  }
+}
+
+// Whether instruction `id` reads 64 bytes that never change, at an address known to the linker.
+fn isTable(f: &SsaFunction, id: usize) -> bool {
+  const inst = f.instructionRef(id)
+  if let Operation.Load { isVolatile, .. } = inst.operation {
+    const address = f.operandsOf(id)[0]
+    if (isVolatile || !isZmmKind(inst.kind) || f.value(address).definition != Definition.Const) { return false }
+    const from = f.constantOf(address)
+    return from.form == ConstantForm.Symbol && f.symbolFact(from.symbol) == SymbolFact.Unchanging
+  }
+  return false
+}
+
+// Which values something else than an instruction of AVX-512 reads.
+fn findOthers(f: &SsaFunction, features: u64) -> Result<Vec<bool>, AllocError> {
+  var isRead = try Vec<bool>.zeroed(f.allocator(), f.valueCount())
+  var reads = isRead.asMutSlice()
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const block = f.block(b)
+    const ids = block.instructions.asSlice()
+    for (var i: usize = 0; i < ids.len; i++) {
+      const of = f.operandsOf(ids[i])
+      if (takesZmm(f, f.instructionRef(ids[i]), of, f.valueSlice(), features)) { continue }
+      for (var k: usize = 0; k < of.len; k++) {
+        if (@cast<usize>(of[k]) < reads.len) { reads[@cast<usize>(of[k])] = true }
+      }
+    }
+    if (@cast<usize>(block.value) < reads.len) { reads[@cast<usize>(block.value)] = true }
+    const edges = block.edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var k: usize = 0; k < passed.len; k++) {
+        if (@cast<usize>(passed[k]) < reads.len) { reads[@cast<usize>(passed[k])] = true }
+      }
+    }
+  }
+  return .Ok(isRead)
+}
+
+// Replaces constant `value` by `made` in the instructions of `body` that would have it from elsewhere.
+fn replaceIn(f: &mut SsaFunction, body: &[usize], value: u64, made: u64) {
+  for (var b: usize = 0; b < body.len; b++) {
+    const count = f.block(body[b]).instructions.len()
+    for (var i: usize = 0; i < count; i++) {
+      const id = f.block(body[b]).instructions.asSlice()[i]
+      for (var k: usize = 0; k < f.operandsOf(id).len; k++) {
+        if (f.operandsOf(id)[k] == value && wayOf(f, id, k) != Way.Inside) { f.setOperand(id, k, made) }
+      }
+    }
+  }
+}
+
+fn isLoopHeader(graph: &SsaGraph, block: usize) -> bool {
+  const from = graph.predecessorsOf(block)
+  for (var i: usize = 0; i < from.len; i++) { if (graph.reaches(from[i]) && graph.dominates(block, from[i])) { return true } }
+  return false
+}
+
+/// Moves the constants and tables of 64 bytes that loops without calls read out of them, as far as the upper
+/// 16 vector registers go. Answers whether anything changed, blocks included.
+pub fn hold(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const features = parseFeatures(f.targetFeatures())
+  if ((features & featAvx512()) == 0) { return .Ok(false) }
+  const a = f.allocator()
+  const isOther = try findOthers(f, features)
+  const order = graph.reversePostorder()
+  // The registers that loops around a block have taken.
+  var taken = try Vec<usize>.zeroed(a, f.blockCount())
+  var changed = false
+  for (var at: usize = 0; at < order.len; at++) {
+    const header = order[at]
+    if (!isLoopHeader(graph, header)) { continue }
+    const body = try bodyOf(f, graph, header)
+    var held = *taken.at(header)
+    var tables = Vec<usize>.new(a)
+    // Those that need an instruction of their own first.
+    var constants = Vec<u64>.new(a)
+    for (var turn: usize = 0; turn < 2; turn++) {
+      const wanted = turn == 0 ? Way.Register : Way.Repeats
+      for (var b: usize = 0; b < body.len(); b++) {
+        const ids = f.block(*body.at(b)).instructions.asSlice()
+        for (var i: usize = 0; i < ids.len && held < MOST; i++) {
+          if (turn == 0 && isTable(f, ids[i]) && !*isOther.at(@cast<usize>(f.instructionRef(ids[i]).result))) {
+            try tables.push(ids[i])
+            held++
+            continue
+          }
+          const of = f.operandsOf(ids[i])
+          for (var k: usize = 0; k < of.len && held < MOST; k++) {
+            if (wayOf(f, ids[i], k) != wanted) { continue }
+            var known: usize = 0
+            while (known < constants.len() && *constants.at(known) != of[k]) { known++ }
+            if (known < constants.len()) { continue }
+            try constants.push(of[k])
+            held++
+          }
+        }
+      }
+    }
+    if (tables.isEmpty() && constants.isEmpty()) { continue }
+    var inLoop = try Vec<bool>.zeroed(a, f.blockCount())
+    for (var b: usize = 0; b < body.len(); b++) {
+      inLoop.asMutSlice()[*body.at(b)] = true
+      taken.asMutSlice()[*body.at(b)] = held
+    }
+    changed = true
+    const ahead = try preheaderOf(f, graph, inLoop.asSlice(), header)
+    for (var i: usize = 0; i < tables.len(); i++) { _ = try f.moveInstruction(*tables.at(i), ahead, NONE) }
+    for (var i: usize = 0; i < constants.len(); i++) {
+      const value = *constants.at(i)
+      const kind = f.kindOf(value)
+      const bits = f.constantOf(value).low
+      const one: [1]u64 = { try f.constant(kind.element(), bits) }
+      const end = f.block(ahead).instructions.len()
+      const place = f.block(header).startPlace
+      const made = try f.insertInstruction(ahead, end, Operation.Splat { .count = kind.count() }, kind, one[..], place)
+      replaceIn(f, body.asSlice(), value, made)
+    }
+  }
+  return .Ok(changed)
+}

@@ -10,8 +10,9 @@ channel=pinned
 case "$#:${1-}" in
   0:) ;;
   1:--latest) channel=latest ;;
+  2:--version) channel=version; version=$2 ;;
   2:--release) channel=explicit; id=$2 ;;
-  *) fail 'usage: sh install.sh [--latest | --release COUNT-HASH]' ;;
+  *) fail 'usage: sh install.sh [--latest | --release COUNT-HASH | --version VERSION]' ;;
 esac
 
 case "$(uname -s)-$(uname -m)" in
@@ -29,7 +30,13 @@ trap 'exit 1' HUP INT TERM
 curl -fsSL "$base/releases.json" -o "$tmp/manifest"
 
 # The publisher writes each channel on its own line and compact target hashes.
-if [ "$channel" != explicit ]; then
+if [ "$channel" = version ]; then
+  case "$version" in
+    ''|*[!0-9a-zA-Z.+-]*) fail 'expected a complete version' ;;
+  esac
+  id=$(awk -F'"' -v version="$version" '/^  "versions":/ { for (i=4;i<=NF;i+=4) if ($i==version) print $(i+2) }' "$tmp/manifest")
+  [ -n "$id" ] || fail "No release for $version"
+elif [ "$channel" != explicit ]; then
   id=$(sed -n "s/^  \"$channel\": \"\([^\"]*\)\",$/\1/p" "$tmp/manifest")
   [ -n "$id" ] || fail "No $channel release yet. Try --latest or --release COUNT-HASH."
 fi
@@ -53,6 +60,9 @@ if [ ! -x "$dir/bin/silk" ]; then
   tar -xzf "$tmp/silk.tar.gz" -C "$tmp/toolchain"
   [ -x "$tmp/toolchain/bin/silk" ] || fail 'missing compiler in archive'
   mv "$tmp/toolchain" "$dir"
+fi
+if [ "$channel" = version ]; then
+  [ "$("$dir/bin/silk" --version)" = "silk $version" ] || fail 'installed compiler version mismatch'
 fi
 ln -sfn "../versions/$id/bin/silk" "$home/bin/silk"
 # Builds work without this, and only the first ones in each project take longer.

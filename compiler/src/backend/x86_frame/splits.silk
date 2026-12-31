@@ -1,0 +1,981 @@
+//! Registers for parts of the life of values that live in memory.
+//!
+//! A value has one place, and one whose life meets a use of every register gets it in the frame. It
+//! may still pass blocks in which some register is free. As a value is written once, its place in the
+//! frame stays right from there on: any such blocks can hold it in a register too, which is loaded
+//! where control comes in from elsewhere and needs no store where it leaves. The values that share a
+//! place in the frame never live at once, so they share the register as well, and a loop passes a value on
+//! without a copy.
+//!
+//! LLVM splits ranges alike: `RAGreedy::tryRegionSplit` chooses the blocks by what reads there gain and
+//! loads at the border cost (`SpillPlacement`), and `HoistSpillHelper` leaves one store at the definition.
+import backend.ssa_function { Binary, BlockExit, Cast, Definition, Operation, SsaFunction, expectFalse, expectNone, expectTrue, none }
+import backend.x86_frame.types { FramePlan, PlanState, Split, SplitAct, hasPointInRange, regNone }
+import std.collections.slice as slice
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { Ordering, replace }
+
+// Places looked at in one function, those read most.
+const MOST = 32usize
+// Registers that one place gets at most, each in other blocks.
+const ROUNDS = 2usize
+// Registers tried for each of them.
+const TRIES = 4usize
+// What reading a place takes must be more than this part of the instructions the function runs.
+const WORTH: u64 = 2048
+const CALLER: u32 = 1u32 << 8 | 1u32 << 9 | 1u32 << 6 | 1u32 << 7 | 1u32 << 2 | 1u32 << 1
+const CALLEE: u32 = 1u32 << 3 | 1u32 << 12 | 1u32 << 13 | 1u32 << 14 | 1u32 << 15
+const ALL: u32 = 0xffff
+
+// What `count` reads of a value in `block` are, and the next ones of the same value, counted from one.
+struct Reads {
+  block: usize,
+  count: u64,
+  next: usize,
+}
+
+// A place in the frame, its values in a chain, and what reading them costs.
+struct Place {
+  offset: i32,
+  first: usize,
+  weight: u64,
+}
+
+fn byWeight(a: &Place, b: &Place) -> Ordering {
+  if (a.weight != b.weight) { return a.weight > b.weight ? Ordering.Less : Ordering.Greater }
+  return a.offset > b.offset ? Ordering.Less : a.offset < b.offset ? Ordering.Greater : Ordering.Equal
+}
+
+fn bit(reg: u8) -> u32 { return 1u32 << @cast<u32>(reg) }
+
+fn isSet(list: &Vec<u8>, v: usize) -> bool { return v < list.len() && list.asSlice()[v] != 0 }
+
+// Whether the instruction that makes `v` leaves it where the emitter is told to, and nowhere else.
+fn isPlain(f: &SsaFunction, fp: &FramePlan, v: usize) -> bool {
+  if (isSet(&fp.foldedRmwVal, v) || isSet(&fp.fusedCallStores, v) || isSet(&fp.fusedLoadBytes, v) || isSet(&fp.foldedMemLoad, v)
+    || isSet(&fp.foldedAddrKind, v) || isSet(&fp.mulPairRole, v) || isSet(&fp.fusedCarryRole, v) || isSet(&fp.fusedTrunc, v)
+    || isSet(&fp.fusedNot, v)) { return false }
+  const inst = f.instructionRef(f.producerOf(@cast<u64>(v)))
+  if (inst.resultCount() != 1) { return false }
+  return match inst.operation {
+    Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Sub || operation == Binary.And
+      || operation == Binary.Or || operation == Binary.Xor || operation == Binary.Shl || operation == Binary.LShr
+      || operation == Binary.AShr || operation == Binary.Mul,
+    Operation.Offset { .. } | Operation.Index { .. } | Operation.Load { .. } => true,
+    Operation.Cast { operation } => operation == Cast.Trunc || operation == Cast.ZExt || operation == Cast.SExt
+      || operation == Cast.PtrToInt || operation == Cast.IntToPtr,
+    _ => false,
+  }
+}
+
+// The reads of the values looked at.
+owned struct Found {
+  isWanted: Vec<bool>,
+  // Whether a block other than the one that makes it names the value.
+  leaves: Vec<bool>,
+  first: Vec<usize>,
+  reads: Vec<Reads>,
+}
+
+impl Found {
+  // Notes that `block` reads `value`, or what it is computed from where it has no place.
+  fn note(self: &mut Self, f: &SsaFunction, fp: &FramePlan, value: u64, block: usize, depth: usize) -> Result<bool, AllocError> {
+    const v = @cast<usize>(value)
+    if (value == none() || v >= self.isWanted.len()) { return .Ok(true) }
+    if (self.isWanted.asSlice()[v]) {
+      const last = self.first.asSlice()[v]
+      if (last != 0 && self.reads.asSlice()[last - 1].block == block) {
+        self.reads.asMutSlice()[last - 1].count += 1
+        return .Ok(true)
+      }
+      try self.reads.push(Reads { .block = block, .count = 1, .next = last })
+      self.first.asMutSlice()[v] = self.reads.len()
+      return .Ok(true)
+    }
+    if (depth == 0 || fp.valueOffsets.asSlice()[v] != 0 || fp.valueRegs.asSlice()[v] != regNone() || f.isConstant(value)
+      || (v < fp.valueXmms.len() && fp.valueXmms.asSlice()[v] != regNone())) { return .Ok(true) }
+    if (isSet(&fp.foldedAddrKind, v)) {
+      const kind = fp.foldedAddrKind.asSlice()[v]
+      if (kind != 3) { _ = try self.note(f, fp, fp.foldedAddrBase.asSlice()[v], block, depth - 1) }
+      if (kind == 2 || kind == 3) { _ = try self.note(f, fp, fp.foldedAddrIndex.asSlice()[v], block, depth - 1) }
+      if (kind < 3) { return .Ok(true) }
+    }
+    if (f.valueRef(value).definition != Definition.InstResult) { return .Ok(true) }
+    const operands = f.operandsOf(f.producerOf(value))
+    for (var i = 0usize; i < operands.len; i++) { _ = try self.note(f, fp, operands[i], block, depth - 1) }
+    return .Ok(true)
+  }
+
+  // Notes the values among `operands`, which block `b` names, that other blocks make.
+  fn name(self: &mut Self, f: &SsaFunction, operands: &[u64], b: usize) {
+    for (var i = 0usize; i < operands.len; i++) {
+      const v = @cast<usize>(operands[i])
+      if (operands[i] == none() || v >= self.isWanted.len() || !self.isWanted.asSlice()[v]) { continue }
+      const info = f.valueRef(operands[i])
+      if (info.definition == Definition.InstResult && f.instructionRef(info.owner).block != b) { self.leaves.asMutSlice()[v] = true }
+    }
+  }
+
+  fn addBlock(self: &mut Self, f: &SsaFunction, fp: &FramePlan, b: usize) -> Result<bool, AllocError> {
+    const blk = f.block(b)
+    const ids = blk.instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      self.name(f, f.operandsOfInst(inst), b)
+      // What has no place is read where its reader is.
+      if (inst.resultCount() == 1 && self.isElsewhere(fp, inst.result)) { continue }
+      const operands = f.operandsOfInst(inst)
+      for (var k = 0usize; k < operands.len; k++) { _ = try self.note(f, fp, operands[k], b, 4) }
+    }
+    _ = try self.note(f, fp, blk.value, b, 4)
+    _ = try self.note(f, fp, blk.secondValue, b, 4)
+    const edges = blk.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var k = 0usize; k < passed.len; k++) { _ = try self.note(f, fp, passed[k], b, 4) }
+    }
+    return .Ok(true)
+  }
+
+  fn isElsewhere(self: &Self, fp: &FramePlan, value: u64) -> bool {
+    const v = @cast<usize>(value)
+    return isSet(&fp.foldedAddrKind, v) || isSet(&fp.foldedMemLoad, v)
+  }
+}
+
+// The registers that something needs in each block, a bit for each: anywhere in it, and from the point
+// `ends` on, where what the branch at its end tests is computed.
+owned struct Busy {
+  all: Vec<u32>,
+  last: Vec<u32>,
+  ends: Vec<usize>,
+}
+
+// The first point from which on something for `value` may be left to the exit of block `b`: what has no
+// place of its own is computed where it is read, and reads its operands there.
+pub fn latePoint(f: &SsaFunction, fp: &FramePlan, st: &PlanState, b: usize, value: u64, depth: usize) -> usize {
+  const exit = st.blockExit.asSlice()[b]
+  if (value == none() || f.isConstant(value)) { return exit }
+  const info = f.valueRef(value)
+  if (info.definition != Definition.InstResult || f.instructionRef(info.owner).block != b) { return exit }
+  const v = @cast<usize>(value)
+  const points = st.valDefPt.asSlice()
+  if (depth == 0 || v >= points.len || points[v] <= st.blockStart.asSlice()[b]) { return st.blockStart.asSlice()[b] }
+  // An instruction reads its operands at the point before the one where its result is there.
+  var first = points[v] <= exit ? points[v] - 1 : exit
+  // The test of a bit in memory (`emitMemTest`) stands in for a load and an operation that have registers.
+  if (depth <= 4 && (fp.valueRegs.asSlice()[v] != regNone() || fp.valueOffsets.asSlice()[v] != 0)) { return first }
+  const operands = f.operandsOf(info.owner)
+  for (var i = 0usize; i < operands.len; i++) {
+    const point = latePoint(f, fp, st, b, operands[i], depth - 1)
+    if (point < first) { first = point }
+  }
+  return first
+}
+
+// Marks in `busy` the blocks that lie in part between the points `from` and `to`. `order` has the blocks
+// by their first point.
+fn mark(st: &PlanState, order: &[usize], from: usize, to: usize, regs: u32, busy: &mut Busy) {
+  const starts = st.blockStart.asSlice()
+  const exits = st.blockExit.asSlice()
+  var low = 0usize
+  var high = order.len
+  // The first block that ends at `from` or later.
+  while (low < high) {
+    const middle = low + (high - low) / 2
+    if (exits[order[middle]] < from) { low = middle + 1 } else { high = middle }
+  }
+  while (low < order.len && starts[order[low]] <= to) {
+    busy.all.asMutSlice()[order[low]] |= regs
+    if (busy.ends.asSlice()[order[low]] <= to) { busy.last.asMutSlice()[order[low]] |= regs }
+    low++
+  }
+}
+
+fn findBusy(a: AllocRef, f: &SsaFunction, fp: &FramePlan, st: &PlanState) -> Result<Busy, AllocError> {
+  const count = f.blockCount()
+  const weights = st.blockWeights.asSlice()
+  const starts = st.blockStart.asSlice()
+  const exits = st.blockExit.asSlice()
+  var never = ~(CALLER | (CALLEE & @cast<u32>(fp.savedCalleeMask & 0xffff)))
+  if (fp.hoistedSymReg0 < 16) { never |= bit(fp.hoistedSymReg0) }
+  if (fp.hoistedSymReg1 < 16) { never |= bit(fp.hoistedSymReg1) }
+  if (fp.hoistedSwitchReg < 16) { never |= bit(fp.hoistedSwitchReg) }
+  if (fp.hoistedLoopIntReg < 16) { never |= bit(fp.hoistedLoopIntReg) }
+  for (var i = 0usize; i < fp.hoistedIntCount; i++) { if (fp.hoistedIntRegs[i] < 16) { never |= bit(fp.hoistedIntRegs[i]) } }
+  var busy = Busy { .all = Vec<u32>.new(a), .last = Vec<u32>.new(a), .ends = try Vec<usize>.withCapacity(a, count) }
+  try busy.all.pushRepeated(never, count)
+  try busy.last.pushRepeated(never, count)
+  for (var b = 0usize; b < count; b++) { try busy.ends.push(weights[b] == 0 ? 0usize : f.block(b).exit == BlockExit.Branch ? latePoint(f, fp, st, b, f.block(b).value, 8) : st.blockExit.asSlice()[b]) }
+  var order = try Vec<usize>.withCapacity(a, count)
+  const planned = fp.blockOrder.asSlice()
+  var isInOrder = true
+  for (var i = 0usize; i < planned.len; i++) {
+    if (weights[planned[i]] == 0) { continue }
+    if (order.len() != 0 && starts[order.asSlice()[order.len() - 1]] > starts[planned[i]]) { isInOrder = false }
+    try order.push(planned[i])
+  }
+  if (!isInOrder) {
+    // By insertion, as only a few blocks are out of place.
+    const list = order.asMutSlice()
+    for (var i = 1usize; i < list.len; i++) {
+      const b = list[i]
+      var k = i
+      while (k > 0 && starts[list[k - 1]] > starts[b]) {
+        list[k] = list[k - 1]
+        k--
+      }
+      list[k] = b
+    }
+  }
+  const regs = fp.valueRegs.asSlice()
+  const intervals = st.valIv.asSlice()
+  for (var v = 0usize; v < regs.len; v++) {
+    if (regs[v] >= 16 || (never & bit(regs[v])) != 0 || intervals[v].start > intervals[v].end) { continue }
+    const parts = st.exact.of(v)
+    if (parts.len == 0) {
+      mark(st, order.asSlice(), intervals[v].start, intervals[v].end, bit(regs[v]), &mut busy)
+      continue
+    }
+    for (var i = 0usize; i < parts.len; i++) { mark(st, order.asSlice(), parts[i].start, parts[i].end, bit(regs[v]), &mut busy) }
+    // An address that is computed again where it is read keeps its base alive for longer.
+    const last = parts[parts.len - 1].end
+    if (intervals[v].end > last) { mark(st, order.asSlice(), last, intervals[v].end, bit(regs[v]), &mut busy) }
+  }
+  const entering = fp.switchTargetLiveGpMask.asSlice()
+  for (var i = 0usize; i < order.len(); i++) {
+    const b = order.asSlice()[i]
+    // The entry is marked as if it needed all.
+    var taken = b != 0 && b < entering.len ? @cast<u32>(entering[b] & 0xffff) : 0u32
+    if (hasPointInRange(st.clobberGpPoints.asSlice(), starts[b], exits[b])) { taken |= CALLER }
+    if (hasPointInRange(st.clobberRdxPoints.asSlice(), starts[b], exits[b])) { taken |= bit(2) }
+    if (hasPointInRange(st.clobberRcxPoints.asSlice(), starts[b], exits[b])) { taken |= bit(1) }
+    busy.all.asMutSlice()[b] |= taken
+  }
+  const instructions = f.instructionSlice()
+  for (var i = 0usize; i < instructions.len; i++) {
+    // An exchange of 16 bytes borrows a register.
+    if let Operation.CompareExchange = instructions[i].operation { busy.all.asMutSlice()[instructions[i].block] = ALL }
+  }
+  return .Ok(busy)
+}
+
+// What is known of the blocks that the values of one place live in.
+owned struct Region {
+  // The blocks, and for each block of the function whether it is one of them (`mark`).
+  blocks: Vec<usize>,
+  marks: Vec<usize>,
+  mark: usize,
+  // For each block: the value that lives on entry, the parameter, what reading costs, and the state.
+  entering: Vec<u64>,
+  parameter: Vec<u64>,
+  gain: Vec<u64>,
+  isOut: Vec<bool>,
+  isHeld: Vec<bool>,
+  isQueued: Vec<bool>,
+  // For each of `blocks` what it can save at most.
+  saving: Vec<u64>,
+  pending: Vec<usize>,
+  // The ways into the blocks and from them to others of them, and where those of a block begin and end.
+  into: Vec<Way>,
+  outOf: Vec<Way>,
+  spans: Vec<Span>,
+}
+
+// A way from or to `block`: how often it is taken, and whether some edge on it passes the value on to the
+// parameter with the same place, and whether some edge doesn't.
+struct Way {
+  block: usize,
+  often: u64,
+  isPassed: bool,
+  isMissed: bool,
+}
+
+struct Span {
+  into: usize,
+  intoEnd: usize,
+  outOf: usize,
+  outOfEnd: usize,
+}
+
+// What entering a block takes: `act` on `value`, at the end of the blocks before that need it or once
+// in the block, and what the edges cost without and with it.
+struct Entry {
+  value: u64,
+  act: SplitAct,
+  isAtEnds: bool,
+  before: u64,
+  after: u64,
+}
+
+impl Region {
+  fn add(self: &mut Self, b: usize) -> Result<bool, AllocError> {
+    if (self.marks.asSlice()[b] == self.mark) { return .Ok(false) }
+    self.marks.asMutSlice()[b] = self.mark
+    self.entering.asMutSlice()[b] = none()
+    self.parameter.asMutSlice()[b] = none()
+    self.gain.asMutSlice()[b] = 0
+    self.isOut.asMutSlice()[b] = false
+    self.isHeld.asMutSlice()[b] = false
+    try self.blocks.push(b)
+    return .Ok(true)
+  }
+
+  fn has(self: &Self, b: usize) -> bool { return self.marks.asSlice()[b] == self.mark }
+
+  fn holds(self: &Self, b: usize) -> bool { return self.has(b) && self.isHeld.asSlice()[b] }
+}
+
+fn less(a: u64, b: u64) -> u64 { return a < b ? a : b }
+
+// How often each block runs, in parts of `ONE` for a block that runs once.
+//
+// The weights of blocks only tell loops apart. A border that is crossed on one way out of two costs half as
+// much as one crossed always, so what enters a block is divided among its ways out.
+struct Flow<'a> {
+  f: &'a SsaFunction,
+  weights: &'a [u64],
+  ways: &'a [u8],
+}
+
+const ONE: u64 = 256
+// What a loop is taken to turn, as the weights have it.
+const TURNS: u64 = 16
+
+impl<'a> Flow<'a> {
+  // How often the edge from `p` to `b` is taken.
+  fn along(self: &Self, often: &[u64], p: usize, b: usize) -> u64 {
+    const blk = self.f.block(p)
+    if (blk.exit == BlockExit.Jump) { return often[p] }
+    const edges = blk.edges.asSlice()
+    if (blk.exit != BlockExit.Branch) { return often[p] / @cast<u64>(edges.len == 0 ? 1usize : edges.len) }
+    const side = edges[0].block == b ? 0usize : 1usize
+    const other = edges[1 - side].block
+    if (other == b) { return often[p] }
+    // Out of a loop, or to what is rare.
+    const isLess = self.weights[b] < self.weights[p]
+    const isOtherLess = self.weights[other] < self.weights[p]
+    if (isLess != isOtherLess) { return isLess ? often[p] / TURNS : often[p] - often[p] / TURNS }
+    const way = p < self.ways.len ? self.ways[p] : expectNone
+    if (way == expectNone) { return often[p] / 2 }
+    return way == (side == 0 ? expectTrue : expectFalse) ? often[p] / 4 * 3 : often[p] / 4
+  }
+}
+
+fn findFlow(a: AllocRef, flow: &Flow, st: &PlanState) -> Result<Vec<u64>, AllocError> {
+  const graph = st.graphOf()
+  const order = graph.reversePostorder()
+  var often = try Vec<u64>.zeroed(a, flow.f.blockCount())
+  for (var i = 0usize; i < order.len; i++) {
+    const b = order[i]
+    const before = graph.predecessorsOf(b)
+    var sum = b == 0 ? ONE : 0u64
+    var isHeader = false
+    for (var k = 0usize; k < before.len; k++) {
+      if (!graph.reaches(before[k])) { continue }
+      if (often.asSlice()[before[k]] == 0) { isHeader = true }
+      sum += flow.along(often.asSlice(), before[k], b)
+    }
+    if (isHeader) { sum *= TURNS }
+    const most = flow.weights[b] * ONE
+    often.asMutSlice()[b] = sum > most ? most : sum == 0 ? 1u64 : sum
+  }
+  return .Ok(often)
+}
+
+owned struct Splitter<'a> {
+  f: &'a SsaFunction,
+  fp: &'a FramePlan,
+  st: &'a PlanState,
+  flow: Flow<'a>,
+  often: Vec<u64>,
+  busy: Busy,
+  // Blocks that load what they hold themselves, so that it doesn't matter what those before them hold.
+  isCut: Vec<bool>,
+  found: Found,
+  // The next value with the same place.
+  chain: Vec<usize>,
+  region: Region,
+  // Scratch for `choose`: blocks that hang together, and which are among them.
+  parts: Vec<usize>,
+  seen: Vec<usize>,
+  splits: Vec<Split>,
+  heads: Vec<usize>,
+}
+
+impl<'a> Splitter<'a> {
+  fn along(self: &Self, p: usize, b: usize) -> u64 { return self.flow.along(self.often.asSlice(), p, b) }
+
+  fn offset(self: &Self, value: u64) -> i32 {
+    const v = @cast<usize>(value)
+    return value == none() || v >= self.found.isWanted.len() || !self.found.isWanted.asSlice()[v] ? 0 : self.fp.valueOffsets.asSlice()[v]
+  }
+
+  // Finds the blocks that the values from `first` on live in.
+  fn spread(self: &mut Self, first: usize) -> Result<bool, AllocError> {
+    self.region.mark += 1
+    self.region.blocks.clear()
+    const graph = self.st.graphOf()
+    var v = first
+    while (v != ~0usize) {
+      const value = @cast<u64>(v)
+      const info = self.f.valueRef(value)
+      var home = 0usize
+      if (info.definition == Definition.Parameter) {
+        home = info.owner
+        _ = try self.region.add(home)
+        if (self.region.parameter.asSlice()[home] != none()) { self.region.isOut.asMutSlice()[home] = true }
+        self.region.parameter.asMutSlice()[home] = value
+      } else {
+        const isArgument = info.definition == Definition.Argument
+        if (!isArgument) { home = self.f.instructionRef(info.owner).block }
+        _ = try self.region.add(home)
+        if (isArgument ? self.fp.incomingGp(value) == regNone() : !isPlain(self.f, self.fp, v)) { self.region.isOut.asMutSlice()[home] = true }
+      }
+      var next = self.found.first.asSlice()[v]
+      while (next != 0) {
+        const read = &self.found.reads.asSlice()[next - 1]
+        next = read.next
+        _ = try self.region.add(read.block)
+        self.region.gain.asMutSlice()[read.block] += read.count * self.often.asSlice()[read.block]
+        if (read.block != home) { try self.region.pending.push(read.block) }
+      }
+      while let .Some(b) = self.region.pending.pop() {
+        _ = try self.region.add(b)
+        const known = self.region.entering.asSlice()[b]
+        if (known == value) { continue }
+        // Two values in one place at once: one is not read where it seems to be.
+        if (known != none()) {
+          self.region.isOut.asMutSlice()[b] = true
+          continue
+        }
+        self.region.entering.asMutSlice()[b] = value
+        const before = graph.predecessorsOf(b)
+        for (var i = 0usize; i < before.len; i++) {
+          if (before[i] != home) { try self.region.pending.push(before[i]) }
+          else { _ = try self.region.add(home) }
+        }
+      }
+      v = self.chain.asSlice()[v]
+    }
+    return self.link(self.fp.valueOffsets.asSlice()[first])
+  }
+
+  // Looks up the ways between the blocks of the region once, as `choose` needs them often.
+  fn link(self: &mut Self, offset: i32) -> Result<bool, AllocError> {
+    const graph = self.st.graphOf()
+    self.region.into.clear()
+    self.region.outOf.clear()
+    for (var i = 0usize; i < self.region.blocks.len(); i++) {
+      const b = self.region.blocks.asSlice()[i]
+      var span = Span { .into = self.region.into.len(), .intoEnd = 0, .outOf = self.region.outOf.len(), .outOfEnd = 0 }
+      const hasParameter = self.region.parameter.asSlice()[b] != none()
+      if (hasParameter || self.region.entering.asSlice()[b] != none()) {
+        const before = graph.predecessorsOf(b)
+        for (var k = 0usize; k < before.len; k++) {
+          const p = before[k]
+          var way = Way { .block = p, .often = self.along(p, b), .isPassed = false, .isMissed = false }
+          if (hasParameter) {
+            const edges = self.f.block(p).edges.asSlice()
+            for (var e = 0usize; e < edges.len; e++) {
+              if (edges[e].block != b) { continue }
+              if (self.passes(p, b, offset, e)) { way.isPassed = true } else { way.isMissed = true }
+            }
+          }
+          try self.region.into.push(way)
+        }
+      }
+      const edges = self.f.block(b).edges.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        const to = edges[e].block
+        if (!self.region.has(to)) { continue }
+        try self.region.outOf.push(Way { .block = to, .often = self.along(b, to), .isPassed = self.passes(b, to, offset, e), .isMissed = false })
+      }
+      span.intoEnd = self.region.into.len()
+      span.outOfEnd = self.region.outOf.len()
+      self.region.spans.asMutSlice()[b] = span
+    }
+    return .Ok(true)
+  }
+
+  // Whether `edge` passes a value of the place `offset` to the parameter of that place.
+  fn passes(self: &Self, from: usize, to: usize, offset: i32, e: usize) -> bool {
+    const param = self.region.parameter.asSlice()[to]
+    if (param == none()) { return false }
+    const args = self.f.block(from).edges.asSlice()[e].arguments.asSlice()
+    const k = self.f.valueRef(param).index
+    return k < args.len && self.offset(args[k]) == offset
+  }
+
+  fn isFree(self: &Self, b: usize, reg: u8) -> bool {
+    return !self.region.isOut.asSlice()[b] && self.often.asSlice()[b] != 0 && (self.busy.all.asSlice()[b] & bit(reg)) == 0
+  }
+
+  // The most that holding the values in `reg` can save.
+  fn limit(self: &Self, reg: u8) -> u64 {
+    var sum = 0u64
+    const blocks = self.region.blocks.asSlice()
+    const all = self.busy.all.asSlice()
+    const saving = self.region.saving.asSlice()
+    for (var i = 0usize; i < blocks.len; i++) { if ((all[blocks[i]] & bit(reg)) == 0) { sum += saving[i] } }
+    return sum
+  }
+
+  // Notes what each block can save at most.
+  fn weigh(self: &mut Self) -> Result<u64, AllocError> {
+    var sum = 0u64
+    self.region.saving.clear()
+    for (var i = 0usize; i < self.region.blocks.len(); i++) {
+      const b = self.region.blocks.asSlice()[i]
+      var most = 0u64
+      if (!self.region.isOut.asSlice()[b]) {
+        most = self.region.gain.asSlice()[b]
+        if (self.region.parameter.asSlice()[b] != none()) { most += self.often.asSlice()[b] }
+      }
+      sum += most
+      try self.region.saving.push(most)
+    }
+    return .Ok(sum)
+  }
+
+  // Has `settle` look at block `b`.
+  fn queue(self: &mut Self, b: usize) -> Result<bool, AllocError> {
+    if (!self.region.holds(b) || self.region.isQueued.asSlice()[b]) { return .Ok(false) }
+    self.region.isQueued.asMutSlice()[b] = true
+    try self.region.pending.push(b)
+    return .Ok(true)
+  }
+
+  // Takes block `b` out of those that hold their value, and looks at those next to it again.
+  fn drop(self: &mut Self, b: usize) -> Result<bool, AllocError> {
+    self.region.isHeld.asMutSlice()[b] = false
+    const span = self.region.spans.asSlice()[b]
+    const param = self.region.parameter.asSlice()[b]
+    for (var k = span.into; k < span.intoEnd; k++) {
+      const p = self.region.into.asSlice()[k].block
+      if (!self.region.holds(p)) { continue }
+      // Where the parameter still lives, its register is the one it has here.
+      if (param != none() && self.region.entering.asSlice()[p] == param) { _ = try self.drop(p) }
+      else { _ = try self.queue(p) }
+    }
+    for (var k = span.outOf; k < span.outOfEnd; k++) {
+      const start = self.region.outOf.asSlice()[k].block
+      _ = try self.queue(start)
+    }
+    return .Ok(true)
+  }
+
+  // Whether block `b` gains by holding its value in the register, given which others do.
+  fn isWorth(self: &Self, b: usize) -> bool {
+    const span = self.region.spans.asSlice()[b]
+    const into = self.region.into.asSlice()
+    const outOf = self.region.outOf.asSlice()
+    const param = self.region.parameter.asSlice()[b]
+    const isCut = self.isCut.asSlice()[b]
+    var cost = isCut ? self.often.asSlice()[b] : 0u64
+    for (var k = span.into; k < span.intoEnd; k++) {
+      const p = into[k].block
+      if (self.region.holds(p)) { continue }
+      if (param != none()) {
+        if (p != b && self.region.has(p) && self.region.entering.asSlice()[p] == param) { return false }
+        if (into[k].isPassed) { cost += into[k].often }
+      } else if (!isCut) { cost += into[k].often }
+    }
+    var gain = self.region.gain.asSlice()[b]
+    for (var k = span.outOf; k < span.outOfEnd; k++) {
+      const to = outOf[k].block
+      if (!self.region.holds(to) || self.isCut.asSlice()[to]) { continue }
+      if (outOf[k].isPassed || (self.region.parameter.asSlice()[to] == none() && self.region.entering.asSlice()[to] != none())) { gain += outOf[k].often }
+    }
+    return gain > cost
+  }
+
+  fn settle(self: &mut Self) -> Result<bool, AllocError> {
+    while let .Some(b) = self.region.pending.pop() {
+      self.region.isQueued.asMutSlice()[b] = false
+      if (self.region.holds(b) && !self.isWorth(b)) { _ = try self.drop(b) }
+    }
+    return .Ok(true)
+  }
+
+  // Leaves in the region held in `reg` the blocks that gain by it, and answers how much all do.
+  fn choose(self: &mut Self, offset: i32, reg: u8) -> Result<u64, AllocError> {
+    const count = self.region.blocks.len()
+    self.region.pending.clear()
+    for (var i = 0usize; i < count; i++) {
+      const b = self.region.blocks.asSlice()[i]
+      const isFree = self.isFree(b, reg)
+      self.region.isHeld.asMutSlice()[b] = isFree
+      self.region.isQueued.asMutSlice()[b] = isFree
+      self.isCut.asMutSlice()[b] = false
+      if (isFree) { try self.region.pending.push(b) }
+    }
+    for (var i = 0usize; i < count; i++) {
+      const b = self.region.blocks.asSlice()[i]
+      const param = self.region.parameter.asSlice()[b]
+      if (param == none() || self.region.isHeld.asSlice()[b]) { continue }
+      const span = self.region.spans.asSlice()[b]
+      for (var k = span.into; k < span.intoEnd; k++) {
+        const p = self.region.into.asSlice()[k].block
+        if (self.region.holds(p) && self.region.entering.asSlice()[p] == param) { _ = try self.drop(p) }
+      }
+    }
+    _ = try self.settle()
+    for (var i = 0usize; i < count; i++) {
+      const b = self.region.blocks.asSlice()[i]
+      if (!self.region.isHeld.asSlice()[b] || self.region.parameter.asSlice()[b] != none()) { continue }
+      const entry = self.entryOf(b, offset, reg)
+      if (entry.act != SplitAct.Load || entry.isAtEnds) { continue }
+      self.isCut.asMutSlice()[b] = true
+      _ = try self.queue(b)
+      const span = self.region.spans.asSlice()[b]
+      for (var k = span.into; k < span.intoEnd; k++) {
+        const to = self.region.into.asSlice()[k].block
+        _ = try self.queue(to)
+      }
+    }
+    _ = try self.settle()
+    // The parts that hang together count on their own.
+    var total = 0u64
+    var from = 0usize
+    self.parts.clear()
+    for (var i = 0usize; i < count; i++) {
+      const first = self.region.blocks.asSlice()[i]
+      if (!try self.reach(first)) { continue }
+      var saved = 0u64
+      var spent = 0u64
+      for (var at = from; at < self.parts.len(); at++) {
+        const x = self.parts.asSlice()[at]
+        const entry = self.entryOf(x, offset, reg)
+        saved += self.region.gain.asSlice()[x] + entry.before
+        spent += entry.after
+        const span = self.region.spans.asSlice()[x]
+        for (var k = span.into; k < span.intoEnd; k++) {
+          const to = self.region.into.asSlice()[k].block
+          _ = try self.reach(to)
+        }
+        for (var k = span.outOf; k < span.outOfEnd; k++) {
+          const to = self.region.outOf.asSlice()[k].block
+          _ = try self.reach(to)
+        }
+      }
+      if (saved > spent) { total += saved - spent }
+      else { for (var at = from; at < self.parts.len(); at++) { self.region.isHeld.asMutSlice()[self.parts.asSlice()[at]] = false } }
+      from = self.parts.len()
+    }
+    for (var i = 0usize; i < self.parts.len(); i++) { self.seen.asMutSlice()[self.parts.asSlice()[i]] = 0 }
+    return .Ok(total)
+  }
+
+  fn reach(self: &mut Self, b: usize) -> Result<bool, AllocError> {
+    if (!self.region.holds(b) || self.seen.asSlice()[b] == self.region.mark) { return .Ok(false) }
+    self.seen.asMutSlice()[b] = self.region.mark
+    try self.parts.push(b)
+    return .Ok(true)
+  }
+
+  // Whether what comes on `way` into a block that holds its value needs `act` first.
+  fn needs(self: &Self, act: SplitAct, way: &Way) -> bool {
+    return act == SplitAct.Load ? !self.region.holds(way.block) : way.isMissed
+  }
+
+  // What entering the block `b`, which holds its value in `reg`, takes.
+  fn entryOf(self: &Self, b: usize, offset: i32, reg: u8) -> Entry {
+    const weight = self.often.asSlice()[b]
+    const param = self.region.parameter.asSlice()[b]
+    const entering = self.region.entering.asSlice()[b]
+    const span = self.region.spans.asSlice()[b]
+    const into = self.region.into.asSlice()
+    const outOf = self.region.outOf.asSlice()
+    var entry = Entry { .value = none(), .act = SplitAct.Hold, .isAtEnds = true, .before = 0, .after = 0 }
+    // A value that lives on where the register is no longer it is in its place already. One that is
+    // passed on goes there again.
+    for (var k = span.outOf; k < span.outOfEnd; k++) {
+      if (outOf[k].isPassed && !self.region.holds(outOf[k].block)) { entry.after += outOf[k].often }
+    }
+    if (param == none() && entering == none()) {
+      if (b != 0) { return entry }
+      for (var k = 0usize; k < 6; k++) {
+        const value = self.fp.incomingGpVals[k]
+        if (self.offset(value) != offset) { continue }
+        entry.value = value
+        entry.act = SplitAct.Store
+        entry.isAtEnds = false
+        if (self.fp.incomingGp(value) != reg) { entry.after += weight }
+      }
+      return entry
+    }
+    const act = param != none() ? SplitAct.Store : SplitAct.Load
+    var sum = 0u64
+    var arriving = 0u64
+    for (var k = span.into; k < span.intoEnd; k++) {
+      const p = into[k].block
+      const edge = into[k].often
+      if (into[k].isPassed && !self.region.holds(p)) { entry.after += edge }
+      if (!self.needs(act, &into[k])) { continue }
+      entry.act = act
+      entry.value = param != none() ? param : entering
+      const exit = self.f.block(p).exit
+      if (exit == BlockExit.Jump) { sum += edge }
+      // Ahead of a branch it is loaded for both ways, so nothing else may be in the register.
+      else if (exit == BlockExit.Branch && act == SplitAct.Load && (self.busy.last.asSlice()[p] & bit(reg)) == 0) { sum += self.often.asSlice()[p] }
+      else { entry.isAtEnds = false }
+      arriving += edge
+    }
+    if (sum > weight) { entry.isAtEnds = false }
+    if (entry.act == SplitAct.Hold) { return entry }
+    if (act == SplitAct.Store) { entry.before = arriving }
+    entry.after += entry.isAtEnds ? sum : weight
+    return entry
+  }
+
+  // The registers that differ from each other in where they are free, as the first of each kind, and the
+  // register `also`.
+  fn kinds(self: &Self, also: u32) -> u32 {
+    var left = (CALLER | CALLEE) & ~also
+    var kept = also
+    const blocks = self.region.blocks.asSlice()
+    const all = self.busy.all.asSlice()
+    const last = self.busy.last.asSlice()
+    while (left != 0) {
+      const one = left & (~left + 1)
+      kept |= one
+      var same = left
+      for (var i = 0usize; i < blocks.len && same != one; i++) {
+        const b = blocks[i]
+        same &= (all[b] & one) != 0 ? all[b] : ~all[b]
+        const span = self.region.spans.asSlice()[b]
+        for (var k = span.into; k < span.intoEnd; k++) {
+          const near = last[self.region.into.asSlice()[k].block]
+          same &= (near & one) != 0 ? near : ~near
+        }
+      }
+      left &= ~same
+    }
+    return kept
+  }
+
+  fn add(self: &mut Self, b: usize, value: u64, reg: u8, act: SplitAct, isAtEnd: bool) -> Result<bool, AllocError> {
+    try self.splits.push(Split { .value = value, .reg = reg, .act = act, .isAtEnd = isAtEnd, .next = self.heads.asSlice()[b] })
+    self.heads.asMutSlice()[b] = self.splits.len()
+    return .Ok(true)
+  }
+
+  // Whether something finds `v`, which block `home` makes, in its place: a block after it, or a
+  // parameter there that has the same place.
+  fn isReadLater(self: &Self, v: usize, home: usize, offset: i32) -> bool {
+    if (self.found.leaves.asSlice()[v]) { return true }
+    var next = self.found.first.asSlice()[v]
+    while (next != 0) {
+      const read = &self.found.reads.asSlice()[next - 1]
+      if (read.block != home) { return true }
+      next = read.next
+    }
+    const edges = self.f.block(home).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (self.region.has(edges[e].block) && self.passes(home, edges[e].block, offset, e)) { return true }
+    }
+    return false
+  }
+
+  // Writes down the blocks that hold the values from `first` on in `reg`.
+  fn take(self: &mut Self, first: usize, offset: i32, reg: u8) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self.region.blocks.len(); i++) {
+      const b = self.region.blocks.asSlice()[i]
+      if (!self.region.isHeld.asSlice()[b]) { continue }
+      self.busy.all.asMutSlice()[b] |= bit(reg)
+      self.busy.last.asMutSlice()[b] |= bit(reg)
+      const param = self.region.parameter.asSlice()[b]
+      const entering = self.region.entering.asSlice()[b]
+      const span = self.region.spans.asSlice()[b]
+      if (entering != none()) { _ = try self.add(b, entering, reg, SplitAct.Hold, false) }
+      if (param != none()) {
+        _ = try self.add(b, param, reg, SplitAct.Hold, false)
+        // The edges that come here write its register.
+        for (var k = span.into; k < span.intoEnd; k++) {
+          const to = self.region.into.asSlice()[k].block
+          _ = try self.add(to, param, reg, SplitAct.Hold, false)
+        }
+      }
+      const entry = self.entryOf(b, offset, reg)
+      if (entry.act == SplitAct.Hold) { continue }
+      if (!entry.isAtEnds) {
+        _ = try self.add(b, entry.value, reg, entry.act, false)
+        continue
+      }
+      for (var k = span.into; k < span.intoEnd; k++) {
+        const way = self.region.into.asSlice()[k]
+        const p = way.block
+        if (!self.needs(entry.act, &way)) { continue }
+        _ = try self.add(p, entry.value, reg, entry.act, true)
+        if (self.f.block(p).exit != BlockExit.Jump) {
+          self.busy.all.asMutSlice()[p] |= bit(reg)
+          self.busy.last.asMutSlice()[p] |= bit(reg)
+        }
+      }
+    }
+    var v = first
+    while (v != ~0usize) {
+      const info = self.f.valueRef(@cast<u64>(v))
+      if (info.definition == Definition.InstResult) {
+        const home = self.f.instructionRef(info.owner).block
+        if (self.region.holds(home)) {
+          const act = self.isReadLater(v, home, offset) ? SplitAct.Define : SplitAct.Hold
+          _ = try self.add(home, @cast<u64>(v), reg, act, false)
+        }
+      }
+      v = self.chain.asSlice()[v]
+    }
+    for (var i = 0usize; i < self.region.blocks.len(); i++) {
+      const b = self.region.blocks.asSlice()[i]
+      if (self.region.isHeld.asSlice()[b]) { self.region.isOut.asMutSlice()[b] = true }
+    }
+    return .Ok(true)
+  }
+}
+
+// `find` without its notes in `fp`: false if there are none.
+fn findIn(a: AllocRef, f: &SsaFunction, fp: &FramePlan, st: &mut PlanState, heads: &mut Vec<usize>, splits: &mut Vec<Split>) -> Result<bool, AllocError> {
+  if (st.blockWeights.isEmpty() || f.hasReturnsTwice() || f.hasIndirectBranch() || fp.hasInlineAsm || f.blockCount() < 2
+    || fp.shrinkWrapLeafBlock != ~0usize) { return .Ok(false) }
+  _ = try st.needGraph(f)
+  const weights = st.blockWeights.asSlice()
+  const offsets = fp.valueOffsets.asSlice()
+  var isWanted = Vec<bool>.new(a)
+  for (var v = 0usize; v < offsets.len; v++) {
+    if (offsets[v] == 0 || fp.valueRegs.asSlice()[v] != regNone() || (v < fp.valueXmms.len() && fp.valueXmms.asSlice()[v] != regNone())) { continue }
+    const info = f.valueRef(@cast<u64>(v))
+    if (info.definition == Definition.Const || info.kind.isUnit() || info.kind.isVector() || info.kind.isFloat() || info.kind.bits > 64
+      || info.kind.bits < 8 || (v < fp.valueSlotBase.len() && fp.valueSlotBase.asSlice()[v] != 0)) { continue }
+    // The address of what the caller passes in memory needs no place.
+    if (info.definition == Definition.Argument && f.argumentAbi(info.owner).byvalSize != 0) { continue }
+    if (isWanted.isEmpty()) { isWanted = try Vec<bool>.zeroed(a, offsets.len) }
+    isWanted.asMutSlice()[v] = true
+  }
+  if (isWanted.isEmpty()) { return .Ok(false) }
+  const blockCount = f.blockCount()
+  var found = Found { .isWanted = isWanted, .leaves = try Vec<bool>.zeroed(a, offsets.len), .first = try Vec<usize>.zeroed(a, offsets.len), .reads = Vec<Reads>.new(a) }
+  for (var b = 0usize; b < blockCount; b++) { if (weights[b] != 0) { _ = try found.addBlock(f, fp, b) } }
+  var flow = Flow { .f = f, .weights = weights, .ways = {} }
+  if let .Some(ways) = &st.usualWays { flow.ways = ways.asSlice() }
+  const often = try findFlow(a, &flow, st)
+  var work = 0u64
+  for (var b = 0usize; b < blockCount; b++) { work += often.asSlice()[b] * @cast<u64>(f.block(b).instructions.len()) }
+  // The values of each place.
+  var deepest = 0i32
+  for (var v = 0usize; v < offsets.len; v++) { if (offsets[v] < deepest) { deepest = offsets[v] } }
+  var slots = try Vec<usize>.zeroed(a, @cast<usize>(-deepest) / 8 + 1)
+  var chain = Vec<usize>.new(a)
+  try chain.pushRepeated(~0usize, offsets.len)
+  var places = Vec<Place>.new(a)
+  for (var v = 0usize; v < offsets.len; v++) {
+    if (offsets[v] >= 0 || !found.isWanted.asSlice()[v]) { continue }
+    var weight = 0u64
+    var next = found.first.asSlice()[v]
+    while (next != 0) {
+      const read = &found.reads.asSlice()[next - 1]
+      weight += read.count * often.asSlice()[read.block]
+      next = read.next
+    }
+    const slot = @cast<usize>(-offsets[v]) / 8
+    const known = slots.asSlice()[slot]
+    if (known == 0) {
+      try places.push(Place { .offset = offsets[v], .first = v, .weight = weight })
+      slots.asMutSlice()[slot] = places.len()
+      continue
+    }
+    const place = &mut places.asMutSlice()[known - 1]
+    chain.asMutSlice()[v] = place.first
+    place.first = v
+    place.weight += weight
+  }
+  // An integer view of a value is in its place at the same time.
+  for (var v = 0usize; v < fp.zextAlias.len() && v < offsets.len; v++) {
+    if (fp.zextAlias.asSlice()[v] == 0 || offsets[v] >= 0) { continue }
+    const known = slots.asSlice()[@cast<usize>(-offsets[v]) / 8]
+    if (known != 0) { places.asMutSlice()[known - 1].weight = 0 }
+  }
+  slice.sortBy<Place>(places.asMutSlice(), byWeight)
+  if (places.isEmpty() || places.asSlice()[0].weight <= work / WORTH) { return .Ok(false) }
+  var splitter = Splitter {
+    .f = f, .fp = fp, .st = st, .flow = flow, .often = often, .busy = try findBusy(a, f, fp, st), .isCut = try Vec<bool>.zeroed(a, blockCount), .found = found, .chain = chain,
+    .region = Region {
+      .blocks = Vec<usize>.new(a), .marks = try Vec<usize>.zeroed(a, blockCount), .mark = 0,
+      .entering = try Vec<u64>.zeroed(a, blockCount), .parameter = try Vec<u64>.zeroed(a, blockCount),
+      .gain = try Vec<u64>.zeroed(a, blockCount), .isOut = try Vec<bool>.zeroed(a, blockCount),
+      .isHeld = try Vec<bool>.zeroed(a, blockCount), .isQueued = try Vec<bool>.zeroed(a, blockCount), .saving = Vec<u64>.new(a), .pending = Vec<usize>.new(a),
+      .into = Vec<Way>.new(a), .outOf = Vec<Way>.new(a), .spans = Vec<Span>.new(a),
+    },
+    .parts = Vec<usize>.new(a), .seen = try Vec<usize>.zeroed(a, blockCount), .splits = Vec<Split>.new(a),
+    .heads = try Vec<usize>.zeroed(a, blockCount),
+  }
+  try splitter.region.spans.pushRepeated(Span { .into = 0, .intoEnd = 0, .outOf = 0, .outOfEnd = 0 }, blockCount)
+  const list = places.asSlice()
+  for (var i = 0usize; i < list.len && i < MOST; i++) {
+    if (list[i].weight <= work / WORTH) { break }
+    _ = try splitter.spread(list[i].first)
+    // What one register can't hold may find another.
+    for (var round = 0usize; round < ROUNDS; round++) {
+      var also = 0u32
+      if (splitter.region.has(0)) {
+        for (var k = 0usize; k < 6; k++) {
+          const value = fp.incomingGpVals[k]
+          if (splitter.offset(value) == list[i].offset && fp.incomingGp(value) < 16) { also |= bit(fp.incomingGp(value)) }
+        }
+      }
+      if (try splitter.weigh() == 0) { break }
+      const kinds = splitter.kinds(also & (CALLER | CALLEE))
+      var best = regNone()
+      var most = 0u64
+      var last = regNone()
+      // Those that could save most come first, as they may leave no use in trying others.
+      var limits: [16]u64 = {}
+      for (var reg = 1usize; reg < 16; reg++) { if ((kinds >> @cast<u32>(reg) & 1) != 0) { limits[reg] = splitter.limit(@cast<u8>(reg)) } }
+      for (var tried = 0usize; tried < TRIES; tried++) {
+        var next = 0usize
+        for (var reg = 1usize; reg < 16; reg++) { if (limits[reg] > limits[next]) { next = reg } }
+        // One that could save hardly more is not worth the time.
+        if (limits[next] <= most + most / 8) { break }
+        limits[next] = 0
+        const reg = @cast<u8>(next)
+        const saved = try splitter.choose(list[i].offset, reg)
+        last = reg
+        if (saved > most) {
+          most = saved
+          best = reg
+        }
+      }
+      if (best == regNone()) { break }
+      if (best != last) { _ = try splitter.choose(list[i].offset, best) }
+      _ = try splitter.take(list[i].first, list[i].offset, best)
+    }
+  }
+  if (splitter.splits.isEmpty()) { return .Ok(false) }
+  *heads = replace(&mut splitter.heads, Vec<usize>.new(a))
+  *splits = replace(&mut splitter.splits, Vec<Split>.new(a))
+  return .Ok(true)
+}
+
+/// Finds blocks of `f` that had better hold a value in a register which the finished plan `fp` leaves
+/// in memory, and notes them in `fp.splits`.
+pub fn find(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &mut PlanState) -> Result<bool, AllocError> {
+  var heads = Vec<usize>.new(a)
+  var splits = Vec<Split>.new(a)
+  if (!try findIn(a, f, fp, st, &mut heads, &mut splits)) { return .Ok(false) }
+  // Copies made ahead of a branch must leave the registers alone.
+  const entering = fp.switchTargetLiveGpMask.asMutSlice()
+  for (var b = 0usize; b < entering.len; b++) {
+    var next = heads.asSlice()[b]
+    while (next != 0) {
+      const split = &splits.asSlice()[next - 1]
+      next = split.next
+      if (split.act == SplitAct.Hold) { entering[b] |= @cast<u64>(bit(split.reg)) }
+    }
+  }
+  fp.splits = splits
+  fp.splitHeads = heads
+  return .Ok(true)
+}

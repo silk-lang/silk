@@ -9,6 +9,8 @@ root. These examples use `build/release/silk`.
 
 ## Examples
 
+[HTTP servers and shared contracts](http/README.md) covers routing, static files, WebSockets, schemas, a typed client, OpenAPI, streaming, workers and TLS.
+
 ### 1. [`hello/main.silk`](hello/main.silk)
 Single-file starter program:
 - `fn` declarations, `var` and `const` with type inference, modern scalars (`i32`, `i64`, `usize`)
@@ -72,7 +74,7 @@ Single-file example of declarative compile-time CLI definition and runtime argum
 
 ### 7. [`json_schema/`](json_schema/main.silk) (`model.silk`, `main.silk`) (`std.schema`, `std.schema.json`)
 Multi-module compile-time schema + zero-allocation reflection JSON serializer/deserializer:
-- `schema.builder<ServiceConfig>() |> schema.field(...) |> schema.build()` with wire aliases, integer bounds, and string length constraints (`model.silk`)
+- [`Schema.Struct<ServiceConfig>`](../stdlib/schema/README.md) with reusable rules, wire aliases, a filter, and a cross-field check ([`model.silk`](json_schema/model.silk))
 - `json.encodeWithSchemaInto`, `json.decodeWithSchema`, compile-time `static for (f in Type.fields<ServiceConfig>())` field reflection, and validation rejection on out-of-range JSON (`main.silk`)
 
 ```sh

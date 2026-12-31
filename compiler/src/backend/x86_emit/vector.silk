@@ -127,6 +127,21 @@ fn isSecondLaneReplaced(em: &xst.Emitter, function: &SsaFunction, pair: u64) -> 
   return false
 }
 
+// Whether only one of the next instructions reads `pair`, a multiplication without carries that takes its first lane.
+fn isLowLaneEnough(em: &xst.Emitter, function: &SsaFunction, pair: u64) -> bool {
+  if (em.frame.valueUses.asSlice()[@cast<usize>(pair)] != 1 || em.curBlock >= function.blockCount()) { return false }
+  const ids = function.block(em.curBlock).instructions.asSlice()
+  for (var i = em.curInstPos + 1; i < ids.len && i <= em.curInstPos + 8; i++) {
+    if let Operation.ArchIntrinsic { operation, immediate } = function.instructionRef(ids[i]).operation {
+      if (operation != ArchOperation.X86CarrylessMultiply || function.instructionRef(ids[i]).removed) { continue }
+      const ops = function.operandsOf(ids[i])
+      if (ops[0] == pair) { return (immediate & 1) == 0 }
+      if (ops[1] == pair) { return (immediate & 16) == 0 }
+    }
+  }
+  return false
+}
+
 // Fills both `f32` lanes of `result` with `scalar`.
 fn emitPairSplat(em: &mut xst.Emitter, function: &SsaFunction, scalar: u64, result: u64) -> Result<bool, AllocError> {
   if (xst.valXmm(em, result) == xf.regNone() && xst.valOff(em, result) == 0) { return .Ok(true) }
@@ -709,6 +724,31 @@ fn keptConstant(em: &xst.Emitter, function: &SsaFunction, value: u64, result: u6
   return xf.regNone()
 }
 
+// Does operation `code` of opcode map `map` to vectors of 16 or 32 bytes in the form of AVX, which leaves both
+// operands. A constant on the right stays in memory.
+fn emitThree(em: &mut xst.Emitter, function: &SsaFunction, map: u8, code: u8, commutes: bool, kind: Kind, left: u64, right: u64, result: u64) -> Result<bool, AllocError> {
+  if (xst.valXmm(em, result) == xf.regNone() && xst.valOff(em, result) == 0) { return .Ok(true) }
+  const isWide = kind.storeSize() == 32
+  const swap = commutes && foldableVectorConstant(function, left)
+  const first = swap ? right : left
+  const second = swap ? left : right
+  const dst = xst.dstXmmOrScratch(em, result, 0)
+  const lhs = isWide ? try xval.ymmOrLoadVec256(em, function, first, 0) : try xval.xmmOrLoadVec128(em, function, first, 0)
+  if (foldableVectorConstant(function, second)) {
+    const img = try xval.buildVectorConstantBytes(em.alloc, function.kindOf(second), function.constantOf(second).low)
+    const at = isWide ? try xst.addRodata32(em, img.asBytes()) : try xst.addRodata16(em, img.asBytes())
+    const dispAt = try enc.vpackedRm(&mut em.code, isWide, map, code, dst, lhs, X86Mem.ripRel(0))
+    try xst.addRodataReloc(em, dispAt, at)
+  } else if (isWide) {
+    const rhs = try xval.ymmOrLoadVec256(em, function, second, 1)
+    try enc.vpackedYmm(&mut em.code, map, code, dst, lhs, rhs)
+  } else {
+    const rhs = try xval.xmmOrLoadVec128(em, function, second, 1)
+    try enc.vpackedXmm(&mut em.code, map, code, dst, lhs, rhs)
+  }
+  return isWide ? xval.storeVec256(em, result, dst) : xval.storeVec128(em, result, dst)
+}
+
 fn packedConstantOffset(em: &mut xst.Emitter, function: &SsaFunction, value: u64) -> Result<usize, AllocError> {
   const img = try xval.buildVectorConstantBytes(em.alloc, function.value(value).kind, function.constantOf(value).low)
   return xst.addRodata16(em, img.asBytes())
@@ -826,7 +866,8 @@ pub fn emitVectorBinary(em: &mut xst.Emitter, function: &SsaFunction, op: Binary
       return xval.storeVec128(em, result, into)
     }
     const rRhs = ((function.value(rhs).definition != Definition.Const) ? (xst.valXmm(em, rhs)) : (xf.regNone()))
-    const workDst = ((rDst != xf.regNone() && rDst != rRhs) ? (rDst) : (0))
+    // A square is worked out where its factor is.
+    const workDst = ((rDst != xf.regNone() && (rDst != rRhs || lhs == rhs)) ? (rDst) : (0))
     try xval.loadVec128(em, function, lhs, workDst)
     const rhsXmm = try xval.xmmOrLoadVec128(em, function, rhs, 1)
     if (op == Binary.Add) { try enc.addPackedFloat(&mut em.code, isDouble, workDst, rhsXmm) }
@@ -847,7 +888,7 @@ pub fn emitVectorBinary(em: &mut xst.Emitter, function: &SsaFunction, op: Binary
     || op == Binary.And || op == Binary.Or || op == Binary.Xor
     const shiftAmt = ((!isBitwiseOrAddSub) ? (xf.uniformVecConst(function, right)) : (~0u64))
     const isConstShift = shiftAmt < @cast<u64>(kind.bits) && (
-      ((op == Binary.Shl || op == Binary.LShr) && (kind.bits == 16 || kind.bits == 32 || kind.bits == 64))
+      ((op == Binary.Shl || op == Binary.LShr) && (kind.bits != 8 || (hasAvx2 && sz == 32)))
       || (op == Binary.AShr && (kind.bits == 16 || kind.bits == 32))
     )
     if (isBitwiseOrAddSub || isConstShift) {
@@ -956,31 +997,39 @@ pub fn emitVectorBinary(em: &mut xst.Emitter, function: &SsaFunction, op: Binary
             try enc.vpaddYmm(&mut em.code, 8, workDst, 0, 1)
             return xval.storeVec256(em, result, workDst)
           }
-          const lhsYmm = try xval.ymmOrLoadVec256(em, function, left, 0)
-          if (isConstShift) {
-            const amtU8 = @cast<u8>(shiftAmt)
-            if (amtU8 == 0) {
-              if (workDst != lhsYmm) { try enc.vmovdqaYmmRr(&mut em.code, workDst, lhsYmm) }
-            } else if (op == Binary.Shl) {
-              if (amtU8 == 1 && (laneBytes == 2 || laneBytes == 4 || laneBytes == 8)) {
-                try enc.vpaddYmm(&mut em.code, laneBytes, workDst, lhsYmm, lhsYmm)
-              } else {
-                try enc.vpsllImmYmm(&mut em.code, laneBytes, workDst, lhsYmm, amtU8)
-              }
-            } else if (op == Binary.LShr) {
-              try enc.vpsrlImmYmm(&mut em.code, laneBytes, workDst, lhsYmm, amtU8)
-            } else {
-              try enc.vpsraImmYmm(&mut em.code, laneBytes, workDst, lhsYmm, amtU8)
+          if (!isConstShift) {
+            const byWidth: u8 = laneBytes == 1 ? 0 : laneBytes == 2 ? 1 : 2
+            if (op == Binary.Mul) {
+              return emitThree(em, function, laneBytes == 4 ? 2 : 1, laneBytes == 4 ? 0x40 : 0xD5, true, kind, left, right, result)
             }
+            const code: u8 = op == Binary.Add ? (laneBytes == 8 ? 0xD4u8 : 0xFC + byWidth)
+            : op == Binary.Sub ? (laneBytes == 8 ? 0xFBu8 : 0xF8 + byWidth) : op == Binary.And ? 0xDBu8 : op == Binary.Or ? 0xEBu8 : 0xEFu8
+            return emitThree(em, function, 1, code, op != Binary.Sub, kind, left, right, result)
+          }
+          const lhsYmm = try xval.ymmOrLoadVec256(em, function, left, 0)
+          const amtU8 = @cast<u8>(shiftAmt)
+          if (amtU8 == 0) {
+            if (workDst != lhsYmm) { try enc.vmovdqaYmmRr(&mut em.code, workDst, lhsYmm) }
+          } else if (laneBytes == 1) {
+            // Words shift, and what comes from the neighbour goes.
+            const isLeft = op == Binary.Shl
+            if (isLeft) { try enc.vpsllImmYmm(&mut em.code, 2, workDst, lhsYmm, amtU8) }
+            else { try enc.vpsrlImmYmm(&mut em.code, 2, workDst, lhsYmm, amtU8) }
+            const kept = isLeft ? (0xFFu64 << shiftAmt) & 0xFF : 0xFFu64 >> shiftAmt
+            const mask = try xval.buildVectorConstantBytes(em.alloc, kind, kept)
+            const maskAt = try xst.addRodata32(em, mask.asBytes())
+            const dispAt = try enc.vpackedRm(&mut em.code, true, 1, 0xDB, workDst, workDst, X86Mem.ripRel(0))
+            try xst.addRodataReloc(em, dispAt, maskAt)
+          } else if (op == Binary.Shl) {
+            if (amtU8 == 1 && (laneBytes == 2 || laneBytes == 4 || laneBytes == 8)) {
+              try enc.vpaddYmm(&mut em.code, laneBytes, workDst, lhsYmm, lhsYmm)
+            } else {
+              try enc.vpsllImmYmm(&mut em.code, laneBytes, workDst, lhsYmm, amtU8)
+            }
+          } else if (op == Binary.LShr) {
+            try enc.vpsrlImmYmm(&mut em.code, laneBytes, workDst, lhsYmm, amtU8)
           } else {
-            const rhsYmm = try xval.ymmOrLoadVec256(em, function, right, 1)
-            if (op == Binary.Add) { try enc.vpaddYmm(&mut em.code, laneBytes, workDst, lhsYmm, rhsYmm) }
-            else if (op == Binary.Sub) { try enc.vpsubYmm(&mut em.code, laneBytes, workDst, lhsYmm, rhsYmm) }
-            else if (op == Binary.Mul && laneBytes == 4) { try enc.vpmulldYmm(&mut em.code, workDst, lhsYmm, rhsYmm) }
-            else if (op == Binary.Mul) { try enc.vpmullwYmm(&mut em.code, workDst, lhsYmm, rhsYmm) }
-            else if (op == Binary.And) { try enc.vpandYmm(&mut em.code, workDst, lhsYmm, rhsYmm) }
-            else if (op == Binary.Or) { try enc.vporYmm(&mut em.code, workDst, lhsYmm, rhsYmm) }
-            else { try enc.vpxorYmm(&mut em.code, workDst, lhsYmm, rhsYmm) }
+            try enc.vpsraImmYmm(&mut em.code, laneBytes, workDst, lhsYmm, amtU8)
           }
           return xval.storeVec256(em, result, workDst)
         }
@@ -1529,10 +1578,14 @@ pub fn emitVectorCompare(em: &mut xst.Emitter, function: &SsaFunction, pred: Pre
         }
         resXmm = work
       } else {
-        const rRhs = ((function.value(right).definition != Definition.Const) ? (xst.valXmm(em, right)) : (xf.regNone()))
+        // The side that ends here makes way for the result.
+        const isTurned = dstXmm != xf.regNone() && function.value(right).definition != Definition.Const && xst.valXmm(em, right) == dstXmm
+        const first = isTurned ? right : left
+        const second = isTurned ? left : right
+        const rRhs = ((function.value(second).definition != Definition.Const) ? (xst.valXmm(em, second)) : (xf.regNone()))
         const work = ((dstXmm != xf.regNone() && dstXmm != rRhs) ? (dstXmm) : (0))
-        try xval.loadVec128(em, function, left, work)
-        const rhsXmm = try xval.xmmOrLoadVec128(em, function, right, 1)
+        try xval.loadVec128(em, function, first, work)
+        const rhsXmm = try xval.xmmOrLoadVec128(em, function, second, 1)
         try enc.pcmpeq(&mut em.code, laneBytes, work, rhsXmm)
         resXmm = work
       }
@@ -1651,6 +1704,12 @@ pub fn emitVectorSelect(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind
         const maskXmm = xst.valXmm(em, cond)
         const useAvx = xst.hasFeat(em, xf.featAvx())
         const noIsZero = function.value(no).definition == Definition.Const && function.constantOf(no).low == 0
+        if (noIsZero && function.isBits(yes) && function.constantOf(yes).low == 255) {
+          // The mask as it is.
+          const to = rDst != xf.regNone() ? rDst : 0
+          if (to != maskXmm) { try xst.emitMovapsRr(em, to, maskXmm) }
+          return xval.storeVec128(em, result, to)
+        }
         if (noIsZero) {
           if (useAvx) {
             const workDst = ((rDst != xf.regNone()) ? (rDst) : (0))
@@ -1658,7 +1717,18 @@ pub fn emitVectorSelect(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind
             try enc.vpandXmm(&mut em.code, workDst, yesXmm, maskXmm)
             return xval.storeVec128(em, result, workDst)
           }
-          const workDst = ((rDst != xf.regNone() && rDst != maskXmm) ? (rDst) : (0))
+          if (rDst == maskXmm) {
+            if (foldableVectorConstant(function, yes)) {
+              const roOff = try packedConstantOffset(em, function, yes)
+              const dispAt = try enc.pandRm(&mut em.code, rDst, X86Mem.ripRel(0))
+              try xst.addRodataReloc(em, dispAt, roOff)
+            } else {
+              const yesXmm = try xval.xmmOrLoadVec128(em, function, yes, 1)
+              try enc.pand(&mut em.code, rDst, yesXmm)
+            }
+            return .Ok(true)
+          }
+          const workDst = rDst != xf.regNone() ? rDst : 0
           try xval.loadVec128(em, function, yes, workDst)
           try enc.pand(&mut em.code, workDst, maskXmm)
           return xval.storeVec128(em, result, workDst)
@@ -2044,21 +2114,19 @@ fn emitPacked(em: &mut xst.Emitter, map: u8, op: u8, dst: u8, lhs: u8, rhs: u8) 
 }
 
 pub fn emitVectorSaturate(em: &mut xst.Emitter, function: &SsaFunction, op: Binary, isSigned: bool, kind: Kind, left: u64, right: u64, result: u64) -> Result<bool, AllocError> {
-  if (xf.hasPackedSaturate(kind)) {
+  if (xf.hasPackedSaturate(kind, xst.hasFeat(em, xf.featAvx2()))) {
     if (xst.valXmm(em, result) == xf.regNone() && xst.valOff(em, result) == 0) { return .Ok(true) }
     const isSub = op == Binary.Sub
     // `paddsb` at 0xEC, `psubsb` at 0xE8, the unsigned ones 0x10 below, and words one above bytes.
     const code: u8 = (isSub ? 0xE8u8 : 0xECu8) - (isSigned ? 0u8 : 0x10u8) + (kind.bits == 16 ? 1u8 : 0u8)
+    if (xst.hasFeat(em, xf.featAvx())) { return emitThree(em, function, 1, code, !isSub, kind, left, right, result) }
     const home = xst.dstXmmOrScratch(em, result, 0)
-    const avx = xst.hasFeat(em, xf.featAvx())
-    const taken = !avx && xst.valXmm(em, right) == home
+    const taken = xst.valXmm(em, right) == home
     const swap = taken && !isSub
     const dst = taken && isSub ? 0u8 : home
-    var lhs = dst
-    if (avx) { lhs = try xval.xmmOrLoadVec128(em, function, left, 0) }
-    else { try xval.loadVec128(em, function, swap ? right : left, dst) }
+    try xval.loadVec128(em, function, swap ? right : left, dst)
     const rhs = try xval.xmmOrLoadVec128(em, function, swap ? left : right, 1)
-    try emitPacked(em, 1, code, dst, lhs, rhs)
+    try enc.packedRr(&mut em.code, 1, code, dst, rhs)
     return xval.storeVec128(em, result, dst)
   }
   const dstOff = xst.valOff(em, result)
@@ -2657,7 +2725,7 @@ pub fn emitSplat(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, scala
       const start = em.code.len()
       if (kind.bits == 64) {
         try xst.emitMovqToXmm(em, workDst, srcReg)
-        try xst.emitPunpcklqdqRr(em, workDst, workDst)
+        if (!isLowLaneEnough(em, function, result)) { try xst.emitPunpcklqdqRr(em, workDst, workDst) }
       } else if (kind.bits == 32) {
         try xst.emitMovdToXmm(em, workDst, srcReg)
         try xst.emitPshufdRr(em, workDst, workDst, 0)
@@ -3040,6 +3108,11 @@ fn emitWeave(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, weave: We
       return xval.storeVec128(em, result, work)
     }
     const from = try xval.xmmOrLoadVec128(em, function, second, 1)
+    if (kind.isFloat() && !xst.hasFeat(em, xf.featAvx())) {
+      if (weave == Weave.High) { try enc.unpckhps(&mut em.code, work, from) }
+      else { try enc.unpcklps(&mut em.code, work, from) }
+      return xval.storeVec128(em, result, work)
+    }
     try xst.emitPunpckRr(em, @cast<usize>(kind.bits / 8), weave == Weave.High, work, from)
     return xval.storeVec128(em, result, work)
   }
@@ -3087,7 +3160,7 @@ fn emitWeave(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, weave: We
 pub fn emitShuffle(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, first: u64, second: u64, start: usize, count: usize, result: u64) -> Result<bool, AllocError> {
   const srcKind = function.value(first).kind
   const mask = function.immediatesAt(start, count)
-  if (kind.isInteger() && kind.storeSize() == 16 && kind.equals(srcKind)) {
+  if ((kind.isInteger() || kind.bits == 32) && kind.storeSize() == 16 && kind.equals(srcKind)) {
     const weave = weaveOf(mask, count)
     if (weave != Weave.Other) { return emitWeave(em, function, kind, weave, first, second, result) }
   }
@@ -3470,6 +3543,27 @@ pub fn emitReduce(em: &mut xst.Emitter, function: &SsaFunction, which: Reduction
     try enc.movzxRr8(&mut em.code, enc.rax(), enc.rax())
     return xval.storeGp(em, result, enc.rax())
   }
+  if (initVal == none() && kind.isInteger() && vecKind.isInteger() && vecSz == 16 && vecKind.bits >= 8 && kind.bits == vecKind.bits
+    && (which == Reduction.And || which == Reduction.Or || which == Reduction.Xor)) {
+    // The upper half onto the lower one, until one lane is left.
+    try xval.loadVec128(em, function, vecVal, 0)
+    for (var width: usize = 64; width >= vecKind.bits; width /= 2) {
+      if (width >= 32) { try xst.emitPshufdRr(em, 1, 0, width == 64 ? 0xEE : 0x55) }
+      else {
+        try xst.emitMovapsRr(em, 1, 0)
+        try xst.emitPsrlImm(em, 4, 1, @cast<u8>(width))
+      }
+      if (which == Reduction.And) { try xst.emitPandRr(em, 0, 1) }
+      else if (which == Reduction.Or) { try xst.emitPorRr(em, 0, 1) }
+      else { try xst.emitPxorRr(em, 0, 1) }
+    }
+    const dst = xst.dstRegOrScratch(em, result, enc.rax())
+    if (vecKind.bits == 64) { try xst.emitMovqFromXmm(em, dst, 0) }
+    else { try xst.emitMovdFromXmm(em, dst, 0) }
+    if (vecKind.bits == 8) { try enc.movzxRr8(&mut em.code, dst, dst) }
+    else if (vecKind.bits == 16) { try enc.movzxRr16(&mut em.code, dst, dst) }
+    return xval.storeGp(em, result, dst)
+  }
   // Collapse the two halves before folding the high 64 and 32 bits into
   // the low lane. Keep the input intact if it has uses after the reduction.
   if (initVal == none() && which == Reduction.Add && !isFloat && kind.bits == vecKind.bits
@@ -3640,17 +3734,43 @@ pub fn emitArchIntrinsic(
   result: u64
 ) -> Result<bool, AllocError> {
   const op = intrinsic == ArchOperation.DotI16Pairs ? ArchOperation.X86MultiplyAddWords : intrinsic
+  if (op == ArchOperation.X86MaskPD && function.kindOf(ops[0]).elements == 32) {
+    const src = try xval.ymmOrLoadVec256(em, function, ops[0], 1)
+    const dst = xst.dstRegOrScratch(em, result, enc.rax())
+    try enc.vpmovmskbYmm(&mut em.code, dst, src)
+    return xval.storeGp(em, result, dst)
+  }
+  if (xst.hasFeat(em, xf.featAvx2()) && xf.isWideArch(op, kind)) {
+    var wideMap: u8 = 2
+    const wideCode = op == ArchOperation.X86ShuffleBytes ? 0u8 : packedOpcode(op, @cast<usize>(kind.bits) / 8, &mut wideMap)
+    return emitThree(em, function, wideMap, wideCode, commutes(op), kind, ops[0], ops[1], result)
+  }
   if (op == ArchOperation.X86MaskPD) {
     const src = try xval.xmmOrLoadVec128(em, function, ops[0], 1)
-    try enc.movmskpd(&mut em.code, enc.rax(), src)
-    return xval.storeGp(em, result, enc.rax())
+    const dst = xst.dstRegOrScratch(em, result, enc.rax())
+    if (function.kindOf(ops[0]).elements == 16) { _ = try xst.emitPmovmskb(em, dst, src) }
+    else { try enc.movmskpd(&mut em.code, dst, src) }
+    return xval.storeGp(em, result, dst)
   }
   if (op == ArchOperation.X86LanePD) {
     const src = try xval.xmmOrLoadVec128(em, function, ops[0], 1)
+    if (result == em.storedHalfVal) { return .Ok(true) }
     if (imm == 0) { return xval.storeFloat(em, result, src, true) }
     const dst = xst.dstXmmOrScratch(em, result, 1)
     if (dst != src) { try xst.emitMovapsRr(em, dst, src) }
     try enc.unpckhpd(&mut em.code, dst, dst)
+    return xval.storeFloat(em, result, dst, true)
+  }
+  if (op == ArchOperation.X86JoinPS) {
+    const high = try xval.xmmOrLoadFloat(em, function, ops[1], 0)
+    const home = xst.valXmm(em, result)
+    const dst = home != xf.regNone() && home != high ? home : 1
+    if (xst.isFoldedMemLoad(em, ops[0])) {
+      const mem = try xval.resolveFoldedLoadMem(em, function, ops[0], enc.r11())
+      _ = try xst.emitMovssRm(em, dst, mem)
+    } else { try xval.loadFloat(em, function, ops[0], dst, enc.rax()) }
+    if (xst.hasFeat(em, xf.featAvx())) { try enc.vunpcklpsXmm(&mut em.code, dst, dst, high) }
+    else { try enc.unpcklps(&mut em.code, dst, high) }
     return xval.storeFloat(em, result, dst, true)
   }
   if (op == ArchOperation.X86JoinPD || op == ArchOperation.X86AndPD
@@ -3724,7 +3844,17 @@ pub fn emitArchIntrinsic(
     return xval.storeVec128(em, result, dst)
   }
   var map: u8 = 0
-  const code = packedOpcode(op, @cast<usize>(kind.bits) / 8, &mut map)
+  var code = packedOpcode(op, @cast<usize>(kind.bits) / 8, &mut map)
+  // After instructions on wider registers, one in the old form takes time to keep the upper bytes.
+  if (xst.hasFeat(em, xf.featAvx())) {
+    code = match op {
+      ArchOperation.X86AesEncrypt => 0xDC,
+      ArchOperation.X86AesEncryptLast => 0xDD,
+      ArchOperation.X86AesDecrypt => 0xDE,
+      ArchOperation.X86AesDecryptLast => 0xDF,
+      _ => code,
+    }
+  }
   const totalBytes = kind.storeSize()
   // Native XMM-homed fast path for 128-bit integer vector intrinsics (zero GPR clobbers!).
   if (totalBytes == 16 && kind.isVector() && kind.isInteger()) {
@@ -3737,6 +3867,14 @@ pub fn emitArchIntrinsic(
         break
       }
       chk = chk + 1usize
+    }
+    if (allVec16 && op == ArchOperation.X86CarrylessMultiply && xst.hasFeat(em, xf.featAvx())) {
+      const workDst = xst.dstXmmOrScratch(em, result, 1)
+      const left = try xval.xmmOrLoadVec128(em, function, ops[0], 1)
+      const right = try xval.xmmOrLoadVec128(em, function, ops[1], 0)
+      try enc.vpackedXmm(&mut em.code, 3, 0x44, workDst, left, right)
+      try enc.byte(&mut em.code, @cast<u64>(imm))
+      return xval.storeVec128(em, result, workDst)
     }
     if (allVec16) {
       match op {
@@ -3757,6 +3895,9 @@ pub fn emitArchIntrinsic(
           return xval.storeVec128(em, result, workDst)
         },
         _ => {
+          if (xst.hasFeat(em, xf.featAvx()) && (code != 0 || op == ArchOperation.X86ShuffleBytes)) {
+            return emitThree(em, function, code != 0 ? map : 2, code, commutes(op), kind, ops[0], ops[1], result)
+          }
           const rRhs = ((function.value(ops[1]).definition != Definition.Const) ? (xst.valXmm(em, ops[1])) : (xf.regNone()))
           // These operations commute. If the result reuses the
           // right input, accumulate there instead of copying via XMM1.

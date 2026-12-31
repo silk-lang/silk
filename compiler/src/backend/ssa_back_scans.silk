@@ -1,0 +1,443 @@
+//! Scans backwards over bytes sixteen at a time.
+//!
+//! `while (n > 0 && isSpace(s[n - 1])) n--` trims a text, and a loop like it finds where an ending or the last part of a
+//! path starts. A byte that lets the loop go on does nothing else, so `accelerate` puts a search for the last byte that
+//! does not in the way back to the loop's header. The loop as it was then takes the turn for the byte that was found, or
+//! ends at its limit.
+//!
+//! The first turn is always the loop's own: many texts have nothing to trim, and that costs no more than before.
+//!
+//! The search reads bytes that the loop might not have read, before the one it stops at and before the limit, but never
+//! from a page that the loop does not read from. As in `ssa_byte_search`, addresses are made from integers, so that LLVM
+//! does not take them to stay inside an object.
+import backend.ssa_appends { loopBody }
+import backend.ssa_byte_classes { ByteSet, KnownData, Names, bytesWhere }
+import backend.ssa_byte_search { Around, Search, canAsk, castInput, isOutside, followBytes, searchFor, splatOthers, stopsAt }
+import backend.ssa_function { Binary, BlockExit, Cast, Count, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_value_numbering { swapped }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import backend.ssa_data { DataObject }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const MOST_BLOCKS: usize = 10
+const MOST_READS: usize = 8
+const MOST_FLOOR: u64 = 1 << 30
+
+// A loop that goes back one byte each turn.
+struct Back {
+  /// The way of a byte that lets it go on. The place, `1 - ahead` before the index, has to be below `limit`.
+  search: Search,
+  /// The byte is read so far past the index.
+  past: u64,
+  /// The loop goes on while the header's parameter is at least this.
+  floor: u64,
+  isSigned: bool,
+}
+
+// How far `value` is before the header's parameter `index`: 0, 1, or `NONE`.
+fn before(f: &SsaFunction, index: u64, value: u64) -> usize {
+  if (value == index) { return 0 }
+  if (f.isConstant(value)) { return NONE }
+  const id = f.producerOf(value)
+  if (id == NONE) { return NONE }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    if (ops[0] != index || !f.isBits(ops[1])) { return NONE }
+    const by = f.constantOf(ops[1]).low
+    if ((operation == Binary.Sub && by == 1) || (operation == Binary.Add && by == ~0u64)) { return 1 }
+  }
+  return NONE
+}
+
+// Where a turn reads its byte: at `base` plus the index plus `past`.
+struct Place { base: u64, past: u64 }
+
+// Where the load `id` reads a byte, or no base.
+fn placeOf(f: &SsaFunction, id: usize, index: u64) -> Place {
+  const nowhere: Place = { .base = none(), .past = 0 }
+  const inst = f.instructionRef(id)
+  if (inst.removed || !inst.kind.equals(Kind.integer(8))) { return nowhere }
+  var past: u64 = 0
+  if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+    if (isVolatile) { return nowhere }
+    past = offset
+  } else { return nowhere }
+  var address = f.operandsOf(id)[0]
+  for (var steps = 0usize; steps < 3 && !f.isConstant(address); steps++) {
+    const made = f.producerOf(address)
+    if (made == NONE) { break }
+    match f.instructionRef(made).operation {
+      Operation.Offset { offset } => {
+        past += offset
+        address = f.operandsOf(made)[0]
+      },
+      Operation.Index { .. } => {
+        const parts = f.operandsOf(made)
+        const back = before(f, index, parts[1])
+        if (back == NONE) { break }
+        // The address of a slice may be held in a word.
+        const held = castInput(f, parts[0], Cast.IntToPtr)
+        return Place { .base = held == none() ? parts[0] : held, .past = past - @cast<u64>(back) }
+      },
+      _ => { break },
+    }
+  }
+  return nowhere
+}
+
+// The edge taken by an index that is not at an end, and notes the end. Answers 2 for any other test.
+fn followIndex(f: &SsaFunction, around: &Around, b: &mut Back, block: usize) -> usize {
+  const value = f.block(block).value
+  if (f.isConstant(value)) { return 2 }
+  const test = f.producerOf(value)
+  if (test == NONE) { return 2 }
+  var predicate = Predicate.Eq
+  if let Operation.Compare { predicate: found } = f.instructionRef(test).operation { predicate = found }
+  else { return 2 }
+  const ops = f.operandsOf(test)
+  const index = f.block(b.search.header).parameters.asSlice()[b.search.at]
+  var back = before(f, index, ops[0])
+  var other = ops[1]
+  if (back == NONE) {
+    back = before(f, index, ops[1])
+    other = ops[0]
+    predicate = swapped(predicate)
+  }
+  if (back == NONE) { return 2 }
+  if (f.isBits(other)) {
+    // The last index the loop goes on with.
+    if (b.floor != none()) { return 2 }
+    const bound = f.constantOf(other).low
+    // One below zero is the only negative one.
+    if (bound >= MOST_FLOOR && bound != ~0u64) { return 2 }
+    const isPast = predicate == Predicate.Ugt || predicate == Predicate.Ule || predicate == Predicate.Sgt || predicate == Predicate.Sle
+      || predicate == Predicate.Ne || predicate == Predicate.Eq
+    b.isSigned = predicate == Predicate.Sgt || predicate == Predicate.Sle || predicate == Predicate.Sge || predicate == Predicate.Slt
+    // Nothing is above the largest number without a sign.
+    if (bound == ~0u64 && !b.isSigned && predicate != Predicate.Ne && predicate != Predicate.Eq) { return 2 }
+    b.floor = bound + (isPast ? 1u64 : 0u64) + @cast<u64>(back)
+    if (b.floor == 0 && !b.isSigned) { return 2 }
+    return match predicate {
+      Predicate.Ugt => 0, Predicate.Uge => 0, Predicate.Sgt => 0, Predicate.Sge => 0, Predicate.Ne => 0,
+      Predicate.Ule => 1, Predicate.Ult => 1, Predicate.Sle => 1, Predicate.Slt => 1, Predicate.Eq => 1,
+      _ => 2,
+    }
+  }
+  // The place against the length. It only gets smaller, so asking once is enough.
+  if (b.search.limit != none() || !isOutside(f, around.graph, b.search.header, other)) { return 2 }
+  b.search.limit = other
+  b.search.ahead = @cast<u64>(1 - back)
+  if (predicate == Predicate.Ult) { return 0 }
+  return predicate == Predicate.Uge ? 1 : 2
+}
+
+// Whether a byte that is none of the stops only takes the loop to the index before.
+fn isBack(f: &SsaFunction, around: &Around, b: &mut Back) -> bool {
+  const header = b.search.header
+  const index = f.block(header).parameters.asSlice()[b.search.at]
+  var from: [8]u64 = {}
+  var to: [8]u64 = {}
+  var reads: usize = 0
+  var block = header
+  for (var steps = 0usize; steps < MOST_BLOCKS; steps++) {
+    const now = f.block(block)
+    const ids = now.instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      if (inst.operation.hasSideEffects() || inst.operation.isVolatile()) { return false }
+      // It may read the same byte once for each question.
+      const place = placeOf(f, ids[i], index)
+      if (inst.result != b.search.byte && place.base == b.search.base && place.past == b.past) {
+        if (reads == MOST_READS) { return false }
+        from[reads] = inst.result
+        to[reads] = b.search.byte
+        reads++
+      }
+    }
+    var edge: usize = 0
+    if (now.exit == BlockExit.Branch) {
+      const names: Names = { .from = from[0..reads], .to = to[0..reads] }
+      var set = ByteSet.empty()
+      edge = bytesWhere(f, around.data, &names, b.search.byte, now.value, 1, &mut set) ? followBytes(f, around, &mut b.search, block, &set)
+        : followIndex(f, around, b, block)
+    } else if (now.exit != BlockExit.Jump) { return false }
+    if (edge > 1) { return false }
+    const taken = &now.edges.asSlice()[edge]
+    if (!around.inside[taken.block]) { return false }
+    const args = taken.arguments.asSlice()
+    if (taken.block == header) {
+      const params = f.block(header).parameters.asSlice()
+      for (var j = 0usize; j < args.len; j++) {
+        if (j == b.search.at ? before(f, index, args[j]) != 1 : args[j] != params[j]) { return false }
+      }
+      // Without a limit the loop relies on a byte that stops it.
+      return b.floor != none() && canAsk(&b.search)
+    }
+    if (args.len != 0) { return false }
+    block = taken.block
+  }
+  return false
+}
+
+fn nothing() -> &'static [u64] {
+  var empty: &'static [u64] = {}
+  return empty
+}
+
+fn with(f: &mut SsaFunction, operation: Binary, value: u64, by: u64) -> Result<u64, AllocError> {
+  const amount = try f.constant(f.kindOf(value), by)
+  return f.binary(operation, value, amount)
+}
+
+// The stops among the sixteen bytes that start at the integer `address`, as the high bits of a word.
+fn stopsBefore(f: &mut SsaFunction, s: &Search, wanted: &[u64], address: u64, alignment: usize) -> Result<u64, AllocError> {
+  const there = try f.cast(Cast.IntToPtr, address, f.addressKind())
+  const found = try stopsAt(f, s, wanted, there, alignment)
+  return with(f, Binary.Shl, found, 48)
+}
+
+fn emit(f: &mut SsaFunction, graph: &SsaGraph, b: &Back) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const s = &b.search
+  const word = Kind.integer(64)
+  const place = f.block(s.header).startPlace
+  f.locate(place)
+  const old = f.blockCount()
+  const front = try f.newBlock()
+  const begin = try f.newBlock()
+  const near = try f.newBlock()
+  const far = try f.newBlock()
+  const next = try f.newBlock()
+  const wide = try f.newBlock()
+  const step = try f.newBlock()
+  const hit = try f.newBlock()
+  var params = Vec<u64>.new(a)
+  for (var k = 0usize; k < f.block(s.header).parameters.len(); k++) {
+    const kind = f.kindOf(f.block(s.header).parameters.asSlice()[k])
+    const param = try f.addParameter(front, kind)
+    try params.push(param)
+  }
+  for (var k = 0usize; k < old; k++) {
+    if (!graph.reaches(k) || !graph.dominates(s.header, k)) { continue }
+    for (var e = 0usize; e < f.block(k).edges.len(); e++) {
+      if (f.block(k).edges.asSlice()[e].block != s.header) { continue }
+      var args = Vec<u64>.new(a)
+      try args.pushSlice(f.block(k).edges.asSlice()[e].arguments.asSlice())
+      _ = try f.setEdge(k, e, front, args.asSlice())
+    }
+  }
+  const index = params.asSlice()[s.at]
+  const zero = try f.integer(64, 0)
+  const floor = try f.integer(64, b.floor)
+  // The index that the loop ends with.
+  const end = try f.integer(64, b.floor - 1)
+
+  f.startBlock(front)
+  // An index with the highest bit set is for the loop, also where it has no sign.
+  var goes = try f.compare(Predicate.Sge, index, floor)
+  if (s.limit != none()) {
+    const isBelow = try f.compare(s.ahead == 0 ? Predicate.Ule : Predicate.Ult, index, s.limit)
+    goes = try f.binary(Binary.And, goes, isBelow)
+  }
+  _ = try f.branchWith(goes, begin, nothing(), s.header, params.asSlice())
+
+  f.startBlock(begin)
+  var wanted: [3]u64 = {}
+  _ = try splatOthers(f, s, &mut wanted)
+  const given = f.kindOf(s.base).equals(word) ? s.base : try f.cast(Cast.PtrToInt, s.base, word)
+  // The byte before this plus the index is the one that a turn reads.
+  const baseBits = b.past == ~0u64 ? given : try with(f, Binary.Add, given, b.past + 1)
+  const bits = try f.binary(Binary.Add, baseBits, index)
+  const last = try with(f, Binary.Sub, bits, 1)
+  const into = try with(f, Binary.And, last, 4095)
+  const over = try with(f, Binary.And, last, 15)
+  // Where the aligned bytes start that hold the first one, as an index.
+  const down = try f.binary(Binary.Sub, index, over)
+  var one: [1]u64 = { try with(f, Binary.Sub, down, 1) }
+  const least = try f.integer(64, 15)
+  const isWhole = try f.compare(Predicate.Uge, into, least)
+  _ = try f.branchWithExpecting(isWhole, near, nothing(), far, nothing(), 1)
+
+  const mask = try f.addParameter(hit, word)
+  const from = try f.addParameter(hit, word)
+  const at = try f.addParameter(next, word)
+
+  f.startBlock(near)
+  const start = try with(f, Binary.Sub, bits, 16)
+  const found0 = try stopsBefore(f, s, wanted[..], start, 1)
+  const none0 = try f.compare(Predicate.Eq, found0, zero)
+  var found: [2]u64 = { found0, index }
+  _ = try f.branchWith(none0, next, one[..], hit, found[..])
+
+  // Close to the start of a page, the bytes after the first are read with it.
+  f.startBlock(far)
+  const low = try f.binary(Binary.Sub, last, over)
+  const all = try stopsBefore(f, s, wanted[..], low, 16)
+  const most = try f.integer(64, 15)
+  const by = try f.binary(Binary.Sub, most, over)
+  const mine = try f.binary(Binary.Shl, all, by)
+  const none1 = try f.compare(Predicate.Eq, mine, zero)
+  found[0] = mine
+  _ = try f.branchWith(none1, next, one[..], hit, found[..])
+
+  // The index can fall below zero here.
+  f.startBlock(next)
+  const more = try f.compare(Predicate.Sge, at, floor)
+  var args = Vec<u64>.new(a)
+  try args.pushSlice(params.asSlice())
+  args.asMutSlice()[s.at] = end
+  _ = try f.branchWith(more, wide, nothing(), s.header, args.asSlice())
+
+  f.startBlock(wide)
+  const top = try f.binary(Binary.Add, baseBits, at)
+  const here = try with(f, Binary.Sub, top, 16)
+  const some = try stopsBefore(f, s, wanted[..], here, 16)
+  const none2 = try f.compare(Predicate.Eq, some, zero)
+  found[0] = some
+  found[1] = at
+  _ = try f.branchWith(none2, step, nothing(), hit, found[..])
+  f.startBlock(step)
+  one[0] = try with(f, Binary.Sub, at, 16)
+  _ = try f.jumpWith(next, one[..])
+
+  f.startBlock(hit)
+  const passed = try f.countBits(Count.LeadingZeros, mask)
+  const where = try f.binary(Binary.Sub, from, passed)
+  const isAfter = try f.compare(Predicate.Sgt, where, end)
+  args.asMutSlice()[s.at] = try f.select(isAfter, where, end)
+  _ = try f.jumpWith(s.header, args.asSlice())
+  return .Ok(true)
+}
+
+fn isAmong(values: &[u64], value: u64) -> bool {
+  for (var i = 0usize; i < values.len; i++) { if (values[i] == value) { return true } }
+  return false
+}
+
+// Whether the header's parameter `at` is one less after a turn.
+fn goesBack(f: &SsaFunction, graph: &SsaGraph, header: usize, at: usize) -> bool {
+  const into = graph.predecessorsOf(header)
+  for (var i = 0usize; i < into.len; i++) {
+    if (!graph.dominates(header, into[i])) { continue }
+    const edges = f.block(into[i]).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block == header && before(f, *f.block(header).parameters.at(at), *edges[e].arguments.at(at)) == 1) { return true }
+    }
+  }
+  return false
+}
+
+fn tryHeader(f: &mut SsaFunction, graph: &SsaGraph, data: &KnownData, header: usize, others: &mut Vec<u64>) -> Result<bool, AllocError> {
+  const params = f.block(header).parameters.asSlice()
+  var inside = Vec<bool>.new(f.allocator())
+  for (var p = 0usize; p < params.len; p++) {
+    if (!f.kindOf(params[p]).equals(Kind.integer(64)) || !goesBack(f, graph, header, p)) { continue }
+    if (inside.isEmpty()) {
+      var latches = 0usize
+      inside = try loopBody(f, graph, header, &mut latches)
+    }
+    // The byte is read after the test of the index, or after that of its place.
+    var reader = header
+    for (var tries = 0usize; tries < 3; tries++) {
+      const listed = f.block(reader).instructions.asSlice()
+      for (var i = 0usize; i < listed.len; i++) {
+        const place = placeOf(f, listed[i], params[p])
+        const base = place.base
+        const byte = f.instructionRef(listed[i]).result
+        if (base == none() || isAmong(others.asSlice(), byte) || !isOutside(f, graph, header, base)) { continue }
+        try others.push(byte)
+        const around: Around = { .graph = graph, .inside = inside.asSlice(), .data = data }
+        var back: Back = { .search = searchFor(header, p, base, byte, NONE), .past = place.past, .floor = none(), .isSigned = false }
+        if (isBack(f, &around, &mut back)) { return emit(f, graph, &back) }
+      }
+      if (f.block(reader).exit != BlockExit.Branch) { break }
+      const edges = f.block(reader).edges.asSlice()
+      const from = reader
+      for (var e = 0usize; e < 2 && reader == from; e++) {
+        const to = edges[e].block
+        if (to != header && graph.predecessorsOf(to).len == 1 && *inside.at(to)) { reader = to }
+      }
+      if (reader == from) { break }
+    }
+  }
+  return .Ok(false)
+}
+
+/// Puts a search into one loop that goes back over bytes. Answers whether there was one; `graph` does not describe the
+/// function then. Call it again for the next, with the same `others`, which starts empty and collects the bytes that
+/// were looked at.
+pub fn accelerate(f: &mut SsaFunction, graph: &SsaGraph, data: &KnownData, others: &mut Vec<u64>) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch()) { return .Ok(false) }
+  const order = graph.reversePostorder()
+  for (var i = order.len; i > 0; i--) {
+    if (try tryHeader(f, graph, data, order[i - 1], others)) { return .Ok(true) }
+  }
+  return .Ok(false)
+}
+
+// `while (n > last && s[n - 1] == ' ') n--`, which compares `n - 1` with `last` when `isPlace`, and stores what it reads
+// when `stores`.
+fn trimmer(a: AllocRef, last: u64, isPlace: bool, stores: bool) -> Result<SsaFunction, AllocError> {
+  const word = Kind.integer(64)
+  var f = try SsaFunction.make(a, "trimmer", 64)
+  const from = try f.argument(Kind.address(64))
+  const length = try f.argument(word)
+  const out = try f.argument(Kind.address(64))
+  f.setResult(word)
+  const entry = try f.newBlock()
+  const head = try f.newBlock()
+  const read = try f.newBlock()
+  const step = try f.newBlock()
+  const done = try f.newBlock()
+  const n = try f.addParameter(head, word)
+  f.startBlock(entry)
+  var given: [1]u64 = { length }
+  _ = try f.jumpWith(head, given[..])
+  f.startBlock(head)
+  const bound = try f.integer(64, last)
+  const one = try f.integer(64, 1)
+  const place = try f.binary(Binary.Sub, n, one)
+  const more = try f.compare(Predicate.Ugt, isPlace ? place : n, bound)
+  _ = try f.branchIf(more, read, done)
+  f.startBlock(read)
+  const at = try f.indexed(from, place)
+  const byte = try f.load(Kind.integer(8), at, 0, 1)
+  if (stores) { _ = try f.store(byte, out, 0, 1) }
+  const space = try f.integer(8, 32)
+  const isSpace = try f.compare(Predicate.Eq, byte, space)
+  _ = try f.branchIf(isSpace, step, done)
+  f.startBlock(step)
+  given[0] = place
+  _ = try f.jumpWith(head, given[..])
+  f.startBlock(done)
+  _ = try f.ret(n)
+  _ = try f.finish()
+  return .Ok(f)
+}
+
+test "backend.ssa_back_scans searches only after a turn of the loop, and only if the loop does nothing else" {
+  const a = testAlloc()
+  var empty: &'static [DataObject] = {}
+  const data = KnownData { .first = empty, .second = empty, .third = empty }
+  // No place is above the last of these.
+  const lasts: [4]u64 = { 0, MOST_FLOOR, 0, ~0u64 }
+  for (var kind = 0usize; kind < 4; kind++) {
+    var f = expectOk(trimmer(a, lasts[kind], kind == 3, kind == 2))
+    var graph = expectOk(SsaGraph.of(a, &f))
+    var others = Vec<u64>.new(a)
+    expectTrue(expectOk(accelerate(&mut f, &graph, &data, &mut others)) == (kind == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (kind != 0) { continue }
+    // The way in still leads to the loop, and the way back to the search.
+    expectEqual(f.block(0).edges.at(0).block, 1usize)
+    expectTrue(f.block(3).edges.at(0).block > 4)
+    _ = expectOk(graph.follow(&f))
+    expectTrue(!expectOk(accelerate(&mut f, &graph, &data, &mut others)))
+  }
+}

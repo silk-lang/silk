@@ -1,4 +1,23 @@
-# JSON Schema validation suite
+# JSON tools
+
+## Benchmark
+
+`bench.silk` prints how many gigabytes a second `std.json` parses, parses and
+walks, and writes of each file given: the fastest of fifteen samples, with
+memory of its own for every document. LLVM makes the fastest code. The direct
+backend, which is the default, parses at four fifths of that speed or more, and
+writes at two thirds or more.
+
+```sh
+silk --stdlib "$PWD/stdlib" --root "$PWD/tools" --backend=llvm -O3 -o build/json-bench tools/json/bench.silk
+build/json-bench twitter.json citm_catalog.json
+```
+
+The usual files are in the `data` folder of
+[nativejson-benchmark](https://github.com/miloyip/nativejson-benchmark) and in
+[simdjson-data](https://github.com/simdjson/simdjson-data).
+
+## JSON Schema validation suite
 
 The optional Silk runner reads files from the official
 [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite/tree/c03f61e290a7f2d36f31ec16d2570c391c594797/validation).

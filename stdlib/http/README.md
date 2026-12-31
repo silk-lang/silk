@@ -2,7 +2,9 @@
 
 Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.silk) module uses the [TLS client](../tls/mod.silk) and requires the libcrypto of OpenSSL 3 with `-lcrypto`.
 
-To answer requests, see [Server](#server). For multiplexed streams and uploads on the client side, see [HTTP/2 and HPACK](HTTP2.md).
+For a server with routes, static files and WebSockets, start with the [17-line example](../../examples/http/main.silk) and [HTTP guide](../../examples/http/README.md). Import [std.http.web](web.silk) for ordinary routes and [std.http.api](api/mod.silk) to share a schema-based contract with a client, tests and OpenAPI.
+
+For the underlying server loop and its options, see [Server](#server). For multiplexed streams and uploads on the client side, see [HTTP/2 and HPACK](HTTP2.md).
 
 ## Client
 
@@ -205,6 +207,12 @@ impl Handler for Download {
 - The length comes from the range and not from the file. If the file has become shorter, the connection ends before the body is complete. Over HTTP/2 only the stream is reset. The client therefore never takes the rest for the whole. Replace a file by renaming a new one over it, so that open ones stay as they are. A change in place can still show in bytes that are on their way.
 - What is not in the page cache has to come from the disk while the other connections of the thread wait, at most as much as the socket has room for. Opening a file can take as long. For slow disks open and send small files in another thread, see below.
 
+### Stream a request or response
+
+See [the runnable streaming guide](../../examples/http/README.md#streaming-requests-and-responses) for raw bytes, events, NDJSON and multipart uploads. The buffered path remains the default. Set `Options.consume` to select an [Upload](stream.silk) from the request head on HTTP/1 and HTTP/2. Return `.Ok(.None)` for buffered handling, or reject early with an error status. A consumer must finish each piece promptly. The loop enforces `maxBody` across pieces and signals the final call even for empty requests and trailing headers.
+
+`response.stream(fields, producer)` commits a 200 response with the producer's content type. The worker polls a [Producer](stream.silk) when it has output capacity. HEAD suppresses production. Each piece defaults to at most 64 KiB. Waiting for an event uses `idleMs` and waiting on the peer uses `writeMs`. HTTP/2 reserves space in its response backlog for a producer's scratch buffer and one unfinished piece. A reset releases the stream and abandons any pending wake.
+
 ### Reply later
 
 `response.defer()` returns a `Deferred` that takes the place of the response. The handler returns at once. Any thread may answer later, and until then the server goes on with all other connections. This is the way to serve requests that need a database, a file or much computation.
@@ -286,7 +294,7 @@ impl SocketHandler for Room {
 
 ### HTTP/2 on the server
 
-The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. `response.upgrade` returns `Unsupported`. Set `options.http2` to false to refuse the protocol.
+The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. Set `options.extendedConnect = true` to accept WebSockets via RFC 8441 on a socket server. A negotiated `CONNECT` request supports `response.upgrade` with the empty subprotocol and returns 200. Set `options.http2` to false to refuse the protocol.
 
 - Some clients, such as Go's, send each cookie as a field of its own over HTTP/2. A request with about 90 cookies can then exceed the default `maxFields` and get 431. More than 128 fields end the connection.
 - A body that exceeds `maxBody` resets its stream. A client may send 64 KiB of each body at once. Four larger bodies of a connection get credit for all of `maxBody` at a time, and the others wait until one of those is answered. The bodies of a connection therefore hold at most four times `maxBody` and 64 KiB for each of the `maxStreams`, which is 8 MiB by default.
@@ -320,12 +328,12 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 ```
 
 - `run`, `runWorkers`, `runSockets` and `runSocketWorkers` work as in `Server`. All connections of the listener are TLS connections. For cleartext as well, bind a second `Server` and run it on its own thread.
-- Clients select HTTP/2 or HTTP/1.1 through ALPN. A client without ALPN gets HTTP/1.1, and one that offers neither protocol is rejected. WebSockets run over HTTP/1.1 (`wss://`).
+- Clients select HTTP/2 or HTTP/1.1 through ALPN. A client without ALPN gets HTTP/1.1, and one that offers neither protocol is rejected. WebSockets use HTTP/1.1 Upgrade or negotiated HTTP/2 extended CONNECT.
 - `headMs` bounds the handshake and the first request together. A failed or slow handshake affects only its own connection, and the handler does not see it. A stop drops connections that are still in their handshake or have not begun it.
 - Where a system cannot wait for a whole ClientHello, as on Windows, a client whose hello arrives in pieces may get HTTP/1.1.
 - A finished connection ends with `close_notify`.
 - A client that sends dozens of key updates without any data is disconnected.
-- An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB. Choose `maxConnections` so that this fits into your memory.
+- An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB. While a client pauses in the middle of a large reply, up to 120 KiB of encrypted records come on top. Choose `maxConnections` so that this fits into your memory.
 - An unfinished handshake holds about 70 KiB, which costs a client only a few hundred bytes. `options.maxHandshakes` bounds their number per thread, 2,048 by default. One more drops the connection whose handshake began first, unless that client has answered and only waits for the server. Honest clients finish long before that unless new handshakes arrive faster than `maxHandshakes` per round trip.
 
 ## WebSocket

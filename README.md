@@ -14,6 +14,14 @@
 - `docs/invariants.md` — normative language, visibility, and incrementality invariants
 - [`docs/verification.md`](docs/verification.md): contracts on functions and how `silk verify` proves them
 
+## Graphics and games
+
+The active [silk-modules](https://github.com/silk-lang/silk-modules) repository contains [gfx3d](https://github.com/silk-lang/silk-modules/tree/main/gfx3d) and the WebGPU bindings. Check its compiler pin before building examples. Its task and export syntax can differ from this branch.
+
+For Wasm hot loops, read large records through a borrow such as `const body = &w.bodies[i]` when you need a few fields. Assigning the record to a local makes a value copy. Keep the borrow short and update individual fields when possible.
+
+Unsuffixed floating literals and local constants inferred directly from them take the width of an `f32` operand in arithmetic and comparisons. Use an explicit `f64` annotation to keep double precision. For wasm32-unknown-unknown links, `--backend=llvm -O3` enables full link-time optimization by default. Use `-fno-lto` to opt out or `-flto=thin` to request thin LTO.
+
 ## Install a dev build
 
 Download the compiler for Linux x86-64 or Apple Silicon macOS. The [release manifest](https://releases.silklang.org/releases.json) lists all builds and their SHA-256 checksums.
@@ -30,6 +38,11 @@ curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 11660-2
 ```
 
 Add `$HOME/.silk/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.silk/versions`, and switches the `silk` symlink. Set `SILK_HOME` to change the install directory.
+
+Run `silk --version --json` to see the exact compiler identity. Use
+`sh install.sh --version VERSION` for a published SemVer. See the
+[package tools guide](docs/package-tools.md) for version ranges, `silk x`,
+sandbox prerequisites and import permission checks.
 
 ### Publish and pin
 
@@ -128,6 +141,8 @@ fn moved(at: Vec2, speed: Vec2, seconds: f32) -> Vec2 {
 
 ### Program entry
 
+`main` has no parameters, or `argc: i32` and `argv: **u8` as in C. `std.env.argsFromMain` makes a `Vec<str>` of them. A `pub fn main` with other parameters is an ordinary function that other modules can call. With `-ffreestanding` your own code calls `main`, with any parameters.
+
 In addition to a plain integer exit status, `main` can return a `Result` or a lazy `Effect`. Without a return type the program exits with 0. You can also write a fallible `effect fn main`. Any other result is an error. Provide all required services inside the program. The compiler rejects unresolved requirements at the entry point.
 
 ```silk
@@ -141,6 +156,35 @@ The runtime executes a returned effect once. An integer success value becomes th
 ### Compose lazy effects
 
 Declare independent failures and required services with comma-separated rows, as in `Effect<User ! NetworkError, DecodeError ? HttpClient, Cache>`. Use `Effect.catch<NetworkError>` to recover from a whole domain and `std.effects.with` to supply a service. The [effect rows guide](docs/effect-rows.md) and [runnable example](examples/effect_rows/main.silk) show how to preserve the rest of both rows in a library function.
+
+### Validate data with a schema
+
+Use `std.schema` when a value can have the right Silk type but still be
+invalid for your application. A `u16` can hold zero, for example, but a
+client needs a nonzero destination port.
+
+```silk
+import std.schema as Schema
+
+struct Endpoint { pub port: u16 }
+
+const EndpointSchema = Schema.Struct<Endpoint>({
+  .port = Schema.Int |> Schema.atLeast(1),
+})
+
+fn main() -> Result<i32, Schema.ValidationError> {
+  var server: Endpoint = { .port = 443 }
+  try Schema.validate(EndpointSchema, &server)
+  return .Ok(0)
+}
+```
+
+Change `443` to `0` to trigger `BelowMin`. The `try` propagates the error
+and the program exits with status 1. The [schema walkthrough](stdlib/schema/README.md#decode-and-validate-json)
+shows how to read JSON, handle a failed rule and encode a valid value.
+See [custom checks](stdlib/schema/README.md#custom-checks) for rules that
+compare fields and [transformations](stdlib/schema/README.md#transformations)
+for converting between types.
 
 ### Compile a `.silk` program directly
 
@@ -185,8 +229,11 @@ These settings apply to both `silk` and `silk cc`.
 
 - Set `SILK_NO_LLVM_DAEMON=1` to keep LLVM work in the build process when
   measuring CPU time or comparing cold builds.
+- An installed Silk for Linux brings an LLVM library (`lib/silk/libsilk-llvm.so`),
+  so it needs none from the system. [`tools/llvm`](tools/llvm/build.sh) builds it
+  from LLVM 18. Elsewhere, Silk looks for the LLVM of the system.
 - Set `SILK_LIBLLVM` to the path of a specific shared library to try before
-  the system defaults.
+  these defaults.
 - Set `SILK_NO_LIBLLVM=1` to bypass both the daemon and in-process libLLVM
   and use external Clang for code generation. WebAssembly code then has no
   SIMD, as LLVM shifts some vectors wrongly and only Silk's own use of the
@@ -237,7 +284,8 @@ by default.
 
 The installer runs `silk warm`, which compiles the common standard modules with the
 usual debug and release options. Every build with the same options starts from the
-result, also one with its own `--cache-dir`. `silk warm <options>` adds others, such as
+result, also one with its own `--cache-dir`. Only the LLVM objects among it are for builds
+with the shared cache. `silk warm <options>` adds others, such as
 `silk warm -O3`. Nothing depends on it: without a match the build compiles them itself.
 
 Try switching configurations with `silk build --trace`, `silk build --cfg fast --trace`,
@@ -292,7 +340,8 @@ greeting = { git = "https://github.com/silk-lang/silk.git", rev = "4a646dd22cc3e
 ```
 
 Silk fetches a [pinned dependency](docs/package-build-plan.md#git-dependencies)
-on first import and reuses the checkout offline.
+on first import and reuses the checkout offline. Review HTTPS dependencies before
+authorizing unrestricted local use with `silk trust DIGEST`.
 
 Try the two targets in [tasks.silk](examples/packages/app/tasks.silk) with `silk` on `PATH`:
 

@@ -1,0 +1,476 @@
+// Explain the compiler's call evidence and enforce each import ceiling.
+import pkg.effects
+import pkg.util as u
+import std.cli
+import std.collections { ByteBuf, Vec, HashSet }
+import std.collections.slice
+import std.fs
+import std.io
+import std.json { JsonDoc, JsonId }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.path
+import std.proc { Command }
+import std.text { findByte, findStr, trimAscii }
+
+pub fn taskHost(a: AllocRef, raw: str) -> Result<ByteBuf, bool> {
+  return match effects.taskActions(a, raw) {
+    .Ok(s) => .Ok(s),
+    .Err(_) => .Err(false),
+  }
+}
+
+struct Args<'a> {
+  pub entry: str<'a>,
+  pub request: str<'a>,
+  pub target: str<'a>,
+  pub list: bool,
+  pub revoke: str<'a>,
+  pub diff: str<'a>,
+  pub why: bool,
+  pub json: bool,
+  pub strict: bool,
+  pub locked: bool,
+  pub offline: bool,
+}
+
+const SPEC = static {
+  cli.builder<Args>("silk permissions", "Inspect compiler evidence and manage remembered grants")
+  |> cli.pos(.entry, { .name = "ENTRY", .help = "Inspect one entry file instead of the current project" })
+  |> cli.opt(.request, { .valueName = "FILE", .help = "Analyze an existing build request" })
+  |> cli.opt(.target, { .valueName = "NAME", .help = "Select a build target" })
+  |> cli.opt(.list, { .help = "Show remembered grants" })
+  |> cli.opt(.revoke, { .valueName = "DIGEST", .help = "Revoke a remembered grant" })
+  |> cli.opt(.diff, { .valueName = "FILE", .help = "Compare with an earlier JSON report" })
+  |> cli.opt(.why, { .help = "Include an example call path for each operation" })
+  |> cli.opt(.json, { .help = "Print a JSON report" })
+  |> cli.opt(.strict, { .help = "Reject unknown targets, dynamic arguments and opaque calls" })
+  |> cli.opt(.locked, { .help = "Require an existing lockfile" })
+  |> cli.opt(.offline, { .help = "Resolve packages from the local cache" })
+  |> cli.build()
+}
+
+fn fail(s: str) -> i32 {
+  _ = effects.invalid(s)
+  return 2
+}
+
+fn digest(s: str) -> bool {
+  if (s.len != 64) return false
+  for (var i = 0usize; i < s.len; i++) {
+    if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false
+  }
+  return true
+}
+
+fn grants(a: AllocRef, home: str, revoke: str) -> Result<i32, AllocError> {
+  if (revoke.len > 0 && !digest(revoke)) return .Ok(fail("invalid grant digest"))
+  var out = try ByteBuf.fromStr(a, "{")
+  const stores: [2]str = { "trust", "approvals" }
+  for (var i = 0usize; i < stores[..].len; i++) {
+    const dir = u.join(a, home, stores[i])
+    var files = match fs.listDir(a, dir) {
+      .Ok(items) => items,
+      .Err(e) => { if (e == .NotFound) continue
+        return .Ok(fail("cannot list saved grants")) },
+    }
+    for (var j = 0usize; j < files.len(); j++) {
+      const key = files.at(j).asStr()
+      if (!digest(key) || (revoke.len != 0 && key != revoke)) continue
+      const file = u.join(a, dir, key)
+      const bytes = u.read(a, file)
+      if let .Err(_) = JsonDoc.parse(a, bytes) { return .Ok(fail("invalid saved grant")) }
+      if (out.len() > 1) try out.push(',')
+      try out.pushStr(u.quote(a, key))
+      try out.push(':')
+      try out.pushStr(bytes)
+      if (revoke.len != 0) {
+        if let .Err(_) = fs.removeFile(a, file) { return .Ok(fail("cannot revoke saved grant")) }
+      }
+    }
+  }
+  try out.push('}')
+  io.println(out.asStr())
+  return .Ok(revoke.len > 0 && out.len() == 2 ? 1 : 0)
+}
+
+fn append(a: AllocRef, s: str, suffix: str) -> str<'static> {
+  var parts: [2]str = {s, suffix}
+  return u.cat(a, parts[..])
+}
+
+fn object(a: AllocRef, raw: str) -> Result<JsonDoc, AllocError> {
+  var d = match JsonDoc.parse(a, raw) {
+    .Ok(doc) => doc,
+    .Err(_) => { return .Err(effects.invalid("invalid permissions document")) },
+  }
+  if (d.kind(d.root()) != .Object) return .Err(effects.invalid("expected permissions object"))
+  return .Ok(d)
+}
+
+// Cache only inferred facts. Manifest policy, assertions and strict mode are
+// always applied again. Bump the analysis version when its semantics change.
+fn summary(a: AllocRef, dir: str, raw: str, stamp: str) -> Result<JsonDoc, AllocError> {
+  const file = u.join(a, dir, append(a, stamp, ".json"))
+  const saved = u.read(a, file)
+  if (saved.len > 0 && u.field(a, saved, "stamp") == stamp) {
+    const cached = u.field(a, saved, "summary")
+    if (u.sha(a, cached) == u.field(a, saved, "checksum")) return object(a, cached)
+  }
+  var body = try effects.analyze(a, raw)
+  var parts: [_]str = { "{\"stamp\":\"", stamp, "\",\"checksum\":\"", u.sha(a, body.asStr()),
+    "\",\"summary\":", body.asStr(), "}" }
+  if (!u.atomic(a, file, u.cat(a, parts[..]))) return .Err(effects.invalid("cannot save permission summary"))
+  return object(a, body.asStr())
+}
+
+fn policy(d: &JsonDoc) -> Result<JsonId, AllocError> {
+  const p = effects.value(d, d.root(), "policy")
+  if (p.isNone()) return .Ok(JsonId.none())
+  if (d.kind(p) != .Object) return .Err(effects.invalid("unsupported policy"))
+  var sections = d.entries(p)
+  while let .Some(s) = sections.next() {
+    if (s.key != "imports" || d.kind(s.val) != .Object) return .Err(effects.invalid("unsupported policy"))
+    var modules = d.entries(s.val)
+    while let .Some(module) = modules.next() {
+      if (d.kind(module.val) != .Object) return .Err(effects.invalid("invalid import policy"))
+      var rules = d.entries(module.val)
+      while let .Some(rule) = rules.next() {
+        if (d.kind(rule.val) != .Array) return .Err(effects.invalid("invalid import policy"))
+        var allowed = d.entries(rule.val)
+        while let .Some(it) = allowed.next() {
+          const name = match d.asStr(it.val) { .Some(v) => v, .None => "" }
+          if (name.len == 0 || effects.rule(name) != name.len) return .Err(effects.invalid("invalid import policy"))
+        }
+      }
+    }
+  }
+  return .Ok(effects.value(d, p, "imports"))
+}
+
+fn base(s: str) -> str {
+  return match findByte(s, '(', 0) { .Some(i) => s[..i], .None => s }
+}
+
+fn allows(d: &JsonDoc, ceiling: JsonId, action: str) -> bool {
+  if (ceiling.isNone() || d.isNull(ceiling)) return true
+  var items = d.entries(ceiling)
+  while let .Some(item) = items.next() {
+    if let .Some(s) = d.asStr(item.val) { if (s == action || s == base(action)) return true }
+  }
+  return false
+}
+
+fn has(items: &[str], name: str) -> bool {
+  for (var i = 0usize; i < items.len; i++) if (items[i] == name) return true
+  return false
+}
+
+fn names(a: AllocRef, items: &mut Vec<str>, empty: str) -> Result<str<'static>, AllocError> {
+  if (items.isEmpty()) return .Ok(u.keep(a, empty))
+  slice.sort<str>(items.asMutSlice())
+  var out = ByteBuf.new(a)
+  for (var i = 0usize; i < items.len(); i++) {
+    if (i != 0) try out.pushStr(", ")
+    try out.pushStr(items.asSlice()[i])
+  }
+  return .Ok(u.keep(a, out.asStr()))
+}
+
+fn trace(a: AllocRef, d: &JsonDoc, id: JsonId) -> Result<str<'static>, AllocError> {
+  var out = ByteBuf.new(a)
+  var steps = d.entries(id)
+  while let .Some(step) = steps.next() {
+    if (out.len() != 0) try out.pushStr(" -> ")
+    if let .Some(s) = d.asStr(step.val) { try out.pushStr(s) }
+  }
+  return .Ok(u.keep(a, out.asStr()))
+}
+
+// Keep the last value for a repeated alias. Only fixed operation names go
+// into hover Markdown, never literal arguments from the source being built.
+struct Hint { name: str, ops: str }
+
+fn saveHover(a: AllocRef, dir: str, file: str, hints: &[Hint]) -> Result<bool, AllocError> {
+  if (file.len == 0 || hints.len == 0) return .Ok(true)
+  var source = match fs.readFile(a, file) {
+    .Ok(b) => b, .Err(_) => { return .Err(effects.invalid("cannot read permission evidence source")) },
+  }
+  var key = try ByteBuf.fromStr(a, file)
+  try key.push(0)
+  try key.pushStr(source.asStr())
+  var out = try ByteBuf.fromStr(a, "{")
+  for (var i = 0usize; i < hints.len; i++) {
+    if (i > 0) try out.push(',')
+    try out.pushStr(u.quote(a, hints[i].name))
+    try out.push(':')
+    try out.pushStr(u.quote(a, hints[i].ops))
+  }
+  try out.push('}')
+  const target = u.join(a, u.join(a, dir, "hover"), u.sha(a, key.asStr()))
+  if (u.read(a, target) != out.asStr() && !u.atomic(a, target, out.asStr())) {
+    return .Err(effects.invalid("cannot write hover report"))
+  }
+  return .Ok(true)
+}
+
+fn examine(a: AllocRef, dir: str, d: &JsonDoc, manifest: &JsonDoc, options: &Args,
+    display: bool, errors: &mut Vec<str>) -> Result<bool, AllocError> {
+  const imports = try policy(manifest)
+  var hints = Vec<Hint>.new(a)
+  var file: str = ""
+  var bindings = d.entries(effects.value(d, d.root(), "bindings"))
+  var entry = true
+  if (display) io.println(effects.COVERAGE)
+  while (true) {
+    var binding = JsonId.none()
+    if (!entry) {
+      binding = match bindings.next() { .Some(v) => v.val, .None => { break } }
+    }
+    var via = effects.field(d, binding, "via")
+    var name = effects.field(d, binding, "name")
+    var line = entry ? "" : u.json(a, d, effects.value(d, binding, "line"))
+    if (!entry) {
+      var source = effects.field(d, binding, "source")
+      if (source != file) {
+        try saveHover(a, dir, file, hints.asSlice())
+        hints.clear()
+        file = u.keep(a, source)
+      }
+    }
+    const assertion = effects.value(d, binding, "assertion")
+    const ceiling = effects.value(manifest, effects.value(manifest, imports, via), name)
+    const ops = entry ? effects.value(d, d.root(), "entry") : effects.value(d, binding, "effects")
+    var it = d.entries(ops)
+    var families = Vec<str>.new(a)
+    var operations = Vec<str>.new(a)
+    while let .Some(action) = it.next() {
+      const op = action.key
+      if (!entry && (!allows(d, assertion, op) || !allows(manifest, ceiling, op))) {
+        var msg: [_]str = {file, ":", line, ": ", via, ".", name, " exceeds host limit with ", op, " via ", try trace(a, d, action.val)}
+        try errors.push(u.cat(a, msg[..]))
+      }
+      const dynamic = match findStr(op, "(?)", 0) { .Some(_) => true, .None => false }
+      if (options.strict && (op == effects.UNKNOWN || op == effects.OPAQUE || dynamic)) {
+        try errors.push(append(a, "strict mode rejects ", op))
+      }
+      if (!entry && !has(families.asSlice(), base(op))) try families.push(u.keep(a, base(op)))
+      if (display) try operations.push(u.keep(a, op))
+    }
+    const none = "no host operations found"
+    if (!entry) {
+      var alias = effects.field(d, binding, "alias")
+      var label = try names(a, &mut families, none)
+      var idx = 0usize
+      while (idx < hints.len() && hints.at(idx).name != alias) idx++
+      if (idx == hints.len()) try hints.push({u.keep(a, alias), label})
+      else hints.asMutSlice()[idx].ops = label
+    }
+    if (display) {
+      if (entry) io.print("entry ")
+      else {
+        var label: [_]str = {via, ".", name, " (line ", line, ") "}
+        io.print(u.cat(a, label[..]))
+      }
+      io.println(try names(a, &mut operations, none))
+      if (options.why) {
+        var traces = d.entries(ops)
+        while let .Some(action) = traces.next() {
+          io.print("  ")
+          io.println(try trace(a, d, action.val))
+        }
+      }
+    }
+    entry = false
+  }
+  try saveHover(a, dir, file, hints.asSlice())
+  return .Ok(true)
+}
+
+fn findings(a: AllocRef, doc: &JsonDoc) -> Result<HashSet<str>, AllocError> {
+  var found = HashSet<str>.new(a)
+  var entry = doc.entries(effects.value(doc, doc.root(), "entry"))
+  while let .Some(e) = entry.next() { _ = try found.insert(append(a, "entry ", e.key)) }
+  var items = doc.entries(effects.value(doc, doc.root(), "bindings"))
+  while let .Some(b) = items.next() {
+    var ops = doc.entries(effects.value(doc, b.val, "effects"))
+    while let .Some(op) = ops.next() {
+      var parts: [_]str = { effects.field(doc, b.val, "module"), " ", effects.field(doc, b.val, "via"),
+        ".", effects.field(doc, b.val, "name"), " ", op.key }
+      _ = try found.insert(u.cat(a, parts[..]))
+    }
+  }
+  return .Ok(found)
+}
+
+fn difference(a: AllocRef, left: &HashSet<str>, right: &HashSet<str>, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  var changes = Vec<str>.new(a)
+  for (var i = 0usize; i < left.cap(); i++) {
+    if let .Some(s) = left.slot(i) { if (!right.contains(s)) try changes.push(*s) }
+  }
+  slice.sort<str>(changes.asMutSlice())
+  return effects.strings(a, changes.asSlice(), out)
+}
+
+fn report(a: AllocRef, home: str, manifestFile: str, raw: str, options: &Args, target: str,
+    check: bool) -> Result<i32, AllocError> {
+  const config = manifestFile.len > 0 ? u.tomlJson(a, manifestFile) : "{}"
+  if (config.len == 0) return .Ok(fail("invalid package manifest"))
+  var manifest = try object(a, config)
+  const dir = u.join(a, home, "reports")
+  const stamp = u.sha(a, append(a, "silk-permissions-v1:", u.sha(a, raw)))
+  var data = try summary(a, dir, raw, stamp)
+  if (data.kind(effects.value(&data, data.root(), "bindings")) != .Array ||
+      data.kind(effects.value(&data, data.root(), "entry")) != .Object) return .Ok(fail("invalid cached report"))
+  var errors = Vec<str>.new(a)
+  try examine(a, dir, &data, &manifest, options, !check && !options.json, &mut errors)
+  slice.sort<str>(errors.asMutSlice())
+  var count = 0usize
+  for (var i = 0usize; i < errors.len(); i++) {
+    const s = errors.asSlice()[i]
+    if (i != 0 && s == errors.asSlice()[i-1]) continue
+    errors.asMutSlice()[count++] = s
+    if (check) io.println(s)
+    else if (!options.json) io.eprintln(s)
+  }
+  if (check) return .Ok(count == 0 ? 0 : 1)
+
+  var changes = ByteBuf.new(a)
+  if (options.diff.len > 0) {
+    var old = try object(a, u.read(a, options.diff))
+    var past = try findings(a, &old)
+    var now = try findings(a, &data)
+    try changes.pushStr("{\"added\":")
+    try difference(a, &now, &past, &mut changes)
+    try changes.pushStr(",\"removed\":")
+    try difference(a, &past, &now, &mut changes)
+    try changes.push('}')
+    if (!options.json) io.println(changes.asStr())
+  }
+  if (options.json) {
+    var out = ByteBuf.new(a)
+    try effects.stringify(&data, data.root(), &mut out)
+    out.truncate(out.len()-1)
+    try out.pushStr(",\"errors\":")
+    try effects.strings(a, errors.asSlice()[..count], &mut out)
+    try out.pushStr(",\"evidence\":")
+    try out.pushStr(u.quote(a, stamp))
+    try out.pushStr(",\"target\":")
+    var selected = target
+    if (selected.len == 0 && options.request.len == 0) {
+      selected = effects.field(&manifest, effects.value(&manifest, manifest.root(), "package"), "name")
+    }
+    try out.pushStr(selected.len == 0 ? "null" : u.quote(a, selected))
+    if (changes.len() != 0) {
+      try out.pushStr(",\"changes\":")
+      try out.pushStr(changes.asStr())
+    }
+    try out.push('}')
+    io.println(out.asStr())
+  }
+  return .Ok(count == 0 ? 0 : 1)
+}
+
+fn execute(a: AllocRef, exe: str, home: str, args: &[str]) -> Result<i32, AllocError> {
+  var options = match cli.parse<Args>(SPEC, args) {
+    .Ok(opts) => opts,
+    .Err(err) => {
+      if let .HelpRequested = err {
+        io.print(cli.helpText(SPEC))
+        return .Ok(0)
+      }
+      io.eprint("silk permissions: ")
+      match err {
+        .UnknownFlag(s) => { io.eprint("unknown option ")
+          io.eprintln(s) },
+        .MissingValue(s) => { io.eprint("missing value for ")
+          io.eprintln(s) },
+        .UnexpectedPositional(s) => { io.eprint("unexpected argument ")
+          io.eprintln(s) },
+        _ => { io.eprintln("invalid arguments") },
+      }
+      return .Ok(2)
+    },
+  }
+  if (options.list || options.revoke.len != 0) return grants(a, home, options.revoke)
+  var cwd = match fs.cwd(a) {
+    .Ok(path) => path, .Err(_) => { return .Ok(fail("cannot determine working directory")) },
+  }
+  var root = cwd.asStr()
+  var target = options.target
+  var cmd = Command.new(a, exe)
+  if (options.request.len != 0) {
+    if (options.entry.len != 0) return .Ok(fail("choose an entry or a request"))
+    var request = u.read(a, options.request)
+    root = u.field(a, request, "projectRoot")
+    if (root.len == 0) return .Ok(fail("invalid build request"))
+    if (target.len == 0) target = u.field(a, request, "defaultTarget")
+    cmd.arg("compile")
+    cmd.arg("--permission-facts")
+    cmd.arg(options.request)
+  } else if (options.entry.len != 0) {
+    if (options.locked || options.offline || options.target.len > 0) {
+      return .Ok(fail("use project mode for lock and target options"))
+    }
+    const file = u.join(a, root, options.entry)
+    cmd.arg("--dump=permissions")
+    cmd.arg("--root")
+    cmd.arg(path.parent(file))
+    cmd.arg(file)
+  } else {
+    cmd.arg("build")
+    cmd.arg("--permission-facts")
+  }
+  if (options.target.len != 0) {
+    cmd.arg("--target")
+    cmd.arg(options.target)
+  }
+  if (options.request.len == 0) {
+    if (options.offline) cmd.arg("--offline")
+    if (options.locked) cmd.arg("--locked")
+  }
+  cmd.stdoutMode(.Null)
+  cmd.stderrMode(.Pipe)
+  var child = match cmd.spawn() {
+    .Ok(v) => v,
+    .Err(_) => { return .Ok(fail("cannot collect compiler evidence")) },
+  }
+  var reader = io.FdReader.new(child.stderrFd)
+  var buf = ByteBuf.new(a)
+  if let .Err(_) = io.readAllReader(&mut reader, &mut buf) {
+    return .Ok(fail("cannot read compiler evidence"))
+  }
+  var result = match child.wait() {
+    .Ok(v) => v,
+    .Err(_) => { return .Ok(fail("cannot wait for compiler evidence")) },
+  }
+  const stderr = buf.asStr()
+  const start = "\n--- silk permissions ---\n"
+  const stop = "--- end permissions ---\n"
+  var begin = match findStr(stderr, start, 0) { .Some(n) => n, .None => stderr.len }
+  io.eprint(stderr[..begin])
+  if (result.code != 0) return .Ok(result.code)
+  if (begin == stderr.len) return .Ok(1)
+  begin += start.len
+  const end = match findStr(stderr, stop, begin) {
+    .Some(n) => n,
+    .None => { return .Ok(fail("incomplete permission evidence")) },
+  }
+  if (trimAscii(stderr[end+stop.len..]).len != 0) return .Ok(fail("incomplete permission evidence"))
+  return report(a, home, u.join(a, root, "silk.toml"), stderr[begin..end], &options, target, false)
+}
+
+pub fn run(a: AllocRef, exe: str, home: str, command: str, args: &[str]) -> i32 {
+  var options: Args = {}
+  if (command == "check" && args.len != 2) return fail("expected manifest and permission evidence paths")
+  var result = command == "check" ?
+    report(a, home, args[0], u.read(a, args[1]), &options, "", true) :
+    execute(a, exe, home, args)
+  return match result {
+    .Ok(code) => code,
+    .Err(e) => {
+      if (e == .InvalidLayout) return 2
+      return fail("permission analysis ran out of memory")
+    },
+  }
+}

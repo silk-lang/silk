@@ -1,6 +1,7 @@
 // Tests of the server loops over real sockets.
 import std.collections { ByteBuf, Vec }
-import std.http.head { HttpError }
+import std.http.head { Head, HttpError }
+import std.http.stream { State, Upload, Accepted, Producer, Wait, Progress }
 import std.http.http2 { Event, Kind, Limits, Session }
 import std.http.http2 as h2
 import std.http.serve_crew { Crew, Place, STUCK_MS }
@@ -25,12 +26,55 @@ const filler: [2000000]u8 = {}
 owned struct Site { server: Server, stop: *const Stop, workers: usize }
 unsafe impl Send for Site {}
 
+fn countBytes(state: &mut State, piece: &[u8], last: bool) -> Result<bool, HttpError> {
+  state.index += @cast<u64>(piece.len)
+  return .Ok(true)
+}
+
+fn pauseInput(state: &mut State, piece: &[u8], last: bool, wait: &mut Wait) -> Result<Accepted, HttpError> {
+  if (state.data.isEmpty()) {
+    if let .Err(_) = state.data.pushStr("once") { return .Err(.OutOfMemory) }
+    var permit = try wait.park()
+    _ = permit.wake()
+    return .Ok({ piece.len / 2, true })
+  }
+  return .Ok({ piece.len, false })
+}
+
+fn streamInput(h: &Request, a: AllocRef) -> Result<Option<Upload>, u16> {
+  if (h.target() == "/stream") {
+    var u = Upload.new(a, countBytes)
+    u.pauseWith(pauseInput)
+    return .Ok(.Some(u))
+  }
+  return .Ok(.None)
+}
+
+fn emitCount(state: &mut State, output: &mut ByteBuf, wait: &mut Wait) -> Result<Progress, HttpError> {
+  if (state.count != 0) return .Ok(.End)
+  if (state.data.isEmpty()) {
+    var permit = try wait.park()
+    _ = permit.wake()
+    if let .Err(_) = state.data.pushStr("ready") { return .Err(.OutOfMemory) }
+    return .Ok(.Pending)
+  }
+  if let .Err(_) = output.pushU64(state.index) { return .Err(.OutOfMemory) }
+  return .Ok(.Piece)
+}
+
 struct Pages { served: usize }
 unsafe impl Send for Pages {}
 impl Handler for Pages {
   fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
     self.served++
     var fields: [1]Header = { { "X-Method", request.method() } }
+    if let .Some(input) = request.upload() {
+      if (request.body().len != 0) return .Err(.InvalidFraming)
+      var sys = SystemAllocator.new()
+      var producer = Producer.asynchronous(sys.allocRef(), .Ndjson, emitCount)
+      producer.state.index = input.index
+      return response.stream({}, producer)
+    }
     if (text.eq(request.target(), "/big")) return response.send(200, "OK", fields[..], filler[..])
     if (text.eq(request.target(), "/none")) return .Ok(false)
     if (text.eq(request.target(), "/doze")) sleepMs(150)
@@ -110,6 +154,48 @@ test "A server loop answers pipelined requests in order however they are cut" {
     var reply = drainPeer(&mut peer)
     expectStrEq(reply.asStr(), expected.asStr(), "replies")
   }
+  stop.request()
+  expectTrue(expectOk(worker.join()))
+}
+
+test "Streaming decodes fragmented uploads and finishes a chunked response before the next request" {
+  var stop = Stop.new()
+  var options = Options.defaults()
+  options.date = false
+  options.consume = .Some(streamInput)
+  var sys = SystemAllocator.new()
+  var server = expectOk(Server.bind(sys.syncAllocRef(), Endpoint.loopback(0), 1, options))
+  var port = expectOk(server.localAddress()).port
+  var site: Site = { server, &stop, 1 }
+  var worker = expectOk(spawnWith<Site, bool>(sys.syncAllocRef(), site, serveSite))
+  var frames: [2]str = {
+    "Content-Length: 5\r\n\r\nabcde",
+    "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n",
+  }
+  for (var i = 0usize; i < frames[..].len; i++) {
+    var peer = connect(port)
+    _ = expectOk(peer.writeAll("POST /stream HTTP/1.1\r\nHost: x\r\n"))
+    for (var j = 0usize; j < frames[i].len; j++) _ = expectOk(peer.writeAll(frames[i][j..j + 1]))
+    _ = expectOk(peer.writeAll("GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+    var reply = drainPeer(&mut peer)
+    expectStrEq(reply.asStr(), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-ndjson\r\n\r\n2\r\n5\n\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nX-Method: GET\r\nContent-Length: 3\r\nConnection: close\r\n\r\n/a=", "stream")
+  }
+  var peer = expectOk(Session<TcpStream>.new(testAlloc(), h2.Role.Client, Limits.defaults(), connect(port)))
+  var fields: [4]h2.Field = {
+    { ":method", "POST", false }, { ":scheme", "http", false }, { ":authority", "x", false }, { ":path", "/stream", false }
+  }
+  var id = expectOk(peer.open(fields[..], false))
+  expectEqual(expectOk(peer.sendData(id, "123", false)), 3usize)
+  expectEqual(expectOk(peer.sendData(id, "4567", true)), 4usize)
+  var body = ByteBuf.new(testAlloc())
+  while (true) {
+    var event = expectOk(peer.receive())
+    if (event.stream != id) continue
+    if (event.kind == Kind.Data) _ = expectOk(body.pushBytes(event.data.asBytes()))
+    if (event.endStream) break
+  }
+  expectStrEq(body.asStr(), "7\n", "HTTP/2 streams do not carry chunk framing")
+  _ = peer.transport().shutdownWrite()
   stop.request()
   expectTrue(expectOk(worker.join()))
 }
@@ -1093,6 +1179,7 @@ test "Messages for a socket that falls behind arrive whole and in order" {
   var stop = Stop.new()
   var options = Options.defaults()
   options.maxMessage = ~0usize
+  options.extendedConnect = true
   var sys = SystemAllocator.new()
   var server = expectOk(Server.bind(sys.syncAllocRef(), Endpoint.loopback(0), 1, options))
   var port = expectOk(server.localAddress()).port
@@ -1121,6 +1208,32 @@ test "Messages for a socket that falls behind arrive whole and in order" {
     expectEqual(message.len, size)
     expectTrue(message[0] == @cast<u8>(i) && message[message.len - 1] == @cast<u8>(i))
   }
+  // An extended CONNECT shares the room and normal sendTo ordering.
+  var h = expectOk(Session<TcpStream>.new(testAlloc(), .Client, Limits.defaults(), connect(port)))
+  var fields: [6]h2.Field = {
+    { ":method", "CONNECT", false }, { ":scheme", "http", false }, { ":authority", "x", false },
+    { ":path", "/", false }, { ":protocol", "websocket", false }, { "sec-websocket-version", "13", false }
+  }
+  _ = expectErr(h.open(fields[..], false))
+  while (!h.peerSettings()) _ = expectOk(h.receive())
+  expectTrue(h.peerConnect())
+  _ = expectErr(h.open(fields[..4], false))
+  var id = expectOk(h.open(fields[..], false))
+  while (true) {
+    var event = expectOk(h.receive())
+    if (event.stream != id) continue
+    expectEqual(event.status(), 200u16)
+    break
+  }
+  _ = expectOk(ws.writeFrame(&mut second, Role.Client, .Text, "hi"))
+  while (true) {
+    var event = expectOk(h.receive())
+    if (event.kind != Kind.Data) continue
+    expectStrEq(event.data.asStr(), "\x81\x02hi", "unmasked frame in DATA")
+    break
+  }
+  _ = expectOk(h.reset(id, 8))
+  _ = expectOk(h.flush())
   // Without a limit on messages, a length is still checked.
   _ = expectOk(second.writeAll("\x82\xff\x80\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00"))
   var back = Receiver.new(Role.Client, room[..])
@@ -1129,5 +1242,5 @@ test "Messages for a socket that falls behind arrive whole and in order" {
   second.close()
   first.close()
   stop.request()
-  expectEqual(expectOk(worker.join()), 2usize)
+  expectEqual(expectOk(worker.join()), 3usize)
 }

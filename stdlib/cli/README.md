@@ -92,3 +92,16 @@ Use `std.cli.progress.Progress.new(a, style, label, unit, total, nowNs)`. Pass a
 - `Style.new(Display.Plain)` writes one line on finish. `Display.Off` suppresses all output. The caller owns the writer.
 - `reach(writer, value, nowNs)` sets the counter. `advance(writer, delta, nowNs)` adds with saturation. `Unit.Bytes` displays binary sizes, throughput and an estimated time remaining when possible.
 - `finish(writer, summary, nowNs)` closes the step and writes its final line. `abandon(writer)` clears a visible live line. A successful return of false means no write was needed. Drop performs no I/O.
+
+### Wrappers and forwarded arguments
+
+Use `cli.parsePrefix<T>(spec, args, &mut consumed)` for a wrapper with a
+fixed positional list. It stops after the last positional. Pass the remaining
+`args[consumed..]` to the wrapped command. This keeps its help and permission
+flags local to that command. For instance, `silk x SOURCE TASK --help` requests
+the task's help. `silk x --help` requests the launcher's help.
+
+For a parser built with `cli.table`, use `std.cli.help` inside a static block.
+`usage` accepts command forms, `section` formats topics, and `options` checks
+documented spellings against the parser's name table. `finish` returns the
+compiled help text. See `compiler/src/driver/compiler_help.silk` for examples.

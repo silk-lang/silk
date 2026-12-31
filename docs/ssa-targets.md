@@ -50,9 +50,11 @@ remain local to x86-64.
 `lang/simd.silk` numbers the operations of `std.simd.Vector`, defines their
 results and rejects arrays that they do not take. `lang/lower_ssa/simd.silk`
 composes each one for the target. The Direct backends with vector registers get
-halves of 16 bytes and the named operations above. LLVM and wasm without SIMD
-get ordinary vector instructions, in the forms that LLVM recognizes. A new
-operation needs a number in both `lang/simd.silk` and `std.simd.vector`, a
+parts of 16 bytes and the named operations above. On x86-64,
+`backend/ssa_wide_vectors.silk` joins the parts to 32 bytes in functions with
+AVX2 and to 64 in those for `arch=x86-64-v4`. LLVM and wasm without SIMD get
+ordinary vector instructions, in the forms that LLVM recognizes. A new operation
+needs a number in both `lang/simd.silk` and `std.simd.vector`, a
 scalar model in `stdlib/simd/lane_model.silk`, and nothing in the emitters if
 existing instructions can express it.
 

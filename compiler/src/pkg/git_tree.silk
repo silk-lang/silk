@@ -1,0 +1,270 @@
+// Materialize a verified Git commit without invoking Git or a checkout
+// mechanism. Only regular blobs and directories can enter this private tree.
+import pkg.util as u
+import pkg.git_http
+import lang.versions
+import std.semver { Version }
+import std.collections { ByteBuf, Vec }
+import std.fs
+import std.fs.basic { writeAndClose }
+import std.os.fs as os
+import std.git.local { Repository }
+import std.git.refs { ObjectId }
+import std.git.smart_http { Service }
+import std.git.remote
+import std.git.objects as objects { Object, Mode }
+import std.git.pack as pack { Pack, Limits }
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.text
+import std.io
+
+const MAX_BYTES: usize = 256 * 1024 * 1024
+const MAX_FILES: usize = 50000
+const MAX_ENTRIES: usize = 2 * MAX_FILES
+const MAX_METADATA: usize = 8 * 1024 * 1024
+
+fn local(a: AllocRef, origin: str) -> Result<Repository, bool> {
+  var path = text.startsWith(origin, "file:///") ? origin[7..] : origin
+  if let .Ok(repo) = Repository.open(a, path) { return .Ok(repo) }
+  if let .Ok(repo) = Repository.openGitDir(a, path) { return .Ok(repo) }
+  return .Err(false)
+}
+
+// Keep the three sparse buffers distinct. Only the reconstructed data in
+// output survives a read. The queue therefore copies object IDs and paths.
+owned struct Scratch {
+  output: ByteBuf, temporary: ByteBuf, delta: ByteBuf,
+}
+
+fn scratch(a: AllocRef) -> Result<Scratch, bool> {
+  var output = match ByteBuf.zeroed(a, MAX_BYTES + 64) { .Ok(x) => x, .Err(_) => { return .Err(false) } }
+  var tmp = match ByteBuf.zeroed(a, MAX_BYTES) { .Ok(x) => x, .Err(_) => { return .Err(false) } }
+  var delta = match ByteBuf.zeroed(a, MAX_BYTES) { .Ok(x) => x, .Err(_) => { return .Err(false) } }
+  return .Ok({ output, tmp, delta })
+}
+
+struct Reader<'a, 'b> {
+  repo: Option<&'a Repository>,
+  pack: Option<&'a Pack<'b>>,
+}
+
+fn read<'a>(a: AllocRef, src: &Reader, id: &ObjectId, buf: &'a mut Scratch) -> Result<Object<'a>, bool> {
+  if let .Some(p) = src.pack {
+    match p.read(id, buf.output.asMutBytes(), buf.temporary.asMutBytes(), buf.delta.asMutBytes()) {
+      .Ok(o) => { return .Ok(o) },
+      .Err(e) => { if (e != .NotFound) return .Err(false) },
+    }
+  }
+  if let .Some(repo) = src.repo {
+    if let .Ok(o) = pack.read(a, repo, id, Limits.defaults(), buf.output.asMutBytes(), buf.temporary.asMutBytes(), buf.delta.asMutBytes()) { return .Ok(o) }
+  }
+  return .Err(false)
+}
+
+// Most local clones have one pack plus recent loose objects. Verify the
+// largest pack once, then fall back to ordinary lookups for newer objects.
+// Its bytes stay alive for every object read in unpack().
+fn primary<'a>(a: AllocRef, repo: &Repository, width: usize, data: &'a mut ByteBuf) -> Option<Pack<'a>> {
+  var dir = u.join(a, repo.commonDir(), "objects/pack")
+  var names = match fs.listDir(a, dir) { .Ok(v) => v, .Err(_) => { return .None } }
+  var size: u64 = 0
+  var file: str<'static> = ""
+  for (var i: usize = 0; i < names.len(); i++) {
+    var name = names.asSlice()[i].asStr()
+    if (name.len != 2 * width + 10 || !text.startsWith(name, "pack-") || !text.endsWith(name, ".pack")) continue
+    var path = u.join(a, dir, name)
+    var info = match fs.lstat(a, path) { .Ok(v) => v, .Err(_) => { continue } }
+    if (!info.isFile || info.isSymlink || info.size <= size || info.size > MAX_BYTES) continue
+    size = info.size
+    file = path
+  }
+  if (file == "") return .None
+  var parts: [2]str = { file[..file.len - 4], "idx" }
+  var index = u.cat(a, parts[..])
+  var info = match fs.lstat(a, index) { .Ok(v) => v, .Err(_) => { return .None } }
+  if (!info.isFile || info.isSymlink || info.size > MAX_BYTES) return .None
+  var idx = match fs.readFile(a, index) { .Ok(v) => v, .Err(_) => { return .None } }
+  *data = match fs.readFile(a, file) { .Ok(v) => v, .Err(_) => { return .None } }
+  return match Pack.open(a, data.asStr(), idx.asStr(), width == 20 ? .Sha1 : .Sha256, Limits.defaults()) {
+    .Ok(p) => .Some(p), .Err(_) => .None,
+  }
+}
+
+fn blob(a: AllocRef, file: str, bytes: &[u8], exec: bool) -> bool {
+  var name = match ByteBuf.fromStr(a, file) { .Ok(n) => n, .Err(_) => { return false } }
+  var z = match name.asCStr() { .Ok(n) => n, .Err(_) => { return false } }
+  var fd = unsafe {
+    os.open(z, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, exec ? 0o500 : 0o400)
+  }
+  if (fd < 0) return false
+  var parts: [1]str = { bytes }
+  return match writeAndClose(fd, parts[..]) { .Ok(v) => v, .Err(_) => false }
+}
+
+struct Pending { path: str, id: ObjectId, mode: Mode, depth: usize }
+
+fn unpack(a: AllocRef, tmp: AllocRef, src: &Reader, rev: &ObjectId, dest: str, buf: &mut Scratch) -> bool {
+  var pending = Vec<Pending>.new(tmp)
+  {
+    var obj = match read(tmp, src, rev, buf) { .Ok(x) => x, .Err(_) => { return false } }
+    var c = match objects.commit(obj) { .Ok(x) => x, .Err(_) => { return false } }
+    if let .Err(_) = pending.push({ u.keep(a, dest), c.tree, .Directory, 0 }) { return false }
+  }
+  var entries: usize = 0
+  var files: usize = 0
+  var bytes: usize = 0
+  var metadata: usize = 0
+  while let .Some(item) = pending.pop() {
+    var obj = match read(tmp, src, &item.id, buf) { .Ok(x) => x, .Err(_) => { return false } }
+    if (item.mode != .Directory) {
+      if (obj.kind != .Blob || files >= MAX_FILES || obj.data.len > MAX_BYTES - bytes) return false
+      bytes += obj.data.len
+      files++
+      if (!blob(tmp, item.path, obj.data, item.mode == .Executable)) return false
+      continue
+    }
+    if (item.depth > 128 || obj.data.len > MAX_METADATA - metadata || obj.kind != .Tree || fs.exists(tmp, item.path)) return false
+    metadata += obj.data.len
+    if let .Err(_) = fs.mkdirAll(tmp, item.path) { return false }
+    var pos: usize = 0
+    while (true) {
+      var row = match objects.nextTree(obj, &mut pos) { .Ok(x) => x, .Err(_) => { return false } }
+      var e = match row { .Some(x) => x, .None => { break } }
+      if (entries >= MAX_ENTRIES || !u.relative(e.name, false) || hasSlash(e.name) ||
+        text.eqIgnoreAsciiCase(e.name, ".git")) return false
+      if (e.mode != .Directory && e.mode != .File && e.mode != .Executable) {
+        io.eprintln("silk: links and submodules are unsupported")
+        return false
+      }
+      entries++
+      var name = u.join(a, item.path, e.name)
+      if (name.len > 4095 || name.len <= item.path.len) return false
+      if let .Err(_) = pending.push({ name, e.object, e.mode, item.depth + 1 }) { return false }
+    }
+  }
+  return true
+}
+
+pub fn populate(a: AllocRef, origin: str, rev: str, dest: str) -> bool {
+  var id = match ObjectId.parse(rev) { .Ok(v) => v, .Err(_) => { return false } }
+  if (id.isZero()) return false
+  var sys = SystemAllocator.new()
+  var tmp = sys.allocRef()
+  var buf = match scratch(tmp) { .Ok(v) => v, .Err(_) => { return false } }
+  if (!text.startsWith(origin, "https://")) {
+    var repo = match local(tmp, origin) { .Ok(r) => r, .Err(_) => { return false } }
+    var data = ByteBuf.new(tmp)
+    if let .Some(p) = primary(tmp, &repo, id.asBytes().len, &mut data) {
+      var src: Reader = { .repo = .Some(&repo), .pack = .Some(&p) }
+      return unpack(a, tmp, &src, &id, dest, &mut buf)
+    }
+    var src: Reader = { .repo = .Some(&repo), .pack = .None }
+    return unpack(a, tmp, &src, &id, dest, &mut buf)
+  }
+  var client = git_http.client(tmp, MAX_BYTES + 16777216)
+  var service = match Service.new(tmp, origin) { .Ok(v) => v, .Err(_) => { return false } }
+  var caps = match service.discover(&mut client) { .Ok(v) => v, .Err(_) => { return false } }
+  var wants: [1]ObjectId = { id }
+  var have: [1]ObjectId = {}
+  var response = match service.fetchPack(&mut client, caps, wants[..], have[..0], 1, MAX_BYTES) {
+    .Ok(v) => v, .Err(_) => { return false }
+  }
+  var p = match response.open(tmp, Limits.defaults(), buf.output.asMutBytes(), buf.temporary.asMutBytes(), buf.delta.asMutBytes()) {
+    .Ok(v) => v, .Err(_) => { return false }
+  }
+  var src: Reader = { .repo = .None, .pack = .Some(&p) }
+  return unpack(a, tmp, &src, &id, dest, &mut buf)
+}
+
+pub struct Choice { pub version: str, pub rev: str }
+struct Best { chosen: Choice, ambiguous: bool, total: usize }
+
+fn offer(a: AllocRef, best: &mut Best, spec: str, prefix: str, ref: str, id: &ObjectId, rejected: &[str]) -> bool {
+  if (!text.startsWith(ref, prefix)) return true
+  var v = ref[prefix.len..]
+  if (v.len == 0 || v.len > 192 || !versions.matches(spec, v)) return true
+  for (var i: usize = 0; i < rejected.len; i++) if (v == rejected[i]) return true
+  best.total += v.len
+  if (best.total >= 100000) return false
+  if (best.chosen.version.len > 0) {
+    var old = match Version.parse(best.chosen.version) { .Ok(x) => x, .Err(_) => { return false } }
+    var next = match Version.parse(v) { .Ok(x) => x, .Err(_) => { return false } }
+    match next.comparePrecedence(&old) {
+      .Less => { return true },
+      .Equal => {
+        if (best.chosen.version != v) best.ambiguous = true
+        return true
+      },
+      .Greater => {},
+    }
+  }
+  var hex: [64]u8 = {}
+  var n = match id.formatInto(hex[..]) { .Ok(x) => x, .Err(_) => { return false } }
+  best.chosen = { u.keep(a, v), u.keep(a, hex[..n]) }
+  best.ambiguous = false
+  return true
+}
+
+// .Err(true) is a valid search with no matching release. Only that case
+// may cause the version solver to backtrack.
+pub fn tags(a: AllocRef, origin: str, subdir: str, spec: str, rejected: &[str]) -> Result<Choice, bool> {
+  var prefix = "refs/tags/v"
+  if (subdir != ".") {
+    var parts: [3]str = { "refs/tags/", subdir, "/v" }
+    prefix = u.cat(a, parts[..])
+  }
+  var best: Best = {}
+  var sys = SystemAllocator.new()
+  var tmp = sys.allocRef()
+  if (text.startsWith(origin, "https://")) {
+    var client = git_http.client(tmp, MAX_METADATA)
+    var service = match Service.new(tmp, origin) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+    var caps = match service.discover(&mut client) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+    var prefixes: [1]str = { prefix }
+    var list = match service.lsRefs(&mut client, caps, prefixes[..]) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+    var pos: usize = 0
+    while (true) {
+      var row = match remote.nextRef(list.body(), caps, &mut pos) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+      var e = match row { .Some(v) => v, .None => { break } }
+      var id = match e.peeled { .Some(v) => v, .None => match e.object { .Some(v) => v, .None => { continue } } }
+      if (!offer(a, &mut best, spec, prefix, e.name, &id, rejected)) return .Err(false)
+    }
+  } else {
+    var repo = try local(tmp, origin)
+    var refs = match repo.readRefs() { .Ok(r) => r, .Err(_) => { return .Err(false) } }
+    var entries = refs.entries()
+    for (var i: usize = 0; i < entries.len; i++) {
+      var e = &entries[i]
+      if (!text.startsWith(e.name(), prefix)) continue
+      var id = match e.object { .Some(v) => v, .None => { continue } }
+      if (!offer(a, &mut best, spec, prefix, e.name(), &id, rejected)) return .Err(false)
+    }
+    // Only the chosen tag needs peeling. Avoid opening every release
+    // object while enumerating potentially thousands of refs.
+    if (!best.ambiguous && best.chosen.rev != "") {
+      var id = match ObjectId.parse(best.chosen.rev) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+      var buf = try scratch(tmp)
+      var src: Reader = { .repo = .Some(&repo), .pack = .None }
+      for (var j: usize = 0; j < 128; j++) {
+        var obj = try read(tmp, &src, &id, &mut buf)
+        if (obj.kind == .Commit) {
+          var hex: [64]u8 = {}
+          var n = match id.formatInto(hex[..]) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+          best.chosen.rev = u.keep(a, hex[..n])
+          return .Ok(best.chosen)
+        }
+        var tag = match objects.tag(obj) { .Ok(v) => v, .Err(_) => { return .Err(false) } }
+        id = tag.target
+      }
+      return .Err(false)
+    }
+  }
+  if (best.ambiguous) {
+    io.eprintln("silk: ambiguous version, specify an immutable commit")
+    return .Err(false)
+  }
+  if (best.chosen.rev.len == 0) return .Err(true)
+  return .Ok(best.chosen)
+}
+fn hasSlash(s: str) -> bool { return match text.findByte(s, '/', 0) { .Some(_) => true, .None => false } }
