@@ -1556,6 +1556,34 @@ The [gap program](../tools/verify/gaps/proof_folded_instance.silk) checks
 the report. The unit test lowers a file as a build does and cannot see
 this.
 
+### Enums whose numbers have gaps
+
+The facts about a parameter gave the tag of an enum only if its variants
+count up from zero. For `enum G : u8 { A = 5, B(u32) = 9 }` nothing was
+known, so a function that tests all variants and then returns something
+else `failed`, with a tag that no value has. What a payload holds, such
+as a `bool`, was unknown as well.
+
+The description now has the exact [list of tags](proof-certificates.md#checking-the-facts-attached-to-a-type),
+for tags of up to 128 bits, also negative ones. `match` notes the same
+list about a tag in memory. `Type.isVariant` did not note any, also for
+an enum without gaps, so a chain of such tests on an element of a slice
+`failed` in the same way. A clause that uses it on a parameter made the
+compiler panic, which is fixed too.
+
+A list with a wrong tag would make false proofs. In a compiler that
+writes a wrong list on request, a missing, added or changed tag, another
+number of bytes, a list left out, exchanged payloads and two variants
+with one number were all refused. With the comparison switched off, most
+of them proved a false claim.
+
+A test with 24 enums in 14 places asked for each variant whether it can
+come. No impossible claim was proved, and every complete chain of tests
+was. An enum with two equal numbers stays opaque, and a chain of tests on
+it can still fail for a value it cannot have. A plain enum may hold any
+value of its integer type, as documented. The members of a union stay
+`unknown`.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside

@@ -179,9 +179,9 @@ order, including within a block. Two exceptions matter.
   pass the marker. This includes each side of a split conjunction.
   The guard must use a load at offset zero from the address recorded
   for `result`, with the expected width and extension. For a tagged
-  enum numbered consecutively from zero the range marker for that load
-  must give the exact number of variants. For plain enums and other
-  numberings no such range is justified.
+  enum a marker on that load can list the values of the tag, and then
+  they must be exactly those of the declaration. For a plain enum no
+  such list is justified.
 
   For a tuple pattern each named field must match the typed
   binding at that position, counting every omitted field marked
@@ -263,7 +263,7 @@ and the absence of indirect writes to a home.
 
 A proof takes for granted that an incoming value is one of its declared
 type. The name of its marker lists these facts, such as the range of an
-integer, the number of variants of an enum, the size of what a reference
+integer, the tags of the variants of an enum, the size of what a reference
 leads to and whether it is exclusive. A wrong entry would be an unfounded
 assumption. [`types.silk`](../compiler/src/lang/verify/types.silk) reads
 the list with the parser that the executor uses and walks the declared
@@ -277,6 +277,18 @@ An `old` value must carry no facts. The list for `result` in the body of
 a function decides whether a caller has to follow a callback that it
 returns. This is compared with the return type, and must be there if the
 type can hold an address. So is what a method notes about its `self`.
+
+The tags of an enum with payloads are a list of numbers and ranges, such
+as `t3/2=9.300.65533` for 9, 300 and -3 in two bytes. Without a list they
+count up from zero. The check takes the tags from the declaration, cuts
+them to the size of the tag and asks that the list has each of them once
+and no other. The entries of a payload must name the tag of their own
+variant. If two variants have the same number, no list is accepted and
+the value has to be opaque, since the tag does not say then what it
+holds. In a function, a `match` or `Type.isVariant` notes the same list
+about the tag it reads. It must be that of an enum which the function
+matches on or tests. The check does not see which of these reads it
+belongs to.
 
 The check shares the type table, the layout routines and the record flags
 for slices, closures and interfaces with the lowering. The markers that
