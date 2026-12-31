@@ -287,7 +287,7 @@ installed arguments with the supplied values. This excludes addresses
 replaced by a private copy of a by-value parameter. These comparisons
 share the branch checks and are part of `--check-solver`.
 
-A contract's direct call of its own function has an additional check.
+A contract's call of its own function or method has an additional check.
 The argument counts must agree after excluding any hidden result
 address. Each incoming integer register must match the corresponding
 outgoing register. Three details affect this comparison.
@@ -312,10 +312,23 @@ outgoing register. Three details affect this comparison.
   high bytes cleared. A shorter copy into a larger object does not
   justify ignoring high bits.
 
+For an interface contract the checker keeps the original object in the
+contract frame before pairing it with its table. A call through the
+interface must pass that object at the first position after any hidden
+result address. For a proof of the method, the object can be the fresh
+address of that exact input. When using a contract, the object must
+equal the caller's argument. The contract receives the pair in one
+argument or in two. The implementation takes no table, so a separate
+table word is skipped. An ambient default also omits the object.
+After these adjustments the counts must agree, and the ordinary
+integer register checks apply to the remaining arguments. The checker
+relies on the classification of the pair and selection of the method.
+It does not independently reconstruct the method table from source.
+
 These checks still rely on the argument classifications, object sizes
 and the model of exclusive references. They do not establish source
-argument correspondence for indirect calls, memory passed by value,
-or the hidden result address. Builtins handled without staging a call
+argument correspondence for arbitrary function pointers, memory passed
+by value, or the hidden result address. Builtins handled without staging a call
 have their own rules.
 
 For a helper that receives the start of a private local copy, the

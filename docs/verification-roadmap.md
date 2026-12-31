@@ -1089,11 +1089,33 @@ default budget, the added observations confirmed 144 more comparisons
 with the same outcomes. There were 43 proved, 21 partial, 15 conditional
 and 49 unknown.
 
+### Checking interface receivers and default methods
+
+An ambient default takes no receiver and has no method table. Using
+table presence to decide whether to check the interface promise let
+one default send a borrowed address to external code and another
+return it as a number. Both proved even with `--check-solver`. Silk now
+checks the promise in both cases. A caller that lent the same byte
+twice became conditional. A default writing through the reference
+still proved.
+
+The [forwarding check](proof-certificates.md) also compares the
+receiver and integer registers across the interface contract. A
+private build substituted a zero receiver or a different integer
+after dispatch. Ten of eleven cases were changed, leaving a
+parameterless default alone. All ten differences were detected on
+Linux x86-64, macOS arm64, Windows x86-64 and wasm64. Z3 confirmed
+all ten on Linux and agreed on all 254 questions from the intact
+build. Across 50 contracts per target in both modes, the only
+outcomes that changed were the affected defaults and their callers.
+The Linux library gained 70 confirmed comparisons at the default
+budget with unchanged outcomes.
+
 ## Remaining priorities
 
-1. Check arguments passed through Windows I/O and the concrete receiver
-   of indirect calls. Preserve evidence requirements for any address that
-   may escape.
+1. Check arguments passed through Windows I/O and the selection of
+   concrete implementations by method tables. Preserve evidence
+   requirements for any address that may escape.
 2. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule
