@@ -589,6 +589,17 @@ class Shapes:
         word = self.do('or', left, right)
         self.do('popcount', self.random.choice([word, self.t.choose(self.b, x, word)]))
 
+    def parity(self):
+        bits = [self.t.extract(self.x, i, 1) for i in range(self.w)]
+        self.random.shuffle(bits)
+        parity = bits.pop()
+        if self.random.random() < .3:
+            bits.pop()
+        for bit in bits:
+            parity = self.do('xor', parity, bit)
+        count = self.t.extract(self.do('popcount', self.x), 0, 1)
+        self.do('xor', count, parity)
+
     def signed_division(self):
         q = self.t.extract(self.y, 0, self.random.randrange(1, self.w + 1))
         a, b = [self.t.add('sext', 33, i) for i in (self.x, q)]
@@ -605,7 +616,7 @@ class Shapes:
 HARD = [Shapes.cut_quotient, Shapes.rounded, Shapes.powers, Shapes.products, Shapes.narrow_division,
         Shapes.widened_sum, Shapes.cancelled_products, Shapes.upper_product, Shapes.signed_division]
 EASY = [Shapes.swapped_choices, Shapes.flags, Shapes.ranges, Shapes.joined_comparison, Shapes.extended_comparison,
-        Shapes.opposite_arms, Shapes.pieces, Shapes.long_sum, Shapes.signed_fill, Shapes.rotated_count]
+        Shapes.opposite_arms, Shapes.pieces, Shapes.long_sum, Shapes.signed_fill, Shapes.rotated_count, Shapes.parity]
 
 
 def named(random):

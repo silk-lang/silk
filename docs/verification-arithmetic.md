@@ -9,8 +9,17 @@ Silk simplifies bit-vector expressions before it asks the solver for an answer. 
 * Polynomial cancellation also works against constants. To compare a product of a zero-extended sum with the expanded product, first check the identity at full width. If the narrow sum wraps at bit `b`, the difference is the factor times `2^b`. Equality at width `w` then requires the bottom `w - b` bits of the factor to be zero.
 * For unsigned `x` and `k < 2^b`, the bits above the lowest `b` bits of `x * k` represent at most `x`. Wrapping the product or truncating the high part can only decrease this value.
 * A rotation preserves the number of ones. For shifts joined by OR the verifier checks that they use the same input and opposite counts modulo the word width. This includes a zero count and an optional branch that keeps the original word.
+* The low bit of a population count equals the XOR of all the input bits. The verifier follows bit positions through slices, padding, concatenation and XOR, cancelling repeated contributions in pairs. It only accepts a match when each bit of the same input occurs an odd number of times.
 
-Six previously undecided checks in the [gap suite](../tools/verify/gaps/) now prove at the default budget. They cover signed quotient and remainder, cancellation, distributivity after widening, the high half of a 128-bit product and a rotation with a variable count. All seven false contracts in those four files still fail. Six other checks in `prove_product_bounds.silk` remain undecided, including signed bounds and comparing two products when both factors change.
+## Arithmetic under assumptions
+
+The [whole-word reasoner](../compiler/src/lang/verify/reason.silk) can use facts that hold only in the current branch. It computes signed product bounds at the four corners of the factor intervals. Two signed operands of at most 64 bits multiply exactly in 128 bits. If any corner falls outside the signed result type, the reasoner skips that bound. When a comparison has been converted to an unsigned one, it uses the original signed interpretation only when the sign is known.
+
+For unsigned products, each factor must be bounded and the product must fit before the order of both factors establishes the order of the results. Applying the rule first to squares then to their products with the original factors covers cubes. Exact unsigned squares also reflect the order of their inputs. A sum of two squares is at least twice the product when the sum cannot wrap, since the squared difference is nonnegative.
+
+Bounds also allow cancellation of a nonzero divisor after multiplication and combination of successive divisions by nonzero divisors. Both require the relevant product to fit. Taking remainders before adding or multiplying preserves the final remainder when the unreduced expression fits. The verifier checks that the moduli match. It still checks division by zero separately. It consults at most 64 recent facts for these bounds, so it can miss a useful fact in a large conjunction.
+
+At the default budget all nine valid [product bounds](../tools/verify/gaps/prove_product_bounds.silk), three [remainder and division identities](../tools/verify/gaps/prove_remainders.silk) and three [parity checks](../tools/verify/gaps/prove_parity_chain.silk) prove. Eight wraparound cases produce counterexamples. For instance, `65536 * 65536` in 32 bits equals zero, so even equality of squares does not imply equality of the inputs without bounds. The false `wrongSum` remains unknown. An input of `a = b = 1` and `n = 2` breaks it. The reasoner still lacks a general proof for [multiplication assembled from partial products](../tools/verify/gaps/prove_product_by_parts.silk).
 
 ## What is covered in Silk itself
 
@@ -34,8 +43,8 @@ Run from the repository root with a newly built compiler in `$silk`. Install Pyt
 "$silk" verify --no-cache --stdlib stdlib --root compiler/src --budget 30000000 compiler/src/main.silk
 "$silk" verify --no-cache --stdlib stdlib --root stdlib stdlib/tests.silk
 python3 tools/verify/gaps.py "$silk"
-python3 tools/verify/check_rules.py "$silk" --mode named --seconds 35 --seed 237481 --z3-ms 2000 -j 2
-python3 tools/verify/fuzz_solver.py "$silk" --seconds 35 --seed 754511 -j 2
+python3 tools/verify/check_rules.py "$silk" --mode named --seconds 35 --seed 937771 --z3-ms 2000 -j 2
+python3 tools/verify/fuzz_solver.py "$silk" --seconds 35 --seed 937771 -j 2
 ```
 
-One run of the named checks generated 1,750 terms. Z3 confirmed 1,453 changed terms and left one open. A separate run generated 1,260 source contracts and found no disagreement. Z3 left 80 questions open and Silk reported four unknowns, with three questions in both groups. The seeds reproduce the input sequence. The time limits affect the number tested. These checks sample the implementation and leave room for undiscovered errors.
+One run of the named checks generated 2,500 terms. Z3 confirmed all 2,124 changed terms. A separate run generated 1,080 source contracts and found no disagreement. Z3 left 87 questions open, including five that Silk also left open. The seeds reproduce the input sequence. The time limits affect the number tested. These checks sample the implementation and leave room for undiscovered errors.
