@@ -280,12 +280,25 @@ On entry to a block the checker compares installed parameter values
 and saved live values with the merged state. It also checks returned
 values against the final state, including unused result slots.
 
-For ordinary direct and indirect calls the checker compares the list
+In both modes, for direct and indirect calls the checker compares the list
 prepared for dispatch with the SSA operands in order, including the
 function pointer of an indirect call. On frame entry it compares the
 installed arguments with the supplied values. For arguments copied
 by value the contents and the storage have separate checks below.
-The direct comparisons share the branch checks in `--check-solver`.
+
+For each position the comparison accepts identical terms immediately.
+A missing term or unequal widths count as a difference. For different
+terms of equal width the checker forms a raw inequality. Before reporting
+a proof or a failure, it must rule out their disjunction on a fresh
+circuit with no path facts or preconditions. Otherwise the result is
+`unknown`. This matters even for a counterexample. Running with numbers
+can repeat the same error in the order of the arguments.
+
+These comparisons use one separate solver budget per goal. They share
+the branch group with the extra comparisons in `--check-solver`.
+The checks rely on the SSA operand list, the frame offsets and the
+identity of the terms in the caller. They would miss a change to the
+source of both sides of the comparison.
 
 A contract's call of its own function or method has an additional check.
 The argument counts must agree after excluding any hidden result
@@ -334,7 +347,7 @@ must give new regions distinct identities and the copy operation must
 preserve the source. Comparing the source after copying would miss a
 change that altered both areas identically.
 
-With `--check-solver`, each incoming integer register must also match
+In both modes, each incoming integer register must also match
 the corresponding outgoing register. Three details affect this comparison.
 
 * A bit-precise scalar can use only part of its register. For an
@@ -771,6 +784,7 @@ item in the original lists.
 
 ### Rechecking the comparisons externally
 
+Ordinary `--smt-out DIR` includes the branch group for call arguments.
 Combine `--check-solver` with `--smt-out DIR` to append one marked
 SMT-LIB question per nonempty group. Integer, branch and memory comparisons
 ask if any reference operation can differ from Silk's term, without

@@ -1266,6 +1266,30 @@ The [entry check](proof-certificates.md) requires a fresh slot as well
 as equal contents. A separate check in the existing method test rejects
 a previously initialized slot even when all its bytes agree.
 
+### Checking integer arguments in ordinary verification
+
+A private build swapped two arguments at three different points.
+It changed the generated call in contracts with two 32-bit registers,
+the prepared operands of a 16-bit helper call and the values installed
+on entry to an 8-bit function. Five examples covered an interface,
+an ambient default, a signed 23-bit parameter and the two smaller
+widths. Each had one correct and one incorrect postcondition.
+
+Before the change, ordinary verification of the altered build gave
+five incorrect proofs and five incorrect failures. Checked verification
+already withheld all ten results. Both modes now return `unknown`
+for all ten on Linux x86-64, Windows x86-64, macOS arm64 and wasm64.
+Z3 independently found every difference in both modes on Linux.
+The [argument checks](proof-certificates.md) ignore even an assumed
+equality of the two arguments. The existing method test also checks
+that exhausting the comparison budget leaves the question open.
+
+With intact builds, all 191 outcomes stayed the same in both modes
+on all four targets. Z3 agreed on 1,039 exported questions. This
+covers data movement from SSA through call preparation and argument
+installation. Establishing that each source expression supplied the
+right SSA operand remains a separate obligation.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
