@@ -806,6 +806,20 @@ checks whether the shifts preserve the value. Across four targets all
 152 results agreed with the unmodified compiler and their expected
 outcomes, including 48 intentionally false contracts.
 
+For signed literals a separate private build replaced a negated operand
+with 6 in comparisons for inequality. Before the check, all six false
+examples proved even with solver replay. Both searches saw the same
+incorrect comparison. The checker now rejects all six translations
+in both modes, including an incorrect precondition and the minimum
+values of `i8` and `i64`. Direct source evaluation also detected each
+of the three examples inside the standalone byte grammar.
+
+On the unchanged lowering, the previous and updated checkers agreed
+with the expected results for 110 signed and 48 mixed-sign comparisons
+per target. The targets were Linux x86-64, Windows x86-64, macOS arm64
+and wasm64. Z3 agreed with all 910 exported questions on Linux. That
+last comparison checks the formulas after translation.
+
 ### Requiring evidence from each worker
 
 In a private build a worker received a zero replay budget despite

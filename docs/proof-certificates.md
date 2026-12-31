@@ -82,6 +82,15 @@ requires a zero next bit. Under those conditions the pair preserves the
 number. Each step goes to an earlier SSA value and the walk must end
 at the expected constant.
 
+For a direct unary minus of an integer literal with an ordinary signed
+type through 64 bits and a negative typed value, the checker takes the
+magnitude from that typed value. It must be between one and the magnitude
+of the minimum value of the type. The SSA operation must subtract this
+magnitude from zero in the declared width. Two's complement subtraction
+also gives the correct bit pattern for the minimum, whose magnitude
+uses the high bit. A wider comparison must sign-extend the result.
+This check relies on the typed constant evaluator and the declared type.
+
 For a non-effect function whose parameters are ordinary integers up
 to 64 bits, the wrapper must have one SSA argument per parameter.
 The first live direct call of the wrapped symbol in instruction order
@@ -111,7 +120,7 @@ The binding check excludes Boolean and bit-precise operands. It relies
 on typed name resolution, well-formed SSA, the target data model and
 the memory rules for indirect writes. It does not distinguish two calls
 to the same function by name alone. Named constants, computed operands,
-negative literals and operands compared in 128-bit registers still lack
+negation of bit-precise operands and comparisons in 128-bit registers lack
 a general check of their values.
 
 For unconditional clauses the checker also uses the control flow graph.
