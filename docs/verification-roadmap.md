@@ -646,6 +646,26 @@ differences in the exported expressions. This experiment tests a second
 way to catch mistakes in the analysis. The two checks still share
 the compiler's lowering and memory model.
 
+### Tracking comparisons with zero
+
+Revision 27 treated any comparison with zero as a null check in the
+interface analysis. A signed comparison can report the high bit of an
+address. A comparison for equality can report whether a single byte
+was zero after a partial copy, even when the destination holds a whole
+word. Both were accepted. The independent return check caught the
+examples that returned the comparison. It missed a branch that wrote to
+the receiver without returning any data.
+
+Revision 28 tracks both operands of every comparison in the interface
+analysis. This can leave a genuine null check unresolved. In the
+separate analysis of what ordinary calls can reveal, only equality
+and inequality between two offsets of the same argument cancel the
+common base. Signed order can change when an offset crosses the sign
+boundary. The [two interface cases](../tools/verify/gaps/prove_dyn_call_twice.silk)
+now give `unknown` in both verification modes on Linux and Windows
+x86-64, macOS arm64 and wasm64. The proof cache revision prevents
+reuse of the earlier results.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
