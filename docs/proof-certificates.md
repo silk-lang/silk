@@ -325,6 +325,20 @@ integer register checks apply to the remaining arguments. The checker
 relies on the classification of the pair and on the original object
 and table belonging together.
 
+For a typed conversion to an interface value (`DynPack`), verification
+records the source and destination types, the source address, the
+returned slot and the instruction interval. After legalization the
+slot must be allocated at the beginning of that interval and hold two
+pointer words. Evaluation of the source can include nested conversions.
+For a concrete pointer or reference the final two stores must write
+the source address and the unadjusted table symbol to that slot, in
+order and in one block. The checker looks up the expected symbol by
+the destination interface's owner and name and the canonical type of
+the source object. At least one implementation must match and every
+match must agree. For a conversion between interface values the
+interface must stay the same, const access cannot become mutable and
+the final copy must transfer both words from the source address.
+
 For a dynamic call the parser preserves the method identifier from
 the token. The [lowerer](../compiler/src/lang/lower_ssa/state.silk)
 records its spelling, the typed receiver, the address of the interface
@@ -355,9 +369,12 @@ no address adjustment or block label. Thus for the correct table base
 the slot loaded for the announced method names the recorded body.
 This relies on the parser, the typed declarations, the implementation
 records and symbol resolution. It cannot detect a call missing from
-both the records and the emitted program. It checks where the two
-words are read, but does not show that the right pair was stored there,
-that no write intervened or that every implementation was found.
+both the records and the emitted program. The conversion check trusts
+the source expression's lowering to supply its address. It does not
+cover all other ways to obtain an interface value, such as receiving
+one as an argument. Connecting the initialization to a later load
+still depends on memory and alias reasoning. The comparisons do not
+establish that every implementation was found.
 
 These checks still rely on the argument classifications, object sizes
 and the model of exclusive references. They do not establish source

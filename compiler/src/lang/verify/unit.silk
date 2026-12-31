@@ -25,7 +25,8 @@ import lang.lower_data as LD
 import lang.lower_data { CDataObject }
 import lang.generics { GenericContract, GenericTemplateKind, templateOf }
 import lang.lower_ssa as LS
-import lang.lower_ssa.state { DynSite, FOREIGN_FILE }
+import lang.interfaces { canonicalImplTargetBytes }
+import lang.lower_ssa.state { DynPackSite, DynSite, FOREIGN_FILE }
 import lang.module_graph { ModuleNode }
 import lang.module_interface as MI { DependencyRef, DependencyView, ModuleInterface }
 import lang.parser as Parser { DeclSession, ParseUnitResult, SilkParseConfig }
@@ -76,6 +77,54 @@ fn samePair(f: &SsaFunction, callee: u64, receiver: u64, base: u64, width: usize
   const table = f.operandsOf(f.valueRef(method[0]).owner)
   const object = f.operandsOf(f.valueRef(receiver).owner)
   return table.len == 1 && object.len == 1 && table[0] == base && object[0] == base
+}
+
+fn addressWord(f: &SsaFunction, value: u64, width: usize) -> bool {
+  return value < f.valueCount() && f.kindOf(value).isAddress() && f.kindOf(value).bits == width * 8
+}
+
+// Source evaluation may itself contain conversions and calls. Check
+// the fresh output and just the final writes of this conversion.
+fn pairSlot(f: &SsaFunction, site: &DynPackSite, width: usize) -> bool {
+  if (site.end > f.instructionCount() || site.begin >= site.end || site.source == site.dest
+    || !addressWord(f, site.dest, width) || !addressWord(f, site.source, width)) { return false }
+  const start = f.instructionRef(site.begin)
+  if (start.removed || start.result != site.dest) { return false }
+  if let .SlotAddress { slot } = start.operation {
+    return slot < f.slotCount() && f.slot(slot).size == 2 * width && f.slot(slot).alignment >= width
+  }
+  return false
+}
+
+fn copiesPair(f: &SsaFunction, site: &DynPackSite, width: usize) -> bool {
+  if (!pairSlot(f, site, width) || site.end - site.begin < 2) { return false }
+  const copy = f.instructionRef(site.end - 1)
+  const args = f.operandsOf(site.end - 1)
+  if (copy.removed || args.len != 2 || args[0] != site.dest || args[1] != site.source) { return false }
+  return match copy.operation { .CopyBytes { size, isVolatile } => !isVolatile && size == 2 * width, _ => false }
+}
+
+fn storesWord(f: &SsaFunction, at: usize, dest: u64, byte: usize, width: usize) -> bool {
+  const inst = f.instructionRef(at)
+  const args = f.operandsOf(at)
+  if (inst.removed || args.len != 2 || args[1] != dest || !addressWord(f, args[0], width)) { return false }
+  return match inst.operation {
+    .Store { offset, alignment, isVolatile } => !isVolatile && offset == byte && alignment == width,
+    _ => false,
+  }
+}
+
+fn storesPair(f: &SsaFunction, site: &DynPackSite, table: &[u8], width: usize) -> bool {
+  if (table.len == 0 || !pairSlot(f, site, width) || site.end - site.begin < 3) { return false }
+  const first = site.end - 2
+  const last = site.end - 1
+  if (!storesWord(f, first, site.dest, 0, width) || !storesWord(f, last, site.dest, width, width)
+    || f.instructionRef(first).block != f.instructionRef(last).block || f.operandsOf(first)[0] != site.source) { return false }
+  const address = f.operandsOf(last)[0]
+  if (!f.isConstant(address)) { return false }
+  const value = f.constantRef(address)
+  return value.form == .Symbol && value.low == 0 && value.high == 0 && value.symbol < f.symbolCount()
+    && eq(f.symbolName(value.symbol), table)
 }
 
 fn namesMethod(entry: &DataPointer, method: &[u8], slot: usize, width: usize) -> bool {
@@ -598,6 +647,15 @@ impl Unit {
 
   fn addFunction(self: &mut Self, lowered: LS.LoweredBodySsa, width: usize) -> Result<bool, AllocError> {
     _ = try ssa_legalize.legalize(&mut lowered.function, { .widenNarrowWide = true, .lowerWideDivRem = false, .lowerWideFloatCasts = false })
+    const packs = lowered.dynPacks.asSlice()
+    for (var i = 0usize; i < packs.len; i++) {
+      if (try self.checkPack(&lowered.function, &packs[i], width)) { continue }
+      try self.errors.pushStr("silk: interface conversion does not match its source in `")
+      try self.errors.pushBytes(lowered.function.name())
+      try self.errors.pushStr("`\n")
+      self.hasErrors = true
+      break
+    }
     if (!try self.checkMethodLoads(&lowered.function, width, lowered.dynSites.asSlice())) {
       try self.errors.pushStr("silk: method selection does not match the interface in `")
       try self.errors.pushBytes(lowered.function.name())
@@ -678,6 +736,41 @@ impl Unit {
 
   // Use the receiver type and the spelling at the call, independently
   // of the method index that was passed to the code generator.
+  // Derive the expected table from the type before conversion and the
+  // destination interface. The lowering's declaration index is no evidence.
+  fn checkPack(self: &Self, f: &SsaFunction, site: &DynPackSite, width: usize) -> Result<bool, AllocError> {
+    if (!site.fromTy.isValid() || !site.toTy.isValid()) { return .Ok(false) }
+    const types = &self.session.types
+    const src = types.valueNode(site.fromTy)
+    const dst = types.valueNode(site.toTy)
+    if (dst.kind != .Tag) { return .Ok(false) }
+    const tag = types.tagRecord(dst.tag)
+    if (!tag.isDynFatPtr) { return .Ok(false) }
+    const owner = tag.dynIfaceOwnerModule.asBytes()
+    const iface = tag.dynIfaceName.asBytes()
+    if (src.kind == .Tag) {
+      const old = types.tagRecord(src.tag)
+      return .Ok(old.isDynFatPtr && (!old.dynIsConst || tag.dynIsConst)
+        && eq(old.dynIfaceOwnerModule.asBytes(), owner) && eq(old.dynIfaceName.asBytes(), iface)
+        && copiesPair(f, site, width))
+    }
+    if (src.kind != .Pointer && src.kind != .Ref) { return .Ok(false) }
+    if (!tag.dynIsConst && (src.kind == .Ref ? !src.refIsMut : types.topQuals(src.inner).isConst())) { return .Ok(false) }
+    const target = types.unbrandValue(types.unwrapLifetimeApp(src.inner))
+    const key = try canonicalImplTargetBytes(self._alloc, target, types)
+    const all = self.session.interfaces.impls.asSlice()
+    var found = false
+    for (var i = 0usize; i < all.len; i++) {
+      const impl_ = &all[i]
+      if (!eq(impl_.ifaceOwnerModule.asBytes(), owner) || !eq(impl_.ifaceName.asBytes(), iface)) { continue }
+      if (!(impl_.targetTy.isValid() && types.unbrandValue(impl_.targetTy).equals(target))
+        && !eq(impl_.targetMangled.asBytes(), key.asBytes())) { continue }
+      if (!storesPair(f, site, impl_.vtableLinkSymbol.asBytes(), width)) { return .Ok(false) }
+      found = true
+    }
+    return .Ok(found)
+  }
+
   fn methodSlot(self: &Self, site: &DynSite, contract: &[u8]) -> Result<usize, AllocError> {
     if (!site.receiver.isValid() || site.method.len() == 0) { return .Ok(~0usize) }
     const node = self.session.types.valueNode(site.receiver)
@@ -926,6 +1019,22 @@ test "lang.verify a method call and the table must each match the declared slot"
   const unrelated = expectOk(f.load(Kind.address(64), other, 0, 8))
   const table = expectOk(f.load(Kind.address(64), base, 8, 8))
   const method = expectOk(f.load(Kind.address(64), table, 8, 8))
+  const begin = f.instructionCount()
+  const pair = expectOk(f.slotOf(16, 8))
+  _ = expectOk(f.store(base, pair, 0, 8))
+  const symbol = expectOk(f.symbolAddress("One", 0, false))
+  _ = expectOk(f.store(symbol, pair, 8, 8))
+  var pack = DynPackSite {
+    .fromTy = TypeId.invalid(), .toTy = TypeId.invalid(), .source = base, .dest = pair,
+    .begin = begin, .end = f.instructionCount(),
+  }
+  const next = f.instructionCount()
+  const copy = expectOk(f.slotOf(16, 8))
+  _ = expectOk(f.copyBytes(copy, pair, 16))
+  var widen = DynPackSite {
+    .fromTy = TypeId.invalid(), .toTy = TypeId.invalid(), .source = pair, .dest = copy,
+    .begin = next, .end = f.instructionCount(),
+  }
   _ = expectOk(f.ret(none()))
   _ = expectOk(f.finish())
   const entry = expectOk(DataPointer.make(a, 8, "high", 0, 8, 0))
@@ -934,6 +1043,13 @@ test "lang.verify a method call and the table must each match the declared slot"
   expectTrue(samePair(&f, method, receiver, base, 8))
   expectFalse(samePair(&f, method, unrelated, base, 8))
   expectFalse(samePair(&f, method, receiver, other, 8))
+  expectTrue(storesPair(&f, &pack, "One", 8))
+  expectFalse(storesPair(&f, &pack, "Two", 8))
+  pack.source = other
+  expectFalse(storesPair(&f, &pack, "One", 8))
+  expectTrue(copiesPair(&f, &widen, 8))
+  widen.source = other
+  expectFalse(copiesPair(&f, &widen, 8))
   expectTrue(namesMethod(&entry, "high", 1, 8))
   expectFalse(namesMethod(&entry, "low", 1, 8))
 }

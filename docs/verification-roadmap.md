@@ -1145,10 +1145,25 @@ nested calls, qualified names, large results, ambient defaults and an
 imported interface. Z3 agreed on all 333 emitted questions. The Linux
 library also kept every checked outcome at the default budget.
 
+### Checking the construction of an interface value
+
+Two types implemented the same method, one returning 1 and the other
+2. In a private build that swapped the tables during conversion, the
+previous verifier proved that the first object returned 2, even with
+solver replay. The [conversion check](proof-certificates.md) now
+rejects that build before reporting a proof. It also detects a store
+of the output slot in place of the object and a copy of just one word
+when converting a mutable interface reference to a shared one.
+
+Both modes detected all three edits on Linux x86-64, macOS arm64,
+Windows x86-64 and wasm64. The intact builds agreed on 68 contracts
+per target, including conversions using imported implementations.
+Z3 agreed with Silk on all 363 questions in the focused comparison.
+
 ## Remaining priorities
 
-1. Check arguments passed through Windows I/O and whether the table
-   stored when creating an interface value belongs to its object.
+1. Check arguments passed through Windows I/O, interface values from
+   outside a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
