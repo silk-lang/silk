@@ -1051,6 +1051,32 @@ with the static check for a visible borrowed field omitted, the dynamic
 comparisons still detected both storing and returning its address.
 The independent solver confirmed all six differences.
 
+### Passing a borrowed address to outside code
+
+A method passed a local byte's address to an external function. The
+caller then lent the same byte again. The direct sequence was unknown
+but both the method and its caller proved through an interface.
+The implementation now has to rule out later use of the address by
+external code. In [the shared interface fixture](../tools/verify/gaps/prove_dyn_call_twice.silk)
+a helper passes the address to a project declaration with the same
+name and signature as a system read. The method is unknown and its
+caller conditional on Linux, Windows and wasm64.
+
+On Linux x86-64, macOS arm64, Windows x86-64 and wasm64, six variants
+passing the receiver, a pointer in a local, a number made from an
+address, a pointer through two helpers, a slice element or a pointer
+behind another pointer remained unknown. Passing only the byte or
+the address of a private copy proved on each target. Z3 agreed on
+173 questions from the direct comparison and shared fixture.
+
+The synchronous I/O premise participates in both the report key and
+the per-function proof key. Before the report key changed, switching
+a project to a target with a library could reuse a partial result from
+the default target. Across 27 runs alternating the default target,
+a C definition of `read` and a library option, both cache modes agreed
+with fresh checked runs. Only the default target retained the partial
+I/O result. The other two left the implementation unknown.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

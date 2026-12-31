@@ -483,6 +483,19 @@ result storage also carries the choice of destination.
 Checking the bytes on a particular symbolic execution does not certify
 that this analysis tracked every dependency through every call.
 
+For a call, the analysis distinguishes access during the call from
+possible use after return. A bit for each argument records the latter.
+For every such bit in a callee, the caller includes every argument
+from which the corresponding address may come. These sets grow until
+stable. An unresolved ordinary external call starts with every bit set.
+The [synchronous system I/O assumption](verification.md#what-a-proof-takes-for-granted)
+clears only the buffer bit. A contracted interface call relies on the
+implementation checks instead. A method with a possible retained
+address cannot establish the interface promise. This check still
+depends on the argument traces and on the completeness of the call
+graph. An independent solver answering the emitted questions cannot
+establish either.
+
 ### Checking every recorded obligation of a proposed proof
 
 At dispatch, before calling the ordinary clause handler, Silk records
