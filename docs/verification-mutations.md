@@ -3,9 +3,9 @@
 The first weekly sample at seed `171027` tried 235 compilable changes across
 123 functions in 27 files. Contracts caught 156. Of the other 79, **30 now
 produce at least one failed proof and three more prevent a successful proof**.
-One additional edit is caught by a native test. The remaining work concerns
-invalid buffer requests and observable I/O behavior. Thirty edits preserve the
-answer in the domain under review.
+Native tests catch **12 more**. Thirty preserve the answer in the reviewed
+domain. Four depend on I/O limits, observation, retries or reactor behavior
+that these checks do not establish.
 
 ## How to read the evidence
 
@@ -16,6 +16,8 @@ guide](verification-validation.md) describes how to build it and run the suite.
 python3 tools/verify/mutate.py "$silk" --all --max 2 --seed 171027 --jobs 3 --list
 python3 tools/verify/mutate.py "$silk" --only io/mock --max 2 --seed 171027 --jobs 2 --list
 "$silk" test --root stdlib --stdlib stdlib --filter 'closing mock' stdlib/effects/tests.silk
+"$silk" test --root stdlib --stdlib stdlib --filter 'tryRead bounds' stdlib/encoding/endian.silk
+SILK_EXE="$silk" "$silk" test --root compiler/src --stdlib stdlib --filter 'ModuleCases stdRuntimeFibersAndIo' compiler/src/lang/tests/runtime.silk
 ```
 
 Numbers below follow the order of the original surviving edits in
@@ -32,8 +34,7 @@ library budget and the compiler budget of 30 million. **Failed** means at
 least one obligation failed for that edit. **Unknown** means the clean proof
 stopped succeeding but Silk could not establish a counterexample.
 `mutate.py` counts both as caught. **Same** records a manual equivalence
-assessment confined to the stated domain. **Boundary** identifies
-behavior outside the successful-access contracts. **External** needs evidence
+assessment confined to the stated domain. **External** needs evidence
 about effects or a target. **Test** records a demonstrated native regression.
 
 ## Collections and decoding
@@ -46,10 +47,15 @@ about effects or a target. **Test** records a demonstrated native regression.
 | 4 | `capacityFor` disables the early zero target | Failed. Rebuilding requires at least 70% occupancy including tombstones, checked with widened products. |
 | 5–6 | `slice.upperBoundBy` disables or reverses the greater-than branch | Failed. For every sorted triple of unsigned 32-bit integers, the split equals the count of elements at most the key. This includes ties. The companion lower-bound property counts strictly smaller elements. |
 | 7 | `endian_checked.tryReadU32Le` treats equality as past the end | Same. Equality already leaves zero bytes. |
-| 8–9 | `endian_le.readU16Le` and `readU32Le` add instead of subtracting in their guard | Boundary. Invalid reads can slip through the modified guard. |
+| 8–9 | `endian_le.readU16Le` and `readU32Le` add instead of subtracting in their guard | Test. Reading a word one byte past the end of a slice must panic. |
 | 10–11 | `readU32Le` starts at one, `readI16Le` changes the fallback return | Same. The copy overwrites all bytes and the fallback follows a fatal error. |
-| 12–14 | `readI32Le` and `readI64Le` skip the bounds check, `writeU32Le` accepts offset zero in a short buffer | Boundary. The contracts and round trips assume enough space. |
+| 12–14 | `readI32Le` and `readI64Le` skip the bounds check, `writeU32Le` accepts offset zero in a short buffer | Test. Each access must panic when the slice is one byte short. |
 | 15 | `protobuf.readVarint` skips the last overflow check | Failed. On a ten-byte success only one payload bit can remain in the last byte. |
+
+The bounds test keeps enough backing storage for the word while passing a
+shorter slice. All five edits, replayed one at a time on separate copies,
+changed the expected panic into a normal return. The original passed.
+The contracts still require valid offsets and cover only successful access.
 
 ## I/O
 
@@ -58,11 +64,11 @@ about effects or a target. **Test** records a demonstrated native regression.
 | 16 | `BlockingIo.readFd` rejects descriptor zero | Unknown. An empty read on a nonnegative descriptor must succeed. The changed proof cannot resolve the memory read. |
 | 17 | `readFd` narrows a successful count through `u32` | External. A return above 4 GiB would truncate. The Linux per-call limit excludes that witness. Check the count type and transfer limit on each target. |
 | 18–19 | `BlockingIo.writeFd` changes which descriptors taint the test or disables retry on interruption | External. The byte count alone says nothing about observation or retry behavior. |
-| 20–21 | Blocking stdout and stderr route to 2 and 3 | External. The interface bounds the count independently of the destination. |
+| 20–21 | Blocking stdout and stderr route to 2 and 3 | Test. The runtime fixture checks distinct markers on captured stdout and stderr. |
 | 22 | `effects.writeAll` initializes the count to one | Same. A successful call overwrites it and failure exits immediately. |
 | 23 | `evented.waitForFd` skips waking the Darwin reactor | External. The branch is absent on Linux. A cross-target proof of memory safety cannot establish that a waiting thread wakes. |
 | 24 | `waitForFd` parks without a deadline for zero timeout | Same on current call paths. Both readiness wrappers handle zero before calling, and the other two callers pass −1. |
-| 25–28 | Both evented implementations route stdout to 2 and stderr to 3 | External. Check the observed destinations just as for edits 20–21. |
+| 25–28 | Both evented implementations route stdout to 2 and stderr to 3 | Test. Both the evented object and its handle write distinct markers to each stream. |
 | 29–30 | `MockIo.takeScriptedError` drops the error value or requires both wildcard and matching descriptor | Failed. A matching head event must be consumed and supply its error. |
 | 31–32 | `MockIo.readFd` ignores the chunk limit or adds the position to the source length | Failed. `readSize` must fit the request, source remainder and any positive chunk limit. Addition fails with two source bytes, offset one, request three and no cap. |
 | 33 | `MockIo.writeFd` ignores a cap of one | Unknown. The count must obey the original cap, but a call through the mutable mock prevents resolving the changed proof. |
@@ -71,6 +77,10 @@ about effects or a target. **Test** records a demonstrated native regression.
 | 36 | `MockIo.writeStdout` checks whether stderr is closed | Test. Closing stdout must reject its writes and leave stderr working. The new test failed with this edit and passed on the original. An unbounded hash-table probe in a postcondition exceeded the loop limit. |
 | 37 | `MockIo.writeStderr` looks for a scripted error on descriptor 3 | Failed. A matching head event for descriptor 2 must win. |
 | 38 | `MockIo.writeStderr` ignores its chunk limit | Unknown for the same reason as edit 33. |
+
+The runtime test passed on Direct and LLVM. In six separate Direct builds
+each changed destination broke the stream comparison even though all six
+programs exited successfully. These checks run on Linux.
 
 The new `io/mock` sample also selected two different changes that remain
 unnoticed by the contracts. One suppresses the actual copy and one subtracts
@@ -104,11 +114,9 @@ source bytes and cursor stored in the descriptor maps.
 The nine-byte checks cover a full word and a scalar tail. They exercise both
 paths and the transition. They leave open whether an earlier match can be
 skipped in a longer input. The scanner postconditions about the byte at the
-returned offset apply to arbitrary lengths. During this review the Linux
-x86-64 and Darwin arm64 scanner proofs passed at the default budget. Windows
-x86-64 and wasm64 required `--budget 5000000` for all 31 obligations.
-At the default budget the existing identifier stop and four additional
-stop-byte proofs were undecided there. Recheck with the current compiler.
+returned offset apply to arbitrary lengths. The five scanner proofs that exceeded the default
+budget on Windows and wasm64 now pass after separating the incoming
+private copy from the data it points to. See the [measurements](verification-roadmap.md#budget-measurements).
 
 ## Compiler
 
@@ -125,14 +133,10 @@ stop-byte proofs were undecided there. Recheck with the current compiler.
 
 ## Remaining work
 
-1. **Bounds checks.** Exercise invalid reads and writes in isolated negative
-   tests where the expected outcome is the documented panic. Removing
-   `requires` from a successful-access contract would instead ask for those
-   invalid calls to succeed safely.
-2. **I/O effects.** Use distinct captured streams for each concrete backend.
-   Check retry after interruption and test observation separately. Exercise
-   a live reactor on Darwin before drawing any conclusion about wakeups.
-3. **Unbounded properties.** Work from the bounded byte and collection cases
+1. **I/O effects.** Check target transfer limits, retry after interruption
+   and observation separately. Exercise a live reactor on Darwin before
+   drawing any conclusion about wakeups.
+2. **Unbounded properties.** Work from the bounded byte and collection cases
    toward arbitrary lengths, repeated collisions, and comparator assumptions.
    A body with a loop in a contract expression still has to fit the verifier's
    unrolling limit. Keep undecided proofs visible in the meantime.
