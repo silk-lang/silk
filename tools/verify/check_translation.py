@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Compare the entire set of failing inputs in a solver question with native execution.
+
+    tools/verify/check_translation.py path/to/silk [--faults] [--out DIR]
+
+Each bounded arithmetic example has a true bound, one that misses the maximum
+and one that misses more values. Python checks the native result and verdict
+on all byte pairs. Z3 compares the SMT query with the set of violating pairs.
+The same verdict and even a valid witness can hide a mistranslated query.
+--faults builds two private variants of this checkout to test both gates.
+Needs Z3 for Python. Run from the repository root.
+"""
+import argparse
+from dataclasses import dataclass
+from itertools import product
+from pathlib import Path
+import re
+import sys
+from typing import Callable
+
+import common
+import finite
+from compare_z3 import questions_of, z3
+
+
+@dataclass(frozen=True)
+class Example:
+    name: str
+    requires: str
+    expression: str
+    limit: int
+    legal: Callable
+    value: Callable
+
+
+# '&' operates on ordinary booleans in the native reference and on predicates
+# over zero-extended bytes in the precondition check.
+EXAMPLES = [
+    Example('gap', 'x < 220 && y >= 7 && y < x', 'x - y', 212,
+            lambda x, y: (x < 220) & (y >= 7) & (y < x), lambda x, y: x - y),
+    Example('affine', 'x < 31 && y < 51', '2u32 * x + 3u32 * y', 210,
+            lambda x, y: (x < 31) & (y < 51), lambda x, y: 2*x + 3*y),
+    Example('quotient', 'x < 251 && 3 <= y', 'x / y', 83,
+            lambda x, y: (x < 251) & (y >= 3), lambda x, y: x // y),
+    Example('rest', 'x < 251 && y <= 11 && y > 0', 'x % y', 10,
+            lambda x, y: (x < 251) & (y <= 11) & (y > 0), lambda x, y: x % y),
+]
+
+
+def probe(source):
+    """Share one native run. Inactive rows emit (0, 2) without calling the function."""
+    functions, calls, examples, answers = [], [], {}, {}
+    for example in EXAMPLES:
+        for i, delta in enumerate([1, 0, -3]):
+            name = example.name + str(i)
+            examples[name] = example
+            answers[name] = 'failed' if i else 'proved'
+            bound = example.limit + delta
+            functions.append(f'''fn {name}(x: u8, y: u8) -> u8
+  requires {{ {example.requires} }}
+  ensures {{ result < {bound} }}
+{{
+  return @cast<u8>({example.expression})
+}}
+''')
+            calls.append(f'''    {{
+      const active = {example.requires}
+      const result = active ? {name}(x, y) : 0u8
+      _ = unsafe {{ putchar(@cast<i32>(result)) }}
+      _ = unsafe {{ putchar(!active ? 2 : result < {bound} ? 1 : 0) }}
+    }}
+''')
+    finite.write_probe(source, functions, calls)
+    table = bytearray()
+    for x, y in product(range(256), repeat=2):
+        for example in EXAMPLES:
+            if not example.legal(x, y):
+                table.extend((0, 2, 0, 2, 0, 2))
+                continue
+            value = example.value(x, y)
+            m = example.limit
+            table.extend((value, value <= m, value, value < m, value, value < m - 3))
+    broken = {}
+    for i, (name, wanted) in enumerate(answers.items()):
+        bits = table[2*i+1::2*len(answers)]
+        broken[name] = [n for n, bit in enumerate(bits) if not bit]
+        if bool(broken[name]) != (wanted == 'failed'):
+            raise ValueError(f'invalid reference for {name}')
+    return examples, answers, table, broken
+
+
+def difference(text, expected):
+    """Find an input belonging to exactly one set. Only UNSAT establishes equality."""
+    variables = re.findall(r'^\(declare-const (t\d+) \(_ BitVec 8\)\)$', text, re.M)
+    if len(variables) != 2 or text.count('(declare-const') != 2:
+        raise ValueError(f'expected x and y in order, got {variables}')
+    x, y = (z3.BitVec(name, 8) for name in variables)
+    solver = z3.SolverFor('QF_BV')
+    solver.set('timeout', 5000)
+    solver.from_string(text)
+    formula = z3.And(*solver.assertions())
+    solver.reset()
+    solver.add(z3.Xor(formula, expected(x, y)))
+    status = solver.check()
+    if status == z3.unsat:
+        return None
+    if status != z3.sat:
+        raise ValueError(f'independent solver left an equivalence open: {solver.reason_unknown()}')
+    model = solver.model()
+    return tuple(model.eval(v, model_completion=True).as_long() for v in (x, y))
+
+
+def inspect(scripts, examples, broken):
+    """Separate errors in translation from wrong answers to correctly translated queries."""
+    changes, wrong = {}, []
+    for name, example in examples.items():
+        script = (scripts / f'translation.{name}.smt2').read_text()
+        queries = questions_of({name: script})
+        # These straight-line bodies have one precondition check, then
+        # the postcondition. A separate division safety check can intervene.
+        post = 2 if example.name == 'quotient' else 1
+        if len(queries) <= post or queries[0][3] != 'sat':
+            raise ValueError(f'{name} lacks the expected queries')
+        point = difference(queries[0][2], lambda x, y: example.legal(z3.ZeroExt(1, x), z3.ZeroExt(1, y)))
+        if point:
+            raise ValueError(f'{name} precondition differs at {point}')
+        if post == 2:
+            # A nonzero divisor was required. No input can reach the division trap.
+            if queries[1][3] != 'unsat' or difference(queries[1][2], lambda x, y: False):
+                raise ValueError(f'{name} invalid safety check')
+        _, _, text, answer = queries[post]
+        rows = broken[name]
+        point = difference(text, lambda x, y: z3.Or(*[z3.Concat(x, y) == n for n in rows]))
+        if point:
+            changes[name] = point
+        if answer != ('sat' if rows else 'unsat'):
+            wrong.append(name)
+    return changes, wrong
+
+
+def check(silk, folder, faults):
+    source = folder / 'translation.silk'
+    examples, answers, table, broken = probe(source)
+    finite.execute(silk, source, '-O0', examples, table)
+    stages = ['clean', 'word', 'translation'] if faults else ['clean']
+    for stage in stages:
+        compiler = silk
+        if stage == 'word':
+            compiler = finite.inject(silk, stage, 'reason', 'const most = y.offset - x.offset - gap',
+                                     'const most = y.offset - x.offset - gap - gap')
+        elif stage == 'translation':
+            compiler = finite.inject(silk, stage, 'arithmetic', 'return terms.sub(x, y)',
+                                     'const one = try terms.wide(w, 1)\n'
+                                     '      const odd = try terms.or(y, one)\n      return terms.sub(x, odd)')
+        scripts = folder / stage
+        log = folder / f'{stage}.log'
+        failures = finite.verify(compiler, source, ['-O0', '-j', '1', '--smt-out', str(scripts)], log, answers, table)
+        if stage == 'clean' and not re.search(r'^0 SAT refutations checked, 0 rejected this run$', log.read_text(), re.M):
+            raise ValueError('expected the true bounds to be proved before SAT refutation')
+        changes, wrong = inspect(scripts, examples, broken)
+        print(f'{stage}: changed input sets {changes}, wrong query answers {wrong}, verdict errors {failures}', flush=True)
+        if stage == 'word':
+            if (changes or 'gap1' not in wrong or set(wrong) != failures.keys()
+                    or any(value != 'proved, expected failed' for value in failures.values())):
+                raise ValueError('the word fault must falsely prove gap1 with the correct translation')
+        elif stage == 'translation':
+            if changes.keys() != {'gap2'} or wrong or failures:
+                raise ValueError('the translation fault must change gap2 while preserving all verdicts and valid witnesses')
+        elif changes or wrong or failures:
+            raise ValueError('solver query or answer differs from exhaustive execution')
+    count = sum(map(len, broken.values()))
+    print(f'check_translation: {len(examples)} contracts, 65536 inputs each, {count} violating rows, '
+          f'{len(stages)-1} injected faults caught')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('silk')
+    parser.add_argument('--out', type=Path, default=Path(common.TEMP) / 'translation-check')
+    parser.add_argument('--faults', action='store_true')
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    if any(args.out.iterdir()):
+        parser.error('use a new or empty --out directory')
+    check(args.silk, args.out, args.faults)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

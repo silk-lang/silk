@@ -59,6 +59,11 @@ def corpus(folder):
     }}
 ''')
     source = folder / 'finite.silk'
+    write_probe(source, functions, calls)
+    return source, cases
+
+
+def write_probe(source, functions, calls):
     source.write_text(''.join(functions) + '''extern fn putchar(c: i32) -> i32
 fn main() -> i32 {
   for (var n = 0u32; n < 65536; n++) {
@@ -68,7 +73,6 @@ fn main() -> i32 {
   return 0
 }
 ''')
-    return source, cases
 
 
 def oracle(cases):
@@ -110,7 +114,7 @@ def verify(silk, source, flags, log, answers, expected):
     actual = {n.split('.')[-1]: outcome for outcome, n in rows}
     if result.code != 1 or len(rows) != len(answers) or actual.keys() != answers.keys():
         raise ValueError(f'incomplete finite check, exit {result.code}, {rows}. See {log}')
-    witnesses = dict(re.findall(r'error: this `ensures` does not hold\n  in the contract of `finite\.(\w+)`'
+    witnesses = dict(re.findall(rf'error: this `ensures` does not hold\n  in the contract of `{re.escape(source.stem)}\.(\w+)`'
                                 r'\n  with ([^\n]*)', result.text))
     if re.search(r' [1-9]\d* rejected this run$', result.text, re.M):
         raise ValueError(f'SAT certificate rejected, see {log}')
@@ -138,19 +142,29 @@ FAULTS = [
 ]
 
 
-def check_faults(silk, folder, source, answers, expected):
+def inject(silk, case, module, original, fault):
+    """Change a single site on a private copy, restoring it before testing another fault."""
     root = Path(common.TEMP) / 'src'
-    shutil.copytree(Path(common.REPO) / 'compiler/src', root)
-    arithmetic = root / 'lang/verify/arithmetic.silk'
-    clean = arithmetic.read_text()
-    for case, original, fault in FAULTS:
-        if clean.count(original) != 1:
-            raise ValueError(f'update the {case} fault, source changed')
-        arithmetic.write_text(clean.replace(original, fault))
-        mutant = str(Path(common.TEMP) / case)
+    if not root.exists():
+        shutil.copytree(Path(common.REPO) / 'compiler/src', root)
+    path = root / f'lang/verify/{module}.silk'
+    clean = path.read_text()
+    if clean.count(original) != 1:
+        raise ValueError(f'update the {case} fault, source changed')
+    mutant = str(Path(common.TEMP) / case)
+    try:
+        path.write_text(clean.replace(original, fault))
         built = common.build(silk, str(root / 'main.silk'), mutant, '--backend=direct', '-O0', root=str(root))
-        if built.code:
-            raise ValueError(f'fault {case} did not build: {built.text}')
+    finally:
+        path.write_text(clean)
+    if built.code:
+        raise ValueError(f'fault {case} did not build: {built.text}')
+    return mutant
+
+
+def check_faults(silk, folder, source, answers, expected):
+    for case, original, fault in FAULTS:
+        mutant = inject(silk, case, 'arithmetic', original, fault)
         failures = verify(mutant, source, ['-O0', '-j', '1'], folder / f'fault-{case}.log', answers, expected)
         if failures.get(case) != 'proved, expected failed':
             raise ValueError(f'fault {case} did not trigger the intended false proof: {failures}')

@@ -14,6 +14,7 @@ to run after which change, what each cannot see, and what is still open.
     tools/verify/corpus.py path/to/silk           # programs that try to break the borrow checker
     tools/verify/fuzz_programs.py path/to/silk    # random programs: proofs against real runs
     tools/verify/fuzz_solver.py path/to/silk      # random contracts: Silk against Z3
+    tools/verify/check_translation.py path/to/silk # complete counterexample sets against native execution
     tools/verify/check_rules.py path/to/silk      # rewrite rules against Z3
     tools/verify/compare_z3.py path/to/silk       # the questions of the real contracts against Z3
     tools/verify/mutate.py path/to/silk           # changes that no contract notices
@@ -25,7 +26,7 @@ checkout. The rest of each tool is explained by `--help`.
 
 Needs Python 3.12 or newer and Linux; `gaps.py` needs `valgrind` for run rows
 (use `--verify-only` to skip them), and
-`fuzz_solver.py`, `check_rules.py` and `compare_z3.py` need Z3
+`check_translation.py`, `fuzz_solver.py`, `check_rules.py` and `compare_z3.py` need Z3
 (`python3 -m pip install z3-solver`). Python, because Z3 has a package for it
 and the rest only starts programs and compares what they print.
 

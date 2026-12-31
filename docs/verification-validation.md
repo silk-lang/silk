@@ -64,8 +64,8 @@ measurements, timeouts and nonzero tool exits fail the campaign.
 |---|---|---|
 | `pr` | Changes to verifier sources, contract handling, verifier tools or the check setup run the finite probe and existing `lang.verify` regression tests. | Unexpected verdicts, skipped tests or wrong witnesses. |
 | `release` | Before publication, the Linux release binary runs the probe and verifies `stdlib/tests.silk` and `compiler/src/main.silk` for Linux x86-64 and macOS arm64. | Unresolved proofs, missing timing rows or rejected SAT refutations fail. Partial proofs are counted separately and cover returning executions only. The macOS check cross-targets the proofs. Native execution takes place on Linux. |
-| `nightly` | Monday through Saturday at 03:23 UTC, the probe plus generated Silk programs, cache edits, independent formulas for Z3 and rewrite rules checked by Z3. | Wrong proofs, invalid witnesses, stale results, rewrite mismatches and open questions. |
-| `weekly` | Sunday at 03:23 UTC, nightly checks plus two injected verifier faults, exported SMT questions, verifier gaps, source coverage and contract mutation. | Any missed injected fault, contradiction, previously correct gap that regressed or mutation timeout fails. Review survivors and open gaps even on a green run. |
+| `nightly` | Monday through Saturday at 03:23 UTC, the probe plus complete counterexample sets, generated Silk programs, cache edits, independent formulas for Z3 and rewrite rules checked by Z3. | Wrong proofs, invalid witnesses, stale results, rewrite mismatches and open questions. |
+| `weekly` | Sunday at 03:23 UTC, nightly checks plus four injected verifier faults, exported SMT questions, verifier gaps, source coverage and contract mutation. | Any missed injected fault, contradiction, previously correct gap that regressed or mutation timeout fails. Review survivors and open gaps even on a green run. |
 
 The [workflow](../.github/workflows/verification.yml) uses one Linux compiler
 per run and cancels superseded PR runs. PRs skip Z3 and the long campaigns.
@@ -87,12 +87,54 @@ a witness indexing a false row in the checked table. The two runs use one
 and four verifier workers. This exhausts these particular domains and
 provides 2,097,152 comparisons across the two builds.
 
-The weekly fault check changes XOR to OR, then signed less-than to unsigned
+The weekly finite probe changes XOR to OR, then signed less-than to unsigned
 less-than, in separate builds from private copies of the compiler sources.
 Each must produce a specified false proof that the same oracle detects.
 A stale injection location, build failure or unknown answer fails the control.
 The original sources stay intact. Inspect `finite.silk`, `finite-O*.log`
 and `fault-*.log` for the clean and faulty results.
+
+### Checking source translation and word-level answers
+
+The nightly [translation check](../tools/verify/check_translation.py) compares
+**every counterexample** to the corresponding solver question. It runs
+12 contracts over all 65,536 byte pairs. Subtraction, a weighted sum, integer
+division and remainder each have a true bound and two tighter, false bounds.
+Native Silk executes the body when its precondition holds. Python checks
+the result and predicate for each row, including the decision to skip
+out-of-domain inputs. There are 301 violations across the eight false claims.
+
+Z3 searches for a pair accepted by exactly one of the exported violation
+formula and the table of failing rows. It also checks the preconditions
+against independent predicates and checks that the division trap is
+unreachable. Silk's query answer, contract verdict and any reported witness
+must agree with the table. The clean run requires zero SAT refutations,
+so these examples exercise reasoning before SAT can establish a proof.
+An undecided equivalence, missing question or changed query layout fails
+the check. Inspect `translation/clean.log` and the corresponding SMT files
+under `translation/clean/`.
+
+The weekly run also builds two controlled variants in private source trees.
+
+* Doubling the required gap in a word-level inequality must falsely prove
+  `gap1`. The translated questions must still describe every failing input.
+* Forcing the subtrahend to be odd during translation must change the set
+  for `gap2` while preserving all verdicts and valid reported witnesses.
+  For example, `217 - 8` is 209 and violates the strict bound of 209.
+  The changed translation computes `217 - 9`, which hides that violation.
+
+Run both controls locally with the same Z3 installation as the scheduled jobs.
+
+```sh
+build/checks/bin/python tools/verify/check_translation.py "$silk" --faults --out build/translation-check
+```
+
+These checks cover the primary obligations of the selected straight-line
+functions. They rely on the association of exported variables with the two
+arguments in declaration order. They leave general control flow, memory
+and other operations outside this check.
+
+### Other campaigns
 
 [The other tools](../tools/verify/README.md) explore different failure modes.
 Generated formulas check the solver independently of Silk's SMT export.
