@@ -632,6 +632,20 @@ control indexed by an ordinary number. Both affected methods changed
 from `proved` to `unknown`. The caller became `conditional` and the
 control still proves. Revision 27 invalidates earlier cached proofs.
 
+### Checking the returned value independently
+
+With `--check-solver`, the verifier checks whether a plain return
+register depends on a modeled input address after the interface analysis
+accepts the method. See the [argument and limits](proof-certificates.md).
+In a private build with the address analyses from `24f3a88d5`, the
+ordinary run accepted all eleven affected methods across the fill,
+copy and index examples, including variants with shared references.
+The extra check withheld all eleven proofs, left each caller conditional
+and accepted all three independent controls. Z3 agreed on the eleven
+differences in the exported expressions. This experiment tests a second
+way to catch mistakes in the analysis. The two checks still share
+the compiler's lowering and memory model.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
