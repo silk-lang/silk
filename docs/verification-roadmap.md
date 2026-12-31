@@ -1396,14 +1396,32 @@ arguments in the generated call. All six cases then stayed unknown
 on every target. The other 255 cases kept their outcomes and Z3
 agreed on 1,444 exported questions.
 
+### Checking the contract's first local copy
+
+A private build copied the second input into the first local slot.
+The contract and its body then agreed on the wrong value. On macOS
+arm64, Windows x86-64 and wasm64 the previous verifier proved six
+false claims per target, including a method, an ambient default and
+the last bytes of 129-byte and 4,096-byte inputs. A second experiment
+changed just the last byte in the recorded slot history after the
+parameter marker. The same two last-byte claims also proved.
+
+Checking the input before the marker and preserving the described
+history up to the call leaves all affected cases unknown in both
+modes. Linux x86-64 used a different path in these examples and kept
+the correct results. All 269 intact cases and the standard library
+kept their outcomes on all four targets. Z3 agreed on 1,522 exported
+questions. This still depends on matching the correct source parameter
+to each marker and on the rules for modeling exclusive fields.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Establish how each returned word and byte corresponds to the declared
-   source result. Check how the initial local copy of each parameter
-   relates to its incoming value before the contract describes it.
+   source result. Check how scalar stores and parameter markers
+   relate to the incoming values and the declared parameter order.
 3. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule

@@ -331,9 +331,30 @@ For an argument passed by value in memory, the incoming and outgoing
 addresses can differ. The checker compares the contents immediately
 before the contract calls its body. It uses the incoming argument's
 ABI size or the size of the local copy identified at the parameter
-marker. If both exist the sizes must agree. When the contract first
-copies its input to a local, the comparison starts there so it sees
-the replacements installed for exclusive references.
+marker. If both exist the sizes must agree.
+
+When a contract copies an indirect parameter into a local slot, two
+comparisons are necessary. Before the first contract instruction the
+checker records the incoming address and history for each such copy.
+At the parameter marker, before assuming any type facts, the source
+must still have that history. The marker must name the base of the
+expected new slot of the exact size. The checker compares its bytes
+with the recorded input using the rules below. This applies both
+when proving a contract and when using it at another call.
+
+Describing the value can replace exclusive references with fresh
+addresses. The checker records the slot and its history immediately
+after that step. At the call the path must extend the path of the
+marker, and the same slot must still be live with that history.
+The second comparison starts at this described slot and checks the
+bytes forwarded to the body. Checking only this second equality could
+accept two copies of the same incorrect value.
+
+This argument assumes the compiler correctly associates source
+parameters with incoming argument positions, copies and markers in
+SSA. The verifier recognizes a full copy from an argument to a fixed
+slot followed by its marker. These comparisons alone do not validate
+that mapping or the replacements during description.
 
 Identical addresses describe the same bytes in that state. Otherwise
 both ranges must lie at known offsets within live, bounded stack slots
