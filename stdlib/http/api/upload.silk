@@ -1,0 +1,187 @@
+import std.io { Reader }
+// Streaming HTTP/1.1 requests own their connection. Never pool or replay a
+// partially written body, even when the peer rejects the request early.
+import std.http.api { Contract, Channel, Empty, Input, Flow, Spec }
+import std.http.api.client as Client { Error }
+import std.http.message as message { Incoming, Message }
+import std.http.pool { Pool, Entry, TcpStream }
+import std.http.head { Header, validValue }
+import std.http.http2_connection { overTls }
+import std.mem.allocator { AllocRef }
+import std.collections { ByteBuf }
+import std.json.typed
+import std.text
+
+pub fn record<T, O>(a: AllocRef, feed: Channel<T, O>, item: &T) -> Result<ByteBuf, Error> {
+  if (feed.flow == Flow.Bytes) return .Err(.Contract)
+  var data = ByteBuf.new(a)
+  if let .Err(_) = typed.encodeWithSchemaToBuf(feed.item, item, &mut data) { return .Err(.InvalidInput) }
+  if (data.len() > feed.recordLimit) return .Err(.InvalidInput)
+  if (feed.flow == Flow.Events) {
+    var event = ByteBuf.new(a)
+    try Client.append(&mut event, "data: ")
+    try Client.append(&mut event, data.asStr())
+    try Client.append(&mut event, "\n\n")
+    return .Ok(event)
+  }
+  try Client.append(&mut data, "\n")
+  return .Ok(data)
+}
+
+pub owned struct Writer<C> {
+  a: AllocRef,
+  entry: Option<Entry<C>>,
+  remaining: usize,
+  framing: Incoming,
+  reply: Message,
+  spec: Option<Spec>,
+}
+
+pub fn start<C>(pool: &mut Pool<C>, a: AllocRef, method: str, url: str, headers: &[Header], limit: usize) -> Result<Writer<C>, Error> {
+  var entry = match pool.openUpload(method, url, headers) { .Ok(v) => v, .Err(e) => { return .Err(.Transport(e)) }, }
+  var w: Writer<C> = {
+    a, .Some(entry), limit, Incoming.response(65536, false), Message.new(a), .None
+  }
+  return .Ok(w)
+}
+
+pub fn begin<C, T, P, Q, H, E, F, Z: 'static>(client: &mut Client.Client<Pool<C>>, feed: Channel<T, Contract<P, Q, H, Empty, Empty, E, F, Z>>, input: &Input<P, Q, H, Empty>) -> Result<Writer<C>, Error> {
+  var ep = feed.endpoint
+  if (!feed.valid() || ep.spec.method == "GET") return .Err(.Contract)
+  var target = try Client.url(client.a, client.base, ep, &input.params, &input.query)
+  var fields = try client.fields(ep.headers, &input.headers)
+  var mime = ByteBuf.new(client.a)
+  try Client.append(&mut mime, feed.contentType())
+  try fields.add("Content-Type", mime)
+  try client.prepare(ep.spec, &mut fields)
+  var headers = try fields.list(client.a)
+  var w = try start(client.transport, client.a, ep.spec.method, target.asStr(), headers.asSlice(), feed.totalLimit)
+  w.spec = .Some(ep.spec)
+  return .Ok(w)
+}
+
+impl<C> Writer<C> {
+  pub fn cancel(self: &mut Self) { self.entry = .None }
+  pub fn ready(self: &mut Self) -> Result<bool, Error> {
+    if let .None = self.entry { return .Err(.InvalidInput) }
+    if (self.framing.started()) return .Ok(false)
+    var socket = &mut Type.payload(&mut self.entry, .Some).stream
+    var buf: [4096]u8 = {}
+    var n = 0usize
+    static if (Type.same<C, TcpStream>()) {
+      var got = match socket.tryRead(buf[..]) { .Ok(v) => v, .Err(_) => { return .Err(.Transport(.IoFailed)) }, }
+      if let .Some(count) = got { n = count } else return .Ok(true)
+    } else static if (overTls<C>()) {
+      var got = match socket.tryRead(buf[..]) { .Ok(v) => v, .Err(_) => { return .Err(.Transport(.IoFailed)) }, }
+      if let .Done(count) = got { n = count } else return .Ok(true)
+    } else { return .Ok(true) }
+    if (n == 0) return .Err(.Transport(.Incomplete))
+    if let .Err(e) = self.framing.feed(&mut self.reply, buf[..n]) { return .Err(.Transport(e)) }
+    return .Ok(!self.framing.started())
+  }
+  /// False means a final response is already available. Call finish.
+  pub fn write(self: &mut Self, data: &[u8]) -> Result<bool, Error> {
+    if (data.len > self.remaining) return .Err(.InvalidInput)
+    var at = 0usize
+    while (at < data.len) {
+      if (!(try self.ready())) return .Ok(false)
+      var end = data.len - at > 16384 ? at + 16384 : data.len
+      var socket = &mut Type.payload(&mut self.entry, .Some).stream
+      if let .Err(e) = message.chunk(socket, data[at..end]) {
+        if let .Ok(ready) = self.ready() { if (!ready) return .Ok(false) }
+        self.cancel()
+        return .Err(.Transport(e))
+      }
+      self.remaining -= end - at
+      at = end
+    }
+    return .Ok(true)
+  }
+  pub fn send<T, O>(self: &mut Self, feed: Channel<T, O>, item: &T) -> Result<bool, Error> {
+    if let .Some(spec) = self.spec {
+      if (spec.id != feed.endpoint.spec.id) return .Err(.Contract)
+    } else return .Err(.Contract)
+    var data = try record(self.a, feed, item)
+    return self.write(data.asBytes())
+  }
+  pub fn end(self: Self) -> Result<Message, Error> {
+    var w = self
+    if (try w.ready()) {
+      var socket = &mut Type.payload(&mut w.entry, .Some).stream
+      if let .Err(e) = message.chunk(socket, "") {
+        if (try w.ready()) return .Err(.Transport(e))
+      }
+    }
+    var socket = &mut Type.payload(&mut w.entry, .Some).stream
+    var buf: [4096]u8 = {}
+    while (!w.framing.done()) {
+      var n = match socket.readBytes(buf[..]) { .Ok(v) => v, .Err(_) => { return .Err(.Transport(.IoFailed)) }, }
+      if (n == 0) {
+        if let .Err(e) = w.framing.end() { return .Err(.Transport(e)) }
+      } else if let .Err(e) = w.framing.feed(&mut w.reply, buf[..n]) { return .Err(.Transport(e)) }
+    }
+    return .Ok(w.reply)
+  }
+  pub fn finish(self: Self) -> Result<Client.Response, Error> {
+    var spec = match self.spec { .Some(v) => v, .None => { return .Err(.Contract) }, }
+    var a = self.a
+    var msg = try self.end()
+    var h = match msg.head() { .Ok(v) => v, .Err(e) => { return .Err(.Transport(e)) }, }
+    return Client.inspect(a, spec, "", &h, msg.body())
+  }
+}
+
+/// Use a fresh delimiter absent from the payload. Write each returned piece
+/// to either transport, interleaving part() with slices of the file.
+pub owned struct Multipart {
+  marker: ByteBuf,
+  kind: ByteBuf,
+  buffer: ByteBuf,
+  started: bool,
+  done: bool,
+}
+impl Multipart {
+  pub fn new(a: AllocRef, boundary: str) -> Result<Self, Error> {
+    if (boundary.len == 0 || boundary.len > 70) return .Err(.InvalidInput)
+    for (var i = 0usize; i < boundary.len; i++) {
+      if let .None = text.findByte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_", boundary[i], 0) { return .Err(.InvalidInput) }
+    }
+    var m: Self = { ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a), false, false }
+    try Client.append(&mut m.marker, "--")
+    try Client.append(&mut m.marker, boundary)
+    try Client.append(&mut m.kind, "multipart/form-data; boundary=")
+    try Client.append(&mut m.kind, boundary)
+    return .Ok(m)
+  }
+  pub fn contentType(self: &Self) -> str { return self.kind.asStr() }
+  fn check(value: str) -> bool {
+    if (value.len > 255 || !validValue(value)) return false
+    if let .Some(_) = text.findByte(value, 34, 0) { return false }
+    if let .Some(_) = text.findByte(value, 92, 0) { return false }
+    return true
+  }
+  pub fn part(self: &mut Self, name: str, filename: str) -> Result<str, Error> {
+    if (self.done || name.len == 0 || !Self.check(name) || !Self.check(filename)) return .Err(.InvalidInput)
+    self.buffer.clear()
+    if (self.started) try Client.append(&mut self.buffer, "\r\n")
+    try Client.append(&mut self.buffer, self.marker.asStr())
+    try Client.append(&mut self.buffer, "\r\nContent-Disposition: form-data; name=\"")
+    try Client.append(&mut self.buffer, name)
+    if (filename.len > 0) {
+      try Client.append(&mut self.buffer, "\"; filename=\"")
+      try Client.append(&mut self.buffer, filename)
+    }
+    try Client.append(&mut self.buffer, "\"\r\n\r\n")
+    self.started = true
+    return .Ok(self.buffer.asStr())
+  }
+  pub fn finish(self: &mut Self) -> Result<str, Error> {
+    if (!self.started || self.done) return .Err(.InvalidInput)
+    self.buffer.clear()
+    try Client.append(&mut self.buffer, "\r\n")
+    try Client.append(&mut self.buffer, self.marker.asStr())
+    try Client.append(&mut self.buffer, "--\r\n")
+    self.done = true
+    return .Ok(self.buffer.asStr())
+  }
+}

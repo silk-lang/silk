@@ -294,7 +294,7 @@ impl SocketHandler for Room {
 
 ### HTTP/2 on the server
 
-The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. `response.upgrade` returns `Unsupported`. Set `options.http2` to false to refuse the protocol.
+The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. Set `options.extendedConnect = true` to accept WebSockets via RFC 8441 on a socket server. A negotiated `CONNECT` request supports `response.upgrade` with the empty subprotocol and returns 200. Set `options.http2` to false to refuse the protocol.
 
 - Some clients, such as Go's, send each cookie as a field of its own over HTTP/2. A request with about 90 cookies can then exceed the default `maxFields` and get 431. More than 128 fields end the connection.
 - A body that exceeds `maxBody` resets its stream. A client may send 64 KiB of each body at once. Four larger bodies of a connection get credit for all of `maxBody` at a time, and the others wait until one of those is answered. The bodies of a connection therefore hold at most four times `maxBody` and 64 KiB for each of the `maxStreams`, which is 8 MiB by default.
@@ -328,7 +328,7 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 ```
 
 - `run`, `runWorkers`, `runSockets` and `runSocketWorkers` work as in `Server`. All connections of the listener are TLS connections. For cleartext as well, bind a second `Server` and run it on its own thread.
-- Clients select HTTP/2 or HTTP/1.1 through ALPN. A client without ALPN gets HTTP/1.1, and one that offers neither protocol is rejected. WebSockets run over HTTP/1.1 (`wss://`).
+- Clients select HTTP/2 or HTTP/1.1 through ALPN. A client without ALPN gets HTTP/1.1, and one that offers neither protocol is rejected. WebSockets use HTTP/1.1 Upgrade or negotiated HTTP/2 extended CONNECT.
 - `headMs` bounds the handshake and the first request together. A failed or slow handshake affects only its own connection, and the handler does not see it. A stop drops connections that are still in their handshake or have not begun it.
 - Where a system cannot wait for a whole ClientHello, as on Windows, a client whose hello arrives in pieces may get HTTP/1.1.
 - A finished connection ends with `close_notify`.
