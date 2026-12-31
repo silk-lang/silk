@@ -1771,6 +1771,16 @@ struct whose only field is an array of nine addresses, and one that keeps
 a value that holds addresses as bytes, such as a `Mutex` of two `Vec`s.
 Both are accepted now.
 
+### Results of effects on macOS
+
+On `aarch64-apple-darwin` the contract of an `effect fn` was refused with
+"lowered contract markers do not match" if the result and the error together
+take 9 to 15 bytes, such as `Option<u32> ! bool`. They come back in two whole
+registers there, which are stored in a slot that is cleared before. The check
+that finds the failing branch did not know that clearing. It now accepts it,
+but only before the result is stored: later it would erase the tag. In a trial
+with 243 pairs of a result and an error, 29 were refused before and none is now.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
