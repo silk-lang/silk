@@ -8,7 +8,9 @@ import lang.borrow_check.cfg {
   BorrowDiagKind,
   BorrowCheckResult,
   BorrowFinding,
+  BorrowOp,
   BorrowOpKind,
+  EARLY_END,
   CallInfo,
   CallKind,
   CaptureUse,
@@ -580,6 +582,17 @@ fn hasLabel(id: u32, body: &TypedBody) -> bool {
 // =================================================================================================
 // 2. BodyCfgLowerer State & Scope / Label Helpers
 // =================================================================================================
+// Which of the locals `all` the local `place` may come to borrow, one per bit. One that was there before them could only
+// do so in an assignment. That is rare, and then they end with their block.
+fn borrowable(all: &[Ending], place: u32) -> u64 {
+  var before: u64 = 0
+  for (var i: usize = 0; i < all.len; i++) {
+    if (all[i].decl == place && all[i].isOwn) { return 1u64 << @cast<u64>(i) }
+    if (all[i].decl <= place) { before |= 1u64 << @cast<u64>(i) }
+  }
+  return before
+}
+
 struct LoopTarget {
   breakBlock: u32,
   continueBlock: u32,
@@ -798,6 +811,66 @@ const ANSWER_STATIC: u32 = 128
 // Besides the answer to ANSWER_STATIC: it is behind something exclusive.
 const STATIC_BEHIND: u32 = 1 << 16
 
+// The value has a raw pointer in it and no destructor.
+const ANSWER_ADDRESS: u32 = 1 << 17
+const ANSWER_HAS_ADDRESS: u32 = 1 << 18
+
+// How many locals can wait for their last use at a time, one per bit of `reaches`.
+const MOST_ENDINGS: usize = 64
+
+// The end of a statement: where its operations end, or `NO_BLOCK` if nothing comes after it.
+struct StmtEnd { stmt: u32, block: u32, op: u32 }
+
+// A local whose drop only frees memory, in a block that is being lowered.
+struct Ending {
+  decl: u32,
+  // Whether the statement being lowered uses it, or something that may borrow it.
+  isUsed: bool,
+  isReached: bool,
+  // The last statement of the block that does.
+  last: StmtEnd,
+  lastReached: StmtEnd,
+  // How many loops and `switch` statements are around it.
+  jumps: usize,
+  // Whether it can never borrow another of these locals.
+  isOwn: bool,
+}
+
+// A block that leaves the function, so that also the locals of the blocks around it can end in it.
+struct LeavingBlock {
+  // Its place in `leavingEnds`, or `NOT_LEAVING`.
+  from: usize,
+  // Which of the locals around the statement that it is in uses before it, and which it reaches.
+  isUsed: u64,
+  isReached: u64,
+}
+const NOT_LEAVING: usize = ~0usize
+
+/// Whether a value of type `ty` has a raw pointer in it that nobody tracks. The fields of a value with a destructor
+/// belong to it.
+fn holdsAddress(types: &TypeArena, ty: TypeId, depth: u32) -> bool {
+  var u = stripTypeWrappers(types, ty)
+  while (u.isValid() && types.node(u).kind == TypeKind.Array) { u = stripTypeWrappers(types, types.node(u).inner) }
+  if (!u.isValid() || u.index < SCALAR_COUNT) { return false }
+  const n = types.node(u)
+  if (n.kind == TypeKind.Pointer) { return true }
+  if (n.kind != TypeKind.Tag || !n.tag.isValid() || types.hasDrop(u)) { return false }
+  const rec = types.tagRecord(n.tag)
+  if (rec.isDynFatPtr || rec.isSliceFatPtr || rec.isClosureFatPtr || rec.isEffectVal || rec.isStaticVec || rec.isStaticStr) { return false }
+  if (rec.kind == TagKind.Enum && !rec.isTaggedEnum) { return false }
+  // Only unsafe code makes the handle of an allocator that is not there for the whole program.
+  if (rec.identity.ownerModule.asStr() == "std.mem.allocator") { return false }
+  if (depth == 0) { return true }
+  if (rec.isTaggedEnum) {
+    const variants = rec.variants.asSlice()
+    for (var i: usize = 0; i < variants.len; i++) { if (holdsAddress(types, variants[i].payloadTy, depth - 1)) { return true } }
+    return false
+  }
+  const fields = rec.fields.asSlice()
+  for (var i: usize = 0; i < fields.len; i++) { if (holdsAddress(types, fields[i].ty, depth - 1)) { return true } }
+  return false
+}
+
 struct TypeAnswers {
   strictUnsafe: bool,
   slots: [32]TypeAnswer,
@@ -837,6 +910,14 @@ impl TypeAnswers {
     const found = self.slot(ty)
     if ((found.bits & ANSWER_DROP) == 0) { found.bits |= types.hasDrop(ty) ? ANSWER_DROP | ANSWER_DROP << 8 : ANSWER_DROP }
     return (found.bits & ANSWER_DROP << 8) != 0
+  }
+
+  /// `holdsAddress`.
+  fn hasAddress(self: &mut Self, types: &TypeArena, ty: TypeId) -> bool {
+    if (!ty.isValid() || ty.index < SCALAR_COUNT) { return false }
+    const found = self.slot(ty)
+    if ((found.bits & ANSWER_ADDRESS) == 0) { found.bits |= holdsAddress(types, ty, 4) ? ANSWER_ADDRESS | ANSWER_HAS_ADDRESS : ANSWER_ADDRESS }
+    return (found.bits & ANSWER_HAS_ADDRESS) != 0
   }
 
   /// `structFieldCount`.
@@ -899,6 +980,18 @@ owned struct BodyCfgLowerer<'a, 'f> {
   curBlock: u32,
   terminated: bool,
   scopeLocals: Vec<u32>,
+  /// The locals of the blocks around that may end before their block.
+  endings: Vec<Ending>,
+  /// For the innermost `LeavingBlock` `last` and `lastReached` of each of the locals around it.
+  leavingEnds: Vec<StmtEnd>,
+  /// The places that can hold a borrow and are used in the statement being lowered.
+  used: Vec<u32>,
+  /// By place, which of `endings` it may borrow: a statement used both.
+  reaches: Vec<u64>,
+  /// How many scopes are open in the statements of the innermost block, or 0 outside one.
+  blockScope: usize,
+  /// Whether a local can end early here: 0 for not known yet, 1 for no, 2 for yes.
+  endsEarly: u8,
   /// The next effect is run where it is made.
   runsHere: bool,
   scopeStarts: Vec<usize>,
@@ -1043,6 +1136,12 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       .curBlock = entry,
       .terminated = false,
       .scopeLocals = Vec<u32>.new(a),
+      .endings = Vec<Ending>.new(a),
+      .leavingEnds = Vec<StmtEnd>.new(a),
+      .used = Vec<u32>.new(a),
+      .reaches = Vec<u64>.new(a),
+      .blockScope = 0,
+      .endsEarly = nested || !strictUnsafe ? 1 : 0,
       .runsHere = false,
       .scopeStarts = Vec<usize>.new(a),
       .tempScopes = Vec<usize>.new(a),
@@ -1181,6 +1280,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     }
     if ((declId & 0x80000000u32) == 0) {
       const known = !self.nested && @cast<usize>(declId) < body.localDecls.len()
+      if (known && !self.endings.isEmpty()) { try self.noteUse(declId) }
       return .Ok(known ? declId : NO_PLACE)
     }
     {
@@ -1188,7 +1288,9 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
       var i: usize = 0
       while (i < sm.len) {
         if (sm[i].declId == declId) {
-          return .Ok(sm[i].placeId)
+          const known = sm[i].placeId
+          if (!self.endings.isEmpty()) { try self.noteUse(known) }
+          return .Ok(known)
         }
         i = i + 1
       }
@@ -1203,6 +1305,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     self.cfg.places.asMutSlice()[@cast<usize>(pid)].stmtDeclId = declId
     self.cfg.setTy(pid, ty)
     try self.synthLocals.push(SynthLocalMap { .declId = declId, .placeId = pid })
+    if (!self.endings.isEmpty()) { try self.noteUse(pid) }
     return .Ok(pid)
   }
 
@@ -3756,6 +3859,7 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
     if (!self.nested && ex.kind == .DeclRef && ex.declScopeDepth > 0 && ex.declId < body.localDecls.len()) {
       if (self.repeatable.isEmpty()) { _ = try self.findRepeatable(body, types) }
       if (*self.repeatable.at(ex.declId)) {
+        if (!self.endings.isEmpty()) { try self.noteUse(ex.declId) }
         _ = try self.cfg.emitRead(self.curBlock, ex.declId, ex.span)
         return .Ok(ex.declId)
       }
@@ -4613,13 +4717,207 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
   ) -> Result<bool, AllocError> {
     var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
     _ = try self.pushScope()
+    const around = self.blockScope
+    const first = self.endings.len()
+    self.blockScope = self.scopeStarts.len()
     var children = body.stmtChildren.asSlice()
+    var leaving: LeavingBlock = { .from = NOT_LEAVING, .isUsed = 0, .isReached = 0 }
+    if (first > 0 && st.childrenLen > 2) { leaving = try self.enterLeaving(children[@cast<usize>(st.childrenStart + st.childrenLen - 1)], body) }
     var ci: u32 = 0
     while (ci < st.childrenLen) {
-      _ = try self.lowerStmt(children[@cast<usize>(st.childrenStart + ci)], body, types)
+      const child = children[@cast<usize>(st.childrenStart + ci)]
+      _ = try self.lowerStmt(child, body, types)
+      if (!self.endings.isEmpty()) {
+        try self.noteLastUses(first, child)
+        if (leaving.from != NOT_LEAVING) { self.noteLeavingUses(first, child, &mut leaving) }
+      }
       ci = ci + 1
     }
+    if (self.endings.len() > first || leaving.from != NOT_LEAVING) {
+      try self.askForEnds(first, children[@cast<usize>(st.childrenStart)..@cast<usize>(st.childrenStart + st.childrenLen)], leaving.from, body, st.span)
+    }
+    if (leaving.from != NOT_LEAVING) { self.exitLeaving(first, &leaving) }
+    self.blockScope = around
     return self.popScope(st.span)
+  }
+
+  /// The local `decl` may end before its block does. `stmt` declares it.
+  fn addEnding(self: &mut Self, decl: u32, stmt: u32, isOwn: bool) -> Result<bool, AllocError> {
+    const at = self.endings.len()
+    if (at == MOST_ENDINGS) { return .Ok(true) }
+    const none: StmtEnd = { .stmt = stmt, .block = NO_BLOCK, .op = 0 }
+    try self.endings.push({
+      .decl = decl, .isUsed = true, .isReached = false, .last = none, .lastReached = none, .jumps = self.loopStack.len(), .isOwn = isOwn,
+    })
+    while (self.reaches.len() <= @cast<usize>(decl)) { try self.reaches.push(0) }
+    self.reaches.asMutSlice()[decl] = 1u64 << @cast<u64>(at)
+    return .Ok(true)
+  }
+
+  /// Starts a block with the last statement `last`. If that is a `return`, nothing that comes behind the block runs
+  /// after it, and a local around it can end after its last use in the block.
+  fn enterLeaving(self: &mut Self, last: u32, body: &TypedBody) -> Result<LeavingBlock, AllocError> {
+    var b: LeavingBlock = { .from = NOT_LEAVING, .isUsed = 0, .isReached = 0 }
+    if (body.stmts.asSlice()[last].kind != StmtKind.Return) { return .Ok(b) }
+    b.from = self.leavingEnds.len()
+    const none: StmtEnd = { .stmt = last, .block = NO_BLOCK, .op = 0 }
+    const all = self.endings.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      if (all[i].isUsed) { b.isUsed |= 1u64 << @cast<u64>(i) }
+      if (all[i].isReached) { b.isReached |= 1u64 << @cast<u64>(i) }
+      all[i].isUsed = false
+      all[i].isReached = false
+      try self.leavingEnds.push(none)
+      try self.leavingEnds.push(none)
+    }
+    return .Ok(b)
+  }
+
+  /// `noteLastUses` for the first `count` locals, those around the block `b`.
+  fn noteLeavingUses(self: &mut Self, count: usize, stmt: u32, b: &mut LeavingBlock) {
+    const end: StmtEnd = {
+      .stmt = stmt, .block = self.terminated ? NO_BLOCK : self.curBlock, .op = @cast<u32>(self.cfg.blocks.asSlice()[self.curBlock].ops.len())
+    }
+    const all = self.endings.asMutSlice()
+    const ends = self.leavingEnds.asMutSlice()
+    for (var i: usize = 0; i < count; i++) {
+      if (!all[i].isUsed && !all[i].isReached) { continue }
+      const bit = 1u64 << @cast<u64>(i)
+      if (all[i].isUsed) {
+        ends[b.from + 2 * i] = end
+        b.isUsed |= bit
+      }
+      ends[b.from + 2 * i + 1] = end
+      b.isReached |= bit
+      all[i].isUsed = false
+      all[i].isReached = false
+    }
+  }
+
+  /// What the block used, the statement that it is in used.
+  fn exitLeaving(self: &mut Self, count: usize, b: &LeavingBlock) {
+    const all = self.endings.asMutSlice()
+    for (var i: usize = 0; i < count; i++) {
+      all[i].isUsed = (b.isUsed >> @cast<u64>(i) & 1) != 0
+      all[i].isReached = (b.isReached >> @cast<u64>(i) & 1) != 0
+    }
+    self.leavingEnds.truncate(b.from)
+  }
+
+  /// The statement being lowered uses `place`.
+  fn noteUse(self: &mut Self, place: u32) -> Result<bool, AllocError> {
+    const node = &self.cfg.places.asSlice()[place]
+    if (!node.canHoldLoan) { return .Ok(true) }
+    if (node.hasDrop) {
+      const all = self.endings.asMutSlice()
+      for (var i = all.len; i > 0; i--) {
+        if (all[i - 1].decl != place) { continue }
+        all[i - 1].isUsed = true
+        break
+      }
+    }
+    try self.used.push(place)
+    return .Ok(true)
+  }
+
+  /// Notes for the locals from `first` on that `stmt` uses that this was their last use so far. For all locals notes
+  /// what may borrow them now.
+  fn noteLastUses(self: &mut Self, first: usize, stmt: u32) -> Result<bool, AllocError> {
+    const all = self.endings.asMutSlice()
+    const used = self.used.asSlice()
+    if (used.len > 0) {
+      while (self.reaches.len() < self.cfg.places.len()) { try self.reaches.push(0) }
+      const reaches = self.reaches.asMutSlice()
+      const places = self.cfg.places.asSlice()
+      var met: u64 = 0
+      for (var i: usize = 0; i < used.len; i++) { met |= reaches[used[i]] }
+      for (var i: usize = 0; i < used.len; i++) { reaches[used[i]] |= met & borrowable(all, places[used[i]].rootLocal) }
+      for (var i: usize = 0; i < all.len; i++) { if ((met >> @cast<u64>(i) & 1) != 0) { all[i].isReached = true } }
+      self.used.clear()
+    }
+    const end: StmtEnd = {
+      .stmt = stmt, .block = self.terminated ? NO_BLOCK : self.curBlock, .op = @cast<u32>(self.cfg.blocks.asSlice()[self.curBlock].ops.len())
+    }
+    for (var i = first; i < all.len; i++) {
+      if (all[i].isUsed) { all[i].last = end }
+      if (all[i].isUsed || all[i].isReached) { all[i].lastReached = end }
+      all[i].isUsed = false
+      all[i].isReached = false
+    }
+    return .Ok(true)
+  }
+
+  /// Asks for each local from `first` on whether something borrows it after its last use, and after that of all that may
+  /// borrow it. `stmts` are those of their block. After the last of them they end anyway. Asks the same for the locals
+  /// around the block if `leaving` is its place in `leavingEnds`.
+  fn askForEnds(self: &mut Self, first: usize, stmts: &[u32], leaving: usize, body: &TypedBody, span: Span) -> Result<bool, AllocError> {
+    var asked = Vec<StmtEnd>.new(self.alloc)
+    const last = stmts[stmts.len - 1]
+    while (self.endings.len() > first) {
+      const e = match self.endings.pop() { .Some(v) => v, .None => { break } }
+      try self.askForEnd(e.decl, e.last, e.lastReached, last, &mut asked, span)
+    }
+    if (leaving == NOT_LEAVING) { return .Ok(true) }
+    // It is not worth more code to end just before a `return` that does nothing else.
+    const result = body.stmts.asSlice()[last].exprId
+    const isPlain = result == NO_EXPR || body.typed.exprs.asSlice()[result].kind <= ExprKind.EnumConstRef
+    for (var i = first; i > 0; i--) {
+      const e = *self.endings.at(i - 1)
+      // A jump out of a loop around the block could lead to another use.
+      if (e.jumps != self.loopStack.len()) { continue }
+      const end = *self.leavingEnds.at(leaving + 2 * (i - 1))
+      const reached = *self.leavingEnds.at(leaving + 2 * (i - 1) + 1)
+      if (isPlain && (end.stmt == stmts[stmts.len - 2] || reached.stmt == stmts[stmts.len - 2])) { continue }
+      try self.askForEnd(e.decl, end, reached, last, &mut asked, span)
+    }
+    return .Ok(true)
+  }
+
+  fn askForEnd(
+    self: &mut Self, decl: u32, used: StmtEnd, reached: StmtEnd, last: u32, asked: &mut Vec<StmtEnd>, span: Span,
+  ) -> Result<bool, AllocError> {
+    for (var k = 0; k < 2; k++) {
+      const end = k == 0 ? used : reached
+      if (end.stmt == last || end.block == NO_BLOCK || (k == 1 && end.stmt == used.stmt)) { continue }
+      // The operations asked before moved the ones behind them.
+      var at = @cast<usize>(end.op)
+      for (var i: usize = 0; i < asked.len(); i++) { if (asked.at(i).block == end.block && asked.at(i).op <= end.op) { at++ } }
+      const ask: BorrowOp = {
+        .kind = BorrowOpKind.StorageDead, .dstPlace = NO_PLACE, .srcPlace = decl, .loanId = NO_LOAN,
+        .argsStart = @cast<u32>(self.cfg.earlyEnds.len()), .argCount = 0, .sourceExprId = NO_EXPR, .span = span, .info = EARLY_END,
+      }
+      try self.cfg.blocks.asMutSlice()[end.block].ops.insert(at, ask)
+      try self.cfg.earlyEnds.push({ .stmt = end.stmt, .decl = decl })
+      try asked.push(end)
+    }
+    return .Ok(true)
+  }
+
+  /// Whether the locals of the body can end before their blocks. Code that works with raw pointers relies on where a
+  /// block ends, and jumps can come back to a use.
+  fn canEndEarly(self: &mut Self, body: &TypedBody, types: &TypeArena) -> bool {
+    if (self.endsEarly == 0) { self.endsEarly = !self.cfg.isUnsafe && self.isTracked(body, types) ? 2 : 1 }
+    return self.endsEarly == 2
+  }
+
+  fn isTracked(self: &mut Self, body: &TypedBody, types: &TypeArena) -> bool {
+    if (!body.labels.isEmpty()) { return false }
+    const stmts = body.stmts.asSlice()
+    for (var i: usize = 0; i < stmts.len; i++) { if (stmts[i].kind == StmtKind.UnsafeBlock) { return false } }
+    const exprs = body.typed.exprs.asSlice()
+    // An address that becomes a number at once leads nowhere.
+    var addresses: usize = 0
+    var numbers: usize = 0
+    for (var i: usize = 0; i < exprs.len; i++) {
+      const ex = &exprs[i]
+      if (ex.kind == ExprKind.UnsafeBlock) { return false }
+      if (self.answers.hasAddress(types, ex.ty)) {
+        addresses++
+      } else if (ex.kind == ExprKind.Cast && ex.lhs < exprs.len && self.answers.hasAddress(types, exprs[ex.lhs].ty)) {
+        numbers++
+      }
+    }
+    return addresses == numbers
   }
 
   fn lowerStmtDecl(
@@ -4649,6 +4947,10 @@ impl<'a, 'f> BodyCfgLowerer<'a, 'f> {
         }
         // After its initializer, whose environments it may hold and which outlive it.
         try self.scopeLocals.push(st.localDeclIdx)
+        if (!self.endings.isEmpty()) { try self.noteUse(st.localDeclIdx) }
+        const hasDrop = self.cfg.places.asSlice()[st.localDeclIdx].hasDrop
+        if (hasDrop && self.endsEarly != 1 && self.scopeStarts.len() == self.blockScope && !ld.isVla && types.dropOnlyFrees(ld.ty)
+          && self.canEndEarly(body, types)) { try self.addEnding(st.localDeclIdx, stmtId, types.holdsOwnOnly(ld.ty)) }
       }
     }
     return .Ok(true)

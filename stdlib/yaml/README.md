@@ -114,19 +114,20 @@ source is released.
 
 ```silk
 import std.schema.yaml
-import std.schema { Schema, builder, build, field }
+import std.schema as Schema
 import std.mem.allocator { AllocRef }
 
 struct Service<'a> { pub name: str<'a>, pub port: u16 }
-const SERVICE: Schema<Service> = build<Service>(field<Service>(builder<Service>(), .port,
-  { .alias = "listen", .hasMinInt = true, .minInt = 1 }))
+const ServiceSchema = Schema.Struct<Service>({
+  .port = Schema.Int |> Schema.atLeast(1) |> Schema.fromKey("listen"),
+})
 
 fn port(a: AllocRef) -> Option<u16> {
   var doc = match yaml.parse(a, "name: api\nlisten: 443") {
     .Ok(v) => v, .Err(_) => { return .None },
   }
   var service: Service = {}
-  match yaml.decodeWithSchema(SERVICE, &doc, &mut service) {
+  match yaml.decodeWithSchema(ServiceSchema, &doc, &mut service) {
     .Ok(_) => { return .Some(service.port) },
     .Err(_) => { return .None },
   }
