@@ -763,6 +763,15 @@ checks whether the shifts preserve the value. Across four targets all
 152 results agreed with the unmodified compiler and their expected
 outcomes, including 48 intentionally false contracts.
 
+### Requiring evidence from each worker
+
+In a private build a worker received a zero replay budget despite
+`--check-solver`. The previous collector accepted four proofs with
+zero reachability models. The [updated collector](proof-certificates.md#accepting-a-worker-result)
+reported four unknown results and exited with status 3. The unmodified
+worker proved all four with four models, including a contract that only
+declares a precondition. Ordinary verification was unchanged.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

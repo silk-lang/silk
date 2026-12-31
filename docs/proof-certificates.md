@@ -422,6 +422,20 @@ in the symbolic execution. An abstract loop state or an unknown call may
 still have no corresponding concrete execution. One possible assignment
 also cannot show that the facts admit every valid input.
 
+### Accepting a worker result
+
+Before following dependencies in checked mode, the collector uses the
+requested mode independently of the worker's replay budget. A proposed
+full or partial proof must be fresh, include at least one branch check
+for the execution frame, and report a satisfying reachability model.
+The combined question must cover as many items as the clause records
+and executor obligations counted before assembling it. That number can
+be zero, for instance for a function with only a precondition.
+
+Missing records give `unknown` and a diagnostic. These checks catch a
+worker skipping replay altogether. A count cannot detect substitution
+of one item for another or a missing item in the original lists.
+
 ### Rechecking the comparisons externally
 
 Combine `--check-solver` with `--smt-out DIR` to append one marked
