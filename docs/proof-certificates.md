@@ -168,23 +168,41 @@ as Boolean results in the exported question.
 
 ### Checking every recorded obligation of a proposed proof
 
+At dispatch, before calling the ordinary clause handler, Silk records
+a violation for each `ensures` marker of the contract being proved.
+The violation is the incoming path conjoined with equality of the
+marker operand to zero. This uses the operand at its SSA width and
+does not consult the handler's decision to record a condition. For a
+`requires` marker of that contract or an `ensures` marker assumed when
+using a callee, the outgoing path must be exactly the incoming path
+restricted to a nonzero operand. The path recorded as the entry must
+also match the path just after each assumed precondition.
+
 Before accepting a proposed proof, including one with termination or
 dependency conditions, Silk reads the final list of obligations directly
 from symbolic execution. For each obligation it builds the conjunction
 of the recorded path and the negation of the required condition.
 The [proof checker](../compiler/src/lang/verify/prove.silk) asks whether
-any such violation can hold together with the recorded global facts.
+any such violation, including those collected at dispatch, can hold
+together with the recorded global facts.
 It uses raw operations and a fresh circuit with its own budget. It does
 not use the ordinary list of solver questions, the decomposition of a
 condition into cases, or the decisions to defer or skip a question.
 
 A checked refutation covers the entire list. A possible violation or an
-incomplete check leaves the result `unknown`. The count excludes conditions
-already simplified to true and preliminary rounds of loop analysis.
-The path checks cover shortcuts made by consulting path conditions.
-This check relies on the executor to generate the necessary obligations,
-on loop analysis to keep the right ones and on the validity of the facts.
-It cannot recover a condition that never made it into the list.
+incomplete check leaves the result `unknown`. The count includes each
+dispatched postcondition and each final list entry. A postcondition
+can count twice when the handler also records it. If the handler
+accepts a postcondition immediately, its dispatch check still counts.
+For sequential clauses, the first false clause is checked under the
+path where all previous clauses held. Assuming an earlier clause for
+the next one therefore cannot hide that first violation.
+
+The check still relies on the compiler to emit the correct markers and
+operands, on the executor to reach them, on loop analysis to keep the
+right obligations and on the validity of global facts. It does not
+reconstruct missing source clauses or independently generate all
+checks on operations in the body.
 
 ### Checking that a proposed proof has a possible execution
 

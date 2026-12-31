@@ -70,7 +70,7 @@ measurements, timeouts and nonzero tool exits fail the campaign.
 | `pr` | Changes to verifier sources, contract handling, verifier tools or the check setup run the finite probe and existing `lang.verify` regression tests. | Unexpected verdicts, skipped tests or wrong witnesses. |
 | `release` | Before publication, the Linux release binary runs the probe and verifies `stdlib/tests.silk` and `compiler/src/main.silk` for Linux x86-64 and macOS arm64. | Unresolved proofs, missing timing rows or rejected SAT refutations fail. Partial proofs are counted separately and cover returning executions only. The macOS check cross-targets the proofs. Native execution takes place on Linux. |
 | `nightly` | Monday through Saturday at 03:23 UTC, the probe plus complete counterexample sets, generated Silk programs, cache edits, independent formulas for Z3 and rewrite rules checked by Z3. | Wrong proofs, invalid witnesses, stale results, rewrite mismatches and open questions. |
-| `weekly` | Sunday at 03:23 UTC, nightly checks plus four injected verifier faults, exported SMT questions, verifier gaps, source coverage and contract mutation. | Any missed injected fault, contradiction, previously correct gap that regressed or mutation timeout fails. Review survivors and open gaps even on a green run. |
+| `weekly` | Sunday at 03:23 UTC, nightly checks plus five injected verifier faults, exported SMT questions, verifier gaps, source coverage and contract mutation. | Any missed injected fault, contradiction, previously correct gap that regressed or mutation timeout fails. Review survivors and open gaps even on a green run. |
 
 The [workflow](../.github/workflows/verification.yml) uses one Linux compiler
 per run and cancels superseded PR runs. PRs skip Z3 and the long campaigns.
@@ -133,7 +133,7 @@ For each proposed proof in these examples Z3 must also refute the
 and confirm that the entry and return predicates can both hold under
 the recorded facts.
 
-The weekly run also builds four controlled variants in private source trees.
+The weekly run also builds five controlled variants in private source trees.
 
 * Doubling the required gap in a word-level inequality must falsely prove
   `gap1`. The translated questions must still describe every failing input.
@@ -146,17 +146,21 @@ The weekly run also builds four controlled variants in private source trees.
   The reference integer comparison must detect disagreement in all three
   subtraction contracts, including the true bound, and return status 3.
   Z3 must find that each exported difference can hold.
-* Skipping the first recorded obligation falsely proves `gap1` without
-  submitting that question to the solver. The independent check must
-  withhold the proof and Z3 must confirm that the omitted condition
-  can fail. See `translation/skipped-replay.log`.
+* Skipping a recorded bounds check falsely proves that `indexed` can
+  return the only array element for indices zero and one. Its postcondition
+  holds whenever the index is valid. The list of recorded obligations must
+  catch the missed bounds check. See `translation/omissions/skipped-replay.log`.
+* Dropping the postcondition of `choose` leaves no entry in that list.
+  Its original SSA marker must still cause the checker to withhold the
+  proof. See `translation/omissions/dropped-replay.log`. Z3 must confirm
+  that each of the two omitted conditions can fail.
 * Sending both arms of a branch to the first block preserves the
   partition of the inputs. It falsely proves that `choose` always
   returns one, even though it returns zero at `x = 1`. The destination
   check must withhold the proof and Z3 must confirm that the exported
-  comparison reports a difference. See `translation/edge/misrouted-replay.log`.
+  comparison reports a difference. See `translation/omissions/misrouted-replay.log`.
 
-Run all four controls locally with the same Z3 installation as the scheduled jobs.
+Run all five controls locally with the same Z3 installation as the scheduled jobs.
 
 ```sh
 build/checks/bin/python tools/verify/check_translation.py "$silk" --faults --out build/translation-check

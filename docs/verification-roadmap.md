@@ -476,6 +476,24 @@ The default checked audit of 127 contracts and 525 callers confirmed
 268,978 branch comparisons, with 1,987,129 in incomplete groups.
 The audit verdict totals matched the previous default run.
 
+### Checking postconditions before simplification
+
+After `706e1339f`, a private build that never recorded an `ensures`
+obligation falsely proved that both inputs returned one. The new record
+of the postcondition at dispatch preserved the violating input. Another
+build silently restricted the precondition from `x < 2` to `x == 0`.
+The comparison with the original marker caught the missing case.
+Both builds returned `unknown` with checking enabled and Z3 confirmed
+the differences. The weekly controls distinguish an index check skipped
+during discharge from a postcondition dropped before discharge.
+
+At 4,000,000 units, the library run confirmed 744 obligation checks
+and left 93 in incomplete groups, counting both the independent
+postcondition records and final list entries. Contract totals stayed
+at 63 proved, 20 partial, 17 conditional and 27 unknown. This starts
+at a dispatched SSA marker. It leaves the correspondence between
+source text and those markers to the compiler.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

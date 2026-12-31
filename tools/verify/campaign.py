@@ -142,7 +142,7 @@ def run(options):
     if options.profile in ('nightly', 'weekly'):
         controls = ['--faults'] if options.profile == 'weekly' else []
         job.tool('check_translation', r'^check_translation: [1-9]\d* contracts, 65536 inputs each, [1-9]\d* violating rows, '
-                 + ('4' if controls else '0') + ' injected faults caught$', '--out', job.out / 'translation', *controls)
+                 + ('5' if controls else '0') + ' injected faults caught$', '--out', job.out / 'translation', *controls)
         arguments = ['--seconds', options.seconds, '--seed', options.seed, '--jobs', options.jobs]
         measurements = {
             'fuzz_programs': (r'^fuzz_programs.*\b[1-9]\d* contracts', r'^cache .*\b[1-9]\d* answers compared'),

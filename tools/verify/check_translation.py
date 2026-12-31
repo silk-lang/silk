@@ -7,7 +7,7 @@ Each bounded arithmetic, array, byte or callback example has a true bound, one t
 and one that misses more values. Python checks the native result and verdict
 on all byte pairs. Z3 compares the SMT query with the set of violating pairs.
 The same verdict and even a valid witness can hide a mistranslated query.
---faults builds four private variants to test reasoning, translation, obligations and branch destinations.
+--faults builds five private variants to test reasoning, translation, obligations, postconditions and branch destinations.
 Needs Z3 for Python. Run from the repository root.
 """
 import argparse
@@ -267,29 +267,37 @@ def check_arrays(silk, folder):
     return len(examples), count
 
 
-def skip_obligation(silk, source, folder):
-    # Without this obligation there is no solver question to replay. Only
-    # the check against the executor's original list can catch the omission.
-    compiler = finite.inject(silk, 'skip', 'contract',
-                             'for (var i = 0usize; i < count; i++) { try self.discharge(&mut report, i) }',
-                             'for (var i = 1usize; i < count; i++) { try self.discharge(&mut report, i) }')
-    withhold(compiler, source, folder, 'gap1', 'skipped', 'obligation', 'disagrees with its recorded obligations')
-
-
-def misroute(silk, folder):
-    # The path predicates still partition the inputs and the join is valid,
-    # but the second edge leads to the wrong block.
+def check_omissions(silk, folder):
     folder.mkdir()
     source = folder / 'translation.silk'
-    source.write_text("""fn choose(x: u8) -> u8 requires { x < 2 } ensures { result == 1 } {
+    source.write_text("""fn indexed(x: u8) -> u8 requires { x < 2 } ensures { result == 1 } {
+  const item: [1]u8 = { 1 }
+  return item[x]
+}
+fn choose(x: u8) -> u8 requires { x < 2 } ensures { result == 1 } {
   if (x == 0) { return 1 }
   return 0
 }
 """)
     clean = common.verify(silk, str(source), '-O0', '--check-solver')
     (folder / 'clean.log').write_text(clean.text)
-    if clean.code != 1 or '1 contract: 1 failed' not in clean.text or 'x = 1' not in clean.text:
-        raise ValueError(f'expected the second branch to fail at one: {clean.text}')
+    if (clean.code != 1 or '2 contracts: 2 failed' not in clean.text or clean.text.count('with x = 1') != 2
+            or 'this index is out of bounds' not in clean.text or 'this `ensures` does not hold' not in clean.text):
+        raise ValueError(f'expected the index and postcondition to fail at one: {clean.text}')
+
+    # A bound is recorded but never discharged. The postcondition holds
+    # whenever the index is valid, so the marker alone cannot detect this.
+    reason = 'disagrees with its recorded obligations'
+    compiler = finite.inject(silk, 'skip', 'contract',
+                             'for (var i = 0usize; i < count; i++) { try self.discharge(&mut report, i) }',
+                             'for (var i = 1usize; i < count; i++) { try self.discharge(&mut report, i) }')
+    withhold(compiler, source, folder, 'indexed', 'skipped', 'obligation', reason)
+
+    # Here the postcondition never gets into the list in the first place.
+    compiler = finite.inject(silk, 'drop', 'exec', 'return self.demand(.Ensures, place, flag)', 'return .Ok(true)')
+    withhold(compiler, source, folder, 'choose', 'dropped', 'obligation', reason)
+
+    # The predicates still partition the inputs but the second edge leads to the wrong block.
     compiler = finite.inject(silk, 'edge', 'exec',
                              'self.send(frame, @cast<u32>(edges[1].block), at, 1)',
                              'self.send(frame, @cast<u32>(edges[0].block), at, 1)')
@@ -354,12 +362,11 @@ def check(silk, folder, faults):
         if stage in ('clean', 'word'):
             replay(compiler, source, stage, answers, table, wrong)
     if faults:
-        skip_obligation(silk, source, folder)
-        misroute(silk, folder / 'edge')
+        check_omissions(silk, folder / 'omissions')
     added, rows = check_arrays(silk, folder / 'arrays')
     count = sum(map(len, broken.values())) + rows
     print(f'check_translation: {len(examples) + added} contracts, 65536 inputs each, {count} violating rows, '
-          f'{len(stages) - 1 + 2 * int(faults)} injected faults caught')
+          f'{len(stages) - 1 + 3 * int(faults)} injected faults caught')
 
 
 def main():
