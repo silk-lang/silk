@@ -364,14 +364,55 @@ its input, this let the ordinary run prove `result == 0`. Both paths
 were unconditional. The checked build withheld the proof, and Z3
 confirmed that the final facts have no model.
 
+### Independent checks of the combined questions
+
+At the combined obligation checkpoint the library exported 1,798
+questions including 1,208 refutations. Z3 confirmed 1,080 within
+1.2 seconds per refutation. cvc5 confirmed 120 more. The strict run
+returned status 3 for the remaining eight. Retrying just those eight
+with alternate Z3 strategies and longer limits confirmed all eight.
+Bitwuzla 0.11.1 independently confirmed the same eight. This accounts
+for the refutations in that run only. The results do not resolve
+incomplete comparisons or unknown contracts.
+
+### Memory selection
+
+After `e2f53f977` the library run at 4,000,000 units confirmed 34,720
+memory comparisons and left 35,394 unconfirmed in five goals. The
+contract totals stayed at 63 proved, 20 partial, 17 conditional and 27
+unknown. The five incomplete groups were in `waitForFd`, `resizeStorage`,
+`MockIo.record` and two ways of checking `MockIo.readFd`. These counts
+include comparisons discharged by identity or exact cancellation.
+
+In a private build, exchanging the alternatives of a read through a
+memory join let an incorrect array contract pass. The checked build
+withheld it. Z3 found the disagreement too. The ten `migrateEntries`
+instances provide a separate check on the cancellation rule. Direct
+circuit comparison ran out of work for eight even at 30,000,000 units.
+With cancellation, Silk confirmed all 4,159 memory comparisons at
+4,000,000 units. Bitwuzla separately refuted the full unreduced formula
+for each of the ten instances. All ten contracts remain partial because
+the verifier has no termination proof for the loop.
+
+Before cancellation was added, the library export contained 2,046
+questions. Z3 confirmed 927 refutations and Bitwuzla confirmed the
+remaining 395. No answers contradicted each other. One or both solvers
+left 434 questions undecided. To repeat the comparison with the current
+checker and include the original address equalities, use the following
+command after installing `z3-solver` and `bitwuzla` for Python.
+
+```sh
+python3 tools/verify/compare_z3.py "$silk" stdlib/tests.silk --root stdlib --budget 4000000 --check-solver --confirm-unsat --fallback bitwuzla -j 2 --z3-ms 300 --out build/checked-memory
+```
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
    of indirect calls. Preserve evidence requirements for any address that
    may escape.
-2. Extend independent checking beyond finite arithmetic samples to
-   control flow and memory. Replay undecided solver inputs before counting
-   them as confirmed.
+2. Check the correspondence between lowered blocks and visited edges,
+   byte assembly and the assumptions that rule out aliasing. Track which
+   proof steps still depend on those assumptions.
 3. Cover larger collection states, transfer limits, retry and wakeup
    behavior. Keep unsupported targets and language features separate
    from solver timeouts.

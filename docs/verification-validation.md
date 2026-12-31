@@ -171,7 +171,9 @@ the answer must agree with the table for every value of that address.
 
 The checked run must match the full input sets and supply valid witnesses
 for the false bounds. Z3 also checks the [branch comparisons](proof-certificates.md#checking-branch-joins)
-for all 21 arithmetic, array and callback contracts. Missing
+for all 21 arithmetic, array and callback contracts. It checks the
+[memory selection](proof-certificates.md#checking-memory-selection)
+queries for all nine array and callback contracts. Missing
 comparisons or incomplete checks fail the run. The scripts are in `translation/arrays/questions/`.
 The checks associate exported byte variables with the two arguments in
 declaration order. They cover particular two-element arrays and leave

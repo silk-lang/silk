@@ -243,6 +243,7 @@ def check_arrays(silk, folder):
         raise ValueError(f'array translation differs: {failures}, {changes}, {wrong}, see {log}')
     comparison_checks(scripts, answers, 'unsat')
     comparison_checks(scripts, answers, 'unsat', 'branch')
+    comparison_checks(scripts, answers, 'unsat', 'memory')
     proof_checks(scripts, answers)
     if not re.search(r'^[1-9]\d* branch comparisons confirmed, 0 unconfirmed$', log.read_text(), re.M):
         raise ValueError(f'incomplete branch evidence, see {log}')

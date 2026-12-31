@@ -62,6 +62,48 @@ do not establish that every block ran, that edges reached the right
 destinations, that the assumptions were valid, that the correct values
 were paired, or that memory was merged correctly.
 
+### Checking memory selection
+
+The [memory model](../compiler/src/lang/verify/memory.silk) keeps the
+writes to a region in reverse order. When two histories meet, the
+checker verifies the guard and the identity and order of both histories.
+When reading through the join, it compares the value selected by the
+executor with a direct conditional expression over the two reads.
+
+For each write considered by a read after excluding disjoint regions,
+Silk reconstructs the byte offset from the read and write addresses.
+The reference uses 64-bit modular arithmetic. For a known range the
+checker counts the bytes in it to verify the classification as a full,
+partial or absent overlap. For a symbolic range, a single guard may
+select the whole value only if it agrees with the membership test for
+**every** byte. Reads split into bytes undergo those checks separately.
+The selected value must agree with the guard and the two alternatives.
+
+For an offset equality the [address checker](../compiler/src/lang/verify/scalar_check.silk)
+first tries to show that the difference is zero modulo `2^64`. It
+starts with coefficients 1 and −1 for the two sides. It distributes
+each coefficient across addition and subtraction, multiplies it by
+literal factors and replaces literal left shifts below 64 by multiplication
+by the corresponding power of two. Each step preserves the value of
+the sum by distributivity. The checker adds constants separately and
+treats every remaining term as a distinct variable by handle. If every
+coefficient and the constant are zero, equality holds for all assignments.
+For a one-byte range, membership is equivalent to zero offset. A guard
+comparing two addresses for equality therefore suffices when either
+order of subtraction gives exactly that offset.
+
+The checker visits at most 64 nodes per attempt. A limit, width mismatch
+or residual coefficient leaves the original comparison for the circuit.
+The exported formula keeps the original equality even when cancellation
+succeeds, so external solvers can check the rule on each application.
+
+These comparisons get a separate budget. They still rely on the region
+and address supplied to the read, the history of writes and the values
+returned by each alternative. They do not independently check alias
+assumptions, disjoint regions, cache hits, or how the bytes of a value
+are assembled. The structural checks on link identity and known ranges
+appear as Boolean results in the exported question.
+
 ### Checking every recorded obligation of a proposed proof
 
 Before accepting a proposed proof, including one with termination or
@@ -102,7 +144,7 @@ also cannot show that the facts admit every valid input.
 ### Rechecking the comparisons externally
 
 Combine `--check-solver` with `--smt-out DIR` to append one marked
-SMT-LIB question per nonempty group. Integer and branch comparisons
+SMT-LIB question per nonempty group. Integer, branch and memory comparisons
 ask if any reference operation can differ from Silk's term, without
 assuming that any particular path was taken. The obligation question
 includes the path predicates and global facts in the formula itself.
@@ -129,7 +171,9 @@ answer upgrades a Silk verdict.
 For a stronger requirement on exported refutations, install the Python
 package `cvc5` (tested with 1.5.0) alongside Z3 and pass
 `--confirm-unsat` to `compare_z3.py`. Each Silk `unsat` that Z3 leaves
-open gets a second check with cvc5 and a 15-second limit. A contradiction
+open gets a second check with cvc5 and a 15-second limit. To use
+Bitwuzla for this step, install `bitwuzla` (tested with 0.11.1) instead of
+`cvc5` and pass `--confirm-unsat --fallback bitwuzla`. A contradiction
 returns status 1. A missing independent confirmation, or no refutations
 at all, returns status 3. The tool still allows other undecided questions.
 It verifies agreement about those formulas only. Run `silk verify --audit

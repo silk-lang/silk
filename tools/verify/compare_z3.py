@@ -16,7 +16,7 @@ asked again, in two other ways for 20 s each, which takes some minutes. With `--
 that only one side decided. With `--out DIR` contradictions go to DIR and undecided questions to DIR/open. Equal questions are
 asked once.
 
-With --check-solver, also ask Z3 whether a recorded integer translation or branch condition can disagree with the direct reference
+With --check-solver, also ask Z3 whether a recorded integer translation, branch condition or memory selection can disagree with the direct reference
 formulas and whether any recorded obligation of a proposed proof can fail. Also ask for a common entry and return
 model. A violation found by either solver or the absence of a model is an error. This mode applies to CLI entry files, including the
 library and compiler. The embedded tests.silk harness still asks its usual questions.
@@ -31,16 +31,17 @@ FILE: it tells whether the reasoner or the SAT solver is wrong, or what comes be
 depends on the machine. Where Silk says `sat`, Z3 gets a quarter of it: a wrong `sat` can lose a proof but not make a
 false one. With `--z3-ms 10000` only a few are left, in some minutes.
 Exit status: 0 if no answer contradicts, 1 after a contradiction, 2 if there is nothing to ask or a run failed.
-With --confirm-unsat, any remaining Silk refutations are checked with cvc5 (15 s each).
+With --confirm-unsat, any remaining Silk refutations are checked with cvc5 or Bitwuzla (15 s each).
 Exit 3 if any refutation still lacks independent confirmation or there were none.
 This checks refutations only. A contract can remain partial or unknown.
-Needs Z3 for Python and, for --confirm-unsat, the cvc5 Python package."""
+Needs Z3 for Python and, for --confirm-unsat, the selected fallback Python package."""
 import argparse, collections, os, re, sys, time
 from concurrent.futures import ProcessPoolExecutor
 import common
 
 z3 = common.z3()
-COMPARISONS = {'integer': 'integer operations', 'branch': 'branch comparisons', 'obligation': 'proof obligations'}
+COMPARISONS = {'integer': 'integer operations', 'branch': 'branch comparisons',
+               'memory': 'memory comparisons', 'obligation': 'proof obligations'}
 MARKERS = tuple(f'; {kind} comparison\n' for kind in COMPARISONS)
 
 # For `--second`: another solver for bit vectors, and plain bit blasting.
@@ -108,7 +109,7 @@ def exported(silk, path, root, budget, check_solver=False):
         refutations = 0
         for contract, _, text, answer in questions_of(scripts):
             if text.startswith(MARKERS):
-                entry = re.match(r'; (integer|branch|obligation) comparison\n; operations ([1-9]\d*)\n', text)
+                entry = re.match(r'; (integer|branch|memory|obligation) comparison\n; operations ([1-9]\d*)\n', text)
                 if not entry:
                     stop(f'{contract}: malformed comparison')
                 totals[entry[1]][int(answer != 'unsat')] += int(entry[2])
@@ -193,6 +194,21 @@ def ask_again(text):
     return run.text.strip(), (time.time() - start) * 1000
 
 
+def ask_bitwuzla(text):
+    """Parse the exact same assertions as Z3 and check the resulting formula once."""
+    import bitwuzla
+
+    manager = bitwuzla.TermManager()
+    options = bitwuzla.Options()
+    options.set(bitwuzla.Option.TIME_LIMIT_PER, 15000)
+    parser = bitwuzla.Parser(manager, options, 'smt2')
+    parser.parse(text, parse_only=True, parse_file=False)
+    solver = parser.bitwuzla()
+    if not solver.get_assertions():
+        raise ValueError('no assertions in the exported question')
+    return str(solver.check_sat())
+
+
 def ask_cvc5(text):
     """Independent fallback for generated QF_BV declarations, definitions and assertions."""
     import cvc5
@@ -226,17 +242,18 @@ def compare(pool, title, scripts, last, options, group):
     confirmed = {}
     if options.confirm_unsat:
         left = list(dict.fromkeys(q[2] for q in questions if q[3] == 'unsat' and answers[q[2]][0] == 'unknown'))
-        confirmed = dict(zip(left, pool.map(ask_cvc5, left)))
+        fallback = ask_bitwuzla if options.fallback == 'bitwuzla' else ask_cvc5
+        confirmed = dict(zip(left, pool.map(fallback, left)))
     counts, wrong, alone = collections.Counter(), 0, collections.Counter()
     for index, (contract, i, text, mine) in enumerate(questions):
         theirs, took = answers[text]
         provider = 'Z3'
         if mine == 'unsat' and text in confirmed:
             extra = confirmed[text]
-            print(f'  {contract}, question {i}: Silk unsat, Z3 unknown, cvc5 {extra}')
+            print(f'  {contract}, question {i}: Silk unsat, Z3 unknown, {options.fallback} {extra}')
             if extra in ('sat', 'unsat'):
-                provider, theirs = 'cvc5', extra
-        counts[mine, theirs if provider == 'Z3' else 'cvc5 ' + theirs] += 1
+                provider, theirs = options.fallback, extra
+        counts[mine, theirs if provider == 'Z3' else provider + ' ' + theirs] += 1
         invalid = text.startswith(MARKERS) and 'sat' in (mine, theirs)
         if text.startswith('; reachability\n'):
             invalid = 'unsat' in (mine, theirs)
@@ -260,7 +277,7 @@ def compare(pool, title, scripts, last, options, group):
             print('  %s, question %d: silk %s, Z3 %s after %.0f ms' % (contract, i, mine, theirs, took))
     print('%s: %s\n%s: %d questions, %d distinct' % (title, last, title, len(questions), len(said)))
     for (mine, theirs), n in sorted(counts.items()):
-        if theirs.startswith('cvc5 '):
+        if theirs.startswith(('cvc5 ', 'bitwuzla ')):
             print(f'  silk {mine} {theirs} {n}')
         else:
             print('  silk %-8s Z3 %-8s %d' % (mine, theirs, n))
@@ -277,10 +294,11 @@ def main():
     parser.add_argument('--root', help='`--root` for the files, by default the folder of each')
     parser.add_argument('--source', default=os.path.join(common.REPO, 'compiler/src'), help='sources of the compiler')
     parser.add_argument('--budget', type=int, default=600000, help='`--budget` for the files and the standard library')
-    parser.add_argument('--check-solver', action='store_true', help='include integer, branch and obligation checks for CLI entries')
+    parser.add_argument('--check-solver', action='store_true', help='include integer, branch, memory and obligation checks for CLI entries')
     parser.add_argument('--compiler', action='store_true', help='also the compiler, with a budget of 30000000')
     parser.add_argument('--z3-ms', type=int, default=1000, help='time for one question, in milliseconds')
-    parser.add_argument('--confirm-unsat', action='store_true', help='require external confirmation of every Silk refutation, using cvc5 if Z3 times out')
+    parser.add_argument('--confirm-unsat', action='store_true', help='require external confirmation of every Silk refutation, using a fallback if Z3 times out')
+    parser.add_argument('--fallback', choices=['cvc5', 'bitwuzla'], help='second solver with --confirm-unsat (default cvc5)')
     parser.add_argument('--second', action='store_true', help='ask again about each `unsat` that Z3 left open')
     parser.add_argument('--list', action='store_true', help='show each question that only one side decided')
     parser.add_argument('--out', help='save contradictions here and undecided questions under open/')
@@ -288,8 +306,11 @@ def main():
     options = parser.parse_args()
     if options.confirm_unsat:
         from importlib.util import find_spec
-        if not find_spec('cvc5'):
-            parser.error('--confirm-unsat needs cvc5: python3 -m pip install cvc5')
+        options.fallback = options.fallback or 'cvc5'
+        if not find_spec(options.fallback):
+            parser.error(f'--confirm-unsat needs {options.fallback}: python3 -m pip install {options.fallback}')
+    elif options.fallback:
+        parser.error('--fallback requires --confirm-unsat')
     silk, start = os.path.abspath(options.silk), time.time()
     sets = []
     for path in options.files:
