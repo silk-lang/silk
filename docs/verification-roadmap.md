@@ -666,6 +666,22 @@ now give `unknown` in both verification modes on Linux and Windows
 x86-64, macOS arm64 and wasm64. The proof cache revision prevents
 reuse of the earlier results.
 
+### Checking which function runs
+
+Even a call with no arguments can reveal how the function was chosen.
+An interface method selected between two functions returning different
+constants using a bit of a borrowed address. With revision 28, both the
+method and its caller proved. The independent result comparison caught
+a returned byte but missed a write to the receiver.
+
+Revision 29 tracks the function operand of an indirect call as a
+decision, just as it tracks a branch or switch. The return and write
+examples are now `unknown`, the caller is `conditional` and selection
+by an ordinary numeric input still proves. Both verification modes agree
+on all four targets. The [interface regression](../tools/verify/gaps/prove_dyn_call_twice.silk)
+retains the write and the numeric control. The cache revision invalidates
+proofs that lacked this check.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
