@@ -2,7 +2,9 @@
 
 Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.silk) module uses the [TLS client](../tls/mod.silk) and requires the libcrypto of OpenSSL 3 with `-lcrypto`.
 
-To answer requests, see [Server](#server). For multiplexed streams and uploads on the client side, see [HTTP/2 and HPACK](HTTP2.md).
+For a server with routes, static files and WebSockets, start with the [17-line example](../../examples/http/main.silk) and [HTTP guide](../../examples/http/README.md). Import [std.http.web](web.silk) for ordinary routes and [std.http.api](api/mod.silk) to share a schema-based contract with a client, tests and OpenAPI.
+
+For the underlying server loop and its options, see [Server](#server). For multiplexed streams and uploads on the client side, see [HTTP/2 and HPACK](HTTP2.md).
 
 ## Client
 
@@ -204,6 +206,12 @@ impl Handler for Download {
 - Over plain HTTP/1.1 on Linux the system sends the file without a copy in memory. Otherwise the server reads at most 80 KiB at a time.
 - The length comes from the range and not from the file. If the file has become shorter, the connection ends before the body is complete. Over HTTP/2 only the stream is reset. The client therefore never takes the rest for the whole. Replace a file by renaming a new one over it, so that open ones stay as they are. A change in place can still show in bytes that are on their way.
 - What is not in the page cache has to come from the disk while the other connections of the thread wait, at most as much as the socket has room for. Opening a file can take as long. For slow disks open and send small files in another thread, see below.
+
+### Stream a request or response
+
+See [the runnable streaming guide](../../examples/http/README.md#streaming-requests-and-responses) for raw bytes, events, NDJSON and multipart uploads. The buffered path remains the default. Set `Options.consume` to select an [Upload](stream.silk) from the request head on HTTP/1 and HTTP/2. Return `.Ok(.None)` for buffered handling, or reject early with an error status. A consumer must finish each piece promptly. The loop enforces `maxBody` across pieces and signals the final call even for empty requests and trailing headers.
+
+`response.stream(fields, producer)` commits a 200 response with the producer's content type. The worker polls a [Producer](stream.silk) when it has output capacity. HEAD suppresses production. Each piece defaults to at most 64 KiB. Waiting for an event uses `idleMs` and waiting on the peer uses `writeMs`. HTTP/2 reserves space in its response backlog for a producer's scratch buffer and one unfinished piece. A reset releases the stream and abandons any pending wake.
 
 ### Reply later
 
