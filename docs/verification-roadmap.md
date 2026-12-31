@@ -466,15 +466,24 @@ Of 1,409 claims contradicted by sampled execution, Silk refuted 1,218
 and left 191 unknown. It accepted none. This sampling cannot rule out
 other incorrect proofs.
 
+### Checking instruction order and transferred values
+
+After `7e4af846a`, a private build omitted a call that changed a local
+byte from zero to one. Another replaced the return value of the identity
+function with zero. Both incorrectly proved the result was always zero.
+The instruction and result checks withheld the respective proofs.
+The default checked audit of 127 contracts and 525 callers confirmed
+268,978 branch comparisons, with 1,987,129 in incomplete groups.
+The audit verdict totals matched the previous default run.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
    of indirect calls. Preserve evidence requirements for any address that
    may escape.
-2. Check instruction coverage, transfer of saved values to block
-   parameters, the selection of memory histories at each call and the
-   assumptions that rule out aliasing. Track which
-   proof steps still depend on those assumptions.
+2. Check the recording of contract clauses, paths that end early,
+   selection of memory histories at calls and assumptions that rule
+   out aliasing. Track which steps still depend on those assumptions.
 3. Cover larger collection states, transfer limits, retry and wakeup
    behavior. Keep unsupported targets and language features separate
    from solver timeouts.

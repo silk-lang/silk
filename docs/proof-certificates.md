@@ -49,6 +49,14 @@ SSA value against zero. For a switch, each guard compares the value
 with one case and passes the remainder to the next case or default.
 For a callback choice, it uses the condition of the function selection.
 
+Each block invocation starts a separate cursor in its SSA instruction
+list. At dispatch the next instruction still present in that list must
+be the one being executed. After any number of accepted dispatches
+the cursor therefore identifies exactly the remaining suffix, allowing
+only removed instructions to be skipped. A block reaching its exit
+must have consumed the whole list. This check covers order, omissions
+and repetitions up to the point a path stops.
+
 For a completed SSA jump, return, branch or switch, the checker reads
 the successor states actually saved by the executor. It takes the
 destination and argument list from the original edge. It checks the
@@ -58,6 +66,11 @@ An omitted edge contributes the predicate `false`. Any extra successor
 fails the check. A state still holding its saved memory at frame exit
 must have an impossible path. The verifier checks this before freeing
 the frame, even if the state disappeared from the work queue.
+
+Two states may be merged only for the same block and argument count.
+On entry to a block the checker compares installed parameter values
+and saved live values with the merged state. It also checks returned
+values against the final state, including unused result slots.
 
 For a switch let `P` be the incoming path and `E[i]` the equality with
 case `i`. The remaining inputs start at `P`. Each case must receive
@@ -76,9 +89,9 @@ adding the guard to that path reconstructs the later path.
 The comparisons share a separate budget per goal. An incomplete check
 prevents proof. A disagreement also withholds the witness. These checks
 start with the path steps and operands supplied by the executor. They
-do not establish that every instruction ran, that the SSA slots carry
-the correct source values, that the assumptions were valid or that
-loop abstraction discarded only speculative states. The structural
+still trust the SSA list and removal flags, the semantics implemented
+by each instruction, the reasons execution can stop early, the validity
+of assumptions and the selection of speculative loop states. The structural
 comparisons of saved states are exported as Boolean results.
 
 ### Checking memory selection
