@@ -1,0 +1,391 @@
+//! Takes two turns of a small loop with branches inside at a time.
+//!
+//! `for (i = 0; i < n; i++) if (d[i] < m) m = d[i];` spends as much on counting and asking whether it goes on as on its
+//! work. `takeTwo` puts a copy of the loop in front that takes an even number of turns and asks once for every two. The
+//! loop as it was takes the last one, if there is any. Loops of one block have `ssa_unroll.unrollRuntime4x`.
+//!
+//! LLVM does this in `LoopUnrollPass` (`UP.Runtime`), up to as many operations as the processor keeps decoded for a loop:
+//! 28, by `BasicTTIImpl::getUnrollingPreferences` and `LoopMicroOpBufferSize` of its scheduling model.
+//!
+//! # When to use
+//! Run [`takeTwo`] once the loops ask at their ends, and clean up after it.
+import backend.ssa_appends { definedInside, joinUses, loopBody, usesOutside }
+import backend.ssa_apart_loops { copyExit, mapped }
+import backend.ssa_function {
+  Binary, BlockExit, Kind, Operation, Predicate, SsaFunction,
+  expectNone as noHint, expectTrue as usuallyTrue, none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_unroll { cloneInstruction }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const MOST_BLOCKS: usize = 8
+// Operations of one turn that take room in the processor.
+const MOST_OPERATIONS: usize = 15
+const MOST_LOOPS: usize = 8
+// A loop known to take fewer turns stays as it is.
+const FEWEST_TURNS: u64 = 8
+
+owned struct Shape {
+  header: usize,
+  latch: usize,
+  // The edge of the latch that goes on.
+  again: usize,
+  before: usize,
+  edge: usize,
+  // The blocks of the loop, the header first.
+  blocks: Vec<usize>,
+  position: usize,
+  next: u64,
+  limit: u64,
+  // What holds for `next` and `limit` when the loop goes on: below it, of signed numbers or not, or another number.
+  goesOn: Predicate,
+}
+
+fn nothing() -> &'static [u64] {
+  var empty: &'static [u64] = {}
+  return empty
+}
+
+// `predicate` where it has to fail for the loop to go on, or of swapped operands.
+fn opposite(predicate: Predicate) -> Predicate {
+  return match predicate {
+    Predicate.Ult => Predicate.Uge,
+    Predicate.Uge => Predicate.Ult,
+    Predicate.Ugt => Predicate.Ule,
+    Predicate.Ule => Predicate.Ugt,
+    Predicate.Slt => Predicate.Sge,
+    Predicate.Sge => Predicate.Slt,
+    Predicate.Sgt => Predicate.Sle,
+    Predicate.Sle => Predicate.Sgt,
+    Predicate.Eq => Predicate.Ne,
+    Predicate.Ne => Predicate.Eq,
+    _ => predicate,
+  }
+}
+
+fn swapped(predicate: Predicate) -> Predicate {
+  return match predicate {
+    Predicate.Ult => Predicate.Ugt,
+    Predicate.Ugt => Predicate.Ult,
+    Predicate.Uge => Predicate.Ule,
+    Predicate.Ule => Predicate.Uge,
+    Predicate.Slt => Predicate.Sgt,
+    Predicate.Sgt => Predicate.Slt,
+    Predicate.Sge => Predicate.Sle,
+    Predicate.Sle => Predicate.Sge,
+    _ => predicate,
+  }
+}
+
+// How much room an operation takes, or nothing for one that no copy may have.
+fn roomOf(f: &SsaFunction, id: usize) -> usize {
+  const inst = f.instructionRef(id)
+  if (inst.kind.isVector() || inst.kind.bits > 64) { return NONE }
+  match inst.operation {
+    Operation.Load { isVolatile, .. } => { return isVolatile ? NONE : 1usize },
+    Operation.Store { isVolatile, .. } => {
+      const kind = f.kindOf(f.operandsOf(id)[0])
+      return isVolatile || kind.isVector() || kind.bits > 64 ? NONE : 1usize
+    },
+    Operation.Index { .. } | Operation.Offset { .. } | Operation.Cast { .. } => { return 0 },
+    _ => { return inst.operation.isPure() ? 1usize : NONE },
+  }
+}
+
+// Finds the counter that the test at the end of the latch reads.
+fn takeCounter(f: &SsaFunction, inside: &[bool], x: &mut Shape) -> bool {
+  const latch = f.block(x.latch)
+  const test = f.producerOf(latch.value)
+  if (test == NONE) { return false }
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+    const operands = f.operandsOf(test)
+    for (var side = 0usize; side < 2; side++) {
+      const next = operands[side]
+      const limit = operands[1 - side]
+      const kind = f.kindOf(next)
+      if (!kind.isInteger() || kind.isVector() || (kind.bits != 64 && kind.bits != 32) || definedInside(f, inside, limit)) { continue }
+      const id = f.producerOf(next)
+      if (id == NONE) { continue }
+      if let Operation.Binary { operation } = f.instructionRef(id).operation {
+        const from = f.operandsOf(id)
+        if (operation != Binary.Add || !f.isBits(from[1]) || f.constantOf(from[1]).low != 1) { continue }
+        const passed = latch.edges.asSlice()[x.again].arguments.asSlice()
+        const own = f.block(x.header).parameters.asSlice()
+        for (var k = 0usize; k < own.len; k++) { if (own[k] == from[0] && passed[k] == next) { x.position = k } }
+      }
+      if (x.position == NONE) { continue }
+      const stated = side == 0 ? predicate : swapped(predicate)
+      x.goesOn = x.again == 0 ? stated : opposite(stated)
+      x.next = next
+      x.limit = limit
+      return match x.goesOn {
+        Predicate.Ult | Predicate.Slt | Predicate.Ne => true,
+        _ => false,
+      }
+    }
+  }
+  return false
+}
+
+fn takeLoop(f: &SsaFunction, graph: &SsaGraph, inside: &[bool], x: &mut Shape) -> Result<bool, AllocError> {
+  const from = graph.predecessorsOf(x.header)
+  for (var i = 0usize; i < from.len; i++) {
+    if (inside[from[i]] || !graph.reaches(from[i])) { continue }
+    if (x.before != NONE || f.block(from[i]).exit == BlockExit.IndirectBranch) { return .Ok(false) }
+    x.before = from[i]
+    const edges = f.block(from[i]).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block != x.header) { continue }
+      if (x.edge != NONE) { return .Ok(false) }
+      x.edge = e
+    }
+    // A loop that seldom runs.
+    const expected = f.block(from[i]).expected
+    if (f.block(from[i]).exit == BlockExit.Branch && expected != noHint && x.edge == (expected == usuallyTrue ? 1usize : 0usize)) { return .Ok(false) }
+  }
+  if (x.before == NONE || x.edge == NONE) { return .Ok(false) }
+  const order = graph.reversePostorder()
+  var room = 1usize
+  for (var i = 0usize; i < order.len; i++) {
+    const at = order[i]
+    if (at >= inside.len || !inside[at]) { continue }
+    if (x.blocks.len() == MOST_BLOCKS) { return .Ok(false) }
+    try x.blocks.push(at)
+    const b = f.block(at)
+    if ((b.exit != BlockExit.Jump && b.exit != BlockExit.Branch) || b.addressTag != 0 || b.isLeftOver) { return .Ok(false) }
+    const edges = b.edges.asSlice()
+    for (var e = 0usize; e < edges.len && at != x.latch; e++) {
+      // One way out, and no loop inside.
+      const to = edges[e].block
+      if (to >= inside.len || !inside[to] || to == x.header || graph.dominates(to, at)) { return .Ok(false) }
+    }
+    if (b.exit == BlockExit.Branch && at != x.latch) { room++ }
+    const ids = b.instructions.asSlice()
+    for (var k = 0usize; k < ids.len; k++) {
+      if (f.instructionRef(ids[k]).removed) { continue }
+      const one = roomOf(f, ids[k])
+      if (one == NONE) { return .Ok(false) }
+      room += one
+      if (room > MOST_OPERATIONS) { return .Ok(false) }
+    }
+  }
+  if (x.blocks.len() < 2 || x.blocks.asSlice()[0] != x.header || !takeCounter(f, inside, x)) { return .Ok(false) }
+  // Few turns, as far as they are known.
+  const first = f.block(x.before).edges.asSlice()[x.edge].arguments.asSlice()[x.position]
+  return .Ok(!f.isBits(first) || !f.isBits(x.limit) || f.constantOf(x.limit).low - f.constantOf(first).low >= FEWEST_TURNS)
+}
+
+// Whether at least two turns are ahead of counter `first`, and none of them wraps.
+fn askTwo(f: &mut SsaFunction, x: &Shape, first: u64, turns: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(first)
+  const one = try f.constant(kind, 1)
+  if (x.goesOn == Predicate.Ne) { return f.compare(Predicate.Ugt, turns, one) }
+  if (f.isBits(first) && f.constantOf(first).low < 1u64 << 30) {
+    const from = f.constantOf(first).low
+    const second = try f.constant(kind, from + 1)
+    return f.compare(x.goesOn, second, x.limit)
+  }
+  const some = try f.compare(x.goesOn, first, x.limit)
+  const more = try f.compare(Predicate.Ne, turns, one)
+  return f.binary(Binary.And, some, more)
+}
+
+fn copyBlock(f: &mut SsaFunction, now: &mut Vec<u64>, from: usize, to: usize) -> Result<bool, AllocError> {
+  const count = f.block(from).instructions.len()
+  for (var k = 0usize; k < count; k++) {
+    const id = f.block(from).instructions.asSlice()[k]
+    if (f.instructionRef(id).removed) { continue }
+    const at = f.block(to).instructions.len()
+    _ = try cloneInstruction(f, now, id, to, at)
+  }
+  return .Ok(true)
+}
+
+fn argumentsOf(f: &SsaFunction, now: &[u64], block: usize, edge: usize) -> Result<Vec<u64>, AllocError> {
+  var args = Vec<u64>.new(f.allocator())
+  const given = f.block(block).edges.asSlice()[edge].arguments.asSlice()
+  for (var i = 0usize; i < given.len; i++) { try args.push(mapped(now, given[i])) }
+  return .Ok(args)
+}
+
+fn doubleLoop(f: &mut SsaFunction, graph: &SsaGraph, inside: &[bool], x: &Shape) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const later = try usesOutside(f, graph, inside)
+  var now = Vec<u64>.new(a)
+  try now.pushRepeated(none(), f.valueCount())
+  const passed = try argumentsOf(f, now.asSlice(), x.before, x.edge)
+  const place = f.block(x.header).place
+  const front = try f.newBlock()
+  const even = try f.newBlock()
+  const left = try f.newBlock()
+  const blocks = x.blocks.asSlice()
+  const params = f.block(x.header).parameters.len()
+  // Where each of the two turns has the blocks of the loop.
+  var copies = Vec<usize>.new(a)
+  for (var turn = 0usize; turn < 2; turn++) { for (var i = 0usize; i < blocks.len; i++) { try copies.push(try f.newBlock()) } }
+  const start = *copies.at(0)
+  const second = *copies.at(blocks.len)
+  for (var k = 0usize; k < params; k++) {
+    const param = f.block(x.header).parameters.asSlice()[k]
+    const kind = f.kindOf(param)
+    const copy = try f.addParameter(start, kind)
+    now.asMutSlice()[@cast<usize>(param)] = copy
+  }
+  const first = *passed.at(x.position)
+  const kind = f.kindOf(first)
+  f.startBlock(front)
+  f.locate(place)
+  const turns = try f.binary(Binary.Sub, x.limit, first)
+  const isTwo = try askTwo(f, x, first, turns)
+  _ = try f.branchWith(isTwo, even, nothing(), x.header, passed.asSlice())
+  f.startBlock(even)
+  f.locate(place)
+  const mask = try f.constant(kind, kind.bits == 64 ? ~1u64 : 0xfffffffeu64)
+  const whole = try f.binary(Binary.And, turns, mask)
+  const end = try f.binary(Binary.Add, first, whole)
+  _ = try f.jumpWith(start, passed.asSlice())
+  for (var turn = 0usize; turn < 2; turn++) {
+    var to = Vec<usize>.new(a)
+    try to.pushRepeated(NONE, f.blockCount())
+    for (var i = 0usize; i < blocks.len; i++) {
+      const made = *copies.at(turn * blocks.len + i)
+      to.asMutSlice()[blocks[i]] = made
+      for (var k = 0usize; k < f.block(blocks[i]).parameters.len() && i != 0; k++) {
+        const param = f.block(blocks[i]).parameters.asSlice()[k]
+        const own = f.kindOf(param)
+        const copy = try f.addParameter(made, own)
+        now.asMutSlice()[@cast<usize>(param)] = copy
+      }
+    }
+    for (var i = 0usize; i < blocks.len; i++) {
+      const made = *copies.at(turn * blocks.len + i)
+      f.startBlock(made)
+      _ = try copyBlock(f, &mut now, blocks[i], made)
+      if (blocks[i] != x.latch) {
+        _ = try copyExit(f, now.asSlice(), to.asSlice(), blocks[i])
+        continue
+      }
+      const asked = f.block(x.latch).place
+      f.locate(asked)
+      const next = try argumentsOf(f, now.asSlice(), x.latch, x.again)
+      if (turn == 0) { _ = try f.jumpWith(second, nothing()) } else {
+        const counter = *next.at(x.position)
+        const more = try f.compare(x.goesOn, counter, end)
+        _ = try f.branchWith(more, start, next.asSlice(), left, nothing())
+      }
+    }
+    // Block parameters are copied before what reads them, and the second turn starts with what the first one passes on.
+    const next = try argumentsOf(f, now.asSlice(), x.latch, x.again)
+    for (var k = 0usize; k < params && turn == 0; k++) {
+      const param = f.block(x.header).parameters.asSlice()[k]
+      now.asMutSlice()[@cast<usize>(param)] = *next.at(k)
+    }
+  }
+  const again = try argumentsOf(f, now.asSlice(), x.latch, x.again)
+  const done = try argumentsOf(f, now.asSlice(), x.latch, 1 - x.again)
+  const exit = f.block(x.latch).edges.asSlice()[1 - x.again].block
+  f.startBlock(left)
+  f.locate(place)
+  const isOdd = try f.compare(Predicate.Ne, end, x.limit)
+  _ = try f.branchWith(isOdd, x.header, again.asSlice(), exit, done.asSlice())
+  _ = try f.setEdge(x.before, x.edge, front, nothing())
+  f.leaveOver(x.header)
+  if (!later.isEmpty()) { _ = try joinUses(f, now.asSlice(), later.asSlice(), even) }
+  return .Ok(!later.isEmpty())
+}
+
+/// What `takeTwo` did: nothing, or doubled loops, of which some may have left values in slots.
+pub enum Doubled { Nothing, Loops, Slots }
+
+/// Lets small loops that ask at their ends whether to go on, and have branches inside, take two turns at a time.
+pub fn takeTwo(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<Doubled, AllocError> {
+  if (f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(Doubled.Nothing) }
+  const a = f.allocator()
+  var did = Doubled.Nothing
+  var count = 0usize
+  const known = f.blockCount()
+  for (var latch = 1usize; latch < known && count < MOST_LOOPS; latch++) {
+    if (!graph.reaches(latch) || f.block(latch).exit != BlockExit.Branch) { continue }
+    var again = NONE
+    for (var e = 0usize; e < 2; e++) {
+      const to = f.block(latch).edges.asSlice()[e].block
+      if (to != latch && to != 0 && graph.dominates(to, latch)) { again = e }
+    }
+    if (again == NONE) { continue }
+    const header = f.block(latch).edges.asSlice()[again].block
+    if (f.block(header).parameters.isEmpty() || f.block(header).isLeftOver || graph.predecessorsOf(header).len != 2) { continue }
+    var latches = 0usize
+    const inside = try loopBody(f, graph, header, &mut latches)
+    const leaves = f.block(latch).edges.asSlice()[1 - again].block
+    if (latches != 1 || inside.asSlice()[leaves]) { continue }
+    var x: Shape = {
+      .header = header, .latch = latch, .again = again, .before = NONE, .edge = NONE, .blocks = Vec<usize>.new(a),
+      .position = NONE, .next = none(), .limit = none(), .goesOn = Predicate.Eq,
+    }
+    if (!(try takeLoop(f, graph, inside.asSlice(), &mut x))) { continue }
+    if (try doubleLoop(f, graph, inside.asSlice(), &x)) { did = Doubled.Slots }
+    else if (did == Doubled.Nothing) { did = Doubled.Loops }
+    _ = try graph.follow(f)
+    count++
+  }
+  return .Ok(did)
+}
+
+test "backend.ssa_doubled_loops asks once for two turns, and leaves the last one to the loop as it was" {
+  // `do { if (from[i] < best) { best = from[i] }; i++ } while (i < n); return best`.
+  // 1: `i != n`. 2: a load that has to happen each time. 3: at most four turns. 4: the best is read behind the loop, and
+  // not passed on to there.
+  var a = testAlloc()
+  const word = Kind.integer(64)
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(word)
+    const from = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 5; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const best = expectOk(f.addParameter(1, word))
+    const better = expectOk(f.addParameter(3, word))
+    const last = variant == 4 ? better : expectOk(f.addParameter(4, word))
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const most = expectOk(f.integer(64, 1000))
+    const start: [2]u64 = { zero, most }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    const at = expectOk(f.indexed(from, i))
+    const read = expectOk(f.addInstruction(Operation.Load { .offset = 0, .alignment = 8, .isVolatile = variant == 2 }, word, { at }))
+    const isLess = expectOk(f.compare(Predicate.Slt, read, best))
+    const keeps: [1]u64 = { best }
+    _ = expectOk(f.branchWith(isLess, 2, nothing(), 3, keeps[..]))
+    f.startBlock(2)
+    const takes: [1]u64 = { read }
+    _ = expectOk(f.jumpWith(3, takes[..]))
+    f.startBlock(3)
+    const one = expectOk(f.integer(64, 1))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const four = expectOk(f.integer(64, 4))
+    const goes = expectOk(f.compare(variant == 1 ? Predicate.Ne : Predicate.Slt, next, variant == 3 ? four : n))
+    const again: [2]u64 = { next, better }
+    const done: [1]u64 = { better }
+    _ = expectOk(f.branchWith(goes, 1, again[..], 4, variant == 4 ? nothing() : done[..]))
+    f.startBlock(4)
+    _ = expectOk(f.ret(last))
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    const did = expectOk(takeTwo(&mut f, &mut graph))
+    const isDone = variant != 2 && variant != 3
+    expectTrue((did == Doubled.Nothing) == !isDone)
+    expectTrue((did == Doubled.Slots) == (variant == 4))
+    expectNone(expectOk(verify.check(a, &f)))
+    // Three times the work, the questions about it, and one question for each version of the loop.
+    var asks = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) { if (graph.reaches(b) && f.block(b).exit == BlockExit.Branch) { asks++ } }
+    expectEqual(asks, isDone ? 7usize : 2usize)
+  }
+}
