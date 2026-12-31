@@ -175,8 +175,16 @@ share the branch checks and are part of `--check-solver`.
 A contract's direct call of its own function has an additional check.
 The argument counts must agree after excluding any hidden result
 address. Each incoming integer register must match the corresponding
-outgoing register. Two details affect this comparison.
+outgoing register. Three details affect this comparison.
 
+* A bit-precise scalar can use only part of its register. For an
+  unguarded, standalone integer parameter observed as the same input
+  variable, the checker reconstructs the register using its declared
+  bit count and signedness. It takes the low bits of that input and
+  independently sign-extends or zero-extends them. On every value that
+  fits the declared type, this equals the incoming word. No bit count
+  is inferred from the forwarded value. A field or guarded variant
+  does not justify discarding any bits of the register.
 * A reference can travel in an integer register. When the proof gives
   an exclusive reference a fresh base address, it records which input
   word the address replaced. The comparison uses the modeled value

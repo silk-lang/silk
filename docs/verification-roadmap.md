@@ -733,6 +733,22 @@ the translation. The unmodified compiler gave `-2147483648` as a
 counterexample. The [comparison rules](proof-certificates.md) also
 cover small integer promotions and bit-precise types up to 128 bits.
 
+### Checking forwarded bit-precise arguments
+
+The register for an `i7` has eight bits. Reconstructing its sign bit
+when passing the argument can change the register on inputs outside
+the declared type. The old comparison reported that difference even
+though every valid argument was passed unchanged. The [new check](proof-certificates.md)
+independently extends the original input using the declared width.
+
+For 18 widths from 3 to 128 bits, two signedness choices, an identity
+contract and its opposite, checked mode agreed with ordinary mode in
+all 288 runs across four targets. This removed 192 spurious differences.
+Z3 replayed the branch comparisons before and after the change. Four
+Windows cases involving 128-bit vectors remain unknown. In a separate
+build that swapped two `i7` arguments, checked mode still detected the
+incorrect forwarding and withheld the proof.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
