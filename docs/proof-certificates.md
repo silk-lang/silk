@@ -72,9 +72,21 @@ operand determines signedness. For equal widths, an ordered comparison
 is signed only if both are signed. The checker expects the smallest
 enclosing register of 8, 16, 32, 64 or 128 bits.
 
-This relies on the type information and the target data model. It does
-not check that the comparison received the correct values, that their
-unused bits were filled correctly or that operands stayed in order.
+For comparisons in registers up to 64 bits, the checker also matches
+direct nonnegative integer and Boolean literals with their respective
+operands. It walks backwards through integer conversions. Each register
+must hold the same number. A sign extension must start with a zero sign
+bit. For a left shift by `k` followed by a right shift by `k`, the high
+`k` bits of the literal must be zero. An arithmetic right shift also
+requires a zero next bit. Under those conditions the pair preserves the
+number. Each step goes to an earlier SSA value and the walk must end
+at the expected constant.
+
+This relies on the typed values, register operations and target data
+model. It does not establish the correspondence of named constants,
+computed operands, negative literals, or literal operands compared in
+128-bit registers. A comparison of two such expressions could still
+use the wrong operands.
 
 For unconditional clauses the checker also uses the control flow graph.
 On every path from entry to a reachable return, the marker must occur

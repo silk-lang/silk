@@ -749,6 +749,20 @@ Windows cases involving 128-bit vectors remain unknown. In a separate
 build that swapped two `i7` arguments, checked mode still detected the
 incorrect forwarding and withheld the proof.
 
+### Checking literals at comparisons
+
+In a private build the compiler changed a literal 5 to 6 at a
+comparison. Three false contracts then proved with the previous
+checker. The new check rejected all three translations, covering a
+literal on either side and a comparison inside a conjunction.
+
+An initial rule required the operand to be a direct SSA constant.
+That rejected valid 7-bit and 63-bit literals because the compiler
+uses shifts to fit them into registers. The [revised rule](proof-certificates.md)
+checks whether the shifts preserve the value. Across four targets all
+152 results agreed with the unmodified compiler and their expected
+outcomes, including 48 intentionally false contracts.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
