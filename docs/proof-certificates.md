@@ -14,7 +14,17 @@ For each nontrivial refutation, Silk now builds a fresh circuit from **all** the
 
 A disagreement or incomplete replay prevents a proof, even on speculative queries or dependencies. A disagreement by itself supplies no source counterexample. The command exits with status 3 unless a failure takes precedence. The replay gets a separate allowance under the same `--budget` setting. A larger budget can help when a circuit is expensive. Replay skips both reading and writing cached proofs and reports. It can be combined with `--audit` to check callers and coverage.
 
-The SAT count includes replay work. The separate line for original questions counts successful replays, incomplete checks and disagreements. A solver question starts **after** term construction. A wrong translation can therefore agree with itself. The check still relies on symbolic execution, term construction, the bit-vector circuit encoding and the SAT checker.
+The SAT count includes replay work. The separate line for original questions counts successful replays, incomplete checks and disagreements.
+
+### Checking the integer operations that build the question
+
+A solver question starts **after** term construction. For example, the [widened quotient error](verification-arithmetic.md#widening-a-quotient-and-its-divisor) could turn a false equality into `true` without sending a question to the solver.
+
+With `--check-solver`, the [scalar checker](../compiler/src/lang/verify/scalar_check.silk) also builds reference terms directly from the operands of the integer SSA instructions it sees. It covers binary operations, division guards, ordinary integer comparisons, width changes, selects, overflow results and flags, saturating arithmetic, rotates, bit counts and integer minimum and maximum. It interns the reference nodes without the ordinary arithmetic simplifications. Two identical handles mean the same term. For every other pair the checker forms a raw inequality. For a proof to pass, their disjunction must have a checked refutation on a fresh circuit with **no** execution facts or preconditions. Each goal gets one separate `--budget` for this comparison.
+
+The integer count includes identical handles. All comparisons in a goal count as unconfirmed if their joint check runs out of work or finds a disagreement. On a disagreement Silk reports `unknown` and withholds any witness derived from that translation. Incomplete checks also prevent proof. A higher budget may help an incomplete check. It cannot resolve conflicting semantics.
+
+The comparison starts with the operands chosen by symbolic execution. Both sides share the term store, bit-vector circuit encoding and SAT checker. It cannot establish that the compiler lowered the right instructions, explored every reachable state, modeled memory and calls correctly, or used valid assumptions. It does not cover floating point, pointer identity shortcuts or the verifier's internal path and memory operations.
 
 ## What the checker does
 

@@ -119,14 +119,23 @@ An undecided equivalence, missing question or changed query layout fails
 the check. Inspect `translation/clean.log` and the corresponding SMT files
 under `translation/clean/`.
 
+A second run uses `--check-solver --budget 8000000` on the same input.
+It requires at least one confirmed integer comparison and one checked
+solver refutation, no unresolved comparisons or replays, the same
+verdicts and valid witnesses. See `translation/clean-replay.log`.
+
 The weekly run also builds two controlled variants in private source trees.
 
 * Doubling the required gap in a word-level inequality must falsely prove
   `gap1`. The translated questions must still describe every failing input.
+  Replay must turn every false proof into `unknown`, even after a normal
+  verification has cached the wrong verdict for `gap1`.
 * Forcing the subtrahend to be odd during translation must change the set
   for `gap2` while preserving all verdicts and valid reported witnesses.
   For example, `217 - 8` is 209 and violates the strict bound of 209.
   The changed translation computes `217 - 9`, which hides that violation.
+  The reference integer comparison must detect disagreement in all three
+  subtraction contracts, including the true bound, and return status 3.
 
 Run both controls locally with the same Z3 installation as the scheduled jobs.
 

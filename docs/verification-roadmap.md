@@ -8,7 +8,8 @@ checks. The [handoff](verification-handoff.md) tracks remaining work.
 The original baseline at `7dee5ff89` had 30 open questions out of 65. After
 the local memory improvements at `e1db092bf` there were 28. The updated
 suite closes seven more of the original questions and adds five cross-target
-checks. **21 of 70 remain open, with zero regressions.** A question is one row
+checks. A regression for a false proof involving a widened quotient brings
+the total to 71. **21 of 71 remain open, with zero regressions.** A question is one row
 in the [gap table](../tools/verify/gaps/expected.tsv). It can test several
 claims. This count measures the chosen examples, not a probability of correctness.
 

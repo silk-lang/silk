@@ -140,14 +140,15 @@ def inspect(scripts, examples, broken):
 
 def replay(compiler, source, stage, answers, table, wrong):
     log = source.parent / f'{stage}-replay.log'
-    failures = finite.verify(compiler, source, ['-O0', '-j', '1', '--check-solver'], log, answers, table)
+    failures = finite.verify(compiler, source, ['-O0', '-j', '1', '--check-solver', '--budget', '8000000'], log, answers, table)
     text = log.read_text()
     count = re.search(r'^([1-9]\d*) original solver refutations checked, 0 incomplete, (\d+) disagreements$', text, re.M)
     rejected = re.findall(r'error: `translation\.(\w+)` has a solver disagreement', text)
-    if (not count or int(count[2]) < len(wrong) or set(rejected) != set(wrong)
+    integers = re.search(r'^([1-9]\d*) integer operations confirmed, 0 unconfirmed$', text, re.M)
+    if (not integers or not count or int(count[2]) < len(wrong) or set(rejected) != set(wrong)
             or failures != {name: 'unknown, expected failed' for name in wrong}):
         raise ValueError(f'unexpected replay result {failures}, see {log}')
-    print(f'{stage}: {count[1]} original refutations checked, disagreements in {rejected}', flush=True)
+    print(f'{stage}: {integers[1]} integer operations, {count[1]} original refutations checked, disagreements in {rejected}', flush=True)
     if not wrong:
         return
     # Seed the ordinary caches with the known incorrect verdict. A checked
@@ -191,6 +192,14 @@ def check(silk, folder, faults):
         elif stage == 'translation':
             if changes.keys() != {'gap2'} or wrong or failures:
                 raise ValueError('the translation fault must change gap2 while preserving all verdicts and valid witnesses')
+            # All three gaps use subtraction. Even the true bound must be
+            # withheld when the mistranslation preserves its truth value.
+            result = common.verify(compiler, str(source), '-O0', '--check-solver', '--filter', 'gap')
+            (folder / 'translation-replay.log').write_text(result.text)
+            rejected = re.findall(r'error: `translation\.(gap\d)` disagrees with the reference integer operations', result.text)
+            if (result.code != 3 or sorted(rejected) != ['gap0', 'gap1', 'gap2']
+                    or '3 contracts: 3 unknown' not in result.text):
+                raise ValueError(f'unchecked subtraction in the translated contract: {result.text}')
         elif changes or wrong or failures:
             raise ValueError('solver query or answer differs from exhaustive execution')
         if stage in ('clean', 'word'):
