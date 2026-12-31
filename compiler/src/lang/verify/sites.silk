@@ -1,0 +1,807 @@
+//! Compares the notes that the lowering leaves inside a body with the typed expressions they stand at.
+//!
+//! The lowering records which instructions an expression, a call or a variable became (`TypedSite`). A proof takes for
+//! granted what a note says about a value, and asks for nothing that no note asks for. So this finds out from the
+//! declared types alone whether each value is what its note says, and whether each expression that needs a check has it.
+//! A note that is not there and only would have said more loses proofs, which is no mistake.
+import backend.ssa_function { Cast, Instruction, SsaFunction, none }
+import c.standard { LanguageMode }
+import lang.layout { fieldOffsetAt, typeLayout }
+import lang.lower_ssa.state { TypedSite }
+import lang.stmt { TypedBody }
+import lang.type { TagKind, TagRecord, TypeArena, TypeId, TypeKind, isVectorRecord }
+import lang.typed_tree { HEAP_PAYLOAD, NO_EXPR, TypedExpr }
+import lang.verify.types { describes, fitsTag, leadsOn }
+import semantic.ctarget { CTarget }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq, startsWith }
+test import backend.ssa_function { Kind }
+test import c.int128 { I128 }
+test import lang.reconcile { makeTestBody }
+test import lang.type { EnumVariantSpec, FieldSpec, FuncAttrs, ScalarKind }
+test import lang.typed_tree { Span, makeExpr }
+test import std.collections.bytes { ByteBuf }
+test import std.testing { expectFalse, expectOk, expectSome, expectTrue, testAlloc }
+
+const NOTE: str = "__silk_verify_"
+const PASSES: str = "__silk_verify_passes:"
+const RECEIVER: str = "__silk_verify_passes:self:@0:m0+"
+const NONE: u32 = ~0u32
+// How far to follow a value or a type.
+const STEPS: u32 = 64
+
+/// One call of a note.
+struct Mark<'a> {
+  at: usize,
+  /// The kind of the note, without what stands behind a colon.
+  kind: &'a [u8],
+  symbol: &'a [u8],
+  /// The innermost site around it, or `NONE`.
+  owner: u32,
+}
+
+/// What a note says about a value: `u` or `s` an integer of `count` bits, `b` a bool, `p` a raw pointer, `r` a reference
+/// to at least `count` bytes.
+struct Claim {
+  kind: u8,
+  count: u64,
+}
+
+enum Verdict { Yes, No, Unknown }
+
+/// An address without the numbers of bytes added to it.
+struct Spot {
+  base: u64,
+  offset: u64,
+}
+
+owned struct Sites<'a> {
+  a: AllocRef,
+  f: &'a SsaFunction,
+  sites: &'a [TypedSite],
+  body: &'a TypedBody,
+  types: &'a TypeArena,
+  target: &'a CTarget,
+  mode: LanguageMode,
+  marks: Vec<Mark<'a>>,
+  /// The sites of the calls.
+  calls: Vec<u32>,
+  /// The first site of each value, and after each site the next one of the same value.
+  first: Vec<u32>,
+  next: Vec<u32>,
+}
+
+impl<'a> Sites<'a> {
+  fn sizeOf(self: &Self, ty: TypeId) -> Result<u64, AllocError> {
+    if (self.types.isVoid(ty)) { return .Ok(0) }
+    return .Ok(match try typeLayout(self.a, self.types, ty, self.target) { .Some(layout) => layout.size, .None => 0 })
+  }
+
+  fn wordOf(self: &Self) -> u64 { return @cast<u64>(self.target.pointerLayout().size) }
+
+  fn exprOf(self: &Self, id: u32) -> &'a TypedExpr { return self.body.typed.exprRef(id) }
+
+  // The instruction that gives `value` as its first result.
+  fn makerOf(self: &Self, value: u64) -> Option<&'a Instruction> {
+    if (value >= self.f.valueCount() || self.f.valueRef(value).definition != .InstResult) { return .None }
+    const inst = self.f.instructionRef(self.f.valueRef(value).owner)
+    return inst.result == value ? .Some(inst) : .None
+  }
+
+  fn isNumber(self: &Self, value: u64, number: u64) -> bool {
+    return value < self.f.valueCount() && self.f.isBits(value) && self.f.constantRef(value).low == number
+  }
+
+  fn spotOf(self: &Self, address: u64, offset: u64) -> Spot {
+    var at = Spot { .base = address, .offset = offset }
+    while let .Some(inst) = self.makerOf(at.base) {
+      if let .Offset { offset: more } = inst.operation {
+        at = Spot { .base = self.f.operandsOfInst(inst)[0], .offset = at.offset + more }
+      } else { break }
+    }
+    return at
+  }
+
+  // Whether `value` was read `offset` bytes past `address`.
+  fn isRead(self: &Self, value: u64, address: u64, offset: u64) -> bool {
+    const inst = match self.makerOf(value) { .Some(inst) => inst, .None => { return false } }
+    if let .Load { offset: more, .. } = inst.operation {
+      const left = self.spotOf(self.f.operandsOfInst(inst)[0], more)
+      const right = self.spotOf(address, offset)
+      return left.base == right.base && left.offset == right.offset
+    }
+    return false
+  }
+
+  // Whether `value` is `from` in another register or cut to its width, or the nearest that fits.
+  fn isFrom(self: &Self, value: u64, from: u64) -> bool {
+    var at = value
+    for (var n = 0u32; n < STEPS; n++) {
+      if (at == from) { return true }
+      if (at < self.f.valueCount() && self.f.isBits(at)) {
+        if (from >= self.f.valueCount() || !self.f.isBits(from)) { return false }
+        const bits = self.f.kindOf(from).bits
+        const mask = bits >= 64 ? ~0u64 : (1u64 << @cast<u32>(bits)) - 1
+        return ((self.f.constantRef(at).low ^ self.f.constantRef(from).low) & mask) == 0
+      }
+      const inst = match self.makerOf(at) { .Some(inst) => inst, .None => { return false } }
+      const args = self.f.operandsOfInst(inst)
+      match inst.operation {
+        .Cast { operation: _ } => { at = args[0] },
+        .Binary { operation } => {
+          const isCut = operation == .Shl || operation == .LShr || operation == .AShr || operation == .And
+          if (!isCut || !self.f.isBits(args[1])) { return false }
+          at = args[0]
+        },
+        .Select => { at = args[1] },
+        _ => { return false },
+      }
+    }
+    return false
+  }
+
+  // Types.
+
+  fn fits(self: &Self, claim: Claim, ty: TypeId) -> Result<bool, AllocError> {
+    const types = self.types
+    if (claim.kind == 'b') { return .Ok(types.isBool(ty)) }
+    if (claim.kind == 'p') { return .Ok(types.isPointer(ty)) }
+    if (claim.kind == 'r') { return .Ok(types.isRef(ty) && claim.count <= try self.sizeOf(types.valueNode(ty).inner)) }
+    return .Ok(types.isInteger(ty) && !types.isBool(ty) && types.isSignedInteger(ty, self.target) == (claim.kind == 's')
+      && @cast<u64>(types.integerWidthBits(ty, self.target)) == claim.count)
+  }
+
+  // Whether an object of the type `ty` can have what `claim` says `offset` bytes from its start.
+  fn holds(self: &Self, claim: Claim, ty: TypeId, offset: u64, depth: u32) -> Result<bool, AllocError> {
+    if (offset == 0 && try self.fits(claim, ty)) { return .Ok(true) }
+    if (depth == 0 || !ty.isValid()) { return .Ok(false) }
+    const types = self.types
+    const node = types.valueNode(ty)
+    if (node.kind == .Array) {
+      const stride = try self.sizeOf(node.inner)
+      return .Ok(stride != 0 && try self.holds(claim, node.inner, offset % stride, depth - 1))
+    }
+    if (node.kind != .Tag) { return .Ok(false) }
+    const record = types.tagRecord(node.tag)
+    if (isVectorRecord(record)) { return .Ok(false) }
+    // The two words of an interface value, and the code of a closure, are never null.
+    if (claim.kind == 'r' && claim.count == 0 && offset <= self.wordOf() && (record.isDynFatPtr || record.isClosureFatPtr)) {
+      return .Ok(record.isDynFatPtr || offset != 0)
+    }
+    // Safe code can put any address there, and what made it is not known.
+    if (claim.kind == 'p' && (record.isSliceFatPtr || record.isDynFatPtr || record.isClosureFatPtr)) { return .Ok(false) }
+    for (var i = 0usize; i < record.fields.len(); i++) {
+      const inner = record.fields.at(i).ty
+      const place = record.kind == .Union ? 0
+      : match fieldOffsetAt(types, node.tag, self.target, i) { .Some(place) => place, .None => { continue } }
+      if (offset < place) { continue }
+      if (try self.holds(claim, inner, offset - place, depth - 1)) { return .Ok(true) }
+      if (i != 1 || !record.isTaggedEnum) { continue }
+      for (var v = 0usize; v < record.variants.len(); v++) {
+        const payload = record.variants.at(v).payloadTy
+        if (payload.isValid() && try self.holds(claim, payload, offset - place, depth - 1)) { return .Ok(true) }
+      }
+    }
+    return .Ok(false)
+  }
+
+  // Whether some bytes are no value of the type `ty`.
+  fn hasGaps(self: &Self, ty: TypeId) -> bool {
+    const types = self.types
+    if (types.isBool(ty)) { return true }
+    if (types.isInteger(ty)) {
+      const bits = types.integerWidthBits(ty, self.target)
+      return bits < 8 || (bits & (bits - 1)) != 0
+    }
+    const node = types.valueNode(ty)
+    if (node.kind == .Array) { return self.hasGaps(node.inner) }
+    if (node.kind != .Tag) { return false }
+    const record = types.tagRecord(node.tag)
+    if (record.kind != .Struct || isVectorRecord(record)) { return false }
+    for (var i = 0usize; i < record.fields.len(); i++) { if (self.hasGaps(record.fields.at(i).ty)) { return true } }
+    return false
+  }
+
+  // Whether a value of the type `ty` can hold an exclusive reference.
+  fn isSole(self: &Self, ty: TypeId) -> bool {
+    const types = self.types
+    if (!leadsOn(types, ty)) { return false }
+    const node = types.valueNode(ty)
+    if (node.kind == .Array) { return self.isSole(node.inner) }
+    if (node.kind == .Pointer) { return false }
+    if (node.kind == .Ref) { return node.refIsMut }
+    if (node.kind != .Tag) { return true }
+    const record = types.tagRecord(node.tag)
+    for (var i = 0usize; i < record.fields.len(); i++) { if (self.isSole(record.fields.at(i).ty)) { return true } }
+    for (var i = 0usize; i < record.variants.len(); i++) {
+      const payload = record.variants.at(i).payloadTy
+      if (payload.isValid() && self.isSole(payload)) { return true }
+    }
+    return false
+  }
+
+  fn sliceOf(self: &Self, ty: TypeId) -> Option<&'a TagRecord> {
+    const node = self.types.valueNode(ty)
+    if (node.kind != .Tag) { return .None }
+    const record = self.types.tagRecord(node.tag)
+    return record.isSliceFatPtr ? .Some(record) : .None
+  }
+
+  // What `ty` or the reference `ty` leads to.
+  fn behind(self: &Self, ty: TypeId) -> TypeId {
+    var at = ty
+    while (self.types.valueNode(at).kind == .Ref) { at = self.types.valueNode(at).inner }
+    return at
+  }
+
+  // Values.
+
+  // The site of the call `at`, or `NONE`. They follow each other as their calls do.
+  fn callAt(self: &Self, at: usize) -> u32 {
+    var low = 0usize
+    var high = self.calls.len()
+    while (low < high) {
+      const middle = low + (high - low) / 2
+      if (self.sites[*self.calls.at(middle)].end <= at) { low = middle + 1 } else { high = middle }
+    }
+    return low < self.calls.len() && self.sites[*self.calls.at(low)].begin <= at ? *self.calls.at(low) : NONE
+  }
+
+  // Whether `value`, just read or given back, is what `claim` says.
+  fn checkClaim(self: &Self, value: u64, claim: Claim) -> Result<Verdict, AllocError> {
+    if (value >= self.first.len()) { return .Ok(.No) }
+    for (var s = *self.first.at(value); s != NONE; s = *self.next.at(s)) {
+      if (self.sites[s].kind == .Value) { return .Ok(try self.fits(claim, self.exprOf(self.sites[s].id).ty) ? .Yes : .No) }
+    }
+    const inst = match self.makerOf(value) { .Some(inst) => inst, .None => { return .Ok(.No) } }
+    match inst.operation {
+      .Call { .. } | .CallIndirect { .. } => {
+        const s = self.callAt(self.f.valueRef(value).owner)
+        if (s == NONE) { return .Ok(.Unknown) }
+        return .Ok(try self.fits(claim, self.sites[s].ty) ? .Yes : .No)
+      },
+      .Load { offset, .. } => { return self.checkRead(self.f.operandsOfInst(inst)[0], offset, claim) },
+      _ => { return .Ok(.No) },
+    }
+  }
+
+  fn checkRead(self: &Self, address: u64, start: u64, claim: Claim) -> Result<Verdict, AllocError> {
+    var at = address
+    var offset = start
+    var isKnown = false
+    while (true) {
+      for (var s = *self.first.at(at); s != NONE; s = *self.next.at(s)) {
+        const site = &self.sites[s]
+        if (site.kind == .Call || site.kind == .Thunk) { continue }
+        var ty = site.kind == .Value || site.kind == .Place ? self.exprOf(site.id).ty : site.ty
+        if (site.kind == .Value && self.types.isPointerOrRef(ty)) { ty = self.types.valueNode(ty).inner }
+        isKnown = true
+        if (try self.holds(claim, ty, offset, STEPS)) { return .Ok(.Yes) }
+      }
+      const inst = match self.makerOf(at) { .Some(inst) => inst, .None => { break } }
+      if let .Offset { offset: more } = inst.operation {
+        at = self.f.operandsOfInst(inst)[0]
+        offset += more
+      } else { break }
+    }
+    return .Ok(isKnown ? .No : .Unknown)
+  }
+
+  // Expressions.
+
+  // The value or the address that the expression `id` has inside of the site `s`.
+  fn partOf(self: &Self, s: usize, id: u32) -> Option<u64> {
+    for (var j = s; j > 0 && self.sites[j - 1].begin >= self.sites[s].begin; j--) {
+      const site = &self.sites[j - 1]
+      if ((site.kind == .Value || site.kind == .Place) && site.id == id && site.value != none()) { return .Some(site.value) }
+    }
+    return .None
+  }
+
+  // Whether the site `owner` is `s`, or the same expression inside of it.
+  fn isOwn(self: &Self, owner: u32, s: usize) -> bool {
+    if (owner == NONE) { return false }
+    if (@cast<usize>(owner) == s) { return true }
+    const inner = &self.sites[owner]
+    const outer = &self.sites[s]
+    return (inner.kind == .Value || inner.kind == .Place) && (outer.kind == .Value || outer.kind == .Place) && inner.id == outer.id
+  }
+
+  // The first note in the site `s` at or after `from`, or how many notes there are.
+  fn noteIn(self: &Self, s: usize, from: usize) -> usize {
+    const site = &self.sites[s]
+    var low = from
+    var high = self.marks.len()
+    while (low < high) {
+      const middle = low + (high - low) / 2
+      if (self.marks.at(middle).at < site.begin) { low = middle + 1 } else { high = middle }
+    }
+    return low < self.marks.len() && self.marks.at(low).at < site.end ? low : self.marks.len()
+  }
+
+  fn argsOf(self: &Self, m: usize) -> &[u64] { return self.f.operandsOf(self.marks.at(m).at) }
+
+  // Whether the notes `slice` and `made` say of the slice stored at `address` what it has there.
+  fn isSlice(self: &Self, m: usize, address: u64, record: &TagRecord) -> Result<bool, AllocError> {
+    const args = self.argsOf(m)
+    return .Ok(args.len == 3 && self.isRead(args[0], address, 0) && self.isRead(args[1], address, self.wordOf())
+      && self.isNumber(args[2], try self.sizeOf(record.sliceElemTy)))
+  }
+
+  fn checkIndex(self: &Self, s: usize, ex: &TypedExpr) -> Result<bool, AllocError> {
+    const left = self.exprOf(ex.lhs).ty
+    const isFirst = self.types.isPointerOrRef(left) || self.types.valueNode(left).kind == .Array
+      || Type.isVariant(&self.sliceOf(left), .Some)
+    const base = isFirst ? ex.lhs : ex.rhs
+    const by = isFirst ? ex.rhs : ex.lhs
+    const ty = self.exprOf(base).ty
+    if (self.types.isPointer(ty)) { return .Ok(true) }
+    const index = match self.partOf(s, by) { .Some(index) => index, .None => { return .Ok(true) } }
+    const isWide = self.types.integerWidthBits(self.exprOf(by).ty, self.target) > 128
+    const node = self.types.valueNode(self.behind(ty))
+    const isCounted = node.kind == .Array && node.arrayKind == .Constant
+    for (var m = self.noteIn(s, 0); m < self.marks.len() && self.marks.at(m).at < self.sites[s].end; m++) {
+      if (!self.isOwn(self.marks.at(m).owner, s)) { continue }
+      const args = self.argsOf(m)
+      if (args.len == 0 || (!isWide && !self.isFrom(args[0], index))) { continue }
+      if let .Some(record) = self.sliceOf(ty) {
+        const from = match self.partOf(s, base) { .Some(from) => from, .None => { return .Ok(false) } }
+        if (eq(self.marks.at(m).kind, "bounds") && args.len == 4 && self.isRead(args[1], from, self.wordOf())
+          && self.isRead(args[2], from, 0) && self.isNumber(args[3], try self.sizeOf(record.sliceElemTy))) { return .Ok(true) }
+        continue
+      }
+      if (!isCounted) { if (eq(self.marks.at(m).kind, "unsized")) { return .Ok(true) } }
+      else if (eq(self.marks.at(m).kind, "bounds") && args.len == 2 && self.isNumber(args[1], node.arrayLen)) { return .Ok(true) }
+    }
+    return .Ok(false)
+  }
+
+  fn checkRange(self: &Self, s: usize, ex: &TypedExpr) -> Result<bool, AllocError> {
+    const ty = self.exprOf(ex.lhs).ty
+    for (var m = self.noteIn(s, 0); m < self.marks.len() && self.marks.at(m).at < self.sites[s].end; m++) {
+      const args = self.argsOf(m)
+      if (!self.isOwn(self.marks.at(m).owner, s) || !eq(self.marks.at(m).kind, "range") || args.len != 3) { continue }
+      if (ex.rhs == NO_EXPR) { if (!self.isNumber(args[0], 0)) { return .Ok(false) } }
+      else if let .Some(low) = self.partOf(s, ex.rhs) { if (!self.isFrom(args[0], low)) { return .Ok(false) } }
+      if (ex.extra == NO_EXPR) { if (args[1] != args[2]) { return .Ok(false) } }
+      else if let .Some(high) = self.partOf(s, ex.extra) { if (!self.isFrom(args[1], high)) { return .Ok(false) } }
+      if (Type.isVariant(&self.sliceOf(ty), .Some)) {
+        const from = match self.partOf(s, ex.lhs) { .Some(from) => from, .None => { return .Ok(false) } }
+        return .Ok(self.isRead(args[2], from, self.wordOf()))
+      }
+      return .Ok(self.isNumber(args[2], self.types.valueNode(self.behind(ty)).arrayLen))
+    }
+    return .Ok(false)
+  }
+
+  // Whether the site `s` has a note `kind` of its own about `value`.
+  fn notes(self: &Self, s: usize, kind: str, value: u64) -> bool {
+    for (var m = self.noteIn(s, 0); m < self.marks.len() && self.marks.at(m).at < self.sites[s].end; m++) {
+      if (!self.isOwn(self.marks.at(m).owner, s) || !eq(self.marks.at(m).kind, kind)) { continue }
+      const args = self.argsOf(m)
+      if (args.len != 0 && self.isFrom(args[0], value)) { return true }
+    }
+    return false
+  }
+
+  fn notesSlice(self: &Self, s: usize, kind: str, address: u64, record: &TagRecord) -> Result<bool, AllocError> {
+    for (var m = self.noteIn(s, 0); m < self.marks.len() && self.marks.at(m).at < self.sites[s].end; m++) {
+      if (!self.isOwn(self.marks.at(m).owner, s) || !eq(self.marks.at(m).kind, kind)) { continue }
+      if (try self.isSlice(m, address, record)) { return .Ok(true) }
+    }
+    return .Ok(false)
+  }
+
+  // Whether the reference `from` keeps the type of what it leads to as the reference `to`.
+  fn keepsType(self: &Self, from: TypeId, to: TypeId) -> bool {
+    var before = self.types.unqualified(self.types.valueNode(from).inner)
+    var after = self.types.unqualified(self.types.valueNode(to).inner)
+    while (self.types.valueNode(before).kind == .Array && self.types.valueNode(after).kind == .Array) {
+      const old = self.types.valueNode(before)
+      const new = self.types.valueNode(after)
+      if (old.arrayKind != .Constant || new.arrayKind != .Constant || old.arrayLen != new.arrayLen) { return false }
+      before = self.types.unqualified(old.inner)
+      after = self.types.unqualified(new.inner)
+    }
+    return self.types.isCompatible(before, after, self.target, self.mode)
+  }
+
+  // Whether each array in a variable of the type `ty` is noted as unset, if some bytes are no value of its elements.
+  fn checkUnset(self: &Self, s: usize, ty: TypeId, offset: u64) -> Result<bool, AllocError> {
+    const node = self.types.valueNode(ty)
+    if (node.kind == .Array) {
+      const size = try self.sizeOf(ty)
+      if (size == 0 || !self.hasGaps(node.inner)) { return .Ok(true) }
+      const want = self.spotOf(self.sites[s].value, offset)
+      for (var m = self.noteIn(s, 0); m < self.marks.len() && self.marks.at(m).at < self.sites[s].end; m++) {
+        const args = self.argsOf(m)
+        if (!eq(self.marks.at(m).kind, "unset") || args.len != 2 || !self.isNumber(args[1], size)) { continue }
+        const at = self.spotOf(args[0], 0)
+        if (at.base == want.base && at.offset == want.offset) { return .Ok(true) }
+      }
+      return .Ok(false)
+    }
+    if (node.kind != .Tag) { return .Ok(true) }
+    const record = self.types.tagRecord(node.tag)
+    if (record.kind != .Struct || isVectorRecord(record)) { return .Ok(true) }
+    for (var i = 0usize; i < record.fields.len(); i++) {
+      const place = match fieldOffsetAt(self.types, node.tag, self.target, i) { .Some(place) => place, .None => { return .Ok(false) } }
+      if (!try self.checkUnset(s, record.fields.at(i).ty, offset + place)) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  // Whether the site has the notes that ask for something.
+  fn checkSite(self: &Self, s: usize) -> Result<bool, AllocError> {
+    const site = &self.sites[s]
+    if (site.kind == .Init) {
+      const record = match self.sliceOf(site.ty) { .Some(record) => record, .None => { return .Ok(true) } }
+      return self.notesSlice(s, "made", site.value, record)
+    }
+    if (site.kind == .Local) { return self.checkUnset(s, site.ty, 0) }
+    if (site.kind == .Thunk) {
+      var isNoted = false
+      for (var m = 0usize; m < self.marks.len(); m++) { if (eq(self.marks.at(m).kind, "forward")) { isNoted = true } }
+      return .Ok(isNoted == (self.body.typed.effectThunks.at(site.id).kind == .FnCall))
+    }
+    // An expression without a value does not come back, or it is not there.
+    if ((site.kind != .Value && site.kind != .Place) || site.value == none()) { return .Ok(true) }
+    const ex = self.exprOf(site.id)
+    return match ex.kind {
+      .Subscript => self.checkIndex(s, ex),
+      .SliceRange => self.checkRange(s, ex),
+      .MemberAccess => {
+        const record = match self.sliceOf(self.behind(self.exprOf(ex.lhs).ty)) { .Some(record) => record, .None => { return .Ok(true) } }
+        const base = match self.partOf(s, ex.lhs) { .Some(base) => base, .None => { return .Ok(true) } }
+        if (site.kind != .Place || site.value != base) { return .Ok(true) }
+        return self.notesSlice(s, "slice", base, record)
+      },
+      .Cast => {
+        // The reference to what a heap owner holds was read from it.
+        if (ex.extra == HEAP_PAYLOAD) { return .Ok(true) }
+        const from = self.exprOf(ex.lhs).ty
+        if (!self.types.isRef(from) || !self.types.isRef(ex.ty) || self.keepsType(from, ex.ty)) { return .Ok(true) }
+        return .Ok(match self.partOf(s, ex.lhs) { .Some(value) => self.notes(s, "recast", value), .None => true })
+      },
+      .BuiltinCall => {
+        if (ex.builtinKind != .Bitcast || self.types.valueNode(ex.ty).kind != .Tag || !self.hasGaps(ex.ty)) { return .Ok(true) }
+        return .Ok(self.notes(s, "recast", site.value))
+      },
+      .FnToClosure => {
+        const made = self.body.typed.fnToClosures.at(ex.lhs)
+        if (made.isDirectFn) { return .Ok(true) }
+        return .Ok(match self.partOf(s, made.srcExprId) { .Some(value) => self.notes(s, "callable", value), .None => true })
+      },
+      _ => .Ok(true),
+    }
+  }
+
+  // Calls.
+
+  // Whether the call at `at` passes what lies at `address`: the address itself, a copy, or what was read there.
+  fn passesPlace(self: &Self, at: usize, address: u64) -> bool {
+    const args = self.f.operandsOf(at)
+    for (var i = 1usize; i < args.len; i++) {
+      if (args[i] == address) { return true }
+      const inst = match self.makerOf(args[i]) { .Some(inst) => inst, .None => { continue } }
+      if let .Load { .. } = inst.operation {
+        if (self.spotOf(self.f.operandsOfInst(inst)[0], 0).base == self.spotOf(address, 0).base) { return true }
+      }
+    }
+    for (var i = at; i > 0; i--) {
+      const inst = self.f.instructionRef(i - 1)
+      if (inst.block != self.f.instructionRef(at).block) { break }
+      if let .CopyBytes { .. } = inst.operation { if (self.f.operandsOfInst(inst)[1] == address) { return true } }
+    }
+    return false
+  }
+
+  // Whether the note `m` says that the call at `at` passes `ty`, or a reference to one if `isBehind`.
+  fn isPassed(self: &Self, m: usize, at: usize, ty: TypeId, isBehind: bool) -> Result<bool, AllocError> {
+    const args = self.argsOf(m)
+    const node = self.types.valueNode(ty)
+    const isPlace = node.kind == .Tag || node.kind == .Array
+    if (args.len != 2 || !self.isNumber(args[1], isPlace || isBehind ? 0 : 1)) { return .Ok(false) }
+    if (!try describes(self.a, self.types, self.target, self.marks.at(m).symbol, ty, false, false)) { return .Ok(false) }
+    if (isPlace && !isBehind) { return .Ok(self.passesPlace(at, args[0])) }
+    const given = self.f.operandsOf(at)
+    for (var i = 1usize; i < given.len; i++) { if (self.isFrom(given[i], args[0])) { return .Ok(true) } }
+    return .Ok(false)
+  }
+
+  fn checkPassed(self: &Self, s: usize, from: usize, at: usize) -> Result<bool, AllocError> {
+    const site = &self.sites[s]
+    const node = self.types.valueNode(site.callTy)
+    if (node.kind != .Function) { return .Ok(false) }
+    const hasFirst = site.value != none()
+    var end = from
+    while (end < self.marks.len() && self.marks.at(end).at < site.end) { end++ }
+    var m = from
+    while (m < end && !startsWith(self.marks.at(m).symbol, PASSES)) { m++ }
+    // Without any the call can pass everything.
+    if (m == end) { return .Ok(true) }
+    const params = node.params.asSlice()
+    if (self.argsOf(m).len == 0) {
+      if (hasFirst || !eq(self.marks.at(m).symbol, PASSES)) { return .Ok(false) }
+      for (var i = 0usize; i < params.len; i++) { if (self.isSole(params[i])) { return .Ok(false) } }
+      return .Ok(true)
+    }
+    if (hasFirst) {
+      const args = self.argsOf(m)
+      if (!eq(self.marks.at(m).symbol, RECEIVER) || args.len != 2 || args[0] != site.value) { return .Ok(false) }
+      if (!self.isNumber(args[1], 1)) { return .Ok(false) }
+      m++
+    }
+    for (var i = hasFirst ? 1usize : 0usize; i < params.len; i++) {
+      if (!leadsOn(self.types, params[i])) { continue }
+      if (m == end || !try self.isPassed(m, at, params[i], false)) { return .Ok(false) }
+      m++
+      const inner = self.types.valueNode(params[i])
+      if (inner.kind != .Ref || inner.refFieldMask != 0) { continue }
+      if (m == end || self.argsOf(m)[0] != self.argsOf(m - 1)[0] || !try self.isPassed(m, at, inner.inner, true)) { return .Ok(false) }
+      m++
+    }
+    return .Ok(true)
+  }
+
+  // Notes.
+
+  fn numberOf(self: &Self, value: u64) -> u64 {
+    return value < self.f.valueCount() && self.f.isBits(value) ? self.f.constantRef(value).low : 0
+  }
+
+  // Whether what the note `m` says is so. `Unknown` is for a value that no site knows, which only code that the compiler
+  // made has. It is no mistake.
+  fn checkMark(self: &Self, m: usize) -> Result<Verdict, AllocError> {
+    const mark = self.marks.at(m)
+    const args = self.argsOf(m)
+    const kind = mark.kind
+    if (eq(kind, "unsigned") || eq(kind, "signed") || eq(kind, "points")) {
+      if (args.len != 2 || !self.f.isBits(args[1])) { return .Ok(.No) }
+      return self.checkClaim(args[0], Claim { .kind = kind[0] == 'u' ? 'u' : kind[0] == 's' ? 's' : 'r', .count = self.numberOf(args[1]) })
+    }
+    if (eq(kind, "raw")) { return args.len == 1 ? self.checkClaim(args[0], Claim { .kind = 'p', .count = 0 }) : .Ok(.No) }
+    if (eq(kind, "gone")) {
+      // Only an expression of the type `never` does not come back.
+      const inst = self.f.instructionRef(mark.at)
+      const block = self.f.block(inst.block)
+      if (block.exit != .Unreachable || *block.instructions.at(block.instructions.len() - 1) != mark.at) { return .Ok(.No) }
+      if (mark.owner == NONE || self.sites[mark.owner].kind != .Value) { return .Ok(.Unknown) }
+      return .Ok(self.types.isNever(self.exprOf(self.sites[mark.owner].id).ty) ? .Yes : .No)
+    }
+    if (eq(kind, "tag")) {
+      if (mark.owner == NONE || args.len != 1) { return .Ok(.Unknown) }
+      const site = &self.sites[mark.owner]
+      if (site.kind != .Value) { return .Ok(.Unknown) }
+      const ex = self.exprOf(site.id)
+      var read = NO_EXPR
+      if (ex.kind == .Match) { read = self.body.typed.matchExprs.at(ex.lhs).scrutineeId }
+      if (ex.kind == .MemberAccess && ex.fieldIndex == 0) { read = ex.lhs }
+      if (read == NO_EXPR) { return .Ok(.No) }
+      if (!fitsTag(self.types, self.target, mark.symbol, self.exprOf(read).ty)) { return .Ok(.No) }
+      const at = match self.partOf(mark.owner, read) { .Some(at) => at, .None => { return .Ok(.Unknown) } }
+      return .Ok(self.isRead(args[0], at, 0) ? .Yes : .No)
+    }
+    return .Ok(.Yes)
+  }
+
+  fn check(self: &Self) -> Result<bool, AllocError> {
+    for (var m = 0usize; m < self.marks.len(); m++) {
+      if (self.f.instructionRef(self.marks.at(m).at).removed) { continue }
+      if (Type.isVariant(&try self.checkMark(m), .No)) { return .Ok(false) }
+    }
+    // The flag of a value says that it is a bool.
+    for (var i = 0usize; i < self.f.instructionCount(); i++) {
+      const inst = self.f.instructionRef(i)
+      if (inst.removed || !inst.boolean) { continue }
+      if (Type.isVariant(&try self.checkClaim(inst.result, Claim { .kind = 'b', .count = 0 }), .No)) { return .Ok(false) }
+    }
+    for (var s = 0usize; s < self.sites.len; s++) {
+      if (self.sites[s].kind != .Call) {
+        if (!try self.checkSite(s)) { return .Ok(false) }
+        continue
+      }
+      if (!try self.checkCall(s)) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  fn checkCall(self: &Self, s: usize) -> Result<bool, AllocError> {
+    const site = &self.sites[s]
+    const from = self.noteIn(s, 0)
+    // The call itself comes last.
+    var at = site.end
+    while (at > site.begin) {
+      const inst = self.f.instructionRef(at - 1)
+      const op = &inst.operation
+      if (Type.isVariant(op, .CallIndirect) || Type.isVariant(op, .Call)) { break }
+      at--
+    }
+    if (at == site.begin || self.f.instructionRef(at - 1).removed) { return .Ok(true) }
+    for (var m = from; m < self.marks.len() && self.marks.at(m).at < site.end; m++) {
+      if (eq(self.marks.at(m).kind, "plain") && (self.marks.at(m).at >= at - 1 || leadsOn(self.types, site.ty))) { return .Ok(false) }
+    }
+    return Type.isVariant(&self.f.instructionRef(at - 1).operation, .CallIndirect) ? self.checkPassed(s, from, at - 1) : .Ok(true)
+  }
+}
+
+/// Whether the notes in `f`, one of the functions that `body` became, say what is so for the expressions in `sites`, and
+/// each of these has the notes that it needs.
+pub fn checkSites(
+  a: AllocRef, f: &SsaFunction, sites: &[TypedSite], body: &TypedBody, types: &TypeArena, target: &CTarget, mode: LanguageMode
+) -> Result<bool, AllocError> {
+  var all = Sites {
+    .a = a, .f = f, .sites = sites, .body = body, .types = types, .target = target, .mode = mode,
+    .marks = Vec<Mark>.new(a), .calls = Vec<u32>.new(a), .first = Vec<u32>.new(a), .next = Vec<u32>.new(a),
+  }
+  for (var i = 0usize; i < f.instructionCount(); i++) {
+    if let .Call { symbol, .. } = f.instructionRef(i).operation {
+      if (symbol >= f.symbolCount() || !startsWith(f.symbolName(symbol), NOTE)) { continue }
+      const name = f.symbolName(symbol)
+      var end = NOTE.len
+      while (end < name.len && name[end] != ':') { end++ }
+      try all.marks.push(Mark { .at = i, .kind = name[NOTE.len..end], .symbol = name, .owner = NONE })
+    }
+  }
+  try all.first.pushRepeated(NONE, f.valueCount())
+  try all.next.pushRepeated(NONE, sites.len)
+  for (var s = sites.len; s > 0; s--) {
+    const value = sites[s - 1].value
+    if (sites[s - 1].kind == .Call || value >= f.valueCount()) { continue }
+    all.next.asMutSlice()[s - 1] = *all.first.at(value)
+    all.first.asMutSlice()[value] = @cast<u32>(s - 1)
+  }
+  for (var s = 0usize; s < sites.len; s++) {
+    if (sites[s].kind == .Call) { try all.calls.push(@cast<u32>(s)) }
+    for (var m = all.noteIn(s, 0); m < all.marks.len() && all.marks.at(m).at < sites[s].end; m++) {
+      if (all.marks.at(m).owner == NONE) { all.marks.asMutSlice()[m].owner = @cast<u32>(s) }
+    }
+  }
+  return all.check()
+}
+
+test "lang.verify a marker claims no more than the declared type" {
+  const a = testAlloc()
+  var types = expectOk(TypeArena.make(a))
+  const target = expectSome(CTarget.resolve("x86_64-unknown-linux-gnu"))
+  const narrow = expectOk(types.bitInt(3, false))
+  const shared = expectOk(types.refTo(types.intType(), false))
+  const sole = expectOk(types.refTo(types.intType(), true))
+  expectTrue(expectOk(describes(a, &types, &target, "__silk_verify_param:x:@0:u3", narrow, false, false)))
+  expectTrue(expectOk(describes(a, &types, &target, "__silk_verify_param:x:@0:r4", shared, false, false)))
+  expectTrue(expectOk(describes(a, &types, &target, "__silk_verify_param:x:@0:m4", sole, false, false)))
+  // A smaller range, another sign, no bytes, an exclusive or wider reference, a missing leaf and one too many.
+  const wrong: [7]&[u8] = { "@0:u2", "@0:s3", "@0:b", "@0:m4", "@0:r8", "", "@0:r4,@8:b" }
+  for (var i = 0usize; i < wrong[..].len; i++) {
+    var name = expectOk(ByteBuf.fromSlice(a, "__silk_verify_param:x:"))
+    _ = expectOk(name.pushBytes(wrong[i]))
+    expectFalse(expectOk(describes(a, &types, &target, name.asBytes(), i < 3 ? narrow : shared, false, false)))
+  }
+  // An enum with the tags 9, -3 and 10, of which the first two hold something.
+  const tag = expectOk(types.internCanonicalTag(TagKind.Struct, "t", "Gaps", true, ~0u32))
+  const byte = types.scalar(ScalarKind.UnsignedChar)
+  const held: [3]TypeId = { byte, types.boolType(), TypeId.invalid() }
+  const values: [3]i64 = { 9, -3, 10 }
+  var fields = Vec<FieldSpec>.new(a)
+  var variants = Vec<EnumVariantSpec>.new(a)
+  for (var i = 0usize; i < 3; i++) {
+    const name = expectOk(ByteBuf.fromSlice(a, "x"))
+    _ = expectOk(variants.push(EnumVariantSpec {
+      .name = name, .tagValue = I128.fromI64(values[i]), .isUnsigned = false, .payloadKind = i == 2 ? .Unit : .Tuple, .unionFieldIndex = 0,
+      .payloadTy = held[i], .arity = i == 2 ? 0 : 1,
+    }))
+    if (i == 2) { continue }
+    _ = expectOk(fields.push(FieldSpec {
+      .name = expectOk(ByteBuf.fromSlice(a, "f")), .ty = i == 0 ? types.scalar(ScalarKind.SignedChar) : byte, .isBitField = false, .bitWidth = 0,
+      .explicitAlign = 0, .isAnonymousRecord = false, .isFlexibleArray = false, .isPublic = true,
+    }))
+  }
+  _ = types.completeTaggedEnum(tag, fields, variants, types.scalar(ScalarKind.SignedChar))
+  const gaps = expectOk(types.tagType(tag))
+  // The right one, then without a value, with one more, another or one twice, without the list, with two bytes, and with
+  // the payloads exchanged.
+  const claims: [8]&[u8] = {
+    "@0:t3/1=9-10.253,x@1:u8?0/1=9,x@1:b?0/1=253", "@0:t2/1=9-10,x@1:u8?0/1=9,x@1:b?0/1=253",
+    "@0:t3/1=9-11.253,x@1:u8?0/1=9,x@1:b?0/1=253", "@0:t3/1=9.11.253,x@1:u8?0/1=9,x@1:b?0/1=253",
+    "@0:t3/1=9.9.253,x@1:u8?0/1=9,x@1:b?0/1=253", "@0:t3/1,x@1:u8?0/1=9,x@1:b?0/1=253",
+    "@0:t3/2=9-10.253,x@1:u8?0/2=9,x@1:b?0/2=253", "@0:t3/1=9-10.253,x@1:u8?0/1=253,x@1:b?0/1=9",
+  }
+  for (var i = 0usize; i < claims[..].len; i++) {
+    var name = expectOk(ByteBuf.fromSlice(a, "__silk_verify_param:x:"))
+    _ = expectOk(name.pushBytes(claims[i]))
+    expectTrue(expectOk(describes(a, &types, &target, name.asBytes(), gaps, false, false)) == (i == 0))
+  }
+  // What a struct holds can be only bytes to a proof: nine addresses, or a value whose type stands in an empty array. The
+  // last struct has the second one as a field.
+  const empty = expectOk(types.arrayOf(shared, .Constant, 0))
+  var kept: [3]TypeId = { expectOk(types.arrayOf(shared, .Constant, 9)), expectOk(types.arrayOf(byte, .Constant, 16)), byte }
+  const names: [3]str = { "Nine", "Kept", "Holder" }
+  const bytes: [3]&[u8] = { "x@0:o72+", "x@0:o16", "x@0:o16" }
+  for (var i = 0usize; i < 3; i++) {
+    const record = expectOk(types.internCanonicalTag(TagKind.Struct, "t", names[i], true, ~0u32))
+    var parts = Vec<FieldSpec>.new(a)
+    for (var k = i == 1 ? 0usize : 1; k < 2; k++) {
+      _ = expectOk(parts.push(FieldSpec {
+        .name = expectOk(ByteBuf.fromSlice(a, "f")), .ty = k == 0 ? empty : kept[i], .isBitField = false, .bitWidth = 0,
+        .explicitAlign = 0, .isAnonymousRecord = false, .isFlexibleArray = false, .isPublic = true,
+      }))
+    }
+    _ = types.completeRecord(record, parts, 0, 0)
+    const whole = expectOk(types.tagType(record))
+    kept[2] = whole
+    var name = expectOk(ByteBuf.fromSlice(a, "__silk_verify_param:x:"))
+    _ = expectOk(name.pushBytes(bytes[i]))
+    expectTrue(expectOk(describes(a, &types, &target, name.asBytes(), whole, false, false)))
+  }
+  // `a[i]` of a `[4]u3`, then a call of an address that passes an `&mut int`.
+  const array = expectOk(types.arrayOf(narrow, .Constant, 4))
+  var body = makeTestBody(a, 0, 0, narrow, narrow)
+  const word = types.scalar(ScalarKind.UnsignedLong)
+  _ = expectOk(body.typed.addExpr(makeExpr(.DeclRef, array, Span.empty())))
+  _ = expectOk(body.typed.addExpr(makeExpr(.DeclRef, word, Span.empty())))
+  var element = makeExpr(.Subscript, narrow, Span.empty())
+  element.lhs = 0
+  element.rhs = 1
+  _ = expectOk(body.typed.addExpr(element))
+  var params = Vec<TypeId>.new(a)
+  _ = expectOk(params.push(sole))
+  const called = expectOk(types.functionOf(types.voidType(), params, false, true, FuncAttrs.none()))
+  var f = expectOk(SsaFunction.make(a, "sites", 64))
+  const start = expectOk(f.newBlock())
+  f.startBlock(start)
+  const object = expectOk(f.slotOf(4, 1))
+  const place = expectOk(f.slotOf(8, 8))
+  const index = expectOk(f.load(Kind.integer(64), place, 0, 8))
+  const length = expectOk(f.constant(Kind.integer(64), 4))
+  const three = expectOk(f.constant(Kind.integer(32), 3))
+  const one = expectOk(f.constant(Kind.integer(32), 1))
+  const zero = expectOk(f.constant(Kind.integer(32), 0))
+  const before = f.instructionCount()
+  _ = expectOk(f.call("__silk_verify_bounds", [2]u64 { index, length }[..], Kind.unit()))
+  const at = expectOk(f.indexed(object, index))
+  const read = expectOk(f.load(Kind.integer(8), at, 0, 1))
+  const after = f.instructionCount()
+  _ = expectOk(f.call("__silk_verify_unsigned", [2]u64 { read, three }[..], Kind.unit()))
+  const ready = f.instructionCount()
+  _ = expectOk(f.call("__silk_verify_passes::@0:m4", [2]u64 { place, one }[..], Kind.unit()))
+  _ = expectOk(f.call("__silk_verify_passes::@0:s32", [2]u64 { place, zero }[..], Kind.unit()))
+  _ = expectOk(f.callIndirect(object, [1]u64 { place }[..], Kind.unit()))
+  _ = expectOk(f.ret(none()))
+  _ = expectOk(f.finish())
+  const unknown = TypeId.invalid()
+  const sites: [5]TypedSite = {
+    { .kind = .Place, .id = 0, .value = object, .ty = array, .callTy = unknown, .begin = 0, .end = 0 },
+    { .kind = .Value, .id = 1, .value = index, .ty = word, .callTy = unknown, .begin = before - 1, .end = before },
+    { .kind = .Place, .id = 2, .value = at, .ty = narrow, .callTy = unknown, .begin = 0, .end = after - 1 },
+    { .kind = .Value, .id = 2, .value = read, .ty = narrow, .callTy = unknown, .begin = 0, .end = ready },
+    { .kind = .Call, .id = 0, .value = none(), .ty = types.voidType(), .callTy = called, .begin = ready, .end = f.instructionCount() },
+  }
+  const wrong = expectOk(f.symbolIndex("__silk_verify_signed"))
+  const shares = expectOk(f.symbolIndex("__silk_verify_passes::@0:r4"))
+  const bounds = f.instruction(before).operation
+  const width = f.instruction(after).operation
+  const passes = f.instruction(ready).operation
+  // Another length or index, or nothing asked. Another width, sign or value. A reference that others can write through.
+  for (var fault = 0; fault < 8; fault++) {
+    match fault {
+      1 => { f.setOperand(before, 1, three) },
+      2 => { f.setOperand(before, 0, length) },
+      3 => { f.setOperation(before, .Call { .symbol = wrong, .fixed = ~0usize, .abi = ~0usize, .returnsTwice = false }) },
+      4 => { f.setOperand(after, 1, one) },
+      5 => { f.setOperation(after, .Call { .symbol = wrong, .fixed = ~0usize, .abi = ~0usize, .returnsTwice = false }) },
+      6 => { f.setOperand(after, 0, index) },
+      7 => { f.setOperation(ready, .Call { .symbol = shares, .fixed = ~0usize, .abi = ~0usize, .returnsTwice = false }) },
+      _ => {},
+    }
+    expectTrue(expectOk(checkSites(a, &f, sites[..], &body, &types, &target, LanguageMode.defaultMode())) == (fault == 0))
+    f.setOperation(before, bounds)
+    f.setOperand(before, 0, index)
+    f.setOperand(before, 1, length)
+    f.setOperation(after, width)
+    f.setOperand(after, 0, read)
+    f.setOperand(after, 1, three)
+    f.setOperation(ready, passes)
+  }
+}
