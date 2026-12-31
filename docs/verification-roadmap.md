@@ -995,6 +995,20 @@ questions, including the 22 original replays. At 30 million units only
 to proved. Of 127 contracts, 80 were proved, 26 partial, eight conditional
 and 13 unknown. The same 31 replays remained incomplete.
 
+### Signed byte contracts and reported examples
+
+The standalone source checker covers homogeneous `i8` functions as
+well as `u8`. The signed comparison exercised 15 functions over every
+pair, including all six relations, negative constants and each bit
+operation. The unsigned comparison exercised 13 functions. At both
+`-O0` and `-O2` the native results and postcondition values matched all
+983,040 signed and 851,968 unsigned evaluations. Report checks included
+a contract with two separate failing examples, a zero-argument function
+and a precondition admitting only −128. These are examples of the
+[finite argument](verification-validation.md#checking-a-byte-function-from-source).
+They leave general source translation and execution outside this
+fragment open.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

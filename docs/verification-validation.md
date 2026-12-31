@@ -126,8 +126,9 @@ denote optional syntax and a star denotes repetition.
 
 ```text
 file       = function function*
-function   = [const] fn name ( [name : u8 [, name : u8]] ) -> u8
+function   = [const] fn name ( [name : byte [, name : byte]] ) -> byte
              [requires { predicate }] ensures { predicate } { return expression }
+byte       = u8 | i8
 predicate  = comparison (&& comparison)*
 comparison = atom relation atom
 relation   = == | != | < | <= | > | >=
@@ -137,8 +138,11 @@ atom       = parameter | decimal byte | result (only in ensures)
 ```
 
 Use ASCII identifiers beginning with a letter and distinct parameter
-names. Decimal bytes range from 0 to 255 without leading zeros. Whitespace
-is space, tab, CR or LF. The checker consumes the entire file. Comments,
+names. Choose one type for all parameters and the result of each function.
+A file may contain both signed and unsigned functions. Decimal literals
+must fit this type, 0 through 255 for `u8` and −128 through 127 for `i8`.
+Only negative literals have a sign. Leading zeros and `-0` are excluded.
+Whitespace is space, tab, CR or LF. The checker consumes the entire file. Comments,
 imports, attributes, calls, loops, casts and extra statements are outside
 this grammar. Silk must also accept the file. A `const fn` has the
 same input and result semantics in this fragment. The check covers
@@ -146,9 +150,13 @@ its body, with no calls in the file to evaluate at compile time.
 
 **Why exhaustive evaluation suffices here.** A parameter denotes the
 byte at its declared position. A decimal byte denotes its integer value.
-The three bit operations act bit by bit and preserve the range 0 through
-255, even after integer promotion. Relations compare those nonnegative
-integers in ordinary order. A conditional selects exactly one byte.
+Relations compare these integers in ordinary order, so `-1 < 0` for
+signed bytes. A conditional selects exactly one byte. Each bit operation
+preserves the declared range. For unsigned bytes the bits above bit 7
+remain zero. For signed bytes, sign extension copies bit 7 into every
+higher bit. Applying the same operation at each position leaves those
+higher bits equal to the new bit 7. Python integers and promoted Silk
+operands therefore give the same byte value.
 These are all the expression cases, so every body is total and yields
 the byte computed by the evaluator. Each predicate is a conjunction of
 the stated comparisons. The Cartesian product visits every assignment
@@ -158,11 +166,20 @@ to the body value and evaluates the postcondition. Zero violations
 therefore establishes the source claim under these semantics.
 
 Exit zero requires at least one legal input per function, no violation,
-one fresh full proof per function, matching reachability counts and a
-successful Silk run. Keep the printed source digest with the results.
-Exit 1 means both found a false claim, 2 signals a disagreement and 3
-means unconfirmed, including unsupported syntax or missing evidence.
-The first violating row is computed independently.
+one fresh full proof per function and a successful Silk run. Keep the
+printed source digest with the results. For both successful and mixed
+files the checker requires complete comparison and replay summaries,
+one reachability model per proof and at least as many confirmed obligations
+as proofs. These are aggregate checks. Direct enumeration checks the
+individual source claims.
+
+Exit 1 means both found a false claim. The checker computes the first
+violating row independently. It also checks that each example Silk prints
+for a failed contract uses the declared parameters in order, lies in the
+domain, satisfies the precondition and violates the whole postcondition.
+It does not check the location of the particular failed conjunct. Exit 2
+signals a disagreement, including an invalid example. Exit 3 means
+unconfirmed, including unsupported syntax or missing evidence.
 
 This argument assumes the stated fragment matches Silk, the checker
 implements it correctly, and Python, the file snapshot and execution
