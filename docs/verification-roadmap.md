@@ -1160,6 +1160,26 @@ Windows x86-64 and wasm64. The intact builds agreed on 68 contracts
 per target, including conversions using imported implementations.
 Z3 agreed with Silk on all 363 questions in the focused comparison.
 
+### Distinguishing the fields of different arguments
+
+On Windows and wasm64, combining a slice length with the first word
+of another argument could make the slice address appear in the result.
+The [analysis](proof-certificates.md) now keeps the two sets of byte
+offsets separate. The [shared case](../tools/verify/gaps/prove_dyn_call_twice.silk)
+combines the length returned by a helper with a different input.
+
+A comparison placed a reference in each of four words in each of two
+inputs. All 16 combinations reading only numbers proved, up from eight.
+All 32 variants that used either address stayed unknown. Both modes
+agreed on these results for Linux x86-64, macOS arm64, Windows x86-64
+and wasm64. Z3 agreed on all 436 questions across the focused examples.
+In the ordinary Windows library run `MockIo.readFd` now satisfies the
+interface contract on return. Termination remains open. With
+`--check-solver` the same case remains unknown at the default budget
+because integer and memory comparisons are incomplete. Three more
+implementations pass the buffer through the Windows runtime and
+remain unknown in both modes.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from

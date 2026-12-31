@@ -382,6 +382,25 @@ argument correspondence for arbitrary function pointers, memory passed
 by value, or the hidden result address. Builtins handled without staging a call
 have their own rules.
 
+The [address analysis](../compiler/src/lang/verify/keep.silk) tracks
+two sets of byte offsets per argument. One describes the bytes that
+may supply an address directly, the other the bytes on which a computed
+value may depend. A load through a possible argument base adds its
+range for each possible base. An unknown range contributes every byte.
+Combining values takes the union separately for each argument. Forming
+a number from a value transfers both sets into the second set. At a
+join, a change in any argument's set requires another pass, even if
+the union across all arguments was already the same.
+
+Thus combining input A's first word with input B's second word
+preserves both dependencies without introducing a dependence on B's
+first word. The analysis retains the first eight arguments separately.
+For other arguments it treats all bytes as visible. A single last bit
+covers offsets of 127 bytes and beyond. If the analysis stops before
+stabilizing it reports all bytes for every argument. These rules
+preserve the recorded dependencies. They rely on identifying every
+relevant load, write, call and observable operation.
+
 For a helper that receives the start of a private local copy, the
 address analysis can restrict which fields contribute to its return.
 Every value returned directly from the first level behind an argument
