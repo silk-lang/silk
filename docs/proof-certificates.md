@@ -197,7 +197,8 @@ as Boolean results in the exported question.
 ### Checking every recorded obligation of a proposed proof
 
 At dispatch, before calling the ordinary clause handler, Silk records
-a violation for each `ensures` marker of the contract being proved.
+a possible violation for each `ensures` marker of the contract being
+proved and each `requires` marker of a contract used at a program call.
 The violation is the incoming path conjoined with equality of the
 marker operand to zero. This uses the operand at its SSA width and
 does not consult the handler's decision to record a condition. For a
@@ -205,6 +206,16 @@ does not consult the handler's decision to record a condition. For a
 using a callee, the outgoing path must be exactly the incoming path
 restricted to a nonzero operand. The path recorded as the entry must
 also match the path just after each assumed precondition.
+
+For an ordinary call, the incoming path must be recorded **before**
+assuming the precondition. Otherwise a violation would have to satisfy
+both the precondition and its negation. This applies even when Silk
+subsequently follows the callee body. When the verifier repeats a
+speculative loop round it restores both the ordinary obligations and
+the dispatch checks to their state before that round. It retains
+the checks from the stable round. This still relies on the soundness
+of the loop abstraction. [Helpers evaluated inside clauses](verification.md#what-an-expression-can-use)
+use their bodies directly and have no callee contract markers.
 
 Before accepting a proposed proof, including one with termination or
 dependency conditions, Silk reads the final list of obligations directly
@@ -219,9 +230,10 @@ condition into cases, or the decisions to defer or skip a question.
 
 A checked refutation covers the entire list. A possible violation or an
 incomplete check leaves the result `unknown`. The count includes each
-dispatched postcondition and each final list entry. A postcondition
-can count twice when the handler also records it. If the handler
-accepts a postcondition immediately, its dispatch check still counts.
+dispatched requirement on the caller, each dispatched postcondition
+and each final list entry. A condition can count twice when the handler
+also records it. If the handler accepts a condition immediately, its
+dispatch check still counts.
 For sequential clauses, the first false clause is checked under the
 path where all previous clauses held. Assuming an earlier clause for
 the next one therefore cannot hide that first violation.

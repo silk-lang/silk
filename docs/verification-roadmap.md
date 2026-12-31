@@ -547,6 +547,27 @@ The interface weaving regression now expects the retained result
 introduced in `77895f089`. An interface method can return a borrowed
 address even when its postcondition never mentions the result.
 
+At the same revision, increasing Silk's budget to 30,000,000 units
+settled the seven remaining combined checks. This run found 79 proved,
+26 partial, eight conditional and 14 unknown contracts. All obligation,
+reachability and branch checks finished. The remaining incomplete
+groups involved integer comparisons, memory comparisons and replay.
+
+### Checking the caller's preconditions
+
+A private build treated the requirement `x < 2` as an assumption at
+an ordinary call. It then falsely proved that the caller returned
+less than two for every byte, even though the callee returns its input.
+The independent record of the incoming path and required condition
+withheld the caller's proof. Z3 confirmed a violation. The callee's
+own proof still held for its stated domain.
+
+Adding those checks to `aedf350df` changed 16 obligation formulas and
+16 reachability formulas in the 4,000,000-unit library export. Z3
+confirmed all 32 updated answers. The other 210 formulas and their
+answers matched the prior export. The same 127 contracts retained
+their verdict totals.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
