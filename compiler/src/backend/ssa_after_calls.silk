@@ -1,0 +1,221 @@
+//! Moves cheap work behind the calls it does not have to be done before.
+//!
+//! Whatever a call has to leave alone takes a register that the function saves for its caller, or a
+//! place in memory. In `free ^= bit; n += place(bit, …); while (free != 0 …)`, the new `free` is only
+//! needed after the call, and its operands outlive the call for other reasons. Computed after the call
+//! it needs nothing there. LLVM gets the same from scheduling each block from its end up.
+//!
+//! # When to use
+//! Run [`postpone`] late in a speed build, once no pass moves computations up anymore.
+import backend.ssa_function {
+  Binary,
+  Operation,
+  SsaFunction,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most instructions to move together, and the most moves in one block.
+const MOST: usize = 3
+const MOVES: usize = 32
+
+fn isCall(f: &SsaFunction, id: usize) -> bool {
+  if (f.instructionRef(id).removed) { return false }
+  return match f.instructionRef(id).operation {
+    Operation.Call { .. } | Operation.CallIndirect { .. } => true,
+    _ => false,
+  }
+}
+
+fn isCheap(f: &SsaFunction, id: usize) -> bool {
+  const inst = f.instructionRef(id)
+  if (inst.removed || inst.resultCount() != 1 || inst.kind.isVector() || inst.kind.bits > 64 || f.mayTrap(id) || f.isStrictFloatOp(id)) { return false }
+  return match inst.operation {
+    Operation.Binary { operation } => operation != Binary.UDiv && operation != Binary.SDiv && operation != Binary.URem && operation != Binary.SRem,
+    Operation.Cast { .. } | Operation.Offset { .. } | Operation.Index { .. } => true,
+    _ => false,
+  }
+}
+
+// Where the block that is looked at reads each value. A position is only valid if `block` is that block;
+// the exit has the one behind the last instruction.
+struct Reads {
+  block: Vec<usize>,
+  first: Vec<usize>,
+  last: Vec<usize>,
+  // How often the whole function reads each value, and whether another block than its own does.
+  count: Vec<u32>,
+  away: Vec<bool>,
+}
+
+impl Reads {
+  fn note(self: &mut Self, value: u64, block: usize, at: usize) {
+    const v = @cast<usize>(value)
+    if (v >= self.block.len()) { return }
+    if (self.block.asSlice()[v] != block) {
+      self.block.asMutSlice()[v] = block
+      self.first.asMutSlice()[v] = at
+    }
+    self.last.asMutSlice()[v] = at
+  }
+
+  fn total(self: &mut Self, f: &SsaFunction, value: u64, block: usize) {
+    const v = @cast<usize>(value)
+    if (v >= self.count.len()) { return }
+    self.count.asMutSlice()[v]++
+    const id = f.producerOf(value)
+    if (id != NOTHING && f.instructionRef(id).block != block) { self.away.asMutSlice()[v] = true }
+  }
+
+  // Goes through all that `block` reads, for the totals or for its positions.
+  fn visit(self: &mut Self, f: &SsaFunction, b: usize, totals: bool) {
+    const block = f.block(b)
+    const listed = block.instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      if (f.instructionRef(listed[i]).removed) { continue }
+      const ops = f.operandsOf(listed[i])
+      for (var o = 0usize; o < ops.len; o++) {
+        if (totals) { self.total(f, ops[o], b) } else { self.note(ops[o], b, i) }
+      }
+    }
+    var ends: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+    for (var i = 0usize; i < 4; i++) {
+      if (totals) { self.total(f, ends[i], b) } else { self.note(ends[i], b, listed.len) }
+    }
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var p = 0usize; p < passed.len; p++) {
+        if (totals) { self.total(f, passed[p], b) } else { self.note(passed[p], b, listed.len) }
+      }
+    }
+  }
+}
+
+// Whether `value` is needed after position `call` of block `b` whatever becomes of who reads it before.
+fn outlives(f: &SsaFunction, graph: &SsaGraph, reads: &Reads, value: u64, b: usize, loop: usize, call: usize) -> bool {
+  if (f.isConstant(value)) { return true }
+  const v = @cast<usize>(value)
+  if (reads.block.asSlice()[v] == b && reads.last.asSlice()[v] > call) { return true }
+  const id = f.producerOf(value)
+  if (id == NOTHING) { return false }
+  const home = f.instructionRef(id).block
+  if (home == b) { return reads.away.asSlice()[v] }
+  // What a loop reads and does not make stays for its next turn.
+  return loop != NOTHING && home != loop && graph.dominates(home, loop)
+}
+
+struct Work {
+  ids: [3]usize,
+  count: usize,
+}
+
+// Adds to `work`, operands first, `id` and what only it reads and can go with it past position `call`.
+fn gather(f: &SsaFunction, graph: &SsaGraph, reads: &Reads, id: usize, b: usize, loop: usize, call: usize, work: &mut Work) -> bool {
+  const ops = f.operandsOf(id)
+  for (var o = 0usize; o < ops.len; o++) {
+    if (outlives(f, graph, reads, ops[o], b, loop, call)) { continue }
+    const made = f.producerOf(ops[o])
+    if (made == NOTHING || f.instructionRef(made).block != b || reads.count.asSlice()[@cast<usize>(ops[o])] != 1 || !isCheap(f, made)
+      || !gather(f, graph, reads, made, b, loop, call, work)) { return false }
+  }
+  if (work.count == MOST) { return false }
+  work.ids[work.count] = id
+  work.count++
+  return true
+}
+
+// Moves one computation of `b` behind a call, if there is one to move.
+fn moveOne(f: &mut SsaFunction, graph: &SsaGraph, reads: &mut Reads, b: usize, loop: usize) -> Result<bool, AllocError> {
+  // Forget the positions of an earlier look at this block.
+  reads.block.clear()
+  try reads.block.pushRepeated(NOTHING, reads.first.len())
+  reads.visit(f, b, false)
+  const count = f.block(b).instructions.len()
+  // The first position each instruction could be needed at decides which call is the last before it.
+  var last = Vec<usize>.new(f.allocator())
+  var call = NOTHING
+  for (var i = 0usize; i < count; i++) {
+    try last.push(call)
+    if (isCall(f, f.block(b).instructions.asSlice()[i])) { call = i }
+  }
+  try last.push(call)
+  for (var i = count; i > 0; i--) {
+    const id = f.block(b).instructions.asSlice()[i - 1]
+    if (!isCheap(f, id)) { continue }
+    const v = @cast<usize>(f.instructionRef(id).result)
+    if (reads.count.asSlice()[v] == 0) { continue }
+    const need = reads.block.asSlice()[v] == b ? reads.first.asSlice()[v] : count
+    const behind = last.asSlice()[need]
+    if (behind == NOTHING || behind < i) { continue }
+    var work = Work { .ids = {}, .count = 0 }
+    if (!gather(f, graph, reads, id, b, loop, behind, &mut work)) { continue }
+    // What moves was before the call, which gets to an earlier place with each.
+    for (var w = 0usize; w < work.count; w++) { try f.moveInstruction(work.ids[w], b, behind) }
+    return .Ok(true)
+  }
+  return .Ok(false)
+}
+
+/// Moves what `f` computes before a call and only needs after it behind the call, where that leaves the
+/// call less to keep. Answers whether it moved anything.
+pub fn postpone(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.hasReturnsTwice()) { return .Ok(false) }
+  var calls = false
+  for (var i = 0usize; i < f.instructionCount() && !calls; i++) { calls = isCall(f, i) }
+  if (!calls) { return .Ok(false) }
+  const a = f.allocator()
+  const n = f.valueCount()
+  var depth = try Vec<usize>.zeroed(a, f.blockCount())
+  const loops = try ssa_prediction.innerLoops(f, graph, depth.asMutSlice())
+  var reads = Reads {
+    .block = Vec<usize>.new(a), .first = try Vec<usize>.zeroed(a, n), .last = try Vec<usize>.zeroed(a, n),
+    .count = try Vec<u32>.zeroed(a, n), .away = try Vec<bool>.zeroed(a, n)
+  }
+  for (var b = 0usize; b < f.blockCount(); b++) { if (graph.reaches(b)) { reads.visit(f, b, true) } }
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const listed = f.block(b).instructions.asSlice()
+    var has = false
+    for (var i = 1usize; i < listed.len && !has; i++) { has = isCall(f, listed[i]) }
+    if (!has) { continue }
+    for (var m = 0usize; m < MOVES; m++) {
+      if (!(try moveOne(f, graph, &mut reads, b, loops.asSlice()[b]))) { break }
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_after_calls computes after a call what only outlives it" {
+  const a = testAlloc()
+  // 0: `y = x ^ n; r = f(x); return r + y + x + n`. 1: `n` is not needed for anything else. 2: `y` is passed.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(a, "after", 64))
+    const word = Kind.integer(64)
+    f.setResult(word)
+    const x = expectOk(f.argument(word))
+    const n = expectOk(f.argument(word))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const y = expectOk(f.binary(Binary.Xor, x, n))
+    var passed: [1]u64 = { variant == 2 ? y : x }
+    const r = expectOk(f.call("f", passed[..], word))
+    const some = expectOk(f.binary(Binary.Add, r, y))
+    const more = expectOk(f.binary(Binary.Add, some, x))
+    const all = variant == 1 ? more : expectOk(f.binary(Binary.Add, more, n))
+    _ = expectOk(f.ret(all))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(postpone(&mut f, &graph)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(f.producerOf(y), f.block(0).instructions.asSlice()[variant == 0 ? 1 : 0])
+  }
+}
