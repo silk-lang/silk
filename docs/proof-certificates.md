@@ -171,8 +171,16 @@ When the address analysis accepts an interface implementation, the
 checker examines branch conditions, switch case tests and indirect
 call targets observed in its symbolic execution and that of its
 helpers. It excludes contract expressions. For a plain result, the
-checker also examines the symbolic return registers. These observations
-are collected separately for each verification goal.
+checker also examines the symbolic return registers.
+
+For writes outside local slots it includes the value stored or the
+fill byte, the dynamic byte count and the condition selecting a possible
+destination. In an exclusive region it includes the variable part of
+the offset after removing the region base. When the executor cannot
+enumerate the possible destinations it can still include the value and
+count. For a copy, the source operand is an address. This check covers
+the range of the write where available and does not inspect the copied
+bytes. The checker collects observations separately for each goal.
 
 Let `R(b, x)` be one observation, where `b` comprises the exclusive bases
 and input variables marked as addresses by the memory model. All
@@ -189,7 +197,7 @@ comparison may also reject a result that is independent only on valid
 paths. It relies on the original terms, their operand layout and the
 classification of addresses. It cannot recover information already lost
 during execution. It does not cover a result stored through a hidden
-address, address-bearing returns, changes to memory or termination.
+address, address-bearing returns, the full memory state or termination.
 
 For a switch let `P` be the incoming path and `E[i]` the equality with
 case `i`. The remaining inputs start at `P`. Each case must receive

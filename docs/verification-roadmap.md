@@ -698,6 +698,17 @@ by a bit or bits of an address. Z3 agreed on all six differences. The
 numeric controls and a comparison of a whole non-null reference with
 zero still proved in the private builds.
 
+### Checking writes independently
+
+An address can influence a write even when execution follows a single
+path and the method returns nothing. The expression comparison now
+includes [selected parts of writes](proof-certificates.md). In a private
+build the interface analysis ignored dependencies in writes outside
+local slots. The ordinary run proved all three affected methods. The
+extra check caught the stored value, the position in an array and the
+length of a fill separately. Z3 confirmed all three differences. A
+control storing the contents of the referenced byte still proved.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
