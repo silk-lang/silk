@@ -191,6 +191,45 @@ move and a change to the timeout diagnostic in the Python tools.
 GitHub did not list the verifier workflow on the default branch. These
 results are local. Run the hosted profiles once the workflow is registered.
 
+## Checking the proof steps
+
+The widened quotient regression showed why a solver can give a correct
+answer to the wrong question. A separate termination regression involved
+calls without a known implementation. These now remain partial even when
+the missing target is reached through another interface. Earlier proof
+and report caches are invalidated by revision 21.
+
+The table records Linux x86-64 runs at `0c10fdad3`. Use `silk verify
+--check-solver --no-cache --timings --stdlib stdlib --root ROOT --budget N ENTRY`.
+The library entry is `stdlib/tests.silk` and the compiler entry is
+`compiler/src/main.silk`. Each root is the directory containing the entry.
+
+| Entry | Budget | Proved | Partial | Conditional | Unknown | Solver replays checked / incomplete | Integer comparisons confirmed / unconfirmed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Library | 4,000,000 | 72 | 20 | 15 | 20 | 860 / 73 | 9,872 / 5,964 |
+| Compiler | 30,000,000 | 32 | 0 | 0 | 6 | 138 / 24 | 4,661 / 1,273 |
+
+Both runs returned status 3. The compiler also proved three dependencies.
+Neither run reported a disagreement or a rejected SAT refutation. The
+integer count groups all comparisons for one goal together. One expensive
+comparison can leave a whole group unconfirmed. Of the 20 unknown library
+contracts, 18 have incomplete integer checks and six have incomplete
+solver replays, with four in both groups. The 15 conditional results
+depend on other proofs.
+
+The compiler's remaining six are `foldsDivision32`, `foldsExactly32`,
+`foldsSignedHighHalf`, `encodeLogicalImm`, `checkedAlignUp` and
+`allocFrameBytes`. A successful ordinary verification of these functions
+does not supply the missing evidence. See [proof certificates](proof-certificates.md)
+for the exact scope of each check.
+
+The circuit test in `blast.silk` fixes both inputs to every possible pair
+at widths one through four. It checks all primitive operations against
+term evaluation, then requires a checked refutation for each opposite
+output bit. This examines 340 input pairs. Larger widths, the correctness
+of the reference semantics and the instructions selected by symbolic
+execution require separate evidence.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
