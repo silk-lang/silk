@@ -1,0 +1,470 @@
+//! Lets loops that walk pointers, or count down, go over an index that counts up from zero.
+//!
+//! `while (n--) *to++ = *from++;` has three values that change with each turn and are all the same count.
+//! The passes that take several turns at once look for one counter, a limit and addresses that are an index
+//! from a start. So the loop gets a counter from zero, a limit that is worked out in front of it, and
+//! `from[i]` for each pointer. LLVM has each such value as a start and a step (`IVDescriptors.cpp:
+//! InductionDescriptor`) and makes one counter for all of them (`LoopVectorize.cpp:
+//! getOrCreateTripCount`); its `IndVarSimplify.cpp: linearFunctionTestReplace` has the tests count too.
+import backend.ssa_appends { definedInside, loopBody }
+import backend.ssa_function { Binary, BlockExit, Cast, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_loop_util { preheaderOf }
+import backend.ssa_unroll { StepKind, matchCounterStep }
+import backend.ssa_value_numbering { inverse, swapped }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_promotion { pruneParameters }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+const MOST_BLOCKS: usize = 8
+const MOST_INSTRUCTIONS: usize = 64
+const MOST_WALKS: usize = 6
+
+// Parameter `at` of the header, a pointer that `next` moves on by 2 to the power of `shift` bytes.
+struct Walk { at: usize, shift: u64, next: u64 }
+
+// What the header's test counts: its parameter `at`, by `step`, against `limit`.
+struct Count { at: usize, isUp: bool, shift: u64, next: u64, limit: u64, predicate: Predicate }
+
+owned struct Shape {
+  header: usize,
+  latch: usize,
+  body: Vec<bool>,
+  // The edge of the header that stays in the loop.
+  stays: usize,
+  test: u64,
+  count: Count,
+  walks: Vec<Walk>,
+}
+
+// By how much `next` moves the pointer `from`, as a power of two.
+fn walkOf(f: &SsaFunction, from: u64, next: u64) -> Option<u64> {
+  const id = f.producerOf(next)
+  if (id == NOWHERE) { return .None }
+  if let Operation.Offset { offset } = f.instructionRef(id).operation {
+    if (f.operandsOf(id)[0] != from) { return .None }
+    if (offset == 1) { return .Some(0) }
+    if (offset == 2) { return .Some(1) }
+    if (offset == 4) { return .Some(2) }
+    if (offset == 8) { return .Some(3) }
+  }
+  return .None
+}
+
+// How often a value is used in the loop, without the header's edges that leave it.
+fn usesIn(f: &SsaFunction, x: &Shape, value: u64) -> usize {
+  var uses = 0usize
+  for (var b = 0usize; b < x.body.len(); b++) {
+    if (!x.body.asSlice()[b]) { continue }
+    const block = f.block(b)
+    if (block.value == value) { uses++ }
+    const ids = block.instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      const operands = f.operandsOf(ids[i])
+      for (var k = 0usize; k < operands.len; k++) { if (operands[k] == value) { uses++ } }
+    }
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (b == x.header && e != x.stays) { continue }
+      const arguments = edges[e].arguments.asSlice()
+      for (var k = 0usize; k < arguments.len; k++) { if (arguments[k] == value) { uses++ } }
+    }
+  }
+  return uses
+}
+
+// Whether something behind the loop uses `value`.
+fn isUsedBehind(f: &SsaFunction, graph: &SsaGraph, x: &Shape, value: u64) -> bool {
+  for (var b = 0usize; b < x.body.len(); b++) {
+    if (!graph.reaches(b) || (x.body.asSlice()[b] && b != x.header)) { continue }
+    const block = f.block(b)
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (b == x.header && e == x.stays) { continue }
+      const arguments = edges[e].arguments.asSlice()
+      for (var k = 0usize; k < arguments.len; k++) { if (arguments[k] == value) { return true } }
+    }
+    if (b == x.header) { continue }
+    if (block.value == value || block.secondValue == value || block.thirdValue == value || block.fourthValue == value) { return true }
+    const ids = block.instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      const operands = f.operandsOf(ids[i])
+      for (var k = 0usize; k < operands.len; k++) { if (operands[k] == value) { return true } }
+    }
+  }
+  return false
+}
+
+// The count the test of `x` makes, or none if it is no such test.
+fn countOf(f: &SsaFunction, x: &Shape) -> Option<Count> {
+  const id = f.producerOf(x.test)
+  const found = match f.instructionRef(id).operation { Operation.Compare { predicate } => predicate, _ => { return .None } }
+  const compared = f.operandsOf(id)
+  const parameters = f.block(x.header).parameters.asSlice()
+  const again = f.block(x.latch).edges.asSlice()[0].arguments.asSlice()
+  for (var side = 0usize; side < 2; side++) {
+    const value = compared[side]
+    const limit = compared[1 - side]
+    if (definedInside(f, x.body.asSlice(), limit)) { continue }
+    for (var at = 0usize; at < parameters.len; at++) {
+      if (parameters[at] != value) { continue }
+      const kind = f.kindOf(value)
+      if (kind.isVector()) { return .None }
+      var predicate = side == 0 ? found : swapped(found)
+      if (x.stays == 1) { predicate = inverse(predicate) }
+      var count = Count { .at = at, .isUp = true, .shift = 0, .next = again[at], .limit = limit, .predicate = predicate }
+      if (kind.isAddress()) {
+        if let .Some(shift) = walkOf(f, value, again[at]) { count.shift = shift } else { return .None }
+        return predicate == Predicate.Ne || predicate == Predicate.Ult ? .Some(count) : .None
+      }
+      if (!kind.isInteger() || (kind.bits != 32 && kind.bits != 64)) { return .None }
+      const step = matchCounterStep(f, again[at], value, kind.bits)
+      const all = kind.bits == 32 ? 0xffffffffu64 : ~0u64
+      if (step.kind == StepKind.Sub && step.amount == 1) { count.isUp = false }
+      else if (step.kind == StepKind.Add && step.amount == all) { count.isUp = false }
+      else if (step.kind != StepKind.Add || step.amount != 1) { return .None }
+      const isOrdered = count.isUp ? predicate == Predicate.Slt || predicate == Predicate.Ult
+        : predicate == Predicate.Sgt || predicate == Predicate.Ugt
+      return isOrdered || predicate == Predicate.Ne ? .Some(count) : .None
+    }
+  }
+  return .None
+}
+
+// The loop of `header`, if it is one for this.
+fn shapeOf(f: &SsaFunction, graph: &SsaGraph, header: usize) -> Result<Option<Shape>, AllocError> {
+  const head = f.block(header)
+  if (header == 0 || head.exit != BlockExit.Branch || head.isLeftOver || head.parameters.isEmpty()) { return .Ok(.None) }
+  const before = graph.predecessorsOf(header)
+  var latch = NOWHERE
+  for (var i = 0usize; i < before.len; i++) {
+    if (!graph.dominates(header, before[i])) { continue }
+    if (latch != NOWHERE) { return .Ok(.None) }
+    latch = before[i]
+  }
+  if (latch == NOWHERE || latch == header || f.block(latch).exit != BlockExit.Jump
+    || graph.orderOf(latch) - graph.orderOf(header) >= MOST_BLOCKS) { return .Ok(.None) }
+  const id = f.producerOf(head.value)
+  if (id == NOWHERE) { return .Ok(.None) }
+  const parameters = head.parameters.asSlice()
+  const again = f.block(latch).edges.asSlice()[0].arguments.asSlice()
+  var walks = Vec<Walk>.new(f.allocator())
+  for (var i = 0usize; i < parameters.len; i++) {
+    if (!f.kindOf(parameters[i]).isAddress()) { continue }
+    if let .Some(shift) = walkOf(f, parameters[i], again[i]) {
+      try walks.push(Walk { .at = i, .shift = shift, .next = again[i] })
+    } else { return .Ok(.None) }
+  }
+  if (walks.len() > MOST_WALKS) { return .Ok(.None) }
+  var latches = 0usize
+  const body = try loopBody(f, graph, header, &mut latches)
+  const edges = head.edges.asSlice()
+  const stays = body.asSlice()[edges[0].block] ? 0usize : 1usize
+  if (!body.asSlice()[edges[stays].block] || body.asSlice()[edges[1 - stays].block]) { return .Ok(.None) }
+  var size = 0usize
+  var accesses = 0usize
+  for (var b = 0usize; b < body.len(); b++) {
+    if (!body.asSlice()[b]) { continue }
+    const block = f.block(b)
+    if (block.exit != BlockExit.Jump && block.exit != BlockExit.Branch) { return .Ok(.None) }
+    if (b != header) {
+      const onward = block.edges.asSlice()
+      for (var e = 0usize; e < onward.len; e++) {
+        // Another way out, or a loop inside.
+        if (!body.asSlice()[onward[e].block]) { return .Ok(.None) }
+        if (b != latch && graph.orderOf(onward[e].block) <= graph.orderOf(b)) { return .Ok(.None) }
+      }
+    }
+    const ids = block.instructions.asSlice()
+    size += ids.len
+    if (size > MOST_INSTRUCTIONS) { return .Ok(.None) }
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      const isPlain = match inst.operation {
+        Operation.Load { isVolatile, .. } => !isVolatile,
+        Operation.Store { isVolatile, .. } => !isVolatile,
+        _ => !inst.operation.hasSideEffects(),
+      }
+      if (!isPlain) { return .Ok(.None) }
+      if (inst.operation.canTrap(false)) { accesses++ }
+    }
+  }
+  if (accesses == 0) { return .Ok(.None) }
+  var x: Shape = {
+    .header = header, .latch = latch, .body = body, .stays = stays, .test = head.value,
+    .count = Count { .at = 0, .isUp = true, .shift = 0, .next = 0, .limit = 0, .predicate = Predicate.Ne }, .walks = walks,
+  }
+  if let .Some(count) = countOf(f, &x) { x.count = count } else { return .Ok(.None) }
+  for (var i = 0usize; i < x.walks.len(); i++) {
+    if (isUsedBehind(f, graph, &x, x.walks.asSlice()[i].next)) { return .Ok(.None) }
+  }
+  return .Ok(.Some(x))
+}
+
+fn add(f: &mut SsaFunction, block: usize, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+  const at = f.block(block).instructions.len()
+  return f.insertInstruction(block, at, operation, kind, operands, f.block(block).startPlace)
+}
+
+fn binary(f: &mut SsaFunction, block: usize, operation: Binary, left: u64, right: u64) -> Result<u64, AllocError> {
+  const pair: [2]u64 = { left, right }
+  const kind = f.kindOf(left)
+  return add(f, block, Operation.Binary { .operation = operation }, kind, pair[..])
+}
+
+fn cast(f: &mut SsaFunction, block: usize, operation: Cast, value: u64) -> Result<u64, AllocError> {
+  const one: [1]u64 = { value }
+  return add(f, block, Operation.Cast { .operation = operation }, Kind.integer(64), one[..])
+}
+
+// `value` where `left predicate right`, and else zero.
+fn unless(f: &mut SsaFunction, block: usize, predicate: Predicate, left: u64, right: u64, value: u64) -> Result<u64, AllocError> {
+  const pair: [2]u64 = { left, right }
+  const holds = try add(f, block, Operation.Compare { .predicate = predicate }, Kind.flag(), pair[..])
+  const zero = try f.integer(64, 0)
+  const three: [3]u64 = { holds, value, zero }
+  return add(f, block, Operation.Select, Kind.integer(64), three[..])
+}
+
+// How many turns there are from `start` on, worked out in `block`: 64 bits, below zero for none if `isSigned`.
+fn turnsOf(f: &mut SsaFunction, block: usize, count: &Count, start: u64, isSigned: &mut bool) -> Result<Option<u64>, AllocError> {
+  const kind = f.kindOf(start)
+  *isSigned = false
+  if (kind.isAddress()) {
+    const from = try cast(f, block, Cast.PtrToInt, start)
+    const to = try cast(f, block, Cast.PtrToInt, count.limit)
+    var bytes = try binary(f, block, Binary.Sub, to, from)
+    if (count.predicate == Predicate.Ne) {
+      if (count.shift == 0) { return .Ok(.Some(bytes)) }
+      // A pointer that steps past the end goes on for as good as ever, so the bits below count at the top.
+      const low = try f.integer(64, count.shift)
+      const high = try f.integer(64, 64 - count.shift)
+      const down = try binary(f, block, Binary.LShr, bytes, low)
+      const up = try binary(f, block, Binary.Shl, bytes, high)
+      return .Ok(.Some(try binary(f, block, Binary.Or, down, up)))
+    }
+    if (count.shift != 0) {
+      const one = try f.integer(64, 1)
+      const shift = try f.integer(64, count.shift)
+      bytes = try binary(f, block, Binary.Sub, bytes, one)
+      bytes = try binary(f, block, Binary.LShr, bytes, shift)
+      bytes = try binary(f, block, Binary.Add, bytes, one)
+    }
+    return .Ok(.Some(try unless(f, block, Predicate.Ult, from, to, bytes)))
+  }
+  const from = count.isUp ? start : count.limit
+  const to = count.isUp ? count.limit : start
+  if (count.predicate == Predicate.Ne) {
+    const turns = try binary(f, block, Binary.Sub, to, from)
+    return .Ok(.Some(kind.bits == 64 ? turns : try cast(f, block, Cast.ZExt, turns)))
+  }
+  const isAbove = count.predicate == Predicate.Sgt || count.predicate == Predicate.Slt
+  *isSigned = true
+  if (kind.bits == 64) {
+    // The difference of others may be too large.
+    if (!isAbove || !f.isBits(from) || f.constantOf(from).low != 0) { return .Ok(.None) }
+    return .Ok(.Some(to))
+  }
+  const widen = isAbove ? Cast.SExt : Cast.ZExt
+  const last = try cast(f, block, widen, to)
+  const first = try cast(f, block, widen, from)
+  return .Ok(.Some(try binary(f, block, Binary.Sub, last, first)))
+}
+
+// Whether the test's parameter already counts the turns from zero.
+fn isIndex(f: &SsaFunction, count: &Count, start: u64) -> bool {
+  return count.isUp && f.kindOf(start).isInteger() && f.isBits(start) && f.constantOf(start).low == 0
+}
+
+fn change(f: &mut SsaFunction, graph: &SsaGraph, x: &Shape) -> Result<bool, AllocError> {
+  const header = x.header
+  const count = x.count
+  const word = Kind.integer(64)
+  const counter = f.block(header).parameters.asSlice()[count.at]
+  // A counter that something else uses has to stay as it is.
+  const isTested = !f.kindOf(counter).isAddress()
+  var entry = NOWHERE
+  const before = graph.predecessorsOf(header)
+  for (var i = 0usize; i < before.len; i++) { if (before[i] != x.latch) { entry = before[i] } }
+  const start = f.block(entry).edges.asSlice()[f.block(entry).edgeTo(header)].arguments.asSlice()[count.at]
+  const isCounting = before.len == 2 && isIndex(f, &count, start)
+  if (x.walks.isEmpty() && (!isCounting || count.predicate != Predicate.Ne)) { return .Ok(false) }
+  if (isTested && !isCounting && (usesIn(f, x, x.test) != 1 || isUsedBehind(f, graph, x, x.test) || usesIn(f, x, counter) != 2 || usesIn(f, x, count.next) != 1
+    || isUsedBehind(f, graph, x, counter) || isUsedBehind(f, graph, x, count.next))) { return .Ok(false) }
+  if (isTested && !isCounting && f.kindOf(counter).bits == 64 && count.predicate != Predicate.Ne) {
+    const least = count.isUp ? start : count.limit
+    if (before.len != 2 || (count.predicate != Predicate.Sgt && count.predicate != Predicate.Slt)
+      || !f.isBits(least) || f.constantOf(least).low != 0) { return .Ok(false) }
+  }
+  const front = try preheaderOf(f, graph, x.body.asSlice(), header)
+  const nothing: [0]u64 = {}
+  // The index, and how many turns there are.
+  var index = counter
+  var turns = count.limit
+  var isSigned: bool = count.predicate == Predicate.Slt
+  const inside = f.block(header).edges.asSlice()[x.stays].block
+  const isAlone = graph.predecessorsOf(inside).len == 1
+  const one = try f.integer(64, 1)
+  if (!isCounting) {
+    const from = f.block(front).edges.asSlice()[0].arguments.asSlice()[count.at]
+    if let .Some(found) = try turnsOf(f, front, &count, from, &mut isSigned) { turns = found } else { return .Ok(false) }
+    index = try f.addParameter(header, word)
+    const zero = try f.integer(64, 0)
+    _ = try f.appendArgument(front, 0, zero)
+    const next = try binary(f, x.latch, Binary.Add, index, one)
+    _ = try f.appendArgument(x.latch, 0, next)
+  }
+  if (!isCounting || count.predicate == Predicate.Ne) {
+    const less = isSigned ? Predicate.Slt : Predicate.Ult
+    const pair: [2]u64 = { index, turns }
+    const predicate = x.stays == 0 ? less : inverse(less)
+    const test = try add(f, header, Operation.Compare { .predicate = predicate }, Kind.flag(), pair[..])
+    f.setExitValue(header, test)
+    const old = f.producerOf(x.test)
+    if (try isUnused(f, x.test)) { f.remove(old) }
+  }
+  if (!isCounting && isTested) {
+    // Nothing reads the old counter now.
+    const from = f.block(front).edges.asSlice()[0].arguments.asSlice()[count.at]
+    f.setArgument(x.latch, 0, count.at, from)
+  }
+  // Each pointer is so many turns past its start.
+  for (var i = 0usize; i < x.walks.len(); i++) {
+    const walk = x.walks.asSlice()[i]
+    const pointer = f.block(header).parameters.asSlice()[walk.at]
+    const from = f.block(front).edges.asSlice()[0].arguments.asSlice()[walk.at]
+    const shift = try f.integer(64, walk.shift)
+    if (isUsedBehind(f, graph, x, pointer)) {
+      var last = turns
+      if (f.kindOf(last).bits != 64) { last = try cast(f, front, isSigned ? Cast.SExt : Cast.ZExt, last) }
+      if (isSigned) {
+        const zero = try f.integer(64, 0)
+        last = try unless(f, front, Predicate.Sgt, last, zero, last)
+      }
+      if (walk.shift != 0) { last = try binary(f, front, Binary.Shl, last, shift) }
+      const pair: [2]u64 = { from, last }
+      const kind = f.kindOf(pointer)
+      const end = try add(f, front, Operation.Index { .extent = 0 }, kind, pair[..])
+      for (var b = 0usize; b < x.body.len(); b++) { if (!x.body.asSlice()[b]) { f.replaceInBlock(b, pointer, end) } }
+      for (var k = 0usize; k < f.block(header).edges.asSlice()[1 - x.stays].arguments.len(); k++) {
+        if (f.block(header).edges.asSlice()[1 - x.stays].arguments.asSlice()[k] == pointer) { f.setArgument(header, 1 - x.stays, k, end) }
+      }
+    }
+    // Where the turn starts, or before the test if that asks for more than the count.
+    var block = inside
+    if (!isAlone || isReadIn(f, header, pointer, walk.next)) { block = header }
+    var at = 0usize
+    var distance = index
+    if (f.kindOf(index).bits != 64) {
+      const single: [1]u64 = { index }
+      distance = try f.insertInstruction(block, at, Operation.Cast { .operation = isSigned ? Cast.SExt : Cast.ZExt }, word, single[..], 0)
+      at++
+    }
+    if (walk.shift != 0) {
+      const pair: [2]u64 = { distance, shift }
+      distance = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.Shl }, word, pair[..], 0)
+      at++
+    }
+    const pair: [2]u64 = { from, distance }
+    const kind = f.kindOf(pointer)
+    const now = try f.insertInstruction(block, at, Operation.Index { .extent = 0 }, kind, pair[..], 0)
+    // The next turn does not take the pointer from this one.
+    f.setArgument(x.latch, 0, walk.at, from)
+    for (var b = 0usize; b < x.body.len(); b++) { if (x.body.asSlice()[b]) { f.replaceInBlock(b, pointer, now) } }
+    if (try isUnused(f, walk.next)) { f.remove(f.producerOf(walk.next)) }
+  }
+  f.sweep()
+  return .Ok(true)
+}
+
+fn isUnused(f: &SsaFunction, value: u64) -> Result<bool, AllocError> {
+  const uses = try f.useCounts()
+  return .Ok(uses.asSlice()[@cast<usize>(value)] == 0)
+}
+
+// Whether `block` reads `pointer` other than to move it on.
+fn isReadIn(f: &SsaFunction, block: usize, pointer: u64, next: u64) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    if (f.instructionRef(ids[i]).removed) { continue }
+    const operands = f.operandsOf(ids[i])
+    for (var k = 0usize; k < operands.len; k++) { if (operands[k] == pointer) { return true } }
+  }
+  const edges = f.block(block).edges.asSlice()
+  for (var e = 0usize; e < edges.len; e++) {
+    const arguments = edges[e].arguments.asSlice()
+    for (var k = 0usize; k < arguments.len; k++) { if (arguments[k] == pointer || arguments[k] == next) { return true } }
+  }
+  return false
+}
+
+/// Changes one loop of `f`, and answers whether there was one. The old parameters then have the same value
+/// from every side.
+pub fn countUp(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasReturnsTwice() || f.hasIndirectBranch()) { return .Ok(false) }
+  const order = graph.reversePostorder()
+  for (var o = 0usize; o < order.len; o++) {
+    if let .Some(x) = try shapeOf(f, graph, order[o]) {
+      if (try change(f, graph, &x)) { return .Ok(true) }
+    }
+  }
+  return .Ok(false)
+}
+
+test "ssa_count_up gives loops over pointers an index and a limit" {
+  const a = testAlloc()
+  // 0: a count that goes down to zero. 1: one while it is above zero. 2: up to another pointer. 3: while below
+  // it. 4: up to a number that is not reached from below. 5: three bytes a turn. 6: a count that is stored.
+  for (var variant = 0usize; variant < 7; variant++) {
+    var f = expectOk(SsaFunction.make(a, "sum", 64))
+    const word = Kind.integer(32)
+    const address = Kind.address(64)
+    f.setResult(address)
+    const from = expectOk(f.argument(address))
+    const end = expectOk(f.argument(address))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const p = expectOk(f.addParameter(1, address))
+    const k = expectOk(f.addParameter(1, word))
+    f.startBlock(0)
+    const zero = expectOk(f.integer(32, 0))
+    const start: [2]u64 = { from, variant == 4 ? zero : n }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    const isPointer = variant == 2 || variant == 3
+    const predicate = variant == 1 ? Predicate.Sgt : variant == 3 ? Predicate.Ult : Predicate.Ne
+    const more = expectOk(f.compare(predicate, isPointer ? p : k, isPointer ? end : variant == 4 ? n : zero))
+    _ = expectOk(f.branchIf(more, 2, 3))
+    f.startBlock(2)
+    const read = expectOk(f.load(word, p, 0, 4))
+    _ = expectOk(f.store(variant == 6 ? k : read, p, 0, 4))
+    const one = expectOk(f.integer(32, 1))
+    const next = expectOk(f.binary(variant == 4 ? Binary.Add : Binary.Sub, k, one))
+    const ahead = expectOk(f.offset(p, variant == 5 ? 3 : 4))
+    const again: [2]u64 = { ahead, next }
+    _ = expectOk(f.jumpWith(1, again[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(p))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isTaken = variant < 5
+    expectTrue(expectOk(countUp(&mut f, &graph)) == isTaken)
+    expectNone(expectOk(verify.check(a, &f)))
+    if (!isTaken) { continue }
+    expectTrue(!expectOk(countUp(&mut f, &graph)))
+    _ = expectOk(pruneParameters(&mut f, &graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    // The index is below the limit, and nothing else changes that is used.
+    expectEqual(f.block(1).parameters.len(), isPointer ? 2usize : 1usize)
+    const test = f.instructionRef(f.producerOf(f.block(1).value)).operation
+    if let Operation.Compare { predicate: now } = test { expectTrue(now == (variant == 1 ? Predicate.Slt : Predicate.Ult)) } else { expectTrue(false) }
+    // What is behind the loop gets the pointer from in front of it.
+    expectEqual(f.instructionRef(f.producerOf(f.block(3).value)).block, 0)
+  }
+}
