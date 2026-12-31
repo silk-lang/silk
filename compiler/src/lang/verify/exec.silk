@@ -25,13 +25,14 @@ import lang.verify.scalar_check { ScalarChecks }
 import lang.verify.shape { Leaf, Shape }
 import lang.verify.smtlib as SmtLib
 import lang.verify.solver { Answer, Solver, remake }
-import lang.verify.term { FALSE, TRUE, TermMap, arityOf }
+import lang.verify.term { FALSE, TRUE, TermMap, arityOf, onesOf }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace, swap }
 import std.text { eq, startsWith }
+test import std.testing { expectEqual, expectOk, testAlloc }
 
 // The content of a slot after its end, for that of one state.
 const GONE: u32 = NONE - 1
@@ -222,6 +223,9 @@ pub struct Shown {
   pub entity: u32,
   pub leaf: u32,
   pub value: u32,
+  // The original input word if describing an exclusive reference gave
+  // that word a fresh address in the symbolic model.
+  replaced: u32,
 }
 
 enum FrameRole : u8 {
@@ -637,6 +641,39 @@ fn isPassedByValue(f: &SsaFunction, abi: usize, index: usize) -> bool {
 fn plainCount(f: &SsaFunction) -> usize {
   const arguments = f.arguments.asSlice()
   return arguments.len - (arguments.len != 0 && f.isReturnAddress(arguments[0]) ? 1 : 0)
+}
+
+// A small aggregate can use only the low bytes of its last register.
+// Recognize the incoming register store and the copy into an exactly
+// sized object. A short copy alone is not evidence of padding.
+fn payloadBytes(f: &SsaFunction, arg: u64) -> u64 {
+  const width = f.kindOf(arg).storeSize()
+  const ids = f.block(0).instructions.asSlice()
+  var staging = NONE
+  var low = 0u64
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    if let .Store { offset, .. } = inst.operation {
+      const args = f.operandsOfInst(inst)
+      if (args[0] != arg) { continue }
+      const at = placeIn(f, args[1])
+      if (at.slot == NONE || staging != NONE) { return width }
+      staging = at.slot
+      low = at.offset + offset
+    }
+    if (staging == NONE) { continue }
+    if let .CopyBytes { size, .. } = inst.operation {
+      const args = f.operandsOfInst(inst)
+      const src = placeIn(f, args[1])
+      if (src.slot != staging || src.offset != 0) { continue }
+      const dst = placeIn(f, args[0])
+      if (dst.slot == NONE || dst.offset != 0 || f.slot(dst.slot).size != size) { return width }
+      if (size > low && size - low < width && f.slot(staging).size == low + width) { return size - low }
+      return width
+    }
+  }
+  return width
 }
 
 // Where a contract stores one of its arguments.
@@ -1856,6 +1893,14 @@ impl<'a> Executor<'a> {
       if (size != 0 && role != .Prove) { lane = try self.copyArgument(lane, size, role, place) }
       self.values.asMutSlice()[frame.values + arguments[i]] = lane
     }
+    if (self.solver.replayBudget != 0 && !self.memory.isConcrete) {
+      for (var i = 0usize; i < arguments.len; i++) {
+        if (f.argumentAbi(i).byvalSize != 0 && role != .Prove) { continue }
+        const received = *self.values.at(frame.values + arguments[i])
+        const expected = *self.lanes.at(start + i)
+        try self.checkArgument(expected, received)
+      }
+    }
 
     const stage = self.stage
     const turn = self.turn
@@ -3011,6 +3056,7 @@ impl<'a> Executor<'a> {
       const t = try self.valueOf(frame, operands[i])
       try self.lanes.push(t)
     }
+    if (!try self.checkOperands(frame, operands, start)) { return self.give(.Contract, entity, place) }
     try self.callEntity(frame, instruction, entity, start, operands.len)
     self.lanes.truncate(start)
     return .Ok(true)
@@ -3176,6 +3222,7 @@ impl<'a> Executor<'a> {
       const t = try self.valueOf(frame, operands[i])
       try self.lanes.push(t)
     }
+    if (!try self.checkOperands(frame, operands, start)) { return self.give(.Contract, NONE, instruction.place) }
     const callee = *self.lanes.at(start)
     var entity = NONE
     if (self.memory.terms.isVariable(callee) && self.memory.originOf(callee).source == .Symbol) { entity = self.memory.originOf(callee).owner }
@@ -3469,9 +3516,69 @@ impl<'a> Executor<'a> {
     return .Ok(true)
   }
 
+  // Compare the staged values with their SSA slots. For an indirect
+  // call the first operand is the function pointer itself.
+  fn checkOperands(self: &mut Self, frame: &Frame, operands: &[u64], start: usize) -> Result<bool, AllocError> {
+    if (self.solver.replayBudget == 0 || self.memory.isConcrete) { return .Ok(true) }
+    if (self.lanes.len() != start + operands.len) { return .Ok(false) }
+    for (var i = 0usize; i < operands.len; i++) {
+      const expected = *self.values.at(frame.values + operands[i])
+      const actual = *self.lanes.at(start + i)
+      try self.checkArgument(expected, actual)
+    }
+    return .Ok(true)
+  }
+
+  fn checkArgument(self: &mut Self, expected: u32, actual: u32) -> Result<bool, AllocError> {
+    if (expected == NONE || actual == NONE) { return self.branches.record(&mut self.memory.terms, TRUE, FALSE) }
+    return self.branches.record(&mut self.memory.terms, expected, actual)
+  }
+
+  // A contract's direct call must forward its incoming integer arguments
+  // without substituting another argument or a constant. Either signature
+  // can have a separate first argument for the result.
+  fn checkForwarding(self: &mut Self, frame: &Frame, instruction: &Instruction, start: usize, count: usize) -> Result<bool, AllocError> {
+    if let .Call { .. } = instruction.operation {
+      const f = self.program.function(frame.function)
+      const plain = plainCount(f)
+      const first = f.arguments.len() - plain
+      const out: usize = self.givesPlace(frame, instruction) ? 1 : 0
+      if (count != plain + out) { return self.branches.record(&mut self.memory.terms, TRUE, FALSE) }
+      for (var i = 0usize; i < plain; i++) {
+        const arg = *f.arguments.at(first + i)
+        if (!f.kindOf(arg).isInteger() || f.argumentAbi(first + i).byvalSize != 0) { continue }
+        var incoming = *self.values.at(frame.values + arg)
+        const forwarded = *self.lanes.at(start + out + i)
+        // A two-word reference can arrive in integer registers. Match
+        // the specific input replaced by describeLeaf, never any other
+        // word of the object or another parameter's fresh address.
+        if (frame.role == .Prove && incoming != NONE) {
+          for (var j = 0usize; j < self.shown.len(); j++) {
+            const shown = *self.shown.at(j)
+            if (shown.replaced == incoming) {
+              incoming = shown.value
+              break
+            }
+          }
+        }
+        if (incoming != NONE && incoming != forwarded) {
+          const bytes = payloadBytes(f, arg)
+          const width = self.memory.terms.widthOf(incoming)
+          if (bytes * 8 < width) {
+            const mask = try self.memory.terms.wide(width, onesOf(@cast<u32>(bytes * 8)))
+            incoming = try self.memory.terms.raw(.And, width, incoming, mask, 0)
+          }
+        }
+        try self.checkArgument(incoming, forwarded)
+      }
+    }
+    return .Ok(true)
+  }
+
   // The call of its function in a contract.
   fn callTarget(self: &mut Self, frame: &Frame, instruction: &Instruction, start: usize, count: usize) -> Result<bool, AllocError> {
     const place = instruction.place
+    if (self.solver.replayBudget != 0 && !self.memory.isConcrete) { try self.checkForwarding(frame, instruction, start, count) }
     self.calls++
     if (self.calls > 1) { return self.give(.SelfCall, frame.target, place) }
     if (frame.role == .Use) { try self.checkApart(frame.target, frame.place) }
@@ -5042,8 +5149,11 @@ impl<'a> Executor<'a> {
     const at = try self.after(of.address, leaf.offset)
     var value = try self.load(at, leaf.bytes, 0)
     var known = value
+    var replaced = NONE
     if (of.isOwn && guard != FALSE && (leaf.kind == 'm' || leaf.kind == 'x')) {
       // An exclusive reference that nobody else can have: its target is a region of its own.
+      if (self.solver.replayBudget != 0 && !self.memory.isConcrete && self.memory.terms.isVariable(value) &&
+        self.memory.originOf(value).source == .Input) { replaced = value }
       const isSlice = leaf.kind == 'x'
       const region = try self.addRegion(.Exclusive, isSlice || leaf.count == 0 ? WHOLE : leaf.count, 1, isSlice)
       known = self.memory.regions.at(region).base
@@ -5074,7 +5184,9 @@ impl<'a> Executor<'a> {
       }
     }
     if (!of.isResult) {
-      try self.shown.push(Shown { .entity = of.entity, .leaf = id, .value = guard == FALSE ? NONE : value })
+      try self.shown.push(Shown {
+        .entity = of.entity, .leaf = id, .value = guard == FALSE ? NONE : value, .replaced = replaced
+      })
     }
     return .Ok(known)
   }
@@ -6312,4 +6424,29 @@ impl<'a> Executor<'a> {
     const more = try self.memory.word(offset)
     return self.memory.terms.add(address, more)
   }
+}
+
+test "lang.verify a partial copy alone cannot shorten an argument" {
+  const a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "payload", 64))
+  f.setResult(Kind.unit())
+  const first = expectOk(f.argument(Kind.integer(64)))
+  const last = expectOk(f.argument(Kind.integer(64)))
+  const whole = expectOk(f.argument(Kind.integer(64)))
+  const entry = expectOk(f.newBlock())
+  f.startBlock(entry)
+  const pair = expectOk(f.slotOf(16, 8))
+  const nine = expectOk(f.slotOf(9, 1))
+  _ = expectOk(f.store(first, pair, 0, 8))
+  _ = expectOk(f.store(last, pair, 8, 8))
+  _ = expectOk(f.copyBytes(nine, pair, 9))
+  const word = expectOk(f.slotOf(8, 8))
+  const other = expectOk(f.slotOf(8, 8))
+  _ = expectOk(f.store(whole, word, 0, 8))
+  _ = expectOk(f.copyBytes(other, word, 1))
+  _ = expectOk(f.ret(none()))
+  _ = expectOk(f.finish())
+  expectEqual(payloadBytes(&f, first), 8u64)
+  expectEqual(payloadBytes(&f, last), 1u64)
+  expectEqual(payloadBytes(&f, whole), 8u64)
 }

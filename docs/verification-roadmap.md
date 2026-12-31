@@ -585,6 +585,24 @@ Checking that ordinary clauses precede returns caught the second.
 The [clause checks](proof-certificates.md#checking-typed-clauses-after-ssa-lowering)
 describe what remains assumed for pattern clauses and effect results.
 
+### Checking argument order
+
+For a function returning `x`, three private builds each proved
+`result == y` for all pairs of bytes. Each swapped the arguments in
+a different place. One changed the generated contract call, one
+changed how an ordinary helper call prepared its arguments, and one
+changed how a function received them. With `--check-solver` all three
+returned `unknown`. Z3 confirmed the three discrepancies in the
+exported branch comparisons.
+
+Checking all register bits initially disagreed with valid calls on
+macOS arm64. Exclusive references can receive fresh symbolic addresses,
+and padding in the last register of an aggregate can be cleared on
+forwarding. After accounting for both, 66 focused results per target
+matched the earlier compiler on Linux x86-64, Windows x86-64, macOS
+arm64 and wasm64. This compares verifier results for each target.
+It does not test the calling conventions on native hardware.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

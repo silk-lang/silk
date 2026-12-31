@@ -137,6 +137,36 @@ On entry to a block the checker compares installed parameter values
 and saved live values with the merged state. It also checks returned
 values against the final state, including unused result slots.
 
+For ordinary direct and indirect calls the checker compares the list
+prepared for dispatch with the SSA operands in order, including the
+function pointer of an indirect call. On frame entry it compares the
+installed arguments with the supplied values. This excludes addresses
+replaced by a private copy of a by-value parameter. These comparisons
+share the branch checks and are part of `--check-solver`.
+
+A contract's direct call of its own function has an additional check.
+The argument counts must agree after excluding any hidden result
+address. Each incoming integer register must match the corresponding
+outgoing register. Two details affect this comparison.
+
+* A reference can travel in an integer register. When the proof gives
+  an exclusive reference a fresh base address, it records which input
+  word the address replaced. The comparison uses the modeled value
+  for that specific word.
+* On a little-endian target a small object can occupy only the low
+  bytes of the final register. The checker recognizes a store of the
+  register at the end of a staging slot followed by a copy from its
+  start into an object exactly the size of the copy. The outgoing
+  register can equal the original word or that word with the unused
+  high bytes cleared. A shorter copy into a larger object does not
+  justify ignoring high bits.
+
+These checks still rely on the argument classifications, object sizes
+and the model of exclusive references. They do not establish source
+argument correspondence for indirect calls, memory passed by value,
+or the hidden result address. Builtins handled without staging a call
+have their own rules.
+
 For a switch let `P` be the incoming path and `E[i]` the equality with
 case `i`. The remaining inputs start at `P`. Each case must receive
 exactly the remaining inputs satisfying `E[i]`. Removing those inputs
