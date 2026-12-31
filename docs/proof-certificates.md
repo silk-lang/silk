@@ -110,7 +110,7 @@ order, including within a block. Two exceptions matter.
   checker finds the generated `=>` and the typed match whose first
   arm contains this marker. The second arm must be a wildcard.
   For both generic and ordinary functions the checker reads the
-  variant name before the marker, skipping any payload bindings.
+  variant name and any tuple bindings before the marker.
   The guard must cover every normal return. Its single explicit
   label must agree with both the typed case and the value of that
   name in the enum declaration. The default enters a different arm.
@@ -127,6 +127,18 @@ order, including within a block. Two exceptions matter.
   enum numbered consecutively from zero the range marker for that load
   must give the exact number of variants. For plain enums and other
   numberings no such range is justified.
+
+  For a tuple pattern each named field must match the typed
+  binding at that position, counting every omitted field marked
+  with `_`. The checker takes the field type from the declaration
+  and obtains its offset from the target layout. Each bound field
+  needs a slot initialized from that offset on the same result
+  address used for the tag. Direct comparisons of ordinary integer
+  fields in registers up to 64 bits must read through the correct
+  stored address. This includes comparisons in effect functions.
+  The check relies on the shared layout routines, typed resolution
+  of the operand and the assumptions about indirect writes above.
+  It does not trace arbitrary computations on a field.
 * An effect operation can fail or be interrupted. An ordinary
   postcondition can be absent on returns confined to the nonzero arm
   of a test against zero, when the zero arm leads to the marker.

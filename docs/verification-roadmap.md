@@ -65,7 +65,7 @@ a well-founded decrease on every potentially repeating path.
 
 | Part of this argument | Evidence available | Work still needed |
 | --- | --- | --- |
-| Source to program | Clause tokens, typed markers, selected operands and guards | General binding, payload selection and correspondence of function bodies |
+| Source to program | Clause tokens, typed markers, selected operands and guards | General binding, computed payload expressions and correspondence of function bodies |
 | Execution prefixes | Integer, branch, join and memory comparisons | Completeness of the states, call effects, alias assumptions and loop summaries |
 | First error to violation | Clause records and a combined query | Independent coverage of all required checks and the facts they use |
 | Refutation | Original-question replay and SAT certificates | Justify the full translation to circuits and their clauses, and account for the checker implementation |
@@ -921,6 +921,22 @@ return. A separate build changed signed extension to zero extension and
 changed a high bit in direct comparisons. The checker before the initial
 guard check accepted three false claims in that build. The current
 checker detected all three translation errors.
+
+### Matching a pattern binding to its field
+
+For `.Pair(_, b)`, the second field is the first named binding.
+The checker uses the source positions to recover the intended field
+from the declaration and layout. It then checks the address used in
+the selected arm and traces direct integer comparisons through the
+binding's slot.
+
+Three private compiler changes demonstrated different ways to lose
+this correspondence. Moving the address back one byte produced five
+incorrect proofs. Reusing the first slot for both fields produced two.
+Giving both the typed case and its lowering the first field's offset
+produced two more. The new checks rejected all nine. Ten ordinary
+contracts, including skipped and aligned fields, gave eight proofs
+and two expected failures on each of four targets.
 
 ## Remaining priorities
 
