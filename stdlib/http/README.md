@@ -4,6 +4,8 @@ Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer`
 
 For a server with routes, static files and WebSockets, start with the [17-line example](../../examples/http/main.silk) and [HTTP guide](../../examples/http/README.md). Import [std.http.web](web.silk) for ordinary routes and [std.http.api](api/mod.silk) to share a schema-based contract with a client, tests and OpenAPI.
 
+For schema-checked RPC, see the [RPC guide](../../examples/rpc/README.md). Mount JSON-RPC, binary calls or server streams alongside ordinary routes with [std.rpc.http](../rpc/http.silk) and [std.rpc.streaming](../rpc/streaming.silk).
+
 For the underlying server loop and its options, see [Server](#server). For multiplexed streams and uploads on the client side, see [HTTP/2 and HPACK](HTTP2.md).
 
 ## Client

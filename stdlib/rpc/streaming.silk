@@ -1,0 +1,181 @@
+// Version 1 server streams. A separate endpoint keeps strict JSON-RPC unary.
+// Application sources implement procedure(), start(state,input,ctx) and next(state).
+import std.rpc as Rpc { Contract, Error }
+import std.rpc.values
+import std.rpc.wire
+import std.rpc.server { Context }
+import std.http.web as Web
+import std.http.codec
+import std.encoding.endian { writeU32Le }
+import std.http.stream { Format, Producer, State }
+import std.http.head { HttpError }
+import std.collections { ByteBuf }
+import std.json { JsonDoc }
+import std.mem.allocator { AllocRef }
+import std.mem.ops { replace }
+import std.http.security { Identity }
+
+pub fn valid<S>() -> bool {
+  var c = S.procedure()
+  return Rpc.valid(c) && c.spec.streaming && Type.isVariant(&c.spec.protocol, .None)
+}
+pub fn version(d: &JsonDoc) -> bool {
+  return match d.getU64(d.root(), "v") { .Some(n) => n == 1, _ => false, }
+}
+pub fn start<S>(a: AllocRef, doc: &JsonDoc, ctx: &Context) -> Result<Producer, Error> {
+  var c = S.procedure()
+  if (!version(doc) || !wire.object(doc, doc.root()) || wire.string(doc, doc.root(), "method") != c.spec.name) return .Err(.Protocol)
+  var params = wire.member(doc, doc.root(), "params")
+  var input = try values.decode(c.input, c.request, .Node { .doc = doc, .id = params })
+  var p = Producer.new(a, Rpc.custom(c.response) ? Format.Bytes : Format.Ndjson, pull<S>)
+  p.maxTotal = 64 * 1024 * 1024
+  p.state.operation = c.spec.name
+  p.state.authorized = .Some(ctx.principal)
+  var context = *ctx
+  context.method = c.spec.name
+  try S.start(&mut p.state, &input, &context)
+  return .Ok(p)
+}
+
+pub fn emit<S>(state: &mut State, out: &mut ByteBuf) -> Result<bool, Error> {
+  if (state.finished()) return .Ok(false)
+  var c = S.procedure()
+  var binary = Rpc.custom(c.response)
+  if (binary) {
+    if let .Err(_) = out.pushRepeated(0, 5) { return .Err(.Memory) }
+  } else try wire.put(out, "{\"v\":1,")
+  match S.next(state) {
+    .Ok(item) => {
+      if let .Some(value) = item {
+        if (!binary) try wire.put(out, "\"item\":")
+        try values.encode(c.output, c.response, binary, &value, out, 65535)
+      } else {
+        if (binary) out.asMutBytes()[4] = 1
+        else try wire.put(out, "\"end\":true")
+        state.finishAfterPiece()
+      }
+    },
+    .Err(err) => {
+      var data = ByteBuf.new(state.alloc)
+      var f = try values.failed(c, &err, false, &mut data, 64000)
+      if (binary) {
+        out.asMutBytes()[4] = 2
+        try wire.put(out, "{\"v\":1,")
+      }
+      try wire.put(out, "\"error\":")
+      try wire.problem(out, f, data.asStr())
+      state.finishAfterPiece()
+    },
+  }
+  if (!binary || out.asBytes()[4] == 2) try wire.put(out, "}")
+  if (binary) {
+    var size = @cast<u32>(out.len() - 4)
+    writeU32Le(out.asMutBytes(), 0, size)
+  }
+  return .Ok(true)
+}
+pub fn pull<S>(state: &mut State, out: &mut ByteBuf) -> Result<bool, HttpError> {
+  match emit<S>(state, out) {
+    .Ok(v) => { return .Ok(v) },
+    .Err(_) => {
+      out.clear()
+      state.finishAfterPiece()
+      var c = S.procedure()
+      if (Rpc.custom(c.response)) {
+        if let .Err(_) = out.pushRepeated(0, 5) { return .Err(.OutOfMemory) }
+        out.asMutBytes()[4] = 2
+      }
+      if let .Err(_) = out.pushStr("{\"v\":1,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}") { return .Err(.OutOfMemory) }
+      if (Rpc.custom(c.response)) {
+        var size = @cast<u32>(out.len() - 4)
+        writeU32Le(out.asMutBytes(), 0, size)
+      }
+      return .Ok(true)
+    },
+  }
+}
+pub fn post<S>(path: str) -> Web.Route {
+  var r = Web.post(path, send<S>)
+  r.valid = valid<S>()
+  return r
+}
+pub fn send<S>(ctx: &mut Web.Context) -> Web.Reply {
+  var doc = try ctx.jsonDocument()
+  var call = Context.new(ctx.principal, &ctx.verified)
+  var p = match start<S>(ctx.alloc, &doc, &call) {
+    .Ok(v) => v, _ => { return .Err(codec.invalid("body", "params")) },
+  }
+  p.state.identity = replace(&mut ctx.verified, Identity.new())
+  return ctx.stream(p)
+}
+
+// A credit is a pull, not a promise to generate an unbounded queue. A client
+// can stop one channel by withholding credit and continue another immediately.
+pub fn receive<S>(session: &mut Web.Session, socket: &mut Web.Socket, data: str) -> Result<bool, Error> {
+  if (data.len > 65536) return .Err(.Limit)
+  var a = session.a.asAllocRef()
+  var doc = match JsonDoc.parse(a, data) { .Ok(d) => d, _ => { return .Err(.Protocol) }, }
+  var root = doc.root()
+  if (!version(&doc) || !wire.object(&doc, root)) return .Err(.Protocol)
+  var id = wire.string(&doc, root, "id")
+  var kind = wire.string(&doc, root, "type")
+  if (id.len == 0 || id.len > 128) return .Err(.Protocol)
+  var index = 0usize
+  while (index < session.channels.len() && session.channels.asSlice()[index].key.asStr() != id) index++
+  if (kind == "open") {
+    if (index != session.channels.len() || index >= 32) return .Err(.Busy)
+    var ctx = Context.new(session.principal, &session.identity)
+    var p = try start<S>(a, &doc, &ctx)
+    var key = match ByteBuf.fromStr(a, id) { .Ok(k) => k, _ => { return .Err(.Memory) }, }
+    var channel: Web.Channel = { key, p }
+    if let .Err(_) = session.channels.push(channel) { return .Err(.Memory) }
+    return .Ok(true)
+  }
+  if (kind == "cancel") {
+    if (index < session.channels.len()) _ = session.channels.swapRemove(index)
+    return .Ok(true)
+  }
+  if (kind != "credit" || index == session.channels.len()) return .Err(.Protocol)
+  var count = match doc.getU64(root, "count") { .Some(n) => n, _ => { return .Err(.Protocol) }, }
+  if (count == 0 || count > 8) return .Err(.Limit)
+  var buf = ByteBuf.new(a)
+  var frame = ByteBuf.new(a)
+  for (var i = 0u64; i < count; i++) {
+    var p = &mut session.channels.asMutSlice()[index].producer
+    buf.clear()
+    if let .Err(_) = p.pull(&mut p.state, &mut buf) { return .Err(.Transport) }
+    if (buf.len() > p.maxChunk || buf.len() > p.maxTotal - p.state.count) return .Err(.Limit)
+    p.state.count += buf.len()
+    frame.clear()
+    if (p.format == Format.Bytes) {
+      if let .Err(_) = frame.push(@cast<u8>(id.len)) { return .Err(.Memory) }
+      try wire.put(&mut frame, id)
+      try wire.put(&mut frame, buf.asStr())
+      if let .Err(_) = socket.send(.Binary, frame.asBytes()) { return .Err(.Transport) }
+    } else {
+      try wire.put(&mut frame, "{\"id\":")
+      try wire.quote(&mut frame, id)
+      try wire.put(&mut frame, ",\"event\":")
+      try wire.put(&mut frame, buf.asStr())
+      try wire.put(&mut frame, "}")
+      if let .Err(_) = socket.send(.Text, frame.asBytes()) { return .Err(.Transport) }
+    }
+    if (p.state.finished()) {
+      _ = session.channels.swapRemove(index)
+      break
+    }
+  }
+  return .Ok(true)
+}
+pub unsafe fn message<S>(ptr: *const void, n: usize, session: &mut Web.Session, socket: &mut Web.Socket, op: Web.Opcode, data: &[u8]) {
+  if (op != Web.Opcode.Text) {
+    _ = socket.close(1003, "text required")
+    return
+  }
+  if let .Err(_) = receive<S>(session, socket, data) { _ = socket.close(1008, "invalid stream request") }
+}
+pub fn websocket<S>(path: str) -> Web.Route {
+  var r = Web.route("GET", path, .Sessions(unsafe { Web.sessions<u8>("v1", message<S>) }))
+  r.valid = valid<S>()
+  return r
+}

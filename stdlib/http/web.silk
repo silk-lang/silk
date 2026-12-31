@@ -1,3 +1,6 @@
+import std.sync { Arc, AtomicBool, Ordering }
+import std.http.stream { Producer }
+import std.mem.ops { replace, take }
 import std.http.context { makeHeader }
 pub import std.http.security { Scheme, Denial, Verify, grant }
 import std.http.security { Identity }
@@ -32,6 +35,17 @@ pub struct Action<'a> {
   source: &'a u8,
   invoke: *unsafe fn(*const void, &mut Context) -> Reply,
 }
+// The table itself is borrowed, so an inline route can safely retain the
+// slice without keeping a pointer to a temporary slice descriptor.
+pub struct Table<'a> {
+  source: &'a u8,
+  count: usize,
+  invoke: *unsafe fn(*const void, usize, &mut Context) -> Reply,
+}
+/// Same obligations as action. The callback restores exactly count contiguous T values.
+pub unsafe fn table<'a, T>(items: &'a [T], invoke: *unsafe fn(*const void, usize, &mut Context) -> Reply) -> Table<'a> {
+  return { unsafe { &*@cast<*const u8>(&items[0]) }, items.len, invoke }
+}
 pub struct Messages<'a> {
   source: &'a u8,
   invoke: *unsafe fn(*const void, &mut Socket, Opcode, &[u8]),
@@ -47,6 +61,37 @@ pub unsafe fn messages<'a, T>(obj: &'a T, invoke: *unsafe fn(*const void, &mut S
   var m: Messages = { unsafe { &*@cast<*const u8>(obj) }, invoke }
   return m
 }
+/// Connection-local storage for bound handlers. A session and its unfinished
+/// producers are dropped on close, including HTTP/2 resets and server shutdown.
+pub owned struct Pending { pub key: ByteBuf, pub active: Arc<AtomicBool> }
+impl Drop for Pending {
+  fn drop(self: &mut Self) { self.active.get().store(false, Ordering.Release) }
+}
+pub owned struct Channel { pub key: ByteBuf, pub producer: Producer }
+pub owned struct Session {
+  pub a: SyncAllocRef,
+  pub principal: str<'static>,
+  pub identity: Identity,
+  pub channels: Vec<Channel>,
+  pub pending: Vec<Pending>,
+  entry: usize,
+  key: u64,
+}
+pub struct Sessions<'a> {
+  source: &'a u8,
+  count: usize,
+  invoke: *unsafe fn(*const void, usize, &mut Session, &mut Socket, Opcode, &[u8]),
+}
+/// A single bound handler instead of a table. It has the same safety
+/// obligations as action() and receives a count of one.
+pub unsafe fn session<'a, T>(state: &'a T, invoke: *unsafe fn(*const void, usize, &mut Session, &mut Socket, Opcode, &[u8])) -> Sessions<'a> {
+  return { unsafe { &*@cast<*const u8>(state) }, 1, invoke }
+}
+/// As for table(), the slice must be nonempty and immutable across workers.
+pub unsafe fn sessions<'a, T>(items: &'a [T], invoke: *unsafe fn(*const void, usize, &mut Session, &mut Socket, Opcode, &[u8])) -> Sessions<'a> {
+  return { unsafe { &*@cast<*const u8>(&items[0]) }, items.len, invoke }
+}
+
 pub struct Events {
   pub opened: Event,
   pub message: Message,
@@ -59,10 +104,12 @@ pub fn echo() -> Message { return reflect }
 pub enum Target<'a> {
   Function(Handler),
   Bound(Action<'a>),
+  Table(Table<'a>),
   Fixed { media: str<'a>, data: str<'a> },
   Files { root: str<'a>, options: assets.Options },
   Socket(Events),
   TypedSocket(Messages<'a>),
+  Sessions(Sessions<'a>),
 }
 
 pub struct Route<'a> {
@@ -145,6 +192,9 @@ pub owned struct App<'a> {
   a: SyncAllocRef,
   pub policy: Policy,
   serial: u64,
+  pending: Option<Session>,
+  active: Vec<Option<Session>>,
+  free: Vec<usize>,
 }
 
 // Routes borrow immutable, shareable data. The owned buffers use the
@@ -157,7 +207,7 @@ fn mounted(path: str, mount: str) -> bool {
 
 impl<'a> App<'a> {
   pub fn build(a: SyncAllocRef, routes: &[Route<'a>]) -> Result<Self, BuildError> {
-    var app: App = { Vec<Entry<'a>>.new(a.asAllocRef()), a, Policy.defaults(), 0 }
+    var app: App = { Vec<Entry<'a>>.new(a.asAllocRef()), a, Policy.defaults(), 0, .None, Vec<Option<Session>>.new(a.asAllocRef()), Vec<usize>.new(a.asAllocRef()) }
     for (var i = 0usize; i < routes.len; i++) try app.add(routes[i])
     return .Ok(app)
   }
@@ -194,14 +244,16 @@ impl<'a> App<'a> {
   pub fn handle(self: &mut Self, req: &Request, res: &mut Response) -> Result<bool, HttpError> {
     self.serial++
     var pattern: str = ""
+    var serial = self.serial
+    var after = self.policy.after
     var result = self.routeRequest(req, res, &mut pattern)
-    if let .Some(log) = self.policy.after {
-      log(self.serial, req.method(), pattern, res.status())
+    if let .Some(log) = after {
+      log(serial, req.method(), pattern, res.status())
     }
     return result
   }
 
-  fn routeRequest<'b>(self: &'b Self, req: &Request, res: &mut Response, matched: &mut str<'b>) -> Result<bool, HttpError> {
+  fn routeRequest<'b>(self: &'b mut Self, req: &Request, res: &mut Response, matched: &mut str<'b>) -> Result<bool, HttpError> {
     var raw = req.path()
     var path = raw
     var decoded = ByteBuf.new(self.a.asAllocRef())
@@ -215,7 +267,7 @@ impl<'a> App<'a> {
   }
 }
 
-fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matched: &mut str<'b>) -> Result<bool, HttpError> {
+fn dispatch<'b>(app: &'b mut App, req: &Request, res: &mut Response, path: str, matched: &mut str<'b>) -> Result<bool, HttpError> {
   var list = app.entries.asSlice()
   var best = list.len
   var filesAt = list.len
@@ -244,7 +296,7 @@ fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matc
       allowed.clear()
     }
     var m = list[i].spec.method
-    if (req.extended() && (Type.isVariant(&list[i].spec.target, .Socket) || Type.isVariant(&list[i].spec.target, .TypedSocket))) chosen = i
+    if (req.extended() && (Type.isVariant(&list[i].spec.target, .Socket) || Type.isVariant(&list[i].spec.target, .TypedSocket) || Type.isVariant(&list[i].spec.target, .Sessions))) chosen = i
     else if (method == m || (method == "HEAD" && m == "GET" && chosen == list.len)) chosen = i
   }
   if (best == list.len && filesAt != list.len) {
@@ -304,6 +356,14 @@ fn dispatch<'b>(app: &'b App, req: &Request, res: &mut Response, path: str, matc
     return ctx.response.send(204, "No Content", ctx.extra[..ctx.count], "")
   }
   var result = apply(&mut ctx, &list[chosen], chosen, app.policy)
+  if (Type.isVariant(&list[chosen].spec.target, .Sessions) && ctx.response.sent() &&
+    (ctx.response.status() == 101 || (req.extended() && ctx.response.status() == 200))) {
+    // Each loop opens an upgrade synchronously before dispatching the next request.
+    // Keep only one pending upgrade, including when transport setup fails.
+    var session: Session = { app.a, ctx.principal, replace(&mut ctx.verified, Identity.new()),
+      Vec<Channel>.new(ctx.alloc), Vec<Pending>.new(ctx.alloc), chosen, 0 }
+    app.pending = .Some(session)
+  }
   if (!ctx.response.sent()) {
     var p = match result { .Ok(_) => codec.internal, .Err(e) => e, }
     try ctx.problem(p)
@@ -392,6 +452,7 @@ fn apply(ctx: &mut Context, entry: &Entry, index: usize, policy: Policy) -> Repl
   }
   match entry.spec.target {
     .Function(f) => { return f(ctx) },
+    .Table(f) => { return unsafe { f.invoke(@cast<*const void>(f.source), f.count, ctx) } },
     .Bound(f) => { return unsafe { f.invoke(@cast<*const void>(f.source), ctx) } },
     .Fixed { media, data } => {
       return ctx.send(200, media, data)
@@ -442,9 +503,39 @@ impl<'a> SocketHandler for App<'a> {
   }
   fn opened(self: &mut Self, socket: &mut Socket) {
     if (socket.tag >= self.entries.len()) return
+    if let .Sessions(_) = self.entries.asSlice()[socket.tag].spec.target {
+      var pending = take(&mut self.pending)
+      if let .Some(s) = &mut pending {
+        if (s.entry == socket.tag) {
+          s.key = socket.id()
+          if let .Some(i) = self.free.pop() {
+            self.active.asMutSlice()[i] = pending
+            socket.tag = ~i
+            return
+          }
+          var index = self.active.len()
+          if let .Ok(_) = self.active.push(pending) {
+            socket.tag = ~index
+            return
+          }
+        }
+      }
+      _ = socket.close(1011, "session")
+      return
+    }
     if let .Socket(events) = self.entries.asSlice()[socket.tag].spec.target { events.opened(socket) }
   }
   fn message(self: &mut Self, socket: &mut Socket, op: Opcode, data: &[u8]) {
+    var index = ~socket.tag
+    if (index < self.active.len()) {
+      if let .Some(s) = &mut self.active.asMutSlice()[index] {
+        if (s.key != socket.id()) return
+        if let .Sessions(handler) = self.entries.asSlice()[s.entry].spec.target {
+          unsafe { handler.invoke(@cast<*const void>(handler.source), handler.count, s, socket, op, data) }
+        }
+      }
+      return
+    }
     if (socket.tag >= self.entries.len()) return
     match self.entries.asSlice()[socket.tag].spec.target {
       .Socket(events) => events.message(socket, op, data),
@@ -453,6 +544,15 @@ impl<'a> SocketHandler for App<'a> {
     }
   }
   fn closed(self: &mut Self, socket: &mut Socket) {
+    var index = ~socket.tag
+    if (index < self.active.len()) {
+      if let .Some(s) = &self.active.asSlice()[index] {
+        if (s.key != socket.id()) return
+        self.active.asMutSlice()[index] = .None
+        _ = self.free.push(index)
+      }
+      return
+    }
     if (socket.tag >= self.entries.len()) return
     if let .Socket(events) = self.entries.asSlice()[socket.tag].spec.target { events.closed(socket) }
   }
