@@ -1429,6 +1429,26 @@ Z3 agreed on 1,828 questions from the intact examples. These questions
 start after lowering. The separate [binding check](proof-certificates.md)
 is what detects the changed operands.
 
+### Checking bit-precise parameter and result conversions
+
+A private build compared the left operand with itself in place of
+the other parameter. It proved 23 false contracts over bit-precise
+integers. The checker now traces the operands back through the shift
+pairs, register extensions and binding stores. Both modes rejected all
+23 translations on each of the four targets. The comparison test
+also checks the direction and distance of the shifts and the register
+width.
+
+The first version of this rule rejected 48 valid translations among
+625 pairs of types. When one operand is an ordinary integer and the
+other is wider than 32 bits, the common type can itself be bit-precise.
+Checking the conversion of both operands to that type restored all
+48 cases. The 989 intact examples, including these 625 pairs, kept
+their outcomes on each target in both modes. Z3 agreed on 8,179
+questions. A separate check covered unsigned widths 1 through 64 and
+signed widths 2 through 64. All 127 correct identities proved and all
+127 wrong ones failed in both modes on each target.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside

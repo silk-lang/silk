@@ -91,8 +91,9 @@ also gives the correct bit pattern for the minimum, whose magnitude
 uses the high bit. A wider comparison must sign-extend the result.
 This check relies on the typed constant evaluator and the declared type.
 
-For a non-effect function whose parameters are ordinary integers up
-to 64 bits, the wrapper must have one SSA argument per parameter.
+For a non-effect function whose parameters are integers up to 64 bits,
+including bit-precise integers, the wrapper must have one SSA argument
+per parameter.
 The first live direct call of the wrapped symbol in instruction order
 must dominate every normal return. Each reachable precondition must
 precede it and each reachable postcondition must follow it, including
@@ -126,9 +127,28 @@ the truth of the test. If passed to the marker as a byte, the negated
 flag must be zero-extended. In all these cases the load must trace
 back to the declared parameter or wrapped result as above.
 
-The binding check still excludes bit-precise operands. It relies
-on typed name resolution, well-formed SSA, the target data model and
-the memory rules for indirect writes. It does not distinguish two calls
+A bit-precise integer of width `n` occupies the smallest enclosing
+register of width `w`. If `n < w`, the checker requires a left shift
+by `w - n` followed by a right shift by exactly that amount. Each
+operation must stay in the same register type. This preserves the low
+`n` bits and makes the upper bits copies of the sign bit for an
+arithmetic right shift or zeros for a logical one. The declared
+signedness determines which operation is required. Repeating the
+pair preserves every bit of the first result.
+
+The checker follows the two pairs used when forwarding a parameter
+or storing the result, one on reading and one on conversion. In a
+comparison, a direct reference first takes the representation of its
+declared type. Widening to a larger register extends according to
+that type. If the common comparison type occupies only part of the
+register, both converted values must have the corresponding final
+shift pair. This includes a comparison between an ordinary integer
+and a wider bit-precise integer. A full-width type requires no shifts.
+These checks establish the low bits and their extension independently
+of the symbolic executor's interpretation of the shifts.
+
+The binding check relies on typed name resolution, well-formed SSA,
+the target data model and the memory rules for indirect writes. It does not distinguish two calls
 to the same function by name alone. Named constants, computed operands,
 negation of bit-precise operands and comparisons in 128-bit registers lack
 a general check of their values.
