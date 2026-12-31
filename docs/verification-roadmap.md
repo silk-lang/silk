@@ -1337,14 +1337,30 @@ conversion against a sign extension. With intact builds all 223
 outcomes stayed the same on the four targets in both modes. Z3 agreed
 on all 1,217 exported questions.
 
+### Comparing the copy of a contract result
+
+A private build copied the first field over the last after transferring
+a result to its caller. The examples included a direct call, a method
+call and a 17-byte structure whose last byte formed a group by itself.
+With the change in the private build, both modes proved three false
+postconditions. Checking the copy now leaves all three open along
+with their correct counterparts. Z3 confirmed the six differences in
+each mode. The three callees still proved.
+
+On Linux x86-64, macOS arm64, Windows x86-64 and wasm64 both modes
+preserved all 235 outcomes for intact programs in the comparison.
+The separate boundary examples proved at 128 bytes and stayed open
+at 129 bytes. Z3 agreed on 1,309 exported questions. The check still
+assumes that fresh contents represent all permitted results and that
+the source type has the layout recorded at both calls.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
-2. Check the contents and destinations of results copied through memory
-   when a caller uses a contract. Establish how each returned word and
-   byte corresponds to the declared source result.
+2. Check result copies beyond the byte comparison limit. Establish how
+   each returned word and byte corresponds to the declared source result.
 3. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule

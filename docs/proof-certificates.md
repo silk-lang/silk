@@ -356,6 +356,22 @@ arguments still require separate new slots. This covers both entry
 into a body and use of a contract. Setting up symbolic inputs to prove
 a contract does not perform this extra copy.
 
+When using a contract for a call with a result in memory, the checker
+takes the destination from the original call's first argument in SSA,
+skipping the function pointer for an indirect call. The call and the
+invocation inside the contract must agree that there is a hidden
+result address and give the same nonzero size. The invocation must
+use the base of a live temporary slot of exactly that size.
+
+The executor gives that slot fresh symbolic contents and copies them
+to the caller. The checker saves the source memory history before
+copying and requires it to stay unchanged. It checks the two ranges
+using the bounded rule above, with two differences. The regions must
+be distinct because the temporary ends with the contract. Both modes
+check the equality of all groups of bytes without path assumptions.
+In particular a postcondition cannot supply the equality needed to
+validate its own result copy.
+
 The argument relies on the mapping from a parameter to its storage,
 the incoming ABI size and the memory model. In particular the model
 must give new regions distinct identities and the copy operation must
@@ -820,7 +836,7 @@ item in the original lists.
 ### Rechecking the comparisons externally
 
 Ordinary `--smt-out DIR` includes the branch group for call arguments
-and results.
+and results, including comparisons of copied result bytes.
 Combine `--check-solver` with `--smt-out DIR` to append one marked
 SMT-LIB question per nonempty group. Integer, branch and memory comparisons
 ask if any reference operation can differ from Silk's term, without
