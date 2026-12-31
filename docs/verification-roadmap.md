@@ -1841,6 +1841,37 @@ use rarer forms. 15 of them were refused before: the check of names did not
 know a condition with the address of a local on one side, as in
 `(b ? r : &x).f`. They are accepted now, without that check for the clause.
 
+### Known code that comes back from a `never`
+
+A closure such as `|p| { return match p { 1 => { return 5 }, _ => { return 7 } } }`
+was still given the type `never`. The outer `return` had read the type of the
+body before the `return`s inside of its value changed it, and then put the
+old one back. The program crashed after the call, or returned a wrong
+number with LLVM, and `result == 1` was proved. The outer `return` now reads the type
+after its value. The same fault cut a value to the smaller type of another arm,
+and refused some effects.
+
+This was the second fault that gave a wrong `never`, so the proof no longer
+trusts the type where it can look at the code. If a known function returns
+although its call has the type `never`, that way has to be shown to be
+impossible. With the fault put back into a private compiler, none of its false
+contracts is proved. It also rejects a contract that was proved before: one
+that relies on a function pointer cast to `*fn(u32) -> never` whose function
+returns. Unknown code and contracts are still taken at their word. In a trial
+with 18 contracts on `never` in functions, closures, effects, interfaces and
+function pointers, no outcome changed on any target.
+
+The search that found this also met valid code that was refused:
+
+- A `move` closure in another one that captures a `bool`, an address or a
+  number of an odd width. Its captures were compared as if there were only the
+  first. The record of a closure's captures now has their whole type.
+- A range with constant bounds of a string literal, `"abcdef"[2..5]`.
+- A struct literal in an `unsafe` block that a `match` or an `if` looks at.
+
+`fail 5000000000u64` after `fail 7u8` silently lost its upper bits. A number
+with a suffix is now an error of its own type.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
