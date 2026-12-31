@@ -214,6 +214,14 @@ unknown callback. If a reachable alternative lacks a body, the caller
 stays unknown. For a local array, Silk has to prove the index picks an
 initialized entry before it can rule out the unknown alternative.
 
+Revision 25 checks the callback argument before relying on a helper's
+contract. In `maybeMissing`, only one branch supplies a function, and
+Silk now identifies the other branch as a failing input. The helper in
+`absent` checks for that case and returns 7, which Silk proves. In
+`throughTable`, the caller passes an indexed entry from a table of 257
+functions. Every entry is non-null, yet the first divides by zero.
+Silk reports `unknown` when it cannot identify the selected entry.
+
 These examples exercise how Silk constructs the obligations before the
 solver sees them. A successful solver replay alone cannot establish that
 every relevant call generated an obligation. Use `--audit` to expose
