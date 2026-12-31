@@ -7,7 +7,7 @@ Each bounded arithmetic, array, byte or callback example has a true bound, one t
 and one that misses more values. Python checks the native result and verdict
 on all byte pairs. Z3 compares the SMT query with the set of violating pairs.
 The same verdict and even a valid witness can hide a mistranslated query.
---faults builds three private variants to test reasoning, translation and skipped obligations.
+--faults builds four private variants to test reasoning, translation, obligations and branch destinations.
 Needs Z3 for Python. Run from the repository root.
 """
 import argparse
@@ -264,18 +264,41 @@ def skip_obligation(silk, source, folder):
     compiler = finite.inject(silk, 'skip', 'contract',
                              'for (var i = 0usize; i < count; i++) { try self.discharge(&mut report, i) }',
                              'for (var i = 1usize; i < count; i++) { try self.discharge(&mut report, i) }')
-    args = ['-O0', '--filter', 'gap1']
+    withhold(compiler, source, folder, 'gap1', 'skipped', 'obligation', 'disagrees with its recorded obligations')
+
+
+def misroute(silk, folder):
+    # The path predicates still partition the inputs and the join is valid,
+    # but the second edge leads to the wrong block.
+    folder.mkdir()
+    source = folder / 'translation.silk'
+    source.write_text("""fn choose(x: u8) -> u8 requires { x < 2 } ensures { result == 1 } {
+  if (x == 0) { return 1 }
+  return 0
+}
+""")
+    clean = common.verify(silk, str(source), '-O0', '--check-solver')
+    (folder / 'clean.log').write_text(clean.text)
+    if clean.code != 1 or '1 contract: 1 failed' not in clean.text or 'x = 1' not in clean.text:
+        raise ValueError(f'expected the second branch to fail at one: {clean.text}')
+    compiler = finite.inject(silk, 'edge', 'exec',
+                             'self.send(frame, @cast<u32>(edges[1].block), at, 1)',
+                             'self.send(frame, @cast<u32>(edges[0].block), at, 1)')
+    withhold(compiler, source, folder, 'choose', 'misrouted', 'branch', 'disagrees with the reference path')
+
+
+def withhold(compiler, source, folder, name, stage, kind, reason):
+    args = ['-O0', '--filter', name]
     ordinary = common.verify(compiler, str(source), *args)
-    (folder / 'skipped.log').write_text(ordinary.text)
+    (folder / f'{stage}.log').write_text(ordinary.text)
     if ordinary.code != 0 or '1 contract: 1 proved' not in ordinary.text:
-        raise ValueError(f'skipping the obligation did not change gap1: {ordinary.text}')
-    scripts = folder / 'skipped'
+        raise ValueError(f'{stage} did not change {name}: {ordinary.text}')
+    scripts = folder / stage
     checked = common.verify(compiler, str(source), *args, '--check-solver', '--smt-out', str(scripts))
-    (folder / 'skipped-replay.log').write_text(checked.text)
-    if (checked.code != 3 or '1 contract: 1 unknown' not in checked.text
-            or 'disagrees with its recorded obligations' not in checked.text):
-        raise ValueError(f'accepted an incomplete proof: {checked.text}')
-    comparison_checks(scripts, ['gap1'], 'sat', 'obligation')
+    (folder / f'{stage}-replay.log').write_text(checked.text)
+    if checked.code != 3 or '1 contract: 1 unknown' not in checked.text or reason not in checked.text:
+        raise ValueError(f'expected a {kind} discrepancy: {checked.text}')
+    comparison_checks(scripts, [name], 'sat', kind)
 
 
 def check(silk, folder, faults):
@@ -323,10 +346,11 @@ def check(silk, folder, faults):
             replay(compiler, source, stage, answers, table, wrong)
     if faults:
         skip_obligation(silk, source, folder)
+        misroute(silk, folder / 'edge')
     added, rows = check_arrays(silk, folder / 'arrays')
     count = sum(map(len, broken.values())) + rows
     print(f'check_translation: {len(examples) + added} contracts, 65536 inputs each, {count} violating rows, '
-          f'{len(stages)-1 + int(faults)} injected faults caught')
+          f'{len(stages) - 1 + 2 * int(faults)} injected faults caught')
 
 
 def main():

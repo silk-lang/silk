@@ -49,6 +49,24 @@ SSA value against zero. For a switch, each guard compares the value
 with one case and passes the remainder to the next case or default.
 For a callback choice, it uses the condition of the function selection.
 
+For a completed SSA jump, return, branch or switch, the checker reads
+the successor states actually saved by the executor. It takes the
+destination and argument list from the original edge. It checks the
+destination, ordered arguments or return values against their SSA
+slots, and the saved memory heads against those at the block exit.
+An omitted edge contributes the predicate `false`. Any extra successor
+fails the check. A state still holding its saved memory at frame exit
+must have an impossible path. The verifier checks this before freeing
+the frame, even if the state disappeared from the work queue.
+
+For a switch let `P` be the incoming path and `E[i]` the equality with
+case `i`. The remaining inputs start at `P`. Each case must receive
+exactly the remaining inputs satisfying `E[i]`. Removing those inputs
+leaves the conjunction of `P` and the negations of the first `i + 1`
+equalities. By induction these sets partition `P` when the residual set
+goes to the default. This still holds when several cases lead to the
+same block with different arguments.
+
 Adding an assumption `C` to path `P` must produce exactly `P && C`, with
 a discarded path represented by `false`. When a shortcut replaces `C`
 with a constant, the checker compares both expressions under `P`.
@@ -58,9 +76,10 @@ adding the guard to that path reconstructs the later path.
 The comparisons share a separate budget per goal. An incomplete check
 prevents proof. A disagreement also withholds the witness. These checks
 start with the path steps and operands supplied by the executor. They
-do not establish that every block ran, that edges reached the right
-destinations, that the assumptions were valid, that the correct values
-were paired, or that memory was merged correctly.
+do not establish that every instruction ran, that the SSA slots carry
+the correct source values, that the assumptions were valid or that
+loop abstraction discarded only speculative states. The structural
+comparisons of saved states are exported as Boolean results.
 
 ### Checking memory selection
 

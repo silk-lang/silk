@@ -131,7 +131,7 @@ For each proposed proof in these examples Z3 must also refute the
 and confirm that the entry and return predicates can both hold under
 the recorded facts.
 
-The weekly run also builds three controlled variants in private source trees.
+The weekly run also builds four controlled variants in private source trees.
 
 * Doubling the required gap in a word-level inequality must falsely prove
   `gap1`. The translated questions must still describe every failing input.
@@ -148,8 +148,13 @@ The weekly run also builds three controlled variants in private source trees.
   submitting that question to the solver. The independent check must
   withhold the proof and Z3 must confirm that the omitted condition
   can fail. See `translation/skipped-replay.log`.
+* Sending both arms of a branch to the first block preserves the
+  partition of the inputs. It falsely proves that `choose` always
+  returns one, even though it returns zero at `x = 1`. The destination
+  check must withhold the proof and Z3 must confirm that the exported
+  comparison reports a difference. See `translation/edge/misrouted-replay.log`.
 
-Run all three controls locally with the same Z3 installation as the scheduled jobs.
+Run all four controls locally with the same Z3 installation as the scheduled jobs.
 
 ```sh
 build/checks/bin/python tools/verify/check_translation.py "$silk" --faults --out build/translation-check

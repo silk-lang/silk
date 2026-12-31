@@ -422,13 +422,39 @@ prove that reading byte one of the number 16 yields one. The correct
 result is zero. The reference comparison caught both discrepancies,
 and Z3 confirmed them.
 
+### Including library callers
+
+At `3392324d8`, adding `--audit` to the checked library run included 525
+callers. At the default budget 40 of 127 contracts and five callers
+proved. With 4,000,000 units 59 contracts and eight callers proved.
+Neither run reported a disagreement. In both runs 496 callers remained
+unknown. Even the larger run left 2,792 original refutations incomplete.
+Two callers, `std.cli.assign` and `std.mem.arena.resetRetainLimitImpl`,
+lacked a common entry and return model within budget. Both also assumed
+unknown call behavior. More time alone cannot justify that assumption.
+
+### Checking where a branch goes
+
+After `3392324d8`, checking the actual saved successors in the library
+at 4,000,000 units confirmed 29,925 branch comparisons. Another 15,529
+belonged to groups left open. The 127 contracts yielded 63 proved,
+20 partial, 17 conditional and 27 unknown. No comparisons disagreed.
+
+Two private builds illustrate why checking branch conditions alone is
+insufficient. One sent both arms to the first block. The other lost a
+pending arrival from the work queue. Both incorrectly proved that a
+function returning one at zero and zero at one always returns one for
+inputs below two. The first failed the destination check. The second
+left a reachable state pending at frame exit. Both yielded `unknown`
+with checking enabled. The weekly run repeats the first control.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
    of indirect calls. Preserve evidence requirements for any address that
    may escape.
-2. Check the correspondence between lowered blocks and visited edges,
-   copied ranges and the assumptions that rule out aliasing. Track which
+2. Check instruction coverage, transfer of saved values to block
+   parameters, copied ranges and the assumptions that rule out aliasing. Track which
    proof steps still depend on those assumptions.
 3. Cover larger collection states, transfer limits, retry and wakeup
    behavior. Keep unsupported targets and language features separate
