@@ -1354,13 +1354,29 @@ at 129 bytes. Z3 agreed on 1,309 exported questions. The check still
 assumes that fresh contents represent all permitted results and that
 the source type has the layout recorded at both calls.
 
+### Checking a complete copy record for large results
+
+For results over 128 bytes the [history check](proof-certificates.md)
+restored proofs of callers that received the correct last byte and
+found counterexamples for their incorrect counterparts. Tests used
+129, 256, 1,025 and 4,096 bytes. A private build wrote the first byte
+over the last after the copy. Both verification modes left all eight
+altered calls unknown on the four targets. In the existing method
+test, changing either prior history, either offset or the expected
+size invalidated the record.
+
+All 255 outcomes in intact builds matched the reference before the
+result copy work on the four targets in both modes. Z3 agreed on
+1,408 questions. Those questions check the formulas emitted by Silk.
+The copy record itself is checked in the verifier.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
-2. Check result copies beyond the byte comparison limit. Establish how
-   each returned word and byte corresponds to the declared source result.
+2. Establish how each returned word and byte corresponds to the declared
+   source result. Account for the state of arguments before a copy.
 3. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule

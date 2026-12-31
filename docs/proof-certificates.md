@@ -365,12 +365,29 @@ use the base of a live temporary slot of exactly that size.
 
 The executor gives that slot fresh symbolic contents and copies them
 to the caller. The checker saves the source memory history before
-copying and requires it to stay unchanged. It checks the two ranges
-using the bounded rule above, with two differences. The regions must
-be distinct because the temporary ends with the contract. Both modes
-check the equality of all groups of bytes without path assumptions.
-In particular a postcondition cannot supply the equality needed to
-validate its own result copy.
+copying and requires it to stay unchanged. The regions must be
+distinct because the temporary ends with the contract. Up to 128
+bytes, both modes check the equality of all groups of bytes without
+path assumptions. In particular a postcondition cannot supply the
+equality needed to validate its own result copy.
+
+For larger results the checker saves both memory histories and the
+exact source and destination ranges before copying. It then reads
+the history installed for the caller's region. Its newest record
+must be an unconditional copy of the full fixed size, at the expected
+offset, on top of the saved destination history. The record must name
+the saved source history and source location. Both histories must
+predate this record. A conditional update, intervening write or
+different range leaves the result open.
+
+Under the semantics of a copy record, for each offset from zero to
+the size exclusive, the destination byte is the source byte at that
+offset in the saved history. Bytes outside the range come from the
+previous destination history. Both ranges were checked to fit their
+regions, so the offsets do not wrap. This structural argument relies
+on immutable history records, region identity and correct interpretation
+of copies by subsequent reads. The record check runs inside Silk and
+is separate from external checks of the exported solver questions.
 
 The argument relies on the mapping from a parameter to its storage,
 the incoming ABI size and the memory model. In particular the model
