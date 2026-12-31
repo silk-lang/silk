@@ -1,0 +1,389 @@
+//! Repeats the address of an element in each access of a loop that reads or writes there.
+//!
+//! x86-64 adds a register, another one times one, two, four or eight, and a constant as part of an
+//! access. An address that several accesses of a turn share is computed in a register of its own
+//! nevertheless, as `q[j]` in `q[j] = p[j] > q[j - 1] ? p[j] : q[j - 1]`. Where its base and its index
+//! stay in registers for the whole turn anyway, that costs instructions and a register for nothing.
+//! LLVM decides the same in `CodeGenPrepare` (`optimizeMemoryInst` and `isProfitableToFoldIntoAddressingMode`).
+//!
+//! # When to use
+//! Run [`repeat`] late in a speed build for x86-64, with no pass after it that merges equal computations.
+import backend.ssa_function {
+  Binary,
+  Operation,
+  SsaFunction,
+  holdsIndex,
+}
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Kind, Predicate, none }
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most accesses to repeat one address for.
+const MOST: usize = 8
+
+// An indexed address in a loop. `accesses` counts what reads or writes there, `isFree` tells whether
+// nothing else has the address and `stays` whether its base and index are in registers in any case.
+struct Shared {
+  id: usize,
+  loop: usize,
+  accesses: usize,
+  isFree: bool,
+  stays: bool,
+}
+
+struct Access {
+  of: usize,
+  id: usize,
+  at: usize,
+  block: usize,
+}
+
+struct Turns {
+  // The header of the innermost loop around each block, and the only block that starts the next turn of
+  // the loop of each header.
+  header: Vec<usize>,
+  latch: Vec<usize>,
+}
+
+fn turnsOf(f: &SsaFunction, graph: &SsaGraph) -> Result<Turns, AllocError> {
+  var t = Turns { .header = Vec<usize>.new(f.allocator()), .latch = Vec<usize>.new(f.allocator()) }
+  try t.header.pushRepeated(NOTHING, f.blockCount())
+  try t.latch.pushRepeated(NOTHING, f.blockCount())
+  var open = Vec<usize>.new(f.allocator())
+  const order = graph.reversePostorder()
+  // An inner loop's header comes after the outer one's, so that it has the last word.
+  for (var i = 0usize; i < order.len; i++) {
+    const h = order[i]
+    const from = graph.predecessorsOf(h)
+    var last = NOTHING
+    var count = 0usize
+    for (var p = 0usize; p < from.len; p++) {
+      if (graph.reaches(from[p]) && graph.dominates(h, from[p])) {
+        last = from[p]
+        count++
+        try open.push(last)
+      }
+    }
+    if (count == 0) { continue }
+    if (count == 1) { t.latch.asMutSlice()[h] = last }
+    t.header.asMutSlice()[h] = h
+    while (true) {
+      const next = open.pop()
+      if let .Some(b) = next {
+        if (t.header.asSlice()[b] == h) { continue }
+        t.header.asMutSlice()[b] = h
+        const above = graph.predecessorsOf(b)
+        for (var p = 0usize; p < above.len; p++) { if (graph.reaches(above[p])) { try open.push(above[p]) } }
+      } else {
+        break
+      }
+    }
+  }
+  return .Ok(t)
+}
+
+fn positionOf(f: &SsaFunction, block: usize, id: usize) -> usize {
+  const listed = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < listed.len; i++) { if (listed[i] == id) { return i } }
+  return NOTHING
+}
+
+// The operand of the access `id` that is an address, if it is one that an address with an index can be part of.
+fn addressAt(f: &SsaFunction, id: usize) -> usize {
+  const inst = f.instructionRef(id)
+  match inst.operation {
+    Operation.Load { .. } => { return inst.kind.isVector() || inst.kind.bits <= 64 ? 0 : NOTHING },
+    Operation.Store { .. } => {
+      const kind = f.kindOf(f.operandsOf(id)[0])
+      return kind.isVector() || kind.bits <= 64 ? 1 : NOTHING
+    },
+    _ => { return NOTHING },
+  }
+}
+
+// Whether `value` is an index in a register times a number that an access can multiply with.
+fn isScaling(f: &SsaFunction, value: u64) -> bool {
+  const id = f.producerOf(value)
+  if (id == NOTHING || f.kindOf(value).bits != 64) { return false }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const by = f.operandsOf(id)[1]
+    if (!f.isBits(by) || f.isConstant(f.operandsOf(id)[0])) { return false }
+    const times = f.constantOf(by).low
+    return operation == Binary.Shl ? times >= 1 && times <= 3 : operation == Binary.Mul && (times == 2 || times == 4 || times == 8)
+  }
+  return false
+}
+
+// Whether `value` stays in its register for each turn of the loop `h` up to instruction `last` of the latch,
+// where NOTHING stands for all of a turn before the latch.
+fn staysFor(f: &SsaFunction, graph: &SsaGraph, turns: &Turns, value: u64, h: usize, last: usize) -> bool {
+  if (f.isConstant(value)) { return false }
+  const id = f.producerOf(value)
+  if (id != NOTHING) {
+    const home = f.instructionRef(id).block
+    if let Operation.SlotAddress { .. } = f.instructionRef(id).operation { return false }
+    return home != h && graph.dominates(home, h)
+  }
+  const parameters = f.block(h).parameters.asSlice()
+  var isCounter = false
+  for (var p = 0usize; p < parameters.len; p++) { isCounter = isCounter || parameters[p] == value }
+  if (!isCounter) { return !isIn(f, turns, value, h) }
+  const latch = turns.latch.asSlice()[h]
+  if (latch == NOTHING) { return false }
+  const listed = f.block(latch).instructions.asSlice()
+  for (var i = listed.len; i > 0 && (last == NOTHING || i > last + 1); i--) {
+    if (f.instructionRef(listed[i - 1]).removed) { continue }
+    const ops = f.operandsOf(listed[i - 1])
+    for (var o = 0usize; o < ops.len; o++) { if (ops[o] == value) { return true } }
+  }
+  return false
+}
+
+// Whether `value`, which no instruction makes, is given to a block of the loop `h`.
+fn isIn(f: &SsaFunction, turns: &Turns, value: u64, h: usize) -> bool {
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (turns.header.asSlice()[b] != h) { continue }
+    const parameters = f.block(b).parameters.asSlice()
+    for (var p = 0usize; p < parameters.len; p++) { if (parameters[p] == value) { return true } }
+  }
+  return false
+}
+
+fn deny(shared: &mut Vec<Shared>, of: &[usize], value: u64) {
+  if (@cast<usize>(value) >= of.len) { return }
+  const k = of[@cast<usize>(value)]
+  if (k != NOTHING) { shared.asMutSlice()[k].isFree = false }
+}
+
+// The access of the same place that `access` stores a new value for, which one instruction can do.
+fn updatedBy(f: &SsaFunction, access: &Access) -> usize {
+  if (access.at != 1) { return NOTHING }
+  const ops = f.operandsOf(access.id)
+  const id = f.producerOf(ops[0])
+  if (id == NOTHING) { return NOTHING }
+  if let Operation.Binary { .. } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)
+    for (var o = 0usize; o < from.len; o++) {
+      const read = f.producerOf(from[o])
+      if (read == NOTHING || f.instructionRef(read).block != access.block) { continue }
+      if let Operation.Load { .. } = f.instructionRef(read).operation { if (f.operandsOf(read)[0] == ops[1]) { return read } }
+    }
+  }
+  return NOTHING
+}
+
+// Computes the address that operand `at` of `id` has once more, before `id`, and gives it the new one.
+fn again(f: &mut SsaFunction, block: usize, id: usize, at: usize) -> Result<bool, AllocError> {
+  var ids: [3]usize = {}
+  var count = 0usize
+  var value = f.operandsOf(id)[at]
+  while (count < 3) {
+    const made = f.producerOf(value)
+    ids[count] = made
+    count++
+    if let Operation.Index { .. } = f.instructionRef(made).operation { break }
+    value = f.operandsOf(made)[0]
+  }
+  const root = ids[count - 1]
+  var place = positionOf(f, block, id)
+  var pair: [2]u64 = { f.operandsOf(root)[0], f.operandsOf(root)[1] }
+  if (isScaling(f, pair[1])) {
+    const inst = f.instruction(f.producerOf(pair[1]))
+    var scaled: [2]u64 = { f.operandsOf(f.producerOf(pair[1]))[0], f.operandsOf(f.producerOf(pair[1]))[1] }
+    pair[1] = try f.insertInstruction(block, place, inst.operation, inst.kind, scaled[..], inst.place)
+    place++
+  }
+  const index = f.instruction(root)
+  var to = try f.insertInstruction(block, place, index.operation, index.kind, pair[..], index.place)
+  for (var k = count - 1; k > 0; k--) {
+    place++
+    const inst = f.instruction(ids[k - 1])
+    var one: [1]u64 = { to }
+    to = try f.insertInstruction(block, place, inst.operation, inst.kind, one[..], inst.place)
+  }
+  f.setOperand(id, at, to)
+  return .Ok(true)
+}
+
+// Whether one of the two accesses with the address `k` stores what it makes of the other.
+fn updates(f: &SsaFunction, accesses: &[Access], k: usize) -> bool {
+  for (var i = 0usize; i < accesses.len; i++) { if (accesses[i].of == k && updatedBy(f, &accesses[i]) != NOTHING) { return true } }
+  return false
+}
+
+/// Gives each access in a loop of `f` that shares an indexed address with others one of its own, where the
+/// base and the index are in registers for as long anyway. Answers whether it did; what computed the
+/// shared ones may be left without a use.
+pub fn repeat(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (!f.mayHold(holdsIndex) || !graph.hasBackEdge() || f.addressBits != 64) { return .Ok(false) }
+  const turns = try turnsOf(f, graph)
+  const a = f.allocator()
+  var of = Vec<usize>.new(a)
+  var shared = Vec<Shared>.new(a)
+  const order = graph.reversePostorder()
+  for (var i = 0usize; i < order.len; i++) {
+    const h = turns.header.asSlice()[order[i]]
+    if (h == NOTHING) { continue }
+    const listed = f.block(order[i]).instructions.asSlice()
+    for (var j = 0usize; j < listed.len; j++) {
+      const inst = f.instructionRef(listed[j])
+      if (inst.removed) { continue }
+      if let Operation.Index { .. } = inst.operation {
+        const ops = f.operandsOf(listed[j])
+        if (f.isConstant(ops[1]) || f.kindOf(ops[1]).bits != 64) { continue }
+        if (of.isEmpty()) { try of.pushRepeated(NOTHING, f.valueCount()) }
+        const next = shared.len()
+        of.asMutSlice()[@cast<usize>(inst.result)] = next
+        try shared.push(Shared { .id = listed[j], .loop = h, .accesses = 0, .isFree = true, .stays = false })
+      } else if let Operation.Offset { offset } = inst.operation {
+        const from = @cast<usize>(f.operandsOf(listed[j])[0])
+        const far = @cast<i64>(offset)
+        if (of.isEmpty() || of.asSlice()[from] == NOTHING || far > 1048576 || far < -1048576) { continue }
+        // An offset of an offset is left to who folds them.
+        if (shared.at(of.asSlice()[from]).id != f.producerOf(@cast<u64>(from))) { continue }
+        const same = of.asSlice()[from]
+        of.asMutSlice()[@cast<usize>(inst.result)] = same
+      }
+    }
+  }
+  if (shared.isEmpty()) { return .Ok(false) }
+  var accesses = Vec<Access>.new(a)
+  // How often each multiplied index is read, and how often by an address that can do without.
+  var reads = try Vec<u32>.zeroed(a, f.valueCount())
+  var spared = Vec<u32>.new(a)
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const block = f.block(b)
+    const listed = block.instructions.asSlice()
+    for (var j = 0usize; j < listed.len; j++) {
+      if (f.instructionRef(listed[j]).removed) { continue }
+      const ops = f.operandsOf(listed[j])
+      const result = f.instructionRef(listed[j]).result
+      const own = @cast<usize>(result) < of.len() ? of.asSlice()[@cast<usize>(result)] : NOTHING
+      for (var o = 0usize; o < ops.len; o++) {
+        if (@cast<usize>(ops[o]) < reads.len()) { reads.asMutSlice()[@cast<usize>(ops[o])]++ }
+        const k = @cast<usize>(ops[o]) < of.len() ? of.asSlice()[@cast<usize>(ops[o])] : NOTHING
+        if (k == NOTHING || own == k) { continue }
+        const row = &mut shared.asMutSlice()[k]
+        if (addressAt(f, listed[j]) != o || turns.header.asSlice()[b] != (*row).loop) {
+          (*row).isFree = false
+          continue
+        }
+        (*row).accesses++
+        try accesses.push(Access { .of = k, .id = listed[j], .at = o, .block = b })
+      }
+    }
+    deny(&mut shared, of.asSlice(), block.value)
+    deny(&mut shared, of.asSlice(), block.secondValue)
+    deny(&mut shared, of.asSlice(), block.thirdValue)
+    deny(&mut shared, of.asSlice(), block.fourthValue)
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var p = 0usize; p < passed.len; p++) {
+        deny(&mut shared, of.asSlice(), passed[p])
+        if (@cast<usize>(passed[p]) < reads.len()) { reads.asMutSlice()[@cast<usize>(passed[p])]++ }
+      }
+    }
+  }
+  try spared.pushRepeated(0, reads.len())
+  for (var k = 0usize; k < shared.len(); k++) {
+    const row = *shared.at(k)
+    if (!row.isFree || row.accesses == 0 || row.accesses > MOST) { continue }
+    const latch = turns.latch.asSlice()[row.loop]
+    var last = NOTHING
+    var pairs = 0usize
+    for (var i = 0usize; i < accesses.len(); i++) {
+      const access = accesses.at(i)
+      if (access.of != k) { continue }
+      if (access.block == latch) { last = positionOf(f, latch, access.id) }
+      if (updatedBy(f, access) != NOTHING) { pairs++ }
+    }
+    const base = f.operandsOf(row.id)[0]
+    const whole = f.operandsOf(row.id)[1]
+    const isTimes = isScaling(f, whole)
+    const index = isTimes ? f.operandsOf(f.producerOf(whole))[0] : whole
+    if (!staysFor(f, graph, &turns, base, row.loop, last) || !staysFor(f, graph, &turns, index, row.loop, last)) { continue }
+    if (isTimes) { spared.asMutSlice()[@cast<usize>(whole)]++ }
+    // One access, or two that are one instruction, have the address as it is.
+    shared.asMutSlice()[k].stays = isTimes || row.accesses > 2 || (row.accesses == 2 && pairs == 0)
+  }
+  var changed = false
+  for (var k = 0usize; k < shared.len(); k++) {
+    const row = *shared.at(k)
+    if (!row.stays) { continue }
+    if (row.accesses == 1 || (row.accesses == 2 && updates(f, accesses.asSlice(), k))) {
+      const whole = @cast<usize>(f.operandsOf(row.id)[1])
+      if (reads.asSlice()[whole] < 2 || spared.asSlice()[whole] != reads.asSlice()[whole]) { continue }
+    }
+    for (var i = 0usize; i < accesses.len(); i++) {
+      const access = *accesses.at(i)
+      if (access.of != k) { continue }
+      const read = updatedBy(f, &access)
+      if (read != NOTHING) {
+        // One instruction reads, changes and writes: both have the same address.
+        try again(f, access.block, read, 0)
+        const now = f.operandsOf(read)[0]
+        f.setOperand(access.id, access.at, now)
+        continue
+      }
+      var isRead = false
+      for (var o = 0usize; o < accesses.len(); o++) { isRead = isRead || (accesses.at(o).of == k && updatedBy(f, accesses.at(o)) == access.id) }
+      if (!isRead) { try again(f, access.block, access.id, access.at) }
+    }
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_repeated_addresses gives each access of a turn the address, unless it is passed on" {
+  const a = testAlloc()
+  // 0: `q[i] = q[i - 1] + p[i]`. 1: the address of `q[i]` is an argument of a call too.
+  for (var variant = 0usize; variant < 2; variant++) {
+    var f = expectOk(SsaFunction.make(a, "sums", 64))
+    const word = Kind.integer(64)
+    const p = expectOk(f.argument(Kind.address(64)))
+    const q = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    f.startBlock(0)
+    const one = expectOk(f.integer(64, 1))
+    var first: [1]u64 = { one }
+    _ = expectOk(f.jumpWith(1, first[..]))
+    f.startBlock(1)
+    const two = expectOk(f.integer(64, 2))
+    const bytes = expectOk(f.binary(Binary.Shl, i, two))
+    const from = expectOk(f.indexed(p, bytes))
+    const to = expectOk(f.indexed(q, bytes))
+    const before = expectOk(f.offset(to, @cast<u64>(-4i64)))
+    const x = expectOk(f.load(Kind.integer(32), from, 0, 4))
+    const y = expectOk(f.load(Kind.integer(32), before, 0, 4))
+    const sum = expectOk(f.binary(Binary.Add, x, y))
+    _ = expectOk(f.store(sum, to, 0, 4))
+    if (variant == 1) {
+      var passed: [1]u64 = { to }
+      _ = expectOk(f.call("see", passed[..], Kind.unit()))
+    }
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    var again: [1]u64 = { next }
+    const more = expectOk(f.compare(Predicate.Ult, next, n))
+    var nothing: &[u64] = {}
+    _ = expectOk(f.branchWith(more, 1, again[..], 2, nothing))
+    f.startBlock(2)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(repeat(&mut f, &graph)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    const listed = f.block(1).instructions.asSlice()
+    var written: u64 = 0
+    for (var k = 0usize; k < listed.len; k++) {
+      if let Operation.Store { .. } = f.instructionRef(listed[k]).operation { written = f.operandsOf(listed[k])[1] }
+    }
+    expectTrue((written == to) == (variant == 1))
+  }
+}
