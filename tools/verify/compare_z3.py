@@ -13,7 +13,7 @@ tested, by default compiler/src of this checkout, and `path/to/silk` only compil
 The output has a line for each question where `sat` stands against `unsat`, a table for each set, and the names of the
 contracts with an answer of `unsat` that Z3 left open: these rest on Silk alone. With `--second` such questions are
 asked again, in two other ways for 20 s each, which takes some minutes. With `--list` there is a line for each question
-that only one side decided. With `--out DIR` the questions with a contradiction are written to DIR. Equal questions are
+that only one side decided. With `--out DIR` contradictions go to DIR and undecided questions to DIR/open. Equal questions are
 asked once.
 
 Terms are rewritten before they are written, so this checks the reasoner and the SAT solver on real questions, and
@@ -156,7 +156,7 @@ def ask_again(text):
     return run.text.strip(), (time.time() - start) * 1000
 
 
-def compare(pool, title, scripts, last, options):
+def compare(pool, title, scripts, last, options, group):
     """Compares one set and prints about it. Return the answer pairs and contradiction count."""
     questions = questions_of(scripts)
     if not questions:
@@ -168,7 +168,7 @@ def compare(pool, title, scripts, last, options):
         left = list(dict.fromkeys(q[2] for q in questions if q[3] == 'unsat' and answers[q[2]][0] == 'unknown'))
         answers.update(zip(left, pool.map(ask_again, left)))
     counts, wrong, alone = collections.Counter(), 0, collections.Counter()
-    for contract, i, text, mine in questions:
+    for index, (contract, i, text, mine) in enumerate(questions):
         theirs, took = answers[text]
         counts[mine, theirs] += 1
         if {mine, theirs} == {'sat', 'unsat'}:
@@ -178,6 +178,12 @@ def compare(pool, title, scripts, last, options):
                 os.makedirs(options.out, exist_ok=True)
                 with open(os.path.join(options.out, '%s.%d.smt2' % (contract, i)), 'w') as f:
                     f.write('; silk: %s, Z3: %s\n%s\n(check-sat)\n' % (mine, theirs, text))
+        if options.out and 'unknown' in (mine, theirs):
+            folder = os.path.join(options.out, 'open')
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, f'{group}-{index}.smt2'), 'w') as f:
+                title_line = f'{title} {contract}, question {i}, silk {mine}, Z3 {theirs}'
+                f.write('; ' + title_line.replace('\n', ' ') + '\n' + text + '\n(check-sat)\n')
         if (mine, theirs) == ('unsat', 'unknown'):
             alone[contract] += 1
         if options.list and 'unknown' in (mine, theirs) and mine != theirs:
@@ -202,7 +208,7 @@ def main():
     parser.add_argument('--z3-ms', type=int, default=1000, help='time for one question, in milliseconds')
     parser.add_argument('--second', action='store_true', help='ask again about each `unsat` that Z3 left open')
     parser.add_argument('--list', action='store_true', help='show each question that only one side decided')
-    parser.add_argument('--out', help='a folder for the questions with a contradiction')
+    parser.add_argument('--out', help='save contradictions here and undecided questions under open/')
     parser.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
     options = parser.parse_args()
     silk, start = os.path.abspath(options.silk), time.time()
@@ -218,8 +224,8 @@ def main():
             sets.append(('compiler', lambda: exported(silk, entry, compiler, 30000000)))
     counts, wrong = collections.Counter(), 0
     with ProcessPoolExecutor(options.jobs) as pool:
-        for title, make in sets:
-            answers, bad = compare(pool, title, *make(), options)
+        for group, (title, make) in enumerate(sets):
+            answers, bad = compare(pool, title, *make(), options, group)
             counts.update(answers)
             wrong += bad
     open_questions = sum(n for pair, n in counts.items() if 'unknown' in pair)

@@ -18,7 +18,7 @@ Overflow checks have a way of their own above 64 and at 128 bits. It is tested a
 `arithmetic.silk` with these two limits moved.
 
 Each WRONG shows the term, what it became, and inputs for which the two differ, or for which a bound is wrong. With
-`--out DIR` its question for Z3 is written to DIR as well. The last line counts the terms, those that rewriting changed,
+`--out DIR` wrong questions go to DIR and undecided ones to DIR/open. The last line counts the terms, those that rewriting changed,
 and those that Z3 did not decide in time. Terms that nothing changed are not asked.
 Exit status: 0 if nothing is wrong, 1 after a WRONG (it shows `--most` of them and stops), 2 if the tool cannot work.
 
@@ -723,7 +723,7 @@ def ask(text, milliseconds):
 
 def batch(job):
     """Makes, rewrites and asks the terms of one batch: (kind, number of terms, answers, wrong ones)."""
-    exe, kind, seed, count, milliseconds = job
+    exe, kind, seed, count, milliseconds, out = job
     source = Random('%s %s' % (kind, seed))
     trials = []
     while len(trials) < count:
@@ -742,7 +742,7 @@ def batch(job):
         message = 'the program ended with %s after %d of %d terms: %s' % (run.code, len(blocks), count, run.text[-500:])
         return kind, 0, {}, [(message, '', '')]
     answers, wrong, seen = collections.Counter(), [], set()
-    for trial, lines in zip(trials, blocks):
+    for index, (trial, lines) in enumerate(zip(trials, blocks)):
         asked = question(trial, lines)
         if asked is None or asked[0] in seen:
             continue
@@ -752,6 +752,12 @@ def batch(job):
         answers[answer] += 1
         if answer == 'sat':
             wrong.append((shown, values, text))
+        elif answer == 'unknown' and out:
+            # Seed and index identify the exact input even in a parallel run.
+            folder = os.path.join(out, 'open')
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, f'{kind}-{seed}-{index}.smt2'), 'w') as f:
+                f.write('; ' + shown.replace('\n', '\n; ') + '\n' + text + '\n(check-sat)\n')
     return kind, len(trials), answers, wrong
 
 
@@ -759,7 +765,7 @@ def jobs_of(options, exe):
     number = 0
     while True:
         for kind in options.mode or KINDS:
-            yield exe, kind, '%d.%d' % (options.seed, number), options.batch, options.z3_ms
+            yield exe, kind, '%d.%d' % (options.seed, number), options.batch, options.z3_ms, options.out
         number += 1
 
 
@@ -773,7 +779,7 @@ def main():
     parser.add_argument('--batch', type=int, default=250, help='terms in a batch')
     parser.add_argument('--z3-ms', type=int, default=2000, help='time for one question, in milliseconds')
     parser.add_argument('--most', type=int, default=5, help='show this many wrong terms and stop')
-    parser.add_argument('--out', help='a folder for the questions of wrong terms')
+    parser.add_argument('--out', help='save wrong questions here and undecided ones under open/')
     parser.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
     options = parser.parse_args()
     common.z3()

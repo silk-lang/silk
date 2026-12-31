@@ -8,6 +8,7 @@ Open gaps, partial contracts and surviving mutations remain visible for review.
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,12 +23,24 @@ import common
 import finite
 
 
+def revision():
+    """Identify the checkout even outside GitHub Actions or in a source archive."""
+    try:
+        head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, stderr=subprocess.DEVNULL).strip()
+        changes = subprocess.check_output(['git', 'status', '--porcelain', '--', 'compiler/src', 'stdlib', 'tools/verify'])
+        return head + ('-dirty' if changes else '')
+    except (OSError, subprocess.CalledProcessError):
+        return os.getenv('GITHUB_SHA')
+
+
 class Campaign:
     def __init__(self, options):
         self.out = options.out
         self.silk = str(options.silk.resolve())
+        with open(self.silk, 'rb') as binary:
+            digest = hashlib.file_digest(binary, 'sha256').hexdigest()
         self.report = dict(profile=options.profile, seed=options.seed, compiler=self.silk,
-                           revision=os.getenv('GITHUB_SHA'), checks=[])
+                           revision=revision(), compiler_sha256=digest, checks=[])
         self.checks = self.report['checks']
 
     def save(self, complete=False):
@@ -35,6 +48,7 @@ class Campaign:
         self.report['passed'] = complete and all(item['passed'] for item in self.checks)
         (self.out / 'report.json').write_text(json.dumps(self.report, indent=2) + '\n')
         lines = [f"### Silk verification · {self.report['profile']} · seed {self.report['seed']}", '',
+                 f"Checkout `{self.report['revision'] or 'unavailable'}` · Compiler SHA-256 `{self.report['compiler_sha256']}`", '',
                  '| Check | Gate | Seconds | Evidence |', '|---|---|---:|---|']
         for row in self.checks:
             result = 'Pass' if row['passed'] else '**Fail**'

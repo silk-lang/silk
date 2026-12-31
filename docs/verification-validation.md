@@ -53,8 +53,13 @@ build/checks/bin/python tools/verify/campaign.py "$silk" --profile weekly --seed
 
 Each run prints the path to a fresh directory under `build/`. To choose a
 location, pass `--out DIR` with a new or empty directory. Read `summary.md`
-first. The JSON report records individual results, elapsed times and commands
-for external checks. A run is green only when both `complete` and `passed`
+first. It identifies the checkout at the start of the run and the SHA-256
+of the compiler binary. A `-dirty` suffix means the compiler, library or
+verification tool directories contained uncommitted changes. Keep the
+checkout and executable unchanged during a run. Rebuild before comparing
+revisions. The digest identifies an executable but cannot establish which
+sources built it. The JSON report also records individual results, elapsed
+times and commands for external checks. A run is green only when both `complete` and `passed`
 are true. The driver keeps collecting evidence after a check fails. Missing
 measurements, timeouts and nonzero tool exits fail the campaign.
 
@@ -139,9 +144,15 @@ and other operations outside this check.
 [The other tools](../tools/verify/README.md) explore different failure modes.
 Generated formulas check the solver independently of Silk's SMT export.
 Exported questions cover real programs but already include Silk's rewrites.
-Look in `compare_z3.log` for questions Z3 could not settle and in
-`check_rules.log` for open rewrite obligations. When only Z3 can
-decide a generated contract, `solver-open.tsv` records it. A source coverage count
+Look in `compare_z3.log` and `check_rules.log` for undecided questions.
+The corresponding `compare_z3/open/` and `check_rules/open/` directories
+contain standalone SMT-LIB files when questions remain open. The opening
+comments identify either the contract and verdicts or the rewrite and bounds.
+Run `z3 -T:30 FILE.smt2` to give one of them 30 seconds. For a rewrite,
+`unsat` confirms the rule on that expression and `sat` indicates a disagreement.
+For exported questions compare with the Silk answer in the file. A timeout
+adds no independent confirmation. When only Z3 can decide a generated
+source contract, `solver-open.tsv` records it. A source coverage count
 only measures how many functions carry contracts. A surviving edit in
 `mutate.log` may preserve behavior or expose a missing requirement.
 Inspect its location and specify the required behavior before strengthening
@@ -152,7 +163,7 @@ larger fixed selection. `gaps.log` tracks changes relative to known answers. Run
 
 ## Replay a finding
 
-Use the revision in `report.json` from CI. Select the same profile and seed
+Use the revision in `report.json`. Select the same profile and seed
 in **Verifier reliability** or run the individual command in the report,
 substituting local paths. The default CI seed is the GitHub run ID.
 `--jobs` limits parallel work in the external tools. `--seconds` sets the
