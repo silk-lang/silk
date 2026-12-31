@@ -815,6 +815,19 @@ indirect return. With ordinary lowering, 56 cases across four targets
 preserved their expected answers, including failures, interruptions,
 fallible calls with an interruption path and pattern clauses.
 
+### Checking pattern postconditions
+
+In one private build the compiler exchanged the variant labels in
+the switch for a pattern. Three false claims about `.Some`, `.None`
+and `.Err` passed. A second build read a payload byte as the tag.
+Three false claims again passed. The [pattern check](proof-certificates.md#checking-typed-clauses-after-ssa-lowering)
+rejected all six. It also checks the exits from a selected arm so
+that an extra branch cannot skip the clause on part of that arm.
+
+With unmodified lowering, 44 cases across four targets preserved the
+expected outcomes. They include options, results, a three-way tagged
+enum, a plain enum, generic code and a fallible function.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

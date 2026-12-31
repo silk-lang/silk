@@ -107,8 +107,19 @@ before that return. Successive unconditional markers must occur in
 order, including within a block. Two exceptions matter.
 
 * A pattern postcondition applies only to the matching result. The
-  checker identifies the arm by the generated `=>` before the marker
-  and checks marker correspondence without requiring it on every path.
+  checker finds the generated `=>` and the typed match whose first
+  arm contains this marker. The second arm must be a wildcard.
+  The switch must cover every normal return. Its case labels must
+  match the typed values at the switch width. All explicit cases
+  enter the selected arm and the default enters a different arm.
+  Only the switch may enter the selected arm. That arm must dominate
+  the marker, and every return or edge leaving its region must first
+  pass the marker. This includes each side of a split conjunction.
+  For tagged enums the switch must use a load at offset zero from
+  the address recorded for `result`, with the expected extension.
+  When the variants are numbered consecutively from zero the range
+  marker for that load must give the exact number of variants.
+  For other numberings no such range is justified.
 * An effect operation can fail or be interrupted. An ordinary
   postcondition can be absent on returns confined to the nonzero arm
   of a test against zero, when the zero arm leads to the marker.
@@ -125,8 +136,9 @@ order, including within a block. Two exceptions matter.
 This relies on the body and template ranges, source locations, the
 compiler's dominator analysis and the calling convention. It assumes
 the first byte encodes the effect tag, with zero for success. It does
-not prove that the callee emits the right tag, that a pattern
-matches exactly the intended results, or that marker operands compute
+not prove that the callee emits the right tag, that the typed
+pattern denotes the source variant, that a plain enum switch reads
+the right value, or that payload bindings and marker operands compute
 the original expressions. A path that never reaches a return still
 needs separate termination and safety checks. Loop clauses are outside
 this check.
