@@ -772,6 +772,21 @@ reported four unknown results and exited with status 3. The unmodified
 worker proved all four with four models, including a contract that only
 declares a precondition. Ordinary verification was unchanged.
 
+### Checking the operands of a comparison
+
+A private lowering change replaced the right operand of each equality
+with its left operand. The previous checker accepted four false
+contracts, including `result == y` for a function returning `x`. The
+[new binding check](proof-certificates.md#checking-typed-clauses-after-ssa-lowering)
+rejected all four translations. The examples also covered a result
+on the right, two parameters and a short-circuit conjunction.
+
+On each of four targets the unmodified lowering produced the expected
+32 proofs and 88 counterexamples, including comparisons across all
+pairs of signed and unsigned 8-, 16-, 32- and 64-bit types. The check
+also passed a generic identity, a parameter borrowed by a helper and a
+call following a short-circuit precondition.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

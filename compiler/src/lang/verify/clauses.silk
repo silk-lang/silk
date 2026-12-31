@@ -5,6 +5,7 @@ import c.ident { IdentTable }
 import c.macro_table { ChunkPool }
 import c.preprocessor { PreprocessedUnit }
 import c.token as Tok
+import lang.config { CONTRACT_SUFFIX }
 import lang.lower_ssa.state { placeOf }
 import lang.parser { DeclSession }
 import lang.stmt { TypedBody }
@@ -16,7 +17,7 @@ import semantic.ctarget { CTarget }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.text { eq }
+import std.text { endsWith, eq, startsWith }
 test import backend.ssa_function { Kind }
 test import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
 
@@ -166,10 +167,18 @@ fn bitConstant(f: &SsaFunction, value: u64, bit: u64) -> bool {
   return k.form == .Bits && k.low == bit && k.high == 0
 }
 
+enum Operand {
+  Other,
+  Invalid,
+  Literal { number: u64 },
+  // An SSA argument, or none() for the return value of the wrapped call.
+  Binding { source: u64, bits: u32, isSigned: bool },
+}
+
 enum Expected {
   Other,
   Boolean { bit: u64 },
-  Comparison { relation: Predicate, width: u32, left: Option<u64>, right: Option<u64> },
+  Comparison { relation: Predicate, width: u32, left: Operand, right: Operand },
 }
 
 // Nonnegative literals that fit in the register are unchanged by
@@ -185,12 +194,114 @@ fn literalOf(session: &DeclSession, expr: &TypedExpr) -> Option<u64> {
   return .Some(n.unsignedVal.lo)
 }
 
+// One integer per argument, with no hidden receiver or result address.
+fn simpleSignature(record: &FunctionBodyRecord, session: &DeclSession, target: &CTarget) -> bool {
+  if (record.effectMeta.isEffectFn) { return false }
+  const types = &session.types
+  const params = record.paramTypes.asSlice()
+  for (var i = 0usize; i < params.len; i++) {
+    const ty = params[i]
+    if (!types.isInteger(ty) || types.isBitInt(ty) || types.integerWidthBits(ty, target) > 64) { return false }
+  }
+  return true
+}
+
+fn operandOf(
+  session: &DeclSession, idents: &IdentTable, body: &TypedBody, expr: &TypedExpr, f: &SsaFunction,
+  simple: bool, bits: u32, isSigned: bool,
+) -> Operand {
+  if let .Some(n) = literalOf(session, expr) { return .Literal { .number = n } }
+  if (!simple || expr.kind != .DeclRef || expr.declScopeDepth == 0) { return .Other }
+  if (session.types.isBool(expr.ty) || session.types.isBitInt(expr.ty) || bits > 64) { return .Other }
+  if (expr.declId >= body.localDecls.len()) { return .Invalid }
+  const local = body.localDecls.at(expr.declId)
+  if (local.isParam) {
+    if (local.paramIndex >= f.arguments.len()) { return .Invalid }
+    return .Binding { .source = *f.arguments.at(local.paramIndex), .bits = bits, .isSigned = isSigned }
+  }
+  if (!eq(idents.spelling(local.name), "result")) { return .Other }
+  return .Binding { .source = none(), .bits = bits, .isSigned = isSigned }
+}
+
+fn isResult(f: &SsaFunction, value: u64) -> bool {
+  const def = f.valueRef(value)
+  if (def.definition != .InstResult || !endsWith(f.name(), CONTRACT_SUFFIX)) { return false }
+  const call = f.instructionRef(def.owner)
+  if let .Call { symbol, .. } = call.operation {
+    return !call.removed && eq(f.symbolName(symbol), f.name()[..f.name().len - CONTRACT_SUFFIX.len])
+  }
+  return false
+}
+
+// The binding must have a unique direct initializer which precedes
+// the load even when a short-circuit branch separates the two.
+fn initializedBy(f: &SsaFunction, graph: &SsaGraph, load: usize, address: u64, source: u64) -> bool {
+  const ptr = f.valueRef(address)
+  if (ptr.definition != .InstResult) { return false }
+  const place = f.instructionRef(ptr.owner)
+  if (place.removed || !Type.isVariant(&place.operation, .SlotAddress)) { return false }
+  const slot = Type.payload(&place.operation, .SlotAddress).slot
+  var storeBlock = ABSENT
+  var loadBlock = ABSENT
+  var named = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      if let .SlotAddress { slot: other } = inst.operation {
+        if (other == slot && ids[i] != ptr.owner) { return false }
+      }
+      if (ids[i] == load) { loadBlock = b }
+      const args = f.operandsOfInst(inst)
+      if let .Call { symbol, .. } = inst.operation {
+        if (args.len == 1 && args[0] == address && startsWith(f.symbolName(symbol), "__silk_verify_param:result:")) { named = true }
+      }
+      if let .Store { offset, .. } = inst.operation {
+        if (args.len != 2 || args[1] != address) { continue }
+        if (offset != 0 || storeBlock != ABSENT || loadBlock == b || !f.kindOf(args[0]).equals(f.instructionRef(load).kind)) { return false }
+        storeBlock = b
+        if (source != none() ? args[0] != source : !isResult(f, args[0])) { return false }
+      }
+    }
+  }
+  if (storeBlock == ABSENT || loadBlock == ABSENT || (source == none() && !named)) { return false }
+  return storeBlock == loadBlock || (graph.reaches(loadBlock) && graph.dominates(storeBlock, loadBlock))
+}
+
+fn matchesOperand(f: &SsaFunction, graph: &SsaGraph, arg: u64, expected: Operand) -> bool {
+  if (Type.isVariant(&expected, .Invalid)) { return false }
+  if let .Literal { number } = expected { return matchesLiteral(f, arg, number) }
+  if let .Binding { source, bits, isSigned } = expected {
+    var at = arg
+    if (f.kindOf(at).bits > bits) {
+      const def = f.valueRef(at)
+      if (def.definition != .InstResult) { return false }
+      const cast = f.instructionRef(def.owner)
+      const args = f.operandsOfInst(cast)
+      if let .Cast { operation } = cast.operation {
+        if (isSigned ? operation != .SExt : operation != .ZExt) { return false }
+      } else { return false }
+      if (cast.removed || args.len != 1 || args[0] >= at) { return false }
+      at = args[0]
+    }
+    const def = f.valueRef(at)
+    if (def.definition != .InstResult || !f.kindOf(at).isInteger() || f.kindOf(at).bits != bits) { return false }
+    const load = f.instructionRef(def.owner)
+    if let .Load { offset, .. } = load.operation {
+      const args = f.operandsOfInst(load)
+      return !load.removed && offset == 0 && args.len == 1 && args[0] < at && initializedBy(f, graph, def.owner, args[0], source)
+    }
+    return false
+  }
+  return true
+}
+
 // Walk back through the conversions of a literal. At each step the
 // same nonnegative number must survive. In particular the left/right
 // shift pair used for a bit-precise integer must discard only zeros,
 // including a zero sign bit for an arithmetic right shift.
-fn matchesLiteral(f: &SsaFunction, arg: u64, literal: Option<u64>) -> bool {
-  const n = match literal { .Some(value) => value, .None => { return true } }
+fn matchesLiteral(f: &SsaFunction, arg: u64, n: u64) -> bool {
   var at = arg
   while (at < f.valueCount()) {
     const kind = f.kindOf(at)
@@ -237,7 +348,7 @@ fn matchesLiteral(f: &SsaFunction, arg: u64, literal: Option<u64>) -> bool {
 // of commonArithType. Ordinary small integers promote to signed int.
 // Two bit-precise integers instead use their common precise width.
 fn expectedComparison(
-  op: BinaryOpKind, x: u32, y: u32, signedX: bool, signedY: bool, precise: bool, left: Option<u64>, right: Option<u64>
+  op: BinaryOpKind, x: u32, y: u32, signedX: bool, signedY: bool, precise: bool, left: Operand, right: Operand
 ) -> Expected {
   const promote = !precise && x < 32 && y < 32
   const larger = x > y ? x : y
@@ -259,7 +370,7 @@ fn expectedComparison(
 
 // A cast of a single flag preserves its truth under zero extension or
 // truncation to a nonempty integer.
-fn comparison(f: &SsaFunction, value: u64, relation: Predicate, width: u32, left: Option<u64>, right: Option<u64>) -> bool {
+fn comparison(f: &SsaFunction, graph: &SsaGraph, value: u64, relation: Predicate, width: u32, left: Operand, right: Operand) -> bool {
   var at = value
   for (var i = 0usize; i < 4; i++) {
     if (at >= f.valueCount()) { return false }
@@ -276,7 +387,7 @@ fn comparison(f: &SsaFunction, value: u64, relation: Predicate, width: u32, left
     if let .Compare { predicate } = inst.operation {
       if (args.len != 2 || !f.kindOf(args[0]).isInteger() || !f.kindOf(args[1]).isInteger()) { return false }
       if (predicate != relation || f.kindOf(args[0]).bits != width || f.kindOf(args[1]).bits != width) { return false }
-      return width > 64 || (matchesLiteral(f, args[0], left) && matchesLiteral(f, args[1], right))
+      return width > 64 || (matchesOperand(f, graph, args[0], left) && matchesOperand(f, graph, args[1], right))
     }
     return false
   }
@@ -285,8 +396,8 @@ fn comparison(f: &SsaFunction, value: u64, relation: Predicate, width: u32, left
 
 // A Boolean literal used as a condition can be a flag directly or
 // the comparison of its integer representation with zero.
-fn matchesValue(f: &SsaFunction, flag: u64, expected: Expected) -> bool {
-  if let .Comparison { relation, width, left, right } = expected { return comparison(f, flag, relation, width, left, right) }
+fn matchesValue(f: &SsaFunction, graph: &SsaGraph, flag: u64, expected: Expected) -> bool {
+  if let .Comparison { relation, width, left, right } = expected { return comparison(f, graph, flag, relation, width, left, right) }
   if let .Boolean { bit } = expected {
     if (bitConstant(f, flag, bit)) { return true }
     const def = f.valueRef(flag)
@@ -314,7 +425,7 @@ fn conjunct(f: &SsaFunction, graph: &SsaGraph, block: usize, value: u64, before:
   } else { return none() }
   const args = f.operandsOfInst(cast)
   if (cast.removed || args.len != 1 || args[0] >= f.valueCount() || f.kindOf(args[0]).bits != 1) { return none() }
-  if (before == none()) { return matchesValue(f, args[0], expected) ? args[0] : none() }
+  if (before == none()) { return matchesValue(f, graph, args[0], expected) ? args[0] : none() }
   const params = f.block(block).parameters.asSlice()
   const incoming = graph.predecessorsOf(block)
   if (incoming.len != 2 || params.len != 2 || params[0] != args[0] || f.kindOf(params[1]).bits != 1) { return none() }
@@ -331,7 +442,7 @@ fn conjunct(f: &SsaFunction, graph: &SsaGraph, block: usize, value: u64, before:
   const actual = done.edges.at(0).arguments.asSlice()
   if (skipped.len != 2 || !bitConstant(f, skipped[0], 1) || !bitConstant(f, skipped[1], 0)) { return none() }
   if (actual.len != 2 || actual[0] != actual[1] || actual[0] >= f.valueCount() || f.kindOf(actual[0]).bits != 1) { return none() }
-  return matchesValue(f, actual[0], expected) ? params[1] : none()
+  return matchesValue(f, graph, actual[0], expected) ? params[1] : none()
 }
 
 pub fn checkLoweredClauses(
@@ -361,6 +472,8 @@ pub fn checkLoweredClauses(
       sites.asMutSlice()[ids[j]] = Site { .block = block, .position = j }
     }
   }
+  const simple = simpleSignature(record, session, target)
+  if (simple && f.arguments.len() != record.paramTypes.len()) { return .Ok(false) }
   const effect = &record.effectMeta
   const propagates = effect.isEffectFn && (effect.errTy.isValid() || effect.isSuspendible)
   var cursor = ClauseCursor { .next = 0, .previous = missing, .propagates = propagates }
@@ -404,9 +517,11 @@ pub fn checkLoweredClauses(
               const aWidth = types.integerWidthBits(x, target)
               const bWidth = types.integerWidthBits(y, target)
               if (aWidth == 0 || bWidth == 0) { return .Ok(false) }
-              expected = expectedComparison(side.binaryOp, aWidth, bWidth,
-                types.isSignedInteger(x, target), types.isSignedInteger(y, target), types.isBitInt(x) && types.isBitInt(y),
-                literalOf(session, body.typed.exprRef(side.lhs)), literalOf(session, body.typed.exprRef(side.rhs)))
+              const signedX = types.isSignedInteger(x, target)
+              const signedY = types.isSignedInteger(y, target)
+              expected = expectedComparison(side.binaryOp, aWidth, bWidth, signedX, signedY, types.isBitInt(x) && types.isBitInt(y),
+                operandOf(session, idents, body, body.typed.exprRef(side.lhs), f, simple, aWidth, signedX),
+                operandOf(session, idents, body, body.typed.exprRef(side.rhs), f, simple, bWidth, signedY))
             }
           },
           _ => {},
@@ -417,7 +532,7 @@ pub fn checkLoweredClauses(
         if (before == none()) { return .Ok(false) }
         const cast = sites.at(f.valueRef(arg).owner)
         if (cast.block != sites.at(at).block || cast.position >= sites.at(at).position) { return .Ok(false) }
-      } else if (!matchesValue(f, arg, expected)) { return .Ok(false) }
+      } else if (!matchesValue(f, &graph, arg, expected)) { return .Ok(false) }
       if (rest.isEmpty()) { break }
       current = match rest.pop() { .Some(id) => id, .None => { return .Ok(false) } }
     }
@@ -488,27 +603,48 @@ test "lang.verify checks both incoming flags of a short-circuit clause" {
 
 test "lang.verify checks the promoted width and signedness of a clause comparison" {
   const a = testAlloc()
-  var f = expectOk(SsaFunction.make(a, "comparison", 64))
+  var f = expectOk(SsaFunction.make(a, "comparison$contract", 64))
   f.setResult(Kind.flag())
   const x = expectOk(f.argument(Kind.integer(32)))
+  const z = expectOk(f.argument(Kind.integer(8)))
   const y = expectOk(f.constant(Kind.integer(32), 5))
   const start = expectOk(f.newBlock())
   f.startBlock(start)
   const less = expectOk(f.compare(.Slt, x, y))
+  const slot = expectOk(f.slotOf(1, 1))
+  _ = expectOk(f.store(z, slot, 0, 1))
+  const out = expectOk(f.slotOf(1, 1))
+  const result = expectOk(f.call("comparison", [2]u64 { x, z }[..], Kind.integer(8)))
+  _ = expectOk(f.store(result, out, 0, 1))
+  _ = expectOk(f.call("__silk_verify_param:result:@0:s8", [1]u64 { out }[..], Kind.unit()))
+  const input = expectOk(f.load(Kind.integer(8), slot, 0, 1))
+  const returned = expectOk(f.load(Kind.integer(8), out, 0, 1))
+  const extended = expectOk(f.cast(.SExt, input, Kind.integer(32)))
+  const actual = expectOk(f.cast(.SExt, returned, Kind.integer(32)))
+  const same = expectOk(f.compare(.Eq, actual, extended))
+  const repeated = expectOk(f.compare(.Eq, actual, actual))
   const shift = expectOk(f.constant(Kind.integer(32), 29))
   const high = expectOk(f.binary(.Shl, y, shift))
   const asUnsigned = expectOk(f.binary(.LShr, high, shift))
   const asSigned = expectOk(f.binary(.AShr, high, shift))
   _ = expectOk(f.ret(less))
   _ = expectOk(f.finish())
+  const graph = expectOk(SsaGraph.ofReached(a, &f))
+  const fromZ = Operand.Binding { .source = z, .bits = 8, .isSigned = true }
+  const fromCall = Operand.Binding { .source = none(), .bits = 8, .isSigned = true }
+  const clause = expectedComparison(.Eq, 8, 8, true, true, false, fromCall, fromZ)
+  expectTrue(matchesValue(&f, &graph, same, clause))
+  expectFalse(matchesValue(&f, &graph, repeated, clause))
+  expectFalse(matchesOperand(&f, &graph, extended, fromCall))
+  expectFalse(matchesOperand(&f, &graph, extended, .Binding { .source = z, .bits = 8, .isSigned = false }))
   // Five fits three unsigned bits. Sign-extending those bits gives -3.
-  expectTrue(matchesLiteral(&f, asUnsigned, .Some(5)))
-  expectFalse(matchesLiteral(&f, asSigned, .Some(5)))
-  expectTrue(matchesValue(&f, less, expectedComparison(.Lt, 8, 16, false, false, false, .None, .Some(5))))
-  expectFalse(matchesValue(&f, less, expectedComparison(.Lt, 8, 16, false, false, false, .None, .Some(6))))
-  expectFalse(matchesValue(&f, less, expectedComparison(.Lt, 8, 16, false, false, false, .Some(5), .None)))
-  expectFalse(matchesValue(&f, less, expectedComparison(.Lt, 32, 32, true, false, false, .None, .None)))
-  expectFalse(matchesValue(&f, less, expectedComparison(.Lt, 7, 7, true, true, true, .None, .None)))
-  expectTrue(matchesValue(&f, less, expectedComparison(.Lt, 7, 23, false, true, true, .None, .None)))
-  expectFalse(matchesValue(&f, less, expectedComparison(.Le, 7, 23, false, true, true, .None, .None)))
+  expectTrue(matchesLiteral(&f, asUnsigned, 5))
+  expectFalse(matchesLiteral(&f, asSigned, 5))
+  expectTrue(matchesValue(&f, &graph, less, expectedComparison(.Lt, 8, 16, false, false, false, .Other, .Literal { .number = 5 })))
+  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Lt, 8, 16, false, false, false, .Other, .Literal { .number = 6 })))
+  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Lt, 8, 16, false, false, false, .Literal { .number = 5 }, .Other)))
+  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Lt, 32, 32, true, false, false, .Other, .Other)))
+  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Lt, 7, 7, true, true, true, .Other, .Other)))
+  expectTrue(matchesValue(&f, &graph, less, expectedComparison(.Lt, 7, 23, false, true, true, .Other, .Other)))
+  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Le, 7, 23, false, true, true, .Other, .Other)))
 }

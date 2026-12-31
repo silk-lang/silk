@@ -82,11 +82,24 @@ requires a zero next bit. Under those conditions the pair preserves the
 number. Each step goes to an earlier SSA value and the walk must end
 at the expected constant.
 
-This relies on the typed values, register operations and target data
-model. It does not establish the correspondence of named constants,
-computed operands, negative literals, or literal operands compared in
-128-bit registers. A comparison of two such expressions could still
-use the wrong operands.
+For a non-effect function whose parameters are ordinary integers up
+to 64 bits, the wrapper must have one SSA argument per parameter.
+For comparisons in registers up to 64 bits the checker traces direct
+references to integer parameters and `result` back through a load and
+any promotion. The promotion must extend the sign for a signed type
+and insert zeros for an unsigned type. The load and the sole direct
+store must use the same slot address, zero offset and matching types.
+The store must precede the load on every path. For a parameter the
+stored value must be the SSA argument at its declared position. For
+`result` the slot must carry the result marker and the stored value
+must come from a call to the function named by the wrapper.
+
+The binding check excludes Boolean and bit-precise operands. It relies
+on typed name resolution, well-formed SSA, the target data model and
+the memory rules for indirect writes. It does not distinguish two calls
+to the same function by name alone. Named constants, computed operands,
+negative literals and operands compared in 128-bit registers still lack
+a general check of their values.
 
 For unconditional clauses the checker also uses the control flow graph.
 On every path from entry to a reachable return, the marker must occur
