@@ -18,9 +18,9 @@ silk verify --audit --check-solver --no-cache --timings --root src src/main.silk
 Check which modules and callers are in scope. A successful audit still
 depends on the [program assumptions](verification.md#what-a-proof-takes-for-granted)
 and the [parts of the checker that remain trusted](proof-certificates.md).
-Silk compares generated clause tokens with the source and checks the
-markers in SSA against typed clauses. The parser, binding and lowering
-of expressions still need an independent check.
+Silk compares generated clause tokens with the source and checks marker
+correspondence through parsing and SSA lowering. Expression semantics
+and binding still need an independent check.
 
 | Result | What to do with the claim |
 | --- | --- |
@@ -577,13 +577,21 @@ under `x < 3`. The input 2 contradicts that claim. Checking the typed
 clauses against the resulting SSA diagnosed the missing marker before
 verification. The same check caught an omission in a generic function.
 
+Two more private builds kept the original source and either skipped
+parsing the postcondition or put its SSA markers on a branch that never
+ran. Both changes let the same incorrect proof through the marker count
+check alone. Comparing body tokens with typed markers caught the first.
+Checking that ordinary clauses precede returns caught the second.
+The [clause checks](proof-certificates.md#checking-typed-clauses-after-ssa-lowering)
+describe what remains assumed for pattern clauses and effect results.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
    of indirect calls. Preserve evidence requirements for any address that
    may escape.
 2. Check typed expressions against source clauses, their values in SSA,
-   paths that reach a return without checking a clause, paths that end early,
+   pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule
    out aliasing. Track which steps still depend on those assumptions.
 3. Cover larger collection states, transfer limits, retry and wakeup

@@ -34,9 +34,11 @@ with the right arguments or that all loop clauses are preserved.
 
 ## Checking typed clauses after SSA lowering
 
-When verification lowers a contract function, [the unit
-loader](../compiler/src/lang/verify/unit.silk) reads its typed
-`verifyRequires` and `verifyEnsures` expressions in order. It expands
+When verification lowers a contract function, [the clause
+checker](../compiler/src/lang/verify/clauses.silk) reads its body tokens
+or, for a generic instance, the template tokens. It compares the kind,
+line and column of each generated marker with the corresponding typed
+`verifyRequires` or `verifyEnsures` expression in order. It expands
 a top-level `&&` from left to right. Each leaf needs a marker with
 the leaf's source location. An unsplit clause uses the call's location.
 
@@ -46,10 +48,26 @@ valid operand, no result and exactly one reference from a block list.
 Missing, duplicated or extra markers stop verification, even without
 `--check-solver`.
 
-This check relies on the typed expression list and the encoding of
-source locations. It does not establish that the marker receives the
-right value, that it executes on the right paths, or that the parser
-preserved the original clause. Loop clauses are outside this check.
+For unconditional clauses the checker also uses the control flow graph.
+On every path from entry to a reachable return, the marker must occur
+before that return. Successive unconditional markers must occur in
+order, including within a block. Two exceptions matter.
+
+* A pattern postcondition applies only to the matching result. The
+  checker identifies the arm by the generated `=>` before the marker
+  and checks marker correspondence without requiring it on every path.
+* An effect operation can fail or be interrupted. An ordinary
+  postcondition can be absent on returns confined to the nonzero arm
+  of a test against zero, when the zero arm leads to the marker.
+  Preconditions must still precede all returns.
+
+This relies on the body and template ranges, source locations, the
+compiler's dominator analysis and the convention for effect tags. It
+does not prove that a test examines the right tag, that a pattern
+matches exactly the intended results, or that marker operands compute
+the original expressions. A path that never reaches a return still
+needs separate termination and safety checks. Loop clauses are outside
+this check.
 
 ## Checking the original solver question
 
