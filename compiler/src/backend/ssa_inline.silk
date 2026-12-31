@@ -1386,6 +1386,12 @@ fn matchesDefinition(caller: &SsaFunction, call: usize, callee: &SsaFunction) ->
   return false
 }
 
+// What a call through an address costs, what a function that is called so may cost for a bonus where
+// its address is known, and the most such a bonus gets.
+const INDIRECT_CALL: i64 = 18
+const KNOWN_CALLEE: i64 = 100
+const MOST_KNOWN: i64 = 400
+
 /// Estimates the inline expansion cost of `callee` in abstract instruction-weight units.
 pub fn estimateCalleeCost(callee: &SsaFunction) -> i64 {
   const blocks = callee.blocksSlice()
@@ -1416,7 +1422,7 @@ pub fn estimateCalleeCost(callee: &SsaFunction) -> i64 {
         Operation.SlotEnd { .. } => 0,
         // A fixed-array proof becomes an assume bundle with no runtime call.
         Operation.Call { symbol, abi, .. } => (abi == ~0usize && sameBytes(callee.symbolName(symbol), "\0silk.member.extent")) ? 0i64 : 15i64,
-        Operation.CallIndirect { .. } => 18,
+        Operation.CallIndirect { .. } => INDIRECT_CALL,
         Operation.CopyBytes { size, .. } => (size > 64) ? 16i64 : 6i64,
         Operation.Fill { size, .. } => (size > 64) ? 14i64 : 5i64,
         Operation.CopyCounted => 16,
@@ -2520,9 +2526,24 @@ struct ConstArgEval {
   high: u64,
 }
 
-// Evaluates a scalar `ConstantForm.Bits` argument, unwrapping up to 4 pure scalar
-// `Cast.{ZExt, SExt, Trunc, Bitcast}` instructions (e.g. C `int` literals widened via `Cast.SExt`
-// to `size_t` before full `SsaFolding` runs in `prepare`).
+// What `operation` makes of two constants of `bits` bits, in the lowest bits of the result.
+fn binaryOf(operation: Binary, x: u64, y: u64, bits: u64) -> Option<u64> {
+  return match operation {
+    Binary.Add => .Some(x + y),
+    Binary.Sub => .Some(x - y),
+    Binary.Mul => .Some(x * y),
+    Binary.And => .Some(x & y),
+    Binary.Or => .Some(x | y),
+    Binary.Xor => .Some(x ^ y),
+    Binary.Shl => y < bits ? .Some(x << @cast<u32>(y)) : .None,
+    Binary.LShr => y < bits ? .Some(x >> @cast<u32>(y)) : .None,
+    _ => .None,
+  }
+}
+
+// Evaluates a scalar `ConstantForm.Bits` argument through up to 4 casts and operations on constants
+// (e.g. C `int` literals widened via `Cast.SExt` to `size_t`, or `(1 << 12) - 1`), as functions are
+// inlined before `SsaFolding` runs in `prepare`.
 fn evalConstArgBits(f: &SsaFunction, val: u64, depth: usize) -> ConstArgEval {
   const no: ConstArgEval = { .ok = false, .low = 0, .high = 0 }
   if (val == none()) {
@@ -2575,6 +2596,16 @@ fn evalConstArgBits(f: &SsaFunction, val: u64, depth: usize) -> ConstArgEval {
     if (operation == Cast.Bitcast && srcKind.bits == kind.bits) {
       const low = kind.isInteger() ? masked(inner.low, kind.bits) : inner.low
       return ConstArgEval { .ok = true, .low = low, .high = inner.high }
+    }
+  }
+  if let Operation.Binary { operation } = inst.operation {
+    if (!kind.isInteger()) { return no }
+    const ops = f.operandsOf(prod)
+    const x = evalConstArgBits(f, ops[0], depth - 1)
+    const y = evalConstArgBits(f, ops[1], depth - 1)
+    if (!x.ok || !y.ok) { return no }
+    if let .Some(low) = binaryOf(operation, x.low, y.low, @cast<u64>(kind.bits)) {
+      return ConstArgEval { .ok = true, .low = masked(low, kind.bits), .high = 0 }
     }
   }
   return no
@@ -3755,9 +3786,9 @@ fn dropPassedTests(a: AllocRef, f: &mut SsaFunction, plan: &ExitPlan, whole: &mu
   return .Ok(dropped || ahead)
 }
 
-// A copy of `f` in which values and instructions have the same numbers, if that is possible. Those
-// decide which of two equal values gets a register first, so what stays of `f` is planned as before.
-fn copyWithNumbers(a: AllocRef, f: &SsaFunction) -> Result<SsaFunction, AllocError> {
+/// A copy of `f` in which values and instructions have the same numbers, if `canRecord` says so. Those
+/// decide which of two equal values gets a register first, so what stays of `f` is planned as before.
+pub fn copyWithNumbers(a: AllocRef, f: &SsaFunction) -> Result<SsaFunction, AllocError> {
   if (f.canRecord()) {
     var bytes = ByteBuf.new(a)
     try f.encode(&mut bytes)
@@ -4046,7 +4077,8 @@ fn mostlyRare(a: AllocRef, f: &SsaFunction) -> Result<bool, AllocError> {
   const rare = try outgrownBlocks(f, &graph)
   var work: usize = 0
   for (var b: usize = 0; b < rare.len(); b++) { if (rare.asSlice()[b]) { work += f.block(b).instructions.len() } }
-  return .Ok(work > TINY_ONCE && f.heldCount() <= work + EXIT_INSTRUCTIONS)
+  // The rest may still have what the passes after the inliner fold.
+  return .Ok(work > TINY_ONCE && f.heldCount() <= work + 2 * EXIT_INSTRUCTIONS)
 }
 
 // The most instructions that copies of one function are to add to the program, if it was copied to
@@ -4107,6 +4139,34 @@ const FORCED_COST: i64 = 32000
 const FORCED_STACK: u64 = 65536
 const FORCED_GROWTH: usize = 8
 
+// What it is worth beyond the call itself that `callee` calls functions through addresses that the call
+// `id` of `caller` passes: with a copy these are calls by name, and small ones go away as well. What a
+// function costs less than `KNOWN_CALLEE` counts for each of its calls, like the call itself.
+fn knownCalls(index: &CandidateIndex, candidates: &[InlineCandidate], caller: &SsaFunction, id: usize, callee: &SsaFunction) -> i64 {
+  const ops = caller.operandsOf(id)
+  const args = callee.arguments.asSlice()
+  if (ops.len != args.len) { return 0 }
+  var bonus: i64 = 0
+  for (var i: usize = 0; i < ops.len; i++) {
+    const symbol = functionAddress(caller, ops[i])
+    if (symbol == NO_INDEX) { continue }
+    const at = index.find(caller.symbolName(symbol))
+    if (at == NO_INDEX || candidates[at].hint == InlineHint.Never) { continue }
+    var calls: i64 = 0
+    for (var j: usize = 0; j < callee.instructionCount(); j++) {
+      const inst = callee.instructionRef(j)
+      if (inst.removed) { continue }
+      if let Operation.CallIndirect { .. } = inst.operation {
+        if (callee.operandsOfInst(inst)[0] == args[i]) { calls++ }
+      }
+    }
+    if (calls == 0) { continue }
+    const cost = estimateCalleeCost(&candidates[at].function)
+    bonus += calls * (INDIRECT_CALL + (cost < KNOWN_CALLEE ? KNOWN_CALLEE - cost : 0i64))
+  }
+  return bonus < MOST_KNOWN ? bonus : MOST_KNOWN
+}
+
 fn evaluateModuleCallSite(
   candidates: &[InlineCandidate],
   sccSnapshots: &[SsaFunction],
@@ -4131,6 +4191,8 @@ fn evaluateModuleCallSite(
   ownSize: usize,
   // Whether the copy costs more than the call: the caller would get too large, or there are many.
   notWorth: bool,
+  // What `knownCalls` found.
+  knownBonus: i64,
 ) -> ModuleCallEval {
   const callerRef = &candidates[callerIdx].function
   const calleeRef = (sameScc && snapPos != NO_INDEX)
@@ -4189,6 +4251,7 @@ fn evaluateModuleCallSite(
   // Cost model evaluation.
   const cost = estimateCalleeCost(calleeRef)
   var thresh = isForced ? FORCED_COST : calleeHint == InlineHint.Always ? budget.alwaysThreshold : budget.threshold
+  if (!isForced) { thresh += knownBonus }
   // What follows can only raise the threshold.
   if (cost <= thresh) { return ModuleCallEval { .reason = DeclineReason.Inlined, .slotBytes = slotBytes } }
   const callerHeld = callerRef.heldCount()
@@ -5690,7 +5753,7 @@ fn inlineGroup(
           var graph = try SsaGraph.withoutChildren(a, caller)
           coldBlocks = try computeColdBlocks(a, caller, &graph)
           loopBlocks = try computeLoopBlocks(a, caller, &graph, budget.anyCycle)
-          if (budget.largeCaller != 0) { rareSites = try knownRareBlocks(caller, &graph) }
+          if (budget.exitTests) { rareSites = try knownRareBlocks(caller, &graph) }
           if (isRare) { loopValues = try usedByLoops(a, caller, &graph, loopBlocks.asSlice()) }
           loopSlots.clear()
           needGraph = false
@@ -5720,6 +5783,8 @@ fn inlineGroup(
         const seldom = callBlk < rareSites.len() && rareSites.asSlice()[callBlk] && calleeHint != InlineHint.Always
           && candidates.asSlice()[calleeIdx].function.heldCount() > TINY_ONCE && try mostlyRare(a, &candidates.asSlice()[calleeIdx].function)
         if (seldom) { notWorth = true }
+        const knownBonus = calleeHint == InlineHint.Never || calleeHint == InlineHint.Always || sameScc ? 0i64
+          : knownCalls(index, candidates.asSlice(), &candidates.asSlice()[callerIdx].function, instId, &candidates.asSlice()[calleeIdx].function)
         var evalRes = evaluateModuleCallSite(
           candidates.asSlice(),
           sccSnapshots.asSlice(),
@@ -5741,7 +5806,8 @@ fn inlineGroup(
           localState && !calleeInCycle && depth < 2 && inlinedHere < 6,
           isCyclic,
           initialSize,
-          notWorth
+          notWorth,
+          knownBonus
         )
         if (isRare && calleeHint != InlineHint.Always && evalRes.reason == DeclineReason.Inlined
           && try onlySavesCall(a, &candidates.asSlice()[callerIdx].function, &candidates.asSlice()[calleeIdx].function, loopBlocks.asSlice(), loopValues.asSlice(), instId)) {
@@ -5812,7 +5878,7 @@ fn inlineGroup(
           guard = try inlineFieldGuard(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins)
         }
         var exitTests = false
-        if (evalRes.reason == DeclineReason.Inlined && budget.exitTests && budget.largeCaller != 0 && depth == 0 && !sameScc
+        if (evalRes.reason == DeclineReason.Inlined && budget.exitTests && depth == 0 && !sameScc
           && calleeHint != InlineHint.Always && !(candidates.asSlice()[calleeIdx].internal && callSiteCounts[calleeIdx] == 1)
           && try mostlyRare(a, &candidates.asSlice()[calleeIdx].function)) {
           exitTests = try inlineExitTests(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, budget.recordTrapOrigins, noExitTests.asMutSlice(), true)
@@ -5913,7 +5979,7 @@ fn inlineGroup(
               const rare = rareSites.asSlice()[callBlk]
               try rareSites.pushRepeated(rare, added)
             }
-            if (budget.largeCaller != 0 && makesCall(callee)) { mixed = true }
+            if (budget.exitTests && makesCall(callee)) { mixed = true }
             if (loopSizes.headers.len() + added == coldBlocks.len()) { try loopSizes.grew(callBlk, added, callee.heldCount()) }
             if (!uniform) { mixed = true }
           } else {
@@ -7975,8 +8041,11 @@ test "backend.ssa_inline of a function that makes room only the test for it is c
   const word = Kind.integer(64)
   const at = Kind.address(64)
   // 0: an array grows if the new size passes the limit. 1: the test says nothing about sizes. 2: the
-  // same as 0, called where the source expects not to come.
-  for (var variant: usize = 0; variant < 3; variant++) {
+  // same as 0, called where the source expects not to come. 3 to 5: these in Silk, whose functions still
+  // read twice what they test.
+  for (var all: usize = 0; all < 6; all++) {
+    const variant = all % 3
+    const isSilk = all >= 3
     var cands = Vec<InlineCandidate>.new(a)
     var g = testing.expectOk(SsaFunction.make(a, "reserve", 64))
     g.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
@@ -7986,7 +8055,8 @@ test "backend.ssa_inline of a function that makes room only the test for it is c
     g.startBlock(0)
     const size = testing.expectOk(g.load(word, array, 0, 8))
     const need = testing.expectOk(g.binary(Binary.Add, size, more))
-    const limit = testing.expectOk(g.load(word, array, 8, 8))
+    var limit = testing.expectOk(g.load(word, array, 8, 8))
+    for (var i: usize = 0; isSilk && i < 9; i++) { limit = testing.expectOk(g.load(word, array, 8, 8)) }
     const full = testing.expectOk(g.compare(variant == 1 ? Predicate.Ne : Predicate.Ugt, need, limit))
     _ = testing.expectOk(g.branchIf(full, 1, 2))
     g.startBlock(1)
@@ -8021,7 +8091,7 @@ test "backend.ssa_inline of a function that makes room only the test for it is c
     testing.expectOk(cands.push({
       .function = f, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
     }))
-    _ = testing.expectOk(inlineModule(a, &mut cands, InlineBudget.directSpeedC()))
+    _ = testing.expectOk(inlineModule(a, &mut cands, isSilk ? InlineBudget.directSpeed() : InlineBudget.directSpeedC()))
     const main = &cands.asSlice()[1].function
     testExpectValid(a, main)
     testing.expectTrue(testHasCallTo(main, "reserve") == (variant != 1))
@@ -8613,4 +8683,24 @@ test "backend.ssa_inline a call through a known address names its function if it
     }
     testing.expectEqual(through, variant == 0 || variant == 8 ? 0usize : 1usize)
   }
+}
+
+test "backend.ssa_inline sees through arithmetic on constants in an argument" {
+  const a = testing.testAlloc()
+  var f = testing.expectOk(SsaFunction.make(a, "all", 64))
+  const word = Kind.integer(32)
+  _ = testing.expectOk(f.newBlock())
+  f.startBlock(0)
+  const one = testing.expectOk(f.integer(32, 1))
+  const by = testing.expectOk(f.integer(32, 12))
+  const far = testing.expectOk(f.integer(32, 32))
+  const above = testing.expectOk(f.binary(Binary.Shl, one, by))
+  const mask = testing.expectOk(f.binary(Binary.Sub, above, one))
+  const none = testing.expectOk(f.binary(Binary.Shl, one, far))
+  const below = testing.expectOk(f.binary(Binary.Sub, one, by))
+  testing.expectEqual(evalConstArgBits(&f, mask, 4).low, 4095)
+  testing.expectEqual(evalConstArgBits(&f, below, 4).low, 0xFFFFFFF5)
+  testing.expectFalse(evalConstArgBits(&f, none, 4).ok)
+  testing.expectFalse(evalConstArgBits(&f, mask, 1).ok)
+  testing.expectTrue(f.kindOf(mask).equals(word))
 }

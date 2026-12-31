@@ -34,7 +34,9 @@
 //!    final scalar cleanup, guard unswitching, empty loop deletion, edges past tests that the way
 //!    there settles (`ssa_settled_tests`, x86-64), one test for several fields (`ssa_joint_tests`,
 //!    x86-64), store/load/copy packing,
-//!    instruction/offset sinking, and loop-aware block layout.
+//!    comparisons by a difference that is there (`ssa_differences`, x86-64), instruction/offset
+//!    sinking, a branch for each part of a long test (`ssa_split_tests`, x86-64),
+//!    and loop-aware block layout.
 //!
 //! Size levels (`OptLevel.Os`/`Oz`) differ from speed levels in two ways: copies are expanded
 //! only up to 16 bytes, and loops are not unrolled, paired, or given preheaders and hoisting.
@@ -52,8 +54,12 @@ import backend.ssa_byte_pairs as ssa_byte_pairs
 import backend.ssa_byte_search as ssa_byte_search
 import backend.ssa_byte_tables as ssa_byte_tables
 import backend.ssa_quiet_bytes as ssa_quiet_bytes
+import backend.ssa_carried_lanes as ssa_carried_lanes
 import backend.ssa_carried_products as ssa_carried_products
+import backend.ssa_after_calls as ssa_after_calls
 import backend.ssa_cold_copies as ssa_cold_copies
+import backend.ssa_ready_order as ssa_ready_order
+import backend.ssa_repeated_addresses as ssa_repeated_addresses
 import backend.ssa_control_flow as ssa_control_flow
 import backend.ssa_data as ssa_data
 import backend.ssa_data { DataObject }
@@ -93,8 +99,10 @@ import backend.ssa_joint_tests
 import backend.ssa_late_choices as ssa_late_choices
 import backend.ssa_lanes as ssa_lanes
 import backend.ssa_loops as ssa_loops
+import backend.ssa_loop_vectors as ssa_loop_vectors
 import backend.ssa_map_loops as ssa_map_loops
 import backend.ssa_memory as ssa_memory
+import backend.ssa_differences
 import backend.ssa_edge_values
 import backend.ssa_early_copies as ssa_early_copies
 import backend.ssa_equal_bytes as ssa_equal_bytes
@@ -114,7 +122,9 @@ import backend.ssa_room_checks
 import backend.ssa_row_loops
 import backend.ssa_scalarize as ssa_scalarize
 import backend.ssa_settled_tests
+import backend.ssa_split_tests
 import backend.ssa_tallies as ssa_tallies
+import backend.ssa_tested_choices
 import backend.ssa_tested_loads as ssa_tested_loads
 import backend.ssa_threading as ssa_threading
 import backend.ssa_unroll as ssa_unroll
@@ -125,6 +135,8 @@ import backend.ssa_wide_vectors
 import backend.ssa_verification as ssa_verification
 import backend.ssa_arm_forms
 import backend.ssa_x86_forms
+import backend.ssa_gathers
+import backend.ssa_repeated_bytes
 import backend.x86_crc32 as x86_crc32
 import backend.x86_fnv1a as x86_fnv1a
 import backend.x86_routines as x86_routines
@@ -681,6 +693,55 @@ pub fn cleanInlineBody(function: &mut SsaFunction, mask: u32) -> Result<bool, Al
   return .Ok(true)
 }
 
+// Whether the function is short and has a loop that shifts, and loads or stores bytes, but calls nothing.
+fn movesBytes(f: &SsaFunction) -> bool {
+  if (f.heldCount() > 64 || f.blockCount() < 3 || f.blockCount() > 8 || f.symbolCount() != 0 || f.hasIndirectBranch()) { return false }
+  var bytes = false
+  var shifts = false
+  for (var i = 0usize; i < f.instructionCount(); i++) {
+    const inst = f.instructionRef(i)
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Binary { operation } => { if (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr) { shifts = true } },
+      Operation.Load { isVolatile, .. } => {
+        if (isVolatile) { return false }
+        if (inst.kind.equals(Kind.integer(8))) { bytes = true }
+      },
+      Operation.Store { isVolatile, .. } => {
+        if (isVolatile) { return false }
+        if (f.kindOf(f.operandsOf(i)[0]).equals(Kind.integer(8))) { bytes = true }
+      },
+      Operation.Call { .. } => { return false },
+      _ => {},
+    }
+  }
+  return bytes && shifts
+}
+
+/// Turns a short function that reads or writes a word one byte at a time in a loop into one that does it at once,
+/// before inlining copies the loop: only so many loops of a function are unrolled. Other functions stay as they are.
+pub fn joinByteLoop(function: &mut SsaFunction, mask: u32) -> Result<bool, AllocError> {
+  if (!runs(mask, Pass.Unrolling) || !runs(mask, Pass.StorePacking) || !movesBytes(function)) { return .Ok(false) }
+  const a = function.allocator()
+  var graph = try SsaGraph.of(a, function)
+  if (!graph.hasBackEdge()) { return .Ok(false) }
+  var copy = try ssa_inline.cloneSsaFunction(a, function)
+  graph = try SsaGraph.of(a, &copy)
+  _ = try scalarRounds(&mut copy, &mut graph, mask, false, 1)
+  if (try ssa_unroll.unrollWithPhases(&mut copy, &graph, 1, false) == 0) { return .Ok(false) }
+  _ = try graph.follow(&copy)
+  _ = try scalarRounds(&mut copy, &mut graph, mask, false, 2)
+  if (graph.hasBackEdge()) { return .Ok(false) }
+  const stored = try ssa_memory.packPieces(&mut copy)
+  if (!(try ssa_memory.fuseWideLoads(&mut copy)) && !stored) { return .Ok(false) }
+  _ = try ssa_dead_code.eliminate(&mut copy, &graph)
+  _ = try ssa_verification.verify(a, &copy, "bytes moved at once")
+  // A graph of the function before must not pass for one of this.
+  copy.shape += function.shape + 1
+  *function = copy
+  return .Ok(true)
+}
+
 /// Lets the passes replace loops over bytes with calls to the routines of `x86_routines`, and does
 /// so for byte-at-a-time 64-bit FNV-1a (`x86_fnv1a.recognize`), before inlining copies the loops.
 /// Call it once on each hosted x86-64 Linux function; the unit has to define what its functions
@@ -757,7 +818,9 @@ pub fn preInlineCleanWithObjects<T>(
       }
     }
   }
-  return cleanInlineBody(function, mask)
+  _ = try cleanInlineBody(function, mask)
+  if (level.isSpeed()) { _ = try joinByteLoop(function, mask) }
+  return .Ok(true)
 }
 
 // Follow a chain with only one incoming edge up to the test of the
@@ -881,7 +944,7 @@ pub fn prepareWithTables(
   function: &mut SsaFunction,
   level: Level,
   skipped: &Skipped,
-  verify: bool,
+  wantsChecks: bool,
   packBytes: bool,
   globalRo: &[DataObject],
   localRo: &[DataObject],
@@ -896,6 +959,7 @@ pub fn prepareWithTables(
   const streams = !packBytes && (target.native() || (aggressive && target.streams()))
   const fastLittleEndian = target == SsaTarget.X86 || aggressive
   const a = function.allocator()
+  const verify = wantsChecks || ssa_verification.isAsked(a)
   var noTables = Vec<DataObject>.new(a)
   const hasTables = Type.isVariant(&tables, .Some)
   var readTables: &mut Vec<DataObject> = match tables {
@@ -971,6 +1035,12 @@ pub fn prepareWithTables(
     if (verify) { _ = try ssa_verification.verify(a, function, "lane accesses") }
     _ = try graph.follow(function)
     _ = try ssa_dead_code.eliminate(function, &graph)
+  }
+  // The length of a string literal is read from an object. It decides how copies and comparisons are done.
+  if (level.isSpeed() && target.native() && runs(mask, Pass.Numbering)) {
+    const isKnown = try ssa_data.foldReadonlyLoads(function, globalRo)
+    const isKnownHere = try ssa_data.foldReadonlyLoads(function, localRo)
+    if (verify && (isKnown || isKnownHere)) { _ = try ssa_verification.verify(a, function, "lengths of literals") }
   }
   // Phase 1: scalar simplification (max 2 rounds), maintaining an up-to-date `graph`.
   // Select narrow doubles only when the emitter can use a separate
@@ -1111,6 +1181,9 @@ pub fn prepareWithTables(
   const hasRows = (level == Level.O2 || level == Level.O3) && !packBytes && runs(mask, Pass.Idioms)
   // Rows of a few elements, before the loops over them are taken apart and bytes come from tables.
   if (hasRows && graph.hasBackEdge() && try rowsOnVectors(function, &mut graph, target, ssa_row_loops.Rows.First)) {
+    // This leaves blocks that nothing reaches.
+    _ = try function.compact()
+    _ = try graph.follow(function)
     if (verify) { _ = try ssa_verification.verify(a, function, "short rows on vectors") }
     _ = try scalarRounds(function, &mut graph, mask, verify, 1)
     dirty = true
@@ -1123,8 +1196,8 @@ pub fn prepareWithTables(
       dirty = true
     }
   }
+  var isUnrolled = false
   if (isSpeed) {
-    var isUnrolled = false
     if (graph.hasBackEdge() && runs(mask, Pass.Unrolling)) {
       var budget = ssa_unroll.loops()
       while (budget > 0 && graph.hasBackEdge()) {
@@ -1282,6 +1355,13 @@ pub fn prepareWithTables(
       }
     }
   }
+  if (isSpeed && target.native() && graph.hasBackEdge() && runs(mask, Pass.CounterScaling)
+    && try ssa_induction.joinShiftedCounters(function, &graph)) {
+    if (verify) { _ = try ssa_verification.verify(a, function, "counters a constant apart") }
+    _ = try ssa_promotion.pruneParameters(function, &graph)
+    _ = try valueRound(function, &mut graph, mask, verify)
+    dirty = true
+  }
   if (isSpeed && target.native() && graph.hasBackEdge() && runs(mask, Pass.Forwarding)) {
     var taken = Vec<bool>.new(a)
     for (var i = 0usize; i < 16; i++) {
@@ -1325,6 +1405,9 @@ pub fn prepareWithTables(
       if (verify) { _ = try ssa_verification.verify(a, function, "scans backwards") }
       _ = try graph.follow(function)
       dirty = true
+    }
+    if (dirty && runs(mask, Pass.Hoisting) && try ssa_repeated_bytes.hoist(function, &mut graph)) {
+      if (verify) { _ = try ssa_verification.verify(a, function, "repeated bytes") }
     }
     var compared = Vec<usize>.new(a)
     for (var loops = 0usize; loops < 16; loops++) {
@@ -1478,6 +1561,11 @@ pub fn prepareWithTables(
       if (verify) { _ = try ssa_verification.verify(a, function, "rows on vectors") }
       dirty = true
     }
+    if (isSpeed && !packBytes && target == SsaTarget.X86 && graph.hasBackEdge() && runs(mask, Pass.Idioms)
+      && try ssa_loop_vectors.vectorize(function, &mut graph)) {
+      if (verify) { _ = try ssa_verification.verify(a, function, "loops left over on vectors") }
+      dirty = true
+    }
     if (aggressive && runs(mask, Pass.Idioms) && try ssa_unroll.widenBufferCopies(function, &graph)) {
       if (verify) { _ = try ssa_verification.verify(a, function, "buffer copy widening") }
       _ = try graph.follow(function)
@@ -1508,6 +1596,11 @@ pub fn prepareWithTables(
     // for LLVM and native x86 callers that import the body.
     const indirectResult = (target == SsaTarget.Generic || target.splitsLanes())
     && function.arguments.len() != 0 && function.argumentAbi(0).sret
+    // Copies of a loop's body read again what the one before read.
+    if (!indirectResult && isUnrolled && ssa_idioms.hasFloat64Pair(function)) {
+      _ = try valueRound(function, &mut graph, mask, verify)
+      dirty = true
+    }
     if (!indirectResult && try ssa_idioms.vectorizeFloat64Slp(function, &graph)) {
       if (verify) { _ = try ssa_verification.verify(a, function, "v2f64 SLP vectorization") }
       if (runs(mask, Pass.DeadCode)) {
@@ -1516,6 +1609,12 @@ pub fn prepareWithTables(
       }
       dirty = true
     }
+  }
+  if (isSpeed && target.native() && graph.hasBackEdge() && runs(mask, Pass.Idioms) && function.mayHold(holdsVector)
+    && try ssa_carried_lanes.join(function, &graph)) {
+    if (verify) { _ = try ssa_verification.verify(a, function, "lanes carried together") }
+    _ = try ssa_promotion.pruneParameters(function, &graph)
+    dirty = true
   }
   if (packBytes && runs(mask, Pass.PackedBytes) && try ssa_packed_bytes.lower(function, &graph)) {
     if (verify) { _ = try ssa_verification.verify(a, function, "packed byte masks") }
@@ -1593,9 +1692,9 @@ pub fn prepareWithTables(
   if (isSpeed && graph.hasBackEdge() && runs(mask, Pass.Hoisting)) {
     var unswitched: usize = 0
     while (unswitched < 6 && graph.hasBackEdge() && try ssa_loops.unswitchEmptyGuards(function, &graph)) {
-      if (verify) { _ = try ssa_verification.verify(a, function, "loop guard unswitching") }
       _ = try ssa_loops.deleteEmptyLoops(function)
       _ = try ssa_control_flow.simplify(function)
+      if (verify) { _ = try ssa_verification.verify(a, function, "loop guard unswitching") }
       _ = try graph.follow(function)
       unswitched = unswitched + 1
     }
@@ -1618,6 +1717,10 @@ pub fn prepareWithTables(
   if (runs(mask, Pass.StorePacking) && try ssa_memory.packStores(function)) {
     _ = try ssa_dead_code.eliminate(function, &graph)
     if (verify) { _ = try ssa_verification.verify(a, function, "packed constant stores") }
+  }
+  if (runs(mask, Pass.StorePacking) && try ssa_memory.packPieces(function)) {
+    _ = try ssa_dead_code.eliminate(function, &graph)
+    if (verify) { _ = try ssa_verification.verify(a, function, "values stored in one piece") }
   }
   if (vectorSlots && isSpeed && try ssa_vector_slots.transposeWords(function)) {
     if (verify) { _ = try ssa_verification.verify(a, function, "transposed words") }
@@ -1690,6 +1793,11 @@ pub fn prepareWithTables(
       settledTests++
     }
     reshaped = settledTests != 0
+  }
+  if (isSpeed && target.native() && runs(mask, Pass.Threading) && try ssa_tested_choices.unfold(function, &graph)) {
+    if (verify) { _ = try ssa_verification.verify(a, function, "tested choices") }
+    _ = try graph.follow(function)
+    reshaped = true
   }
   if (isSpeed && target == SsaTarget.X86 && runs(mask, Pass.Forwarding)) {
     if (try ssa_dead_stores.remove(function, &graph)) {
@@ -1769,6 +1877,14 @@ pub fn prepareWithTables(
     _ = try graph.follow(function)
     _ = try ssa_dead_code.eliminate(function, &graph)
   }
+  if (isSpeed && target == SsaTarget.X86 && runs(mask, Pass.Idioms) && function.mayHold(holdsVector)) {
+    const gathers = try ssa_gathers.gather(function)
+    const scatters = try ssa_gathers.scatter(function)
+    if (gathers || scatters) {
+      if (verify) { _ = try ssa_verification.verify(a, function, "gathered and scattered lanes") }
+      _ = try ssa_dead_code.eliminate(function, &graph)
+    }
+  }
   if (hasTables && level.isOptimized() && target.native() && runs(mask, Pass.Idioms) && function.mayHold(holdsVector)
     && try ssa_data.loadLaneConstants(function, readTables)) {
     if (verify) { _ = try ssa_verification.verify(a, function, "constants of vectors") }
@@ -1816,6 +1932,9 @@ pub fn prepareWithTables(
   if (target == SsaTarget.X86 && runs(mask, Pass.Idioms) && try ssa_x86_forms.choose(function)) {
     if (verify) { _ = try ssa_verification.verify(a, function, "x86-64 forms") }
     _ = try ssa_dead_code.eliminate(function, &graph)
+  }
+  if (isSpeed && target == SsaTarget.X86 && runs(mask, Pass.ControlFlow) && try ssa_differences.reuse(function, &graph)) {
+    if (verify) { _ = try ssa_verification.verify(a, function, "differences compared") }
   }
   if (runs(mask, Pass.ControlFlow) && try ssa_control_flow.sink(function, &graph)) {
     if (verify) { _ = try ssa_verification.verify(a, function, "instruction sinking") }
@@ -1872,6 +1991,18 @@ pub fn prepareWithTables(
     _ = try ssa_dead_code.eliminate(function, &graph)
     if (verify) { _ = try ssa_verification.verify(a, function, "joined zero stores") }
   }
+  if (isSpeed && target == SsaTarget.X86 && graph.hasBackEdge() && runs(mask, Pass.IndexSharing)
+    && try ssa_repeated_addresses.repeat(function, &graph)) {
+    _ = try ssa_dead_code.eliminate(function, &graph)
+    if (verify) { _ = try ssa_verification.verify(a, function, "repeated addresses") }
+  }
+  if (isSpeed && target.native() && runs(mask, Pass.ControlFlow) && try ssa_after_calls.postpone(function, &graph)) {
+    if (verify) { _ = try ssa_verification.verify(a, function, "work after calls") }
+  }
+  if (isSpeed && target.native() && graph.hasBackEdge() && runs(mask, Pass.ControlFlow) && try ssa_ready_order.order(function, &graph)) {
+    _ = try ssa_dead_code.eliminate(function, &graph)
+    if (verify) { _ = try ssa_verification.verify(a, function, "what is ready last joins last") }
+  }
   if (isSpeed && target == SsaTarget.X86 && graph.hasBackEdge() && runs(mask, Pass.ControlFlow)
     && try ssa_late_choices.branch(function, &graph)) {
     if (verify) { _ = try ssa_verification.verify(a, function, "late choices") }
@@ -1880,6 +2011,15 @@ pub fn prepareWithTables(
   if (isSpeed && target == SsaTarget.X86 && graph.hasBackEdge() && runs(mask, Pass.Hoisting) && function.mayHold(holdsVector)
     && try ssa_wide_constants.hold(function, &graph)) {
     if (verify) { _ = try ssa_verification.verify(a, function, "wide constants held") }
+    _ = try graph.follow(function)
+  }
+  if (isSpeed && target == SsaTarget.X86 && runs(mask, Pass.ControlFlow) && try ssa_control_flow.fuseSwitches(function)) {
+    _ = try function.compact()
+    if (verify) { _ = try ssa_verification.verify(a, function, "late switches") }
+    _ = try graph.follow(function)
+  }
+  if (isSpeed && target == SsaTarget.X86 && runs(mask, Pass.ControlFlow) && try ssa_split_tests.split(function, &graph)) {
+    if (verify) { _ = try ssa_verification.verify(a, function, "split tests") }
     _ = try graph.follow(function)
   }
   if (isSpeed && runs(mask, Pass.ControlFlow) && try ssa_control_flow.layoutBlocks(function, &graph)) {

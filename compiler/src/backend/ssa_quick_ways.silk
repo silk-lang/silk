@@ -1,0 +1,956 @@
+//! Separates the ways through a function that make no call from the rest of it.
+//!
+//! What a function needs after a call has to be in registers that it saves for its caller, and a
+//! function that saves any does so for each call of its own. `push` on a list with room left, or an
+//! allocation from a list of free blocks, stores two numbers and returns: it needs none of them, only
+//! the way that makes room does. [`split`] makes two functions of such a one. The first has the ways
+//! without a call, and jumps to the second where another one starts, with the values that are needed
+//! there as arguments. The caller puts the second one's code right behind the first one's.
+//!
+//! LLVM's `ShrinkWrap.cpp` moves the code that saves registers to where they are needed, after its
+//! register allocator has split the ranges of what lives on both sides. Here the two sides are planned
+//! as functions of their own, so each has all registers to itself.
+import backend.ssa_function {
+  AbiValueClass,
+  Binary,
+  Block,
+  BlockExit,
+  Cast,
+  Definition,
+  Instruction,
+  Kind,
+  Operation,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  expectNone as noHint,
+  expectFalse as usuallyFalse,
+  expectTrue as usuallyTrue,
+  none,
+}
+import backend.ssa_control_flow
+import backend.ssa_dead_code
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_inline
+import backend.ssa_promotion
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most blocks and instructions of the first function, the most places where the second one starts,
+// and the most arguments it takes.
+const BLOCKS: usize = 24
+const INSTRUCTIONS: usize = 64
+const ENTRIES: usize = 6
+const PLACES: usize = 6
+// The most values to follow.
+const VALUES: usize = 32
+// The most ways out of a switch.
+const CASES: usize = 4
+// The most values of a function to split: saving registers counts for little in a larger one.
+const LARGEST: usize = 800
+// How often to look for the values that shorter ways leave to pass on.
+const TRIES: usize = 4
+// The most instructions to calculate a value again instead of passing it on.
+const STEPS: usize = 3
+
+
+fn isPlain(kind: Kind) -> bool { return !kind.isVector() && (kind.isAddress() || (kind.isInteger() && kind.bits <= 64)) }
+
+// Whether `f` itself has the name `name`.
+fn isName(f: &SsaFunction, name: &[u8]) -> bool {
+  const own = f.name()
+  if (own.len != name.len) { return false }
+  for (var i = 0usize; i < own.len; i++) { if (own[i] != name[i]) { return false } }
+  return true
+}
+
+// Whether `inst` is a call of another function at the end of `block` whose result is returned: a jump.
+fn isJumpOut(f: &SsaFunction, block: &Block, inst: &Instruction) -> bool {
+  if (block.exit != BlockExit.Return || block.thirdValue != none()) { return false }
+  if let Operation.Call { symbol, returnsTwice, .. } = inst.operation {
+    if (returnsTwice || isName(f, f.symbolName(symbol))) { return false }
+    if (block.secondValue != none()) { return inst.resultCount() == 2 && block.value == inst.result && block.secondValue == inst.result + 1 }
+    return inst.resultCount() <= 1 && block.value == inst.result
+  }
+  return false
+}
+
+// Whether `b` needs neither a call, unless it is a jump, nor memory of the function's own.
+fn isQuiet(f: &SsaFunction, b: usize) -> bool {
+  const block = f.block(b)
+  // More cases may take a table of addresses.
+  const isFewCases = block.exit == BlockExit.Switch && block.edges.len() <= CASES
+  if (block.exit != BlockExit.Return && block.exit != BlockExit.Branch && block.exit != BlockExit.Jump && !isFewCases) { return false }
+  const params = block.parameters.asSlice()
+  for (var i = 0usize; i < params.len; i++) { if (!isPlain(f.kindOf(params[i]))) { return false } }
+  const ids = block.instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    if (!inst.kind.isUnit() && !isPlain(inst.kind)) { return false }
+    if (i + 1 == ids.len && isJumpOut(f, block, inst)) { return true }
+    match inst.operation {
+      Operation.Binary { .. } | Operation.Negate | Operation.Compare { .. } | Operation.Select | Operation.Load { .. } | Operation.Store { .. }
+      | Operation.Offset { .. } | Operation.Index { .. } | Operation.Overflow { .. } | Operation.Rotate { .. } | Operation.Count { .. } | Operation.Extreme { .. } => {},
+      Operation.Cast { operation } => {
+        if (operation != Cast.ZExt && operation != Cast.SExt && operation != Cast.Trunc && operation != Cast.IntToPtr && operation != Cast.PtrToInt) { return false }
+      },
+      _ => { return false },
+    }
+    const ops = f.operandsOfInst(inst)
+    for (var o = 0usize; o < ops.len; o++) { if (!isPlain(f.kindOf(ops[o]))) { return false } }
+  }
+  return true
+}
+
+fn sizeOf(f: &SsaFunction, b: usize) -> usize {
+  const ids = f.block(b).instructions.asSlice()
+  var count = 0usize
+  for (var i = 0usize; i < ids.len; i++) { if (!f.instructionRef(ids[i]).removed) { count++ } }
+  return count
+}
+
+// The block that makes `value`, NOTHING for an argument or a constant.
+fn homeOf(f: &SsaFunction, value: u64) -> usize {
+  const found = f.valueRef(value)
+  return match found.definition {
+    Definition.Argument | Definition.Const => NOTHING,
+    Definition.Parameter => found.owner,
+    _ => f.instructionRef(f.producerOf(value)).block,
+  }
+}
+
+// Marks in `seen` what can be reached from `from` without going into `not`.
+fn reach(f: &SsaFunction, from: usize, not: usize, seen: &mut Vec<bool>, list: &mut Vec<usize>) -> Result<bool, AllocError> {
+  if (from == not || *seen.at(from)) { return .Ok(false) }
+  list.clear()
+  seen.asMutSlice()[from] = true
+  try list.push(from)
+  for (var i = 0usize; i < list.len(); i++) {
+    const edges = f.block(*list.at(i)).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (to == not || *seen.at(to)) { continue }
+      seen.asMutSlice()[to] = true
+      try list.push(to)
+    }
+  }
+  return .Ok(true)
+}
+
+// Whether `b` reads `value`.
+fn readsValue(f: &SsaFunction, b: usize, value: u64) -> bool {
+  const block = f.block(b)
+  if (block.value == value || block.secondValue == value || block.thirdValue == value || block.fourthValue == value) { return true }
+  const ids = block.instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    if (f.instructionRef(ids[i]).removed) { continue }
+    const ops = f.operandsOf(ids[i])
+    for (var o = 0usize; o < ops.len; o++) { if (ops[o] == value) { return true } }
+  }
+  const edges = block.edges.asSlice()
+  for (var e = 0usize; e < edges.len; e++) {
+    const passed = edges[e].arguments.asSlice()
+    for (var p = 0usize; p < passed.len; p++) { if (passed[p] == value) { return true } }
+  }
+  return false
+}
+
+fn has(list: &[u64], value: u64) -> bool {
+  for (var i = 0usize; i < list.len; i++) { if (list[i] == value) { return true } }
+  return false
+}
+
+// A value that the second function gets from the first where it starts at `entry`, and the argument for
+// it. With `again` the second one also makes the value itself on other ways, so `entry` takes it as a
+// parameter.
+struct Passed { value: u64, entry: usize, again: bool, place: usize }
+
+owned struct Plan {
+  // Values that the second function calculates again from its arguments, in order.
+  made: Vec<u64>,
+  // What is passed on for some of `made` to be calculated from.
+  bases: Vec<u64>,
+  // Which blocks the first function has.
+  quick: Vec<bool>,
+  entries: [6]usize,
+  count: usize,
+  passed: Vec<Passed>,
+  // The arguments of the second function, and which entries need each, one bit per entry.
+  kinds: [6]Kind,
+  used: [6]u32,
+  places: usize,
+}
+
+fn isUnusual(f: &SsaFunction, b: usize, e: usize) -> bool {
+  const block = f.block(b)
+  return block.edges.len() == 2 && block.expected != noHint && (block.expected == usuallyTrue) != (e == 0)
+}
+
+// How many blocks the shortest quick way through each block has, from the first one to a return. 0 for
+// a block on none. Ways go forwards, and not where the source says that it is unusual.
+fn findLengths(f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<u8>, AllocError> {
+  const a = f.allocator()
+  var lengths = Vec<u8>.new(a)
+  if (!isQuiet(f, 0) || graph.predecessorsOf(0).len != 0) { return .Ok(lengths) }
+  // First what leads there, one block more each, then with what follows.
+  var behind = try Vec<u8>.zeroed(a, f.blockCount())
+  const from = behind.asMutSlice()
+  from[0] = 1
+  const order = graph.reversePostorder()
+  var last = 0usize
+  for (var o = 0usize; o < order.len; o++) {
+    const b = order[o]
+    if (from[b] == 0 || @cast<usize>(from[b]) >= BLOCKS) { continue }
+    if (b != 0 && !isQuiet(f, b)) {
+      from[b] = 0
+      continue
+    }
+    last = o + 1
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (graph.orderOf(to) <= o || isUnusual(f, b, e)) { continue }
+      if (from[to] == 0 || from[to] > from[b] + 1) { from[to] = from[b] + 1 }
+    }
+  }
+  lengths = try Vec<u8>.zeroed(a, f.blockCount())
+  const whole = lengths.asMutSlice()
+  for (var o = last; o > 0; o--) {
+    const b = order[o - 1]
+    if (from[b] == 0) { continue }
+    var rest: u8 = f.block(b).exit == BlockExit.Return ? 1 : 0
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (graph.orderOf(to) < o || isUnusual(f, b, e) || whole[to] == 0) { continue }
+      const more = whole[to] - from[to] + 2
+      if (rest == 0 || more < rest) { rest = more }
+    }
+    if (rest != 0) { whole[b] = from[b] + rest - 1 }
+  }
+  return .Ok(lengths)
+}
+
+// Takes the quick ways with up to `most` blocks into `plan`. False if they are too many or would come
+// back to themselves, or if there is no other way.
+fn takeWays(f: &SsaFunction, graph: &SsaGraph, lengths: &[u8], most: usize, plan: &mut Plan) -> Result<bool, AllocError> {
+  plan.quick.clear()
+  plan.made.clear()
+  plan.bases.clear()
+  plan.passed.clear()
+  plan.count = 0
+  plan.places = 0
+  plan.used = {}
+  var blocks = 0usize
+  var work = 0usize
+  for (var b = 0usize; b < lengths.len; b++) {
+    const isTaken = lengths[b] != 0 && @cast<usize>(lengths[b]) <= most
+    try plan.quick.push(isTaken)
+    if (!isTaken) { continue }
+    blocks++
+    work += sizeOf(f, b)
+  }
+  if (blocks > BLOCKS || work > INSTRUCTIONS) { return .Ok(false) }
+  for (var b = 0usize; b < lengths.len; b++) {
+    if (!*plan.quick.at(b)) { continue }
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (*plan.quick.at(to)) {
+        if (graph.orderOf(to) <= graph.orderOf(b)) { return .Ok(false) }
+        continue
+      }
+      var known = false
+      for (var k = 0usize; k < plan.count; k++) { if (plan.entries[k] == to) { known = true } }
+      if (known) { continue }
+      if (plan.count == ENTRIES) { return .Ok(false) }
+      plan.entries[plan.count] = to
+      plan.count++
+    }
+  }
+  return .Ok(plan.count != 0)
+}
+
+// How many instructions `value` takes to calculate from arguments and constants alone, or more than
+// `STEPS`. A few are less work than to keep it in a register until it is needed.
+fn stepsTo(f: &SsaFunction, value: u64) -> usize {
+  if (f.isConstant(value) || f.valueRef(value).definition == Definition.Argument) { return 0 }
+  const producer = f.producerOf(value)
+  if (producer == NOTHING) { return STEPS + 1 }
+  const isCheap = match f.instructionRef(producer).operation {
+    Operation.Cast { .. } | Operation.Offset { .. } | Operation.Index { .. } => true,
+    Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Sub || operation == Binary.And || operation == Binary.Shl
+      || operation == Binary.LShr,
+    _ => false,
+  }
+  if (!isCheap) { return STEPS + 1 }
+  const ops = f.operandsOf(producer)
+  var steps = 1usize
+  for (var o = 0usize; o < ops.len && steps <= STEPS; o++) { steps += stepsTo(f, ops[o]) }
+  return steps
+}
+
+// What `value` is only a distance from, or another width of.
+fn baseOf(f: &SsaFunction, value: u64) -> u64 {
+  var v = value
+  while (!f.isConstant(v)) {
+    const producer = f.producerOf(v)
+    if (producer == NOTHING) { return v }
+    match f.instructionRef(producer).operation {
+      Operation.Cast { .. } | Operation.Offset { .. } => {},
+      _ => { return v },
+    }
+    v = f.operandsOf(producer)[0]
+  }
+  return v
+}
+
+// Whether `value`, one that is calculated again, is made from the argument or base `from`.
+fn isFrom(f: &SsaFunction, bases: &[u64], value: u64, from: u64) -> bool {
+  if (value == from) { return true }
+  const producer = f.producerOf(value)
+  if (f.isConstant(value) || producer == NOTHING || has(bases, value)) { return false }
+  const ops = f.operandsOf(producer)
+  for (var o = 0usize; o < ops.len; o++) { if (isFrom(f, bases, ops[o], from)) { return true } }
+  return false
+}
+
+// Whether `b` reads `value` or something that is calculated again from it.
+fn needsValue(f: &SsaFunction, plan: &Plan, b: usize, value: u64) -> bool {
+  if (readsValue(f, b, value)) { return true }
+  const bases = plan.bases.asSlice()
+  if (f.valueRef(value).definition != Definition.Argument && !has(bases, value)) { return false }
+  const made = plan.made.asSlice()
+  for (var i = 0usize; i < made.len; i++) { if (isFrom(f, bases, made[i], value) && readsValue(f, b, made[i])) { return true } }
+  return false
+}
+
+// Finds what each entry of the second function needs. False if it is too much.
+fn findPassed(f: &SsaFunction, plan: &mut Plan) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const blocks = f.blockCount()
+  var list = Vec<usize>.new(a)
+  var later = Vec<bool>.new(a)
+  try later.pushRepeated(false, blocks)
+  for (var k = 0usize; k < plan.count; k++) { _ = try reach(f, plan.entries[k], NOTHING, &mut later, &mut list) }
+  var known = Vec<u64>.new(a)
+  // The values of the first function that the second one reads.
+  for (var b = 0usize; b < blocks; b++) {
+    if (!*later.at(b)) { continue }
+    const block = f.block(b)
+    var read = Vec<u64>.new(a)
+    try read.push(block.value)
+    try read.push(block.secondValue)
+    try read.push(block.thirdValue)
+    try read.push(block.fourthValue)
+    const ids = block.instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) { if (!f.instructionRef(ids[i]).removed) { try read.pushSlice(f.operandsOf(ids[i])) } }
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) { try read.pushSlice(edges[e].arguments.asSlice()) }
+    for (var r = 0usize; r < read.len(); r++) {
+      const value = *read.at(r)
+      if (value == none() || f.isConstant(value) || has(known.asSlice(), value) || has(plan.made.asSlice(), value)) { continue }
+      const home = homeOf(f, value)
+      if (home != NOTHING && !*plan.quick.at(home)) { continue }
+      const base = baseOf(f, value)
+      const isShort = stepsTo(f, value) <= STEPS || stepsTo(f, base) <= STEPS
+      if (home != NOTHING && !*later.at(home) && (isShort || base != value)) {
+        try plan.made.push(value)
+        if (!isShort) {
+          if (!has(plan.bases.asSlice(), base)) { try plan.bases.push(base) }
+          if (!has(known.asSlice(), base)) { try known.push(base) }
+          continue
+        }
+        const args = f.arguments.asSlice()
+        for (var n = 0usize; n < args.len; n++) {
+          if (isFrom(f, plan.bases.asSlice(), value, args[n]) && !has(known.asSlice(), args[n])) { try known.push(args[n]) }
+        }
+        continue
+      }
+      if (known.len() == VALUES) { return .Ok(false) }
+      try known.push(value)
+    }
+  }
+  for (var k = 0usize; k < plan.count; k++) {
+    const entry = plan.entries[k]
+    const params = f.block(entry).parameters.asSlice()
+    for (var p = 0usize; p < params.len; p++) { try plan.passed.push(Passed { .value = params[p], .entry = k, .again = false, .place = NOTHING }) }
+  }
+  for (var v = 0usize; v < known.len(); v++) {
+    const value = *known.at(v)
+    const home = homeOf(f, value)
+    const again = home != NOTHING && *later.at(home)
+    for (var k = 0usize; k < plan.count; k++) {
+      // Where the value is still the one that came with this start.
+      var seen = Vec<bool>.new(a)
+      try seen.pushRepeated(false, blocks)
+      _ = try reach(f, plan.entries[k], again ? home : NOTHING, &mut seen, &mut list)
+      var needed = false
+      for (var b = 0usize; b < blocks && !needed; b++) { needed = *seen.at(b) && needsValue(f, plan, b, value) }
+      if (needed) { try plan.passed.push(Passed { .value = value, .entry = k, .again = again, .place = NOTHING }) }
+    }
+  }
+  return .Ok(true)
+}
+
+// Gives what is passed its place among the arguments. What came as an argument stays where it is.
+fn place(f: &SsaFunction, plan: &mut Plan) -> bool {
+  const args = f.arguments.asSlice()
+  plan.places = args.len
+  for (var i = 0usize; i < args.len; i++) { plan.kinds[i] = f.kindOf(args[i]) }
+  const passed = plan.passed.asMutSlice()
+  for (var i = 0usize; i < passed.len; i++) {
+    for (var n = 0usize; n < args.len; n++) {
+      if (passed[i].value != args[n]) { continue }
+      passed[i].place = n
+      plan.used[n] = plan.used[n] | (1u32 << @cast<u32>(passed[i].entry))
+    }
+  }
+  for (var i = 0usize; i < passed.len; i++) {
+    if (passed[i].place != NOTHING) { continue }
+    const kind = f.kindOf(passed[i].value)
+    if (!isPlain(kind) || kind.bits < 8) { return false }
+    // A value has one place whichever way it comes.
+    var at = NOTHING
+    var mask = 0u32
+    for (var k = 0usize; k < passed.len; k++) { if (passed[k].value == passed[i].value) { mask = mask | (1u32 << @cast<u32>(passed[k].entry)) } }
+    for (var n = 0usize; n < plan.places && at == NOTHING; n++) {
+      if ((plan.used[n] & mask) == 0 && plan.kinds[n].equals(kind)) { at = n }
+    }
+    if (at == NOTHING) {
+      if (plan.places == PLACES) { return false }
+      at = plan.places
+      plan.kinds[at] = kind
+      plan.places++
+    }
+    plan.used[at] = plan.used[at] | mask
+    for (var k = 0usize; k < passed.len; k++) { if (passed[k].value == passed[i].value) { passed[k].place = at } }
+  }
+  // Which entry is meant is one more argument.
+  return plan.count == 1 || plan.places < PLACES
+}
+
+// Whether `b` of the first function is where it goes on with the second.
+fn endsInRest(quick: &SsaFunction, b: usize) -> bool {
+  const ids = quick.block(b).instructions.asSlice()
+  if (ids.len != 1 || quick.block(b).exit != BlockExit.Return) { return false }
+  if let Operation.Call { symbol, .. } = quick.instructionRef(ids[0]).operation { return isName(quick, quick.symbolName(symbol)) }
+  return false
+}
+
+/// Has the way that goes on with the rest laid out last in `quick`, so that it needs no jump.
+pub fn putRestLast(quick: &mut SsaFunction) {
+  for (var b = 0usize; b < quick.blockCount(); b++) {
+    if (quick.block(b).exit != BlockExit.Branch) { continue }
+    const first = endsInRest(quick, quick.block(b).edges.at(0).block)
+    if (first != endsInRest(quick, quick.block(b).edges.at(1).block)) { quick.setBranchExpectation(b, first ? usuallyFalse : usuallyTrue) }
+  }
+}
+
+// Whether one of the ways in `plan` does more than look at something: it writes, or calls another function
+// at its end.
+fn doesWork(f: &SsaFunction, plan: &Plan) -> bool {
+  for (var b = 0usize; b < plan.quick.len(); b++) {
+    if (!*plan.quick.at(b)) { continue }
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      match f.instructionRef(ids[i]).operation {
+        Operation.Store { .. } | Operation.Call { .. } => { return true },
+        _ => {},
+      }
+    }
+  }
+  return false
+}
+
+// Ends the ways of `quick`, a copy of `f`, that are not in the plan.
+fn finishQuick(quick: &mut SsaFunction, f: &SsaFunction, plan: &Plan) -> Result<bool, AllocError> {
+  const a = quick.allocator()
+  var abis = Vec<ParameterAbi>.new(a)
+  var classes = Vec<AbiValueClass>.new(a)
+  const total = plan.places + (plan.count > 1 ? 1usize : 0usize)
+  for (var i = 0usize; i < total; i++) {
+    try abis.push(i < f.arguments.len() ? f.argumentAbi(i) : ParameterAbi.plain())
+    try classes.push(i < f.arguments.len() ? f.argumentValueClass(i) : AbiValueClass.Default)
+  }
+  const abi = try quick.addCallAbiWithClasses(f.callingConvention, f.resultExtension, AbiValueClass.Default, abis.asSlice(), classes.asSlice())
+  // All of them end in one place: a function has no frame if the only call it makes is a jump.
+  const end = try quick.newBlock()
+  var taken = Vec<u64>.new(a)
+  for (var n = 0usize; n < plan.places; n++) { try taken.push(try quick.addParameter(end, plan.kinds[n])) }
+  if (plan.count > 1) { try taken.push(try quick.addParameter(end, Kind.integer(32))) }
+  quick.startBlock(end)
+  const result = try quick.callWithAbi(f.name(), taken.asSlice(), f.result, f.secondResultKind, abi)
+  if (f.secondResultKind.isUnit()) { _ = try quick.ret(f.result.isUnit() ? none() : result) } else { _ = try quick.retPair(result, result + 1) }
+  for (var b = 0usize; b < plan.quick.len(); b++) {
+    if (!*plan.quick.at(b)) { continue }
+    for (var e = 0usize; e < f.block(b).edges.len(); e++) {
+      const edge = f.block(b).edges.at(e)
+      if (*plan.quick.at(edge.block)) { continue }
+      var k = 0usize
+      while (plan.entries[k] != edge.block) { k++ }
+      var given = Vec<u64>.new(a)
+      for (var n = 0usize; n < plan.places; n++) {
+        var value = none()
+        const passed = plan.passed.asSlice()
+        for (var i = 0usize; i < passed.len; i++) {
+          if (passed[i].place != n || passed[i].entry != k) { continue }
+          value = passed[i].value
+          const params = f.block(edge.block).parameters.asSlice()
+          for (var p = 0usize; p < params.len; p++) { if (params[p] == value) { value = edge.arguments.asSlice()[p] } }
+        }
+        // Nothing reads it there, so leave what is in the register.
+        if (value == none() && n < f.arguments.len()) { value = f.arguments.asSlice()[n] }
+        if (value == none()) { value = plan.kinds[n].isAddress() ? try quick.null() : try quick.constant(plan.kinds[n], 0) }
+        try given.push(value)
+      }
+      if (plan.count > 1) { try given.push(try quick.integer(32, @cast<i64>(k))) }
+      _ = try quick.setEdge(b, e, end, given.asSlice())
+      if (f.block(b).exit == BlockExit.Branch) { quick.setBranchExpectation(b, e == 0 ? usuallyFalse : usuallyTrue) }
+    }
+  }
+  _ = try ssa_control_flow.simplify(quick)
+  quick.forgetSlots()
+  // What only `rest` needs is put into place behind the branch, not ahead of it.
+  const blocks = quick.blockCount()
+  for (var b = 0usize; b < blocks; b++) {
+    if (quick.block(b).edges.len() < 2) { continue }
+    for (var e = 0usize; e < quick.block(b).edges.len(); e++) {
+      const to = quick.block(b).edges.at(e).block
+      if (!endsInRest(quick, to) || quick.block(b).edges.at(e).arguments.isEmpty()) { continue }
+      var passed = Vec<u64>.new(a)
+      try passed.pushSlice(quick.block(b).edges.at(e).arguments.asSlice())
+      const source = quick.block(b).place
+      const between = try quick.addJumpBlock(to, passed.asSlice(), source)
+      _ = try quick.setEdge(b, e, between, Vec<u64>.new(a).asSlice())
+    }
+  }
+  const graph = try SsaGraph.of(a, quick)
+  return ssa_dead_code.eliminate(quick, &graph)
+}
+
+// Replaces `value` by `by` in what `b` reads.
+fn replaceIn(f: &mut SsaFunction, b: usize, value: u64, by: u64) -> Result<bool, AllocError> {
+  const count = f.block(b).instructions.len()
+  for (var i = 0usize; i < count; i++) {
+    const id = f.block(b).instructions.asSlice()[i]
+    for (var o = 0usize; o < f.operandsOf(id).len; o++) { if (f.operandsOf(id)[o] == value) { f.setOperand(id, o, by) } }
+  }
+  for (var e = 0usize; e < f.block(b).edges.len(); e++) {
+    if (!has(f.block(b).edges.at(e).arguments.asSlice(), value)) { continue }
+    const to = f.block(b).edges.at(e).block
+    var passed = Vec<u64>.new(f.allocator())
+    for (var p = 0usize; p < f.block(b).edges.at(e).arguments.len(); p++) {
+      const old = *f.block(b).edges.at(e).arguments.at(p)
+      try passed.push(old == value ? by : old)
+    }
+    _ = try f.setEdge(b, e, to, passed.asSlice())
+  }
+  const first = f.block(b).value
+  const second = f.block(b).secondValue
+  if (second == value) { f.setExitValues(b, first == value ? by : first, by) } else if (first == value) { f.setExitValue(b, by) }
+  return .Ok(true)
+}
+
+// Gives `value`, which `rest` makes itself on some ways and gets as `argument` on others, a place in
+// memory that is written on all of them, for `promote` to put together.
+fn keepInSlot(rest: &mut SsaFunction, f: &SsaFunction, value: u64, argument: u64) -> Result<bool, AllocError> {
+  const nothing = Vec<u64>.new(rest.allocator())
+  const kind = f.kindOf(value)
+  const home = homeOf(f, value)
+  const size = @cast<u64>(kind.storeSize())
+  const slot = try rest.declareSlot(size, size)
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (b == 0 || b == home || !readsValue(f, b, value)) { continue }
+    const source = f.block(b).place
+    const address = try rest.insertInstruction(b, 0, Operation.SlotAddress { .slot = slot }, Kind.address(64), nothing.asSlice(), source)
+    var from: [1]u64 = { address }
+    const now = try rest.insertInstruction(b, 1, Operation.Load { .offset = 0, .alignment = @cast<usize>(size), .isVolatile = false }, kind, from[..], source)
+    _ = try replaceIn(rest, b, value, now)
+  }
+  const maker = f.producerOf(value)
+  for (var turn = 0usize; turn < 2; turn++) {
+    const b = turn == 0 ? 0usize : home
+    var at = turn == 0 ? rest.block(0).instructions.len() : 0usize
+    if (turn == 1 && maker != NOTHING) {
+      while (*rest.block(b).instructions.at(at) != maker) { at++ }
+      at++
+    }
+    const source = f.block(b).place
+    const address = try rest.insertInstruction(b, at, Operation.SlotAddress { .slot = slot }, Kind.address(64), nothing.asSlice(), source)
+    var both: [2]u64 = { turn == 0 ? argument : value, address }
+    _ = try rest.insertInstruction(b, at + 1, Operation.Store { .offset = 0, .alignment = @cast<usize>(size), .isVolatile = false }, Kind.unit(), both[..], source)
+  }
+  return .Ok(true)
+}
+
+// Calculates `value` at the end of the first block, whose own instructions are gone. The bases are
+// replaced by the arguments for them afterwards.
+fn makeAgain(rest: &mut SsaFunction, f: &SsaFunction, bases: &[u64], value: u64) -> Result<u64, AllocError> {
+  const maker = f.producerOf(value)
+  if (f.isConstant(value) || maker == NOTHING || has(bases, value)) { return .Ok(value) }
+  const inst = f.instructionRef(maker)
+  var ops = Vec<u64>.new(rest.allocator())
+  for (var o = 0usize; o < f.operandsOf(maker).len; o++) { try ops.push(try makeAgain(rest, f, bases, f.operandsOf(maker)[o])) }
+  const end = rest.block(0).instructions.len()
+  return rest.insertInstruction(0, end, inst.operation, inst.kind, ops.asSlice(), inst.place)
+}
+
+// Makes `rest`, a copy of `f`, start at the entries of the plan.
+fn finishRest(rest: &mut SsaFunction, f: &SsaFunction, plan: &Plan) -> Result<bool, AllocError> {
+  const a = rest.allocator()
+  var given = Vec<u64>.new(a)
+  try given.pushSlice(rest.arguments.asSlice())
+  for (var n = given.len(); n < plan.places; n++) { try given.push(try rest.argument(plan.kinds[n])) }
+  const which = plan.count > 1 ? try rest.argument(Kind.integer(32)) : none()
+  // What an argument is known to be only holds for what the caller passed.
+  const passed = plan.passed.asSlice()
+  for (var i = 0usize; i < passed.len; i++) {
+    const n = passed[i].place
+    if (n < f.arguments.len() && f.arguments.asSlice()[n] != passed[i].value) { rest.forgetArgument(n) }
+  }
+  var starts = Vec<Vec<u64>>.new(a)
+  for (var k = 0usize; k < plan.count; k++) { try starts.push(Vec<u64>.new(a)) }
+  // The parameters that the entries have already come first among what is passed.
+  for (var i = 0usize; i < passed.len; i++) {
+    const value = passed[i].value
+    const entry = plan.entries[passed[i].entry]
+    const argument = *given.at(passed[i].place)
+    if (has(f.block(entry).parameters.asSlice(), value)) {
+      try starts.asMutSlice()[passed[i].entry].push(argument)
+      continue
+    }
+  }
+  for (var i = 0usize; i < rest.block(0).instructions.len(); i++) {
+    const id = *rest.block(0).instructions.at(i)
+    rest.remove(id)
+  }
+  rest.sweep()
+  const made = plan.made.asSlice()
+  for (var i = 0usize; i < made.len; i++) {
+    const again = try makeAgain(rest, f, plan.bases.asSlice(), made[i])
+    _ = try rest.replaceAllUses(made[i], again)
+  }
+  var slots = 0usize
+  for (var i = 0usize; i < passed.len; i++) {
+    if (!passed[i].again) { continue }
+    var isFirst = true
+    for (var k = 0usize; k < i; k++) { if (passed[k].value == passed[i].value) { isFirst = false } }
+    if (!isFirst) { continue }
+    const argument = *given.at(passed[i].place)
+    _ = try keepInSlot(rest, f, passed[i].value, argument)
+    slots++
+  }
+  for (var i = 0usize; i < passed.len; i++) {
+    const value = passed[i].value
+    const entry = plan.entries[passed[i].entry]
+    const argument = *given.at(passed[i].place)
+    if (passed[i].again || value == argument || has(f.block(entry).parameters.asSlice(), value)) { continue }
+    _ = try rest.replaceAllUses(value, argument)
+  }
+  // Compares with the number of each start but the last in turn.
+  var other = plan.entries[plan.count - 1]
+  var otherStart = Vec<u64>.new(a)
+  try otherStart.pushSlice(starts.at(plan.count - 1).asSlice())
+  if (plan.count == 1) { _ = try rest.setJump(0, other, otherStart.asSlice()) }
+  const source = f.block(0).place
+  for (var k = plan.count - 1; k > 0; k--) {
+    const own = plan.entries[k - 1]
+    const b = k == 1 ? 0usize : try rest.addJumpBlock(own, starts.at(k - 1).asSlice(), source)
+    const number = try rest.integer(32, @cast<i64>(k - 1))
+    var sides: [2]u64 = { which, number }
+    const end = rest.block(b).instructions.len()
+    const isOwn = try rest.insertInstruction(b, end, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), sides[..], source)
+    _ = try rest.setBranch(b, isOwn, own, starts.at(k - 1).asSlice(), other, otherStart.asSlice())
+    other = b
+    otherStart.clear()
+  }
+  _ = try ssa_control_flow.simplify(rest)
+  const graph = try SsaGraph.of(a, rest)
+  if (slots != 0) {
+    _ = try ssa_promotion.promote(rest, &graph, true)
+    _ = try ssa_promotion.pruneParameters(rest, &graph)
+  }
+  _ = try ssa_dead_code.eliminate(rest, &graph)
+  return .Ok(true)
+}
+
+/// The first part of a function, and how to make the other.
+pub owned struct Parts {
+  /// The ways without a call. Where it can't go on it returns what a call of its own name returns, which
+  /// stands for a jump to the rest.
+  pub quick: SsaFunction,
+  /// The number of blocks of the longest way in `quick`.
+  pub longest: usize,
+  plan: Plan,
+}
+
+/// The rest of `f`, the function that was split into `parts`.
+pub fn restOf(parts: &Parts, f: &SsaFunction) -> Result<SsaFunction, AllocError> {
+  var rest = try ssa_inline.copyWithNumbers(f.allocator(), f)
+  _ = try finishRest(&mut rest, f, &parts.plan)
+  return .Ok(rest)
+}
+
+/// Splits `f` if it has a way without a call that returns and others with one. The first part has only
+/// ways of at most `limit` blocks.
+pub fn split(a: AllocRef, f: &SsaFunction, limit: usize) -> Result<Option<Parts>, AllocError> {
+  const args = f.arguments.asSlice()
+  if (f.addressBits != 64 || f.strictFloat || f.variadic || !f.canRecord() || f.heldCount() > LARGEST || f.blockCount() < 3 || args.len > PLACES
+    || f.hasReturnsTwice() || f.hasIndirectBranch() || f.resultClass != AbiValueClass.Default
+    || (!f.result.isUnit() && !isPlain(f.result)) || (!f.secondResultKind.isUnit() && !isPlain(f.secondResultKind))
+    || !f.thirdResultKind.isUnit() || !f.block(0).parameters.isEmpty()) { return .Ok(.None) }
+  for (var i = 0usize; i < args.len; i++) {
+    const abi = f.argumentAbi(i)
+    if (!isPlain(f.kindOf(args[i])) || f.argumentValueClass(i) != AbiValueClass.Default || abi.byvalSize != 0 || abi.byvalAlignment != 0
+      || abi.sret || abi.groupRemaining != 0 || abi.stackAlignment != 0 || f.isReturnAddress(args[i])) { return .Ok(.None) }
+  }
+  const graph = try SsaGraph.of(a, f)
+  const word = Kind.integer(64)
+  var plan: Plan = {
+    .made = Vec<u64>.new(a), .bases = Vec<u64>.new(a), .quick = Vec<bool>.new(a), .entries = {}, .count = 0, .passed = Vec<Passed>.new(a), .kinds = { word, word, word, word, word, word },
+    .used = {}, .places = 0
+  }
+  const lengths = try findLengths(f, &graph)
+  var most = 0usize
+  for (var b = 0usize; b < lengths.len(); b++) { if (@cast<usize>(*lengths.at(b)) > most) { most = @cast<usize>(*lengths.at(b)) } }
+  const longest = most
+  if (most > limit) { most = limit }
+  // The longest ways that fit, with all shorter ones.
+  var tries = 0usize
+  var isFound = false
+  while (!isFound && most > 0 && tries < TRIES) {
+    if (try takeWays(f, &graph, lengths.asSlice(), most, &mut plan)) {
+      tries++
+      // Shorter ways than those there are may be what rarely happens.
+      if (most < longest && !doesWork(f, &plan)) { return .Ok(.None) }
+      isFound = try findPassed(f, &mut plan) && place(f, &mut plan)
+    }
+    if (!isFound) { most-- }
+  }
+  if (!isFound) { return .Ok(.None) }
+  var quick = try ssa_inline.copyWithNumbers(a, f)
+  _ = try finishQuick(&mut quick, f, &plan)
+  return .Ok(.Some(Parts { .quick = quick, .longest = most, .plan = plan }))
+}
+
+static if (Build.isTest) {
+  // `f` in two parts, both of them sound.
+  fn partsOf(f: &SsaFunction) -> Option<Parts> {
+    const a = testAlloc()
+    expectOk(verify.check(a, f))
+    const found = expectOk(split(a, f, ~0usize))
+    if let .Some(parts) = &found {
+      expectOk(verify.check(a, &parts.quick))
+      expectOk(verify.check(a, &expectOk(restOf(parts, f))))
+    }
+    return found
+  }
+
+  // How many calls of `name` there are in `f`.
+  fn callsOf(f: &SsaFunction, name: &[u8]) -> usize {
+    var count = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        if (f.instructionRef(ids[i]).removed) { continue }
+        if let Operation.Call { symbol, .. } = f.instructionRef(ids[i]).operation {
+          const called = f.symbolName(symbol)
+          var isEqual = called.len == name.len
+          for (var n = 0usize; isEqual && n < name.len; n++) { isEqual = called[n] == name[n] }
+          if (isEqual) { count++ }
+        }
+      }
+    }
+    return count
+  }
+}
+
+test "backend.ssa_quick_ways the way that finds room makes no call, and the other one goes on in the rest" {
+  const word = Kind.integer(64)
+  var f = expectOk(SsaFunction.make(testAlloc(), "push", 64))
+  f.setResult(word)
+  const list = expectOk(f.argument(Kind.address(64)))
+  const item = expectOk(f.argument(word))
+  for (var i = 0usize; i < 4; i++) { _ = expectOk(f.newBlock()) }
+  f.startBlock(0)
+  const count = expectOk(f.load(word, list, 0, 8))
+  const room = expectOk(f.load(word, list, 8, 8))
+  const isFull = expectOk(f.compare(Predicate.Eq, count, room))
+  _ = expectOk(f.branchIf(isFull, 1, 2))
+  f.startBlock(1)
+  var one: [2]u64 = { list, room }
+  _ = expectOk(f.call("grow", one[..], Kind.unit()))
+  _ = expectOk(f.jump(2))
+  f.startBlock(2)
+  const items = expectOk(f.load(Kind.address(64), list, 16, 8))
+  const place = expectOk(f.indexed(items, count))
+  _ = expectOk(f.store(item, place, 0, 8))
+  _ = expectOk(f.ret(count))
+  f.startBlock(3)
+  _ = expectOk(f.ret(count))
+  _ = expectOk(f.finish())
+  const found = partsOf(&f)
+  if let .Some(parts) = &found {
+    const rest = expectOk(restOf(parts, &f))
+    expectEqual(callsOf(&parts.quick, "grow"), 0usize)
+    expectEqual(callsOf(&parts.quick, "push"), 1usize)
+    expectEqual(callsOf(&rest, "grow"), 1usize)
+    // The list, the item, the number of items and the room there is.
+    expectEqual(rest.arguments.len(), 4usize)
+  } else { expectTrue(false) }
+}
+
+test "backend.ssa_quick_ways several places to go on share what is passed, and addresses are calculated again" {
+  const word = Kind.integer(64)
+  const address = Kind.address(64)
+  var f = expectOk(SsaFunction.make(testAlloc(), "free", 64))
+  const heap = expectOk(f.argument(address))
+  for (var i = 0usize; i < 7; i++) { _ = expectOk(f.newBlock()) }
+  const zero = expectOk(f.integer(64, 0))
+  f.startBlock(0)
+  const page = expectOk(f.load(address, heap, 0, 8))
+  const first = expectOk(f.offset(page, 8))
+  const second = expectOk(f.offset(page, 16))
+  const owner = expectOk(f.load(word, page, 0, 8))
+  const isForeign = expectOk(f.compare(Predicate.Ne, owner, zero))
+  _ = expectOk(f.branchIf(isForeign, 1, 2))
+  f.startBlock(1)
+  var ones: [1]u64 = { first }
+  _ = expectOk(f.call("foreign", ones[..], Kind.unit()))
+  _ = expectOk(f.call("foreign", ones[..], Kind.unit()))
+  _ = expectOk(f.ret(none()))
+  f.startBlock(2)
+  const used = expectOk(f.load(word, first, 0, 8))
+  _ = expectOk(f.store(used, second, 0, 8))
+  const isLast = expectOk(f.compare(Predicate.Eq, used, zero))
+  _ = expectOk(f.branchIf(isLast, 3, 4))
+  f.startBlock(3)
+  var twos: [2]u64 = { first, second }
+  _ = expectOk(f.call("release", twos[..], Kind.unit()))
+  _ = expectOk(f.call("release", twos[..], Kind.unit()))
+  _ = expectOk(f.ret(none()))
+  f.startBlock(4)
+  const isOdd = expectOk(f.compare(Predicate.Ugt, used, owner))
+  _ = expectOk(f.branchIf(isOdd, 5, 6))
+  f.startBlock(5)
+  var threes: [1]u64 = { second }
+  _ = expectOk(f.call("odd", threes[..], Kind.unit()))
+  _ = expectOk(f.call("odd", threes[..], Kind.unit()))
+  _ = expectOk(f.ret(none()))
+  f.startBlock(6)
+  _ = expectOk(f.ret(none()))
+  _ = expectOk(f.finish())
+  const found = partsOf(&f)
+  if let .Some(parts) = &found {
+    const rest = expectOk(restOf(parts, &f))
+    expectEqual(callsOf(&parts.quick, "free"), 1usize)
+    // The page, in place of the heap, and which of the three it is.
+    expectEqual(rest.arguments.len(), 2usize)
+    expectEqual(callsOf(&rest, "foreign"), 2usize)
+    expectEqual(callsOf(&rest, "release"), 2usize)
+    expectEqual(callsOf(&rest, "odd"), 2usize)
+  } else { expectTrue(false) }
+}
+
+test "backend.ssa_quick_ways a way through a switch and out by another function's call is quick" {
+  const word = Kind.integer(64)
+  var f = expectOk(SsaFunction.make(testAlloc(), "own", 64))
+  f.setResult(word)
+  const p = expectOk(f.argument(Kind.address(64)))
+  const x = expectOk(f.argument(word))
+  for (var i = 0usize; i < 3; i++) { _ = expectOk(f.newBlock()) }
+  f.startBlock(0)
+  const zero = expectOk(f.integer(64, 0))
+  const isEmpty = expectOk(f.compare(Predicate.Eq, x, zero))
+  _ = expectOk(f.branchIf(isEmpty, 1, 2))
+  f.startBlock(1)
+  var both: [2]u64 = { p, x }
+  const made = expectOk(f.call("slow", both[..], word))
+  const again = expectOk(f.call("slow", both[..], word))
+  const sum = expectOk(f.binary(Binary.Add, made, again))
+  _ = expectOk(f.ret(sum))
+  f.startBlock(2)
+  _ = expectOk(f.store(x, p, 0, 8))
+  const last = expectOk(f.call("other", both[..], word))
+  _ = expectOk(f.ret(last))
+  _ = expectOk(f.finish())
+  const found = partsOf(&f)
+  if let .Some(parts) = &found {
+    const rest = expectOk(restOf(parts, &f))
+    expectEqual(callsOf(&parts.quick, "other"), 1usize)
+    expectEqual(callsOf(&parts.quick, "slow"), 0usize)
+    expectEqual(callsOf(&rest, "slow"), 2usize)
+    expectEqual(callsOf(&rest, "other"), 0usize)
+  } else { expectTrue(false) }
+}
+
+test "backend.ssa_quick_ways a value that both parts make is the right one on each way" {
+  const word = Kind.integer(64)
+  var f = expectOk(SsaFunction.make(testAlloc(), "again", 64))
+  f.setResult(word)
+  const p = expectOk(f.argument(Kind.address(64)))
+  for (var i = 0usize; i < 5; i++) { _ = expectOk(f.newBlock()) }
+  const zero = expectOk(f.integer(64, 0))
+  f.startBlock(0)
+  const kind = expectOk(f.load(word, p, 0, 8))
+  const isPlainOne = expectOk(f.compare(Predicate.Eq, kind, zero))
+  _ = expectOk(f.branchIf(isPlainOne, 2, 1))
+  f.startBlock(1)
+  var ones: [1]u64 = { p }
+  _ = expectOk(f.call("prepare", ones[..], Kind.unit()))
+  _ = expectOk(f.jump(2))
+  // Both ways load it here, one before and one after the first part has ended.
+  f.startBlock(2)
+  const size = expectOk(f.load(word, p, 8, 8))
+  const isLarge = expectOk(f.compare(Predicate.Ugt, size, kind))
+  _ = expectOk(f.branchIf(isLarge, 3, 4))
+  f.startBlock(3)
+  var twos: [2]u64 = { p, size }
+  _ = expectOk(f.call("large", twos[..], Kind.unit()))
+  _ = expectOk(f.ret(size))
+  f.startBlock(4)
+  _ = expectOk(f.store(size, p, 16, 8))
+  _ = expectOk(f.ret(size))
+  _ = expectOk(f.finish())
+  const found = partsOf(&f)
+  if let .Some(parts) = &found {
+    const rest = expectOk(restOf(parts, &f))
+    expectEqual(callsOf(&parts.quick, "again"), 1usize)
+    expectEqual(callsOf(&rest, "prepare"), 1usize)
+    expectEqual(callsOf(&rest, "large"), 1usize)
+  } else { expectTrue(false) }
+}
+
+test "backend.ssa_quick_ways nothing is split without a quick way or without a slow one" {
+  const word = Kind.integer(64)
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(testAlloc(), "whole", 64))
+    f.setResult(word)
+    const p = expectOk(f.argument(Kind.address(64)))
+    const x = expectOk(f.argument(word))
+    for (var i = 0usize; i < 3; i++) { _ = expectOk(f.newBlock()) }
+    f.startBlock(0)
+    var both: [2]u64 = { p, x }
+    const start = variant == 0 ? expectOk(f.call("first", both[..], word)) : expectOk(f.load(word, p, 0, 8))
+    const isMore = expectOk(f.compare(Predicate.Ugt, start, x))
+    _ = expectOk(f.branchIf(isMore, 1, 2))
+    f.startBlock(1)
+    // A call whose result is used is no jump.
+    const made = variant == 2 ? start : expectOk(f.call("one", both[..], word))
+    const sum = expectOk(f.binary(Binary.Add, made, x))
+    _ = expectOk(f.ret(sum))
+    f.startBlock(2)
+    const other = variant == 1 ? expectOk(f.call("two", both[..], word)) : start
+    const less = expectOk(f.binary(Binary.Sub, other, x))
+    _ = expectOk(f.ret(less))
+    _ = expectOk(f.finish())
+    expectNone(partsOf(&f))
+  }
+}

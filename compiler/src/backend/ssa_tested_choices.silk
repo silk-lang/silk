@@ -1,0 +1,371 @@
+//! Branches on the condition of a choice where the branch behind it would ask what was chosen.
+//!
+//! # When to use
+//! Run [`unfold`] in a speed build once blocks are no longer merged into choices, follow the graph
+//! after it, and simplify.
+//!
+//! # Details
+//! `n = isLong ? 3 : 0; if (n == 0) fail(); at += n` chooses a number and then tests it. Where the
+//! outcome of the test follows from the condition of the choice, the block that chooses branches on
+//! that condition, and each of its sides goes past the test with the constant that it has. There are no more
+//! branches than before. What reads the number has a constant and waits for nothing, where the choice made
+//! it wait for all that the condition was computed from. In the loop above `at` no longer depends on the text.
+//!
+//! LLVM does the same in `JumpThreadingPass::tryToUnfoldSelect` for one `select` that a `phi` passes to a
+//! comparison. A choice here may also be a flag made a number, choices of choices, and any of these
+//! converted, shifted or combined with constants. Each constant that comes out has to settle the test, and
+//! both outcomes have to occur: with one of them alone the choice stays shorter.
+import backend.ssa_folding { evaluate, signExtended }
+import backend.ssa_function { BlockExit, Cast, Kind, Operation, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_threading
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most operations and choices between a constant and the test, and the most jumps to replace.
+const DEPTH: usize = 8
+const MOST: usize = 32
+
+// Which outcomes a test has: the branch's first way, the other one, or some that is not known.
+const FIRST: u8 = 1
+const OTHER: u8 = 2
+const UNKNOWN: u8 = 4
+
+fn plain(kind: Kind) -> bool { return kind.isInteger() && !kind.isVector() && kind.bits >= 1 && kind.bits <= 64 }
+
+// Where a jump leads and what the constant for the tested parameter goes through before.
+struct Way {
+  // The block that jumps, and the one with the test.
+  from: usize,
+  through: usize,
+  tested: usize,
+  // The instructions between the choice and the jump, the last one first.
+  wraps: Vec<usize>,
+  uses: Vec<usize>,
+  // What made the choice, which nothing reads once it is replaced.
+  unread: Vec<usize>,
+}
+
+impl Way {
+  // `bits`, one of the constants chosen between, as the jump would pass it, or none().
+  fn passed(self: &Self, f: &mut SsaFunction, bits: u64) -> Result<u64, AllocError> {
+    var made = bits
+    for (var i = self.wraps.len(); i > 0; i--) {
+      const id = *self.wraps.at(i - 1)
+      const wide = f.instructionRef(id).kind.bits
+      match f.instructionRef(id).operation {
+        Operation.Cast { operation } => {
+          const from = f.kindOf(f.operandsOf(id)[0]).bits
+          made = masked(operation == Cast.SExt ? signExtended(made, from) : made, wide)
+        },
+        Operation.Binary { operation } => {
+          const result = evaluate(operation, made, f.constantOf(f.operandsOf(id)[1]).low, wide)
+          if (!result.valid) { return .Ok(none()) }
+          made = result.bits
+        },
+        _ => { return .Ok(none()) },
+      }
+    }
+    const parameter = f.block(self.through).parameters.asSlice()[self.tested]
+    const kind = f.kindOf(parameter)
+    return f.constant(kind, made)
+  }
+
+  // The outcomes of the test for the constants `bits` and `other`.
+  fn outcomes(self: &Self, f: &mut SsaFunction, bits: u64, other: u64) -> Result<u8, AllocError> {
+    var found: u8 = 0
+    for (var side = 0usize; side < (bits == other ? 1usize : 2usize); side++) {
+      const value = try self.passed(f, side == 0 ? bits : other)
+      if (value == none()) { return .Ok(UNKNOWN) }
+      const taken = try ssa_threading.edgeFor(f, self.through, self.tested, value)
+      found |= taken == 0 ? FIRST : taken == 1 ? OTHER : UNKNOWN
+    }
+    return .Ok(found)
+  }
+
+  // Whether the value is made in the jumping block and read once.
+  fn isOwn(self: &Self, f: &SsaFunction, value: u64) -> bool {
+    const by = f.producerOf(value)
+    return by != NOTHING && f.instructionRef(by).block == self.from && @cast<usize>(value) < self.uses.len()
+      && *self.uses.at(@cast<usize>(value)) == 1
+  }
+}
+
+// What stands behind a value that a jump passes.
+enum Source {
+  Fixed(u64),
+  // Another value converted by an instruction, or with a constant.
+  Wrapped(usize),
+  Choice { condition: u64, yes: u64, no: u64 },
+  // 1 or 0 by a flag, converted by an instruction or as it is.
+  Flag { condition: u64, wrap: usize },
+  Unknown,
+}
+
+fn sourceOf(way: &Way, f: &SsaFunction, value: u64) -> Source {
+  if (!plain(f.kindOf(value))) { return .Unknown }
+  if (f.isBits(value)) { return .Fixed(masked(f.constantOf(value).low, f.kindOf(value).bits)) }
+  if (way.isOwn(f, value)) {
+    const by = f.producerOf(value)
+    const operands = f.operandsOf(by)
+    match f.instructionRef(by).operation {
+      Operation.Select => {
+        if (f.kindOf(operands[0]).isVector()) { return .Unknown }
+        return .Choice { .condition = operands[0], .yes = operands[1], .no = operands[2] }
+      },
+      Operation.Cast { operation } => {
+        if (operation != Cast.Trunc && operation != Cast.ZExt && operation != Cast.SExt) { return .Unknown }
+        if (!plain(f.kindOf(operands[0]))) { return .Unknown }
+        if (f.kindOf(operands[0]).bits > 1) { return .Wrapped(by) }
+        const inner = f.producerOf(operands[0])
+        if (inner != NOTHING && way.isOwn(f, operands[0])) {
+          if let Operation.Select = f.instructionRef(inner).operation { return .Wrapped(by) }
+        }
+        return .Flag { .condition = operands[0], .wrap = by }
+      },
+      Operation.Binary { .. } => { if (f.isBits(operands[1]) && !f.mayTrap(by)) { return .Wrapped(by) } },
+      _ => {},
+    }
+  }
+  return f.kindOf(value).bits == 1 ? Source.Flag { .condition = value, .wrap = NOTHING } : Source.Unknown
+}
+
+// The outcomes of the test for whatever `value` may be.
+fn outcomesOf(way: &mut Way, f: &mut SsaFunction, value: u64, depth: usize) -> Result<u8, AllocError> {
+  if (depth == 0) { return .Ok(UNKNOWN) }
+  match sourceOf(way, f, value) {
+    Source.Fixed(bits) => { return way.outcomes(f, bits, bits) },
+    Source.Wrapped(by) => {
+      const inner = f.operandsOf(by)[0]
+      try way.wraps.push(by)
+      const found = try outcomesOf(way, f, inner, depth - 1)
+      _ = way.wraps.pop()
+      return .Ok(found)
+    },
+    Source.Choice { yes, no, .. } => {
+      const first = try outcomesOf(way, f, yes, depth - 1)
+      if ((first & UNKNOWN) != 0) { return .Ok(UNKNOWN) }
+      const second = try outcomesOf(way, f, no, depth - 1)
+      return .Ok(first | second)
+    },
+    Source.Flag { wrap, .. } => {
+      if (wrap != NOTHING) { try way.wraps.push(wrap) }
+      const found = try way.outcomes(f, 1, 0)
+      if (wrap != NOTHING) { _ = way.wraps.pop() }
+      return .Ok(found)
+    },
+    Source.Unknown => { return .Ok(UNKNOWN) },
+  }
+}
+
+// Computes `value` in `block`, which alone reads it now, instead of in the jumping block.
+fn sink(way: &Way, f: &mut SsaFunction, value: u64, block: usize, depth: usize) -> Result<bool, AllocError> {
+  if (depth == 0 || !way.isOwn(f, value)) { return .Ok(false) }
+  const by = f.producerOf(value)
+  const isCheap = match f.instructionRef(by).operation {
+    Operation.Compare { .. } | Operation.Cast { .. } | Operation.Select => true,
+    Operation.Binary { .. } => !f.mayTrap(by),
+    _ => false,
+  }
+  if (!isCheap || f.instructionRef(by).resultCount() != 1 || f.isStrictFloatOp(by)) { return .Ok(false) }
+  _ = try f.moveInstruction(by, block, 0)
+  for (var o = 0usize; o < f.operandsOf(by).len; o++) {
+    const read = f.operandsOf(by)[o]
+    _ = try sink(way, f, read, block, depth - 1)
+  }
+  return .Ok(true)
+}
+
+// Ends `block` for what is behind `value`: with the jump for a constant, or a branch to a block for each
+// side of a choice. `passed` is what the jump passes otherwise.
+fn branch(way: &mut Way, f: &mut SsaFunction, block: usize, value: u64, passed: &[u64]) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const source = sourceOf(way, f, value)
+  if let Source.Fixed(bits) = source {
+    const constant = try way.passed(f, bits)
+    var arguments = Vec<u64>.new(a)
+    try arguments.pushSlice(passed)
+    arguments.asMutSlice()[way.tested] = constant
+    _ = try f.setJump(block, way.through, arguments.asSlice())
+    return .Ok(true)
+  }
+  if let Source.Wrapped(by) = source {
+    const inner = f.operandsOf(by)[0]
+    try way.unread.push(by)
+    try way.wraps.push(by)
+    _ = try branch(way, f, block, inner, passed)
+    _ = way.wraps.pop()
+    return .Ok(true)
+  }
+  var condition: u64 = none()
+  var sides: [2]u64 = { none(), none() }
+  var wrap = NOTHING
+  if let Source.Choice { condition: by, yes, no } = source {
+    condition = by
+    sides[0] = yes
+    sides[1] = no
+    try way.unread.push(f.producerOf(value))
+  } else if let Source.Flag { condition: by, wrap: converts } = source {
+    condition = by
+    wrap = converts
+    const flag = Kind.flag()
+    sides[0] = try f.constant(flag, 1)
+    sides[1] = try f.constant(flag, 0)
+  }
+  if (condition == none()) { return .Ok(false) }
+  if (block != way.from) { _ = try sink(way, f, condition, block, 4) }
+  const place = f.block(way.from).place
+  var ends: [2]usize = { 0, 0 }
+  if (wrap != NOTHING) {
+    try way.unread.push(wrap)
+    try way.wraps.push(wrap)
+  }
+  for (var side = 0usize; side < 2; side++) {
+    // What other choices by the same condition give here.
+    var arguments = Vec<u64>.new(a)
+    try arguments.pushSlice(passed)
+    for (var i = 0usize; i < arguments.len(); i++) {
+      const by = f.producerOf(*arguments.at(i))
+      if (i == way.tested || by == NOTHING) { continue }
+      if let Operation.Select = f.instructionRef(by).operation {
+        const operands = f.operandsOf(by)
+        const known = operands[side + 1]
+        if (operands[0] == condition) { arguments.asMutSlice()[i] = known }
+      }
+    }
+    const next = try f.addJumpBlock(way.through, arguments.asSlice(), place)
+    ends[side] = next
+    _ = try branch(way, f, next, sides[side], arguments.asSlice())
+  }
+  if (wrap != NOTHING) { _ = way.wraps.pop() }
+  _ = try f.setBranch(block, condition, ends[0], Vec<u64>.new(a).asSlice(), ends[1], Vec<u64>.new(a).asSlice())
+  return .Ok(true)
+}
+
+// Whether `value` may be a choice, for a quick look.
+fn mayChoose(f: &SsaFunction, value: u64) -> bool {
+  if (!plain(f.kindOf(value))) { return false }
+  if (f.kindOf(value).bits == 1) { return !f.isBits(value) }
+  const by = f.producerOf(value)
+  if (by == NOTHING) { return false }
+  return match f.instructionRef(by).operation {
+    Operation.Select | Operation.Cast { .. } | Operation.Binary { .. } => true,
+    _ => false,
+  }
+}
+
+/// Replaces each jump of `function` that passes a choice to a block that only tests it by branches on
+/// what the choice depends on, past the test. Answers whether there was any.
+pub fn unfold(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = function.allocator()
+  const blocks = function.blockCount()
+  var way: Way = { .from = 0, .through = 0, .tested = 0, .wraps = Vec<usize>.new(a), .uses = Vec<usize>.new(a), .unread = Vec<usize>.new(a) }
+  var count = 0usize
+  for (var from = 0usize; from < blocks && count < MOST; from++) {
+    const block = function.block(from)
+    if (block.exit != BlockExit.Jump || block.edges.at(0).arguments.isEmpty() || !graph.reaches(from)) { continue }
+    const through = block.edges.at(0).block
+    if (through == from || function.block(through).exit != BlockExit.Branch) { continue }
+    const arguments = block.edges.at(0).arguments.asSlice()
+    var chooses = false
+    for (var i = 0usize; i < arguments.len; i++) { if (mayChoose(function, arguments[i])) { chooses = true } }
+    if (!chooses) { continue }
+    const tested = ssa_threading.testedParameter(function, through)
+    if (tested == NOTHING || !mayChoose(function, arguments[tested]) || function.isBits(arguments[tested])) { continue }
+    // A loop keeps its one way in.
+    const incoming = graph.predecessorsOf(through)
+    var isHeader = false
+    for (var i = 0usize; i < incoming.len; i++) { if (graph.dominates(through, incoming[i])) { isHeader = true } }
+    if (isHeader) { continue }
+    if (way.uses.isEmpty()) { way.uses = try function.liveUseCounts() }
+    way.from = from
+    way.through = through
+    way.tested = tested
+    way.wraps.clear()
+    const value = arguments[tested]
+    if (try outcomesOf(&mut way, function, value, DEPTH) != (FIRST | OTHER)) { continue }
+    var passed = Vec<u64>.new(a)
+    try passed.pushSlice(function.block(from).edges.at(0).arguments.asSlice())
+    _ = try branch(&mut way, function, from, value, passed.asSlice())
+    way.uses.clear()
+    count++
+  }
+  if (count == 0) { return .Ok(false) }
+  for (var i = 0usize; i < way.unread.len(); i++) { function.remove(*way.unread.at(i)) }
+  function.sweep()
+  _ = try ssa_threading.threadWithGraph(function, .None)
+  return .Ok(true)
+}
+
+test "backend.ssa_tested_choices branches on what settles the test of a choice" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  // 0: the length is 3 or 0. 1: only what the test does not settle. 2: both lengths go on.
+  for (var n = 0usize; n < 3; n++) {
+    var f = expectOk(SsaFunction.make(a, "lengths", 64))
+    f.setResult(word)
+    const x = expectOk(f.argument(word))
+    const y = expectOk(f.argument(word))
+    const entry = expectOk(f.newBlock())
+    const other = expectOk(f.newBlock())
+    const wide = expectOk(f.newBlock())
+    const narrow = expectOk(f.newBlock())
+    const test = expectOk(f.newBlock())
+    const fails = expectOk(f.newBlock())
+    const goesOn = expectOk(f.newBlock())
+    const zero = expectOk(f.integer(64, 0))
+    const five = expectOk(f.integer(64, 5))
+    const nine = expectOk(f.integer(64, 9))
+    f.startBlock(entry)
+    const t0 = expectOk(f.compare(Predicate.Ult, x, five))
+    _ = expectOk(f.branchIf(t0, wide, other))
+    f.startBlock(other)
+    const t1 = expectOk(f.compare(Predicate.Ult, x, nine))
+    _ = expectOk(f.branchIf(t1, narrow, fails))
+    f.startBlock(wide)
+    const three = expectOk(f.integer(64, 3))
+    const isLong = expectOk(f.compare(Predicate.Ne, y, five))
+    const t2 = expectOk(f.compare(Predicate.Ne, y, nine))
+    const inner = expectOk(f.select(t2, three, n == 2 ? five : zero))
+    var chosen: [1]u64 = { expectOk(f.select(isLong, inner, n == 0 ? zero : n == 1 ? x : five)) }
+    _ = expectOk(f.jumpWith(test, chosen[..]))
+    f.startBlock(narrow)
+    const t3 = expectOk(f.compare(Predicate.Ugt, y, x))
+    const flag = expectOk(f.cast(Cast.ZExt, t3, word))
+    const t4 = expectOk(f.integer(64, 1))
+    var twice: [1]u64 = { expectOk(f.binary(Binary.Shl, flag, t4)) }
+    _ = expectOk(f.jumpWith(test, n == 0 ? twice[..] : chosen[..0]))
+    const length = expectOk(f.addParameter(test, word))
+    if (n != 0) {
+      var plainly: [1]u64 = { y }
+      _ = expectOk(f.setJump(narrow, test, plainly[..]))
+    }
+    f.startBlock(test)
+    const t5 = expectOk(f.compare(Predicate.Eq, length, zero))
+    _ = expectOk(f.branchIf(t5, fails, goesOn))
+    f.startBlock(fails)
+    _ = expectOk(f.ret(nine))
+    f.startBlock(goesOn)
+    const t6 = expectOk(f.binary(Binary.Add, length, x))
+    _ = expectOk(f.ret(t6))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(unfold(&mut f, &graph)) == (n == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (n != 0) { continue }
+    // Nothing tests a length now, and the inner comparison is asked only where it matters.
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const listed = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < listed.len; i++) {
+        if let Operation.Compare { predicate } = f.instructionRef(listed[i]).operation {
+          expectTrue(!(predicate == Predicate.Eq && f.operandsOf(listed[i])[1] == zero))
+        }
+      }
+    }
+    expectEqual(f.block(f.block(wide).edges.at(0).block).exit, BlockExit.Branch)
+  }
+}

@@ -8,17 +8,7 @@
 //! into immediates, eliminates `Shuffle`/`Extract`/`Insert` copies completely, and lets downstream
 //! value numbering and stackification operate on every lane.
 import backend.ssa_function {
-  Binary,
-  Cast,
-  Definition,
-  Extreme,
-  Kind,
-  Operation,
-  Predicate,
-  Reduction,
-  SsaFunction,
-  masked,
-  none,
+  AbiValueClass, Binary, BlockExit, Cast, Definition, Extreme, Kind, Operation, Predicate, Reduction, SsaFunction, masked, none,
 }
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_verification as ssa_verification
@@ -767,7 +757,7 @@ fn canScalarizeWideProducer(function: &SsaFunction, id: usize, hasHighHalf: bool
       }
       if (operation == Binary.LShr || operation == Binary.Shl || operation == Binary.AShr) {
         const sc = constBitsI128(function, ops[1])
-        return sc.ok && sc.high == 0 && sc.low < 128
+        return sc.ok ? sc.high == 0 && sc.low < 128 : hasHighHalf && isWideIntKind(function.kindOf(ops[1]))
       }
       return false
     },
@@ -801,6 +791,7 @@ fn canScalarizeWideConsumer(function: &SsaFunction, id: usize, hasHighHalf: bool
       }
       return canScalarizeWideProducer(function, id, hasHighHalf)
     },
+    Operation.Compare { .. } => { return hasHighHalf && ops.len == 2 && isWideIntKind(function.kindOf(ops[0])) },
     _ => {
       return canScalarizeWideProducer(function, id, hasHighHalf)
     },
@@ -841,6 +832,218 @@ fn wideHalf(
   return .Ok(lanes[@cast<usize>(value) * 2 + offset])
 }
 
+// Puts an instruction at `*at` of `block`, and `*at` behind it.
+fn putAt(function: &mut SsaFunction, block: usize, at: &mut usize, operation: Operation, kind: Kind, operands: &[u64], place: u64) -> Result<u64, AllocError> {
+  const made = try function.insertInstruction(block, *at, operation, kind, operands, place)
+  *at += 1
+  return .Ok(made)
+}
+
+fn placeOfInstruction(function: &SsaFunction, id: usize) -> usize {
+  const listed = function.block(function.instructionRef(id).block).instructions.asSlice()
+  var i = 0usize
+  while (listed[i] != id) { i++ }
+  return i
+}
+
+struct Halves { low: u64, high: u64 }
+
+fn halvesOf(function: &mut SsaFunction, block: usize, at: &mut usize, value: u64, place: u64) -> Result<Halves, AllocError> {
+  const word = Kind.integer(64)
+  const by = try function.wideConstant(64, 0)
+  const whole: [1]u64 = { value }
+  const low = try putAt(function, block, at, Operation.Cast { .operation = Cast.Trunc }, word, whole[..], place)
+  const pair: [2]u64 = { value, by }
+  const above: [1]u64 = { try putAt(function, block, at, Operation.Binary { .operation = Binary.LShr }, Kind.integer(128), pair[..], place) }
+  const high = try putAt(function, block, at, Operation.Cast { .operation = Cast.Trunc }, word, above[..], place)
+  return .Ok(Halves { .low = low, .high = high })
+}
+
+// The number that its halves make. `lowerWideInt` takes them apart again where it can.
+fn joinedOf(function: &mut SsaFunction, block: usize, at: &mut usize, value: u64, place: u64) -> Result<u64, AllocError> {
+  const wide = Kind.integer(128)
+  const halves = try halvesOf(function, block, at, value, place)
+  const by = try function.wideConstant(64, 0)
+  const low: [1]u64 = { halves.low }
+  const high: [1]u64 = { halves.high }
+  const below = try putAt(function, block, at, Operation.Cast { .operation = Cast.ZExt }, wide, low[..], place)
+  const above: [2]u64 = { try putAt(function, block, at, Operation.Cast { .operation = Cast.ZExt }, wide, high[..], place), by }
+  const both: [2]u64 = { try putAt(function, block, at, Operation.Binary { .operation = Binary.Shl }, wide, above[..], place), below }
+  return putAt(function, block, at, Operation.Binary { .operation = Binary.Or }, wide, both[..], place)
+}
+
+// Whether the function calculates `value`, of 128 bits, or carries it from block to block.
+fn isWideWork(function: &SsaFunction, value: u64) -> bool {
+  if (value == none() || !isWideIntKind(function.kindOf(value)) || function.isConstant(value)) { return false }
+  if (function.value(value).definition == Definition.Parameter) { return true }
+  const id = function.producerOf(value)
+  if (id == NO_INDEX) { return false }
+  match function.instructionRef(id).operation {
+    Operation.Binary { .. } | Operation.Select => { return canScalarizeWideProducer(function, id, true) },
+    _ => { return false },
+  }
+}
+
+// Whether `value`, of 128 bits, comes from where only the whole is known: an argument, a call.
+fn isWhole(function: &SsaFunction, value: u64) -> bool {
+  if (value == none() || !isWideIntKind(function.kindOf(value)) || function.isConstant(value)) { return false }
+  if (function.value(value).definition == Definition.Argument) { return true }
+  const id = function.producerOf(value)
+  return id != NO_INDEX && !canScalarizeWideProducer(function, id, true)
+}
+
+// Puts halves around what needs numbers of 128 bits whole, so that one call, argument or division
+// does not keep all the numbers it is calculated with, or that are calculated from it, in memory.
+// Returns give two halves, which leave in the same two registers. Answers whether there were any.
+fn openWideInt(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = function.allocator()
+  const blockCount = function.blockCount()
+  var joined = Vec<u64>.new(a)
+  try joined.pushRepeated(none(), function.valueCount())
+  const known = joined.len()
+  // What this puts in takes the wholes apart, also in blocks that are still to come, so it keeps its operands.
+  const given = function.instructionCount()
+  var changed = false
+  const start = graph.reversePostorder()[0]
+  for (var b = 0usize; b < blockCount; b++) {
+    if (!graph.reaches(b)) { continue }
+    var listed = Vec<usize>.new(a)
+    try listed.pushSlice(function.block(b).instructions.asSlice())
+    const edgeCount = function.block(b).edges.len()
+    // The instructions, and then the edges.
+    for (var i = 0usize; i < listed.len() + edgeCount; i++) {
+      const isEdge = i >= listed.len()
+      const id = isEdge ? NO_INDEX : listed.asSlice()[i]
+      const e = isEdge ? i - listed.len() : 0usize
+      if (!isEdge && (id >= given || function.instructionRef(id).removed)) { continue }
+      const count = isEdge ? function.block(b).edges.asSlice()[e].arguments.len() : function.operandsOf(id).len
+      var takesHalves = isEdge
+      if (!isEdge) {
+        takesHalves = canScalarizeWideProducer(function, id, true)
+        if let Operation.Compare { .. } = function.instructionRef(id).operation { takesHalves = true }
+      }
+      for (var k = 0usize; k < count; k++) {
+        const value = isEdge ? function.block(b).edges.asSlice()[e].arguments.asSlice()[k] : function.operandsOf(id)[k]
+        if (takesHalves) {
+          if (!isWhole(function, value) || @cast<usize>(value) >= known) { continue }
+          if (joined.asSlice()[@cast<usize>(value)] == none()) {
+            const from = function.producerOf(value)
+            const block = from == NO_INDEX ? start : function.instructionRef(from).block
+            var at = from == NO_INDEX ? 0usize : placeOfInstruction(function, from) + 1
+            const place = from == NO_INDEX ? 0u64 : function.instructionRef(from).place
+            const whole = try joinedOf(function, block, &mut at, value, place)
+            joined.asMutSlice()[@cast<usize>(value)] = whole
+          }
+          const now = joined.asSlice()[@cast<usize>(value)]
+          if (isEdge) { function.setArgument(b, e, k, now) } else { function.setOperand(id, k, now) }
+          changed = true
+        } else if (isWideWork(function, value) && !canScalarizeWideConsumer(function, id, true)) {
+          var at = placeOfInstruction(function, id)
+          const place = function.instructionRef(id).place
+          const whole = try joinedOf(function, b, &mut at, value, place)
+          // The whole is one that `lowerWideInt` would take apart as well, was it not for its use.
+          function.setOperand(id, k, whole)
+          changed = true
+        }
+      }
+    }
+  }
+  if (!isWideIntKind(function.result) || !function.secondResultKind.isUnit() || function.resultClass != AbiValueClass.Default) { return .Ok(changed) }
+  var isWorth = false
+  for (var b = 0usize; b < blockCount; b++) {
+    if (function.block(b).exit == BlockExit.Return && graph.reaches(b) && isWideWork(function, function.block(b).value)) { isWorth = true }
+  }
+  if (!isWorth) { return .Ok(changed) }
+  for (var b = 0usize; b < blockCount; b++) {
+    if (function.block(b).exit != BlockExit.Return) { continue }
+    const place = function.block(b).place
+    var at = function.block(b).instructions.len()
+    const value = function.block(b).value
+    const halves = try halvesOf(function, b, &mut at, value, place)
+    function.setExitValues(b, halves.low, halves.high)
+  }
+  const word = Kind.integer(64)
+  function.setResults(word, word)
+  return .Ok(true)
+}
+
+// The halves of a number of 128 bits shifted by `by`, which is not known: a shift by 64 or more takes the other half.
+fn shiftedHalves(function: &mut SsaFunction, block: usize, at: &mut usize, operation: Binary, low: u64, high: u64, by: u64, place: u64) -> Result<Halves, AllocError> {
+  const word = Kind.integer(64)
+  const zero = try function.constant(word, 0)
+  const one = try function.constant(word, 1)
+  const most = try function.constant(word, 63)
+  const half = try function.constant(word, 64)
+  const isLeft = operation == Binary.Shl
+  // `near` is the half that gets bits from `far`.
+  const near = isLeft ? high : low
+  const far = isLeft ? low : high
+  const across = isLeft ? Binary.LShr : Binary.Shl
+  const farBy: [2]u64 = { far, by }
+  const farMoved = try putAt(function, block, at, Operation.Binary { .operation = operation }, word, farBy[..], place)
+  // Shifted by one more than 63 less `by`, in two steps, as a shift by 64 is one by none.
+  const farOne: [2]u64 = { far, one }
+  const inverse: [2]u64 = { by, most }
+  const farHalf = try putAt(function, block, at, Operation.Binary { .operation = across }, word, farOne[..], place)
+  const rest = try putAt(function, block, at, Operation.Binary { .operation = Binary.Xor }, word, inverse[..], place)
+  const farRest: [2]u64 = { farHalf, rest }
+  var nearMoved = try putAt(function, block, at, Operation.Binary { .operation = across }, word, farRest[..], place)
+  if (!isZero64(function, near)) {
+    const nearBy: [2]u64 = { near, by }
+    const own = try putAt(function, block, at, Operation.Binary { .operation = isLeft ? Binary.Shl : Binary.LShr }, word, nearBy[..], place)
+    const parts: [2]u64 = { own, nearMoved }
+    nearMoved = try putAt(function, block, at, Operation.Binary { .operation = Binary.Or }, word, parts[..], place)
+  }
+  const tested: [2]u64 = { by, half }
+  const bit = try putAt(function, block, at, Operation.Binary { .operation = Binary.And }, word, tested[..], place)
+  const isFar: [2]u64 = { bit, zero }
+  const test = try putAt(function, block, at, Operation.Compare { .predicate = Predicate.Ne }, Kind.flag(), isFar[..], place)
+  var filled = zero
+  if (operation == Binary.AShr) {
+    const sign: [2]u64 = { high, most }
+    filled = try putAt(function, block, at, Operation.Binary { .operation = Binary.AShr }, word, sign[..], place)
+  }
+  const nearPick: [3]u64 = { test, farMoved, nearMoved }
+  const farPick: [3]u64 = { test, filled, farMoved }
+  const nearNow = try putAt(function, block, at, Operation.Select, word, nearPick[..], place)
+  const farNow = try putAt(function, block, at, Operation.Select, word, farPick[..], place)
+  return .Ok(isLeft ? Halves { .low = farNow, .high = nearNow } : Halves { .low = nearNow, .high = farNow })
+}
+
+// How the low halves compare where the high ones are equal.
+fn lowPredicate(predicate: Predicate) -> Predicate {
+  return match predicate {
+    Predicate.Slt => Predicate.Ult,
+    Predicate.Sle => Predicate.Ule,
+    Predicate.Sgt => Predicate.Ugt,
+    Predicate.Sge => Predicate.Uge,
+    _ => predicate,
+  }
+}
+
+fn comparedHalves(function: &mut SsaFunction, block: usize, at: &mut usize, predicate: Predicate, one: Halves, other: Halves, place: u64) -> Result<u64, AllocError> {
+  const word = Kind.integer(64)
+  const highs: [2]u64 = { one.high, other.high }
+  const lows: [2]u64 = { one.low, other.low }
+  if (predicate == Predicate.Eq || predicate == Predicate.Ne) {
+    const differing: [2]u64 = {
+      try putAt(function, block, at, Operation.Binary { .operation = Binary.Xor }, word, lows[..], place),
+      try putAt(function, block, at, Operation.Binary { .operation = Binary.Xor }, word, highs[..], place),
+    }
+    const any: [2]u64 = {
+      try putAt(function, block, at, Operation.Binary { .operation = Binary.Or }, word, differing[..], place),
+      try function.constant(word, 0),
+    }
+    return putAt(function, block, at, Operation.Compare { .predicate = predicate }, Kind.flag(), any[..], place)
+  }
+  const pick: [3]u64 = {
+    try putAt(function, block, at, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), highs[..], place),
+    try putAt(function, block, at, Operation.Compare { .predicate = lowPredicate(predicate) }, Kind.flag(), lows[..], place),
+    try putAt(function, block, at, Operation.Compare { .predicate = predicate }, Kind.flag(), highs[..], place),
+  }
+  return putAt(function, block, at, Operation.Select, Kind.flag(), pick[..], place)
+}
+
 /// Scalarizes closed scalar 128-bit integer (`i128`) subgraphs into native 64-bit `(lo, hi)`
 /// SSA operations (`Mul`+`UMulHi`, unsigned `Overflow.{Add,Sub}`+`ZExt` carry chains, constant
 /// shifts, bitwise ops, and 64-bit loads/stores); answers whether it changed anything.
@@ -850,7 +1053,7 @@ fn wideHalf(
 /// Products stay whole unless `hasHighHalf` tells that the backend implements `Binary.UMulHi`.
 /// Zero-allocation fast exit when no scalar `i128` value exists.
 pub fn lowerWideInt(function: &mut SsaFunction, graph: &SsaGraph, hasHighHalf: bool) -> Result<bool, AllocError> {
-  const valueCount = function.valueCount()
+  var valueCount = function.valueCount()
   if (valueCount == 0) {
     return .Ok(false)
   }
@@ -867,6 +1070,8 @@ pub fn lowerWideInt(function: &mut SsaFunction, graph: &SsaGraph, hasHighHalf: b
   if (!hasWide) {
     return .Ok(false)
   }
+  const isOpened = hasHighHalf && try openWideInt(function, graph)
+  valueCount = function.valueCount()
 
   const a = function.allocator()
   var anyCandidate = false
@@ -911,7 +1116,7 @@ pub fn lowerWideInt(function: &mut SsaFunction, graph: &SsaGraph, hasHighHalf: b
     }
   }
   if (!anyCandidate) {
-    return .Ok(false)
+    return .Ok(isOpened)
   }
 
   // Fixed-point closure: an `i128` value stays eligible iff every non-constant producer and
@@ -1035,7 +1240,7 @@ pub fn lowerWideInt(function: &mut SsaFunction, graph: &SsaGraph, hasHighHalf: b
     v = v + 1
   }
   if (liveCount == 0) {
-    return .Ok(false)
+    return .Ok(isOpened)
   }
 
   const i64Kind = Kind.integer(64)
@@ -1178,8 +1383,15 @@ pub fn lowerWideInt(function: &mut SsaFunction, graph: &SsaGraph, hasHighHalf: b
             const aHi = try wideHalf(function, lanes.asSlice(), ops[0], true)
             if (operation == Binary.LShr || operation == Binary.Shl || operation == Binary.AShr) {
               const amtVal = try wideHalf(function, lanes.asSlice(), ops[1], false)
-              const amt = function.constantOf(amtVal).low
-              if (amt == 0) {
+              const isKnown = function.isBits(amtVal)
+              const amt = isKnown ? function.constantOf(amtVal).low & 127 : 0u64
+              if (!isKnown) {
+                var at = pos
+                const halves = try shiftedHalves(function, block, &mut at, operation, aLo, aHi, resolveReplacement(replacements.asSlice(), amtVal), place)
+                inserted = at - pos
+                outLo = halves.low
+                outHi = halves.high
+              } else if (amt == 0) {
                 outLo = aLo
                 outHi = aHi
               } else if (operation == Binary.LShr) {
@@ -1445,6 +1657,14 @@ pub fn lowerWideInt(function: &mut SsaFunction, graph: &SsaGraph, hasHighHalf: b
         if (isWideIntKind(function.kindOf(op0)) && @cast<usize>(op0) < valueCount && eligible.asSlice()[@cast<usize>(op0)]) {
           consumesEligible = true
         }
+        if let Operation.Compare { .. } = inst.operation {
+          // A constant has halves whatever it is compared with, so both sides count.
+          consumesEligible = true
+          for (var o = 0usize; o < rawOps.len; o++) {
+            const side = @cast<usize>(rawOps[o])
+            if (!constBitsI128(function, rawOps[o]).ok && (side >= valueCount || !eligible.asSlice()[side])) { consumesEligible = false }
+          }
+        }
       }
       if (consumesEligible) {
         const place = inst.place
@@ -1492,6 +1712,19 @@ pub fn lowerWideInt(function: &mut SsaFunction, graph: &SsaGraph, hasHighHalf: b
               }
               function.remove(id)
             }
+          },
+          Operation.Compare { predicate } => {
+            const one: Halves = {
+              .low = try wideHalf(function, lanes.asSlice(), ops[0], false), .high = try wideHalf(function, lanes.asSlice(), ops[0], true)
+            }
+            const other: Halves = {
+              .low = try wideHalf(function, lanes.asSlice(), ops[1], false), .high = try wideHalf(function, lanes.asSlice(), ops[1], true)
+            }
+            var at = pos
+            const made = try comparedHalves(function, block, &mut at, predicate, one, other, place)
+            inserted = at - pos
+            replacements.asMutSlice()[@cast<usize>(res)] = made
+            function.remove(id)
           },
           _ => {},
         }
@@ -1714,7 +1947,36 @@ test "backend.ssa_scalarize lowerWideInt scalarizes closed i128 loop and arithme
   }
 }
 
-test "backend.ssa_scalarize lowerWideInt fast-exits when no i128 or i128 escapes via return" {
+test "backend.ssa_scalarize lowerWideInt leaves a comparison of a whole number with a constant" {
+  const a = testAlloc()
+  const wide = Kind.integer(128)
+  for (var turned = 0usize; turned < 2; turned++) {
+    var f = expectOk(SsaFunction.make(a, "whole", 64))
+    f.setResult(Kind.flag())
+    const p = expectOk(f.argument(Kind.address(64)))
+    const entry = expectOk(f.newBlock())
+    f.startBlock(entry)
+    // One number that can be taken apart, and one that a call needs whole.
+    const loaded = expectOk(f.load(wide, p, 0, 16))
+    _ = expectOk(f.store(loaded, p, 16, 16))
+    const whole = expectOk(f.load(wide, p, 32, 16))
+    const passed: [1]u64 = { whole }
+    _ = expectOk(f.call("user", passed[..], Kind.unit()))
+    const zero = expectOk(f.wideConstant(0, 0))
+    const asked = turned == 0 ? expectOk(f.compare(Predicate.Sge, whole, zero)) : expectOk(f.compare(Predicate.Sge, zero, whole))
+    _ = expectOk(f.ret(asked))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(lowerWideInt(&mut f, &graph, true)))
+    for (var i = 0usize; i < f.instructionCount(); i++) {
+      const ops = f.operandsOf(i)
+      for (var o = 0usize; o < ops.len && !f.instructionRef(i).removed; o++) { expectTrue(ops[o] != none()) }
+    }
+    expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f))))
+  }
+}
+
+test "backend.ssa_scalarize lowerWideInt leaves functions without numbers of 128 bits, or that only pass one on" {
   const a = testAlloc()
   var f1 = expectOk(SsaFunction.make(a, "no_wide", 64))
   f1.setResult(Kind.integer(64))
@@ -1739,4 +2001,87 @@ test "backend.ssa_scalarize lowerWideInt fast-exits when no i128 or i128 escapes
   var g2 = expectOk(SsaGraph.of(a, &f2))
   expectFalse(expectOk(lowerWideInt(&mut f2, &g2, true)))
   expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f2))))
+}
+
+test "backend.ssa_scalarize lowerWideInt opens arguments, calls, returns, shifts and comparisons" {
+  const a = testAlloc()
+  const wide = Kind.integer(128)
+  const shifts: [3]Binary = { Binary.Shl, Binary.LShr, Binary.AShr }
+  for (var s = 0usize; s < 3; s++) {
+    // `for (i = 0; i < n; i++) t = (t >> i) + x; return t < x ? t : x`
+    var f = expectOk(SsaFunction.make(a, "open", 64))
+    f.setResult(wide)
+    const x = expectOk(f.argument(wide))
+    const n = expectOk(f.argument(Kind.integer(64)))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, Kind.integer(64)))
+    const t = expectOk(f.addParameter(1, wide))
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const begin: [2]u64 = { zero, x }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const by = expectOk(f.cast(Cast.ZExt, i, wide))
+    const moved = expectOk(f.binary(shifts[s], t, by))
+    const sum = expectOk(f.binary(Binary.Add, moved, x))
+    const one = expectOk(f.integer(64, 1))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const more = expectOk(f.compare(Predicate.Ult, next, n))
+    const again: [2]u64 = { next, sum }
+    const none: &'static [u64] = {}
+    _ = expectOk(f.branchWith(more, 1, again[..], 2, none))
+    f.startBlock(2)
+    const isLess = expectOk(f.compare(Predicate.Slt, sum, x))
+    const least = expectOk(f.select(isLess, sum, x))
+    _ = expectOk(f.ret(least))
+    _ = expectOk(f.finish())
+    var g = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(lowerWideInt(&mut f, &g, true)))
+    expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f))))
+    expectTrue(f.result.equals(Kind.integer(64)) && f.secondResultKind.equals(Kind.integer(64)))
+    // Only the argument is taken apart as a whole.
+    for (var b = 0usize; b < 3; b++) {
+      const listed = f.block(b).instructions.asSlice()
+      for (var k = 0usize; k < listed.len; k++) {
+        const inst = f.instructionRef(listed[k])
+        if (isWideIntKind(inst.kind)) { expectTrue(b == 0 && f.operandsOf(listed[k])[0] == x) }
+      }
+    }
+  }
+}
+
+test "backend.ssa_scalarize lowerWideInt keeps both halves of a call's result that other blocks compare" {
+  const a = testAlloc()
+  const wide = Kind.integer(128)
+  var f = expectOk(SsaFunction.make(a, "called", 64))
+  f.setResult(Kind.flag())
+  const p = expectOk(f.argument(Kind.address(64)))
+  const by = expectOk(f.argument(Kind.integer(32)))
+  for (var i = 0usize; i < 5; i++) { _ = expectOk(f.newBlock()) }
+  f.startBlock(0)
+  _ = expectOk(f.jump(4))
+  // The call stands in a block that is numbered after those that compare what it gives.
+  f.startBlock(4)
+  var ones: [1]u64 = { p }
+  const x = expectOk(f.call("wide", ones[..], wide))
+  const far = expectOk(f.cast(Cast.ZExt, by, wide))
+  const one = expectOk(f.wideConstant(1, 0))
+  const y = expectOk(f.binary(Binary.Shl, one, far))
+  const zero = expectOk(f.integer(32, 0))
+  const isNone = expectOk(f.compare(Predicate.Eq, by, zero))
+  _ = expectOk(f.branchIf(isNone, 3, 1))
+  f.startBlock(3)
+  const nothing = expectOk(f.cast(Cast.SExt, zero, wide))
+  const same = expectOk(f.compare(Predicate.Eq, x, nothing))
+  const more = expectOk(f.compare(Predicate.Uge, x, y))
+  const either = expectOk(f.binary(Binary.Or, same, more))
+  _ = expectOk(f.branchIf(either, 1, 2))
+  f.startBlock(1)
+  const less = expectOk(f.compare(Predicate.Ult, x, y))
+  _ = expectOk(f.ret(less))
+  f.startBlock(2)
+  _ = expectOk(f.ret(isNone))
+  const graph = expectOk(SsaGraph.of(a, &f))
+  expectTrue(expectOk(lowerWideInt(&mut f, &graph, true)))
+  expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f))))
 }

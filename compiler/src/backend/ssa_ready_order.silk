@@ -1,0 +1,405 @@
+//! Lets what is ready last join a chain of sums, minima and the like last.
+//!
+//! In `best = min(min(best, up), diagonal) + 1`, each turn of the loop waits for `best` of the turn
+//! before, and that goes through both minima. In `min(best, min(up, diagonal)) + 1` it goes through one,
+//! while the other is ready early. The same holds for `a + f(b) + k + w` in a hash whose `b` has just
+//! been computed. The result is the same for integers whichever way the parts are put together.
+//!
+//! LLVM's `MachineCombiner.cpp` changes the order of such chains by the depth of what they join, and
+//! `X86CmovConversion.cpp` finds the loops where a value goes through too many conditional moves from
+//! turn to turn (it guesses with a branch there, which this need not).
+//!
+//! # When to use
+//! Run [`order`] late in a speed build, when all minima, rotations and vectors have been found.
+import backend.ssa_function {
+  Binary,
+  BlockExit,
+  Extreme,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_late_choices
+import backend.ssa_prediction
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most parts of one chain.
+const PARTS: usize = 8
+// How often to go through a loop until what takes longest from turn to turn stands out.
+const TURNS: usize = 4
+// Instructions the processor starts per cycle at most, about.
+const WIDTH: usize = 4
+
+// The operations whose parts can be put together in any order.
+enum Joins { No, Add, And, Or, Xor, UnsignedMinimum, UnsignedMaximum, SignedMinimum, SignedMaximum }
+
+// Which extreme of `x` and `y` a choice of `first` where `predicate` holds for them, else the other, is.
+fn extremeOf(predicate: Predicate, isFirst: bool) -> Joins {
+  return match predicate {
+    Predicate.Ult | Predicate.Ule => isFirst ? Joins.UnsignedMinimum : Joins.UnsignedMaximum,
+    Predicate.Ugt | Predicate.Uge => isFirst ? Joins.UnsignedMaximum : Joins.UnsignedMinimum,
+    Predicate.Slt | Predicate.Sle => isFirst ? Joins.SignedMinimum : Joins.SignedMaximum,
+    Predicate.Sgt | Predicate.Sge => isFirst ? Joins.SignedMaximum : Joins.SignedMinimum,
+    _ => Joins.No,
+  }
+}
+
+struct Join { how: Joins, x: u64, y: u64, isChoice: bool }
+
+fn noJoin() -> Join { return Join { .how = Joins.No, .x = 0, .y = 0, .isChoice = false } }
+
+fn joinAt(f: &SsaFunction, id: usize, uses: &[usize]) -> Join {
+  const inst = f.instructionRef(id)
+  if (inst.removed || !inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits < 8 || inst.kind.bits > 64) { return noJoin() }
+  const ops = f.operandsOf(id)
+  match inst.operation {
+    Operation.Binary { operation } => {
+      const how = match operation {
+        Binary.Add => Joins.Add,
+        Binary.And => Joins.And,
+        Binary.Or => Joins.Or,
+        Binary.Xor => Joins.Xor,
+        _ => Joins.No,
+      }
+      return Join { .how = how, .x = ops[0], .y = ops[1], .isChoice = false }
+    },
+    Operation.Extreme { which } => {
+      const how = match which {
+        Extreme.UnsignedMinimum => Joins.UnsignedMinimum,
+        Extreme.UnsignedMaximum => Joins.UnsignedMaximum,
+        Extreme.SignedMinimum => Joins.SignedMinimum,
+        Extreme.SignedMaximum => Joins.SignedMaximum,
+        _ => Joins.No,
+      }
+      return Join { .how = how, .x = ops[0], .y = ops[1], .isChoice = false }
+    },
+    Operation.Select => {
+      const test = f.producerOf(ops[0])
+      if (test == NOTHING || uses[@cast<usize>(ops[0])] != 1 || f.instructionRef(test).block != inst.block) { return noJoin() }
+      if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+        const sides = f.operandsOf(test)
+        const straight = sides[0] == ops[1] && sides[1] == ops[2]
+        if (!straight && !(sides[0] == ops[2] && sides[1] == ops[1])) { return noJoin() }
+        return Join { .how = extremeOf(predicate, straight), .x = ops[1], .y = ops[2], .isChoice = true }
+      }
+      return noJoin()
+    },
+    _ => { return noJoin() },
+  }
+}
+
+struct Chain {
+  how: Joins,
+  parts: [8]u64,
+  count: usize,
+  // The instructions that put parts of it together, without the last one.
+  inner: [8]usize,
+  inners: usize,
+  // Whether there are more parts than fit.
+  full: bool,
+}
+
+// Adds what `join` puts together to `chain`, looking into parts that only it reads.
+fn gather(f: &SsaFunction, join: &Join, block: usize, uses: &[usize], chain: &mut Chain) {
+  const both: [2]u64 = { join.x, join.y }
+  for (var i = 0usize; i < 2; i++) {
+    const made = f.producerOf(both[i])
+    if (made != NOTHING && f.instructionRef(made).block == block && uses[@cast<usize>(both[i])] == (join.isChoice ? 2usize : 1usize)) {
+      const inner = joinAt(f, made, uses)
+      if (inner.how == chain.how && chain.inners < PARTS) {
+        chain.inner[chain.inners] = made
+        chain.inners++
+        gather(f, &inner, block, uses, chain)
+        continue
+      }
+    }
+    if (chain.count == PARTS) {
+      chain.full = true
+      return
+    }
+    chain.parts[chain.count] = both[i]
+    chain.count++
+  }
+}
+
+fn chainAt(f: &SsaFunction, id: usize, uses: &[usize]) -> Chain {
+  const join = joinAt(f, id, uses)
+  var chain: Chain = { .how = join.how, .parts = {}, .count = 0, .inner = {}, .inners = 0, .full = false }
+  if (join.how != Joins.No) { gather(f, &join, f.instructionRef(id).block, uses, &mut chain) }
+  if (chain.full) { chain.count = 0 }
+  return chain
+}
+
+// When each value is ready, in this turn of the loops and in the one before.
+struct Times { now: Vec<u32>, before: Vec<u32> }
+
+fn timeOf(times: &[u32], f: &SsaFunction, value: u64) -> u32 { return f.isConstant(value) ? 0u32 : times[@cast<usize>(value)] }
+
+fn timesOf(f: &SsaFunction, graph: &SsaGraph) -> Result<Times, AllocError> {
+  var now = try Vec<u32>.zeroed(f.allocator(), f.valueCount())
+  var before = try Vec<u32>.zeroed(f.allocator(), f.valueCount())
+  const blocks = graph.reversePostorder()
+  const turns = graph.hasBackEdge() ? TURNS : 1usize
+  for (var turn = 0usize; turn < turns; turn++) {
+    if (turn + 1 == turns) {
+      const last = now.asSlice()
+      const kept = before.asMutSlice()
+      for (var v = 0usize; v < last.len; v++) { kept[v] = last[v] }
+    }
+    const ready = now.asMutSlice()
+    for (var b = 0usize; b < blocks.len; b++) {
+      const listed = f.block(blocks[b]).instructions.asSlice()
+      for (var i = 0usize; i < listed.len; i++) {
+        const inst = f.instructionRef(listed[i])
+        if (inst.removed || inst.result == none()) { continue }
+        const ops = f.operandsOf(listed[i])
+        var time: u32 = 0
+        for (var o = 0usize; o < ops.len; o++) {
+          const needed = ready[@cast<usize>(ops[o])]
+          if (needed > time) { time = needed }
+        }
+        ready[@cast<usize>(inst.result)] = time + ssa_late_choices.latencyOf(f, listed[i])
+      }
+      const edges = f.block(blocks[b]).edges.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        const passed = edges[e].arguments.asSlice()
+        const taken = f.block(edges[e].block).parameters.asSlice()
+        for (var p = 0usize; p < passed.len; p++) {
+          const time = ready[@cast<usize>(passed[p])]
+          if (time > ready[@cast<usize>(taken[p])]) { ready[@cast<usize>(taken[p])] = time }
+        }
+      }
+    }
+  }
+  return .Ok(Times { .now = now, .before = before })
+}
+
+fn stepOf(how: Joins) -> u32 {
+  return match how { Joins.Add | Joins.And | Joins.Or | Joins.Xor => 1u32, _ => 2u32 }
+}
+
+// When what the chain makes at `id` is ready in the order it has.
+fn endOf(f: &SsaFunction, id: usize, uses: &[usize], chain: &Chain, times: &[u32]) -> u32 {
+  const join = joinAt(f, id, uses)
+  const both: [2]u64 = { join.x, join.y }
+  var end = 0u32
+  for (var i = 0usize; i < 2; i++) {
+    const made = f.producerOf(both[i])
+    var isInner = false
+    for (var n = 0usize; n < chain.inners; n++) { if (chain.inner[n] == made) { isInner = true } }
+    const time = isInner ? endOf(f, made, uses, chain, times) : timeOf(times, f, both[i])
+    if (time > end) { end = time }
+  }
+  return end + stepOf(join.how)
+}
+
+// Puts `x` and `y` together in front of position `at` of `block`; `at` moves on behind it.
+fn joined(f: &mut SsaFunction, how: Joins, x: u64, y: u64, block: usize, at: &mut usize, kind: Kind, place: u64) -> Result<u64, AllocError> {
+  var both: [2]u64 = { x, y }
+  const plain = match how {
+    Joins.Add => Binary.Add,
+    Joins.And => Binary.And,
+    Joins.Or => Binary.Or,
+    Joins.Xor => Binary.Xor,
+    _ => Binary.Sub,
+  }
+  if (plain != Binary.Sub) {
+    const made = try f.insertInstruction(block, *at, Operation.Binary { .operation = plain }, kind, both[..], place)
+    *at += 1
+    return .Ok(made)
+  }
+  const predicate = match how {
+    Joins.UnsignedMinimum => Predicate.Ult,
+    Joins.UnsignedMaximum => Predicate.Ugt,
+    Joins.SignedMinimum => Predicate.Slt,
+    _ => Predicate.Sgt,
+  }
+  const test = try f.insertInstruction(block, *at, Operation.Compare { .predicate = predicate }, Kind.flag(), both[..], place)
+  *at += 1
+  var chosen: [3]u64 = { test, x, y }
+  const made = try f.insertInstruction(block, *at, Operation.Select, kind, chosen[..], place)
+  *at += 1
+  return .Ok(made)
+}
+
+// Whether each turn of the loop that starts with `header` goes through `block`.
+fn isInEveryTurn(f: &SsaFunction, graph: &SsaGraph, block: usize, header: usize) -> bool {
+  const from = graph.predecessorsOf(header)
+  for (var i = 0usize; i < from.len; i++) {
+    if (graph.dominates(header, from[i]) && !graph.dominates(block, from[i])) { return false }
+  }
+  return true
+}
+
+/// Changes the order of the chains of `f` where what is ready last holds up the next turn of a loop, or
+/// a long computation, and tells whether there were any. What becomes unused stays for the caller.
+pub fn order(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var uses = Vec<usize>.new(a)
+  var found = Vec<usize>.new(a)
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const listed = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      // Most blocks have no two of them.
+      const isJoin = match f.instructionRef(listed[i]).operation {
+        Operation.Binary { operation } => operation == Binary.Add || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor,
+        Operation.Extreme { .. } | Operation.Select => true,
+        _ => false,
+      }
+      if (!isJoin) { continue }
+      if (uses.len() == 0) { uses = try f.useCounts() }
+      const chain = chainAt(f, listed[i], uses.asSlice())
+      if (chain.count < 3) { continue }
+      try found.push(listed[i])
+    }
+  }
+  if (found.len() == 0) { return .Ok(false) }
+  const times = try timesOf(f, graph)
+  var depth = try Vec<usize>.zeroed(a, f.blockCount())
+  const header = try ssa_prediction.innerLoops(f, graph, depth.asMutSlice())
+  // For each loop how many instructions run in every turn.
+  var size = try Vec<usize>.zeroed(a, f.blockCount())
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const h = header.asSlice()[b]
+    if (h != NOTHING && isInEveryTurn(f, graph, b, h)) { size.asMutSlice()[h] += f.block(b).instructions.len() }
+  }
+  var changed = false
+  var done = Vec<bool>.new(a)
+  try done.pushRepeated(false, f.instructionCount())
+  // From the last one: the parts of a chain can be chains, which its own order settles.
+  for (var r = found.len(); r > 0; r--) {
+    const id = *found.at(r - 1)
+    if (*done.at(id)) { continue }
+    const block = f.instructionRef(id).block
+    const h = header.asSlice()[block]
+    var chain = chainAt(f, id, uses.asSlice())
+    for (var i = 0usize; i < chain.inners; i++) { done.asMutSlice()[chain.inner[i]] = true }
+    if (h == NOTHING || chain.count < 3) { continue }
+    var ready: [8]u32 = {}
+    for (var p = 0usize; p < chain.count; p++) { ready[p] = timeOf(times.now.asSlice(), f, chain.parts[p]) }
+    // By when they are ready.
+    for (var p = 1usize; p < chain.count; p++) {
+      for (var q = p; q > 0 && ready[q] < ready[q - 1]; q--) {
+        const time = ready[q]
+        const part = chain.parts[q]
+        ready[q] = ready[q - 1]
+        chain.parts[q] = chain.parts[q - 1]
+        ready[q - 1] = time
+        chain.parts[q - 1] = part
+      }
+    }
+    const last = chain.parts[chain.count - 1]
+    if (f.isConstant(last)) { continue }
+    const period = @cast<usize>(ready[chain.count - 1] - times.before.asSlice()[@cast<usize>(last)])
+    if (period * WIDTH < size.asSlice()[h]) { continue }
+    // The two that are ready first go together, and what they make takes its place among the rest.
+    const result = f.instructionRef(id).result
+    const step = stepOf(chain.how)
+    const now = endOf(f, id, uses.asSlice(), &chain, times.now.asSlice())
+    var end = ready
+    var left = chain.count
+    while (left > 1) {
+      const time = (end[0] > end[1] ? end[0] : end[1]) + step
+      var p = 0usize
+      while (p + 2 < left && end[p + 2] < time) {
+        end[p] = end[p + 2]
+        p++
+      }
+      end[p] = time
+      for (var q = p + 1; q + 1 < left; q++) { end[q] = end[q + 1] }
+      left--
+    }
+    if (end[0] >= now) { continue }
+    const kind = f.instructionRef(id).kind
+    const place = f.instructionRef(id).place
+    var at = 0usize
+    while (f.block(block).instructions.asSlice()[at] != id) { at++ }
+    left = chain.count
+    while (left > 1) {
+      const time = (ready[0] > ready[1] ? ready[0] : ready[1]) + step
+      const made = try joined(f, chain.how, chain.parts[0], chain.parts[1], block, &mut at, kind, place)
+      var p = 0usize
+      while (p + 2 < left && ready[p + 2] < time) {
+        ready[p] = ready[p + 2]
+        chain.parts[p] = chain.parts[p + 2]
+        p++
+      }
+      ready[p] = time
+      chain.parts[p] = made
+      for (var q = p + 1; q + 1 < left; q++) {
+        ready[q] = ready[q + 1]
+        chain.parts[q] = chain.parts[q + 1]
+      }
+      left--
+    }
+    _ = try f.replaceAllUses(result, chain.parts[0])
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+// `for i: best = min(min(best, list[i]), before) + 1; before = list[i]`, or with `work` more in each turn.
+static if (Build.isTest) {
+fn nearest(f: &mut SsaFunction, work: usize) -> u64 {
+  const word = Kind.integer(64)
+  const list = expectOk(f.argument(Kind.address(64)))
+  const count = expectOk(f.argument(word))
+  for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+  const i = expectOk(f.addParameter(1, word))
+  const best = expectOk(f.addParameter(1, word))
+  const before = expectOk(f.addParameter(1, word))
+  f.startBlock(0)
+  const zero = expectOk(f.integer(64, 0))
+  var start: [3]u64 = { zero, count, zero }
+  _ = expectOk(f.jumpWith(1, start[..]))
+  f.startBlock(1)
+  const at = expectOk(f.indexed(list, i))
+  const up = expectOk(f.load(word, at, 0, 8))
+  const isLess = expectOk(f.compare(Predicate.Ult, best, up))
+  const less = expectOk(f.select(isLess, best, up))
+  const isLeast = expectOk(f.compare(Predicate.Ugt, less, before))
+  const least = expectOk(f.select(isLeast, before, less))
+  const one = expectOk(f.integer(64, 1))
+  const next = expectOk(f.binary(Binary.Add, least, one))
+  for (var n = 0usize; n < work; n++) {
+    const more = expectOk(f.binary(Binary.Mul, up, count))
+    _ = expectOk(f.store(more, at, 0, 8))
+  }
+  const step = expectOk(f.binary(Binary.Add, i, one))
+  const isMore = expectOk(f.compare(Predicate.Ult, step, count))
+  var again: [3]u64 = { step, next, up }
+  var none_ = Vec<u64>.new(f.allocator())
+  _ = expectOk(f.branchWith(isMore, 1, again[..], 2, none_.asSlice()))
+  f.startBlock(2)
+  _ = expectOk(f.ret(none()))
+  _ = expectOk(f.finish())
+  return best
+}
+}
+
+test "backend.ssa_ready_order joins what the turn before computed last" {
+  const a = testAlloc()
+  for (var way = 0usize; way < 2; way++) {
+    var f = expectOk(SsaFunction.make(a, "nearest", 64))
+    // With much else to do in each turn nothing waits for the minima.
+    const best = nearest(&mut f, way * 20)
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const changed = expectOk(order(&mut f, &graph))
+    expectTrue(changed == (way == 0))
+    f.sweep()
+    expectNone(expectOk(verify.check(a, &f)))
+    if (way == 1) { continue }
+    const step = f.producerOf(f.block(1).edges.at(0).arguments.asSlice()[1])
+    const last = f.producerOf(f.operandsOf(step)[0])
+    const sides = f.operandsOf(last)
+    expectTrue(sides[1] == best || sides[2] == best)
+  }
+}
