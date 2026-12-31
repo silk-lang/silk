@@ -1726,6 +1726,31 @@ passes on was compared in halves with the original, and these are not
 written alike. If they differ, all 16 bytes are compared at once. An exact
 width above 64 bits, such as `u100`, stays `unknown` there.
 
+### What the compiler takes for granted about raw memory and floats
+
+Six kinds of false contract were accepted, each about code that the program
+as compiled does not run as the proof read it:
+
+- A variable kept its value over a call of `setjmp`. Such a call is now not
+  modeled, also when the declaration lacks `[[gnu::returns_twice]]`.
+- Two equal sums were one value although `fesetround` ran in between. A
+  result that depends on how floats round is now only taken for the same
+  until unknown code may have run, also in a loop. Comparisons are not
+  affected.
+- With `-mfma`, `x * y + z` was proved to round twice. `verify` now lowers
+  for the processor that the build is for.
+- A `memcpy` whose ranges overlap was read as a `memmove`. The compiler makes
+  several copies of one, in an order that spoils the result. Unless the two
+  ranges are the same or apart, the bytes are now unknown. Asking for this
+  in each proof instead would have cost contracts of `ByteBuf` and of what
+  uses it, which say nothing about the bytes.
+- Two `restrict` parameters could be the same address. Such a function is
+  now not modeled.
+- Two reads of a struct through a `*volatile` gave the same value. This was
+  a fault of the compiler too: it copied a volatile struct or array like any
+  other, so that an optimized build read it once. Both frontends now copy it
+  as volatile.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
