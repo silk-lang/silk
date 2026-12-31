@@ -299,10 +299,28 @@ base. In both modes the checker looks up the replacement recorded
 for that input. It never substitutes a different input merely because
 both arguments have the same type.
 
-The comparison excludes ABI parameters passed by value in memory and
-parameters recognized as private copies by the entry analysis. The
-addresses of such copies can legitimately differ. Their contents need
-a separate comparison.
+For an argument passed by value in memory, the incoming and outgoing
+addresses can differ. The checker compares the contents immediately
+before the contract calls its body. It uses the incoming argument's
+ABI size or the size of the local copy identified at the parameter
+marker. If both exist the sizes must agree. When the contract first
+copies its input to a local, the comparison starts there so it sees
+the replacements installed for exclusive references.
+
+Identical addresses describe the same bytes in that state. Otherwise
+both ranges must lie at known offsets within live, bounded stack slots
+or exclusive regions. The checker reads up to 128 bytes per argument
+in groups of eight, with a final shorter group as necessary. The groups
+partition the range. Equality of corresponding groups implies equality
+of every forwarded byte. Ordinary verification requires identical
+symbolic terms. Replay includes each group in the equality checks.
+A missing range, size over the limit for distinct addresses or a gap
+encountered on a read leaves the comparison open.
+
+This checks the value passed at the call. It relies on the mapping
+from the parameter to its storage, the initialization of that storage,
+the incoming ABI size and the memory model. It does not independently
+check a further copy made when the body starts.
 
 With `--check-solver`, each incoming integer register must also match
 the corresponding outgoing register. Three details affect this comparison.
@@ -393,8 +411,8 @@ establish that every implementation was found.
 
 These checks still rely on the argument classifications, object sizes
 and the model of exclusive references. They do not establish source
-argument correspondence for arbitrary function pointers, memory passed
-by value, or the hidden result address. Builtins handled without staging a call
+argument correspondence for arbitrary function pointers or all
+uses of a hidden result address. Builtins handled without staging a call
 have their own rules.
 
 The [address analysis](../compiler/src/lang/verify/keep.silk) tracks

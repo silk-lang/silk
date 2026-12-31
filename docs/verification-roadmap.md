@@ -1234,9 +1234,26 @@ their six correct counterparts. Z3 agreed on all 622 questions in
 the intact comparison. All checked Linux library outcomes stayed
 the same at the default budget.
 
+### Forwarding structures by value
+
+The same change to a private compiler also exchanged two structures
+passed by address. Each contained four words. Four incorrect contracts
+proved, one for each word position. For a 17-byte structure the changed
+call proved the wrong contract and reported a failure for the right
+one. The [byte comparison](proof-certificates.md) now leaves all six
+altered calls unknown. Z3 confirmed all six differences.
+
+In both modes all 143 intact cases kept their outcomes on Linux x86-64,
+macOS arm64, Windows x86-64 and wasm64. Z3 agreed on all 740 questions
+in the focused comparison. The ordinary library results stayed the
+same for all four targets, as did the checked Linux results at the
+default budget. The comparison includes structures with exclusive
+references. On wasm64 these need the local parameter copy even when
+the ABI already marks the argument as passed by value.
+
 ## Remaining priorities
 
-1. Compare the contents of arguments passed by private copy. Check
+1. Check the further copy of a by-value argument on entry to the body,
    arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
