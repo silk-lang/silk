@@ -384,10 +384,24 @@ address of that exact input. When using a contract, the object must
 equal the caller's argument. The contract receives the pair in one
 argument or in two. The implementation takes no table, so a separate
 table word is skipped. An ambient default also omits the object.
-After these adjustments the counts must agree, and the ordinary
-address and integer checks apply to the remaining arguments. The checker
-relies on the classification of the pair and on the original object
-and table belonging together.
+After these adjustments the counts must agree, and the appropriate
+register or memory checks apply to the remaining arguments.
+
+When a caller uses a contract, the executor prepares a second list
+of arguments for that contract. The checker goes back to the SSA
+operands of the original call. It skips the function pointer of an
+indirect call and accounts for each hidden result address using the
+call and contract signatures separately. It compares the remaining
+operands in order with the values prepared for the contract.
+
+For an interface method the checker compares the receiver with the
+original object operand and the extra word with the symbolic table
+created for this use. If both are packed into one argument it reads
+the words at offsets zero and eight from a live 16-byte slot. The
+same read checks a packed receiver when proving a method against a
+specific table. The checker still relies on the ABI classification
+and on the original object and table belonging together. A symbolic
+table does not establish the identity of a concrete implementation.
 
 For a typed conversion to an interface value (`DynPack`), verification
 records the source and destination types, the source address, the

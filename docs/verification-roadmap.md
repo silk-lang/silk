@@ -1305,6 +1305,22 @@ methods and ambient defaults. Both modes kept all 203 intact outcomes
 on Linux x86-64, Windows x86-64, macOS arm64 and wasm64. Z3 agreed
 on 1,096 questions from intact builds.
 
+### Comparing a used contract with the original call
+
+In a private build the executor swapped two inputs when preparing
+the second argument list for a contract. The original operands and
+the arguments installed from that list each passed the checks at
+their respective call sites. This gave three incorrect proofs, two
+incorrect failures and one unknown in each mode. A direct call,
+a structure result and a method through an interface were affected.
+
+Both modes now leave all six altered calls unknown and still prove
+the three callees. Z3 confirmed every difference in each mode.
+The method test separately checks that changing only the table of a
+packed receiver is detected. All 215 intact outcomes stayed the same
+on Linux x86-64, Windows x86-64, macOS arm64 and wasm64 in both modes.
+Z3 agreed on 1,169 exported questions from intact builds.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
