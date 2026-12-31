@@ -1,0 +1,276 @@
+//! Compare the clauses of loops with the finished SSA.
+//!
+//! The executor checks every marker of a loop with the same instructions that it assumes, so a wrong operand cannot
+//! give a false postcondition. But a loop goes on only while its markers count as true, and a clause that is lost or
+//! reads another variable was never shown to hold. Both are read back here, from every function that a body becomes.
+import backend.ssa_function { SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import c.ident { IdentTable }
+import lang.lower_ssa.state { placeOf }
+import lang.parser { DeclSession }
+import lang.stmt { NO_STMT, TypedBody }
+import lang.typed_tree { NO_DECL, NO_EXPR }
+import lang.verify.homes { Home, Scope, Visits }
+import semantic.ctarget { CTarget }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq }
+test import backend.ssa_function { Kind }
+test import std.testing { expectOk, expectTrue, testAlloc }
+
+const ABSENT: usize = ~0usize
+
+/// One obligation of a loop: a `decreases`, an `invariant` or a side of its `&&`.
+struct Side {
+  expr: u32,
+  place: u64,
+  isMeasure: bool,
+  /// Whether it is the first one of its loop.
+  isFirst: bool,
+  /// Where the loop itself starts, if the lowering says so.
+  loop: u64,
+}
+
+// The clauses that `lang.contract_weave` put into the condition `cond` of a loop at `loop`, in their order:
+// `<clause> & <clause> && (<condition>)`.
+fn addSides(a: AllocRef, body: &TypedBody, cond: u32, loop: u64, out: &mut Vec<Side>) -> Result<bool, AllocError> {
+  if (cond == NO_EXPR) { return .Ok(false) }
+  const whole = body.typed.exprRef(cond)
+  var rest = Vec<u32>.new(a)
+  try rest.push(whole.kind == .BinaryOp && whole.binaryOp == .LogAnd ? whole.lhs : cond)
+  const first = out.len()
+  while let .Some(id) = rest.pop() {
+    const call = body.typed.exprRef(id)
+    if (call.kind == .BinaryOp && call.binaryOp == .BitAnd) {
+      try rest.push(call.rhs)
+      try rest.push(call.lhs)
+      continue
+    }
+    const isMeasure = call.builtinKind == .VerifyDecreases
+    if (call.kind != .BuiltinCall || (!isMeasure && call.builtinKind != .VerifyInvariant)) { return .Ok(false) }
+    const clause = *body.typed.callArgs.at(call.rhs)
+    var sides = Vec<u32>.new(a)
+    try sides.push(clause)
+    while let .Some(side) = sides.pop() {
+      const ex = body.typed.exprRef(side)
+      if (!isMeasure && ex.kind == .BinaryOp && ex.binaryOp == .LogAnd) {
+        try sides.push(ex.rhs)
+        try sides.push(ex.lhs)
+        continue
+      }
+      try out.push(Side {
+        .expr = side, .place = placeOf(side == clause ? call.span : ex.span, true), .isMeasure = isMeasure,
+        .isFirst = out.len() == first, .loop = loop,
+      })
+    }
+  }
+  return .Ok(true)
+}
+
+// The sides of all loops of `body`. A closure and some other blocks keep their statements among the expressions.
+fn sidesOf(a: AllocRef, body: &TypedBody, out: &mut Vec<Side>) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < body.stmts.len(); i++) {
+    const loop = body.stmts.at(i)
+    if (loop.kind != .While && loop.kind != .For) { continue }
+    // The first statement of a `for` comes between its start and its condition.
+    const start = loop.auxStmt != NO_STMT ? body.stmts.at(loop.auxStmt).span : loop.span
+    try addSides(a, body, loop.exprId, placeOf(start, true), out)
+  }
+  for (var i = 0usize; i < body.typed.stmtExprNodes.len(); i++) {
+    const loop = body.typed.stmtExprNodes.at(i)
+    if (loop.kind == .While || loop.kind == .For) { try addSides(a, body, loop.exprId, 0, out) }
+  }
+  return .Ok(!out.isEmpty())
+}
+
+// Whether instruction `at` is the marker of `side`.
+fn isMarkerOf(f: &SsaFunction, at: usize, side: &Side) -> bool {
+  const inst = f.instructionRef(at)
+  if (inst.removed || inst.operandCount != 1 || inst.place != side.place) { return false }
+  if let .Call { symbol, .. } = inst.operation {
+    return eq(f.symbolName(symbol), side.isMeasure ? "__silk_verify_decreases" : "__silk_verify_invariant")
+  }
+  return false
+}
+
+// Whether `value` is known to be one: the constant, or what `&`, a cast or a test against zero makes of it.
+fn isOne(f: &SsaFunction, value: u64) -> bool {
+  if (value >= f.valueCount() || !f.kindOf(value).isInteger()) { return false }
+  const def = f.valueRef(value)
+  if (def.definition == .Const) {
+    const k = f.constantRef(value)
+    return k.form == .Bits && k.low == 1 && k.high == 0
+  }
+  if (def.definition != .InstResult) { return false }
+  const inst = f.instructionRef(def.owner)
+  const args = f.operandsOfInst(inst)
+  if (inst.removed || args.len == 0 || args[0] >= value || !isOne(f, args[0])) { return false }
+  return match inst.operation {
+    .Cast { operation } => operation == .ZExt || operation == .Trunc,
+    .Binary { operation } => operation == .And && args.len == 2 && args[1] < value && isOne(f, args[1]),
+    .Compare { predicate } => predicate == .Ne && args.len == 2 && f.isBits(args[1]) && f.constantRef(args[1]).low == 0
+      && f.constantRef(args[1]).high == 0,
+    _ => false,
+  }
+}
+
+// A loop that does not go on behind its last marker would hide its body from the proof.
+fn goesOn(f: &SsaFunction, block: usize) -> bool {
+  const last = f.block(block)
+  return last.exit == .Branch && isOne(f, last.value)
+}
+
+// How many markers a group has that starts with instruction `at`, or 0 if something else comes first in its block.
+fn groupAt(f: &SsaFunction, at: usize, block: usize) -> u64 {
+  if (block == ABSENT) { return 0 }
+  const ids = f.block(block).instructions.asSlice()
+  var first = 0usize
+  while (first < ids.len && f.instructionRef(ids[first]).removed) { first++ }
+  const args = f.operandsOf(at)
+  if (first == ids.len || ids[first] != at || args.len != 1 || !f.isBits(args[0])) { return 0 }
+  return f.constantRef(args[0]).low
+}
+
+// The locals that have a slot of their own with one address. `slots` has the slot of each local, if it has one. For an
+// argument that the caller copied, that is one which nothing uses.
+fn homesOf(a: AllocRef, f: &SsaFunction, body: &TypedBody, slots: &[usize], homes: &mut Vec<Home>) -> Result<bool, AllocError> {
+  if (slots.len != body.localDecls.len()) { return .Ok(false) }
+  var addresses = Vec<u64>.new(a)
+  try addresses.pushRepeated(none(), f.slotCount())
+  var isHome = Vec<bool>.new(a)
+  try isHome.pushRepeated(false, f.slotCount())
+  var isShared = Vec<bool>.new(a)
+  try isShared.pushRepeated(false, f.slotCount())
+  for (var at = 0usize; at < f.instructionCount(); at++) {
+    const inst = f.instructionRef(at)
+    if (inst.removed) { continue }
+    if let .SlotAddress { slot } = inst.operation {
+      if (*addresses.at(slot) != none()) { isShared.asMutSlice()[slot] = true }
+      addresses.asMutSlice()[slot] = inst.result
+    }
+    const args = f.operandsOfInst(inst)
+    for (var i = 0usize; i < args.len; i++) {
+      if (args[i] >= f.valueCount() || f.valueRef(args[i]).definition != .InstResult) { continue }
+      if let .SlotAddress { slot } = f.instructionRef(f.valueRef(args[i]).owner).operation { isHome.asMutSlice()[slot] = true }
+    }
+  }
+  for (var i = 0usize; i < slots.len; i++) {
+    if (slots[i] >= addresses.len() || !*isHome.at(slots[i]) || *isShared.at(slots[i])) { continue }
+    const local = body.localDecls.at(i)
+    try homes.push(Home {
+      .local = @cast<u32>(i), .name = local.name, .ty = local.ty, .address = *addresses.at(slots[i]), .isEmpty = f.slot(slots[i]).size == 0
+    })
+  }
+  return .Ok(true)
+}
+
+/// Whether the loop clauses of `body` are all in `functions`, which are what it was lowered to, each group whole and in
+/// order behind a start that says how many there are, with the names of the source. `slots` has the slots of the locals in the first function.
+pub fn checkLoopClauses(
+  a: AllocRef, body: &TypedBody, session: &DeclSession, idents: &IdentTable, target: &CTarget, functions: &[SsaFunction], slots: &[usize],
+) -> Result<bool, AllocError> {
+  var all = Vec<Side>.new(a)
+  if (!try sidesOf(a, body, &mut all)) { return .Ok(true) }
+  const sides = all.asSlice()
+  var isFound = Vec<bool>.new(a)
+  try isFound.pushRepeated(false, sides.len)
+  for (var n = 0usize; n < functions.len; n++) {
+    const f = &functions[n]
+    const graph = try SsaGraph.ofReached(a, f)
+    var blocks = Vec<usize>.new(a)
+    try blocks.pushRepeated(ABSENT, f.instructionCount())
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) { blocks.asMutSlice()[ids[i]] = b }
+    }
+    var homes = Vec<Home>.new(a)
+    if (n == 0) { try homesOf(a, f, body, slots, &mut homes) }
+    const scope = Scope { session, idents, body, target, .homes = homes.asSlice() }
+    var next = ABSENT
+    var start = 0usize
+    // How many markers are to come, as the start of the clauses says.
+    var left = 0u64
+    var isNamed = false
+    for (var at = 0usize; at < f.instructionCount(); at++) {
+      var isMarker = false
+      var isStart = false
+      const inst = f.instructionRef(at)
+      if let .Call { symbol, .. } = inst.operation {
+        const name = f.symbolName(symbol)
+        isMarker = !inst.removed && (eq(name, "__silk_verify_invariant") || eq(name, "__silk_verify_decreases"))
+        isStart = !inst.removed && eq(name, "__silk_verify_clauses")
+      }
+      const block = *blocks.at(at)
+      if (isStart) {
+        if (left != 0) { return .Ok(false) }
+        left = groupAt(f, at, block)
+        if (left == 0) { return .Ok(false) }
+        start = at + 1
+      }
+      if (!isMarker) { continue }
+      if (left == 0) { return .Ok(false) }
+      left--
+      if (next == ABSENT) {
+        // The body of a `static for` has the same clauses again for each turn, with locals of its own.
+        isNamed = true
+        for (var i = 0usize; i < sides.len; i++) {
+          if (!sides[i].isFirst || !isMarkerOf(f, at, &sides[i])) { continue }
+          isFound.asMutSlice()[i] = true
+          if (next == ABSENT) { next = i } else { isNamed = false }
+        }
+        if (next == ABSENT) { return .Ok(false) }
+      } else if (!isMarkerOf(f, at, &sides[next])) { return .Ok(false) }
+      if (block != ABSENT && graph.reaches(block)) {
+        var read = Visits.new(a)
+        if (isNamed && try read.ofExpr(&scope, sides[next].expr, false, false)) {
+          var made = Visits.new(a)
+          try made.ofCode(&scope, f, start, at, NO_DECL)
+          if (!read.agrees(&made)) { return .Ok(false) }
+        }
+      }
+      start = at + 1
+      next++
+      const isLast = next == sides.len || sides[next].isFirst
+      if (isLast != (left == 0)) { return .Ok(false) }
+      if (isLast) {
+        if (block != ABSENT && graph.reaches(block) && !goesOn(f, block)) { return .Ok(false) }
+        next = ABSENT
+      }
+    }
+    if (next != ABSENT || left != 0) { return .Ok(false) }
+  }
+  // Code that nothing reaches is not lowered, nor are its clauses. Everywhere else a loop starts a block.
+  for (var i = 0usize; i < sides.len; i++) {
+    if (!sides[i].isFirst || *isFound.at(i) || sides[i].loop == 0) { continue }
+    for (var n = 0usize; n < functions.len; n++) {
+      for (var b = 0usize; b < functions[n].blockCount(); b++) { if (functions[n].block(b).startPlace == sides[i].loop) { return .Ok(false) } }
+    }
+  }
+  return .Ok(true)
+}
+
+test "lang.verify a loop goes on only if all of its markers count as true" {
+  const values: [2]u64 = { 1, 0 }
+  for (var i = 0usize; i < values[..].len; i++) {
+    const a = testAlloc()
+    var f = expectOk(SsaFunction.make(a, "loop", 64))
+    f.setResult(Kind.unit())
+    const start = expectOk(f.newBlock())
+    const body = expectOk(f.newBlock())
+    const end = expectOk(f.newBlock())
+    f.startBlock(start)
+    const first = expectOk(f.constant(Kind.integer(32), 1))
+    const second = expectOk(f.constant(Kind.integer(32), values[i]))
+    const both = expectOk(f.binary(.And, first, second))
+    const zero = expectOk(f.constant(Kind.integer(32), 0))
+    const holds = expectOk(f.compare(.Ne, both, zero))
+    _ = expectOk(f.branchIf(holds, body, end))
+    f.startBlock(body)
+    _ = expectOk(f.jump(end))
+    f.startBlock(end)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    expectTrue(values[i] == 1 ? goesOn(&f, start) : !goesOn(&f, start))
+  }
+}

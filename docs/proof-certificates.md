@@ -7,14 +7,14 @@ This guarantee starts at the clauses supplied to `Sat.addClause`. It relies on t
 ## Checking the generated contract before parsing
 
 [Contract weaving](../compiler/src/lang/contract_weave.silk) inserts
-a function that checks the clauses surrounding a call. Whenever Silk
-weaves a unit for verification it also reads back the generated tokens.
+a function that checks the clauses surrounding a call, and moves the
+clauses of a loop in front of its condition. Whenever Silk weaves a unit for verification it also reads back the generated tokens.
 This happens before parsing and does not require `--check-solver`.
 
-For every generated `verifyRequires` or `verifyEnsures` marker the
-checker looks up its original clause by byte offset. The clause must
-exist, have the right kind and be unused. At the end every recognized
-function clause must have been used. These two checks give a one-to-one
+For every generated `verifyRequires`, `verifyEnsures`, `verifyInvariant`
+or `verifyDecreases` marker the checker looks up its original clause
+by byte offset. The clause must exist, have the right kind and be unused.
+At the end every recognized clause must have been used. These two checks give a one-to-one
 correspondence even when an implementation moves contract definitions
 to the end of a block. A second marker used for compile-time evaluation
 of a constant function, `verifyKept`, is outside this count.
@@ -26,11 +26,17 @@ For a pattern clause it checks the match on the result, the original
 pattern, dereferences of bound values and the fallback arm. A mismatch
 produces a diagnostic at the clause and prevents verification.
 
-This check starts at the scanner's list of function clauses. It still
+The header of a loop is read back around its clauses. The original
+condition must follow them, joined by `&&`, with the rest of the header
+and the start of the body unchanged. For a `while let` the pattern must
+move into an `if let` whose `else` leaves the loop. If the header contains
+a closure with clauses of its own, only the clauses are compared.
+
+This check starts at the scanner's list of clauses. It still
 relies on the lexer, the scanner, source offsets, recognition of payload
 names and `old` calls, binding and typing, and the parser and lowering
 passes. It does not establish that the correct function gets called
-with the right arguments or that all loop clauses are preserved.
+with the right arguments.
 
 ## Checking typed clauses after SSA lowering
 
@@ -215,8 +221,8 @@ not prove that the enum declaration itself was typed correctly,
 that the callee emits the right tag, that the address recorded for
 a compound result is correct, or that payload bindings and marker
 operands compute the original expressions. A path that never reaches a return still
-needs separate termination and safety checks. Loop clauses are outside
-this check.
+needs separate termination and safety checks. Loop clauses have
+[a check of their own](#checking-loop-clauses).
 
 ### Checking where a clause reads its parameters
 
@@ -320,6 +326,45 @@ type can hold an address. So is what a method notes about its `self`.
 The check shares the type table, the layout routines and the record flags
 for slices, closures and interfaces with the lowering. The markers that
 describe the arguments of a call through an address are not compared.
+
+### Checking loop clauses
+
+A wrong operand in the marker of an `invariant` or a `decreases` cannot
+give a false `ensures`. The executor asks for each clause with the same
+instructions that it later assumes. A loop without a measure is reported
+as `partial`. Two other mistakes matter. A loop goes on only while its
+markers count as true, so a wrong value would hide its body. And a clause
+that is lost or reads another variable counts as shown although nobody
+showed it.
+
+[`loops.silk`](../compiler/src/lang/verify/loops.silk) compares the typed
+clauses of every body with the markers of all functions lowered from it,
+including its closures and effects. The clauses of a loop must appear
+whole and in order, each with its kind and source position. An `&&` in an
+`invariant` counts once for each side. The block of the last marker must
+branch on a value that is known to be one. A loop whose clauses are
+missing must be absent itself, as code behind a `return` is. The code of
+a clause must read the locals and fields that the clause names, in the
+same way as [for parameters](#checking-where-a-clause-reads-its-parameters).
+
+A loop whose body always leaves it never goes round again, so the finished
+code has no loop there. A marker in front of the clauses therefore says
+where they start and how many follow. Everything from there to the last
+one is evaluated as a clause: it may not change memory or end the program,
+and a call that never returns does not lead out of it. If the loop does not
+go round again, its `invariant` has to hold once, when it starts, and its
+`decreases` asks for nothing. Clauses are never taken for those of a loop
+around them. The comparison with the source covers this marker too: it has
+to come first in its block and give the right number.
+
+The lowering no longer states that nothing follows a loop without an exit
+in an expression. The proof has to show it.
+
+What a clause computes from the values it reads is not compared, so an
+inverted comparison is not found. Names are not checked in closures,
+effects and the body of a `static for`, or for variables without a stack
+slot of their own. The check does not compare the blocks that the last
+branch leads to with the source.
 
 ## Checking the original solver question
 
