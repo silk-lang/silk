@@ -960,6 +960,18 @@ contracts on four targets gave the expected 48 proofs and 32 failures
 across plain, checked and two cache-enabled runs. Uses that require a
 compile-time value still use constant evaluation.
 
+### Checking the high half of unsigned products
+
+The independent integer comparison for `std.num.checkedMulU64` ran
+out of work at a budget of 30 million when it used division. Checking
+the upper half of the exact product confirmed all 20 integer operations
+even at the default budget. The full proof still required more work.
+At four million, Silk confirmed both original refutations, all four
+obligations and the common entry and return model. Bitwuzla agreed on
+the six exported unsatisfiable questions and the reachable case.
+This comparison starts at the exported formulas and shares their
+translation from the source.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

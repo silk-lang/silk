@@ -193,6 +193,16 @@ A solver question starts **after** term construction. For example, the [widened 
 
 With `--check-solver`, the [scalar checker](../compiler/src/lang/verify/scalar_check.silk) also builds reference terms directly from the operands of the integer SSA instructions it sees. It covers binary operations, division guards, ordinary integer comparisons, width changes, selects, overflow results and flags, saturating arithmetic, rotates, bit counts and integer minimum and maximum. It interns the reference nodes without the ordinary arithmetic simplifications. Two identical handles mean the same term. For every other pair the checker forms a raw inequality. For a proof to pass, their disjunction must have a checked refutation on a fresh circuit with **no** execution facts or preconditions. Each goal gets one separate `--budget` for this comparison.
 
+For unsigned multiplication of two `w`-bit values with `w <= 64`,
+the reference checks the upper half of the product of the zero-extended
+inputs. The mathematical product is at most `(2^w - 1)^2 < 2^(2w)`, so
+those bits are nonzero exactly when the result exceeds `2^w - 1`.
+The executor instead compares the widened product to the widened
+wrapped result. The reference does not use that wrapped result for the
+flag. Both sides can share the multiplication circuit. Above 64 bits
+the reference uses `y > (2^w - 1) / x`. At zero the bit-vector quotient
+is all ones, so this test also correctly returns false.
+
 The integer count includes identical handles. All comparisons in a goal count as unconfirmed if their joint check runs out of work or finds a disagreement. On a disagreement Silk reports `unknown` and withholds any witness derived from that translation. Incomplete checks also prevent proof. A higher budget may help an incomplete check. It cannot resolve conflicting semantics.
 
 The comparison starts with the operands chosen by symbolic execution. Both sides share the term store, bit-vector circuit encoding and SAT checker. It cannot establish that the compiler lowered the right instructions, explored every reachable state, modeled memory and calls correctly, or used valid assumptions. It does not cover floating point, pointer identity shortcuts or the verifier's internal path and memory operations.
