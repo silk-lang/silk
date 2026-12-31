@@ -1111,11 +1111,27 @@ outcomes that changed were the affected defaults and their callers.
 The Linux library gained 70 confirmed comparisons at the default
 budget with unchanged outcomes.
 
+### Checking method selection against the typed interface
+
+Two methods had the same signature, returned different constants and
+were implemented in reverse order. With a deliberately false clause
+on the second method, the intact compiler found the failure. Two
+private builds instead read the first slot or placed the first symbol
+in the second slot. Before checking the [call and table](proof-certificates.md)
+against the typed declarations, each change caused all three contracts
+to prove even with solver replay. Both changes now stop verification
+before a proof is reported.
+
+This comparison covered ordinary and checked runs on Linux x86-64,
+macOS arm64, Windows x86-64 and wasm64. The correct contracts passed
+both in one module and with the interface imported from another.
+Z3 agreed on all 230 questions in the focused comparison.
+
 ## Remaining priorities
 
-1. Check arguments passed through Windows I/O and the selection of
-   concrete implementations by method tables. Preserve evidence
-   requirements for any address that may escape.
+1. Check arguments passed through Windows I/O, how a call gets its
+   interface marker and whether the table belongs to the object.
+   Preserve evidence requirements for any address that may escape.
 2. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule

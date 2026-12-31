@@ -2,8 +2,10 @@
 //!
 //! A module is parsed once. Its functions are typed and lowered when something asks for their
 //! symbol, so what no contract reaches costs nothing. Everything here belongs to one worker at a time.
-import backend.ssa_data { DataObject }
+import backend.ssa_data { DataObject, DataPointer }
 import backend.ssa_function { SsaFunction }
+test import backend.ssa_function { Kind, none }
+test import std.testing { expectFalse, expectOk, expectTrue, testAlloc }
 import backend.ssa_legalize as ssa_legalize
 import c.embed { EmbedPool }
 import c.ident { IdentTable }
@@ -55,6 +57,21 @@ pub const CONTRACT: str = "$contract"
 pub const INSTANCE: str = "silk_mono__"
 const MARKER: str = "__silk_verify_"
 const DYN: str = "__silk_verify_dyn:"
+
+// An indirect call must use the declared slot. The independently
+// constructed method table must name the implementation in that slot.
+fn loadsSlot(f: &SsaFunction, value: u64, slot: usize, width: usize) -> bool {
+  const callee = f.valueRef(value)
+  if (callee.definition != .InstResult) { return false }
+  const maker = f.instructionRef(callee.owner)
+  if (maker.removed || maker.result != value || maker.kind.form != .Address || maker.kind.bits != width * 8) { return false }
+  return match maker.operation { .Load { offset, .. } => offset == @cast<u64>(slot * width), _ => false }
+}
+
+fn namesMethod(entry: &DataPointer, method: &[u8], slot: usize, width: usize) -> bool {
+  return entry.offset == slot * width && entry.size == width && entry.addend == 0 && entry.blockTag == 0
+    && eq(entry.symbol.asBytes(), method)
+}
 
 /// What a module must know of its surroundings to be parsed.
 pub owned struct Source {
@@ -642,6 +659,70 @@ impl Unit {
     return .Ok(true)
   }
 
+  // Reconstruct the slot from the typed interface, independently of the
+  // displacement the lowered call actually uses.
+  fn methodSlot(self: &Self, contract: &[u8]) -> Result<usize, AllocError> {
+    const interfaces = self.session.interfaces.interfaces.asSlice()
+    for (var i = 0usize; i < interfaces.len; i++) {
+      const methods = interfaces[i].methods.asSlice()
+      for (var m = 0usize; m < methods.len; m++) {
+        const method = methods[m].name.asBytes()
+        if (contract.len < CONTRACT.len + method.len + 1 || !endsWith(contract[..contract.len - CONTRACT.len], method)) { continue }
+        var name = try mangleSymbol(self._alloc, interfaces[i].ownerModule.asBytes(), interfaces[i].name.asBytes())
+        try name.push('$')
+        try name.pushBytes(method)
+        try name.pushStr(CONTRACT)
+        if (eq(contract, name.asBytes())) { return .Ok(m) }
+      }
+    }
+    return .Ok(~0usize)
+  }
+
+  // Each announcement applies to the next indirect call in its block.
+  fn checkMethodLoads(self: &Self, f: &SsaFunction, width: usize) -> Result<bool, AllocError> {
+    var symbolIndex = 0usize
+    while (symbolIndex < f.symbolCount() && !startsWith(f.symbolName(symbolIndex), DYN)) { symbolIndex++ }
+    if (symbolIndex == f.symbolCount()) { return .Ok(true) }
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const instructions = f.block(b).instructions.asSlice()
+      var pending = ~0usize
+      for (var i = 0usize; i < instructions.len; i++) {
+        const inst = f.instructionRef(instructions[i])
+        if (inst.removed) { continue }
+        if let .Call { symbol, .. } = inst.operation {
+          const name = f.symbolName(symbol)
+          if (!startsWith(name, DYN)) { continue }
+          if (pending != ~0usize) { return .Ok(false) }
+          pending = try self.methodSlot(name[DYN.len..])
+          if (pending == ~0usize) { return .Ok(false) }
+        } else if let .CallIndirect { .. } = inst.operation {
+          if (pending == ~0usize) { continue }
+          const args = f.operandsOfInst(inst)
+          if (args.len == 0 || !loadsSlot(f, args[0], pending, width)) { return .Ok(false) }
+          pending = ~0usize
+        }
+      }
+      if (pending != ~0usize) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  // The parser records implementation symbols in declaration order,
+  // regardless of the order of the bodies in the implementation.
+  fn checkMethodTable(self: &Self, object: &DataObject, width: usize) -> bool {
+    const all = self.session.interfaces.impls.asSlice()
+    for (var i = 0usize; i < all.len; i++) {
+      if (all[i].isImported || !eq(all[i].vtableLinkSymbol.asBytes(), object.symbol.asBytes())) { continue }
+      const methods = all[i].methodLinkSymbols.asSlice()
+      const entries = object.pointers.asSlice()
+      if (entries.len != methods.len || object.image.len() != width * methods.len) { return false }
+      for (var m = 0usize; m < methods.len; m++) {
+        if (!namesMethod(&entries[m], methods[m].asBytes(), m, width)) { return false }
+      }
+    }
+    return true
+  }
+
   fn lowerObject(self: &mut Self, b: BuildCtx, name: u32, home: Home) -> Result<bool, AllocError> {
     const a = self._alloc
     const d = self.parsed.typed.decls.asSlice()[@cast<usize>(home.at)]
@@ -649,6 +730,13 @@ impl Unit {
     var others = Vec<CDataObject>.new(a)
     const object = try LD.lowerFileObject(a, symbol.asBytes(), d, !home.isLocal, home.isLocal, d.isTentative, &self.parsed.typed, &self.session,
       &self.embeds, b.target, &mut others)
+    if (!self.checkMethodTable(&object.data, @cast<usize>(b.target.pointerLayout().size))) {
+      try self.errors.pushStr("silk: generated method table does not match the implementation of `")
+      try self.errors.pushBytes(symbol.asBytes())
+      try self.errors.pushStr("`\n")
+      self.hasErrors = true
+      return .Ok(false)
+    }
     try self.addObject(object.data)
     return self.addObjects(others)
   }
@@ -658,6 +746,7 @@ impl Unit {
     const a = self._alloc
     if (self.hasErrors) { return .Ok(true) }
     try self.prepare(b)
+    const first = self.functions.len()
     while (self.wanted.len() != 0 && !self.hasErrors) {
       const wanted = replace(&mut self.wanted, Vec<u32>.new(a))
       var names = Vec<u32>.new(a)
@@ -697,6 +786,14 @@ impl Unit {
       for (var i = 0usize; i < names.len(); i++) {
         try self.lowerBody(b, names.asSlice()[i], bodies.asSlice()[i], &mut facts)
       }
+    }
+    for (var i = first; i < self.functions.len() && !self.hasErrors; i++) {
+      const f = self.functions.at(i)
+      if (try self.checkMethodLoads(f, @cast<usize>(b.target.pointerLayout().size))) { continue }
+      try self.errors.pushStr("silk: method selection does not match the interface in `")
+      try self.errors.pushBytes(f.name())
+      try self.errors.pushStr("`\n")
+      self.hasErrors = true
     }
     return .Ok(true)
   }
@@ -782,4 +879,21 @@ impl Unit {
     if let .Some(name) = try names.of(a, symbol) { return .Ok(name) }
     return ByteBuf.fromSlice(a, symbol)
   }
+}
+
+test "lang.verify a method call and the table must each match the declared slot" {
+  const a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "pick", 64))
+  f.setResult(Kind.unit())
+  const table = expectOk(f.argument(Kind.address(64)))
+  const start = expectOk(f.newBlock())
+  f.startBlock(start)
+  const method = expectOk(f.load(Kind.address(64), table, 8, 8))
+  _ = expectOk(f.ret(none()))
+  _ = expectOk(f.finish())
+  const entry = expectOk(DataPointer.make(a, 8, "high", 0, 8, 0))
+  expectTrue(loadsSlot(&f, method, 1, 8))
+  expectFalse(loadsSlot(&f, method, 0, 8))
+  expectTrue(namesMethod(&entry, "high", 1, 8))
+  expectFalse(namesMethod(&entry, "low", 1, 8))
 }

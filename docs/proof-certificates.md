@@ -322,8 +322,25 @@ argument or in two. The implementation takes no table, so a separate
 table word is skipped. An ambient default also omits the object.
 After these adjustments the counts must agree, and the ordinary
 integer register checks apply to the remaining arguments. The checker
-relies on the classification of the pair and selection of the method.
-It does not independently reconstruct the method table from source.
+relies on the classification of the pair and on the original object
+and table belonging together.
+
+The [module loader](../compiler/src/lang/verify/unit.silk) checks two
+parts of method selection before accepting the lowered program. For
+each interface announcement, it finds the named method in the typed
+interface. If its zero-based position is `m` and the target pointer
+width in bytes is `w`, the next indirect call in the block must use a
+pointer load at byte offset `m * w`. A second announcement or the end
+of the block before the call is an error. For a generated method table
+matching a local implementation, the checker requires one pointer per
+declared method and an image of the corresponding size. Each entry
+must have the expected offset, width and implementation symbol, with
+no address adjustment or block label. Thus for the correct table base
+the slot loaded for the announced method names the recorded body.
+This relies on the typed declaration order, the implementation records,
+the association of the marker with the intended source call and symbol
+resolution. It does not show that every relevant call was announced,
+that the table base is correct, or that every implementation was found.
 
 These checks still rely on the argument classifications, object sizes
 and the model of exclusive references. They do not establish source
