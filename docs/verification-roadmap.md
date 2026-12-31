@@ -938,6 +938,17 @@ produced two more. The new checks rejected all nine. Ten ordinary
 contracts, including skipped and aligned fields, gave eight proofs
 and two expected failures on each of four targets.
 
+### Passing arguments to the function under proof
+
+A private change to the wrapper generator passed the second parameter
+twice. Ordinary verification proved five incorrect claims. The existing
+comparison in `--check-solver` returned unknown for each one. The
+[check of the lowered call](proof-certificates.md) now stops all five
+in both modes, before execution. They cover Boolean inputs, a hidden
+return address, a precondition and a split conjunction. A further
+120 integer contracts on each of four targets retained their expected
+outcomes, with 32 proofs and 88 failures per target.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

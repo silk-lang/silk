@@ -84,6 +84,16 @@ at the expected constant.
 
 For a non-effect function whose parameters are ordinary integers up
 to 64 bits, the wrapper must have one SSA argument per parameter.
+The first live direct call of the wrapped symbol in instruction order
+must dominate every normal return. Each reachable precondition must
+precede it and each reachable postcondition must follow it, including
+the order within a block. After any hidden return address, the call
+must pass each incoming argument in order, either directly or by
+loading its uniquely initialized slot. This check runs in both modes.
+It assumes well-formed SSA and the calling convention metadata.
+Indirect dispatch, effects and general aggregate arguments still need
+separate reasoning.
+
 For comparisons in registers up to 64 bits the checker traces direct
 references to integer parameters and `result` back through a load and
 any promotion. The promotion must extend the sign for a signed type
