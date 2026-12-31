@@ -1872,6 +1872,22 @@ The search that found this also met valid code that was refused:
 `fail 5000000000u64` after `fail 7u8` silently lost its upper bits. A number
 with a suffix is now an error of its own type.
 
+### Members of packed structs with LLVM
+
+A contract about a packed struct with a `u128`, `f128` or `long double` was
+proved, but the program crashed with LLVM. The code claimed the alignment that
+the type of the member asks for, and LLVM chose instructions that need it.
+Both frontends now keep the alignment of the place through members, elements,
+casts and initializers, and the optimizer no longer builds a result in a
+buffer that can be aligned to less than its local.
+
+A reference to such a member [need not be aligned](verification.md) either.
+What a Silk program reads or writes through an address that it got from
+elsewhere now claims no alignment with LLVM. Only locals, globals and the
+buffer for a result keep it. Atomic operations still need an aligned address.
+This makes the compiler itself 112 bytes larger. In C, a pointer to
+such a member remains the program's own risk, as with other compilers.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
