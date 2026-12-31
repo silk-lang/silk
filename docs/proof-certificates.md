@@ -289,8 +289,23 @@ share the branch checks and are part of `--check-solver`.
 
 A contract's call of its own function or method has an additional check.
 The argument counts must agree after excluding any hidden result
-address. Each incoming integer register must match the corresponding
-outgoing register. Three details affect this comparison.
+address. Both verification modes check the receiver and arguments
+passed directly as addresses. A missing value or width mismatch
+leaves verification open. Ordinary verification requires the incoming
+and outgoing addresses to be the same symbolic term. With
+`--check-solver`, the checker compares the full words for equality
+without path assumptions. An exclusive reference can have a fresh
+base. In both modes the checker looks up the replacement recorded
+for that input. It never substitutes a different input merely because
+both arguments have the same type.
+
+The comparison excludes ABI parameters passed by value in memory and
+parameters recognized as private copies by the entry analysis. The
+addresses of such copies can legitimately differ. Their contents need
+a separate comparison.
+
+With `--check-solver`, each incoming integer register must also match
+the corresponding outgoing register. Three details affect this comparison.
 
 * A bit-precise scalar can use only part of its register. For an
   unguarded, standalone integer parameter observed as the same input
@@ -321,7 +336,7 @@ equal the caller's argument. The contract receives the pair in one
 argument or in two. The implementation takes no table, so a separate
 table word is skipped. An ambient default also omits the object.
 After these adjustments the counts must agree, and the ordinary
-integer register checks apply to the remaining arguments. The checker
+address and integer checks apply to the remaining arguments. The checker
 relies on the classification of the pair and on the original object
 and table belonging together.
 

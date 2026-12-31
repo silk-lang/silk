@@ -1216,10 +1216,29 @@ result open. All 109 surrounding contracts kept their outcomes in both
 modes on every target. Z3 agreed on all 547 questions in the focused
 comparison with the intact build.
 
+### Forwarding reference arguments
+
+A separate compiler build exchanged the last two address arguments
+in the contract's call of its body. Each body returned the first
+input or its contents. The contracts specified the second. Before the
+[forwarding check](proof-certificates.md) six incorrect contracts
+proved in that build. They covered shared and exclusive references,
+raw pointers, interface methods and an ambient default. Both modes
+now leave all six unknown, and Z3 confirmed all six differences in
+the altered build.
+
+Tests targeted Linux x86-64, macOS arm64, Windows x86-64 and wasm64.
+Both modes kept the same outcomes for 128 contracts per target with
+intact compilers. These included the six incorrect contracts and
+their six correct counterparts. Z3 agreed on all 622 questions in
+the intact comparison. All checked Linux library outcomes stayed
+the same at the default budget.
+
 ## Remaining priorities
 
-1. Check arguments passed through Windows I/O, interface values from
-   outside a typed conversion and writes between construction and use.
+1. Compare the contents of arguments passed by private copy. Check
+   arguments passed through Windows I/O, interface values from outside
+   a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
