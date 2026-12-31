@@ -304,6 +304,16 @@ missing must be absent itself, as code behind a `return` is. The code of
 a clause must read the locals and fields that the clause names, in the
 same way as [for parameters](#checking-where-a-clause-reads-its-parameters).
 
+A loop whose body always leaves it never goes round again, so the finished
+code has no loop there. A marker in front of the clauses therefore says
+where they start and how many follow. Everything from there to the last
+one is evaluated as a clause: it may not change memory or end the program,
+and a call that never returns does not lead out of it. If the loop does not
+go round again, its `invariant` has to hold once, when it starts, and its
+`decreases` asks for nothing. Clauses are never taken for those of a loop
+around them. The comparison with the source covers this marker too: it has
+to come first in its block and give the right number.
+
 The lowering no longer states that nothing follows a loop without an exit
 in an expression. The proof has to show it.
 

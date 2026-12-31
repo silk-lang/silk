@@ -1532,6 +1532,29 @@ integer types, slices, closures, effects, generics, interfaces and
 code that nothing reaches. All have the same output as before on each
 target.
 
+### Clauses of loops that never go round again
+
+The intact verifier accepted false contracts when every path through the
+body of a loop left it, as in `while (true) invariant { .. } { break }`.
+Such code has no loop, but the clauses were still there. With no other
+loop in the function they ran as part of the program. Their writes counted
+and nobody asked whether the `invariant` held. Inside another loop they were
+taken for the clauses of that one. All code before them in its body then
+counted as a clause, so the `requires` of calls there went unchecked. Correct
+contracts failed for the same reason, as the inner `decreases` was compared
+from turn to turn. In a loop of any kind, a clause with a call that never
+returns, such as one that exits, ended the path as if the program had.
+
+Of 62 false claims, 42 were `proved` and one was `partial`, on all four
+targets, in both modes and with `--audit`. None is accepted now. The
+[start of the clauses](proof-certificates.md#checking-loop-clauses) is
+marked, and all code from there to the last clause belongs to them. Nine
+correct contracts in the same programs are proved, four of which failed or
+stayed unknown before. Another 152 valid programs with such loops are all
+proved, 34 more than before. With `--check-solver` it is 148, 30 more. The outcomes of the standard library, the
+compiler's own contracts and the known gaps did not change. The program of
+the outcome test got four functions for this.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
