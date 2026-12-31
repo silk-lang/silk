@@ -828,6 +828,20 @@ With unmodified lowering, 44 cases across four targets preserved the
 expected outcomes. They include options, results, a three-way tagged
 enum, a plain enum, generic code and a fallible function.
 
+### Checking variant names before lowering
+
+A separate private change altered the numeric cases during parsing,
+before SSA lowering. The typed case and switch then agreed on the
+wrong variant. The previous checker accepted four false claims. Looking
+up the name from the generated tokens in the enum declaration rejected
+all four, including a plain enum.
+
+The first version also treated `0 => @cast<u8>(0)` inside a normal
+match as the start of a pattern postcondition. Only verification markers
+now trigger pattern parsing. All 60 cases across four targets agreed
+with the expected outcomes, including this ordinary match and signed
+and unsigned enums with nonconsecutive labels.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
