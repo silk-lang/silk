@@ -18,7 +18,7 @@ sites within each kind. Omit it to repeat the original selection.
 The checkout is copied to a temp folder and only the copy is changed.
 
 Output: a line for each function with "survived of tried", then one line with the sums. A change that does not
-compile is not counted. "timeouts" are changes that verify did not answer in time; nobody knows about those.
+compile is not counted. Each timeout lists the file, line and edit, even without --list. Its verdict is unknown.
 Exit status: 0 when the unchanged sources are proved, whatever survives; 1 when they are not, or nothing matches.
 """
 import argparse
@@ -351,10 +351,11 @@ def report(rows, with_changes):
         count = collections.Counter(answer for _, answer in answers)
         total += count
         print('%3d of %3d  %s' % (count['survived'], len(answers) - count['invalid'], label), flush=True)
-        if with_changes:
-            for change, answer in answers:
-                if answer == 'survived':
-                    print('             %s:%s' % (file, describe(text, change)))
+        for change, answer in answers:
+            if answer == 'timeout':
+                print('    TIMEOUT  %s:%s' % (file, describe(text, change)), flush=True)
+            elif with_changes and answer == 'survived':
+                print('             %s:%s' % (file, describe(text, change)))
     return total
 
 

@@ -82,6 +82,10 @@ class Campaign:
                     print(text[-2500:])
                     reason = re.search(r'^\d+ SAT refutations checked, [1-9]\d* rejected this run$', text, re.M)
                     raise ValueError(reason[0] if reason else f'exit {code}')
+                if name == 'mutate':
+                    timed_out = re.search(r'^\d+ functions in \d+ files: .*, [1-9]\d* timeouts.*$', text, re.M)
+                    if timed_out:
+                        raise ValueError(timed_out[0])
                 summary = ' '.join(summarize(text).split())
             record.update(passed=True, summary=summary)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
