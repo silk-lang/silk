@@ -1520,6 +1520,28 @@ constants depend on these values, so a difference stops the compilation.
 This compares the known cases, not the evaluator with the executor in
 general.
 
+A second search ran generated programs in which each `const fn` is called
+with constants and with the same values from a variable. Three more
+differences made a proved contract false in the program:
+
+- `@bswap` of a signed value lost its sign when the result was made wider.
+- A constant record with a bit-field wider than 64 bits repeated the low
+  64 bits in the place of the higher ones.
+- A `match` on an enum value that no arm has, which only an `unsafe` cast
+  makes, gave zero. Such a call now stays in the program.
+
+Other differences were in values that the verifier does not model:
+bit-fields of types wider than 128 bits, `_Float16`, `long double`,
+decimal and complex numbers. Where a constant has too few digits for the
+exact result, the call stays in the program too. The quotient of the least
+`i32` or `i64` and -1 is now an error at compile time, since the program
+stops there. For some of the differences the evaluator was right and the
+compiled code was wrong: comparing an integer wider than 128 bits with a
+floating-point value compared an address, passing one to a narrower
+parameter passed an address, and `long double` values out of range did not
+give the nearest integer. A decimal value above 64 bits still becomes the
+nearest 64-bit integer when converted to a wider one, in both.
+
 The search also showed that a parameter wider than 128 bits made the
 [parameter check](proof-certificates.md#checking-where-a-clause-reads-its-parameters)
 refuse the whole file. Such contracts are answered again.
