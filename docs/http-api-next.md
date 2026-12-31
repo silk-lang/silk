@@ -2,6 +2,8 @@
 
 ## Implementation
 
+See the [follow-up plan](http-api-roadmap.md) for the eight remaining areas, delivery order and acceptance checks.
+
 The [starter](../examples/http/main.silk) uses the inline list below. [The HTTP guide](../examples/http/README.md) shows the implemented APIs, ownership rules and commands. The original design follows for reference. Its proposed names and starting limitations describe the earlier implementation.
 
 | Area | Implemented API |
