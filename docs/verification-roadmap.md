@@ -1321,16 +1321,35 @@ packed receiver is detected. All 215 intact outcomes stayed the same
 on Linux x86-64, Windows x86-64, macOS arm64 and wasm64 in both modes.
 Z3 agreed on 1,169 exported questions from intact builds.
 
+### Checking the values received by the caller
+
+A private build changed one bit when installing a 16-bit call result
+and exchanged the positions of two register results. With either
+verification mode this gave four incorrect proofs and four incorrect
+failures on Linux x86-64 and macOS arm64. Windows x86-64 and wasm64
+passed the structure through memory, so only the two scalar examples
+and their correct counterparts changed there.
+
+Both modes now withhold every affected result and leave the other
+outcomes unchanged. Z3 confirmed all eight differences on Linux in
+both modes. The existing method test checks the independent width
+conversion against a sign extension. With intact builds all 223
+outcomes stayed the same on the four targets in both modes. Z3 agreed
+on all 1,217 exported questions.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
-2. Check typed expressions against source clauses, their values in SSA,
+2. Check the contents and destinations of results copied through memory
+   when a caller uses a contract. Establish how each returned word and
+   byte corresponds to the declared source result.
+3. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule
    out aliasing. Track which steps still depend on those assumptions.
-3. Cover larger collection states, transfer limits, retry and wakeup
+4. Cover larger collection states, transfer limits, retry and wakeup
    behavior. Keep unsupported targets and language features separate
    from solver timeouts.
 

@@ -277,8 +277,23 @@ the frame, even if the state disappeared from the work queue.
 
 Two states may be merged only for the same block and argument count.
 On entry to a block the checker compares installed parameter values
-and saved live values with the merged state. It also checks returned
-values against the final state, including unused result slots.
+and saved live values with the merged state.
+
+Both modes check the return path and all returned words against
+the final state, including unused result slots. After writing all
+results of a call, the checker reads the caller's SSA slots back in
+order. A missing word or a value whose width differs from its SSA
+slot leaves verification open. Equal widths require the original
+word. For a narrower slot the reference takes the low bits. For a
+wider slot it zero-extends the word. Both operations use raw terms.
+When an indirect call merges several possible functions, the checker
+also compares the installed results with the merged words.
+
+This establishes the transfer of register values given the result
+list, SSA slot identities and the width conversion rule. It assumes
+that the call signature and the original list describe the source
+result. It does not establish the contents of a result copied through
+memory or the correctness of the merge itself.
 
 In both modes, for direct and indirect calls the checker compares the list
 prepared for dispatch with the SSA operands in order, including the
@@ -804,7 +819,8 @@ item in the original lists.
 
 ### Rechecking the comparisons externally
 
-Ordinary `--smt-out DIR` includes the branch group for call arguments.
+Ordinary `--smt-out DIR` includes the branch group for call arguments
+and results.
 Combine `--check-solver` with `--smt-out DIR` to append one marked
 SMT-LIB question per nonempty group. Integer, branch and memory comparisons
 ask if any reference operation can differ from Silk's term, without
