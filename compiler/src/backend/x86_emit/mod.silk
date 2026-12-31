@@ -35,6 +35,7 @@ import backend.ssa_control_flow
 import backend.ssa_dead_code
 import backend.ssa_decided_edges
 import backend.ssa_graph { SsaGraph }
+import backend.ssa_quick_ways
 import backend.ssa_inline { ExitLimits, afterExitTests, copyExitTests, endWithRest }
 import backend.ssa_verification as verify
 import backend.x86_elf_object as elf
@@ -722,6 +723,95 @@ fn leaveLeafInPlace(em: &mut xst.Emitter, function: &SsaFunction) {
   }
 }
 
+fn isSame(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false }
+  for (var i = 0usize; i < left.len; i++) { if (left[i] != right[i]) { return false } }
+  return true
+}
+
+// Puts the relocations and lines of `ahead`, which is in front of the code of `made`, in front of its own.
+fn addAhead(a: AllocRef, made: &mut Function, ahead: &Function, size: usize, own: &[u8]) -> Result<bool, AllocError> {
+  var all = Vec<Relocation>.new(a)
+  const wanted = ahead.relocations.asSlice()
+  for (var i = 0usize; i < wanted.len; i++) {
+    const name = ahead.symbols.at(wanted[i].target).asBytes()
+    // The jumps to the rest are done.
+    if (wanted[i].offset >= size || (wanted[i].kind == RelocationKind.Plt32 && isSame(name, own))) { continue }
+    var target = 0usize
+    while (target < made.symbols.len() && !isSame(made.symbols.at(target).asBytes(), name)) { target++ }
+    if (target == made.symbols.len()) { try made.symbols.push(try ByteBuf.fromSlice(a, name)) }
+    try all.push(Relocation { .offset = wanted[i].offset, .kind = wanted[i].kind, .target = target, .addend = wanted[i].addend })
+  }
+  if (all.len() != 0) {
+    try all.pushSlice(made.relocations.asSlice())
+    made.relocations = all
+  }
+  var lines = Vec<u64>.new(a)
+  const old = ahead.locations.asSlice()
+  for (var i = 0usize; i + 1 < old.len; i += 2) { if (old[i] < size) { try lines.pushSlice(old[i..i + 2]) } }
+  try lines.pushSlice(made.locations.asSlice())
+  made.locations = lines
+  return .Ok(true)
+}
+
+// Puts the ways through `function` that make no call ahead of its frame, as code of their own that jumps
+// to the rest where there is a call to make. They have to do with the registers that need no saving; if
+// long ones can't, only shorter ones are taken.
+fn quickBeforeFrame(em: &mut xst.Emitter, function: &SsaFunction, symbol: &[u8], exported: &[u8], level: OptLevel, slotOffsets: &mut Vec<i32>) -> Result<Option<Function>, ObjectError> {
+  const a = em.alloc
+  var limit = ~0usize
+  for (var round = 0usize; round < 3; round++) {
+    const found = match ssa_quick_ways.split(a, function, limit) {
+      .Ok(any) => any,
+      .Err(e) => { return .Err(ObjectError.Alloc(e)) },
+    }
+    if let .Some(parts) = found {
+      var own = parts
+      limit = own.longest - 1
+      var made = try emitQuick(a, &own.quick, level)
+      const size = jumpsToRest(&mut made, function.name())
+      if (size == 0) { continue }
+      var whole = try emitWithHolds(a, &mut own.rest, symbol, exported, "", level, false, slotOffsets, em.optimizeC, made.code.asBytes()[..size])
+      if let .Err(e) = addAhead(a, &mut whole, &made, size, function.name()) { return .Err(ObjectError.Alloc(e)) }
+      return .Ok(.Some(whole))
+    } else { return .Ok(.None) }
+  }
+  return .Ok(.None)
+}
+
+fn emitQuick(a: AllocRef, quick: &SsaFunction, level: OptLevel) -> Result<Function, ObjectError> {
+  var slots = Vec<i32>.new(a)
+  var tenth = xf.TenthUse.new(a)
+  var holds = xf.Holds.new(a)
+  var backing = a
+  var scratch = PlanMemory.new(&mut backing, quick.valueCount())
+  const frameAlloc = unsafe { scratch.allocRef() }
+  var again = xf.Replan.new(frameAlloc)
+  return emitAttempt(a, quick, quick.name(), "", "", level, false, &mut slots, false, false, &mut tenth, &mut holds, frameAlloc, &mut again, noTests())
+}
+
+// Lets the calls of `own` in `made`, which has to consist of jumps, go to the end of its code. Answers
+// where that is, as the last of them is not needed then, or 0 if `made` can't be put ahead of a frame.
+fn jumpsToRest(made: &mut Function, own: &[u8]) -> usize {
+  if (made.unwind.hasFramePointer || made.unwind.savedCalleeMask != 0 || made.unwind.framelessCfaOffset != 8
+    || made.rodata.len() != 0 || made.rodataJumps.len() != 0) { return 0 }
+  var size = made.code.len()
+  const calls = made.relocations.asSlice()
+  for (var i = 0usize; i < calls.len; i++) {
+    if (calls[i].kind != RelocationKind.Plt32) { continue }
+    if (calls[i].offset == 0 || made.code.asBytes()[calls[i].offset - 1] != 0xE9) { return 0 }
+    if (calls[i].offset + 4 == made.code.len() && isSame(made.symbols.at(calls[i].target).asBytes(), own)) { size = calls[i].offset - 1 }
+  }
+  // The offsets of the frame's setup are bytes.
+  if (size + 13 + 2 * 6 > 255) { return 0 }
+  for (var i = 0usize; i < calls.len; i++) {
+    if (calls[i].kind == RelocationKind.Plt32 && calls[i].offset < size && isSame(made.symbols.at(calls[i].target).asBytes(), own)) {
+      enc.patchRel32(&mut made.code, calls[i].offset, size)
+    }
+  }
+  return size
+}
+
 // Puts the tests that let `function` return at once ahead of its frame, as code of their own that
 // ends by going on into the function proper, which then starts over. A function called for nothing
 // most of the time saves its registers only when it has work to do.
@@ -736,6 +826,9 @@ fn exitBeforeFrame(
   const fp = &em.frame
   const cost = 2 * (fp.savedCount + (fp.subRspBytes != 0 ? 1usize : 0usize) + (fp.omitFramePointer ? 0usize : 1usize))
   if (cost == 0 || function.arguments.len() > 6 || function.blockCount() < 3) { return .Ok(.None) }
+  if (cost >= 4) {
+    if let .Some(made) = try quickBeforeFrame(em, function, symbol, exported, level, slotOffsets) { return .Ok(.Some(made)) }
+  }
   const a = em.alloc
   var tests = match SsaFunction.make(a, function.name(), 64) {
     .Ok(empty) => empty,
@@ -746,6 +839,7 @@ fn exitBeforeFrame(
     .Ok(any) => { if (!any) { return .Ok(.None) } },
     .Err(e) => { return .Err(ObjectError.Alloc(e)) },
   }
+  ssa_quick_ways.putRestLast(&mut tests)
   var slots = Vec<i32>.new(a)
   var tenth = xf.TenthUse.new(a)
   var holds = xf.Holds.new(a)
@@ -1012,6 +1106,9 @@ fn guardCallBlock(em: &xst.Emitter, function: &SsaFunction) -> usize {
   return ~0usize
 }
 
+// The most calls for which `emitBody` looks whether they are all jumps.
+const MAX_JUMPS_OUT: usize = 8
+
 fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], deferred: usize, retry: &mut bool, debugOffsets: &mut [i32]) -> Result<bool, AllocError> {
   const a = em.alloc
   const naked = xst.isNakedFunction(function)
@@ -1127,15 +1224,25 @@ fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], def
     }
     if (function.literalPool.len() != 0) { try em.rodata.pushBytes(function.literalPool.asBytes()) }
     if (deferred != ~0usize) { em.frame.omitFramePointer = true }
-    // A function whose only call is a jump out of it has no call-site alignment requirement.
+    // A function whose calls are all jumps out of it has no call-site alignment requirement.
     // Once that is confirmed, drop the frame that is there for nothing else.
-    const sole = em.frame.soleCall
+    const calls = em.frame.callCount
     const padded = em.frame.omitFramePointer && em.frame.subRspBytes == 8 && em.frame.frameBaseOff == 0
-    if (sole != ~0usize && em.frame.savedCount == 0 && (em.frame.subRspBytes == 0 || padded)
-      && seenSymbol.len == 0 && (function.blockCount() == 1 || (deferred == ~0usize && function.arguments.len() <= 6))
-      && xctl.findTailCallInst(em, function, function.instructionRef(sole).block, naked) == sole) {
-      em.frame.omitFramePointer = true
-      em.frame.subRspBytes = 0
+    if (calls != 0 && calls <= MAX_JUMPS_OUT && em.frame.savedCount == 0 && (em.frame.subRspBytes == 0 || padded)
+      && seenSymbol.len == 0 && (function.blockCount() == 1 || (deferred == ~0usize && function.arguments.len() <= 6))) {
+      var jumps = 0usize
+      if (calls == 1) {
+        const sole = em.frame.soleCall
+        if (xctl.findTailCallInst(em, function, function.instructionRef(sole).block, naked) == sole) { jumps++ }
+      }
+      const order = em.frame.blockOrder.asSlice()
+      for (var o = 0usize; o < order.len && calls > 1; o++) {
+        if (xctl.findTailCallInst(em, function, order[o], naked) != ~0usize) { jumps++ }
+      }
+      if (jumps == calls) {
+        em.frame.omitFramePointer = true
+        em.frame.subRspBytes = 0
+      }
     }
     em.tenthUsed = false
     try xst.emitPrologue(em, function)
@@ -1651,8 +1758,9 @@ test "x86_emit guarded C store shares a return only for a replayable guard and a
     _ = expectOk(f.jump(leaf))
     f.startBlock(leaf)
     // Rejecting the leaf must also discard the partially emitted guard.
-    if (variant == 3) { _ = expectOk(f.storeVolatile(n, ptr, 8, 8)) }
-    else { _ = expectOk(f.store(n, ptr, 8, 8)) }
+    // Only one value lives across the call, so there is too little to save for two parts.
+    if (variant == 3) { _ = expectOk(f.storeVolatile(ptr, ptr, 8, 8)) }
+    else { _ = expectOk(f.store(ptr, ptr, 8, 8)) }
     _ = expectOk(f.ret(none()))
     _ = expectOk(f.finish())
     var emitted = expectOk(emit(a, &f, "guarded", "", OptLevel.O2))
@@ -2579,7 +2687,7 @@ test "x86_emit tests that can return at once come before the frame" {
     f.startBlock(entry)
     var one: [1]u64 = { p }
     const limit = variant == 1 ? expectOk(f.call("limit", one[..], word)) : expectOk(f.load(word, p, 8, 4))
-    // What has an effect cannot be done a second time.
+    // What has an effect is done once, whichever way is taken.
     if (variant == 2) { _ = expectOk(f.store(x, p, 12, 4)) }
     const small = expectOk(f.compare(Predicate.Ult, x, limit))
     _ = expectOk(f.branchIf(small, done, more))
@@ -2602,7 +2710,11 @@ test "x86_emit tests that can return at once come before the frame" {
     while (frame < code.len && code[frame] != 0x53) { frame++ }
     var ends = false
     for (var i = 0usize; i < frame; i++) { if (code[i] == 0xC3) { ends = true } }
-    expectTrue(ends == (variant < 2))
+    expectTrue(ends)
+    // `mov %r, 12(%r)`
+    var stores = 0usize
+    for (var i = 0usize; i + 2 < code.len; i++) { if (code[i] == 0x89 && code[i + 1] >> 6 == 1 && (code[i + 1] & 7) != 4 && code[i + 2] == 12) { stores++ } }
+    expectEqual(stores, variant == 2 ? 1usize : 0usize)
     expectTrue((code[0] == 0xE9) == (variant == 1))
     expectTrue(made.unwind.savedCalleeMask != 0)
     expectTrue(@cast<usize>(made.unwind.savesEnd) > frame)
@@ -3188,4 +3300,36 @@ test "x86_emit a large function's plan does not keep the tables of finished stag
   // About 500 bytes for each instruction, and 1070 with all tables in one arena.
   expectTrue(used.peakBytes < steps * 700)
   expectEqual(used.live, 0usize)
+}
+
+test "x86_emit the way that makes no call comes before the frame and saves nothing" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  var f = expectOk(SsaFunction.make(a, "push", 64))
+  f.setResult(word)
+  const list = expectOk(f.argument(Kind.address(64)))
+  const item = expectOk(f.argument(word))
+  for (var i = 0usize; i < 3; i++) { _ = expectOk(f.newBlock()) }
+  f.startBlock(0)
+  const count = expectOk(f.load(word, list, 0, 8))
+  const room = expectOk(f.load(word, list, 8, 8))
+  const isFull = expectOk(f.compare(Predicate.Eq, count, room))
+  _ = expectOk(f.branchIf(isFull, 1, 2))
+  f.startBlock(1)
+  var both: [2]u64 = { list, room }
+  _ = expectOk(f.call("grow", both[..], Kind.unit()))
+  _ = expectOk(f.jump(2))
+  f.startBlock(2)
+  _ = expectOk(f.store(item, list, 16, 8))
+  _ = expectOk(f.store(count, list, 24, 8))
+  _ = expectOk(f.ret(count))
+  _ = expectOk(f.finish())
+  const made = expectOk(emit(a, &f, "push", "", OptLevel.O2))
+  const code = made.code.asBytes()
+  var end = 0usize
+  while (end < code.len && code[end] != 0xC3) { end++ }
+  // The frame comes behind the return, and the only call is the one for more room.
+  expectTrue(end + 1 < code.len && @cast<usize>(made.unwind.savesEnd) > end)
+  expectEqual(made.relocations.len(), 1usize)
+  expectTrue(made.relocations.asSlice()[0].offset > end)
 }
