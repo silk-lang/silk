@@ -1127,10 +1127,28 @@ macOS arm64, Windows x86-64 and wasm64. The correct contracts passed
 both in one module and with the interface imported from another.
 Z3 agreed on all 230 questions in the focused comparison.
 
+### Checking the method named at a call
+
+A separate compiler build selected `low` for a call to `high`, changing
+both the table slot and the contract name. The older checks agreed
+with each other and proved a false result for the caller, including
+with solver replay. The [new comparison](proof-certificates.md)
+uses the identifier preserved at parsing and checks both loads from
+the interface value. The changed call now stops verification. So do
+two other edits that replace the receiver with the table pointer or
+omit the announcement.
+
+All three edits were detected in ordinary and checked runs targeting
+Linux x86-64, macOS arm64, Windows x86-64 and wasm64. The intact
+compiler kept the same outcomes for 62 contracts per target, including
+nested calls, qualified names, large results, ambient defaults and an
+imported interface. Z3 agreed on all 333 emitted questions. The Linux
+library also kept every checked outcome at the default budget.
+
 ## Remaining priorities
 
-1. Check arguments passed through Windows I/O, how a call gets its
-   interface marker and whether the table belongs to the object.
+1. Check arguments passed through Windows I/O and whether the table
+   stored when creating an interface value belongs to its object.
    Preserve evidence requirements for any address that may escape.
 2. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,

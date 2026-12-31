@@ -325,22 +325,39 @@ integer register checks apply to the remaining arguments. The checker
 relies on the classification of the pair and on the original object
 and table belonging together.
 
-The [module loader](../compiler/src/lang/verify/unit.silk) checks two
-parts of method selection before accepting the lowered program. For
-each interface announcement, it finds the named method in the typed
-interface. If its zero-based position is `m` and the target pointer
-width in bytes is `w`, the next indirect call in the block must use a
-pointer load at byte offset `m * w`. A second announcement or the end
-of the block before the call is an error. For a generated method table
+For a dynamic call the parser preserves the method identifier from
+the token. The [lowerer](../compiler/src/lang/lower_ssa/state.silk)
+records its spelling, the typed receiver, the address of the interface
+value and the indirect call instruction. Service and ambient calls
+use the same rule. Compiler-generated calls use the requested operation
+name, such as `alloc`. Argument evaluation may itself make calls. The
+last indirect call in the expression's emission interval is the one
+associated with the record. This relies on the order of lowering and
+on result reconstruction introducing no further indirect calls.
+
+After SSA legalization the [module loader](../compiler/src/lang/verify/unit.silk)
+requires a one-to-one match between these records and calls with a
+method announcement. Each announcement applies to the next indirect
+call in the block. A second announcement or the end of the block
+before that call is an error. The checker derives the expected contract
+name from the receiver type and method spelling and finds the method
+in declaration order. If its zero-based position is `m` and the target
+pointer width in bytes is `w`, the function pointer must be loaded
+at offset `m * w` from the table. The table pointer and the receiver
+argument, after any hidden result address, must themselves be loaded
+at offsets `w` and zero from the same recorded interface value.
+
+For a generated method table
 matching a local implementation, the checker requires one pointer per
 declared method and an image of the corresponding size. Each entry
 must have the expected offset, width and implementation symbol, with
 no address adjustment or block label. Thus for the correct table base
 the slot loaded for the announced method names the recorded body.
-This relies on the typed declaration order, the implementation records,
-the association of the marker with the intended source call and symbol
-resolution. It does not show that every relevant call was announced,
-that the table base is correct, or that every implementation was found.
+This relies on the parser, the typed declarations, the implementation
+records and symbol resolution. It cannot detect a call missing from
+both the records and the emitted program. It checks where the two
+words are read, but does not show that the right pair was stored there,
+that no write intervened or that every implementation was found.
 
 These checks still rely on the argument classifications, object sizes
 and the model of exclusive references. They do not establish source
