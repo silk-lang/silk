@@ -230,9 +230,31 @@ output bit. This examines 340 input pairs. Larger widths, the correctness
 of the reference semantics and the instructions selected by symbolic
 execution require separate evidence.
 
+### Caller coverage under both checks
+
+A separate Linux run using the **default budget** and both checks returned
+status 3. This includes uncontracted callers and rejects assumptions about
+unknown calls or raw pointers. It is a different scope from the table above.
+
+```sh
+"$silk" verify --audit --check-solver --no-cache --timings --stdlib stdlib --root stdlib stdlib/tests.silk
+```
+
+| Scope | Proved | Partial | Conditional | Unknown |
+| --- | ---: | ---: | ---: | ---: |
+| 127 contracts | 51 | 0 | 8 | 68 |
+| 525 callers | 5 | 6 | 18 | 496 |
+
+The run checked 2,348 original refutations and left 3,088 replays
+incomplete. No solver disagreements or rejected SAT refutations were
+reported. Of the goals, 271 had incomplete integer comparisons. More
+solver time alone cannot resolve unknown call behavior or establish
+the validity of a raw pointer.
+
 ### Independent replay of the library questions
 
-On the same library configuration the integer comparison export produced
+For the library run with a budget of four million and no caller audit,
+the integer comparison export produced
 1,551 questions, including 127 comparisons. Z3 confirmed 966 of the 969
 refutations. cvc5 confirmed the other three, in `lowerBoundBy<Wait>`,
 `upperBoundBy<u32>` and `checkedAlignUpU64`. Neither solver supplied a
@@ -242,8 +264,17 @@ confirm in its short time limit. These numbers concern the exported
 formulas only. They do not change the verdicts above.
 
 ```sh
-python3 tools/verify/compare_z3.py "$silk" stdlib/tests.silk --root stdlib --budget 4000000 --check-solver -j 2 --z3-ms 1200 --out build/checked-library
+python3 tools/verify/compare_z3.py "$silk" stdlib/tests.silk --root stdlib --budget 4000000 --check-solver --confirm-unsat -j 2 --z3-ms 1200 --out build/checked-library
 ```
+
+For `compiler/src/main.silk` with `--root compiler/src --budget 30000000`,
+the same comparison produced 245 questions. Of 175 Silk refutations, Z3
+confirmed 170 within the short limit and cvc5 confirmed four more.
+`--confirm-unsat` returned status 3 for the remaining question, number
+seven of `backend.aarch64_encode.encodeLogicalImm`. Running
+`z3 -T:60` on that saved query returned `unsat`. Silk left 28 other
+questions open, 19 of which Z3 answered and nine of which both solvers
+left open. Resolving one refutation does not settle the rest of a contract.
 
 The [translation check](verification-validation.md#checking-source-translation-and-word-level-answers)
 also compares complete sets of counterexamples for two ways to update

@@ -49,6 +49,15 @@ ordinary queries and the extra comparisons, and saves undecided questions
 under `open/`. It can exit successfully with open questions. No external
 answer upgrades a Silk verdict.
 
+For a stronger requirement on exported refutations, install the Python
+package `cvc5` (tested with 1.5.0) alongside Z3 and pass
+`--confirm-unsat` to `compare_z3.py`. Each Silk `unsat` that Z3 leaves
+open gets a second check with cvc5 and a 15-second limit. A contradiction
+returns status 1. A missing independent confirmation, or no refutations
+at all, returns status 3. The tool still allows other undecided questions.
+It verifies agreement about those formulas only. Run `silk verify --audit
+--check-solver` separately for the verdicts on contracts and callers.
+
 ## What the checker does
 
 [The search](../compiler/src/lang/verify/sat.silk) records every learned clause, even ones it later forgets. [The checker](../compiler/src/lang/verify/rup.silk) keeps its own copy of the original clauses before search simplifies them, and has its own assignments and clause index. The checker infers a literal only by reading a clause whose other literals are all false.

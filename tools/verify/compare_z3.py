@@ -30,7 +30,10 @@ FILE: it tells whether the reasoner or the SAT solver is wrong, or what comes be
 depends on the machine. Where Silk says `sat`, Z3 gets a quarter of it: a wrong `sat` can lose a proof but not make a
 false one. With `--z3-ms 10000` only a few are left, in some minutes.
 Exit status: 0 if no answer contradicts, 1 after a contradiction, 2 if there is nothing to ask or a run failed.
-Needs Z3 for Python."""
+With --confirm-unsat, any remaining Silk refutations are checked with cvc5 (15 s each).
+Exit 3 if any refutation still lacks independent confirmation or there were none.
+This checks refutations only. A contract can remain partial or unknown.
+Needs Z3 for Python and, for --confirm-unsat, the cvc5 Python package."""
 import argparse, collections, os, re, sys, time
 from concurrent.futures import ProcessPoolExecutor
 import common
@@ -98,7 +101,7 @@ def exported(silk, path, root, budget, check_solver=False):
             scripts[name[:-len('.smt2')]] = f.read()
     if check_solver:
         counts = re.search(r'^(\d+) integer operations confirmed, (\d+) unconfirmed$', run.text, re.M)
-        confirmed = unconfirmed = 0
+        confirmed = unconfirmed = refutations = 0
         for contract, _, text, answer in questions_of(scripts):
             if text.startswith('; integer comparison\n'):
                 entry = re.match(r'; integer comparison\n; operations ([1-9]\d*)\n', text)
@@ -108,6 +111,11 @@ def exported(silk, path, root, budget, check_solver=False):
                     confirmed += int(entry[1])
                 else:
                     unconfirmed += int(entry[1])
+            elif answer == 'unsat':
+                refutations += 1
+        checked = re.search(r'^(\d+) original solver refutations checked,', run.text, re.M)
+        if not checked or refutations < int(checked[1]):
+            stop(f'{path}: missing solver refutations in export')
         if not counts or (confirmed, unconfirmed) != tuple(map(int, counts.groups())):
             stop(f'{path}: exported integer counts differ from the report')
         if 'has a solver disagreement' in run.text or 'the SAT checker rejected' in run.text:
@@ -177,30 +185,59 @@ def ask_again(text):
     return run.text.strip(), (time.time() - start) * 1000
 
 
+def ask_cvc5(text):
+    """Independent fallback for generated QF_BV declarations, definitions and assertions."""
+    import cvc5
+
+    manager = cvc5.TermManager()
+    solver = cvc5.Solver(manager)
+    solver.setOption('tlimit-per', '15000')
+    parser = cvc5.InputParser(solver)
+    parser.setStringInput(cvc5.InputLanguage.SMT_LIB_2_6, text, 'silk')
+    while True:
+        command = parser.nextCommand()
+        if command.isNull():
+            break
+        response = command.invoke(solver, parser.getSymbolManager()).strip()
+        if response:
+            raise ValueError(f'cvc5 rejected the exported question: {response}')
+    return str(solver.checkSat()).split()[0]
+
+
 def compare(pool, title, scripts, last, options, group):
     """Compares one set and prints about it. Return the answer pairs and contradiction count."""
     questions = questions_of(scripts)
     if not questions:
         stop('%s: no question was written (%s)' % (title, last))
     said = {text: mine for _, _, text, mine in questions}
-    jobs = [(text, options.z3_ms // (4 if mine == 'sat' else 1)) for text, mine in said.items()]
+    jobs = [(text, max(1, options.z3_ms // (4 if mine == 'sat' else 1))) for text, mine in said.items()]
     answers = dict(zip(said, pool.map(ask, jobs, chunksize=4)))
     if options.second:
         left = list(dict.fromkeys(q[2] for q in questions if q[3] == 'unsat' and answers[q[2]][0] == 'unknown'))
         answers.update(zip(left, pool.map(ask_again, left)))
+    confirmed = {}
+    if options.confirm_unsat:
+        left = list(dict.fromkeys(q[2] for q in questions if q[3] == 'unsat' and answers[q[2]][0] == 'unknown'))
+        confirmed = dict(zip(left, pool.map(ask_cvc5, left)))
     counts, wrong, alone = collections.Counter(), 0, collections.Counter()
     for index, (contract, i, text, mine) in enumerate(questions):
         theirs, took = answers[text]
-        counts[mine, theirs] += 1
+        provider = 'Z3'
+        if mine == 'unsat' and text in confirmed:
+            extra = confirmed[text]
+            print(f'  {contract}, question {i}: Silk unsat, Z3 unknown, cvc5 {extra}')
+            if extra in ('sat', 'unsat'):
+                provider, theirs = 'cvc5', extra
+        counts[mine, theirs if provider == 'Z3' else 'cvc5 ' + theirs] += 1
         invalid = text.startswith('; integer comparison\n') and 'sat' in (mine, theirs)
         if invalid or {mine, theirs} == {'sat', 'unsat'}:
             wrong += 1
             what = 'INTEGER MISMATCH' if invalid else 'CONTRADICTION'
-            print('%s in %s, question %d: silk %s, Z3 %s' % (what, contract, i, mine, theirs))
+            print(f'{what} in {contract}, question {i}: silk {mine}, {provider} {theirs}')
             if options.out:
                 os.makedirs(options.out, exist_ok=True)
                 with open(os.path.join(options.out, '%s.%d.smt2' % (contract, i)), 'w') as f:
-                    f.write('; silk: %s, Z3: %s\n%s\n(check-sat)\n' % (mine, theirs, text))
+                    f.write(f'; silk: {mine}, {provider}: {theirs}\n{text}\n(check-sat)\n')
         if options.out and 'unknown' in (mine, theirs):
             folder = os.path.join(options.out, 'open')
             os.makedirs(folder, exist_ok=True)
@@ -213,7 +250,10 @@ def compare(pool, title, scripts, last, options, group):
             print('  %s, question %d: silk %s, Z3 %s after %.0f ms' % (contract, i, mine, theirs, took))
     print('%s: %s\n%s: %d questions, %d distinct' % (title, last, title, len(questions), len(said)))
     for (mine, theirs), n in sorted(counts.items()):
-        print('  silk %-8s Z3 %-8s %d' % (mine, theirs, n))
+        if theirs.startswith('cvc5 '):
+            print(f'  silk {mine} {theirs} {n}')
+        else:
+            print('  silk %-8s Z3 %-8s %d' % (mine, theirs, n))
     if alone:
         print('  unsat by Silk alone: ' + ', '.join('%s (%d)' % pair for pair in alone.items()))
     sys.stdout.flush()
@@ -230,11 +270,16 @@ def main():
     parser.add_argument('--check-solver', action='store_true', help='include reference integer checks for CLI entries')
     parser.add_argument('--compiler', action='store_true', help='also the compiler, with a budget of 30000000')
     parser.add_argument('--z3-ms', type=int, default=1000, help='time for one question, in milliseconds')
+    parser.add_argument('--confirm-unsat', action='store_true', help='require external confirmation of every Silk refutation, using cvc5 if Z3 times out')
     parser.add_argument('--second', action='store_true', help='ask again about each `unsat` that Z3 left open')
     parser.add_argument('--list', action='store_true', help='show each question that only one side decided')
     parser.add_argument('--out', help='save contradictions here and undecided questions under open/')
     parser.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
     options = parser.parse_args()
+    if options.confirm_unsat:
+        from importlib.util import find_spec
+        if not find_spec('cvc5'):
+            parser.error('--confirm-unsat needs cvc5: python3 -m pip install cvc5')
     silk, start = os.path.abspath(options.silk), time.time()
     sets = []
     for path in options.files:
@@ -255,7 +300,12 @@ def main():
     open_questions = sum(n for pair, n in counts.items() if 'unknown' in pair)
     print('compare_z3, %.0f s: %d questions, %d contradictions, %d undecided by one or both, %d unsat by Silk alone' % (
         time.time() - start, sum(counts.values()), wrong, open_questions, counts['unsat', 'unknown']))
-    return 1 if wrong else 0
+    if wrong:
+        return 1
+    if options.confirm_unsat and (counts['unsat', 'unknown'] or not any(k[0] == 'unsat' for k in counts)):
+        print('Missing independent confirmation of Silk refutations.')
+        return 3
+    return 0
 
 
 if __name__ == '__main__':
