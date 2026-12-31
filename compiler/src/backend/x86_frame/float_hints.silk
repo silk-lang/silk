@@ -1,0 +1,678 @@
+//! Moves values between vector registers after allocation, so that fewer copies are left.
+//!
+//! Allocation takes one value after the other and leaves XMM0 and XMM1 to the emitter. This stage
+//! looks at the copies that remain: from a parameter's register and into those of calls and
+//! returns, between a two-operand instruction's result and the operand that ends there, and along
+//! edges. Where one side can go to the other's register, it takes with it what it shares its own
+//! with. XMM0 and XMM1 hold a value where nothing that is live with it needs them as scratch.
+import backend.ssa_function {
+  Binary,
+  BlockExit,
+  Cast,
+  Instruction,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import backend.x86_frame.types {
+  FramePlan,
+  PlanState,
+  Range,
+  USIZE_MAX,
+  featAvx,
+  fillMaxUsize,
+  hasPointInRange,
+  isPairOfSingles,
+  regNone,
+}
+import std.collections.slice as slice
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { Ordering }
+
+/// The vector registers. A tie to one of them names it by its number from here.
+const FIXED: usize = USIZE_MAX - 16
+/// A tie of this weight is one that must not hold: its sides may not share a register.
+const NEVER: u64 = 0
+/// What a copy in a block that runs once counts, so that one in a rare block still counts for something.
+const ONCE: u64 = 16
+/// The scratch registers of the emitter, a bit each.
+const ZERO: u8 = 1
+const ONE: u8 = 2
+const BOTH: u8 = 3
+/// The most values that move at once.
+const LARGEST: usize = 48
+
+// Two values, or a value and a fixed register, that a copy joins while their registers differ.
+struct Tie {
+  a: usize,
+  b: usize,
+  weight: u64,
+}
+
+// What a stage of this file reads: the plan, and where values are live.
+struct Homes<'a> {
+  function: &'a SsaFunction,
+  plan: &'a FramePlan,
+  st: &'a PlanState,
+  regs: &'a mut [u8],
+  hasAvx: bool,
+}
+
+fn isIn(flags: &[u8], value: u64) -> bool {
+  const i = @cast<usize>(value)
+  return i < flags.len && flags[i] != 0
+}
+
+fn isScalar(kind: Kind) -> bool { return kind.isFloat() && !kind.isVector() && (kind.bits == 32 || kind.bits == 64) }
+
+fn isSmallInt(kind: Kind) -> bool { return !kind.isFloat() && !kind.isVector() && kind.bits <= 64 }
+
+fn isWhole(kind: Kind) -> bool { return kind.isVector() && kind.storeSize() == 16 && kind.bits >= 8 }
+
+fn isPacked(kind: Kind) -> bool { return isWhole(kind) && kind.isFloat() && (kind.bits == 32 || kind.bits == 64) }
+
+// Whether calls pass a value of this kind in a vector register, which then has a place in one here too.
+fn isPassed(kind: Kind) -> bool { return isScalar(kind) || isWhole(kind) || isPairOfSingles(kind) }
+
+fn isLoaded(plan: &FramePlan, value: u64) -> bool {
+  const i = @cast<usize>(value)
+  const folded = plan.foldedMemLoad.asSlice()
+  return i < folded.len && folded[i] == 1
+}
+
+impl<'a> Homes<'a> {
+  // The vector register of `value`, or none.
+  fn of(self: &Self, value: u64) -> u8 {
+    const i = @cast<usize>(value)
+    return i < self.regs.len ? self.regs[i] : regNone()
+  }
+
+  fn isHome(self: &Self, value: u64) -> bool { return self.of(value) != regNone() }
+
+  // What reading the scalar `value` as a second operand needs, which its register, memory or a pool spares.
+  fn secondNeeds(self: &Self, value: u64) -> u8 {
+    if (self.function.isConstant(value)) { return self.function.isBits(value) && self.function.constantOf(value).low != 0 ? 0 : ONE }
+    return self.isHome(value) || isLoaded(self.plan, value) ? 0 : ONE
+  }
+
+  // The same for the first operand. An instruction that takes three does not load it into the result.
+  fn firstNeeds(self: &Self, value: u64) -> u8 { return self.hasAvx && !self.isHome(value) ? ZERO : 0 }
+
+  fn compareNeeds(self: &Self, inst: &Instruction) -> u8 {
+    const ops = self.function.operandsOfInst(inst)
+    const kind = self.function.kindOf(ops[0])
+    if (isSmallInt(kind)) { return 0 }
+    var isTurned = false
+    if let Operation.Compare { predicate } = inst.operation {
+      isTurned = predicate == Predicate.Olt || predicate == Predicate.Ole || predicate == Predicate.Ugtf || predicate == Predicate.Ugef
+    }
+    if (!isScalar(kind)) { return BOTH }
+    return (self.isHome(ops[isTurned ? 1 : 0]) ? 0 : ZERO) | self.secondNeeds(ops[isTurned ? 0 : 1])
+  }
+
+  // The bits of XMM0 and XMM1 that the emitter needs for `inst`, apart from what lives there.
+  fn scratchOf(self: &Self, id: usize, inst: &Instruction) -> u8 {
+    const f = self.function
+    const kind = inst.kind
+    const ops = f.operandsOfInst(inst)
+    // A result without a register is worked out in XMM0.
+    const home: u8 = self.isHome(inst.result) ? 0 : ZERO
+    match inst.operation {
+      Operation.SlotStart { .. } | Operation.SlotEnd { .. } | Operation.SlotAddress { .. } | Operation.Offset { .. }
+      | Operation.Index { .. } | Operation.FrameAddress | Operation.Check { .. } => { return 0 },
+      Operation.Call { .. } | Operation.CallIndirect { .. } => { return passesInRegisters(f, inst, ops) ? 0 : BOTH },
+      Operation.Load { .. } => {
+        if (isSmallInt(kind)) { return isIn(self.plan.vec8LoadPairRole.asSlice(), inst.result) ? BOTH : 0 }
+        return isLoaded(self.plan, inst.result) ? 0 : isPassed(kind) ? home : BOTH
+      },
+      Operation.Store { .. } => {
+        const from = f.kindOf(ops[0])
+        const pairs = self.plan.vec8StorePairKind.asSlice()
+        if (id < pairs.len && pairs[id] != 0) { return BOTH }
+        if (isSmallInt(from)) { return 0 }
+        return isPassed(from) ? (self.isHome(ops[0]) ? 0 : ZERO) : BOTH
+      },
+      Operation.Compare { predicate } => {
+        // An equality of floats that is kept as a number is worked out in XMM1.
+        const isKept = !isIn(self.plan.fusedBranchCond.asSlice(), inst.result) && !isIn(self.plan.fusedSelectCond.asSlice(), inst.result)
+        return isKept && !isOrder(predicate) && !isSmallInt(f.kindOf(ops[0])) ? BOTH : self.compareNeeds(inst)
+      },
+      Operation.Negate => { return isSmallInt(kind) ? 0 : isScalar(kind) || isPacked(kind) ? home | self.firstNeeds(ops[0]) : BOTH },
+      Operation.SquareRoot => { return isScalar(kind) ? home : BOTH },
+      Operation.Cast { operation } => {
+        const from = f.kindOf(ops[0])
+        if (isSmallInt(kind) && isSmallInt(from)) { return 0 }
+        const read: u8 = isSmallInt(from) || self.isHome(ops[0]) ? 0 : ZERO
+        if (operation == Cast.Bitcast) {
+          if (isScalar(kind) && (isScalar(from) || isSmallInt(from))) { return home | read }
+          if (isSmallInt(kind) && isScalar(from)) { return read }
+          return isWhole(kind) && isWhole(from) ? home | read : BOTH
+        }
+        const isKnown = operation == Cast.FPTrunc || operation == Cast.FPExt || operation == Cast.SIToFP || operation == Cast.UIToFP
+        return isKnown && isScalar(kind) && (isScalar(from) || isSmallInt(from)) ? home | read : BOTH
+      },
+      Operation.Rotate { .. } => { return isSmallInt(kind) ? 0 : BOTH },
+      Operation.Select => { return self.selectNeeds(inst, ops) },
+      Operation.Extract => {
+        const from = f.kindOf(ops[0])
+        if (!f.isBits(ops[1]) || f.constantOf(ops[1]).low >= @cast<u64>(from.elements)) { return BOTH }
+        if (isPacked(from) || isPairOfSingles(from)) { return home }
+        return isWhole(from) ? ZERO : BOTH
+      },
+      Operation.Insert => {
+        if (!isPairOfSingles(kind) || !f.isBits(ops[2])) { return BOTH }
+        // The lane makes way for the pair.
+        return home | (self.isHome(ops[1]) && self.of(inst.result) != self.of(ops[1]) ? 0 : ONE)
+      },
+      Operation.Splat { .. } => { return isPacked(kind) || isPairOfSingles(kind) ? home : BOTH },
+      Operation.Shuffle { start, count } => {
+        const mask = f.immediatesAt(start, count)
+        const isSame = kind.equals(f.kindOf(ops[0]))
+        if (isPairOfSingles(kind) && isSame && mask[0] < 2 && mask[1] < 2) { return home }
+        if (!isWhole(kind) || !isSame || kind.bits != 32) { return BOTH }
+        if (mask[0] < 4 && mask[1] < 4 && mask[2] < 4 && mask[3] < 4) { return home | (self.isHome(ops[0]) ? 0 : ZERO) }
+        const isWoven = (mask[0] == 0 && mask[1] == 4 && mask[2] == 1 && mask[3] == 5) || (mask[0] == 2 && mask[1] == 6 && mask[2] == 3 && mask[3] == 7)
+        const isHalved = mask[0] < 4 && mask[1] < 4 && mask[2] >= 4 && mask[2] < 8 && mask[3] >= 4 && mask[3] < 8
+        if (!isWoven && !isHalved) { return BOTH }
+        return (home == 0 && self.isHome(ops[0]) && (ops[0] == ops[1] || self.of(inst.result) != self.of(ops[1])) ? 0 : ZERO) | (self.isHome(ops[1]) ? 0 : ONE)
+      },
+      Operation.Binary { operation } => {
+        if (isSmallInt(kind)) { return 0 }
+        const isEither = commutes(operation)
+        const isTaken = !isEither && ops[0] != ops[1] && self.of(ops[1]) == self.of(inst.result)
+        const place: u8 = isTaken ? ZERO : home
+        if (isScalar(kind)) {
+          if (operation == Binary.URem || operation == Binary.SRem) { return BOTH }
+          return place | self.firstNeeds(ops[0]) | self.secondNeeds(ops[1]) | (isEither ? self.secondNeeds(ops[0]) : 0)
+        }
+        const isPlain = operation == Binary.Add || operation == Binary.Sub || (isEither && operation != Binary.Mul)
+        if (!isPacked(kind) && !isPairOfSingles(kind) && !(isWhole(kind) && isPlain)) { return BOTH }
+        return self.isHome(ops[0]) && self.isHome(ops[1]) ? place : BOTH
+      },
+      _ => { return BOTH },
+    }
+  }
+
+  fn selectNeeds(self: &Self, inst: &Instruction, ops: &[u64]) -> u8 {
+    const f = self.function
+    const scalar = isScalar(inst.kind)
+    if (!scalar && !isSmallInt(inst.kind)) { return BOTH }
+    var needs: u8 = 0
+    if (isIn(self.plan.fusedSelectCond.asSlice(), ops[0])) {
+      const at = f.producerOf(ops[0])
+      if (at == USIZE_MAX) { return BOTH }
+      const compare = f.instructionRef(at)
+      if let Operation.Compare { predicate } = compare.operation {
+        // Two flags decide an equality of floats.
+        if (!isSmallInt(f.kindOf(f.operandsOfInst(compare)[0])) && !isOrder(predicate)) { return BOTH }
+        needs = self.compareNeeds(compare)
+      } else { return BOTH }
+    }
+    if (!scalar) { return needs }
+    // The smaller or larger of two is worked out in the first one's place.
+    return needs | self.firstNeeds(ops[1]) | (self.isHome(inst.result) && self.of(ops[2]) != self.of(inst.result) ? 0 : ZERO) | self.secondNeeds(ops[2])
+  }
+
+  // What the copies on the edges of `block` need, and what its branch compares.
+  fn exitNeeds(self: &Self, block: usize) -> u8 {
+    const f = self.function
+    const blk = f.block(block)
+    const edges = blk.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const args = edges[e].arguments.asSlice()
+      const params = f.block(edges[e].block).parameters.asSlice()
+      var wide = 0usize
+      for (var i = 0usize; i < params.len; i++) {
+        const kind = f.kindOf(params[i])
+        if (kind.isUnit() || isSmallInt(kind)) { continue }
+        wide++
+        // A single move to a register needs no other.
+        if (wide > 1 || !(isScalar(kind) || isWhole(kind)) || !self.isHome(params[i]) || !self.isHome(args[i])) { return BOTH }
+      }
+    }
+    if (blk.exit != BlockExit.Branch || f.isConstant(blk.value)) { return 0 }
+    const fused = self.plan.fusedBranchCond.asSlice()
+    const how: u8 = @cast<usize>(blk.value) < fused.len ? fused[@cast<usize>(blk.value)] : 0
+    if (how == 0) { return 0 }
+    const at = f.producerOf(blk.value)
+    if (how != 1 || at == USIZE_MAX) { return BOTH }
+    const inst = f.instructionRef(at)
+    if let Operation.Compare { .. } = inst.operation { return self.compareNeeds(inst) }
+    for (var o = 0usize; o < inst.operandCount; o++) { if (!isSmallInt(f.kindOf(f.operandsOfInst(inst)[o]))) { return BOTH } }
+    return 0
+  }
+}
+
+fn commutes(operation: Binary) -> bool {
+  return operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+}
+
+fn isOrder(predicate: Predicate) -> bool {
+  return predicate == Predicate.Olt || predicate == Predicate.Ole || predicate == Predicate.Ogt || predicate == Predicate.Oge
+}
+
+// Whether every argument of the call has a register, and none is made up in one.
+fn passesInRegisters(f: &SsaFunction, inst: &Instruction, ops: &[u64]) -> bool {
+  var first = 0usize
+  var at = USIZE_MAX
+  match inst.operation {
+    Operation.Call { abi, .. } => { at = abi },
+    Operation.CallIndirect { abi, .. } => {
+      at = abi
+      first = 1
+    },
+    _ => { return false },
+  }
+  const known = at != USIZE_MAX ? f.callAbi(at).parameterCount : 0usize
+  var general = 0usize
+  var vector = 0usize
+  for (var i = first; i < ops.len; i++) {
+    if (i - first < known && f.callParameterAbisOf(at)[i - first].byvalSize > 0) { return false }
+    const kind = f.kindOf(ops[i])
+    if (isSmallInt(kind)) { general++ } else if (isPassed(kind)) { vector++ } else { return false }
+  }
+  return general <= 6 && vector <= 8
+}
+
+// Where `value` is live, which goes to `whole` if it is a single range.
+fn livesOf<'b>(st: &'b PlanState, value: usize, whole: &'b mut [1]Range) -> &'b [Range] {
+  const exact = st.exactXmm.of(value)
+  if (exact.len != 0) { return exact }
+  const iv = st.valIv.asSlice()[value]
+  whole[0] = Range { .start = iv.start, .end = iv.end }
+  return whole[..]
+}
+
+owned struct Recolor<'a> {
+  homes: Homes<'a>,
+  ties: Vec<Tie>,
+  // The ties of value `v` are those numbered `of[first[v]..first[v + 1]]`.
+  first: Vec<usize>,
+  of: Vec<usize>,
+  // Where each register is taken.
+  held: Vec<Vec<Range>>,
+  // The points where the emitter needs XMM0, and those where it needs XMM1.
+  zero: Vec<usize>,
+  one: Vec<usize>,
+  // A bit for each of XMM0 and XMM1 that a value cannot have.
+  barred: Vec<u8>,
+  // The round in which each value was last looked at, and the values that move together.
+  seen: Vec<usize>,
+  round: usize,
+  group: Vec<usize>,
+}
+
+impl<'a> Recolor<'a> {
+  // Whether two values are never live at once.
+  fn arePart(self: &Self, a: usize, b: usize) -> bool {
+    const ivs = self.homes.st.valIv.asSlice()
+    if (ivs[a].end < ivs[b].start || ivs[b].end < ivs[a].start) { return true }
+    var oneOfA: [1]Range = {}
+    var oneOfB: [1]Range = {}
+    const xs = livesOf(self.homes.st, a, &mut oneOfA)
+    const ys = livesOf(self.homes.st, b, &mut oneOfB)
+    var i = 0usize
+    var j = 0usize
+    while (i < xs.len && j < ys.len) {
+      if (xs[i].end < ys[j].start) { i++ } else if (ys[j].end < xs[i].start) { j++ } else { return false }
+    }
+    return true
+  }
+
+  fn tie(self: &mut Self, a: u64, b: usize, weight: u64) -> Result<bool, AllocError> {
+    // XMM16 and up are chosen for whole loops, and stay.
+    if (self.homes.of(a) >= 16) { return .Ok(false) }
+    const from = @cast<usize>(a)
+    if (b < FIXED && (self.homes.of(@cast<u64>(b)) >= 16 || from == b || (weight != NEVER && !self.arePart(from, b)))) { return .Ok(false) }
+    try self.ties.push(Tie { .a = from, .b = b, .weight = weight })
+    return .Ok(true)
+  }
+
+  // Ties the values in `list` to the registers in which they are passed.
+  fn tiePassed(self: &mut Self, list: &[u64], weight: u64) -> Result<bool, AllocError> {
+    var next = 0usize
+    for (var i = 0usize; i < list.len && next < 8; i++) {
+      const kind = self.homes.function.kindOf(list[i])
+      if (kind.isUnit() || isSmallInt(kind)) { continue }
+      _ = try self.tie(list[i], FIXED + next, weight)
+      next++
+    }
+    return .Ok(true)
+  }
+
+  fn bar(self: &mut Self, value: u64, reg: u8) {
+    const i = @cast<usize>(value)
+    if (i < self.barred.len()) { self.barred.asMutSlice()[i] |= 1u8 << reg }
+  }
+
+  fn tieInstruction(self: &mut Self, inst: &Instruction, weight: u64) -> Result<bool, AllocError> {
+    const f = self.homes.function
+    match inst.operation {
+      Operation.Call { .. } => { _ = try self.tiePassed(f.operandsOfInst(inst), weight) },
+      Operation.CallIndirect { .. } => { _ = try self.tiePassed(f.operandsOfInst(inst)[1..], weight) },
+      _ => { if (!self.homes.isHome(inst.result)) { return .Ok(true) } },
+    }
+    if (inst.result == none()) { return .Ok(true) }
+    const ops = f.operandsOfInst(inst)
+    const result = @cast<usize>(inst.result)
+    // Which operands the result can take the place of, a bit each, and which one it cannot.
+    var joins = 0u8
+    var apart = USIZE_MAX
+    match inst.operation {
+      Operation.Call { .. } | Operation.CallIndirect { .. } => {
+        if (inst.resultCount() == 1) { return self.tie(inst.result, FIXED, weight) }
+        const isFirst = isSmallInt(inst.kind)
+        if (!isFirst) { _ = try self.tie(inst.result, FIXED, weight) }
+        // The first one leaves its register while the second is still in the other.
+        if (!isFirst && !isSmallInt(inst.secondKind)) { self.bar(inst.result, 1) }
+        return self.tie(inst.result + 1, isFirst ? FIXED : FIXED + 1, weight)
+      },
+      Operation.Binary { operation } => {
+        if (!self.homes.hasAvx || inst.kind.isVector()) { if (commutes(operation)) { joins = 3 } else {
+          joins = 1
+          apart = 1
+        } }
+      },
+      Operation.Negate | Operation.Splat { .. } => { joins = 1 },
+      Operation.Cast { operation } => { if (operation == Cast.Bitcast) { joins = 1 } },
+      Operation.Extract => { joins = 1 },
+      Operation.Insert => {
+        joins = 1
+        apart = 1
+      },
+      Operation.Shuffle { start, count } => {
+        const mask = f.immediatesAt(start, count)
+        var isJoined = isPairOfSingles(inst.kind)
+        for (var i = 0usize; i < mask.len; i++) { if (mask[i] >= @cast<u64>(mask.len)) { isJoined = true } }
+        // One vector alone is shuffled into any register.
+        if (isJoined) {
+          joins = 1
+          apart = 1
+        }
+      },
+      Operation.Select => {
+        joins = 2
+        apart = 2
+      },
+      _ => {},
+    }
+    for (var o = 0usize; o < ops.len && o < 3; o++) {
+      if ((joins >> @cast<u8>(o) & 1) != 0) { _ = try self.tie(ops[o], result, weight) }
+    }
+    if (apart < ops.len && ops[apart] != ops[0]) { _ = try self.tie(ops[apart], result, NEVER) }
+    return .Ok(true)
+  }
+
+  fn noteScratch(self: &mut Self, needs: u8, point: usize) -> Result<bool, AllocError> {
+    if ((needs & ZERO) != 0) { try self.zero.push(point) }
+    if ((needs & ONE) != 0) { try self.one.push(point) }
+    return .Ok(true)
+  }
+
+  // Finds where the emitter needs scratch registers.
+  fn findScratch(self: &mut Self) -> Result<bool, AllocError> {
+    const f = self.homes.function
+    const st = self.homes.st
+    const order = self.homes.plan.blockOrder.asSlice()
+    for (var n = 0usize; n < order.len; n++) {
+      const b = order[n]
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        const inst = f.instructionRef(ids[i])
+        if (!inst.removed) { _ = try self.noteScratch(self.homes.scratchOf(ids[i], inst), st.blockStart.asSlice()[b] + i * 2 + 1) }
+      }
+      _ = try self.noteScratch(self.homes.exitNeeds(b), st.blockExit.asSlice()[b])
+    }
+    return .Ok(true)
+  }
+
+  // Finds the ties of the function.
+  fn collect(self: &mut Self) -> Result<bool, AllocError> {
+    const f = self.homes.function
+    const st = self.homes.st
+    const weights = st.blockWeights.asSlice()
+    const order = self.homes.plan.blockOrder.asSlice()
+    var needsStack = false
+    for (var i = 0usize; i < f.arguments.len(); i++) { if (f.argumentAbi(i).byvalSize > 0) { needsStack = true } }
+    if (!needsStack) { _ = try self.tiePassed(f.arguments.asSlice(), ONCE) }
+    for (var n = 0usize; n < order.len; n++) {
+      const b = order[n]
+      const blk = f.block(b)
+      const weight = (b < weights.len ? weights[b] : 1) * ONCE + 1
+      const ids = blk.instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        const inst = f.instructionRef(ids[i])
+        if (!inst.removed) { _ = try self.tieInstruction(inst, weight) }
+      }
+      if (blk.exit == BlockExit.Return && blk.value != none()) {
+        const both: [2]u64 = { blk.value, blk.secondValue }
+        _ = try self.tiePassed(both[..], weight)
+        // The first one gets its register before the second leaves its own.
+        if (blk.secondValue != none()) { self.bar(blk.secondValue, 0) }
+      }
+      const edges = blk.edges.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        const args = edges[e].arguments.asSlice()
+        const params = f.block(edges[e].block).parameters.asSlice()
+        for (var i = 0usize; i < args.len && i < params.len; i++) {
+          if (args[i] != none()) { _ = try self.tie(args[i], @cast<usize>(params[i]), weight) }
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn isMet(self: &Self, tie: Tie) -> bool {
+    const reg = self.homes.regs[tie.a]
+    return tie.b >= FIXED ? @cast<usize>(reg) == tie.b - FIXED : self.homes.regs[tie.b] == reg
+  }
+
+  // Lists the ties of each value and where each register is taken.
+  fn index(self: &mut Self, a: AllocRef) -> Result<bool, AllocError> {
+    const count = self.homes.regs.len
+    const ties = self.ties.asSlice()
+    self.first = try Vec<usize>.zeroed(a, count + 2)
+    const first = self.first.asMutSlice()
+    for (var i = 0usize; i < ties.len; i++) {
+      first[ties[i].a + 2] += 1
+      if (ties[i].b < FIXED) { first[ties[i].b + 2] += 1 }
+    }
+    for (var v = 2usize; v < first.len; v++) { first[v] += first[v - 1] }
+    self.of = try Vec<usize>.zeroed(a, first[count + 1])
+    const of = self.of.asMutSlice()
+    for (var i = 0usize; i < ties.len; i++) {
+      of[first[ties[i].a + 1]] = i
+      first[ties[i].a + 1] += 1
+      if (ties[i].b < FIXED) {
+        of[first[ties[i].b + 1]] = i
+        first[ties[i].b + 1] += 1
+      }
+    }
+    for (var r = 0usize; r < 16; r++) { try self.held.push(Vec<Range>.new(a)) }
+    var whole: [1]Range = {}
+    for (var v = 0usize; v < count; v++) {
+      const reg = @cast<usize>(self.homes.regs[v])
+      if (reg >= 16) { continue }
+      const lives = livesOf(self.homes.st, v, &mut whole)
+      try self.held.asMutSlice()[reg].pushSlice(lives)
+    }
+    for (var r = 0usize; r < 16; r++) { slice.sortBy<Range>(self.held.asMutSlice()[r].asMutSlice(), byStart) }
+    try fillMaxUsize(&mut self.seen, count)
+    return .Ok(true)
+  }
+
+  fn tiesOf(self: &Self, value: usize) -> &[usize] {
+    const first = self.first.asSlice()
+    return self.of.asSlice()[first[value]..first[value + 1]]
+  }
+
+  fn otherEnd(self: &Self, tie: Tie, value: usize) -> usize { return tie.a == value ? tie.b : tie.a }
+
+  // Puts `value` and what it shares its register with through ties in the group.
+  fn gather(self: &mut Self, value: usize) -> Result<bool, AllocError> {
+    self.group.truncate(0)
+    self.round++
+    try self.group.push(value)
+    self.seen.asMutSlice()[value] = self.round
+    for (var i = 0usize; i < self.group.len(); i++) {
+      const at = self.group.asSlice()[i]
+      const from = self.first.asSlice()[at]
+      const to = self.first.asSlice()[at + 1]
+      for (var k = from; k < to; k++) {
+        const t = self.ties.asSlice()[self.of.asSlice()[k]]
+        const next = self.otherEnd(t, at)
+        if (t.weight == NEVER || next >= FIXED || self.seen.asSlice()[next] == self.round || !self.isMet(t)) { continue }
+        if (self.group.len() == LARGEST) { return .Ok(false) }
+        self.seen.asMutSlice()[next] = self.round
+        try self.group.push(next)
+      }
+    }
+    return .Ok(true)
+  }
+
+  // Whether `value` can live in `reg` as far as the emitter goes.
+  fn mayHold(self: &Self, value: usize, reg: u8) -> bool {
+    if (reg >= 4) { return true }
+    const kind = self.homes.function.kindOf(@cast<u64>(value))
+    if (reg < 2 && ((self.barred.asSlice()[value] >> reg & 1) != 0 || !isPassed(kind))) { return false }
+    const points = reg == 0 ? self.zero.asSlice() : reg == 1 ? self.one.asSlice() : self.homes.st.clobberXmm23Points.asSlice()
+    var whole: [1]Range = {}
+    const lives = livesOf(self.homes.st, value, &mut whole)
+    for (var k = 0usize; k < lives.len; k++) {
+      if (hasPointInRange(points, lives[k].start == 0 ? 0 : lives[k].start - 1, lives[k].end)) { return false }
+    }
+    return true
+  }
+
+  // Moves the group to `reg` if it is free there and copies go away. Values of the group share a
+  // register, so they are never live at once.
+  fn move(self: &mut Self, reg: u8) -> Result<bool, AllocError> {
+    const group = self.group.asSlice()
+    const old = self.homes.regs[group[0]]
+    if (old == reg) { return .Ok(false) }
+    var gained = 0u64
+    var lost = 0u64
+    for (var i = 0usize; i < group.len; i++) {
+      const own = self.tiesOf(group[i])
+      for (var k = 0usize; k < own.len; k++) {
+        const t = self.ties.asSlice()[own[k]]
+        const other = self.otherEnd(t, group[i])
+        if (other < FIXED && self.seen.asSlice()[other] == self.round) { continue }
+        const there = other >= FIXED ? @cast<u8>(other - FIXED) : self.homes.regs[other]
+        if (t.weight == NEVER) { if (there == reg) { return .Ok(false) } }
+        else if (there == reg) { gained += t.weight }
+        else if (there == old) { lost += t.weight }
+      }
+    }
+    if (gained <= lost) { return .Ok(false) }
+    const taken = self.held.asSlice()[@cast<usize>(reg)].asSlice()
+    var whole: [1]Range = {}
+    for (var i = 0usize; i < group.len; i++) {
+      const lives = livesOf(self.homes.st, group[i], &mut whole)
+      for (var k = 0usize; k < lives.len; k++) { if (!isFree(taken, lives[k])) { return .Ok(false) } }
+      if (!self.mayHold(group[i], reg)) { return .Ok(false) }
+    }
+    for (var m = 0usize; m < self.group.len(); m++) {
+      const value = self.group.asSlice()[m]
+      const st = self.homes.st
+      const lives = livesOf(st, value, &mut whole)
+      const both = self.held.asMutSlice()
+      for (var k = 0usize; k < lives.len; k++) {
+        const from = &mut both[@cast<usize>(old)]
+        var i = firstFrom(from.asSlice(), lives[k].start)
+        while (from.asSlice()[i].end != lives[k].end) { i++ }
+        _ = from.remove(i)
+        const to = &mut both[@cast<usize>(reg)]
+        _ = try to.insert(firstFrom(to.asSlice(), lives[k].start), lives[k])
+      }
+      self.homes.regs[value] = reg
+    }
+    return .Ok(true)
+  }
+
+  // Moves `value` to `reg`, with all it is tied to if that works and alone otherwise.
+  fn bring(self: &mut Self, value: usize, reg: u8) -> Result<bool, AllocError> {
+    if (try self.gather(value)) { if (try self.move(reg)) { return .Ok(true) } }
+    if (self.group.len() == 1) { return .Ok(false) }
+    self.group.truncate(0)
+    self.round++
+    self.seen.asMutSlice()[value] = self.round
+    try self.group.push(value)
+    return self.move(reg)
+  }
+}
+
+fn inOrder(a: usize, b: usize) -> Ordering { return a < b ? Ordering.Less : a > b ? Ordering.Greater : Ordering.Equal }
+
+fn byStart(a: &Range, b: &Range) -> Ordering { return a.start == b.start ? inOrder(a.end, b.end) : inOrder(a.start, b.start) }
+
+// The first range that starts at `start` or later.
+fn firstFrom(list: &[Range], start: usize) -> usize {
+  var lo = 0usize
+  var hi = list.len
+  while (lo < hi) {
+    const mid = lo + (hi - lo) / 2
+    if (list[mid].start < start) { lo = mid + 1 } else { hi = mid }
+  }
+  return lo
+}
+
+// Whether no range of the sorted `list` meets `range`.
+fn isFree(list: &[Range], range: Range) -> bool {
+  const at = firstFrom(list, range.start)
+  return (at == list.len || list[at].start > range.end) && (at == 0 || list[at - 1].end < range.start)
+}
+
+// Heavy ones first.
+fn byWeight(a: &Tie, b: &Tie) -> Ordering {
+  if (a.weight != b.weight) { return a.weight > b.weight ? Ordering.Less : Ordering.Greater }
+  return a.a == b.a ? inOrder(a.b, b.b) : inOrder(a.a, b.a)
+}
+
+/// Moves values of `function` to the registers that save the most copies.
+pub fn settle(a: AllocRef, function: &SsaFunction, plan: &mut FramePlan, st: &PlanState) -> Result<bool, AllocError> {
+  if (!st.hasFloatOrVec || plan.hasInlineAsm || st.hasReturnsTwice || plan.valueXmms.isEmpty()) { return .Ok(false) }
+  var regs = Vec<u8>.new(a)
+  try regs.pushSlice(plan.valueXmms.asSlice())
+  const count = regs.len()
+  var some = false
+  for (var v = 0usize; v < regs.len(); v++) { if (regs.asSlice()[v] < 16) { some = true } }
+  if (!some) { return .Ok(false) }
+  var work = Recolor {
+    .homes = Homes { .function = function, .plan = plan, .st = st, .regs = regs.asMutSlice(), .hasAvx = (plan.features & featAvx()) != 0 },
+    .ties = Vec<Tie>.new(a), .first = Vec<usize>.new(a), .of = Vec<usize>.new(a), .held = Vec<Vec<Range>>.new(a), .zero = Vec<usize>.new(a), .one = Vec<usize>.new(a),
+    .barred = try Vec<u8>.zeroed(a, count), .seen = Vec<usize>.new(a), .round = 0, .group = Vec<usize>.new(a)
+  }
+  _ = try work.collect()
+  var broken = Vec<Tie>.new(a)
+  for (var i = 0usize; i < work.ties.len(); i++) {
+    const t = work.ties.asSlice()[i]
+    if (t.weight != NEVER && !work.isMet(t)) { try broken.push(t) }
+  }
+  if (broken.isEmpty()) { return .Ok(false) }
+  _ = try work.findScratch()
+  _ = try work.index(a)
+  slice.sortBy<Tie>(broken.asMutSlice(), byWeight)
+  var moved = false
+  for (var turn = 0usize; turn < 3; turn++) {
+    var changed = false
+    for (var i = 0usize; i < broken.len(); i++) {
+      const t = broken.asSlice()[i]
+      if (work.isMet(t)) { continue }
+      if (t.b >= FIXED) {
+        if (try work.bring(t.a, @cast<u8>(t.b - FIXED))) { changed = true }
+        continue
+      }
+      if (try work.bring(t.a, work.homes.regs[t.b])) { changed = true }
+      else if (try work.bring(t.b, work.homes.regs[t.a])) { changed = true }
+    }
+    if (!changed) { break }
+    moved = true
+  }
+  if (moved) { plan.valueXmms = regs }
+  return .Ok(moved)
+}
