@@ -1,0 +1,605 @@
+//! Where the wrapper of a contract keeps what its clauses read.
+//!
+//! A clause can only mean what it says if `x` in it is the parameter `x`. The wrapper copies each incoming
+//! parameter to a place of its own, attaches the facts about its type to that place and reads it from there. These
+//! steps are read back from the finished SSA and compared with the declarations, for every kind of signature.
+import backend.ssa_function { Kind, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import c.ident as Ident
+import c.ident { IdentTable }
+import lang.layout { fieldOffsetAt, typeLayout }
+import lang.parser { DeclSession }
+import lang.stmt { TypedBody }
+import lang.type { TypeId }
+import lang.typed_tree { NO_CONST, NO_DECL, NO_EXPR, NO_INIT }
+import semantic.ctarget { CTarget }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq, startsWith }
+test import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+
+const PARAM: str = "__silk_verify_param:"
+const ABSENT: usize = ~0usize
+
+/// The place of a parameter, of `result`, of an `old` value or of a name that a pattern binds.
+pub struct Home {
+  pub local: u32,
+  pub name: u32,
+  pub ty: TypeId,
+  pub address: u64,
+}
+
+/// A place reached from a home: the bytes to skip before each load. The last load gives the value.
+pub struct Path {
+  pub root: u64,
+  pub steps: [6]u64,
+  /// Zero if the expression is no such place.
+  pub count: usize,
+}
+
+/// What the names in a wrapper stand for.
+pub struct Scope<'a> {
+  pub session: &'a DeclSession,
+  pub idents: &'a IdentTable,
+  pub body: &'a TypedBody,
+  pub target: &'a CTarget,
+  pub homes: &'a [Home],
+}
+
+const NOWHERE: Path = { .root = ~0u64, .steps = {}, .count = 0 }
+
+/// The block of an instruction and its position there.
+pub struct Site {
+  pub block: usize,
+  pub position: usize,
+}
+
+pub fn precedes(graph: &SsaGraph, before: Site, after: Site) -> bool {
+  if (before.block == after.block) { return before.position < after.position }
+  return graph.reaches(before.block) && graph.dominates(before.block, after.block)
+}
+
+fn nameOf(symbol: &[u8]) -> &[u8] {
+  if (!startsWith(symbol, PARAM)) { return "" }
+  const rest = symbol[PARAM.len..]
+  var end = 0usize
+  while (end < rest.len && rest[end] != ':') { end++ }
+  return end < rest.len ? rest[..end] : ""
+}
+
+// The local that a marker names, or an empty name for any other instruction.
+fn marked(f: &SsaFunction, instruction: usize) -> &[u8] {
+  const inst = f.instructionRef(instruction)
+  if (inst.removed || inst.operandCount != 1) { return "" }
+  if let .Call { symbol, .. } = inst.operation { return nameOf(f.symbolName(symbol)) }
+  return ""
+}
+
+fn slotOf(f: &SsaFunction, address: u64) -> usize {
+  if (address >= f.valueCount() || f.valueRef(address).definition != .InstResult) { return ABSENT }
+  const inst = f.instructionRef(f.valueRef(address).owner)
+  if (inst.removed) { return ABSENT }
+  if let .SlotAddress { slot } = inst.operation { return slot }
+  return ABSENT
+}
+
+fn isLoadOf(f: &SsaFunction, value: u64, address: u64) -> bool {
+  if (value >= f.valueCount() || f.valueRef(value).definition != .InstResult || !f.kindOf(value).isAddress()) { return false }
+  const inst = f.instructionRef(f.valueRef(value).owner)
+  if let .Load { offset, .. } = inst.operation {
+    return !inst.removed && offset == 0 && inst.operandCount == 1 && f.operandsOfInst(inst)[0] == address
+  }
+  return false
+}
+
+fn bytesOf(kind: Kind) -> u64 {
+  const count: u64 = kind.elements == 0 ? 1 : kind.elements
+  return (count * kind.bits + 7) / 8
+}
+
+// How many of `values`, in order, fill the `size` bytes at `address`. Each word starts behind the one before it. A
+// place that is larger than the type may come in between, or the one value is an address and all bytes come from there.
+// Any other use of the place gives ABSENT.
+fn filled(f: &SsaFunction, ids: &[usize], address: u64, values: &[u64], size: u64, isStaging: bool) -> usize {
+  var count = 0usize
+  var end = 0u64
+  var isDone = false
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    const args = f.operandsOfInst(inst)
+    var isUsed = false
+    for (var j = 0usize; j < args.len; j++) { if (args[j] == address) { isUsed = true } }
+    if (!isUsed) { continue }
+    if (isDone) { return ABSENT }
+    match inst.operation {
+      .Store { offset, .. } => {
+        if (args.len != 2 || args[1] != address || count >= values.len || args[0] != values[count]) { return ABSENT }
+        const bytes = bytesOf(f.kindOf(args[0]))
+        if (offset < end || (count == 0 && offset != 0) || bytes > size || offset > size - bytes) { return ABSENT }
+        end = offset + bytes
+        count++
+      },
+      .Fill { .. } => { if (!isStaging || count != 0) { return ABSENT } },
+      .CopyBytes { size: bytes, .. } => {
+        if (isStaging || count != 0 || args.len != 2 || args[0] != address || args[1] == address || bytes != size) { return ABSENT }
+        isDone = true
+        if (values.len != 0 && args[1] == values[0]) {
+          count = 1
+          continue
+        }
+        const slot = slotOf(f, args[1])
+        if (slot == ABSENT) { return ABSENT }
+        count = filled(f, ids[..i], args[1], values, f.slot(slot).size, true)
+        if (count == 0 || count == ABSENT) { return ABSENT }
+      },
+      _ => { return ABSENT },
+    }
+  }
+  return count
+}
+
+fn isAmong(slots: &[usize], slot: usize) -> bool {
+  for (var i = 0usize; i < slots.len; i++) { if (slots[i] == slot) { return true } }
+  return false
+}
+
+fn homeOf(homes: &[Home], local: u32) -> u64 {
+  for (var i = 0usize; i < homes.len; i++) { if (homes[i].local == local) { return homes[i].address } }
+  return none()
+}
+
+// The address that `instruction` writes to, without what is added to it.
+fn written(f: &SsaFunction, instruction: usize) -> u64 {
+  const inst = f.instructionRef(instruction)
+  const args = f.operandsOfInst(inst)
+  var at = none()
+  match inst.operation {
+    .Store { .. } => { if (args.len == 2) { at = args[1] } },
+    .CopyBytes { .. } | .Fill { .. } | .CopyCounted | .CopyLong | .FillCounted => { if (args.len != 0) { at = args[0] } },
+    _ => {},
+  }
+  while (at < f.valueCount() && f.valueRef(at).definition == .InstResult) {
+    const step = f.instructionRef(f.valueRef(at).owner)
+    if (!Type.isVariant(&step.operation, .Offset) && !Type.isVariant(&step.operation, .Index)) { break }
+    const base = f.operandsOfInst(step)[0]
+    if (base >= at) { break }
+    at = base
+  }
+  return at
+}
+
+/// Finds the home of each parameter, of `result` and of each `old` value. False if the wrapper does not take its
+/// parameters in the declared order, each with all of its words and its own facts, or writes to one later.
+pub fn findHomes(
+  a: AllocRef, f: &SsaFunction, body: &TypedBody, session: &DeclSession, target: &CTarget, idents: &IdentTable, homes: &mut Vec<Home>,
+) -> Result<bool, AllocError> {
+  const types = &session.types
+  const locals = body.localDecls.asSlice()
+  const arguments = f.arguments.asSlice()
+  const ids = f.block(0).instructions.asSlice()
+  var at = 0usize
+  while (at < ids.len && marked(f, ids[at]).len == 0) { at++ }
+  const entry = ids[..at]
+  // A hidden first argument says where the result goes.
+  var next: usize = arguments.len != 0 && f.argumentAbi(0).sret ? 1 : 0
+  var slots = Vec<usize>.new(a)
+  for (var i = 0usize; i < locals.len; i++) {
+    const local = &locals[i]
+    if (!local.isParam) { continue }
+    if (local.paramIndex != homes.len()) { return .Ok(false) }
+    const name: &[u8] = local.name == Ident.NONE ? "service" : idents.spelling(local.name)
+    while (at < ids.len && f.instructionRef(ids[at]).removed) { at++ }
+    if (at >= ids.len || !eq(marked(f, ids[at]), name)) { return .Ok(false) }
+    const address = f.operandsOfInst(f.instructionRef(ids[at]))[0]
+    at++
+    const node = types.valueNode(local.ty)
+    if (node.kind == .Ref && node.refFieldMask == 0) {
+      // What a whole reference leads to has facts of its own.
+      if (at + 1 >= ids.len || !eq(marked(f, ids[at + 1]), name)) { return .Ok(false) }
+      const inner = f.operandsOfInst(f.instructionRef(ids[at + 1]))[0]
+      if (!isLoadOf(f, inner, address) || f.valueRef(inner).owner != ids[at]) { return .Ok(false) }
+      at += 2
+    }
+    const size = match try typeLayout(a, types, local.ty, target) { .Some(layout) => layout.size, .None => { return .Ok(false) } }
+    if (next < arguments.len && address == arguments[next] && f.argumentAbi(next).byvalSize != 0) {
+      // The caller already made a copy for this parameter.
+      if (f.argumentAbi(next).byvalSize < size) { return .Ok(false) }
+      next++
+    } else {
+      const slot = slotOf(f, address)
+      if (slot == ABSENT || isAmong(slots.asSlice(), slot) || f.slot(slot).size < size) { return .Ok(false) }
+      const count = filled(f, entry, address, arguments[next..], size, false)
+      if (count == ABSENT || (count == 0) != (size == 0)) { return .Ok(false) }
+      next += count
+      try slots.push(slot)
+    }
+    try homes.push(Home { .local = @cast<u32>(i), .name = local.name, .ty = local.ty, .address = address })
+  }
+  if (next != arguments.len) { return .Ok(false) }
+  const parameters = homes.len()
+  const start = at
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const inside = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < inside.len; i++) {
+      const inst = f.instructionRef(inside[i])
+      if (inst.removed) { continue }
+      // Another address of the same slot could hide a use.
+      if let .SlotAddress { slot } = inst.operation {
+        for (var j = 0usize; j < parameters; j++) {
+          const home = homes.at(j).address
+          if (inst.result != home && slotOf(f, home) == slot) { return .Ok(false) }
+        }
+      }
+      if (b == 0 && i < start) { continue }
+      const into = written(f, inside[i])
+      for (var j = 0usize; j < parameters; j++) { if (into == homes.at(j).address) { return .Ok(false) } }
+      const name = marked(f, inside[i])
+      if (name.len == 0) { continue }
+      const address = f.operandsOfInst(inst)[0]
+      if (!eq(name, "result") && !startsWith(name, "old$")) {
+        // A method of an interface says once more what its `self` leads to.
+        const receiver = parameters == 0 ? none() : homes.at(0).address
+        if (b != 0 || !eq(name, "self") || !isLoadOf(f, address, receiver)) { return .Ok(false) }
+        continue
+      }
+      var which = NO_DECL
+      for (var j = 0usize; j < locals.len; j++) {
+        if (locals[j].isParam || locals[j].name == Ident.NONE || !eq(idents.spelling(locals[j].name), name)) { continue }
+        if (which != NO_DECL) { return .Ok(false) }
+        which = @cast<u32>(j)
+      }
+      if (which == NO_DECL) { return .Ok(false) }
+      const known = homeOf(homes.asSlice(), which)
+      if (known == none()) {
+        try homes.push(Home {
+          .local = which, .name = locals[which].name, .ty = locals[which].ty, .address = address
+        })
+      } else if (!isLoadOf(f, address, known)) { return .Ok(false) }
+    }
+  }
+  return .Ok(true)
+}
+
+fn through(path: Path) -> Path {
+  if (path.count == 0 || path.count == path.steps[..].len) { return NOWHERE }
+  var next = path
+  next.steps[next.count] = 0
+  next.count++
+  return next
+}
+
+/// The place that the expression `id` names: a local with a home, and fields and references from there.
+pub fn pathOf(scope: &Scope, id: u32) -> Path {
+  const types = &scope.session.types
+  const body = scope.body
+  const expr = body.typed.exprRef(id)
+  if (expr.kind == .DeclRef) {
+    if (expr.declScopeDepth == 0) { return NOWHERE }
+    for (var i = 0usize; i < scope.homes.len; i++) {
+      const home = &scope.homes[i]
+      if (home.local == expr.declId && home.name == expr.symIdent) { return Path { .root = home.address, .steps = {}, .count = 1 } }
+    }
+    return NOWHERE
+  }
+  if (expr.kind == .UnaryOp && expr.unaryOp == .Deref) {
+    return types.isPointerOrRef(body.typed.exprRef(expr.lhs).ty) ? through(pathOf(scope, expr.lhs)) : NOWHERE
+  }
+  if (expr.kind != .MemberAccess || expr.declId != NO_DECL || expr.isBitField) { return NOWHERE }
+  var path = pathOf(scope, expr.lhs)
+  var ty: TypeId = body.typed.exprRef(expr.lhs).ty
+  if (expr.isArrow) {
+    path = through(path)
+    ty = types.valueNode(ty).inner
+  }
+  const node = types.valueNode(ty)
+  if (path.count == 0 || node.kind != .Tag) { return NOWHERE }
+  const fields = types.tagRecord(node.tag).fields.asSlice()
+  const name = scope.idents.spelling(expr.symIdent)
+  for (var i = 0usize; i < fields.len; i++) {
+    if (!eq(fields[i].name.asBytes(), name)) { continue }
+    if let .Some(offset) = fieldOffsetAt(types, node.tag, scope.target, i) {
+      path.steps[path.count - 1] += offset
+      return path
+    }
+  }
+  return NOWHERE
+}
+
+/// Whether `value` is what the wrapper reads at `path`, each time after the site `after`.
+pub fn follows(f: &SsaFunction, graph: &SsaGraph, sites: &[Site], after: Site, value: u64, path: Path) -> bool {
+  var at = value
+  for (var k = path.count; k != 0; k--) {
+    if (at >= f.valueCount() || f.valueRef(at).definition != .InstResult) { return false }
+    const owner = f.valueRef(at).owner
+    const load = f.instructionRef(owner)
+    if (load.removed || load.operandCount != 1 || owner >= sites.len || sites[owner].block == ABSENT) { return false }
+    if (after.block != ABSENT && !precedes(graph, after, sites[owner])) { return false }
+    var skipped = 0u64
+    if let .Load { offset, .. } = load.operation { skipped = offset } else { return false }
+    var address = f.operandsOfInst(load)[0]
+    while (address != path.root && f.valueRef(address).definition == .InstResult) {
+      const step = f.instructionRef(f.valueRef(address).owner)
+      if let .Offset { offset } = step.operation {
+        const base = f.operandsOfInst(step)[0]
+        if (step.removed || base >= address) { return false }
+        skipped += offset
+        address = base
+      } else { break }
+    }
+    if (skipped != path.steps[k - 1]) { return false }
+    if (k == 1) { return address == path.root }
+    if (address >= at || !f.kindOf(address).isAddress()) { return false }
+    at = address
+  }
+  return false
+}
+
+fn samePath(left: &Path, right: &Path) -> bool {
+  if (left.root != right.root || left.count != right.count) { return false }
+  for (var i = 0usize; i < left.count; i++) { if (left.steps[i] != right.steps[i]) { return false } }
+  return true
+}
+
+// The place that the load of `value` reads, if the way there starts in a home.
+fn placeRead(f: &SsaFunction, value: u64, homes: &[Home]) -> Path {
+  var back: [6]u64 = {}
+  var at = value
+  for (var count = 0usize; count < back[..].len; count++) {
+    if (at >= f.valueCount() || f.valueRef(at).definition != .InstResult) { return NOWHERE }
+    const load = f.instructionRef(f.valueRef(at).owner)
+    if (load.removed || load.operandCount != 1) { return NOWHERE }
+    if let .Load { offset, .. } = load.operation { back[count] = offset } else { return NOWHERE }
+    var address = f.operandsOfInst(load)[0]
+    while (true) {
+      for (var k = 0usize; k < homes.len; k++) {
+        if (homes[k].address != address) { continue }
+        var path = Path { .root = address, .steps = {}, .count = count + 1 }
+        for (var i = 0usize; i <= count; i++) { path.steps[i] = back[count - i] }
+        return path
+      }
+      if (address >= at || f.valueRef(address).definition != .InstResult) { return NOWHERE }
+      const step = f.instructionRef(f.valueRef(address).owner)
+      if let .Offset { offset } = step.operation {
+        const base = f.operandsOfInst(step)[0]
+        if (step.removed || base >= address) { return NOWHERE }
+        back[count] += offset
+        address = base
+      } else { break }
+    }
+    at = address
+  }
+  return NOWHERE
+}
+
+/// What a piece of a contract reads: all locals, and in order those whose own value is loaded and the places.
+pub owned struct Visits {
+  all: Vec<u32>,
+  loads: Vec<u32>,
+  places: Vec<Path>,
+}
+
+impl Visits {
+  pub fn new(a: AllocRef) -> Visits {
+    return Visits {
+      .all = Vec<u32>.new(a), .loads = Vec<u32>.new(a), .places = Vec<Path>.new(a)
+    }
+  }
+
+  // The value of a field or behind a reference, if `id` names a place and more than its address is wanted.
+  fn read(self: &mut Self, scope: &Scope, id: u32, isPlace: bool) -> Result<bool, AllocError> {
+    if (isPlace || !scope.session.types.isScalar(scope.body.typed.exprRef(id).ty)) { return .Ok(true) }
+    const path = pathOf(scope, id)
+    if (path.count != 0) { try self.places.push(path) }
+    return .Ok(true)
+  }
+
+  fn note(self: &mut Self, local: u32) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self.all.len(); i++) { if (*self.all.at(i) == local) { return .Ok(true) } }
+    try self.all.push(local)
+    return .Ok(true)
+  }
+
+  /// Adds what the expression `id` reads. `isPlace` says that only its address is wanted. False if it holds something
+  /// that this does not follow, such as a name bound by a pattern or a local in an expression that is known in advance.
+  pub fn ofExpr(self: &mut Self, scope: &Scope, id: u32, isPlace: bool, isFolded: bool) -> Result<bool, AllocError> {
+    if (id == NO_EXPR) { return .Ok(true) }
+    const expr = scope.body.typed.exprRef(id)
+    const known = isFolded || expr.constValIdx != NO_CONST
+    match expr.kind {
+      .IntLit | .FloatLit | .CharLit | .StringLit | .BoolLit | .NullPtrLit | .EnumConstRef | .SizeofType | .AlignofType | .StaticVal => {
+        return .Ok(true)
+      },
+      .DeclRef => {
+        if (expr.declScopeDepth == 0) { return .Ok(true) }
+        if (homeOf(scope.homes, expr.declId) == none() || known) { return .Ok(false) }
+        if (!isPlace && scope.session.types.isScalar(expr.ty)) { try self.loads.push(expr.declId) }
+        return self.note(expr.declId)
+      },
+      .UnaryOp => {
+        const inner = match expr.unaryOp {
+          .Plus | .Minus | .BitNot | .LogNot | .Deref => false,
+          .AddrOf | .BorrowShared | .BorrowMut => true,
+          _ => { return .Ok(false) },
+        }
+        if (!try self.ofExpr(scope, expr.lhs, inner, known)) { return .Ok(false) }
+        return expr.unaryOp == .Deref ? self.read(scope, id, isPlace) : .Ok(true)
+      },
+      .BinaryOp => {
+        match expr.binaryOp {
+          .Mul | .Div | .Mod | .Add | .Sub | .Shl | .Shr | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .BitAnd | .BitXor | .BitOr | .LogAnd | .LogOr => {},
+          _ => { return .Ok(false) },
+        }
+        if (!try self.ofExpr(scope, expr.lhs, false, known)) { return .Ok(false) }
+        return self.ofExpr(scope, expr.rhs, false, known)
+      },
+      .Conditional => {
+        // Only one side of a known condition is there. A struct is passed on by its address.
+        if (scope.body.typed.exprRef(expr.lhs).constValIdx != NO_CONST || !scope.session.types.isScalar(expr.ty)) { return .Ok(false) }
+        if (!try self.ofExpr(scope, expr.lhs, false, known)) { return .Ok(false) }
+        if (!try self.ofExpr(scope, expr.rhs, false, known)) { return .Ok(false) }
+        return self.ofExpr(scope, expr.extra, false, known)
+      },
+      .Cast | .BrandWrap => { return self.ofExpr(scope, expr.lhs, false, known) },
+      .MemberAccess => {
+        if (!try self.ofExpr(scope, expr.lhs, !expr.isArrow, known)) { return .Ok(false) }
+        return self.read(scope, id, isPlace)
+      },
+      .Subscript | .SliceRange => {
+        if (!try self.ofExpr(scope, expr.lhs, false, known)) { return .Ok(false) }
+        if (!try self.ofExpr(scope, expr.rhs, false, known)) { return .Ok(false) }
+        return expr.kind == .Subscript ? .Ok(true) : self.ofExpr(scope, expr.extra, false, known)
+      },
+      .Call | .BuiltinCall => {
+        if (expr.kind == .Call && !try self.ofExpr(scope, expr.lhs, false, known)) { return .Ok(false) }
+        for (var i = 0u32; i < expr.extra; i++) {
+          if (!try self.ofExpr(scope, *scope.body.typed.callArgs.at(expr.rhs + i), false, known)) { return .Ok(false) }
+        }
+        return .Ok(true)
+      },
+      _ => { return .Ok(false) },
+    }
+  }
+
+  /// Adds what the instructions from `first` on and before `end` use of all homes but that of `except`.
+  pub fn ofCode(self: &mut Self, scope: &Scope, f: &SsaFunction, first: usize, end: usize, except: u32) -> Result<bool, AllocError> {
+    for (var i = first; i < end; i++) {
+      const inst = f.instructionRef(i)
+      if (inst.removed) { continue }
+      const args = f.operandsOfInst(inst)
+      for (var j = 0usize; j < args.len; j++) {
+        for (var k = 0usize; k < scope.homes.len; k++) {
+          if (args[j] != scope.homes[k].address || scope.homes[k].local == except) { continue }
+          try self.note(scope.homes[k].local)
+          if (Type.isVariant(&inst.operation, .Load) && scope.session.types.isScalar(scope.homes[k].ty)) {
+            try self.loads.push(scope.homes[k].local)
+          }
+        }
+      }
+      if (Type.isVariant(&inst.operation, .Load)) {
+        const path = placeRead(f, inst.result, scope.homes)
+        if (path.count != 0) { try self.places.push(path) }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Whether the code `other` reads what this clause does. It can load more places: both words of a slice that it passes on.
+  pub fn agrees(self: &Self, other: &Visits) -> bool {
+    if (self.all.len() != other.all.len() || self.loads.len() != other.loads.len()) { return false }
+    for (var i = 0usize; i < self.loads.len(); i++) { if (*self.loads.at(i) != *other.loads.at(i)) { return false } }
+    for (var i = 0usize; i < self.all.len(); i++) {
+      var isThere = false
+      for (var j = 0usize; j < other.all.len(); j++) { if (*self.all.at(i) == *other.all.at(j)) { isThere = true } }
+      if (!isThere) { return false }
+    }
+    var next = 0usize
+    for (var i = 0usize; i < other.places.len() && next < self.places.len(); i++) {
+      if (samePath(self.places.at(next), other.places.at(i))) { next++ }
+    }
+    return next == self.places.len()
+  }
+}
+
+/// Where the code that evaluates the clause of the marker `marker` starts: behind the last marker or the call before it.
+pub fn clauseStart(f: &SsaFunction, marker: usize, previous: usize, invocation: usize) -> usize {
+  var first = previous
+  if (invocation != ABSENT && invocation < marker && invocation >= first) { first = invocation + 1 }
+  for (var i = first; i < marker; i++) { if (marked(f, i).len != 0) { first = i + 1 } }
+  return first
+}
+
+/// Whether each `old` value comes from the expression in its declaration: from the same locals, and if that is a plain
+/// place, from there.
+pub fn checkOlds(
+  a: AllocRef, f: &SsaFunction, graph: &SsaGraph, sites: &[Site], scope: &Scope,
+) -> Result<bool, AllocError> {
+  const types = &scope.session.types
+  const body = scope.body
+  const homes = scope.homes
+  var start = ABSENT
+  for (var i = 0usize; i < f.instructionCount(); i++) {
+    const inst = f.instructionRef(i)
+    if (inst.removed) { continue }
+    if let .Call { symbol, .. } = inst.operation {
+      if (eq(f.symbolName(symbol), "__silk_verify_old")) {
+        if (start != ABSENT) { return .Ok(false) }
+        start = i + 1
+        continue
+      }
+    }
+    if (!startsWith(marked(f, i), "old$")) { continue }
+    if (start == ABSENT) { return .Ok(false) }
+    const first = start
+    start = ABSENT
+    const address = f.operandsOfInst(inst)[0]
+    var which = NO_DECL
+    for (var j = 0usize; j < homes.len; j++) { if (homes[j].address == address) { which = homes[j].local } }
+    if (which == NO_DECL) { return .Ok(false) }
+    const local = body.localDecls.at(which)
+    if (local.initId == NO_INIT) { return .Ok(false) }
+    const init = body.typed.getInit(local.initId)
+    if (init.kind != .Expr) { continue }
+    var read = Visits.new(a)
+    if (try read.ofExpr(scope, init.exprId, false, false)) {
+      var made = Visits.new(a)
+      try made.ofCode(scope, f, first, i, which)
+      if (!read.agrees(&made)) { return .Ok(false) }
+    }
+    const path = pathOf(scope, init.exprId)
+    if (path.count == 0 || !types.isScalar(local.ty) || types.isBitInt(local.ty)) { continue }
+    var isStored = false
+    for (var k = first; k < i; k++) {
+      const store = f.instructionRef(k)
+      const args = f.operandsOfInst(store)
+      if (store.removed || written(f, k) != address) { continue }
+      if let .Store { offset, .. } = store.operation {
+        if (isStored || offset != 0 || args[1] != address) { return .Ok(false) }
+        if (!follows(f, graph, sites, Site { .block = ABSENT, .position = 0 }, args[0], path)) { return .Ok(false) }
+        isStored = true
+      } else { return .Ok(false) }
+    }
+    if (!isStored) { return .Ok(false) }
+  }
+  return .Ok(start == ABSENT)
+}
+
+test "lang.verify a clause reads the words that came in for its parameter" {
+  const a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "homes$contract", 64))
+  f.setResult(Kind.integer(64))
+  const low = expectOk(f.argument(Kind.integer(64)))
+  const high = expectOk(f.argument(Kind.integer(64)))
+  const start = expectOk(f.newBlock())
+  f.startBlock(start)
+  const pair = expectOk(f.slotOf(16, 8))
+  _ = expectOk(f.store(low, pair, 0, 8))
+  _ = expectOk(f.store(high, pair, 8, 8))
+  const invoked = expectOk(f.call("homes", [2]u64 { low, high }[..], Kind.integer(64)))
+  const field = expectOk(f.offset(pair, 8))
+  const read = expectOk(f.load(Kind.integer(64), field, 0, 8))
+  _ = expectOk(f.ret(read))
+  _ = expectOk(f.finish())
+  const ids = f.block(start).instructions.asSlice()
+  const call = f.valueRef(invoked).owner
+  var entry = 0usize
+  while (ids[entry] != call) { entry++ }
+  // Both words, in order and nothing else.
+  expectEqual(filled(&f, ids[..entry], pair, [2]u64 { low, high }[..], 16, false), 2)
+  expectEqual(filled(&f, ids[..entry], pair, [2]u64 { high, low }[..], 16, false), ABSENT)
+  expectEqual(filled(&f, ids[..entry], pair, [2]u64 { low, high }[..], 8, false), ABSENT)
+  const graph = expectOk(SsaGraph.ofReached(a, &f))
+  var sites = Vec<Site>.new(a)
+  for (var i = 0usize; i < f.instructionCount(); i++) {
+    _ = expectOk(sites.push(Site { .block = start, .position = i }))
+  }
+  const nowhere = Site { .block = ABSENT, .position = 0 }
+  const second = Path { .root = pair, .steps = { 8 }, .count = 1 }
+  expectTrue(follows(&f, &graph, sites.asSlice(), nowhere, read, second))
+  // Another field, another parameter and a value from before the call.
+  expectFalse(follows(&f, &graph, sites.asSlice(), nowhere, read, Path { .root = pair, .steps = {}, .count = 1 }))
+  expectFalse(follows(&f, &graph, sites.asSlice(), nowhere, read, Path { .root = low, .steps = { 8 }, .count = 1 }))
+  expectTrue(follows(&f, &graph, sites.asSlice(), sites.asSlice()[call], read, second))
+  expectFalse(follows(&f, &graph, sites.asSlice(), sites.asSlice()[f.valueRef(read).owner], read, second))
+}

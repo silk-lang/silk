@@ -14,7 +14,10 @@ import lang.stmt { TypedBody }
 import lang.token_stream as TS
 import lang.type { EnumVariantSpec }
 import lang.typed_tree {
-  BinaryOpKind, BuiltinKind, ExprKind, FunctionBodyRecord, MatchBinding, MatchExprData, NO_CONST, NO_MONO_TEMPLATE, TypedExpr
+  BinaryOpKind, BuiltinKind, ExprKind, FunctionBodyRecord, MatchBinding, MatchExprData, NO_CONST, NO_DECL, NO_MONO_TEMPLATE, TypedExpr
+}
+import lang.verify.homes {
+  Home, Path, Scope, Site, Visits, checkOlds, clauseStart, findHomes, follows, pathOf, precedes
 }
 import semantic.ctarget { CTarget }
 import std.collections.vec { Vec }
@@ -127,11 +130,6 @@ fn collectMarkers(
 // A contract is lowered in statement order. A top-level conjunction
 // gets one marker per side, in evaluation order, located at that side.
 // Read the actual calls independently of the lowering code.
-struct Site {
-  block: usize,
-  position: usize,
-}
-
 const ABSENT: usize = ~0usize
 
 fn bitConstant(f: &SsaFunction, value: u64, bit: u64) -> bool {
@@ -475,11 +473,6 @@ fn guarded(
   return false
 }
 
-fn precedes(graph: &SsaGraph, before: Site, after: Site) -> bool {
-  if (before.block == after.block) { return before.position < after.position }
-  return graph.reaches(before.block) && graph.dominates(before.block, after.block)
-}
-
 struct ClauseCursor {
   propagates: bool,
   next: usize,
@@ -580,6 +573,8 @@ enum Operand {
   Negative { magnitude: u64, bits: u32 },
   // An SSA argument, or none() for the return value of the wrapped call.
   Binding { source: u64, indirect: bool, bits: u32, isSigned: bool },
+  // What the wrapper reads at a place that starts in the home of a local.
+  Place { path: Path, bits: u32, isSigned: bool },
 }
 
 enum Expected {
@@ -615,15 +610,21 @@ fn simpleSignature(record: &FunctionBodyRecord, session: &DeclSession, target: &
 }
 
 fn operandOf(
-  session: &DeclSession, idents: &IdentTable, body: &TypedBody, expr: &TypedExpr, f: &SsaFunction,
-  payload: Payload, simple: bool, bits: u32, isSigned: bool,
+  scope: &Scope, id: u32, f: &SsaFunction,
+  payload: Payload, direct: bool, bits: u32, isSigned: bool,
 ) -> Operand {
+  const session = scope.session
+  const body = scope.body
+  const expr = body.typed.exprRef(id)
+  const isPlace = expr.kind == .DeclRef || expr.kind == .MemberAccess || (expr.kind == .UnaryOp && expr.unaryOp == .Deref)
   if let .Some(n) = literalOf(session, expr) { return .Literal { .number = n } }
-  if (bits > 64 || (session.types.isBitInt(expr.ty) && expr.kind != .DeclRef)) { return .Other }
+  if (bits > 64 || (session.types.isBitInt(expr.ty) && !isPlace)) { return .Other }
   // A Boolean has one bit of information but occupies a byte in
   // the argument list and its slot. Promotions must zero-extend it.
   const boolean = session.types.isBool(expr.ty)
-  if (boolean && expr.kind != .DeclRef) { return .Other }
+  if (boolean && !isPlace) { return .Other }
+  const width = boolean ? 8u32 : bits
+  const signExtend = !boolean && isSigned
   if (isSigned && expr.kind == .UnaryOp && expr.unaryOp == .Minus && body.typed.exprRef(expr.lhs).kind == .IntLit) {
     if (expr.constValIdx == NO_CONST) { return .Invalid }
     const value = session.getConstVal(expr.constValIdx)
@@ -645,22 +646,19 @@ fn operandOf(
       if (ref.symIdent != binding.name || !session.types.isRef(binding.ty)) { return .Invalid }
       const ids = f.block(payload.block).instructions.asSlice()
       const field = f.instructionRef(ids[3 * i + 1])
-      return .Binding { .indirect = true, .source = field.result, .bits = bits, .isSigned = isSigned }
+      return .Binding { .indirect = true, .source = field.result, .bits = width, .isSigned = signExtend }
     }
   }
-  if (!simple || expr.kind != .DeclRef || expr.declScopeDepth == 0) { return .Other }
-  if (expr.declId >= body.localDecls.len()) { return .Invalid }
-  const local = body.localDecls.at(expr.declId)
-  const width = boolean ? 8u32 : bits
-  const signExtend = !boolean && isSigned
-  if (local.isParam) {
-    if (local.paramIndex >= f.arguments.len()) { return .Invalid }
-    return .Binding {
-      .indirect = false, .source = *f.arguments.at(local.paramIndex), .bits = width, .isSigned = signExtend
+  if (!isPlace) { return .Other }
+  // The result of a direct call must come from that very call.
+  if (direct && expr.kind == .DeclRef && expr.declScopeDepth != 0 && expr.declId < body.localDecls.len()) {
+    const local = body.localDecls.at(expr.declId)
+    if (!local.isParam && eq(scope.idents.spelling(local.name), "result")) {
+      return .Binding { .indirect = false, .source = none(), .bits = width, .isSigned = signExtend }
     }
   }
-  if (!eq(idents.spelling(local.name), "result")) { return .Other }
-  return .Binding { .indirect = false, .source = none(), .bits = width, .isSigned = signExtend }
+  const path = pathOf(scope, id)
+  return path.count == 0 ? Operand.Other : Operand.Place { .path = path, .bits = width, .isSigned = signExtend }
 }
 
 fn isResult(f: &SsaFunction, stored: u64, precision: Precision) -> bool {
@@ -711,45 +709,73 @@ fn initializedBy(f: &SsaFunction, graph: &SsaGraph, load: usize, address: u64, s
   return storeBlock == loadBlock || (graph.reaches(loadBlock) && graph.dominates(storeBlock, loadBlock))
 }
 
+// The contract of an interface method calls through the table, right
+// after a marker that names this contract.
+fn throughTable(f: &SsaFunction, call: usize) -> bool {
+  if (call == 0) { return false }
+  const before = f.instructionRef(call - 1)
+  if let .Call { symbol, .. } = before.operation {
+    const name = f.symbolName(symbol)
+    const prefix = "__silk_verify_dyn:"
+    return !before.removed && startsWith(name, prefix) && eq(name[prefix.len..], f.name())
+  }
+  return false
+}
+
 // The executor takes the first call to the wrapped symbol as the
-// invocation under proof. Its arguments must be the wrapper inputs,
-// in order, after any hidden result address. Even a wrapper whose
-// postcondition ignores the result must execute this call.
-fn forwardsInputs(f: &SsaFunction, graph: &SsaGraph, sites: &[Site], inputs: &[Precision]) -> Site {
+// invocation under proof. Every normal return must have passed it.
+fn invocationOf(f: &SsaFunction, graph: &SsaGraph, sites: &[Site]) -> Site {
   const missing = Site { .block = ABSENT, .position = 0 }
   for (var i = 0usize; i < f.instructionCount(); i++) {
     const call = f.instructionRef(i)
     if (call.removed) { continue }
-    if let .Call { symbol, abi, .. } = call.operation {
-      if (!wrapped(f, symbol)) { continue }
-      const site = sites[i]
-      if (site.block == ABSENT || !graph.reaches(site.block)) { return missing }
-      for (var b = 0usize; b < f.blockCount(); b++) {
-        if (f.block(b).exit == .Return && graph.reaches(b) && !graph.dominates(site.block, b)) { return missing }
-      }
-      const args = f.operandsOfInst(call)
-      var first = 0usize
-      if (abi != ABSENT) {
-        if (abi >= f.callAbiCount()) { return missing }
-        const params = f.callParameterAbisOf(abi)
-        if (params.len != 0 && params[0].sret) { first = 1 }
-      }
-      if (args.len != first + f.arguments.len() || inputs.len != f.arguments.len()) { return missing }
-      for (var j = 0usize; j < f.arguments.len(); j++) {
-        const source = *f.arguments.at(j)
-        const arg = beforeTransfer(f, args[first + j], inputs[j])
-        if (arg == none()) { return missing }
-        if (arg == source) { continue }
-        const def = f.valueRef(arg)
-        if (def.definition != .InstResult || !f.kindOf(arg).equals(f.kindOf(source))) { return missing }
-        const load = f.instructionRef(def.owner)
-        if let .Load { offset, .. } = load.operation {
-          if (load.removed || offset != 0 || load.operandCount != 1) { return missing }
-          if (!initializedBy(f, graph, def.owner, f.operandsOfInst(load)[0], source, ORDINARY)) { return missing }
-        } else { return missing }
-      }
-      return site
+    const found = match call.operation {
+      .Call { symbol, .. } => wrapped(f, symbol),
+      .CallIndirect { .. } => throughTable(f, i),
+      _ => false,
     }
+    if (!found) { continue }
+    const site = sites[i]
+    if (site.block == ABSENT || !graph.reaches(site.block)) { return missing }
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      if (f.block(b).exit == .Return && graph.reaches(b) && !graph.dominates(site.block, b)) { return missing }
+    }
+    return site
+  }
+  return missing
+}
+
+// The call must pass the wrapper inputs in order, after any hidden
+// result address. Even a wrapper whose postcondition ignores the
+// result must execute it.
+fn forwardsInputs(f: &SsaFunction, graph: &SsaGraph, sites: &[Site], inputs: &[Precision]) -> Site {
+  const missing = Site { .block = ABSENT, .position = 0 }
+  const site = invocationOf(f, graph, sites)
+  if (site.block == ABSENT) { return missing }
+  const call = f.instructionRef(f.block(site.block).instructions.asSlice()[site.position])
+  if let .Call { abi, .. } = call.operation {
+    const args = f.operandsOfInst(call)
+    var first = 0usize
+    if (abi != ABSENT) {
+      if (abi >= f.callAbiCount()) { return missing }
+      const params = f.callParameterAbisOf(abi)
+      if (params.len != 0 && params[0].sret) { first = 1 }
+    }
+    if (args.len != first + f.arguments.len() || inputs.len != f.arguments.len()) { return missing }
+    for (var j = 0usize; j < f.arguments.len(); j++) {
+      const source = *f.arguments.at(j)
+      const arg = beforeTransfer(f, args[first + j], inputs[j])
+      if (arg == none()) { return missing }
+      if (arg == source) { continue }
+      const def = f.valueRef(arg)
+      if (def.definition != .InstResult || !f.kindOf(arg).equals(f.kindOf(source))) { return missing }
+      const load = f.instructionRef(def.owner)
+      if let .Load { offset, .. } = load.operation {
+        if (load.removed || offset != 0 || load.operandCount != 1) { return missing }
+        if (!initializedBy(f, graph, def.owner, f.operandsOfInst(load)[0], source, ORDINARY)) { return missing }
+      } else { return missing }
+    }
+    return site
   }
   return missing
 }
@@ -834,7 +860,14 @@ fn matchesNegative(f: &SsaFunction, arg: u64, magnitude: u64, bits: u32) -> bool
   return false
 }
 
-fn matchesOperand(f: &SsaFunction, graph: &SsaGraph, arg: u64, expected: Operand) -> bool {
+// Where the instructions of a clause are, and the call that they come after.
+struct Scene<'a> {
+  graph: &'a SsaGraph,
+  sites: &'a [Site],
+  after: Site,
+}
+
+fn matchesOperand(f: &SsaFunction, scene: &Scene, arg: u64, expected: Operand) -> bool {
   if (Type.isVariant(&expected, .Invalid)) { return false }
   if let .Literal { number } = expected { return matchesLiteral(f, arg, number) }
   if let .Negative { magnitude, bits } = expected { return matchesNegative(f, arg, magnitude, bits) }
@@ -849,16 +882,22 @@ fn matchesOperand(f: &SsaFunction, graph: &SsaGraph, arg: u64, expected: Operand
     if let .Load { offset, .. } = load.operation {
       const args = f.operandsOfInst(load)
       if (load.removed || offset != 0 || args.len != 1 || args[0] >= at) { return false }
-      if (!indirect) { return initializedBy(f, graph, def.owner, args[0], source, precision) }
+      if (!indirect) { return initializedBy(f, scene.graph, def.owner, args[0], source, precision) }
       const ptr = f.valueRef(args[0])
       if (ptr.definition != .InstResult || !f.kindOf(args[0]).isAddress()) { return false }
       const read = f.instructionRef(ptr.owner)
       if let .Load { offset: step, .. } = read.operation {
         const parts = f.operandsOfInst(read)
-        return !read.removed && step == 0 && parts.len == 1 && parts[0] < args[0] && initializedBy(f, graph, ptr.owner, parts[0], source, ORDINARY)
+        return !read.removed && step == 0 && parts.len == 1 && parts[0] < args[0] && initializedBy(f, scene.graph, ptr.owner, parts[0], source, ORDINARY)
       }
     }
     return false
+  }
+  if let .Place { path, bits, isSigned } = expected {
+    const raw = unpromoted(f, arg, registerWidth(bits), isSigned)
+    const at = beforeFit(f, raw, Precision { .bits = bits, .isSigned = isSigned })
+    return at < f.valueCount() && f.kindOf(at).isInteger() && f.kindOf(at).bits == registerWidth(bits) &&
+      follows(f, scene.graph, scene.sites, scene.after, at, path)
   }
   return true
 }
@@ -891,15 +930,15 @@ fn expectedComparison(
 // If the common type is narrower than its register, both operands
 // must fit it, even when only one input is bit-precise. Check this
 // conversion separately from the fit to the declared type on load.
-fn matchesCompared(f: &SsaFunction, graph: &SsaGraph, arg: u64, expected: Operand, common: Precision) -> bool {
-  if (!Type.isVariant(&expected, .Binding)) { return matchesOperand(f, graph, arg, expected) }
+fn matchesCompared(f: &SsaFunction, scene: &Scene, arg: u64, expected: Operand, common: Precision) -> bool {
+  if (!Type.isVariant(&expected, .Binding) && !Type.isVariant(&expected, .Place)) { return matchesOperand(f, scene, arg, expected) }
   const original = beforeFit(f, arg, common)
-  return original != none() && matchesOperand(f, graph, original, expected)
+  return original != none() && matchesOperand(f, scene, original, expected)
 }
 
 // A cast of a single flag preserves its truth under zero extension or
 // truncation to a nonempty integer.
-fn comparison(f: &SsaFunction, graph: &SsaGraph, value: u64, relation: Predicate, width: u32, common: Precision, left: Operand, right: Operand) -> bool {
+fn comparison(f: &SsaFunction, scene: &Scene, value: u64, relation: Predicate, width: u32, common: Precision, left: Operand, right: Operand) -> bool {
   var at = value
   for (var i = 0usize; i < 4; i++) {
     if (at >= f.valueCount()) { return false }
@@ -916,7 +955,7 @@ fn comparison(f: &SsaFunction, graph: &SsaGraph, value: u64, relation: Predicate
     if let .Compare { predicate } = inst.operation {
       if (args.len != 2 || !f.kindOf(args[0]).isInteger() || !f.kindOf(args[1]).isInteger()) { return false }
       if (predicate != relation || f.kindOf(args[0]).bits != width || f.kindOf(args[1]).bits != width) { return false }
-      return width > 64 || (matchesCompared(f, graph, args[0], left, common) && matchesCompared(f, graph, args[1], right, common))
+      return width > 64 || (matchesCompared(f, scene, args[0], left, common) && matchesCompared(f, scene, args[1], right, common))
     }
     return false
   }
@@ -926,11 +965,11 @@ fn comparison(f: &SsaFunction, graph: &SsaGraph, value: u64, relation: Predicate
 // A direct Boolean clause passes the byte itself. Short-circuit
 // evaluation tests that byte against zero. Logical negation flips
 // exactly the one-bit result of this test.
-fn matchesTruth(f: &SsaFunction, graph: &SsaGraph, value: u64, binding: Operand, negated: bool) -> bool {
+fn matchesTruth(f: &SsaFunction, scene: &Scene, value: u64, binding: Operand, negated: bool) -> bool {
   if (value >= f.valueCount() || !f.kindOf(value).isInteger()) { return false }
   var flag = value
   if (f.kindOf(value).bits == 8) {
-    if (!negated) { return matchesOperand(f, graph, value, binding) }
+    if (!negated) { return matchesOperand(f, scene, value, binding) }
     flag = castInput(f, value, .ZExt, 8)
     if (flag >= value) { return false }
   }
@@ -953,18 +992,18 @@ fn matchesTruth(f: &SsaFunction, graph: &SsaGraph, value: u64, binding: Operand,
     const args = f.operandsOfInst(test)
     return !test.removed && predicate == .Ne && args.len == 2 && args[0] < flag &&
       bitConstant(f, args[1], 0) && f.kindOf(args[1]).bits == 8 && f.kindOf(args[0]).bits == 8 &&
-      matchesOperand(f, graph, args[0], binding)
+      matchesOperand(f, scene, args[0], binding)
   }
   return false
 }
 
 // A Boolean literal used as a condition can be a flag directly or
 // the comparison of its integer representation with zero.
-fn matchesValue(f: &SsaFunction, graph: &SsaGraph, flag: u64, expected: Expected) -> bool {
+fn matchesValue(f: &SsaFunction, scene: &Scene, flag: u64, expected: Expected) -> bool {
   if let .Comparison { relation, width, common, left, right } = expected {
-    return comparison(f, graph, flag, relation, width, common, left, right)
+    return comparison(f, scene, flag, relation, width, common, left, right)
   }
-  if let .Truth { binding, negated } = expected { return matchesTruth(f, graph, flag, binding, negated) }
+  if let .Truth { binding, negated } = expected { return matchesTruth(f, scene, flag, binding, negated) }
   if let .Boolean { bit } = expected {
     if (bitConstant(f, flag, bit)) { return true }
     const def = f.valueRef(flag)
@@ -982,7 +1021,7 @@ fn matchesValue(f: &SsaFunction, graph: &SsaGraph, flag: u64, expected: Expected
 // For each side after the first there are two incoming edges. Skipping
 // the side satisfies its marker but keeps the prefix false. Evaluating
 // it supplies the same flag to both positions. Return the new prefix.
-fn conjunct(f: &SsaFunction, graph: &SsaGraph, block: usize, value: u64, before: u64, expected: Expected) -> u64 {
+fn conjunct(f: &SsaFunction, scene: &Scene, block: usize, value: u64, before: u64, expected: Expected) -> u64 {
   if (value >= f.valueCount() || !f.kindOf(value).isInteger()) { return none() }
   const def = f.valueRef(value)
   if (def.definition != .InstResult || def.owner >= f.instructionCount()) { return none() }
@@ -992,9 +1031,9 @@ fn conjunct(f: &SsaFunction, graph: &SsaGraph, block: usize, value: u64, before:
   } else { return none() }
   const args = f.operandsOfInst(cast)
   if (cast.removed || args.len != 1 || args[0] >= f.valueCount() || f.kindOf(args[0]).bits != 1) { return none() }
-  if (before == none()) { return matchesValue(f, graph, args[0], expected) ? args[0] : none() }
+  if (before == none()) { return matchesValue(f, scene, args[0], expected) ? args[0] : none() }
   const params = f.block(block).parameters.asSlice()
-  const incoming = graph.predecessorsOf(block)
+  const incoming = scene.graph.predecessorsOf(block)
   if (incoming.len != 2 || params.len != 2 || params[0] != args[0] || f.kindOf(params[1]).bits != 1) { return none() }
   const left = f.block(incoming[0]).exit == .Branch ? incoming[0] : incoming[1]
   const right = left == incoming[0] ? incoming[1] : incoming[0]
@@ -1004,12 +1043,12 @@ fn conjunct(f: &SsaFunction, graph: &SsaGraph, block: usize, value: u64, before:
   if (done.exit != .Jump || done.edges.len() != 1 || done.edges.at(0).block != block) { return none() }
   const evaluate = test.edges.at(0).block
   const skip = test.edges.at(1)
-  if (skip.block != block || evaluate == block || graph.predecessorsOf(evaluate).len != 1 || !graph.dominates(evaluate, right)) { return none() }
+  if (skip.block != block || evaluate == block || scene.graph.predecessorsOf(evaluate).len != 1 || !scene.graph.dominates(evaluate, right)) { return none() }
   const skipped = skip.arguments.asSlice()
   const actual = done.edges.at(0).arguments.asSlice()
   if (skipped.len != 2 || !bitConstant(f, skipped[0], 1) || !bitConstant(f, skipped[1], 0)) { return none() }
   if (actual.len != 2 || actual[0] != actual[1] || actual[0] >= f.valueCount() || f.kindOf(actual[0]).bits != 1) { return none() }
-  return matchesValue(f, graph, actual[0], expected) ? params[1] : none()
+  return matchesValue(f, scene, actual[0], expected) ? params[1] : none()
 }
 
 pub fn checkLoweredClauses(
@@ -1040,6 +1079,8 @@ pub fn checkLoweredClauses(
       sites.asMutSlice()[ids[j]] = Site { .block = block, .position = j }
     }
   }
+  var homes = Vec<Home>.new(a)
+  if (!try findHomes(a, f, body, session, target, idents, &mut homes)) { return .Ok(false) }
   const simple = simpleSignature(record, session, target)
   var invocation = missing
   if (simple) {
@@ -1055,7 +1096,15 @@ pub fn checkLoweredClauses(
     }
     invocation = forwardsInputs(f, &graph, sites.asSlice(), inputs.asSlice())
     if (invocation.block == ABSENT) { return .Ok(false) }
+  } else {
+    invocation = invocationOf(f, &graph, sites.asSlice())
   }
+  // An effect gives its result through a tag that the pattern checks read.
+  const called = invocation.block == ABSENT ? ABSENT : f.block(invocation.block).instructions.asSlice()[invocation.position]
+  const direct = called != ABSENT && !record.effectMeta.isEffectFn && Type.isVariant(&f.instructionRef(called).operation, .Call)
+  const known = homes.len()
+  const outer = Scope { session, idents, body, target, .homes = homes.asSlice() }
+  if (!try checkOlds(a, f, &graph, sites.asSlice(), &outer)) { return .Ok(false) }
   const effect = &record.effectMeta
   const propagates = effect.isEffectFn && (effect.errTy.isValid() || effect.isSuspendible)
   var cursor = ClauseCursor { .next = 0, .previous = missing, .propagates = propagates }
@@ -1082,25 +1131,43 @@ pub fn checkLoweredClauses(
         continue
       }
       const place = placeOf(current == first ? call.span : side.span, true)
+      const previous = cursor.next
       if (!cursor.accepts(f, sites.asSlice(), &graph, marker, place)) { return .Ok(false) }
       const at = cursor.next - 1
       const site = *sites.at(at)
-      if (simple && graph.reaches(site.block)) {
+      if (invocation.block != ABSENT && graph.reaches(site.block)) {
         if (pre ? !precedes(&graph, site, invocation) : !precedes(&graph, invocation, site)) { return .Ok(false) }
       }
       var payload = Payload { .start = 0, .count = 0, .block = ABSENT }
       if (marker.variant != NO_PATTERN && !guarded(f, &graph, body, i, sites.at(at).block, propagates,
         session, target, idents.spelling(marker.variant), fields.asSlice()[marker.firstField..marker.endField], &mut payload)) { return .Ok(false) }
+      const scene = Scene { .graph = &graph, .sites = sites.asSlice(), .after = pre ? missing : invocation }
+      // The code of a clause for one variant starts behind the test of
+      // the tag and the slots of the bindings, which it reads as well.
+      var start = clauseStart(f, at, previous, called)
+      homes.truncate(known)
+      if (payload.block != ABSENT) {
+        const ids = f.block(payload.block).instructions.asSlice()
+        if (ids.len <= 3 * payload.count) { return .Ok(false) }
+        for (var j = 0usize; j < payload.count; j++) {
+          const binding = body.typed.matchBindings.at(payload.start + j)
+          try homes.push(Home {
+            .local = binding.localDeclId, .name = binding.name, .ty = binding.ty, .address = f.instructionRef(ids[3 * j]).result,
+          })
+        }
+        if (ids[3 * payload.count] > start) { start = ids[3 * payload.count] }
+      }
+      const scope = Scope { session, idents, body, target, .homes = homes.asSlice() }
       const arg = f.operandsOfInst(f.instructionRef(at))[0]
       var expected = Expected.Other
       if (side.kind == ExprKind.BoolLit) {
         if (side.constValIdx == NO_CONST) { return .Ok(false) }
         expected = .Boolean { .bit = session.getConstVal(side.constValIdx).isZero() ? 0 : 1 }
-      } else if (simple && (side.kind == .DeclRef || (side.kind == .UnaryOp && side.unaryOp == .LogNot))) {
-        const negated = side.kind == .UnaryOp
-        const input = negated ? body.typed.exprRef(side.lhs) : side
-        if (input.kind == .DeclRef && session.types.isBool(input.ty)) {
-          const binding = operandOf(session, idents, body, input, f, payload, simple, 1, false)
+      } else if (side.kind == .DeclRef || side.kind == .MemberAccess || side.kind == .UnaryOp) {
+        const negated = side.kind == .UnaryOp && side.unaryOp == .LogNot
+        const id = negated ? side.lhs : current
+        if (session.types.isBool(body.typed.exprRef(id).ty)) {
+          const binding = operandOf(&scope, id, f, payload, direct, 1, false)
           if (!Type.isVariant(&binding, .Other)) { expected = .Truth { .binding = binding, .negated = negated } }
         }
       } else if (side.kind == ExprKind.BinaryOp) {
@@ -1116,19 +1183,27 @@ pub fn checkLoweredClauses(
               const signedX = types.isSignedInteger(x, target)
               const signedY = types.isSignedInteger(y, target)
               expected = expectedComparison(side.binaryOp, aWidth, bWidth, signedX, signedY, types.isBitInt(x) && types.isBitInt(y),
-                operandOf(session, idents, body, body.typed.exprRef(side.lhs), f, payload, simple, aWidth, signedX),
-                operandOf(session, idents, body, body.typed.exprRef(side.rhs), f, payload, simple, bWidth, signedY))
+                operandOf(&scope, side.lhs, f, payload, direct, aWidth, signedX),
+                operandOf(&scope, side.rhs, f, payload, direct, bWidth, signedY))
             }
           },
           _ => {},
         }
       }
       if (current != first) {
-        before = conjunct(f, &graph, sites.at(at).block, arg, before, expected)
+        before = conjunct(f, &scene, sites.at(at).block, arg, before, expected)
         if (before == none()) { return .Ok(false) }
         const cast = sites.at(f.valueRef(arg).owner)
         if (cast.block != sites.at(at).block || cast.position >= sites.at(at).position) { return .Ok(false) }
-      } else if (!matchesValue(f, &graph, arg, expected)) { return .Ok(false) }
+      } else if (!matchesValue(f, &scene, arg, expected)) { return .Ok(false) }
+      // Whatever else the clause computes, it must read the locals it
+      // names.
+      var read = Visits.new(a)
+      if (try read.ofExpr(&scope, current, false, false)) {
+        var made = Visits.new(a)
+        try made.ofCode(&scope, f, start, at, NO_DECL)
+        if (!read.agrees(&made)) { return .Ok(false) }
+      }
       if (rest.isEmpty()) { break }
       current = match rest.pop() { .Some(id) => id, .None => { return .Ok(false) } }
     }
@@ -1270,15 +1345,17 @@ test "lang.verify checks both incoming flags of a short-circuit clause" {
   _ = expectOk(f.ret(value))
   _ = expectOk(f.finish())
   const graph = expectOk(SsaGraph.ofReached(a, &f))
-  expectEqual(conjunct(&f, &graph, end, value, x, .Other), prefix)
-  expectEqual(conjunct(&f, &graph, end, value, y, .Other), none())
+  const nowhere = Site { .block = ABSENT, .position = 0 }
+  const scene = Scene { .graph = &graph, .sites = [0]Site {}[..], .after = nowhere }
+  expectEqual(conjunct(&f, &scene, end, value, x, .Other), prefix)
+  expectEqual(conjunct(&f, &scene, end, value, y, .Other), none())
   f.setArgument(start, 1, 1, yes)
-  expectEqual(conjunct(&f, &graph, end, value, x, .Other), none())
+  expectEqual(conjunct(&f, &scene, end, value, x, .Other), none())
   f.setArgument(start, 1, 1, no)
   f.setArgument(evaluate, 0, 0, yes)
-  expectEqual(conjunct(&f, &graph, end, value, x, .Other), none())
+  expectEqual(conjunct(&f, &scene, end, value, x, .Other), none())
   f.setArgument(evaluate, 0, 1, yes)
-  expectEqual(conjunct(&f, &graph, end, value, x, .Boolean { .bit = 0 }), none())
+  expectEqual(conjunct(&f, &scene, end, value, x, .Boolean { .bit = 0 }), none())
 }
 
 test "lang.verify checks the promoted width and signedness of a clause comparison" {
@@ -1333,6 +1410,9 @@ test "lang.verify checks the promoted width and signedness of a clause compariso
   for (var i = 0usize; i < f.instructionCount(); i++) {
     _ = expectOk(sites.push(Site { .block = start, .position = i }))
   }
+  const scene = Scene {
+    .graph = &graph, .sites = sites.asSlice(), .after = Site { .block = ABSENT, .position = 0 }
+  }
   expectTrue(matchesNegative(&f, negSigned, 128, 8))
   expectFalse(matchesNegative(&f, negUnsigned, 128, 8))
   expectFalse(matchesNegative(&f, negSigned, 127, 8))
@@ -1345,18 +1425,18 @@ test "lang.verify checks the promoted width and signedness of a clause compariso
   const fromZ = Operand.Binding { .indirect = false, .source = z, .bits = 8, .isSigned = true }
   const fromCall = Operand.Binding { .indirect = false, .source = none(), .bits = 8, .isSigned = true }
   const negation = Expected.Truth { .binding = fromZ, .negated = true }
-  expectTrue(matchesValue(&f, &graph, inverted, negation))
-  expectFalse(matchesValue(&f, &graph, tested, negation))
+  expectTrue(matchesValue(&f, &scene, inverted, negation))
+  expectFalse(matchesValue(&f, &scene, tested, negation))
   f.setOperand(f.valueRef(tested).owner, 0, returned)
-  expectFalse(matchesValue(&f, &graph, inverted, negation))
+  expectFalse(matchesValue(&f, &scene, inverted, negation))
   f.setOperand(f.valueRef(tested).owner, 0, input)
   const clause = expectedComparison(.Eq, 8, 8, true, true, false, fromCall, fromZ)
-  expectTrue(matchesValue(&f, &graph, same, clause))
-  expectFalse(matchesValue(&f, &graph, repeated, clause))
-  expectFalse(matchesOperand(&f, &graph, extended, fromCall))
-  expectFalse(matchesOperand(&f, &graph, extended, .Binding { .indirect = false, .source = z, .bits = 8, .isSigned = false }))
-  expectTrue(matchesOperand(&f, &graph, field, .Binding { .indirect = true, .source = second, .bits = 8, .isSigned = false }))
-  expectFalse(matchesOperand(&f, &graph, field, .Binding { .indirect = true, .source = first, .bits = 8, .isSigned = false }))
+  expectTrue(matchesValue(&f, &scene, same, clause))
+  expectFalse(matchesValue(&f, &scene, repeated, clause))
+  expectFalse(matchesOperand(&f, &scene, extended, fromCall))
+  expectFalse(matchesOperand(&f, &scene, extended, .Binding { .indirect = false, .source = z, .bits = 8, .isSigned = false }))
+  expectTrue(matchesOperand(&f, &scene, field, .Binding { .indirect = true, .source = second, .bits = 8, .isSigned = false }))
+  expectFalse(matchesOperand(&f, &scene, field, .Binding { .indirect = true, .source = first, .bits = 8, .isSigned = false }))
   // Five fits three unsigned bits. Sign-extending those bits gives -3.
   const three = Precision { .bits = 3, .isSigned = false }
   expectEqual(beforeFit(&f, fitted, three), input)
@@ -1367,11 +1447,11 @@ test "lang.verify checks the promoted width and signedness of a clause compariso
   expectEqual(beforeFit(&f, asUnsigned, three), none())
   expectTrue(matchesLiteral(&f, asUnsigned, 5))
   expectFalse(matchesLiteral(&f, asSigned, 5))
-  expectTrue(matchesValue(&f, &graph, less, expectedComparison(.Lt, 8, 16, false, false, false, .Other, .Literal { .number = 5 })))
-  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Lt, 8, 16, false, false, false, .Other, .Literal { .number = 6 })))
-  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Lt, 8, 16, false, false, false, .Literal { .number = 5 }, .Other)))
-  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Lt, 32, 32, true, false, false, .Other, .Other)))
-  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Lt, 7, 7, true, true, true, .Other, .Other)))
-  expectTrue(matchesValue(&f, &graph, less, expectedComparison(.Lt, 7, 23, false, true, true, .Other, .Other)))
-  expectFalse(matchesValue(&f, &graph, less, expectedComparison(.Le, 7, 23, false, true, true, .Other, .Other)))
+  expectTrue(matchesValue(&f, &scene, less, expectedComparison(.Lt, 8, 16, false, false, false, .Other, .Literal { .number = 5 })))
+  expectFalse(matchesValue(&f, &scene, less, expectedComparison(.Lt, 8, 16, false, false, false, .Other, .Literal { .number = 6 })))
+  expectFalse(matchesValue(&f, &scene, less, expectedComparison(.Lt, 8, 16, false, false, false, .Literal { .number = 5 }, .Other)))
+  expectFalse(matchesValue(&f, &scene, less, expectedComparison(.Lt, 32, 32, true, false, false, .Other, .Other)))
+  expectFalse(matchesValue(&f, &scene, less, expectedComparison(.Lt, 7, 7, true, true, true, .Other, .Other)))
+  expectTrue(matchesValue(&f, &scene, less, expectedComparison(.Lt, 7, 23, false, true, true, .Other, .Other)))
+  expectFalse(matchesValue(&f, &scene, less, expectedComparison(.Le, 7, 23, false, true, true, .Other, .Other)))
 }

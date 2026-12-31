@@ -1449,15 +1449,48 @@ questions. A separate check covered unsigned widths 1 through 64 and
 signed widths 2 through 64. All 127 correct identities proved and all
 127 wrong ones failed in both modes on each target.
 
+### Checking which parameter a clause reads
+
+Until now the operands of a clause were traced only in direct
+comparisons and Boolean clauses, and mostly only if every parameter was
+an integer. Four faults in private compiler builds showed what
+this left open. All claims below are false, and the previous verifier
+proved each on all four targets in both modes.
+
+| Fault | False proofs |
+|---|---|
+| A clause reads an earlier parameter of the same type | 20 |
+| The type markers of two parameters are exchanged | 1 |
+| A clause reads the field at offset 8 from offset 0 | 5 |
+| An `old` value is taken from an earlier parameter | 3 |
+
+They include slices, structures, references, methods and effects, as well
+as calls, sums, casts, indexing and conditional expressions. Six of the
+first group are pattern postconditions. The [checks of homes, places and
+names](proof-certificates.md#checking-where-a-clause-reads-its-parameters)
+now reject all 29. One unit test covers the order of the incoming words,
+the offset of a field and a value read before the call.
+
+A mismatch is an error, so refusing valid code is the main risk. Another
+282 valid programs combine 54 parameter types, 13 forms of clauses,
+patterns, effects, generics, interfaces and closures. Their output is
+the same as before on each target. So are the outcomes of the standard
+library, also with `--check-solver` on Linux, and of the compiler's own
+contracts on Linux and macOS. The known gaps did not change.
+Z3 contradicted none of 2,178 questions, and 5,238 generated contracts gave
+no wrong verdict. As before, the strict Linux run leaves 49 library
+contracts unknown.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Establish how each returned word and byte corresponds to the declared
-   source result. Check how scalar stores and parameter markers
-   relate to the incoming values and the declared parameter order.
-3. Check typed expressions against source clauses, their values in SSA,
+   source result. Compare the text of each type marker with the
+   declared type.
+3. Check typed expressions against source clauses, what a clause
+   computes from the values it reads,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule
    out aliasing. Track which steps still depend on those assumptions.

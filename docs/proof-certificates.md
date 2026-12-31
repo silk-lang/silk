@@ -104,8 +104,11 @@ For a parameterless `const fn` the parser preserves the wrapper's
 call of its own function when a runtime call is allowed. Otherwise
 constant evaluation can erase the body that needs verification.
 The check assumes well-formed SSA and the calling convention metadata.
-Indirect dispatch, effects and general aggregate arguments still need
-separate reasoning.
+For every other signature the order of clauses and invocation is
+checked in the same way, once the invocation is recognized. The values
+passed to it are traced by the executor instead. [Where the parameters
+are kept](#checking-where-a-clause-reads-its-parameters) is checked for
+all signatures.
 
 For comparisons in registers up to 64 bits the checker traces direct
 references to integer parameters and `result` back through a load and
@@ -190,7 +193,8 @@ order, including within a block. Two exceptions matter.
   stored address. This includes comparisons in effect functions.
   The check relies on the shared layout routines, typed resolution
   of the operand and the assumptions about indirect writes above.
-  It does not trace arbitrary computations on a field.
+  A clause that computes with a field must still read the right names,
+  [as described below](#checking-where-a-clause-reads-its-parameters).
 * An effect operation can fail or be interrupted. An ordinary
   postcondition can be absent on returns confined to the nonzero arm
   of a test against zero, when the zero arm leads to the marker.
@@ -213,6 +217,44 @@ a compound result is correct, or that payload bindings and marker
 operands compute the original expressions. A path that never reaches a return still
 needs separate termination and safety checks. Loop clauses are outside
 this check.
+
+### Checking where a clause reads its parameters
+
+A clause means what it says only if `x` in it is the parameter `x`.
+[`homes.silk`](../compiler/src/lang/verify/homes.silk) checks this in
+three steps for every wrapper, whatever the types of its parameters.
+A mismatch stops verification in both modes.
+
+1. **Each parameter has one home.** The declared parameters are visited
+   in order. Each needs a stack slot with a single address, or the copy
+   that the caller made for it. The incoming words must fill that slot
+   in order, without overlap and inside the size of the type. The type
+   markers on the slot must carry the name of the parameter. All
+   incoming words must be used, and nothing may write directly to a
+   home after its markers. `result` and the `old` values get their homes
+   from their own markers. The names bound by a pattern get theirs from
+   the slots at the start of the selected arm.
+2. **A compared place is read exactly.** For an operand such as `x`,
+   `*p`, `s.len` or `self.a.b` the checker derives the home, the field
+   offsets and the references to follow. It takes these from the typed
+   expression and the target layout. The SSA value must come from
+   precisely those loads. In a postcondition each of them must come after
+   the invocation.
+3. **Other clauses read the names they contain.** The expression and
+   the code between two markers must use the same set of locals. They
+   must load scalar locals in the same order, and the fields named in
+   the expression must be read in that order too. This covers calls,
+   arithmetic, indexing and conditional expressions. The initializers of
+   `old` values are checked in the same way.
+
+The third step does not establish what the code computes with the values.
+It skips an expression with a part that it does not follow, such as a
+nested `match`, a closure, a condition known in advance or a local in
+a constant expression. If two operands are passed by address, as with two
+structures given to a function, it does not detect that they changed
+places. The steps also rely on typed name resolution, the layout routines
+and the absence of indirect writes to a home. The text of a type marker
+is not compared with the declared type.
 
 ## Checking the original solver question
 

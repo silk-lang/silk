@@ -455,6 +455,7 @@ This part is for people who change the verifier. The compiler has contracts in i
 | `lang/contract_clauses.silk`, `lang/contract_weave.silk` | What counts as a clause, and the code it becomes |
 | `lang/lower_ssa/contracts.silk` | Markers in the SSA for clauses, bounds and the shape of parameters |
 | `shape.silk` | The shape of parameters and arguments in the names of these markers |
+| `clauses.silk`, `homes.silk` | Whether the SSA of a contract holds each clause of the source, and whether each reads the parameters it names |
 | `run.silk`, `audit.silk`, `report.silk` | The command, its scope, the messages and the exit status |
 | `load.silk`, `unit.silk` | Finding and lowering the functions that proofs need |
 | `names.silk`, `foreign.silk` | Symbols that a module names itself, and what C sources and linked files define |
