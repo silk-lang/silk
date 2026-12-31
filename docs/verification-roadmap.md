@@ -1370,13 +1370,29 @@ result copy work on the four targets in both modes. Z3 agreed on
 1,408 questions. Those questions check the formulas emitted by Silk.
 The copy record itself is checked in the verifier.
 
+### Remembering arguments before the first copy
+
+A private build wrote the second input into the first before making a
+private copy. Comparing the two areas afterward accepted four false
+postconditions in both modes on Linux x86-64 and wasm64. Saving the
+original histories now leaves those calls and their four correct
+counterparts unknown. The existing method test confirms the two final
+areas match but the saved history detects the change.
+
+On the same targets the complete copy record also allowed the checker
+to handle 129-byte and 4,096-byte arguments at frame entry. For each
+size, two correct contracts proved and a false one failed. The macOS
+arm64 and Windows x86-64 examples used a separate copy in the wrapper
+and still stayed open for these sizes. The 255 intact cases kept their
+outcomes on all four targets in both modes. Z3 agreed on 1,444 questions.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Establish how each returned word and byte corresponds to the declared
-   source result. Account for the state of arguments before a copy.
+   source result. Account for large argument copies in the wrapper.
 3. Check typed expressions against source clauses, their values in SSA,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule

@@ -346,15 +346,19 @@ A missing range, size over the limit for distinct addresses or a gap
 encountered on a read leaves the comparison open.
 
 When the calling convention requires another private copy on frame
-entry, both modes check it immediately after installing the argument.
-The executor saves the next region index before each copy. The actual
-argument must name the base of the stack slot created at that index,
-with the declared size. The slot must be distinct from the source.
-The checker compares its bytes with those reached from the supplied
-argument at the same position using the rule above. Two identical
-arguments still require separate new slots. This covers both entry
-into a body and use of a contract. Setting up symbolic inputs to prove
-a contract does not perform this extra copy.
+entry, the checker records the position, address and memory history
+of every by-value argument before copying any of them. It saves the
+next region index immediately before each copy. After all arguments
+have been installed, each source must still have its original history
+and each received argument must name the base of the live stack slot
+created at the expected index with the declared size. Two identical
+arguments still require separate new slots.
+
+The checker compares up to 128 bytes as above. For larger arguments
+the new slot must contain exactly one copy of the source range on top
+of the slot's initial history, using the record check below. This
+covers both entry into a body and use of a contract. Setting up symbolic
+inputs to prove a contract does not perform this extra copy.
 
 When using a contract for a call with a result in memory, the checker
 takes the destination from the original call's first argument in SSA,
@@ -391,9 +395,9 @@ is separate from external checks of the exported solver questions.
 
 The argument relies on the mapping from a parameter to its storage,
 the incoming ABI size and the memory model. In particular the model
-must give new regions distinct identities and the copy operation must
-preserve the source. Comparing the source after copying would miss a
-change that altered both areas identically.
+must give new regions distinct identities and preserve the meaning of
+a saved history. It still matters which values the wrapper supplied
+before frame entry.
 
 A floating-point register must preserve its entire bit pattern
 from the contract to the body. Both modes use bit-vector equality.
