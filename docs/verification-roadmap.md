@@ -1481,6 +1481,38 @@ Z3 contradicted none of 2,178 questions, and 5,238 generated contracts gave
 no wrong verdict. As before, the strict Linux run leaves 49 library
 contracts unknown.
 
+### Checking the clauses of loops
+
+Loop clauses were outside all of these checks. Faults in private compiler
+builds were tried on 50 small programs, each with a false claim or a call
+that never returns. The intact compiler accepts none of the claims.
+The outcomes were the same on all four targets in both modes.
+
+| Fault | False postconditions or safety | Endless calls marked `proved` | False clauses accepted |
+|---|---|---|---|
+| All markers of a loop count as false | 7 | 5 | 10 |
+| Only a `decreases` counts as false | 7 | 5 | 10 |
+| The condition of a loop is lost, or joined with `or` | 6, `partial` | | |
+| A `while let` does not leave its loop | 1, `partial` | | |
+| A loop with an exit is taken for one without | 2, `partial` | | |
+| An `invariant` is lost | | | 7 |
+| An `invariant` reads another variable | | | 3 |
+| The second side of an `&&` is lost | | | 1 |
+| An `invariant` becomes `true` | | | 7 |
+| The operands of a `decreases` are exchanged | | | 1 |
+
+A lost or changed `decreases` gives `partial` or no proof. The [checks of
+loop clauses](proof-certificates.md#checking-loop-clauses) reject
+all of these except the last two, which change what a clause computes.
+With the fault of the exit nothing is rejected, but the two claims
+are no longer accepted. One unit test covers the value that a loop goes
+on with.
+
+Another 339 valid programs cover all kinds of loops, 38 forms of clauses,
+integer types, slices, closures, effects, generics, interfaces and
+code that nothing reaches. All have the same output as before on each
+target.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
