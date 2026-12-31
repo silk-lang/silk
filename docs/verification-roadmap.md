@@ -1726,6 +1726,43 @@ passes on was compared in halves with the original, and these are not
 written alike. If they differ, all 16 bytes are compared at once. An exact
 width above 64 bits, such as `u100`, stays `unknown` there.
 
+### Elements, floats and `match` in clauses
+
+The walk through a clause accepted all elements, ranges, floats, `match`
+and pointers without looking at them. Faults in private compiler builds,
+each only inside clauses, proved these claims. All are false when the
+functions run. Each was `proved` on all four targets in both modes.
+
+| Fault | False claims |
+|---|---|
+| Another float operation, comparison or literal | 11 |
+| Another conversion to or from a float | 6 |
+| Another index, element size or base | 12 |
+| Another start, length or element size of a range | 6 |
+| `match` with cases, arms or bindings exchanged | 6 |
+| `!=` for `==` with `str` or pointers, pointer offsets not scaled | 5 |
+| Another field of an element or a call result | 2 |
+| Exchanged arguments that are elements, ranges or floats | 4 |
+
+The [walk](proof-certificates.md#checking-what-a-clause-computes) now
+rejects all 52. It also rejects 10 more with unordered for ordered
+comparisons and similar faults, which the solver did not prove. In
+[clauses of loops](proof-certificates.md#checking-loop-clauses), another
+variable in a closure, an effect or a `static for`, and one in a large
+structure passed in memory on x86-64 Linux, made a false `invariant` pass.
+These are rejected too. One unit test got a second clause for this, with
+the index, size and base of an element and the comparison of two floats.
+
+The check refused none of 59,377 random functions on each of the four
+targets. Their clauses nest elements, ranges, floats, `match`, pointers and
+text, and a part of them are in loops inside closures, effects, a
+`static for` or an arm. The outcomes of 8,134 more are the same as before.
+So are those of the standard library, the compiler's own contracts, the known
+gaps and about 2,000 programs of the earlier sections. Another 960 programs
+use rarer forms. 15 of them were refused before: the check of names did not
+know a condition with the address of a local on one side, as in
+`(b ? r : &x).f`. They are accepted now, without that check for the clause.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
@@ -1735,7 +1772,7 @@ width above 64 bits, such as `u100`, stays `unknown` there.
    source result. Compare what is noted about the arguments of a call
    through an address with their types.
 3. Check typed expressions against source clauses, what a clause
-   computes with floats, elements and `match`,
+   computes with builtins, blocks and structures,
    pattern and effect guards, paths that end early,
    selection of memory histories at calls and assumptions that rule
    out aliasing. Track which steps still depend on those assumptions.
