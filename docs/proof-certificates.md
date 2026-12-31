@@ -360,10 +360,11 @@ to come first in its block and give the right number.
 The lowering no longer states that nothing follows a loop without an exit
 in an expression. The proof has to show it.
 
-What a clause computes from the values it reads is not compared, so an
-inverted comparison is not found. Names are not checked in closures,
-effects and the body of a `static for`, or for variables without a stack
-slot of their own. The check does not compare the blocks that the last
+The sides of an `&&` must be joined as in other contracts, and each
+marker is followed back as described in [what a clause
+computes](#checking-what-a-clause-computes), with the same limits. Names
+are not checked in closures, effects and the body of a `static for`, or
+for variables without a stack slot of their own. The check does not compare the blocks that the last
 branch leads to with the source.
 
 ## Checking the original solver question

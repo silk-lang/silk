@@ -1594,6 +1594,10 @@ The outcomes were the same on all four targets in both modes.
 A lost or changed `decreases` gives `partial` or no proof. The [checks of
 loop clauses](proof-certificates.md#checking-loop-clauses) reject
 all of these except the last two, which change what a clause computes.
+Loop clauses now also go through the [walk for other
+clauses](proof-certificates.md#checking-what-a-clause-computes), which
+rejects these two. It also rejects three false clauses that were proved
+with `-` for `+`, the wrong extension or another number for a literal.
 With the fault of the exit nothing is rejected, but the two claims
 are no longer accepted. One unit test covers the value that a loop goes
 on with.
