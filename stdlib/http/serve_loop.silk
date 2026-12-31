@@ -18,7 +18,8 @@
 // the turn of that. So a wait depends on how many others are ready, and not on
 // how much they want or how often they come back.
 import std.http.head as head { Head, Header, HttpError }
-import std.http.serve_http1 { Chunks, Reply, expectsContinue, reject }
+import std.http.stream { Producer, Upload }
+import std.http.serve_http1 { Chunks, Reply, expectsContinue, reject, deny }
 import std.http.serve_crew { Place, STUCK_MS }
 import std.http.http2_frame { PREFACE }
 import std.http.serve_http2 { Context, LINGER_MS, Lists, Session, Standing, Wire }
@@ -172,6 +173,9 @@ pub owned struct Conn<T> {
   seen: usize,
   need: usize,
   chunks: Chunks,
+  // At most one of each on HTTP/1. Storage is lazy.
+  producer: Vec<Producer>,
+  upload: Vec<Upload>,
   // Unsent output, followed by held.
   output: ByteBuf,
   sent: usize,
@@ -186,6 +190,7 @@ impl<T> Conn<T> {
   fn new(a: AllocRef, generation: u32) -> Self {
     return {
       .io = .None, .generation = generation, .phase = Phase.Free, .input = ByteBuf.new(a), .output = ByteBuf.new(a),
+      .producer = Vec<Producer>.new(a), .upload = Vec<Upload>.new(a),
       .held = Held.none(), .chunks = Chunks.new(0), .parts = Vec<Assembly>.new(a),
       .session = Vec<Session>.new(a), .later = Vec<Later>.new(a),
     }
@@ -539,7 +544,8 @@ impl<'a, T: Transport> Loop<'a, T> {
       // The connection may be gone.
       var i = match self.find(answer.token) { .Some(i) => i, .None => { continue }, }
       var conn = &mut self._conns.asMutSlice()[i]
-      if (conn.phase == Phase.Http2) conn.session.asMutSlice()[0].fulfil(answer)
+      if (conn.phase == Phase.Http2) conn.session.asMutSlice()[0].fulfil(answer, self._turn.now)
+      else if (conn.producer.len() != 0) conn.producer.asMutSlice()[0].resume(answer)
       else if (conn.phase == Phase.Away) conn.later.asMutSlice()[0].answer = .Some(answer)
       else continue
       self.push(i)
@@ -985,8 +991,9 @@ impl<'a, T: Transport> Loop<'a, T> {
       self.suspend(i)
       return
     }
-    var reads = conn.blocked == conn.turned
-    self._poller.want(@cast<u64>(i + SLOTS), reads, !reads)
+    var parked = conn.producer.len() != 0 && conn.producer.asSlice()[0].parked()
+    var reads = !parked && conn.blocked == conn.turned
+    self._poller.want(@cast<u64>(i + SLOTS), reads, !reads && !parked)
     var wait = Wait.Linger
     var ms = LINGER_MS
     if (conn.blocked) {
@@ -1018,7 +1025,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         ms = @cast<u64>(begun ? self._options.bodyMs : (conn.pinged ? self._options.headMs : self._options.idleMs))
       }
     } else if (conn.phase != Phase.Linger) {
-      var idle = conn.requests != 0 && conn.input.isEmpty()
+      var idle = parked || (conn.requests != 0 && conn.input.isEmpty())
       wait = idle ? Wait.Idle : Wait.Head
       ms = @cast<u64>(idle ? self._options.idleMs : self._options.headMs)
     }
@@ -1045,6 +1052,28 @@ impl<'a, T: Transport> Loop<'a, T> {
       if (conn.blocked) {
         if (!self.resume(i)) return false
         if (self._conns.asSlice()[i].blocked) return true
+        continue
+      }
+      if (conn.producer.len() != 0) {
+        if (conn.producer.asSlice()[0].parked()) return !conn.ending && !self._draining
+        if (self._turn.spent || turns == 0) {
+          self._turn.spent = true
+          return true
+        }
+        turns--
+        self._turn.step()
+        var base = self._output.len()
+        var more = match conn.producer.asMutSlice()[0].step(&mut self._output, &mut self._mail, (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS)) {
+          .Ok(next) => next,
+          .Err(_) => {
+            self._output.truncate(base)
+            return false
+          },
+        }
+        if (!more) conn.producer.clear()
+        else if (conn.producer.asSlice()[0].parked()) return !conn.ending && !self._draining
+        conn.renew = true
+        if (!self.flush(i, base, false)) return false
         continue
       }
       if (conn.phase == Phase.Away) {
@@ -1224,6 +1253,10 @@ impl<'a, T: Transport> Loop<'a, T> {
     while (true) {
       var conn = &mut self._conns.asMutSlice()[i]
       conn.more = false
+      if (conn.producer.len() != 0) {
+        conn.more = pos < end
+        break
+      }
       if (pos == end) break
       if (conn.closing) {
         // Nobody will answer what follows the last request.
@@ -1244,14 +1277,40 @@ impl<'a, T: Transport> Loop<'a, T> {
       var used: usize = 0
       var seen: usize = 0
       if (conn.phase == Phase.Body) {
-        if (end - pos < conn.need) break
+        if (end - pos < conn.need) {
+          if (conn.upload.len() != 0) {
+            var from = pos + conn.seen
+            if (end > from) {
+              if let .Err(e) = conn.upload.asMutSlice()[0].feed(data[from..end], false) {
+                self.refuse(i, e, false)
+                continue
+              }
+              conn.need -= end - from
+              end = from
+            }
+          }
+          break
+        }
         used = conn.need
         bodyEnd = used
       } else if (conn.phase == Phase.Chunked) {
         var len: usize = 0
-        match conn.chunks.step(data[pos..end], &mut len, self._options.maxBody) {
+        var limit = self._options.maxBody
+        if (conn.upload.len() != 0) limit -= conn.upload.asSlice()[0].state.count
+        match conn.chunks.step(data[pos..end], &mut len, limit) {
           .Ok(done) => {
             if (!done) {
+              if (conn.upload.len() != 0) {
+                var from = pos + conn.chunks.headSize()
+                var to = pos + conn.chunks.end()
+                if (to > from) {
+                  if let .Err(e) = conn.upload.asMutSlice()[0].feed(data[from..to], false) {
+                    self.refuse(i, e, false)
+                    continue
+                  }
+                  len = conn.chunks.consume(data[pos..end], len)
+                }
+              }
               end = pos + len
               break
             }
@@ -1290,6 +1349,27 @@ impl<'a, T: Transport> Loop<'a, T> {
             },
           }
         }
+        if (Type.isVariant(self._options.consume, .Some) || Type.isVariant(self._options.upload, .Some)) {
+          var sinkChoice: Option<Upload> = .None
+          if let .Some(choose) = self._options.consume {
+            var request = Request.http1(&h, "")
+            sinkChoice = match choose(&request, self._a) {
+              .Ok(choice) => choice, .Err(status) => {
+                conn.closing = true
+                conn.linger = true
+                deny(&mut self._output, status)
+                continue
+              },
+            }
+          } else if let .Some(selectUpload) = self._options.upload { sinkChoice = selectUpload(&h, self._a) }
+          if let .Some(sink) = sinkChoice {
+            if let .Err(_) = conn.upload.push(sink) {
+              self.refuse(i, HttpError.OutOfMemory, false)
+              continue
+            }
+            conn.seen = h.bytes
+          }
+        }
         if (h.chunked) {
           conn.phase = Phase.Chunked
           conn.chunks = Chunks.new(h.bytes)
@@ -1304,6 +1384,12 @@ impl<'a, T: Transport> Loop<'a, T> {
         }
         if (interim && Type.isVariant(self._output.pushStr("HTTP/1.1 100 Continue\r\n\r\n"), .Err)) conn.closing = true
         if (conn.phase != Phase.Head) continue
+      }
+      if (conn.upload.len() != 0) {
+        if let .Err(e) = conn.upload.asMutSlice()[0].feed(input[h.bytes..bodyEnd], true) {
+          self.refuse(i, e, false)
+          continue
+        }
       }
       conn.phase = Phase.Head
       conn.seen = 0
@@ -1343,15 +1429,21 @@ impl<'a, T: Transport> Loop<'a, T> {
       .keep = h.persistent && !self._stop.requested() && conn.requests < self._options.maxRequests,
       .mail = &mut self._mail, .token = (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS), .later = &mut conn.later,
     }
-    var request = Request.http1(h, body)
     {
-      var response = Response.new(&mut reply, &mut self._scratch)
+      var request = conn.upload.len() == 0 ? Request.http1(h, body) : Request.uploaded(h, &conn.upload.asSlice()[0].state)
+      var response = h.version == "HTTP/1.1" ?
+        Response.streaming(&mut reply, &mut self._scratch, &mut conn.producer) :
+        Response.new(&mut reply, &mut self._scratch)
       _ = self._app.handle(&request, &mut response)
       if (!response.sent()) {
         var none: [1]Header = {}
         response.close()
         _ = response.send(500, "Internal Server Error", none[..0], "")
       }
+    }
+    if (conn.upload.len() != 0) conn.upload.clear()
+    if (conn.producer.len() != 0) {
+      if let .Err(_) = conn.producer.asMutSlice()[0].configure(reply.date, reply.keep, reply.headOnly) { return false }
     }
     *full = reply.full
     if (reply.upgraded) {
@@ -1700,7 +1792,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Leave plain output to the end of the round. False if it must go now.
   fn stage(self: &mut Self, i: usize, base: usize) -> bool {
     var conn = &mut self._conns.asMutSlice()[i]
-    if (conn.more || conn.closing || conn.held.len() != 0 || self._output.len() == base) return false
+    if (conn.producer.len() != 0 || conn.more || conn.closing || conn.held.len() != 0 || self._output.len() == base) return false
     var range: Range = {
       (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS), base, self._output.len()
     }
@@ -1736,7 +1828,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   // that the socket is known to refuse more.
   fn flush(self: &mut Self, i: usize, base: usize, full: bool) -> bool {
     var end = self._output.len()
-    if (self._conns.asSlice()[i].closing) {
+    if (self._conns.asSlice()[i].closing && self._conns.asSlice()[i].producer.len() == 0) {
       if let .Some(io) = &mut self._conns.asMutSlice()[i].io { io.last() }
     }
     var alive = full ? self._conns.asMutSlice()[i].keep(self._output.asBytes()[base..end]) : self.transmit(i, base, end)
