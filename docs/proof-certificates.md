@@ -43,10 +43,23 @@ the union would miss an exchanged guard. For differing result lanes and
 values live on both sides, Silk compares the merged value with a raw
 conditional expression using the same guard.
 
+The same equations apply in reverse to a split, even if the executor
+immediately drops one side. For a branch, the reference guard tests the
+SSA value against zero. For a switch, each guard compares the value
+with one case and passes the remainder to the next case or default.
+For a callback choice, it uses the condition of the function selection.
+
+Adding an assumption `C` to path `P` must produce exactly `P && C`, with
+a discarded path represented by `false`. When a shortcut replaces `C`
+with a constant, the checker compares both expressions under `P`.
+For a guard summarizing the steps since an earlier path, it checks that
+adding the guard to that path reconstructs the later path.
+
 The comparisons share a separate budget per goal. An incomplete check
 prevents proof. A disagreement also withholds the witness. These checks
-start with the paths and operands supplied to the merge. They do not
-establish that all incoming edges were explored, that the correct values
+start with the path steps and operands supplied by the executor. They
+do not establish that every block ran, that edges reached the right
+destinations, that the assumptions were valid, that the correct values
 were paired, or that memory was merged correctly.
 
 ### Rechecking the integer comparisons externally

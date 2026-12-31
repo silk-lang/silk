@@ -333,6 +333,13 @@ With `--check-solver` the same build returned `unknown`. Silk and Z3 each
 found an assignment violating the join equations. The unchanged build
 reported the contract failure.
 
+Extending the check to splits, assumptions and shortcuts after
+`1e9669885` confirmed 15,164 path and value comparisons and left 8,633
+unconfirmed on the same library run. The contract totals stayed the
+same. In a second control the claim was `result == 0`. Discarding the
+first branch hid the failure at zero, so there was no join to check.
+The split check caught the missing input and withheld the proof.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

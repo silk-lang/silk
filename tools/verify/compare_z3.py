@@ -16,7 +16,7 @@ asked again, in two other ways for 20 s each, which takes some minutes. With `--
 that only one side decided. With `--out DIR` contradictions go to DIR and undecided questions to DIR/open. Equal questions are
 asked once.
 
-With --check-solver, also ask Z3 whether a recorded integer translation or branch join can disagree with the direct reference
+With --check-solver, also ask Z3 whether a recorded integer translation or branch condition can disagree with the direct reference
 formulas. Either solver finding such an input is an error. This mode applies to CLI entry files, including the
 library and compiler. The embedded tests.silk harness still asks its usual questions.
 

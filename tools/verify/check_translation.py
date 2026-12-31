@@ -191,6 +191,7 @@ def replay(compiler, source, stage, answers, table, wrong):
     failures = finite.verify(compiler, source, flags, log, answers, table)
     if stage == 'clean':
         comparison_checks(source.parent / 'integers', answers, 'unsat')
+        comparison_checks(source.parent / 'integers', answers, 'unsat', 'branch')
     text = log.read_text()
     count = re.search(r'^([1-9]\d*) original solver refutations checked, 0 incomplete, (\d+) disagreements$', text, re.M)
     rejected = re.findall(r'error: `translation\.(\w+)` has a solver disagreement', text)
@@ -230,8 +231,7 @@ def check_arrays(silk, folder):
     if failures or changes or wrong or not complete:
         raise ValueError(f'array translation differs: {failures}, {changes}, {wrong}, see {log}')
     comparison_checks(scripts, answers, 'unsat')
-    joins = [name for name, example in examples.items() if example.name in ('merged', 'dispatch')]
-    comparison_checks(scripts, joins, 'unsat', 'branch')
+    comparison_checks(scripts, answers, 'unsat', 'branch')
     if not re.search(r'^[1-9]\d* branch comparisons confirmed, 0 unconfirmed$', log.read_text(), re.M):
         raise ValueError(f'incomplete branch evidence, see {log}')
     count = sum(map(len, broken.values()))
