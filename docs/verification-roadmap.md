@@ -5,6 +5,37 @@ Silk can verify and show where a proof still relies on assumptions. The
 [validation guide](verification-validation.md) explains how to run the
 checks. The [handoff](verification-handoff.md) tracks remaining work.
 
+## Deciding whether to rely on a result
+
+For the most evidence available in a single run, use the same target,
+configuration and entry point as the build. For a project rooted at
+`src` the command is
+
+```sh
+silk verify --audit --check-solver --no-cache --timings --root src src/main.silk
+```
+
+Check which modules and callers are in scope. A successful audit still
+depends on the [program assumptions](verification.md#what-a-proof-takes-for-granted)
+and the [parts of the checker that remain trusted](proof-certificates.md).
+In particular, the checks before parsing and at SSA dispatch do not yet
+prove that the parser and lowering preserve the source program.
+
+| Result | What to do with the claim |
+| --- | --- |
+| `proved` | Use it for the checked configuration only if the documented assumptions apply. |
+| `partial` | Use it only for calls that return. Establish termination separately. |
+| `conditional` | Identify and verify the named dependencies before relying on it. |
+| `unknown` or `not checked` | Treat the claim as open. A larger budget helps only when work ran out. |
+| `failed` | Reproduce the reported input against the implementation and the intended contract. |
+
+An ordinary verification can exit successfully with partial proofs.
+Use the audit when termination and caller coverage are required.
+If an independent comparison disagrees, keep the example and resolve
+the disagreement before using the affected result.
+
+## Regression baseline
+
 The original baseline at `7dee5ff89` had 30 open questions out of 65. After
 the local memory improvements at `e1db092bf` there were 28. The updated
 suite closes seven more of the original questions and adds five cross-target
@@ -494,12 +525,34 @@ at 63 proved, 20 partial, 17 conditional and 27 unknown. This starts
 at a dispatched SSA marker. It leaves the correspondence between
 source text and those markers to the compiler.
 
+### Checking source clauses before parsing
+
+Two private builds tested the connection between recognized clauses
+and generated contract tokens. One copied `x` in place of `result`,
+changing `result == x` into `x == x`. Another captured `y` in place
+of `x` in `old(x)`. Without the token check both proved a false claim.
+With the check both stopped at the changed clause before proof search.
+The same check covers the order of old captures, patterns and missing
+or duplicate markers. The parser and SSA lowering still need separate
+evidence.
+
+The library export at 4,000,000 units included 121 proposed proofs.
+Z3 confirmed 100 combined refutations of potential violations and 120
+entry and return models. Bitwuzla confirmed the other 21 refutations
+and one model. Seven of the 21 were still open in Silk, so Silk left
+the corresponding contracts undecided. These results apply only to
+the exported questions, which share the compiler's encoding.
+
+The interface weaving regression now expects the retained result
+introduced in `77895f089`. An interface method can return a borrowed
+address even when its postcondition never mentions the result.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
    of indirect calls. Preserve evidence requirements for any address that
    may escape.
-2. Check the recording of contract clauses, paths that end early,
+2. Check the passage from parsed clauses to SSA, paths that end early,
    selection of memory histories at calls and assumptions that rule
    out aliasing. Track which steps still depend on those assumptions.
 3. Cover larger collection states, transfer limits, retry and wakeup

@@ -4,6 +4,34 @@ When `Sat.solve` answers `Unsat`, a second implementation has checked that no as
 
 This guarantee starts at the clauses supplied to `Sat.addClause`. It relies on the checker, the supplied formula and assumptions, and their correct execution. It leaves the translation from Silk to clauses, including symbolic execution, rewriting and bit blasting, in the trusted code. Some questions are answered entirely by those earlier stages. A contract marked `proved` can therefore have zero SAT certificates. See [what a proof takes for granted](verification.md#what-a-proof-takes-for-granted).
 
+## Checking the generated contract before parsing
+
+[Contract weaving](../compiler/src/lang/contract_weave.silk) inserts
+a function that checks the clauses surrounding a call. Whenever Silk
+weaves a unit for verification it also reads back the generated tokens.
+This happens before parsing and does not require `--check-solver`.
+
+For every generated `verifyRequires` or `verifyEnsures` marker the
+checker looks up its original clause by byte offset. The clause must
+exist, have the right kind and be unused. At the end every recognized
+function clause must have been used. These two checks give a one-to-one
+correspondence even when an implementation moves contract definitions
+to the end of a block. A second marker used for compile-time evaluation
+of a constant function, `verifyKept`, is outside this count.
+
+The checker compares token kinds, identifiers, byte offsets and lengths
+in the clause expression. It matches an `old` reference to the next
+capture, checks the name and compares the entire captured argument.
+For a pattern clause it checks the match on the result, the original
+pattern, dereferences of bound values and the fallback arm. A mismatch
+produces a diagnostic at the clause and prevents verification.
+
+This check starts at the scanner's list of function clauses. It still
+relies on the lexer, the scanner, source offsets, recognition of payload
+names and `old` calls, binding and typing, and the parser and lowering
+passes. It does not establish that the correct function gets called
+with the right arguments or that all loop clauses are preserved.
+
 ## Checking the original solver question
 
 ```sh
