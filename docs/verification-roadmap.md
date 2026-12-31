@@ -201,6 +201,13 @@ reference and a typed pointer field. The indexed call with nine branches
 reports `unknown`. The matching slice cases in `proof_callee_ok.silk` prove
 the actual return value. Revision 22 invalidates earlier verdicts.
 
+Revision 23 also retains the type of a returned callback on the function
+body. The verifier tests include a non-null function pointer and a slice
+returned by a helper whose contract ignores the result. Both calls with a
+zero divisor now fail on concrete replay. The call with divisor one proves
+a positive result across both possible callbacks. Changing the helper's
+body must invalidate its callers' cached proofs.
+
 These examples exercise how Silk constructs the obligations before the
 solver sees them. A successful solver replay alone cannot establish that
 every relevant call generated an obligation. Use `--audit` to expose

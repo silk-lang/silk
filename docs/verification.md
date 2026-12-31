@@ -231,7 +231,9 @@ When a raw pointer argument has a known origin, such as a slice, local object, c
 
 **Passing a callback can require checking the helper’s body too.** For example, suppose `apply(f, x)` has `ensures { true }` and returns `f(x)`. Its proof alone cannot check a closure supplied later. At `apply(|x| 10 / x, 0)` the caller checks the helper’s preconditions and follows the call with that closure and its captured values. The division fails in the caller’s proof. The same rule covers known function pointers, interface method tables, effects and services. A function pointer with a contract of its own can use a separate proof. The caller then depends on that proof, including any limits on termination.
 
-The verifier follows callbacks in slices, including constant slices, and looks behind references and typed pointer fields. When an index or a branch can select a function in the program, Silk checks up to eight alternatives individually. If it loses a possible local function because the choice or constant table is too large, the call can make the result `unknown`. A callback hidden in untyped storage or supplied by a caller outside the proof can still be unknown code. See [what a proof takes for granted](#what-a-proof-takes-for-granted).
+The verifier follows callbacks in slices, including constant slices, and looks behind references and typed pointer fields. It also checks a helper's body when the return type can carry code. For example, `ensures { result != nullptr }` alone cannot tell the caller whether `result(0)` divides by zero. The verifier keeps the return type even when the helper's contract ignores the result.
+
+When an index or a branch can select a function in the program, Silk checks up to eight alternatives individually. If it loses a possible local function because the choice or constant table is too large, the call can make the result `unknown`. A callback hidden in untyped storage or supplied by a caller outside the proof can still be unknown code. See [what a proof takes for granted](#what-a-proof-takes-for-granted).
 
 ```silk
 fn next(x: u32) -> u32
