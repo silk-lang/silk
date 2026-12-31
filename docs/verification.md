@@ -168,7 +168,7 @@ read.silk:4:21: error: this index is out of bounds
 | `conditional` | Proved, but from another contract that is not proved, or with a call that can mean a function whose `requires` nothing checks there. The message names it |
 | `unknown` | Not decided. The message says why |
 | `failed` | Broken. The inputs in the message were run through the function to confirm it |
-| `not checked` | Nothing in the program gives a generic function its types, or implements the interface method |
+| `not checked` | Nothing in the program gives a generic function its types, or implements the interface method, or only the compiler can run the instance |
 
 | Exit status | Meaning |
 | --- | --- |
@@ -292,7 +292,7 @@ fits.silk:2:3: error: this `ensures` does not hold
 2 contracts: 1 proved, 1 failed (1.6 ms)
 ```
 
-A generic function that nothing instantiates is `not checked`. The contract of a public one can only use public names, as its body does.
+A generic function that nothing instantiates is `not checked`. An instance of a `const fn` counts also when all of its calls have constant arguments, so that the compiler replaces them with their values. If the code of such an instance cannot be in a program, for example because it fills a `StaticVec`, its contract is `not checked`, with a line of its own. The contract of a public one can only use public names, as its body does.
 
 ### Interfaces
 

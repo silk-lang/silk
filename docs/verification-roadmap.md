@@ -1524,6 +1524,38 @@ The search also showed that a parameter wider than 128 bits made the
 [parameter check](proof-certificates.md#checking-where-a-clause-reads-its-parameters)
 refuse the whole file. Such contracts are answered again.
 
+### Contracts of instances that only constant calls use
+
+A generic `const fn` has a contract for each choice of its types. A call
+with constant arguments is replaced by its value, so an instance with no
+other calls was never lowered. Its contract was missing from the report.
+With `narrows<i8>(-1)` next to `narrows<u8>(x)`, the false contract of the
+first one gave no line, and the run ended with `1 proved` and status 0.
+
+Verification now goes through all instances that a module names and
+lowers those with a contract. An ordinary build does the same as before.
+Code that only the compiler can run is typed first. If it is wrong in a
+program, the contract is `not checked` and the report names the instance.
+Any other instance that was named and not lowered is reported in the same
+way, so none can be lost without a line.
+
+Two related errors stopped the verification of correct files: an instance
+without parameters was replaced by its value inside its own contract, and
+a module could not see the contract of a private `const fn` that it
+reached through a public one.
+
+Other ways to lose a contract were searched with about 100 small programs,
+each with a false contract: methods, interfaces and their default methods,
+imports, re-exports, globals, array lengths, enumerators, `static if`,
+exported names and declarations without a body. The rest are answered or
+refused with an error. As documented, code that the configuration leaves
+out, test code, and loop clauses in functions that no contract reaches
+have no line.
+
+The [gap program](../tools/verify/gaps/proof_folded_instance.silk) checks
+the report. The unit test lowers a file as a build does and cannot see
+this.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
