@@ -1023,6 +1023,34 @@ and a precondition admitting only −128. These are examples of the
 They leave general source translation and execution outside this
 fragment open.
 
+### Passing private copies through methods
+
+The [interface fixture](../tools/verify/gaps/prove_dyn_call_twice.silk)
+now distinguishes returning a slice length through a helper from
+returning its address. The address previously contributed to both
+answers on Windows x86-64 and wasm64. The default target row runs
+with `--check-solver` and also covers an aggregate with an exclusive
+reference on Linux x86-64.
+
+A focused comparison placed an address in each of six fields in turn and
+returned each field through a helper. Together with nine slice cases,
+33 examples proved and all 12 address-dependent examples remained
+unknown on Linux x86-64, macOS arm64, Windows x86-64 and wasm64 in both
+modes. Four Windows implementations of `Io.readFd` remain open.
+
+Before the input check, Silk and Z3 both reported a difference for
+`InStruct.take` on Linux. The executor had treated its setup of the
+incoming reference as an externally visible write. After checking the
+stored input against the [entry rule](proof-certificates.md), all 20
+comparisons for the method passed and the caller proved. Z3 agreed on
+all 395 questions from the focused comparison and the interface fixture.
+
+In a private build that stored the previous input instead of the new
+base, the check withheld all four test results. In a separate build
+with the static check for a visible borrowed field omitted, the dynamic
+comparisons still detected both storing and returning its address.
+The independent solver confirmed all six differences.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

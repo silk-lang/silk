@@ -318,6 +318,31 @@ argument correspondence for indirect calls, memory passed by value,
 or the hidden result address. Builtins handled without staging a call
 have their own rules.
 
+For a helper that receives the start of a private local copy, the
+address analysis can restrict which fields contribute to its return.
+Every value returned directly from the first level behind an argument
+contributes its bytes to the callee's observation mask. Values left in
+memory also contribute before the analysis merges them into the possible
+returns. The caller joins every word intersecting that mask. It uses
+the whole copy for an untracked argument, empty or unbounded mask,
+unknown offset, shared slot, possible write through the argument or loan
+of that argument to unknown code. The restriction applies only to
+first-level returns. Deeper dependencies, possible writes and retention
+are still tracked separately. The argument depends on accurate summaries
+of the callee's observations and identification of private storage.
+
+When checking an interface implementation the executor may model the
+private copy of an incoming aggregate as an exclusive region. Installing
+an exclusive reference there is part of creating the input. Only the
+setup operation with a single unconditional destination in the specified
+input region gets this treatment. With `--check-solver`, the checker
+reads back the field and requires equality with a separate, unsimplified
+choice between the fresh base when the field is active and the old
+value otherwise. A different region fails the comparison. The check
+relies on the field description, its guard and the original memory
+model. Every store by the implementation goes through the ordinary
+write checks, even if it targets this region.
+
 When the address analysis accepts an interface implementation, the
 checker examines branch conditions, switch case tests and indirect
 call targets observed in its symbolic execution and that of its
