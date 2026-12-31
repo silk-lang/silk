@@ -32,6 +32,25 @@ names and `old` calls, binding and typing, and the parser and lowering
 passes. It does not establish that the correct function gets called
 with the right arguments or that all loop clauses are preserved.
 
+## Checking typed clauses after SSA lowering
+
+When verification lowers a contract function, [the unit
+loader](../compiler/src/lang/verify/unit.silk) reads its typed
+`verifyRequires` and `verifyEnsures` expressions in order. It expands
+a top-level `&&` from left to right. Each leaf needs a marker with
+the leaf's source location. An unsplit clause uses the call's location.
+
+After SSA legalization the loader reads live marker instructions in
+allocation order. Each must have the expected kind and location, one
+valid operand, no result and exactly one reference from a block list.
+Missing, duplicated or extra markers stop verification, even without
+`--check-solver`.
+
+This check relies on the typed expression list and the encoding of
+source locations. It does not establish that the marker receives the
+right value, that it executes on the right paths, or that the parser
+preserved the original clause. Loop clauses are outside this check.
+
 ## Checking the original solver question
 
 ```sh

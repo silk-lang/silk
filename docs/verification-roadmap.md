@@ -18,8 +18,9 @@ silk verify --audit --check-solver --no-cache --timings --root src src/main.silk
 Check which modules and callers are in scope. A successful audit still
 depends on the [program assumptions](verification.md#what-a-proof-takes-for-granted)
 and the [parts of the checker that remain trusted](proof-certificates.md).
-In particular, the checks before parsing and at SSA dispatch do not yet
-prove that the parser and lowering preserve the source program.
+Silk compares generated clause tokens with the source and checks the
+markers in SSA against typed clauses. The parser, binding and lowering
+of expressions still need an independent check.
 
 | Result | What to do with the claim |
 | --- | --- |
@@ -568,12 +569,21 @@ confirmed all 32 updated answers. The other 210 formulas and their
 answers matched the prior export. The same 127 contracts retained
 their verdict totals.
 
+### Checking clauses after lowering
+
+In a private build, lowering dropped the last side of a conjunction.
+The identity function on bytes then proved `result < 3 && result != 2`
+under `x < 3`. The input 2 contradicts that claim. Checking the typed
+clauses against the resulting SSA diagnosed the missing marker before
+verification. The same check caught an omission in a generic function.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
    of indirect calls. Preserve evidence requirements for any address that
    may escape.
-2. Check the passage from parsed clauses to SSA, paths that end early,
+2. Check typed expressions against source clauses, their values in SSA,
+   paths that reach a return without checking a clause, paths that end early,
    selection of memory histories at calls and assumptions that rule
    out aliasing. Track which steps still depend on those assumptions.
 3. Cover larger collection states, transfer limits, retry and wakeup
