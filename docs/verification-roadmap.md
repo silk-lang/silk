@@ -1481,14 +1481,33 @@ Z3 contradicted none of 2,178 questions, and 5,238 generated contracts gave
 no wrong verdict. As before, the strict Linux run leaves 49 library
 contracts unknown.
 
+### Checking the facts about parameter types
+
+The marker of a parameter says what its type guarantees, and a proof
+assumes that. Private compilers with one wrong entry each were asked for
+false contracts. Nine of 13 changes gave a false proof on all four
+targets in both modes: a byte described as a Boolean, one variant too
+few, twice the size behind a reference or of a slice element, a shared
+reference described as exclusive, exchanged field offsets, exchanged
+variants, a code pointer described as data and a missing note about a
+returned callback. The other four were refuted or stayed unknown. The
+[comparison with the declared type](proof-certificates.md#checking-the-facts-attached-to-a-type)
+now refuses all 13.
+
+Another 360 valid programs use 90 types as parameters, results, behind
+references and in interface methods. They cover nested and empty structs,
+bit-precise fields, enums with gaps, optional values in optional values,
+long arrays, closures, interfaces and collections. All have the same
+output as before on the four targets.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
    a typed conversion and writes between construction and use.
    Preserve evidence requirements for any address that may escape.
 2. Establish how each returned word and byte corresponds to the declared
-   source result. Compare the text of each type marker with the
-   declared type.
+   source result. Compare what is noted about the arguments of a call
+   through an address with their types.
 3. Check typed expressions against source clauses, what a clause
    computes from the values it reads,
    pattern and effect guards, paths that end early,
