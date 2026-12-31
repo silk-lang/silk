@@ -1180,6 +1180,24 @@ because integer and memory comparisons are incomplete. Three more
 implementations pass the buffer through the Windows runtime and
 remain unknown in both modes.
 
+### Inspecting copied bytes in interface methods
+
+The ordinary analysis already rejected a method copying a borrowed
+address into an output buffer. When that analysis was omitted in a
+private build, solver replay used to accept both a 16-byte copy
+including a whole address and a nine-byte copy including a single
+byte of one. With the [source comparison](proof-certificates.md)
+both results are now unknown even in the modified build. Z3 confirmed
+both differences. Copies of ordinary data, including a variable count
+from a bounded local array, still proved.
+
+The results held across the four targets. The checked build accepted
+a 128-byte copy and left a 129-byte copy open. All 94 surrounding
+contracts kept their outcomes in both modes. Silk and Z3 agreed on
+469 questions with the intact build. The strict Linux library run
+kept all outcomes at its default budget. Three already open mock I/O
+cases now also report missing evidence about copied bytes.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from

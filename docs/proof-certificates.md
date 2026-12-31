@@ -446,9 +446,28 @@ fill byte, the dynamic byte count and the condition selecting a possible
 destination. In an exclusive region it includes the variable part of
 the offset after removing the region base. When the executor cannot
 enumerate the possible destinations it can still include the value and
-count. For a copy, the source operand is an address. This check covers
-the range of the write where available and does not inspect the copied
-bytes. The checker collects observations separately for each goal.
+count. The checker collects observations separately for each goal.
+
+For a copy that can leave local storage, the checker inspects the
+source contents before changing any destination, including a local
+alternative. It observes each source selection guard and variable
+offset, and reads the source in groups of at most eight bytes. A
+final short group covers the exact remainder. Equality of every
+group implies equality of the entire byte sequence. For a variable
+count, the ordinary range obligation must put the copy inside the
+selected source region or require a zero count. With a known start
+and region size, observing the entire suffix then covers every
+possible copied prefix. This stronger requirement can also reject
+copies that would leave the dependent bytes untouched.
+
+The additional check uses the executor's existing 128-byte read limit
+for the sequence or suffix. An unbounded range, absent source list,
+untracked source region or gap encountered on these reads leaves a
+retention obligation open. In particular, some library copies have a
+runtime length and no fixed extent. This comparison relies on source
+enumeration, region classification, the range obligations and the
+memory reads. It cannot detect a dependency already lost from the
+symbolic memory history.
 
 Let `R(b, x)` be one observation, where `b` comprises the exclusive bases
 and input variables marked as addresses by the memory model. All
