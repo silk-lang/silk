@@ -48,6 +48,26 @@ valid operand, no result and exactly one reference from a block list.
 Missing, duplicated or extra markers stop verification, even without
 `--check-solver`.
 
+For a split conjunction, the first marker takes a zero-extended flag.
+Call that flag the prefix. Each subsequent side must branch on the
+previous prefix. The false edge supplies `(true, false)` to the join.
+The true edge enters the block that evaluates the side, and that block
+must dominate the jump supplying `(flag, flag)` to the join. There are
+exactly two predecessors. The first parameter, zero-extended in the
+marker block, is the obligation. The second is the next prefix.
+
+For prefix `P` and current side `C`, the two parameters therefore mean
+`!P || C` and `P && C`. Inductively, the prefix contains precisely the
+conjunction of all flags so far. This handles short-circuiting even when
+a skipped expression would have no defined value.
+
+For Boolean literals the checker compares the typed value with the
+marker input, allowing conversion to a flag by comparison with zero.
+For direct integer comparisons through 128 bits it checks the relation
+after following integer casts back to the comparison. This distinguishes
+equality, inequality and the four order relations. It still relies on
+the operand expressions, common type and signedness.
+
 For unconditional clauses the checker also uses the control flow graph.
 On every path from entry to a reachable return, the marker must occur
 before that return. Successive unconditional markers must occur in

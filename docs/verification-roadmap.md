@@ -709,6 +709,21 @@ extra check caught the stored value, the position in an array and the
 length of a fill separately. Z3 confirmed all three differences. A
 control storing the contents of the referenced byte still proved.
 
+### Checking the value passed to a clause
+
+Marker locations can agree even when the flag is wrong. The loader now
+checks [the two incoming edges](proof-certificates.md) of each later
+side of a conjunction, the flag used by the next side, Boolean literals
+and the direction of direct integer comparisons.
+
+In a private build, replacing a false literal by true or supplying true
+in place of both flags on the evaluated edge made four false contracts
+prove with the previous checker. The updated loader rejected all four
+translations. The unchanged lowering reported all four counterexamples.
+Five additional examples with Boolean literals, conjunctions and a
+pattern clause agreed on Linux and Windows x86-64, macOS arm64 and
+wasm64.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
