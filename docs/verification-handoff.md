@@ -1,6 +1,6 @@
 # Handoff: tighten `silk verify` and the borrow checker
 
-This is for whoever continues the work, with nothing but this repository. It lists what is still open, why, and what to do about it, and it tells how to keep looking. Everything here was run in December 2026, and what was open then was checked a second time by somebody else. A cause marked "by reading" was not tested.
+This list tracks remaining work. The original observations date from December 2026. The [reliability plan and results](verification-roadmap.md) record the more recent checks. A cause marked "by reading" was not tested.
 
 How contracts work for users is in [Contracts and proofs](verification.md). The rules that the code must keep are `S13` (borrows) and `S16` (proofs) in [the invariants](invariants.md). This file is a list of work: delete an entry when it is closed, and the file when it is empty.
 
@@ -8,17 +8,15 @@ How contracts work for users is in [Contracts and proofs](verification.md). The 
 
 | | |
 | --- | --- |
-| Standard library | 110 contracts on Linux x86-64, 71 `proved` and 39 `partial`. Each implementation of an interface method and each generic instance counts separately |
+| Standard library | 127 contracts on Linux x86-64, 88 `proved` and 39 `partial`. Each implementation of an interface method and each generic instance counts separately |
 | Compiler | 38 contracts, and 3 that they rely on, all `proved` with `--budget 30000000` |
-| Reach | 82 of 6,723 library functions and 38 of 18,942 compiler functions have a contract. Only 9 of the 1,803 library functions with `unsafe` do |
-| Independent checks | The local weekly profile with seed 171027 compared 2,013 exported questions against Z3. It found zero contradictions. On 189 questions at least one solver was undecided. |
+| Reach | 97 of 6,739 library functions and 38 of 18,955 compiler functions have a contract. Of 1,804 library functions containing `unsafe`, 12 have a contract. |
+| Independent checks | See the [weekly results](verification-roadmap.md#validation-results) for comparisons with Z3, native execution and follow-up on open questions. |
 | Proofs that say too little | Yes, across calls. See [below](#2-proved-can-say-less-than-you-think) |
 | Borrow checker | No way is known for safe code to read freed memory, and one for code that uses a raw pointer. See [below](#1-code-that-still-reads-freed-memory) |
 | Ordinary builds | Clauses are blanked, so contracts cost a build nothing |
 
-Read the [validation guide](verification-validation.md) for the pull request, nightly, weekly and release suites. The release profile verifies Linux x86-64 and macOS arm64 configurations on a Linux host. The [SAT checker](proof-certificates.md) checks individual refutations. It leaves earlier reasoning and translation in the trusted code. The samples here describe particular runs. The local run used 12 seconds per randomized tool. Use the latest campaign report for current counts.
-
-See the [remaining work plan](verification-roadmap.md) for priorities and checks for each stage.
+The [validation guide](verification-validation.md) describes the pull request, nightly, weekly and release suites. The [SAT checker](proof-certificates.md) checks individual refutations. The earlier word-level reasoning and translation still need independent review, including the new comparison of full counterexample sets on small inputs.
 
 ## Set up
 
@@ -35,7 +33,7 @@ build/stage1/silk --stdlib stdlib --root compiler/src -o "$silk" compiler/src/ma
 python3 tools/verify/gaps.py "$silk" --verify-only
 ```
 
-The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `65 questions, 0 broken, 28 open`, with the number of each kind. When an answer changes it prints that too. Omit `--verify-only` for the build and Valgrind rows too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
+The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `70 questions, 0 broken, 21 open`, with the number of each kind. When an answer changes it prints that too. Omit `--verify-only` for the build and Valgrind rows too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
 
 ## Rules that must hold
 
@@ -78,25 +76,21 @@ Raw pointers without a known extent still need a validity or extent predicate. T
 
 ### 4. True contracts that are not proved
 
-See the [arithmetic notes](verification-arithmetic.md) for the six newly proved cases. Small bounded writes in loops now preserve untouched fields and elements in all three examples of `prove_loop_keeps_rest.silk`. Larger or unbounded writes can still make a whole object unknown.
+See the [arithmetic notes](verification-arithmetic.md) for bounded products, remainders and parity. The general partial-product cases in `prove_product_by_parts.silk` remain open. Small bounded writes in loops preserve untouched fields and elements in `prove_loop_keeps_rest.silk`. Larger or unbounded writes can still make a whole object unknown.
 
 | Gap | Example | Next step | Size |
 | --- | --- | --- | --- |
 | `vec-element-with-vec-as-mut-argument` | `f(&mut rows[i])` where a row holds a `Vec` | State that the buffer that a live `Vec` owns lies outside of the object that holds the `Vec`. | weeks |
-| `signed-product-bound`, `product-grows-in-both-factors`, `division-by-unknown-sums` | For `i64`, `a, b` in -10..10 give `a * b <= 100` | Four rules for `reason.silk`. Each one needs `check_rules.py` or `fuzz_solver.py` with cases that wrap. | days each |
-| `by-value-opaque-payload` | A `Result<Option<bool>, u32>` or a `[9]bool` as a parameter by value | `lower_ssa/contracts.silk:549`: a nested payload gets no facts about its bools. | days |
 | `clause-ignores-callee-contract` | A clause calls a function with a loop. Silk now explains the unrolling limit. | Find a way to use the invariant while proving that evaluating the clause terminates and has no side effects. | hours |
-| `windows-wasm64-result-by-pointer` | A loop passes a mutable slice to an interface on Windows and wasm64. A repeated call passes a reference inside a large struct. | Track the references inside values passed indirectly and check what the implementation retains. | days |
 | `windows-i128-results`, `wasm32-addresses` | Functions that return 128 bits on Windows; nearly everything on wasm32 | Model the move of a whole vector value; give the memory model the pointer width. | hours; weeks |
 
 Smaller ones, or with an easy way out:
 
-- `budget-default-just-too-small`, `budget-on-products-and-division`: some questions need a little more than the default budget. Try repeating an open question once with ten times the budget, if few are open.
+- `budget-default-just-too-small`, `budget-on-products-and-division` still affect `lowest`, `quotient`, `digits` and a dependent caller. See the [timing and memory comparison](verification-roadmap.md#budget-measurements).
 - `local-hashmap-insert-unknown`: `HashMap.insert` has no contract. One about its length would move the open question into one place.
 - `invariant-cannot-name-borrowed`: a loop clause cannot name a slice while the loop writes through a part of it (`V0071`). A clause has no effect, so the borrow checker could let it read.
 - `calls-nested-96-deep-need-contract`: a limit on purpose (`MOST_DEPTH`). A contract every 50 calls helps.
 - `no-contract-on-drop`: let `drop` call a method that has the contract.
-- `xor-chain-parity`: parity by shifts equals `@popcount(x) & 1`. Low value.
 
 ### 5. Correct code that is refused
 
@@ -126,9 +120,9 @@ Rust refuses two more that were on this list, so they need no change: a `&'a dyn
 
 ## Contracts that promise too little
 
-A proof is worth what its `ensures` says. `mutate.py` changes one token at a time and lists the changes that no contract notices. Of 384 changes to the library, 146 go unnoticed. Some of these are equal programs, but many are not. Stronger contracts for the search functions and scanners are written and proved, but need a larger budget: with `contracts-library-budget` the 146 become 122. In the backend, 42 of 157 changes go unnoticed (`mutate.py --only backend --max 10`). See [the state of the patches](#patches). Constant folding is the most valuable: a wrong fold is a wrong program without a message. Signed 32-bit division and remainder now have contracts. The unsigned high-half multiplier also has independent checks on its partial products and a carry case. Re-run the seeded mutation profile after changing these contracts.
+The [review of the original 79 surviving edits](verification-mutations.md) lists what the contracts now detect and what needs native evidence. Longer inputs, more complex collection states, platform transfer limits, retry behavior and reactor wakeups still need coverage. The [arithmetic notes](verification-arithmetic.md) explain the limits of the multiplication proofs.
 
-One thing to settle first: a contract of the library that needs more than the default budget makes the proofs of every user `conditional` (`library-contract-budget`). So only clauses that the default budget proves may go into public functions. A budget that is stated next to a function would lift that.
+When a library proof exceeds the default budget, its callers can become `conditional` (`library-contract-budget`). Check public clauses at the default across supported targets. The scanner stop conditions now pass on all four tested 64-bit targets.
 
 Where unsafe code meets data from outside and has no contract at all, in the order to take it: `mem` (general, arena, system) and `collections` (vec, hashmap, bytes); then `tls`; then `net`, `fs`, `proc`; then `runtime`. A trick shows where to begin: give every function of a file `ensures { true }`, which asks for no panic and no bad access. `collections/bytes`, `os/fs`, `mem/system` and `num` are proved as they stand.
 
@@ -138,7 +132,7 @@ In this order. Each step makes the next one worth more.
 
 1. **Close the hole in safe code.** Proofs rely on borrows being right.
 2. **Reduce unchecked assumptions.** Extend the [audit](verification.md#audit-callers-and-coverage) to further callback targets and raw memory extents.
-3. **Let a contract state its own budget** (`library-contract-budget`). Then the patch `contracts-library-budget` can go in.
+3. **Evaluate per-contract budgets** (`library-contract-budget`). Compare the remaining long searches under both budgets before adding a setting.
 4. **Guess the invariants of simple loops** (`rank2-simple-loop-invariants`, days). For a loop that counts, try `start <= i`, `i <= bound` and the measure `bound - i`. Prove each guess like a written clause and drop what fails. When the simple clauses were taken out of 55 contracts, 25 were still `proved` instead of 45, so this removes about half of the work of writing contracts.
 5. **Invariants of types** (`rank1-type-invariants`, weeks). `invariant { self._len <= 16 }` behind the header of a struct, assumed at the entry of a method and proved at every return. Without it, 46 methods of the library fail on states that no program can build. Take care with callbacks and with `Err` returns: the invariant has to hold there too.
 6. **Say what a call leaves alone** (`frame-clause-missing`, `rank3-separation-and-fresh-memory`, weeks). A clause `writes { out[at..at + 4] }` and a predicate for new memory. Today a contract on a small writer makes its callers forget the rest of the buffer. Way out until then: pass only the part, as in `put(out[at..at + 4], v)`.
@@ -157,12 +151,12 @@ State the compiler budget in its `tasks.silk` so that `silk verify -m compiler` 
 
 ## Patches
 
-They are in `tools/verify/patches`, made for the sources next to them. Each applies alone with `git apply`. None has a test, so decide which small one it needs.
+The patches in `tools/verify/patches` record earlier experiments. Check their assumptions against the current source before reusing them.
 
 | Patch | State |
 | --- | --- |
 | `heap-field-raw-store` | A choice. It removes a false error, and a `Heap<&'a T>` inside a struct can then be stored through a raw pointer, as a plain `&'a T` can today |
-| `contracts-library-budget` | All proved with `--budget 10000000`. Do not merge it before a contract can state its own budget: users of `findEither` would get `conditional`. Five of its clauses, for `commonPrefix` and four scanners, are proved with the default budget on Linux and macOS, but not on Windows |
+| `contracts-library-budget` | Historical. The scanner clauses overlap current proofs. Review any remaining search properties separately and measure the default budget on each target. |
 
 Keep in mind when you write contracts for this repository:
 
@@ -194,6 +188,7 @@ All tools are in `tools/verify` and take the compiler as their first argument. `
 | `corpus.py` | 16,652 programs written to break the borrow checker. 1,089 of them read freed memory with an older compiler, and 5 still do (`hole`), all with `unsafe`. `BUG`: one is accepted again. `CHECK`: a correct one is refused | Kinds of holes that nobody has tried | 1 min, `--all` 2 min |
 | `fuzz_programs.py` | Random programs whose contracts are compared with real runs. A false proof, a counterexample that breaks nothing, a stale kept proof | Faults that only rare inputs show; threads, floats, vectors, containers, 32-bit targets | 47 s |
 | `fuzz_solver.py` | Random contracts that Z3 answers as well, from the source text to the answer | Loops, calls, memory | 52 s |
+| `check_translation.py` | Compares the full set of violating input pairs with the exported questions and native outputs | Applies to the selected two-byte arithmetic functions | seconds |
 | `check_rules.py` | Each rewrite rule against the term it started from. It tests the sources of the checkout, not the compiler it is given | `reason.silk` and what follows it | 43 s |
 | `compare_z3.py` | Every question of the real contracts, asked again. `--compiler` adds those of the compiler. The weakest of the three: it missed small faults that the other two find. `--second` gives Z3 more time | Rewrite rules, small errors in bounds | 33 s |
 | `mutate.py` | Changes of the code that no contract notices. A person has to say whether each is a gap or an equal program | | 31 s, `--all` 1 to 2 min |

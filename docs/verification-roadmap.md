@@ -1,41 +1,206 @@
 # Silk prover reliability plan
 
-The baseline is revision `7dee5ff89`. The verifier suite has 65 questions, 30 open and zero regressions. On Linux the strict library audit leaves 37 contracts and 491 callers unknown. A caller can have several reasons for an unknown result. Count distinct goals separately from diagnostics.
+The goal is to make a wrong proof easier to detect, identify which claims
+Silk can verify and show where a proof still relies on assumptions. The
+[validation guide](verification-validation.md) explains how to run the
+checks. The [handoff](verification-handoff.md) tracks remaining work.
 
-## Progress and next decision
+The original baseline at `7dee5ff89` had 30 open questions out of 65. After
+the local memory improvements at `e1db092bf` there were 28. The updated
+suite closes seven more of the original questions and adds five cross-target
+checks. **21 of 70 remain open, with zero regressions.** A question is one row
+in the [gap table](../tools/verify/gaps/expected.tsv). It can test several
+claims. This count measures the chosen examples, not a probability of correctness.
 
-The first two changes to private state closed two rows, covering five previously undecided claims. The suite now reports 28 open questions and zero regressions. All 634 library audit verdicts stayed the same. The first unknown call in 391 proofs is now identified at its source. Of those notes, 38 name a callee and 353 refer to indirect calls. These counts describe the first such call per proof, so one line can appear many times.
+## 1. Locate the cause of an undecided result
 
-**Next, investigate allocator dispatch.** The first unknown call in 27 proofs occurs at [`AllocRef.realloc`](../stdlib/mem/allocator.silk#L141). Trace one known implementation through the copy into a dynamic interface. Use a second case with an unknown allocator to check that the verifier still requires evidence about the callee. Measure changes by distinct audit verdicts. Resolving the first call may reveal another assumption.
+The audit points to the first call whose behavior a proof has to assume.
+It names known callees and distinguishes calls through unknown targets.
+That diagnostic change preserved all 634 original audit verdicts. A clause
+containing a loop now explains its separate evaluation limit. The false
+example in `prove_loop_in_clause.silk` still fails.
 
-## 1. Make an undecided result actionable
+In 27 proofs the first indirect call was at
+[`AllocRef.realloc`](../stdlib/mem/allocator.silk#L141). With a known
+allocator copied into an interface, Silk proved its expected result and
+refuted its opposite. With an allocator supplied by the caller, Silk had
+no basis for choosing a method. The runtime regression checks both known
+and unknown dispatch. All 27 sites remain visible. To resolve them, the
+caller must supply evidence about the implementation or its behavior.
 
-* [x] Point each audited proof at its first call with unknown behavior. Name the callee when possible and distinguish an indirect call whose target is unknown. Check the location across files and ensure repeated runs agree.
-* [x] Explain why a function called from a clause can exceed the loop limit even if it has an invariant. Preserve the genuine failure in `prove_loop_in_clause.silk`.
-* [x] Compare the audit against the baseline. Diagnostics alone should change no verdicts.
+## 2. Track private state across calls
 
-## 2. Improve proofs of private state
-
-* [x] Model integer atomic operations on live local storage that has never been exposed. Keep shared and uncertain locations conservative. Check both outcomes of a comparison, repeated reads and a value that a different thread may change.
-* [x] Separate the addresses of distinct live, nonempty local objects for `prove_mem_swap.silk`. Require explicit lifetimes for locals. Check ended slots, zero-size values, shared inputs and one-past addresses.
-* [ ] Track references inside large by-value arguments across calls. Check the receiving implementation before allowing another borrow. Repeat the service-loop cases for Linux, Windows and wasm64.
+* Integer atomics on private local storage preserve what is known about
+  the value. Shared storage can change, so it retains the conservative model.
+* Distinct, live, nonempty local objects have different addresses. Checks
+  cover ended lifetimes, empty objects, shared input and one-past addresses.
+* A large value passed indirectly has private storage. The pointers inside
+  it can still refer to other objects. Repeated borrows require evidence
+  that the receiver does not keep the address. The verifier forgets values
+  the callee can change. The test that stores the borrow leaves the caller
+  conditional. Opaque, nested and guarded borrows remain conservative.
+* The repeated-call, slice-loop and result-returning service cases prove for
+  Linux x86-64, Windows x86-64 and wasm64. These are target-specific proofs
+  run on Linux. They do not exercise native Windows or WebAssembly execution.
 
 ## 3. Extend arithmetic and value handling
 
-* Start with signed products on bounded intervals, then products where both factors change. Check every rule against wraparound and an independent solver. Keep the false examples in `prove_product_bounds.silk` unproved.
-* Follow with quotient and remainder identities, bit parity and nested value descriptions. Check inactive enum payloads and arrays across the register boundary. Track unsupported widths and floating-point operations separately.
-* Leave budget increases until the same questions have been measured at both budgets. Record time, peak memory and newly decided cases.
+The [arithmetic checks](verification-arithmetic.md) cover signed intervals,
+ordered products, quotient and remainder identities and parity. Eleven more
+claims across the three focused fixtures prove. Eight overflow controls
+must produce counterexamples. The false `wrongSum` still returns unknown.
 
-## 4. Strengthen what the contracts promise
+A nested payload gets its type facts only when **all** its enclosing tags
+select it. Each tag carries its own width. Boolean arrays can use the
+remaining space in the 96-leaf description. Tests cover eight, nine and
+seventeen elements, a nested option and inactive bytes reused for integers.
+All three targets above prove six valid claims and refute three false ones.
+Windows 128-bit vector returns, wasm32 addresses, floating-point expressions
+and general multiplication from partial products remain separate limitations.
 
-* Classify the 79 surviving edits from the 235-edit sample with seed 171027. Start with constant folding, scanners and collection updates. Separate edits that preserve behavior from examples where a contract accepts a wrong answer.
-* Add an independent expected result for each confirmed omission. Recheck unchanged implementations and repeat the same edits. Keep examples that still pass visible.
-* Use the audit to prioritize heavily used helpers. Add precise input conditions and check their callers. Record changes in unknown, conditional and partial counts separately.
+### Budget measurements
 
-## 5. Check the whole proof path
+These are single Linux runs using `--jobs 1 --no-cache --timings`. Each
+cell gives the number proved, process CPU seconds and peak resident memory
+in MiB. CPU time and memory come from `wait4`. Other jobs shared the host.
+The default is 600,000 units per question. Reproduce with
+`--root stdlib stdlib/text/scan.silk` and the indicated target or with
+`tools/verify/gaps/slow_small_questions.silk` on Linux.
 
-* Keep checking SAT evidence. Extend independent checking to the word-level reasoning and source translation that precede SAT. Compare against executed examples, including incorrect claims and controlled changes to the verifier.
-* Run the [validation profiles](verification-validation.md) on the same revision. Confirm exit status, cache consistency, solver disagreements, checked evidence and [known gaps](verification-handoff.md). Report unresolved cases separately.
-* Run the full scheduled profiles on hosted CI when available. Review the remaining language features, target limitations and performance work in the handoff as separate changes.
+| Proofs | Default | 5 million | 10 million |
+|---|---|---|---|
+| Windows scanner before modeling the copy | 24/31 · 1.62 s · 32.8 | 31/31 · 3.52 s · 34.8 | 31/31 · 3.87 s · 34.8 |
+| Windows scanner after | 31/31 · 1.20 s · 28.8 | 31/31 · 4.07 s · 28.9 | 31/31 · 4.11 s · 28.7 |
+| wasm64 scanner before | 24/31 · 1.90 s · 33.0 | 31/31 · 4.30 s · 35.0 | 31/31 · 4.28 s · 35.0 |
+| wasm64 scanner after | 31/31 · 1.24 s · 29.2 | 31/31 · 3.24 s · 29.0 | 31/31 · 3.54 s · 28.9 |
+| Small questions after | 2/7 · 0.75 s · 36.7 | 6/7 · 6.47 s · 45.0 | 6/7 · 5.49 s · 44.6 |
 
-Any incorrect proof takes priority over this order. Preserve a reproducer, fix the underlying rule and check the affected targets before expanding coverage.
+Before the copy change, five scanner proofs were unknown and two depended
+on them. All 31 now prove at the default on Linux, macOS, Windows and wasm64.
+For the small questions a larger budget also proves `lowest`, `quotient`,
+`digits` and the caller `uses`. The false claim fails at every budget.
+The default remains unchanged.
+
+## 4. Test what the specifications promise
+
+The [review of all 79 original survivors](verification-mutations.md)
+separates 30 edits now refuted by a proof, three that now leave obligations
+undecided, 12 caught by native tests, 30 judged equivalent in context and
+four that need additional platform evidence. A proof that becomes unknown
+is a warning. Only a failed proof establishes a counterexample.
+
+### Strict Linux audit
+
+Run `silk verify --audit --jobs 2 --no-cache --timings --stdlib stdlib --root stdlib stdlib/tests.silk`.
+Exit status 3 preserves unresolved questions. Counts group verdicts by
+proof goal, so repeated diagnostics do not inflate them.
+
+| Scope | Proved | Partial | Conditional | Unknown |
+|---|---:|---:|---:|---:|
+| Original 110 contracts | 69 | 0 | 4 | 37 |
+| Same contracts after | 69 | 0 | 6 | 35 |
+| 17 additional contracts | 8 | 0 | 0 | 9 |
+| All 127 contracts after | 77 | 0 | 6 | 44 |
+| Original 524 callers, before and after | 8 | 6 | 19 | 491 |
+| All 525 callers after | 8 | 6 | 20 | 491 |
+
+Comparing the timing rows by printed goal and multiplicity, only the
+blocking implementations of `Io.writeStdout` and `Io.writeStderr` changed
+from unknown to conditional. Both rely on a helper the audit cannot fully
+verify. No previously proved goal disappeared. All 652 audit verdicts agreed between one worker on the bootstrapped
+build and two workers on the preceding build. The audit checked 157 SAT
+refutations and rejected none. There were 394 first-call notes, 39 with
+named callees and 355 for indirect calls. These are separate from verdicts.
+
+## 5. Independently check the proof path
+
+The [finite and translation checks](verification-validation.md#what-independent-evidence-means)
+compare native outputs, verifier results, witnesses and complete sets of
+violating inputs. A controlled translation error changed the set without
+changing the final verdict or invalidating its witness. The new check caught
+it. A word-level error produced four incorrect proofs even though the exported
+questions were correct. Two more controls cover signed ordering and XOR.
+These checks complement the [SAT checker](proof-certificates.md), which
+checks evidence after translation.
+
+### Target limits
+
+Outside the release pair, full library runs with the default budget
+still exited 3. The entry selects different implementations on each target.
+These totals cannot be interpreted as a common set of proofs.
+
+| Target and version | Proved | Partial | Conditional | Unknown | Unchecked |
+|---|---:|---:|---:|---:|---:|
+| Windows x86-64 before | 65 | 28 | 4 | 11 | 0 |
+| Windows x86-64 after | 88 | 21 | 3 | 13 | 0 |
+| wasm64 before | 63 | 7 | 2 | 2 | 2 |
+| wasm64 after | 78 | 7 | 0 | 0 | 1 |
+
+Four Windows implementations of `Io.readFd` went from partial to unknown.
+A caller may now lend the buffer again after a call, so Silk must check
+that the implementation does not keep the address. The current analysis
+cannot establish that for these implementations. Do not treat the old
+partial proofs as evidence of that property. The wasm64 entry lacks a
+concrete type for `binarySearchBy`. Neither target lost a full proof.
+
+### Validation results
+
+The release checks used one Linux x86-64 host. They proved 88 library
+contracts on both release targets. Another 39 on Linux and 38 on macOS
+arm64 were partial, meaning they hold when the function returns. Each
+target proved all 38 compiler contracts and three dependencies at a budget
+of 30 million. Across both targets, the SAT checker accepted 270
+refutations and rejected none. All nine verifier regressions passed.
+The native suites passed 16 endian tests and 29 effects tests. The runtime
+case checked separate output destinations on Direct and LLVM.
+
+The PR, release, nightly and weekly profiles used seed `171027`. The
+pinned bootstrap compiler now accepts the guard reader. Two successive
+Direct builds of `78f8c241a` were byte-identical. The profiles on that
+binary used 15 seconds per randomized tool, allowing started batches to
+finish. The earlier binary built from `73c7500b9` used 60 seconds.
+Only declaration order changed between these compiler revisions. The
+standalone nightly checks used the same binaries as their respective
+weekly checks. Their checkout IDs reflect the subsequent declaration
+move and a change to the timeout diagnostic in the Python tools.
+
+* The weekly check on the bootstrapped build compared 2,235 exported
+  questions against Z3. There were **zero contradictions**. One or both
+  solvers left 254 questions undecided. Silk alone initially ruled out a
+  counterexample on 57 of them. Replaying those inputs with cvc5 1.5.0
+  and a one-second solver limit confirmed 11 more. The remaining 46 lack
+  independent confirmation in this replay. One input exceeded the solver
+  time limit during processing and remained open on a separate run with
+  a six-second process limit.
+* The same run checked 1,174 rewritten terms. Z3 confirmed 1,170 and
+  left four open. Across the saved nightly and weekly reports cvc5
+  confirmed all nine distinct open rewrite inputs at 15 seconds each.
+  These are samples of the implementation. They leave a general proof of
+  the word-level rules and source translation open.
+* An extended run with seed `812711` tested 23,506 generated contracts and
+  compared 840 answers with and without the cache. It reported no
+  discrepancies. A separate check at `--budget 6000000` found no
+  disagreements in 660 generated arithmetic contracts, with 52 undecided.
+* The revised mutation sample caught 189 of 237 edits, leaving 48
+  survivors. An early run timed out on one edit while several suites
+  were running. Two reruns of the same seed agreed with zero timeouts.
+  The sample changed after the `readSize` extraction. The original 79
+  edits are accounted for individually in the [review](verification-mutations.md).
+
+GitHub did not list the verifier workflow on the default branch. These
+results are local. Run the hosted profiles once the workflow is registered.
+
+## Remaining priorities
+
+1. Check arguments passed through Windows I/O and the concrete receiver
+   of indirect calls. Preserve evidence requirements for any address that
+   may escape.
+2. Extend independent checking beyond finite arithmetic samples to
+   control flow and memory. Replay undecided solver inputs before counting
+   them as confirmed.
+3. Cover larger collection states, transfer limits, retry and wakeup
+   behavior. Keep unsupported targets and language features separate
+   from solver timeouts.
+
+Any incorrect proof takes priority. Keep the smallest example, correct the
+underlying rule and check the affected targets before expanding coverage.
