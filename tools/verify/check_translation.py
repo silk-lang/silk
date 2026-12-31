@@ -3,7 +3,7 @@
 
     tools/verify/check_translation.py path/to/silk [--faults] [--out DIR]
 
-Each bounded arithmetic or array example has a true bound, one that misses the maximum
+Each bounded arithmetic, array or callback example has a true bound, one that misses the maximum
 and one that misses more values. Python checks the native result and verdict
 on all byte pairs. Z3 compares the SMT query with the set of violating pairs.
 The same verdict and even a valid witness can hide a mistranslated query.
@@ -32,6 +32,7 @@ class Example:
     legal: Callable
     value: Callable
     setup: str = ''
+    safety_queries: int = 0
 
 
 # '&' operates on ordinary booleans in the native reference and on predicates
@@ -42,14 +43,14 @@ EXAMPLES = [
     Example('affine', 'x < 31 && y < 51', '2u32 * x + 3u32 * y', 210,
             lambda x, y: (x < 31) & (y < 51), lambda x, y: 2*x + 3*y),
     Example('quotient', 'x < 251 && 3 <= y', 'x / y', 83,
-            lambda x, y: (x < 251) & (y >= 3), lambda x, y: x // y),
+            lambda x, y: (x < 251) & (y >= 3), lambda x, y: x // y, safety_queries=1),
     Example('rest', 'x < 251 && y <= 11 && y > 0', 'x % y', 10,
             lambda x, y: (x < 251) & (y <= 11) & (y > 0), lambda x, y: x % y),
 ]
 
 
-# For y = 0..3, spell out the four possible results. This reference
-# neither indexes an array with a symbolic offset nor merges two stores.
+# Spell out each possible result independently of symbolic indexing, merged
+# stores and callback selection.
 ARRAYS = [
     Example('merged', 'x < 64 && y < 4', 'pair[y & 1]', 65,
             lambda x, y: (x < 64) & (y < 4), lambda x, y: (0, x ^ 1, x + 2, x)[y],
@@ -59,12 +60,28 @@ ARRAYS = [
     Example('indexed', 'x < 64 && y < 4', 'pair[(y >> 1) & 1]', 66,
             lambda x, y: (x < 64) & (y < 4), lambda x, y: (x, x, 2, x + 3)[y],
             'var pair: [2]u8 = { x, y }\n  pair[y & 1] = @cast<u8>(x + y)\n  '),
+    # Both the return value and the write through a reference depend on the chosen callback.
+    Example('dispatch', 'x < 64 && y < 2', 'updated + extra', 65,
+            lambda x, y: (x < 64) & (y < 2),
+            lambda x, y: ((x ^ 3) + 1, 65 - x)[y],
+            'var table: [2]*fn(&mut u8) -> u8 = { &toggle, &reverse }\n'
+            '  const ops = table[..]\n  var updated = x\n  const extra = ops[y](&mut updated)\n  ', safety_queries=5),
 ]
 
+CALLBACKS = """fn toggle(v: &mut u8) -> u8 {
+  *v = *v ^ 3
+  return 1
+}
+fn reverse(v: &mut u8) -> u8 {
+  *v = @cast<u8>(63 - *v)
+  return 2
+}
+"""
 
-def probe(source, cases=EXAMPLES):
+
+def probe(source, cases=EXAMPLES, helpers=''):
     """Share one native run. Inactive rows emit (0, 2) without calling the function."""
-    functions, calls, examples, answers = [], [], {}, {}
+    functions, calls, examples, answers = [helpers], [], {}, {}
     for example in cases:
         for i, delta in enumerate([1, 0, -3]):
             name = example.name + str(i)
@@ -104,10 +121,13 @@ def probe(source, cases=EXAMPLES):
     return examples, answers, table, broken
 
 
-def difference(text, expected):
+def difference(text, expected, *, fallback=False):
     """Find an input belonging to exactly one set. Only UNSAT establishes equality."""
     variables = re.findall(r'^\(declare-const (t\d+) \(_ BitVec 8\)\)$', text, re.M)
-    if len(variables) != 2 or text.count('(declare-const') != 2:
+    # In dispatch the symbolic read can introduce a fallback function pointer.
+    # Leave it free so *every* value must give the same answer on the legal inputs.
+    pointers = re.findall(r'^\(declare-const t\d+ \(_ BitVec 64\)\)$', text, re.M)
+    if len(variables) != 2 or len(pointers) != int(fallback) or text.count('(declare-const') != 2 + len(pointers):
         raise ValueError(f'expected x and y in order, got {variables}')
     x, y = (z3.BitVec(name, 8) for name in variables)
     solver = z3.SolverFor('QF_BV')
@@ -131,21 +151,21 @@ def inspect(scripts, examples, broken):
     for name, example in examples.items():
         script = (scripts / f'translation.{name}.smt2').read_text()
         queries = questions_of({name: script})
-        # These straight-line bodies have one precondition check, then
-        # the postcondition. A separate division safety check can intervene.
-        post = 2 if example.name == 'quotient' else 1
+        # The precondition comes first, then the safety checks and the postcondition.
+        post = 1 + example.safety_queries
+        dispatch = example.name == 'dispatch'
         if len(queries) <= post or queries[0][3] != 'sat':
             raise ValueError(f'{name} lacks the expected queries')
         point = difference(queries[0][2], lambda x, y: example.legal(z3.ZeroExt(1, x), z3.ZeroExt(1, y)))
         if point:
             raise ValueError(f'{name} precondition differs at {point}')
-        if post == 2:
-            # A nonzero divisor was required. No input can reach the division trap.
-            if queries[1][3] != 'unsat' or difference(queries[1][2], lambda x, y: False):
-                raise ValueError(f'{name} invalid safety check')
+        for i, (_, _, text, answer) in enumerate(queries[1:post], 1):
+            # No legal input reaches a division trap, an invalid index or an unknown callback.
+            if answer != 'unsat' or difference(text, lambda x, y: False, fallback=dispatch and i > 1):
+                raise ValueError(f'{name} invalid safety check {i}')
         _, _, text, answer = queries[post]
         rows = broken[name]
-        point = difference(text, lambda x, y: z3.Or(*[z3.Concat(x, y) == n for n in rows]))
+        point = difference(text, lambda x, y: z3.Or(*[z3.Concat(x, y) == n for n in rows]), fallback=dispatch)
         if point:
             changes[name] = point
         if answer != ('sat' if rows else 'unsat'):
@@ -199,7 +219,7 @@ def check_arrays(silk, folder):
     # SAT even for the ordinary proof and for shrinking witnesses.
     folder.mkdir()
     source = folder / 'translation.silk'
-    examples, answers, table, broken = probe(source, ARRAYS)
+    examples, answers, table, broken = probe(source, ARRAYS, CALLBACKS)
     finite.execute(silk, source, '-O0', examples, table)
     scripts = folder / 'questions'
     log = folder / 'arrays.log'

@@ -103,7 +103,7 @@ and `fault-*.log` for the clean and faulty results.
 
 The nightly [translation check](../tools/verify/check_translation.py) compares
 **every counterexample** to the corresponding solver question. It runs
-12 arithmetic contracts and six array contracts over all 65,536 byte pairs. Subtraction, a weighted sum, integer
+12 arithmetic contracts, six array contracts and three callback contracts over all 65,536 byte pairs. Subtraction, a weighted sum, integer
 division and remainder each have a true bound and two tighter, false bounds.
 Native Silk executes the body when its precondition holds. Python checks
 the result and predicate for each row, including the decision to skip
@@ -149,13 +149,22 @@ build/checks/bin/python tools/verify/check_translation.py "$silk" --faults --out
 The array probe exercises a store to different elements in the two arms
 of a branch and a store followed by a read whose indices can coincide.
 It uses a separate reference value for each of four legal index choices.
-The four false array contracts have 16 violating rows. The checked run
-must match the full input sets, including the true bounds, and supply
-valid witnesses for the false ones. The scripts are in
-`translation/arrays/questions/`. These checks rely on associating
-exported variables with the two arguments in declaration order. They
-cover particular two-element arrays and leave other memory layouts,
-lifetimes, calls and general control flow open.
+The four false array contracts have 16 violating rows.
+
+The callback probe uses an input byte to select a function from a local
+array. Each callback writes through a mutable reference and returns a
+different number. The caller adds the two values. Python computes those
+sums directly. The two false bounds have eight violating rows in total.
+Z3 checks that all five intervening safety queries are unsatisfiable.
+This includes proving the fallback case unreachable when the index is
+neither zero nor one. Its 64-bit address stays unconstrained in Z3, so
+the answer must agree with the table for every value of that address.
+
+The checked run must match the full input sets and supply valid witnesses
+for the false bounds. The scripts are in `translation/arrays/questions/`.
+The checks associate exported byte variables with the two arguments in
+declaration order. They cover particular two-element arrays and leave
+other memory layouts, lifetimes, calls and general control flow open.
 
 ### Other campaigns
 

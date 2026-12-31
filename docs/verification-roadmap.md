@@ -208,6 +208,12 @@ zero divisor now fail on concrete replay. The call with divisor one proves
 a positive result across both possible callbacks. Changing the helper's
 body must invalidate its callers' cached proofs.
 
+Revision 24 separates the alternatives of a small indirect call. If a
+known callback fails, the caller can show a witness even alongside an
+unknown callback. If a reachable alternative lacks a body, the caller
+stays unknown. For a local array, Silk has to prove the index picks an
+initialized entry before it can rule out the unknown alternative.
+
 These examples exercise how Silk constructs the obligations before the
 solver sees them. A successful solver replay alone cannot establish that
 every relevant call generated an obligation. Use `--audit` to expose
@@ -300,8 +306,9 @@ left open. Resolving one refutation does not settle the rest of a contract.
 
 The [translation check](verification-validation.md#checking-source-translation-and-word-level-answers)
 also compares complete sets of counterexamples for two ways to update
-and read a local array. The arithmetic and array probes together check
-18 contracts over every byte pair and contain 317 violating rows.
+and read a local array and for an indexed call that writes through a
+reference. Together with arithmetic this checks 21 contracts over every
+byte pair and contains 325 violating rows.
 
 ## Remaining priorities
 
