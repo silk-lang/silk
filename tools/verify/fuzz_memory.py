@@ -306,7 +306,8 @@ class Memory:
         cells = re.findall(r'\d+', values.get('t', ''))
         if length > 1000:
             return None
-        cells += ['0'] * (max(length, 1) - len(cells))
+        # Of a long slice, only the elements that are not 0 are told, by their index.
+        cells += [values.get('t[%d]' % k, '0') for k in range(len(cells), max(length, 1))]
         get = lambda name, type='u32': literal(int(values.get(name, 0)), type)
         variant = int(re.sub(r'\D', '', values.get('s.e', '')) or 0)
         e = ['.N', '.V(%s)' % get('s.e.V', 'u8'), '.W { .p = %s, .q = %s }' % (get('s.e.W.p', 'u16'), get('s.e.W.q')),
