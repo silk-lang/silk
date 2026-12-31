@@ -31,7 +31,8 @@ The table counts contracts. `broken` ones have a run that breaks them, `kept` on
   broken failed      right: refuted
   broken unknown     allowed: `silk verify` could not decide. It is no measure of strength, as many loops and helpers
                      hide what a proof would need, on purpose
-  kept proved        right. `partial` counts here too
+  kept proved        right, including termination
+  kept partial       right for calls that return, termination still unresolved
   kept unknown       allowed, for the same reason
   kept failed        `silk verify` refuted a contract that no run broke. That is right when it found inputs that the
                      random runs missed, and that is what the check of the counterexample decides: all that are not
@@ -222,7 +223,7 @@ class Batch:
             if not any(what == 'COMPILER CRASH' for what, _, _ in self.findings):
                 self.find('CONTRACT REFUSED', '`%s` got no answer' % claim.name, self.trials([claim]))
             return
-        group = {'partial': 'proved', 'conditional': 'unknown', 'not checked': 'unknown'}.get(outcome, outcome)
+        group = {'conditional': 'unknown', 'not checked': 'unknown'}.get(outcome, outcome)
         self.counts['%s %s' % ('broken' if broken else 'kept', group)] += 1
         if broken and outcome in ACCEPTED:
             self.find('FALSE PROOF', '`%s` is %s, and %d runs break it' % (claim.name, outcome, broken),
@@ -323,8 +324,8 @@ class Run:
         sys.stdout.flush()
 
     def table(self):
-        columns = ['batches', 'contracts', 'broken failed', 'broken unknown', 'kept proved', 'kept unknown',
-                   'kept failed', 'inputs run', 'refused']
+        columns = ['batches', 'contracts', 'broken failed', 'broken unknown', 'kept proved', 'kept partial',
+                   'kept unknown', 'kept failed', 'inputs run', 'refused']
         print('          ' + ' '.join('%14s' % name for name in columns))
         for kind in self.kinds:
             if kind == 'cache':

@@ -481,6 +481,15 @@ class Shapes:
         first = self.near(self.t.extract(quotient, 0, self.w))
         self.near(self.do('mul', first, self.t.extract(self.v, 0, self.w)))
 
+    def widened_quotient(self):
+        # A negation before the extension and one after it differ in the high bits.
+        def widen(x): return self.t.add('zext', self.wide, x)
+        d = self.y
+        minus = self.do('sub', self.number(0), d)
+        q = self.do('udiv', self.x, d)
+        factor = self.random.choice([widen(d), widen(minus), self.do('sub', self.number(0, self.wide), widen(d))])
+        self.do('mul', widen(q), factor)
+
     def rounded(self):
         down = self.do('sub', self.u, self.do('urem', self.u, self.v))
         up = self.do('add', down, self.v)
@@ -613,7 +622,7 @@ class Shapes:
             self.t.extract(r, 0, self.w)
 
 
-HARD = [Shapes.cut_quotient, Shapes.rounded, Shapes.powers, Shapes.products, Shapes.narrow_division,
+HARD = [Shapes.cut_quotient, Shapes.widened_quotient, Shapes.rounded, Shapes.powers, Shapes.products, Shapes.narrow_division,
         Shapes.widened_sum, Shapes.cancelled_products, Shapes.upper_product, Shapes.signed_division]
 EASY = [Shapes.swapped_choices, Shapes.flags, Shapes.ranges, Shapes.joined_comparison, Shapes.extended_comparison,
         Shapes.opposite_arms, Shapes.pieces, Shapes.long_sum, Shapes.signed_fill, Shapes.rotated_count, Shapes.parity]

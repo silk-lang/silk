@@ -11,6 +11,12 @@ Silk simplifies bit-vector expressions before it asks the solver for an answer. 
 * A rotation preserves the number of ones. For shifts joined by OR the verifier checks that they use the same input and opposite counts modulo the word width. This includes a zero count and an optional branch that keeps the original word.
 * The low bit of a population count equals the XOR of all the input bits. The verifier follows bit positions through slices, padding, concatenation and XOR, cancelling repeated contributions in pairs. It only accepts a match when each bit of the same input occurs an odd number of times.
 
+## Widening a quotient and its divisor
+
+For unsigned `q = a / b` with `b != 0`, the product `q * b` fits in the original width because it is at most `a`. The verifier can compute that product before zero extension. It must use the same divisor. Negating `b` in the narrow type can make the product too large.
+
+The [regression](../tools/verify/gaps/proof_widened_quotient.silk) uses 32-bit values `a = 8`, `b = 2`. Negating `b` gives 4,294,967,294. Widening both operands before multiplying by the quotient 4 gives 17,179,869,176. Multiplying first in 32 bits and then widening gives 4,294,967,288. The old rewrite discarded the high word and proved a false equality. The named `widened_quotient` checks in `check_rules.py` also exercise negation after extension. To rerun only the Silk example, use `python3 tools/verify/gaps.py "$silk" --only widened_quotient`.
+
 ## Arithmetic under assumptions
 
 The [whole-word reasoner](../compiler/src/lang/verify/reason.silk) can use facts that hold only in the current branch. It computes signed product bounds at the four corners of the factor intervals. Two signed operands of at most 64 bits multiply exactly in 128 bits. If any corner falls outside the signed result type, the reasoner skips that bound. When a comparison has been converted to an unsigned one, it uses the original signed interpretation only when the sign is known.
@@ -43,8 +49,8 @@ Run from the repository root with a newly built compiler in `$silk`. Install Pyt
 "$silk" verify --no-cache --stdlib stdlib --root compiler/src --budget 30000000 compiler/src/main.silk
 "$silk" verify --no-cache --stdlib stdlib --root stdlib stdlib/tests.silk
 python3 tools/verify/gaps.py "$silk"
-python3 tools/verify/check_rules.py "$silk" --mode named --seconds 35 --seed 937771 --z3-ms 2000 -j 2
+python3 tools/verify/check_rules.py "$silk" --mode named --seconds 45 --seed 3311 --z3-ms 3000 -j 2
 python3 tools/verify/fuzz_solver.py "$silk" --seconds 35 --seed 937771 -j 2
 ```
 
-One run of the named checks generated 2,500 terms. Z3 confirmed all 2,124 changed terms. A separate run generated 1,080 source contracts and found no disagreement. Z3 left 87 questions open, including five that Silk also left open. The seeds reproduce the input sequence. The time limits affect the number tested. These checks sample the implementation and leave room for undiscovered errors.
+One run of the named checks generated 5,250 terms. Z3 confirmed 4,460 changed terms and timed out on one long sum. An independent check of that sum succeeded by proving that the two differences being compared to zero were negatives of each other. A separate run generated 1,080 source contracts and found no disagreement. Z3 left 87 questions open, including five that Silk also left open. The seeds reproduce the input sequence. The time limits affect the number tested. These checks sample the implementation and leave room for undiscovered errors.
