@@ -3,7 +3,7 @@
 
     tools/verify/check_translation.py path/to/silk [--faults] [--out DIR]
 
-Each bounded arithmetic example has a true bound, one that misses the maximum
+Each bounded arithmetic or array example has a true bound, one that misses the maximum
 and one that misses more values. Python checks the native result and verdict
 on all byte pairs. Z3 compares the SMT query with the set of violating pairs.
 The same verdict and even a valid witness can hide a mistranslated query.
@@ -31,6 +31,7 @@ class Example:
     limit: int
     legal: Callable
     value: Callable
+    setup: str = ''
 
 
 # '&' operates on ordinary booleans in the native reference and on predicates
@@ -47,10 +48,24 @@ EXAMPLES = [
 ]
 
 
-def probe(source):
+# For y = 0..3, spell out the four possible results. This reference
+# neither indexes an array with a symbolic offset nor merges two stores.
+ARRAYS = [
+    Example('merged', 'x < 64 && y < 4', 'pair[y & 1]', 65,
+            lambda x, y: (x < 64) & (y < 4), lambda x, y: (0, x ^ 1, x + 2, x)[y],
+            'var pair: [2]u8 = { y, x }\n'
+            '  if ((y & 2) != 0) { pair[0] = @cast<u8>(x + y) }\n'
+            '  else { pair[1] = @cast<u8>(x ^ y) }\n  '),
+    Example('indexed', 'x < 64 && y < 4', 'pair[(y >> 1) & 1]', 66,
+            lambda x, y: (x < 64) & (y < 4), lambda x, y: (x, x, 2, x + 3)[y],
+            'var pair: [2]u8 = { x, y }\n  pair[y & 1] = @cast<u8>(x + y)\n  '),
+]
+
+
+def probe(source, cases=EXAMPLES):
     """Share one native run. Inactive rows emit (0, 2) without calling the function."""
     functions, calls, examples, answers = [], [], {}, {}
-    for example in EXAMPLES:
+    for example in cases:
         for i, delta in enumerate([1, 0, -3]):
             name = example.name + str(i)
             examples[name] = example
@@ -60,7 +75,7 @@ def probe(source):
   requires {{ {example.requires} }}
   ensures {{ result < {bound} }}
 {{
-  return @cast<u8>({example.expression})
+  {example.setup}return @cast<u8>({example.expression})
 }}
 ''')
             calls.append(f'''    {{
@@ -73,7 +88,7 @@ def probe(source):
     finite.write_probe(source, functions, calls)
     table = bytearray()
     for x, y in product(range(256), repeat=2):
-        for example in EXAMPLES:
+        for example in cases:
             if not example.legal(x, y):
                 table.extend((0, 2, 0, 2, 0, 2))
                 continue
@@ -179,6 +194,27 @@ def replay(compiler, source, stage, answers, table, wrong):
             raise ValueError(f'checked verification reused an ordinary proof: {result.text}')
 
 
+def check_arrays(silk, folder):
+    # Keep the arithmetic suite's zero-SAT gate. These memory cases use
+    # SAT even for the ordinary proof and for shrinking witnesses.
+    folder.mkdir()
+    source = folder / 'translation.silk'
+    examples, answers, table, broken = probe(source, ARRAYS)
+    finite.execute(silk, source, '-O0', examples, table)
+    scripts = folder / 'questions'
+    log = folder / 'arrays.log'
+    flags = ['-O0', '-j', '1', '--check-solver', '--smt-out', str(scripts)]
+    failures = finite.verify(silk, source, flags, log, answers, table)
+    changes, wrong = inspect(scripts, examples, broken)
+    complete = re.search(r'^[1-9]\d* original solver refutations checked, 0 incomplete, 0 disagreements$', log.read_text(), re.M)
+    if failures or changes or wrong or not complete:
+        raise ValueError(f'array translation differs: {failures}, {changes}, {wrong}, see {log}')
+    integer_checks(scripts, answers, 'unsat')
+    count = sum(map(len, broken.values()))
+    print(f'arrays: {len(examples)} contracts, {count} violating rows', flush=True)
+    return len(examples), count
+
+
 def check(silk, folder, faults):
     source = folder / 'translation.silk'
     examples, answers, table, broken = probe(source)
@@ -222,8 +258,9 @@ def check(silk, folder, faults):
             raise ValueError('solver query or answer differs from exhaustive execution')
         if stage in ('clean', 'word'):
             replay(compiler, source, stage, answers, table, wrong)
-    count = sum(map(len, broken.values()))
-    print(f'check_translation: {len(examples)} contracts, 65536 inputs each, {count} violating rows, '
+    added, rows = check_arrays(silk, folder / 'arrays')
+    count = sum(map(len, broken.values())) + rows
+    print(f'check_translation: {len(examples) + added} contracts, 65536 inputs each, {count} violating rows, '
           f'{len(stages)-1} injected faults caught')
 
 

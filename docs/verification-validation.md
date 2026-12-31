@@ -103,17 +103,17 @@ and `fault-*.log` for the clean and faulty results.
 
 The nightly [translation check](../tools/verify/check_translation.py) compares
 **every counterexample** to the corresponding solver question. It runs
-12 contracts over all 65,536 byte pairs. Subtraction, a weighted sum, integer
+12 arithmetic contracts and six array contracts over all 65,536 byte pairs. Subtraction, a weighted sum, integer
 division and remainder each have a true bound and two tighter, false bounds.
 Native Silk executes the body when its precondition holds. Python checks
 the result and predicate for each row, including the decision to skip
-out-of-domain inputs. There are 301 violations across the eight false claims.
+out-of-domain inputs. There are 301 violations across the eight false arithmetic claims.
 
 Z3 searches for a pair accepted by exactly one of the exported violation
 formula and the table of failing rows. It also checks the preconditions
 against independent predicates and checks that the division trap is
 unreachable. Silk's query answer, contract verdict and any reported witness
-must agree with the table. The clean run requires zero SAT refutations,
+must agree with the table. The ordinary arithmetic run requires zero SAT refutations,
 so these examples exercise reasoning before SAT can establish a proof.
 An undecided equivalence, missing question or changed query layout fails
 the check. Inspect `translation/clean.log` and the corresponding SMT files
@@ -146,10 +146,16 @@ Run both controls locally with the same Z3 installation as the scheduled jobs.
 build/checks/bin/python tools/verify/check_translation.py "$silk" --faults --out build/translation-check
 ```
 
-These checks cover the primary obligations of the selected straight-line
-functions. They rely on the association of exported variables with the two
-arguments in declaration order. They leave general control flow, memory
-and other operations outside this check.
+The array probe exercises a store to different elements in the two arms
+of a branch and a store followed by a read whose indices can coincide.
+It uses a separate reference value for each of four legal index choices.
+The four false array contracts have 16 violating rows. The checked run
+must match the full input sets, including the true bounds, and supply
+valid witnesses for the false ones. The scripts are in
+`translation/arrays/questions/`. These checks rely on associating
+exported variables with the two arguments in declaration order. They
+cover particular two-element arrays and leave other memory layouts,
+lifetimes, calls and general control flow open.
 
 ### Other campaigns
 

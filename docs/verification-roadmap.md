@@ -230,6 +230,26 @@ output bit. This examines 340 input pairs. Larger widths, the correctness
 of the reference semantics and the instructions selected by symbolic
 execution require separate evidence.
 
+### Independent replay of the library questions
+
+On the same library configuration the integer comparison export produced
+1,551 questions, including 127 comparisons. Z3 confirmed 966 of the 969
+refutations. cvc5 confirmed the other three, in `lowerBoundBy<Wait>`,
+`upperBoundBy<u32>` and `checkedAlignUpU64`. Neither solver supplied a
+conflicting answer. The run still had 101 questions undecided by Silk,
+and 158 satisfiable answers from Silk that Z3 did not independently
+confirm in its short time limit. These numbers concern the exported
+formulas only. They do not change the verdicts above.
+
+```sh
+python3 tools/verify/compare_z3.py "$silk" stdlib/tests.silk --root stdlib --budget 4000000 --check-solver -j 2 --z3-ms 1200 --out build/checked-library
+```
+
+The [translation check](verification-validation.md#checking-source-translation-and-word-level-answers)
+also compares complete sets of counterexamples for two ways to update
+and read a local array. The arithmetic and array probes together check
+18 contracts over every byte pair and contain 317 violating rows.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver
