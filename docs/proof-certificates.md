@@ -430,7 +430,26 @@ When the address analysis accepts an interface implementation, the
 checker examines branch conditions, switch case tests and indirect
 call targets observed in its symbolic execution and that of its
 helpers. It excludes contract expressions. For a plain result, the
-checker also examines the symbolic return registers.
+checker also examines the symbolic return registers. A result is plain
+here when its contract describes only numeric, boolean, tag or length
+fields. The checker relies on the compiler to describe all fields.
+
+Some calling conventions have the caller supply a slot for a large
+result. The checker compares the argument count and the presence of
+a hidden result pointer with the implementation's signature. For a
+plain result returned this way, the first argument of the call must
+name the start of a local slot. This follows the function pointer on
+an indirect call. The staged argument actually passed to the method
+must equal that slot's base, including when an ambient default omits
+the receiver. The size recorded on the call must match the full slot
+size and be nonzero.
+
+After the method returns the checker observes all bytes in that slot
+using the bounded copy rule below. A shorter size cannot hide a field
+at the end. This comparison can also reject a result on account of
+padding. A missing slot, size mismatch or result over 128 bytes leaves
+the check open. The comparison still assumes that the layout and
+calling convention agree with the source type.
 
 Before an unknown call changes memory, the checker records the actual
 argument terms. These include integer arguments, since a number can
@@ -483,8 +502,8 @@ This establishes independence for those expressions. The unconditional
 comparison may also reject a result that is independent only on valid
 paths. It relies on the original terms, their operand layout and the
 classification of addresses. It cannot recover information already lost
-during execution. It does not cover a result stored through a hidden
-address, address-bearing returns, the full memory state or termination.
+during execution. It does not cover address-bearing returns, the full
+memory state or termination.
 
 For a switch let `P` be the incoming path and `E[i]` the equality with
 case `i`. The remaining inputs start at `P`. Each case must receive

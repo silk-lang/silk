@@ -1198,6 +1198,24 @@ contracts kept their outcomes in both modes. Silk and Z3 agreed on
 kept all outcomes at its default budget. Three already open mock I/O
 cases now also report missing evidence about copied bytes.
 
+### Checking plain results returned through a slot
+
+With the static retention analysis omitted in private builds, solver
+replay accepted a borrowed address in the first or last word of a
+32-byte result. It also missed a word in the middle of an ambient
+default's result returned through a helper. A 16-byte result exposed
+the difference between calling conventions. Replay already detected
+the address on Linux x86-64 and macOS arm64, where the result used
+registers, and missed it on Windows x86-64 and wasm64.
+
+The [result slot comparison](proof-certificates.md) detected all four
+cases on every target. Z3 confirmed all four differences in the
+modified Linux build. Both intact builds left all four cases unknown.
+The new checked build accepted a 128-byte result and left a 136-byte
+result open. All 109 surrounding contracts kept their outcomes in both
+modes on every target. Z3 agreed on all 547 questions in the focused
+comparison with the intact build.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from
