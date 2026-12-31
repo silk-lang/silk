@@ -1500,6 +1500,30 @@ bit-precise fields, enums with gaps, optional values in optional values,
 long arrays, closures, interfaces and collections. All have the same
 output as before on the four targets.
 
+### Comparing constant calls with the running program
+
+A `const fn` call with constant arguments is replaced by its value, also
+in an ordinary build. The contract is proved from the compiled body, so
+an evaluator that computes another value makes a proved contract false in
+the program. A search with contracts on such calls found two cases:
+
+- A bit-field kept the bits beyond its width. With a 3-bit field, a
+  function proved to return less than 8 returned 9. Initializers, writes,
+  constant globals and the value of an assignment were affected.
+- `@abs` of the least signed value gave a positive number. The running
+  program gives the least value again, which is also what the proof uses.
+
+A third error did not produce a false proof: conversion of an integer of
+more than 128 bits to a floating-point value used its low 64 bits. The
+C front end had the same error. All three are corrected. One test makes
+constants depend on these values, so a difference stops the compilation.
+This compares the known cases, not the evaluator with the executor in
+general.
+
+The search also showed that a parameter wider than 128 bits made the
+[parameter check](proof-certificates.md#checking-where-a-clause-reads-its-parameters)
+refuse the whole file. Such contracts are answered again.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside

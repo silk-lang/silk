@@ -247,6 +247,10 @@ A mismatch stops verification in both modes.
    arithmetic, indexing and conditional expressions. The initializers of
    `old` values are checked in the same way.
 
+The compiled code reads an integer of more than 128 bits in pieces. For
+one of these the steps check which locals and addresses are used, but not
+the order in which the values are read.
+
 The third step does not establish what the code computes with the values.
 It skips an expression with a part that it does not follow, such as a
 nested `match`, a closure, a condition known in advance or a local in
