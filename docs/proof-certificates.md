@@ -259,8 +259,30 @@ nested `match`, a closure, a condition known in advance or a local in
 a constant expression. If two operands are passed by address, as with two
 structures given to a function, it does not detect that they changed
 places. The steps also rely on typed name resolution, the layout routines
-and the absence of indirect writes to a home. The text of a type marker
-is not compared with the declared type.
+and the absence of indirect writes to a home.
+
+### Checking the facts attached to a type
+
+A proof takes for granted that an incoming value is one of its declared
+type. The name of its marker lists these facts, such as the range of an
+integer, the number of variants of an enum, the size of what a reference
+leads to and whether it is exclusive. A wrong entry would be an unfounded
+assumption. [`types.silk`](../compiler/src/lang/verify/types.silk) reads
+the list with the parser that the executor uses and walks the declared
+type beside it.
+
+Every entry must have the kind, offset, size, sign and flags that the
+type calls for, under the same variants, and none may be missing or left
+over. An entry for opaque bytes can stand for any part of the same size,
+as it states no value. It must say so if the part can hold an address.
+An `old` value must carry no facts. The list for `result` in the body of
+a function decides whether a caller has to follow a callback that it
+returns. This is compared with the return type, and must be there if the
+type can hold an address. So is what a method notes about its `self`.
+
+The check shares the type table, the layout routines and the record flags
+for slices, closures and interfaces with the lowering. The markers that
+describe the arguments of a call through an address are not compared.
 
 ### Checking loop clauses
 
