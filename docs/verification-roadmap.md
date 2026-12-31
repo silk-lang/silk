@@ -724,6 +724,15 @@ Five additional examples with Boolean literals, conjunctions and a
 pattern clause agreed on Linux and Windows x86-64, macOS arm64 and
 wasm64.
 
+### Checking integer comparison widths and signedness
+
+In a private build the compiler translated a signed `result >= 0` as
+an unsigned comparison. The earlier check accepted the relation and
+the verifier proved it for all 32-bit inputs. The updated check rejected
+the translation. The unmodified compiler gave `-2147483648` as a
+counterexample. The [comparison rules](proof-certificates.md) also
+cover small integer promotions and bit-precise types up to 128 bits.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

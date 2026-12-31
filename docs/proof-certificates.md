@@ -63,10 +63,18 @@ a skipped expression would have no defined value.
 
 For Boolean literals the checker compares the typed value with the
 marker input, allowing conversion to a flag by comparison with zero.
-For direct integer comparisons through 128 bits it checks the relation
-after following integer casts back to the comparison. This distinguishes
-equality, inequality and the four order relations. It still relies on
-the operand expressions, common type and signedness.
+For direct integer comparisons through 128 bits it follows zero
+extensions and truncations back to the comparison. It checks the
+predicate and both operand widths against the typed operands and the
+selected target. Two operands narrower than 32 bits promote to signed
+32-bit integers unless both are bit-precise. Otherwise the wider
+operand determines signedness. For equal widths, an ordered comparison
+is signed only if both are signed. The checker expects the smallest
+enclosing register of 8, 16, 32, 64 or 128 bits.
+
+This relies on the type information and the target data model. It does
+not check that the comparison received the correct values, that their
+unused bits were filled correctly or that operands stayed in order.
 
 For unconditional clauses the checker also uses the control flow graph.
 On every path from entry to a reachable return, the marker must occur
