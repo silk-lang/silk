@@ -185,7 +185,25 @@ For each nontrivial refutation, Silk now builds a fresh circuit from **all** the
 
 A disagreement or incomplete replay prevents a proof, even on speculative queries or dependencies. A disagreement by itself supplies no source counterexample. The command exits with status 3 unless a failure takes precedence. The replay gets a separate allowance under the same `--budget` setting. A larger budget can help when a circuit is expensive. Replay skips both reading and writing cached proofs and reports. It can be combined with `--audit` to check callers and coverage.
 
+The executor supplies the goal followed by the path conditions in
+reverse execution order. On replay, Silk traverses this list backwards
+so it can build the goal using conditions already established by the
+checker. This permutation preserves the conjunction for every assignment.
+The facts are still required and a circuit that exceeds its limit gives
+`unknown`. The ordering change applies only to original questions.
+Reachability still uses the entry and return paths with the facts.
+Equivalence checks still run without facts.
+
 The SAT count includes replay work. The separate line for original questions counts successful replays, incomplete checks and disagreements.
+
+With `--timings`, the diagnostic for an incomplete replay includes the
+number that could not start. With `--smt-out DIR`, a `; replay` comment
+after an original answer records the outcome, the budget available to
+that query and the work charged to the shared allowance. A speculative
+check gets a smaller allowance. The work includes circuit construction
+and propagation, and can exceed the budget because the solver checks
+the limit at conflicts. A zero budget means the check never started.
+An incomplete circuit or unfinished search still leaves the claim open.
 
 ### Checking the integer operations that build the question
 
@@ -540,6 +558,14 @@ The comment `; operations N` counts the comparisons or obligations.
 An `unsat` answer rules out a discrepancy in that formula. A `sat` answer identifies a discrepancy even if both
 solvers agree that the discrepancy exists. An `unknown` answer leaves
 the comparison open.
+
+Before deduplicating formulas, `compare_z3.py --check-solver` checks
+that each nontrivial original `unsat` answer has a confirmation and that
+incomplete replays correspond to `unknown` answers. It recognizes a
+literal false assertion directly in the formula. It rejects inconsistent
+records and compares the counts against the verifier report. Use a
+compiler from the same checkout. The comments account for replay attempts.
+Independent solvers still need to check the formulas.
 
 The separate `; reachability` question asks for a model, so its required
 answer is `sat`. Either solver answering `unsat` is a discrepancy.

@@ -972,6 +972,29 @@ the six exported unsatisfiable questions and the reachable case.
 This comparison starts at the exported formulas and shares their
 translation from the source.
 
+### Accounting for incomplete replays
+
+At revision `e82dcc8f8` the checked library run with a budget of
+30 million had 31 incomplete replays. Repeating the affected questions
+with per-query diagnostics showed three unfinished searches. Another
+28 queries had no remaining allowance to start. They were spread across
+`alignUpU64`, `checkedAlignUpU64` and `capacityFor`.
+
+At the default budget the new high-half check and path-first replay
+moved three contracts from unknown to proved. They were `checkedMulU64`,
+`nextPow2AtLeast` and `delimiterStops`. No other contract changed status.
+The export contained 2,158 questions. Its 731 confirmed and 378 incomplete
+original replays matched the report. The export reader rejected seven
+deliberately altered records covering omissions, duplicates, inconsistent
+answers, budgets, work and labels. These checks verify the accounting.
+They do not independently establish the truth of every answer.
+
+For the three newly proved contracts, Z3 agreed on all 42 exported
+questions, including the 22 original replays. At 30 million units only
+`checkedMulU64` changed status compared with `e82dcc8f8`, from unknown
+to proved. Of 127 contracts, 80 were proved, 26 partial, eight conditional
+and 13 unknown. The same 31 replays remained incomplete.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O and the concrete receiver

@@ -16,7 +16,7 @@ asked again, in two other ways for 20 s each, which takes some minutes. With `--
 that only one side decided. With `--out DIR` contradictions go to DIR and undecided questions to DIR/open. Equal questions are
 asked once.
 
-With --check-solver, also ask Z3 whether a recorded integer translation, branch condition or memory selection can disagree with the direct reference
+With --check-solver, require the replay records and totals from the same version of Silk. Also ask Z3 whether a recorded integer translation, branch condition or memory selection can disagree with the direct reference
 formulas and whether any recorded obligation of a proposed proof can fail. Also ask for a common entry and return
 model. A violation found by either solver or the absence of a model is an error. This mode applies to CLI entry files, including the
 library and compiler. The embedded tests.silk harness still asks its usual questions.
@@ -91,6 +91,37 @@ def stop(message):
     sys.exit(2)
 
 
+def replay_counts(scripts):
+    """Match each replay with its question before deduplicating formulas."""
+    counts = [0, 0, 0]
+    for contract, script in scripts.items():
+        for index, question in enumerate(script.split('(reset)')[1:]):
+            formula, separator, result = question.partition('(check-sat)\n')
+            lines = result.splitlines()
+            where = f'{contract} question {index}'
+            if not separator or not lines or lines[0] not in ('; sat', '; unsat', '; unknown'):
+                stop(f'{where}: missing answer')
+            original = not formula.lstrip().startswith(MARKERS + ('; reachability\n',))
+            trivial = '(assert (= #b0 #b1))' in formula.splitlines()
+            if len(lines) == 1:
+                if original and not trivial and lines[0] == '; unsat':
+                    stop(f'{where}: missing replay for nontrivial refutation')
+                continue
+            note = re.fullmatch(r'; replay (confirmed|disagreement|not started|incomplete circuit|rejected|unfinished search)'
+                                r'(?:, speculative)?, budget (\d+), work (\d+)', lines[1])
+            if len(lines) != 2 or not note or not original or trivial:
+                stop(f'{where}: unexpected replay record')
+            state, budget, work = note.groups()
+            if (int(budget) == 0) != (state == 'not started') or (int(budget) == 0 and int(work) != 0):
+                stop(f'{where}: inconsistent replay budget')
+            if lines[0] != ('; unsat' if state == 'confirmed' else '; unknown'):
+                stop(f'{where}: replay disagrees with answer')
+            if state in ('disagreement', 'rejected'):
+                stop(f'{where}: verification reported {state} replay')
+            counts[int(state != 'confirmed')] += 1
+    return counts
+
+
 def exported(silk, path, root, budget, check_solver=False):
     """Verifies an entry file: ({contract: its questions as text}, last line of the output)."""
     folder = os.path.join(common.TEMP, 'questions%d' % len(os.listdir(common.TEMP)))
@@ -106,7 +137,6 @@ def exported(silk, path, root, budget, check_solver=False):
     if check_solver:
         totals = {kind: [0, 0] for kind in COMPARISONS}
         models = [0, 0]
-        refutations = 0
         for contract, _, text, answer in questions_of(scripts):
             if text.startswith(MARKERS):
                 entry = re.match(r'; (integer|branch|memory|obligation) comparison\n; operations ([1-9]\d*)\n', text)
@@ -115,11 +145,9 @@ def exported(silk, path, root, budget, check_solver=False):
                 totals[entry[1]][int(answer != 'unsat')] += int(entry[2])
             elif text.startswith('; reachability\n'):
                 models[int(answer != 'sat')] += 1
-            elif answer == 'unsat':
-                refutations += 1
-        checked = re.search(r'^(\d+) original solver refutations checked,', run.text, re.M)
-        if not checked or refutations < int(checked[1]):
-            stop(f'{path}: missing solver refutations in export')
+        checked = re.findall(r'^(\d+) original solver refutations checked, (\d+) incomplete, (\d+) disagreements$', run.text, re.M)
+        if len(checked) != 1 or replay_counts(scripts) != list(map(int, checked[0])):
+            stop(f'{path}: exported replay counts differ from the report')
         count = re.search(r'^(\d+) reachability models confirmed, (\d+) unconfirmed$', run.text, re.M)
         if not count or models != list(map(int, count.groups())):
             stop(f'{path}: exported reachability counts differ from the report')
