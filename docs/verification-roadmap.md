@@ -1751,6 +1751,29 @@ as compiled does not run as the proof read it:
   other, so that an optimized build read it once. Both frontends now copy it
   as volatile.
 
+### Closures that return early, and `volatile` that gets lost
+
+Five more kinds of false contract were accepted. Three of them were faults of
+the compiler, which an ordinary build had as well:
+
+- A closure without a block whose arms all leave by `return`, such as
+  `|n| match n { 1 => { return 2 }, _ => { return 3 } }`, got the type
+  `never`. The program crashed after the call, and the proof took the rest
+  for unreachable. A value that a `return` gave could also be cut to the
+  smaller type of another arm. The type now comes from both.
+- `[]volatile T`, and a slice of a volatile array, forgot `volatile`.
+- `&volatile T` turned into `&T` without a word: as an argument, as the
+  receiver of a method, as `&dyn` or as a slice. That is now an error, and
+  a cast that does it needs `unsafe`. Adding `volatile` is still allowed.
+- `setjmp` was only noticed when called by its name, not through a constant
+  or variable that holds its address.
+- `swapcontext`, `__intrinsic_setjmp` and `__intrinsic_setjmpex` also come
+  back twice. The prover and both frontends now share one list.
+
+If a caller outside of the proof passes the address of `setjmp` as a function
+pointer, nothing tells the proof. The result is `partial`, as for each call
+of an unknown function.
+
 ### Markers inside a body
 
 Only the markers of clauses, parameters, results and tags were compared

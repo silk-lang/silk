@@ -212,7 +212,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 
 - the values of floats, also after a cast to an integer. Equal floats give equal integers, but the bits of a NaN may differ from one computation to the next. The same sum may also differ after unknown code ran, which can change how floats round
 - the bytes that a `memcpy` leaves where its two ranges overlap. `memmove` allows that
-- what is read through a `*volatile`, which can be another value each time, also for a whole struct or array
+- what is read through a `*volatile`, `&volatile` or `[]volatile`, which can be another value each time, also for a whole struct or array
 - functions with a `restrict` parameter, and calls that can return twice, such as `setjmp`
 - products and quotients of integers wider than 128 bits, and SIMD vectors
 - what a mutable global holds, which can be any value on entry
