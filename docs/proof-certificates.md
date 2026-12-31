@@ -269,7 +269,7 @@ layout routines and the absence of indirect writes to a home.
 [`values.silk`](../compiler/src/lang/verify/values.silk) follows the
 typed expression of a clause and the SSA value of its marker together,
 down to places and constants. This also covers patterns and the
-initializers of `old` values with an integer type. A mismatch
+initializers of `old` values that are numbers. A mismatch
 stops verification in both modes.
 
 - **Operators.** Each needs its own SSA operation with both operands in
@@ -280,23 +280,39 @@ stops verification in both modes.
 - **Conversions.** A wider register needs the extension that the sign of
   the source type asks for, and a narrower one a truncation. A
   bit-precise result must be cut to its width with a pair of shifts.
+- **Floats.** Next to a NaN only `!=` is true, so a comparison needs the
+  matching ordered predicate, or the unordered one for `!=`. A conversion
+  to or from an integer must have the sign of the integer type. One to a
+  bit-precise type must first be limited to its range.
 - **`&&`, `||` and `?:`.** The left side must decide the branch. The path
   that skips the right side must bring zero for `&&` and one for `||`.
   Each arm of `?:` must bring its own value.
 - **Constants.** A constant must equal the value in the typed tree.
-- **Places.** They are read as in the second step above.
+- **Places.** They are read as in the second step above. An element
+  must be at its index times the size of its type behind the start of its
+  own array, slice or pointer. Fields of elements, `*p` and names
+  that a pattern binds are followed in the same way.
+- **Ranges.** The start and the length of `s[a..b]` must come from `s` and
+  its own bounds, each limited to what is there.
+- **`match`.** The switch must test the tag or number of its own value,
+  each case must lead to its own arm, and each arm must bring its value.
+- **Pointers and text.** The comparison of two pointers or two `str` must
+  use both operands and have the right result for equal and different
+  ones. The characters of a short literal are compared with the source.
 - **Calls.** A direct call must name the declared function, method or
   instance. Each integer argument is followed in its position, with the
-  conversion to the type of the parameter. References, floats and
+  conversion to the type of the parameter. So is a float. References and
   structures that are places must come from exactly those places. A
   structure can be passed by its address, by the address of its only
   copy, or by its words in order. The check therefore notices that two
   structures changed places.
 
 An expression that the walk does not know is accepted, and the rest of
-the clause is still checked. This applies to indexing, slices, `match`,
-builtins, closures, calls through a pointer, arithmetic with floats,
-comparisons of anything but integers, and bit fields of C. Calls with
+the clause is still checked. This applies to builtins, closures, `unsafe`
+and other blocks, calls through a pointer, bit fields of C, `match` and
+`?:` with a result that is no number, and `match` on a number with an
+exact width or more than 64 bits. An index wider than a pointer is not
+compared, nor how the loop that compares two `str` counts. Calls with
 a result wider than 64 bits are not followed. If an argument is a wider
 integer, or a structure that is no place, the arguments behind it are
 checked only from the back up to the next one of that kind. The
@@ -411,9 +427,12 @@ in an expression. The proof has to show it.
 
 The sides of an `&&` must be joined as in other contracts, and each
 marker is followed back as described in [what a clause
-computes](#checking-what-a-clause-computes), with the same limits. Names
-are not checked in closures, effects and the body of a `static for`, or
-for variables without a stack slot of their own. The check does not compare the blocks that the last
+computes](#checking-what-a-clause-computes), with the same limits. This
+includes loops in closures, effects and other blocks in expressions. Each
+turn of a `static for` has the same clauses with locals of its own. They
+must be those of one turn, but the check does not know of which. Names of
+captured variables and of others without a place of their own are not
+checked. The check does not compare the blocks that the last
 branch leads to with the source.
 
 ## Checking the original solver question
