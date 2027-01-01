@@ -129,7 +129,7 @@ MADE = {
     # 1000 loops inside each other took 20 seconds. The time still grows with the square of the depth.
     'slow_verify_loops.silk': lambda: nested_loops(1000),
     'slow_verify_loops_ok.silk': lambda: nested_loops(100),
-    # A constant array of zeros takes six times its size of memory, and the time to fill it.
+    # A constant array of zeros took ten times its size of memory, and the time to fill it.
     'slow_constant_array.silk': lambda: constant_bytes(300000000),
     'slow_constant_array_ok.silk': lambda: constant_bytes(10000000),
 }

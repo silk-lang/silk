@@ -107,13 +107,12 @@ Rust refuses two more that were on this list, so they need no change: a `&'a dyn
 
 ### 6. Slow
 
-Closures in one type: 0.05 s for 2<sup>10</sup>, 0.5 s for 2<sup>12</sup>, 1.9 s for 2<sup>13</sup>. That is the square of their number, with a small factor: `standsFor` (`lang/lifetimes.silk`) and the check of the limits (`borrow_check/regions.silk`) compare each closure with each.
+No case of `gaps.py` takes longer than its limit. Two still grow with the square of their size, with a small factor, and only in generated code:
 
-`silk verify` on loops inside each other: 0.24 s for 500, 1.2 s for 1,000, 4.1 s for 2,000. For each loop, `predict` and `mayRound` (`verify/exec.silk`) look at all writes of the loops inside it.
+- Closures in one type: 0.05 s for 2<sup>10</sup>, 0.5 s for 2<sup>12</sup>, 1.9 s for 2<sup>13</sup>. `standsFor` (`lang/lifetimes.silk`) and the check of the limits (`borrow_check/regions.silk`) compare each closure with each.
+- `silk verify` on loops inside each other: 0.24 s for 500, 1.2 s for 1,000, 4.1 s for 2,000. For each loop, `predict` and `mayRound` (`verify/exec.silk`) look at all writes of the loops inside it.
 
-| Gap | Time | Cause | Size |
-| --- | --- | --- | --- |
-| `large-constant-array-memory` | Only in generated code | | |
+A constant array of zeros costs one hash over its bytes, 0.3 s for 300 MB. With a single other byte in it, it is still copied several times on its way to the file: 1.5 s and 1.5 GB for 200 MB.
 
 ## Contracts that promise too little
 
