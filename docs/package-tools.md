@@ -188,7 +188,8 @@ The solver retries up to 32 choices for conflicting ranges of the same origin
 and subdirectory. Existing locks take precedence. Conflicting package names
 across origins are errors. The project lock uses owner and dependency alias
 across targets. Commit `silk.lock`. Use `silk update codec` for an explicit
-upgrade, `--locked` to forbid new selections and `--offline` to forbid fetches.
+upgrade: it takes the newest release that all users of that source accept, and
+gives it to all of them. A dependency of another package is `owner.alias`. Use `--locked` to forbid new selections and `--offline` to forbid fetches.
 
 A first HTTPS dependency used by an ordinary build requires `silk trust DIGEST`.
 Review the source first. This authorizes unrestricted local use in this project.
