@@ -1891,6 +1891,14 @@ buffer for a result keep it. Atomic operations still need an aligned address.
 This makes the compiler itself 112 bytes larger. In C, a pointer to
 such a member remains the program's own risk, as with other compilers.
 
+### Interface values in code that no path reaches
+
+A `switch` with only a `default` that returns, followed by a conversion to an
+interface value or a call through one, made `verify` refuse the whole module:
+"interface conversion does not match its source". So did a `return` inside the
+converted expression. Lowering drops such code, but the checks of conversions
+and method calls still looked for it. They now leave out what lowering dropped.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside

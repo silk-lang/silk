@@ -761,8 +761,10 @@ After SSA legalization the [module loader](../compiler/src/lang/verify/unit.silk
 requires a one-to-one match between these records and calls with a
 method announcement. Each announcement applies to the next indirect
 call in the block. A second announcement or the end of the block
-before that call is an error. The checker derives the expected contract
-name from the receiver type and method spelling and finds the method
+before that call is an error. A call or conversion whose last
+instruction lowering dropped, because no path reaches it, is left out.
+The checker derives the expected contract name from the receiver type
+and method spelling and finds the method
 in declaration order. If its zero-based position is `m` and the target
 pointer width in bytes is `w`, the function pointer must be loaded
 at offset `m * w` from the table. The table pointer and the receiver
