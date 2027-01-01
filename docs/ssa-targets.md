@@ -79,6 +79,10 @@ using the lowered Wasm signature at each call site. Conflicting
 signatures for the same name fail at link time. Hosts must implement
 all imports reported by `WebAssembly.Module.imports`.
 
+For C, `silk cc` hands each `-Wl,` option to `wasm-ld`:
+`-Wl,--allow-undefined` imports undefined functions from `env`, and
+`-Wl,--export=name` exports one.
+
 ## Shared Wasm memory
 
 `-pthread` on `wasm32-unknown-unknown` sets the cfg flag `wasmThreads`,
