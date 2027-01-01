@@ -1,0 +1,703 @@
+//! Moves a piece of an array to make or close a gap, on vectors.
+//!
+//!     while (at > low) { all[at] = all[at - 1]; at -= 1 }
+//!     for (i = at; i + 1 < n; i++) { all[i] = all[i + 1] }
+//!
+//! Such a loop reads what it has not written yet, as it goes the way that the gap comes from. So it does what
+//! `memmove` does, whatever an element consists of. In front of the loop comes one that moves 32 bytes a turn. The 32
+//! bytes at the far end are read before it starts and written when it is done, which needs no loop for what is left
+//! over. From 16 bytes on, two vectors take all there is. Only less than that goes through the loop as it was.
+//!
+//! LLVM finds `memmove` in loops of one store (`LoopIdiomRecognize.cpp: processLoopStoreOfLoopLoad`) whose step is the
+//! size of the element, and otherwise takes several turns at once where `MemoryDepChecker` finds no dependence backwards
+//! (`LoopAccessAnalysis.cpp: isDependent`), with the rest one by one.
+//!
+//! # When to use
+//! Call [`shift`] once loops are rotated, before loops are put on vectors or unrolled.
+import backend.ssa_appends { usesOutside }
+import backend.ssa_folding { inverse, swapped }
+import backend.ssa_function { Binary, BlockExit, Cast, Definition, Kind, Operation, Predicate, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_loop_vectors as loops
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const MOST_INSTRUCTIONS = 48usize
+const MOST_PARAMETERS = 6usize
+const MOST_PIECES = 8usize
+const MOST_ELEMENT = 64u64
+const VECTOR = 16u64
+
+// Where an address is in turn `t`: `fixed + by * t` bytes past `root`, and `rest * scale` further.
+struct Line { isKnown: bool, root: u64, rest: u64, scale: u64, by: u64, fixed: u64 }
+
+// Bytes that a turn reads or writes.
+struct Piece { line: Line, size: u64, value: u64, isStore: bool }
+
+owned struct Loop {
+  block: usize,
+  before: usize,
+  edge: usize,
+  out: usize,
+  // By parameter: what each turn adds to it, and what it starts with.
+  steps: Vec<u64>,
+  starts: Vec<u64>,
+  // The loop goes on while the parameter `position`, one turn further, is so to `bound`.
+  position: usize,
+  bound: u64,
+  predicate: Predicate,
+  // The bound is the last number that it goes on with.
+  isWithBound: bool,
+  pieces: Vec<Piece>,
+}
+
+fn isOrderSigned(predicate: Predicate) -> bool {
+  return predicate == Predicate.Slt || predicate == Predicate.Sgt || predicate == Predicate.Sle || predicate == Predicate.Sge
+}
+
+fn isInside(f: &SsaFunction, x: &Loop, value: u64) -> bool {
+  const v = f.valueRef(value)
+  if (v.definition == Definition.Parameter) { return v.owner == x.block }
+  return v.definition == Definition.InstResult && f.instructionRef(v.owner).block == x.block
+}
+
+fn placeOf(f: &SsaFunction, x: &Loop, value: u64) -> usize {
+  const own = f.block(x.block).parameters.asSlice()
+  for (var p = 0usize; p < own.len; p++) { if (own[p] == value) { return p } }
+  return NONE
+}
+
+// What `value` adds to the parameter `from`, if it does.
+fn stepFrom(f: &SsaFunction, from: u64, value: u64) -> Option<u64> {
+  const id = f.producerOf(value)
+  if (id == NONE || f.operandsOf(id)[0] != from) { return .None }
+  match f.instructionRef(id).operation {
+    Operation.Offset { offset } => { return .Some(offset) },
+    Operation.Binary { operation } => {
+      const by = f.operandsOf(id)[1]
+      if (!f.isBits(by) || f.kindOf(value).isFloat()) { return .None }
+      const number = f.constantOf(by).low
+      if (operation == Binary.Add) { return .Some(number) }
+      if (operation == Binary.Sub) { return .Some(0 - number) }
+    },
+    _ => {},
+  }
+  return .None
+}
+
+// How the loop of one block counts.
+fn takeCount(f: &SsaFunction, graph: &SsaGraph, x: &mut Loop) -> Result<bool, AllocError> {
+  const b = f.block(x.block)
+  const own = b.parameters.asSlice()
+  if (b.exit != BlockExit.Branch || own.len == 0 || own.len > MOST_PARAMETERS || b.addressTag != 0 || b.isLeftOver) { return .Ok(false) }
+  const edges = b.edges.asSlice()
+  const back = edges[0].block == x.block ? 0usize : 1usize
+  if (edges[back].block != x.block || edges[1 - back].block == x.block) { return .Ok(false) }
+  x.out = 1 - back
+  const from = graph.predecessorsOf(x.block)
+  for (var i = 0usize; i < from.len; i++) {
+    if (from[i] == x.block) { continue }
+    if (x.before != NONE || !graph.reaches(from[i]) || f.block(from[i]).exit == BlockExit.IndirectBranch) { return .Ok(false) }
+    x.before = from[i]
+  }
+  if (x.before == NONE) { return .Ok(false) }
+  const entries = f.block(x.before).edges.asSlice()
+  for (var e = 0usize; e < entries.len; e++) {
+    if (entries[e].block != x.block) { continue }
+    if (x.edge != NONE) { return .Ok(false) }
+    x.edge = e
+  }
+  if (x.edge == NONE) { return .Ok(false) }
+  const again = edges[back].arguments.asSlice()
+  for (var p = 0usize; p < own.len; p++) {
+    const kind = f.kindOf(own[p])
+    if (kind.isVector() || !(kind.isAddress() || (kind.isInteger() && (kind.bits == 32 || kind.bits == 64)))) { return .Ok(false) }
+    if let .Some(step) = stepFrom(f, own[p], again[p]) { try x.steps.push(kind.bits == 32 ? masked(step, 32) : step) } else { return .Ok(false) }
+    try x.starts.push(entries[x.edge].arguments.asSlice()[p])
+  }
+  const test = f.producerOf(b.value)
+  if (test == NONE || f.instructionRef(test).block != x.block) { return .Ok(false) }
+  var asked = Predicate.Eq
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation { asked = predicate } else { return .Ok(false) }
+  const sides = f.operandsOf(test)
+  for (var s = 0usize; s < 2; s++) {
+    if (isInside(f, x, sides[1 - s])) { continue }
+    for (var p = 0usize; p < own.len; p++) {
+      if (again[p] != sides[s] || f.kindOf(own[p]).isAddress()) { continue }
+      const all = f.kindOf(own[p]).bits == 32 ? 0xffffffffu64 : ~0u64
+      const isUp = x.steps.asSlice()[p] == 1
+      if (!isUp && x.steps.asSlice()[p] != all) { return .Ok(false) }
+      if (s == 1) { asked = swapped(asked) }
+      if (back == 1) { asked = inverse(asked) }
+      x.position = p
+      x.bound = sides[1 - s]
+      x.predicate = asked
+      match asked {
+        Predicate.Ne => { return .Ok(true) },
+        Predicate.Slt | Predicate.Ult => { return .Ok(isUp) },
+        Predicate.Sgt | Predicate.Ugt => { return .Ok(!isUp) },
+        Predicate.Sle | Predicate.Ule | Predicate.Sge | Predicate.Uge => {
+          // A bound that no number is behind would never end it.
+          x.isWithBound = true
+          const isSigned = asked == Predicate.Sle || asked == Predicate.Sge
+          const top = isSigned ? all >> 1 : all
+          const last = isUp ? top : all - top
+          const isKnown = f.isBits(x.bound) && masked(f.constantOf(x.bound).low, f.kindOf(own[p]).bits) != (isUp || isSigned ? last : 0u64)
+          return .Ok((asked == Predicate.Sle || asked == Predicate.Ule) == isUp && isKnown)
+        },
+        _ => { return .Ok(false) },
+      }
+    }
+  }
+  return .Ok(false)
+}
+
+// Adds `value` times `scale` to `line`.
+fn follow(f: &SsaFunction, x: &Loop, value: u64, scale: u64, line: &mut Line, depth: usize) {
+  if (!line.isKnown) { return }
+  if (f.isBits(value)) {
+    line.fixed += f.constantOf(value).low * scale
+    return
+  }
+  const bits = f.kindOf(value).bits
+  const at = placeOf(f, x, value)
+  if (at != NONE) {
+    if (bits != 64) {
+      line.isKnown = false
+      return
+    }
+    line.by += x.steps.asSlice()[at] * scale
+    follow(f, x, x.starts.asSlice()[at], scale, line, depth)
+    return
+  }
+  if (isInside(f, x, value)) {
+    const id = f.producerOf(value)
+    if (id == NONE || depth == 0) {
+      line.isKnown = false
+      return
+    }
+    const operands = f.operandsOf(id)
+    match f.instructionRef(id).operation {
+      Operation.Offset { offset } => {
+        line.fixed += offset
+        follow(f, x, operands[0], 1, line, depth - 1)
+        return
+      },
+      Operation.Index { .. } => {
+        if (f.kindOf(operands[1]).bits == 64) {
+          follow(f, x, operands[0], 1, line, depth - 1)
+          follow(f, x, operands[1], scale, line, depth - 1)
+          return
+        }
+      },
+      Operation.Binary { operation } => {
+        if (bits == 64 && operation == Binary.Add) {
+          follow(f, x, operands[0], scale, line, depth - 1)
+          follow(f, x, operands[1], scale, line, depth - 1)
+          return
+        }
+        if (bits == 64 && operation == Binary.Sub) {
+          follow(f, x, operands[0], scale, line, depth - 1)
+          follow(f, x, operands[1], 0 - scale, line, depth - 1)
+          return
+        }
+        if (bits == 64 && f.isBits(operands[1])) {
+          const by = f.constantOf(operands[1]).low
+          if (operation == Binary.Mul || (operation == Binary.Shl && by < 32)) {
+            follow(f, x, operands[0], operation == Binary.Mul ? scale * by : scale << @cast<u32>(by), line, depth - 1)
+            return
+          }
+        }
+      },
+      Operation.Cast { operation } => {
+        // A counter that ends by its order does not wrap on the way.
+        const isSigned = isOrderSigned(x.predicate)
+        if (bits == 64 && operands[0] == f.block(x.block).parameters.asSlice()[x.position] && x.predicate != Predicate.Ne
+          && operation == (isSigned ? Cast.SExt : Cast.ZExt)) {
+          const first = x.starts.asSlice()[x.position]
+          const step = x.steps.asSlice()[x.position]
+          line.by += step == 1 ? scale : 0 - scale
+          if (f.isBits(first)) {
+            const number = masked(f.constantOf(first).low, 32)
+            line.fixed += (isSigned && (number >> 31) != 0 ? number | 0xffffffff00000000u64 : number) * scale
+            return
+          }
+          if (line.rest != none() && line.rest != first) { line.isKnown = false }
+          line.rest = first
+          line.scale += scale
+          return
+        }
+      },
+      _ => {},
+    }
+    line.isKnown = false
+    return
+  }
+  if (f.kindOf(value).isAddress()) {
+    if (line.root != none()) { line.isKnown = false }
+    line.root = value
+    return
+  }
+  // What the start consists of is not looked at, but for a number that is added to it.
+  const id = f.producerOf(value)
+  if (id != NONE && depth != 0 && bits == 64) {
+    if let Operation.Binary { operation } = f.instructionRef(id).operation {
+      const operands = f.operandsOf(id)
+      if ((operation == Binary.Add || operation == Binary.Sub) && f.isBits(operands[1])) {
+        const number = f.constantOf(operands[1]).low * scale
+        line.fixed += operation == Binary.Add ? number : 0 - number
+        follow(f, x, operands[0], scale, line, depth - 1)
+        return
+      }
+    }
+  }
+  if (line.rest != none() && line.rest != value) { line.isKnown = false }
+  line.rest = value
+  line.scale += scale
+}
+
+// Lists what a turn reads and writes. Answers false if it does anything else that can be seen.
+fn takePieces(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
+  const all = f.block(x.block).instructions.asSlice()
+  if (all.len > MOST_INSTRUCTIONS) { return .Ok(false) }
+  for (var i = 0usize; i < all.len; i++) {
+    const inst = f.instructionRef(all[i])
+    if (inst.removed) { continue }
+    const operands = f.operandsOf(all[i])
+    var address = none()
+    var past = 0u64
+    var value = inst.result
+    var isStore = false
+    match inst.operation {
+      Operation.Load { offset, isVolatile, .. } => {
+        if (isVolatile) { return .Ok(false) }
+        address = operands[0]
+        past = offset
+      },
+      Operation.Store { offset, isVolatile, .. } => {
+        if (isVolatile) { return .Ok(false) }
+        address = operands[1]
+        past = offset
+        value = operands[0]
+        isStore = true
+      },
+      Operation.Binary { .. } => { if (f.mayTrap(all[i])) { return .Ok(false) } },
+      Operation.Cast { .. } | Operation.Compare { .. } | Operation.Index { .. } | Operation.Offset { .. } | Operation.Select
+      | Operation.Extreme { .. } | Operation.Negate => {},
+      _ => { return .Ok(false) },
+    }
+    if (address == none()) { continue }
+    if (x.pieces.len() == 2 * MOST_PIECES) { return .Ok(false) }
+    const size = @cast<u64>(f.kindOf(value).storeSize())
+    if (@cast<u64>(f.kindOf(value).bits) * (f.kindOf(value).isVector() ? @cast<u64>(f.kindOf(value).elements) : 1u64) != size * 8) { return .Ok(false) }
+    var line = Line { .isKnown = true, .root = none(), .rest = none(), .scale = 0, .by = 0, .fixed = past }
+    follow(f, x, address, 1, &mut line, 10)
+    if (!line.isKnown || line.root == none()) { return .Ok(false) }
+    try x.pieces.push(Piece { .line = line, .size = size, .value = value, .isStore = isStore })
+  }
+  return .Ok(!x.pieces.isEmpty())
+}
+
+// What a loop moves: in each turn `size` bytes, `by` past those of the last turn. The bytes of the first turn are at `from`,
+// and go `gap` bytes further.
+struct Move { isKnown: bool, from: Line, size: u64, gap: u64 }
+
+// Whether the pieces make one element that goes where the loop has been.
+fn moveOf(x: &Loop) -> Move {
+  const all = x.pieces.asSlice()
+  const first = all[0].line
+  var move = Move { .isKnown = false, .from = first, .size = 0, .gap = 0 }
+  var least = 0i64
+  var most = 0i64
+  var read = 0u64
+  var written = 0u64
+  var gap = 0u64
+  for (var i = 0usize; i < all.len; i++) {
+    const line = all[i].line
+    if (line.root != first.root || line.rest != first.rest || line.scale != first.scale || line.by != first.by) { return move }
+    if (!all[i].isStore) {
+      const low = @cast<i64>(line.fixed - first.fixed)
+      if (read == 0 || low < least) { least = low }
+      if (read == 0 || low + @cast<i64>(all[i].size) > most) { most = low + @cast<i64>(all[i].size) }
+      read += all[i].size
+      for (var k = 0usize; k < i; k++) {
+        // No byte is read twice.
+        const other = @cast<i64>(all[k].line.fixed - first.fixed)
+        if (!all[k].isStore && other < low + @cast<i64>(all[i].size) && low < other + @cast<i64>(all[k].size)) { return move }
+      }
+      continue
+    }
+    // It writes what it has read, all as far from there.
+    var source = NONE
+    for (var k = 0usize; k < i; k++) {
+      if (all[k].isStore && all[k].value == all[i].value) { return move }
+      if (!all[k].isStore && all[k].value == all[i].value) { source = k }
+    }
+    if (source == NONE || all[source].size != all[i].size) { return move }
+    const further = line.fixed - all[source].line.fixed
+    if (written != 0 && further != gap) { return move }
+    gap = further
+    written += all[i].size
+  }
+  const size = @cast<u64>(most - least)
+  const isUp = @cast<i64>(first.by) > 0
+  if (read == 0 || written != read || size != read || size > MOST_ELEMENT || (isUp ? first.by : 0 - first.by) != size) { return move }
+  // What is written is behind, a whole element at least.
+  const behind = @cast<i64>(isUp ? 0 - gap : gap)
+  if (behind < @cast<i64>(size)) { return move }
+  move.from.fixed = first.fixed + @cast<u64>(least)
+  move.size = size
+  move.gap = gap
+  move.isKnown = true
+  return move
+}
+
+// The parameter that `value` is, or is one turn later (`isNext`).
+struct Known { at: usize, isNext: bool }
+fn knownOf(f: &SsaFunction, x: &Loop, value: u64) -> Known {
+  const at = placeOf(f, x, value)
+  if (at != NONE) { return Known { .at = at, .isNext = false } }
+  const again = f.block(x.block).edges.asSlice()[1 - x.out].arguments.asSlice()
+  for (var p = 0usize; p < again.len; p++) { if (again[p] == value) { return Known { .at = p, .isNext = true } } }
+  return Known { .at = NONE, .isNext = false }
+}
+
+// Has what comes after the loop take what it needs of it from a block behind it, which is the answer. `values` is what that
+// block is given.
+fn leave(f: &mut SsaFunction, graph: &SsaGraph, x: &Loop, values: &mut Vec<u64>) -> Result<usize, AllocError> {
+  const a = f.allocator()
+  var inside = try Vec<bool>.zeroed(a, f.blockCount())
+  inside.asMutSlice()[x.block] = true
+  const uses = try usesOutside(f, graph, inside.asSlice())
+  for (var i = 0usize; i < uses.len(); i++) { if (knownOf(f, x, uses.asSlice()[i].value).at == NONE) { return .Ok(NONE) } }
+  var passed = Vec<u64>.new(a)
+  try passed.pushSlice(f.block(x.block).edges.asSlice()[x.out].arguments.asSlice())
+  for (var i = 0usize; i < passed.len(); i++) {
+    const value = passed.asSlice()[i]
+    if (isInside(f, x, value) && knownOf(f, x, value).at == NONE) { return .Ok(NONE) }
+  }
+  const target = f.block(x.block).edges.asSlice()[x.out].block
+  const place = f.block(x.block).place
+  const made = try f.newBlock()
+  var ends = Vec<u64>.new(a)
+  for (var i = 0usize; i < passed.len() + uses.len(); i++) {
+    const value = i < passed.len() ? passed.asSlice()[i] : uses.asSlice()[i - passed.len()].value
+    if (!isInside(f, x, value)) { continue }
+    var at = 0usize
+    while (at < values.len() && values.asSlice()[at] != value) { at++ }
+    if (at == values.len()) {
+      try values.push(value)
+      const kind = f.kindOf(value)
+      const end = try f.addParameter(made, kind)
+      try ends.push(end)
+    }
+    const end = ends.asSlice()[at]
+    if (i < passed.len()) { passed.asMutSlice()[i] = end }
+    else {
+      const user = uses.asSlice()[i - passed.len()].block
+      f.replaceInBlock(user, value, end)
+    }
+  }
+  _ = try f.setEdge(x.block, x.out, made, values.asSlice())
+  f.startBlock(made)
+  f.locate(place)
+  _ = try f.jumpWith(target, passed.asSlice())
+  return .Ok(made)
+}
+
+fn build(f: &mut SsaFunction, x: &Loop, move: &Move, behind: usize, values: &[u64]) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const word = Kind.integer(64)
+  const whole = Kind.vector(Kind.integer(32), 4)
+  const place = f.block(x.block).place
+  const nothing: &[u64] = {}
+  const first = x.starts.asSlice()[x.position]
+  const isUp = @cast<i64>(move.from.by) > 0
+  const ask = try f.newBlock()
+  const front = try f.newBlock()
+  const few = try f.newBlock()
+  const many = try f.newBlock()
+  const body = try f.newBlock()
+  const done = try f.newBlock()
+  const end = try f.newBlock()
+  const at = try f.addParameter(body, word)
+  _ = try f.setEdge(x.before, x.edge, ask, nothing)
+  // Are there sixteen bytes?
+  f.startBlock(ask)
+  f.locate(place)
+  const isCountedUp = x.steps.asSlice()[x.position] == 1
+  var turns = isCountedUp ? try f.binary(Binary.Sub, x.bound, first) : try f.binary(Binary.Sub, first, x.bound)
+  if (f.kindOf(turns).bits == 32) { turns = try f.cast(Cast.ZExt, turns, word) }
+  if (x.isWithBound) {
+    const one = try f.integer(64, 1)
+    turns = try f.binary(Binary.Add, turns, one)
+  }
+  const fewest = try f.integer(64, (VECTOR + move.size - 1) / move.size)
+  var test = try f.compare(Predicate.Uge, turns, fewest)
+  if (x.predicate != Predicate.Ne) {
+    const goes = try f.compare(x.predicate, first, x.bound)
+    test = try f.binary(Binary.And, goes, test)
+  }
+  _ = try f.branchWith(test, front, nothing, x.block, x.starts.asSlice())
+  // The bytes at the far end come first.
+  f.startBlock(front)
+  f.locate(place)
+  const size = try f.integer(64, move.size)
+  const bytes = try f.binary(Binary.Mul, turns, size)
+  const vector = try f.integer(64, VECTOR)
+  const turn = try f.integer(64, 2 * VECTOR)
+  const rest = try f.binary(Binary.Sub, bytes, turn)
+  var from = move.from.root
+  if (move.from.rest != none()) {
+    var index = move.from.rest
+    if (f.kindOf(index).bits == 32) { index = try f.cast(isOrderSigned(x.predicate) ? Cast.SExt : Cast.ZExt, index, word) }
+    const scale = try f.integer(64, move.from.scale)
+    const distance = try f.binary(Binary.Mul, index, scale)
+    from = try f.indexed(from, distance)
+  }
+  if (!isUp) {
+    // The last turn has the lowest bytes.
+    const back = try f.binary(Binary.Sub, size, bytes)
+    from = try f.indexed(from, back)
+  }
+  from = try f.offset(from, move.from.fixed)
+  const to = try f.offset(from, move.gap)
+  const isLong = try f.compare(Predicate.Uge, bytes, turn)
+  _ = try f.branchWith(isLong, many, nothing, few, nothing)
+  // Two times sixteen bytes that may have some in common.
+  f.startBlock(few)
+  f.locate(place)
+  const upper = try f.binary(Binary.Sub, bytes, vector)
+  const highest = try f.indexed(from, upper)
+  const low = try f.load(whole, from, 0, 1)
+  const high = try f.load(whole, highest, 0, 1)
+  const top = try f.indexed(to, upper)
+  _ = try f.store(low, to, 0, 1)
+  _ = try f.store(high, top, 0, 1)
+  _ = try f.jumpWith(end, nothing)
+  f.startBlock(many)
+  f.locate(place)
+  const last = isUp ? try f.indexed(from, rest) : from
+  const edge = try f.load(whole, last, 0, 1)
+  const beside = try f.load(whole, last, VECTOR, 1)
+  const zero = try f.integer(64, 0)
+  const isMore = try f.compare(Predicate.Ne, rest, zero)
+  const start: [1]u64 = { isUp ? zero : rest }
+  _ = try f.branchWith(isMore, body, start[..], done, nothing)
+  f.startBlock(body)
+  f.locate(place)
+  const source = try f.indexed(from, at)
+  const one = try f.load(whole, source, 0, 1)
+  const other = try f.load(whole, source, VECTOR, 1)
+  const target = try f.indexed(to, at)
+  _ = try f.store(one, target, 0, 1)
+  _ = try f.store(other, target, VECTOR, 1)
+  const next: [1]u64 = { try f.binary(isUp ? Binary.Add : Binary.Sub, at, turn) }
+  const goesOn = isUp ? try f.compare(Predicate.Slt, next[0], rest) : try f.compare(Predicate.Sgt, next[0], zero)
+  _ = try f.branchWith(goesOn, body, next[..], done, nothing)
+  f.startBlock(done)
+  f.locate(place)
+  const far = isUp ? try f.indexed(to, rest) : to
+  _ = try f.store(edge, far, 0, 1)
+  _ = try f.store(beside, far, VECTOR, 1)
+  _ = try f.jumpWith(end, nothing)
+  f.startBlock(end)
+  f.locate(place)
+  var ends = Vec<u64>.new(a)
+  for (var i = 0usize; i < values.len; i++) {
+    const known = knownOf(f, x, values[i])
+    const begin = x.starts.asSlice()[known.at]
+    const kind = f.kindOf(begin)
+    const step = x.steps.asSlice()[known.at]
+    const isNarrow = kind.bits == 32
+    const count = isNarrow ? try f.cast(Cast.Trunc, turns, Kind.integer(32)) : turns
+    const by = try f.integer(isNarrow ? 32usize : 64usize, step)
+    var distance = try f.binary(Binary.Mul, count, by)
+    if (!known.isNext) { distance = try f.binary(Binary.Sub, distance, by) }
+    const now = kind.isAddress() ? try f.indexed(begin, distance) : try f.binary(Binary.Add, begin, distance)
+    try ends.push(now)
+  }
+  _ = try f.jumpWith(behind, ends.asSlice())
+  f.leaveOver(x.block)
+  return .Ok(true)
+}
+
+// Whether the loop goes down through arrays of numbers of 32 or 64 bits, and writes what it has read before at other places
+// of the same array, which vectors can do in this order only.
+fn isForVectors(f: &SsaFunction, x: &Loop) -> bool {
+  const counter = f.block(x.block).parameters.asSlice()[x.position]
+  if (f.kindOf(counter).bits != 64 || x.steps.asSlice()[x.position] == 1) { return false }
+  const all = x.pieces.asSlice()
+  var isBehind = false
+  for (var i = 0usize; i < all.len; i++) {
+    const one = all[i]
+    if (f.kindOf(one.value).isVector() || (one.size != 4 && one.size != 8) || one.line.by != 0 - one.size) { return false }
+    for (var k = 0usize; k < all.len && one.isStore; k++) {
+      const other = all[k]
+      if (k == i || other.line.root != one.line.root) { continue }
+      if (other.line.rest != one.line.rest || other.line.scale != one.line.scale || other.size != one.size) { return false }
+      const gap = @cast<i64>(one.line.fixed - other.line.fixed)
+      if (gap == 0 && !other.isStore && k < i) { continue }
+      if (other.isStore || k > i || gap < @cast<i64>(one.size)) { return false }
+      isBehind = true
+    }
+  }
+  return isBehind
+}
+
+// Gives the loop a counter that goes up from zero.
+fn countFromZero(f: &mut SsaFunction, x: &Loop) -> Result<bool, AllocError> {
+  const word = Kind.integer(64)
+  const place = f.block(x.block).place
+  const first = x.starts.asSlice()[x.position]
+  const back = 1 - x.out
+  const ask = try f.newBlock()
+  f.startBlock(ask)
+  f.locate(place)
+  var turns = try f.binary(Binary.Sub, first, x.bound)
+  const one = try f.integer(64, 1)
+  const zero = try f.integer(64, 0)
+  if (x.isWithBound) { turns = try f.binary(Binary.Add, turns, one) }
+  // It has one turn at least.
+  if (x.predicate != Predicate.Ne) {
+    const goes = try f.compare(x.predicate, first, x.bound)
+    turns = try f.select(goes, turns, one)
+  }
+  _ = try f.jumpWith(x.block, x.starts.asSlice())
+  const nothing: &[u64] = {}
+  _ = try f.setEdge(x.before, x.edge, ask, nothing)
+  const now = try f.addParameter(x.block, word)
+  _ = try f.appendArgument(ask, 0, zero)
+  const pair: [2]u64 = { now, one }
+  const end = f.block(x.block).instructions.len()
+  const next = try f.insertInstruction(x.block, end, Operation.Binary { .operation = Binary.Add }, word, pair[..], place)
+  _ = try f.appendArgument(x.block, back, next)
+  const sides: [2]u64 = { next, turns }
+  const stays = x.predicate == Predicate.Ne ? Predicate.Ne : Predicate.Ult
+  const predicate = back == 0 ? stays : inverse(stays)
+  const test = try f.insertInstruction(x.block, end + 1, Operation.Compare { .predicate = predicate }, Kind.flag(), sides[..], place)
+  f.setExitValue(x.block, test)
+  // What goes down does so by a sum, as vectors look for.
+  const own = f.block(x.block).parameters.asSlice()[x.position]
+  const less = f.producerOf(f.block(x.block).edges.asSlice()[back].arguments.asSlice()[x.position])
+  const minus = try f.integer(64, ~0u64)
+  const sum: [2]u64 = { own, minus }
+  _ = try f.replaceWith(less, Operation.Binary { .operation = Binary.Add }, sum[..])
+  return .Ok(true)
+}
+
+/// Puts moves of whole vectors in front of the loops of `f` that shift elements within an array. Answers whether
+/// there were any; `graph` describes the new blocks then. With `hasLoopVectors`, loops that go down in the same way but change
+/// what they move count up afterwards, for `ssa_loop_vectors`.
+pub fn shift(f: &mut SsaFunction, graph: &mut SsaGraph, hasLoopVectors: bool) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  const a = f.allocator()
+  const count = f.blockCount()
+  var changed = false
+  for (var b = 1usize; b < count; b++) {
+    if (f.block(b).exit != BlockExit.Branch || f.block(b).parameters.isEmpty() || !graph.reaches(b)) { continue }
+    if (f.block(b).edges.asSlice()[0].block != b && f.block(b).edges.asSlice()[1].block != b) { continue }
+    var x: Loop = {
+      .block = b, .before = NONE, .edge = NONE, .out = 0, .steps = Vec<u64>.new(a), .starts = Vec<u64>.new(a), .position = 0, .bound = none(),
+      .predicate = Predicate.Ne, .isWithBound = false, .pieces = Vec<Piece>.new(a),
+    }
+    if (!(try takeCount(f, graph, &mut x)) || !(try takePieces(f, &mut x))) { continue }
+    const move = moveOf(&x)
+    if (!move.isKnown) {
+      if (hasLoopVectors && isForVectors(f, &x)) {
+        _ = try countFromZero(f, &x)
+        _ = try graph.follow(f)
+        changed = true
+      }
+      continue
+    }
+    // So few turns are written out instead.
+    const first = x.starts.asSlice()[x.position]
+    if (f.isBits(first) && f.isBits(x.bound)) {
+      const span = @cast<i64>(f.constantOf(x.bound).low - f.constantOf(first).low)
+      if (span < 16 && span > -16) { continue }
+    }
+    var values = Vec<u64>.new(a)
+    const behind = try leave(f, graph, &x, &mut values)
+    if (behind == NONE) { continue }
+    _ = try build(f, &x, &move, behind, values.asSlice())
+    _ = try graph.follow(f)
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_shifted_elements moves elements to where the loop has been" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  const address = Kind.address(64)
+  const nothing: &[u64] = {}
+  // 0: each element one further, from the last on. 1: down to a constant, with it. 2: two halves. 3: the counter is read behind
+  // the loop. 4: less than an element further. 5: the other way, which repeats the first. 6: something is added. 7: a half stays.
+  // 8: from another array. 9: the bound is the least number. 10: as 6, for vectors that add. 11: that, the other way.
+  for (var variant = 0usize; variant < 12; variant++) {
+    var f = expectOk(SsaFunction.make(a, "gap", 64))
+    f.setResult(word)
+    const all = expectOk(f.argument(address))
+    const from = expectOk(f.argument(word))
+    const low = expectOk(f.argument(word))
+    const others = expectOk(f.argument(address))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const at = expectOk(f.addParameter(1, word))
+    const isWith = variant == 1 || variant == 9
+    const bound = isWith ? expectOk(f.integer(64, variant == 9 ? 0 : 5)) : low
+    const predicate = isWith ? Predicate.Uge : Predicate.Ugt
+    f.startBlock(0)
+    const goes = expectOk(f.compare(predicate, from, bound))
+    const first: [1]u64 = { from }
+    _ = expectOk(f.branchWith(goes, 1, first[..], 2, nothing))
+    f.startBlock(1)
+    const three = expectOk(f.integer(64, 3))
+    const two = expectOk(f.integer(64, 2))
+    const distance = expectOk(f.binary(Binary.Shl, at, variant > 9 ? two : three))
+    const to = expectOk(f.indexed(all, distance))
+    const before = variant == 8 ? expectOk(f.indexed(others, distance)) : expectOk(f.offset(to, variant == 4 || variant == 10 ? ~0u64 - 3 : (variant == 5 || variant == 11 ? 8u64 : ~0u64 - 7)))
+    if (variant == 2 || variant == 7) {
+      const half = Kind.integer(32)
+      const one = expectOk(f.load(half, before, 0, 4))
+      const other = expectOk(f.load(half, before, 4, 4))
+      _ = expectOk(f.store(one, to, 0, 4))
+      if (variant == 2) { _ = expectOk(f.store(other, to, 4, 4)) }
+    } else {
+      const kind = variant > 9 ? Kind.integer(32) : word
+      const more = expectOk(f.constant(kind, 3))
+      var one = expectOk(f.load(kind, before, 0, 4))
+      if (variant == 6 || variant > 9) { one = expectOk(f.binary(Binary.Add, one, more)) }
+      _ = expectOk(f.store(one, to, 0, 8))
+    }
+    const single = expectOk(f.integer(64, 1))
+    const next = expectOk(f.binary(Binary.Sub, at, single))
+    const again = expectOk(f.compare(predicate, next, bound))
+    const now: [1]u64 = { next }
+    _ = expectOk(f.branchWith(again, 1, now[..], 2, nothing))
+    f.startBlock(2)
+    _ = expectOk(f.ret(from))
+    if (variant == 3) {
+      // Without a test in front, as the counter has to be known there.
+      _ = expectOk(f.setJump(0, 1, first[..]))
+      _ = f.setExitValue(2, next)
+    }
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    const isTaken = variant < 4
+    expectTrue(expectOk(shift(&mut f, &mut graph, variant > 9)) == (isTaken || variant == 10))
+    if (variant == 10) {
+      expectNone(expectOk(verify.check(a, &f)))
+      expectTrue(expectOk(loops.vectorize(&mut f, &mut graph)))
+      _ = expectOk(f.compact())
+      expectNone(expectOk(verify.check(a, &f)))
+      continue
+    }
+    _ = expectOk(f.compact())
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(f.blockCount(), isTaken ? 11usize : 3usize)
+  }
+}
