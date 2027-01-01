@@ -37,7 +37,9 @@ import backend.ssa_falling_indexes as ssa_falling_indexes
 import backend.ssa_kept_pointers as ssa_kept_pointers
 import backend.ssa_short_copies as ssa_short_copies
 import backend.ssa_word_copies as ssa_word_copies
+import std.encoding.endian { readU64Le }
 import backend.ssa_function {
+  ConstantForm,
   recordLayout,
   copyOfPlace,
   AbiExtension,
@@ -2357,6 +2359,8 @@ owned struct WholeUnitFn {
   specIndex: usize,
   localObjects: Vec<CDataObject>,
   literals: Literals,
+  // The record of what importers copy for a literal, from before the loops were changed, or nothing.
+  settled: ByteBuf,
 }
 
 /// Each function's cached code carries its own digest. Global object bytes are mixed in
@@ -2973,6 +2977,27 @@ fn isSlice(types: &TypeArena, ty: TypeId) -> bool {
   return n.kind == TypeKind.Tag && types.tagRecord(n.tag).isSliceFatPtr
 }
 
+// Which functions the interface gets the body of.
+enum Shared : u8 { Nothing, Texts, All }
+
+// Whether the unit compares texts for others: with a literal that is a few tests. This is only asked of the standard
+// library, as importers depend on what they can copy.
+fn suppliesTexts(unit: &TypedUnit, types: &TypeArena) -> bool {
+  const decls = unit.decls.asSlice()
+  const bodies = unit.bodies.asSlice()
+  for (var i: usize = 0; i < bodies.len; i++) {
+    const b = &bodies[i]
+    if (b.declId >= decls.len || b.bodyRange.tokenCount > 96 || b.selfTy.isValid() || b.monoTemplateIdx != NO_MONO_TEMPLATE) { continue }
+    const d = &decls[b.declId]
+    if (!d.isPublic || d.isExportC || d.isNoInline || !d.ty.isValid()) { continue }
+    const signature = types.node(types.unbrandValue(d.ty))
+    if (signature.kind != TypeKind.Function || !types.isBool(signature.inner)) { continue }
+    const params = signature.params.asSlice()
+    if (params.len == 2 && isSlice(types, params[0]) && isSlice(types, params[1])) { return true }
+  }
+  return false
+}
+
 fn suppliesBodies<'a>(unit: &TypedUnit, types: &TypeArena, deps: &DependencyView<'a>, direct: bool) -> bool {
   const decls = unit.decls.asSlice()
   const bodies = unit.bodies.asSlice()
@@ -3345,8 +3370,11 @@ fn pairIntervals(a: AllocRef, f: &mut SsaFunction, skipped: &ssa_pipeline.Skippe
   return .Ok(true)
 }
 
-fn canRecordLeaf(cand: &InlineCandidate, nativeOps: bool, eligible: bool, guards: bool) -> bool {
-  if (!nativeOps || cand.internal || cand.hint == InlineHint.Never || !eligible
+fn canRecordLeaf(cand: &InlineCandidate, shared: Shared, eligible: bool, guards: bool) -> bool {
+  if (shared == Shared.Texts) {
+    return eligible && !cand.internal && cand.hint == InlineHint.Default && ssa_pipeline.onlyLooks(&cand.function)
+  }
+  if (shared == Shared.Nothing || cand.internal || cand.hint == InlineHint.Never || !eligible
     || cand.function.hasIndirectBranch()) { return false }
   const f = &cand.function
   // Lowered bodies shrink a lot in preparation; the record format bounds the result.
@@ -3369,6 +3397,8 @@ struct ShareTraits {
   guards: bool,
   modeOrCount: bool,
   exported: bool,
+  // The interface gets nothing else than what compares texts.
+  onlyTexts: bool,
 }
 
 // The key of the code for one function. Its synthetic companions are lowered again in every build.
@@ -3378,9 +3408,9 @@ fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &Whol
   const digest = ssa_inline.computeSsaDigest(&cand.function)
   var localSeed = seed
   if (summarize || leaf) {
-    localSeed.appendStr("shared-v2")
+    localSeed.appendStr("shared-v3")
     localSeed.appendByte((summarize ? 1u8 : 0u8) | (leaf ? 2u8 : 0u8) | (traits.mixedLeaf ? 4u8 : 0u8) | (traits.guards ? 8u8 : 0u8)
-      | (traits.modeOrCount ? 16u8 : 0u8) | (traits.exported ? 32u8 : 0u8))
+      | (traits.modeOrCount ? 16u8 : 0u8) | (traits.exported ? 32u8 : 0u8) | (traits.onlyTexts ? 64u8 : 0u8))
     localSeed.appendByte(@cast<u8>(Type.tagOf(cand.hint)))
   }
   info.literals.hash(&mut localSeed, info.localObjects.asSlice(), constants)
@@ -3388,10 +3418,10 @@ fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &Whol
     fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes())
 }
 
-fn shareTraits(cand: &InlineCandidate, mixedLeaf: bool, guards: bool, decl: &TypedDecl, types: &TypeArena, names: &PublicNames) -> ShareTraits {
+fn shareTraits(cand: &InlineCandidate, shared: Shared, mixedLeaf: bool, guards: bool, decl: &TypedDecl, types: &TypeArena, names: &PublicNames) -> ShareTraits {
   return ShareTraits {
     .mixedLeaf = mixedLeaf, .guards = guards, .modeOrCount = guards && hasModeOrCount(types, decl.ty),
-    .exported = names.has(cand.function.name()),
+    .exported = names.has(cand.function.name()), .onlyTexts = shared == Shared.Texts,
   }
 }
 
@@ -3425,8 +3455,14 @@ fn addImported(objects: &mut Vec<CDataObject>, tables: &mut Vec<DataObject>) -> 
   return .Ok(true)
 }
 
-fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, level: Level,
+// `leaf` says that importers may copy the function.
+fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, leaf: bool, level: Level,
   skipped: &Skipped, fileRoObjects: &[DataObject], constants: &Constants, target: SsaTarget) -> Result<bool, AllocError> {
+  if (leaf && level.isSpeed() && target.native() && cand.hint == InlineHint.Default) {
+    if let .Some(body) = try ssa_pipeline.settledBody(&cand.function, skipped) {
+      _ = try WI.recordSettled(a, &mut info.settled, &body.function, body.lengths)
+    }
+  }
   var blockTags = Vec<u32>.new(a)
   if (try ssa_data.desugarIndirectBranch(&mut cand.function, &mut blockTags, level != Level.O0)) {
     const locMut = info.localObjects.asMutSlice()
@@ -3545,6 +3581,50 @@ fn closureHints(a: AllocRef, f: &SsaFunction, cands: &[InlineCandidate], names: 
   return .Ok(hints)
 }
 
+// What a call passes for the length of text `n` if that is a constant, or else ~0. A literal is an object with
+// the address and the length of its bytes.
+fn literalLength(f: &SsaFunction, call: usize, n: usize, objects: &[CDataObject]) -> u64 {
+  const ops = f.operandsOf(call)
+  if (2 * n + 1 >= ops.len) { return ~0u64 }
+  const length = ops[2 * n + 1]
+  if (f.isBits(length)) { return f.constantOf(length).low }
+  const from = f.producerOf(length)
+  if (from == ~0usize) { return ~0u64 }
+  if let Operation.Load { offset, isVolatile, .. } = f.instructionRef(from).operation {
+    const address = f.operandsOf(from)[0]
+    if (isVolatile || !f.isConstant(address) || !f.kindOf(length).equals(Kind.integer(64))) { return ~0u64 }
+    const base = f.constantOf(address)
+    if (base.form != ConstantForm.Symbol) { return ~0u64 }
+    const name = f.symbolName(base.symbol)
+    for (var i = 0usize; i < objects.len; i++) {
+      const data = &objects[i].data
+      if (!data.symbol.eqStr(name)) { continue }
+      const image = data.image.asBytes()
+      const at = @cast<usize>(base.low + offset)
+      return (data.readonly || objects[i].immutableRelocations) && image.len >= 8 && at <= image.len - 8 ? readU64Le(image, at) : ~0u64
+    }
+  }
+  return ~0u64
+}
+
+// The calls of `caller` that a literal makes a few tests, for `WI.inlineSettled`. `objects` has the literals.
+fn settledCalls(a: AllocRef, caller: &SsaFunction, records: &[u8], index: &WI.ImportIndex, objects: &[CDataObject]) -> Result<Vec<WI.SettledCall>, AllocError> {
+  var calls = Vec<WI.SettledCall>.new(a)
+  if (!index.hasSettled() || objects.len == 0) { return .Ok(calls) }
+  for (var i = 0usize; i < caller.instructionCount(); i++) {
+    const inst = caller.instructionRef(i)
+    if (inst.removed) { continue }
+    if let Operation.Call { symbol, .. } = inst.operation {
+      const name = caller.symbolName(symbol)
+      const first = index.isSettledBy(records, name, 0) ? literalLength(caller, i, 0, objects) : ~0u64
+      const second = index.isSettledBy(records, name, 1) ? literalLength(caller, i, 1, objects) : ~0u64
+      const length = first < second ? first : second
+      if (length <= WI.SETTLED_LENGTH) { try calls.push(WI.SettledCall { .call = i, .length = @cast<usize>(length) }) }
+    }
+  }
+  return .Ok(calls)
+}
+
 // Lowers the closures that can go into the function that makes them, as further candidates. The unit
 // still defines them where that function is, since other code can have their address.
 fn addClosures(ctx: &LowerInputs, cands: &mut Vec<InlineCandidate>, infos: &mut [WholeUnitFn], objects: &mut Vec<CDataObject>,
@@ -3578,7 +3658,11 @@ fn addClosures(ctx: &LowerInputs, cands: &mut Vec<InlineCandidate>, infos: &mut 
       _ = try target_features.addTo(&mut item.function, features.asBytes())
       _ = try ssa_legalize.legalize(&mut item.function, LegalizeOptions { .widenNarrowWide = true, .lowerWideDivRem = false, .lowerWideFloatCasts = false })
       var tables = Vec<DataObject>.new(a)
-      if (imports.len != 0) { _ = try WI.inlineIndexed(a, &mut item.function, imports, imported, &mut tables) }
+      if (imports.len != 0) {
+        const settled = try settledCalls(a, &item.function, imports, imported, item.localObjects.asSlice())
+        _ = try WI.inlineSettled(a, &mut item.function, imports, imported, settled.asSlice())
+        _ = try WI.inlineIndexed(a, &mut item.function, imports, imported, &mut tables)
+      }
       // The closure that the unit defines still calls what is copied here.
       if (!tables.isEmpty()) { _ = try addImported(&mut infos[i].localObjects, &mut tables) }
       if (ctx.isX86Linux && ctx.cfg.backend != UnitBackend.Wasm) { _ = try ssa_pipeline.useRoutines(&mut item.function, ctx.cfg.optLevel, skipped) }
@@ -3818,7 +3902,7 @@ fn runPrepare(worker: WorkerContext, share: Share) -> bool {
         const kept = plan.kept
         (*job.info).prepared = .Some(plan)
         if (!kept) {
-          if let .Err(_) = prepareBody(q.alloc, &mut *job.cand, &mut *job.info, q.level, &skipped, objects, constants, q.target) {
+          if let .Err(_) = prepareBody(q.alloc, &mut *job.cand, &mut *job.info, job.leaf, q.level, &skipped, objects, constants, q.target) {
             return false
           }
         }
@@ -3861,7 +3945,7 @@ fn sparseNumbers(cand: &InlineCandidate) -> bool {
 
 // Gives the interface what importers can take of a function after its passes.
 fn recordShared(a: AllocRef, iface: &mut ModuleInterface, cand: &mut InlineCandidate, names: &mut PublicNames, summarize: bool, leaf: bool,
-  traits: &ShareTraits, objects: &[CDataObject], constants: &Constants) -> Result<Option<ByteBuf>, AllocError> {
+  traits: &ShareTraits, objects: &[CDataObject], constants: &Constants, settled: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
   const start = SharedStart.of(iface, names)
   const simple = summarize && try recordScalarLeaf(a, iface, &cand.function)
   if (leaf && !simple && (traits.mixedLeaf || inlineSymbol(iface, cand.function.name()))) {
@@ -3872,6 +3956,11 @@ fn recordShared(a: AllocRef, iface: &mut ModuleInterface, cand: &mut InlineCandi
     }
     // Even in a large Direct caller these tiny tests often collapse into a branch.
     const f = &cand.function
+    if (settled.len != 0 && WI.isRarelyCopied(f) && iface.inlineBodies.len() < 65536) {
+      try iface.inlineBodies.pushBytes(settled)
+      return start.record(a, iface, names)
+    }
+    if (traits.onlyTexts) { return start.record(a, iface, names) }
     const predicate = f.result.isInteger() && !f.result.isVector() && f.result.bits == 1
       && f.blockCount() == 1 && f.heldCount() <= 6 && f.arguments.len() <= 2
     const hint = cand.hint == InlineHint.Always || cand.hint == InlineHint.Hint ? cand.hint : predicate ? InlineHint.Hint : InlineHint.Default
@@ -4406,6 +4495,10 @@ fn emitUnitWhole<'a>(
     && suppliesWrappers(&parsed.typed, &declSess.types)
   const directGuards = wantImports && cfg.backend == UnitBackend.Direct && cfg.optLevel == Level.O2
   const nativeOps = wantImports && cfg.backend != UnitBackend.Wasm && (scalarOps || (words && cfg.backend == UnitBackend.Direct) || suppliesBodies(&parsed.typed, &declSess.types, deps, cfg.backend == UnitBackend.Direct))
+  const shared = nativeOps ? Shared.All
+    : wantImports && cfg.backend == UnitBackend.Direct && cfg.optLevel.isSpeed() && isStdModulePath(iface.modulePath.asBytes())
+      && suppliesTexts(&parsed.typed, &declSess.types) ? Shared.Texts
+    : Shared.Nothing
   var hasImports = false
   var nativeImports = ByteBuf.new(a)
   for (var i: usize = 0; wantImports && i < dependencyCount(deps); i++) {
@@ -4475,6 +4568,10 @@ fn emitUnitWhole<'a>(
       }
       if (hasImports) { _ = try inlineScalarLeaves(&mut lowered.function, deps) }
       var tables = Vec<DataObject>.new(a)
+      if (cfg.backend == UnitBackend.Direct && cfg.optLevel.isSpeed() && nativeIndex.hasSettled()) {
+        const settled = try settledCalls(a, &lowered.function, nativeImports.asBytes(), &nativeIndex, lowered.localObjects.asSlice())
+        _ = try WI.inlineSettled(a, &mut lowered.function, nativeImports.asBytes(), &nativeIndex, settled.asSlice())
+      }
       if (debugWriters(cfg, target)) {
         const f = &lowered.function
         const args = f.arguments.asSlice()
@@ -4549,7 +4646,7 @@ fn emitUnitWhole<'a>(
         .prepared = Option<PreparedBody>.None, .code = Option<NativeOutput>.None, .shared = Option<Option<ByteBuf>>.None,
         .specIndex = fi,
         .localObjects = locMoved, .literals = Literals.none(a),
-        .dropRoots = replace(&mut lowered.dropRoots, Vec<TypeId>.new(a)),
+        .dropRoots = replace(&mut lowered.dropRoots, Vec<TypeId>.new(a)), .settled = ByteBuf.new(a),
       }
       try infos.push(infoItem)
     }
@@ -4798,7 +4895,7 @@ fn emitUnitWhole<'a>(
           try writer.pass(symbol, isLocal, !omit.asSlice()[i])
           continue
         }
-        const leaf = canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
+        const leaf = canRecordLeaf(cand, shared, !decls[fs.declId].isExportC, directGuards)
         const traits = Traits {
           .hint = @cast<u8>(Type.tagOf(cand.hint)), .isShared = leaf || canSummarize(cand, scalarOps),
           .isLeaf = leaf && inlineSymbol(iface, cand.function.name()),
@@ -4869,9 +4966,9 @@ fn emitUnitWhole<'a>(
         if (!isPart && !omit.isEmpty() && omit.asSlice()[n - 1 - i]) { continue }
         const fs = &fnSpecs[ins[i].specIndex]
         const summarize = canSummarize(&cs[i], scalarOps)
-        const leaf = canRecordLeaf(&cs[i], nativeOps, !decls[fs.declId].isExportC, directGuards)
+        const leaf = canRecordLeaf(&cs[i], shared, !decls[fs.declId].isExportC, directGuards)
         if (!(summarize || leaf) || !inlineSymbol(iface, cs[i].function.name())) { continue }
-        const traits = shareTraits(&cs[i], false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
+        const traits = shareTraits(&cs[i], shared, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
         try queue.jobs.push(prepareJob(&mut cs[i], &mut ins[i], fs, summarize, leaf, traits, false))
       }
       sortBy<PrepareJob>(queue.jobs.asMutSlice(), comparePrepareJobs)
@@ -4884,7 +4981,7 @@ fn emitUnitWhole<'a>(
         const info = &mut ins[i - 1]
         const fs = &fnSpecs[info.specIndex]
         const summarize = canSummarize(cand, scalarOps)
-        const leaf = canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
+        const leaf = canRecordLeaf(cand, shared, !decls[fs.declId].isExportC, directGuards)
         if let .Some(plan) = &info.prepared {
           if (plan.kept) {
             if let .Some(id) = plan.saved {
@@ -4899,8 +4996,8 @@ fn emitUnitWhole<'a>(
         const planned = match &info.prepared {
           .Some(plan) => *plan, .None => PreparedBody { .summarize = false, .nativeLeaf = false, .saved = .None, .kept = false }
         }
-        const traits = shareTraits(cand, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
-        info.shared = .Some(try recordShared(a, iface, cand, &mut publicNames, planned.summarize, planned.nativeLeaf, &traits, info.localObjects.asSlice(), &constants))
+        const traits = shareTraits(cand, shared, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
+        info.shared = .Some(try recordShared(a, iface, cand, &mut publicNames, planned.summarize, planned.nativeLeaf, &traits, info.localObjects.asSlice(), &constants, info.settled.asBytes()))
       }
       for (var i: usize = 0; isPart && i < n; i++) { if (omit.asSlice()[n - 1 - i]) { ins[i].localObjects.truncate(*made.at(i)) } }
       _ = try publisher.send(a, iface, deps)
@@ -4915,8 +5012,8 @@ fn emitUnitWhole<'a>(
         if (!omit.isEmpty() && omit.asSlice()[n - 1 - i]) { continue }
         const fs = &fnSpecs[ins[i].specIndex]
         const summarize = canSummarize(&cs[i], scalarOps)
-        const leaf = canRecordLeaf(&cs[i], nativeOps, !decls[fs.declId].isExportC, directGuards)
-        const traits = shareTraits(&cs[i], false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
+        const leaf = canRecordLeaf(&cs[i], shared, !decls[fs.declId].isExportC, directGuards)
+        const traits = shareTraits(&cs[i], shared, false, directGuards, &decls[fs.declId], &declSess.types, &publicNames)
         // Recording two-register leaves can still repack SSA values.
         const emit = !cfg.emitSeenTable && (early || !leaf || cs[i].function.secondResultKind.isUnit())
         try queue.jobs.push(prepareJob(&mut cs[i], &mut ins[i], fs, summarize, leaf, traits, emit))
@@ -5149,7 +5246,7 @@ fn emitUnitWhole<'a>(
     const mixedLeaf = cfg.mixedLink && external && (cInput || decls[fs.declId].isExportC)
     const nativeLeaf = match &info.prepared {
       .Some(plan) => plan.nativeLeaf,
-      .None => canRecordLeaf(&cand, nativeOps, mixedLeaf || !decls[fs.declId].isExportC, directGuards && !mixedLeaf),
+      .None => canRecordLeaf(&cand, shared, mixedLeaf || !decls[fs.declId].isExportC, directGuards && !mixedLeaf),
     }
     if (Type.isVariant(&info.prepared, .None)) {
       _ = try findLiterals(a, &mut cand, &mut info, &constants, fileRoObjects,
@@ -5159,7 +5256,7 @@ fn emitUnitWhole<'a>(
     const saved = match &info.prepared {
       .Some(plan) => plan.saved,
       .None => machineKey(reuse && !cInput, seed, &cand, &info, &constants, fs, summarize, nativeLeaf,
-        &shareTraits(&cand, mixedLeaf, directGuards, &decls[fs.declId], &declSess.types, &publicNames)),
+        &shareTraits(&cand, shared, mixedLeaf, directGuards, &decls[fs.declId], &declSess.types, &publicNames)),
     }
     const shares = summarize || nativeLeaf
     const published = !Type.isVariant(&info.shared, .None)
@@ -5210,7 +5307,7 @@ fn emitUnitWhole<'a>(
     }
     if (summarize || nativeLeaf || Type.isVariant(&cached, .Miss)) {
       if (Type.isVariant(&info.prepared, .None)) {
-        try prepareBody(a, &mut cand, &mut info, cfg.optLevel, &skipped, fileRoObjects, &constants, directTarget)
+        try prepareBody(a, &mut cand, &mut info, nativeLeaf, cfg.optLevel, &skipped, fileRoObjects, &constants, directTarget)
       }
       if (published) {
         if let .Some(head) = replace(&mut info.shared, Option<Option<ByteBuf>>.None) { sharedHead = head }
@@ -5222,8 +5319,8 @@ fn emitUnitWhole<'a>(
           _ = try WI.record(a, &mut opt.cLeaves, &cand.function)
         }
       } else if (shares) {
-        const traits = shareTraits(&cand, mixedLeaf, directGuards && !mixedLeaf, &decls[fs.declId], &declSess.types, &publicNames)
-        sharedHead = try recordShared(a, iface, &mut cand, &mut publicNames, summarize, nativeLeaf, &traits, info.localObjects.asSlice(), &constants)
+        const traits = shareTraits(&cand, shared, mixedLeaf, directGuards && !mixedLeaf, &decls[fs.declId], &declSess.types, &publicNames)
+        sharedHead = try recordShared(a, iface, &mut cand, &mut publicNames, summarize, nativeLeaf, &traits, info.localObjects.asSlice(), &constants, info.settled.asBytes())
       }
       if (Type.isVariant(&saved, .None)) { sharedHead = .None }
     }
@@ -5465,7 +5562,7 @@ fn emitKept(a: AllocRef, level: Level, skipped: &Skipped, symbol: &[u8], kept: &
   }
   var info = WholeUnitFn {
     .prepared = Option<PreparedBody>.None, .code = Option<NativeOutput>.None, .shared = Option<Option<ByteBuf>>.None, .specIndex = 0,
-    .localObjects = Vec<CDataObject>.new(a), .literals = Literals.none(a), .dropRoots = Vec<TypeId>.new(a),
+    .localObjects = Vec<CDataObject>.new(a), .literals = Literals.none(a), .dropRoots = Vec<TypeId>.new(a), .settled = ByteBuf.new(a),
   }
   for (var i: usize = 0; i < kept.objects.len(); i++) {
     const object = kept.objects.at(i)
@@ -5478,7 +5575,7 @@ fn emitKept(a: AllocRef, level: Level, skipped: &Skipped, symbol: &[u8], kept: &
   const summarizes = canSummarize(&cand, true)
   _ = try findLiterals(a, &mut cand, &mut info, &kept.constants, kept.files.asSlice(), !kept.traits.isShared)
   _ = try cand.function.limitReadReach()
-  _ = try prepareBody(a, &mut cand, &mut info, level, skipped, kept.files.asSlice(), &kept.constants, SsaTarget.X86)
+  _ = try prepareBody(a, &mut cand, &mut info, false, level, skipped, kept.files.asSlice(), &kept.constants, SsaTarget.X86)
   // See `recordShared`.
   if (kept.traits.isLeaf && sparseNumbers(&cand)) {
     if (summarizes) { return .Ok(.None) }
