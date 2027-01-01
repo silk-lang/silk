@@ -1,0 +1,294 @@
+/// `asm` statements. None of them has instructions of its own: a known template is a fence or a hint, and an empty one
+/// can copy inputs to outputs.
+import c.embed { EmbedPool }
+import c.ident as Ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.standard { LanguageMode }
+import c.token as Tok
+import semantic.ctarget { CTarget }
+import lang.diag { DiagCode }
+import lang.literal { Keyword }
+import lang.parser.core as C
+import lang.parser.types { DeclSession, Parser, isKw, isPunct, sameBytes }
+import lang.token_stream { CToken, CTokenKind, TokenStream }
+import lang.type { TypeArena, TypeId, TypeKind }
+import lang.typed_tree as TT { BinaryOpKind, BuiltinKind, ExprKind, NO_EXPR, Span, UnaryOpKind }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+
+/// What an accepted `asm` statement keeps memory accesses from crossing: `None` for nothing, a
+/// signal fence for the compiler alone, or a thread fence for the processor too.
+fn asmFence(template: &[u8], clobbersMemory: bool) -> BuiltinKind {
+  if (sameBytes(template, "mfence") || sameBytes(template, "sfence") || sameBytes(template, "lfence") || sameBytes(template, "dmb ish")) {
+    return BuiltinKind.AtomicThreadFence
+  }
+  return clobbersMemory ? BuiltinKind.AtomicSignalFence : BuiltinKind.None
+}
+
+/// Whether an `asm` statement without operands can have this template.
+fn isKnownAsm(template: &[u8]) -> bool {
+  return template.len == 0 || asmFence(template, false) != BuiltinKind.None || sameBytes(template, "pause") || sameBytes(template, "yield")
+    || sameBytes(template, "nop") || sameBytes(template, "rep; nop") || sameBytes(template, "rep ; nop") || sameBytes(template, "isb")
+}
+
+/// An output of an `asm` statement.
+struct AsmOutput {
+  exprId: u32,
+  /// Its `[name]`, or `Ident.NONE`.
+  name: u32,
+  /// The letter of the one register that it can be in, or 0.
+  fixed: u8,
+  /// An input is in the same place, or its own value is.
+  hasInput: bool,
+}
+
+/// The letter of a constraint that allows one register alone, or 0.
+fn asmRegister(constraint: &[u8]) -> u8 {
+  var letter: u8 = 0
+  for (var i: usize = 0; i < constraint.len; i++) {
+    const c = constraint[i]
+    if (c == '=' || c == '+' || c == '&' || c == '%') { continue }
+    if (letter != 0 || !(c >= 'a' && c <= 'd' || c == 'S' || c == 'D')) { return 0 }
+    letter = c
+  }
+  return letter
+}
+
+fn hasByte(text: &[u8], byte: u8) -> bool {
+  for (var i: usize = 0; i < text.len; i++) {
+    if (text[i] == byte) { return true }
+  }
+  return false
+}
+
+/// Whether an assignment gives `to` what it reads from a register that holds `from`.
+fn keepsRegister(types: &TypeArena, to: TypeId, from: TypeId, target: &CTarget, mode: LanguageMode) -> bool {
+  const own = types.unqualified(to)
+  const other = types.lvalueConvert(from)
+  if (types.isFloating(own) || types.isFloating(other) || types.isRecord(own) || types.isRecord(other)) {
+    return types.isCompatible(own, other, target, mode)
+  }
+  return types.isScalar(own) && types.isScalar(other)
+}
+
+fn trimSpaces(text: &[u8]) -> &[u8] {
+  var start: usize = 0
+  var end = text.len
+  while (start < end && isBlank(text[start])) { start++ }
+  while (end > start && isBlank(text[end - 1])) { end-- }
+  return text[start..end]
+}
+
+fn isBlank(byte: u8) -> bool { return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }
+
+/// Reads the string literals of one constraint, clobber or template of an `asm` statement.
+fn asmText(p: &mut Parser, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable) -> Result<Option<ByteBuf>, AllocError> {
+  var text = ByteBuf.new(p.alloc)
+  var found = false
+  while (true) {
+    const tok = try C.peek(p, chunkPool, embedPool, idents)
+    if (tok.kind != CTokenKind.StringLit) { break }
+    found = true
+    _ = try C.skip(p, chunkPool, embedPool, idents)
+    const data = TokenStream.tokenData(&p.stream, tok)
+    const width = @cast<usize>(tok.stringInfo().unitWidth)
+    try text.pushBytes(data.len >= width ? data[0..data.len - width] : data)
+  }
+  if (!found) { return .Ok(.None) }
+  return .Ok(.Some(text))
+}
+
+/// The address of an operand if it has one, or else its value.
+fn asmPlace(p: &mut Parser, exprId: u32, session: &mut DeclSession) -> Result<u32, AllocError> {
+  const ex = p.typed.getExpr(exprId)
+  if (!ex.isLvalue || ex.isBitField) { return .Ok(exprId) }
+  var address = TT.makeExpr(ExprKind.UnaryOp, try session.types.pointerTo(ex.ty), ex.span)
+  address.unaryOp = UnaryOpKind.AddrOf
+  address.lhs = exprId
+  return p.typed.addExpr(address)
+}
+
+/// `first, second`, where either can be missing.
+fn asmJoin(p: &mut Parser, first: u32, second: u32, op: BinaryOpKind) -> Result<u32, AllocError> {
+  if (first == NO_EXPR) { return .Ok(second) }
+  if (second == NO_EXPR) { return .Ok(first) }
+  const ty = p.typed.exprRef(op == BinaryOpKind.Comma ? second : first).ty
+  var ex = TT.makeExpr(ExprKind.BinaryOp, ty, Span.merge(p.typed.exprRef(first).span, p.typed.exprRef(second).span))
+  ex.binaryOp = op
+  ex.lhs = first
+  ex.rhs = second
+  return p.typed.addExpr(ex)
+}
+
+/// Parses an `asm` statement and returns an expression with its effect, or `NO_EXPR` if it has none. Operands need
+/// an empty template: `asm("" : "=r"(y) : "0"(x))` gives `y` the value of `x`. Any other statement is an error.
+pub fn parseAsm(p: &mut Parser, session: &mut DeclSession, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable) -> Result<u32, AllocError> {
+  const keyword = try C.next(p, chunkPool, embedPool, idents)
+  const errors = p.errorCount
+  var effect = NO_EXPR
+  const known = try asmEffect(p, session, chunkPool, embedPool, idents, &mut effect)
+  if (known) {
+    if (try C.atStatementEnd(p, chunkPool, embedPool, idents)) {
+      _ = try C.finishStatement(p, chunkPool, embedPool, idents)
+      return .Ok(effect)
+    }
+  }
+  while (true) {
+    const tok = try C.peek(p, chunkPool, embedPool, idents)
+    if (tok.kind == CTokenKind.Eof || isPunct(tok, Tok.TK_RBRACE)) { break }
+    _ = try C.skip(p, chunkPool, embedPool, idents)
+    if (isPunct(tok, Tok.TK_SEMI)) { break }
+  }
+  if (p.errorCount == errors) { try C.emitDiag(p, DiagCode.InlineAsmBodyNotSupported, C.spanFromRef(&keyword)) }
+  return .Ok(NO_EXPR)
+}
+
+/// Parses what is between the keyword and the `;`. Returns false where it has no meaning here.
+fn asmEffect(p: &mut Parser, session: &mut DeclSession, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable, effect: &mut u32) -> Result<bool, AllocError> {
+  while (true) {
+    const tok = try C.peek(p, chunkPool, embedPool, idents)
+    var isQualifier = isKw(tok, Keyword.Volatile) || isKw(tok, Keyword.Inline) || isKw(tok, Keyword.Goto)
+    if (tok.kind == CTokenKind.Ident) {
+      const word = IdentTable.spelling(idents, tok.ident)
+      isQualifier = sameBytes(word, "volatile") || sameBytes(word, "__volatile") || sameBytes(word, "__volatile__") || sameBytes(word, "inline")
+        || sameBytes(word, "__inline") || sameBytes(word, "__inline__")
+    }
+    if (!isQualifier) { break }
+    _ = try C.skip(p, chunkPool, embedPool, idents)
+  }
+  const open = try C.peek(p, chunkPool, embedPool, idents)
+  if (!isPunct(open, Tok.TK_LPAREN)) { return .Ok(false) }
+  _ = try C.skip(p, chunkPool, embedPool, idents)
+  const text = match try asmText(p, chunkPool, embedPool, idents) { .Some(read) => read, .None => { return .Ok(false) } }
+  const template = trimSpaces(text.asBytes())
+  if (!isKnownAsm(template) || (p.silkEnabled && template.len != 0)) { return .Ok(false) }
+
+  var outputs = Vec<AsmOutput>.new(p.alloc)
+  var copies = NO_EXPR
+  // The outputs that `copies` writes, each with the value of an input.
+  var written = Vec<u32>.new(p.alloc)
+  // What the statement can read or write: its memory operands, and with "memory" what `pointers` lead to.
+  var seen = Vec<u32>.new(p.alloc)
+  var pointers = Vec<u32>.new(p.alloc)
+  var clobbersMemory = false
+  var section: u32 = 0
+  while (true) {
+    const tok = try C.peek(p, chunkPool, embedPool, idents)
+    if (isPunct(tok, Tok.TK_RPAREN)) {
+      _ = try C.skip(p, chunkPool, embedPool, idents)
+      break
+    }
+    if (isPunct(tok, Tok.TK_COLON) || isPunct(tok, Tok.TK_COLON_COLON)) {
+      section += isPunct(tok, Tok.TK_COLON) ? 1u32 : 2u32
+      _ = try C.skip(p, chunkPool, embedPool, idents)
+      continue
+    }
+    if (section == 0 || section > 4 || (template.len != 0 && section != 3)) { return .Ok(false) }
+    if (section == 4) {
+      if (tok.kind != CTokenKind.Ident) { return .Ok(false) }
+      _ = try C.skip(p, chunkPool, embedPool, idents)
+    } else if (section == 3) {
+      const clobber = match try asmText(p, chunkPool, embedPool, idents) { .Some(read) => read, .None => { return .Ok(false) } }
+      const isMemory = sameBytes(trimSpaces(clobber.asBytes()), "memory")
+      if (template.len != 0 && !isMemory && !sameBytes(trimSpaces(clobber.asBytes()), "cc")) { return .Ok(false) }
+      if (isMemory) { clobbersMemory = true }
+    } else {
+      var name = Ident.NONE
+      if (isPunct(tok, Tok.TK_LBRACKET)) {
+        _ = try C.skip(p, chunkPool, embedPool, idents)
+        const word = try C.next(p, chunkPool, embedPool, idents)
+        const close = try C.next(p, chunkPool, embedPool, idents)
+        if (word.kind != CTokenKind.Ident || !isPunct(close, Tok.TK_RBRACKET)) { return .Ok(false) }
+        name = word.ident
+      }
+      const read = match try asmText(p, chunkPool, embedPool, idents) { .Some(read) => read, .None => { return .Ok(false) } }
+      const constraint = read.asBytes()
+      const paren = try C.next(p, chunkPool, embedPool, idents)
+      if (!isPunct(paren, Tok.TK_LPAREN)) { return .Ok(false) }
+      const operand = try Parser.parseExpr(p, session, chunkPool, embedPool, idents)
+      const end = try C.next(p, chunkPool, embedPool, idents)
+      if (!isPunct(end, Tok.TK_RPAREN)) { return .Ok(false) }
+      const ex = p.typed.getExpr(operand)
+      if (ex.kind == ExprKind.Error) { return .Ok(false) }
+      if (section == 1) {
+        if (!ex.isLvalue) { return .Ok(false) }
+        const isMemory = hasByte(constraint, 'm') && !hasByte(constraint, 'r')
+        if (isMemory || ex.kind != ExprKind.DeclRef) {
+          const place = try asmPlace(p, operand, session)
+          if (isMemory) { try seen.push(place) } else { *effect = try asmJoin(p, *effect, place, BinaryOpKind.Comma) }
+        }
+        try outputs.push(AsmOutput {
+          .exprId = operand, .name = name, .fixed = asmRegister(constraint), .hasInput = hasByte(constraint, '+'),
+        })
+      } else {
+        // The output in the same place: one that the constraint names, or the one in the same register.
+        var at = outputs.len()
+        const own = asmRegister(constraint)
+        if (constraint.len > 0 && constraint[0] >= '0' && constraint[0] <= '9') {
+          at = 0
+          for (var i: usize = 0; i < constraint.len && constraint[i] >= '0' && constraint[i] <= '9'; i++) {
+            at = at * 10 + @cast<usize>(constraint[i] - '0')
+            if (at >= outputs.len()) { return .Ok(false) }
+          }
+        } else {
+          const named = constraint.len > 2 && constraint[0] == '['
+          for (var i: usize = 0; i < outputs.len(); i++) {
+            const out = outputs.at(i)
+            if (named ? out.name != Ident.NONE && sameBytes(IdentTable.spelling(idents, out.name), constraint[1..constraint.len - 1])
+              : own != 0 && own == out.fixed) { at = i }
+          }
+          if (named && at == outputs.len()) { return .Ok(false) }
+        }
+        if (at == outputs.len()) {
+          const isArray = session.types.node(session.types.unqualified(ex.ty)).kind == TypeKind.Array
+          if (ex.isLvalue && (isArray || (hasByte(constraint, 'm') && !hasByte(constraint, 'r')))) {
+            const place = try asmPlace(p, operand, session)
+            if (hasByte(constraint, 'm')) { try seen.push(place) } else { try pointers.push(place) }
+          } else if (session.types.isPointer(ex.ty)) {
+            try pointers.push(operand)
+          } else if (!ex.isConstExpr) {
+            *effect = try asmJoin(p, *effect, operand, BinaryOpKind.Comma)
+          }
+        } else {
+          const out = *outputs.at(at)
+          const target = p.typed.getExpr(out.exprId)
+          const from = try session.types.decay(ex.ty)
+          if (out.hasInput || !keepsRegister(&session.types, target.ty, from, &p.target, p.mode)) { return .Ok(false) }
+          outputs.asMutSlice()[at].hasInput = true
+          // All inputs are read before an output is written, which copies one by one keep only between plain objects.
+          if (copies != NO_EXPR && !ex.isConstExpr) {
+            if (ex.kind != ExprKind.DeclRef) { return .Ok(false) }
+            for (var i: usize = 0; i < written.len(); i++) {
+              const before = p.typed.exprRef(*written.at(i))
+              if (before.kind != ExprKind.DeclRef || (before.declId == ex.declId && before.declScopeDepth == ex.declScopeDepth)) { return .Ok(false) }
+            }
+          }
+          try written.push(out.exprId)
+          const copy = try asmJoin(p, out.exprId, operand, BinaryOpKind.Assign)
+          copies = try asmJoin(p, copies, copy, BinaryOpKind.Comma)
+        }
+      }
+    }
+    const after = try C.peek(p, chunkPool, embedPool, idents)
+    if (isPunct(after, Tok.TK_COMMA)) { _ = try C.skip(p, chunkPool, embedPool, idents) }
+  }
+  *effect = try asmJoin(p, *effect, copies, BinaryOpKind.Comma)
+  // The checks of Silk do not see such an expression.
+  if (p.silkEnabled && (*effect != NO_EXPR || !seen.isEmpty() || !pointers.isEmpty())) { return .Ok(false) }
+  if (clobbersMemory) { try seen.pushSlice(pointers.asSlice()) }
+  else {
+    for (var i: usize = 0; i < pointers.len(); i++) { *effect = try asmJoin(p, *effect, *pointers.at(i), BinaryOpKind.Comma) }
+  }
+  const fence = asmFence(template, clobbersMemory || !seen.isEmpty())
+  if (fence != BuiltinKind.None) {
+    var call = TT.makeExpr(ExprKind.BuiltinCall, session.types.voidType(), C.spanFromRef(&open))
+    call.builtinKind = fence
+    call.rhs = @cast<u32>(p.typed.callArgs.len())
+    call.extra = @cast<u32>(seen.len())
+    try p.typed.callArgs.pushSlice(seen.asSlice())
+    const callId = try p.typed.addExpr(call)
+    *effect = try asmJoin(p, *effect, callId, BinaryOpKind.Comma)
+  }
+  return .Ok(true)
+}
