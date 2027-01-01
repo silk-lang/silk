@@ -1,0 +1,1554 @@
+//! Loops that keep only some elements, without a guess for each.
+//!
+//! `if (a[i] < k) { out[n++] = a[i] }` is how a filter, a partition and an index list look. The branch goes by the data, so
+//! the processor guesses wrong up to every other time, and each wrong guess costs more than ten turns without one. A turn
+//! can do without: what is not kept is stored as well, but to a place that nobody looks at, and the counter goes up by 0.
+//! Where both ways store, they store the same way to different places. LLVM has the latter only (`SimplifyCFG.cpp:
+//! sinkCommonCodeFromPredecessors`), since a store that the program may not do is no candidate for its speculation.
+//!
+//! Where the condition is one that vectors can ask, a vector of elements is asked about at once. If none is kept nothing
+//! is to be done, if all are the vector is stored, and only between those the turns run one by one. So a loop that keeps
+//! nearly all or nearly nothing isn't slower than with a branch that is always guessed right.
+//!
+//! # When to use
+//! Once, after loops are rotated, before the passes that look for bytes and before loops are unrolled. x86-64 only, as it uses
+//! the masks of SSE2.
+import backend.ssa_appends
+import backend.ssa_folding
+import backend.ssa_function { ArchOperation, Binary, BlockExit, Cast, Definition, Extreme, Kind, Operation, Predicate, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_linear_steps { Way, wayOf }
+import backend.ssa_unroll { cloneInstruction }
+test import backend.ssa_verification as verify
+import std.collections.vec { Vec }
+test import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+// Instructions of a turn, and of a way that only some turns go.
+const MOST_ALWAYS: usize = 32
+const MOST_APART: usize = 16
+const MOST_STORES: usize = 4
+const MOST_TESTS: usize = 4
+// Bytes of the place that nobody looks at.
+const ASIDE: u64 = 64
+const DEEPEST: usize = 8
+// Different arrays that the condition and what is kept come from.
+const MOST_READS: usize = 3
+
+// A turn of the loop at `header`, which goes through `first`, and through `second` or right on to `latch`. `first` is where
+// the condition holds if `isHeld`. `asks` is a block that goes right on to `latch`, if there is one.
+struct Turn { header: usize, first: usize, second: usize, latch: usize, entry: usize, isHeld: bool, asks: usize }
+
+fn nothing() -> &'static [u64] {
+  const empty: &'static [u64] = {}
+  return empty
+}
+
+// Whether a load or store of `kind` can go to another address at no great cost.
+fn isSmall(kind: Kind) -> bool {
+  if (kind.isVector()) { return kind.storeSize() == 16 }
+  return kind.bits <= 64 && (kind.bits & (kind.bits - 1)) == 0
+}
+
+// Whether `id` takes longer than what a turn without it waits for.
+fn isSlow(f: &SsaFunction, id: usize) -> bool {
+  if (!f.instructionRef(id).kind.isFloat()) { return false }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation { return operation != Binary.Add && operation != Binary.Sub && operation != Binary.Mul }
+  return true
+}
+
+// How many stores `block` has, if it can run when it should not, given another place for them. 0 otherwise.
+fn storesOf(f: &SsaFunction, block: usize) -> usize {
+  const ids = f.block(block).instructions.asSlice()
+  if (ids.len > MOST_APART) { return 0 }
+  var stores = 0usize
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Store { isVolatile, .. } => {
+        if (isVolatile || !isSmall(f.kindOf(f.operandsOf(ids[i])[0]))) { return 0 }
+        stores++
+      },
+      Operation.Load { isVolatile, .. } => { if (isVolatile || !isSmall(inst.kind)) { return 0 } },
+      _ => {
+        if (!inst.operation.isPure() || inst.resultCount() > 1 || f.mayTrap(ids[i]) || inst.kind.isVector() || inst.kind.bits > 64 || isSlow(f, ids[i])) { return 0 }
+      },
+    }
+  }
+  return stores > MOST_STORES ? 0 : stores
+}
+
+// The only store of `block`, if nothing is read behind it. NONE otherwise.
+fn storeOf(f: &SsaFunction, block: usize) -> usize {
+  const ids = f.block(block).instructions.asSlice()
+  if (storesOf(f, block) != 1) { return NONE }
+  var store = NONE
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    if (Type.isVariant(&inst.operation, .Store)) {
+      if (f.kindOf(f.operandsOf(ids[i])[0]).isVector()) { return NONE }
+      store = ids[i]
+    }
+    if (Type.isVariant(&inst.operation, .Load) && store != NONE) { return NONE }
+  }
+  return store
+}
+
+// Whether `value` is made from `from`, through what the loop's blocks calculate.
+fn comesFrom(f: &SsaFunction, turn: &Turn, value: u64, from: u64, depth: usize) -> bool {
+  if (value == from) { return true }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0) { return false }
+  const block = f.instructionRef(id).block
+  if (block != turn.header && block != turn.first && block != turn.second) { return false }
+  if (!f.instructionRef(id).operation.isPure()) { return false }
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) { if (comesFrom(f, turn, ops[i], from, depth - 1)) { return true } }
+  return false
+}
+
+// Whether `value` depends on something that the turn reads.
+fn goesByData(f: &SsaFunction, header: usize, value: u64, depth: usize) -> bool {
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0 || f.instructionRef(id).block != header) { return false }
+  if (Type.isVariant(&f.instructionRef(id).operation, .Load)) { return true }
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) { if (goesByData(f, header, ops[i], depth - 1)) { return true } }
+  return false
+}
+
+// Whether `value` is calculated from `from`, or read from where that says.
+fn waitsFor(f: &SsaFunction, value: u64, from: u64, depth: usize) -> bool {
+  if (value == from) { return true }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0) { return false }
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) { if (waitsFor(f, ops[i], from, depth - 1)) { return true } }
+  return false
+}
+
+// How much `next` is more than `value`, if that is a constant that fits an instruction, or 0.
+fn stepBetween(f: &SsaFunction, value: u64, next: u64) -> i64 {
+  const id = f.producerOf(next)
+  if (id == NONE) { return 0 }
+  const ops = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Offset { offset } => {
+      const by = @cast<i64>(offset)
+      return ops[0] == value && by < 4096 && by > -4096 ? by : 0
+    },
+    Operation.Index { extent } => {
+      if (extent != 0 || ops[0] != value || !f.isBits(ops[1])) { return 0 }
+      const by = @cast<i64>(f.constantOf(ops[1]).low)
+      return by < 4096 && by > -4096 ? by : 0
+    },
+    Operation.Binary { operation } => {
+      if ((operation != Binary.Add && operation != Binary.Sub) || ops[0] != value || !f.isBits(ops[1]) || !f.kindOf(value).isInteger()) { return 0 }
+      const bits = f.kindOf(value).bits
+      if (bits > 64) { return 0 }
+      const by = @cast<i64>(ssa_folding.signExtended(f.constantOf(ops[1]).low, bits))
+      if (by >= 4096 || by <= -4096) { return 0 }
+      return operation == Binary.Add ? by : 0 - by
+    },
+    _ => { return 0 },
+  }
+}
+
+// Whether a store of `side` is to where `counter` says.
+fn storesBy(f: &SsaFunction, turn: &Turn, side: usize, counter: u64) -> bool {
+  const ids = f.block(side).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed || !Type.isVariant(&inst.operation, .Store)) { continue }
+    if (comesFrom(f, turn, f.operandsOf(ids[i])[1], counter, DEEPEST)) { return true }
+  }
+  return false
+}
+
+// Whether the way through `side` stores to where a counter says, and counts on.
+fn appends(f: &SsaFunction, turn: &Turn, side: usize) -> bool {
+  const given = f.block(side).edges.asSlice()[0].arguments.asSlice()
+  const own = f.block(turn.header).parameters.asSlice()
+  for (var k = 0usize; k < given.len; k++) {
+    for (var p = 0usize; p < own.len; p++) {
+      if (stepBetween(f, own[p], given[k]) != 0 && storesBy(f, turn, side, own[p])) { return true }
+    }
+  }
+  return false
+}
+
+// Whether the condition depends on what the turns before have kept, as in a search for ever larger elements. Each turn would
+// wait for the one before without the branch.
+fn goesByKept(f: &SsaFunction, turn: &Turn, condition: u64) -> bool {
+  const own = f.block(turn.header).parameters.asSlice()
+  const latch = f.block(turn.latch)
+  const back = latch.edges.asSlice()[latch.edges.asSlice()[0].block == turn.header ? 0 : 1].arguments.asSlice()
+  for (var p = 0usize; p < own.len; p++) {
+    for (var k = 0usize; k < latch.parameters.len(); k++) {
+      if (!waitsFor(f, back[p], latch.parameters.asSlice()[k], DEEPEST)) { continue }
+      if (waitsFor(f, condition, own[p], DEEPEST)) { return true }
+    }
+  }
+  return false
+}
+
+// Whether the condition is true of few elements as a rule: a comparison with one value.
+fn isSeldom(f: &SsaFunction, condition: u64, isHeld: bool) -> bool {
+  const id = f.producerOf(condition)
+  if (id == NONE) { return false }
+  if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+    return isHeld ? predicate == Predicate.Eq || predicate == Predicate.Oeq : predicate == Predicate.Ne || predicate == Predicate.Une
+  }
+  return false
+}
+
+// Whether `turn` keeps elements, and all else there is calculated or read.
+fn isPlainTurn(f: &SsaFunction, turn: &Turn) -> bool {
+  if (!appends(f, turn, turn.first) && (turn.second == NONE || !appends(f, turn, turn.second))) { return false }
+  const ids = f.block(turn.header).instructions.asSlice()
+  if (ids.len > MOST_ALWAYS) { return false }
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    if (inst.resultCount() > 1) { return false }
+    if let Operation.Load { isVolatile, .. } = inst.operation { if (!isVolatile) { continue } }
+    if (!inst.operation.isPure()) { return false }
+  }
+  const rest = f.block(turn.latch).instructions.asSlice()
+  if (rest.len > MOST_ALWAYS) { return false }
+  for (var i = 0usize; i < rest.len; i++) {
+    if (!f.instructionRef(rest[i]).removed && (f.instructionRef(rest[i]).resultCount() > 1 || f.instructionRef(rest[i]).operation.hasSideEffects() || f.instructionRef(rest[i]).kind.isVector())) { return false }
+  }
+  return true
+}
+
+// The turn of the loop at `header` if it is one for this.
+fn turnAt(f: &SsaFunction, graph: &SsaGraph, header: usize) -> Option<Turn> {
+  const head = f.block(header)
+  if (!graph.reaches(header) || head.exit != BlockExit.Branch || head.parameters.isEmpty() || head.expected != 0) { return .None }
+  const way = match wayOf(f, graph, header) { .Some(found) => found, _ => { return .None }, }
+  const latch = way.latch
+  if (latch == header || f.block(latch).exit != BlockExit.Branch || graph.predecessorsOf(latch).len != 2) { return .None }
+  const one = head.edges.asSlice()[0].block
+  const other = head.edges.asSlice()[1].block
+  if (one == other || one == header || other == header) { return .None }
+  const turn: Turn = {
+    .header = header, .first = one == latch ? other : one, .second = one == latch || other == latch ? NONE : other, .latch = latch,
+    .entry = way.entry, .isHeld = one != latch, .asks = header,
+  }
+  const sides: [2]usize = { turn.first, turn.second }
+  for (var s = 0usize; s < 2; s++) {
+    if (sides[s] == NONE) { continue }
+    const side = f.block(sides[s])
+    if (side.exit != BlockExit.Jump || side.edges.at(0).block != latch || !side.parameters.isEmpty() || graph.predecessorsOf(sides[s]).len != 1) { return .None }
+    if (turn.second == NONE ? storesOf(f, sides[s]) == 0 : storeOf(f, sides[s]) == NONE) { return .None }
+  }
+  if (!isPlainTurn(f, &turn)) { return .None }
+  if (!goesByData(f, header, head.value, DEEPEST) || goesByKept(f, &turn, head.value)) { return .None }
+  return .Some(turn)
+}
+
+// What the way through `block` brings to parameter `k` of the latch. Without `block`, what a turn that does nothing brings.
+fn broughtBy(f: &SsaFunction, turn: &Turn, block: usize, k: usize) -> u64 {
+  if (block != NONE) { return f.block(block).edges.asSlice()[0].arguments.asSlice()[k] }
+  const edges = f.block(turn.asks).edges.asSlice()
+  const edge = edges[0].block == turn.latch ? 0usize : 1usize
+  return edges[edge].arguments.asSlice()[k]
+}
+
+// Whether a choice between what both ways bring is cheap.
+fn mayChoose(f: &SsaFunction, turn: &Turn) -> bool {
+  var apart = 0usize
+  for (var k = 0usize; k < f.block(turn.latch).parameters.len(); k++) {
+    const a = broughtBy(f, turn, turn.first, k)
+    if (a == broughtBy(f, turn, turn.second, k)) { continue }
+    const kind = f.kindOf(a)
+    if (kind.isVector() || kind.isFloat() || kind.isUnit() || kind.bits > 64) { return false }
+    apart++
+  }
+  if (apart > 3) { return false }
+  if (turn.second == NONE) { return true }
+  const one = f.kindOf(f.operandsOf(storeOf(f, turn.first))[0])
+  const other = f.kindOf(f.operandsOf(storeOf(f, turn.second))[0])
+  return one.equals(other) && (!one.isFloat() || f.operandsOf(storeOf(f, turn.first))[0] == f.operandsOf(storeOf(f, turn.second))[0])
+}
+
+fn put(f: &mut SsaFunction, block: usize, operation: Operation, kind: Kind, ops: &[u64], place: u64) -> Result<u64, AllocError> {
+  const end = f.block(block).instructions.len()
+  return f.insertInstruction(block, end, operation, kind, ops, place)
+}
+
+fn chosen(f: &mut SsaFunction, block: usize, condition: u64, one: u64, other: u64, place: u64) -> Result<u64, AllocError> {
+  if (one == other) { return .Ok(one) }
+  const kind = f.kindOf(one)
+  const ops: [3]u64 = { condition, one, other }
+  return put(f, block, Operation.Select, kind, ops[..], place)
+}
+
+// The address that the load or store `id` uses, with its offset.
+fn wholeAddress(f: &mut SsaFunction, block: usize, id: usize, place: u64) -> Result<u64, AllocError> {
+  const inst = f.instruction(id)
+  const load = Type.isVariant(&inst.operation, .Load)
+  const at = f.operandsOf(id)[load ? 0 : 1]
+  var by = 0u64
+  if let Operation.Load { offset, .. } = inst.operation { by = offset }
+  if let Operation.Store { offset, .. } = inst.operation { by = offset }
+  if (by == 0) { return .Ok(at) }
+  const ops: [1]u64 = { at }
+  const kind = f.addressKind()
+  return put(f, block, Operation.Offset { .offset = by }, kind, ops[..], place)
+}
+
+// An address as `by` bytes behind another.
+struct Field { base: u64, by: u64 }
+
+fn fieldOf(f: &SsaFunction, address: u64, by: u64) -> Field {
+  const id = f.producerOf(address)
+  if (id != NONE) {
+    if let Operation.Offset { offset } = f.instructionRef(id).operation {
+      if (by + offset <= ASIDE - 16) { return Field { .base = f.operandsOf(id)[0], .by = by + offset } }
+    }
+  }
+  return Field { .base = address, .by = by }
+}
+
+// The addresses that have been chosen for, and what was chosen.
+struct Chosen { from: Vec<u64>, to: Vec<u64> }
+
+// Lets `id`, a load or store of a way that a turn need not go, use `aside` where `condition` is not `isHeld`.
+fn setAside(f: &mut SsaFunction, done: &mut Chosen, block: usize, id: usize, condition: u64, isHeld: bool, aside: u64) -> Result<bool, AllocError> {
+  const place = f.instructionRef(id).place
+  const isLoad = Type.isVariant(&f.instructionRef(id).operation, .Load)
+  const operation = f.instructionRef(id).operation
+  var by = 0u64
+  if let Operation.Load { offset, .. } = operation { by = offset }
+  if let Operation.Store { offset, .. } = operation { by = offset }
+  // Fields of one element go by one choice.
+  const field = fieldOf(f, f.operandsOf(id)[isLoad ? 0 : 1], by)
+  const isNear = field.by <= ASIDE - 16
+  const at = isNear ? field.base : try wholeAddress(f, block, id, place)
+  var target = none()
+  for (var i = 0usize; i < done.from.len(); i++) { if (done.from.asSlice()[i] == at) { target = done.to.asSlice()[i] } }
+  if (target == none()) {
+    target = try chosen(f, block, condition, isHeld ? at : aside, isHeld ? aside : at, place)
+    try done.from.push(at)
+    try done.to.push(target)
+  }
+  const from = isNear ? field.by : 0
+  if let Operation.Load { alignment, .. } = operation {
+    f.setOperation(id, Operation.Load { .offset = from, .alignment = alignment, .isVolatile = false })
+    f.setOperand(id, 0, target)
+  }
+  if let Operation.Store { alignment, .. } = operation {
+    f.setOperation(id, Operation.Store { .offset = from, .alignment = alignment, .isVolatile = false })
+    f.setOperand(id, 1, target)
+  }
+  return .Ok(true)
+}
+
+// Whether the header reads all that the load `id` reads.
+fn isReadAnyway(f: &SsaFunction, header: usize, id: usize) -> bool {
+  const own = f.instructionRef(id)
+  var from = 0u64
+  if let Operation.Load { offset, .. } = own.operation { from = offset }
+  const ids = f.block(header).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (ids[i] == id || inst.removed) { continue }
+    if let Operation.Load { offset, .. } = inst.operation {
+      if (offset == from && f.operandsOf(ids[i])[0] == f.operandsOf(id)[0] && inst.kind.storeSize() >= own.kind.storeSize()) { return true }
+    }
+  }
+  return false
+}
+
+// Moves what `side` does to the end of `block`. When the turn doesn't go there its loads use the second place of `aside`, and
+// with `hasStores` its stores the first. Returns the last store.
+fn takeSide(f: &mut SsaFunction, block: usize, side: usize, condition: u64, isHeld: bool, aside: &[u64], hasStores: bool) -> Result<usize, AllocError> {
+  const a = f.allocator()
+  var ids = Vec<usize>.new(a)
+  var written = Chosen { .from = Vec<u64>.new(a), .to = Vec<u64>.new(a) }
+  var read = Chosen { .from = Vec<u64>.new(a), .to = Vec<u64>.new(a) }
+  var last = NONE
+  try ids.pushSlice(f.block(side).instructions.asSlice())
+  for (var i = 0usize; i < ids.len(); i++) {
+    const id = ids.asSlice()[i]
+    if (f.instructionRef(id).removed) { continue }
+    const isStore = Type.isVariant(&f.instructionRef(id).operation, .Store)
+    if (isStore) { last = id }
+    if (isStore && hasStores) { _ = try setAside(f, &mut written, block, id, condition, isHeld, aside[0]) }
+    else if (Type.isVariant(&f.instructionRef(id).operation, .Load) && !isReadAnyway(f, block, id)) {
+      _ = try setAside(f, &mut read, block, id, condition, isHeld, aside[1])
+    } else {
+      // What is exact when it runs need not be when it does not.
+      const same = f.instructionRef(id).operation
+      f.setOperation(id, same)
+    }
+    const end = f.block(block).instructions.len()
+    _ = try f.moveInstruction(id, block, end)
+  }
+  return .Ok(last)
+}
+
+// The address of a place that nobody looks at. Reading what the turn before has written there would make each wait for that, so
+// reads and writes have one each.
+fn unseen(f: &mut SsaFunction, block: usize, place: u64) -> Result<u64, AllocError> {
+  const slot = try f.declareSlot(ASIDE, 16)
+  const address = f.addressKind()
+  return put(f, block, Operation.SlotAddress { .slot = slot }, address, nothing(), place)
+}
+
+// Whether a turn can also do what `block` does when it need not.
+fn mayAsk(f: &SsaFunction, block: usize) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  if (ids.len > MOST_APART / 2) { return false }
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    if let Operation.Load { isVolatile, .. } = inst.operation {
+      if (isVolatile || !isSmall(inst.kind)) { return false }
+      continue
+    }
+    if (!inst.operation.isPure() || inst.resultCount() > 1 || f.mayTrap(ids[i]) || inst.kind.isVector() || isSlow(f, ids[i])) { return false }
+  }
+  return true
+}
+
+// A chain of tests that lead to the same two blocks, as `a && b` and `a || b` do. `tests` begins with the loop's header.
+struct Chain { tests: Vec<usize>, side: usize, latch: usize }
+
+fn chainAt(f: &SsaFunction, graph: &SsaGraph, header: usize) -> Result<Chain, AllocError> {
+  const a = f.allocator()
+  const no = Chain { .tests = Vec<usize>.new(a), .side = NONE, .latch = NONE }
+  const head = f.block(header)
+  if (!graph.reaches(header) || head.exit != BlockExit.Branch || head.parameters.isEmpty() || head.expected != 0) { return .Ok(no) }
+  const way = match wayOf(f, graph, header) { .Some(found) => found, _ => { return .Ok(no) }, }
+  const latch = way.latch
+  if (latch == header || f.block(latch).exit != BlockExit.Branch) { return .Ok(no) }
+  // The latch is entered from the only way that does something, and from the tests.
+  var side = NONE
+  const before = graph.predecessorsOf(latch)
+  for (var i = 0usize; i < before.len; i++) {
+    if (f.block(before[i]).exit != BlockExit.Jump) { continue }
+    if (side != NONE) { return .Ok(no) }
+    side = before[i]
+  }
+  if (side == NONE || side == header || !f.block(side).parameters.isEmpty() || storesOf(f, side) == 0) { return .Ok(no) }
+  var found = Chain { .tests = Vec<usize>.new(a), .side = side, .latch = latch }
+  var at = header
+  while (true) {
+    try found.tests.push(at)
+    const b = f.block(at)
+    if (b.exit != BlockExit.Branch || b.expected != 0 || found.tests.len() > MOST_TESTS) { return .Ok(no) }
+    const one = b.edges.asSlice()[0].block
+    const other = b.edges.asSlice()[1].block
+    const isOne = one == side || one == latch
+    const isOther = other == side || other == latch
+    if (one == other || (!isOne && !isOther)) { return .Ok(no) }
+    if (isOne && isOther) { break }
+    at = isOne ? other : one
+    if (at == header || graph.predecessorsOf(at).len != 1 || !f.block(at).parameters.isEmpty() || !mayAsk(f, at)) { return .Ok(no) }
+  }
+  if (before.len + graph.predecessorsOf(side).len != found.tests.len() + 2) { return .Ok(no) }
+  // All tests bring the same to the latch.
+  const wanted = f.block(latch).parameters.len()
+  var first = NONE
+  for (var t = 0usize; t < found.tests.len(); t++) {
+    const b = found.tests.asSlice()[t]
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < 2; e++) {
+      if (edges[e].block != latch) { continue }
+      if (first == NONE) { first = b }
+      const known = f.block(first).edges.asSlice()
+      const its = known[known[0].block == latch ? 0 : 1].arguments.asSlice()
+      for (var k = 0usize; k < wanted; k++) { if (edges[e].arguments.asSlice()[k] != its[k]) { return .Ok(no) } }
+    }
+  }
+  return .Ok(found)
+}
+
+fn hasLoad(f: &SsaFunction, block: usize) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) { if (Type.isVariant(&f.instructionRef(ids[i]).operation, .Load)) { return true } }
+  return false
+}
+
+// Asks all of `chain` at once, in the loop's header.
+fn joinTests(f: &mut SsaFunction, chain: &Chain, entry: usize) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const header = chain.tests.asSlice()[0]
+  const place = f.block(header).place
+  const flag = Kind.flag()
+  // Whether the tests so far say that the next one is asked, and all together that the way is gone.
+  var isAsked = none()
+  var goes = none()
+  var given = Vec<u64>.new(a)
+  var aside: [2]u64 = { none(), none() }
+  const count = chain.tests.len()
+  for (var t = 0usize; t < count; t++) {
+    const b = chain.tests.asSlice()[t]
+    if (t > 0) {
+      if (hasLoad(f, b) && aside[1] == none()) { aside[1] = try unseen(f, entry, place) }
+      _ = try takeSide(f, header, b, isAsked, true, aside[..], false)
+    }
+    const edges = f.block(b).edges.asSlice()
+    const toLatch = edges[0].block == chain.latch ? 0usize : edges[1].block == chain.latch ? 1usize : NONE
+    if (toLatch != NONE && given.isEmpty()) { try given.pushSlice(edges[toLatch].arguments.asSlice()) }
+    const isLast = t + 1 == count
+    const isForSide = edges[0].block == chain.side || edges[1].block == chain.side
+    // What is asked: whether the way is gone for the last test and one that leads there, else whether the next test is asked.
+    const isFirst = isForSide ? edges[0].block == chain.side : edges[0].block != chain.latch
+    var holdsHere = f.block(b).value
+    var later = none()
+    if (!isFirst) {
+      const yes = try f.flag(true)
+      const pair: [2]u64 = { holdsHere, yes }
+      holdsHere = try put(f, header, Operation.Binary { .operation = Binary.Xor }, flag, pair[..], place)
+    }
+    if (!isLast && isForSide && hasLoad(f, chain.tests.asSlice()[t + 1])) {
+      // What the next one reads may not be there when the way is gone. Otherwise asking on changes nothing.
+      const yes = try f.flag(true)
+      const pair: [2]u64 = { holdsHere, yes }
+      const on = try put(f, header, Operation.Binary { .operation = Binary.Xor }, flag, pair[..], place)
+      const both: [2]u64 = { isAsked, on }
+      later = isAsked == none() ? on : try put(f, header, Operation.Binary { .operation = Binary.And }, flag, both[..], place)
+    }
+    if (isLast || isForSide) {
+      if (isAsked != none()) {
+        const pair: [2]u64 = { isAsked, holdsHere }
+        holdsHere = try put(f, header, Operation.Binary { .operation = Binary.And }, flag, pair[..], place)
+      }
+      if (goes != none()) {
+        const pair: [2]u64 = { goes, holdsHere }
+        goes = try put(f, header, Operation.Binary { .operation = Binary.Or }, flag, pair[..], place)
+      } else { goes = holdsHere }
+      if (later != none()) { isAsked = later }
+    } else if (isAsked == none()) { isAsked = holdsHere } else {
+      const pair: [2]u64 = { isAsked, holdsHere }
+      isAsked = try put(f, header, Operation.Binary { .operation = Binary.And }, flag, pair[..], place)
+    }
+  }
+  _ = try f.setBranch(header, goes, chain.side, nothing(), chain.latch, given.asSlice())
+  f.sweep()
+  return .Ok(true)
+}
+
+// Makes one block of `turn`, which stores on each turn. Returns that store.
+fn straighten(f: &mut SsaFunction, turn: &Turn) -> Result<usize, AllocError> {
+  const a = f.allocator()
+  const header = turn.header
+  const condition = f.block(header).value
+  const other = turn.second == NONE ? NONE : storeOf(f, turn.second)
+  const place = f.block(turn.first).startPlace
+  const count = f.block(turn.latch).parameters.len()
+  var ours = Vec<u64>.new(a)
+  var theirs = Vec<u64>.new(a)
+  for (var k = 0usize; k < count; k++) {
+    try ours.push(broughtBy(f, turn, turn.first, k))
+    try theirs.push(broughtBy(f, turn, turn.second, k))
+  }
+  const both: [2]u64 = { try unseen(f, turn.entry, place), try unseen(f, turn.entry, place) }
+  const store = try takeSide(f, header, turn.first, condition, turn.isHeld, both[..], other == NONE)
+  if (other != NONE) {
+    _ = try takeSide(f, header, turn.second, condition, !turn.isHeld, both[..], false)
+    const one = try wholeAddress(f, header, store, place)
+    const two = try wholeAddress(f, header, other, place)
+    const at = try chosen(f, header, condition, one, two, place)
+    const first = f.operandsOf(store)[0]
+    const second = f.operandsOf(other)[0]
+    const value = try chosen(f, header, condition, first, second, place)
+    const size = f.kindOf(value).storeSize()
+    f.setOperation(store, Operation.Store { .offset = 0, .alignment = size > 1 ? 1 : size, .isVolatile = false })
+    f.setOperand(store, 0, value)
+    f.setOperand(store, 1, at)
+    f.remove(other)
+    const end = f.block(header).instructions.len()
+    _ = try f.moveInstruction(store, header, end)
+  }
+  // What the ways brought.
+  var number = none()
+  var now = Vec<u64>.new(a)
+  for (var k = 0usize; k < count; k++) {
+    const mine = ours.asSlice()[k]
+    const its = theirs.asSlice()[k]
+    const kind = f.kindOf(mine)
+    // One more or less is what the condition is as a number.
+    const yes = turn.isHeld ? mine : its
+    const no = turn.isHeld ? its : mine
+    const more = stepBetween(f, no, yes) - stepBetween(f, yes, no)
+    if (kind.isInteger() && (more == 1 || more == -1)) {
+      if (number == none()) {
+        const flag: [1]u64 = { condition }
+        number = try put(f, header, Operation.Cast { .operation = Cast.ZExt }, kind, flag[..], place)
+      }
+      if (f.kindOf(number).equals(kind)) {
+        const pair: [2]u64 = { no, number }
+        try now.push(try put(f, header, Operation.Binary { .operation = more == 1 ? Binary.Add : Binary.Sub }, kind, pair[..], place))
+        continue
+      }
+    }
+    try now.push(try chosen(f, header, condition, yes, no, place))
+  }
+  // One way leads through all blocks, so that each can be joined to the one before.
+  _ = try f.setJump(header, turn.first, nothing())
+  if (turn.second != NONE) {
+    _ = try f.setJump(turn.first, turn.second, nothing())
+    _ = try f.setJump(turn.second, turn.latch, now.asSlice())
+  } else { _ = try f.setJump(turn.first, turn.latch, now.asSlice()) }
+  _ = try f.mergeBlock(header, turn.first)
+  if (turn.second != NONE) { _ = try f.mergeBlock(header, turn.second) }
+  var into = Vec<u64>.new(a)
+  try into.pushRepeated(none(), f.valueCount())
+  var dropped = Vec<bool>.new(a)
+  for (var k = 0usize; k < count; k++) {
+    into.asMutSlice()[@cast<usize>(f.block(turn.latch).parameters.asSlice()[k])] = now.asSlice()[k]
+    try dropped.push(true)
+  }
+  f.substitute(&mut into)
+  const from: [1]usize = { header }
+  f.dropParameters(turn.latch, dropped.asSlice(), from[..])
+  _ = try f.mergeBlock(header, turn.latch)
+  f.sweep()
+  return .Ok(store)
+}
+
+// How a vector of elements is asked about. `steps` has how much each of the loop's parameters grows in a turn, and a kept one
+// in a turn that keeps its element. `more` turns run one by one where only some of `lanes` elements are kept.
+struct Rows {
+  bits: usize, lanes: usize, more: usize, steps: Vec<i64>, isKept: Vec<bool>, counter: usize, bound: u64, predicate: Predicate,
+  reads: Vec<usize>, hasWhole: bool,
+}
+
+fn isInside(f: &SsaFunction, turn: &Turn, value: u64) -> bool {
+  if (f.isConstant(value)) { return false }
+  const held = f.valueRef(value)
+  const block = match held.definition {
+    Definition.InstResult => f.instructionRef(f.producerOf(value)).block,
+    Definition.Parameter => @cast<usize>(held.owner),
+    _ => NONE,
+  }
+  return block != NONE && (block == turn.header || block == turn.first || block == turn.latch)
+}
+
+// Whether `value` is the same in each turn, and may be calculated before the loop.
+fn isFixed(f: &SsaFunction, turn: &Turn, value: u64, depth: usize) -> bool {
+  if (!isInside(f, turn, value)) { return true }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0) { return false }
+  if (!f.instructionRef(id).operation.isPure() || f.mayTrap(id)) { return false }
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) { if (!isFixed(f, turn, ops[i], depth - 1)) { return false } }
+  return true
+}
+
+// How far apart `value` is from one turn to the next, when elements are kept in each, or in none.
+struct Stride { isKnown: bool, by: i64 }
+
+fn strideOf(f: &SsaFunction, turn: &Turn, rows: &Rows, value: u64, areKept: bool, depth: usize) -> Stride {
+  const unknown = Stride { .isKnown = false, .by = 0 }
+  const own = f.block(turn.header).parameters.asSlice()
+  for (var p = 0usize; p < own.len; p++) {
+    if (own[p] != value) { continue }
+    if (rows.isKept.asSlice()[p] && !areKept) { return unknown }
+    return Stride { .isKnown = true, .by = rows.steps.asSlice()[p] }
+  }
+  if (isFixed(f, turn, value, DEEPEST)) { return Stride { .isKnown = true, .by = 0 } }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0) { return unknown }
+  const inst = f.instructionRef(id)
+  const ops = f.operandsOf(id)
+  // Narrower sums may start over.
+  if (!inst.kind.isAddress() && !inst.kind.equals(Kind.integer(64))) { return unknown }
+  match inst.operation {
+    Operation.Offset { .. } => { return strideOf(f, turn, rows, ops[0], areKept, depth - 1) },
+    Operation.Index { extent } => {
+      if (extent != 0 || f.kindOf(ops[1]).bits != 64) { return unknown }
+      const base = strideOf(f, turn, rows, ops[0], areKept, depth - 1)
+      const index = strideOf(f, turn, rows, ops[1], areKept, depth - 1)
+      return Stride { .isKnown = base.isKnown && index.isKnown, .by = base.by + index.by }
+    },
+    Operation.Binary { operation } => {
+      const one = strideOf(f, turn, rows, ops[0], areKept, depth - 1)
+      if (!one.isKnown) { return unknown }
+      if (operation == Binary.Add || operation == Binary.Sub) {
+        const other = strideOf(f, turn, rows, ops[1], areKept, depth - 1)
+        return Stride { .isKnown = other.isKnown, .by = operation == Binary.Add ? one.by + other.by : one.by - other.by }
+      }
+      if (!f.isBits(ops[1])) { return unknown }
+      const by = f.constantOf(ops[1]).low
+      if (operation == Binary.Shl && by < 12) { return Stride { .isKnown = true, .by = one.by << by } }
+      if (operation == Binary.Mul && by < 4096) { return Stride { .isKnown = true, .by = one.by * @cast<i64>(by) } }
+      return unknown
+    },
+    _ => { return unknown },
+  }
+}
+
+// Whether the load `id` reads the next element in each turn.
+fn isRow(f: &SsaFunction, turn: &Turn, rows: &Rows, id: usize) -> bool {
+  const inst = f.instructionRef(id)
+  if (!Type.isVariant(&inst.operation, .Load) || inst.block != turn.header || inst.kind.isVector() || inst.kind.bits != rows.bits) { return false }
+  const stride = strideOf(f, turn, rows, f.operandsOf(id)[0], false, DEEPEST)
+  return stride.isKnown && stride.by == @cast<i64>(rows.bits / 8)
+}
+
+// The load that `value` is asked about first, whose size says how many elements a vector has.
+fn firstRead(f: &SsaFunction, turn: &Turn, value: u64, depth: usize) -> usize {
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0 || f.instructionRef(id).block != turn.header) { return NONE }
+  if (Type.isVariant(&f.instructionRef(id).operation, .Load)) { return id }
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) {
+    const found = firstRead(f, turn, ops[i], depth - 1)
+    if (found != NONE) { return found }
+  }
+  return NONE
+}
+
+fn noteRead(rows: &mut Rows, id: usize) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < rows.reads.len(); i++) { if (rows.reads.asSlice()[i] == id) { return .Ok(true) } }
+  if (rows.reads.len() == MOST_READS) { return .Ok(false) }
+  try rows.reads.push(id)
+  return .Ok(true)
+}
+
+// Whether `value` is one more in each turn, in 32 bits.
+fn isCount(f: &SsaFunction, turn: &Turn, rows: &Rows, value: u64) -> bool {
+  if (!f.kindOf(value).equals(Kind.integer(32))) { return false }
+  var from = value
+  const id = f.producerOf(value)
+  if (id != NONE) {
+    if let Operation.Cast { operation } = f.instructionRef(id).operation { if (operation == Cast.Trunc) { from = f.operandsOf(id)[0] } }
+  }
+  const own = f.block(turn.header).parameters.asSlice()
+  for (var p = 0usize; p < own.len; p++) { if (own[p] == from) { return !rows.isKept.asSlice()[p] && rows.steps.asSlice()[p] == 1 } }
+  return false
+}
+
+// Whether lanes can have the number `value`. Notes what is read for it.
+fn takeNumber(f: &SsaFunction, turn: &Turn, rows: &mut Rows, value: u64, depth: usize) -> Result<bool, AllocError> {
+  const kind = f.kindOf(value)
+  if (kind.isVector() || kind.isAddress() || kind.bits != rows.bits) { return .Ok(false) }
+  if (isFixed(f, turn, value, DEEPEST)) { return .Ok(true) }
+  if (rows.bits == 32 && isCount(f, turn, rows, value)) { return .Ok(true) }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0) { return .Ok(false) }
+  if (isRow(f, turn, rows, id)) { return noteRead(rows, id) }
+  if (!isInside(f, turn, value)) { return .Ok(false) }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    const isSum = operation == Binary.Add || operation == Binary.Sub
+    if (kind.isFloat() ? !isSum && operation != Binary.Mul : !isSum && operation != Binary.And && operation != Binary.Or && operation != Binary.Xor) { return .Ok(false) }
+    return .Ok(try takeNumber(f, turn, rows, ops[0], depth - 1) && try takeNumber(f, turn, rows, ops[1], depth - 1))
+  }
+  return .Ok(false)
+}
+
+// A comparison as lanes do it: of numbers that have been widened for it, the narrow ones.
+struct Question { isKnown: bool, left: u64, right: u64, predicate: Predicate }
+
+// The narrow number that `value` is made of, which has a constant as such in `low`.
+struct Narrow { isKnown: bool, value: u64, isBits: bool, low: u64 }
+
+fn narrowOf(f: &SsaFunction, value: u64, bits: usize, cast: Cast) -> Narrow {
+  const unknown = Narrow { .isKnown = false, .value = value, .isBits = false, .low = 0 }
+  if (f.isBits(value)) {
+    const low = f.constantOf(value).low
+    const own = masked(low, @cast<u64>(bits))
+    const again = cast == Cast.ZExt ? own : masked(@cast<u64>(ssa_folding.signExtended(own, bits)), @cast<u64>(f.kindOf(value).bits))
+    return Narrow { .isKnown = again == low, .value = value, .isBits = true, .low = own }
+  }
+  const id = f.producerOf(value)
+  if (id == NONE) { return unknown }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)[0]
+    return Narrow { .isKnown = operation == cast && f.kindOf(from).equals(Kind.integer(bits)), .value = from, .isBits = false, .low = 0 }
+  }
+  return unknown
+}
+
+fn withoutSign(predicate: Predicate) -> Predicate {
+  return match predicate {
+    Predicate.Slt => Predicate.Ult,
+    Predicate.Sle => Predicate.Ule,
+    Predicate.Sgt => Predicate.Ugt,
+    Predicate.Sge => Predicate.Uge,
+    _ => predicate,
+  }
+}
+
+fn isUnsigned(predicate: Predicate) -> bool {
+  return predicate == Predicate.Ult || predicate == Predicate.Ule || predicate == Predicate.Ugt || predicate == Predicate.Uge
+}
+
+// Constants stay as wide as they were, and `numberIn` takes what fits.
+fn questionOf(f: &SsaFunction, id: usize, bits: usize) -> Question {
+  const ops = f.operandsOf(id)
+  const unknown = Question { .isKnown = false, .left = ops[0], .right = ops[1], .predicate = Predicate.Eq }
+  if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+    const kind = f.kindOf(ops[0])
+    if (kind.isVector() || kind.isAddress()) { return unknown }
+    if (kind.bits == bits) { return Question { .isKnown = true, .left = ops[0], .right = ops[1], .predicate = predicate } }
+    if (kind.isFloat() || kind.bits < bits || kind.bits > 64) { return unknown }
+    const casts: [2]Cast = { Cast.ZExt, Cast.SExt }
+    for (var c = 0usize; c < 2; c++) {
+      if (c == 1 && isUnsigned(predicate)) { continue }
+      const left = narrowOf(f, ops[0], bits, casts[c])
+      const right = narrowOf(f, ops[1], bits, casts[c])
+      if (left.isKnown && right.isKnown && !(left.isBits && right.isBits)) {
+        return Question { .isKnown = true, .left = left.value, .right = right.value, .predicate = c == 0 ? withoutSign(predicate) : predicate }
+      }
+    }
+  }
+  return unknown
+}
+
+// Whether masks can have the flag `value`.
+fn takeFlag(f: &SsaFunction, turn: &Turn, rows: &mut Rows, value: u64, depth: usize) -> Result<bool, AllocError> {
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0 || f.instructionRef(id).block != turn.header) { return .Ok(false) }
+  const ops = f.operandsOf(id)
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    if (!f.kindOf(value).equals(Kind.flag())) { return .Ok(false) }
+    if (operation == Binary.Xor && f.isBits(ops[1])) { return takeFlag(f, turn, rows, ops[0], depth - 1) }
+    if (operation != Binary.And && operation != Binary.Or && operation != Binary.Xor) { return .Ok(false) }
+    return .Ok(try takeFlag(f, turn, rows, ops[0], depth - 1) && try takeFlag(f, turn, rows, ops[1], depth - 1))
+  }
+  const asked = questionOf(f, id, rows.bits)
+  if (!asked.isKnown) { return .Ok(false) }
+  if (f.kindOf(ops[0]).isFloat()) {
+    match asked.predicate {
+      Predicate.Oeq | Predicate.Une | Predicate.Ogt | Predicate.Oge | Predicate.Olt | Predicate.Ole => {},
+      Predicate.Ugtf | Predicate.Ugef | Predicate.Ultf | Predicate.Ulef => {},
+      _ => { return .Ok(false) },
+    }
+  }
+  const isLeft = f.isBits(asked.left) || try takeNumber(f, turn, rows, asked.left, depth - 1)
+  return .Ok(isLeft && (f.isBits(asked.right) || try takeNumber(f, turn, rows, asked.right, depth - 1)))
+}
+
+// How the turn can ask about many elements at once. No lanes if it can't.
+fn rowsOf(f: &SsaFunction, graph: &SsaGraph, turn: &Turn) -> Result<Rows, AllocError> {
+  const a = f.allocator()
+  var rows: Rows = {
+    .bits = 0, .lanes = 0, .more = 0, .steps = Vec<i64>.new(a), .isKept = Vec<bool>.new(a), .counter = NONE, .bound = none(), .predicate = Predicate.Eq,
+    .reads = Vec<usize>.new(a), .hasWhole = false,
+  }
+  if (turn.second != NONE) { return .Ok(rows) }
+  const own = f.block(turn.header).parameters.asSlice()
+  const latch = f.block(turn.latch)
+  const isFirst = latch.edges.asSlice()[0].block == turn.header
+  const back = latch.edges.asSlice()[isFirst ? 0 : 1].arguments.asSlice()
+  const out = latch.edges.asSlice()[isFirst ? 1 : 0].arguments.asSlice()
+  const merged = latch.parameters.asSlice()
+  for (var p = 0usize; p < own.len; p++) {
+    var step = stepBetween(f, own[p], back[p])
+    var isKept = false
+    if (step == 0 && back[p] != own[p]) {
+      for (var k = 0usize; k < merged.len; k++) {
+        if (merged[k] != back[p] || broughtBy(f, turn, NONE, k) != own[p]) { continue }
+        step = stepBetween(f, own[p], broughtBy(f, turn, turn.first, k))
+        isKept = true
+      }
+      if (step == 0) { return .Ok(rows) }
+    }
+    try rows.steps.push(step)
+    try rows.isKept.push(isKept)
+  }
+  // The test for another turn.
+  const test = f.producerOf(latch.value)
+  if (test == NONE) { return .Ok(rows) }
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+    const ops = f.operandsOf(test)
+    for (var p = 0usize; p < own.len; p++) {
+      if (rows.steps.asSlice()[p] <= 0 || rows.isKept.asSlice()[p] || (ops[0] != back[p] && ops[1] != back[p])) { continue }
+      rows.counter = p
+      rows.bound = ops[0] == back[p] ? ops[1] : ops[0]
+      rows.predicate = ops[0] == back[p] ? predicate : ssa_folding.swapped(predicate)
+      if (!isFirst) { rows.predicate = ssa_folding.inverse(rows.predicate) }
+    }
+  }
+  if (rows.counter == NONE || !isFixed(f, turn, rows.bound, DEEPEST) || f.kindOf(rows.bound).bits < 32 || f.kindOf(rows.bound).bits > 64) { return .Ok(rows) }
+  match rows.predicate {
+    Predicate.Slt | Predicate.Sle | Predicate.Ult | Predicate.Ule | Predicate.Ne => {},
+    _ => { return .Ok(rows) },
+  }
+  // What is used behind the loop has to be what the turns hand on.
+  for (var i = 0usize; i < out.len; i++) {
+    var isHandedOn = isFixed(f, turn, out[i], DEEPEST)
+    for (var p = 0usize; p < back.len; p++) { if (back[p] == out[i]) { isHandedOn = true } }
+    if (!isHandedOn) { return .Ok(rows) }
+  }
+  var inside = Vec<bool>.new(a)
+  try inside.pushRepeated(false, f.blockCount())
+  inside.asMutSlice()[turn.header] = true
+  inside.asMutSlice()[turn.first] = true
+  inside.asMutSlice()[turn.latch] = true
+  const uses = try ssa_appends.usesOutside(f, graph, inside.asSlice())
+  if (!uses.isEmpty()) { return .Ok(rows) }
+  const condition = f.block(turn.header).value
+  const read = firstRead(f, turn, condition, DEEPEST)
+  if (read == NONE) { return .Ok(rows) }
+  const bits = f.instructionRef(read).kind.bits
+  if (bits != 8 && bits != 16 && bits != 32) { return .Ok(rows) }
+  rows.bits = bits
+  if (!(try takeFlag(f, turn, &mut rows, condition, DEEPEST))) { return .Ok(rows) }
+  const store = storeOf(f, turn.first)
+  rows.lanes = 128 / bits
+  // Where some of few are kept, some of the next ones are as well.
+  rows.more = rows.lanes < 8 ? 8 : rows.lanes
+  if (store == NONE) { return .Ok(rows) }
+  const stride = strideOf(f, turn, &rows, f.operandsOf(store)[1], true, DEEPEST)
+  const kept = f.operandsOf(store)[0]
+  rows.hasWhole = stride.isKnown && stride.by == @cast<i64>(bits / 8) && try takeNumber(f, turn, &mut rows, kept, DEEPEST)
+  return .Ok(rows)
+}
+
+// `value` as it is in `block`, where `map` has the loop's parameters: made again from what the turn at `header` makes it of.
+fn remade(f: &mut SsaFunction, map: &mut Vec<u64>, header: usize, block: usize, value: u64) -> Result<u64, AllocError> {
+  const at = @cast<usize>(value)
+  if (f.isConstant(value)) { return .Ok(value) }
+  if (at < map.len() && map.asSlice()[at] != none()) { return .Ok(map.asSlice()[at]) }
+  const id = f.producerOf(value)
+  if (id == NONE || f.instructionRef(id).block != header) { return .Ok(value) }
+  const inst = f.instruction(id)
+  var ops = Vec<u64>.new(f.allocator())
+  try ops.pushSlice(f.operandsOf(id))
+  for (var i = 0usize; i < ops.len(); i++) {
+    const own = ops.asSlice()[i]
+    const made = try remade(f, map, header, block, own)
+    ops.asMutSlice()[i] = made
+  }
+  const made = try put(f, block, inst.operation, inst.kind, ops.asSlice(), inst.place)
+  map.asMutSlice()[at] = made
+  return .Ok(made)
+}
+
+// The blocks that lanes are made in, and what has been made there: `fixed` before the loop, `now` in each round.
+struct Made { header: usize, before: usize, block: usize, fixed: Vec<u64>, now: Vec<u64>, lanes: Vec<u64>, place: u64 }
+
+fn laneKind(bits: usize) -> Kind { return Kind.vector(Kind.integer(bits), 128 / bits) }
+
+fn arch(f: &mut SsaFunction, m: &Made, operation: ArchOperation, left: u64, right: u64, kind: Kind) -> Result<u64, AllocError> {
+  const pair: [2]u64 = { left, right }
+  return put(f, m.block, Operation.ArchIntrinsic { .operation = operation, .immediate = 0 }, kind, pair[..], m.place)
+}
+
+fn every(f: &mut SsaFunction, m: &Made, bits: usize, low: u64) -> Result<u64, AllocError> {
+  const number = try f.integer(bits, masked(low, @cast<u64>(bits)))
+  const one: [1]u64 = { number }
+  return put(f, m.before, Operation.Splat { .count = 128 / bits }, laneKind(bits), one[..], m.place)
+}
+
+fn joined(f: &mut SsaFunction, m: &Made, operation: Binary, left: u64, right: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(left)
+  const pair: [2]u64 = { left, right }
+  return put(f, m.block, Operation.Binary { .operation = operation }, kind, pair[..], m.place)
+}
+
+// A vector of the next elements that the load `id` reads.
+fn rowFor(f: &mut SsaFunction, m: &mut Made, id: usize) -> Result<u64, AllocError> {
+  const inst = f.instruction(id)
+  const at = @cast<usize>(inst.result)
+  if (m.lanes.asSlice()[at] != none()) { return .Ok(m.lanes.asSlice()[at]) }
+  const own = f.operandsOf(id)[0]
+  const address = try remade(f, &mut m.now, m.header, m.block, own)
+  var from = 0u64
+  if let Operation.Load { offset, .. } = inst.operation { from = offset }
+  const one: [1]u64 = { address }
+  const kind = Kind.vector(inst.kind, 128 / inst.kind.bits)
+  const made = try put(f, m.block, Operation.Load { .offset = from, .alignment = 1, .isVolatile = false }, kind, one[..], inst.place)
+  m.lanes.asMutSlice()[at] = made
+  return .Ok(made)
+}
+
+// Whether `value` is made from the loop's parameters or what it reads.
+fn isOfTurn(f: &SsaFunction, m: &Made, value: u64, depth: usize) -> bool {
+  if (f.isConstant(value)) { return false }
+  const id = f.producerOf(value)
+  if (id == NONE) { return m.now.asSlice()[@cast<usize>(value)] != none() }
+  if (f.instructionRef(id).block != m.header) { return false }
+  if (Type.isVariant(&f.instructionRef(id).operation, .Load) || depth == 0) { return true }
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) { if (isOfTurn(f, m, ops[i], depth - 1)) { return true } }
+  return false
+}
+
+fn numberIn(f: &mut SsaFunction, m: &mut Made, value: u64, bits: usize) -> Result<u64, AllocError> {
+  const kind = f.kindOf(value)
+  if (f.isBits(value) && kind.isInteger()) {
+    const low = f.constantOf(value).low
+    return every(f, m, bits, low)
+  }
+  const id = f.producerOf(value)
+  if (!isOfTurn(f, m, value, DEEPEST)) {
+    const same = try remade(f, &mut m.fixed, m.header, m.before, value)
+    const one: [1]u64 = { same }
+    return put(f, m.before, Operation.Splat { .count = 128 / bits }, Kind.vector(kind, 128 / bits), one[..], m.place)
+  }
+  if (id != NONE && Type.isVariant(&f.instructionRef(id).operation, .Load)) { return rowFor(f, m, id) }
+  if (id == NONE || !Type.isVariant(&f.instructionRef(id).operation, .Binary)) {
+    // The counter, and as much more as the lane says. No constant has different lanes, but it is made of halves that have.
+    const now = try remade(f, &mut m.now, m.header, m.block, value)
+    const one: [1]u64 = { now }
+    const all = try put(f, m.block, Operation.Splat { .count = 4 }, laneKind(32), one[..], m.place)
+    const halves = laneKind(64)
+    const low = try f.integer(64, 0x100000000)
+    const high = try f.integer(64, 0x300000002)
+    const half: [1]u64 = { low }
+    const both = try put(f, m.before, Operation.Splat { .count = 2 }, halves, half[..], m.place)
+    const upper = try f.integer(32, 1)
+    const parts: [3]u64 = { both, high, upper }
+    const row = try put(f, m.before, Operation.Insert, halves, parts[..], m.place)
+    const whole: [1]u64 = { row }
+    const ramp = try put(f, m.before, Operation.Cast { .operation = Cast.Bitcast }, laneKind(32), whole[..], m.place)
+    return joined(f, m, Binary.Add, all, ramp)
+  }
+  const first = f.operandsOf(id)[0]
+  const second = f.operandsOf(id)[1]
+  const operation = f.instructionRef(id).operation
+  const left = try numberIn(f, m, first, bits)
+  const right = try numberIn(f, m, second, bits)
+  const pair: [2]u64 = { left, right }
+  return put(f, m.block, operation, Kind.vector(kind, 128 / bits), pair[..], m.place)
+}
+
+// All ones where a flag is set, or where it is not.
+struct Mask { value: u64, isOpposite: bool }
+
+// Where one unsigned byte is at least as large as another, for which the larger of both tells.
+fn reaches(f: &mut SsaFunction, m: &Made, left: u64, right: u64) -> Result<u64, AllocError> {
+  const pair: [2]u64 = { left, right }
+  const larger = try put(f, m.block, Operation.Extreme { .which = Extreme.UnsignedMaximum }, laneKind(8), pair[..], m.place)
+  return arch(f, m, ArchOperation.EqualMask, larger, left, laneKind(8))
+}
+
+fn greater(f: &mut SsaFunction, m: &Made, left: u64, right: u64, bits: usize, isSigned: bool) -> Result<u64, AllocError> {
+  if (isSigned) { return arch(f, m, ArchOperation.GreaterMask, left, right, laneKind(bits)) }
+  const top = try every(f, m, bits, 1u64 << (bits - 1))
+  const one = try joined(f, m, Binary.Xor, left, top)
+  const other = try joined(f, m, Binary.Xor, right, top)
+  return arch(f, m, ArchOperation.GreaterMask, one, other, laneKind(bits))
+}
+
+fn maskFor(f: &mut SsaFunction, m: &mut Made, id: usize, bits: usize) -> Result<Mask, AllocError> {
+  const asked = questionOf(f, id, bits)
+  const a = try numberIn(f, m, asked.left, bits)
+  const b = try numberIn(f, m, asked.right, bits)
+  const kind = laneKind(bits)
+  if (bits == 8) {
+    match asked.predicate {
+      Predicate.Uge => { return .Ok(Mask { .value = try reaches(f, m, a, b), .isOpposite = false }) },
+      Predicate.Ule => { return .Ok(Mask { .value = try reaches(f, m, b, a), .isOpposite = false }) },
+      Predicate.Ugt => { return .Ok(Mask { .value = try reaches(f, m, b, a), .isOpposite = true }) },
+      Predicate.Ult => { return .Ok(Mask { .value = try reaches(f, m, a, b), .isOpposite = true }) },
+      _ => {},
+    }
+  }
+  const isOpposite = match asked.predicate {
+    Predicate.Ne | Predicate.Une | Predicate.Sle | Predicate.Ule | Predicate.Sge | Predicate.Uge => true,
+    Predicate.Ultf | Predicate.Ulef | Predicate.Ugtf | Predicate.Ugef => true,
+    _ => false,
+  }
+  const value = match asked.predicate {
+    Predicate.Eq | Predicate.Oeq | Predicate.Ne | Predicate.Une => try arch(f, m, ArchOperation.EqualMask, a, b, kind),
+    Predicate.Sgt | Predicate.Sle => try greater(f, m, a, b, bits, true),
+    Predicate.Slt | Predicate.Sge => try greater(f, m, b, a, bits, true),
+    Predicate.Ugt | Predicate.Ule => try greater(f, m, a, b, bits, false),
+    Predicate.Ult | Predicate.Uge => try greater(f, m, b, a, bits, false),
+    Predicate.Ogt | Predicate.Ulef => try arch(f, m, ArchOperation.GreaterMask, a, b, kind),
+    Predicate.Olt | Predicate.Ugef => try arch(f, m, ArchOperation.GreaterMask, b, a, kind),
+    Predicate.Oge | Predicate.Ultf => try arch(f, m, ArchOperation.GreaterEqualMask, a, b, kind),
+    _ => try arch(f, m, ArchOperation.GreaterEqualMask, b, a, kind),
+  }
+  return .Ok(Mask { .value = value, .isOpposite = isOpposite })
+}
+
+fn flagIn(f: &mut SsaFunction, m: &mut Made, value: u64, bits: usize) -> Result<Mask, AllocError> {
+  const id = f.producerOf(value)
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const first = f.operandsOf(id)[0]
+    const second = f.operandsOf(id)[1]
+    const one = try flagIn(f, m, first, bits)
+    if (operation == Binary.Xor && f.isBits(second)) { return .Ok(Mask { .value = one.value, .isOpposite = one.isOpposite != ((f.constantOf(second).low & 1) != 0) }) }
+    const other = try flagIn(f, m, second, bits)
+    if (operation == Binary.Xor) {
+      const made = try joined(f, m, Binary.Xor, one.value, other.value)
+      return .Ok(Mask { .value = made, .isOpposite = one.isOpposite != other.isOpposite })
+    }
+    // Both opposites together are the opposite of the other operation.
+    if (one.isOpposite && other.isOpposite) {
+      const made = try joined(f, m, operation == Binary.And ? Binary.Or : Binary.And, one.value, other.value)
+      return .Ok(Mask { .value = made, .isOpposite = true })
+    }
+    var left = one.value
+    var right = other.value
+    if (one.isOpposite || other.isOpposite) {
+      const ones = try every(f, m, bits, ~0u64)
+      if (one.isOpposite) { left = try joined(f, m, Binary.Xor, left, ones) } else { right = try joined(f, m, Binary.Xor, right, ones) }
+    }
+    const made = try joined(f, m, operation, left, right)
+    return .Ok(Mask { .value = made, .isOpposite = false })
+  }
+  return maskFor(f, m, id, bits)
+}
+
+fn asWord(f: &mut SsaFunction, block: usize, value: u64, place: u64) -> Result<u64, AllocError> {
+  if (!f.kindOf(value).isAddress()) { return .Ok(value) }
+  const one: [1]u64 = { value }
+  const kind = Kind.integer(f.addressBits)
+  return put(f, block, Operation.Cast { .operation = Cast.PtrToInt }, kind, one[..], place)
+}
+
+fn compared(f: &mut SsaFunction, block: usize, predicate: Predicate, left: u64, right: u64, place: u64) -> Result<u64, AllocError> {
+  const pair: [2]u64 = { left, right }
+  return put(f, block, Operation.Compare { .predicate = predicate }, Kind.flag(), pair[..], place)
+}
+
+// Whether there are enough turns left for a round, when the counter is `now`. `limit` is as `limitOf` says.
+fn hasRoom(f: &mut SsaFunction, block: usize, rows: &Rows, now: u64, limit: u64, place: u64) -> Result<u64, AllocError> {
+  const own = try asWord(f, block, now, place)
+  if (rows.predicate != Predicate.Ne) { return compared(f, block, rows.predicate, own, limit, place) }
+  const kind = f.kindOf(own)
+  const pair: [2]u64 = { limit, own }
+  const left = try put(f, block, Operation.Binary { .operation = Binary.Sub }, kind, pair[..], place)
+  const all = try f.integer(kind.bits, @cast<u64>(rows.more) * @cast<u64>(rows.steps.asSlice()[rows.counter]))
+  return compared(f, block, Predicate.Uge, left, all, place)
+}
+
+// What the counter is compared with for a whole round: the bound less all steps but one, or just the bound if the loop ends
+// where the counter is equal to it.
+fn limitOf(f: &mut SsaFunction, block: usize, rows: &Rows, bound: u64, place: u64) -> Result<u64, AllocError> {
+  if (rows.predicate == Predicate.Ne) { return .Ok(bound) }
+  const kind = f.kindOf(bound)
+  const by = try f.integer(kind.bits, @cast<u64>(rows.more - 1) * @cast<u64>(rows.steps.asSlice()[rows.counter]))
+  const pair: [2]u64 = { bound, by }
+  return put(f, block, Operation.Binary { .operation = Binary.Sub }, kind, pair[..], place)
+}
+
+// `value` and `by` more.
+fn movedBy(f: &mut SsaFunction, block: usize, value: u64, by: u64, place: u64) -> Result<u64, AllocError> {
+  if (by == 0) { return .Ok(value) }
+  const kind = f.kindOf(value)
+  if (kind.isAddress()) {
+    const one: [1]u64 = { value }
+    return put(f, block, Operation.Offset { .offset = by }, kind, one[..], place)
+  }
+  const amount = try f.integer(kind.bits, masked(by, @cast<u64>(kind.bits)))
+  const pair: [2]u64 = { value, amount }
+  return put(f, block, Operation.Binary { .operation = Binary.Add }, kind, pair[..], place)
+}
+
+// Goes through the loop at `header`, one block that stores with `store` on each turn, a vector of elements at a time while there
+// are enough. `condition` tells whether an element is kept, if `isHeld`.
+fn addRows(f: &mut SsaFunction, graph: &SsaGraph, rows: &Rows, store: usize, condition: u64, isHeld: bool) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const header = f.instructionRef(store).block
+  const place = f.instructionRef(store).place
+  const way = match wayOf(f, graph, header) { .Some(found) => found, _ => { return .Ok(false) }, }
+  const count = f.block(header).parameters.len()
+  const outEdge = 1 - way.latchEdge
+  const behind = f.block(header).edges.asSlice()[outEdge].block
+  var own = Vec<u64>.new(a)
+  var back = Vec<u64>.new(a)
+  var out = Vec<u64>.new(a)
+  var starts = Vec<u64>.new(a)
+  try own.pushSlice(f.block(header).parameters.asSlice())
+  try back.pushSlice(f.block(header).edges.asSlice()[way.latchEdge].arguments.asSlice())
+  try out.pushSlice(f.block(header).edges.asSlice()[outEdge].arguments.asSlice())
+  try starts.pushSlice(f.block(way.entry).edges.asSlice()[way.entryEdge].arguments.asSlice())
+  var ids = Vec<usize>.new(a)
+  try ids.pushSlice(f.block(header).instructions.asSlice())
+  const test = f.producerOf(f.block(header).value)
+  // Where a round begins with its parameters, all elements are kept, some are, and where it ends.
+  const before = try f.addJumpBlock(header, nothing(), place)
+  const round = try f.addJumpBlock(header, nothing(), place)
+  const asks = try f.addJumpBlock(header, nothing(), place)
+  const some = try f.addJumpBlock(header, nothing(), place)
+  const end = try f.addJumpBlock(header, nothing(), place)
+  const rest = try f.addJumpBlock(header, nothing(), place)
+  const values = f.valueCount()
+  var m = Made {
+    .header = header, .before = before, .block = round, .fixed = Vec<u64>.new(a), .now = Vec<u64>.new(a), .lanes = Vec<u64>.new(a), .place = place,
+  }
+  try m.fixed.pushRepeated(none(), values)
+  try m.now.pushRepeated(none(), values)
+  try m.lanes.pushRepeated(none(), values)
+  var next = Vec<u64>.new(a)
+  // What a round that keeps none hands on, and one that keeps all.
+  var same = Vec<u64>.new(a)
+  var after = Vec<u64>.new(a)
+  var held = Vec<u64>.new(a)
+  for (var p = 0usize; p < count; p++) {
+    const kind = f.kindOf(own.asSlice()[p])
+    const now = try f.addParameter(round, kind)
+    m.now.asMutSlice()[@cast<usize>(own.asSlice()[p])] = now
+    try held.push(now)
+    try next.push(try f.addParameter(end, kind))
+  }
+  // Before the loop.
+  const bound = try remade(f, &mut m.fixed, header, before, rows.bound)
+  const word = try asWord(f, before, bound, place)
+  const limit = try limitOf(f, before, rows, word, place)
+  const first = starts.asSlice()[rows.counter]
+  var goes = try hasRoom(f, before, rows, first, limit, place)
+  if (rows.predicate != Predicate.Ne) {
+    // The limit must not have wrapped.
+    const bits = f.kindOf(word).bits
+    const isSigned = rows.predicate == Predicate.Slt || rows.predicate == Predicate.Sle
+    const steps = @cast<u64>(rows.more - 1) * @cast<u64>(rows.steps.asSlice()[rows.counter])
+    const least = try f.integer(bits, isSigned ? (1u64 << (bits - 1)) + steps : steps)
+    const isEnough = try compared(f, before, isSigned ? Predicate.Sge : Predicate.Uge, word, least, place)
+    const pair: [2]u64 = { goes, isEnough }
+    goes = try put(f, before, Operation.Binary { .operation = Binary.And }, Kind.flag(), pair[..], place)
+  }
+  _ = try f.setBranch(before, goes, round, starts.asSlice(), header, starts.asSlice())
+  // A round.
+  const mask = try flagIn(f, &mut m, condition, rows.bits)
+  const isOpposite = mask.isOpposite == isHeld
+  const from: [1]u64 = { mask.value }
+  const whole = Kind.vector(Kind.integer(8), 16)
+  const bytes = rows.bits == 8 ? mask.value : try put(f, round, Operation.Cast { .operation = Cast.Bitcast }, whole, from[..], place)
+  const wide: [1]u64 = { bytes }
+  const flags = try put(f, round, Operation.ArchIntrinsic { .operation = ArchOperation.X86MaskPD, .immediate = 0 }, Kind.integer(32), wide[..], place)
+  const zero = try f.integer(32, 0)
+  const full = try f.integer(32, 0xffff)
+  const size = @cast<u64>(rows.lanes)
+  for (var p = 0usize; p < count; p++) {
+    const isKept = rows.isKept.asSlice()[p]
+    const now = held.asSlice()[p]
+    const moved = isKept && !rows.hasWhole ? now : try movedBy(f, isKept ? asks : round, now, @cast<u64>(rows.steps.asSlice()[p]) * size, place)
+    try same.push(isKept ? now : moved)
+    try after.push(moved)
+  }
+  const isNone = try compared(f, round, Predicate.Eq, flags, isOpposite ? full : zero, place)
+  _ = try f.setBranch(round, isNone, end, same.asSlice(), rows.hasWhole ? asks : some, nothing())
+  // All are kept, and none is read only after one before it has been written there.
+  if (rows.hasWhole) {
+    const isAll = try compared(f, asks, Predicate.Eq, flags, isOpposite ? zero : full, place)
+    const stored = try f.addJumpBlock(end, after.asSlice(), place)
+    const kept = f.operandsOf(store)[0]
+    var target = f.operandsOf(store)[1]
+    // Behind the choice of a place that nobody looks at.
+    const choice = f.producerOf(target)
+    target = f.operandsOf(choice)[isHeld ? 1 : 2]
+    var ahead = 0u64
+    if let Operation.Store { offset, .. } = f.instructionRef(store).operation { ahead = offset }
+    const at = try remade(f, &mut m.now, header, stored, target)
+    m.block = stored
+    const value = try numberIn(f, &mut m, kept, rows.bits)
+    const to = try asWord(f, stored, at, place)
+    const word64 = Kind.integer(f.addressBits)
+    var isBad = none()
+    for (var r = 0usize; r < rows.reads.len(); r++) {
+      const id = rows.reads.asSlice()[r]
+      const source = f.operandsOf(id)[0]
+      var offset = 0u64
+      if let Operation.Load { offset: by, .. } = f.instructionRef(id).operation { offset = by }
+      const begins = try remade(f, &mut m.now, header, stored, source)
+      const its = try asWord(f, stored, begins, place)
+      const apart: [2]u64 = { to, its }
+      const distance = try put(f, stored, Operation.Binary { .operation = Binary.Sub }, word64, apart[..], place)
+      const bits = f.addressBits
+      const more = try f.integer(bits, offset + 1 - ahead)
+      const less: [2]u64 = { distance, more }
+      const beyond = try put(f, stored, Operation.Binary { .operation = Binary.Sub }, word64, less[..], place)
+      const fifteen = try f.integer(bits, 15)
+      const isNear = try compared(f, stored, Predicate.Ult, beyond, fifteen, place)
+      if (isBad == none()) { isBad = isNear } else {
+        const pair: [2]u64 = { isBad, isNear }
+        isBad = try put(f, stored, Operation.Binary { .operation = Binary.Or }, Kind.flag(), pair[..], place)
+      }
+    }
+    const written = try f.addJumpBlock(end, after.asSlice(), place)
+    const pair: [2]u64 = { value, at }
+    _ = try put(f, written, Operation.Store { .offset = ahead, .alignment = 1, .isVolatile = false }, Kind.unit(), pair[..], place)
+    _ = try f.setBranch(stored, isBad, some, nothing(), written, nothing())
+    _ = try f.setJump(written, end, after.asSlice())
+    _ = try f.setBranch(asks, isAll, stored, nothing(), some, nothing())
+  }
+  // Some are: one by one.
+  var map = Vec<u64>.new(a)
+  try map.pushRepeated(none(), values)
+  for (var p = 0usize; p < count; p++) { map.asMutSlice()[@cast<usize>(own.asSlice()[p])] = held.asSlice()[p] }
+  for (var lane = 0usize; lane < rows.more; lane++) {
+    for (var i = 0usize; i < ids.len(); i++) {
+      const id = ids.asSlice()[i]
+      if (f.instructionRef(id).removed || id == test) { continue }
+      const last = f.block(some).instructions.len()
+      _ = try cloneInstruction(f, &mut map, id, some, last)
+    }
+    var handed = Vec<u64>.new(a)
+    for (var p = 0usize; p < count; p++) {
+      const value = back.asSlice()[p]
+      const made = f.isConstant(value) ? none() : map.asSlice()[@cast<usize>(value)]
+      try handed.push(made == none() ? value : made)
+    }
+    for (var p = 0usize; p < count; p++) { map.asMutSlice()[@cast<usize>(own.asSlice()[p])] = handed.asSlice()[p] }
+  }
+  var counted = Vec<u64>.new(a)
+  for (var p = 0usize; p < count; p++) { try counted.push(map.asSlice()[@cast<usize>(own.asSlice()[p])]) }
+  _ = try f.setJump(some, end, counted.asSlice())
+  // Another round, the turns that are left, or the end.
+  const now = next.asSlice()[rows.counter]
+  const again = try hasRoom(f, end, rows, now, limit, place)
+  _ = try f.setBranch(end, again, round, next.asSlice(), rest, nothing())
+  const more = try compared(f, rest, rows.predicate, now, bound, place)
+  var left = Vec<u64>.new(a)
+  for (var i = 0usize; i < out.len(); i++) {
+    const value = out.asSlice()[i]
+    var found = none()
+    for (var p = 0usize; p < count; p++) { if (back.asSlice()[p] == value) { found = next.asSlice()[p] } }
+    if (found == none()) { found = try remade(f, &mut m.fixed, header, before, value) }
+    try left.push(found)
+  }
+  _ = try f.setBranch(rest, more, header, next.asSlice(), behind, left.asSlice())
+  _ = try f.setEdge(way.entry, way.entryEdge, before, nothing())
+  f.leaveOver(header)
+  return .Ok(true)
+}
+
+// Whether the loop of `chain` is one for this when its tests are one.
+fn isWorthJoining(f: &SsaFunction, graph: &SsaGraph, chain: &Chain, way: Way) -> bool {
+  const header = chain.tests.asSlice()[0]
+  const last = chain.tests.asSlice()[chain.tests.len() - 1]
+  const turn: Turn = { .header = header, .first = chain.side, .second = NONE, .latch = chain.latch, .entry = way.entry, .isHeld = true, .asks = last }
+  if (!isPlainTurn(f, &turn)) { return false }
+  var byData = false
+  for (var t = 0usize; t < chain.tests.len(); t++) {
+    const b = chain.tests.asSlice()[t]
+    const value = f.block(b).value
+    if (goesByKept(f, &turn, value)) { return false }
+    if (goesByData(f, b, value, DEEPEST)) { byData = true }
+  }
+  return byData && mayChoose(f, &turn)
+}
+
+/// Lets loops that keep some of the elements they read do so without a branch for each. Returns whether it changed anything,
+/// and then `graph` is as new.
+pub fn keep(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  var changed = false
+  var b = 1usize
+  while (b < f.blockCount()) {
+    const chain = try chainAt(f, graph, b)
+    if (chain.tests.len() > 1) {
+      if let .Some(way) = wayOf(f, graph, b) {
+        if (isWorthJoining(f, graph, &chain, way)) {
+          _ = try joinTests(f, &chain, way.entry)
+          _ = try f.compact()
+          _ = try graph.follow(f)
+          changed = true
+          // The loop may have another number.
+          b = 1
+          continue
+        }
+      }
+    }
+    const turn = match turnAt(f, graph, b) {
+      .Some(found) => found,
+      _ => {
+        b++
+        continue
+      },
+    }
+    b++
+    if (!mayChoose(f, &turn)) { continue }
+    const rows = try rowsOf(f, graph, &turn)
+    const condition = f.block(turn.header).value
+    // A branch that is seldom taken is guessed right, and for bytes there are searches.
+    if (isSeldom(f, condition, turn.isHeld) && (rows.lanes == 0 || rows.bits == 8)) { continue }
+    const store = try straighten(f, &turn)
+    _ = try f.compact()
+    _ = try graph.follow(f)
+    if (rows.lanes != 0 && try addRows(f, graph, &rows, store, condition, turn.isHeld)) {
+      _ = try f.compact()
+      _ = try graph.follow(f)
+    }
+    changed = true
+    // Blocks have other numbers now.
+    b = 1
+  }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // What a loop of the tests does. `bits` is the size of its elements.
+  struct Form {
+    bits: usize,
+    // How what is read is compared with a number.
+    predicate: Predicate,
+    // The ways that store: 1 the one where the condition holds, 2 both, 0 none.
+    ways: usize,
+    // The stores of a way.
+    stores: usize,
+    // Whether a second question about another array is asked where the first holds.
+    hasChain: bool,
+    // Whether the element is kept where the turn is, not where the counter says.
+    isInPlace: bool,
+    isVolatile: bool,
+  }
+
+  fn plainForm(bits: usize) -> Form {
+    return { .bits = bits, .predicate = Predicate.Slt, .ways = 1, .stores = 1, .hasChain = false, .isInPlace = false, .isVolatile = false }
+  }
+
+  // `for (i = 0; i < n; i++) { if (a[i] < k) { out[c++] = a[i] } } return c`.
+  fn filter(a: AllocRef, form: &Form) -> Result<SsaFunction, AllocError> {
+    const word = Kind.integer(64)
+    const element = Kind.integer(form.bits)
+    const size = @cast<u64>(form.bits / 8)
+    var f = try SsaFunction.make(a, "filter", 64)
+    f.setResult(word)
+    const from = try f.argument(Kind.address(64))
+    const to = try f.argument(Kind.address(64))
+    const second = try f.argument(Kind.address(64))
+    const n = try f.argument(word)
+    const k = try f.argument(element)
+    const entry = try f.newBlock()
+    const head = try f.newBlock()
+    const ask = form.hasChain ? try f.newBlock() : head
+    const one = try f.newBlock()
+    const other = form.ways == 2 ? try f.newBlock() : NONE
+    const latch = try f.newBlock()
+    const end = try f.newBlock()
+    const i = try f.addParameter(head, word)
+    const c = try f.addParameter(head, word)
+    const kept = try f.addParameter(latch, word)
+    const counted = try f.addParameter(end, word)
+    const nought = try f.integer(64, 0)
+    const step = try f.integer(64, 1)
+    const width = try f.integer(64, size)
+    const starts = [2]u64{ nought, nought }
+    f.startBlock(entry)
+    _ = try f.jumpWith(head, starts[..])
+    f.startBlock(head)
+    const by = try f.binary(Binary.Mul, i, width)
+    const at = try f.indexed(from, by)
+    const x = try f.load(element, at, 0, size)
+    const holds = try f.compare(form.predicate, x, k)
+    const same = [1]u64{ c }
+    if (form.hasChain) {
+      _ = try f.branchWith(holds, ask, nothing(), latch, same[..])
+      f.startBlock(ask)
+      const its = try f.indexed(second, by)
+      const y = try f.load(element, its, 0, size)
+      const isOther = try f.compare(Predicate.Sgt, y, k)
+      _ = try f.branchWith(isOther, one, nothing(), latch, same[..])
+    } else if (form.ways == 2) { _ = try f.branchIf(holds, one, other) } else { _ = try f.branchWith(holds, one, nothing(), latch, same[..]) }
+    for (var w = 0usize; w < (form.ways == 2 ? 2usize : 1usize); w++) {
+      f.startBlock(w == 0 ? one : other)
+      const where = try f.binary(Binary.Mul, form.isInPlace ? i : c, width)
+      for (var s = 0usize; s < (form.ways == 0 ? 0usize : form.stores); s++) {
+        const place = try f.indexed(w == 0 && s == 0 ? to : second, where)
+        if (form.isVolatile) { _ = try f.storeVolatile(x, place, 0, size) } else { _ = try f.store(x, place, 0, size) }
+      }
+      const more = w == 0 ? try f.binary(Binary.Add, c, step) : c
+      const result = [1]u64{ more }
+      _ = try f.jumpWith(latch, result[..])
+    }
+    f.startBlock(latch)
+    const next = try f.binary(Binary.Add, i, step)
+    const goesOn = try f.compare(Predicate.Slt, next, n)
+    const back = [2]u64{ next, kept }
+    const last = [1]u64{ kept }
+    _ = try f.branchWith(goesOn, head, back[..], end, last[..])
+    f.startBlock(end)
+    _ = try f.ret(counted)
+    _ = try f.finish()
+    return .Ok(f)
+  }
+
+  fn countOf(f: &SsaFunction, isStore: bool, ofVectors: bool) -> usize {
+    var found = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        const operation = f.instructionRef(ids[i]).operation
+        if (isStore && Type.isVariant(&operation, .Store) && f.kindOf(f.operandsOf(ids[i])[0]).isVector() == ofVectors) { found++ }
+        if (!isStore && Type.isVariant(&operation, .Select)) { found++ }
+      }
+    }
+    return found
+  }
+
+  fn keepIn(a: AllocRef, f: &mut SsaFunction) -> Result<bool, AllocError> {
+    var graph = try SsaGraph.of(a, f)
+    const changed = try keep(f, &mut graph)
+    expectNone(try verify.check(a, f))
+    return .Ok(changed)
+  }
+}
+
+test "ssa_kept_elements stores without a branch, and whole vectors where all are kept" {
+  const a = testAlloc()
+  for (var bits: usize = 8; bits <= 64; bits *= 2) {
+    const form = plainForm(bits)
+    var f = expectOk(filter(a, &form))
+    expectTrue(expectOk(keepIn(a, &mut f)))
+    // The leftover turns and, for lanes that can be asked at once, those of a round choose where they store.
+    expectTrue(countOf(&f, false, false) > 0)
+    expectEqual(countOf(&f, true, true), bits == 64 ? 0usize : 1usize)
+    expectEqual(countOf(&f, true, false), bits == 64 ? 1usize : 1 + (bits == 32 ? 8usize : 128 / bits))
+    // Nothing is left to do for it.
+    expectFalse(expectOk(keepIn(a, &mut f)))
+  }
+}
+
+test "ssa_kept_elements asks two questions at once, the second only where there is an element" {
+  const a = testAlloc()
+  var form = plainForm(32)
+  form.hasChain = true
+  var f = expectOk(filter(a, &form))
+  expectTrue(expectOk(keepIn(a, &mut f)))
+  // The address of what the second question reads is chosen as well.
+  var chosenReads = 0usize
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      if (!Type.isVariant(&f.instructionRef(ids[i]).operation, .Load)) { continue }
+      const by = f.producerOf(f.operandsOf(ids[i])[0])
+      if (by != NONE && Type.isVariant(&f.instructionRef(by).operation, .Select)) { chosenReads++ }
+    }
+  }
+  expectTrue(chosenReads > 0)
+}
+
+test "ssa_kept_elements takes two ways that store and ways with several stores" {
+  const a = testAlloc()
+  var form = plainForm(32)
+  form.ways = 2
+  var f = expectOk(filter(a, &form))
+  expectTrue(expectOk(keepIn(a, &mut f)))
+  // One store to either place.
+  expectEqual(countOf(&f, true, false), 1usize)
+  form.ways = 1
+  form.stores = 2
+  var g = expectOk(filter(a, &form))
+  expectTrue(expectOk(keepIn(a, &mut g)))
+  // Those of the leftover, and of eight turns one by one.
+  expectEqual(countOf(&g, true, false), 18usize)
+  expectEqual(countOf(&g, true, true), 0usize)
+}
+
+test "ssa_kept_elements leaves other loops alone" {
+  const a = testAlloc()
+  // 0: keeps elements where they are. 1: volatile stores. 2: stores nothing. 3: seldom keeps one, and of a size that has no
+  // lanes. 4: bytes that are seldom kept, which searches look for. 5: too many stores.
+  for (var variant = 0usize; variant < 6; variant++) {
+    var form = plainForm(variant == 3 ? 64 : variant == 4 ? 8 : 32)
+    if (variant == 0) { form.isInPlace = true }
+    if (variant == 1) { form.isVolatile = true }
+    if (variant == 2) { form.ways = 0 }
+    if (variant == 3 || variant == 4) { form.predicate = Predicate.Eq }
+    if (variant == 5) { form.stores = MOST_STORES + 1 }
+    var f = expectOk(filter(a, &form))
+    const before = f.instructionCount()
+    expectFalse(expectOk(keepIn(a, &mut f)))
+    expectEqual(f.instructionCount(), before)
+  }
+}
