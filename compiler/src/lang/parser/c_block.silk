@@ -1,0 +1,302 @@
+//! Declarations in the blocks of C files: what a storage class or a second declaration of a name allows, and the
+//! declarations in statement expressions.
+import c.embed { EmbedPool }
+import c.ident as Ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.token as Tok
+import lang.decl_cache { OuterNoteKind }
+import lang.diag { DiagCode }
+import lang.parser.core as C
+import lang.parser.types { DeclSession, Parser, StaticName, isAtLeastC11, isPunct }
+import lang.scope { DeclKind, Linkage, ScopeTable }
+import lang.type { TypeId, TypeKind }
+import lang.typed_tree {
+  BlockExternRecord, InitKind, NODE_LOCAL, NO_CONST, NO_DECL, NO_EXPR, NO_INIT, SC_AUTO, SC_AUTO_TYPE, SC_CONSTEXPR, SC_EXTERN,
+  SC_FOREIGN, SC_REGISTER, SC_STATIC, SC_THREAD_LOCAL, SC_TYPEDEF, Span, StaticLocalRecord, StmtExprNodeKind, TypedInit,
+  makeStmtExprNode,
+}
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+
+/// Makes the symbol of the variable `name` of the function body, with the storage class `storage`, if it lives
+/// as long as the program. `localId` names it from now on.
+pub fn nameStatic(
+  p: &mut Parser, name: u32, localId: u32, storage: u32, session: &DeclSession, idents: &IdentTable,
+) -> Result<ByteBuf, AllocError> {
+  var symbol = ByteBuf.new(p.alloc)
+  const isThreadLocal = (storage & SC_THREAD_LOCAL) != 0
+  if (name == Ident.NONE || (storage & (SC_STATIC | SC_EXTERN | SC_THREAD_LOCAL)) == 0) { return .Ok(symbol) }
+  if ((storage & SC_EXTERN) != 0) {
+    symbol = try C.resolveConstAddressSymbol(p, NO_DECL, name, session, idents)
+  } else if ((storage & SC_STATIC) != 0) {
+    try symbol.pushBytes("__c_sl_")
+    try symbol.pushBytes(IdentTable.spelling(idents, p.funcNameIdent))
+    try symbol.pushBytes("_")
+    try symbol.pushU64(@cast<u64>(p.staticCount))
+    p.staticCount++
+  }
+  try p.staticNames.push(StaticName {
+    .declId = localId, .symbol = isThreadLocal ? ByteBuf.new(p.alloc) : try symbol.clone(p.alloc),
+    .storage = (storage & SC_THREAD_LOCAL) | ((storage & SC_EXTERN) != 0 ? SC_FOREIGN : 0),
+  })
+  return .Ok(symbol)
+}
+
+/// Whether `ty` is complete at this point of the file. A function body is parsed after the whole
+/// file, so `TypeArena` alone also knows the tags that are completed only after the body.
+pub fn isCompleteHere(p: &mut Parser, ty: TypeId, session: &DeclSession) -> Result<bool, AllocError> {
+  if (!session.types.isComplete(ty)) { return .Ok(false) }
+  var at = session.types.lvalueConvert(ty)
+  while (session.types.node(at).kind == TypeKind.Array) {
+    at = session.types.lvalueConvert(session.types.node(at).inner)
+  }
+  if (session.types.node(at).kind != TypeKind.Tag) { return .Ok(true) }
+  const record = match p.scope.tagOfType(at.index, session.types.node(at).tag.index) {
+    .Some(value) => value,
+    .None => { return .Ok(true) },
+  }
+  try ScopeTable.recordIndirectTagQuery(&mut p.scope, record.tagId)
+  return .Ok(record.isComplete || record.scopeDepth != 0)
+}
+
+/// Refuses the declaration of `name` in a block if one there before does not allow it.
+pub fn checkRedeclared(
+  p: &mut Parser, name: u32, kind: DeclKind, linkage: Linkage, ty: TypeId, span: Span, session: &DeclSession,
+) -> Result<bool, AllocError> {
+  const prev = match ScopeTable.lookupOrdinaryInCurrentScope(&p.scope, name) {
+    .Some(value) => value,
+    .None => { return .Ok(true) },
+  }
+  var code = DiagCode.IncompatibleRedeclaration
+  if ((prev.kind == DeclKind.Typedef) != (kind == DeclKind.Typedef) || prev.kind == DeclKind.EnumConst) {
+    code = DiagCode.RedeclarationDifferentKind
+  } else if (kind == DeclKind.Typedef) {
+    if (!session.types.isCompatible(TypeId { .index = prev.typeId }, ty, &p.target, p.mode)) {
+      code = DiagCode.TypedefRedefinedDifferentType
+    } else {
+      if (isAtLeastC11(p.mode) || p.mode.gnuExtensions) { return .Ok(true) }
+      code = DiagCode.TypedefRedefinedPreC11
+    }
+  } else if (prev.linkage == Linkage.External && linkage == Linkage.External) {
+    // The end of the unit compares their types.
+    return .Ok(true)
+  } else if (prev.linkage != linkage) {
+    code = DiagCode.ConflictingLinkage
+  }
+  return C.emitDiagWithOuterNote(p, code, span, OuterNoteKind.OrdinaryDecl, name, prev.loc)
+}
+
+/// Refuses the storage class `storage` for a declaration in a block that is no typedef.
+pub fn checkBlockStorage(p: &mut Parser, storage: u32, isFunction: bool, span: Span) -> Result<bool, AllocError> {
+  // C23 6.7.2p4: a thread-local variable of a block is also `static` or `extern`, and p6: a function is at most `extern`.
+  const refused = isFunction
+    ? (storage & (SC_STATIC | SC_THREAD_LOCAL | SC_AUTO | SC_REGISTER | SC_CONSTEXPR)) != 0
+    : (storage & (SC_STATIC | SC_EXTERN | SC_THREAD_LOCAL)) == SC_THREAD_LOCAL
+  if (!refused) { return .Ok(true) }
+  return C.emitDiag(p, DiagCode.ConflictingStorageClass, span)
+}
+
+/// Parses the initializer of a variable in a block that gets its type from it.
+pub fn parseInferredInit(
+  p: &mut Parser, isConstexpr: bool, isConstant: bool,
+  session: &mut DeclSession, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  const value = try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents)
+  const ty = try session.types.decay(session.types.lvalueConvert(p.typed.getExpr(value).ty))
+  const init = try Parser.checkScalarInitExpr(p, ty, value, isConstexpr, isConstant, session, idents)
+  return p.typed.addInit(init)
+}
+
+/// Refuses the initializer of a variable in a block that its storage class `storage` or its type does not allow.
+/// `isReported` tells that the initializer already had an error.
+pub fn checkBlockInit(
+  p: &mut Parser, init: &TypedInit, storage: u32, specs: Span, isReported: bool, session: &DeclSession,
+) -> Result<bool, AllocError> {
+  if ((storage & SC_EXTERN) != 0) {
+    try C.emitDiag(p, DiagCode.BlockExternWithInitializer, Span.merge(specs, init.span))
+  }
+  if ((storage & SC_STATIC) != 0 && !isReported && !init.isConst
+    && init.kind != InitKind.Zero && init.kind != InitKind.EmbedRun && init.kind != InitKind.StringLit) {
+    try C.emitDiag(p, DiagCode.NonConstantStaticInitializer, init.span)
+  }
+  if ((storage & (SC_STATIC | SC_EXTERN)) == 0 && init.kind != InitKind.Zero && session.types.hasRunTimeSize(init.ty)) {
+    try C.emitDiag(p, DiagCode.VlaInitializerNotEmpty, init.span)
+  }
+  return .Ok(true)
+}
+
+/// Refuses the declaration of a variable in a block that has no initializer but needs one.
+pub fn checkUninitialized(p: &mut Parser, isInferred: bool, isConstexpr: bool, span: Span) -> Result<bool, AllocError> {
+  if (isInferred) { try C.emitDiag(p, DiagCode.AutoInferenceConstraint, span) }
+  if (isConstexpr) { try C.emitDiag(p, DiagCode.ConstexprRequiresInitializer, span) }
+  return .Ok(true)
+}
+
+/// Refuses a variable of type `ty` in a block if the type has no size.
+pub fn checkObjectType(p: &mut Parser, ty: TypeId, span: Span, session: &DeclSession) -> Result<bool, AllocError> {
+  if (try isCompleteHere(p, ty, session)) { return .Ok(true) }
+  return C.emitDiag(p, session.types.isVoid(ty) ? DiagCode.VoidObjectNotAllowed : DiagCode.IncompleteTypeNotAllowed, span)
+}
+
+/// Parses a declaration in a statement expression, as `BodyChecker.finishBlockDeclDeclarator` does in a function.
+pub fn parseDecl(
+  p: &mut Parser,
+  forInit: bool,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable
+) -> Result<u32, AllocError> {
+  var firstSize = C.nextSize(p)
+  const specs = try Parser.parseDeclSpecs(p, false, session, chunkPool, embedPool, idents)
+  if (isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_SEMI)) {
+    _ = try C.skip(p, chunkPool, embedPool, idents)
+    return .Ok(try p.typed.addStmtExprNode(makeStmtExprNode(StmtExprNodeKind.Null, specs.span)))
+  }
+  const isTypedef = (specs.storageClass & SC_TYPEDEF) != 0
+  const isExtern = (specs.storageClass & SC_EXTERN) != 0
+  const isStatic = (specs.storageClass & SC_STATIC) != 0
+  const isThreadLocal = (specs.storageClass & SC_THREAD_LOCAL) != 0
+  const isConstexpr = (specs.storageClass & SC_CONSTEXPR) != 0
+  const isAuto = (specs.storageClass & SC_AUTO) != 0
+  const isAutoInf = (p.mode.isC23() || (specs.storageClass & SC_AUTO_TYPE) != 0) && isAuto && !specs.hasExplicitType
+  if (forInit && (isTypedef || isExtern || isStatic || isThreadLocal)) {
+    try C.emitDiag(p, DiagCode.InvalidForDeclStorageClass, specs.storageSpan)
+  }
+  // Nothing outside the body compares it.
+  const noDigest = ContentHash { .high = 0, .low = 0 }
+  var nodes = Vec<u32>.new(p.alloc)
+  while (true) {
+    const decl = try Parser.parseDeclarator(p, specs.ty, false, session, chunkPool, embedPool, idents)
+    const endSize = C.nextSize(p)
+    _ = C.takeSizes(p, firstSize, .Declaration)
+    var finalTy = try C.reshaped(p, decl.ty, &decl.attrs, decl.nameSpan, session)
+    if (isTypedef) {
+      finalTy = try specs.typedefType(&decl, finalTy, &mut session.types)
+    }
+    const localAlign = specs.objectAlign(&decl)
+    const isFunction = !isTypedef && session.types.isFunction(finalTy)
+    const isObject = !isTypedef && !isFunction
+    const dKind = isTypedef ? DeclKind.Typedef : isFunction ? DeclKind.Function : DeclKind.Object
+    const linkage = isFunction || (isExtern && !isTypedef) ? Linkage.External : Linkage.None
+    if ((isExtern && session.types.isVariablyModified(finalTy)) || ((isStatic || isThreadLocal) && session.types.hasRunTimeSize(finalTy))) {
+      try C.emitDiag(p, DiagCode.VlaWithStaticOrExtern, Span.merge(specs.span, decl.span))
+    }
+    try checkBlockStorage(p, specs.storageClass, isFunction, specs.storageSpan)
+    // The node of the variable, or one that only takes its number.
+    const localTagId = NODE_LOCAL | @cast<u32>(p.typed.stmtExprNodes.len())
+    const nodeId = try p.typed.addStmtExprNode(makeStmtExprNode(StmtExprNodeKind.Null, decl.nameSpan))
+    try checkRedeclared(p, decl.name, dKind, linkage, finalTy, decl.nameSpan, session)
+    const symbol = isObject ? try nameStatic(p, decl.name, localTagId, specs.storageClass, session, idents) : ByteBuf.new(p.alloc)
+    // A name is visible in its own initializer unless that decides its type or value (C23 6.2.1p7).
+    const isHidden = (isAutoInf || isConstexpr) && decl.name != Ident.NONE
+    const loc = decl.nameSpan.toLoc()
+    if (isHidden) {
+      try ScopeTable.beginUnderspecified(&mut p.scope, decl.name)
+    } else if (decl.name != Ident.NONE) {
+      _ = try ScopeTable.declareOrdinary(
+        &mut p.scope, decl.name, dKind, linkage, finalTy.index, localTagId, noDigest, loc, false, isObject && !isExtern
+      )
+    }
+    var initId = NO_INIT
+    var constValIdx = NO_CONST
+    if (try C.eatPunctBool(p, Tok.TK_EQ, chunkPool, embedPool, idents)) {
+      const isConstant = isStatic || isThreadLocal || isConstexpr
+      if (isAutoInf) {
+        initId = try parseInferredInit(p, isConstexpr, isConstant, session, chunkPool, embedPool, idents)
+        const init = p.typed.getInit(initId)
+        finalTy = init.ty
+        constValIdx = init.constValIdx
+      } else {
+        const errorsBefore = p.errorCount
+        initId = try Parser.parseInitializer(p, finalTy, isConstexpr, isConstant, session, chunkPool, embedPool, idents)
+        const init = p.typed.getInit(initId)
+        finalTy = init.ty
+        constValIdx = init.constValIdx
+        try checkBlockInit(p, &init, specs.storageClass, specs.span, p.errorCount != errorsBefore, session)
+      }
+    } else {
+      try checkUninitialized(p, isAutoInf, isConstexpr, decl.nameSpan)
+    }
+    if (isHidden) { ScopeTable.finishUnderspecified(&mut p.scope, decl.name) }
+    if (isObject && !isExtern && !isAutoInf && decl.name != Ident.NONE) { try checkObjectType(p, finalTy, decl.nameSpan, session) }
+    if (decl.name != Ident.NONE) {
+      // The initializer can have completed its type.
+      _ = try ScopeTable.declareOrdinary(
+        &mut p.scope, decl.name, dKind, linkage, finalTy.index, localTagId, noDigest, loc, false, isObject && !isExtern
+      )
+      if (isObject) { ScopeTable.setAlignment(&mut p.scope, decl.name, localAlign) }
+      if (isConstexpr) { try C.recordLocalConstexprVal(p, decl.name, localTagId, constValIdx, false) }
+      if (linkage == Linkage.External) {
+        try p.blockExterns.push(BlockExternRecord {
+          .localId = localTagId,
+          .name = decl.name,
+          .kind = dKind,
+          .ty = finalTy,
+          .isThreadLocal = isThreadLocal,
+          .isWeak = specs.attrs.isWeak || decl.attrs.isWeak,
+          .span = decl.nameSpan,
+        })
+      } else if (isStatic) {
+        const isConst = session.types.isConstObject(finalTy) || isConstexpr
+        try p.staticLocals.push(StaticLocalRecord {
+          .localId = localTagId,
+          .name = decl.name,
+          .linkSymbol = symbol,
+          .ty = finalTy,
+          .initId = initId,
+          .constValIdx = constValIdx,
+          .alignasBytes = localAlign,
+          .isThreadLocal = isThreadLocal,
+          .isConst = isConst,
+          .isModifiable = !isConst,
+          .span = decl.span,
+        })
+      }
+      const isAutomatic = isObject && !isExtern && !isStatic
+      if (isAutomatic || (endSize > firstSize && session.types.isVariablyModified(finalTy))) {
+        // `exprId` holds the `__attribute__((cleanup(f)))` call, run when the block ends.
+        const cleanupAttr = (decl.attrs.cleanup != 0) ? decl.attrs.cleanup : specs.attrs.cleanup
+        var cleanupCall = NO_EXPR
+        if (cleanupAttr != 0 && isAutomatic) {
+          cleanupCall = try C.makeCleanupCall(p, cleanupAttr - 1, decl.name, decl.nameSpan, session)
+        }
+        if (session.types.isVariablyModified(finalTy)) { try p.labels.addArray() }
+        const node = &mut p.typed.stmtExprNodes.asMutSlice()[@cast<usize>(nodeId)]
+        node.kind = StmtExprNodeKind.LocalDecl
+        node.exprId = cleanupCall
+        node.localDeclId = isAutomatic ? localTagId : NO_DECL
+        node.localTy = finalTy
+        node.localName = decl.name
+        node.entry = localAlign
+        node.firstSize = firstSize
+        node.endSize = endSize
+        node.localInitId = initId
+        try nodes.push(nodeId)
+      }
+    }
+    firstSize = C.nextSize(p)
+    if (!(try C.eatPunctBool(p, Tok.TK_COMMA, chunkPool, embedPool, idents))) {
+      break
+    }
+  }
+  try C.expectPunctVoid(p, Tok.TK_SEMI, chunkPool, embedPool, idents)
+  const nSlice = nodes.asSlice()
+  if (nSlice.len == 0usize) { return .Ok(try p.typed.addStmtExprNode(makeStmtExprNode(StmtExprNodeKind.Null, specs.span))) }
+  if (nSlice.len == 1usize) {
+    return .Ok(nSlice[0])
+  }
+  const cStart = @cast<u32>(p.typed.stmtExprChildren.len())
+  var k = 0usize
+  while (k < nSlice.len) {
+    try p.typed.stmtExprChildren.push(nSlice[k])
+    k = k + 1usize
+  }
+  var group = makeStmtExprNode(StmtExprNodeKind.Block, specs.span)
+  group.isGroup = true
+  group.childrenStart = cStart
+  group.childrenLen = @cast<u32>(nSlice.len)
+  return p.typed.addStmtExprNode(group)
+}
