@@ -85,7 +85,6 @@ Smaller ones, or with an easy way out:
 - `budget-default-just-too-small`, `budget-on-products-and-division` still affect `lowest`, `quotient`, `digits` and a dependent caller. See the [timing and memory comparison](verification-roadmap.md#budget-measurements).
 - A walk over a list of raw pointers that writes to each node can be `failed` or `unknown`. The counterexample has two nodes that overlap in part, so that the write changes the next address. State that values behind raw pointers are whole or the same.
 - `local-hashmap-insert-unknown`: `HashMap.insert` has no contract. One about its length would move the open question into one place.
-- `invariant-cannot-name-borrowed`: a loop clause cannot name a slice while the loop writes through a part of it (`V0071`). A clause has no effect, so the borrow checker could let it read.
 - `calls-nested-96-deep-need-contract`: a limit on purpose (`MOST_DEPTH`). A contract every 50 calls helps.
 - `no-contract-on-drop`: let `drop` call a method that has the contract.
 

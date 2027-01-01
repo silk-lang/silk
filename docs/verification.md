@@ -97,6 +97,8 @@ fn indexOf(data: &[u8], wanted: u8) -> usize
 
 Without `decreases` the contract is proved only for calls that return. That is reported as `partial`.
 
+A loop clause can read a variable, a field or an element while the loop has an exclusive reference to it, as in `invariant { total == i }` where the loop writes through `&mut total`. It cannot borrow it again, so it cannot pass it to a function by reference (`V0071`).
+
 The clauses of a `while let` hold before each evaluation of its condition, so they cannot use the names that the pattern binds. Here `Queue.pop` has the clause `ensures .Some(_) { self.len < old(self.len) }`:
 
 ```silk
