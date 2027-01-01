@@ -437,6 +437,8 @@ $ silk verify --timings calls.silk
 
 An ordinary build replaces every clause with spaces before it hashes or parses the file. Editing a contract therefore recompiles nothing, and the executable is the same with or without contracts. It also means that only `silk verify` finds a mistake inside a clause.
 
+**A clause of a loop cannot change the program.** A proof has to be about what an ordinary build runs. So a clause is an error (`V0113`) if the function would do something else without it. That happens if a clause is the only code in a closure or an effect that uses a variable from outside, because the closure then holds less without it. Use the variable in the body too, or keep what the clause needs of it in a local variable there. `Type.id` of a type that is declared in a generic function with such clauses is an error for the same reason.
+
 ## How it works
 
 This part is for people who change the verifier. The compiler has contracts in its own sources, which [`compiler/README.md`](../compiler/README.md#contracts-of-the-compiler) tells how to prove. The code is in `compiler/src/lang/verify/`. The rules it must keep are in [invariant `S16`](invariants.md).
@@ -464,6 +466,7 @@ This part is for people who change the verifier. The compiler has contracts in i
 | `shape.silk` | The shape of parameters and arguments in the names of these markers |
 | `clauses.silk`, `homes.silk`, `values.silk` | Whether the SSA of a contract holds each clause of the source, reads the parameters it names and computes what it says |
 | `loops.silk` | Whether the SSA of a body holds the clauses of its loops |
+| `twin.silk` | Whether a body with clauses does the same as without them |
 | `types.silk` | Whether what a marker says about a value follows from its declared type |
 | `sites.silk` | Whether the markers inside a body fit the typed expressions they stand at, and none is missing |
 | `run.silk`, `audit.silk`, `report.silk` | The command, its scope, the messages and the exit status |

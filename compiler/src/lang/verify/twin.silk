@@ -1,0 +1,733 @@
+//! Whether the clauses of loops leave the program as it is.
+//!
+//! An ordinary build blanks the clauses out of the source before it reads it, and `verify` makes code of them. That code
+//! is part of the bodies that are typed and lowered, so a clause can have a say in what the compiler infers: where a value
+//! is dropped, what a closure captures, how large it is. A proof would be about another program then. So every function is
+//! lowered again from the text that a build sees, and both have to do the same but for the code of the clauses.
+//!
+//! What a function does is a list of steps, in the order in which its blocks are found from the entry: its accesses to
+//! memory, its calls and its branches. Everything else is part of the operands. Values, blocks, slots and symbols count by
+//! where they come up first, because a clause may use numbers of its own. The symbols that both have at one place then
+//! have to be the same, or to name code and data of the module that are the same.
+import backend.ssa_data { DataObject }
+import backend.ssa_function { Block, BlockExit, Edge, Kind, Operation, SsaFunction, none }
+import c.disk_cache { Key128 }
+import c.ident { IdentTable }
+import lang.diag { DiagCode }
+import lang.driver { BuildCtx, appendDiagnostic }
+import lang.generics { GenericContract }
+import lang.persist_cache { PersistCache }
+import lang.verify.cache { addText, addValue }
+import lang.verify.load { Loader }
+import lang.verify.loops { goesOn, markersAt }
+import lang.verify.unit { CONTRACT, Unit }
+import semantic.content_hash { ContentHash, HashStream }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.text { endsWith, eq }
+
+const CLAUSES: str = "__silk_verify_clauses"
+const MESSAGE: str = "without the clauses of its loops, this function does something else from here on, so that a proof would be about another program; keep what a clause needs in variables, and use it outside of the clauses too"
+const ABSENT: usize = ~0usize
+
+struct Step {
+  hash: ContentHash,
+  place: u64,
+}
+
+/// What a function does, without its clauses.
+owned struct Outline {
+  steps: Vec<Step>,
+  /// Its symbols, by where they come up first.
+  symbols: Vec<u32>,
+  /// Whether it is no function that this can read.
+  isBroken: bool,
+}
+
+// Nothing came so far, one value, or both.
+enum Passed: u8 { Nothing, False, True, Any }
+
+owned struct Reader<'a> {
+  f: &'a SsaFunction,
+  /// What each value is, once it is known.
+  values: Vec<Option<ContentHash>>,
+  /// For a flag that was made an integer, the flag.
+  flags: Vec<u64>,
+  /// What is known of the flags that come to each block parameter.
+  passed: Vec<Passed>,
+  /// The places in order of first use.
+  symbols: Vec<usize>,
+  slots: Vec<usize>,
+  blocks: Vec<usize>,
+  /// The blocks in this order.
+  found: Vec<usize>,
+  /// How many edges lead to each block.
+  edges: Vec<usize>,
+  /// For a block that starts with clauses, the one where they end.
+  ends: Vec<usize>,
+  out: Outline,
+}
+
+fn markerAt(f: &SsaFunction, at: usize) -> &[u8] {
+  const inst = f.instructionRef(at)
+  if (inst.removed) { return "" }
+  return match inst.operation { .Call { symbol, .. } => f.symbolName(symbol), _ => "" }
+}
+
+/// Whether the loops of `f` have clauses.
+fn hasClauses(f: &SsaFunction) -> bool {
+  for (var i = 0usize; i < f.symbolCount(); i++) { if (eq(f.symbolName(i), CLAUSES)) { return true } }
+  return false
+}
+
+fn knownFlag(f: &SsaFunction, value: u64) -> Option<bool> {
+  if (f.isBits(value)) { return .Some(f.constantRef(value).low != 0) }
+  const from = f.valueRef(value)
+  if (from.definition != .InstResult) { return .None }
+  const inst = f.instructionRef(from.owner)
+  const operands = f.operandsOfInst(inst)
+  return match inst.operation {
+    .Compare { predicate } => predicate == .Ne && f.isBits(operands[0]) && f.isBits(operands[1]) && f.kindOf(operands[0]).isInteger()
+      ? Option<bool>.Some(f.constantRef(operands[0]).low != f.constantRef(operands[1]).low
+        || f.constantRef(operands[0]).high != f.constantRef(operands[1]).high) : .None,
+    _ => .None,
+  }
+}
+
+impl<'a> Reader<'a> {
+  fn new(a: AllocRef, f: &'a SsaFunction) -> Result<Reader<'a>, AllocError> {
+    var reader = Reader {
+      .f = f, .values = Vec<Option<ContentHash>>.new(a), .flags = Vec<u64>.new(a),
+      .passed = Vec<Passed>.new(a), .symbols = Vec<usize>.new(a),
+      .slots = Vec<usize>.new(a), .blocks = Vec<usize>.new(a), .found = Vec<usize>.new(a), .edges = Vec<usize>.new(a),
+      .ends = Vec<usize>.new(a), .out = Outline { .steps = Vec<Step>.new(a), .symbols = Vec<u32>.new(a), .isBroken = false },
+    }
+    for (var i = 0usize; i < f.valueCount(); i++) { try reader.values.push(Option<ContentHash>.None) }
+    try reader.flags.pushRepeated(none(), f.valueCount())
+    try reader.passed.pushRepeated(Passed.Nothing, f.valueCount())
+    try reader.symbols.pushRepeated(ABSENT, f.symbolCount())
+    try reader.slots.pushRepeated(ABSENT, f.slotCount())
+    try reader.blocks.pushRepeated(ABSENT, f.blockCount())
+    try reader.edges.pushRepeated(0, f.blockCount())
+    try reader.ends.pushRepeated(ABSENT, f.blockCount())
+    return .Ok(reader)
+  }
+
+  /// Finds the blocks between which the code of clauses lies.
+  fn findClauses(self: &mut Self) -> Result<bool, AllocError> {
+    const f = self.f
+    if (!hasClauses(f)) { return .Ok(true) }
+    var homes = Vec<usize>.new(self.values.allocator())
+    try homes.pushRepeated(ABSENT, f.instructionCount())
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) { homes.asMutSlice()[ids[i]] = b }
+    }
+    var start = ABSENT
+    var left = 0u64
+    for (var at = 0usize; at < f.instructionCount(); at++) {
+      const name = markerAt(f, at)
+      if (eq(name, CLAUSES)) {
+        // Code that nothing reaches is in no block.
+        start = *homes.at(at)
+        left = markersAt(f, at, start)
+        if (start != ABSENT && left == 0) { self.out.isBroken = true }
+        continue
+      }
+      if (start == ABSENT || left == 0 || (!eq(name, "__silk_verify_invariant") && !eq(name, "__silk_verify_decreases"))) { continue }
+      left--
+      if (left != 0) { continue }
+      const end = *homes.at(at)
+      if (end == ABSENT || !goesOn(f, end)) { self.out.isBroken = true }
+      else { self.ends.asMutSlice()[start] = end }
+    }
+    return .Ok(true)
+  }
+
+  /// The block whose end is the end of `block`, and the only edge that leaves it if there is one.
+  fn leave(self: &Self, block: usize) -> [2]usize {
+    const end = *self.ends.at(block)
+    if (end != ABSENT) { return { end, 0 } }
+    const last = self.f.block(block)
+    if (last.exit == .Jump) { return { block, 0 } }
+    if (last.exit == .Branch) {
+      // `while let` loops on `true`, and with clauses that is not there.
+      if let .Some(isTaken) = self.flagOf(last.value) { return { block, isTaken ? 0 : 1 } }
+    }
+    return { block, ABSENT }
+  }
+
+  fn flagOf(self: &Self, value: u64) -> Option<bool> {
+    if (value == none()) { return .None }
+    return match *self.passed.at(@cast<usize>(value)) {
+      .Nothing => knownFlag(self.f, value),
+      .False => .Some(false),
+      .True => .Some(true),
+      .Any => .None,
+    }
+  }
+
+  // Notes what `edge` passes on. True if that is news.
+  fn pass(self: &mut Self, edge: &Edge) -> bool {
+    var isNew = false
+    const parameters = self.f.block(edge.block).parameters.asSlice()
+    for (var i = 0usize; i < parameters.len; i++) {
+      const given: Passed = match self.flagOf(*edge.arguments.at(i)) { .Some(isSet) => isSet ? Passed.True : Passed.False, .None => Passed.Any }
+      const before = *self.passed.at(@cast<usize>(parameters[i]))
+      const after = before == .Nothing || before == given ? given : Passed.Any
+      if (after == before) { continue }
+      self.passed.asMutSlice()[@cast<usize>(parameters[i])] = after
+      isNew = true
+    }
+    return isNew
+  }
+
+  /// Counts the edges that the code of the program can take, with the flags that are known. `a && b` passes its value on.
+  fn countEdges(self: &mut Self) -> Result<bool, AllocError> {
+    var work = Vec<usize>.new(self.values.allocator())
+    var isOpen = true
+    while (isOpen) {
+      isOpen = false
+      const all = self.edges.asMutSlice()
+      for (var i = 0usize; i < all.len; i++) { all[i] = 0 }
+      all[0] = 1
+      try work.push(0)
+      while let .Some(block) = work.pop() {
+        const way = self.leave(block)
+        const edges = self.f.block(way[0]).edges.asSlice()
+        for (var e = 0usize; e < edges.len; e++) {
+          if (way[1] != ABSENT && way[1] != e) { continue }
+          if (self.pass(&edges[e])) { isOpen = true }
+          const to = edges[e].block
+          const before = *self.edges.at(to)
+          self.edges.asMutSlice()[to] = before + 1
+          if (before == 0) { try work.push(to) }
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn addSymbol(self: &mut Self, out: &mut HashStream, symbol: usize) -> Result<bool, AllocError> {
+    if (*self.symbols.at(symbol) == ABSENT) {
+      self.symbols.asMutSlice()[symbol] = self.out.symbols.len()
+      try self.out.symbols.push(@cast<u32>(symbol))
+    }
+    out.appendWord(@cast<u64>(*self.symbols.at(symbol)), 8)
+    const fact = self.f.symbolFact(symbol)
+    addValue(out, &fact)
+    out.appendByte(self.f.isOwn(symbol) ? 1 : 0)
+    return .Ok(true)
+  }
+
+  fn addSlot(self: &mut Self, out: &mut HashStream, slot: usize) -> bool {
+    if (*self.slots.at(slot) == ABSENT) {
+      var next = 0usize
+      for (var i = 0usize; i < self.slots.len(); i++) { if (*self.slots.at(i) != ABSENT) { next++ } }
+      self.slots.asMutSlice()[slot] = next
+    }
+    out.appendWord(@cast<u64>(*self.slots.at(slot)), 8)
+    out.appendWord(self.f.slot(slot).size, 8)
+    out.appendWord(self.f.slot(slot).alignment, 8)
+    return true
+  }
+
+  fn addBlock(self: &mut Self, out: &mut HashStream, block: usize) -> Result<bool, AllocError> {
+    if (*self.blocks.at(block) == ABSENT) {
+      const number = self.found.len()
+      self.blocks.asMutSlice()[block] = number
+      try self.found.push(block)
+      const parameters = self.f.block(block).parameters.asSlice()
+      for (var i = 0usize; i < parameters.len; i++) {
+        var made = ContentHash.stream()
+        made.appendByte(1)
+        made.appendWord(@cast<u64>(number), 8)
+        made.appendWord(@cast<u64>(i), 8)
+        const kind = self.f.kindOf(parameters[i])
+        addValue(&mut made, &kind)
+        self.values.asMutSlice()[@cast<usize>(parameters[i])] = .Some(made.finish())
+      }
+    }
+    out.appendWord(@cast<u64>(*self.blocks.at(block)), 8)
+    return .Ok(true)
+  }
+
+  fn valueOf(self: &mut Self, value: u64) -> Result<ContentHash, AllocError> {
+    if (value == none()) { return .Ok(ContentHash { .high = 0, .low = 0 }) }
+    if let .Some(known) = self.values.at(@cast<usize>(value)) { return .Ok(*known) }
+    var out = ContentHash.stream()
+    out.appendByte(2)
+    if (self.f.valueRef(value).definition == .Const) {
+      const constant = self.f.constantOf(value)
+      const kind = self.f.kindOf(value)
+      addValue(&mut out, &kind)
+      addValue(&mut out, &constant.form)
+      addValue(&mut out, &constant.nonNull)
+      out.appendWord(constant.low, 8)
+      out.appendWord(constant.high, 8)
+      if (constant.form != .Bits) { try self.addSymbol(&mut out, constant.symbol) }
+    } else {
+      // Only the code of a clause can have made it.
+      self.out.isBroken = true
+    }
+    const hash = out.finish()
+    self.values.asMutSlice()[@cast<usize>(value)] = .Some(hash)
+    return .Ok(hash)
+  }
+
+  fn add(self: &mut Self, out: &mut HashStream, value: u64) -> Result<bool, AllocError> {
+    const hash = try self.valueOf(value)
+    out.appendWord(hash.high, 8)
+    out.appendWord(hash.low, 8)
+    return .Ok(true)
+  }
+
+  fn addAbi(self: &Self, out: &mut HashStream, abi: usize) -> bool {
+    if (abi == ABSENT) { return true }
+    const f = self.f
+    const all = f.callAbi(abi)
+    addValue(out, &all.callingConvention)
+    addValue(out, &all.resultExtension)
+    addValue(out, &all.resultClass)
+    addValue(out, &all.resultSize)
+    const parameters = f.callParameterAbisOf(abi)
+    for (var p = 0usize; p < parameters.len; p++) {
+      addValue(out, &parameters[p])
+      const class = f.callParameterValueClass(abi, p)
+      addValue(out, &class)
+    }
+    return true
+  }
+
+  // What the fields of an operation stand for, where they are positions in tables of the function.
+  fn addOperation(self: &mut Self, out: &mut HashStream, operation: Operation) -> Result<bool, AllocError> {
+    out.appendWord(@cast<u64>(Type.tagOf(operation)), 2)
+    match operation {
+      .SlotAddress { slot } => { _ = self.addSlot(out, slot) },
+      .SlotStart { slot } => { _ = self.addSlot(out, slot) },
+      .SlotEnd { slot } => { _ = self.addSlot(out, slot) },
+      .BlockAddress { block } => { _ = try self.addBlock(out, block) },
+      .Call { symbol, fixed, abi, returnsTwice } => {
+        try self.addSymbol(out, symbol)
+        addValue(out, &fixed)
+        _ = self.addAbi(out, abi)
+        addValue(out, &returnsTwice)
+      },
+      .CallIndirect { fixed, abi, returnsTwice } => {
+        addValue(out, &fixed)
+        _ = self.addAbi(out, abi)
+        addValue(out, &returnsTwice)
+      },
+      .Check { symbol, word, inclusive } => {
+        if (symbol != ABSENT) { try self.addSymbol(out, symbol) }
+        addValue(out, &word)
+        addValue(out, &inclusive)
+      },
+      .Shuffle { start, count } => {
+        const mask = self.f.immediatesAt(start, count)
+        for (var i = 0usize; i < mask.len; i++) { out.appendWord(mask[i], 8) }
+      },
+      .InlineAsm { index, .. } => {
+        const code = self.f.asmAt(index)
+        addText(out, code.template.asBytes())
+        addText(out, code.constraints.asBytes())
+        addText(out, code.clobbers.asBytes())
+      },
+      _ => { addValue(out, &operation) },
+    }
+    return .Ok(true)
+  }
+
+  fn step(self: &mut Self, out: HashStream, place: u64) -> Result<bool, AllocError> {
+    return self.out.steps.push(Step { .hash = out.finish(), .place = place })
+  }
+
+  fn readInstruction(self: &mut Self, at: usize) -> Result<bool, AllocError> {
+    const f = self.f
+    const inst = f.instructionRef(at)
+    if (inst.removed) { return .Ok(true) }
+    const operands = f.operandsOfInst(inst)
+    // A condition next to clauses is made a `bool` and a flag again.
+    match inst.operation {
+      .Cast { operation } => {
+        if (operation == .ZExt && f.kindOf(operands[0]).equals(Kind.flag())) { self.flags.asMutSlice()[@cast<usize>(inst.result)] = operands[0] }
+      },
+      .Compare { predicate } => {
+        if (predicate == .Ne && f.isBits(operands[1]) && f.constantRef(operands[1]).low == 0 && *self.flags.at(@cast<usize>(operands[0])) != none()) {
+          const flag = try self.valueOf(*self.flags.at(@cast<usize>(operands[0])))
+          self.values.asMutSlice()[@cast<usize>(inst.result)] = .Some(flag)
+          return .Ok(true)
+        }
+      },
+      _ => {},
+    }
+    var out = ContentHash.stream()
+    out.appendByte(3)
+    try self.addOperation(&mut out, inst.operation)
+    addValue(&mut out, &inst.kind)
+    addValue(&mut out, &inst.secondKind)
+    addValue(&mut out, &inst.thirdKind)
+    addValue(&mut out, &inst.fourthKind)
+    out.appendWord(@cast<u64>(operands.len), 8)
+    for (var i = 0usize; i < operands.len; i++) { try self.add(&mut out, operands[i]) }
+    const isPure = inst.operation.isPure() && !inst.operation.canTrap(inst.kind.isInteger())
+    var made = out
+    if (!isPure) {
+      try self.step(out, inst.place)
+      made = ContentHash.stream()
+      made.appendByte(4)
+      made.appendWord(@cast<u64>(self.out.steps.len()), 8)
+    }
+    for (var r = 0usize; r < inst.resultCount(); r++) {
+      var one = made
+      one.appendWord(@cast<u64>(r), 8)
+      self.values.asMutSlice()[@cast<usize>(inst.result) + r] = .Some(one.finish())
+    }
+    return .Ok(true)
+  }
+
+  fn addEdge(self: &mut Self, out: &mut HashStream, last: &Block, edge: usize) -> Result<bool, AllocError> {
+    const to = last.edges.at(edge)
+    try self.addBlock(out, to.block)
+    for (var i = 0usize; i < to.arguments.len(); i++) { try self.add(out, *to.arguments.at(i)) }
+    return .Ok(true)
+  }
+
+  // Reads the code from `first` to where it parts or meets other code.
+  fn readFrom(self: &mut Self, first: usize) -> Result<bool, AllocError> {
+    const f = self.f
+    var block = first
+    while (true) {
+      const way = self.leave(block)
+      if (*self.ends.at(block) == ABSENT) {
+        const ids = f.block(block).instructions.asSlice()
+        for (var i = 0usize; i < ids.len; i++) { try self.readInstruction(ids[i]) }
+      }
+      const last = f.block(way[0])
+      var out = ContentHash.stream()
+      if (way[1] != ABSENT) {
+        const edge = last.edges.at(way[1])
+        if (*self.edges.at(edge.block) == 1 && *self.blocks.at(edge.block) == ABSENT && f.blockAddressTag(edge.block) == 0) {
+          const parameters = f.block(edge.block).parameters.asSlice()
+          for (var i = 0usize; i < parameters.len; i++) {
+            const argument = *edge.arguments.at(i)
+            const hash = try self.valueOf(argument)
+            self.values.asMutSlice()[@cast<usize>(parameters[i])] = .Some(hash)
+            const flag = *self.flags.at(@cast<usize>(argument))
+            self.flags.asMutSlice()[@cast<usize>(parameters[i])] = flag
+          }
+          block = edge.block
+          continue
+        }
+        out.appendByte(5)
+        try self.addEdge(&mut out, last, way[1])
+      } else {
+        out.appendByte(6)
+        addValue(&mut out, &last.exit)
+        try self.add(&mut out, last.value)
+        try self.add(&mut out, last.secondValue)
+        try self.add(&mut out, last.thirdValue)
+        try self.add(&mut out, last.fourthValue)
+        for (var i = 0usize; i < last.cases.len(); i++) { out.appendWord(*last.cases.at(i), 8) }
+        for (var e = 0usize; e < last.edges.len(); e++) { try self.addEdge(&mut out, last, e) }
+      }
+      return self.step(out, last.place)
+    }
+  }
+
+  fn readHeader(self: &mut Self) -> Result<bool, AllocError> {
+    const f = self.f
+    var out = ContentHash.stream()
+    addText(&mut out, f.targetFeatures())
+    addValue(&mut out, &f.addressBits)
+    addValue(&mut out, &f.callingConvention)
+    addValue(&mut out, &f.variadic)
+    addValue(&mut out, &f.inboundsIndex)
+    addValue(&mut out, &f.strictFloat)
+    addValue(&mut out, &f.resultExtension)
+    addValue(&mut out, &f.resultClass)
+    addValue(&mut out, &f.result)
+    addValue(&mut out, &f.secondResultKind)
+    addValue(&mut out, &f.thirdResultKind)
+    addValue(&mut out, &f.fourthResultKind)
+    const arguments = f.arguments.asSlice()
+    for (var i = 0usize; i < arguments.len; i++) {
+      const kind = f.kindOf(arguments[i])
+      const abi = f.argumentAbi(i)
+      const class = f.argumentValueClass(i)
+      addValue(&mut out, &kind)
+      addValue(&mut out, &abi)
+      addValue(&mut out, &class)
+      out.appendWord(f.reachOf(arguments[i]), 8)
+      out.appendWord(f.readReachOf(arguments[i]), 8)
+      out.appendByte(f.isExclusive(arguments[i]) ? 1 : 0)
+      var made = ContentHash.stream()
+      made.appendByte(7)
+      made.appendWord(@cast<u64>(i), 8)
+      self.values.asMutSlice()[@cast<usize>(arguments[i])] = .Some(made.finish())
+    }
+    return self.step(out, f.block(0).startPlace)
+  }
+}
+
+fn outlineOf(a: AllocRef, f: &SsaFunction) -> Result<Outline, AllocError> {
+  var reader = try Reader.new(a, f)
+  try reader.findClauses()
+  try reader.countEdges()
+  try reader.readHeader()
+  var unused = ContentHash.stream()
+  try reader.addBlock(&mut unused, 0)
+  for (var i = 0usize; i < reader.found.len(); i++) { try reader.readFrom(*reader.found.at(i)) }
+  const empty = Outline { .steps = Vec<Step>.new(a), .symbols = Vec<u32>.new(a), .isBroken = true }
+  return .Ok(replace(&mut reader.out, empty))
+}
+
+// Where `left` does something else than `right`, or nothing if they do the same.
+fn difference(left: &Outline, right: &Outline) -> Option<u64> {
+  const a = left.steps.asSlice()
+  const b = right.steps.asSlice()
+  for (var i = 0usize; i < a.len; i++) {
+    if (i == b.len || !a[i].hash.eq(b[i].hash)) { return .Some(a[i].place) }
+  }
+  if (a.len != b.len || left.isBroken || right.isBroken || left.symbols.len() != right.symbols.len()) { return .Some(a[a.len - 1].place) }
+  return .None
+}
+
+fn isSameData(left: &DataObject, right: &DataObject) -> bool {
+  if (left.alignment != right.alignment || left.local != right.local || left.readonly != right.readonly
+    || !eq(left.image.asBytes(), right.image.asBytes()) || left.pointers.len() != right.pointers.len()) { return false }
+  for (var i = 0usize; i < left.pointers.len(); i++) {
+    const a = left.pointers.at(i)
+    const b = right.pointers.at(i)
+    if (a.offset != b.offset || a.addend != b.addend || a.size != b.size || a.blockTag != b.blockTag) { return false }
+  }
+  return true
+}
+
+/// Where the code and data of a module are, by symbol.
+owned struct Places {
+  functions: HashMap<u32, usize>,
+  objects: HashMap<u32, usize>,
+}
+
+fn placesOf(a: AllocRef, unit: &Unit, names: &mut IdentTable) -> Result<Places, AllocError> {
+  var places = Places { .functions = HashMap<u32, usize>.new(a), .objects = HashMap<u32, usize>.new(a) }
+  for (var i = 0usize; i < unit.functions.len(); i++) { _ = try places.functions.insert(try names.intern(unit.functions.at(i).name()), i) }
+  for (var i = 0usize; i < unit.objects.len(); i++) { _ = try places.objects.insert(try names.intern(unit.objects.at(i).symbol.asBytes()), i) }
+  return .Ok(places)
+}
+
+fn found(places: &HashMap<u32, usize>, name: u32) -> usize {
+  return match places.get(&name) { .Some(at) => *at, .None => ABSENT }
+}
+
+/// The symbols of a module with clauses, and those of the same module without them.
+owned struct Pairs {
+  names: IdentTable,
+  // What each one is called on the other side.
+  plain: HashMap<u32, u32>,
+  whole: HashMap<u32, u32>,
+  work: Vec<[2]u32>,
+  // The start of the last function that was compared. What is data now came up there, or in one before it.
+  at: u64,
+}
+
+impl Pairs {
+  /// Notes that both stand at the same place. False if one of them already stood for something else.
+  fn add(self: &mut Self, whole: &[u8], plain: &[u8]) -> Result<bool, AllocError> {
+    const left = try self.names.intern(whole)
+    const right = try self.names.intern(plain)
+    if let .Some(known) = self.plain.get(&left) { return .Ok(*known == right) }
+    if let .Some(known) = self.whole.get(&right) { return .Ok(*known == left) }
+    _ = try self.plain.insert(left, right)
+    _ = try self.whole.insert(right, left)
+    try self.work.push([2]u32 { left, right })
+    return .Ok(true)
+  }
+}
+
+/// A module with its clauses and without, and what was found out about both.
+owned struct Comparison<'a> {
+  _a: AllocRef,
+  _unit: &'a Unit,
+  _plain: &'a Unit,
+  _here: Places,
+  _there: Places,
+  _pairs: Pairs,
+}
+
+impl<'a> Comparison<'a> {
+  // Compares all pairs and what they lead to. Gives the place in `_unit` where they differ, or that of the function that leads there.
+  fn run(self: &mut Self) -> Result<Option<u64>, AllocError> {
+    while let .Some(pair) = self._pairs.work.pop() {
+      const left = found(&self._here.functions, pair[0])
+      const right = found(&self._there.functions, pair[1])
+      if (left != ABSENT && right != ABSENT) {
+        const f = self._unit.functions.at(left)
+        const g = self._plain.functions.at(right)
+        self._pairs.at = f.block(0).startPlace
+        const mine = try outlineOf(self._a, f)
+        const other = try outlineOf(self._a, g)
+        if let .Some(place) = difference(&mine, &other) { return .Ok(.Some(place)) }
+        for (var i = 0usize; i < mine.symbols.len(); i++) {
+          const name = f.symbolName(@cast<usize>(*mine.symbols.at(i)))
+          if (!try self._pairs.add(name, g.symbolName(@cast<usize>(*other.symbols.at(i))))) { return .Ok(.Some(f.block(0).startPlace)) }
+        }
+        continue
+      }
+      const data = found(&self._here.objects, pair[0])
+      const otherData = found(&self._there.objects, pair[1])
+      if (left != ABSENT || right != ABSENT || (data == ABSENT) != (otherData == ABSENT)) { return .Ok(.Some(self._pairs.at)) }
+      if (data == ABSENT) {
+        if (pair[0] != pair[1]) { return .Ok(.Some(self._pairs.at)) }
+        continue
+      }
+      const object = self._unit.objects.at(data)
+      const otherObject = self._plain.objects.at(otherData)
+      if (!isSameData(object, otherObject)) { return .Ok(.Some(self._pairs.at)) }
+      for (var i = 0usize; i < object.pointers.len(); i++) {
+        if (!try self._pairs.add(object.pointers.at(i).symbol.asBytes(), otherObject.pointers.at(i).symbol.asBytes())) { return .Ok(.Some(self._pairs.at)) }
+      }
+    }
+    return .Ok(.None)
+  }
+
+  // Pairs the functions that the source names. A closure follows from the function that it is in.
+  fn pairNames(self: &mut Self) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self._plain.functions.len(); i++) {
+      const name = self._plain.functions.at(i).name()
+      if (!self._plain.hasHome(name) || found(&self._here.functions, try self._pairs.names.intern(name)) == ABSENT) { continue }
+      try self._pairs.add(name, name)
+    }
+    return .Ok(true)
+  }
+
+  // Pairs the instances that are left. Their names have a part that depends on the whole text of the generic function.
+  fn pairInstances(self: &mut Self) -> Result<bool, AllocError> {
+    for (var i = 0usize; i < self._plain.functions.len(); i++) {
+      const name = self._plain.functions.at(i).name()
+      if (!self._plain.hasHome(name) || self._pairs.whole.contains(&(try self._pairs.names.intern(name)))) { continue }
+      const key = match try self._plain.instanceKey(name) { .Some(found) => found, .None => { return .Ok(false) } }
+      var isFound = false
+      for (var f = 0usize; f < self._unit.functions.len() && !isFound; f++) {
+        const other = self._unit.functions.at(f).name()
+        if (self._pairs.plain.contains(&(try self._pairs.names.intern(other)))) { continue }
+        const otherKey = match try self._unit.instanceKey(other) { .Some(found) => found, .None => { continue } }
+        if (!eq(key.asBytes(), otherKey.asBytes())) { continue }
+        isFound = true
+        try self._pairs.add(other, name)
+      }
+      if (!isFound) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  // The start of a function that was compared with nothing. Only clauses can be the reason for an instance that the
+  // program does not have.
+  fn unpaired(self: &mut Self) -> Result<Option<u64>, AllocError> {
+    for (var i = 0usize; i < self._unit.functions.len(); i++) {
+      const f = self._unit.functions.at(i)
+      if (endsWith(f.name(), CONTRACT) || !self._unit.hasHome(f.name()) || Type.isVariant(&(try self._unit.instanceKey(f.name())), .Some)) { continue }
+      if (!self._pairs.plain.contains(&(try self._pairs.names.intern(f.name())))) { return .Ok(.Some(f.block(0).startPlace)) }
+    }
+    return .Ok(.None)
+  }
+}
+
+// Compares what the module has with what it has without clauses. Gives the place in `unit` where they differ.
+fn compare(a: AllocRef, unit: &Unit, plain: &Unit) -> Result<Option<u64>, AllocError> {
+  var names = try IdentTable.new(a)
+  const here = try placesOf(a, unit, &mut names)
+  const there = try placesOf(a, plain, &mut names)
+  var both = Comparison {
+    ._a = a, ._unit = unit, ._plain = plain, ._here = here, ._there = there,
+    ._pairs = Pairs { .names = names, .plain = HashMap<u32, u32>.new(a), .whole = HashMap<u32, u32>.new(a), .work = Vec<[2]u32>.new(a), .at = 0 },
+  }
+  try both.pairNames()
+  if let .Some(place) = try both.run() { return .Ok(.Some(place)) }
+  if (!try both.pairInstances()) { return .Ok(.Some(0)) }
+  if let .Some(place) = try both.run() { return .Ok(.Some(place)) }
+  return both.unpaired()
+}
+
+/// The modules to compare, and where the cache keeps that they were the same.
+pub owned struct Task {
+  pub ids: Vec<u32>,
+  keys: Vec<Key128>,
+}
+
+const SAME: str = "same"
+
+/// The modules of `loader` that may do something else without clauses, or none if no function has clauses at a loop. Those
+/// that a run before found to be the same are left out. Call it before `Loader.seal`.
+pub fn plan(a: AllocRef, loader: &mut Loader, persist: &PersistCache) -> Result<Task, AllocError> {
+  var task = Task { .ids = Vec<u32>.new(a), .keys = Vec<Key128>.new(a) }
+  const open = try loader.openIds()
+  var isNeeded = false
+  for (var i = 0usize; i < open.len(); i++) {
+    const id = *open.at(i)
+    var key = ContentHash.stream()
+    addText(&mut key, "silk-twin-v1")
+    const sources = try loader.sourcesOf(id)
+    addValue(&mut key, &sources)
+    const unit = loader.unit(id)
+    for (var f = 0usize; f < unit.functions.len(); f++) {
+      if (hasClauses(unit.functions.at(f))) { isNeeded = true }
+      addText(&mut key, unit.functions.at(f).name())
+    }
+    const hash = key.finish()
+    const made = Key128 { .high = hash.high, .low = hash.low }
+    if let .Some(known) = persist.proof(made) { if (eq(known, SAME)) { continue } }
+    try task.ids.push(id)
+    try task.keys.push(made)
+  }
+  if (!isNeeded) { task.ids.clear() }
+  return .Ok(task)
+}
+
+/// Lowers in `plain`, which reads the modules without their clauses, what `loader` has of the modules of `task`, and compares
+/// both. Those of `scope` also have an instance of each of the functions `generic` of the modules `owners` that they use.
+/// False if they are not the same program. Call it before `Loader.seal`.
+pub fn check(
+  b: BuildCtx, loader: &mut Loader, plain: &mut Loader, task: &Task, generic: &[GenericContract], owners: &[u32], scope: &[u32],
+  persist: &mut PersistCache, errors: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  const a = b.alloc
+  const ids = &task.ids
+  var users = Vec<u32>.new(a)
+  for (var i = 0usize; i < scope.len; i++) {
+    for (var k = 0usize; k < ids.len(); k++) { if (scope[i] == *ids.at(k)) { try users.push(scope[i]) } }
+  }
+  if (generic.len != 0 && !try plain.wantInstances(generic, owners, users.asSlice(), persist, errors)) { return .Ok(false) }
+  if (!try plain.open(ids.asSlice(), persist, errors)) { return .Ok(false) }
+  // An instance of a generic function is only known once its caller is there.
+  for (var isMore = true; isMore;) {
+    isMore = false
+    for (var i = 0usize; i < ids.len(); i++) {
+      const id = *ids.at(i)
+      const unit = loader.unit(id)
+      for (var f = 0usize; f < unit.functions.len(); f++) {
+        const name = unit.functions.at(f).name()
+        if (endsWith(name, CONTRACT) || !unit.hasHome(name)) { continue }
+        if (try plain.wantNew(id, name)) { isMore = true }
+      }
+    }
+    if (isMore && !try plain.lower(persist, errors)) { return .Ok(false) }
+  }
+  var isSame = true
+  for (var i = 0usize; i < ids.len(); i++) {
+    const unit: &Unit = loader.unit(*ids.at(i))
+    if let .Some(place) = try compare(a, unit, plain.unit(*ids.at(i))) {
+      isSame = false
+      const file = place == 0 ? unit.file() : unit.fileOf(place)
+      try appendDiagnostic(errors, file, @cast<u32>((place >> 24) & 0xFFFFFF), @cast<u32>(place & 0xFFFFFF), DiagCode.ContractEffect, MESSAGE)
+      continue
+    }
+    if (persist.isEnabled()) { try persist.storeProof(*task.keys.at(i), SAME) }
+  }
+  return .Ok(isSame)
+}
