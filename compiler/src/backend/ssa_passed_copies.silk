@@ -1,0 +1,370 @@
+//! Passes a record by value from where it was copied, not from the copy.
+//!
+//! `fn length(s: Segment)` called with an element of a list, or a function with such a parameter that is inlined and
+//! passes it on, copies the record to a local variable first. The call makes a copy of its own, so the local variable is
+//! only there for the fields that are read beside it. When the call takes the record from where it came, no address of the
+//! variable is given away, and `ssa_promotion.promote` can turn what is left of it into values. LLVM's `MemCpyOpt.cpp`
+//! does this in `processByValArgument`. There the copy is one instruction; here it may be in its fields already.
+//!
+//! # When to use
+//! Run [`forward`] before a promotion, once equal addresses are one value. For code that calls with the copies of its own
+//! backend: LLVM asks for an alignment that nobody knows here.
+import backend.ssa_function { Cast, Kind, Operation, ParameterAbi, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_memory { Place, escapes, mayAlias, placeOf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { AbiExtension, CallingConvention }
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+// Bytes of a record.
+const MOST_BYTES: u64 = 512
+// Instructions between the copy and the call.
+const MOST_STEPS: usize = 400
+const MOST_WRITES: usize = 32
+
+// An address as another one and how far past it.
+struct Spot { address: u64, offset: u64 }
+
+fn spotOf(f: &SsaFunction, address: u64, offset: u64) -> Spot {
+  var s: Spot = { .address = address, .offset = offset }
+  while (true) {
+    const id = f.producerOf(s.address)
+    if (id == NONE) { break }
+    if let Operation.Offset { offset: more } = f.instructionRef(id).operation {
+      s.address = f.operandsOf(id)[0]
+      s.offset += more
+    } else { break }
+  }
+  return s
+}
+
+// Memory that something between the copy and the call writes.
+struct Written { place: Place, size: u64 }
+
+// What is known about the copy, going up from the call.
+owned struct Search {
+  slot: usize,
+  size: u64,
+  // By byte: whether a write further down was the last one there.
+  isWritten: Vec<bool>,
+  left: u64,
+  // Where the record comes from, once one of its parts was found.
+  isFound: bool,
+  from: Spot,
+  // The reads of its parts that were not passed yet.
+  reads: Vec<usize>,
+  writes: Vec<Written>,
+}
+
+fn mayWrite(f: &SsaFunction, s: &Search, w: &Written, escaped: &[bool], captured: &[bool]) -> bool {
+  return mayAlias(placeOf(f, s.from.address, s.from.offset), s.size, w.place, w.size, escaped, captured, f.addressBits)
+}
+
+// Notes a write beside the copy. Answers whether the record may still be what it was.
+fn noteWrite(f: &SsaFunction, s: &mut Search, w: Written, escaped: &[bool], captured: &[bool]) -> Result<bool, AllocError> {
+  if (s.isFound) { return .Ok(!mayWrite(f, s, &w, escaped, captured)) }
+  if (s.writes.len() == MOST_WRITES) { return .Ok(false) }
+  try s.writes.push(w)
+  return .Ok(true)
+}
+
+// Takes the `count` bytes written `at` bytes into the copy, which came from `from`. Answers whether that fits.
+fn takePart(f: &SsaFunction, s: &mut Search, at: u64, count: u64, from: Spot, escaped: &[bool], captured: &[bool]) -> Result<bool, AllocError> {
+  const start: Spot = { .address = from.address, .offset = from.offset - at }
+  const place = placeOf(f, start.address, start.offset)
+  if (place.form == .Slot && place.base == @cast<u64>(s.slot)) { return .Ok(false) }
+  if (s.isFound) {
+    if (s.from.address != start.address || s.from.offset != start.offset) { return .Ok(false) }
+  } else {
+    s.isFound = true
+    s.from = start
+    for (var i = 0usize; i < s.writes.len(); i++) { if (mayWrite(f, s, s.writes.at(i), escaped, captured)) { return .Ok(false) } }
+  }
+  for (var i = at; i < at + count; i++) { s.isWritten.asMutSlice()[@cast<usize>(i)] = true }
+  s.left -= count
+  return .Ok(true)
+}
+
+// Whether the `count` bytes `at` bytes into the copy are all still unknown, or all overwritten further down, or neither.
+enum Part { New, Gone, Mixed }
+
+fn partOf(s: &Search, at: u64, count: u64) -> Part {
+  if (at > s.size || count > s.size - at) { return Part.Mixed }
+  var gone = 0u64
+  for (var i = at; i < at + count; i++) { if (*s.isWritten.at(@cast<usize>(i))) { gone++ } }
+  return gone == 0 ? Part.New : gone == count ? Part.Gone : Part.Mixed
+}
+
+fn slotOfLife(operation: Operation) -> usize {
+  if let Operation.SlotStart { slot } = operation { return slot }
+  if let Operation.SlotEnd { slot } = operation { return slot }
+  return NONE
+}
+
+// Goes up from instruction `end` of `block` to where the whole copy was made. Answers whether the record is still there
+// unchanged when the call runs.
+fn search(f: &SsaFunction, graph: &SsaGraph, s: &mut Search, block: usize, end: usize, escaped: &[bool], captured: &[bool]) -> Result<bool, AllocError> {
+  var b = block
+  var at = end
+  var steps = 0usize
+  while (true) {
+    while (at > 0) {
+      at--
+      const id = f.block(b).instructions.asSlice()[at]
+      const inst = f.instructionRef(id)
+      if (inst.removed) { continue }
+      steps++
+      if (steps > MOST_STEPS) { return .Ok(false) }
+      const operands = f.operandsOf(id)
+      match inst.operation {
+        Operation.Load { isVolatile, .. } => {
+          if (isVolatile) { return .Ok(false) }
+          var i = 0usize
+          while (i < s.reads.len() && *s.reads.at(i) != id) { i++ }
+          if (i < s.reads.len()) { _ = s.reads.remove(i) }
+        },
+        Operation.Store { offset, isVolatile, .. } => {
+          const count = @cast<u64>(f.kindOf(operands[0]).storeSize())
+          const place = placeOf(f, operands[1], offset)
+          if (isVolatile) { return .Ok(false) }
+          if (place.form != .Slot || place.base != @cast<u64>(s.slot)) {
+            if (!(try noteWrite(f, s, Written { .place = place, .size = count }, escaped, captured))) { return .Ok(false) }
+            continue
+          }
+          if (!place.known) { return .Ok(false) }
+          match partOf(s, place.offset, count) {
+            Part.Gone => { continue },
+            Part.Mixed => { return .Ok(false) },
+            Part.New => {},
+          }
+          var value = operands[0]
+          var read = f.producerOf(value)
+          while (read != NONE) {
+            if let Operation.Cast { operation } = f.instructionRef(read).operation {
+              if (operation != Cast.Bitcast) { return .Ok(false) }
+              value = f.operandsOf(read)[0]
+              read = f.producerOf(value)
+            } else { break }
+          }
+          if (read == NONE || @cast<u64>(f.kindOf(value).storeSize()) != count) { return .Ok(false) }
+          if let Operation.Load { offset: far, isVolatile: isWatched, .. } = f.instructionRef(read).operation {
+            if (isWatched) { return .Ok(false) }
+            const from = spotOf(f, f.operandsOf(read)[0], far)
+            if (!(try takePart(f, s, place.offset, count, from, escaped, captured))) { return .Ok(false) }
+            try s.reads.push(read)
+          } else { return .Ok(false) }
+        },
+        Operation.CopyBytes { size, isVolatile } => {
+          const place = placeOf(f, operands[0], 0)
+          if (isVolatile) { return .Ok(false) }
+          if (place.form != .Slot || place.base != @cast<u64>(s.slot)) {
+            if (!(try noteWrite(f, s, Written { .place = place, .size = size }, escaped, captured))) { return .Ok(false) }
+            continue
+          }
+          if (!place.known) { return .Ok(false) }
+          match partOf(s, place.offset, size) {
+            Part.Gone => { continue },
+            Part.Mixed => { return .Ok(false) },
+            Part.New => {},
+          }
+          if (!(try takePart(f, s, place.offset, size, spotOf(f, operands[1], 0), escaped, captured))) { return .Ok(false) }
+        },
+        Operation.Fill { size, isVolatile, .. } => {
+          const place = placeOf(f, operands[0], 0)
+          if (isVolatile || (place.form == .Slot && place.base == @cast<u64>(s.slot))) { return .Ok(false) }
+          if (!(try noteWrite(f, s, Written { .place = place, .size = size }, escaped, captured))) { return .Ok(false) }
+        },
+        // Another variable that lives there has nothing in it yet, or no more.
+        Operation.SlotStart { .. } | Operation.SlotEnd { .. } => {
+          const slot = slotOfLife(inst.operation)
+          if (slot == s.slot) {
+            if (s.left != 0) { return .Ok(false) }
+            continue
+          }
+          const place: Place = { .form = .Slot, .known = true, .base = @cast<u64>(slot), .offset = 0 }
+          if (!(try noteWrite(f, s, Written { .place = place, .size = f.slot(slot).size }, escaped, captured))) { return .Ok(false) }
+        },
+        _ => { if (inst.operation.hasSideEffects() || inst.operation.canTrap(true)) { return .Ok(false) } },
+      }
+      if (s.left == 0 && s.reads.isEmpty()) { return .Ok(true) }
+    }
+    const before = graph.predecessorsOf(b)
+    if (before.len != 1 || b == 0 || !graph.reaches(before[0])) { return .Ok(false) }
+    b = before[0]
+    at = f.block(b).instructions.len()
+  }
+  return .Ok(false)
+}
+
+// Marks the slots that something else than an access or a call by value has the address of.
+fn markShared(f: &SsaFunction, shared: &mut [bool]) {
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      const operands = f.operandsOf(ids[i])
+      var params: &[ParameterAbi] = {}
+      match inst.operation {
+        Operation.Load { .. } | Operation.CopyBytes { .. } | Operation.Fill { .. } | Operation.Offset { .. } => { continue },
+        Operation.Call { abi, .. } => { if (abi != NONE) { params = f.callParameterAbisOf(abi) } },
+        _ => {},
+      }
+      const isStore = Type.isVariant(&inst.operation, .Store)
+      const isIndex = Type.isVariant(&inst.operation, .Index)
+      for (var k = 0usize; k < operands.len; k++) {
+        if ((isStore && k == 1) || (isIndex && k == 0) || (k < params.len && params[k].byvalSize != 0)) { continue }
+        markAddress(f, operands[k], shared)
+      }
+    }
+    const end = f.block(b)
+    const values: [4]u64 = { end.value, end.secondValue, end.thirdValue, end.fourthValue }
+    for (var k = 0usize; k < 4; k++) { markAddress(f, values[k], shared) }
+    for (var e = 0usize; e < end.edges.len(); e++) {
+      const passed = end.edges.asSlice()[e].arguments.asSlice()
+      for (var k = 0usize; k < passed.len; k++) { markAddress(f, passed[k], shared) }
+    }
+  }
+}
+
+fn markAddress(f: &SsaFunction, value: u64, shared: &mut [bool]) {
+  if (value == none() || !f.kindOf(value).isAddress()) { return }
+  const place = placeOf(f, value, 0)
+  if (place.form == .Slot) { shared[@cast<usize>(place.base)] = true }
+}
+
+fn passesRecords(f: &SsaFunction) -> bool {
+  for (var i = 0usize; i < f.callAbiCount(); i++) {
+    const params = f.callParameterAbisOf(i)
+    for (var k = 0usize; k < params.len; k++) { if (params[k].byvalSize != 0 && params[k].byvalSize <= MOST_BYTES) { return true } }
+  }
+  return false
+}
+
+/// Has calls take records by value from where local copies of them came from. Answers whether any call does now.
+pub fn forward(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.slotCount() == 0 || f.hasReturnsTwice() || !passesRecords(f)) { return .Ok(false) }
+  const a = f.allocator()
+  var shared = try Vec<bool>.zeroed(a, f.slotCount())
+  markShared(f, shared.asMutSlice())
+  var escaped = Vec<bool>.new(a)
+  var captured = Vec<bool>.new(a)
+  _ = try escapes(f, graph, &mut escaped, &mut captured)
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      if (f.instructionRef(id).removed) { continue }
+      var abi = NONE
+      if let Operation.Call { abi: used, .. } = f.instructionRef(id).operation { abi = used }
+      if (abi == NONE) { continue }
+      const count = f.callParameterAbisOf(abi).len
+      for (var k = 0usize; k < count && k < f.operandsOf(id).len; k++) {
+        const size = f.callParameterAbisOf(abi)[k].byvalSize
+        if (size == 0 || size > MOST_BYTES) { continue }
+        const place = placeOf(f, f.operandsOf(id)[k], 0)
+        if (place.form != .Slot || !place.known || place.offset != 0 || *shared.at(@cast<usize>(place.base))) { continue }
+        var s = Search {
+          .slot = @cast<usize>(place.base), .size = size, .isWritten = try Vec<bool>.zeroed(a, @cast<usize>(size)), .left = size, .isFound = false,
+          .from = { .address = none(), .offset = 0 }, .reads = Vec<usize>.new(a), .writes = Vec<Written>.new(a),
+        }
+        if (!(try search(f, graph, &mut s, b, i, escaped.asSlice(), captured.asSlice()))) { continue }
+        var from = s.from.address
+        if (s.from.offset != 0) {
+          const base: [1]u64 = { from }
+          const line = f.instructionRef(id).place
+          from = try f.insertInstruction(b, i, Operation.Offset { .offset = s.from.offset }, Kind.address(64), base[..], line)
+          i++
+        }
+        f.setOperand(id, k, from)
+        changed = true
+      }
+    }
+  }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // What comes between the copy and the call.
+  enum Between { Nothing, StoreElsewhere, StoreThere, Call }
+
+  // `var s = list[i]; if (isRare) use(s);` in 24 bytes, whose fields come one by one or all at once.
+  fn testPassed(between: Between, isWhole: bool, isKept: bool) -> bool {
+    const a = testAlloc()
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const list = expectOk(f.argument(Kind.address(64)))
+    const index = expectOk(f.argument(word))
+    const isRare = expectOk(f.argument(Kind.flag()))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const slot = expectOk(f.declareSlot(24, 8))
+    const other = expectOk(f.declareSlot(8, 8))
+    f.startBlock(0)
+    const element = expectOk(f.indexed(list, index))
+    const from = expectOk(f.offset(element, 8))
+    const to = expectOk(f.slotAddress(slot))
+    if (isWhole) { _ = expectOk(f.copyBytes(to, from, 24)) }
+    else {
+      const first = expectOk(f.load(word, from, 0, 8))
+      const second = expectOk(f.load(word, element, 16, 8))
+      const third = expectOk(f.load(word, from, 16, 8))
+      _ = expectOk(f.slotStart(slot))
+      const number = expectOk(f.cast(Cast.Bitcast, third, Kind.floating(64)))
+      _ = expectOk(f.store(number, to, 16, 8))
+      _ = expectOk(f.store(first, to, 0, 8))
+      _ = expectOk(f.store(second, to, 8, 8))
+    }
+    _ = expectOk(f.branchIf(isRare, 1, 2))
+    f.startBlock(1)
+    const none32 = expectOk(f.integer(64, 0))
+    var params: [1]ParameterAbi = { ParameterAbi.plain() }
+    const abi = expectOk(f.addCallAbi(CallingConvention.C, AbiExtension.None, params[..]))
+    match between {
+      .Nothing => {},
+      .StoreElsewhere => {
+        const beside = expectOk(f.slotAddress(other))
+        _ = expectOk(f.store(none32, beside, 0, 8))
+      },
+      .StoreThere => { _ = expectOk(f.store(none32, list, 0, 8)) },
+      .Call => {
+        var args: [1]u64 = { list }
+        _ = expectOk(f.callWithAbi("other", args[..], Kind.unit(), Kind.unit(), abi))
+      },
+    }
+    if (isKept) {
+      // Who has the address of the copy may change it in any call.
+      var args: [1]u64 = { to }
+      _ = expectOk(f.callWithAbi("keep", args[..], Kind.unit(), Kind.unit(), abi))
+    }
+    params[0].byvalSize = 24
+    params[0].byvalAlignment = 8
+    const valued = expectOk(f.addCallAbi(CallingConvention.C, AbiExtension.None, params[..]))
+    var args: [1]u64 = { to }
+    _ = expectOk(f.callWithAbi("use", args[..], Kind.unit(), Kind.unit(), valued))
+    _ = expectOk(f.jump(2))
+    f.startBlock(2)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isForwarded = expectOk(forward(&mut f, &graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    const ids = f.block(1).instructions.asSlice()
+    const passed = spotOf(&f, f.operandsOf(ids[ids.len - 1])[0], 0)
+    expectTrue(isForwarded ? passed.address == element && passed.offset == 8 : passed.address == to)
+    return isForwarded
+  }
+}
+
+test "backend.ssa_passed_copies passes a record from where it was copied unless it may have changed" {
+  for (var way = 0usize; way < 2; way++) {
+    expectTrue(testPassed(Between.Nothing, way == 1, false))
+    expectTrue(testPassed(Between.StoreElsewhere, way == 1, false))
+    expectTrue(!testPassed(Between.StoreThere, way == 1, false))
+    expectTrue(!testPassed(Between.Call, way == 1, false))
+    expectTrue(!testPassed(Between.Nothing, way == 1, true))
+  }
+}
