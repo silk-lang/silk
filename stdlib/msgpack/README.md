@@ -11,7 +11,8 @@ Choose the smallest interface needed for a MessagePack payload.
   length to distinguish exhaustion from a truncated payload.
 - `MsgpackDoc.parse(alloc, bytes)` owns the original bytes and builds an index.
   Use `root`, `arrayGet`, `get`, `mapEntry`, `token` and `encoded`. A named
-  lookup selects the first matching string key. Map iteration preserves
+  lookup selects the first matching string key. `arrayGet` and `mapEntry` count
+  from the start each time: walk a long container with `next(container, id)`. Map iteration preserves
   duplicate and non-string keys. Tokens and encoded slices borrow the document.
 - The streaming writers append to a `ByteBuf`. Supply the count to `writeArray`
   or `writeMap` and write that many items or pairs. Callers track counts. Do
