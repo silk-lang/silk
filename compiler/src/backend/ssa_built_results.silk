@@ -1,0 +1,300 @@
+//! Builds a returned record in the caller's memory instead of copying it there at the end.
+//!
+//! `var r: Reference = {}`, many assignments and then `return .Ok(r)` leave a local variable that is copied behind the
+//! tag of the result. The copy reads in wide pieces what was just written in narrow ones, which the processor can only
+//! do once those writes have reached the cache. When nothing uses the variable once the result was written, both can be
+//! the same memory. That may leave parts of a record in a result that turns out to be an error: bytes that the caller
+//! does not read, as they hold no value of the error.
+//!
+//! `ssa_memory.forward` does this for a copy to the start of the result in a function that writes the result nowhere
+//! else. Here other ways out may write it, and the copy may go behind a tag.
+//!
+//! # When to use
+//! Run [`build`] once small records are values, before the last rounds that forward what memory holds.
+import backend.ssa_function { BlockExit, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_memory { BaseForm, Place, escapes, placeOf, withinReach }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Kind }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const MOST_ROUNDS: usize = 8
+const MOST_BLOCKS: usize = 4096
+const MOST_BYTES: u64 = 0x7fffffff
+
+// The variable `slot` of `size` bytes and where in the result it belongs.
+struct Pair { slot: usize, size: u64, result: u64, offset: u64, isEscaped: bool }
+
+fn isSlot(p: &Place, pair: &Pair) -> bool { return p.form == BaseForm.Slot && p.base == @cast<u64>(pair.slot) }
+
+fn isResult(p: &Place, pair: &Pair) -> bool { return p.form == BaseForm.Exclusive && p.base == pair.result }
+
+// Whether `id` is a copy of the whole variable to its place in the result.
+fn isMove(f: &SsaFunction, id: usize, pair: &Pair) -> bool {
+  if let Operation.CopyBytes { size, isVolatile } = f.instructionRef(id).operation {
+    const to = placeOf(f, f.operandsOf(id)[0], 0)
+    const from = placeOf(f, f.operandsOf(id)[1], 0)
+    return !isVolatile && size == pair.size && isSlot(&from, pair) && from.known && from.offset == 0
+    && isResult(&to, pair) && to.known && to.offset == pair.offset
+  }
+  return false
+}
+
+// How many bytes `id` reads or writes at its operand `at`, or none when that is not known.
+fn reachedBy(f: &SsaFunction, id: usize, at: usize) -> u64 {
+  const inst = f.instructionRef(id)
+  match inst.operation {
+    Operation.Load { .. } => { return @cast<u64>(inst.kind.storeSize()) },
+    Operation.Store { .. } => { return at == 1 ? @cast<u64>(f.kindOf(f.operandsOf(id)[0]).storeSize()) : none() },
+    Operation.Fill { size, .. } => { return size },
+    Operation.CopyBytes { size, .. } => { return size },
+    _ => { return none() },
+  }
+}
+
+// What one instruction does: uses the variable, touches its bytes in the result.
+struct Uses { slot: bool, result: bool }
+
+fn usesOf(f: &SsaFunction, id: usize, pair: &Pair) -> Uses {
+  var u: Uses = { .slot = false, .result = false }
+  match f.instructionRef(id).operation {
+    Operation.SlotAddress { .. } | Operation.Offset { .. } | Operation.Index { .. } => { return u },
+    _ => {},
+  }
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) {
+    if (!f.kindOf(ops[i]).isAddress()) { continue }
+    const p = placeOf(f, ops[i], 0)
+    if (isSlot(&p, pair)) { u.slot = true }
+    if (!isResult(&p, pair)) { continue }
+    var offset = p.offset
+    if let Operation.Load { offset: more, .. } = f.instructionRef(id).operation { offset += more }
+    if let Operation.Store { offset: more, .. } = f.instructionRef(id).operation { offset += more }
+    const size = reachedBy(f, id, i)
+    const isApart = p.known && size != none() && size <= MOST_BYTES && offset <= MOST_BYTES
+    && (offset + size <= pair.offset || offset >= pair.offset + pair.size)
+    if (!isApart) { u.result = true }
+  }
+  return u
+}
+
+// Whether nothing from instruction `from` of `block` on, up to the return that has to end it, can reach a variable whose
+// address is known elsewhere.
+fn isQuiet(f: &SsaFunction, block: usize, from: usize, pair: &Pair) -> bool {
+  if (f.block(block).exit != BlockExit.Return) { return false }
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = from; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Load { .. } | Operation.Store { .. } | Operation.Fill { .. } | Operation.CopyBytes { .. } => {
+        const ops = f.operandsOf(ids[i])
+        for (var k = 0usize; k < ops.len; k++) {
+          if (!f.kindOf(ops[k]).isAddress()) { continue }
+          const p = placeOf(f, ops[k], 0)
+          const isOwn = isResult(&p, pair) || (p.form == BaseForm.Slot && !isSlot(&p, pair)) || p.form == BaseForm.Unchanging
+          if (!isOwn) { return false }
+        }
+      },
+      Operation.SlotStart { .. } | Operation.SlotEnd { .. } => {},
+      _ => { if (!inst.operation.isPure()) { return false } },
+    }
+  }
+  return true
+}
+
+// Whether the variable and the result can be the same memory: no way leads from where the bytes of the result are
+// touched to a use of the variable.
+fn isApart(f: &SsaFunction, graph: &SsaGraph, pair: &Pair) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const count = f.blockCount()
+  var uses = try Vec<bool>.zeroed(a, count)
+  var seen = try Vec<bool>.zeroed(a, count)
+  var open = Vec<usize>.new(a)
+  for (var b = 0usize; b < count; b++) {
+    if (!graph.reaches(b)) { continue }
+    const ids = f.block(b).instructions.asSlice()
+    var touched = NONE
+    for (var i = 0usize; i < ids.len; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      var now = usesOf(f, ids[i], pair)
+      // A move reads the variable first and is gone afterwards.
+      if (isMove(f, ids[i], pair)) {
+        now.slot = touched != NONE
+        now.result = true
+      } else if (now.slot && now.result) { return .Ok(false) }
+      if (now.slot && touched != NONE) { return .Ok(false) }
+      if (now.slot || isMove(f, ids[i], pair)) { uses.asMutSlice()[b] = true }
+      if (now.result && touched == NONE) { touched = i }
+    }
+    if (touched == NONE) { continue }
+    const after = isMove(f, ids[touched], pair) ? touched + 1 : touched
+    if (pair.isEscaped && !isQuiet(f, b, after, pair)) { return .Ok(false) }
+    try open.push(b)
+  }
+  while (!open.isEmpty()) {
+    var b = 0usize
+    if let .Some(last) = open.pop() { b = last }
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (uses.asSlice()[to]) { return .Ok(false) }
+      if (!seen.asSlice()[to]) {
+        seen.asMutSlice()[to] = true
+        try open.push(to)
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+// Whether the function gives back the address of the variable.
+fn isReturned(f: &SsaFunction, pair: &Pair) -> bool {
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const block = f.block(b)
+    if (block.exit != BlockExit.Return) { continue }
+    const values: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+    for (var i = 0usize; i < 4; i++) {
+      if (values[i] == none() || !f.kindOf(values[i]).isAddress()) { continue }
+      const p = placeOf(f, values[i], 0)
+      if (isSlot(&p, pair)) { return true }
+    }
+  }
+  return false
+}
+
+// Puts the variable where it belongs in the result.
+fn join(f: &mut SsaFunction, pair: &Pair) -> Result<bool, AllocError> {
+  var moves = Vec<usize>.new(f.allocator())
+  const count = f.instructionCount()
+  for (var id = 0usize; id < count; id++) {
+    if (!f.instructionRef(id).removed && isMove(f, id, pair)) { try moves.push(id) }
+  }
+  for (var i = 0usize; i < moves.len(); i++) { f.remove(moves.asSlice()[i]) }
+  for (var id = 0usize; id < count; id++) {
+    if (f.instructionRef(id).removed) { continue }
+    var kind: u32 = 0
+    match f.instructionRef(id).operation {
+      Operation.SlotAddress { slot } => { if (slot == pair.slot) { kind = 1 } },
+      Operation.SlotStart { slot } => { if (slot == pair.slot) { kind = 2 } },
+      Operation.SlotEnd { slot } => { if (slot == pair.slot) { kind = 2 } },
+      _ => {},
+    }
+    if (kind == 1) {
+      const base: [1]u64 = { pair.result }
+      try f.replaceWith(id, Operation.Offset { .offset = pair.offset }, base[..])
+    } else if (kind == 2) { f.remove(id) }
+  }
+  f.sweep()
+  return .Ok(true)
+}
+
+/// Makes local variables that are copied into the result part of it, where no way uses one after the result was
+/// written; answers whether it did.
+pub fn build(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  if (f.slotCount() == 0 || f.blockCount() > MOST_BLOCKS || f.hasReturnsTwice() || f.hasIndirectBranch()) { return .Ok(false) }
+  var result = none()
+  for (var i = 0usize; i < f.arguments.len(); i++) {
+    const v = f.arguments.asSlice()[i]
+    if (f.isReturnAddress(v) && f.isExclusive(v)) { result = v }
+  }
+  if (result == none()) { return .Ok(false) }
+  var changed = false
+  for (var round = 0usize; round < MOST_ROUNDS; round++) {
+    var escaped = Vec<bool>.new(a)
+    var captured = Vec<bool>.new(a)
+    var isJoined = false
+    for (var id = 0usize; id < f.instructionCount() && !isJoined; id++) {
+      if (f.instructionRef(id).removed || !graph.reaches(f.instructionRef(id).block)) { continue }
+      if let Operation.CopyBytes { size, isVolatile } = f.instructionRef(id).operation {
+        if (isVolatile) { continue }
+        const to = placeOf(f, f.operandsOf(id)[0], 0)
+        const from = placeOf(f, f.operandsOf(id)[1], 0)
+        if (to.form != BaseForm.Exclusive || to.base != result || !to.known || !withinReach(f, to, size)) { continue }
+        if (from.form != BaseForm.Slot || !from.known || from.offset != 0) { continue }
+        const slot = @cast<usize>(from.base)
+        const alignment = @cast<u64>(f.slot(slot).alignment)
+        if (f.slot(slot).size != size || alignment > 8 || (alignment > 1 && to.offset % alignment != 0)) { continue }
+        if (escaped.isEmpty()) {
+          _ = try escapes(f, graph, &mut escaped, &mut captured)
+          if (@cast<usize>(result) >= captured.len() || captured.asSlice()[@cast<usize>(result)]) { return .Ok(changed) }
+        }
+        const pair: Pair = { .slot = slot, .size = size, .result = result, .offset = to.offset, .isEscaped = escaped.asSlice()[slot] }
+        if (isReturned(f, &pair) || !try isApart(f, graph, &pair)) { continue }
+        _ = try join(f, &pair)
+        isJoined = true
+      }
+    }
+    if (!isJoined) { break }
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+// Which of the things that can go wrong the test function does.
+enum Hazard { None, ReadAfter, WriteBetween, ReadElsewhere, Repeats, Kept, KeptThenCalled, TagInside }
+
+test "ssa_built_results puts a variable behind the tag of the result unless it is used once the result was written" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  const all: [8]Hazard = { .None, .ReadAfter, .WriteBetween, .ReadElsewhere, .Repeats, .Kept, .KeptThenCalled, .TagInside }
+  for (var h = 0usize; h < 8; h++) {
+    const hazard = all[h]
+    var f = expectOk(SsaFunction.make(a, "result", 64))
+    const result = expectOk(f.argument(Kind.address(64)))
+    const fails = expectOk(f.argument(Kind.flag()))
+    const x = expectOk(f.argument(word))
+    f.setReturnAddress(result)
+    _ = expectOk(f.setExclusive(result))
+    _ = expectOk(f.setReach(result, 128))
+    for (var i = 0usize; i < 4; i++) { _ = expectOk(f.newBlock()) }
+    const slot = expectOk(f.declareSlot(120, 8))
+    f.startBlock(0)
+    const local = expectOk(f.slotAddress(slot))
+    _ = expectOk(f.jump(1))
+    f.startBlock(1)
+    _ = expectOk(f.store(x, local, 16, 8))
+    if (hazard == Hazard.Kept || hazard == Hazard.KeptThenCalled) {
+      var passed: [1]u64 = { local }
+      _ = expectOk(f.call("keep", passed[..], Kind.unit()))
+    }
+    _ = expectOk(f.branchIf(fails, 2, 3))
+    // An error: the result is filled and no longer a copy of the variable.
+    f.startBlock(2)
+    _ = expectOk(f.fill(result, 0, 128))
+    if (hazard == Hazard.ReadElsewhere) {
+      const read = expectOk(f.load(word, local, 16, 8))
+      _ = expectOk(f.store(read, result, 8, 8))
+    }
+    if (hazard == Hazard.KeptThenCalled) {
+      const nothing: [0]u64 = {}
+      _ = expectOk(f.call("other", nothing[..], Kind.unit()))
+    }
+    _ = expectOk(f.ret(none()))
+    f.startBlock(3)
+    _ = expectOk(f.store(x, result, hazard == Hazard.TagInside ? 8 : 0, 8))
+    const part = expectOk(f.offset(result, 8))
+    if (hazard == Hazard.WriteBetween) { _ = expectOk(f.store(x, part, 32, 8)) }
+    var both: [2]u64 = { part, local }
+    _ = expectOk(f.addInstruction(Operation.CopyBytes { .size = 120, .isVolatile = false }, Kind.unit(), both[..]))
+    if (hazard == Hazard.ReadAfter) {
+      const read = expectOk(f.load(word, local, 24, 8))
+      _ = expectOk(f.store(read, result, 0, 8))
+    }
+    if (hazard == Hazard.Repeats) { _ = expectOk(f.jump(1)) } else { _ = expectOk(f.ret(none())) }
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isBuilt = hazard == Hazard.None || hazard == Hazard.Kept
+    expectTrue(expectOk(build(&mut f, &graph)) == isBuilt)
+    expectNone(expectOk(verify.check(a, &f)))
+    var copies = 0usize
+    for (var id = 0usize; id < f.instructionCount(); id++) {
+      if (!f.instructionRef(id).removed && Type.isVariant(&f.instructionRef(id).operation, .CopyBytes)) { copies++ }
+    }
+    expectEqual(copies, isBuilt ? 0usize : 1usize)
+  }
+}
