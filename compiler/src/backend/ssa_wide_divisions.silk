@@ -1,0 +1,258 @@
+//! Divides numbers of 128 bits by a constant without a call.
+//!
+//! # When to use
+//! Run [`reduce`] in a speed build of a target with 64-bit registers, before `ssa_scalarize.lowerWideInt`, which
+//! takes the halves apart that this joins: `money / 100`, `seconds = nanos / 1000000000` or `a * b % prime`.
+//!
+//! # Details
+//! The high half is divided first, as on paper. What that leaves is below the divisor, so that it and the low
+//! half give a quotient of 64 bits. x86-64 has an instruction for that. Elsewhere a product with the divisor's
+//! reciprocal is at most one off (Möller and Granlund, "Improved division by invariant integers", algorithm 4). LLVM only has
+//! `TargetLowering::expandDIVREMByConstant`, for the few divisors that one less than 2 to the 64th is a multiple
+//! of, and calls `__udivti3` for the rest. A quotient and a remainder by the same divisor make the same
+//! products, which value numbering finds.
+//!
+//! A number with a sign is divided without it. Divisors of more than 64 bits stay.
+import backend.ssa_function { ArchOperation, Binary, Cast, Kind, Operation, Predicate, SsaFunction }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_folding { constBitsI128 }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.num { clz64, ctz64 }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+
+// Where the next instruction goes.
+struct Pen { block: usize, at: usize, place: u64 }
+
+fn put(f: &mut SsaFunction, pen: &mut Pen, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+  const made = try f.insertInstruction(pen.block, pen.at, operation, kind, operands, pen.place)
+  pen.at += 1
+  return .Ok(made)
+}
+
+fn two(f: &mut SsaFunction, pen: &mut Pen, operation: Binary, left: u64, right: u64) -> Result<u64, AllocError> {
+  const pair: [2]u64 = { left, right }
+  const kind = f.kindOf(left)
+  return put(f, pen, Operation.Binary { .operation = operation }, kind, pair[..])
+}
+
+fn by(f: &mut SsaFunction, pen: &mut Pen, operation: Binary, left: u64, right: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(left)
+  const constant = kind.bits == 128 ? try f.wideConstant(right, 0) : try f.constant(kind, right)
+  return two(f, pen, operation, left, constant)
+}
+
+fn cast(f: &mut SsaFunction, pen: &mut Pen, operation: Cast, value: u64, bits: usize) -> Result<u64, AllocError> {
+  const one: [1]u64 = { value }
+  return put(f, pen, Operation.Cast { .operation = operation }, Kind.integer(bits), one[..])
+}
+
+fn join(f: &mut SsaFunction, pen: &mut Pen, low: u64, high: u64) -> Result<u64, AllocError> {
+  const below = try cast(f, pen, Cast.ZExt, low, 128)
+  const wide = try cast(f, pen, Cast.ZExt, high, 128)
+  const above = try by(f, pen, Binary.Shl, wide, 64)
+  return two(f, pen, Binary.Or, above, below)
+}
+
+fn pick(f: &mut SsaFunction, pen: &mut Pen, test: u64, one: u64, other: u64) -> Result<u64, AllocError> {
+  const all: [3]u64 = { test, one, other }
+  const kind = f.kindOf(one)
+  return put(f, pen, Operation.Select, kind, all[..])
+}
+
+fn isAsked(f: &mut SsaFunction, pen: &mut Pen, predicate: Predicate, left: u64, right: u64) -> Result<u64, AllocError> {
+  const pair: [2]u64 = { left, right }
+  return put(f, pen, Operation.Compare { .predicate = predicate }, Kind.flag(), pair[..])
+}
+
+/// 2 to the 128th less one, divided by `divisor`, whose top bit is set, less 2 to the 64th.
+fn reciprocalOf(divisor: u64) -> u64 {
+  const most = ~@cast<u128>(0u64)
+  return @cast<u64>(most / @cast<u128>(divisor))
+}
+
+struct Divided { low: u64, high: u64, rest: u64 }
+
+// The number of the halves `low` and `high`, which has no sign, divided by `divisor`, which is not zero.
+fn divide(f: &mut SsaFunction, pen: &mut Pen, low: u64, high: u64, divisor: u64, hasWide: bool) -> Result<Divided, AllocError> {
+  const word = Kind.integer(64)
+  const moved = @cast<u64>(clz64(divisor))
+  const whole = divisor << @cast<u32>(moved)
+  const above = try by(f, pen, Binary.UDiv, high, divisor)
+  const taken = try by(f, pen, Binary.Mul, above, divisor)
+  var top = try two(f, pen, Binary.Sub, high, taken)
+  if (hasWide) {
+    const all: [3]u64 = { top, low, try f.constant(word, divisor) }
+    const below = try put(f, pen, Operation.ArchIntrinsic { .operation = ArchOperation.X86DivideWide, .immediate = 0 }, word, all[..])
+    const covered = try by(f, pen, Binary.Mul, below, divisor)
+    return .Ok(Divided { .low = below, .high = above, .rest = try two(f, pen, Binary.Sub, low, covered) })
+  }
+  var bottom = low
+  if (moved != 0) {
+    const shifted = try by(f, pen, Binary.Shl, top, moved)
+    const carried = try by(f, pen, Binary.LShr, low, 64 - moved)
+    top = try two(f, pen, Binary.Or, shifted, carried)
+    bottom = try by(f, pen, Binary.Shl, low, moved)
+  }
+  // The quotient is about the high half of `top * (2^64 + reciprocal) + bottom`.
+  const reciprocal = reciprocalOf(whole)
+  const productLow = try by(f, pen, Binary.Mul, top, reciprocal)
+  const productHigh = try by(f, pen, Binary.UMulHi, top, reciprocal)
+  const sumHigh = try two(f, pen, Binary.Add, productHigh, top)
+  const lows: [2]u64 = { productLow, bottom }
+  const sumLow = try put(f, pen, Operation.Overflow { .operation = Binary.Add, .isSigned = false }, word, lows[..])
+  const carry = try cast(f, pen, Cast.ZExt, sumLow + 1, 64)
+  const sum = try two(f, pen, Binary.Add, sumHigh, carry)
+  const guess = try by(f, pen, Binary.Add, sum, 1)
+  const covered = try by(f, pen, Binary.Mul, guess, whole)
+  const left = try two(f, pen, Binary.Sub, bottom, covered)
+  // One too many, and then, seldom, one too few.
+  const isOver = try isAsked(f, pen, Predicate.Ugt, left, sumLow)
+  const less = try by(f, pen, Binary.Sub, guess, 1)
+  const more = try by(f, pen, Binary.Add, left, whole)
+  const second = try pick(f, pen, isOver, less, guess)
+  const secondLeft = try pick(f, pen, isOver, more, left)
+  const full = try f.constant(word, whole)
+  const isUnder = try isAsked(f, pen, Predicate.Uge, secondLeft, full)
+  const next = try by(f, pen, Binary.Add, second, 1)
+  const nextLeft = try by(f, pen, Binary.Sub, secondLeft, whole)
+  const quotient = try pick(f, pen, isUnder, next, second)
+  var rest = try pick(f, pen, isUnder, nextLeft, secondLeft)
+  if (moved != 0) { rest = try by(f, pen, Binary.LShr, rest, moved) }
+  return .Ok(Divided { .low = quotient, .high = above, .rest = rest })
+}
+
+// Whether `value` is known to have only 64 bits, without a sign.
+fn isNarrow(f: &SsaFunction, value: u64) -> bool {
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return false }
+  const operands = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Cast { operation } => { return operation == Cast.ZExt && f.kindOf(operands[0]).bits <= 64 },
+    Operation.Binary { operation } => {
+      const other = constBitsI128(f, operands[1])
+      if (!other.ok) { return false }
+      if (operation == Binary.LShr) { return other.high == 0 && other.low >= 64 && other.low < 128 }
+      return operation == Binary.And && other.high == 0
+    },
+    _ => { return false },
+  }
+}
+
+// What instruction `id` gives, calculated at `pen` instead, or `none` where it has to stay.
+fn reduceOne(f: &mut SsaFunction, pen: &mut Pen, operation: Binary, value: u64, divisor: u64, hasWide: bool) -> Result<Option<u64>, AllocError> {
+  const given = constBitsI128(f, divisor)
+  if (!given.ok) { return .Ok(.None) }
+  const isSigned = operation == Binary.SDiv || operation == Binary.SRem
+  const isRest = operation == Binary.URem || operation == Binary.SRem
+  const isTurned = isSigned && (given.high >> 63) != 0
+  const size = isTurned ? 0u64 - given.low : given.low
+  if ((isTurned ? given.high != ~0u64 || given.low == 0 : given.high != 0) || size < 2) { return .Ok(.None) }
+  if (isNarrow(f, value) && !isTurned) {
+    const low = try cast(f, pen, Cast.Trunc, value, 64)
+    const made = try by(f, pen, isRest ? Binary.URem : Binary.UDiv, low, size)
+    const wide = try cast(f, pen, Cast.ZExt, made, 128)
+    return .Ok(.Some(wide))
+  }
+  if (!isSigned && (size & (size - 1)) == 0) {
+    const made = isRest ? try by(f, pen, Binary.And, value, size - 1) : try by(f, pen, Binary.LShr, value, @cast<u64>(ctz64(size)))
+    return .Ok(.Some(made))
+  }
+  // All ones below zero, which `(x ^ ones) - ones` turns around.
+  var sign = value
+  var plain = value
+  if (isSigned) {
+    sign = try by(f, pen, Binary.AShr, value, 127)
+    const turned = try two(f, pen, Binary.Xor, value, sign)
+    plain = try two(f, pen, Binary.Sub, turned, sign)
+  }
+  const low = try cast(f, pen, Cast.Trunc, plain, 64)
+  const upper = try by(f, pen, Binary.LShr, plain, 64)
+  const high = try cast(f, pen, Cast.Trunc, upper, 64)
+  const found = try divide(f, pen, low, high, size, hasWide)
+  var made = isRest ? try cast(f, pen, Cast.ZExt, found.rest, 128) : try join(f, pen, found.low, found.high)
+  if (isSigned) {
+    if (isTurned && !isRest) {
+      const ones = try f.wideConstant(~0u64, ~0u64)
+      sign = try two(f, pen, Binary.Xor, sign, ones)
+    }
+    const turned = try two(f, pen, Binary.Xor, made, sign)
+    made = try two(f, pen, Binary.Sub, turned, sign)
+  }
+  return .Ok(.Some(made))
+}
+
+/// Replaces the divisions of 128-bit numbers by constants, with `X86DivideWide` if `hasWide`. Answers whether there were any.
+pub fn reduce(f: &mut SsaFunction, graph: &SsaGraph, hasWide: bool) -> Result<bool, AllocError> {
+  const count = f.instructionSlice().len
+  var changed = false
+  for (var id = 0usize; id < count; id++) {
+    const it = f.instructionRef(id)
+    if (it.removed || !it.kind.isInteger() || it.kind.isVector() || it.kind.bits != 128 || !graph.reaches(it.block)) { continue }
+    var asked = Binary.Add
+    if let Operation.Binary { operation } = it.operation { asked = operation }
+    if (asked != Binary.UDiv && asked != Binary.URem && asked != Binary.SDiv && asked != Binary.SRem) { continue }
+    const value = f.operandsOf(id)[0]
+    const divisor = f.operandsOf(id)[1]
+    if (f.isConstant(value)) { continue }
+    const block = it.block
+    const result = it.result
+    const place = it.place
+    const ids = f.block(block).instructions.asSlice()
+    var at = 0usize
+    while (ids[at] != id) { at++ }
+    var pen: Pen = { .block = block, .at = at, .place = place }
+    if let .Some(made) = try reduceOne(f, &mut pen, asked, value, divisor, hasWide) {
+      try f.replaceAllUses(result, made)
+      f.remove(id)
+      changed = true
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_wide_divisions knows the reciprocals of divisors" {
+  // (2^128 - 1) / 2^63 = 2^65 - 1, and 2^64 + 1 for the largest.
+  expectEqual(reciprocalOf(1u64 << 63), ~0u64)
+  expectEqual(reciprocalOf(~0u64), 1u64)
+  // For 10, from the paper's table of decimal divisors.
+  expectEqual(reciprocalOf(10u64 << 60), 0x9999999999999999u64)
+}
+
+test "backend.ssa_wide_divisions divides by constants of 64 bits at most" {
+  const a = testAlloc()
+  const wide = Kind.integer(128)
+  const operations: [4]Binary = { Binary.UDiv, Binary.URem, Binary.SDiv, Binary.SRem }
+  // By 1000, by -1000 or nearly 2^128, by 2^64 and a bit, by 1, by 4096, by a number that may change, and of one that has 64 bits.
+  for (var turn = 0usize; turn < 14; turn++) {
+    const variant = turn % 7
+    for (var k = 0usize; k < 4; k++) {
+      var f = expectOk(SsaFunction.make(a, "divide", 64))
+      f.setResult(wide)
+      const x = expectOk(f.argument(wide))
+      const y = expectOk(f.argument(wide))
+      const small = expectOk(f.argument(Kind.integer(64)))
+      _ = expectOk(f.newBlock())
+      f.startBlock(0)
+      const thousand = expectOk(f.wideConstant(1000, 0))
+      const divisor = variant == 1 ? expectOk(f.wideConstant(0u64 - 1000, ~0u64)) : variant == 2 ? expectOk(f.wideConstant(7, 1))
+        : variant == 3 ? expectOk(f.wideConstant(1, 0)) : variant == 4 ? expectOk(f.wideConstant(4096, 0)) : variant == 5 ? y : thousand
+      const value = variant == 6 ? expectOk(f.cast(Cast.ZExt, small, wide)) : x
+      const made = expectOk(f.binary(operations[k], value, divisor))
+      _ = expectOk(f.ret(made))
+      _ = expectOk(f.finish())
+      const graph = expectOk(SsaGraph.of(a, &f))
+      const isTaken = variant == 0 || variant == 4 || variant == 6 || (variant == 1 && k > 1)
+      expectTrue(expectOk(reduce(&mut f, &graph, turn > 6)) == isTaken)
+      expectNone(expectOk(verify.check(a, &f)))
+      const length = f.block(0).instructions.len()
+      if (variant == 6) { expectEqual(length, 4usize) }
+      if (variant == 4 && k < 2) { expectEqual(length, 1usize) }
+      if (!isTaken) { expectEqual(length, 1usize) }
+    }
+  }
+}
