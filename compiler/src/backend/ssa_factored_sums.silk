@@ -1,0 +1,426 @@
+//! Multiplies the sum of a loop once instead of everything it adds up.
+//!
+//! `for (...) total += a[i] * 10;` adds up `a[i]` from zero and leaves with `total + sum * 10`. Integers
+//! wrap, so that is the same to the bit, whatever the width. LLVM's `Reassociate.cpp` takes the factor out
+//! of the few products that unrolling puts next to each other; this takes it out of all of them.
+//!
+//! `total += x % 97;` is `total += x - x / 97 * 97;`, so there the quotients are added up beside `total`, and
+//! their sum is multiplied and taken off once behind the loop.
+//!
+//! # When to use
+//! Run [`factor`] before integers of 128 bits are taken apart and before loops go on vectors: a sum
+//! without products needs no `mul` for one and no `pmulld` for the other.
+import backend.ssa_appends { definedInside, loopBody }
+import backend.ssa_function { Binary, Cast, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+
+// A parameter to which each turn adds a product: in `adds`, `side` of which is `product`.
+struct Sum { parameter: usize, value: u64, last: u64, adds: usize, side: usize, product: usize, factor: usize }
+
+// Whether each turn has the same `value`: one from outside, or such a one made wider (a constant of 128
+// bits is made so).
+fn isFixed(f: &SsaFunction, inside: &[bool], value: u64) -> bool {
+  if (!definedInside(f, inside, value)) { return true }
+  const by = f.producerOf(value)
+  if (by == NOWHERE) { return false }
+  if let Operation.Cast { .. } = f.instructionRef(by).operation { return !definedInside(f, inside, f.operandsOf(by)[0]) }
+  return false
+}
+
+fn sumAt(f: &SsaFunction, inside: &[bool], header: usize, latch: usize, back: usize, p: usize, uses: &[usize]) -> Option<Sum> {
+  const value = *f.block(header).parameters.at(p)
+  const last = *f.block(latch).edges.at(back).arguments.at(p)
+  const kind = f.kindOf(value)
+  if (!kind.isInteger() || kind.isVector() || kind.bits < 8) { return .None }
+  const adds = f.producerOf(last)
+  if (adds == NOWHERE || !definedInside(f, inside, last)) { return .None }
+  if let Operation.Binary { operation } = f.instructionRef(adds).operation {
+    if (operation != Binary.Add) { return .None }
+    const parts = f.operandsOf(adds)
+    const side = parts[0] == value ? 1usize : 0usize
+    if (parts[1 - side] != value || parts[side] == value) { return .None }
+    const product = f.producerOf(parts[side])
+    if (product == NOWHERE || uses[@cast<usize>(parts[side])] != 1 || !definedInside(f, inside, parts[side])) { return .None }
+    if let Operation.Binary { operation: times } = f.instructionRef(product).operation {
+      if (times != Binary.Mul) { return .None }
+      const factors = f.operandsOf(product)
+      const factor = isFixed(f, inside, factors[1]) ? 1usize : 0usize
+      if (!isFixed(f, inside, factors[factor]) || isFixed(f, inside, factors[1 - factor])) { return .None }
+      return .Some(Sum { .parameter = p, .value = value, .last = last, .adds = adds, .side = side, .product = product, .factor = factor })
+    }
+  }
+  return .None
+}
+
+// How many operands, exit values and arguments of the loop's blocks are `value`.
+fn usesInside(f: &SsaFunction, inside: &[bool], value: u64) -> usize {
+  var count = 0usize
+  for (var b = 0usize; b < inside.len; b++) {
+    if (!inside[b]) { continue }
+    const listed = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      if (f.instructionRef(listed[i]).removed) { continue }
+      const operands = f.operandsOf(listed[i])
+      for (var o = 0usize; o < operands.len; o++) { if (operands[o] == value) { count++ } }
+    }
+    if (f.block(b).value == value || f.block(b).secondValue == value) { count += 2 }
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block >= inside.len || !inside[edges[e].block]) { continue }
+      const passed = edges[e].arguments.asSlice()
+      for (var i = 0usize; i < passed.len; i++) { if (passed[i] == value) { count++ } }
+    }
+  }
+  return count
+}
+
+// A parameter to which each turn adds a remainder: `remainder`, made as wide as the sum by `widens` if that is
+// not `NOWHERE`, is operand `side` of `adds`.
+struct Rest { parameter: usize, value: u64, last: u64, adds: usize, side: usize, widens: usize, remainder: usize }
+
+// More whole numbers than this around a loop leave no register for one more.
+const MOST_CARRIED = 8usize
+
+fn restAt(f: &SsaFunction, inside: &[bool], header: usize, latch: usize, back: usize, p: usize, uses: &[usize]) -> Option<Rest> {
+  const value = *f.block(header).parameters.at(p)
+  const last = *f.block(latch).edges.at(back).arguments.at(p)
+  const kind = f.kindOf(value)
+  if (!kind.isInteger() || kind.isVector() || (kind.bits != 32 && kind.bits != 64)) { return .None }
+  const adds = f.producerOf(last)
+  if (adds == NOWHERE || !definedInside(f, inside, last)) { return .None }
+  if let Operation.Binary { operation } = f.instructionRef(adds).operation { if (operation != Binary.Add) { return .None } } else { return .None }
+  const terms = f.operandsOf(adds)
+  if ((terms[0] == value) == (terms[1] == value)) { return .None }
+  const side: usize = terms[0] == value ? 1 : 0
+  if (!definedInside(f, inside, terms[side]) || uses[@cast<usize>(terms[side])] != 1) { return .None }
+  var by = f.producerOf(terms[side])
+  if (by == NOWHERE) { return .None }
+  var widens = NOWHERE
+  var isSigned = false
+  if let Operation.Cast { operation } = f.instructionRef(by).operation {
+    if (operation == Cast.SExt) { isSigned = true } else if (operation != Cast.ZExt) { return .None }
+    widens = by
+    const narrow = f.operandsOf(by)[0]
+    if (!definedInside(f, inside, narrow) || uses[@cast<usize>(narrow)] != 1) { return .None }
+    by = f.producerOf(narrow)
+    if (by == NOWHERE) { return .None }
+  }
+  const inst = f.instructionRef(by)
+  if (inst.kind.isVector() || (inst.kind.bits != 32 && inst.kind.bits != 64)) { return .None }
+  if let Operation.Binary { operation } = inst.operation {
+    if (operation != Binary.URem && operation != Binary.SRem) { return .None }
+    // Only then is the wide remainder what the wide numbers leave.
+    if (widens != NOWHERE && isSigned != (operation == Binary.SRem)) { return .None }
+  } else { return .None }
+  const divisor = f.operandsOf(by)[1]
+  if (!f.isBits(divisor)) { return .None }
+  const number = f.constantOf(divisor).low
+  // The rest are cheaper as they are, or trap. A divisor with the sign bit is not worth the care.
+  if (number < 3 || number > 0x7fffffff || (number & (number - 1)) == 0) { return .None }
+  return .Some(Rest { .parameter = p, .value = value, .last = last, .adds = adds, .side = side, .widens = widens, .remainder = by })
+}
+
+fn placeOf(f: &SsaFunction, id: usize) -> usize {
+  const listed = f.block(f.instructionRef(id).block).instructions.asSlice()
+  for (var i = 0usize; i < listed.len; i++) { if (listed[i] == id) { return i } }
+  return NOWHERE
+}
+
+// Adds up what `rest` divides and the quotients instead of the remainders. The loop is entered by edge `entry` of
+// `before`, left by edge `out` of `from` and goes back by edge `back` of `latch`.
+fn splitRest(f: &mut SsaFunction, inside: &[bool], rest: Rest, uses: &[usize], header: usize, before: usize, entry: usize, latch: usize, back: usize, from: usize, out: usize) -> Result<bool, AllocError> {
+  const kind = f.kindOf(rest.value)
+  const divides = f.instruction(rest.remainder)
+  const place = divides.place
+  const both: [2]u64 = { f.operandsOf(rest.remainder)[0], f.operandsOf(rest.remainder)[1] }
+  const number = f.constantOf(both[1]).low
+  var isSigned = false
+  if let Operation.Binary { operation } = divides.operation { isSigned = operation == Binary.SRem }
+  var divided = both[0]
+  const division = isSigned ? Binary.SDiv : Binary.UDiv
+  const position = placeOf(f, rest.remainder) + 1
+  var quotient = try f.insertInstruction(divides.block, position, Operation.Binary { .operation = division }, divides.kind, both[..], place)
+  if (rest.widens != NOWHERE) {
+    const widens = f.instruction(rest.widens)
+    const first: [1]u64 = { divided }
+    const second: [1]u64 = { quotient }
+    const wider = placeOf(f, rest.widens) + 1
+    divided = try f.insertInstruction(widens.block, wider, widens.operation, kind, first[..], place)
+    quotient = try f.insertInstruction(widens.block, wider, widens.operation, kind, second[..], place)
+  }
+  const sum = try f.addParameter(header, kind)
+  const zero = try f.constant(kind, 0)
+  _ = try f.appendArgument(before, entry, zero)
+  const terms: [2]u64 = { sum, quotient }
+  const adds = f.instructionRef(rest.adds).block
+  const behindSum = placeOf(f, rest.adds) + 1
+  const next = try f.insertInstruction(adds, behindSum, Operation.Binary { .operation = Binary.Add }, kind, terms[..], place)
+  _ = try f.appendArgument(latch, back, next)
+  f.setOperand(rest.adds, rest.side, divided)
+  // What was used behind the loop is made in a block on the way out.
+  var passed = Vec<u64>.new(f.allocator())
+  try passed.pushSlice(f.block(from).edges.at(out).arguments.asSlice())
+  const target = f.block(from).edges.at(out).block
+  const behind = try f.addJumpBlock(target, passed.asSlice(), place)
+  const nothing: &[u64] = {}
+  _ = try f.setEdge(from, out, behind, nothing)
+  const by = try f.constant(kind, number)
+  const totals: [2]u64 = { rest.value, rest.last }
+  const quotients: [2]u64 = { sum, next }
+  for (var i = 0usize; i < 2; i++) {
+    if (uses[@cast<usize>(totals[i])] == 1) { continue }
+    const times: [2]u64 = { quotients[i], by }
+    const at = f.block(behind).instructions.len()
+    const scaled = try f.insertInstruction(behind, at, Operation.Binary { .operation = Binary.Mul }, kind, times[..], place)
+    const parts: [2]u64 = { totals[i], scaled }
+    const whole = try f.insertInstruction(behind, at + 1, Operation.Binary { .operation = Binary.Sub }, kind, parts[..], place)
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      if (b >= inside.len || !inside[b]) { f.replaceInBlock(b, totals[i], whole) }
+    }
+    const takes = f.producerOf(whole)
+    f.setOperand(takes, 0, totals[i])
+  }
+  return .Ok(true)
+}
+
+fn tryLoop(f: &mut SsaFunction, graph: &SsaGraph, header: usize, uses: &mut Vec<usize>) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var latches = 0usize
+  const body = try loopBody(f, graph, header, &mut latches)
+  if (latches != 1) { return .Ok(false) }
+  const inside = body.asSlice()
+  // The one way out, and the one way back.
+  var from = NOWHERE
+  var out = 0usize
+  var latch = NOWHERE
+  var back = 0usize
+  for (var b = 0usize; b < inside.len; b++) {
+    if (!inside[b]) { continue }
+    if (f.block(b).edges.isEmpty()) { return .Ok(false) }
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block == header) {
+        if (latch != NOWHERE) { return .Ok(false) }
+        latch = b
+        back = e
+      } else if (!inside[edges[e].block]) {
+        if (from != NOWHERE) { return .Ok(false) }
+        from = b
+        out = e
+      }
+    }
+  }
+  if (from == NOWHERE || latch == NOWHERE) { return .Ok(false) }
+  // The way in passes the values the sums start with.
+  var before = NOWHERE
+  var entry = 0usize
+  const preds = graph.predecessorsOf(header)
+  for (var i = 0usize; i < preds.len; i++) {
+    if (inside[preds[i]]) { continue }
+    if (before != NOWHERE) { return .Ok(false) }
+    before = preds[i]
+  }
+  if (before == NOWHERE) { return .Ok(false) }
+  var entries = 0usize
+  const ways = f.block(before).edges.asSlice()
+  for (var e = 0usize; e < ways.len; e++) {
+    if (ways[e].block == header) {
+      entry = e
+      entries++
+    }
+  }
+  if (entries != 1) { return .Ok(false) }
+  var changed = false
+  for (var p = 0usize; p < f.block(header).parameters.len(); p++) {
+    if (uses.isEmpty()) { *uses = try f.liveUseCounts() }
+    if let .Some(rest) = restAt(f, inside, header, latch, back, p, uses.asSlice()) {
+      if (f.block(header).parameters.len() <= MOST_CARRIED && usesInside(f, inside, rest.value) == 1 && usesInside(f, inside, rest.last) == 1) {
+        return splitRest(f, inside, rest, uses.asSlice(), header, before, entry, latch, back, from, out)
+      }
+    }
+    const found = sumAt(f, inside, header, latch, back, p, uses.asSlice())
+    if let .Some(sum) = found {
+      if (usesInside(f, inside, sum.value) != 1 || usesInside(f, inside, sum.last) != 1) { continue }
+      const kind = f.kindOf(sum.value)
+      const begin = *f.block(before).edges.at(entry).arguments.at(p)
+      var factor = f.operandsOf(sum.product)[sum.factor]
+      const rest = f.operandsOf(sum.product)[1 - sum.factor]
+      const place = f.instructionRef(sum.product).place
+      // What was used behind the loop is made in a block on the way out.
+      var passed = Vec<u64>.new(a)
+      try passed.pushSlice(f.block(from).edges.at(out).arguments.asSlice())
+      const target = f.block(from).edges.at(out).block
+      const behind = try f.addJumpBlock(target, passed.asSlice(), place)
+      const nothing: &[u64] = {}
+      _ = try f.setEdge(from, out, behind, nothing)
+      if (definedInside(f, inside, factor)) {
+        const widens = f.instruction(f.producerOf(factor))
+        const held: [1]u64 = { f.operandsOfInst(&widens)[0] }
+        factor = try f.insertInstruction(behind, 0, widens.operation, widens.kind, held[..], place)
+      }
+      const both: [2]u64 = { sum.value, sum.last }
+      for (var i = 0usize; i < 2; i++) {
+        if (*uses.at(@cast<usize>(both[i])) == 1) { continue }
+        const at = f.block(behind).instructions.len()
+        const times: [2]u64 = { both[i], factor }
+        const scaled = try f.insertInstruction(behind, at, Operation.Binary { .operation = Binary.Mul }, kind, times[..], place)
+        const all: [2]u64 = { begin, scaled }
+        const whole = try f.insertInstruction(behind, at + 1, Operation.Binary { .operation = Binary.Add }, kind, all[..], place)
+        for (var b = 0usize; b < f.blockCount(); b++) {
+          if (b >= inside.len || !inside[b]) { f.replaceInBlock(b, both[i], whole) }
+        }
+        const multiplies = f.producerOf(scaled)
+        f.setOperand(multiplies, 0, both[i])
+      }
+      f.setOperand(sum.adds, sum.side, rest)
+      const zero = try f.constant(kind, 0)
+      var first = Vec<u64>.new(a)
+      try first.pushSlice(f.block(before).edges.at(entry).arguments.asSlice())
+      first.asMutSlice()[p] = zero
+      _ = try f.setEdge(before, entry, header, first.asSlice())
+      changed = true
+      // One loop has one such sum at most times; `graph` no longer knows its way out.
+      break
+    }
+  }
+  return .Ok(changed)
+}
+
+// Whether one of the values that come back to `header` is a sum.
+fn hasProduct(f: &SsaFunction, header: usize, preds: &[usize]) -> bool {
+  for (var i = 0usize; i < preds.len; i++) {
+    const edges = f.block(preds[i]).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block != header) { continue }
+      const passed = edges[e].arguments.asSlice()
+      for (var p = 0usize; p < passed.len; p++) {
+        const id = f.producerOf(passed[p])
+        if (id == NOWHERE) { continue }
+        if let Operation.Binary { operation } = f.instructionRef(id).operation {
+          if (operation != Binary.Add) { continue }
+          for (var o = 0usize; o < 2; o++) {
+            const by = f.producerOf(f.operandsOf(id)[o])
+            if (by == NOWHERE) { continue }
+            if let Operation.Binary { operation: inner } = f.instructionRef(by).operation { if (inner == Binary.Mul || inner == Binary.URem || inner == Binary.SRem) { return true } }
+            if let Operation.Cast { .. } = f.instructionRef(by).operation {
+              const within = f.producerOf(f.operandsOf(by)[0])
+              if (within == NOWHERE) { continue }
+              if let Operation.Binary { operation: inner } = f.instructionRef(within).operation { if (inner == Binary.URem || inner == Binary.SRem) { return true } }
+            }
+          }
+        }
+      }
+    }
+  }
+  return false
+}
+
+/// Takes the factors out of the sums of loops of `f`. Answers whether there were any; then `graph` no longer
+/// describes `f`, and the products are left without a use.
+pub fn factor(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const count = f.blockCount()
+  var uses = Vec<usize>.new(f.allocator())
+  for (var b = 0usize; b < count; b++) {
+    if (!graph.reaches(b) || f.block(b).parameters.isEmpty()) { continue }
+    var isHeader = false
+    const preds = graph.predecessorsOf(b)
+    for (var i = 0usize; i < preds.len; i++) { if (graph.dominates(b, preds[i])) { isHeader = true } }
+    if (isHeader && hasProduct(f, b, preds) && try tryLoop(f, graph, b, &mut uses)) { return .Ok(true) }
+  }
+  return .Ok(false)
+}
+
+test "backend.ssa_factored_sums multiplies a sum once" {
+  // `for (total = t, i = 0; i < n; i++) total += i * 10; return total + total`, in 128 bits as in 32.
+  for (var bits = 32usize; bits <= 128; bits *= 4) {
+    const a = testAlloc()
+    const kind = Kind.integer(bits)
+    var f = expectOk(SsaFunction.make(a, "sums", 64))
+    f.setResult(kind)
+    const t = expectOk(f.argument(kind))
+    const n = expectOk(f.argument(kind))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, kind))
+    const total = expectOk(f.addParameter(1, kind))
+    const zero = expectOk(f.constant(kind, 0))
+    const ten = expectOk(f.constant(kind, 10))
+    const one = expectOk(f.constant(kind, 1))
+    f.startBlock(0)
+    const begin: [2]u64 = { zero, t }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const goes = expectOk(f.compare(Predicate.Ult, i, n))
+    _ = expectOk(f.branchIf(goes, 2, 3))
+    f.startBlock(2)
+    const product = expectOk(f.binary(Binary.Mul, i, ten))
+    const sum = expectOk(f.binary(Binary.Add, total, product))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const again: [2]u64 = { next, sum }
+    _ = expectOk(f.jumpWith(1, again[..]))
+    f.startBlock(3)
+    const twice = expectOk(f.binary(Binary.Add, total, total))
+    _ = expectOk(f.ret(twice))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(factor(&mut f, &graph)))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(f.operandsOf(f.producerOf(sum))[1] == i)
+    expectEqual(f.blockCount(), 5usize)
+    const whole = f.producerOf(f.operandsOf(f.producerOf(twice))[0])
+    expectTrue(f.instructionRef(whole).block == 4 && f.operandsOf(whole)[0] == t)
+    const after = expectOk(SsaGraph.of(a, &f))
+    expectTrue(!expectOk(factor(&mut f, &after)))
+  }
+}
+
+test "backend.ssa_factored_sums adds up quotients beside what is divided" {
+  // `for (total = t, i = 0; i < n; i++) total += i % 97; return total * total`. 0: 32 bits. 1: made wider. 2: signed and made
+  // wider. 3: made wider without the sign. 4: by a power of two.
+  for (var variant = 0usize; variant < 5; variant++) {
+    const a = testAlloc()
+    const narrow = Kind.integer(32)
+    const kind = Kind.integer(variant == 0 || variant == 4 ? 32 : 64)
+    var f = expectOk(SsaFunction.make(a, "rests", 64))
+    f.setResult(kind)
+    const t = expectOk(f.argument(kind))
+    const n = expectOk(f.argument(narrow))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, narrow))
+    const total = expectOk(f.addParameter(1, kind))
+    const zero = expectOk(f.constant(narrow, 0))
+    const by = expectOk(f.constant(narrow, variant == 4 ? 64 : 97))
+    const one = expectOk(f.constant(narrow, 1))
+    f.startBlock(0)
+    const begin: [2]u64 = { zero, t }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const goes = expectOk(f.compare(Predicate.Ult, i, n))
+    _ = expectOk(f.branchIf(goes, 2, 3))
+    f.startBlock(2)
+    const left = expectOk(f.binary(variant == 2 || variant == 3 ? Binary.SRem : Binary.URem, i, by))
+    const wide = kind.bits == 32 ? left : expectOk(f.cast(variant == 2 ? Cast.SExt : Cast.ZExt, left, kind))
+    const sum = expectOk(f.binary(Binary.Add, total, wide))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const again: [2]u64 = { next, sum }
+    _ = expectOk(f.jumpWith(1, again[..]))
+    f.startBlock(3)
+    const twice = expectOk(f.binary(Binary.Mul, total, total))
+    _ = expectOk(f.ret(twice))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const did = expectOk(factor(&mut f, &graph))
+    expectTrue(did == (variant < 3))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (!did) { continue }
+    expectEqual(f.block(1).parameters.len(), 3usize)
+    const whole = f.producerOf(f.operandsOf(f.producerOf(twice))[0])
+    expectTrue(f.instructionRef(whole).block == 4 && f.operandsOf(whole)[0] == total)
+  }
+}

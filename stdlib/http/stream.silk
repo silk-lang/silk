@@ -1,5 +1,7 @@
 // Incremental request and response bodies. One pull per write opportunity. Callbacks
 // must not block or retain slices passed to them. State is per exchange.
+import std.http.security { Identity }
+import std.http.sse { Decoder }
 import std.http.multipart_stream { Stream }
 import std.http.head { Head, Header, HttpError }
 import std.http.fields { checkHeaders }
@@ -17,16 +19,25 @@ pub type Finish = *fn(&mut State, bool)
 
 pub owned struct State {
   pub alloc: AllocRef,
+  pub operation: str<'static>,
+  pub identity: Identity,
   pub authorized: Option<str<'static>>,
   pub data: ByteBuf,
+  pub records: Vec<Decoder>,
   pub index: u64,
   pub count: usize,
   pub finish: Option<Finish>,
   done: bool,
 }
 impl State {
+  /// A producer can emit a final record before reporting end of input.
+  pub fn finishAfterPiece(self: &mut Self) { self.done = true }
+  pub fn finished(self: &Self) -> bool { return self.done }
+
   pub fn new(a: AllocRef) -> Self {
-    var s: State = { a, .None, ByteBuf.new(a), 0, 0, .None, false }
+    const s: State = {
+      a, "", Identity.new(), .None, ByteBuf.new(a), Vec<Decoder>.new(a), 0, 0, .None, false
+    }
     return s
   }
 }
@@ -36,15 +47,26 @@ impl Drop for State {
   }
 }
 
+/// A pending sink must take exactly one Wait.park permit. The server owns
+/// the unread suffix and repeats last until the sink accepts completion.
+pub struct Accepted { pub used: usize, pub pending: bool }
+pub type PollSink = *fn(&mut State, &[u8], bool, &mut Wait) -> Result<Accepted, HttpError>
+
 pub owned struct Upload {
   pub state: State,
   pub consume: Consume,
   decoder: Vec<Stream>,
+  poll: Option<PollSink>,
+  signals: Vec<Later>,
+  held: ByteBuf,
+  last: bool,
   pub limit: usize,
 }
 impl Upload {
   pub fn new(a: AllocRef, consume: Consume) -> Self {
-    var u: Upload = { State.new(a), consume, Vec<Stream>.new(a), ~0usize }
+    const u: Upload = {
+      State.new(a), consume, Vec<Stream>.new(a), .None, Vec<Later>.new(a), ByteBuf.new(a), false, ~0usize
+    }
     return u
   }
   fn ignore(state: &mut State, data: &[u8], last: bool) -> Result<bool, HttpError> { return .Ok(true) }
@@ -53,10 +75,51 @@ impl Upload {
     if let .Err(_) = upload.decoder.push(decoder) { return .Err(.OutOfMemory) }
     return .Ok(upload)
   }
+  pub fn asynchronous(a: AllocRef, poll: PollSink) -> Self {
+    var u = Self.new(a, Self.ignore)
+    u.poll = .Some(poll)
+    return u
+  }
+  /// Attach a readiness callback before a synchronous decoder such as
+  /// multipart. Only the accepted prefix reaches the decoder.
+  pub fn pauseWith(self: &mut Self, poll: PollSink) { self.poll = .Some(poll) }
+  pub fn pausable(self: &Self) -> bool { return Type.isVariant(self.poll, .Some) }
+  pub fn parked(self: &Self) -> bool { return self.signals.len() != 0 }
+  pub fn complete(self: &Self) -> bool { return self.state.done }
+  pub fn offer(self: &mut Self, data: &[u8], last: bool, mail: &mut Mail, token: u64, id: u32) -> Result<bool, HttpError> {
+    if (self.state.done || self.last) return .Err(.InvalidFraming)
+    const poll = match self.poll { .Some(f) => f, .None => { return self.feed(data, last) }, }
+    if (self.state.count > self.limit || self.held.len() > self.limit - self.state.count || data.len > self.limit - self.state.count - self.held.len()) return .Err(.BodyTooLarge)
+    self.last = last
+    var used = 0usize
+    if (!self.parked()) {
+      var wait: Wait = { mail, token, id, &mut self.signals }
+      const result = try poll(&mut self.state, data, last, &mut wait)
+      used = result.used
+      if (used > data.len || result.pending != self.parked() || (!result.pending && used != data.len)) return .Err(.InvalidFraming)
+      if (used != 0 || (last && !result.pending)) try self.accept(data[..used], last && !result.pending)
+    }
+    if (used < data.len) {
+      if let .Err(_) = self.held.pushBytes(data[used..]) { return .Err(.OutOfMemory) }
+    }
+    return .Ok(!self.parked())
+  }
+  pub fn resume(self: &mut Self, answer: Answer, mail: &mut Mail) -> Result<bool, HttpError> {
+    if (!self.parked() || answer.status != 204) return .Err(.IoFailed)
+    self.signals.clear()
+    const rest = replace(&mut self.held, ByteBuf.new(self.state.alloc))
+    const last = self.last
+    self.last = false
+    return self.offer(rest.asBytes(), last, mail, answer.token, answer.stream)
+  }
   pub fn feed(self: &mut Self, data: &[u8], last: bool) -> Result<bool, HttpError> {
+    if (self.pausable()) return .Err(.Unsupported)
+    return self.accept(data, last)
+  }
+  fn accept(self: &mut Self, data: &[u8], last: bool) -> Result<bool, HttpError> {
     if (self.state.done) return .Err(.InvalidFraming)
     if (self.state.count > self.limit || data.len > self.limit - self.state.count) return .Err(.BodyTooLarge)
-    var size = self.state.count + data.len
+    const size = self.state.count + data.len
     if (self.decoder.len() != 0) try self.decoder.asMutSlice()[0].feed(&mut self.state.data, data, last)
     else if (!(try self.consume(&mut self.state, data, last))) return .Err(.InvalidFraming)
     self.state.count = size
@@ -81,7 +144,7 @@ pub struct Wait<'a> { mail: &'a mut Mail, token: u64, id: u32, signals: &'a mut 
 impl<'a> Wait<'a> {
   pub fn park(self: &mut Self) -> Result<Wake, HttpError> {
     if (self.signals.len() != 0) return .Err(.InvalidFraming)
-    var w: Wake = { try self.mail.defer(self.token, self.id, self.signals) }
+    const w: Wake = { try self.mail.defer(self.token, self.id, self.signals) }
     return .Ok(w)
   }
 }
@@ -89,7 +152,7 @@ pub enum Progress { Piece, Pending, End }
 pub type Poll = *fn(&mut State, &mut ByteBuf, &mut Wait) -> Result<Progress, HttpError>
 fn empty(s: &mut State, b: &mut ByteBuf) -> Result<bool, HttpError> { return .Ok(false) }
 
-pub enum Format { Bytes, Ndjson, Events }
+pub enum Format { Bytes, Ndjson, Events, EventFrames }
 pub owned struct Producer {
   pub state: State,
   pub pull: Pull,
@@ -114,7 +177,7 @@ fn put(out: &mut ByteBuf, data: str) -> Result<bool, HttpError> {
 
 impl Producer {
   pub fn new(a: AllocRef, format: Format, pull: Pull) -> Self {
-    var p: Producer = {
+    const p: Producer = {
       State.new(a), pull, format, 65536, ByteBuf.new(a), ByteBuf.new(a), false, false, ~0usize, 0, a, .None, Vec<Later>.new(a), false
     }
     return p
@@ -134,15 +197,15 @@ impl Producer {
   }
   pub fn contentType(self: &Self) -> str<'static> {
     return match self.format {
-      .Bytes => "application/octet-stream", .Ndjson => "application/x-ndjson", .Events => "text/event-stream",
+      .Bytes => "application/octet-stream", .Ndjson => "application/x-ndjson", .Events => "text/event-stream", .EventFrames => "text/event-stream",
     }
   }
   pub fn prepare(self: &mut Self, fields: &[Header]) -> Result<bool, HttpError> {
     if (self.started) return .Err(.InvalidFraming)
     try checkHeaders(fields)
     self.head.clear()
-    var mime = self.contentType()
-    var out = &mut self.head
+    const mime = self.contentType()
+    const out = &mut self.head
     try put(out, "Content-Type: ")
     try put(out, mime)
     try put(out, "\r\n")
@@ -180,9 +243,11 @@ impl Producer {
       self.state.done = progress == Progress.End
       return .Ok(progress)
     }
-    var line = self.buffer.asStr()
+    const line = self.buffer.asStr()
     if (line.len > self.maxChunk || line.len > 16777216) return .Err(.BodyTooLarge)
-    if (self.format != Format.Bytes) {
+    if (self.format == Format.EventFrames) {
+      if (!utf8.isValid(line) || !text.endsWith(line, "\n\n")) return .Err(.InvalidFraming)
+    } else if (self.format != Format.Bytes) {
       if (!utf8.isValid(line)) return .Err(.InvalidFraming)
       if let .Some(_) = text.findByte(line, '\r', 0) { return .Err(.InvalidFraming) }
       if let .Some(_) = text.findByte(line, '\n', 0) { return .Err(.InvalidFraming) }
@@ -190,7 +255,7 @@ impl Producer {
     if (self.format == Format.Bytes && line.len == 0) return .Err(.InvalidFraming)
     if (self.format == Format.Events) try put(out, "data: ")
     try put(out, line)
-    if (self.format != Format.Bytes) try put(out, self.format == Format.Events ? "\n\n" : "\n")
+    if (self.format != Format.Bytes && self.format != Format.EventFrames) try put(out, self.format == Format.Events ? "\n\n" : "\n")
     if (out.len() > self.maxTotal - self.wireBytes) return .Err(.BodyTooLarge)
     self.wireBytes += out.len()
     self.state.count += line.len

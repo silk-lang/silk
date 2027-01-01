@@ -1,0 +1,424 @@
+// One owner drives all requests on a single origin. A handle is a stream
+// ID on this session. Closing one never closes the underlying connection.
+import std.http.http2 as h2 { Session, Limits, Field, Event, Kind, Http2Error }
+import std.http.head { Header, parseResponse, validHost }
+import std.http.websocket { Receiver, Frame }
+import std.net { TcpStream }
+import std.http.fields { checkHeaders }
+import std.http.codec
+import std.http.api as Api { Flow, Channel, Contract, Empty, Input }
+import std.http.api.client as Client
+import std.http.api.records
+import std.http.sse { Reconnect, Decoder, Event as EventInfo }
+import std.http.api.upload
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef }
+import std.json { JsonDoc }
+import std.text
+
+pub owned struct Slot {
+  id: u32,
+  status: u16,
+  head: ByteBuf,
+  data: ByteBuf,
+  at: usize,
+  done: bool,
+  failed: Option<Http2Error>,
+  line: Decoder,
+  doc: Option<JsonDoc>,
+  received: usize,
+  limit: usize,
+  remaining: usize,
+  operation: str<'static>,
+  tunnel: bool,
+}
+pub fn put(b: &mut ByteBuf, s: str) -> Result<bool, Http2Error> {
+  if let .Err(_) = b.pushStr(s) { return .Err(.OutOfMemory) }
+  return .Ok(true)
+}
+pub owned struct Mux<C> {
+  a: AllocRef,
+  session: Session<C>,
+  scheme: str<'static>,
+  authority: ByteBuf,
+  slots: Vec<Slot>,
+  max: usize,
+  event: Event,
+  peak: usize,
+  buffered: usize,
+  pub maxQueued: usize,
+}
+impl<C> Mux<C> {
+  /// Supply a peer known to speak h2, or a verified TLS transport with h2 ALPN.
+  pub fn new(a: AllocRef, transport: C, secure: bool, authority: str, limits: Limits) -> Result<Self, Http2Error> {
+    if (!validHost(authority)) return .Err(.InvalidRequest)
+    static if (Type.same<C, TcpStream>()) {
+      if (secure) return .Err(.InvalidRequest)
+    } else static if (Type.canonicalName<C>() == "std.tls.Client") {
+      const protocol = match transport.negotiatedProtocol() { .Some(v) => v, .None => "", }
+      if (!secure || protocol != "h2") return .Err(.InvalidRequest)
+    }
+    var host = ByteBuf.new(a)
+    try put(&mut host, authority)
+    const s = try Session<C>.new(a, .Client, limits, transport)
+    const m: Self = {
+      a, s, secure ? "https" : "http", host, Vec<Slot>.new(a), limits.maxStreams, Event.new(a), 0, 0, 16777216
+    }
+    return .Ok(m)
+  }
+  pub fn timeout(self: &mut Self, ms: i32) { self.session.setStallTimeoutMs(ms) }
+  pub fn peakQueued(self: &Self) -> usize { return self.peak }
+  pub fn draining(self: &Self) -> bool { return self.session.draining() }
+  pub fn flush(self: &mut Self) -> Result<bool, Http2Error> { return self.session.flush() }
+  pub fn shutdown(self: &mut Self) -> Result<bool, Http2Error> { return self.session.shutdown(0) }
+  fn find(self: &Self, id: u32) -> Result<usize, Http2Error> {
+    for (var i = 0usize; i < self.slots.len(); i++) {
+      if (self.slots.asSlice()[i].id == id) return .Ok(i)
+    }
+    return .Err(.StreamClosed)
+  }
+  pub fn check(self: &Self, id: u32) -> Result<usize, Http2Error> {
+    const i = try self.find(id)
+    if let .Some(e) = self.slots.asSlice()[i].failed { return .Err(e) }
+    return .Ok(i)
+  }
+  pub fn open(self: &mut Self, method: str, path: str, headers: &[Header], end: bool, limit: usize) -> Result<u32, Http2Error> {
+    if (method == "CONNECT") return .Err(.InvalidRequest)
+    return self.start(method, path, headers, end, limit, false)
+  }
+  pub fn supportsConnect(self: &mut Self) -> Result<bool, Http2Error> {
+    while (!self.session.peerSettings()) try self.pump(true)
+    return .Ok(self.session.peerConnect())
+  }
+  pub fn socket(self: &mut Self, path: str, headers: &[Header]) -> Result<u32, Http2Error> {
+    if (!(try self.supportsConnect())) return .Err(.InvalidRequest)
+    const id = try self.start("CONNECT", path, headers, false, ~0usize, true)
+    const status = match self.status(id) {
+      .Ok(v) => v, .Err(e) => {
+        _ = self.close(id)
+        return .Err(e)
+      },
+    }
+    if (status < 200 || status >= 300 || Type.isVariant(self.header(id, "sec-websocket-accept"), .Some) ||
+      Type.isVariant(self.header(id, "sec-websocket-extensions"), .Some) || Type.isVariant(self.header(id, "sec-websocket-protocol"), .Some)) {
+      _ = self.close(id)
+      return .Err(.InvalidRequest)
+    }
+    return .Ok(id)
+  }
+  fn start(self: &mut Self, method: str, path: str, headers: &[Header], end: bool, limit: usize, tunnel: bool) -> Result<u32, Http2Error> {
+    if (self.session.draining()) return .Err(.GoAway)
+    if (self.slots.len() >= self.max || self.session.pending() >= 98304) return .Err(.Limit)
+    if let .Err(_) = checkHeaders(headers) { return .Err(.InvalidHeader) }
+    if let .Err(_) = self.slots.reserve(1) { return .Err(.OutOfMemory) }
+    var names = Vec<ByteBuf>.new(self.a)
+    for (var i = 0usize; i < headers.len; i++) {
+      var name = ByteBuf.new(self.a)
+      try put(&mut name, headers[i].name)
+      const bytes = name.asMutBytes()
+      for (var k = 0usize; k < bytes.len; k++) if (bytes[k] >= 'A' && bytes[k] <= 'Z') bytes[k] += 32
+      if let .Err(_) = names.push(name) { return .Err(.OutOfMemory) }
+    }
+    var fields = Vec<Field>.new(self.a)
+    var pseudo: [4]Field = {
+      { ":method", method, false }, { ":scheme", self.scheme, false }, { ":authority", self.authority.asStr(), false }, { ":path", path, false }
+    }
+    if let .Err(_) = fields.pushSlice(pseudo[..]) { return .Err(.OutOfMemory) }
+    var extra: [2]Field = { { ":protocol", "websocket", false }, { "sec-websocket-version", "13", false } }
+    if (tunnel) {
+      if let .Err(_) = fields.pushSlice(extra[..]) { return .Err(.OutOfMemory) }
+    }
+    for (var i = 0usize; i < headers.len; i++) {
+      const name = names.asSlice()[i].asStr()
+      if (tunnel && text.startsWith(name, "sec-websocket-")) return .Err(.InvalidHeader)
+      const f: Field = { name, headers[i].value, name == "authorization" || name == "cookie" || name == "x-api-key" }
+      if let .Err(_) = fields.push(f) { return .Err(.OutOfMemory) }
+    }
+    const id = try self.session.open(fields.asSlice(), end)
+    try self.session.manualCredit(id)
+    const slot: Slot = {
+      id, 0, ByteBuf.new(self.a), ByteBuf.new(self.a), 0, false, .None, Decoder.new(self.a), .None, 0, limit, 0, "", tunnel
+    }
+    if let .Err(_) = self.slots.push(slot) { return .Err(.OutOfMemory) }
+    return .Ok(id)
+  }
+
+  /// Handle one event. With wait=false an idle transport returns false.
+  pub fn pump(self: &mut Self, wait: bool) -> Result<bool, Http2Error> {
+    if (wait) try self.session.receiveView(&mut self.event)
+    else if (!(try self.session.tryReceiveView(&mut self.event))) return .Ok(false)
+    const e = &self.event
+    const id = e.stream
+    if (e.kind == Kind.GoAway) {
+      for (var k = 0usize; k < self.slots.len(); k++) {
+        const item = &mut self.slots.asMutSlice()[k]
+        if (item.id > id && !item.done) item.failed = .Some(.GoAway)
+      }
+      return .Ok(true)
+    }
+    const i = match self.find(id) { .Ok(v) => v, .Err(_) => { return .Ok(true) }, }
+    const slot = &mut self.slots.asMutSlice()[i]
+    if (e.kind == Kind.Reset || e.kind == Kind.StreamError) {
+      if (slot.done && e.code == 0) return .Ok(true)
+      slot.failed = .Some(e.kind == Kind.StreamError && e.code == 11 ? Http2Error.BodyTooLarge : Http2Error.Reset)
+      return .Ok(true)
+    }
+    if (e.kind == Kind.Headers) {
+      slot.status = e.status()
+      if (slot.status >= 300 && slot.operation != "") slot.limit = 65536
+      // Reuse the same response header checks and error decoder as HTTP/1.
+      try put(&mut slot.head, "HTTP/1.1 ")
+      if let .Err(_) = slot.head.pushU64(@cast<u64>(slot.status)) { return .Err(.OutOfMemory) }
+      try put(&mut slot.head, " \r\n")
+      for (var j = 0usize; j < e.fields.len(); j++) {
+        const f = match e.fields.get(j) { .Some(v) => v, .None => { break }, }
+        if (f.name[0] == ':') continue
+        try put(&mut slot.head, f.name)
+        try put(&mut slot.head, ": ")
+        try put(&mut slot.head, f.value)
+        try put(&mut slot.head, "\r\n")
+      }
+      try put(&mut slot.head, "\r\n")
+    }
+    if (e.kind == Kind.Data) {
+      const chunk = self.session.payload()
+      if (self.buffered > self.maxQueued || chunk.len > self.maxQueued - self.buffered || chunk.len > slot.limit - slot.received) {
+        slot.failed = .Some(.BodyTooLarge)
+        _ = self.session.reset(id, 8)
+        return .Ok(true)
+      }
+      slot.received += chunk.len
+      try put(&mut slot.data, chunk)
+      self.buffered += chunk.len
+      if (self.buffered > self.peak) self.peak = self.buffered
+      if (slot.data.isEmpty()) try self.session.consumed(id)
+    }
+    if (e.endStream) slot.done = true
+    return .Ok(true)
+  }
+  pub fn status(self: &mut Self, id: u32) -> Result<u16, Http2Error> {
+    var i = try self.check(id)
+    while (self.slots.asSlice()[i].status == 0) {
+      try self.pump(true)
+      i = try self.check(id)
+    }
+    return .Ok(self.slots.asSlice()[i].status)
+  }
+  pub fn abort(self: &mut Self, id: u32) -> Client.Error {
+    if let .Ok(index) = self.find(id) { self.slots.asMutSlice()[index].failed = .Some(.Protocol) }
+    _ = self.session.reset(id, 8)
+    return .InvalidResponse
+  }
+  pub fn eventInfo(self: &Self, id: u32) -> Option<EventInfo> {
+    const i = match self.check(id) { .Ok(v) => v, .Err(_) => { return .None }, }
+    return .Some(self.slots.asSlice()[i].line.event())
+  }
+  pub fn header(self: &Self, id: u32, name: str) -> Option<str> {
+    const i = match self.check(id) { .Ok(v) => v, .Err(_) => { return .None }, }
+    const head = match parseResponse(self.slots.asSlice()[i].head.asStr()) { .Ok(h) => h, .Err(_) => { return .None }, }
+    return head.header(name)
+  }
+  /// Release a completed handle or cancel just this stream.
+  pub fn close(self: &mut Self, id: u32) -> Result<bool, Http2Error> {
+    const i = try self.find(id)
+    self.buffered -= self.slots.asSlice()[i].data.len()
+    _ = self.slots.remove(i)
+    if let .Err(e) = self.session.reset(id, 8) { if (e != Http2Error.StreamClosed) return .Err(e) }
+    return .Ok(true)
+  }
+  pub fn available(self: &mut Self, id: u32) -> Result<bool, Http2Error> {
+    var i = try self.check(id)
+    if (self.slots.asSlice()[i].at < self.slots.asSlice()[i].data.len()) return .Ok(true)
+    self.buffered -= self.slots.asSlice()[i].data.len()
+    self.slots.asMutSlice()[i].data.clear()
+    self.slots.asMutSlice()[i].at = 0
+    try self.session.consumed(id)
+    while (!self.slots.asSlice()[i].done && self.slots.asSlice()[i].data.isEmpty()) {
+      try self.pump(true)
+      i = try self.check(id)
+    }
+    return .Ok(!self.slots.asSlice()[i].data.isEmpty())
+  }
+  pub fn frame(self: &mut Self, id: u32, receiver: &mut Receiver) -> Result<Frame, Http2Error> {
+    while (try self.available(id)) {
+      const i = try self.check(id)
+      const slot = &mut self.slots.asMutSlice()[i]
+      var used = 0usize
+      const result = match receiver.push(slot.data.asBytes()[slot.at..], &mut used) { .Ok(v) => v, .Err(_) => { return .Err(.Protocol) }, }
+      slot.at += used
+      if let .Some(f) = result { return .Ok(f) }
+    }
+    return .Err(.StreamClosed)
+  }
+  pub fn read(self: &mut Self, id: u32) -> Result<Option<&[u8]>, Http2Error> {
+    if (!(try self.available(id))) return .Ok(.None)
+    const i = try self.check(id)
+    const slot = &mut self.slots.asMutSlice()[i]
+    const from = slot.at
+    slot.at = slot.data.len()
+    return .Ok(.Some(slot.data.asBytes()[from..]))
+  }
+  /// Poll before pulling the next file slice. Zero means the caller
+  /// should pump the session or check for an early final response.
+  pub fn writable(self: &mut Self, id: u32) -> Result<usize, Http2Error> {
+    try self.pump(false)
+    var i = try self.check(id)
+    var slot = &self.slots.asSlice()[i]
+    if (slot.status != 0 && !slot.tunnel) return .Ok(0)
+    var room = self.session.writable(id)
+    if (slot.operation != "" && room > slot.remaining) room = slot.remaining
+    return .Ok(room)
+  }
+  pub fn write(self: &mut Self, id: u32, bytes: &[u8]) -> Result<bool, Http2Error> {
+    const index = try self.check(id)
+    const handle = &mut self.slots.asMutSlice()[index]
+    if (handle.operation != "") {
+      if (bytes.len > handle.remaining) return .Err(.BodyTooLarge)
+      handle.remaining -= bytes.len
+    }
+    var at = 0usize
+    while (at < bytes.len) {
+      if (self.session.pending() > 65536 || at == 0) try self.pump(false)
+      const i = try self.check(id)
+      if (self.slots.asSlice()[i].status != 0 && !self.slots.asSlice()[i].tunnel) return .Ok(false)
+      const n = try self.session.sendData(id, bytes[at..], false)
+      if (n == 0) try self.pump(true)
+      at += n
+    }
+    return .Ok(true)
+  }
+  pub fn end(self: &mut Self, id: u32) -> Result<bool, Http2Error> {
+    _ = try self.session.sendData(id, "", true)
+    return self.flush()
+  }
+  pub fn finish(self: &mut Self, id: u32) -> Result<u16, Http2Error> {
+    const index = try self.check(id)
+    if (self.slots.asSlice()[index].status == 0) _ = try self.session.sendData(id, "", true)
+    return self.status(id)
+  }
+}
+
+/// Start several requests before waiting for any response. The caller owns
+/// the stream ID until close, including after a failed decode.
+pub fn begin<C, T, P, Q, H, E, F, Z: 'static>(client: &mut Client.Client<Mux<C>>, feed: Channel<T, Contract<P, Q, H, Empty, Empty, E, F, Z>>, input: &Input<P, Q, H, Empty>) -> Result<u32, Client.Error> {
+  return openAt(client, feed, input, "")
+}
+pub fn openAt<C, T, P, Q, H, E, F, Z: 'static>(client: &mut Client.Client<Mux<C>>, feed: Channel<T, Contract<P, Q, H, Empty, Empty, E, F, Z>>, input: &Input<P, Q, H, Empty>, lastId: str) -> Result<u32, Client.Error> {
+  const ep = feed.endpoint
+  if (!feed.valid()) return .Err(.Contract)
+  var origin = ByteBuf.new(client.a)
+  try Client.append(&mut origin, client.transport.scheme)
+  try Client.append(&mut origin, "://")
+  try Client.append(&mut origin, client.transport.authority.asStr())
+  if (origin.asStr() != client.base) return .Err(.InvalidInput)
+  const target = try Client.url(client.a, "", ep, &input.params, &input.query)
+  var fields = try client.fields(ep.headers, &input.headers)
+  const get = ep.spec.method == "GET"
+  if (!get) {
+    var mime = ByteBuf.new(client.a)
+    try Client.append(&mut mime, feed.contentType())
+    try fields.add("Content-Type", mime)
+  }
+  if (lastId != "") {
+    if (feed.flow != Flow.Events || ep.spec.method != "GET" || lastId.len > 4096) return .Err(.InvalidInput)
+    var value = ByteBuf.new(client.a)
+    try Client.append(&mut value, lastId)
+    try fields.add("Last-Event-ID", value)
+  }
+  try client.prepare(ep.spec, &mut fields)
+  const headers = try fields.list(client.a)
+  const id = match client.transport.open(ep.spec.method, target.asStr(), headers.asSlice(), get, get ? feed.totalLimit : 65536usize) {
+    .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) },
+  }
+  const m = client.transport
+  const slot = &mut m.slots.asMutSlice()[m.slots.len() - 1]
+  slot.operation = ep.spec.id
+  slot.remaining = get ? 0usize : feed.totalLimit
+  if let .Err(_) = slot.line.seed(lastId) {
+    _ = m.close(id)
+    return .Err(.Memory)
+  }
+  return .Ok(id)
+}
+pub fn send<C, T, O>(m: &mut Mux<C>, id: u32, feed: Channel<T, O>, item: &T) -> Result<bool, Client.Error> {
+  const i = match m.check(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+  if (m.slots.asSlice()[i].operation != feed.endpoint.spec.id) return .Err(.Contract)
+  const data = try upload.record(m.a, feed, item)
+  return match m.write(id, data.asBytes()) { .Ok(v) => .Ok(v), .Err(e) => .Err(.Http2(e)), }
+}
+pub fn response<C>(m: &mut Mux<C>, id: u32, spec: Api.Spec) -> Result<Client.Response, Client.Error> {
+  const index = match m.check(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+  if (m.slots.asSlice()[index].operation != spec.id) return .Err(.Contract)
+  var body = ByteBuf.new(m.a)
+  while (true) {
+    const piece = match m.read(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+    if let .Some(data) = piece {
+      if (data.len > 65536 - body.len()) return .Err(.InvalidResponse)
+      try Client.append(&mut body, data)
+    } else break
+  }
+  const i = match m.check(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+  const head = match parseResponse(m.slots.asSlice()[i].head.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidResponse) }, }
+  return Client.inspect(m.a, spec, "", &head, body.asBytes())
+}
+
+pub fn next<'a, C, T: 'a, O>(m: &'a mut Mux<C>, id: u32, feed: Channel<T, O>) -> Result<Option<T>, Client.Error> {
+  const status = match m.status(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+  if (status != 200) return .Err(.UnexpectedStatus(status))
+  const mime = match m.header(id, "content-type") { .Some(v) => v, .None => { return .Err(.WrongMediaType) }, }
+  if (!codec.media(mime, feed.contentType()) || feed.flow == Flow.Bytes) return .Err(.WrongMediaType)
+  const i = match m.check(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+  if (m.slots.asSlice()[i].operation != feed.endpoint.spec.id) return .Err(.Contract)
+  while (true) {
+    const more = match m.available(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+    const slot = &mut m.slots.asMutSlice()[i]
+    if (!more) {
+      if (feed.flow != Flow.Events && !slot.line.data.isEmpty()) return .Err(m.abort(id))
+      return .Ok(.None)
+    }
+    const complete = match records.take(feed, &mut slot.line, slot.data.asBytes(), &mut slot.at) { .Ok(v) => v, .Err(_) => { return .Err(m.abort(id)) }, }
+    if (complete) break
+  }
+  const slot = &mut m.slots.asMutSlice()[i]
+  slot.doc = match records.json(feed, m.a, &slot.line) { .Ok(v) => .Some(v), .Err(_) => { return .Err(m.abort(id)) }, }
+  if (feed.flow != Flow.Events) slot.line.data.clear()
+  return match records.decode(feed, &Type.payload(&slot.doc, .Some)) {
+    .Ok(item) => .Ok(.Some(item)), .Err(_) => {
+      slot.failed = .Some(.Protocol)
+      _ = m.session.reset(id, 8)
+      return .Err(.InvalidResponse)
+    },
+  }
+}
+
+pub enum Opened { Stream(u32), Failure(Client.Response), Stopped }
+
+/// Classify a previously started GET. Only Stream transfers ownership
+/// of the ID to the caller. Failed opens are released here.
+pub fn opened<C, T, O>(m: &mut Mux<C>, id: u32, feed: Channel<T, O>) -> Result<Opened, Client.Error> {
+  const result = classify(m, id, feed)
+  if let .Ok(v) = &result {
+    if (Type.isVariant(v, .Stream)) return result
+  }
+  _ = m.close(id)
+  return result
+}
+pub fn classify<C, T, O>(m: &mut Mux<C>, id: u32, feed: Channel<T, O>) -> Result<Opened, Client.Error> {
+  const i = match m.check(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+  if (feed.endpoint.spec.method != "GET" || m.slots.asSlice()[i].operation != feed.endpoint.spec.id) return .Err(.Contract)
+  const code = match m.status(id) { .Ok(v) => v, .Err(e) => { return .Err(.Http2(e)) }, }
+  if (code == 204 && feed.flow == Flow.Events) return .Ok(.Stopped)
+  if (code != 200) return .Ok(.Failure(try response(m, id, feed.endpoint.spec)))
+  const mime = match m.header(id, "content-type") { .Some(v) => v, .None => { return .Err(.WrongMediaType) }, }
+  if (!codec.media(mime, feed.contentType())) return .Err(.WrongMediaType)
+  return .Ok(.Stream(id))
+}
+
+pub fn reconnect<C, T, P, Q, H, E, F, Z: 'static>(client: &mut Client.Client<Mux<C>>, feed: Channel<T, Contract<P, Q, H, Empty, Empty, E, F, Z>>, input: &Input<P, Q, H, Empty>, clock: &mut Reconnect, nowMs: u64) -> Result<Option<Opened>, Client.Error> {
+  if (feed.flow != Flow.Events || feed.endpoint.spec.method != "GET") return .Err(.Contract)
+  if (!clock.ready(nowMs)) return .Ok(.None)
+  const id = try openAt(client, feed, input, clock.lastId())
+  const result = try opened(client.transport, id, feed)
+  if (!Type.isVariant(result, .Stream)) clock.cancel()
+  return .Ok(.Some(result))
+}

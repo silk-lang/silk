@@ -1,0 +1,308 @@
+//! Reads both of two local variables, and chooses between the values, where code chooses between their addresses.
+//!
+//! `isShort ? a : b` of two records, or a function that returns one of its arguments, picks an address and then
+//! reads the fields from there. A slot whose address is picked has to be in memory, so all fields of both are
+//! stored first. Reading them where the choice is made leaves only accesses of known slots, which
+//! `ssa_promotion.promote` turns into values. LLVM's `SROA.cpp` does this with `speculatePHINodeLoads` and
+//! `speculateSelectInstLoads`, under the conditions here: each address is a slot's or read on that way anyway, and
+//! nothing stores between the choice and the read.
+//!
+//! # When to use
+//! Run [`readEach`] in a speed build before a promotion, once folding has made addresses of slots plain.
+import backend.ssa_function { BlockExit, Definition, Kind, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_dead_code
+import backend.ssa_promotion
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most different fields that are read, and the farthest one.
+const FIELDS: usize = 4
+const FAR: u64 = 4096
+// How often to look again: a choice may be between choices.
+const ROUNDS: usize = 3
+
+// A load of the field `offset` bytes from the chosen address.
+struct Read { id: usize, choice: usize, offset: u64 }
+
+struct Choice { value: u64, block: usize, isUsable: bool }
+
+// Whether all of the `size` bytes at `offset` from `value` can be read anywhere, as those of a slot.
+fn isReadable(f: &SsaFunction, value: u64, offset: u64, size: u64, depth: usize) -> bool {
+  if (depth == 0 || f.isConstant(value) || f.valueRef(value).definition != Definition.InstResult) { return false }
+  const id = f.producerOf(value)
+  const inst = f.instructionRef(id)
+  match inst.operation {
+    Operation.SlotAddress { slot } => { return offset + size <= f.slot(slot).size },
+    Operation.Offset { offset: more } => { return more < FAR && isReadable(f, f.operandsOf(id)[0], offset + more, size, depth - 1) },
+    Operation.Select => { return isReadable(f, f.operandsOf(id)[1], offset, size, depth - 1) && isReadable(f, f.operandsOf(id)[2], offset, size, depth - 1) },
+    _ => { return false },
+  }
+}
+
+// Whether parameter `p` of `b` is an address that comes from a slot on some way, and may be read ahead on each.
+fn mayChoose(f: &SsaFunction, graph: &SsaGraph, b: usize, p: usize) -> bool {
+  const before = graph.predecessorsOf(b)
+  if (before.len < 2) { return false }
+  const value = f.block(b).parameters.asSlice()[p]
+  var isLocal = false
+  for (var i = 0usize; i < before.len; i++) {
+    const from = f.block(before[i])
+    const edges = from.edges.asSlice()
+    if (from.exit != BlockExit.Jump && from.exit != BlockExit.Branch) { return false }
+    for (var e = 0usize; e < edges.len; e++) {
+      if (edges[e].block != b) { continue }
+      const passed = edges[e].arguments.asSlice()[p]
+      if (passed == value) { return false }
+      if (isReadable(f, passed, 0, 1, 6)) { isLocal = true }
+      else if (from.exit != BlockExit.Jump) { return false }
+    }
+  }
+  return isLocal
+}
+
+fn findChoices(f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<Choice>, AllocError> {
+  var choices = Vec<Choice>.new(f.allocator())
+  const order = graph.reversePostorder()
+  for (var o = 0usize; o < order.len; o++) {
+    const b = order[o]
+    const params = f.block(b).parameters.asSlice()
+    for (var p = 0usize; b != 0 && p < params.len; p++) {
+      if (!f.kindOf(params[p]).isAddress() || !mayChoose(f, graph, b, p)) { continue }
+      try choices.push(Choice { .value = params[p], .block = b, .isUsable = true })
+    }
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed || !Type.isVariant(&inst.operation, .Select) || !inst.kind.isAddress()) { continue }
+      if (isReadable(f, inst.result, 0, 1, 6)) { try choices.push(Choice { .value = inst.result, .block = NOTHING, .isUsable = true }) }
+    }
+  }
+  return .Ok(choices)
+}
+
+// Where a value points: `offset` bytes from choice `choice - 1`, or nowhere known if that is 0.
+struct From { choice: usize, offset: u64 }
+
+fn spoil(choices: &mut Vec<Choice>, from: &[From], value: u64) {
+  if (value == none() || @cast<usize>(value) >= from.len) { return }
+  const at = from[@cast<usize>(value)].choice
+  if (at != 0) { choices.asMutSlice()[at - 1].isUsable = false }
+}
+
+// Lists the reads of each choice. What is used for anything else is no longer usable.
+fn findReads(f: &SsaFunction, graph: &SsaGraph, choices: &mut Vec<Choice>) -> Result<Vec<Read>, AllocError> {
+  var reads = Vec<Read>.new(f.allocator())
+  var fromList = Vec<From>.new(f.allocator())
+  try fromList.pushRepeated(From { .choice = 0, .offset = 0 }, f.valueCount())
+  const from = fromList.asMutSlice()
+  for (var c = 0usize; c < choices.len(); c++) { from[@cast<usize>(choices.at(c).value)] = From { .choice = c + 1, .offset = 0 } }
+  const order = graph.reversePostorder()
+  for (var o = 0usize; o < order.len; o++) {
+    const b = order[o]
+    const block = f.block(b)
+    const ids = block.instructions.asSlice()
+    var isStored = false
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      const operands = f.operandsOf(ids[i])
+      const first = operands.len == 0 || operands[0] == none() ? From { .choice = 0, .offset = 0 } : from[@cast<usize>(operands[0])]
+      if (first.choice != 0) {
+        const home = choices.at(first.choice - 1).block
+        if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+          const at = first.offset + offset
+          if (!isVolatile && offset < FAR && at < FAR && (home == NOTHING || (home == b && !isStored))) {
+            try reads.push(Read { .id = ids[i], .choice = first.choice - 1, .offset = at })
+            continue
+          }
+        } else if let Operation.Offset { offset } = inst.operation {
+          if (offset < FAR && first.offset + offset < FAR) {
+            from[@cast<usize>(inst.result)] = From { .choice = first.choice, .offset = first.offset + offset }
+            continue
+          }
+        }
+      }
+      for (var k = 0usize; k < operands.len; k++) { spoil(choices, from, operands[k]) }
+      if (inst.operation.hasSideEffects()) { isStored = true }
+    }
+    spoil(choices, from, block.value)
+    spoil(choices, from, block.secondValue)
+    spoil(choices, from, block.thirdValue)
+    spoil(choices, from, block.fourthValue)
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var k = 0usize; k < passed.len; k++) { spoil(choices, from, passed[k]) }
+    }
+  }
+  return .Ok(reads)
+}
+
+fn isPlain(kind: Kind) -> bool { return !kind.isVector() && kind.bits <= 64 && (kind.isInteger() || kind.isAddress() || kind.isFloat()) }
+
+fn loadFrom(f: &mut SsaFunction, read: Read, address: u64, block: usize, position: usize) -> Result<u64, AllocError> {
+  const inst = f.instruction(read.id)
+  var alignment = 1usize
+  if let Operation.Load { alignment: known, .. } = inst.operation { alignment = known }
+  const operands: [1]u64 = { address }
+  return f.insertInstruction(block, position, Operation.Load { .offset = read.offset, .alignment = alignment, .isVolatile = false }, inst.kind, operands[..], inst.place)
+}
+
+fn positionOf(f: &SsaFunction, block: usize, id: usize) -> usize {
+  const ids = f.block(block).instructions.asSlice()
+  var i = 0usize
+  while (ids[i] != id) { i++ }
+  return i
+}
+
+// Reads the field of both slots in place of `read`.
+fn readBoth(f: &mut SsaFunction, read: Read, choice: Choice) -> Result<bool, AllocError> {
+  const id = f.producerOf(choice.value)
+  const picked: [3]u64 = { f.operandsOf(id)[0], f.operandsOf(id)[1], f.operandsOf(id)[2] }
+  const inst = f.instruction(read.id)
+  const at = positionOf(f, inst.block, read.id)
+  const one = try loadFrom(f, read, picked[1], inst.block, at)
+  const other = try loadFrom(f, read, picked[2], inst.block, at + 1)
+  const operands: [3]u64 = { picked[0], one, other }
+  const both = try f.insertInstruction(inst.block, at + 2, Operation.Select, inst.kind, operands[..], inst.place)
+  try f.replaceAllUses(inst.result, both)
+  f.remove(read.id)
+  return .Ok(true)
+}
+
+// Reads the field at the end of each way into the block of `choice` in place of `read`.
+fn readBefore(f: &mut SsaFunction, graph: &SsaGraph, read: Read, choice: Choice) -> Result<bool, AllocError> {
+  const inst = f.instruction(read.id)
+  const params = f.block(choice.block).parameters.asSlice()
+  var p = 0usize
+  while (params[p] != choice.value) { p++ }
+  const made = try f.addParameter(choice.block, inst.kind)
+  const before = graph.predecessorsOf(choice.block)
+  for (var i = 0usize; i < before.len; i++) {
+    // A block may be named once for each of its ways.
+    var isDone = false
+    for (var k = 0usize; k < i; k++) { if (before[k] == before[i]) { isDone = true } }
+    const count = f.block(before[i]).edges.len()
+    for (var e = 0usize; e < count && !isDone; e++) {
+      if (f.block(before[i]).edges.at(e).block != choice.block) { continue }
+      const address = f.block(before[i]).edges.at(e).arguments.asSlice()[p]
+      const end = f.block(before[i]).instructions.len()
+      const value = try loadFrom(f, read, address, before[i], end)
+      _ = try f.appendArgument(before[i], e, value)
+    }
+  }
+  try f.replaceAllUses(inst.result, made)
+  f.remove(read.id)
+  return .Ok(true)
+}
+
+// Whether each field in `reads` of choice `c` can be read on every way, and there are few.
+fn isWhole(f: &SsaFunction, graph: &SsaGraph, reads: &[Read], choice: Choice, c: usize) -> bool {
+  var count = 0usize
+  for (var r = 0usize; r < reads.len; r++) {
+    if (reads[r].choice != c) { continue }
+    count++
+    const kind = f.instructionRef(reads[r].id).kind
+    const size = @cast<u64>(kind.storeSize())
+    if (choice.block == NOTHING) {
+      if (!isPlain(kind) || !isReadable(f, choice.value, reads[r].offset, size, 6)) { return false }
+      continue
+    }
+    const params = f.block(choice.block).parameters.asSlice()
+    var p = 0usize
+    while (params[p] != choice.value) { p++ }
+    const before = graph.predecessorsOf(choice.block)
+    for (var i = 0usize; i < before.len; i++) {
+      const from = f.block(before[i])
+      const edges = from.edges.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        if (edges[e].block == choice.block && from.exit != BlockExit.Jump && !isReadable(f, edges[e].arguments.asSlice()[p], reads[r].offset, size, 6)) { return false }
+      }
+    }
+  }
+  return count != 0 && count <= FIELDS
+}
+
+/// Has every field that is read from one of several chosen addresses, slots among them, read from each. Answers
+/// whether there were any; `promote` can then have the slots, and the choices of addresses are dead.
+pub fn readEach(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.slotCount() == 0 || f.hasIndirectBranch()) { return .Ok(false) }
+  var changed = false
+  for (var round = 0usize; round < ROUNDS; round++) {
+    var choices = try findChoices(f, graph)
+    if (choices.isEmpty()) { break }
+    const reads = try findReads(f, graph, &mut choices)
+    var isChanged = false
+    for (var c = 0usize; c < choices.len(); c++) {
+      const choice = *choices.at(c)
+      if (!choice.isUsable || !isWhole(f, graph, reads.asSlice(), choice, c)) { continue }
+      for (var r = 0usize; r < reads.len(); r++) {
+        const read = *reads.at(r)
+        if (read.choice != c) { continue }
+        if (choice.block == NOTHING) { _ = try readBoth(f, read, choice) } else { _ = try readBefore(f, graph, read, choice) }
+      }
+      isChanged = true
+    }
+    if (!isChanged) { break }
+    f.sweep()
+    // The choice of an address no longer passes on one that was chosen itself.
+    _ = try ssa_dead_code.eliminate(f, graph)
+    _ = try ssa_promotion.pruneParameters(f, graph)
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_chosen_slots reads each slot where one of their addresses is picked, unless a store comes between" {
+  // `a = x; b = y; p = c ? &a : &b; return *p`, with the choice as a `Select` or on two ways, and with a store
+  // through an unknown address ahead of the read.
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  for (var way = 0usize; way < 3; way++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(word)
+    const x = expectOk(f.argument(word))
+    const y = expectOk(f.argument(word))
+    const other = expectOk(f.argument(Kind.address(64)))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const picked = expectOk(f.addParameter(3, Kind.address(64)))
+    f.startBlock(0)
+    const one = expectOk(f.slotOf(16, 8))
+    const two = expectOk(f.slotOf(16, 8))
+    _ = expectOk(f.store(x, one, 8, 8))
+    _ = expectOk(f.store(y, two, 8, 8))
+    const isLess = expectOk(f.compare(Predicate.Ult, x, y))
+    const chosen = expectOk(f.select(isLess, one, two))
+    _ = expectOk(f.branchIf(isLess, 1, 2))
+    f.startBlock(1)
+    const first: [1]u64 = { way == 0 ? chosen : one }
+    _ = expectOk(f.jumpWith(3, first[..]))
+    f.startBlock(2)
+    const second: [1]u64 = { way == 0 ? chosen : two }
+    _ = expectOk(f.jumpWith(3, second[..]))
+    f.startBlock(3)
+    if (way == 2) { _ = expectOk(f.store(x, other, 0, 8)) }
+    const field = expectOk(f.load(word, picked, 8, 8))
+    _ = expectOk(f.ret(field))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(readEach(&mut f, &graph)) == (way != 2))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (way == 2) { continue }
+    // Every load that is left names its slot.
+    var loads = 0usize
+    const made = f.instructionSlice()
+    for (var i = 0usize; i < made.len; i++) {
+      if (made[i].removed || !Type.isVariant(&made[i].operation, .Load)) { continue }
+      const from = f.operandsOf(i)[0]
+      expectTrue(from == one || from == two)
+      loads++
+    }
+    expectEqual(loads, way == 0 ? 4usize : 2usize)
+  }
+}

@@ -1,0 +1,636 @@
+//! Asks once, in front of a loop, what each turn would ask with the same answer.
+//!
+//! `for (i = 0; i < n; i++) out[i] = isLoud ? in[i] * 3 : in[i];` becomes a loop for `isLoud` and one for
+//! the rest. Each is shorter, and the passes that take several turns at once see no test. This follows
+//! LLVM's `SimpleLoopUnswitch.cpp`: a question is a branch, a switch or a select whose condition does not
+//! change in the loop, or an operand of an `and` or `or` that does not; and the pair of loops may only be
+//! so much longer than the one, less the more loops there are beside it (`UnswitchThreshold`,
+//! `CalculateUnswitchCostMultiplier`). Unlike there, only loops without others in them are taken, and none
+//! that calls something on every turn. Conditions that would have to be read from memory stay.
+import backend.ssa_appends { definedInside, joinUses, loopBody, usesOutside }
+import backend.ssa_function { Binary, BlockExit, Edge, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_loop_util { preheaderOf }
+import backend.ssa_unroll { cloneInstruction }
+import backend.ssa_value_numbering { inverse }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Cast }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+const MOST_BLOCKS: usize = 64
+const MOST_INSTRUCTIONS: usize = 400
+// By how much the code may grow, in instructions.
+const MOST_GROWTH: usize = 50
+// Questions in one loop that do not count as likely to double it again each.
+const MOST_QUESTIONS: usize = 8
+const MOST_DEPTH: usize = 4
+
+// What a loop asks. `value` is the condition, or what a switch looks at when `isCase`; that and an
+// equality hold when `left` is the constant `right`.
+struct Question {
+  value: u64,
+  isCase: bool,
+  isCompare: bool,
+  predicate: Predicate,
+  left: u64,
+  right: u64,
+}
+
+owned struct Shape {
+  header: usize,
+  inside: Vec<bool>,
+  blocks: Vec<usize>,
+}
+
+fn questionOf(f: &SsaFunction, value: u64) -> Question {
+  const id = f.producerOf(value)
+  if (id != NOWHERE) {
+    if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+      const operands = f.operandsOf(id)
+      return Question { .value = value, .isCase = false, .isCompare = true, .predicate = predicate, .left = operands[0], .right = operands[1] }
+    }
+  }
+  return Question { .value = value, .isCase = false, .isCompare = false, .predicate = Predicate.Eq, .left = none(), .right = none() }
+}
+
+// Whether the question's answer `holds` says that `left` is the constant `right`.
+fn tellsValue(f: &SsaFunction, q: &Question, holds: bool) -> bool {
+  if (q.isCase) { return holds }
+  return q.isCompare && q.predicate == (holds ? Predicate.Eq : Predicate.Ne) && f.kindOf(q.left).isInteger()
+    && f.isBits(q.right) && !f.isConstant(q.left)
+}
+
+fn isSame(f: &SsaFunction, one: u64, other: u64) -> bool {
+  return f.constantOf(one).low == f.constantOf(other).low && f.constantOf(one).high == f.constantOf(other).high
+}
+
+// What `value` is when the question's answer is `holds`, if that says it.
+fn answerOf(f: &SsaFunction, q: &Question, holds: bool, value: u64, depth: usize) -> Option<bool> {
+  if (value == q.value && !q.isCase) { return .Some(holds) }
+  const id = f.producerOf(value)
+  if (id == NOWHERE || depth == 0) { return .None }
+  match f.instructionRef(id).operation {
+    Operation.Compare { predicate } => {
+      const operands = f.operandsOf(id)
+      const left = operands[0]
+      const right = operands[1]
+      const isEquality = predicate == Predicate.Eq || predicate == Predicate.Ne
+      // An earlier question may have told the value.
+      if (isEquality && f.isBits(left) && f.isBits(right)) { return .Some(isSame(f, left, right) == (predicate == Predicate.Eq)) }
+      if (left != q.left) { return .None }
+      const isWhole = f.kindOf(left).isInteger() || f.kindOf(left).isAddress()
+      if (right == q.right) {
+        if (predicate == q.predicate) { return .Some(holds) }
+        if (isWhole && predicate == inverse(q.predicate)) { return .Some(!holds) }
+      }
+      if (isEquality && f.isBits(right) && tellsValue(f, q, holds)) { return .Some(isSame(f, right, q.right) == (predicate == Predicate.Eq)) }
+      return .None
+    },
+    Operation.Binary { operation } => {
+      if ((operation != Binary.And && operation != Binary.Or) || !f.kindOf(value).equals(Kind.flag())) { return .None }
+      const operands = f.operandsOf(id)
+      const one = answerOf(f, q, holds, operands[0], depth - 1)
+      const other = answerOf(f, q, holds, operands[1], depth - 1)
+      const settles = operation == Binary.Or
+      var known = 0usize
+      if let .Some(is) = one {
+        if (is == settles) { return .Some(settles) }
+        known++
+      }
+      if let .Some(is) = other {
+        if (is == settles) { return .Some(settles) }
+        known++
+      }
+      return known == 2 ? .Some(!settles) : .None
+    },
+    _ => { return .None },
+  }
+}
+
+fn isAnswered(f: &SsaFunction, q: &Question, value: u64) -> bool {
+  if let .Some(_is) = answerOf(f, q, true, value, 1) { return true }
+  if let .Some(_is) = answerOf(f, q, false, value, 1) { return true }
+  return false
+}
+
+// Whether edge `edge` of `block` can still be taken when the question's answer is `holds`.
+fn staysOpen(f: &SsaFunction, q: &Question, holds: bool, block: usize, edge: usize) -> bool {
+  const b = f.block(block)
+  if (b.exit == BlockExit.Branch) {
+    if let .Some(is) = answerOf(f, q, holds, b.value, MOST_DEPTH) { return is == (edge == 0) }
+    return true
+  }
+  if (b.exit != BlockExit.Switch || b.value != q.left || !f.isBits(q.right)) { return true }
+  const wanted = f.constantOf(q.right).low
+  const cases = b.cases.asSlice()
+  if (tellsValue(f, q, holds)) {
+    var taken = 0usize
+    for (var i = cases.len; i > 0; i--) { if (cases[i - 1] == wanted) { taken = i } }
+    return edge == taken
+  }
+  return !q.isCase || holds || edge == 0 || cases[edge - 1] != wanted
+}
+
+// How much code instruction `id` is, about as LLVM's `TCK_SizeAndLatency` has it.
+fn costOf(f: &SsaFunction, id: usize) -> usize {
+  return match f.instructionRef(id).operation {
+    Operation.Offset { .. } | Operation.Index { .. } | Operation.SlotAddress { .. } | Operation.SlotStart { .. }
+    | Operation.SlotEnd { .. } => 0,
+    Operation.Binary { operation } => match operation {
+      Binary.SDiv | Binary.UDiv | Binary.SRem | Binary.URem => 4,
+      _ => 1,
+    },
+    Operation.Call { .. } | Operation.CallIndirect { .. } => f.operandsOf(id).len + 1,
+    Operation.CopyBytes { .. } | Operation.CopyCounted | Operation.CopyLong | Operation.FillCounted => 4,
+    _ => 1,
+  }
+}
+
+fn costOfBlock(f: &SsaFunction, block: usize) -> usize {
+  var cost = f.block(block).exit == BlockExit.Jump ? 0usize : 1usize
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) { if (!f.instructionRef(ids[i]).removed) { cost += costOf(f, ids[i]) } }
+  return cost
+}
+
+// What is left of the loop when the question's answer is `holds`.
+fn costOfAnswer(f: &SsaFunction, x: &Shape, q: &Question, holds: bool) -> Result<usize, AllocError> {
+  const a = f.allocator()
+  var seen = try Vec<bool>.zeroed(a, f.blockCount())
+  var work = Vec<usize>.new(a)
+  try work.push(x.header)
+  seen.asMutSlice()[x.header] = true
+  var cost = 0usize
+  while let .Some(block) = work.pop() {
+    cost += costOfBlock(f, block)
+    const edges = f.block(block).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (!x.inside.asSlice()[to] || seen.asSlice()[to] || !staysOpen(f, q, holds, block, e)) { continue }
+      seen.asMutSlice()[to] = true
+      try work.push(to)
+    }
+  }
+  return .Ok(cost)
+}
+
+// Whether `value` can be worked out in front of the loop, from what is there.
+fn isFixed(f: &SsaFunction, inside: &[bool], value: u64, depth: usize) -> bool {
+  if (!definedInside(f, inside, value)) { return true }
+  const id = f.producerOf(value)
+  if (id == NOWHERE || depth == 0) { return false }
+  match f.instructionRef(id).operation {
+    Operation.Compare { .. } | Operation.Cast { .. } | Operation.Select => {},
+    Operation.Binary { operation } => {
+      match operation {
+        Binary.SDiv | Binary.UDiv | Binary.SRem | Binary.URem => { return false },
+        _ => {},
+      }
+    },
+    _ => { return false },
+  }
+  const operands = f.operandsOf(id)
+  for (var i = 0usize; i < operands.len; i++) { if (!isFixed(f, inside, operands[i], depth - 1)) { return false } }
+  return true
+}
+
+// Finds a condition that does not change in `value`, or in what it is the `and` or `or` of.
+fn addQuestion(f: &SsaFunction, x: &Shape, value: u64, questions: &mut Vec<Question>) -> Result<bool, AllocError> {
+  if (value == none() || f.isConstant(value) || !f.kindOf(value).equals(Kind.flag())) { return .Ok(false) }
+  if (isFixed(f, x.inside.asSlice(), value, MOST_DEPTH)) {
+    const q = questionOf(f, value)
+    // The next round of value numbering answers this.
+    if (q.isCompare && f.isConstant(q.left) && f.isConstant(q.right)) { return .Ok(false) }
+    for (var i = 0usize; i < questions.len(); i++) { if (questions.asSlice()[i].value == value) { return .Ok(false) } }
+    try questions.push(q)
+    return .Ok(true)
+  }
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return .Ok(false) }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    if (operation != Binary.And && operation != Binary.Or) { return .Ok(false) }
+    const one = f.operandsOf(id)[0]
+    const other = f.operandsOf(id)[1]
+    return (try addQuestion(f, x, one, questions)) ? .Ok(true) : addQuestion(f, x, other, questions)
+  }
+  return .Ok(false)
+}
+
+fn findQuestions(f: &SsaFunction, x: &Shape, questions: &mut Vec<Question>) -> Result<bool, AllocError> {
+  const inside = x.inside.asSlice()
+  for (var i = 0usize; i < x.blocks.len(); i++) {
+    const b = f.block(x.blocks.asSlice()[i])
+    if (b.exit == BlockExit.Branch && b.edges.asSlice()[0].block != b.edges.asSlice()[1].block) {
+      _ = try addQuestion(f, x, b.value, questions)
+    }
+    if (b.exit == BlockExit.Switch && !b.cases.isEmpty() && f.kindOf(b.value).isInteger() && f.kindOf(b.value).bits <= 64
+      && !f.isConstant(b.value) && isFixed(f, inside, b.value, MOST_DEPTH)) {
+      // One case at a time.
+      try questions.push(Question {
+        .value = b.value, .isCase = true, .isCompare = false, .predicate = Predicate.Eq, .left = b.value, .right = none(),
+      })
+    }
+    const ids = b.instructions.asSlice()
+    for (var k = 0usize; k < ids.len; k++) {
+      if (f.instructionRef(ids[k]).removed) { continue }
+      if let Operation.Select = f.instructionRef(ids[k]).operation {
+        const operands = f.operandsOf(ids[k])
+        // One that does not change itself moves in front of the loop.
+        if (f.kindOf(operands[1]).equals(Kind.flag()) || (isFixed(f, inside, operands[1], 1) && isFixed(f, inside, operands[2], 1))) { continue }
+        _ = try addQuestion(f, x, operands[0], questions)
+      }
+    }
+  }
+  return .Ok(!questions.isEmpty())
+}
+
+// The blocks of the loop at `header`, the header first, unless it is too long or not to be copied.
+fn takeLoop(f: &SsaFunction, graph: &SsaGraph, header: usize, x: &mut Shape) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < x.blocks.len(); i++) { x.inside.asMutSlice()[x.blocks.asSlice()[i]] = false }
+  x.blocks.clear()
+  x.header = header
+  try x.blocks.push(header)
+  x.inside.asMutSlice()[header] = true
+  const from = graph.predecessorsOf(header)
+  for (var i = 0usize; i < from.len; i++) {
+    if (!graph.reaches(from[i]) || !graph.dominates(header, from[i]) || x.inside.asSlice()[from[i]]) { continue }
+    x.inside.asMutSlice()[from[i]] = true
+    try x.blocks.push(from[i])
+  }
+  var size = 0usize
+  for (var i = 0usize; i < x.blocks.len(); i++) {
+    const block = x.blocks.asSlice()[i]
+    const b = f.block(block)
+    if ((b.exit != BlockExit.Jump && b.exit != BlockExit.Branch && b.exit != BlockExit.Switch) || b.addressTag != 0 || b.isLeftOver) { return .Ok(false) }
+    size += b.instructions.len()
+    if (size > MOST_INSTRUCTIONS) { return .Ok(false) }
+    if (block == header) { continue }
+    const before = graph.predecessorsOf(block)
+    for (var k = 0usize; k < before.len; k++) {
+      if (!graph.reaches(before[k]) || x.inside.asSlice()[before[k]]) { continue }
+      if (x.blocks.len() == MOST_BLOCKS) { return .Ok(false) }
+      x.inside.asMutSlice()[before[k]] = true
+      try x.blocks.push(before[k])
+    }
+  }
+  return .Ok(true)
+}
+
+fn isHeader(graph: &SsaGraph, block: usize) -> bool {
+  const from = graph.predecessorsOf(block)
+  const at = graph.orderOf(block)
+  for (var i = 0usize; i < from.len; i++) {
+    if (graph.reaches(from[i]) && graph.orderOf(from[i]) >= at && graph.dominates(block, from[i])) { return true }
+  }
+  return false
+}
+
+// Whether the loop can have a copy, and is worth one. Next to a call on every turn, or another loop, a
+// question that has the same answer each time costs nothing.
+fn isWorthCopy(f: &SsaFunction, graph: &SsaGraph, x: &Shape) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  // The blocks that a turn without calls has gone through, or cannot.
+  var seen = try Vec<bool>.zeroed(a, f.blockCount())
+  for (var i = 0usize; i < x.blocks.len(); i++) {
+    const block = x.blocks.asSlice()[i]
+    // A loop that can be entered elsewhere has no front. One around another loop asks too rarely.
+    if (!graph.dominates(x.header, block) || (block != x.header && isHeader(graph, block))) { return .Ok(false) }
+    const ids = f.block(block).instructions.asSlice()
+    for (var k = 0usize; k < ids.len; k++) {
+      if (f.instructionRef(ids[k]).removed) { continue }
+      match f.instructionRef(ids[k]).operation {
+        Operation.InlineAsm { .. } | Operation.DynamicSlot { .. } | Operation.StackSave | Operation.StackRestore
+        | Operation.BlockAddress { .. } => { return .Ok(false) },
+        Operation.Call { .. } | Operation.CallIndirect { .. } => { if (!f.instructionRef(ids[k]).pure) { seen.asMutSlice()[block] = true } },
+        _ => {},
+      }
+    }
+  }
+  if (seen.asSlice()[x.header]) { return .Ok(false) }
+  var work = Vec<usize>.new(a)
+  try work.push(x.header)
+  while let .Some(block) = work.pop() {
+    const edges = f.block(block).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (to == x.header) { return .Ok(true) }
+      if (!x.inside.asSlice()[to] || seen.asSlice()[to]) { continue }
+      seen.asMutSlice()[to] = true
+      try work.push(to)
+    }
+  }
+  return .Ok(false)
+}
+
+// How many times the growth counts: with more loops beside this one and more questions in it, more.
+fn weightOf(f: &SsaFunction, graph: &SsaGraph, x: &Shape, questions: usize) -> Result<usize, AllocError> {
+  // The blocks of every loop around this one, and of this one.
+  var around = 0usize
+  var beside = 0usize
+  var bodies = Vec<Vec<bool>>.new(f.allocator())
+  var headers = Vec<usize>.new(f.allocator())
+  const order = graph.reversePostorder()
+  for (var i = 0usize; i < order.len; i++) {
+    if (!isHeader(graph, order[i])) { continue }
+    var latches = 0usize
+    const body = try loopBody(f, graph, order[i], &mut latches)
+    if (order[i] != x.header && body.asSlice()[x.header]) { around++ }
+    try bodies.push(body)
+    try headers.push(order[i])
+  }
+  for (var i = 0usize; i < headers.len(); i++) {
+    const header = headers.asSlice()[i]
+    var isBeside = true
+    for (var k = 0usize; k < bodies.len() && isBeside; k++) {
+      const other = headers.asSlice()[k]
+      if (other == header || other == x.header) { continue }
+      isBeside = bodies.at(k).asSlice()[header] == bodies.at(k).asSlice()[x.header]
+    }
+    if (isBeside && (header == x.header || !x.inside.asSlice()[header])) { beside++ }
+  }
+  var weight = around > 0 ? beside : beside / 2
+  if (weight == 0) { weight = 1 }
+  for (var i = MOST_QUESTIONS; i < questions && weight < MOST_GROWTH; i++) { weight *= 2 }
+  return .Ok(weight)
+}
+
+fn append(f: &mut SsaFunction, block: usize, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+  const place = f.block(block).place
+  const at = f.block(block).instructions.len()
+  return f.insertInstruction(block, at, operation, kind, operands, place)
+}
+
+// Works `value` out at the end of `front`.
+fn raise(f: &mut SsaFunction, inside: &[bool], raised: &mut Vec<u64>, front: usize, value: u64) -> Result<u64, AllocError> {
+  if (!definedInside(f, inside, value)) { return .Ok(value) }
+  if (raised.asSlice()[@cast<usize>(value)] != none()) { return .Ok(raised.asSlice()[@cast<usize>(value)]) }
+  const id = f.producerOf(value)
+  const count = f.operandsOf(id).len
+  for (var i = 0usize; i < count; i++) {
+    const operand = f.operandsOf(id)[i]
+    _ = try raise(f, inside, raised, front, operand)
+  }
+  const at = f.block(front).instructions.len()
+  _ = try cloneInstruction(f, raised, id, front, at)
+  return .Ok(raised.asSlice()[@cast<usize>(value)])
+}
+
+fn known(now: &[u64], value: u64) -> u64 {
+  if (value == none() || @cast<usize>(value) >= now.len || now[@cast<usize>(value)] == none()) { return value }
+  return now[@cast<usize>(value)]
+}
+
+// Ends `into` as `block` ends, in the copy that `now` and `copies` describe.
+fn copyExit(f: &mut SsaFunction, now: &[u64], copies: &[usize], block: usize, into: usize) -> Result<bool, AllocError> {
+  _ = try f.copyExit(block, into)
+  const value = f.block(into).value
+  if (known(now, value) != value) { f.replaceInBlock(into, value, known(now, value)) }
+  for (var e = 0usize; e < f.block(block).edges.len(); e++) {
+    const to = f.block(block).edges.asSlice()[e].block
+    var arguments = Vec<u64>.new(f.allocator())
+    const given = f.block(block).edges.asSlice()[e].arguments.asSlice()
+    for (var i = 0usize; i < given.len; i++) { try arguments.push(known(now, given[i])) }
+    _ = try f.setEdge(into, e, copies[to] == NOWHERE ? to : copies[to], arguments.asSlice())
+  }
+  return .Ok(true)
+}
+
+// Keeps only the edges of `block` that can be taken when the question's answer is `holds`.
+fn settle(f: &mut SsaFunction, q: &Question, holds: bool, like: usize, block: usize) -> Result<bool, AllocError> {
+  const exit = f.block(like).exit
+  if (exit == BlockExit.Jump) { return .Ok(false) }
+  const count = f.block(like).edges.len()
+  var open = Vec<usize>.new(f.allocator())
+  for (var e = 0usize; e < count; e++) { if (staysOpen(f, q, holds, like, e)) { try open.push(e) } }
+  if (open.len() == count) { return .Ok(false) }
+  if (open.len() == 1) {
+    var arguments = Vec<u64>.new(f.allocator())
+    const only = open.asSlice()[0]
+    const to = f.block(block).edges.asSlice()[only].block
+    try arguments.pushSlice(f.block(block).edges.asSlice()[only].arguments.asSlice())
+    _ = try f.setJump(block, to, arguments.asSlice())
+    return .Ok(true)
+  }
+  // A switch without one of its cases.
+  var cases = Vec<u64>.new(f.allocator())
+  var edges = Vec<Edge>.new(f.allocator())
+  for (var i = 0usize; i < open.len(); i++) {
+    const edge = open.asSlice()[i]
+    if (edge > 0) { try cases.push(f.block(block).cases.asSlice()[edge - 1]) }
+    var arguments = Vec<u64>.new(f.allocator())
+    try arguments.pushSlice(f.block(block).edges.asSlice()[edge].arguments.asSlice())
+    try edges.push(Edge { .block = f.block(block).edges.asSlice()[edge].block, .arguments = arguments })
+  }
+  const value = f.block(block).value
+  f.setSwitch(block, value, cases, edges)
+  return .Ok(true)
+}
+
+fn split(f: &mut SsaFunction, graph: &SsaGraph, x: &Shape, q: &Question) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const inside = x.inside.asSlice()
+  const uses = try usesOutside(f, graph, inside)
+  const front = try preheaderOf(f, graph, inside, x.header)
+  // The question, in front of the loop.
+  var raised = Vec<u64>.new(a)
+  try raised.pushRepeated(none(), f.valueCount())
+  var test = try raise(f, inside, &mut raised, front, q.value)
+  if (q.isCase) {
+    const pair: [2]u64 = { test, q.right }
+    test = try append(f, front, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), pair[..])
+  }
+  // The conditions that this answers in either loop.
+  const flags: [2]u64 = { try f.constant(Kind.flag(), 0), try f.constant(Kind.flag(), 1) }
+  var now = Vec<u64>.new(a)
+  try now.pushRepeated(none(), f.valueCount())
+  var settled = Vec<u64>.new(a)
+  const blocks = x.blocks.asSlice()
+  for (var i = 0usize; i < blocks.len; i++) {
+    const ids = f.block(blocks[i]).instructions.asSlice()
+    for (var k = 0usize; k < ids.len; k++) {
+      const inst = f.instructionRef(ids[k])
+      if (inst.removed || !inst.kind.equals(Kind.flag()) || inst.result == none() || inst.result == q.value) { continue }
+      if (isAnswered(f, q, inst.result)) { try settled.push(inst.result) }
+    }
+  }
+  // A copy for when it holds.
+  var copies = Vec<usize>.new(a)
+  try copies.pushRepeated(NOWHERE, f.blockCount())
+  const before = f.blockCount()
+  for (var i = 0usize; i < blocks.len; i++) {
+    const place = f.block(blocks[i]).startPlace
+    const nothing: [0]u64 = {}
+    const made = try f.addJumpBlock(x.header, nothing[..], place)
+    copies.asMutSlice()[blocks[i]] = made
+    for (var k = 0usize; k < f.block(blocks[i]).parameters.len(); k++) {
+      const parameter = f.block(blocks[i]).parameters.asSlice()[k]
+      const kind = f.kindOf(parameter)
+      now.asMutSlice()[@cast<usize>(parameter)] = try f.addParameter(made, kind)
+    }
+  }
+  // What is made in a block has to have its copy before what uses it.
+  const order = graph.reversePostorder()
+  for (var o = graph.orderOf(x.header); o < order.len; o++) {
+    const block = order[o]
+    if (block >= before || !inside[block]) { continue }
+    const into = copies.asSlice()[block]
+    const count = f.block(block).instructions.len()
+    for (var k = 0usize; k < count; k++) {
+      const id = f.block(block).instructions.asSlice()[k]
+      if (f.instructionRef(id).removed) { continue }
+      const at = f.block(into).instructions.len()
+      _ = try cloneInstruction(f, &mut now, id, into, at)
+    }
+  }
+  for (var i = 0usize; i < blocks.len; i++) {
+    const into = copies.asSlice()[blocks[i]]
+    _ = try copyExit(f, now.asSlice(), copies.asSlice(), blocks[i], into)
+    _ = try settle(f, q, true, blocks[i], into)
+  }
+  for (var i = 0usize; i < blocks.len; i++) { _ = try settle(f, q, false, blocks[i], blocks[i]) }
+  var arguments = Vec<u64>.new(a)
+  try arguments.pushSlice(f.block(front).edges.asSlice()[0].arguments.asSlice())
+  _ = try f.setBranch(front, test, copies.asSlice()[x.header], arguments.asSlice(), x.header, arguments.asSlice())
+  if (!uses.isEmpty()) { _ = try joinUses(f, now.asSlice(), uses.asSlice(), front) }
+  // The answers for what is not a branch, and the value that an equality tells.
+  for (var i = 0usize; i < blocks.len; i++) {
+    const into = copies.asSlice()[blocks[i]]
+    for (var s = 0usize; s <= settled.len(); s++) {
+      const value = s < settled.len() ? settled.asSlice()[s] : q.value
+      if (q.isCase && s == settled.len()) { continue }
+      if let .Some(is) = answerOf(f, q, true, value, 1) { f.replaceInBlock(into, known(now.asSlice(), value), flags[is ? 1usize : 0usize]) }
+      if let .Some(is) = answerOf(f, q, false, value, 1) { f.replaceInBlock(blocks[i], value, flags[is ? 1usize : 0usize]) }
+    }
+    if (tellsValue(f, q, true)) { f.replaceInBlock(into, known(now.asSlice(), q.left), q.right) }
+    if (tellsValue(f, q, false)) { f.replaceInBlock(blocks[i], q.left, q.right) }
+  }
+  return .Ok(true)
+}
+
+struct Cases { first: u64, count: usize }
+
+fn casesOf(f: &SsaFunction, x: &Shape, value: u64) -> Cases {
+  for (var i = 0usize; i < x.blocks.len(); i++) {
+    const b = f.block(x.blocks.asSlice()[i])
+    if (b.exit == BlockExit.Switch && b.value == value) { return Cases { .first = b.cases.asSlice()[0], .count = b.cases.len() } }
+  }
+  return Cases { .first = 0, .count = 0 }
+}
+
+/// Asks one question of one loop in front of it. Answers whether there was one; `graph` does not describe
+/// the function then, blocks may have no way to them, and slots may hold what is used behind the loop.
+pub fn unswitch(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.hasReturnsTwice() || f.hasIndirectBranch()) { return .Ok(false) }
+  const a = f.allocator()
+  const order = graph.reversePostorder()
+  var x: Shape = { .header = 0, .inside = try Vec<bool>.zeroed(a, f.blockCount()), .blocks = Vec<usize>.new(a) }
+  var questions = Vec<Question>.new(a)
+  for (var i = 0usize; i < order.len; i++) {
+    const header = order[i]
+    if (header == 0 || !isHeader(graph, header) || !(try takeLoop(f, graph, header, &mut x))) { continue }
+    questions.clear()
+    if (!(try findQuestions(f, &x, &mut questions)) || !(try isWorthCopy(f, graph, &x))) { continue }
+    var whole = 0usize
+    for (var k = 0usize; k < x.blocks.len(); k++) { whole += costOfBlock(f, x.blocks.asSlice()[k]) }
+    var best = NOWHERE
+    var least = MOST_GROWTH
+    for (var k = 0usize; k < questions.len(); k++) {
+      var q = questions.asSlice()[k]
+      var times = 1usize
+      if (q.isCase) {
+        const cases = casesOf(f, &x, q.value)
+        const kind = f.kindOf(q.value)
+        q.right = try f.constant(kind, cases.first)
+        times = cases.count
+        questions.asMutSlice()[k] = q
+      }
+      const growth = (try costOfAnswer(f, &x, &q, true)) + (try costOfAnswer(f, &x, &q, false))
+      const more = growth > whole ? (growth - whole) * times : 0usize
+      if (more < least) {
+        least = more
+        best = k
+      }
+    }
+    if (best == NOWHERE || least * (try weightOf(f, graph, &x, questions.len())) >= MOST_GROWTH) { continue }
+    const q = questions.asSlice()[best]
+    return split(f, graph, &x, &q)
+  }
+  return .Ok(false)
+}
+
+test "ssa_unswitch asks in front of a loop what does not change in it" {
+  const a = testAlloc()
+  // 0: a branch on an argument. 1: on a comparison made in the loop. 2: on that and something that changes.
+  // 3: a switch. 4: a select. 5: a branch on what changes. 6: a condition read from memory.
+  for (var variant = 0usize; variant < 7; variant++) {
+    var f = expectOk(SsaFunction.make(a, "sum", 64))
+    const word = Kind.integer(32)
+    f.setResult(word)
+    const from = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    const mode = expectOk(f.argument(word))
+    const flag = expectOk(f.argument(Kind.flag()))
+    for (var b = 0usize; b < 7; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const sum = expectOk(f.addParameter(1, word))
+    const part = expectOk(f.addParameter(5, word))
+    const nothing: [0]u64 = {}
+    f.startBlock(0)
+    const zero = expectOk(f.integer(32, 0))
+    const start: [2]u64 = { zero, zero }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    const more = expectOk(f.compare(Predicate.Slt, i, n))
+    _ = expectOk(f.branchIf(more, 2, 6))
+    f.startBlock(2)
+    const wide = expectOk(f.cast(Cast.SExt, i, Kind.integer(64)))
+    const at = expectOk(f.indexed(from, wide))
+    const read = expectOk(f.load(word, at, 0, 1))
+    const three = expectOk(f.integer(32, 3))
+    const isThree = expectOk(f.compare(Predicate.Eq, mode, three))
+    const isBig = expectOk(f.compare(Predicate.Sgt, read, three))
+    if (variant == 3) {
+      const cases: [2]u64 = { 3, 3 }
+      _ = expectOk(f.switchOn(mode, cases[..], 4))
+    } else {
+      var test = variant == 1 ? isThree : variant == 0 ? flag : isBig
+      if (variant == 2) { test = expectOk(f.binary(Binary.And, isThree, isBig)) }
+      if (variant == 6) {
+        const mark = expectOk(f.load(word, from, 0, 1))
+        test = expectOk(f.compare(Predicate.Eq, mark, three))
+      }
+      _ = expectOk(f.branchIf(test, 3, 4))
+    }
+    f.startBlock(3)
+    const product = expectOk(f.binary(Binary.Mul, read, three))
+    const one: [1]u64 = { product }
+    _ = expectOk(f.jumpWith(5, one[..]))
+    f.startBlock(4)
+    const other: [1]u64 = { variant == 4 ? expectOk(f.select(isThree, read, i)) : read }
+    _ = expectOk(f.jumpWith(5, other[..]))
+    f.startBlock(5)
+    const total = expectOk(f.binary(Binary.Add, sum, part))
+    const step = expectOk(f.integer(32, 1))
+    const next = expectOk(f.binary(Binary.Add, i, step))
+    const again: [2]u64 = { next, total }
+    _ = expectOk(f.jumpWith(1, again[..]))
+    f.startBlock(6)
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isTaken = variant < 5
+    expectTrue(expectOk(unswitch(&mut f, &graph)) == isTaken)
+    if (!isTaken) { continue }
+    _ = expectOk(f.compact())
+    expectNone(expectOk(verify.check(a, &f)))
+    const later = expectOk(SsaGraph.of(a, &f))
+    // Two loops now, and nothing left to ask.
+    var loops = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) { if (isHeader(&later, b)) { loops++ } }
+    expectEqual(loops, 2usize)
+    expectTrue(!expectOk(unswitch(&mut f, &later)))
+  }
+}
