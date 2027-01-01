@@ -455,6 +455,37 @@ static void *own_signal(int number, void *handler) {
   return CALL4(SYS_rt_sigaction, number, &action, &before, 8) < 0 ? (void *)-1 : before.handler;
 }
 
+/* `struct sigaction` of glibc */
+typedef struct LibcAction {
+  void *handler;
+  u64 blocked[16];
+  int flags;
+  void (*restore)(void);
+} LibcAction;
+
+static int own_sigaction(int number, const LibcAction *wanted, LibcAction *before) {
+  Action action;
+  Action old;
+  if (wanted) {
+    action.handler = wanted->handler;
+    action.flags = (u64)(unsigned)wanted->flags | 0x04000000;
+    action.restore = own_restore;
+    action.blocked = wanted->blocked[0];
+  }
+  if (CALL4(SYS_rt_sigaction, number, wanted ? &action : 0, &old, 8) < 0) { return -1; }
+  if (before) {
+    int i;
+    before->handler = old.handler;
+    before->blocked[0] = old.blocked;
+    for (i = 1; i < 16; i++) { before->blocked[i] = 0; }
+    before->flags = (int)old.flags;
+    before->restore = old.restore;
+  }
+  return 0;
+}
+
+static int own_sigaltstack(const void *stack, void *before) { return (int)CALL2(131, stack, before); }
+
 static int readCount(void) {
   char text[256];
   const int fd = open("/sys/devices/system/cpu/online", 02000000, 0);
@@ -861,6 +892,8 @@ static const Name names[] = {
   {"setsid", own_setsid},
   {"setsockopt", own_setsockopt},
   {"shutdown", own_shutdown},
+  {"sigaction", own_sigaction},
+  {"sigaltstack", own_sigaltstack},
   {"signal", own_signal},
   {"socket", own_socket},
   {"stat", own_stat},

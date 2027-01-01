@@ -68,9 +68,7 @@ Raw pointers without a known extent still need a validity or extent predicate. T
 
 ### 3. Crashes and hangs
 
-| Gap | What happens | Cause and next step | Size |
-| --- | --- | --- | --- |
-| `build-deep-nesting-segv` | A build dies at 2,900 to 8,600 levels of nesting. | Only generated code gets there. Measure the stack as `isTooDeep` does for const functions. | days |
+None is known. Code that nests too deeply for the stack of a compiler thread, which takes thousands of levels, ends with an error on Linux (`guardStack` in `driver/worker_stack.silk`). On macOS and Windows it still crashes there.
 
 ### 4. True contracts that are not proved
 
