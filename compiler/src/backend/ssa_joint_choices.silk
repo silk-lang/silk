@@ -1,0 +1,244 @@
+//! Chooses a value by two conditions without a branch for either.
+//!
+//! # When to use
+//! Run [`join`] in a speed build once threading has used what single branches prove, follow the graph
+//! after it, and simplify.
+//!
+//! # Details
+//! `x = p && q ? a : b` leaves two branches that share a way out, and the block in between keeps
+//! `ssa_control_flow.speculateBranches` from seeing one choice. Here the first block computes both conditions and
+//! what the two ways need, and chooses twice: first by the later condition, then by the earlier one.
+//! The smallest of three numbers, as in the Paeth filter of PNG, then has no branch to guess wrong.
+//! LLVM merges the two tests in `SimplifyCFG.cpp: FoldBranchToCommonDest`, makes the choice in
+//! `FoldTwoEntryPHINode`, and x86 makes two conditional moves of it again.
+//!
+//! What moves up has to be cheap, pure and unable to trap, no matter which way is taken.
+import backend.ssa_control_flow { computeLoopBlocks, joinArgsEligible, speculatableArmCost }
+import backend.ssa_function { BlockExit, Edge, Kind, Operation, SsaFunction, expectNone, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Cast, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone as expectAbsent, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most that everything that moves up may cost, in a loop and elsewhere.
+const COST_IN_LOOP: usize = 5
+const COST: usize = 2
+// The most choices in a row: one of an arm's own and that by the two conditions, or two values by the conditions.
+const CHOICES: usize = 2
+
+// Two tests: `first` leaves by edge `firstTo` and `second` by edge `secondTo` to the block `shared`, which
+// passes on to `join`, as does the other way of `second`. An arm is `NOTHING` where a way goes there at once.
+struct Tests {
+  first: usize,
+  firstTo: usize,
+  second: usize,
+  secondTo: usize,
+  sharedArm: usize,
+  otherArm: usize,
+  join: usize,
+}
+
+fn isSame(one: &Edge, other: &Edge) -> bool {
+  if (one.block != other.block || one.arguments.len() != other.arguments.len()) { return false }
+  for (var i = 0usize; i < one.arguments.len(); i++) { if (one.arguments.asSlice()[i] != other.arguments.asSlice()[i]) { return false } }
+  return true
+}
+
+// What it costs to run `block` always, or `NOTHING` if that may not be. Counts the choices in it.
+fn costOf(f: &SsaFunction, block: usize, choices: &mut usize) -> usize {
+  const ids = f.block(block).instructions.asSlice()
+  var total = 0usize
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    const operands = f.operandsOf(ids[i])
+    if (!inst.kind.isInteger() || (operands.len > 0 && !f.kindOf(operands[0]).isInteger())) { return NOTHING }
+    const cost = speculatableArmCost(f, ids[i])
+    if (cost == NOTHING) { return NOTHING }
+    total += cost
+    if let Operation.Select = inst.operation { *choices += 1 }
+  }
+  return total
+}
+
+// Whether `block` only passes on to another one.
+fn isArm(f: &SsaFunction, block: usize) -> bool {
+  return block != 0 && f.block(block).exit == BlockExit.Jump && f.block(block).parameters.isEmpty()
+}
+
+// What the shared way, or the other one, passes to the join.
+fn argumentsOf<'a>(f: &'a SsaFunction, x: &Tests, isShared: bool) -> &'a [u64] {
+  const arm = isShared ? x.sharedArm : x.otherArm
+  if (arm != NOTHING) { return f.block(arm).edges.asSlice()[0].arguments.asSlice() }
+  return f.block(x.second).edges.asSlice()[isShared ? x.secondTo : 1 - x.secondTo].arguments.asSlice()
+}
+
+fn testsAt(f: &SsaFunction, graph: &SsaGraph, first: usize, isLooping: bool) -> Option<Tests> {
+  const block = f.block(first)
+  if (block.exit != BlockExit.Branch || block.expected != expectNone) { return .None }
+  const edges = block.edges.asSlice()
+  if (edges[0].block == edges[1].block) { return .None }
+  for (var side = 0usize; side < 2; side++) {
+    const second = edges[1 - side].block
+    const inner = f.block(second)
+    if (second == first || second == 0 || inner.exit != BlockExit.Branch || inner.expected != expectNone || !inner.parameters.isEmpty()
+      || graph.predecessorsOf(second).len != 1) { continue }
+    const ways = inner.edges.asSlice()
+    for (var to = 0usize; to < 2; to++) {
+      if (!isSame(&edges[side], &ways[to])) { continue }
+      const shared = ways[to].block
+      const other = ways[1 - to].block
+      if (shared == first || shared == second || other == first || other == second) { continue }
+      var x: Tests = { .first = first, .firstTo = side, .second = second, .secondTo = to, .sharedArm = NOTHING, .otherArm = NOTHING, .join = other }
+      if (isArm(f, other) && graph.predecessorsOf(other).len == 1) {
+        x.otherArm = other
+        x.join = f.block(other).edges.asSlice()[0].block
+      }
+      if (shared != x.join && isArm(f, shared) && graph.predecessorsOf(shared).len == 2 && f.block(shared).edges.asSlice()[0].block == x.join) { x.sharedArm = shared }
+      else if (shared != x.join) {
+        // The other way may end where the arm only looks like one.
+        if (shared != other && isArm(f, shared) && graph.predecessorsOf(shared).len == 2 && f.block(shared).edges.asSlice()[0].block == other) {
+          x = { .first = first, .firstTo = side, .second = second, .secondTo = to, .sharedArm = shared, .otherArm = NOTHING, .join = other }
+        } else { continue }
+      }
+      if (x.join == first || x.join == second) { continue }
+      var choices = 0usize
+      var cost = costOf(f, second, &mut choices)
+      if (cost != NOTHING && x.sharedArm != NOTHING) {
+        const more = costOf(f, x.sharedArm, &mut choices)
+        cost = more == NOTHING ? NOTHING : cost + more
+      }
+      if (cost != NOTHING && x.otherArm != NOTHING) {
+        const more = costOf(f, x.otherArm, &mut choices)
+        cost = more == NOTHING ? NOTHING : cost + more
+      }
+      if (cost == NOTHING || cost > (isLooping ? COST_IN_LOOP : COST)) { continue }
+      const given = argumentsOf(f, &x, true)
+      const others = argumentsOf(f, &x, false)
+      for (var i = 0usize; i < given.len; i++) {
+        if (given[i] == others[i]) { continue }
+        if (!f.kindOf(given[i]).isInteger() && !f.kindOf(given[i]).isAddress()) { choices = CHOICES }
+        choices++
+      }
+      if (choices > CHOICES || !joinArgsEligible(f, x.join, given, others, isLooping)) { continue }
+      return .Some(x)
+    }
+  }
+  return .None
+}
+
+fn moveAll(f: &mut SsaFunction, from: usize, to: usize) -> Result<bool, AllocError> {
+  var ids = Vec<usize>.new(f.allocator())
+  try ids.pushSlice(f.block(from).instructions.asSlice())
+  for (var i = 0usize; i < ids.len(); i++) {
+    const id = ids.asSlice()[i]
+    if (f.instructionRef(id).removed) { continue }
+    const end = f.block(to).instructions.len()
+    _ = try f.moveInstruction(id, to, end)
+  }
+  return .Ok(true)
+}
+
+fn chosen(f: &mut SsaFunction, block: usize, condition: u64, isTrue: bool, one: u64, other: u64, kind: Kind) -> Result<u64, AllocError> {
+  const operands: [3]u64 = { condition, isTrue ? one : other, isTrue ? other : one }
+  const place = f.block(block).startPlace
+  const end = f.block(block).instructions.len()
+  return f.insertInstruction(block, end, Operation.Select, kind, operands[..], place)
+}
+
+/// Makes one block of such tests and a choice of what they pass on. Answers whether there were any.
+pub fn join(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const count = f.blockCount()
+  if (count < 4 || count > 4096) { return .Ok(false) }
+  var isTwice = false
+  for (var b = 0usize; b < count && !isTwice; b++) {
+    if (f.block(b).exit != BlockExit.Branch) { continue }
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < 2; e++) {
+      const next = f.block(edges[e].block)
+      if (next.exit == BlockExit.Branch && next.parameters.isEmpty() && (next.edges.asSlice()[0].block == edges[1 - e].block || next.edges.asSlice()[1].block == edges[1 - e].block)) { isTwice = true }
+    }
+  }
+  if (!isTwice) { return .Ok(false) }
+  const loops = try computeLoopBlocks(f, graph)
+  var isDone = try Vec<bool>.zeroed(a, count)
+  var changed = false
+  for (var b = 0usize; b < count; b++) {
+    if (isDone.asSlice()[b] || !graph.reaches(b)) { continue }
+    if let .Some(x) = testsAt(f, graph, b, !loops.isEmpty() && loops.asSlice()[b]) {
+      const blocks: [4]usize = { x.second, x.sharedArm, x.otherArm, x.join }
+      var isFree = true
+      for (var i = 0usize; i < 4; i++) { if (blocks[i] != NOTHING && isDone.asSlice()[blocks[i]]) { isFree = false } }
+      if (!isFree) { continue }
+      var given = Vec<u64>.new(a)
+      var others = Vec<u64>.new(a)
+      try given.pushSlice(argumentsOf(f, &x, true))
+      try others.pushSlice(argumentsOf(f, &x, false))
+      const early = f.block(b).value
+      const late = f.block(x.second).value
+      for (var i = 0usize; i < 3; i++) { if (blocks[i] != NOTHING) { _ = try moveAll(f, blocks[i], b) } }
+      var passed = Vec<u64>.new(a)
+      for (var i = 0usize; i < given.len(); i++) {
+        const one = given.asSlice()[i]
+        const other = others.asSlice()[i]
+        if (one == other) {
+          try passed.push(one)
+          continue
+        }
+        const kind = f.kindOf(one)
+        const inner = try chosen(f, b, late, x.secondTo == 0, one, other, kind)
+        try passed.push(try chosen(f, b, early, x.firstTo == 0, one, inner, kind))
+      }
+      _ = try f.setJump(b, x.join, passed.asSlice())
+      isDone.asMutSlice()[b] = true
+      for (var i = 0usize; i < 4; i++) { if (blocks[i] != NOTHING) { isDone.asMutSlice()[blocks[i]] = true } }
+      changed = true
+    }
+  }
+  if (changed) { _ = try f.compact() }
+  return .Ok(changed)
+}
+
+test "ssa_joint_choices chooses by two conditions where both ways are cheap" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  // 0: the smallest of three. 1: the second test divides. 2: the arm does, too late to matter for the first two.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(a, "nearest", 64))
+    f.setResult(word)
+    const x = expectOk(f.argument(word))
+    const y = expectOk(f.argument(word))
+    const z = expectOk(f.argument(word))
+    for (var i = 0usize; i < 4; i++) { _ = expectOk(f.newBlock()) }
+    const result = expectOk(f.addParameter(3, word))
+    const nothing: [0]u64 = {}
+    f.startBlock(0)
+    const isOver = expectOk(f.compare(Predicate.Ugt, x, y))
+    _ = expectOk(f.branchIf(isOver, 2, 1))
+    f.startBlock(1)
+    const bound = variant == 1 ? expectOk(f.binary(Binary.UDiv, z, y)) : z
+    const isWithin = expectOk(f.compare(Predicate.Ule, x, bound))
+    const same: [1]u64 = { x }
+    _ = expectOk(f.branchWith(isWithin, 3, same[..], 2, nothing[..]))
+    f.startBlock(2)
+    const least = variant == 2 ? expectOk(f.binary(Binary.UDiv, y, z)) : expectOk(f.binary(Binary.And, y, z))
+    const rest: [1]u64 = { least }
+    _ = expectOk(f.jumpWith(3, rest[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(result))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(join(&mut f, &graph)) == (variant == 0))
+    expectAbsent(expectOk(verify.check(a, &f)))
+    if (variant != 0) { continue }
+    expectTrue(f.block(0).exit == BlockExit.Jump)
+    var selects = 0usize
+    const ids = f.block(0).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) { if let Operation.Select = f.instructionRef(ids[i]).operation { selects++ } }
+    expectEqual(selects, 2)
+  }
+}

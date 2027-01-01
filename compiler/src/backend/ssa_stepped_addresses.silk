@@ -1,0 +1,287 @@
+//! Gives a loop one address that steps along for everything it reads at a distance of it.
+//!
+//! An element of more than eight bytes takes a shift and an addition to find, as x86-64 scales an index by up to eight.
+//! A loop that looks at `v[i]` and `v[i - 1]` does that twice in every turn. An address of its own takes one addition,
+//! and the other element lies at a constant offset of it. What a loop counts down for, as an insertion into a
+//! sorted part does, is the same.
+//!
+//! LLVM's `LoopStrengthReduce.cpp` collects the uses of a loop the same way: those with the same register but
+//! for a constant are one `LSRUse` with several fixups.
+//!
+//! # When to use
+//! Run [`give`] before `strengthReduceMultiplies`, which takes what is left one by one: products that are used elsewhere
+//! too and counters of 32 bits. Products without a use are left.
+import backend.ssa_carried_products { bodyOf }
+import backend.ssa_function { Binary, BlockExit, Definition, Operation, SsaFunction }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+// Addresses that a loop gets, and parameters it may have with them before one more is likely to end in memory.
+const MOST_GIVEN = 4usize
+const MOST = 8usize
+
+// A number as another one and a constant.
+struct Sum { value: u64, more: u64 }
+
+const UNKNOWN: u64 = 0x8000000000000000
+
+// The constant that `value` is, also as a product of two that nothing computed yet, or `UNKNOWN`.
+fn constantOf(f: &SsaFunction, value: u64) -> u64 {
+  if (f.isBits(value)) { return f.constantOf(value).low }
+  const by = f.producerOf(value)
+  if (by == NONE) { return UNKNOWN }
+  const operands = f.operandsOf(by)
+  if let Operation.Binary { operation } = f.instructionRef(by).operation {
+    if (!f.isBits(operands[0]) || !f.isBits(operands[1])) { return UNKNOWN }
+    const one = f.constantOf(operands[0]).low
+    const other = f.constantOf(operands[1]).low
+    if (operation == Binary.Mul) { return one * other }
+    if (operation == Binary.Shl && other < 64) { return one << other }
+  }
+  return UNKNOWN
+}
+
+// `value` without the constants that are added to it.
+fn sumOf(f: &SsaFunction, value: u64) -> Sum {
+  const LONGEST = 8usize
+  var at = Sum { .value = value, .more = 0 }
+  for (var turn = 0usize; turn < LONGEST; turn++) {
+    const by = f.producerOf(at.value)
+    if (by == NONE) { break }
+    const operands = f.operandsOf(by)
+    match f.instructionRef(by).operation {
+      Operation.Offset { offset } => {
+        at.more += offset
+        at.value = operands[0]
+      },
+      Operation.Index { .. } => {
+        const index = constantOf(f, operands[1])
+        if (index == UNKNOWN) { return at }
+        at.more += index
+        at.value = operands[0]
+      },
+      Operation.Binary { operation } => {
+        if ((operation != Binary.Add && operation != Binary.Sub) || !f.isBits(operands[1])) { return at }
+        const constant = f.constantOf(operands[1]).low
+        at.more = operation == Binary.Add ? at.more + constant : at.more - constant
+        at.value = operands[0]
+      },
+      _ => { return at },
+    }
+  }
+  return at
+}
+
+// `id` is the address `base + counter * scale + more`, where `counter` is a parameter of the loop.
+struct Access { id: usize, base: u64, counter: usize, scale: u64, more: u64, isTaken: bool }
+
+struct Loop<'a> { header: usize, entry: usize, latch: usize, edge: usize, back: usize, inside: &'a [bool] }
+
+fn isOutside(f: &SsaFunction, x: &Loop, value: u64) -> bool {
+  const info = f.value(value)
+  if (info.definition == Definition.InstResult) { return !x.inside[f.instructionRef(info.owner).block] }
+  return info.definition != Definition.Parameter || !x.inside[info.owner]
+}
+
+// What the parameter at `at` grows by each turn, or 0.
+fn stepOf(f: &SsaFunction, x: &Loop, at: usize) -> u64 {
+  const next = sumOf(f, *f.block(x.latch).edges.at(x.back).arguments.at(at))
+  return next.value == *f.block(x.header).parameters.at(at) ? next.more : 0
+}
+
+fn accessAt(f: &SsaFunction, x: &Loop, uses: &[usize], id: usize) -> Option<Access> {
+  const inst = f.instructionRef(id)
+  if (inst.removed || inst.kind.isVector()) { return .None }
+  if let Operation.Index { .. } = inst.operation {} else { return .None }
+  const operands = f.operandsOf(id)
+  const from = f.producerOf(operands[1])
+  if (from == NONE || @cast<usize>(operands[1]) >= uses.len || uses[@cast<usize>(operands[1])] != 1 || !isOutside(f, x, operands[0])) { return .None }
+  const product = f.instructionRef(from)
+  if (product.kind.isVector() || product.kind.bits != f.addressBits) { return .None }
+  var scale = 0u64
+  const factors = f.operandsOf(from)
+  if let Operation.Binary { operation } = product.operation {
+    if ((operation != Binary.Shl && operation != Binary.Mul) || !f.isBits(factors[1]) || f.isConstant(factors[0])) { return .None }
+    const by = f.constantOf(factors[1]).low
+    if (operation == Binary.Shl) { scale = by < 32 ? 1u64 << by : 0 } else { scale = by }
+  }
+  if (scale <= 8) { return .None }
+  const index = sumOf(f, factors[0])
+  const parameters = f.block(x.header).parameters.asSlice()
+  for (var i = 0usize; i < parameters.len; i++) {
+    if (parameters[i] != index.value || stepOf(f, x, i) == 0) { continue }
+    const start = sumOf(f, operands[0])
+    return .Some(Access { .id = id, .base = start.value, .counter = i, .scale = scale, .more = start.more + index.more * scale, .isTaken = false })
+  }
+  return .None
+}
+
+fn isBefore(one: u64, other: u64) -> bool { return @cast<i64>(one) < @cast<i64>(other) }
+
+// Has all of `found` that differ from the one at `first` by a constant read from one address.
+fn join(f: &mut SsaFunction, x: &Loop, found: &mut [Access], first: usize) -> Result<bool, AllocError> {
+  const lead = found[first]
+  var least = lead.more
+  for (var i = first; i < found.len; i++) {
+    const it = found[i]
+    if (it.base != lead.base || it.counter != lead.counter || it.scale != lead.scale) { continue }
+    found[i].isTaken = true
+    if (isBefore(it.more, least)) { least = it.more }
+  }
+  const place = f.instructionRef(lead.id).place
+  const address = f.addressKind()
+  const start = *f.block(x.entry).edges.at(x.edge).arguments.at(lead.counter)
+  const whole = f.kindOf(start)
+  var from = lead.base
+  var more = least
+  if (f.isBits(start)) {
+    more += f.constantOf(start).low * lead.scale
+  } else {
+    const scale = try f.constant(whole, lead.scale)
+    const both: [2]u64 = { start, scale }
+    const product = try f.insertInstruction(x.entry, f.block(x.entry).instructions.len(), Operation.Binary { .operation = Binary.Mul }, whole, both[..], place)
+    const parts: [2]u64 = { from, product }
+    from = try f.insertInstruction(x.entry, f.block(x.entry).instructions.len(), Operation.Index { .extent = 0 }, address, parts[..], place)
+  }
+  if (more != 0) {
+    const one: [1]u64 = { from }
+    from = try f.insertInstruction(x.entry, f.block(x.entry).instructions.len(), Operation.Offset { .offset = more }, address, one[..], place)
+  }
+  const step = stepOf(f, x, lead.counter) * lead.scale
+  const own = try f.addParameter(x.header, address)
+  const given: [1]u64 = { own }
+  try f.appendArgument(x.entry, x.edge, from)
+  const next = try f.insertInstruction(x.latch, f.block(x.latch).instructions.len(), Operation.Offset { .offset = step }, address, given[..], place)
+  try f.appendArgument(x.latch, x.back, next)
+  for (var i = first; i < found.len; i++) {
+    const it = found[i]
+    if (it.base != lead.base || it.counter != lead.counter || it.scale != lead.scale) { continue }
+    if (it.more == least) {
+      const old = f.instructionRef(it.id).result
+      try f.replaceAllUses(old, own)
+      f.remove(it.id)
+      continue
+    }
+    try f.replaceWith(it.id, Operation.Offset { .offset = it.more - least }, given[..])
+  }
+  return .Ok(true)
+}
+
+/// Gives the loops of `f` addresses that step along; answers whether any got one.
+pub fn give(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64) { return .Ok(false) }
+  const a = f.allocator()
+  const uses = try f.liveUseCounts()
+  const order = graph.reversePostorder()
+  var changed = false
+  for (var n = 0usize; n < order.len; n++) {
+    const header = order[n]
+    const count = f.block(header).parameters.len()
+    const before = graph.predecessorsOf(header)
+    if (header == 0 || count == 0 || count >= MOST || before.len != 2 || before[0] == before[1]) { continue }
+    if (!graph.reaches(before[0]) || !graph.reaches(before[1]) || graph.dominates(header, before[0]) == graph.dominates(header, before[1])) { continue }
+    const latch = graph.dominates(header, before[0]) ? before[0] : before[1]
+    const entry = latch == before[0] ? before[1] : before[0]
+    const exit = f.block(entry).exit
+    if (exit != BlockExit.Jump && exit != BlockExit.Branch) { continue }
+    const end = f.block(latch).exit
+    if (end != BlockExit.Jump && end != BlockExit.Branch) { continue }
+    const body = try bodyOf(f, graph, header)
+    var inside = try Vec<bool>.zeroed(a, f.blockCount())
+    for (var i = 0usize; i < body.len(); i++) { inside.asMutSlice()[body.asSlice()[i]] = true }
+    const x = Loop {
+      .header = header, .entry = entry, .latch = latch, .edge = f.block(entry).edgeTo(header), .back = f.block(latch).edgeTo(header), .inside = inside.asSlice(),
+    }
+    var found = Vec<Access>.new(a)
+    for (var i = 0usize; i < body.len(); i++) {
+      const ids = f.block(body.asSlice()[i]).instructions.asSlice()
+      for (var k = 0usize; k < ids.len; k++) { if let .Some(access) = accessAt(f, &x, uses.asSlice(), ids[k]) { try found.push(access) } }
+    }
+    var given = 0usize
+    for (var i = 0usize; i < found.len() && given < MOST_GIVEN && count + given < MOST; i++) {
+      // Something that only some turns look at is found when it is needed.
+      if (found.asSlice()[i].isTaken || !graph.dominates(f.instructionRef(found.asSlice()[i].id).block, latch)) { continue }
+      // Those before it that are like it are not in every turn.
+      var first = i
+      for (var k = 0usize; k < i; k++) {
+        const one = found.asSlice()[k]
+        const other = found.asSlice()[i]
+        if (!one.isTaken && one.base == other.base && one.counter == other.counter && one.scale == other.scale) {
+          first = k
+          break
+        }
+      }
+      if (try join(f, &x, found.asMutSlice(), first)) { changed = true }
+      given++
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_stepped_addresses has neighbours read from one address, up and down" {
+  // `do { s += v[i] + v[i - 1]; i += step } while (i != n)` with elements of 16 bytes. 0: up. 1: down. 2: only some
+  // turns look at them. 3: elements of 8 bytes, which an address of x86-64 finds itself.
+  for (var variant = 0usize; variant < 4; variant++) {
+    const a = testAlloc()
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(a, "neighbours", 64))
+    const v = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    const from = expectOk(f.argument(word))
+    f.setResult(word)
+    for (var b = 0usize; b < 5; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const s = expectOk(f.addParameter(1, word))
+    const t = expectOk(f.addParameter(3, word))
+    const zero = expectOk(f.integer(64, 0))
+    const one = expectOk(f.integer(64, 1))
+    const shift = expectOk(f.integer(64, variant == 3 ? 3 : 4))
+    f.startBlock(0)
+    const started: [2]u64 = { from, zero }
+    _ = expectOk(f.jumpWith(1, started[..]))
+    f.startBlock(1)
+    const isOdd = expectOk(f.compare(Predicate.Ult, s, n))
+    const kept: [1]u64 = { s }
+    const nothing: [0]u64 = {}
+    if (variant == 2) { _ = expectOk(f.branchWith(isOdd, 2, nothing[..], 3, kept[..])) } else { _ = expectOk(f.jump(2)) }
+    f.startBlock(2)
+    const scaled = expectOk(f.binary(Binary.Shl, i, shift))
+    const at = expectOk(f.indexed(v, scaled))
+    const earlier = expectOk(f.binary(Binary.Sub, i, one))
+    const moved = expectOk(f.binary(Binary.Shl, earlier, shift))
+    const near = expectOk(f.indexed(v, moved))
+    const x = expectOk(f.load(word, at, 0, 8))
+    const y = expectOk(f.load(word, near, 0, 8))
+    const both = expectOk(f.binary(Binary.Add, x, y))
+    const more = expectOk(f.binary(Binary.Add, both, s))
+    const summed: [1]u64 = { more }
+    _ = expectOk(f.jumpWith(3, summed[..]))
+    f.startBlock(3)
+    const next = expectOk(f.binary(variant == 1 ? Binary.Sub : Binary.Add, i, one))
+    const goesOn = expectOk(f.compare(Predicate.Ne, next, n))
+    const again: [2]u64 = { next, t }
+    _ = expectOk(f.branchWith(goesOn, 1, again[..], 4, nothing[..]))
+    f.startBlock(4)
+    _ = expectOk(f.ret(t))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(give(&mut f, &graph)) == (variant < 2))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(f.block(1).parameters.len(), variant < 2 ? 3usize : 2usize)
+    if (variant >= 2) { continue }
+    // The lower one is read at the address itself, the other 16 bytes above, and it steps by an element.
+    const own = *f.block(1).parameters.at(2)
+    expectEqual(f.operandsOf(f.producerOf(y))[0], own)
+    const upper = f.producerOf(f.operandsOf(f.producerOf(x))[0])
+    expectEqual(f.operandsOf(upper)[0], own)
+    if let Operation.Offset { offset } = f.instructionRef(upper).operation { expectEqual(offset, 16u64) } else { expectTrue(false) }
+    const stepped = f.producerOf(*f.block(3).edges.at(0).arguments.at(2))
+    if let Operation.Offset { offset } = f.instructionRef(stepped).operation { expectTrue(offset == (variant == 1 ? 0u64 - 16 : 16u64)) } else { expectTrue(false) }
+  }
+}
