@@ -1,0 +1,178 @@
+//! Gives floats that a loop works out a value of their own behind it where a call follows.
+//!
+//!     for (i = 0; i < 100; i++) sum += x[i];
+//!     done();
+//!     return sum;
+//!
+//! No register for floats keeps what it holds over a call in the ABI of System V. A value lives in one place from start to
+//! end, so that `sum` would be read from the frame and written there on each turn. As a parameter of the block behind the
+//! loop, what is needed after the call is another value. Only that one is in the frame then.
+//!
+//! LLVM's register allocator splits such a value around the loop (`RAGreedy::tryRegionSplit`).
+//!
+//! # When to use
+//! Run [`split`] last: a parameter that only one edge passes something to is what other passes take away.
+import backend.ssa_carried_products { bodyOf }
+import backend.ssa_function { BlockExit, Definition, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+
+// A float that `block` reads, and the block it is from.
+struct Read { value: u64, from: usize, block: usize }
+
+// The block that defines `value` if it is a float or a vector, or `NOWHERE`.
+fn homeOf(f: &SsaFunction, value: u64) -> usize {
+  if (value == none()) { return NOWHERE }
+  const kind = f.kindOf(value)
+  if (!kind.isFloat() && !kind.isVector()) { return NOWHERE }
+  const found = f.valueRef(value)
+  if (found.definition == Definition.Parameter) { return @cast<usize>(found.owner) }
+  return found.definition == Definition.InstResult ? f.instructionRef(@cast<usize>(found.owner)).block : NOWHERE
+}
+
+fn note(f: &SsaFunction, values: &[u64], block: usize, reads: &mut Vec<Read>) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < values.len; i++) {
+    const from = homeOf(f, values[i])
+    if (from == NOWHERE || from == block) { continue }
+    try reads.push(Read { .value = values[i], .from = from, .block = block })
+  }
+  return .Ok(true)
+}
+
+// Lists the floats that other blocks than their own read, and marks the blocks that call something.
+fn findReads(f: &SsaFunction, graph: &SsaGraph, calls: &mut [bool]) -> Result<Vec<Read>, AllocError> {
+  var reads = Vec<Read>.new(f.allocator())
+  for (var b = 0usize; b < calls.len; b++) {
+    if (!graph.reaches(b)) { continue }
+    const block = f.block(b)
+    const ids = block.instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      if (Type.isVariant(&inst.operation, .Call) || Type.isVariant(&inst.operation, .CallIndirect)) { calls[b] = true }
+      _ = try note(f, f.operandsOf(ids[i]), b, &mut reads)
+    }
+    const exits: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+    _ = try note(f, exits[..], b, &mut reads)
+    const edges = block.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) { _ = try note(f, edges[e].arguments.asSlice(), b, &mut reads) }
+  }
+  return .Ok(reads)
+}
+
+// Whether something is called in `exit` or after it, on ways that all go through it.
+fn callsBehind(graph: &SsaGraph, calls: &[bool], exit: usize) -> bool {
+  for (var b = 0usize; b < calls.len; b++) { if (calls[b] && graph.dominates(exit, b)) { return true } }
+  return false
+}
+
+// Splits what the loop of the blocks `inside` works out where edge `edge` of its block `block` leaves it.
+fn splitAt(f: &mut SsaFunction, graph: &SsaGraph, inside: &[bool], block: usize, edge: usize, reads: &mut [Read]) -> Result<bool, AllocError> {
+  const exit = f.block(block).edges.asSlice()[edge].block
+  var changed = false
+  for (var i = 0usize; i < reads.len; i++) {
+    const value = reads[i].value
+    if (!inside[reads[i].from] || inside[reads[i].block]) { continue }
+    // All that is read outside has to come this way.
+    var comesHere = true
+    for (var k = 0usize; k < reads.len; k++) {
+      if (reads[k].value == value && !inside[reads[k].block] && !graph.dominates(exit, reads[k].block)) { comesHere = false }
+    }
+    if (!comesHere) { continue }
+    const kind = f.kindOf(value)
+    const own = try f.addParameter(exit, kind)
+    _ = try f.appendArgument(block, edge, value)
+    for (var k = 0usize; k < reads.len; k++) {
+      if (reads[k].value != value || inside[reads[k].block]) { continue }
+      f.replaceInBlock(reads[k].block, value, own)
+      reads[k] = Read { .value = own, .from = exit, .block = reads[k].block }
+    }
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+/// Splits the floats that loops of `f` work out and that are read after a later call. Answers whether there were any.
+/// The blocks stay as they are.
+pub fn split(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  var calling = try Vec<bool>.zeroed(f.allocator(), graph.blockCount())
+  var reads = try findReads(f, graph, calling.asMutSlice())
+  if (reads.isEmpty()) { return .Ok(false) }
+  var changed = false
+  // Inner loops come first, so that an outer one finds what was split.
+  const order = graph.reversePostorder()
+  for (var at = order.len; at > 0; at--) {
+    const header = order[at - 1]
+    const from = graph.predecessorsOf(header)
+    var isLoop = false
+    for (var i = 0usize; i < from.len; i++) { if (graph.reaches(from[i]) && graph.dominates(header, from[i])) { isLoop = true } }
+    if (!isLoop) { continue }
+    // Empty for a loop that calls something itself.
+    const body = try bodyOf(f, graph, header)
+    if (body.isEmpty()) { continue }
+    var inside = try Vec<bool>.zeroed(f.allocator(), graph.blockCount())
+    for (var i = 0usize; i < body.len(); i++) { inside.asMutSlice()[body.asSlice()[i]] = true }
+    for (var i = 0usize; i < body.len(); i++) {
+      const block = body.asSlice()[i]
+      if (f.block(block).exit != BlockExit.Branch) { continue }
+      for (var e = 0usize; e < 2; e++) {
+        const exit = f.block(block).edges.asSlice()[e].block
+        if (inside.asSlice()[exit] || graph.predecessorsOf(exit).len != 1 || !callsBehind(graph, calling.asSlice(), exit)) { continue }
+        if (try splitAt(f, graph, inside.asSlice(), block, e, reads.asMutSlice())) { changed = true }
+      }
+    }
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_float_ends splits what a loop adds up where a call follows" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  const nothing: &[u64] = {}
+  // 1: nothing is called. 2: the loop calls something itself. 3: the block behind has another way in. 4: numbers that are no floats.
+  for (var variant = 0usize; variant < 5; variant++) {
+    const kind = variant == 4 ? word : Kind.floating(64)
+    var f = expectOk(SsaFunction.make(a, "ends", 64))
+    f.setResult(kind)
+    const x = expectOk(f.argument(kind))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const one = expectOk(f.integer(64, 1))
+    const first: [2]u64 = { zero, x }
+    _ = expectOk(f.jumpWith(1, first[..]))
+    const i = expectOk(f.addParameter(1, word))
+    const sum = expectOk(f.addParameter(1, kind))
+    f.startBlock(1)
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const total = expectOk(f.binary(Binary.Add, sum, x))
+    const isMore = expectOk(f.compare(Predicate.Ult, next, n))
+    const again: [2]u64 = { next, total }
+    if (variant == 2) { _ = expectOk(f.call("work", nothing, Kind.unit())) }
+    _ = expectOk(f.branchWith(isMore, 1, again[..], variant == 3 ? 3usize : 2usize, nothing))
+    f.startBlock(2)
+    if (variant != 1) { _ = expectOk(f.call("done", nothing, Kind.unit())) }
+    _ = expectOk(f.ret(variant == 3 ? x : total))
+    f.startBlock(3)
+    if (variant == 3) {
+      const isOdd = expectOk(f.compare(Predicate.Eq, n, one))
+      _ = expectOk(f.branchWith(isOdd, 2, nothing, 2, nothing))
+    } else { _ = expectOk(f.ret(x)) }
+    _ = expectOk(f.finish())
+    _ = expectOk(f.compact())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(split(&mut f, &graph)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (variant != 0) { continue }
+    expectEqual(f.block(2).parameters.len(), 1usize)
+    expectTrue(f.block(2).value == f.block(2).parameters.asSlice()[0])
+    expectTrue(f.block(1).edges.asSlice()[1].arguments.asSlice()[0] == total)
+  }
+}
