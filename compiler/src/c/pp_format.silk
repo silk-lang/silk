@@ -3,15 +3,20 @@
 import c.embed as Embed
 import c.embed { EmbedPool, EmbedRun }
 import c.ident { IdentTable }
-import c.loc { ChunkInstance, LineCol, LineDirectiveMark, PositionMap }
+import c.loc { LineCol, LineDirectiveMark, PositionMap }
 import c.macro_table as MT
-import c.macro_table { ChunkPool, PpToken, TokenChunk }
+import c.macro_table { ChunkPool, MacroDef, MacroTable, PpToken, TokenChunk }
 import c.token as Tok
+import c.token { TokenFile }
 import semantic.content_hash { ContentHash }
 import std.collections.bytes { ByteBuf }
+import std.collections.slice { sortBy }
+import std.collections.slice_bytes { compareText }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.mem.ops { Ordering }
+import std.text { eq }
 test import std.testing { expectFalse, expectOk, expectStrEqual, expectTrue, testAlloc }
 
 fn isWordLike(kind: u8) -> bool {
@@ -181,9 +186,46 @@ fn appendEscapedPath(out: &mut ByteBuf, path: &[u8]) -> Result<bool, AllocError>
   return .Ok(true)
 }
 
-/// Formats a preprocessed unit's chunk stream into `-E` text, avoiding accidental token pasting,
-/// preserving `#pragma` lines, lazily formatting `TK_EMBED_RUN` runs, and optionally emitting
-/// `# <line> "<file>"` line markers.
+// What `#line` said last in a file. The name is in the strings of `chunk`.
+struct Presumed {
+  fileId: u32,
+  // The last line that was written of it. A lower one means that it is read again.
+  line: u32,
+  // What to add to the number of a line.
+  shift: i64,
+  chunk: u32,
+  nameStart: u32,
+  nameLen: u32,
+}
+
+// `# LINE "FILE"`, with 3 behind it for a system header as in GCC. Who includes whom is not known here, so that there is
+// no 1 or 2, which GCC writes where a file starts and where it goes on.
+fn appendMarker(out: &mut ByteBuf, line: u32, file: Presumed, names: &[u8], path: &[u8], isSystem: bool) -> Result<bool, AllocError> {
+  const number = @cast<i64>(line) + file.shift
+  const start = @cast<usize>(file.nameStart)
+  try out.pushStr("# ")
+  try appendDecimalU32(out, number > 0 ? @cast<u32>(number) : 0)
+  try out.push(' ')
+  try appendEscapedPath(out, file.nameLen > 0 ? names[start..start + @cast<usize>(file.nameLen)] : path)
+  return out.pushStr(isSystem ? " 3\n" : "\n")
+}
+
+// The place in `file` of the token `t`, or its number of tokens if the source has another one there, as where a macro is used.
+fn tokenAt(file: &TokenFile, t: PpToken, loc: LineCol, text: &[u8], idents: &IdentTable) -> usize {
+  const lines = file.tokenLines.asSlice()
+  const columns = file.tokenCols.asSlice()
+  var low: usize = 0
+  var high = lines.len
+  while (low < high) {
+    const middle = low + (high - low) / 2
+    if (lines[middle] < loc.line || (lines[middle] == loc.line && columns[middle] < loc.col)) { low = middle + 1 } else { high = middle }
+  }
+  const isThere = low < lines.len && lines[low] == loc.line && columns[low] == loc.col && eq(file.tokenBytes(low), MT.ppTokenBytes(t, text, idents))
+  return isThere ? low : lines.len
+}
+
+/// Formats a preprocessed unit's chunk stream into `-E` text: its lines and how far they are from the left are those of the
+/// source, and its tokens are the same when they are read again. `filesOf` has the place of each file in `tokenFiles`.
 pub fn formatPreprocessed(
   a: AllocRef,
   chunks: &[u32],
@@ -191,98 +233,173 @@ pub fn formatPreprocessed(
   embedPool: &EmbedPool,
   idents: &IdentTable,
   positions: &PositionMap,
+  mainPath: &[u8],
+  tokenFiles: &[TokenFile],
+  filesOf: &[usize],
   emitLinemarkers: bool,
 ) -> Result<ByteBuf, AllocError> {
-  var out = ByteBuf.new(a)
   const poolSlice = chunkPool.chunks.asSlice()
   const embedSlice = embedPool.runs.asSlice()
   const instSlice = positions.instances.asSlice()
+  var out = ByteBuf.new(a)
+  // Of the files that have had a `#line`.
+  var presumed = Vec<Presumed>.new(a)
+  const plain = Presumed { .fileId = ~0u32, .line = 0, .shift = 0, .chunk = 0, .nameStart = 0, .nameLen = 0 }
+  if (emitLinemarkers) { try appendMarker(&mut out, 1, plain, "", mainPath, false) }
 
-  var prevKind: u8 = Tok.TK_EOF
   var atLineStart = true
-  var curFileId: u32 = ~0u32
-  var curLine: u32 = 0
-
-  var ci: usize = 0
-  while (ci < chunks.len) {
+  // The line that is being written, and its file. What comes before the first token is from the C file.
+  var curLine: u32 = 1
+  var curPath = mainPath
+  for (var ci: usize = 0; ci < chunks.len; ci++) {
     const chunk = &poolSlice[@cast<usize>(chunks[ci])]
     const toks = chunk.tokens.asSlice()
     const txt = chunk.text.asBytes()
     const locs = chunk.locs.asSlice()
-    const instIdx = @cast<u32>(ci)
-    const instFileId: u32 = (ci < instSlice.len) ? instSlice[ci].fileId : ~0u32
-    const instPath = positions.instancePath(instIdx)
+    const marks = chunk.lineMarks.asSlice()
+    const hasFile = ci < instSlice.len
+    const path = hasFile ? positions.instancePath(@cast<u32>(ci)) : mainPath
+    const fileId: u32 = hasFile ? instSlice[ci].fileId : ~0u32
+    const isSystem = hasFile && instSlice[ci].inSystemHeader
+    const sourceAt = (fileId != ~0u32 && @cast<usize>(fileId) < filesOf.len) ? filesOf[@cast<usize>(fileId)] : tokenFiles.len
+    var known = presumed.len()
+    for (var i: usize = 0; i < presumed.len(); i++) { if (presumed.asSlice()[i].fileId == fileId) { known = i } }
 
-    var ti: usize = 0
-    while (ti < toks.len) {
+    var nextMark: usize = 0
+    // The token before the next one on the same line.
+    var prevAt = toks.len
+    for (var ti: usize = 0; ti < toks.len; ti++) {
       const t = toks[ti]
-      if (t.kind == Tok.TK_PLACEMARKER) {
-        ti = ti + 1
-        continue
-      }
-
-      if (emitLinemarkers && ti < locs.len) {
-        const loc = locs[ti]
-        if (instFileId != curFileId || loc.line != curLine) {
-          if (!atLineStart) {
-            _ = try out.push(10)
-            atLineStart = true
-            prevKind = Tok.TK_EOF
-          }
-          if (instFileId != curFileId || loc.line < curLine || loc.line > curLine + 4) {
-            _ = try out.pushBytes("# ")
-            _ = try appendDecimalU32(&mut out, loc.line)
-            _ = try out.push(32)
-            _ = try appendEscapedPath(&mut out, instPath)
-            _ = try out.push(10)
-          } else {
-            var gap = curLine + 1
-            while (gap < loc.line) {
-              _ = try out.push(10)
-              gap = gap + 1
-            }
-          }
-          curFileId = instFileId
-          curLine = loc.line
+      if (t.kind == Tok.TK_PLACEMARKER) { continue }
+      const loc = ti < locs.len ? locs[ti] : LineCol { .line = curLine, .col = 1 }
+      const isOther = !eq(curPath, path)
+      const hasMark = nextMark < marks.len && @cast<usize>(marks[nextMark].tokenIndex) <= ti
+      if (isOther || hasMark || loc.line != curLine) {
+        if (!atLineStart) {
+          try out.push('\n')
+          curLine++
         }
+        atLineStart = true
+        prevAt = toks.len
+        if (known < presumed.len() && loc.line < presumed.asSlice()[known].line) {
+          presumed.asMutSlice()[known] = Presumed { .fileId = fileId, .line = 0, .shift = 0, .chunk = 0, .nameStart = 0, .nameLen = 0 }
+        }
+        for (; nextMark < marks.len && @cast<usize>(marks[nextMark].tokenIndex) <= ti; nextMark++) {
+          const mark = marks[nextMark]
+          if (known == presumed.len()) {
+            try presumed.push(Presumed { .fileId = fileId, .line = 0, .shift = 0, .chunk = 0, .nameStart = 0, .nameLen = 0 })
+          }
+          const file = &mut presumed.asMutSlice()[known]
+          file.shift = @cast<i64>(mark.presumedLine) - @cast<i64>(mark.physicalLine)
+          if (mark.fileLen > 0) {
+            file.chunk = chunks[ci]
+            file.nameStart = mark.fileStart
+            file.nameLen = mark.fileLen
+          }
+        }
+        if (known < presumed.len()) { presumed.asMutSlice()[known].line = loc.line }
+        // A few empty lines stay.
+        if (isOther || hasMark || loc.line < curLine || loc.line > curLine + 8) {
+          if (emitLinemarkers) {
+            const file = known < presumed.len() ? presumed.asSlice()[known] : plain
+            try appendMarker(&mut out, loc.line, file, poolSlice[@cast<usize>(file.chunk)].lineFileStrings.asBytes(), path, isSystem)
+          }
+        } else if (emitLinemarkers) {
+          for (var gap = curLine; gap < loc.line; gap++) { try out.push('\n') }
+        }
+        curLine = loc.line
+        curPath = path
       }
 
       if (t.kind == Tok.TK_PRAGMA_TOKEN) {
-        if (!atLineStart) {
-          _ = try out.push(10)
-        }
-        _ = try out.pushBytes("#pragma ")
-        _ = try out.pushBytes(MT.ppTokenBytes(t, txt, idents))
-        _ = try out.push(10)
+        if (!atLineStart) { try out.push('\n') }
+        try out.pushStr("#pragma ")
+        try out.pushBytes(MT.ppTokenBytes(t, txt, idents))
+        try out.push('\n')
+        curLine++
         atLineStart = true
-        prevKind = Tok.TK_EOF
-        ti = ti + 1
+        prevAt = toks.len
         continue
       }
 
-      const wantSpace = !atLineStart
-        && ((t.flags & Tok.FLAG_SPACE) != 0 || needsPasteAvoidSpace(prevKind, t.kind))
-      if (wantSpace) {
-        _ = try out.push(32)
+      const isPasted = prevAt < toks.len && (t.flags & Tok.FLAG_SPACE) == 0 && needsPasteAvoidSpace(toks[prevAt].kind, t.kind)
+      // Two tokens that the source has without a space are the same two when they are read again.
+      var place = ~0usize
+      var isNext = false
+      if ((atLineStart || isPasted) && sourceAt < tokenFiles.len && ti < locs.len) {
+        const file = &tokenFiles[sourceAt]
+        place = tokenAt(file, t, loc, txt, idents)
+        if (place == file.tokens.len()) { place = ~0usize }
+        isNext = isPasted && place != ~0usize && tokenAt(file, toks[prevAt], locs[prevAt], txt, idents) + 1 == place
+          && (file.tokens.asSlice()[place].flags & (Tok.FLAG_SPACE | Tok.FLAG_BOL)) == 0
+      }
+      if (atLineStart) {
+        if (place != ~0usize) { for (var column: u32 = 1; column < loc.col; column++) { try out.push(' ') } }
+        // This `#` is from a macro, and no directive.
+        if (t.kind == Tok.TK_HASH) { try out.push(' ') }
+      } else if ((t.flags & Tok.FLAG_SPACE) != 0 || (isPasted && !isNext)) {
+        try out.push(' ')
       }
 
       if (t.kind == Tok.TK_EMBED_RUN) {
         const runIdx = @cast<usize>(t.ident)
-        if (runIdx < embedSlice.len) {
-          _ = try Embed.formatEmbedBytes(embedSlice[runIdx].bytes.asBytes(), &mut out)
-        }
+        if (runIdx < embedSlice.len) { _ = try Embed.formatEmbedBytes(embedSlice[runIdx].bytes.asBytes(), &mut out) }
       } else {
-        _ = try out.pushBytes(MT.ppTokenBytes(t, txt, idents))
+        try out.pushBytes(MT.ppTokenBytes(t, txt, idents))
       }
       atLineStart = false
-      prevKind = t.kind
-      ti = ti + 1
+      prevAt = ti
     }
-    ci = ci + 1
+    // The next chunk of this file starts a new line.
+    if (!atLineStart) {
+      try out.push('\n')
+      atLineStart = true
+      curLine++
+    }
   }
+  return .Ok(out)
+}
 
-  if (!atLineStart) {
-    _ = try out.push(10)
+struct NamedMacro<'a> {
+  name: &'a [u8],
+  id: u32,
+}
+
+fn compareNames(left: &NamedMacro, right: &NamedMacro) -> Ordering { return compareText(left.name, right.name) }
+
+/// The macros that are defined at the end of a unit, for `-dM`: one `#define` for each, by name.
+pub fn formatMacros(a: AllocRef, macros: &MacroTable, defs: &[MacroDef], idents: &IdentTable) -> Result<ByteBuf, AllocError> {
+  var out = ByteBuf.new(a)
+  var named = Vec<NamedMacro>.new(a)
+  const names = macros.definedNames.asSlice()
+  for (var i: usize = 0; i < names.len; i++) {
+    try named.push(NamedMacro { .name = idents.spelling(names[i]), .id = macros.get(names[i]) })
+  }
+  sortBy<NamedMacro>(named.asMutSlice(), compareNames)
+  const sorted = named.asSlice()
+  for (var i: usize = 0; i < sorted.len; i++) {
+    const def = &defs[@cast<usize>(sorted[i].id)]
+    try out.pushStr("#define ")
+    try out.pushBytes(sorted[i].name)
+    if (def.isFunctionLike) {
+      const params = def.params.asSlice()
+      try out.push('(')
+      for (var k: usize = 0; k < params.len; k++) {
+        if (k > 0) { try out.push(',') }
+        try out.pushBytes(idents.spelling(params[k]))
+      }
+      if (def.isVariadic) { try out.pushStr(def.hasGnuNamedVararg || params.len == 0 ? "..." : ",...") }
+      try out.push(')')
+    }
+    const body = def.body.asSlice()
+    const text = def.bodyText.asBytes()
+    // There is always a space here, also for no text, as GCC has it.
+    try out.push(' ')
+    for (var k: usize = 0; k < body.len; k++) {
+      if (k > 0 && ((body[k].flags & Tok.FLAG_SPACE) != 0 || needsPasteAvoidSpace(body[k - 1].kind, body[k].kind))) { try out.push(' ') }
+      try out.pushBytes(MT.ppTokenBytes(body[k], text, idents))
+    }
+    try out.push('\n')
   }
   return .Ok(out)
 }
@@ -315,7 +432,7 @@ test "c.pp_format paste avoidance, linemarkers, pragma preservation, and lazy em
 
   var pool = ChunkPool.new(a)
   // Chunk 0: `int` `x` (no FLAG_SPACE -> paste-avoid inserts space), placemarker,
-  // line jump +2 (blank newline), `#pragma pack(1)`, line jump +10 (new linemarker), `/` `/`
+  // line jump +2 (blank newline), `#pragma pack(1)`, line jump +12 (new linemarker), `/` `/` 
   var toks0 = Vec<PpToken>.new(a)
   var locs0 = Vec<LineCol>.new(a)
   var txt0 = expectOk(ByteBuf.fromStr(a, "pack(1)/"))
@@ -343,12 +460,12 @@ test "c.pp_format paste avoidance, linemarkers, pragma preservation, and lazy em
   _ = expectOk(toks0.push(PpToken {
     .kind = Tok.TK_SLASH, .flags = 0, .pad = 0, .ident = 0, .textStart = 7, .textLen = 1,
   }))
-  _ = expectOk(locs0.push(LineCol { .line = 15, .col = 1 }))
+  _ = expectOk(locs0.push(LineCol { .line = 15, .col = 3 }))
 
   _ = expectOk(toks0.push(PpToken {
     .kind = Tok.TK_SLASH, .flags = 0, .pad = 0, .ident = 0, .textStart = 7, .textLen = 1,
   }))
-  _ = expectOk(locs0.push(LineCol { .line = 15, .col = 2 }))
+  _ = expectOk(locs0.push(LineCol { .line = 15, .col = 4 }))
 
   const c0 = expectOk(pool.addWithLocs(
     toks0,
@@ -375,16 +492,18 @@ test "c.pp_format paste avoidance, linemarkers, pragma preservation, and lazy em
 
   var posMap = PositionMap.new(a)
   _ = expectOk(posMap.addInstance(c0, 1, "main.c", ~0u32, 0, false))
-  _ = expectOk(posMap.addInstance(c1, 2, "dir\\sub\"h\".h", 0, 0, false))
+  _ = expectOk(posMap.addInstance(c1, 2, "dir\\sub\"h\".h", 0, 0, true))
 
   var chunkIds: [2]u32 = { c0, c1 }
   var chunkSlice: &[u32] = chunkIds[..]
+  const noFiles: &[TokenFile] = {}
+  const noPlaces: &[usize] = {}
 
-  const withMarkers = expectOk(formatPreprocessed(a, chunkSlice, &pool, &embeds, &idents, &posMap, true))
-  const expectedWithMarkers: str = "# 1 \"main.c\"\nint x\n\n#pragma pack(1)\n# 15 \"main.c\"\n/ /\n# 4 \"dir\\\\sub\\\"h\\\".h\"\n0, 7, 255\n"
+  const withMarkers = expectOk(formatPreprocessed(a, chunkSlice, &pool, &embeds, &idents, &posMap, "main.c", noFiles, noPlaces, true))
+  const expectedWithMarkers: str = "# 1 \"main.c\"\nint x\n\n#pragma pack(1)\n# 15 \"main.c\"\n/ /\n# 4 \"dir\\\\sub\\\"h\\\".h\" 3\n0, 7, 255\n"
   expectStrEqual(withMarkers.asStr(), expectedWithMarkers)
 
-  const withoutMarkers = expectOk(formatPreprocessed(a, chunkSlice, &pool, &embeds, &idents, &posMap, false))
-  const expectedWithoutMarkers: str = "int x\n#pragma pack(1)\n/ /0, 7, 255\n"
+  const withoutMarkers = expectOk(formatPreprocessed(a, chunkSlice, &pool, &embeds, &idents, &posMap, "main.c", noFiles, noPlaces, false))
+  const expectedWithoutMarkers: str = "int x\n#pragma pack(1)\n/ /\n0, 7, 255\n"
   expectStrEqual(withoutMarkers.asStr(), expectedWithoutMarkers)
 }

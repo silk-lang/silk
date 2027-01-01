@@ -497,6 +497,8 @@ Invoke the pure-C baseline compiler directly for A/B testing or C compilation:
 
 Headers are searched in the order of GCC: first the `-I` directories, then `-isystem`, then those of the compiler and the system. `CPATH`, `C_INCLUDE_PATH` and `LIBRARY_PATH` add directories, also when `silk` compiles files directly. `-nostartfiles`, `-nodefaultlibs` and `-nostdlib` leave out the start files, the system libraries, or both.
 
+`-E` writes the preprocessed text with its lines and line markers, `-E -P` without markers, and `-E -dM` all macros. C files see `__OPTIMIZE__`, `__PIC__` and `__PIE__` as with GCC, and `__DATE__` and `__TIME__` in local time or from `SOURCE_DATE_EPOCH`. `_FORTIFY_SOURCE` is accepted but adds no checks, because Silk does not know the sizes of objects behind pointers.
+
 It takes the options of gcc and Clang. One that would make a different program, such as `-m32`, `-fshort-enums` or
 `-fsanitize=`, is either done or refused. Options about speed or protection, such as `-funroll-loops` or
 `-fstack-protector`, can have no effect. The same holds for C files that `silk` compiles. For Linux, linker options
