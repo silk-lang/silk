@@ -1,0 +1,282 @@
+//! Finds the lowest bits of whole numbers, also of those that loops carry, and drops masks that ask for them.
+//!
+//! # When to use
+//! Run [`use`] after the passes that make one turn of several: a counter that then goes up by two is even all the
+//! time, so `i & 1` of both old turns is known.
+//!
+//! # Details
+//! What is known of a value is its remainder modulo a power of two. Every value starts as known in full, and a
+//! block's parameter keeps what all edges into it agree on, until nothing changes. LLVM's `computeKnownBits`
+//! (ValueTracking.cpp) looks at the start and the step of a counter for this; here any values that loops carry take
+//! part, so a second counter that is cut from the first one is known too.
+import backend.ssa_function { Binary, Cast, Definition, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+// The largest number a mask may have for its use to be worth a look.
+const LOW: u64 = 255
+// Turns over the function before the search is given up.
+const MOST_TURNS: usize = 12
+const NOWHERE: usize = ~0usize
+
+// The lowest `count` bits of a value are those of `bits`. Nothing is known yet where no edge has been looked at.
+struct Low {
+  bits: u64,
+  count: usize,
+  any: bool,
+}
+
+fn isNumber(kind: Kind) -> bool { return kind.isInteger() && !kind.isVector() && kind.bits <= 64 && kind.bits != 0 }
+
+fn maskOf(count: usize) -> u64 { return count >= 64 ? ~0u64 : (1u64 << @cast<u64>(count)) - 1 }
+
+fn low(bits: u64, count: usize) -> Low { return Low { .bits = bits & maskOf(count), .count = count, .any = true } }
+
+fn nothing() -> Low { return Low { .bits = 0, .count = 0, .any = true } }
+
+fn open() -> Low { return Low { .bits = 0, .count = 64, .any = false } }
+
+fn fewer(a: usize, b: usize) -> usize { return a < b ? a : b }
+
+// The zeros below the lowest bit of `bits`.
+fn zerosOf(bits: u64) -> usize {
+  var count = 0usize
+  while (count < 64 && ((bits >> @cast<u64>(count)) & 1) == 0) { count++ }
+  return count
+}
+
+// What `a` and `b` agree on.
+fn common(a: Low, b: Low) -> Low {
+  if (!a.any) { return b }
+  if (!b.any) { return a }
+  return low(a.bits, fewer(fewer(a.count, b.count), zerosOf(a.bits ^ b.bits)))
+}
+
+// The bits of `a & b`, or of `a | b`: one of the two can settle a bit.
+fn bitwise(a: Low, b: Low, isAnd: bool) -> Low {
+  var count = 0usize
+  var bits = 0u64
+  while (count < 64) {
+    const at = @cast<u64>(count)
+    const left = (a.bits >> at) & 1
+    const right = (b.bits >> at) & 1
+    const settles: u64 = isAnd ? 0 : 1
+    if ((count < a.count && left == settles) || (count < b.count && right == settles)) { bits = bits | (settles << at) }
+    else if (count < a.count && count < b.count) { bits = bits | ((1 - settles) << at) }
+    else { break }
+    count++
+  }
+  return low(bits, count)
+}
+
+fn knownOf(f: &SsaFunction, known: &[Low], value: u64) -> Low {
+  const kind = f.kindOf(value)
+  if (!isNumber(kind)) { return nothing() }
+  if (f.isConstant(value)) { return f.isBits(value) ? low(f.constantOf(value).low, kind.bits) : nothing() }
+  return known[@cast<usize>(value)]
+}
+
+// What the instruction `id` makes of what is known of its operands.
+fn madeBy(f: &SsaFunction, known: &[Low], id: usize) -> Low {
+  const inst = f.instructionRef(id)
+  const width = f.kindOf(inst.result).bits
+  const ops = f.operandsOf(id)
+  if let Operation.Cast { operation } = inst.operation {
+    if (operation != Cast.Trunc && operation != Cast.ZExt && operation != Cast.SExt) { return nothing() }
+    const from = knownOf(f, known, ops[0])
+    return from.any ? low(from.bits, fewer(from.count, width)) : from
+  }
+  if let Operation.Select = inst.operation { return common(knownOf(f, known, ops[1]), knownOf(f, known, ops[2])) }
+  if let Operation.Binary { operation } = inst.operation {
+    const a = knownOf(f, known, ops[0])
+    const b = knownOf(f, known, ops[1])
+    if (!a.any || !b.any) { return open() }
+    const both = fewer(a.count, b.count)
+    if (operation == Binary.Add) { return low(a.bits + b.bits, both) }
+    if (operation == Binary.Sub) { return low(a.bits - b.bits, both) }
+    if (operation == Binary.Xor) { return low(a.bits ^ b.bits, both) }
+    if (operation == Binary.And || operation == Binary.Or) {
+      const made = bitwise(a, b, operation == Binary.And)
+      return low(made.bits, fewer(made.count, width))
+    }
+    if (operation == Binary.Mul) {
+      // What is known of a factor moves up by the zeros of the other one.
+      if (!f.isConstant(ops[1])) { return low(a.bits * b.bits, both) }
+      return low(a.bits * b.bits, fewer(width, a.count + (b.bits == 0 ? 64usize : zerosOf(b.bits))))
+    }
+    if (!f.isConstant(ops[1]) || b.bits >= @cast<u64>(width)) { return nothing() }
+    const by = @cast<usize>(b.bits)
+    if (operation == Binary.Shl) { return low(a.bits << b.bits, fewer(width, a.count + by)) }
+    if (operation == Binary.LShr || operation == Binary.AShr) { return a.count > by ? low(a.bits >> b.bits, a.count - by) : nothing() }
+  }
+  return nothing()
+}
+
+fn isSame(a: Low, b: Low) -> bool { return a.any == b.any && a.count == b.count && a.bits == b.bits }
+
+// Finds what is known of every value, or nothing if that takes too long.
+fn find(f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<Low>, AllocError> {
+  var known = Vec<Low>.new(f.allocator())
+  const count = f.valueCount()
+  try known.pushRepeated(nothing(), count)
+  for (var b = 1usize; b < f.blockCount(); b++) {
+    const params = f.block(b).parameters.asSlice()
+    for (var i = 0usize; i < params.len; i++) { known.asMutSlice()[@cast<usize>(params[i])] = open() }
+  }
+  const order = graph.reversePostorder()
+  for (var turn = 0usize; turn < MOST_TURNS; turn++) {
+    var changed = false
+    for (var n = 0usize; n < order.len; n++) {
+      const block = f.block(order[n])
+      const ids = block.instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        const inst = f.instructionRef(ids[i])
+        if (inst.removed || inst.result == none()) { continue }
+        const at = @cast<usize>(inst.result)
+        const made = isNumber(f.kindOf(inst.result)) ? madeBy(f, known.asSlice(), ids[i]) : nothing()
+        if (!isSame(made, known.asSlice()[at])) {
+          known.asMutSlice()[at] = made
+          changed = true
+        }
+      }
+      for (var e = 0usize; e < block.edges.len(); e++) {
+        const edge = block.edges.at(e)
+        const params = f.block(edge.block).parameters.asSlice()
+        const passed = edge.arguments.asSlice()
+        for (var p = 0usize; p < params.len && p < passed.len; p++) {
+          const at = @cast<usize>(params[p])
+          const old = known.asSlice()[at]
+          const made = isNumber(f.kindOf(params[p])) ? common(old, knownOf(f, known.asSlice(), passed[p])) : nothing()
+          if (!isSame(made, old)) {
+            known.asMutSlice()[at] = made
+            changed = true
+          }
+        }
+      }
+    }
+    if (!changed) { return .Ok(known) }
+  }
+  known.clear()
+  return .Ok(known)
+}
+
+// Whether `id` is `x & mask` with a mask for the lowest bits, or for all but those.
+fn asked(f: &SsaFunction, id: usize) -> bool {
+  const inst = f.instructionRef(id)
+  if (inst.removed || inst.result == none() || !isNumber(f.kindOf(inst.result))) { return false }
+  if let Operation.Binary { operation } = inst.operation {
+    const ops = f.operandsOf(id)
+    if (operation != Binary.And || f.isConstant(ops[0]) || !f.isConstant(ops[1]) || !f.isBits(ops[1])) { return false }
+    const mask = f.constantOf(ops[1]).low
+    const other = ~mask & maskOf(f.kindOf(inst.result).bits)
+    return mask <= LOW || other <= LOW
+  }
+  return false
+}
+
+/// Replaces `x & mask` in `f` by the number it always is, or by `x` if the mask only clears zeros. Answers whether
+/// it found any.
+pub fn use(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  var meant = Vec<usize>.new(f.allocator())
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) { if (asked(f, ids[i])) { try meant.push(ids[i]) } }
+  }
+  if (meant.isEmpty()) { return .Ok(false) }
+  const known = try find(f, graph)
+  if (known.isEmpty()) { return .Ok(false) }
+  var changed = false
+  for (var i = 0usize; i < meant.len(); i++) {
+    const id = *meant.at(i)
+    const mask = f.constantOf(f.operandsOf(id)[1]).low & maskOf(f.kindOf(f.instructionRef(id).result).bits)
+    const result = f.instructionRef(id).result
+    const kind = f.kindOf(result)
+    const input = f.operandsOf(id)[0]
+    // Blocks that nothing leads to have nothing known.
+    const found = input < @cast<u64>(known.len()) ? *known.at(@cast<usize>(input)) : nothing()
+    if (!found.any || found.count == 0) { continue }
+    const other = ~mask & maskOf(kind.bits)
+    if ((mask & ~maskOf(found.count)) == 0) {
+      const number = try f.constant(kind, @cast<i64>(found.bits & mask))
+      _ = try f.replaceAllUses(result, number)
+    } else if ((other & ~maskOf(found.count)) == 0 && (found.bits & other) == 0) {
+      _ = try f.replaceAllUses(result, input)
+    } else { continue }
+    f.remove(id)
+    changed = true
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_low_bits knows whether the counter of two turns at a time is even" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  // 0: from 0 by 2. 1: from 1 by 2. 2: from 0 by 1. 3: from an argument by 2. 4: a mask that clears nothing.
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = expectOk(SsaFunction.new(a, "entry", 64))
+    f.setResult(word)
+    const end = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const half = expectOk(f.addParameter(1, Kind.integer(32)))
+    f.startBlock(0)
+    const first = variant == 3 ? end : expectOk(f.integer(64, variant == 1 ? 1 : 0))
+    const cut = expectOk(f.cast(Cast.Trunc, first, Kind.integer(32)))
+    const start: [2]u64 = { first, cut }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    const step = expectOk(f.integer(64, variant == 2 ? 1 : 2))
+    const next = expectOk(f.binary(Binary.Add, i, step))
+    const mask = variant == 4 ? expectOk(f.constant(Kind.integer(32), -2)) : expectOk(f.integer(32, 1))
+    const odd = expectOk(f.binary(Binary.And, half, mask))
+    _ = expectOk(f.call("take", { odd }[..], Kind.unit()))
+    const nextHalf = expectOk(f.cast(Cast.Trunc, next, Kind.integer(32)))
+    const isMore = expectOk(f.compare(Predicate.Ult, next, end))
+    const again: [2]u64 = { next, nextHalf }
+    const nothingMore: [0]u64 = {}
+    _ = expectOk(f.branchWith(isMore, 1, again[..], 2, nothingMore[..]))
+    f.startBlock(2)
+    _ = expectOk(f.ret(end))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(use(&mut f, &graph)) == (variant != 2 && variant != 3))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (variant == 2 || variant == 3) { continue }
+    const ids = f.block(1).instructions.asSlice()
+    for (var n = 0usize; n < ids.len; n++) {
+      if let Operation.Call { .. } = f.instructionRef(ids[n]).operation {
+        const given = f.operandsOf(ids[n])[0]
+        expectTrue(variant == 4 ? given == half : f.isConstant(given) && f.constantOf(given).low == (variant == 1 ? 1u64 : 0))
+      }
+    }
+  }
+}
+
+test "backend.ssa_low_bits follows sums, products and shifts" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  var f = expectOk(SsaFunction.new(a, "entry", 64))
+  f.setResult(word)
+  const x = expectOk(f.argument(word))
+  _ = expectOk(f.newBlock())
+  f.startBlock(0)
+  // ((x * 12 + 6) >> 1) & 1 is 1, as x * 12 + 6 is 2 modulo 4.
+  const twelve = expectOk(f.integer(32, 12))
+  const six = expectOk(f.integer(32, 6))
+  const one = expectOk(f.integer(32, 1))
+  const product = expectOk(f.binary(Binary.Mul, x, twelve))
+  const sum = expectOk(f.binary(Binary.Add, product, six))
+  const shifted = expectOk(f.binary(Binary.LShr, sum, one))
+  const bit = expectOk(f.binary(Binary.And, shifted, one))
+  _ = expectOk(f.ret(bit))
+  _ = expectOk(f.finish())
+  const graph = expectOk(SsaGraph.of(a, &f))
+  expectTrue(expectOk(use(&mut f, &graph)))
+  const left = f.block(0).value
+  expectTrue(f.isConstant(left))
+  expectEqual(f.constantOf(left).low, 1)
+}

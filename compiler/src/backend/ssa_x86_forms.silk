@@ -16,7 +16,7 @@
 //! compared itself, and not its sum with a constant, where that says the same. And a choice waits less for a comparison whose answer is in the carry flag alone. A mask that is only tested
 //! goes next to what reads the test ([`placeTests`]). Copies and fills of a count known only when they run become
 //! calls ([`callRoutines`]).
-import backend.ssa_folding { activeBits }
+import backend.ssa_folding { activeBits, contrary, isIntegerPredicate }
 import backend.ssa_function {
   AbiExtension, AbiValueClass, AtomicOrdering, Binary, BlockExit, CallingConvention, Cast, Count, Kind, Operation, ParameterAbi, Predicate, SsaFunction,
   holdsBulk, masked, none,
@@ -46,6 +46,13 @@ fn extended(f: &SsaFunction, value: u64, how: &mut Cast) -> u64 {
   return none()
 }
 
+fn isLoad(f: &SsaFunction, value: u64) -> bool {
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return false }
+  if let Operation.Load { .. } = f.instructionRef(id).operation { return true }
+  return false
+}
+
 fn withoutSign(predicate: Predicate) -> Predicate {
   return match predicate {
     Predicate.Slt => Predicate.Ult,
@@ -57,9 +64,10 @@ fn withoutSign(predicate: Predicate) -> Predicate {
 }
 
 // Compares what the two sides of comparison `id` extend, where both extend alike. Extension keeps the
-// order, but that of numbers extended with zeros is the one without signs. A halfword is not
-// compared with a constant: decoders are slow to find the end of that instruction.
-fn compareNarrow(f: &mut SsaFunction, id: usize, predicate: Predicate) -> Result<bool, AllocError> {
+// order, but that of numbers extended with zeros is the one without signs. A halfword is only
+// compared with a constant where it is in memory and the constant is a signed byte: decoders are slow to find the end of an
+// instruction that holds a halfword.
+fn compareNarrow(f: &mut SsaFunction, id: usize, predicate: Predicate, uses: &[usize]) -> Result<bool, AllocError> {
   const ops = f.operandsOf(id)
   const left = ops[0]
   const right = ops[1]
@@ -74,7 +82,8 @@ fn compareNarrow(f: &mut SsaFunction, id: usize, predicate: Predicate) -> Result
     const bits = f.constantOf(right).low
     const low = masked(bits, narrow.bits)
     const whole = how == Cast.SExt && (low >> @cast<u64>(narrow.bits - 1)) != 0 ? masked(low | ~masked(~0u64, narrow.bits), kind.bits) : low
-    if (narrow.bits != 8 || whole != masked(bits, kind.bits)) { return .Ok(false) }
+    const isShort = narrow.bits == 8 || (((low + 128) & 0xffff) < 256 && isReadOnce(uses, left) && isReadOnce(uses, one) && isLoad(f, one))
+    if (!isShort || whole != masked(bits, kind.bits)) { return .Ok(false) }
     other = try f.constant(narrow, low)
   } else {
     var alike = Cast.Trunc
@@ -255,6 +264,213 @@ fn madeBy(f: &SsaFunction, value: u64, operation: Binary) -> [2]u64 {
   return sides
 }
 
+// Asks by a shift or a mask where the constant of comparison `id` needs a register of 64 bits, or where the number is
+// shifted up only to see whether anything is left: `x < 1 << 40` is `x >> 40 == 0`, and `x << 3 == 0` is one `test`. LLVM:
+// `TargetLowering.cpp: SimplifySetCC` and `InstCombineCompares.cpp: foldICmpShlConstant`.
+fn compareByShift(f: &mut SsaFunction, id: usize, predicate: Predicate, uses: &[usize]) -> Result<bool, AllocError> {
+  const left = f.operandsOf(id)[0]
+  const right = f.operandsOf(id)[1]
+  const kind = f.kindOf(left)
+  if (!f.isBits(right) || f.isConstant(left) || kind.isVector() || !kind.isInteger() || (kind.bits != 32 && kind.bits != 64)) { return .Ok(false) }
+  var limit = f.constantOf(right).low
+  var number = left
+  var operation = Binary.LShr
+  var by = 0u64
+  var isEqual = predicate == Predicate.Eq
+  if (predicate == Predicate.Ult || predicate == Predicate.Uge || predicate == Predicate.Ule || predicate == Predicate.Ugt) {
+    if (kind.bits != 64 || limit <= 0x7fffffff) { return .Ok(false) }
+    if (predicate == Predicate.Ule || predicate == Predicate.Ugt) { limit = limit + 1 }
+    if (limit == 0 || (limit & (limit - 1)) != 0) { return .Ok(false) }
+    while ((limit >> by) != 1) { by += 1 }
+    isEqual = predicate == Predicate.Ult || predicate == Predicate.Ule
+  } else if ((isEqual || predicate == Predicate.Ne) && limit == 0) {
+    const sides = madeBy(f, left, Binary.Shl)
+    if (sides[0] == none() || !f.isBits(sides[1]) || f.isConstant(sides[0]) || !isReadOnce(uses, left)) { return .Ok(false) }
+    const amount = f.constantOf(sides[1]).low
+    if (amount == 0 || amount >= @cast<u64>(kind.bits) || (kind.bits == 64 && amount < 33)) { return .Ok(false) }
+    number = sides[0]
+    operation = Binary.And
+    by = masked(~0u64, kind.bits) >> amount
+  } else { return .Ok(false) }
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  var at = 0usize
+  while (f.block(block).instructions.asSlice()[at] != id) { at++ }
+  const sides: [2]u64 = { number, try f.constant(kind, by) }
+  const rest = try f.insertInstruction(block, at, Operation.Binary { .operation = operation }, kind, sides[..], place)
+  const zero = try f.constant(kind, 0)
+  f.setOperation(id, Operation.Compare { .predicate = isEqual ? Predicate.Eq : Predicate.Ne })
+  f.setOperand(id, 0, rest)
+  f.setOperand(id, 1, zero)
+  return .Ok(true)
+}
+
+// The place of `id` in its block.
+fn placeOf(f: &SsaFunction, id: usize) -> usize {
+  const ids = f.block(f.instructionRef(id).block).instructions.asSlice()
+  var at = 0usize
+  while (ids[at] != id) { at++ }
+  return at
+}
+
+// Takes `1 - (x == y)` for `x != y`: another comparison costs less than turning the answer of the first one. LLVM has
+// `xor (zext (icmp)), 1` in `InstCombinerImpl::visitXor`.
+fn answerOpposite(f: &mut SsaFunction, id: usize) -> Result<bool, AllocError> {
+  const sides = [2]u64{ f.operandsOf(id)[0], f.operandsOf(id)[1] }
+  const kind = f.instructionRef(id).kind
+  if (kind.isVector() || kind.bits > 64 || !f.isBits(sides[1]) || f.constantOf(sides[1]).low != 1) { return .Ok(false) }
+  const wide = f.producerOf(sides[0])
+  if (wide == NOWHERE || !Type.isVariant(&f.instructionRef(wide).operation, .Cast)) { return .Ok(false) }
+  const flag = f.operandsOf(wide)[0]
+  const test = f.producerOf(flag)
+  if (test == NOWHERE || f.kindOf(flag).bits != 1) { return .Ok(false) }
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+    if (!isIntegerPredicate(predicate) || f.kindOf(f.operandsOf(test)[0]).isVector()) { return .Ok(false) }
+    const ops = [2]u64{ f.operandsOf(test)[0], f.operandsOf(test)[1] }
+    const at = placeOf(f, id)
+    const block = f.instructionRef(id).block
+    const place = f.instructionRef(id).place
+    const turned = try f.insertInstruction(block, at, Operation.Compare { .predicate = contrary(predicate) }, f.kindOf(flag), ops[..], place)
+    const one = [1]u64{ turned }
+    return f.replaceWith(id, Operation.Cast { .operation = Cast.ZExt }, one[..])
+  }
+  return .Ok(false)
+}
+
+// Whether `a` and `b` are made from a value that both of them read.
+fn haveSameSource(f: &SsaFunction, a: u64, b: u64) -> bool {
+  const first = f.producerOf(a)
+  const second = f.producerOf(b)
+  if (first == NOWHERE || second == NOWHERE) { return false }
+  const ops = f.operandsOf(first)
+  const others = f.operandsOf(second)
+  for (var i = 0usize; i < ops.len; i++) {
+    for (var n = 0usize; n < others.len; n++) { if (ops[i] == others[n] && !f.isConstant(ops[i])) { return true } }
+  }
+  return false
+}
+
+// `x & 1` and `c` if `value` is `-(x & 1) & c` or `(x & 1) * c`, where `x & 1` is any value of one bit and nothing else reads
+// the mask.
+fn bitMasked(f: &SsaFunction, value: u64, uses: &[usize]) -> [2]u64 {
+  const factors = madeBy(f, value, Binary.Mul)
+  if (factors[0] != none() && activeBits(f, factors[0]) == 1 && f.producerOf(factors[0]) != NOWHERE) { return factors }
+  const sides = madeBy(f, value, Binary.And)
+  for (var n = 0usize; n < 2 && sides[0] != none(); n++) {
+    const mask = f.producerOf(sides[n])
+    if (mask == NOWHERE || !isReadOnce(uses, sides[n])) { continue }
+    const own = madeBy(f, sides[n], Binary.Sub)
+    const isMinus = own[0] != none() && f.isBits(own[0]) && f.constantOf(own[0]).low == 0
+    if (!isMinus && !Type.isVariant(&f.instructionRef(mask).operation, .Negate)) { continue }
+    const from = isMinus ? own[1] : f.operandsOf(mask)[0]
+    if (activeBits(f, from) == 1 && f.producerOf(from) != NOWHERE) { return { from, sides[1 - n] } }
+  }
+  return { none(), none() }
+}
+
+/// Has the steps of a checksum that are written as `(x >> 1) ^ (-(x & 1) & c)` choose between `c` and zero, as they do when they
+/// are written with a condition. Run it ahead of the last round of value numbering, which knows what such a choice
+/// leaves of a number in which bits.
+pub fn chooseSteps(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  var uses = Vec<usize>.new(f.allocator())
+  var changed = false
+  const count = f.instructionCount()
+  for (var id = 0usize; id < count; id++) {
+    if (f.instructionRef(id).removed || f.instructionRef(id).result == none()) { continue }
+    const sides = madeBy(f, f.instructionRef(id).result, Binary.Xor)
+    const kind = f.instructionRef(id).kind
+    if (sides[0] == none() || kind.isVector() || (kind.bits != 32 && kind.bits != 64)) { continue }
+    for (var n = 0usize; n < 2; n++) {
+      const by = f.producerOf(sides[n])
+      if (by == NOWHERE || !Type.isVariant(&f.instructionRef(by).operation, .Binary)) { continue }
+      const isProduct = madeBy(f, sides[n], Binary.Mul)[0] != none()
+      const parts = madeBy(f, sides[n], isProduct ? Binary.Mul : Binary.And)
+      if (parts[0] == none() || (!f.isConstant(parts[0]) && !f.isConstant(parts[1]))) { continue }
+      if (uses.isEmpty()) { uses = try f.useCounts() }
+      const found = bitMasked(f, sides[n], uses.asSlice())
+      if (found[0] == none() || !f.isBits(found[1]) || !isReadOnce(uses.asSlice(), sides[n]) || !haveSameSource(f, found[0], sides[1 - n])) { continue }
+      const at = placeOf(f, by)
+      const block = f.instructionRef(by).block
+      const place = f.instructionRef(by).place
+      const narrow = f.kindOf(found[0])
+      const ops = [2]u64{ found[0], try f.constant(narrow, 0) }
+      const flag = try f.insertInstruction(block, at, Operation.Compare { .predicate = Predicate.Ne }, Kind.integer(1), ops[..], place)
+      const choice = [3]u64{ flag, found[1], try f.constant(kind, 0) }
+      _ = try f.replaceWith(by, Operation.Select, choice[..])
+      changed = true
+      break
+    }
+  }
+  return .Ok(changed)
+}
+
+// Takes `x & 1 ? y ^ c : y` for `y ^ (-(x & 1) & c)`, and for `y ^ (x & 1 ? c : 0)`, where `y` is made from `x` too, as in a step
+// of a checksum: both are ready at once then, and the mask would take three steps more. A sum that only
+// grows waits for nothing else, so it keeps what is added to it. LLVM keeps the form that the program has.
+fn chooseTurned(f: &mut SsaFunction, id: usize, operation: Binary, uses: &[usize]) -> Result<bool, AllocError> {
+  const kind = f.instructionRef(id).kind
+  if (kind.isVector() || (kind.bits != 32 && kind.bits != 64)) { return .Ok(false) }
+  for (var side = 0usize; side < 2; side++) {
+    const term = f.operandsOf(id)[side]
+    const y = f.operandsOf(id)[1 - side]
+    const by = f.producerOf(term)
+    if (by == NOWHERE || !isReadOnce(uses, term) || f.instructionRef(by).block != f.instructionRef(id).block || f.isConstant(y)) { continue }
+    var bit = none()
+    var flag = none()
+    var added = none()
+    if (Type.isVariant(&f.instructionRef(by).operation, .Select)) {
+      const ops = f.operandsOf(by)
+      const test = f.producerOf(ops[0])
+      if (!f.isBits(ops[2]) || f.constantOf(ops[2]).low != 0 || test == NOWHERE || !Type.isVariant(&f.instructionRef(test).operation, .Compare)) { continue }
+      bit = f.operandsOf(test)[0]
+      flag = ops[0]
+      added = ops[1]
+    } else {
+      const found = bitMasked(f, term, uses)
+      bit = found[0]
+      added = found[1]
+    }
+    if (bit == none() || !haveSameSource(f, bit, y)) { continue }
+    const at = placeOf(f, id)
+    const block = f.instructionRef(id).block
+    const place = f.instructionRef(id).place
+    const narrow = f.kindOf(bit)
+    const zero = try f.constant(narrow, 0)
+    const both = [2]u64{ y, added }
+    const turned = try f.insertInstruction(block, at, Operation.Binary { .operation = operation }, kind, both[..], place)
+    if (flag == none()) {
+      const sides = [2]u64{ bit, zero }
+      flag = try f.insertInstruction(block, at + 1, Operation.Compare { .predicate = Predicate.Ne }, Kind.integer(1), sides[..], place)
+    }
+    const ops = [3]u64{ flag, turned, y }
+    return f.replaceWith(id, Operation.Select, ops[..])
+  }
+  return .Ok(false)
+}
+
+// Takes `x & (x - 1)` for `x - (x & -x)`, which is `x & ~-x` (LLVM: `InstCombinerImpl::visitSub`, `X - (X & Y)`).
+fn clearLowest(f: &mut SsaFunction, id: usize, uses: &[usize]) -> Result<bool, AllocError> {
+  const x = f.operandsOf(id)[0]
+  const lowest = f.operandsOf(id)[1]
+  const kind = f.instructionRef(id).kind
+  const sides = madeBy(f, lowest, Binary.And)
+  if (sides[0] == none() || kind.isVector() || kind.bits > 64 || !isReadOnce(uses, lowest)) { return .Ok(false) }
+  const other = sides[0] == x ? sides[1] : sides[0]
+  const by = f.producerOf(other)
+  if ((sides[0] != x && sides[1] != x) || by == NOWHERE || !isReadOnce(uses, other)) { return .Ok(false) }
+  const own = madeBy(f, other, Binary.Sub)
+  const isMinus = Type.isVariant(&f.instructionRef(by).operation, .Negate) ? f.operandsOf(by)[0] == x
+    : own[1] == x && f.isBits(own[0]) && f.constantOf(own[0]).low == 0
+  if (!isMinus) { return .Ok(false) }
+  const ops = [2]u64{ x, try f.constant(kind, -1) }
+  const at = placeOf(f, id)
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  const less = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.Add }, kind, ops[..], place)
+  const both = [2]u64{ x, less }
+  return f.replaceWith(id, Operation.Binary { .operation = Binary.And }, both[..])
+}
+
 // Whether `value` is `other` with the opposite sign.
 fn isNegated(f: &SsaFunction, value: u64, other: u64) -> bool {
   const own = madeBy(f, value, Binary.Sub)
@@ -354,32 +570,6 @@ fn compareMasked(f: &mut SsaFunction, id: usize, predicate: Predicate, uses: &[u
   return .Ok(true)
 }
 
-// Asks for the bits above where a number is compared with a power of two that no instruction can hold: `x >> 32 == 0` for
-// `x < 1 << 32`. LLVM does this in `EmitCmp` and `combineSetCC` of `X86ISelLowering.cpp`.
-fn compareHigh(f: &mut SsaFunction, id: usize, predicate: Predicate) -> Result<bool, AllocError> {
-  const number = f.operandsOf(id)[0]
-  const limit = f.operandsOf(id)[1]
-  const kind = f.kindOf(number)
-  if (!kind.isInteger() || kind.isVector() || kind.bits != 64 || !f.isBits(limit) || f.isBits(number)) { return .Ok(false) }
-  const isOpen = predicate == Predicate.Ult || predicate == Predicate.Uge
-  if (!isOpen && predicate != Predicate.Ule && predicate != Predicate.Ugt) { return .Ok(false) }
-  const end = isOpen ? f.constantOf(limit).low : f.constantOf(limit).low + 1
-  if ((end >> 32) == 0 || (end & (end - 1)) != 0) { return .Ok(false) }
-  const block = f.instructionRef(id).block
-  const place = f.instructionRef(id).place
-  var at = 0usize
-  while (f.block(block).instructions.asSlice()[at] != id) { at++ }
-  const by = try f.constant(kind, @cast<u64>(@ctz(end)))
-  const parts: [2]u64 = { number, by }
-  const above = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.LShr }, kind, parts[..], place)
-  const zero = try f.constant(kind, 0)
-  f.setOperand(id, 0, above)
-  f.setOperand(id, 1, zero)
-  const isBelow = predicate == Predicate.Ult || predicate == Predicate.Ule
-  f.setOperation(id, Operation.Compare { .predicate = isBelow ? Predicate.Eq : Predicate.Ne })
-  return .Ok(true)
-}
-
 // Compares a number itself and not its sum with a constant, where the numbers that pass end at the largest or the least
 // there is, as `c - 1 < 127` without a sign says no more of a byte than `c > 0` with one. That needs no sum and can read
 // the number from memory. LLVM's `InstCombineCompares.cpp: foldICmpAddConstant` does this with a `ConstantRange`.
@@ -440,12 +630,6 @@ fn compareOpenEnded(f: &mut SsaFunction, id: usize, uses: &[usize]) -> Result<bo
   return .Ok(true)
 }
 
-fn isLoad(f: &SsaFunction, value: u64) -> bool {
-  const id = f.producerOf(value)
-  if (id == NOWHERE) { return false }
-  if let Operation.Load { .. } = f.instructionRef(id).operation { return true }
-  return false
-}
 
 // Has the choice `id` ask for less, or for at least, instead of more or at most, where that is without a
 // sign. A `cmov` that reads the zero flag besides the carry flag takes twice as long. LLVM turns a
@@ -552,52 +736,164 @@ fn chooseByOpposite(f: &mut SsaFunction, id: usize, uses: &[usize]) -> Result<bo
   return .Ok(true)
 }
 
-// The number that comparison `test` asks whether it is zero, or whether it is not with `isOther`, or `none()`.
-fn askedForZero(f: &SsaFunction, test: u64, isOther: &mut bool) -> u64 {
+// Takes the absolute value of a number of 32 bits that is extended to 64 in the lower half. That of the least number fits
+// as well, without a sign. LLVM: `abs (sext X) --> zext (abs X)` in InstCombineCalls.cpp.
+fn absoluteInHalf(f: &mut SsaFunction, id: usize) -> Result<bool, AllocError> {
+  const kind = f.instructionRef(id).kind
+  if (kind.isVector() || !kind.isInteger() || kind.bits != 64) { return .Ok(false) }
+  const number = insideAbsolute(f, f.instructionRef(id).result)
+  const by = number == none() ? NOWHERE : f.producerOf(number)
+  if (by == NOWHERE) { return .Ok(false) }
+  if let Operation.Cast { operation } = f.instructionRef(by).operation { if (operation != Cast.SExt) { return .Ok(false) } } else { return .Ok(false) }
+  const half = f.operandsOf(by)[0]
+  const narrow = f.kindOf(half)
+  if (narrow.isVector() || narrow.bits != 32) { return .Ok(false) }
+  const at = placeOf(f, id)
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  const zero = try f.constant(narrow, 0)
+  const whole = [2]u64{ zero, half }
+  const opposite = try f.insertInstruction(block, at, Operation.Binary { .operation = Binary.Sub }, narrow, whole[..], place)
+  const asked = [2]u64{ opposite, zero }
+  const isBelow = try f.insertInstruction(block, at + 1, Operation.Compare { .predicate = Predicate.Slt }, Kind.flag(), asked[..], place)
+  const arms = [3]u64{ isBelow, half, opposite }
+  const size = try f.insertInstruction(block, at + 2, Operation.Select, narrow, arms[..], place)
+  const one = [1]u64{ size }
+  return f.replaceWith(id, Operation.Cast { .operation = Cast.ZExt }, one[..])
+}
+
+// Compares what loads that are also extended by their sign extend, where only comparisons with constants read the short number
+// beside: the load extends it itself then, and there is one number instead of two. Both orders of numbers
+// stay as they are. `wide` are the extensions.
+fn compareExtended(f: &mut SsaFunction, wide: &[usize]) -> Result<bool, AllocError> {
+  // Comparisons have changed since they were counted.
+  const uses = try f.liveUseCounts()
+  // By value: how often comparisons with constants read it, and how often it is extended.
+  var tested = Vec<u32>.new(f.allocator())
+  var longer = Vec<u32>.new(f.allocator())
+  const count = f.instructionCount()
+  const values = f.valueCount()
+  try tested.pushRepeated(0u32, values)
+  try longer.pushRepeated(0u32, values)
+  for (var i = 0usize; i < wide.len; i++) { longer.asMutSlice()[@cast<usize>(f.operandsOf(wide[i])[0])]++ }
+  for (var id = 0usize; id < count; id++) {
+    if (f.instructionRef(id).removed || !Type.isVariant(&f.instructionRef(id).operation, .Compare) || !f.isBits(f.operandsOf(id)[1])) { continue }
+    tested.asMutSlice()[@cast<usize>(f.operandsOf(id)[0])]++
+  }
+  var changed = false
+  for (var i = 0usize; i < wide.len; i++) {
+    const value = f.operandsOf(wide[i])[0]
+    const at = @cast<usize>(value)
+    if (tested.asSlice()[at] == 0 || longer.asSlice()[at] != 1 || uses.asSlice()[at] != @cast<usize>(tested.asSlice()[at]) + 1) { continue }
+    const load = f.producerOf(value)
+    const extension = f.instructionRef(wide[i]).result
+    const kind = f.kindOf(extension)
+    const from = f.kindOf(value).bits
+    const home = f.instructionRef(load).block
+    const next = placeOf(f, load) + 1
+    _ = try f.moveInstruction(wide[i], home, next)
+    for (var id = 0usize; id < count; id++) {
+      if (f.instructionRef(id).removed || !Type.isVariant(&f.instructionRef(id).operation, .Compare) || f.operandsOf(id)[0] != value) { continue }
+      const right = f.operandsOf(id)[1]
+      const low = f.constantOf(right).low
+      const isMinus = ((low >> @cast<u64>(from - 1)) & 1) != 0
+      const bound = try f.constant(kind, @cast<i64>(isMinus ? low | (~0u64 << @cast<u64>(from)) : low))
+      f.setOperand(id, 0, extension)
+      f.setOperand(id, 1, bound)
+    }
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+// Two numbers of which the first is less than the second, without a sign, where a comparison holds, or with `isOther` where
+// it does not. `low` is `none()` if there are none.
+struct Carry { low: u64, high: u64, isOther: bool }
+
+// What the carry flag says of comparison `test`. LLVM: `X86ISelLowering.cpp: combineAddOrSubToADCOrSBB`.
+fn carryOf(f: &mut SsaFunction, test: u64) -> Result<Carry, AllocError> {
+  const nothing = Carry { .low = none(), .high = none(), .isOther = false }
   const id = f.producerOf(test)
-  if (id == NOWHERE) { return none() }
+  if (id == NOWHERE) { return .Ok(nothing) }
   if let Operation.Compare { predicate } = f.instructionRef(id).operation {
     const number = f.operandsOf(id)[0]
     const bound = f.operandsOf(id)[1]
     const kind = f.kindOf(number)
-    if ((predicate != Predicate.Eq && predicate != Predicate.Ne) || !kind.isInteger() || kind.isVector() || (kind.bits != 32 && kind.bits != 64)
-      || f.isConstant(number) || !f.isBits(bound) || f.constantOf(bound).low != 0) { return none() }
-    *isOther = predicate == Predicate.Ne
-    return number
+    if (!kind.isInteger() || kind.isVector() || (kind.bits != 8 && kind.bits != 16 && kind.bits != 32 && kind.bits != 64)
+      || f.isConstant(number) || (f.isConstant(bound) && !f.isBits(bound))) { return .Ok(nothing) }
+    const isConstant = f.isBits(bound)
+    const limit = isConstant ? masked(f.constantOf(bound).low, kind.bits) : 0u64
+    if (predicate == Predicate.Eq || predicate == Predicate.Ne) {
+      if (!isConstant || limit != 0) { return .Ok(nothing) }
+      return .Ok(Carry { .low = number, .high = try f.constant(kind, 1), .isOther = predicate == Predicate.Ne })
+    }
+    if (predicate == Predicate.Ult || predicate == Predicate.Uge) { return .Ok(Carry { .low = number, .high = bound, .isOther = predicate == Predicate.Uge }) }
+    if (predicate != Predicate.Ugt && predicate != Predicate.Ule) { return .Ok(nothing) }
+    if (!isConstant) { return .Ok(Carry { .low = bound, .high = number, .isOther = predicate == Predicate.Ule }) }
+    if (limit == masked(~0u64, kind.bits)) { return .Ok(nothing) }
+    return .Ok(Carry { .low = number, .high = try f.constant(kind, limit + 1), .isOther = predicate == Predicate.Ugt })
   }
-  return none()
+  return .Ok(nothing)
 }
 
-// One where `number` is zero, as `number < 1` put right before instruction `id`, which then adds the carry flag.
-fn oneForZero(f: &mut SsaFunction, id: usize, number: u64, kind: Kind) -> Result<u64, AllocError> {
+// One where the carry flag of `carry` is set, by a comparison put right before instruction `id`, which then adds the flag.
+fn oneByCarry(f: &mut SsaFunction, id: usize, carry: &Carry, kind: Kind) -> Result<u64, AllocError> {
   const block = f.instructionRef(id).block
   const place = f.instructionRef(id).place
-  const one = try f.constant(f.kindOf(number), 1)
   var at = 0usize
   while (f.block(block).instructions.asSlice()[at] != id) { at++ }
-  const sides: [2]u64 = { number, one }
+  const sides: [2]u64 = { carry.low, carry.high }
   const below: [1]u64 = { try f.insertInstruction(block, at, Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), sides[..], place) }
   return f.insertInstruction(block, at + 1, Operation.Cast { .operation = Cast.ZExt }, kind, below[..], place)
 }
 
-// Adds to a number, or takes from it, whether another one is zero without that in a register of its own: `cmp $1` leaves it
-// in the carry flag for `adc` and `sbb`. Whether it is not zero is one less that.
+// Whether the comparison, its extension `by` and the sum `id` already stand one behind the other.
+fn isInRow(f: &SsaFunction, id: usize, by: usize, test: usize) -> bool {
+  const listed = f.block(f.instructionRef(id).block).instructions.asSlice()
+  var at = 0usize
+  while (listed[at] != id) { at++ }
+  return at >= 2 && listed[at - 1] == by && listed[at - 2] == test
+}
+
+// Whether operand `side` of sum `id` is the answer of a comparison right before it that the carry flag tells.
+fn isJustAsked(f: &mut SsaFunction, id: usize, side: usize) -> Result<bool, AllocError> {
+  const by = f.producerOf(f.operandsOf(id)[side])
+  if (by == NOWHERE) { return .Ok(false) }
+  if let Operation.Cast { operation } = f.instructionRef(by).operation { if (operation != Cast.ZExt) { return .Ok(false) } } else { return .Ok(false) }
+  const test = f.operandsOf(by)[0]
+  const carry = try carryOf(f, test)
+  return .Ok(carry.low != none() && !carry.isOther && isInRow(f, id, by, f.producerOf(test)))
+}
+
+// Adds to a number, or takes from it, the answer of a comparison without that in a register of its own, where `cmp` leaves
+// it in the carry flag for `adc` and `sbb`: whether a number is less than another one without a sign, or is zero, for which
+// `cmp $1` asks. The opposite of such an answer is one less that.
 fn addByCarry(f: &mut SsaFunction, id: usize, operation: Binary, uses: &[usize]) -> Result<bool, AllocError> {
   const kind = f.instructionRef(id).kind
   if (kind.isVector() || (kind.bits != 32 && kind.bits != 64)) { return .Ok(false) }
   for (var side = operation == Binary.Add ? 0usize : 1usize; side < 2; side++) {
-    const added = f.operandsOf(id)[side]
+    var added = f.operandsOf(id)[side]
     const other = f.operandsOf(id)[1 - side]
+    if (f.producerOf(added) == NOWHERE || added == other || !isReadOnce(uses, added)) { continue }
+    var isTaken = operation == Binary.Sub
+    if (Type.isVariant(&f.instructionRef(f.producerOf(added)).operation, .Negate)) {
+      added = f.operandsOf(f.producerOf(added))[0]
+      isTaken = !isTaken
+      if (f.producerOf(added) == NOWHERE || added == other || !isReadOnce(uses, added)) { continue }
+    }
     const by = f.producerOf(added)
-    if (by == NOWHERE || added == other || !isReadOnce(uses, added)) { continue }
     if let Operation.Cast { operation: cast } = f.instructionRef(by).operation { if (cast != Cast.ZExt) { continue } } else { continue }
     const test = f.operandsOf(by)[0]
-    var isOther = false
-    const number = isReadOnce(uses, test) ? askedForZero(f, test, &mut isOther) : none()
-    if (number == none() || (f.isConstant(other) && !f.isBits(other))) { continue }
+    if (!isReadOnce(uses, test) || (f.isConstant(other) && !f.isBits(other))) { continue }
+    const carry = try carryOf(f, test)
+    // In `(x < k) + (y < w)` the second flag is the one to add: it may be left from the sum that `y` is.
+    if (carry.low == none() || (operation == Binary.Add && try isJustAsked(f, id, 1 - side))) { continue }
+    if (try isJustAsked(f, id, side)) {
+      const asked = f.operandsOf(f.producerOf(test))
+      if (asked[0] == carry.low && asked[1] == carry.high) { return .Ok(false) }
+    }
     var from = other
-    var isTaken = operation == Binary.Sub
-    if (isOther) {
+    if (carry.isOther) {
       const step = isTaken ? masked(~0u64, kind.bits) : 1u64
       if (f.isBits(other)) { from = try f.constant(kind, masked(f.constantOf(other).low + step, kind.bits)) }
       else {
@@ -610,7 +906,7 @@ fn addByCarry(f: &mut SsaFunction, id: usize, operation: Binary, uses: &[usize])
       }
       isTaken = !isTaken
     }
-    const one = try oneForZero(f, id, number, kind)
+    const one = try oneByCarry(f, id, &carry, kind)
     f.setOperation(id, Operation.Binary { .operation = isTaken ? Binary.Sub : Binary.Add })
     f.setOperand(id, 0, from)
     f.setOperand(id, 1, one)
@@ -619,19 +915,19 @@ fn addByCarry(f: &mut SsaFunction, id: usize, operation: Binary, uses: &[usize])
   return .Ok(false)
 }
 
-// Every bit where a number is zero, or where it is not, by taking the carry flag from zero or adding it to them all.
+// Every bit where a comparison holds that the carry flag answers, by taking the flag from zero or adding it to them all.
 fn spreadByCarry(f: &mut SsaFunction, id: usize, uses: &[usize]) -> Result<bool, AllocError> {
   const kind = f.instructionRef(id).kind
   const by = f.producerOf(f.operandsOf(id)[0])
   if (kind.isVector() || (kind.bits != 32 && kind.bits != 64) || by == NOWHERE || !isReadOnce(uses, f.operandsOf(id)[0])) { return .Ok(false) }
   if let Operation.Cast { operation } = f.instructionRef(by).operation { if (operation != Cast.ZExt) { return .Ok(false) } } else { return .Ok(false) }
   const test = f.operandsOf(by)[0]
-  var isOther = false
-  const number = isReadOnce(uses, test) ? askedForZero(f, test, &mut isOther) : none()
-  if (number == none()) { return .Ok(false) }
-  const from = try f.constant(kind, isOther ? masked(~0u64, kind.bits) : 0u64)
-  const sides: [2]u64 = { from, try oneForZero(f, id, number, kind) }
-  _ = try f.replaceWith(id, Operation.Binary { .operation = isOther ? Binary.Add : Binary.Sub }, sides[..])
+  if (!isReadOnce(uses, test)) { return .Ok(false) }
+  const carry = try carryOf(f, test)
+  if (carry.low == none()) { return .Ok(false) }
+  const from = try f.constant(kind, carry.isOther ? masked(~0u64, kind.bits) : 0u64)
+  const sides: [2]u64 = { from, try oneByCarry(f, id, &carry, kind) }
+  _ = try f.replaceWith(id, Operation.Binary { .operation = carry.isOther ? Binary.Add : Binary.Sub }, sides[..])
   return .Ok(true)
 }
 
@@ -639,13 +935,14 @@ fn spreadByCarry(f: &mut SsaFunction, id: usize, uses: &[usize]) -> Result<bool,
 fn chooseByOne(f: &mut SsaFunction, id: usize, uses: &[usize]) -> Result<bool, AllocError> {
   const test = f.operandsOf(id)[0]
   const kind = f.instructionRef(id).kind
-  var isOther = false
-  const number = isReadOnce(uses, test) ? askedForZero(f, test, &mut isOther) : none()
-  if (number == none() || !f.kindOf(number).equals(kind)) { return .Ok(false) }
-  const same = f.operandsOf(id)[isOther ? 1 : 2]
-  const one = f.operandsOf(id)[isOther ? 2 : 1]
-  if (same != number || !f.isBits(one) || f.constantOf(one).low != 1) { return .Ok(false) }
-  const sides: [2]u64 = { number, try oneForZero(f, id, number, kind) }
+  if (!isReadOnce(uses, test)) { return .Ok(false) }
+  const carry = try carryOf(f, test)
+  if (carry.low == none() || !f.kindOf(carry.low).equals(kind) || !f.isBits(carry.high) || f.constantOf(carry.high).low != 1
+    || (kind.bits != 32 && kind.bits != 64)) { return .Ok(false) }
+  const same = f.operandsOf(id)[carry.isOther ? 1 : 2]
+  const one = f.operandsOf(id)[carry.isOther ? 2 : 1]
+  if (same != carry.low || !f.isBits(one) || f.constantOf(one).low != 1) { return .Ok(false) }
+  const sides: [2]u64 = { same, try oneByCarry(f, id, &carry, kind) }
   _ = try f.replaceWith(id, Operation.Binary { .operation = Binary.Add }, sides[..])
   return .Ok(true)
 }
@@ -790,6 +1087,8 @@ pub fn choose(f: &mut SsaFunction) -> Result<bool, AllocError> {
   var masks = Vec<usize>.new(f.allocator())
   var indexes = Vec<usize>.new(f.allocator())
   var choices = Vec<usize>.new(f.allocator())
+  var opposites = Vec<usize>.new(f.allocator())
+  var extensions = Vec<usize>.new(f.allocator())
   const count = f.instructionCount()
   for (var id = 0usize; id < count; id++) {
     const inst = f.instructionRef(id)
@@ -803,11 +1102,11 @@ pub fn choose(f: &mut SsaFunction) -> Result<bool, AllocError> {
       continue
     }
     if let Operation.Compare { predicate } = inst.operation {
-      if (try compareMasked(f, id, predicate, uses.asSlice()) || try compareHigh(f, id, predicate)) {
+      if (try compareMasked(f, id, predicate, uses.asSlice())) {
         changed = true
         continue
       }
-      if (try compareNarrow(f, id, predicate) || try compareDistance(f, id, predicate, uses.asSlice())) { changed = true }
+      if (try compareNarrow(f, id, predicate, uses.asSlice()) || try compareByShift(f, id, predicate, uses.asSlice()) || try compareDistance(f, id, predicate, uses.asSlice())) { changed = true }
       if (f.isBits(f.operandsOf(id)[1])) { try compared.push(id) }
       continue
     }
@@ -820,10 +1119,15 @@ pub fn choose(f: &mut SsaFunction) -> Result<bool, AllocError> {
       continue
     }
     if let Operation.Negate = inst.operation {
-      if (try spreadByCarry(f, id, uses.asSlice())) { changed = true }
+      try opposites.push(id)
       continue
     }
     if let Operation.Cast { operation } = inst.operation {
+      if (operation == Cast.SExt) {
+        const from = f.operandsOf(id)[0]
+        if (!inst.kind.isVector() && inst.kind.bits <= 64 && isLoad(f, from)
+          && f.kindOf(from).bits >= 8) { try extensions.push(id) }
+      }
       if (operation == Cast.Trunc && (try turnNarrow(f, id, uses.asSlice()) || try computeNarrow(f, id, uses.asSlice(), stored.asSlice()))) { changed = true }
       continue
     }
@@ -833,12 +1137,17 @@ pub fn choose(f: &mut SsaFunction) -> Result<bool, AllocError> {
         changed = true
         continue
       }
+      if ((operation == Binary.Xor && try answerOpposite(f, id))
+        || ((operation == Binary.Xor || operation == Binary.Or || operation == Binary.Add) && try chooseTurned(f, id, operation, uses.asSlice()))) {
+        changed = true
+        continue
+      }
       if (operation == Binary.Add) {
         if (try scaleInSum(f, id, uses.asSlice()) || try addByCarry(f, id, operation, uses.asSlice())) { changed = true }
         continue
       }
       if (operation == Binary.Sub) {
-        if (try lengthByPlace(f, id, uses.asSlice()) || try addByCarry(f, id, operation, uses.asSlice())) { changed = true }
+        if (try clearLowest(f, id, uses.asSlice()) || try lengthByPlace(f, id, uses.asSlice()) || try addByCarry(f, id, operation, uses.asSlice())) { changed = true }
         continue
       }
       if (operation == Binary.And && kind.bits == 64 && !kind.isVector()) { try masks.push(id) }
@@ -851,14 +1160,20 @@ pub fn choose(f: &mut SsaFunction) -> Result<bool, AllocError> {
     }
   }
   if (!indexes.isEmpty() && try scaleInAddresses(f, indexes.asSlice(), uses.asSlice())) { changed = true }
+  if (!extensions.isEmpty() && !compared.isEmpty() && try compareExtended(f, extensions.asSlice())) { changed = true }
   // The sums that are compared have their own width now.
   for (var i = 0usize; i < compared.len(); i++) {
     if (try compareOpenEnded(f, compared.asSlice()[i], uses.asSlice())) { changed = true }
   }
+  // A sum that takes an answer has looked behind the opposite of it.
+  for (var i = 0usize; i < opposites.len(); i++) {
+    const id = opposites.asSlice()[i]
+    if (!f.instructionRef(id).removed && try spreadByCarry(f, id, uses.asSlice())) { changed = true }
+  }
   // A comparison with an absolute value has looked at the choice in it.
   for (var i = 0usize; i < choices.len(); i++) {
     const id = choices.asSlice()[i]
-    if (try chooseByOne(f, id, uses.asSlice()) || try chooseByOpposite(f, id, uses.asSlice()) || try chooseByCarry(f, id, uses.asSlice())) { changed = true }
+    if (try absoluteInHalf(f, id) || try chooseByOne(f, id, uses.asSlice()) || try chooseByOpposite(f, id, uses.asSlice()) || try chooseByCarry(f, id, uses.asSlice())) { changed = true }
   }
   var isReplaced = false
   for (var i = 0usize; i < masks.len(); i++) { if (try maskInHalf(f, masks.asSlice()[i], uses.asSlice())) { isReplaced = true } }
@@ -1492,16 +1807,18 @@ test "backend.ssa_x86_forms adds whether a number is zero by the carry" {
   const a = testAlloc()
   const word = Kind.integer(32)
   // 0: `y + (x == 0)`. 1: `y - (x == 0)`. 2: `y + (x != 0)`. 3: `-(x == 0)`. 4: `-(x != 0)`. 5: `x == 0 ? 1 : x`.
-  // 6: the answer is read twice. 7: of a byte.
-  for (var variant = 0usize; variant < 8; variant++) {
+  // 6: the answer is read twice. 7: of a byte. 8: `y + (x > 6)` of a byte. 9: `y - (x >= y)`. 10: `y + (x > 255)` of a byte.
+  for (var variant = 0usize; variant < 11; variant++) {
     var f = expectOk(SsaFunction.make(a, "counted", 64))
     f.setResult(word)
-    const x = expectOk(f.argument(variant == 7 ? Kind.integer(8) : word))
+    const x = expectOk(f.argument(variant == 7 || variant == 8 || variant == 10 ? Kind.integer(8) : word))
     const y = expectOk(f.argument(word))
     _ = expectOk(f.newBlock())
     f.startBlock(0)
     const zero = expectOk(f.constant(f.kindOf(x), 0))
-    const isZero = expectOk(f.compare(variant == 2 || variant == 4 ? Predicate.Ne : Predicate.Eq, x, zero))
+    const asked = variant == 2 || variant == 4 ? Predicate.Ne : variant == 8 || variant == 10 ? Predicate.Ugt : variant == 9 ? Predicate.Uge : Predicate.Eq
+    const bound = variant == 9 ? y : variant == 8 || variant == 10 ? expectOk(f.constant(f.kindOf(x), variant == 8 ? 6 : 255)) : zero
+    const isZero = expectOk(f.compare(asked, x, bound))
     var result = none()
     if (variant == 5) {
       const one = expectOk(f.integer(32, 1))
@@ -1510,43 +1827,164 @@ test "backend.ssa_x86_forms adds whether a number is zero by the carry" {
     else {
       const counted = expectOk(f.cast(Cast.ZExt, isZero, word))
       if (variant == 3 || variant == 4) { result = expectOk(f.negate(counted)) }
-      else { result = expectOk(f.binary(variant == 1 ? Binary.Sub : Binary.Add, y, counted)) }
+      else { result = expectOk(f.binary(variant == 1 || variant == 9 ? Binary.Sub : Binary.Add, y, counted)) }
       if (variant == 6) { result = expectOk(f.binary(Binary.Mul, result, counted)) }
     }
     _ = expectOk(f.ret(result))
     _ = expectOk(f.finish())
-    expectTrue(expectOk(choose(&mut f)) == (variant < 6))
+    const isCarried = variant != 6 && variant != 10
+    expectTrue(expectOk(choose(&mut f)) == isCarried)
     expectNone(expectOk(verify.check(a, &f)))
-    if (variant >= 6) { continue }
+    if (!isCarried) { continue }
     const last = f.instructionRef(f.producerOf(result)).operation
-    if let Operation.Binary { operation } = last { expectTrue((operation == Binary.Sub) == (variant >= 1 && variant <= 3)) } else { expectTrue(false) }
+    if let Operation.Binary { operation } = last { expectTrue((operation == Binary.Sub) == (variant >= 1 && variant <= 3 || variant == 8)) } else { expectTrue(false) }
     const flag = f.operandsOf(f.producerOf(f.operandsOf(f.producerOf(result))[1]))[0]
     if let Operation.Compare { predicate } = f.instructionRef(f.producerOf(flag)).operation { expectTrue(predicate == Predicate.Ult) } else { expectTrue(false) }
+    const high = f.operandsOf(f.producerOf(flag))[1]
+    expectTrue(variant == 9 ? high == y : f.constantOf(high).low == (variant == 8 ? 7 : 1))
   }
 }
 
-test "ssa_x86_forms asks for the bits above a power of two that has no immediate form" {
+test "backend.ssa_x86_forms asks by a shift for a large power of two" {
   const a = testAlloc()
-  const word = Kind.integer(64)
-  const limits: [4]u64 = { 0x100000000, 0xffffffff, 0x80000000, 0x100000001 }
-  for (var variant = 0usize; variant < 4; variant++) {
-    var f = expectOk(SsaFunction.make(a, "high", 64))
+  // 0: `x < 1 << 40`. 1: `x > (1 << 40) - 1`. 2: `x < 1 << 20`. 3: `x << 40 == 0`. 4: `x << 4 != 0` of 64 bits.
+  for (var variant = 0usize; variant < 5; variant++) {
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(a, "large", 64))
     f.setResult(Kind.flag())
     const x = expectOk(f.argument(word))
     _ = expectOk(f.newBlock())
     f.startBlock(0)
-    const limit = expectOk(f.constant(word, limits[variant]))
-    const isBelow = expectOk(f.compare(variant == 1 ? Predicate.Ugt : Predicate.Ult, x, limit))
-    _ = expectOk(f.ret(isBelow))
+    const amount = expectOk(f.integer(64, variant == 3 ? 40 : 4))
+    const number = variant < 3 ? x : expectOk(f.binary(Binary.Shl, x, amount))
+    const limit = expectOk(f.integer(64, variant == 0 ? 1i64 << 40 : variant == 1 ? (1i64 << 40) - 1 : variant == 2 ? 1i64 << 20 : 0))
+    const asked = variant == 1 ? Predicate.Ugt : variant == 3 ? Predicate.Eq : variant == 4 ? Predicate.Ne : Predicate.Ult
+    const is = expectOk(f.compare(asked, number, limit))
+    _ = expectOk(f.ret(is))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(choose(&mut f)) == (variant != 2 && variant != 4))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (variant == 2 || variant == 4) { continue }
+    const id = f.producerOf(is)
+    const rest = f.operandsOf(f.producerOf(f.operandsOf(id)[0]))
+    expectTrue(rest[0] == x && f.constantOf(rest[1]).low == (variant == 3 ? 0xffffffu64 : 40u64))
+    if let Operation.Compare { predicate } = f.instructionRef(id).operation { expectTrue((predicate == Predicate.Ne) == (variant == 1)) } else { expectTrue(false) }
+  }
+}
+
+test "backend.ssa_x86_forms asks for the opposite, and clears the lowest bit" {
+  const word = Kind.integer(32)
+  for (var variant = 0usize; variant < 2; variant++) {
+    var f = expectOk(SsaFunction.new(testAlloc(), "entry", 64))
+    f.setResult(word)
+    const x = expectOk(f.argument(word))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const zero = expectOk(f.constant(word, 0))
+    const one = expectOk(f.constant(word, 1))
+    const minus = expectOk(f.binary(Binary.Sub, zero, x))
+    const lowest = expectOk(f.binary(Binary.And, minus, x))
+    const isNone = expectOk(f.compare(Predicate.Eq, x, zero))
+    const wide = expectOk(f.cast(Cast.ZExt, isNone, word))
+    const result = variant == 0 ? expectOk(f.binary(Binary.Sub, x, lowest)) : expectOk(f.binary(Binary.Xor, wide, one))
+    _ = expectOk(f.ret(result))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(choose(&mut f)))
+    const ops = f.operandsOf(f.producerOf(result))
+    if (variant == 0) { expectTrue(ops[0] == x && f.operandsOf(f.producerOf(ops[1]))[0] == x) }
+    else if let Operation.Compare { predicate } = f.instructionRef(f.producerOf(ops[0])).operation { expectTrue(predicate == Predicate.Ne) }
+    else { expectTrue(false) }
+  }
+}
+
+test "backend.ssa_x86_forms chooses between a number and the number turned" {
+  const word = Kind.integer(32)
+  // 0: `(x >> 1) ^ (-(x & 1) & c)`. 1: `(x >> 1) ^ (x & 1 ? c : 0)`. 2: `s + (-(x & 1) & c)`.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.new(testAlloc(), "entry", 64))
+    f.setResult(word)
+    const x = expectOk(f.argument(word))
+    const other = expectOk(f.argument(word))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const zero = expectOk(f.constant(word, 0))
+    const one = expectOk(f.constant(word, 1))
+    const c = expectOk(f.constant(word, 0x6db88320))
+    const half = expectOk(f.binary(Binary.LShr, x, one))
+    const bit = expectOk(f.binary(Binary.And, x, one))
+    const isOdd = expectOk(f.compare(Predicate.Ne, bit, zero))
+    const mask = expectOk(f.binary(Binary.Sub, zero, bit))
+    const term = variant == 1 ? expectOk(f.select(isOdd, c, zero)) : expectOk(f.binary(Binary.And, mask, c))
+    const result = variant == 2 ? expectOk(f.binary(Binary.Add, other, term)) : expectOk(f.binary(Binary.Xor, half, term))
+    _ = expectOk(f.ret(result))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(chooseSteps(&mut f)) == (variant == 0))
+    expectTrue(!expectOk(chooseSteps(&mut f)))
+    _ = expectOk(choose(&mut f))
+    expectNone(expectOk(verify.check(testAlloc(), &f)))
+    const isChoice = Type.isVariant(&f.instructionRef(f.producerOf(result)).operation, .Select)
+    expectTrue(isChoice == (variant != 2))
+    if (isChoice) { expectTrue(f.operandsOf(f.producerOf(result))[2] == half) }
+  }
+}
+
+test "backend.ssa_x86_forms takes an absolute value in the lower half, and compares what a load extends" {
+  const wide = Kind.integer(64)
+  for (var variant = 0usize; variant < 3; variant++) {
+    const narrow = Kind.integer(variant == 0 ? 32 : 16)
+    var f = expectOk(SsaFunction.new(testAlloc(), "entry", 64))
+    f.setResult(wide)
+    const a = expectOk(f.argument(variant == 0 ? narrow : Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const zero = expectOk(f.constant(wide, 0))
+    const x = variant == 0 ? a : expectOk(f.load(narrow, a, 0, 2))
+    const extended = expectOk(f.cast(Cast.SExt, x, wide))
+    const bound = expectOk(f.constant(narrow, -5))
+    const isBelow = variant == 0 ? expectOk(f.compare(Predicate.Slt, extended, zero)) : expectOk(f.compare(Predicate.Slt, x, bound))
+    const turned = expectOk(f.binary(Binary.Sub, zero, extended))
+    const result = expectOk(f.select(isBelow, turned, extended))
+    // Something else that needs the short number as it is.
+    if (variant == 2) { _ = expectOk(f.store(x, a, 2, 2)) }
+    _ = expectOk(f.ret(result))
     _ = expectOk(f.finish())
     _ = expectOk(choose(&mut f))
-    expectTrue((f.block(0).instructions.len() == 2) == (variant < 2))
-    const test = f.producerOf(isBelow)
-    if (variant < 2) {
-      expectTrue(f.operandsOf(test)[0] != x)
-      if let Operation.Compare { predicate } = f.instructionRef(test).operation {
-        expectTrue(predicate == (variant == 0 ? Predicate.Eq : Predicate.Ne))
-      }
+    expectNone(expectOk(verify.check(testAlloc(), &f)))
+    const made = f.producerOf(result)
+    if (variant == 0) {
+      expectTrue(Type.isVariant(&f.instructionRef(made).operation, .Cast))
+      expectTrue(f.kindOf(f.operandsOf(made)[0]).bits == 32)
+      continue
     }
+    const ops = f.operandsOf(f.producerOf(f.operandsOf(made)[0]))
+    expectTrue(variant == 1 ? ops[0] == extended && f.constantOf(ops[1]).low == ~4u64 : ops[0] == x)
+  }
+}
+
+test "backend.ssa_x86_forms adds the carry of the comparison that stands last" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  // `k = x < a; k += y < b`, where the second is also written as `b > y`.
+  for (var variant = 0usize; variant < 2; variant++) {
+    var f = expectOk(SsaFunction.make(a, "carries", 64))
+    f.setResult(word)
+    const x = expectOk(f.argument(word))
+    const y = expectOk(f.argument(word))
+    const b = expectOk(f.argument(word))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const first = expectOk(f.compare(Predicate.Ult, x, b))
+    const one = expectOk(f.cast(Cast.ZExt, first, word))
+    const sum = expectOk(f.binary(Binary.Add, y, b))
+    const second = variant == 0 ? expectOk(f.compare(Predicate.Ult, sum, b)) : expectOk(f.compare(Predicate.Ugt, b, sum))
+    const other = expectOk(f.cast(Cast.ZExt, second, word))
+    const both = expectOk(f.binary(Binary.Add, one, other))
+    _ = expectOk(f.ret(both))
+    _ = expectOk(f.finish())
+    _ = expectOk(choose(&mut f))
+    const sides = f.operandsOf(f.producerOf(both))
+    expectTrue(sides[0] == one)
+    const test = f.producerOf(f.operandsOf(f.producerOf(sides[1]))[0])
+    expectTrue(f.operandsOf(test)[0] == sum && f.operandsOf(test)[1] == b)
   }
 }
