@@ -1,0 +1,374 @@
+//! Divides a counter that is never negative as a number without a sign, and counts halves along with it.
+//!
+//!     for (long i = 0; i + 1 < n; i += 2) { out[i / 2] = … }
+//!
+//! C says that `i += 2` does not overflow, so a counter that starts at zero or above and goes up is never negative. Then
+//! `i / 2` is a shift without the correction that rounds to zero, and `i % 4` a mask. And as `i` goes up by a multiple of
+//! the divisor, `i / 2` is a counter itself, which shows loops on vectors that one element follows the other. If it goes up
+//! by one, the loop counts that, up to `max(n, 1) / 2`, and `i` is twice as much: that is what these expect. LLVM has the
+//! first from `SimplifyIndVar.cpp` (`eliminateSDiv`, `replaceSRemWithURem`) and the second from `ScalarEvolution::getUDivExpr`.
+//! It comes before anything merges or moves a sum, as the marks (`Instruction.exact`) do not outlive that.
+import backend.ssa_function { Binary, BlockExit, Definition, Kind, Operation, Predicate, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_linear_steps { Way, isFixed, wayOf }
+import backend.ssa_prediction { innerLoops }
+import backend.ssa_value_numbering { inverse, swapped }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.mem.allocator { AllocRef }
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+
+// A counter with a start that is known, and what it goes up by. Its first and all later values are not negative.
+struct Counter { isKnown: bool, way: Way, start: u64, step: u64, next: usize }
+
+// A counter for every `1 << shift`th of `of`.
+struct Part { of: u64, shift: u64, made: u64 }
+
+// Instruction `id` is `of >> by`.
+struct Shift { id: usize, of: u64, by: u64 }
+
+fn counterOf(f: &SsaFunction, graph: &SsaGraph, value: u64) -> Counter {
+  var counter = Counter { .isKnown = false, .way = Way { .header = 0, .entry = 0, .latch = 0, .entryEdge = 0, .latchEdge = 0 }, .start = 0, .step = 0, .next = NOTHING }
+  const held = f.valueRef(value)
+  const kind = f.kindOf(value)
+  if (held.definition != Definition.Parameter || !kind.isInteger() || kind.isVector() || kind.bits < 32 || kind.bits > 64) { return counter }
+  const header = held.owner
+  const at = held.index
+  if let .Some(way) = wayOf(f, graph, header) {
+    const first = f.block(way.entry).edges.asSlice()[way.entryEdge].arguments.asSlice()[at]
+    const next = f.producerOf(f.block(way.latch).edges.asSlice()[way.latchEdge].arguments.asSlice()[at])
+    if (!f.isBits(first) || next == NOTHING || !f.instructionRef(next).exact) { return counter }
+    if let Operation.Binary { operation } = f.instructionRef(next).operation {
+      const sides = f.operandsOf(next)
+      if (operation != Binary.Add || sides[0] != value || !f.isBits(sides[1])) { return counter }
+      counter.start = masked(f.constantOf(first).low, kind.bits)
+      counter.step = masked(f.constantOf(sides[1]).low, kind.bits)
+      const sign = 1u64 << (kind.bits - 1)
+      counter.isKnown = counter.start < sign && counter.step < sign && counter.step != 0
+      counter.next = next
+      counter.way = way
+    }
+  }
+  return counter
+}
+
+// The exponent of a power of two, or 64.
+fn exponentOf(number: u64) -> u64 { return number != 0 && (number & (number - 1)) == 0 ? @cast<u64>(@ctz(number)) : 64 }
+
+fn positionOf(f: &SsaFunction, id: usize) -> usize {
+  const list = f.block(f.instructionRef(id).block).instructions.asSlice()
+  for (var i = 0usize; i < list.len; i++) { if (list[i] == id) { return i } }
+  return list.len
+}
+
+// What was made for `of >> shift`, or none.
+fn partOf(parts: &[Part], of: u64, shift: u64) -> u64 {
+  for (var i = 0usize; i < parts.len; i++) { if (parts[i].of == of && parts[i].shift == shift) { return parts[i].made } }
+  return none()
+}
+
+// A new counter for `value >> shift`, where `value` is `counter`.
+fn countParts(f: &mut SsaFunction, counter: &Counter, value: u64, shift: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(value)
+  const made = try f.addParameter(counter.way.header, kind)
+  const first = try f.constant(kind, counter.start >> shift)
+  const operands: [2]u64 = { made, try f.constant(kind, counter.step >> shift) }
+  const place = f.instructionRef(counter.next).place
+  const block = f.instructionRef(counter.next).block
+  const next = try f.insertInstruction(block, positionOf(f, counter.next) + 1, Operation.Binary { .operation = Binary.Add }, kind, operands[..], place)
+  f.markExact(next)
+  _ = try f.appendArgument(counter.way.entry, counter.way.entryEdge, first)
+  _ = try f.appendArgument(counter.way.latch, counter.way.latchEdge, next)
+  return .Ok(made)
+}
+
+// Whether `value` is the same in all turns: it is there in front of the loop, or can be calculated there from what is.
+fn staysSame(f: &SsaFunction, graph: &SsaGraph, value: u64, header: usize, depth: usize) -> bool {
+  if (isFixed(f, graph, value, header)) { return true }
+  const id = f.producerOf(value)
+  if (depth == 0 || id == NOTHING || f.kindOf(value).isVector()) { return false }
+  const operands = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Cast { .. } => { return staysSame(f, graph, operands[0], header, depth - 1) },
+    Operation.Binary { operation } => {
+      // Nothing that could stop the program where the loop would not have.
+      const isDivision = operation == Binary.SDiv || operation == Binary.UDiv || operation == Binary.SRem || operation == Binary.URem
+      if (isDivision && (!f.isBits(operands[1]) || exponentOf(f.constantOf(operands[1]).low) == 64)) { return false }
+      return staysSame(f, graph, operands[0], header, depth - 1) && staysSame(f, graph, operands[1], header, depth - 1)
+    },
+    _ => { return false },
+  }
+}
+
+// `value`, which stays the same, at the end of block `entry` in front of the loop.
+fn inFront(f: &mut SsaFunction, graph: &SsaGraph, value: u64, header: usize, entry: usize) -> Result<u64, AllocError> {
+  if (isFixed(f, graph, value, header)) { return .Ok(value) }
+  const id = f.producerOf(value)
+  const inst = f.instruction(id)
+  var operands: [2]u64 = {}
+  const count = f.operandsOf(id).len
+  for (var i = 0usize; i < count; i++) {
+    const operand = f.operandsOf(id)[i]
+    operands[i] = try inFront(f, graph, operand, header, entry)
+  }
+  return f.insertInstruction(entry, f.block(entry).instructions.len(), inst.operation, inst.kind, operands[0..count], inst.place)
+}
+
+// What a loop asks before each turn: `counter + more < bound`, with a sign.
+struct Limit { isKnown: bool, test: usize, more: u64, bound: u64, isLeft: bool }
+
+fn limitOf(f: &SsaFunction, graph: &SsaGraph, counter: &Counter, value: u64) -> Limit {
+  const limit = Limit { .isKnown = false, .test = NOTHING, .more = 0, .bound = 0, .isLeft = true }
+  const header = counter.way.header
+  const b = f.block(header)
+  if (b.exit != BlockExit.Branch || b.edges.len() != 2) { return limit }
+  const test = f.producerOf(b.value)
+  if (test == NOTHING || f.instructionRef(test).block != header) { return limit }
+  // The way into the turn leads to the latch.
+  const first = b.edges.asSlice()[0].block
+  const second = b.edges.asSlice()[1].block
+  const isFirst = first != header && graph.dominates(first, counter.way.latch)
+  if (isFirst == (second != header && graph.dominates(second, counter.way.latch))) { return limit }
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+    const kind = f.kindOf(value)
+    const sides = f.operandsOf(test)
+    for (var s = 0usize; s < 2; s++) {
+      var more = 0u64
+      if (sides[s] != value) {
+        const sum = f.producerOf(sides[s])
+        if (sum == NOTHING || !f.instructionRef(sum).exact || f.operandsOf(sum)[0] != value || !f.isBits(f.operandsOf(sum)[1])) { continue }
+        if let Operation.Binary { operation } = f.instructionRef(sum).operation { if (operation != Binary.Add) { continue } }
+        more = masked(f.constantOf(f.operandsOf(sum)[1]).low, kind.bits)
+      }
+      if (more >= 1u64 << (kind.bits - 2) || !staysSame(f, graph, sides[1 - s], header, 3)) { continue }
+      const asked = isFirst ? predicate : inverse(predicate)
+      const stays = s == 0 ? asked : swapped(asked)
+      if (stays == Predicate.Sle && more != 0) { more-- }
+      else if (stays != Predicate.Slt) { continue }
+      return Limit { .isKnown = true, .test = test, .more = more, .bound = sides[1 - s], .isLeft = isFirst }
+    }
+  }
+  return limit
+}
+
+// Counts the turns of a loop whose counter goes up by `1 << shift`, and gives `value`, the counter, as a multiple of them.
+fn countTurns(f: &mut SsaFunction, graph: &SsaGraph, counter: &Counter, limit: &Limit, value: u64, shift: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(value)
+  const flag = Kind.flag()
+  const header = counter.way.header
+  const place = f.instructionRef(counter.next).place
+  const rest = counter.start & ((1u64 << shift) - 1)
+  // The first count `h` with `(h << shift) + rest + more >= bound`. No sum without a sign wraps.
+  const entry = counter.way.entry
+  const least = try f.constant(kind, rest + limit.more)
+  const bound = try inFront(f, graph, limit.bound, header, entry)
+  const asked: [2]u64 = { bound, least }
+  const isMore = try f.insertInstruction(entry, f.block(entry).instructions.len(), Operation.Compare { .predicate = Predicate.Sgt }, flag, asked[..], place)
+  const chosen: [3]u64 = { isMore, bound, least }
+  const most = try f.insertInstruction(entry, f.block(entry).instructions.len(), Operation.Select, kind, chosen[..], place)
+  const up = try f.constant(kind, masked((1u64 << shift) - 1 - rest - limit.more, kind.bits))
+  const raised: [2]u64 = { most, up }
+  const above = try f.insertInstruction(entry, f.block(entry).instructions.len(), Operation.Binary { .operation = Binary.Add }, kind, raised[..], place)
+  const cut: [2]u64 = { above, try f.constant(kind, shift) }
+  const turns = try f.insertInstruction(entry, f.block(entry).instructions.len(), Operation.Binary { .operation = Binary.LShr }, kind, cut[..], place)
+  const made = try f.addParameter(header, kind)
+  const begin = try f.constant(kind, counter.start >> shift)
+  const block = f.instructionRef(counter.next).block
+  const step: [2]u64 = { made, try f.constant(kind, 1) }
+  const next = try f.insertInstruction(block, positionOf(f, counter.next) + 1, Operation.Binary { .operation = Binary.Add }, kind, step[..], place)
+  f.markExact(next)
+  _ = try f.appendArgument(entry, counter.way.entryEdge, begin)
+  _ = try f.appendArgument(counter.way.latch, counter.way.latchEdge, next)
+  const compared: [2]u64 = { made, turns }
+  const goes = try f.insertInstruction(header, positionOf(f, limit.test), Operation.Compare { .predicate = limit.isLeft ? Predicate.Slt : Predicate.Sge }, flag, compared[..], place)
+  const before = f.instructionRef(limit.test).result
+  _ = try f.replaceAllUses(before, goes)
+  // Doubled by exact sums, which also hold in more bits.
+  var whole = made
+  var at = 0usize
+  for (var i = 0u64; i < shift; i++) {
+    const twice: [2]u64 = { whole, whole }
+    whole = try f.insertInstruction(header, at, Operation.Binary { .operation = Binary.Add }, kind, twice[..], place)
+    f.markExact(whole)
+    at++
+  }
+  if (rest != 0) {
+    const sum: [2]u64 = { whole, try f.constant(kind, rest) }
+    whole = try f.insertInstruction(header, at, Operation.Binary { .operation = Binary.Add }, kind, sum[..], place)
+    f.markExact(whole)
+  }
+  _ = try f.replaceAllUses(value, whole)
+  return .Ok(made)
+}
+
+fn divides(operation: Operation) -> bool {
+  return match operation {
+    Operation.Binary { operation } => operation == Binary.SDiv || operation == Binary.SRem || operation == Binary.AShr,
+    _ => false,
+  }
+}
+
+/// Makes divisions of counters that are never negative unsigned ones, and new counters for parts of those in innermost
+/// loops. Answers whether there was one. Needs the marks of `Instruction.exact`.
+pub fn divide(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (!f.hasExact || f.blockCount() < 2) { return .Ok(false) }
+  const instructions = f.instructionCount()
+  var id = 0usize
+  while (id < instructions && (f.instructionRef(id).removed || !divides(f.instructionRef(id).operation))) { id++ }
+  if (id == instructions) { return .Ok(false) }
+  const a = f.allocator()
+  const graph = try SsaGraph.of(a, f)
+  if (!graph.hasBackEdge()) { return .Ok(false) }
+  var depth = try Vec<usize>.zeroed(a, f.blockCount())
+  const inner = try innerLoops(f, &graph, depth.asMutSlice())
+  var isOuter = try Vec<bool>.zeroed(a, f.blockCount())
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    // Another loop is in this one.
+    if (inner.asSlice()[b] != b) { continue }
+    var around = graph.dominatorOf(b)
+    while (around != NOTHING && depth.asSlice()[around] >= depth.asSlice()[b]) { around = around == 0 ? NOTHING : graph.dominatorOf(around) }
+    if (around != NOTHING && inner.asSlice()[around] != NOTHING) { isOuter.asMutSlice()[inner.asSlice()[around]] = true }
+  }
+  // Shifts of the counters, which may have a counter of their own.
+  var shifts = Vec<Shift>.new(a)
+  var changed = false
+  for (; id < instructions; id++) {
+    const inst = f.instruction(id)
+    if (inst.removed || !divides(inst.operation) || !graph.reaches(inst.block)) { continue }
+    const value = f.operandsOf(id)[0]
+    const by = f.operandsOf(id)[1]
+    if (f.valueRef(value).definition != Definition.Parameter || !f.isBits(by) || inst.kind.isVector()) { continue }
+    const counter = counterOf(f, &graph, value)
+    const divisor = masked(f.constantOf(by).low, inst.kind.bits)
+    if (!counter.isKnown || divisor == 0 || divisor >= 1u64 << (inst.kind.bits - 1)) { continue }
+    if let Operation.Binary { operation } = inst.operation {
+      const exponent = operation == Binary.AShr ? divisor : exponentOf(divisor)
+      const isPower = exponent < inst.kind.bits
+      if (operation == Binary.AShr && !isPower) { continue }
+      changed = true
+      if (isPower && operation != Binary.AShr) {
+        const other = try f.constant(inst.kind, operation == Binary.SRem ? divisor - 1 : exponent)
+        f.setOperand(id, 1, other)
+      }
+      const plain = operation == Binary.SRem ? (isPower ? Binary.And : Binary.URem) : isPower ? Binary.LShr : Binary.UDiv
+      f.setOperation(id, Operation.Binary { .operation = plain })
+      const header = counter.way.header
+      if (plain == Binary.LShr && exponent > 0 && (counter.step & ((1u64 << exponent) - 1)) == 0 && inner.asSlice()[inst.block] == header && !isOuter.asSlice()[header]) {
+        try shifts.push(Shift { .id = id, .of = value, .by = exponent })
+      }
+    }
+  }
+  var parts = Vec<Part>.new(a)
+  for (var i = 0usize; i < shifts.len(); i++) {
+    const shift = shifts.at(i)
+    const counter = counterOf(f, &graph, shift.of)
+    var made = partOf(parts.asSlice(), shift.of, shift.by)
+    if (made == none() && !counter.isKnown) { continue }
+    if (made == none()) {
+      const limit = limitOf(f, &graph, &counter, shift.of)
+      const isWhole = limit.isKnown && counter.step == 1u64 << shift.by
+      made = isWhole ? try countTurns(f, &graph, &counter, &limit, shift.of, shift.by) : try countParts(f, &counter, shift.of, shift.by)
+      try parts.push(Part { .of = shift.of, .shift = shift.by, .made = made })
+    }
+    const result = f.instructionRef(shift.id).result
+    _ = try f.replaceAllUses(result, made)
+    f.remove(shift.id)
+  }
+  if (!shifts.isEmpty()) { f.sweep() }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // `for (i = start; i + more < n; i += step) { sum += i <operation> by }`, where `n` is calculated in the loop.
+  fn testLoop(a: AllocRef, start: u64, step: u64, operation: Binary, by: u64, isExact: bool, hasOther: bool) -> SsaFunction {
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(word)
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const sum = expectOk(f.addParameter(1, word))
+    f.startBlock(0)
+    const first = expectOk(f.integer(64, start))
+    const zero = expectOk(f.integer(64, 0))
+    const begin: [2]u64 = { first, zero }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const one = expectOk(f.integer(64, 1))
+    const two = expectOk(f.integer(64, 2))
+    const ahead = expectOk(f.binary(Binary.Add, i, one))
+    f.markExact(ahead)
+    const half = expectOk(f.binary(hasOther ? Binary.Mul : Binary.AShr, n, hasOther ? i : two))
+    const goes = expectOk(f.compare(Predicate.Slt, ahead, half))
+    _ = expectOk(f.branchIf(goes, 2, 3))
+    f.startBlock(2)
+    const divisor = expectOk(f.integer(64, by))
+    const part = expectOk(f.binary(operation, i, divisor))
+    const more = expectOk(f.binary(Binary.Add, sum, part))
+    const size = expectOk(f.integer(64, step))
+    const next = expectOk(f.binary(Binary.Add, i, size))
+    if (isExact) { f.markExact(next) }
+    const again: [2]u64 = { next, more }
+    _ = expectOk(f.jumpWith(1, again[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    return f
+  }
+
+  fn testHas(f: &SsaFunction, wanted: Binary) -> bool {
+    for (var i = 0usize; i < f.instructionCount(); i++) {
+      if (f.instructionRef(i).removed) { continue }
+      if let Operation.Binary { operation } = f.instructionRef(i).operation { if (operation == wanted) { return true } }
+    }
+    return false
+  }
+}
+
+test "ssa_exact_divisions divides counters that are never negative without a sign" {
+  const a = testAlloc()
+  const minus = ~0u64
+  // The start, the step, the operation, the divisor, and what it becomes. The last of them stay as they are.
+  const numbers: [10][3]u64 = {
+    { 0, 1, 4 }, { 3, 1, 4 }, { 0, 3, 7 }, { 5, 2, 7 }, { 0, 1, 4 }, { 0, 2, 8 }, { minus, 1, 4 }, { 0, minus, 4 }, { 0, 1, minus }, { 0, 1, 0 },
+  }
+  const before: [10]Binary = {
+    Binary.SDiv, Binary.SRem, Binary.SDiv, Binary.SRem, Binary.AShr, Binary.SDiv, Binary.SDiv, Binary.SDiv, Binary.SDiv, Binary.SRem,
+  }
+  const after: [10]Binary = {
+    Binary.LShr, Binary.And, Binary.UDiv, Binary.URem, Binary.LShr, Binary.LShr, Binary.SDiv, Binary.SDiv, Binary.SDiv, Binary.SRem,
+  }
+  for (var c = 0usize; c < 10; c++) {
+    for (var exact = 0usize; exact < 2; exact++) {
+      var f = testLoop(a, numbers[c][0], numbers[c][1], before[c], numbers[c][2], exact == 1, false)
+      const isChanged = exact == 1 && c < 6
+      expectTrue(expectOk(divide(&mut f)) == isChanged)
+      expectNone(expectOk(verify.check(a, &f)))
+      expectTrue(testHas(&f, isChanged ? after[c] : before[c]))
+      expectTrue(f.block(1).parameters.len() == 2)
+    }
+  }
+}
+
+test "ssa_exact_divisions counts turns, or parts where the loop ends by something else" {
+  const a = testAlloc()
+  // 0: counts turns from 1, as it starts with 2. 1: the limit is another one each turn. 2: two parts go by in a turn.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = testLoop(a, 2, variant == 2 ? 4 : 2, Binary.SDiv, 2, true, variant == 1)
+    expectTrue(expectOk(divide(&mut f)))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(!testHas(&f, Binary.SDiv))
+    expectTrue(f.block(1).parameters.len() == 3)
+    const made = f.block(1).parameters.asSlice()[2]
+    expectTrue(f.constantOf(f.block(0).edges.asSlice()[0].arguments.asSlice()[2]).low == 1)
+    const next = f.producerOf(f.block(2).edges.asSlice()[0].arguments.asSlice()[2])
+    expectTrue(f.operandsOf(next)[0] == made && f.constantOf(f.operandsOf(next)[1]).low == (variant == 2 ? 2u64 : 1u64))
+    // The limit is calculated in front of the loop.
+    expectTrue(f.block(0).instructions.isEmpty() == (variant != 0))
+    const test = f.producerOf(f.block(1).value)
+    expectTrue((f.operandsOf(test)[0] == made) == (variant == 0))
+  }
+}

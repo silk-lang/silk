@@ -29,10 +29,10 @@ import backend.ssa_function {
   ArchOperation, Binary, BlockExit, Cast, Count, Definition, Extreme, Kind, Operation, Predicate, Reduction, SsaFunction, masked, none,
 }
 import backend.ssa_graph { SsaGraph }
-import backend.ssa_lane_facts { sizedBy }
+import backend.ssa_lane_facts { Range, fitsIn, range, signedRange, sizedBy }
 import backend.ssa_map_loops { Facts, findFacts, newFacts, noteReads, rootOf }
 import backend.ssa_memory { addEscapes, mayAlias, placeOf }
-import backend.ssa_straight_turns { settle, straighten }
+import backend.ssa_straight_turns { settle, straighten, straightenFew }
 import backend.ssa_tallies { askApart }
 import backend.x86_frame.types { featPopcnt, featSse41, parseFeatures }
 import std.collections.vec { Vec }
@@ -44,10 +44,10 @@ test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAll
 
 const NONE: usize = ~0usize
 const MOST_INSTRUCTIONS: usize = 128
-const MOST_STREAMS: usize = 24
+const MOST_STREAMS: usize = 48
 const MOST_QUESTIONS: usize = 15
 const MOST_FOLDS: usize = 6
-const MOST_OUTSIDE: usize = 10
+const MOST_OUTSIDE: usize = 24
 const MOST_RAMPS: usize = 4
 // Up to so many bits of work in a turn, vectors do eight turns at once.
 const REGISTERS: usize = 16
@@ -84,7 +84,7 @@ struct Area { lead: usize, low: u64, high: u64, by: u64 }
 // A parameter that each turn combines with something, in `which` way. `last` is what it is after a turn.
 struct Fold { parameter: usize, value: u64, last: u64, which: Reduction, isKnown: bool }
 
-// A parameter that each turn adds the constant `by` to, which makes `last`.
+// A parameter, a number or an address, that each turn adds the constant `by` to, which makes `last`.
 struct Walk { parameter: usize, value: u64, last: u64, by: u64 }
 
 // A parameter that is what `last` was one turn earlier: LLVM's fixed-order recurrence. Its lanes are those of
@@ -133,6 +133,10 @@ owned struct Loop {
   hasPopcnt: bool,
   // The last turn is not for vectors.
   isLastKept: bool,
+  // It is known to do a few turns, an even number, and vectors do two at once.
+  hasFew: bool,
+  // A turn writes several bytes or halfwords, which a whole register of each makes best.
+  hasSmallGroup: bool,
 }
 
 // How a value changes from turn to turn, when that is known.
@@ -276,15 +280,22 @@ fn takeCount(f: &SsaFunction, graph: &SsaGraph, x: &mut Loop) -> Result<bool, Al
   }
   if (x.edge == NONE) { return .Ok(false) }
   // So few turns are not worth the questions.
-  if (f.isBits(x.first) && f.isBits(x.bound) && f.constantOf(x.bound).low - f.constantOf(x.first).low < 16u64 << x.shift) { return .Ok(false) }
+  if (!x.hasFew && f.isBits(x.first) && f.isBits(x.bound) && f.constantOf(x.bound).low - f.constantOf(x.first).low < 16u64 << x.shift) { return .Ok(false) }
   const own = b.parameters.asSlice()
   for (var p = 0usize; p < own.len; p++) {
     if (p == x.position) { continue }
     const held = f.kindOf(own[p])
-    if (!isLane(held)) { return .Ok(false) }
     const last = edges[back].arguments.asSlice()[p]
     const adds = f.producerOf(last)
-    if (!held.isFloat() && adds != NONE && f.instructionRef(adds).block == x.block) {
+    if (held.isAddress() && !held.isVector() && adds != NONE && f.instructionRef(adds).block == x.block) {
+      if let Operation.Offset { offset } = f.instructionRef(adds).operation {
+        if (f.operandsOf(adds)[0] == own[p]) {
+          try x.walks.push(Walk { .parameter = p, .value = own[p], .last = last, .by = offset })
+          continue
+        }
+      }
+    }
+    if (isLane(held) && !held.isFloat() && adds != NONE && f.instructionRef(adds).block == x.block) {
       if let Operation.Binary { operation } = f.instructionRef(adds).operation {
         const by = f.operandsOf(adds)[1]
         if (operation == Binary.Add && f.operandsOf(adds)[0] == own[p] && f.isBits(by)) {
@@ -293,6 +304,7 @@ fn takeCount(f: &SsaFunction, graph: &SsaGraph, x: &mut Loop) -> Result<bool, Al
         }
       }
     }
+    if (!isLane(held)) { return .Ok(false) }
     try x.folds.push(Fold { .parameter = p, .value = own[p], .last = last, .which = Reduction.Add, .isKnown = false })
   }
   // It leaves with what is known in front of it, the counter, and what the folds came to.
@@ -562,7 +574,7 @@ fn addStream(f: &SsaFunction, x: &mut Loop, place: usize) -> Result<bool, AllocE
   const size = @cast<i64>(s.size)
   if (way.by == size) { s.way = 1 }
   else if (way.by == 0 - size) { s.way = -1 }
-  else if (way.by > size && way.by % size == 0 && way.by <= 4 * size && size >= 4) { s.way = way.by / size }
+  else if (way.by > size && way.by % size == 0 && way.by <= 4 * size && (size >= 4 || s.isStore)) { s.way = way.by / size }
   else if (way.by != 0 || s.isStore) { return .Ok(false) }
   // The lanes the other way round take a shuffle more; bytes and halfwords more than one.
   if (s.way == -1) {
@@ -610,6 +622,113 @@ fn isHalf(f: &SsaFunction, value: u64) -> bool {
 // Whether both factors of a product of 64 bits fit in 32, which `pmuludq` multiplies at once.
 fn isHalves(f: &SsaFunction, a: u64, b: u64) -> bool {
   return f.kindOf(a).bits == 64 && isHalf(f, a) && isHalf(f, b)
+}
+
+// What numbers the integer `value` of 32 bits can be, as signed ones, as far as `depth` operations before it tell.
+fn numbersOf(f: &SsaFunction, value: u64, depth: usize) -> Range {
+  const all = signedRange(32)
+  if (f.isBits(value)) {
+    const number = @cast<i64>(@cast<i32>(@cast<u32>(f.constantOf(value).low & 0xffffffff)))
+    return range(number, number)
+  }
+  const id = f.producerOf(value)
+  const kind = f.kindOf(value)
+  if (id == NONE || depth == 0 || kind.bits != 32 || !kind.isInteger()) { return all }
+  const operands = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Cast { operation } => {
+      const from = f.kindOf(operands[0])
+      if (!from.isInteger() || from.bits >= 32) { return all }
+      const bits = @cast<u64>(from.bits)
+      if (operation == Cast.ZExt) { return range(0, (1i64 << bits) - 1) }
+      return operation == Cast.SExt ? signedRange(bits) : all
+    },
+    Operation.Binary { operation } => {
+      const a = numbersOf(f, operands[0], depth - 1)
+      const b = numbersOf(f, operands[1], depth - 1)
+      var made = all
+      match operation {
+        Binary.Add => { made = range(a.low + b.low, a.high + b.high) },
+        Binary.Sub => { made = range(a.low - b.high, a.high - b.low) },
+        Binary.And => { if (b.low >= 0) { made = range(0, b.high) } },
+        Binary.AShr => {
+          if (b.low == b.high && b.low >= 0 && b.low < 32) { made = range(a.low >> @cast<u64>(b.low), a.high >> @cast<u64>(b.low)) }
+        },
+        _ => {},
+      }
+      return fitsIn(made, all) ? made : all
+    },
+    _ => { return all },
+  }
+}
+
+// Whether `pmaddwd` multiplies `a` by `b`: both are numbers of 16 bits, and the upper half of one counts nothing. LLVM's
+// `combineMulToPMADDWD`. What is cut out of a number may find another one to add (`ssa_lanes.joinProducts`), so it waits.
+fn isShortProduct(f: &SsaFunction, a: u64, b: u64) -> bool {
+  const DEPTH = 3usize
+  const one = numbersOf(f, a, DEPTH)
+  const other = numbersOf(f, b, DEPTH)
+  if (!fitsIn(one, signedRange(16)) || !fitsIn(other, signedRange(16))) { return false }
+  const id = f.producerOf(a)
+  if (id != NONE) {
+    if let Operation.Binary { operation } = f.instructionRef(id).operation {
+      if (operation == Binary.And || operation == Binary.LShr) { return false }
+    }
+  }
+  return f.isBits(b) || one.low >= 0 || other.low >= 0
+}
+
+// `from`, or `bound` where `tested` lies beyond it: below if `isLow`, above otherwise. `from` is `none()` if there is no such.
+struct Limit { from: u64, tested: u64, bound: i64, isLow: bool }
+
+fn limitOf(f: &SsaFunction, value: u64) -> Limit {
+  var made: Limit = { .from = none(), .tested = none(), .bound = 0, .isLow = false }
+  const id = f.producerOf(value)
+  if (id == NONE || !f.kindOf(value).isInteger() || f.kindOf(value).bits != 32) { return made }
+  const operands = f.operandsOf(id)
+  if let Operation.Extreme { which } = f.instructionRef(id).operation {
+    if (!f.isBits(operands[1]) || (which != Extreme.SignedMinimum && which != Extreme.SignedMaximum)) { return made }
+    return Limit { .from = operands[0], .tested = operands[0], .bound = numbersOf(f, operands[1], 0).low, .isLow = which == Extreme.SignedMaximum }
+  }
+  if let Operation.Select = f.instructionRef(id).operation {} else { return made }
+  const test = f.producerOf(operands[0])
+  const isFirst = f.isBits(operands[1])
+  if (test == NONE || isFirst == f.isBits(operands[2])) { return made }
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+    const sides = f.operandsOf(test)
+    if (!f.isBits(sides[1]) || !f.kindOf(sides[0]).isInteger() || f.kindOf(sides[0]).bits != 32) { return made }
+    // The test tells what is below `border` from the rest.
+    var border = numbersOf(f, sides[1], 0).low
+    if (predicate == Predicate.Sle || predicate == Predicate.Sgt) { border += 1 }
+    const isBelow = predicate == Predicate.Slt || predicate == Predicate.Sle
+    if (!isBelow && predicate != Predicate.Sgt && predicate != Predicate.Sge) { return made }
+    const bound = numbersOf(f, operands[isFirst ? 1usize : 2usize], 0).low
+    // `bound` itself stays the same on either side.
+    if (border != bound && border != bound + 1) { return made }
+    made = Limit { .from = operands[isFirst ? 2usize : 1usize], .tested = sides[0], .bound = bound, .isLow = isBelow == isFirst }
+  }
+  return made
+}
+
+// The number that `value` is where it lies in `within`, and else the nearer end of that, or `none()`.
+fn heldWithin(f: &SsaFunction, value: u64, within: Range) -> u64 {
+  const outer = limitOf(f, value)
+  if (outer.from == none()) { return none() }
+  const inner = limitOf(f, outer.from)
+  if (inner.from == none() || inner.isLow == outer.isLow || inner.tested != inner.from) { return none() }
+  if (outer.tested != outer.from && outer.tested != inner.from) { return none() }
+  const low = outer.isLow ? outer.bound : inner.bound
+  const high = outer.isLow ? inner.bound : outer.bound
+  return low == within.low && high == within.high ? inner.from : none()
+}
+
+// What the cast that makes the byte or halfword `value` takes, before it is held within what packing holds it in anyway.
+struct Source { from: u64, isHeld: bool }
+
+fn sourceOf(f: &SsaFunction, value: u64) -> Source {
+  const from = f.operandsOf(f.producerOf(value))[0]
+  const held = f.kindOf(from).isFloat() ? none() : heldWithin(f, from, f.kindOf(value).bits == 8 ? range(0, 255) : signedRange(16))
+  return held == none() ? Source { .from = from, .isHeld = false } : Source { .from = held, .isHeld = true }
 }
 
 // Of the choice at `id` between two floats, how `minps` or `maxps` makes it: `less < more ? less : more` in
@@ -660,7 +779,7 @@ fn look(f: &SsaFunction, x: &mut Loop, value: u64) -> Result<bool, AllocError> {
   }
   const at = placeIn(f, x, value)
   if (at == NONE) {
-    if (isFlag || !isOutside(f, x, value)) { return .Ok(false) }
+    if ((isFlag && !x.hasFew) || !isOutside(f, x, value)) { return .Ok(false) }
     const known = x.outside.asSlice()
     for (var i = 0usize; i < known.len; i++) { if (known[i] == value) { return .Ok(true) } }
     if (known.len == MOST_OUTSIDE) { return .Ok(false) }
@@ -741,7 +860,13 @@ fn look(f: &SsaFunction, x: &mut Loop, value: u64) -> Result<bool, AllocError> {
       var cost = 1usize
       match operation {
         Binary.Add | Binary.Sub => {},
-        Binary.Mul => { if (!kind.isFloat()) { cost = bits == 64 ? (isHalves(f, operands[0], operands[1]) ? 1usize : 8usize) : x.hasSse41 ? 2usize : 6usize } },
+        Binary.Mul => {
+          if (!kind.isFloat()) {
+            if (bits == 64) { cost = isHalves(f, operands[0], operands[1]) ? 1usize : 8usize } else {
+              cost = isShortProduct(f, operands[0], operands[1]) ? 1usize : x.hasSse41 ? 2usize : 6usize
+            }
+          }
+        },
         Binary.SDiv | Binary.UDiv => { if (!kind.isFloat()) { return .Ok(false) } },
         Binary.And | Binary.Or | Binary.Xor => { if (kind.isFloat()) { return .Ok(false) } },
         Binary.Shl | Binary.LShr | Binary.AShr => {
@@ -789,9 +914,9 @@ fn look(f: &SsaFunction, x: &mut Loop, value: u64) -> Result<bool, AllocError> {
         charge(x, at, 0, 1, bits)
         return look(f, x, operands[0])
       }
-      if (operation == Cast.FPToSI) {
+      if (operation == Cast.FPToSI || operation == Cast.FPToSIPlain) {
         if (from.bits != 32 || bits != 32) { return .Ok(false) }
-        charge(x, at, 3, 6, bits)
+        charge(x, at, operation == Cast.FPToSI ? 3 : 1, operation == Cast.FPToSI ? 6 : 1, bits)
         return look(f, x, operands[0])
       }
       if (operation == Cast.Bitcast && from.bits == kind.bits) {
@@ -819,8 +944,9 @@ fn takeStore(f: &SsaFunction, x: &mut Loop, place: usize) -> Result<bool, AllocE
   if let Operation.Cast { operation } = f.instructionRef(x.ids.asSlice()[at]).operation {
     const from = f.operandsOf(x.ids.asSlice()[at])[0]
     if (f.kindOf(from).bits != 32 || (operation != Cast.Trunc && (operation != Cast.FPToUI || bits != 8))) { return .Ok(false) }
-    if (!x.wanted.asSlice()[at]) { charge(x, at, operation == Cast.Trunc ? 0usize : 2usize, 3, 32) }
-    return look(f, x, from)
+    const source = sourceOf(f, value)
+    if (!x.wanted.asSlice()[at]) { charge(x, at, source.isHeld ? 4usize : operation == Cast.Trunc ? 0usize : 2usize, source.isHeld ? 2usize : 3usize, 32) }
+    return look(f, x, source.from)
   }
   return .Ok(false)
 }
@@ -950,9 +1076,11 @@ fn takeGroups(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
       const away = other.spot.fixed - first
       if (away % s.size != 0 || away / s.size >= @cast<u64>(count)) { continue }
       const lane = @cast<usize>(away / s.size)
-      if (group.streams[lane] != NONE) { return .Ok(false) }
-      group.streams[lane] = k
-      held += 1
+      // What is read twice is read once, unless something in between writes it, which `isInTheWay` finds.
+      if (group.streams[lane] == NONE) {
+        group.streams[lane] = k
+        held += 1
+      } else if (s.isStore) { return .Ok(false) }
       if ((other.place > group.place) == s.isStore) { group.place = other.place }
       x.streams.asMutSlice()[k].group = x.groups.len()
     }
@@ -962,6 +1090,12 @@ fn takeGroups(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
     // Reading takes a vector for each, there or not. One shuffle for each to take two or to weave them, about two
     // for more; of two lanes, one each.
     const bits = @cast<usize>(s.size) * 8
+    if (bits < 32) {
+      // Three do not fill a lane of 32 or 64 bits, and come together in numbers. Others take no more than one by one.
+      if (count == 3) { x.bits += 8 * 32 }
+      x.hasSmallGroup = true
+      continue
+    }
     x.bits += (count - held) * bits
     x.bits += held * bits * (count == 2 || (count == 3 && bits == 64) ? 1usize : 2usize)
   }
@@ -1300,11 +1434,12 @@ fn readGroup(f: &mut SsaFunction, x: &Loop, m: &mut Made, g: usize) -> Result<bo
       from[k] = try f.load(kind, at, lead.offset, 1)
     }
     const each = try taken(f, group.count, &from, &isAsked)
-    for (var k = 0usize; k < group.count; k++) {
-      if (group.streams[k] == NONE) { continue }
-      const place = x.streams.at(group.streams[k]).place
+    for (var k = 0usize; k < x.streams.len(); k++) {
+      const s = *x.streams.at(k)
+      if (s.group != g) { continue }
+      const place = s.place
       const own = wholeKind(f.instructionRef(x.ids.asSlice()[place]).kind)
-      const lanes = try as(f, each[k], own)
+      const lanes = try as(f, each[@cast<usize>((s.spot.fixed - lead.spot.fixed) / lead.size)], own)
       m.parts.asMutSlice()[place].each[p] = lanes
     }
   }
@@ -1367,7 +1502,8 @@ fn read(f: &mut SsaFunction, x: &Loop, m: &mut Made, place: usize, kind: Kind) -
 }
 
 // Whether lanes hold the opposite of the flag `value`.
-fn isOpposite(f: &SsaFunction, value: u64) -> bool {
+fn isOpposite(f: &SsaFunction, x: &Loop, value: u64) -> bool {
+  if (isOutside(f, x, value)) { return false }
   const id = f.producerOf(value)
   match f.instructionRef(id).operation {
     Operation.Compare { predicate } => {
@@ -1379,16 +1515,17 @@ fn isOpposite(f: &SsaFunction, value: u64) -> bool {
     },
     Operation.Binary { operation } => {
       const operands = f.operandsOf(id)
-      return operation == Binary.Xor && f.isBits(operands[1]) && isOpposite(f, operands[0]) != (f.constantOf(operands[1]).low != 0)
+      return operation == Binary.Xor && f.isBits(operands[1]) && isOpposite(f, x, operands[0]) != (f.constantOf(operands[1]).low != 0)
     },
     _ => { return false },
   }
 }
 
 // How wide the lanes of the flag `value` are.
-fn flagBits(f: &SsaFunction, value: u64) -> usize {
+fn flagBits(f: &SsaFunction, x: &Loop, value: u64) -> usize {
   var at = value
   while (true) {
+    if (isOutside(f, x, at)) { return 64 }
     const id = f.producerOf(at)
     if let Operation.Compare { .. } = f.instructionRef(id).operation { return @cast<usize>(f.kindOf(f.operandsOf(id)[0]).bits) }
     at = f.operandsOf(id)[0]
@@ -1680,9 +1817,9 @@ fn lanesOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<Pa
         return .Ok(made)
       }
       const flags = try lanesOf(f, x, m, operands[0])
-      const from = flagBits(f, operands[0])
+      const from = flagBits(f, x, operands[0])
       const mask = try maskAs(f, flags, from, bits)
-      const isNot = isOpposite(f, operands[0])
+      const isNot = isOpposite(f, x, operands[0])
       // `flag ? sum + a : sum` is `sum + (flag ? a : 0)`, which takes less.
       if (hangs != 0) {
         for (var side = 0usize; side < 2; side++) {
@@ -1714,14 +1851,14 @@ fn lanesOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<Pa
     Operation.Binary { operation } => {
       if (bits == 1) {
         const a = try lanesOf(f, x, m, operands[0])
-        const width = flagBits(f, operands[0])
+        const width = flagBits(f, x, operands[0])
         // The opposite of a flag has its lanes.
         if (operation == Binary.Xor && f.isBits(operands[1])) { return .Ok(a) }
         const b = try lanesOf(f, x, m, operands[1])
-        const from = flagBits(f, operands[1])
+        const from = flagBits(f, x, operands[1])
         const other = try maskAs(f, b, from, width)
-        const isNot = isOpposite(f, operands[0])
-        const isOtherNot = isOpposite(f, operands[1])
+        const isNot = isOpposite(f, x, operands[0])
+        const isOtherNot = isOpposite(f, x, operands[1])
         for (var p = 0usize; p < partsFor(m, width); p++) {
           const left = isNot ? try inverted(f, a.each[p]) : a.each[p]
           const right = isOtherNot ? try inverted(f, other.each[p]) : other.each[p]
@@ -1737,7 +1874,19 @@ fn lanesOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<Pa
         }
         const a = try lanesOf(f, x, m, operands[0])
         const b = try lanesOf(f, x, m, operands[1])
-        for (var p = 0usize; p < partsFor(m, bits); p++) { made.each[p] = try f.binary(operation, a.each[p], b.each[p]) }
+        const isShort = operation == Binary.Mul && bits == 32 && !kind.isFloat() && isShortProduct(f, operands[0], operands[1])
+        for (var p = 0usize; p < partsFor(m, bits); p++) {
+          if (!isShort) {
+            made.each[p] = try f.binary(operation, a.each[p], b.each[p])
+            continue
+          }
+          var by = b.each[p]
+          if (f.isBits(operands[1])) {
+            const low = f.constantOf(operands[1]).low & 0xffff
+            by = try every(f, low, 32)
+          }
+          made.each[p] = try arch(f, ArchOperation.X86MultiplyAddWords, a.each[p], by, whole)
+        }
       }
     },
     Operation.Cast { operation } => {
@@ -1759,8 +1908,8 @@ fn lanesOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<Pa
       var a = try lanesOf(f, x, m, operands[0])
       const isSigned = operation == Cast.SExt || operation == Cast.SIToFP
       if (from == 1) {
-        const isNot = isOpposite(f, operands[0])
-        const width = flagBits(f, operands[0])
+        const isNot = isOpposite(f, x, operands[0])
+        const width = flagBits(f, x, operands[0])
         a = try maskAs(f, a, width, bits)
         const one = try every(f, 1, bits)
         for (var p = 0usize; p < partsFor(m, bits); p++) {
@@ -1785,7 +1934,7 @@ fn lanesOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<Pa
         const firsts: [4]u64 = { 0, 1, 4, 5 }
         const all = try f.shuffle(a.each[0], a.each[1], firsts[..])
         made.each = { all, all }
-      } else if (operation == Cast.FPToSI) {
+      } else if (operation == Cast.FPToSI || operation == Cast.FPToSIPlain) {
         for (var p = 0usize; p < partsFor(m, bits); p++) { made.each[p] = try f.cast(operation, a.each[p], whole) }
       } else {
         // Twice as wide until they are as wide as the lanes.
@@ -1812,22 +1961,21 @@ fn lanesOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<Pa
   return .Ok(made)
 }
 
-// Lanes of 32 bits as the bytes or halfwords that the cast at `id` makes of them, in the first lanes of one register.
-fn narrowed(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<u64, AllocError> {
-  const id = f.producerOf(value)
-  const from = f.operandsOf(id)[0]
+// Lanes of 16 bits with what the cast that makes `value` takes: the halfwords it makes, or numbers that are the bytes it
+// makes once they are held between 0 and 255. Four lanes are there twice.
+fn shortsOf(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<u64, AllocError> {
+  const source = sourceOf(f, value)
   const isWord = f.kindOf(value).bits == 16
-  var parts = try lanesOf(f, x, m, from)
-  const words = laneKind(32)
-  const isFloat = f.kindOf(from).isFloat()
-  for (var p = 0usize; p < partsFor(m, 32); p++) {
+  const isFloat = f.kindOf(source.from).isFloat()
+  var parts = try lanesOf(f, x, m, source.from)
+  for (var p = 0usize; p < partsFor(m, 32) && !source.isHeld; p++) {
     if (isFloat) {
       // Too large ones get 255, which leaves out those that are no number. These and all below the smallest integer become
       // that one, which the packing makes zero, as it does the negative ones.
       const most = try f.constant(wholeKind(Kind.floating(32)), 0x406fe00000000000)
       const held = try arch(f, ArchOperation.X86MinPD, most, parts.each[p], wholeKind(Kind.floating(32)))
       const one: [1]u64 = { held }
-      parts.each[p] = try f.archIntrinsic(ArchOperation.X86TruncateFloats, 0, one[..], words)
+      parts.each[p] = try f.archIntrinsic(ArchOperation.X86TruncateFloats, 0, one[..], laneKind(32))
     } else if (isWord) {
       const by = try every(f, 16, 32)
       const high = try f.binary(Binary.Shl, parts.each[p], by)
@@ -1837,26 +1985,153 @@ fn narrowed(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<u
       parts.each[p] = try f.binary(Binary.And, parts.each[p], low)
     }
   }
-  const last = parts.each[partsFor(m, 32) - 1]
-  const halves = try arch(f, ArchOperation.NarrowSigned, parts.each[0], last, laneKind(16))
-  if (isWord) { return .Ok(halves) }
+  return arch(f, ArchOperation.NarrowSigned, parts.each[0], parts.each[partsFor(m, 32) - 1], laneKind(16))
+}
+
+// The bytes or halfwords of `value` in the first lanes of one register.
+fn narrowed(f: &mut SsaFunction, x: &Loop, m: &mut Made, value: u64) -> Result<u64, AllocError> {
+  const halves = try shortsOf(f, x, m, value)
+  if (f.kindOf(value).bits == 16) { return .Ok(halves) }
   return arch(f, ArchOperation.NarrowUnsigned, halves, halves, laneKind(8))
+}
+
+// The lanes of the lower or the upper half of `a`, `bits` wide, each with that of `b` above it.
+fn paired(f: &mut SsaFunction, a: u64, b: u64, bits: usize, isUpper: bool) -> Result<u64, AllocError> {
+  const count = 128 / bits
+  const one = try as(f, a, laneKind(bits))
+  const other = try as(f, b, laneKind(bits))
+  var mask: [16]u64 = {}
+  for (var i = 0usize; i < count; i++) { mask[i] = @cast<u64>(i / 2 + (isUpper ? count / 2 : 0usize) + (i % 2 == 1 ? count : 0usize)) }
+  const made = try f.shuffle(one, other, mask[..count])
+  return as(f, made, laneKind(bits * 2))
+}
+
+// The first `bytes` bytes of `value` to `to`.
+fn storeFirst(f: &mut SsaFunction, value: u64, to: u64, offset: u64, bytes: usize) -> Result<bool, AllocError> {
+  if (bytes == 16) { return f.store(value, to, offset, 1) }
+  const whole = try as(f, value, Kind.vector(Kind.floating(bytes * 8), 16 / bytes))
+  const zero = try f.integer(32, 0)
+  const part = try f.extractElement(whole, zero)
+  return f.store(part, to, offset, 1)
+}
+
+// Writes group `g` of bytes or halfwords.
+fn writeSmall(f: &mut SsaFunction, x: &Loop, m: &mut Made, g: usize) -> Result<bool, AllocError> {
+  const group = *x.groups.at(g)
+  const lead = *x.streams.at(group.streams[0])
+  const count = group.count
+  const isByte = lead.size == 1
+  var halves: [4]u64 = {}
+  for (var k = 0usize; k < count; k++) {
+    const value = f.operandsOf(x.ids.asSlice()[x.streams.at(group.streams[k]).place])[0]
+    halves[k] = try shortsOf(f, x, m, value)
+  }
+  const start = try addressOf(f, x, m, lead, 0, 16)
+  const zero = try every(f, 0, 16)
+  // The first two of each turn and the others, each with its neighbour.
+  var fronts: Pair = { .each = { none(), none() } }
+  var backs: Pair = { .each = { zero, zero } }
+  if (isByte) {
+    for (var k = 0usize; k < count; k += 2) {
+      const isAlone = k + 1 == count
+      const packed = try arch(f, ArchOperation.NarrowUnsigned, halves[k], halves[isAlone ? k : k + 1], laneKind(8))
+      const all = try as(f, packed, laneKind(64))
+      const above = isAlone ? zero : try two(f, all, all, 1, 1)
+      const pairs = try paired(f, packed, above, 8, false)
+      if (k == 0) { fronts.each[0] = pairs } else { backs.each[0] = pairs }
+    }
+    if (count == 2) { return storeFirst(f, fronts.each[0], start, lead.offset, @cast<usize>(m.count) * 2) }
+  } else {
+    for (var p = 0usize; p < partsFor(m, 32); p++) {
+      fronts.each[p] = try paired(f, halves[0], halves[1], 16, p == 1)
+      if (count > 2) { backs.each[p] = try paired(f, halves[2], count == 4 ? halves[3] : zero, 16, p == 1) }
+    }
+  }
+  // All of each turn, in lanes of 32 or 64 bits.
+  const turn: usize = isByte ? 32 : 64
+  var all = Vec<u64>.new(f.allocator())
+  for (var p = 0usize; p < (isByte ? 1usize : partsFor(m, 32)); p++) {
+    if (count == 2) {
+      try all.push(fronts.each[p])
+      continue
+    }
+    const front = fronts.each[p]
+    const back = backs.each[p]
+    for (var half = 0usize; half < (isByte ? partsFor(m, 32) : 2usize); half++) {
+      const some = try paired(f, front, back, turn / 2, half == 1)
+      try all.push(some)
+    }
+  }
+  var written = 0u64
+  if (count != 3) {
+    for (var i = 0usize; i < all.len(); i++) {
+      const to = try f.offset(start, written)
+      const some = all.asSlice()[i]
+      _ = try f.store(some, to, lead.offset, 1)
+      written += 16
+    }
+    return .Ok(true)
+  }
+  // Six bytes each, in numbers of 64 bits.
+  var chunks = Vec<u64>.new(f.allocator())
+  for (var i = 0usize; i < all.len(); i++) {
+    var wide = try as(f, all.asSlice()[i], laneKind(64))
+    if (isByte) {
+      const first = try every(f, 0xffffff, 64)
+      const second = try every(f, 0xffffff000000, 64)
+      const by = try every(f, 8, 64)
+      const one = try f.binary(Binary.And, wide, first)
+      const down = try f.binary(Binary.LShr, wide, by)
+      const other = try f.binary(Binary.And, down, second)
+      wide = try f.binary(Binary.Or, one, other)
+    }
+    for (var half = 0u64; half < 2; half++) {
+      const lane = try f.integer(32, half)
+      const chunk = try f.extractElement(wide, lane)
+      try chunks.push(chunk)
+    }
+  }
+  var held = none()
+  var used = 0u64
+  for (var i = 0usize; i < chunks.len(); i++) {
+    const chunk = chunks.asSlice()[i]
+    if (used == 0) {
+      held = chunk
+      used = 48
+      continue
+    }
+    const by = try f.integer(64, used)
+    const upper = try f.binary(Binary.Shl, chunk, by)
+    const number = try f.binary(Binary.Or, held, upper)
+    const to = try f.offset(start, written)
+    _ = try f.store(number, to, lead.offset, 1)
+    written += 8
+    used = used + 48 - 64
+    if (used != 0) {
+      const gone = try f.integer(64, 48 - used)
+      held = try f.binary(Binary.LShr, chunk, gone)
+    }
+  }
+  if (used != 0) {
+    const rest = try f.cast(Cast.Trunc, held, Kind.integer(32))
+    const to = try f.offset(start, written)
+    _ = try f.store(rest, to, lead.offset, 1)
+  }
+  return .Ok(true)
 }
 
 fn write(f: &mut SsaFunction, x: &Loop, m: &mut Made, place: usize) -> Result<bool, AllocError> {
   const s = *x.streams.at(streamAt(x, place))
-  if (s.group != NONE) { return x.groups.at(s.group).place == place ? writeGroup(f, x, m, s.group) : .Ok(true) }
+  if (s.group != NONE) {
+    if (x.groups.at(s.group).place != place) { return .Ok(true) }
+    return s.size < 4 ? writeSmall(f, x, m, s.group) : writeGroup(f, x, m, s.group)
+  }
   const value = f.operandsOf(x.ids.asSlice()[place])[0]
   const kind = f.kindOf(value)
   if (isNarrow(kind)) {
     const packed = try narrowed(f, x, m, value)
     const to = try singleOf(f, x, m, s.address)
-    const bytes = @cast<usize>(m.count * s.size)
-    if (bytes == 16) { return f.store(packed, to, s.offset, 1) }
-    const whole = try as(f, packed, Kind.vector(Kind.floating(bytes * 8), 16 / bytes))
-    const zero = try f.integer(32, 0)
-    const part = try f.extractElement(whole, zero)
-    return f.store(part, to, s.offset, 1)
+    return storeFirst(f, packed, to, s.offset, @cast<usize>(m.count * s.size))
   }
   const parts = try lanesOf(f, x, m, value)
   for (var p = 0usize; p < partsFor(m, @cast<usize>(kind.bits)); p++) {
@@ -1922,6 +2197,14 @@ fn leansOn(f: &SsaFunction, x: &Loop, value: u64, walk: u64, depth: usize) -> bo
   return false
 }
 
+// The number or the address `by` past `value`.
+fn movedBy(f: &mut SsaFunction, value: u64, by: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(value)
+  if (kind.isAddress()) { return f.offset(value, by) }
+  const more = try f.constant(kind, by)
+  return f.binary(Binary.Add, value, more)
+}
+
 fn build(f: &mut SsaFunction, x: &Loop, count: u64) -> Result<bool, AllocError> {
   const a = f.allocator()
   const word = Kind.integer(64)
@@ -1981,6 +2264,15 @@ fn build(f: &mut SsaFunction, x: &Loop, count: u64) -> Result<bool, AllocError> 
   }
   for (var i = 0usize; i < x.outside.len(); i++) {
     const value = x.outside.asSlice()[i]
+    if (f.kindOf(value).bits == 1) {
+      // All bits of the lanes where the flag is set.
+      const ones = try f.integer(64, ~0u64)
+      const zero = try f.integer(64, 0)
+      const mask = try f.select(value, ones, zero)
+      const both = try f.splat(mask, 2)
+      try m.spread.push(both)
+      continue
+    }
     const lanes = 128 / @cast<usize>(f.kindOf(value).bits)
     const all = try f.splat(value, lanes)
     try m.spread.push(all)
@@ -2130,9 +2422,7 @@ fn build(f: &mut SsaFunction, x: &Loop, count: u64) -> Result<bool, AllocError> 
   try again.pushSlice(lasts.asSlice())
   for (var i = 0usize; i < x.walks.len(); i++) {
     if (!isNeeded.asSlice()[i]) { continue }
-    const kind = f.kindOf(x.walks.at(i).value)
-    const by = try f.constant(kind, x.walks.at(i).by * count)
-    const then = try f.binary(Binary.Add, m.walks.asSlice()[i], by)
+    const then = try movedBy(f, m.walks.asSlice()[i], x.walks.at(i).by * count)
     try again.push(then)
   }
   _ = try f.branchWith(more, body, again.asSlice(), rest, nothing())
@@ -2156,10 +2446,11 @@ fn build(f: &mut SsaFunction, x: &Loop, count: u64) -> Result<bool, AllocError> 
   for (var i = 0usize; i < x.walks.len(); i++) {
     const walk = *x.walks.at(i)
     const held = f.kindOf(walk.value)
-    const by = try f.constant(held, walk.by)
+    const by = try f.constant(held.isAddress() ? word : held, walk.by)
     const steps = held.bits == 64 ? taken : try f.cast(Cast.Trunc, taken, held)
     const way = try f.binary(Binary.Mul, steps, by)
-    const now = try f.binary(Binary.Add, entry.asSlice()[walk.parameter], way)
+    const from = entry.asSlice()[walk.parameter]
+    const now = held.isAddress() ? try f.indexed(from, way) : try f.binary(Binary.Add, from, way)
     left.asMutSlice()[walk.parameter] = now
   }
   for (var i = 0usize; i < x.echoes.len(); i++) {
@@ -2244,6 +2535,7 @@ fn isAllLong(f: &SsaFunction, x: &Loop) -> bool {
     const isStore = Type.isVariant(&f.instructionRef(id).operation, .Store)
     if (!isStore && !*x.wanted.at(i)) { continue }
     const kind = isStore ? f.kindOf(f.operandsOf(id)[0]) : f.instructionRef(id).kind
+    if (x.hasFew && kind.bits == 1 && flagBits(f, x, f.instructionRef(id).result) == 64) { continue }
     if (kind.bits != 64) { return false }
   }
   return true
@@ -2333,7 +2625,7 @@ fn handOut(f: &mut SsaFunction, graph: &SsaGraph, x: &Loop) -> Result<bool, Allo
 }
 
 // Puts loops on vectors in front of those from block `start` on.
-fn vectorizeFrom(f: &mut SsaFunction, graph: &mut SsaGraph, start: usize) -> Result<bool, AllocError> {
+fn vectorizeFrom(f: &mut SsaFunction, graph: &mut SsaGraph, start: usize, hasFew: bool) -> Result<bool, AllocError> {
   const a = f.allocator()
   const count = f.blockCount()
   var changed = false
@@ -2351,13 +2643,20 @@ fn vectorizeFrom(f: &mut SsaFunction, graph: &mut SsaGraph, start: usize) -> Res
       .block = b, .before = NONE, .edge = NONE, .out = 0, .position = 0, .counter = none(), .next = none(), .first = none(), .bound = none(),
       .shift = 0, .isSigned = false, .isEqual = false, .ids = Vec<usize>.new(a), .hangs = Vec<u32>.new(a), .wanted = Vec<bool>.new(a),
       .streams = Vec<Stream>.new(a), .groups = Vec<Group>.new(a), .areas = Vec<Area>.new(a), .folds = Vec<Fold>.new(a), .walks = Vec<Walk>.new(a), .echoes = Vec<Echo>.new(a), .outside = Vec<u64>.new(a), .ramps = Vec<Ramp>.new(a), .asked = Vec<usize>.new(a), .work = 0, .bits = 0,
-      .hasLong = false, .hasSse41 = (features & featSse41()) != 0, .hasPopcnt = (features & featPopcnt()) != 0, .isLastKept = false,
+      .hasLong = false, .hasSse41 = (features & featSse41()) != 0, .hasPopcnt = (features & featPopcnt()) != 0, .isLastKept = false, .hasFew = hasFew,
+      .hasSmallGroup = false,
     }
     if (!(try takeCount(f, graph, &mut x)) || !(try listTurn(f, &mut x)) || !(try takeEchoes(f, &mut x)) || !(try takeTurn(f, &mut x))) { continue }
-    var lanes = x.hasLong || x.bits > LIGHT ? 4u64 : 8u64
+    var lanes = x.hasLong || (x.bits > LIGHT && !x.hasSmallGroup) ? 4u64 : 8u64
     if (lanes == 8 || isAllLong(f, &x)) { if (try mostInUse(f, &x, @cast<usize>(lanes)) > REGISTERS) { lanes /= 2 } }
     if (!facts.isKnown) { _ = try findFacts(f, graph, &mut facts) }
+    if (hasFew) {
+      if (!isAllLong(f, &x) || x.streams.isEmpty() || try mostInUse(f, &x, 2) > REGISTERS) { continue }
+      lanes = 2
+    }
     if (!(try findQuestions(f, &mut x, &facts, lanes))) { continue }
+    // Two turns at once do not pay for a question.
+    if (hasFew && !x.asked.isEmpty()) { continue }
     if (facts.isRead.asSlice()[b]) {
       _ = try handOut(f, graph, &x)
       _ = try graph.follow(f)
@@ -2385,7 +2684,7 @@ fn vectorizeFrom(f: &mut SsaFunction, graph: &mut SsaGraph, start: usize) -> Res
 /// `graph` describes the new blocks then. For x86-64.
 pub fn vectorize(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
   if (f.addressBits != 64 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
-  var changed = try vectorizeFrom(f, graph, 0)
+  var changed = try vectorizeFrom(f, graph, 0, false)
   // Turns with branches, each in one block for this.
   const count = f.blockCount()
   var isBuilt = false
@@ -2393,11 +2692,36 @@ pub fn vectorize(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, Allo
     if (!graph.reaches(b) || f.block(b).parameters.isEmpty()) { continue }
     if let .Some(made) = try straighten(f, graph, b) {
       _ = try graph.follow(f)
-      _ = try vectorizeFrom(f, graph, made.made)
+      _ = try vectorizeFrom(f, graph, made.made, false)
       if (try settle(f, made)) {
         f.leaveOver(b)
         changed = true
       }
+      _ = try graph.follow(f)
+      isBuilt = true
+    }
+  }
+  if (isBuilt) {
+    _ = try f.compact()
+    _ = try graph.follow(f)
+  }
+  return .Ok(changed)
+}
+
+/// Has loops of `f` that are known to do a few turns on numbers of 64 bits do two turns at once: the four parts of a
+/// color in doubles, say. This comes before they are unrolled, as LLVM's vectorizer does. Answers whether there
+/// were any. For x86-64.
+pub fn vectorizeFew(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  const count = f.blockCount()
+  var isBuilt = false
+  var changed = false
+  for (var b = 1usize; b < count; b++) {
+    if (!graph.reaches(b) || f.block(b).parameters.isEmpty()) { continue }
+    if let .Some(made) = try straightenFew(f, graph, b) {
+      _ = try graph.follow(f)
+      _ = try vectorizeFrom(f, graph, made.made, true)
+      if (try settle(f, made)) { changed = true }
       _ = try graph.follow(f)
       isBuilt = true
     }
@@ -2706,6 +3030,150 @@ test "backend.ssa_loop_vectors takes structs apart and weaves them" {
   }
 }
 
+static if (Build.isTest) {
+  // How many vectors are read and written, instructions of `counted` there are, and choices in vectors.
+  struct Tally { reads: usize, writes: usize, counted: usize, choices: usize }
+
+  fn tally(f: &SsaFunction, graph: &SsaGraph, counted: ArchOperation) -> Tally {
+    var made: Tally = { .reads = 0, .writes = 0, .counted = 0, .choices = 0 }
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len && graph.reaches(b); i++) {
+        const isWide = f.instructionRef(ids[i]).kind.isVector()
+        match f.instructionRef(ids[i]).operation {
+          Operation.Load { .. } => { if (isWide) { made.reads++ } },
+          Operation.Store { .. } => { if (f.kindOf(f.operandsOf(ids[i])[0]).isVector()) { made.writes++ } },
+          Operation.ArchIntrinsic { operation, .. } => { if (operation == counted) { made.counted++ } },
+          Operation.Select => { if (isWide) { made.choices++ } },
+          _ => {},
+        }
+      }
+    }
+    return made
+  }
+
+  // `do { to[0] = from[0] * from[1] + from[0]; from += step; to += 4 } while (++i < n)`, floats at addresses that step
+  // along. The second time it reads `from[0]` after it wrote `from[0]`, if `isWritten`.
+  fn steppingLoop(a: AllocRef, step: u64, isWritten: bool) -> SsaFunction {
+    const word = Kind.integer(64)
+    const single = Kind.floating(32)
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const to = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const here = expectOk(f.addParameter(1, Kind.address(64)))
+    const there = expectOk(f.addParameter(1, Kind.address(64)))
+    f.startBlock(0)
+    const begin: [3]u64 = { expectOk(f.integer(64, 0)), from, to }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const one = expectOk(f.load(single, here, 0, 4))
+    const other = expectOk(f.load(single, here, 4, 4))
+    const product = expectOk(f.binary(Binary.Mul, one, other))
+    if (isWritten) { _ = expectOk(f.store(product, here, 0, 4)) }
+    const again = expectOk(f.load(single, here, 0, 4))
+    const sum = expectOk(f.binary(Binary.Add, product, again))
+    _ = expectOk(f.store(sum, there, 0, 4))
+    const more = expectOk(f.integer(64, 1))
+    const next = expectOk(f.binary(Binary.Add, i, more))
+    const further = expectOk(f.offset(here, step))
+    const beyond = expectOk(f.offset(there, 4))
+    const goes = expectOk(f.compare(Predicate.Ult, next, n))
+    const turn: [3]u64 = { next, further, beyond }
+    _ = expectOk(f.branchWith(goes, 1, turn[..], 2, nothing()))
+    f.startBlock(2)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    return f
+  }
+
+  // `do { for each k < count: to[count * i + k] = held(from[i] * (k + 9) - 100) } while (++i < n)`, where `from` has bytes and
+  // `to` numbers of `bits` bits. `held` keeps them from `low` to `high`, and tests what it was given both times if `isFlat`.
+  fn writingLoop(a: AllocRef, count: u64, bits: u64, low: u64, high: u64, isFlat: bool) -> SsaFunction {
+    const word = Kind.integer(64)
+    const number = Kind.integer(32)
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const to = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    f.startBlock(0)
+    const begin: [1]u64 = { expectOk(f.integer(64, 0)) }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const at = expectOk(f.indexed(from, i))
+    const byte = expectOk(f.load(Kind.integer(8), at, 0, 1))
+    const read = expectOk(f.cast(Cast.ZExt, byte, number))
+    const size = bits / 8
+    const all = expectOk(f.integer(64, count * size))
+    const place = expectOk(f.binary(Binary.Mul, i, all))
+    const there = expectOk(f.indexed(to, place))
+    const least = expectOk(f.integer(32, low))
+    const most = expectOk(f.integer(32, high))
+    const less = expectOk(f.integer(32, 100))
+    for (var k: u64 = 0; k < count; k++) {
+      const by = expectOk(f.integer(32, k + 9))
+      const product = expectOk(f.binary(Binary.Mul, read, by))
+      const value = expectOk(f.binary(Binary.Sub, product, less))
+      const isHigh = expectOk(f.compare(Predicate.Sgt, value, most))
+      const held = expectOk(f.select(isHigh, most, value))
+      const isLow = expectOk(f.compare(Predicate.Slt, isFlat ? value : held, least))
+      const made = expectOk(f.select(isLow, least, held))
+      const cut = expectOk(f.cast(Cast.Trunc, made, Kind.integer(@cast<usize>(bits))))
+      _ = expectOk(f.store(cut, there, k * size, 1))
+    }
+    const one = expectOk(f.integer(64, 1))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const goes = expectOk(f.compare(Predicate.Ult, next, n))
+    const turn: [1]u64 = { next }
+    _ = expectOk(f.branchWith(goes, 1, turn[..], 2, nothing()))
+    f.startBlock(2)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    return f
+  }
+}
+
+test "backend.ssa_loop_vectors follows addresses that step along, and reads once what a turn reads twice" {
+  const a = testAlloc()
+  for (var c = 0usize; c < 4; c++) {
+    // 2: a step that is no whole number of elements.
+    var f = steppingLoop(a, c == 1 ? 16u64 : c == 2 ? 10u64 : 8u64, c == 3)
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(vectorize(&mut f, &mut graph)) == (c < 2))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (c > 1) { continue }
+    // Two or four vectors for each that is written.
+    const made = tally(&f, &graph, ArchOperation.X86MultiplyAddWords)
+    expectTrue(made.writes > 0)
+    expectEqual(made.reads, made.writes * (c == 0 ? 2usize : 4usize))
+  }
+}
+
+test "backend.ssa_loop_vectors weaves bytes and halfwords, and packing holds them in their range" {
+  const a = testAlloc()
+  for (var count: u64 = 2; count <= 4; count++) {
+    for (var c = 0usize; c < 5; c++) {
+      const isByte = c < 3
+      // 2 and 4: packing holds in other bounds than these.
+      const high: u64 = c == 2 ? 254 : isByte ? 255 : c == 3 ? 32767 : 32766
+      var f = writingLoop(a, count, isByte ? 8u64 : 16u64, isByte ? 0u64 : 0xffff8000, high, c == 1)
+      var graph = expectOk(SsaGraph.of(a, &f))
+      expectTrue(expectOk(vectorize(&mut f, &mut graph)))
+      expectNone(expectOk(verify.check(a, &f)))
+      const made = tally(&f, &graph, ArchOperation.X86MultiplyAddWords)
+      // Two vectors of each product, of 16 bits.
+      expectEqual(made.counted, @cast<usize>(count) * 2)
+      expectEqual(made.writes, count == 3 ? 0usize : @cast<usize>(count) / (isByte ? 2usize : 1usize))
+      const packs = tally(&f, &graph, ArchOperation.GreaterMask)
+      expectTrue((packs.counted + packs.choices == 0) == (c != 2 && c != 4))
+    }
+  }
+}
+
 test "backend.ssa_loop_vectors takes a sum that goes through 64 bits and is read behind the loop" {
   // `for (i = 0; i < n; i++) { sum = (i32)((i64)sum + (from[i] ^ 5)) }`, and `return sum` without an argument of the block.
   const a = testAlloc()
@@ -2827,4 +3295,90 @@ test "backend.ssa_loop_vectors multiplies halves of 64 bits at once, without nar
   // Three products for each of two registers.
   expectTrue(halves == 6)
   expectTrue(others == 0)
+}
+
+static if (Build.isTest) {
+  // `for (c = 0; c < turns; c++) { v = from[c] * k; if (!isSigned) v = v & mask; to[c] += v; }` of doubles, where `to` is an
+  // array of the function or what its caller gives.
+  fn fewLoop(a: AllocRef, turns: u64, isOwn: bool) -> SsaFunction {
+    const word = Kind.integer(64)
+    const number = Kind.floating(64)
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(number)
+    const from = expectOk(f.argument(Kind.address(64)))
+    const other = expectOk(f.argument(Kind.address(64)))
+    const k = expectOk(f.argument(number))
+    const isSigned = expectOk(f.argument(Kind.integer(8)))
+    const s = expectOk(f.declareSlot(512, 8))
+    for (var b = 0usize; b < 6; b++) { _ = expectOk(f.newBlock()) }
+    const c = expectOk(f.addParameter(1, word))
+    const v = expectOk(f.addParameter(4, number))
+    f.startBlock(0)
+    const to = isOwn ? expectOk(f.slotAddress(s)) : other
+    const zero = expectOk(f.integer(64, 0))
+    const begin: [1]u64 = { zero }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const bound = expectOk(f.integer(64, turns))
+    const goes = expectOk(f.compare(Predicate.Ult, c, bound))
+    _ = expectOk(f.branchIf(goes, 2, 5))
+    f.startBlock(2)
+    const three = expectOk(f.integer(64, 3))
+    const place = expectOk(f.binary(Binary.Shl, c, three))
+    const at = expectOk(f.indexed(from, place))
+    const read = expectOk(f.load(number, at, 0, 8))
+    const part = expectOk(f.binary(Binary.Mul, read, k))
+    const no = expectOk(f.integer(8, 0))
+    const isKept = expectOk(f.compare(Predicate.Ne, isSigned, no))
+    const same: [1]u64 = { part }
+    _ = expectOk(f.branchWith(isKept, 4, same[..], 3, nothing()))
+    f.startBlock(3)
+    const held = expectOk(f.cast(Cast.Bitcast, part, word))
+    const mask = expectOk(f.integer(64, 0x7fffffffffffffff))
+    const size = expectOk(f.binary(Binary.And, held, mask))
+    const sized: [1]u64 = { expectOk(f.cast(Cast.Bitcast, size, number)) }
+    _ = expectOk(f.jumpWith(4, sized[..]))
+    f.startBlock(4)
+    const there = expectOk(f.indexed(to, place))
+    const before = expectOk(f.load(number, there, 0, 8))
+    const sum = expectOk(f.binary(Binary.Add, before, v))
+    _ = expectOk(f.store(sum, there, 0, 8))
+    const one = expectOk(f.integer(64, 1))
+    const back: [1]u64 = { expectOk(f.binary(Binary.Add, c, one)) }
+    _ = expectOk(f.jumpWith(1, back[..]))
+    f.startBlock(5)
+    const end = expectOk(f.load(number, to, 0, 8))
+    _ = expectOk(f.ret(end))
+    _ = expectOk(f.finish())
+    return f
+  }
+
+  fn takesFew(turns: u64, isOwn: bool) -> bool {
+    const a = testAlloc()
+    var f = fewLoop(a, turns, isOwn)
+    var graph = expectOk(SsaGraph.of(a, &f))
+    const isTaken = expectOk(vectorizeFew(&mut f, &mut graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    var products = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len && graph.reaches(b); i++) {
+        if let Operation.Binary { operation } = f.instructionRef(ids[i]).operation {
+          if (operation == Binary.Mul && f.instructionRef(ids[i]).kind.isVector()) { products++ }
+        }
+      }
+    }
+    expectTrue(products == (isTaken ? 1usize : 0usize))
+    return isTaken
+  }
+}
+
+test "backend.ssa_loop_vectors does a few turns two at a time" {
+  expectTrue(takesFew(4, true))
+  expectTrue(takesFew(2, true))
+  // One turn would be left, or there are too many for this.
+  expectTrue(!takesFew(3, true))
+  expectTrue(!takesFew(64, true))
+  // What the caller gives may be the same array one element on.
+  expectTrue(!takesFew(4, false))
 }
