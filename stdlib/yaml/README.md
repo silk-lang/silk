@@ -24,8 +24,11 @@ fn port(a: AllocRef, source: str) -> Option<u64> {
   `---` in column zero. A document may end with `...`. The `%YAML 1.2`
   version directive requires a document start marker.
 - Block mappings and sequences can be nested. Flow collections can span
-  lines and contain comments. Use spaces for indentation. Put a space
-  after the mapping colon and quote ambiguous strings for interoperability.
+  lines and contain comments. Use spaces for indentation. The colon of a
+  plain key needs a space behind it: the key of `{a:1}` is `a:1`, and has no
+  value. A key without a value is an error in a flow mapping, and so is
+  `key: value` directly in a flow sequence. Quote ambiguous strings for
+  interoperability.
 - Single quotes are doubled. Double quotes support JSON and YAML escapes
   including `\x`, `\u` and `\U`. Quoted lines and indented plain
   continuations fold line breaks. Literal and folded block scalars accept
