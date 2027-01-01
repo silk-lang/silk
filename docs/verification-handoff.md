@@ -33,7 +33,7 @@ build/stage1/silk --stdlib stdlib --root compiler/src -o "$silk" compiler/src/ma
 python3 tools/verify/gaps.py "$silk" --verify-only
 ```
 
-The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `73 questions, 0 broken, 21 open`, with the number of each kind. When an answer changes it prints that too. Omit `--verify-only` for the build and Valgrind rows too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
+The last command runs small programs for the gaps below. On an unchanged compiler it prints one line, `73 questions, 0 broken, 17 open`, with the number of each kind. When an answer changes it prints that too. Omit `--verify-only` for the build and Valgrind rows too. `gaps.py --list` shows all of them. Build a changed compiler under another name, so that you can compare the two. The names of the gaps below are those in the column `gap` of `tools/verify/gaps/expected.tsv`. A few have no program there, because one file cannot show them.
 
 ## Rules that must hold
 
@@ -109,9 +109,11 @@ Rust refuses two more that were on this list, so they need no change: a `&'a dyn
 
 Closures in one type: 0.05 s for 2<sup>10</sup>, 0.5 s for 2<sup>12</sup>, 1.9 s for 2<sup>13</sup>. That is the square of their number, with a small factor: `standsFor` (`lang/lifetimes.silk`) and the check of the limits (`borrow_check/regions.silk`) compare each closure with each.
 
+`silk verify` on loops inside each other: 0.24 s for 500, 1.2 s for 1,000, 4.1 s for 2,000. For each loop, `predict` and `mayRound` (`verify/exec.silk`) look at all writes of the loops inside it.
+
 | Gap | Time | Cause | Size |
 | --- | --- | --- | --- |
-| `large-constant-array-memory`, `verify-thousand-nested-loops-slow` | Only in generated code | | |
+| `large-constant-array-memory` | Only in generated code | | |
 
 ## Contracts that promise too little
 

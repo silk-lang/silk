@@ -126,7 +126,7 @@ MADE = {
     'slow_closures_in_type_ok.silk': lambda: closure_tree(5),
     'slow_wraps_with_drop.silk': lambda: wrapped(100, DROP),
     'slow_wraps_without_drop_ok.silk': lambda: wrapped(100, ''),
-    # 1000 loops inside each other take 10 seconds, once they no longer crash for the stack.
+    # 1000 loops inside each other took 20 seconds. The time still grows with the square of the depth.
     'slow_verify_loops.silk': lambda: nested_loops(1000),
     'slow_verify_loops_ok.silk': lambda: nested_loops(100),
     # A constant array of zeros takes six times its size of memory, and the time to fill it.
