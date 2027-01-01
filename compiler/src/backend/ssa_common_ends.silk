@@ -1,0 +1,348 @@
+//! Does once, where two ways meet, what both of them end with.
+//!
+//! `d < 256 ? code[d] : code[256 + (d >> 7)]` reads `code` on both ways. Read behind them, only the index is left to
+//! choose, which is a `select` and no branch that the processor has to guess. LLVM does this in
+//! `sinkCommonCodeFromPredecessors` of `SimplifyCFG.cpp`, and `FoldTwoEntryPHINode` then makes the choice.
+//!
+//! # When to use
+//! Late, when loops have their form, and followed by `ssa_control_flow.simplify`, which makes the `select`. Nothing
+//! is moved where that would not take what the ways still do.
+import backend.ssa_control_flow
+import backend.ssa_function { Binary, BlockExit, Cast, Operation, SsaFunction, expectNone as unexpected, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// Steps that one value has in common on both ways, at most.
+const MOST: usize = 6
+
+// Instructions that do the same on both ways, for parameter `parameter` of the block behind them. They differ in operand
+// `at` of the first and `other` of the second at most.
+struct Step { parameter: usize, first: usize, second: usize, at: usize, other: usize }
+
+fn isNumber(f: &SsaFunction, value: u64) -> bool {
+  const kind = f.kindOf(value)
+  return !kind.isVector() && kind.bits > 1 && kind.bits <= 64
+}
+
+// Whether `operation` is as cheap with a value as with a constant.
+fn takesValues(operation: Binary) -> bool {
+  return operation == Binary.Add || operation == Binary.Sub || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+}
+
+fn isTurnable(operation: Binary) -> bool {
+  return operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+}
+
+// Whether `address` lies in a local variable. Those stay apart, so that they can become values.
+fn isLocal(f: &SsaFunction, address: u64) -> bool {
+  var at = address
+  for (var hops = 0usize; hops < 8; hops++) {
+    const id = f.producerOf(at)
+    if (id == NOWHERE) { return false }
+    match f.instructionRef(id).operation {
+      Operation.SlotAddress { .. } => { return true },
+      Operation.Offset { .. } => {},
+      Operation.Index { .. } => {},
+      _ => { return false },
+    }
+    at = f.operandsOf(id)[0]
+  }
+  return true
+}
+
+// Whether `x` and `y` can be one instruction behind the ways.
+fn isAlike(f: &SsaFunction, x: usize, y: usize) -> bool {
+  const one = f.instructionRef(x)
+  const two = f.instructionRef(y)
+  if (one.operandCount != two.operandCount || one.resultCount() != 1 || two.resultCount() != 1 || !one.kind.equals(two.kind)
+    || !isNumber(f, one.result)) { return false }
+  match one.operation {
+    Operation.Load { offset, isVolatile, .. } => {
+      if let Operation.Load { offset: otherOffset, isVolatile: isOther, .. } = two.operation {
+        return offset == otherOffset && !isVolatile && !isOther && !isLocal(f, f.operandsOf(x)[0]) && !isLocal(f, f.operandsOf(y)[0])
+      }
+    },
+    Operation.Binary { operation } => {
+      if let Operation.Binary { operation: other } = two.operation { return operation == other && one.kind.isInteger() }
+    },
+    Operation.Cast { operation } => {
+      if let Operation.Cast { operation: other } = two.operation {
+        const from = f.operandsOf(x)[0]
+        return operation == other && (operation == Cast.ZExt || operation == Cast.SExt || operation == Cast.Trunc)
+          && f.kindOf(from).equals(f.kindOf(f.operandsOf(y)[0])) && isNumber(f, from)
+      }
+    },
+    Operation.Offset { offset } => {
+      if let Operation.Offset { offset: other } = two.operation { return offset == other }
+    },
+    Operation.Index { extent } => {
+      if let Operation.Index { extent: other } = two.operation { return extent == other }
+    },
+    _ => {},
+  }
+  return false
+}
+
+// The step that `x` and `y` are when they differ in one operand at most, which can be a value.
+fn stepOf(f: &SsaFunction, x: usize, y: usize) -> Option<Step> {
+  const ones = f.operandsOf(x)
+  const twos = f.operandsOf(y)
+  var step = Step { .parameter = 0, .first = x, .second = y, .at = NOWHERE, .other = NOWHERE }
+  if (ones.len == 1) {
+    if (ones[0] != twos[0]) {
+      step.at = 0
+      step.other = 0
+    }
+    return .Some(step)
+  }
+  if (ones[0] == twos[0]) {
+    if (ones[1] == twos[1]) { return .Some(step) }
+    step.at = 1
+    step.other = 1
+  } else if (ones[1] == twos[1]) {
+    step.at = 0
+    step.other = 0
+  }
+  if let Operation.Binary { operation } = f.instructionRef(x).operation {
+    if (step.at == NOWHERE && isTurnable(operation)) {
+      if (ones[0] == twos[1]) {
+        step.at = 1
+        step.other = 0
+      } else if (ones[1] == twos[0]) {
+        step.at = 0
+        step.other = 1
+      }
+    }
+    if (step.at != NOWHERE && !takesValues(operation) && (f.isConstant(ones[step.at]) || f.isConstant(twos[step.other]))) { return .None }
+  }
+  if (step.at == NOWHERE || !f.kindOf(ones[step.at]).equals(f.kindOf(twos[step.other]))) { return .None }
+  return .Some(step)
+}
+
+fn isIn(steps: &[Step], id: usize) -> bool {
+  for (var i = 0usize; i < steps.len; i++) {
+    if (steps[i].first == id || steps[i].second == id) { return true }
+  }
+  return false
+}
+
+// What the rest of `arm` costs without `steps`, or `usize.MAX` if it can't go in front of the branch. Nothing of
+// that writes to memory, so a load can move past it.
+fn costWithout(f: &SsaFunction, arm: usize, steps: &[Step]) -> usize {
+  const ids = f.block(arm).instructions.asSlice()
+  var cost = 0usize
+  var count = 0usize
+  for (var i = 0usize; i < ids.len; i++) {
+    if (f.instructionRef(ids[i]).removed || isIn(steps, ids[i])) { continue }
+    const more = ssa_control_flow.speculatableArmCost(f, ids[i])
+    if (more == NOWHERE) { return NOWHERE }
+    cost += more
+    count++
+  }
+  return count > 4 ? NOWHERE : cost
+}
+
+// Finds what the ways `x` and `y` to `join` have in common at their ends. Answers whether the branch can go then.
+fn plan(f: &SsaFunction, uses: &[usize], x: usize, y: usize, steps: &mut Vec<Step>) -> Result<bool, AllocError> {
+  const ones = f.block(x).edges.at(0).arguments.asSlice()
+  const twos = f.block(y).edges.at(0).arguments.asSlice()
+  var choices = 0usize
+  for (var p = 0usize; p < ones.len; p++) {
+    var one = ones[p]
+    var two = twos[p]
+    for (var depth = 0usize; depth < MOST && one != two; depth++) {
+      const first = f.producerOf(one)
+      const second = f.producerOf(two)
+      if (first == NOWHERE || second == NOWHERE || f.instructionRef(first).block != x || f.instructionRef(second).block != y
+        || uses[@cast<usize>(one)] != 1 || uses[@cast<usize>(two)] != 1 || !isAlike(f, first, second)) { break }
+      if let .Some(found) = stepOf(f, first, second) {
+        try steps.push(Step { .parameter = p, .first = first, .second = second, .at = found.at, .other = found.other })
+        if (found.at == NOWHERE) {
+          one = two
+          break
+        }
+        one = f.operandsOf(first)[found.at]
+        two = f.operandsOf(second)[found.other]
+      } else { break }
+    }
+    if (one == two) { continue }
+    if (!isNumber(f, one)) { return .Ok(false) }
+    choices++
+  }
+  if (steps.isEmpty() || choices > 2) { return .Ok(false) }
+  const cost = costWithout(f, x, steps.asSlice())
+  const other = costWithout(f, y, steps.asSlice())
+  return .Ok(cost <= 3 && other <= 3 && cost + other <= 4)
+}
+
+fn leastAlignment(f: &SsaFunction, step: &Step) -> Operation {
+  const operation = f.instructionRef(step.first).operation
+  if let Operation.Load { offset, alignment, .. } = operation {
+    if let Operation.Load { alignment: other, .. } = f.instructionRef(step.second).operation {
+      return Operation.Load { .offset = offset, .alignment = alignment < other ? alignment : other, .isVolatile = false }
+    }
+  }
+  return operation
+}
+
+fn move(f: &mut SsaFunction, x: usize, y: usize, join: usize, steps: &[Step]) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < steps.len; i++) {
+    const step = steps[i]
+    const isFirst = i == 0 || steps[i - 1].parameter != step.parameter
+    const isLast = i + 1 == steps.len || steps[i + 1].parameter != step.parameter
+    // What is next makes an operand of this one.
+    const operation = leastAlignment(f, &step)
+    f.setOperation(step.first, operation)
+    try f.moveInstruction(step.first, join, 0)
+    if (isFirst) {
+      const old = f.block(join).parameters.asSlice()[step.parameter]
+      const result = f.instructionRef(step.first).result
+      _ = try f.replaceAllUses(old, result)
+      const nothing = try f.constant(f.kindOf(old), 0)
+      f.setArgument(x, 0, step.parameter, nothing)
+      f.setArgument(y, 0, step.parameter, nothing)
+    }
+    if (isLast && step.at != NOWHERE) {
+      const one = f.operandsOf(step.first)[step.at]
+      const two = f.operandsOf(step.second)[step.other]
+      const chosen = try f.addParameter(join, f.kindOf(one))
+      try f.appendArgument(x, 0, one)
+      try f.appendArgument(y, 0, two)
+      f.setOperand(step.first, step.at, chosen)
+    }
+    f.remove(step.second)
+  }
+  return .Ok(true)
+}
+
+// Has the branch at `b` do what is left of its ways in front of it, so that only the choice remains.
+fn joinWays(f: &mut SsaFunction, b: usize, x: usize, y: usize, join: usize, isLoop: bool) -> Result<bool, AllocError> {
+  var ones = Vec<u64>.new(f.allocator())
+  try ones.pushSlice(f.block(x).edges.at(0).arguments.asSlice())
+  var twos = Vec<u64>.new(f.allocator())
+  try twos.pushSlice(f.block(y).edges.at(0).arguments.asSlice())
+  if (!ssa_control_flow.joinArgsEligible(f, join, ones.asSlice(), twos.asSlice(), isLoop)) { return .Ok(false) }
+  _ = try ssa_control_flow.hoistArmInstructions(f, x, b)
+  _ = try ssa_control_flow.hoistArmInstructions(f, y, b)
+  const condition = f.block(b).value
+  return f.setBranch(b, condition, join, ones.asSlice(), join, twos.asSlice())
+}
+
+/// Moves what both ways of a branch end with behind them, where a choice between operands is all that is left of
+/// the branch. Parameters that nothing reads any more stay. Answers whether it moved anything; the graph is an old one then.
+pub fn sink(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.hasIndirectBranch()) { return .Ok(false) }
+  var uses = Vec<usize>.new(f.allocator())
+  var steps = Vec<Step>.new(f.allocator())
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const block = f.block(b)
+    if (block.exit != BlockExit.Branch || block.expected != unexpected) { continue }
+    const x = block.edges.at(0).block
+    const y = block.edges.at(1).block
+    if (x == y || f.block(x).exit != BlockExit.Jump || f.block(y).exit != BlockExit.Jump || f.block(x).instructions.isEmpty()
+      || f.block(y).instructions.isEmpty()) { continue }
+    const join = f.block(x).edges.at(0).block
+    if (f.block(y).edges.at(0).block != join || join == b || f.block(join).parameters.isEmpty() || !graph.reaches(b)
+      || graph.predecessorsOf(join).len != 2 || graph.predecessorsOf(x).len != 1 || graph.predecessorsOf(y).len != 1) { continue }
+    if (uses.isEmpty()) { uses = try f.liveUseCounts() }
+    steps.clear()
+    // New values have no count, so what was moved once stays for this time.
+    if (!try plan(f, uses.asSlice(), x, y, &mut steps)) { continue }
+    _ = try move(f, x, y, join, steps.asSlice())
+    _ = try joinWays(f, b, x, y, join, graph.hasBackEdge())
+    uses.clear()
+    changed = true
+  }
+  if (changed) { _ = try f.compact() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_common_ends reads a table once behind both ways" {
+  // `n < 256 ? table[n] : table[256 + (n >> 7)]` as 32 bits. 0: as it is. 1: a store on one way. 2: a volatile read.
+  const word = Kind.integer(32)
+  const wide = Kind.integer(64)
+  const byte = Kind.integer(8)
+  for (var round = 0usize; round < 3; round++) {
+    const a = testAlloc()
+    var f = expectOk(SsaFunction.make(a, "code", 64))
+    f.setResult(word)
+    const table = expectOk(f.argument(f.addressKind()))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const value = expectOk(f.addParameter(3, word))
+    f.startBlock(0)
+    const limit = expectOk(f.integer(32, 256))
+    const isNear = expectOk(f.compare(Predicate.Ult, n, limit))
+    _ = expectOk(f.branchIf(isNear, 1, 2))
+    f.startBlock(1)
+    const at = expectOk(f.cast(Cast.ZExt, n, wide))
+    const place = expectOk(f.indexed(table, at))
+    const read = round == 2 ? expectOk(f.loadVolatile(byte, place, 0, 1)) : expectOk(f.load(byte, place, 0, 1))
+    if (round == 1) { _ = expectOk(f.store(n, table, 0, 4)) }
+    const first: [1]u64 = { expectOk(f.cast(Cast.ZExt, read, word)) }
+    _ = expectOk(f.jumpWith(3, first[..]))
+    f.startBlock(2)
+    const seven = expectOk(f.integer(32, 7))
+    const high = expectOk(f.binary(Binary.LShr, n, seven))
+    const sum = expectOk(f.binary(Binary.Add, high, limit))
+    const farAt = expectOk(f.cast(Cast.ZExt, sum, wide))
+    const farPlace = expectOk(f.indexed(table, farAt))
+    const farRead = expectOk(f.load(byte, farPlace, 0, 1))
+    const second: [1]u64 = { expectOk(f.cast(Cast.ZExt, farRead, word)) }
+    _ = expectOk(f.jumpWith(3, second[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(value))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(sink(&mut f, &graph)) == (round == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (round != 0) { continue }
+    // Both edges go to the end, with the index in 32 bits. The shift and the sum are in front of them.
+    expectEqual(f.block(0).instructions.len(), 3usize)
+    expectEqual(f.block(1).instructions.len(), 4usize)
+    for (var e = 0usize; e < 2; e++) {
+      expectEqual(f.block(0).edges.at(e).block, 1usize)
+      expectEqual(f.block(0).edges.at(e).arguments.asSlice()[1], e == 0 ? n : sum)
+    }
+  }
+}
+
+test "backend.ssa_common_ends chooses an operand where the rest agrees" {
+  // `c ? 7 * (x ^ y) : (x + y) * 7` has the product in common. `c ? x << 3 : x << y` keeps its ways: a count
+  // that is a value costs more.
+  const word = Kind.integer(32)
+  for (var round = 0usize; round < 2; round++) {
+    const a = testAlloc()
+    var f = expectOk(SsaFunction.make(a, "product", 64))
+    f.setResult(word)
+    const x = expectOk(f.argument(word))
+    const y = expectOk(f.argument(word))
+    const c = expectOk(f.argument(Kind.flag()))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const value = expectOk(f.addParameter(3, word))
+    f.startBlock(0)
+    const seven = expectOk(f.integer(32, 7))
+    _ = expectOk(f.branchIf(c, 1, 2))
+    f.startBlock(1)
+    const mixed = expectOk(f.binary(Binary.Xor, x, y))
+    const first: [1]u64 = { round == 0 ? expectOk(f.binary(Binary.Mul, seven, mixed)) : expectOk(f.binary(Binary.Shl, mixed, seven)) }
+    _ = expectOk(f.jumpWith(3, first[..]))
+    f.startBlock(2)
+    const sum = round == 0 ? expectOk(f.binary(Binary.Add, x, y)) : mixed
+    const second: [1]u64 = { round == 0 ? expectOk(f.binary(Binary.Mul, sum, seven)) : expectOk(f.binary(Binary.Shl, x, y)) }
+    _ = expectOk(f.jumpWith(3, second[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(value))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(sink(&mut f, &graph)) == (round == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (round == 0) { expectEqual(f.block(1).instructions.len(), 1usize) }
+  }
+}
