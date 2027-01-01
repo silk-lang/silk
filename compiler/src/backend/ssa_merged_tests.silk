@@ -1,0 +1,840 @@
+//! Makes one comparison of two that are asked together.
+//!
+//! # When to use
+//! Run [`merge`] late in a speed build for x86-64, when no pass looks for the usual forms of tests anymore, and
+//! merge blocks and follow the graph after it when it answers that it changed the blocks.
+//!
+//! # Details
+//! `!a && !b` asks whether `a | b` is zero, `(x & 7) == 0 && (x & 48) == 0` whether `x & 55` is, `n != 0 && n <= 16`
+//! whether `n - 1` is below 16, and `c` is a letter if `(c - 65) & ~32` is below 26. This holds where the two answers
+//! make a number ([`mergeValues`]) as well as where two branches leave by the same way out ([`mergeBranches`]), and
+//! there it saves a branch. Values that are only known in the second block stay there. Two fields that are read
+//! for it are the matter of `ssa_joint_tests`.
+//!
+//! LLVM does this in `InstCombineAndOrXor.cpp` (`foldLogOpOfMaskedICmps`, `foldAndOrOfICmpsUsingRanges`,
+//! `foldSignBitTest` and the cases in `foldAndOrOfICmps`), after `FoldBranchToCommonDest` in `SimplifyCFG.cpp`
+//! made one condition of two branches.
+import backend.ssa_function {
+  Binary,
+  BlockExit,
+  Cast,
+  Edge,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  expectFalse,
+  expectNone,
+  expectTrue,
+  masked,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction { rareBlocks }
+import backend.ssa_value_numbering { inverse }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_dead_code { eliminate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone as expectAbsent, expectOk, expectTrue as check, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most instructions the second block may have for its test.
+const FEW: usize = 3
+
+// Whether `value & mask` is `want`.
+struct Bits {
+  value: u64,
+  mask: u64,
+  want: u64,
+}
+
+// Whether `value - low` is below `count`, which is neither zero nor all there are.
+struct Range {
+  value: u64,
+  low: u64,
+  count: u64,
+}
+
+enum Joined {
+  Alone,
+  Either,
+  Both,
+  // The bits that differ in `x` and `y` or in `v` and `w`.
+  Differences,
+}
+
+// The comparison of `((x op y) - low) & mask` with `limit`.
+struct Question {
+  how: Joined,
+  x: u64,
+  y: u64,
+  v: u64,
+  w: u64,
+  mask: u64,
+  low: u64,
+  predicate: Predicate,
+  limit: u64,
+}
+
+fn onesOf(bits: usize) -> u64 { return masked(~0u64, bits) }
+
+fn isSingle(bits: u64) -> bool { return bits != 0 && (bits & (bits - 1)) == 0 }
+
+// The comparison that makes `value`, of two integers of which the second may have to be constant.
+fn comparisonOf(f: &SsaFunction, value: u64, constant: bool) -> usize {
+  const id = f.producerOf(value)
+  if (id == NOTHING) { return NOTHING }
+  if let Operation.Compare { .. } = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    const kind = f.kindOf(ops[0])
+    if (kind.isVector() || !kind.isInteger() || kind.bits < 8 || kind.bits > 64 || f.isConstant(ops[0])) { return NOTHING }
+    if (constant && !f.isBits(ops[1])) { return NOTHING }
+    return id
+  }
+  return NOTHING
+}
+
+fn predicateOf(f: &SsaFunction, compare: usize, holds: bool) -> Predicate {
+  if let Operation.Compare { predicate } = f.instructionRef(compare).operation { return holds ? predicate : inverse(predicate) }
+  return Predicate.Eq
+}
+
+// A comparison with a constant, of the number itself where that was widened first: C asks for bytes as `int`s.
+struct Plain {
+  value: u64,
+  predicate: Predicate,
+  limit: u64,
+  isKnown: bool,
+}
+
+fn plainOf(f: &SsaFunction, compare: usize, holds: bool) -> Plain {
+  const ops = f.operandsOf(compare)
+  const bits = f.kindOf(ops[0]).bits
+  var plain = Plain { .value = ops[0], .predicate = predicateOf(f, compare, holds), .limit = masked(f.constantOf(ops[1]).low, bits), .isKnown = false }
+  const id = f.producerOf(ops[0])
+  if (id == NOTHING) { return plain }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)[0]
+    const kind = f.kindOf(from)
+    if (operation != Cast.ZExt || kind.isVector() || !kind.isInteger() || kind.bits < 8) { return plain }
+    // Another number is above or below all of these.
+    if (plain.limit > onesOf(kind.bits)) {
+      plain.isKnown = true
+      return plain
+    }
+    plain.value = from
+    plain.predicate = match plain.predicate {
+      Predicate.Slt => Predicate.Ult,
+      Predicate.Sle => Predicate.Ule,
+      Predicate.Sgt => Predicate.Ugt,
+      Predicate.Sge => Predicate.Uge,
+      _ => plain.predicate,
+    }
+  }
+  return plain
+}
+
+// The constant that `operation` combines with a value to make `value`; `from` is set to that value.
+fn stepOf(f: &SsaFunction, value: u64, operation: Binary, from: &mut u64) -> u64 {
+  const id = f.producerOf(value)
+  if (id == NOTHING) { return none() }
+  if let Operation.Binary { operation: found } = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    if (found != operation || ops.len != 2 || !f.isBits(ops[1])) { return none() }
+    *from = ops[0]
+    return ops[1]
+  }
+  return none()
+}
+
+fn bitsAsked(f: &SsaFunction, compare: usize, holds: bool) -> Option<Bits> {
+  const plain = plainOf(f, compare, holds)
+  if (plain.isKnown) { return .None }
+  const bits = f.kindOf(plain.value).bits
+  const ones = onesOf(bits)
+  const sign = 1u64 << (bits - 1)
+  const limit = plain.limit
+  const predicate = plain.predicate
+  var asked = Bits { .value = plain.value, .mask = ones, .want = limit }
+  const mask = stepOf(f, plain.value, Binary.And, &mut asked.value)
+  if (mask != none()) { asked.mask = masked(f.constantOf(mask).low, bits) }
+  if (predicate == Predicate.Eq) {
+    if ((limit & ~asked.mask) != 0) { return .None }
+    return .Some(asked)
+  }
+  if (predicate == Predicate.Ne) {
+    if (!isSingle(asked.mask) || (limit != 0 && limit != asked.mask)) { return .None }
+    asked.want = asked.mask ^ limit
+    return .Some(asked)
+  }
+  if (mask != none()) { return .None }
+  if ((predicate == Predicate.Slt && limit == 0) || (predicate == Predicate.Sle && limit == ones)) {
+    return .Some(Bits { .value = plain.value, .mask = sign, .want = sign })
+  }
+  if ((predicate == Predicate.Sge && limit == 0) || (predicate == Predicate.Sgt && limit == ones)) {
+    return .Some(Bits { .value = plain.value, .mask = sign, .want = 0 })
+  }
+  if (predicate == Predicate.Ult && isSingle(limit)) {
+    return .Some(Bits { .value = plain.value, .mask = ones & ~(limit - 1), .want = 0 })
+  }
+  return .None
+}
+
+fn rangeAsked(f: &SsaFunction, compare: usize, holds: bool) -> Option<Range> {
+  const plain = plainOf(f, compare, holds)
+  if (plain.isKnown) { return .None }
+  const bits = f.kindOf(plain.value).bits
+  const ones = onesOf(bits)
+  const sign = 1u64 << (bits - 1)
+  const limit = plain.limit
+  const predicate = plain.predicate
+  var asked = Range { .value = plain.value, .low = 0, .count = 0 }
+  // A count of zero stands for no number and for all of them, and then the answer is known.
+  match predicate {
+    Predicate.Eq => {
+      asked.low = limit
+      asked.count = 1
+    },
+    Predicate.Ne => {
+      asked.low = limit + 1
+      asked.count = ones
+    },
+    Predicate.Ult => { asked.count = limit },
+    Predicate.Ule => { asked.count = limit + 1 },
+    Predicate.Ugt => {
+      asked.low = limit + 1
+      asked.count = ones - limit
+    },
+    Predicate.Uge => {
+      asked.low = limit
+      asked.count = 0 - limit
+    },
+    Predicate.Slt => {
+      asked.low = sign
+      asked.count = limit - sign
+    },
+    Predicate.Sle => {
+      asked.low = sign
+      asked.count = limit + 1 - sign
+    },
+    Predicate.Sgt => {
+      asked.low = limit + 1
+      asked.count = sign - 1 - limit
+    },
+    Predicate.Sge => {
+      asked.low = limit
+      asked.count = sign - limit
+    },
+    _ => { return .None },
+  }
+  const added = stepOf(f, plain.value, Binary.Add, &mut asked.value)
+  if (added != none()) {
+    asked.low -= f.constantOf(added).low
+  } else {
+    const taken = stepOf(f, plain.value, Binary.Sub, &mut asked.value)
+    if (taken != none()) { asked.low += f.constantOf(taken).low }
+  }
+  asked.low = masked(asked.low, bits)
+  asked.count = masked(asked.count, bits)
+  if (asked.count == 0) { return .None }
+  return .Some(asked)
+}
+
+fn bitsQuestion(how: Joined, x: u64, y: u64, mask: u64, want: u64, predicate: Predicate) -> Question {
+  return Question { .how = how, .x = x, .y = y, .v = none(), .w = none(), .mask = mask, .low = 0, .predicate = predicate, .limit = want }
+}
+
+fn bothBits(f: &SsaFunction, one: &Bits, other: &Bits) -> Option<Question> {
+  const kind = f.kindOf(one.value)
+  const ones = onesOf(kind.bits)
+  const sign = 1u64 << (kind.bits - 1)
+  if (one.value == other.value) {
+    // What asks for all bits decides the other question alone.
+    if (one.mask == ones || other.mask == ones || ((one.want ^ other.want) & one.mask & other.mask) != 0) { return .None }
+    return .Some(bitsQuestion(Joined.Alone, one.value, none(), one.mask | other.mask, one.want | other.want, Predicate.Eq))
+  }
+  if (!kind.equals(f.kindOf(other.value)) || one.mask != other.mask || one.want != other.want) { return .None }
+  if (one.want == 0) {
+    if (one.mask == sign) { return .Some(bitsQuestion(Joined.Either, one.value, other.value, ones, 0, Predicate.Sge)) }
+    return .Some(bitsQuestion(Joined.Either, one.value, other.value, one.mask, 0, Predicate.Eq))
+  }
+  if (!isSingle(one.mask)) { return .None }
+  if (one.mask == sign) { return .Some(bitsQuestion(Joined.Both, one.value, other.value, ones, 0, Predicate.Slt)) }
+  return .Some(bitsQuestion(Joined.Both, one.value, other.value, one.mask, 0, Predicate.Ne))
+}
+
+fn rangeQuestion(value: u64, mask: u64, low: u64, count: u64, holds: bool) -> Question {
+  const isOne = count == 1
+  return Question {
+    .how = Joined.Alone,
+    .x = value,
+    .y = none(),
+    .v = none(),
+    .w = none(),
+    .mask = mask,
+    .low = isOne ? 0 : low,
+    .predicate = isOne ? (holds ? Predicate.Eq : Predicate.Ne) : (holds ? Predicate.Ult : Predicate.Uge),
+    .limit = isOne ? low : count,
+  }
+}
+
+// The numbers in both ranges, if they are one range again, or if what neither has are two ranges one bit apart.
+fn bothRanges(f: &SsaFunction, one: &Range, other: &Range) -> Option<Question> {
+  if (one.value != other.value) { return .None }
+  const bits = f.kindOf(one.value).bits
+  const ones = onesOf(bits)
+  // Counted from where the first begins.
+  const from = masked(other.low - one.low, bits)
+  const room = ones - from
+  // How far the second goes on past the last number, at the first again.
+  const beyond = other.count - 1 > room ? other.count - 1 - room : 0u64
+  if (from < one.count) {
+    if (beyond == 0) {
+      const left = one.count - from
+      return .Some(rangeQuestion(one.value, ones, other.low, other.count < left ? other.count : left, true))
+    }
+  } else {
+    if (beyond == 0) { return .None }
+    return .Some(rangeQuestion(one.value, ones, one.low, beyond < one.count ? beyond : one.count, true))
+  }
+  // Without the numbers from `low` on, as many each time.
+  const count = masked(0 - one.count, bits)
+  if (count != masked(0 - other.count, bits)) { return .None }
+  const first = masked(one.low + one.count, bits)
+  const second = masked(other.low + other.count, bits)
+  const isUp = isSingle(masked(second - first, bits))
+  const apart = masked(isUp ? second - first : first - second, bits)
+  if (!isSingle(apart) || count > apart) { return .None }
+  var question = rangeQuestion(one.value, ones & ~apart, isUp ? first : second, count, false)
+  if (count == 1) {
+    question.low = isUp ? first : second
+    question.limit = 0
+  }
+  return .Some(question)
+}
+
+// The one question whose answer is yes if the comparison `one` answers `first` and `other` answers `second`.
+// `differences` allows one that takes more than it saves where there is a branch.
+fn both(f: &SsaFunction, one: usize, first: bool, other: usize, second: bool, differences: bool) -> Option<Question> {
+  const a = f.operandsOf(one)
+  const b = f.operandsOf(other)
+  if (f.isBits(a[1]) && f.isBits(b[1])) {
+    if let .Some(left) = bitsAsked(f, one, first) {
+      if let .Some(right) = bitsAsked(f, other, second) {
+        if let .Some(question) = bothBits(f, &left, &right) { return .Some(question) }
+      }
+    }
+    if let .Some(left) = rangeAsked(f, one, first) {
+      if let .Some(right) = rangeAsked(f, other, second) {
+        if let .Some(question) = bothRanges(f, &left, &right) { return .Some(question) }
+      }
+    }
+  }
+  if (!differences || !f.kindOf(a[0]).equals(f.kindOf(b[0]))) { return .None }
+  if (predicateOf(f, one, first) != Predicate.Eq || predicateOf(f, other, second) != Predicate.Eq) { return .None }
+  // The same number twice is another one's choice.
+  if (a[0] == b[0] && f.isBits(a[1]) && f.isBits(b[1])) { return .None }
+  var question = bitsQuestion(Joined.Differences, a[0], a[1], onesOf(f.kindOf(a[0]).bits), 0, Predicate.Eq)
+  question.v = b[0]
+  question.w = b[1]
+  return .Some(question)
+}
+
+// Where the next instruction goes.
+struct Cursor {
+  block: usize,
+  at: usize,
+  place: u64,
+}
+
+fn put(f: &mut SsaFunction, cursor: &mut Cursor, operation: Operation, kind: Kind, left: u64, right: u64) -> Result<u64, AllocError> {
+  const operands: [2]u64 = { left, right }
+  const made = try f.insertInstruction(cursor.block, cursor.at, operation, kind, operands[..], cursor.place)
+  cursor.at++
+  return .Ok(made)
+}
+
+fn differing(f: &mut SsaFunction, cursor: &mut Cursor, kind: Kind, left: u64, right: u64) -> Result<u64, AllocError> {
+  if (f.isBits(right) && f.constantOf(right).low == 0) { return .Ok(left) }
+  return put(f, cursor, Operation.Binary { .operation = Binary.Xor }, kind, left, right)
+}
+
+// Makes the answer to `question`, or its opposite, at `cursor`.
+fn ask(f: &mut SsaFunction, cursor: &mut Cursor, question: &Question, holds: bool) -> Result<u64, AllocError> {
+  const kind = f.kindOf(question.x)
+  const ones = onesOf(kind.bits)
+  var value = question.x
+  if (question.how == Joined.Either) {
+    value = try put(f, cursor, Operation.Binary { .operation = Binary.Or }, kind, value, question.y)
+  } else if (question.how == Joined.Both) {
+    value = try put(f, cursor, Operation.Binary { .operation = Binary.And }, kind, value, question.y)
+  } else if (question.how == Joined.Differences) {
+    const first = try differing(f, cursor, kind, value, question.y)
+    const second = try differing(f, cursor, kind, question.v, question.w)
+    value = try put(f, cursor, Operation.Binary { .operation = Binary.Or }, kind, first, second)
+  }
+  if (question.low != 0) {
+    const step = try f.constant(kind, masked(0 - question.low, kind.bits))
+    value = try put(f, cursor, Operation.Binary { .operation = Binary.Add }, kind, value, step)
+  }
+  if (question.mask != ones) {
+    const mask = try f.constant(kind, question.mask)
+    value = try put(f, cursor, Operation.Binary { .operation = Binary.And }, kind, value, mask)
+  }
+  const limit = try f.constant(kind, question.limit)
+  const predicate = holds ? question.predicate : inverse(question.predicate)
+  return put(f, cursor, Operation.Compare { .predicate = predicate }, Kind.flag(), value, limit)
+}
+
+// Two answers that one instruction joins: whether it is one (or, if not `holds`, zero) when the comparison `one`
+// answers `first` and `other` answers `second`.
+struct Pair {
+  one: usize,
+  first: bool,
+  other: usize,
+  second: bool,
+  holds: bool,
+}
+
+// The flag that is widened to `value`, or `value` itself if it is one.
+fn flagOf(f: &SsaFunction, value: u64) -> u64 {
+  if (f.kindOf(value).bits == 1) { return value }
+  const id = f.producerOf(value)
+  if (id == NOTHING) { return none() }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)[0]
+    if (operation == Cast.ZExt && f.kindOf(from).bits == 1 && !f.kindOf(from).isVector()) { return from }
+  }
+  return none()
+}
+
+fn pairOf(f: &SsaFunction, uses: &[usize], instruction: usize) -> Option<Pair> {
+  const found = f.instructionRef(instruction)
+  if (found.removed || found.kind.isVector() || !found.kind.isInteger() || found.kind.bits > 64) { return .None }
+  const ops = f.operandsOf(instruction)
+  var flag = none()
+  var other = none()
+  // `value` is one if both answers are `first` and `second`.
+  var first = true
+  var second = true
+  var holds = true
+  if let Operation.Select = found.operation {
+    flag = ops[0]
+    const isLast = f.isBits(ops[2])
+    const fixed = isLast ? ops[2] : ops[1]
+    other = isLast ? ops[1] : ops[2]
+    if (!f.isBits(fixed) || f.isConstant(other) || f.kindOf(flag).isVector()) { return .None }
+    const bits = masked(f.constantOf(fixed).low, found.kind.bits)
+    if (bits > 1) { return .None }
+    // `c ? x : 0` is one if both are, and `c ? 1 : x` is not one if neither is.
+    first = isLast
+    second = bits == 0
+    holds = bits == 0
+  } else if let Operation.Binary { operation } = found.operation {
+    if (found.kind.bits != 1 || (operation != Binary.And && operation != Binary.Or)) { return .None }
+    flag = ops[0]
+    other = ops[1]
+    first = operation == Binary.And
+    second = first
+    holds = first
+  } else {
+    return .None
+  }
+  const answer = flagOf(f, other)
+  if (answer == none() || answer == flag) { return .None }
+  // What another reader needs stays, and nothing would be saved.
+  if (uses[@cast<usize>(flag)] > 1 || uses[@cast<usize>(other)] > 1 || uses[@cast<usize>(answer)] > 1) { return .None }
+  const left = comparisonOf(f, flag, false)
+  const right = comparisonOf(f, answer, false)
+  if (left == NOTHING || right == NOTHING) { return .None }
+  return .Some(Pair { .one = left, .first = first, .other = right, .second = second, .holds = holds })
+}
+
+// The most choices that may read an answer which is part of a merged one.
+const CHOICES: usize = 4
+
+// `a ? (b ? x : y) : y`, which chooses `x` if both say so, as two `if`s
+// around one update leave it. LLVM has it in `InstCombinerImpl::visitSelectInst`.
+struct Chain {
+  one: usize,
+  first: bool,
+  other: usize,
+  second: bool,
+  chosen: u64,
+  otherwise: u64,
+}
+
+fn chainOf(f: &SsaFunction, uses: &[usize], instruction: usize) -> Option<Chain> {
+  const ops = f.operandsOf(instruction)
+  if (f.kindOf(ops[0]).isVector()) { return .None }
+  const left = comparisonOf(f, ops[0], true)
+  if (left == NOTHING || uses[@cast<usize>(ops[0])] > CHOICES) { return .None }
+  for (var side = 1usize; side < 3; side++) {
+    const common = ops[3 - side]
+    const id = f.producerOf(ops[side])
+    if (id == NOTHING || uses[@cast<usize>(ops[side])] != 1) { continue }
+    if let Operation.Select = f.instructionRef(id).operation {
+      const inner = f.operandsOf(id)
+      if (f.kindOf(inner[0]).isVector() || (inner[1] == common) == (inner[2] == common)) { continue }
+      const right = comparisonOf(f, inner[0], true)
+      if (right == NOTHING || right == left || uses[@cast<usize>(inner[0])] > CHOICES) { continue }
+      const isFirst = inner[2] == common
+      return .Some(Chain {
+        .one = left, .first = side == 1, .other = right, .second = isFirst, .chosen = isFirst ? inner[1] : inner[2], .otherwise = common
+      })
+    }
+  }
+  return .None
+}
+
+// Equal bits of two numbers: `(a & m) == (b & m)` and `a >> n == b >> n` ask for the differences once, as
+// `foldICmpBinOp` and `foldICmpEquality` in LLVM's `InstCombineCompares.cpp`.
+fn partsDiffer(f: &SsaFunction, uses: &[usize], compare: usize) -> Option<Question> {
+  const predicate = predicateOf(f, compare, true)
+  if (predicate != Predicate.Eq && predicate != Predicate.Ne) { return .None }
+  const ops = f.operandsOf(compare)
+  const kind = f.kindOf(ops[0])
+  if (kind.isVector() || !kind.isInteger() || kind.bits < 8 || kind.bits > 64 || ops[0] == ops[1]) { return .None }
+  if (f.isConstant(ops[0]) || f.isConstant(ops[1]) || uses[@cast<usize>(ops[0])] != 1 || uses[@cast<usize>(ops[1])] != 1) { return .None }
+  const sign = 1u64 << (kind.bits - 1)
+  for (var way = 0usize; way < 2; way++) {
+    const operation = way == 0 ? Binary.And : Binary.LShr
+    var x = 0u64
+    var y = 0u64
+    const left = stepOf(f, ops[0], operation, &mut x)
+    const right = stepOf(f, ops[1], operation, &mut y)
+    if (left == none() || right == none() || !f.kindOf(x).equals(f.kindOf(y)) || !f.kindOf(x).equals(kind)) { continue }
+    const by = f.constantOf(left).low
+    if (by != f.constantOf(right).low || (way == 1 && (by == 0 || by >= @cast<u64>(kind.bits)))) { continue }
+    var question = bitsQuestion(Joined.Differences, x, y, onesOf(kind.bits), 0, predicate)
+    if (way == 0) { question.mask = masked(by, kind.bits) }
+    else if ((1u64 << by) == sign) { question.predicate = predicate == Predicate.Eq ? Predicate.Sge : Predicate.Slt }
+    else {
+      question.predicate = predicate == Predicate.Eq ? Predicate.Ult : Predicate.Uge
+      question.limit = 1u64 << by
+    }
+    return .Some(question)
+  }
+  return .None
+}
+
+fn mergeValues(f: &mut SsaFunction, graph: &SsaGraph, uses: &mut Vec<usize>) -> Result<bool, AllocError> {
+  var changed = false
+  const blocks = f.blockCount()
+  for (var b = 0usize; b < blocks; b++) {
+    if (!graph.reaches(b)) { continue }
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      const operation = f.instructionRef(id).operation
+      const result = f.instructionRef(id).result
+      var cursor = Cursor { .block = b, .at = i, .place = f.instructionRef(id).place }
+      var flag = none()
+      if let Operation.Compare { .. } = operation {
+        if let .Some(question) = partsDiffer(f, uses.asSlice(), id) {
+          const kind = f.kindOf(question.x)
+          const value = try put(f, &mut cursor, Operation.Binary { .operation = Binary.Xor }, kind, question.x, question.y)
+          var alone = question
+          alone.how = Joined.Alone
+          alone.x = value
+          flag = try ask(f, &mut cursor, &alone, true)
+        }
+      } else if let .Some(pair) = pairOf(f, uses.asSlice(), id) {
+        const isNumber = f.instructionRef(id).kind.bits > 1
+        if let .Some(question) = both(f, pair.one, pair.first, pair.other, pair.second, isNumber) {
+          flag = try ask(f, &mut cursor, &question, pair.holds)
+          if (isNumber) {
+            const kind = f.instructionRef(id).kind
+            const operands: [1]u64 = { flag }
+            flag = try f.insertInstruction(b, cursor.at, Operation.Cast { .operation = Cast.ZExt }, kind, operands[..], cursor.place)
+            cursor.at++
+          }
+        }
+      } else if let Operation.Select = operation {
+        if let .Some(chain) = chainOf(f, uses.asSlice(), id) {
+          if let .Some(question) = both(f, chain.one, chain.first, chain.other, chain.second, false) {
+            const answer = try ask(f, &mut cursor, &question, true)
+            const kind = f.instructionRef(id).kind
+            const operands: [3]u64 = { answer, chain.chosen, chain.otherwise }
+            flag = try f.insertInstruction(b, cursor.at, Operation.Select, kind, operands[..], cursor.place)
+            cursor.at++
+          }
+        }
+      }
+      if (flag == none()) { continue }
+      _ = try f.replaceAllUses(result, flag)
+      const now = f.valueCount()
+      const before = uses.len()
+      try uses.pushRepeated(1usize, now - before)
+      const readers = uses.asSlice()[@cast<usize>(result)]
+      uses.asMutSlice()[@cast<usize>(flag)] = readers
+      // The cursor stands where the old instruction is now.
+      f.remove(id)
+      i = cursor.at
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
+fn sameEdge(one: &Edge, other: &Edge) -> bool {
+  const left = one.arguments.asSlice()
+  const right = other.arguments.asSlice()
+  if (one.block != other.block || left.len != right.len) { return false }
+  for (var i = 0usize; i < left.len; i++) { if (left[i] != right[i]) { return false } }
+  return true
+}
+
+fn isMadeIn(f: &SsaFunction, value: u64, block: usize) -> bool {
+  if (value == none() || f.isConstant(value)) { return false }
+  const id = f.producerOf(value)
+  return id != NOTHING && f.instructionRef(id).block == block
+}
+
+// Whether all that `block` does is to make its condition.
+fn onlyAsks(f: &SsaFunction, uses: &[usize], block: usize) -> bool {
+  const listed = f.block(block).instructions.asSlice()
+  var count = 0usize
+  for (var i = 0usize; i < listed.len; i++) {
+    const inst = f.instructionRef(listed[i])
+    if (inst.removed) { continue }
+    count++
+    if (count > FEW || inst.result == none() || uses[@cast<usize>(inst.result)] != 1) { return false }
+    match inst.operation {
+      Operation.Binary { operation } => {
+        if (operation != Binary.And && operation != Binary.Add && operation != Binary.Sub) { return false }
+      },
+      Operation.Cast { operation } => { if (operation != Cast.ZExt) { return false } },
+      Operation.Compare { .. } => { continue },
+      _ => { return false },
+    }
+  }
+  return count > 0
+}
+
+// The way out that `block` and the one after it share, as the edge of `block`, if the shape is right.
+fn sharedEdge(f: &SsaFunction, graph: &SsaGraph, block: usize) -> usize {
+  const first = f.block(block)
+  if (first.exit != BlockExit.Branch || comparisonOf(f, first.value, true) == NOTHING) { return NOTHING }
+  const edges = first.edges.asSlice()
+  if (edges[0].block == edges[1].block) { return NOTHING }
+  for (var out = 0usize; out < 2; out++) {
+    const next = edges[1 - out].block
+    if (next == block || next == 0) { continue }
+    const second = f.block(next)
+    if (second.exit != BlockExit.Branch || second.addressTag != 0 || !second.parameters.isEmpty()) { continue }
+    if (graph.predecessorsOf(next).len != 1 || comparisonOf(f, second.value, true) == NOTHING) { continue }
+    const ways = second.edges.asSlice()
+    if (ways[0].block == ways[1].block) { continue }
+    if (sameEdge(&edges[out], &ways[0]) || sameEdge(&edges[out], &ways[1])) { return out }
+  }
+  return NOTHING
+}
+
+fn mergeAt(f: &mut SsaFunction, graph: &SsaGraph, uses: &mut Vec<usize>, rare: &[bool], block: usize) -> Result<bool, AllocError> {
+  const out = sharedEdge(f, graph, block)
+  if (out == NOTHING) { return .Ok(false) }
+  const first = f.block(block)
+  const edges = first.edges.asSlice()
+  const next = edges[1 - out].block
+  // A branch that is expected to leave here does not get to the second test.
+  if (first.expected != expectNone && (first.expected == expectTrue) == (out == 0)) { return .Ok(false) }
+  if (rare.len != 0 && rare[next] && !rare[block]) { return .Ok(false) }
+  const second = f.block(next)
+  if (!onlyAsks(f, uses.asSlice(), next) || uses.asSlice()[@cast<usize>(first.value)] != 1) { return .Ok(false) }
+  const ways = second.edges.asSlice()
+  const left = sameEdge(&edges[out], &ways[0]) ? 0usize : 1usize
+  const one = comparisonOf(f, first.value, true)
+  const other = comparisonOf(f, second.value, true)
+  // Both have to say that it goes on.
+  if let .Some(question) = both(f, one, out == 1, other, left == 1, false) {
+    if (isMadeIn(f, question.x, next) || isMadeIn(f, question.y, next)) { return .Ok(false) }
+    const expected = second.expected
+    var leaving = Vec<u64>.new(f.allocator())
+    try leaving.pushSlice(edges[out].arguments.asSlice())
+    var onward = Vec<u64>.new(f.allocator())
+    try onward.pushSlice(ways[1 - left].arguments.asSlice())
+    const away = edges[out].block
+    const on = ways[1 - left].block
+    var cursor = Cursor { .block = block, .at = first.instructions.len(), .place = first.place }
+    const flag = try ask(f, &mut cursor, &question, true)
+    try f.setBranch(block, flag, on, onward.asSlice(), away, leaving.asSlice())
+    // The second one's expectation is about the same two ways, maybe turned.
+    f.setBranchExpectation(block, expected == expectNone || left == 1 ? expected : (expected == expectTrue ? expectFalse : expectTrue))
+    const now = f.valueCount()
+    const before = uses.len()
+    try uses.pushRepeated(1usize, now - before)
+    return .Ok(true)
+  }
+  return .Ok(false)
+}
+
+fn mergeBranches(f: &mut SsaFunction, graph: &SsaGraph, uses: &mut Vec<usize>) -> Result<bool, AllocError> {
+  const count = f.blockCount()
+  if (f.hasIndirectBranch()) { return .Ok(false) }
+  var candidate = false
+  for (var b = 0usize; b < count && !candidate; b++) { candidate = graph.reaches(b) && sharedEdge(f, graph, b) != NOTHING }
+  if (!candidate) { return .Ok(false) }
+  const rare = try rareBlocks(f, graph)
+  var changed = false
+  const order = graph.reversePostorder()
+  // From the last one on, so that a block meets the merged question of the next.
+  for (var i = order.len; i > 0; i--) {
+    while (try mergeAt(f, graph, uses, rare.asSlice(), order[i - 1])) { changed = true }
+  }
+  return .Ok(changed)
+}
+
+/// What [`merge`] changed.
+pub struct Merged {
+  pub values: bool,
+  pub blocks: bool,
+}
+
+/// Makes one comparison of two in `f` where their answers are joined, by an instruction or by two branches.
+pub fn merge(f: &mut SsaFunction, graph: &SsaGraph) -> Result<Merged, AllocError> {
+  var uses = try f.liveUseCounts()
+  const values = try mergeValues(f, graph, &mut uses)
+  if (values) {
+    f.sweep()
+    uses = try f.liveUseCounts()
+  }
+  const blocks = try mergeBranches(f, graph, &mut uses)
+  return .Ok(Merged { .values = values, .blocks = blocks })
+}
+
+static if (Build.isTest) {
+  // How many comparisons are left in `f`.
+  fn testComparisons(f: &SsaFunction) -> usize {
+    var count = 0usize
+    for (var i = 0usize; i < f.instructionCount(); i++) {
+      if (f.instructionRef(i).removed) { continue }
+      if let Operation.Compare { .. } = f.instructionRef(i).operation { count++ }
+    }
+    return count
+  }
+}
+
+test "ssa_merged_tests asks once for two answers that are joined" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  // 0: two zeros. 1: bits of one number. 2: a number that is not zero and at most 16. 3: '-' or '+'.
+  // 4: letters of both cases. 5: signs. 6: two ranges three apart stay two questions. 7: as 2, but of a byte
+  // that is compared as an integer once.
+  for (var kind = 0usize; kind < 8; kind++) {
+    for (var isBranch = 0usize; isBranch < 2; isBranch++) {
+      var f = expectOk(SsaFunction.make(a, "joined", 64))
+      f.setResult(word)
+      const x = expectOk(f.argument(kind == 7 ? Kind.integer(8) : word))
+      const y = expectOk(f.argument(word))
+      for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+      const zero = expectOk(f.integer(32, 0))
+      const one = expectOk(f.integer(32, 1))
+      f.startBlock(0)
+      var first = none()
+      var left = x
+      var right = y
+      var limits: [2]u64 = { zero, zero }
+      var asked: [2]Predicate = { Predicate.Eq, Predicate.Eq }
+      // The second test is that it is so, or the first that it is not.
+      var isOr = false
+      if (kind == 1) {
+        const low = expectOk(f.integer(32, 7))
+        const high = expectOk(f.integer(32, 48))
+        left = expectOk(f.binary(Binary.And, x, low))
+        right = expectOk(f.binary(Binary.And, x, high))
+      } else if (kind == 2 || kind == 7) {
+        asked = { Predicate.Ne, Predicate.Ule }
+        right = kind == 7 ? expectOk(f.cast(Cast.ZExt, x, word)) : x
+        if (kind == 7) { limits[0] = expectOk(f.integer(8, 0)) }
+        limits[1] = expectOk(f.integer(32, 16))
+      } else if (kind == 3 || kind == 6) {
+        isOr = true
+        right = x
+        limits[0] = expectOk(f.integer(32, 45))
+        limits[1] = expectOk(f.integer(32, kind == 3 ? 43u64 : 42u64))
+      } else if (kind == 4) {
+        isOr = true
+        asked = { Predicate.Ult, Predicate.Ult }
+        const small = expectOk(f.integer(32, 97))
+        const large = expectOk(f.integer(32, 65))
+        left = expectOk(f.binary(Binary.Sub, x, small))
+        right = expectOk(f.binary(Binary.Sub, x, large))
+        limits = { expectOk(f.integer(32, 26)), expectOk(f.integer(32, 26)) }
+      } else if (kind == 5) {
+        isOr = true
+        asked = { Predicate.Slt, Predicate.Slt }
+      }
+      first = expectOk(f.compare(asked[0], left, limits[0]))
+      if (isBranch == 1) { check(expectOk(isOr ? f.branchIf(first, 2, 1) : f.branchIf(first, 1, 3))) }
+      else {
+        const second = expectOk(f.compare(asked[1], right, limits[1]))
+        const wide = expectOk(f.cast(Cast.ZExt, second, word))
+        const both = expectOk(isOr ? f.select(first, one, wide) : f.select(first, wide, zero))
+        check(expectOk(f.ret(both)))
+      }
+      f.startBlock(1)
+      if (isBranch == 1) {
+        const second = expectOk(f.compare(asked[1], right, limits[1]))
+        check(expectOk(f.branchIf(second, 2, 3)))
+      } else { check(expectOk(f.ret(zero))) }
+      f.startBlock(2)
+      check(expectOk(f.ret(one)))
+      f.startBlock(3)
+      check(expectOk(f.ret(zero)))
+      check(expectOk(f.finish()))
+      if (isBranch == 0) { _ = expectOk(f.compact()) }
+      var graph = expectOk(SsaGraph.of(a, &f))
+      const merged = expectOk(merge(&mut f, &graph))
+      _ = expectOk(f.compact())
+      _ = expectOk(graph.follow(&f))
+      _ = expectOk(eliminate(&mut f, &graph))
+      expectAbsent(expectOk(verify.check(a, &f)))
+      check(merged.blocks == (isBranch == 1 && kind != 6))
+      check(merged.values == (isBranch == 0 && kind != 6))
+      expectEqual(testComparisons(&f), kind == 6 ? 2usize : 1usize)
+    }
+  }
+}
+
+test "ssa_merged_tests makes one choice of two around one update, and compares parts by their differences" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  var f = expectOk(SsaFunction.make(a, "chain", 64))
+  f.setResult(word)
+  const x = expectOk(f.argument(word))
+  const y = expectOk(f.argument(word))
+  const entry = expectOk(f.newBlock())
+  f.startBlock(entry)
+  const four = expectOk(f.integer(32, 4))
+  const many = expectOk(f.integer(32, 64))
+  const zero = expectOk(f.integer(32, 0))
+  const sum = expectOk(f.binary(Binary.Add, x, y))
+  const first = expectOk(f.binary(Binary.And, x, four))
+  const second = expectOk(f.binary(Binary.And, x, many))
+  const isFirst = expectOk(f.compare(Predicate.Ne, first, zero))
+  const isSecond = expectOk(f.compare(Predicate.Eq, second, zero))
+  const inner = expectOk(f.select(isSecond, y, sum))
+  const outer = expectOk(f.select(isFirst, inner, y))
+  const left = expectOk(f.binary(Binary.LShr, x, four))
+  const right = expectOk(f.binary(Binary.LShr, y, four))
+  const isSame = expectOk(f.compare(Predicate.Eq, left, right))
+  const same = expectOk(f.cast(Cast.ZExt, isSame, word))
+  const mixed = expectOk(f.binary(Binary.Xor, outer, same))
+  check(expectOk(f.ret(mixed)))
+  check(expectOk(f.finish()))
+  const graph = expectOk(SsaGraph.of(a, &f))
+  check(expectOk(merge(&mut f, &graph)).values)
+  _ = expectOk(eliminate(&mut f, &graph))
+  expectAbsent(expectOk(verify.check(a, &f)))
+  expectEqual(testComparisons(&f), 2usize)
+  var choices = 0usize
+  var shifts = 0usize
+  for (var i = 0usize; i < f.instructionCount(); i++) {
+    if (f.instructionRef(i).removed) { continue }
+    if let Operation.Select = f.instructionRef(i).operation { choices++ }
+    if let Operation.Binary { operation } = f.instructionRef(i).operation { if (operation == Binary.LShr) { shifts++ } }
+  }
+  expectEqual(choices, 1usize)
+  expectEqual(shifts, 0usize)
+}
