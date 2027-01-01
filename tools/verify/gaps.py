@@ -115,7 +115,7 @@ MADE = {
     # A worker used to lose the effect of a deep call unless it had already proved one of the helpers.
     'prove_calls_400_changes.silk': lambda: calls(400, 50) + 'fn top(x: &mut u32) -> u32 ensures { result == 5 } {\n'
                                     '  k400(x)\n  var t = 0u32\n  k400(&mut t)\n  t = 5\n  k400(x)\n  return t\n}\n',
-    # The time grows with the square of the depth or count, the cube of the closures, the fifth power of the wraps.
+    # The time used to grow with the square of the depth or count, the cube of the closures, the fifth power of the wraps.
     'slow_parentheses.silk': lambda: nested(10000, '(', ')', 'fn main() -> i32 { return ', '0', ' }\n'),
     'slow_parentheses_ok.silk': lambda: nested(1000, '(', ')', 'fn main() -> i32 { return ', '0', ' }\n'),
     'slow_match.silk': lambda: nested_match(4000),

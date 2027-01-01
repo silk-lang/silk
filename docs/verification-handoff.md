@@ -107,9 +107,10 @@ Rust refuses two more that were on this list, so they need no change: a `&'a dyn
 
 ### 6. Slow
 
+Closures in one type: 0.05 s for 2<sup>10</sup>, 0.5 s for 2<sup>12</sup>, 1.9 s for 2<sup>13</sup>. That is the square of their number, with a small factor: `standsFor` (`lang/lifetimes.silk`) and the check of the limits (`borrow_check/regions.silk`) compare each closure with each.
+
 | Gap | Time | Cause | Size |
 | --- | --- | --- | --- |
-| `closures-in-type-cubic` | 13.6 s for 2<sup>9</sup> closures in one type | `lifetimes.silk:1463`, `:1521` and `regions.silk:2455` build the same set of limits once per closure | days |
 | `large-constant-array-memory`, `verify-thousand-nested-loops-slow` | Only in generated code | | |
 
 ## Contracts that promise too little
