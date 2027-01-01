@@ -1,0 +1,507 @@
+//! Copies structs of fractions piece by piece, where the pieces are what the code around the copy works with.
+//!
+//! `r = q` for a struct of nine singles moves eight bytes at a time. Once the fields of `q` and `r` are values of their own,
+//! each of those moves puts two singles together in an integer register and takes them apart again, in every turn of a
+//! loop. Here such a copy becomes one of singles, or of doubles, if that is how the slots at its ends are read and
+//! written otherwise. LLVM's `SROA.cpp` does the same in `presplitLoadsAndStores`.
+//!
+//! # When to use
+//! [`split`] goes before the slots are cut into fields by `ssa_promotion`, which knows where addresses lead.
+import backend.ssa_function { Kind, Operation, SsaFunction }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Cast, none }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// Copies of copies are found one after the other.
+const MOST_ROUNDS: usize = 4
+// The most comparisons of copies with other accesses in one round.
+const MOST_WORK: usize = 65536
+
+// What a load or a store of a slot touches.
+struct Touched { slot: usize, offset: u64, size: u64 }
+
+// What is known of a copy, or of what one goes between: whether its bytes are singles or doubles to others, or something else.
+struct Wishes { singles: bool, doubles: bool, others: bool }
+
+struct Found<'f> { slotOf: &'f [usize], offsets: &'f [u64], escaped: &'f [bool] }
+
+// The most pieces of one copy.
+const MOST_PIECES: usize = 4
+
+// Whether copies move bytes as `kind`: as an integer, or as a vector of any integers.
+fn movesBytes(kind: Kind) -> bool {
+  if (!kind.isInteger()) { return false }
+  return kind.isVector() ? kind.storeSize() == 16 || kind.storeSize() == 8 : kind.bits == 32 || kind.bits == 64
+}
+
+fn isZero(f: &SsaFunction, value: u64) -> bool { return f.isBits(value) && f.constantOf(value).low == 0 }
+
+// Where in a slot that only this function knows `address` and `offset` lead, or a `slot` of NOWHERE.
+fn placed(found: &Found, address: u64, offset: u64, size: usize) -> Touched {
+  const nowhere = Touched { .slot = NOWHERE, .offset = 0, .size = 0 }
+  if (@cast<usize>(address) >= found.slotOf.len) { return nowhere }
+  const slot = found.slotOf[@cast<usize>(address)]
+  if (slot == NOWHERE || found.escaped[slot]) { return nowhere }
+  return Touched { .slot = slot, .offset = found.offsets[@cast<usize>(address)] + offset, .size = @cast<u64>(size) }
+}
+
+fn isInside(one: &Touched, other: &Touched) -> bool {
+  return one.slot == other.slot && one.offset >= other.offset && one.offset + one.size <= other.offset + other.size
+}
+
+fn meets(one: &Touched, other: &Touched) -> bool {
+  return one.slot == other.slot && one.offset < other.offset + other.size && other.offset < one.offset + one.size
+}
+
+// Adds what the slot at one end of a copy wishes.
+fn askEnd(at: &Touched, fractions: &[Touched], others: &[Touched], wishes: &mut Wishes) {
+  if (at.slot == NOWHERE) { return }
+  for (var i = 0usize; i < others.len; i++) { if (meets(at, &others[i])) { wishes.others = true } }
+  for (var i = 0usize; i < fractions.len; i++) {
+    if (!meets(at, &fractions[i])) { continue }
+    if (!isInside(&fractions[i], at) || (fractions[i].offset - at.offset) % fractions[i].size != 0) { wishes.others = true }
+    else if (fractions[i].size == 4) { wishes.singles = true }
+    else { wishes.doubles = true }
+  }
+}
+
+// The kind of the pieces, or unit to leave the copy as it is.
+fn chosen(wishes: &Wishes) -> Kind {
+  if (wishes.others || wishes.singles == wishes.doubles) { return Kind.unit() }
+  return Kind.floating(wishes.singles ? 32 : 64)
+}
+
+fn splitOnce(f: &mut SsaFunction, found: &Found) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const count = f.instructionCount()
+  const values = f.valueCount()
+  const uses = try f.useCounts()
+  // How often each value is stored.
+  var stored = try Vec<usize>.zeroed(a, values)
+  for (var id = 0usize; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    if let Operation.Store { isVolatile, .. } = inst.operation {
+      if (!isVolatile) { stored.asMutSlice()[@cast<usize>(f.operandsOfInst(inst)[0])] += 1 }
+    }
+  }
+  var fractions = Vec<Touched>.new(a)
+  var others = Vec<Touched>.new(a)
+  var copies = Vec<usize>.new(a)
+  // What each value that is copied is at both ends; of a zero, each store on its own.
+  var wishes = Vec<Wishes>.new(a)
+  try wishes.pushRepeated(Wishes { .singles = false, .doubles = false, .others = false }, values)
+  for (var id = 0usize; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    const operands = f.operandsOfInst(inst)
+    var at = Touched { .slot = NOWHERE, .offset = 0, .size = 0 }
+    var kind = inst.kind
+    var isCopy = false
+    match inst.operation {
+      Operation.Load { offset, isVolatile, .. } => {
+        at = placed(found, operands[0], offset, kind.storeSize())
+        const value = @cast<usize>(inst.result)
+        isCopy = !isVolatile && movesBytes(kind) && uses.asSlice()[value] > 0 && uses.asSlice()[value] == stored.asSlice()[value]
+        if (isCopy) { try copies.push(id) }
+      },
+      Operation.Store { offset, isVolatile, .. } => {
+        kind = f.kindOf(operands[0])
+        at = placed(found, operands[1], offset, kind.storeSize())
+        if (!isVolatile && movesBytes(kind)) {
+          const from = f.producerOf(operands[0])
+          if (isZero(f, operands[0])) {
+            isCopy = true
+            if (at.slot != NOWHERE) { try copies.push(id) }
+          } else if (from != NOWHERE) {
+            if let Operation.Load { isVolatile: isVolatileLoad, .. } = f.instructionRef(from).operation {
+              const value = @cast<usize>(operands[0])
+              isCopy = !isVolatileLoad && uses.asSlice()[value] == stored.asSlice()[value]
+              if (isCopy) { try copies.push(id) }
+            }
+          }
+        }
+      },
+      _ => { continue },
+    }
+    if (at.slot == NOWHERE || isCopy) { continue }
+    if (kind.isFloat() && !kind.isVector() && (kind.bits == 32 || kind.bits == 64)) { try fractions.push(at) } else { try others.push(at) }
+  }
+  if (copies.isEmpty() || fractions.isEmpty() || copies.len() * (fractions.len() + others.len()) > MOST_WORK) { return .Ok(false) }
+  // A zero has no wishes of its own: each place it goes to is asked for itself below.
+  var isAny = false
+  for (var i = 0usize; i < copies.len(); i++) {
+    const inst = f.instructionRef(copies.asSlice()[i])
+    const operands = f.operandsOfInst(inst)
+    match inst.operation {
+      Operation.Load { offset, .. } => {
+        const at = placed(found, operands[0], offset, inst.kind.storeSize())
+        askEnd(&at, fractions.asSlice(), others.asSlice(), &mut wishes.asMutSlice()[@cast<usize>(inst.result)])
+      },
+      Operation.Store { offset, .. } => {
+        if (isZero(f, operands[0])) {
+          isAny = true
+          continue
+        }
+        const at = placed(found, operands[1], offset, f.kindOf(operands[0]).storeSize())
+        askEnd(&at, fractions.asSlice(), others.asSlice(), &mut wishes.asMutSlice()[@cast<usize>(operands[0])])
+      },
+      _ => {},
+    }
+  }
+  for (var v = 0usize; v < values && !isAny; v++) { isAny = !chosen(wishes.at(v)).isUnit() }
+  if (!isAny) { return .Ok(false) }
+  // Where the pieces of each value start in `pieces`, lowest first.
+  var starts = Vec<usize>.new(a)
+  try starts.pushRepeated(NOWHERE, values)
+  var pieces = Vec<u64>.new(a)
+  var changed = false
+  // Loads first: a block may come before the one that loads what it stores.
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var at = 0usize; at < f.block(b).instructions.len(); at++) {
+      const id = f.block(b).instructions.asSlice()[at]
+      if (id >= count || f.instructionRef(id).removed) { continue }
+      const inst = f.instruction(id)
+      if let Operation.Load { offset, alignment, isVolatile } = inst.operation {
+        const value = @cast<usize>(inst.result)
+        const kind = chosen(wishes.at(value))
+        if (isVolatile || kind.isUnit()) { continue }
+        const address: [1]u64 = { f.operandsOf(id)[0] }
+        const size = kind.storeSize()
+        const aligned = alignment < size ? alignment : size
+        starts.asMutSlice()[value] = pieces.len()
+        const count = inst.kind.storeSize() / size
+        for (var k = 0usize; k < count; k++) {
+          const next = offset + @cast<u64>(k * size)
+          const piece = try f.insertInstruction(b, at + 1 + k, Operation.Load { .offset = next, .alignment = aligned, .isVolatile = false }, kind, address[..], inst.place)
+          try pieces.push(piece)
+        }
+      }
+    }
+  }
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var at = 0usize; at < f.block(b).instructions.len(); at++) {
+      const id = f.block(b).instructions.asSlice()[at]
+      if (id >= count || f.instructionRef(id).removed) { continue }
+      const inst = f.instruction(id)
+      if let Operation.Store { offset, alignment, isVolatile } = inst.operation {
+        const value = f.operandsOf(id)[0]
+        const address = f.operandsOf(id)[1]
+        const whole = f.kindOf(value)
+        if (isVolatile || !movesBytes(whole)) { continue }
+        const start = starts.asSlice()[@cast<usize>(value)]
+        var made: [4]u64 = {}
+        var kind = Kind.unit()
+        if (isZero(f, value)) {
+          const place = placed(found, address, offset, whole.storeSize())
+          var own = Wishes { .singles = false, .doubles = false, .others = false }
+          askEnd(&place, fractions.asSlice(), others.asSlice(), &mut own)
+          kind = chosen(&own)
+          if (kind.isUnit()) { continue }
+          const zero = try f.constant(kind, 0)
+          for (var k = 0usize; k < MOST_PIECES; k++) { made[k] = zero }
+        } else {
+          if (start == NOWHERE) { continue }
+          kind = f.kindOf(pieces.asSlice()[start])
+          for (var k = 0usize; k < whole.storeSize() / kind.storeSize(); k++) { made[k] = pieces.asSlice()[start + k] }
+        }
+        const size = kind.storeSize()
+        const aligned = alignment < size ? alignment : size
+        for (var k = 0usize; k < whole.storeSize() / size; k++) {
+          const operands: [2]u64 = { made[k], address }
+          const next = offset + @cast<u64>(k * size)
+          _ = try f.insertInstruction(b, at + 1 + k, Operation.Store { .offset = next, .alignment = aligned, .isVolatile = false }, Kind.unit(), operands[..], inst.place)
+        }
+        f.remove(id)
+        changed = true
+      }
+    }
+  }
+  for (var v = 0usize; v < values; v++) {
+    if (starts.asSlice()[v] == NOWHERE) { continue }
+    const from = f.producerOf(@cast<u64>(v))
+    f.remove(from)
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+/// Splits copies that go from or to the slots of `f` whose address stays here, those not `escaped`, into singles or doubles
+/// if all else there is. `slotOf` and `offsets` say for each value which slot it points into, or `~0usize`, and how far.
+/// Returns whether it changed anything.
+pub fn split(f: &mut SsaFunction, slotOf: &[usize], offsets: &[u64], escaped: &[bool]) -> Result<bool, AllocError> {
+  const found = Found { .slotOf = slotOf, .offsets = offsets, .escaped = escaped }
+  var changed = false
+  for (var round = 0usize; round < MOST_ROUNDS; round++) {
+    if (!try splitOnce(f, &found)) { break }
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+// A load or a store of eight bytes that are only copied, and where.
+struct Half { at: usize, id: usize, value: u64, base: u64, offset: u64, place: Touched }
+
+// Whether a store or load at `one` may touch the bytes of the one at `other`.
+fn mayMeet(one: &Half, oneSize: usize, other: &Half) -> bool {
+  if (one.place.slot != NOWHERE && other.place.slot != NOWHERE) { return meets(&one.place, &other.place) }
+  if (one.place.slot != NOWHERE || other.place.slot != NOWHERE) { return false }
+  return one.base != other.base || one.offset - other.offset < 8 || other.offset - one.offset < @cast<u64>(oneSize)
+}
+
+// Describes the load or store `id`, the one at `at` of its block.
+fn halfOf(f: &SsaFunction, found: &Found, id: usize, at: usize) -> Half {
+  const operands = f.operandsOf(id)
+  const inst = f.instructionRef(id)
+  if let Operation.Load { offset, .. } = inst.operation {
+    const place = placed(found, operands[0], offset, inst.kind.storeSize())
+    return Half { .at = at, .id = id, .value = inst.result, .base = operands[0], .offset = offset, .place = place }
+  }
+  if let Operation.Store { offset, .. } = inst.operation {
+    const place = placed(found, operands[1], offset, f.kindOf(operands[0]).storeSize())
+    return Half { .at = at, .id = id, .value = operands[0], .base = operands[1], .offset = offset, .place = place }
+  }
+  return Half { .at = at, .id = NOWHERE, .value = 0, .base = 0, .offset = 0, .place = Touched { .slot = NOWHERE, .offset = 0, .size = 0 } }
+}
+
+// Whether what `moved` does may as well be done just before the instruction at `to`. Of a load only stores matter.
+fn mayWait(f: &SsaFunction, found: &Found, block: usize, moved: &Half, to: usize, isLoad: bool) -> bool {
+  for (var at = moved.at + 1; at < to; at++) {
+    const id = f.block(block).instructions.asSlice()[at]
+    const inst = f.instructionRef(id)
+    if (inst.removed || inst.operation.isPure()) { continue }
+    match inst.operation {
+      Operation.Load { isVolatile, .. } => {
+        if (isVolatile) { return false }
+        if (isLoad) { continue }
+        const other = halfOf(f, found, id, at)
+        if (mayMeet(&other, inst.kind.storeSize(), moved)) { return false }
+      },
+      Operation.Store { isVolatile, .. } => {
+        if (isVolatile) { return false }
+        const other = halfOf(f, found, id, at)
+        if (mayMeet(&other, f.kindOf(other.value).storeSize(), moved)) { return false }
+      },
+      _ => { return false },
+    }
+  }
+  return true
+}
+
+// The kind of the vectors that the sixteen bytes at `offset` of `slot` hold for all else, or unit.
+fn vectorAt(vectors: &[Touched], kinds: &[Kind], others: &[Touched], slot: usize, offset: u64) -> Kind {
+  if (slot == NOWHERE) { return Kind.unit() }
+  const whole = Touched { .slot = slot, .offset = offset, .size = 16 }
+  for (var i = 0usize; i < others.len; i++) { if (meets(&whole, &others[i])) { return Kind.unit() } }
+  var kind = Kind.unit()
+  for (var i = 0usize; i < vectors.len; i++) {
+    if (!meets(&whole, &vectors[i])) { continue }
+    if (vectors[i].offset != offset || (!kind.isUnit() && !kind.equals(kinds[i]))) { return Kind.unit() }
+    kind = kinds[i]
+  }
+  return kind
+}
+
+/// Joins the two halves of a copy that moves eight bytes at a time from or to a slot which all else reads and writes
+/// sixteen bytes at a time, so that the slot can become values. The arguments are those of [`split`]. Returns whether it
+/// changed anything.
+pub fn join(f: &mut SsaFunction, slotOf: &[usize], offsets: &[u64], escaped: &[bool]) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const found = Found { .slotOf = slotOf, .offsets = offsets, .escaped = escaped }
+  const count = f.instructionCount()
+  const uses = try f.useCounts()
+  var vectors = Vec<Touched>.new(a)
+  var kinds = Vec<Kind>.new(a)
+  var others = Vec<Touched>.new(a)
+  // The load behind each value that is only stored once, as a whole.
+  for (var id = 0usize; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed) { continue }
+    var kind = inst.kind
+    var isCopy = false
+    match inst.operation {
+      Operation.Load { isVolatile, .. } => { isCopy = !isVolatile && uses.asSlice()[@cast<usize>(inst.result)] == 1 },
+      Operation.Store { isVolatile, .. } => {
+        const value = f.operandsOfInst(inst)[0]
+        kind = f.kindOf(value)
+        const from = f.producerOf(value)
+        isCopy = !isVolatile && from != NOWHERE && Type.isVariant(&f.instructionRef(from).operation, .Load) && uses.asSlice()[@cast<usize>(value)] == 1
+      },
+      _ => { continue },
+    }
+    const it = halfOf(f, &found, id, 0)
+    if (it.place.slot == NOWHERE) { continue }
+    if (kind.isVector() && kind.storeSize() == 16) {
+      try vectors.push(it.place)
+      try kinds.push(kind)
+    } else if (!isCopy || kind.isVector() || !kind.isInteger() || kind.bits != 64) { try others.push(it.place) }
+  }
+  if (vectors.isEmpty()) { return .Ok(false) }
+  var changed = false
+  var work = 0usize
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    // The stores of copied halves seen so far in this block.
+    var seen = Vec<Half>.new(a)
+    for (var at = 0usize; at < f.block(b).instructions.len(); at++) {
+      const id = f.block(b).instructions.asSlice()[at]
+      if (id >= count || f.instructionRef(id).removed) { continue }
+      if let Operation.Store { isVolatile, .. } = f.instructionRef(id).operation { if (isVolatile) { continue } } else { continue }
+      const store = halfOf(f, &found, id, at)
+      const kind = f.kindOf(store.value)
+      const from = f.producerOf(store.value)
+      if (from == NOWHERE || kind.isVector() || !kind.isInteger() || kind.bits != 64 || uses.asSlice()[@cast<usize>(store.value)] != 1) { continue }
+      if (f.instructionRef(from).block != b) { continue }
+      if let Operation.Load { isVolatile, .. } = f.instructionRef(from).operation { if (isVolatile) { continue } } else { continue }
+      var other = NOWHERE
+      for (var i = 0usize; i < seen.len(); i++) {
+        const earlier = seen.at(i)
+        if (earlier.base == store.base && (store.offset - earlier.offset == 8 || earlier.offset - store.offset == 8)) { other = i }
+      }
+      if (other == NOWHERE) {
+        try seen.push(store)
+        continue
+      }
+      const first = *seen.at(other)
+      const isUpward = store.offset - first.offset == 8
+      const low = isUpward ? first : store
+      const firstLoadId = f.producerOf(first.value)
+      var firstAt = 0usize
+      var secondAt = 0usize
+      for (var i = 0usize; i < at; i++) {
+        const one = f.block(b).instructions.asSlice()[i]
+        if (one == firstLoadId) { firstAt = i }
+        if (one == from) { secondAt = i }
+      }
+      work += at
+      if (work > MOST_WORK) { return .Ok(changed) }
+      const firstLoad = halfOf(f, &found, firstLoadId, firstAt)
+      const secondLoad = halfOf(f, &found, from, secondAt)
+      const lowLoad = isUpward ? firstLoad : secondLoad
+      const highLoad = isUpward ? secondLoad : firstLoad
+      const into = vectorAt(vectors.asSlice(), kinds.asSlice(), others.asSlice(), low.place.slot, low.place.offset)
+      const source = vectorAt(vectors.asSlice(), kinds.asSlice(), others.asSlice(), lowLoad.place.slot, lowLoad.place.offset)
+      const whole = into.isUnit() ? source : into
+      const earlier = firstAt < secondAt ? firstLoad : secondLoad
+      const later = firstAt < secondAt ? secondLoad : firstLoad
+      if (whole.isUnit() || lowLoad.base != highLoad.base || highLoad.offset - lowLoad.offset != 8
+        || !mayWait(f, &found, b, &earlier, later.at, true) || !mayWait(f, &found, b, &first, at, false)) {
+        try seen.push(store)
+        continue
+      }
+      var loadAligned = 1usize
+      var storeAligned = 1usize
+      if let Operation.Load { alignment, .. } = f.instructionRef(lowLoad.id).operation { loadAligned = alignment }
+      if let Operation.Store { alignment, .. } = f.instructionRef(low.id).operation { storeAligned = alignment }
+      const place = f.instructionRef(id).place
+      const address: [1]u64 = { lowLoad.base }
+      const value = try f.insertInstruction(b, later.at + 1, Operation.Load { .offset = lowLoad.offset, .alignment = loadAligned, .isVolatile = false }, whole, address[..], place)
+      const operands: [2]u64 = { value, low.base }
+      _ = try f.insertInstruction(b, at + 2, Operation.Store { .offset = low.offset, .alignment = storeAligned, .isVolatile = false }, Kind.unit(), operands[..], place)
+      f.remove(first.id)
+      f.remove(id)
+      f.remove(firstLoadId)
+      f.remove(from)
+      seen.clear()
+      changed = true
+      // Positions moved: what was seen before is looked at again from the start of the block.
+      at = ~0usize
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+// Counts the loads and stores of `kind`.
+static if (Build.isTest) {
+  fn accesses(f: &SsaFunction, kind: Kind) -> usize {
+    var count = 0usize
+    for (var id = 0usize; id < f.instructionCount(); id++) {
+      const inst = f.instructionRef(id)
+      if (inst.removed) { continue }
+      if let Operation.Load { .. } = inst.operation { if (inst.kind.equals(kind)) { count++ } }
+      if let Operation.Store { .. } = inst.operation { if (f.kindOf(f.operandsOfInst(inst)[0]).equals(kind)) { count++ } }
+    }
+    return count
+  }
+}
+
+test "ssa_split_copies copies singles one by one where they are singles otherwise" {
+  const a = testAlloc()
+  const single = Kind.floating(32)
+  const word = Kind.integer(64)
+  // 0: as written. 1: the slot is read as an integer too. 2: others know the slot. 3: the copy is also added to.
+  // 4: zeros go to the slot.
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const to = expectOk(f.argument(Kind.address(64)))
+    const x = expectOk(f.argument(single))
+    f.setResult(word)
+    const slot = expectOk(f.declareSlot(16, 8))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const own = expectOk(f.slotAddress(slot))
+    const zero = expectOk(f.constant(word, 0))
+    if (variant == 4) { _ = expectOk(f.store(zero, own, 8, 8)) }
+    _ = expectOk(f.store(x, own, 0, 4))
+    _ = expectOk(f.store(x, own, 4, 4))
+    const held = expectOk(f.load(word, own, 0, 8))
+    _ = expectOk(f.store(held, to, 0, 1))
+    const second = expectOk(f.load(single, own, 12, 4))
+    _ = expectOk(f.store(second, to, 8, 4))
+    const part = variant == 1 ? expectOk(f.load(Kind.integer(16), own, 2, 2)) : none()
+    const result = variant == 1 ? expectOk(f.cast(Cast.ZExt, part, word)) : variant == 3 ? held : zero
+    _ = expectOk(f.ret(result))
+    _ = expectOk(f.finish())
+    var slots = Vec<usize>.new(a)
+    var offsets = Vec<u64>.new(a)
+    expectOk(slots.pushRepeated(NOWHERE, f.valueCount()))
+    expectOk(offsets.pushRepeated(0, f.valueCount()))
+    slots.asMutSlice()[@cast<usize>(own)] = 0
+    const escaped: [1]bool = { variant == 2 }
+    const isSplit = variant == 0 || variant == 4
+    expectTrue(expectOk(split(&mut f, slots.asSlice(), offsets.asSlice(), escaped[..])) == isSplit)
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(accesses(&f, word) == (isSplit ? 0usize : 2usize))
+    expectTrue(accesses(&f, single) == (variant == 0 ? 8usize : variant == 4 ? 10usize : 4usize))
+  }
+}
+
+test "ssa_split_copies joins halves of what are vectors otherwise" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  const whole = Kind.vector(Kind.floating(32), 4)
+  // 0: as written. 1: each half is stored before the next one is loaded. 2: the first half is needed where the second is
+  // stored. 3: the slot is written between the loads. 4: only eight bytes are vectors' own.
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const to = expectOk(f.argument(Kind.address(64)))
+    const x = expectOk(f.argument(whole))
+    f.setResult(word)
+    const slot = expectOk(f.declareSlot(32, 16))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const own = expectOk(f.slotAddress(slot))
+    _ = expectOk(f.store(x, own, variant == 4 ? 8 : 0, 4))
+    const low = expectOk(f.load(word, own, 0, 8))
+    if (variant == 1) { _ = expectOk(f.store(low, to, 0, 1)) }
+    if (variant == 3) { _ = expectOk(f.store(x, own, 0, 4)) }
+    const high = expectOk(f.load(word, own, 8, 8))
+    if (variant != 1) { _ = expectOk(f.store(low, to, 0, 1)) }
+    const between = variant == 2 ? expectOk(f.load(word, to, 4, 4)) : expectOk(f.constant(word, 0))
+    _ = expectOk(f.store(high, to, 8, 1))
+    _ = expectOk(f.ret(between))
+    _ = expectOk(f.finish())
+    var slots = Vec<usize>.new(a)
+    var offsets = Vec<u64>.new(a)
+    expectOk(slots.pushRepeated(NOWHERE, f.valueCount()))
+    expectOk(offsets.pushRepeated(0, f.valueCount()))
+    slots.asMutSlice()[@cast<usize>(own)] = 0
+    const escaped: [1]bool = { false }
+    expectEqual(variant * 2 + (expectOk(join(&mut f, slots.asSlice(), offsets.asSlice(), escaped[..])) ? 1usize : 0usize), variant * 2 + (variant < 2 ? 1usize : 0usize))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(variant * 10 + accesses(&f, word), variant * 10 + (variant < 2 ? 0usize : variant == 2 ? 5usize : 4usize))
+  }
+}
