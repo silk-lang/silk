@@ -1,0 +1,377 @@
+//! Keeps what a turn of a loop stores in a register for the next turn, where that one loads it.
+//!
+//!     for (i = 1; i < n; i++) { sums[i] = sums[i - 1] + from[i]; }
+//!
+//! Each turn waits for the store of the one before it otherwise. This is LLVM's `LoopLoadElimination` without its checks
+//! at run time: the address in the next turn is the one stored to in this turn (`isDependenceDistanceOfOne`), the store is
+//! on the way to each next turn (`doesStoreDominatesAllLatches`), the load is in every turn (`isLoadConditional`), and
+//! nothing else in the loop writes there. The first value is loaded in front of the loop. What a turn got that way may go
+//! on to the one after it in turn: `a[i] = a[i - 1] + a[i - 2]`, where LLVM keeps the second load.
+import backend.ssa_carried_products { bodyOf }
+import backend.ssa_function { Binary, BlockExit, Definition, Kind, Operation, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_linear_steps { Way, isFixed, wayOf }
+import backend.ssa_memory as ssa_memory
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+// Larger loops have other things to wait for, and few registers to spare.
+const MOST_INSTRUCTIONS: usize = 256
+const MOST_TERMS: usize = 6
+const DEEPEST: usize = 12
+const SLOT: u64 = 1u64 << 63
+
+// An address as a sum: values and how often each is in it, a constant, and how far a turn takes it.
+struct Sum { values: [6]u64, times: [6]u64, count: usize, constant: u64, by: u64 }
+
+fn addTerm(sum: &mut Sum, value: u64, times: u64) -> bool {
+  for (var i = 0usize; i < sum.count; i++) {
+    if (sum.values[i] != value) { continue }
+    sum.times[i] += times
+    return true
+  }
+  if (sum.count == MOST_TERMS) { return false }
+  sum.values[sum.count] = value
+  sum.times[sum.count] = times
+  sum.count++
+  return true
+}
+
+// The constant that the parameter `value` of the loop's header goes up by each turn, or 0.
+fn stepOf(f: &SsaFunction, way: &Way, value: u64) -> u64 {
+  const held = f.valueRef(value)
+  if (held.definition != Definition.Parameter || held.owner != way.header) { return 0 }
+  const next = f.block(way.latch).edges.asSlice()[way.latchEdge].arguments.asSlice()[held.index]
+  const id = f.producerOf(next)
+  if (id == ~0usize) { return 0 }
+  const sides = f.operandsOf(id)
+  if let Operation.Offset { offset } = f.instructionRef(id).operation { return sides[0] == value ? offset : 0 }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    if (sides[0] != value || !f.isBits(sides[1])) { return 0 }
+    const amount = f.constantOf(sides[1]).low
+    return operation == Binary.Add ? amount : operation == Binary.Sub ? 0 - amount : 0
+  }
+  return 0
+}
+
+// Adds `times` times `value` to `sum`; false if it is not a sum of what stays the same and of counters.
+fn take(f: &SsaFunction, graph: &SsaGraph, way: &Way, value: u64, times: u64, sum: &mut Sum, depth: usize) -> bool {
+  const kind = f.kindOf(value)
+  if (kind.isVector() || (!kind.isInteger() && !kind.isAddress()) || kind.bits != 64) { return false }
+  if (f.isBits(value)) {
+    sum.constant += f.constantOf(value).low * times
+    return true
+  }
+  const id = f.producerOf(value)
+  if (id != ~0usize && depth != 0) {
+    const sides = f.operandsOf(id)
+    if let Operation.SlotAddress { slot } = f.instructionRef(id).operation { return addTerm(sum, SLOT | @cast<u64>(slot), times) }
+    if let Operation.Offset { offset } = f.instructionRef(id).operation {
+      sum.constant += offset * times
+      return take(f, graph, way, sides[0], times, sum, depth - 1)
+    }
+    if let Operation.Index { .. } = f.instructionRef(id).operation {
+      return take(f, graph, way, sides[0], times, sum, depth - 1) && take(f, graph, way, sides[1], times, sum, depth - 1)
+    }
+    if let Operation.Binary { operation } = f.instructionRef(id).operation {
+      if (operation == Binary.Add || operation == Binary.Sub) {
+        return take(f, graph, way, sides[0], times, sum, depth - 1)
+          && take(f, graph, way, sides[1], operation == Binary.Add ? times : 0 - times, sum, depth - 1)
+      }
+      if (operation == Binary.Shl && f.isBits(sides[1]) && f.constantOf(sides[1]).low < 64) {
+        return take(f, graph, way, sides[0], times << f.constantOf(sides[1]).low, sum, depth - 1)
+      }
+      if (operation == Binary.Mul && f.isBits(sides[1])) {
+        return take(f, graph, way, sides[0], times * f.constantOf(sides[1]).low, sum, depth - 1)
+      }
+    }
+  }
+  if (!isFixed(f, graph, value, way.header)) {
+    const step = stepOf(f, way, value)
+    if (step == 0) { return false }
+    sum.by += step * times
+  }
+  return addTerm(sum, value, times)
+}
+
+fn hasSameTerms(a: &Sum, b: &Sum) -> bool {
+  if (a.count != b.count) { return false }
+  for (var i = 0usize; i < a.count; i++) {
+    var isIn = false
+    for (var k = 0usize; k < b.count; k++) { if (a.values[i] == b.values[k] && a.times[i] == b.times[k]) { isIn = true } }
+    if (!isIn) { return false }
+  }
+  return true
+}
+
+// Whether `size` bytes at `a` and `other` bytes at `b`, from the same base, have none in common.
+fn isApart(a: u64, size: u64, b: u64, other: u64) -> bool { return b - a >= size && a - b >= other }
+
+fn emptySum() -> Sum { return Sum { .values = {}, .times = {}, .count = 0, .constant = 0, .by = 0 } }
+
+// A load or store of the loop.
+struct Access { id: usize, isStore: bool, isKnown: bool, size: u64, sum: Sum }
+
+// The address and the offset of a load or store.
+fn whereAt(f: &SsaFunction, id: usize, offset: &mut u64) -> u64 {
+  if let Operation.Load { offset: by, .. } = f.instructionRef(id).operation {
+    *offset = by
+    return f.operandsOf(id)[0]
+  }
+  if let Operation.Store { offset: by, .. } = f.instructionRef(id).operation {
+    *offset = by
+    return f.operandsOf(id)[1]
+  }
+  return none()
+}
+
+// Lists what the loop loads and stores. False if it writes in another way.
+fn listAccesses(f: &SsaFunction, graph: &SsaGraph, way: &Way, body: &[usize], found: &mut Vec<Access>) -> Result<bool, AllocError> {
+  var seen = 0usize
+  var stores = 0usize
+  for (var b = 0usize; b < body.len; b++) {
+    const ids = f.block(body[b]).instructions.asSlice()
+    seen += ids.len
+    if (seen > MOST_INSTRUCTIONS) { return .Ok(false) }
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      var isStore = false
+      if let Operation.Store { .. } = inst.operation { isStore = true }
+      else if let Operation.Load { .. } = inst.operation {}
+      else if let Operation.CopyBytes { .. } = inst.operation { return .Ok(false) }
+      else if let Operation.Fill { .. } = inst.operation { return .Ok(false) }
+      else {
+        if (ssa_memory.clobbers(inst.operation)) { return .Ok(false) }
+        continue
+      }
+      if (ssa_memory.clobbers(inst.operation)) { return .Ok(false) }
+      if (isStore) { stores++ }
+      var offset = 0u64
+      const address = whereAt(f, ids[i], &mut offset)
+      var access = Access { .id = ids[i], .isStore = isStore, .isKnown = false, .size = 0, .sum = emptySum() }
+      access.size = @cast<u64>((isStore ? f.kindOf(f.operandsOf(ids[i])[0]) : inst.kind).storeSize())
+      access.isKnown = take(f, graph, way, address, 1, &mut access.sum, DEEPEST)
+      access.sum.constant += offset
+      _ = try found.push(access)
+    }
+  }
+  return .Ok(stores != 0 && stores != found.len())
+}
+
+// Whether the first turn gets to `block` whatever happens.
+fn isAlwaysRun(f: &SsaFunction, header: usize, block: usize) -> bool {
+  var at = header
+  for (var steps = 0usize; steps < 8; steps++) {
+    if (at == block) { return true }
+    if (f.block(at).exit != BlockExit.Jump) { return false }
+    at = f.block(at).edges.asSlice()[0].block
+  }
+  return false
+}
+
+// What a parameter of the header holds throughout each turn: the element at `sum`.
+struct Held { value: u64, sum: Sum }
+
+// Whether no store but `store` writes to where `load` reads, in the turn of the load or, at `last`, in the one before.
+fn isOnlyWriter(f: &SsaFunction, graph: &SsaGraph, found: &[Access], load: usize, store: usize, last: u64, escaped: &mut Vec<bool>, captured: &mut Vec<bool>) -> Result<bool, AllocError> {
+  const read = &found[load]
+  var offset = 0u64
+  const address = whereAt(f, read.id, &mut offset)
+  for (var i = 0usize; i < found.len; i++) {
+    const other = &found[i]
+    if (!other.isStore || i == store) { continue }
+    if (other.isKnown && hasSameTerms(&other.sum, &read.sum)) {
+      if (!isApart(other.sum.constant, other.size, read.sum.constant, read.size)
+        || !isApart(other.sum.constant, other.size, last, read.size)) { return .Ok(false) }
+      continue
+    }
+    if (escaped.isEmpty() && captured.isEmpty()) { _ = try ssa_memory.escapes(f, graph, escaped, captured) }
+    var otherOffset = 0u64
+    const otherAddress = whereAt(f, other.id, &mut otherOffset)
+    if (ssa_memory.mayAlias(ssa_memory.placeOf(f, address, offset), read.size, ssa_memory.placeOf(f, otherAddress, otherOffset), other.size,
+      escaped.asSlice(), captured.asSlice(), f.addressBits)) { return .Ok(false) }
+  }
+  return .Ok(true)
+}
+
+// `value` as it is in the first turn, calculated at the end of `block`.
+fn firstOf(f: &mut SsaFunction, graph: &SsaGraph, way: &Way, value: u64, block: usize, place: u64) -> Result<u64, AllocError> {
+  if (isFixed(f, graph, value, way.header)) { return .Ok(value) }
+  const held = f.valueRef(value)
+  if (held.definition == Definition.Parameter) { return .Ok(f.block(way.entry).edges.asSlice()[way.entryEdge].arguments.asSlice()[held.index]) }
+  const id = f.producerOf(value)
+  const operation = f.instructionRef(id).operation
+  const kind = f.kindOf(value)
+  const count = f.operandsOf(id).len
+  var sides: [2]u64 = {}
+  for (var i = 0usize; i < count; i++) {
+    const side = f.operandsOf(id)[i]
+    sides[i] = try firstOf(f, graph, way, side, block, place)
+  }
+  const at = f.block(block).instructions.len()
+  return f.insertInstruction(block, at, operation, kind, sides[0..count], place)
+}
+
+// Hands on `value` to the next turn, where `load` reads it; the header's parameter for it goes to `carried`. True if that took
+// a new block.
+fn handOn(f: &mut SsaFunction, graph: &SsaGraph, way: &Way, load: usize, value: u64, carried: &mut u64) -> Result<bool, AllocError> {
+  const place = f.instructionRef(load).place
+  const kind = f.instructionRef(load).kind
+  const old = f.instructionRef(load).result
+  const isNew = f.block(way.entry).exit != BlockExit.Jump
+  const nothing: &[u64] = {}
+  var before = way.entry
+  if (isNew) { before = try f.addJumpBlock(way.header, nothing, place) }
+  const address = f.operandsOf(load)[0]
+  const from: [1]u64 = { try firstOf(f, graph, way, address, before, place) }
+  const at = f.block(before).instructions.len()
+  const operation = f.instructionRef(load).operation
+  const first = try f.insertInstruction(before, at, operation, kind, from[..], place)
+  const taken = try f.addParameter(way.header, kind)
+  *carried = taken
+  if (isNew) {
+    var given = Vec<u64>.new(f.allocator())
+    _ = try given.pushSlice(f.block(way.entry).edges.asSlice()[way.entryEdge].arguments.asSlice())
+    _ = try given.push(first)
+    _ = try f.setEdge(before, 0, way.header, given.asSlice())
+    _ = try f.setEdge(way.entry, way.entryEdge, before, nothing)
+  } else { _ = try f.appendArgument(way.entry, way.entryEdge, first) }
+  // A turn that stores what it has just loaded hands on what it got.
+  _ = try f.appendArgument(way.latch, way.latchEdge, value == old ? taken : value)
+  _ = try f.replaceAllUses(old, taken)
+  f.remove(load)
+  return .Ok(isNew)
+}
+
+// The value that the next turn reads with the load `l`: what a store on the way there writes, or what one that was handed
+// on holds.
+fn sourceOf(f: &SsaFunction, graph: &SsaGraph, way: &Way, found: &[Access], held: &[Held], l: usize, escaped: &mut Vec<bool>, captured: &mut Vec<bool>) -> Result<u64, AllocError> {
+  const read = &found[l]
+  const kind = f.instructionRef(read.id).kind
+  const last = read.sum.constant + read.sum.by
+  if (!isApart(read.sum.constant, read.size, last, read.size)) { return .Ok(none()) }
+  for (var s = 0usize; s < found.len; s++) {
+    const write = &found[s]
+    if (!write.isStore || !write.isKnown || last != write.sum.constant || !hasSameTerms(&read.sum, &write.sum)) { continue }
+    const value = f.operandsOf(write.id)[0]
+    if (f.kindOf(value).equals(kind) && graph.dominates(f.instructionRef(write.id).block, way.latch)
+      && try isOnlyWriter(f, graph, found, l, s, last, escaped, captured)) { return .Ok(value) }
+  }
+  for (var h = 0usize; h < held.len; h++) {
+    if (last == held[h].sum.constant && hasSameTerms(&read.sum, &held[h].sum) && f.kindOf(held[h].value).equals(kind)
+      && try isOnlyWriter(f, graph, found, l, ~0usize, last, escaped, captured)) { return .Ok(held[h].value) }
+  }
+  return .Ok(none())
+}
+
+// Handles one load of the loop at `header`. True if it did.
+fn handleOne(f: &mut SsaFunction, graph: &SsaGraph, header: usize, held: &mut Vec<Held>, isNew: &mut bool) -> Result<bool, AllocError> {
+  if let .Some(way) = wayOf(f, graph, header) {
+    const body = try bodyOf(f, graph, header)
+    if (body.isEmpty()) { return .Ok(false) }
+    var found = Vec<Access>.new(f.allocator())
+    if (!(try listAccesses(f, graph, &way, body.asSlice(), &mut found))) { return .Ok(false) }
+    var escaped = Vec<bool>.new(f.allocator())
+    var captured = Vec<bool>.new(f.allocator())
+    for (var l = 0usize; l < found.len(); l++) {
+      const read = found.at(l)
+      if (read.isStore || !read.isKnown || read.sum.by == 0 || !isAlwaysRun(f, header, f.instructionRef(read.id).block)) { continue }
+      const kind = f.instructionRef(read.id).kind
+      if (kind.isVector() || kind.bits < 8) { continue }
+      const value = try sourceOf(f, graph, &way, found.asSlice(), held.asSlice(), l, &mut escaped, &mut captured)
+      if (value == none()) { continue }
+      var carried = none()
+      *isNew = try handOn(f, graph, &way, read.id, value, &mut carried)
+      _ = try held.push(Held { .value = carried, .sum = read.sum })
+      return .Ok(true)
+    }
+  }
+  return .Ok(false)
+}
+
+/// Has each loop hand on what it stores to the next turn, where that loads it. `graph` is that of `f` before and after.
+pub fn carry(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasReturnsTwice()) { return .Ok(false) }
+  var changed = false
+  const count = f.blockCount()
+  for (var header = 1usize; header < count; header++) {
+    if (!graph.reaches(header) || !graph.hasBackEdge()) { continue }
+    var held = Vec<Held>.new(f.allocator())
+    // Two are enough for most, and more take registers from others.
+    for (var round = 0usize; round < 4; round++) {
+      var isNew = false
+      if (!(try handleOne(f, graph, header, &mut held, &mut isNew))) { break }
+      changed = true
+      if (isNew) { _ = try graph.follow(f) }
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "ssa_last_elements hands on what a turn stores to the next one" {
+  const word = Kind.integer(64)
+  // `do { to[i] = to[i - 1] + from[i]; } while (++i < n)`, then from two elements back, with another store into `to`, with a store
+  // through `from`, with a store that a condition is ahead of, after a loop that may not run, and with `to[i - 2]` in place of `from[i]`.
+  for (var variant = 0usize; variant < 7; variant++) {
+    const a = testAlloc()
+    var f = expectOk(SsaFunction.make(a, "sums", 64))
+    const to = expectOk(f.argument(f.addressKind()))
+    const from = expectOk(f.argument(f.addressKind()))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 5; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const one = expectOk(f.integer(64, 1))
+    const two = expectOk(f.integer(64, 2))
+    f.startBlock(0)
+    const isAny = expectOk(f.compare(Predicate.Slt, one, n))
+    const start: [1]u64 = { one }
+    const nothing: &[u64] = {}
+    if (variant == 5) { _ = expectOk(f.branchWith(isAny, 1, start[..], 4, nothing)) } else { _ = expectOk(f.jumpWith(1, start[..])) }
+    f.startBlock(1)
+    const before = expectOk(f.binary(Binary.Sub, i, variant == 1 ? two : one))
+    const low = expectOk(f.binary(Binary.Shl, before, two))
+    const left = expectOk(f.indexed(to, low))
+    const held = expectOk(f.load(Kind.integer(32), left, 0, 4))
+    const scaled = expectOk(f.binary(Binary.Shl, i, two))
+    const second = expectOk(f.binary(Binary.Sub, i, two))
+    const lower = expectOk(f.binary(Binary.Shl, second, two))
+    const right = expectOk(variant == 6 ? f.indexed(to, lower) : f.indexed(from, scaled))
+    const more = expectOk(f.load(Kind.integer(32), right, 0, 4))
+    const sum = expectOk(f.binary(Binary.Add, held, more))
+    const target = expectOk(f.indexed(to, scaled))
+    const isOdd = expectOk(f.compare(Predicate.Slt, more, held))
+    if (variant == 4) { _ = expectOk(f.branchIf(isOdd, 2, 3)) } else { _ = expectOk(f.jump(2)) }
+    f.startBlock(2)
+    _ = expectOk(f.store(sum, target, 0, 4))
+    if (variant == 2) { _ = expectOk(f.store(more, target, 2, 4)) }
+    if (variant == 3) { _ = expectOk(f.store(more, right, 0, 4)) }
+    _ = expectOk(f.jump(3))
+    f.startBlock(3)
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const goes = expectOk(f.compare(Predicate.Slt, next, n))
+    const again: [1]u64 = { next }
+    _ = expectOk(f.branchWith(goes, 1, again[..], 4, nothing))
+    f.startBlock(4)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    const isCarried = variant == 0 || variant >= 5
+    expectTrue(expectOk(carry(&mut f, &mut graph)) == isCarried)
+    expectNone(expectOk(verify.check(a, &f)))
+    if (!isCarried) { continue }
+    const parameters = f.block(1).parameters.asSlice()
+    expectEqual(parameters.len, variant == 6 ? 3usize : 2usize)
+    expectEqual(f.operandsOf(f.producerOf(sum))[0], parameters[1])
+    expectEqual(f.block(3).edges.asSlice()[0].arguments.asSlice()[1], sum)
+    if (variant == 6) {
+      expectEqual(f.operandsOf(f.producerOf(sum))[1], parameters[2])
+      expectEqual(f.block(3).edges.asSlice()[0].arguments.asSlice()[2], parameters[1])
+    }
+    expectEqual(f.blockCount(), variant == 5 ? 6usize : 5usize)
+  }
+}
