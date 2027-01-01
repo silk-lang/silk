@@ -1,0 +1,206 @@
+//! Reads once where a condition chooses between two fields of the same thing.
+//!
+//! `at = key < at->key ? at->left : at->right` has a branch for each step down a search tree, and nobody can guess which
+//! way the next one goes. Both ways only read, at two distances from one address. [`join`] works the distance out of the
+//! condition and reads once, without a branch. LLVM gets there with `sinkCommonCodeFromPredecessors` and
+//! `FoldTwoEntryPHINode` in `SimplifyCFG.cpp`.
+//!
+//! # When to use
+//! Before loops get their form, as the two ways are copied with what follows them later on.
+//!
+//! # Details
+//! Nothing is read that the program would not have read. Fields of local variables stay apart, so that they can become
+//! values. A branch that the source has an expectation for stays as well.
+import backend.ssa_function { Binary, BlockExit, Cast, Kind, Operation, SsaFunction, expectNone as unexpected, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_value_numbering { inverse }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+
+// One way: the block's only work is to load from `distance` bytes past `base`.
+struct Way { isRead: bool, value: u64, base: u64, distance: u64, alignment: usize, place: u64 }
+
+fn isLocal(f: &SsaFunction, address: u64) -> bool {
+  const id = f.producerOf(address)
+  if (id == NOWHERE) { return false }
+  match f.instructionRef(id).operation {
+    Operation.SlotAddress { .. } => { return true },
+    Operation.Index { .. } | Operation.Offset { .. } => { return isLocal(f, f.operandsOf(id)[0]) },
+    _ => { return false },
+  }
+}
+
+fn unread() -> Way { return Way { .isRead = false, .value = none(), .base = none(), .distance = 0, .alignment = 0, .place = 0 } }
+
+fn wayOf(f: &SsaFunction, graph: &SsaGraph, block: usize) -> Way {
+  var way = unread()
+  if (f.block(block).exit != BlockExit.Jump || graph.predecessorsOf(block).len != 1 || f.block(block).parameters.len() != 0) { return way }
+  const listed = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < listed.len; i++) {
+    const inst = f.instructionRef(listed[i])
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Offset { .. } => {},
+      Operation.Load { offset, alignment, isVolatile } => {
+        if (way.isRead || isVolatile || inst.kind.isVector()) { return unread() }
+        way.isRead = true
+        way.value = inst.result
+        way.base = f.operandsOfInst(inst)[0]
+        way.distance = offset
+        way.alignment = alignment
+        way.place = inst.place
+      },
+      _ => { return unread() },
+    }
+  }
+  if (!way.isRead) { return way }
+  while (true) {
+    const id = f.producerOf(way.base)
+    if (id == NOWHERE) { break }
+    if let Operation.Offset { offset } = f.instructionRef(id).operation {
+      way.distance += offset
+      way.base = f.operandsOf(id)[0]
+    } else { break }
+  }
+  return way
+}
+
+// How often a way passes on `value`, and whether the two pass on the same apart from what they read.
+fn meets(f: &SsaFunction, first: usize, second: usize, one: u64, other: u64) -> bool {
+  const x = &f.block(first).edges.asSlice()[0]
+  const y = &f.block(second).edges.asSlice()[0]
+  if (x.block != y.block || x.block == first || x.block == second) { return false }
+  const a = x.arguments.asSlice()
+  const b = y.arguments.asSlice()
+  var found = 0usize
+  for (var i = 0usize; i < a.len; i++) {
+    if (a[i] == one && b[i] == other) { found++ } else if (a[i] != b[i]) { return false }
+  }
+  return found != 0
+}
+
+// The distance to read at: `near` where `condition` holds and `far` elsewhere.
+fn distanceOf(f: &mut SsaFunction, block: usize, condition: u64, near: u64, far: u64, place: u64) -> Result<u64, AllocError> {
+  const word = Kind.integer(64)
+  const end = f.block(block).instructions.len()
+  const isUp = near > far
+  const step = isUp ? near - far : far - near
+  const id = f.producerOf(condition)
+  // One of the two distances is the flag times a power of two, past the other.
+  if (step != 0 && (step & (step - 1)) == 0 && step <= 64 && id != NOWHERE) {
+    if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+      var flag = condition
+      var at = end
+      if (!isUp) {
+        const sides: [2]u64 = { f.operandsOf(id)[0], f.operandsOf(id)[1] }
+        flag = try f.insertInstruction(block, at, Operation.Compare { .predicate = inverse(predicate) }, Kind.flag(), sides[..], place)
+        at++
+      }
+      const wide: [1]u64 = { flag }
+      const number = try f.insertInstruction(block, at, Operation.Cast { .operation = Cast.ZExt }, word, wide[..], place)
+      const by = try f.constant(word, @cast<u64>(@ctz(step)))
+      const shifted: [2]u64 = { number, by }
+      return f.insertInstruction(block, at + 1, Operation.Binary { .operation = Binary.Shl }, word, shifted[..], place)
+    }
+  }
+  const yes = try f.constant(word, near)
+  const no = try f.constant(word, far)
+  const chosen: [3]u64 = { condition, yes, no }
+  return f.insertInstruction(block, end, Operation.Select, word, chosen[..], place)
+}
+
+/// Joins such reads; answers whether there was one. The ways are left without a way to them, for `SsaFunction.compact`.
+pub fn join(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  var changed = false
+  for (var b = 0usize; b < graph.blockCount(); b++) {
+    if (!graph.reaches(b) || f.block(b).exit != BlockExit.Branch || f.block(b).expected != unexpected) { continue }
+    const edges = f.block(b).edges.asSlice()
+    const first = edges[0].block
+    const second = edges[1].block
+    if (first == second || first == b || second == b) { continue }
+    const one = wayOf(f, graph, first)
+    if (!one.isRead) { continue }
+    const other = wayOf(f, graph, second)
+    if (!other.isRead || one.base != other.base || one.distance == other.distance || one.distance > 4096 || other.distance > 4096
+      || !f.kindOf(one.value).equals(f.kindOf(other.value)) || f.kindOf(one.base).bits != 64 || isLocal(f, one.base)
+      || !meets(f, first, second, one.value, other.value)) { continue }
+    const condition = f.block(b).value
+    const kind = f.kindOf(one.value)
+    const far = try distanceOf(f, b, condition, one.distance, other.distance, one.place)
+    var isScaled = true
+    if let Operation.Select = f.instructionRef(f.producerOf(far)).operation { isScaled = false }
+    const nearest = one.distance < other.distance ? one.distance : other.distance
+    const parts: [2]u64 = { one.base, far }
+    const end = f.block(b).instructions.len()
+    const held = f.kindOf(one.base)
+    const address = try f.insertInstruction(b, end, Operation.Index { .extent = 0 }, held, parts[..], one.place)
+    const from: [1]u64 = { address }
+    const read = Operation.Load {
+      .offset = isScaled ? nearest : 0, .alignment = one.alignment < other.alignment ? one.alignment : other.alignment, .isVolatile = false
+    }
+    const value = try f.insertInstruction(b, end + 1, read, kind, from[..], one.place)
+    var passed = Vec<u64>.new(f.allocator())
+    try passed.pushSlice(f.block(first).edges.asSlice()[0].arguments.asSlice())
+    for (var i = 0usize; i < passed.len(); i++) { if (passed.asSlice()[i] == one.value) { passed.asMutSlice()[i] = value } }
+    const next = f.block(first).edges.asSlice()[0].block
+    _ = try f.setJump(b, next, passed.asSlice())
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+test "ssa_twin_loads reads one of two fields without a branch" {
+  // Two fields of eight bytes side by side, two far apart, two of different things, and a branch that is expected.
+  for (var round = 0usize; round < 4; round++) {
+    const a = testAlloc()
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.new(a, "field", 64))
+    const thing = expectOk(f.argument(Kind.address(64)))
+    const rival = expectOk(f.argument(Kind.address(64)))
+    const key = expectOk(f.argument(word))
+    f.setResult(word)
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const found = expectOk(f.addParameter(3, word))
+    f.startBlock(0)
+    const held = expectOk(f.load(word, thing, 24, 8))
+    const isLess = expectOk(f.compare(Predicate.Slt, key, held))
+    if (round == 3) { _ = expectOk(f.branchExpecting(isLess, 1, 2, 1)) } else { _ = expectOk(f.branchIf(isLess, 1, 2)) }
+    f.startBlock(1)
+    const near = expectOk(f.offset(thing, 8))
+    const left = expectOk(f.load(word, near, 0, 8))
+    const first: [1]u64 = { left }
+    _ = expectOk(f.jumpWith(3, first[..]))
+    f.startBlock(2)
+    const right = expectOk(f.load(word, round == 2 ? rival : thing, round == 1 ? 48 : 16, 8))
+    const second: [1]u64 = { right }
+    _ = expectOk(f.jumpWith(3, second[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(found))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isJoined = expectOk(join(&mut f, &graph))
+    expectTrue(isJoined == (round < 2))
+    if (!isJoined) { continue }
+    _ = expectOk(f.compact())
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(f.block(0).exit == BlockExit.Jump)
+    const read = f.producerOf(f.block(0).edges.asSlice()[0].arguments.asSlice()[0])
+    if let Operation.Load { offset, .. } = f.instructionRef(read).operation { expectEqual(offset, round == 0 ? 8u64 : 0u64) } else { expectTrue(false) }
+    const distance = f.producerOf(f.operandsOf(f.producerOf(f.operandsOf(read)[0]))[1])
+    if (round == 0) {
+      // The flag says that the key is not less.
+      const flag = f.producerOf(f.operandsOf(f.producerOf(f.operandsOf(distance)[0]))[0])
+      if let Operation.Compare { predicate } = f.instructionRef(flag).operation { expectTrue(predicate == Predicate.Sge) } else { expectTrue(false) }
+      expectEqual(f.constantOf(f.operandsOf(distance)[1]).low, 3u64)
+    } else {
+      expectEqual(f.operandsOf(distance)[0], isLess)
+      expectEqual(f.constantOf(f.operandsOf(distance)[1]).low, 8u64)
+      expectEqual(f.constantOf(f.operandsOf(distance)[2]).low, 48u64)
+    }
+  }
+}
