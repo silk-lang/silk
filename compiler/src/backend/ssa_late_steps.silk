@@ -1,0 +1,190 @@
+//! Computes the next count behind the last use of the one before.
+//!
+//! In `a[n++] = x`, the new count stands before the store that still needs the old one. Both are alive there,
+//! so they take two registers, and the new one moves to the other on every turn. Behind the store the step
+//! changes the count in place.
+//!
+//! LLVM's `TwoAddressInstructionPass::rescheduleMIBelowKill` moves such an instruction below the one that reads the
+//! value last.
+//!
+//! # When to use
+//! Run [`postpone`] late in a speed build, after the passes that number and hoist, and before comparisons are put
+//! next to their readers.
+import backend.ssa_function { Binary, Definition, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Kind, Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most instructions of a block to look through.
+const MOST_LISTED: usize = 400
+
+// What `id` adds a constant to, or `none()`.
+fn steppedBy(f: &SsaFunction, id: usize) -> u64 {
+  const inst = f.instructionRef(id)
+  if (inst.removed || inst.kind.isVector() || inst.kind.isFloat() || inst.kind.bits > 64) { return none() }
+  const ops = f.operandsOf(id)
+  return match inst.operation {
+    Operation.Binary { operation } => (operation == Binary.Add || operation == Binary.Sub) && f.isBits(ops[1]) && !f.isConstant(ops[0]) ? ops[0] : none(),
+    Operation.Offset { .. } => ops[0],
+    _ => none(),
+  }
+}
+
+// Whether an edge out of `block` passes `value` on.
+fn isPassed(f: &SsaFunction, block: usize, value: u64) -> bool {
+  const edges = f.block(block).edges.asSlice()
+  for (var e = 0usize; e < edges.len; e++) {
+    const passed = edges[e].arguments.asSlice()
+    for (var i = 0usize; i < passed.len; i++) { if (passed[i] == value) { return true } }
+  }
+  return false
+}
+
+// Whether what reads the result of `id` may take over its operands, as an access does with an address.
+fn isFolded(f: &SsaFunction, id: usize) -> bool {
+  return match f.instructionRef(id).operation {
+    Operation.Index { .. } | Operation.Offset { .. } | Operation.Cast { .. } => true,
+    Operation.Binary { operation } => operation == Binary.Shl,
+    _ => false,
+  }
+}
+
+struct Reads {
+  // The first instruction of a block that reads a value, and the last.
+  first: usize,
+  last: usize,
+}
+
+// Where the instructions `listed` from `start` on read `value`, or what it is part of the address of.
+fn readsOf(f: &SsaFunction, listed: &[usize], start: usize, value: u64, depth: usize) -> Reads {
+  var found = Reads { .first = NOTHING, .last = 0 }
+  for (var i = start; i < listed.len; i++) {
+    if (f.instructionRef(listed[i]).removed) { continue }
+    const ops = f.operandsOf(listed[i])
+    var isRead = false
+    for (var k = 0usize; k < ops.len; k++) {
+      if (ops[k] != value) { continue }
+      isRead = true
+    }
+    if (!isRead) { continue }
+    if (found.first == NOTHING) { found.first = i }
+    if (i > found.last) { found.last = i }
+    if (depth == 0 || !isFolded(f, listed[i])) { continue }
+    const further = readsOf(f, listed, i + 1, f.instructionRef(listed[i]).result, depth - 1)
+    if (further.last > found.last) { found.last = further.last }
+  }
+  return found
+}
+
+// Which block reads each value last in a turn of the loop around what makes it.
+struct Ends {
+  // By value, the place of that block in the order of the graph, and `NOTHING` if one of another loop reads it.
+  last: Vec<usize>,
+}
+
+// Notes that `block` of the loop `loop` reads `values`.
+fn note(f: &SsaFunction, ends: &mut [usize], values: &[u64], place: usize, loops: &[usize], loop: usize) {
+  for (var i = 0usize; i < values.len; i++) {
+    if (values[i] == none() || f.isConstant(values[i])) { continue }
+    const v = @cast<usize>(values[i])
+    const id = f.producerOf(values[i])
+    const info = f.valueRef(values[i])
+    const home = id != NOTHING ? f.instructionRef(id).block : info.definition == Definition.Parameter ? info.owner : 0usize
+    if (loops[home] != loop) { ends[v] = NOTHING } else if (ends[v] != NOTHING && place > ends[v]) { ends[v] = place }
+  }
+}
+
+fn endsOf(f: &SsaFunction, graph: &SsaGraph) -> Result<Ends, AllocError> {
+  const a = f.allocator()
+  var ends = Ends { .last = try Vec<usize>.zeroed(a, f.valueCount()) }
+  var depth = try Vec<usize>.zeroed(a, f.blockCount())
+  const loops = try ssa_prediction.innerLoops(f, graph, depth.asMutSlice())
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const place = graph.orderOf(b)
+    const loop = loops.asSlice()[b]
+    const found = f.block(b)
+    const listed = found.instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      if (!f.instructionRef(listed[i]).removed) { note(f, ends.last.asMutSlice(), f.operandsOf(listed[i]), place, loops.asSlice(), loop) }
+    }
+    const values: [4]u64 = { found.value, found.secondValue, found.thirdValue, found.fourthValue }
+    note(f, ends.last.asMutSlice(), values[..], place, loops.asSlice(), loop)
+    const edges = found.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) { note(f, ends.last.asMutSlice(), edges[e].arguments.asSlice(), place, loops.asSlice(), loop) }
+  }
+  return .Ok(ends)
+}
+
+/// Moves each step that an edge passes on behind the last use of what it steps from. Answers whether it moved any.
+pub fn postpone(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  var ends = Ends { .last = Vec<usize>.new(f.allocator()) }
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const count = f.block(b).instructions.len()
+    if (!graph.reaches(b) || f.block(b).edges.isEmpty() || count < 2 || count > MOST_LISTED) { continue }
+    // From the last to the first, so that what moves is behind what is still to come.
+    for (var at = count - 1; at > 0; at--) {
+      const id = *f.block(b).instructions.at(at - 1)
+      const from = steppedBy(f, id)
+      if (from == none() || !isPassed(f, b, f.instructionRef(id).result)) { continue }
+      const maker = f.producerOf(from)
+      // What is changed in memory stays together.
+      if (maker != NOTHING && f.instructionRef(maker).block == b) {
+        if let Operation.Load { .. } = f.instructionRef(maker).operation { continue }
+      }
+      const listed = f.block(b).instructions.asSlice()
+      const behind = readsOf(f, listed, at, from, 3)
+      if (behind.first == NOTHING) { continue }
+      // A comparison leaves its answer in the flags, which the step changes.
+      if (f.kindOf(f.instructionRef(listed[behind.last]).result == none() ? from : f.instructionRef(listed[behind.last]).result).bits == 1) { continue }
+      if (readsOf(f, listed, at, f.instructionRef(id).result, 0).first <= behind.last) { continue }
+      if (isPassed(f, b, from) || f.block(b).value == from) { continue }
+      if (ends.last.isEmpty()) { ends = try endsOf(f, graph) }
+      if (*ends.last.at(@cast<usize>(from)) != graph.orderOf(b)) { continue }
+      const last = behind.last
+      _ = try f.moveInstruction(id, b, last)
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_late_steps counts on behind the store that needs the old count" {
+  const a = testAlloc()
+  // 0: `while (true) { a[n++] = x; if (n == end) break }`. 1: the block behind the loop reads the old count. 2: a comparison reads it last.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(a, "filling", 64))
+    const word = Kind.integer(64)
+    f.setResult(word)
+    const list = expectOk(f.argument(Kind.address(64)))
+    const end = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const n = expectOk(f.addParameter(1, word))
+    const zero = expectOk(f.integer(64, 0))
+    const one = expectOk(f.integer(64, 1))
+    const first: [1]u64 = { zero }
+    f.startBlock(0)
+    _ = expectOk(f.jumpWith(1, first[..]))
+    f.startBlock(1)
+    const next = expectOk(f.binary(Binary.Add, n, one))
+    const place = expectOk(f.indexed(list, n))
+    _ = expectOk(f.store(end, place, 0, 1))
+    const isDone = expectOk(f.compare(Predicate.Eq, variant == 2 ? n : next, end))
+    const again: [1]u64 = { next }
+    const nothing: &[u64] = {}
+    _ = expectOk(f.branchWith(isDone, 2, nothing, 1, again[..]))
+    f.startBlock(2)
+    _ = expectOk(f.ret(variant == 1 ? n : zero))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(postpone(&mut f, &graph)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(f.producerOf(next), f.block(1).instructions.asSlice()[variant == 0 ? 2 : 0])
+  }
+}
