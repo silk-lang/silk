@@ -1220,6 +1220,857 @@ fn tryPartialUnroll4x(
   return .Ok(true)
 }
 
+// Fully unrolls a loop of one block that tests its counter last, if that starts from a constant: one that is shifted,
+// `do { ... half = len >> 1; ... len -= half; } while (len > 1);` or `do { ... x >>= 1; } while (x != 0);`, and ends
+// within 20 turns, or one that a constant is added to or taken from and that ends within 8. What is added to the
+// function has to fit the growth budget.
+fn tryFullUnrollSelf(
+  function: &mut SsaFunction,
+  graph: &SsaGraph,
+  entry: usize,
+  header: usize,
+  remainingGrowth: &mut usize
+) -> Result<bool, AllocError>
+fn tryPartialUnroll4xSelf(
+  function: &mut SsaFunction,
+  graph: &SsaGraph,
+  entry: usize,
+  header: usize,
+  remainingGrowth: &mut usize
+) -> Result<bool, AllocError>
+fn recordPromote(blocks: &mut Vec<usize>, values: &mut Vec<u64>, block: usize, value: u64) -> Result<bool, AllocError>
+pub fn cloneInstruction(f: &mut SsaFunction, map: &mut Vec<u64>, id: usize, block: usize, at: usize) -> Result<bool, AllocError>
+
+// Constant iteration numbers can turn a local array into disjoint scalar
+// accesses. Favor short loops with many such indexing operations.
+fn indexesLocalArray(f: &SsaFunction, blocks: &[usize]) -> bool {
+  var hits: usize = 0
+  for (var bi: usize = 0; bi < blocks.len; bi++) {
+    const ids = f.block(blocks[bi]).instructions.asSlice()
+    for (var ii: usize = 0; ii < ids.len; ii++) {
+      const id = ids[ii]
+      const inst = f.instructionRef(id)
+      if (inst.removed) { continue }
+      if let Operation.Index { .. } = inst.operation {
+        const base = f.producerOf(f.operandsOf(id)[0])
+        if (base != ~0usize) {
+          if let Operation.SlotAddress { .. } = f.instructionRef(base).operation {
+            hits++
+            if (hits >= 4) { return true }
+          }
+        }
+      }
+    }
+  }
+  return false
+}
+
+// Whether `value` is a constant in every copy of the loop at `header`: made of constants and of
+// what the loop hands on from turn to turn.
+fn isFixedInCopies(f: &SsaFunction, header: usize, value: u64, depth: usize) -> bool {
+  if (f.isBits(value)) { return true }
+  const carried = f.block(header).parameters.asSlice()
+  for (var i = 0usize; i < carried.len; i++) { if (carried[i] == value) { return true } }
+  const id = f.producerOf(value)
+  if (id == ~0usize || depth == 0) { return false }
+  match f.instructionRef(id).operation {
+    Operation.Binary { .. } => {},
+    Operation.Cast { .. } => {},
+    _ => { return false },
+  }
+  const operands = f.operandsOf(id)
+  for (var i = 0usize; i < operands.len; i++) {
+    if (!isFixedInCopies(f, header, operands[i], depth - 1)) { return false }
+  }
+  return true
+}
+
+// Whether the test at the end of `block`, in a loop inside the one at `header`, asks about a
+// number that every copy of the outer loop knows.
+fn endsAtKnown(f: &SsaFunction, header: usize, block: usize) -> bool {
+  if (f.block(block).exit != BlockExit.Branch) { return false }
+  const id = f.producerOf(f.block(block).value)
+  if (id == ~0usize) { return false }
+  if let Operation.Compare { .. } = f.instructionRef(id).operation {
+    const operands = f.operandsOf(id)
+    return isFixedInCopies(f, header, operands[0], 4) || isFixedInCopies(f, header, operands[1], 4)
+  }
+  return false
+}
+
+// Whether the loop at `header` counts from a constant to another one in more turns than are unrolled.
+fn takesLong(f: &SsaFunction, graph: &SsaGraph, header: usize) -> bool {
+  const c = match ssa_induction.find(f, graph, header) { .Some(value) => value, _ => { return false } }
+  if (!f.isBits(c.limit) || !f.isBits(c.initial) || c.step == 0) { return false }
+  return masked(f.constantOf(c.limit).low - f.constantOf(c.initial).low, f.kindOf(c.value).bits) / c.step > trips()
+}
+
+// Whether every way into the loop at `header` passes the same constant for what its test compares.
+fn entersAlike(f: &SsaFunction, graph: &SsaGraph, header: usize) -> bool {
+  const test = f.producerOf(f.block(header).value)
+  if (f.block(header).exit != BlockExit.Branch || test == ~0usize) { return false }
+  const compared = f.operandsOf(test)
+  const parameters = f.block(header).parameters.asSlice()
+  const before = graph.predecessorsOf(header)
+  for (var p = 0usize; p < parameters.len; p++) {
+    if (compared.len != 2 || (compared[0] != parameters[p] && compared[1] != parameters[p])) { continue }
+    var start = none()
+    for (var i = 0usize; i < before.len; i++) {
+      if (graph.dominates(header, before[i])) { continue }
+      const exit = f.block(before[i]).exit
+      if (exit != BlockExit.Jump && exit != BlockExit.Branch && exit != BlockExit.Switch) { return false }
+      const edges = f.block(before[i]).edges.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        if (edges[e].block != header) { continue }
+        const passed = edges[e].arguments.asSlice()[p]
+        if (!f.isBits(passed) || (start != none() && f.constantOf(passed).low != f.constantOf(start).low)) { return false }
+        start = passed
+      }
+    }
+    return start != none()
+  }
+  return false
+}
+
+// Sends every way into the loop at `header` through one new block and answers which it is.
+fn joinEntries(f: &mut SsaFunction, graph: &SsaGraph, header: usize) -> Result<usize, AllocError> {
+  const place = f.block(header).startPlace
+  const joined = try f.addJumpBlock(header, emptyU64(), place)
+  const count = f.block(header).parameters.len()
+  for (var i = 0usize; i < count; i++) {
+    const kind = f.kindOf(f.block(header).parameters.asSlice()[i])
+    const passed = try f.addParameter(joined, kind)
+    try f.appendArgument(joined, 0, passed)
+  }
+  const before = graph.predecessorsOf(header)
+  for (var i = 0usize; i < before.len; i++) {
+    if (graph.dominates(header, before[i])) { continue }
+    for (var e = 0usize; e < f.block(before[i]).edges.len(); e++) {
+      const edge = &f.block(before[i]).edges.asSlice()[e]
+      if (edge.block != header) { continue }
+      var passed = Vec<u64>.new(f.allocator())
+      try passed.pushSlice(edge.arguments.asSlice())
+      _ = try f.setEdge(before[i], e, joined, passed.asSlice())
+    }
+  }
+  return .Ok(joined)
+}
+
+// Unrolls the loop whose header is `header`, when it is one and fits the module's conditions;
+// answers whether it did.
+// Whether the branch of `header` compares one of its parameters with a constant: a cheap test before the
+// loop is walked.
+fn countsToConstant(function: &SsaFunction, header: usize) -> bool {
+  const head = function.block(header)
+  if (head.exit != BlockExit.Branch) { return false }
+  const producer = function.producerOf(head.value)
+  if (producer == ~0usize) { return false }
+  if let Operation.Compare { .. } = function.instructionRef(producer).operation {} else { return false }
+  const compared = function.operandsOf(producer)
+  const parameters = head.parameters.asSlice()
+  for (var i = 0usize; i < parameters.len; i++) {
+    if (parameters[i] == compared[0usize] && function.isBits(compared[1usize])
+      || parameters[i] == compared[1usize] && function.isBits(compared[0usize])) { return true }
+  }
+  return false
+}
+
+fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize, unrolledOuter: &mut bool, remainingGrowth: &mut usize, phases: bool) -> Result<bool, AllocError> {
+  const a = function.allocator()
+  // Of what vectors leave only a turn or a few of known number.
+  const isLeftOver = function.block(header).isLeftOver
+  // The entry and the back edge's source.
+  const incoming = graph.predecessorsOf(header)
+  var entry = ~0usize
+  var latch = ~0usize
+  var entries = 0usize
+  var at = 0usize
+  while (at < incoming.len) {
+    if (graph.dominates(header, incoming[at])) {
+      if (latch != ~0usize) { return .Ok(false) }
+      latch = incoming[at]
+    } else {
+      entry = incoming[at]
+      entries++
+    }
+    at = at + 1usize
+  }
+  if (latch == ~0usize || entry == ~0usize) { return .Ok(false) }
+  // Predecessors are listed once for each edge.
+  if (entries > 1 && (latch == header || !entersAlike(function, graph, header))) { return .Ok(false) }
+  if (isLeftOver && (latch == header || entries > 1)) { return .Ok(false) }
+  if (latch == header) {
+    if (try tryFullUnrollSelf(function, graph, entry, header, remainingGrowth)) {
+      return .Ok(true)
+    }
+    return .Ok(try tryPartialUnroll4xSelf(function, graph, entry, header, remainingGrowth))
+  }
+  if (!countsToConstant(function, header)) { return .Ok(false) }
+  // The loop's blocks, by a walk back from the back edge's source.
+  const count = function.blockCount()
+  var inLoop = try Vec<bool>.withCapacity(a, count)
+  _ = try inLoop.pushRepeated(false, count)
+  inLoop.asMutSlice()[header] = true
+  var stack = Vec<usize>.new(a)
+  inLoop.asMutSlice()[latch] = true
+  try stack.push(latch)
+  while let .Some(block) = stack.pop() {
+    const before = graph.predecessorsOf(block)
+    var edge = 0usize
+    while (edge < before.len) {
+      if (!inLoop.asSlice()[before[edge]] && graph.reaches(before[edge])) {
+        inLoop.asMutSlice()[before[edge]] = true
+        try stack.push(before[edge])
+      }
+      edge = edge + 1usize
+    }
+  }
+  var body = Vec<usize>.new(a)
+  const sequence = graph.reversePostorder()
+  var size = 0usize
+  at = 0usize
+  while (at < sequence.len) {
+    if (inLoop.asSlice()[sequence[at]]) {
+      try body.push(sequence[at])
+      size = size + 1usize + function.block(sequence[at]).instructions.len()
+    }
+    at = at + 1usize
+  }
+  const blocks = body.asSlice()
+  var hasInnerLoop = false
+  var hasOpenLoop = false
+  at = 0usize
+  while (at < blocks.len) {
+    const bEdges = function.block(blocks[at]).edges.asSlice()
+    var e = 0usize
+    while (e < bEdges.len) {
+      const tgt = bEdges[e].block
+      if (tgt != header && inLoop.asSlice()[tgt] && graph.dominates(tgt, blocks[at])) {
+        hasInnerLoop = true
+        if ((!endsAtKnown(function, header, tgt) && !endsAtKnown(function, header, blocks[at])) || takesLong(function, graph, tgt)) { hasOpenLoop = true }
+      }
+      e = e + 1usize
+    }
+    at = at + 1usize
+  }
+  // The header's branch: a comparison of the counter with a constant, one edge staying.
+  const head = function.block(header)
+  if (head.exit != BlockExit.Branch) { return .Ok(false) }
+  const headEdges = head.edges.asSlice()
+  const firstStays = inLoop.asSlice()[headEdges[0usize].block]
+  const secondStays = inLoop.asSlice()[headEdges[1usize].block]
+  if (firstStays == secondStays) { return .Ok(false) }
+  var staying = 1usize
+  if (firstStays) { staying = 0usize }
+  const leaving = 1usize - staying
+  const producer = function.producerOf(head.value)
+  if (producer == ~0usize) { return .Ok(false) }
+  const predicate = match function.instruction(producer).operation {
+    Operation.Compare { predicate: found } => found,
+    _ => { return .Ok(false) },
+  }
+  const compared = function.operandsOf(producer)
+  const parameters = head.parameters.asSlice()
+  var counter = ~0usize
+  var counterLeft = true
+  at = 0usize
+  while (at < parameters.len) {
+    if (parameters[at] == compared[0usize] && function.isBits(compared[1usize])) { counter = at }
+    if (parameters[at] == compared[1usize] && function.isBits(compared[0usize])) {
+      counter = at
+      counterLeft = false
+    }
+    at = at + 1usize
+  }
+  if (counter == ~0usize) { return .Ok(false) }
+  const kind = function.kindOf(parameters[counter])
+  if (!kind.isInteger() || kind.isVector() || kind.bits == 0usize || kind.bits > 64) { return .Ok(false) }
+  var bound = compared[1usize]
+  if (!counterLeft) { bound = compared[0usize] }
+  const limit = masked(function.constantOf(bound).low, kind.bits)
+  // The entry's constant and the back edge's step.
+  const entryEdge = function.block(entry).edgeTo(header)
+  var entryEdgeNow = entryEdge
+  const latchEdge = function.block(latch).edgeTo(header)
+  if (entryEdge == ~0usize || latchEdge == ~0usize) { return .Ok(false) }
+  const started = function.block(entry).edges.asSlice()[entryEdge].arguments.asSlice()[counter]
+  if (!function.isBits(started)) { return .Ok(false) }
+  const stepped = function.block(latch).edges.asSlice()[latchEdge].arguments.asSlice()[counter]
+  const step = matchCounterStep(function, stepped, parameters[counter], kind.bits)
+  if (step.kind == StepKind.None) { return .Ok(false) }
+  const shiftStep = isShiftStep(step.kind)
+  // Each counter at entry to the header, including its final test. Use the same values
+  // when cloning so nested bounds and array indices are already constants before promotion.
+  var value = masked(function.constantOf(started).low, kind.bits)
+  if (phases && entries == 1 && !hasInnerLoop && blocks.len >= 3 && predicate == Predicate.Ult
+    && counterLeft && staying == 0 && step.kind == StepKind.Add && step.amount == 1
+    && value < limit && limit - value > trips() && unrollCountEdgesTo(function, entry, header) == 1
+    && unrollCountEdgesTo(function, latch, header) == 1 && !function.hasReturnsTwice()) {
+    return splitPhases(function, header, entry, entryEdge, latch, inLoop.asSlice(), counter, value, limit, remainingGrowth)
+  }
+  const maxTrips: u64 = (shiftStep) ? (20) : (trips())
+  var counters = Vec<u64>.new(a)
+  while (true) {
+    try counters.push(value)
+    var truth = holds(predicate, value, limit, kind.bits)
+    if (!counterLeft) { truth = holds(predicate, limit, value, kind.bits) }
+    if (truth == ~0usize) { return .Ok(false) }
+    if ((truth == 1usize) != (staying == 0usize)) { break }
+    if (@cast<u64>(counters.len()) > maxTrips) { return .Ok(false) }
+    value = stepValue(step.kind, value, step.amount, kind.bits)
+  }
+  const runs = counters.len() - 1usize
+  if (isLeftOver && (hasInnerLoop || runs > MOST_LEFT)) { return .Ok(false) }
+  var maxGrowth = (hasInnerLoop) ? (1280) : (growth())
+  // Avoid exploding high-trip multi-phi loops (e.g. 4x16 MD5 rounds) or already 4x-unrolled
+  // strided multi-phi loops into I-cache/spill bloat, and enforce a cumulative per-function budget.
+  if (!shiftStep && size > 40 && step.amount >= 4 && (head.parameters.len() >= 3 || size > 64)) {
+    return .Ok(false)
+  }
+  if (shiftStep && (hasInnerLoop || size > 40)) {
+    return .Ok(false)
+  }
+  if (runs > 8 && head.parameters.len() >= 3 && maxGrowth > 256) {
+    maxGrowth = 256
+  }
+  // A loop inside that runs up to a length from memory, or for long, stays one in every copy, so copies save
+  // no more than the few tests of this loop. Of two turns there is only one copy more.
+  if (hasOpenLoop) { maxGrowth = runs == 2 ? 512 : 256 }
+  if (runs == 0) { return .Ok(false) }
+  var allowance = *remainingGrowth < loopGrowth() ? *remainingGrowth : loopGrowth()
+  if (runs <= 8 && !hasInnerLoop && !shiftStep && step.amount == 1
+    && head.parameters.len() == 1 && size > allowance / runs && size <= maxGrowth / runs
+    && indexesLocalArray(function, blocks)) {
+    // Spend up to twice the remaining allowance on this loop. A full
+    // unroll still charges its entire cost and exhausts the ordinary budget.
+    allowance *= 2
+  }
+  if (maxGrowth > allowance) { maxGrowth = allowance }
+  if (size > maxGrowth / runs) {
+    if (shiftStep || entries > 1) { return .Ok(false) }
+    const startVal = function.constantOf(started).low
+    return tryPartialUnroll4x(
+      function,
+      header,
+      latch,
+      blocks,
+      staying,
+      counter,
+      kind,
+      startVal,
+      step.kind == StepKind.Add,
+      step.amount,
+      step.stepper,
+      runs,
+      remainingGrowth
+    )
+  }
+  // Nothing outside the loop reads a value the loop defines, except through an edge that leaves
+  // it, a value of the header where only the header's leaving edge leads, or inside a dedicated
+  // loop exit block (all predecessors inside the loop) which we promote to block parameters.
+  const values = function.valueCount()
+  var defined = try Vec<bool>.withCapacity(a, values)
+  _ = try defined.pushRepeated(false, values)
+  var inHeader = try Vec<bool>.withCapacity(a, values)
+  _ = try inHeader.pushRepeated(false, values)
+  const after = headEdges[leaving].block
+  const onlyFromHeader = graph.predecessorsOf(after).len == 1usize
+  var substituted = false
+  var promoteBlocks = Vec<usize>.new(a)
+  var promoteValues = Vec<u64>.new(a)
+  at = 0usize
+  while (at < blocks.len) {
+    const found = function.block(blocks[at])
+    const taken = found.parameters.asSlice()
+    var each = 0usize
+    while (each < taken.len) {
+      defined.asMutSlice()[@cast<usize>(taken[each])] = true
+      if (blocks[at] == header) { inHeader.asMutSlice()[@cast<usize>(taken[each])] = true }
+      each = each + 1usize
+    }
+    const listed = found.instructions.asSlice()
+    each = 0usize
+    while (each < listed.len) {
+      const made = function.instruction(listed[each])
+      if (made.result != none()) {
+        const rc = made.resultCount()
+        var rIdx = 0usize
+        while (rIdx < rc) {
+          const rv = @cast<usize>(made.result) + rIdx
+          defined.asMutSlice()[rv] = true
+          if (blocks[at] == header) { inHeader.asMutSlice()[rv] = true }
+          rIdx = rIdx + 1usize
+        }
+      }
+      each = each + 1usize
+    }
+    at = at + 1usize
+  }
+  at = 0usize
+  while (at < count) {
+    if (!inLoop.asSlice()[at] && graph.reaches(at)) {
+      const found = function.block(at)
+      // Where the last copy of the header can stand for the header's values.
+      const behind = onlyFromHeader && graph.dominates(after, at)
+      const preds = graph.predecessorsOf(at)
+      var dedicatedExit = preds.len > 0usize
+      var pIdx = 0usize
+      while (pIdx < preds.len && dedicatedExit) {
+        if (!inLoop.asSlice()[preds[pIdx]]) { dedicatedExit = false }
+        pIdx = pIdx + 1usize
+      }
+      if (found.value != none() && defined.asSlice()[@cast<usize>(found.value)]) {
+        if (behind && inHeader.asSlice()[@cast<usize>(found.value)]) {
+          substituted = true
+        } else if (dedicatedExit) {
+          try recordPromote(&mut promoteBlocks, &mut promoteValues, at, found.value)
+        } else {
+          return .Ok(false)
+        }
+      }
+      if (found.secondValue != none() && defined.asSlice()[@cast<usize>(found.secondValue)]) {
+        if (behind && inHeader.asSlice()[@cast<usize>(found.secondValue)]) {
+          substituted = true
+        } else if (dedicatedExit) {
+          try recordPromote(&mut promoteBlocks, &mut promoteValues, at, found.secondValue)
+        } else {
+          return .Ok(false)
+        }
+      }
+      if (found.thirdValue != none() && defined.asSlice()[@cast<usize>(found.thirdValue)]) {
+        if (behind && inHeader.asSlice()[@cast<usize>(found.thirdValue)]) {
+          substituted = true
+        } else if (dedicatedExit) {
+          try recordPromote(&mut promoteBlocks, &mut promoteValues, at, found.thirdValue)
+        } else {
+          return .Ok(false)
+        }
+      }
+      if (found.fourthValue != none() && defined.asSlice()[@cast<usize>(found.fourthValue)]) {
+        if (behind && inHeader.asSlice()[@cast<usize>(found.fourthValue)]) {
+          substituted = true
+        } else if (dedicatedExit) {
+          try recordPromote(&mut promoteBlocks, &mut promoteValues, at, found.fourthValue)
+        } else {
+          return .Ok(false)
+        }
+      }
+      const listed = found.instructions.asSlice()
+      var each = 0usize
+      while (each < listed.len) {
+        const used = function.operandsOf(listed[each])
+        var operand = 0usize
+        while (operand < used.len) {
+          if (used[operand] != none() && defined.asSlice()[@cast<usize>(used[operand])]) {
+            if (behind && inHeader.asSlice()[@cast<usize>(used[operand])]) {
+              substituted = true
+            } else if (dedicatedExit) {
+              try recordPromote(&mut promoteBlocks, &mut promoteValues, at, used[operand])
+            } else {
+              return .Ok(false)
+            }
+          }
+          operand = operand + 1usize
+        }
+        each = each + 1usize
+      }
+      const edges = found.edges.asSlice()
+      each = 0usize
+      while (each < edges.len) {
+        const passed = edges[each].arguments.asSlice()
+        var argument = 0usize
+        while (argument < passed.len) {
+          if (passed[argument] != none() && defined.asSlice()[@cast<usize>(passed[argument])]) {
+            if (behind && inHeader.asSlice()[@cast<usize>(passed[argument])]) {
+              substituted = true
+            } else if (dedicatedExit) {
+              try recordPromote(&mut promoteBlocks, &mut promoteValues, at, passed[argument])
+            } else {
+              return .Ok(false)
+            }
+          }
+          argument = argument + 1usize
+        }
+        each = each + 1usize
+      }
+    }
+    at = at + 1usize
+  }
+  // Promote dedicated-exit uses into block parameters before cloning the loop.
+  var p = 0usize
+  const pCount = promoteBlocks.len()
+  while (p < pCount) {
+    const exBlk = promoteBlocks.asSlice()[p]
+    const val = promoteValues.asSlice()[p]
+    const vKind = function.kindOf(val)
+    const promoted = try function.addParameter(exBlk, vKind)
+    // Every predecessor is in the loop. Visit each source once, even for repeated switch targets.
+    var pr = 0usize
+    while (pr < blocks.len) {
+      const pred = blocks[pr]
+      const pEdgeCount = function.block(pred).edges.len()
+      var pe = 0usize
+      while (pe < pEdgeCount) {
+        if (function.block(pred).edges.asSlice()[pe].block == exBlk) {
+          try function.appendArgument(pred, pe, val)
+        }
+        pe = pe + 1usize
+      }
+      pr = pr + 1usize
+    }
+    if (function.block(exBlk).value == val) { function.setExitValue(exBlk, promoted) }
+    if (function.block(exBlk).secondValue == val) { function.setExitSecondValue(exBlk, promoted) }
+    if (function.block(exBlk).thirdValue == val) { function.setExitThirdValue(exBlk, promoted) }
+    if (function.block(exBlk).fourthValue == val) { function.setExitFourthValue(exBlk, promoted) }
+    const instCount = function.block(exBlk).instructions.len()
+    var ii = 0usize
+    while (ii < instCount) {
+      const instId = function.block(exBlk).instructions.asSlice()[ii]
+      const opCount = function.operandsOf(instId).len
+      var oi = 0usize
+      while (oi < opCount) {
+        if (function.operandsOf(instId)[oi] == val) { function.setOperand(instId, oi, promoted) }
+        oi = oi + 1usize
+      }
+      ii = ii + 1usize
+    }
+    const eCount = function.block(exBlk).edges.len()
+    var ei = 0usize
+    while (ei < eCount) {
+      const aCount = function.block(exBlk).edges.asSlice()[ei].arguments.len()
+      var ai = 0usize
+      while (ai < aCount) {
+        if (function.block(exBlk).edges.asSlice()[ei].arguments.asSlice()[ai] == val) {
+          function.setArgument(exBlk, ei, ai, promoted)
+        }
+        ai = ai + 1usize
+      }
+      ei = ei + 1usize
+    }
+    p = p + 1usize
+  }
+  if (entries > 1) {
+    entry = try joinEntries(function, graph, header)
+    entryEdgeNow = 0
+  }
+  // The copies. `carried` holds what the header's parameters are in the copy being made.
+  var carried = Vec<u64>.new(a)
+  _ = try vecAppendSlice(&mut carried, function.block(entry).edges.asSlice()[entryEdgeNow].arguments.asSlice())
+  var previous = ~0usize
+  var copy = 0usize
+  while (copy <= runs) {
+    const known = try function.constant(kind, counters.asSlice()[copy])
+    carried.asMutSlice()[counter] = known
+    const last = copy == runs
+    var map = try Vec<u64>.withCapacity(a, values)
+    _ = try map.pushRepeated(none(), values)
+    var clones = try Vec<usize>.withCapacity(a, count)
+    _ = try clones.pushRepeated(~0usize, count)
+    // The blocks and their parameters; the header's are what was carried here.
+    at = 0usize
+    while (at < blocks.len) {
+      if (!last || blocks[at] == header) {
+        const place = function.block(blocks[at]).startPlace
+        const made = try function.addJumpBlock(header, emptyU64(), place)
+        clones.asMutSlice()[blocks[at]] = made
+        const taken = function.block(blocks[at]).parameters.len()
+        var each = 0usize
+        while (each < taken) {
+          const parameter = function.block(blocks[at]).parameters.asSlice()[each]
+          if (blocks[at] == header) {
+            map.asMutSlice()[@cast<usize>(parameter)] = carried.asSlice()[each]
+          } else {
+            const parameterKind = function.kindOf(parameter)
+            const fresh = try function.addParameter(made, parameterKind)
+            map.asMutSlice()[@cast<usize>(parameter)] = fresh
+          }
+          each = each + 1usize
+        }
+      }
+      at = at + 1usize
+    }
+    // The instructions, in an order in which every definition comes before its uses.
+    at = 0usize
+    while (at < blocks.len) {
+      const made = clones.asSlice()[blocks[at]]
+      if (made != ~0usize) {
+        const listed = function.block(blocks[at]).instructions.len()
+        var each = 0usize
+        while (each < listed) {
+          const number = function.block(blocks[at]).instructions.asSlice()[each]
+          try cloneInstruction(function, &mut map, number, made, each)
+          each = each + 1usize
+        }
+      }
+      at = at + 1usize
+    }
+    // The exits. The header's copy jumps to its body, or along the leaving edge after the last
+    // iteration; the back edge is taken up by the next copy's header.
+    var next = Vec<u64>.new(a)
+    at = 0usize
+    while (at < blocks.len) {
+      const made = clones.asSlice()[blocks[at]]
+      if (made != ~0usize) {
+        if (blocks[at] == header) {
+          var taken = staying
+          if (last) { taken = leaving }
+          const onward = &function.block(header).edges.asSlice()[taken]
+          var target = onward.block
+          if (!last) { target = clones.asSlice()[target] }
+          var arguments = Vec<u64>.new(a)
+          const passed = onward.arguments.len()
+          var each = 0usize
+          while (each < passed) {
+            const argument = function.block(header).edges.asSlice()[taken].arguments.asSlice()[each]
+            try arguments.push(mapped(&map, argument))
+            each = each + 1usize
+          }
+          try function.setJump(made, target, arguments.asSlice())
+        } else {
+          try function.copyExit(blocks[at], made)
+          const exitValue = mapped(&map, function.block(blocks[at]).value)
+          function.setExitValue(made, exitValue)
+          const exitSecond = mapped(&map, function.block(blocks[at]).secondValue)
+          function.setExitSecondValue(made, exitSecond)
+          const exitThird = mapped(&map, function.block(blocks[at]).thirdValue)
+          function.setExitThirdValue(made, exitThird)
+          const exitFourth = mapped(&map, function.block(blocks[at]).fourthValue)
+          function.setExitFourthValue(made, exitFourth)
+          const edges = function.block(blocks[at]).edges.len()
+          var edge = 0usize
+          while (edge < edges) {
+            const target = function.block(blocks[at]).edges.asSlice()[edge].block
+            var arguments = Vec<u64>.new(a)
+            const passed = function.block(blocks[at]).edges.asSlice()[edge].arguments.len()
+            var each = 0usize
+            while (each < passed) {
+              const argument = function.block(blocks[at]).edges.asSlice()[edge].arguments.asSlice()[each]
+              try arguments.push(mapped(&map, argument))
+              each = each + 1usize
+            }
+            if (target == header) {
+              // The next copy's header takes these as its parameters; the edge is pointed at it
+              // once it exists.
+              next.clear()
+              _ = try vecAppendSlice(&mut next, arguments.asSlice())
+              try function.setEdge(made, edge, header, emptyU64())
+            } else if (inLoop.asSlice()[target]) {
+              try function.setEdge(made, edge, clones.asSlice()[target], arguments.asSlice())
+            } else {
+              try function.setEdge(made, edge, target, arguments.asSlice())
+            }
+            edge = edge + 1usize
+          }
+        }
+      }
+      at = at + 1usize
+    }
+    // What led to the header now leads to this copy's: the entry, or the copy before's back edge.
+    const headerCopy = clones.asSlice()[header]
+    if (previous == ~0usize) {
+      try function.setEdge(entry, entryEdgeNow, headerCopy, emptyU64())
+    } else {
+      const back = function.block(previous).edgeTo(header)
+      try function.setEdge(previous, back, headerCopy, emptyU64())
+    }
+    // What reads the header's values after the loop reads the last copy's.
+    if (last && substituted) { function.substitute(&mut map) }
+    if (!last) {
+      previous = clones.asSlice()[latch]
+      carried.clear()
+      _ = try vecAppendSlice(&mut carried, next.asSlice())
+    }
+    copy = copy + 1
+  }
+  const added = size * runs
+  *remainingGrowth = (added >= *remainingGrowth) ? (0usize) : (*remainingGrowth - added)
+  *unrolledOuter = hasInnerLoop
+  return .Ok(true)
+}
+
+fn matchCounterMask(f: &SsaFunction, id: usize, counterParam: u64, bits: usize, lowZeroMask: u64) -> u64 {
+  if (lowZeroMask == 0) { return 0 }
+  const inst = f.instruction(id)
+  if (inst.removed || !inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits != bits) { return 0 }
+  if let Operation.Binary { operation } = inst.operation {
+    if (operation == Binary.And) {
+      const ops = f.operandsOf(id)
+      if (ops.len != 2) { return 0 }
+      var m: u64 = 0
+      if (ops[0usize] == counterParam && f.isBits(ops[1usize])) {
+        m = masked(f.constantOf(ops[1usize]).low, bits)
+      } else if (ops[1usize] == counterParam && f.isBits(ops[0usize])) {
+        m = masked(f.constantOf(ops[0usize]).low, bits)
+      }
+      if (m != 0 && (m & (~lowZeroMask)) == 0) { return m }
+    }
+  }
+  return 0
+}
+
+// Partially unrolls a 2-block constant-trip loop (`runs >= 8`, `runs % 4 == 0`) by 4x when full
+// unrolling exceeds the code-size budget and the loop exhibits either a cyclic phi rotation
+// (e.g. MD5 `(a,b,c,d)` — 4x rotation becomes identity, eliminating all copy cycles) or a
+// constant-foldable mod-4 counter mask (e.g. `MD5_S[r][i & 3]` -> immediate shift counts).
+fn tryPartialUnroll4x(
+  function: &mut SsaFunction,
+  header: usize,
+  latch: usize,
+  blocks: &[usize],
+  staying: usize,
+  counter: usize,
+  kind: Kind,
+  startVal: u64,
+  adds: bool,
+  amount: u64,
+  stepper: usize,
+  runs: usize,
+  remainingGrowth: &mut usize
+) -> Result<bool, AllocError> {
+  const a = function.allocator()
+  if (runs < 8 || runs % 4 != 0) { return .Ok(false) }
+  if (blocks.len != 2 || blocks[0usize] != header || blocks[1usize] != latch) { return .Ok(false) }
+  const head = function.block(header)
+  if (head.instructions.len() != 1usize) { return .Ok(false) }
+  const stayEdge = &head.edges.asSlice()[staying]
+  if (stayEdge.block != latch || stayEdge.arguments.len() != 0usize) { return .Ok(false) }
+  const bodyBlk = function.block(latch)
+  if (bodyBlk.exit != BlockExit.Jump || bodyBlk.parameters.len() != 0usize) { return .Ok(false) }
+  if (bodyBlk.edges.len() != 1usize || bodyBlk.edges.asSlice()[0usize].block != header) { return .Ok(false) }
+  if (function.instruction(stepper).block != latch) { return .Ok(false) }
+  const maxBitsVal = masked(~0u64, kind.bits)
+  if (amount == 0 || amount > maxBitsVal / 4) { return .Ok(false) }
+  const origInsts = bodyBlk.instructions.asSlice()
+  const origLen = origInsts.len
+  if (origLen == 0usize || origLen > 48 || origLen * 3 > *remainingGrowth) { return .Ok(false) }
+  const step4 = masked((amount * 4), kind.bits)
+  const lowZeroMask: u64 = (step4 == 0) ? (0) : ((step4 & (0 - step4)) - 1)
+  const params = head.parameters.asSlice()
+  const paramCount = params.len
+  const counterParam = params[counter]
+  const backArgs = bodyBlk.edges.asSlice()[0usize].arguments.asSlice()
+  if (backArgs.len != paramCount) { return .Ok(false) }
+
+  var hasMaskFold = false
+  var i = 0usize
+  while (i < origLen) {
+    const id = origInsts[i]
+    const inst = function.instruction(id)
+    if (inst.removed) { return .Ok(false) }
+    match inst.operation {
+      Operation.Load { isVolatile, .. } => { if (isVolatile) { return .Ok(false) } },
+      Operation.Store { isVolatile, .. } => { if (isVolatile) { return .Ok(false) } },
+      Operation.SlotStart { .. } => {},
+      Operation.SlotEnd { .. } => {},
+      _ => { if (!inst.operation.isPure()) { return .Ok(false) } },
+    }
+    if (matchCounterMask(function, id, counterParam, kind.bits, lowZeroMask) != 0) {
+      hasMaskFold = true
+    }
+    i = i + 1usize
+  }
+  var rotCount = 0usize
+  var p = 0usize
+  while (p < paramCount) {
+    if (p != counter) {
+      const ba = backArgs[p]
+      var q = 0usize
+      while (q < paramCount) {
+        if (q != p && q != counter && ba == params[q]) {
+          rotCount = rotCount + 1usize
+          break
+        }
+        q = q + 1usize
+      }
+    }
+    p = p + 1usize
+  }
+  if (rotCount < 2 && !hasMaskFold) { return .Ok(false) }
+  if (!(try noDirectUsesOutsideHeader(function, latch))) { return .Ok(false) }
+
+  // Snapshot original params, back-edge args, and instruction IDs before mutating `latch`.
+  const origValues = function.valueCount()
+  var origParams = try Vec<u64>.withCapacity(a, paramCount)
+  _ = try vecAppendSlice(&mut origParams, params)
+  var origBackArgs = try Vec<u64>.withCapacity(a, paramCount)
+  _ = try vecAppendSlice(&mut origBackArgs, backArgs)
+  var origIds = try Vec<usize>.withCapacity(a, origLen)
+  _ = try vecAppendSlice(&mut origIds, origInsts)
+  var carried = try Vec<u64>.withCapacity(a, paramCount)
+  _ = try vecAppendSlice(&mut carried, origBackArgs.asSlice())
+  const stepOp = (adds) ? (Binary.Add) : (Binary.Sub)
+  const stepRes = function.instruction(stepper).result
+  const stepPlace = function.instruction(stepper).place
+
+  // Append copies 1, 2, 3 directly into `latch`.
+  var copyIdx: u64 = 1
+  while (copyIdx < 4) {
+    var map = try Vec<u64>.withCapacity(a, origValues)
+    _ = try map.pushRepeated(none(), origValues)
+    p = 0usize
+    while (p < paramCount) {
+      map.asMutSlice()[@cast<usize>(origParams.asSlice()[p])] = carried.asSlice()[p]
+      p = p + 1usize
+    }
+    const cDelta = masked((copyIdx * amount), kind.bits)
+    const cCounter = (adds) ? (masked((startVal + cDelta), kind.bits)) : (masked((startVal - cDelta), kind.bits))
+    i = 0usize
+    while (i < origLen) {
+      const id = origIds.asSlice()[i]
+      const insPos = function.block(latch).instructions.len()
+      if (id == stepper) {
+        const nextDelta = masked(((copyIdx + 1) * amount), kind.bits)
+        const kStep = try function.constant(kind, nextDelta)
+        const fresh = try insertInst2(function, latch, insPos, Operation.Binary { .operation = stepOp }, kind, counterParam, kStep, stepPlace)
+        map.asMutSlice()[@cast<usize>(stepRes)] = fresh
+      } else {
+        const m = matchCounterMask(function, id, counterParam, kind.bits, lowZeroMask)
+        if (m != 0) {
+          const maskKind = function.instruction(id).kind
+          const kMasked = try function.constant(maskKind, (cCounter & m))
+          map.asMutSlice()[@cast<usize>(function.instruction(id).result)] = kMasked
+        } else {
+          try cloneInstruction(function, &mut map, id, latch, insPos)
+        }
+      }
+      i = i + 1usize
+    }
+    p = 0usize
+    while (p < paramCount) {
+      carried.asMutSlice()[p] = mapped(&map, origBackArgs.asSlice()[p])
+      p = p + 1usize
+    }
+    copyIdx = copyIdx + 1
+  }
+  p = 0usize
+  while (p < paramCount) {
+    function.setArgument(latch, 0usize, p, carried.asSlice()[p])
+    p = p + 1usize
+  }
+  // Fold copy 0's mod-4 masked counter ops now that copies 1..3 have already been cloned.
+  if (lowZeroMask != 0) {
+    var removedAny = false
+    i = 0usize
+    while (i < origLen) {
+      const id = origIds.asSlice()[i]
+      const m = matchCounterMask(function, id, counterParam, kind.bits, lowZeroMask)
+      if (m != 0) {
+        const maskKind0 = function.instruction(id).kind
+        const kMasked0 = try function.constant(maskKind0, (startVal & m))
+        const res0 = function.instruction(id).result
+        try function.replaceAllUses(res0, kMasked0)
+        function.remove(id)
+        removedAny = true
+      }
+      i = i + 1usize
+    }
+    if (removedAny) { function.sweep() }
+  }
+  const added = origLen * 3
+  *remainingGrowth = (added >= *remainingGrowth) ? (0usize) : (*remainingGrowth - added)
+  return .Ok(true)
+}
+
 // Fully unrolls a 1-block latch-tested shift-halving self-loop (`latch == header`, e.g.
 // `do { ... half = len >> 1; ... len -= half; } while (len > 1);` or
 // `do { ... x >>= 1; } while (x != 0);`) when the constant-initialized counter terminates within
