@@ -237,7 +237,7 @@ static u256_p u128_mul_wide(u128_p a, u128_p b) {
 }
 
 /* The C ABIs below pass a binary16 number in a register for floating-point numbers. */
-#if defined(__x86_64__) && !defined(_WIN32) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 typedef _Float16 silk_f16;
 #else
 typedef uint16_t silk_f16;
