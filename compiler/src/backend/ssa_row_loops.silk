@@ -14,6 +14,8 @@
 //! Arrays of pairs, as `out[2 * i]` and `out[2 * i + 1]`, are rows as well when a turn takes both of a
 //! pair: LLVM's `InterleavedAccessInfo` with a factor of two. Two vectors of pairs are taken apart into the
 //! first ones and the second ones, or woven from them.
+//! Teams of three and four bytes or halfwords, as the colours of pixels are, go the same way in more steps
+//! (`loadTeam` and `saveTeam`), unless all of a team get the same (`levelTeams`) or only move (`moveTeams`).
 //!
 //! Sums go through the vectors as well. What the loop leaves with comes together in a new block
 //! behind it.
@@ -30,6 +32,7 @@ import backend.ssa_lane_facts {
 import backend.ssa_memory { escapes, mayAlias, placeOf }
 import backend.ssa_straight_turns as straight_turns
 import backend.ssa_tallies { askApart }
+import backend.ssa_value_numbering { sameOperation }
 import backend.x86_frame.types { featAvx2, featSse41, parseFeatures }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -77,10 +80,12 @@ struct Stream {
   group: usize,
   // Every turn reads the same element.
   isFixed: bool,
-  // How many bytes further the next turn is: `size`, or twice as many for one of a pair. Then `twin` is the
-  // stream of the other.
+  // How many bytes further the next turn is: `size`, or two to four times as many for one of a team. Then `width` is that
+  // number, and `team` has the streams of all, the lowest address first. Reads may leave some out. A width of 0 is for one
+  // whose team goes as one row (`levelTeams`), which the first stream stands for.
   stride: u64,
-  twin: usize,
+  width: usize,
+  team: [4]usize,
 }
 
 struct Sum { parameter: usize, next: u64, bits: u64, lane: u64 }
@@ -121,6 +126,8 @@ owned struct Loop {
   farthest: u64,
   // Whether a turn calculates with the number of the counter.
   usesCounter: bool,
+  // How many elements next to each other one turn does the same with.
+  laps: usize,
 }
 
 // The elements of one turn on vectors.
@@ -133,6 +140,8 @@ owned struct Made {
   // The first element, as a number of elements known now or as `index`.
   at: u64,
   index: u64,
+  // And how many more, of a turn that does the same for elements next to each other.
+  lap: u64,
   // Values from outside in every lane, made in block `home`.
   spreads: Vec<Spread>,
   // By stream, what a fixed one reads.
@@ -141,7 +150,12 @@ owned struct Made {
   // The block whose turns hand on the lanes of the counter, and those.
   carrier: usize,
   carried: Vec<Carried>,
+  // What goes to memory as it came, in other places of a team or without some.
+  moved: Vec<Moved>,
 }
+
+// The registers for the team that `store` is the first of.
+struct Moved { store: usize, each: [4]u64 }
 
 struct Carried { lane: u64, now: u64, first: u64 }
 
@@ -480,7 +494,7 @@ fn addStream(f: &SsaFunction, x: &mut Loop, inside: &[bool], id: usize, offset: 
   var s: Stream = {
     .id = id, .address = address, .offset = offset, .size = @cast<u64>(kind.storeSize()), .isStore = isStore, .base = none(),
     .add = offset, .pieces = {}, .pieceCount = 0, .group = x.streams.len(),
-    .isFixed = false, .stride = 0, .twin = NONE,
+    .isFixed = false, .stride = 0, .width = 1, .team = { NONE, NONE, NONE, NONE },
   }
   var scale = 0u64
   var limit = x.limit
@@ -501,7 +515,8 @@ fn addStream(f: &SsaFunction, x: &mut Loop, inside: &[bool], id: usize, offset: 
     at = f.operandsOf(by)[0]
   }
   s.isFixed = scale == 0 && !isStore
-  if (scale != s.size && !s.isFixed && ((scale != 2 * s.size && scale != x.farthest * s.size) || x.unit == Unit.Llvm)) { return .Ok(false) }
+  const isTeam = scale == 2 * s.size || scale == x.farthest * s.size || (x.unit == Unit.X86 && (scale == 3 * s.size || scale == 4 * s.size))
+  if (scale != s.size && !s.isFixed && (!isTeam || x.unit == Unit.Llvm)) { return .Ok(false) }
   s.stride = s.isFixed ? s.size : scale
   s.base = at
   x.limit = limit
@@ -596,25 +611,53 @@ fn streamOf(f: &SsaFunction, x: &Loop, id: usize) -> usize {
   return NONE
 }
 
-// Finds the two streams of each pair. The two are read together where the first one is, and written where the
-// second one is, so nothing between them may touch these arrays; `findQuestions` sees to the others.
-fn pairUp(f: &SsaFunction, x: &mut Loop) -> bool {
+// Finds the streams of each team. They are read together where the first one is, and written where the last one is;
+// `findQuestions` sees to what is between them. Teams of three and four are for bytes and halfwords, and for what
+// those become.
+fn teamUp(f: &SsaFunction, x: &mut Loop) -> bool {
   const all = x.streams.asMutSlice()
+  var isNarrow = false
+  for (var i = 0usize; i < all.len; i++) { if (all[i].size < 4) { isNarrow = true } }
   for (var i = 0usize; i < all.len; i++) {
-    if (all[i].stride == all[i].size || all[i].twin != NONE) { continue }
+    if (all[i].stride == all[i].size || all[i].width != 1) { continue }
+    const size = @cast<i64>(all[i].size)
+    const stride = @cast<i64>(all[i].stride)
+    const width = @cast<usize>(stride / size)
+    if (width > 4 || (width > 2 && !isNarrow)) { return false }
+    var least = 0i64
     for (var k = i + 1; k < all.len; k++) {
-      if (all[k].group != all[i].group) { continue }
+      if (all[k].group != all[i].group || all[k].isStore != all[i].isStore || all[k].size != all[i].size || all[k].width != 1) { continue }
       const far = distanceTo(f, &all[i], &all[k])
-      const size = @cast<i64>(all[i].size)
-      if (all[k].isStore == all[i].isStore && all[k].size == all[i].size && all[k].twin == NONE && (far == size || far == -size)) {
-        all[i].twin = k
-        all[k].twin = i
-        break
-      }
-      if (all[i].isStore || all[k].isStore) { return false }
+      if (far < least && far > -stride && far % size == 0) { least = far }
     }
-    if (all[i].twin == NONE) { return false }
+    var team: [4]usize = { NONE, NONE, NONE, NONE }
+    var count = 0usize
+    for (var k = i; k < all.len; k++) {
+      if (all[k].group != all[i].group || all[k].isStore != all[i].isStore || all[k].size != all[i].size || all[k].width != 1) { continue }
+      const far = distanceTo(f, &all[i], &all[k]) - least
+      if (far < 0 || far >= stride || far % size != 0) { continue }
+      const slot = @cast<usize>(far / size)
+      if (team[slot] != NONE) { continue }
+      team[slot] = k
+      count++
+    }
+    if (count < 2 || (all[i].isStore && count != width)) { return false }
+    for (var k = 0usize; k < width; k++) {
+      if (team[k] == NONE) { continue }
+      all[team[k]].width = width
+      all[team[k]].team = team
+    }
   }
+  return true
+}
+
+fn isFirstOfTeam(s: &Stream, at: usize) -> bool {
+  for (var k = 0usize; k < s.width; k++) { if (s.team[k] < at) { return false } }
+  return true
+}
+
+fn isLastOfTeam(s: &Stream, at: usize) -> bool {
+  for (var k = 0usize; k < s.width; k++) { if (s.team[k] != NONE && s.team[k] > at) { return false } }
   return true
 }
 
@@ -647,7 +690,7 @@ fn takeTurn(f: &SsaFunction, x: &mut Loop, inside: &[bool]) -> Result<bool, Allo
     if (isParameter(f, x, value)) { return .Ok(false) }
     want(f, x, value)
   }
-  if ((stores == 0 && x.sums.isEmpty()) || !pairUp(f, x)) { return .Ok(false) }
+  if ((stores == 0 && x.sums.isEmpty()) || !teamUp(f, x)) { return .Ok(false) }
   // Back from what is wanted.
   var reads = 0usize
   for (var i = count; i > 0; i--) {
@@ -720,6 +763,69 @@ fn takeLanes(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
   return spread(f, &mut x.turn)
 }
 
+// Whether `other` is for the element `slot` places further what `value` is for the first one of a team.
+fn isSameFurther(f: &SsaFunction, x: &Loop, value: u64, other: u64, slot: usize, width: usize, depth: usize) -> bool {
+  if (!isInside(f, x, value)) { return value == other || (f.isBits(value) && f.isBits(other) && f.kindOf(value).equals(f.kindOf(other)) && f.constantOf(value).low == f.constantOf(other).low) }
+  if (value == other || depth == 0) { return false }
+  const one = f.producerOf(value)
+  const two = f.producerOf(other)
+  if (one == NONE || two == NONE || !f.kindOf(value).equals(f.kindOf(other))) { return false }
+  const s = streamOf(f, x, one)
+  if (s != NONE) {
+    const stream = x.streams.at(s)
+    return stream.width == width && stream.team[0] == s && stream.team[slot] != NONE && x.streams.at(stream.team[slot]).id == two
+  }
+  if (!sameOperation(f.instructionRef(one).operation, f.instructionRef(two).operation)) { return false }
+  const count = f.operandsOf(one).len
+  if (count == 0 || count != f.operandsOf(two).len) { return false }
+  for (var i = 0usize; i < count; i++) {
+    if (!isSameFurther(f, x, f.operandsOf(one)[i], f.operandsOf(two)[i], slot, width, depth - 1)) { return false }
+  }
+  return true
+}
+
+// Where a turn does the same for all of each team, as for the red, the green and the blue of a pixel, the teams are rows of
+// more elements, and nothing is taken apart. LLVM only finds four of them, in one turn (`SLPVectorizer.cpp`).
+fn levelTeams(f: &SsaFunction, x: &mut Loop) -> Result<bool, AllocError> {
+  if (!x.sums.isEmpty() || x.usesCounter) { return .Ok(false) }
+  var width = 0usize
+  for (var i = 0usize; i < x.streams.len(); i++) {
+    const s = x.streams.at(i)
+    if (s.isFixed) { continue }
+    if (s.width < 2 || (width != 0 && s.width != width)) { return .Ok(false) }
+    width = s.width
+  }
+  if (width == 0) { return .Ok(false) }
+  for (var i = 0usize; i < x.streams.len(); i++) {
+    const s = x.streams.at(i)
+    if (!s.isStore || s.team[0] != i) { continue }
+    for (var k = 1usize; k < width; k++) {
+      if (!isSameFurther(f, x, f.operandsOf(s.id)[0], f.operandsOf(x.streams.at(s.team[k]).id)[0], k, width, 10)) { return .Ok(false) }
+    }
+  }
+  x.laps = width
+  // What is left is what the first ones take.
+  const all = x.streams.asMutSlice()
+  for (var i = 0usize; i < all.len; i++) { if (!all[i].isFixed) { all[i].width = all[i].team[0] == i ? 1usize : 0usize } }
+  var needed = Vec<bool>.new(f.allocator())
+  try needed.pushRepeated(false, x.turn.ids.len())
+  for (var i = x.turn.ids.len(); i > 0; i--) {
+    const id = x.turn.ids.asSlice()[i - 1]
+    var isNeeded = needed.asSlice()[i - 1]
+    for (var s = 0usize; s < all.len; s++) { if (all[s].id == id && all[s].isStore) { isNeeded = all[s].width == 1 } }
+    if (!isNeeded) {
+      x.turn.facts.asMutSlice()[i - 1].lane = 0
+      continue
+    }
+    const operands = f.operandsOf(id)
+    for (var k = 0usize; k < operands.len; k++) {
+      const at = placeIn(f, &x.turn, operands[k])
+      if (at != NONE) { needed.asMutSlice()[at] = true }
+    }
+  }
+  return .Ok(true)
+}
+
 // Whether the two are in memory that no address reaches from both.
 fn areApart(f: &SsaFunction, one: &Stream, other: &Stream, slots: &[bool], exclusives: &[bool]) -> bool {
   const a = placeOf(f, one.base, 0)
@@ -744,9 +850,14 @@ fn findQuestions(f: &SsaFunction, graph: &SsaGraph, x: &mut Loop, count: u64) ->
         const far = distanceTo(f, store, other)
         const reach = @cast<i64>(count * store.stride)
         if (store.size != other.size) { return .Ok(false) }
-        // One is the first of its pair in every turn, and the other the second.
-        const size = @cast<i64>(store.size)
-        if (store.stride != store.size && far % size == 0 && far / size % 2 != 0) { continue }
+        if (store.stride != store.size) {
+          // Each has its own place in the team, in every turn.
+          const size = @cast<i64>(store.size)
+          if (far >= reach || far <= -reach || (far % size == 0 && far / size % @cast<i64>(store.width) != 0)) { continue }
+          // Read before it is written. What is read moves up to the first of its team, and what is written down to the last.
+          if (!other.isStore && far >= 0 && far % size == 0 && k < i) { continue }
+          return .Ok(false)
+        }
         if (far >= reach || far <= -reach || far == 0) { continue }
         // Read before it is written, or written once more later: in turn, as the vectors do.
         if (other.isStore ? far < 0 : far > 0 && k < i) { continue }
@@ -1658,7 +1769,12 @@ fn addressOf(f: &mut SsaFunction, x: &Loop, m: &Made, s: usize) -> Result<u64, A
   const start = m.starts.asSlice()[s]
   if (m.index == none()) { return .Ok(start) }
   const stride = x.streams.at(s).stride
-  const by = try f.integer(f.addressBits, stride == 8 ? 3u64 : stride == 4 ? 2u64 : stride - 1)
+  if ((stride & (stride - 1)) != 0) {
+    const bytes = try f.integer(f.addressBits, stride)
+    const product = try f.binary(Binary.Mul, m.index, bytes)
+    return f.indexed(start, product)
+  }
+  const by = try f.integer(f.addressBits, stride == 16 ? 4u64 : stride == 8 ? 3u64 : stride == 4 ? 2u64 : stride - 1)
   const moved = stride == 1 ? m.index : try f.binary(Binary.Shl, m.index, by)
   return f.indexed(start, moved)
 }
@@ -1706,8 +1822,7 @@ fn savePart(f: &mut SsaFunction, value: u64, address: u64, offset: u64, bytes: u
 
 // Reads the pairs that stream `s` is one of. The lower half of each result is what `s` reads.
 fn loadPairs(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bool, AllocError> {
-  const twin = x.streams.at(s).twin
-  const first = distanceTo(f, x.streams.at(s), x.streams.at(twin)) > 0 ? s : twin
+  const first = x.streams.at(s).team[0]
   const stream = x.streams.asSlice()[first]
   const lane = stream.size * 8
   const isFloat = f.instructionRef(stream.id).kind.isFloat()
@@ -1718,7 +1833,7 @@ fn loadPairs(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bo
   var wholes: [8]u64 = {}
   if (bytes < 16) { wholes[0] = try loadPart(f, address, offset, bytes, kind) }
   for (var i = 0usize; i < @cast<usize>(bytes / 16); i++) { wholes[i] = try f.load(kind, address, offset + @cast<u64>(i) * 16, 1) }
-  const streams: [2]usize = { first, x.streams.at(first).twin }
+  const streams: [2]usize = { first, x.streams.at(first).team[1] }
   for (var k = 0usize; k < 2; k++) {
     const id = x.streams.at(streams[k]).id
     var at = 0usize
@@ -1746,12 +1861,11 @@ fn loadPairs(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bo
 }
 
 fn savePairs(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bool, AllocError> {
-  const twin = x.streams.at(s).twin
-  const first = distanceTo(f, x.streams.at(s), x.streams.at(twin)) > 0 ? s : twin
+  const first = x.streams.at(s).team[0]
   const stream = x.streams.asSlice()[first]
   const lane = stream.size * 8
   const one = f.operandsOf(stream.id)[0]
-  const other = f.operandsOf(x.streams.at(stream.twin).id)[0]
+  const other = f.operandsOf(x.streams.at(stream.team[1]).id)[0]
   const a = try lanesOf(f, x, m, one, lane)
   const b = try lanesOf(f, x, m, other, lane)
   const address = try addressOf(f, x, m, first)
@@ -1768,13 +1882,302 @@ fn savePairs(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bo
   return .Ok(true)
 }
 
+// The lanes of `a` and `b` in turn, of their lower halves or upper ones.
+fn mixed(f: &mut SsaFunction, a: u64, b: u64, lane: u64, isUpper: bool) -> Result<u64, AllocError> {
+  const count = 128 / lane
+  const first = isUpper ? count / 2 : 0u64
+  var mask: [16]u64 = {}
+  for (var i = 0u64; i < count; i++) { mask[@cast<usize>(i)] = first + i / 2 + i % 2 * count }
+  const left = try as(f, a, laneKind(lane))
+  const right = try as(f, b, laneKind(lane))
+  return f.shuffle(left, right, mask[..@cast<usize>(count)])
+}
+
+// The upper half of the lower `bytes` bytes of `value`, moved down.
+fn upperOf(f: &mut SsaFunction, value: u64, bytes: u64) -> Result<u64, AllocError> {
+  const wide = try as(f, value, laneKind(64))
+  if (bytes < 16) { return shifted(f, Binary.LShr, wide, bytes * 4, 64) }
+  const mask: [2]u64 = { 1, 1 }
+  return f.shuffle(wide, wide, mask[..])
+}
+
+// `bytes` bytes at `offset`, of which the last `gap` are not for reading: what is there is unknown.
+fn loadSome(f: &mut SsaFunction, address: u64, offset: u64, bytes: u64, gap: u64, kind: Kind) -> Result<u64, AllocError> {
+  if (bytes == 16 && gap == 0) { return f.load(kind, address, offset, 1) }
+  if (bytes == 16) {
+    const all = try f.load(laneKind(8), address, offset - gap, 1)
+    const zero = try every(f, 0, 8)
+    var mask: [16]u64 = {}
+    for (var i = 0u64; i < 16; i++) { mask[@cast<usize>(i)] = i + gap }
+    const moved = try f.shuffle(all, zero, mask[..])
+    return as(f, moved, kind)
+  }
+  const part = try loadPart(f, address, offset - gap, bytes, laneKind(64))
+  const down = try shifted(f, Binary.LShr, part, gap * 8, 64)
+  return as(f, down, kind)
+}
+
+// The first stream of the team that the store team from stream `s` on only moves bytes of, and in `slots` the place of each there.
+fn movedFrom(f: &SsaFunction, x: &Loop, s: usize, slots: &mut [usize]) -> usize {
+  const stream = x.streams.at(s)
+  var from = NONE
+  for (var k = 0usize; k < stream.width; k++) {
+    const value = rootOf(f, &x.turn, f.operandsOf(x.streams.at(stream.team[k]).id)[0])
+    if (!isInside(f, x, value) || isParameter(f, x, value)) { return NONE }
+    const one = streamOf(f, x, f.producerOf(value))
+    if (one == NONE || x.streams.at(one).width < 3 || x.streams.at(one).size != 1) { return NONE }
+    const team = x.streams.at(one).team
+    if (from != NONE && from != team[0]) { return NONE }
+    from = team[0]
+    slots[k] = 0
+    while (team[slots[k]] != one) { slots[k] += 1 }
+  }
+  return from
+}
+
+// Whether all a turn writes is one team of four bytes that only change places. One number of 32 bits for it is there soon, which
+// shifts do that in.
+fn isTurnedRecord(f: &SsaFunction, x: &Loop) -> bool {
+  for (var s = 0usize; s < x.streams.len(); s++) {
+    if (!x.streams.at(s).isStore) { continue }
+    if (x.streams.at(s).width != 4 || x.streams.at(s).size != 1) { return false }
+    if (x.streams.at(s).team[0] != s) { continue }
+    var slots: [4]usize = { 0, 0, 0, 0 }
+    const from = movedFrom(f, x, s, slots[..])
+    if (from == NONE || x.streams.at(from).width != 4) { return false }
+  }
+  return x.sums.isEmpty()
+}
+
+// A mask in front of the loop that takes each third byte, the first one at `first`.
+fn everyThird(f: &mut SsaFunction, m: &mut Made, first: usize) -> Result<u64, AllocError> {
+  // No lane is as wide as this, which tells the masks apart.
+  const key = 200 + @cast<u64>(first)
+  const found = spreadFound(m, none(), key)
+  if (found != none()) { return .Ok(found) }
+  var halves: [2]u64 = { 0, 0 }
+  for (var i = first; i < 16; i += 3) { halves[i / 8] |= 255u64 << @cast<u32>(i % 8 * 8) }
+  const low = try every(f, @cast<i64>(halves[0]), 64)
+  const upper = try f.integer(64, halves[1])
+  const one = try f.integer(32, 1)
+  const parts: [3]u64 = { low, upper, one }
+  const all = try addHome(f, m, Operation.Insert, laneKind(64), parts[..])
+  const whole: [1]u64 = { all }
+  const made = try addHome(f, m, Operation.Cast { .operation = Cast.Bitcast }, laneKind(8), whole[..])
+  try m.spreads.push(Spread { .value = none(), .lane = key, .made = made })
+  return .Ok(made)
+}
+
+// The sixteen bytes `by` behind those at `offset`, or before them, of the 48 whose register `at` of three holds these.
+// What lies outside of the 48 is not for reading.
+fn slid(f: &mut SsaFunction, address: u64, offset: u64, whole: &[u64], at: usize, by: i64) -> Result<u64, AllocError> {
+  if (by == 0) { return .Ok(whole[at]) }
+  if ((by > 0 && at < 2) || (by < 0 && at > 0)) { return f.load(laneKind(8), address, offset + @cast<u64>(at) * 16 + @cast<u64>(by), 1) }
+  const own = whole[at]
+  const zero = try every(f, 0, 8)
+  var mask: [16]u64 = {}
+  for (var i = 0i64; i < 16; i++) { mask[@cast<usize>(i)] = @cast<u64>(by > 0 ? i + by : 16 + i + by) }
+  return by > 0 ? f.shuffle(own, zero, mask[..]) : f.shuffle(zero, own, mask[..])
+}
+
+// Makes what the teams of three write that only move what was read here. `whole` is that, in order: pixels of three bytes that
+// become others need no taking apart, for each byte is the one beside it, and of pixels of four bytes one is left out.
+fn moveTeams(f: &mut SsaFunction, x: &Loop, m: &mut Made, first: usize, address: u64, offset: u64, whole: &[u64]) -> Result<bool, AllocError> {
+  const width = x.streams.at(first).width
+  for (var s = 0usize; s < x.streams.len(); s++) {
+    if (!x.streams.at(s).isStore || x.streams.at(s).width != 3 || x.streams.at(s).team[0] != s) { continue }
+    var slots: [4]usize = { 0, 0, 0, 0 }
+    if (movedFrom(f, x, s, slots[..]) != first) { continue }
+    var made: [4]u64 = { none(), none(), none(), none() }
+    if (width == 4) {
+      if (slots[1] != slots[0] + 1 || slots[2] != slots[1] + 1) { continue }
+      for (var k = 0usize; k < 4; k++) {
+        const wide = try as(f, whole[k], laneKind(32))
+        made[k] = try shifted(f, Binary.LShr, wide, @cast<u64>(slots[0]) * 8, 32)
+      }
+    } else {
+      for (var k = 0usize; k < 3; k++) {
+        for (var slot = 0usize; slot < 3; slot++) {
+          const from = try slid(f, address, offset, whole, k, @cast<i64>(slots[slot]) - @cast<i64>(slot))
+          // Byte `p` of register `k` is the one for `(16 * k + p) % 3`.
+          const mask = try everyThird(f, m, (slot + 3 - k) % 3)
+          const some = try f.binary(Binary.And, from, mask)
+          made[k] = slot == 0 ? some : try f.binary(Binary.Or, made[k], some)
+        }
+      }
+    }
+    try m.moved.push(Moved { .store = s, .each = made })
+  }
+  return .Ok(true)
+}
+
+// Reads the teams of three or four that stream `s` is one of. All are laid out anew with one half next to the other, as
+// often as it takes for the first of each to be side by side: with `n` elements in a register, element `p` is at
+// `p * 2` after one time, and at `p * n` in the end, which counts without what fills all registers. LLVM does the same for
+// four in `X86InterleavedAccess.cpp: interleave8bitStride4` the other way round, and has nothing for three without `pshufb`.
+fn loadTeam(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bool, AllocError> {
+  const first = x.streams.at(s).team[0]
+  const stream = x.streams.asSlice()[first]
+  const lane = stream.size * 8
+  const width = stream.width
+  const address = try addressOf(f, x, m, first)
+  const offset = stream.offset + m.at * stream.stride
+  const held = m.count * stream.size < 16 ? m.count * stream.size : 16u64
+  var last = width - 1
+  while (stream.team[last] == NONE) { last-- }
+  const gap = @cast<u64>(width - 1 - last) * stream.size
+  var made: [4]Registers = { alike(none()), alike(none()), alike(none()), alike(none()) }
+  const parts = partsOf(m, lane)
+  for (var i = 0usize; i < parts; i++) {
+    var now: [4]u64 = { none(), none(), none(), none() }
+    for (var k = 0usize; k < width; k++) {
+      const at = @cast<u64>(i * width + k) * held
+      now[k] = try loadSome(f, address, offset + at, held, i + 1 == parts && k + 1 == width ? gap : 0u64, laneKind(lane))
+    }
+    if (held == 16 && lane == 8 && (width == 4 || gap == 0)) {
+      const whole = now
+      _ = try moveTeams(f, x, m, first, address, offset, whole[..width])
+    }
+    for (var n = held / stream.size; n > 1; n /= 2) {
+      if (width == 3) {
+        const one = try upperOf(f, now[0], held)
+        const two = try upperOf(f, now[1], held)
+        const three = try upperOf(f, now[2], held)
+        const a = try mixed(f, now[0], two, lane, false)
+        const b = try mixed(f, one, now[2], lane, false)
+        now[2] = try mixed(f, now[1], three, lane, false)
+        now[0] = a
+        now[1] = b
+        continue
+      }
+      var next: [4]u64 = { none(), none(), none(), none() }
+      for (var k = 0usize; k < 2; k++) {
+        next[2 * k] = try mixed(f, now[k], now[k + 2], lane, false)
+        next[2 * k + 1] = held == 16 ? try mixed(f, now[k], now[k + 2], lane, true) : try upperOf(f, next[2 * k], held * 2)
+      }
+      now = next
+    }
+    for (var k = 0usize; k < width; k++) { made[k].each[i] = try as(f, now[k], laneKind(lane)) }
+  }
+  for (var k = 0usize; k < width; k++) {
+    if (stream.team[k] == NONE) { continue }
+    const id = x.streams.at(stream.team[k]).id
+    const at = x.turn.places.asSlice()[id]
+    if (x.turn.facts.at(at).lane == 0) { continue }
+    if (f.instructionRef(id).kind.isFloat()) {
+      for (var i = 0usize; i < parts; i++) { made[k].each[i] = try as(f, made[k].each[i], floats()) }
+    }
+    const own = made[k]
+    keep(m, at, x.turn.facts.at(at).lane, own)
+  }
+  return .Ok(true)
+}
+
+fn storeHalf(f: &mut SsaFunction, value: u64, isUpper: bool, address: u64, offset: u64) -> Result<bool, AllocError> {
+  const pair: [1]u64 = { try as(f, value, Kind.vector(Kind.floating(64), 2)) }
+  const half = try f.archIntrinsic(ArchOperation.X86LanePD, isUpper ? 1u8 : 0u8, pair[..], Kind.floating(64))
+  return f.store(half, address, offset, 1)
+}
+
+// Writes the teams of three or four that stream `s` is one of.
+fn saveTeam(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bool, AllocError> {
+  const first = x.streams.at(s).team[0]
+  const stream = x.streams.asSlice()[first]
+  const lane = stream.size * 8
+  const width = stream.width
+  var given: [4]Registers = { alike(none()), alike(none()), alike(none()), alike(none()) }
+  var whole: [4]u64 = { none(), none(), none(), none() }
+  for (var i = 0usize; i < m.moved.len(); i++) { if (m.moved.at(i).store == first) { whole = m.moved.at(i).each } }
+  const isMoved = whole[0] != none()
+  for (var k = 0usize; k < width && !isMoved; k++) {
+    const value = f.operandsOf(x.streams.at(stream.team[k]).id)[0]
+    given[k] = try lanesOf(f, x, m, value, lane)
+  }
+  const address = try addressOf(f, x, m, first)
+  const offset = stream.offset + m.at * stream.stride
+  const held = m.count * stream.size < 16 ? m.count * stream.size : 16u64
+  const parts = partsOf(m, lane)
+  if (isMoved && whole[3] == none()) {
+    for (var k = 0usize; k < 3; k++) { _ = try f.store(whole[k], address, offset + @cast<u64>(k) * 16, 1) }
+    return .Ok(true)
+  }
+  const zero = try every(f, 0, lane)
+  for (var i = 0usize; i < parts; i++) {
+    const at = offset + @cast<u64>(i * width) * held
+    const a = given[0].each[i]
+    const b = given[1].each[i]
+    const c = given[2].each[i]
+    if (width == 3 && lane == 32) {
+      const low = try mixed(f, a, b, 32, false)
+      const high = try mixed(f, a, b, 32, true)
+      const third = try as(f, c, laneKind(32))
+      const one = try as(f, a, laneKind(32))
+      const two = try as(f, b, laneKind(32))
+      const sides: [4]u64 = { 0, 0, 5, 5 }
+      const firsts: [4]u64 = { 0, 1, 4, 6 }
+      const middles: [4]u64 = { 1, 1, 5, 5 }
+      const seconds: [4]u64 = { 0, 2, 4, 5 }
+      const uppers: [4]u64 = { 2, 3, 6, 7 }
+      const thirds: [4]u64 = { 0, 2, 3, 1 }
+      const side = try f.shuffle(third, one, sides[..])
+      const middle = try f.shuffle(two, third, middles[..])
+      const rest = try f.shuffle(third, high, uppers[..])
+      const whole: [3]u64 = {
+        try f.shuffle(low, side, firsts[..]), try f.shuffle(middle, high, seconds[..]), try f.shuffle(rest, rest, thirds[..])
+      }
+      for (var k = 0usize; k < 3; k++) { _ = try f.store(whole[k], address, at + @cast<u64>(k) * 16, 1) }
+      continue
+    }
+    // The first two and the last two side by side, and then all.
+    const all = @cast<usize>(held / 4)
+    var made: [4]u64 = { none(), none(), none(), none() }
+    for (var k = 0usize; k < all; k++) {
+      if (isMoved) {
+        made[k] = whole[k]
+        continue
+      }
+      const left = try mixed(f, a, b, lane, k >= 2)
+      const right = try mixed(f, c, width == 4 ? given[3].each[i] : zero, lane, k >= 2)
+      made[k] = try mixed(f, left, right, lane * 2, k % 2 == 1)
+      if (width == 4) { _ = try f.store(made[k], address, at + @cast<u64>(k) * 16, 1) }
+    }
+    if (width == 4) { continue }
+    // Three of each four places are taken. Six bytes of each half go out as eight, and the next ones over the two behind them.
+    for (var k = 0usize; k < all; k++) {
+      if (lane == 8) {
+        const pixels = try as(f, made[k], laneKind(64))
+        const lower = try every(f, 0xffffff, 64)
+        const upper = try every(f, 0xffffff000000, 64)
+        const low = try f.binary(Binary.And, pixels, lower)
+        const moved = try shifted(f, Binary.LShr, pixels, 8, 64)
+        const high = try f.binary(Binary.And, moved, upper)
+        made[k] = try f.binary(Binary.Or, low, high)
+      }
+      _ = try storeHalf(f, made[k], false, address, at + @cast<u64>(k) * 12)
+      if (i + 1 < parts || k + 1 < all) {
+        _ = try storeHalf(f, made[k], true, address, at + @cast<u64>(k) * 12 + 6)
+        continue
+      }
+      // The last ones take two bytes of those before them along, for what is behind them is not for writing.
+      const last = try as(f, made[k], laneKind(64))
+      const up = try shifted(f, Binary.Shl, last, 16, 64)
+      const down = try shifted(f, Binary.LShr, last, 32, 64)
+      const mask: [2]u64 = { 0, 0 }
+      const before = try f.shuffle(down, down, mask[..])
+      const ready = try f.binary(Binary.Or, up, before)
+      _ = try storeHalf(f, ready, true, address, at + @cast<u64>(all) * 12 - 8)
+    }
+  }
+  return .Ok(true)
+}
+
 fn load(f: &mut SsaFunction, x: &Loop, m: &Made, s: usize) -> Result<Registers, AllocError> {
   const stream = x.streams.asSlice()[s]
   const lane = stream.size * 8
   const isFloat = f.instructionRef(stream.id).kind.isFloat()
   const kind = isFloat ? floats() : laneKind(lane)
   const address = try addressOf(f, x, m, s)
-  const offset = stream.offset + m.at * stream.size
+  const offset = stream.offset + m.at * stream.stride + m.lap * stream.size
   const bytes = m.count * stream.size
   var made = alike(none())
   if (bytes >= 16) {
@@ -1790,7 +2193,7 @@ fn save(f: &mut SsaFunction, x: &Loop, m: &mut Made, s: usize) -> Result<bool, A
   const value = f.operandsOf(stream.id)[0]
   const parts = try lanesOf(f, x, m, value, stream.size * 8)
   const address = try addressOf(f, x, m, s)
-  const offset = stream.offset + m.at * stream.size
+  const offset = stream.offset + m.at * stream.stride + m.lap * stream.size
   const bytes = m.count * stream.size
   if (bytes >= 16) {
     for (var i = 0usize; i < partsOf(m, stream.size * 8); i++) { _ = try f.store(parts.each[i], address, offset + @cast<u64>(i) * 16, 1) }
@@ -1870,9 +2273,10 @@ fn shiftBytes(f: &mut SsaFunction, x: &Loop, m: &mut Made, at: usize) -> Result<
   return .Ok(made)
 }
 
-// One turn of the loop on vectors.
-fn copyTurn(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, AllocError> {
+// One turn of the loop on vectors, or its part for some of the elements next to each other.
+fn copyLap(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, AllocError> {
   m.parts.clear()
+  m.moved.clear()
   try m.parts.pushRepeated(none(), (x.turn.ids.len() + 1) * 7)
   var stream = 0usize
   for (var i = 0usize; i < x.turn.ids.len(); i++) {
@@ -1881,10 +2285,10 @@ fn copyTurn(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, AllocEr
     const place = f.instructionRef(id).place
     f.locate(place)
     if let Operation.Load { .. } = f.instructionRef(id).operation {
-      const twin = x.streams.at(stream).twin
-      if (twin != NONE) {
-        if (twin > stream) { _ = try loadPairs(f, x, m, stream) }
-      } else if (fact.lane != 0 && !x.streams.at(stream).isFixed) {
+      const s = x.streams.at(stream)
+      if (s.width > 1) {
+        if (isFirstOfTeam(s, stream)) { _ = s.width == 2 ? try loadPairs(f, x, m, stream) : try loadTeam(f, x, m, stream) }
+      } else if (fact.lane != 0 && s.width == 1 && !s.isFixed) {
         const loaded = try load(f, x, m, stream)
         keep(m, i, fact.lane, loaded)
       }
@@ -1892,9 +2296,9 @@ fn copyTurn(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, AllocEr
       continue
     }
     if let Operation.Store { .. } = f.instructionRef(id).operation {
-      const twin = x.streams.at(stream).twin
-      if (twin == NONE) { _ = try save(f, x, m, stream) }
-      else if (twin < stream) { _ = try savePairs(f, x, m, stream) }
+      const s = x.streams.at(stream)
+      if (s.width == 1) { _ = try save(f, x, m, stream) }
+      else if (s.width > 1 && isLastOfTeam(s, stream)) { _ = s.width == 2 ? try savePairs(f, x, m, stream) : try saveTeam(f, x, m, stream) }
       stream++
       continue
     }
@@ -1975,6 +2379,14 @@ fn copyTurn(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, AllocEr
       parts = try fitted(f, x, m, parts, works, fact.lane, r)
     }
     keep(m, i, fact.lane, parts)
+  }
+  return .Ok(true)
+}
+
+fn copyTurn(f: &mut SsaFunction, x: &Loop, m: &mut Made) -> Result<bool, AllocError> {
+  for (var i = 0usize; i < x.laps; i++) {
+    m.lap = @cast<u64>(i) * m.count
+    _ = try copyLap(f, x, m)
   }
   return .Ok(true)
 }
@@ -2240,8 +2652,8 @@ fn lastFor(f: &SsaFunction, x: &Loop, value: u64) -> usize {
 
 fn newMade(a: AllocRef, count: u64, home: usize) -> Made {
   return Made {
-    .count = count, .parts = Vec<u64>.new(a), .starts = Vec<u64>.new(a), .at = 0, .index = none(), .spreads = Vec<Spread>.new(a), .fixed = Vec<u64>.new(a),
-    .home = home, .carrier = NONE, .carried = Vec<Carried>.new(a),
+    .count = count, .parts = Vec<u64>.new(a), .starts = Vec<u64>.new(a), .at = 0, .index = none(), .lap = 0, .spreads = Vec<Spread>.new(a), .fixed = Vec<u64>.new(a),
+    .home = home, .carrier = NONE, .carried = Vec<Carried>.new(a), .moved = Vec<Moved>.new(a),
   }
 }
 
@@ -2648,6 +3060,8 @@ fn takeAll(f: &mut SsaFunction, graph: &mut SsaGraph, x: &mut Loop, rows: Rows, 
   if (!(try findQuestions(f, graph, x, plan.step))) { return .Ok(false) }
   if (plan.turns == 4 && !plan.isGuess && x.questions.len() > 1 && workOf(f, x) < 3) { return .Ok(false) }
   if (rows == Rows.First && plan.turns == 0 && isCount(f, x)) { return .Ok(false) }
+  if (isTurnedRecord(f, x)) { return .Ok(false) }
+  _ = try levelTeams(f, x)
   if (!(try build(f, graph, x, plan, inside))) { return .Ok(false) }
   f.leaveOver(x.header)
   f.leaveOver(x.body)
@@ -2735,7 +3149,7 @@ fn newLoop(a: AllocRef, header: usize, unit: Unit, features: u64) -> Loop {
     },
     .streams = Vec<Stream>.new(a), .sums = Vec<Sum>.new(a), .added = Vec<Added>.new(a), .aside = Vec<bool>.new(a),
     .questions = Vec<Question>.new(a), .unit = unit, .hasSse41 = (features & featSse41()) != 0, .hasAvx2 = (features & featAvx2()) != 0,
-    .hasLong = false, .usesCounter = false, .farthest = 2,
+    .hasLong = false, .usesCounter = false, .laps = 1, .farthest = 2,
   }
 }
 
@@ -3481,6 +3895,85 @@ test "backend.ssa_row_loops takes both of each pair, and none of half pairs" {
     const isTaken = expectOk(vectorize(&mut f, &mut graph, Unit.X86, Rows.Rest))
     expectTrue(isTaken == (apart == 1))
     expectNone(expectOk(verify.check(a, &f)))
+  }
+}
+
+static if (Build.isTest) {
+  // `for (i = 0; i < n; i++)` with a store to `to[places.len * i + k]` of `from[width * i + places[k]]`, and `by` added to the
+  // first and `by + more * k` to the others, all of them bytes.
+  fn teamLoop(f: &mut SsaFunction, width: u64, places: &[u64], stride: u64, by: u64, more: u64) {
+    const word = Kind.integer(64)
+    const to = expectOk(f.argument(Kind.address(64)))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const begin: [1]u64 = { zero }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const wide = expectOk(f.integer(64, width))
+    const moved = expectOk(f.binary(Binary.Mul, i, wide))
+    const source = expectOk(f.indexed(from, moved))
+    const far = expectOk(f.integer(64, stride))
+    const further = expectOk(f.binary(Binary.Mul, i, far))
+    const target = expectOk(f.indexed(to, further))
+    for (var k = 0usize; k < places.len; k++) {
+      const read = expectOk(f.load(Kind.integer(8), source, places[k], 1))
+      const number = by + more * @cast<u64>(k)
+      const added = expectOk(f.integer(8, number))
+      const made = number == 0 ? read : expectOk(f.binary(Binary.Add, read, added))
+      _ = expectOk(f.store(made, target, @cast<u64>(k), 1))
+    }
+    const one = expectOk(f.integer(64, 1))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const goes = expectOk(f.compare(Predicate.Ult, next, n))
+    const again: [1]u64 = { next }
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, nothing()))
+    f.startBlock(2)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+  }
+
+  fn countShuffles(f: &SsaFunction) -> usize {
+    var count = 0usize
+    const made = f.instructionSlice()
+    for (var k = 0usize; k < made.len; k++) {
+      if (made[k].removed) { continue }
+      if let Operation.Shuffle { .. } = made[k].operation { count++ }
+    }
+    return count
+  }
+}
+
+test "backend.ssa_row_loops takes teams of three and four bytes, and never beyond their ends" {
+  const a = testAlloc()
+  const straight: [3]u64 = { 0, 1, 2 }
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    // All of three, three of four, the same with a place between that nothing is written to, and the same work for all.
+    const width: u64 = variant == 1 || variant == 2 ? 4 : 3
+    teamLoop(&mut f, width, straight[..], variant == 3 ? 4u64 : 3u64, variant == 1 || variant == 3 ? 0u64 : 5u64, variant == 0 || variant == 2 ? 1u64 : 0u64)
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(vectorize(&mut f, &mut graph, Unit.X86, Rows.Rest)) == (variant != 3))
+    _ = expectOk(f.compact())
+    expectNone(expectOk(verify.check(a, &f)))
+    if (variant == 3) { continue }
+    // Nothing is taken apart where all get the same.
+    expectTrue((countShuffles(&f) == 0) == (variant == 4))
+    const made = f.instructionSlice()
+    for (var k = 0usize; k < made.len; k++) {
+      if (made[k].removed) { continue }
+      if let Operation.Load { offset, .. } = made[k].operation {
+        const end = offset + @cast<u64>(made[k].kind.storeSize())
+        expectTrue(end <= 16 * width - (width - 3))
+      }
+      if let Operation.Store { offset, .. } = made[k].operation {
+        const value = f.operandsOf(k)[0]
+        expectTrue(offset + @cast<u64>(f.kindOf(value).storeSize()) <= 48)
+      }
+    }
   }
 }
 
