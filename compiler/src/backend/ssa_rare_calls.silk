@@ -1,0 +1,425 @@
+//! Lets floats stay in registers in a loop that calls something only on some turns.
+//!
+//!     for (i = 0; i < n; i++) { x = (x + a[i]) * 0.5; if (unlikely(x > limit)) x -= floor(x); }
+//!
+//! No register for floats keeps what it holds over a call in the ABI of System V. A value has one place from start to end, so
+//! that `x` would be written to the frame and read from there on each turn, as the block that calls needs it there. Here that
+//! block stores it ahead of the call and loads it after, and what it loads is another value. Parameters of the blocks that
+//! both ways lead to choose between the two. The usual way never meets a call then.
+//!
+//! LLVM's register allocator does this in two steps: `RAGreedy::tryRegionSplit` splits the value around what the blocks with
+//! calls need, and `HoistSpillHelper` places the stores.
+//!
+//! # When to use
+//! Run [`keepAround`] once all calls are there: a later pass that looks through memory would undo it. Integers need none of this,
+//! as calls preserve some of their registers and the allocator saves others around unlikely calls itself.
+import backend.ssa_dead_code
+import backend.ssa_frequencies
+import backend.ssa_function { BlockExit, Definition, Kind, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction
+import backend.ssa_promotion
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Predicate, expectFalse as usuallyFalse }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// Values moved in one function.
+const MOST = 24usize
+// Values times blocks that are looked at.
+const MOST_WORDS = 65536usize
+
+// Whether `operation` is a call to the register allocator.
+fn isCall(operation: Operation) -> bool {
+  return match operation {
+    Operation.Call { .. } | Operation.CallIndirect { .. } | Operation.InlineAsm { .. } => true,
+    Operation.CopyCounted | Operation.FillCounted | Operation.VaStart => true,
+    Operation.CopyBytes { size, .. } => size > 2048,
+    _ => false,
+  }
+}
+
+fn isKept(f: &SsaFunction, value: u64) -> bool {
+  if (value == none()) { return false }
+  const kind = f.kindOf(value)
+  if ((!kind.isFloat() && !kind.isVector()) || kind.storeSize() > 16 || (kind.isVector() && kind.storeSize() != 16)) { return false }
+  const found = f.valueRef(value)
+  return found.definition == Definition.Argument || found.definition == Definition.Parameter || found.definition == Definition.InstResult
+}
+
+// What is known of the floats of a function: a bit for each of them in rows of `words` for each block.
+owned struct Lives {
+  words: usize,
+  // The values, and for each value of the function where it stands among them.
+  values: Vec<u64>,
+  index: Vec<usize>,
+  into: Vec<u64>,
+}
+
+impl Lives {
+  fn set(self: &Self, row: &mut [u64], value: u64, isLive: bool) {
+    const v = @cast<usize>(value)
+    if (value == none() || v >= self.index.len() || self.index.asSlice()[v] == NOWHERE) { return }
+    const at = self.index.asSlice()[v]
+    const bit = 1u64 << @cast<u64>(at & 63)
+    if (isLive) { row[at / 64] |= bit } else { row[at / 64] &= ~bit }
+  }
+
+  fn setAll(self: &Self, row: &mut [u64], values: &[u64]) { for (var i = 0usize; i < values.len; i++) { self.set(row, values[i], true) } }
+
+  fn isInto(self: &Self, block: usize, at: usize) -> bool { return (self.into.asSlice()[block * self.words + at / 64] >> @cast<u64>(at & 63) & 1) != 0 }
+}
+
+// Takes `row` from what lives behind the exit of `block` to what lives ahead of it.
+fn passExit(f: &SsaFunction, lives: &Lives, block: usize, row: &mut [u64]) {
+  const b = f.block(block)
+  const exits: [4]u64 = { b.value, b.secondValue, b.thirdValue, b.fourthValue }
+  lives.setAll(row, exits[..])
+  const edges = b.edges.asSlice()
+  for (var e = 0usize; e < edges.len; e++) { lives.setAll(row, edges[e].arguments.asSlice()) }
+}
+
+// Fills `row` with what lives at the end of `block`, behind what its exit reads.
+fn fillEnd(f: &SsaFunction, lives: &Lives, block: usize, row: &mut [u64]) {
+  for (var w = 0usize; w < lives.words; w++) { row[w] = 0 }
+  const edges = f.block(block).edges.asSlice()
+  for (var e = 0usize; e < edges.len; e++) {
+    const from = edges[e].block * lives.words
+    for (var w = 0usize; w < lives.words; w++) { row[w] |= lives.into.asSlice()[from + w] }
+  }
+}
+
+fn findLives(f: &SsaFunction, graph: &SsaGraph) -> Result<Lives, AllocError> {
+  const a = f.allocator()
+  var lives = Lives { .words = 0, .values = Vec<u64>.new(a), .index = Vec<usize>.new(a), .into = Vec<u64>.new(a) }
+  try lives.index.pushRepeated(NOWHERE, f.valueCount())
+  for (var v = 0usize; v < f.valueCount(); v++) {
+    if (!isKept(f, @cast<u64>(v))) { continue }
+    lives.index.asMutSlice()[v] = lives.values.len()
+    try lives.values.push(@cast<u64>(v))
+  }
+  const words = (lives.values.len() + 63) / 64
+  if (words == 0 || words * graph.blockCount() > MOST_WORDS) { return .Ok(lives) }
+  lives.words = words
+  try lives.into.pushRepeated(0u64, words * graph.blockCount())
+  var row = try Vec<u64>.zeroed(a, words)
+  const order = graph.reversePostorder()
+  var changed = true
+  while (changed) {
+    changed = false
+    for (var at = order.len; at > 0; at--) {
+      const b = order[at - 1]
+      const live = row.asMutSlice()
+      fillEnd(f, &lives, b, live)
+      passExit(f, &lives, b, live)
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = ids.len; i > 0; i--) {
+        const inst = f.instructionRef(ids[i - 1])
+        if (inst.removed) { continue }
+        lives.set(live, inst.result, false)
+        lives.setAll(live, f.operandsOf(ids[i - 1]))
+      }
+      const params = f.block(b).parameters.asSlice()
+      for (var i = 0usize; i < params.len; i++) { lives.set(live, params[i], false) }
+      const into = lives.into.asMutSlice()
+      for (var w = 0usize; w < words; w++) {
+        if (into[b * words + w] != live[w]) {
+          into[b * words + w] = live[w]
+          changed = true
+        }
+      }
+    }
+  }
+  return .Ok(lives)
+}
+
+// Marks in `over` what lives over a call in `block`.
+fn findOver(f: &SsaFunction, lives: &Lives, block: usize, row: &mut [u64], over: &mut [u64]) {
+  fillEnd(f, lives, block, row)
+  passExit(f, lives, block, row)
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = ids.len; i > 0; i--) {
+    const inst = f.instructionRef(ids[i - 1])
+    if (inst.removed) { continue }
+    lives.set(row, inst.result, false)
+    if (isCall(inst.operation)) { for (var w = 0usize; w < lives.words; w++) { over[w] |= row[w] } }
+    lives.setAll(row, f.operandsOf(ids[i - 1]))
+  }
+}
+
+// Where a value is once some blocks load it anew.
+owned struct Names {
+  // For each block: what the value is called at its start and at its end, if not as before.
+  first: Vec<u64>,
+  last: Vec<u64>,
+  isReached: Vec<bool>,
+  pending: Vec<usize>,
+}
+
+// The block that defines `value`.
+fn homeOf(f: &SsaFunction, value: u64) -> usize {
+  const found = f.valueRef(value)
+  if (found.definition == Definition.Argument) { return 0 }
+  return found.definition == Definition.Parameter ? @cast<usize>(found.owner) : f.instructionRef(@cast<usize>(found.owner)).block
+}
+
+fn readsAtExit(f: &SsaFunction, block: usize, value: u64) -> bool {
+  const b = f.block(block)
+  if (b.value == value || b.secondValue == value || b.thirdValue == value || b.fourthValue == value) { return true }
+  const edges = b.edges.asSlice()
+  for (var e = 0usize; e < edges.len; e++) {
+    const passed = edges[e].arguments.asSlice()
+    for (var i = 0usize; i < passed.len; i++) { if (passed[i] == value) { return true } }
+  }
+  return false
+}
+
+// Stores `name` ahead of the first call in `block` that it lives over and loads it after each, from instruction `from` on.
+fn saveIn(f: &mut SsaFunction, lives: &Lives, block: usize, at: usize, from: usize, slot: usize, name: u64) -> Result<u64, AllocError> {
+  const value = lives.values.asSlice()[at]
+  const kind = f.kindOf(value)
+  const addressKind = f.addressKind()
+  const size = kind.storeSize()
+  // The last instruction that reads it, or the exit.
+  var end = 0usize
+  {
+    const edges = f.block(block).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) { if (lives.isInto(edges[e].block, at)) { end = NOWHERE } }
+  }
+  if (readsAtExit(f, block, value)) { end = NOWHERE }
+  const count = f.block(block).instructions.len()
+  for (var i = count; i > from && end == 0; i--) {
+    const id = f.block(block).instructions.asSlice()[i - 1]
+    if (f.instructionRef(id).removed) { continue }
+    const read = f.operandsOf(id)
+    for (var k = 0usize; k < read.len; k++) { if (read[k] == value) { end = i - 1 } }
+  }
+  var current = name
+  var address = none()
+  const nothing: &[u64] = {}
+  for (var i = from; i < f.block(block).instructions.len() && (end == NOWHERE || i <= end); i++) {
+    const id = f.block(block).instructions.asSlice()[i]
+    if (f.instructionRef(id).removed) { continue }
+    if (current != value) {
+      const count = f.operandsOf(id).len
+      for (var k = 0usize; k < count; k++) { if (f.operandsOf(id)[k] == value) { f.setOperand(id, k, current) } }
+    }
+    if (!isCall(f.instructionRef(id).operation) || i == end) { continue }
+    const place = f.instructionRef(id).place
+    if (address == none()) {
+      address = try f.insertInstruction(block, i, Operation.SlotAddress { .slot = slot }, addressKind, nothing, place)
+      const stored: [2]u64 = { current, address }
+      _ = try f.insertInstruction(block, i + 1, Operation.Store { .offset = 0, .alignment = size, .isVolatile = false }, Kind.unit(), stored[..], place)
+      i += 2
+      if (end != NOWHERE) { end += 2 }
+    }
+    const loaded: [1]u64 = { address }
+    current = try f.insertInstruction(block, i + 1, Operation.Load { .offset = 0, .alignment = size, .isVolatile = false }, kind, loaded[..], place)
+    i++
+    if (end != NOWHERE) { end++ }
+  }
+  return .Ok(current)
+}
+
+// Has the blocks `callers` save value number `at` around their calls.
+fn save(f: &mut SsaFunction, graph: &SsaGraph, lives: &Lives, callers: &[usize], at: usize, names: &mut Names) -> Result<bool, AllocError> {
+  const value = lives.values.asSlice()[at]
+  const home = homeOf(f, value)
+  const blocks = graph.blockCount()
+  names.first.clear()
+  names.last.clear()
+  names.isReached.clear()
+  try names.first.pushRepeated(none(), blocks)
+  try names.last.pushRepeated(none(), blocks)
+  try names.isReached.pushRepeated(false, blocks)
+  // Where the value may have been loaded anew. Its own block makes it again.
+  var calling = try Vec<bool>.zeroed(f.allocator(), blocks)
+  for (var i = 0usize; i < callers.len; i++) {
+    calling.asMutSlice()[callers[i]] = true
+    try names.pending.push(callers[i])
+  }
+  while let .Some(b) = names.pending.pop() {
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (names.isReached.asSlice()[to] || !lives.isInto(to, at)) { continue }
+      names.isReached.asMutSlice()[to] = true
+      try names.pending.push(to)
+    }
+  }
+  const kind = f.kindOf(value)
+  const order = graph.reversePostorder()
+  for (var i = 0usize; i < order.len; i++) {
+    const b = order[i]
+    if (names.isReached.asSlice()[b] && graph.predecessorsOf(b).len > 1) { names.first.asMutSlice()[b] = try f.addParameter(b, kind) }
+  }
+  const slot = try f.declareSlot(kind.storeSize(), kind.storeSize())
+  for (var i = 0usize; i < order.len; i++) {
+    const b = order[i]
+    if (b == home) { names.first.asMutSlice()[b] = value }
+    else if (!names.isReached.asSlice()[b]) {
+      if (calling.asSlice()[b]) { names.first.asMutSlice()[b] = value }
+    } else if (names.first.asSlice()[b] == none()) { names.first.asMutSlice()[b] = names.last.asSlice()[graph.predecessorsOf(b)[0]] }
+    const name = names.first.asSlice()[b]
+    if (name == none()) { continue }
+    var last = name
+    if (calling.asSlice()[b]) {
+      var from = 0usize
+      const found = f.valueRef(value)
+      if (b == home && found.definition == Definition.InstResult) {
+        const maker = @cast<usize>(found.owner)
+        const ids = f.block(b).instructions.asSlice()
+        while (ids[from] != maker) { from++ }
+        from++
+      }
+      last = try saveIn(f, lives, b, at, from, slot, name)
+      if (last != value) { f.replaceExitUses(b, value, last) }
+    } else if (name != value) { f.replaceInBlock(b, value, name) }
+    names.last.asMutSlice()[b] = last
+  }
+  // What the blocks before them hand on to the new parameters.
+  for (var i = 0usize; i < order.len; i++) {
+    const b = order[i]
+    const edges = f.block(b).edges.len()
+    for (var e = 0usize; e < edges; e++) {
+      const to = f.block(b).edges.asSlice()[e].block
+      if (!names.isReached.asSlice()[to] || graph.predecessorsOf(to).len < 2) { continue }
+      const last = names.last.asSlice()[b]
+      _ = try f.appendArgument(b, e, last == none() ? value : last)
+    }
+  }
+  return .Ok(true)
+}
+
+/// Saves floats that loops of `f` work with around the calls they live over where that takes less than having them in the frame
+/// all the time, by how often each block is thought to run. Answers whether there were any. The blocks stay as they are.
+pub fn keepAround(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (!graph.hasBackEdge() || f.hasReturnsTwice() || f.hasIndirectBranch()) { return .Ok(false) }
+  const a = f.allocator()
+  const order = graph.reversePostorder()
+  const count = graph.blockCount()
+  var calling = Vec<usize>.new(a)
+  for (var i = 0usize; i < order.len; i++) {
+    const ids = f.block(order[i]).instructions.asSlice()
+    for (var k = 0usize; k < ids.len; k++) {
+      const inst = f.instructionRef(ids[k])
+      if (inst.removed || !isCall(inst.operation)) { continue }
+      try calling.push(order[i])
+      break
+    }
+  }
+  if (calling.isEmpty()) { return .Ok(false) }
+  const lives = try findLives(f, graph)
+  const words = lives.words
+  if (words == 0 || words * calling.len() > MOST_WORDS) { return .Ok(false) }
+  var row = try Vec<u64>.zeroed(a, words)
+  var over = try Vec<u64>.zeroed(a, words * calling.len())
+  var anyOver = 0u64
+  for (var i = 0usize; i < calling.len(); i++) {
+    const marks = over.asMutSlice()[i * words..(i + 1) * words]
+    findOver(f, &lives, calling.asSlice()[i], row.asMutSlice(), marks)
+    for (var w = 0usize; w < words; w++) { anyOver |= marks[w] }
+  }
+  if (anyOver == 0) { return .Ok(false) }
+  const ways = try ssa_prediction.guesses(f, graph, true)
+  const rare = try ssa_prediction.rareAfter(f, graph, &ways)
+  const often = try ssa_frequencies.frequencies(f, graph, ways.asSlice(), rare.asSlice())
+  // What writing each of them to the frame and reading it there takes. A block loads it once, and not at all where it is made.
+  var costs = try Vec<u64>.zeroed(a, lives.values.len())
+  for (var i = 0usize; i < order.len; i++) {
+    const b = order[i]
+    const marks = row.asMutSlice()
+    for (var w = 0usize; w < words; w++) { marks[w] = 0 }
+    passExit(f, &lives, b, marks)
+    const ids = f.block(b).instructions.asSlice()
+    for (var k = 0usize; k < ids.len; k++) { if (!f.instructionRef(ids[k]).removed) { lives.setAll(marks, f.operandsOf(ids[k])) } }
+    lives.setAll(marks, f.block(b).parameters.asSlice())
+    for (var k = 0usize; k < ids.len; k++) { if (!f.instructionRef(ids[k]).removed) { lives.set(marks, f.instructionRef(ids[k]).result, true) } }
+    for (var w = 0usize; w < words; w++) {
+      for (var left = marks[w]; left != 0; left &= left - 1) { costs.asMutSlice()[w * 64 + @cast<usize>(@ctz(left))] += often.asSlice()[b] }
+    }
+  }
+  var names = Names { .first = Vec<u64>.new(a), .last = Vec<u64>.new(a), .isReached = Vec<bool>.new(a), .pending = Vec<usize>.new(a) }
+  var callers = Vec<usize>.new(a)
+  var moved = 0usize
+  for (var at = 0usize; at < lives.values.len() && moved < MOST; at++) {
+    callers.clear()
+    var saves = 0u64
+    for (var i = 0usize; i < calling.len(); i++) {
+      if ((over.asSlice()[i * words + at / 64] >> @cast<u64>(at & 63) & 1) == 0) { continue }
+      try callers.push(calling.asSlice()[i])
+      saves += 2 * often.asSlice()[calling.asSlice()[i]]
+    }
+    // A store and a load at each call, and some more for the copies that the names may need.
+    if (callers.isEmpty() || costs.asSlice()[at] <= saves + saves / 4) { continue }
+    _ = try save(f, graph, &lives, callers.asSlice(), at, &mut names)
+    moved++
+  }
+  if (moved == 0) { return .Ok(false) }
+  _ = try ssa_promotion.pruneParameters(f, graph)
+  _ = try ssa_dead_code.eliminate(f, graph)
+  return .Ok(true)
+}
+
+test "backend.ssa_rare_calls keeps a sum from the frame where a call seldom runs" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  const real = Kind.floating(64)
+  const nothing: &[u64] = {}
+  // 1: the call is as likely as not. 2: each turn calls something too. 3: an integer. 4: two calls, and nothing is read between them.
+  for (var variant = 0usize; variant < 5; variant++) {
+    const kind = variant == 3 ? word : real
+    var f = expectOk(SsaFunction.make(a, "sum", 64))
+    f.setResult(kind)
+    const x = expectOk(f.argument(kind))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 5; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const sum = expectOk(f.addParameter(1, kind))
+    const kept = expectOk(f.addParameter(3, kind))
+    f.startBlock(0)
+    const one = expectOk(f.integer(64, 1))
+    const first: [2]u64 = { n, x }
+    _ = expectOk(f.jumpWith(1, first[..]))
+    f.startBlock(1)
+    const total = expectOk(f.binary(Binary.Add, sum, x))
+    if (variant == 2) { _ = expectOk(f.call("turn", nothing, Kind.unit())) }
+    const isOdd = expectOk(f.compare(Predicate.Eq, i, one))
+    const passed: [1]u64 = { total }
+    if (variant == 1) { _ = expectOk(f.branchWith(isOdd, 2, nothing, 3, passed[..])) }
+    else { _ = expectOk(f.branchWithExpecting(isOdd, 2, nothing, 3, passed[..], usuallyFalse)) }
+    f.startBlock(2)
+    const made = expectOk(f.call("work", nothing, kind))
+    if (variant == 4) { _ = expectOk(f.call("more", nothing, Kind.unit())) }
+    const other: [1]u64 = { expectOk(f.binary(Binary.Sub, total, made)) }
+    _ = expectOk(f.jumpWith(3, other[..]))
+    f.startBlock(3)
+    const next = expectOk(f.binary(Binary.Sub, i, one))
+    const again: [2]u64 = { next, kept }
+    const isMore = expectOk(f.compare(Predicate.Ugt, next, one))
+    _ = expectOk(f.branchWith(isMore, 1, again[..], 4, nothing))
+    f.startBlock(4)
+    _ = expectOk(f.ret(kept))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isMoved = variant != 2 && variant != 3
+    expectTrue(expectOk(keepAround(&mut f, &graph)) == isMoved)
+    expectNone(expectOk(verify.check(a, &f)))
+    if (!isMoved) { continue }
+    // `x` and `total` are stored once each. Nothing needs what the first of two calls would load, and `x` takes another
+    // parameter of the loop and of the block behind the branch. Loading it on half of the turns is no better than on each.
+    const moved: usize = variant == 1 ? 1 : 2
+    var stores = 0usize
+    for (var id = 0usize; id < f.instructionCount(); id++) {
+      const inst = f.instructionRef(id)
+      if (inst.removed) { continue }
+      if (Type.isVariant(&inst.operation, .Store)) { stores++ }
+      if (Type.isVariant(&inst.operation, .Load)) { expectEqual(inst.block, 2usize) }
+    }
+    expectEqual(stores, moved)
+    expectEqual(f.block(1).parameters.len(), moved + 1)
+    expectEqual(f.block(3).parameters.len(), moved)
+  }
+}

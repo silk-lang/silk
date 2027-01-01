@@ -16,6 +16,7 @@
 //! compared itself, and not its sum with a constant, where that says the same. And a choice waits less for a comparison whose answer is in the carry flag alone. A mask that is only tested
 //! goes next to what reads the test ([`placeTests`]). Copies and fills of a count known only when they run become
 //! calls ([`callRoutines`]).
+import backend.ssa_data { maxUnsignedValue }
 import backend.ssa_folding { activeBits, contrary, isIntegerPredicate, signExtended }
 import backend.ssa_function {
   AbiExtension, AbiValueClass, ArchOperation, AtomicOrdering, Binary, BlockExit, CallingConvention, Cast, Count, Kind, Operation, ParameterAbi, Predicate, SsaFunction,
@@ -1135,6 +1136,28 @@ fn lengthByPlace(f: &mut SsaFunction, id: usize, uses: &[usize]) -> Result<bool,
   return .Ok(false)
 }
 
+// Adds the lanes of a product with two to themselves, which needs no constant and doesn't slow down for the smallest numbers:
+// LLVM's `DAGCombiner::visitFMUL`. The emitter does it for single numbers.
+fn addTwice(f: &mut SsaFunction, id: usize) -> bool {
+  if let Operation.Binary { operation } = f.instructionRef(id).operation { if (operation != Binary.Mul) { return false } } else { return false }
+  const bits = f.instructionRef(id).kind.bits
+  const two = bits == 64 ? 0x4000000000000000u64 : 0x40000000u64
+  for (var side = 0usize; side < 2; side++) {
+    var factor = f.operandsOf(id)[side]
+    const by = f.producerOf(factor)
+    if (by != NOWHERE) {
+      if (!Type.isVariant(&f.instructionRef(by).operation, .Splat)) { continue }
+      factor = f.operandsOf(by)[0]
+    }
+    if (!f.isBits(factor) || masked(f.constantOf(factor).low, @cast<u64>(bits)) != two) { continue }
+    const other = f.operandsOf(id)[1 - side]
+    f.setOperation(id, Operation.Binary { .operation = Binary.Add })
+    f.setOperand(id, side, other)
+    return true
+  }
+  return false
+}
+
 /// Gives comparisons and joined fields of `f` the forms x86-64 has short code for; answers whether it
 /// changed any. Extensions may be left without a use.
 pub fn choose(f: &mut SsaFunction) -> Result<bool, AllocError> {
@@ -1149,6 +1172,10 @@ pub fn choose(f: &mut SsaFunction) -> Result<bool, AllocError> {
   var extensions = Vec<usize>.new(f.allocator())
   const count = f.instructionCount()
   for (var id = 0usize; id < count; id++) {
+    if (!f.instructionRef(id).removed && f.instructionRef(id).kind.isVector() && f.instructionRef(id).kind.isFloat() && addTwice(f, id)) {
+      changed = true
+      continue
+    }
     const inst = f.instructionRef(id)
     if (inst.removed) { continue }
     if let Operation.AtomicStore = inst.operation {
@@ -1342,16 +1369,27 @@ pub fn readWideMasks(f: &mut SsaFunction) -> Result<bool, AllocError> {
   return .Ok(changed)
 }
 
-// What is in every lane of `value`, if that is a constant, or none.
-fn laneOf(f: &SsaFunction, value: u64) -> u64 {
-  if (f.isBits(value)) { return value }
+fn isRepeated(f: &SsaFunction, value: u64) -> bool {
+  if (f.isBits(value)) { return true }
   const id = f.producerOf(value)
-  if (id == NOWHERE) { return none() }
-  if let Operation.Splat { .. } = f.instructionRef(id).operation {
-    const lane = f.operandsOf(id)[0]
-    return f.isBits(lane) ? lane : none()
+  return id != NOWHERE && Type.isVariant(&f.instructionRef(id).operation, .Splat)
+}
+
+// Whether the number `value` of 32 bits has 16 with a sign.
+fn isShortNumber(f: &SsaFunction, value: u64, depth: usize) -> bool {
+  const kind = f.kindOf(value)
+  if (!kind.isInteger() || kind.isVector() || kind.bits != 32) { return false }
+  if (f.isBits(value)) { return signExtended(masked(f.constantOf(value).low, 32), 32) + 32768 < 65536 }
+  const id = f.producerOf(value)
+  if (id == NOWHERE || depth == 0) { return false }
+  if (maxUnsignedValue(f, value, depth) < 32768) { return true }
+  const from = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Cast { operation } => { return operation == Cast.SExt && f.kindOf(from[0]).bits <= 16 },
+    Operation.Binary { operation } => { return operation == Binary.AShr && f.isBits(from[1]) && masked(f.constantOf(from[1]).low, 32) >= 16 },
+    Operation.Select => { return isShortNumber(f, from[1], depth - 1) && isShortNumber(f, from[2], depth - 1) },
+    _ => { return false },
   }
-  return none()
 }
 
 // Whether each 32-bit lane of `value` is a number of 16 bits with a sign.
@@ -1359,6 +1397,7 @@ fn isShort(f: &SsaFunction, value: u64) -> bool {
   if (f.isBits(value)) { return signExtended(masked(f.constantOf(value).low, 32), 32) + 32768 < 65536 }
   const id = f.producerOf(value)
   if (id == NOWHERE) { return false }
+  if (isRepeated(f, value)) { return isShortNumber(f, f.operandsOf(id)[0], 4) }
   if let Operation.Binary { operation } = f.instructionRef(id).operation {
     const by = f.operandsOf(id)[1]
     if (!f.isBits(by)) { return false }
@@ -1368,8 +1407,37 @@ fn isShort(f: &SsaFunction, value: u64) -> bool {
   return false
 }
 
-/// Multiplies lanes of 32 bits by a constant in their lower halves where both are short: `pmaddwd` is one instruction, and the
-/// whole product takes six without SSE4.1. Which constant it is may only be known after a loop was unrolled.
+fn hasZerosAbove(f: &SsaFunction, value: u64) -> bool {
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return false }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation { return operation != Binary.AShr }
+  return false
+}
+
+// `value`, whose lanes of 32 bits are short, with zeros in the upper half of each. Calculated where `value` is, as before a loop.
+fn lowerHalves(f: &mut SsaFunction, value: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(value)
+  if (f.isBits(value)) {
+    const low = masked(f.constantOf(value).low, 16)
+    return f.constant(kind, low)
+  }
+  const id = f.producerOf(value)
+  if (isRepeated(f, value) && f.isBits(f.operandsOf(id)[0])) {
+    const low = masked(f.constantOf(f.operandsOf(id)[0]).low, 16)
+    return f.constant(kind, low)
+  }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation { if (operation != Binary.AShr) { return .Ok(value) } }
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  const ids = f.block(block).instructions.asSlice()
+  var at = 0usize
+  while (ids[at] != id) { at++ }
+  const sides = [2]u64{ value, try f.constant(kind, 0xffff) }
+  return f.insertInstruction(block, at + 1, Operation.Binary { .operation = Binary.And }, kind, sides[..], place)
+}
+
+/// Multiplies lanes of 32 bits in their lower halves where both are short: `pmaddwd` is one instruction, and the whole product
+/// takes six without SSE4.1. Which constant it is may only be known after a loop was unrolled.
 /// LLVM has `combineMulToPMADDWD` in `X86ISelLowering.cpp`. Answers whether there were any.
 pub fn multiplyShorts(f: &mut SsaFunction) -> Result<bool, AllocError> {
   if (!f.mayHold(holdsVector)) { return .Ok(false) }
@@ -1380,13 +1448,17 @@ pub fn multiplyShorts(f: &mut SsaFunction) -> Result<bool, AllocError> {
       const kind = f.instructionRef(id).kind
       if (f.instructionRef(id).removed || !kind.isVector() || !kind.isInteger() || kind.bits != 32 || kind.elements != 4) { continue }
       if let Operation.Binary { operation } = f.instructionRef(id).operation { if (operation != Binary.Mul) { continue } } else { continue }
-      const isLeft = laneOf(f, f.operandsOf(id)[0]) != none()
-      const value = f.operandsOf(id)[isLeft ? 1usize : 0usize]
-      const by = laneOf(f, f.operandsOf(id)[isLeft ? 0usize : 1usize])
-      if (by == none() || f.isBits(value) || !isShort(f, by) || !isShort(f, value)) { continue }
+      var value = f.operandsOf(id)[0]
+      var by = f.operandsOf(id)[1]
+      // The one that is the same in each turn gets zeros above, or the one that has them.
+      if (isRepeated(f, value) || (!isRepeated(f, by) && hasZerosAbove(f, value))) {
+        value = by
+        by = f.operandsOf(id)[0]
+      }
+      if (f.isBits(value) || !isShort(f, by) || !isShort(f, value)) { continue }
       // The upper half adds zero.
-      const low = masked(f.constantOf(by).low, 16)
-      const sides = [2]u64{ value, try f.constant(kind, low) }
+      const low = try lowerHalves(f, by)
+      const sides = [2]u64{ value, low }
       _ = try f.replaceWith(id, Operation.ArchIntrinsic { .operation = ArchOperation.X86MultiplyAddWords, .immediate = 0 }, sides[..])
       changed = true
     }
@@ -2471,27 +2543,70 @@ test "backend.ssa_x86_forms reads a mask from before it was made narrow" {
 test "backend.ssa_x86_forms multiplies short numbers in halves" {
   const a = testAlloc()
   const lanes = Kind.vector(Kind.integer(32), 4)
-  // 0, 1: short by a constant above and below zero. 2: the constant is not. 3: the other one is not. 4: bytes.
-  for (var variant = 0usize; variant < 5; variant++) {
+  // 0, 1: short by a constant above and below zero. 2: the constant is not. 3: the other one is not. 4: bytes. 5: by a short that
+  // is the same for all. 6: by one that is not. 7: by other lanes. 8: by one of two constants. 9: one of these is too large.
+  for (var variant = 0usize; variant < 10; variant++) {
     var f = expectOk(SsaFunction.make(a, "shorts", 64))
     f.setResult(lanes)
     const from = expectOk(f.argument(Kind.address(64)))
+    const given = expectOk(f.argument(Kind.integer(32)))
     _ = expectOk(f.newBlock())
     f.startBlock(0)
     const x = expectOk(f.load(lanes, from, 0, 16))
     const shift = expectOk(f.constant(lanes, variant == 3 ? 15u64 : variant == 4 ? 255u64 : 16u64))
     const cut = expectOk(f.binary(variant == 4 ? Binary.And : Binary.AShr, x, shift))
-    const numbers: [5]u64 = { 100, 0xffffff9c, 40000, 100, 32767 }
-    const lane = expectOk(f.constant(Kind.integer(32), numbers[variant]))
-    const by = variant == 0 ? expectOk(f.splat(lane, 4)) : expectOk(f.constant(lanes, numbers[variant]))
+    const numbers: [10]u64 = { 100, 0xffffff9c, 40000, 100, 32767, 0, 0, 0, 32767, 32768 }
+    var lane = expectOk(f.constant(Kind.integer(32), numbers[variant]))
+    var other = x
+    if (variant == 5) {
+      const half = expectOk(f.cast(Cast.Trunc, given, Kind.integer(16)))
+      lane = expectOk(f.cast(Cast.SExt, half, Kind.integer(32)))
+    } else if (variant == 6) { lane = given }
+    else if (variant == 7) {
+      const second = expectOk(f.load(lanes, from, 16, 16))
+      other = expectOk(f.binary(Binary.AShr, second, shift))
+    } else if (variant > 7) {
+      const zero = expectOk(f.constant(Kind.integer(32), 0))
+      const asked = expectOk(f.compare(Predicate.Eq, given, zero))
+      const least = expectOk(f.constant(Kind.integer(32), 0xffff8000))
+      lane = expectOk(f.select(asked, lane, least))
+    }
+    const by = variant == 7 ? other : variant == 0 || variant > 4 ? expectOk(f.splat(lane, 4)) : expectOk(f.constant(lanes, numbers[variant]))
     const product = variant == 0 ? expectOk(f.binary(Binary.Mul, by, cut)) : expectOk(f.binary(Binary.Mul, cut, by))
     _ = expectOk(f.ret(product))
     _ = expectOk(f.finish())
-    const isDone = variant != 2 && variant != 3
+    const isDone = variant != 2 && variant != 3 && variant != 6 && variant != 9
     expectTrue(expectOk(multiplyShorts(&mut f)) == isDone)
     expectNone(expectOk(verify.check(a, &f)))
-    if (!isDone) { continue }
+    if (!isDone || variant > 4) { continue }
     const factor = f.operandsOf(f.producerOf(product))[1]
     expectTrue(f.constantOf(factor).low == (variant == 1 ? 0xff9cu64 : numbers[variant]))
+  }
+}
+
+test "backend.ssa_x86_forms adds the lanes of a product with two" {
+  const a = testAlloc()
+  // 0: `x * 2`. 1: `2 * x`. 2: `x * 2.5`. 3: two of a number of 64 bits, seen as 32.
+  for (var bits: usize = 32; bits <= 64; bits += 32) {
+    for (var variant = 0usize; variant < 4; variant++) {
+      const kind = Kind.floating(bits)
+      const row = Kind.vector(kind, 128 / bits)
+      var f = expectOk(SsaFunction.make(a, "twice", 64))
+      const p = expectOk(f.argument(Kind.address(64)))
+      _ = expectOk(f.newBlock())
+      f.startBlock(0)
+      const x = expectOk(f.load(row, p, 0, 1))
+      const number: u64 = variant == 3 ? (bits == 64 ? 0x40000000u64 : 0x3F800000u64) : bits == 64 ? 0x4000000000000000u64 : 0x40000000u64
+      const factor = expectOk(f.exactConstant(kind, variant == 2 ? number + 4096 : number, 0))
+      const two = expectOk(f.splat(factor, 128 / bits))
+      const made = expectOk(f.binary(Binary.Mul, variant == 1 ? two : x, variant == 1 ? x : two))
+      _ = expectOk(f.store(made, p, 0, 1))
+      _ = expectOk(f.ret(none()))
+      _ = expectOk(f.finish())
+      _ = expectOk(choose(&mut f))
+      const ops = f.operandsOf(f.producerOf(made))
+      expectTrue((ops[0] == x && ops[1] == x) == (variant < 2))
+      if let Operation.Binary { operation } = f.instructionRef(f.producerOf(made)).operation { expectTrue((operation == Binary.Add) == (variant < 2)) }
+    }
   }
 }
