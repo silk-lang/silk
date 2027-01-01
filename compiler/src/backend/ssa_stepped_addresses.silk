@@ -8,11 +8,15 @@
 //! LLVM's `LoopStrengthReduce.cpp` collects the uses of a loop the same way: those with the same register but
 //! for a constant are one `LSRUse` with several fixups.
 //!
+//! A loop that looks at `v[i]` and `w[i]` needs no address for each: one number that steps by the size of an element does
+//! for both, as an address takes the start of either and adds it.
+//!
 //! # When to use
 //! Run [`give`] before `strengthReduceMultiplies`, which takes what is left one by one: products that are used elsewhere
-//! too and counters of 32 bits. Products without a use are left.
+//! too and counters of 32 bits. Products without a use are left. Run [`share`] after the passes that take several turns at
+//! once, as those look for the counter.
 import backend.ssa_carried_products { bodyOf }
-import backend.ssa_function { Binary, BlockExit, Definition, Operation, SsaFunction }
+import backend.ssa_function { Binary, BlockExit, Definition, Operation, SsaFunction, masked, none }
 import backend.ssa_graph { SsaGraph }
 import std.collections.vec { Vec }
 import std.mem.layout { AllocError }
@@ -172,6 +176,158 @@ fn join(f: &mut SsaFunction, x: &Loop, found: &mut [Access], first: usize) -> Re
   return .Ok(true)
 }
 
+// `id` is `(counter + more) * scale`, where `counter` is a parameter of the loop. `isEasy`: every use is the index of an
+// address, `isAlways`: one of those is made in every turn, `gains`: how many have to add it to something of their own.
+struct Product { id: usize, counter: usize, scale: u64, more: u64, isEasy: bool, isAlways: bool, gains: usize, isTaken: bool }
+
+fn productAt(f: &SsaFunction, x: &Loop, id: usize) -> Option<Product> {
+  const inst = f.instructionRef(id)
+  if (inst.removed || inst.kind.isVector() || !inst.kind.isInteger() || inst.kind.bits != f.addressBits) { return .None }
+  var scale = 0u64
+  if let Operation.Binary { operation } = inst.operation {
+    if (operation != Binary.Shl && operation != Binary.Mul) { return .None }
+    const factors = f.operandsOf(id)
+    if (!f.isBits(factors[1]) || f.isConstant(factors[0])) { return .None }
+    const by = f.constantOf(factors[1]).low
+    if (operation == Binary.Shl) { scale = by < 32 ? 1u64 << by : 0 } else { scale = by }
+  }
+  if (scale <= 8) { return .None }
+  const index = sumOf(f, f.operandsOf(id)[0])
+  const parameters = f.block(x.header).parameters.asSlice()
+  for (var i = 0usize; i < parameters.len; i++) {
+    if (parameters[i] != index.value || stepOf(f, x, i) == 0) { continue }
+    return .Some(Product { .id = id, .counter = i, .scale = scale, .more = index.more, .isEasy = true, .isAlways = false, .gains = 0, .isTaken = false })
+  }
+  return .None
+}
+
+// Notes what the blocks of the loop do with each product of `found`.
+fn noteUses(f: &SsaFunction, graph: &SsaGraph, x: &Loop, body: &[usize], uses: &[usize], found: &mut [Product]) {
+  for (var k = 0usize; k < found.len; k++) {
+    const value = f.instructionRef(found[k].id).result
+    var seen = 0usize
+    for (var i = 0usize; i < body.len; i++) {
+      const ids = f.block(body[i]).instructions.asSlice()
+      for (var n = 0usize; n < ids.len; n++) {
+        const inst = f.instructionRef(ids[n])
+        if (inst.removed) { continue }
+        if let Operation.Index { .. } = inst.operation {} else { continue }
+        const operands = f.operandsOf(ids[n])
+        if (operands.len != 2 || operands[1] != value || operands[0] == value) { continue }
+        seen++
+        if (graph.dominates(body[i], x.latch)) { found[k].isAlways = true }
+      }
+    }
+    found[k].gains = seen
+    found[k].isEasy = @cast<usize>(value) < uses.len && uses[@cast<usize>(value)] == seen
+  }
+}
+
+// Has the products of `found` that are like the one at `first` read one number that steps along.
+fn stepNumber(f: &mut SsaFunction, x: &Loop, body: &[usize], found: &mut [Product], first: usize) -> Result<bool, AllocError> {
+  const lead = found[first]
+  const place = f.instructionRef(lead.id).place
+  const kind = f.instructionRef(lead.id).kind
+  const start = *f.block(x.entry).edges.at(x.edge).arguments.at(lead.counter)
+  const step = try f.constant(kind, masked(stepOf(f, x, lead.counter) * lead.scale, kind.bits))
+  const scale = try f.constant(kind, lead.scale)
+  var from = none()
+  if (f.isBits(start)) {
+    from = try f.constant(kind, masked(f.constantOf(start).low * lead.scale, kind.bits))
+  } else {
+    const both: [2]u64 = { start, scale }
+    from = try f.insertInstruction(x.entry, f.block(x.entry).instructions.len(), Operation.Binary { .operation = Binary.Mul }, kind, both[..], place)
+  }
+  const own = try f.addParameter(x.header, kind)
+  try f.appendArgument(x.entry, x.edge, from)
+  const sum: [2]u64 = { own, step }
+  const next = try f.insertInstruction(x.latch, f.block(x.latch).instructions.len(), Operation.Binary { .operation = Binary.Add }, kind, sum[..], place)
+  try f.appendArgument(x.latch, x.back, next)
+  for (var k = first; k < found.len; k++) {
+    const it = found[k]
+    if (it.counter != lead.counter || it.scale != lead.scale || !it.isEasy) { continue }
+    found[k].isTaken = true
+    const value = f.instructionRef(it.id).result
+    if (it.more == 0) {
+      try f.replaceAllUses(value, own)
+      f.remove(it.id)
+      continue
+    }
+    // An address has room for what is between this product and the number.
+    for (var i = 0usize; i < body.len; i++) {
+      for (var n = 0usize; n < f.block(body[i]).instructions.len(); n++) {
+        const id = f.block(body[i]).instructions.asSlice()[n]
+        if (f.instructionRef(id).removed) { continue }
+        if let Operation.Index { .. } = f.instructionRef(id).operation {} else { continue }
+        if (f.operandsOf(id)[1] != value) { continue }
+        const parts: [2]u64 = { f.operandsOf(id)[0], own }
+        const near = try f.insertInstruction(body[i], n, Operation.Index { .extent = 0 }, f.addressKind(), parts[..], place)
+        const one: [1]u64 = { near }
+        try f.replaceWith(id, Operation.Offset { .offset = it.more * it.scale }, one[..])
+        n++
+      }
+    }
+    f.remove(it.id)
+  }
+  return .Ok(true)
+}
+
+/// Gives the loops of `f` that find several elements by the same product of a counter a number that steps along in its
+/// place; answers whether any got one.
+pub fn share(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64) { return .Ok(false) }
+  const a = f.allocator()
+  var uses = Vec<usize>.new(a)
+  const order = graph.reversePostorder()
+  var changed = false
+  for (var n = 0usize; n < order.len; n++) {
+    const header = order[n]
+    const count = f.block(header).parameters.len()
+    const before = graph.predecessorsOf(header)
+    if (header == 0 || count == 0 || count >= MOST || before.len != 2 || before[0] == before[1]) { continue }
+    if (!graph.reaches(before[0]) || !graph.reaches(before[1]) || graph.dominates(header, before[0]) == graph.dominates(header, before[1])) { continue }
+    const latch = graph.dominates(header, before[0]) ? before[0] : before[1]
+    const entry = latch == before[0] ? before[1] : before[0]
+    const exit = f.block(entry).exit
+    if (exit != BlockExit.Jump && exit != BlockExit.Branch) { continue }
+    const end = f.block(latch).exit
+    if (end != BlockExit.Jump && end != BlockExit.Branch) { continue }
+    const body = try bodyOf(f, graph, header)
+    var inside = try Vec<bool>.zeroed(a, f.blockCount())
+    for (var i = 0usize; i < body.len(); i++) { inside.asMutSlice()[body.asSlice()[i]] = true }
+    const x = Loop {
+      .header = header, .entry = entry, .latch = latch, .edge = f.block(entry).edgeTo(header), .back = f.block(latch).edgeTo(header), .inside = inside.asSlice(),
+    }
+    var found = Vec<Product>.new(a)
+    for (var i = 0usize; i < body.len(); i++) {
+      const ids = f.block(body.asSlice()[i]).instructions.asSlice()
+      for (var k = 0usize; k < ids.len; k++) { if let .Some(product) = productAt(f, &x, ids[k]) { try found.push(product) } }
+    }
+    if (found.isEmpty()) { continue }
+    if (uses.isEmpty()) { uses = try f.liveUseCounts() }
+    noteUses(f, graph, &x, body.asSlice(), uses.asSlice(), found.asMutSlice())
+    var given = 0usize
+    for (var i = 0usize; i < found.len() && count + given < MOST; i++) {
+      const lead = found.asSlice()[i]
+      if (lead.isTaken || !lead.isEasy) { continue }
+      // One address of its own would be as good for a single one.
+      var gains = 0usize
+      var isAlways = false
+      for (var k = i; k < found.len(); k++) {
+        const other = found.asSlice()[k]
+        if (other.counter != lead.counter || other.scale != lead.scale || !other.isEasy) { continue }
+        gains += other.gains
+        if (other.isAlways) { isAlways = true }
+      }
+      if (gains < 2 || !isAlways) { continue }
+      if (try stepNumber(f, &x, body.asSlice(), found.asMutSlice(), i)) { changed = true }
+      given++
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
 /// Gives the loops of `f` addresses that step along; answers whether any got one.
 pub fn give(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
   if (f.addressBits != 64) { return .Ok(false) }
@@ -283,5 +439,73 @@ test "backend.ssa_stepped_addresses has neighbours read from one address, up and
     if let Operation.Offset { offset } = f.instructionRef(upper).operation { expectEqual(offset, 16u64) } else { expectTrue(false) }
     const stepped = f.producerOf(*f.block(3).edges.at(0).arguments.at(2))
     if let Operation.Offset { offset } = f.instructionRef(stepped).operation { expectTrue(offset == (variant == 1 ? 0u64 - 16 : 16u64)) } else { expectTrue(false) }
+  }
+}
+
+test "backend.ssa_stepped_addresses has elements of two arrays found by one number" {
+  // `do { s += v[i] + w[i - 1]; i += 3 } while (i != n)` with elements of 16 bytes. 1: only some turns look at them.
+  // 2: one of the products is also added to the sum. 3: the same array.
+  for (var variant = 0usize; variant < 4; variant++) {
+    const a = testAlloc()
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(a, "two", 64))
+    const v = expectOk(f.argument(Kind.address(64)))
+    const w = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    const from = expectOk(f.argument(word))
+    f.setResult(word)
+    for (var b = 0usize; b < 5; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const s = expectOk(f.addParameter(1, word))
+    const t = expectOk(f.addParameter(3, word))
+    const zero = expectOk(f.integer(64, 0))
+    const one = expectOk(f.integer(64, 1))
+    const three = expectOk(f.integer(64, 3))
+    const shift = expectOk(f.integer(64, 4))
+    f.startBlock(0)
+    const started: [2]u64 = { from, zero }
+    _ = expectOk(f.jumpWith(1, started[..]))
+    f.startBlock(1)
+    const isOdd = expectOk(f.compare(Predicate.Ult, s, n))
+    const kept: [1]u64 = { s }
+    const nothing: [0]u64 = {}
+    if (variant == 1) { _ = expectOk(f.branchWith(isOdd, 2, nothing[..], 3, kept[..])) } else { _ = expectOk(f.jump(2)) }
+    f.startBlock(2)
+    const scaled = expectOk(f.binary(Binary.Shl, i, shift))
+    const at = expectOk(f.indexed(v, scaled))
+    const earlier = expectOk(f.binary(Binary.Sub, i, one))
+    const moved = expectOk(f.binary(Binary.Shl, earlier, shift))
+    const near = expectOk(f.indexed(variant == 3 ? v : w, moved))
+    const x = expectOk(f.load(word, at, 0, 8))
+    const y = expectOk(f.load(word, near, 0, 8))
+    const both = expectOk(f.binary(Binary.Add, x, y))
+    const more = expectOk(f.binary(Binary.Add, both, variant == 2 ? scaled : s))
+    const summed: [1]u64 = { more }
+    _ = expectOk(f.jumpWith(3, summed[..]))
+    f.startBlock(3)
+    const next = expectOk(f.binary(Binary.Add, i, three))
+    const goesOn = expectOk(f.compare(Predicate.Ne, next, n))
+    const again: [2]u64 = { next, t }
+    _ = expectOk(f.branchWith(goesOn, 1, again[..], 4, nothing[..]))
+    f.startBlock(4)
+    _ = expectOk(f.ret(t))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isShared = variant == 0 || variant == 3
+    expectTrue(expectOk(share(&mut f, &graph)) == isShared)
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(f.block(1).parameters.len(), isShared ? 3usize : 2usize)
+    if (!isShared) { continue }
+    const own = *f.block(1).parameters.at(2)
+    const first = f.operandsOf(f.producerOf(f.operandsOf(f.producerOf(x))[0]))
+    expectTrue(first[0] == v && first[1] == own)
+    // `w + (i - 1) * 16` is 16 bytes before `w` and the number.
+    const lower = f.producerOf(f.operandsOf(f.producerOf(y))[0])
+    if let Operation.Offset { offset } = f.instructionRef(lower).operation { expectTrue(offset == 0u64 - 16) } else { expectTrue(false) }
+    expectEqual(f.operandsOf(f.producerOf(f.operandsOf(lower)[0]))[1], own)
+    const stepped = f.operandsOf(f.producerOf(*f.block(3).edges.at(0).arguments.at(2)))
+    expectTrue(stepped[0] == own && f.constantOf(stepped[1]).low == 48)
+    // It begins with `from * 16`.
+    expectEqual(f.operandsOf(f.producerOf(*f.block(0).edges.at(0).arguments.at(2)))[0], from)
   }
 }
