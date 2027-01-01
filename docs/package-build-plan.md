@@ -110,7 +110,8 @@ Neither `step` nor `runStep` runs the generator during `silk plan`.
 
 ### Sharing generated files
 
-Steps normally use local stamps. For a deterministic step whose only effects
+Steps normally use local stamps. Such a step runs again after an edit of `tasks.silk` or of a
+module it imports, when an input has other contents, and with `--no-cache`. For a deterministic step whose only effects
 are writing regular, non-executable files, set `.shared = true` and give it a
 nonempty versioned `.salt`. See [the greeting generator](../examples/tasks_app/tasks.silk).
 Include every input in the file list and encode any other influences, such as
