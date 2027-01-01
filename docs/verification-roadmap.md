@@ -1921,6 +1921,26 @@ built for wasm32 and wasm64 and run with Node.js, then agreed with every
 answer: 15,858 contracts on wasm32 and 12,403 on wasm64. Other targets are not
 affected.
 
+### Constants with two addresses
+
+With LLVM at `-O2` and above, these contracts were proved and false in the
+built program:
+
+```silk
+// konst.silk
+const DUMMY: u32 = 7
+[[gnu::noinline]] pub fn get() -> &'static u32 { return &DUMMY }
+pub fn is(p: &u32) -> bool { return @cast<*const u32>(p) == @cast<*const u32>(&DUMMY) }
+// main.silk
+fn same() -> bool ensures { result } { return is(get()) }
+```
+
+A function that is copied into another module, so that LLVM can inline it
+there, brought a copy of each private constant it names. Lua 5.1 to 5.3, built
+beside a Silk file, freed static memory because of it. Such a constant now
+stays where it is, and the copies use it under a hidden name. `silk cc` already
+did so. The change makes the compiler itself 0.7% smaller when LLVM builds it.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
