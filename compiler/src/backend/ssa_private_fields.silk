@@ -1,0 +1,483 @@
+//! Keeps the fields of a local value in registers until its address first gets away.
+//!
+//! Something like `list.push(item)` hands `item` to a destructor when the list cannot grow. That one
+//! way out makes every call above it one that could read `item`, so the value goes to the frame and back on
+//! the way that does not fail. [`split`] has the part of the function that no such use can lead to read and write a
+//! slot of its own, which `ssa_promotion.promote` turns into values, and stores the fields in the shared
+//! slot only where a way leaves that part and may still read them.
+//!
+//! # When to use
+//! Run [`split`] in a speed build once forwarding has removed the loads it can, and promote the
+//! slots of the function if it answers that it split any.
+//!
+//! # Details
+//! A slot holds nothing where its live range starts, so behind such a mark the address is private again. That is
+//! what lets a loop's body have a private part on every turn.
+//!
+//! LLVM's `EarliestEscapeAnalysis` answers the same question for dead stores, and `PointerMayBeCapturedBefore` for loads.
+//!
+//! `ssa_private_slots.split` does this for a variable that is one scalar.
+import backend.ssa_function { BlockExit, Kind, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction
+import backend.ssa_private_slots { owners, slotAt }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Predicate }
+test import backend.ssa_promotion as promotion
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most slots to split in one function and to look at for that, the fields of one, and the places to store them in.
+const MOST_SPLIT: usize = 8
+const MOST_TRIED: usize = 64
+const MOST_FIELDS: usize = 8
+const MOST_ENDS: usize = 4
+
+fn emptyU64() -> &'static [u64] {
+  const empty: &'static [u64] = {}
+  return empty
+}
+
+// What an instruction does with a slot.
+enum Event {
+  Nothing,
+  // Its live range starts or ends.
+  Starts,
+  Ends,
+  // A load or store of one of its fields.
+  Loads,
+  Stores,
+  // Its address goes elsewhere, or the access is not one of a field.
+  Leaves,
+}
+
+struct Field {
+  offset: u64,
+  kind: Kind,
+}
+
+// The bytes that instruction `id` loads or stores at the address `of`; of no size if it does something else with it.
+fn accessed(f: &SsaFunction, id: usize, of: usize, owner: &[usize]) -> Field {
+  const inst = f.instructionRef(id)
+  const other = Field { .offset = 0, .kind = Kind.unit() }
+  var found = other
+  if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+    if (isVolatile) { return other }
+    found = Field { .offset = offset, .kind = inst.kind }
+  } else if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+    if (isVolatile || slotAt(owner, f.operandsOf(id)[0]) == of) { return other }
+    found = Field { .offset = offset, .kind = f.kindOf(f.operandsOf(id)[0]) }
+  } else {
+    return other
+  }
+  const size = @cast<u64>(found.kind.storeSize())
+  const bytes = f.slot(of).size
+  return found.kind.isVector() || found.kind.bits > 64 || size > bytes || found.offset > bytes - size ? other : found
+}
+
+fn isEqual(a: Field, b: Field) -> bool { return a.offset == b.offset && a.kind.equals(b.kind) }
+
+// Whether the bytes of `part` are some of `whole`, an integer.
+fn isInside(part: Field, whole: Field) -> bool {
+  return whole.kind.isInteger() && part.kind.isInteger() && part.offset >= whole.offset
+    && part.offset + @cast<u64>(part.kind.storeSize()) <= whole.offset + @cast<u64>(whole.kind.storeSize())
+}
+
+fn eventAt(f: &SsaFunction, owner: &[usize], id: usize, slot: usize, fields: &[Field]) -> Event {
+  const inst = f.instructionRef(id)
+  if (inst.removed) { return Event.Nothing }
+  var isStore = false
+  match inst.operation {
+    Operation.SlotStart { slot: marked } => { return marked == slot ? Event.Starts : Event.Nothing },
+    Operation.SlotEnd { slot: marked } => { return marked == slot ? Event.Ends : Event.Nothing },
+    Operation.Store { .. } => { isStore = true },
+    _ => {},
+  }
+  const ops = f.operandsOf(id)
+  for (var p: usize = 0; p < ops.len; p++) {
+    if (slotAt(owner, ops[p]) != slot) { continue }
+    const field = accessed(f, id, slot, owner)
+    if (field.kind.isUnit()) { return Event.Leaves }
+    for (var i: usize = 0; i < fields.len; i++) {
+      if (isEqual(field, fields[i])) { return isStore ? Event.Stores : Event.Loads }
+      if (!isStore && isInside(field, fields[i])) { return Event.Loads }
+    }
+    return Event.Leaves
+  }
+  return Event.Nothing
+}
+
+// Whether the exit of `block` or an edge out of it passes on the address of `slot`.
+fn passesOn(f: &SsaFunction, owner: &[usize], block: usize, slot: usize) -> bool {
+  const found = f.block(block)
+  const ends: [4]u64 = { found.value, found.secondValue, found.thirdValue, found.fourthValue }
+  for (var e: usize = 0; e < 4; e++) { if (slotAt(owner, ends[e]) == slot) { return true } }
+  const edges = found.edges.asSlice()
+  for (var e: usize = 0; e < edges.len; e++) {
+    const passed = edges[e].arguments.asSlice()
+    for (var p: usize = 0; p < passed.len; p++) { if (slotAt(owner, passed[p]) == slot) { return true } }
+  }
+  return false
+}
+
+// What the function does with one slot.
+struct Local {
+  loads: usize,
+  stores: usize,
+  others: usize,
+}
+
+fn noteUses(f: &SsaFunction, owner: &[usize], values: &[u64], local: &mut [Local]) {
+  for (var i: usize = 0; i < values.len; i++) {
+    const slot = slotAt(owner, values[i])
+    if (slot != NOTHING) { local[slot].others++ }
+  }
+  return
+}
+
+fn locals(f: &SsaFunction, graph: &SsaGraph, owner: &[usize]) -> Result<Vec<Local>, AllocError> {
+  var all = Vec<Local>.new(f.allocator())
+  try all.pushRepeated(Local { .loads = 0, .stores = 0, .others = 0 }, f.slotCount())
+  const local = all.asMutSlice()
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const found = f.block(b)
+    const listed = found.instructions.asSlice()
+    for (var i: usize = 0; i < listed.len; i++) {
+      const inst = f.instructionRef(listed[i])
+      if (inst.removed) { continue }
+      const ops = f.operandsOf(listed[i])
+      for (var p: usize = 0; p < ops.len; p++) {
+        const slot = slotAt(owner, ops[p])
+        if (slot == NOTHING) { continue }
+        const one = &mut local[slot]
+        if (accessed(f, listed[i], slot, owner).kind.isUnit()) { one.others++ }
+        else if let Operation.Load { .. } = inst.operation { one.loads++ }
+        else { one.stores++ }
+      }
+    }
+    const ends: [4]u64 = { found.value, found.secondValue, found.thirdValue, found.fourthValue }
+    noteUses(f, owner, ends[..], local)
+    const edges = found.edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) { noteUses(f, owner, edges[e].arguments.asSlice(), local) }
+  }
+  return .Ok(all)
+}
+
+// The fields that the function stores one by one. Answers how many, or `NOTHING` if they overlap or are too many.
+fn fieldsOf(f: &SsaFunction, graph: &SsaGraph, owner: &[usize], slot: usize, fields: &mut [8]Field) -> usize {
+  var count: usize = 0
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const listed = f.block(b).instructions.asSlice()
+    for (var i: usize = 0; i < listed.len; i++) {
+      if (f.instructionRef(listed[i]).removed) { continue }
+      if let Operation.Store { .. } = f.instructionRef(listed[i]).operation {
+        if (slotAt(owner, f.operandsOf(listed[i])[1]) != slot) { continue }
+        const field = accessed(f, listed[i], slot, owner)
+        if (field.kind.isUnit()) { continue }
+        const size = @cast<u64>(field.kind.storeSize())
+        var isNew = true
+        for (var k: usize = 0; k < count && isNew; k++) {
+          const old = fields[k]
+          if (isEqual(old, field)) { isNew = false }
+          // What overlaps an earlier one counts as a use of the address.
+          else if (field.offset < old.offset + @cast<u64>(old.kind.storeSize()) && old.offset < field.offset + size) { isNew = false }
+        }
+        if (!isNew) { continue }
+        if (count == MOST_FIELDS) { return NOTHING }
+        fields[count] = field
+        count++
+      }
+    }
+  }
+  return count
+}
+
+// What a slot is at the start of each block.
+owned struct States {
+  // Whether its address may have left before.
+  after: Vec<bool>,
+  // Whether the address may be used from there on, before the slot starts again.
+  wanted: Vec<bool>,
+}
+
+fn statesOf(f: &SsaFunction, graph: &SsaGraph, owner: &[usize], slot: usize, fields: &[Field]) -> Result<States, AllocError> {
+  const a = f.allocator()
+  const blocks = f.blockCount()
+  var states: States = { .after = try Vec<bool>.zeroed(a, blocks), .wanted = try Vec<bool>.zeroed(a, blocks) }
+  // Whether the block decides what holds at its end or before its start.
+  var settles = try Vec<bool>.zeroed(a, blocks)
+  var shields = try Vec<bool>.zeroed(a, blocks)
+  var forth = Vec<usize>.new(a)
+  var back = Vec<usize>.new(a)
+  for (var b: usize = 0; b < blocks; b++) {
+    if (!graph.reaches(b)) { continue }
+    const listed = f.block(b).instructions.asSlice()
+    var leaves = false
+    for (var i: usize = 0; i < listed.len; i++) {
+      const event = eventAt(f, owner, listed[i], slot, fields)
+      if (event == Event.Nothing) { continue }
+      const isMark = event == Event.Starts || event == Event.Ends
+      if (!shields.asSlice()[b]) {
+        shields.asMutSlice()[b] = true
+        if (!isMark) {
+          states.wanted.asMutSlice()[b] = true
+          try back.push(b)
+        }
+      }
+      if (event == Event.Starts) {
+        leaves = false
+        settles.asMutSlice()[b] = true
+      } else if (event == Event.Leaves) {
+        leaves = true
+        settles.asMutSlice()[b] = true
+      }
+    }
+    if (passesOn(f, owner, b, slot)) {
+      leaves = true
+      settles.asMutSlice()[b] = true
+      if (!shields.asSlice()[b]) {
+        shields.asMutSlice()[b] = true
+        states.wanted.asMutSlice()[b] = true
+        try back.push(b)
+      }
+    }
+    if (leaves) { try forth.push(b) }
+  }
+  while let .Some(b) = forth.pop() {
+    const edges = f.block(b).edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) {
+      const to = edges[e].block
+      if (states.after.asSlice()[to]) { continue }
+      states.after.asMutSlice()[to] = true
+      if (!settles.asSlice()[to]) { try forth.push(to) }
+    }
+  }
+  while let .Some(b) = back.pop() {
+    const preds = graph.predecessorsOf(b)
+    for (var p: usize = 0; p < preds.len; p++) {
+      const from = preds[p]
+      if (states.wanted.asSlice()[from] || shields.asSlice()[from]) { continue }
+      states.wanted.asMutSlice()[from] = true
+      try back.push(from)
+    }
+  }
+  return .Ok(states)
+}
+
+// Where a private part ends: before instruction `at` of `block`, or on its edge `edge` if that is not `NOTHING`.
+struct End {
+  block: usize,
+  at: usize,
+  edge: usize,
+}
+
+// What the private part has.
+struct Part {
+  ends: [4]End,
+  count: usize,
+  // Accesses in blocks that are not rare.
+  loads: usize,
+  stores: usize,
+  // Whether any of `ends` is in a block that is not.
+  isOften: bool,
+}
+
+// Looks at the private part, or `address` is not `none()` and its accesses use that from now on. Answers whether
+// there are not too many places where it ends.
+fn walk(f: &mut SsaFunction, graph: &SsaGraph, owner: &[usize], slot: usize, fields: &[Field], states: &States, rare: &[bool], address: u64, part: &mut Part) -> bool {
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const isRare = b < rare.len && rare[b]
+    const count = f.block(b).instructions.len()
+    var after = states.after.asSlice()[b]
+    for (var i: usize = 0; i <= count; i++) {
+      var event = Event.Nothing
+      var id = NOTHING
+      if (i < count) {
+        id = f.block(b).instructions.asSlice()[i]
+        event = eventAt(f, owner, id, slot, fields)
+      } else if (passesOn(f, owner, b, slot)) {
+        event = Event.Leaves
+      }
+      if (event == Event.Starts) { after = false }
+      if (after) { continue }
+      if (event == Event.Leaves) {
+        after = true
+        if (part.count == MOST_ENDS) { return false }
+        part.ends[part.count] = End { .block = b, .at = i, .edge = NOTHING }
+        part.count++
+        if (!isRare) { part.isOften = true }
+      }
+      if (event != Event.Loads && event != Event.Stores) { continue }
+      if (address != none()) { f.setOperand(id, event == Event.Stores ? 1usize : 0usize, address) }
+      if (isRare) { continue }
+      if (event == Event.Loads) { part.loads++ } else { part.stores++ }
+    }
+    if (after) { continue }
+    const edges = f.block(b).edges.asSlice()
+    var needing: usize = 0
+    var edge: usize = NOTHING
+    for (var e: usize = 0; e < edges.len; e++) {
+      const to = edges[e].block
+      if (!states.after.asSlice()[to] || !states.wanted.asSlice()[to]) { continue }
+      needing++
+      edge = e
+    }
+    if (needing == 0) { continue }
+    if (part.count == MOST_ENDS) { return false }
+    const isOne = f.block(b).exit == BlockExit.Branch && needing == 1
+    part.ends[part.count] = End { .block = b, .at = count, .edge = isOne ? edge : NOTHING }
+    part.count++
+    if (!isRare && !(isOne && edges[edge].block < rare.len && rare[edges[edge].block])) { part.isOften = true }
+  }
+  return true
+}
+
+fn newPart() -> Part { return Part { .ends = {}, .count = 0, .loads = 0, .stores = 0, .isOften = false } }
+
+// Whether the private part saves more than keeping its fields in registers costs.
+fn pays(part: &Part) -> bool {
+  if (part.count == 0) { return part.loads + part.stores > 0 }
+  if (!part.isOften) { return part.loads + part.stores > 1 }
+  // As many stores as before, and a register for each field up to there.
+  return part.loads > 1
+}
+
+/// Gives each slot of `function` whose address gets away somewhere, and whose fields are read or written one by
+/// one before it can have, a slot of its own up to there. Answers whether it did for any.
+///
+/// # Details
+/// Functions with inline assembly or a call that can return twice stay as they are.
+pub fn split(function: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
+  if (function.slotCount() == 0 || function.hasIndirectBranch() || function.hasReturnsTwice()) { return .Ok(false) }
+  const owner = try owners(function)
+  if (owner.isEmpty()) { return .Ok(false) }
+  const all = try locals(function, graph, owner.asSlice())
+  var splits: usize = 0
+  var tried: usize = 0
+  var rare = Vec<bool>.new(function.allocator())
+  for (var slot: usize = 0; slot < all.len() && splits < MOST_SPLIT && tried < MOST_TRIED; slot++) {
+    const local = all.asSlice()[slot]
+    if (local.stores == 0 || local.others == 0 || local.loads + local.stores < 2) { continue }
+    var fields: [8]Field = {}
+    const count = fieldsOf(function, graph, owner.asSlice(), slot, &mut fields)
+    if (count == NOTHING || count == 0) { continue }
+    if (tried == 0) { rare = try ssa_prediction.rareBlocks(function, graph) }
+    tried++
+    const states = try statesOf(function, graph, owner.asSlice(), slot, fields[..count])
+    var part = newPart()
+    if (!walk(function, graph, owner.asSlice(), slot, fields[..count], &states, rare.asSlice(), none(), &mut part) || !pays(&part)) { continue }
+    splits++
+    const size = function.slot(slot).size
+    const alignment = function.slot(slot).alignment
+    const own = try function.declareSlot(size, alignment)
+    const pointer = function.addressKind()
+    const address = try function.insertInstruction(0, 0, Operation.SlotAddress { .slot = own }, pointer, emptyU64(), none())
+    // This also counts the address just added.
+    part = newPart()
+    _ = walk(function, graph, owner.asSlice(), slot, fields[..count], &states, rare.asSlice(), address, &mut part)
+    for (var i = part.count; i > 0; i--) {
+      const end = part.ends[i - 1]
+      var block = end.block
+      var at = end.at
+      const place = function.block(block).place
+      if (end.edge != NOTHING) {
+        var passed = Vec<u64>.new(function.allocator())
+        try passed.pushSlice(function.block(block).edges.at(end.edge).arguments.asSlice())
+        const to = function.block(block).edges.at(end.edge).block
+        const by = try function.addJumpBlock(to, passed.asSlice(), place)
+        try function.setEdge(block, end.edge, by, emptyU64())
+        block = by
+        at = 0
+      }
+      const shared = try function.insertInstruction(block, at, Operation.SlotAddress { .slot = slot }, pointer, emptyU64(), place)
+      at++
+      for (var k: usize = 0; k < count; k++) {
+        const field = fields[k]
+        var from: [1]u64 = { address }
+        const value = try function.insertInstruction(block, at, Operation.Load { .offset = field.offset, .alignment = 1, .isVolatile = false }, field.kind, from[..], place)
+        var stored: [2]u64 = { value, shared }
+        _ = try function.insertInstruction(block, at + 1, Operation.Store { .offset = field.offset, .alignment = 1, .isVolatile = false }, Kind.unit(), stored[..], place)
+        at += 2
+      }
+    }
+    // What the slot held on the last turn is gone.
+    for (var b: usize = 0; b < function.blockCount(); b++) {
+      for (var i = function.block(b).instructions.len(); i > 0; i--) {
+        const id = function.block(b).instructions.asSlice()[i - 1]
+        if (function.instructionRef(id).removed) { continue }
+        var starts = false
+        if let Operation.SlotStart { slot: marked } = function.instructionRef(id).operation { starts = marked == slot }
+        if (starts) { _ = try function.insertInstruction(b, i, Operation.SlotStart { .slot = own }, Kind.unit(), emptyU64(), none()) }
+      }
+    }
+    _ = try graph.follow(function)
+  }
+  return .Ok(splits > 0)
+}
+
+static if (Build.isTest) {
+  // Hands a pair of `given` and its double to `drop` when `grows` fails, and returns their sum if it does not.
+  // 0: once. 1: on every turn of a loop, where the pair starts anew. 2: on every turn without such a mark. 3: the
+  // first call has the address.
+  fn handing(variant: usize) -> SsaFunction {
+    const word = Kind.integer(32)
+    var f = expectOk(SsaFunction.make(testAlloc(), "handing", 64))
+    f.setResult(word)
+    const given = expectOk(f.argument(word))
+    for (var b: usize = 0; b < 5; b++) { _ = expectOk(f.newBlock()) }
+    const slot = expectOk(f.declareSlot(8, 4))
+    f.startBlock(0)
+    const pair = expectOk(f.slotAddress(slot))
+    const address: [1]u64 = { pair }
+    _ = expectOk(f.jump(1))
+    f.startBlock(1)
+    if (variant == 1) { _ = expectOk(f.slotStart(slot)) }
+    const twice = expectOk(f.binary(Binary.Add, given, given))
+    _ = expectOk(f.store(given, pair, 0, 4))
+    _ = expectOk(f.store(twice, pair, 4, 4))
+    const fails = expectOk(f.call("grows", variant == 3 ? address[..] : address[..0], word))
+    const zero = expectOk(f.integer(32, 0))
+    const isBad = expectOk(f.compare(Predicate.Ne, fails, zero))
+    _ = expectOk(f.branchIf(isBad, 2, 3))
+    f.startBlock(2)
+    _ = expectOk(f.call("drop", address[..], Kind.unit()))
+    _ = expectOk(f.jump(4))
+    f.startBlock(3)
+    const low = expectOk(f.load(word, pair, 0, 4))
+    const high = expectOk(f.load(word, pair, 4, 4))
+    const sum = expectOk(f.binary(Binary.Add, low, high))
+    _ = expectOk(f.ret(sum))
+    f.startBlock(4)
+    if (variant == 1 || variant == 2) { _ = expectOk(f.jump(1)) } else { _ = expectOk(f.ret(zero)) }
+    _ = expectOk(f.finish())
+    return f
+  }
+}
+
+test "backend.ssa_private_fields keeps a pair in registers on the way that does not hand it on" {
+  const a = testAlloc()
+  for (var variant: usize = 0; variant < 4; variant++) {
+    var f = handing(variant)
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(split(&mut f, &mut graph)) == (variant < 2))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (variant > 1) { continue }
+    _ = expectOk(promotion.promote(&mut f, &graph, true))
+    expectNone(expectOk(verify.check(a, &f)))
+    var stores: usize = 0
+    for (var id: usize = 0; id < f.instructionCount(); id++) {
+      if (f.instructionRef(id).removed) { continue }
+      if let Operation.Store { .. } = f.instructionRef(id).operation {
+        expectEqual(f.instructionRef(id).block, 2usize)
+        stores++
+      }
+      if let Operation.Load { .. } = f.instructionRef(id).operation { expectTrue(false) }
+    }
+    expectEqual(stores, 2usize)
+  }
+}

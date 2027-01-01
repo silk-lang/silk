@@ -28,7 +28,9 @@ import backend.ssa_graph { SsaGraph }
 import backend.ssa_prediction as ssa_prediction
 import backend.x86_frame.live_ranges { clobbered, computeExactRanges }
 import backend.x86_frame.types {
+  HAS_TWO_ADDRESS,
   ExactRanges,
+  BackEdge,
   CallSite,
   FramePlan,
   Interval,
@@ -60,6 +62,7 @@ import std.collections.vec { Vec }
 import std.collections.slice as slice
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.mem.ops as ops_of_memory
 test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
 
 fn sliceU64(pool: &[u64], start: usize, count: usize) -> &[u64] {
@@ -1037,6 +1040,264 @@ fn releaseRarelyNeeded(
   return .Ok(given)
 }
 
+// A copy that goes away if its two ends share a register. `b` is a value, or `NAMED` and up a register.
+struct Copied {
+  a: usize,
+  b: usize,
+  weight: u64,
+}
+
+const NAMED: usize = ~0usize - 64
+
+// The heaviest first.
+fn byCost(a: &Copied, b: &Copied) -> ops_of_memory.Ordering {
+  if (a.weight != b.weight) { return a.weight > b.weight ? ops_of_memory.Ordering.Less : ops_of_memory.Ordering.Greater }
+  if (a.a != b.a) { return a.a < b.a ? ops_of_memory.Ordering.Less : ops_of_memory.Ordering.Greater }
+  return a.b < b.b ? ops_of_memory.Ordering.Less : a.b > b.b ? ops_of_memory.Ordering.Greater : ops_of_memory.Ordering.Equal
+}
+
+// Values chose their registers one after the other, so two that an edge joins can have different ones although
+// they never live at once. This moves one to the register of the other where it is free and more copies go away than
+// come (LLVM: `RAGreedy::tryHintsRecoloring`).
+owned struct Joiner<'a> {
+  st: &'a PlanState,
+  // What two instructions that become one made of some values.
+  halves: &'a [u8],
+  carries: &'a [u8],
+  loads: &'a [u8],
+  exact: &'a ExactRanges,
+  regs: &'a mut [u8],
+  // Where each register is taken, and the preserved ones that the function saves.
+  held: &'a mut Vec<Vec<Range>>,
+  open: u64,
+  safeEnds: &'a [usize],
+  copies: Vec<Copied>,
+  // The copies of value `v` are those numbered `of[first[v]..first[v + 1]]`.
+  first: Vec<usize>,
+  of: Vec<usize>,
+  // The round in which each value was last looked at, and the values that move together.
+  seen: Vec<usize>,
+  round: usize,
+  group: Vec<usize>,
+}
+
+impl<'a> Joiner<'a> {
+  // Whether `v` is in a register that it may leave.
+  fn isFree(self: &Self, v: usize) -> bool {
+    if (v >= self.regs.len || self.regs[v] >= 16 || self.regs[v] == 10) { return false }
+    return (v >= self.halves.len || self.halves[v] == 0) && (v >= self.carries.len || self.carries[v] == 0)
+      && (v >= self.loads.len || self.loads[v] == 0)
+  }
+
+  fn join(self: &mut Self, x: u64, to: usize, weight: u64) -> Result<bool, AllocError> {
+    const from = @cast<usize>(x)
+    if (x == ~0u64 || from == to || !self.isFree(from) || (to < NAMED && !self.isFree(to))) { return .Ok(false) }
+    try self.copies.push(Copied { .a = from, .b = to, .weight = weight })
+    return .Ok(true)
+  }
+
+  fn isGone(self: &Self, copy: Copied) -> bool {
+    const reg = self.regs[copy.a]
+    return copy.b >= NAMED ? @cast<usize>(reg) == copy.b - NAMED : self.regs[copy.b] == reg
+  }
+
+  // Finds the copies of `f`. Answers whether some edge between values needs one.
+  fn collect(self: &mut Self, f: &SsaFunction, order: &[usize]) -> Result<bool, AllocError> {
+    const SCALE: u64 = 16
+    const weights = self.st.blockWeights.asSlice()
+    const ivs = self.st.valIv.asSlice()
+    const prefs = self.st.prefCallerReg.asSlice()
+    const roots = self.st.zextAliasSrc.asSlice()
+    var isNeeded = false
+    for (var n = 0usize; n < order.len; n++) {
+      const b = order[n]
+      const block = f.block(b)
+      const own = b < weights.len ? weights[b] : 1u64
+      const edges = block.edges.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        const to = edges[e].block
+        const other = to < weights.len ? weights[to] : 1u64
+        const args = edges[e].arguments.asSlice()
+        const params = f.block(to).parameters.asSlice()
+        for (var i = 0usize; i < args.len && i < params.len; i++) {
+          if (args[i] == ~0u64 || f.isConstant(args[i])) { continue }
+          var from = args[i]
+          if (@cast<usize>(from) < roots.len && roots[@cast<usize>(from)] < self.regs.len) { from = @cast<u64>(roots[@cast<usize>(from)]) }
+          const isJoined = try self.join(from, @cast<usize>(params[i]), (own < other ? own : other) * SCALE + 1)
+          if (isJoined && self.regs[@cast<usize>(from)] != self.regs[@cast<usize>(params[i])]) { isNeeded = true }
+        }
+      }
+      const ids = block.instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        const inst = f.instructionRef(ids[i])
+        if (inst.removed || inst.result == ~0u64) { continue }
+        const result = @cast<usize>(inst.result)
+        if (result >= self.regs.len || self.regs[result] >= 16) { continue }
+        if (result < prefs.len && prefs[result] < 16) { _ = try self.join(inst.result, NAMED + @cast<usize>(prefs[result]), own * SCALE) }
+        // What a result took the place of stays with it.
+        const operands = f.operandsOfInst(inst)
+        for (var o = 0usize; o < operands.len && o < 2; o++) {
+          const v = @cast<usize>(operands[o])
+          if (operands[o] == ~0u64 || v >= self.regs.len || self.regs[v] != self.regs[result] || ivs[v].end > ivs[result].start) { continue }
+          _ = try self.join(operands[o], result, own * SCALE)
+        }
+      }
+      const params = block.parameters.asSlice()
+      for (var i = 0usize; i < params.len; i++) {
+        const v = @cast<usize>(params[i])
+        if (v < prefs.len && prefs[v] < 16) { _ = try self.join(params[i], NAMED + @cast<usize>(prefs[v]), own * SCALE) }
+      }
+    }
+    const entry = weights.len != 0 ? weights[0] : 1u64
+    for (var i = 0usize; i < f.arguments.len(); i++) {
+      const v = @cast<usize>(f.arguments.asSlice()[i])
+      if (v < prefs.len && prefs[v] < 16) { _ = try self.join(f.arguments.asSlice()[i], NAMED + @cast<usize>(prefs[v]), entry * SCALE) }
+    }
+    return .Ok(isNeeded)
+  }
+
+  // Lists the copies of each value.
+  fn index(self: &mut Self, a: AllocRef) -> Result<bool, AllocError> {
+    const count = self.regs.len
+    const copies = self.copies.asSlice()
+    self.first = try Vec<usize>.zeroed(a, count + 2)
+    const first = self.first.asMutSlice()
+    for (var i = 0usize; i < copies.len; i++) {
+      first[copies[i].a + 2] += 1
+      if (copies[i].b < NAMED) { first[copies[i].b + 2] += 1 }
+    }
+    for (var v = 2usize; v < first.len; v++) { first[v] += first[v - 1] }
+    self.of = try Vec<usize>.zeroed(a, first[count + 1])
+    const of = self.of.asMutSlice()
+    for (var i = 0usize; i < copies.len; i++) {
+      of[first[copies[i].a + 1]] = i
+      first[copies[i].a + 1] += 1
+      if (copies[i].b < NAMED) {
+        of[first[copies[i].b + 1]] = i
+        first[copies[i].b + 1] += 1
+      }
+    }
+    return fillMaxUsize(&mut self.seen, count)
+  }
+
+  fn otherEnd(self: &Self, copy: Copied, value: usize) -> usize { return copy.a == value ? copy.b : copy.a }
+
+  // Puts `value` and what shares its register through copies in the group. False if those are too many.
+  fn gather(self: &mut Self, value: usize) -> Result<bool, AllocError> {
+    const LARGEST: usize = 24
+    self.group.truncate(0)
+    self.round++
+    try self.group.push(value)
+    self.seen.asMutSlice()[value] = self.round
+    for (var i = 0usize; i < self.group.len(); i++) {
+      const at = self.group.asSlice()[i]
+      const end = self.first.asSlice()[at + 1]
+      for (var k = self.first.asSlice()[at]; k < end; k++) {
+        const copy = self.copies.asSlice()[self.of.asSlice()[k]]
+        const next = self.otherEnd(copy, at)
+        if (next >= NAMED || self.seen.asSlice()[next] == self.round || !self.isGone(copy)) { continue }
+        if (self.group.len() == LARGEST) { return .Ok(false) }
+        self.seen.asMutSlice()[next] = self.round
+        try self.group.push(next)
+      }
+    }
+    return .Ok(true)
+  }
+
+  // Whether `reg` is free wherever `value` lives, and nothing there changes it.
+  fn mayHold(self: &Self, value: usize, reg: u8) -> bool {
+    const iv = self.st.valIv.asSlice()[value]
+    const whole: [1]Range = { Range { .start = iv.start, .end = iv.end } }
+    const exact = self.exact.of(value)
+    const live = exact.len != 0 ? exact : whole[..]
+    const taken = self.held.asSlice()[@cast<usize>(reg)].asSlice()
+    for (var k = 0usize; k < live.len; k++) { if (!rangesClear(taken, live[k])) { return false } }
+    if ((self.open & (1u64 << @cast<u64>(reg))) != 0) { return true }
+    if (clobbered(self.st.clobberGpPoints.asSlice(), live, self.safeEnds)) { return false }
+    if (reg == 2) { return !clobbered(self.st.clobberRdxPoints.asSlice(), live, self.safeEnds) }
+    if (reg == 1) { return !clobbered(self.st.clobberRcxPoints.asSlice(), live, self.safeEnds) }
+    return reg >= 6 && reg <= 9
+  }
+
+  // Moves the group to `reg` if it is free there and copies go away. Values of the group share a
+  // register, so no two of them stand in each other's way.
+  fn move(self: &mut Self, reg: u8) -> Result<bool, AllocError> {
+    const group = self.group.asSlice()
+    const old = self.regs[group[0]]
+    if (old == reg) { return .Ok(false) }
+    var gained = 0u64
+    var lost = 0u64
+    for (var i = 0usize; i < group.len; i++) {
+      const end = self.first.asSlice()[group[i] + 1]
+      for (var k = self.first.asSlice()[group[i]]; k < end; k++) {
+        const copy = self.copies.asSlice()[self.of.asSlice()[k]]
+        const other = self.otherEnd(copy, group[i])
+        if (other < NAMED && self.seen.asSlice()[other] == self.round) { continue }
+        const there = other >= NAMED ? @cast<u8>(other - NAMED) : self.regs[other]
+        if (there == reg) { gained += copy.weight } else if (there == old) { lost += copy.weight }
+      }
+    }
+    if (gained <= lost) { return .Ok(false) }
+    for (var i = 0usize; i < group.len; i++) { if (!self.mayHold(group[i], reg)) { return .Ok(false) } }
+    const ivs = self.st.valIv.asSlice()
+    for (var i = 0usize; i < group.len; i++) {
+      dropLive(&mut self.held.asMutSlice()[@cast<usize>(old)], self.exact, ivs, group[i])
+      _ = try holdLive(&mut self.held.asMutSlice()[@cast<usize>(reg)], self.exact, ivs, group[i])
+      self.regs[group[i]] = reg
+    }
+    return .Ok(true)
+  }
+
+  // Moves `value` to `reg`, with all that shares its register through copies if that works and alone otherwise.
+  fn bring(self: &mut Self, value: usize, reg: u8) -> Result<bool, AllocError> {
+    if (try self.gather(value)) { if (try self.move(reg)) { return .Ok(true) } }
+    if (self.group.len() == 1) { return .Ok(false) }
+    self.group.truncate(0)
+    self.round++
+    self.seen.asMutSlice()[value] = self.round
+    try self.group.push(value)
+    return self.move(reg)
+  }
+
+  fn settle(self: &mut Self, a: AllocRef, f: &SsaFunction, order: &[usize]) -> Result<bool, AllocError> {
+    const TURNS: usize = 4
+    if (!try self.collect(f, order)) { return .Ok(false) }
+    _ = try self.index(a)
+    var needed = Vec<Copied>.new(a)
+    for (var i = 0usize; i < self.copies.len(); i++) {
+      const copy = self.copies.asSlice()[i]
+      if (copy.b < NAMED && !self.isGone(copy)) { try needed.push(copy) }
+    }
+    slice.sortBy<Copied>(needed.asMutSlice(), byCost)
+    var moved = false
+    for (var turn = 0usize; turn < TURNS; turn++) {
+      var changed = false
+      for (var i = 0usize; i < needed.len(); i++) {
+        const copy = needed.asSlice()[i]
+        if (self.isGone(copy)) { continue }
+        const other = self.regs[copy.b]
+        const own = self.regs[copy.a]
+        if (try self.bring(copy.a, other)) { changed = true }
+        else if (try self.bring(copy.b, own)) { changed = true }
+      }
+      if (!changed) { break }
+      moved = true
+    }
+    return .Ok(moved)
+  }
+}
+
+fn joinValues(
+  a: AllocRef, f: &SsaFunction, order: &[usize], st: &PlanState, halves: &[u8], carries: &[u8], loads: &[u8], exact: &ExactRanges,
+  regs: &mut [u8], held: &mut Vec<Vec<Range>>, open: u64, safeEnds: &[usize],
+) -> Result<bool, AllocError> {
+  var joiner = Joiner {
+    .st = st, .halves = halves, .carries = carries, .loads = loads, .exact = exact, .regs = regs, .held = held, .open = open, .safeEnds = safeEnds,
+    .copies = Vec<Copied>.new(a), .first = Vec<usize>.new(a), .of = Vec<usize>.new(a), .seen = Vec<usize>.new(a), .round = 0, .group = Vec<usize>.new(a),
+  }
+  return joiner.settle(a, f, order)
+}
+
 // `r8` and `r9` are the first choice, as nothing else asks for them, but every instruction that
 // names one is a byte longer. Move their values to `rsi`, `rdi` or `rdx` where those are free.
 // Values joined by a copy or a two-operand instruction move together, so no copy appears.
@@ -1395,10 +1656,54 @@ fn followEdges(f: &SsaFunction, prefs: &mut [u8]) {
   }
 }
 
+// Whether `value` is the constant `number`.
+fn isNumber(f: &SsaFunction, value: u64, number: u64) -> bool {
+  if (!f.isConstant(value)) { return false }
+  const constant = f.constantOf(value)
+  return constant.form == ConstantForm.Bits && constant.low == number
+}
+
+// Has the second byte of a value want a register without a prefix: an instruction that names such a byte can't
+// write to one of the upper eight (LLVM: `MOVZX32rr8_NOREX` in `X86InstrCompiler.td`).
+fn wantPlain(f: &SsaFunction, order: &[usize], ops: &[u32], uses: &[usize], prefs: &mut [u8]) {
+  const RDI: u8 = 7
+  for (var i = 0usize; i < order.len; i++) {
+    if ((ops[order[i]] & HAS_TWO_ADDRESS) == 0) { continue }
+    const ids = f.block(order[i]).instructions.asSlice()
+    for (var k = 1usize; k < ids.len; k++) {
+      const inst = f.instructionRef(ids[k])
+      const isAnd = match inst.operation { Operation.Binary { operation } => operation == Binary.And, _ => false }
+      if (!isAnd || inst.removed || inst.kind.isVector() || inst.kind.bits < 32 || inst.kind.bits > 64) { continue }
+      const operands = f.operandsOfInst(inst)
+      const shifted = @cast<usize>(operands[0])
+      if (!isNumber(f, operands[1], 255) || shifted >= uses.len || uses[shifted] != 1) { continue }
+      const id = f.producerOf(operands[0])
+      // Only what comes right before it is taken together with it.
+      if (id == ~0usize || id != ids[k - 1]) { continue }
+      const isShift = match f.instructionRef(id).operation { Operation.Binary { operation } => operation == Binary.LShr, _ => false }
+      if (!isShift || !isNumber(f, f.operandsOf(id)[1], 8)) { continue }
+      const result = @cast<usize>(inst.result)
+      if (prefs[result] == 255) { prefs[result] = RDI }
+      if (prefs[shifted] == 255) { prefs[shifted] = prefs[result] }
+    }
+  }
+}
+
 // What takes the place of `value` where it ends, or `USIZE_MAX`.
 fn followerOf(pairs: &[usize], value: usize) -> usize {
   for (var i = 0usize; i < pairs.len; i += 2) { if (pairs[i] == value) { return pairs[i + 1] } }
   return USIZE_MAX
+}
+
+// Whether what lives for `live` and has `weight` is there all through a loop, while no loop reads it. What the
+// loop works with needs the register more (LLVM: `RAGreedy::tryRegionSplit` takes it away from such a value there).
+// What a loop around that one reads would be copied each turn.
+fn passesLoop(loops: &[BackEdge], live: Interval, weight: u64) -> bool {
+  const ONE_TURN: u64 = 16
+  for (var i = 0usize; weight < ONE_TURN && i < loops.len && loops[i].headerPoint < live.end; i++) {
+    if (loops[i].headerPoint > live.start && loops[i].latchPoint < live.end) { return true }
+  }
+  return false
 }
 
 // Chooses one register for each large web of values joined by edge copies.
@@ -2951,6 +3256,7 @@ pub fn chooseCandidates(
     try followArguments(function, plan.valueUses.asSlice(), st.valIv.asSlice(), st.nativeInCaller.asSlice(), st.prefCallerReg.asMutSlice(), &mut st.followers)
   }
   if (level.isOptimized() && st.hasCall) { followEdges(function, st.prefCallerReg.asMutSlice()) }
+  if (level.isSpeed()) { wantPlain(function, plan.blockOrder.asSlice(), plan.blockOps.asSlice(), plan.valueUses.asSlice(), st.prefCallerReg.asMutSlice()) }
   const nativeInSlice = st.nativeInCaller.asSlice()
   var exact = ExactRanges.new(a)
   if (level.isOptimized()) {
@@ -3445,12 +3751,13 @@ pub fn chooseCandidates(
     if (webOrder.len() > 0usize) {
       const chosen = webRegs.asSlice()
       const sorted = regCands.asSlice()
-      // Webs come first, except where they only live in blocks that rarely run.
+      // Webs come first, except where they only live in blocks that rarely run or only wait for a loop to end.
       var kept = 0usize
       for (var i = 0usize; i < webOrder.len(); i++) {
         const w = webOrder.asSlice()[i]
         if (valsPool[w].definition == Definition.Parameter && st.isRare(valsPool[w].owner)) { continue }
         if (valsPool[w].definition == Definition.InstResult && st.isRare(instsPool[valsPool[w].owner].block)) { continue }
+        if (level.isSpeed() && passesLoop(loopsHeader, valIvSlice[w], valWeightSlice[w])) { continue }
         webOrder.asMutSlice()[kept] = w
         kept++
       }
@@ -4770,6 +5077,39 @@ pub fn assignRegs(
     coalesceLatchSwaps(valsPool, blocksPool, orderSlice, st, shrinkLeafCand, valRegsMut)
   }
 
+  if (level.isSpeed() && hasPhiPeer && !hasInlineAsm && !hasReturnsTwice && shrinkLeafCand == USIZE_MAX) {
+    var held = Vec<Vec<Range>>.new(a)
+    for (var r = 0usize; r < 16; r++) { try held.push(Vec<Range>.new(a)) }
+    const lists = held.asMutSlice()
+    lists[1] = callerRanges5
+    lists[2] = callerRanges4
+    lists[3] = ranges0
+    lists[5] = ranges5
+    lists[6] = callerRanges2
+    lists[7] = callerRanges3
+    lists[8] = callerRanges0
+    lists[9] = callerRanges1
+    lists[12] = ranges1
+    lists[13] = ranges2
+    lists[14] = ranges3
+    lists[15] = ranges4
+    _ = try joinValues(a, function, orderSlice, st, mulPairRoleSlice, fusedCarryRoleSlice, vec8PairRoleSlice, exactLive, valRegsMut,
+      &mut held, calleeMask & ~reservedCalleeMask, safeCallEndSlice)
+    const after = held.asMutSlice()
+    callerRanges5 = ops_of_memory.replace(&mut after[1], Vec<Range>.new(a))
+    callerRanges4 = ops_of_memory.replace(&mut after[2], Vec<Range>.new(a))
+    ranges0 = ops_of_memory.replace(&mut after[3], Vec<Range>.new(a))
+    ranges5 = ops_of_memory.replace(&mut after[5], Vec<Range>.new(a))
+    callerRanges2 = ops_of_memory.replace(&mut after[6], Vec<Range>.new(a))
+    callerRanges3 = ops_of_memory.replace(&mut after[7], Vec<Range>.new(a))
+    callerRanges0 = ops_of_memory.replace(&mut after[8], Vec<Range>.new(a))
+    callerRanges1 = ops_of_memory.replace(&mut after[9], Vec<Range>.new(a))
+    ranges1 = ops_of_memory.replace(&mut after[12], Vec<Range>.new(a))
+    ranges2 = ops_of_memory.replace(&mut after[13], Vec<Range>.new(a))
+    ranges3 = ops_of_memory.replace(&mut after[14], Vec<Range>.new(a))
+    ranges4 = ops_of_memory.replace(&mut after[15], Vec<Range>.new(a))
+  }
+
   // Inline assembly and the shrink-wrapped leaf name registers of their own.
   if (level.isSpeed() && !hasInlineAsm && !hasReturnsTwice && shrinkLeafCand == USIZE_MAX) {
     _ = try shortenRegisterNames(a, function, st, candMut, valRegsMut, &mut callerRanges0, &mut callerRanges1,
@@ -4802,6 +5142,64 @@ pub fn assignRegs(
   return .Ok(true)
 }
 
+test "x86_frame a value moves to the register of the one that an edge joins it with where that is free" {
+  const a = testAlloc()
+  // `busy` is a register that something else holds while `q` lives, or none.
+  const busy: [3]usize = { 0, 6, 8 }
+  for (var round = 0usize; round < 3; round++) {
+    var f = expectOk(SsaFunction.make(a, "joined", 64))
+    const kind = Kind.integer(64)
+    const x = expectOk(f.argument(kind))
+    const first = expectOk(f.newBlock())
+    const second = expectOk(f.newBlock())
+    const last = expectOk(f.newBlock())
+    const p = expectOk(f.addParameter(second, kind))
+    const q = expectOk(f.addParameter(last, kind))
+    f.startBlock(first)
+    const given: [1]u64 = { x }
+    _ = expectOk(f.jumpWith(second, given[..]))
+    f.startBlock(second)
+    const passed: [1]u64 = { p }
+    _ = expectOk(f.jumpWith(last, passed[..]))
+    f.startBlock(last)
+    _ = expectOk(f.ret(q))
+    var st = PlanState.new(a, &f, OptLevel.O2, 0)
+    const count = f.valueCount()
+    st.valIv.clear()
+    expectOk(st.valIv.pushRepeated(Interval { .start = 1, .end = 0 }, count))
+    const ivs = st.valIv.asMutSlice()
+    ivs[@cast<usize>(x)] = Interval { .start = 0, .end = 1 }
+    ivs[@cast<usize>(p)] = Interval { .start = 2, .end = 3 }
+    ivs[@cast<usize>(q)] = Interval { .start = 4, .end = 5 }
+    var regs = Vec<u8>.new(a)
+    expectOk(regs.pushRepeated(255, count))
+    const names = regs.asMutSlice()
+    names[@cast<usize>(x)] = 7
+    names[@cast<usize>(p)] = 6
+    names[@cast<usize>(q)] = 8
+    var held = Vec<Vec<Range>>.new(a)
+    for (var r = 0usize; r < 16; r++) { expectOk(held.push(Vec<Range>.new(a))) }
+    expectOk(held.asMutSlice()[7].push(Range { .start = 0, .end = 1 }))
+    expectOk(held.asMutSlice()[6].push(Range { .start = 2, .end = 3 }))
+    expectOk(held.asMutSlice()[8].push(Range { .start = 4, .end = 5 }))
+    if (busy[round] == 6) { _ = expectOk(insertRange(&mut held.asMutSlice()[6], Range { .start = 5, .end = 9 })) }
+    if (busy[round] == 8) {
+      // Neither can go to the other, though `x` can still go to `p`.
+      _ = expectOk(insertRange(&mut held.asMutSlice()[6], Range { .start = 5, .end = 9 }))
+      _ = expectOk(insertRange(&mut held.asMutSlice()[8], Range { .start = 1, .end = 2 }))
+      _ = expectOk(insertRange(&mut held.asMutSlice()[7], Range { .start = 3, .end = 4 }))
+    }
+    const exact = ExactRanges.new(a)
+    const order: [3]usize = { first, second, last }
+    const nothing: &[u8] = {}
+    const ends: &[usize] = {}
+    _ = expectOk(joinValues(a, &f, order[..], &st, nothing, nothing, nothing, &exact, regs.asMutSlice(), &mut held, 0, ends))
+    const after = regs.asSlice()
+    expectTrue((after[@cast<usize>(p)] == after[@cast<usize>(q)]) == (round != 2))
+    expectTrue(after[@cast<usize>(x)] == after[@cast<usize>(p)])
+  }
+}
+
 test "x86_frame a value moved to another register leaves its gaps free and nothing else" {
   const a = testAlloc()
   // Value 0 is live at 13..34 and 45..52. Value 1 fills part of the gap.
@@ -4827,4 +5225,12 @@ test "x86_frame a value moved to another register leaves its gaps free and nothi
   dropLive(&mut held, &exact, ivs[..], 0)
   expectEqual(held.len(), 1usize)
   expectTrue(groupFits(&held, late[..], ivs[..], &exact))
+}
+
+test "a value that only waits for a loop to end doesn't come before what the loop uses" {
+  const loops: [2]BackEdge = { BackEdge { .headerPoint = 10, .latchPoint = 40 }, BackEdge { .headerPoint = 20, .latchPoint = 30 } }
+  const across = Interval { .start = 5, .end = 55 }
+  expectTrue(passesLoop(loops[..], across, 2))
+  expectTrue(!passesLoop(loops[..], across, 32))
+  expectTrue(!passesLoop(loops[..], Interval { .start = 5, .end = 25 }, 2))
 }
