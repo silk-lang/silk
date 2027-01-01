@@ -216,6 +216,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - the bytes that a `memcpy` leaves where its two ranges overlap. `memmove` allows that
 - what is read through a `*volatile`, `&volatile` or `[]volatile`, which can be another value each time, also for a whole struct or array
 - functions with a `restrict` parameter, and calls that can return twice, such as `setjmp`
+- on targets with addresses of 32 bits, such as wasm32: parameters and results with a reference, a pointer or a slice in them, interface values, and code that takes the address of a function. Contracts about numbers are checked as elsewhere
 - products and quotients of integers wider than 128 bits, and calculations with SIMD vectors. A function that only passes vectors on is modeled, such as one that returns a record of two `f32`, or 128 bits on Windows
 - what a mutable global holds, which can be any value on entry
 - a write through one object at an address that was computed from the address of another

@@ -1899,6 +1899,28 @@ interface value or a call through one, made `verify` refuse the whole module:
 converted expression. Lowering drops such code, but the checks of conversions
 and method calls still looked for it. They now leave out what lowering dropped.
 
+### Addresses of 32 bits
+
+On wasm32 a contract about a struct with a slice could be proved although it
+was wrong:
+
+```silk
+struct Part<'a> { s: &'a [u8], flag: u32, more: u32 }
+fn low(p: Part) -> bool ensures { result } { return p.flag < 0x80000000 }
+```
+
+The description of a parameter was read as if addresses and lengths had 64
+bits. "A length is at most half of the address space" then limited `flag`, the
+field after the slice. The same width made `verify` crash at contracts of
+interface methods.
+
+On such a target a contract is now `unknown` when a parameter or a result has
+an address in it, when it makes an interface value, or when the code takes the
+address of a function. Random programs of `tools/verify/fuzz_programs.py`,
+built for wasm32 and wasm64 and run with Node.js, then agreed with every
+answer: 15,858 contracts on wasm32 and 12,403 on wasm64. Other targets are not
+affected.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside

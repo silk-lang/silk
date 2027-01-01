@@ -78,7 +78,7 @@ See the [arithmetic notes](verification-arithmetic.md) for bounded products, rem
 | --- | --- | --- | --- |
 | `vec-element-with-vec-as-mut-argument` | `f(&mut rows[i])` where a row holds a `Vec` | State that the buffer that a live `Vec` owns lies outside of the object that holds the `Vec`. | weeks |
 | `clause-ignores-callee-contract` | A clause calls a function with a loop. Silk now explains the unrolling limit. | Find a way to use the invariant while proving that evaluating the clause terminates and has no side effects. | hours |
-| `wasm32-addresses` | Nearly everything on wasm32 | Give the memory model the pointer width. | weeks |
+| `wasm32-addresses` | Nearly everything with an address in it on wasm32. It is `unknown` on purpose, as the model gives addresses 64 bits. | Give the memory model the pointer width, then drop `isNarrow` in `exec.silk`. | weeks |
 
 Smaller ones, or with an easy way out:
 
