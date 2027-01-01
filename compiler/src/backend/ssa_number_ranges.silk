@@ -1,0 +1,783 @@
+//! Finds from where to where whole numbers with a sign go, for divisions.
+//!
+//! # When to use
+//! Run [`useIn`] before value numbering gives a division by a power of two its form, and ask [`Ranges.at`] for what a
+//! division by another constant takes.
+//!
+//! # Details
+//! In `for (var i: i64 = 0; i < n; i++) { f(i * 7 % 40000) }` nothing is ever negative, so the remainder needs no
+//! care for a sign, and what comes after it fits in 32 bits. LLVM's `CorrelatedValuePropagation` finds that with the
+//! ranges of `LazyValueInfo`.
+//!
+//! Only what the divisions ask for is looked at: what each operand is made of, with the tests that hold where it is
+//! read. What loops carry starts with nothing and grows along the edges. What grows again and again gets the
+//! whole range on that side, and two more turns then lower what a test limits.
+//!
+//! [`ssa_bounds`](backend.ssa_bounds) asks for the largest number without a sign and for all operations; it
+//! comes late, when divisions are products already.
+import backend.ssa_function { Binary, BlockExit, Cast, Definition, Extreme, Kind, Operation, Predicate, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.num { checkedAddI64, checkedMulI64, checkedSubI64 }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// Blocks back that are asked for tests.
+const STEPS: usize = 12
+// More numbers than this are not looked at.
+const MOST: usize = 2000
+// A range grows this often before its side gets all there is.
+const GROWS: u8 = 3
+// Turns before every range that grows gets all there is.
+const MOST_TURNS: usize = 12
+
+const LEAST: i64 = -9223372036854775807i64 - 1
+const GREATEST: i64 = 9223372036854775807i64
+
+/// The numbers from `low` to `high`; none where `low` is larger.
+pub struct Range {
+  pub low: i64,
+  pub high: i64,
+}
+
+impl Range {
+  fn isNone(self: &Self) -> bool { return self.low > self.high }
+
+  /// Whether none of them is negative.
+  pub fn isPlain(self: &Self) -> bool { return self.low >= 0 && self.low <= self.high }
+
+  /// How many bits the largest one has without its sign.
+  pub fn bits(self: &Self) -> usize {
+    // `~x` is `-1 - x`, so it is no larger than `-x`, and a power of two needs its own bit.
+    var most = self.high < 0 ? 0u64 : @cast<u64>(self.high)
+    if (self.low < 0) { most |= 0u64 - @cast<u64>(self.low) }
+    return 64 - @cast<usize>(@clz(most))
+  }
+}
+
+fn isNumber(kind: Kind) -> bool { return kind.isInteger() && !kind.isVector() && kind.bits <= 64 && kind.bits != 0 }
+
+// All that a number of `bits` bits can be.
+fn allOf(bits: usize) -> Range {
+  if (bits >= 64) { return Range { .low = LEAST, .high = GREATEST } }
+  const half = 1i64 << @cast<u32>(bits - 1)
+  return Range { .low = 0 - half, .high = half - 1 }
+}
+
+fn lower(a: i64, b: i64) -> i64 { return a < b ? a : b }
+
+fn higher(a: i64, b: i64) -> i64 { return a > b ? a : b }
+
+// What is in `a`, in `b` or between them.
+fn joined(a: Range, b: Range) -> Range {
+  if (a.isNone()) { return b }
+  if (b.isNone()) { return a }
+  return Range { .low = lower(a.low, b.low), .high = higher(a.high, b.high) }
+}
+
+fn common(a: Range, b: Range) -> Range { return Range { .low = higher(a.low, b.low), .high = lower(a.high, b.high) } }
+
+// `found` if a number of `bits` bits can be all of that.
+fn fitting(low: Option<i64>, high: Option<i64>, bits: usize) -> Range {
+  const all = allOf(bits)
+  var found = all
+  if let .Some(x) = low { found.low = x } else { return all }
+  if let .Some(x) = high { found.high = x } else { return all }
+  return found.low >= all.low && found.high <= all.high ? found : all
+}
+
+// The constant `value` with its sign.
+fn constantOf(f: &SsaFunction, value: u64) -> i64 {
+  const bits = f.kindOf(value).bits
+  const low = masked(f.constantOf(value).low, bits)
+  if (bits >= 64) { return @cast<i64>(low) }
+  const by = @cast<u32>(64 - bits)
+  return @cast<i64>(low << by) >> by
+}
+
+// What holds of a number where it is read: `predicate` with `other`.
+struct Limit {
+  predicate: Predicate,
+  other: u64,
+}
+
+// A number that is read, and its limits up to `end`; they start where those of the read before it end.
+struct Read {
+  value: u64,
+  start: usize,
+  end: usize,
+}
+
+// A number that is asked for, and what it is made of.
+struct Node {
+  value: u64,
+  // The instruction that gives it; `NOWHERE` for what a block takes.
+  id: usize,
+  start: usize,
+  end: usize,
+}
+
+/// From where to where numbers go.
+pub owned struct Ranges {
+  ranges: Vec<Range>,
+  isAsked: Vec<bool>,
+  nodes: Vec<Node>,
+  reads: Vec<Read>,
+  limits: Vec<Limit>,
+  grown: Vec<u8>,
+}
+
+fn otherWay(p: Predicate) -> Predicate {
+  return match p {
+    Predicate.Eq => Predicate.Ne, Predicate.Ne => Predicate.Eq,
+    Predicate.Ugt => Predicate.Ule, Predicate.Ule => Predicate.Ugt, Predicate.Uge => Predicate.Ult, Predicate.Ult => Predicate.Uge,
+    Predicate.Sgt => Predicate.Sle, Predicate.Sle => Predicate.Sgt, Predicate.Sge => Predicate.Slt, Predicate.Slt => Predicate.Sge,
+    _ => p,
+  }
+}
+
+fn turnedRound(p: Predicate) -> Predicate {
+  return match p {
+    Predicate.Ugt => Predicate.Ult, Predicate.Ult => Predicate.Ugt, Predicate.Uge => Predicate.Ule, Predicate.Ule => Predicate.Uge,
+    Predicate.Sgt => Predicate.Slt, Predicate.Slt => Predicate.Sgt, Predicate.Sge => Predicate.Sle, Predicate.Sle => Predicate.Sge,
+    _ => p,
+  }
+}
+
+// The numbers of `of` for which `predicate` can hold with one of `with`.
+fn limited(of: Range, predicate: Predicate, with: Range) -> Range {
+  // Nothing gets there yet if the other one has no number.
+  if (of.isNone() || with.isNone()) { return Range { .low = GREATEST, .high = LEAST } }
+  var found = of
+  if (predicate == Predicate.Eq) { return common(of, with) }
+  if (predicate == Predicate.Ne) {
+    if (with.low != with.high) { return of }
+    if (of.low == of.high) { return of.low == with.low ? Range { .low = GREATEST, .high = LEAST } : of }
+    if (of.low == with.low) { found.low = of.low + 1 } else if (of.high == with.low) { found.high = of.high - 1 }
+    return found
+  }
+  const isBelow = predicate == Predicate.Slt || predicate == Predicate.Ult
+  const isAbove = predicate == Predicate.Sgt || predicate == Predicate.Ugt
+  if (isBelow || predicate == Predicate.Sle || predicate == Predicate.Ule) {
+    const isPlain = predicate == Predicate.Ult || predicate == Predicate.Ule
+    // Without signs negative numbers are the largest ones.
+    if (isPlain && with.low < 0) { return of }
+    if (isPlain) { found.low = higher(found.low, 0) }
+    if (isBelow && with.high == LEAST) { return of }
+    found.high = lower(found.high, isBelow ? with.high - 1 : with.high)
+    return found
+  }
+  if (isAbove || predicate == Predicate.Sge || predicate == Predicate.Uge) {
+    const isPlain = predicate == Predicate.Ugt || predicate == Predicate.Uge
+    if (isPlain && (with.low < 0 || of.low < 0)) { return of }
+    if (isAbove && with.low == GREATEST) { return of }
+    found.low = higher(found.low, isAbove ? with.low + 1 : with.low)
+  }
+  return found
+}
+
+// Whether `value` is a part of `of`, if that is not negative: `of / c`, `of >> n` or some of its bits.
+fn partOf(f: &SsaFunction, value: u64, of: u64) -> bool {
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return false }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const ops = f.operandsOf(id)
+    if (operation == Binary.And) { return ops[0] == of || ops[1] == of }
+    if (ops[0] != of) { return false }
+    if (operation == Binary.LShr || operation == Binary.UDiv) { return true }
+    if (operation == Binary.AShr || operation == Binary.SDiv) { return f.isBits(ops[1]) && constantOf(f, ops[1]) > 0 }
+  }
+  return false
+}
+
+// The `c` of `left - left / c * c`, or 0.
+fn restBy(f: &SsaFunction, left: u64, right: u64) -> i64 {
+  const product = f.producerOf(right)
+  if (product == NOWHERE) { return 0 }
+  if let Operation.Binary { operation } = f.instructionRef(product).operation { if (operation != Binary.Mul) { return 0 } } else { return 0 }
+  const both = f.operandsOf(product)
+  const quotient = f.producerOf(both[0])
+  if (quotient == NOWHERE || !f.isBits(both[1])) { return 0 }
+  if let Operation.Binary { operation } = f.instructionRef(quotient).operation { if (operation != Binary.SDiv) { return 0 } } else { return 0 }
+  const ops = f.operandsOf(quotient)
+  if (ops[0] != left || !f.isBits(ops[1])) { return 0 }
+  const by = constantOf(f, ops[1])
+  return by > 0 && by == constantOf(f, both[1]) ? by : 0
+}
+
+// What is left of `x` after a division by `by`.
+fn restOf(x: Range, by: i64) -> Range {
+  const most = by - 1
+  return Range { .low = x.low >= 0 ? 0 : higher(x.low, 0 - most), .high = x.high <= 0 ? 0 : lower(x.high, most) }
+}
+
+// All the bits of numbers up to `most`.
+fn filled(most: i64) -> i64 {
+  if (most <= 0) { return 0 }
+  return @cast<i64>(~0u64 >> @cast<u32>(@clz(@cast<u64>(most))))
+}
+
+fn productOf(x: Range, y: Range, bits: usize) -> Range {
+  const all = allOf(bits)
+  var found = Range { .low = GREATEST, .high = LEAST }
+  for (var i = 0usize; i < 4; i++) {
+    if let .Some(p) = checkedMulI64((i & 1) == 0 ? x.low : x.high, (i & 2) == 0 ? y.low : y.high) {
+      found.low = lower(found.low, p)
+      found.high = higher(found.high, p)
+    } else { return all }
+  }
+  return found.low >= all.low && found.high <= all.high ? found : all
+}
+
+// What the instruction `id` gives for operands from `x` and from `y`.
+fn sumOf(f: &SsaFunction, id: usize, operation: Binary, x: Range, y: Range) -> Range {
+  const bits = f.instructionRef(id).kind.bits
+  const all = allOf(bits)
+  const ops = f.operandsOf(id)
+  const isFixed = y.low == y.high
+  const arePlain = x.low >= 0 && y.low >= 0
+  if (operation == Binary.Add) { return fitting(checkedAddI64(x.low, y.low), checkedAddI64(x.high, y.high), bits) }
+  if (operation == Binary.Sub) {
+    const by = restBy(f, ops[0], ops[1])
+    if (by != 0) { return restOf(x, by) }
+    if (x.low >= 0 && partOf(f, ops[1], ops[0])) { return Range { .low = 0, .high = x.high } }
+    return fitting(checkedSubI64(x.low, y.high), checkedSubI64(x.high, y.low), bits)
+  }
+  if (operation == Binary.Mul) { return productOf(x, y, bits) }
+  if (operation == Binary.And) {
+    if (arePlain) { return Range { .low = 0, .high = lower(x.high, y.high) } }
+    if (x.low >= 0) { return Range { .low = 0, .high = x.high } }
+    if (y.low >= 0) { return Range { .low = 0, .high = y.high } }
+    return all
+  }
+  if (operation == Binary.Or || operation == Binary.Xor) {
+    return arePlain ? Range { .low = 0, .high = higher(filled(x.high), filled(y.high)) } : all
+  }
+  const isCount = isFixed && y.low >= 0 && y.low < @cast<i64>(bits)
+  const by = isCount ? @cast<u32>(y.low) : 0u32
+  if (operation == Binary.Shl) { return isCount && by < 62 ? productOf(x, Range { .low = 1i64 << by, .high = 1i64 << by }, bits) : all }
+  if (operation == Binary.AShr) {
+    if (isCount) { return Range { .low = x.low >> by, .high = x.high >> by } }
+    return Range { .low = lower(x.low, 0), .high = higher(x.high, 0) }
+  }
+  if (operation == Binary.LShr) {
+    if (x.low >= 0) { return isCount ? Range { .low = x.low >> by, .high = x.high >> by } : Range { .low = 0, .high = x.high } }
+    if (!isCount || by == 0) { return all }
+    return Range { .low = 0, .high = @cast<i64>((~0u64 >> @cast<u32>(64 - bits)) >> by) }
+  }
+  if (operation == Binary.UDiv) {
+    if (x.low >= 0) { return isFixed && y.low > 0 ? Range { .low = x.low / y.low, .high = x.high / y.low } : Range { .low = 0, .high = x.high } }
+    if (!isFixed || y.low < 2) { return all }
+    return Range { .low = 0, .high = @cast<i64>((~0u64 >> @cast<u32>(64 - bits)) / @cast<u64>(y.low)) }
+  }
+  if (operation == Binary.URem) {
+    if (y.low > 0) { return Range { .low = 0, .high = x.low >= 0 ? lower(x.high, y.high - 1) : y.high - 1 } }
+    return x.low >= 0 ? Range { .low = 0, .high = x.high } : all
+  }
+  if (operation == Binary.SDiv) {
+    if (isFixed && y.low > 0) { return Range { .low = x.low / y.low, .high = x.high / y.low } }
+    return arePlain ? Range { .low = 0, .high = x.high } : all
+  }
+  if (operation == Binary.SRem) {
+    if (y.low > 0) { return restOf(x, y.high) }
+    // It has the sign of what is divided, and is no further from zero.
+    return Range { .low = lower(x.low, 0), .high = higher(x.high, 0) }
+  }
+  return all
+}
+
+// Whether what gives `id` says more of it than its kind.
+fn isMade(f: &SsaFunction, id: usize) -> bool {
+  return match f.instructionRef(id).operation {
+    Operation.Cast { operation } => (operation == Cast.ZExt || operation == Cast.SExt || operation == Cast.Trunc) && isNumber(f.kindOf(f.operandsOf(id)[0])),
+    Operation.Binary { operation } => operation != Binary.UMulHi && operation != Binary.SMulHi,
+    Operation.Select => true,
+    Operation.Extreme { .. } => true,
+    _ => false,
+  }
+}
+
+// The block that gives `value`, or `NOWHERE` for an argument.
+fn homeOf(f: &SsaFunction, value: u64) -> usize {
+  const info = f.value(value)
+  if (info.definition == Definition.Parameter) { return info.owner }
+  const id = f.producerOf(value)
+  return id == NOWHERE ? NOWHERE : f.instructionRef(id).block
+}
+
+// Adds what the flag `test` being `isTrue` says of `value`.
+fn addTest(f: &SsaFunction, test: u64, isTrue: bool, value: u64, limits: &mut Vec<Limit>, depth: usize) -> Result<bool, AllocError> {
+  const id = f.producerOf(test)
+  if (id == NOWHERE) { return .Ok(false) }
+  const ops = f.operandsOf(id)
+  if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+    if (ops[0] == ops[1] || (ops[0] != value && ops[1] != value)) { return .Ok(false) }
+    const held = isTrue ? predicate : otherWay(predicate)
+    const isFirst = ops[0] == value
+    try limits.push(Limit { .predicate = isFirst ? held : turnedRound(held), .other = isFirst ? ops[1] : ops[0] })
+    return .Ok(true)
+  }
+  // Both sides hold if both are asked for together, and neither does if none of them may.
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    if (depth == 0 || !f.kindOf(test).equals(Kind.flag()) || operation != (isTrue ? Binary.And : Binary.Or)) { return .Ok(false) }
+    _ = try addTest(f, ops[0], isTrue, value, limits, depth - 1)
+    _ = try addTest(f, ops[1], isTrue, value, limits, depth - 1)
+  }
+  return .Ok(true)
+}
+
+// Adds what leaving block `b` for `to` says of `value`.
+fn addWay(f: &SsaFunction, b: usize, to: usize, value: u64, limits: &mut Vec<Limit>) -> Result<bool, AllocError> {
+  const block = f.block(b)
+  if (block.exit != BlockExit.Branch) { return .Ok(false) }
+  const edges = block.edges.asSlice()
+  if (edges[0].block == edges[1].block) { return .Ok(false) }
+  return addTest(f, block.value, edges[0].block == to, value, limits, 2)
+}
+
+// Adds what the ways to `block` say of `value`.
+fn addWays(f: &SsaFunction, graph: &SsaGraph, block: usize, value: u64, limits: &mut Vec<Limit>) -> Result<bool, AllocError> {
+  const home = homeOf(f, value)
+  var at = block
+  for (var i = 0usize; i < STEPS && at != home; i++) {
+    const before = graph.predecessorsOf(at)
+    if (before.len == 1) {
+      _ = try addWay(f, before[0], at, value, limits)
+      at = before[0]
+      continue
+    }
+    const above = graph.dominatorOf(at)
+    if (above == at || above == NOWHERE) { break }
+    at = above
+  }
+  return .Ok(true)
+}
+
+impl Ranges {
+  // What `value` is anywhere.
+  fn of(self: &Self, f: &SsaFunction, value: u64) -> Range {
+    const all = allOf(f.kindOf(value).bits)
+    if (f.isBits(value)) {
+      const x = constantOf(f, value)
+      return Range { .low = x, .high = x }
+    }
+    const at = @cast<usize>(value)
+    return at < self.ranges.len() && self.isAsked.asSlice()[at] ? self.ranges.asSlice()[at] : all
+  }
+
+  // What a read gives.
+  fn taken(self: &Self, f: &SsaFunction, read: Read) -> Range {
+    var found = self.of(f, read.value)
+    for (var i = read.start; i < read.end; i++) {
+      const limit = self.limits.asSlice()[i]
+      found = limited(found, limit.predicate, self.of(f, limit.other))
+    }
+    return found
+  }
+
+  // Notes a read of `value`, whose limits start at `start`, and asks for all it needs.
+  fn note(self: &mut Self, f: &SsaFunction, value: u64, start: usize, open: &mut Vec<u64>) -> Result<bool, AllocError> {
+    try open.push(value)
+    const end = self.limits.len()
+    for (var i = start; i < end; i++) { try open.push(self.limits.asSlice()[i].other) }
+    try self.reads.push(Read { .value = value, .start = start, .end = end })
+    return .Ok(true)
+  }
+
+  // Asks for what the values in `open` are made of, and that for what it is made of.
+  fn ask(self: &mut Self, f: &SsaFunction, graph: &SsaGraph, open: &mut Vec<u64>) -> Result<bool, AllocError> {
+    while (!open.isEmpty()) {
+      const value = open.asSlice()[open.len() - 1]
+      const left = open.len() - 1
+      open.truncate(left)
+      if (value == none() || f.isConstant(value) || !isNumber(f.kindOf(value))) { continue }
+      if (self.isAsked.asSlice()[@cast<usize>(value)] || self.nodes.len() >= MOST) { continue }
+      const id = f.producerOf(value)
+      const start = self.reads.len()
+      if (id != NOWHERE) {
+        if (!isMade(f, id)) { continue }
+        const block = f.instructionRef(id).block
+        const count = f.operandsOf(id).len
+        const isChoice = Type.isVariant(&f.instructionRef(id).operation, .Select)
+        for (var k = isChoice ? 1usize : 0usize; k < count; k++) {
+          const operand = f.operandsOf(id)[k]
+          const first = self.limits.len()
+          if (!f.isConstant(operand)) {
+            _ = try addWays(f, graph, block, operand, &mut self.limits)
+            if (isChoice) { _ = try addTest(f, f.operandsOf(id)[0], k == 1, operand, &mut self.limits, 2) }
+          }
+          _ = try self.note(f, operand, first, open)
+        }
+      } else {
+        const info = f.value(value)
+        if (info.definition != Definition.Parameter || info.owner == graph.reversePostorder()[0]) { continue }
+        const before = graph.predecessorsOf(info.owner)
+        var last = NOWHERE
+        for (var p = 0usize; p < before.len; p++) {
+          // A block that comes here twice is listed twice.
+          if (before[p] == last) { continue }
+          last = before[p]
+          const edges = f.block(last).edges.asSlice()
+          for (var e = 0usize; e < edges.len; e++) {
+            if (edges[e].block != info.owner) { continue }
+            const given = edges[e].arguments.asSlice()[info.index]
+            if (given == value) { continue }
+            const first = self.limits.len()
+            if (!f.isConstant(given)) {
+              _ = try addWay(f, last, info.owner, given, &mut self.limits)
+              _ = try addWays(f, graph, last, given, &mut self.limits)
+            }
+            _ = try self.note(f, given, first, open)
+          }
+        }
+      }
+      self.isAsked.asMutSlice()[@cast<usize>(value)] = true
+      try self.nodes.push(Node { .value = value, .id = id, .start = start, .end = self.reads.len() })
+    }
+    return .Ok(true)
+  }
+
+  // What `node` is, going by what it reads.
+  fn made(self: &Self, f: &SsaFunction, node: Node) -> Range {
+    var found = Range { .low = GREATEST, .high = LEAST }
+    const reads = self.reads.asSlice()
+    const bits = f.kindOf(node.value).bits
+    if (node.id == NOWHERE) {
+      for (var i = node.start; i < node.end; i++) { found = joined(found, self.taken(f, reads[i])) }
+      return found
+    }
+    const x = self.taken(f, reads[node.start])
+    const all = allOf(bits)
+    if let Operation.Cast { operation } = f.instructionRef(node.id).operation {
+      if (x.isNone() || operation == Cast.SExt || (operation == Cast.ZExt && x.low >= 0)) { return x }
+      if (operation == Cast.ZExt) { return Range { .low = 0, .high = @cast<i64>(~0u64 >> @cast<u32>(64 - f.kindOf(reads[node.start].value).bits)) } }
+      return x.low >= all.low && x.high <= all.high ? x : all
+    }
+    const y = self.taken(f, reads[node.start + 1])
+    if (Type.isVariant(&f.instructionRef(node.id).operation, .Select)) { return joined(x, y) }
+    if (x.isNone() || y.isNone()) { return found }
+    if let Operation.Extreme { which } = f.instructionRef(node.id).operation {
+      const arePlain = x.low >= 0 && y.low >= 0
+      if (which == Extreme.SignedMinimum || (which == Extreme.UnsignedMinimum && arePlain)) { return Range { .low = lower(x.low, y.low), .high = lower(x.high, y.high) } }
+      if (which == Extreme.SignedMaximum || (which == Extreme.UnsignedMaximum && arePlain)) { return Range { .low = higher(x.low, y.low), .high = higher(x.high, y.high) } }
+      if (which == Extreme.UnsignedMinimum && x.low >= 0) { return Range { .low = 0, .high = x.high } }
+      if (which == Extreme.UnsignedMinimum && y.low >= 0) { return Range { .low = 0, .high = y.high } }
+      return all
+    }
+    if let Operation.Binary { operation } = f.instructionRef(node.id).operation { return common(sumOf(f, node.id, operation, x, y), all) }
+    return all
+  }
+
+  // Finds the ranges of all that is asked for.
+  fn settle(self: &mut Self, f: &SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+    // In an order in which most come before what reads them.
+    var order = Vec<usize>.new(f.allocator())
+    var nodeOf = Vec<usize>.new(f.allocator())
+    try nodeOf.pushRepeated(NOWHERE, f.valueCount())
+    for (var i = 0usize; i < self.nodes.len(); i++) { nodeOf.asMutSlice()[@cast<usize>(self.nodes.asSlice()[i].value)] = i }
+    const blocks = graph.reversePostorder()
+    for (var b = 0usize; b < blocks.len && order.len() < self.nodes.len(); b++) {
+      const taken = f.block(blocks[b]).parameters.asSlice()
+      for (var i = 0usize; i < taken.len; i++) {
+        const node = nodeOf.asSlice()[@cast<usize>(taken[i])]
+        if (node != NOWHERE) { try order.push(node) }
+      }
+      const listed = f.block(blocks[b]).instructions.asSlice()
+      for (var i = 0usize; i < listed.len; i++) {
+        const inst = f.instructionRef(listed[i])
+        if (inst.removed || inst.result == none()) { continue }
+        const node = nodeOf.asSlice()[@cast<usize>(inst.result)]
+        if (node != NOWHERE) { try order.push(node) }
+      }
+    }
+    for (var turn = 0usize; ; turn++) {
+      var changed = false
+      for (var i = 0usize; i < order.len(); i++) {
+        const node = self.nodes.asSlice()[order.asSlice()[i]]
+        const at = @cast<usize>(node.value)
+        const before = self.ranges.asSlice()[at]
+        var now = joined(before, self.made(f, node))
+        if (now.isNone() || (now.low == before.low && now.high == before.high)) { continue }
+        // Only what a loop carries can grow without an end.
+        if (node.id == NOWHERE || turn >= MOST_TURNS) {
+          const all = allOf(f.kindOf(node.value).bits)
+          const times = self.grown.asSlice()[order.asSlice()[i]]
+          if (times >= GROWS || turn >= MOST_TURNS) {
+            if (now.low < before.low) { now.low = all.low }
+            if (now.high > before.high) { now.high = all.high }
+          } else { self.grown.asMutSlice()[order.asSlice()[i]] = times + 1 }
+        }
+        self.ranges.asMutSlice()[at] = now
+        changed = true
+      }
+      if (!changed || !graph.hasBackEdge()) { break }
+    }
+    if (!graph.hasBackEdge()) { return .Ok(true) }
+    for (var turn = 0usize; turn < 2; turn++) {
+      for (var i = 0usize; i < order.len(); i++) {
+        const node = self.nodes.asSlice()[order.asSlice()[i]]
+        const at = @cast<usize>(node.value)
+        const now = common(self.ranges.asSlice()[at], self.made(f, node))
+        self.ranges.asMutSlice()[at] = now
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// From where to where `value` goes where `block` reads it. What `f` has got since these ranges were found can be
+  /// anything.
+  pub fn at(self: &Self, f: &SsaFunction, graph: &SsaGraph, value: u64, block: usize) -> Result<Range, AllocError> {
+    const all = allOf(f.kindOf(value).bits)
+    var found = self.of(f, value)
+    if (!f.isConstant(value)) {
+      var limits = Vec<Limit>.new(f.allocator())
+      _ = try addWays(f, graph, block, value, &mut limits)
+      for (var i = 0usize; i < limits.len(); i++) {
+        const limit = limits.asSlice()[i]
+        found = limited(found, limit.predicate, self.of(f, limit.other))
+      }
+    }
+    // Nothing gets there.
+    return .Ok(found.isNone() ? all : found)
+  }
+}
+
+// Whether `id` divides a number that could have a range.
+fn divides(f: &SsaFunction, id: usize) -> bool {
+  const inst = f.instructionRef(id)
+  if (inst.removed || !isNumber(inst.kind)) { return false }
+  if let Operation.Binary { operation } = inst.operation {
+    return (operation == Binary.SDiv || operation == Binary.SRem || operation == Binary.UDiv || operation == Binary.URem) && !f.isConstant(f.operandsOf(id)[0])
+  }
+  return false
+}
+
+/// The ranges of what the divisions of `f` take.
+pub fn forDivisions(f: &SsaFunction, graph: &SsaGraph) -> Result<Ranges, AllocError> {
+  const a = f.allocator()
+  var found = Ranges {
+    .ranges = Vec<Range>.new(a), .isAsked = Vec<bool>.new(a), .nodes = Vec<Node>.new(a), .reads = Vec<Read>.new(a),
+    .limits = Vec<Limit>.new(a), .grown = Vec<u8>.new(a)
+  }
+  var open = Vec<u64>.new(a)
+  const order = graph.reversePostorder()
+  for (var b = 0usize; b < order.len; b++) {
+    const listed = f.block(order[b]).instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      if (!divides(f, listed[i])) { continue }
+      for (var k = 0usize; k < 2; k++) {
+        const value = f.operandsOf(listed[i])[k]
+        if (f.isConstant(value)) { continue }
+        // What the tests on the way compare with is asked for too.
+        const first = found.limits.len()
+        _ = try addWays(f, graph, order[b], value, &mut found.limits)
+        try open.push(value)
+        for (var n = first; n < found.limits.len(); n++) { try open.push(found.limits.asSlice()[n].other) }
+      }
+    }
+  }
+  if (open.isEmpty()) { return .Ok(found) }
+  try found.ranges.pushRepeated(Range { .low = GREATEST, .high = LEAST }, f.valueCount())
+  try found.isAsked.pushRepeated(false, f.valueCount())
+  _ = try found.ask(f, graph, &mut open)
+  try found.grown.pushRepeated(0, found.nodes.len())
+  _ = try found.settle(f, graph)
+  return .Ok(found)
+}
+
+// Puts a cast of `value` to `kind` at `at` of `block`.
+fn castAt(f: &mut SsaFunction, block: usize, at: usize, cast: Cast, value: u64, kind: Kind, place: u64) -> Result<u64, AllocError> {
+  const operand: [1]u64 = { value }
+  return f.insertInstruction(block, at, Operation.Cast { .operation = cast }, kind, operand[..], place)
+}
+
+// The division at `at` of `block` in a simpler form. How many instructions came before it, or `NOWHERE` if nothing changed.
+fn simplify(f: &mut SsaFunction, graph: &SsaGraph, ranges: &Ranges, block: usize, at: usize) -> Result<usize, AllocError> {
+  const id = f.block(block).instructions.asSlice()[at]
+  const inst = f.instructionRef(id)
+  const kind = inst.kind
+  const place = inst.place
+  const isExact = inst.exact
+  const result = inst.result
+  var which = Binary.UDiv
+  if let Operation.Binary { operation } = inst.operation { which = operation } else { return .Ok(NOWHERE) }
+  const left = f.operandsOf(id)[0]
+  const right = f.operandsOf(id)[1]
+  const isRest = which == Binary.SRem || which == Binary.URem
+  const hasSign = which == Binary.SDiv || which == Binary.SRem
+  if (isExact || (f.isBits(right) && constantOf(f, right) == 0)) { return .Ok(NOWHERE) }
+  const x = try ranges.at(f, graph, left, block)
+  const y = try ranges.at(f, graph, right, block)
+  const arePlain = x.low >= 0 && y.low >= 0
+  const plain = isRest ? Binary.URem : Binary.UDiv
+  // What is smaller than the divisor is the rest.
+  if (isRest && y.low > 0 && x.high < y.low && x.low > 0 - y.low && (hasSign || arePlain)) {
+    _ = try f.replaceAllUses(result, left)
+    f.remove(id)
+    return .Ok(0)
+  }
+  if (arePlain && f.isBits(right) && y.low > 2 && (y.low & (y.low - 1)) != 0 && x.high / 2 < y.low) {
+    // The divisor is in it once or not at all.
+    const pair: [2]u64 = { left, right }
+    const isIn = try f.insertInstruction(block, at, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), pair[..], place)
+    if (!isRest) {
+      f.replaceWithUnary(id, Operation.Cast { .operation = Cast.ZExt }, isIn)
+      return .Ok(1)
+    }
+    const less = try f.insertInstruction(block, at + 1, Operation.Binary { .operation = Binary.Sub }, kind, pair[..], place)
+    const three: [3]u64 = { isIn, less, left }
+    _ = try f.replaceWith(id, Operation.Select, three[..])
+    return .Ok(2)
+  }
+  // A divisor that varies takes the processor's division, which is faster for 32 bits.
+  const isSmall = hasSign && x.bits() < 32 && y.bits() < 32
+  if (kind.bits == 64 && !f.isBits(right) && (isSmall || (arePlain && x.bits() <= 32 && y.bits() <= 32))) {
+    const part = Kind.integer(32)
+    const first = try castAt(f, block, at, Cast.Trunc, left, part, place)
+    const second = try castAt(f, block, at + 1, Cast.Trunc, right, part, place)
+    const pair: [2]u64 = { first, second }
+    const quotient = try f.insertInstruction(block, at + 2, Operation.Binary { .operation = arePlain ? plain : which }, part, pair[..], place)
+    f.replaceWithUnary(id, Operation.Cast { .operation = arePlain ? Cast.ZExt : Cast.SExt }, quotient)
+    return .Ok(3)
+  }
+  if (!hasSign || !arePlain) { return .Ok(NOWHERE) }
+  f.setOperation(id, Operation.Binary { .operation = plain })
+  return .Ok(0)
+}
+
+/// Gives the divisions of `f` the simplest form for what they take: without a sign, in 32 bits, as a comparison, or none
+/// at all; answers whether any got one.
+pub fn useIn(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const order = graph.reversePostorder()
+  var any = false
+  for (var b = 0usize; b < order.len && !any; b++) {
+    const listed = f.block(order[b]).instructions.asSlice()
+    for (var i = 0usize; i < listed.len && !any; i++) { any = divides(f, listed[i]) }
+  }
+  if (!any) { return .Ok(false) }
+  const ranges = try forDivisions(f, graph)
+  var changed = false
+  for (var b = 0usize; b < order.len; b++) {
+    for (var i = 0usize; i < f.block(order[b]).instructions.len(); i++) {
+      const id = f.block(order[b]).instructions.asSlice()[i]
+      if (!divides(f, id)) { continue }
+      const added = try simplify(f, graph, &ranges, order[b], i)
+      if (added == NOWHERE) { continue }
+      changed = true
+      i += added
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // How many instructions of `f` are the operation `which` on numbers of `bits` bits.
+  fn testCount(f: &SsaFunction, which: Binary, bits: usize) -> usize {
+    var count = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const listed = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < listed.len; i++) {
+        const inst = f.instructionRef(listed[i])
+        if let Operation.Binary { operation } = inst.operation { if (!inst.removed && operation == which && inst.kind.bits == bits) { count++ } }
+      }
+    }
+    return count
+  }
+}
+
+test "backend.ssa_number_ranges divides a counter without a sign, and what is left of it in 32 bits" {
+  const a = testAlloc()
+  const wide = Kind.integer(64)
+  // 0: counts up from 0. 1: counts from an argument, which may be negative.
+  for (var variant = 0usize; variant < 2; variant++) {
+    var f = expectOk(SsaFunction.make(a, "count", 64))
+    f.setResult(wide)
+    const start = expectOk(f.argument(wide))
+    const by = expectOk(f.argument(wide))
+    for (var i = 0; i < 4; i++) { _ = expectOk(f.newBlock()) }
+    const at = expectOk(f.addParameter(1, wide))
+    const sum = expectOk(f.addParameter(1, wide))
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const first: [2]u64 = { variant == 0 ? zero : start, zero }
+    _ = expectOk(f.jumpWith(1, first[..]))
+    f.startBlock(1)
+    const limit = expectOk(f.integer(64, 200000))
+    const isMore = expectOk(f.compare(Predicate.Slt, at, limit))
+    _ = expectOk(f.branchIf(isMore, 2, 3))
+    f.startBlock(2)
+    const seven = expectOk(f.integer(64, 7))
+    const product = expectOk(f.binary(Binary.Mul, at, seven))
+    const many = expectOk(f.integer(64, 40000))
+    const rest = expectOk(f.binary(Binary.SRem, product, many))
+    const mask = expectOk(f.integer(64, 255))
+    const part = expectOk(f.binary(Binary.And, by, mask))
+    const one = expectOk(f.integer(64, 1))
+    const divisor = expectOk(f.binary(Binary.Add, part, one))
+    const quotient = expectOk(f.binary(Binary.SDiv, rest, divisor))
+    const more = expectOk(f.binary(Binary.Add, sum, quotient))
+    const next = expectOk(f.binary(Binary.Add, at, one))
+    const passed: [2]u64 = { next, more }
+    _ = expectOk(f.jumpWith(1, passed[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(useIn(&mut f, &graph)))
+    expectNone(expectOk(verify.check(a, &f)))
+    // The remainder of a negative number is negative, and its quotient, but both fit in 32 bits.
+    expectEqual(testCount(&f, Binary.URem, 64), variant == 0 ? 1usize : 0usize)
+    expectEqual(testCount(&f, Binary.SRem, 64), variant == 0 ? 0usize : 1usize)
+    expectEqual(testCount(&f, Binary.UDiv, 32), variant == 0 ? 1usize : 0usize)
+    expectEqual(testCount(&f, Binary.SDiv, 32), variant == 0 ? 0usize : 1usize)
+  }
+}
+
+test "backend.ssa_number_ranges goes by the tests before a division" {
+  const a = testAlloc()
+  const wide = Kind.integer(64)
+  // 0: `x >= 0 && x < 20`. 1: `(u64)x < 20`. 2: `x < 20`. 3: `x < 200` and not negative.
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "ask", 64))
+    f.setResult(wide)
+    const x = expectOk(f.argument(wide))
+    for (var i = 0; i < 3; i++) { _ = expectOk(f.newBlock()) }
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const most = expectOk(f.integer(64, variant == 3 ? 200 : 20))
+    const isLess = expectOk(f.compare(variant == 1 ? Predicate.Ult : Predicate.Slt, x, most))
+    const isPlain = expectOk(f.compare(Predicate.Sge, x, zero))
+    const both = expectOk(f.binary(Binary.And, isLess, isPlain))
+    _ = expectOk(f.branchIf(variant == 0 || variant == 3 ? both : isLess, 1, 2))
+    f.startBlock(1)
+    const twelve = expectOk(f.integer(64, 12))
+    const rest = expectOk(f.binary(Binary.SRem, x, twelve))
+    _ = expectOk(f.ret(rest))
+    f.startBlock(2)
+    _ = expectOk(f.ret(x))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(useIn(&mut f, &graph)) == (variant != 2))
+    expectNone(expectOk(verify.check(a, &f)))
+    // Twelve is in it once at most, so it is taken away if it is.
+    expectEqual(testCount(&f, Binary.Sub, 64), variant < 2 ? 1usize : 0usize)
+    expectEqual(testCount(&f, Binary.SRem, 64), variant == 2 ? 1usize : 0usize)
+    expectEqual(testCount(&f, Binary.URem, 64), variant == 3 ? 1usize : 0usize)
+  }
+}
+
+test "backend.ssa_number_ranges knows what it takes to hold the ends" {
+  expectEqual((Range { .low = 0, .high = 0 }).bits(), 0usize)
+  expectEqual((Range { .low = 0, .high = 255 }).bits(), 8usize)
+  expectEqual((Range { .low = -256, .high = 255 }).bits(), 9usize)
+  expectEqual((Range { .low = LEAST, .high = 0 }).bits(), 64usize)
+  const all = limited(allOf(64), Predicate.Ult, Range { .low = 0, .high = 10 })
+  expectTrue(all.low == 0 && all.high == 9)
+  const some = limited(allOf(64), Predicate.Ult, Range { .low = -1, .high = 10 })
+  expectFalse(some.isPlain())
+  const odd = restOf(Range { .low = -5, .high = 100 }, 12)
+  expectTrue(odd.low == -5 && odd.high == 11)
+}

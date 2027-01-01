@@ -1,0 +1,709 @@
+//! Asks once whether a number is one of several, in place of a branch for each.
+//!
+//! `c == ' ' || c == '\t' || c == '\n'` and `isalnum` compile to one test and one branch after the other, and which of them
+//! leaves is up to the data. [`ask`] collects what all of them together ask, as ranges of one number, and asks that
+//! without a branch:
+//!
+//! - Ranges that differ in one bit are one range of the number without that bit: `(c & ~32) - 'A' <= 25`.
+//! - Three ranges and more within 64 numbers are a constant with a bit for each: `c - 'a' <= 20 && (0x104111 >> (c - 'a')) & 1`.
+//!   With four tests left and up to 128 numbers there are two such constants.
+//! - Otherwise up to three tests are done side by side.
+//!
+//! What the chain ends with is either a number that is 1 (or 0) for the members, as `||` gives in C, or a branch.
+//!
+//! The ideas are those of LLVM's `simplifyBranchOnICmpChain` with `SwitchLookupTable::BitMapKind` (`SimplifyCFG.cpp`) and of
+//! `foldAndOrOfICmpsUsingRanges` (`InstCombineAndOrXor.cpp`).
+//!
+//! # When to use
+//!
+//! Late, when vectors have taken the loops that they can: lanes have no such shift.
+import backend.ssa_function { Binary, BlockExit, Cast, Edge, Kind, Operation, Predicate, SsaFunction, expectNone as unexpected, masked, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_value_numbering { inverse }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { expectFalse }
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// More instructions than this in a block are more than tests.
+const MOST_MOVED: usize = 9
+const MOST_TESTS: usize = 3
+const MOST_RANGES: usize = 24
+const MOST_BLOCKS: usize = 24
+const DEEPEST: usize = 24
+
+// The numbers from `from` to `to`, both included, or those that are in there without the bits `dropped`.
+struct Range { from: u64, to: u64, dropped: u64 }
+
+// What the tests ask about. `root` is none as long as no test has been read.
+owned struct Asked {
+  root: u64,
+  ranges: Vec<Range>,
+}
+
+fn isWord(kind: Kind) -> bool { return kind.isInteger() && !kind.isVector() && kind.bits >= 8 && kind.bits <= 64 }
+
+fn isNumber(f: &SsaFunction, value: u64, number: u64) -> bool {
+  return f.isBits(value) && f.constantOf(value).low == number
+}
+
+// One of two bounds with a sign: the least or the largest number for which `value` is `isTrue`, or false.
+fn readBound(f: &SsaFunction, value: u64, isTrue: bool, root: &mut u64, low: &mut i64, high: &mut i64) -> bool {
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return false }
+  var how = Predicate.Eq
+  if let Operation.Compare { predicate } = f.instructionRef(id).operation { how = isTrue ? predicate : inverse(predicate) } else { return false }
+  const from = f.operandsOf(id)
+  const kind = f.kindOf(from[0])
+  if (!isWord(kind) || f.isBits(from[0]) || !f.isBits(from[1]) || (*root != none() && *root != from[0])) { return false }
+  const bound = @cast<i64>(f.constantOf(from[1]).low)
+  // Numbers from 0 to the largest of the kind are the same with and without a sign.
+  if (bound <= 0 || @cast<u64>(bound) >= masked(~0u64, kind.bits - 1)) { return false }
+  *root = from[0]
+  match how {
+    Predicate.Sge => { *low = bound },
+    Predicate.Sgt => { *low = bound + 1 },
+    Predicate.Sle => { *high = bound },
+    Predicate.Slt => { *high = bound - 1 },
+    _ => { return false },
+  }
+  return true
+}
+
+// `x >= 65 && x <= 70` with a sign.
+fn readBounds(f: &SsaFunction, one: u64, other: u64, isTrue: bool, asked: &mut Asked) -> Result<bool, AllocError> {
+  var root = asked.root
+  var low = -1i64
+  var high = -1i64
+  if (!readBound(f, one, isTrue, &mut root, &mut low, &mut high) || !readBound(f, other, isTrue, &mut root, &mut low, &mut high)) { return .Ok(false) }
+  if (low < 0 || high < low) { return .Ok(false) }
+  asked.root = root
+  try asked.ranges.push(Range { .from = @cast<u64>(low), .to = @cast<u64>(high), .dropped = 0 })
+  return .Ok(true)
+}
+
+// Adds the numbers for which `value` is `isTrue`; answers false where that is not known.
+fn readTest(f: &SsaFunction, value: u64, isTrue: bool, asked: &mut Asked, depth: usize) -> Result<bool, AllocError> {
+  const id = f.producerOf(value)
+  if (id == NOWHERE || depth == 0 || asked.ranges.len() >= MOST_RANGES) { return .Ok(false) }
+  const from = f.operandsOf(id)
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    if (!f.kindOf(value).equals(Kind.flag())) { return .Ok(false) }
+    if (operation == (isTrue ? Binary.And : Binary.Or)) { return readBounds(f, from[0], from[1], isTrue, asked) }
+    if (operation != (isTrue ? Binary.Or : Binary.And)) { return .Ok(false) }
+    if (!(try readTest(f, from[0], isTrue, asked, depth - 1))) { return .Ok(false) }
+    return readTest(f, from[1], isTrue, asked, depth - 1)
+  }
+  var how = Predicate.Eq
+  if let Operation.Compare { predicate } = f.instructionRef(id).operation { how = predicate } else { return .Ok(false) }
+  const kind = f.kindOf(from[0])
+  if (!isWord(kind) || f.isBits(from[0]) || !f.isBits(from[1])) { return .Ok(false) }
+  const bound = f.constantOf(from[1]).low
+  const all = masked(~0u64, kind.bits)
+  var low = 0u64
+  var high = bound
+  var isInside = true
+  match how {
+    Predicate.Eq => { low = bound },
+    Predicate.Ne => {
+      low = bound
+      isInside = false
+    },
+    Predicate.Ule => {},
+    Predicate.Ult => {
+      if (bound == 0) { return .Ok(false) }
+      high = bound - 1
+    },
+    Predicate.Ugt => { isInside = false },
+    Predicate.Uge => {
+      if (bound == 0) { return .Ok(false) }
+      high = bound - 1
+      isInside = false
+    },
+    _ => { return .Ok(false) },
+  }
+  if (isInside != isTrue) { return .Ok(false) }
+  // `(y & ~32) <= 5` asks about two ranges.
+  var twice = 0u64
+  var root = from[0]
+  const over = root == asked.root ? NOWHERE : f.producerOf(root)
+  if (over != NOWHERE) {
+    if let Operation.Binary { operation } = f.instructionRef(over).operation {
+      const sides = f.operandsOf(over)
+      if (operation == Binary.And && f.isBits(sides[1])) {
+        const bit = ~f.constantOf(sides[1]).low & all
+        if (bit != 0 && (bit & (bit - 1)) == 0 && low <= high && high - low < bit && (low & bit) == 0 && (high & bit) == 0) {
+          root = sides[0]
+          twice = bit
+        }
+      }
+    }
+  }
+  // `x - c` and `x + c` ask about `x`, if not all others ask about the difference.
+  if (root != asked.root) {
+    const before = f.producerOf(root)
+    if (before != NOWHERE) {
+      if let Operation.Binary { operation } = f.instructionRef(before).operation {
+        const sides = f.operandsOf(before)
+        if ((operation == Binary.Sub || operation == Binary.Add) && f.isBits(sides[1]) && !f.isBits(sides[0])) {
+          const by = f.constantOf(sides[1]).low
+          const start = operation == Binary.Sub ? by : 0 - by
+          root = sides[0]
+          low = (low + start) & all
+          high = (high + start) & all
+        }
+      }
+    }
+  }
+  const low2 = (low + twice) & all
+  const high2 = (high + twice) & all
+  if (low > high || low2 > high2 || (asked.root != none() && asked.root != root)) { return .Ok(false) }
+  asked.root = root
+  try asked.ranges.push(Range { .from = low, .to = high, .dropped = 0 })
+  if (twice != 0) { try asked.ranges.push(Range { .from = low2, .to = high2, .dropped = 0 }) }
+  return .Ok(true)
+}
+
+// Adds the numbers for which `value` is `yes`, where it is `1 - yes` for all others.
+fn readNumber(f: &SsaFunction, value: u64, yes: u64, asked: &mut Asked, depth: usize) -> Result<bool, AllocError> {
+  if (isNumber(f, value, 1 - yes)) { return .Ok(true) }
+  const id = f.producerOf(value)
+  if (id == NOWHERE || depth == 0) { return .Ok(false) }
+  const from = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.Cast { operation } => {
+      if (operation != Cast.ZExt || !f.kindOf(from[0]).equals(Kind.flag())) { return .Ok(false) }
+      return readTest(f, from[0], yes == 1, asked, depth - 1)
+    },
+    Operation.Select => {
+      if (!f.kindOf(from[0]).equals(Kind.flag())) { return .Ok(false) }
+      if (isNumber(f, from[1], yes)) {
+        if (!(try readTest(f, from[0], true, asked, depth - 1))) { return .Ok(false) }
+        return readNumber(f, from[2], yes, asked, depth - 1)
+      }
+      if (!isNumber(f, from[2], yes) || !(try readTest(f, from[0], false, asked, depth - 1))) { return .Ok(false) }
+      return readNumber(f, from[1], yes, asked, depth - 1)
+    },
+    _ => { return .Ok(false) },
+  }
+}
+
+// Puts the ranges in order and joins those that touch.
+fn order(asked: &mut Asked) {
+  const count = asked.ranges.len()
+  const all = asked.ranges.asMutSlice()
+  for (var i = 1usize; i < count; i++) {
+    const mine = all[i]
+    var at = i
+    while (at > 0 && all[at - 1].from > mine.from) {
+      all[at] = all[at - 1]
+      at--
+    }
+    all[at] = mine
+  }
+  var kept = 0usize
+  for (var i = 1usize; i < count; i++) {
+    const next = all[i]
+    if (all[kept].to == ~0u64 || next.from <= all[kept].to + 1) {
+      if (next.to > all[kept].to) { all[kept].to = next.to }
+    } else {
+      kept++
+      all[kept] = next
+    }
+  }
+  if (count != 0) { asked.ranges.truncate(kept + 1) }
+}
+
+// The ranges with each two that differ in one bit as one.
+fn fold(asked: &Asked, folded: &mut Vec<Range>) -> Result<bool, AllocError> {
+  const ranges = asked.ranges.asSlice()
+  var taken = 0u64
+  for (var i = 0usize; i < ranges.len; i++) {
+    if (((taken >> i) & 1) != 0) { continue }
+    var made = ranges[i]
+    for (var k = i + 1; k < ranges.len && made.dropped == 0; k++) {
+      const bit = ranges[k].from - made.from
+      // The bit is off in all of the first range when it is at both ends, and the range is shorter than the bit.
+      if (((taken >> k) & 1) == 0 && ranges[k].to - made.to == bit && (bit & (bit - 1)) == 0 && made.to - made.from < bit
+        && (made.from & bit) == 0 && (made.to & bit) == 0) {
+        made.dropped = bit
+        taken |= 1u64 << k
+      }
+    }
+    try folded.push(made)
+  }
+  return .Ok(true)
+}
+
+// Inserts one instruction after the other.
+struct Writer<'a> { f: &'a mut SsaFunction, block: usize, at: usize, like: usize }
+
+// The answer as a flag, and as the number 1 or 0 where that is there too. None are for no gain.
+struct Answer { flag: u64, number: u64 }
+
+impl<'a> Writer<'a> {
+  fn put(self: &mut Self, operation: Operation, kind: Kind, x: u64, y: u64) -> Result<u64, AllocError> {
+    const sides: [2]u64 = { x, y }
+    const place = self.f.instructionRef(self.like).place
+    const made = try self.f.insertInstruction(self.block, self.at, operation, kind, sides[..], place)
+    self.at++
+    return .Ok(made)
+  }
+
+  fn resize(self: &mut Self, x: u64, kind: Kind) -> Result<u64, AllocError> {
+    const bits = self.f.kindOf(x).bits
+    if (bits == kind.bits) { return .Ok(x) }
+    if (bits < kind.bits) { return self.widen(x, kind) }
+    const sides: [1]u64 = { x }
+    const place = self.f.instructionRef(self.like).place
+    const made = try self.f.insertInstruction(self.block, self.at, Operation.Cast { .operation = Cast.Trunc }, kind, sides[..], place)
+    self.at++
+    return .Ok(made)
+  }
+
+  // The answer as a number that is `yes` for the members, and `1 - yes` for the others.
+  fn choose(self: &mut Self, answer: Answer, kind: Kind, yes: u64) -> Result<u64, AllocError> {
+    if (yes == 1 && answer.number != none() && !kind.equals(Kind.flag())) { return self.resize(answer.number, kind) }
+    const sides: [3]u64 = { answer.flag, try self.f.constant(kind, yes), try self.f.constant(kind, 1 - yes) }
+    const place = self.f.instructionRef(self.like).place
+    const made = try self.f.insertInstruction(self.block, self.at, Operation.Select, kind, sides[..], place)
+    self.at++
+    return .Ok(made)
+  }
+
+  fn widen(self: &mut Self, x: u64, kind: Kind) -> Result<u64, AllocError> {
+    const sides: [1]u64 = { x }
+    const place = self.f.instructionRef(self.like).place
+    const made = try self.f.insertInstruction(self.block, self.at, Operation.Cast { .operation = Cast.ZExt }, kind, sides[..], place)
+    self.at++
+    return .Ok(made)
+  }
+}
+
+// Writes the question, and answers the flag, or none where it is no gain. `isWorth` says that branches go.
+fn write(out: &mut Writer, asked: &Asked, isWorth: bool) -> Result<Answer, AllocError> {
+  const nothing = Answer { .flag = none(), .number = none() }
+  const a = out.f.allocator()
+  const ranges = asked.ranges.asSlice()
+  if (ranges.len < 2) { return .Ok(nothing) }
+  var folded = Vec<Range>.new(a)
+  _ = try fold(asked, &mut folded)
+  const tests = folded.asSlice()
+  const kind = out.f.kindOf(asked.root)
+  const last = ranges[ranges.len - 1].to
+  // No difference where the number itself is small enough.
+  const least = ranges[0].from
+  const isOne = last - least < 64
+  const first = last < (isOne ? 64u64 : 128u64) ? 0 : least
+  // A second constant, with the choice of one, is worth it in place of four tests.
+  if (ranges.len >= 3 && ((isOne && tests.len > 1) || (last - least < 128 && tests.len > MOST_TESTS))) {
+    var bits = 0u64
+    var more = 0u64
+    for (var i = 0usize; i < ranges.len; i++) {
+      for (var n = ranges[i].from - first; n <= ranges[i].to - first; n++) {
+        if (n < 64) { bits |= 1u64 << n } else { more |= 1u64 << (n - 64) }
+      }
+    }
+    var from = asked.root
+    if (first != 0) {
+      const start = try out.f.constant(kind, first)
+      from = try out.put(Operation.Binary { .operation = Binary.Sub }, kind, from, start)
+    }
+    const most = try out.f.constant(kind, last - first)
+    const isNear = try out.put(Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), from, most)
+    const width = last - first < 32 ? 32usize : 64usize
+    const word = Kind.integer(width)
+    const offset = from
+    from = try out.resize(from, word)
+    // Far numbers shift by something within the word too.
+    const within = try out.f.constant(word, width - 1)
+    const by = try out.put(Operation.Binary { .operation = Binary.And }, word, from, within)
+    var members = try out.f.constant(word, bits)
+    if (!isOne) {
+      const half = try out.f.constant(kind, 64)
+      const isLow = try out.put(Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), offset, half)
+      const high = try out.f.constant(word, more)
+      const sides: [3]u64 = { isLow, members, high }
+      const place = out.f.instructionRef(out.like).place
+      members = try out.f.insertInstruction(out.block, out.at, Operation.Select, word, sides[..], place)
+      out.at++
+    }
+    const rest = try out.put(Operation.Binary { .operation = Binary.LShr }, word, members, by)
+    // The answer of the comparison is 1 or 0, which takes the lowest bit of the rest as well.
+    const near = try out.widen(isNear, word)
+    const bit = try out.put(Operation.Binary { .operation = Binary.And }, word, rest, near)
+    const zero = try out.f.constant(word, 0)
+    const isMember = try out.put(Operation.Compare { .predicate = Predicate.Ne }, Kind.flag(), bit, zero)
+    return .Ok(Answer { .flag = isMember, .number = bit })
+  }
+  if (tests.len > MOST_TESTS || (tests.len == ranges.len && !isWorth)) { return .Ok(nothing) }
+  var answer = none()
+  for (var i = 0usize; i < tests.len; i++) {
+    const test = tests[i]
+    var from = asked.root
+    if (test.dropped != 0) {
+      const kept = try out.f.constant(kind, masked(~test.dropped, kind.bits))
+      from = try out.put(Operation.Binary { .operation = Binary.And }, kind, from, kept)
+    }
+    if (test.from != 0 && test.from != test.to) {
+      const start = try out.f.constant(kind, test.from)
+      from = try out.put(Operation.Binary { .operation = Binary.Sub }, kind, from, start)
+    }
+    const bound = try out.f.constant(kind, test.from == test.to ? test.from : test.to - test.from)
+    const isIn = try out.put(Operation.Compare { .predicate = test.from == test.to ? Predicate.Eq : Predicate.Ule }, Kind.flag(), from, bound)
+    answer = answer == none() ? isIn : try out.put(Operation.Binary { .operation = Binary.Or }, Kind.flag(), answer, isIn)
+  }
+  return .Ok(Answer { .flag = answer, .number = none() })
+}
+
+// Whether `block` has nothing but calculations, which may run where the program did not ask for them.
+fn isQuiet(f: &SsaFunction, block: usize) -> bool {
+  const found = f.block(block)
+  if (!found.parameters.isEmpty() || found.instructions.len() > MOST_MOVED || found.addressTag != 0) { return false }
+  const ids = found.instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed || inst.resultCount() != 1 || f.mayTrap(ids[i]) || !f.kindOf(inst.result).isInteger()) { return false }
+    match inst.operation {
+      Operation.Binary { .. } => {},
+      Operation.Compare { .. } => {},
+      Operation.Cast { .. } => {},
+      Operation.Select => {},
+      _ => { return false },
+    }
+  }
+  return true
+}
+
+// Whether `edge` goes to `to` with `arguments`, and at `at` with the constant `yes`.
+fn goesAlong(f: &SsaFunction, edge: &Edge, to: usize, arguments: &[u64], at: usize, yes: u64) -> bool {
+  if (edge.block != to || edge.arguments.len() != arguments.len) { return false }
+  const mine = edge.arguments.asSlice()
+  for (var i = 0usize; i < mine.len; i++) { if (i == at ? !isNumber(f, mine[i], yes) : mine[i] != arguments[i]) { return false } }
+  return true
+}
+
+// Goes up from `bottom` over the tests that go to `to` for their members, adds these, and answers the first block. `way` gets
+// the blocks below it.
+fn climb(f: &SsaFunction, graph: &SsaGraph, spent: &[bool], bottom: usize, to: usize, arguments: &[u64], at: usize, yes: u64,
+  asked: &mut Asked, way: &mut Vec<usize>) -> Result<usize, AllocError> {
+  var now = bottom
+  while (way.len() < MOST_BLOCKS && now != to && isQuiet(f, now)) {
+    const ahead = graph.predecessorsOf(now)
+    if (ahead.len != 1 || spent[ahead[0]] || ahead[0] == now || ahead[0] == to) { break }
+    const above = f.block(ahead[0])
+    const before = asked.ranges.len()
+    if (above.exit == BlockExit.Branch) {
+      if (above.expected != unexpected) { break }
+      const side = above.edges.at(0).block == now ? 1usize : 0usize
+      if (!goesAlong(f, above.edges.at(side), to, arguments, at, yes)) { break }
+      const root = asked.root
+      if (!(try readTest(f, above.value, side == 0, asked, DEEPEST))) {
+        asked.ranges.truncate(before)
+        asked.root = root
+        break
+      }
+    } else if (above.exit == BlockExit.Switch && above.value == asked.root && above.edges.at(0).block == now
+      && above.cases.len() + before <= MOST_RANGES) {
+      var isAlike = true
+      for (var e = 1usize; e < above.edges.len() && isAlike; e++) { isAlike = goesAlong(f, above.edges.at(e), to, arguments, at, yes) }
+      if (!isAlike) { break }
+      const cases = above.cases.asSlice()
+      for (var c = 0usize; c < cases.len; c++) { try asked.ranges.push(Range { .from = cases[c], .to = cases[c], .dropped = 0 }) }
+    } else { break }
+    try way.push(now)
+    now = ahead[0]
+  }
+  return .Ok(now)
+}
+
+fn clear(asked: &mut Asked) {
+  asked.root = none()
+  asked.ranges.clear()
+}
+
+// Writes the question at the end of `top`, and answers the flag, or with `kind` the number that is `yes` for the members.
+// Without a number of it, single numbers, as the ends of a line or of a text are, get no test at the side of another: they are
+// rare, and a comparison with its branch is the cheapest then.
+fn gather(f: &mut SsaFunction, top: usize, way: &[usize], asked: &Asked, kind: Kind, yes: u64) -> Result<u64, AllocError> {
+  if (f.block(way[0]).instructions.isEmpty()) { return .Ok(none()) }
+  const first = f.block(way[0]).instructions.asSlice()[0]
+  const end = f.block(top).instructions.len()
+  var out = Writer { .f = f, .block = top, .at = end, .like = first }
+  var wide = 0usize
+  for (var i = 0usize; i < asked.ranges.len(); i++) { if (asked.ranges.at(i).to != asked.ranges.at(i).from) { wide++ } }
+  const answer = try write(&mut out, asked, !kind.isUnit() || wide > 1)
+  if (answer.flag == none() || kind.isUnit()) { return .Ok(answer.flag) }
+  return out.choose(answer, kind, yes)
+}
+
+fn moveUp(f: &mut SsaFunction, top: usize, way: &[usize]) -> Result<bool, AllocError> {
+  for (var w = way.len; w > 0; w--) {
+    while (!f.block(way[w - 1]).instructions.isEmpty()) {
+      const id = f.block(way[w - 1]).instructions.asSlice()[0]
+      const end = f.block(top).instructions.len()
+      try f.moveInstruction(id, top, end)
+    }
+  }
+  return .Ok(true)
+}
+
+// A chain that ends with a number in `bottom`.
+fn askNumber(f: &mut SsaFunction, graph: &SsaGraph, spent: &mut [bool], bottom: usize, asked: &mut Asked, way: &mut Vec<usize>) -> Result<bool, AllocError> {
+  const to = f.block(bottom).edges.at(0).block
+  var arguments = Vec<u64>.new(f.allocator())
+  try arguments.pushSlice(f.block(bottom).edges.at(0).arguments.asSlice())
+  for (var at = 0usize; at < arguments.len(); at++) {
+    const number = arguments.asSlice()[at]
+    const id = f.producerOf(number)
+    if (id == NOWHERE || f.instructionRef(id).block != bottom || !isWord(f.kindOf(number))) { continue }
+    for (var yes = 0u64; yes < 2; yes++) {
+      clear(asked)
+      way.clear()
+      if (!(try readNumber(f, number, yes, asked, DEEPEST)) || asked.ranges.isEmpty()) { continue }
+      const top = try climb(f, graph, spent, bottom, to, arguments.asSlice(), at, yes, asked, way)
+      if (way.isEmpty()) { continue }
+      order(asked)
+      const kind = f.kindOf(number)
+      const made = try gather(f, top, way.asSlice(), asked, kind, yes)
+      if (made == none()) { continue }
+      arguments.asMutSlice()[at] = made
+      _ = try moveUp(f, top, way.asSlice())
+      try f.setJump(top, to, arguments.asSlice())
+      spent[top] = true
+      for (var w = 0usize; w < way.len(); w++) { spent[way.asSlice()[w]] = true }
+      return .Ok(true)
+    }
+  }
+  return .Ok(false)
+}
+
+// A chain that ends with a branch in `bottom`.
+fn askBranch(f: &mut SsaFunction, graph: &SsaGraph, spent: &mut [bool], bottom: usize, asked: &mut Asked, way: &mut Vec<usize>) -> Result<bool, AllocError> {
+  if (f.block(bottom).expected != unexpected) { return .Ok(false) }
+  for (var side = 0usize; side < 2; side++) {
+    clear(asked)
+    way.clear()
+    if (!(try readTest(f, f.block(bottom).value, side == 0, asked, DEEPEST))) { continue }
+    const to = f.block(bottom).edges.at(side).block
+    const other = f.block(bottom).edges.at(1 - side).block
+    var arguments = Vec<u64>.new(f.allocator())
+    try arguments.pushSlice(f.block(bottom).edges.at(side).arguments.asSlice())
+    var others = Vec<u64>.new(f.allocator())
+    try others.pushSlice(f.block(bottom).edges.at(1 - side).arguments.asSlice())
+    const top = try climb(f, graph, spent, bottom, to, arguments.asSlice(), NOWHERE, 0, asked, way)
+    if (way.isEmpty()) { continue }
+    order(asked)
+    const isMember = try gather(f, top, way.asSlice(), asked, Kind.unit(), 0)
+    if (isMember == none()) { continue }
+    _ = try moveUp(f, top, way.asSlice())
+    try f.setBranch(top, isMember, to, arguments.asSlice(), other, others.asSlice())
+    spent[top] = true
+    for (var w = 0usize; w < way.len(); w++) { spent[way.asSlice()[w]] = true }
+    return .Ok(true)
+  }
+  return .Ok(false)
+}
+
+// Writes the question ahead of instruction `like`, which answers the same: with a flag, or with `yes` for the members.
+fn writeAt(f: &mut SsaFunction, block: usize, at: usize, like: usize, asked: &Asked, yes: u64) -> Result<u64, AllocError> {
+  const kind = f.instructionRef(like).kind
+  const isFlag = !Type.isVariant(&f.instructionRef(like).operation, .Select)
+  var out = Writer { .f = f, .block = block, .at = at, .like = like }
+  const answer = try write(&mut out, asked, false)
+  if (answer.flag == none() || (isFlag && yes == 1)) { return .Ok(answer.flag) }
+  return out.choose(answer, kind, yes)
+}
+
+/// Asks once where a chain of branches, or of choices within a block, asks whether a number is one of several. Answers whether
+/// there was any. Blocks that nothing reaches are gone then, and `graph` describes what is left.
+pub fn ask(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
+  if (f.hasIndirectBranch()) { return .Ok(false) }
+  const a = f.allocator()
+  var asked = Asked { .root = none(), .ranges = Vec<Range>.new(a) }
+  var way = Vec<usize>.new(a)
+  var spent = Vec<bool>.new(a)
+  const count = f.blockCount()
+  var changed = false
+  // The last of a chain has all of it, and stands behind the others as a rule.
+  for (var b = count - 1; b > 0; b--) {
+    const exit = f.block(b).exit
+    if ((exit != BlockExit.Jump && exit != BlockExit.Branch) || !graph.reaches(b) || graph.predecessorsOf(b).len != 1 || !isQuiet(f, b)) { continue }
+    const above = f.block(graph.predecessorsOf(b)[0]).exit
+    if (above != BlockExit.Branch && above != BlockExit.Switch) { continue }
+    if (spent.isEmpty()) { try spent.pushRepeated(false, count) }
+    if (spent.asSlice()[b]) { continue }
+    if (exit == BlockExit.Branch) {
+      if (try askBranch(f, graph, spent.asMutSlice(), b, &mut asked, &mut way)) { changed = true }
+    } else if (try askNumber(f, graph, spent.asMutSlice(), b, &mut asked, &mut way)) { changed = true }
+  }
+  // Choices that are in one block already. The last one comes first, and those ahead of it have no use then.
+  var uses = Vec<usize>.new(a)
+  for (var b = 0usize; b < count; b++) {
+    if (!graph.reaches(b) || (!spent.isEmpty() && spent.asSlice()[b])) { continue }
+    for (var n = f.block(b).instructions.len(); n > 0; n--) {
+      const at = n - 1
+      if (at >= f.block(b).instructions.len()) { continue }
+      const id = f.block(b).instructions.asSlice()[at]
+      const isChoice = Type.isVariant(&f.instructionRef(id).operation, .Select)
+      const isBoth = Type.isVariant(&f.instructionRef(id).operation, .Binary) && f.instructionRef(id).kind.equals(Kind.flag())
+      const kind = f.instructionRef(id).kind
+      if (f.instructionRef(id).removed || (!isChoice && !isBoth) || (isChoice && !isWord(kind))) { continue }
+      const result = f.instructionRef(id).result
+      if (uses.isEmpty()) { uses = try f.liveUseCounts() }
+      if (@cast<usize>(result) < uses.len() && uses.asSlice()[@cast<usize>(result)] == 0) { continue }
+      for (var yes = 0u64; yes < 2; yes++) {
+        clear(&mut asked)
+        const isRead = isChoice ? try readNumber(f, result, yes, &mut asked, DEEPEST) : try readTest(f, result, yes == 1, &mut asked, DEEPEST)
+        if (!isRead || asked.ranges.len() < 2) { continue }
+        order(&mut asked)
+        const made = try writeAt(f, b, at, id, &asked, yes)
+        if (made == none()) { continue }
+        f.replaceAllUses(result, made)
+        changed = true
+        uses.clear()
+        break
+      }
+    }
+  }
+  if (changed) {
+    _ = try f.compact()
+    _ = try graph.follow(f)
+  }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  fn testCount(f: &SsaFunction, operation: Binary) -> usize {
+    var count = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        if let Operation.Binary { operation: how } = f.instructionRef(ids[i]).operation { if (how == operation) { count++ } }
+      }
+    }
+    return count
+  }
+
+  fn testBranches(f: &SsaFunction) -> usize {
+    var count = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) { if (f.block(b).exit == BlockExit.Branch) { count++ } }
+    return count
+  }
+}
+
+test "backend.ssa_member_sets asks for a bit where three numbers are close" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  // `c == 97 || c == 102 || c == 111` as the number that C makes of it; 1: the last is far away; 2: one way brings 2; 3: a
+  // division on the way; 4: another number is asked about last; 5: a branch is known to be rare.
+  for (var variant = 0usize; variant < 6; variant++) {
+    var f = expectOk(SsaFunction.make(a, "vowel", 64))
+    f.setResult(word)
+    const c = expectOk(f.argument(word))
+    const d = expectOk(f.argument(word))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const answer = expectOk(f.addParameter(3, word))
+    const numbers: [3]i64 = { 97, 102, variant == 1 ? 300 : 111 }
+    const nothing: &[u64] = {}
+    for (var n = 0usize; n < 2; n++) {
+      f.startBlock(n)
+      const bound = expectOk(f.integer(32, numbers[n]))
+      const isIt = expectOk(f.compare(Predicate.Eq, c, bound))
+      const yes: [1]u64 = { expectOk(f.integer(32, variant == 2 && n == 1 ? 2 : 1)) }
+      _ = expectOk(f.branchWith(isIt, 3, yes[..], n + 1, nothing))
+      if (variant == 5) { f.setBranchExpectation(n, expectFalse) }
+    }
+    f.startBlock(2)
+    if (variant == 3) { _ = expectOk(f.binary(Binary.SDiv, c, d)) }
+    const bound = expectOk(f.integer(32, numbers[2]))
+    const isLast = expectOk(f.compare(Predicate.Eq, variant == 4 ? d : c, bound))
+    const last: [1]u64 = { expectOk(f.cast(Cast.ZExt, isLast, word)) }
+    _ = expectOk(f.jumpWith(3, last[..]))
+    f.startBlock(3)
+    _ = expectOk(f.ret(answer))
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(ask(&mut f, &mut graph)) == (variant < 2))
+    f.sweep()
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(testBranches(&f) == (variant < 2 ? 0usize : 2usize))
+    expectTrue(testCount(&f, Binary.LShr) == (variant == 0 ? 1usize : 0usize))
+    expectTrue(testCount(&f, Binary.Or) == (variant == 1 ? 2usize : 0usize))
+  }
+}
+
+test "backend.ssa_member_sets asks once for letters of both cases" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  // A branch to one place for `c - 97 <= 25` and for `c - 65 <= 25`; 1: ranges that do not differ in one bit; 2: a line feed
+  // and a zero, which are single numbers; 3: the second the other way round, for all but these.
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "letter", 64))
+    f.setResult(word)
+    const c = expectOk(f.argument(word))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const starts: [2]i64 = { variant == 2 ? 10 : 97, variant == 1 ? 60 : variant == 2 ? 0 : 65 }
+    const span = expectOk(f.integer(32, variant == 2 ? 0 : 25))
+    for (var n = 0usize; n < 2; n++) {
+      f.startBlock(n)
+      const start = expectOk(f.integer(32, starts[n]))
+      const from = expectOk(f.binary(Binary.Sub, c, start))
+      const isOver = variant == 3 && n == 1
+      const isIn = expectOk(f.compare(isOver ? Predicate.Ugt : Predicate.Ule, from, span))
+      _ = expectOk(f.branchIf(isIn, isOver ? 2 : 3, n == 0 ? 1 : isOver ? 3 : 2))
+    }
+    for (var n = 2usize; n < 4; n++) {
+      f.startBlock(n)
+      const answer = expectOk(f.integer(32, n == 2 ? 7 : 9))
+      _ = expectOk(f.ret(answer))
+    }
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(ask(&mut f, &mut graph)) == (variant != 2))
+    f.sweep()
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(testBranches(&f) == (variant == 2 ? 2usize : 1usize))
+    expectTrue(testCount(&f, Binary.And) == (variant == 0 || variant == 3 ? 1usize : 0usize))
+  }
+}
+
+test "backend.ssa_member_sets reads choices, bounds with a sign and the opposite" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  // `c - 48 <= 9 ? 1 : (c >= 65 && c <= 70) || c == 95`; 1: turned round, 0 for the members; 2: bounds of another number.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(a, "digit", 64))
+    f.setResult(word)
+    const c = expectOk(f.argument(word))
+    const d = expectOk(f.argument(word))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const isNot = variant == 1
+    const start = expectOk(f.integer(32, 48))
+    const nine = expectOk(f.integer(32, 9))
+    const from = expectOk(f.binary(Binary.Sub, c, start))
+    const isDigit = expectOk(f.compare(Predicate.Ule, from, nine))
+    const low = expectOk(f.integer(32, 65))
+    const high = expectOk(f.integer(32, 70))
+    const asked = variant == 2 ? d : c
+    const isFrom = expectOk(f.compare(isNot ? Predicate.Slt : Predicate.Sge, asked, low))
+    const isTo = expectOk(f.compare(isNot ? Predicate.Sgt : Predicate.Sle, asked, high))
+    const isLetter = expectOk(f.binary(isNot ? Binary.Or : Binary.And, isFrom, isTo))
+    const line = expectOk(f.integer(32, 95))
+    const isLine = expectOk(f.compare(isNot ? Predicate.Ne : Predicate.Eq, c, line))
+    const isOther = expectOk(f.binary(isNot ? Binary.And : Binary.Or, isLetter, isLine))
+    const other = expectOk(f.cast(Cast.ZExt, isOther, word))
+    const yes = expectOk(f.integer(32, isNot ? 0 : 1))
+    const answer = expectOk(f.select(isDigit, yes, other))
+    _ = expectOk(f.ret(answer))
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(ask(&mut f, &mut graph)) == (variant < 2))
+    f.sweep()
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(testCount(&f, Binary.LShr) == (variant < 2 ? 1usize : 0usize))
+  }
+}
