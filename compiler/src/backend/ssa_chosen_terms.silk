@@ -1,0 +1,249 @@
+//! Chooses what to add to a running total, not which total to go on with.
+//!
+//! `if (wanted) total += x` becomes `total = select(wanted, total + x, total)`. Each turn then waits for an addition and
+//! a choice, one after the other, before the next one starts. [`choose`] turns that into `total += select(wanted, x, 0)`:
+//! the choice only needs the turn's own values, and the turns are tied together by the addition alone. LLVM does this in
+//! `InstCombinerImpl::foldSelectIntoOp`. Two ways on that both change the total, as in
+//! `select(wanted, total + x, total + y)`, become `total + select(wanted, x, y)`, as in `foldSelectOpOp`.
+//!
+//! # Details
+//! The total must go around a loop, as the choice needs a zero in a register that it did not need before. What is added
+//! must not be a constant: `total + 3` takes no time worth saving and no register. And the condition must not depend on
+//! the total, or the longest way around the loop gets longer. Integers only.
+import backend.ssa_function { Binary, Definition, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_verification as ssa_verification
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing as testing
+
+const NOTHING: usize = ~0usize
+// How many instructions a search looks at.
+const MOST: usize = 48
+
+// A loop, by its header, and the total that goes around it.
+struct Loop { header: usize, total: u64 }
+
+fn binaryOf(f: &SsaFunction, id: usize) -> Option<Binary> {
+  if (id == NOTHING) { return .None }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    if (operation == Binary.Add || operation == Binary.Sub || operation == Binary.Or || operation == Binary.Xor) { return .Some(operation) }
+  }
+  return .None
+}
+
+fn isSum(f: &SsaFunction, id: usize) -> bool {
+  if let .Some(_) = binaryOf(f, id) { return true }
+  return false
+}
+
+// Which operand of `id` is `total`, if it is one that the operation adds something to.
+fn sideOf(f: &SsaFunction, id: usize, total: u64) -> usize {
+  const ops = f.operandsOf(id)
+  if (ops[0] == ops[1]) { return NOTHING }
+  if (ops[0] == total) { return 0 }
+  if let .Some(operation) = binaryOf(f, id) { if (operation == Binary.Sub) { return NOTHING } }
+  return ops[1] == total ? 1 : NOTHING
+}
+
+// Whether `id` runs in each turn of the loop that gets to it, and not before the loop.
+fn isInside(f: &SsaFunction, graph: &SsaGraph, x: &Loop, id: usize) -> bool {
+  const block = f.instructionRef(id).block
+  return graph.reaches(block) && graph.dominates(x.header, block)
+}
+
+// The total that `choice` goes on with, where one of its ways or both are operations on it that nothing else reads.
+fn totalOf(f: &SsaFunction, uses: &[usize], choice: usize) -> u64 {
+  const ops = f.operandsOf(choice)
+  const yes = f.producerOf(ops[1])
+  const no = f.producerOf(ops[2])
+  const isYes = isSum(f, yes) && uses[@cast<usize>(ops[1])] == 1
+  const isNo = isSum(f, no) && uses[@cast<usize>(ops[2])] == 1
+  if (isYes && sideOf(f, yes, ops[2]) != NOTHING) { return ops[2] }
+  if (isNo && sideOf(f, no, ops[1]) != NOTHING) { return ops[1] }
+  if (!isYes || !isNo) { return none() }
+  const both = f.operandsOf(yes)
+  for (var i = 0usize; i < 2; i++) {
+    if (sideOf(f, yes, both[i]) != NOTHING && sideOf(f, no, both[i]) != NOTHING) { return both[i] }
+  }
+  return none()
+}
+
+// Goes back from `value` to the loop's total, through additions and choices. Notes the choices.
+fn trace(f: &SsaFunction, graph: &SsaGraph, uses: &[usize], x: &Loop, value: u64, left: &mut usize, found: &mut Vec<usize>) -> Result<bool, AllocError> {
+  if (value == x.total) { return .Ok(true) }
+  const id = f.producerOf(value)
+  if (*left == 0 || id == NOTHING || !isInside(f, graph, x, id)) { return .Ok(false) }
+  *left = *left - 1
+  const ops = f.operandsOf(id)
+  if let Operation.Select = f.instructionRef(id).operation {
+    const total = totalOf(f, uses, id)
+    if (total == none()) { return .Ok(false) }
+    _ = try found.push(id)
+    return trace(f, graph, uses, x, total, left, found)
+  }
+  if let .Some(operation) = binaryOf(f, id) {
+    const before = found.len()
+    if (try trace(f, graph, uses, x, ops[0], left, found)) { return .Ok(true) }
+    found.truncate(before)
+    return operation == Binary.Sub ? .Ok(false) : trace(f, graph, uses, x, ops[1], left, found)
+  }
+  return .Ok(false)
+}
+
+// Whether `value` may depend on what the loop's total is in this turn. True if that takes long to find out.
+fn mayDepend(f: &SsaFunction, graph: &SsaGraph, x: &Loop, value: u64, left: &mut usize) -> bool {
+  if (value == x.total) { return true }
+  if (f.isConstant(value)) { return false }
+  const id = f.producerOf(value)
+  if (id == NOTHING) {
+    // What another header of the loop or the join of two ways passes on can come from the total.
+    const known = f.valueRef(value)
+    return known.definition == Definition.Parameter && known.owner != x.header && graph.dominates(x.header, known.owner)
+  }
+  if (!isInside(f, graph, x, id)) { return false }
+  if (*left == 0) { return true }
+  *left = *left - 1
+  const ops = f.operandsOf(id)
+  for (var i = 0usize; i < ops.len; i++) { if (mayDepend(f, graph, x, ops[i], left)) { return true } }
+  return false
+}
+
+// What `way` adds to `total`: nothing, or what its operation has beside the total.
+fn termOf(f: &mut SsaFunction, way: u64, total: u64, kind: Kind) -> Result<u64, AllocError> {
+  if (way == total) { return f.constant(kind, 0) }
+  const id = f.producerOf(way)
+  const side = sideOf(f, id, total)
+  return .Ok(f.operandsOf(id)[1 - side])
+}
+
+fn rewrite(f: &mut SsaFunction, choice: usize, total: u64, uses: &mut Vec<usize>) -> Result<bool, AllocError> {
+  const result = f.instructionRef(choice).result
+  const block = f.instructionRef(choice).block
+  const place = f.instructionRef(choice).place
+  const kind = f.kindOf(result)
+  const ops: [3]u64 = { f.operandsOf(choice)[0], f.operandsOf(choice)[1], f.operandsOf(choice)[2] }
+  var operation = Binary.Add
+  var isSame = true
+  if (ops[1] != total) { if let .Some(one) = binaryOf(f, f.producerOf(ops[1])) { operation = one } }
+  if (ops[2] != total) {
+    if let .Some(other) = binaryOf(f, f.producerOf(ops[2])) {
+      isSame = ops[1] == total || other == operation
+      operation = other
+    }
+  }
+  if (!isSame) { return .Ok(false) }
+  const yes = try termOf(f, ops[1], total, kind)
+  const no = try termOf(f, ops[2], total, kind)
+  if (f.isConstant(yes) && f.isConstant(no)) { return .Ok(false) }
+  var at = 0usize
+  const listed = f.block(block).instructions.asSlice()
+  while (at < listed.len && listed[at] != choice) { at++ }
+  const chosen: [3]u64 = { ops[0], yes, no }
+  const term = try f.insertInstruction(block, at, Operation.Select, kind, chosen[..], place)
+  const sum: [2]u64 = { total, term }
+  const next = try f.insertInstruction(block, at + 1, Operation.Binary { .operation = operation }, kind, sum[..], place)
+  try f.replaceAllUses(result, next)
+  f.remove(choice)
+  const more = f.valueCount() - uses.len()
+  _ = try uses.pushRepeated(1, more)
+  const readers = uses.asSlice()[@cast<usize>(result)]
+  uses.asMutSlice()[@cast<usize>(next)] = readers
+  return .Ok(true)
+}
+
+/// Makes the choices described above; answers whether it made any.
+pub fn choose(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (!graph.hasBackEdge()) { return .Ok(false) }
+  const a = f.allocator()
+  var found = Vec<usize>.new(a)
+  var uses = Vec<usize>.new(a)
+  var changed = false
+  const order = graph.reversePostorder()
+  for (var i = 0usize; i < order.len; i++) {
+    const header = order[i]
+    const count = f.block(header).parameters.len()
+    if (count == 0) { continue }
+    const before = graph.predecessorsOf(header)
+    for (var p = 0usize; p < before.len; p++) {
+      if (!graph.dominates(header, before[p])) { continue }
+      const edge = f.block(before[p]).edgeTo(header)
+      if (edge == NOTHING) { continue }
+      for (var n = 0usize; n < count; n++) {
+        const x = Loop { .header = header, .total = f.block(header).parameters.asSlice()[n] }
+        const kind = f.kindOf(x.total)
+        if (!kind.isInteger() || kind.isVector() || (kind.bits != 32 && kind.bits != 64)) { continue }
+        const last = f.block(before[p]).edges.asSlice()[edge].arguments.asSlice()[n]
+        if (f.producerOf(last) == NOTHING) { continue }
+        if (uses.isEmpty()) { uses = try f.useCounts() }
+        found.clear()
+        var left = MOST
+        if (!try trace(f, graph, uses.asSlice(), &x, last, &mut left, &mut found)) { continue }
+        // From the first one on, so that the totals in between are still known.
+        for (var k = found.len(); k > 0; k--) {
+          const choice = found.asSlice()[k - 1]
+          const total = totalOf(f, uses.asSlice(), choice)
+          left = MOST
+          if (total == none() || mayDepend(f, graph, &x, f.operandsOf(choice)[0], &mut left)) { continue }
+          if (try rewrite(f, choice, total, &mut uses)) { changed = true }
+        }
+      }
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "ssa_chosen_terms adds what a condition chooses to a loop's total" {
+  // `total = bit ? total + x : total`. Then with a condition that asks about the total, with a constant, with two
+  // ways that both add, and with a sum that something else reads.
+  for (var round = 0usize; round < 5; round++) {
+    const a = testing.testAlloc()
+    const word = Kind.integer(64)
+    var f = testing.expectOk(SsaFunction.new(a, "sum", 64))
+    const n = testing.expectOk(f.argument(word))
+    const mask = testing.expectOk(f.argument(word))
+    f.setResult(word)
+    _ = testing.expectOk(f.newBlock())
+    const loop = testing.expectOk(f.newBlock())
+    const done = testing.expectOk(f.newBlock())
+    const i = testing.expectOk(f.addParameter(loop, word))
+    const total = testing.expectOk(f.addParameter(loop, word))
+    const zero = testing.expectOk(f.integer(64, 0))
+    const one = testing.expectOk(f.integer(64, 1))
+    f.startBlock(0)
+    const first: [2]u64 = { zero, zero }
+    _ = testing.expectOk(f.jumpWith(loop, first[..]))
+    f.startBlock(loop)
+    const bit = testing.expectOk(f.binary(Binary.And, mask, round == 1 ? total : i))
+    const isSet = testing.expectOk(f.compare(Predicate.Ne, bit, zero))
+    const more = testing.expectOk(f.binary(Binary.Add, total, round == 2 ? one : i))
+    const other = round == 3 ? testing.expectOk(f.binary(Binary.Add, total, mask)) : total
+    const choice = testing.expectOk(f.select(isSet, more, other))
+    const next = testing.expectOk(f.binary(Binary.Add, i, round == 4 ? more : one))
+    const goes = testing.expectOk(f.compare(Predicate.Ult, next, n))
+    const again: [2]u64 = { next, choice }
+    const nothing: [0]u64 = {}
+    _ = testing.expectOk(f.branchWith(goes, loop, again[..], done, nothing[..]))
+    f.startBlock(done)
+    _ = testing.expectOk(f.ret(choice))
+    _ = testing.expectOk(f.finish())
+    const graph = testing.expectOk(SsaGraph.of(a, &f))
+    const isMade = testing.expectOk(choose(&mut f, &graph))
+    testing.expectNone(testing.expectOk(ssa_verification.check(a, &f)))
+    testing.expectTrue(isMade == (round == 0 || round == 3))
+    const last = f.block(loop).edges.asSlice()[0].arguments.asSlice()[1]
+    if (!isMade) {
+      testing.expectEqual(last, choice)
+      continue
+    }
+    const sum = f.operandsOf(f.producerOf(last))
+    testing.expectEqual(sum[0], total)
+    const chosen = f.operandsOf(f.producerOf(sum[1]))
+    testing.expectEqual(chosen[0], isSet)
+    testing.expectEqual(chosen[1], i)
+    testing.expectEqual(chosen[2], round == 3 ? mask : zero)
+    testing.expectEqual(f.block(done).value, last)
+  }
+}
