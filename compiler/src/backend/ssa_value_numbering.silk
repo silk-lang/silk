@@ -1300,6 +1300,184 @@ fn foldFlagTest(state: &mut Numbering, uses: &mut Vec<usize>, f: &mut SsaFunctio
   return .Ok(added)
 }
 
+// The binary operation that gives `value`, with its operands.
+struct Made { isKnown: bool, operation: Binary, left: u64, right: u64 }
+
+fn madeBy(state: &Numbering, f: &SsaFunction, value: u64) -> Made {
+  const nothing: Made = { .isKnown = false, .operation = Binary.Add, .left = noValue, .right = noValue }
+  if (f.isConstant(value)) { return nothing }
+  const id = f.producerOf(value)
+  if (id == ~0usize || f.instructionRef(id).removed) { return nothing }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const operands = f.operandsOf(id)
+    return { .isKnown = true, .operation = operation, .left = resolve(state, operands[0]), .right = resolve(state, operands[1]) }
+  }
+  return nothing
+}
+
+fn isNumber(f: &SsaFunction, value: u64, number: u64, bits: usize) -> bool {
+  return f.isBits(value) && masked(f.constantOf(value).low, bits) == masked(number, bits)
+}
+
+// The divisor when `value` is `x` rounded to zero, to a multiple of a power of two, as `strengthReduceSignedDivRem` leaves it. Or 0.
+fn roundingOf(state: &Numbering, f: &SsaFunction, value: u64, x: u64) -> u64 {
+  const bits = f.kindOf(value).bits
+  const cut = madeBy(state, f, value)
+  if (!cut.isKnown || cut.operation != Binary.And || !f.isBits(cut.right)) { return 0 }
+  const d = masked(0 - f.constantOf(cut.right).low, bits)
+  if (d < 2 || (d & (d - 1)) != 0 || d >= 1u64 << @cast<u32>(bits - 1)) { return 0 }
+  const sum = madeBy(state, f, cut.left)
+  if (!sum.isKnown || sum.operation != Binary.Add) { return 0 }
+  const bias = madeBy(state, f, sum.left == x ? sum.right : sum.left)
+  if ((sum.left != x && sum.right != x) || !bias.isKnown || bias.operation != Binary.LShr) { return 0 }
+  const top = @cast<u64>(bits - 1)
+  if (d == 2) { return bias.left == x && isNumber(f, bias.right, top, bits) ? d : 0 }
+  const sign = madeBy(state, f, bias.left)
+  const isSign = sign.isKnown && sign.operation == Binary.AShr && sign.left == x && isNumber(f, sign.right, top, bits)
+  return isSign && isNumber(f, bias.right, @cast<u64>(bits) - @cast<u64>(ctz64(d)), bits) ? d : 0
+}
+
+// Whether bit `at` of the integer `value` is zero whatever the program does.
+fn isZeroAt(state: &Numbering, f: &SsaFunction, value: u64, at: usize, depth: usize) -> bool {
+  const x = resolve(state, value)
+  if (f.isBits(x)) { return at < 64 && (f.constantOf(x).low >> @cast<u64>(at) & 1) == 0 }
+  const from = f.producerOf(x)
+  if (from == ~0usize || depth == 0) { return false }
+  const ops = f.operandsOf(from)
+  match f.instructionRef(from).operation {
+    Operation.Select => { return isZeroAt(state, f, ops[1], at, depth - 1) && isZeroAt(state, f, ops[2], at, depth - 1) },
+    Operation.Cast { operation } => {
+      const bits = f.kindOf(ops[0]).bits
+      return operation == Cast.ZExt && !f.kindOf(x).isVector() && (at >= bits || isZeroAt(state, f, ops[0], at, depth - 1))
+    },
+    Operation.Binary { operation } => {
+      if (operation == Binary.And) { return isZeroAt(state, f, ops[0], at, depth - 1) || isZeroAt(state, f, ops[1], at, depth - 1) }
+      if (operation == Binary.Or || operation == Binary.Xor) { return isZeroAt(state, f, ops[0], at, depth - 1) && isZeroAt(state, f, ops[1], at, depth - 1) }
+      if (operation != Binary.Shl && operation != Binary.LShr) { return false }
+      const by = resolve(state, ops[1])
+      if (!f.isBits(by) || f.constantOf(by).low >= @cast<u64>(f.kindOf(x).bits)) { return false }
+      const amount = @cast<usize>(f.constantOf(by).low)
+      if (operation == Binary.Shl) { return at < amount || isZeroAt(state, f, ops[0], at - amount, depth - 1) }
+      return at + amount >= f.kindOf(x).bits || isZeroAt(state, f, ops[0], at + amount, depth - 1)
+    },
+    _ => { return false },
+  }
+}
+
+// A test of one bit goes back to the number that the bit comes from, past sums without carry that leave it alone. With
+// `h = h >> 1 ^ (h & 1 ? 0xedb88320 : 0)` eight times over, the first tests all ask the same number, and none waits for the one
+// before it. LLVM's `SimplifyDemandedBits` and `computeKnownBits` see that.
+fn foldTracedBit(state: &mut Numbering, f: &mut SsaFunction, block: usize, position: usize, instruction: usize) -> Result<usize, AllocError> {
+  const inst = f.instructionRef(instruction)
+  const pred = match inst.operation {
+    Operation.Compare { predicate } => predicate,
+    _ => { return .Ok(0) },
+  }
+  if (inst.removed || inst.kind.isVector() || (pred != Predicate.Eq && pred != Predicate.Ne)) { return .Ok(0) }
+  const place = inst.place
+  const right = resolve(state, f.operandsOf(instruction)[1])
+  const cut = madeBy(state, f, f.operandsOf(instruction)[0])
+  if (!cut.isKnown || cut.operation != Binary.And || !f.isBits(right) || f.constantOf(right).low != 0 || !f.isBits(cut.right)) { return .Ok(0) }
+  const mask = f.constantOf(cut.right).low
+  const kind = f.kindOf(cut.left)
+  if (mask == 0 || (mask & (mask - 1)) != 0 || !kind.isInteger() || kind.isVector() || kind.bits > 64) { return .Ok(0) }
+  var at = @cast<usize>(@ctz(mask))
+  var x = cut.left
+  // Where the last sum that was passed led to.
+  var found = none()
+  var foundAt = 0usize
+  for (var steps = 0usize; steps < 24; steps++) {
+    const next = madeBy(state, f, x)
+    if (!next.isKnown || f.kindOf(next.left).bits != kind.bits) { break }
+    if (next.operation == Binary.LShr || next.operation == Binary.Shl) {
+      if (!f.isBits(next.right)) { break }
+      const amount = f.constantOf(next.right).low
+      if (amount >= @cast<u64>(kind.bits)) { break }
+      if (next.operation == Binary.LShr) {
+        at += @cast<usize>(amount)
+        if (at >= kind.bits) { break }
+      } else {
+        if (at < @cast<usize>(amount)) { break }
+        at -= @cast<usize>(amount)
+      }
+      x = resolve(state, next.left)
+      if (found != none()) {
+        found = x
+        foundAt = at
+      }
+      continue
+    }
+    if (next.operation != Binary.Xor && next.operation != Binary.Or) { break }
+    if (isZeroAt(state, f, next.right, at, 4)) { x = resolve(state, next.left) }
+    else if (isZeroAt(state, f, next.left, at, 4)) { x = resolve(state, next.right) }
+    else { break }
+    found = x
+    foundAt = at
+  }
+  if (found == none() || f.isConstant(found)) { return .Ok(0) }
+  const bit = try f.constant(kind, 1u64 << @cast<u64>(foundAt))
+  _ = try grow(state, bit)
+  const kept = try insert2(f, block, position, Operation.Binary { .operation = Binary.And }, kind, found, bit, place)
+  _ = try grow(state, kept)
+  _ = try replace2(f, instruction, Operation.Compare { .predicate = pred }, kept, right)
+  state.changed = true
+  return .Ok(1)
+}
+
+// `x % 2^k == c` of a number with a sign asks for its low bits, and for its sign where `c` is not 0.
+fn foldLowBitsTest(state: &mut Numbering, uses: &mut Vec<usize>, f: &mut SsaFunction, block: usize, position: usize, instruction: usize) -> Result<usize, AllocError> {
+  const inst = f.instructionRef(instruction)
+  const pred = match inst.operation {
+    Operation.Compare { predicate } => predicate,
+    _ => { return .Ok(0) },
+  }
+  if (inst.removed || inst.kind.isVector() || (pred != Predicate.Eq && pred != Predicate.Ne)) { return .Ok(0) }
+  const place = inst.place
+  var x = resolve(state, f.operandsOf(instruction)[0])
+  const right = resolve(state, f.operandsOf(instruction)[1])
+  const kind = f.kindOf(x)
+  if (!kind.isInteger() || kind.isVector() || kind.bits < 8 || kind.bits > 64) { return .Ok(0) }
+  const bits = kind.bits
+  var d = 0u64
+  var wanted = 0u64
+  if (f.isBits(right)) {
+    const rest = madeBy(state, f, x)
+    if (!rest.isKnown || rest.operation != Binary.Sub) { return .Ok(0) }
+    wanted = masked(f.constantOf(right).low, bits)
+    d = roundingOf(state, f, rest.right, rest.left)
+    if (d != 0 && wanted != 0) {
+      if (uses.len() == 0) { *uses = try f.useCounts() }
+      if (@cast<usize>(x) >= uses.len() || uses.asSlice()[@cast<usize>(x)] != 1) { return .Ok(0) }
+    }
+    x = rest.left
+  } else {
+    d = roundingOf(state, f, right, x)
+    if (d == 0) {
+      d = roundingOf(state, f, x, right)
+      x = right
+    }
+  }
+  if (d == 0) { return .Ok(0) }
+  var mask = d - 1
+  if (wanted != 0) {
+    const sign = 1u64 << @cast<u32>(bits - 1)
+    const isBelow = (wanted & sign) != 0
+    const size = isBelow ? masked(0 - wanted, bits) : wanted
+    if (size >= d) { return .Ok(0) }
+    mask = mask | sign
+    wanted = isBelow ? (wanted & (d - 1)) | sign : wanted
+  }
+  const low = try f.constant(kind, mask)
+  _ = try grow(state, low)
+  const kept = try insert2(f, block, position, Operation.Binary { .operation = Binary.And }, kind, x, low, place)
+  _ = try grow(state, kept)
+  const number = try f.constant(kind, wanted)
+  _ = try grow(state, number)
+  _ = try replace2(f, instruction, Operation.Compare { .predicate = pred }, kept, number)
+  state.changed = true
+  return .Ok(1)
+}
+
 // Replace constant unsigned division, remainder and product tests while the original
 // arithmetic is still visible, before lowering it to machine operations.
 fn foldArithmeticTest(state: &mut Numbering, uses: &mut Vec<usize>, f: &mut SsaFunction, block: usize, position: usize, instruction: usize) -> Result<usize, AllocError> {
@@ -1462,6 +1640,8 @@ fn visitBlock(state: &mut Numbering, window: &mut Window, maskUses: &mut Vec<usi
       },
       Operation.Compare { .. } => {
         added = try foldArithmeticTest(state, maskUses, function, block, at, instruction)
+        if (added == 0) { added = try foldLowBitsTest(state, maskUses, function, block, at, instruction) }
+        if (added == 0) { added = try foldTracedBit(state, function, block, at, instruction) }
         added = added + try foldBitfieldCompare(state, window, function, graph, block, at + added, instruction)
         if (isMadeOfTwo(function, instruction)) { added = added + try foldFlagTest(state, maskUses, function, block, at + added, instruction) }
       },
@@ -7355,7 +7535,7 @@ fn magicBelow(active: usize, d: u64) -> MagicUnsigned {
   return MagicUnsigned { .ok = false, .multiplier = 0, .shift = 0usize, .add = false }
 }
 
-// The multiplier for numbers of `bits` bits with the highest one clear, by an odd `d` over 1. It fits: for
+// The multiplier for numbers of `bits` bits with the highest one clear, by a `d` that is no power of two. It fits: for
 // `2^s < d` it is `2^(bits + s) / d` rounded up, off by less than `d`, so by no more than `2^(s + 1)`.
 fn magicWithRoom(bits: usize, d: u64) -> MagicUnsigned {
   const s = 63usize - @cast<usize>(@clz(d))
@@ -7413,6 +7593,125 @@ fn computeMagicSigned(bits: usize, dBits: u64) -> MagicSigned {
   return MagicSigned { .ok = false, .multiplier = 0, .shift = 0usize }
 }
 
+/// Asks `x % d == 0` of numbers with a sign without the remainder, as LLVM's `prepareSREMEqFold` does. With `d = odd * 2^s`,
+/// the product with the inverse of `odd` is the quotient for multiples of `odd` and for nothing else a number that near
+/// to zero. Adding the largest quotient makes it a range from zero, and turning `s` low bits to the top asks for them too.
+/// Numbers without a sign are done by `foldArithmeticTest`. `isForLanes` leaves those to the vectors that fit in narrow lanes.
+pub fn askForMultiples(function: &mut SsaFunction, has64: bool, isForLanes: bool) -> Result<bool, AllocError> {
+  var uses = Vec<usize>.new(function.allocator())
+  var changed = false
+  for (var block = 0usize; block < function.blockCount(); block++) {
+    for (var at = 0usize; at < function.block(block).instructions.len(); at++) {
+      const id = function.block(block).instructions.asSlice()[at]
+      const asked = match function.instructionRef(id).operation {
+        Operation.Compare { predicate } => predicate,
+        _ => { continue },
+      }
+      if (asked != Predicate.Eq && asked != Predicate.Ne) { continue }
+      const rest = function.operandsOf(id)[0]
+      const zero = function.operandsOf(id)[1]
+      const kind = function.kindOf(rest)
+      if (kind.isVector() || !kind.isInteger() || (kind.bits != 32 && !(kind.bits == 64 && has64)) || !function.isBits(zero)
+        || function.constantOf(zero).low != 0 || function.isConstant(rest)) { continue }
+      const from = function.producerOf(rest)
+      if (from == ~0usize) { continue }
+      const division = match function.instructionRef(from).operation {
+        Operation.Binary { operation } => operation,
+        _ => { continue },
+      }
+      const x = function.operandsOf(from)[0]
+      const by = function.operandsOf(from)[1]
+      if (division != Binary.SRem || !function.isBits(by)) { continue }
+      const bits = kind.bits
+      const half = 1u64 << @cast<u32>(bits - 1)
+      const number = masked(function.constantOf(by).low, bits)
+      const d = number >= half ? masked(0 - number, bits) : number
+      if (d < 3 || d >= half || (d & (d - 1)) == 0) { continue }
+      if (isForLanes && !function.isConstant(x)) {
+        const source = function.producerOf(x)
+        if (source != ~0usize) {
+          if let Operation.Cast { .. } = function.instructionRef(source).operation {
+            if (function.kindOf(function.operandsOf(source)[0]).bits <= 16) { continue }
+          }
+        }
+      }
+      if (uses.len() == 0) { uses = try function.useCounts() }
+      if (@cast<usize>(rest) >= uses.len() || uses.asSlice()[@cast<usize>(rest)] != 1) { continue }
+      const place = function.instructionRef(id).place
+      const shift = @cast<u64>(@ctz(d))
+      const odd = d >> shift
+      const isPlain = ssa_folding.activeBits(function, x) < bits
+      const factor = try function.constant(kind, ssa_folding.inverseOdd(odd, bits))
+      var value = try insert2(function, block, at, Operation.Binary { .operation = Binary.Mul }, kind, x, factor, place)
+      at++
+      var most = masked(~0u64, bits) / d
+      if (!isPlain) {
+        const largest = (((half - 1) / odd) >> shift) << shift
+        const more = try function.constant(kind, largest)
+        value = try insert2(function, block, at, Operation.Binary { .operation = Binary.Add }, kind, value, more, place)
+        at++
+        most = (largest * 2) >> shift
+      }
+      if (shift != 0) {
+        const count = try function.constant(kind, shift)
+        value = try insert2(function, block, at, Operation.Rotate { .left = false }, kind, value, count, place)
+        at++
+      }
+      const bound = try function.constant(kind, most)
+      _ = try replace2(function, id, Operation.Compare { .predicate = asked == Predicate.Eq ? Predicate.Ule : Predicate.Ugt }, value, bound)
+      changed = true
+    }
+  }
+  if (changed) { function.sweep() }
+  return .Ok(changed)
+}
+
+// How many of its lowest bits each parameter of a block can have set, by what the edges pass to it. A loop that goes on
+// with a remainder passes one each turn, whatever the last one was.
+fn passedBits(function: &SsaFunction, graph: &SsaGraph) -> Result<Vec<u8>, AllocError> {
+  var most = Vec<u8>.new(function.allocator())
+  _ = try most.pushRepeated(0, function.valueCount())
+  const order = graph.reversePostorder()
+  for (var i = 0usize; i < order.len; i++) {
+    const edges = function.block(order[i]).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      const taken = function.block(edges[e].block).parameters.asSlice()
+      for (var n = 0usize; n < passed.len; n++) {
+        // A loop that leaves a number alone passes the parameter itself.
+        if (passed[n] == taken[n]) { continue }
+        const active = @cast<u8>(ssa_folding.activeBits(function, passed[n]))
+        const at = @cast<usize>(taken[n])
+        if (active > most.asSlice()[at]) { most.asMutSlice()[at] = active }
+      }
+    }
+  }
+  return .Ok(most)
+}
+
+// As `activeBits`, with what `passedBits` found of parameters, for sums and products of them too.
+fn activeWith(function: &SsaFunction, most: &[u8], value: u64, depth: usize) -> usize {
+  const known = ssa_folding.activeBits(function, value)
+  const kind = function.kindOf(value)
+  if (function.isConstant(value) || kind.isVector() || !kind.isInteger() || kind.bits > 64) { return known }
+  const from = function.producerOf(value)
+  if (from == ~0usize) {
+    if (function.value(value).definition != Definition.Parameter || @cast<usize>(value) >= most.len) { return known }
+    const passed = @cast<usize>(most[@cast<usize>(value)])
+    return passed < known ? passed : known
+  }
+  if (depth == 0) { return known }
+  if let Operation.Binary { operation } = function.instructionRef(from).operation {
+    if (operation == Binary.Add || operation == Binary.Mul) {
+      const a = activeWith(function, most, function.operandsOf(from)[0], depth - 1)
+      const b = activeWith(function, most, function.operandsOf(from)[1], depth - 1)
+      const sum = operation == Binary.Mul ? a + b : (a > b ? a : b) + 1
+      return sum < known ? sum : known
+    }
+  }
+  return known
+}
+
 /// Strength-reduces 32-bit and (when `allow64` is true, i.e. native 64-bit targets with
 /// `UMulHi`/`SMulHi`) 64-bit constant `UDiv`/`URem`/`SDiv`/`SRem` by any non-zero non-power-of-2
 /// divisor using exact Granlund-Montgomery magic multiplication. Running before Phase 2 GVN lets
@@ -7426,6 +7725,8 @@ pub fn strengthReduceDivisions(
   var changed = false
   // The value that takes the place of each result, all at once in the end.
   var replacements = Vec<u64>.new(function.allocator())
+  // Worked out with the first division that asks, before any goes.
+  var most = Vec<u8>.new(function.allocator())
   var bi = 0usize
   while (bi < order.len) {
     const block = order[bi]
@@ -7514,11 +7815,14 @@ pub fn strengthReduceDivisions(
           pos = pos + 1usize
           continue
         }
-        const active = ssa_folding.activeBits(function, left)
+        if (most.isEmpty()) { most = try passedBits(function, graph) }
+        const active = activeWith(function, most.asSlice(), left, 4)
         const narrow = active < bits ? magicBelow(active, d) : MagicUnsigned { .ok = false, .multiplier = 0, .shift = 0usize, .add = false }
         // Dividing by the power of two in the divisor first leaves room for the whole multiplier.
         var dividend = left
-        if (!narrow.ok && mg.add && (d & 1) == 0) {
+        if (!narrow.ok && mg.add && active < bits) {
+          mg = magicWithRoom(bits, d)
+        } else if (!narrow.ok && mg.add && (d & 1) == 0) {
           const early = @cast<u64>(@ctz(d))
           mg = magicWithRoom(bits, d >> @cast<u32>(early))
           const by = try function.constant(kind, early)
@@ -7723,6 +8027,37 @@ pub fn strengthReduceDivisions(
     function.sweep()
   }
   return .Ok(changed)
+}
+
+test "ssa_value_numbering askForMultiples asks for a range instead of a remainder" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  var f = expectOk(SsaFunction.new(a, "multiples", 64))
+  const x = expectOk(f.argument(word))
+  f.setResult(Kind.flag())
+  const twelve = expectOk(f.integer(32, 12))
+  const zero = expectOk(f.integer(32, 0))
+  const rest = expectOk(f.binary(Binary.SRem, x, twelve))
+  const isWhole = expectOk(f.compare(Predicate.Eq, rest, zero))
+  _ = expectOk(f.ret(isWhole))
+  _ = expectOk(f.finish())
+  expectTrue(expectOk(askForMultiples(&mut f, false, false)))
+  expectNone(expectOk(ssa_verification.check(a, &f)))
+  const asked = f.producerOf(isWhole)
+  if let Operation.Compare { predicate } = f.instructionRef(asked).operation { expectTrue(predicate == Predicate.Ule) } else { expectTrue(false) }
+  const turned = f.producerOf(f.operandsOf(asked)[0])
+  const sum = f.producerOf(f.operandsOf(turned)[0])
+  const product = f.producerOf(f.operandsOf(sum)[0])
+  const factor = f.constantOf(f.operandsOf(product)[1]).low
+  const more = f.constantOf(f.operandsOf(sum)[1]).low
+  const most = f.constantOf(f.operandsOf(asked)[1]).low
+  const samples: [10]i64 = { 0, 12, -12, 6, -6, 11, 2147483640, -2147483640, 2147483647, -2147483648 }
+  for (var i = 0usize; i < samples[..].len; i++) {
+    const from = masked(@cast<u64>(samples[i]), 32)
+    const value = masked(from * factor + more, 32)
+    const rotated = masked((value >> 2u64) | (value << 30u64), 32)
+    expectTrue((rotated <= most) == (samples[i] % 12 == 0))
+  }
 }
 
 test "ssa_value_numbering predicate algebra" {
@@ -8224,5 +8559,123 @@ test "ssa_value_numbering knows the upper half of a small number with a long con
       }
     }
     expectEqual(left, isSame ? 0usize : 1usize)
+  }
+}
+
+test "ssa_value_numbering asks for the low bits instead of a remainder with a sign" {
+  const wanted: [3]i64 = { 0, 3, -3 }
+  const masks: [3]u64 = { 7, 0x80000007, 0x80000007 }
+  const numbers: [3]u64 = { 0, 3, 0x80000005 }
+  for (var round = 0usize; round < 3; round++) {
+    const a = testAlloc()
+    const word = Kind.integer(32)
+    var f = expectOk(SsaFunction.new(a, "remainder", 64))
+    const x = expectOk(f.argument(word))
+    f.setResult(Kind.flag())
+    const top = expectOk(f.integer(32, 31))
+    const rest = expectOk(f.integer(32, 29))
+    const high = expectOk(f.integer(32, 0xfffffff8))
+    const sign = expectOk(f.binary(Binary.AShr, x, top))
+    const bias = expectOk(f.binary(Binary.LShr, sign, rest))
+    const sum = expectOk(f.binary(Binary.Add, x, bias))
+    const whole = expectOk(f.binary(Binary.And, sum, high))
+    const left = expectOk(f.binary(Binary.Sub, x, whole))
+    const c = expectOk(f.integer(32, masked(@cast<u64>(wanted[round]), 32)))
+    const isLeft = expectOk(f.compare(Predicate.Eq, left, c))
+    _ = expectOk(f.ret(isLeft))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(number(&mut f, &graph)))
+    f.sweep()
+    expectNone(expectOk(ssa_verification.check(a, &f)))
+    const asked = f.producerOf(f.block(0).value)
+    const low = f.producerOf(f.operandsOf(asked)[0])
+    expectEqual(f.operandsOf(low)[0], x)
+    expectEqual(f.constantOf(f.operandsOf(low)[1]).low, masks[round])
+    expectEqual(f.constantOf(f.operandsOf(asked)[1]).low, numbers[round])
+  }
+}
+
+test "ssa_value_numbering tests a bit where it comes from" {
+  // Two steps of a checksum. The second asks for bit 0 of the first's result: bit 1 of `x` if the constant leaves it alone.
+  const polynomials: [2]u64 = { 0xedb88320, 0xedb88321 }
+  for (var round = 0usize; round < 2; round++) {
+    const a = testAlloc()
+    const word = Kind.integer(32)
+    var f = expectOk(SsaFunction.new(a, "checksum", 64))
+    const x = expectOk(f.argument(word))
+    f.setResult(Kind.flag())
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const one = expectOk(f.integer(32, 1))
+    const zero = expectOk(f.integer(32, 0))
+    const polynomial = expectOk(f.integer(32, polynomials[round]))
+    const low = expectOk(f.binary(Binary.And, x, one))
+    const isOdd = expectOk(f.compare(Predicate.Ne, low, zero))
+    const by = expectOk(f.select(isOdd, polynomial, zero))
+    const half = expectOk(f.binary(Binary.LShr, x, one))
+    const next = expectOk(f.binary(Binary.Xor, half, by))
+    const lowest = expectOk(f.binary(Binary.And, next, one))
+    const isSet = expectOk(f.compare(Predicate.Ne, lowest, zero))
+    _ = expectOk(f.ret(isSet))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    _ = expectOk(number(&mut f, &graph))
+    f.sweep()
+    expectNone(expectOk(ssa_verification.check(a, &f)))
+    const bit = f.producerOf(f.operandsOf(f.producerOf(f.block(0).value))[0])
+    expectTrue((f.operandsOf(bit)[0] == x) == (round == 0))
+    expectEqual(f.constantOf(f.operandsOf(bit)[1]).low, round == 0 ? 2u64 : 1u64)
+  }
+}
+
+test "ssa_value_numbering divides the square of a remainder that goes around a loop without a correction" {
+  // `x = x * x % 1000003`. The first `x` is a remainder as well, or any number.
+  for (var round = 0usize; round < 2; round++) {
+    const a = testAlloc()
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.new(a, "power", 64))
+    const first = expectOk(f.argument(word))
+    const n = expectOk(f.argument(word))
+    f.setResult(word)
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const x = expectOk(f.addParameter(1, word))
+    const i = expectOk(f.addParameter(1, word))
+    const one = expectOk(f.integer(64, 1))
+    const prime = expectOk(f.integer(64, 1000003))
+    const few = expectOk(f.integer(64, 1023))
+    f.startBlock(0)
+    const start = round == 0 ? expectOk(f.binary(Binary.And, first, few)) : first
+    const begin: [2]u64 = { start, n }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const square = expectOk(f.binary(Binary.Mul, x, x))
+    const rest = expectOk(f.binary(Binary.URem, square, prime))
+    const less = expectOk(f.binary(Binary.Sub, i, one))
+    const zero = expectOk(f.integer(64, 0))
+    const goes = expectOk(f.compare(Predicate.Ne, less, zero))
+    const again: [2]u64 = { rest, less }
+    const nothing: [0]u64 = {}
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, nothing[..]))
+    f.startBlock(2)
+    _ = expectOk(f.ret(rest))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(strengthReduceDivisions(&mut f, &graph, true)))
+    expectNone(expectOk(ssa_verification.check(a, &f)))
+    var sums = 0usize
+    var factor = 0u64
+    const listed = f.block(1).instructions.asSlice()
+    for (var k = 0usize; k < listed.len; k++) {
+      if let Operation.Binary { operation } = f.instructionRef(listed[k]).operation {
+        if (operation == Binary.Add) { sums++ }
+        if (operation == Binary.UMulHi) { factor = f.constantOf(f.operandsOf(listed[k])[1]).low }
+      }
+    }
+    // The correction adds.
+    expectEqual(sums, round == 0 ? 0usize : 1usize)
+    if (round != 0) { continue }
+    const samples: [5]u64 = { 0, 1000002, 1000003, 1000002 * 1000002, 999999999999 }
+    for (var k = 0usize; k < 5; k++) { expectEqual(ssa_folding.u64MulHi(samples[k], factor) >> 19, samples[k] / 1000003) }
   }
 }
