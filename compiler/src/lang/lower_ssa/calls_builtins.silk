@@ -28,6 +28,8 @@ import backend.ssa_function {
 }
 import c.embed { EmbedPool, EmbedRun }
 import c.ident { IdentTable }
+import c.real_form as Form
+import c.real_form { RealForm, Word }
 import lang.effects as Effects
 import lang.layout as Layout
 import lang.layout { FieldLayout, RecordLayout }
@@ -39,8 +41,11 @@ import lang.lower_ssa.numeric {
   convertValue,
   cutToWidth,
   emitConstMemIntrinsic,
+  float16ToF32,
   holdValue,
   loadLValue,
+  lowerFloat128Cmp,
+  lowerX87Cmp,
   maskBitInt,
   scalarToAtomicInt,
   storeLValue,
@@ -82,6 +87,8 @@ import lang.lower_ssa.state {
   isScalarMemmoveSize,
   isSignedCType,
   isWideBitIntCType,
+  isFloat128CType,
+  isFloat16CType,
   isX87LongDoubleCType,
   maxU64,
   pieceByteSize,
@@ -604,7 +611,8 @@ fn lowerVaArgAapcs64(
   const onStackBlk = try ctx.f.newBlock()
   const mergeBlk = try ctx.f.newBlock()
   const valAddrParam = try ctx.f.addParameter(mergeBlk, ptrKind)
-  const stkAlign = maxU64(8, al)
+  const at: u64 = sh.passingAlignment >= 16 ? 16 : 8
+  const stkAlign = at
   const stkStep = alignUpU64(sz, 8)
 
   if (isFp && fpCount > 0) {
@@ -668,7 +676,7 @@ fn lowerVaArgAapcs64(
     // GP scalar or <=16B composite in `x0..x7` (8-byte slots, 16-byte aligned if `al >= 16`).
     const rawGrOffs = try ctx.f.load(i32Kind, vaPtr, 24, 4)
     var grOffs = rawGrOffs
-    if (al >= 16) {
+    if (at >= 16) {
       const fifteen32 = try ctx.f.constant(i32Kind, 15)
       const bumped = try ctx.f.binary(Binary.Add, rawGrOffs, fifteen32)
       const mask16 = try ctx.f.constant(i32Kind, 0xFFFFFFF0u64)
@@ -704,7 +712,7 @@ fn lowerVaArgAapcs64(
   }
 
   ctx.f.startBlock(mergeBlk)
-  return finishVaArgLoad(ctx, valAddrParam, argTy, sz, al, session)
+  return finishVaArgLoad(ctx, valAddrParam, argTy, sz, al < at ? al : at, session)
 }
 
 /// Lowers `va_arg(ap, T)` for SysV AMD64 (`struct __va_list_tag[1]`), AAPCS64 Linux
@@ -1507,6 +1515,9 @@ fn lowerCallCore(
   }
 
   if (hasByval && !isVariadic) { ctx.f.forwardByval(fixedSsaArgs.asMutSlice(), paramAbis.asSlice()) }
+  if (isVariadic && isWasm(ctx.target.id())) {
+    _ = try ctx.f.alignWideTail(fixedSsaArgs.len(), &mut tailSsaArgs, &mut paramAbis, &mut paramValueClasses)
+  }
   const abiIdx = try ctx.f.addCallAbiWithClasses(
     CallingConvention.C,
     toAbiExtension(retCls.extension),
@@ -2995,6 +3006,163 @@ fn lowerBuiltinOverflowAndBitOps(
   }
 }
 
+/// A number of the binary floating-point type `ty`.
+struct Real {
+  value: u64,
+  ty: TypeId,
+}
+
+/// How the bits of a number of the binary floating-point type `ty` tell its class.
+fn formOf(ctx: &SsaLowerer, ty: TypeId, types: &TypeArena) -> RealForm {
+  if (isX87LongDoubleCType(types, ty, &ctx.target)) { return Form.extended() }
+  return Form.interchange(cTypeToSsaKind(types, ty, &ctx.target).bits)
+}
+
+fn formWord(ctx: &mut SsaLowerer, form: &RealForm, word: Word) -> Result<u64, AllocError> {
+  if (form.bits == 128) { return ctx.f.wideConstant(word.low, word.high) }
+  return ctx.f.constant(Kind.integer(form.bits), word.low)
+}
+
+/// The bits of a floating-point number as an integer, or the number that has the bits `value`.
+fn recast(ctx: &mut SsaLowerer, value: u64, kind: Kind) -> Result<u64, AllocError> {
+  if (ctx.f.kindOf(value).equals(kind)) { return .Ok(value) }
+  return ctx.f.cast(Cast.Bitcast, value, kind)
+}
+
+/// The absolute value of the binary floating-point number `value` of the type `ty`.
+fn absoluteReal(ctx: &mut SsaLowerer, value: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+  const form = formOf(ctx, ty, types)
+  const bits = try recast(ctx, value, Kind.integer(form.bits))
+  const mask = try formWord(ctx, &form, form.magnitude)
+  const cleared = try ctx.f.binary(Binary.And, bits, mask)
+  return recast(ctx, cleared, ctx.f.kindOf(value))
+}
+
+/// The number `x` with the sign of `y`, both of the binary floating-point type `ty`.
+fn withSignOf(ctx: &mut SsaLowerer, x: u64, y: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+  const form = formOf(ctx, ty, types)
+  const word = Kind.integer(form.bits)
+  const left = try recast(ctx, x, word)
+  const right = try recast(ctx, y, word)
+  const mask = try formWord(ctx, &form, form.magnitude)
+  const size = try ctx.f.binary(Binary.And, left, mask)
+  const ones = try formWord(ctx, &form, Word { .low = 0xffffffffffffffffu64, .high = 0xffffffffffffffffu64 })
+  const others = try ctx.f.binary(Binary.Xor, mask, ones)
+  const sign = try ctx.f.binary(Binary.And, right, others)
+  const merged = try ctx.f.binary(Binary.Or, size, sign)
+  return recast(ctx, merged, ctx.f.kindOf(x))
+}
+
+/// A number as one of a binary floating-point type, which another number is converted to `double`
+/// for.
+fn asReal(ctx: &mut SsaLowerer, value: u64, ty: TypeId, types: &TypeArena) -> Result<Real, AllocError> {
+  const plain = types.lvalueConvert(ty)
+  if (ctx.f.kindOf(value).isFloat() || types.isBinaryRealFloating(plain)) { return .Ok(Real { .value = value, .ty = plain }) }
+  const wanted = types.doubleType()
+  return .Ok(Real { .value = try convertValue(ctx, value, ty, wanted, types), .ty = wanted })
+}
+
+/// What the ordered comparison `kind`, which raises no exception for a NaN, says of two numbers of
+/// the type `ty`.
+fn compareQuietly(ctx: &mut SsaLowerer, kind: BuiltinKind, left: u64, right: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+  var l = left
+  var r = right
+  const isQuad = isFloat128CType(types, ty, &ctx.target)
+  if (isQuad || isX87LongDoubleCType(types, ty, &ctx.target)) {
+    if (kind == BuiltinKind.IsUnordered) {
+      const form = formOf(ctx, ty, types)
+      const mask = try formWord(ctx, &form, form.magnitude)
+      const infinity = try formWord(ctx, &form, form.infinity)
+      l = try ctx.f.binary(Binary.And, l, mask)
+      r = try ctx.f.binary(Binary.And, r, mask)
+      const first = try ctx.f.compare(Predicate.Ugt, l, infinity)
+      const second = try ctx.f.compare(Predicate.Ugt, r, infinity)
+      const either = try ctx.f.binary(Binary.Or, first, second)
+      return ctx.f.cast(Cast.ZExt, either, Kind.integer(32))
+    }
+    const op = match kind {
+      BuiltinKind.IsGreater => BinaryOpKind.Gt,
+      BuiltinKind.IsGreaterEqual => BinaryOpKind.Ge,
+      BuiltinKind.IsLessEqual => BinaryOpKind.Le,
+      _ => BinaryOpKind.Lt,
+    }
+    const holds = isQuad ? try lowerFloat128Cmp(ctx, op, l, r) : try lowerX87Cmp(ctx, op, l, r)
+    if (kind != BuiltinKind.IsLessGreater) { return .Ok(holds) }
+    const more = isQuad ? try lowerFloat128Cmp(ctx, BinaryOpKind.Gt, l, r) : try lowerX87Cmp(ctx, BinaryOpKind.Gt, l, r)
+    return ctx.f.binary(Binary.Or, holds, more)
+  }
+  if (isFloat16CType(types, ty)) {
+    l = try float16ToF32(ctx, l)
+    r = try float16ToF32(ctx, r)
+  }
+  const predicate = match kind {
+    BuiltinKind.IsGreater => Predicate.Ogt,
+    BuiltinKind.IsGreaterEqual => Predicate.Oge,
+    BuiltinKind.IsLess => Predicate.Olt,
+    BuiltinKind.IsLessEqual => Predicate.Ole,
+    BuiltinKind.IsLessGreater => Predicate.One,
+    _ => Predicate.Uno,
+  }
+  const holds = try ctx.f.compare(predicate, l, r)
+  return ctx.f.cast(Cast.ZExt, holds, Kind.integer(32))
+}
+
+/// The answer of `isnan` and its relatives for the number `value` of the type `ty`.
+fn classifyReal(ctx: &mut SsaLowerer, kind: BuiltinKind, value: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+  const form = formOf(ctx, ty, types)
+  const answer = Kind.integer(32)
+  const bits = try recast(ctx, value, Kind.integer(form.bits))
+  const mask = try formWord(ctx, &form, form.magnitude)
+  const size = try ctx.f.binary(Binary.And, bits, mask)
+  const infinity = try formWord(ctx, &form, form.infinity)
+  if (kind == BuiltinKind.Signbit || kind == BuiltinKind.IsInfSign) {
+    const at = try formWord(ctx, &form, Word { .low = @cast<u64>(form.signAt), .high = 0 })
+    var sign = try ctx.f.binary(Binary.LShr, bits, at)
+    if (form.bits != 32) { sign = try ctx.f.cast(form.bits < 32 ? Cast.ZExt : Cast.Trunc, sign, answer) }
+    const one = try ctx.f.integer(32, 1)
+    if (form.signAt + 1 != form.bits) { sign = try ctx.f.binary(Binary.And, sign, one) }
+    if (kind == BuiltinKind.Signbit) { return .Ok(sign) }
+    const isInfinite = try ctx.f.compare(Predicate.Eq, size, infinity)
+    const minusOne = try ctx.f.integer(32, 0xffffffffu64)
+    const zero = try ctx.f.integer(32, 0)
+    const isNegative = try ctx.f.compare(Predicate.Ne, sign, zero)
+    const unit = try ctx.f.select(isNegative, minusOne, one)
+    return ctx.f.select(isInfinite, unit, zero)
+  }
+  const predicate = match kind {
+    BuiltinKind.IsNan => Predicate.Ugt,
+    BuiltinKind.IsInf => Predicate.Eq,
+    _ => Predicate.Ult,
+  }
+  var holds = try ctx.f.compare(predicate, size, infinity)
+  if (kind == BuiltinKind.IsNormal) {
+    const least = try formWord(ctx, &form, form.least)
+    const reaches = try ctx.f.compare(Predicate.Uge, size, least)
+    holds = try ctx.f.binary(Binary.And, reaches, holds)
+  }
+  return ctx.f.cast(Cast.ZExt, holds, answer)
+}
+
+/// Picks from `answers`, which are for a NaN, an infinity, a normal number, a subnormal number and
+/// 0, the one for the number `value` of the type `ty`.
+fn pickByClass(ctx: &mut SsaLowerer, answers: &[u64], value: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+  const form = formOf(ctx, ty, types)
+  const bits = try recast(ctx, value, Kind.integer(form.bits))
+  const mask = try formWord(ctx, &form, form.magnitude)
+  const size = try ctx.f.binary(Binary.And, bits, mask)
+  const infinity = try formWord(ctx, &form, form.infinity)
+  const least = try formWord(ctx, &form, form.least)
+  const zero = try formWord(ctx, &form, Word { .low = 0, .high = 0 })
+  const isZero = try ctx.f.compare(Predicate.Eq, size, zero)
+  const isNan = try ctx.f.compare(Predicate.Ugt, size, infinity)
+  const isInfinite = try ctx.f.compare(Predicate.Eq, size, infinity)
+  const isSmall = try ctx.f.compare(Predicate.Ult, size, least)
+  const small = try ctx.f.select(isSmall, answers[3], answers[2])
+  const finite = try ctx.f.select(isInfinite, answers[1], small)
+  const any = try ctx.f.select(isNan, answers[0], finite)
+  return ctx.f.select(isZero, answers[4], any)
+}
+
 /// Lowers floating-point manipulation, ordered comparison, and IEEE-754 classification builtins.
 fn lowerBuiltinFloatOps(
   ctx: &mut SsaLowerer,
@@ -3005,155 +3173,47 @@ fn lowerBuiltinFloatOps(
 ) -> Result<u64, AllocError> {
   match ex.builtinKind {
     BuiltinKind.Fabs => {
-      if (vSlice.len >= 1usize) {
-        const fk = cTypeToSsaKind(&session.types, ex.ty, &ctx.target)
-        const x = try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types)
-        const ik = Kind.integer(fk.bits)
-        const mask: u64 = (fk.bits == 32usize) ? 0x7FFFFFFFu64 : 0x7FFFFFFFFFFFFFFFu64
-        const bits = try ctx.f.cast(Cast.Bitcast, x, ik)
-        const maskC = try ctx.f.constant(ik, mask)
-        const cleared = try ctx.f.binary(Binary.And, bits, maskC)
-        return .Ok(try ctx.f.cast(Cast.Bitcast, cleared, fk))
+      if (vSlice.len >= 1) {
+        const value = try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types)
+        return absoluteReal(ctx, value, ex.ty, &session.types)
       }
       return .Ok(try ctx.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &ctx.target), 0, 0))
     },
     BuiltinKind.Copysign => {
-      if (vSlice.len >= 2usize) {
-        const fk = cTypeToSsaKind(&session.types, ex.ty, &ctx.target)
+      if (vSlice.len >= 2) {
         const x = try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types)
         const y = try convertValue(ctx, vSlice[1], tSlice[1], ex.ty, &session.types)
-        const ik = Kind.integer(fk.bits)
-        const absMask: u64 = (fk.bits == 32usize) ? 0x7FFFFFFFu64 : 0x7FFFFFFFFFFFFFFFu64
-        const sgnMask: u64 = (fk.bits == 32usize) ? 0x80000000u64 : 0x8000000000000000u64
-        const xRaw = try ctx.f.cast(Cast.Bitcast, x, ik)
-        const absMC = try ctx.f.constant(ik, absMask)
-        const xb = try ctx.f.binary(Binary.And, xRaw, absMC)
-        const yRaw = try ctx.f.cast(Cast.Bitcast, y, ik)
-        const sgnMC = try ctx.f.constant(ik, sgnMask)
-        const yb = try ctx.f.binary(Binary.And, yRaw, sgnMC)
-        const merged = try ctx.f.binary(Binary.Or, xb, yb)
-        return .Ok(try ctx.f.cast(Cast.Bitcast, merged, fk))
+        return withSignOf(ctx, x, y, ex.ty, &session.types)
       }
       return .Ok(try ctx.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &ctx.target), 0, 0))
     },
     BuiltinKind.IsUnordered | BuiltinKind.IsGreater | BuiltinKind.IsGreaterEqual
       | BuiltinKind.IsLess | BuiltinKind.IsLessEqual | BuiltinKind.IsLessGreater => {
-      if (vSlice.len >= 2usize) {
-        const cmpTy = ctx.commonArithType(tSlice[0], tSlice[1], &session.types)
-        const fTy = isFloatCType(&session.types, cmpTy) ? cmpTy : session.types.doubleType()
-        const lv = try convertValue(ctx, vSlice[0], tSlice[0], fTy, &session.types)
-        const rv = try convertValue(ctx, vSlice[1], tSlice[1], fTy, &session.types)
-        const pred = match ex.builtinKind {
-          BuiltinKind.IsUnordered => Predicate.Uno,
-          BuiltinKind.IsGreater => Predicate.Ogt,
-          BuiltinKind.IsGreaterEqual => Predicate.Oge,
-          BuiltinKind.IsLess => Predicate.Olt,
-          BuiltinKind.IsLessEqual => Predicate.Ole,
-          BuiltinKind.IsLessGreater => Predicate.One,
-          _ => Predicate.Uno,
-        }
-        const fl = try ctx.f.compare(pred, lv, rv)
-        return .Ok(try ctx.f.cast(Cast.ZExt, fl, Kind.integer(32)))
+      if (vSlice.len >= 2) {
+        const common = ctx.commonArithType(tSlice[0], tSlice[1], &session.types)
+        const ty = session.types.isBinaryRealFloating(common) ? common : session.types.doubleType()
+        const left = try convertValue(ctx, vSlice[0], tSlice[0], ty, &session.types)
+        const right = try convertValue(ctx, vSlice[1], tSlice[1], ty, &session.types)
+        return compareQuietly(ctx, ex.builtinKind, left, right, ty, &session.types)
       }
       return .Ok(try ctx.f.integer(32, 0))
     },
     BuiltinKind.IsNan | BuiltinKind.IsInf | BuiltinKind.IsInfSign | BuiltinKind.IsFinite
       | BuiltinKind.IsNormal | BuiltinKind.Signbit => {
-      if (vSlice.len >= 1usize) {
-        const xVal = vSlice[0]
-        const fk = ctx.f.kindOf(xVal)
-        var xF: u64 = 0
-        if (fk.isFloat()) {
-          xF = xVal
-        } else {
-          xF = try convertValue(ctx, xVal, tSlice[0], session.types.doubleType(), &session.types)
-        }
-        const isF32 = ctx.f.kindOf(xF).bits == 32usize
-        const ik = Kind.integer(isF32 ? 32usize : 64usize)
-        const bits = try ctx.f.cast(Cast.Bitcast, xF, ik)
-        const absMask: u64 = isF32 ? 0x7FFFFFFFu64 : 0x7FFFFFFFFFFFFFFFu64
-        const infBits: u64 = isF32 ? 0x7F800000u64 : 0x7FF0000000000000u64
-        const minNorm: u64 = isF32 ? 0x00800000u64 : 0x0010000000000000u64
-        const signShift: u64 = isF32 ? 31u64 : 63u64
-        const absMC = try ctx.f.constant(ik, absMask)
-        const absB = try ctx.f.binary(Binary.And, bits, absMC)
-        const infC = try ctx.f.constant(ik, infBits)
-        if (ex.builtinKind == BuiltinKind.Signbit) {
-          const shC = try ctx.f.constant(ik, signShift)
-          const s = try ctx.f.binary(Binary.LShr, bits, shC)
-          if (isF32) {
-            return .Ok(s)
-          }
-          return .Ok(try ctx.f.cast(Cast.Trunc, s, Kind.integer(32)))
-        }
-        if (ex.builtinKind == BuiltinKind.IsNan) {
-          const fl = try ctx.f.compare(Predicate.Ugt, absB, infC)
-          return .Ok(try ctx.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-        }
-        if (ex.builtinKind == BuiltinKind.IsInf) {
-          const fl = try ctx.f.compare(Predicate.Eq, absB, infC)
-          return .Ok(try ctx.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-        }
-        if (ex.builtinKind == BuiltinKind.IsInfSign) {
-          const isInfF = try ctx.f.compare(Predicate.Eq, absB, infC)
-          const shC = try ctx.f.constant(ik, signShift)
-          const sBit = try ctx.f.binary(Binary.LShr, bits, shC)
-          var s32: u64 = 0
-          if (isF32) {
-            s32 = sBit
-          } else {
-            s32 = try ctx.f.cast(Cast.Trunc, sBit, Kind.integer(32))
-          }
-          const negOne = try ctx.f.integer(32, 0xFFFFFFFFu64)
-          const posOne = try ctx.f.integer(32, 1)
-          const zero32 = try ctx.f.integer(32, 0)
-          const sFlag = try ctx.f.compare(Predicate.Ne, s32, zero32)
-          const signedOne = try ctx.f.select(sFlag, negOne, posOne)
-          return .Ok(try ctx.f.select(isInfF, signedOne, zero32))
-        }
-        if (ex.builtinKind == BuiltinKind.IsFinite) {
-          const fl = try ctx.f.compare(Predicate.Ult, absB, infC)
-          return .Ok(try ctx.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-        }
-        // `IsNormal`: `absB >= minNorm && absB < infBits`
-        const minNormC = try ctx.f.constant(ik, minNorm)
-        const geMin = try ctx.f.compare(Predicate.Uge, absB, minNormC)
-        const ltInf = try ctx.f.compare(Predicate.Ult, absB, infC)
-        const both = try ctx.f.binary(Binary.And, geMin, ltInf)
-        return .Ok(try ctx.f.cast(Cast.ZExt, both, Kind.integer(32)))
+      if (vSlice.len >= 1) {
+        const number = try asReal(ctx, vSlice[0], tSlice[0], &session.types)
+        return classifyReal(ctx, ex.builtinKind, number.value, number.ty, &session.types)
       }
       return .Ok(try ctx.f.integer(32, 0))
     },
     BuiltinKind.FpClassify => {
-      if (vSlice.len >= 6usize) {
-        const cNan = try convertValue(ctx, vSlice[0], tSlice[0], session.types.intType(), &session.types)
-        const cInf = try convertValue(ctx, vSlice[1], tSlice[1], session.types.intType(), &session.types)
-        const cNorm = try convertValue(ctx, vSlice[2], tSlice[2], session.types.intType(), &session.types)
-        const cSub = try convertValue(ctx, vSlice[3], tSlice[3], session.types.intType(), &session.types)
-        const cZero = try convertValue(ctx, vSlice[4], tSlice[4], session.types.intType(), &session.types)
-        const xVal = vSlice[5]
-        var xF: u64 = 0
-        if (ctx.f.kindOf(xVal).isFloat()) {
-          xF = xVal
-        } else {
-          xF = try convertValue(ctx, xVal, tSlice[5], session.types.doubleType(), &session.types)
+      if (vSlice.len >= 6) {
+        var answers: [5]u64 = { 0 }
+        for (var i = 0usize; i < 5; i++) {
+          answers[i] = try convertValue(ctx, vSlice[i], tSlice[i], session.types.intType(), &session.types)
         }
-        const isF32 = ctx.f.kindOf(xF).bits == 32usize
-        const ik = Kind.integer(isF32 ? 32usize : 64usize)
-        const bits = try ctx.f.cast(Cast.Bitcast, xF, ik)
-        const absMC = try ctx.f.constant(ik, isF32 ? 0x7FFFFFFFu64 : 0x7FFFFFFFFFFFFFFFu64)
-        const absB = try ctx.f.binary(Binary.And, bits, absMC)
-        const infC = try ctx.f.constant(ik, isF32 ? 0x7F800000u64 : 0x7FF0000000000000u64)
-        const minNormC = try ctx.f.constant(ik, isF32 ? 0x00800000u64 : 0x0010000000000000u64)
-        const zeroC = try ctx.f.constant(ik, 0)
-        const isZ = try ctx.f.compare(Predicate.Eq, absB, zeroC)
-        const isN = try ctx.f.compare(Predicate.Ugt, absB, infC)
-        const isI = try ctx.f.compare(Predicate.Eq, absB, infC)
-        const isS = try ctx.f.compare(Predicate.Ult, absB, minNormC)
-        const r1 = try ctx.f.select(isS, cSub, cNorm)
-        const r2 = try ctx.f.select(isI, cInf, r1)
-        const r3 = try ctx.f.select(isN, cNan, r2)
-        return .Ok(try ctx.f.select(isZ, cZero, r3))
+        const number = try asReal(ctx, vSlice[5], tSlice[5], &session.types)
+        return pickByClass(ctx, answers[..], number.value, number.ty, &session.types)
       }
       return .Ok(try ctx.f.integer(32, 0))
     },
