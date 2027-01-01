@@ -1,0 +1,404 @@
+//! Keeps the fields of a value that the caller lent in registers while a loop runs.
+//!
+//! A function like `fn write(out: &mut Vec<u8>, text: &[u8])` reads the length, the room and the address of `out` from memory
+//! for each element that it pushes, and waits each time for the length that the push before has written. [`carry`] reads the
+//! fields once ahead of the loop, and again behind each call, such as the one that makes room. Each store stays where it is, so memory is
+//! up to date at each call and at each way out, and a turn that stores nothing still stores nothing.
+//!
+//! That nobody else changes the fields meanwhile is what an exclusive borrow promises (`SsaFunction.setExclusive`), as long
+//! as the address goes nowhere. LLVM's `LICM.cpp:promoteLoopAccessesToScalars` gives up at the first call in a loop.
+//!
+//! # When to use
+//! Run it once, after the last rounds that could remove a load, in a speed build. It leaves slots that `ssa_promotion.promote`
+//! has to turn into values.
+import backend.ssa_function { Kind, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_linear_steps { wayOf }
+import backend.ssa_memory
+import backend.ssa_prediction
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Predicate }
+test import backend.ssa_promotion as promotion
+test import backend.ssa_verification as verify
+test import std.mem.allocator { AllocRef }
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+// The most fields of one value, and the most loops of a function to look at.
+const MOST_FIELDS: usize = 6
+const MOST_LOOPS: usize = 64
+
+// A field of what the argument leads to, and the slot that has its value in the loop.
+struct Field { offset: u64, kind: Kind, slot: usize, isRead: bool }
+
+// Where an address points: so many bytes behind an argument.
+struct Spot { argument: u64, offset: u64 }
+
+fn nothing() -> &'static [u64] {
+  const empty: &'static [u64] = {}
+  return empty
+}
+
+fn spotOf(f: &SsaFunction, address: u64, offset: u64) -> Spot {
+  var at = address
+  var by = offset
+  for (var depth = 0usize; depth < 4; depth++) {
+    const id = f.producerOf(at)
+    if (id == NONE) { break }
+    if let Operation.Offset { offset: more } = f.instructionRef(id).operation {
+      by = by + more
+      at = f.operandsOf(id)[0]
+    } else { break }
+  }
+  return Spot { .argument = at, .offset = by }
+}
+
+// Whether `address` is made from `argument` in any way.
+fn leadsFrom(f: &SsaFunction, address: u64, argument: u64) -> bool {
+  var at = address
+  for (var depth = 0usize; depth < 16; depth++) {
+    if (at == argument) { return true }
+    const id = f.producerOf(at)
+    if (id == NONE) { return false }
+    match f.instructionRef(id).operation {
+      Operation.Offset { .. } | Operation.Index { .. } => { at = f.operandsOf(id)[0] },
+      _ => { return false },
+    }
+  }
+  return true
+}
+
+// The blocks of the loop at `header`, marked.
+fn bodyOf(f: &SsaFunction, graph: &SsaGraph, header: usize, latch: usize) -> Result<Vec<bool>, AllocError> {
+  const a = f.allocator()
+  var inside = Vec<bool>.new(a)
+  try inside.pushRepeated(false, f.blockCount())
+  var open = Vec<usize>.new(a)
+  inside.asMutSlice()[header] = true
+  if (latch != header) {
+    inside.asMutSlice()[latch] = true
+    try open.push(latch)
+  }
+  while let .Some(block) = open.pop() {
+    const from = graph.predecessorsOf(block)
+    for (var i = 0usize; i < from.len; i++) {
+      if (inside.asSlice()[from[i]]) { continue }
+      inside.asMutSlice()[from[i]] = true
+      try open.push(from[i])
+    }
+  }
+  return .Ok(inside)
+}
+
+fn isCall(operation: Operation) -> bool {
+  return match operation {
+    Operation.Call { .. } => true,
+    Operation.CallIndirect { .. } => true,
+    Operation.InlineAsm { .. } => true,
+    _ => false,
+  }
+}
+
+// Adds the field that instruction `id` loads or stores of what `argument` leads to. Returns false if it can't be one.
+fn note(f: &SsaFunction, fields: &mut Vec<Field>, argument: u64, id: usize, isRare: bool) -> Result<bool, AllocError> {
+  const inst = f.instructionRef(id)
+  const isLoad = Type.isVariant(&inst.operation, .Load)
+  const ops = f.operandsOf(id)
+  const address = ops[isLoad ? 0 : 1]
+  if (!leadsFrom(f, address, argument)) { return .Ok(true) }
+  const kind = isLoad ? inst.kind : f.kindOf(ops[0])
+  var by = 0u64
+  if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+    if (isVolatile) { return .Ok(false) }
+    by = offset
+  }
+  if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+    if (isVolatile) { return .Ok(false) }
+    by = offset
+  }
+  const spot = spotOf(f, address, by)
+  const size = @cast<u64>(kind.storeSize())
+  const reach = f.reachOf(argument)
+  if (spot.argument != argument || kind.isVector() || kind.isUnit() || kind.bits > 64 || (kind.bits & 7) != 0 || size > reach || spot.offset > reach - size) { return .Ok(false) }
+  const all = fields.asMutSlice()
+  for (var k = 0usize; k < all.len; k++) {
+    const theirs = @cast<u64>(all[k].kind.storeSize())
+    if (spot.offset == all[k].offset && kind.equals(all[k].kind)) {
+      if (isLoad && !isRare) { all[k].isRead = true }
+      return .Ok(true)
+    }
+    if (spot.offset < all[k].offset + theirs && all[k].offset < spot.offset + size) { return .Ok(false) }
+  }
+  if (fields.len() == MOST_FIELDS) { return .Ok(false) }
+  try fields.push(Field { .offset = spot.offset, .kind = kind, .slot = NONE, .isRead = isLoad && !isRare })
+  return .Ok(true)
+}
+
+// The fields of what `argument` leads to that the blocks `inside` use, or none if something there stands against it.
+fn fieldsIn(f: &SsaFunction, inside: &[bool], rare: &[bool], argument: u64) -> Result<Vec<Field>, AllocError> {
+  const a = f.allocator()
+  var fields = Vec<Field>.new(a)
+  for (var b = 0usize; b < inside.len; b++) {
+    if (!inside[b]) { continue }
+    const isRare = b < rare.len && rare[b]
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      const isLoad = Type.isVariant(&inst.operation, .Load)
+      if (isLoad || Type.isVariant(&inst.operation, .Store)) {
+        if (!(try note(f, &mut fields, argument, ids[i], isRare))) { return .Ok(Vec<Field>.new(a)) }
+        continue
+      }
+      if (ssa_memory.forgets(f, ids[i])) { continue }
+      // Registers would have to be saved around another call on each turn.
+      if (isCall(inst.operation) && !isRare) { return .Ok(Vec<Field>.new(a)) }
+      if (Type.isVariant(&inst.operation, .Offset)) { continue }
+      const ops = f.operandsOf(ids[i])
+      for (var o = 0usize; o < ops.len; o++) { if (leadsFrom(f, ops[o], argument)) { return .Ok(Vec<Field>.new(a)) } }
+    }
+  }
+  return .Ok(fields)
+}
+
+fn insert(f: &mut SsaFunction, block: usize, at: usize, operation: Operation, kind: Kind, ops: &[u64]) -> Result<u64, AllocError> {
+  const place = f.block(block).place
+  return f.insertInstruction(block, at, operation, kind, ops, place)
+}
+
+// Reads the fields from memory into their slots, at `at` of `block`.
+fn readAll(f: &mut SsaFunction, fields: &[Field], addresses: &[u64], argument: u64, block: usize, at: usize) -> Result<usize, AllocError> {
+  var next = at
+  for (var k = 0usize; k < fields.len; k++) {
+    if (!fields[k].isRead) { continue }
+    const from: [1]u64 = { argument }
+    const size = fields[k].kind.storeSize()
+    const value = try insert(f, block, next, Operation.Load { .offset = fields[k].offset, .alignment = 1, .isVolatile = false }, fields[k].kind, from[..])
+    const pair: [2]u64 = { value, addresses[k] }
+    _ = try insert(f, block, next + 1, Operation.Store { .offset = 0, .alignment = size, .isVolatile = false }, Kind.unit(), pair[..])
+    next += 2
+  }
+  return .Ok(next)
+}
+
+// The field at `address` and `offset`, or `NONE`.
+fn fieldAt(f: &SsaFunction, fields: &[Field], argument: u64, address: u64, offset: u64) -> usize {
+  const spot = spotOf(f, address, offset)
+  if (spot.argument != argument) { return NONE }
+  for (var k = 0usize; k < fields.len; k++) { if (fields[k].isRead && fields[k].offset == spot.offset) { return k } }
+  return NONE
+}
+
+fn take(f: &mut SsaFunction, fields: &mut Vec<Field>, argument: u64, inside: &[bool], entry: usize) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  var addresses = Vec<u64>.new(a)
+  for (var k = 0usize; k < fields.len(); k++) {
+    if (!fields.asSlice()[k].isRead) {
+      try addresses.push(none())
+      continue
+    }
+    const size = fields.asSlice()[k].kind.storeSize()
+    const slot = try f.declareSlot(@cast<u64>(size), size)
+    fields.asMutSlice()[k].slot = slot
+    const pointer = f.addressKind()
+    const end = f.block(entry).instructions.len()
+    try addresses.push(try insert(f, entry, end, Operation.SlotAddress { .slot = slot }, pointer, nothing()))
+  }
+  const first = f.block(entry).instructions.len()
+  _ = try readAll(f, fields.asSlice(), addresses.asSlice(), argument, entry, first)
+  for (var b = 0usize; b < inside.len; b++) {
+    if (!inside[b]) { continue }
+    var i = 0usize
+    while (i < f.block(b).instructions.len()) {
+      const id = f.block(b).instructions.asSlice()[i]
+      i++
+      if (f.instructionRef(id).removed) { continue }
+      const operation = f.instructionRef(id).operation
+      if let Operation.Load { offset, .. } = operation {
+        const k = fieldAt(f, fields.asSlice(), argument, f.operandsOf(id)[0], offset)
+        if (k == NONE) { continue }
+        const size = fields.asSlice()[k].kind.storeSize()
+        f.setOperation(id, Operation.Load { .offset = 0, .alignment = size, .isVolatile = false })
+        f.setOperand(id, 0, addresses.asSlice()[k])
+        continue
+      }
+      if let Operation.Store { offset, .. } = operation {
+        const k = fieldAt(f, fields.asSlice(), argument, f.operandsOf(id)[1], offset)
+        if (k == NONE) { continue }
+        const size = fields.asSlice()[k].kind.storeSize()
+        const pair: [2]u64 = { f.operandsOf(id)[0], addresses.asSlice()[k] }
+        _ = try insert(f, b, i, Operation.Store { .offset = 0, .alignment = size, .isVolatile = false }, Kind.unit(), pair[..])
+        i++
+        continue
+      }
+      if (isCall(operation)) { i = try readAll(f, fields.asSlice(), addresses.asSlice(), argument, b, i) }
+    }
+  }
+  return .Ok(true)
+}
+
+/// Gives the fields of exclusive borrows slots of their own in the loops of `f` that read them on most turns. Answers
+/// whether it did that for any.
+pub fn carry(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (!graph.hasBackEdge() || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  const a = f.allocator()
+  var lent = Vec<u64>.new(a)
+  const count = f.arguments.len()
+  for (var i = 0usize; i < count; i++) {
+    const value = f.arguments.asSlice()[i]
+    if (f.isExclusive(value) && f.reachOf(value) != 0) { try lent.push(value) }
+  }
+  if (lent.isEmpty()) { return .Ok(false) }
+  const captured = try ssa_memory.escapedExclusives(f, graph)
+  var rare = Vec<bool>.new(a)
+  var isWeighed = false
+  var changed = false
+  // Loops around others come first.
+  var done = Vec<bool>.new(a)
+  try done.pushRepeated(false, f.blockCount())
+  const order = graph.reversePostorder()
+  var tried = 0usize
+  for (var o = 0usize; o < order.len && tried < MOST_LOOPS; o++) {
+    const header = order[o]
+    if (done.asSlice()[header]) { continue }
+    const way = match wayOf(f, graph, header) { .Some(found) => found, _ => { continue }, }
+    tried++
+    if (!isWeighed) {
+      rare = try ssa_prediction.knownRareBlocks(f, graph)
+      isWeighed = true
+    }
+    const inside = try bodyOf(f, graph, header, way.latch)
+    for (var i = 0usize; i < lent.len(); i++) {
+      const argument = lent.asSlice()[i]
+      if (@cast<usize>(argument) >= captured.len() || captured.asSlice()[@cast<usize>(argument)]) { continue }
+      var fields = try fieldsIn(f, inside.asSlice(), rare.asSlice(), argument)
+      var isRead = false
+      for (var k = 0usize; k < fields.len(); k++) { if (fields.asSlice()[k].isRead) { isRead = true } }
+      if (!isRead) { continue }
+      _ = try take(f, &mut fields, argument, inside.asSlice(), way.entry)
+      changed = true
+      for (var b = 0usize; b < inside.len(); b++) { if (inside.asSlice()[b]) { done.asMutSlice()[b] = true } }
+    }
+  }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // `for (i = 0; i < n; i++) { if (from[i] < k) { try out.push(from[i]) } }`, for a list at the first argument with its elements
+  // at 16, its length at 24 and its room at 32. `grow` is what makes room, and `isCalled` tells whether each turn calls something.
+  pub fn pushLoop(a: AllocRef, grow: &[u8], isExclusive: bool, isCalled: bool) -> Result<SsaFunction, AllocError> {
+    const word = Kind.integer(64)
+    const small = Kind.integer(32)
+    var f = try SsaFunction.make(a, "pushes", 64)
+    f.setResult(word)
+    const list = try f.argument(Kind.address(64))
+    const from = try f.argument(Kind.address(64))
+    const n = try f.argument(word)
+    const k = try f.argument(small)
+    if (isExclusive) { try f.setExclusive(list) }
+    try f.setReach(list, 40)
+    const entry = try f.newBlock()
+    const head = try f.newBlock()
+    const ask = try f.newBlock()
+    const room = try f.newBlock()
+    const put = try f.newBlock()
+    const latch = try f.newBlock()
+    const end = try f.newBlock()
+    const failed = try f.newBlock()
+    const i = try f.addParameter(head, word)
+    const at = try f.addParameter(put, word)
+    const nought = try f.integer(64, 0)
+    const step = try f.integer(64, 1)
+    const width = try f.integer(64, 4)
+    const start: [1]u64 = { nought }
+    f.startBlock(entry)
+    _ = try f.jumpWith(head, start[..])
+    f.startBlock(head)
+    const by = try f.binary(Binary.Mul, i, width)
+    const its = try f.indexed(from, by)
+    const x = try f.load(small, its, 0, 4)
+    const holds = try f.compare(Predicate.Slt, x, k)
+    _ = try f.branchIf(holds, ask, latch)
+    f.startBlock(ask)
+    const len = try f.load(word, list, 24, 8)
+    const cap = try f.load(word, list, 32, 8)
+    const isFull = try f.compare(Predicate.Uge, len, cap)
+    const given: [1]u64 = { len }
+    _ = try f.branchWith(isFull, room, nothing(), put, given[..])
+    f.startBlock(room)
+    const lent: [1]u64 = { list }
+    const code = try f.call(grow, lent[..], Kind.integer(8))
+    const again = try f.load(word, list, 24, 8)
+    const none8 = try f.integer(8, 0)
+    const isMade = try f.compare(Predicate.Eq, code, none8)
+    const now: [1]u64 = { again }
+    _ = try f.branchWith(isMade, put, now[..], failed, nothing())
+    f.startBlock(put)
+    const elements = try f.load(Kind.address(64), list, 16, 8)
+    const where = try f.binary(Binary.Mul, at, width)
+    const place = try f.indexed(elements, where)
+    _ = try f.store(x, place, 0, 4)
+    const more = try f.binary(Binary.Add, at, step)
+    _ = try f.store(more, list, 24, 8)
+    _ = try f.jump(latch)
+    f.startBlock(latch)
+    if (isCalled) { _ = try f.call("other", nothing(), Kind.unit()) }
+    const next = try f.binary(Binary.Add, i, step)
+    const isOn = try f.compare(Predicate.Ult, next, n)
+    const turn: [1]u64 = { next }
+    _ = try f.branchWith(isOn, head, turn[..], end, nothing())
+    f.startBlock(end)
+    _ = try f.ret(nought)
+    f.startBlock(failed)
+    _ = try f.ret(step)
+    _ = try f.finish()
+    return .Ok(f)
+  }
+
+  // How many loads `block` has of what the first argument leads to.
+  fn loadsIn(f: &SsaFunction, block: usize) -> usize {
+    const ids = f.block(block).instructions.asSlice()
+    var count = 0usize
+    for (var i = 0usize; i < ids.len; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      if let Operation.Load { .. } = f.instructionRef(ids[i]).operation {
+        if (f.operandsOf(ids[i])[0] == f.arguments.asSlice()[0]) { count++ }
+      }
+    }
+    return count
+  }
+
+  const GROW: str = "silk_3std11collections3vec__growBuffer"
+}
+
+test "ssa_borrowed_fields reads what a borrow leads to ahead of a loop, and again behind a call" {
+  const a = testAlloc()
+  var f = expectOk(pushLoop(a, GROW[..], true, false))
+  const graph = expectOk(SsaGraph.of(a, &f))
+  expectTrue(expectOk(carry(&mut f, &graph)))
+  _ = expectOk(promotion.promote(&mut f, &graph, true))
+  expectNone(expectOk(verify.check(a, &f)))
+  // The entry, the question whether there is room, the block that makes some and the one that stores.
+  expectEqual(loadsIn(&f, 0), 3usize)
+  expectEqual(loadsIn(&f, 2), 0usize)
+  expectTrue(loadsIn(&f, 3) >= 3)
+  expectEqual(loadsIn(&f, 4), 0usize)
+  // The length still goes to memory on each turn that stores one.
+  var stores = 0usize
+  const ids = f.block(4).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) { if let Operation.Store { .. } = f.instructionRef(ids[i]).operation { stores++ } }
+  expectEqual(stores, 2usize)
+}
+
+test "ssa_borrowed_fields leaves alone what others can change" {
+  const a = testAlloc()
+  // A borrow that is not exclusive, a call that may keep the address, and a loop that calls something on each turn.
+  for (var variant = 0usize; variant < 3; variant++) {
+    const other: str = "other"
+    const grow: &[u8] = variant == 1 ? other[..] : GROW[..]
+    var f = expectOk(pushLoop(a, grow, variant != 0, variant == 2))
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectFalse(expectOk(carry(&mut f, &graph)))
+  }
+}
