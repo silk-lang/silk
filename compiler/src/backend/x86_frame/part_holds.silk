@@ -1,0 +1,305 @@
+//! Registers for parts of a block for values that live in memory.
+//!
+//! What `splits` has in a register stays there for whole blocks. Where every register is taken somewhere in a
+//! block, one may still be free from the first to the last of a few reads in it, and then one load does for all of them.
+//! The place in the frame stays right, so whoever reads the value elsewhere finds it there, and nothing has
+//! to be known of the blocks around.
+//!
+//! LLVM does this in `RAGreedy::tryLocalSplit`: it weighs the gaps between the uses in a block for each register
+//! and takes the longest row of them that pays. Blocks far apart are `tryBlockSplit`, which starts from the same uses.
+import backend.ssa_function { Binary, BlockExit, Definition, Instruction, Operation, SsaFunction, none }
+import backend.x86_frame.splits { ALL, CALLEE, CALLER, bit, isElsewhere, isPlain, isSet, latePoint, livesInFrame, takenAlways }
+import backend.x86_frame.types { FramePlan, Part, PlanState, Range, hasPointInRange, regNone }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+// Blocks looked at in one function, reads in one block, and parts for it.
+const MOST_BLOCKS: usize = 256
+const MOST_READS: usize = 512
+const MOST_PARTS: usize = 24
+// What loading a value costs, in the units of `Read.cost`.
+const LOAD: usize = 2
+
+// A read of `value` by the instruction at `at`. Where it can come from memory as it is, it costs half as much.
+struct Read {
+  value: u64,
+  at: usize,
+  cost: usize,
+  // The next read of the same value, counted from one.
+  next: usize,
+}
+
+// A value that a block reads: its reads in order, and whether the block makes it, at `madeAt`.
+struct Wish {
+  value: u64,
+  first: usize,
+  last: usize,
+  total: usize,
+  isMade: bool,
+  madeAt: usize,
+}
+
+// A register that something else needs from point `start` to `end`.
+struct Taken {
+  reg: u8,
+  start: usize,
+  end: usize,
+}
+
+// Whether `inst` can read operand `k` from memory.
+fn readsMemory(f: &SsaFunction, inst: &Instruction, k: usize) -> bool {
+  return match inst.operation {
+    Operation.Binary { operation } => k == 1 || operation == Binary.Add || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+      || operation == Binary.Mul,
+    Operation.Load { .. } | Operation.Store { .. } | Operation.Index { .. } | Operation.Offset { .. } => false,
+    _ => true,
+  }
+}
+
+owned struct Finder<'a> {
+  f: &'a SsaFunction,
+  fp: &'a FramePlan,
+  st: &'a PlanState,
+  reads: Vec<Read>,
+  wishes: Vec<Wish>,
+  taken: Vec<Taken>,
+  parts: Vec<Part>,
+}
+
+impl<'a> Finder<'a> {
+  fn add(self: &mut Self, value: u64, at: usize, cost: usize) -> Result<bool, AllocError> {
+    if (self.reads.len() >= MOST_READS) { return .Ok(false) }
+    try self.reads.push(Read { .value = value, .at = at, .cost = cost, .next = 0 })
+    const id = self.reads.len()
+    for (var i = 0usize; i < self.wishes.len(); i++) {
+      if (self.wishes.asSlice()[i].value != value) { continue }
+      const last = self.wishes.asSlice()[i].last
+      const wish = &mut self.wishes.asMutSlice()[i]
+      if (last == 0) { wish.first = id } else { self.reads.asMutSlice()[last - 1].next = id }
+      wish.last = id
+      wish.total += cost
+      return .Ok(true)
+    }
+    try self.wishes.push(Wish { .value = value, .first = id, .last = id, .total = cost, .isMade = false, .madeAt = 0 })
+    return .Ok(true)
+  }
+
+  // Notes that the instruction at `at` reads `value`, or what it is computed from where it has no place.
+  fn note(self: &mut Self, value: u64, at: usize, cost: usize, depth: usize) -> Result<bool, AllocError> {
+    const v = @cast<usize>(value)
+    const fp = self.fp
+    if (value == none() || v >= fp.valueOffsets.len() || self.f.isConstant(value)) { return .Ok(true) }
+    if (livesInFrame(self.f, fp, v)) { return self.add(value, at, cost) }
+    if (depth == 0 || !isElsewhere(fp, value) || self.f.valueRef(value).definition != Definition.InstResult) { return .Ok(true) }
+    if (isSet(&fp.foldedAddrKind, v)) {
+      const kind = fp.foldedAddrKind.asSlice()[v]
+      if (kind != 3) { _ = try self.note(fp.foldedAddrBase.asSlice()[v], at, LOAD, depth - 1) }
+      if (kind == 2 || kind == 3) { _ = try self.note(fp.foldedAddrIndex.asSlice()[v], at, LOAD, depth - 1) }
+      if (kind < 3) { return .Ok(true) }
+    }
+    const id = self.f.producerOf(value)
+    const operands = self.f.operandsOf(id)
+    for (var i = 0usize; i < operands.len; i++) {
+      _ = try self.note(operands[i], at, readsMemory(self.f, self.f.instructionRef(id), i) ? 1usize : LOAD, depth - 1)
+    }
+    return .Ok(true)
+  }
+
+  // Lists what block `b` reads from the frame.
+  fn readBlock(self: &mut Self, b: usize) -> Result<bool, AllocError> {
+    self.reads.clear()
+    self.wishes.clear()
+    const f = self.f
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      if let Operation.CompareExchange = inst.operation { return .Ok(false) }
+      if (inst.resultCount() == 1 && isElsewhere(self.fp, inst.result)) { continue }
+      const operands = f.operandsOf(ids[i])
+      for (var k = 0usize; k < operands.len; k++) { _ = try self.note(operands[k], i, readsMemory(f, inst, k) ? 1usize : LOAD, 4) }
+      const v = @cast<usize>(inst.result)
+      // An extension that has the place of what it extends takes no code.
+      if (inst.resultCount() != 1 || v >= self.fp.valueOffsets.len() || !livesInFrame(f, self.fp, v) || !isPlain(f, self.fp, v) || isSet(&self.fp.zextAlias, v)) { continue }
+      try self.wishes.push(Wish { .value = inst.result, .first = 0, .last = 0, .total = 0, .isMade = true, .madeAt = i })
+    }
+    // What goes on to the next turn may be counted on in its place at the very end.
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var k = 0usize; k < passed.len; k++) {
+        for (var w = 0usize; w < self.wishes.len(); w++) { if (self.wishes.asSlice()[w].value == passed[k]) { self.wishes.asMutSlice()[w].isMade = false } }
+      }
+    }
+    return .Ok(!self.wishes.isEmpty())
+  }
+
+  // Whether nothing needs `reg` from the instruction at `from` to the one at `to` of block `b`, nor right before or after.
+  fn isFree(self: &Self, b: usize, reg: u8, from: usize, to: usize) -> bool {
+    const start = self.st.blockStart.asSlice()[b] + 2 * from
+    const end = self.st.blockStart.asSlice()[b] + 2 * to + 4
+    const taken = self.taken.asSlice()
+    for (var i = 0usize; i < taken.len; i++) { if (taken[i].reg == reg && taken[i].start <= end && taken[i].end >= start) { return false } }
+    if ((CALLER & bit(reg)) != 0 && hasPointInRange(self.st.clobberGpPoints.asSlice(), start, end)) { return false }
+    if (reg == 2 && hasPointInRange(self.st.clobberRdxPoints.asSlice(), start, end)) { return false }
+    return reg != 1 || !hasPointInRange(self.st.clobberRcxPoints.asSlice(), start, end)
+  }
+
+  // Finds the best register for some reads of `wish` in a row, notes the part and takes those reads away. Whether there is one.
+  fn place(self: &mut Self, b: usize, w: usize, free: u32) -> Result<bool, AllocError> {
+    const wish = self.wishes.asSlice()[w]
+    var best = Part { .block = b, .value = wish.value, .reg = regNone(), .from = 0, .to = 0, .isMade = false }
+    var gain = LOAD
+    for (var r = 0u8; r < 16; r++) {
+      if ((free & bit(r)) == 0) { continue }
+      // Starts with the instruction that makes it, or with a read.
+      var isMade = wish.isMade
+      var first = wish.first
+      while (first != 0) {
+        const from = isMade ? wish.madeAt : self.reads.asSlice()[first - 1].at
+        var sum = isMade ? LOAD : 0usize
+        var at = from
+        var next = first
+        var steps = 0usize
+        while (next != 0 && self.isFree(b, r, at, self.reads.asSlice()[next - 1].at)) {
+          const read = self.reads.asSlice()[next - 1]
+          sum += read.cost
+          at = read.at
+          // The first read that makes up for the load, rather than a longer life for nothing.
+          if (sum > gain) {
+            gain = sum
+            best = Part { .block = b, .value = wish.value, .reg = r, .from = from, .to = at, .isMade = isMade }
+          }
+          next = read.next
+          steps++
+        }
+        // Whatever starts within that row does no better.
+        if (isMade) { isMade = false } else {
+          if (steps == 0) { steps = 1 }
+          while (steps > 0) {
+            first = self.reads.asSlice()[first - 1].next
+            steps--
+          }
+        }
+      }
+    }
+    if (best.reg == regNone()) { return .Ok(false) }
+    try self.parts.push(best)
+    const start = self.st.blockStart.asSlice()[b]
+    try self.taken.push(Taken { .reg = best.reg, .start = start + 2 * best.from, .end = start + 2 * best.to + 4 })
+    // What is left are the reads before it, or those after it.
+    var left = 0usize
+    var last = 0usize
+    var total = 0usize
+    for (var next = wish.first; next != 0; next = self.reads.asSlice()[next - 1].next) {
+      const at = self.reads.asSlice()[next - 1].at
+      if (at >= best.from && at <= best.to) { continue }
+      if (last == 0) { left = next } else { self.reads.asMutSlice()[last - 1].next = next }
+      last = next
+      total += self.reads.asSlice()[next - 1].cost
+    }
+    if (last != 0) { self.reads.asMutSlice()[last - 1].next = 0 }
+    self.wishes.asMutSlice()[w] = Wish { .value = wish.value, .first = left, .last = last, .total = total, .isMade = false, .madeAt = 0 }
+    return .Ok(true)
+  }
+
+  // Lists the registers of the values that live in block `b`.
+  fn readTaken(self: &mut Self, b: usize, values: &[usize]) -> Result<bool, AllocError> {
+    self.taken.clear()
+    const f = self.f
+    const start = self.st.blockStart.asSlice()[b]
+    const exit = self.st.blockExit.asSlice()[b]
+    // What is computed for the branch may be computed there.
+    const late = f.block(b).exit == BlockExit.Branch ? latePoint(f, self.fp, self.st, b, f.block(b).value, 8) : exit
+    const lives = self.st.valIv.asSlice()
+    const regs = self.fp.valueRegs.asSlice()
+    for (var i = 0usize; i < values.len; i++) {
+      const v = values[i]
+      const life = lives[v]
+      if (life.start > exit || life.end < start) { continue }
+      const ranges = self.st.exact.of(v)
+      for (var k = 0usize; k < ranges.len || k == 0; k++) {
+        var range = Range { .start = life.start, .end = life.end }
+        if (ranges.len != 0) { range = ranges[k] }
+        // An address that is computed again where it is read keeps its base alive for longer.
+        if (k + 1 == ranges.len && life.end > range.end) { range.end = life.end }
+        if (range.start > exit || range.end < start) { continue }
+        try self.taken.push(Taken { .reg = regs[v], .start = range.start, .end = range.end + 1 >= late ? exit + 4 : range.end })
+      }
+    }
+    // The copies for the blocks after it may be made ahead of the branch.
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const params = f.block(edges[e].block).parameters.asSlice()
+      for (var k = 0usize; k < params.len; k++) {
+        const v = @cast<usize>(params[k])
+        if (v < regs.len && regs[v] < 16) { try self.taken.push(Taken { .reg = regs[v], .start = late, .end = exit + 4 }) }
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+fn gather(a: AllocRef, f: &SsaFunction, fp: &FramePlan, st: &PlanState) -> Result<Vec<Part>, AllocError> {
+  var made = Vec<Part>.new(a)
+  const weights = st.blockWeights.asSlice()
+  if (weights.len == 0 || f.hasReturnsTwice() || f.hasIndirectBranch() || fp.hasInlineAsm || fp.shrinkWrapLeafBlock != ~0usize || st.blockStart.isEmpty()) { return .Ok(made) }
+  var isAny = false
+  for (var v = 0usize; v < fp.valueOffsets.len() && !isAny; v++) { isAny = livesInFrame(f, fp, v) }
+  if (!isAny) { return .Ok(made) }
+  var heaviest = 1u64
+  for (var b = 1usize; b < weights.len; b++) { if (weights[b] > heaviest) { heaviest = weights[b] } }
+  const possible = (CALLER | (CALLEE & @cast<u32>(fp.savedCalleeMask & 0xffff))) & ~takenAlways(fp)
+  var values = Vec<usize>.new(a)
+  var finder = Finder { .f = f, .fp = fp, .st = st, .reads = Vec<Read>.new(a), .wishes = Vec<Wish>.new(a), .taken = Vec<Taken>.new(a), .parts = Vec<Part>.new(a) }
+  const entering = fp.switchTargetLiveGpMask.asSlice()
+  var looked = 0usize
+  for (var b = 1usize; b < weights.len && looked < MOST_BLOCKS; b++) {
+    // In loops only, and not in those around the ones that count.
+    if (weights[b] < 2 || weights[b] < heaviest / 64 || f.block(b).instructions.len() < 3) { continue }
+    if (!try finder.readBlock(b)) { continue }
+    var isWorth = false
+    for (var w = 0usize; w < finder.wishes.len(); w++) {
+      const wish = &finder.wishes.asSlice()[w]
+      if (wish.total > (wish.isMade ? 0usize : LOAD)) { isWorth = true }
+    }
+    if (!isWorth) { continue }
+    looked++
+    if (values.isEmpty()) {
+      const regs = fp.valueRegs.asSlice()
+      for (var v = 0usize; v < regs.len; v++) {
+        if (regs[v] < 16 && (possible & bit(regs[v])) != 0 && st.valIv.asSlice()[v].start <= st.valIv.asSlice()[v].end) { try values.push(v) }
+      }
+    }
+    _ = try finder.readTaken(b, values.asSlice())
+    var free = possible
+    if (b < entering.len) { free = free & ~@cast<u32>(entering[b] & 0xffff) }
+    for (var r = 0u8; r < 16; r++) { if (fp.holdsIn(b, r)) { free = free & ~bit(r) } }
+    for (var round = 0usize; round < MOST_PARTS; round++) {
+      // The one that is read most comes first.
+      var most = ~0usize
+      for (var w = 0usize; w < finder.wishes.len(); w++) {
+        const wish = &finder.wishes.asSlice()[w]
+        if (wish.first == 0 || wish.total + (wish.isMade ? LOAD : 0usize) <= LOAD || fp.holdsValue(b, wish.value)) { continue }
+        if (most == ~0usize || wish.total > finder.wishes.asSlice()[most].total) { most = w }
+      }
+      if (most == ~0usize) { break }
+      if (!try finder.place(b, most, free)) { finder.wishes.asMutSlice()[most].first = 0 }
+    }
+  }
+  try made.pushSlice(finder.parts.asSlice())
+  return .Ok(made)
+}
+
+/// Finds reads of values in the frame that had better share one load in the finished plan `fp` of `f`, and notes them in
+/// `fp.parts`.
+pub fn find(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &PlanState) -> Result<bool, AllocError> {
+  const made = try gather(a, f, fp, st)
+  if (made.isEmpty()) { return .Ok(false) }
+  var heads = try Vec<usize>.zeroed(a, f.blockCount())
+  for (var i = made.len(); i > 0; i--) { heads.asMutSlice()[made.asSlice()[i - 1].block] = i }
+  fp.parts = made
+  fp.partHeads = heads
+  return .Ok(true)
+}
