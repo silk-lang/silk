@@ -83,6 +83,21 @@ For C, `silk cc` hands each `-Wl,` option to `wasm-ld`:
 `-Wl,--allow-undefined` imports undefined functions from `env`, and
 `-Wl,--export=name` exports one.
 
+## Sections of C variables
+
+`__attribute__((section("name")))` puts a global variable in the section
+`name`. On Linux and WebAssembly, the variables in a section whose name is
+a C identifier lie together, and the linker defines `__start_name` and
+`__stop_name` around them. On macOS the name is `segment,section`, and the
+edges are `section$start$segment$section` and `section$end$segment$section`.
+What is in `.init_array` or `__DATA,__mod_init_func` runs before `main`.
+
+- A `static` variable in a function cannot be in such a section (`C0232`).
+- The direct backends ignore `section` and `aligned` on a function. LLVM
+  honours both.
+- A thread-local variable on macOS stays where dyld looks for it.
+- An edit of a file with such variables causes a full link.
+
 ## Shared Wasm memory
 
 `-pthread` on `wasm32-unknown-unknown` sets the cfg flag `wasmThreads`,
