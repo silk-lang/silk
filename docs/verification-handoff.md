@@ -110,8 +110,6 @@ Rust refuses two more that were on this list, so they need no change: a `&'a dyn
 | Gap | Time | Cause | Size |
 | --- | --- | --- | --- |
 | `closures-in-type-cubic` | 13.6 s for 2<sup>9</sup> closures in one type | `lifetimes.silk:1463`, `:1521` and `regions.silk:2455` build the same set of limits once per closure | days |
-| `nested-generic-with-destructor-slow` | 27 s for 100 nested wrappers with a destructor | `hasHandle` starts a new search on every level. Keep its answer per type, but only once the type is complete. | days |
-| `record-chain-quadratic` | 6 to 7 s for a chain of 1,500 types | The same, for the other partial searches | days |
 | `large-constant-array-memory`, `quadratic-parens-and-match`, `verify-thousand-nested-loops-slow` | Only in generated code | | |
 
 ## Contracts that promise too little
