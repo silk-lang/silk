@@ -495,6 +495,11 @@ Invoke the pure-C baseline compiler directly for A/B testing or C compilation:
 ./build/release/silk cc --backend=llvm -O2 -o /tmp/hello hello.c
 ```
 
+It takes the options of gcc and Clang. One that would make a different program, such as `-m32`, `-fshort-enums` or
+`-fsanitize=`, is either done or refused. Options about speed or protection, such as `-funroll-loops` or
+`-fstack-protector`, can have no effect. The same holds for C files that `silk` compiles. For Linux, linker options
+such as `-Wl,--defsym`, `-Wl,--wrap` and `-Wl,-T` need `--backend=llvm`, without `-static`.
+
 ## Running Benchmarks
 
 The opt-in 61-module, 30-scenario warm-edit benchmark suite (`BenchSilk`) compares `silk` (`direct` and `llvm`) against `silk cc`, `clang+ninja`, and `rust` (`cargo`), verifying identical runtime exit codes and strict incremental cache invariants across every scenario.
