@@ -110,7 +110,7 @@ Rust refuses two more that were on this list, so they need no change: a `&'a dyn
 | Gap | Time | Cause | Size |
 | --- | --- | --- | --- |
 | `closures-in-type-cubic` | 13.6 s for 2<sup>9</sup> closures in one type | `lifetimes.silk:1463`, `:1521` and `regions.silk:2455` build the same set of limits once per closure | days |
-| `large-constant-array-memory`, `quadratic-parens-and-match`, `verify-thousand-nested-loops-slow` | Only in generated code | | |
+| `large-constant-array-memory`, `verify-thousand-nested-loops-slow` | Only in generated code | | |
 
 ## Contracts that promise too little
 
