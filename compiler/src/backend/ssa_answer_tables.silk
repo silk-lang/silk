@@ -8,13 +8,17 @@
 //!   instead, and one of flags is a bit of a constant ([`Column`]).
 //! - A case that adds a constant to a value (`n += 3`) counts as one that chooses what to add, as a case that leaves
 //!   the value alone chooses zero.
+//! - A case may work something out from the number that the switch asks about (`40 + n`, for four numbers). That is a
+//!   constant for each number.
 //! - Cases that return constants count as cases that jump to a common `return`.
 //! - Numbers without a case get the entries of the default way when that is of the same kind. Else a bit for each
 //!   number says whether there is a case for it, and the default way stays as it is.
 //!
-//! The idea and the conditions are those of `SwitchToLookupTable` in LLVM's `SimplifyCFG.cpp`. It leaves the case
+//! The idea and the conditions are those of `SwitchToLookupTable` in LLVM's `SimplifyCFG.cpp`, whose `getCaseResults` folds
+//! what a case computes from its number. It leaves the case
 //! that adds a constant to another transformation (`sinkCommonCodeFromPredecessors`).
 import backend.ssa_data { DataObject, defineReadonlySwitchTable, emitSwitchTableLoad, maxUnsignedValue, writeWord, zeroedBytes }
+import backend.ssa_folding { evaluate, holds, isIntegerPredicate, signExtended }
 import backend.ssa_function {
   Binary, BlockExit, Cast, Kind, Operation, Predicate, SsaFunction, masked, none
 }
@@ -34,6 +38,9 @@ const MOST_SPREAD: u64 = 16
 const MOST_COLUMNS: usize = 4
 // Entries that a switch gets to do without the test for its range.
 const MOST_FILLED: u64 = 256
+// Bytes of a table that gets so many for what the default way computes, and steps to one of its entries.
+const MOST_WORKED: u64 = 256
+const MOST_DEPTH: usize = 6
 
 // Where a case goes: to `block` with the arguments of edge `edge` of `from`, or a return when `block` is NONE.
 struct Way {
@@ -53,6 +60,61 @@ enum Column {
   Constants,
   // Each adds a constant to the same value.
   Added,
+  // Each comes from the number that the switch asks about.
+  Worked,
+}
+
+// What a value is for one number.
+struct Worked { bits: u64, isKnown: bool }
+
+fn isShift(operation: Binary) -> bool { return operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr }
+
+// `value` where `key` is `number`, if that decides it.
+fn workedOut(f: &SsaFunction, value: u64, key: u64, number: u64, depth: usize) -> Worked {
+  const unknown = Worked { .bits = 0, .isKnown = false }
+  const kind = f.kindOf(value)
+  if (!kind.isInteger() || kind.isVector() || kind.bits > 64) { return unknown }
+  if (value == key) { return Worked { .bits = number, .isKnown = true } }
+  if (f.isConstant(value)) { return Worked { .bits = f.isBits(value) ? masked(f.constantOf(value).low, kind.bits) : 0u64, .isKnown = f.isBits(value) } }
+  // The switch may ask about a wider form, or count from elsewhere.
+  const asked = f.producerOf(key)
+  if (asked != NONE && f.operandsOf(asked).len > 0 && f.operandsOf(asked)[0] == value) {
+    if let Operation.Cast { operation } = f.instructionRef(asked).operation {
+      if (operation == Cast.ZExt) { return Worked { .bits = masked(number, kind.bits), .isKnown = number == masked(number, kind.bits) } }
+    }
+    if let Operation.Binary { operation } = f.instructionRef(asked).operation {
+      const by = f.operandsOf(asked)[1]
+      if (f.isBits(by) && operation == Binary.Add) { return Worked { .bits = masked(number - f.constantOf(by).low, kind.bits), .isKnown = true } }
+      if (f.isBits(by) && operation == Binary.Sub) { return Worked { .bits = masked(number + f.constantOf(by).low, kind.bits), .isKnown = true } }
+    }
+  }
+  const id = f.producerOf(value)
+  if (id == NONE || depth == 0 || f.mayTrap(id)) { return unknown }
+  const ops = f.operandsOf(id)
+  if (ops.len == 0) { return unknown }
+  const left = workedOut(f, ops[0], key, number, depth - 1)
+  if (!left.isKnown) { return unknown }
+  const from = f.kindOf(ops[0]).bits
+  match f.instructionRef(id).operation {
+    Operation.Binary { operation } => {
+      if (isShift(operation) && (!f.isBits(ops[1]) || f.constantOf(ops[1]).low >= @cast<u64>(kind.bits))) { return unknown }
+      const right = workedOut(f, ops[1], key, number, depth - 1)
+      if (!right.isKnown) { return unknown }
+      const found = evaluate(operation, left.bits, right.bits, kind.bits)
+      return Worked { .bits = masked(found.bits, kind.bits), .isKnown = found.valid }
+    },
+    Operation.Compare { predicate } => {
+      const right = workedOut(f, ops[1], key, number, depth - 1)
+      if (!right.isKnown || !isIntegerPredicate(predicate)) { return unknown }
+      return Worked { .bits = holds(predicate, left.bits, right.bits, from) ? 1u64 : 0u64, .isKnown = true }
+    },
+    Operation.Select => { return workedOut(f, left.bits != 0 ? ops[1] : ops[2], key, number, depth - 1) },
+    Operation.Cast { operation } => {
+      if (operation != Cast.Trunc && operation != Cast.ZExt && operation != Cast.SExt) { return unknown }
+      return Worked { .bits = masked(operation == Cast.SExt ? signExtended(left.bits, from) : left.bits, kind.bits), .isKnown = true }
+    },
+    _ => { return unknown },
+  }
 }
 
 // The constant that `value`, which `arm` passes on, adds to `base` in `arm`, or false. `base` is found when none.
@@ -139,13 +201,32 @@ fn columnOf(f: &SsaFunction, ways: &[Way], p: usize, base: &mut u64) -> Column {
   return Column.Added
 }
 
-fn entryOf(f: &SsaFunction, way: &Way, p: usize, column: Column) -> u64 {
+fn entryOf(f: &SsaFunction, way: &Way, p: usize, column: Column, key: u64, number: u64) -> u64 {
   const value = valueOf(f, way, p)
+  if (column == Column.Worked) { return workedOut(f, value, key, number, MOST_DEPTH).bits }
   if (f.isBits(value)) { return masked(f.constantOf(value).low, f.kindOf(value).bits) }
   var base = none()
   var by: u64 = 0
   if (column == Column.Added) { _ = addedTo(f, way, value, &mut base, &mut by) }
   return by
+}
+
+// Whether the number that `key` is decides column `p` of each of `ways`. Those behind `cases` are the default way, which
+// is asked about `low`.
+fn isWorked(f: &SsaFunction, ways: &[Way], p: usize, key: u64, cases: &[u64], low: u64) -> bool {
+  if (f.kindOf(valueOf(f, &ways[0], p)).isFloat()) { return false }
+  for (var i = 0usize; i < ways.len; i++) {
+    if (!workedOut(f, valueOf(f, &ways[i], p), key, i < cases.len ? cases[i] : low, MOST_DEPTH).isKnown) { return false }
+  }
+  return true
+}
+
+// Whether the tables of what is worked out stay small with `entries`.
+fn isSmall(f: &SsaFunction, way: &Way, forms: &[Column], entries: u64) -> bool {
+  for (var p = 0usize; p < forms.len; p++) {
+    if (forms[p] == Column.Worked && entries * @cast<u64>(f.kindOf(valueOf(f, way, p)).storeSize()) > MOST_WORKED) { return false }
+  }
+  return true
 }
 
 // Whether bit `index` of `bits` is set.
@@ -248,7 +329,8 @@ fn answerOne(f: &mut SsaFunction, block: usize, objects: &mut Vec<DataObject>) -
     found = true
     for (var p = 0usize; p < columns && found; p++) {
       var base = none()
-      const form = columnOf(f, ways.asSlice(), p, &mut base)
+      var form = columnOf(f, ways.asSlice(), p, &mut base)
+      if (form == Column.None && isWorked(f, ways.asSlice(), p, key, cases, low)) { form = Column.Worked }
       if (form == Column.None) { found = false }
       if (form != Column.Same) { read++ }
       try forms.push(form)
@@ -272,7 +354,7 @@ fn answerOne(f: &mut SsaFunction, block: usize, objects: &mut Vec<DataObject>) -
   }
   var isChecked = true
   if (low == 0 && most < @cast<u64>(entries)) { isChecked = false }
-  else if (low == 0 && fits && most < MOST_FILLED) {
+  else if (low == 0 && fits && most < MOST_FILLED && isSmall(f, ways.at(0), forms.asSlice(), most + 1)) {
     entries = @cast<usize>(most) + 1
     isChecked = false
   }
@@ -294,11 +376,6 @@ fn answerOne(f: &mut SsaFunction, block: usize, objects: &mut Vec<DataObject>) -
   }
   if (hasGaps && !fits && entries > 64) { return .Ok(false) }
 
-  // The function changes from here on.
-  const place = b.place
-  const to = b.edges.at(0).block
-  var otherArgs = Vec<u64>.new(a)
-  try otherArgs.pushSlice(b.edges.at(0).arguments.asSlice())
   var tables = Vec<u64>.new(a)
   var passed = Vec<u64>.new(a)
   var kinds = Vec<Kind>.new(a)
@@ -308,9 +385,18 @@ fn answerOne(f: &mut SsaFunction, block: usize, objects: &mut Vec<DataObject>) -
     try kinds.push(f.kindOf(value))
     for (var i = 0usize; i < entries; i++) {
       const way = ways.at(*which.at(i))
-      try tables.push(entryOf(f, way, p, *forms.at(p)))
+      if (*forms.at(p) == Column.Worked && !workedOut(f, valueOf(f, way, p), key, masked(low + @cast<u64>(i), kind.bits), MOST_DEPTH).isKnown) {
+        return .Ok(false)
+      }
+      try tables.push(entryOf(f, way, p, *forms.at(p), key, masked(low + @cast<u64>(i), kind.bits)))
     }
   }
+
+  // The function changes from here on.
+  const place = b.place
+  const to = b.edges.at(0).block
+  var otherArgs = Vec<u64>.new(a)
+  try otherArgs.pushSlice(b.edges.at(0).arguments.asSlice())
   const nothing: &[u64] = {}
   const word = Kind.integer(f.addressBits)
   const ask = try f.newBlock()
@@ -459,4 +545,51 @@ test "backend.ssa_answer_tables works out what grows evenly, and cases below zer
   expectNone(expectOk(verify.check(a, &g)))
   expectEqual(objects.len(), 1usize)
   for (var b = 0usize; b < g.blockCount(); b++) { expectTrue(g.block(b).exit == BlockExit.Jump || g.block(b).exit == BlockExit.Return) }
+}
+
+test "backend.ssa_answer_tables works cases out from their number" {
+  const a = testAlloc()
+  const byte = Kind.integer(8)
+  const half = Kind.integer(32)
+  // `k == 0 ? 32 : k == 1 ? 10 : k == 2 || k == 3 ? 40 + k : 85 + k`. 1: `k` is below 32. 2: the last one reads memory.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(a, "worked", 64))
+    f.setResult(byte)
+    const given = expectOk(f.argument(half))
+    const from = expectOk(f.argument(Kind.address(64)))
+    for (var b = 0usize; b < 6; b++) { _ = expectOk(f.newBlock()) }
+    const join = expectOk(f.addParameter(5, byte))
+    f.startBlock(0)
+    const last = expectOk(f.integer(32, 31))
+    const k = variant == 1 ? expectOk(f.binary(Binary.And, given, last)) : given
+    const pairs: [8]u64 = { 0, 1, 1, 2, 2, 3, 3, 3 }
+    _ = expectOk(f.switchOn(k, pairs[..], 4))
+    const numbers: [2]u64 = { 32, 10 }
+    for (var i = 0usize; i < 2; i++) {
+      f.startBlock(i + 1)
+      const number: [1]u64 = { expectOk(f.integer(8, numbers[i])) }
+      _ = expectOk(f.jumpWith(5, number[..]))
+    }
+    for (var i = 0usize; i < 2; i++) {
+      f.startBlock(i + 3)
+      const low = expectOk(f.cast(Cast.Trunc, k, byte))
+      const by = variant == 2 && i == 1 ? expectOk(f.load(byte, from, 0, 1)) : expectOk(f.integer(8, i == 0 ? 40u64 : 85u64))
+      const sum: [1]u64 = { expectOk(f.binary(Binary.Add, low, by)) }
+      _ = expectOk(f.jumpWith(5, sum[..]))
+    }
+    f.startBlock(5)
+    _ = expectOk(f.ret(join))
+    _ = expectOk(f.finish())
+    var objects = Vec<DataObject>.new(a)
+    expectTrue(expectOk(answer(&mut f, &mut objects)))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectEqual(objects.len(), 1usize)
+    const bytes = objects.at(0).image.asBytes()
+    expectEqual(bytes.len, variant == 1 ? 32usize : 4usize)
+    expectTrue(bytes[0] == 32 && bytes[1] == 10 && bytes[2] == 42 && bytes[3] == 43)
+    if (variant == 1) { expectTrue(bytes[4] == 89 && bytes[31] == 116) }
+    var tests = 0usize
+    for (var b = 0usize; b < f.blockCount(); b++) { if (f.block(b).exit == BlockExit.Branch) { tests++ } }
+    expectEqual(tests, variant == 1 ? 0usize : 1usize)
+  }
 }

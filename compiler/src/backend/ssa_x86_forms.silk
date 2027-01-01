@@ -16,7 +16,7 @@
 //! compared itself, and not its sum with a constant, where that says the same. And a choice waits less for a comparison whose answer is in the carry flag alone. A mask that is only tested
 //! goes next to what reads the test ([`placeTests`]). Copies and fills of a count known only when they run become
 //! calls ([`callRoutines`]).
-import backend.ssa_folding { activeBits, contrary, isIntegerPredicate }
+import backend.ssa_folding { activeBits, contrary, isIntegerPredicate, signExtended }
 import backend.ssa_function {
   AbiExtension, AbiValueClass, ArchOperation, AtomicOrdering, Binary, BlockExit, CallingConvention, Cast, Count, Kind, Operation, ParameterAbi, Predicate, SsaFunction,
   holdsBulk, holdsVector, masked, none,
@@ -1342,6 +1342,57 @@ pub fn readWideMasks(f: &mut SsaFunction) -> Result<bool, AllocError> {
   return .Ok(changed)
 }
 
+// What is in every lane of `value`, if that is a constant, or none.
+fn laneOf(f: &SsaFunction, value: u64) -> u64 {
+  if (f.isBits(value)) { return value }
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return none() }
+  if let Operation.Splat { .. } = f.instructionRef(id).operation {
+    const lane = f.operandsOf(id)[0]
+    return f.isBits(lane) ? lane : none()
+  }
+  return none()
+}
+
+// Whether each 32-bit lane of `value` is a number of 16 bits with a sign.
+fn isShort(f: &SsaFunction, value: u64) -> bool {
+  if (f.isBits(value)) { return signExtended(masked(f.constantOf(value).low, 32), 32) + 32768 < 65536 }
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return false }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const by = f.operandsOf(id)[1]
+    if (!f.isBits(by)) { return false }
+    const low = masked(f.constantOf(by).low, 32)
+    return operation == Binary.AShr ? low >= 16 : operation == Binary.LShr ? low >= 17 : operation == Binary.And && low < 32768
+  }
+  return false
+}
+
+/// Multiplies lanes of 32 bits by a constant in their lower halves where both are short: `pmaddwd` is one instruction, and the
+/// whole product takes six without SSE4.1. Which constant it is may only be known after a loop was unrolled.
+/// LLVM has `combineMulToPMADDWD` in `X86ISelLowering.cpp`. Answers whether there were any.
+pub fn multiplyShorts(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (!f.mayHold(holdsVector)) { return .Ok(false) }
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      const kind = f.instructionRef(id).kind
+      if (f.instructionRef(id).removed || !kind.isVector() || !kind.isInteger() || kind.bits != 32 || kind.elements != 4) { continue }
+      if let Operation.Binary { operation } = f.instructionRef(id).operation { if (operation != Binary.Mul) { continue } } else { continue }
+      const isLeft = laneOf(f, f.operandsOf(id)[0]) != none()
+      const value = f.operandsOf(id)[isLeft ? 1usize : 0usize]
+      const by = laneOf(f, f.operandsOf(id)[isLeft ? 0usize : 1usize])
+      if (by == none() || f.isBits(value) || !isShort(f, by) || !isShort(f, value)) { continue }
+      // The upper half adds zero.
+      const sides = [2]u64{ value, try f.constant(kind, masked(f.constantOf(by).low, 16)) }
+      _ = try f.replaceWith(id, Operation.ArchIntrinsic { .operation = ArchOperation.X86MultiplyAddWords, .immediate = 0 }, sides[..])
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
 // Whether `value` is a sum of ones from masks that nothing else reads, and how many.
 fn onesIn(f: &SsaFunction, value: u64, uses: &[usize], depth: usize) -> usize {
   const id = f.producerOf(value)
@@ -2413,5 +2464,33 @@ test "backend.ssa_x86_forms reads a mask from before it was made narrow" {
     expectTrue(expectOk(readWideMasks(&mut f)) == (variant < 2))
     expectNone(expectOk(verify.check(a, &f)))
     expectTrue((madeBy(&f, wide, Binary.And)[0] == (variant == 1 ? second : first)) == (variant < 2))
+  }
+}
+
+test "backend.ssa_x86_forms multiplies short numbers in halves" {
+  const a = testAlloc()
+  const lanes = Kind.vector(Kind.integer(32), 4)
+  // 0, 1: short by a constant above and below zero. 2: the constant is not. 3: the other one is not. 4: bytes.
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = expectOk(SsaFunction.make(a, "shorts", 64))
+    f.setResult(lanes)
+    const from = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const x = expectOk(f.load(lanes, from, 0, 16))
+    const shift = expectOk(f.constant(lanes, variant == 3 ? 15u64 : variant == 4 ? 255u64 : 16u64))
+    const cut = expectOk(f.binary(variant == 4 ? Binary.And : Binary.AShr, x, shift))
+    const numbers: [5]u64 = { 100, 0xffffff9c, 40000, 100, 32767 }
+    const lane = expectOk(f.constant(Kind.integer(32), numbers[variant]))
+    const by = variant == 0 ? expectOk(f.splat(lane, 4)) : expectOk(f.constant(lanes, numbers[variant]))
+    const product = variant == 0 ? expectOk(f.binary(Binary.Mul, by, cut)) : expectOk(f.binary(Binary.Mul, cut, by))
+    _ = expectOk(f.ret(product))
+    _ = expectOk(f.finish())
+    const isDone = variant != 2 && variant != 3
+    expectTrue(expectOk(multiplyShorts(&mut f)) == isDone)
+    expectNone(expectOk(verify.check(a, &f)))
+    if (!isDone) { continue }
+    const factor = f.operandsOf(f.producerOf(product))[1]
+    expectTrue(f.constantOf(factor).low == (variant == 1 ? 0xff9cu64 : numbers[variant]))
   }
 }
