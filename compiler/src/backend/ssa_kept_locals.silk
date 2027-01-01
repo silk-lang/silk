@@ -1,0 +1,675 @@
+//! Keeps a local value in registers up to where its address gets away, before the function is optimized.
+//!
+//! A list that a function fills and reads is handed to its destructor by address at the end, and the result of a call
+//! that can fail is handed on where it did. Either makes the local one that other code may know, so each call might
+//! change it and every loop reads it again. But until then nobody else can know it: [`keep`] gives that part of the
+//! function a slot of its own, which `ssa_promotion.promote` turns into values, and stores those in the slot itself
+//! right before its address leaves. A length that is a constant divides by a constant from then on.
+//!
+//! # When to use
+//! Run [`keep`] in a speed build after the first rounds, which bring the address of a local to where it is read and
+//! written, and promote the slots of the function if it answers that it kept any.
+//!
+//! # Details
+//! `ssa_private_fields.split` does the same at the end of the pipeline for fields that are read and written as one
+//! kind only, and also where a call gives the address back. LLVM only asks whether an address may have been captured
+//! before (`PointerMayBeCapturedBefore`) and keeps the slot.
+import backend.ssa_function { BlockExit, Kind, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Predicate }
+test import backend.ssa_promotion as promotion
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The largest local to keep, how many of them, and at how many places the address of one may leave.
+const MOST_BYTES: u64 = 128
+const MOST_KEPT: usize = 16
+const MOST_ENDS: usize = 8
+// How often a turn of a loop is taken to run for each time around it, and a block that rarely runs.
+const TURNS: f64 = 8.0
+const SELDOM: f64 = 0.02
+
+// The slot and the place in it that a value is the address of.
+struct Home {
+  slot: usize,
+  offset: u64,
+}
+
+// What an instruction does with a slot.
+enum Use {
+  Nothing,
+  // Its live range starts or ends.
+  Starts,
+  Ends,
+  // It loads or stores a number in it.
+  Loads,
+  Stores,
+  // Its address goes elsewhere.
+  Leaves,
+}
+
+// A piece of a slot that goes from one slot to the other.
+struct Piece {
+  offset: u64,
+  kind: Kind,
+}
+
+// Where the kept part ends: before instruction `at` of `block`, or on its edge `edge` if that is not `NOTHING`.
+struct End {
+  block: usize,
+  at: usize,
+  edge: usize,
+}
+
+fn homeOf(homes: &[Home], value: u64) -> Home {
+  return value < @cast<u64>(homes.len) ? homes[@cast<usize>(value)] : Home { .slot = NOTHING, .offset = 0 }
+}
+
+// Finds the addresses of slots. Empty if the function may reach one in another way.
+fn homesOf(f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<Home>, AllocError> {
+  var homes = Vec<Home>.new(f.allocator())
+  try homes.pushRepeated(Home { .slot = NOTHING, .offset = 0 }, f.valueCount())
+  const order = graph.reversePostorder()
+  for (var o = 0usize; o < order.len; o++) {
+    const listed = f.block(order[o]).instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      const inst = f.instructionRef(listed[i])
+      if (inst.removed) { continue }
+      match inst.operation {
+        Operation.SlotAddress { slot } => { homes.asMutSlice()[@cast<usize>(inst.result)] = Home { .slot = slot, .offset = 0 } },
+        Operation.Offset { offset } => {
+          const from = homeOf(homes.asSlice(), f.operandsOf(listed[i])[0])
+          if (from.slot == NOTHING) { continue }
+          homes.asMutSlice()[@cast<usize>(inst.result)] = Home { .slot = from.slot, .offset = from.offset + offset }
+        },
+        Operation.FrameAddress | Operation.InlineAsm { .. } => {
+          homes.clear()
+          return .Ok(homes)
+        },
+        _ => {},
+      }
+    }
+  }
+  return .Ok(homes)
+}
+
+// The bytes of `slot` that instruction `id` loads or stores, of no size if it does something else with it.
+fn accessed(f: &SsaFunction, homes: &[Home], id: usize, slot: usize) -> Piece {
+  const inst = f.instructionRef(id)
+  const other = Piece { .offset = 0, .kind = Kind.unit() }
+  var found = other
+  if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+    if (isVolatile) { return other }
+    found = Piece { .offset = homeOf(homes, f.operandsOf(id)[0]).offset + offset, .kind = inst.kind }
+  } else if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+    const ops = f.operandsOf(id)
+    if (isVolatile || homeOf(homes, ops[0]).slot == slot) { return other }
+    found = Piece { .offset = homeOf(homes, ops[1]).offset + offset, .kind = f.kindOf(ops[0]) }
+  } else {
+    return other
+  }
+  const size = @cast<u64>(found.kind.storeSize())
+  const bytes = f.slot(slot).size
+  return found.kind.isVector() || found.kind.bits > 64 || @popcount(size) != 1 || size > bytes || found.offset > bytes - size ? other : found
+}
+
+fn useOf(f: &SsaFunction, homes: &[Home], id: usize, slot: usize) -> Use {
+  const inst = f.instructionRef(id)
+  if (inst.removed) { return Use.Nothing }
+  match inst.operation {
+    Operation.SlotStart { slot: marked } => { return marked == slot ? Use.Starts : Use.Nothing },
+    Operation.SlotEnd { slot: marked } => { return marked == slot ? Use.Ends : Use.Nothing },
+    Operation.Offset { .. } => { return Use.Nothing },
+    _ => {},
+  }
+  const ops = f.operandsOf(id)
+  for (var p = 0usize; p < ops.len; p++) {
+    if (homeOf(homes, ops[p]).slot != slot) { continue }
+    if (accessed(f, homes, id, slot).kind.isUnit()) { return Use.Leaves }
+    return Type.isVariant(&inst.operation, .Load) ? Use.Loads : Use.Stores
+  }
+  return Use.Nothing
+}
+
+// Whether the exit of `block` or an edge out of it passes on the address of `slot`.
+fn passesOn(f: &SsaFunction, homes: &[Home], block: usize, slot: usize) -> bool {
+  const found = f.block(block)
+  const ends: [4]u64 = { found.value, found.secondValue, found.thirdValue, found.fourthValue }
+  for (var e = 0usize; e < 4; e++) { if (homeOf(homes, ends[e]).slot == slot) { return true } }
+  const edges = found.edges.asSlice()
+  for (var e = 0usize; e < edges.len; e++) {
+    const passed = edges[e].arguments.asSlice()
+    for (var p = 0usize; p < passed.len; p++) { if (homeOf(homes, passed[p]).slot == slot) { return true } }
+  }
+  return false
+}
+
+// Counts for each slot its loads, its stores and its other uses. Something that moves many bytes of one at once is
+// neither, and sets the number of its loads to `NOTHING`: such a slot does not become values.
+struct Counts {
+  loads: usize,
+  stores: usize,
+  others: usize,
+}
+
+fn countUses(f: &SsaFunction, graph: &SsaGraph, homes: &[Home], all: &mut [Counts]) {
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const found = f.block(b)
+    const listed = found.instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      const inst = f.instructionRef(listed[i])
+      if (inst.removed || Type.isVariant(&inst.operation, .Offset)) { continue }
+      const isBulk = Type.isVariant(&inst.operation, .Fill) || Type.isVariant(&inst.operation, .CopyBytes) || Type.isVariant(&inst.operation, .Index)
+      const ops = f.operandsOf(listed[i])
+      for (var p = 0usize; p < ops.len; p++) {
+        const slot = homeOf(homes, ops[p]).slot
+        if (slot == NOTHING) { continue }
+        const one = &mut all[slot]
+        if (!accessed(f, homes, listed[i], slot).kind.isUnit()) {
+          if (Type.isVariant(&inst.operation, .Load)) { if (one.loads != NOTHING) { one.loads++ } } else { one.stores++ }
+        } else {
+          one.others++
+          if (isBulk || Type.isVariant(&inst.operation, .Load) || (Type.isVariant(&inst.operation, .Store) && p == 1)) { one.loads = NOTHING }
+        }
+      }
+    }
+    const ends: [4]u64 = { found.value, found.secondValue, found.thirdValue, found.fourthValue }
+    for (var e = 0usize; e < 4; e++) {
+      const slot = homeOf(homes, ends[e]).slot
+      if (slot != NOTHING) { all[slot].others++ }
+    }
+    const edges = found.edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const passed = edges[e].arguments.asSlice()
+      for (var p = 0usize; p < passed.len; p++) {
+        const slot = homeOf(homes, passed[p]).slot
+        if (slot != NOTHING) { all[slot].others++ }
+      }
+    }
+  }
+}
+
+// What a slot is at the start of each block.
+owned struct States {
+  // Whether its address may have left before.
+  after: Vec<bool>,
+  // Whether anything may use it from there on, before it starts again.
+  wanted: Vec<bool>,
+}
+
+fn statesOf(f: &SsaFunction, graph: &SsaGraph, homes: &[Home], slot: usize) -> Result<States, AllocError> {
+  const a = f.allocator()
+  const blocks = f.blockCount()
+  var states: States = { .after = try Vec<bool>.zeroed(a, blocks), .wanted = try Vec<bool>.zeroed(a, blocks) }
+  // Whether the block decides what holds at its end, or before its start.
+  var settles = try Vec<bool>.zeroed(a, blocks)
+  var shields = try Vec<bool>.zeroed(a, blocks)
+  var forth = Vec<usize>.new(a)
+  var back = Vec<usize>.new(a)
+  for (var b = 0usize; b < blocks; b++) {
+    if (!graph.reaches(b)) { continue }
+    const listed = f.block(b).instructions.asSlice()
+    var leaves = false
+    for (var i = 0usize; i <= listed.len; i++) {
+      var use = i < listed.len ? useOf(f, homes, listed[i], slot) : Use.Nothing
+      if (i == listed.len && passesOn(f, homes, b, slot)) { use = Use.Leaves }
+      if (use == Use.Nothing) { continue }
+      if (!shields.asSlice()[b]) {
+        shields.asMutSlice()[b] = true
+        if (use != Use.Starts && use != Use.Ends) {
+          states.wanted.asMutSlice()[b] = true
+          try back.push(b)
+        }
+      }
+      if (use == Use.Starts || use == Use.Leaves) {
+        leaves = use == Use.Leaves
+        settles.asMutSlice()[b] = true
+      }
+    }
+    if (leaves) { try forth.push(b) }
+  }
+  while let .Some(b) = forth.pop() {
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const to = edges[e].block
+      if (states.after.asSlice()[to]) { continue }
+      states.after.asMutSlice()[to] = true
+      if (!settles.asSlice()[to]) { try forth.push(to) }
+    }
+  }
+  while let .Some(b) = back.pop() {
+    const preds = graph.predecessorsOf(b)
+    for (var p = 0usize; p < preds.len; p++) {
+      const from = preds[p]
+      if (!graph.reaches(from) || states.wanted.asSlice()[from] || shields.asSlice()[from]) { continue }
+      states.wanted.asMutSlice()[from] = true
+      try back.push(from)
+    }
+  }
+  return .Ok(states)
+}
+
+// The kept part of a slot.
+owned struct Part {
+  ends: Vec<End>,
+  // The accesses in it.
+  accesses: Vec<usize>,
+  // Those of them that store in the slot itself as well, so that nothing has to live to the ends for that.
+  through: Vec<usize>,
+  // How often its ends run.
+  leaves: f64,
+}
+
+// How often blocks run, and which of them lie in a loop that calls.
+owned struct Paths {
+  rare: Vec<bool>,
+  depths: Vec<usize>,
+  calls: Vec<bool>,
+}
+
+impl Paths {
+  fn weightOf(self: &Self, block: usize) -> f64 {
+    if (block < self.rare.len() && self.rare.asSlice()[block]) { return SELDOM }
+    var weight = 1.0
+    for (var d = 0usize; block < self.depths.len() && d < self.depths.asSlice()[block] && d < 4; d++) { weight *= TURNS }
+    return weight
+  }
+}
+
+fn pathsOf(f: &SsaFunction, graph: &SsaGraph) -> Result<Paths, AllocError> {
+  const a = f.allocator()
+  const count = f.blockCount()
+  var paths = Paths { .rare = try ssa_prediction.rareBlocks(f, graph), .depths = try Vec<usize>.zeroed(a, count), .calls = try Vec<bool>.zeroed(a, count) }
+  const inner = try ssa_prediction.innerLoops(f, graph, paths.depths.asMutSlice())
+  const depths = paths.depths.asSlice()
+  var loud = try Vec<bool>.zeroed(a, count)
+  for (var b = 0usize; b < count; b++) {
+    if (!graph.reaches(b) || depths[b] == 0 || (b < paths.rare.len() && paths.rare.asSlice()[b])) { continue }
+    const listed = f.block(b).instructions.asSlice()
+    var calls = false
+    for (var i = 0usize; i < listed.len && !calls; i++) {
+      const inst = f.instructionRef(listed[i])
+      calls = !inst.removed && (Type.isVariant(&inst.operation, .Call) || Type.isVariant(&inst.operation, .CallIndirect))
+    }
+    // The loop around it calls, and each loop around that.
+    var header = calls ? inner.asSlice()[b] : NOTHING
+    while (header != NOTHING && !loud.asSlice()[header]) {
+      loud.asMutSlice()[header] = true
+      var above = graph.dominatorOf(header)
+      while (above != 0 && depths[above] >= depths[header]) { above = graph.dominatorOf(above) }
+      header = depths[above] >= depths[header] ? NOTHING : inner.asSlice()[above]
+    }
+  }
+  for (var b = 0usize; b < count; b++) {
+    if (graph.reaches(b) && inner.asSlice()[b] != NOTHING) { paths.calls.asMutSlice()[b] = loud.asSlice()[inner.asSlice()[b]] }
+  }
+  return .Ok(paths)
+}
+
+fn partOf(f: &SsaFunction, graph: &SsaGraph, homes: &[Home], slot: usize, states: &States, paths: &Paths) -> Result<Part, AllocError> {
+  const a = f.allocator()
+  var part = Part { .ends = Vec<End>.new(a), .accesses = Vec<usize>.new(a), .through = Vec<usize>.new(a), .leaves = 0.0 }
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const weight = paths.weightOf(b)
+    const listed = f.block(b).instructions.asSlice()
+    var after = states.after.asSlice()[b]
+    for (var i = 0usize; i <= listed.len; i++) {
+      var use = i < listed.len ? useOf(f, homes, listed[i], slot) : Use.Nothing
+      if (i == listed.len && passesOn(f, homes, b, slot)) { use = Use.Leaves }
+      if (use == Use.Starts) { after = false }
+      if (after || use == Use.Nothing) { continue }
+      if (use == Use.Leaves) {
+        after = true
+        try part.ends.push(End { .block = b, .at = i, .edge = NOTHING })
+        part.leaves += weight
+      }
+      if (use == Use.Loads || use == Use.Stores) { try part.accesses.push(listed[i]) }
+    }
+    if (after) { continue }
+    const edges = f.block(b).edges.asSlice()
+    var needing = 0usize
+    var edge = NOTHING
+    for (var e = 0usize; e < edges.len; e++) {
+      if (!states.after.asSlice()[edges[e].block] || !states.wanted.asSlice()[edges[e].block]) { continue }
+      needing++
+      edge = e
+    }
+    if (needing == 0) { continue }
+    const isOne = f.block(b).exit == BlockExit.Branch && needing == 1
+    try part.ends.push(End { .block = b, .at = listed.len, .edge = isOne ? edge : NOTHING })
+    const there = paths.weightOf(edges[edge].block)
+    part.leaves += isOne && there < weight ? there : weight
+  }
+  return .Ok(part)
+}
+
+// Lists the pieces of the slot that have to be stored at the ends of `part`, cut where one of its accesses starts.
+fn piecesOf(f: &SsaFunction, homes: &[Home], slot: usize, part: &Part, pieces: &mut Vec<Piece>) -> Result<bool, AllocError> {
+  const accesses = part.accesses.asSlice()
+  const size = @cast<usize>(f.slot(slot).size)
+  var stored: [128]bool = {}
+  var starts: [128]bool = {}
+  for (var i = 0usize; i < accesses.len; i++) {
+    const piece = accessed(f, homes, accesses[i], slot)
+    const at = @cast<usize>(piece.offset)
+    starts[at] = true
+    if (Type.isVariant(&f.instructionRef(accesses[i]).operation, .Load)) { continue }
+    for (var k = 0usize; k < piece.kind.storeSize(); k++) { stored[at + k] = true }
+  }
+  for (var i = 0usize; i < part.through.len(); i++) {
+    const piece = accessed(f, homes, part.through.asSlice()[i], slot)
+    for (var k = 0usize; k < piece.kind.storeSize(); k++) { stored[@cast<usize>(piece.offset) + k] = false }
+  }
+  var at = 0usize
+  while (at < size) {
+    if (!stored[at]) {
+      at++
+      continue
+    }
+    var bytes = 1usize
+    while (bytes < 8 && at + bytes < size && stored[at + bytes] && !starts[at + bytes]) { bytes++ }
+    while (@popcount(@cast<u64>(bytes)) != 1) { bytes-- }
+    var kind = Kind.integer(bytes * 8)
+    for (var i = 0usize; i < accesses.len; i++) {
+      const piece = accessed(f, homes, accesses[i], slot)
+      if (@cast<usize>(piece.offset) == at && piece.kind.storeSize() == bytes && piece.kind.bits == bytes * 8) {
+        kind = piece.kind
+        break
+      }
+    }
+    try pieces.push(Piece { .offset = @cast<u64>(at), .kind = kind })
+    at += bytes
+  }
+  return .Ok(true)
+}
+
+// Leaves those of the accesses of `part` in it that are to a field worth keeping: one that is read, that is not written
+// in a loop with calls, which leave few registers, and that is used more often than it has to be stored at the ends.
+fn choose(f: &SsaFunction, homes: &[Home], slot: usize, part: &mut Part, paths: &Paths) -> Result<bool, AllocError> {
+  const size = @cast<usize>(f.slot(slot).size)
+  // The first byte of the field around each byte.
+  var first: [128]usize = {}
+  for (var k = 0usize; k < size; k++) { first[k] = k }
+  var changed = true
+  while (changed) {
+    changed = false
+    for (var i = 0usize; i < part.accesses.len(); i++) {
+      const piece = accessed(f, homes, part.accesses.asSlice()[i], slot)
+      const at = @cast<usize>(piece.offset)
+      for (var k = 1usize; k < piece.kind.storeSize(); k++) {
+        if (first[at + k] == first[at]) { continue }
+        const lower = first[at + k] < first[at] ? first[at + k] : first[at]
+        first[at + k] = lower
+        first[at] = lower
+        changed = true
+      }
+    }
+  }
+  var uses: [128]f64 = {}
+  var loads: [128]f64 = {}
+  var isBusy: [128]bool = {}
+  for (var i = 0usize; i < part.accesses.len(); i++) {
+    const id = part.accesses.asSlice()[i]
+    const at = first[@cast<usize>(accessed(f, homes, id, slot).offset)]
+    const block = f.instructionRef(id).block
+    const weight = paths.weightOf(block)
+    uses[at] += weight
+    if (Type.isVariant(&f.instructionRef(id).operation, .Load)) { loads[at] += weight }
+    else if (paths.calls.asSlice()[block]) { isBusy[at] = true }
+  }
+  var left = Vec<usize>.new(f.allocator())
+  var through = Vec<usize>.new(f.allocator())
+  for (var i = 0usize; i < part.accesses.len(); i++) {
+    const id = part.accesses.asSlice()[i]
+    const at = first[@cast<usize>(accessed(f, homes, id, slot).offset)]
+    if (isBusy[at] || loads[at] == 0.0) { continue }
+    // Storing it where it is stored now costs no more than doing so at the ends.
+    const isThrough = uses[at] - loads[at] <= part.leaves
+    if (!isThrough && uses[at] < part.leaves) { continue }
+    try left.push(id)
+    if (isThrough && Type.isVariant(&f.instructionRef(id).operation, .Store)) { try through.push(id) }
+  }
+  part.accesses = left
+  part.through = through
+  return .Ok(!part.accesses.isEmpty())
+}
+
+fn placeIn(f: &SsaFunction, id: usize) -> usize {
+  const listed = f.block(f.instructionRef(id).block).instructions.asSlice()
+  for (var i = 0usize; i < listed.len; i++) { if (listed[i] == id) { return i } }
+  return listed.len
+}
+
+// Gives the part its own slot.
+fn separate(f: &mut SsaFunction, homes: &[Home], slot: usize, part: &Part, pieces: &[Piece]) -> Result<bool, AllocError> {
+  const size = f.slot(slot).size
+  const alignment = f.slot(slot).alignment
+  const own = try f.declareSlot(size, alignment)
+  const pointer = f.addressKind()
+  const nothing: [0]u64 = {}
+  const address = try f.insertInstruction(0, 0, Operation.SlotAddress { .slot = own }, pointer, nothing[..], none())
+  const accesses = part.accesses.asSlice()
+  for (var i = 0usize; i < accesses.len; i++) {
+    const id = accesses[i]
+    const offset = accessed(f, homes, id, slot).offset
+    const operation = f.instructionRef(id).operation
+    if let Operation.Load { alignment: known, .. } = operation {
+      f.setOperation(id, Operation.Load { .offset = offset, .alignment = known, .isVolatile = false })
+      f.setOperand(id, 0, address)
+    } else if let Operation.Store { alignment: known, .. } = operation {
+      f.setOperation(id, Operation.Store { .offset = offset, .alignment = known, .isVolatile = false })
+      f.setOperand(id, 1, address)
+    }
+  }
+  for (var e = part.ends.len(); e > 0; e--) {
+    const end = part.ends.asSlice()[e - 1]
+    var block = end.block
+    var at = end.at
+    // The address of its own stands first in the entry block.
+    if (block == 0) { at++ }
+    const place = f.block(block).place
+    if (end.edge != NOTHING) {
+      var passed = Vec<u64>.new(f.allocator())
+      try passed.pushSlice(f.block(block).edges.at(end.edge).arguments.asSlice())
+      const to = f.block(block).edges.at(end.edge).block
+      const by = try f.addJumpBlock(to, passed.asSlice(), place)
+      try f.setEdge(block, end.edge, by, nothing[..])
+      block = by
+      at = 0
+    }
+    const shared = try f.insertInstruction(block, at, Operation.SlotAddress { .slot = slot }, pointer, nothing[..], place)
+    for (var k = 0usize; k < pieces.len; k++) {
+      const piece = pieces[k]
+      const from: [1]u64 = { address }
+      const value = try f.insertInstruction(block, at + 1 + 2 * k, Operation.Load { .offset = piece.offset, .alignment = 1, .isVolatile = false }, piece.kind, from[..], place)
+      const to: [2]u64 = { value, shared }
+      _ = try f.insertInstruction(block, at + 2 + 2 * k, Operation.Store { .offset = piece.offset, .alignment = 1, .isVolatile = false }, Kind.unit(), to[..], place)
+    }
+  }
+  for (var i = 0usize; i < part.through.len(); i++) {
+    const id = part.through.asSlice()[i]
+    const operation = f.instructionRef(id).operation
+    const block = f.instructionRef(id).block
+    const place = f.instructionRef(id).place
+    const at = placeIn(f, id) + 1
+    const shared = try f.insertInstruction(block, at, Operation.SlotAddress { .slot = slot }, pointer, nothing[..], place)
+    const same: [2]u64 = { f.operandsOf(id)[0], shared }
+    _ = try f.insertInstruction(block, at + 1, operation, Kind.unit(), same[..], place)
+  }
+  // What the slot held on the last turn is gone.
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var i = f.block(b).instructions.len(); i > 0; i--) {
+      const id = f.block(b).instructions.asSlice()[i - 1]
+      if (f.instructionRef(id).removed) { continue }
+      var starts = false
+      if let Operation.SlotStart { slot: marked } = f.instructionRef(id).operation { starts = marked == slot }
+      if (starts) { _ = try f.insertInstruction(b, i, Operation.SlotStart { .slot = own }, Kind.unit(), nothing[..], none()) }
+    }
+  }
+  return .Ok(true)
+}
+
+/// Gives each local of `f` whose address gets away a slot of its own up to there, where reading it from registers
+/// saves more than storing it at the end costs. Answers whether it did for any. `graph` follows.
+pub fn keep(f: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
+  if (f.slotCount() == 0 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  var homes = try homesOf(f, graph)
+  if (homes.isEmpty()) { return .Ok(false) }
+  const a = f.allocator()
+  var counts = Vec<Counts>.new(a)
+  try counts.pushRepeated(Counts { .loads = 0, .stores = 0, .others = 0 }, f.slotCount())
+  countUses(f, graph, homes.asSlice(), counts.asMutSlice())
+  // Found for the first slot that they can make a difference for.
+  var found: Option<Paths> = .None
+  var kept = 0usize
+  for (var slot = 0usize; slot < counts.len() && kept < MOST_KEPT; slot++) {
+    const count = counts.asSlice()[slot]
+    if (count.loads == 0 || count.loads == NOTHING || count.stores == 0 || count.others == 0 || f.slot(slot).size > MOST_BYTES) { continue }
+    if (!Type.isVariant(&found, .Some)) { found = .Some(try pathsOf(f, graph)) }
+    const states = try statesOf(f, graph, homes.asSlice(), slot)
+    var part = Part { .ends = Vec<End>.new(a), .accesses = Vec<usize>.new(a), .through = Vec<usize>.new(a), .leaves = 0.0 }
+    if let .Some(paths) = &found {
+      part = try partOf(f, graph, homes.asSlice(), slot, &states, paths)
+      if (part.ends.len() > MOST_ENDS || !(try choose(f, homes.asSlice(), slot, &mut part, paths))) { continue }
+    }
+    var pieces = Vec<Piece>.new(a)
+    _ = try piecesOf(f, homes.asSlice(), slot, &part, &mut pieces)
+    _ = try separate(f, homes.asSlice(), slot, &part, pieces.asSlice())
+    kept++
+    _ = try graph.follow(f)
+    homes = try homesOf(f, graph)
+    // An end on an edge has made a block.
+    found = .None
+  }
+  return .Ok(kept != 0)
+}
+
+static if (Build.isTest) {
+  // Counts up to `most` in a local pair of a count and a limit, and hands the pair to `drop`. 0: after the loop. 1: also
+  // before it. 2: in each turn. 3: in each turn, where it starts anew. 4: after a loop that calls in each turn.
+  fn counting(variant: usize) -> SsaFunction {
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(testAlloc(), "counting", 64))
+    f.setResult(word)
+    const most = expectOk(f.argument(word))
+    for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+    const slot = expectOk(f.declareSlot(16, 8))
+    f.startBlock(0)
+    const pair = expectOk(f.slotAddress(slot))
+    const address: [1]u64 = { pair }
+    const zero = expectOk(f.integer(64, 0))
+    const limit = expectOk(f.integer(64, 1000))
+    _ = expectOk(f.store(zero, pair, 0, 8))
+    _ = expectOk(f.store(limit, pair, 8, 8))
+    if (variant == 1) { _ = expectOk(f.call("drop", address[..], Kind.unit())) }
+    _ = expectOk(f.jump(1))
+    f.startBlock(1)
+    if (variant == 3) {
+      _ = expectOk(f.slotStart(slot))
+      _ = expectOk(f.store(zero, pair, 0, 8))
+      _ = expectOk(f.store(limit, pair, 8, 8))
+    }
+    const count = expectOk(f.load(word, pair, 0, 8))
+    const one = expectOk(f.integer(64, 1))
+    const more = expectOk(f.binary(Binary.Add, count, one))
+    _ = expectOk(f.store(more, pair, 0, 8))
+    const bound = expectOk(f.load(word, pair, 8, 8))
+    const isBelow = expectOk(f.compare(Predicate.Ult, more, bound))
+    if (variant == 2 || variant == 3) { _ = expectOk(f.call("drop", address[..], Kind.unit())) }
+    if (variant == 4) { _ = expectOk(f.call("other", address[..0], Kind.unit())) }
+    const isLess = expectOk(f.compare(Predicate.Ult, more, most))
+    const goesOn = expectOk(f.binary(Binary.And, isLess, isBelow))
+    _ = expectOk(f.branchIf(goesOn, 1, 2))
+    f.startBlock(2)
+    const last = expectOk(f.load(word, pair, 0, 8))
+    if (variant != 3) { _ = expectOk(f.call("drop", address[..], Kind.unit())) }
+    _ = expectOk(f.ret(variant == 3 ? most : last))
+    f.startBlock(3)
+    _ = expectOk(f.ret(zero))
+    _ = expectOk(f.finish())
+    return f
+  }
+
+  // How many loads or stores `block` has.
+  fn accessesIn(f: &SsaFunction, block: usize, isStore: bool) -> usize {
+    var count = 0usize
+    for (var id = 0usize; id < f.instructionCount(); id++) {
+      const inst = f.instructionRef(id)
+      if (inst.removed || inst.block != block) { continue }
+      if (isStore ? Type.isVariant(&inst.operation, .Store) : Type.isVariant(&inst.operation, .Load)) { count++ }
+    }
+    return count
+  }
+}
+
+test "backend.ssa_kept_locals keeps a count in a register until the pair it is in is handed on" {
+  const a = testAlloc()
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = counting(variant)
+    _ = expectOk(f.compact())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    const isKept = expectOk(keep(&mut f, &mut graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    // A call that had the address may change the pair at any time, and registers are few in a loop that calls.
+    expectTrue(isKept == (variant == 0 || variant == 4))
+    if (!isKept) { continue }
+    _ = expectOk(promotion.promote(&mut f, &graph, true))
+    expectNone(expectOk(verify.check(a, &f)))
+    // The limit is stored once where it was, the count where the pair leaves.
+    if (variant == 0) {
+      expectEqual(accessesIn(&f, 0, true), 1usize)
+      expectEqual(accessesIn(&f, 1, true) + accessesIn(&f, 1, false), 0usize)
+      expectEqual(accessesIn(&f, 2, true), 1usize)
+      expectEqual(accessesIn(&f, 2, false), 0usize)
+    }
+    // Only the limit, which the loop does not write.
+    if (variant == 4) {
+      expectEqual(accessesIn(&f, 1, false), 1usize)
+      expectEqual(accessesIn(&f, 1, true), 1usize)
+    }
+  }
+}
+
+test "backend.ssa_kept_locals hands on a pair on the edge to where that needs it" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  var f = expectOk(SsaFunction.make(a, "handing", 64))
+  f.setResult(word)
+  const given = expectOk(f.argument(word))
+  for (var b = 0usize; b < 4; b++) { _ = expectOk(f.newBlock()) }
+  const slot = expectOk(f.declareSlot(8, 8))
+  f.startBlock(0)
+  const pair = expectOk(f.slotAddress(slot))
+  const address: [1]u64 = { pair }
+  const zero = expectOk(f.integer(32, 0))
+  _ = expectOk(f.store(given, pair, 0, 4))
+  _ = expectOk(f.store(zero, pair, 4, 4))
+  const low = expectOk(f.load(word, pair, 4, 4))
+  const isZero = expectOk(f.compare(Predicate.Eq, low, zero))
+  _ = expectOk(f.branchIf(isZero, 2, 1))
+  f.startBlock(1)
+  _ = expectOk(f.call("drop", address[..], Kind.unit()))
+  _ = expectOk(f.jump(2))
+  f.startBlock(2)
+  // Both ways come here, one where anything may have changed the pair.
+  const sum = expectOk(f.load(word, pair, 0, 4))
+  _ = expectOk(f.ret(sum))
+  f.startBlock(3)
+  _ = expectOk(f.ret(zero))
+  _ = expectOk(f.finish())
+  _ = expectOk(f.compact())
+  var graph = expectOk(SsaGraph.of(a, &f))
+  _ = expectOk(keep(&mut f, &mut graph))
+  expectNone(expectOk(verify.check(a, &f)))
+  _ = expectOk(promotion.promote(&mut f, &graph, true))
+  expectNone(expectOk(verify.check(a, &f)))
+  // The value read in the end still comes from memory, which both ways have stored it in.
+  expectEqual(accessesIn(&f, 2, false), 1usize)
+  expectEqual(accessesIn(&f, 0, true), 2usize)
+}

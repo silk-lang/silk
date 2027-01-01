@@ -1,0 +1,717 @@
+//! Keeps vectors of 16 bytes whole that come and go in two halves (`backend.ssa_whole_vectors`).
+//!
+//! # When to use
+//! Run [`join`] once calls are inlined and slots are values, and before anything that looks for vectors. It leaves what is no
+//! longer used, for `ssa_dead_code`, and parameters that nothing reads, for `ssa_promotion.pruneParameters`.
+//!
+//! # Details
+//! A struct with four floats is passed and returned in two registers, half of it in each. Once the call is inlined the
+//! halves are still cut out, carried around loops on their own, read and written one after the other, and put together for each
+//! calculation. Here what puts two halves together gets
+//!
+//! - the vector that they were cut out of,
+//! - one read of 16 bytes in place of two next to each other, or
+//! - one parameter of a block in place of two, if most ways into the block have a whole one,
+//!
+//! and two writes of both halves of a vector become one. LLVM does so in `InstCombine` (`visitShuffleVectorInst`, `foldPHIArgOpIntoPHI`)
+//! and `VectorCombine`.
+import backend.ssa_function {
+  BlockExit, Cast, Definition, Kind, Operation, SsaFunction, none,
+}
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_dead_code
+test import backend.ssa_function { Binary, Predicate }
+test import backend.ssa_promotion
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// How many parameters one after the other are looked through.
+const DEEPEST: usize = 6
+
+// Whether the shuffle `id` has the lanes from `first` on, one after the other.
+fn isInOrder(f: &SsaFunction, id: usize, first: usize, lanes: usize) -> bool {
+  if let Operation.Shuffle { start, count } = f.instructionRef(id).operation {
+    if (count != lanes) { return false }
+    const mask = f.immediatesAt(start, count)
+    for (var i = 0usize; i < count; i++) { if (mask[i] != @cast<u64>(first + i)) { return false } }
+    return true
+  }
+  return false
+}
+
+fn isHalfKind(kind: Kind) -> bool { return kind.isVector() && kind.storeSize() == 8 && kind.elements >= 2 }
+
+fn isIndex(f: &SsaFunction, value: u64, index: u64) -> bool { return f.isBits(value) && f.constantOf(value).low == index }
+
+// Two halves, or none of either.
+struct Halves { low: u64, high: u64 }
+
+// The half of a vector that `value` has the bits of as a number, or none.
+fn halfIn(f: &SsaFunction, value: u64) -> u64 {
+  const id = f.producerOf(value)
+  if (id == NOWHERE) { return none() }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)[0]
+    if (operation == Cast.Bitcast && isHalfKind(f.kindOf(from))) { return from }
+  }
+  return none()
+}
+
+// The halves that `id` puts together: as lanes one after the other, or as two numbers of 64 bits.
+fn halvesOf(f: &SsaFunction, id: usize) -> Halves {
+  const nothing = Halves { .low = none(), .high = none() }
+  const inst = f.instructionRef(id)
+  if (inst.removed || !inst.kind.isVector() || inst.kind.storeSize() != 16) { return nothing }
+  const ops = f.operandsOf(id)
+  if (Type.isVariant(&inst.operation, .Shuffle)) {
+    return isHalfKind(f.kindOf(ops[0])) && isInOrder(f, id, 0, inst.kind.elements) ? Halves { .low = ops[0], .high = ops[1] } : nothing
+  }
+  if (!Type.isVariant(&inst.operation, .Insert) || inst.kind.elements != 2 || !isIndex(f, ops[2], 1)) { return nothing }
+  const before = f.producerOf(ops[0])
+  if (before == NOWHERE || !Type.isVariant(&f.instructionRef(before).operation, .Insert)) { return nothing }
+  const first = f.operandsOf(before)
+  if (!isIndex(f, first[2], 0)) { return nothing }
+  const found = Halves { .low = halfIn(f, first[1]), .high = halfIn(f, ops[1]) }
+  if (found.low == none() || found.high == none() || !f.kindOf(found.low).equals(f.kindOf(found.high))) { return nothing }
+  return found
+}
+
+// The vector whose half `value` is, the upper one with `isUpper`, or none.
+fn cutFrom(f: &SsaFunction, value: u64, isUpper: bool) -> u64 {
+  const id = f.producerOf(value)
+  const kind = f.kindOf(value)
+  if (id == NOWHERE) { return none() }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation {
+    const number = f.producerOf(f.operandsOf(id)[0])
+    if (operation != Cast.Bitcast || number == NOWHERE || !Type.isVariant(&f.instructionRef(number).operation, .Extract)) { return none() }
+    const ops = f.operandsOf(number)
+    return f.kindOf(ops[0]).storeSize() == 16 && f.kindOf(ops[0]).elements == 2 && isIndex(f, ops[1], isUpper ? 1u64 : 0u64) ? ops[0] : none()
+  }
+  if (!Type.isVariant(&f.instructionRef(id).operation, .Shuffle)) { return none() }
+  const from = f.operandsOf(id)[0]
+  if (f.kindOf(from).storeSize() != 16 || f.kindOf(from).elements != kind.elements * 2) { return none() }
+  return isInOrder(f, id, isUpper ? kind.elements : 0usize, kind.elements) ? from : none()
+}
+
+// Where an access is: so many bytes past `base`.
+struct Spot { isKnown: bool, base: u64, offset: u64 }
+
+fn spotOf(f: &SsaFunction, id: usize) -> Spot {
+  var spot = Spot { .isKnown = false, .base = none(), .offset = 0 }
+  match f.instructionRef(id).operation {
+    Operation.Load { offset, isVolatile, .. } => {
+      spot = Spot { .isKnown = !isVolatile, .base = f.operandsOf(id)[0], .offset = offset }
+    },
+    Operation.Store { offset, isVolatile, .. } => {
+      spot = Spot { .isKnown = !isVolatile, .base = f.operandsOf(id)[1], .offset = offset }
+    },
+    _ => { return spot },
+  }
+  while (true) {
+    const made = f.producerOf(spot.base)
+    if (made == NOWHERE) { return spot }
+    if let Operation.Offset { offset } = f.instructionRef(made).operation {
+      spot.offset += offset
+      spot.base = f.operandsOf(made)[0]
+    } else { return spot }
+  }
+  return spot
+}
+
+fn placeOf(f: &SsaFunction, id: usize) -> usize {
+  const ids = f.block(f.instructionRef(id).block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) { if (ids[i] == id) { return i } }
+  return NOWHERE
+}
+
+// Whether `high` accesses the 8 bytes behind those of `low`, after it, with nothing between that has to do with memory, or
+// that only reads where `mayRead`.
+fn isNext(f: &SsaFunction, low: usize, high: usize, mayRead: bool) -> bool {
+  if (low == NOWHERE || high == NOWHERE || low == high || f.instructionRef(low).block != f.instructionRef(high).block) { return false }
+  const one = spotOf(f, low)
+  const other = spotOf(f, high)
+  if (!one.isKnown || !other.isKnown || one.base != other.base || other.offset - one.offset != 8) { return false }
+  const ids = f.block(f.instructionRef(low).block).instructions.asSlice()
+  for (var i = placeOf(f, low) + 1; i < ids.len; i++) {
+    if (ids[i] == high) { return true }
+    const inst = f.instructionRef(ids[i])
+    if (inst.removed || inst.operation.isPure()) { continue }
+    if let Operation.Load { isVolatile, .. } = inst.operation { if (mayRead && !isVolatile) { continue } }
+    return false
+  }
+  return false
+}
+
+fn areRead(f: &SsaFunction, low: u64, high: u64) -> bool {
+  const one = f.producerOf(low)
+  const other = f.producerOf(high)
+  if (one == NOWHERE || other == NOWHERE) { return false }
+  return Type.isVariant(&f.instructionRef(one).operation, .Load) && Type.isVariant(&f.instructionRef(other).operation, .Load) && isNext(f, one, other, true)
+}
+
+fn areSame(f: &SsaFunction, low: u64, high: u64) -> bool {
+  return f.isBits(low) && f.isBits(high) && f.constantOf(low).low == f.constantOf(high).low && f.constantOf(low).high == f.constantOf(high).high
+}
+
+// The block that both are different parameters of.
+fn homeOf(f: &SsaFunction, low: u64, high: u64) -> usize {
+  const one = f.valueRef(low)
+  const other = f.valueRef(high)
+  if (low == high || one.definition != Definition.Parameter || other.definition != Definition.Parameter || one.owner != other.owner) { return NOWHERE }
+  return one.owner
+}
+
+// Whether the two halves come from a whole vector.
+fn isWhole(f: &SsaFunction, graph: &SsaGraph, low: u64, high: u64, depth: usize, open: &mut Vec<u64>) -> Result<bool, AllocError> {
+  const from = cutFrom(f, low, false)
+  if (from != none() && from == cutFrom(f, high, true)) { return .Ok(true) }
+  if (areSame(f, low, high) || areRead(f, low, high)) { return .Ok(true) }
+  const home = homeOf(f, low, high)
+  if (home == NOWHERE) { return .Ok(false) }
+  // What goes around a loop is whole if it is so otherwise.
+  for (var i = 0usize; i < open.len(); i++) { if (*open.at(i) == low) { return .Ok(true) } }
+  if (depth == 0 || home >= graph.blockCount() || !graph.reaches(home)) { return .Ok(false) }
+  try open.push(low)
+  const first = f.valueRef(low).index
+  const second = f.valueRef(high).index
+  const before = graph.predecessorsOf(home)
+  var whole = 0usize
+  var others = 0usize
+  for (var i = 0usize; i < before.len; i++) {
+    if (i > 0 && before[i] == before[i - 1]) { continue }
+    const exit = f.block(before[i]).exit
+    if (exit != BlockExit.Jump && exit != BlockExit.Branch && exit != BlockExit.Switch) { return .Ok(false) }
+    const count = f.block(before[i]).edges.len()
+    for (var e = 0usize; e < count; e++) {
+      const edge = &f.block(before[i]).edges.asSlice()[e]
+      if (edge.block != home) { continue }
+      const args = edge.arguments.asSlice()
+      if (try isWhole(f, graph, args[first], args[second], depth - 1, open)) { whole++ } else { others++ }
+    }
+  }
+  return .Ok(whole > others)
+}
+
+fn inOrder(f: &mut SsaFunction, first: usize, count: usize) -> Result<Operation, AllocError> {
+  var mask: [16]u64 = {}
+  for (var i = 0usize; i < count; i++) { mask[i] = @cast<u64>(first + i) }
+  return f.shuffleOperation(mask[0..count])
+}
+
+// Has all that use the halves `low` and `high` take them from `whole`, from place `at` of `block` on.
+fn cut(f: &mut SsaFunction, low: u64, high: u64, whole: u64, block: usize, at: usize, place: u64) -> Result<bool, AllocError> {
+  const kind = f.kindOf(low)
+  const from: [2]u64 = { whole, whole }
+  const first = try inOrder(f, 0, kind.elements)
+  const lower = try f.insertInstruction(block, at, first, kind, from[..], place)
+  const second = try inOrder(f, kind.elements, kind.elements)
+  const upper = try f.insertInstruction(block, at + 1, second, kind, from[..], place)
+  _ = try f.replaceAllUses(low, lower)
+  _ = try f.replaceAllUses(high, upper)
+  return .Ok(true)
+}
+
+// Reads both halves at once.
+fn readWhole(f: &mut SsaFunction, low: u64, high: u64, kind: Kind) -> Result<u64, AllocError> {
+  const id = f.producerOf(low)
+  const block = f.instructionRef(id).block
+  const place = f.instructionRef(id).place
+  const operation = f.instructionRef(id).operation
+  const from: [1]u64 = { f.operandsOf(id)[0] }
+  const at = placeOf(f, id)
+  const whole = try f.insertInstruction(block, at, operation, kind, from[..], place)
+  // The lower half is not there yet after the first read, and nothing used it before.
+  _ = try cut(f, low, high, whole, block, at + 1, place)
+  return .Ok(whole)
+}
+
+// Makes one parameter of the two, and has each way into the block put its halves together: more `work`.
+fn carryWhole(f: &mut SsaFunction, graph: &SsaGraph, low: u64, high: u64, kind: Kind, work: &mut Vec<usize>) -> Result<u64, AllocError> {
+  const home = f.valueRef(low).owner
+  const first = f.valueRef(low).index
+  const second = f.valueRef(high).index
+  const place = f.block(home).startPlace
+  const whole = try f.addParameter(home, kind)
+  _ = try cut(f, low, high, whole, home, 0, place)
+  const before = graph.predecessorsOf(home)
+  for (var i = 0usize; i < before.len; i++) {
+    if (i > 0 && before[i] == before[i - 1]) { continue }
+    const count = f.block(before[i]).edges.len()
+    for (var e = 0usize; e < count; e++) {
+      if (f.block(before[i]).edges.asSlice()[e].block != home) { continue }
+      const given = f.block(before[i]).edges.asSlice()[e].arguments.asSlice()
+      const halves: [2]u64 = { given[first], given[second] }
+      const operation = try inOrder(f, 0, kind.elements)
+      const at = f.block(before[i]).instructions.len()
+      const exitPlace = f.block(before[i]).place
+      const made = try f.insertInstruction(before[i], at, operation, kind, halves[..], exitPlace)
+      try work.push(f.producerOf(made))
+      _ = try f.appendArgument(before[i], e, made)
+    }
+  }
+  return .Ok(whole)
+}
+
+// Writes vectors whose halves are written one after the other in `block` at once.
+fn writeWhole(f: &mut SsaFunction, block: usize) -> Result<bool, AllocError> {
+  var changed = false
+  var before = NOWHERE
+  for (var i = 0usize; i < f.block(block).instructions.len(); i++) {
+    const id = f.block(block).instructions.asSlice()[i]
+    const inst = f.instructionRef(id)
+    if (inst.removed || inst.operation.isPure()) { continue }
+    const low = before
+    before = NOWHERE
+    if (!Type.isVariant(&inst.operation, .Store) || !isHalfKind(f.kindOf(f.operandsOf(id)[0]))) { continue }
+    before = id
+    if (low == NOWHERE || !isNext(f, low, id, false)) { continue }
+    const whole = cutFrom(f, f.operandsOf(low)[0], false)
+    if (whole == none() || whole != cutFrom(f, f.operandsOf(id)[0], true)) { continue }
+    const operation = f.instructionRef(low).operation
+    const place = f.instructionRef(low).place
+    const operands: [2]u64 = { whole, f.operandsOf(low)[1] }
+    _ = try f.insertInstruction(block, i, operation, Kind.unit(), operands[..], place)
+    f.remove(low)
+    f.remove(id)
+    before = NOWHERE
+    changed = true
+    i++
+  }
+  return .Ok(changed)
+}
+
+// What the four lanes of a vector are taken from: up to two vectors, and a lane of theirs each, as in `Operation.Shuffle`.
+struct Lanes {
+  sources: [2]u64,
+  mask: [4]u64,
+}
+
+// Notes that lane `to` is lane `from` of `vector`, unless it would be a third one.
+fn take(lanes: &mut Lanes, vector: u64, from: u64, to: usize) -> bool {
+  for (var k = 0usize; k < 2; k++) {
+    if (lanes.sources[k] != none() && lanes.sources[k] != vector) { continue }
+    lanes.sources[k] = vector
+    lanes.mask[to] = from + @cast<u64>(k) * 4
+    return true
+  }
+  return false
+}
+
+// Notes that lane `to` is `value`, if that is a lane of a vector like the one that is made.
+fn takeValue(f: &SsaFunction, lanes: &mut Lanes, value: u64, kind: Kind, to: usize) -> bool {
+  const id = f.producerOf(value)
+  if (id == NOWHERE || !Type.isVariant(&f.instructionRef(id).operation, .Extract)) { return false }
+  const ops = f.operandsOf(id)
+  if (!f.isBits(ops[1]) || f.constantOf(ops[1]).low >= 4 || f.isBits(ops[0]) || !f.kindOf(ops[0]).equals(kind)) { return false }
+  return take(lanes, ops[0], f.constantOf(ops[1]).low, to)
+}
+
+// Whether the lanes that `id` and the insertions before it put in all come from two vectors or one.
+fn lanesOf(f: &SsaFunction, id: usize, lanes: &mut Lanes) -> bool {
+  const kind = f.instructionRef(id).kind
+  var isKnown: [4]bool = {}
+  var inserted = 0usize
+  var value = f.instructionRef(id).result
+  while (inserted < 4) {
+    const made = f.producerOf(value)
+    if (made == NOWHERE || !Type.isVariant(&f.instructionRef(made).operation, .Insert)) { break }
+    const ops = f.operandsOf(made)
+    if (!f.isBits(ops[2]) || f.constantOf(ops[2]).low >= 4) { return false }
+    const lane = @cast<usize>(f.constantOf(ops[2]).low)
+    if (!isKnown[lane]) {
+      if (!takeValue(f, lanes, ops[1], kind, lane)) { return false }
+      isKnown[lane] = true
+      inserted++
+    }
+    value = ops[0]
+  }
+  // One alone is cheap.
+  if (inserted < 2) { return false }
+  const base = f.producerOf(value)
+  const isSplat = base != NOWHERE && Type.isVariant(&f.instructionRef(base).operation, .Splat)
+  for (var lane = 0usize; lane < 4; lane++) {
+    if (isKnown[lane]) { continue }
+    if (f.isBits(value)) { return false }
+    if (isSplat) { if (!takeValue(f, lanes, f.operandsOf(base)[0], kind, lane)) { return false } }
+    else if (!take(lanes, value, @cast<u64>(lane), lane)) { return false }
+  }
+  return true
+}
+
+// Makes one shuffle of lanes that are taken out of vectors and put into another one by one, as `collectShuffleElements` of LLVM's
+// `InstCombine` does.
+fn shuffleLanes(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  const count = f.instructionCount()
+  var isPart = try Vec<bool>.zeroed(f.allocator(), count)
+  for (var id = 0usize; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed || !Type.isVariant(&inst.operation, .Insert)) { continue }
+    const before = f.producerOf(f.operandsOf(id)[0])
+    if (before != NOWHERE) { isPart.asMutSlice()[before] = true }
+  }
+  var changed = false
+  for (var id = 0usize; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed || isPart.asSlice()[id] || !Type.isVariant(&inst.operation, .Insert)) { continue }
+    if (!inst.kind.isVector() || inst.kind.elements != 4 || inst.kind.storeSize() != 16) { continue }
+    var lanes = Lanes { .sources = { none(), none() }, .mask = {} }
+    if (!lanesOf(f, id, &mut lanes)) { continue }
+    if (lanes.sources[1] == none()) { lanes.sources[1] = lanes.sources[0] }
+    // The first two lanes of the first vector before the others, which takes one instruction.
+    if (lanes.mask[0] >= 4) {
+      const first = lanes.sources[0]
+      lanes.sources[0] = lanes.sources[1]
+      lanes.sources[1] = first
+      for (var i = 0usize; i < 4; i++) { lanes.mask[i] ^= 4 }
+    }
+    const operation = try f.shuffleOperation(lanes.mask[0..4])
+    const from: [2]u64 = { lanes.sources[0], lanes.sources[1] }
+    _ = try f.replaceWith(id, operation, from[..])
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+// Cuts halves of whole vectors out as lanes instead of as numbers of 64 bits.
+fn cutAsLanes(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  const count = f.instructionCount()
+  var changed = false
+  for (var id = 0usize; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed || !isHalfKind(inst.kind) || inst.kind.elements != 2) { continue }
+    if let Operation.Cast { operation } = inst.operation { if (operation != Cast.Bitcast) { continue } } else { continue }
+    const number = f.producerOf(f.operandsOf(id)[0])
+    if (number == NOWHERE || !Type.isVariant(&f.instructionRef(number).operation, .Extract)) { continue }
+    const ops = f.operandsOf(number)
+    const from = f.kindOf(ops[0])
+    if (from.storeSize() != 16 || from.elements != 2 || !f.isBits(ops[1]) || f.constantOf(ops[1]).low > 1 || f.isBits(ops[0])) { continue }
+    const kind = Kind.vector(inst.kind.element(), 4)
+    const block = inst.block
+    const place = inst.place
+    const isUpper = f.constantOf(ops[1]).low == 1
+    var whole = ops[0]
+    const cast = f.producerOf(whole)
+    if (cast != NOWHERE) {
+      if let Operation.Cast { operation } = f.instructionRef(cast).operation {
+        const before = f.operandsOf(cast)[0]
+        if (operation == Cast.Bitcast && f.kindOf(before).equals(kind)) { whole = before }
+      }
+    }
+    if (!f.kindOf(whole).equals(kind)) {
+      const operands: [1]u64 = { whole }
+      const at = placeOf(f, id)
+      whole = try f.insertInstruction(block, at, Operation.Cast { .operation = Cast.Bitcast }, kind, operands[..], place)
+    }
+    const lanes = try inOrder(f, isUpper ? 2usize : 0usize, 2)
+    const both: [2]u64 = { whole, whole }
+    _ = try f.replaceWith(id, lanes, both[..])
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+// Whether each way into block `b` has both halves of a vector, or of a constant, for the parameters `p` and the next.
+fn comesWhole(f: &SsaFunction, graph: &SsaGraph, b: usize, p: usize) -> bool {
+  const params = f.block(b).parameters.asSlice()
+  if (!isHalfKind(f.kindOf(params[p])) || !f.kindOf(params[p]).equals(f.kindOf(params[p + 1]))) { return false }
+  const before = graph.predecessorsOf(b)
+  var cuts = 0usize
+  for (var i = 0usize; i < before.len; i++) {
+    const exit = f.block(before[i]).exit
+    if (exit != BlockExit.Jump && exit != BlockExit.Branch && exit != BlockExit.Switch) { return false }
+    const count = f.block(before[i]).edges.len()
+    for (var e = 0usize; e < count; e++) {
+      const edge = &f.block(before[i]).edges.asSlice()[e]
+      if (edge.block != b) { continue }
+      const args = edge.arguments.asSlice()
+      const from = cutFrom(f, args[p], false)
+      if (from != none() && from == cutFrom(f, args[p + 1], true)) { cuts++ }
+      else if (!areSame(f, args[p], args[p + 1]) && (args[p] != params[p] || args[p + 1] != params[p + 1])) { return false }
+    }
+  }
+  return cuts != 0
+}
+
+// Gives whole vectors to what puts two halves together in `work`, where there are some, and tells whether there were any.
+fn settle(f: &mut SsaFunction, graph: &SsaGraph, work: &mut Vec<usize>) -> Result<bool, AllocError> {
+  var changed = false
+  while let .Some(id) = work.pop() {
+    const inst = f.instructionRef(id)
+    const halves = halvesOf(f, id)
+    const low = halves.low
+    const high = halves.high
+    if (low == none()) { continue }
+    const asked = inst.kind
+    const block = inst.block
+    const place = inst.place
+    const result = inst.result
+    const kind = Kind.vector(f.kindOf(low).element(), f.kindOf(low).elements * 2)
+    var whole = cutFrom(f, low, false)
+    if (whole == none() || whole != cutFrom(f, high, true)) {
+      whole = none()
+      if (areSame(f, low, high)) {
+        const bits = f.constantOf(low).low
+        whole = try f.exactConstant(kind, bits, 0)
+      }
+      else if (areRead(f, low, high)) { whole = try readWhole(f, low, high, kind) }
+      else if (homeOf(f, low, high) != NOWHERE) {
+        var open = Vec<u64>.new(f.allocator())
+        if (try isWhole(f, graph, low, high, DEEPEST, &mut open)) { whole = try carryWhole(f, graph, low, high, kind, work) }
+      }
+    }
+    if (whole == none()) { continue }
+    if (!f.kindOf(whole).equals(asked)) {
+      const from: [1]u64 = { whole }
+      const at = placeOf(f, id)
+      whole = try f.insertInstruction(block, at, Operation.Cast { .operation = Cast.Bitcast }, asked, from[..], place)
+    }
+    _ = try f.replaceAllUses(result, whole)
+    f.remove(id)
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+/// Puts halves of vectors of 16 bytes together where they come from instead of where they are used, and tells whether there
+/// were any. With `lanes`, also makes shuffles of single lanes that change places. `graph` describes the function before and
+/// after.
+pub fn join(f: &mut SsaFunction, graph: &SsaGraph, lanes: bool) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const isShuffled = lanes && try shuffleLanes(f)
+  const isCut = lanes && try cutAsLanes(f)
+  var work = Vec<usize>.new(a)
+  const count = f.instructionCount()
+  var hasHalves = false
+  for (var id = 0usize; id < count; id++) {
+    const inst = f.instructionRef(id)
+    if (inst.removed || !inst.kind.isVector()) { continue }
+    hasHalves = hasHalves || isHalfKind(inst.kind)
+    if (halvesOf(f, id).low != none()) { try work.push(id) }
+  }
+  if (!hasHalves) { return .Ok(isShuffled) }
+  var changed = isShuffled || isCut
+  if (try settle(f, graph, &mut work)) { changed = true }
+  const order = graph.reversePostorder()
+  for (var o = 0usize; o < order.len; o++) {
+    for (var p = 0usize; p + 1 < f.block(order[o]).parameters.len(); p++) {
+      if (!comesWhole(f, graph, order[o], p)) { continue }
+      const low = f.block(order[o]).parameters.asSlice()[p]
+      const high = f.block(order[o]).parameters.asSlice()[p + 1]
+      const half = f.kindOf(low)
+      _ = try carryWhole(f, graph, low, high, Kind.vector(half.element(), half.elements * 2), &mut work)
+      changed = true
+      p++
+    }
+  }
+  if (try settle(f, graph, &mut work)) { changed = true }
+  for (var o = 0usize; o < order.len; o++) { if (try writeWhole(f, order[o])) { changed = true } }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  struct Tally { joins: usize, loads: usize, stores: usize, params: usize }
+
+  fn tallyOf(f: &SsaFunction) -> Tally {
+    var t = Tally { .joins = 0, .loads = 0, .stores = 0, .params = 0 }
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      t.params += f.block(b).parameters.len()
+      const ids = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        if (f.instructionRef(ids[i]).removed) { continue }
+        if (halvesOf(f, ids[i]).low != none()) { t.joins++ }
+        if (Type.isVariant(&f.instructionRef(ids[i]).operation, .Load)) { t.loads++ }
+        if (Type.isVariant(&f.instructionRef(ids[i]).operation, .Store)) { t.stores++ }
+      }
+    }
+    return t
+  }
+
+  fn wholeOf(f: &mut SsaFunction, low: u64, high: u64) -> u64 {
+    const mask: [4]u64 = { 0, 1, 2, 3 }
+    return expectOk(f.shuffle(low, high, mask[..]))
+  }
+
+  fn halfOf(f: &mut SsaFunction, whole: u64, isUpper: bool) -> u64 {
+    const first: [2]u64 = { 0, 1 }
+    const second: [2]u64 = { 2, 3 }
+    return isUpper ? expectOk(f.shuffle(whole, whole, second[..])) : expectOk(f.shuffle(whole, whole, first[..]))
+  }
+}
+
+test "ssa_whole_vectors carries vectors around a loop in one piece" {
+  const a = testAlloc()
+  const half = Kind.vector(Kind.floating(32), 2)
+  const word = Kind.integer(64)
+  // `s = *from; for (i = 0; i < n; i++) s += s; *to = s`, all of it in halves. 1: something is written between the two reads. 2: the
+  // halves trade places in each turn. 3: the second half is read 12 bytes further on. 4: a volatile read.
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const to = expectOk(f.argument(Kind.address(64)))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const low = expectOk(f.addParameter(1, half))
+    const high = expectOk(f.addParameter(1, half))
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const further = expectOk(f.offset(from, 4))
+    const one = expectOk(f.load(half, from, 0, 4))
+    if (variant == 1) { _ = expectOk(f.store(n, to, 0, 8)) }
+    const other = expectOk(f.load(half, further, variant == 3 ? 8 : 4, 4))
+    if (variant == 4) { f.setOperation(f.producerOf(other), Operation.Load { .offset = 4, .alignment = 4, .isVolatile = true }) }
+    const start: [3]u64 = { zero, one, other }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    const whole = wholeOf(&mut f, low, high)
+    const sum = expectOk(f.binary(Binary.Add, whole, whole))
+    const lower = halfOf(&mut f, sum, false)
+    const upper = halfOf(&mut f, sum, true)
+    const step = expectOk(f.integer(64, 1))
+    const next = expectOk(f.binary(Binary.Add, i, step))
+    const goes = expectOk(f.compare(Predicate.Ult, next, n))
+    var again: [3]u64 = { next, lower, upper }
+    if (variant == 2) {
+      again[1] = upper
+      again[2] = lower
+    }
+    const over: [0]u64 = {}
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, over[..]))
+    f.startBlock(2)
+    _ = expectOk(f.store(lower, to, 0, 4))
+    _ = expectOk(f.store(upper, to, 8, 4))
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    // Both writes are one in any case.
+    expectTrue(expectOk(join(&mut f, &graph, true)))
+    expectNone(expectOk(verify.check(a, &f)))
+    _ = expectOk(ssa_promotion.pruneParameters(&mut f, &graph))
+    _ = expectOk(ssa_dead_code.eliminate(&mut f, &graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    const t = tallyOf(&f)
+    expectTrue(t.stores == (variant == 1 ? 2usize : 1usize))
+    expectTrue(t.loads == (variant == 0 ? 1usize : 2usize))
+    expectTrue(t.params == (variant == 0 ? 2usize : 3usize))
+    expectTrue(t.joins == (variant == 0 ? 0usize : 1usize))
+  }
+}
+
+test "ssa_whole_vectors writes halves apart where something is between them" {
+  const a = testAlloc()
+  const single = Kind.vector(Kind.floating(32), 4)
+  // 1: a read between the two writes. 2: the halves are of two vectors. 3: the upper half comes first.
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(Kind.integer(64))
+    const to = expectOk(f.argument(Kind.address(64)))
+    const from = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const one = expectOk(f.load(single, from, 0, 4))
+    const two = expectOk(f.load(single, from, 16, 4))
+    const lower = halfOf(&mut f, one, false)
+    const upper = halfOf(&mut f, variant == 2 ? two : one, true)
+    _ = expectOk(f.store(variant == 3 ? upper : lower, to, variant == 3 ? 8 : 0, 4))
+    const between = variant == 1 ? expectOk(f.load(Kind.integer(64), from, 0, 4)) : expectOk(f.integer(64, 1))
+    _ = expectOk(f.store(variant == 3 ? lower : upper, to, variant == 3 ? 0 : 8, 4))
+    _ = expectOk(f.ret(between))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(join(&mut f, &graph, true)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue(tallyOf(&f).stores == (variant == 0 ? 1usize : 2usize))
+  }
+}
+
+test "ssa_whole_vectors shuffles lanes instead of moving them one by one" {
+  const a = testAlloc()
+  const four = Kind.vector(Kind.floating(32), 4)
+  // Lanes of `x` and `y` are put in place, 4 and up is `y`. The last has one of a third vector, and stays.
+  const wanted: [16]u64 = { 0, 1, 6, 7, 5, 4, 2, 2, 3, 0, 1, 2, 0, 5, 8, 3 }
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(four)
+    const from = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const all: [3]u64 = { expectOk(f.load(four, from, 0, 4)), expectOk(f.load(four, from, 16, 4)), expectOk(f.load(four, from, 32, 4)) }
+    var made = none()
+    for (var i = 0usize; i < 4; i++) {
+      const lane = wanted[variant * 4 + i]
+      const source = all[@cast<usize>(lane / 4)]
+      const inside = expectOk(f.integer(32, lane % 4))
+      const value = expectOk(f.extractElement(source, inside))
+      const to = expectOk(f.integer(32, @cast<u64>(i)))
+      made = i == 0 ? expectOk(f.splat(value, 4)) : expectOk(f.insertElement(made, value, to))
+    }
+    _ = expectOk(f.ret(made))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(join(&mut f, &graph, true)) == (variant != 3))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (variant == 3) { continue }
+    const id = f.producerOf(f.block(0).value)
+    if let Operation.Shuffle { start, count } = f.instructionRef(id).operation {
+      expectTrue(count == 4usize)
+      const mask = f.immediatesAt(start, count)
+      for (var i = 0usize; i < 4; i++) {
+        const lane = mask[i]
+        const source = f.operandsOf(id)[@cast<usize>(lane / 4)]
+        expectTrue(source == all[@cast<usize>(wanted[variant * 4 + i] / 4)])
+        expectTrue(lane % 4 == wanted[variant * 4 + i] % 4)
+      }
+    } else { expectTrue(false) }
+  }
+}
+
+test "ssa_whole_vectors cuts behind a loop what only its end needs in halves" {
+  const a = testAlloc()
+  const half = Kind.vector(Kind.floating(32), 2)
+  const four = Kind.vector(Kind.floating(32), 4)
+  const words = Kind.vector(Kind.integer(64), 2)
+  // 1: the halves trade places. 2: both are the lower one.
+  for (var variant = 0usize; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(half)
+    f.secondResultKind = half
+    const from = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(Kind.integer(64)))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, Kind.integer(64)))
+    const sum = expectOk(f.addParameter(1, four))
+    const low = expectOk(f.addParameter(2, half))
+    const high = expectOk(f.addParameter(2, half))
+    f.startBlock(0)
+    const begin: [2]u64 = { expectOk(f.integer(64, 0)), expectOk(f.load(four, from, 0, 4)) }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const next = expectOk(f.binary(Binary.Add, sum, sum))
+    const pair = expectOk(f.cast(Cast.Bitcast, next, words))
+    const zero = expectOk(f.integer(32, 0))
+    const one = expectOk(f.integer(32, 1))
+    const first = expectOk(f.extractElement(pair, variant == 1 ? one : zero))
+    const second = expectOk(f.extractElement(pair, variant == 0 ? one : zero))
+    const halves: [2]u64 = { expectOk(f.cast(Cast.Bitcast, first, half)), expectOk(f.cast(Cast.Bitcast, second, half)) }
+    const more = expectOk(f.integer(64, 1))
+    const again: [2]u64 = { expectOk(f.binary(Binary.Add, i, more)), next }
+    const goes = expectOk(f.compare(Predicate.Ult, again[0], n))
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, halves[..]))
+    f.startBlock(2)
+    _ = expectOk(f.retPair(low, high))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(join(&mut f, &graph, true)))
+    expectNone(expectOk(verify.check(a, &f)))
+    _ = expectOk(ssa_promotion.pruneParameters(&mut f, &graph))
+    _ = expectOk(ssa_dead_code.eliminate(&mut f, &graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    // Only one edge leads there, so what it passes is used as it is.
+    const halvesMade = f.block(2).instructions.len()
+    expectTrue(halvesMade == (variant == 0 ? 2usize : 0usize))
+  }
+}

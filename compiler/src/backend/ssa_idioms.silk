@@ -58,7 +58,7 @@ import backend.ssa_graph { SsaGraph }
 import backend.ssa_loop_util
 import backend.ssa_memory
 import backend.ssa_memory { laneValue }
-import backend.ssa_value_numbering { inverse, swapped }
+import backend.ssa_folding { inverse, swapped }
 import backend.ssa_verification as ssa_verification
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -10762,7 +10762,8 @@ struct WordLaneNode {
   lanes: [4]u64,
   vec: u64,
   // 0 splat, 1 load, 2 absolute value, 3 operation, 4 gather, 5 two pairs of lanes,
-  // 6 smaller, 7 larger, 8 choice by a comparison, 9 the lanes of a vector, 10 four arguments.
+  // 6 smaller, 7 larger, 8 choice by a comparison, 9 the lanes of a vector, 10 four arguments,
+  // 11 the lanes of `kid0` in the order `order`.
   form: u8,
   kid0: usize,
   kid1: usize,
@@ -10771,7 +10772,11 @@ struct WordLaneNode {
   kid3: usize,
   // Lane 0's instruction for an operation or load.
   inst: usize,
+  order: [4]u64,
 }
+
+// A word that the block loads, `offset` bytes from `root`.
+struct WordLaneWord { value: u64, root: u64, offset: u64, at: usize }
 
 // One lane of `less < more ? chosen : otherwise`.
 struct WordLaneChoice { less: u64, more: u64, chosen: u64, otherwise: u64, compare: usize, }
@@ -10792,7 +10797,15 @@ struct WordLanePlan {
   isNeon: bool,
   // Whether each vector is loaded where its lanes are, rather than where the vectors are used.
   isEarly: bool,
+  // How many vectors have their lanes put in another order.
+  turns: usize,
+  // The words that the block loads, once they are asked for.
+  words: Vec<WordLaneWord>,
+  hasWords: bool,
 }
+
+// The most words of a block that are looked at for a vector in another order.
+const MOST_WORDS: usize = 256
 
 /// The place `addr + off` as a distance from `root`, which this finds.
 pub fn wordLaneAddr(f: &SsaFunction, addr: u64, off: u64, root: &mut u64) -> u64 {
@@ -10950,6 +10963,87 @@ fn wordLaneArguments(f: &SsaFunction, lanes: &[u64]) -> bool {
   return f.argumentAbi(f.valueRef(lanes[0]).owner).groupRemaining == 4
 }
 
+// Whether both are words loaded from places that one vector may hold.
+fn wordLaneNear(f: &SsaFunction, one: u64, other: u64) -> bool {
+  const first = f.producerOf(one)
+  const second = f.producerOf(other)
+  if (first == ~0usize || second == ~0usize) { return false }
+  if let Operation.Load { offset, .. } = f.instructionRef(first).operation {
+    var root = none()
+    const at = wordLaneAddr(f, f.operandsOf(first)[0], offset, &mut root)
+    if let Operation.Load { offset: otherOffset, .. } = f.instructionRef(second).operation {
+      var otherRoot = none()
+      const otherAt = wordLaneAddr(f, f.operandsOf(second)[0], otherOffset, &mut otherRoot)
+      return root == otherRoot && (at - otherAt <= 12 || otherAt - at <= 12)
+    }
+  }
+  return false
+}
+
+// Finds the sixteen bytes that the loads `prods` of four lanes read words of, in any order, if the block loads all four of
+// those words before the vectors are used: then a vector may be loaded there. Answers the words in `around`, and which
+// of them each lane is in `order`. LLVM's `SLPVectorizer.cpp` does this with `ShuffleVectorInst` masks over one load.
+fn wordLaneWindow(f: &SsaFunction, plan: &mut WordLanePlan, prods: &[usize], around: &mut [4]u64, order: &mut [4]u64) -> Result<bool, AllocError> {
+  if (!plan.isDirect || plan.isNeon) { return .Ok(false) }
+  var offsets: [4]u64 = {}
+  var root = none()
+  for (var j: usize = 0; j < 4; j++) {
+    if let Operation.Load { offset, isVolatile, .. } = f.instructionRef(prods[j]).operation {
+      var own = none()
+      offsets[j] = wordLaneAddr(f, f.operandsOf(prods[j])[0], offset, &mut own)
+      if (isVolatile || (j > 0 && own != root)) { return .Ok(false) }
+      root = own
+    } else { return .Ok(false) }
+  }
+  // Distances from the first lane, as what comes before it is below zero.
+  var least = offsets[0]
+  for (var j: usize = 1; j < 4; j++) { if (@cast<i64>(offsets[j] - least) < 0) { least = offsets[j] } }
+  var most = 0u64
+  for (var j: usize = 0; j < 4; j++) {
+    const far = offsets[j] - least
+    if (far > 12 || far % 4 != 0) { return .Ok(false) }
+    if (far > most) { most = far }
+  }
+  const kind = f.kindOf(f.instructionRef(prods[0]).result)
+  if (!plan.hasWords) {
+    plan.hasWords = true
+    const ids = f.block(plan.block).instructions.asSlice()
+    for (var i: usize = 0; i < ids.len && i < plan.last && plan.words.len() < MOST_WORDS; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed || !wordLaneScalar(inst.kind)) { continue }
+      if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+        if (isVolatile) { continue }
+        var own = none()
+        const at = wordLaneAddr(f, f.operandsOf(ids[i])[0], offset, &mut own)
+        try plan.words.push(WordLaneWord { .value = inst.result, .root = own, .offset = at, .at = i })
+      }
+    }
+  }
+  const words = plan.words.asSlice()
+  // What a caller passes on the stack was written just now, eight bytes at a time. A load of parts of two such stores
+  // waits for both of them.
+  const known = f.valueRef(root)
+  if (known.definition == Definition.Argument && f.argumentAbi(known.owner).byvalSize != 0) { return .Ok(false) }
+  // Every place of the sixteen bytes that has all lanes in it.
+  for (var before = 0u64; before + most <= 12; before += 4) {
+    const from = least - before
+    var count = 0usize
+    for (var j: usize = 0; j < 4; j++) {
+      (*around)[j] = none()
+      for (var w: usize = 0; w < words.len && (*around)[j] == none(); w++) {
+        if (words[w].root == root && words[w].offset == from + 4 * @cast<u64>(j) && f.kindOf(words[w].value).equals(kind)) {
+          (*around)[j] = words[w].value
+          count++
+        }
+      }
+    }
+    if (count != 4) { continue }
+    for (var j: usize = 0; j < 4; j++) { (*order)[j] = (offsets[j] - from) / 4 }
+    return .Ok(true)
+  }
+  return .Ok(false)
+}
+
 fn wordLanePlanNode(f: &SsaFunction, plan: &mut WordLanePlan, given: &[u64], depth: usize) -> Result<usize, AllocError> {
   var lanes: [4]u64 = { given[0], given[1], given[2], given[3] }
   const found = wordLaneFind(plan, lanes[..])
@@ -10959,7 +11053,7 @@ fn wordLanePlanNode(f: &SsaFunction, plan: &mut WordLanePlan, given: &[u64], dep
   if (!wordLaneScalar(kind)) { return .Ok(~0usize) }
   for (var j: usize = 1; j < 4; j++) { if (!f.kindOf(lanes[j]).equals(kind)) { return .Ok(~0usize) } }
   var node: WordLaneNode = {
-    { lanes[0], lanes[1], lanes[2], lanes[3] }, none(), 0, ~0usize, ~0usize, ~0usize, ~0usize, ~0usize
+    { lanes[0], lanes[1], lanes[2], lanes[3] }, none(), 0, ~0usize, ~0usize, ~0usize, ~0usize, ~0usize, { 0, 1, 2, 3 }
   }
   // One value in every lane: a splat.
   if (lanes[0] == lanes[1] && lanes[0] == lanes[2] && lanes[0] == lanes[3]) {
@@ -11005,7 +11099,17 @@ fn wordLanePlanNode(f: &SsaFunction, plan: &mut WordLanePlan, given: &[u64], dep
           ok = !vol && root == root0 && aj == a0 + 4 * @cast<u64>(j)
         }
       }
-      if (!ok || !wordLaneAvailable(plan, f, root0)) { return .Ok(~0usize) }
+      if (!wordLaneAvailable(plan, f, root0)) { return .Ok(~0usize) }
+      if (!ok) {
+        var around: [4]u64 = {}
+        if (!(try wordLaneWindow(f, plan, prods[..], &mut around, &mut node.order))) { return .Ok(~0usize) }
+        node.kid0 = try wordLanePlanNode(f, plan, around[..], depth - 1)
+        if (node.kid0 == ~0usize) { return .Ok(~0usize) }
+        plan.turns += 1
+        node.form = 11
+        try plan.nodes.push(node)
+        return .Ok(plan.nodes.len() - 1)
+      }
       for (var j: usize = 0; j < 4; j++) { try plan.loads.push(prods[j]) }
       node.form = 1
       node.inst = prods[0]
@@ -11100,7 +11204,8 @@ fn wordLanePlanNode(f: &SsaFunction, plan: &mut WordLanePlan, given: &[u64], dep
             || (f.producerOf(right[j]) != ~0usize && f.producerOf(left[0]) != ~0usize
             && f.producerOf(left[j]) != ~0usize && f.producerOf(right[0]) != ~0usize
             && wordLaneKey(f, f.producerOf(right[j])) == wordLaneKey(f, f.producerOf(left[0]))
-            && wordLaneKey(f, f.producerOf(left[j])) != wordLaneKey(f, f.producerOf(left[0]))))) {
+            && wordLaneKey(f, f.producerOf(left[j])) != wordLaneKey(f, f.producerOf(left[0])))
+            || (wordLaneNear(f, right[j], left[0]) && wordLaneNear(f, left[j], right[0]) && !wordLaneNear(f, left[j], left[0])))) {
             left[j] = o[1]
             right[j] = o[0]
           }
@@ -11195,17 +11300,16 @@ fn wordLaneEmit(f: &mut SsaFunction, plan: &mut WordLanePlan, idx: usize, at: &m
   } else if (node.form == 5) {
     const low = f.operandsOf(f.producerOf(node.lanes[0]))[0]
     const high = f.operandsOf(f.producerOf(node.lanes[2]))[0]
-    const cast = Operation.Cast { .operation = Cast.Bitcast }
-    const pair = Kind.vector(Kind.integer(64), 2)
-    const first = try insertInst1(f, block, *at, cast, Kind.integer(64), low, place)
-    const second = try insertInst1(f, block, *at + 1, cast, Kind.integer(64), high, place)
-    const nothing = try f.constant(pair, 0)
-    const zero = try f.integer(32, 0)
-    const one = try f.integer(32, 1)
-    const half = try insertInst3(f, block, *at + 2, Operation.Insert, pair, nothing, first, zero, place)
-    const both = try insertInst3(f, block, *at + 3, Operation.Insert, pair, half, second, one, place)
-    res = try insertInst1(f, block, *at + 4, cast, vk, both, place)
-    *at = *at + 5
+    const order: [4]u64 = { 0, 1, 2, 3 }
+    const join = try f.shuffleOperation(order[..])
+    res = try insertInst2(f, block, *at, join, vk, low, high, place)
+    *at = *at + 1
+  } else if (node.form == 11) {
+    const held = try wordLaneEmit(f, plan, node.kid0, at, place)
+    const order = node.order
+    const turn = try f.shuffleOperation(order[..])
+    res = try insertInst2(f, block, *at, turn, vk, held, held, place)
+    *at = *at + 1
   } else if (node.form == 9) {
     res = f.operandsOf(f.producerOf(node.lanes[0]))[0]
   } else if (node.form >= 6 && node.form <= 8 && plan.isNeon) {
@@ -11276,6 +11380,9 @@ fn wordLaneMemoryOp(op: Operation) -> u8 {
   }
 }
 
+// Whether the operations that `plan` saves are worth the vectors that it has to turn.
+fn wordLanePays(plan: &WordLanePlan) -> bool { return plan.turns == 0 || plan.turns == 1 || 3 * plan.ops > 2 * plan.turns }
+
 // Whether the stores of four lanes to `base` bytes from `root` can all run where the last does: from
 // position `lo` on nothing else is written, and what is read after one of them lies elsewhere.
 fn wordLaneApart(f: &SsaFunction, plan: &WordLanePlan, stores: &[usize], lo: usize, root: u64, base: u64) -> bool {
@@ -11329,7 +11436,7 @@ fn wordLaneTry(f: &mut SsaFunction, block: usize, given: &[usize], root: u64, ba
   var stores: [4]usize = { given[0], given[1], given[2], given[3] }
   const a = f.allocator()
   var plan: WordLanePlan = {
-    block, Vec<usize>.new(a), 0, Vec<WordLaneNode>.new(a), Vec<usize>.new(a), Vec<usize>.new(a), 0, 0, isDirect, isNeon, false
+    block, Vec<usize>.new(a), 0, Vec<WordLaneNode>.new(a), Vec<usize>.new(a), Vec<usize>.new(a), 0, 0, isDirect, isNeon, false, 0, Vec<WordLaneWord>.new(a), false
   }
   _ = try plan.pos.pushRepeated(~0usize, f.instructionCount())
   const ids = f.block(block).instructions.asSlice()
@@ -11343,9 +11450,11 @@ fn wordLaneTry(f: &mut SsaFunction, block: usize, given: &[usize], root: u64, ba
   var lanes: [4]u64 = {}
   for (var j: usize = 0; j < 4; j++) { lanes[j] = f.operandsOf(stores[j])[0] }
   const top = try wordLanePlanNode(f, &mut plan, lanes[..], 24)
-  if (top == ~0usize || (plan.ops < (isDirect && plan.gathers == 0 ? 1usize : 6usize) && plan.nodes.asSlice()[top].form != 9)) {
+  if (top == ~0usize || (plan.ops < (isDirect && plan.gathers == 0 ? 1usize : 6usize) && plan.nodes.asSlice()[top].form != 9
+    && plan.nodes.asSlice()[top].form != 11)) {
     return .Ok(false)
   }
+  if (!wordLanePays(&plan)) { return .Ok(false) }
   // Scalar tree values still used elsewhere stay alive beside the vector tree.
   const tree = plan.tree.asSlice()
   _ = tree
@@ -11415,14 +11524,14 @@ fn wordLaneReturn(f: &mut SsaFunction, block: usize, isNeon: bool) -> Result<boo
   }
   const a = f.allocator()
   var plan: WordLanePlan = {
-    block, Vec<usize>.new(a), 0, Vec<WordLaneNode>.new(a), Vec<usize>.new(a), Vec<usize>.new(a), 0, 0, true, isNeon, false
+    block, Vec<usize>.new(a), 0, Vec<WordLaneNode>.new(a), Vec<usize>.new(a), Vec<usize>.new(a), 0, 0, true, isNeon, false, 0, Vec<WordLaneWord>.new(a), false
   }
   _ = try plan.pos.pushRepeated(~0usize, f.instructionCount())
   const ids = f.block(block).instructions.asSlice()
   for (var i: usize = 0; i < ids.len; i++) { plan.pos.asMutSlice()[ids[i]] = i }
   plan.last = ids.len
   const top = try wordLanePlanNode(f, &mut plan, lanes[..], 24)
-  if (top == ~0usize || plan.gathers != 0 || (plan.ops == 0 && (plan.nodes.asSlice()[top].form != 0 || f.isConstant(lanes[0])))
+  if (top == ~0usize || !wordLanePays(&plan) || plan.gathers != 0 || (plan.ops == 0 && (plan.nodes.asSlice()[top].form != 0 || f.isConstant(lanes[0])))
     || !(wordLaneQuiet(f, &plan, block) || wordLaneSettled(f, &plan, block))) { return .Ok(false) }
   plan.isEarly = !wordLaneQuiet(f, &plan, block)
   var at = plan.last
@@ -11436,15 +11545,12 @@ fn wordLaneReturn(f: &mut SsaFunction, block: usize, isNeon: bool) -> Result<boo
     f.setExitThirdValue(block, lanes[2])
     f.setExitFourthValue(block, lanes[3])
   } else {
-    const cast = Operation.Cast { .operation = Cast.Bitcast }
-    const whole = try insertInst1(f, block, at, cast, Kind.vector(Kind.integer(64), 2), vec, 0)
-    at++
     var halves: [2]u64 = {}
     for (var j: usize = 0; j < 2; j++) {
-      const lane = try f.integer(32, @cast<u64>(j))
-      const word = try insertInst2(f, block, at, Operation.Extract, Kind.integer(64), whole, lane, 0)
-      halves[j] = try insertInst1(f, block, at + 1, cast, pair, word, 0)
-      at += 2
+      const order: [2]u64 = { @cast<u64>(2 * j), @cast<u64>(2 * j + 1) }
+      const half = try f.shuffleOperation(order[..])
+      halves[j] = try insertInst2(f, block, at, half, pair, vec, vec, 0)
+      at++
     }
     f.setExitValues(block, halves[0], halves[1])
   }
@@ -11605,5 +11711,55 @@ test "ssa_idioms joins two sums of doubles across what other memory they read" {
     const graph = expectOk(SsaGraph.of(a, &f))
     expectTrue(expectOk(vectorizeFloat64Slp(&mut f, &graph)) == (variant == 0))
     expectNone(expectOk(ssa_verification.check(a, &f)))
+  }
+}
+
+test "ssa_idioms turns the lanes of sixteen bytes that are read in another order" {
+  const a = testAlloc()
+  const single = Kind.floating(32)
+  // 0: as written. 1: one of the sixteen bytes is never read. 2: a store may change them in between.
+  for (var variant: usize = 0; variant < 3; variant++) {
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    const to = expectOk(f.argument(Kind.address(64)))
+    const from = expectOk(f.argument(Kind.address(64)))
+    const by = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    var read: [4]u64 = {}
+    var other: [4]u64 = {}
+    for (var k: u64 = 0; k < 4; k++) {
+      read[@cast<usize>(k)] = expectOk(f.load(single, from, 4 * (variant == 1 && k == 1 ? 0 : k), 4))
+      if (variant == 2 && k == 2) { _ = expectOk(f.store(read[0], to, 64, 4)) }
+      other[@cast<usize>(k)] = expectOk(f.load(single, by, 4 * k, 4))
+    }
+    const order: [4]usize = { 2, 1, 3, 2 }
+    for (var k: usize = 0; k < 4; k++) {
+      const product = expectOk(f.binary(Binary.Mul, read[order[k]], other[k]))
+      const sum = expectOk(f.binary(Binary.Add, product, other[3 - k]))
+      _ = expectOk(f.store(sum, to, 4 * @cast<u64>(k), 4))
+    }
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(vectorizeWordLanes(&mut f, true, false)) == (variant == 0))
+    expectNone(expectOk(ssa_verification.check(a, &f)))
+    if (variant != 0) { continue }
+    var isTurned = false
+    for (var i: usize = 0; i < f.instructionCount(); i++) {
+      const inst = f.instructionRef(i)
+      if (inst.removed) { continue }
+      if let Operation.Binary { operation } = inst.operation {
+        if (operation != Binary.Mul || !inst.kind.isVector()) { continue }
+        const wanted: [4]u64 = { 2, 1, 3, 2 }
+        for (var side: usize = 0; side < 2; side++) {
+          const id = f.producerOf(f.operandsOf(i)[side])
+          if let Operation.Shuffle { start, count } = f.instructionRef(id).operation {
+            isTurned = true
+            const mask = f.immediatesAt(start, count)
+            for (var k: usize = 0; k < 4; k++) { expectTrue(mask[k] == wanted[k]) }
+          }
+        }
+      }
+    }
+    expectTrue(isTurned)
   }
 }
