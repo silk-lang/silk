@@ -1,0 +1,301 @@
+//! Steps a whole sum of multiples of a counter along with the counter.
+//!
+//!     for (x = 0; x < n; x++) { side = (x - 5) * 40 - (y - 3) * 30; … }
+//!
+//! multiplies in each turn. `side` goes up by 40 from one turn to the next, so it is calculated once in front of the loop,
+//! with the first value of `x`, and then takes one addition. LLVM gets there with `SCEVAddRecExpr` and
+//! `LoopStrengthReduce`. `ssa_induction.strengthReduceMultiplies` has the bare products, and those that lead to addresses.
+import backend.ssa_carried_products { bodyOf }
+import backend.ssa_function { Binary, Definition, Kind, Operation, SsaFunction, masked }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Predicate, none }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+// More would not stay in registers.
+const MOST_STEPPED: usize = 4
+
+// What is known of a value, for the counter at hand: how far a step of one of it takes the value, and what the value is
+// made of. Both are zero for all that the counter does not reach that way.
+struct Linear { by: u64, isLinear: bool, hasProduct: bool }
+
+struct Way { header: usize, entry: usize, latch: usize, entryEdge: usize, latchEdge: usize }
+
+// The loop at `header` if it is entered at one place and goes back at one.
+fn wayOf(f: &SsaFunction, graph: &SsaGraph, header: usize) -> Option<Way> {
+  const from = graph.predecessorsOf(header)
+  if (from.len != 2 || from[0] == from[1] || !graph.reaches(from[0]) || !graph.reaches(from[1])) { return .None }
+  const isFirst = graph.dominates(header, from[0])
+  const latch = isFirst ? from[0] : from[1]
+  const entry = isFirst ? from[1] : from[0]
+  if (graph.dominates(header, entry) || !graph.dominates(header, latch) || !graph.dominates(entry, header)) { return .None }
+  return .Some(Way { .header = header, .entry = entry, .latch = latch, .entryEdge = f.block(entry).edgeTo(header), .latchEdge = f.block(latch).edgeTo(header) })
+}
+
+// Whether `value` is there before the loop starts.
+fn isFixed(f: &SsaFunction, graph: &SsaGraph, value: u64, header: usize) -> bool {
+  if (f.isConstant(value)) { return true }
+  const held = f.valueRef(value)
+  if (held.definition == Definition.Argument) { return true }
+  var block = held.owner
+  if (held.definition == Definition.InstResult) { block = f.instructionRef(held.owner).block }
+  else if (held.definition != Definition.Parameter) { return false }
+  return block != header && graph.dominates(block, header)
+}
+
+// The constant that `counter` goes up by each turn, or 0.
+fn stepOf(f: &SsaFunction, counter: u64, next: u64) -> u64 {
+  const id = f.producerOf(next)
+  if (id == ~0usize) { return 0 }
+  const bits = f.kindOf(counter).bits
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const sides = f.operandsOf(id)
+    if (operation == Binary.Add && sides[0] == counter && f.isBits(sides[1])) { return masked(f.constantOf(sides[1]).low, bits) }
+    if (operation == Binary.Add && sides[1] == counter && f.isBits(sides[0])) { return masked(f.constantOf(sides[0]).low, bits) }
+    if (operation == Binary.Sub && sides[0] == counter && f.isBits(sides[1])) { return masked(0 - f.constantOf(sides[1]).low, bits) }
+  }
+  return 0
+}
+
+fn linearOf(f: &SsaFunction, graph: &SsaGraph, known: &[Linear], header: usize, instruction: usize) -> Linear {
+  const nothing = Linear { .by = 0, .isLinear = false, .hasProduct = false }
+  const bits = f.instructionRef(instruction).kind.bits
+  if let Operation.Binary { operation } = f.instructionRef(instruction).operation {
+    const sides = f.operandsOf(instruction)
+    const left = known[@cast<usize>(sides[0])]
+    const right = known[@cast<usize>(sides[1])]
+    const hasProduct = left.hasProduct || right.hasProduct
+    if (operation == Binary.Add || operation == Binary.Sub) {
+      if (!left.isLinear && !right.isLinear) { return nothing }
+      if (!left.isLinear && !isFixed(f, graph, sides[0], header)) { return nothing }
+      if (!right.isLinear && !isFixed(f, graph, sides[1], header)) { return nothing }
+      const by = operation == Binary.Add ? left.by + right.by : left.by - right.by
+      return Linear { .by = masked(by, bits), .isLinear = true, .hasProduct = hasProduct }
+    }
+    if (operation == Binary.Mul) {
+      const isLeft = left.isLinear && f.isBits(sides[1])
+      if (!isLeft && !(right.isLinear && f.isBits(sides[0]))) { return nothing }
+      const by = (isLeft ? left.by : right.by) * f.constantOf(isLeft ? sides[1] : sides[0]).low
+      return Linear { .by = masked(by, bits), .isLinear = true, .hasProduct = true }
+    }
+    if (operation == Binary.Shl && left.isLinear && f.isBits(sides[1])) {
+      const amount = f.constantOf(sides[1]).low
+      if (amount >= @cast<u64>(bits)) { return nothing }
+      return Linear { .by = masked(left.by << amount, bits), .isLinear = true, .hasProduct = hasProduct || amount > 3 }
+    }
+  }
+  return nothing
+}
+
+// How many instructions go when `value` is no longer calculated.
+fn savedBy(f: &SsaFunction, known: &[Linear], uses: &[usize], value: u64, counter: u64) -> usize {
+  var count = 1usize
+  const sides = f.operandsOf(f.producerOf(value))
+  for (var k = 0usize; k < 2; k++) {
+    if (sides[k] == counter || !known[@cast<usize>(sides[k])].isLinear || uses[@cast<usize>(sides[k])] != 1) { continue }
+    count += savedBy(f, known, uses, sides[k], counter)
+  }
+  return count
+}
+
+// `value` as it is in the first turn, calculated at the end of block `entry`.
+fn firstOf(f: &mut SsaFunction, known: &[Linear], value: u64, counter: u64, first: u64, entry: usize, place: u64) -> Result<u64, AllocError> {
+  if (value == counter) { return .Ok(first) }
+  if (@cast<usize>(value) >= known.len || !known[@cast<usize>(value)].isLinear) { return .Ok(value) }
+  const id = f.producerOf(value)
+  const kind = f.kindOf(value)
+  const operation = f.instructionRef(id).operation
+  const from = f.operandsOf(id)
+  const leftFrom = from[0]
+  const rightFrom = from[1]
+  const left = try firstOf(f, known, leftFrom, counter, first, entry, place)
+  const right = try firstOf(f, known, rightFrom, counter, first, entry, place)
+  if (f.isBits(left) && f.isBits(right)) {
+    const a = f.constantOf(left).low
+    const b = f.constantOf(right).low
+    if let Operation.Binary { operation: binary } = operation {
+      const sum = binary == Binary.Add ? a + b : binary == Binary.Sub ? a - b : binary == Binary.Mul ? a * b : a << b
+      return f.integer(kind.bits, masked(sum, kind.bits))
+    }
+  }
+  const sides: [2]u64 = { left, right }
+  const at = f.block(entry).instructions.len()
+  return f.insertInstruction(entry, at, operation, kind, sides[..], place)
+}
+
+// Whether all that reads `value` takes it as a plain number: addresses have ways of their own to take a product along.
+fn isPlain(f: &SsaFunction, body: &[usize], value: u64) -> bool {
+  for (var b = 0usize; b < body.len; b++) {
+    const ids = f.block(body[b]).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      const leads = match inst.operation {
+        Operation.Cast { .. } => true,
+        Operation.Index { .. } => true,
+        Operation.Offset { .. } => true,
+        _ => inst.kind.isVector(),
+      }
+      if (!leads) { continue }
+      const sides = f.operandsOf(ids[i])
+      for (var k = 0usize; k < sides.len; k++) { if (sides[k] == value) { return false } }
+    }
+  }
+  return true
+}
+
+// Whether the block multiplies by a constant.
+fn multiplies(f: &SsaFunction, block: usize) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    if let Operation.Binary { operation } = f.instructionRef(ids[i]).operation {
+      if (operation != Binary.Mul && operation != Binary.Shl) { continue }
+      const sides = f.operandsOf(ids[i])
+      if (f.isBits(sides[1]) ? operation == Binary.Mul || f.constantOf(sides[1]).low > 3 : f.isBits(sides[0]) && operation == Binary.Mul) { return true }
+    }
+  }
+  return false
+}
+
+fn stepLoop(f: &mut SsaFunction, graph: &SsaGraph, way: &Way) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const body = try bodyOf(f, graph, way.header)
+  var isWorth = false
+  for (var b = 0usize; b < body.len() && !isWorth; b++) { isWorth = multiplies(f, body.asSlice()[b]) }
+  if (!isWorth) { return .Ok(false) }
+  var changed = false
+  var stepped = 0usize
+  const count = f.block(way.header).parameters.len()
+  for (var p = 0usize; p < count && stepped < MOST_STEPPED; p++) {
+    const counter = f.block(way.header).parameters.asSlice()[p]
+    const kind = f.kindOf(counter)
+    if (!kind.isInteger() || kind.isVector() || (kind.bits != 32 && kind.bits != 64)) { continue }
+    const first = f.block(way.entry).edges.asSlice()[way.entryEdge].arguments.asSlice()[p]
+    const step = stepOf(f, counter, f.block(way.latch).edges.asSlice()[way.latchEdge].arguments.asSlice()[p])
+    if (step == 0) { continue }
+    var known = Vec<Linear>.new(a)
+    try known.pushRepeated(Linear { .by = 0, .isLinear = false, .hasProduct = false }, f.valueCount())
+    known.asMutSlice()[@cast<usize>(counter)] = Linear { .by = 1, .isLinear = true, .hasProduct = false }
+    // The blocks in an order that has what is read before what reads it.
+    var found = Vec<u64>.new(a)
+    const order = graph.reversePostorder()
+    for (var o = graph.orderOf(way.header); o < order.len; o++) {
+      var isInside = false
+      for (var b = 0usize; b < body.len(); b++) { if (body.asSlice()[b] == order[o]) { isInside = true } }
+      if (!isInside) { continue }
+      const ids = f.block(order[o]).instructions.asSlice()
+      for (var i = 0usize; i < ids.len; i++) {
+        const inst = f.instructionRef(ids[i])
+        if (inst.removed || !inst.kind.equals(kind)) { continue }
+        const form = linearOf(f, graph, known.asSlice(), way.header, ids[i])
+        if (!form.isLinear) { continue }
+        known.asMutSlice()[@cast<usize>(inst.result)] = form
+        if (form.hasProduct) { try found.push(inst.result) }
+      }
+    }
+    if (found.isEmpty()) { continue }
+    const uses = try f.useCounts()
+    // How many of the reads of each are for another of them.
+    var inner = Vec<usize>.new(a)
+    try inner.pushRepeated(0, f.valueCount())
+    for (var i = 0usize; i < found.len(); i++) {
+      const sides = f.operandsOf(f.producerOf(found.asSlice()[i]))
+      for (var k = 0usize; k < 2; k++) { inner.asMutSlice()[@cast<usize>(sides[k])] += 1 }
+    }
+    var replaced = Vec<u64>.new(a)
+    for (var i = 0usize; i < found.len() && stepped < MOST_STEPPED; i++) {
+      const value = found.asSlice()[i]
+      const at = @cast<usize>(value)
+      const id = f.producerOf(value)
+      if (inner.asSlice()[at] == uses.asSlice()[at] || !graph.dominates(f.instructionRef(id).block, way.latch)) { continue }
+      if (savedBy(f, known.asSlice(), uses.asSlice(), value, counter) < 2 || !isPlain(f, body.asSlice(), value)) { continue }
+      const place = f.instructionRef(id).place
+      const start = try firstOf(f, known.asSlice(), value, counter, first, way.entry, place)
+      const by = try f.integer(kind.bits, masked(known.asSlice()[at].by * step, kind.bits))
+      const current = try f.addParameter(way.header, kind)
+      _ = try f.appendArgument(way.entry, way.entryEdge, start)
+      const sides: [2]u64 = { current, by }
+      const end = f.block(way.latch).instructions.len()
+      const next = try f.insertInstruction(way.latch, end, Operation.Binary { .operation = Binary.Add }, kind, sides[..], place)
+      _ = try f.appendArgument(way.latch, way.latchEdge, next)
+      try replaced.push(value)
+      try replaced.push(current)
+      stepped++
+    }
+    // All at once, as a sum can be part of another one.
+    for (var i = 0usize; i < replaced.len(); i += 2) {
+      const value = replaced.asSlice()[i]
+      const current = replaced.asSlice()[i + 1]
+      _ = try f.replaceAllUses(value, current)
+      const gone = f.producerOf(value)
+      f.remove(gone)
+      changed = true
+    }
+    if (!replaced.isEmpty()) { f.sweep() }
+  }
+  return .Ok(changed)
+}
+
+/// Steps sums along in every loop that calls nothing, inner loops first: where a sum starts is often
+/// one that the loop around steps along. Says whether anything changed; what fed the sums is dead then.
+pub fn step(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  var changed = false
+  const order = graph.reversePostorder()
+  var isWorth = false
+  for (var i = 0usize; i < order.len && !isWorth; i++) { isWorth = multiplies(f, order[i]) }
+  if (!isWorth) { return .Ok(false) }
+  for (var i = order.len; i > 1; i--) {
+    const header = order[i - 1]
+    if (f.block(header).parameters.isEmpty()) { continue }
+    if let .Some(way) = wayOf(f, graph, header) {
+      if (try stepLoop(f, graph, &way)) { changed = true }
+    }
+  }
+  return .Ok(changed)
+}
+
+test "ssa_linear_steps steps a sum of multiples along" {
+  // for (x = 0; x < n; x++) { total ^= (x - 5) * 40 - other }, and with `x * 40` alone, which stays.
+  for (var round = 0usize; round < 2; round++) {
+    const a = testAlloc()
+    const word = Kind.integer(32)
+    var f = expectOk(SsaFunction.new(a, "side", 64))
+    const n = expectOk(f.argument(word))
+    const other = expectOk(f.argument(word))
+    f.setResult(word)
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const x = expectOk(f.addParameter(1, word))
+    const total = expectOk(f.addParameter(1, word))
+    const zero = expectOk(f.integer(32, 0))
+    const one = expectOk(f.integer(32, 1))
+    const five = expectOk(f.integer(32, 5))
+    const forty = expectOk(f.integer(32, 40))
+    f.startBlock(0)
+    const begin: [2]u64 = { zero, zero }
+    _ = expectOk(f.jumpWith(1, begin[..]))
+    f.startBlock(1)
+    const moved = round == 0 ? expectOk(f.binary(Binary.Sub, x, five)) : x
+    const product = expectOk(f.binary(Binary.Mul, moved, forty))
+    const side = round == 0 ? expectOk(f.binary(Binary.Sub, product, other)) : product
+    const sum = expectOk(f.binary(Binary.Xor, total, side))
+    const next = expectOk(f.binary(Binary.Add, x, one))
+    const goes = expectOk(f.compare(Predicate.Slt, next, n))
+    const again: [2]u64 = { next, sum }
+    const nothing: [0]u64 = {}
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, nothing[..]))
+    f.startBlock(2)
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(step(&mut f, &graph)) == (round == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    if (round != 0) { continue }
+    // It starts at `-200 - other` and goes up by 40.
+    const way = f.producerOf(f.block(0).edges.asSlice()[0].arguments.asSlice()[2])
+    expectEqual(f.constantOf(f.operandsOf(way)[0]).low, 4294967096u64)
+    expectTrue(f.operandsOf(way)[1] == other)
+    const on = f.producerOf(f.block(1).edges.asSlice()[0].arguments.asSlice()[2])
+    expectEqual(f.constantOf(f.operandsOf(on)[1]).low, 40u64)
+  }
+}
