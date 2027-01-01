@@ -1,0 +1,183 @@
+//! Parameters that a register only carries from one place in the frame to another.
+//!
+//! Registers are given by what is read, and passing a value on counts as reading it. Where many ways lead to
+//! the next turn of a long loop, a block that gathers them has parameters of its own for what the
+//! loop keeps in the frame. In registers, each way loads them and that block stores them again, though
+//! nothing has changed. Such a parameter gives its register up and shares the place of what it is passed
+//! from and to ([`joinPlaces`](backend.x86_frame.slot_webs.joinPlaces)), which takes no instruction at all.
+//!
+//! LLVM joins the copies between such parameters before it gives out registers (`RegisterCoalescer`), so
+//! that one decision is made for all of them.
+import backend.ssa_function { BlockExit, Definition, SsaFunction, none }
+import backend.x86_frame.live_ranges { computeExactRanges }
+import backend.x86_frame.slot_webs { meet }
+import backend.x86_frame.types { FramePlan, PlanState, regNone }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+// Such parameters follow each other, and each is seen only once the one it goes to is in memory.
+const ROUNDS: usize = 6
+// More ways between parameters than this are not looked at in one function.
+const MOST: usize = 4096
+
+// An edge that passes `from` for `to`, one of which might give up its register.
+struct Pass {
+  from: usize,
+  to: usize,
+  weight: u64,
+  // Of how many ways out of its block the edge is one.
+  ways: u64,
+  // Whether both can have one place.
+  isApart: bool,
+}
+
+// What passing one on costs with the register and without.
+struct Cost {
+  kept: u64,
+  given: u64,
+  // How often it is assigned.
+  inflow: u64,
+}
+
+fn isSet(list: &[u8], v: usize) -> bool { return v < list.len && list[v] != 0 }
+
+// Whether `v` has a place in the frame, or will get one.
+fn isInFrame(f: &SsaFunction, fp: &FramePlan, v: usize) -> bool {
+  if (fp.valueRegs.asSlice()[v] != regNone() || (v < fp.valueXmms.len() && fp.valueXmms.asSlice()[v] != regNone())
+    || fp.valueSizes.asSlice()[v] != 8) { return false }
+  const made = f.valueRef(@cast<u64>(v)).definition
+  return made == Definition.Parameter || made == Definition.Argument || (made == Definition.InstResult
+    && !isSet(fp.foldedAddrKind.asSlice(), v) && !isSet(fp.fusedTrunc.asSlice(), v) && !isSet(fp.foldedMemLoad.asSlice(), v))
+}
+
+/// Takes the registers from parameters that are only passed on, where that saves more loads and stores
+/// than it takes. Returns whether any was.
+pub fn release(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &PlanState) -> Result<bool, AllocError> {
+  const count = st.valueCount
+  const weights = st.blockWeights.asSlice()
+  if (weights.len == 0 || fp.valueRegs.len() != count || f.hasReturnsTwice() || f.hasIndirectBranch() || fp.hasInlineAsm) { return .Ok(false) }
+  const visited = st.visited.asSlice()
+  // Only a loop is worth it, and only with parameters of both kinds.
+  var isKept = false
+  var isLeft = false
+  for (var b = 0usize; b < weights.len; b++) {
+    if (visited[b] == 0 || weights[b] < 2) { continue }
+    const params = f.block(b).parameters.asSlice()
+    for (var i = 0usize; i < params.len; i++) {
+      if (isInFrame(f, fp, @cast<usize>(params[i]))) { isLeft = true }
+      else if (fp.valueRegs.asSlice()[@cast<usize>(params[i])] != regNone()) { isKept = true }
+    }
+  }
+  if (!isKept || !isLeft) { return .Ok(false) }
+  var marks = try Vec<bool>.zeroed(a, count)
+  const mayGive = marks.asMutSlice()
+  for (var b = 0usize; b < weights.len; b++) {
+    if (visited[b] == 0 || b == 0) { continue }
+    const params = f.block(b).parameters.asSlice()
+    for (var i = 0usize; i < params.len; i++) {
+      const v = @cast<usize>(params[i])
+      mayGive[v] = fp.valueRegs.asSlice()[v] != regNone() && fp.valueSizes.asSlice()[v] == 8
+    }
+  }
+  // Those that something else than an edge reads stay.
+  const aliases = st.zextAliasSrc.asSlice()
+  const isAlias = fp.zextAlias.asSlice()
+  for (var v = 0usize; v < isAlias.len; v++) { if (isAlias[v] != 0 && aliases[v] < count) { mayGive[aliases[v]] = false } }
+  for (var b = 0usize; b < weights.len; b++) {
+    if (visited[b] == 0) { continue }
+    const blk = f.block(b)
+    const listed = blk.instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      const operands = f.operandsOf(listed[i])
+      for (var k = 0usize; k < operands.len; k++) { if (operands[k] != none()) { mayGive[@cast<usize>(operands[k])] = false } }
+    }
+    const exits: [4]u64 = { blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue }
+    for (var k = 0usize; k < 4; k++) { if (exits[k] != none()) { mayGive[@cast<usize>(exits[k])] = false } }
+  }
+  var passes = Vec<Pass>.new(a)
+  var spread = Vec<usize>.new(a)
+  var isListed = try Vec<bool>.zeroed(a, count)
+  for (var b = 0usize; b < weights.len; b++) {
+    if (visited[b] == 0) { continue }
+    const blk = f.block(b)
+    const edges = blk.edges.asSlice()
+    const ways = blk.exit == BlockExit.Jump ? 1u64 : @cast<u64>(edges.len)
+    for (var e = 0usize; e < edges.len; e++) {
+      const args = edges[e].arguments.asSlice()
+      const params = f.block(edges[e].block).parameters.asSlice()
+      for (var i = 0usize; i < args.len && i < params.len; i++) {
+        const to = @cast<usize>(params[i])
+        if (args[i] == none() || args[i] == params[i] || (!mayGive[@cast<usize>(args[i])] && !mayGive[to])) { continue }
+        const from = @cast<usize>(args[i])
+        try passes.push(Pass { .from = from, .to = to, .weight = weights[b], .ways = ways, .isApart = false })
+        const both: [2]usize = { from, to }
+        for (var k = 0usize; k < 2; k++) {
+          if (isListed.asSlice()[both[k]] || (k == 0 && f.isConstant(args[i]))) { continue }
+          isListed.asMutSlice()[both[k]] = true
+          try spread.push(both[k])
+        }
+      }
+    }
+    if (passes.len() > MOST) { return .Ok(false) }
+  }
+  if (passes.isEmpty()) { return .Ok(false) }
+  var costs = try Vec<Cost>.withCapacity(a, count)
+  for (var v = 0usize; v < count; v++) { try costs.push(Cost { .kept = 0, .given = 0, .inflow = 0 }) }
+  const all = passes.asMutSlice()
+  const cost = costs.asMutSlice()
+  for (var i = 0usize; i < all.len; i++) { cost[all[i].to].inflow += all[i].weight * 16 / all[i].ways }
+  var isExact = false
+  var isGiven = false
+  for (var round = 0usize; round < ROUNDS; round++) {
+    for (var i = 0usize; i < all.len; i++) {
+      cost[all[i].from].kept = 0
+      cost[all[i].from].given = 0
+      cost[all[i].to].kept = 0
+      cost[all[i].to].given = 0
+    }
+    for (var i = 0usize; i < all.len; i++) {
+      const x = &all[i]
+      if (mayGive[x.to]) {
+        const often = x.weight * 16 / x.ways
+        const isLoaded = isInFrame(f, fp, x.from)
+        if (isLoaded) { cost[x.to].kept += often }
+        if (!isLoaded || x.isApart) { cost[x.to].given += often }
+      }
+      if (mayGive[x.from]) {
+        const often = cost[x.from].inflow / x.ways
+        const isStored = isInFrame(f, fp, x.to)
+        if (isStored) { cost[x.from].kept += often }
+        if (!isStored || x.isApart) { cost[x.from].given += often }
+      }
+    }
+    var isMore = false
+    for (var i = 0usize; i < all.len && !isMore; i++) {
+      isMore = (mayGive[all[i].to] && cost[all[i].to].kept > cost[all[i].to].given)
+        || (mayGive[all[i].from] && cost[all[i].from].kept > cost[all[i].from].given)
+    }
+    if (!isMore) { break }
+    if (!isExact) {
+      // Now it pays to find out which of them live at once.
+      const exact = try computeExactRanges(a, f, fp, st, spread.asSlice())
+      const lives = st.valIv.asSlice()
+      for (var i = 0usize; i < all.len; i++) {
+        all[i].isApart = !f.isConstant(@cast<u64>(all[i].from)) && meet(f, &exact, lives, all[i].from, all[i].to)
+      }
+      isExact = true
+      continue
+    }
+    const regs = fp.valueRegs.asMutSlice()
+    for (var i = 0usize; i < all.len; i++) {
+      const both: [2]usize = { all[i].from, all[i].to }
+      for (var k = 0usize; k < 2; k++) {
+        const v = both[k]
+        if (!mayGive[v] || cost[v].kept <= cost[v].given) { continue }
+        regs[v] = regNone()
+        mayGive[v] = false
+        isGiven = true
+      }
+    }
+  }
+  return .Ok(isGiven)
+}
