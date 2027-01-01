@@ -495,6 +495,8 @@ Invoke the pure-C baseline compiler directly for A/B testing or C compilation:
 ./build/release/silk cc --backend=llvm -O2 -o /tmp/hello hello.c
 ```
 
+Headers are searched in the order of GCC: first the `-I` directories, then `-isystem`, then those of the compiler and the system. `CPATH`, `C_INCLUDE_PATH` and `LIBRARY_PATH` add directories, also when `silk` compiles files directly. `-nostartfiles`, `-nodefaultlibs` and `-nostdlib` leave out the start files, the system libraries, or both.
+
 It takes the options of gcc and Clang. One that would make a different program, such as `-m32`, `-fshort-enums` or
 `-fsanitize=`, is either done or refused. Options about speed or protection, such as `-funroll-loops` or
 `-fstack-protector`, can have no effect. The same holds for C files that `silk` compiles. For Linux, linker options
