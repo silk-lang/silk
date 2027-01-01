@@ -18,7 +18,7 @@
 //! calls ([`callRoutines`]).
 import backend.ssa_folding { activeBits, contrary, isIntegerPredicate }
 import backend.ssa_function {
-  AbiExtension, AbiValueClass, AtomicOrdering, Binary, BlockExit, CallingConvention, Cast, Count, Kind, Operation, ParameterAbi, Predicate, SsaFunction,
+  AbiExtension, AbiValueClass, ArchOperation, AtomicOrdering, Binary, BlockExit, CallingConvention, Cast, Count, Kind, Operation, ParameterAbi, Predicate, SsaFunction,
   holdsBulk, holdsVector, masked, none,
 }
 import std.collections.vec { Vec }
@@ -1243,6 +1243,166 @@ pub fn choose(f: &mut SsaFunction) -> Result<bool, AllocError> {
   return .Ok(changed || isReplaced)
 }
 
+// How far to look for where the lanes of a mask are from.
+const MOST_DEEP: usize = 6
+
+// Whether each pair of neighbouring lanes that `id`, a shuffle, makes is twice the same lane. Its second vector may be the first.
+fn isTwiceEach(f: &SsaFunction, id: usize) -> bool {
+  if let Operation.Shuffle { start, count } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)
+    const lanes = @cast<u64>(f.kindOf(from[0]).elements)
+    const mask = f.immediatesAt(start, count)
+    for (var i = 0usize; i + 1 < count; i += 2) {
+      if (mask[i] != mask[i + 1] && (from[0] != from[1] || mask[i] % lanes != mask[i + 1] % lanes)) { return false }
+    }
+    return count % 2 == 0
+  }
+  return false
+}
+
+// Whether each lane of the vector `value` has all its bits set or none.
+fn isLaneMask(f: &SsaFunction, value: u64, depth: usize) -> bool {
+  const kind = f.kindOf(value)
+  if (!kind.isVector() || !kind.isInteger()) { return false }
+  if (f.isBits(value)) {
+    const bits = masked(f.constantOf(value).low, kind.bits)
+    return bits == 0 || bits == masked(~0u64, kind.bits)
+  }
+  const id = f.producerOf(value)
+  if (id == NOWHERE || depth == 0) { return false }
+  const from = f.operandsOf(id)
+  match f.instructionRef(id).operation {
+    Operation.ArchIntrinsic { operation, .. } => {
+      if (operation == ArchOperation.EqualMask || operation == ArchOperation.GreaterMask || operation == ArchOperation.GreaterEqualMask) {
+        return f.kindOf(from[0]).bits == kind.bits
+      }
+      return operation == ArchOperation.NarrowSigned && isLaneMask(f, from[0], depth - 1) && isLaneMask(f, from[1], depth - 1)
+    },
+    Operation.Binary { operation } => {
+      if (operation == Binary.AShr) { return isLaneMask(f, from[0], depth - 1) }
+      return (operation == Binary.And || operation == Binary.Or || operation == Binary.Xor) && isLaneMask(f, from[0], depth - 1) && isLaneMask(f, from[1], depth - 1)
+    },
+    Operation.Shuffle { .. } => { return isLaneMask(f, from[0], depth - 1) && (from[1] == from[0] || isLaneMask(f, from[1], depth - 1)) },
+    Operation.Cast { operation } => {
+      const before = f.kindOf(from[0])
+      if (operation != Cast.Bitcast || !before.isVector() || !before.isInteger() || !isLaneMask(f, from[0], depth - 1)) { return false }
+      if (before.bits >= kind.bits) { return true }
+      const weave = f.producerOf(from[0])
+      return before.bits * 2 == kind.bits && weave != NOWHERE && isTwiceEach(f, weave)
+    },
+    _ => { return false },
+  }
+}
+
+// Whether `id` shuffles each lane of the lower (or `isUpper`) half of its first vector with one of a vector of zeros behind it.
+fn isWidening(f: &SsaFunction, id: usize, isUpper: bool) -> bool {
+  if let Operation.Shuffle { start, count } = f.instructionRef(id).operation {
+    const from = f.operandsOf(id)
+    const lanes = @cast<usize>(f.kindOf(from[0]).elements)
+    if (count != lanes || !f.isBits(from[1]) || f.constantOf(from[1]).low != 0) { return false }
+    const mask = f.immediatesAt(start, count)
+    const first = isUpper ? lanes / 2 : 0usize
+    for (var i = 0usize; i < count; i++) {
+      if (i % 2 == 0 ? mask[i] != @cast<u64>(first + i / 2) : mask[i] < @cast<u64>(lanes)) { return false }
+    }
+    return true
+  }
+  return false
+}
+
+/// Reads masks as they were before they were made narrow, where some of their bits are made wide again: `zext (and (packs a, b), 1)`
+/// is `and a, 1` and `and b, 1`. Answers whether there were any.
+pub fn readWideMasks(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (!f.mayHold(holdsVector)) { return .Ok(false) }
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      const kind = f.instructionRef(id).kind
+      if (f.instructionRef(id).removed || !kind.isVector() || !kind.isInteger()) { continue }
+      if let Operation.Cast { operation } = f.instructionRef(id).operation { if (operation != Cast.Bitcast) { continue } } else { continue }
+      const weave = f.producerOf(f.operandsOf(id)[0])
+      if (weave == NOWHERE || f.instructionRef(weave).kind.bits * 2 != kind.bits || !f.instructionRef(weave).kind.isInteger()) { continue }
+      const isUpper = isWidening(f, weave, true)
+      if (!isUpper && !isWidening(f, weave, false)) { continue }
+      const some = madeBy(f, f.operandsOf(weave)[0], Binary.And)
+      if (some[0] == none() || !f.isBits(some[1])) { continue }
+      const narrow = f.producerOf(some[0])
+      if (narrow == NOWHERE) { continue }
+      if let Operation.ArchIntrinsic { operation, .. } = f.instructionRef(narrow).operation { if (operation != ArchOperation.NarrowSigned) { continue } } else { continue }
+      const from = f.operandsOf(narrow)[isUpper ? 1usize : 0usize]
+      if (!f.kindOf(from).equals(kind) || !isLaneMask(f, from, MOST_DEEP)) { continue }
+      const bits = masked(f.constantOf(some[1]).low, f.kindOf(some[1]).bits)
+      const sides = [2]u64{ from, try f.constant(kind, bits) }
+      _ = try f.replaceWith(id, Operation.Binary { .operation = Binary.And }, sides[..])
+      changed = true
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+// Whether `value` is a sum of ones from masks that nothing else reads, and how many.
+fn onesIn(f: &SsaFunction, value: u64, uses: &[usize], depth: usize) -> usize {
+  const id = f.producerOf(value)
+  if (id == NOWHERE || @cast<usize>(value) >= uses.len || uses[@cast<usize>(value)] != 1) { return 0 }
+  const one = madeBy(f, value, Binary.And)
+  if (one[0] != none()) { return f.isBits(one[1]) && masked(f.constantOf(one[1]).low, f.kindOf(value).bits) == 1 && isLaneMask(f, one[0], MOST_DEEP) ? 1usize : 0usize }
+  const both = madeBy(f, value, Binary.Add)
+  if (both[0] == none() || depth == 0) { return 0 }
+  const first = onesIn(f, both[0], uses, depth - 1)
+  const second = first == 0 ? 0usize : onesIn(f, both[1], uses, depth - 1)
+  return second == 0 ? 0usize : first + second
+}
+
+/// Takes masks away where a 1 for each of their lanes that is set is added. LLVM does so in `InstCombinerImpl::visitAdd`:
+/// `zext i1` becomes `sext i1`. Answers whether there were any.
+pub fn takeMasks(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (!f.mayHold(holdsVector)) { return .Ok(false) }
+  var uses = Vec<usize>.new(f.allocator())
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      const kind = f.instructionRef(id).kind
+      if (f.instructionRef(id).removed || !kind.isInteger() || !kind.isVector()) { continue }
+      const sides = madeBy(f, f.instructionRef(id).result, Binary.Add)
+      if (sides[0] == none()) { continue }
+      if (uses.isEmpty()) { uses = try f.liveUseCounts() }
+      const isSecond = onesIn(f, sides[1], uses.asSlice(), MOST_DEEP) != 0
+      if (!isSecond && onesIn(f, sides[0], uses.asSlice(), MOST_DEEP) == 0) { continue }
+      // A sum of nothing but ones is a part of another sum, or stays.
+      if (isSecond && onesIn(f, sides[0], uses.asSlice(), MOST_DEEP) != 0) { continue }
+      const total = isSecond ? sides[0] : sides[1]
+      // Each sum among the ones becomes one of masks.
+      var left = Vec<u64>.new(f.allocator())
+      try left.push(isSecond ? sides[1] : sides[0])
+      var masks = Vec<u64>.new(f.allocator())
+      while let .Some(part) = left.pop() {
+        const both = madeBy(f, part, Binary.Add)
+        if (both[0] == none()) {
+          try masks.push(madeBy(f, part, Binary.And)[0])
+          continue
+        }
+        try left.push(both[0])
+        try left.push(both[1])
+      }
+      const place = f.instructionRef(id).place
+      var all = masks.asSlice()[0]
+      for (var m = 1usize; m < masks.len(); m++) {
+        const more = [2]u64{ all, masks.asSlice()[m] }
+        all = try f.insertInstruction(b, i, Operation.Binary { .operation = Binary.Add }, kind, more[..], place)
+        i++
+      }
+      const taken = [2]u64{ total, all }
+      _ = try f.replaceWith(id, Operation.Binary { .operation = Binary.Sub }, taken[..])
+      changed = true
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
 // The vector whose first lane is `value`, or the lower bits of it, when nothing else reads that. `none()` if it is no such thing.
 fn firstLaneOf(f: &SsaFunction, value: u64, uses: &[usize]) -> u64 {
   var at = value
@@ -2177,5 +2337,81 @@ test "backend.ssa_x86_forms adds the carry of the comparison that stands last" {
     expectTrue(sides[0] == one)
     const test = f.producerOf(f.operandsOf(f.producerOf(sides[1]))[0])
     expectTrue(f.operandsOf(test)[0] == sum && f.operandsOf(test)[1] == b)
+  }
+}
+
+test "backend.ssa_x86_forms takes masks away where their ones are added" {
+  const a = testAlloc()
+  const lanes = Kind.vector(Kind.integer(32), 4)
+  // 0: one mask. 1: two, and their sum. 2: no mask. 3: twos. 4: the mask of halfwords, widened. 5: nothing but ones.
+  for (var variant = 0usize; variant < 6; variant++) {
+    var f = expectOk(SsaFunction.make(a, "ones", 64))
+    f.setResult(lanes)
+    const from = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const total = expectOk(f.load(lanes, from, 0, 16))
+    const x = expectOk(f.load(lanes, from, 16, 16))
+    const y = expectOk(f.load(lanes, from, 32, 16))
+    const ones = expectOk(f.constant(lanes, variant == 3 ? 2 : 1))
+    const mask = Operation.ArchIntrinsic { .operation = ArchOperation.GreaterMask, .immediate = 0 }
+    const sides: [2]u64 = { x, y }
+    const turned: [2]u64 = { y, x }
+    var first = expectOk(f.addInstruction(mask, lanes, sides[..]))
+    if (variant == 4) {
+      const halves = Kind.vector(Kind.integer(16), 8)
+      const narrow = Operation.ArchIntrinsic { .operation = ArchOperation.NarrowSigned, .immediate = 0 }
+      const twins: [2]u64 = { first, first }
+      const halved = expectOk(f.addInstruction(narrow, halves, twins[..]))
+      const each = [8]u64{ 0, 8, 1, 9, 2, 10, 3, 11 }
+      const twice = expectOk(f.shuffle(halved, halved, each[..]))
+      first = expectOk(f.cast(Cast.Bitcast, twice, lanes))
+    }
+    const one = expectOk(f.binary(Binary.And, variant == 2 ? x : first, ones))
+    const second = expectOk(f.addInstruction(mask, lanes, turned[..]))
+    const other = expectOk(f.binary(Binary.And, second, ones))
+    const both = variant == 1 || variant == 5 ? expectOk(f.binary(Binary.Add, one, other)) : one
+    const sum = variant == 5 ? both : expectOk(f.binary(Binary.Add, total, both))
+    _ = expectOk(f.ret(sum))
+    _ = expectOk(f.finish())
+    const isTaken = variant < 2 || variant == 4
+    expectTrue(expectOk(takeMasks(&mut f)) == isTaken)
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue((madeBy(&f, sum, Binary.Sub)[0] == total) == isTaken)
+  }
+}
+
+test "backend.ssa_x86_forms reads a mask from before it was made narrow" {
+  const a = testAlloc()
+  const lanes = Kind.vector(Kind.integer(32), 4)
+  const halves = Kind.vector(Kind.integer(16), 8)
+  // 0: the lower half. 1: the upper half. 2: no mask. 3: woven with something else.
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "wide", 64))
+    f.setResult(lanes)
+    const from = expectOk(f.argument(Kind.address(64)))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const x = expectOk(f.load(lanes, from, 0, 16))
+    const y = expectOk(f.load(lanes, from, 16, 16))
+    const mask = Operation.ArchIntrinsic { .operation = ArchOperation.GreaterMask, .immediate = 0 }
+    const sides: [2]u64 = { x, y }
+    const turned: [2]u64 = { y, x }
+    const first = variant == 2 ? x : expectOk(f.addInstruction(mask, lanes, sides[..]))
+    const second = expectOk(f.addInstruction(mask, lanes, turned[..]))
+    const both: [2]u64 = { first, second }
+    const narrow = expectOk(f.addInstruction(Operation.ArchIntrinsic { .operation = ArchOperation.NarrowSigned, .immediate = 0 }, halves, both[..]))
+    const ones = expectOk(f.constant(halves, 1))
+    const some = expectOk(f.binary(Binary.And, narrow, ones))
+    const zeros = expectOk(f.constant(halves, 0))
+    const low: [8]u64 = { 0, 8, 1, 9, 2, 10, 3, 11 }
+    const high: [8]u64 = { 4, 12, 5, 13, 6, 14, 7, 15 }
+    const woven = expectOk(f.shuffle(some, variant == 3 ? some : zeros, variant == 1 ? high[..] : low[..]))
+    const wide = expectOk(f.cast(Cast.Bitcast, woven, lanes))
+    _ = expectOk(f.ret(wide))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(readWideMasks(&mut f)) == (variant < 2))
+    expectNone(expectOk(verify.check(a, &f)))
+    expectTrue((madeBy(&f, wide, Binary.And)[0] == (variant == 1 ? second : first)) == (variant < 2))
   }
 }
