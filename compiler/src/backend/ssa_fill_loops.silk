@@ -1,0 +1,463 @@
+//! Fills memory with one instruction where a loop writes the same byte to all of it.
+//!
+//!     for (int i = 0; i < n; i++) { t[i] = 1; }        while (n--) { *p++ = ' '; }
+//!
+//! The routine that `Operation.FillCounted` calls writes as many bytes at once as the processor at hand can, and is
+//! no slower for short ranges than the loops before and behind one on vectors. This is the `memset` of LLVM's
+//! `LoopIdiomRecognize.cpp` (`processLoopStridedStore`). `ssa_idioms.recognize` has it for bytes at a counter without a
+//! sign before loops are turned to test at their end; this takes what these leave: a loop of one block that counts anything,
+//! up or down, and whose elements are as wide as their step. Such a block runs once then, and fills.
+import backend.ssa_appends { usesOutside }
+import backend.ssa_function { Binary, BlockExit, Cast, Kind, Operation, Predicate, SsaFunction, masked, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const MOST_INSTRUCTIONS: usize = 16
+const DEPTH: usize = 6
+// So few bytes are written by a few stores.
+const FEW: u64 = 16
+// As many are still written without a call.
+const MOST_STORED: u64 = 128
+
+// The loop of `block`: where it goes back and where out, and the parameter at `counter` that it goes on by.
+struct Loop { block: usize, back: usize, out: usize, counter: usize, step: i64, isOrder: bool, isSigned: bool, isSettled: bool, isBelow: bool, bound: u64 }
+
+// How much `value` changes from one turn to the next, if that is always the same.
+struct Way { isKnown: bool, by: i64 }
+
+fn unknown() -> Way { return Way { .isKnown = false, .by = 0 } }
+
+fn by(distance: i64) -> Way { return Way { .isKnown = true, .by = distance } }
+
+fn isIn(f: &SsaFunction, block: usize, value: u64) -> bool {
+  const id = f.producerOf(value)
+  if (id != NONE) { return f.instructionRef(id).block == block }
+  const own = f.block(block).parameters.asSlice()
+  for (var i = 0usize; i < own.len; i++) { if (own[i] == value) { return true } }
+  return false
+}
+
+// A constant as a number with a sign.
+fn signedOf(f: &SsaFunction, value: u64) -> i64 {
+  const bits = f.kindOf(value).bits
+  const low = masked(f.constantOf(value).low, bits)
+  return bits < 64 && (low >> @cast<u32>(bits - 1)) != 0 ? @cast<i64>(low | (~0u64 << @cast<u32>(bits))) : @cast<i64>(low)
+}
+
+// What parameter `at` goes up by each turn.
+fn stepOf(f: &SsaFunction, block: usize, back: usize, at: usize) -> Way {
+  const own = f.block(block).parameters.asSlice()[at]
+  const next = f.block(block).edges.asSlice()[back].arguments.asSlice()[at]
+  const id = f.producerOf(next)
+  if (id == NONE || f.instructionRef(id).block != block) { return unknown() }
+  const operands = f.operandsOf(id)
+  if (operands[0] != own) { return unknown() }
+  match f.instructionRef(id).operation {
+    Operation.Offset { offset } => { return by(@cast<i64>(offset)) },
+    Operation.Index { .. } => { return f.isBits(operands[1]) ? by(signedOf(f, operands[1])) : unknown() },
+    Operation.Binary { operation } => {
+      if (!f.isBits(operands[1]) || !f.kindOf(own).isInteger() || f.kindOf(own).isVector()) { return unknown() }
+      if (operation == Binary.Add) { return by(signedOf(f, operands[1])) }
+      if (operation == Binary.Sub) { return by(0 - signedOf(f, operands[1])) }
+    },
+    _ => {},
+  }
+  return unknown()
+}
+
+fn wayOf(f: &SsaFunction, x: &Loop, value: u64, depth: usize) -> Way {
+  if (!isIn(f, x.block, value)) { return by(0) }
+  const own = f.block(x.block).parameters.asSlice()
+  for (var i = 0usize; i < own.len; i++) { if (own[i] == value) { return stepOf(f, x.block, x.back, i) } }
+  if (depth == 0) { return unknown() }
+  const id = f.producerOf(value)
+  const operands = f.operandsOf(id)
+  const isWide = f.kindOf(value).isAddress() || f.kindOf(value).bits == 64
+  match f.instructionRef(id).operation {
+    Operation.Offset { .. } => { return wayOf(f, x, operands[0], depth - 1) },
+    Operation.Index { .. } => {
+      if (f.kindOf(operands[1]).bits != 64) { return unknown() }
+      const base = wayOf(f, x, operands[0], depth - 1)
+      const index = wayOf(f, x, operands[1], depth - 1)
+      return base.isKnown && index.isKnown ? by(base.by + index.by) : unknown()
+    },
+    Operation.Binary { operation } => {
+      if (!isWide) { return unknown() }
+      const left = wayOf(f, x, operands[0], depth - 1)
+      if (!left.isKnown) { return unknown() }
+      if (operation == Binary.Add || operation == Binary.Sub) {
+        const right = wayOf(f, x, operands[1], depth - 1)
+        return right.isKnown ? by(operation == Binary.Add ? left.by + right.by : left.by - right.by) : unknown()
+      }
+      if (!f.isBits(operands[1])) { return unknown() }
+      const number = f.constantOf(operands[1]).low
+      if (operation == Binary.Mul && number < 65536) { return by(left.by * @cast<i64>(number)) }
+      if (operation == Binary.Shl && number < 16) { return by(left.by << @cast<u32>(number)) }
+    },
+    Operation.Cast { operation } => {
+      // The counter does not wrap in a loop that ends by its order, if its first turn did not do so.
+      if (operands[0] == own[x.counter] && isWide && x.isSettled && x.step == 1 && operation == (x.isSigned ? Cast.SExt : Cast.ZExt)) { return by(1) }
+    },
+    _ => {},
+  }
+  return unknown()
+}
+
+// Whether `value` is the lower part of one from outside.
+fn isNarrowed(f: &SsaFunction, block: usize, value: u64) -> bool {
+  const id = f.producerOf(value)
+  if (id == NONE) { return false }
+  if let Operation.Cast { operation } = f.instructionRef(id).operation { return operation == Cast.Trunc && !isIn(f, block, f.operandsOf(id)[0]) }
+  return false
+}
+
+// The byte that `value` consists of, or none.
+fn byteOf(f: &mut SsaFunction, value: u64, size: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(value)
+  if (size == 1) { return .Ok(kind.isInteger() && kind.bits == 8 ? value : none()) }
+  if (!f.isBits(value) || kind.isVector() || size > 8) { return .Ok(none()) }
+  const low = f.constantOf(value).low
+  const byte = low & 255
+  for (var i = 1u64; i < size; i++) { if (((low >> @cast<u32>(i * 8)) & 255) != byte) { return .Ok(none()) } }
+  return .Ok(try f.integer(8, byte))
+}
+
+// Whether a test on the only way to the loop says that the counter, which starts at `first`, is below its bound.
+fn isAskedBefore(f: &SsaFunction, graph: &SsaGraph, x: &Loop, before: usize, first: u64) -> bool {
+  var to = x.block
+  var from = before
+  for (var steps = 0usize; steps < 6; steps++) {
+    const b = f.block(from)
+    const test = b.exit == BlockExit.Branch ? f.producerOf(b.value) : NONE
+    if (test != NONE && b.edges.at(0).block != b.edges.at(1).block) {
+      if let Operation.Compare { predicate } = f.instructionRef(test).operation {
+        const sides = f.operandsOf(test)
+        const isTrue = b.edges.at(0).block == to
+        const isStart = sides[0] == first && sides[1] == x.bound
+        const isEnd = sides[1] == first && sides[0] == x.bound
+        const isBelow = match predicate {
+          Predicate.Slt => x.isSigned && isStart && isTrue,
+          Predicate.Sgt => x.isSigned && isEnd && isTrue,
+          Predicate.Sge => x.isSigned && isStart && !isTrue,
+          Predicate.Sle => x.isSigned && isEnd && !isTrue,
+          Predicate.Ult => !x.isSigned && isStart && isTrue,
+          Predicate.Ugt => !x.isSigned && isEnd && isTrue,
+          Predicate.Uge => !x.isSigned && isStart && !isTrue,
+          Predicate.Ule => !x.isSigned && isEnd && !isTrue,
+          _ => false,
+        }
+        if (isBelow) { return true }
+      }
+    }
+    const above = graph.predecessorsOf(from)
+    if (above.len != 1) { return false }
+    to = from
+    from = above[0]
+  }
+  return false
+}
+
+// How the loop of `block` counts, if it is one that goes on by one test at its end.
+fn takeLoop(f: &SsaFunction, block: usize) -> Option<Loop> {
+  const b = f.block(block)
+  if (b.exit != BlockExit.Branch || b.parameters.isEmpty() || b.addressTag != 0 || b.instructions.len() > MOST_INSTRUCTIONS) { return .None }
+  const edges = b.edges.asSlice()
+  const back = edges[0].block == block ? 0usize : 1usize
+  if (edges[back].block != block || edges[1 - back].block == block) { return .None }
+  const test = f.producerOf(b.value)
+  if (test == NONE || f.instructionRef(test).block != block) { return .None }
+  var asked = Predicate.Eq
+  if let Operation.Compare { predicate } = f.instructionRef(test).operation { asked = predicate } else { return .None }
+  const sides = f.operandsOf(test)
+  const again = edges[back].arguments.asSlice()
+  for (var p = 0usize; p < again.len; p++) {
+    const isLeft = again[p] == sides[0]
+    if ((!isLeft && again[p] != sides[1]) || isIn(f, block, sides[isLeft ? 1usize : 0usize])) { continue }
+    const way = stepOf(f, block, back, p)
+    const kind = f.kindOf(again[p])
+    if (!way.isKnown || way.by == 0 || (!kind.isAddress() && kind.bits != 32 && kind.bits != 64)) { return .None }
+    var x = Loop { .block = block, .back = back, .out = 1 - back, .counter = p, .step = way.by, .isOrder = true, .isSigned = false, .isSettled = false, .isBelow = false, .bound = sides[isLeft ? 1usize : 0usize] }
+    // `next < bound` goes on.
+    var goes = false
+    match asked {
+      Predicate.Ult | Predicate.Slt => { goes = isLeft && back == 0 },
+      Predicate.Ugt | Predicate.Sgt => { goes = !isLeft && back == 0 },
+      Predicate.Uge | Predicate.Sge => { goes = isLeft && back == 1 },
+      Predicate.Ule | Predicate.Sle => { goes = !isLeft && back == 1 },
+      Predicate.Ne | Predicate.Eq => {
+        goes = (asked == Predicate.Ne) == (back == 0)
+        x.isOrder = false
+      },
+      _ => {},
+    }
+    x.isSigned = asked == Predicate.Slt || asked == Predicate.Sgt || asked == Predicate.Sge || asked == Predicate.Sle
+    return goes ? .Some(x) : .None
+  }
+  return .None
+}
+
+fn add(f: &mut SsaFunction, block: usize, operation: Operation, kind: Kind, operands: &[u64], place: u64) -> Result<u64, AllocError> {
+  const end = f.block(block).instructions.len()
+  return f.insertInstruction(block, end, operation, kind, operands, place)
+}
+
+fn calculated(f: &mut SsaFunction, block: usize, operation: Binary, a: u64, b: u64, place: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(a)
+  const operands: [2]u64 = { a, b }
+  return add(f, block, Operation.Binary { .operation = operation }, kind, operands[..], place)
+}
+
+// How often the loop runs, as 64 bits, at the end of its block.
+fn turnsOf(f: &mut SsaFunction, x: &Loop, place: u64) -> Result<u64, AllocError> {
+  const word = Kind.integer(64)
+  var from = f.block(x.block).parameters.asSlice()[x.counter]
+  var to = x.bound
+  const isAddress = f.kindOf(from).isAddress()
+  var size = x.step
+  if (isAddress) {
+    const first: [1]u64 = { from }
+    from = try add(f, x.block, Operation.Cast { .operation = Cast.PtrToInt }, word, first[..], place)
+    const last: [1]u64 = { to }
+    to = try add(f, x.block, Operation.Cast { .operation = Cast.PtrToInt }, word, last[..], place)
+  }
+  const kind = f.kindOf(from)
+  if (size < 0) {
+    size = 0 - size
+    const other = from
+    from = to
+    to = other
+  }
+  var less = try calculated(f, x.block, Binary.Sub, to, from, place)
+  const one = try f.constant(kind, 1)
+  if (x.isOrder && !x.isBelow) {
+    // The first turn asks nothing, and the second whether it is one.
+    const distance = try f.constant(kind, @cast<u64>(size))
+    const next = try calculated(f, x.block, Binary.Add, from, distance, place)
+    const sides: [2]u64 = { to, next }
+    const isMore = try add(f, x.block, Operation.Compare { .predicate = x.isSigned ? Predicate.Sgt : Predicate.Ugt }, Kind.flag(), sides[..], place)
+    const ways: [3]u64 = { isMore, less, one }
+    less = try add(f, x.block, Operation.Select, kind, ways[..], place)
+  }
+  if (size != 1) {
+    // Only addresses, which a last turn may bring past the end.
+    const up = try f.constant(kind, @cast<u64>(size - 1))
+    less = try calculated(f, x.block, Binary.Add, less, up, place)
+    const shift = try f.constant(kind, @cast<u64>(@ctz(@cast<u64>(size))))
+    less = try calculated(f, x.block, Binary.LShr, less, shift, place)
+  }
+  if (kind.bits == 64) { return .Ok(less) }
+  if (!x.isOrder) { less = try calculated(f, x.block, Binary.Sub, less, one, place) }
+  const narrow: [1]u64 = { less }
+  const wide = try add(f, x.block, Operation.Cast { .operation = Cast.ZExt }, word, narrow[..], place)
+  const single = try f.integer(64, 1)
+  return .Ok(x.isOrder ? wide : try calculated(f, x.block, Binary.Add, wide, single, place))
+}
+
+// Whether the loop only fills, and then has its block do so once.
+fn fillAt(f: &mut SsaFunction, graph: &SsaGraph, block: usize) -> Result<bool, AllocError> {
+  if let .Some(found) = takeLoop(f, block) {
+    var x = found
+    const from = graph.predecessorsOf(block)
+    if (from.len != 2) { return .Ok(false) }
+    const before = from[0] == block ? from[1] : from[0]
+    const entry = f.block(before).edgeTo(block)
+    const first = f.block(before).edges.asSlice()[entry].arguments.asSlice()[x.counter]
+    // A count in steps of more than one has no use but for addresses, and goes down only to what it meets.
+    const isAddress = f.kindOf(f.block(block).parameters.asSlice()[x.counter]).isAddress()
+    const size = x.step < 0 ? 0 - x.step : x.step
+    if ((size != 1 && (!isAddress || size > 8 || (size & (size - 1)) != 0)) || (x.step < 0 && x.isOrder)) { return .Ok(false) }
+    x.isBelow = x.isOrder && isAskedBefore(f, graph, &x, before, first)
+    // Or the counter does not wrap in the first turn at least.
+    const bits = f.kindOf(first).bits
+    x.isSettled = x.isBelow || (x.isOrder && f.isBits(first) && masked(f.constantOf(first).low, bits) != masked(~0u64, x.isSigned ? bits - 1 : bits))
+    var store = NONE
+    var shown = 0u64
+    const ids = f.block(block).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      match inst.operation {
+        Operation.Store { isVolatile, offset, .. } => {
+          if (isVolatile || store != NONE) { return .Ok(false) }
+          shown = @cast<u64>(offset)
+          store = ids[i]
+        },
+        Operation.Index { .. } | Operation.Offset { .. } | Operation.Cast { .. } | Operation.Compare { .. } => {},
+        Operation.Binary { operation } => {
+          if (operation == Binary.UDiv || operation == Binary.SDiv || operation == Binary.URem || operation == Binary.SRem) { return .Ok(false) }
+        },
+        _ => { return .Ok(false) },
+      }
+    }
+    if (store == NONE) { return .Ok(false) }
+    const value = f.operandsOf(store)[0]
+    const address = f.operandsOf(store)[1]
+    const width = @cast<u64>(f.kindOf(value).storeSize())
+    const way = wayOf(f, &x, address, DEPTH)
+    if ((isIn(f, block, value) && !isNarrowed(f, block, value)) || !way.isKnown || (way.by != @cast<i64>(width) && way.by != 0 - @cast<i64>(width))) { return .Ok(false) }
+    const byte = try byteOf(f, value, width)
+    if (byte == none()) { return .Ok(false) }
+    // What leaves the loop is known in front of it, or what a parameter would have been in another turn.
+    const count = f.block(block).parameters.len()
+    const leaves = f.block(block).edges.asSlice()[x.out].arguments.len()
+    var steps = Vec<usize>.new(f.allocator())
+    for (var i = 0usize; i < leaves; i++) {
+      const passed = f.block(block).edges.asSlice()[x.out].arguments.asSlice()[i]
+      if (!isIn(f, block, passed)) {
+        try steps.push(NONE)
+        continue
+      }
+      var p = 0usize
+      while (p < count && f.block(block).edges.asSlice()[x.back].arguments.asSlice()[p] != passed) { p++ }
+      if (p == count || !stepOf(f, block, x.back, p).isKnown) { return .Ok(false) }
+      try steps.push(p)
+    }
+    var inside = try Vec<bool>.zeroed(f.allocator(), f.blockCount())
+    inside.asMutSlice()[block] = true
+    const uses = try usesOutside(f, graph, inside.asSlice())
+    if (!uses.isEmpty()) { return .Ok(false) }
+    var all = 0u64
+    if (f.isBits(first) && f.isBits(x.bound) && !isAddress) {
+      const turns = signedOf(f, x.bound) - signedOf(f, first)
+      all = @cast<u64>(turns < 0 ? 0 - turns : turns) * width
+      if (all <= FEW) { return .Ok(false) }
+    }
+    const place = f.instructionRef(store).place
+    const turns = try turnsOf(f, &x, place)
+    var bytes = turns
+    if (width != 1) {
+      const shift = try f.integer(64, @cast<u64>(@ctz(width)))
+      bytes = try calculated(f, block, Binary.Shl, turns, shift, place)
+    }
+    var start = address
+    const kind = f.addressKind()
+    if (shown != 0) {
+      const at: [1]u64 = { start }
+      start = try add(f, block, Operation.Offset { .offset = shown }, kind, at[..], place)
+    }
+    if (way.by < 0) {
+      // From the last element on.
+      const size = try f.integer(64, width)
+      const back = try calculated(f, block, Binary.Sub, size, bytes, place)
+      const moved: [2]u64 = { start, back }
+      start = try add(f, block, Operation.Index { .extent = 0 }, kind, moved[..], place)
+    }
+    if (all != 0 && all <= MOST_STORED && f.isBits(byte)) {
+      const at: [1]u64 = { start }
+      const number = @cast<u8>(f.constantOf(byte).low & 255)
+      _ = try add(f, block, Operation.Fill { .byte = number, .size = all, .isVolatile = false }, Kind.unit(), at[..], place)
+    } else {
+      const operands: [3]u64 = { start, byte, bytes }
+      _ = try add(f, block, Operation.FillCounted, Kind.unit(), operands[..], place)
+    }
+    var passed = Vec<u64>.new(f.allocator())
+    for (var i = 0usize; i < leaves; i++) {
+      const p = steps.asSlice()[i]
+      if (p == NONE) {
+        const same = f.block(block).edges.asSlice()[x.out].arguments.asSlice()[i]
+        try passed.push(same)
+        continue
+      }
+      const own = f.block(block).parameters.asSlice()[p]
+      const its = f.kindOf(own)
+      const step = try f.integer(64, @cast<u64>(stepOf(f, block, x.back, p).by))
+      var far = try calculated(f, block, Binary.Mul, turns, step, place)
+      if (!its.isAddress() && its.bits < 64) {
+        const all: [1]u64 = { far }
+        far = try add(f, block, Operation.Cast { .operation = Cast.Trunc }, its, all[..], place)
+      }
+      const sum: [2]u64 = { own, far }
+      const last = its.isAddress() ? try add(f, block, Operation.Index { .extent = 0 }, its, sum[..], place) : try add(f, block, Operation.Binary { .operation = Binary.Add }, its, sum[..], place)
+      try passed.push(last)
+    }
+    const after = f.block(block).edges.asSlice()[x.out].block
+    f.remove(store)
+    f.sweep()
+    _ = try f.setJump(block, after, passed.asSlice())
+    return .Ok(true)
+  }
+  return .Ok(false)
+}
+
+/// Has loops that only fill memory with one byte do so at once. Answers whether there were any; `graph` does not describe
+/// the function then.
+pub fn fill(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || !graph.hasBackEdge() || f.isMemoryRoutine()) { return .Ok(false) }
+  var changed = false
+  const count = f.blockCount()
+  for (var b = 1usize; b < count; b++) {
+    if (graph.reaches(b) && try fillAt(f, graph, b)) { changed = true }
+  }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // for (i = start; i < count; i++) { t[i] = value } with a test at its end, for elements of `width` bits.
+  fn testLoop(f: &mut SsaFunction, bits: usize, width: usize, isGuarded: bool) {
+    const pointer = expectOk(f.argument(f.addressKind()))
+    const count = expectOk(f.argument(Kind.integer(bits)))
+    const first = expectOk(f.argument(Kind.integer(bits)))
+    const start = expectOk(f.newBlock())
+    const round = expectOk(f.newBlock())
+    const end = expectOk(f.newBlock())
+    const at = expectOk(f.addParameter(round, Kind.integer(bits)))
+    f.setResult(Kind.unit())
+    f.startBlock(start)
+    const from: [1]u64 = { first }
+    const nothing: [0]u64 = {}
+    if (isGuarded) {
+      const isAny = expectOk(f.compare(Predicate.Slt, first, count))
+      _ = expectOk(f.branchWith(isAny, round, from[..], end, nothing[..]))
+    } else {
+      _ = expectOk(f.jumpWith(round, from[..]))
+    }
+    f.startBlock(round)
+    var index = at
+    if (bits < 64) { index = expectOk(f.cast(Cast.SExt, at, Kind.integer(64))) }
+    if (width > 8) {
+      const shift = expectOk(f.integer(64, @cast<u64>(@ctz(width / 8))))
+      index = expectOk(f.binary(Binary.Shl, index, shift))
+    }
+    const place = expectOk(f.indexed(pointer, index))
+    const value = expectOk(f.integer(width, 0x0101010101010101))
+    _ = expectOk(f.store(value, place, 0, 1))
+    const one = expectOk(f.integer(bits, 1))
+    const next = expectOk(f.binary(Binary.Add, at, one))
+    const again = expectOk(f.compare(Predicate.Slt, next, count))
+    const back: [1]u64 = { next }
+    _ = expectOk(f.branchWith(again, round, back[..], end, nothing[..]))
+    f.startBlock(end)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+  }
+
+  fn testFills(bits: usize, width: usize, isGuarded: bool) -> usize {
+    const a = testAlloc()
+    var f = expectOk(SsaFunction.make(a, "fills", 64))
+    testLoop(&mut f, bits, width, isGuarded)
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isChanged = expectOk(fill(&mut f, &graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    var found = 0usize
+    for (var i = 0usize; i < f.instructionCount(); i++) {
+      if (!f.instructionRef(i).removed && Type.isVariant(&f.instructionRef(i).operation, .FillCounted)) { found++ }
+    }
+    expectTrue(isChanged == (found == 1))
+    return found
+  }
+}
+
+test "ssa_fill_loops fills at once what a loop fills by elements" {
+  expectTrue(testFills(64, 8, true) == 1)
+  expectTrue(testFills(64, 8, false) == 1)
+  expectTrue(testFills(64, 32, true) == 1)
+  expectTrue(testFills(32, 8, true) == 1)
+}
+
+test "ssa_fill_loops leaves a narrow counter that may wrap in its first turn" {
+  expectTrue(testFills(32, 8, false) == 0)
+}
