@@ -1,0 +1,262 @@
+//! Chooses between two floats by a bit that no one can guess.
+//!
+//! No instruction of x86-64 moves a float under a condition, so a choice that an integer decides becomes a branch. That is
+//! right for most of them, but `(hash & 1) != 0 ? x : -x`, as in gradient noise or in a walk with random signs, goes one way
+//! as often as the other, and each wrong guess costs more than the whole calculation around it.
+//! [`takeBits`] makes a mask of the bit for such a choice. Where the one value is the other with its sign turned, the bit
+//! moves to the place of the sign, and `(x ^ sign) - sign` is `x`, or `0.0 - x`, which differs from `-x` for a zero.
+//! LLVM branches here (`X86ISelLowering.cpp: EmitLoweredSelect`), unless it finds two of them for a vector.
+//!
+//! # When to use
+//! Run it late in a speed build for x86-64, when nothing looks at conditions any more.
+import backend.ssa_function { ArchOperation, Binary, Cast, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.num { ctz64 }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+
+// Whether the bits of `value` look random: it comes from memory or from a calculation that mixes bits. Those of a counter
+// take turns, which is easy to guess.
+fn isMixed(f: &SsaFunction, value: u64) -> bool {
+  var at = value
+  for (var depth = 0usize; depth < 6; depth++) {
+    const id = f.producerOf(at)
+    if (id == NONE || f.instructionRef(id).kind.isVector()) { return false }
+    match f.instructionRef(id).operation {
+      Operation.Load { .. } => { return true },
+      Operation.Binary { operation } => {
+        if (operation == Binary.Xor || operation == Binary.Mul) { return true }
+        if (operation != Binary.LShr && operation != Binary.AShr && operation != Binary.And) { return false }
+      },
+      Operation.Cast { operation } => { if (operation != Cast.Trunc && operation != Cast.ZExt && operation != Cast.SExt) { return false } },
+      _ => { return false },
+    }
+    at = f.operandsOf(id)[0]
+  }
+  return false
+}
+
+// A test of one bit of a number, and whether it asks for a bit that is not set.
+struct Test { number: u64, bit: u64, isClear: bool }
+
+fn testOf(f: &SsaFunction, condition: u64) -> Option<Test> {
+  const id = f.producerOf(condition)
+  if (id == NONE) { return .None }
+  var isClear = false
+  if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+    if (predicate != Predicate.Eq && predicate != Predicate.Ne) { return .None }
+    isClear = predicate == Predicate.Eq
+  } else { return .None }
+  const sides = f.operandsOf(id)
+  const kind = f.kindOf(sides[0])
+  if (!kind.isInteger() || kind.isVector() || kind.bits > 64 || !f.isBits(sides[1]) || f.constantOf(sides[1]).low != 0) { return .None }
+  const cut = f.producerOf(sides[0])
+  if (cut == NONE) { return .None }
+  if let Operation.Binary { operation } = f.instructionRef(cut).operation { if (operation != Binary.And) { return .None } } else { return .None }
+  const parts = f.operandsOf(cut)
+  if (!f.isBits(parts[1]) || @popcount(f.constantOf(parts[1]).low) != 1 || !isMixed(f, parts[0])) { return .None }
+  return .Some(Test { .number = parts[0], .bit = @cast<u64>(ctz64(f.constantOf(parts[1]).low)), .isClear = isClear })
+}
+
+// How one of two values comes from the other.
+enum Turned {
+  // In no way known here.
+  No,
+  // `-x`.
+  Plain,
+  // `0.0 - x`.
+  Taken,
+}
+
+fn turnedFrom(f: &SsaFunction, value: u64, x: u64) -> Turned {
+  const id = f.producerOf(value)
+  if (id == NONE) { return Turned.No }
+  const ops = f.operandsOf(id)
+  if let Operation.Negate = f.instructionRef(id).operation { return ops[0] == x ? Turned.Plain : Turned.No }
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    if (operation == Binary.Sub && ops[1] == x && f.isBits(ops[0]) && f.constantOf(ops[0]).low == 0) { return Turned.Taken }
+  }
+  return Turned.No
+}
+
+// Adds instructions ahead of position `at` of `block`.
+struct Pen { block: usize, at: usize, place: u64 }
+
+fn write(f: &mut SsaFunction, pen: &mut Pen, operation: Operation, kind: Kind, ops: &[u64]) -> Result<u64, AllocError> {
+  const made = try f.insertInstruction((*pen).block, (*pen).at, operation, kind, ops, (*pen).place)
+  pen.at += 1
+  return .Ok(made)
+}
+
+fn write2(f: &mut SsaFunction, pen: &mut Pen, operation: Binary, left: u64, right: u64) -> Result<u64, AllocError> {
+  const pair: [2]u64 = { left, right }
+  const kind = f.kindOf(left)
+  return write(f, pen, Operation.Binary { .operation = operation }, kind, pair[..])
+}
+
+// The number whose bit `test` asks for, as an integer of `bits` bits.
+fn numberOf(f: &mut SsaFunction, pen: &mut Pen, test: &Test, bits: usize) -> Result<u64, AllocError> {
+  const own = f.kindOf(test.number).bits
+  if (own == bits) { return .Ok(test.number) }
+  const one: [1]u64 = { test.number }
+  return write(f, pen, Operation.Cast { .operation = own < bits ? Cast.ZExt : Cast.Trunc }, Kind.integer(bits), one[..])
+}
+
+// A float whose sign is set where the bit is, or with `isOther` where it is not, and that is zero otherwise.
+fn signOf(f: &mut SsaFunction, pen: &mut Pen, test: &Test, bits: usize, isOther: bool) -> Result<u64, AllocError> {
+  var number = try numberOf(f, pen, test, bits)
+  const kind = Kind.integer(bits)
+  const last = @cast<u64>(bits - 1)
+  const part = try f.constant(kind, 1u64 << test.bit)
+  if (isOther) { number = try write2(f, pen, Binary.Xor, number, part) }
+  if (test.bit != 0) { number = try write2(f, pen, Binary.And, number, part) }
+  if (test.bit != last) {
+    const by = try f.constant(kind, last - test.bit)
+    number = try write2(f, pen, Binary.Shl, number, by)
+  }
+  const one: [1]u64 = { number }
+  return write(f, pen, Operation.Cast { .operation = Cast.Bitcast }, Kind.floating(bits), one[..])
+}
+
+// An integer with the bit in all places.
+fn maskOf(f: &mut SsaFunction, pen: &mut Pen, test: &Test, bits: usize) -> Result<u64, AllocError> {
+  var number = try numberOf(f, pen, test, bits)
+  const kind = Kind.integer(bits)
+  const last = @cast<u64>(bits - 1)
+  if (test.bit != last) {
+    const by = try f.constant(kind, last - test.bit)
+    number = try write2(f, pen, Binary.Shl, number, by)
+  }
+  const all = try f.constant(kind, last)
+  return write2(f, pen, Binary.AShr, number, all)
+}
+
+// What a block has made of its last test: the two signs and the mask, for floats of `bits` bits.
+struct Made { condition: u64, bits: usize, sign: u64, other: u64, mask: u64 }
+
+fn nothingMade() -> Made { return Made { .condition = none(), .bits = 0, .sign = none(), .other = none(), .mask = none() } }
+
+/// Makes the choices between floats that a random bit decides without a branch. Answers whether there were any.
+pub fn takeBits(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const blocks = f.blockCount()
+  var changed = false
+  // The conditions of branches: where one is guessed in any case, another guess costs nothing.
+  var isGuessed = Vec<bool>.new(a)
+  for (var b = 0usize; b < blocks; b++) {
+    if (!graph.reaches(b)) { continue }
+    var made = nothingMade()
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      const inst = f.instruction(id)
+      const bits = inst.kind.bits
+      if (inst.removed || !inst.kind.isFloat() || inst.kind.isVector() || (bits != 32 && bits != 64)) { continue }
+      if let Operation.Select = inst.operation {} else { continue }
+      const condition = f.operandsOf(id)[0]
+      const first = f.operandsOf(id)[1]
+      const second = f.operandsOf(id)[2]
+      const test = match testOf(f, condition) { .Some(found) => found, .None => { continue }, }
+      if (test.bit >= @cast<u64>(bits)) { continue }
+      if (isGuessed.isEmpty()) {
+        try isGuessed.pushRepeated(false, f.valueCount())
+        for (var k = 0usize; k < blocks; k++) {
+          const asked = f.block(k).value
+          if (f.block(k).edges.len() > 1 && asked != none()) { isGuessed.asMutSlice()[@cast<usize>(asked)] = true }
+        }
+      }
+      if (@cast<usize>(condition) >= isGuessed.len() || isGuessed.asSlice()[@cast<usize>(condition)]) { continue }
+      if (made.condition != condition || made.bits != bits) {
+        made = nothingMade()
+        made.condition = condition
+        made.bits = bits
+      }
+      // What to take where the bit is set, and where it is not.
+      const yes = test.isClear ? second : first
+      const no = test.isClear ? first : second
+      var pen = Pen { .block = b, .at = i, .place = inst.place }
+      var how = turnedFrom(f, no, yes)
+      const isOther = how != Turned.No
+      if (!isOther) { how = turnedFrom(f, yes, no) }
+      if (how == Turned.No) {
+        if (made.mask == none()) { made.mask = try maskOf(f, &mut pen, &test, bits) }
+        const three: [3]u64 = { yes, no, made.mask }
+        _ = try f.replaceWith(id, Operation.ArchIntrinsic { .operation = ArchOperation.X86PickBits, .immediate = 0 }, three[..])
+      } else {
+        var sign = isOther ? made.other : made.sign
+        if (sign == none()) {
+          sign = try signOf(f, &mut pen, &test, bits, isOther)
+          if (isOther) { made.other = sign } else { made.sign = sign }
+        }
+        const pair: [2]u64 = { isOther ? yes : no, sign }
+        const turn = Operation.ArchIntrinsic { .operation = ArchOperation.X86TurnSign, .immediate = 0 }
+        if (how == Turned.Plain) { _ = try f.replaceWith(id, turn, pair[..]) } else {
+          const turned = try write(f, &mut pen, turn, inst.kind, pair[..])
+          const both: [2]u64 = { turned, sign }
+          _ = try f.replaceWith(id, Operation.Binary { .operation = Binary.Sub }, both[..])
+        }
+      }
+      i = pen.at
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_bit_choices decides by a random bit without a branch, and leaves what can be guessed" {
+  const a = testAlloc()
+  const byte = Kind.integer(8)
+  // 0: a loaded bit. 1: one that is clear. 2: a bit of an argument. 3: one that a branch asks for too. 4: two bits.
+  // 5: a number or what is left of 0 without it. 6: a number or the same with its sign turned.
+  for (var variant: usize = 0; variant < 7; variant++) {
+    const isSingle = variant == 1
+    const real = Kind.floating(isSingle ? 32 : 64)
+    var f = expectOk(SsaFunction.make(a, "signs", 64))
+    f.setResult(real)
+    const from = expectOk(f.argument(Kind.address(64)))
+    const given = expectOk(f.argument(byte))
+    const x = expectOk(f.argument(real))
+    const y = expectOk(f.argument(real))
+    for (var b: usize = 0; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    f.startBlock(0)
+    const loaded = expectOk(f.load(byte, from, 0, 1))
+    const wanted = expectOk(f.constant(byte, variant == 4 ? 6 : 4))
+    const zero = expectOk(f.constant(byte, 0))
+    const nought = expectOk(f.constant(real, 0))
+    const part = expectOk(f.binary(Binary.And, variant == 2 ? given : loaded, wanted))
+    const asked = expectOk(f.compare(variant == 1 ? Predicate.Eq : Predicate.Ne, part, zero))
+    var other = y
+    if (variant == 5) { other = expectOk(f.binary(Binary.Sub, nought, x)) }
+    if (variant == 6) { other = expectOk(f.negate(x)) }
+    const chosen = expectOk(f.select(asked, x, other))
+    const back = expectOk(f.select(asked, other, x))
+    const sum = expectOk(f.binary(Binary.SDiv, chosen, back))
+    if (variant == 3) { _ = expectOk(f.branchIf(asked, 1, 2)) } else { _ = expectOk(f.jump(1)) }
+    f.startBlock(1)
+    _ = expectOk(f.ret(sum))
+    f.startBlock(2)
+    _ = expectOk(f.ret(x))
+    _ = expectOk(f.finish())
+    _ = expectOk(f.compact())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isTaken = variant < 2 || variant > 4
+    expectTrue(expectOk(takeBits(&mut f, &graph)) == isTaken)
+    expectNone(expectOk(verify.check(a, &f)))
+    var choices = 0usize
+    var picks = 0usize
+    var turns = 0usize
+    for (var id = 0usize; id < f.instructionCount(); id++) {
+      if (f.instructionRef(id).removed) { continue }
+      if (Type.isVariant(&f.instructionRef(id).operation, .Select)) { choices++ }
+      if let Operation.ArchIntrinsic { operation, .. } = f.instructionRef(id).operation {
+        if (operation == ArchOperation.X86PickBits) { picks++ } else { turns++ }
+      }
+    }
+    expectEqual(choices, isTaken ? 0usize : 2usize)
+    expectEqual(picks, variant < 2 ? 2usize : 0usize)
+    expectEqual(turns, variant > 4 ? 2usize : 0usize)
+  }
+}
