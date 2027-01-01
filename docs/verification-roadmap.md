@@ -131,7 +131,7 @@ select it. Each tag carries its own width. Boolean arrays can use the
 remaining space in the 96-leaf description. Tests cover eight, nine and
 seventeen elements, a nested option and inactive bytes reused for integers.
 All three targets above prove six valid claims and refute three false ones.
-Windows 128-bit vector returns, wasm32 addresses, floating-point expressions
+Wasm32 addresses, floating-point expressions
 and general multiplication from partial products remain separate limitations.
 
 ### Budget measurements
@@ -788,7 +788,7 @@ For 18 widths from 3 to 128 bits, two signedness choices, an identity
 contract and its opposite, checked mode agreed with ordinary mode in
 all 288 runs across four targets. This removed 192 spurious differences.
 Z3 replayed the branch comparisons before and after the change. Four
-Windows cases involving 128-bit vectors remain unknown. In a separate
+Windows cases involving 128-bit vectors were unknown then. In a separate
 build that swapped two `i7` arguments, checked mode still detected the
 incorrect forwarding and withheld the proof.
 
