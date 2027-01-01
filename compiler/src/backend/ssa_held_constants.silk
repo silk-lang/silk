@@ -1,0 +1,278 @@
+//! Makes the long constants that a loop calculates with ahead of it.
+//!
+//! An instruction of x86-64 has at most 32 bits of a constant in its own code, widened with its sign. Any other
+//! one takes an instruction of ten bytes of its own for every use, which hashes and random numbers have several
+//! of in each step. `x86_frame.splits` puts such a constant into a register that is left over for whole blocks,
+//! but where the short values of an unrolled loop are spread over all registers, none is. As a value of its own the
+//! constant takes part in the choice.
+//!
+//! LLVM does the same in two places: `ConstantHoistingPass` makes a constant that costs more than an operand once
+//! for all its uses, and `MachineLICMBase` moves it ahead of the loop unless that takes more registers than there are
+//! (`CanCauseHighRegPressure`). If the register is taken after all, both read it from memory or make it again, which
+//! is no more work than before.
+import backend.ssa_carried_products { bodyOf }
+import backend.ssa_function { Binary, Cast, ConstantForm, Instruction, Kind, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_loop_util { preheaderOf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+// The values that a loop without calls can have in registers at a time.
+const REGISTERS: usize = 12
+
+// The most different constants looked at in one loop.
+const MOST: usize = 12
+
+struct Wide {
+  value: u64,
+  bits: u64,
+  count: usize,
+}
+
+fn isWide(bits: u64) -> bool { return bits > 0xffffffff && (@cast<i64>(bits) >= 0 || @cast<i64>(bits) < -2147483648) }
+
+// Whether operand `at` of `inst` is a constant that takes an instruction of its own.
+fn takesRegister(f: &SsaFunction, inst: &Instruction, at: usize, value: u64) -> bool {
+  if (value == none() || !f.isBits(value)) { return false }
+  const kind = f.kindOf(value)
+  if (!kind.isInteger() || kind.isVector() || kind.bits != 64 || !isWide(f.constantOf(value).low)) { return false }
+  const bits = f.constantOf(value).low
+  return match inst.operation {
+    // Both halves of a product read the same value, or they would not be made by one instruction.
+    Operation.Binary { operation } => operation == Binary.UMulHi || operation == Binary.SMulHi || at == 1 && (operation == Binary.Add || operation == Binary.Sub || operation == Binary.Xor || operation == Binary.Or
+      || operation == Binary.And || (operation == Binary.Mul && (bits & (bits - 1)) != 0)),
+    Operation.Compare { .. } => at == 1,
+    _ => false,
+  }
+}
+
+fn hasWide(f: &SsaFunction) -> bool {
+  const constants = f.constantsSlice()
+  for (var i: usize = 0; i < constants.len; i++) {
+    if (constants[i].form == ConstantForm.Bits && isWide(constants[i].low)) { return true }
+  }
+  return false
+}
+
+fn isLoopHeader(graph: &SsaGraph, block: usize) -> bool {
+  const from = graph.predecessorsOf(block)
+  for (var i: usize = 0; i < from.len; i++) { if (graph.reaches(from[i]) && graph.dominates(block, from[i])) { return true } }
+  return false
+}
+
+// Notes a value that is read at the point looked at, and counts it if it was not alive behind that.
+fn read(f: &SsaFunction, value: u64, mark: usize, alive: &mut [usize], count: &mut usize) {
+  if (value == none() || f.isConstant(value) || @cast<usize>(value) >= alive.len || alive[@cast<usize>(value)] == mark) { return }
+  const kind = f.kindOf(value)
+  if (kind.isUnit() || kind.isFloat() || kind.isVector()) { return }
+  alive[@cast<usize>(value)] = mark
+  *count += kind.bits > 64 ? 2usize : 1usize
+}
+
+// The most numbers and addresses that are alive at once in a block of the loop `body`, counting everything
+// that one of its blocks has from another or from outside as alive in all of it.
+fn pressureOf(f: &SsaFunction, body: &[usize]) -> Result<usize, AllocError> {
+  const a = f.allocator()
+  var made = try Vec<usize>.zeroed(a, f.valueCount())
+  var crossing = try Vec<usize>.zeroed(a, f.valueCount())
+  const madeIn = made.asMutSlice()
+  // 1 for what crosses a border.
+  const crosses = crossing.asMutSlice()
+  var around = 0usize
+  for (var b: usize = 0; b < body.len; b++) {
+    const ids = f.block(body[b]).instructions.asSlice()
+    for (var i: usize = 0; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      for (var r: usize = 0; r < inst.resultCount(); r++) { madeIn[@cast<usize>(inst.result) + r] = body[b] + 1 }
+    }
+    const params = f.block(body[b]).parameters.asSlice()
+    for (var i: usize = 0; i < params.len; i++) { read(f, params[i], 1, crosses, &mut around) }
+  }
+  for (var b: usize = 0; b < body.len; b++) {
+    const block = f.block(body[b])
+    const ids = block.instructions.asSlice()
+    for (var i: usize = 0; i < ids.len; i++) {
+      const of = f.operandsOf(ids[i])
+      for (var k: usize = 0; k < of.len; k++) {
+        if (of[k] != none() && madeIn[@cast<usize>(of[k])] != body[b] + 1) { read(f, of[k], 1, crosses, &mut around) }
+      }
+    }
+  }
+  var alive = try Vec<usize>.zeroed(a, f.valueCount())
+  var most = around
+  for (var b: usize = 0; b < body.len; b++) {
+    const block = f.block(body[b])
+    const mark = b + 1
+    // What goes on in a parameter takes the place of that, which is counted.
+    var passed = 0usize
+    read(f, block.value, mark, alive.asMutSlice(), &mut passed)
+    const edges = block.edges.asSlice()
+    for (var e: usize = 0; e < edges.len; e++) {
+      const goesOn = edges[e].arguments.asSlice()
+      for (var k: usize = 0; k < goesOn.len; k++) { read(f, goesOn[k], mark, alive.asMutSlice(), &mut passed) }
+    }
+    var now = 0usize
+    const ids = block.instructions.asSlice()
+    for (var i = ids.len; i > 0; i--) {
+      const inst = f.instructionRef(ids[i - 1])
+      for (var r: usize = 0; r < inst.resultCount(); r++) {
+        const v = @cast<usize>(inst.result) + r
+        if (alive.asSlice()[v] == mark && crosses[v] != 1 && now > 0) { now-- }
+      }
+      const of = f.operandsOfInst(inst)
+      for (var k: usize = 0; k < of.len; k++) {
+        if (of[k] != none() && (@cast<usize>(of[k]) >= crosses.len || crosses[@cast<usize>(of[k])] != 1)) { read(f, of[k], mark, alive.asMutSlice(), &mut now) }
+      }
+      if (around + now > most) { most = around + now }
+    }
+  }
+  return .Ok(most)
+}
+
+fn replaceIn(f: &mut SsaFunction, body: &[usize], bits: u64, made: u64) {
+  for (var b: usize = 0; b < body.len; b++) {
+    const count = f.block(body[b]).instructions.len()
+    for (var i: usize = 0; i < count; i++) {
+      const id = f.block(body[b]).instructions.asSlice()[i]
+      for (var k: usize = 0; k < f.operandsOf(id).len; k++) {
+        const value = f.operandsOf(id)[k]
+        if (takesRegister(f, f.instructionRef(id), k, value) && f.constantOf(value).low == bits) { f.setOperand(id, k, made) }
+      }
+    }
+  }
+}
+
+// The long constants that code outside of all loops reads as well, or a loop with calls. `x86_frame.stack` makes those
+// once for the whole function, by how often they are read, and would leave them where they are without the loops:
+// then a hash of a short string, which enters no loop, had each of them to make again.
+fn findOutside(f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<u64>, AllocError> {
+  const a = f.allocator()
+  const order = graph.reversePostorder()
+  var inLoop = try Vec<bool>.zeroed(a, f.blockCount())
+  for (var at: usize = 0; at < order.len; at++) {
+    if (!isLoopHeader(graph, order[at])) { continue }
+    const body = try bodyOf(f, graph, order[at])
+    for (var b: usize = 0; b < body.len(); b++) { inLoop.asMutSlice()[*body.at(b)] = true }
+  }
+  var outside = Vec<u64>.new(a)
+  for (var at: usize = 0; at < order.len; at++) {
+    if (*inLoop.at(order[at])) { continue }
+    const ids = f.block(order[at]).instructions.asSlice()
+    for (var i: usize = 0; i < ids.len; i++) {
+      const inst = f.instructionRef(ids[i])
+      const of = f.operandsOfInst(inst)
+      for (var k: usize = 0; k < of.len; k++) { if (takesRegister(f, inst, k, of[k])) { try outside.push(f.constantOf(of[k]).low) } }
+    }
+  }
+  return .Ok(outside)
+}
+
+fn has(list: &Vec<u64>, bits: u64) -> bool {
+  for (var i: usize = 0; i < list.len(); i++) { if (*list.at(i) == bits) { return true } }
+  return false
+}
+
+/// Makes the long constants that only loops without calls read ahead of them, the ones read most often first, as far as
+/// registers go. Answers whether anything changed, blocks included.
+pub fn hold(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || !hasWide(f)) { return .Ok(false) }
+  const a = f.allocator()
+  const order = graph.reversePostorder()
+  const outside = try findOutside(f, graph)
+  var changed = false
+  for (var at: usize = 0; at < order.len; at++) {
+    const header = order[at]
+    if (!isLoopHeader(graph, header)) { continue }
+    const body = try bodyOf(f, graph, header)
+    var wide = Vec<Wide>.new(a)
+    for (var b: usize = 0; b < body.len(); b++) {
+      const ids = f.block(*body.at(b)).instructions.asSlice()
+      for (var i: usize = 0; i < ids.len; i++) {
+        const inst = f.instructionRef(ids[i])
+        const of = f.operandsOfInst(inst)
+        for (var k: usize = 0; k < of.len; k++) {
+          if (!takesRegister(f, inst, k, of[k])) { continue }
+          const bits = f.constantOf(of[k]).low
+          if (has(&outside, bits)) { continue }
+          var known: usize = 0
+          while (known < wide.len() && wide.at(known).bits != bits) { known++ }
+          if (known == wide.len()) {
+            if (known == MOST) { continue }
+            try wide.push(Wide { .value = of[k], .bits = bits, .count = 0 })
+          }
+          wide.asMutSlice()[known].count++
+        }
+      }
+    }
+    if (wide.isEmpty()) { continue }
+    const taken = try pressureOf(f, body.asSlice())
+    if (taken >= REGISTERS) { continue }
+    var inLoop = try Vec<bool>.zeroed(a, f.blockCount())
+    for (var b: usize = 0; b < body.len(); b++) { inLoop.asMutSlice()[*body.at(b)] = true }
+    const place = f.block(header).startPlace
+    const ahead = try preheaderOf(f, graph, inLoop.asSlice(), header)
+    for (var room = REGISTERS - taken; room > 0; room--) {
+      var best: usize = 0
+      for (var i: usize = 1; i < wide.len(); i++) { if (wide.at(i).count > wide.at(best).count) { best = i } }
+      const one = *wide.at(best)
+      if (one.count == 0) { break }
+      wide.asMutSlice()[best].count = 0
+      const from: [1]u64 = { one.value }
+      const end = f.block(ahead).instructions.len()
+      const made = try f.insertInstruction(ahead, end, Operation.Cast { .operation = Cast.Bitcast }, Kind.integer(64), from[..], place)
+      replaceIn(f, body.asSlice(), one.bits, made)
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
+test "ssa_held_constants makes a long constant once for the loop that calculates with it" {
+  const a = testAlloc()
+  const distant = 0xbf58476d1ce4e5b9u64
+  // 0: both halves of a product in a loop. 1: a short constant. 2: more values than registers. 3: the constant is read
+  // behind the loop as well.
+  for (var variant = 0usize; variant < 4; variant++) {
+    var f = expectOk(SsaFunction.make(a, "mix", 64))
+    const word = Kind.integer(64)
+    f.setResult(word)
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    f.startBlock(0)
+    var around = Vec<u64>.new(a)
+    for (var k = 0u64; k < 14; k++) {
+      const by = expectOk(f.integer(64, k + 3))
+      _ = expectOk(around.push(expectOk(f.binary(Binary.Mul, n, by))))
+    }
+    const start: [1]u64 = { n }
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    const factor = expectOk(f.integer(64, variant == 1 ? 12345 : distant))
+    const low = expectOk(f.binary(Binary.Mul, i, factor))
+    const high = expectOk(f.binary(Binary.UMulHi, i, factor))
+    var sum = expectOk(f.binary(Binary.Xor, low, high))
+    if (variant == 2) {
+      for (var k = 0usize; k < around.len(); k++) { sum = expectOk(f.binary(Binary.Add, sum, *around.at(k))) }
+    }
+    const zero = expectOk(f.integer(64, 0))
+    const more = expectOk(f.compare(Predicate.Ne, sum, zero))
+    const again: [1]u64 = { sum }
+    _ = expectOk(f.branchWith(more, 1, again[..], 2, again[..0]))
+    f.startBlock(2)
+    const last = variant == 3 ? expectOk(f.binary(Binary.Xor, sum, factor)) : sum
+    _ = expectOk(f.ret(last))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(hold(&mut f, &graph)) == (variant == 0))
+    expectNone(expectOk(verify.check(a, &f)))
+    const ofLow = f.operandsOf(f.producerOf(low))[1]
+    // The instruction that makes both halves needs the same value for both.
+    expectEqual(f.operandsOf(f.producerOf(high))[1], ofLow)
+    expectTrue(f.isBits(ofLow) == (variant != 0))
+    if (variant == 0) { expectEqual(f.constantOf(f.operandsOf(f.producerOf(ofLow))[0]).low, distant) }
+  }
+}

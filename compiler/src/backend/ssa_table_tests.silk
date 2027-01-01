@@ -1,0 +1,408 @@
+//! Asks about an index what a test asks about the element of a constant table it numbers.
+//!
+//! With `extra = {0, 0, 0, 0, 1, 1, 2, ..}`, `extra[code] != 0` is `code >= 4`. That needs no memory, and no register for
+//! the element where nothing else reads it. LLVM does this in `InstCombinerImpl::foldCmpLoadFromIndexedGlobal`.
+//!
+//! # Details
+//! The test reads the element, so it only runs where the table was read: with an index that names an element, by the
+//! program's own checks in Silk and by the rules of C. What is asked about other indexes does not matter. Only answers
+//! that hold for one range of indexes, or for all others, become a test.
+import backend.ssa_data { DataObject, contentsOf, maxUnsignedValue }
+import backend.ssa_folding { holds }
+import backend.ssa_function { Binary, Cast, ConstantForm, Operation, Predicate, SsaFunction, masked }
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.text as text
+test import backend.ssa_function { Kind }
+test import backend.ssa_verification as verify
+test import backend.ssa_data { DataPointer }
+test import std.collections.bytes { ByteBuf }
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// LLVM's `MaxArraySizeForCombine`.
+const MOST: i64 = 1024
+
+// The read of an element: `step * index + start` bytes into `object`, in `bits` bits.
+// A `unit` of `index` is one element.
+struct Read { object: usize, start: u64, step: i64, unit: i64, index: u64, isSigned: bool, bits: usize }
+
+// The load that a test reads, in `bits` bits that `extension` makes of it, with the sign if that `isSigned`.
+struct Element { load: usize, extension: usize, isSigned: bool, bits: usize }
+
+fn isWhole(f: &SsaFunction, value: u64) -> bool {
+  const kind = f.kindOf(value)
+  return kind.isInteger() && !kind.isVector() && (kind.bits == 8 || kind.bits == 16 || kind.bits == 32 || kind.bits == 64)
+}
+
+fn elementOf(f: &SsaFunction, value: u64) -> Element {
+  var element = Element { .load = NOWHERE, .extension = NOWHERE, .isSigned = false, .bits = @cast<usize>(f.kindOf(value).bits) }
+  if (f.isConstant(value) || !isWhole(f, value)) { return element }
+  element.load = f.producerOf(value)
+  if (element.load == NOWHERE) { return element }
+  if let Operation.Cast { operation } = f.instructionRef(element.load).operation {
+    const from = f.operandsOf(element.load)[0]
+    element.extension = element.load
+    element.load = (operation == Cast.ZExt || operation == Cast.SExt) && isWhole(f, from) ? f.producerOf(from) : NOWHERE
+    element.isSigned = operation == Cast.SExt
+  }
+  return element
+}
+
+fn withSign(value: u64, bits: usize) -> i64 {
+  if (bits >= 64) { return @cast<i64>(value) }
+  const shift = @cast<u64>(64 - bits)
+  return @cast<i64>(value << shift) >> @cast<i64>(shift)
+}
+
+fn objectOf(f: &SsaFunction, symbol: usize, objects: &[DataObject]) -> usize {
+  const name = f.symbolName(symbol)
+  for (var i = 0usize; i < objects.len; i++) {
+    if (text.eq(objects[i].symbol.asBytes(), name)) { return objects[i].readonly && !objects[i].local ? i : NOWHERE }
+  }
+  return NOWHERE
+}
+
+// What the load `id` reads if that is an element of one of `objects` that one value numbers.
+fn readOf(f: &SsaFunction, id: usize, objects: &[DataObject]) -> Option<Read> {
+  var read = Read { .object = NOWHERE, .start = 0, .step = 0, .unit = 1, .index = 0, .isSigned = false, .bits = @cast<usize>(f.instructionRef(id).kind.bits) }
+  if let Operation.Load { offset, isVolatile, .. } = f.instructionRef(id).operation {
+    if (isVolatile) { return .None }
+    read.start = offset
+  } else { return .None }
+  var address = f.operandsOf(id)[0]
+  for (var hops = 0usize; hops < 6 && !f.isConstant(address); hops++) {
+    const from = f.producerOf(address)
+    if (from == NOWHERE) { return .None }
+    match f.instructionRef(from).operation {
+      Operation.Offset { offset } => { read.start += offset },
+      Operation.Index { .. } => {
+        const index = f.operandsOf(from)[1]
+        if (f.isBits(index)) {
+          read.start += f.constantOf(index).low
+        } else if (read.step != 0) {
+          return .None
+        } else {
+          read.step = 1
+          read.index = index
+        }
+      },
+      _ => { return .None },
+    }
+    address = f.operandsOf(from)[0]
+  }
+  if (read.step == 0 || !f.isConstant(address)) { return .None }
+  const base = f.constantOf(address)
+  if (base.form != ConstantForm.Symbol) { return .None }
+  read.start += base.low
+  read.object = objectOf(f, base.symbol, objects)
+  if (read.object == NOWHERE) { return .None }
+  return .Some(read)
+}
+
+// Takes the size of an element out of the index, where that leaves a number of fewer bits that can't wrap.
+fn narrow(f: &SsaFunction, read: &mut Read) {
+  var index = read.index
+  var step: i64 = 1
+  const scaled = f.producerOf(index)
+  if (scaled == NOWHERE) { return }
+  if let Operation.Binary { operation } = f.instructionRef(scaled).operation {
+    const by = f.operandsOf(scaled)[1]
+    const amount = f.isBits(by) ? f.constantOf(by).low : 0u64
+    if (operation == Binary.Shl && amount > 0 && amount < 12) { step = 1i64 << @cast<i64>(amount) }
+    else if (operation == Binary.Mul && amount > 0 && amount < 4096) { step = @cast<i64>(amount) }
+    else { return }
+    index = f.operandsOf(scaled)[0]
+  }
+  // Below this, a product with the step can't wrap. Else the product is what the index is asked about.
+  read.step = step
+  if (maxUnsignedValue(f, index, 4) < 1u64 << 48) { read.index = index } else { read.unit = step }
+  const extended = f.producerOf(index)
+  if (extended == NOWHERE) { return }
+  if let Operation.Cast { operation } = f.instructionRef(extended).operation {
+    const from = f.operandsOf(extended)[0]
+    const kind = f.kindOf(from)
+    if ((operation != Cast.ZExt && operation != Cast.SExt) || f.kindOf(index).bits != @cast<u16>(f.addressBits) || kind.bits < 8 || kind.bits > 32) { return }
+    read.index = from
+    read.unit = 1
+    read.isSigned = operation == Cast.SExt
+  }
+}
+
+// The element at `at`, or none where the object holds an address there.
+fn elementAt(object: &DataObject, at: usize, bytes: usize) -> Option<u64> {
+  const pointers = object.pointers.asSlice()
+  for (var i = 0usize; i < pointers.len; i++) {
+    if (pointers[i].offset < at + bytes && pointers[i].offset + pointers[i].size > at) { return .None }
+  }
+  const image = contentsOf(object)
+  var value: u64 = 0
+  for (var i = bytes; i > 0; i--) { value = value << 8 | @cast<u64>(image[at + i - 1]) }
+  return .Some(value)
+}
+
+// The indexes from `first` to `last` are those with the answer `answer`, of all from `low` to `high`.
+struct Answers { low: i64, high: i64, first: i64, last: i64, answer: bool }
+
+fn floorOf(value: i64, by: i64) -> i64 {
+  const down = value / by
+  return value % by < 0 ? down - 1 : down
+}
+
+// Which indexes the test `predicate` with `other` holds for.
+fn answersOf(f: &SsaFunction, read: &Read, object: &DataObject, tested: &Element, predicate: Predicate, other: u64) -> Option<Answers> {
+  const bytes = read.bits / 8
+  const size = @cast<i64>(object.image.len()) - @cast<i64>(bytes)
+  const start = withSign(read.start, f.addressBits)
+  if (size < 0 || start > 1i64 << 40 || start < -(1i64 << 40)) { return .None }
+  const bits = @cast<i64>(f.kindOf(read.index).bits)
+  var low = -floorOf(start, read.step)
+  var high = floorOf(size - start, read.step)
+  if (bits < 64) {
+    const least = read.isSigned ? -(1i64 << (bits - 1)) : 0i64
+    const most = read.isSigned ? (1i64 << (bits - 1)) - 1 : (1i64 << bits) - 1
+    if (low < least) { low = least }
+    if (high > most) { high = most }
+  }
+  if (low >= high || high - low >= MOST) { return .None }
+  // Where a range starts and ends for each of the two answers, and how many have it.
+  var first: [2]i64 = { low - 1, low - 1 }
+  var last: [2]i64 = { low - 2, low - 2 }
+  var count: [2]i64 = { 0, 0 }
+  for (var i = low; i <= high; i++) {
+    if let .Some(found) = elementAt(object, @cast<usize>(start + i * read.step), bytes) {
+      const element = tested.isSigned ? masked(@cast<u64>(withSign(found, read.bits)), tested.bits) : found
+      const way = holds(predicate, element, other, tested.bits) ? 1usize : 0usize
+      if (count[way] == 0) { first[way] = i }
+      last[way] = i
+      count[way] += 1
+    } else { return .None }
+  }
+  for (var way = 2usize; way > 0; way--) {
+    const at = way - 1
+    if (count[at] == last[at] - first[at] + 1) {
+      return .Some(Answers { .low = low, .high = high, .first = first[at], .last = last[at], .answer = at == 1 })
+    }
+  }
+  return .None
+}
+
+fn opposite(predicate: Predicate) -> Predicate {
+  return match predicate {
+    Predicate.Eq => Predicate.Ne,
+    Predicate.Ult => Predicate.Uge,
+    _ => Predicate.Ult,
+  }
+}
+
+// Has the comparison at `position` of block `b` ask about the index. Answers how many instructions that adds.
+fn rewrite(f: &mut SsaFunction, b: usize, position: usize, read: &Read, answers: &Answers) -> Result<usize, AllocError> {
+  const id = f.block(b).instructions.asSlice()[position]
+  const kind = f.kindOf(read.index)
+  const isAll = answers.first == answers.low && answers.last == answers.high
+  const isDecided = answers.first > answers.last || isAll
+  var predicate = Predicate.Ult
+  var left = read.index
+  var right: i64 = 0
+  var added = 0usize
+  if (isDecided) {
+    // The same for all of them: a test that always has that answer.
+    predicate = Predicate.Ult
+    left = try f.constant(kind, 0)
+    right = isAll ? 1 : 0
+  } else if (answers.first == answers.last) {
+    predicate = Predicate.Eq
+    right = answers.first
+  } else if (answers.low >= 0 && answers.first == answers.low) {
+    right = answers.last + 1
+  } else if (answers.low >= 0 && answers.last == answers.high) {
+    predicate = Predicate.Uge
+    right = answers.first
+  } else {
+    const start = try f.constant(kind, @cast<u64>(answers.first * read.unit))
+    const operands: [2]u64 = { read.index, start }
+    const place = f.instructionRef(id).place
+    left = try f.insertInstruction(b, position, Operation.Binary { .operation = Binary.Sub }, kind, operands[..], place)
+    right = answers.last - answers.first + 1
+    added = 1
+  }
+  if (!answers.answer) { predicate = opposite(predicate) }
+  const limit = try f.constant(kind, @cast<u64>(isDecided ? right : right * read.unit))
+  const operands: [2]u64 = { left, limit }
+  _ = try f.replaceWith(id, Operation.Compare { .predicate = predicate }, operands[..])
+  return .Ok(added)
+}
+
+// The one block after `b` that all uses of `value` are in or behind, `b` if there is none, or `usize.MAX` if nothing uses it.
+fn neededIn(f: &SsaFunction, graph: &SsaGraph, value: u64, b: usize) -> usize {
+  var found = NOWHERE
+  for (var at = 0usize; at < f.blockCount(); at++) {
+    const block = f.block(at)
+    var isUsed = block.value == value || block.secondValue == value || block.thirdValue == value || block.fourthValue == value
+    const ids = block.instructions.asSlice()
+    for (var i = 0usize; i < ids.len && !isUsed; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      const operands = f.operandsOf(ids[i])
+      for (var j = 0usize; j < operands.len; j++) { if (operands[j] == value) { isUsed = true } }
+    }
+    for (var e = 0usize; e < block.edges.len() && !isUsed; e++) {
+      const passed = block.edges.at(e).arguments.asSlice()
+      for (var j = 0usize; j < passed.len; j++) { if (passed[j] == value) { isUsed = true } }
+    }
+    if (!isUsed) { continue }
+    if (!graph.reaches(at)) { return b }
+    var way = b
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) {
+      const next = edges[e].block
+      if (graph.predecessorsOf(next).len == 1 && graph.dominates(next, at)) { way = next }
+    }
+    if (way == b || (found != NOWHERE && found != way)) { return b }
+    found = way
+  }
+  return found
+}
+
+// Takes the read `load`, or its extension, out of the way to the branch that it was for. The element is there, and never
+// changes.
+fn settle(f: &mut SsaFunction, graph: &SsaGraph, load: usize) -> Result<bool, AllocError> {
+  const home = f.instructionRef(load).block
+  if (!graph.reaches(home)) { return .Ok(false) }
+  const target = neededIn(f, graph, f.instructionRef(load).result, home)
+  if (target == home) { return .Ok(false) }
+  if (target == NOWHERE) {
+    f.remove(load)
+    return .Ok(true)
+  }
+  return f.moveInstruction(load, target, 0)
+}
+
+/// Turns tests of elements of the constant `objects` into tests of their indexes. A read stays for what else needs it.
+pub fn ask(f: &mut SsaFunction, graph: &SsaGraph, objects: &[DataObject]) -> Result<bool, AllocError> {
+  if (objects.len == 0) { return .Ok(false) }
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    var i = 0usize
+    while (i < f.block(b).instructions.len()) {
+      const id = f.block(b).instructions.asSlice()[i]
+      i++
+      const inst = f.instructionRef(id)
+      if (inst.removed || inst.operandCount != 2) { continue }
+      if let Operation.Compare { predicate } = inst.operation {
+        const other = f.operandsOf(id)[1]
+        if (!f.isBits(other)) { continue }
+        const element = elementOf(f, f.operandsOf(id)[0])
+        const load = element.load
+        if (load == NOWHERE) { continue }
+        if let .Some(found) = readOf(f, load, objects) {
+          var read = found
+          narrow(f, &mut read)
+          const limit = f.constantOf(other).low
+          if let .Some(answers) = answersOf(f, &read, &objects[read.object], &element, predicate, limit) {
+            // The load leaves this place, or stays, and a subtraction comes before the test.
+            _ = try rewrite(f, b, i - 1, &read, &answers)
+            i = 0
+            if (element.extension != NOWHERE) { _ = try settle(f, graph, element.extension) }
+            _ = try settle(f, graph, load)
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_table_tests asks about the index" {
+  // `table[n + more] <predicate> limit` with `n` a byte, and what is asked about `n` instead.
+  const word = Kind.integer(32)
+  const values: [6]i32 = { 0, 0, 3, -1, -1, 9 }
+  const predicates: [7]Predicate = { Predicate.Eq, Predicate.Ne, Predicate.Slt, Predicate.Sgt, Predicate.Eq, Predicate.Slt, Predicate.Ugt }
+  const limits: [7]u64 = { 0, 0, 0, 9, 9, 4, 2 }
+  const mores: [7]u64 = { 0, 0, 0, 0, 0, 2, 0 }
+  const asked: [7]Predicate = { Predicate.Ult, Predicate.Uge, Predicate.Ult, Predicate.Ult, Predicate.Eq, Predicate.Ult, Predicate.Uge }
+  const bounds: [7]u64 = { 2, 2, 2, 0, 5, 3, 2 }
+  for (var round = 0usize; round < 7; round++) {
+    const a = testAlloc()
+    var image = ByteBuf.new(a)
+    for (var i = 0usize; i < 24; i++) { _ = expectOk(image.push(@cast<u8>(@cast<u64>(values[i / 4]) >> @cast<u64>(8 * (i % 4)) & 255))) }
+    const object = DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "table")), .alignment = 4, .image = image, .pointers = Vec<DataPointer>.new(a), .framed = false,
+      .local = false, .readonly = true, .exported = false,
+    }
+    const objects: [1]DataObject = { object }
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(Kind.flag())
+    const n = expectOk(f.argument(Kind.integer(8)))
+    const entry = expectOk(f.newBlock())
+    f.startBlock(entry)
+    const table = expectOk(f.definedSymbolAddress("table", 0, false))
+    const two = expectOk(f.integer(64, 2))
+    const wide = expectOk(f.cast(Cast.ZExt, n, Kind.integer(64)))
+    const by = expectOk(f.binary(Binary.Shl, wide, two))
+    const place = expectOk(f.indexed(table, by))
+    const element = expectOk(f.load(word, place, 4 * mores[round], 4))
+    const limit = expectOk(f.constant(word, limits[round]))
+    const test = expectOk(f.compare(predicates[round], element, limit))
+    _ = expectOk(f.ret(test))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(ask(&mut f, &graph, objects[..])))
+    expectNone(expectOk(verify.check(a, &f)))
+    const now = f.producerOf(f.block(0).value)
+    if let Operation.Compare { predicate } = f.instructionRef(now).operation { expectTrue(predicate == asked[round]) } else { expectTrue(false) }
+    expectEqual(f.constantOf(f.operandsOf(now)[1]).low, bounds[round])
+    // Three to four with -1: a range that starts inside.
+    expectTrue((f.operandsOf(now)[0] == n) == (round != 2 && round != 3))
+    // Nothing reads the table any more.
+    for (var i = 0usize; i < f.block(0).instructions.len(); i++) {
+      if let Operation.Load { .. } = f.instructionRef(f.block(0).instructions.asSlice()[i]).operation { expectTrue(false) }
+    }
+  }
+}
+
+test "backend.ssa_table_tests keeps what it can't ask about" {
+  // 0: 64 bits that may wrap are asked about after they are scaled. 1: answers all over the table. 2: a volatile read.
+  // 3: an object that can change. 4: a product that reads between the elements.
+  const word = Kind.integer(32)
+  const values: [6]i32 = { 1, 0, 1, 0, 1, 0 }
+  const others: [6]i32 = { 0, 0, 1, 1, 1, 1 }
+  for (var round = 0usize; round < 5; round++) {
+    const a = testAlloc()
+    var image = ByteBuf.new(a)
+    for (var i = 0usize; i < 24; i++) { _ = expectOk(image.push(@cast<u8>(@cast<u64>((round == 1 ? values[i / 4] : others[i / 4])) >> @cast<u64>(8 * (i % 4)) & 255))) }
+    const object = DataObject {
+      .symbol = expectOk(ByteBuf.fromStr(a, "table")), .alignment = 4, .image = image, .pointers = Vec<DataPointer>.new(a), .framed = false,
+      .local = false, .readonly = round != 3, .exported = false,
+    }
+    const objects: [1]DataObject = { object }
+    var f = expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(Kind.flag())
+    const n = expectOk(f.argument(Kind.integer(64)))
+    const entry = expectOk(f.newBlock())
+    f.startBlock(entry)
+    const table = expectOk(f.definedSymbolAddress("table", 0, false))
+    const amount = expectOk(f.integer(64, round == 4 ? 1 : 2))
+    const by = expectOk(f.binary(Binary.Shl, n, amount))
+    const place = expectOk(f.indexed(table, by))
+    const element = round == 2 ? expectOk(f.loadVolatile(word, place, 0, 4)) : expectOk(f.load(word, place, 0, 4))
+    const zero = expectOk(f.integer(32, 0))
+    const test = expectOk(f.compare(Predicate.Ne, element, zero))
+    _ = expectOk(f.ret(test))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isAsked = expectOk(ask(&mut f, &graph, objects[..]))
+    expectNone(expectOk(verify.check(a, &f)))
+    const operands = f.operandsOf(f.producerOf(f.block(0).value))
+    if (round == 0) {
+      expectTrue(isAsked)
+      expectEqual(operands[0], by)
+      expectEqual(f.constantOf(operands[1]).low, 8u64)
+    } else if (round != 4) {
+      expectTrue(!isAsked)
+      expectEqual(operands[0], element)
+    }
+  }
+}

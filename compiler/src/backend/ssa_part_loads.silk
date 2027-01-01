@@ -1,0 +1,218 @@
+//! Reads only the bytes of a word that the program looks at.
+//!
+//! `x >> 8` of 16 bits from memory is the byte behind the first one, and `x >> 16 & 255` of 32 the third one. Reading that
+//! byte alone extends it at the same time and leaves nothing to shift. LLVM does this in `DAGCombiner::reduceLoadWidth`.
+//!
+//! # When to use
+//! Late, past the passes that join reads of bytes to reads of words.
+import backend.ssa_function { Binary, Cast, Kind, Operation, SsaFunction, none }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.num { popcount64 }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+// Steps between a read and what is made of it.
+const MOST: usize = 5
+
+// The bits of a word that a value has, from `first` up, with zeros or `isSigned` the sign above them.
+struct Part { first: usize, bits: usize, isSigned: bool }
+
+// How many bits a mask of the lowest ones keeps, or 0 for another one.
+fn lowest(mask: u64) -> usize {
+  if (mask == 0 || (mask & (mask + 1)) != 0) { return 0 }
+  return @cast<usize>(popcount64(mask))
+}
+
+// What the instruction `id` leaves of `part`, or none if it does something else.
+fn partOf(f: &SsaFunction, id: usize, part: &Part) -> Option<Part> {
+  const inst = f.instructionRef(id)
+  var next: Part = { .first = part.first, .bits = part.bits, .isSigned = false }
+  if (!inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits > 64) { return .None }
+  const bits = @cast<usize>(inst.kind.bits)
+  match inst.operation {
+    Operation.Cast { operation } => {
+      if (operation == Cast.Trunc) { if (bits < next.bits) { next.bits = bits } } else if (operation != Cast.ZExt) { return .None }
+    },
+    Operation.Binary { operation } => {
+      const other = f.operandsOf(id)[1]
+      if (!f.isBits(other)) { return .None }
+      const number = f.constantOf(other).low
+      if (operation == Binary.And) {
+        const kept = lowest(number)
+        if (kept == 0) { return .None }
+        if (kept < next.bits) { next.bits = kept }
+      } else if (operation == Binary.LShr || operation == Binary.AShr) {
+        if (number == 0 || number >= @cast<u64>(next.bits)) { return .None }
+        // Of what the shift sees as the sign, a part with zeros above has none.
+        next.isSigned = operation == Binary.AShr && next.bits == bits
+        next.first += @cast<usize>(number)
+        next.bits -= @cast<usize>(number)
+      } else { return .None }
+    },
+    _ => { return .None },
+  }
+  return .Some(next)
+}
+
+// Notes the one instruction that uses each value, and how many uses there are.
+fn readersOf(f: &SsaFunction, uses: &[usize]) -> Result<Vec<usize>, AllocError> {
+  var readers = Vec<usize>.new(f.allocator())
+  _ = try readers.pushRepeated(NOWHERE, uses.len)
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      if (f.instructionRef(ids[i]).removed) { continue }
+      const operands = f.operandsOf(ids[i])
+      for (var j = 0usize; j < operands.len; j++) { if (operands[j] != none()) { readers.asMutSlice()[@cast<usize>(operands[j])] = ids[i] } }
+    }
+  }
+  return .Ok(readers)
+}
+
+fn isWord(f: &SsaFunction, id: usize) -> bool {
+  const inst = f.instructionRef(id)
+  if let Operation.Load { isVolatile, .. } = inst.operation {
+    return !inst.removed && !isVolatile && inst.kind.isInteger() && !inst.kind.isVector() && (inst.kind.bits == 16 || inst.kind.bits == 32 || inst.kind.bits == 64)
+  }
+  return false
+}
+
+// Whether any shift, mask or cut of the function has a word from memory.
+fn mayHave(f: &SsaFunction) -> bool {
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const ids = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < ids.len; i++) {
+      const isPart = match f.instructionRef(ids[i]).operation {
+        Operation.Cast { operation } => operation == Cast.Trunc || operation == Cast.ZExt,
+        Operation.Binary { operation } => operation == Binary.LShr || operation == Binary.AShr || operation == Binary.And,
+        _ => false,
+      }
+      if (!isPart) { continue }
+      const from = f.producerOf(f.operandsOf(ids[i])[0])
+      if (from != NOWHERE && isWord(f, from)) { return true }
+    }
+  }
+  return false
+}
+
+/// Has each read of a word whose one use takes some of its bytes read those. Answers whether there were any.
+pub fn read(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (!mayHave(f)) { return .Ok(false) }
+  const counted = try f.liveUseCounts()
+  const uses = counted.asSlice()
+  const readers = try readersOf(f, uses)
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = f.block(b).instructions.asSlice()[i]
+      if (!isWord(f, id) || f.instructionRef(id).result >= @cast<u64>(uses.len)) { continue }
+      const width = @cast<usize>(f.instructionRef(id).kind.bits)
+      var part = Part { .first = 0, .bits = width, .isSigned = false }
+      var best = part
+      var steps: [MOST]usize = { 0, 0, 0, 0, 0 }
+      var last = 0usize
+      var saves = false
+      var isCut = false
+      var from = f.instructionRef(id).result
+      for (var n = 0usize; n < MOST && uses[@cast<usize>(from)] == 1; n++) {
+        const user = readers.asSlice()[@cast<usize>(from)]
+        // The shift by a value from memory is not one of it.
+        if (user == NOWHERE || f.operandsOf(user).len == 0 || f.operandsOf(user)[0] != from) { break }
+        if let .Some(next) = partOf(f, user, &part) {
+          // Moved and masked parts save an instruction, and so does one that is cut and then extended.
+          var isMore = false
+          if let Operation.Binary { .. } = f.instructionRef(user).operation { isMore = true }
+          if let Operation.Cast { operation } = f.instructionRef(user).operation {
+            if (operation == Cast.Trunc) { isCut = true } else if (isCut) { isMore = true }
+          }
+          if (isMore) { saves = true }
+          steps[n] = user
+          part = next
+          from = f.instructionRef(user).result
+          const isWhole = part.first % 8 == 0 && (part.bits == 8 || part.bits == 16 || part.bits == 32)
+          if (isWhole && saves && part.bits < width) {
+            best = part
+            last = n + 1
+          }
+          // Above a sign, the rest would have to be worked out.
+          if (part.isSigned) { break }
+        } else { break }
+      }
+      if (last == 0) { continue }
+      if let Operation.Load { offset, alignment, .. } = f.instructionRef(id).operation {
+        const kind = Kind.integer(best.bits)
+        const at = best.first / 8
+        const address: [1]u64 = { f.operandsOf(id)[0] }
+        const place = f.instructionRef(id).place
+        const near = best.bits / 8 < alignment ? best.bits / 8 : alignment
+        const operation = Operation.Load { .offset = offset + @cast<u64>(at), .alignment = at % near == 0 ? near : 1, .isVolatile = false }
+        const made = try f.insertInstruction(b, i + 1, operation, kind, address[..], place)
+        const end = steps[last - 1]
+        if (f.instructionRef(end).kind.equals(kind)) {
+          const old = f.instructionRef(end).result
+          _ = try f.replaceAllUses(old, made)
+          f.remove(end)
+        } else {
+          const operands: [1]u64 = { made }
+          _ = try f.replaceWith(end, Operation.Cast { .operation = best.isSigned ? Cast.SExt : Cast.ZExt }, operands[..])
+        }
+        for (var n = 0usize; n + 1 < last; n++) { f.remove(steps[n]) }
+        f.remove(id)
+        changed = true
+      }
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_part_loads reads the bytes that are looked at" {
+  // 0: `x >> 8` of 16 bits, extended first. 1: `x >> 16 & 255`. 2: `x >> 24` with its sign. 3: `(u8)(x >> 40)`.
+  // 4: `x & 65535`. 5: `x >> 8 & 63`, which keeps the mask. 6: `x >> 4`. 7: `x >> 8` and `x`.
+  const word = Kind.integer(32)
+  const sizes: [8]usize = { 16, 32, 32, 64, 32, 16, 32, 32 }
+  const shifts: [8]u64 = { 8, 16, 24, 40, 0, 8, 4, 8 }
+  const masks: [8]u64 = { 0, 255, 0, 0, 65535, 63, 0, 0 }
+  const offsets: [8]u64 = { 5, 6, 7, 9, 4, 5, 4, 4 }
+  const widths: [8]usize = { 8, 8, 8, 8, 16, 8, 32, 32 }
+  for (var round = 0usize; round < 8; round++) {
+    const a = testAlloc()
+    var f = expectOk(SsaFunction.make(a, "part", 64))
+    f.setResult(word)
+    const p = expectOk(f.argument(f.addressKind()))
+    const entry = expectOk(f.newBlock())
+    f.startBlock(entry)
+    const loaded = expectOk(f.load(Kind.integer(sizes[round]), p, 4, 2))
+    const wide = sizes[round] == 16 ? expectOk(f.cast(Cast.ZExt, loaded, word)) : loaded
+    const kind = f.kindOf(wide)
+    var value = wide
+    if (shifts[round] != 0) {
+      const by = expectOk(f.constant(kind, shifts[round]))
+      value = expectOk(f.binary(round == 2 ? Binary.AShr : Binary.LShr, wide, by))
+    }
+    if (masks[round] != 0) {
+      const mask = expectOk(f.constant(kind, masks[round]))
+      value = expectOk(f.binary(Binary.And, value, mask))
+    }
+    if (round == 3) {
+      const low = expectOk(f.cast(Cast.Trunc, value, Kind.integer(8)))
+      value = expectOk(f.cast(Cast.ZExt, low, word))
+    }
+    if (round == 7) { value = expectOk(f.binary(Binary.Add, value, loaded)) }
+    _ = expectOk(f.ret(value))
+    _ = expectOk(f.finish())
+    expectTrue(expectOk(read(&mut f)) == (round < 6))
+    expectNone(expectOk(verify.check(a, &f)))
+    const first = f.instructionRef(f.block(0).instructions.asSlice()[0])
+    expectEqual(@cast<usize>(first.kind.bits), widths[round])
+    if let Operation.Load { offset, .. } = first.operation { expectEqual(offset, offsets[round]) }
+    if (round > 5) { continue }
+    // The read, what extends it, and the mask that stays.
+    expectEqual(f.block(0).instructions.len(), round == 5 ? 3usize : 2usize)
+    if let Operation.Cast { operation } = f.instructionRef(f.block(0).instructions.asSlice()[1]).operation {
+      expectTrue(operation == (round == 2 ? Cast.SExt : Cast.ZExt))
+    } else { expectTrue(false) }
+  }
+}
