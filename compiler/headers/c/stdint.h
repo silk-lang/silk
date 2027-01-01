@@ -2,6 +2,13 @@
 #ifndef _SILK_STDINT_H
 #define _SILK_STDINT_H
 
+/* Headers of the C library rely on what its own <stdint.h> includes. */
+#if defined(__linux__) && __STDC_HOSTED__ && defined(__has_include)
+#if __has_include(<features.h>)
+#include <features.h>
+#endif
+#endif
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
 #define __STDC_VERSION_STDINT_H__ 202311L
 #endif

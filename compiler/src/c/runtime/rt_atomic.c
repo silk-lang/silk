@@ -272,3 +272,23 @@ SILK_ATOM_DEF(bool, __atomic_compare_exchange,
   silk_atomic_unlock(ptr);
   return eq;
 }
+
+#if defined(__x86_64__) || defined(__aarch64__)
+/* GCC calls it after it changed an atomic floating-point number, with the bits of the machine's status register. */
+SILK_ATOM_DECL(void, __atomic_feraiseexcept, (int excepts));
+SILK_ATOM_DEF(void, __atomic_feraiseexcept, (int excepts)) {
+#if defined(__x86_64__)
+  enum { INVALID = 1, BY_ZERO = 4, TOO_LARGE = 8, TOO_SMALL = 16, INEXACT = 32 };
+#else
+  enum { INVALID = 1, BY_ZERO = 2, TOO_LARGE = 4, TOO_SMALL = 8, INEXACT = 16 };
+#endif
+  volatile float zero = 0.0f, one = 1.0f, three = 3.0f, most = __FLT_MAX__, least = __FLT_MIN__;
+  volatile float out;
+  if ((excepts & INVALID) != 0) { out = zero / zero; }
+  if ((excepts & BY_ZERO) != 0) { out = one / zero; }
+  if ((excepts & TOO_LARGE) != 0) { out = most * most; }
+  if ((excepts & TOO_SMALL) != 0) { out = least * least; }
+  if ((excepts & INEXACT) != 0) { out = one / three; }
+  (void)out;
+}
+#endif
