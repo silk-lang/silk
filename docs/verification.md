@@ -229,7 +229,7 @@ When comparing pointers, Silk can distinguish the starts of two live, nonempty o
 
 For a lookup with many possible offsets in a constant table, Silk can use the smallest and largest unsigned values of the possible reads. This can prove a range such as `result < 257` even when the exact value for each index is unknown. Silk skips this step for tables containing pointers and for scans that would exceed a total of 1 MiB per proof. A partial scan supplies no bounds.
 
-For a proof, a plain `enum`, one without payloads, may hold any value of its integer type, although only `unsafe` code can make one that has no name. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag. Nothing is known of the tag if two variants have the same number. A contract about its number can fail with a value that has no name. So can one of a function that ends in a `switch` with a case for every name and no `default`: the program traps there for any other value. A `match` takes its last arm then.
+For a proof, a plain `enum`, one without payloads, may hold any value of its integer type, although only `unsafe` code can make one that has no name. One with payloads always holds one of its variants, unless `unsafe` code of the program wrote its tag, and that is none with a payload of the type `never`. Nothing is known of the tag if two variants have the same number. A contract about its number can fail with a value that has no name. So can one of a function that ends in a `switch` with a case for every name and no `default`: the program traps there for any other value. A `match` takes its last arm then.
 
 ## Calls
 
