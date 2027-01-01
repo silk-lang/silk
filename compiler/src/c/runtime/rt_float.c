@@ -49,10 +49,22 @@ typedef struct {
 } silk_xf80;
 #endif
 
+#if defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 64
+/* A record of two comes back in memory, and this in two registers of the x87 unit. */
+typedef _Complex long double silk_cxdouble;
+#else
 typedef struct {
   silk_xf80 re;
   silk_xf80 im;
 } silk_cxdouble;
+#endif
+
+/* What a comparison of binary128 gives. On x86-64 callers from other compilers test all 64 bits of it. */
+#if defined(__wasm__)
+typedef int silk_cmp;
+#else
+typedef long silk_cmp;
+#endif
 
 typedef struct {
   silk_f128 re;
@@ -672,37 +684,37 @@ static int f128_cmp_ordered(u128_p a, u128_p b) {
   return sa ? -c : c;
 }
 
-int SILK_RT_PREFIX(__unordtf2)(silk_f128 a, silk_f128 b) {
+silk_cmp SILK_RT_PREFIX(__unordtf2)(silk_f128 a, silk_f128 b) {
   return (f128_is_nan_b(f128_to_bits(a)) || f128_is_nan_b(f128_to_bits(b))) ? 1 : 0;
 }
 
-int SILK_RT_PREFIX(__eqtf2)(silk_f128 a, silk_f128 b) {
+silk_cmp SILK_RT_PREFIX(__eqtf2)(silk_f128 a, silk_f128 b) {
   u128_p ba = f128_to_bits(a), bb = f128_to_bits(b);
   if (f128_is_nan_b(ba) || f128_is_nan_b(bb)) { return 1; }
   return f128_cmp_ordered(ba, bb);
 }
 
-int SILK_RT_PREFIX(__netf2)(silk_f128 a, silk_f128 b) {
+silk_cmp SILK_RT_PREFIX(__netf2)(silk_f128 a, silk_f128 b) {
   return SILK_RT_PREFIX(__eqtf2)(a, b);
 }
 
-int SILK_RT_PREFIX(__lttf2)(silk_f128 a, silk_f128 b) {
+silk_cmp SILK_RT_PREFIX(__lttf2)(silk_f128 a, silk_f128 b) {
   u128_p ba = f128_to_bits(a), bb = f128_to_bits(b);
   if (f128_is_nan_b(ba) || f128_is_nan_b(bb)) { return 1; }
   return f128_cmp_ordered(ba, bb);
 }
 
-int SILK_RT_PREFIX(__letf2)(silk_f128 a, silk_f128 b) {
+silk_cmp SILK_RT_PREFIX(__letf2)(silk_f128 a, silk_f128 b) {
   return SILK_RT_PREFIX(__lttf2)(a, b);
 }
 
-int SILK_RT_PREFIX(__gttf2)(silk_f128 a, silk_f128 b) {
+silk_cmp SILK_RT_PREFIX(__gttf2)(silk_f128 a, silk_f128 b) {
   u128_p ba = f128_to_bits(a), bb = f128_to_bits(b);
   if (f128_is_nan_b(ba) || f128_is_nan_b(bb)) { return -1; }
   return f128_cmp_ordered(ba, bb);
 }
 
-int SILK_RT_PREFIX(__getf2)(silk_f128 a, silk_f128 b) {
+silk_cmp SILK_RT_PREFIX(__getf2)(silk_f128 a, silk_f128 b) {
   return SILK_RT_PREFIX(__gttf2)(a, b);
 }
 
@@ -1689,7 +1701,9 @@ silk_cxdouble SILK_RT_PREFIX(__mulxc3)(silk_xf80 a, silk_xf80 b, silk_xf80 c, si
       y = SILK_RT_PREFIX(__mulxf3)(inf, SILK_RT_PREFIX(__addxf3)(SILK_RT_PREFIX(__mulxf3)(a, d), SILK_RT_PREFIX(__mulxf3)(b, c)));
     }
   }
-  silk_cxdouble z = { x, y };
+  silk_xf80 parts[2] = { x, y };
+  silk_cxdouble z;
+  silk_rt_memcpy(&z, parts, sizeof(z));
   return z;
 }
 
@@ -1744,7 +1758,9 @@ silk_cxdouble SILK_RT_PREFIX(__divxc3)(silk_xf80 a, silk_xf80 b, silk_xf80 c, si
       y = SILK_RT_PREFIX(__mulxf3)(zero, SILK_RT_PREFIX(__subxf3)(SILK_RT_PREFIX(__mulxf3)(b, c), SILK_RT_PREFIX(__mulxf3)(a, d)));
     }
   }
-  silk_cxdouble z = { x, y };
+  silk_xf80 parts[2] = { x, y };
+  silk_cxdouble z;
+  silk_rt_memcpy(&z, parts, sizeof(z));
   return z;
 }
 
@@ -1995,6 +2011,76 @@ void SILK_RT_PREFIX(__silkrt_fp_xftounti)(void *out, const void *in) {
   silk_f128 x;
   SILK_RT_PREFIX(__silkrt_fp_xftotf)(&x, in);
   SILK_RT_PREFIX(__silkrt_fp_tftounti)(out, &x);
+}
+
+/* Only objects of other compilers call these. */
+#if defined(__x86_64__) && defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 64
+silk_i128 SILK_RT_PREFIX(__fixxfti)(long double a) {
+  silk_i128 z;
+  SILK_RT_PREFIX(__silkrt_fp_xftoti)(&z, &a);
+  return z;
+}
+
+silk_u128 SILK_RT_PREFIX(__fixunsxfti)(long double a) {
+  silk_u128 z;
+  SILK_RT_PREFIX(__silkrt_fp_xftounti)(&z, &a);
+  return z;
+}
+
+long double SILK_RT_PREFIX(__floattixf)(silk_i128 a) {
+  long double z;
+  SILK_RT_PREFIX(__silkrt_fp_titoxf)(&z, &a);
+  return z;
+}
+
+long double SILK_RT_PREFIX(__floatuntixf)(silk_u128 a) {
+  long double z;
+  SILK_RT_PREFIX(__silkrt_fp_untitoxf)(&z, &a);
+  return z;
+}
+
+silk_f128 SILK_RT_PREFIX(__extendxftf2)(long double a) {
+  silk_f128 z;
+  SILK_RT_PREFIX(__silkrt_fp_xftotf)(&z, &a);
+  return z;
+}
+
+long double SILK_RT_PREFIX(__trunctfxf2)(silk_f128 a) {
+  long double z;
+  SILK_RT_PREFIX(__silkrt_fp_tftoxf)(&z, &a);
+  return z;
+}
+
+long double SILK_RT_PREFIX(__powixf2)(long double a, int n) {
+  unsigned left = n < 0 ? 0u - (unsigned)n : (unsigned)n;
+  long double z = 1;
+  for (; left != 0u; left >>= 1, a *= a) {
+    if (left & 1u) { z *= a; }
+  }
+  return n < 0 ? 1 / z : z;
+}
+#endif
+
+double SILK_RT_PREFIX(__powidf2)(double a, int n) {
+  unsigned left = n < 0 ? 0u - (unsigned)n : (unsigned)n;
+  double z = 1;
+  for (; left != 0u; left >>= 1, a *= a) {
+    if (left & 1u) { z *= a; }
+  }
+  return n < 0 ? 1 / z : z;
+}
+
+float SILK_RT_PREFIX(__powisf2)(float a, int n) {
+  unsigned left = n < 0 ? 0u - (unsigned)n : (unsigned)n;
+  float z = 1;
+  for (; left != 0u; left >>= 1, a *= a) {
+    if (left & 1u) { z *= a; }
+  }
+  return n < 0 ? 1 / z : z;
+}
+
+double SILK_RT_PREFIX(__extendhfdf2)(silk_f16 a) {
+  return SILK_RT_PREFIX(__extendhfsf2)(a);
 }
 
 /* The integer of `bits` bits at `in`, in words of 32 bits from the lowest up. With `odd`, a result
