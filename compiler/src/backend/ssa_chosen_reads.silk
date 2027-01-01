@@ -1,0 +1,248 @@
+//! Carries along what an array has at the best place so far.
+//!
+//!     for (i = 1; i < n; i++) if (a[i] > a[best]) best = i;
+//!
+//! reads `a[best]` again in each turn, and can only do so once the turn before has settled which place that is. What is there
+//! has been read already: it is `a[i]` of the turn that chose `i`. With that number beside `best`, a turn waits for a
+//! comparison and a choice, not for memory, and the loop looks like one that keeps the largest number itself. The same goes for
+//! what is calculated from `a[best]` before it is compared. LLVM leaves such loops as they are.
+//!
+//! Numbers of 64 bits stay: vectors do not compare them without SSE4.2, and a branch on what is the largest so far is rarely
+//! guessed wrong where a turn waits for memory (`ssa_late_choices`).
+//!
+//! # When to use
+//! Run [`carry`] once the branches of a turn are choices, and before vectors are made of loops.
+import backend.ssa_function { BlockExit, Definition, Kind, Operation, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_value_numbering { sameOperation }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary, Cast, Predicate }
+test import backend.ssa_dead_code as dead
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NOWHERE: usize = ~0usize
+const MOST_DEPTH: usize = 6
+
+// The instruction of `block` that makes `value`, or `NOWHERE`.
+fn madeIn(f: &SsaFunction, block: usize, value: u64) -> usize {
+  const id = f.producerOf(value)
+  return id != NOWHERE && f.instructionRef(id).block == block ? id : NOWHERE
+}
+
+// How `value` comes from `place`, a parameter of `block`.
+struct Origin { isKnown: bool, hasPlace: bool, hasRead: bool }
+
+fn originOf(f: &SsaFunction, block: usize, value: u64, place: u64, depth: usize) -> Origin {
+  const isPlace = value == place
+  if (isPlace || f.isConstant(value)) { return Origin { .isKnown = true, .hasPlace = isPlace, .hasRead = false } }
+  const id = madeIn(f, block, value)
+  if (id == NOWHERE) {
+    const isOther = f.valueRef(value).definition == Definition.Parameter && f.valueRef(value).owner == block
+    return Origin { .isKnown = !isOther, .hasPlace = false, .hasRead = false }
+  }
+  var found = Origin { .isKnown = depth != 0, .hasPlace = false, .hasRead = false }
+  match f.instructionRef(id).operation {
+    Operation.Load { isVolatile, .. } => {
+      found.hasRead = true
+      if (isVolatile) { found.isKnown = false }
+    },
+    Operation.Index { .. } | Operation.Offset { .. } | Operation.Cast { .. } | Operation.Binary { .. } => {},
+    _ => { found.isKnown = false },
+  }
+  if (!found.isKnown) { return found }
+  const operands = f.operandsOf(id)
+  for (var i = 0usize; i < operands.len; i++) {
+    const one = originOf(f, block, operands[i], place, depth - 1)
+    if (!one.isKnown) { return one }
+    if (one.hasPlace) { found.hasPlace = true }
+    if (one.hasRead) { found.hasRead = true }
+  }
+  return found
+}
+
+fn isSameWork(one: Operation, other: Operation) -> bool {
+  if let Operation.Load { offset, isVolatile, .. } = one {
+    if let Operation.Load { offset: further, isVolatile: isOther, .. } = other { return offset == further && !isVolatile && !isOther }
+    return false
+  }
+  return sameOperation(one, other)
+}
+
+// Whether `other` is what `value` is with `chosen` in the place of `place`.
+fn isSameWith(f: &SsaFunction, block: usize, value: u64, place: u64, other: u64, chosen: u64, depth: usize) -> bool {
+  if (value == place) { return other == chosen }
+  const id = madeIn(f, block, value)
+  if (id == NOWHERE) { return other == value }
+  const by = f.producerOf(other)
+  if (by == NOWHERE || depth == 0 || !isSameWork(f.instructionRef(id).operation, f.instructionRef(by).operation) || !f.instructionRef(id).kind.equals(f.instructionRef(by).kind)) { return false }
+  const own = f.operandsOf(id)
+  const others = f.operandsOf(by)
+  if (own.len != others.len) { return false }
+  for (var i = 0usize; i < own.len; i++) { if (!isSameWith(f, block, own[i], place, others[i], chosen, depth - 1)) { return false } }
+  return true
+}
+
+// Calculates `value` at the end of block `to` with `start` in the place of `place`.
+fn copyTo(f: &mut SsaFunction, block: usize, value: u64, place: u64, start: u64, to: usize) -> Result<u64, AllocError> {
+  if (value == place) { return .Ok(start) }
+  const id = madeIn(f, block, value)
+  if (id == NOWHERE) { return .Ok(value) }
+  var operands: [4]u64 = {}
+  const count = f.operandsOf(id).len
+  for (var i = 0usize; i < count; i++) {
+    const one = f.operandsOf(id)[i]
+    const made = try copyTo(f, block, one, place, start, to)
+    operands[i] = made
+  }
+  const operation = f.instructionRef(id).operation
+  const kind = f.instructionRef(id).kind
+  const from = f.instructionRef(id).place
+  const at = f.block(to).instructions.len()
+  return f.insertInstruction(to, at, operation, kind, operands[0..count], from)
+}
+
+// What `condition` compares: what comes from `place`, and the same of the place `chosen`. Both are `none()` where it does not.
+struct Found { old: u64, new: u64 }
+fn findSides(f: &SsaFunction, block: usize, condition: u64, place: u64, chosen: u64) -> Found {
+  const nothing: Found = { .old = none(), .new = none() }
+  const test = madeIn(f, block, condition)
+  if (test == NOWHERE) { return nothing }
+  if let Operation.Compare { .. } = f.instructionRef(test).operation {} else { return nothing }
+  const sides = f.operandsOf(test)
+  const kind = f.kindOf(sides[0])
+  if (kind.isVector() || kind.isAddress() || (kind.bits > 32 && !kind.isFloat())) { return nothing }
+  for (var i = 0usize; i < 2; i++) {
+    const origin = originOf(f, block, sides[i], place, MOST_DEPTH)
+    if (origin.isKnown && origin.hasPlace && origin.hasRead && isSameWith(f, block, sides[i], place, sides[1 - i], chosen, MOST_DEPTH)) {
+      return Found { .old = sides[i], .new = sides[1 - i] }
+    }
+  }
+  return nothing
+}
+
+// Whether the turn of `block` writes nothing and calls nothing.
+fn onlyReads(f: &SsaFunction, block: usize) -> bool {
+  const ids = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < ids.len; i++) {
+    const inst = f.instructionRef(ids[i])
+    if (!inst.removed && inst.operation.hasSideEffects()) { return false }
+  }
+  return true
+}
+
+// Carries what the loop of `block` reads at the place that parameter `at` tells.
+fn carryAt(f: &mut SsaFunction, graph: &SsaGraph, block: usize, back: usize, at: usize) -> Result<bool, AllocError> {
+  const place = f.block(block).parameters.asSlice()[at]
+  const last = f.block(block).edges.asSlice()[back].arguments.asSlice()[at]
+  const choice = madeIn(f, block, last)
+  if (choice == NOWHERE) { return .Ok(false) }
+  if let Operation.Select = f.instructionRef(choice).operation {} else { return .Ok(false) }
+  const condition = f.operandsOf(choice)[0]
+  const isFirst = f.operandsOf(choice)[2] == place
+  const chosen = f.operandsOf(choice)[isFirst ? 1usize : 2usize]
+  if (chosen == place || f.operandsOf(choice)[isFirst ? 2usize : 1usize] != place || f.kindOf(condition).isVector()) { return .Ok(false) }
+  const found = findSides(f, block, condition, place, chosen)
+  if (found.old == none()) { return .Ok(false) }
+  // The first turn calculates it anyway, so that it can be had in front of the loop.
+  const from = graph.predecessorsOf(block)
+  const before = from[0] == block ? from[1] : from[0]
+  const edge = f.block(before).edgeTo(block)
+  var starts = Vec<u64>.new(f.allocator())
+  try starts.pushSlice(f.block(before).edges.asSlice()[edge].arguments.asSlice())
+  const own = f.block(block).startPlace
+  const entry = try f.addJumpBlock(block, starts.asSlice(), own)
+  const nothing: &[u64] = {}
+  _ = try f.setEdge(before, edge, entry, nothing)
+  const first = try copyTo(f, block, found.old, place, starts.asSlice()[at], entry)
+  const kind = f.kindOf(found.old)
+  const line = f.instructionRef(choice).place
+  const held = try f.addParameter(block, kind)
+  _ = try f.appendArgument(entry, 0, first)
+  f.replaceAllUses(found.old, held)
+  const sides: [3]u64 = { condition, isFirst ? found.new : held, isFirst ? held : found.new }
+  const after = f.block(block).instructions.len()
+  const next = try f.insertInstruction(block, after, Operation.Select, kind, sides[..], line)
+  _ = try f.appendArgument(block, back, next)
+  return .Ok(true)
+}
+
+/// Carries along what loops of `f` of one block read at the place they chose last. Answers whether there were any; then `graph`
+/// no longer describes `f`.
+pub fn carry(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  var changed = false
+  const count = graph.blockCount()
+  for (var b = 1usize; b < count; b++) {
+    const block = f.block(b)
+    if (!graph.reaches(b) || block.exit != BlockExit.Branch || block.addressTag != 0 || block.parameters.len() < 2 || graph.predecessorsOf(b).len != 2) { continue }
+    const isLeft = block.edges.at(0).block == b
+    if (isLeft == (block.edges.at(1).block == b) || !onlyReads(f, b)) { continue }
+    const from = graph.predecessorsOf(b)
+    const before = from[0] == b ? from[1] : from[0]
+    const exit = f.block(before).exit
+    if (!graph.reaches(before) || (exit != BlockExit.Jump && exit != BlockExit.Branch)) { continue }
+    for (var p = 0usize; p < f.block(b).parameters.len(); p++) {
+      if (try carryAt(f, graph, b, isLeft ? 0usize : 1usize, p)) {
+        changed = true
+        // The way in is another one now.
+        break
+      }
+    }
+  }
+  return .Ok(changed)
+}
+
+test "backend.ssa_chosen_reads carries along what is at the best place" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  const half = Kind.integer(32)
+  // 1: something is stored. 2: the other array is read. 3: the choice is the other way round. 4: what is chosen is another place.
+  for (var variant = 0usize; variant < 5; variant++) {
+    var f = expectOk(SsaFunction.make(a, "best", 64))
+    f.setResult(word)
+    const x = expectOk(f.argument(Kind.address(64)))
+    const y = expectOk(f.argument(Kind.address(64)))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 3; b++) { _ = expectOk(f.newBlock()) }
+    f.startBlock(0)
+    const zero = expectOk(f.integer(64, 0))
+    const one = expectOk(f.integer(64, 1))
+    const two = expectOk(f.integer(64, 2))
+    const first: [2]u64 = { one, zero }
+    _ = expectOk(f.jumpWith(1, first[..]))
+    const i = expectOk(f.addParameter(1, word))
+    const best = expectOk(f.addParameter(1, word))
+    f.startBlock(1)
+    const bytes = expectOk(f.binary(Binary.Shl, i, two))
+    const at = expectOk(f.indexed(x, bytes))
+    const now = expectOk(f.load(half, at, 0, 4))
+    const further = expectOk(f.binary(Binary.Shl, best, two))
+    const from = expectOk(f.indexed(variant == 2 ? y : x, further))
+    const most = expectOk(f.load(half, from, 0, 4))
+    const isMore = expectOk(f.compare(Predicate.Sgt, now, most))
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const taken = variant == 4 ? next : i
+    const chosen = variant == 3 ? expectOk(f.select(isMore, best, i)) : expectOk(f.select(isMore, taken, best))
+    if (variant == 1) { _ = expectOk(f.store(now, y, 0, 4)) }
+    const goes = expectOk(f.compare(Predicate.Ult, next, n))
+    const again: [2]u64 = { next, chosen }
+    _ = expectOk(f.branchWith(goes, 1, again[..], 2, {}))
+    f.startBlock(2)
+    _ = expectOk(f.ret(chosen))
+    _ = expectOk(f.finish())
+    const graph = expectOk(SsaGraph.of(a, &f))
+    const isDone = variant == 0 || variant == 3
+    expectTrue(expectOk(carry(&mut f, &graph)) == isDone)
+    expectNone(expectOk(verify.check(a, &f)))
+    if (!isDone) { continue }
+    expectEqual(f.block(1).parameters.len(), 3usize)
+    const after = expectOk(SsaGraph.of(a, &f))
+    _ = expectOk(dead.eliminate(&mut f, &after))
+    var loads = 0usize
+    for (var k = 0usize; k < f.block(1).instructions.len(); k++) {
+      if (Type.isVariant(&f.instructionRef(f.block(1).instructions.asSlice()[k]).operation, .Load)) { loads++ }
+    }
+    expectEqual(loads, 1usize)
+  }
+}
