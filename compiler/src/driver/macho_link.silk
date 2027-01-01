@@ -11,6 +11,7 @@ import driver.host_rename as host_rename
 import driver.macho_chain_imports as macho_chain_imports
 import driver.macho_debug as macho_debug
 import driver.macho_debug { DebugLineMap, DwarfBuild, FunctionDebugSpan, SpanDwarfLayout }
+import driver.macho_dyld_info as macho_dyld_info
 import driver.macho_exports as macho_exports
 import driver.macho_image_layout as macho_image_layout
 import driver.macho_input as macho_input
@@ -820,6 +821,9 @@ fn symTabIntern(a: AllocRef, tab: &mut LinkSymTab, name: &[u8], synthesize: bool
   return symTabInternHashed(a, tab, name, InternIndex.hashBytes(0, name), synthesize)
 }
 
+/// The bytes that `LC_DYLD_INFO_ONLY` takes more than the two commands it stands for.
+fn dyldInfoExtra() -> u64 { return 16 }
+
 // ---- `LC_DYLD_CHAINED_FIXUPS` builder (`DYLD_CHAINED_PTR_64_OFFSET`, format 6) ----
 struct ChainedFixupSite {
   segIdx: u8,
@@ -852,6 +856,62 @@ fn sortFixupsByOff(sites: &mut [ChainedFixupSite]) {
     }
     gap = gap / 2
   }
+}
+
+/// Whether a chain can't reach one of `sites`: it steps by 4 bytes and within a page.
+fn leavesChain(sites: &[ChainedFixupSite]) -> bool {
+  for (var i: usize = 0; i < sites.len; i++) {
+    if (sites[i].segOff % 4 != 0 || sites[i].segOff % pageSize() > pageSize() - 8) { return true }
+  }
+  return false
+}
+
+/// The same fixups in the format before chained ones.
+fn buildDyldInfo(
+  a: AllocRef,
+  dataConstSegIdx: usize,
+  dataSegIdx: usize,
+  dataConstBuf: &mut ByteBuf,
+  dataBuf: &mut ByteBuf,
+  sites: &mut Vec<ChainedFixupSite>,
+  importNames: &[ByteBuf],
+  importDylibs: &[i64],
+  importWeaks: &[bool],
+) -> Result<macho_dyld_info.Info, LinkError> {
+  sortFixupsByOff(sites.asMutSlice())
+  var info = macho_dyld_info.make(a)
+  const all = sites.asSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    const site = all[i]
+    const held = site.segIdx == 0 ? dataConstBuf.len() : dataBuf.len()
+    if (held < 8 || site.segOff > @cast<u64>(held) - 8) {
+      return .Err(linkError(a, "pointer lies outside file-backed data"))
+    }
+    if (i != 0 && all[i - 1].segIdx == site.segIdx && site.segOff - all[i - 1].segOff < 8) {
+      return .Err(linkError(a, "overlapping pointers"))
+    }
+    const segment = site.segIdx == 0 ? dataConstSegIdx : dataSegIdx
+    if (site.isBind) {
+      const import_ = @cast<usize>(site.bindOrdinal)
+      if (import_ >= importNames.len) { return .Err(linkError(a, "bad import index")) }
+      _ = try mapAlloc(
+        macho_dyld_info.bind(
+          &mut info,
+          segment,
+          site.segOff,
+          importNames[import_].asBytes(),
+          importDylibs[import_],
+          importWeaks[import_],
+          site.addend
+        )
+      )
+    } else {
+      _ = try mapAlloc(macho_dyld_info.rebase(&mut info, segment, site.segOff))
+    }
+    patchU64Le(site.segIdx == 0 ? &mut *dataConstBuf : &mut *dataBuf, @cast<usize>(site.segOff), site.isBind ? 0 : site.targetVmAddr)
+  }
+  _ = try mapAlloc(macho_dyld_info.finish(&mut info))
+  return .Ok(info)
 }
 
 /// Encodes a `DYLD_CHAINED_PTR_64_OFFSET` rebase, or returns `.None` when the untagged
@@ -938,13 +998,8 @@ fn buildChainedFixups(
       var pageIdx = @cast<usize>(cur.segOff / pageSize())
       var pageOff = cur.segOff % pageSize()
       var fileBytes = (cur.segIdx == 0) ? dataConstBuf.len() : dataBuf.len()
-      if (
-        (cur.segOff % 4u64) != 0u64
-        || pageOff > pageSize() - 8u64
-        || @cast<u64>(fileBytes) < 8u64
-        || cur.segOff > @cast<u64>(fileBytes) - 8u64
-      ) {
-        return .Err(linkError(a, "chained pointer misaligned, crosses a page, or lies outside file-backed data"))
+      if (@cast<u64>(fileBytes) < 8u64 || cur.segOff > @cast<u64>(fileBytes) - 8u64) {
+        return .Err(linkError(a, "chained pointer lies outside file-backed data"))
       }
       if (i != 0 && sSlice[i - 1].segIdx == cur.segIdx && cur.segOff - sSlice[i - 1].segOff < 8u64) {
         return .Err(linkError(a, "overlapping chained pointers"))
@@ -2257,7 +2312,7 @@ fn linkUnit(
   }
   var fixedCommandCount: usize = options.shared ? 9 : 10
   var ncmds = numSegs + fixedCommandCount + tbdSlice.len + rpaths.len()
-  _ = try macho_image_layout.place(a, &mut plan, 32u64 + sizeofCmds, imageBaseVm)
+  _ = try macho_image_layout.place(a, &mut plan, 32u64 + sizeofCmds + dyldInfoExtra(), imageBaseVm)
 
   var sectionVaddrs = Vec<u64>.new(a)
   si = 0
@@ -2669,6 +2724,27 @@ fn linkUnit(
   var linkeditFileOff = dwarfFileOff + dwarfSegSize
   var linkeditVmAddr = dwarfVmAddr + dwarfSegSize
 
+  // Where a chain can't reach a pointer. No later build changes such an image in place.
+  const isClassic = leavesChain(chainedSites.asSlice())
+  var classic = macho_dyld_info.make(a)
+  if (isClassic) {
+    classic = try buildDyldInfo(
+      a,
+      dataConstSegIdx,
+      dataSegIdx,
+      &mut dataConstBuf,
+      &mut fullDataBuf,
+      &mut chainedSites,
+      importNames.asSlice(),
+      importDylibs.asSlice(),
+      importWeaks.asSlice()
+    )
+    chainedSites = Vec<ChainedFixupSite>.new(a)
+    ncmds = ncmds - 1
+    sizeofCmds = sizeofCmds + dyldInfoExtra()
+  }
+  const rebaseSize = @cast<u64>(classic.rebases.len())
+  const bindSize = @cast<u64>(classic.binds.len())
   var chained = try buildChainedFixups(
     a,
     imageBaseVm,
@@ -2688,7 +2764,7 @@ fn linkUnit(
     importWeaks.asSlice()
   )
   var chainedOff = linkeditFileOff
-  var chainedSize = @cast<u64>(chained.blob.len())
+  var chainedSize = isClassic ? rebaseSize + bindSize : @cast<u64>(chained.blob.len())
 
   var exportsTrie = ByteBuf.new(a)
   var uuidHash = ContentHash.of("")
@@ -2882,17 +2958,26 @@ fn linkUnit(
   // Final Segment: `__LINKEDIT`
   _ = try mapAlloc(emitSegmentCmd(&mut bin, "__LINKEDIT", linkeditVmAddr, linkeditVmSize, linkeditFileOff, linkeditFileSize, 1u64, 1u64, 0, 0u64))
 
-  // `LC_DYLD_CHAINED_FIXUPS`
-  _ = try mapAlloc(enc.u32Le(&mut bin, 0x80000034u64))
-  _ = try mapAlloc(enc.u32Le(&mut bin, 16u64))
-  _ = try mapAlloc(enc.u32Le(&mut bin, chainedOff))
-  _ = try mapAlloc(enc.u32Le(&mut bin, chainedSize))
+  if (isClassic) {
+    // `LC_DYLD_INFO_ONLY`: rebases, binds, weak binds, lazy binds and exports, an offset and a size each
+    const words: [12]u64 = {
+      0x80000022, 48, rebaseSize == 0 ? 0 : chainedOff, rebaseSize, bindSize == 0 ? 0 : chainedOff + rebaseSize, bindSize,
+      0, 0, 0, 0, exportsSize == 0 ? 0 : exportsOff, exportsSize
+    }
+    for (var word: usize = 0; word < 12; word++) { _ = try mapAlloc(enc.u32Le(&mut bin, words[word])) }
+  } else {
+    // `LC_DYLD_CHAINED_FIXUPS`
+    _ = try mapAlloc(enc.u32Le(&mut bin, 0x80000034u64))
+    _ = try mapAlloc(enc.u32Le(&mut bin, 16u64))
+    _ = try mapAlloc(enc.u32Le(&mut bin, chainedOff))
+    _ = try mapAlloc(enc.u32Le(&mut bin, chainedSize))
 
-  // `LC_DYLD_EXPORTS_TRIE`
-  _ = try mapAlloc(enc.u32Le(&mut bin, 0x80000033u64))
-  _ = try mapAlloc(enc.u32Le(&mut bin, 16u64))
-  _ = try mapAlloc(enc.u32Le(&mut bin, exportsOff))
-  _ = try mapAlloc(enc.u32Le(&mut bin, exportsSize))
+    // `LC_DYLD_EXPORTS_TRIE`
+    _ = try mapAlloc(enc.u32Le(&mut bin, 0x80000033u64))
+    _ = try mapAlloc(enc.u32Le(&mut bin, 16u64))
+    _ = try mapAlloc(enc.u32Le(&mut bin, exportsOff))
+    _ = try mapAlloc(enc.u32Le(&mut bin, exportsSize))
+  }
 
   // `LC_SYMTAB`
   _ = try mapAlloc(enc.u32Le(&mut bin, 0x02u64))
@@ -3011,7 +3096,12 @@ fn linkUnit(
     _ = try mapAlloc(appendAtOffset(&mut bin, dwarfFileOff + dAbbrevOff, dwarf.debugAbbrev.asBytes()))
     _ = try mapAlloc(appendAtOffset(&mut bin, dwarfFileOff + dStrOff, dwarf.debugStr.asBytes()))
   }
-  _ = try mapAlloc(appendAtOffset(&mut bin, chainedOff, chained.blob.asBytes()))
+  if (isClassic) {
+    _ = try mapAlloc(appendAtOffset(&mut bin, chainedOff, classic.rebases.asBytes()))
+    _ = try mapAlloc(appendAtOffset(&mut bin, chainedOff + rebaseSize, classic.binds.asBytes()))
+  } else {
+    _ = try mapAlloc(appendAtOffset(&mut bin, chainedOff, chained.blob.asBytes()))
+  }
   _ = try mapAlloc(appendAtOffset(&mut bin, exportsOff, exportsTrie.asBytes()))
   _ = try mapAlloc(appendAtOffset(&mut bin, symtabOff, symtabBuf.asBytes()))
   _ = try mapAlloc(appendAtOffset(&mut bin, indirectOff, indirectBuf.asBytes()))
@@ -3366,7 +3456,7 @@ fn linkUnit(
     .dataPageLastWord = replace<Vec<u64>>(&mut chained.dataPageLastWord, Vec<u64>.new(a)),
   }
 
-  var out: LinkOutput = { .binary = bin, .state = Option<IncrementalState>.Some(state) }
+  var out: LinkOutput = { .binary = bin, .state = isClassic ? Option<IncrementalState>.None : Option<IncrementalState>.Some(state) }
   return .Ok(out)
 }
 
@@ -3491,6 +3581,28 @@ test "driver.macho_link generates valid signed ARM64 Mach-O executable and incre
   expectEqual(readU32Le(exe.asBytes(), 0), 0xFEEDFACFu32)
   expectEqual(readU32Le(exe.asBytes(), 4), 0x0100000Cu32)
   expectEqual(readU32Le(exe.asBytes(), 12), 2u32) // MH_EXECUTE
+  // A chain can't reach a pointer at an odd address. The image takes the older fixups, and no later build changes it in place.
+  {
+    _ = expectOk(frag.objects.asMutSlice()[0].image.pushBytes("pack"))
+    frag.objects.asMutSlice()[0].pointers.asMutSlice()[0].offset = 3
+    const packed = expectOk(frag.encode())
+    var options = LinkOptions.executable(a)
+    options.incremental = true
+    const made = expectOk(linkWithOptions(a, packed.asBytes(), &options, &DebugLineMap.make(a)))
+    expectTrue(Type.isVariant(&made.state, .None))
+    const image = made.binary.asBytes()
+    var at: usize = 32
+    var fixups: usize = 0
+    for (var i: u32 = 0; i < readU32Le(image, 16); i++) {
+      if (readU32Le(image, at) == 0x80000022u32) { fixups = at }
+      at = at + @cast<usize>(readU32Le(image, at + 4))
+    }
+    expectEqual(at, 32 + @cast<usize>(readU32Le(image, 20)))
+    expectTrue(fixups != 0)
+    const rebases = @cast<usize>(readU32Le(image, fixups + 8))
+    expectEqual(image[rebases + 2] & 7, 3)
+  }
+
   // 2. Incremental link + full ad-hoc SHA-256 CodeDirectory verification via host_rename!
   var opts = LinkOptions.executable(a)
   opts.incremental = true
