@@ -1738,8 +1738,9 @@ as compiled does not run as the proof read it:
   modeled, also when the declaration lacks `[[gnu::returns_twice]]`.
 - Two equal sums were one value although `fesetround` ran in between. A
   result that depends on how floats round is now only taken for the same
-  until unknown code may have run, also in a loop. Comparisons are not
-  affected.
+  until unknown code may have run, also in a loop. So is a comparison, a
+  conversion to a wider float, a minimum or a maximum: the same code may
+  make the processor take the smallest numbers for zero.
 - With `-mfma`, `x * y + z` was proved to round twice. `verify` now lowers
   for the processor that the build is for.
 - A `memcpy` whose ranges overlap was read as a `memmove`. The compiler makes
