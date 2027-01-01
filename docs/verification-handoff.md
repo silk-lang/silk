@@ -70,7 +70,6 @@ Raw pointers without a known extent still need a validity or extent predicate. T
 
 | Gap | What happens | Cause and next step | Size |
 | --- | --- | --- | --- |
-| `linker-aborts-on-malformed-elf` | A damaged object file aborts the linker instead of giving an error. | `driver/elf_input.silk:1587`, `:1615`, `:1625`, `:2181` add offsets that wrap. Compare by subtraction. To see it, set `e_shoff` of an object file to 2<sup>64</sup> - 64 and link it. Then give `definesIfunc` a contract: `ensures { true }` finds this fault, and is the guard. | hours |
 | `build-deep-nesting-segv` | A build dies at 2,900 to 8,600 levels of nesting. | Only generated code gets there. Measure the stack as `isTooDeep` does for const functions. | days |
 
 ### 4. True contracts that are not proved
