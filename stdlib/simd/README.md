@@ -87,7 +87,7 @@ vector of 16 or 32 bytes. Operations on single lanes, `SIMD_BITS` and
 operation does not take is an error at compile time. The compiler's
 [`lang/simd.silk`](../../compiler/src/lang/simd.silk) defines each operation.
 
-Two operations take more arguments. `SIMD_SELECT` has a pointer to the mask.
+`SIMD_PREFETCH` reads and writes nothing: it tells the processor to load the bytes at `a` into its cache. Two operations take more arguments. `SIMD_SELECT` has a pointer to the mask.
 `SIMD_SHUFFLE` has a constant for each lane of the result, which numbers the
 lanes of `a` and then of `b`:
 

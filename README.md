@@ -272,6 +272,15 @@ flags of the compiler, such as `-march=x86-64-v3`, `-mavx2`, `-msimd128` and `-p
 of the command. An option that a command does not have is an error. `silk test` runs tests on this machine, or in
 Node.js with `--target wasm32-unknown-unknown`, and refuses the `--target` of another one.
 
+`--also=x86-64-v3` makes an optimized program for x86-64 Linux that has all of its code twice: as the other options
+say, and once more for processors with AVX2 and the rest of that level, from LLVM. It picks one when it starts, before
+`main`. Names after a comma are `--cfg` flags of the second version, so `--also=x86-64-v3,wide` compiles that one with
+`--cfg wide`. `x86-64-v2` is for processors with SSE4.2, and `--also=x86-64-v2,x86-64-v3,wide` makes three versions, of
+which the program takes the best one that the processor can run. A build script sets it as `also` of the target. Each version makes the
+program larger by its size, takes about as long to compile as the program alone, and cannot have constructors. The last
+`--also` counts, and `--also=none` turns it off. Other targets and `-O0` ignore the option, and without Clang the build leaves
+the other versions out and says so.
+
 ### Build cache
 
 Project commands and direct compilation share compiler artifacts under

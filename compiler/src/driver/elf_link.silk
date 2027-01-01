@@ -39,11 +39,12 @@ import driver.elf_patch as elf_patch
 import driver.elf_patch { ImportSlot, UnitKey, UnitRoom }
 import driver.host_rename as host_rename
 import driver.linux_link as linux_link
-import driver.native_link_input { isSystemLibrary }
+import driver.native_link_input { ALSO_PREFIXES, isSystemLibrary }
 import driver.wasm_names { FunctionNames }
 import driver.worker_group { WorkerContext, runWorkers }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
+import std.collections.slice { sort }
 import std.collections.vec { Vec }
 import std.encoding.endian as endian
 import std.fs as fs
@@ -144,6 +145,13 @@ pub owned struct LinkOptions {
   pub objects: Vec<ByteBuf>,
   /// By object, what [`elf_lines.place`] takes, or nothing for objects at the end.
   pub lines: Vec<Vec<u64>>,
+  /// Which of `objects` are of this build.
+  pub own: Vec<usize>,
+  /// The objects of the other programs of `--also`, with the level of each, and `lines` for them. What they define gets
+  /// other names, so that all programs keep their own.
+  pub also: Vec<ByteBuf>,
+  pub alsoLevels: Vec<u8>,
+  pub alsoLines: Vec<Vec<u64>>,
   /// Library search paths (`-L`).
   pub searchPaths: Vec<ByteBuf>,
   /// Archives and shared libraries, in the order of the command line.
@@ -184,6 +192,10 @@ impl LinkOptions {
       .threads = 1,
       .objects = Vec<ByteBuf>.new(a),
       .lines = Vec<Vec<u64>>.new(a),
+      .own = Vec<usize>.new(a),
+      .also = Vec<ByteBuf>.new(a),
+      .alsoLevels = Vec<u8>.new(a),
+      .alsoLines = Vec<Vec<u64>>.new(a),
       .searchPaths = Vec<ByteBuf>.new(a),
       .libraries = Vec<LibraryInput>.new(a),
       .rpaths = Vec<ByteBuf>.new(a),
@@ -921,6 +933,8 @@ fn symLookup(tab: &SymTab, name: &[u8]) -> usize {
 // The entry point of a program whose start-up code calls the dynamic linker itself if it needs it
 // (`static_start/compiler.c`). Such a program names no interpreter.
 const OWN_START: str = "__silk_own_start"
+// What a program of `--also` starts with instead of `main`.
+const CHOOSE: str = "__silk_choose"
 
 // The place of a symbol that an input defines, or `NO_ENTRY`.
 fn definedNamed(entries: &[GlobalSym], index: &InternIndex, name: &[u8]) -> usize {
@@ -3133,6 +3147,73 @@ fn lineTable(a: AllocRef, units: &[InputUnit], places: &[Vec<SecPlacement>], sil
   return elf_debug.encodeDebugLine(a, lines.filePaths(), spans.asSlice())
 }
 
+// Whether `unit` has functions that run before or after `main`, among its sections that `kept` has.
+fn hasArrays(unit: &InputUnit, kept: Option<&[bool]>) -> bool {
+  const sections = unit.sections.asSlice()
+  for (var i: usize = 0; i < sections.len; i++) {
+    if (sections[i].kind != SectionKind.InitArray && sections[i].kind != SectionKind.FiniArray || sections[i].memSize == 0) { continue }
+    if (match kept { .Some(all) => all[i], .None => true }) { return true }
+  }
+  return false
+}
+
+// Whether the chooser of a program of `--also` can relocate the data of the programs. It cannot when something
+// else than their own code uses one of them, or before the choice.
+fn choosesData(units: &[InputUnit], unitSecKept: &[Vec<bool>], symtab: &SymTab) -> bool {
+  const entries = symtab.entries.asSlice()
+  const chooser = definedNamed(entries, &symtab.index, CHOOSE)
+  if (chooser == NO_ENTRY) { return false }
+  for (var u: usize = 0; u < units.len; u++) {
+    const kept = unitSecKept[u].asSlice()
+    if (units[u].level != 0 && hasArrays(&units[u], .Some(kept))) { return false }
+    const sections = units[u].sections.asSlice()
+    for (var s: usize = 0; s < sections.len && u != entries[chooser].unitIdx; s++) {
+      const relocs = sections[s].relocs.asSlice()
+      for (var i: usize = 0; kept[s] && i < relocs.len; i++) {
+        if (relocs[i].targetLocal || relocs[i].target == NO_NAME) { continue }
+        const target = &entries[relocs[i].target]
+        if (target.state != SymState.Defined) { continue }
+        const level = units[target.unitIdx].level
+        // `x86_helpers.libraryHelper` goes on to such arithmetic, which uses no data.
+        if (level != 0 && level != units[u].level && !elf_input.startsWith(target.name, "__silkrt_")) { return false }
+      }
+    }
+  }
+  return true
+}
+
+// Whether the chooser applies `r`, which is from the section `s`.
+fn isChosen(level: u8, s: &InputSection, r: &InputReloc, r64: u64, entries: &[GlobalSym]) -> bool {
+  if (level == 0 || @cast<u64>(r.relType) != r64 || s.kind != SectionKind.Data || s.alignment < 8 || r.offset % 8 != 0) { return false }
+  if (r.targetLocal) { return true }
+  if (r.target == NO_NAME) { return false }
+  const state = entries[r.target].state
+  return state == SymState.Defined || state == SymState.Common || state == SymState.Synthetic
+}
+
+// `places`, which ascend, as DT_RELR has them: an even word is a place, and an odd one has a bit for each of the 63
+// places after those that came before.
+fn packPlaces(a: AllocRef, places: &[u64]) -> Result<Vec<u64>, AllocError> {
+  var words = Vec<u64>.new(a)
+  var at: usize = 0
+  while (at < places.len) {
+    try words.push(places[at])
+    var next = places[at] + 8
+    at++
+    while (true) {
+      var bits: u64 = 0
+      while (at < places.len && places[at] - next < 63 * 8) {
+        bits |= 1u64 << @cast<u32>((places[at] - next) / 8)
+        at++
+      }
+      if (bits == 0) { break }
+      try words.push(bits << 1 | 1)
+      next += 63 * 8
+    }
+  }
+  return .Ok(words)
+}
+
 fn emitLinkedImage<'a>(
   a: AllocRef,
   units: &mut [InputUnit],
@@ -3151,6 +3232,7 @@ fn emitLinkedImage<'a>(
   patchKeys: &[UnitKey],
 ) -> Result<EmitOutcome, AllocError> {
   const tlsGetAddr = symLookup(symtab, "__tls_get_addr")
+  const choosesHere = !shared && !incremental && patchKeys.len == 0 && choosesData(units, unitSecKept, symtab)
   var entriesMut = symtab.entries.asMutSlice()
   const rc = loadRelocConsts()
 
@@ -3178,6 +3260,10 @@ fn emitLinkedImage<'a>(
         while (ri < rels.len) {
           const r = &rels[ri]
           const rt = @cast<u64>(r.relType)
+          if (choosesHere && isChosen(units[ui].level, &secs[sc], r, rc.r64, entriesMut)) {
+            ri++
+            continue
+          }
           if (r.targetLocal) {
             if (rt == rc.r64) {
               relaDynCount = relaDynCount + 1
@@ -3440,6 +3526,28 @@ fn emitLinkedImage<'a>(
     }
     try placements.push(uPlace)
     ui = ui + 1
+  }
+
+  // What the chooser relocates of each program, by the place in `.data`.
+  var chosen: [elf_input.LEVELS]Vec<u64> = { Vec<u64>.new(a), Vec<u64>.new(a), Vec<u64>.new(a) }
+  for (var u: usize = 0; choosesHere && u < units.len; u++) {
+    if (units[u].level == 0) { continue }
+    const secs = units[u].sections.asSlice()
+    const places = &mut chosen[units[u].level - 1]
+    for (var s: usize = 0; s < secs.len; s++) {
+      if (!unitSecKept[u].asSlice()[s]) { continue }
+      const relocs = secs[s].relocs.asSlice()
+      const start = placements.asSlice()[u].asSlice()[s].outOffset
+      for (var i: usize = 0; i < relocs.len; i++) {
+        if (isChosen(units[u].level, &secs[s], &relocs[i], rc.r64, entriesMut)) { try places.push(start + relocs[i].offset) }
+      }
+    }
+  }
+  var chosenSize: u64 = 0
+  for (var p: usize = 0; p < elf_input.LEVELS; p++) {
+    sort<u64>(chosen[p].asMutSlice())
+    chosen[p] = try packPlaces(a, chosen[p].asSlice())
+    chosenSize += @cast<u64>(chosen[p].len()) * 8
   }
 
   // Append 4-byte zero terminator to merged `.eh_frame`.
@@ -3864,6 +3972,8 @@ fn emitLinkedImage<'a>(
   const relaDynOff = cur
   const relaDynSize: u64 = @cast<u64>(relaDynTotal) * 24u64
   cur = cur + relaDynSize
+  const chosenOff = cur
+  cur += chosenSize
   cur = alignUp(cur, 4u64)
   const ehFrameHdrVaddr = cur
   cur = cur + ehFrameHdrSize
@@ -4490,12 +4600,14 @@ fn emitLinkedImage<'a>(
                     incF[sf].silkFrameRelaAddendFileOff = relaDynOff + @cast<u64>(dynRelas.len()) * 24u64 + 16u64
                   }
                 }
-                try dynRelas.push(DynRela {
-                  .offset = pVaddr,
-                  .dynsym = 0,
-                  .relType = rc.rRelative,
-                  .addend = v,
-                })
+                if (!(choosesHere && isChosen(units[ui].level, &secs[sc], r, rc.r64, entriesMut))) {
+                  try dynRelas.push(DynRela {
+                    .offset = pVaddr,
+                    .dynsym = 0,
+                    .relType = rc.rRelative,
+                    .addend = v,
+                  })
+                }
               }
             } else if (rt == rc.rPc32 || rt == rc.rPlt32) {
               writeWidth = 4
@@ -4719,6 +4831,23 @@ fn emitLinkedImage<'a>(
     patchSlice(image, rela + n * 24, 8, drSlice[n].offset)
     patchSlice(image, rela + n * 24 + 8, 8, (@cast<u64>(drSlice[n].dynsym) << 32) | (drSlice[n].relType & 0xFFFFFFFFu64))
     patchSlice(image, rela + n * 24 + 16, 8, @cast<u64>(drSlice[n].addend))
+  }
+
+  if (choosesHere) {
+    const chooser = &entriesMut[definedNamed(entriesMut, &symtab.index, CHOOSE)]
+    const code = @cast<usize>(placeMut[chooser.unitIdx].asSlice()[chooser.secIdx].fileOff + chooser.offset)
+    var at = chosenOff
+    for (var level: usize = 1; level <= elf_input.LEVELS; level++) {
+      const words = chosen[level - 1].asSlice()
+      const program = elf_input.chooserProgram(level)
+      patchSlice(image, code + program + 8, 4, at - (chooser.vaddr + @cast<u64>(program)))
+      patchSlice(image, code + program + 12, 4, @cast<u64>(words.len))
+      for (var n: usize = 0; n < words.len; n++) {
+        patchSlice(image, @cast<usize>(at), 8, words[n] % 2 == 0 ? dataVaddr + words[n] : words[n])
+        at += 8
+      }
+    }
+    patchSlice(image, code + elf_input.CHOOSER_IMAGE, 4, ~(chooser.vaddr + @cast<u64>(elf_input.CHOOSER_IMAGE) + 3))
   }
 
   var dynamicBytes = try ByteBuf.withCapacity(a, @cast<usize>(dynamicSize))
@@ -5145,6 +5274,15 @@ fn addGlibc(a: AllocRef, libs: &mut Vec<SharedLib>, wanted: Option<&WantedNames>
   return .Ok(true)
 }
 
+// Makes the startup code `unit` call `CHOOSE` in the place of `main`.
+fn startWithChoice(unit: &mut InputUnit) {
+  const lists: [2]&mut [str] = { unit.undefinedSymbols.asMutSlice(), unit.names.asMutSlice() }
+  for (var l: usize = 0; l < 2; l++) {
+    for (var i: usize = 0; i < lists[l].len; i++) { if (sameBytes(lists[l][i], "main")) { lists[l][i] = CHOOSE } }
+  }
+  unit.hashes.clear()
+}
+
 // ---- Core Public Entrypoints ----
 /// Links `units`, optional `archives`, and `sharedLibs` purely in memory into a complete Linux
 /// x86-64 ELF64 binary image, optionally with incremental thunk/headroom layout and DWARF
@@ -5354,7 +5492,9 @@ pub fn linkUnitsWithOptions(
           .Err(e) => { return .Err(.Alloc(e)) },
         }
       }
+      const chooses = definedNamed(symtab.entries.asSlice(), &symtab.index, CHOOSE) != NO_ENTRY
       while let .Some(unit) = start.pop() {
+        if (chooses) { startWithChoice(&mut unit) }
         match units.push(unit) {
           .Ok(_) => {},
           .Err(e) => { return .Err(.Alloc(e)) },
@@ -5551,6 +5691,113 @@ fn takeReferences<'a>(unit: &mut InputUnit<'a>, earlier: &mut InputUnit<'a>, nee
   return unit.kept.append(&mut earlier.kept)
 }
 
+// Names of symbols and what they become.
+owned struct NewNames<'a> { from: Vec<str<'a>>, to: Vec<str<'a>>, index: InternIndex }
+
+impl<'a> NewNames<'a> {
+  fn find(self: &Self, name: &[u8]) -> usize {
+    var at = self.index.first(InternIndex.hashBytes(0u64, name))
+    while (at != NO_ENTRY && !sameBytes(self.from.asSlice()[at], name)) { at = self.index.after(at) }
+    return at
+  }
+
+  // All that `units` define, with `prefix` in front. The first unit keeps the new names.
+  fn ofAlso(a: AllocRef, units: &mut [InputUnit<'a>], prefix: str) -> Result<Self, AllocError> {
+    var all: Self = {
+      .from = Vec<str>.new(a), .to = Vec<str>.new(a), .index = InternIndex.new(a)
+    }
+    var size = 0usize
+    for (var u: usize = 0; u < units.len; u++) {
+      const symbols = units[u].symbols.asSlice()
+      for (var i: usize = 0; i < symbols.len; i++) {
+        const name = symbols[i].name
+        if (name.len == 0 || all.find(name) != NO_ENTRY) { continue }
+        _ = try all.index.record(InternIndex.hashBytes(0u64, name))
+        try all.from.push(name)
+        size += prefix.len + name.len
+      }
+    }
+    var text = try ByteBuf.withCapacity(a, size)
+    for (var i: usize = 0; i < all.from.len(); i++) {
+      try text.pushStr(prefix)
+      try text.pushStr(all.from.asSlice()[i])
+    }
+    var at = 0usize
+    for (var i: usize = 0; i < all.from.len(); i++) {
+      const length = prefix.len + all.from.asSlice()[i].len
+      const part = text.asBytes()[at..at + length]
+      // SAFETY: the unit keeps the bytes, which move no more.
+      const lasting = unsafe {
+        const raw: str<'a> = { .ptr = part.ptr, .len = part.len }
+        raw
+      }
+      try all.to.push(lasting)
+      at += length
+    }
+    if (units.len != 0) { try units[0].kept.push(text) }
+    return .Ok(all)
+  }
+
+  fn give(self: &Self, unit: &mut InputUnit<'a>) {
+    const symbols = unit.symbols.asMutSlice()
+    for (var i: usize = 0; i < symbols.len; i++) {
+      const at = self.find(symbols[i].name)
+      if (at != NO_ENTRY) { symbols[i].name = self.to.asSlice()[at] }
+    }
+    const sections = unit.sections.asMutSlice()
+    for (var i: usize = 0; i < sections.len; i++) {
+      const at = sections[i].comdatGroup.len == 0 ? NO_ENTRY : self.find(sections[i].comdatGroup)
+      if (at != NO_ENTRY) { sections[i].comdatGroup = self.to.asSlice()[at] }
+    }
+    self.giveAll(unit.undefinedSymbols.asMutSlice())
+    self.giveAll(unit.weakUndefined.asMutSlice())
+    self.giveAll(unit.names.asMutSlice())
+    unit.hashes.clear()
+  }
+
+  fn giveAll(self: &Self, names: &mut [str<'a>]) {
+    for (var i: usize = 0; i < names.len; i++) {
+      const at = self.find(names[i])
+      if (at != NO_ENTRY) { names[i] = self.to.asSlice()[at] }
+    }
+  }
+}
+
+// Loads the objects of the other programs of `--also` into `units`, and what chooses between them.
+fn loadAlso<'a>(a: AllocRef, options: &LinkOptions, units: &mut Vec<InputUnit<'a>>) -> Result<bool, ElfLinkError> {
+  const files = options.also.asSlice()
+  const levels = options.alsoLevels.asSlice()
+  var programs: [elf_input.LEVELS]str<'static> = { "main", "", "" }
+  for (var level: u8 = 2; level <= elf_input.LEVELS; level++) {
+    var program = Vec<InputUnit>.new(a)
+    for (var i: usize = 0; i < files.len; i++) {
+      if (levels[i] != level) { continue }
+      var raw = match fs.readFile(a, files[i].asStr()) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(elf_input.unreadable(a, files[i].asBytes(), e)) },
+      }
+      const lines = options.alsoLines.asSlice()[i].asSlice()
+      if (lines.len != 0 && !elf_lines.place(raw.asMutBytes(), lines)) {
+        return .Err(elf_input.linkError(a, "an object of this build has debug information of an unknown form"))
+      }
+      var unit = try parseFile(a, raw, files[i].asBytes())
+      if (hasArrays(&unit, .None)) {
+        return .Err(elf_input.linkError(a, "--also is not for programs with constructors, which run before the choice"))
+      }
+      unit.level = level
+      if let .Err(e) = program.push(unit) { return .Err(.Alloc(e)) }
+    }
+    if (program.isEmpty()) { continue }
+    programs[level - 1] = level == 2 ? "__silk_also_v2_main" : "__silk_also_v3_main"
+    const names = match NewNames.ofAlso(a, program.asMutSlice(), ALSO_PREFIXES[level - 2]) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+    for (var i: usize = 0; i < program.len(); i++) { names.give(&mut program.asMutSlice()[i]) }
+    if let .Err(e) = units.append(&mut program) { return .Err(.Alloc(e)) }
+  }
+  const chooser = match elf_input.chooserUnit(a, CHOOSE, &programs) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+  if let .Err(e) = units.push(chooser) { return .Err(.Alloc(e)) }
+  return .Ok(true)
+}
+
 fn loadNativeInputs<'a>(a: AllocRef, options: &LinkOptions) -> Result<NativeInputs<'a>, ElfLinkError> {
   var units = Vec<InputUnit>.new(a)
   var archives = Vec<ArchiveIndex>.new(a)
@@ -5563,10 +5810,11 @@ fn loadNativeInputs<'a>(a: AllocRef, options: &LinkOptions) -> Result<NativeInpu
     return .Err(elf_input.linkError(a, "-static is not supported together with libraries, archives, run paths or -rdynamic"))
   }
   if (!allowStatic) {
-    const start = match elf_input.startupUnit(a, !options.shared && options.includeStart) {
+    var start = match elf_input.startupUnit(a, !options.shared && options.includeStart) {
       .Ok(u) => u,
       .Err(e) => { return .Err(.Alloc(e)) },
     }
+    if (!options.also.isEmpty()) { startWithChoice(&mut start) }
     match units.push(start) {
       .Ok(_) => {},
       .Err(e) => { return .Err(.Alloc(e)) },
@@ -5602,12 +5850,16 @@ fn loadNativeInputs<'a>(a: AllocRef, options: &LinkOptions) -> Result<NativeInpu
     var u = try parseFile(a, raw, objs[i].asBytes())
     u.leafLoads = leafLoads
     u.leafCalls = leafCalls
+    const own = options.own.asSlice()
+    for (var o: usize = 0; o < own.len && !options.also.isEmpty(); o++) { if (own[o] == i) { u.level = 1 } }
     match units.push(u) {
       .Ok(_) => {},
       .Err(e) => { return .Err(.Alloc(e)) },
     }
     i = i + 1
   }
+
+  if (!options.also.isEmpty()) { _ = try loadAlso(a, options, &mut units) }
 
   var earlierUnits = Vec<InputUnit>.new(a)
   const replaced = options.earlier.files.asSlice()
@@ -5730,6 +5982,7 @@ pub fn linkTable(a: AllocRef, table: &mut FragmentTable, options: &LinkOptions) 
   const inputs = try loadNativeInputs(a, options)
   if let .Err(e) = pruneTable(a, table, &inputs, options) { return .Err(.Alloc(e)) }
   var unit = try elf_input.ingestTable(a, table, options.incremental, relax)
+  if (!options.also.isEmpty()) { unit.level = 1 }
   if (relax) {
     unit.leafLoads = true
     unit.leafCalls = true
