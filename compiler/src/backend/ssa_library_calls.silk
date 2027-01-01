@@ -1,0 +1,1383 @@
+//! Does what a call of the C library would do in another way, where that is known to cost less.
+//!
+//! # When to use
+//! Run [`simplify`] after inlining and a round of simplification, when it is known what a string is and what becomes of
+//! a result, and before copies are expanded.
+//!
+//! # Details
+//! The front end marks the functions (`SymbolFact.Library`): the name has the standard's meaning and type, and the
+//! functions that take their place (`strlen`, `memcpy`, `strchr`, `strcpy`, `stpcpy`, `putchar`, `puts`, `fputc`,
+//! `fputs`, `fwrite`, `calloc`) are the library's too. This is what LLVM does in `LibCallSimplifier` and, for `calloc`,
+//! in `DeadStoreElimination` (`tryFoldIntoCalloc`):
+//!
+//! - Strings that are known: lengths, comparisons, searches, and copies, which become copies of so many bytes.
+//! - Results of which only a part is asked: `strlen(s) == 0` and `strcmp(s, "")` read one byte, and
+//!   `strchr("+-", c) != 0` asks for the bits of a word.
+//! - Formats that only copy: `printf("text\n")` is `puts`, `fprintf(f, "text")` is `fwrite`, `sprintf(d, "%s", s)` is
+//!   `strcpy`. Most only if nobody asks for the result, which would be another.
+//! - `malloc` of bytes that are all cleared at once is `calloc`, which gets cleared pages from the system.
+//!
+//! No block is added or taken away.
+import backend.ssa_byte_classes { KnownData }
+import backend.ssa_data { DataObject, contentsOf, defineReadonlySwitchTable }
+import backend.ssa_function {
+  AbiExtension, Binary, BlockExit, CallingConvention, Cast, ConstantForm, Definition, Instruction, Kind, Operation, ParameterAbi,
+  Predicate, SsaFunction, SymbolFact, none,
+}
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.text { eq as sameBytes }
+test import backend.ssa_data { DataPointer }
+test import backend.ssa_verification as verify
+test import std.mem.allocator { AllocRef }
+test import std.testing { expectEqual, expectNone, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+const UNKNOWN: u64 = ~0u64
+// The longest copy that the emitters get as one instruction.
+const MOST_COPIED: u64 = 64
+const MOST_PRINTED: u64 = 0x7fffffff
+
+enum Called {
+  Other, Strlen, Strcpy, Stpcpy, Memset, Memcmp, Memchr, Strchr, Puts, Fputs, Fwrite, Strcmp, Strncmp, Strrchr, Strcat, Strncat,
+  Strncpy, Strstr, Strpbrk, Printf, Fprintf, Sprintf, Snprintf, Isdigit, Isascii, Toascii, Pow,
+}
+
+// What is known of the values of a function while its calls change.
+owned struct Uses {
+  // For each value from before, how often it is used, and how often in a comparison with zero for equality.
+  all: Vec<usize>,
+  zero: Vec<usize>,
+}
+
+// Where the next instruction goes.
+struct Site {
+  block: usize,
+  at: usize,
+  place: u64,
+}
+
+// The bytes of an object from `start` on.
+struct Text {
+  list: u8,
+  object: usize,
+  start: usize,
+}
+
+fn calledOf(name: &[u8]) -> Called {
+  if (name.len < 3 || name.len > 8) { return Called.Other }
+  if (sameBytes(name, "strlen")) { return Called.Strlen }
+  if (sameBytes(name, "strcmp")) { return Called.Strcmp }
+  if (sameBytes(name, "strncmp")) { return Called.Strncmp }
+  if (sameBytes(name, "strcpy")) { return Called.Strcpy }
+  if (sameBytes(name, "stpcpy")) { return Called.Stpcpy }
+  if (sameBytes(name, "strncpy")) { return Called.Strncpy }
+  if (sameBytes(name, "strchr")) { return Called.Strchr }
+  if (sameBytes(name, "strrchr")) { return Called.Strrchr }
+  if (sameBytes(name, "strcat")) { return Called.Strcat }
+  if (sameBytes(name, "strncat")) { return Called.Strncat }
+  if (sameBytes(name, "strstr")) { return Called.Strstr }
+  if (sameBytes(name, "strpbrk")) { return Called.Strpbrk }
+  if (sameBytes(name, "memset")) { return Called.Memset }
+  if (sameBytes(name, "memcmp")) { return Called.Memcmp }
+  if (sameBytes(name, "memchr")) { return Called.Memchr }
+  if (sameBytes(name, "printf")) { return Called.Printf }
+  if (sameBytes(name, "fprintf")) { return Called.Fprintf }
+  if (sameBytes(name, "sprintf")) { return Called.Sprintf }
+  if (sameBytes(name, "snprintf")) { return Called.Snprintf }
+  if (sameBytes(name, "puts")) { return Called.Puts }
+  if (sameBytes(name, "fputs")) { return Called.Fputs }
+  if (sameBytes(name, "fwrite")) { return Called.Fwrite }
+  if (sameBytes(name, "isdigit")) { return Called.Isdigit }
+  if (sameBytes(name, "isascii")) { return Called.Isascii }
+  if (sameBytes(name, "toascii")) { return Called.Toascii }
+  if (sameBytes(name, "pow") || sameBytes(name, "powf")) { return Called.Pow }
+  return Called.Other
+}
+
+// What the function returns and then takes: an address, a 32-bit number, a word, or a number with a fraction like the
+// result. More may follow.
+fn kindsOf(which: Called) -> &'static [u8] {
+  return match which {
+    Called.Other => "",
+    Called.Strlen => "wa",
+    Called.Strcpy | Called.Stpcpy | Called.Strcat | Called.Strstr | Called.Strpbrk => "aaa",
+    Called.Strncat | Called.Strncpy => "aaaw",
+    Called.Strchr | Called.Strrchr => "aan",
+    Called.Memset | Called.Memchr => "aanw",
+    Called.Memcmp | Called.Strncmp => "naaw",
+    Called.Strcmp | Called.Fputs | Called.Fprintf | Called.Sprintf => "naa",
+    Called.Snprintf => "nawa",
+    Called.Puts | Called.Printf => "na",
+    Called.Fwrite => "wawwa",
+    Called.Isdigit | Called.Isascii | Called.Toascii => "nn",
+    Called.Pow => "fff",
+  }
+}
+
+// Whether the call has the kinds that the function has. The front end looked at the types, but another call of the
+// same name can have come from a pointer.
+fn fits(f: &SsaFunction, inst: &Instruction, which: Called) -> bool {
+  const kinds = kindsOf(which)
+  const operands = f.operandsOfInst(inst)
+  if (kinds.len == 0 || operands.len + 1 < kinds.len) { return false }
+  for (var i = 0usize; i < kinds.len; i++) {
+    const kind = i == 0 ? inst.kind : f.kindOf(operands[i - 1])
+    const isSo = match kinds[i] {
+      'a' => kind.isAddress(),
+      'n' => kind.equals(Kind.integer(32)),
+      'w' => kind.equals(Kind.integer(f.addressBits)),
+      _ => kind.isFloat() && kind.equals(inst.kind),
+    }
+    if (!isSo) { return false }
+  }
+  return true
+}
+
+// Whether a call without a use of its result does nothing.
+fn onlyAsks(which: Called) -> bool {
+  return match which {
+    Called.Strlen | Called.Memcmp | Called.Memchr | Called.Strchr | Called.Strcmp | Called.Strncmp | Called.Strrchr | Called.Strstr
+      | Called.Strpbrk | Called.Isdigit | Called.Isascii | Called.Toascii => true,
+    _ => false,
+  }
+}
+
+fn isZero(f: &SsaFunction, value: u64) -> bool { return f.isBits(value) && f.constantOf(value).low == 0 }
+
+// Counts the uses of every value.
+fn usesOf(f: &SsaFunction) -> Result<Uses, AllocError> {
+  const all = try f.liveUseCounts()
+  var zero = try Vec<usize>.zeroed(f.allocator(), all.len())
+  const counts = zero.asMutSlice()
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const listed = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      const inst = f.instructionRef(listed[i])
+      if (inst.removed) { continue }
+      if let Operation.Compare { predicate } = inst.operation {
+        if (predicate != Predicate.Eq && predicate != Predicate.Ne) { continue }
+        const ops = f.operandsOfInst(inst)
+        if (isZero(f, ops[1])) { counts[@cast<usize>(ops[0])] += 1 } else if (isZero(f, ops[0])) { counts[@cast<usize>(ops[1])] += 1 }
+      }
+    }
+  }
+  return .Ok(Uses { .all = all, .zero = zero })
+}
+
+fn isUnused(f: &SsaFunction, uses: &Uses, id: usize) -> bool {
+  const result = f.instructionRef(id).result
+  return result == none() || *uses.all.at(@cast<usize>(result)) == 0
+}
+
+// Whether the result is only asked to be zero or not.
+fn onlyZero(f: &SsaFunction, uses: &Uses, id: usize) -> bool {
+  const at = @cast<usize>(f.instructionRef(id).result)
+  return *uses.all.at(at) == *uses.zero.at(at)
+}
+
+fn put(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+  for (var i = 0usize; i < operands.len; i++) {
+    const at = @cast<usize>(operands[i])
+    if (at < uses.all.len()) { uses.all.asMutSlice()[at] += 1 }
+  }
+  const made = try f.insertInstruction(site.block, site.at, operation, kind, operands, site.place)
+  site.at += 1
+  return .Ok(made)
+}
+
+fn put1(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, operation: Operation, kind: Kind, a: u64) -> Result<u64, AllocError> {
+  const operands: [1]u64 = { a }
+  return put(f, uses, site, operation, kind, operands[..])
+}
+
+fn put2(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, operation: Operation, kind: Kind, a: u64, b: u64) -> Result<u64, AllocError> {
+  const operands: [2]u64 = { a, b }
+  return put(f, uses, site, operation, kind, operands[..])
+}
+
+// Puts `value` in the place of what call `id` returns, and takes the call away.
+fn become(f: &mut SsaFunction, uses: &mut Uses, id: usize, value: u64) -> Result<bool, AllocError> {
+  const result = f.instructionRef(id).result
+  if (result != none() && value != none()) {
+    const from = @cast<usize>(result)
+    const to = @cast<usize>(value)
+    if (to < uses.all.len()) {
+      const all = *uses.all.at(from)
+      const zero = *uses.zero.at(from)
+      uses.all.asMutSlice()[to] += all
+      uses.zero.asMutSlice()[to] += zero
+    }
+    try f.replaceAllUses(result, value)
+  }
+  f.remove(id)
+  return .Ok(true)
+}
+
+fn becomeNumber(f: &mut SsaFunction, uses: &mut Uses, id: usize, value: u64) -> Result<bool, AllocError> {
+  const kind = f.instructionRef(id).kind
+  if (kind.isUnit()) { return become(f, uses, id, none()) }
+  const number = try f.constant(kind, value)
+  return become(f, uses, id, number)
+}
+
+fn called(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, name: &[u8], fact: SymbolFact, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+  const symbol = try f.symbolIndex(name)
+  if (f.symbolFact(symbol) == SymbolFact.Unknown) { f.setSymbolFact(symbol, fact) }
+  const plain = ParameterAbi.plain()
+  const abis: [4]ParameterAbi = { plain, plain, plain, plain }
+  const abi = try f.addCallAbi(CallingConvention.C, AbiExtension.None, abis[0..operands.len])
+  return put(f, uses, site, Operation.Call { .symbol = symbol, .fixed = ~0usize, .abi = abi, .returnsTwice = false }, kind, operands)
+}
+
+fn byteAt(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, from: u64) -> Result<u64, AllocError> {
+  return put1(f, uses, site, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, Kind.integer(8), from)
+}
+
+// The byte at `from` as a number of `kind`.
+fn numberAt(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, from: u64, kind: Kind) -> Result<u64, AllocError> {
+  const byte = try byteAt(f, uses, site, from)
+  return put1(f, uses, site, Operation.Cast { .operation = Cast.ZExt }, kind, byte)
+}
+
+fn storeByte(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, byte: u64, to: u64, offset: u64) -> Result<bool, AllocError> {
+  const operands: [2]u64 = { byte, to }
+  _ = try put(f, uses, site, Operation.Store { .offset = offset, .alignment = 1, .isVolatile = false }, Kind.unit(), operands[..])
+  return .Ok(true)
+}
+
+fn past(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, from: u64, bytes: u64) -> Result<u64, AllocError> {
+  if (bytes == 0) { return .Ok(from) }
+  return put1(f, uses, site, Operation.Offset { .offset = bytes }, f.addressKind(), from)
+}
+
+// The address of the zero at the end of string `from`.
+fn endOf(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, from: u64) -> Result<u64, AllocError> {
+  const word = Kind.integer(f.addressBits)
+  const given: [1]u64 = { from }
+  const length = try called(f, uses, site, "strlen", SymbolFact.Library, word, given[..])
+  return put2(f, uses, site, Operation.Index { .extent = 0 }, f.addressKind(), from, length)
+}
+
+fn copy(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, to: u64, from: u64, bytes: u64) -> Result<bool, AllocError> {
+  if (bytes == 0) { return .Ok(true) }
+  if (bytes <= MOST_COPIED) {
+    _ = try put2(f, uses, site, Operation.CopyBytes { .size = bytes, .isVolatile = false }, Kind.unit(), to, from)
+    return .Ok(true)
+  }
+  const size = try f.word(bytes)
+  const given: [3]u64 = { to, from, size }
+  _ = try called(f, uses, site, "memcpy", SymbolFact.CopiesBytes, f.addressKind(), given[..])
+  return .Ok(true)
+}
+
+fn clear(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, to: u64, bytes: u64) -> Result<bool, AllocError> {
+  if (bytes == 0) { return .Ok(true) }
+  if (bytes <= MOST_COPIED) {
+    _ = try put1(f, uses, site, Operation.Fill { .byte = 0, .size = bytes, .isVolatile = false }, Kind.unit(), to)
+    return .Ok(true)
+  }
+  const nothing = try f.constant(Kind.integer(32), 0)
+  const size = try f.word(bytes)
+  const given: [3]u64 = { to, nothing, size }
+  _ = try called(f, uses, site, "memset", SymbolFact.Library, f.addressKind(), given[..])
+  return .Ok(true)
+}
+
+fn listOf<'a>(data: &KnownData<'a>, list: u8) -> &'a [DataObject] { return list == 0 ? data.first : list == 1 ? data.second : data.third }
+
+// The object that `value` points into.
+fn textAt(f: &SsaFunction, data: &KnownData, value: u64) -> Option<Text> {
+  if (!f.isConstant(value)) { return .None }
+  const constant = f.constantRef(value)
+  if (constant.form != ConstantForm.Symbol) { return .None }
+  const name = f.symbolName(constant.symbol)
+  for (var list: u8 = 0; list < 3; list++) {
+    const objects = listOf(data, list)
+    for (var i = 0usize; i < objects.len; i++) {
+      const object = &objects[i]
+      if (!sameBytes(object.symbol.asBytes(), name)) { continue }
+      if (!object.readonly || object.local || !object.pointers.isEmpty() || constant.low >= @cast<u64>(object.image.len())) { return .None }
+      return .Some(Text { .list = list, .object = i, .start = @cast<usize>(constant.low) })
+    }
+  }
+  return .None
+}
+
+fn bytesOf<'a>(data: &KnownData<'a>, text: Text) -> &'a [u8] {
+  const objects = listOf(data, text.list)
+  return contentsOf(&objects[text.object])[text.start..]
+}
+
+// How many bytes come before the first zero.
+fn lengthOf(bytes: &[u8]) -> u64 {
+  var length = 0usize
+  while (length < bytes.len && bytes[length] != 0) { length++ }
+  return length == bytes.len ? UNKNOWN : @cast<u64>(length)
+}
+
+// The string at `value` without its zero, if it is known.
+fn stringAt<'a>(f: &SsaFunction, data: &KnownData<'a>, value: u64) -> Option<&'a [u8]> {
+  if let .Some(text) = textAt(f, data, value) {
+    const bytes = bytesOf(data, text)
+    const length = lengthOf(bytes)
+    if (length != UNKNOWN) { return .Some(bytes[0..@cast<usize>(length)]) }
+  }
+  return .None
+}
+
+// How long the string at `value` is, or `UNKNOWN`.
+fn lengthAt(f: &SsaFunction, data: &KnownData, value: u64) -> u64 {
+  if let .Some(text) = stringAt(f, data, value) { return @cast<u64>(text.len) }
+  return UNKNOWN
+}
+
+fn numberOf(f: &SsaFunction, value: u64) -> u64 { return f.isBits(value) ? f.constantOf(value).low : UNKNOWN }
+
+// How many bytes of a slot of this function there are from `value` on, or zero.
+fn roomAt(f: &SsaFunction, value: u64) -> u64 {
+  var at = value
+  var moved: u64 = 0
+  for (var hops = 0usize; hops < 4; hops++) {
+    const id = f.producerOf(at)
+    if (id == NONE) { return 0 }
+    match f.instructionRef(id).operation {
+      Operation.Offset { offset } => {
+        moved += offset
+        at = f.operandsOf(id)[0]
+      },
+      Operation.SlotAddress { slot } => { return moved <= f.slot(slot).size ? f.slot(slot).size - moved : 0 },
+      _ => { return 0 },
+    }
+  }
+  return 0
+}
+
+fn has(text: &[u8], byte: u8) -> usize {
+  for (var i = 0usize; i < text.len; i++) { if (text[i] == byte) { return i } }
+  return NONE
+}
+
+fn compareTexts(left: &[u8], right: &[u8], bound: u64) -> u64 {
+  for (var i = 0usize; @cast<u64>(i) < bound; i++) {
+    const a = i < left.len ? left[i] : 0u8
+    const b = i < right.len ? right[i] : 0u8
+    if (a != b) { return a < b ? ~0u64 : 1 }
+    if (a == 0) { break }
+  }
+  return 0
+}
+
+// `optimizeStrCmp` and `optimizeStrNCmp`. `bound` is how many bytes are compared at most, or `UNKNOWN`.
+fn comparison(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize, bound: u64) -> Result<bool, AllocError> {
+  const left = f.operandsOf(id)[0]
+  const right = f.operandsOf(id)[1]
+  if (left == right || bound == 0) { return becomeNumber(f, uses, id, 0) }
+  const kind = f.instructionRef(id).kind
+  const a = stringAt(f, data, left)
+  const b = stringAt(f, data, right)
+  if let .Some(textA) = a {
+    if let .Some(textB) = b { return becomeNumber(f, uses, id, compareTexts(textA, textB, bound)) }
+  }
+  const lengthA = lengthAt(f, data, left)
+  const lengthB = lengthAt(f, data, right)
+  const subtract = Operation.Binary { .operation = Binary.Sub }
+  if (bound == 1) {
+    const one = try numberAt(f, uses, site, left, kind)
+    const other = try numberAt(f, uses, site, right, kind)
+    const difference = try put2(f, uses, site, subtract, kind, one, other)
+    return become(f, uses, id, difference)
+  }
+  if (lengthB == 0) {
+    const first = try numberAt(f, uses, site, left, kind)
+    return become(f, uses, id, first)
+  }
+  if (lengthA == 0) {
+    const first = try numberAt(f, uses, site, right, kind)
+    const nothing = try f.constant(kind, 0)
+    const negated = try put2(f, uses, site, subtract, kind, nothing, first)
+    return become(f, uses, id, negated)
+  }
+  // With room for the whole string on the other side, the bytes past its end may be read too.
+  if ((lengthA == UNKNOWN && lengthB == UNKNOWN) || !onlyZero(f, uses, id)) { return .Ok(false) }
+  var bytes = (lengthB == UNKNOWN ? lengthA : lengthB) + 1
+  if (bytes > bound) { bytes = bound }
+  if (roomAt(f, lengthB == UNKNOWN ? right : left) < bytes) { return .Ok(false) }
+  const size = try f.word(bytes)
+  const given: [3]u64 = { left, right, size }
+  const answer = try called(f, uses, site, "memcmp", SymbolFact.ComparesBytes, kind, given[..])
+  return become(f, uses, id, answer)
+}
+
+// Puts `flag`, or its opposite, in the place of each comparison of `value` with `other` for equality.
+fn answerTests(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, value: u64, other: u64, flag: u64) -> Result<bool, AllocError> {
+  var opposite = none()
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+      const id = *f.block(b).instructions.at(i)
+      if (f.instructionRef(id).removed) { continue }
+      if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+        if (predicate != Predicate.Eq && predicate != Predicate.Ne) { continue }
+        const ops = f.operandsOf(id)
+        const against = ops[0] == value ? ops[1] : ops[1] == value ? ops[0] : none()
+        if (against == none() || (other == none() ? !isZero(f, against) : against != other)) { continue }
+        var answer = flag
+        if (predicate == Predicate.Ne) {
+          if (opposite == none()) {
+            const yes = try f.constant(Kind.flag(), 1)
+            opposite = try put2(f, uses, site, Operation.Binary { .operation = Binary.Xor }, Kind.flag(), flag, yes)
+          }
+          answer = opposite
+        }
+        _ = try become(f, uses, id, answer)
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+// How often `value` is compared with `other` for equality, and not used otherwise, or zero.
+fn onlyComparedWith(f: &SsaFunction, uses: &Uses, id: usize, other: u64) -> bool {
+  const value = f.instructionRef(id).result
+  const wanted = *uses.all.at(@cast<usize>(value))
+  if (wanted == 0 || wanted == *uses.zero.at(@cast<usize>(value)) || f.isConstant(other)) { return false }
+  var found = 0usize
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const listed = f.block(b).instructions.asSlice()
+    for (var i = 0usize; i < listed.len; i++) {
+      const inst = f.instructionRef(listed[i])
+      if let Operation.Compare { predicate } = inst.operation {
+        const ops = f.operandsOfInst(inst)
+        if (inst.removed || (predicate != Predicate.Eq && predicate != Predicate.Ne)) { continue }
+        if ((ops[0] == value && ops[1] == other) || (ops[1] == value && ops[0] == other)) { found++ }
+      }
+    }
+  }
+  return found == wanted
+}
+
+// Whether the first byte at `from` is `byte`, of which only the low eight bits count.
+fn startsWith(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, from: u64, byte: u64) -> Result<u64, AllocError> {
+  const first = try byteAt(f, uses, site, from)
+  const small = try put1(f, uses, site, Operation.Cast { .operation = Cast.Trunc }, Kind.integer(8), byte)
+  return put2(f, uses, site, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), first, small)
+}
+
+// The bytes of a set, by their bits.
+struct Members {
+  bits: [4]u64,
+}
+
+fn membersOf(text: &[u8]) -> Members {
+  var bits: [4]u64 = { 0, 0, 0, 0 }
+  for (var i = 0usize; i < text.len; i++) { bits[@cast<usize>(text[i] >> 6)] |= 1u64 << @cast<u32>(text[i] & 63) }
+  return Members { .bits = bits }
+}
+
+fn isMember(set: &Members, byte: u64) -> bool { return ((set.bits[@cast<usize>(byte >> 6)] >> @cast<u32>(byte & 63)) & 1) != 0 }
+
+fn lowByte(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, byte: u64) -> Result<u64, AllocError> {
+  const kind = f.kindOf(byte)
+  const mask = try f.constant(kind, 255)
+  return put2(f, uses, site, Operation.Binary { .operation = Binary.And }, kind, byte, mask)
+}
+
+// The flag for the low eight bits of `byte` being one of `set`, or `none()` if that would take too much. One
+// question is for two bytes that differ by less than 64 and all between them, which fit a word, or for a run of them. A
+// zero may have one of its own: `strchr` finds the one that ends the string.
+fn isOneOf(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, byte: u64, set: &Members) -> Result<u64, AllocError> {
+  const kind = f.kindOf(byte)
+  const wide = Kind.integer(64)
+  var answer = none()
+  var low: u64 = 0
+  var high: u64 = 255
+  while (high > 0 && !isMember(set, high)) { high-- }
+  if (high >= 64 && isMember(set, 0)) {
+    low = 1
+    while (!isMember(set, low)) { low++ }
+  } else if (high >= 64) {
+    while (!isMember(set, low)) { low++ }
+  }
+  if (high - low >= 64) { return .Ok(none()) }
+  const number = try lowByte(f, uses, site, byte)
+  if (high >= 64 && isMember(set, 0)) {
+    const nothing = try f.constant(kind, 0)
+    answer = try put2(f, uses, site, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), number, nothing)
+  }
+  var isRun = true
+  var field: u64 = 0
+  for (var at = low; at <= high; at++) {
+    if (isMember(set, at)) { field |= 1u64 << @cast<u32>(at - low) } else { isRun = false }
+  }
+  var moved = number
+  if (low != 0) {
+    const from = try f.constant(kind, 0u64 - low)
+    moved = try put2(f, uses, site, Operation.Binary { .operation = Binary.Add }, kind, number, from)
+  }
+  const last = try f.constant(kind, high - low)
+  var inside = try put2(f, uses, site, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), moved, last)
+  if (!isRun) {
+    const count = try put1(f, uses, site, Operation.Cast { .operation = Cast.ZExt }, wide, moved)
+    const mask = try f.constant(wide, 63)
+    const within = try put2(f, uses, site, Operation.Binary { .operation = Binary.And }, wide, count, mask)
+    const all = try f.constant(wide, field)
+    const shifted = try put2(f, uses, site, Operation.Binary { .operation = Binary.LShr }, wide, all, within)
+    const bit = try put1(f, uses, site, Operation.Cast { .operation = Cast.Trunc }, Kind.flag(), shifted)
+    inside = try put2(f, uses, site, Operation.Binary { .operation = Binary.And }, Kind.flag(), inside, bit)
+  }
+  if (answer == none()) { return .Ok(inside) }
+  return put2(f, uses, site, Operation.Binary { .operation = Binary.Or }, Kind.flag(), answer, inside)
+}
+
+// `optimizeMemChr`, and for the bytes of a known string with its zero also `optimizeStrChr`. `count` is none for the latter.
+fn search(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize, count: u64) -> Result<bool, AllocError> {
+  const from = f.operandsOf(id)[0]
+  const byte = f.operandsOf(id)[1]
+  const nowhere = try f.null()
+  const size = count == none() ? UNKNOWN : numberOf(f, count)
+  if (size == 0) { return become(f, uses, id, nowhere) }
+  if (size == 1) {
+    const isThere = try startsWith(f, uses, site, from, byte)
+    const ways: [3]u64 = { isThere, from, nowhere }
+    const found = try put(f, uses, site, Operation.Select, f.addressKind(), ways[..])
+    return become(f, uses, id, found)
+  }
+  if let .Some(text) = textAt(f, data, from) {
+    var bytes = bytesOf(data, text)
+    if (count == none()) {
+      const length = lengthOf(bytes)
+      if (length == UNKNOWN) { return .Ok(false) }
+      bytes = bytes[0..@cast<usize>(length) + 1]
+    }
+    const sought = numberOf(f, byte)
+    if (sought != UNKNOWN) {
+      const at = has(bytes, @cast<u8>(sought & 255))
+      if (at == NONE) { return become(f, uses, id, nowhere) }
+      if (count != none() && size == UNKNOWN) { return .Ok(false) }
+      if (size <= @cast<u64>(at)) { return become(f, uses, id, nowhere) }
+      const found = try past(f, uses, site, from, @cast<u64>(at))
+      return become(f, uses, id, found)
+    }
+    if (count != none()) {
+      if (size > @cast<u64>(bytes.len)) { return .Ok(false) }
+      bytes = bytes[0..@cast<usize>(size)]
+    }
+    if (!onlyZero(f, uses, id)) { return .Ok(false) }
+    const set = membersOf(bytes)
+    const isThere = try isOneOf(f, uses, site, byte, &set)
+    if (isThere == none()) { return .Ok(false) }
+    const yes = try f.constant(Kind.flag(), 1)
+    const isMissing = try put2(f, uses, site, Operation.Binary { .operation = Binary.Xor }, Kind.flag(), isThere, yes)
+    _ = try answerTests(f, uses, site, f.instructionRef(id).result, none(), isMissing)
+    return become(f, uses, id, none())
+  }
+  return .Ok(false)
+}
+
+fn strchr(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  const from = f.operandsOf(id)[0]
+  const byte = f.operandsOf(id)[1]
+  if (try search(f, uses, data, site, id, none())) { return .Ok(true) }
+  if (onlyComparedWith(f, uses, id, from)) {
+    const isThere = try startsWith(f, uses, site, from, byte)
+    _ = try answerTests(f, uses, site, f.instructionRef(id).result, from, isThere)
+    return become(f, uses, id, none())
+  }
+  const sought = numberOf(f, byte)
+  if (sought == UNKNOWN || (sought & 255) != 0) { return .Ok(false) }
+  // The zero at the end is always there.
+  if (onlyZero(f, uses, id)) { return becomeNumber(f, uses, id, 1) }
+  const end = try endOf(f, uses, site, from)
+  return become(f, uses, id, end)
+}
+
+fn strrchr(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  const from = f.operandsOf(id)[0]
+  const sought = numberOf(f, f.operandsOf(id)[1])
+  if (sought == UNKNOWN) { return .Ok(false) }
+  if let .Some(text) = stringAt(f, data, from) {
+    var at = text.len + 1
+    while (at > 0 && (at > text.len ? 0u8 : text[at - 1]) != @cast<u8>(sought & 255)) { at-- }
+    if (at == 0) { return becomeNumber(f, uses, id, 0) }
+    const found = try past(f, uses, site, from, @cast<u64>(at - 1))
+    return become(f, uses, id, found)
+  }
+  if ((sought & 255) != 0) { return .Ok(false) }
+  const end = try endOf(f, uses, site, from)
+  return become(f, uses, id, end)
+}
+
+// `optimizeStrLen`.
+fn strlen(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  const from = f.operandsOf(id)[0]
+  const length = lengthAt(f, data, from)
+  if (length != UNKNOWN) { return becomeNumber(f, uses, id, length) }
+  const kind = f.instructionRef(id).kind
+  if (onlyZero(f, uses, id)) {
+    const first = try numberAt(f, uses, site, from, kind)
+    return become(f, uses, id, first)
+  }
+  const chosen = f.producerOf(from)
+  if (chosen == NONE) { return .Ok(false) }
+  if let Operation.Select = f.instructionRef(chosen).operation {
+    const condition = f.operandsOf(chosen)[0]
+    const yes = lengthAt(f, data, f.operandsOf(chosen)[1])
+    const no = lengthAt(f, data, f.operandsOf(chosen)[2])
+    if (yes == UNKNOWN || no == UNKNOWN) { return .Ok(false) }
+    const one = try f.constant(kind, yes)
+    const other = try f.constant(kind, no)
+    const ways: [3]u64 = { condition, one, other }
+    const picked = try put(f, uses, site, Operation.Select, kind, ways[..])
+    return become(f, uses, id, picked)
+  }
+  return .Ok(false)
+}
+
+// `optimizeStrCpy` and `optimizeStpCpy`. The latter returns where the copy ends.
+fn strcpy(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize, toEnd: bool) -> Result<bool, AllocError> {
+  const to = f.operandsOf(id)[0]
+  const from = f.operandsOf(id)[1]
+  if (to == from && !toEnd) { return become(f, uses, id, to) }
+  const length = lengthAt(f, data, from)
+  if (length == UNKNOWN) {
+    if (!toEnd || !isUnused(f, uses, id)) { return .Ok(false) }
+    const given: [2]u64 = { to, from }
+    _ = try called(f, uses, site, "strcpy", SymbolFact.Library, f.addressKind(), given[..])
+    return become(f, uses, id, none())
+  }
+  _ = try copy(f, uses, site, to, from, length + 1)
+  const end = toEnd && !isUnused(f, uses, id) ? try past(f, uses, site, to, length) : to
+  return become(f, uses, id, end)
+}
+
+// `optimizeStrCat` and `optimizeStrNCat`.
+fn strcat(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize, bound: u64) -> Result<bool, AllocError> {
+  const to = f.operandsOf(id)[0]
+  const from = f.operandsOf(id)[1]
+  const length = lengthAt(f, data, from)
+  if (bound == 0 || length == 0) { return become(f, uses, id, to) }
+  if (length == UNKNOWN || bound < length) { return .Ok(false) }
+  const end = try endOf(f, uses, site, to)
+  _ = try copy(f, uses, site, end, from, length + 1)
+  return become(f, uses, id, to)
+}
+
+// `optimizeStringNCpy`. What is left after the string is cleared.
+fn strncpy(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  const to = f.operandsOf(id)[0]
+  const from = f.operandsOf(id)[1]
+  const bound = numberOf(f, f.operandsOf(id)[2])
+  if (bound == UNKNOWN) { return .Ok(false) }
+  if (bound == 1) {
+    const byte = try byteAt(f, uses, site, from)
+    _ = try storeByte(f, uses, site, byte, to, 0)
+  } else if (bound != 0) {
+    const length = lengthAt(f, data, from)
+    if (length == UNKNOWN) { return .Ok(false) }
+    // With its zero, if there is room.
+    const copied = length < bound ? length + 1 : bound
+    _ = try copy(f, uses, site, to, from, copied)
+    const rest = try past(f, uses, site, to, copied)
+    _ = try clear(f, uses, site, rest, bound - copied)
+  }
+  return become(f, uses, id, to)
+}
+
+// Searches for one byte in place of call `id`.
+fn character(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize, from: u64, byte: u8) -> Result<bool, AllocError> {
+  const sought = try f.constant(Kind.integer(32), @cast<u64>(byte))
+  const given: [2]u64 = { from, sought }
+  const found = try called(f, uses, site, "strchr", SymbolFact.Library, f.addressKind(), given[..])
+  return become(f, uses, id, found)
+}
+
+fn strstr(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  const from = f.operandsOf(id)[0]
+  const other = f.operandsOf(id)[1]
+  if (from == other) { return become(f, uses, id, from) }
+  if let .Some(text) = stringAt(f, data, other) {
+    if (text.len == 0) { return become(f, uses, id, from) }
+    if (text.len != 1) { return .Ok(false) }
+    return character(f, uses, site, id, from, text[0])
+  }
+  return .Ok(false)
+}
+
+fn strpbrk(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  const from = f.operandsOf(id)[0]
+  if (lengthAt(f, data, from) == 0) { return becomeNumber(f, uses, id, 0) }
+  if let .Some(text) = stringAt(f, data, f.operandsOf(id)[1]) {
+    if (text.len == 0) { return becomeNumber(f, uses, id, 0) }
+    if (text.len == 1) { return character(f, uses, site, id, from, text[0]) }
+  }
+  return .Ok(false)
+}
+
+fn isNumber(f: &SsaFunction, value: u64) -> bool { return f.kindOf(value).equals(Kind.integer(32)) }
+
+fn putchar(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize, byte: u64) -> Result<bool, AllocError> {
+  const given: [1]u64 = { byte }
+  _ = try called(f, uses, site, "putchar", SymbolFact.Library, Kind.integer(32), given[..])
+  return become(f, uses, id, none())
+}
+
+fn puts(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize, text: u64) -> Result<bool, AllocError> {
+  const given: [1]u64 = { text }
+  _ = try called(f, uses, site, "puts", SymbolFact.Library, Kind.integer(32), given[..])
+  return become(f, uses, id, none())
+}
+
+// Prints `text`, which ends with a line feed or is one character, if there is a function for that.
+fn printText(
+  f: &mut SsaFunction, uses: &mut Uses, tables: &mut Vec<DataObject>, canHold: bool, site: &mut Site, id: usize, text: &[u8],
+) -> Result<bool, AllocError> {
+  if (text.len == 0) { return become(f, uses, id, none()) }
+  if (text.len == 1) {
+    const byte = try f.constant(Kind.integer(32), @cast<u64>(text[0]))
+    return putchar(f, uses, site, id, byte)
+  }
+  if (!canHold || text[text.len - 1] != '\n') { return .Ok(false) }
+  var line = try ByteBuf.fromSlice(f.allocator(), text[0..text.len - 1])
+  try line.push(0)
+  const name = try defineReadonlySwitchTable(f.allocator(), tables, line, 1)
+  const address = try f.definedSymbolAddress(name.asBytes(), 0, false)
+  return puts(f, uses, site, id, address)
+}
+
+// `optimizePrintFString`.
+fn printf(
+  f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, tables: &mut Vec<DataObject>, canHold: bool, site: &mut Site, id: usize,
+) -> Result<bool, AllocError> {
+  const given = f.operandsOf(id).len
+  if let .Some(format) = stringAt(f, data, f.operandsOf(id)[0]) {
+    if (format.len == 0) { return becomeNumber(f, uses, id, 0) }
+    if (!isUnused(f, uses, id)) { return .Ok(false) }
+    if (has(format, '%') == NONE) { return printText(f, uses, tables, canHold, site, id, format) }
+    if (sameBytes(format, "%%")) { return printText(f, uses, tables, canHold, site, id, format[0..1]) }
+    if (given < 2) { return .Ok(false) }
+    const value = f.operandsOf(id)[1]
+    if (sameBytes(format, "%c") && isNumber(f, value)) { return putchar(f, uses, site, id, value) }
+    if (!f.kindOf(value).isAddress()) { return .Ok(false) }
+    if (sameBytes(format, "%s\n")) { return puts(f, uses, site, id, value) }
+    if (sameBytes(format, "%s")) {
+      if let .Some(text) = stringAt(f, data, value) { return printText(f, uses, tables, canHold, site, id, text) }
+    }
+  }
+  return .Ok(false)
+}
+
+fn fputc(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize, byte: u64, file: u64) -> Result<bool, AllocError> {
+  const given: [2]u64 = { byte, file }
+  _ = try called(f, uses, site, "fputc", SymbolFact.Library, Kind.integer(32), given[..])
+  return become(f, uses, id, none())
+}
+
+// Writes the `text` at `from`, in place of call `id` without a result.
+fn writeText(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize, from: u64, text: &[u8], file: u64) -> Result<bool, AllocError> {
+  if (text.len == 0) { return become(f, uses, id, none()) }
+  if (text.len == 1) {
+    const byte = try f.constant(Kind.integer(32), @cast<u64>(text[0]))
+    return fputc(f, uses, site, id, byte, file)
+  }
+  const word = Kind.integer(f.addressBits)
+  const size = try f.constant(word, @cast<u64>(text.len))
+  const one = try f.constant(word, 1)
+  const given: [4]u64 = { from, size, one, file }
+  _ = try called(f, uses, site, "fwrite", SymbolFact.Library, word, given[..])
+  return become(f, uses, id, none())
+}
+
+// `optimizeFPuts`.
+fn fputs(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  if (!isUnused(f, uses, id)) { return .Ok(false) }
+  const from = f.operandsOf(id)[0]
+  const file = f.operandsOf(id)[1]
+  if let .Some(text) = stringAt(f, data, from) { return writeText(f, uses, site, id, from, text, file) }
+  return .Ok(false)
+}
+
+// `optimizeFPrintFString`.
+fn fprintf(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  if (!isUnused(f, uses, id)) { return .Ok(false) }
+  const file = f.operandsOf(id)[0]
+  const from = f.operandsOf(id)[1]
+  if let .Some(format) = stringAt(f, data, from) {
+    if (has(format, '%') == NONE) { return writeText(f, uses, site, id, from, format, file) }
+    if (f.operandsOf(id).len < 3) { return .Ok(false) }
+    const value = f.operandsOf(id)[2]
+    if (sameBytes(format, "%c") && isNumber(f, value)) { return fputc(f, uses, site, id, value, file) }
+    if (!sameBytes(format, "%s") || !f.kindOf(value).isAddress()) { return .Ok(false) }
+    if let .Some(text) = stringAt(f, data, value) { return writeText(f, uses, site, id, value, text, file) }
+    const given: [2]u64 = { value, file }
+    _ = try called(f, uses, site, "fputs", SymbolFact.Library, Kind.integer(32), given[..])
+    return become(f, uses, id, none())
+  }
+  return .Ok(false)
+}
+
+// `optimizeFWrite`.
+fn fwrite(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  const size = numberOf(f, f.operandsOf(id)[1])
+  const count = numberOf(f, f.operandsOf(id)[2])
+  if (size == 0 || count == 0) { return becomeNumber(f, uses, id, 0) }
+  if (size != 1 || count != 1 || !isUnused(f, uses, id)) { return .Ok(false) }
+  const file = f.operandsOf(id)[3]
+  const from = f.operandsOf(id)[0]
+  const byte = try numberAt(f, uses, site, from, Kind.integer(32))
+  return fputc(f, uses, site, id, byte, file)
+}
+
+// Puts the `length` bytes at `from` and a zero to `to`, but not more than `bound` bytes.
+fn printInto(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize, to: u64, from: u64, length: u64, bound: u64) -> Result<bool, AllocError> {
+  if (length > MOST_PRINTED) { return .Ok(false) }
+  if (bound > length) {
+    _ = try copy(f, uses, site, to, from, length + 1)
+  } else if (bound != 0) {
+    _ = try copy(f, uses, site, to, from, bound - 1)
+    const end = try f.constant(Kind.integer(8), 0)
+    _ = try storeByte(f, uses, site, end, to, bound - 1)
+  }
+  return becomeNumber(f, uses, id, length)
+}
+
+// `optimizeSPrintFString` and, for a `bound`, `optimizeSnPrintFString`.
+fn sprintf(f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, site: &mut Site, id: usize, bound: u64, first: usize) -> Result<bool, AllocError> {
+  const to = f.operandsOf(id)[0]
+  const from = f.operandsOf(id)[first]
+  const isBound = first == 2
+  if let .Some(format) = stringAt(f, data, from) {
+    if (has(format, '%') == NONE) { return printInto(f, uses, site, id, to, from, @cast<u64>(format.len), bound) }
+    if (f.operandsOf(id).len != first + 2) { return .Ok(false) }
+    const value = f.operandsOf(id)[first + 1]
+    if (sameBytes(format, "%c") && isNumber(f, value)) {
+      if (bound > 1) {
+        const byte = try put1(f, uses, site, Operation.Cast { .operation = Cast.Trunc }, Kind.integer(8), value)
+        _ = try storeByte(f, uses, site, byte, to, 0)
+      }
+      if (bound > 0) {
+        const end = try f.constant(Kind.integer(8), 0)
+        _ = try storeByte(f, uses, site, end, to, bound > 1 ? 1u64 : 0u64)
+      }
+      return becomeNumber(f, uses, id, 1)
+    }
+    if (!sameBytes(format, "%s") || !f.kindOf(value).isAddress()) { return .Ok(false) }
+    const length = lengthAt(f, data, value)
+    if (length != UNKNOWN) { return printInto(f, uses, site, id, to, value, length, bound) }
+    if (isBound) { return .Ok(false) }
+    const given: [2]u64 = { to, value }
+    if (isUnused(f, uses, id)) {
+      _ = try called(f, uses, site, "strcpy", SymbolFact.Library, f.addressKind(), given[..])
+      return become(f, uses, id, none())
+    }
+    const word = Kind.integer(f.addressBits)
+    const end = try called(f, uses, site, "stpcpy", SymbolFact.Library, f.addressKind(), given[..])
+    const last = try put1(f, uses, site, Operation.Cast { .operation = Cast.PtrToInt }, word, end)
+    const start = try put1(f, uses, site, Operation.Cast { .operation = Cast.PtrToInt }, word, to)
+    const many = try put2(f, uses, site, Operation.Binary { .operation = Binary.Sub }, word, last, start)
+    const kind = f.instructionRef(id).kind
+    const count = f.addressBits == kind.bits ? many : try put1(f, uses, site, Operation.Cast { .operation = Cast.Trunc }, kind, many)
+    return become(f, uses, id, count)
+  }
+  return .Ok(false)
+}
+
+// `optimizePow`, as far as the result is the same bit for bit.
+fn pow(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize) -> Result<bool, AllocError> {
+  if (f.isStrictFloat()) { return .Ok(false) }
+  const base = f.operandsOf(id)[0]
+  const power = f.operandsOf(id)[1]
+  const kind = f.instructionRef(id).kind
+  const one = try f.constant(kind, 0x3ff0000000000000)
+  if (base == one) { return become(f, uses, id, one) }
+  if (!f.isBits(power)) { return .Ok(false) }
+  const bits = f.constantOf(power).low
+  const two = try f.constant(kind, 0x4000000000000000)
+  const less = try f.constant(kind, 0xbff0000000000000)
+  const isNothing = kind.bits == 32 ? (bits & 0x7fffffff) == 0 : (bits << 1) == 0
+  if (isNothing) { return become(f, uses, id, one) }
+  if (power == one) { return become(f, uses, id, base) }
+  if (power == two) {
+    const square = try put2(f, uses, site, Operation.Binary { .operation = Binary.Mul }, kind, base, base)
+    return become(f, uses, id, square)
+  }
+  if (power == less) {
+    const inverse = try put2(f, uses, site, Operation.Binary { .operation = Binary.SDiv }, kind, one, base)
+    return become(f, uses, id, inverse)
+  }
+  return .Ok(false)
+}
+
+// The value that `address` is some bytes past.
+fn startOf(f: &SsaFunction, address: u64) -> u64 {
+  var at = address
+  for (var hops = 0usize; hops < 8; hops++) {
+    const id = f.producerOf(at)
+    if (id == NONE) { return at }
+    match f.instructionRef(id).operation {
+      Operation.Offset { .. } | Operation.Index { .. } => { at = f.operandsOf(id)[0] },
+      _ => { return at },
+    }
+  }
+  return at
+}
+
+// Whether `id`, which runs after the memory of `made` came from the library, may write to that. Everything that
+// was an address before is none into it.
+fn mayWriteTo(f: &SsaFunction, id: usize) -> bool {
+  const inst = f.instructionRef(id)
+  if let Operation.Store { isVolatile, .. } = inst.operation {
+    const start = startOf(f, f.operandsOfInst(inst)[1])
+    if (isVolatile) { return true }
+    if (f.isConstant(start)) { return false }
+    const from = f.producerOf(start)
+    if (from == NONE) { return f.valueRef(start).definition != Definition.Argument }
+    if let Operation.SlotAddress { .. } = f.instructionRef(from).operation { return false }
+    return true
+  }
+  return match inst.operation {
+    Operation.Load { isVolatile, .. } => isVolatile,
+    Operation.Binary { .. } | Operation.Compare { .. } | Operation.Cast { .. } | Operation.Select | Operation.Offset { .. }
+      | Operation.Index { .. } | Operation.SlotAddress { .. } | Operation.Negate | Operation.Count { .. } | Operation.Extreme { .. } => false,
+    _ => true,
+  }
+}
+
+// Where `id` is in its block.
+fn positionOf(f: &SsaFunction, id: usize) -> usize {
+  const listed = f.block(f.instructionRef(id).block).instructions.asSlice()
+  for (var i = 0usize; i < listed.len; i++) { if (listed[i] == id) { return i } }
+  return NONE
+}
+
+fn noneWrites(f: &SsaFunction, block: usize, from: usize, to: usize) -> bool {
+  const listed = f.block(block).instructions.asSlice()
+  for (var i = from; i < to && i < listed.len; i++) {
+    if (!f.instructionRef(listed[i]).removed && mayWriteTo(f, listed[i])) { return false }
+  }
+  return true
+}
+
+// How many edges lead to `block`.
+fn waysTo(f: &SsaFunction, block: usize) -> usize {
+  var ways = 0usize
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const edges = f.block(b).edges.asSlice()
+    for (var e = 0usize; e < edges.len; e++) { if (edges[e].block == block) { ways++ } }
+  }
+  return ways
+}
+
+// Whether the block of `made` ends with the question whether `made` is null and goes on in `block` if not.
+fn goesOnWhenThere(f: &SsaFunction, made: u64, from: usize, block: usize) -> bool {
+  if let BlockExit.Branch = f.block(from).exit {} else { return false }
+  const asked = f.producerOf(f.block(from).value)
+  if (asked == NONE) { return false }
+  if let Operation.Compare { predicate } = f.instructionRef(asked).operation {
+    const ops = f.operandsOf(asked)
+    if (!((ops[0] == made && isZero(f, ops[1])) || (ops[1] == made && isZero(f, ops[0])))) { return false }
+    const way = predicate == Predicate.Ne ? 0usize : predicate == Predicate.Eq ? 1usize : 2usize
+    return way < 2 && f.block(from).edges.at(way).block == block && waysTo(f, block) == 1
+  }
+  return false
+}
+
+// `tryFoldIntoCalloc`: clears memory of `malloc` by asking `calloc` for it. Memory of `calloc` is clear already.
+fn memset(f: &mut SsaFunction, uses: &mut Uses, site: &mut Site, id: usize, size: u64) -> Result<bool, AllocError> {
+  const to = f.operandsOf(id)[0]
+  if (sameBytes(f.name(), "calloc")) { return .Ok(false) }
+  const made = f.producerOf(to)
+  if (made == NONE) { return .Ok(false) }
+  var isClear = false
+  if let Operation.Call { symbol, .. } = f.instructionRef(made).operation {
+    if (f.symbolFact(symbol) != SymbolFact.Library) { return .Ok(false) }
+    isClear = sameBytes(f.symbolName(symbol), "calloc")
+    if (!isClear && (!sameBytes(f.symbolName(symbol), "malloc") || f.operandsOf(made)[0] != size)) { return .Ok(false) }
+  } else { return .Ok(false) }
+  const block = f.instructionRef(made).block
+  const after = positionOf(f, made) + 1
+  if (block == site.block) {
+    if (!noneWrites(f, block, after, site.at)) { return .Ok(false) }
+  } else {
+    if (!goesOnWhenThere(f, to, block, site.block)) { return .Ok(false) }
+    if (!noneWrites(f, block, after, f.block(block).instructions.len()) || !noneWrites(f, site.block, 0, site.at)) { return .Ok(false) }
+  }
+  if (!isClear) {
+    var start: Site = { .block = block, .at = after, .place = f.instructionRef(made).place }
+    const one = try f.constant(f.kindOf(size), 1)
+    const given: [2]u64 = { one, size }
+    const clean = try called(f, uses, &mut start, "calloc", SymbolFact.Library, f.addressKind(), given[..])
+    _ = try become(f, uses, made, clean)
+    if (block == site.block) { site.at += 1 }
+    return become(f, uses, id, clean)
+  }
+  return become(f, uses, id, to)
+}
+
+fn simplifyOne(
+  f: &mut SsaFunction, uses: &mut Uses, data: &KnownData, tables: &mut Vec<DataObject>, canHold: bool, isSmall: bool, site: &mut Site, id: usize, which: Called,
+) -> Result<bool, AllocError> {
+  if (onlyAsks(which) && isUnused(f, uses, id)) { return become(f, uses, id, none()) }
+  return match which {
+    Called.Strlen => strlen(f, uses, data, site, id),
+    Called.Strcmp => comparison(f, uses, data, site, id, UNKNOWN),
+    Called.Strncmp => {
+      const bound = numberOf(f, f.operandsOf(id)[2])
+      if (bound == UNKNOWN) { return .Ok(false) }
+      return comparison(f, uses, data, site, id, bound)
+    },
+    Called.Memcmp => {
+      const size = numberOf(f, f.operandsOf(id)[2])
+      if (size > 1 && f.operandsOf(id)[0] != f.operandsOf(id)[1]) { return .Ok(false) }
+      return comparison(f, uses, data, site, id, size)
+    },
+    Called.Strchr => strchr(f, uses, data, site, id),
+    Called.Strrchr => strrchr(f, uses, data, site, id),
+    Called.Memchr => {
+      const count = f.operandsOf(id)[2]
+      return search(f, uses, data, site, id, count)
+    },
+    Called.Strcpy => strcpy(f, uses, data, site, id, false),
+    Called.Stpcpy => strcpy(f, uses, data, site, id, true),
+    Called.Strncpy => strncpy(f, uses, data, site, id),
+    Called.Strcat => strcat(f, uses, data, site, id, UNKNOWN),
+    Called.Strncat => {
+      const bound = numberOf(f, f.operandsOf(id)[2])
+      if (bound == UNKNOWN) { return .Ok(false) }
+      return strcat(f, uses, data, site, id, bound)
+    },
+    Called.Strstr => strstr(f, uses, data, site, id),
+    Called.Strpbrk => strpbrk(f, uses, data, site, id),
+    Called.Memset => {
+      const size = f.operandsOf(id)[2]
+      if (!isZero(f, f.operandsOf(id)[1])) { return .Ok(false) }
+      return memset(f, uses, site, id, size)
+    },
+    Called.Printf => printf(f, uses, data, tables, canHold, site, id),
+    Called.Fprintf => fprintf(f, uses, data, site, id),
+    Called.Sprintf => sprintf(f, uses, data, site, id, UNKNOWN, 1),
+    Called.Snprintf => {
+      const bound = numberOf(f, f.operandsOf(id)[1])
+      if (bound > MOST_PRINTED) { return .Ok(false) }
+      return sprintf(f, uses, data, site, id, bound, 2)
+    },
+    Called.Puts => {
+      if (!isUnused(f, uses, id) || lengthAt(f, data, f.operandsOf(id)[0]) != 0) { return .Ok(false) }
+      const byte = try f.constant(Kind.integer(32), 10)
+      return putchar(f, uses, site, id, byte)
+    },
+    Called.Fputs => isSmall ? .Ok(false) : fputs(f, uses, data, site, id),
+    Called.Fwrite => fwrite(f, uses, site, id),
+    Called.Isdigit => {
+      const kind = f.instructionRef(id).kind
+      const given = f.operandsOf(id)[0]
+      const least = try f.constant(kind, 0u64 - 48)
+      const most = try f.constant(kind, 10)
+      const digit = try put2(f, uses, site, Operation.Binary { .operation = Binary.Add }, kind, given, least)
+      const flag = try put2(f, uses, site, Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), digit, most)
+      const answer = try put1(f, uses, site, Operation.Cast { .operation = Cast.ZExt }, kind, flag)
+      return become(f, uses, id, answer)
+    },
+    Called.Isascii => {
+      const kind = f.instructionRef(id).kind
+      const given = f.operandsOf(id)[0]
+      const most = try f.constant(kind, 128)
+      const flag = try put2(f, uses, site, Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), given, most)
+      const answer = try put1(f, uses, site, Operation.Cast { .operation = Cast.ZExt }, kind, flag)
+      return become(f, uses, id, answer)
+    },
+    Called.Toascii => {
+      const kind = f.instructionRef(id).kind
+      const given = f.operandsOf(id)[0]
+      const mask = try f.constant(kind, 127)
+      const answer = try put2(f, uses, site, Operation.Binary { .operation = Binary.And }, kind, given, mask)
+      return become(f, uses, id, answer)
+    },
+    Called.Pow => pow(f, uses, site, id),
+    Called.Other => .Ok(false),
+  }
+}
+
+/// Simplifies the calls of the C library in `f`, with the objects of `data` as they are. Texts that are not there yet
+/// go to `tables`, if it `canHold` them. Code that `isSmall` rather than fast keeps calls with fewer arguments. Answers
+/// whether anything changed.
+pub fn simplify(f: &mut SsaFunction, data: &KnownData, tables: &mut Vec<DataObject>, canHold: bool, isSmall: bool) -> Result<bool, AllocError> {
+  var named = false
+  for (var s = 0usize; s < f.symbolCount(); s++) {
+    named = named || f.symbolFact(s) == SymbolFact.Library || f.symbolFact(s) == SymbolFact.ComparesBytes
+  }
+  if (!named) { return .Ok(false) }
+  var which = Vec<Called>.new(f.allocator())
+  for (var s = 0usize; s < f.symbolCount(); s++) {
+    const isKnown = f.symbolFact(s) == SymbolFact.Library || f.symbolFact(s) == SymbolFact.ComparesBytes
+    try which.push(isKnown ? calledOf(f.symbolName(s)) : Called.Other)
+  }
+  var uses = try usesOf(f)
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    var at = 0usize
+    while (at < f.block(b).instructions.len()) {
+      const id = *f.block(b).instructions.at(at)
+      at++
+      const inst = f.instructionRef(id)
+      if (inst.removed) { continue }
+      if let Operation.Fill { byte, size, isVolatile } = inst.operation {
+        if (byte != 0 || isVolatile || f.producerOf(f.operandsOfInst(inst)[0]) == NONE) { continue }
+        var site: Site = { .block = b, .at = at - 1, .place = inst.place }
+        const bytes = try f.word(size)
+        if (try memset(f, &mut uses, &mut site, id, bytes)) { changed = true }
+        at = site.at + 1
+        continue
+      }
+      if let Operation.Call { symbol, returnsTwice, .. } = inst.operation {
+        if (returnsTwice || symbol >= which.len() || !inst.secondKind.isUnit()) { continue }
+        const name = *which.at(symbol)
+        // What was made here is not asked again.
+        if (inst.result == none() || @cast<usize>(inst.result) >= uses.all.len() || !fits(f, inst, name)) { continue }
+        var site: Site = { .block = b, .at = at - 1, .place = inst.place }
+        if (try simplifyOne(f, &mut uses, data, tables, canHold, isSmall, &mut site, id, name)) { changed = true }
+        at = site.at + 1
+      }
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // The texts that `tried` knows by their digit.
+  const TEXTS: [10]&'static [u8] = { "", "text\n", "/", "%s", "%c", "%s\n", "hi %d", "ab", "+-", "aeiou" }
+
+  // The instructions of `f` in words.
+  fn told(a: AllocRef, f: &SsaFunction, tables: &[DataObject]) -> Result<ByteBuf, AllocError> {
+    var out = ByteBuf.new(a)
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const listed = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < listed.len; i++) {
+        if (!out.isEmpty()) { try out.push(' ') }
+        match f.instructionRef(listed[i]).operation {
+          Operation.Call { symbol, .. } => { try out.pushBytes(f.symbolName(symbol)) },
+          Operation.Load { .. } => { try out.pushBytes("load") },
+          Operation.Store { .. } => { try out.pushBytes("store") },
+          Operation.CopyBytes { .. } => { try out.pushBytes("copy") },
+          Operation.Fill { .. } => { try out.pushBytes("fill") },
+          Operation.Binary { .. } => { try out.pushBytes("binary") },
+          Operation.Compare { .. } => { try out.pushBytes("compare") },
+          Operation.Cast { .. } => { try out.pushBytes("cast") },
+          Operation.Select => { try out.pushBytes("select") },
+          Operation.Offset { .. } | Operation.Index { .. } => { try out.pushBytes("at") },
+          _ => { try out.pushBytes("other") },
+        }
+      }
+    }
+    for (var i = 0usize; i < tables.len; i++) {
+      try out.pushBytes(" + ")
+      try out.pushBytes(tables[i].image.asBytes()[0..tables[i].image.len() - 1])
+    }
+    return .Ok(out)
+  }
+
+  // What becomes of a call of `name`. Its arguments are `given`: a digit is that one of `TEXTS`, `s` and `t` are
+  // addresses, `c` is a number, `n` a size, `d` a number with a fraction, `r` is 2.0, a capital is the size
+  // that is its place in the alphabet, `A` for 0, and what comes after a `.` is an `int`. `use` is what is done with the result: nothing
+  // (`-`), return it (`r`), or compare it with zero (`z`) or with `s` (`s`).
+  fn tried(a: AllocRef, name: &[u8], given: &[u8], result: Kind, use: u8, fact: SymbolFact) -> Result<ByteBuf, AllocError> {
+    var texts = Vec<DataObject>.new(a)
+    for (var i = 0usize; i < 10; i++) {
+      var image = try ByteBuf.fromSlice(a, TEXTS[i])
+      try image.push(0)
+      var symbol = try ByteBuf.fromSlice(a, "text")
+      try symbol.push(@cast<u8>(48 + i))
+      try texts.push(DataObject {
+        .symbol = symbol, .alignment = 1, .image = image, .pointers = Vec<DataPointer>.new(a), .framed = false, .local = false,
+        .readonly = true, .exported = false,
+      })
+    }
+    var f = try SsaFunction.make(a, "tried", 64)
+    const s = try f.argument(Kind.address(64))
+    const t = try f.argument(Kind.address(64))
+    const c = try f.argument(Kind.integer(32))
+    const n = try f.argument(Kind.integer(64))
+    const d = try f.argument(Kind.floating(64))
+    f.setResult(use == 'r' ? result : Kind.flag())
+    const entry = try f.newBlock()
+    f.startBlock(entry)
+    var operands = Vec<u64>.new(a)
+    var abis = Vec<ParameterAbi>.new(a)
+    for (var i = 0usize; i < given.len; i++) {
+      const code = given[i]
+      var value = code == 's' ? s : code == 't' ? t : code == 'c' ? c : code == 'd' ? d : n
+      if (code == '.') {
+        i++
+        value = try f.integer(32, @cast<u64>(given[i]))
+      } else if (code >= '0' && code <= '9') {
+        value = try f.definedSymbolAddress(texts.at(@cast<usize>(code - 48)).symbol.asBytes(), 0, false)
+      } else if (code >= 'A' && code <= 'Z') {
+        value = try f.integer(64, @cast<u64>(code - 65))
+      } else if (code == 'r') {
+        value = try f.constant(Kind.floating(64), 0x4000000000000000)
+      }
+      try operands.push(value)
+      try abis.push(ParameterAbi.plain())
+    }
+    const abi = try f.addCallAbi(CallingConvention.C, AbiExtension.None, abis.asSlice())
+    const answer = try f.callWithAbi(name, operands.asSlice(), result, Kind.unit(), abi)
+    const symbol = try f.symbolIndex(name)
+    f.setSymbolFact(symbol, fact)
+    if (use == '-') {
+      const nothing = try f.constant(Kind.flag(), 0)
+      _ = try f.ret(nothing)
+    } else if (use == 'r') {
+      _ = try f.ret(answer)
+    } else {
+      const zero = use == 's' ? s : result.isAddress() ? try f.null() : try f.constant(result, 0)
+      const isSo = try f.compare(Predicate.Eq, answer, zero)
+      _ = try f.ret(isSo)
+    }
+    _ = try f.finish()
+    const empty: &'static [DataObject] = {}
+    const data = KnownData { .first = texts.asSlice(), .second = empty, .third = empty }
+    var tables = Vec<DataObject>.new(a)
+    _ = try simplify(&mut f, &data, &mut tables, true, false)
+    if (!Type.isVariant(&(try verify.check(a, &f)), .None)) { return ByteBuf.fromSlice(a, "wrong") }
+    return told(a, &f, tables.asSlice())
+  }
+
+  fn expectTold(name: &[u8], given: &[u8], result: Kind, use: u8, expected: str) -> void {
+    const a = testAlloc()
+    const answer = expectOk(tried(a, name, given, result, use, SymbolFact.Library))
+    expectStrEqual(answer.asStr(), expected)
+    // Nothing is known of a function that only has the name.
+    const other = expectOk(tried(a, name, given, result, use, SymbolFact.Unknown))
+    expectTrue(sameBytes(other.asBytes()[0..name.len], name))
+  }
+
+  // Memory of `malloc(n)` or for other `bytes`, a question whether it is there, and after `between` its bytes cleared.
+  fn cleared(a: AllocRef, asks: bool, sameSize: bool, between: u8) -> Result<SsaFunction, AllocError> {
+    const word = Kind.integer(64)
+    const address = Kind.address(64)
+    var f = try SsaFunction.make(a, "cleared", 64)
+    const n = try f.argument(word)
+    const other = try f.argument(word)
+    const place = try f.argument(address)
+    f.setResult(address)
+    const entry = try f.newBlock()
+    const there = try f.newBlock()
+    const end = try f.newBlock()
+    f.startBlock(entry)
+    const plain = ParameterAbi.plain()
+    const abis: [3]ParameterAbi = { plain, plain, plain }
+    const one = try f.addCallAbi(CallingConvention.C, AbiExtension.None, abis[0..1])
+    const three = try f.addCallAbi(CallingConvention.C, AbiExtension.None, abis[..])
+    const size: [1]u64 = { n }
+    const made = try f.callWithAbi("malloc", size[..], address, Kind.unit(), one)
+    if (asks) {
+      const nowhere = try f.null()
+      const isThere = try f.compare(Predicate.Ne, made, nowhere)
+      _ = try f.branchIf(isThere, there, end)
+    } else {
+      _ = try f.jump(there)
+    }
+    f.startBlock(there)
+    if (between == 'o') { _ = try f.store(n, place, 0, 8) }
+    if (between == 'm') { _ = try f.store(n, made, 0, 8) }
+    if (between == 'c') { _ = try f.callWithAbi("other", size[..], Kind.unit(), Kind.unit(), one) }
+    const zero = try f.integer(32, 0)
+    const given: [3]u64 = { made, zero, sameSize ? n : other }
+    _ = try f.callWithAbi("memset", given[..], address, Kind.unit(), three)
+    _ = try f.jump(end)
+    f.startBlock(end)
+    _ = try f.ret(made)
+    _ = try f.finish()
+    const malloc = try f.symbolIndex("malloc")
+    f.setSymbolFact(malloc, SymbolFact.Library)
+    const memset = try f.symbolIndex("memset")
+    f.setSymbolFact(memset, SymbolFact.Library)
+    return .Ok(f)
+  }
+}
+
+test "backend.ssa_library_calls reads only what is asked of a string" {
+  const number = Kind.integer(32)
+  const word = Kind.integer(64)
+  const address = Kind.address(64)
+  expectTold("strlen", "s", word, 'z', "load cast compare")
+  expectTold("strlen", "s", word, 'r', "strlen")
+  expectTold("strlen", "s", word, '-', "")
+  expectTold("strlen", "1", word, 'r', "")
+  expectTold("strcmp", "s0", number, 'r', "load cast")
+  expectTold("strcmp", "0s", number, 'r', "load cast binary")
+  expectTold("strcmp", "s7", number, 'z', "strcmp compare")
+  expectTold("strcmp", "ss", number, 'r', "")
+  expectTold("strncmp", "stB", number, 'r', "load cast load cast binary")
+  expectTold("strncmp", "stC", number, 'r', "strncmp")
+  expectTold("strncmp", "stn", number, 'z', "strncmp compare")
+  expectTold("memcmp", "stn", number, 'z', "memcmp compare")
+  expectTold("strchr", "s.\0", address, 'r', "strlen at")
+  expectTold("strchr", "s.a", address, 'r', "strchr")
+  expectTold("strchr", "sc", address, 's', "load cast compare")
+  expectTold("strchr", "8c", address, 'z', "binary compare cast binary binary cast binary binary")
+  expectTold("strchr", "8c", address, 'r', "strchr")
+  expectTold("strchr", "1c", address, 'z', "strchr compare")
+  expectTold("memchr", "scn", address, 'z', "memchr compare")
+  expectTold("memchr", "9cn", address, 'z', "memchr compare")
+  // One byte more than the object has.
+  expectTold("memchr", "9cH", address, 'z', "memchr compare")
+  expectTold("strstr", "s2", address, 'r', "strchr")
+  expectTold("strstr", "s7", address, 'r', "strstr")
+}
+
+test "backend.ssa_library_calls copies and prints with less" {
+  const number = Kind.integer(32)
+  const word = Kind.integer(64)
+  const address = Kind.address(64)
+  expectTold("strcpy", "s1", address, 'r', "copy")
+  expectTold("strcpy", "st", address, 'r', "strcpy")
+  expectTold("stpcpy", "s1", address, 'r', "copy at")
+  expectTold("strcat", "s7", address, 'r', "strlen at copy")
+  expectTold("strncpy", "s7I", address, 'r', "copy at fill")
+  expectTold("strncpy", "stI", address, 'r', "strncpy")
+  expectTold("printf", "1", number, '-', "puts + text")
+  expectTold("printf", "1", number, 'r', "printf")
+  expectTold("printf", "2", number, '-', "putchar")
+  expectTold("printf", "4c", number, '-', "putchar")
+  // Not a number of the right size.
+  expectTold("printf", "4n", number, '-', "printf")
+  expectTold("printf", "5s", number, '-', "puts")
+  expectTold("printf", "3s", number, '-', "printf")
+  expectTold("printf", "6c", number, '-', "printf")
+  expectTold("fprintf", "s1", number, '-', "fwrite")
+  expectTold("fprintf", "s1", number, 'z', "fprintf compare")
+  expectTold("fprintf", "s3t", number, '-', "fputs")
+  expectTold("fputs", "1s", number, '-', "fwrite")
+  expectTold("fputs", "2s", number, '-', "fputc")
+  expectTold("fputs", "2s", number, 'r', "fputs")
+  expectTold("fwrite", "sBBt", word, '-', "load cast fputc")
+  expectTold("fwrite", "sBCt", word, '-', "fwrite")
+  expectTold("sprintf", "s1", number, 'r', "copy")
+  expectTold("sprintf", "s3t", number, '-', "strcpy")
+  expectTold("sprintf", "s6c", number, '-', "sprintf")
+  expectTold("snprintf", "sD1", number, 'r', "copy store")
+  expectTold("snprintf", "sn1", number, 'r', "snprintf")
+  expectTold("pow", "dr", Kind.floating(64), 'r', "binary")
+  expectTold("pow", "dd", Kind.floating(64), 'r', "pow")
+  expectTold("isdigit", "c", number, 'r', "binary compare cast")
+}
+
+test "backend.ssa_library_calls asks for clear memory" {
+  const a = testAlloc()
+  const empty: &'static [DataObject] = {}
+  const data = KnownData { .first = empty, .second = empty, .third = empty }
+  const between: [4]u8 = { ' ', 'o', 'm', 'c' }
+  for (var way = 0usize; way < 16; way++) {
+    const asks = (way & 1) != 0
+    const sameSize = (way & 2) != 0
+    var f = expectOk(cleared(a, asks, sameSize, between[way >> 2]))
+    var tables = Vec<DataObject>.new(a)
+    const isCalloc = asks && sameSize && way < 8
+    expectTrue(expectOk(simplify(&mut f, &data, &mut tables, true, false)) == isCalloc)
+    expectNone(expectOk(verify.check(a, &f)))
+    const words = expectOk(told(a, &f, tables.asSlice()))
+    expectTrue(sameBytes(words.asBytes()[0..6], "calloc") == isCalloc)
+  }
+}
