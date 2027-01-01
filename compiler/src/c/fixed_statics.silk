@@ -1,0 +1,281 @@
+//! Which static variables of a C program keep the value that they start with.
+//!
+//! # When to use
+//! [`find`] looks through the tokens of a unit for everything that may write a variable or take its address. Of the
+//! others `c.compile_unit` tells the back end that they can be read at once, as it does of constants.
+//!
+//! # Details
+//! LLVM's `GlobalOpt` (`processInternalGlobal`, for a global that is never stored to) asks the finished code of the
+//! module. Here a unit that was compiled before is not parsed again, so the tokens answer. They are enough for variables
+//! that are one number or one address: such a one only changes where `=` and its like, `++`, `--` or `&` stand next to
+//! its name, or next to parentheses with nothing but its name in them, or in an `asm`. Whatever is not known to be a
+//! read counts as a write, and a name counts for everything that is called so.
+import c.ident { IdentTable }
+import c.macro_table { ChunkPool, PpToken }
+import c.token as Tok
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import c.preprocessor as PP
+test import c.preprocessor { SearchPaths }
+test import c.standard { LanguageMode }
+test import std.collections.bytes { ByteBuf }
+test import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+
+// What is known of a name.
+const OTHER: u8 = 0
+const ASKED: u8 = 1
+const DECLARED: u8 = 2
+const WRITTEN: u8 = 3
+// Words of the language: `if`, `while` and `switch`, those that an expression follows, others that are no functions,
+// those that hand on the variable itself, and the start of attributes.
+const ASKS: u8 = 4
+const BEFORE: u8 = 5
+const WORD: u8 = 6
+const HANDS_ON: u8 = 7
+const ATTRIBUTE: u8 = 8
+
+struct Word {
+  text: str<'static>,
+  mark: u8,
+}
+
+const WORDS: [34]Word = {
+  { "if", ASKS },
+  { "while", ASKS },
+  { "switch", ASKS },
+  { "return", BEFORE },
+  { "else", BEFORE },
+  { "do", BEFORE },
+  { "case", BEFORE },
+  { "sizeof", WORD },
+  { "asm", WORD },
+  { "__asm", WORD },
+  { "__asm__", WORD },
+  { "__extension__", WORD },
+  { "__real", WORD },
+  { "__real__", WORD },
+  { "__imag", WORD },
+  { "__imag__", WORD },
+  { "typeof", WORD },
+  { "__typeof", WORD },
+  { "__typeof__", WORD },
+  { "__alignof", WORD },
+  { "__alignof__", WORD },
+  { "_Alignof", WORD },
+  { "alignof", WORD },
+  { "volatile", WORD },
+  { "__volatile", WORD },
+  { "__volatile__", WORD },
+  { "goto", WORD },
+  { "inline", WORD },
+  { "__inline", WORD },
+  { "__inline__", WORD },
+  { "_Generic", HANDS_ON },
+  { "__builtin_choose_expr", HANDS_ON },
+  { "__attribute__", ATTRIBUTE },
+  { "__attribute", ATTRIBUTE },
+}
+
+fn isSpace(kind: u8) -> bool { return kind == Tok.TK_NEWLINE || kind == Tok.TK_PLACEMARKER }
+
+// A place among the tokens of a unit.
+struct Place {
+  chunk: usize,
+  token: usize,
+}
+
+const NOTHING = PpToken { .kind = Tok.TK_EOF, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0 }
+
+// The token in front of `place`, which moves there.
+fn back(chunks: &[u32], pool: &ChunkPool, place: &mut Place) -> PpToken {
+  while (true) {
+    while (place.token == 0) {
+      if (place.chunk == 0) { return NOTHING }
+      place.chunk--
+      place.token = pool.chunks.at(@cast<usize>(chunks[place.chunk])).tokens.len()
+    }
+    place.token--
+    const token = *pool.chunks.at(@cast<usize>(chunks[place.chunk])).tokens.at(place.token)
+    if (!isSpace(token.kind)) { return token }
+  }
+}
+
+// The token behind `place`, which moves there.
+fn forward(chunks: &[u32], pool: &ChunkPool, place: &mut Place) -> PpToken {
+  place.token++
+  while (place.chunk < chunks.len) {
+    const tokens = pool.chunks.at(@cast<usize>(chunks[place.chunk])).tokens.asSlice()
+    while (place.token < tokens.len) {
+      if (!isSpace(tokens[place.token].kind)) { return tokens[place.token] }
+      place.token++
+    }
+    place.chunk++
+    place.token = 0
+  }
+  return NOTHING
+}
+
+// Whether what stands in front of this token's operand only reads it.
+fn leavesNext(token: PpToken, marks: &[u8]) -> bool {
+  const kind = token.kind
+  if (kind == Tok.TK_IDENT) { return markOf(token, marks) == BEFORE }
+  if (kind >= Tok.TK_STAR && kind <= Tok.TK_COLON) { return true }
+  return kind == Tok.TK_LPAREN || kind == Tok.TK_RPAREN || kind == Tok.TK_LBRACKET || kind == Tok.TK_LBRACE || kind == Tok.TK_RBRACE
+    || kind == Tok.TK_SEMI || kind == Tok.TK_COMMA || (kind >= Tok.TK_EQ && kind <= Tok.TK_PIPE_EQ)
+}
+
+// Whether what stands behind an operand only reads it.
+fn leavesLast(kind: u8) -> bool {
+  return (kind >= Tok.TK_AMP && kind <= Tok.TK_COLON && kind != Tok.TK_TILDE && kind != Tok.TK_BANG) || kind == Tok.TK_SEMI
+    || kind == Tok.TK_COMMA || kind == Tok.TK_RPAREN || kind == Tok.TK_LBRACKET || kind == Tok.TK_RBRACKET || kind == Tok.TK_RBRACE
+    || kind == Tok.TK_ARROW
+}
+
+fn markOf(token: PpToken, marks: &[u8]) -> u8 {
+  return token.kind == Tok.TK_IDENT && @cast<usize>(token.ident) < marks.len ? marks[token.ident] : OTHER
+}
+
+// Whether the name at `place`, inside of a function, is read and no more.
+fn isRead(chunks: &[u32], pool: &ChunkPool, place: Place, marks: &[u8]) -> bool {
+  var first = place
+  var last = place
+  var before = back(chunks, pool, &mut first)
+  // A field of that name, or its designator.
+  if (before.kind == Tok.TK_DOT || before.kind == Tok.TK_ARROW) { return true }
+  // Behind the name of a type something else is declared.
+  if (before.kind == Tok.TK_IDENT && markOf(before, marks) == OTHER) { return true }
+  var after = forward(chunks, pool, &mut last)
+  while (before.kind == Tok.TK_LPAREN && after.kind == Tok.TK_RPAREN) {
+    before = back(chunks, pool, &mut first)
+    const mark = markOf(before, marks)
+    if (mark == ASKS) { return true }
+    // The only argument of a call.
+    if (before.kind == Tok.TK_IDENT && mark <= WRITTEN) { return true }
+    after = forward(chunks, pool, &mut last)
+  }
+  // `*n = 1` writes where the address leads.
+  if (before.kind == Tok.TK_STAR && after.kind >= Tok.TK_EQ && after.kind <= Tok.TK_PIPE_EQ) { return true }
+  return leavesNext(before, marks) && leavesLast(after.kind)
+}
+
+/// Says for each of `names` whether it is a variable that the unit of `chunks` declares once and then only reads. They
+/// have to be names of static variables that are a number or an address, and neither volatile nor atomic.
+pub fn find(a: AllocRef, chunks: &[u32], pool: &ChunkPool, idents: &IdentTable, names: &[u32]) -> Result<Vec<bool>, AllocError> {
+  var known = try Vec<u8>.zeroed(a, idents.count())
+  const marks = known.asMutSlice()
+  for (var i = 0usize; i < WORDS[..].len; i++) {
+    if let .Some(id) = idents.lookup(WORDS[i].text) {
+      if (@cast<usize>(id) < marks.len) { marks[id] = WORDS[i].mark }
+    }
+  }
+  for (var i = 0usize; i < names.len; i++) { marks[names[i]] = ASKED }
+  // How many braces and parentheses are open, and how many were where something began that hands on a variable.
+  var braces = 0usize
+  var depth = 0usize
+  var handing = ~0usize
+  var hasAttribute = false
+  for (var c = 0usize; c < chunks.len; c++) {
+    const tokens = pool.chunks.at(@cast<usize>(chunks[c])).tokens.asSlice()
+    for (var t = 0usize; t < tokens.len; t++) {
+      const token = tokens[t]
+      if (token.kind != Tok.TK_IDENT) {
+        if (token.kind == Tok.TK_LBRACE) { braces++ }
+        if (token.kind == Tok.TK_LPAREN) { depth++ }
+        if (token.kind == Tok.TK_RBRACE && braces != 0) { braces-- }
+        if (token.kind == Tok.TK_RPAREN && depth != 0) {
+          depth--
+          if (depth == handing) { handing = ~0usize }
+        }
+        if (braces == 0 && (token.kind == Tok.TK_RBRACE || token.kind == Tok.TK_SEMI)) { hasAttribute = false }
+        continue
+      }
+      const mark = markOf(token, marks)
+      if (mark == OTHER) { continue }
+      if (mark == HANDS_ON && handing == ~0usize) { handing = depth }
+      if (mark == ATTRIBUTE && braces == 0) { hasAttribute = true }
+      if (mark != ASKED && mark != DECLARED) { continue }
+      const place = Place { .chunk = c, .token = t }
+      if (braces != 0) {
+        if (handing != ~0usize || !isRead(chunks, pool, place, marks)) { marks[token.ident] = WRITTEN }
+        continue
+      }
+      var first = place
+      var last = place
+      const before = back(chunks, pool, &mut first)
+      const after = forward(chunks, pool, &mut last).kind
+      // The name of a parameter.
+      if (depth != 0 && (before.kind == Tok.TK_IDENT || before.kind == Tok.TK_STAR) && (after == Tok.TK_COMMA || after == Tok.TK_RPAREN)) { continue }
+      const isOwn = depth == 0 && mark == ASKED && !hasAttribute && (before.kind == Tok.TK_IDENT || before.kind == Tok.TK_STAR)
+        && (after == Tok.TK_SEMI || after == Tok.TK_EQ || after == Tok.TK_COMMA)
+      marks[token.ident] = isOwn ? DECLARED : WRITTEN
+    }
+  }
+  var answers = try Vec<bool>.withCapacity(a, names.len)
+  for (var i = 0usize; i < names.len; i++) { try answers.push(marks[names[i]] == DECLARED) }
+  return .Ok(answers)
+}
+
+static if (Build.isTest) {
+  // Whether `n` keeps its value in a unit with this text.
+  fn isFixed(text: &[u8]) -> bool {
+    const a = testAlloc()
+    var session = expectOk(PP.PpSession.make(a, Tok.dialectFromMode(LanguageMode.defaultMode()), true, false))
+    const paths = SearchPaths.make(a)
+    _ = expectOk(session.sources.addVirtual("/virtual/f.c", text, session.dialect, &mut session.tokenFiles, &mut session.idents))
+    const unit = expectOk(PP.preprocessUnit(&mut session, &paths, "", "/virtual/f.c"))
+    const names: [1]u32 = {
+      match session.idents.lookup("n") {
+        .Some(id) => id,
+        .None => 0,
+      },
+    }
+    const answers = expectOk(find(a, unit.chunks.asSlice(), &session.chunkPool, &session.idents, names[0..1]))
+    return *answers.at(0)
+  }
+}
+
+test "c.fixed_statics finds variables that are only read" {
+  const reads: [7]str<'static> = {
+    "static int n;\nint f(int a) { return n + a; }\n",
+    "static int n = 4;\nint f(int a) { if (n) return a * n; while (n) a++; return (n); }\n",
+    "static int n = 4;\nint g(int);\nint f(int *a) { a[n] = -n; a[0] = g(n) + g((n)); return n ? n : (n) - 1; }\n",
+    "struct s { int n; };\nstatic int n;\nvoid f(struct s *p) { p->n = 3; (*p).n++; *p = (struct s){ .n = 5 }; if (n) f(p); }\n",
+    "void g(int n, int *);\nvoid h(int *n);\nstatic int n = 1;\nvoid f(void) { g(n, 0); }\n",
+    "struct s { int a; };\nstatic struct s *n;\nint f(void) { if (n) { n->a = 3; n[1].a = 4; *n = n[1]; } return !n; }\n",
+    "static int n;\nint f(int k) { switch (n) { case 1: return n; default: k += n; } return k; }\n",
+  }
+  for (var i = 0usize; i < reads[..].len; i++) { expectTrue(isFixed(reads[i])) }
+}
+
+test "c.fixed_statics takes everything else for a write" {
+  const writes: [26]str<'static> = {
+    "static int n;\nvoid f(int a) { n = a; }\n",
+    "static int n;\nvoid f(int a) { (n) = a; }\n",
+    "static int n;\nvoid f(int a) { if (a) ((n)) += a; }\n",
+    "static int n;\nint f(int a) { return (n)++; }\n",
+    "static int n;\nint f(int a) { return a + n--; }\n",
+    "static int n;\nint f(int a) { return ++n; }\n",
+    "static int n;\nint f(int a) { return ++(n); }\n",
+    "static int n;\nint f(int a) { if (a) ++n; else --(n); return n; }\n",
+    "static int n;\nint *f(void) { return &n; }\n",
+    "static int n;\nint *f(void) { return &(n); }\n",
+    "static int n;\nint *p = &n;\nint f(void) { return n; }\n",
+    "static int n, *p = &n;\nint f(void) { return n; }\n",
+    "static int n;\nint *p[] = { &n };\nint f(void) { return n; }\n",
+    "static int n;\nstatic int n = 3;\nint f(void) { return n; }\n",
+    "static int n;\nvoid f(void) { __asm__(\"\" : \"=m\"(n)); }\n",
+    "static int n;\nvoid f(void) { __asm__(\"\" : \"=m\" (n), \"=m\" ((n))); }\n",
+    "static int n;\nvoid f(void) { _Generic(0, int: n) = 3; }\n",
+    "static int n;\nvoid f(int a) { __builtin_choose_expr(1, n, a) = 3; }\n",
+    "static int n;\nvoid f(void) { __extension__ (n) = 3; }\n",
+    "static int n;\nvoid f(void) { __real__ (n) = 3; }\n",
+    "static int n __attribute__((used));\nint f(void) { return n; }\n",
+    "static __attribute__((section(\"x\"))) int n;\nint f(void) { return n; }\n",
+    "static int n;\n#define SET(x) x = 1\nvoid f(void) { SET(n); }\n",
+    "static int n;\nvoid f(void) { n\n= 1; }\n",
+    "static int n;\nvoid f(int a) { a = n = 1; n <<= 2; }\n",
+    "static char *n;\nvoid f(int a) { *n++ = a; }\n",
+  }
+  for (var i = 0usize; i < writes[..].len; i++) { expectFalse(isFixed(writes[i])) }
+}
