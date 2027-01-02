@@ -2,8 +2,8 @@
 #ifndef _SILK_STDINT_H
 #define _SILK_STDINT_H
 
-/* Headers of the C library rely on what its own <stdint.h> includes. */
-#if defined(__linux__) && __STDC_HOSTED__ && defined(__has_include)
+/* Headers of the C library rely on what its own <stdint.h> includes. The runtime uses none of them. */
+#if defined(__linux__) && __STDC_HOSTED__ && !defined(SILK_RUNTIME) && defined(__has_include)
 #if __has_include(<features.h>)
 #include <features.h>
 #endif

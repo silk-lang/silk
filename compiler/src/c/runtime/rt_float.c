@@ -15,6 +15,7 @@
  * Compiles cleanly with `-std=c11 -nostdinc -I compiler/headers/c -Wall -Wextra -Werror -pedantic-errors`.
  */
 
+#define SILK_RUNTIME 1
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

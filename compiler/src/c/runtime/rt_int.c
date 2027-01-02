@@ -8,6 +8,7 @@
  * without symbol collision (defaults to standard ABI symbol names).
  */
 
+#define SILK_RUNTIME 1
 #include <stdint.h>
 
 #ifndef SILK_RT_PREFIX
