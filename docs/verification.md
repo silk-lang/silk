@@ -222,7 +222,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - what a mutable global holds, which can be any value on entry
 - a write through one object at an address that was computed from the address of another
 - an index into an array whose type does not say its length, such as an `extern` array of a C header
-- casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it
+- casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it. The other way round, a contract about the raw bytes of an element of a `&[bool]` or `&[i7]` can fail with a byte that no such element has: a proof knows what an element can be once the code reads it as its own type
 - addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
 When comparing pointers, Silk can distinguish the starts of two live, nonempty objects with known sizes. This rule covers exclusive parameter regions and local storage with explicit lifetime markers. It leaves shared references, expired slots, zero-sized values, constant objects and one-past addresses out of the comparison.
