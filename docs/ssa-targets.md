@@ -93,6 +93,9 @@ edges are `section$start$segment$section` and `section$end$segment$section`.
 What is in `.init_array` or `__DATA,__mod_init_func` runs before `main`.
 
 - A `static` variable in a function cannot be in such a section (`C0232`).
+- A declaration in a function cannot have an `__asm__("name")` of its own (`C0234`).
+- `#pragma redefine_extname`, `#pragma weak a = b` (`C0235`), `ifunc`, and `ms_abi`
+  or `sysv_abi` where it is not the convention of the target (`C0195`) are errors.
 - The direct backends ignore `section` and `aligned` on a function. LLVM
   honours both.
 - A thread-local variable on macOS stays where dyld looks for it.
