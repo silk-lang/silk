@@ -21,6 +21,7 @@ import backend.wasm_features as Wasm
 import backend.x86_frame as x86_frame
 import c.about as About
 import c.body_cache { BodyCacheStore }
+import c.carried_runtime { CARRIED, CarriedRuntime, partsFor }
 import c.compile_unit as CU
 import c.compile_unit { CompiledUnit, UnitCodegenConfig }
 import c.cross_inline
@@ -143,6 +144,7 @@ import std.mem.ops { replace, swap, take }
 import std.os.fs { FsError }
 import std.path as path_mod
 import std.proc { Command }
+test import std.encoding.endian { readU32Le, readU64Le }
 test import std.encoding.hex as hex
 test import std.os.fs as os_fs
 test import std.testing {
@@ -2374,13 +2376,16 @@ fn compileDivided(a: AllocRef, build: &LlvmBuild, units: &mut Vec<LlvmUnit>, lev
   }
 }
 
-// The object of a unit, from those of its modules, whose lines `lines` has from `first` on.
-fn joinedObject(a: AllocRef, objects: &[ByteBuf], lines: &[Vec<u64>], first: usize, prefix: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+// The object of a unit, from those of its modules, whose lines `lines` has from `first` on, and from `more`.
+fn joinedObject(a: AllocRef, objects: &[ByteBuf], lines: &[Vec<u64>], first: usize, more: &Option<ByteBuf>, prefix: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
   var contents = Vec<ByteBuf>.new(a)
   for (var n: usize = 0; n < objects.len; n++) {
     var bytes = match try readFileBytes(a, objects[n].asBytes()) { .Some(v) => v, .None => { return .Ok(.None) } }
     if (first + n < lines.len && !lines[first + n].isEmpty()) { _ = elf_lines.place(bytes.asMutBytes(), lines[first + n].asSlice()) }
     try contents.push(bytes)
+  }
+  if let .Some(path) = more {
+    if let .Some(bytes) = try readFileBytes(a, path.asBytes()) { try contents.push(bytes) }
   }
   if let .Some(joined) = try elf_join.join(a, contents.asSlice(), prefix) { return .Ok(.Some(joined)) }
   return .Ok(contents.len() == 1 ? contents.pop() : .None)
@@ -2389,6 +2394,89 @@ fn joinedObject(a: AllocRef, objects: &[ByteBuf], lines: &[Vec<u64>], first: usi
 // Whether other threads run in the memory of a program for WebAssembly.
 fn sharesMemory(opts: &CcOptions, target: &CTarget) -> bool {
   return opts.usePthread && target.id() == TargetId.Wasm32UnknownUnknown
+}
+
+// What the sources of the runtime are compiled with.
+struct RuntimeBuild<'a> {
+  mode: LanguageMode,
+  target: &'a CTarget,
+  workingDir: &'a [u8],
+  exeDir: &'a [u8],
+  hosted: bool,
+  unitCfg: &'a UnitCodegenConfig,
+  modeHash: ContentHash,
+  paths: &'a SearchPaths,
+  predefs: &'a [u8],
+  policy: &'a WarningPolicy,
+  unoptimized: bool,
+}
+
+owned struct RuntimeUnit { unit: CompiledUnit, path: ByteBuf }
+
+// Compiles the source of the runtime `bit` (`bitcode_mod.runtimeDemandBit`), or finds it in the cache if `isKept`.
+// None if it is not there or the target lacks a type that it needs.
+fn compileRuntime(
+  a: AllocRef,
+  b: &RuntimeBuild,
+  session: &mut PpSession,
+  declSession: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  bit: u8,
+  isKept: bool,
+) -> Result<Option<RuntimeUnit>, AllocError> {
+  const name: &[u8] = match bit { 1 => "rt_atomic.c", 2 => "rt_decimal.c", 4 => "rt_float.c", _ => "rt_int.c" }
+  var found = try CU.findRuntimeSource(a, b.workingDir, name)
+  if (Type.isVariant(&found, .None) && b.exeDir.len > 0) { found = try CU.findRuntimeSource(a, b.exeDir, name) }
+  const path = match found { .Some(v) => v, .None => { return .Ok(.None) } }
+  var noForced: &[ByteBuf] = {}
+  var source = try PP.preprocessUnitWithIncludes(session, b.paths, b.predefs, noForced, path.asBytes())
+  var ignored = Vec<ResolvedDiagnostic>.new(a)
+  session.sources.persist.unitKey = Key128 { .high = 0, .low = 0 }
+  // All of it has its code before the link, where other definitions can take its place.
+  var cfg = *b.unitCfg
+  cfg.mayWait = false
+  var none = PersistCache.disabled(a)
+  var unit = try CU.compileUnitWithPersist(
+    a, &source, b.mode, b.target, b.hosted, &cfg, b.modeHash, declSession, bodyCache, isKept ? &mut session.sources.persist : &mut none,
+    &session.chunkPool, &session.embedPool, &session.idents, b.policy, &mut ignored
+  )
+  if (unit.hasErrors) { return .Ok(.None) }
+  return .Ok(.Some({ .unit = unit, .path = path }))
+}
+
+// Adds the parts `needed` of the runtime to what objects can bring along, and what these need themselves.
+fn carryParts(
+  a: AllocRef,
+  b: &RuntimeBuild,
+  session: &mut PpSession,
+  declSession: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  needed: u8,
+  carried: &mut CarriedRuntime,
+) -> Result<bool, AllocError> {
+  var left = needed & CARRIED & ~carried.parts
+  while (left != 0) {
+    const bit = left & (~left + 1)
+    carried.parts |= bit
+    if let .Some(made) = try compileRuntime(a, b, session, declSession, bodyCache, bit, b.unitCfg.backend != CU.UnitBackend.Llvm) {
+      var rt = made
+      left |= partsFor(&rt.unit.a64Fragment, &rt.unit.x86Fragment) | scanSsaUnitRuntimeDemand(rt.unit.opt.llvmFunctions.asSlice())
+      try carried.add(a, &rt.unit.a64Fragment, &rt.unit.x86Fragment, rt.unit.localSymbols.asSlice())
+      if (b.unitCfg.backend == CU.UnitBackend.Llvm) {
+        var units = Vec<CompiledUnit>.new(a)
+        try units.push(rt.unit)
+        var names = Vec<ByteBuf>.new(a)
+        try names.push(rt.path)
+        var noCached: &mut [ByteBuf] = {}
+        var sjlj = Vec<bool>.new(a)
+        if let .Ok(made) = try emitLlvmFragments(a, units.asMutSlice(), noCached, names.asSlice(), b.target, true, false, false, b.unoptimized, &mut sjlj) {
+          for (var i: usize = 0; i < made.len(); i++) { try carried.llvm.pushBytes(made.at(i).asBytes()) }
+        }
+      }
+    }
+    left = left & CARRIED & ~carried.parts
+  }
+  return .Ok(true)
 }
 
 fn runLlvmBackend<'a>(
@@ -2412,71 +2500,30 @@ fn runLlvmBackend<'a>(
     ni = ni + 1
   }
 
+  const rtBuild: RuntimeBuild = {
+    .mode = opts.mode, .target = target, .workingDir = build.workingDir, .exeDir = build.exeDir, .hosted = build.hosted,
+    .unitCfg = build.unitCfg, .modeHash = build.modeHash, .paths = build.paths, .predefs = build.predefs, .policy = build.policy,
+    .unoptimized = opts.optLevel == CcOptLevel.O0,
+  }
+
   // Compiler-owned runtime units (`RT-2` / `RT-3` / `rt_decimal.c` / `rt_int.c`) linked on demand
   // via a single-pass scan over cached `SLKF` bitcode fragments and uncached SSA functions.
   if (isLink) {
-    var r0: &[u8] = "rt_atomic.c"
-    var r1: &[u8] = "rt_decimal.c"
-    var r2: &[u8] = "rt_float.c"
-    var r3: &[u8] = "rt_int.c"
-    var rtNames: [4]&[u8] = { r0, r1, r2, r3 }
-    var rtBits: [4]u8 = { 1, 2, 4, 8 }
     var needed = scanLlvmUnitsRuntimeDemand(units.asSlice(), build.cachedBitcodes)
     needed |= try neededByObjects(a, build.nativeLinkInputs)
-    var noForced: &[ByteBuf] = {}
-    var rti: usize = 0
-    while (rti < 4) {
-      var bit = rtBits[rti]
-      var needRt = (needed & bit) != 0
-      if (needRt) {
-        var optRt = try CU.findRuntimeSource(a, build.workingDir, rtNames[rti])
-        if (Type.isVariant(&optRt, .None) && build.exeDir.len > 0) {
-          optRt = try CU.findRuntimeSource(a, build.exeDir, rtNames[rti])
-        }
-        match optRt {
-          .Some(rtPath) => {
-            var rtUnit = try PP.preprocessUnitWithIncludes(
-              session,
-              build.paths,
-              build.predefs,
-              noForced,
-              rtPath.asBytes()
-            )
-            var rtDummyP = Vec<ResolvedDiagnostic>.new(a)
-            session.sources.persist.unitKey = Key128 { .high = 0, .low = 0 }
-            var rtCu = try CU.compileUnitWith(
-              a,
-              &rtUnit,
-              opts.mode,
-              target,
-              build.hosted,
-              build.unitCfg,
-              build.modeHash,
-              declSession,
-              bodyCache,
-              &session.chunkPool,
-              &session.embedPool,
-              &session.idents,
-              build.policy,
-              &mut rtDummyP
-            )
-            if (!rtCu.hasErrors) {
-              needed |= scanSsaUnitRuntimeDemand(rtCu.opt.llvmFunctions.asSlice())
-              // Weak functions are not inlined, so only the ones that the program defines itself are.
-              for (var fi: usize = 0; fi < rtCu.opt.llvmFunctions.len(); fi++) {
-                const name = &rtCu.opt.llvmFunctions.at(fi).exported
-                if (!name.isEmpty() && llvmUnitsDefine(units.asSlice(), build.cachedBitcodes, name.asBytes())) {
-                  try rtCu.opt.marks.weakSymbols.push(try name.clone(a))
-                }
-              }
-              try units.push(rtCu)
-              try unitNames.push(rtPath)
-            }
-          },
-          .None => {},
+    for (var bit: u8 = 1; bit <= 8; bit <<= 1) {
+      if ((needed & bit) == 0) { continue }
+      var rt = match try compileRuntime(a, &rtBuild, session, declSession, bodyCache, bit, false) { .Some(v) => v, .None => { continue } }
+      needed |= scanSsaUnitRuntimeDemand(rt.unit.opt.llvmFunctions.asSlice())
+      // Weak functions are not inlined, so only the ones that the program defines itself are.
+      for (var fi: usize = 0; fi < rt.unit.opt.llvmFunctions.len(); fi++) {
+        const name = &rt.unit.opt.llvmFunctions.at(fi).exported
+        if (!name.isEmpty() && llvmUnitsDefine(units.asSlice(), build.cachedBitcodes, name.asBytes())) {
+          try rt.unit.opt.marks.weakSymbols.push(try name.clone(a))
         }
       }
-      rti = rti + 1
+      try unitNames.push(rt.path)
+      try units.push(rt.unit)
     }
   }
 
@@ -2686,6 +2733,13 @@ fn runLlvmBackend<'a>(
     }
     try forLink.push(kept)
   }
+  // What each object brings along of the runtime. Its record is without that, as a link by this compiler has all of it.
+  var brought = Vec<ByteBuf>.new(a)
+  var carried = CarriedRuntime.new(a)
+  for (var k: usize = 0; !isLink && k < fragSlice.len; k++) {
+    try carryParts(a, &rtBuild, session, declSession, bodyCache, bitcode_mod.scanRuntimeDemand(fragSlice[k].asBytes()).neededMask, &mut carried)
+    try brought.push(try bitcode_mod.carriedRuntime(a, fragSlice[k].asBytes(), carried.llvm.asBytes(), CARRIED, target.id() == TargetId.X8664PcWindowsMsvc))
+  }
   // Joining modules at the link is as good as compiling them from the start at this level only.
   const shareable = opts.optLevel == CcOptLevel.O2 && !forLink.isEmpty() && !forLink.asSlice()[0].isEmpty()
   var workerCount: usize = (opts.jobs > 0) ? @cast<usize>(opts.jobs) : 4
@@ -2843,6 +2897,7 @@ fn runLlvmBackend<'a>(
     }
     var k: usize = divides ? fragSlice.len : 0
     while (k < fragSlice.len) {
+      if (k < brought.len()) { try fragSlice[k].pushBytes(brought.at(k).asBytes()) }
       var mo: ModuleOptions = {
         .optLevel = opts.optLevel,
         .lto = thinLto ? CcLto.Thin : CcLto.None,
@@ -2956,8 +3011,13 @@ fn runLlvmBackend<'a>(
       const first = part
       part += parts
       if (!sameBytes(dest.asBytes(), devNull)) {
+        var more: Option<ByteBuf> = .None
+        if (!divided.isEmpty() && ci < brought.len() && !brought.at(ci).isEmpty()) {
+          const plain: ModuleOptions = { .optLevel = opts.optLevel, .lto = CcLto.None, .wasmSjlj = false }
+          if let .Ok(path) = LLVM.compileModule(a, build.tools, brought.at(ci).asBytes(), "", target, plain, objectsDir.asStr()) { more = .Some(path) }
+        }
         const prefix = ci < divided.len() ? divided.asSlice()[ci].prefix.asBytes() : ""
-        var objBytes = match try joinedObject(a, objSlice[first..first + parts], lineBases.asSlice(), first, prefix) {
+        var objBytes = match try joinedObject(a, objSlice[first..first + parts], lineBases.asSlice(), first, &more, prefix) {
           .Some(v) => v,
           .None => {
             try errOut.pushStr("silkc cc: cannot read compiled LLVM object\n")
@@ -4930,9 +4990,15 @@ fn emitDirectCompileOutputs(
   declSession: &mut DeclSession,
   bodyCache: &mut BodyCacheStore,
   compiledUnits: &mut Vec<CompiledUnit>,
+  carried: &mut CarriedRuntime,
   cachedAllBytes: &mut ByteBuf,
   errOut: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
+  const rtBuild: RuntimeBuild = {
+    .mode = opts.mode, .target = resolvedTarget, .workingDir = workingDir, .exeDir = exeDir, .hosted = hosted,
+    .unitCfg = unitCfg, .modeHash = modeHash, .paths = paths, .predefs = predefs, .policy = policy,
+    .unoptimized = opts.optLevel == CcOptLevel.O0,
+  }
   var devNull: &[u8] = "/dev/null"
   var noOuts: &[ByteBuf] = {}
   if (opts.action == CcAction.CompileObject) {
@@ -4947,6 +5013,10 @@ fn emitDirectCompileOutputs(
         var code = try cuMut[ci].x86Fragment.encode()
         forLink = try link_record.pack(a, cuMut[ci].opt.linkRecord.asBytes(), code.asBytes(), cuMut[ci].localSymbols.asSlice())
       }
+      // The record of the object is without these functions: a link by this compiler has all of the runtime.
+      const parts = partsFor(&cuMut[ci].a64Fragment, &cuMut[ci].x86Fragment)
+      try carryParts(a, &rtBuild, session, declSession, bodyCache, parts, carried)
+      try carried.addTo(a, &mut cuMut[ci].a64Fragment, &mut cuMut[ci].x86Fragment, &mut cuMut[ci].localSymbols)
       var objBytes = match CU.packRelocatableObject(a, &mut cuMut[ci], resolvedTarget) {
         .Ok(v) => v,
         .Err(err) => {
@@ -4995,72 +5065,22 @@ fn emitDirectCompileOutputs(
     return .Ok(true)
   }
 
-  var r0: &[u8] = "rt_atomic.c"
-  var r1: &[u8] = "rt_decimal.c"
-  var r2: &[u8] = "rt_float.c"
-  var r3: &[u8] = "rt_int.c"
-  var rtNames: [4]&[u8] = { r0, r1, r2, r3 }
   const called = try neededByObjects(a, nativeLinkInputs)
   var waiting = CU.WaitingNames.new(a)
-  var rti: usize = 0
-  while (rti < 4) {
-    var needRt = false
+  for (var bit: u8 = 1; bit <= 8; bit <<= 1) {
     _ = try waiting.addUnits(a, compiledUnits.asSlice())
-    if (rti == 0) {
-      needRt = CU.a64UnitsNeedAtomicRt(compiledUnits.asSlice(), &waiting)
-    } else if (rti == 1) {
-      needRt = CU.a64UnitsNeedDecimalRt(compiledUnits.asSlice(), &waiting)
-    } else if (rti == 2) {
-      needRt = CU.a64UnitsNeedFloatRt(compiledUnits.asSlice(), &waiting)
-    } else {
-      needRt = CU.a64UnitsNeedIntRt(compiledUnits.asSlice(), &waiting)
+    const needed = match bit {
+      1 => CU.a64UnitsNeedAtomicRt(compiledUnits.asSlice(), &waiting),
+      2 => CU.a64UnitsNeedDecimalRt(compiledUnits.asSlice(), &waiting),
+      4 => CU.a64UnitsNeedFloatRt(compiledUnits.asSlice(), &waiting),
+      _ => CU.a64UnitsNeedIntRt(compiledUnits.asSlice(), &waiting),
     }
-    if ((called & (1u8 << @cast<u8>(rti))) != 0) { needRt = true }
-    if (needRt) {
-      var optRt = try CU.findRuntimeSource(a, workingDir, rtNames[rti])
-      if (Type.isVariant(&optRt, .None) && exeDir.len > 0) {
-        optRt = try CU.findRuntimeSource(a, exeDir, rtNames[rti])
-      }
-      match optRt {
-        .Some(rtPath) => {
-          var rtUnit = try PP.preprocessUnitWithIncludes(
-            session,
-            paths,
-            predefs,
-            noOuts,
-            rtPath.asBytes()
-          )
-          var rtDummyP = Vec<ResolvedDiagnostic>.new(a)
-          session.sources.persist.unitKey = Key128 { .high = 0, .low = 0 }
-          // `yieldRuntime` makes the functions weak, and weak ones have their code before the link.
-          var rtCfg = *unitCfg
-          rtCfg.mayWait = false
-          var rtCu = try CU.compileUnitWithPersist(
-            a,
-            &rtUnit,
-            opts.mode,
-            resolvedTarget,
-            hosted,
-            &rtCfg,
-            modeHash,
-            declSession,
-            bodyCache,
-            &mut session.sources.persist,
-            &session.chunkPool,
-            &session.embedPool,
-            &session.idents,
-            policy,
-            &mut rtDummyP
-          )
-          if (!rtCu.hasErrors) {
-            try yieldRuntime(a, &mut rtCu.a64Fragment, &mut rtCu.x86Fragment)
-            try compiledUnits.push(rtCu)
-          }
-        },
-        .None => {},
-      }
+    if (!needed && (called & bit) == 0) { continue }
+    if let .Some(made) = try compileRuntime(a, &rtBuild, session, declSession, bodyCache, bit, true) {
+      var rt = made
+      try yieldRuntime(a, &mut rt.unit.a64Fragment, &mut rt.unit.x86Fragment)
+      try compiledUnits.push(rt.unit)
     }
-    rti = rti + 1
   }
 
   var outPath = ByteBuf.new(a)
@@ -5173,6 +5193,7 @@ fn checkDirectDifferential(
   inputsSlice: &[ByteBuf],
   nativeLinkInputs: &[NativeLinkInput],
   sdkRootBytes: &[u8],
+  carried: &CarriedRuntime,
   cachedAllBytes: &[u8],
 ) -> Result<bool, AllocError> {
   var freshSession = try PpSession.makeWithMode(a, ppMode, true)
@@ -5216,6 +5237,7 @@ fn checkDirectDifferential(
   if (opts.action == CcAction.CompileObject) {
     var ci: usize = 0
     while (ci < fMut.len) {
+      try carried.addTo(a, &mut fMut[ci].a64Fragment, &mut fMut[ci].x86Fragment, &mut fMut[ci].localSymbols)
       match CU.packRelocatableObject(a, &mut fMut[ci], resolvedTarget) {
         .Ok(fb) => { _ = try freshAllBytes.pushBytes(fb.asBytes()) },
         .Err(err) => {
@@ -5820,6 +5842,7 @@ fn runCompileCommand(
   }
 
   var cachedAllBytes = ByteBuf.new(a)
+  var carried = CarriedRuntime.new(a)
   var okEmit = try emitDirectCompileOutputs(
     a,
     opts,
@@ -5841,6 +5864,7 @@ fn runCompileCommand(
     declSession,
     &mut bodyCache,
     &mut compiledUnits,
+    &mut carried,
     &mut cachedAllBytes,
     &mut errOut
   )
@@ -5903,6 +5927,7 @@ fn runCompileCommand(
       inputsSlice,
       nativeLinkInputs.asSlice(),
       sdkRootBytes.asBytes(),
+      &carried,
       cachedAllBytes.asBytes()
     )
     if (!clean) {
@@ -6575,6 +6600,25 @@ test "c.driver direct O2 a function marked noinline keeps its calls and leaves t
   }
 }
 
+static if (Build.isTest) {
+  // Whether the symbol `name` of an ELF object is a weak definition that shared libraries do not show.
+  fn bringsAlong(object: &[u8], name: &[u8]) -> bool {
+    const sections = @cast<usize>(readU64Le(object, 40))
+    for (var s: usize = 0; s < @cast<usize>(object[60]); s++) {
+      const at = sections + s * 64
+      if (readU32Le(object, at + 4) != 2) { continue }
+      const texts = @cast<usize>(readU64Le(object, sections + @cast<usize>(readU32Le(object, at + 40)) * 64 + 24))
+      const first = @cast<usize>(readU64Le(object, at + 24))
+      for (var k = first; k < first + @cast<usize>(readU64Le(object, at + 32)); k += 24) {
+        const text = texts + @cast<usize>(readU32Le(object, k))
+        if (!sameBytes(object[text..text + name.len], name) || object[text + name.len] != 0) { continue }
+        return object[k + 4] >> 4 == 2 && object[k + 5] == 2 && object[k + 6] != 0
+      }
+    }
+    return false
+  }
+}
+
 test "c.driver direct O2 inlines between files, from objects as well, and only what it may" {
   static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
     var a = testAlloc()
@@ -6602,6 +6646,16 @@ test "c.driver direct O2 inlines between files, from objects as well, and only w
     var apart: [6]str = { "--backend=direct", "-O2", "-c", "defs.c", "strong.c", "main.c" }
     var objects = makeArgVec(a, apart[..])
     expectEqual(expectOk(runArgs(a, objects.asSlice(), target, td.path())).status, 0)
+    // An object that another linker takes has what the program needs of the runtime.
+    var alone: [2]str = { "--backend=direct", "--backend=llvm" }
+    for (var i: usize = 0; i < 2; i++) {
+      var given: [5]str = { alone[i], "-O2", "-c", "wide.c", "-std=gnu23" }
+      var args = makeArgVec(a, given[..])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+      const object = expectOk(fs.readFile(a, expectOk(path_mod.join(a, td.path(), "wide.o")).asStr()))
+      expectTrue(bringsAlong(object.asBytes(), "__silkrt_bitint_mul") && bringsAlong(object.asBytes(), "__muldc3"))
+      expectTrue(!bringsAlong(object.asBytes(), "__mulsc3"))
+    }
     // The second time everything comes from the cache.
     var builds: [4][8]str = {
       { "--backend=direct", "-O2", "defs.c", "strong.c", "main.c", "-o", "p0", "-w" },
