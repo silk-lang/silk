@@ -1,6 +1,6 @@
 # The entry point, the system call stub and the memory functions of the static start-up code.
 # See `start.c`. SSE2 is used, which every x86-64 processor has, so nothing has to be detected, except for
-# long moves in loops: with AVX they take half the time, which pays for asking the processor once.
+# long moves and fills in loops: with AVX they take half the time, which pays for asking the processor once.
 # The `rep` forms are the fastest ones for long blocks on processors since 2013 or so.
 .intel_syntax noprefix
 .section .text._start,"ax",@progbits
@@ -27,12 +27,36 @@ __silk_rt_syscall:
   ret
 .size __silk_rt_syscall,.-__silk_rt_syscall
 
-# Whether `memmove` can use AVX: 0 is not known yet, 1 no, 2 yes.
-.section .bss.memmove_wide,"aw",@nobits
-.type memmove_wide,@object
-memmove_wide:
+# Whether `memmove` and `memset` can use AVX: 0 is not known yet, 1 no, 2 yes.
+.section .bss.memory_wide,"aw",@nobits
+.type memory_wide,@object
+memory_wide:
   .zero 1
-.size memmove_wide,1
+.size memory_wide,1
+
+# The first long move or fill asks and starts again. FMA came together with fast unaligned access to 32 bytes.
+.macro ask_wide again
+  push rbx
+  push rdx
+  mov eax, 1
+  xor ecx, ecx
+  cpuid
+  mov r8d, 1
+  and ecx, 0x18001000
+  cmp ecx, 0x18001000
+  jne 42f
+  xor ecx, ecx
+  xgetbv
+  and eax, 6
+  cmp eax, 6
+  jne 42f
+  mov r8d, 2
+42:
+  mov byte ptr [rip+memory_wide], r8b
+  pop rdx
+  pop rbx
+  jmp \again
+.endm
 
 .section .text.memmove,"ax",@progbits
 .globl memmove
@@ -190,7 +214,7 @@ memmove:
   movups [rdi+48], xmm5
   ret
 20: # upwards with AVX
-  cmp byte ptr [rip+memmove_wide], 1
+  cmp byte ptr [rip+memory_wide], 1
   je 14b
   jb 40f
   vmovups ymm0, [rsi]
@@ -213,7 +237,7 @@ memmove:
   vzeroupper
   ret
 30: # downwards with AVX
-  cmp byte ptr [rip+memmove_wide], 1
+  cmp byte ptr [rip+memory_wide], 1
   je 15b
   jb 40f
   vmovups ymm0, [rsi]
@@ -235,27 +259,8 @@ memmove:
   vmovups [rdi+32], ymm2
   vzeroupper
   ret
-40: # The first long move asks. FMA came together with fast unaligned access to 32 bytes.
-  push rbx
-  push rdx
-  mov eax, 1
-  xor ecx, ecx
-  cpuid
-  mov r8d, 1
-  and ecx, 0x18001000
-  cmp ecx, 0x18001000
-  jne 42f
-  xor ecx, ecx
-  xgetbv
-  and eax, 6
-  cmp eax, 6
-  jne 42f
-  mov r8d, 2
-42:
-  mov byte ptr [rip+memmove_wide], r8b
-  pop rdx
-  pop rbx
-  jmp memmove
+40:
+  ask_wide memmove
 .size memmove,.-memmove
 .size memcpy,.-memcpy
 
@@ -311,6 +316,9 @@ memset:
   movups [rdi+48], xmm0
   cmp rdx, 2048
   jae 7f
+  cmp rdx, 256
+  jae 8f
+10:
   movups [rdi+rdx-64], xmm0
   movups [rdi+rdx-48], xmm0
   movups [rdi+rdx-32], xmm0
@@ -329,6 +337,27 @@ memset:
   movaps [rdi+48], xmm0
   add rdi, 64
   jmp 6b
+8: # with AVX
+  cmp byte ptr [rip+memory_wide], 1
+  je 10b
+  jb 40f
+  vinsertf128 ymm0, ymm0, xmm0, 1
+  vmovups [rdi+32], ymm0
+  lea r8, [rdi+rdx-64]
+  vmovups [r8], ymm0
+  vmovups [r8+32], ymm0
+  add rdi, 64
+  and rdi, -64
+11:
+  vmovaps [rdi], ymm0
+  vmovaps [rdi+32], ymm0
+  add rdi, 64
+  cmp rdi, r8
+  jb 11b
+  vzeroupper
+  ret
+40:
+  ask_wide memset
 7: # From start to end only, as the kernel maps fresh pages faster in this order
   mov r9, rax
   lea rcx, [rdi+rdx]
