@@ -1,0 +1,287 @@
+//! Copies neighbouring bytes, halves and words with one wider load and store.
+//!
+//! # When to use
+//! Run [`join`] late, when no other step looks at the pieces any more, and before `ssa_joined_copies`.
+//!
+//! # Details
+//! Swapping the complex numbers `d[2 * i]` and `d[2 * j]` copies four floats, and often both parts of a number can go at once.
+//! Two loads and the stores of what they gave become one of each if the pieces are neighbours in both places and nothing else
+//! uses them. The wide load stands where the first of the two did, and the wide store where the second did. What the other load
+//! and the other store pass on their way must not touch the same bytes: `ssa_memory.placeOf` tells that `d[2 * i + 1]` is never
+//! `d[2 * j]`.
+//!
+//! A wide load waits for narrow stores of the same bytes that have not left the store buffer, so a block that has just written
+//! them keeps its pieces. So do copies of a variable of the function, which mostly is made piece by piece.
+import backend.ssa_function { Kind, Operation, SsaFunction }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_memory { BaseForm, Place, escapes, mayAlias, placeOf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Binary }
+test import backend.ssa_verification as verify
+test import std.mem.allocator { AllocRef }
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NONE: usize = ~0usize
+// How many instructions behind the store of a piece its neighbour may be stored.
+const NEAR: usize = 64
+
+// `offset` bytes past `base`, which is not such a sum itself.
+struct Spot { base: u64, offset: u64 }
+
+// The load at `load` of a piece and the store at `store` of it, which stand at `from` and `to` in their block.
+struct Piece { load: usize, store: usize, from: usize, to: usize, size: u64 }
+
+fn spotOf(f: &SsaFunction, address: u64, offset: u64) -> Spot {
+  var spot: Spot = { .base = address, .offset = offset }
+  while (true) {
+    const id = f.producerOf(spot.base)
+    if (id == NONE) { return spot }
+    const ops = f.operandsOf(id)
+    if let Operation.Offset { offset: by } = f.instructionRef(id).operation {
+      spot = { .base = ops[0], .offset = spot.offset + by }
+    } else if let Operation.Index { .. } = f.instructionRef(id).operation {
+      if (!f.isBits(ops[1])) { return spot }
+      spot = { .base = ops[0], .offset = spot.offset + f.constantOf(ops[1]).low }
+    } else { return spot }
+  }
+}
+
+fn addressOf(f: &SsaFunction, id: usize) -> u64 {
+  if let Operation.Store { .. } = f.instructionRef(id).operation { return f.operandsOf(id)[1] }
+  return f.operandsOf(id)[0]
+}
+
+fn offsetOf(f: &SsaFunction, id: usize) -> u64 {
+  return match f.instructionRef(id).operation {
+    Operation.Store { offset, .. } => offset,
+    Operation.Load { offset, .. } => offset,
+    _ => 0u64,
+  }
+}
+
+fn sizeOf(f: &SsaFunction, id: usize) -> u64 {
+  if let Operation.Store { .. } = f.instructionRef(id).operation { return @cast<u64>(f.kindOf(f.operandsOf(id)[0]).storeSize()) }
+  return @cast<u64>(f.instructionRef(id).kind.storeSize())
+}
+
+fn spotAt(f: &SsaFunction, id: usize) -> Spot { return spotOf(f, addressOf(f, id), offsetOf(f, id)) }
+
+fn placeAt(f: &SsaFunction, id: usize) -> Place { return placeOf(f, addressOf(f, id), offsetOf(f, id)) }
+
+// Whether the kind fills its bytes, as a flag or 24 bits do not.
+fn isWhole(kind: Kind) -> bool {
+  return !kind.isVector() && !kind.isUnit() && (kind.bits == 8 || kind.bits == 16 || kind.bits == 32 || kind.bits == 64)
+    && (kind.isInteger() || kind.isFloat() || kind.isAddress())
+}
+
+fn indexIn(listed: &[usize], id: usize, before: usize) -> usize {
+  for (var i = before; i > 0; i--) { if (listed[i - 1] == id) { return i - 1 } }
+  return NONE
+}
+
+// The piece that the store at `at` copies, if it is one. What is not in `uses` was made here.
+fn pieceAt(f: &SsaFunction, uses: &[usize], listed: &[usize], at: usize) -> Piece {
+  const no: Piece = { .load = NONE, .store = NONE, .from = 0, .to = 0, .size = 0 }
+  if let Operation.Store { isVolatile, .. } = f.instructionRef(listed[at]).operation {
+    const value = f.operandsOf(listed[at])[0]
+    const load = f.producerOf(value)
+    if (isVolatile || load == NONE || f.instructionRef(load).block != f.instructionRef(listed[at]).block || !isWhole(f.kindOf(value))) { return no }
+    if (@cast<usize>(value) < uses.len && uses[@cast<usize>(value)] != 1) { return no }
+    if let Operation.Load { isVolatile: isSeen, .. } = f.instructionRef(load).operation {
+      if (isSeen) { return no }
+      const from = indexIn(listed, load, at)
+      if (from != NONE) { return { .load = load, .store = listed[at], .from = from, .to = at, .size = sizeOf(f, load) } }
+    }
+  }
+  return no
+}
+
+// Whether the access `id` can take place behind or before all between `from` and `to` as well.
+fn canPass(f: &SsaFunction, listed: &[usize], id: usize, from: usize, to: usize, escaped: &[bool], captured: &[bool]) -> bool {
+  const place = placeAt(f, id)
+  const size = sizeOf(f, id)
+  var isStore = false
+  if let Operation.Store { .. } = f.instructionRef(id).operation { isStore = true }
+  for (var i = from + 1; i < to; i++) {
+    const operation = f.instructionRef(listed[i]).operation
+    if (operation.isPure()) { continue }
+    const isSeen = match operation {
+      Operation.Load { isVolatile, .. } => isVolatile,
+      Operation.Store { isVolatile, .. } => isVolatile,
+      _ => true,
+    }
+    if (isSeen) { return false }
+    if let Operation.Load { .. } = operation { if (!isStore) { continue } }
+    if (mayAlias(place, size, placeAt(f, listed[i]), sizeOf(f, listed[i]), escaped, captured, f.addressBits)) { return false }
+  }
+  return true
+}
+
+// Whether the block has written some of the `size` bytes at `place`, before `at`, with a store that is narrower.
+fn isFresh(f: &SsaFunction, listed: &[usize], place: &Place, size: u64, at: usize) -> bool {
+  for (var i = at; i > 0; i--) {
+    if let Operation.Store { .. } = f.instructionRef(listed[i - 1]).operation {
+      const written = placeAt(f, listed[i - 1])
+      if (written.form == place.form && written.base == place.base && written.known == place.known && sizeOf(f, listed[i - 1]) < size
+        && written.offset - place.offset < size) { return true }
+    }
+  }
+  return false
+}
+
+// Whether `value` is there before the instruction at `at` in the block.
+fn isReady(f: &SsaFunction, listed: &[usize], block: usize, value: u64, at: usize) -> bool {
+  const id = f.producerOf(value)
+  return id == NONE || f.instructionRef(id).block != block || indexIn(listed, id, at) != NONE
+}
+
+// Joins two pieces of a block, of which `a` is stored first.
+fn joinTwo(f: &mut SsaFunction, block: usize, a: &Piece, b: &Piece, escaped: &[bool], captured: &[bool]) -> Result<bool, AllocError> {
+  const listed = f.block(block).instructions.asSlice()
+  const to = spotAt(f, a.store)
+  const next = spotAt(f, b.store)
+  const from = spotAt(f, a.load)
+  const after = spotAt(f, b.load)
+  if (to.base != next.base || from.base != after.base) { return .Ok(false) }
+  const isUp = next.offset == to.offset + a.size && after.offset == from.offset + a.size
+  const isDown = to.offset == next.offset + a.size && from.offset == after.offset + a.size
+  if (!isUp && !isDown) { return .Ok(false) }
+  const size = a.size * 2
+  const early = a.from < b.from ? a.from : b.from
+  const late = a.from < b.from ? b.from : a.from
+  const low = isUp ? a.load : b.load
+  const source = addressOf(f, low)
+  const place = placeAt(f, low)
+  if (place.form == BaseForm.Slot || isFresh(f, listed, &place, size, early) || !isReady(f, listed, block, source, early)) { return .Ok(false) }
+  if (!canPass(f, listed, listed[late], early, late, escaped, captured)) { return .Ok(false) }
+  if (!canPass(f, listed, a.store, a.to, b.to, escaped, captured)) { return .Ok(false) }
+  const isFloat = f.instructionRef(a.load).kind.isFloat() && f.instructionRef(b.load).kind.isFloat()
+  const kind = size == 16 ? Kind.vector(Kind.integer(64), 2) : isFloat ? Kind.floating(64) : Kind.integer(@cast<usize>(size) * 8)
+  const store = isUp ? a.store : b.store
+  const loadAs = f.instruction(low).operation
+  const storeAs = f.instruction(store).operation
+  const loadPlace = f.instructionRef(low).place
+  const storePlace = f.instructionRef(store).place
+  const target = addressOf(f, store)
+  const first: [1]u64 = { source }
+  const both = try f.insertInstruction(block, early, loadAs, kind, first[..], loadPlace)
+  const second: [2]u64 = { both, target }
+  _ = try f.insertInstruction(block, b.to + 2, storeAs, Kind.unit(), second[..], storePlace)
+  f.remove(a.store)
+  f.remove(b.store)
+  f.remove(a.load)
+  f.remove(b.load)
+  f.sweep()
+  return .Ok(true)
+}
+
+// Whether the eight bytes that `load` reads may be half of a vector: if they were in smaller pieces, or are in a vector
+// register in any case. A record of other words often was just written word by word.
+fn isHalf(f: &SsaFunction, uses: &[usize], load: usize) -> bool {
+  return f.instructionRef(load).kind.isFloat() || @cast<usize>(f.instructionRef(load).result) >= uses.len
+}
+
+// How many pieces of 1, 2, 4 and 8 bytes the block has, all in one number with 16 bits for each.
+fn countPieces(f: &SsaFunction, uses: &[usize], block: usize) -> u64 {
+  const listed = f.block(block).instructions.asSlice()
+  var counts = 0u64
+  for (var i = 0usize; i < listed.len; i++) {
+    const size = pieceAt(f, uses, listed, i).size
+    if (size != 0) { counts += 1u64 << (size == 1 ? 0u64 : size == 2 ? 16u64 : size == 4 ? 32u64 : 48u64) }
+  }
+  return counts
+}
+
+/// Joins what it can; answers whether it changed anything.
+pub fn join(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = f.allocator()
+  const uses = try f.useCounts()
+  var escaped = Vec<bool>.new(a)
+  var captured = Vec<bool>.new(a)
+  var changed = false
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    if (!graph.reaches(b) || f.block(b).instructions.len() >= 1usize << 16) { continue }
+    var counts = countPieces(f, uses.asSlice(), b)
+    for (var size = 1u64; size <= 8; size *= 2) {
+      const count = counts & 65535
+      counts = counts >> 16
+      if (count < 2) { continue }
+      for (var i = 0usize; i < f.block(b).instructions.len(); i++) {
+        const one = pieceAt(f, uses.asSlice(), f.block(b).instructions.asSlice(), i)
+        if (one.load == NONE || one.size != size) { continue }
+        if (size == 8 && !isHalf(f, uses.asSlice(), one.load)) { continue }
+        for (var j = i + 1; j < f.block(b).instructions.len() && j < i + NEAR; j++) {
+          const other = pieceAt(f, uses.asSlice(), f.block(b).instructions.asSlice(), j)
+          if (other.load == NONE || other.size != size || other.load == one.load) { continue }
+          if (size == 8 && !isHalf(f, uses.asSlice(), other.load)) { continue }
+          if (escaped.isEmpty() && captured.isEmpty()) { _ = try escapes(f, graph, &mut escaped, &mut captured) }
+          if (try joinTwo(f, b, &one, &other, escaped.asSlice(), captured.asSlice())) {
+            changed = true
+            counts++
+            // Two loads before this place became one, and the store went behind it.
+            i = i < 2 ? 0usize : i - 2
+            break
+          }
+        }
+      }
+    }
+  }
+  return .Ok(changed)
+}
+
+static if (Build.isTest) {
+  // Swaps the two words at `scale * i` and `scale * j` bytes, the first ones and then the second ones. `change` is what is different: 1 is a
+  // volatile load, 2 another use of a word, which leaves the other two, 3 a gap between the words at `j`, 4 a byte of the second word at `i` written first.
+  fn swapper(a: AllocRef, scale: u64, change: usize) -> SsaFunction {
+    const word = Kind.integer(64)
+    var f = expectOk(SsaFunction.make(a, "swapper", 64))
+    const base = expectOk(f.argument(Kind.address(64)))
+    const i = expectOk(f.argument(word))
+    const j = expectOk(f.argument(word))
+    f.setResult(Kind.integer(32))
+    _ = expectOk(f.newBlock())
+    f.startBlock(0)
+    const by = expectOk(f.integer(64, scale))
+    const here = expectOk(f.binary(Binary.Mul, i, by))
+    const other = expectOk(f.binary(Binary.Mul, j, by))
+    const first = expectOk(f.indexed(base, here))
+    const second = expectOk(f.indexed(base, other))
+    const byte = expectOk(f.integer(8, 1))
+    const zero = expectOk(f.integer(32, 0))
+    if (change == 4) { _ = expectOk(f.store(byte, first, 5, 1)) }
+    var last = 0u64
+    for (var k = 0u64; k < 2; k++) {
+      const there = change == 3 ? k * 8 : k * 4
+      const x = expectOk(f.load(Kind.integer(32), first, k * 4, 4))
+      last = expectOk(f.load(Kind.integer(32), second, there, 4))
+      if (change == 1 && k == 1) { f.setOperation(f.producerOf(x), Operation.Load { .offset = 4, .alignment = 4, .isVolatile = true }) }
+      _ = expectOk(f.store(last, first, k * 4, 4))
+      _ = expectOk(f.store(x, second, there, 4))
+    }
+    _ = expectOk(f.ret(change == 2 ? last : zero))
+    _ = expectOk(f.finish())
+    return f
+  }
+}
+
+test "backend.ssa_joined_pieces joins words only if what they pass is elsewhere" {
+  const a = testAlloc()
+  // Records of 8, 24, 12 and 4 bytes: the second word of one may be the first of another in the last two.
+  const scales: [4]u64 = { 8, 24, 12, 4 }
+  for (var s = 0usize; s < 4; s++) {
+    for (var change = 0usize; change < 5; change++) {
+      var f = swapper(a, scales[s], change)
+      const graph = expectOk(SsaGraph.of(a, &f))
+      const isJoined = expectOk(join(&mut f, &graph))
+      expectTrue(isJoined == (s < 2 && (change == 0 || change == 2)))
+      expectNone(expectOk(verify.check(a, &f)))
+      var loads = 0usize
+      const listed = f.block(0).instructions.asSlice()
+      for (var i = 0usize; i < listed.len; i++) {
+        if let Operation.Load { .. } = f.instructionRef(listed[i]).operation { loads++ }
+      }
+      expectEqual(loads, isJoined ? 2 + change / 2 : 4usize)
+    }
+  }
+}

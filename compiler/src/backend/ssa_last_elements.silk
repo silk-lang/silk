@@ -7,10 +7,15 @@
 //! on the way to each next turn (`doesStoreDominatesAllLatches`), the load is in every turn (`isLoadConditional`), and
 //! nothing else in the loop writes there. The first value is loaded in front of the loop. What a turn got that way may go
 //! on to the one after it in turn: `a[i] = a[i - 1] + a[i - 2]`, where LLVM keeps the second load.
-import backend.ssa_carried_products { bodyOf }
+//!
+//!     for (k = 0; k < n; k++) { c[i][j] += a[i][k] * b[k][j]; }
+//!
+//! The same goes for a place that doesn't move. It can't stay in a register for the whole loop if `a` or `b` may be where `c`
+//! is, and so the store stays, but what it writes is known. In LLVM that is `GVN` (`performLoopLoadPRE`).
 import backend.ssa_function { Binary, BlockExit, Definition, Kind, Operation, SsaFunction, masked, none }
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_linear_steps { Way, isFixed, wayOf }
+import backend.ssa_loop_util { bodyOf }
 import backend.ssa_memory as ssa_memory
 import std.collections.vec { Vec }
 import std.mem.layout { AllocError }
@@ -162,15 +167,25 @@ fn listAccesses(f: &SsaFunction, graph: &SsaGraph, way: &Way, body: &[usize], fo
   return .Ok(stores != 0 && stores != found.len())
 }
 
-// Whether the first turn gets to `block` whatever happens.
-fn isAlwaysRun(f: &SsaFunction, header: usize, block: usize) -> bool {
+// Whether the first turn gets to `block` whatever happens, and, if it `isOnce`, no turn gets there again in a loop inside.
+fn isAlwaysRun(f: &SsaFunction, graph: &SsaGraph, header: usize, block: usize, isOnce: bool) -> bool {
   var at = header
   for (var steps = 0usize; steps < 8; steps++) {
     if (at == block) { return true }
     if (f.block(at).exit != BlockExit.Jump) { return false }
     at = f.block(at).edges.asSlice()[0].block
+    if (isOnce && graph.predecessorsOf(at).len != 1) { return false }
   }
   return false
+}
+
+// Whether each turn gets to the access `first` before it gets to `second`. Both are on the way to each next turn, or `first` is
+// on the way to `second`.
+fn isBefore(f: &SsaFunction, graph: &SsaGraph, found: &[Access], first: usize, second: usize) -> bool {
+  const a = f.instructionRef(found[first].id).block
+  const b = f.instructionRef(found[second].id).block
+  // Those of a block are listed in order.
+  return a == b ? first < second : graph.dominates(a, b)
 }
 
 // What a parameter of the header holds throughout each turn: the element at `sum`.
@@ -184,6 +199,8 @@ fn isOnlyWriter(f: &SsaFunction, graph: &SsaGraph, found: &[Access], load: usize
   for (var i = 0usize; i < found.len; i++) {
     const other = &found[i]
     if (!other.isStore || i == store) { continue }
+    // `store` writes over what came between the load and it, if that is where the next turn reads.
+    if (read.sum.by == 0 && isBefore(f, graph, found, load, i) && isBefore(f, graph, found, i, store)) { continue }
     if (other.isKnown && hasSameTerms(&other.sum, &read.sum)) {
       if (!isApart(other.sum.constant, other.size, read.sum.constant, read.size)
         || !isApart(other.sum.constant, other.size, last, read.size)) { return .Ok(false) }
@@ -253,15 +270,17 @@ fn sourceOf(f: &SsaFunction, graph: &SsaGraph, way: &Way, found: &[Access], held
   const read = &found[l]
   const kind = f.instructionRef(read.id).kind
   const last = read.sum.constant + read.sum.by
-  if (!isApart(read.sum.constant, read.size, last, read.size)) { return .Ok(none()) }
+  const stays = read.sum.by == 0
+  if (!stays && !isApart(read.sum.constant, read.size, last, read.size)) { return .Ok(none()) }
   for (var s = 0usize; s < found.len; s++) {
     const write = &found[s]
     if (!write.isStore || !write.isKnown || last != write.sum.constant || !hasSameTerms(&read.sum, &write.sum)) { continue }
+    if (stays && (write.sum.by != 0 || !isBefore(f, graph, found, l, s))) { continue }
     const value = f.operandsOf(write.id)[0]
     if (f.kindOf(value).equals(kind) && graph.dominates(f.instructionRef(write.id).block, way.latch)
       && try isOnlyWriter(f, graph, found, l, s, last, escaped, captured)) { return .Ok(value) }
   }
-  for (var h = 0usize; h < held.len; h++) {
+  for (var h = 0usize; h < held.len && !stays; h++) {
     if (last == held[h].sum.constant && hasSameTerms(&read.sum, &held[h].sum) && f.kindOf(held[h].value).equals(kind)
       && try isOnlyWriter(f, graph, found, l, ~0usize, last, escaped, captured)) { return .Ok(held[h].value) }
   }
@@ -279,7 +298,7 @@ fn handleOne(f: &mut SsaFunction, graph: &SsaGraph, header: usize, held: &mut Ve
     var captured = Vec<bool>.new(f.allocator())
     for (var l = 0usize; l < found.len(); l++) {
       const read = found.at(l)
-      if (read.isStore || !read.isKnown || read.sum.by == 0 || !isAlwaysRun(f, header, f.instructionRef(read.id).block)) { continue }
+      if (read.isStore || !read.isKnown || !isAlwaysRun(f, graph, header, f.instructionRef(read.id).block, read.sum.by == 0)) { continue }
       const kind = f.instructionRef(read.id).kind
       if (kind.isVector() || kind.bits < 8) { continue }
       const value = try sourceOf(f, graph, &way, found.asSlice(), held.asSlice(), l, &mut escaped, &mut captured)
@@ -374,4 +393,101 @@ test "ssa_last_elements hands on what a turn stores to the next one" {
     }
     expectEqual(f.blockCount(), variant == 5 ? 6usize : 5usize)
   }
+}
+
+test "ssa_last_elements hands on what a turn stores where the next one loads it again" {
+  const word = Kind.integer(64)
+  // `do { *to += from[i] } while (++i < n)`, then with a store of 4 of its bytes behind that one, with the same ahead of it, with a
+  // store that a condition is ahead of, with the load behind the store, and with a store through `from` ahead of the load.
+  for (var variant = 0usize; variant < 6; variant++) {
+    const a = testAlloc()
+    var f = expectOk(SsaFunction.make(a, "sum", 64))
+    const to = expectOk(f.argument(f.addressKind()))
+    const from = expectOk(f.argument(f.addressKind()))
+    const n = expectOk(f.argument(word))
+    for (var b = 0usize; b < 5; b++) { _ = expectOk(f.newBlock()) }
+    const i = expectOk(f.addParameter(1, word))
+    const one = expectOk(f.integer(64, 1))
+    const three = expectOk(f.integer(64, 3))
+    const half = expectOk(f.integer(32, 7))
+    f.startBlock(0)
+    const start: [1]u64 = { one }
+    const nothing: &[u64] = {}
+    _ = expectOk(f.jumpWith(1, start[..]))
+    f.startBlock(1)
+    const scaled = expectOk(f.binary(Binary.Shl, i, three))
+    const place = expectOk(f.indexed(from, scaled))
+    const more = expectOk(f.load(word, place, 0, 8))
+    if (variant == 4) { _ = expectOk(f.store(more, to, 0, 8)) }
+    if (variant == 5) { _ = expectOk(f.store(more, from, 0, 8)) }
+    const held = expectOk(f.load(word, to, 0, 8))
+    const sum = expectOk(f.binary(Binary.Add, held, more))
+    const isLess = expectOk(f.compare(Predicate.Slt, more, held))
+    if (variant == 3) { _ = expectOk(f.branchIf(isLess, 2, 3)) } else { _ = expectOk(f.jump(2)) }
+    f.startBlock(2)
+    if (variant == 2) { _ = expectOk(f.store(half, to, 4, 4)) }
+    if (variant != 4) { _ = expectOk(f.store(sum, to, 0, 8)) }
+    if (variant == 1) { _ = expectOk(f.store(half, to, 4, 4)) }
+    _ = expectOk(f.jump(3))
+    f.startBlock(3)
+    const next = expectOk(f.binary(Binary.Add, i, one))
+    const goes = expectOk(f.compare(Predicate.Slt, next, n))
+    const again: [1]u64 = { next }
+    _ = expectOk(f.branchWith(goes, 1, again[..], 4, nothing))
+    f.startBlock(4)
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+    var graph = expectOk(SsaGraph.of(a, &f))
+    const isCarried = variant == 0 || variant == 2
+    expectTrue(expectOk(carry(&mut f, &mut graph)) == isCarried)
+    expectNone(expectOk(verify.check(a, &f)))
+    if (!isCarried) { continue }
+    expectEqual(f.operandsOf(f.producerOf(sum))[0], f.block(1).parameters.asSlice()[1])
+    expectEqual(f.block(3).edges.asSlice()[0].arguments.asSlice()[1], sum)
+  }
+}
+
+test "ssa_last_elements hands nothing on to the next turn that a loop inside loads again" {
+  // `for (j = 0; j < n; j++) { k = 0; do { *to += from[k] } while (++k < 8) }`, where only the inner loop can.
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  var f = expectOk(SsaFunction.make(a, "sum", 64))
+  const to = expectOk(f.argument(f.addressKind()))
+  const from = expectOk(f.argument(f.addressKind()))
+  const n = expectOk(f.argument(word))
+  for (var b = 0usize; b < 5; b++) { _ = expectOk(f.newBlock()) }
+  const j = expectOk(f.addParameter(1, word))
+  const k = expectOk(f.addParameter(2, word))
+  const zero = expectOk(f.integer(64, 0))
+  const one = expectOk(f.integer(64, 1))
+  const nothing: &[u64] = {}
+  const begin: [1]u64 = { zero }
+  f.startBlock(0)
+  _ = expectOk(f.jumpWith(1, begin[..]))
+  f.startBlock(1)
+  _ = expectOk(f.jumpWith(2, begin[..]))
+  f.startBlock(2)
+  const place = expectOk(f.indexed(from, k))
+  const more = expectOk(f.load(word, place, 0, 1))
+  const held = expectOk(f.load(word, to, 0, 8))
+  const sum = expectOk(f.binary(Binary.Add, held, more))
+  _ = expectOk(f.store(sum, to, 0, 8))
+  const next = expectOk(f.binary(Binary.Add, k, one))
+  const eight = expectOk(f.integer(64, 8))
+  const goes = expectOk(f.compare(Predicate.Ult, next, eight))
+  const again: [1]u64 = { next }
+  _ = expectOk(f.branchWith(goes, 2, again[..], 3, nothing))
+  f.startBlock(3)
+  const later = expectOk(f.binary(Binary.Add, j, one))
+  const isMore = expectOk(f.compare(Predicate.Ult, later, n))
+  const on: [1]u64 = { later }
+  _ = expectOk(f.branchWith(isMore, 1, on[..], 4, nothing))
+  f.startBlock(4)
+  _ = expectOk(f.ret(none()))
+  _ = expectOk(f.finish())
+  var graph = expectOk(SsaGraph.of(a, &f))
+  expectTrue(expectOk(carry(&mut f, &mut graph)))
+  expectNone(expectOk(verify.check(a, &f)))
+  expectEqual(f.block(1).parameters.len(), 1usize)
+  expectEqual(f.block(2).parameters.len(), 2usize)
 }
