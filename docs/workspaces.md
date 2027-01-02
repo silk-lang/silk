@@ -114,7 +114,7 @@ in `silk.toml` and target details in the member's `tasks.silk`.
   after it belong to the selected task, never to prerequisites.
 - Job IDs are `member:build[:target]`, `member:test[:target]` or `member:task:name`.
   In `[needs]` a general build rule applies to every target, and named rules add
-  prerequisites. `run` uses build prerequisites. `plan`, help and listing skip
+  prerequisites. `run` and `verify` use build prerequisites. `plan`, help and listing skip
   prerequisites. The graph command reads declarations without evaluating project
   code. A target marked unverified may not exist until the member is evaluated.
 - `silk plan -m api` produces a normal member build request for `silk compile`, not

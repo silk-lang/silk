@@ -1,7 +1,8 @@
 //! What the C sources and the linked files of a program define. Their code stays unknown, but a function of the
 //! C library that they replace no longer does what the prover knows of it.
+import backend.cabi_classifier { isWasm }
 import backend.ssa_pipeline { Level }
-import driver.elf_input { archiveLookup, parseArchive, parseRelocatable }
+import driver.elf_input { archiveLookup, parseArchive, parseRelocatable, parseSharedObject, sharedLibLookup }
 import lang.compile_unit { CompiledUnit, UnitCodegenConfig }
 import lang.driver { BuildCtx, compileCInputs }
 import lang.driver_runtime { unitsDefineFunctionSymbol }
@@ -13,8 +14,9 @@ import std.collections.vec { Vec }
 import std.fs
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.path { parent }
-import std.text { findStr }
+import std.path { join, parent }
+import std.text { endsWith, eq, findStr, startsWith }
+test import std.testing { expectOk, expectTrue, testAlloc }
 
 // Whether the file with the bytes `file` may define `name`.
 fn mayDefine(a: AllocRef, path: &[u8], file: &[u8], name: str) -> Result<bool, AllocError> {
@@ -25,12 +27,80 @@ fn mayDefine(a: AllocRef, path: &[u8], file: &[u8], name: str) -> Result<bool, A
   if let .Ok(archive) = parseArchive(a, file, path, parent(path)) {
     if (archive.symNames.len() != 0) { return .Ok(Type.isVariant(&archiveLookup(&archive, name), .Some)) }
   }
+  if let .Ok(shared) = parseSharedObject(a, file, path, false) {
+    if let .Library(library) = shared { return .Ok(Type.isVariant(&sharedLibLookup(&library, name), .Some)) }
+  }
   // Every format keeps the names it uses as text.
   return .Ok(Type.isVariant(&findStr(file, name, 0), .Some))
 }
 
-/// The functions of the C library that `sources` or `objects` define. Nothing if one of them is wrong.
-pub fn replaced(b: BuildCtx, predefs: &[u8], sources: &[ByteBuf], objects: &[ByteBuf], errors: &mut ByteBuf) -> Result<Option<Vec<str<'static>>>, AllocError> {
+// Options of a linker that change nothing about which function a name means. Those that end with `=` have a value, and
+// those of `PAIRS` have one in the next word.
+const FLAGS: [39]str = {
+  "--gc-sections", "--no-gc-sections", "--as-needed", "--no-as-needed", "--export-dynamic", "-E", "-s", "-S", "-x",
+  "--strip-all", "--strip-debug", "--build-id", "--build-id=", "--no-undefined", "--fatal-warnings", "--start-group",
+  "--end-group", "-Bstatic", "-Bdynamic", "--push-state", "--pop-state", "--whole-archive", "--no-whole-archive",
+  "--eh-frame-hdr", "--hash-style=", "--rpath=", "-rpath=", "-soname=", "--soname=", "--enable-new-dtags",
+  "--disable-new-dtags", "-pie", "-no-pie", "-dead_strip", "--version-script=", "--icf=", "--threads=", "--stack-size=",
+  "--allow-shlib-undefined",
+}
+const PAIRS: [10]str = {
+  "-rpath", "--rpath", "-rpath-link", "--rpath-link", "-soname", "-h", "-z", "-framework", "-stack_size", "-install_name",
+}
+
+// Whether the linker options `args`, each of them words with commas between them, can give a name of the C library
+// another meaning: they can name files, symbols and scripts.
+fn mayRename(args: &[ByteBuf]) -> bool {
+  var isValue = false
+  for (var i = 0usize; i < args.len; i++) {
+    const arg = args[i].asBytes()
+    var start = 0usize
+    for (var end = 0usize; end <= arg.len; end++) {
+      if (end < arg.len && arg[end] != ',') { continue }
+      const word = arg[start..end]
+      start = end + 1
+      if (isValue) {
+        // `-z muldefs` lets the first of several definitions win.
+        if (eq(word, "muldefs")) { return true }
+        isValue = false
+        continue
+      }
+      for (var n = 0usize; n < PAIRS[..].len; n++) { if (eq(word, PAIRS[n])) { isValue = true } }
+      var isKnown = isValue
+      for (var n = 0usize; n < FLAGS[..].len && !isKnown; n++) {
+        isKnown = endsWith(FLAGS[n], "=") ? startsWith(word, FLAGS[n]) : eq(word, FLAGS[n])
+      }
+      if (!isKnown) { return true }
+    }
+  }
+  return false
+}
+
+// Adds the files of the libraries that a program links from the directories it names. What is not there belongs to the
+// system, and leaves the C library alone.
+fn addLibraries(b: BuildCtx, out: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+  const a = b.alloc
+  const endings: [4]str = { ".so", ".a", ".dylib", ".tbd" }
+  for (var i = 0usize; i < b.opts.linkLibs.len(); i++) {
+    const name = b.opts.linkLibs.at(i).asBytes()
+    const isFile = startsWith(name, ":")
+    for (var d = 0usize; d < b.opts.linkDirs.len(); d++) {
+      for (var e = 0usize; e < (isFile ? 1usize : endings[..].len); e++) {
+        var file = try ByteBuf.fromStr(a, isFile ? "" : "lib")
+        try file.pushBytes(isFile ? name[1..] : name)
+        if (!isFile) { try file.pushStr(endings[e]) }
+        const dir = try join(a, b.workingDir, b.opts.linkDirs.at(d).asBytes())
+        const path = try join(a, dir.asBytes(), file.asBytes())
+        if (fs.exists(a, path.asBytes())) { try out.push(path) }
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+/// The functions of the C library that `sources`, `objects` or what else the options link may define. Nothing if one of
+/// them is wrong.
+pub fn replaced(b: BuildCtx, predefs: &[u8], sources: &[ByteBuf], given: &[ByteBuf], errors: &mut ByteBuf) -> Result<Option<Vec<str<'static>>>, AllocError> {
   const a = b.alloc
   // Only this backend keeps the functions as they are.
   const config = UnitCodegenConfig.llvm(Level.O0)
@@ -39,6 +109,11 @@ pub fn replaced(b: BuildCtx, predefs: &[u8], sources: &[ByteBuf], objects: &[Byt
   var units = Vec<CompiledUnit>.new(a)
   var none = PersistCache.disabled(a)
   if (!try compileCInputs(build, &mut none, predefs, sources, false, &mut units, errors)) { return .Ok(.None) }
+  var paths = Vec<ByteBuf>.new(a)
+  for (var i = 0usize; i < given.len; i++) { try paths.push(try given[i].clone(a)) }
+  try addLibraries(b, &mut paths)
+  const objects = paths.asSlice()
+  const isRenamed = mayRename(b.opts.linkerArgs.asSlice())
   var files = Vec<ByteBuf>.new(a)
   for (var i = 0usize; i < objects.len; i++) {
     match fs.readFile(a, objects[i].asBytes()) {
@@ -54,11 +129,23 @@ pub fn replaced(b: BuildCtx, predefs: &[u8], sources: &[ByteBuf], objects: &[Byt
   var found = Vec<str<'static>>.new(a)
   const names = C_FUNCTIONS[..]
   for (var n = 0usize; n < names.len; n++) {
-    var isDefined = unitsDefineFunctionSymbol(units.asSlice(), names[n])
+    // The host of a WebAssembly module provides what neither the program nor the standard library has.
+    const isImported = isWasm(b.target.id()) && !startsWith(names[n], "mem")
+    var isDefined = isRenamed || isImported || unitsDefineFunctionSymbol(units.asSlice(), names[n])
     for (var i = 0usize; i < files.len() && !isDefined; i++) {
       isDefined = try mayDefine(a, objects[i].asBytes(), files.at(i).asBytes(), names[n])
     }
     if (isDefined) { try found.push(names[n]) }
   }
   return .Ok(.Some(found))
+}
+
+test "lang.verify only known linker options leave the C library alone" {
+  const a = testAlloc()
+  const cases: [7]str = { "--gc-sections,-z,now", "-rpath,$ORIGIN", "--hash-style=gnu", "my.o", "--wrap=exit", "-z,muldefs", "--defsym,exit=mine" }
+  for (var i = 0usize; i < cases[..].len; i++) {
+    var args = Vec<ByteBuf>.new(a)
+    _ = expectOk(args.push(expectOk(ByteBuf.fromStr(a, cases[i]))))
+    expectTrue(mayRename(args.asSlice()) == (i > 2))
+  }
 }
