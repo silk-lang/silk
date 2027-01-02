@@ -1942,6 +1942,10 @@ beside a Silk file, freed static memory because of it. Such a constant now
 stays where it is, and the copies use it under a hidden name. `silk cc` already
 did so. The change makes the compiler itself 0.7% smaller when LLVM builds it.
 
+An `inline fn` brought such a copy too, with both backends from `-O2` on, also
+of a text. Now only a function that does nothing with a constant but read it is
+copied. One that compares, returns or passes on its address stays a call.
+
 ## Remaining priorities
 
 1. Check arguments passed through Windows I/O, interface values from outside
