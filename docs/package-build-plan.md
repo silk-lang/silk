@@ -111,7 +111,9 @@ Neither `step` nor `runStep` runs the generator during `silk plan`.
 ### Sharing generated files
 
 Steps normally use local stamps. Such a step runs again after an edit of `tasks.silk` or of a
-module it imports, when an input has other contents, and with `--no-cache`. For a deterministic step whose only effects
+module it imports, when an input or an output has other contents, when the build has other `--cfg` names, and with
+`--no-cache`. A folder among the inputs or outputs stands for all files in it. A name in `.deps` has to be that
+of an earlier step. For a deterministic step whose only effects
 are writing regular, non-executable files, set `.shared = true` and give it a
 nonempty versioned `.salt`. See [the greeting generator](../examples/tasks_app/tasks.silk).
 Include every input in the file list and encode any other influences, such as
@@ -119,9 +121,9 @@ tool versions and configuration, in the salt. Keep steps that observe the
 clock, absolute checkout location or undeclared state local.
 
 After a local miss, Silk looks in `$SILK_HOME/cache/v1/steps` using the step name,
-salt, dependency output hashes, declared paths, input contents and `tasks.silk`.
+salt, `--cfg` names, dependency output hashes, declared paths, input contents and `tasks.silk`.
 Project-relative paths allow reuse across checkouts. A shared hit restores the
-declared outputs, updates the local stamp and reports `hit (shared)` with
+declared outputs (files only, no folders), updates the local stamp and reports `hit (shared)` with
 `--trace`. An explicit project `--cache-dir` disables shared step storage.
 
 ## Package boundaries

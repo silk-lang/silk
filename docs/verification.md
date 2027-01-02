@@ -486,6 +486,7 @@ This part is for people who change the verifier. The compiler has contracts in i
 `--smt-out` writes one file per contract. The answer that Silk found follows each question as a comment. Compare them with any solver for SMT-LIB 2, such as Z3:
 
 ```sh
+rm -rf questions  # files of contracts that are gone would stay
 silk verify --smt-out questions calls.silk
 for file in questions/*.smt2; do
   diff <(grep -E '^; (sat|unsat|unknown)$' "$file" | cut -c3-) <(z3 "$file") || echo "$file"
